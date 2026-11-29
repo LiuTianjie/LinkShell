@@ -116,4 +116,12 @@ if gh release view "$TAG" >/dev/null 2>&1; then
 else
   gh release create "$TAG" "$APK" "$AAB" --target "$(git rev-parse HEAD)" --title "LinkShell ${VERSION}" --notes "LinkShell ${VERSION}"
 fi
+uploaded_assets="$(gh release view "$TAG" --json isDraft,isPrerelease,assets --jq '
+  if .isDraft or .isPrerelease then empty
+  else .assets[] | select(.state == "uploaded") | .name end
+')"
+if printf '%s\n' "$uploaded_assets" | grep -Fxq -- "${APK##*/}"; then
+  python3 scripts/build-site-pages.py --android-version "$VERSION"
+  echo "Commit docs/site and follow the website deployment step in docs/release-sop.md."
+fi
 echo "✓ Released $TAG (TestFlight + GitHub Release)"

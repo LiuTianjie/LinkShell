@@ -13,9 +13,11 @@ description, canonical URL, hreflang alternates, social cards and structured dat
 A view lists its languages in VIEW_LANGS; hreflang, the language switch and the sitemap name only
 the ones it has. A link from a Japanese page to a view without Japanese leads to its English page.
 
-Run after editing docs/site/index.src.html. Never edit the generated index.html files.
+Run after editing docs/site/index.src.html. Pass --android-version after publishing
+an APK to update the download version and regenerate the pages.
 """
 
+import argparse
 import datetime
 import html
 import json
@@ -25,9 +27,7 @@ import re
 SITE = pathlib.Path(__file__).resolve().parent.parent / "docs" / "site"
 BASE = "https://linkshell.itool.tech/"
 GITHUB = "https://github.com/LiuTianjie/LinkShell"
-APP_STORE = "https://apps.apple.com/cn/app/linkshell/id6761547516"
-# The landing pages are read outside China too: the store picks the visitor's own region.
-APP_STORE_ANY = "https://apps.apple.com/app/id6761547516"
+APP_STORE = "https://apps.apple.com/us/app/linkshell/id6761547516"
 GITHUB_PAGES_REDIRECT = (
     '<script>if(location.hostname.endsWith("github.io"))location.replace("https://linkshell.itool.tech"'
     '+location.pathname.replace(/^\\/LinkShell/i,"")+location.search+location.hash)</script>'
@@ -57,13 +57,13 @@ SWITCH_LABEL = {"zh": "中文", "en": "EN", "ja": "日本語"}
 META = {
     ("zh", "home"): {
         "title": "LinkShell | 手机远程控制 Claude Code、Codex 编程 Agent",
-        "description": "LinkShell 让 Claude Code、Codex、Gemini CLI 等编程 Agent 留在电脑上运行，你在 iPhone、Android、手表或锁屏上看进度、审批、插话；还能远程控制 Mac 桌面，用融合模式把另一台 Mac 的应用开在这台 Mac 上。端到端加密，可自建网关。",
+        "description": "LinkShell 让 Claude Code、Codex、Gemini CLI 等编程 Agent 留在电脑上运行，你在 iPhone、Android 或手表上看进度、审批和插话。还能远程控制 Mac 或 Windows，并用融合模式打开另一台电脑的应用。端到端加密，可自建网关。",
         "keywords": "LinkShell, 手机远程控制 Claude Code, Codex 手机, 编程 Agent, AI 编程助手, 远程桌面, Mac 远程控制, 融合模式, Mac 应用串流, 远程终端, iOS, Android, 端到端加密, 自建网关",
         "image_alt": "LinkShell 首页：离开电脑，Agent 接着干，手机上收到 Claude 的审批请求",
     },
     ("zh", "docs"): {
         "title": "LinkShell 文档 | 安装、连接手机、自建网关",
-        "description": "LinkShell 文档：安装 Mac / Windows 桌面 App 或 CLI，启动 Host，用官方网关或自建网关连接手机，远程桌面，在终端里用 linkshell claude / codex 接力，以及常见问题。",
+        "description": "LinkShell 文档：安装 Mac / Windows 桌面 App 或 CLI，启动 Host，用局域网、官方网关或自建网关连接手机，远程桌面，在终端里用 linkshell claude / codex 接力，以及常见问题。",
         "keywords": "LinkShell 文档, LinkShell 安装, 自建网关, linkshell claude, linkshell codex, 远程桌面, 连接手机",
         "image_alt": "LinkShell：在手机上继续电脑里的编程 Agent",
     },
@@ -75,13 +75,13 @@ META = {
     },
     ("en", "home"): {
         "title": "LinkShell: Control Claude Code and Codex from Your Phone",
-        "description": "Your local Claude Code, Codex, terminal, localhost previews, and 120fps Mac screen — end-to-end encrypted in your pocket. Approve from the Lock Screen or Apple Watch, steer mid-turn, or self-host the relay free.",
+        "description": "Follow Claude Code and Codex from your phone, with a terminal, localhost previews and remote desktop control for Mac and Windows. Steer mid-turn or self-host the encrypted gateway.",
         "keywords": "LinkShell, Claude Code mobile, Codex on phone, remote control coding agent, AI coding agent, remote desktop, remote Mac, Fusion Mode, remote Mac apps, remote terminal, iOS, Android, end-to-end encryption, self-hosted gateway",
         "image_alt": "LinkShell's home page: leave your desk, your agents keep going, with a request from Claude on the phone",
     },
     ("en", "docs"): {
         "title": "LinkShell Docs: Install, Connect Your Phone, Self-Host",
-        "description": "Install LinkShell on Mac, Windows or Linux, connect your phone through the official or a self-hosted gateway, and hand off Claude Code and Codex sessions.",
+        "description": "Install LinkShell on Mac, Windows or Linux, connect your phone over local Wi-Fi or through a gateway, and hand off Claude Code and Codex sessions.",
         "keywords": "LinkShell docs, install LinkShell, self-hosted gateway, linkshell claude, linkshell codex, remote screen, pair phone",
         "image_alt": "LinkShell: follow the coding agents on your computer from your phone",
     },
@@ -256,7 +256,6 @@ def structured_data(lang: str, view: str, page: str) -> dict:
     meta, here = META[(lang, view)], url(lang, view)
     org = {"@id": BASE + "#organization"}
     software_id = BASE + "#software"
-    store_url = APP_STORE if lang == "zh" else APP_STORE_ANY
     graph = [
         {
             "@type": "Organization",
@@ -267,7 +266,7 @@ def structured_data(lang: str, view: str, page: str) -> dict:
             "sameAs": [
                 GITHUB,
                 PRODUCT_HUNT,
-                store_url,
+                APP_STORE,
                 "https://www.itool.tech/en",
                 "https://stupidmirror.itool.tech/",
             ],
@@ -316,7 +315,6 @@ def structured_data(lang: str, view: str, page: str) -> dict:
         buy = f"https://www.itool.tech/{'zh' if lang == 'zh' else 'en'}/pro?product=linkshell&{'method=creem&' if lang != 'zh' else ''}checkout="
         buy_bundle = f"https://www.itool.tech/{'zh' if lang == 'zh' else 'en'}/pro?product=bundle&{'method=creem&' if lang != 'zh' else ''}checkout=yearly"
         currency, monthly_price, yearly_price, bundle_price = ("USD", "12", "99", "199") if lang != "zh" else ("CNY", "9.9", "49", "99")
-        store_url = APP_STORE if lang == "zh" else APP_STORE_ANY
         graph.append({
             "@type": "SoftwareApplication",
             "@id": software_id,
@@ -326,7 +324,7 @@ def structured_data(lang: str, view: str, page: str) -> dict:
             "operatingSystem": "iOS, Android, macOS, Windows, Linux",
             "url": site("home"),
             "downloadUrl": site("docs") + "#d-install",
-            "installUrl": store_url,
+            "installUrl": APP_STORE,
             "softwareHelp": {"@type": "CreativeWork", "url": site("docs")},
             "image": BASE + LANGS[lang]["og_image"],
             "screenshot": [BASE + p for p in ("assets/promo/clip-follow.jpg", "assets/promo/lock-screen.jpg", "assets/promo/clip-queue.jpg", "assets/promo/clip-screen.jpg")],
@@ -350,17 +348,16 @@ def structured_data(lang: str, view: str, page: str) -> dict:
             ],
         })
     if view == "home":
-        store_url = APP_STORE if lang == "zh" else APP_STORE_ANY
         graph.append({
             "@type": "MobileApplication",
             "@id": BASE + "#ios-app",
             "name": "LinkShell",
             "operatingSystem": "iOS 16.4 or later",
             "applicationCategory": "UtilitiesApplication",
-            "installUrl": store_url,
-            "url": store_url,
+            "installUrl": APP_STORE,
+            "url": APP_STORE,
             "isPartOf": {"@id": software_id},
-            "offers": {"@type": "Offer", "price": "0", "priceCurrency": "CNY" if lang == "zh" else "USD"},
+            "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
         })
         film = FILM[lang]
         still_alt = re.search(r'<img src="[^"]*film[^"]*"[^>]*alt="([^"]*)"', page)
@@ -455,7 +452,6 @@ def build(source: str, lang: str, view: str) -> str:
     if lang != "zh":
         # English stills (Japanese pages have none of their own).
         page = re.sub(r'(src|srcset)="([^"]*)" data-en="([^"]*)"', r'\1="\3"', page)
-        page = page.replace(APP_STORE, APP_STORE_ANY)
     else:
         page = re.sub(r' data-en="[^"]*"', "", page)
     # Rewrite all internal page links to root-relative paths (/docs/, /en/docs/, ...) so
@@ -559,12 +555,30 @@ def page_images(page: str, lang: str) -> list:
     return found
 
 
-def main() -> None:
-    source = (SITE / "index.src.html").read_text(encoding="utf-8")
-    mobile = json.loads((SITE / "mobile-release.json").read_text(encoding="utf-8"))
-    version = mobile["version"]
+def release_version(version: str) -> tuple:
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-        raise SystemExit("invalid mobile release version")
+        raise ValueError(f"invalid Android release version: {version}")
+    return tuple(map(int, version.split(".")))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--android-version", metavar="X.Y.Z", help="Sync a published Android APK into the download links")
+    args = parser.parse_args()
+
+    source = (SITE / "index.src.html").read_text(encoding="utf-8")
+    mobile_path = SITE / "mobile-release.json"
+    mobile = json.loads(mobile_path.read_text(encoding="utf-8"))
+    version = mobile["version"]
+    try:
+        current = release_version(version)
+        # Retrying an older release should not send website visitors to an older APK.
+        if args.android_version and release_version(args.android_version) > current:
+            version = args.android_version
+    except ValueError as error:
+        parser.error(str(error))
+
+    source = source.replace("{{IOS_APP_STORE}}", APP_STORE)
     source = source.replace("{{ANDROID_APK}}", f"{GITHUB}/releases/download/v{version}/LinkShell-{version}.apk")
     sitemap = SITE / "sitemap.xml"
     previous = dict(re.findall(r"<loc>([^<]*)</loc>.*?<lastmod>([^<]*)</lastmod>", sitemap.read_text(encoding="utf-8"), re.S)) if sitemap.exists() else {}
@@ -596,6 +610,9 @@ def main() -> None:
     print(f"wrote {sitemap.relative_to(SITE.parent.parent)} ({len(entries)} pages)")
     (SITE / "404.html").write_text(NOT_FOUND.replace("{redirect}", GITHUB_PAGES_REDIRECT), encoding="utf-8")
     print("wrote docs/site/404.html")
+    if mobile["version"] != version:
+        mobile["version"] = version
+        mobile_path.write_text(json.dumps(mobile, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -1,19 +1,19 @@
 # 融合模式：架构与协议（v2）
 
-> 2026-11-15 设计并开始实现，分支 `fusion-arch-v2`。本文是融合模式的唯一规格：消息以 `packages/wire/src/fusion.ts` 的 schema 和 `packages/wire/test/fixtures/fusion/` 的样例为准，Swift 与 TypeScript 两端都对同一组样例做测试。协议与 0.10.10x 的融合两端**不兼容**，两台电脑都要升级。
+> Fusion v2 于 2026-11-15 开始实施。消息以 `packages/wire/src/fusion.ts` 的 schema 与 `packages/wire/test/fixtures/fusion/` 的样例为准。使用当前桌面版时，两端会协商平台和功能。
 
 ## 1. 目标
 
 一台电脑（**本地端**）把另一台电脑（**远端**）上的应用窗口显示成自己的窗口：每个远端应用在本地的 Dock / 任务栏、⌘Tab / Alt-Tab 里是一个独立应用。
 
-现在只有 Mac → Mac。v2 要做到：
+### 平台支持
 
 | 本地端 \ 远端 | macOS | Windows |
 | --- | --- | --- |
-| macOS（LinkShell.app hub + 每应用 Stub） | 已有 | 已实现，待实机验证（§8.2、§8.3） |
-| Windows（Electron 窗口） | 已实现，待实机验证（§8.1） | 已实现，待实机验证 |
+| macOS（LinkShell.app hub + 每应用 Stub） | 支持 | 预览，曾在 0.10.106 的 Windows 发送链路验证窗口显示 |
+| Windows（Electron 窗口） | 预览 | 预览 |
 
-因此协议不能再携带只有 macOS 才有的概念作为必填项；平台差异通过握手里的 `platform` 和 `features` 表达。
+平台能力由握手中的 `platform` 和 `features` 表达。跨平台剪贴板、多个显示器和新版 Windows 媒体路径的设备验证范围见 §8.4 和 §8.5。
 
 ## 2. v1 的问题（2026-11-15 盘点）
 
@@ -178,9 +178,9 @@ TCP + TLS 1.2 PSK（identity `linkshell-fusion-v1`，key = HMAC-SHA256(token, `l
 - **映射**：`wopen.stream` 和 `rtc {t:"streams"}` 给出 `{k, mid}`，本地按 transceiver 的 `mid` 把解码帧交给对应窗口。
 - **重协商**：流增减时远端重新 offer（合并 50 ms 内的变化）。本地只回 answer，从不主动 offer。
 - **码率**：所有流共享一个带宽估计；每个发送端按焦点设置 `maxBitrateBps`、`maxFramerate` 和 `networkPriority`（聚焦窗口 60/120 fps 高优先级，其他 30 fps，弹出层空闲时 2 fps）。
-- **静止窗口**：Windows 的窗口截取（Windows.Graphics.Capture）只在窗口变化时出帧，一个不动的窗口之后不会再有关键帧。Node 远端保留每个流自上一个关键帧以来的全部访问单元（最多 240 个、8 MB），接收方刚连上、收到 PLI 或者刚拿到这个流的 `mid` 时整段重发一次（每个流每秒最多一次），本地于是看到窗口现在的样子。
-- **编码名**：SDP 里写 `H264`。libwebrtc 按 offer 里的写法应答，再按这个名字找解码器，大小写敏感：werift 默认的 `h264` 在 Mac 的解码器工厂里找不到，每一帧都交给了什么也不做的解码器，画面永远不来（0.10.106 的 Windows 远端与远程桌面都是这样）。Mac 的接收端收到 offer 时把编码名改回规范写法，兼容旧的 Windows host。
-- **裁剪元数据**：仍放在 H.264 SEI 里随帧传（窗口位置、裁剪、`ack`），v2 在数组末尾加了窗口 id（第 15 个元素）：transceiver 回收给下一个窗口时，本地据此丢掉上一个窗口残留的帧。
+- **静止窗口。** Windows 原生发送端在连接就绪时补发最新帧。旧 werift 路径保留从关键帧开始的一段访问单元，在接收端刚连上或请求恢复时重发。
+- **编码协商。** 当前 Windows 使用原生 libwebrtc。Mac 接收端也会规范旧 Windows Host 的 `h264` SDP 编码名，使其能找到对应解码器。
+- **裁剪元数据。** 窗口位置、裁剪和 `ack` 放在视频 SEI 中。v2 在数组末尾加了窗口 id（第 15 个元素），本地据此识别 transceiver 回收前残留的帧。
 
 ### 5.2 `rtc` 消息
 
@@ -231,15 +231,15 @@ TCP + TLS 1.2 PSK（identity `linkshell-fusion-v1`，key = HMAC-SHA256(token, `l
 
 `ScreenSession` 已去掉全部融合分支，只服务普通屏幕共享。
 
-host：`fusion.ts` 的 `fusionPlatform()` 决定本机能当哪种远端；`fusion.start` 返回 `proto` 与 `platform`。Windows 远端尚未实现，`fusion.start` 返回明确的「还在开发中」。
+Host 用 `fusion.ts` 的 `fusionPlatform()` 识别远端平台，`fusion.start` 返回 `proto` 与 `platform`。Windows 实现见 §8。
 
-桌面端：`fusion-store` 在拉起 hub 之前检查 `proto`；hub 报告 `reconnecting` 时重新 `fusion.start` 拿新 token，交给已在运行的 hub 以 `resume` 接回。主进程里 hub 的启动与查询（`startFusionMode`、`queryFusionSocket`）仍写在 `main.ts`，等 Windows 本地端实现时再抽成 `FusionHubDriver`。
+桌面端的 `fusion-store` 在拉起 hub 前检查协议版本。断线后重新调用 `fusion.start` 获取 token，通过 `resume` 将连接交回正在运行的 hub。平台实现由 `FusionHubDriver` 管理。
 
 ### 停止
 
 融合页「断开」与 ⌘K「结束融合模式」走同一条路径：桌面端让本地 hub 退出，hub 先发 `bye {reason:"user"}`，远端立即还原窗口、删除虚拟屏幕、恢复 Dock。hub 若已不在，远端在 30 秒宽限期后自行结束。远端菜单栏的「结束融合」发 `bye {reason:"user"}` 给本地，本地 hub 退出并显示原因。
 
-## 7. 实施顺序与状态
+## 7. 初版实施记录（2026-11-15）
 
 1. 协议规格、schema 与样例 —— 完成。
 2. Swift 拆文件 —— 完成。
@@ -247,7 +247,7 @@ host：`fusion.ts` 的 `fusionPlatform()` 决定本机能当哪种远端；`fusi
 4. 生命周期：窗口还原、远端状态项、宽限期与 resume、本地断线不关窗口、统一停止入口 —— 完成。
 5. 一条 PeerConnection：`FusionMedia` / `FusionMediaReceiver`，`ScreenSession` 去掉融合分支 —— 完成。
 6. host 返回 `proto` / `platform`，桌面端检查版本并驱动 resume —— 完成；主进程 `FusionHubDriver` 留到第 7 步。
-7. Windows 本地端（Electron）与 Windows 远端（host + `LinkShell.Screen.exe --fusion`）—— 已实现，见 §8.5。
+7. Windows 本地端与远端已接入。当前实现见 §8.1 和 §8.2。
 
 第 2–5 步只做了单元测试（协议样例、纯逻辑、传输）和编译，**没有两台 Mac 的端到端验证**：一条 PC 的重协商与 transceiver 回收、resume、窗口还原、远端状态项都要实机确认。
 
@@ -268,19 +268,11 @@ host：`fusion.ts` 的 `fusionPlatform()` 决定本机能当哪种远端；`fusi
 
 ### 8.2 Windows 远端（被 Mac 或 Windows 使用）
 
-- **host 自己就是远端**：Windows 上 `FusionShare` 不启动单独进程，在 host 里开同一套 TLS-PSK 控制服务；WebRTC 用 werift（远程桌面已经在用），一条 PeerConnection，每个流一个视频 transceiver。
-- **`LinkShell.Screen.exe --fusion`**：窗口枚举与变化（EnumWindows，约 30 Hz：位置、标题、所属进程与 AppUserModelID、是否最小化 / 隐藏 / 工具窗口 / 弹出菜单），应用目录（`shell:AppsFolder`），图标，启动（`shell:AppsFolder\<AUMID>`），退出（`WM_CLOSE`，强制时结束进程），缩放（`SetWindowPos`），聚焦（`SetForegroundWindow`），关闭（`WM_CLOSE`），标题栏按钮（`DWMWA_CAPTION_BUTTON_BOUNDS`），输入（`SendInput`，先把目标窗口切到前台）。与 host 之间是标准输入输出上的 JSON 行，与远程桌面的组件一样。
-- **窗口属于哪个应用**：窗口按目录里的应用 id 归到被启动的应用，对不上就不显示（本地看到应用「运行中」却没有窗口；与电脑快慢无关，没有超时）。目录自动排除 LinkShell 自身与它生成的 `LinkShell.Fusion.*` 快捷方式；同一可执行文件有多个快捷方式时，不带启动参数的主程序优先于 `_crx_` / 带参 PWA 快捷方式，虚拟目录项还回退读取注册表 `App Paths`。归属依次看：窗口自己的 AppUserModelID 已被融合 → 已融合进程及其子进程（或 `Chrome.<配置>` 这类基础前缀已被融合，解决选完用户资料后新窗口换 id 的问题）→ 目录中已有的窗口/进程 AppUserModelID 或可执行文件映射 → 启动时学到的别名（首个窗口出现后仍继续观察 30 秒，覆盖启动器/资料选择器交接；已在运行并被拉到前台的窗口同样接管）。Windows 应用在切换窗口（如资料选择器关闭、主窗口稍后出现）期间有 2 秒退出缓冲，避免误发 `app.exited` 把本地 Stub 提前关掉。还不行的：已经在后台运行、点了之后窗口又不到前台的应用；以管理员身份运行的应用（读不到进程，也截不到）。
-- 关闭的窗口流如果还有排队没发完的包，不再发：它的 transceiver 可能已经给了新窗口，旧包会夹在新窗口的包中间。
-- **帧的交付**：ffmpeg 的输出是 AVI 块流（每帧带长度，host 请求时），不是原始 H.264：一帧读完就交出，不等下一帧。见 `screen-realtime.md` §10.1。
-- **截取**：每个窗口一个 ffmpeg：`gfxcapture=hwnd=<h>:capture_border=1:capture_cursor=0:width=W:height=H:resize_mode=crop:max_framerate=60`（FFmpeg 8.1 起有，随包的就是 8.1），之后走远程桌面同样的硬件 H.264 编码器选择。有的驱动拒绝零拷贝路径（Intel UHD 615：`vpp_qsv` 建帧池失败），每次都要先失败一次再走 CPU 转换，在小电脑上多花一秒；助手程序把成功的路径报给 host（`[video] encoder=… path=native|compatible`），host 记住并通过 `LINKSHELL_WINDOWS_VIDEO_HINT` 让下一次先试它。`capture_border=1` 截整个可见窗口（含标题栏，不含不可见的缩放边框）；画布固定为窗口所在显示器的大小，窗口在左上角，缩放窗口不必重启编码器。host 在每一帧前插入与 Mac 相同格式的 SEI。
-- **弹出菜单、下拉框、提示**：在 Windows 上是独立的顶层窗口。每块显示器一路 ddagrab 流作为 `d<i>`，SEI 列出其中的弹出窗口；本地按 `offset` 把它们放在父窗口旁边。
-- **坐标**：远端没有虚拟屏幕，窗口留在原地。本地位置由本地决定，远端记住每个窗口最后一次 `place` 的本地位置，用于 `wopen` / `layout`；只同步尺寸：本地点数 × 远端显示器缩放 = 远端像素。
-- **features**：`clipboard`（文字与图片，没有 RTF）；没有 `keys`（按键按名字输入）、`menubar`、`dockmenu`、`virtual-displays`。
-- **剪贴板**：助手程序在它的 STA 线程上每 0.5 秒看一次 `GetClipboardSequenceNumber`；前台窗口属于已融合的应用时，把变化读成文字和 PNG（`Clipboard.GetImage` 转码）发给 host，写入对方发来的内容后记下序号，不回送。带 `ExcludeClipboardContentFromMonitorProcessing` 的内容（密码管理器）不读。host 只在本地端声明了 `clipboard`、并且用户进过一次窗口（第一个 `focus`）之后才转发，两个方向都是，与 Mac 相同；上限同样是 8 MiB。给助手程序的一行超过 64 KB 时只有 `{"t":"clip"` 开头的才收。
-- **助手程序的节奏**：输入一到就处理（不再等 33 ms 的窗口轮询）；没有已融合的应用时每 0.5 秒才看一次窗口；每个窗口属于哪个应用缓存 1.5 秒，目录整份建好后再换上（半份目录会把已经在运行的应用永久认成它的可执行文件）；对别的进程的窗口用 `SWP_ASYNCWINDOWPOS` 和 `ShowWindowAsync`，一个没有响应的应用不会卡住所有窗口。助手程序退出后 host 重新启动它，间隔逐次加倍到 30 秒。
-- **编码器结束**（窗口所在显示器变了、锁屏、一次截取失败）：host 把这一路重新启动，间隔 0.5 秒起逐次加倍，连续 5 次都撑不过 20 秒才报错；此前是只提示一次，窗口一直空白。offer 10 秒没有 answer 时重新发，不再卡住之后所有窗口。
-- **限制**：锁屏、UAC 安全桌面时不可用；窗口重叠时，只有前台窗口的悬停是准的（一操作就切到前台）；显卡同时硬件编码的路数有限，非聚焦窗口降到 30 fps，超过上限时只编码最近使用的几个窗口。
+- **控制与窗口信息。** Host 提供 TLS-PSK 控制连接。`LinkShell.Screen.exe --fusion` 通过标准输入输出交换窗口列表、应用目录、图标、位置、输入、光标与剪贴板。它运行在用户的交互式桌面。普通远程桌面的可选系统服务另见 [Windows 桌面说明](../windows-desktop.md#屏幕与控制)。
+- **窗口归属。** 助手优先匹配窗口的 AppUserModelID，随后检查已融合的进程及其子进程、已知的可执行文件映射和启动时学到的别名。应用目录排除 LinkShell 自身和已生成的 Fusion 快捷方式。
+- **原生媒体。** `LinkShell.Media.exe` 用 WGC 或 DXGI 采集，通过 Media Foundation 与 libwebrtc 发送。每个会话一条 PeerConnection，窗口和显示器各用一个视频 transceiver。弹出菜单和提示使用显示器流的 SEI 元数据裁剪。旧 FFmpeg/werift 路径留给使用该运行时的兼容环境。
+- **输入与光标。** 键鼠事件按流键送到远端交互窗口，光标形状通过 `shape` 通道更新。本地移动窗口时会同步目标尺寸；Windows 远端窗口保留在自己的显示器上。原生窗口流同时最多六路。
+- **剪贴板。** 两端协商 `clipboard`（文本和 PNG）及 `file-clipboard`（文件）。用户聚焦融合窗口后开始同步。Windows 文件列表使用系统剪贴板格式，接收端将文件放在隔离暂存目录。文本与图片受 8 MiB 上限约束，文件传输总量上限为 50 MiB。跨机组合仍以 §8.4 的验证范围为准。
 
 ### 8.3 Mac 本地端显示 Windows 窗口
 
@@ -291,7 +283,7 @@ host：`fusion.ts` 的 `fusionPlatform()` 决定本机能当哪种远端；`fusi
 ### 8.4 验证
 
 - **模拟对端**：TS 写的参考实现能扮演远端或本地，单机跑握手、窗口、画面、输入。Windows 本地端在 Mac 上就能对着它测。
-- **Windows CI**：在 Windows runner 上对真实窗口（记事本）跑 Windows 远端：列出应用、启动、收到 `wopen`、视频轨道有帧、点击后窗口状态变化。
+- **Windows CI。** 桌面发布包含 x64、ARM64 的原生组件编译和媒体引擎自检。真实窗口的目录、启动、尺寸和关闭由 Windows Fusion 测试覆盖。
 - **实机**：两台电脑的组合（Mac↔Windows、Windows↔Windows）、多显示器与缩放、输入法、快捷键、断线恢复、结束后窗口状态。
 
 ### 8.5 状态（2026-11-15）
@@ -312,9 +304,9 @@ host：`fusion.ts` 的 `fusionPlatform()` 决定本机能当哪种远端；`fusi
 - `packages/host/test/fusion-remote.test.ts`、`test/windows-fusion.test.ts` 与 Electron/Mac 单测：覆盖 `file-clipboard` 协商（50 MiB 上限、`512 KiB` 分块 `clip.file.start`/`clip.file.chunk`/`clip.file.end`、路径穿越防护与临时目录清理）、Windows 融合侧基于 `GetCursorInfo`/`GetIconInfo` 的光标形状同步与 STA 文件列表剪贴板，以及 Mac `NSPasteboard` 文件读写和 Swift `FusionProtocolTests`。
 - TLS-PSK 套件：Network.framework、OpenSSL 3.5、Electron 44 两两握手（每个套件逐一）。
 
-未验证（需要 Windows 实机或 Windows CI / 双机实测）：`LinkShell.Screen.exe`（原生 C++20 `apps/windows/media/src/helper/fusion_helper.cpp`）在 Windows 上的 CMake/MSVC 编译、Win32 光标捕获与 OLE STA 文件列表剪贴板、WGC 截取与硬件编码、`SendInput` 落点、任务栏 AppUserModelID 分组与开始菜单快捷方式、多显示器与缩放、双 Mac / Mac↔Windows 跨机 `file-clipboard` 整条路径。Windows CI 新增 `apps/windows/test/fusion.test.mjs`（记事本：目录、启动、窗口与标题栏、缩放、关闭）。
+后续实机验收包括新版原生媒体下的 Windows 双机与 Mac/Windows 跨机、光标和文件剪贴板、多显示器缩放、输入法和窗口关闭后的恢复。旧 0.10.106 的窗口显示结果是该版本的实机记录。
 
 Electron 本地端的剪贴板（`apps/desktop/src/main/fusion/clipboard.ts`）：除文字与 PNG 外，现支持 `file-clipboard`（读写 macOS `NSFilenamesPboardType` plist / `public.file-url` 与 Windows `CF_HDROP` / `FileNameW`）并隔离暂存接收文件；Electron 没有剪贴板变化计数，仍沿用窗口获焦检查与驻留摘要对比。Windows 两侧的 RTF 仍未支持。
 
-已知限制：Windows 远端的每帧元数据（`ack`、窗口大小）是在 host 发出这一帧时取的最新值，不是截取时刻的值（Mac 远端用 4 ms 采样环按截取时间对齐），缩放过程中裁剪会有短暂错位；`MAX_WINDOW_STREAMS`（6）个窗口以上不再出画面，并提示一次。
+Windows 融合中的快速缩放可能短暂出现裁剪错位。一个会话同时提供最多六路窗口流，达到上限会在工作台提示。
 

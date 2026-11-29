@@ -1,46 +1,46 @@
-# 远程桌面技术架构：Mac → iOS、WebRTC 与兼容回退
+# 远程桌面架构：采集、接收与回退
 
-> 现状核对：2026-11-26，按当前源码梳理（详见文末 2026-11-26 全链路低延迟重构记录）。本文描述已实现的路径、配置和边界；不代表所有已安装版本均具备相同能力，也不把构建通过当作跨设备真机性能验收。
+> 现状核对日期为 2026-11-29。当前链路根据源码和桌面发布版本整理。各平台的构建及实机验证记录保留在文末。
 >
-> 主路线：**ScreenCaptureKit / WGC → 低延迟硬件 H.264 / HEVC → WebRTC 视频直连（默认关闭 FlexFEC，强制 0/0 playout-delay）→ 原生硬解 → Metal / SurfaceView / WebGPU 显示**。iOS / Android 的透明 WebView 保留工具栏、手势和光标；失败依次回退网页 WebRTC 和强制 RPC 字节流。
+> macOS 和 Windows 通过硬件 H.264/HEVC 及 WebRTC 发送画面。iOS 和 Android 优先走各自的原生接收器，界面由透明 WebView 提供。原生失败后依次尝试 WebView WebRTC 和 RPC 兼容流。
 
 ## 1. 组件与完整链路
 
-Windows 桌面端优先使用 DXGI Desktop Duplication → D3D11 GPU 缩放 → 硬件 H.264 → WebRTC 视频轨道，复用 Mac 的协商与四条输入/光标 DataChannel 协议。编码由安装包附带的 FFmpeg LGPL 共享运行库调用 AMF/NVENC/QSV 或硬件 Media Foundation 完成，Node Host 的 werift 发送 DTLS-SRTP；初始上限 1080p60，没有 HEVC、120 fps 或 FlexFEC。直连/编码失败时回到 JPEG → 加密字节通道 → Canvas，保留 GDI 兼容采集和 SendInput。需已解锁的交互桌面；实现差异、实测帧率与验收边界见 [Windows 桌面说明](../windows-desktop.md)。
+Windows 安装包内置 `LinkShell.Media.exe`。常规链路用 WGC 或 DXGI 采集，经 D3D11 和 Media Foundation 硬件 H.264/HEVC 编码，再由原生 libwebrtc 发送。旧 FFmpeg/werift 路径保留给显式配置了外部 FFmpeg 的环境。视频不可用时可通过 `LinkShell.Screen.exe` 提供 JPEG 兼容画面。安装可选系统控制服务后可在锁屏、UAC 安全桌面和高权限窗口上操作。详见 [Windows 桌面说明](../windows-desktop.md)。
 
 远程桌面有两条独立的 WebRTC 连接，不能把通用流的 `direct` 状态等同于视频轨道已经直连：
 
 | 连接 | 两端 | 承载内容 | 协商入口 |
 |---|---|---|---|
 | 通用数据连接 | Node Host（werift）↔ 客户端 | 端口预览、观看页 HTTP/WebSocket、兼容 H.264 字节流 | RPC `direct.offer`，客户端发 offer |
-| 屏幕媒体连接 | LinkShell.app（libwebrtc）↔ iOS 原生接收器或网页播放器 | 视频轨道，以及 `input` / `pointer` / `cursor` / `shape` 数据通道 | 观看服务 `/stream` 转发 SDP / ICE，Mac 发 offer |
+| 屏幕媒体连接 | LinkShell.app 或 LinkShell.Media.exe ↔ 原生接收器或网页播放器 | 视频、输入、光标及协商后的屏幕音频 | 观看服务 `/stream` 转发 SDP / ICE，由发送端发 offer |
 
 ```mermaid
 flowchart TB
   subgraph SIGNAL["连接、认证与信令"]
     CLIENT["手机 App / Web 客户端"] <-->|"端到端加密 RPC"| GATEWAY["Gateway：认证、配对、密文转发"]
     GATEWAY <-->|"端到端加密 RPC"| HOST["Node Host：screen.start、proxy.*、观看服务"]
-    HOST <-->|"Unix Socket：命令、SDP、ICE"| APP["LinkShell.app：权限与媒体会话"]
+    HOST <-->|"命令、SDP、ICE"| APP["Mac 或 Windows 原生媒体组件"]
     CLIENT <-.->|"独立 WebRTC DataChannel：通用字节流"| HOST
   end
   subgraph VIDEO["首选：屏幕媒体直连"]
-    CAPTURE["Mac ScreenCaptureKit：NV12 / IOSurface，无光标"] --> ENCODE["VideoToolbox：低延迟 H.264"]
-    ENCODE --> RTC["Mac libwebrtc：带宽估计、发送节奏、恢复"]
-    RTC ==>|"P2P 视频轨道 / DTLS-SRTP"| NATIVE["iOS 原生 WebRTC / VideoToolbox 解码"]
-    NATIVE --> MAILBOX["最新已解码帧单槽缓存"] --> METAL["纹理映射 / Metal / 显示时机调度"]
-    RTC ==>|"P2P 视频轨道 / DTLS-SRTP"| WEB["Android、浏览器、iOS 第一层回退：video"]
-    UI["WebView / 网页：手势、键盘、工具栏、本地光标"] <-->|"四条 DataChannel；iOS 经 WebKit → Swift"| INPUT["Mac Control：CGEvent 输入与光标同步"]
+    CAPTURE["Mac ScreenCaptureKit / Windows WGC、DXGI"] --> ENCODE["VideoToolbox 或 Media Foundation：H.264 / HEVC"]
+    ENCODE --> RTC["原生 libwebrtc：带宽估计、发送节奏、恢复"]
+    RTC ==>|"DTLS-SRTP 视频，直连优先"| NATIVE["iOS / Android 原生接收器"]
+    NATIVE --> DISPLAY["iOS Metal / Android SurfaceView"]
+    RTC ==>|"P2P 视频轨道 / DTLS-SRTP"| WEB["浏览器与移动端 WebView 回退"]
+    UI["WebView / 网页：手势、键盘、工具栏、光标"] <-->|"输入和光标 DataChannel"| INPUT["主机输入与光标同步"]
   end
   subgraph FALLBACK["兼容字节流"]
-    SOURCE["Mac：ScreenCaptureKit + VT；Linux：ffmpeg / x264"] --> PACER["Host：帧序号、ACK、丢帧、降档"]
-    PACER --> TRANSPORT["通用数据直连或加密 RPC 经网关"] --> CANVAS["WebCodecs：H.264 → Canvas"]
-    CANVAS -.->|"ACK / 输入经 Host；Mac 注入系统"| PACER
+    SOURCE["Mac H.264 / Windows JPEG / Linux H.264 或 JPEG"] --> PACER["Host：帧序号、ACK、丢帧、降档"]
+    PACER --> TRANSPORT["通用数据直连或加密 RPC 经网关"] --> CANVAS["WebCodecs 或 JPEG → Canvas"]
+    CANVAS -.->|"ACK 与输入经 Host"| PACER
   end
   APP -.->|"启动采集与协商"| CAPTURE
   RTC -.->|"视频路径失败"| SOURCE
 ```
 
-Mac 视频直连成功后，画面不经过 Node Host 或 Gateway。直连使用 ICE/STUN，没有部署 TURN；失败后的网关转发仍然存在，是现有加密 RPC 上的兼容字节流。
+视频走 ICE 选出的直连或 TURN 路径。网关配置 TURN 且客户端声明兼容时，TURN 中继 DTLS-SRTP 视频。视频轨道建立失败后，客户端可通过加密 RPC 接收兼容字节流。
 
 本功能与 [Computer Use 窗口预览](computer-use.md) 不同：后者用独立 helper 捕获目标窗口、传输可独立解码的图片，不提供这里的整屏视频轨道和人工控制。
 
@@ -49,9 +49,9 @@ Mac 视频直连成功后，画面不经过 Node Host 或 Gateway。直连使用
 1. 客户端通过已配对设备或同账号身份连接 Host。Gateway 认证双方，Host 再检查设备授权。
 2. `screen.start` 枚举显示器，返回 `{port, token, displays}`。Host 只在 `127.0.0.1` 上提供观看 HTML 和 `/stream` WebSocket；每次 start 生成新的随机 token，旧 URL 不再通过授权。
 3. 手机用 `forwardPort` 在自己的回环地址提供入口，经 `HostStreams` 转到 Host。新流可走通用 DataChannel 或 RPC。Web 客户端通过 `proxy.*` 读取同一页面，装入隔离 iframe，用限于该端口的 WebSocket 桥接转发。
-4. 原生 iOS 接收器或网页播放器请求 `/stream?video=1`。Host 通过 Unix Socket 向 Mac 发送 `rtc.open`；Mac 发 offer，接收端发 answer，双方交换 ICE 候选。
+4. 原生接收器或网页播放器请求 `/stream?video=1`。Host 联系 macOS 或 Windows 媒体组件，媒体发送端发 offer，接收端发 answer，双方交换 ICE 候选。
 5. 媒体连接建立后，视频走加密轨道；输入与光标走该连接旁的四条 DataChannel。观看服务 socket 继续负责信令、控制授权状态和生命周期。
-6. 支持会话配置的 Host / Mac helper 在切换显示器、视频宽度或帧率上限时保留媒体连接，只调整采集。客户端离开屏幕页后暂停采集与输入，最多保留两分钟；期间返回复用同一接收器与连接。断线、后台、换电脑或换账号等情况会释放，详见下节。屏幕由后来的观看者接手，不支持多人同时观看同一服务会话。
+6. 支持会话配置的 Host 和媒体组件 在切换显示器、视频宽度或帧率上限时保留媒体连接，只调整采集。客户端离开屏幕页后暂停采集与输入，最多保留两分钟；期间返回复用同一接收器与连接。断线、后台、换电脑或换账号等情况会释放，详见下节。屏幕由后来的观看者接手，不支持多人同时观看同一服务会话。
 
 信令仍然依赖 Host 连接；已经打通视频并不意味着可以永久脱离 Host/Gateway 的会话管理。
 
@@ -73,7 +73,7 @@ Mac 视频直连成功后，画面不经过 Node Host 或 Gateway。直连使用
 
 ### 2.2 能力协商、配置确认与输入代次
 
-Host 在已经授权的 `/stream` socket 上发送 `{session:{t:"capabilities",…}}`：版本 1、`configure`、`pause` 和 `retainMs:120000`。视频路径只有在 Mac helper 报告 `videoReconfigure:true` 时才声明支持。客户端通过 `screen.configure` 发送完整目标状态：`requestId`、`display`、`width`、`maxFps` 和 `paused`；`maxFps` 可省略。宽度接受 640–3840 的整数或数字字符串，`native` 仍受 3840 上限约束。
+Host 在已经授权的 `/stream` socket 上发送 `{session:{t:"capabilities",…}}`：版本 1、`configure`、`pause` 和 `retainMs:120000`。视频路径在媒体组件报告 `videoReconfigure:true` 时声明支持。客户端通过 `screen.configure` 发送完整目标状态：`requestId`、`display`、`width`、`maxFps` 和 `paused`；`maxFps` 可省略。宽度接受 640–3840 的整数或数字字符串，`native` 仍受 3840 上限约束。
 
 Host 验证、合并并串行应用配置。Mac 用 `rtc.configure` 调整采集与控制目标，完成后返回 `rtc.configured`；Host 才向客户端发送 `{session:{t:"configured",…}}`，包含实际宽高、帧率上限、暂停状态与 `generation`。快速连续切换以最新目标为准，过时异步回调不能重新启动采集或恢复输入。无效设置返回关联请求的错误，不要求拆掉仍健康的 PC。
 
@@ -120,9 +120,9 @@ H.264 能力同时提供 Constrained High（`640c`）和 High（`6400`），均�
 Mac 使用未修改上游的 stasel/WebRTC M154 预编译框架。libwebrtc 负责媒体带宽估计、发包节奏、反馈、NACK/RTX 和关键帧恢复。视频经 DTLS-SRTP 加密；数据通道使用 WebRTC 自身的加密传输。
 
 - 默认启用 `WebRTC-ForceSendPlayoutDelay=min_ms:0,max_ms:0`，提示接收端尽快呈现；提示不消除组包、参考帧依赖、解码和系统呈现时间。
-- 默认启用 FlexFEC 广告与发送能力。只有 answer 接受对应 codec 且 offer 有 FEC-FR 保护组，才记为 `negotiated`；未接受时继续 H.264 与 NACK/RTX。
+- 当前默认关闭 FlexFEC。启用实验开关并获得两端协商后才发送 FEC。默认恢复路径使用 NACK/RTX。
 - 协商成功、收到保护包、实际恢复丢包、减少冻结是四层不同的证据。现有回环只证明前两层，不能代替手机弱网验收。
-- ICE 持续收集候选，但 Wi-Fi/蜂窝切换能否恢复仍需设备测试。当前没有 TURN。
+- ICE 持续收集候选，可尝试已配置的 TURN。Wi-Fi 与蜂窝切换后的恢复效果仍需设备测试。
 
 ## 4. iOS 原生接收与显示
 
@@ -208,24 +208,25 @@ LinkShell.app（`ScreenMatch.swift`）建一块同样点数的虚拟屏幕（查
 |---|---|---|
 | iOS，原生模块可用 | 原生 WebRTC → Metal | WKWebView WebRTC → 强制 RPC 字节流 → WebCodecs / Canvas |
 | iOS，原生模块不可用 | WKWebView WebRTC | 强制 RPC 字节流 → WebCodecs / Canvas |
-| Android | WebView WebRTC | 原通用转发路径上的 WebCodecs / Canvas |
+| Android，原生模块可用 | 原生 WebRTC → MediaCodec / SurfaceView | WebView WebRTC → 强制 RPC 字节流 → WebCodecs / Canvas |
+| Android，原生模块不可用 | WebView WebRTC | 强制 RPC 字节流 → WebCodecs / Canvas |
 | Web | 隔离 iframe 内 WebRTC | 原通用转发路径上的 WebCodecs / Canvas |
 | Mac 桌面版（Electron） | 独立原生 WebRTC / VideoToolbox 进程 → IOSurface Mach 共享 → 窗口内 Metal | 静默重试两次；仍因直连 / 网络失败时改用工作台页面内接收端（WebRTC `<video>`，再退到同一 socket 上的 H.264 / JPEG）；其余错误报错并提供重试 |
 | Windows 桌面版（Electron） | 工作台页面内的接收端，`<video>` 直接播放视频轨道 | 同一 socket 上的 H.264 / JPEG → WebCodecs / Canvas |
 
-iOS 最后一步用 `direct:false` 重新建立该屏幕转发并关闭视频轨道请求，不再依赖通用 DataChannel；其他流不受影响。经网关连接时这一步走加密中继，开发直连 Host 时则走其 RPC 连接。两分钟内返回保留的会话会继续当前播放路径；手动重试或更换 Host 连接重新选择起始路径，过时失败回调不会跳过下一条路径。原生首次无画面等待为 25 秒，之后尝试记录 ICE 诊断并失败回退；持续断开超过 4 秒会失败。主动暂停期间不计算首次无画面的等待。
+iOS 和 Android 最后一步用 `direct:false` 重新建立该屏幕转发并关闭视频轨道请求，不再依赖通用 DataChannel；其他流不受影响。经网关连接时这一步走加密中继，开发直连 Host 时则走其 RPC 连接。两分钟内返回保留的会话会继续当前播放路径；手动重试或更换 Host 连接重新选择起始路径，过时失败回调不会跳过下一条路径。原生首次无画面等待为 25 秒，之后尝试记录 ICE 诊断并失败回退；持续断开超过 4 秒会失败。主动暂停期间不计算首次无画面的等待。
 
-Mac / Linux 的 H.264 字节流回退在 WebCodecs 不可用时会提示升级系统，不能承诺所有浏览器均可完成兼容回退。Windows 标准查看器直接使用 JPEG / Canvas，不要求 WebCodecs；iOS 原生接收尝试仍需先回退到 WebView。
+Mac / Linux 的 H.264 字节流回退在 WebCodecs 不可用时会提示升级系统，不能承诺所有浏览器均可完成兼容回退。Windows 标准查看器直接使用 JPEG / Canvas，不要求 WebCodecs；移动端原生接收按上表先回退到 WebView。
 
 | 主机 | 采集与编码 | 控制 |
 |---|---|---|
 | Apple silicon / Intel Mac，macOS 13+ | 主路径与回退均由 LinkShell.app 完成，无需 ffmpeg | 录屏权限 + 辅助功能权限 |
-| Linux | ffmpeg `x11grab` + libx264，仅兼容路径，需要 X11/DISPLAY | 只看，无输入控制 |
-| Windows 10 1809+ / Windows 11 x64 | DXGI / GPU 缩放 → 硬件 H.264 → WebRTC，目标最高 1080p60；失败回退到 JPEG / Canvas | 独立 DataChannel → SendInput，需已解锁的普通用户桌面；不支持 UAC 安全桌面及高权限窗口 |
+| Linux | X11 通过 FFmpeg。兼容 Wayland 会话可通过 `wf-recorder` 或 GStreamer 等工具采集。输出为 H.264 或 JPEG 兼容流 | X11 可使用 `xdotool`。Wayland 根据已安装工具与桌面能力使用 `dotool`、`ydotool` 或 `wtype`。控制范围由输入后端决定 |
+| Windows 10 1809+ / Windows 11，x64 或 ARM64 | WGC/DXGI → Media Foundation H.264/HEVC → 原生 WebRTC，失败时可回退 JPEG / Canvas | 常规交互桌面通过 DataChannel 与 SendInput 控制。可选系统控制服务支持锁屏、UAC 和高权限窗口 |
 
 Mac 安装包采用 Universal Binary：主程序与 WebRTC 同时包含 `arm64` 和 `x86_64`，npm 接受 `arm64` / `x64`，macOS 自动选择本机架构。Intel 与 Apple silicon 使用相同的视频直连及中转回退路径；低延迟编码不可用时回退标准 H.264 编码器，不因此强制中转。Intel 的采集、硬件编码、输入控制与端到端性能仍需真机验收；x86_64 编译和 Rosetta 测试不替代这一步。
 
-Mac 兼容路径使用 `StreamCapture` / `StreamSession`，光标在画面里，编码帧经第二条 Unix Socket 送到 Host；Linux 用 ffmpeg。Host 再加关键帧标记和序号，客户端解码到 Canvas 后回 ACK；解码跳过的帧也会确认已消费，避免 Host 永久等它。拥堵时在发送前丢弃后续帧，恢复从关键帧开始，持续问题触发降档。
+Mac 兼容路径使用 `StreamCapture` / `StreamSession`，光标在画面里，编码帧经第二条 Unix Socket 送到 Host。Linux 按上表选择采集后端。Host 再加关键帧标记和序号，客户端解码到 Canvas 后回 ACK；解码跳过的帧也会确认已消费，避免 Host 永久等它。拥堵时在发送前丢弃后续帧，恢复从关键帧开始，持续问题触发降档。
 
 | 档位 | 最大宽度 | fps | 目标码率 | 码率 ceiling |
 |---|---:|---:|---:|---:|
@@ -465,13 +466,13 @@ Mac 回环新增按帧匹配的编码输入→解码观测：诊断模式在 H.2
 **读代码确认、影响较小的**
 
 - **裁剪过的帧（已改，2026-11-16）**：libwebrtc 自己降分辨率时会裁掉一行或一列。原来自有编码器遇到就退出：H.264 整通电话换成 stock 编码器，HEVC 直接停止（日志里 `the HEVC encoder stopped (a frame that is not a whole pixel buffer)`，出现过 1 次）。现在自己把那一块裁出来（`RTCCVPixelBuffer.cropAndScale`，缓冲池复用）继续编码；有单元测试（两种编码、裁出的像素位置），没有在真的降分辨率场景下跑过。
-- **Windows 发送端每帧多等一帧（已改，2026-11-16）**：原始 Annex-B 只说一帧从哪里开始，`H264AccessUnits` 要等到下一帧的分隔符才交出这一帧，60 fps 下固定约 16.7 ms，最后一帧永远交不出。现在 host 给助手程序 `LINKSHELL_VIDEO_FRAMED=1`，助手程序让 FFmpeg 写 AVI（`-bsf:v h264_metadata=aud=insert,setts=ts=N -f avi`）：同样的 Annex-B 字节，每帧一个带长度的 `00dc` 块，编出来就写；host 读到一帧的最后一个字节就交出。
+- **旧 Windows FFmpeg 链路每帧多等一帧（2026-11-16，历史记录）**：原始 Annex-B 只说一帧从哪里开始，`H264AccessUnits` 要等到下一帧的分隔符才交出这一帧，60 fps 下固定约 16.7 ms，最后一帧永远交不出。现在 host 给助手程序 `LINKSHELL_VIDEO_FRAMED=1`，助手程序让 FFmpeg 写 AVI（`-bsf:v h264_metadata=aud=insert,setts=ts=N -f avi`）：同样的 Annex-B 字节，每帧一个带长度的 `00dc` 块，编出来就写；host 读到一帧的最后一个字节就交出。
   - 选 AVI 的原因：IVF 和 multipart 拒绝 H.264；分片 MP4 要等下一帧才知道时长，自己就晚一帧；FLV、Matroska 要把参数集放到带外，会改变对硬件编码器的要求。AVI 不要求带外参数集，编码器的输出和原来逐字节相同。
   - `setts=ts=N`：AVI 用空块填时间上的空缺，空缺太长会报错退出，而窗口截取在画面不变时本来就不出帧。
   - 流的前四个字节是 `RIFF` 才按块读，所以旧助手程序配新 host、新助手程序配旧 host（不带这个环境变量）都照旧。容器的其余部分不解析：不在块上时就找下一个以分隔符开头的 `00dc`。
   - 助手程序判断「这个编码器出画面了」改为看到 `movi` 之后的字节：AVI 的头在第一帧之前就写出，不能算。
   - 本机实测（FFmpeg 7.1、libx264、每秒 2 帧）：原来每帧在 FFmpeg 写出后约 470 ms（一个帧间隔）才交出，8 帧只交出 7 帧；改后写出即交出，8 帧都交出。1.76 GB 经管道连续写出，没有分段、没有杂字节。融合的单机端到端测试（模拟远端改用同样的输出）8 项通过。**没有在 Windows 上跑过**：四种硬件编码器配 AVI 的实际输出、C# 的改动都没有验证。
-- Windows 每秒一个关键帧（`-g fps` 加 `force_key_frames`）、250 ms 码率缓冲、不带 playout-delay 扩展。
+- 旧 FFmpeg 兼容链路每秒一个关键帧（`-g fps` 加 `force_key_frames`）、250 ms 码率缓冲、不带 playout-delay 扩展。
 - Mac 查看端按显示链接每个刷新周期取最新一帧呈现，平均多等半个刷新周期（120 Hz 约 4 ms）；这是防撕裂的常规做法，不算短板。
 
 **观看页的剪贴板按钮（已改，2026-11-16）**：「粘贴到电脑」「从电脑复制」在手机 App 和直接打开观看页的浏览器里没有接收方：页面发 `clipboard.write` / `clipboard.read`（或告诉 App `clipboardWrite` / `clipboardRead`），host 的 `/stream` 和 App 都不处理，按钮提示「已同步」而什么都没发生（网页控制台走 RPC，是好的）。现在 host 在 `/stream` 上应答（`answerClipboard`：只对有控制权的查看端，文字，最多 10 万字符），页面不经桥接时一律走这条连接并按应答提示成功或失败；App 新增 `setDeviceClipboard`，把电脑的剪贴板写进手机。旧版 App 上「粘贴到电脑」随 host 升级即可用，「从电脑复制」要等新版 App（页面会先试浏览器自己的写入，多半不被允许）。有 host 与页面的单元测试，没有在手机上点过。
@@ -540,11 +541,11 @@ Mac 桌面恢复 `DesktopScreen.tsx` 的界面与信令桥接。`LinkShell --des
 
 ### 2026-11：全端屏幕音频、Android 原生接收、Windows 光标、Wayland 与局域网发现补齐
 
-- **屏幕音频传输（`audio` DataChannel + `?audio=1`）**：共享 `@linkshell/wire` `screen-audio.ts`（8 字节大端头，支持 Opus 与 48 kHz 立体声 PCM16）。Mac 端由 `ScreenCaptureKit` 采集并通过 `ScreenAudio.swift` 编码（优先 Opus、回退 PCM16）并在桌面原生端以 `AVAudioEngine` 播放；Windows 端由 `VideoCapture.cs --audio` 的 WASAPI loopback 采集并经 `windows-video.ts` 发往 `audio` DataChannel；Host `screen-viewer`（已按模块拆分为 `packages/host/src/screen-viewer/`）、`apps/web` 与 `apps/desktop-ui` 通过 WebCodecs `AudioDecoder` + Web Audio API 播放并提供静音开关；iOS 与 Android `link-screen` 原生模块分别通过 `AVAudioEngine` 与 `MediaCodec` + `AudioTrack` 解码播放。
+- **屏幕音频传输（`audio` DataChannel + `?audio=1`）**：共享 `@linkshell/wire` `screen-audio.ts`（8 字节大端头，支持 Opus 与 48 kHz 立体声 PCM16）。Mac 端由 `ScreenCaptureKit` 采集并通过 `ScreenAudio.swift` 编码（优先 Opus、回退 PCM16）并在桌面原生端以 `AVAudioEngine` 播放；Windows 原生引擎用 WASAPI loopback 采集，经 `audio` DataChannel 发送；Host `screen-viewer`（已按模块拆分为 `packages/host/src/screen-viewer/`）、`apps/desktop-ui` 通过 WebCodecs `AudioDecoder` + Web Audio API 播放并提供静音开关；iOS 与 Android `link-screen` 原生模块分别通过 `AVAudioEngine` 与 `MediaCodec` + `AudioTrack` 解码播放。
 - **Android 原生 `link-screen` 与三层回退**：`apps/client/modules/link-screen` 补齐 Android Kotlin 实现（`SurfaceViewRenderer` + `MediaCodec` 硬件解码 + 透明控制 `WebView`），`apps/client/src/screens/screen-screen.tsx` 对 Android 开放与 iOS 一致的「原生 WebRTC → WebView WebRTC → 强制 RPC 中继（`direct: false`）」三层自动回退。
-- **Windows 光标形状与 macOS 系统快捷键捕获**：Windows `Screen.cs` / `Fusion.cs` 捕获指针图形并同步至 `shape` DataChannel；macOS 桌面版新增受辅助功能、钥匙窗口与控件焦点门控的 `CGEventTap` 系统快捷键捕获开关（`SystemShortcutCapture.swift`），始终放行本地 `⌃⌘F` 与 `⌃⌥⌘Esc`，并在失焦/断开时立即销毁 tap 与释放修饰键。
+- **Windows 光标形状与 macOS 系统快捷键捕获**：Windows 原生组件捕获指针图形并同步至 `shape` DataChannel；macOS 桌面版新增受辅助功能、钥匙窗口与控件焦点门控的 `CGEventTap` 系统快捷键捕获开关（`SystemShortcutCapture.swift`），始终放行本地 `⌃⌘F` 与 `⌃⌥⌘Esc`，并在失焦/断开时立即销毁 tap 与释放修饰键。
 - **Linux Wayland 与纯 Node mDNS**：`packages/host/src/linux-screen.ts` 新增 Wayland 检测（`wf-recorder` / `gst-launch-1.0`）与 `xdotool` / `ydotool` / `dotool` / `wtype` 输入映射；`packages/host/src/mdns.ts` 内置零依赖 UDP 多播 `PureMdnsResponder`（Windows/Linux 原生，macOS 异常回退），移动端（iOS `NWBrowser` / Android `NsdManager`）与桌面端（`mdns-browser.ts`）可自动发现同局域网主机。
-- **验证边界（本轮仅完成单测与本地编译，以下仍待真机验收）**：Windows `.NET Framework 4.8` `csc.exe` 编译与 GPU/WASAPI/ARM64 实机、Android `expo prebuild` 后的完整 Gradle 构建与真机 MediaCodec/AudioTrack/NsdManager、iOS 真机屏幕音频与 `NWBrowser`/本地审批通知、Linux Wayland 实机捕获与输入、以及 Intel Mac 真机链路均尚未在物理目标设备上端到端实测。
+- **验证边界（本轮仅完成单测与本地编译，以下仍待真机验收）**：Windows 多硬件 GPU/WASAPI/ARM64 实机、Android `expo prebuild` 后的完整 Gradle 构建与真机 MediaCodec/AudioTrack/NsdManager、iOS 真机屏幕音频与 `NWBrowser`/本地审批通知、Linux Wayland 实机捕获与输入、以及 Intel Mac 真机链路均尚未在物理目标设备上端到端实测。
 
 ### 2026-11-26：全链路低延迟重构、移动端连接体验修复与实机回环对照
 

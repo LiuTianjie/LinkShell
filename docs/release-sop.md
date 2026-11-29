@@ -289,6 +289,12 @@ iOS 正式版默认打开实时活动远程推送（`LINKSHELL_LIVE_ACTIVITY_PUS
 
 README 和官网上的 Android 下载链接指向 GitHub 的 `releases/latest`：**最新的 Release 必须是带 APK 的 App 版本**。
 
+### 同步 Android 下载与官网
+
+已公开并上传 APK 后，批量发版脚本会更新官网的 Android 版本并重新生成页面。手动发版时，先在 Release 确认 APK 可下载，再在仓库根目录运行 `python3 scripts/build-site-pages.py --android-version X.Y.Z`。重跑旧版本会保留在线下载配置中的较新版本。
+
+提交并推送生成的 `docs/site` 文件后，GitHub Pages 自动部署。正式域名另外执行 `~/seos/deploy.sh linkshell`，它会使用同一份 APK 版本生成 Windows/WSL2、Watch 等专题页。验收中英文主站和专题页的 APK 链接。iPhone 正式版使用美区 App Store，TestFlight 使用单独的邀请和版本。
+
 ## 9. 提交 & 打 Tag
 
 ```bash

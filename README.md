@@ -18,8 +18,8 @@
 <p align="center">
   <a href="https://linkshell.itool.tech/en/">Website</a> ·
   <a href="https://linkshell.itool.tech/en/docs/">Docs</a> ·
-  <a href="https://apps.apple.com/cn/app/linkshell/id6761547516">iPhone</a> ·
-  <a href="https://github.com/LiuTianjie/LinkShell/releases/latest">Android</a> ·
+  <a href="https://apps.apple.com/us/app/linkshell/id6761547516">iPhone · U.S. App Store</a> ·
+  <a href="https://linkshell.itool.tech/en/docs/#d-mobile-download">Android</a> ·
   <a href="#install-on-your-computer">Mac</a> ·
   <a href="README_CN.md">简体中文</a>
 </p>
@@ -33,7 +33,7 @@ Claude Code, Codex and other coding agents keep running on your computer. From y
 
 Works with iPhone (including iPhone Duo), Apple Watch, Android and the browser, against macOS, Linux or Windows.
 
-Fusion Mode in the desktop app opens another computer's app windows alongside your local ones. Version 0.10.106 adds Fusion v2 with reconnect/resume and Windows support in preview. Both computers must upgrade; clipboard sharing is currently Mac-to-Mac only. See the [Fusion specification and validation limits](docs/v2/fusion.md).
+Fusion Mode opens remote app windows alongside your local ones, with reconnect and resume. Use current desktop versions at both ends. Windows Fusion is in preview. The two desktops negotiate text, image and file clipboard support. See the [Fusion specification and validation limits](docs/v2/fusion.md).
 
 ## What it does
 
@@ -57,7 +57,7 @@ Fusion Mode in the desktop app opens another computer's app windows alongside yo
   </tr>
 </table>
 
-- **Lock Screen and Apple Watch.** A Live Activity shows progress and pending requests, with Deny / Allow on the card (iOS 17+). The watch app follows sessions, answers simple requests and sends short replies, on its own connection or through the iPhone. See [Apple Watch](docs/v2/apple-watch.md) and [Live Activities](docs/v2/live-activity.md).
+- **Lock Screen and Apple Watch.** A Live Activity shows progress and pending requests, with Deny / Allow on the card (iOS 17+). Tapping a Lock Screen action authenticates and opens LinkShell to submit it. The watch app follows sessions, answers simple requests and sends short replies, on its own connection or through the iPhone. See [Apple Watch](docs/v2/apple-watch.md) and [Live Activities](docs/v2/live-activity.md).
 - **Hand sessions back and forth.** Start an agent with `linkshell claude` or `linkshell codex` and pass it between the terminal and the phone. Sessions opened in plain `claude` / `codex` or the Claude and Codex desktop apps can be followed too.
 - **Computer Use, from the phone.** Ask Codex to use the browser or desktop apps on your Mac and watch it live in a floating preview. See [Computer Use](docs/v2/computer-use.md).
 - **Questions, plans and goals.** Answer an agent's structured questions; use plan mode, `/goal`, slash commands and your skills. See [agent questions](docs/v2/agent-questions.md) and [commands and goals](docs/v2/commands-and-goals.md).
@@ -76,7 +76,7 @@ Fusion Mode in the desktop app opens another computer's app windows alongside yo
 
 **Mac: the standalone app** (macOS 13+, [Apple Silicon](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-arm64.dmg) · [Intel](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-x64.dmg)). Drag it into Applications, open it and sign in, then turn on Screen Recording and Accessibility in its Settings. It brings its own CLI, Host and Node and updates them together; nothing else is needed. It also gives you a desktop workspace for this Mac or another computer, token usage by agent, and launch at login. See the [desktop guide](docs/mac-desktop.md).
 
-**Windows: desktop preview** (Windows 10 1809+ / Windows 11, x64: [installer](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-Setup-0.10.131-windows-x64.exe) · [portable ZIP](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-windows-x64.zip); ARM64: [installer](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-Setup-0.10.131-windows-arm64.exe) · [portable ZIP](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-windows-arm64.zip)). Both bundle Node, CLI, Host, ConPTY and screen components, with the same desktop workspace as macOS for conversations, terminals, files and port previews. The window is the same Electron app as on macOS and needs no WebView2 Runtime. Direct H.264 video and JPEG fallback support viewing and control on the unlocked desktop. Packages are unsigned and may show unknown-publisher or SmartScreen prompts; see the [Windows guide](docs/windows-desktop.md) for installation and validation limits.
+**Windows: desktop preview** (Windows 10 1809+ / Windows 11, x64: [installer](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-Setup-0.10.131-windows-x64.exe) · [portable ZIP](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-windows-x64.zip); ARM64: [installer](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-Setup-0.10.131-windows-arm64.exe) · [portable ZIP](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-windows-arm64.zip)). Both bundle Node, CLI, Host, ConPTY and screen components, with the same desktop workspace as macOS for conversations, terminals, files and port previews. The window is the same Electron app as on macOS and needs no WebView2 Runtime. The native media engine streams H.264 or HEVC over WebRTC, with a JPEG fallback. The optional system control service adds support for the lock screen, elevated windows and UAC prompts. Packages are unsigned and may show unknown-publisher or SmartScreen prompts; see the [Windows guide](docs/windows-desktop.md) for installation and validation limits.
 
 **macOS or Linux: the CLI** (Node.js 22.13 or newer).
 
@@ -92,15 +92,16 @@ brew install LiuTianjie/linkshell/linkshell
 curl -fsSL https://liutianjie.github.io/LinkShell/install.sh | sh
 ```
 
-On Linux the screen can be watched but not controlled, and needs `ffmpeg` with an X11 display. Intel Macs are supported; real-hardware capture performance on Intel is not yet validated.
+Linux supports X11 and compatible Wayland sessions. Screen capture and keyboard/mouse input depend on the desktop and installed tools. Intel Macs are supported; real-hardware capture performance on Intel is not yet validated.
 
 The agents you use must be installed and signed in on the computer as usual (`claude`, `codex login`, `gemini`, `copilot login`, …). LinkShell runs them as you, with your login shell's environment, and never handles their accounts or API keys.
 
 ## Connect your phone
 
-Get the app: [iPhone](https://apps.apple.com/cn/app/linkshell/id6761547516) · [Android](https://github.com/LiuTianjie/LinkShell/releases/latest). Then either:
+Get the app: [iPhone · U.S. App Store](https://apps.apple.com/us/app/linkshell/id6761547516) · [Android](https://linkshell.itool.tech/en/docs/#d-mobile-download). The public iPhone download uses the U.S. storefront. TestFlight beta builds are distributed separately by invitation. Choose a connection method below.
 
 - **Official gateway (iTool membership).** Sign in on the computer (`linkshell login`, or in the desktop app) and in the phone app with the same account, and the computer appears by itself.
+- **Same Wi-Fi.** Run `linkshell host --lan --daemon`, then pair from the app. See [local-network setup](https://linkshell.itool.tech/en/docs/#d-lan).
 - **Free: your own gateway.** Run a gateway ([below](#run-your-own-gateway)), point the host at it and pair each phone once by QR code or six-digit code:
 
   ```bash
@@ -108,7 +109,7 @@ Get the app: [iPhone](https://apps.apple.com/cn/app/linkshell/id6761547516) · [
   linkshell pair    # in the app: Computers → Add computer
   ```
 
-Every feature is free with a self-hosted gateway. To use the official gateway, buy LinkShell on its own (CNY 9.9/month or 49/year; USD 3.19/month or 13.49/year), or choose the all-products annual bundle (CNY 99 or USD 26.49). Prices include tax. [Choose a plan on iTool](https://www.itool.tech/en/pro?product=linkshell) with the same account; Alipay is one-time and Creem renews automatically until canceled. Refresh membership in the desktop app or web workspace after purchase. Existing access and referral rewards are preserved.
+Every feature is free with a self-hosted gateway. To use the official gateway, buy LinkShell on its own (CNY 9.9/month or 49/year via Alipay, or USD 12/month or 99/year via Creem), or choose the all-products annual bundle (CNY 99 or USD 199). Prices include tax. [Choose a plan on iTool](https://www.itool.tech/en/pro?product=linkshell) with the same account. Alipay payments are one-time. Creem subscriptions renew automatically until canceled. Refresh membership in the desktop app or web workspace after purchase. Existing access and referral rewards are preserved.
 
 The gateway also serves a browser client at its root URL, with the same pairing or account sign-in. See [the web workspace](apps/desktop-ui/README.md).
 

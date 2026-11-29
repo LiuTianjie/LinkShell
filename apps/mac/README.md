@@ -107,11 +107,10 @@ HEVC is offered to capable native receivers only after the Mac's low-latency har
 passes an availability probe; other viewers keep H.264. Codec/extension support still depends
 on the actual negotiation.
 
-For iOS, Android and ordinary Web viewers, failed media can fall back to the host's H.264 byte
-stream. iOS first tries the standard WebView receiver and then bypasses the bulk direct channel
-for that screen, using RPC. Android/Web retain their existing stream path. Both Mac capture
-paths use ScreenCaptureKit/VideoToolbox; only the byte stream includes the cursor in the
-picture. There is no TURN service.
+iOS and Android fall back from native WebRTC to WebView WebRTC and then to the encrypted
+RPC byte stream. A configured gateway can lend TURN credentials to a compatible receiver
+when direct video is unavailable. Both Mac capture paths use ScreenCaptureKit and
+VideoToolbox. The byte stream includes the cursor in the picture.
 
 See the [current architecture and diagrams](../../docs/v2/screen-realtime.md) and
 [iOS receiver](../client/modules/link-screen/README.md). Stable 120 fps, stable

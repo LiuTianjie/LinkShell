@@ -37,10 +37,10 @@ Windows 桌面端复用现有 Host / Gateway / 手机协议，窗口与 macOS �
 
 ## 屏幕与控制
 
-Windows 屏幕与 Fusion 媒体由独立原生 C++20 引擎 **`LinkShell.Media.exe`** 驱动（与 macOS `LinkShell.app` 对齐，彻底移除 FFmpeg 管道和 Node.js `werift` 视频转发）：
+Windows 屏幕与 Fusion 媒体由独立原生 C++20 引擎 **`LinkShell.Media.exe`** 驱动（与 macOS `LinkShell.app` 对齐，安装包默认使用原生采集、编码与 WebRTC 发送）：
 
 - **原生 GPU 零拷贝采集与硬件编码**：默认走 `Windows.Graphics.Capture`（WGC，支持显示器及 Fusion 单窗口）→ D3D11 VideoProcessor GPU NV12 缩放与色彩转换（BT.709）→ **Windows Media Foundation 硬件 MFT 编码（H.264 High/Main/Baseline L5.2 与 H.265/HEVC Main L5.1，原生支持 NVIDIA NVENC / AMD AMF / Intel QSV / Qualcomm 硬件编码器）**，异常时自动回退 DXGI Desktop Duplication 与安全桌面/GDI 采集。
-- **原生 `libwebrtc` 传输与 Mac 对齐体验**：内置 Google `libwebrtc` M150（`WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0` + `FlexFEC-03`）、动态码率零重启更新（`SetRates` 直接调编码器，不中断画面）、PLI 即时关键帧、Mac 对齐的 `LanFloor` / `FrameRateController` / `SendQueue` 拥塞与帧率调度，最高支持 4K 与 120 fps、在线切换显示器/分辨率/暂停而不断开连接（`rtc.configure`）、物理键扫描码（`keydown`/`keyup`、`keys: true`）、60 Hz 光标同步与 5 Hz 光标形状捕获，以及 WASAPI Loopback 48 kHz 立体声系统音频。
+- **原生 `libwebrtc` 传输与 Mac 对齐体验**：内置 Google `libwebrtc` M150（`WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0`，默认关闭 FlexFEC）、动态码率零重启更新（`SetRates` 直接调编码器，不中断画面）、PLI 即时关键帧、Mac 对齐的 `LanFloor` / `FrameRateController` / `SendQueue` 拥塞与帧率调度，最高支持 4K 与 120 fps、在线切换显示器/分辨率/暂停而不断开连接（`rtc.configure`）、物理键扫描码（`keydown`/`keyup`、`keys: true`）、60 Hz 光标同步与 5 Hz 光标形状捕获，以及 WASAPI Loopback 48 kHz 立体声系统音频。
 - **Windows Fusion 原生多流**：通过同一 `LinkShell.Media.exe` 的多 Transceiver `libwebrtc` 连接直接推送 WGC 窗口流与显示器流，GPU 固定画布零拷贝绘制并在 H.264/HEVC 码流中直接写入 `LinkShellFusion1` SEI 元数据。
 - **内置可一键安装的虚拟显示器驱动（无显示器 / 合盖 / 分辨率自适应）**：安装包内置经过 SignPath 签名的 MIT 开源 IddCx 驱动（`VirtualDrivers/Virtual-Display-Driver` `MttVDD`，约 300 KB，覆盖 x64 与 ARM64，仅信任发布者证书而不安装任何 Root CA）。用户可在桌面端「设置 → 虚拟显示器驱动」中一键离线安装、启用、待机或卸载；无物理显示器开机时自动唤醒虚拟屏，远程连接时支持与接收端匹配的分辨率切换（`ScreenMatch`）并在断开后自动恢复。
 - **可选 `LinkShellScreenService` 系统控制服务**：在首次安装完成页或桌面版「总览 / 通用设置」中一键授权一次后，将不链接 `libwebrtc` 的独立原生 C++20 组件 `LinkShell.Screen.exe` 安装到受系统保护的 `%ProgramFiles%\LinkShell\ScreenService\` 并以 `LocalSystem` 运行（`LinkShell.Media.exe` / Node / Electron 绝不以 SYSTEM 运行，Named Pipe 同时校验用户 SID DACL 与 256 位随机密钥），支持操控管理员高权限窗口、实时查看与点击 UAC 安全桌面及锁屏，并在远程连接时免 UAC 自动唤醒/调整虚拟显示器。未安装系统服务时，弹出 UAC 仅暂停采集而不断开会话。设置页可随时关闭远程屏幕，拒绝后续采集与输入。

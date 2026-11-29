@@ -23,6 +23,8 @@ iOS 27 的窄宽灵动岛（如 iPhone Duo 的竖向布局）通过 `isDynamicIs
 
 iOS 17 及以上在状态变化时替换状态符号，运行活动的副标题变化时触发一次轻量脉冲。头像按稳定标识移动约 0.35 秒，标题与正文约 0.3 秒淡入淡出；减少动态效果或息屏显示时停用这些动效。按照 [WidgetKit 动画规则](https://developer.apple.com/documentation/widgetkit/animating-data-updates-in-widgets-and-live-activities)，动画由数据更新驱动，单次不超过 2 秒，不使用持续循环动画。
 
+从 Host 0.4.124 起，在电脑端回答 Agent 的异步提问或处理审批后，待处理状态会随会话更新从手机和实时活动中清除。前台应用会同步新的状态，后台活动由 Host 通过 APNs 更新，实际送达时机由系统调度。
+
 ## 选项与详情
 
 - iOS 17+ 的锁屏和灵动岛展开态，最多显示 3 个完整的权限/单选按钮。优先展示“拒绝 / 允许 / 本会话都允许”等实际选项；不擅自推断默认操作。

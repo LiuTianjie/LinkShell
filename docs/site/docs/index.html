@@ -7,7 +7,7 @@
   <base href="/" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LinkShell 文档 | 安装、连接手机、自建网关</title>
-  <meta name="description" content="LinkShell 文档：安装 Mac / Windows 桌面 App 或 CLI，启动 Host，用官方网关或自建网关连接手机，远程桌面，在终端里用 linkshell claude / codex 接力，以及常见问题。" />
+  <meta name="description" content="LinkShell 文档：安装 Mac / Windows 桌面 App 或 CLI，启动 Host，用局域网、官方网关或自建网关连接手机，远程桌面，在终端里用 linkshell claude / codex 接力，以及常见问题。" />
   <meta name="keywords" content="LinkShell 文档, LinkShell 安装, 自建网关, linkshell claude, linkshell codex, 远程桌面, 连接手机" />
   <meta name="robots" content="index,follow,max-image-preview:large,max-snippet:-1,max-video-preview:-1" />
   <meta name="applicable-device" content="pc,mobile" />
@@ -19,7 +19,7 @@
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="LinkShell" />
   <meta property="og:title" content="LinkShell 文档 | 安装、连接手机、自建网关" />
-  <meta property="og:description" content="LinkShell 文档：安装 Mac / Windows 桌面 App 或 CLI，启动 Host，用官方网关或自建网关连接手机，远程桌面，在终端里用 linkshell claude / codex 接力，以及常见问题。" />
+  <meta property="og:description" content="LinkShell 文档：安装 Mac / Windows 桌面 App 或 CLI，启动 Host，用局域网、官方网关或自建网关连接手机，远程桌面，在终端里用 linkshell claude / codex 接力，以及常见问题。" />
   <meta property="og:url" content="https://linkshell.itool.tech/docs/" />
   <meta property="og:image" content="https://linkshell.itool.tech/assets/og.png" />
   <meta property="og:image:type" content="image/png" />
@@ -30,7 +30,7 @@
   <meta property="og:locale:alternate" content="en_US" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="LinkShell 文档 | 安装、连接手机、自建网关" />
-  <meta name="twitter:description" content="LinkShell 文档：安装 Mac / Windows 桌面 App 或 CLI，启动 Host，用官方网关或自建网关连接手机，远程桌面，在终端里用 linkshell claude / codex 接力，以及常见问题。" />
+  <meta name="twitter:description" content="LinkShell 文档：安装 Mac / Windows 桌面 App 或 CLI，启动 Host，用局域网、官方网关或自建网关连接手机，远程桌面，在终端里用 linkshell claude / codex 接力，以及常见问题。" />
   <meta name="twitter:image" content="https://linkshell.itool.tech/assets/og.png" />
   <meta name="twitter:image:alt" content="LinkShell：在手机上继续电脑里的编程 Agent" />
   <script type="application/ld+json">
@@ -51,7 +51,7 @@
       "sameAs": [
         "https://github.com/LiuTianjie/LinkShell",
         "https://www.producthunt.com/products/linkshell",
-        "https://apps.apple.com/cn/app/linkshell/id6761547516",
+        "https://apps.apple.com/us/app/linkshell/id6761547516",
         "https://www.itool.tech/en",
         "https://stupidmirror.itool.tech/"
       ]
@@ -92,7 +92,7 @@
       "@id": "https://linkshell.itool.tech/docs/#webpage",
       "url": "https://linkshell.itool.tech/docs/",
       "name": "LinkShell 文档 | 安装、连接手机、自建网关",
-      "description": "LinkShell 文档：安装 Mac / Windows 桌面 App 或 CLI，启动 Host，用官方网关或自建网关连接手机，远程桌面，在终端里用 linkshell claude / codex 接力，以及常见问题。",
+      "description": "LinkShell 文档：安装 Mac / Windows 桌面 App 或 CLI，启动 Host，用局域网、官方网关或自建网关连接手机，远程桌面，在终端里用 linkshell claude / codex 接力，以及常见问题。",
       "inLanguage": "zh-CN",
       "isPartOf": {
         "@id": "https://linkshell.itool.tech/#website"
@@ -625,14 +625,16 @@
         <p class="btns"><a class="btn btn-s" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-arm64.dmg">Mac · Apple Silicon</a> <a class="btn btn-s" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-x64.dmg">Mac · Intel</a></p>
         <p>独立 Mac App 需要 macOS 13 及以上，内置运行环境，无需另外安装 Node。打开 App 即可登录、管理服务与更新；下面是可选的命令行安装方式。</p>
         <p class="btns"><a class="btn btn-s" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-Setup-0.10.131-windows-x64.exe">Windows x64 · 安装器</a> <a class="btn btn-s" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-windows-x64.zip">Windows x64 · ZIP</a> <a class="btn btn-s" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-Setup-0.10.131-windows-arm64.exe">Windows ARM64 · 安装器</a> <a class="btn btn-s" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-windows-arm64.zip">Windows ARM64 · ZIP</a></p>
-        <p>Windows 桌面版需要 Windows 10 1809+ / Windows 11 x64，内置 CLI、Host 和 Node；窗口与 Mac 是同一个 Electron 应用，不需要 WebView2 Runtime。安装器和便携 ZIP 均未签名，可能出现「未知发布者」或 SmartScreen 提示。</p>
+        <p>Windows 桌面版支持 Windows 10 1809+ 和 Windows 11。按系统架构选择 x64 或 ARM64。安装器和便携 ZIP 均内置 CLI、Host、Node 和原生屏幕组件，使用自带浏览器引擎。Windows 制品未签名，可能出现 SmartScreen 或「未知发布者」提示。</p>
         <p>CLI 方式需要 macOS 或 Linux、Node.js 22.13 或更新版本（独立 Mac App 已内置）。</p>
         <pre><code><span class="pr">$ </span>npm i -g linkshell-cli
 <span class="cm"># 或</span>
 <span class="pr">$ </span>brew install LiuTianjie/linkshell/linkshell
 <span class="cm"># 或</span>
 <span class="pr">$ </span>curl -fsSL https://liutianjie.github.io/LinkShell/install.sh | sh</code></pre>
-        <p>要用的 Agent 需要你自己安装并在电脑上登录好（比如 <code>claude</code>、<code>codex login</code>、<code>gemini</code>、<code>copilot login</code>）。手机 App：<a href="https://apps.apple.com/cn/app/linkshell/id6761547516">iPhone</a> · <a href="https://github.com/LiuTianjie/LinkShell/releases/download/v2.3.80/LinkShell-2.3.80.apk">Android APK</a>。</p>
+        <p id="d-mobile-download">要用的 Agent 需要你自己安装并在电脑上登录好（比如 <code>claude</code>、<code>codex login</code>、<code>gemini</code>、<code>copilot login</code>）。手机 App：<a href="https://apps.apple.com/us/app/linkshell/id6761547516">iPhone · 美区 App Store</a> · <a href="https://github.com/LiuTianjie/LinkShell/releases/download/v2.3.86/LinkShell-2.3.86.apk">Android APK</a>。</p>
+
+        <p class="note">iPhone 正式版下载入口为美区 App Store，使用 App Store 地区设为美国的 Apple 账户下载。TestFlight 测试版通过单独邀请发放，版本与正式版分开。</p>
 
         <h2 id="d-desktop">Mac 桌面版与更新</h2>
         <p>总览和设置提供“登录 / 注册”、当前账号和退出登录。登录会打开系统浏览器，完成后自动刷新；官方网关需要 iTool 会员。账号已登录与网关在线是两个独立状态。关闭窗口后 App 留在菜单栏，退出界面不会停止后台服务。</p>
@@ -655,6 +657,13 @@
 <span class="pr">$ </span>linkshell pair</code></pre>
         <p>终端里会出现二维码和 6 位配对码。在 App 的「电脑 → 添加电脑」里扫码或输入配对码。网关地址会保存下来，之后启动 host 不用再写 <code>--gateway</code>；<code>--gateway off</code> 可以关掉。</p>
 
+        <h3 id="d-lan">同一 Wi-Fi 连接</h3>
+        <pre><code><span class="pr">$ </span>linkshell host --lan --daemon
+<span class="pr">$ </span>linkshell pair</code></pre>
+        <p>手机和电脑连到同一个局域网，在「电脑 → 添加电脑」中选择发现的电脑，或扫描终端里的配对二维码。电脑端默认使用 8787 端口。</p>
+        <h3 id="d-browser">浏览器工作台</h3>
+        <p>使用官方网关时，打开 <a href="https://gateway.itool.tech/">浏览器工作台</a>，用电脑上的同一 iTool 账号登录。自建用户可打开自己的网关根地址，再通过配对码连接电脑。</p>
+
         <h2 id="d-gateway">自建网关</h2>
         <p>网关只转发加密数据，不需要多少资源。任选一种：</p>
         <pre><code><span class="cm"># 在服务器上用 CLI</span>
@@ -662,7 +671,7 @@
 <span class="cm"># 或 Docker</span>
 <span class="pr">$ </span>docker run -d --name linkshell-gateway -p 8787:8787 \
     -v linkshell-gateway:/data nickname4th/linkshell-gateway</code></pre>
-        <p>公网上请在前面加一层 HTTPS 反向代理（Caddy、Nginx 都行），然后用 <code>wss://你的域名</code>。只在家里用的话，可以直接把网关跑在这台电脑上，用 <code>ws://局域网IP:8787</code>。</p>
+        <p>公网上请在前面加一层 HTTPS 反向代理（Caddy、Nginx 都行），然后用 <code>wss://你的域名</code>。同一 Wi-Fi 下可用 <a href="#d-lan">局域网连接</a>。</p>
 
         <h2 id="d-terminal">在电脑终端里用</h2>
         <pre><code><span class="pr">$ </span>linkshell claude [参数]   <span class="cm"># Claude Code，可交给手机</span>
@@ -692,19 +701,19 @@
 
         <h2 id="d-screen">远程桌面的画面与连接</h2>
         <p>网页和桌面工作台的「我的电脑」以统一大小的网格卡片展示电脑和实时 CPU、内存。八种监控样式混排，每台电脑记住自己的样式，也可单独更换；支持搜索和自定义名称。打开电脑后可切换显示器、调整清晰度和全屏观看，离线电脑仍保留卡片。负载数据需要 Host 0.4.83 或更新版本。</p>
-        <p>在手机上打开 Mac 桌面，可以切换显示器、横屏或全屏查看、双指缩放。触控板模式适合精确移动指针，「点哪点哪」适合直接点击；右键、滚动、拖拽和常用 Mac 快捷键都可使用，也能把手机上写好的长文字或剪贴板内容发送过去。完整控制支持 macOS 13 及以上，Linux 支持观看。</p>
+        <p>在手机上可以打开 macOS 13+ 或 Windows 的远程桌面，切换显示器、横屏或全屏查看、双指缩放。触控板模式适合精确移动指针，「点哪点哪」适合直接点击。Windows 桌面版提供原生 H.264/HEVC WebRTC 画面和 JPEG 兼容回退，可选系统控制服务用于锁屏、UAC 和高权限窗口。Linux 的 X11/Wayland 采集和输入取决于桌面环境及本机安装的工具。</p>
         <p>在「连接信息」中选择流畅 1280、标准 1920、高清 2560 或原生宽度（最高 3840，不超过源屏幕）。iOS 适配最高 120 Hz 显示，实际画质、帧率和延迟取决于两端设备、源显示器、网络、电量和温控。连接不佳时可能降低画质；需要重新建立连接时可点击重试。</p>
         <p>切换显示器或清晰度会沿用已经建立的屏幕连接。在 App 或网页工作区内离开屏幕页时暂停采集，两分钟内返回可复用连接继续观看。进入后台、隐藏网页标签或断线后会释放连接，下次重新建立；旧版电脑端仍按原有方式重连。</p>
         <p class="note">稳定 120 fps、稳定 4K/60 和真机弱网效果仍待验证。完整技术链路、回退规则和已知问题见 <a href="https://github.com/LiuTianjie/LinkShell/blob/main/docs/v2/screen-realtime.md">远程桌面架构与链路图</a>。</p>
 
         <h2 id="d-fusion">融合模式（Mac 与 Windows）</h2>
-        <p>融合模式把另一台电脑上的应用窗口开到你面前，和本机应用放在一起用。Mac 上的远端应用出现在程序坞和 ⌘Tab 里，Windows 上则出现在任务栏和 Alt-Tab 里。0.10.106 加入 Windows 预览支持，Mac 与 Windows 可以互为本地端和远端。</p>
+        <p>融合模式把另一台电脑上的应用窗口开到你面前，和本机应用放在一起用。Mac 上的远端应用出现在程序坞和 ⌘Tab 里，Windows 上则出现在任务栏和 Alt-Tab 里。Mac 与 Windows 都可作为本地端和远端，Windows 融合仍处于预览。</p>
         <ul>
-          <li><b>准备</b>：两台电脑都升级到 0.10.106 或更新的桌面版，并且在工作台里能看到对方。Mac 需要 macOS 13 及以上，被连的 Mac 要允许屏幕录制和辅助功能；Windows 需要处于已解锁的交互桌面。</li>
+          <li><b>准备</b>：两台电脑都更新到当前桌面版，并且在工作台里能看到对方。Mac 需要 macOS 13 及以上，被连的 Mac 要允许屏幕录制和辅助功能；Windows 需要处于已解锁的交互桌面。</li>
           <li><b>开启</b>：在工作台里切到那台电脑，点顶部的「融合模式」。连上后会列出它的应用，可以按分类找或搜索，点一个就在本机打开。</li>
-          <li><b>用起来</b>：键盘和鼠标直接操作远端窗口。Mac 为每个远端应用生成可在聚焦搜索中找到的替身应用；Windows 为用过的远端应用创建开始菜单快捷方式。剪贴板同步目前仅支持 Mac 到 Mac。</li>
+          <li><b>用起来</b>：键盘和鼠标直接操作远端窗口。Mac 为每个远端应用生成可在聚焦搜索中找到的替身应用；Windows 为用过的远端应用创建开始菜单快捷方式。Mac 和 Windows 已接入文本、图片与文件剪贴板，具体类型取决于两端协商。</li>
           <li><b>连接与结束</b>：能直接互通时优先直连，否则通过加密隧道连接。短暂断线会尝试恢复；主动断开后不会自行重连。结束融合时，远端 Mac 会把窗口放回原位。新版融合协议要求两台电脑同时升级。</li>
-          <li><b>预览限制</b>：暂不支持声音、拖放和通知同步；Windows 远端光标形状和剪贴板同步尚未实现，同时最多输出 6 路窗口画面，缩放时可能短暂出现裁剪错位。跨机、多显示器和输入法体验仍待实机验证。</li>
+          <li><b>预览限制</b>：Windows 远端提供光标形状，最多同时输出 6 路窗口画面，缩放时可能短暂出现裁剪错位。声音、拖放和通知同步仍待支持。跨机剪贴板与多显示器的验证范围见 <a href="https://github.com/LiuTianjie/LinkShell/blob/main/docs/v2/fusion.md">Fusion 规格</a>。</li>
         </ul>
 
         <h2 id="d-iphone-duo">iPhone Duo 与自适应布局</h2>

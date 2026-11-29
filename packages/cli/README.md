@@ -1,8 +1,8 @@
 # linkshell-cli
 
-Follow, steer and approve the coding agents running on your computer — from your phone. This is the computer side of [LinkShell](https://github.com/LiuTianjie/LinkShell): it runs Claude Code, Codex and other agents you already have installed, and keeps them reachable from the LinkShell app ([iPhone](https://apps.apple.com/cn/app/linkshell/id6761547516) · [Android](https://github.com/LiuTianjie/LinkShell/releases/latest)) over an end-to-end encrypted channel.
+Follow, steer and approve the coding agents running on your computer — from your phone. This is the computer side of [LinkShell](https://github.com/LiuTianjie/LinkShell): it runs Claude Code, Codex and other agents you already have installed, and keeps them reachable from the LinkShell app ([iPhone · U.S. App Store](https://apps.apple.com/us/app/linkshell/id6761547516) · [Android](https://linkshell.itool.tech/en/docs/#d-mobile-download)) over an end-to-end encrypted channel.
 
-[Website](https://liutianjie.github.io/LinkShell/) · [Docs](https://liutianjie.github.io/LinkShell/docs/) · [简体中文](https://github.com/LiuTianjie/LinkShell/blob/main/README_CN.md)
+[Website](https://linkshell.itool.tech/en/) · [Docs](https://linkshell.itool.tech/en/docs/) · [简体中文](https://github.com/LiuTianjie/LinkShell/blob/main/README_CN.md)
 
 ## Install
 
@@ -15,9 +15,10 @@ linkshell setup
 
 `linkshell setup` does everything once, in order: it starts the host in the background, gets the screen ready (on a Mac, the two permission switches), and connects your phone. Each part also has its own command.
 
-Connect your phone one of two ways:
+Connect your phone over the same Wi-Fi or through a gateway.
 
 - **Official gateway (iTool membership).** `linkshell login`, then sign in to the app with the same account, and the computer shows up by itself.
+- **Same Wi-Fi.** Run `linkshell host --lan --daemon` and pair from the app.
 - **Your own gateway.** Run one (below), then:
 
   ```bash
@@ -25,7 +26,7 @@ Connect your phone one of two ways:
   linkshell pair    # scan the QR code in the app
   ```
 
-Buy LinkShell on its own (CNY 9.9/month or 49/year; USD 3.19/month or 13.49/year), or choose the all-products annual bundle (CNY 99 or USD 26.49). Prices include tax. [Choose a plan on iTool](https://www.itool.tech/en/pro?product=linkshell) with the same account; Alipay is one-time and Creem renews automatically until canceled. Refresh membership in the desktop app or web workspace after purchase. Existing access and referral rewards are preserved.
+Buy LinkShell on its own (CNY 9.9/month or 49/year via Alipay, or USD 12/month or 99/year via Creem), or choose the all-products annual bundle (CNY 99 or USD 199). Prices include tax. [Choose a plan on iTool](https://www.itool.tech/en/pro?product=linkshell) with the same account. Alipay payments are one-time. Creem renews until canceled. Refresh membership in the desktop app or web workspace after purchase. Existing access and referral rewards are preserved.
 
 Start sessions from the phone, or launch agents from your terminal so they can be handed over at any time:
 
@@ -45,15 +46,10 @@ computer-side CLI and a host restart; no mobile app, gateway or screen-helper up
 On Apple silicon and Intel Macs with macOS 13+, the CLI includes the signed universal LinkShell.app.
 macOS selects the native architecture automatically for screen capture, H.264 encoding and input;
 low-latency encoding is used where available. `linkshell screen` sets up Screen Recording and
-Accessibility; `--check` reports permissions and availability, not media performance. Linux
-viewing requires ffmpeg and an X11 display and has no input control.
+Accessibility. `--check` reports permissions and availability. Linux capture and input
+depend on the installed tools and the X11 or Wayland environment.
 
-Supported iOS app builds receive native WebRTC video and present it with Metal, requesting
-up to 120 fps within source/receiver, power, thermal and network limits. They automatically
-try standard WebView video and then RPC fallback if needed. A native receiver change needs
-a new iOS app binary as well as any required computer-side update. See the
-[architecture and validation limits](https://github.com/LiuTianjie/LinkShell/blob/main/docs/v2/screen-realtime.md);
-a 120 fps request does not establish sustained 120 fps or stable 4K/60.
+Supported mobile builds start with native WebRTC, using Metal on iOS and a native surface on Android. The two fallback steps are WebView playback and the encrypted RPC stream. Available frame rates depend on the displays, hardware and connection. See the [screen architecture and validation results](https://github.com/LiuTianjie/LinkShell/blob/main/docs/v2/screen-realtime.md).
 
 ## Commands
 

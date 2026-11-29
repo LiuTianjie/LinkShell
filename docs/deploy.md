@@ -104,15 +104,14 @@ linkshell pair
 
 ### 只在家里用
 
-网关可以直接跑在这台电脑上，不需要服务器和证书：
+同一 Wi-Fi 下，Host 会启动内置的局域网网关，默认端口 8787。
 
 ```bash
-linkshell gateway --daemon
-linkshell host --gateway ws://192.168.1.20:8787 --daemon   # 换成电脑的局域网 IP
+linkshell host --lan --daemon
 linkshell pair
 ```
 
-手机需要和电脑在同一个局域网里。
+在手机「电脑 → 添加电脑」中选择局域网发现的电脑，或扫描终端二维码完成配对。也可以用 `--lan <端口>` 指定端口，用 `--lan off` 关闭。跨网络连接可用自建或官方网关。
 
 ## 防火墙与健康检查
 
@@ -132,9 +131,9 @@ curl http://localhost:8787/healthz
 
 ## 屏幕直连与回退
 
-Mac 屏幕的媒体连接在 LinkShell.app 与手机/浏览器之间，另有 Node Host 与客户端之间的通用数据连接。两者使用 WebRTC，但独立协商。直连需要两端网络允许相应 ICE/STUN 流量；网关的 TCP 443 可达不代表视频 UDP 路径可达，也不需要把 Host 的回环观看端口暴露到公网。
+macOS 和 Windows 的屏幕媒体连接在原生媒体组件与客户端之间。Node Host 与客户端另建通用数据连接。两者使用 WebRTC，但独立协商。直连需要两端网络允许相应 ICE/STUN 流量；网关的 TCP 443 可达不代表视频 UDP 路径可达，也不需要把 Host 的回环观看端口暴露到公网。
 
-视频按这个顺序找路：先直连（局域网、穿透 NAT），直连不通再走网关借出的 TURN 中继，视频轨道仍然连不上时，才经网关加密 RPC 接收兼容 H.264 字节流（iOS 会先试网页视频，最后为该屏幕禁用通用数据直连再走 RPC）。网关只转发密文，不承担解码/转码；TURN 只转发 DTLS-SRTP 加密的媒体包。
+视频按这个顺序找路：先直连（局域网、穿透 NAT），直连不通再走网关借出的 TURN 中继，视频轨道仍然连不上时，才经网关加密 RPC 接收兼容 H.264 或 JPEG 字节流（iOS 和 Android 会先试网页视频，再为该屏幕使用 RPC 回退）。网关只转发密文，不承担解码/转码；TURN 只转发 DTLS-SRTP 加密的媒体包。
 
 ### TURN 中继（可选）
 
@@ -147,7 +146,9 @@ Mac 屏幕的媒体连接在 LinkShell.app 与手机/浏览器之间，另有 No
 | `TURN_TTL_SECONDS` | `28800` | 凭证有效期 |
 | `TURN_MAX_KBPS` | `3000` | 经中继的画面码率上限，电脑端按它限制编码 |
 
-coturn 用 `deploy/turn/` 下的 compose 文件部署（host 网络，节点要有自己的公网地址）：云服务器的安全组放行 UDP 3478、TCP 3478 和 UDP 49160–49359，把 `luma.compose.yml` 的 `node` 改成这台机器，用 `luma secret set --scope linkshell-turn` 设好 `TURN_SECRET`、`TURN_PUBLIC_IP`、`TURN_PRIVATE_IP` 后 `luma compose deploy deploy/turn/luma.compose.yml`。官方网关的 coturn 在腾讯云节点 `tecent`；网关的 `TURN_SECRET`、`TURN_URLS` 和 `SUPABASE_*` 一样是 Luma 的全局密钥：网关一旦有了自己作用域的密钥，Luma 就不再给它填全局的值。配置里屏蔽了转发到私网地址，单会话限 4 Mbit/s，整机限 100 Mbit/s。
+coturn 用 `deploy/turn/` 的 Compose 配置部署。使用带公网地址的节点，放行 UDP/TCP 3478 和 UDP 49160–49359。在 `luma.compose.yml` 指定节点，为 `linkshell-turn` 设置 `TURN_SECRET`、`TURN_PUBLIC_IP`、`TURN_PRIVATE_IP`，再运行 `luma compose deploy deploy/turn/luma.compose.yml`。
+
+官方网关的 `TURN_MAX_KBPS=6000` 将发送端视频限制为 6 Mbit/s。官方 coturn 配置为每会话 12 Mbit/s、节点总量 200 Mbit/s，给关键帧和重传留有余量。上表的 3000 Kbps 是网关未指定该值时的默认值。
 
 能直连时几乎不经过中继：中继候选的优先级最低，只有在直连全部失败时才会被选中；没被选中时，中继上只有少量保活包。
 
@@ -171,9 +172,9 @@ Host 的 `LINKSHELL_ICE_SERVERS` 设置 STUN 列表；`off` 禁用通用 DataCha
 
 ## 网页客户端
 
-同一个网关镜像在根路径提供新版网页，官方入口为 `https://gateway.itool.tech`。自托管无需 Supabase，打开自己的网关域名即可使用设备配对。账号入口由网关的公开 Supabase 配置决定。端口预览需要独立来源，可将另一个域名路由到同一容器并设置 `WEB_PREVIEW_ORIGIN=https://preview.example.net`；主网页与预览不能同源。
+同一个网关镜像在根路径提供新版网页，官方入口为 `https://gateway.itool.tech`。自托管无需 Supabase，打开自己的网关域名即可使用设备配对。账号入口由网关的公开账号配置决定。官方网关使用 iTool Core，自建账号模式也兼容原有的 Supabase 配置。端口预览需要独立来源，可将另一个域名路由到同一容器并设置 `WEB_PREVIEW_ORIGIN=https://preview.example.net`；主网页与预览不能同源。
 
-启用网页账号登录时，在 Supabase Authentication → URL Configuration 中追加工作台的固定 OAuth 回调：官方为 `https://gateway.itool.tech/?linkshell-auth-callback=1`，其他部署替换为自己的工作台来源。不要修改 Site URL 或删除已有网站、CLI、手机回调，也无需通配整个工作台域名。Google/GitHub 在独立窗口登录，原工作台持有 PKCE verifier 并交换回调 code；回调窗口不启动电脑连接。开发环境 `127.0.0.1` 使用已有的 `http://127.0.0.1:*/linkshell/callback` 白名单。
+官方的 OAuth 回调由 iTool 账号服务管理，地址为 `https://gateway.itool.tech/?linkshell-auth-callback=1`。自建网关使用 Supabase 账号模式时，在 Authentication → URL Configuration 里将同样的回调路径加入白名单，域名用自己的工作台来源。保留已有网站、CLI 和手机回调。Google/GitHub 在独立窗口登录，原工作台持有 PKCE verifier 并交换回调 code；回调窗口不启动电脑连接。开发环境 `127.0.0.1` 使用已有的 `http://127.0.0.1:*/linkshell/callback` 白名单。
 
 ## 独立 Mac App 连接自建网关
 

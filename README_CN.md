@@ -18,8 +18,8 @@
 <p align="center">
   <a href="https://linkshell.itool.tech/">官网</a> ·
   <a href="https://linkshell.itool.tech/docs/">文档</a> ·
-  <a href="https://apps.apple.com/cn/app/linkshell/id6761547516">iPhone</a> ·
-  <a href="https://github.com/LiuTianjie/LinkShell/releases/latest">Android</a> ·
+  <a href="https://apps.apple.com/us/app/linkshell/id6761547516">iPhone · 美区 App Store</a> ·
+  <a href="https://linkshell.itool.tech/docs/#d-mobile-download">Android</a> ·
   <a href="#在电脑上安装">Mac</a> ·
   <a href="README.md">English</a>
 </p>
@@ -33,7 +33,7 @@ Claude Code、Codex 这些编程 Agent 继续在你的电脑上跑。你在手�
 
 支持 iPhone（含 iPhone Duo）、Apple Watch、Android 和浏览器；电脑端支持 macOS、Linux 与 Windows。
 
-桌面版的融合模式把另一台电脑上的应用窗口和本机窗口放在一起用。0.10.106 升级到 Fusion v2，支持断线恢复，并加入 Windows 预览支持。两台电脑都需要升级；剪贴板同步目前仅支持 Mac 到 Mac。详见[融合模式规格与验证范围](docs/v2/fusion.md)。
+融合模式把远端应用窗口与本地窗口放在一起，并支持断线恢复。两台电脑请使用当前桌面版。Windows 融合处于预览，文本、图片和文件剪贴板由两端协商。详见[融合模式规格与验证范围](docs/v2/fusion.md)。
 
 ## 能做什么
 
@@ -57,7 +57,7 @@ Claude Code、Codex 这些编程 Agent 继续在你的电脑上跑。你在手�
   </tr>
 </table>
 
-- **锁屏和 Apple Watch。** 实时活动在锁屏上显示进度和待确认的请求，卡片上直接有「拒绝 / 允许」（iOS 17 及以上）。手表 App 可以看会话、回简单的请求、发短消息，可独立连接，也可经 iPhone 连接。详见 [Apple Watch](docs/v2/apple-watch.md) 和[实时活动](docs/v2/live-activity.md)。
+- **锁屏和 Apple Watch。** 实时活动在锁屏上显示进度和待确认的请求，卡片上直接有「拒绝 / 允许」（iOS 17 及以上）。点选后系统验证身份并打开 LinkShell 提交。手表 App 可以看会话、回简单的请求、发短消息，可独立连接，也可经 iPhone 连接。详见 [Apple Watch](docs/v2/apple-watch.md) 和[实时活动](docs/v2/live-activity.md)。
 - **在终端和手机之间接力。** 用 `linkshell claude` 或 `linkshell codex` 启动 Agent，会话可以在终端和手机之间来回交接。普通的 `claude` / `codex`，以及 Claude 和 Codex 桌面 App 里打开的会话，也能在手机上跟进。
 - **手机上用 Computer Use。** 让 Codex 操作 Mac 上的浏览器和桌面应用，在会话浮窗里实时看画面。详见 [Computer Use](docs/v2/computer-use.md)。
 - **提问、计划和目标。** 回答 Agent 的结构化提问；使用计划模式、`/goal`、斜杠命令和你的 skills。详见 [Agent 提问](docs/v2/agent-questions.md)和[命令与目标](docs/v2/commands-and-goals.md)。
@@ -76,7 +76,7 @@ Claude Code、Codex 这些编程 Agent 继续在你的电脑上跑。你在手�
 
 **Mac：独立 App**（macOS 13 及以上，[Apple Silicon](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-arm64.dmg) · [Intel](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-x64.dmg)）。拖入「应用程序」，打开后登录，再在设置里打开屏幕录制和辅助功能。App 自带 CLI、Host 和 Node，一起更新，不需要另装别的。它还提供桌面工作台（连本机或其他电脑）、按 Agent 统计的 Token 用量和开机自启。详见[桌面版说明](docs/mac-desktop.md)。
 
-**Windows：桌面预览版**（Windows 10 1809+ / Windows 11，x64：[安装器](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-Setup-0.10.131-windows-x64.exe) · [便携 ZIP](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-windows-x64.zip)；ARM64：[安装器](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-Setup-0.10.131-windows-arm64.exe) · [便携 ZIP](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-windows-arm64.zip)）。两者均内置 Node、CLI、Host、ConPTY 与屏幕组件，与 macOS 共用会话、终端、文件和端口预览工作台。窗口与 macOS 是同一个 Electron 应用，不需要 WebView2 Runtime。支持 H.264 视频直连、JPEG 回退和解锁桌面的鼠标键盘控制。安装包未签名，可能出现「未知发布者」或 SmartScreen 提示；安装与验证范围见 [Windows 桌面说明](docs/windows-desktop.md)。
+**Windows：桌面预览版**（Windows 10 1809+ / Windows 11，x64：[安装器](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-Setup-0.10.131-windows-x64.exe) · [便携 ZIP](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-windows-x64.zip)；ARM64：[安装器](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-Setup-0.10.131-windows-arm64.exe) · [便携 ZIP](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.131/LinkShell-0.10.131-windows-arm64.zip)）。两者均内置 Node、CLI、Host、ConPTY 与屏幕组件，与 macOS 共用会话、终端、文件和端口预览工作台。窗口与 macOS 是同一个 Electron 应用，不需要 WebView2 Runtime。原生媒体引擎支持 H.264 或 HEVC WebRTC 视频及 JPEG 兼容回退。可选的系统控制服务支持锁屏、UAC 和高权限窗口的远程操作。安装包未签名，可能出现「未知发布者」或 SmartScreen 提示；安装与验证范围见 [Windows 桌面说明](docs/windows-desktop.md)。
 
 **macOS 或 Linux：CLI**（Node.js 22.13 或更新版本）。
 
@@ -92,15 +92,16 @@ brew install LiuTianjie/linkshell/linkshell
 curl -fsSL https://liutianjie.github.io/LinkShell/install.sh | sh
 ```
 
-Linux 上可以看屏幕但不能控制，需要 `ffmpeg` 和 X11 显示环境。支持 Intel Mac；Intel 真机上的采集性能尚未验证。
+Linux 支持 X11 和兼容的 Wayland 会话，画面采集和键鼠输入取决于桌面环境及安装的工具。支持 Intel Mac；Intel 真机上的采集性能尚未验证。
 
 要用的 Agent 需要照常在电脑上安装并登录（`claude`、`codex login`、`gemini`、`copilot login` 等）。LinkShell 以你的用户身份、用你登录 shell 的环境变量运行它们，不经手它们的账号和 API Key。
 
 ## 连接手机
 
-下载 App：[iPhone](https://apps.apple.com/cn/app/linkshell/id6761547516) · [Android](https://github.com/LiuTianjie/LinkShell/releases/latest)。然后任选一种：
+下载 App：[iPhone · 美区 App Store](https://apps.apple.com/us/app/linkshell/id6761547516) · [Android](https://linkshell.itool.tech/docs/#d-mobile-download)。iPhone 正式版使用美区 App Store，TestFlight 测试版通过单独邀请发放。选择一种连接方式。
 
 - **官方网关（iTool 会员）。** 在电脑上登录（`linkshell login` 或桌面 App），手机 App 登录同一个账号，电脑自动出现。
+- **同一 Wi-Fi。** 运行 `linkshell host --lan --daemon`，然后在 App 中配对。详见[局域网连接](https://linkshell.itool.tech/docs/#d-lan)。
 - **免费：自建网关。** 先运行一个网关（见[下文](#自建网关)），让 host 连上它，每台手机扫码或输入 6 位码配对一次：
 
   ```bash
@@ -108,7 +109,7 @@ Linux 上可以看屏幕但不能控制，需要 `ffmpeg` 和 X11 显示环境�
   linkshell pair    # 在 App 的「电脑 → 添加电脑」里扫码
   ```
 
-自建网关可免费使用全部功能。如需使用官方网关，可单独购买 LinkShell（¥9.9/月或 ¥49/年；US$3.19/月或 US$13.49/年），也可选全产品年包（¥99/年或 US$26.49/年），价格均含税。用同一账号前往 [iTool 官网选择方案](https://www.itool.tech/zh/pro?product=linkshell)：支付宝单次付款，Creem 自动续订、可取消后续续费。开通后在桌面版或网页工作区刷新会员状态；已有权益和邀请奖励保持有效。
+自建网关可免费使用全部功能。如需使用官方网关，可单独购买 LinkShell（支付宝 ¥9.9/月或 ¥49/年，Creem US$12/月或 US$99/年），也可选全产品年包（¥99/年或 US$199/年），价格均含税。用同一账号前往 [iTool 官网选择方案](https://www.itool.tech/zh/pro?product=linkshell)。支付宝单次付款。Creem 自动续订，可取消后续续费。开通后在桌面版或网页工作区刷新会员状态。已有权益和邀请奖励保持有效。
 
 网关根地址还提供浏览器客户端，同样支持配对或账号登录。详见[网页与桌面工作台](apps/desktop-ui/README.md)。
 

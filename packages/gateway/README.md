@@ -12,7 +12,7 @@ LinkShell 网关：手机和电脑之间的中继。它用密钥认证两端，�
 
 Mac 屏幕视频轨道由 LinkShell.app 直接发送给原生 iOS 接收器或网页播放器；网关继续负责会话与信令，视频直连成功时不承载画面。Host 与客户端另有一条通用 WebRTC DataChannel，可承载端口预览及屏幕兼容字节流，不能用它的连通状态推断视频轨道状态。
 
-当前没有 TURN。视频直连不可用时，兼容画面可以通过现有端到端加密 RPC 走网关；iOS 的最后一层回退会为该屏幕禁用通用数据直连。此时网关带宽随观看时长和码率增加，但不解密、解码或转码。不要把手机 `q=low` 的 900 Kbps 编码目标当成网关线速硬上限。完整路径见[远程桌面架构](../../docs/v2/screen-realtime.md)。
+视频优先直连，配置 TURN 后可经 TURN 中继。视频轨道建立失败时，兼容画面可通过端到端加密 RPC 走网关。中继带宽取决于实际码率、观看时长和并发数。详见[远程桌面架构](../../docs/v2/screen-realtime.md)。
 
 ## 运行
 
@@ -71,9 +71,12 @@ const gateway = await startGateway({ port: 8787, databasePath: "./relay.db" });
 | `TRUSTED_PROXIES` | 空 | 反向代理的 IP（网关看到的来源地址），逗号分隔；IPv4 可以写成网段，如 `172.16.0.0/12`。只有连接来自这些地址时才采信 `X-Forwarded-For`；留空则一律按直接连接的地址计算限流 |
 | `WS_CONNECT_RATE_LIMIT_MAX` | `20` | 每个 IP 在一个时间窗口内允许的连接次数（本机回环地址不限） |
 | `WS_CONNECT_RATE_LIMIT_WINDOW_MS` | `60000` | 上面的时间窗口 |
-| `SUPABASE_URL`、`SUPABASE_ANON_KEY` | - | 两个都设置后启用账号：校验账号令牌，同一账号下的手机和电脑不用配对就能互相访问 |
+| `ITOOL_CORE_URL` | - | iTool 账号 API 地址。设置后优先用于账号与权益校验 |
+| `ITOOL_CORE_ANON_KEY` | `itool-core` | iTool Core 的公开请求标识 |
+| `ITOOL_CORE_BILLING_KEY` | - | 官方网关查询 LinkShell 权益的服务端密钥 |
+| `SUPABASE_URL`、`SUPABASE_ANON_KEY` | - | 原有 Supabase 账号部署的兼容配置 |
 | `AUTH_REQUIRED` | `false` | 设为 `true`：电脑必须登录账号并且订阅有效才能接入（手机不受影响） |
-| `SUPABASE_SERVICE_ROLE_KEY` | - | `AUTH_REQUIRED=true` 时用它查询订阅 |
+| `SUPABASE_SERVICE_ROLE_KEY` | - | Supabase 账号部署查询权益使用的服务端密钥 |
 | `MEMBERSHIP_REVALIDATION_ENABLED` | `false` | 显式启用已连接电脑的周期权益复检、TURN 发证复检及有限故障宽限。默认保持原有仅连接时检查策略 |
 | `MEMBERSHIP_FAILURE_GRACE_SECONDS` | `3600` | 启用复检时的故障宽限，单位秒，最小 `300`；不改变会员套餐和到期时间 |
 | `TURN_SECRET`、`TURN_URLS` | - | 两个都设置后，给电脑签发 TURN 临时凭证，屏幕视频在直连不通时经这台 coturn 中继。`TURN_SECRET` 与 coturn 的 `static-auth-secret` 相同；`TURN_URLS` 是逗号分隔的 `stun:`/`turn:`/`turns:` 地址。部署见 `deploy/turn/` 和 docs/deploy.md |
@@ -90,6 +93,8 @@ const gateway = await startGateway({ port: 8787, databasePath: "./relay.db" });
 
 ### 带账号和订阅校验的部署
 
+官方网关使用 iTool Core（`ITOOL_CORE_URL=https://api.itool.tech`），并通过 `ITOOL_CORE_BILLING_KEY` 查询 LinkShell 权益。配对模式可直接运行，无需账号变量。下面是已有 Supabase 账号部署的兼容配置。
+
 官方网关是这样配置的（见仓库根目录的 `luma-gateway.yml`）：
 
 ```bash
@@ -99,7 +104,7 @@ SUPABASE_ANON_KEY=...
 SUPABASE_SERVICE_ROLE_KEY=...
 ```
 
-- 账号令牌通过 `${SUPABASE_URL}/auth/v1/user` 校验。
+- 账号令牌通过所选账号后端的 `/auth/v1/user` 校验。
 - 会员查的是 iTool 的 `itool_entitlement_for(uid, 'linkshell')`（service-role key）：`active` 为 true 才算有效。月度、年度会员都包含 LinkShell，在 https://www.itool.tech/zh/pro?from=linkshell 开通。
 - 默认仍只在电脑连接时检查一次，查询失败时保持现有放行行为。仅更新代码不会主动复检或踢掉已有连接。
 - 经单独启用 `MEMBERSHIP_REVALIDATION_ENABLED=true` 后，电脑连接时、每 5 分钟以及签发 TURN 凭证前检查权益；同账号查询合并，并缓存 1 分钟。已明确到期时断开官方网关连接。
