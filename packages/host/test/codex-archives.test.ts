@@ -41,13 +41,22 @@ describe("Codex archives", () => {
     const resume = vi.spyOn(driver as unknown as { resume: (id: string) => Promise<unknown> }, "resume")
       .mockRejectedValue(new Error(`session ${id} is archived. Run codex unarchive to unarchive it first.`));
     const rpc = vi.spyOn(driver as unknown as { rpc: (method: string, params: unknown) => Promise<unknown> }, "rpc");
-    rpc.mockResolvedValue({ thread: {
-      id, cwd: dir, name: "Archived task", createdAt: 1, updatedAt: 2, status: { type: "notLoaded" },
-      turns: [{ id: "turn", status: "interrupted", completedAt: 2, items: [
-        { id: "user", type: "userMessage", content: [{ type: "text", text: "old question" }] },
-        { id: "reply", type: "agentMessage", text: "old answer" },
-      ] }],
-    } });
+    rpc.mockImplementation(async (method) => {
+      if (method === "thread/read") {
+        return { thread: { id, cwd: dir, name: "Archived task", createdAt: 1, updatedAt: 2, status: { type: "notLoaded" }, historyMode: "paginated", turns: [] } };
+      }
+      if (method === "thread/turns/list") {
+        return {
+          data: [{ id: "turn", status: "interrupted", completedAt: 2, itemsView: "full", items: [
+            { id: "user", type: "userMessage", content: [{ type: "text", text: "old question" }] },
+            { id: "reply", type: "agentMessage", text: "old answer" },
+          ] }],
+          nextCursor: null,
+          backwardsCursor: null,
+        };
+      }
+      throw new Error(`unexpected rpc ${method}`);
+    });
     const sessionId = `codex:${id}`;
     hub.driverHost.sessionSeen("codex", { nativeId: id, cwd: dir, createdAt: 1000, updatedAt: 2000, state: "running" });
     const events: SessionEvent[] = [];
@@ -55,7 +64,10 @@ describe("Codex archives", () => {
       const result = await hub.subscribe(sessionId, 0, { event: (event) => events.push(event) });
       expect(result.session).toMatchObject({ archived: true, state: "idle", updatedAt: 2000 });
       expect(events.map((event) => event.update)).toContainEqual(expect.objectContaining({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "old answer" } }));
-      expect(rpc.mock.calls).toEqual([["thread/read", { threadId: id, includeTurns: true }]]);
+      expect(rpc.mock.calls).toEqual([
+        ["thread/read", { threadId: id, includeTurns: false }],
+        ["thread/turns/list", { threadId: id, sortDirection: "asc", itemsView: "full", limit: 100 }],
+      ]);
       expect((driver as unknown as { observed: Map<string, unknown> }).observed.size).toBe(0);
       expect(hub.listSessions({}).sessions).toEqual([]);
 

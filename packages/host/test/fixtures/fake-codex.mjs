@@ -435,6 +435,52 @@ const handlers = {
     if (!stored) throw { code: -32600, message: "unknown thread" };
     return { thread: diskView(stored, params.includeTurns === true) };
   },
+  ...(process.env.FAKE_CODEX_NO_TURNS_LIST === "1" ? {} : {
+    "thread/turns/list": (params) => {
+      const thread = threads.get(params.threadId);
+      const stored = thread ? undefined : onDisk(params.threadId);
+      if (!thread && !stored) throw { code: -32600, message: "unknown thread" };
+      const rawTurns = thread
+        ? thread.turns.map((turn) => (turn === thread.active && turn.running ? { ...turn, items: [...turn.items, turn.running] } : turn))
+        : diskView(stored, true).turns;
+      const ordered = params.sortDirection === "asc" ? rawTurns : [...rawTurns].reverse();
+      const offset = params.cursor ? Number(params.cursor) : 0;
+      const limit = typeof params.limit === "number" && params.limit > 0 ? params.limit : ordered.length || 100;
+      const slice = ordered.slice(offset, offset + limit);
+      const itemsView = params.itemsView ?? "summary";
+      const data = slice.map((turn) => ({
+        ...turn,
+        itemsView,
+        items: itemsView === "notLoaded" ? [] : turn.items,
+      }));
+      const nextOffset = offset + slice.length;
+      return {
+        data,
+        nextCursor: nextOffset < ordered.length ? String(nextOffset) : null,
+        backwardsCursor: slice.length > 0 ? String(offset) : null,
+      };
+    },
+    "thread/items/list": (params) => {
+      const thread = threads.get(params.threadId);
+      const stored = thread ? undefined : onDisk(params.threadId);
+      if (!thread && !stored) throw { code: -32600, message: "unknown thread" };
+      const rawTurns = thread
+        ? thread.turns.map((turn) => (turn === thread.active && turn.running ? { ...turn, items: [...turn.items, turn.running] } : turn))
+        : diskView(stored, true).turns;
+      const matching = params.turnId ? rawTurns.filter((turn) => turn.id === params.turnId) : rawTurns;
+      const entries = matching.flatMap((turn) => turn.items.map((item) => ({ turnId: turn.id, item, startedAtMs: null, completedAtMs: null })));
+      const ordered = params.sortDirection === "desc" ? [...entries].reverse() : entries;
+      const offset = typeof params.cursor === "string" ? Number(params.cursor) : 0;
+      const limit = typeof params.limit === "number" && params.limit > 0 ? params.limit : ordered.length || 200;
+      const slice = ordered.slice(offset, offset + limit);
+      const nextOffset = offset + slice.length;
+      return {
+        data: slice,
+        nextCursor: nextOffset < ordered.length ? String(nextOffset) : null,
+        backwardsCursor: slice.length > 0 ? String(offset) : null,
+      };
+    },
+  }),
   "thread/fork": (params, conn) => {
     const source = threads.get(params.threadId);
     if (!source) throw { code: -32600, message: "unknown thread" };

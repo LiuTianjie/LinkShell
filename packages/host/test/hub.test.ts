@@ -281,6 +281,44 @@ describe("SessionHub", () => {
     ]);
   });
 
+  it("filters legacy persisted Codex diagnostic notices on replay while keeping genuine notices", async () => {
+    store.appendEvent("fake:s1", chunk("cached", "cached reply"), 1);
+    store.appendEvent("fake:s1", {
+      sessionUpdate: "ls_notice",
+      level: "warning",
+      title: "Full-history hydration is deprecated for paginated threads; use `excludeTurns: true`, then page with `thread/turns/list` and `thread/items/list`.",
+    }, 2);
+    store.appendEvent("fake:s1", {
+      sessionUpdate: "ls_notice",
+      level: "warning",
+      title: "Codex could not find bubblewrap on PATH. Install bubblewrap with your OS package manager. Codex will use the bundled bubblewrap in the meantime.",
+    }, 3);
+    store.appendEvent("fake:s1", {
+      sessionUpdate: "ls_notice",
+      level: "warning",
+      title: "Configured service tier `ultrafast` is not advertised as supported for model `gpt-5.4` and will be omitted from requests.",
+    }, 4);
+    store.appendEvent("fake:s1", {
+      sessionUpdate: "ls_notice",
+      level: "warning",
+      title: "Under-development features enabled: default_mode_request_user_input.",
+    }, 5);
+    store.appendEvent("fake:s1", {
+      sessionUpdate: "ls_notice",
+      level: "warning",
+      title: "模型已切换：gpt-5 → gpt-5-mini",
+    }, 6);
+    const lastSeq = store.getSession("fake:s1")!.lastSeq;
+
+    const resumed = collector();
+    const result = await hub.subscribe("fake:s1", lastSeq, resumed.subscriber);
+    expect(resumed.windows).toEqual([0]);
+    expect(result.startSeq).toBe(0);
+    const notices = resumed.events.filter(({ update }) => update.sessionUpdate === "ls_notice").map(({ update }) => update);
+    expect(notices).toEqual([{ sessionUpdate: "ls_notice", level: "warning", title: "模型已切换：gpt-5 → gpt-5-mini" }]);
+    expect(hub.history("fake:s1", lastSeq + 1).events.filter(({ update }) => update.sessionUpdate === "ls_notice")).toHaveLength(1);
+  });
+
   it("does not report a fresh session without messages as a load failure", async () => {
     vi.spyOn(driver, "attach").mockRejectedValueOnce(RpcError.app("not_ready", "no messages yet"));
     const got = collector();

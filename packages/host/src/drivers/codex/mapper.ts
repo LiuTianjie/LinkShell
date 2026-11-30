@@ -38,12 +38,15 @@ export interface CodexThread {
   path?: string | null;
   /** The thread this one was forked from (Codex's own fork, wherever it was made). */
   forkedFromId?: string | null;
+  /** Whether the thread uses legacy or paginated rollout history. */
+  historyMode?: "legacy" | "paginated";
   turns?: CodexTurn[];
 }
 
 export interface CodexTurn {
   id: string;
   items: Json[];
+  itemsView?: "notLoaded" | "summary" | "full";
   status: "completed" | "interrupted" | "failed" | "inProgress";
   error?: { message: string; additionalDetails?: string | null; codexErrorInfo?: unknown } | null;
   startedAt?: number | null;
@@ -921,12 +924,12 @@ export function mapNotification(
       const title = fromModel && toModel ? `模型已切换：${fromModel} → ${toModel}` : toModel ? `模型已切换为 ${toModel}` : "模型已自动切换";
       return [out({ sessionUpdate: "ls_notice", level: "warning", title, ...(reason ? { detail: reason } : {}) })];
     }
+    // `warning`, `deprecationNotice`, and `configWarning` are ephemeral runtime/config diagnostics
+    // (re-emitted on every thread resume), not conversation transcript items; CodexDriver logs them.
     case "warning":
     case "deprecationNotice":
-    case "configWarning": {
-      const notice = mapGlobalNotice(method, params);
-      return notice ? [out(notice)] : [];
-    }
+    case "configWarning":
+      return [];
     case "hook/started": {
       const run = obj(params.run);
       const id = str(run?.id);

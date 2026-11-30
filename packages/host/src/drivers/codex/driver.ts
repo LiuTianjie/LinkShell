@@ -29,6 +29,7 @@ import {
   type ApprovalRequest,
   type CodexThread,
   type CodexThreadState,
+  type CodexTurn,
 } from "./mapper.js";
 import { nestHistory, nestUnder } from "../nesting.js";
 import { inOrder } from "../queue.js";
@@ -100,6 +101,35 @@ interface Joined {
 /** Codex's refusal to load a thread that another process has loaded. */
 function heldElsewhere(error: unknown): boolean {
   return error instanceof Error && /already has an active writer/i.test(error.message);
+}
+
+/** True when an older app-server does not support our `thread/turns/list` / `thread/items/list` contract at all. */
+function isMissingRpcMethod(error: unknown): boolean {
+  if (error instanceof RpcError && error.code === RPC_METHOD_NOT_FOUND) return true;
+  if (!(error instanceof Error)) return false;
+  return (
+    /unknown variant [`'"]?thread\/(?:turns|items)\/list[`'"]?|unknown method|method not found/i.test(error.message) ||
+    /(?:unknown|unexpected|unrecognized)\s+field.*(?:itemsView|sortDirection)/i.test(error.message)
+  );
+}
+
+/** True when paginated turn listing is unavailable (older app-server, schema mismatch, or non-paginated thread) and `includeTurns: true` should be tried instead. */
+function isUnsupportedPaginatedTurns(error: unknown): boolean {
+  if (isMissingRpcMethod(error)) return true;
+  if (error instanceof RpcError && error.code === -32602) return true;
+  if (!(error instanceof Error)) return false;
+  // Ephemeral threads reject both paginated listing and includeTurns; don't retry them.
+  if (/ephemeral threads do not support/i.test(error.message)) return false;
+  return /not supported|does not use paginated history|only supports paginated|unknown variant|unknown field|invalid params/i.test(error.message);
+}
+
+/** True when an older app-server rejects `excludeTurns` as an unknown/invalid `thread/resume` field. */
+function isUnsupportedExcludeTurns(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error instanceof RpcError && error.code === -32602 && /excludeTurns/i.test(error.message)) return true;
+  return /(?:unknown|unexpected|unrecognized|invalid|unsupported)\s+(?:field|param|parameter|property|argument).*excludeTurns|excludeTurns.*(?:unknown|unexpected|unrecognized|invalid|not supported|unsupported)/i.test(
+    error.message,
+  );
 }
 
 /** True only when `turn/steer` failed because the expected turn is no longer active. */
@@ -321,6 +351,8 @@ export class CodexDriver implements AgentDriver {
   private readonly releases = new Map<string, ReturnType<typeof setTimeout>>();
   /** What was last announced per thread (settings, commands): a thread joined again says it only if it changed. */
   private readonly announced = new Map<string, string>();
+  /** Per-server support for paginated turn hydration (`excludeTurns` + `thread/turns/list`); cleared on reconnect. */
+  private readonly paginatedTurns = new Map<Home, boolean>();
   private readonly observeIntervalMs: number;
   private readonly releaseDelayMs: number;
   private readonly confirmStartMs: number;
@@ -392,6 +424,7 @@ export class CodexDriver implements AgentDriver {
     this.shared = undefined;
     await this.server?.stop();
     this.server = undefined;
+    this.paginatedTurns.clear();
   }
 
   private readonly attention = new Map<string, { stamp: string; value: CodexAttention | undefined; path: string; session: DiscoveredSession }>();
@@ -463,7 +496,7 @@ export class CodexDriver implements AgentDriver {
   async fork(nativeId: string, options: ForkOptions): Promise<DiscoveredSession> {
     let lastTurnId: string | undefined;
     if (options.upTo) {
-      const { thread } = await this.rpcFor<{ thread: CodexThread }>(nativeId, "thread/read", { threadId: nativeId, includeTurns: true });
+      const thread = await this.readThread(nativeId, nativeId);
       const turns = thread.turns ?? [];
       const picked = options.upTo;
       const holding = turns.find((turn) => turn.items.some((item) => (item as { id?: unknown }).id === picked.itemId));
@@ -524,7 +557,7 @@ export class CodexDriver implements AgentDriver {
       this.abandonThreadApprovals(nativeId);
       if (error instanceof Error && /session .+ is archived\b/i.test(error.message)) {
         // Archives remain readable; opening history must not unarchive or resume the agent.
-        const { thread } = await this.rpc<{ thread: CodexThread }>("thread/read", { threadId: nativeId, includeTurns: true });
+        const thread = await this.readThread(nativeId);
         this.host?.sessionSeen(this.id, { ...threadToDiscovered(thread), archived: true, state: "idle", asyncQuestions: [] });
         const history = await this.withSubAgents(nativeId, thread, threadToHistory(thread, this.mcpApps.lookup(nativeId)));
         this.host?.update(this.id, nativeId, { sessionUpdate: "ls_status", state: "idle" });
@@ -560,33 +593,135 @@ export class CodexDriver implements AgentDriver {
     this.joining.set(threadId, []);
     try {
       // On a running thread, thread/resume rejoins it; otherwise it loads it from disk.
-      const resumed = await this.resume(threadId);
+      const { resumed, home, excludedTurns } = await this.resume(threadId);
       let thread = resumed.thread as CodexThread;
-      const running = thread.turns?.find((turn) => turn.status === "inProgress");
-      if (running) {
-        // The response numbers a running turn's messages itself (item-1,
-        // item-2…): imported like that, they would come a second time under
-        // their real ids. Read from disk they have the ids they keep, and
-        // only what is finished is there.
-        const read = await this.rpcFor<{ thread: CodexThread }>(threadId, "thread/read", { threadId, includeTurns: true }).catch(
-          async (error: unknown) => {
-            await this.rpcFor(threadId, "thread/unsubscribe", { threadId }).catch(() => {});
-            throw error;
-          },
-        );
-        thread = read.thread;
+      let underWay: Record<string, unknown>[] = [];
+      const unsubscribeOnError = async (error: unknown): Promise<never> => {
+        await this.rpcFor(threadId, "thread/unsubscribe", { threadId }).catch(() => {});
+        throw error;
+      };
+      if ((thread.turns?.length ?? 0) > 0) {
+        // Older Codex that ignored `excludeTurns: true` or has paginated turns disabled.
+        if (excludedTurns) this.paginatedTurns.set(home, false);
+        const running = thread.turns!.find((turn) => turn.status === "inProgress");
+        if (running) {
+          // The response numbers a running turn's messages itself (item-1,
+          // item-2…): imported like that, they would come a second time under
+          // their real ids. Read from disk they have the ids they keep, and
+          // only what is finished is there.
+          const read = await this.rpcFor<{ thread: CodexThread }>(threadId, "thread/read", { threadId, includeTurns: true }).catch(unsubscribeOnError);
+          thread = read.thread;
+          underWay = running.items.filter((item) => item.status === "inProgress");
+        }
+      } else if (this.paginatedTurns.get(home) !== false) {
+        try {
+          const turns = await this.listTurns(threadId, (method, params) => this.rpcFor(threadId, method, params));
+          thread = { ...thread, turns };
+          const running = turns.find((turn) => turn.status === "inProgress");
+          underWay = running?.items.filter((item) => item.status === "inProgress") ?? [];
+        } catch (error) {
+          if (!isUnsupportedPaginatedTurns(error)) await unsubscribeOnError(error);
+          if (isMissingRpcMethod(error)) this.paginatedTurns.set(home, false);
+          if (thread.status?.type === "active") {
+            const legacyResumed = await this.rpcFor<{ thread: CodexThread }>(threadId, "thread/resume", { threadId }).catch(unsubscribeOnError);
+            const running = legacyResumed.thread.turns?.find((turn) => turn.status === "inProgress");
+            underWay = running?.items.filter((item) => item.status === "inProgress") ?? [];
+          }
+          const read = await this.rpcFor<{ thread: CodexThread }>(threadId, "thread/read", { threadId, includeTurns: true }).catch(unsubscribeOnError);
+          thread = read.thread;
+        }
       }
       this.settings.set(threadId, settingsFrom(resumed));
       if (thread.cwd) this.cwds.set(threadId, thread.cwd);
-      return { thread, underWay: running?.items.filter((item) => item.status === "inProgress") ?? [] };
+      return { thread, underWay };
     } catch (error) {
       this.joining.delete(threadId);
       throw error;
     }
   }
 
+  /** Reads thread metadata and pages its turns without triggering full-history hydration deprecation. */
+  private async readThread(threadId: string, scopeThreadId?: string): Promise<CodexThread> {
+    const useShared = Boolean(scopeThreadId && this.inShared.has(scopeThreadId) && this.shared);
+    const home: Home = useShared ? "shared" : "own";
+    const request = <T>(method: string, params: unknown): Promise<T> =>
+      scopeThreadId ? this.rpcFor<T>(scopeThreadId, method, params) : this.rpc<T>(method, params);
+    if (this.paginatedTurns.get(home) === false) {
+      const { thread } = await request<{ thread: CodexThread }>("thread/read", { threadId, includeTurns: true });
+      return thread;
+    }
+    const { thread } = await request<{ thread: CodexThread }>("thread/read", { threadId, includeTurns: false });
+    if ((thread.turns?.length ?? 0) > 0) return thread;
+    try {
+      const turns = await this.listTurns(threadId, request);
+      return { ...thread, turns };
+    } catch (error) {
+      if (!isUnsupportedPaginatedTurns(error)) throw error;
+      if (isMissingRpcMethod(error)) this.paginatedTurns.set(home, false);
+      const full = await request<{ thread: CodexThread }>("thread/read", { threadId, includeTurns: true });
+      return full.thread;
+    }
+  }
+
+  /** Pages all turns in chronological order via `thread/turns/list` (and `thread/items/list` if a turn's items aren't full). */
+  private async listTurns(
+    threadId: string,
+    request: <T>(method: string, params: unknown) => Promise<T>,
+  ): Promise<CodexTurn[]> {
+    const turns: CodexTurn[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await request<{ data?: CodexTurn[]; nextCursor?: string | null }>("thread/turns/list", {
+        threadId,
+        sortDirection: "asc",
+        itemsView: "full",
+        limit: 100,
+        ...(cursor ? { cursor } : {}),
+      });
+      turns.push(...(page.data ?? []));
+      cursor = page.nextCursor ?? undefined;
+      if (cursor) {
+        if (seen.has(cursor)) throw RpcError.app("agent_error", "Codex 返回了重复的分页游标");
+        seen.add(cursor);
+      }
+    } while (cursor);
+    for (let index = 0; index < turns.length; index++) {
+      const turn = turns[index]!;
+      if (!turn.itemsView || turn.itemsView === "full") continue;
+      turns[index] = { ...turn, items: await this.listTurnItems(threadId, turn.id, request), itemsView: "full" };
+    }
+    return turns;
+  }
+
+  private async listTurnItems(
+    threadId: string,
+    turnId: string,
+    request: <T>(method: string, params: unknown) => Promise<T>,
+  ): Promise<Record<string, unknown>[]> {
+    const items: Record<string, unknown>[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await request<{ data?: { item: Record<string, unknown> }[]; nextCursor?: string | null }>("thread/items/list", {
+        threadId,
+        turnId,
+        sortDirection: "asc",
+        limit: 200,
+        ...(cursor ? { cursor } : {}),
+      });
+      for (const entry of page.data ?? []) items.push(entry.item);
+      cursor = page.nextCursor ?? undefined;
+      if (cursor) {
+        if (seen.has(cursor)) throw RpcError.app("agent_error", "Codex 返回了重复的分页游标");
+        seen.add(cursor);
+      }
+    } while (cursor);
+    return items;
+  }
+
   /** thread/resume where the thread can be loaded: here, or in Codex's background server if it is loaded there. */
-  private async resume(threadId: string): Promise<Record<string, unknown>> {
+  private async resume(threadId: string): Promise<{ resumed: Record<string, unknown>; home: Home; excludedTurns: boolean }> {
     const places: Home[] = this.inShared.has(threadId) ? ["shared", "own"] : ["own", "shared"];
     let refused: unknown;
     for (const home of places) {
@@ -594,10 +729,20 @@ export class CodexDriver implements AgentDriver {
       try {
         const server = home === "shared" ? this.shared : this.server;
         if (!server) throw RpcError.app("agent_unavailable", "Codex 没有在运行");
-        const resumed = await server.request<Record<string, unknown>>("thread/resume", { threadId });
+        const wantExclude = this.paginatedTurns.get(home) !== false;
+        let excludedTurns = wantExclude;
+        let resumed: Record<string, unknown>;
+        try {
+          resumed = await server.request<Record<string, unknown>>("thread/resume", wantExclude ? { threadId, excludeTurns: true } : { threadId });
+        } catch (error) {
+          if (!wantExclude || !isUnsupportedExcludeTurns(error)) throw error;
+          this.paginatedTurns.set(home, false);
+          excludedTurns = false;
+          resumed = await server.request<Record<string, unknown>>("thread/resume", { threadId });
+        }
         if (home === "shared") this.inShared.add(threadId);
         else this.inShared.delete(threadId);
-        return resumed;
+        return { resumed, home, excludedTurns };
       } catch (error) {
         // Loaded in another process: the other place may be that process. Anything else is the answer.
         if (refused === undefined && !heldElsewhere(error)) throw error;
@@ -620,7 +765,15 @@ export class CodexDriver implements AgentDriver {
     if (active) this.host?.update(this.id, threadId, { sessionUpdate: "ls_turn", state: "started", turnId: active.id });
     this.host?.update(this.id, threadId, { sessionUpdate: "ls_status", state: threadStateOf(thread.status) });
     this.announceQuestions(threadId, thread, true);
-    const read = new Set((thread.turns ?? []).flatMap((turn) => turn.items.map((item) => item.id)));
+    // Exclude in-progress items of an active turn: `threadToHistory` skipped them, so `underWay`
+    // must still start them and buffered deltas/completions for them must not be dropped.
+    const read = new Set(
+      (thread.turns ?? []).flatMap((turn) =>
+        turn.items
+          .filter((item) => !(item.status === "inProgress" && turnUnderWay(turn)))
+          .map((item) => item.id),
+      ),
+    );
     for (const item of underWay) {
       const start = typeof item.id === "string" && read.has(item.id) ? undefined : toolStart(item, this.mcpApps.lookup(threadId));
       if (start) {
@@ -659,7 +812,7 @@ export class CodexDriver implements AgentDriver {
 
   /** Reads the thread from disk, and keeps reading while a device has it open. */
   private async observe(threadId: string): Promise<HistoryItem[]> {
-    const { thread } = await this.rpc<{ thread: CodexThread }>("thread/read", { threadId, includeTurns: true });
+    const thread = await this.readThread(threadId);
     const history = await this.withSubAgents(threadId, thread, threadToHistory(thread, this.mcpApps.lookup(threadId)));
     this.stopObserving(threadId);
     const timer = setInterval(() => void this.refresh(threadId), this.observeIntervalMs);
@@ -706,7 +859,7 @@ export class CodexDriver implements AgentDriver {
     if (stamp !== undefined && stamp === watch.stamp && !childrenChanged) return;
     watch.reading = true;
     try {
-      const { thread } = await this.rpc<{ thread: CodexThread }>("thread/read", { threadId, includeTurns: true });
+      const thread = await this.readThread(threadId);
       const history = await this.withSubAgents(threadId, thread, threadToHistory(thread, this.mcpApps.lookup(threadId)));
       // Joined, or let go, while it was being read.
       if (this.observed.get(threadId) !== watch) return;
@@ -1181,13 +1334,13 @@ export class CodexDriver implements AgentDriver {
             const known = this.children.get(child)!;
             const stamp = known.path ? fileStamp(known.path) : undefined;
             try {
-              const result = await this.rpcFor<{ thread: CodexThread }>(threadId, "thread/read", { threadId: child, includeTurns: true });
-              known.path = result.thread.path ?? undefined;
+              const childThread = await this.readThread(child, threadId);
+              known.path = childThread.path ?? undefined;
               known.stamp = stamp;
               const spawn = history.find((item) => item.itemId === `tool:${callId}` || item.itemId === callId)?.updates
                 .find((update) => update.sessionUpdate === "tool_call" && update.detail?.type === "subagent");
-              this.settleSubagent(threadId, callId, result.thread, spawn?.sessionUpdate === "tool_call" && spawn.detail?.type === "subagent" ? spawn.detail : undefined);
-              return nestHistory(subagentHistory(result.thread, this.mcpApps.lookup(child)), callId);
+              this.settleSubagent(threadId, callId, childThread, spawn?.sessionUpdate === "tool_call" && spawn.detail?.type === "subagent" ? spawn.detail : undefined);
+              return nestHistory(subagentHistory(childThread, this.mcpApps.lookup(child)), callId);
             } catch {
               // A just-started child may not have written its rollout yet.
               known.stamp = undefined;
@@ -2023,6 +2176,7 @@ export class CodexDriver implements AgentDriver {
   }
 
   private onDown(reason: string): void {
+    this.paginatedTurns.delete("own");
     this.clearModels();
     this.skills.clear();
     if (this.stopped) return;
@@ -2126,12 +2280,16 @@ export class CodexDriver implements AgentDriver {
       }
       return;
     }
-    if ((method === "warning" || method === "deprecationNotice" || method === "configWarning") && typeof (params as { threadId?: unknown } | undefined)?.threadId !== "string") {
+    if (method === "warning" || method === "deprecationNotice" || method === "configWarning") {
       const notice = mapGlobalNotice(method, params);
       if (notice) {
-        const targets = this.watching.size > 0 ? [...this.watching].filter((id) => this.attached.has(id) || this.observed.has(id)) : [...this.attached];
-        for (const id of targets) this.host?.update(this.id, id, notice);
-        if (targets.length === 0) this.host?.log(`[codex] ${method}: ${notice.title}${notice.detail ? ` — ${notice.detail}` : ""}`);
+        const scopedId = typeof (params as { threadId?: unknown } | undefined)?.threadId === "string"
+          ? (params as { threadId: string }).threadId
+          : undefined;
+        // Runtime/config/deprecation warnings are ephemeral diagnostics (re-emitted on every thread resume),
+        // never conversation transcript items; keep them in host logs instead of persisting into timelines.
+        const scope = scopedId ? ` (${scopedId})` : "";
+        this.host?.log(`[codex] ${method}${scope}: ${notice.title}${notice.detail ? ` — ${notice.detail}` : ""}`);
       }
       return;
     }
@@ -2428,6 +2586,7 @@ export class CodexDriver implements AgentDriver {
 
   /** Codex's background server went away (stopped, or restarted by its updater): the threads joined there are joined again wherever they are now. */
   private onSharedDown(): void {
+    this.paginatedTurns.delete("shared");
     if (this.stopped) return;
     this.host?.log("[codex] lost Codex's background server");
     this.abandonApprovals("shared");

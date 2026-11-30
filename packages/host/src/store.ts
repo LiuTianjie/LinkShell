@@ -286,6 +286,17 @@ function isHistoryLoadError(update: SessionUpdate | undefined): boolean {
   return update?.sessionUpdate === "ls_error" && update.message.startsWith("读取会话消息失败：") && update.hint === "重新打开会话可重试";
 }
 
+/** Codex runtime/deprecation notices mistakenly persisted into timelines by earlier host versions. */
+function isLegacyCodexDiagnosticNotice(update: SessionUpdate | undefined): boolean {
+  if (update?.sessionUpdate !== "ls_notice" || update.level !== "warning") return false;
+  return (
+    update.title.startsWith("Full-history hydration is deprecated for paginated threads;") ||
+    update.title.startsWith("Codex could not find bubblewrap on PATH.") ||
+    update.title.startsWith("Under-development features enabled:") ||
+    /^Configured service tier `.+` is not advertised as supported for model `.+` and will be omitted from requests\.$/.test(update.title)
+  );
+}
+
 const VISIBLE_SESSION_WHERE =
   "NOT EXISTS (SELECT 1 FROM driver_state WHERE session_id = sessions.id AND key = 'native-missing' AND value = '1')";
 
@@ -627,8 +638,16 @@ export class HostStore {
   hasHistoryLoadErrors(id: string): boolean {
     if (this.closed) return false;
     return this.db.prepare(`SELECT 1 FROM event_meta m JOIN events e ON e.session_id = m.session_id AND e.seq = m.seq
-      WHERE m.session_id = ? AND m.kind = 'ls_error' AND json_extract(e.body, '$.message') LIKE '读取会话消息失败：%'
-      AND json_extract(e.body, '$.hint') = '重新打开会话可重试' LIMIT 1`).get(id) !== undefined;
+      WHERE m.session_id = ? AND m.kind IN ('ls_error', 'ls_notice') AND (
+        (m.kind = 'ls_error' AND json_extract(e.body, '$.message') LIKE '读取会话消息失败：%'
+          AND json_extract(e.body, '$.hint') = '重新打开会话可重试')
+        OR (m.kind = 'ls_notice' AND json_extract(e.body, '$.level') = 'warning' AND (
+          json_extract(e.body, '$.title') LIKE 'Full-history hydration is deprecated for paginated threads;%'
+          OR json_extract(e.body, '$.title') LIKE 'Codex could not find bubblewrap on PATH.%'
+          OR json_extract(e.body, '$.title') LIKE 'Under-development features enabled:%'
+          OR json_extract(e.body, '$.title') LIKE 'Configured service tier % is not advertised as supported for model % and will be omitted from requests.'
+        ))
+      ) LIMIT 1`).get(id) !== undefined;
   }
 
   /** Undo only the old subscribe path's synthetic execution failure. Keep real failed turns. */
@@ -661,9 +680,9 @@ export class HostStore {
     return (this.db.prepare("SELECT * FROM sessions WHERE state = 'error'").all() as unknown as SessionRow[]).map(toSummary);
   }
 
-  /** Keep the original log and cursors intact, but stop replaying old synthetic failures. */
+  /** Keep the original log and cursors intact, but stop replaying old synthetic failures and Codex diagnostic noise. */
   isHistoryLoadEvent(event: SessionEvent): boolean {
-    if (isHistoryLoadError(event.update)) return true;
+    if (isHistoryLoadError(event.update) || isLegacyCodexDiagnosticNotice(event.update)) return true;
     if (this.closed) return false;
     return event.update.sessionUpdate === "ls_status" && event.update.state === "error"
       && isHistoryLoadError(this.readEvent(event.sessionId, event.seq + 1)?.update);

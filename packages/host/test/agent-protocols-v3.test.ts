@@ -45,6 +45,7 @@ afterEach(async () => {
 
 function makeHost() {
   const updates: { agent: string; nativeId: string; update: SessionUpdate }[] = [];
+  const logs: string[] = [];
   const stateMap = new Map<string, Map<string, string>>();
   const storeFor = (agent: string, nativeId: string) => {
     const key = `${agent}:${nativeId}`;
@@ -67,10 +68,11 @@ function makeHost() {
     backgroundTask: (_agent: string, _nativeId: string, _task: BackgroundTask) => {},
     queue: () => {},
     recordUsage: () => {},
+    tasks: () => [],
     state: storeFor,
-    log: () => {},
+    log: (message: string) => { logs.push(message); },
   } as unknown as DriverHost;
-  return { host, updates, stateMap, authChanges: () => authChanges };
+  return { host, updates, logs, stateMap, authChanges: () => authChanges };
 }
 
 describe("A. ACP v1/v2 security, spec compliance, and lifecycle fixes", () => {
@@ -867,6 +869,276 @@ describe("B. Codex app-server protocol fixes", () => {
     });
     expect(internal.overrides.get("t1")).toEqual({ plan: true });
     expect(updates.some((u) => u.nativeId === "t1" && u.update.sessionUpdate === "ls_config")).toBe(true);
+  });
+
+  it("CodexDriver logs warning/deprecationNotice/configWarning instead of persisting them into timelines, and hydrates paginated threads with legacy fallback", async () => {
+    const { host, updates, logs } = makeHost();
+    const driver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const requests: { method: string; params: unknown }[] = [];
+    const internal = driver as unknown as {
+      host: DriverHost;
+      server: { request: (method: string, params: unknown) => Promise<unknown> };
+      attached: Set<string>;
+      watching: Set<string>;
+      models: Promise<unknown[]>;
+      onNotification: (method: string, params: unknown, from: "own" | "shared") => void;
+    };
+    internal.host = host;
+    internal.models = Promise.resolve([]);
+    internal.attached.add("t1");
+    internal.watching.add("t1");
+
+    // Thread-scoped and global runtime/config/deprecation warnings go to host.log only, never ls_notice.
+    expect(mapNotification("warning", { threadId: "t1", message: "Codex could not find bubblewrap on PATH." }, () => ({}))).toEqual([]);
+    expect(mapNotification("deprecationNotice", { threadId: "t1", summary: "Full-history hydration is deprecated" }, () => ({}))).toEqual([]);
+    expect(mapNotification("configWarning", { threadId: "t1", summary: "Unknown key" }, () => ({}))).toEqual([]);
+
+    internal.onNotification("deprecationNotice", {
+      summary: "Full-history hydration is deprecated for paginated threads; use `excludeTurns: true`, then page with `thread/turns/list` and `thread/items/list`.",
+      details: null,
+    }, "own");
+    internal.onNotification("warning", {
+      threadId: "t1",
+      message: "Codex could not find bubblewrap on PATH. Codex will use the bundled bubblewrap in the meantime.",
+    }, "own");
+    internal.onNotification("configWarning", { summary: "Unknown key", path: "~/.codex/config.toml" }, "own");
+    expect(updates).toEqual([]);
+    expect(logs).toEqual([
+      expect.stringContaining("[codex] deprecationNotice: Full-history hydration is deprecated"),
+      expect.stringContaining("[codex] warning (t1): Codex could not find bubblewrap on PATH."),
+      expect.stringContaining("[codex] configWarning: Unknown key"),
+    ]);
+
+    // Paginated attach uses excludeTurns: true + thread/turns/list + thread/items/list (for non-full itemsView),
+    // and keeps inProgress underway tools active in goLive instead of dropping them.
+    internal.attached.clear();
+    internal.watching.clear();
+    updates.length = 0;
+    internal.server = {
+      request: async (method, params) => {
+        requests.push({ method, params });
+        const p = params as Record<string, unknown>;
+        if (method === "thread/resume") {
+          return {
+            thread: { id: p.threadId, cwd: "/repo", createdAt: 1, updatedAt: 2, status: { type: "active", activeFlags: [] }, historyMode: "paginated", turns: [] },
+            model: "gpt-5.4",
+            cwd: "/repo",
+          };
+        }
+        if (method === "thread/turns/list") {
+          if (!p.cursor) {
+            return {
+              data: [{ id: "turn-1", status: "completed", itemsView: "notLoaded", items: [], startedAt: 1, completedAt: 2 }],
+              nextCursor: "page-2",
+              backwardsCursor: null,
+            };
+          }
+          return {
+            data: [{
+              id: "turn-2",
+              status: "inProgress",
+              itemsView: "full",
+              startedAt: 3,
+              completedAt: null,
+              items: [
+                { id: "u2", type: "userMessage", content: [{ type: "text", text: "run tests" }] },
+                { id: "cmd-live", type: "commandExecution", command: "pnpm test", cwd: "/repo", status: "inProgress", aggregatedOutput: "starting\n" },
+              ],
+            }],
+            nextCursor: null,
+            backwardsCursor: null,
+          };
+        }
+        if (method === "thread/items/list") {
+          return {
+            data: [
+              { turnId: "turn-1", item: { id: "u1", type: "userMessage", content: [{ type: "text", text: "hello" }] }, startedAtMs: null, completedAtMs: null },
+              { turnId: "turn-1", item: { id: "a1", type: "agentMessage", text: "hi" }, startedAtMs: null, completedAtMs: null },
+            ],
+            nextCursor: null,
+            backwardsCursor: null,
+          };
+        }
+        if (method === "skills/list" || method === "thread/backgroundTerminals/list") return { data: [] };
+        if (method === "thread/goal/get") return { goal: null };
+        return {};
+      },
+    };
+    const history = await driver.attach("t-paginated");
+    expect(requests.slice(0, 4)).toEqual([
+      { method: "thread/resume", params: { threadId: "t-paginated", excludeTurns: true } },
+      { method: "thread/turns/list", params: { threadId: "t-paginated", sortDirection: "asc", itemsView: "full", limit: 100 } },
+      { method: "thread/turns/list", params: { threadId: "t-paginated", sortDirection: "asc", itemsView: "full", limit: 100, cursor: "page-2" } },
+      { method: "thread/items/list", params: { threadId: "t-paginated", turnId: "turn-1", sortDirection: "asc", limit: 200 } },
+    ]);
+    expect(history.map((item) => item.itemId)).toEqual(["u1", "a1", "u2"]);
+    expect(updates).toContainEqual(expect.objectContaining({
+      nativeId: "t-paginated",
+      update: expect.objectContaining({ sessionUpdate: "tool_call", toolCallId: "cmd-live", status: "in_progress" }),
+    }));
+    expect(updates).toContainEqual(expect.objectContaining({
+      nativeId: "t-paginated",
+      update: expect.objectContaining({ sessionUpdate: "tool_call_update", toolCallId: "cmd-live", appendOutput: "starting\n" }),
+    }));
+    // Live completion for the underway item is NOT dropped as already-read.
+    internal.onNotification("item/completed", {
+      threadId: "t-paginated",
+      item: { id: "cmd-live", type: "commandExecution", command: "pnpm test", cwd: "/repo", status: "completed", exitCode: 0, aggregatedOutput: "starting\ndone\n" },
+    }, "own");
+    expect(updates).toContainEqual(expect.objectContaining({
+      nativeId: "t-paginated",
+      update: expect.objectContaining({ sessionUpdate: "tool_call_update", toolCallId: "cmd-live", status: "completed" }),
+    }));
+
+    // Legacy app-server fallback when thread/turns/list is an unknown variant: caches unsupported and falls back cleanly.
+    const legacyDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const legacyInternal = legacyDriver as unknown as typeof internal;
+    const legacyRequests: { method: string; params: unknown }[] = [];
+    legacyInternal.host = host;
+    legacyInternal.models = Promise.resolve([]);
+    legacyInternal.server = {
+      request: async (method, params) => {
+        legacyRequests.push({ method, params });
+        const p = params as Record<string, unknown>;
+        if (method === "thread/resume") {
+          const turns = p.excludeTurns === true
+            ? []
+            : [{ id: "t1", status: "completed", items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: "legacy" }] }] }];
+          return { thread: { id: p.threadId, cwd: "/repo", createdAt: 1, updatedAt: 2, status: { type: "idle" }, turns }, model: "gpt-5.4", cwd: "/repo" };
+        }
+        if (method === "thread/turns/list") {
+          throw new RpcError(-32600, "Invalid request: unknown variant `thread/turns/list`");
+        }
+        if (method === "thread/read") {
+          return {
+            thread: {
+              id: p.threadId, cwd: "/repo", createdAt: 1, updatedAt: 2, status: { type: "idle" },
+              turns: [{ id: "t1", status: "completed", items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: "legacy" }] }] }],
+            },
+          };
+        }
+        if (method === "skills/list" || method === "thread/backgroundTerminals/list") return { data: [] };
+        if (method === "thread/goal/get") return { goal: null };
+        return {};
+      },
+    };
+    const firstLegacy = await legacyDriver.attach("t-legacy-1");
+    expect(firstLegacy.map((item) => item.itemId)).toEqual(["u1"]);
+    expect(legacyRequests.slice(0, 3)).toEqual([
+      { method: "thread/resume", params: { threadId: "t-legacy-1", excludeTurns: true } },
+      { method: "thread/turns/list", params: { threadId: "t-legacy-1", sortDirection: "asc", itemsView: "full", limit: 100 } },
+      { method: "thread/read", params: { threadId: "t-legacy-1", includeTurns: true } },
+    ]);
+    // Second attach on the same legacy server skips excludeTurns + thread/turns/list directly.
+    legacyRequests.length = 0;
+    const secondLegacy = await legacyDriver.attach("t-legacy-2");
+    expect(secondLegacy.map((item) => item.itemId)).toEqual(["u1"]);
+    expect(legacyRequests[0]).toEqual({ method: "thread/resume", params: { threadId: "t-legacy-2" } });
+    expect(legacyRequests.some((r) => r.method === "thread/turns/list")).toBe(false);
+
+    // Older Codex that silently ignores `excludeTurns: true` returns turns inline and immediately disables pagination for that server.
+    const ignoreDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const ignoreInternal = ignoreDriver as unknown as typeof internal;
+    const ignoreRequests: { method: string; params: unknown }[] = [];
+    ignoreInternal.host = host;
+    ignoreInternal.models = Promise.resolve([]);
+    ignoreInternal.server = {
+      request: async (method, params) => {
+        ignoreRequests.push({ method, params });
+        const p = params as Record<string, unknown>;
+        if (method === "thread/resume") {
+          return {
+            thread: {
+              id: p.threadId, cwd: "/repo", createdAt: 1, updatedAt: 2, status: { type: "idle" },
+              turns: [{ id: "t1", status: "completed", items: [{ id: "u-inline", type: "userMessage", content: [{ type: "text", text: "old" }] }] }],
+            },
+            model: "gpt-5.4",
+            cwd: "/repo",
+          };
+        }
+        if (method === "skills/list" || method === "thread/backgroundTerminals/list") return { data: [] };
+        if (method === "thread/goal/get") return { goal: null };
+        return {};
+      },
+    };
+    expect((await ignoreDriver.attach("t-ignore-1")).map((item) => item.itemId)).toEqual(["u-inline"]);
+    ignoreRequests.length = 0;
+    expect((await ignoreDriver.attach("t-ignore-2")).map((item) => item.itemId)).toEqual(["u-inline"]);
+    expect(ignoreRequests[0]).toEqual({ method: "thread/resume", params: { threadId: "t-ignore-2" } });
+
+    // Older Codex rejecting `excludeTurns` (-32602) retries without `excludeTurns`; intermediate Codex rejecting `itemsView` falls back too.
+    const strictDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const strictInternal = strictDriver as unknown as typeof internal;
+    const strictRequests: { method: string; params: unknown }[] = [];
+    strictInternal.host = host;
+    strictInternal.models = Promise.resolve([]);
+    strictInternal.server = {
+      request: async (method, params) => {
+        strictRequests.push({ method, params });
+        const p = params as Record<string, unknown>;
+        if (method === "thread/resume") {
+          if (p.excludeTurns !== undefined) throw new RpcError(-32602, "unknown field `excludeTurns`");
+          return {
+            thread: {
+              id: p.threadId, cwd: "/repo", createdAt: 1, updatedAt: 2, status: { type: "idle" },
+              turns: [{ id: "t1", status: "completed", items: [{ id: "u-strict", type: "userMessage", content: [{ type: "text", text: "strict" }] }] }],
+            },
+            model: "gpt-5.4",
+            cwd: "/repo",
+          };
+        }
+        if (method === "skills/list" || method === "thread/backgroundTerminals/list") return { data: [] };
+        if (method === "thread/goal/get") return { goal: null };
+        return {};
+      },
+    };
+    expect((await strictDriver.attach("t-strict")).map((item) => item.itemId)).toEqual(["u-strict"]);
+    expect(strictRequests.slice(0, 2)).toEqual([
+      { method: "thread/resume", params: { threadId: "t-strict", excludeTurns: true } },
+      { method: "thread/resume", params: { threadId: "t-strict" } },
+    ]);
+
+    // Per-thread legacy error (`does not use paginated history`) falls back for that thread without disabling pagination server-wide.
+    const mixedDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const mixedInternal = mixedDriver as unknown as typeof internal;
+    const mixedRequests: { method: string; params: unknown }[] = [];
+    mixedInternal.host = host;
+    mixedInternal.models = Promise.resolve([]);
+    mixedInternal.server = {
+      request: async (method, params) => {
+        mixedRequests.push({ method, params });
+        const p = params as Record<string, unknown>;
+        if (method === "thread/resume") {
+          return { thread: { id: p.threadId, cwd: "/repo", createdAt: 1, updatedAt: 2, status: { type: "idle" }, turns: [] }, model: "gpt-5.4", cwd: "/repo" };
+        }
+        if (method === "thread/turns/list") {
+          if (p.threadId === "t-old-thread") throw new RpcError(-32600, "thread t-old-thread does not use paginated history");
+          return {
+            data: [{ id: "t2", status: "completed", itemsView: "full", items: [{ id: "u-new", type: "userMessage", content: [{ type: "text", text: "new" }] }] }],
+            nextCursor: null,
+            backwardsCursor: null,
+          };
+        }
+        if (method === "thread/read") {
+          return {
+            thread: {
+              id: p.threadId, cwd: "/repo", createdAt: 1, updatedAt: 2, status: { type: "idle" },
+              turns: [{ id: "t1", status: "completed", items: [{ id: "u-old", type: "userMessage", content: [{ type: "text", text: "old" }] }] }],
+            },
+          };
+        }
+        if (method === "skills/list" || method === "thread/backgroundTerminals/list") return { data: [] };
+        if (method === "thread/goal/get") return { goal: null };
+        return {};
+      },
+    };
+    expect((await mixedDriver.attach("t-old-thread")).map((item) => item.itemId)).toEqual(["u-old"]);
+    mixedRequests.length = 0;
+    expect((await mixedDriver.attach("t-new-thread")).map((item) => item.itemId)).toEqual(["u-new"]);
+    expect(mixedRequests.slice(0, 2)).toEqual([
+      { method: "thread/resume", params: { threadId: "t-new-thread", excludeTurns: true } },
+      { method: "thread/turns/list", params: { threadId: "t-new-thread", sortDirection: "asc", itemsView: "full", limit: 100 } },
+    ]);
   });
 });
 
