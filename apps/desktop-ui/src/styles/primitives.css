@@ -832,6 +832,16 @@
     cursor: not-allowed;
   }
 
+  .ls-menu__item:has(.ls-composer-chip-desc) {
+    align-items: flex-start;
+    padding-block: 6px;
+  }
+
+  .ls-menu__item:has(.ls-composer-chip-desc) .ls-menu__check,
+  .ls-menu__item:has(.ls-composer-chip-desc) .ls-menu__icon {
+    margin-block-start: 2px;
+  }
+
   .ls-menu__check {
     inline-size: 14px;
     block-size: 14px;

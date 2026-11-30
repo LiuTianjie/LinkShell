@@ -460,6 +460,16 @@
     color: var(--ls-fg);
   }
 
+  .ls-timeline-stage {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+  }
+
   .ls-timeline-scroller {
     container-name: timeline-scroll;
     container-type: scroll-state;
@@ -467,32 +477,63 @@
     min-inline-size: 0;
     min-block-size: 0;
     overflow-y: auto;
+    overflow-x: clip;
     overflow-anchor: none;
     overscroll-behavior: contain;
     scrollbar-gutter: stable;
     padding-inline: 24px;
-    padding-block: 20px 16px;
+    /* Keep bottom padding at 0 so sticky controls anchor flush against the scroller bottom;
+       bottom breathing room lives on `.ls-timeline-track`. */
+    padding-block: 20px 0;
   }
 
-  /* Bottom fade sits below `.ls-jump-bottom-anchor` so the jump pill is never clipped by a mask. */
+  /* Flush to `.ls-timeline-stage` bottom (outside the scrollport so no text ever peeks below it)
+     and hidden while resting at the bottom. */
   .ls-timeline-bottom-fade {
-    position: sticky;
+    position: absolute;
+    inset-inline: 0 10px;
     inset-block-end: 0;
-    block-size: 20px;
-    margin-block-start: -20px;
-    margin-inline: -24px;
-    background: linear-gradient(to bottom, transparent, var(--ls-plain));
+    block-size: 24px;
+    background: linear-gradient(
+      to bottom,
+      transparent 0%,
+      color-mix(in srgb, var(--ls-plain) 74%, transparent) 66%,
+      var(--ls-plain) 100%
+    );
+    opacity: 0;
+    transition: opacity 140ms ease-out;
     pointer-events: none;
     z-index: 4;
+  }
+
+  .ls-timeline-bottom-fade[data-visible="true"] {
+    opacity: 1;
   }
 
   .ls-timeline-track {
     inline-size: 100%;
     max-inline-size: 740px;
     margin-inline: auto;
+    padding-block-end: 28px;
     display: flex;
     flex-direction: column;
     gap: 16px;
+  }
+
+  /* Safe paint bleed so focus outlines and optical left-aligned controls stay inside
+     the border box even when `content-visibility: auto` applies `contain: paint`. */
+  .ls-timeline-item {
+    padding-inline: 8px;
+    padding-block: 2px;
+    margin-inline: -8px;
+    margin-block: -2px;
+  }
+
+  /* Tighten vertical rhythm after turns carrying a hover-only action strip without pulling
+     the action buttons outside `.ls-timeline-item`'s paint-contained border box. */
+  .ls-timeline-item:has(> .ls-turn-agent > .ls-turn-agent-actions),
+  .ls-timeline-item:has(> .ls-turn-user > .ls-turn-user-meta) {
+    margin-block-end: -10px;
   }
 
   /* Historical offscreen virtualization without breaking native find or scrollbar height */
@@ -505,6 +546,38 @@
     .ls-timeline-item[data-historical="true"] {
       contain: layout style paint;
     }
+  }
+
+  /* Indented thread rail for rows expanded beneath a collapsed turn-work or step summary */
+  .ls-timeline-nested-group {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-block-start: -8px;
+    margin-inline-start: 4px;
+    padding-inline-start: 14px;
+    padding-block: 2px 4px;
+    border-inline-start: 1.5px solid var(--ls-border);
+  }
+
+  .ls-timeline-nested-group .ls-turn-agent {
+    font-size: var(--ls-text-base);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-timeline-nested-group .ls-markdown {
+    font-size: var(--ls-text-base);
+    line-height: 1.58;
+    color: var(--ls-fg-2);
+  }
+
+  /* Intermediate status commentary inside an expanded turn-work rail skips the 26px action strip. */
+  .ls-timeline-nested-group .ls-turn-agent-actions {
+    display: none;
+  }
+
+  .ls-timeline-nested-group .ls-timeline-item:has(> .ls-turn-agent > .ls-turn-agent-actions) {
+    margin-block-end: -2px;
   }
 
   /* Calm, actionable session connection recovery bar */
@@ -555,12 +628,12 @@
   }
 
   /*
-   * Jump-to-bottom pill: sticky at the end of the scroller above `.ls-timeline-bottom-fade`
-   * (no parent mask-image), so it stays crisp and unclipped while honoring scroll-state queries.
+   * Jump-to-bottom pill: sticky at the end of `.ls-timeline-scroller` (which has 0 bottom padding)
+   * so it sits cleanly right above the composer while honoring scroll-state queries.
    */
   .ls-jump-bottom-anchor {
     position: sticky;
-    inset-block-end: 12px;
+    inset-block-end: 10px;
     block-size: 0;
     display: flex;
     justify-content: center;
@@ -658,19 +731,24 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    min-block-size: 26px;
     font-size: var(--ls-text-xs);
     color: var(--ls-fg-3);
     opacity: 0;
     transition: opacity 120ms ease;
-    /* The row is invisible until hover: it sits in the gap to the next item instead of adding
-       its own height to it, so messages keep one rhythm. */
     position: relative;
     z-index: 1;
-    margin-block-end: -18px;
+  }
+
+  .ls-turn-user-meta .ls-btn[data-size="icon-sm"] {
+    inline-size: 26px;
+    block-size: 26px;
+    border-radius: var(--ls-radius-xs);
   }
 
   .ls-turn-user:hover .ls-turn-user-meta,
   .ls-turn-user:focus-within .ls-turn-user-meta,
+  .ls-turn-user-meta[data-always-visible="true"],
   .ls-turn-user-meta:has(button:not([aria-label])) {
     opacity: 1;
   }
@@ -703,15 +781,16 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    margin-block-start: -2px;
+    margin-block-start: -4px;
     margin-inline-start: -6px;
     position: relative;
     z-index: 1;
-    margin-block-end: -14px;
   }
 
-  .ls-turn-agent:hover .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn,
-  .ls-turn-agent:focus-within .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn {
+  .ls-turn-agent:hover > .ls-turn-agent-actions .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn,
+  .ls-turn-agent:focus-within > .ls-turn-agent-actions .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn,
+  .ls-code-fence:hover .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn,
+  .ls-code-fence:focus-within .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn {
     opacity: 1;
   }
 
@@ -863,8 +942,24 @@
     padding-inline: 5px;
     padding-block: 1.5px;
     border-radius: var(--ls-radius-xs);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
     background: var(--ls-inset);
     color: var(--ls-code-fg);
+  }
+
+  .ls-markdown :not(pre) > code[role="button"] {
+    transition: background-color 110ms ease-out, border-color 110ms ease-out, color 110ms ease-out;
+  }
+
+  .ls-markdown :not(pre) > code[role="button"]:hover {
+    background: var(--ls-hover);
+    border-color: var(--ls-border-strong);
+    color: var(--ls-accent);
+  }
+
+  .ls-markdown :not(pre) > code[role="button"]:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
   }
 
   /* Shiki Code Fence (`overflow: clip` per MWG `css-layout`) */
@@ -945,13 +1040,72 @@
 
   .ls-md-table-wrap th {
     background: var(--ls-bg);
+    border-block-end-color: var(--ls-border);
     font-weight: 600;
     color: var(--ls-fg-2);
   }
 
+  .ls-md-table-wrap tbody tr:last-child td {
+    border-block-end: 0;
+  }
+
   /* ==========================================================================
-   * 4. Folded Steps, Tool Calls, Subagents & Diffs (Strict Neutral Ink Rule)
+   * 4. Finished-Turn Work Toggle, Folded Steps, Tool Calls, Subagents & Diffs
    * ========================================================================== */
+  .ls-turn-work-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-inline-size: 100%;
+    margin-inline-start: -6px;
+    padding-inline: 6px;
+    padding-block: 4px;
+    border: 0;
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    text-align: start;
+    cursor: pointer;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
+  }
+
+  .ls-turn-work-btn:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-turn-work-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-turn-work-chevron {
+    display: inline-flex;
+    color: var(--ls-fg-3);
+    transition: transform 140ms ease-out, color 120ms ease-out;
+  }
+
+  .ls-turn-work-btn:hover .ls-turn-work-chevron {
+    color: var(--ls-fg-2);
+  }
+
+  .ls-turn-work-btn[aria-expanded="true"] .ls-turn-work-chevron {
+    transform: rotate(90deg);
+  }
+
+  .ls-turn-end-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-3);
+  }
   .ls-step-summary-btn {
     display: inline-flex;
     align-items: center;
@@ -1039,12 +1193,25 @@
     transition: background-color 120ms ease, border-color 120ms ease;
   }
 
+  /* Shift the collapsed wrapper itself instead of its inner trigger so `.ls-collapsible-log`'s
+     `overflow: clip` never trims the trigger's left padding or focus ring. */
+  .ls-timeline-tool-log:not([data-open="true"]),
+  .ls-timeline-thought-log:not([data-open="true"]) {
+    margin-inline-start: -6px;
+    overflow: visible;
+  }
+
   .ls-timeline-tool-log .ls-collapsible-log__trigger,
   .ls-timeline-thought-log .ls-collapsible-log__trigger {
     min-block-size: 26px;
     padding: 3px 6px;
-    margin-inline-start: -6px;
+    border-radius: var(--ls-radius-sm);
     color: var(--ls-fg-3);
+  }
+
+  .ls-timeline-tool-log:not([data-open="true"]) .ls-collapsible-log__trigger:hover,
+  .ls-timeline-thought-log:not([data-open="true"]) .ls-collapsible-log__trigger:hover {
+    background-color: var(--ls-hover);
   }
 
   .ls-timeline-tool-log[data-open="true"],
@@ -1063,7 +1230,7 @@
   .ls-timeline-tool-log[data-open="true"] .ls-collapsible-log__trigger,
   .ls-timeline-thought-log[data-open="true"] .ls-collapsible-log__trigger {
     padding: 6px 10px;
-    margin-inline-start: 0;
+    border-radius: 0;
     color: var(--ls-fg-2);
   }
 
@@ -1410,7 +1577,7 @@
     gap: 8px;
     padding: 8px 12px;
     background: var(--ls-card);
-    border-block-top: 1px solid var(--ls-border-subtle);
+    border-block-start: 1px solid var(--ls-border-subtle);
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
     color: var(--ls-fg);
@@ -1992,6 +2159,22 @@
 
   .ls-composer-box:focus-within {
     border-color: var(--ls-accent);
+    box-shadow:
+      var(
+        --ls-rim-island,
+        light-dark(
+          inset 0 1px 0 rgba(255, 255, 255, 0.9),
+          inset 0 1px 0 rgba(255, 255, 255, 0.055)
+        )
+      ),
+      var(
+        --ls-shadow-composer,
+        light-dark(
+          0 10px 28px -8px rgba(15, 17, 22, 0.09),
+          0 14px 36px -6px rgba(0, 0, 0, 0.52)
+        )
+      ),
+      0 0 0 3px color-mix(in oklab, var(--ls-accent-soft) 72%, transparent);
   }
 
   .ls-composer-box[data-dragging="true"] {
@@ -2218,7 +2401,9 @@
   }
 
   .ls-composer-chip:hover:not(:disabled),
-  .composer-chip:hover:not(:disabled) {
+  .composer-chip:hover:not(:disabled),
+  .ls-composer-chip[aria-expanded="true"]:not(:disabled),
+  .composer-chip[aria-expanded="true"]:not(:disabled) {
     background: var(--ls-hover);
     color: var(--ls-fg);
   }

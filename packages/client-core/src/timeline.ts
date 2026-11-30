@@ -125,6 +125,8 @@ export interface SessionView {
    * when it simply finished. A message sent while the agent works doesn't end its turn.
    */
   turnBreaks?: string[];
+  /** Wall-clock elapsed ms of each finished turn whose start and end were observed, keyed by its turn-break item id. */
+  turnDurations?: Record<string, number>;
   permissions: PendingPermission[];
   config: SessionConfigOption[];
   commands: { name: string; description: string; hint?: string }[];
@@ -188,6 +190,7 @@ interface BatchState {
   items: WeakSet<TimelineItem[]>;
   indexes: WeakSet<Record<string, number>>;
   turnBreaks: WeakSet<string[]>;
+  turnDurations: WeakSet<Record<string, number>>;
   streaming: WeakMap<TimelineItem[], Set<number>>;
   subs: WeakMap<TimelineItem[], Set<number>>;
 }
@@ -198,6 +201,7 @@ function createBatch(): BatchState {
     items: new WeakSet(),
     indexes: new WeakSet(),
     turnBreaks: new WeakSet(),
+    turnDurations: new WeakSet(),
     streaming: new WeakMap(),
     subs: new WeakMap(),
   };
@@ -827,6 +831,7 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
           batch,
         );
         const last = lastServerItem(ended.items)?.id;
+        const elapsed = view.turnStartedAt !== undefined && ts >= view.turnStartedAt ? ts - view.turnStartedAt : undefined;
         let marked = ended;
         if (last && ended.turnBreaks?.at(-1) !== last) {
           if (batch) {
@@ -841,6 +846,21 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
             marked = patchView(ended, { turnBreaks }, batch);
           } else {
             marked = { ...ended, turnBreaks: [...(ended.turnBreaks ?? []), last] };
+          }
+        }
+        if (last && elapsed !== undefined && elapsed > 0) {
+          if (batch) {
+            let turnDurations: Record<string, number>;
+            if (marked.turnDurations && batch.turnDurations.has(marked.turnDurations)) {
+              turnDurations = marked.turnDurations;
+              turnDurations[last] = elapsed;
+            } else {
+              turnDurations = { ...(marked.turnDurations ?? {}), [last]: elapsed };
+              batch.turnDurations.add(turnDurations);
+            }
+            marked = patchView(marked, { turnDurations }, batch);
+          } else {
+            marked = { ...marked, turnDurations: { ...(marked.turnDurations ?? {}), [last]: elapsed } };
           }
         }
         // A normal end is implied; limits and refusals must remain visible.
@@ -1094,7 +1114,26 @@ function joinViews(earlier: SessionView, later: SessionView): SessionView {
   // Where the earlier page's turns ended, as well as the later page's.
   const before = (earlier.turnBreaks ?? []).flatMap((id) => (moved.has(id) ? (moved.get(id) ? [moved.get(id)!] : []) : [id]));
   const breaks = [...new Set([...before, ...(later.turnBreaks ?? [])])].filter((id) => index[id] !== undefined);
-  return { ...later, items, index, ...(breaks.length ? { turnBreaks: breaks } : {}) };
+  const durations: Record<string, number> = {};
+  if (earlier.turnDurations) {
+    for (const [id, ms] of Object.entries(earlier.turnDurations)) {
+      const target = moved.has(id) ? moved.get(id) : id;
+      if (target && index[target] !== undefined) durations[target] = ms;
+    }
+  }
+  if (later.turnDurations) {
+    for (const [id, ms] of Object.entries(later.turnDurations)) {
+      if (index[id] !== undefined) durations[id] = ms;
+    }
+  }
+  const hasDurations = Object.keys(durations).length > 0;
+  return {
+    ...later,
+    items,
+    index,
+    ...(breaks.length ? { turnBreaks: breaks } : {}),
+    ...(hasDurations ? { turnDurations: durations } : {}),
+  };
 }
 
 /**
@@ -1146,11 +1185,23 @@ function moveOut(view: SessionView, id: string, batch?: BatchState): SessionView
   const before = at !== undefined ? view.items[at - 1]?.id : undefined;
   const hadBreak = at !== undefined && Boolean(view.turnBreaks?.includes(id));
   const prevBreaks = view.turnBreaks;
+  const prevDuration = at !== undefined ? view.turnDurations?.[id] : undefined;
+  const prevDurations = view.turnDurations;
   const removed = removeItemInternal(view, id, batch);
-  if (!hadBreak || !prevBreaks) return removed;
-  const turnBreaks = prevBreaks.flatMap((entry) => (entry !== id ? [entry] : before && !prevBreaks.includes(before) ? [before] : []));
-  batch?.turnBreaks.add(turnBreaks);
-  return patchView(removed, { turnBreaks }, batch);
+  let next = removed;
+  if (hadBreak && prevBreaks) {
+    const turnBreaks = prevBreaks.flatMap((entry) => (entry !== id ? [entry] : before && !prevBreaks.includes(before) ? [before] : []));
+    batch?.turnBreaks.add(turnBreaks);
+    next = patchView(next, { turnBreaks }, batch);
+  }
+  if (prevDuration !== undefined && prevDurations) {
+    const turnDurations = { ...prevDurations };
+    delete turnDurations[id];
+    if (before && turnDurations[before] === undefined) turnDurations[before] = prevDuration;
+    batch?.turnDurations.add(turnDurations);
+    next = patchView(next, { turnDurations }, batch);
+  }
+  return next;
 }
 
 function removeItemInternal(view: SessionView, id: string, batch?: BatchState): SessionView {

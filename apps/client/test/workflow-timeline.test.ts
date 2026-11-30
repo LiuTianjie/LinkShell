@@ -79,16 +79,22 @@ describe("workflow agents in the main conversation", () => {
 });
 
 describe("folding completed agent activity", () => {
-  it("folds many completed agents between main replies and expands without losing items", () => {
+  it("folds completed turn work (commentary + completed agents) above the final reply and expands without losing items", () => {
     const items = [agent("before"), ...Array.from({ length: 50 }, (_, i) => finishedTool(`a${i}`)), agent("after")];
     const folded = rows(items);
-    expect(folded.map((row) => row.type)).toEqual(["item", "steps", "item"]);
-    expect(folded[1]).toMatchObject({ steps: items.slice(1, -1), open: false });
-    expect(folded[2]).toMatchObject({ item: { id: "after" }, last: true });
-    expect(rows(items, new Set(["steps-a0"])).filter((row) => row.type === "item").map((row) => row.item.id)).toEqual(items.map((item) => item.id));
-    // Opened, the fold's own steps are drawn inside it; the replies around it aren't.
-    const opened = rows(items, new Set(["steps-a0"])).filter((row) => row.type === "item");
-    expect(opened.map((row) => !!row.nested)).toEqual([false, ...Array.from({ length: 50 }, () => true), false]);
+    expect(folded.map((row) => row.type)).toEqual(["work", "item"]);
+    expect(folded[0]).toMatchObject({ key: "work-before", steps: items.slice(1, -1), open: false });
+    expect(folded[1]).toMatchObject({ item: { id: "after" }, last: true });
+    // Opening the turn work row shows intermediate commentary + inner collapsed steps run.
+    const openedWork = rows(items, new Set(["work-before"]));
+    expect(openedWork.map((row) => row.type)).toEqual(["work", "item", "steps", "item"]);
+    expect(openedWork[1]).toMatchObject({ item: { id: "before" }, nested: true });
+    expect(openedWork[2]).toMatchObject({ key: "steps-a0", steps: items.slice(1, -1), nested: true, open: false });
+    expect(openedWork[3]).toMatchObject({ item: { id: "after" }, last: true });
+    // Opening both levels shows every item in order, with pre-answer work nested and the final reply outside.
+    const openedAll = rows(items, new Set(["work-before", "steps-a0"])).filter((row) => row.type === "item");
+    expect(openedAll.map((row) => row.item.id)).toEqual(items.map((item) => item.id));
+    expect(openedAll.map((row) => !!row.nested)).toEqual([true, ...Array.from({ length: 50 }, () => true), false]);
   });
 
   it("does not fold a completed launch while its background work is still running or paused", () => {

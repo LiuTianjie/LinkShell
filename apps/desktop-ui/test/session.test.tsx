@@ -1733,4 +1733,127 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     expect(imgs[0]?.getAttribute("src")).toBe(`data:image/gif;base64,${gifBase64}`);
     expect(imgs[1]?.getAttribute("src")).toBe(`data:image/gif;base64,${gifBase64}`);
   });
+
+  it("folds a completed turn's commentary and tools into one calm TurnWorkRow, expands into a nested rail on click, and auto-expands on search match", async () => {
+    const view: SessionView = {
+      ...emptyView("codex:work-fold-1"),
+      turnBreaks: ["final-reply"],
+      turnDurations: { "final-reply": 832_000 },
+      items: [
+        {
+          kind: "user",
+          id: "u1",
+          blocks: [{ type: "text", text: "对比两区分布" }],
+          ts: 1_000_000,
+        },
+        {
+          kind: "agent",
+          id: "c1",
+          text: "我会分两步看：先查高活口径，再看回流时长。",
+          ts: 1_001_000,
+          streaming: false,
+        },
+        {
+          kind: "tool",
+          id: "cmd1",
+          title: "Run query_eu.py",
+          ts: 1_002_000,
+          endedTs: 1_020_000,
+          toolKind: "execute",
+          status: "completed",
+          content: [],
+          output: "needle-secret-metric=2232",
+          detail: { type: "command", command: "python3 query_eu.py" },
+        },
+        {
+          kind: "tool",
+          id: "cmd2",
+          title: "Run query_me.py",
+          ts: 1_021_000,
+          endedTs: 1_050_000,
+          toolKind: "execute",
+          status: "completed",
+          content: [],
+          output: "done",
+          detail: { type: "command", command: "python3 query_me.py" },
+        },
+        {
+          kind: "agent",
+          id: "final-reply",
+          text: "你的假设在排位局数上部分成立，在真实分上不太成立。",
+          ts: 1_832_000,
+          streaming: false,
+        },
+      ],
+    };
+
+    const summary: SessionSummary = {
+      id: "codex:work-fold-1",
+      agent: "codex",
+      nativeId: "native-work-fold-1",
+      cwd: "/Users/dev/linkshell",
+      title: "两区分布对比",
+      state: "idle",
+      pendingPermissions: 0,
+      lastSeq: 5,
+      archived: false,
+      createdAt: 1_000_000,
+      updatedAt: 1_832_000,
+    };
+
+    createMockConnection({
+      state: {
+        sessions: [summary],
+        views: { [summary.id]: view },
+        ready: { [summary.id]: true },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={summary.id} />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+
+    // Collapsed by default: one quiet "用时 13 分 52 秒" trigger sits directly above the final answer.
+    const workBtn = container.querySelector<HTMLButtonElement>(".ls-turn-work-btn");
+    expect(workBtn).not.toBeNull();
+    expect(workBtn?.getAttribute("aria-expanded")).toBe("false");
+    expect(workBtn?.textContent).toContain("用时 13 分 52 秒");
+    expect(container.textContent).toContain("你的假设在排位局数上部分成立");
+    expect(container.textContent).not.toContain("我会分两步看");
+    expect(container.querySelector(".ls-timeline-nested-group")).toBeNull();
+    // Bottom fade lives inside .ls-timeline-stage (outside scroller padding), never floating mid-text.
+    expect(container.querySelector(".ls-timeline-stage > .ls-timeline-bottom-fade")).not.toBeNull();
+
+    // Clicking expands the turn work inside a single connected nested rail.
+    await act(async () => {
+      workBtn!.click();
+    });
+    expect(workBtn?.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector(".ls-timeline-nested-group")).not.toBeNull();
+    expect(container.textContent).toContain("我会分两步看");
+    expect(container.querySelector(".ls-timeline-nested-group .ls-step-summary-btn")).not.toBeNull();
+
+    // Clicking again collapses it cleanly back to the single line.
+    await act(async () => {
+      workBtn!.click();
+    });
+    expect(workBtn?.getAttribute("aria-expanded")).toBe("false");
+    expect(container.textContent).not.toContain("我会分两步看");
+
+    // Searching for output hidden inside both the folded work block and inner steps auto-expands both levels.
+    const key = sessionKeyOf(DESKTOP_LOCAL, summary.id);
+    await act(async () => {
+      sessionUiStore.getState().setSearchOpen(key, true);
+      sessionUiStore.getState().setSearchQuery(key, "needle-secret-metric");
+    });
+    await flushAsync();
+    expect(container.textContent).toContain("我会分两步看");
+    expect(container.textContent).toContain("query_eu.py");
+    expect(container.textContent).toContain("needle-secret-metric=2232");
+  });
 });

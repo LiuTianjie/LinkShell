@@ -786,8 +786,6 @@
 
   .ls-fusion-app-card {
     position: relative;
-    content-visibility: auto;
-    contain-intrinsic-size: auto 132px;
     view-transition-name: match-element;
     display: flex;
     flex-direction: column;

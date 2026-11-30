@@ -13,7 +13,7 @@ import { colors } from "@/theme/colors";
 import { type } from "@/theme/type";
 import { Icon } from "../icon";
 import { AgentMessage, DriverChange, ErrorCard, Notice, PermissionResult, PlanCard, Thought, TimeSeparator, TurnEnd, UserMessage } from "./items";
-import { StepsSummary } from "./steps";
+import { StepsSummary, TurnWorkSummary } from "./steps";
 import { GLYPH, ToolCall } from "./tool-call";
 import { FloatingComputerUse } from "../computer-use-preview";
 import { computerUseTopInset } from "@/lib/computer-use";
@@ -61,6 +61,8 @@ function EarlierRow({ loading, onPress }: { loading: boolean; onPress: () => voi
 
 export interface TimelineProps {
   items: TimelineItem[];
+  turnBreaks?: readonly string[];
+  turnDurations?: Readonly<Record<string, number>>;
   computerPreview?: boolean;
   previewHeaderConsumed?: boolean;
   planId?: string;
@@ -88,7 +90,7 @@ export interface TimelineRef {
 }
 
 export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline(
-  { items, computerPreview = false, previewHeaderConsumed = false, planId, turnActive, activity, composerInset, keyboardOffset, onFailedMessage, onScroll, header, earlier, anchorEnd = true, alignEnd = anchorEnd },
+  { items, turnBreaks, turnDurations, computerPreview = false, previewHeaderConsumed = false, planId, turnActive, activity, composerInset, keyboardOffset, onFailedMessage, onScroll, header, earlier, anchorEnd = true, alignEnd = anchorEnd },
   ref,
 ) {
   const headerHeight = useHeaderHeight();
@@ -146,7 +148,10 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
     return () => clearTimeout(timer);
   }, [waiting]);
   const visibleItems = shown.current;
-  const rows = useMemo(() => buildRows(visibleItems, Date.now(), open, seams.current, turnActive), [visibleItems, open, turnActive]);
+  const rows = useMemo(
+    () => buildRows(visibleItems, Date.now(), open, seams.current, turnActive, { turnBreaks, turnDurations }),
+    [visibleItems, open, turnActive, turnBreaks, turnDurations],
+  );
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
   const pendingScrollItemRef = useRef<{ id: string; animated: boolean } | null>(null);
@@ -160,14 +165,26 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       void list.current?.scrollToIndex({ index: directIndex, animated, viewPosition: 0.2 });
       return;
     }
-    const foldedRow = currentRows.find((row): row is Extract<Row, { type: "steps" }> => row.type === "steps" && row.steps.some((step) => step.id === itemId));
-    if (foldedRow) {
+    const foldedSteps = currentRows.find((row): row is Extract<Row, { type: "steps" }> => row.type === "steps" && row.steps.some((step) => step.id === itemId));
+    if (foldedSteps) {
       pendingScrollItemRef.current = { id: itemId, animated };
       pinned.current = false;
       setOpen((current) => {
-        if (current.has(foldedRow.key)) return current;
+        if (current.has(foldedSteps.key)) return current;
         const next = new Set(current);
-        next.add(foldedRow.key);
+        next.add(foldedSteps.key);
+        return next;
+      });
+      return;
+    }
+    const foldedWork = currentRows.find((row): row is Extract<Row, { type: "work" }> => row.type === "work" && row.items.some((entry) => entry.id === itemId));
+    if (foldedWork) {
+      pendingScrollItemRef.current = { id: itemId, animated };
+      pinned.current = false;
+      setOpen((current) => {
+        if (current.has(foldedWork.key)) return current;
+        const next = new Set(current);
+        next.add(foldedWork.key);
         return next;
       });
     }
@@ -177,7 +194,19 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
     const pending = pendingScrollItemRef.current;
     if (!pending) return;
     const targetIndex = rows.findIndex((row) => row.type === "item" && row.item.id === pending.id);
-    if (targetIndex < 0) return;
+    if (targetIndex < 0) {
+      // After opening a folded `work` block, the target tool may sit inside an inner collapsed `steps` run.
+      const nestedSteps = rows.find((row): row is Extract<Row, { type: "steps" }> => row.type === "steps" && !row.open && row.steps.some((step) => step.id === pending.id));
+      if (nestedSteps) {
+        setOpen((current) => {
+          if (current.has(nestedSteps.key)) return current;
+          const next = new Set(current);
+          next.add(nestedSteps.key);
+          return next;
+        });
+      }
+      return;
+    }
     pendingScrollItemRef.current = null;
     const frame = requestAnimationFrame(() => {
       void list.current?.scrollToIndex({ index: targetIndex, animated: pending.animated, viewPosition: 0.2 });
@@ -330,10 +359,25 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
           </View>
         );
       }
-      if (row.type === "steps") {
+      if (row.type === "work") {
         return (
           <View style={{ paddingHorizontal: 16, paddingTop: row.gap }}>
-            <StepsSummary steps={row.steps} open={row.open} onToggle={() => toggle(row.key)} />
+            <TurnWorkSummary steps={row.steps} durationMs={row.durationMs} open={row.open} onToggle={() => toggle(row.key)} />
+          </View>
+        );
+      }
+      if (row.type === "steps") {
+        const summary = <StepsSummary steps={row.steps} open={row.open} onToggle={() => toggle(row.key)} />;
+        if (row.nested) {
+          return (
+            <View style={{ paddingHorizontal: 16 }}>
+              <View style={{ marginLeft: GLYPH / 2, paddingLeft: GLYPH / 2 + 4, paddingTop: row.gap, borderLeftWidth: 1.5, borderLeftColor: colors.separator }}>{summary}</View>
+            </View>
+          );
+        }
+        return (
+          <View style={{ paddingHorizontal: 16, paddingTop: row.gap }}>
+            {summary}
           </View>
         );
       }

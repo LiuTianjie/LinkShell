@@ -15,8 +15,9 @@ import {
   cleanAgentHeartbeatText,
   describeFailures,
   describeSteps,
+  describeTurnWork,
   exitNote,
-  foldStepRuns,
+  foldTurnTimeline,
   isImageResource,
   isQuietTool,
   liveActivity,
@@ -44,6 +45,7 @@ import {
   type Step,
   type TimelineItem,
   type ToolItem,
+  type TurnTimelineRow,
 } from "@linkshell/client-core";
 import type { ContentBlock, SessionSummary } from "@linkshell/wire";
 import {
@@ -196,32 +198,79 @@ export function TimelineView({
     [view.items, view.turnBreaks],
   );
 
-  // A search opens the folded step runs that hold a match, as the web client does.
+  const openWrapUpId = useMemo(() => openWrapUp(view.items), [view.items]);
+  const showItemQuestions = session.asyncQuestions === undefined;
+  const turnActive = view.turnActive || session.state === "running";
+
+  const foldOptions = useMemo(
+    () => ({
+      turnBreaks: view.turnBreaks,
+      turnDurations: view.turnDurations,
+      turnActive,
+    }),
+    [turnActive, view.turnBreaks, view.turnDurations],
+  );
+
+  // A search opens any folded turn-work block or step run that holds a match.
   const effectiveOpenSteps = useMemo(() => {
     const needle = searchQuery.toLowerCase();
     if (!needle) return openStepKeys;
+    const matches = (item: TimelineItem) =>
+      timelineItemSearchText(item).toLowerCase().includes(needle);
     let expanded: Set<string> | undefined;
-    for (const row of foldStepRuns(orderedItems, openStepKeys)) {
-      if (
-        row.type === "steps" &&
-        !openStepKeys.has(row.key) &&
-        row.steps.some((step) => timelineItemSearchText(step).toLowerCase().includes(needle))
-      ) {
+    for (const row of foldTurnTimeline(orderedItems, openStepKeys, foldOptions)) {
+      if (row.type === "work" && !openStepKeys.has(row.key) && row.items.some(matches)) {
+        expanded ??= new Set(openStepKeys);
+        expanded.add(row.key);
+      } else if (row.type === "steps" && !openStepKeys.has(row.key) && row.steps.some(matches)) {
         expanded ??= new Set(openStepKeys);
         expanded.add(row.key);
       }
     }
+    if (expanded) {
+      // Second pass opens any inner step runs revealed after opening a collapsed turn-work block.
+      for (const row of foldTurnTimeline(orderedItems, expanded, foldOptions)) {
+        if (row.type === "steps" && !expanded.has(row.key) && row.steps.some(matches)) {
+          expanded.add(row.key);
+        }
+      }
+    }
     return expanded ?? openStepKeys;
-  }, [openStepKeys, orderedItems, searchQuery]);
+  }, [foldOptions, openStepKeys, orderedItems, searchQuery]);
 
   const rows = useMemo(
-    () => foldStepRuns(orderedItems, effectiveOpenSteps),
-    [effectiveOpenSteps, orderedItems],
+    () => foldTurnTimeline(orderedItems, effectiveOpenSteps, foldOptions),
+    [effectiveOpenSteps, foldOptions, orderedItems],
   );
 
-  const openWrapUpId = useMemo(() => openWrapUp(view.items), [view.items]);
-  const showItemQuestions = session.asyncQuestions === undefined;
-  const turnActive = view.turnActive || session.state === "running";
+  // Group consecutive nested rows (revealed under an expanded work/steps toggle) so one
+  // unbroken vertical guide rail frames the expanded work process cleanly.
+  type DisplayEntry =
+    | { kind: "row"; row: TurnTimelineRow; index: number }
+    | { kind: "nested-group"; key: string; rows: { row: TurnTimelineRow; index: number }[] };
+
+  const displayEntries = useMemo<DisplayEntry[]>(() => {
+    const entries: DisplayEntry[] = [];
+    let nestedGroup: { row: TurnTimelineRow; index: number }[] = [];
+    const flushNested = () => {
+      if (nestedGroup.length === 0) return;
+      const first = nestedGroup[0]!.row;
+      const groupKey =
+        first.type === "item" ? `nested-${first.item.id}` : `nested-${first.key}`;
+      entries.push({ kind: "nested-group", key: groupKey, rows: nestedGroup });
+      nestedGroup = [];
+    };
+    rows.forEach((row, index) => {
+      if ("nested" in row && row.nested) {
+        nestedGroup.push({ row, index });
+      } else {
+        flushNested();
+        entries.push({ kind: "row", row, index });
+      }
+    });
+    flushNested();
+    return entries;
+  }, [rows]);
 
   const noteAnchor = useCallback(() => {
     // While following the bottom we never restore a top anchor, so skip layout reads to avoid
@@ -315,6 +364,13 @@ export function TimelineView({
     const itemId = pendingJumpRef.current;
     const scroller = scrollerRef.current;
     if (!itemId || !scroller) return;
+    const foldedWork = rows.find(
+      (row) => row.type === "work" && row.items.some((entry) => entry.id === itemId),
+    );
+    if (foldedWork?.type === "work" && !effectiveOpenSteps.has(foldedWork.key)) {
+      setOpenStepKeys((prev) => new Set(prev).add(foldedWork.key));
+      return;
+    }
     const folded = rows.find(
       (row) => row.type === "steps" && row.steps.some((step) => step.id === itemId),
     );
@@ -322,8 +378,12 @@ export function TimelineView({
       setOpenStepKeys((prev) => new Set(prev).add(folded.key));
       return;
     }
+    const escapedId =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(itemId)
+        : itemId.replace(/["\\]/g, "\\$&");
     const target = scroller.querySelector<HTMLElement>(
-      `[data-turn-item-id="${CSS.escape(itemId)}"]`,
+      `[data-turn-item-id="${escapedId}"]`,
     );
     if (!target) return;
     pendingJumpRef.current = null;
@@ -372,151 +432,182 @@ export function TimelineView({
   const historicalCutoff = Math.max(0, rows.length - 12);
   const showLiveRow = turnActive || promptPhase !== undefined;
 
+  const renderTimelineRow = (row: TurnTimelineRow, idx: number, nested = false) => {
+    const isHistorical = !searchQuery && !nested && idx < historicalCutoff;
+    if (row.type === "work") {
+      return (
+        <TurnWorkRow
+          key={row.key}
+          workKey={row.key}
+          steps={row.steps}
+          durationMs={row.durationMs}
+          open={effectiveOpenSteps.has(row.key)}
+          historical={isHistorical}
+          onToggle={toggleStepRun}
+        />
+      );
+    }
+    if (row.type === "steps") {
+      return (
+        <StepSummaryRow
+          key={row.key}
+          stepKey={row.key}
+          steps={row.steps}
+          open={effectiveOpenSteps.has(row.key)}
+          historical={isHistorical}
+          onToggle={toggleStepRun}
+        />
+      );
+    }
+    return (
+      <TimelineItemRow
+        key={row.item.id}
+        item={row.item}
+        historical={isHistorical}
+        compact={nested}
+        connection={connection}
+        sessionId={session.id}
+        cwd={session.cwd}
+        sessionKey={sessionKey}
+        searchQuery={searchQuery}
+        isTurnActive={row.item.kind === "notice" && turnActive}
+        showItemQuestions={showItemQuestions}
+        wrapUpOpen={row.item.id === openWrapUpId}
+        onOpenImage={openImage}
+      />
+    );
+  };
+
   return (
     <>
-      <div
-        ref={scrollerRef}
-        className="ls-timeline-scroller"
-        onScroll={handleScroll}
-        onWheel={(event) => {
-          if (event.deltaY < 0) stopFollowing();
-        }}
-        onKeyDown={(event) => {
-          if (["ArrowUp", "PageUp", "Home"].includes(event.key)) stopFollowing();
-        }}
-        onPointerDown={(event) => {
-          if (event.target === event.currentTarget) stopFollowing();
-        }}
-        role="log"
-        aria-live="polite"
-        aria-relevant="additions"
-      >
-        <div ref={trackRef} className="ls-timeline-track">
-          {/* Top pagination control */}
-          {view.startSeq > 0 && (
-            <div className="ls-timeline-earlier">
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={loadingEarlier}
-                disabled={!online || loadingEarlier}
-                onClick={() => void triggerLoadEarlier()}
-              >
-                {loadingEarlier ? copy.loadingEarlier : copy.loadEarlier}
-              </Button>
-            </div>
-          )}
+      <div className="ls-timeline-stage">
+        <div
+          ref={scrollerRef}
+          className="ls-timeline-scroller"
+          onScroll={handleScroll}
+          onWheel={(event) => {
+            if (event.deltaY < 0) stopFollowing();
+          }}
+          onKeyDown={(event) => {
+            if (["ArrowUp", "PageUp", "Home"].includes(event.key)) stopFollowing();
+          }}
+          onPointerDown={(event) => {
+            if (event.target === event.currentTarget) stopFollowing();
+          }}
+          role="log"
+          aria-live="polite"
+          aria-relevant="additions"
+        >
+          <div ref={trackRef} className="ls-timeline-track">
+            {/* Top pagination control */}
+            {view.startSeq > 0 && (
+              <div className="ls-timeline-earlier">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={loadingEarlier}
+                  disabled={!online || loadingEarlier}
+                  onClick={() => void triggerLoadEarlier()}
+                >
+                  {loadingEarlier ? copy.loadingEarlier : copy.loadEarlier}
+                </Button>
+              </div>
+            )}
 
-          {rows.length === 0 && view.permissions.length === 0 && (
-            <div className="ls-timeline-empty" role="status">
-              {ready ? (
-                copy.emptyTimeline
+            {rows.length === 0 && view.permissions.length === 0 && (
+              <div className="ls-timeline-empty" role="status">
+                {ready ? (
+                  copy.emptyTimeline
+                ) : (
+                  <>
+                    <DesktopIcon name="spinner" size="sm" />
+                    <span>{copy.loadingHistory}</span>
+                  </>
+                )}
+              </div>
+            )}
+
+            {displayEntries.map((entry) =>
+              entry.kind === "nested-group" ? (
+                <div key={entry.key} className="ls-timeline-nested-group">
+                  {entry.rows.map(({ row, index }) => renderTimelineRow(row, index, true))}
+                </div>
               ) : (
-                <>
-                  <DesktopIcon name="spinner" size="sm" />
-                  <span>{copy.loadingHistory}</span>
-                </>
-              )}
-            </div>
-          )}
+                renderTimelineRow(entry.row, entry.index, false)
+              ),
+            )}
 
-          {rows.map((row, idx) => {
-            const isHistorical = !searchQuery && idx < historicalCutoff;
-            if (row.type === "steps") {
-              return (
-                <StepSummaryRow
-                  key={row.key}
-                  stepKey={row.key}
-                  steps={row.steps}
-                  open={effectiveOpenSteps.has(row.key)}
-                  historical={isHistorical}
-                  onToggle={toggleStepRun}
+            {/* Pending Session Approvals & Questions */}
+            {view.permissions.map((perm) => (
+              <div key={perm.requestId} data-turn-item-id={perm.requestId}>
+                <ApprovalCard
+                  permission={perm}
+                  connection={connection}
+                  sessionId={session.id}
+                  cwd={session.cwd}
+                  sessionKey={sessionKey}
                 />
-              );
-            }
-            return (
-              <TimelineItemRow
-                key={row.item.id}
-                item={row.item}
-                historical={isHistorical}
+              </div>
+            ))}
+
+            {/* Session-level non-blocking async questions (newer hosts; older ones carry them on the agent's message) */}
+            {session.asyncQuestions && session.asyncQuestions.length > 0 && (
+              <AsyncQuestionsBar
+                questions={session.asyncQuestions}
                 connection={connection}
                 sessionId={session.id}
-                cwd={session.cwd}
-                sessionKey={sessionKey}
-                searchQuery={searchQuery}
-                isTurnActive={row.item.kind === "notice" && turnActive}
-                showItemQuestions={showItemQuestions}
-                wrapUpOpen={row.item.id === openWrapUpId}
-                onOpenImage={openImage}
               />
-            );
-          })}
+            )}
 
-          {/* Pending Session Approvals & Questions */}
-          {view.permissions.map((perm) => (
-            <div key={perm.requestId} data-turn-item-id={perm.requestId}>
-              <ApprovalCard
-                permission={perm}
-                connection={connection}
-                sessionId={session.id}
-                cwd={session.cwd}
-                sessionKey={sessionKey}
+            {/* Live running turn indicator & elapsed clock; before the turn starts, what this send is doing */}
+            {showLiveRow && (
+              <LiveTurnRow
+                view={view}
+                asking={Boolean(session.asyncQuestions?.length)}
+                pendingLabel={
+                  turnActive
+                    ? undefined
+                    : promptPhase === "sending"
+                      ? copy.sendingPrompt
+                      : copy.startingTurn
+                }
+                onCancel={
+                  online && turnActive
+                    ? () => reportOnFailure(connection.store.getState().cancel(session.id))
+                    : undefined
+                }
               />
-            </div>
-          ))}
+            )}
 
-          {/* Session-level non-blocking async questions (newer hosts; older ones carry them on the agent's message) */}
-          {session.asyncQuestions && session.asyncQuestions.length > 0 && (
-            <AsyncQuestionsBar
-              questions={session.asyncQuestions}
-              connection={connection}
-              sessionId={session.id}
-            />
-          )}
+            {systemNote && (
+              <div className="ls-notice-card">
+                <DesktopIcon name="info" size="sm" />
+                <span>{systemNote}</span>
+              </div>
+            )}
+          </div>
 
-          {/* Live running turn indicator & elapsed clock; before the turn starts, what this send is doing */}
-          {showLiveRow && (
-            <LiveTurnRow
-              view={view}
-              asking={Boolean(session.asyncQuestions?.length)}
-              pendingLabel={
-                turnActive
-                  ? undefined
-                  : promptPhase === "sending"
-                    ? copy.sendingPrompt
-                    : copy.startingTurn
-              }
-              onCancel={
-                online && turnActive
-                  ? () => reportOnFailure(connection.store.getState().cancel(session.id))
-                  : undefined
-              }
-            />
-          )}
-
-          {systemNote && (
-            <div className="ls-notice-card">
-              <DesktopIcon name="info" size="sm" />
-              <span>{systemNote}</span>
-            </div>
-          )}
+          {/* Sticky inside `.ls-timeline-scroller` (with zero bottom padding) so scroll-state queries work natively. */}
+          <div className="ls-jump-bottom-anchor">
+            <button
+              type="button"
+              className="ls-jump-bottom-btn"
+              data-visible={!isAtBottom}
+              tabIndex={isAtBottom ? -1 : undefined}
+              onClick={scrollToBottom}
+            >
+              <DesktopIcon name="arrow-down" size="xs" />
+              <span>{t("desktop.timeline.jumpToBottom")}</span>
+            </button>
+          </div>
         </div>
 
-        <div className="ls-timeline-bottom-fade" aria-hidden="true" />
-
-        {/* Sticky above `.ls-timeline-bottom-fade` so it stays unmasked while honoring scroll-state. */}
-        <div className="ls-jump-bottom-anchor">
-          <button
-            type="button"
-            className="ls-jump-bottom-btn"
-            data-visible={!isAtBottom}
-            tabIndex={isAtBottom ? -1 : undefined}
-            onClick={scrollToBottom}
-          >
-            <DesktopIcon name="arrow-down" size="xs" />
-            <span>{t("desktop.timeline.jumpToBottom")}</span>
-          </button>
-        </div>
+        {/* Flush to the bottom edge of `.ls-timeline-stage` (no floating mid-text strip) and hidden at bottom. */}
+        <div
+          className="ls-timeline-bottom-fade"
+          data-visible={!isAtBottom}
+          aria-hidden="true"
+        />
       </div>
 
       <SelectionActions
@@ -549,6 +640,60 @@ export function TimelineView({
     </>
   );
 }
+
+/* ============================================================================
+ * Finished-Turn Collapsed Work Disclosure (Codex-style single quiet line above final answer)
+ * ============================================================================ */
+
+const TurnWorkRow = memo(
+  function TurnWorkRow({
+    workKey,
+    steps,
+    durationMs,
+    open,
+    historical,
+    onToggle,
+  }: {
+    workKey: string;
+    steps: Step[];
+    durationMs?: number;
+    open: boolean;
+    historical: boolean;
+    onToggle: (key: string) => void;
+  }) {
+    const summary = useMemo(() => describeTurnWork(steps, durationMs), [durationMs, steps]);
+
+    return (
+      <div className="ls-timeline-item" data-historical={historical ? "true" : undefined}>
+        <button
+          type="button"
+          className="ls-turn-work-btn"
+          aria-expanded={open}
+          onClick={() => onToggle(workKey)}
+        >
+          <span>{summary.label}</span>
+          {summary.agentFailureNote && (
+            <span className="ls-step-failure-note" data-agent-failed="true">
+              {summary.agentFailureNote}
+            </span>
+          )}
+          <DiffStatBadge added={summary.tally.added} removed={summary.tally.removed} />
+          <span className="ls-turn-work-chevron" aria-hidden="true">
+            <DesktopIcon name="chevron-right" size="xs" />
+          </span>
+        </button>
+      </div>
+    );
+  },
+  (prev, next) =>
+    prev.workKey === next.workKey &&
+    prev.durationMs === next.durationMs &&
+    prev.open === next.open &&
+    prev.historical === next.historical &&
+    prev.onToggle === next.onToggle &&
+    prev.steps.length === next.steps.length &&
+    prev.steps.every((s, idx) => s === next.steps[idx]),
+);
 
 /* ============================================================================
  * Folded Steps Summary Row (Neutral ink for tool failures; danger ONLY for failed subagents)
@@ -614,6 +759,7 @@ const StepSummaryRow = memo(
 interface TimelineItemRowProps {
   item: TimelineItem;
   historical: boolean;
+  compact?: boolean;
   connection: Connection;
   sessionId: string;
   cwd: string;
@@ -630,6 +776,7 @@ interface TimelineItemRowProps {
 const TimelineItemRow = memo(function TimelineItemRow({
   item,
   historical,
+  compact = false,
   connection,
   sessionId,
   cwd,
@@ -640,6 +787,7 @@ const TimelineItemRow = memo(function TimelineItemRow({
   wrapUpOpen,
   onOpenImage,
 }: TimelineItemRowProps) {
+  if (item.kind === "turn-end" && item.stopReason === "end_turn") return null;
   return (
     <div
       className="ls-timeline-item"
@@ -673,6 +821,7 @@ const TimelineItemRow = memo(function TimelineItemRow({
       {item.kind === "tool" && (
         <ToolCallRow
           item={item}
+          compact={compact}
           connection={connection}
           sessionId={sessionId}
           cwd={cwd}
@@ -697,6 +846,7 @@ const TimelineItemRow = memo(function TimelineItemRow({
       {item.kind === "error" && <ErrorTurnCard item={item} />}
       {item.kind === "permission-result" && <PermissionResultRow item={item} />}
       {item.kind === "driver" && <DriverChangeRow item={item} />}
+      {item.kind === "turn-end" && <TurnEndRow item={item} />}
     </div>
   );
 });
@@ -821,7 +971,10 @@ function UserTurnRow({
         )}
       </div>
 
-      <div className="ls-turn-user-meta">
+      <div
+        className="ls-turn-user-meta"
+        data-always-visible={item.pending || item.failed ? "true" : undefined}
+      >
         {item.pending && <span>{item.accepted ? copy.acceptedDelivery : copy.pendingDelivery}</span>}
         {item.failed && localClientId && (
           <>
@@ -1098,6 +1251,7 @@ function ThoughtTurnRow({
 
 function ToolCallRow({
   item,
+  compact = false,
   connection,
   sessionId,
   cwd,
@@ -1107,6 +1261,7 @@ function ToolCallRow({
   onOpenImage,
 }: {
   item: ToolItem;
+  compact?: boolean;
   connection: Connection;
   sessionId: string;
   cwd: string;
@@ -1239,7 +1394,7 @@ function ToolCallRow({
   return (
     <CollapsibleLog
       className="ls-timeline-tool-log"
-      defaultOpen={diffChanges.length > 0 || Boolean(planMarkdown) || Boolean(searchQuery)}
+      defaultOpen={(!compact && (diffChanges.length > 0 || Boolean(planMarkdown))) || Boolean(searchQuery)}
       title={summaryContent}
     >
       <div className="ls-tool-body">
@@ -1756,6 +1911,30 @@ function DriverChangeRow({
           ? t("desktop.composer.releaseToDesktop")
           : t("desktop.composer.takeover")}
       </span>
+    </div>
+  );
+}
+
+function TurnEndRow({
+  item,
+}: {
+  item: Extract<TimelineItem, { kind: "turn-end" }>;
+}) {
+  const copy = useSessionCopy();
+  const label =
+    item.stopReason === "cancelled"
+      ? copy.turnCancelled
+      : item.stopReason === "max_tokens"
+        ? copy.turnMaxTokens
+        : item.stopReason === "refusal"
+          ? copy.turnRefusal
+          : item.stopReason === "max_turn_requests"
+            ? copy.turnMaxRequests
+            : undefined;
+  if (!label) return null;
+  return (
+    <div className="ls-turn-end-row" role="status">
+      <span>{label}</span>
     </div>
   );
 }

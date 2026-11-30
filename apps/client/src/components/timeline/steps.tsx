@@ -1,4 +1,4 @@
-import { describeFailures, describeSteps, tallySteps } from "@linkshell/client-core";
+import { describeFailures, describeSteps, describeTurnWork, tallySteps } from "@linkshell/client-core";
 import type { Step } from "@/lib/timeline-rows";
 import { memo } from "react";
 import { Pressable, View } from "react-native";
@@ -65,3 +65,59 @@ export const StepsSummary = memo(function StepsSummary({ steps, open, onToggle }
   // The rows are built again on every streamed chunk, with new arrays of the same steps (and a new
   // toggle for the same run: the same steps are the same run).
   before.open === after.open && before.steps.length === after.steps.length && before.steps.every((step, index) => step === after.steps[index]));
+
+/**
+ * A completed turn's pre-answer work (intermediate commentary, tool runs, and
+ * resolved permissions) collapsed into one quiet line right above the final
+ * reply — matching the mainstream "用时 X 分 Y 秒 >" pattern across all agents.
+ */
+export const TurnWorkSummary = memo(function TurnWorkSummary({
+  steps,
+  durationMs,
+  open,
+  onToggle,
+}: {
+  steps: Step[];
+  durationMs?: number;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const { label, tally, agentFailureNote } = describeTurnWork(steps, durationMs);
+  return (
+    <Pressable
+      onPress={() => {
+        haptics.selection();
+        onToggle();
+      }}
+      accessibilityRole="button"
+      accessibilityState={{ expanded: open }}
+      accessibilityLabel={`${label}${agentFailureNote ?? ""}`}
+      hitSlop={4}
+      style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 30 }}
+    >
+      <Text numberOfLines={1} style={[type.subhead, { flexShrink: 1, color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
+        {label}
+        {agentFailureNote ? <Text style={{ color: colors.danger }}>{agentFailureNote}</Text> : null}
+      </Text>
+      {tally.added || tally.removed ? (
+        <Text style={[type.footnote, { fontVariant: ["tabular-nums"], fontWeight: "600" }]}>
+          <DiffStat added={tally.added} removed={tally.removed} />
+        </Text>
+      ) : null}
+      <Animated.View
+        style={{
+          transform: [{ rotate: open ? "90deg" : "0deg" }],
+          transitionProperty: "transform",
+          transitionDuration: "180ms",
+          transitionTimingFunction: cubicBezier(0.23, 1, 0.32, 1),
+        }}
+      >
+        <Icon sf="chevron.right" md="chevron_right" size={11} color={colors.tertiaryLabel} weight="semibold" />
+      </Animated.View>
+    </Pressable>
+  );
+}, (before, after) =>
+  before.open === after.open &&
+  before.durationMs === after.durationMs &&
+  before.steps.length === after.steps.length &&
+  before.steps.every((step, index) => step === after.steps[index]));

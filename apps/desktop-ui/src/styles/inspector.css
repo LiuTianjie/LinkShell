@@ -1256,10 +1256,6 @@
     max-inline-size: 100%;
   }
 
-  /* Stacked layout when inspector pane is narrow (< 520px) */
-  @container inspector-pane (max-width: 520px) {
-  }
-
   /* =========================================================================
    * 6. TerminalPanel, Atomic Stage & BottomTerminalDock
    * ========================================================================= */
@@ -1587,9 +1583,9 @@
     padding: 4px 8px;
     /* A list, not a stack of cards: one row per port, the row itself opens the preview. */
     border-radius: var(--ls-radius-sm);
-    border: 0;
+    border: var(--ls-hairline) solid transparent;
     background-color: transparent;
-    transition: background-color 110ms ease-out;
+    transition: background-color 110ms ease-out, border-color 110ms ease-out;
   }
 
   .ls-preview-port-row:hover,
@@ -2782,8 +2778,11 @@
   }
 
   .ls-sidechat-composer-card:focus-within {
-    border-color: var(--ls-border-strong);
-    box-shadow: var(--ls-focus-ring);
+    border-color: var(--ls-accent);
+    box-shadow:
+      var(--ls-rim-light),
+      var(--ls-shadow-composer),
+      0 0 0 3px color-mix(in oklab, var(--ls-accent-soft) 72%, transparent);
   }
 
   .ls-sidechat-textarea {

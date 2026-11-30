@@ -716,7 +716,10 @@ export function threadToHistory(thread: CodexThread, lookup?: McpToolLookup): Hi
   for (const turn of thread.turns ?? []) {
     // Codex reports turn times in seconds.
     const started = typeof turn.startedAt === "number" ? turn.startedAt : undefined;
+    const completed = typeof turn.completedAt === "number" ? turn.completedAt : undefined;
     const ts = started === undefined ? undefined : started < 1e12 ? started * 1000 : started;
+    const completedTs = completed === undefined ? undefined : completed < 1e12 ? completed * 1000 : completed;
+    const turnEntries: { entry: HistoryItem; finalCandidate: boolean }[] = [];
     let reviewing = false;
     for (const item of turn.items) {
       if (item.type === "enteredReviewMode") reviewing = true;
@@ -725,11 +728,28 @@ export function threadToHistory(thread: CodexThread, lookup?: McpToolLookup): Hi
       // Still running (a command in a turn under way): history is what has finished.
       if (item.status === "inProgress" && turnUnderWay(turn)) continue;
       const entry = itemToHistory(item, lookup);
-      if (entry) history.push(ts === undefined ? entry : { ...entry, ts });
+      if (entry) {
+        turnEntries.push({
+          entry: ts === undefined ? entry : { ...entry, ts },
+          finalCandidate: item.type === "agentMessage" || item.type === "plan",
+        });
+      }
     }
+    // Preserve finished-turn completion time on its final answer so clients can show accurate turn duration.
+    if (!turnUnderWay(turn) && completedTs !== undefined && (ts === undefined || completedTs >= ts) && turnEntries.length > 1) {
+      for (let i = turnEntries.length - 1; i >= 0; i -= 1) {
+        if (turnEntries[i]!.finalCandidate) {
+          turnEntries[i]!.entry = { ...turnEntries[i]!.entry, ts: completedTs };
+          break;
+        }
+      }
+    }
+    for (const item of turnEntries) history.push(item.entry);
     if (turn.status === "failed" && turn.error?.message) {
+      const errorTs = completedTs ?? ts;
       history.push({
         itemId: `turn-error:${turn.id}`,
+        ...(errorTs !== undefined ? { ts: errorTs } : {}),
         updates: [
           {
             sessionUpdate: "ls_error",

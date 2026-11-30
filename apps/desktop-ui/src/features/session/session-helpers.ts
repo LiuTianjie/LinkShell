@@ -412,6 +412,10 @@ export interface SessionCopy {
   connectionReconnecting: string;
   connectionOffline: string;
   connectionLocked: string;
+  turnCancelled: string;
+  turnMaxTokens: string;
+  turnRefusal: string;
+  turnMaxRequests: string;
 }
 
 const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
@@ -557,6 +561,10 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     connectionReconnecting: "正在恢复连接",
     connectionOffline: "连接已断开",
     connectionLocked: "需要输入访问密码",
+    turnCancelled: "已停止",
+    turnMaxTokens: "达到输出上限，回复被截断",
+    turnRefusal: "Agent 拒绝了这个请求",
+    turnMaxRequests: "达到单轮请求上限",
   },
   en: {
     newSessionHeading: "New session",
@@ -700,6 +708,10 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     connectionReconnecting: "Reconnecting",
     connectionOffline: "Disconnected",
     connectionLocked: "Access password required",
+    turnCancelled: "Stopped",
+    turnMaxTokens: "Output limit reached; reply truncated",
+    turnRefusal: "The agent declined this request",
+    turnMaxRequests: "Reached per-turn request limit",
   },
   ja: {
     newSessionHeading: "新しいセッション",
@@ -843,6 +855,10 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     connectionReconnecting: "再接続中",
     connectionOffline: "切断されました",
     connectionLocked: "パスワードが必要です",
+    turnCancelled: "停止しました",
+    turnMaxTokens: "出力上限に達したため応答が途中で終了しました",
+    turnRefusal: "エージェントがこのリクエストを拒否しました",
+    turnMaxRequests: "ターンあたりのリクエスト上限に達しました",
   },
 };
 

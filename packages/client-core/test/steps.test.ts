@@ -1,5 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { describeFailures, describeSteps, foldStepRuns, isStep, MIN_FOLD, tallySteps, type Step, type TimelineItem } from "../src/index.js";
+import {
+  applyUpdate,
+  describeFailures,
+  describeSteps,
+  describeTurnWork,
+  emptyView,
+  foldStepRuns,
+  foldTurnTimeline,
+  isStep,
+  MIN_FOLD,
+  tallySteps,
+  type Step,
+  type TimelineItem,
+} from "../src/index.js";
 
 type Tool = Extract<TimelineItem, { kind: "tool" }>;
 let next = 0;
@@ -106,5 +119,165 @@ describe("folding", () => {
     const compacted = tool({ toolKind: "think", detail: { type: "compaction" } });
     const rows = foldStepRuns([bash("ls"), plan, bash("pwd"), compacted, bash("a"), bash("b")], new Set());
     expect(rows.map((row) => (row.type === "steps" ? `steps:${row.steps.length}` : row.item.kind))).toEqual(["steps:2", "tool", "steps:2"]);
+  });
+
+  it("folds image-file reads into step runs while keeping generated images visible", () => {
+    const viewImage = tool({
+      title: "View chart.png",
+      toolKind: "read",
+      rawInput: { path: "/w/chart.png" },
+      content: [{ type: "content", content: { type: "image", mimeType: "image/png", uri: "/w/chart.png" } }],
+    });
+    const genImage = tool({
+      title: "Generate image",
+      toolKind: "other",
+      detail: { type: "image_generation", prompt: "cat" },
+      content: [{ type: "content", content: { type: "image", mimeType: "image/png", data: "abc" } }],
+    });
+    expect(isStep(viewImage)).toBe(true);
+    expect(isStep(genImage)).toBe(false);
+    const rows = foldStepRuns([bash("ls"), viewImage, bash("pwd"), genImage], new Set());
+    expect(rows.map((row) => (row.type === "steps" ? `steps:${row.steps.length}` : row.item.id))).toEqual(["steps:3", genImage.id]);
+  });
+});
+
+describe("finished-turn work folding across all agents", () => {
+  const user = (id: string, text: string, ts = 1000): TimelineItem => ({
+    kind: "user",
+    id,
+    blocks: [{ type: "text", text }],
+    ts,
+  });
+  const agent = (id: string, text: string, ts = 1000, streaming = false): TimelineItem => ({
+    kind: "agent",
+    id,
+    text,
+    streaming,
+    ts,
+  });
+
+  it("collapses intermediate commentaries and tool calls before the final answer into one work row with duration", () => {
+    const t0 = 1_700_000_000_000;
+    const tEnd = t0 + (13 * 60 + 52) * 1000;
+    const items: TimelineItem[] = [
+      user("u1", "分析两区收益", t0),
+      agent("c1", "我会分两步看", t0),
+      bash("cmd1", { ts: t0 }),
+      bash("cmd2", { ts: t0 }),
+      agent("c2", "画像代码里...", t0),
+      tool({
+        title: "View chart.png",
+        toolKind: "read",
+        rawInput: { path: "/w/chart.png" },
+        content: [{ type: "content", content: { type: "image", mimeType: "image/png", uri: "/w/chart.png" } }],
+        ts: t0,
+      }),
+      bash("cmd3", { ts: t0 }),
+      agent("final", "你的假设在排位局数上部分成立", tEnd),
+    ];
+
+    const collapsed = foldTurnTimeline(items, new Set(), { turnActive: false });
+    expect(collapsed.map((r) => (r.type === "item" ? r.item.id : r.type))).toEqual(["u1", "work", "final"]);
+    const work = collapsed[1]!;
+    expect(work.type).toBe("work");
+    if (work.type === "work") {
+      expect(work.steps).toHaveLength(4);
+      expect(work.durationMs).toBe((13 * 60 + 52) * 1000);
+      expect(describeTurnWork(work.steps, work.durationMs).label).toBe("用时 13 分 52 秒");
+
+      // Opening the work row reveals commentaries + folded inner step runs as nested rows.
+      const expanded = foldTurnTimeline(items, new Set([work.key]), { turnActive: false });
+      expect(expanded.map((r) => (r.type === "item" ? `${r.nested ? "n:" : ""}${r.item.id}` : `${"nested" in r && r.nested ? "n:" : ""}${r.type}`))).toEqual([
+        "u1",
+        "work",
+        "n:c1",
+        "n:steps",
+        "n:c2",
+        "n:steps",
+        "final",
+      ]);
+    }
+  });
+
+  it("expands small tool-only work blocks directly in one click", () => {
+    const t0 = 1_700_000_000_000;
+    const t1 = bash("ls", { ts: t0 });
+    const t2 = edit("/w/a.ts");
+    const items: TimelineItem[] = [user("u1", "改一下", t0), t1, { ...t2, ts: t0 }, agent("a1", "改好了", t0 + 8000)];
+    const collapsed = foldTurnTimeline(items, new Set(), { turnActive: false });
+    expect(collapsed.map((r) => r.type)).toEqual(["item", "work", "item"]);
+    const workKey = collapsed[1]!.type === "work" ? collapsed[1]!.key : "";
+    const expanded = foldTurnTimeline(items, new Set([workKey]), { turnActive: false });
+    expect(expanded.map((r) => (r.type === "item" ? `${r.nested ? "n:" : ""}${r.item.id}` : r.type))).toEqual([
+      "u1",
+      "work",
+      `n:${t1.id}`,
+      `n:${t2.id}`,
+      "a1",
+    ]);
+  });
+
+  it("keeps live running turns unfolded while collapsing earlier finished turns", () => {
+    const t0 = 1_700_000_000_000;
+    const items: TimelineItem[] = [
+      user("u1", "第一问", t0),
+      bash("ls", { ts: t0 }),
+      agent("a1", "第一答", t0 + 5000),
+      user("u2", "第二问", t0 + 10000),
+      agent("c2", "正在查...", t0 + 10000),
+      bash("pwd", { ts: t0 + 11000, status: "in_progress" }),
+    ];
+    const rows = foldTurnTimeline(items, new Set(), { turnActive: true });
+    expect(rows.map((r) => (r.type === "item" ? r.item.id : r.type))).toEqual(["u1", "work", "a1", "u2", "c2", items[5]!.id]);
+  });
+
+  it("never hides errors, generated images, or turns without a concluding reply", () => {
+    const t0 = 1_700_000_000_000;
+    const err: TimelineItem = { kind: "error", id: "e1", code: "rate_limit", message: "limit", ts: t0 };
+    const gen = tool({
+      id: "gen1",
+      title: "Generate image",
+      toolKind: "other",
+      detail: { type: "image_generation", prompt: "cat" },
+      content: [{ type: "content", content: { type: "image", mimeType: "image/png", data: "abc" } }],
+      ts: t0,
+    });
+    const withBarriers = foldTurnTimeline(
+      [user("u1", "画一只猫", t0), bash("ls", { ts: t0 }), err, gen, agent("a1", "画好了", t0 + 4000)],
+      new Set(),
+      { turnActive: false },
+    );
+    expect(withBarriers.map((r) => (r.type === "item" ? r.item.id : r.type))).toEqual(["u1", "work", "e1", "gen1", "a1"]);
+
+    // Turn ended with tools only and no final reply: never swallow into an empty work block.
+    const noReply = foldTurnTimeline([user("u2", "跑一下", t0), bash("ls", { ts: t0 })], new Set(), { turnActive: false });
+    expect(noReply.map((r) => r.type)).toEqual(["item", "item"]);
+
+    // Pure Q&A with no tools: never creates an empty work row.
+    const pureChat = foldTurnTimeline([user("u3", "你好", t0), agent("a3", "你好！", t0 + 3000)], new Set(), { turnActive: false });
+    expect(pureChat.map((r) => (r.type === "item" ? r.item.id : r.type))).toEqual(["u3", "a3"]);
+  });
+
+  it("records turnDurations from ls_turn started/ended in SessionView and falls back to step summary when duration is missing", () => {
+    let view = emptyView("claude:s1");
+    view = applyUpdate(view, { sessionUpdate: "ls_turn", state: "started", turnId: "t1" }, 10_000, "1");
+    view = applyUpdate(view, { sessionUpdate: "tool_call", toolCallId: "c1", title: "ls", kind: "execute", status: "completed" }, 11_000, "2");
+    view = applyUpdate(view, { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "Done" } }, 42_000, "3");
+    view = applyUpdate(view, { sessionUpdate: "ls_turn", state: "ended", turnId: "t1", stopReason: "end_turn" }, 45_000, "4");
+    expect(view.turnDurations?.m1).toBe(35_000);
+
+    const rows = foldTurnTimeline(view.items, new Set(), {
+      turnBreaks: view.turnBreaks,
+      turnDurations: view.turnDurations,
+      turnActive: view.turnActive,
+    });
+    expect(rows.map((r) => r.type)).toEqual(["work", "item"]);
+    if (rows[0]!.type === "work") {
+      expect(rows[0]!.durationMs).toBe(35_000);
+      expect(describeTurnWork(rows[0]!.steps, rows[0]!.durationMs).label).toBe("用时 35 秒");
+    }
+
+    // Missing duration degrades cleanly to action summary.
+    expect(describeTurnWork([bash("ls"), read("/w/a.ts")], undefined).label).toBe("已运行 1 个命令，已读取 a.ts");
   });
 });

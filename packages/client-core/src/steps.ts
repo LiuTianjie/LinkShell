@@ -1,6 +1,6 @@
 import type { TimelineItem } from "./timeline.js";
 import { changeStat } from "./line-diff.js";
-import { changedPaths, fileName, isHiddenTool, toolAction, toolOutcome, toolPath, type ToolAction } from "./tool-labels.js";
+import { changedPaths, fileName, formatElapsed, isHiddenTool, toolAction, toolOutcome, toolPath, type ToolAction } from "./tool-labels.js";
 import { workflowIsLive } from "./workflows.js";
 
 /**
@@ -249,15 +249,16 @@ export function isMarker(item: TimelineItem): boolean {
   return action === "compaction" || action === "chapter" || action === "wrap_up";
 }
 
-/** Finished tool calls and thoughts that fold; messages, live work, markers and pictures don't. */
+/** Finished tool calls and thoughts that fold; messages, live work, markers and generated pictures don't. */
 export function isStep(item: TimelineItem): item is Step {
   if (item.kind === "thought") return !item.streaming;
   if (item.kind !== "tool") return false;
   if (isMarker(item)) return false;
   // A session it started or proposed is a card of its own, as the Claude app shows it: one to open or start.
   if (toolAction(item) === "start_session") return false;
-  // Screenshots and generated images are results worth seeing, not plumbing.
-  if (item.content.some((entry) => entry.type === "content" && entry.content.type === "image")) return false;
+  // Screenshots and generated images are results worth seeing, not plumbing; reading an existing
+  // image file (`imageView` / `Read`) is ordinary inspection work and joins the run.
+  if (toolAction(item) !== "read" && item.content.some((entry) => entry.type === "content" && entry.content.type === "image")) return false;
   if (item.detail?.type === "subagent" && item.detail.action === "spawn") return agentFinished(item);
   return item.status === "completed" || item.status === "failed";
 }
@@ -297,4 +298,300 @@ export function foldStepRuns(items: TimelineItem[], open: ReadonlySet<string>): 
   }
   flush();
   return rows;
+}
+
+const MAX_TURN_DURATION_MS = 24 * 60 * 60 * 1000;
+/** Expanding a small work block (≤ 5 tool calls, no intermediate commentary) shows every step directly in one click. */
+const DIRECT_EXPAND_MAX_STEPS = 5;
+
+export type TurnTimelineRow =
+  | { type: "item"; item: TimelineItem; nested?: boolean }
+  | { type: "steps"; key: string; steps: Step[]; nested?: boolean }
+  | {
+      type: "work";
+      key: string;
+      /** All visible items folded into this completed turn's pre-answer work (commentaries, tools, permission results). */
+      items: TimelineItem[];
+      /** Finished tool steps inside `items`, used for diff stats, failure badges, and fallback summaries. */
+      steps: Step[];
+      /** Wall-clock duration of the turn in ms when reliable (>= 1000ms and < 24h). */
+      durationMs?: number;
+    };
+
+export interface FoldTurnOptions {
+  turnBreaks?: readonly string[];
+  turnDurations?: Readonly<Record<string, number>>;
+  turnActive?: boolean;
+  /** Pagination seams: turns and step runs do not fold across a seam so rows stay anchored on prepend. */
+  seams?: ReadonlySet<string>;
+}
+
+export interface TurnWorkSummary {
+  label: string;
+  tally: StepTally;
+  /** Shown on the collapsed line only when a sub-agent actually failed; ordinary tool exits stay quiet inside. */
+  agentFailureNote?: string;
+}
+
+/** One calm line for a finished turn's collapsed work: "用时 13 分 52 秒", or the step summary when duration isn't known. */
+export function describeTurnWork(steps: Step[], durationMs?: number): TurnWorkSummary {
+  const tally = tallySteps(steps);
+  const validDuration = typeof durationMs === "number" && durationMs >= 1000 && durationMs < MAX_TURN_DURATION_MS;
+  const label = validDuration ? `用时 ${formatElapsed(durationMs)}` : describeSteps(tally);
+  const agentFailureNote = tally.failedAgents > 0 ? `（${tally.failedAgents} 个智能体失败）` : undefined;
+  return { label, tally, agentFailureNote };
+}
+
+function isVisibleAgentMessage(item: TimelineItem): item is Extract<TimelineItem, { kind: "agent" }> {
+  return item.kind === "agent" && (item.text.trim().length > 0 || Boolean(item.attachments?.length));
+}
+
+function isTurnTrailingCard(item: TimelineItem): boolean {
+  if (item.kind === "plan" || item.kind === "driver" || item.kind === "turn-end") return true;
+  if (item.kind !== "tool") return false;
+  const action = toolAction(item);
+  return action === "wrap_up" || action === "start_session";
+}
+
+/** Items that must stay visible outside a collapsed work block: errors, notices, dividers, live tools, generated pictures. */
+function isWorkBarrier(item: TimelineItem): boolean {
+  if (item.kind === "agent") return !isVisibleAgentMessage(item) || item.streaming;
+  if (item.kind === "permission-result") return false;
+  if (item.kind === "tool") return !isStep(item);
+  return true;
+}
+
+function emitStepRuns(items: TimelineItem[], open: ReadonlySet<string>, nested: boolean, out: TurnTimelineRow[]): void {
+  let run: Step[] = [];
+  const flush = () => {
+    if (run.length >= MIN_FOLD) {
+      const key = `steps-${run[0]!.id}`;
+      out.push(nested ? { type: "steps", key, steps: run, nested: true } : { type: "steps", key, steps: run });
+      if (open.has(key)) {
+        for (const step of run) out.push({ type: "item", item: step, nested: true });
+      }
+    } else {
+      for (const step of run) out.push(nested ? { type: "item", item: step, nested: true } : { type: "item", item: step });
+    }
+    run = [];
+  };
+  for (const item of items) {
+    if (isHiddenItem(item)) continue;
+    if (isStep(item)) {
+      run.push(item);
+      continue;
+    }
+    flush();
+    out.push(nested ? { type: "item", item, nested: true } : { type: "item", item });
+  }
+  flush();
+}
+
+function resolveTurnDuration(
+  rawSegment: TimelineItem[],
+  visibleSegment: TimelineItem[],
+  finalAnswer: Extract<TimelineItem, { kind: "agent" }>,
+  steps: Step[],
+  turnDurations?: Readonly<Record<string, number>>,
+): number | undefined {
+  if (turnDurations) {
+    // Check the final answer and any turn-break item within this segment (e.g. a trailing plan/wrap_up).
+    for (let i = visibleSegment.length - 1; i >= 0; i -= 1) {
+      const recorded = turnDurations[visibleSegment[i]!.id];
+      if (recorded !== undefined && recorded >= 1000 && recorded < MAX_TURN_DURATION_MS) return recorded;
+    }
+    for (let i = rawSegment.length - 1; i >= 0; i -= 1) {
+      const recorded = turnDurations[rawSegment[i]!.id];
+      if (recorded !== undefined && recorded >= 1000 && recorded < MAX_TURN_DURATION_MS) return recorded;
+    }
+  }
+  let firstTs: number | undefined;
+  for (const item of rawSegment) {
+    if (item.ts > 0 && (firstTs === undefined || item.ts < firstTs)) firstTs = item.ts;
+  }
+  if (firstTs === undefined) return undefined;
+  if (finalAnswer.ts > firstTs) {
+    const ms = finalAnswer.ts - firstTs;
+    if (ms >= 1000 && ms < MAX_TURN_DURATION_MS) return ms;
+  }
+  let lastEnd = 0;
+  for (const step of steps) {
+    const end = step.endedTs ?? step.ts;
+    if (end > lastEnd) lastEnd = end;
+  }
+  if (lastEnd > firstTs) {
+    const ms = lastEnd - firstTs;
+    if (ms >= 1000 && ms < MAX_TURN_DURATION_MS) return ms;
+  }
+  return undefined;
+}
+
+/**
+ * Mainstream finished-turn folding across every agent (Codex, Claude, ACP):
+ * - While a turn is running (`turnActive`), live commentary and tools remain visible (with
+ *   consecutive finished runs of ≥ MIN_FOLD compacted via `foldStepRuns`).
+ * - Once a turn finishes and ends with a concluding agent answer, all pre-answer work in that
+ *   turn (intermediate commentary messages, finished tool calls, and resolved permission rows)
+ *   collapses into one quiet `work` row right above the final answer. Errors, notices, live tools,
+ *   generated images, plans, and end-of-turn cards stay outside so nothing critical is ever hidden.
+ */
+export function foldTurnTimeline(
+  items: TimelineItem[],
+  open: ReadonlySet<string>,
+  options: FoldTurnOptions = {},
+): TurnTimelineRow[] {
+  const ends = new Set(options.turnBreaks);
+  const seams = options.seams;
+
+  interface Segment {
+    raw: TimelineItem[];
+    closedByBreak: boolean;
+  }
+
+  const parts: ({ kind: "user"; item: TimelineItem } | { kind: "turn"; segment: Segment })[] = [];
+  let current: TimelineItem[] = [];
+  const flushSegment = (closedByBreak: boolean) => {
+    if (current.length === 0) return;
+    parts.push({ kind: "turn", segment: { raw: current, closedByBreak } });
+    current = [];
+  };
+
+  for (const item of items) {
+    if (seams?.has(item.id)) flushSegment(false);
+    if (item.kind === "user") {
+      flushSegment(false);
+      parts.push({ kind: "user", item });
+      continue;
+    }
+    current.push(item);
+    if (ends.has(item.id) || item.kind === "turn-end") {
+      flushSegment(true);
+    }
+  }
+  flushSegment(false);
+
+  // Find the last non-user turn segment so only an unclosed trailing turn is treated as active.
+  let lastTurnPartIdx = -1;
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    if (parts[i]!.kind === "turn") {
+      lastTurnPartIdx = i;
+      break;
+    }
+  }
+
+  const out: TurnTimelineRow[] = [];
+
+  for (let p = 0; p < parts.length; p += 1) {
+    const part = parts[p]!;
+    if (part.kind === "user") {
+      out.push({ type: "item", item: part.item });
+      continue;
+    }
+
+    const { raw, closedByBreak } = part.segment;
+    const visibleItems = raw.filter((item) => {
+      if (isHiddenItem(item)) return false;
+      if (item.kind === "agent" && !isVisibleAgentMessage(item)) return false;
+      if (item.kind === "turn-end" && item.stopReason === "end_turn") return false;
+      return true;
+    });
+    if (visibleItems.length === 0) continue;
+
+    const isActiveTurn = Boolean(options.turnActive) && p === lastTurnPartIdx && !closedByBreak;
+    if (isActiveTurn) {
+      emitStepRuns(visibleItems, open, false, out);
+      continue;
+    }
+
+    // Locate the concluding agent reply (skipping trailing plan / wrap_up / start_session cards).
+    let tailIdx = visibleItems.length - 1;
+    while (tailIdx >= 0 && isTurnTrailingCard(visibleItems[tailIdx]!)) tailIdx -= 1;
+    const finalCandidate = tailIdx >= 0 ? visibleItems[tailIdx] : undefined;
+    if (!finalCandidate || !isVisibleAgentMessage(finalCandidate) || finalCandidate.streaming) {
+      emitStepRuns(visibleItems, open, false, out);
+      continue;
+    }
+
+    // Find the last finished tool step strictly before the concluding reply.
+    let lastToolIdx = -1;
+    for (let i = tailIdx - 1; i >= 0; i -= 1) {
+      const candidate = visibleItems[i]!;
+      if (candidate.kind === "tool" && isStep(candidate)) {
+        lastToolIdx = i;
+        break;
+      }
+    }
+    if (lastToolIdx < 0) {
+      emitStepRuns(visibleItems, open, false, out);
+      continue;
+    }
+
+    const prefix = visibleItems.slice(0, lastToolIdx + 1);
+    const suffix = visibleItems.slice(lastToolIdx + 1);
+
+    // Split the pre-answer prefix around hard barriers (errors, notices, generated images, live tools).
+    const chunks: ({ barrier: true; item: TimelineItem } | { barrier: false; items: TimelineItem[] })[] = [];
+    let buf: TimelineItem[] = [];
+    const flushBuf = () => {
+      if (buf.length === 0) return;
+      chunks.push({ barrier: false, items: buf });
+      buf = [];
+    };
+    for (const item of prefix) {
+      if (isWorkBarrier(item)) {
+        flushBuf();
+        chunks.push({ barrier: true, item });
+      } else {
+        buf.push(item);
+      }
+    }
+    flushBuf();
+
+    // Attach the turn's wall-clock duration to the last work chunk (right above the final answer).
+    let lastWorkChunkIdx = -1;
+    for (let c = chunks.length - 1; c >= 0; c -= 1) {
+      const chunk = chunks[c]!;
+      if (!chunk.barrier && chunk.items.some((it) => it.kind === "tool" && isStep(it))) {
+        lastWorkChunkIdx = c;
+        break;
+      }
+    }
+
+    for (let c = 0; c < chunks.length; c += 1) {
+      const chunk = chunks[c]!;
+      if (chunk.barrier) {
+        out.push({ type: "item", item: chunk.item });
+        continue;
+      }
+      const steps = chunk.items.filter(isStep);
+      if (steps.length === 0) {
+        for (const item of chunk.items) out.push({ type: "item", item });
+        continue;
+      }
+      const key = `work-${chunk.items[0]!.id}`;
+      const durationMs =
+        c === lastWorkChunkIdx
+          ? resolveTurnDuration(raw, visibleItems, finalCandidate, steps, options.turnDurations)
+          : undefined;
+      out.push({
+        type: "work",
+        key,
+        items: chunk.items,
+        steps,
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      });
+      if (open.has(key)) {
+        const hasCommentary = chunk.items.some((it) => it.kind === "agent");
+        if (!hasCommentary && steps.length <= DIRECT_EXPAND_MAX_STEPS) {
+          for (const item of chunk.items) out.push({ type: "item", item, nested: true });
+        } else {
+          emitStepRuns(chunk.items, open, true, out);
+        }
+      }
+    }
+
+    for (const item of suffix) out.push({ type: "item", item });
+  }
+
+  return out;
 }

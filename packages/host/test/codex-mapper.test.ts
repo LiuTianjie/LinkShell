@@ -368,6 +368,35 @@ describe("a thread joined while its turn is running", () => {
     expect(map("turn/completed", { threadId: "t", turn: failed }).at(-1)?.itemId).toBe("turn-error:turn-1");
     expect(threadToHistory({ id: "t", cwd: "/w", createdAt: 1, updatedAt: 2, turns: [failed] }).map((item) => item.itemId)).toEqual(["turn-error:turn-1"]);
   });
+
+  it("stamps finished turn completedAt on the final agent reply so clients can compute turn duration", () => {
+    const history = threadToHistory({
+      id: "t",
+      cwd: "/w",
+      createdAt: 1000,
+      updatedAt: 1832,
+      turns: [
+        {
+          id: "turn-1",
+          status: "completed",
+          startedAt: 1000,
+          completedAt: 1832,
+          items: [
+            { type: "userMessage", id: "u1", content: [{ type: "text", text: "analyze" }] },
+            { type: "agentMessage", id: "c1", text: "Looking..." },
+            { type: "commandExecution", id: "cmd1", command: "ls", cwd: "/w", status: "completed" },
+            { type: "agentMessage", id: "final", text: "Here is the answer." },
+          ],
+        },
+      ],
+    });
+    expect(history.map((item) => [item.itemId, item.ts])).toEqual([
+      ["u1", 1_000_000],
+      ["c1", 1_000_000],
+      ["cmd1", 1_000_000],
+      ["final", 1_832_000],
+    ]);
+  });
 });
 
 describe("client message ids", () => {

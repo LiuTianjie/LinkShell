@@ -871,6 +871,8 @@ export function SessionContent({
                             previewHeaderConsumed={headerConsumed}
                             ref={listRef}
                             items={timelineItems}
+                            turnBreaks={view?.turnBreaks}
+                            turnDurations={view?.turnDurations}
                             planId={view?.planId}
                             turnActive={turnActive}
                             activity={turnActivity({

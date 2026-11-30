@@ -737,10 +737,11 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     ).toBeNull();
     expect(host.querySelector(".sidebar-search-row")).not.toBeNull();
 
-    // 3. CSS invariants: .workspace-title-primary min-inline-size: 96px & collapsed macOS --titlebar-left-inset: 84px
+    // 3. CSS invariants: .workspace-title-primary hugs short titles while secondary breadcrumb chips shrink first, & collapsed macOS --titlebar-left-inset: 84px
     const cssPath = resolve(testDir, "..", "src", "styles", "shell.css");
     const css = readFileSync(cssPath, "utf8");
-    expect(css).toMatch(/\.workspace-title-primary\s*\{[^}]*min-inline-size:\s*96px/);
+    expect(css).toMatch(/\.workspace-title-primary\s*\{[^}]*flex:\s*0 1 auto/);
+    expect(css).toMatch(/\.workspace-project-slug\s*\{[^}]*flex:\s*0 5 auto/);
 
     const chromeCssPath = resolve(testDir, "..", "src", "styles", "chrome.css");
     const chromeCss = readFileSync(chromeCssPath, "utf8");
