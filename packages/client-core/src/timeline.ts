@@ -46,6 +46,7 @@ export type TimelineItem =
     }
   | {
       kind: "agent";
+      phase?: "commentary" | "partial_answer" | "final_answer";
       id: string;
       text: string;
       /** Images and links the agent sent alongside its text. */
@@ -630,6 +631,7 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
       const next = withReplacedText(
         {
           kind: "agent" as const,
+          phase: update.phase ?? existing?.phase,
           id: update.messageId,
           text: appendText(update.replace ? "" : (existing?.text ?? ""), update.content),
           ...(existing?.senderSessionId ? { senderSessionId: existing.senderSessionId } : {}),
@@ -660,7 +662,7 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
     case "ls_message_done": {
       const id = update.role === "thought" ? `thought:${update.messageId}` : update.messageId;
       const agent = get(view, id, "agent");
-      if (agent) return upsert(view, withReplacedText({ ...agent, streaming: false, ...(update.questions?.length ? { questions: update.questions } : {}) }, replacedText.has(agent)), batch);
+      if (agent) return upsert(view, withReplacedText({ ...agent, phase: update.phase ?? agent.phase, streaming: false, ...(update.questions?.length ? { questions: update.questions } : {}) }, replacedText.has(agent)), batch);
       const thought = get(view, id, "thought");
       if (thought) return upsert(view, withReplacedText({ ...thought, streaming: false, endedTs: thought.endedTs ?? ts }, replacedText.has(thought)), batch);
       return view;
@@ -1044,7 +1046,7 @@ function joinItem(earlier: TimelineItem, later: TimelineItem): TimelineItem {
     const attachments = [...(earlier.attachments ?? []), ...(later.attachments ?? [])];
     const replaced = replacedText.has(later);
     return withReplacedText(
-      { ...later, text: replaced ? later.text : earlier.text + later.text, attachments: attachments.length ? attachments : undefined, ts: earlier.ts },
+      { ...later, phase: later.phase ?? earlier.phase, text: replaced ? later.text : earlier.text + later.text, attachments: attachments.length ? attachments : undefined, ts: earlier.ts },
       replaced || replacedText.has(earlier),
     );
   }

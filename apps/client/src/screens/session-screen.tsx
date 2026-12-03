@@ -872,6 +872,7 @@ export function SessionContent({
                             ref={listRef}
                             items={timelineItems}
                             turnBreaks={view?.turnBreaks}
+                            agent={summary.agent}
                             turnDurations={view?.turnDurations}
                             planId={view?.planId}
                             turnActive={turnActive}
@@ -977,10 +978,10 @@ export function SessionContent({
                     ) : null}
                   </>
                 }
-                onSend={(content) => {
+                onSend={(content, steer) => {
                   // Sent while reading back: what was just said is the thing to look at.
                   listRef.current?.followNow();
-                  return commandControls.send(content);
+                  return commandControls.send(content, steer);
                 }}
                 onStop={() => guard(() => actions.cancel(id), pick({ zh: "停止失败", en: "Stop failed", ja: "停止に失敗しました" }))}
                 queue={shownQueue(summary.queue, queueing)}

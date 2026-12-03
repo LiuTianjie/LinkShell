@@ -102,6 +102,7 @@ export const sessionUpdateSchema = z.discriminatedUnion("sessionUpdate", [
   }),
   z.object({
     sessionUpdate: z.literal("agent_message_chunk"),
+    phase: z.enum(["commentary", "partial_answer", "final_answer"]).optional(),
     parentToolCallId: z.string().optional(),
     messageId: z.string(),
     content: contentBlockSchema,
@@ -200,6 +201,7 @@ export const sessionUpdateSchema = z.discriminatedUnion("sessionUpdate", [
   }),
   z.object({
     sessionUpdate: z.literal("ls_message_done"),
+    phase: z.enum(["commentary", "partial_answer", "final_answer"]).optional(),
     parentToolCallId: z.string().optional(),
     messageId: z.string(),
     role: z.enum(["agent", "thought", "user"]),

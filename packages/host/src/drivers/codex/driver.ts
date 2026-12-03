@@ -331,6 +331,7 @@ export class CodexDriver implements AgentDriver {
   private shared?: CodexSharedServer;
   /** Threads loaded in Codex's background server: announced by it, or joined there. */
   private readonly inShared = new Set<string>();
+  private readonly remoteControls = new Set<string>();
   private readonly observed = new Map<string, Observed>();
   private readonly takingUp = new Map<string, Promise<void>>();
   /** Messages in Codex's own queue for threads another process holds: it starts them when it is idle or its turn ends. */
@@ -460,7 +461,14 @@ export class CodexDriver implements AgentDriver {
   }
 
   async listSessions(limit: number): Promise<DiscoveredSession[]> {
-    const result = await this.rpc<{ data: CodexThread[] }>("thread/list", { limit, archived: false });
+    // A scan-and-repair of the entire rollout directory on every poll times out on large histories.
+    // Other interactive clients can also be using a different provider, or an older active thread.
+    void this.connectShared(); // Also receive thread/started when the desktop uses its local daemon.
+    const params = { limit, archived: false, sortKey: "updated_at", modelProviders: [], useStateDbOnly: true };
+    const result = await this.rpc<{ data: CodexThread[] }>("thread/list", params).catch((error: unknown) => {
+      if (!(error instanceof RpcError && error.code === -32602)) throw error;
+      return this.rpc<{ data: CodexThread[] }>("thread/list", { limit, archived: false });
+    });
     return result.data.map((thread) => {
       const discovered = { ...threadToDiscovered(thread), archived: false };
       // This host's app-server only knows the state of the threads loaded in it.
@@ -576,6 +584,7 @@ export class CodexDriver implements AgentDriver {
     const history = await this.withSubAgents(nativeId, joined.thread, threadToHistory(joined.thread, this.mcpApps.lookup(nativeId)));
     this.goLive(nativeId, joined);
     this.reportHeld(nativeId, false);
+    if (!this.remoteControls.has(nativeId) && this.inShared.has(nativeId) && (joined.thread.source === "vscode" || joined.thread.originator === "Codex Desktop") && turnUnderWay(joined.thread.turns?.at(-1))) this.host?.update(this.id, nativeId, { sessionUpdate: "ls_driver", driver: "desktop" });
     void this.announceConfig(nativeId);
     void this.announceCommands(nativeId);
     void this.announceGoal(nativeId);
@@ -892,7 +901,7 @@ export class CodexDriver implements AgentDriver {
     }
   }
 
-  private announceQuestions(threadId: string, thread: CodexThread, force = false): void {
+  private announceQuestions(threadId: string, thread: CodexThread, force = false): AsyncQuestion[] {
     const turn = thread.turns?.at(-1);
     let questions: AsyncQuestion[] = [];
     if (turnUnderWay(turn)) {
@@ -903,6 +912,7 @@ export class CodexDriver implements AgentDriver {
     // Always restore on attach, even if this host already imported the history.
     const changed = this.isNews(`questions:${threadId}`, questions);
     if (force || changed) this.host?.update(this.id, threadId, { sessionUpdate: "ls_async_questions", questions });
+    return questions;
   }
 
   /**
@@ -1367,6 +1377,7 @@ export class CodexDriver implements AgentDriver {
   }
 
   private clearThreadCaches(nativeId: string): void {
+    this.remoteControls.delete(nativeId);
     const toolIds = this.threadTools.get(nativeId);
     if (toolIds) {
       this.threadTools.delete(nativeId);
@@ -1414,14 +1425,19 @@ export class CodexDriver implements AgentDriver {
     await this.rpcFor(nativeId, "thread/unsubscribe", { threadId: nativeId }).catch(() => {});
   }
 
-  async prompt(nativeId: string, content: ContentBlock[], clientMessageId: string): Promise<"started" | "steered" | "queued"> {
+  async prompt(nativeId: string, content: ContentBlock[], clientMessageId: string, _context?: string, steer = false): Promise<"started" | "steered" | "queued"> {
     await this.takeUp(nativeId);
     const command = commandOf(content);
     if (command) {
       const ran = await this.runCommand(nativeId, command, clientMessageId);
       if (ran) return ran;
     }
-    return this.send(nativeId, toCodexInput(content), clientMessageId);
+    const delivery = await this.send(nativeId, toCodexInput(content), clientMessageId, steer);
+    if (steer && delivery === "steered") {
+      this.remoteControls.add(nativeId);
+      this.host?.update(this.id, nativeId, { sessionUpdate: "ls_driver", driver: "remote" });
+    }
+    return delivery;
   }
 
   /**
@@ -1524,22 +1540,31 @@ export class CodexDriver implements AgentDriver {
     );
   }
 
-  private async send(nativeId: string, input: unknown[], clientMessageId: string): Promise<"started" | "steered" | "queued"> {
+  private async send(nativeId: string, input: unknown[], clientMessageId: string, steer = false): Promise<"started" | "steered" | "queued"> {
     if (input.length === 0) throw RpcError.app("invalid_params", "没有可发送的内容");
     const watch = this.observed.get(nativeId);
-    if (watch?.running && questionReplies(textOf(input as Record<string, unknown>[]))) {
+    const replies = questionReplies(textOf(input as Record<string, unknown>[]));
+    if (watch && replies) {
+      const thread = await this.readThread(nativeId);
+      const questions = this.announceQuestions(nativeId, thread, true);
+      if (replies.some(reply => reply.id && !questions.some(q => q.id === reply.id))) {
+        throw RpcError.app("question_resolved", "问题已在其他端处理");
+      }
+    }
+    if (watch?.running && (steer || replies)) {
       try {
         if (!this.desktopBusPath) throw new Error("desktop bus unavailable");
         await steerThroughDesktop(this.desktopBusPath, nativeId, this.desktopMessage(nativeId, input, clientMessageId));
       } catch (error) {
         this.host?.log(`[codex] couldn't deliver a question answer to ${nativeId}: ${error instanceof Error ? error.message : String(error)}`);
-        throw this.refused(nativeId, "回答未确认送达 · 请重试或在电脑上回答", "回答未确认送达，问题仍保留");
+        throw this.refused(nativeId, steer ? "消息未确认插入当前回合，未加入队列" : "回答未确认送达 · 请重试或在电脑上回答", steer ? "请检查电脑端的当前回合" : "回答未确认送达，问题仍保留");
       }
       void this.refresh(nativeId);
       return "steered";
     }
     if (watch) return this.enqueue(nativeId, input, clientMessageId);
     const activeTurnId = this.stateOf(nativeId).activeTurnId;
+    if (replies && !activeTurnId) throw RpcError.app("question_resolved", "提问的回合已经结束");
     if (activeTurnId) {
       try {
         await this.rpcFor(nativeId, "turn/steer", {
@@ -1552,6 +1577,7 @@ export class CodexDriver implements AgentDriver {
       } catch (error) {
         const turnMoved = this.stateOf(nativeId).activeTurnId !== activeTurnId;
         if (!turnMoved && !isStaleTurnSteerError(error)) throw error;
+        if (replies) throw RpcError.app("question_resolved", "提问的回合已经结束");
         // The turn just ended or expectedTurnId became stale; fall through to a fresh turn.
         this.host?.log(`[codex] steer failed, starting a new turn: ${error instanceof Error ? error.message : String(error)}`);
       }

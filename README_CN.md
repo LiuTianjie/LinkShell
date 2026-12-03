@@ -72,6 +72,8 @@ Claude Code、Codex 这些编程 Agent 继续在你的电脑上跑。你在手�
 - **适应不同屏幕。** iPhone Duo 展开时对话与改动或预览并排，并随折叠和方向调整；iPad 使用分栏布局。
 - **搜索和整理。** 按标题、预览、路径、分支或 Agent 搜索会话；重命名、归档、删除，Codex 和 Claude 支持的部分同步到它们自己的记录。详见[会话恢复](docs/v2/session-recovery.md)。
 
+在 macOS 上，正常退出 Codex 桌面版后，用 `linkshell codex-desktop` 通过 Codex 自己的本地共享服务打开它。这样 LinkShell 可以给原回合插话或停止原回合，打开输入框本身不会停止任务。已经用私有 stdio 启动的窗口不能在回合进行中迁移。
+
 ## 在电脑上安装
 
 **Mac：独立 App**（macOS 13 及以上，[Apple Silicon](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.133/LinkShell-0.10.133-arm64.dmg) · [Intel](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.133/LinkShell-0.10.133-x64.dmg)）。拖入「应用程序」，打开后登录，再在设置里打开屏幕录制和辅助功能。App 自带 CLI、Host 和 Node，一起更新，不需要另装别的。它还提供桌面工作台（连本机或其他电脑）、按 Agent 统计的 Token 用量和开机自启。详见[桌面版说明](docs/mac-desktop.md)。

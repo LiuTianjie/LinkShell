@@ -33,6 +33,10 @@ program
   )
   .action(async () => { const { openDesktop } = await import("./commands/desktop.js"); await openDesktop(); });
 
+program.command("codex-desktop")
+  .description("Open Codex Desktop on its local shared app-server (macOS)")
+  .action(async () => { const { openSharedCodexDesktop } = await import("./commands/codex-desktop.js"); await openSharedCodexDesktop(); });
+
 program.command("desktop", { hidden: true })
   .option("--action <action>", "snapshot, start, stop or restart", "snapshot")
   .option("--provider <provider>", "github or google, for --action login-oauth")

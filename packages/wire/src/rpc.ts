@@ -426,7 +426,7 @@ const coreMethods = {
        * or sent at once) and send it when the turn ends. Unset: the agent's
        * own way — taken into the running turn where it can be, queued where not.
        */
-      whenBusy: z.enum(["queue"]).optional(),
+      whenBusy: z.enum(["queue", "steer"]).optional(),
     }),
     /** queued: held until the running turn ends (see `whenBusy`, `sessions.sendQueued`). */
     result: z.object({ delivery: z.enum(["started", "steered", "queued", "duplicate"]) }),

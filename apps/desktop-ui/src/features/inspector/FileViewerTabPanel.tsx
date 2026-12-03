@@ -9,7 +9,7 @@ import {
 } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { downloadFile, downloadName, normalizeMarkdownForDisplay } from "@linkshell/client-core";
+import { downloadFile, downloadName, normalizeMarkdownForDisplay, staticHtmlPreview, isHtmlPath } from "@linkshell/client-core";
 import {
   RPC_METHOD_NOT_FOUND,
   RpcError,
@@ -426,8 +426,9 @@ export function FileViewerTabPanel({
 
   const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
   const [markdownMode, setMarkdownMode] = useState<"preview" | "source">(() =>
-    isMarkdownPath(effectivePath) ? "preview" : "source",
+    (isMarkdownPath(effectivePath) || isHtmlPath(effectivePath)) ? "preview" : "source",
   );
+  const html = useMemo(() => loadedFile?.kind === "text" && isHtmlPath(loadedFile.path) && markdownMode === "preview" ? staticHtmlPreview(loadedFile.text) : undefined, [loadedFile, markdownMode]);
   const [editing, setEditing] = useState(false);
   const [draftText, setDraftText] = useState("");
   const [saving, setSaving] = useState(false);
@@ -471,7 +472,7 @@ export function FileViewerTabPanel({
         start: parsedAnchor.startLine,
         end: parsedAnchor.endLine ?? parsedAnchor.startLine,
       });
-      if (isMarkdownPath(effectivePath)) {
+      if ((isMarkdownPath(effectivePath) || isHtmlPath(effectivePath))) {
         setMarkdownMode("source");
       }
     }
@@ -517,7 +518,7 @@ export function FileViewerTabPanel({
     setMarkdownMode(
       parsedAnchor.startLine || draft
         ? "source"
-        : isMarkdownPath(effectivePath)
+        : (isMarkdownPath(effectivePath) || isHtmlPath(effectivePath))
           ? "preview"
           : "source",
     );
@@ -831,7 +832,7 @@ export function FileViewerTabPanel({
     if (!match) return;
     const start = Number(match[1]);
     const end = match[2] ? Number(match[2]) : start;
-    if (isMarkdownPath(effectivePath)) {
+    if ((isMarkdownPath(effectivePath) || isHtmlPath(effectivePath))) {
       setMarkdownMode("source");
     }
     setHighlightRange({
@@ -935,7 +936,7 @@ export function FileViewerTabPanel({
   const shouldHighlightSource = Boolean(
     loadedFile?.kind === "text" &&
       !editing &&
-      (markdownMode === "source" || !isMarkdownPath(loadedFile.path)),
+      (markdownMode === "source" || !(isMarkdownPath(loadedFile.path) || isHtmlPath(loadedFile.path))),
   );
   const highlightedTokens = useHighlight(
     loadedFile?.kind === "text" ? loadedFile.text : "",
@@ -1090,7 +1091,7 @@ export function FileViewerTabPanel({
 
         <div className="ls-file-tab-header__actions">
           {loadedFile?.kind === "text" &&
-          isMarkdownPath(loadedFile.path) &&
+          (isMarkdownPath(loadedFile.path) || isHtmlPath(loadedFile.path)) &&
           !editing ? (
             <div
               className="inspector-segmented"
@@ -1377,6 +1378,8 @@ export function FileViewerTabPanel({
             onChange={(e) => setDraftText(e.target.value)}
             onKeyDown={handleEditorKeyDown}
           />
+        ) : html !== undefined ? (
+          <><iframe sandbox="" title={t("desktop.inspector.preview")} referrerPolicy="no-referrer" srcDoc={html} style={{ border: 0, width: "100%", flex: 1, minHeight: 240 }} />{loadMoreBanner}</>
         ) : isMarkdownPath(loadedFile.path) && markdownMode === "preview" ? (
           <div className="inspector-markdown-body ls-markdown">
             {loadMoreBanner}

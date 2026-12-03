@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { readUserText } from "./envelopes.js";
 import type { SessionUpdate } from "./updates.js";
 
 /** A question an agent's message asks without stopping its turn; `id` is what the answer quotes. */
@@ -26,7 +27,10 @@ export interface QuestionReply {
  * its answer). Anything that isn't exactly the envelope is not a reply.
  */
 export function questionReplies(text: string): QuestionReply[] | undefined {
-  const match = /^<send_user_message_question_reply>\s*([\s\S]+?)\s*<\/send_user_message_question_reply>$/.exec(text.replace(/\r\n/g, "\n").trim());
+  if (!text.includes("<send_user_message_question_reply>")) return undefined;
+  // Desktop may attach a context header before its structured reply, just like a typed prompt.
+  const body = text.trimStart().startsWith("#") ? readUserText(text.trimStart()).text : text;
+  const match = /^<send_user_message_question_reply>\s*([\s\S]+?)\s*<\/send_user_message_question_reply>$/.exec(body.replace(/\r\n/g, "\n").trim());
   if (!match) return undefined;
   let parsed: unknown;
   try {

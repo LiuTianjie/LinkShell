@@ -166,7 +166,8 @@ function ActivitySelection(params: ActivityRoute) {
     if (!ready) return;
     started.current = true;
     if (!isLiveActivityActionCurrent(selection, computer.key, session, permissions)) {
-      setError("这个请求已处理或选项已变化，请在详情中查看最新状态。");
+      // Already answered on the computer: discard this stale action, never replay it.
+      void completeAction(sessionId);
       return;
     }
     const submit = async () => {

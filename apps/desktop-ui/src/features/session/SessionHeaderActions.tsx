@@ -229,7 +229,7 @@ export function SessionHeaderActions({
   return (
     <div className="ls-session-header-actions">
       {/* Handoff takeover action when session is driven by local desktop terminal */}
-      {driver === "desktop" && (
+      {driver === "desktop" && session.agent === "claude" && (
         <Button
           variant="secondary"
           size="sm"

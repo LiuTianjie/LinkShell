@@ -205,10 +205,11 @@ export function TimelineView({
   const foldOptions = useMemo(
     () => ({
       turnBreaks: view.turnBreaks,
+      agent: session.agent,
       turnDurations: view.turnDurations,
       turnActive,
     }),
-    [turnActive, view.turnBreaks, view.turnDurations],
+    [session.agent, turnActive, view.turnBreaks, view.turnDurations],
   );
 
   // A search opens any folded turn-work block or step run that holds a match.

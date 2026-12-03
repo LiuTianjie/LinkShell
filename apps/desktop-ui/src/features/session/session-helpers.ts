@@ -314,6 +314,7 @@ export interface SessionCopy {
   cmdCodexCompact: string;
   cmdCodexReview: string;
   cmdClearDraft: string;
+  codexControlBanner: string;
   desktopDrivenBanner: string;
   dropFilesHint: string;
   commandsHeading: string;
@@ -468,6 +469,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     cmdCodexCompact: "压缩当前对话上下文",
     cmdCodexReview: "对当前分支或未提交改动执行代码审查",
     cmdClearDraft: "清空当前已输入的草稿",
+    codexControlBanner: "Codex 正在电脑上运行。接管后可插入消息或停止本轮；接管本身不会打断它。",
     desktopDrivenBanner: "此会话当前在电脑终端中操作，接管后即可在此继续对话。",
     dropFilesHint: "松开以添加附件（单文件上限 20 MB）",
     commandsHeading: "斜杠命令",
@@ -615,6 +617,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     cmdCodexCompact: "Compact the current conversation",
     cmdCodexReview: "Review the current branch or uncommitted changes",
     cmdClearDraft: "Clear what you've typed",
+    codexControlBanner: "Codex is running on your computer. Take control to steer or stop this turn without interrupting it on entry.",
     desktopDrivenBanner: "This session is currently controlled in the local terminal. Take over to reply here.",
     dropFilesHint: "Drop files to attach (up to 20 MB each)",
     commandsHeading: "Slash Commands",
@@ -762,6 +765,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     cmdCodexCompact: "現在の会話を圧縮",
     cmdCodexReview: "現在のブランチまたは未コミットの変更をレビュー",
     cmdClearDraft: "入力中の下書きを消去",
+    codexControlBanner: "Codex はコンピュータ上で実行中です。引き継いだ後にメッセージの挿入や停止ができます。",
     desktopDrivenBanner: "現在ターミナル側で操作中です。引き継ぐとここから返信できます。",
     dropFilesHint: "ドロップして添付（1ファイル上限 20 MB）",
     commandsHeading: "スラッシュコマンド",

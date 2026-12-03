@@ -319,6 +319,7 @@ export type TurnTimelineRow =
     };
 
 export interface FoldTurnOptions {
+  agent?: string;
   turnBreaks?: readonly string[];
   turnDurations?: Readonly<Record<string, number>>;
   turnActive?: boolean;
@@ -337,7 +338,7 @@ export interface TurnWorkSummary {
 export function describeTurnWork(steps: Step[], durationMs?: number): TurnWorkSummary {
   const tally = tallySteps(steps);
   const validDuration = typeof durationMs === "number" && durationMs >= 1000 && durationMs < MAX_TURN_DURATION_MS;
-  const label = validDuration ? `用时 ${formatElapsed(durationMs)}` : describeSteps(tally);
+  const label = validDuration ? `用时 ${formatElapsed(durationMs)}` : steps.length ? describeSteps(tally) : "工作过程";
   const agentFailureNote = tally.failedAgents > 0 ? `（${tally.failedAgents} 个智能体失败）` : undefined;
   return { label, tally, agentFailureNote };
 }
@@ -426,6 +427,55 @@ function resolveTurnDuration(
   return undefined;
 }
 
+/** A generated result stays accessible even when the surrounding work is collapsed. */
+function isResultImage(item: TimelineItem): boolean {
+  return item.kind === "tool" && item.status === "completed" && toolAction(item) !== "read" &&
+    item.content.some((entry) => entry.type === "content" && entry.content.type === "image");
+}
+
+/** Retain answer text (including partial answers and unclassified older messages), approvals and errors in order. */
+function nativeTurnRows(items: TimelineItem[], raw: TimelineItem[], active: boolean, options: FoldTurnOptions, open: ReadonlySet<string>, out: TurnTimelineRow[]): void {
+  const codex = options.agent === "codex";
+  const final = [...items].reverse().find((it): it is Extract<TimelineItem, { kind: "agent" }> =>
+    isVisibleAgentMessage(it) && (it.phase === "final_answer" || (!active && !it.phase)));
+  const interrupted = items.some(it => it.kind === "turn-end" && it.stopReason !== "end_turn");
+  const fold = codex && !interrupted && (final?.phase === "final_answer" || (!active && (!!final || items.some(isResultImage))));
+  const lastWork = final && [...items.slice(0, items.indexOf(final))].reverse().find(isNativeWork);
+  let group: TimelineItem[] = [];
+  const flush = () => {
+    if (!group.length) return;
+    const work = group.filter((it) => !isResultImage(it));
+    const steps = work.filter((it): it is Step => it.kind === "tool");
+    if (fold && work.length) {
+      const key = `work-${work[0]!.id}`;
+      const durationMs = final && !active && lastWork && work.includes(lastWork)
+        ? resolveTurnDuration(raw, items, final, steps, options.turnDurations) : undefined;
+      out.push({ type: "work", key, items: work, steps, durationMs });
+      // Expanded history keeps the original position of result images; don't show them twice.
+      if (open.has(key) && (group.length > DIRECT_EXPAND_MAX_STEPS || group.some(it => it.kind === "agent"))) {
+        emitStepRuns(group, open, true, out);
+      } else {
+        for (const item of group) if (open.has(key) || isResultImage(item)) out.push({ type: "item", item, nested: !isResultImage(item) });
+      }
+    } else if (!codex && group.length >= MIN_FOLD && steps.length === group.length) {
+      const key = `steps-${group[0]!.id}`;
+      out.push({ type: "steps", key, steps });
+      if (open.has(key)) for (const item of group) out.push({ type: "item", item, nested: true });
+    } else emitStepRuns(group, open, false, out);
+    group = [];
+  };
+  function isNativeWork(item: TimelineItem): boolean {
+    return (item.kind === "tool" && toolAction(item) === "compaction" && item.status === "completed") || isStep(item) ||
+      (fold && ((item.kind === "agent" && item.phase === "commentary" && !item.questions?.length && !item.attachments?.length) || item.kind === "permission-result"));
+  }
+  for (const item of items) {
+    if (isNativeWork(item) || (fold && isResultImage(item))) { group.push(item); continue; }
+    flush();
+    out.push({ type: "item", item });
+  }
+  flush();
+}
+
 /**
  * Mainstream finished-turn folding across every agent (Codex, Claude, ACP):
  * - While a turn is running (`turnActive`), live commentary and tools remain visible (with
@@ -498,6 +548,10 @@ export function foldTurnTimeline(
     if (visibleItems.length === 0) continue;
 
     const isActiveTurn = Boolean(options.turnActive) && p === lastTurnPartIdx && !closedByBreak;
+    if (options.agent === "codex" || options.agent === "claude") {
+      nativeTurnRows(visibleItems, raw, isActiveTurn, options, open, out);
+      continue;
+    }
     if (isActiveTurn) {
       emitStepRuns(visibleItems, open, false, out);
       continue;

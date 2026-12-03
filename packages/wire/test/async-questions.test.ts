@@ -16,3 +16,9 @@ describe("async questions", () => {
     expect(questionReplies("Example: " + text)).toBeUndefined();
   });
 });
+
+it("recognizes a desktop reply after a Codex context header, but not a quoted example", () => {
+  const text = asyncQuestionReply([{ question: questions[0]!, answer: "" }]);
+  expect(questionReplies(`# Files mentioned by the user:\n- a.png\n\n## My request:\n${text}`)?.[0]?.id).toBe("q1");
+  expect(questionReplies(`example:\n${text}`)).toBeUndefined();
+});

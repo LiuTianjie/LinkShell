@@ -63,7 +63,21 @@ export async function prepareDesktopUpdate(): Promise<void> {
 
 /** New app and canceled update both run this, using their own bundled runtime and preserved settings. */
 export async function recoverDesktopUpdate(version: string): Promise<void> {
-  if (!existsSync(markerPath())) return;
+  if (!existsSync(markerPath())) {
+    // A DMG drag-install or interrupted updater can leave an old daemon alive with no update marker.
+    const app = standaloneBundle();
+    const pid = readPid("host");
+    if (!app || !pid || !sameInstallation(readHostOwner(pid), app)) return;
+    const machine = await withRunningHost((client) => client.call("machine.info", {}, 5000));
+    if (machine && machine.hostVersion !== version) {
+      const cmp = (s: string) => /^\d+\.\d+\.\d+$/.test(s) ? s.split(".").map(Number) : undefined;
+      const old = cmp(machine.hostVersion), next = cmp(version);
+      const diff = old && next && next.map((v, i) => v - old[i]!).find(v => v !== 0);
+      if (!diff || diff < 0) throw new Error(`正在运行的 Host ${machine.hostVersion} 与桌面版本 ${version} 不匹配；不会降级正在运行的服务`);
+      await prepareDesktopUpdate();
+      if (!existsSync(markerPath())) throw new Error("服务所有者已改变，请重新检查更新");
+    } else return;
+  }
   const marker = JSON.parse(readFileSync(markerPath(), "utf8")) as Marker;
   const app = standaloneBundle();
   if (!app || marker.schema !== 1 || !sameInstallation(marker.app, app)) return;

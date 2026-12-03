@@ -343,6 +343,9 @@ importers:
       '@linkshell/wire':
         specifier: workspace:*
         version: link:../wire
+      parse5:
+        specifier: 7.3.0
+        version: 7.3.0
       zustand:
         specifier: ^5.0.8
         version: 5.0.15(@types/react@19.2.14)(react@19.2.3)(use-sync-external-store@1.6.0(react@19.2.3))

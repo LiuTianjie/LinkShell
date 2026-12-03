@@ -121,7 +121,7 @@ export interface ClientActions {
    * instead, the agent's own way (into the running turn where it can be).
    */
   /** `clientMessageId`: the caller's own idempotency key (a retried watch command reuses its id), else a new one. */
-  send(sessionId: string, content: ContentBlock[], options?: { now?: boolean; clientMessageId?: string }): Promise<MethodResult<"sessions.prompt">["delivery"] | "failed">;
+  send(sessionId: string, content: ContentBlock[], options?: { now?: boolean; steer?: boolean; clientMessageId?: string }): Promise<MethodResult<"sessions.prompt">["delivery"] | "failed">;
   retry(clientMessageId: string): Promise<void>;
   discard(clientMessageId: string): void;
   respond(sessionId: string, requestId: string, optionId: string): Promise<void>;
@@ -574,7 +574,13 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         return next === current ? state : { views: { ...state.views, [sessionId]: next } };
       });
 
-    const deliver = async (clientMessageId: string, now = false) => {
+    const expireRequest = (sessionId: string, requestId: string, error: unknown) => {
+      if (!(error instanceof RpcError && error.appCode === "not_found")) throw error;
+      // The host no longer has this exact request. Never approve or dismiss its successor.
+      updateView(sessionId, view => ({ ...view, permissions: view.permissions.filter(p => p.requestId !== requestId) }));
+    };
+
+    const deliver = async (clientMessageId: string, now = false, steer = false) => {
       const pending = get().outbox[clientMessageId];
       if (!pending) return "failed" as const;
       flushEvents();
@@ -589,7 +595,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
           sessionId: pending.sessionId,
           clientMessageId,
           content: pending.content,
-          whenBusy: now ? undefined : "queue",
+          whenBusy: steer ? "steer" : now ? undefined : "queue",
         });
         // A fast turn may already have finished before the RPC response arrives.
         flushEvents();
@@ -714,7 +720,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         const session = get().sessions[sessionId];
         // A turn is running (or messages already wait): this one is headed for the
         // queue, so that is where it shows from the start, not as a sent message first.
-        const queues = !sendOptions?.now && (session?.state === "running" || session?.state === "waiting" || (session?.queue?.length ?? 0) > 0);
+        const queues = !sendOptions?.steer && !sendOptions?.now && (session?.state === "running" || session?.state === "waiting" || (session?.queue?.length ?? 0) > 0);
         dismissedOutbox.delete(clientMessageId);
         outboxCreatedAt.set(clientMessageId, Date.now());
         set((state) => ({ outbox: { ...state.outbox, [clientMessageId]: { sessionId, content } } }));
@@ -729,7 +735,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         } else {
           updateView(sessionId, (view) => addOptimisticMessage(view, clientMessageId, content));
         }
-        const delivery = await deliver(clientMessageId, sendOptions?.now);
+        const delivery = await deliver(clientMessageId, sendOptions?.now || sendOptions?.steer, sendOptions?.steer);
         if (!queues) {
           // Waiting in the host's queue after all: it shows there (summary.queue)
           // until its turn starts, when the agent's echo puts it in the timeline.
@@ -778,19 +784,38 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
       },
 
       async respond(sessionId, requestId, optionId) {
-        await link.call("sessions.permission", { sessionId, requestId, optionId });
+        await link.call("sessions.permission", { sessionId, requestId, optionId }).catch(error => expireRequest(sessionId, requestId, error));
       },
 
       async answer(sessionId, requestId, answers) {
-        await link.call("sessions.answer", { sessionId, requestId, answers });
+        await link.call("sessions.answer", { sessionId, requestId, answers }).catch(error => expireRequest(sessionId, requestId, error));
       },
 
       async answerAsync(sessionId, question, answer) {
+        const refresh = async () => {
+          const { session } = await link.call("sessions.get", { sessionId });
+          if (!session) throw new Error("会话已不存在");
+          if (session.asyncQuestions && !session.asyncQuestions.some(q => q.id === question.id)) {
+            set(state => {
+              const current = state.sessions[sessionId];
+              return current ? { sessions: { ...state.sessions, [sessionId]: { ...current, asyncQuestions: current.asyncQuestions?.filter(q => q.id !== question.id) } } } : state;
+            });
+            return false;
+          }
+          return true;
+        };
+        if (!(await refresh())) return;
         const clientMessageId = newId();
         const result = await link.call("sessions.prompt", {
           sessionId, clientMessageId,
           content: [{ type: "text", text: asyncQuestionReply([{ question, answer }]) }],
-        }, 30_000);
+        }, 30_000).catch(async (error: unknown) => {
+          if (error instanceof RpcError && error.appCode === "question_resolved") {
+            set(state => { const current = state.sessions[sessionId]; return current ? { sessions: { ...state.sessions, [sessionId]: { ...current, asyncQuestions: current.asyncQuestions?.filter(q => q.id !== question.id) } } } : state; });
+            return { delivery: "duplicate" as const };
+          }
+          throw error;
+        });
         // Older hosts enqueue desktop-owned turns. Use their existing immediate-send path.
         if (result.delivery === "queued") {
           try {

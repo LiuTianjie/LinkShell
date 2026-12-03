@@ -179,6 +179,13 @@ export function SessionComposer({
   const isRunning = session.state === "running" || view.turnActive;
   const driver = view.driver ?? session.driver;
   const desktopDriven = driver === "desktop";
+  // Codex shares the owner's turn via steer/interrupt; it has no Claude-style driver handoff.
+  const externalCodex = desktopDriven && session.agent === "codex" && isRunning;
+  const controlKey = sessionKey;
+  const [controlled, setControlled] = useState<string>();
+  const [firstSteer, setFirstSteer] = useState(false);
+  const controllingCodex = externalCodex && controlled === controlKey;
+  const insertFirst = controllingCodex && firstSteer;
   // While the computer's own terminal drives a handoff session, a message there can only stop
   // the turn; elsewhere the agent's capabilities say whether it can be taken into the turn.
   const canSteer = Boolean(
@@ -368,17 +375,21 @@ export function SessionComposer({
       const clientMessageId = crypto.randomUUID();
       const delivery = await connection.store.getState().send(session.id, blocks, {
         now: Boolean(options?.steerNow),
+        ...(session.agent === "codex" && isRunning && options?.steerNow ? { steer: true } : {}),
         clientMessageId,
       });
 
       if (delivery === "failed") {
         // One owner for a failed send: the composer keeps the text and attachments to edit and
         // send again, so the store's copy goes, or a second Enter would deliver it twice.
+        const failedView = connection.store.getState().views[session.id];
+        const failedItem = failedView?.items[failedView.index[`local-${clientMessageId}`] ?? -1];
         connection.store.getState().discard(clientMessageId);
-        if (aliveRef.current) setSendError(copy.sendFailedKept);
+        if (aliveRef.current) setSendError(failedItem?.kind === "user" && failedItem.failureReason ? failedItem.failureReason : copy.sendFailedKept);
         return false;
       }
 
+      if (insertFirst) setFirstSteer(false);
       if (!useOverride) {
         clearSubmitted(submittedText);
         revokeAttachmentPreviews(currentAttachments);
@@ -565,22 +576,23 @@ export function SessionComposer({
         )}
 
         {/* Handoff takeover banner when session is currently driven in a local terminal */}
-        {desktopDriven ? (
+        {(session.agent === "claude" && desktopDriven) || (externalCodex && !controllingCodex) ? (
           <div className="ls-composer-box" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: "12px 16px" }}>
             <span style={{ fontSize: 13, color: "var(--ls-fg-2)" }}>
-              {copy.desktopDrivenBanner}
+              {externalCodex ? copy.codexControlBanner : copy.desktopDrivenBanner}
             </span>
             <Button
               variant="primary"
               size="sm"
               disabled={!online}
-              onClick={() => reportOnFailure(connection.store.getState().takeover(session.id))}
+              onClick={() => externalCodex ? (setControlled(controlKey), setFirstSteer(true)) : reportOnFailure(connection.store.getState().takeover(session.id))}
             >
               {t("desktop.composer.takeover")}
             </Button>
           </div>
         ) : (
           <ComposerBox
+            autoFocus={controllingCodex}
             value={text}
             onChange={setText}
             placeholder={
@@ -614,7 +626,7 @@ export function SessionComposer({
             onRemovePastedBlock={(id) =>
               setPastedBlocks((prev) => prev.filter((b) => b.id !== id))
             }
-            onSubmit={(options) => void submitMessage(options)}
+            onSubmit={(options) => void submitMessage(insertFirst ? { steerNow: true } : options)}
             onCycleMode={modeOption ? handleCycleMode : undefined}
             onCancel={isRunning && online ? handleCancel : undefined}
             leftControls={
@@ -649,7 +661,7 @@ export function SessionComposer({
                   </Tooltip>
                 )}
 
-                {isRunning && hasSendablePayload && (
+                {isRunning && !insertFirst && hasSendablePayload && (
                   <Button
                     variant="secondary"
                     size="sm"
@@ -662,17 +674,17 @@ export function SessionComposer({
 
                 <Tooltip
                   content={
-                    isRunning ? t("desktop.composer.queue") : t("desktop.composer.send")
+                    insertFirst ? t("desktop.composer.steer") : isRunning ? t("desktop.composer.queue") : t("desktop.composer.send")
                   }
                 >
                   <button
                     type="button"
                     className="ls-composer-send-btn"
                     aria-label={
-                      isRunning ? t("desktop.composer.queue") : t("desktop.composer.send")
+                      insertFirst ? t("desktop.composer.steer") : isRunning ? t("desktop.composer.queue") : t("desktop.composer.send")
                     }
                     disabled={sending || !hasSendablePayload}
-                    onClick={() => void submitMessage({ steerNow: false })}
+                    onClick={() => void submitMessage({ steerNow: insertFirst })}
                   >
                     <DesktopIcon name="arrow-up" size="sm" />
                   </button>

@@ -338,3 +338,20 @@ describe("fs.list", () => {
     }
   });
 });
+
+it("previews a large image without modifying its original and pages through oversized HTML", async () => {
+  const { default: sharp } = await import("sharp");
+  const { rmSync } = await import("node:fs");
+  const root = mkdtempSync(join(tmpdir(), "lsh-preview-"));
+  try {
+    const path = join(root, "render.png");
+    await sharp({ create: { width: 2400, height: 1900, channels: 3, background: "red" } }).png({ compressionLevel: 0 }).toFile(path);
+    const image = await readFile({ path, maxBytes: 512_000 });
+    expect(image.size).toBeGreaterThan(13 * 1024 * 1024 - 1024);
+    expect(image).toMatchObject({ kind: "image", mimeType: "image/webp" });
+    expect(await sharp(Buffer.from(image.data!, "base64")).metadata()).toMatchObject({ width: 1600 });
+    const html = join(root, "large.html");
+    writeFileSync(html, "<h1>Preview</h1>".padEnd(8192)); truncateSync(html, 22 * 1024 * 1024);
+    expect(await readFile({ path: html, maxBytes: 32 })).toMatchObject({ kind: "text", truncated: true, nextOffset: 32 });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

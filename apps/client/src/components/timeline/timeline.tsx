@@ -60,6 +60,7 @@ function EarlierRow({ loading, onPress }: { loading: boolean; onPress: () => voi
 }
 
 export interface TimelineProps {
+  agent?: string;
   items: TimelineItem[];
   turnBreaks?: readonly string[];
   turnDurations?: Readonly<Record<string, number>>;
@@ -90,7 +91,7 @@ export interface TimelineRef {
 }
 
 export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline(
-  { items, turnBreaks, turnDurations, computerPreview = false, previewHeaderConsumed = false, planId, turnActive, activity, composerInset, keyboardOffset, onFailedMessage, onScroll, header, earlier, anchorEnd = true, alignEnd = anchorEnd },
+  { items, agent, turnBreaks, turnDurations, computerPreview = false, previewHeaderConsumed = false, planId, turnActive, activity, composerInset, keyboardOffset, onFailedMessage, onScroll, header, earlier, anchorEnd = true, alignEnd = anchorEnd },
   ref,
 ) {
   const headerHeight = useHeaderHeight();
@@ -149,8 +150,8 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   }, [waiting]);
   const visibleItems = shown.current;
   const rows = useMemo(
-    () => buildRows(visibleItems, Date.now(), open, seams.current, turnActive, { turnBreaks, turnDurations }),
-    [visibleItems, open, turnActive, turnBreaks, turnDurations],
+    () => buildRows(visibleItems, Date.now(), open, seams.current, turnActive, { agent, turnBreaks, turnDurations }),
+    [visibleItems, open, turnActive, agent, turnBreaks, turnDurations],
   );
   const rowsRef = useRef(rows);
   rowsRef.current = rows;

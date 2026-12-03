@@ -10,6 +10,7 @@ export type Row =
   | { type: "time"; key: string; label: string };
 
 export interface BuildRowsOptions {
+  agent?: string;
   turnBreaks?: readonly string[];
   turnDurations?: Readonly<Record<string, number>>;
 }
@@ -60,6 +61,7 @@ export function buildRows(
   options?: BuildRowsOptions,
 ): Row[] {
   const folded = foldTurnTimeline(all, open, {
+    agent: options?.agent,
     turnBreaks: options?.turnBreaks,
     turnDurations: options?.turnDurations,
     turnActive,

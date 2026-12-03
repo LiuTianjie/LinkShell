@@ -237,18 +237,24 @@ export class SessionHub {
     }
   }
 
+  private readonly discovering = new Map<string, Promise<void>>();
+
   /** Re-lists recent sessions from every running agent. */
   async refreshDiscovery(limit = 50): Promise<void> {
     await Promise.all(
       [...this.drivers.values()].map(async (driver) => {
         const status = driver.status();
         if (!status.installed || status.problem) return;
-        try {
+        const existing = this.discovering.get(driver.id);
+        if (existing) return existing;
+        const refresh = (async () => { try {
           for (const session of await driver.listSessions(limit)) this.recordDiscovered(driver.id, session);
           await this.refreshArchives(driver);
         } catch (error) {
           this.log(`[hub] ${driver.id} discovery failed: ${error instanceof Error ? error.message : String(error)}`);
-        }
+        } })();
+        this.discovering.set(driver.id, refresh);
+        try { await refresh; } finally { this.discovering.delete(driver.id); }
       }),
     );
   }
@@ -886,10 +892,10 @@ export class SessionHub {
   }
 
   /** Hands a message to the agent — with the conversation a forked session still owes it, the first time. */
-  private deliver(summary: SessionSummary, driver: AgentDriver, content: ContentBlock[], clientMessageId: string): Promise<"started" | "steered" | "queued"> {
+  private deliver(summary: SessionSummary, driver: AgentDriver, content: ContentBlock[], clientMessageId: string, steer = false): Promise<"started" | "steered" | "queued"> {
     const carry = this.store.getDriverState(summary.id, CARRY);
-    if (!carry) return driver.prompt(summary.nativeId, content, clientMessageId);
-    return driver.prompt(summary.nativeId, content, clientMessageId, carry).then((delivery) => {
+    if (!carry) return steer ? driver.prompt(summary.nativeId, content, clientMessageId, undefined, true) : driver.prompt(summary.nativeId, content, clientMessageId);
+    return driver.prompt(summary.nativeId, content, clientMessageId, carry, steer).then((delivery) => {
       this.store.setDriverState(summary.id, CARRY, "");
       return delivery;
     });
@@ -1272,7 +1278,7 @@ export class SessionHub {
     sessionId: string,
     clientMessageId: string,
     content: ContentBlock[],
-    whenBusy?: "queue",
+    whenBusy?: "queue" | "steer",
   ): Promise<"started" | "steered" | "queued" | "duplicate"> {
     await this.live.get(sessionId)?.settingsChange;
     const summary = this.getSession(sessionId);
@@ -1305,7 +1311,7 @@ export class SessionHub {
     const delivering = (async (): Promise<"started" | "steered" | "queued"> => {
       let delivery: "started" | "steered" | "queued";
       try {
-        delivery = await this.deliver(summary, driver, content, clientMessageId);
+        delivery = await this.deliver(summary, driver, content, clientMessageId, whenBusy === "steer");
       } catch (error) {
         this.store.releaseClientMessage(sessionId, clientMessageId);
         throw error;
@@ -1384,7 +1390,7 @@ export class SessionHub {
     }
     this.announce(sessionId);
     try {
-      const delivery = await this.deliver(summary, driver, item.content, item.clientMessageId);
+      const delivery = await this.deliver(summary, driver, item.content, item.clientMessageId, true);
       if (delivery === "queued") await driver.sendQueuedNow?.(summary.nativeId, item.clientMessageId);
     } catch (error) {
       live.held.unshift(item);
@@ -1711,7 +1717,8 @@ export class SessionHub {
   async takeover(sessionId: string): Promise<SessionSummary> {
     const summary = this.getSession(sessionId);
     const driver = this.requireDriver(summary.agent);
-    if (driver.takeover) await driver.takeover(summary.nativeId);
+    if (!driver.takeover) throw RpcError.app("not_supported", "此 Agent 不使用会话接管，请直接发送消息或停止当前回合。");
+    await driver.takeover(summary.nativeId);
     return this.getSession(sessionId);
   }
 

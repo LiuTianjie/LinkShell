@@ -18,11 +18,11 @@ export function useSessionCommands(id: string, openSide?: (sideId?: string) => v
   const side = useClient((state) => !!state.machine?.agents.find((agent) => agent.id === session?.agent)?.capabilities.side);
   const commands = useMemo(() => sessionCommands(session?.agent ?? "", native, config, side), [session?.agent, native, config, side]);
 
-  const send = async (content: ContentBlock[]) => {
+  const send = async (content: ContentBlock[], steer = false) => {
     const text = content.length === 1 && content[0]?.type === "text" ? content[0].text : undefined;
     const parsed = text ? parseCommand(text) : undefined;
     const command = parsed && commands.find((entry) => entry.name === parsed.name);
-    if (!parsed || !command?.action || !session) return actions.send(id, content, session?.agent === "codex" && parsed && ["status", "mcp", "apps", "ps", "stop"].includes(parsed.name) ? { now: true } : undefined);
+    if (!parsed || !command?.action || !session) return actions.send(id, content, steer ? { steer: true } : session?.agent === "codex" && parsed && ["status", "mcp", "apps", "ps", "stop"].includes(parsed.name) ? { now: true } : undefined);
     const args = parsed.args;
     switch (command.action) {
       case "commands":

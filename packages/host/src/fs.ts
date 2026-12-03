@@ -184,6 +184,23 @@ const IMAGE_TYPES: Record<string, string> = {
 /** Preview limits keep the viewer bounded; original downloads use a separate chunked reader. */
 const MAX_TEXT_FILE = 20 * 1024 * 1024;
 const MAX_IMAGE_FILE = 10 * 1024 * 1024;
+// Bound both compressed input and decoded pixels. Never send a 100MB base64 string over the relay.
+const MAX_THUMBNAIL_INPUT = 96 * 1024 * 1024;
+let previewDecoders = 0;
+async function largeImagePreview(path: string, size: number, extension: string): Promise<Buffer> {
+  const unsupported = () => RpcError.app("too_large", `图片太大（${megabytes(size)}），无法生成缩略预览，可下载原图`);
+  if (size > MAX_THUMBNAIL_INPUT || !["png", "jpg", "jpeg", "webp", "gif", "avif", "heic"].includes(extension)) throw unsupported();
+  if (previewDecoders >= 2) throw RpcError.app("busy", "正在生成其他图片的预览，请稍后重试");
+  previewDecoders++;
+  try {
+    const { default: sharp } = await import("sharp");
+    const image = sharp(path, { limitInputPixels: 64_000_000, animated: false, failOn: "error" });
+    const { format } = await image.metadata();
+    if (!format || !["png", "jpeg", "webp", "gif", "heif"].includes(format)) throw unsupported();
+    return await image.rotate().resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true }).webp({ quality: 76, effort: 2 }).timeout({ seconds: 10 }).toBuffer();
+  } catch { throw unsupported(); }
+  finally { previewDecoders--; }
+}
 
 const megabytes = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`;
 
@@ -214,8 +231,13 @@ export async function readFile(input: { path: string; offset?: number; maxBytes:
   const extension = path.split(".").pop()?.toLowerCase() ?? "";
   const image = IMAGE_TYPES[extension];
   const base = { path, size: info.size, modifiedAt: info.mtimeMs };
-  if (info.size > (image ? MAX_IMAGE_FILE : MAX_TEXT_FILE)) {
-    throw RpcError.app("too_large", `${image ? "图片" : "文件"}太大（${megabytes(info.size)}），暂不支持预览`);
+  if (image && info.size > MAX_IMAGE_FILE) {
+    const preview = await largeImagePreview(path, info.size, extension);
+    return { ...base, kind: "image" as const, mimeType: "image/webp", data: preview.toString("base64"), truncated: false };
+  }
+  // HTML is read as paged, inert source; its total size need not fit in memory. Do not relax the edit limit.
+  if (!image && info.size > MAX_TEXT_FILE && !["html", "htm"].includes(extension)) {
+    throw RpcError.app("too_large", `文件太大（${megabytes(info.size)}），暂不支持预览`);
   }
   const offset = image ? 0 : Math.min(input.offset ?? 0, info.size);
   const length = image ? info.size : Math.min(info.size - offset, input.maxBytes);

@@ -638,7 +638,7 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     expect(spies.sendSpy).toHaveBeenLastCalledWith(
       sessionId,
       [{ type: "text", text: "修复登录状态" }],
-      { now: true, clientMessageId: expect.any(String) },
+      { now: true, steer: true, clientMessageId: expect.any(String) },
     );
     expect(composerDrafts.getState().read(draftKey)).toBe("");
 
@@ -1749,6 +1749,7 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
         {
           kind: "agent",
           id: "c1",
+          phase: "commentary",
           text: "我会分两步看：先查高活口径，再看回流时长。",
           ts: 1_001_000,
           streaming: false,
@@ -1780,6 +1781,7 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
         {
           kind: "agent",
           id: "final-reply",
+          phase: "final_answer",
           text: "你的假设在排位局数上部分成立，在真实分上不太成立。",
           ts: 1_832_000,
           streaming: false,

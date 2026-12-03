@@ -77,7 +77,7 @@ export interface ComposerProps {
   onAutoStartVoiceConsumed?: () => void;
   leadingContent?: ReactNode;
   onLayout?: (event: LayoutChangeEvent) => void;
-  onSend: (content: ContentBlock[]) => Promise<"started" | "steered" | "queued" | "duplicate" | "failed" | "handled">;
+  onSend: (content: ContentBlock[], steer?: boolean) => Promise<"started" | "steered" | "queued" | "duplicate" | "failed" | "handled">;
   onStop: () => Promise<void>;
   onRespond: (requestId: string, optionId: string) => Promise<void>;
   /** Answers the questions of a pending request. */
@@ -178,7 +178,10 @@ export function Composer(props: ComposerProps) {
   const name = agentLook(agent).short;
   const blocked = blockedReason(props, pick);
   const tier = props.agentInfo?.tier;
-  const desktopDriving = tier === "handoff" && driver === "desktop";
+  const [codexControls, setCodexControls] = useState<{ session: string; first: boolean }>();
+  const externalCodex = agent === "codex" && driver === "desktop" && turnActive;
+  const insertFirst = externalCodex && codexControls?.session === props.sessionId && codexControls.first;
+  const desktopDriving = (tier === "handoff" && driver === "desktop") || (externalCodex && codexControls?.session !== props.sessionId);
   const trimmed = text.trim();
   const canAttachImages = props.agentInfo?.capabilities.images ?? false;
   const canAttachAudio = props.agentInfo?.capabilities.audio ?? false;
@@ -365,7 +368,8 @@ export function Composer(props: ComposerProps) {
     setText("");
     setAttachments([]);
     try {
-      const delivery = await props.onSend(content);
+      const delivery = await props.onSend(content, insertFirst);
+      if (insertFirst && delivery !== "failed") setCodexControls({ session: props.sessionId, first: false });
       if (delivery === "steered") showFlash(pick({ zh: "已插话，正在调整方向", en: "Steered into current turn", ja: "現在のターンに指示を反映しました" }));
       else if (delivery === "failed") haptics.error();
     } catch (error) {
@@ -827,7 +831,7 @@ export function Composer(props: ComposerProps) {
               keyboardShouldPersistTaps="handled"
               bounces={false}
             >
-              <TakeoverPanel onTakeover={props.onTakeover} onStop={turnActive ? stop : undefined} stopping={stopping} />
+              <TakeoverPanel onTakeover={externalCodex ? async () => setCodexControls({ session: props.sessionId, first: true }) : props.onTakeover} onStop={turnActive ? stop : undefined} stopping={stopping} />
             </ScrollView>
           </View>
         ) : (
@@ -940,7 +944,7 @@ export function Composer(props: ComposerProps) {
                   {turnActive ? <RoundButton label={t("session.stop")} onPress={() => void stop()} busy={stopping} tone="stop" /> : null}
                   {turnActive && !hasContent ? null : (
                     <RoundButton
-                      label={turnActive ? pick({ zh: "排队", en: "Queue", ja: "予約" }) : t("composer.send")}
+                      label={insertFirst ? pick({ zh: "插入当前回合", en: "Steer", ja: "現在のターンに挿入" }) : turnActive ? pick({ zh: "排队", en: "Queue", ja: "予約" }) : t("composer.send")}
                       wide={turnActive && !compact}
                       onPress={() => void send()}
                       disabled={!hasContent || inputDisabled}

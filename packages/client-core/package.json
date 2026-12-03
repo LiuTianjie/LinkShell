@@ -25,6 +25,7 @@
   },
   "dependencies": {
     "@linkshell/wire": "workspace:*",
+    "parse5": "7.3.0",
     "zustand": "^5.0.8"
   },
   "devDependencies": {

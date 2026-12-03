@@ -1,4 +1,5 @@
-import { parentDirectory } from "@linkshell/client-core";
+import { WebView } from "react-native-webview";
+import { isHtmlPath, staticHtmlPreview, parentDirectory } from "@linkshell/client-core";
 import { RpcError } from "@linkshell/wire";
 import * as Clipboard from "expo-clipboard";
 import { Image } from "expo-image";
@@ -93,7 +94,7 @@ function CodeView({ text, line, wrap, footer }: { text: string; line?: number; w
   const lines = useMemo(() => text.replace(/\n$/, "").split("\n"), [text]);
   const gutter = String(lines.length).length * 8 + 18;
   const list = useRef<FlatList<string>>(null);
-  const longest = useMemo(() => lines.reduce((max, l) => Math.max(max, l.length), 0), [lines]);
+  const longest = useMemo(() => lines.reduce((max, l) => Math.max(max, Math.min(l.length, 8192)), 0), [lines]);
 
   // Once: a part loaded later mustn't pull the reader back to the linked line.
   const shown = useRef(false);
@@ -196,12 +197,15 @@ export function FileContent({
   const [file, setFile] = useState<Loaded | null>(null);
   const [error, setError] = useState<{ message: string; tooLarge: boolean } | null>(null);
   const [more, setMore] = useState<"idle" | "loading" | "failed">("idle");
+  const [htmlSourcePath, setHtmlSourcePath] = useState<string>();
+  const html = useMemo(() => !line && htmlSourcePath !== currentPath && file?.path === currentPath && file.kind === "text" && isHtmlPath(currentPath) ? { html: staticHtmlPreview(file.text ?? "") } : undefined, [file, currentPath, htmlSourcePath, line]);
   const target = line ? Number(line) : undefined;
   const [wrap, setWrap] = useState(() => WRAPS.test(baseName(path)));
   const [editing, setEditing] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [mutating, setMutating] = useState(false);
   const open = useRef(true);
+  const generation = useRef(0);
   const [attempt, setAttempt] = useState(0);
   const online = useClient((state) => state.status === "online");
 
@@ -210,6 +214,7 @@ export function FileContent({
   }, [path]);
 
   useEffect(() => {
+    const request = ++generation.current;
     open.current = true;
     // (The screen can be pointed at another file without being left.)
     setFile(null);
@@ -217,9 +222,9 @@ export function FileContent({
     setMore("idle");
     link
       .call("fs.read", { path: currentPath, maxBytes: PART }, 20_000)
-      .then((result) => open.current && setFile(result))
+      .then((result) => open.current && request === generation.current && setFile(result))
       .catch((reason: unknown) => {
-        if (!open.current) return;
+        if (!open.current || request !== generation.current) return;
         // Too big for a phone: the computer says so, with the size.
         const tooLarge = reason instanceof RpcError && reason.appCode === "too_large";
         setError({ message: describeActionError(reason), tooLarge });
@@ -239,9 +244,10 @@ export function FileContent({
     if (!file || file.kind !== "text" || !file.truncated || file.nextOffset === undefined || atLimit(file) || more === "loading") return;
     const offset = file.nextOffset;
     setMore("loading");
+    const request = generation.current;
     link.call("fs.read", { path: currentPath, offset, maxBytes: Math.min(PART, MAX_TEXT - offset) }, 20_000).then(
       (part) => {
-        if (!open.current) return;
+        if (!open.current || request !== generation.current) return;
         setFile((current) =>
           current && current.nextOffset === offset
             ? { ...current, text: (current.text ?? "") + (part.text ?? ""), truncated: part.truncated, nextOffset: part.nextOffset }
@@ -249,7 +255,7 @@ export function FileContent({
         );
         setMore("idle");
       },
-      () => open.current && setMore("failed"),
+      () => open.current && request === generation.current && setMore("failed"),
     );
   }, [file, link, more, currentPath]);
 
@@ -323,6 +329,7 @@ export function FileContent({
   const saving = useFileSave(currentPath);
   const savable = !editing && (!!file || !!error?.tooLarge);
   const items: HeaderMenuItem[] = [
+    ...(file?.kind === "text" && isHtmlPath(currentPath) && !line ? [{ title: html ? "查看源代码" : "静态预览", icon: { sf: "doc.text" as const, md: "description" as const }, onPress: () => setHtmlSourcePath(html ? currentPath : undefined) }] : []),
     ...(file?.kind === "text" && !file.truncated ? [{ title: "AI 编辑建议", icon: { sf: "pencil" as const, md: "edit" as const }, onPress: () => setEditing(true) }] : []),
     ...(file?.text !== undefined
       ? [
@@ -439,6 +446,8 @@ export function FileContent({
         <ScrollableState>
           <EmptyState icon={{ sf: "doc", md: "description" }} title="这个文件没法预览" message={`${fileSize(file.size)} · 可以保存到手机后用别的 App 打开。`} action={saving.busy ? undefined : { title: "保存到文件", onPress: saving.save }} />
         </ScrollableState>
+      ) : html ? (
+        <><WebView source={html} originWhitelist={["*"]} javaScriptEnabled={false} domStorageEnabled={false} allowFileAccess={false} allowUniversalAccessFromFileURLs={false} onShouldStartLoadWithRequest={request => request.url === "about:blank" || request.url.startsWith("data:text/html")} />{footer}</>
       ) : markdown ? (
         <LinkBase value={directory}>
           <ScrollView contentContainerStyle={{ paddingVertical: 18, paddingBottom: insets.bottom + 32 }}>

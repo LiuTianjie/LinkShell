@@ -259,7 +259,7 @@ export interface AgentDriver {
    * being part of what the user said — the earlier conversation, for a session
    * forked from an agent that can't fork itself.
    */
-  prompt(nativeId: string, content: ContentBlock[], clientMessageId: string, context?: string): Promise<"started" | "steered" | "queued">;
+  prompt(nativeId: string, content: ContentBlock[], clientMessageId: string, context?: string, steer?: boolean): Promise<"started" | "steered" | "queued">;
   cancel(nativeId: string): Promise<void>;
   cancelSubagent?(nativeId: string, childId: string): Promise<void>;
   respondPermission(nativeId: string, requestId: string, optionId: string): Promise<void>;

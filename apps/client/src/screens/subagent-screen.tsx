@@ -142,6 +142,7 @@ function SubagentSheet({ item, fullScreen }: { item: ToolItem; fullScreen: boole
       ) : (
         <Timeline
           items={progress.children}
+          agent={sessionId?.split(":", 1)[0]}
           turnBreaks={item.sub?.turnBreaks}
           turnDurations={item.sub?.turnDurations}
           planId={item.sub?.planId}

@@ -72,6 +72,8 @@ Fusion Mode opens remote app windows alongside your local ones, with reconnect a
 - **Adaptive layouts.** iPhone Duo puts the conversation beside its changes or a preview, and adapts to folds and orientation; iPad uses a split view.
 - **Search and housekeeping.** Search sessions by title, preview, path, branch or agent; rename, archive and delete, synced to Codex and Claude's own records where they support it. See [session recovery](docs/v2/session-recovery.md).
 
+On macOS, `linkshell codex-desktop` opens a compatible Codex Desktop on its own shared local daemon. Quit Codex Desktop normally first. This lets LinkShell steer or interrupt the original turn; opening the composer does not stop it. A window already running on private stdio cannot be moved to the daemon mid-turn.
+
 ## Install on your computer
 
 **Mac: the standalone app** (macOS 13+, [Apple Silicon](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.133/LinkShell-0.10.133-arm64.dmg) · [Intel](https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.133/LinkShell-0.10.133-x64.dmg)). Drag it into Applications, open it and sign in, then turn on Screen Recording and Accessibility in its Settings. It brings its own CLI, Host and Node and updates them together; nothing else is needed. It also gives you a desktop workspace for this Mac or another computer, token usage by agent, and launch at login. See the [desktop guide](docs/mac-desktop.md).

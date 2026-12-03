@@ -26,6 +26,8 @@ import type { DiscoveredSession, HistoryItem } from "../types.js";
 type Json = Record<string, unknown>;
 
 export interface CodexThread {
+  source?: unknown;
+  originator?: string | null;
   id: string;
   preview?: string;
   name?: string | null;
@@ -61,7 +63,13 @@ export interface MappedUpdate {
 }
 
 /** Per-thread state the mapper needs across notifications. */
+type MessagePhase = "commentary" | "partial_answer" | "final_answer";
+function messagePhase(value: unknown): MessagePhase | undefined {
+  return value === "commentary" || value === "partial_answer" || value === "final_answer" ? value : undefined;
+}
+
 export interface CodexThreadState {
+  phases?: Map<string, MessagePhase>;
   activeTurnId?: string;
   /** Messages whose text arrived as it was written; one that only arrives whole is sent when it completes. */
   streamed?: Set<string>;
@@ -667,6 +675,9 @@ export function itemToHistory(raw: Json, lookup?: McpToolLookup): HistoryItem | 
   const id = str(raw.id);
   if (!id) return undefined;
   switch (raw.type) {
+    case "steeringUserMessage":
+      if (raw.status !== "accepted" && raw.steerAcknowledged !== true) return undefined;
+      return itemToHistory({ ...raw, type: "userMessage", clientId: raw.clientUserMessageId ?? raw.clientId, content: raw.input }, lookup);
     case "userMessage": {
       // A message sent through LinkShell carries the client's id; clients match
       // their optimistic copy by `local-<clientMessageId>` (same as ACP drivers).
@@ -684,7 +695,7 @@ export function itemToHistory(raw: Json, lookup?: McpToolLookup): HistoryItem | 
       return {
         itemId: id,
         updates: [
-          { sessionUpdate: "agent_message_chunk", messageId: id, content: { type: "text", text } },
+          { sessionUpdate: "agent_message_chunk", messageId: id, ...(messagePhase(raw.phase) ? { phase: messagePhase(raw.phase) } : {}), content: { type: "text", text } },
           { sessionUpdate: "ls_message_done", messageId: id, role: "agent", ...(questions ? { questions } : {}) },
         ],
       };
@@ -874,6 +885,7 @@ export function mapNotification(
       state.activeTurnId = undefined;
       state.reviewing = false;
       state.streamed = undefined;
+      state.phases = undefined;
       state.midTurn = undefined;
       const updates = [
         out({
@@ -1015,7 +1027,7 @@ export function mapNotification(
       const delta = str(params.delta);
       if (!itemId || !delta || !fromItsStart(itemId)) return [];
       (state.streamed ??= new Set()).add(itemId);
-      return [out({ sessionUpdate: "agent_message_chunk", messageId: itemId, content: { type: "text", text: delta } })];
+      return [out({ sessionUpdate: "agent_message_chunk", messageId: itemId, ...(state.phases?.has(itemId) ? { phase: state.phases.get(itemId) } : {}), content: { type: "text", text: delta } })];
     }
     case "item/reasoning/summaryTextDelta":
     case "item/reasoning/textDelta": {
@@ -1076,6 +1088,8 @@ export function mapNotification(
     case "item/started": {
       const item = obj(params.item);
       if (!item) return [];
+      const phase = messagePhase(item.phase);
+      if (item.type === "agentMessage" && phase && str(item.id)) (state.phases ??= new Map()).set(str(item.id)!, phase);
       if (str(item.id)) {
         const begun = (state.begun ??= new Set());
         begun.add(str(item.id)!);
@@ -1098,6 +1112,8 @@ export function mapNotification(
       const item = obj(params.item);
       const itemId = str(item?.id);
       if (!item || !itemId) return [];
+      const phase = messagePhase(item.phase) ?? state.phases?.get(itemId);
+      state.phases?.delete(itemId);
       const begun = state.begun?.delete(itemId) === true;
       if (!begun && (state.midTurn || !MESSAGE_ITEMS.has(str(item.type) ?? ""))) {
         // Only its end was seen (it began before the thread was joined, or in
@@ -1113,10 +1129,10 @@ export function mapNotification(
         case "agentMessage":
         case "plan": {
           const questions = asyncQuestions(item);
-          const done = out({ sessionUpdate: "ls_message_done", messageId: itemId, role: "agent", ...(questions ? { questions } : {}) }, itemId);
+          const done = out({ sessionUpdate: "ls_message_done", messageId: itemId, role: "agent", ...(phase ? { phase } : {}), ...(questions ? { questions } : {}) }, itemId);
           // A review's findings arrive whole, not written out bit by bit.
           const text = state.streamed?.delete(itemId) ? undefined : str(item.text);
-          return text ? [out({ sessionUpdate: "agent_message_chunk", messageId: itemId, content: { type: "text", text } }), done] : [done];
+          return text ? [out({ sessionUpdate: "agent_message_chunk", messageId: itemId, ...(phase ? { phase } : {}), content: { type: "text", text } }), done] : [done];
         }
         case "reasoning": {
           const done = out({ sessionUpdate: "ls_message_done", messageId: itemId, role: "thought" }, itemId);

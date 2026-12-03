@@ -59,6 +59,7 @@ export function coalesceWireEvents(events: readonly SessionEvent[]): SessionEven
       if (
         a.sessionUpdate === "agent_message_chunk" &&
         b.sessionUpdate === "agent_message_chunk" &&
+        a.phase === b.phase &&
         a.content.type === "text" &&
         b.content.type === "text" &&
         !b.replace &&
