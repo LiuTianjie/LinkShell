@@ -1,65 +1,34 @@
-import type { Locale } from "@linkshell/client-core";
+import {
+  attentionEvents,
+  attentionPhase,
+  attentionPhases,
+  type AttentionEvent,
+  type AttentionPhase,
+  type Locale,
+} from "@linkshell/client-core";
 import type { SessionSummary } from "@linkshell/wire";
 import { isElectronDesktop, postDesktopMessage } from "../bridge/desktop-bridge";
 import type { Connection } from "./connections";
 import { engine } from "./engine";
 import { getDesktopLocale } from "./i18n";
-import { sessionNeedsAttention, sessionTitle, waitingLabel } from "./session-tree";
+import { sessionTitle, waitingLabel } from "./session-tree";
 
 /**
  * What reaches the person outside the window: a system notification when a session starts
  * waiting for them or finishes, and the number of sessions waiting on the app's icon. The main
  * process decides whether a notification is shown (the setting, and whether the window already
  * has their eyes); this only reports what changed.
+ *
+ * Phase classification and transition rules live in `@linkshell/client-core` so `offline` and
+ * `unknown` never collapse into `idle` or emit false `"finished"` alerts (U2).
  */
-
-export type AttentionPhase = "waiting" | "running" | "error" | "idle";
-
-export interface AttentionEvent {
-  sessionId: string;
-  kind: "waiting" | "finished" | "failed";
-}
-
-export function attentionPhase(session: SessionSummary): AttentionPhase {
-  if (sessionNeedsAttention(session)) return "waiting";
-  if (session.state === "running") return "running";
-  return session.state === "error" ? "error" : "idle";
-}
-
-export function attentionPhases(
-  sessions: Record<string, SessionSummary>,
-): Map<string, AttentionPhase> {
-  const phases = new Map<string, AttentionPhase>();
-  for (const session of Object.values(sessions)) {
-    if (!session.archived) phases.set(session.id, attentionPhase(session));
-  }
-  return phases;
-}
-
-/**
- * A session seen for the first time says nothing: connecting to a computer must not replay
- * everything that was already waiting. A sub-agent finishing is its parent's business, so only
- * its questions and approvals are reported.
- */
-export function attentionEvents(
-  previous: ReadonlyMap<string, AttentionPhase>,
-  next: ReadonlyMap<string, AttentionPhase>,
-  sessions: Record<string, SessionSummary>,
-): AttentionEvent[] {
-  const events: AttentionEvent[] = [];
-  for (const [sessionId, phase] of next) {
-    const before = previous.get(sessionId);
-    if (before === undefined || before === phase) continue;
-    if (phase === "waiting") {
-      events.push({ sessionId, kind: "waiting" });
-      continue;
-    }
-    if (before !== "running" || sessions[sessionId]?.parentId) continue;
-    if (phase === "idle") events.push({ sessionId, kind: "finished" });
-    else if (phase === "error") events.push({ sessionId, kind: "failed" });
-  }
-  return events;
-}
+export {
+  attentionEvents,
+  attentionPhase,
+  attentionPhases,
+  type AttentionEvent,
+  type AttentionPhase,
+};
 
 const OUTCOME: Record<Locale, { finished: string; failed: string }> = {
   zh: { finished: "已完成", failed: "出错" },

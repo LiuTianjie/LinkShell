@@ -1,4 +1,9 @@
-import type { ClientActions } from "@linkshell/client-core";
+import {
+  formatActionError,
+  isFeatureUnsupportedError,
+  type ClientActions,
+  type FormatActionErrorOptions,
+} from "@linkshell/client-core";
 import type { SessionSummary } from "@linkshell/wire";
 import { desktopInvoke, isElectronRuntime, showNativeContextMenu } from "../bridge/desktop-bridge";
 import type { Connection } from "./connections";
@@ -50,34 +55,44 @@ export function revealPathOnDesktop(path: string): Promise<unknown> {
 }
 
 /**
- * Turns an RPC failure into words the user can act on: known host codes get their own copy, anything
- * else keeps its message behind a localized prefix instead of surfacing raw English.
+ * Turns an RPC or transport failure into actionable localized text via `@linkshell/client-core`'s
+ * structured `AppErrorCode` formatter (no script-sniffing regexes).
  */
-export function describeActionError(error: unknown, locale: Locale = getDesktopLocale()): string {
-  const data = (error as { data?: { code?: unknown } } | undefined)?.data;
-  const appCode = typeof data?.code === "string" ? data.code : undefined;
-  const rpcCode = (error as { code?: unknown } | undefined)?.code;
-  const message = error instanceof Error ? error.message : String(error ?? "");
-  if (appCode === "wrong_password") return translateDesktop(locale, "desktop.shell.errWrongPassword");
-  if (appCode === "busy") return translateDesktop(locale, "desktop.shell.errThrottled");
-  if (appCode === "timeout") return translateDesktop(locale, "desktop.shell.errTimeout");
-  if (appCode === "closed") return translateDesktop(locale, "desktop.shell.errDisconnected");
-  if (rpcCode === -32601 || /method not found|no handler for|-32601/i.test(message)) {
-    return translateDesktop(locale, "desktop.shell.errOutdated");
-  }
-  // Host messages are already Chinese; only foreign text needs the explanatory prefix.
-  if (locale === "zh" && /[\u4e00-\u9fff]/.test(message)) return message;
-  return translateDesktop(locale, "desktop.shell.errGeneric", { message });
+export function describeActionError(
+  error: unknown,
+  locale: Locale = getDesktopLocale(),
+  options?: FormatActionErrorOptions,
+): string {
+  return formatActionError(error, locale, options);
 }
 
 export function reportActionError(error: unknown, locale?: Locale): void {
   reportDesktopError(describeActionError(error, locale));
 }
 
+const WORKTREE_UNKNOWN_DELETE_PROMPT: Record<
+  Locale,
+  (title: string, reason?: string) => string
+> = {
+  zh: (title, reason) =>
+    reason
+      ? `删除「${title}」？无法确认它的 worktree 的 Git 状态（${reason}），直接删除可能丢失未提交的改动，Agent 的原始会话记录也会一起删除。`
+      : `删除「${title}」？无法确认它的 worktree 的 Git 状态，直接删除可能丢失未提交的改动，Agent 的原始会话记录也会一起删除。`,
+  en: (title, reason) =>
+    reason
+      ? `Delete "${title}"? Could not verify the Git state of its worktree (${reason}); deleting it may lose uncommitted work. The agent's original session record is deleted too.`
+      : `Delete "${title}"? Could not verify the Git state of its worktree; deleting it may lose uncommitted work. The agent's original session record is deleted too.`,
+  ja: (title, reason) =>
+    reason
+      ? `「${title}」を削除しますか？Worktree の Git 状態を確認できませんでした（${reason}）。削除すると未コミットの変更が失われる可能性があり、エージェントの元セッション記録も削除されます。`
+      : `「${title}」を削除しますか？Worktree の Git 状態を確認できませんでした。削除すると未コミットの変更が失われる可能性があり、エージェントの元セッション記録も削除されます。`,
+};
+
 /**
- * Confirms and deletes a session permanently, inspecting any exclusive dirty/ahead worktree first
- * so uncommitted work or unmerged commits are never lost accidentally. With `computerKey`, history
- * entries for the session go too, so back never lands on something that no longer exists.
+ * Confirms and deletes a session permanently, inspecting any exclusive worktree first using
+ * tri-state `clean | dirty | unknown` checks so uncommitted work or unverifiable folders are
+ * never treated as clean or silently deleted. With `computerKey`, history entries for the
+ * session go too, so back never lands on something that no longer exists.
  */
 export async function confirmAndDeleteSession(
   session: SessionSummary,
@@ -92,12 +107,34 @@ export async function confirmAndDeleteSession(
   const confirmLabel = tr("desktop.menu.deletePermanent");
   let worktree: "keep" | "remove" | undefined;
   if (session.worktree) {
-    const entries = await actions.listWorktrees();
+    let entries: Awaited<ReturnType<ClientActions["listWorktrees"]>>;
+    let listUnsupported = false;
+    try {
+      entries = await actions.listWorktrees();
+    } catch (error) {
+      if (!isFeatureUnsupportedError(error)) throw error;
+      entries = [];
+      listUnsupported = true;
+    }
     const entry = entries.find((candidate) => candidate.sessions.includes(session.id));
-    if (entry && entry.sessions.length === 1 && (entry.dirty || entry.ahead > 0)) {
+    const isUnknown = listUnsupported || entry?.state === "unknown";
+    const isDirty = entry ? (entry.state === "dirty" || (entry.state === undefined && entry.dirty)) : false;
+    const hasAhead = Boolean(entry && entry.ahead > 0);
+    if (isUnknown && (!entry || entry.sessions.length === 1)) {
+      const prompt = (WORKTREE_UNKNOWN_DELETE_PROMPT[locale] ?? WORKTREE_UNKNOWN_DELETE_PROMPT.zh)(
+        title,
+        entry?.stateReason,
+      );
+      const choice = await dialogs.choose<"keep" | "remove">(prompt, [
+        { value: "keep", label: tr("desktop.menu.keepWorktree") },
+        { value: "remove", label: tr("desktop.menu.removeWorktree"), destructive: true },
+      ]);
+      if (!choice) return false;
+      worktree = choice;
+    } else if (entry && entry.sessions.length === 1 && (isDirty || hasAhead)) {
       const detail = [
         entry.ahead ? tr("desktop.shell.worktreeAhead", { count: entry.ahead }) : "",
-        entry.dirty ? tr("desktop.shell.worktreeDirty") : "",
+        isDirty ? tr("desktop.shell.worktreeDirty") : "",
       ]
         .filter(Boolean)
         .join(tr("desktop.shell.listJoin"));

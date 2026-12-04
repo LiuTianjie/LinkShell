@@ -22,6 +22,7 @@ import {
   isQuietTool,
   liveActivity,
   openWrapUp,
+  permissionOutcomeOf,
   presentError,
   proposedPlan,
   questionReplies,
@@ -1664,6 +1665,7 @@ function WrapUpTurnCard({
   searchQuery: string;
   open: boolean;
 }) {
+  const { locale } = useI18n();
   const copy = useSessionCopy();
   const online = useClientSelector(connection, (s) => s.status === "online", false);
   const wrap = useMemo(() => wrapUpOf(item), [item]);
@@ -1681,7 +1683,7 @@ function WrapUpTurnCard({
       if (delivery === "failed") setError(copy.wrapUpSendFailed);
       else setSent(index);
     } catch (failure) {
-      setError(describeActionError(failure, copy.wrapUpSendFailed));
+      setError(describeActionError(failure, copy.wrapUpSendFailed, locale));
     } finally {
       setBusy(false);
     }
@@ -1867,8 +1869,26 @@ function PermissionResultRow({
   item: Extract<TimelineItem, { kind: "permission-result" }>;
 }) {
   const t = useT();
+  const copy = useSessionCopy();
+  const outcome = permissionOutcomeOf(item);
+  // U2 invariant: `closed_unknown` MUST NEVER display a checkmark or pretend approval succeeded.
+  const iconName =
+    outcome === "allowed" ? "check" : outcome === "denied" ? "close" : "info";
+  const unknownReasonLabel =
+    item.resolutionReason === "cancelled"
+      ? copy.permissionCancelled
+      : item.resolutionReason === "expired"
+        ? copy.permissionExpired
+        : item.resolutionReason === "resolved_elsewhere"
+          ? copy.permissionResolvedElsewhere
+          : item.resolutionReason === "host_restarted"
+            ? copy.permissionHostRestarted
+            : copy.permissionClosedUnknown;
+
   return (
     <div
+      className="ls-permission-result-row"
+      data-permission-outcome={outcome}
       style={{
         display: "flex",
         alignItems: "center",
@@ -1877,14 +1897,14 @@ function PermissionResultRow({
         color: "var(--ls-fg-3)",
       }}
     >
-      <DesktopIcon
-        name={item.allowed === false ? "close" : "check"}
-        size="xs"
-      />
+      <DesktopIcon name={iconName} size="xs" />
       <span>{item.title}</span>
       {item.optionName && <span>· {item.optionName}</span>}
-      {item.allowed === false && !item.optionName && (
+      {outcome === "denied" && !item.optionName && (
         <span>· {t("desktop.timeline.declined")}</span>
+      )}
+      {outcome === "closed_unknown" && !item.optionName && (
+        <span>· {unknownReasonLabel}</span>
       )}
     </div>
   );

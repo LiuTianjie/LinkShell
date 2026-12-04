@@ -21,9 +21,12 @@ describe("composer attachments", () => {
     const uploads: string[] = [];
     const blocks = await buildPromptContentBlocks({
       text: "看看", pastedBlocks: [], attachments: [pdf], capabilities: claude, uploadDir: "C:\\work",
-      callUpload: async (dir, name) => { uploads.push(name); return { path: `${dir}\\${name}` }; },
+      callUpload: async (params) => { uploads.push(params.name); return { path: `${params.dir}\\${params.name}`, size: 7 }; },
     });
     expect(uploads).toEqual(["spec.pdf"]);
-    expect(blocks).toEqual([{ type: "text", text: "看看" }, { type: "resource_link", uri: "C:\\work\\spec.pdf", name: "spec.pdf" }]);
+    expect(blocks).toEqual([
+      { type: "text", text: "看看" },
+      { type: "resource_link", uri: "C:\\work\\spec.pdf", name: "spec.pdf", mimeType: "application/pdf" },
+    ]);
   });
 });

@@ -1,15 +1,20 @@
 import { createStore } from "zustand/vanilla";
-import type { ClientStore, HostLink, HostStreams } from "@linkshell/client-core";
+import {
+  formatActionError,
+  isFeatureUnsupportedError,
+  type ClientStore,
+  type HostLink,
+  type HostStreams,
+} from "@linkshell/client-core";
 import {
   MACHINE_METRICS_HISTORY_LIMIT,
   MACHINE_METRICS_INTERVAL_MS,
-  RPC_METHOD_NOT_FOUND,
-  RpcError,
   type MachineEntry,
   type MachineInfo,
   type MachineMetrics,
   type MachineMetricsSnapshot,
 } from "@linkshell/wire";
+import { getDesktopLocale } from "./i18n";
 import { DESKTOP_LOCAL, STORAGE_KEYS, readLocal, saveLocal, subscribeStorageReady } from "./storage";
 
 export interface Computer {
@@ -353,15 +358,11 @@ export function observeMachineMetrics(
       changed({ metrics, history, hostHistory: hostHistory !== undefined });
     } catch (reason) {
       if (disposed) return;
-      const unsupported =
-        reason instanceof RpcError &&
-        (reason.code === RPC_METHOD_NOT_FOUND ||
-          reason.appCode === "not_supported" ||
-          reason.appCode === "host_outdated");
+      const unsupported = isFeatureUnsupportedError(reason);
       changed({
         history,
         unsupported,
-        error: reason instanceof Error ? reason.message : String(reason),
+        error: formatActionError(reason, getDesktopLocale()),
       });
       if (unsupported) return;
     }

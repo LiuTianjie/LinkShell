@@ -1,13 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ClientState } from "@linkshell/client-core";
+import {
+  createSubmissionRequestId,
+  resolveSubmissionId,
+  type ClientState,
+} from "@linkshell/client-core";
 import type { AgentInfo, GitInfo, ProjectSummary } from "@linkshell/wire";
 import { DESKTOP_LOCAL } from "@/bridge";
 import {
   composerDrafts,
   composerPastedDrafts,
+  composerPendingSubmissions,
   configToCreate,
   creationOptions,
   draftKeyFor,
+  formatOptionValueName,
   isLocalHostUnavailable,
   modelToCreate,
   reportDesktopError,
@@ -15,8 +21,8 @@ import {
   sessionPreferences,
   useAgentModels,
   useComposerDraft,
+  useI18n,
   useManagement,
-  useT,
 } from "@/core";
 import { AgentMark, DesktopIcon } from "@/icons";
 import {
@@ -32,8 +38,6 @@ import { ApprovalCard } from "./ApprovalQuestionCards";
 import { ComposerBox } from "./ComposerBox";
 import { DirectoryPickerDialog } from "./DirectoryPickerDialog";
 import {
-  newSessionCommands,
-  UPLOAD_TIMEOUT_MS,
   attachmentsNeedUpload,
   basenameOfPath,
   buildPromptContentBlocks,
@@ -41,15 +45,19 @@ import {
   configOptionDisplayLabel,
   configValueDisplayName,
   describeActionError,
+  formatConfigOptionLabel,
+  formatConfigValueHint,
   formatModelOptionLabel,
+  newSessionCommands,
   reportOnFailure,
-  parseSlashCommandInput,
+  resolveSlashExecution,
   revokeAttachmentPreviews,
   shortenHomePath,
   useClientSelector,
   useSessionConnection,
   useSessionCopy,
   type ComposerAttachment,
+  type UploadCall,
 } from "./session-helpers";
 
 const EMPTY_PROJECTS: ProjectSummary[] = [];
@@ -73,10 +81,13 @@ export function NewSessionWorkspace({
   computerKey,
   initialCwd,
 }: NewSessionWorkspaceProps) {
-  const t = useT();
+  const { locale, t } = useI18n();
   const copy = useSessionCopy();
   const mgmt = useManagement();
-  const newSessionCommandItems = useMemo(() => newSessionCommands(copy), [copy]);
+  const newSessionCommandItems = useMemo(
+    () => newSessionCommands(copy, locale),
+    [copy, locale],
+  );
   const connection = useSessionConnection(computerKey);
 
   const online = useClientSelector(connection, (s) => s.status === "online", false);
@@ -225,8 +236,15 @@ export function NewSessionWorkspace({
 
   // Composer draft & attachments
   const draftKey = draftKeyFor(computerKey, "new");
-  const { text, setText, clearSubmitted, pastedBlocks, setPastedBlocks } =
-    useComposerDraft(draftKey);
+  const {
+    text,
+    setText,
+    clearSubmitted,
+    pastedBlocks,
+    setPastedBlocks,
+    setPendingSubmission,
+    clearPendingSubmission,
+  } = useComposerDraft(draftKey);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | undefined>();
@@ -234,7 +252,8 @@ export function NewSessionWorkspace({
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
   const aliveRef = useRef(true);
-  const uploadCacheRef = useRef(new WeakMap<File, string>());
+  const uploadCacheRef = useRef(new Map<string, string>());
+  const createRequestRef = useRef<{ signature: string; requestId: string } | undefined>(undefined);
   useEffect(() => {
     aliveRef.current = true;
     return () => {
@@ -262,17 +281,26 @@ export function NewSessionWorkspace({
     if (!connection || !canStartSession) return;
     setCreateError(undefined);
 
-    const parsedCmd =
-      attachments.length === 0 && pastedBlocks.length === 0
-        ? parseSlashCommandInput(text)
-        : null;
-    if (
-      parsedCmd &&
-      (parsedCmd.name === "clear" || parsedCmd.name === "reset" || parsedCmd.name === "new") &&
-      !parsedCmd.rest
-    ) {
-      clearSubmitted(text);
-      return;
+    let effectiveText = text;
+    if (attachments.length === 0 && pastedBlocks.length === 0 && text.trim()) {
+      const slash = resolveSlashExecution({
+        text,
+        commands: newSessionCommandItems,
+        agent: agentId,
+        locale,
+      });
+      if (slash.kind === "error") {
+        setCreateError(slash.message);
+        return;
+      }
+      if (slash.kind === "execute" && slash.action === "clear_draft") {
+        clearSubmitted(text);
+        clearPendingSubmission();
+        return;
+      }
+      if (slash.kind === "passthrough") {
+        effectiveText = slash.text;
+      }
     }
 
     const trimmedCwd = cwd.trim();
@@ -281,13 +309,15 @@ export function NewSessionWorkspace({
     const currentAttachments = attachments;
     const currentPasted = pastedBlocks;
     const hasPromptContent =
-      Boolean(submittedText.trim()) ||
+      Boolean(effectiveText.trim()) ||
       currentAttachments.length > 0 ||
       currentPasted.length > 0;
     const capabilities = selectedAgent?.capabilities;
-    const callUpload = (dir: string, name: string, data: string) =>
-      connection.link.call("fs.upload", { dir, name, data }, UPLOAD_TIMEOUT_MS);
+    const callUpload: UploadCall = (params, timeoutMs) =>
+      connection.link.call("fs.upload", params, timeoutMs);
     const clearComposer = () => {
+      clearPendingSubmission();
+      createRequestRef.current = undefined;
       clearSubmitted(submittedText);
       setPastedBlocks([]);
       revokeAttachmentPreviews(currentAttachments);
@@ -296,34 +326,64 @@ export function NewSessionWorkspace({
       }
     };
 
+    const resolveCreateRequestId = (signature: string): string => {
+      if (createRequestRef.current?.signature === signature) {
+        return createRequestRef.current.requestId;
+      }
+      const next = createSubmissionRequestId(crypto.randomUUID());
+      createRequestRef.current = { signature, requestId: next };
+      return next;
+    };
+
     setCreating(true);
     try {
       const configPayload = configToCreate(listedModels?.config, effectivePickedConfig);
+      const sessionSignature = JSON.stringify([
+        agentId,
+        trimmedCwd,
+        useWorktree,
+        validatedModel ?? "",
+        configPayload ?? {},
+      ]);
 
       // Files have to land inside the new worktree, so it is created first and the message follows.
       if (useWorktree && hasPromptContent && attachmentsNeedUpload(currentAttachments, capabilities)) {
+        const requestId = resolveCreateRequestId(sessionSignature);
         const created = await connection.store.getState().createSession({
           agent: agentId,
           cwd: trimmedCwd,
           worktree: true,
+          requestId,
           model: validatedModel,
           config: configPayload,
         });
+        createRequestRef.current = undefined;
         // From here on the session exists: whatever happens to the message, a retry must not
         // create a second one, so the person is taken to it and the message is handled there.
         try {
           const blocks = await buildPromptContentBlocks({
-            text: submittedText,
+            text: effectiveText,
             pastedBlocks: currentPasted,
             attachments: currentAttachments,
             capabilities,
             uploadDir: created.cwd,
             uploadCache: uploadCacheRef.current,
             callUpload,
+            locale,
           });
           if (blocks.length > 0) {
+            const { submission } = resolveSubmissionId(
+              composerPendingSubmissions.getState().read(draftKey),
+              blocks,
+              () => crypto.randomUUID(),
+            );
+            setPendingSubmission(submission);
             // A failed delivery stays in the new session's timeline with its own retry.
-            reportOnFailure(connection.store.getState().send(created.id, blocks));
+            reportOnFailure(
+              connection.store
+                .getState()
+                .send(created.id, blocks, { clientMessageId: submission.clientMessageId }),
+            );
           }
           clearComposer();
         } catch (error) {
@@ -334,7 +394,9 @@ export function NewSessionWorkspace({
           }
           clearComposer();
           reportDesktopError(
-            new Error(copy.firstMessageNotSent(describeActionError(error, copy.actionFailed))),
+            new Error(
+              copy.firstMessageNotSent(describeActionError(error, copy.actionFailed, locale)),
+            ),
           );
         }
         routerStore.getState().openSession(computerKey, created.id);
@@ -344,31 +406,50 @@ export function NewSessionWorkspace({
       let promptBlocks = undefined;
       if (hasPromptContent) {
         const built = await buildPromptContentBlocks({
-          text: submittedText,
+          text: effectiveText,
           pastedBlocks: currentPasted,
           attachments: currentAttachments,
           capabilities,
           uploadDir: trimmedCwd,
           uploadCache: uploadCacheRef.current,
           callUpload,
+          locale,
         });
         if (built.length > 0) promptBlocks = built;
+      }
+
+      // U1 Retry Idempotency: unedited retry reuses both `clientMessageId` and `requestId`.
+      let clientMessageId: string | undefined;
+      let requestId: string;
+      if (promptBlocks) {
+        const { submission } = resolveSubmissionId(
+          composerPendingSubmissions.getState().read(draftKey),
+          promptBlocks,
+          () => crypto.randomUUID(),
+        );
+        setPendingSubmission(submission);
+        clientMessageId = submission.clientMessageId;
+        requestId = createSubmissionRequestId(submission.clientMessageId);
+      } else {
+        requestId = resolveCreateRequestId(sessionSignature);
       }
 
       const created = await connection.store.getState().createSession({
         agent: agentId,
         cwd: trimmedCwd,
-        ...(promptBlocks ? { prompt: promptBlocks } : {}),
+        requestId,
+        ...(promptBlocks ? { prompt: promptBlocks, clientMessageId } : {}),
         ...(useWorktree ? { worktree: true } : {}),
         ...(validatedModel ? { model: validatedModel } : {}),
         ...(configPayload ? { config: configPayload } : {}),
       });
 
       if (hasPromptContent) clearComposer();
+      else createRequestRef.current = undefined;
 
       routerStore.getState().openSession(computerKey, created.id);
     } catch (error) {
-      if (aliveRef.current) setCreateError(describeActionError(error, copy.actionFailed));
+      if (aliveRef.current) setCreateError(describeActionError(error, copy.actionFailed, locale));
     } finally {
       if (aliveRef.current) setCreating(false);
     }
@@ -605,7 +686,7 @@ export function NewSessionWorkspace({
                         <DesktopIcon name="sparkles" size="xs" />
                       )}
                       <span>
-                        {shownModel ? formatModelOptionLabel(shownModel) : copy.defaultModel}
+                        {shownModel ? formatModelOptionLabel(shownModel, locale) : copy.defaultModel}
                       </span>
                       <DesktopIcon name="chevron-down" size="xs" />
                     </button>
@@ -622,10 +703,11 @@ export function NewSessionWorkspace({
                     }}
                   >
                     {listedModels!.models.map((entry) => {
-                      const label = formatModelOptionLabel(entry);
+                      const label = formatModelOptionLabel(entry, locale);
+                      const defaultTag = formatOptionValueName("default", locale);
                       const note = [
-                        entry.value === listedModels!.current && !label.startsWith("默认")
-                          ? "默认"
+                        entry.value === listedModels!.current && !label.startsWith(defaultTag)
+                          ? defaultTag
                           : undefined,
                         entry.description,
                       ]
@@ -656,13 +738,13 @@ export function NewSessionWorkspace({
                       className="ls-composer-chip"
                       data-category={option.category}
                       disabled={creating}
-                      aria-label={option.name}
+                      aria-label={formatConfigOptionLabel(option, locale)}
                     >
                       <DesktopIcon
                         name={configCategoryIcon(option.category, option.current)}
                         size="xs"
                       />
-                      <span>{configOptionDisplayLabel(option)}</span>
+                      <span>{configOptionDisplayLabel(option, locale)}</span>
                       <DesktopIcon name="chevron-down" size="xs" />
                     </button>
                   }
@@ -671,16 +753,17 @@ export function NewSessionWorkspace({
                     value={option.current}
                     onValueChange={(val) => updateConfigOption(option.id, val)}
                   >
-                    {option.values.map((entry) => (
-                      <MenuRadioItem key={entry.value} value={entry.value}>
-                        <span className="new-session-option ls-composer-chip-option">
-                          <span>{configValueDisplayName(option, entry)}</span>
-                          {entry.description && (
-                            <small className="ls-composer-chip-desc">{entry.description}</small>
-                          )}
-                        </span>
-                      </MenuRadioItem>
-                    ))}
+                    {option.values.map((entry) => {
+                      const hint = formatConfigValueHint(option, entry.value, locale);
+                      return (
+                        <MenuRadioItem key={entry.value} value={entry.value}>
+                          <span className="new-session-option ls-composer-chip-option">
+                            <span>{configValueDisplayName(option, entry, locale)}</span>
+                            {hint && <small className="ls-composer-chip-desc">{hint}</small>}
+                          </span>
+                        </MenuRadioItem>
+                      );
+                    })}
                   </MenuRadioGroup>
                 </Menu>
               ))}
@@ -707,7 +790,7 @@ export function NewSessionWorkspace({
 
         {listedModels?.error && (
           <div className="ls-composer-send-error" role="alert">
-            {describeActionError(listedModels.error, copy.actionFailed)}
+            {describeActionError(listedModels.error, copy.actionFailed, locale)}
           </div>
         )}
 

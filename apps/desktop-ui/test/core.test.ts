@@ -761,9 +761,12 @@ describe("Slice 2A-4 Core Engine, Fusion, Management, Screen & Unified Router", 
       ]);
 
       const wrong = Object.assign(new Error("访问密码不正确"), { data: { code: "wrong_password" } });
-      expect(describeActionError(wrong, "en")).toBe("The access password is incorrect");
-      expect(describeActionError(new Error("socket hang up"), "zh")).toBe("操作失败：socket hang up");
-      expect(describeActionError(new Error("no handler for machine.rename"), "zh")).toContain("版本较旧");
+      expect(describeActionError(wrong, "en")).toBe("Incorrect access password. Try again.");
+      expect(describeActionError(new Error("socket hang up"), "zh")).toBe("socket hang up");
+      const unsupported = Object.assign(new Error("no handler for machine.rename"), { code: -32601 });
+      expect(describeActionError(unsupported, "zh")).toContain("版本较旧");
+      const outdated = Object.assign(new Error("outdated"), { data: { code: "host_outdated" } });
+      expect(describeActionError(outdated, "en")).toContain("older");
     });
 
     it("parses both single-encoded and double-encoded #view= hashes across desktop:local, relay, direct ws, and Windows paths", () => {

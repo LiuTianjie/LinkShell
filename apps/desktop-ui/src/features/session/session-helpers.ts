@@ -2,39 +2,74 @@ import { useEffect, useMemo, useRef } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import {
+  UPLOAD_TIMEOUT_MS,
+  attachmentsNeedUpload as coreAttachmentsNeedUpload,
+  buildPromptContentBlocks as coreBuildPromptContentBlocks,
+  buildSlashCommands,
+  extractSlashQuery,
+  formatActionError,
+  formatConfigOptionLabel,
+  formatConfigValueHint,
+  formatConfigValueLabel,
+  formatModelChipLabel,
+  formatModelListItem,
+  formatOptionValueName as coreFormatOptionValueName,
+  isRiskyConfigValue,
+  isUtf8TextBytes,
+  matchSlashCommands,
+  newSessionSlashCommands,
+  normalizeSlashText,
   parseFileLink,
+  parseSlashCommand,
   presentError,
   proposedPlan,
+  resolveSlashExecution,
+  restoreDraftFromBlocks,
+  sideCommandName,
   toolCommand,
   toolLabel,
   toolLabelText,
   toolOutput,
   userMessageView,
+  validateAttachmentSize as coreValidateAttachmentSize,
   type ClientActions,
   type ClientState,
+  type ComposerAttachmentInput,
+  type SlashCommandSpec,
   type TimelineItem,
+  type UploadCall,
 } from "@linkshell/client-core";
-import {
-  displayModelName,
-  type AgentInfo,
-  type ContentBlock,
-  type SessionConfigOption,
+import type {
+  AgentCapabilities,
+  AgentInfo,
+  ContentBlock,
+  SessionConfigOption,
 } from "@linkshell/wire";
 import {
   DESKTOP_LOCAL,
   engine,
   fileToBase64,
-  formatOptionValueName,
+  getDesktopLocale,
   reportDesktopError,
   shrinkImage,
   useI18n,
-  validateAttachmentSize,
   type Connection,
   type Locale,
 } from "@/core";
 import type { PastedTextBlock } from "@/core";
 import type { DesktopIconName } from "@/icons";
 import { openFileTabInInspector } from "../inspector/inspector-tabs-store";
+
+export {
+  UPLOAD_TIMEOUT_MS,
+  formatConfigOptionLabel,
+  formatConfigValueHint,
+  isRiskyConfigValue,
+  normalizeSlashText,
+  resolveSlashExecution,
+  sideCommandName,
+  type UploadCall,
+};
 
 /* ============================================================================
  * Connection & Client Store Hooks
@@ -202,15 +237,16 @@ export function reportOnFailure(promise: Promise<unknown>): void {
   void promise.catch((error: unknown) => reportDesktopError(error));
 }
 
-const READABLE_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
-
 /**
- * The host words its own errors for people (in Chinese); transport and library errors come in
- * English. Those get the caller's localized fallback instead of being shown raw.
+ * Formats an RPC or transport failure via `@linkshell/client-core`'s structured
+ * `AppErrorCode` error formatter (never sniffs scripts by regex).
  */
-export function describeActionError(error: unknown, fallback: string): string {
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  return message && READABLE_SCRIPT.test(message) ? message : fallback;
+export function describeActionError(
+  error: unknown,
+  fallback: string,
+  locale: Locale = getDesktopLocale(),
+): string {
+  return formatActionError(error, locale, { fallback });
 }
 
 export function useSessionUi(computerKey: string, sessionId: string): SessionUiEntry {
@@ -417,6 +453,14 @@ export interface SessionCopy {
   turnMaxTokens: string;
   turnRefusal: string;
   turnMaxRequests: string;
+  permissionClosedUnknown: string;
+  permissionCancelled: string;
+  permissionExpired: string;
+  permissionResolvedElsewhere: string;
+  permissionHostRestarted: string;
+  contextUsageNone: string;
+  availableCommandsLabel: string;
+  configSummaryEmpty: string;
 }
 
 const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
@@ -567,6 +611,14 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     turnMaxTokens: "达到输出上限，回复被截断",
     turnRefusal: "Agent 拒绝了这个请求",
     turnMaxRequests: "达到单轮请求上限",
+    permissionClosedUnknown: "已关闭（结果未知）",
+    permissionCancelled: "已取消",
+    permissionExpired: "已过期",
+    permissionResolvedElsewhere: "已在其他位置处理",
+    permissionHostRestarted: "服务重启（结果未知）",
+    contextUsageNone: "当前会话暂无上下文用量数据",
+    availableCommandsLabel: "可用命令",
+    configSummaryEmpty: "当前会话没有可调整的配置项",
   },
   en: {
     newSessionHeading: "New session",
@@ -715,6 +767,14 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     turnMaxTokens: "Output limit reached; reply truncated",
     turnRefusal: "The agent declined this request",
     turnMaxRequests: "Reached per-turn request limit",
+    permissionClosedUnknown: "Closed (outcome unknown)",
+    permissionCancelled: "Cancelled",
+    permissionExpired: "Expired",
+    permissionResolvedElsewhere: "Resolved elsewhere",
+    permissionHostRestarted: "Host restarted (outcome unknown)",
+    contextUsageNone: "No context window usage reported yet",
+    availableCommandsLabel: "Available commands",
+    configSummaryEmpty: "No configurable options for this session",
   },
   ja: {
     newSessionHeading: "新しいセッション",
@@ -863,6 +923,14 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     turnMaxTokens: "出力上限に達したため応答が途中で終了しました",
     turnRefusal: "エージェントがこのリクエストを拒否しました",
     turnMaxRequests: "ターンあたりのリクエスト上限に達しました",
+    permissionClosedUnknown: "終了（結果不明）",
+    permissionCancelled: "キャンセル済み",
+    permissionExpired: "期限切れ",
+    permissionResolvedElsewhere: "別の場所で処理済み",
+    permissionHostRestarted: "ホスト再起動（結果不明）",
+    contextUsageNone: "コンテキスト使用量はまだありません",
+    availableCommandsLabel: "利用可能なコマンド",
+    configSummaryEmpty: "このセッションで変更できる設定はありません",
   },
 };
 
@@ -876,112 +944,64 @@ export function useSessionCopy(): SessionCopy {
 }
 
 /* ============================================================================
- * Slash Commands & `@file` Mention Parsing
+ * Slash Commands & `@file` Mention Parsing (delegated to `@linkshell/client-core`)
  * ============================================================================ */
 
-export interface SlashCommandItem {
-  name: string;
-  description: string;
-  hint?: string;
-  aliases?: readonly string[];
-  source: "local" | "agent" | "session";
-}
+export type SlashCommandItem = SlashCommandSpec;
 
 /** Commands the new-session composer handles itself. */
-export function newSessionCommands(copy: SessionCopy): SlashCommandItem[] {
-  return [{ name: "clear", aliases: ["reset", "new"], description: copy.cmdClearDraft, source: "local" }];
-}
-
-/** Commands the agent is known to have before it advertises its own list (which then wins). */
-function agentBuiltinCommands(agent: string, copy: SessionCopy): SlashCommandItem[] {
-  if (agent === "claude") {
-    return [
-      { name: "compact", description: copy.cmdClaudeCompact, hint: copy.cmdClaudeCompactHint, source: "agent" },
-      { name: "init", description: copy.cmdClaudeInit, source: "agent" },
-      { name: "review", description: copy.cmdReview, source: "agent" },
-      { name: "pr-comments", description: copy.cmdPrComments, source: "agent" },
-    ];
-  }
-  if (agent === "codex") {
-    return [
-      { name: "compact", description: copy.cmdCodexCompact, source: "agent" },
-      { name: "review", description: copy.cmdCodexReview, source: "agent" },
-    ];
-  }
-  return [];
+export function newSessionCommands(
+  _copy?: SessionCopy,
+  locale: Locale = getDesktopLocale(),
+): SlashCommandItem[] {
+  return newSessionSlashCommands(locale);
 }
 
 /**
- * The composer's `/` menu: LinkShell's own controls, then what the agent advertises.
- * `sideCommand`: the agent's name for its side conversation (`side`, `btw`) when it has one.
+ * The composer's `/` menu: delegates to `@linkshell/client-core`'s unified slash command catalog
+ * so Desktop gets all local controls (`/effort`, `/plan`, `/fast`, `/approvals`, `/fork`, `/rename`, `/diff`, …).
  */
 export function buildSessionCommands(
   agent: string,
   advertised: readonly { name: string; description: string; hint?: string }[] = [],
-  copy: SessionCopy = COPY_BY_LOCALE.zh,
-  options: { sideCommand?: string } = {},
+  _copy: SessionCopy = COPY_BY_LOCALE.zh,
+  options: {
+    sideCommand?: string;
+    config?: readonly SessionConfigOption[];
+    capabilities?: Pick<AgentCapabilities, "side">;
+    locale?: Locale;
+  } = {},
 ): SlashCommandItem[] {
-  const byName = new Map<string, SlashCommandItem>();
-  const local: SlashCommandItem[] = [
-    ...(options.sideCommand
-      ? [{ name: options.sideCommand, description: copy.cmdSide, hint: copy.cmdSideHint, source: "local" as const }]
-      : []),
-    { name: "new", aliases: ["reset", "clear"], description: copy.cmdNew, source: "local" },
-    { name: "stop", aliases: ["cancel"], description: copy.cmdStop, source: "local" },
-    { name: "model", description: copy.cmdModel, hint: copy.cmdModelHint, source: "local" },
-    { name: "mode", aliases: ["permissions"], description: copy.cmdMode, hint: copy.cmdModeHint, source: "local" },
-    { name: "status", description: copy.cmdStatus, source: "local" },
-  ];
-  for (const item of local) byName.set(item.name, item);
-  for (const item of agentBuiltinCommands(agent.toLowerCase(), copy)) {
-    if (!byName.has(item.name)) byName.set(item.name, item);
-  }
-  for (const item of advertised) {
-    const clean = item.name.replace(/^\/+/, "").trim();
-    // The side command is answered here, not sent into the turn as text.
-    if (!clean || clean === options.sideCommand) continue;
-    byName.set(clean, {
-      name: clean,
-      description: item.description,
-      hint: item.hint,
-      source: "session",
-    });
-  }
-  return [...byName.values()];
+  return buildSlashCommands({
+    agent,
+    advertised,
+    config: options.config,
+    capabilities:
+      options.capabilities ?? (options.sideCommand ? { side: true } : undefined),
+    locale: options.locale ?? getDesktopLocale(),
+  });
 }
 
 export function extractCommandQuery(text: string): string | null {
-  const normalized = text.replace(/^／/, "/");
-  if (!normalized.startsWith("/") || normalized.includes("\n")) return null;
-  const body = normalized.slice(1);
-  if (/\s/.test(body)) return null;
-  return body.toLowerCase();
+  return extractSlashQuery(text);
 }
 
 export function filterSlashCommands(
   commands: readonly SlashCommandItem[],
   query: string,
 ): SlashCommandItem[] {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return [...commands];
-  return commands.filter(
-    (cmd) =>
-      cmd.name.toLowerCase().includes(needle) ||
-      cmd.aliases?.some((alias) => alias.toLowerCase().includes(needle)) ||
-      cmd.description.toLowerCase().includes(needle),
-  );
+  return matchSlashCommands(commands, query);
 }
 
 export function parseSlashCommandInput(
   text: string,
 ): { name: string; rest: string; normalized: string } | null {
-  const normalized = text.trim().replace(/^／/, "/");
-  const match = /^\/([a-zA-Z0-9_:-]+)(?:\s+([\s\S]*))?$/.exec(normalized);
-  if (!match) return null;
+  const parsed = parseSlashCommand(text);
+  if (!parsed) return null;
   return {
-    name: match[1]!.toLowerCase(),
-    rest: (match[2] ?? "").trim(),
-    normalized,
+    name: parsed.name,
+    rest: parsed.args,
+    normalized: parsed.normalized,
   };
 }
 
@@ -1022,6 +1042,12 @@ export interface ComposerAttachment {
   isImage: boolean;
   /** The bytes are UTF-8 text, whatever the type says: the only files an agent can be handed inline. */
   isText?: boolean;
+  /** Already uploaded host path (e.g. restored `resource_link` from queue); skips `fs.upload`. */
+  uploadedPath?: string;
+  /** Pre-encoded base64 payload (e.g. restored `image`/`audio`/`resource` blob from queue). */
+  inlineBase64?: string;
+  /** Pre-decoded text payload (e.g. restored inline `resource` text from queue). */
+  inlineText?: string;
   previewUrl?: string;
 }
 
@@ -1030,20 +1056,20 @@ export interface ComposerAttachment {
  * .md or .py often has none and a .ts is "video/vnd.dlna.mpeg-tts", so the bytes decide instead.
  */
 export async function isUtf8Text(file: Blob): Promise<boolean> {
-  if (file.size > EMBEDDED_LIMIT_BYTES) return false;
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
-    if (bytes.includes(0)) return false;
-    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    return true;
+    return isUtf8TextBytes(bytes);
   } catch {
     return false;
   }
 }
 
-export async function prepareComposerAttachment(rawFile: File): Promise<ComposerAttachment> {
+export async function prepareComposerAttachment(
+  rawFile: File,
+  locale: Locale = getDesktopLocale(),
+): Promise<ComposerAttachment> {
   const processed = await shrinkImage(rawFile);
-  validateAttachmentSize(processed);
+  coreValidateAttachmentSize(processed, locale);
   const mimeType = processed.type || "application/octet-stream";
   const isImage = /^image\//i.test(mimeType);
   const isText = !isImage && (await isUtf8Text(processed));
@@ -1076,111 +1102,186 @@ export function revokeAttachmentPreviews(attachments: readonly ComposerAttachmen
   }
 }
 
-/** Relay round trips for a 20 MB file take far longer than the default 30 s RPC timeout. */
-export const UPLOAD_TIMEOUT_MS = 180_000;
-
-const EMBEDDED_LIMIT_BYTES = 5 * 1024 * 1024;
-const NATIVE_IMAGE = /^image\/(png|jpe?g|webp|gif)$/;
-
-type AgentCapabilities = AgentInfo["capabilities"] | undefined;
-
-/** How the agent takes a file, by what it says it can read (ported from the web client). */
-function attachmentRoute(item: ComposerAttachment, capabilities: AgentCapabilities): "image" | "audio" | "resource" | "upload" {
-  if (NATIVE_IMAGE.test(item.mimeType) && capabilities?.images) return "image";
-  if (/^audio\//.test(item.mimeType) && capabilities?.audio && item.size <= EMBEDDED_LIMIT_BYTES) return "audio";
-  // Only text goes inline: adapters may drop an embedded blob without a word (Claude's does), so
-  // anything else is written into the session and linked by path, which every agent can open.
-  if (capabilities?.embeddedContext && item.isText && item.size <= EMBEDDED_LIMIT_BYTES) return "resource";
-  return "upload";
-}
-
-const TEXT_TYPE = /^text\/|^application\/(json|xml|javascript|x-sh|x-yaml|yaml|toml|x-httpd-php|sql)\b|\+(json|xml)$/i;
+type OptionalAgentCapabilities = AgentInfo["capabilities"] | undefined;
 
 export function attachmentsNeedUpload(
   attachments: readonly ComposerAttachment[],
-  capabilities?: AgentCapabilities,
+  capabilities?: OptionalAgentCapabilities,
 ): boolean {
-  return attachments.some((item) => attachmentRoute(item, capabilities) === "upload");
+  return coreAttachmentsNeedUpload(attachments, capabilities);
 }
 
 /**
- * Builds the `ContentBlock[]` for `sessions.prompt` / `createSession`. Files the agent can't take
- * inline are uploaded into `uploadDir` (the session's own directory, which always exists) and
- * referenced as `resource_link`s; `uploadCache` keeps a retry from writing the same file twice.
+ * Builds canonical `ContentBlock[]` for `sessions.prompt` / `createSession` via
+ * `@linkshell/client-core/attachments` (supporting chunked `fs.upload`, `resource_link` reuse,
+ * and per-attachment upload caching across retries).
  */
 export async function buildPromptContentBlocks(options: {
   text: string;
   pastedBlocks: readonly PastedTextBlock[];
   attachments: readonly ComposerAttachment[];
-  capabilities?: AgentCapabilities;
+  capabilities?: OptionalAgentCapabilities;
   uploadDir?: string;
-  uploadCache?: WeakMap<File, string>;
-  callUpload?: (dir: string, name: string, data: string) => Promise<{ path: string }>;
+  uploadCache?: Map<string, string> | WeakMap<File, string>;
+  callUpload?: UploadCall;
+  locale?: Locale;
 }): Promise<ContentBlock[]> {
-  const { text, pastedBlocks, attachments, capabilities, uploadDir, uploadCache, callUpload } = options;
-  const content: ContentBlock[] = [];
-  const trimmed = text.trim();
-  if (trimmed) content.push({ type: "text", text: trimmed });
-  for (const block of pastedBlocks) {
-    if (block.text.trim()) content.push({ type: "text", text: block.text });
-  }
-  for (const item of attachments) {
-    const route = attachmentRoute(item, capabilities);
-    if (route === "upload") {
-      const cached = uploadCache?.get(item.file);
-      let path = cached;
-      if (!path) {
-        if (!callUpload || !uploadDir) throw new Error(`无法上传「${item.name}」：缺少会话目录`);
-        path = (await callUpload(uploadDir, item.name, await fileToBase64(item.file))).path;
-        uploadCache?.set(item.file, path);
-      }
-      content.push({ type: "resource_link", uri: path, name: item.name });
-      continue;
-    }
-    if (route === "image" || route === "audio") {
-      content.push({ type: route, mimeType: item.mimeType, data: await fileToBase64(item.file) });
-    } else {
-      content.push({
-        type: "resource",
-        resource: {
-          uri: `attachment:${encodeURIComponent(item.name)}`,
-          mimeType: TEXT_TYPE.test(item.mimeType) ? item.mimeType : "text/plain",
-          text: await item.file.text(),
-        },
-      });
+  const {
+    text,
+    pastedBlocks,
+    attachments,
+    capabilities,
+    uploadDir,
+    uploadCache,
+    callUpload,
+    locale = getDesktopLocale(),
+  } = options;
+
+  const isIdMap = uploadCache instanceof Map;
+  const idCache = isIdMap ? uploadCache : new Map<string, string>();
+  if (uploadCache && !isIdMap) {
+    for (const item of attachments) {
+      const existing = uploadCache.get(item.file);
+      if (existing) idCache.set(item.id, existing);
     }
   }
-  return content;
+
+  const inputs: ComposerAttachmentInput[] = attachments.map((item) => ({
+    id: item.id,
+    name: item.name,
+    mimeType: item.mimeType,
+    size: item.size,
+    isText: item.isText,
+    uploadedPath: item.uploadedPath,
+    readBase64: () =>
+      item.inlineBase64 !== undefined ? Promise.resolve(item.inlineBase64) : fileToBase64(item.file),
+    readText: item.isText
+      ? () => (item.inlineText !== undefined ? Promise.resolve(item.inlineText) : item.file.text())
+      : undefined,
+  }));
+
+  const blocks = await coreBuildPromptContentBlocks({
+    text,
+    pastedBlocks,
+    attachments: inputs,
+    capabilities,
+    uploadDir,
+    uploadCache: idCache,
+    callUpload,
+    locale,
+  });
+
+  if (uploadCache && !isIdMap) {
+    for (const item of attachments) {
+      const uploaded = idCache.get(item.id);
+      if (uploaded) uploadCache.set(item.file, uploaded);
+    }
+  }
+
+  return blocks;
+}
+
+function base64ToBytes(data: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(data);
+  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let at = 0; at < binary.length; at += 1) {
+    bytes[at] = binary.charCodeAt(at);
+  }
+  return bytes;
 }
 
 /**
- * Turns content taken back from the queue into composer attachments again, so editing a queued
- * message doesn't drop its pictures.
+ * Restores composer text and ALL attachment block types (`image`, `audio`, `resource`,
+ * `resource_link`) when taking a queued message back into the composer for editing.
+ */
+export function restoreComposerDraftFromBlocks(blocks: readonly ContentBlock[]): {
+  text: string;
+  attachments: ComposerAttachment[];
+} {
+  const restored = restoreDraftFromBlocks(blocks);
+  const attachments: ComposerAttachment[] = [];
+  for (const item of restored.attachments) {
+    if (item.kind === "image") {
+      const bytes = base64ToBytes(item.data);
+      const file = new File([bytes], item.name, { type: item.mimeType });
+      attachments.push({
+        id: crypto.randomUUID(),
+        file,
+        name: item.name,
+        mimeType: item.mimeType,
+        size: file.size,
+        isImage: true,
+        isText: false,
+        inlineBase64: item.data,
+        previewUrl:
+          typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+            ? URL.createObjectURL(file)
+            : undefined,
+      });
+    } else if (item.kind === "audio") {
+      const bytes = base64ToBytes(item.data);
+      const file = new File([bytes], item.name, { type: item.mimeType });
+      attachments.push({
+        id: crypto.randomUUID(),
+        file,
+        name: item.name,
+        mimeType: item.mimeType,
+        size: file.size,
+        isImage: false,
+        isText: false,
+        inlineBase64: item.data,
+      });
+    } else if (item.kind === "resource") {
+      if (item.text !== undefined) {
+        const file = new File([item.text], item.name, { type: item.mimeType });
+        attachments.push({
+          id: crypto.randomUUID(),
+          file,
+          name: item.name,
+          mimeType: item.mimeType,
+          size: file.size,
+          isImage: false,
+          isText: true,
+          inlineText: item.text,
+        });
+      } else if (item.blob !== undefined) {
+        const bytes = base64ToBytes(item.blob);
+        const file = new File([bytes], item.name, { type: item.mimeType });
+        attachments.push({
+          id: crypto.randomUUID(),
+          file,
+          name: item.name,
+          mimeType: item.mimeType,
+          size: file.size,
+          isImage: false,
+          isText: false,
+          inlineBase64: item.blob,
+        });
+      }
+    } else if (item.kind === "resource_link") {
+      const mimeType = item.mimeType ?? "application/octet-stream";
+      const file = new File([], item.name, { type: mimeType });
+      attachments.push({
+        id: crypto.randomUUID(),
+        file,
+        name: item.name,
+        mimeType,
+        size: 0,
+        isImage: /^image\//i.test(mimeType),
+        isText: false,
+        uploadedPath: item.uri,
+      });
+    }
+  }
+  return { text: restored.text, attachments };
+}
+
+/**
+ * Turns content taken back from the queue into composer attachments again, preserving
+ * `image`, `audio`, `resource`, and `resource_link` blocks via `@linkshell/client-core`.
  */
 export function attachmentsFromBlocks(blocks: readonly ContentBlock[]): ComposerAttachment[] {
-  const restored: ComposerAttachment[] = [];
-  blocks.forEach((block, index) => {
-    if (block.type !== "image" || !block.data) return;
-    const binary = atob(block.data);
-    const bytes = new Uint8Array(binary.length);
-    for (let at = 0; at < binary.length; at += 1) bytes[at] = binary.charCodeAt(at);
-    const mimeType = block.mimeType || "image/png";
-    const extension = mimeType.split("/")[1] ?? "png";
-    const file = new File([bytes], `image-${index + 1}.${extension}`, { type: mimeType });
-    restored.push({
-      id: crypto.randomUUID(),
-      file,
-      name: file.name,
-      mimeType,
-      size: file.size,
-      isImage: true,
-      previewUrl:
-        typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
-          ? URL.createObjectURL(file)
-          : undefined,
-    });
-  });
-  return restored;
+  return restoreComposerDraftFromBlocks(blocks).attachments;
 }
 
 /** Everything a person could be looking for in an item, folded tool output included (ported from the web client). */
@@ -1274,57 +1375,40 @@ export function resolveFileHrefTarget(
   };
 }
 
-const VALUE_NAME_MAP: Record<string, string> = {
-  default: "默认",
-  "default (recommended)": "默认（推荐）",
-  "bypass permissions": "免确认",
-  bypasspermissions: "免确认",
-  "accept edits": "自动接受编辑",
-  acceptedits: "自动接受编辑",
-  plan: "计划模式",
-  "plan mode": "计划模式",
-  "read only": "只读",
-  "read-only": "只读",
-  auto: "自动",
-  "full access": "完全访问",
-  "full-access": "完全访问",
-  ask: "每次询问",
-  manual: "每次询问",
-  minimal: "最少",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "很高",
-  max: "最高",
-  ultra: "极高",
-  none: "关闭",
-  on: "开",
-  off: "关",
-  custom: "自定义",
-  "auto edit": "自动编辑",
-  yolo: "全部自动批准",
-};
-
-export function localizedValueName(raw: string): string {
-  return VALUE_NAME_MAP[raw.trim().toLowerCase()] ?? formatOptionValueName(displayModelName(raw));
+export function localizedValueName(
+  raw: string,
+  locale: Locale = getDesktopLocale(),
+): string {
+  return coreFormatOptionValueName(raw, locale);
 }
 
-export function formatModelOptionLabel(entry: { name: string; group?: string }): string {
-  const base = localizedValueName(entry.name);
-  return entry.group ? `${entry.group} · ${base}` : base;
+export function formatModelOptionLabel(
+  entry: { value?: string; name: string; description?: string; group?: string },
+  locale: Locale = getDesktopLocale(),
+): string {
+  return formatModelListItem(entry, locale);
 }
 
-export function configOptionDisplayLabel(option: SessionConfigOption): string {
-  const currentOption = option.values.find((entry) => entry.value === option.current);
-  const rawName = currentOption?.name ?? option.current;
-  return localizedValueName(rawName);
+export function configOptionDisplayLabel(
+  option: SessionConfigOption,
+  locale: Locale = getDesktopLocale(),
+): string {
+  if (option.category === "model") {
+    return formatModelChipLabel(option, locale);
+  }
+  return formatConfigValueLabel(option, option.current, locale);
 }
 
 export function configValueDisplayName(
-  _option: Pick<SessionConfigOption, "category">,
-  entry: { value: string; name: string; group?: string },
+  option: Pick<SessionConfigOption, "category"> & { id?: string },
+  entry: { value: string; name: string; description?: string; group?: string },
+  locale: Locale = getDesktopLocale(),
 ): string {
-  return formatModelOptionLabel(entry);
+  return formatConfigValueLabel(
+    { id: option.id ?? option.category, category: option.category, values: [entry] },
+    entry.value,
+    locale,
+  );
 }
 
 export function configCategoryIcon(
@@ -1335,7 +1419,8 @@ export function configCategoryIcon(
     case "model":
       return "sparkles";
     case "mode":
-      return currentValue && /(auto|bypass|full|yolo|accept)/i.test(currentValue)
+      return currentValue &&
+        (isRiskyConfigValue(currentValue) || /(auto|accept)/i.test(currentValue))
         ? "unlock"
         : "shield";
     case "effort":

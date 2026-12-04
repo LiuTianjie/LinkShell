@@ -92,6 +92,7 @@ function createMockConnectionRig(overrides?: {
   sessionAgent?: string;
   cwd?: string;
   platform?: string;
+  protocol?: number;
   view?: SessionView;
   gitFiles?: GitDiffFile[];
   dirEntries?: DirectoryEntry[];
@@ -323,7 +324,7 @@ function createMockConnectionRig(overrides?: {
       hostname: "Studio-Mac",
       platform: overrides?.platform ?? "darwin",
       hostVersion: "2.0.0",
-      protocol: 3,
+      protocol: overrides?.protocol ?? 5,
       home: overrides?.platform === "win32" ? "C:\\Users\\dev" : "/Users/dev",
       agents: overrides?.agents ?? [
         { id: "codex", label: "Codex", installed: true, capabilities: { side: true } },

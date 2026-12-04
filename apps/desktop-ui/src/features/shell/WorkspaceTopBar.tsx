@@ -1,5 +1,6 @@
 import { type ReactNode } from "react";
 import { useStore } from "zustand";
+import { isHostOutdated, type Locale } from "@linkshell/client-core";
 import {
   computerNames,
   engine,
@@ -11,9 +12,10 @@ import {
   waitingLabel,
   type Computer,
 } from "../../core";
+import { hasDesktopSidecar } from "../../bridge/desktop-bridge";
 import { DESKTOP_SHORTCUTS, formatShortcut } from "../../bridge/shortcuts";
 import { AgentMark, DesktopIcon } from "../../icons";
-import { Badge, IconButton, StatusDot } from "../../primitives";
+import { Badge, IconButton, StatusDot, Tooltip } from "../../primitives";
 import {
   connectionRouteBadge,
   displayComputerName,
@@ -21,6 +23,24 @@ import {
   isLocalComputer,
   useConnectionStore,
 } from "./shell-helpers";
+
+const HOST_OUTDATED_COPY: Record<
+  Locale,
+  { badge: string; detail: string }
+> = {
+  zh: {
+    badge: "电脑端需更新",
+    detail: "当前电脑上的 LinkShell 版本较旧，部分新功能受限，建议更新。",
+  },
+  en: {
+    badge: "Update Host",
+    detail: "LinkShell on this computer is older and some features are unavailable. Update recommended.",
+  },
+  ja: {
+    badge: "ホストを更新",
+    detail: "この PC の LinkShell が古いため一部機能が制限されています。更新をおすすめします。",
+  },
+};
 
 export interface WorkspaceTopBarProps {
   onToggleSidebar?: () => void;
@@ -51,6 +71,7 @@ export function WorkspaceTopBar({
   const inspectorOpen = useRouter((s) => s.inspectorOpen);
   const bottomDockOpen = useRouter((s) => s.bottomDockOpen);
   const navigate = useRouter((s) => s.navigate);
+  const openSystemModal = useRouter((s) => s.openSystemModal);
   const routerToggleSidebar = useRouter((s) => s.toggleSidebar);
   const toggleInspector = useRouter((s) => s.toggleInspector);
   const toggleBottomDock = useRouter((s) => s.toggleBottomDock);
@@ -63,6 +84,9 @@ export function WorkspaceTopBar({
 
   const sessionsMap = useConnectionStore(activeConnection, (s) => s.sessions);
   const linkStatus = useConnectionStore(activeConnection, (s) => s.status);
+  const machine = useConnectionStore(activeConnection, (s) => s.machine);
+  const hostOutdated = linkStatus === "online" && isHostOutdated(machine);
+  const outdatedCopy = HOST_OUTDATED_COPY[locale] ?? HOST_OUTDATED_COPY.zh;
 
   const activeComputer: Computer | undefined =
     activeConnection?.computer ?? localComputer ?? computers[0];
@@ -252,6 +276,42 @@ export function WorkspaceTopBar({
           - Session route: SessionHeaderActions (☰, ⋯) + [>_] + [◨]
           - Non-session routes: clean empty right strip (sidebar expand lives in .workspace-topbar__left) */}
       <div className="workspace-topbar__right">
+        {hostOutdated ? (
+          <Tooltip content={outdatedCopy.detail}>
+            <button
+              type="button"
+              role="status"
+              data-host-outdated="true"
+              className="workspace-host-outdated-banner"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                height: 24,
+                padding: "0 8px",
+                borderRadius: 999,
+                border: "1px solid var(--ls-border-strong)",
+                background: "var(--ls-fill-soft)",
+                color: "var(--ls-waiting)",
+                fontSize: 12,
+                fontWeight: 500,
+                cursor: "pointer",
+                whiteSpace: "nowrap",
+              }}
+              onClick={() => {
+                if (!isRemote && hasDesktopSidecar()) {
+                  openSystemModal("updates");
+                } else {
+                  navigate({ kind: "computers" });
+                }
+              }}
+            >
+              <DesktopIcon name="alert-triangle" size="xs" />
+              <span>{outdatedCopy.badge}</span>
+            </button>
+          </Tooltip>
+        ) : null}
+
         {isSessionRoute && renderSessionHeaderActions
           ? renderSessionHeaderActions({
               computerKey: activeRoute.computerKey,

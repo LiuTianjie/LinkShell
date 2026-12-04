@@ -1490,10 +1490,15 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     expect(uploads).toHaveLength(1);
     expect(uploads[0]![1]).toMatchObject({ dir: "/Users/dev/linkshell", name: "notes.txt" });
     expect((uploads[0] as unknown[])[2]).toBe(180_000);
+    expect(spies.sendSpy).toHaveBeenCalledTimes(2);
+    const firstClientMessageId = (spies.sendSpy.mock.calls[0]?.[2] as { clientMessageId?: string } | undefined)?.clientMessageId;
+    const secondClientMessageId = (spies.sendSpy.mock.calls[1]?.[2] as { clientMessageId?: string } | undefined)?.clientMessageId;
+    expect(firstClientMessageId).toEqual(expect.any(String));
+    expect(secondClientMessageId).toBe(firstClientMessageId);
     expect(spies.sendSpy).toHaveBeenLastCalledWith(
       sessionId,
-      [{ type: "resource_link", uri: "/Users/dev/linkshell/notes.txt", name: "notes.txt" }],
-      { now: false, clientMessageId: expect.any(String) },
+      [{ type: "resource_link", uri: "/Users/dev/linkshell/notes.txt", name: "notes.txt", mimeType: "text/plain" }],
+      { now: false, clientMessageId: firstClientMessageId },
     );
     expect(container.querySelector(".ls-attachment-pill")).toBeNull();
   });

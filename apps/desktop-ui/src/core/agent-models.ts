@@ -1,23 +1,27 @@
 import { useEffect, useState } from "react";
-import type { ClientStore } from "@linkshell/client-core";
+import {
+  formatModelListItem,
+  formatOptionValueName as formatCoreOptionValueName,
+  type ClientStore,
+  type Locale,
+} from "@linkshell/client-core";
 import type { MethodResult, SessionConfigOption } from "@linkshell/wire";
+import { getDesktopLocale } from "./i18n";
 
 export type AgentModelItem = MethodResult<"agents.models">["models"][number];
 
-const OPTION_VALUE_LABELS: Record<string, string> = {
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "超高",
-  max: "最大",
-};
-
-export function formatOptionValueName(name: string): string {
-  return OPTION_VALUE_LABELS[name.trim().toLowerCase()] ?? name;
+export function formatOptionValueName(
+  name: string,
+  locale: Locale = getDesktopLocale(),
+): string {
+  return formatCoreOptionValueName(name, locale);
 }
 
-export function modelName(model: AgentModelItem): string {
-  return model.group ? `${model.group} · ${formatOptionValueName(model.name)}` : formatOptionValueName(model.name);
+export function modelName(
+  model: AgentModelItem,
+  locale: Locale = getDesktopLocale(),
+): string {
+  return formatModelListItem(model, locale);
 }
 
 /**

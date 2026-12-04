@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   emptyView,
+  resolveSubmissionId,
   shownQueue,
-  userMessageText,
   type ClientState,
+  type PendingSubmission,
   type QueueEntry,
   type SessionView,
 } from "@linkshell/client-core";
@@ -12,16 +13,19 @@ import type {
   SessionSummary,
 } from "@linkshell/wire";
 import {
+  composerPendingSubmissions,
   diffReviewSessionKey,
   diffReviewStore,
   draftKeyFor,
   formatDiffReviewPrompt,
   reportDesktopError,
   routerStore,
+  sessionTitle,
   useComposerDraft,
   useDiffReviews,
-  useT,
+  useI18n,
   type Connection,
+  type Locale,
 } from "@/core";
 import { AgentMark, DesktopIcon } from "@/icons";
 import {
@@ -32,25 +36,27 @@ import {
   MenuRadioItem,
   StatusDot,
   Tooltip,
+  useDialogs,
 } from "@/primitives";
 import { ComposerBox } from "./ComposerBox";
 import { openInspectorTab, openSubagentInInspector } from "../inspector";
-import { sideCommandName } from "../inspector/side-chat-store";
 import {
-  UPLOAD_TIMEOUT_MS,
-  attachmentsFromBlocks,
   buildPromptContentBlocks,
   buildSessionCommands,
   configCategoryIcon,
   configOptionDisplayLabel,
   configValueDisplayName,
-  parseSlashCommandInput,
+  describeActionError,
+  formatConfigOptionLabel,
+  formatConfigValueHint,
   reportOnFailure,
+  resolveSlashExecution,
+  restoreComposerDraftFromBlocks,
   revokeAttachmentPreviews,
   sessionKeyOf,
   sessionUiStore,
+  sideCommandName,
   useClientSelector,
-  describeActionError,
   useSessionCopy,
   type ComposerAttachment,
 } from "./session-helpers";
@@ -70,7 +76,8 @@ export function SessionComposer({
   view: passedView,
   onSystemFeedback,
 }: SessionComposerProps) {
-  const t = useT();
+  const { locale, t } = useI18n();
+  const dialogs = useDialogs();
   const copy = useSessionCopy();
   const computerKey = connection.computer.key;
   const sessionKey = sessionKeyOf(computerKey, session.id);
@@ -154,8 +161,15 @@ export function SessionComposer({
   const reviews = useDiffReviews(reviewKey);
 
   const draftKey = draftKeyFor(computerKey, session.id);
-  const { text, setText, clearSubmitted, pastedBlocks, setPastedBlocks } =
-    useComposerDraft(draftKey);
+  const {
+    text,
+    setText,
+    clearSubmitted,
+    pastedBlocks,
+    setPastedBlocks,
+    setPendingSubmission,
+    clearPendingSubmission,
+  } = useComposerDraft(draftKey);
 
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [sending, setSending] = useState(false);
@@ -165,8 +179,9 @@ export function SessionComposer({
   attachmentsRef.current = attachments;
   // A send can resolve after this composer is gone (the person switched sessions).
   const aliveRef = useRef(true);
-  // The same File is uploaded once even when the send is retried.
-  const uploadCacheRef = useRef(new WeakMap<File, string>());
+  // The same attachment is uploaded once even when the send is retried.
+  const uploadCacheRef = useRef(new Map<string, string>());
+  const reviewPendingSubmissionRef = useRef<PendingSubmission | undefined>(undefined);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -194,8 +209,14 @@ export function SessionComposer({
   const sideCommand = agentCapabilities?.side ? sideCommandName(session.agent) : undefined;
 
   const commands = useMemo(
-    () => buildSessionCommands(session.agent, view.commands, copy, { sideCommand }),
-    [copy, session.agent, sideCommand, view.commands],
+    () =>
+      buildSessionCommands(session.agent, view.commands, copy, {
+        sideCommand,
+        config: view.config,
+        capabilities: agentCapabilities,
+        locale,
+      }),
+    [agentCapabilities, copy, locale, session.agent, sideCommand, view.commands, view.config],
   );
 
   // Order config options cleanly: model -> mode -> effort -> other
@@ -216,10 +237,6 @@ export function SessionComposer({
     () => orderedConfigs.find((opt) => opt.category === "mode"),
     [orderedConfigs],
   );
-  const modelOption = useMemo(
-    () => orderedConfigs.find((opt) => opt.category === "model"),
-    [orderedConfigs],
-  );
 
   const hasSendablePayload =
     Boolean(text.trim()) || attachments.length > 0 || pastedBlocks.length > 0;
@@ -229,7 +246,7 @@ export function SessionComposer({
     try {
       await connection.store.getState().setConfig(session.id, option.id, nextValue);
     } catch (error) {
-      reportDesktopError(error);
+      reportDesktopError(describeActionError(error, copy.actionFailed, locale));
     }
   };
 
@@ -242,88 +259,213 @@ export function SessionComposer({
     }
   };
 
-  const handleLocalSlashCommand = async (): Promise<boolean> => {
-    if (attachments.length > 0 || pastedBlocks.length > 0) return false;
-    const parsed = parseSlashCommandInput(text);
-    if (!parsed) return false;
+  type SlashStepResult =
+    | { handled: true; ok: boolean }
+    | { handled: false; text: string; immediate?: boolean };
+
+  const handleLocalSlashCommand = async (): Promise<SlashStepResult> => {
+    if (attachments.length > 0 || pastedBlocks.length > 0) {
+      return { handled: false, text };
+    }
+    const resolution = resolveSlashExecution({
+      text,
+      commands,
+      config: view.config,
+      agent: session.agent,
+      locale,
+    });
+
+    if (resolution.kind === "passthrough") {
+      return { handled: false, text: resolution.text, immediate: resolution.immediate };
+    }
+
+    if (resolution.kind === "error") {
+      setSendError(resolution.message);
+      return { handled: true, ok: false };
+    }
 
     const actions = connection.store.getState();
 
-    if (sideCommand && parsed.name === sideCommand) {
-      // Asked at once in a new side conversation; the tab opens to show the answer coming.
-      if (parsed.rest) await actions.askSide(session.id, parsed.rest);
-      clearSubmitted(text);
-      openInspectorTab(computerKey, session.id, { id: "side", kind: "side" });
-      return true;
-    }
-
-    if (parsed.name === "new" || parsed.name === "reset" || parsed.name === "clear") {
-      clearSubmitted(text);
-      routerStore.getState().openNewSession(computerKey, session.worktree?.source ?? session.cwd);
-      return true;
-    }
-
-    if (parsed.name === "stop" || parsed.name === "cancel") {
-      clearSubmitted(text);
-      if (isRunning) {
-        await actions.cancel(session.id);
-      }
-      return true;
-    }
-
-    if (parsed.name === "model" && modelOption) {
-      if (!parsed.rest) {
+    switch (resolution.action) {
+      case "side": {
+        if (resolution.args) {
+          if (!online) {
+            setSendError(copy.offlineSendBlocked);
+            return { handled: true, ok: false };
+          }
+          await actions.askSide(session.id, resolution.args);
+        }
         clearSubmitted(text);
+        clearPendingSubmission();
+        openInspectorTab(computerKey, session.id, { id: "side", kind: "side" });
+        return { handled: true, ok: true };
+      }
+
+      case "new": {
+        clearSubmitted(text);
+        clearPendingSubmission();
+        routerStore
+          .getState()
+          .openNewSession(computerKey, session.worktree?.source ?? session.cwd);
+        return { handled: true, ok: true };
+      }
+
+      case "clear_draft": {
+        clearSubmitted(text);
+        clearPendingSubmission();
+        setPastedBlocks([]);
+        revokeAttachmentPreviews(attachments);
+        if (aliveRef.current) setAttachments([]);
+        return { handled: true, ok: true };
+      }
+
+      case "stop": {
+        clearSubmitted(text);
+        clearPendingSubmission();
+        if (isRunning && online) {
+          await actions.cancel(session.id);
+        }
+        return { handled: true, ok: true };
+      }
+
+      case "fork": {
+        if (!online) {
+          setSendError(copy.offlineSendBlocked);
+          return { handled: true, ok: false };
+        }
+        const forked = await actions.forkSession(session.id);
+        clearSubmitted(text);
+        clearPendingSubmission();
+        routerStore.getState().openSession(computerKey, forked.id);
+        return { handled: true, ok: true };
+      }
+
+      case "rename": {
+        if (!online) {
+          setSendError(copy.offlineSendBlocked);
+          return { handled: true, ok: false };
+        }
+        const directTitle = resolution.args.trim();
+        const nextTitle =
+          directTitle ||
+          (await dialogs.prompt(t("desktop.shell.renameSessionTitle"), {
+            initial: sessionTitle(session),
+            submitLabel: t("desktop.shell.save"),
+            cancelLabel: t("desktop.shell.cancel"),
+          }));
+        if (nextTitle !== null && nextTitle.trim()) {
+          await actions.rename(session.id, nextTitle.trim());
+        }
+        clearSubmitted(text);
+        clearPendingSubmission();
+        return { handled: true, ok: true };
+      }
+
+      case "changes": {
+        clearSubmitted(text);
+        clearPendingSubmission();
+        openInspectorTab(computerKey, session.id, { id: "changes", kind: "changes" });
+        return { handled: true, ok: true };
+      }
+
+      case "tasks":
+      case "goal": {
+        clearSubmitted(text);
+        clearPendingSubmission();
+        openInspectorTab(computerKey, session.id, { id: "tasks", kind: "tasks" });
+        return { handled: true, ok: true };
+      }
+
+      case "context": {
+        clearSubmitted(text);
+        clearPendingSubmission();
+        const used = view.usage?.usedTokens ?? view.usage?.tokens?.totalTokens;
+        const win = view.usage?.contextWindow;
         onSystemFeedback?.(
-          `${t("desktop.composer.model")}: ${configOptionDisplayLabel(modelOption)}`,
+          used !== undefined && win
+            ? `${t("desktop.composer.contextUsage")}: ${Math.round((used / win) * 100)}% (${used.toLocaleString()}/${win.toLocaleString()})`
+            : copy.contextUsageNone,
         );
-        return true;
+        return { handled: true, ok: true };
       }
-      const matched = modelOption.values.find(
-        (v) =>
-          v.value.toLowerCase() === parsed.rest.toLowerCase() ||
-          v.name.toLowerCase().includes(parsed.rest.toLowerCase()),
-      );
-      if (matched) {
-        clearSubmitted(text);
-        await handleSetConfig(modelOption, matched.value);
-        return true;
-      }
-    }
 
-    if ((parsed.name === "mode" || parsed.name === "permissions") && modeOption) {
-      if (!parsed.rest) {
+      case "status": {
         clearSubmitted(text);
+        clearPendingSubmission();
+        const used = view.usage?.usedTokens ?? view.usage?.tokens?.totalTokens;
+        const win = view.usage?.contextWindow;
+        const usageNote =
+          used !== undefined && win
+            ? ` · ${Math.round((used / win) * 100)}% (${used.toLocaleString()}/${win.toLocaleString()})`
+            : "";
+        onSystemFeedback?.(`${session.agent} · ${session.cwd}${usageNote}`);
+        return { handled: true, ok: true };
+      }
+
+      case "commands": {
+        clearSubmitted(text);
+        clearPendingSubmission();
+        const summary = commands.map((cmd) => `/${cmd.name}`).join(" · ");
+        onSystemFeedback?.(`${copy.availableCommandsLabel}: ${summary}`);
+        return { handled: true, ok: true };
+      }
+
+      case "settings": {
+        clearSubmitted(text);
+        clearPendingSubmission();
+        const targetOption = resolution.optionId
+          ? view.config.find((opt) => opt.id === resolution.optionId)
+          : undefined;
+        if (targetOption) {
+          onSystemFeedback?.(
+            `${formatConfigOptionLabel(targetOption, locale)}: ${configOptionDisplayLabel(targetOption, locale)}`,
+          );
+        } else if (orderedConfigs.length > 0) {
+          onSystemFeedback?.(
+            orderedConfigs
+              .map(
+                (opt) =>
+                  `${formatConfigOptionLabel(opt, locale)}: ${configOptionDisplayLabel(opt, locale)}`,
+              )
+              .join(" · "),
+          );
+        } else {
+          onSystemFeedback?.(copy.configSummaryEmpty);
+        }
+        return { handled: true, ok: true };
+      }
+
+      case "set_config": {
+        const option = view.config.find((opt) => opt.id === resolution.optionId);
+        if (!option || !resolution.resolvedValue) {
+          setSendError(copy.actionFailed);
+          return { handled: true, ok: false };
+        }
+        if (!online) {
+          setSendError(copy.offlineSendBlocked);
+          return { handled: true, ok: false };
+        }
+        if (resolution.resolvedValue !== option.current) {
+          await actions.setConfig(session.id, option.id, resolution.resolvedValue);
+        }
+        clearSubmitted(text);
+        clearPendingSubmission();
+        if (resolution.followUpPrompt) {
+          return { handled: false, text: resolution.followUpPrompt };
+        }
         onSystemFeedback?.(
-          `${t("desktop.composer.mode")}: ${configOptionDisplayLabel(modeOption)}`,
+          `${formatConfigOptionLabel(option, locale)}: ${configValueDisplayName(
+            option,
+            option.values.find((entry) => entry.value === resolution.resolvedValue) ?? {
+              value: resolution.resolvedValue,
+              name: resolution.resolvedValue,
+            },
+            locale,
+          )}`,
         );
-        return true;
-      }
-      const matched = modeOption.values.find(
-        (v) =>
-          v.value.toLowerCase() === parsed.rest.toLowerCase() ||
-          v.name.toLowerCase().includes(parsed.rest.toLowerCase()),
-      );
-      if (matched) {
-        clearSubmitted(text);
-        await handleSetConfig(modeOption, matched.value);
-        return true;
+        return { handled: true, ok: true };
       }
     }
-
-    if (parsed.name === "status") {
-      clearSubmitted(text);
-      const used = view.usage?.usedTokens ?? view.usage?.tokens?.totalTokens;
-      const win = view.usage?.contextWindow;
-      const usageNote =
-        used !== undefined && win
-          ? ` · ${Math.round((used / win) * 100)}% (${used.toLocaleString()}/${win.toLocaleString()})`
-          : "";
-      onSystemFeedback?.(`${session.agent} · ${session.cwd}${usageNote}`);
-      return true;
-    }
-
-    return false;
   };
 
   /** Resolves true once the host has the message; failures are told in the composer itself. */
@@ -331,21 +473,29 @@ export function SessionComposer({
     if (sending) return false;
     setSendError(undefined);
 
+    let effectiveText = options?.overrideText ?? text;
+    let immediateCommand = false;
+
     if (options?.overrideText === undefined) {
       try {
-        if (await handleLocalSlashCommand()) return true;
+        const slashStep = await handleLocalSlashCommand();
+        if (slashStep.handled) return slashStep.ok;
+        effectiveText = slashStep.text;
+        immediateCommand = Boolean(slashStep.immediate);
       } catch (error) {
-        reportDesktopError(error);
+        if (aliveRef.current) {
+          setSendError(describeActionError(error, copy.actionFailed, locale));
+        }
         return false;
       }
     }
 
-    const submittedText = options?.overrideText ?? text;
     const useOverride = options?.overrideText !== undefined;
+    const rawDraftText = text;
     const currentAttachments = useOverride ? [] : attachments;
     const currentPasted = useOverride ? [] : pastedBlocks;
 
-    if (!submittedText.trim() && currentAttachments.length === 0 && currentPasted.length === 0) {
+    if (!effectiveText.trim() && currentAttachments.length === 0 && currentPasted.length === 0) {
       return false;
     }
 
@@ -359,39 +509,68 @@ export function SessionComposer({
     setSending(true);
     try {
       const blocks = await buildPromptContentBlocks({
-        text: submittedText,
+        text: effectiveText,
         pastedBlocks: currentPasted,
         attachments: currentAttachments,
         capabilities: agentCapabilities,
         uploadDir: session.cwd,
         uploadCache: uploadCacheRef.current,
-        callUpload: (dir, name, data) =>
-          connection.link.call("fs.upload", { dir, name, data }, UPLOAD_TIMEOUT_MS),
+        callUpload: (params, timeoutMs) =>
+          connection.link.call("fs.upload", params, timeoutMs),
+        locale,
       });
 
       if (blocks.length === 0) return false;
 
+      // U1 Retry Idempotency: unedited retry reuses the same `clientMessageId`; substantive edit mints a fresh ID.
+      const priorPending = useOverride
+        ? reviewPendingSubmissionRef.current
+        : composerPendingSubmissions.getState().read(draftKey);
+      const { submission, supersededClientMessageId } = resolveSubmissionId(
+        priorPending,
+        blocks,
+        () => crypto.randomUUID(),
+      );
+      if (supersededClientMessageId) {
+        connection.store.getState().discard(supersededClientMessageId);
+      }
+      if (useOverride) {
+        reviewPendingSubmissionRef.current = submission;
+      } else {
+        setPendingSubmission(submission);
+      }
+
       sessionUiStore.getState().requestFollow(sessionKey);
-      const clientMessageId = crypto.randomUUID();
+      const sendNow = Boolean(options?.steerNow || immediateCommand);
       const delivery = await connection.store.getState().send(session.id, blocks, {
-        now: Boolean(options?.steerNow),
-        ...(session.agent === "codex" && isRunning && options?.steerNow ? { steer: true } : {}),
-        clientMessageId,
+        now: sendNow,
+        ...(session.agent === "codex" && isRunning && sendNow ? { steer: true } : {}),
+        clientMessageId: submission.clientMessageId,
       });
 
       if (delivery === "failed") {
-        // One owner for a failed send: the composer keeps the text and attachments to edit and
-        // send again, so the store's copy goes, or a second Enter would deliver it twice.
+        // One owner for a failed send: the composer keeps the text, attachments, and `pendingSubmission`
+        // so an unedited retry reuses the exact same `clientMessageId`, while discarding the store's
+        // duplicate failed card from the timeline.
         const failedView = connection.store.getState().views[session.id];
-        const failedItem = failedView?.items[failedView.index[`local-${clientMessageId}`] ?? -1];
-        connection.store.getState().discard(clientMessageId);
-        if (aliveRef.current) setSendError(failedItem?.kind === "user" && failedItem.failureReason ? failedItem.failureReason : copy.sendFailedKept);
+        const failedItem = failedView?.items[failedView.index[`local-${submission.clientMessageId}`] ?? -1];
+        connection.store.getState().discard(submission.clientMessageId);
+        if (aliveRef.current) {
+          setSendError(
+            failedItem?.kind === "user" && failedItem.failureReason
+              ? describeActionError(failedItem.failureReason, copy.sendFailedKept, locale)
+              : copy.sendFailedKept,
+          );
+        }
         return false;
       }
 
       if (insertFirst) setFirstSteer(false);
-      if (!useOverride) {
-        clearSubmitted(submittedText);
+      if (useOverride) {
+        reviewPendingSubmissionRef.current = undefined;
+      } else {
+        clearPendingSubmission();
+        clearSubmitted(rawDraftText);
         revokeAttachmentPreviews(currentAttachments);
         setPastedBlocks((prev) => prev.filter((item) => !currentPasted.includes(item)));
         if (aliveRef.current) {
@@ -400,7 +579,7 @@ export function SessionComposer({
       }
       return true;
     } catch (error) {
-      if (aliveRef.current) setSendError(describeActionError(error, copy.sendFailedKept));
+      if (aliveRef.current) setSendError(describeActionError(error, copy.sendFailedKept, locale));
       return false;
     } finally {
       if (aliveRef.current) setSending(false);
@@ -419,15 +598,18 @@ export function SessionComposer({
   const handleEditQueued = async (entry: QueueEntry) => {
     try {
       const taken = await connection.store.getState().takeQueued(session.id, entry.clientMessageId);
-      const extracted = taken ? userMessageText(taken) : entry.text;
+      const restored = taken
+        ? restoreComposerDraftFromBlocks(taken)
+        : { text: entry.text, attachments: [] };
       if (!aliveRef.current) return;
-      if (extracted) {
-        setText((curr) => (curr.trim() ? `${curr}\n\n${extracted}` : extracted));
+      if (restored.text) {
+        setText((curr) => (curr.trim() ? `${curr}\n\n${restored.text}` : restored.text));
       }
-      const pictures = taken ? attachmentsFromBlocks(taken) : [];
-      if (pictures.length > 0) setAttachments((prev) => [...prev, ...pictures]);
+      if (restored.attachments.length > 0) {
+        setAttachments((prev) => [...prev, ...restored.attachments]);
+      }
     } catch (error) {
-      reportDesktopError(error);
+      reportDesktopError(describeActionError(error, copy.actionFailed, locale));
     }
   };
 
@@ -636,6 +818,7 @@ export function SessionComposer({
                     key={option.id}
                     agent={session.agent}
                     option={option}
+                    locale={locale}
                     disabled={!online}
                     onSelect={(val) => void handleSetConfig(option, val)}
                   />
@@ -713,15 +896,17 @@ export function SessionComposer({
 function SessionConfigChipMenu({
   agent,
   option,
+  locale,
   disabled,
   onSelect,
 }: {
   agent: string;
   option: SessionConfigOption;
+  locale: Locale;
   disabled: boolean;
   onSelect: (value: string) => void;
 }) {
-  const displayLabel = configOptionDisplayLabel(option);
+  const displayLabel = configOptionDisplayLabel(option, locale);
   const iconName = configCategoryIcon(option.category, option.current);
 
   return (
@@ -734,7 +919,7 @@ function SessionConfigChipMenu({
           className="composer-chip ls-composer-chip"
           data-category={option.category}
           disabled={disabled}
-          aria-label={option.name}
+          aria-label={formatConfigOptionLabel(option, locale)}
         >
           {option.category === "model" ? (
             <AgentMark agent={agent} size="xs" />
@@ -747,16 +932,17 @@ function SessionConfigChipMenu({
       }
     >
       <MenuRadioGroup value={option.current} onValueChange={onSelect}>
-        {option.values.map((entry) => (
-          <MenuRadioItem key={entry.value} value={entry.value}>
-            <span className="composer-chip-option ls-composer-chip-option">
-              <span>{configValueDisplayName(option, entry)}</span>
-              {entry.description && (
-                <span className="ls-composer-chip-desc">{entry.description}</span>
-              )}
-            </span>
-          </MenuRadioItem>
-        ))}
+        {option.values.map((entry) => {
+          const hint = formatConfigValueHint(option, entry.value, locale);
+          return (
+            <MenuRadioItem key={entry.value} value={entry.value}>
+              <span className="composer-chip-option ls-composer-chip-option">
+                <span>{configValueDisplayName(option, entry, locale)}</span>
+                {hint && <span className="ls-composer-chip-desc">{hint}</span>}
+              </span>
+            </MenuRadioItem>
+          );
+        })}
       </MenuRadioGroup>
     </Menu>
   );

@@ -4,9 +4,16 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
-import type { SessionView } from "@linkshell/client-core";
+import {
+  formatActionError,
+  hasHostFeature,
+  isFeatureUnsupportedError,
+  type Locale,
+  type SessionView,
+} from "@linkshell/client-core";
 import type {
   GitDiffFile,
   GitDiffFileStatus,
@@ -955,6 +962,30 @@ export interface ChangesPanelProps {
   onOpenFile?: (specOrPath: string) => void;
 }
 
+const GIT_DIFF_OUTDATED_COPY: Record<Locale, { title: string; desc: string }> = {
+  zh: {
+    title: "电脑端版本较旧",
+    desc: "当前电脑上的 LinkShell 版本不支持 Git 差异、提交与还原，请更新电脑上的 LinkShell。",
+  },
+  en: {
+    title: "Host update required",
+    desc: "LinkShell on this computer is older and does not support Git diff, commit, or revert yet. Please update it.",
+  },
+  ja: {
+    title: "PC 版の更新が必要です",
+    desc: "この PC の LinkShell は古いため Git 差分・コミット・復元に対応していません。PC 版を更新してください。",
+  },
+};
+
+function useChangesMachine(connection?: Connection) {
+  return useSyncExternalStore(
+    (onStoreChange) =>
+      connection ? connection.store.subscribe(onStoreChange) : () => {},
+    () => connection?.store.getState().machine,
+    () => undefined,
+  );
+}
+
 export function ChangesPanel({
   connection,
   online,
@@ -968,8 +999,11 @@ export function ChangesPanel({
   onBranchChange,
   onOpenFile,
 }: ChangesPanelProps) {
-  const { t, ti } = useInspectorI18n();
+  const { locale, t, ti } = useInspectorI18n();
   const dialogs = useDialogs();
+  const machine = useChangesMachine(connection);
+  const supportsGitDiff = hasHostFeature(machine, "gitDiff");
+  const gitOutdatedCopy = GIT_DIFF_OUTDATED_COPY[locale] ?? GIT_DIFF_OUTDATED_COPY.zh;
 
   const sessionEntries = useSessionChangeEntries(view, cwd);
   const [sourceMode, setSourceMode] = useState<ChangesSourceMode>(() =>
@@ -1012,6 +1046,14 @@ export function ChangesPanel({
 
   const loadGitDiff = useCallback(async () => {
     if (!connection || !online || !cwd) return;
+    if (machine && !supportsGitDiff) {
+      setGitFiles([]);
+      setGitTruncated(false);
+      setGitBranch(undefined);
+      setGitError(gitOutdatedCopy.desc);
+      setGitLoading(false);
+      return;
+    }
     const seq = ++loadSeqRef.current;
     setGitLoading(true);
     setGitError(null);
@@ -1040,11 +1082,15 @@ export function ChangesPanel({
       if (seq !== loadSeqRef.current) return;
       setGitFiles([]);
       setGitTruncated(false);
-      setGitError(err instanceof Error ? err.message : ti("notGitRepo"));
+      setGitError(
+        isFeatureUnsupportedError(err)
+          ? gitOutdatedCopy.desc
+          : formatActionError(err, locale, { fallback: ti("notGitRepo") }),
+      );
     } finally {
       if (seq === loadSeqRef.current) setGitLoading(false);
     }
-  }, [connection, online, cwd, worktreeBase, ti]);
+  }, [connection, online, cwd, machine, supportsGitDiff, gitOutdatedCopy.desc, worktreeBase, locale, ti]);
 
   // A new folder: nothing from the old one's diff may linger while the new one loads.
   useEffect(() => {
@@ -1121,7 +1167,7 @@ export function ChangesPanel({
 
   const handleCommit = useCallback(async () => {
     const trimmed = commitMessage.trim();
-    if (!trimmed || !connection || !cwd || committing) return;
+    if (!trimmed || !connection || !cwd || committing || !supportsGitDiff) return;
     setCommitting(true);
     setCommitFeedback(null);
     try {
@@ -1135,15 +1181,15 @@ export function ChangesPanel({
       setCommitFeedback(ti("commitSuccess", { hash: res.sha.slice(0, 7) }));
       await loadGitDiff();
     } catch (err) {
-      await dialogs.alert(err instanceof Error ? err.message : String(err));
+      await dialogs.alert(formatActionError(err, locale));
     } finally {
       setCommitting(false);
     }
-  }, [commitMessage, connection, cwd, committing, ti, loadGitDiff, dialogs]);
+  }, [commitMessage, connection, cwd, committing, supportsGitDiff, ti, loadGitDiff, dialogs, locale]);
 
   const handleRevertFile = useCallback(
     async (filePath: string) => {
-      if (!connection || !cwd) return;
+      if (!connection || !cwd || !supportsGitDiff) return;
       const confirmed = await dialogs.confirm(
         ti("revertConfirmBody", { path: toRepoRelativePath(filePath, cwd) }),
         {
@@ -1158,10 +1204,10 @@ export function ChangesPanel({
         await connection.link.call("git.revertFile", { cwd, path: filePath });
         await loadGitDiff();
       } catch (err) {
-        await dialogs.alert(err instanceof Error ? err.message : String(err));
+        await dialogs.alert(formatActionError(err, locale));
       }
     },
-    [connection, cwd, dialogs, ti, t, loadGitDiff],
+    [connection, cwd, supportsGitDiff, dialogs, ti, t, loadGitDiff, locale],
   );
 
   const handleSendAllComments = useCallback(async () => {
@@ -1172,9 +1218,9 @@ export function ChangesPanel({
       await actions.send(prompt);
       diffReviewStore.getState().clearSession(reviewKey);
     } catch (err) {
-      await dialogs.alert(err instanceof Error ? err.message : String(err));
+      await dialogs.alert(formatActionError(err, locale));
     }
-  }, [actions, comments, reviewKey, dialogs]);
+  }, [actions, comments, reviewKey, dialogs, locale]);
 
   const handleSaveDraft = useCallback(
     async (sendImmediately: boolean) => {
@@ -1196,11 +1242,11 @@ export function ChangesPanel({
           await actions.send(prompt);
           diffReviewStore.getState().clearSession(reviewKey);
         } catch (err) {
-          await dialogs.alert(err instanceof Error ? err.message : String(err));
+          await dialogs.alert(formatActionError(err, locale));
         }
       }
     },
-    [activeDraft, reviewKey, actions, comments, dialogs],
+    [activeDraft, reviewKey, actions, comments, dialogs, locale],
   );
 
   return (
@@ -1293,8 +1339,14 @@ export function ChangesPanel({
             size="icon-sm"
             label={ti("refresh")}
             loading={gitLoading}
-            disabled={!online || !cwd}
-            disabledReason={!online ? ti("offlineTitle") : undefined}
+            disabled={!online || !cwd || (Boolean(machine) && !supportsGitDiff)}
+            disabledReason={
+              !online
+                ? ti("offlineTitle")
+                : machine && !supportsGitDiff
+                  ? gitOutdatedCopy.desc
+                  : undefined
+            }
             onClick={() => {
               void loadGitDiff();
             }}
@@ -1308,6 +1360,12 @@ export function ChangesPanel({
               leadingIcon="git-commit"
               aria-expanded={commitTrayOpen}
               data-commit-toggle="true"
+              disabled={Boolean(machine) && !supportsGitDiff && !actions}
+              disabledReason={
+                machine && !supportsGitDiff && !actions
+                  ? gitOutdatedCopy.desc
+                  : undefined
+              }
               onClick={() => setCommitTrayOpen((prev) => !prev)}
             >
               {ti("commitShort")}
@@ -1326,7 +1384,7 @@ export function ChangesPanel({
               value={commitMessage}
               placeholder={ti("commitPlaceholder")}
               aria-label={t("desktop.inspector.commit")}
-              disabled={!online || gitEntries.length === 0 || committing}
+              disabled={!online || !supportsGitDiff || gitEntries.length === 0 || committing}
               onChange={(e) => setCommitMessage(e.target.value)}
               onEnterSubmit={() => {
                 void handleCommit();
@@ -1339,14 +1397,19 @@ export function ChangesPanel({
               leadingIcon="git-commit"
               loading={committing}
               disabled={
-                !online || !commitMessage.trim() || gitEntries.length === 0
+                !online ||
+                !supportsGitDiff ||
+                !commitMessage.trim() ||
+                gitEntries.length === 0
               }
               disabledReason={
                 !online
                   ? ti("offlineTitle")
-                  : gitEntries.length === 0
-                    ? ti("noGitChangesTitle")
-                    : undefined
+                  : !supportsGitDiff
+                    ? gitOutdatedCopy.desc
+                    : gitEntries.length === 0
+                      ? ti("noGitChangesTitle")
+                      : undefined
               }
               onClick={() => {
                 void handleCommit();
@@ -1443,8 +1506,8 @@ export function ChangesPanel({
         {gitError && sourceMode === "git" ? (
           <EmptyState
             compact
-            icon="git-branch"
-            title={ti("notGitRepo")}
+            icon={machine && !supportsGitDiff ? "alert-triangle" : "git-branch"}
+            title={machine && !supportsGitDiff ? gitOutdatedCopy.title : ti("notGitRepo")}
             description={gitError}
           />
         ) : activeEntries.length === 0 ? (
@@ -1484,7 +1547,7 @@ export function ChangesPanel({
                 selectedKey={selectedFileKey}
                 onSelectFile={handleSelectTreeFile}
                 onRevertFile={
-                  sourceMode === "git"
+                  sourceMode === "git" && supportsGitDiff
                     ? (p) => {
                         void handleRevertFile(p);
                       }
@@ -1530,7 +1593,7 @@ export function ChangesPanel({
                     diffReviewStore.getState().removeComment(reviewKey, id)
                   }
                   onRevertFile={
-                    entry.canRevert
+                    entry.canRevert && supportsGitDiff
                       ? (p) => {
                           void handleRevertFile(p);
                         }

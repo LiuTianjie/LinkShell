@@ -15,8 +15,10 @@ import {
   SCREEN_TAKEN,
   autoScreenWidth,
   effectiveNativeScreenRect,
+  evaluateNativeScreenFailure,
+  isScreenFailureCode,
   nativeScreenQuery,
-  nativeSessionPolicy,
+  parseNativeScreenFailure,
   postNativeScreen,
   screenRate,
   screenSignal,
@@ -25,6 +27,8 @@ import {
   type NativeScreenEvent,
   type NativeScreenStatus,
   type NativeScreenTarget,
+  type ScreenFailureCode,
+  type ScreenFailureReason,
 } from "../../core/screen-client";
 import { openWebSocket } from "../../core/transport";
 import type { ScreenDisplayInfo, SharedStageProps } from "./stage-types";
@@ -37,6 +41,31 @@ interface LiveNativeSession {
 function errorMessageOf(reason: unknown): string {
   if (reason instanceof Error) return reason.message;
   return String(reason || "原生屏幕连接失败");
+}
+
+function isScreenFailureReason(value: unknown): value is ScreenFailureReason {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<ScreenFailureReason>;
+  return (
+    isScreenFailureCode(candidate.code) &&
+    typeof candidate.recoverable === "boolean" &&
+    typeof candidate.message === "string"
+  );
+}
+
+function toScreenFailureReason(reason: unknown): ScreenFailureReason {
+  if (isScreenFailureReason(reason)) return reason;
+  if (reason && typeof reason === "object" && !(reason instanceof Error)) {
+    const payload = reason as {
+      error?: string;
+      message?: string;
+      code?: unknown;
+      recoverable?: unknown;
+      fallbackImmediately?: unknown;
+    };
+    return parseNativeScreenFailure(payload);
+  }
+  return parseNativeScreenFailure({ message: errorMessageOf(reason) });
 }
 
 /**
@@ -82,6 +111,7 @@ export function NativeMetalStage({
   const [displays, setDisplays] = useState<ScreenDisplayInfo[]>([]);
   const [nativeStatus, setNativeStatus] = useState<NativeScreenStatus>({});
   const [error, setError] = useState<string | undefined>(undefined);
+  const [failureCode, setFailureCode] = useState<ScreenFailureCode | undefined>(undefined);
 
   const effectiveWidth =
     widthChoice === "auto" ? (fittedWidth ?? "1920") : widthChoice;
@@ -277,6 +307,7 @@ export function NativeMetalStage({
 
     setNativeStatus({});
     setError(undefined);
+    setFailureCode(undefined);
 
     const teardown = () => {
       if (!alive) return;
@@ -300,10 +331,11 @@ export function NativeMetalStage({
 
     const fail = (reason: unknown) => {
       if (!alive) return;
-      const message = errorMessageOf(reason);
+      const failure = toScreenFailureReason(reason);
+      const message = failure.message;
       teardown();
       setNativeStatus({});
-      const policy = nativeSessionPolicy(message, {
+      const policy = evaluateNativeScreenFailure(failure, {
         paused: desiredTargetRef.current.paused,
         retries: retriesRef.current,
         canFallBack: Boolean(callbacksRef.current.onFallback),
@@ -326,13 +358,18 @@ export function NativeMetalStage({
         callbacksRef.current.onFallback(message);
         return;
       }
+      setFailureCode(failure.code);
       setError(message);
     };
 
     const sendSignal = (payload: Record<string, unknown>) => {
       const encoded = JSON.stringify(payload);
       if (encoded.length > 262_144) {
-        fail("屏幕协商信息过大");
+        fail({
+          code: "negotiation_failed",
+          recoverable: false,
+          message: "屏幕协商信息过大",
+        });
         return;
       }
       if (socket && socketOpen) {
@@ -340,7 +377,11 @@ export function NativeMetalStage({
       } else if (outgoing.length < 128) {
         outgoing.push(encoded);
       } else {
-        fail("屏幕连接未就绪，请重试");
+        fail({
+          code: "transport_disconnected",
+          recoverable: true,
+          message: "屏幕连接未就绪，请重试",
+        });
       }
     };
 
@@ -398,7 +439,14 @@ export function NativeMetalStage({
       if (detail.type === "signal" && detail.message) {
         sendSignal(detail.message);
       } else if (detail.type === "error") {
-        fail(detail.error || "原生屏幕连接失败");
+        fail(
+          parseNativeScreenFailure({
+            error: detail.error,
+            code: detail.code,
+            recoverable: detail.recoverable,
+            fallbackImmediately: detail.fallbackImmediately,
+          }),
+        );
       } else if (detail.type === "status" && detail.status) {
         const next = detail.status;
         if (next.exitFullScreen === true) {
@@ -458,10 +506,20 @@ export function NativeMetalStage({
         audioMuted: !audioEnabledRef.current,
       })
     ) {
-      fail("原生屏幕组件不可用");
+      fail({
+        code: "native_unavailable",
+        recoverable: true,
+        fallbackImmediately: true,
+        message: "原生屏幕组件不可用",
+      });
     } else {
       connectTimer = setTimeout(
-        () => fail("原生视频直连超时"),
+        () =>
+          fail({
+            code: "transport_timeout",
+            recoverable: true,
+            message: "原生视频直连超时",
+          }),
         30_000,
       );
       void link
@@ -548,7 +606,18 @@ export function NativeMetalStage({
                 }
               },
               close: (reason) => {
-                if (alive) fail(reason || "屏幕连接已断开");
+                if (!alive) return;
+                if (reason === SCREEN_TAKEN) {
+                  fail({ code: "taken_over", recoverable: false, message: reason });
+                } else if (reason === SCREEN_IDLE) {
+                  fail({ code: "idle_timeout", recoverable: false, message: reason });
+                } else {
+                  fail({
+                    code: "transport_disconnected",
+                    recoverable: true,
+                    message: reason || "屏幕连接已断开",
+                  });
+                }
               },
             },
           );
@@ -622,8 +691,8 @@ export function NativeMetalStage({
       canControl: isLive,
       audioAvailable: nativeStatus.audioAvailable,
       audioMuted: nativeStatus.audioMuted,
-      taken: error === SCREEN_TAKEN,
-      idle: error === SCREEN_IDLE,
+      taken: failureCode === "taken_over" || error === SCREEN_TAKEN,
+      idle: failureCode === "idle_timeout" || error === SCREEN_IDLE,
       error: error ?? nativeStatus.controlError,
       telemetry: {
         engine: "metal",
@@ -651,6 +720,7 @@ export function NativeMetalStage({
     displays,
     dormant,
     error,
+    failureCode,
     nativeStatus,
     onStatusChange,
     retrying,

@@ -1,10 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
-import type {
-  ClientActions,
-  ClientState,
-  SessionView,
-  TaskRecords,
+import {
+  hasHostFeature,
+  isHostOutdated,
+  type ClientActions,
+  type ClientState,
+  type HostFeature,
+  type SessionView,
+  type TaskRecords,
 } from "@linkshell/client-core";
 import type {
   AgentInfo,
@@ -67,6 +70,8 @@ export interface ResolvedInspectorConnection {
   cwd?: string;
   agents: AgentInfo[];
   protocol: number;
+  hostOutdated: boolean;
+  hasFeature(feature: HostFeature): boolean;
   actions?: InspectorSessionActions;
 }
 
@@ -175,7 +180,12 @@ export function useInspectorConnection(params: {
 
   const effectiveCwd = cwd ?? session?.cwd;
   const agents = machine?.agents ?? EMPTY_AGENTS;
-  const protocol = machine?.protocol ?? 2;
+  const protocol = machine?.protocol ?? 0;
+  const hostOutdated = isHostOutdated(machine);
+  const hasFeature = useCallback(
+    (feature: HostFeature) => hasHostFeature(machine, feature),
+    [machine],
+  );
 
   const actions = useMemo<InspectorSessionActions | undefined>(() => {
     if (!connection || !sessionId) return undefined;
@@ -228,6 +238,8 @@ export function useInspectorConnection(params: {
     cwd: effectiveCwd,
     agents,
     protocol,
+    hostOutdated,
+    hasFeature,
     actions,
   };
 }

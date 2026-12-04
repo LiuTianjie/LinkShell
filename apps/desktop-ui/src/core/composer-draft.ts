@@ -1,7 +1,7 @@
 import { useCallback } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import type { ContentBlock } from "@linkshell/wire";
+import type { PendingSubmission } from "@linkshell/client-core";
 import { getDesktopLocale, translateDesktop } from "./i18n";
 import { STORAGE_KEYS, readLocal, saveLocal, subscribeStorageReady } from "./storage";
 
@@ -148,9 +148,65 @@ export const composerPastedDrafts = createStore<{
   },
 }));
 
+function pendingSubmissionStorageKey(key: string): string {
+  return `${key}:pendingSubmission`;
+}
+
+function readStoredPendingSubmission(key: string): PendingSubmission | undefined {
+  const raw = readLocal<unknown>(pendingSubmissionStorageKey(key), undefined);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const candidate = raw as Partial<PendingSubmission>;
+  if (
+    typeof candidate.clientMessageId !== "string" ||
+    !candidate.clientMessageId ||
+    typeof candidate.fingerprint !== "string" ||
+    typeof candidate.createdAt !== "number"
+  ) {
+    return undefined;
+  }
+  return {
+    clientMessageId: candidate.clientMessageId,
+    fingerprint: candidate.fingerprint,
+    createdAt: candidate.createdAt,
+  };
+}
+
+/**
+ * Per-draft U1 retry idempotency key store: retains `{ clientMessageId, fingerprint }`
+ * across failed attempts and session switches so unedited retries reuse the same ID.
+ */
+export const composerPendingSubmissions = createStore<{
+  entries: Record<string, PendingSubmission | undefined>;
+  read: (key: string) => PendingSubmission | undefined;
+  set: (key: string, submission: PendingSubmission | undefined) => void;
+  clear: (key: string) => void;
+  resetCache: () => void;
+}>((set, get) => ({
+  entries: {},
+  read: (key) => (key in get().entries ? get().entries[key] : readStoredPendingSubmission(key)),
+  set: (key, submission) => {
+    const current = get().read(key);
+    if (
+      current?.clientMessageId === submission?.clientMessageId &&
+      current?.fingerprint === submission?.fingerprint
+    ) {
+      return;
+    }
+    set((state) => ({ entries: { ...state.entries, [key]: submission } }));
+    try {
+      saveLocal(pendingSubmissionStorageKey(key), submission);
+    } catch {
+      // Storage quota must never block sending or retrying.
+    }
+  },
+  clear: (key) => get().set(key, undefined),
+  resetCache: () => set({ entries: {} }),
+}));
+
 subscribeStorageReady(() => {
   composerDrafts.getState().resetCache();
   composerPastedDrafts.getState().resetCache();
+  composerPendingSubmissions.getState().resetCache();
 });
 
 export function useComposerDraft(key: string) {
@@ -173,6 +229,16 @@ export function useComposerDraft(key: string) {
     () => composerPastedDrafts.getState().clear(key),
     [key],
   );
+  const pendingSubmission = useStore(composerPendingSubmissions, (state) => state.read(key));
+  const setPendingSubmission = useCallback(
+    (submission: PendingSubmission | undefined) =>
+      composerPendingSubmissions.getState().set(key, submission),
+    [key],
+  );
+  const clearPendingSubmission = useCallback(
+    () => composerPendingSubmissions.getState().clear(key),
+    [key],
+  );
   return {
     text,
     setText,
@@ -181,22 +247,8 @@ export function useComposerDraft(key: string) {
     pastedBlocks,
     setPastedBlocks,
     clearPastedBlocks,
+    pendingSubmission,
+    setPendingSubmission,
+    clearPendingSubmission,
   };
-}
-
-export interface PersistedOutboxItem {
-  id: string;
-  sessionId: string;
-  blocks: ContentBlock[];
-  createdAt: number;
-  error?: string;
-}
-
-export function readPersistedOutbox(computerKey: string): PersistedOutboxItem[] {
-  const raw = readLocal<unknown>(STORAGE_KEYS.outbox(computerKey), []);
-  return Array.isArray(raw) ? (raw as PersistedOutboxItem[]) : [];
-}
-
-export function savePersistedOutbox(computerKey: string, items: PersistedOutboxItem[]): void {
-  saveLocal(STORAGE_KEYS.outbox(computerKey), items.length > 0 ? items : undefined);
 }

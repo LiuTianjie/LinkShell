@@ -4,18 +4,28 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type JSX,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { downloadFile, downloadName, normalizeMarkdownForDisplay, staticHtmlPreview, isHtmlPath } from "@linkshell/client-core";
 import {
-  RPC_METHOD_NOT_FOUND,
-  RpcError,
-  type AgentInfo,
-  type MethodResult,
-} from "@linkshell/wire";
+  FileChangedWhileReadingError,
+  appendFileChunk,
+  downloadFile,
+  downloadName,
+  extractRpcErrorCode,
+  formatActionError,
+  hasHostFeature,
+  isFeatureUnsupportedError,
+  isHtmlPath,
+  isSameFileRevision,
+  normalizeMarkdownForDisplay,
+  readFileAtLine,
+  staticHtmlPreview,
+} from "@linkshell/client-core";
+import type { AgentInfo, MethodResult } from "@linkshell/wire";
 import {
   DESKTOP_LOCAL,
   desktopInvoke,
@@ -246,50 +256,12 @@ export async function openPathInExternalApp(params: {
 
 type FileReadResult = MethodResult<"fs.read">;
 
-/** Never join chunks from two different versions of a file. */
-export function appendFileChunk(
-  file: FileReadResult,
-  chunk: FileReadResult,
-): FileReadResult {
-  if (
-    file.kind !== "text" ||
-    chunk.kind !== "text" ||
-    chunk.path !== file.path ||
-    chunk.size !== file.size ||
-    chunk.modifiedAt !== file.modifiedAt ||
-    file.nextOffset === undefined ||
-    (chunk.nextOffset !== undefined && chunk.nextOffset <= file.nextOffset)
-  ) {
-    throw new FileChangedWhileReadingError();
-  }
-  return { ...chunk, text: (file.text ?? "") + (chunk.text ?? "") };
-}
-
-export class FileChangedWhileReadingError extends Error {
-  constructor() {
-    super("file changed while reading");
-  }
-}
-
-/** A line link must load enough bytes to reach the requested line before scrolling. */
-export async function readFileAtLine(
-  read: (offset?: number) => Promise<FileReadResult>,
-  line?: number,
-): Promise<FileReadResult> {
-  let file = await read();
-  let lines = file.text ? file.text.split("\n").length : 0;
-  while (
-    file.kind === "text" &&
-    line &&
-    lines <= line &&
-    file.nextOffset !== undefined
-  ) {
-    const chunk = await read(file.nextOffset);
-    lines += chunk.text ? chunk.text.split("\n").length - 1 : 0;
-    file = appendFileChunk(file, chunk);
-  }
-  return file;
-}
+export {
+  FileChangedWhileReadingError,
+  appendFileChunk,
+  isSameFileRevision,
+  readFileAtLine,
+};
 
 export async function triggerRemoteFileDownload(
   connection: Connection,
@@ -349,14 +321,12 @@ const SOURCE_LINE_HEIGHT_PX = 20;
 const SOURCE_OVERSCAN_LINES = 30;
 const DEFAULT_VIEWPORT_HEIGHT_PX = 600;
 
-function rpcAppCode(err: unknown): string | undefined {
-  return err instanceof RpcError ? err.appCode : undefined;
-}
-
-function isMethodMissing(err: unknown): boolean {
-  return (
-    err instanceof RpcError &&
-    (err.code === RPC_METHOD_NOT_FOUND || err.appCode === "host_outdated")
+function useConnectionMachine(connection?: Connection) {
+  return useSyncExternalStore(
+    (onStoreChange) =>
+      connection ? connection.store.subscribe(onStoreChange) : () => {},
+    () => connection?.store.getState().machine,
+    () => undefined,
   );
 }
 
@@ -392,7 +362,10 @@ export function FileViewerTabPanel({
   onBack,
 }: FileViewerTabPanelProps): JSX.Element {
   const targetPlatform = useConnectionTargetPlatform(connection);
-  const { t, ti, revealLabel, resolvedPlatform } = useInspectorI18n(targetPlatform);
+  const { locale, t, ti, revealLabel, resolvedPlatform } = useInspectorI18n(targetPlatform);
+  const machine = useConnectionMachine(connection);
+  const canManageFiles = hasHostFeature(machine, "fileManage");
+  const canSearchProjectFiles = hasHostFeature(machine, "projectFiles");
   const dialogs = useDialogs();
   const draftOwner = computerKey ?? "default";
   const draftTabId = tabId ?? `file:${filePath}`;
@@ -552,13 +525,18 @@ export function FileViewerTabPanel({
         setFileError(
           err instanceof FileChangedWhileReadingError
             ? ti("fileChangedWhileReading")
-            : err instanceof Error
-              ? err.message
-              : String(err),
+            : formatActionError(err, locale),
         );
         // A path from an agent can be stale; offer (never silently open) a same-named file.
         const baseName = basenameOfFilePath(effectivePath);
-        if (rpcAppCode(err) !== "not_found" || !cwd || !baseName) return;
+        if (
+          extractRpcErrorCode(err).appCode !== "not_found" ||
+          !cwd ||
+          !baseName ||
+          !canSearchProjectFiles
+        ) {
+          return;
+        }
         try {
           const searchRes = await connection.link.call("fs.projectFiles", {
             cwd,
@@ -587,12 +565,19 @@ export function FileViewerTabPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- Reload only when connection, online, target path or an explicit reload changes.
   }, [connection, online, effectivePath, cwd, reloadTick]);
 
+  const discardDraftAndReload = useCallback(() => {
+    setFileDraft(draftOwner, sessionId, draftTabId, undefined);
+    setEditing(false);
+    setReloadTick((n) => n + 1);
+  }, [draftOwner, draftTabId, sessionId]);
+
   const handleLoadMore = useCallback(async () => {
     if (!loadedFile || loadedFile.nextOffset === undefined || loadingMore) return;
     const seq = readSeqRef.current;
+    const expectedOffset = loadedFile.nextOffset;
     setLoadingMore(true);
     try {
-      const chunk = await readAt(loadedFile.path, loadedFile.nextOffset);
+      const chunk = await readAt(loadedFile.path, expectedOffset);
       if (seq !== readSeqRef.current) return;
       const merged = appendFileChunk(
         {
@@ -602,31 +587,29 @@ export function FileViewerTabPanel({
           kind: loadedFile.kind,
           text: loadedFile.text,
           truncated: loadedFile.truncated,
-          nextOffset: loadedFile.nextOffset,
+          nextOffset: expectedOffset,
         },
         chunk,
+        expectedOffset,
       );
       const next = toLoadedFile(merged);
       setLoadedFile(next);
       setDraftText(next.text);
     } catch (err) {
-      await dialogs.alert(
-        err instanceof FileChangedWhileReadingError
-          ? ti("fileChangedWhileReading")
-          : err instanceof Error
-            ? err.message
-            : String(err),
-      );
+      if (err instanceof FileChangedWhileReadingError) {
+        const reload = await dialogs.confirm(ti("fileChangedWhileReading"), {
+          confirmLabel: ti("reloadFile"),
+          cancelLabel: ti("cancel"),
+          destructive: false,
+        });
+        if (reload) discardDraftAndReload();
+      } else {
+        await dialogs.alert(formatActionError(err, locale));
+      }
     } finally {
       setLoadingMore(false);
     }
-  }, [dialogs, loadedFile, loadingMore, readAt, ti]);
-
-  const discardDraftAndReload = useCallback(() => {
-    setFileDraft(draftOwner, sessionId, draftTabId, undefined);
-    setEditing(false);
-    setReloadTick((n) => n + 1);
-  }, [draftOwner, draftTabId, sessionId]);
+  }, [dialogs, discardDraftAndReload, loadedFile, loadingMore, locale, readAt, ti]);
 
   const handleReload = useCallback(async () => {
     if (isDirty) {
@@ -732,7 +715,7 @@ export function FileViewerTabPanel({
         });
         finishSave(text, result);
       } catch (err) {
-        if (rpcAppCode(err) === "conflict") {
+        if (extractRpcErrorCode(err).appCode === "conflict") {
           const choice = await dialogs.choose(
             ti("saveConflictBody", { path: toRepoRelativePath(loadedFile.path, cwd) }),
             [
@@ -750,7 +733,7 @@ export function FileViewerTabPanel({
           }
           return;
         }
-        if (isMethodMissing(err)) {
+        if (isFeatureUnsupportedError(err)) {
           if (await saveThroughAgentEditor(loadedFile.path, text)) {
             finishSave(text);
           } else {
@@ -759,7 +742,7 @@ export function FileViewerTabPanel({
           }
           return;
         }
-        await dialogs.alert(err instanceof Error ? err.message : String(err));
+        await dialogs.alert(formatActionError(err, locale));
       } finally {
         savingRef.current = false;
         setSaving(false);
@@ -773,6 +756,7 @@ export function FileViewerTabPanel({
       draftText,
       finishSave,
       loadedFile,
+      locale,
       saveThroughAgentEditor,
       ti,
     ],
@@ -801,10 +785,10 @@ export function FileViewerTabPanel({
           onOpenTerminalAt,
         });
       } catch (err) {
-        await dialogs.alert(err instanceof Error ? err.message : String(err));
+        await dialogs.alert(formatActionError(err, locale));
       }
     },
-    [connection, dialogs, onOpenTerminalAt],
+    [connection, dialogs, locale, onOpenTerminalAt],
   );
 
   const handleDownload = useCallback(
@@ -813,10 +797,10 @@ export function FileViewerTabPanel({
       try {
         await triggerRemoteFileDownload(connection, targetPath);
       } catch (err) {
-        await dialogs.alert(err instanceof Error ? err.message : String(err));
+        await dialogs.alert(formatActionError(err, locale));
       }
     },
-    [connection, dialogs],
+    [connection, dialogs, locale],
   );
 
   const handlePromptJumpToLine = useCallback(async () => {
@@ -950,7 +934,7 @@ export function FileViewerTabPanel({
   }, [activePath, cwd]);
 
   const handleRenameFile = useCallback(async () => {
-    if (!connection || !online || !activePath) return;
+    if (!connection || !online || !activePath || !canManageFiles) return;
     const currentName = basenameOfFilePath(activePath);
     const nextName = await dialogs.prompt(ti("renamePrompt"), {
       title: ti("rename"),
@@ -992,12 +976,12 @@ export function FileViewerTabPanel({
       setLoadedFile((prev) => (prev ? { ...prev, path: actualTo } : prev));
       window.dispatchEvent(new CustomEvent(INSPECTOR_FILES_CHANGED_EVENT));
     } catch (err) {
-      await dialogs.alert(err instanceof Error ? err.message : String(err));
+      await dialogs.alert(formatActionError(err, locale));
     }
-  }, [activePath, computerKey, connection, dialogs, draftOwner, draftTabId, isDirty, online, sessionId, ti]);
+  }, [activePath, canManageFiles, computerKey, connection, dialogs, draftOwner, draftTabId, isDirty, locale, online, sessionId, ti]);
 
   const handleDeleteFile = useCallback(async () => {
-    if (!connection || !online || !activePath) return;
+    if (!connection || !online || !activePath || !canManageFiles) return;
     const currentName = basenameOfFilePath(activePath);
     const owner = computerKey ?? connection.computer.key ?? "default";
     const hasUnsaved = isDirty || findDirtyFileTabsForPath(owner, activePath).length > 0;
@@ -1022,9 +1006,9 @@ export function FileViewerTabPanel({
       window.dispatchEvent(new CustomEvent(INSPECTOR_FILES_CHANGED_EVENT));
       onBack?.();
     } catch (err) {
-      await dialogs.alert(err instanceof Error ? err.message : String(err));
+      await dialogs.alert(formatActionError(err, locale));
     }
-  }, [activePath, computerKey, connection, dialogs, draftOwner, draftTabId, isDirty, onBack, online, sessionId, ti]);
+  }, [activePath, canManageFiles, computerKey, connection, dialogs, draftOwner, draftTabId, isDirty, locale, onBack, online, sessionId, ti]);
 
   const loadMoreBanner =
     loadedFile?.kind === "text" && loadedFile.nextOffset !== undefined ? (
@@ -1285,7 +1269,7 @@ export function FileViewerTabPanel({
             <MenuSeparator />
             <MenuItem
               icon="edit"
-              disabled={!online || !connection}
+              disabled={!online || !connection || !canManageFiles}
               onSelect={() => {
                 void handleRenameFile();
               }}
@@ -1295,7 +1279,7 @@ export function FileViewerTabPanel({
             <MenuItem
               icon="trash"
               destructive
-              disabled={!online || !connection}
+              disabled={!online || !connection || !canManageFiles}
               onSelect={() => {
                 void handleDeleteFile();
               }}
@@ -1316,22 +1300,34 @@ export function FileViewerTabPanel({
             title={displayRelPath}
             description={fileError}
             actions={
-              alternatePath && computerKey ? (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  leadingIcon="file-code"
-                  onClick={() =>
-                    openFileTabInInspector(computerKey, sessionId, alternatePath, {
-                      openPanel: true,
-                    })
-                  }
-                >
-                  {ti("openOtherFile", {
-                    path: toRepoRelativePath(alternatePath, cwd),
-                  })}
-                </Button>
-              ) : undefined
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+                {online ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    leadingIcon="refresh"
+                    onClick={() => discardDraftAndReload()}
+                  >
+                    {ti("reloadFile")}
+                  </Button>
+                ) : null}
+                {alternatePath && computerKey ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    leadingIcon="file-code"
+                    onClick={() =>
+                      openFileTabInInspector(computerKey, sessionId, alternatePath, {
+                        openPanel: true,
+                      })
+                    }
+                  >
+                    {ti("openOtherFile", {
+                      path: toRepoRelativePath(alternatePath, cwd),
+                    })}
+                  </Button>
+                ) : null}
+              </div>
             }
           />
         ) : !loadedFile ? (

@@ -1,6 +1,11 @@
 import "@xterm/xterm/css/xterm.css";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal as Xterm } from "@xterm/xterm";
+import {
+  MAX_ATTACHMENT_BYTES,
+  hasHostFeature,
+  uploadAttachmentBase64,
+} from "@linkshell/client-core";
 import { toBase64, type TerminalInfo } from "@linkshell/wire";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import type { Connection } from "../../core/connections";
@@ -450,7 +455,7 @@ export interface TerminalUploadResult {
   skipped: string[];
 }
 
-export const MAX_TERMINAL_UPLOAD_BYTES = 20 * 1024 * 1024;
+export const MAX_TERMINAL_UPLOAD_BYTES = MAX_ATTACHMENT_BYTES;
 
 function terminalEnded(info: TerminalInfo | undefined): boolean {
   return Boolean(info && (info.exitCode != null || info.interrupted));
@@ -725,10 +730,11 @@ export class TerminalStageController {
     const conn = this.connection;
     if (!conn) return undefined;
 
-    const protocol = conn.store.getState().machine?.protocol ?? 2;
+    const machine = conn.store.getState().machine;
+    const supportsSessionTerminals = hasHostFeature(machine, "sessionTerminals");
     const res = await conn.link.call("terminals.create", {
       cwd: opts?.cwd,
-      sessionId: protocol >= 2 ? opts?.sessionId : undefined,
+      sessionId: supportsSessionTerminals ? opts?.sessionId : undefined,
       command: opts?.command,
       cols: 80,
       rows: 24,
@@ -866,10 +872,12 @@ export class TerminalStageController {
         continue;
       }
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const uploaded = await conn.link.call("fs.upload", {
+      const uploaded = await uploadAttachmentBase64({
         dir,
         name: file.name,
-        data: toBase64(bytes),
+        base64: toBase64(bytes),
+        callUpload: (params, timeoutMs) =>
+          conn.link.call("fs.upload", params, timeoutMs),
       });
       uploadedPaths.push(shellQuotePath(uploaded.path, targetPlatform));
     }

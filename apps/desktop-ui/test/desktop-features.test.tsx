@@ -111,7 +111,7 @@ function makeMockConnection(
       arch: "arm64",
       homedir: "/Users/alice",
       home: "/Users/alice",
-      protocolVersion: 3,
+      protocol: 5,
     },
     agents: [],
     sessions: {},

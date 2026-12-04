@@ -1,7 +1,20 @@
 import { createElement, useEffect, useState, type ReactNode } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import type { HostLink, HostStreams } from "@linkshell/client-core";
+import {
+  DEFAULT_NATIVE_SCREEN_AUTO_RETRIES,
+  SCREEN_IDLE_MESSAGE,
+  SCREEN_TAKEN_MESSAGE,
+  evaluateNativeScreenFailure,
+  isScreenFailureCode,
+  normalizeLegacyScreenError,
+  parseNativeScreenFailure,
+  type HostLink,
+  type HostStreams,
+  type NativeScreenFailureAction,
+  type ScreenFailureCode,
+  type ScreenFailureReason,
+} from "@linkshell/client-core";
 import {
   DESKTOP_FULLSCREEN_EVENT,
   DESKTOP_NATIVE_SCREEN_EVENT,
@@ -16,14 +29,23 @@ import { STORAGE_KEYS, readLocal, saveLocal, subscribeStorageReady } from "./sto
 import { ScreenAudioPlayer } from "./screen-audio";
 import { openWebSocket } from "./transport";
 
-export { DESKTOP_FULLSCREEN_EVENT };
+export {
+  DESKTOP_FULLSCREEN_EVENT,
+  evaluateNativeScreenFailure,
+  isScreenFailureCode,
+  normalizeLegacyScreenError,
+  parseNativeScreenFailure,
+  type NativeScreenFailureAction,
+  type ScreenFailureCode,
+  type ScreenFailureReason,
+};
 export * from "./screen-input";
 import type { Modifier, ScreenInput } from "./screen-input";
 export const NATIVE_SCREEN_EVENT = DESKTOP_NATIVE_SCREEN_EVENT;
-export const SCREEN_TAKEN = "屏幕画面被另一台设备接手了";
-export const SCREEN_IDLE = "长时间没有操作，画面已断开";
+export const SCREEN_TAKEN = SCREEN_TAKEN_MESSAGE;
+export const SCREEN_IDLE = SCREEN_IDLE_MESSAGE;
 export const SCREEN_RETAIN_MS = 120_000;
-export const AUTO_RETRIES = 2;
+export const AUTO_RETRIES = DEFAULT_NATIVE_SCREEN_AUTO_RETRIES;
 export const RETRIES_EARNED_MS = 10_000;
 export const PAUSE_ACK_MS = 2_000;
 export const CAPABILITIES_WAIT_MS = 10_000;
@@ -464,6 +486,9 @@ export interface NativeScreenEvent {
   message?: Record<string, unknown>;
   status?: NativeScreenStatus;
   error?: string;
+  code?: ScreenFailureCode | string;
+  recoverable?: boolean;
+  fallbackImmediately?: boolean;
 }
 
 export function postNativeScreen(
@@ -581,22 +606,20 @@ export function screenRate(preferred: string, displayFps: number | undefined): s
  * Chromium leaves `detail` at 0 on pointer events, so double- and triple-clicks are counted here
  * (the remote's click state is what makes a double-click open a file or select a word).
  */
-export type FailureAction = "dormant" | "retry" | "fallback" | "show";
+export type FailureAction = NativeScreenFailureAction;
 
+/**
+ * Evaluates retry/fallback policy for native screen failures (S2).
+ * Accepts structured `ScreenFailureReason` objects directly or normalizes legacy string-only
+ * errors via `@linkshell/client-core` so `rtc_unsupported_fallback` hands off immediately.
+ */
 export function nativeSessionPolicy(
-  message: string,
-  state: { paused: boolean; retries: number; canFallBack: boolean },
+  input: string | ScreenFailureReason,
+  state: { paused: boolean; retries: number; canFallBack: boolean; maxRetries?: number },
 ): FailureAction {
-  if (state.paused) return "dormant";
-  // Another device took the screen, or the host ended an unused relayed picture: reconnecting
-  // on our own would take it back from that device, or undo the saving every few minutes.
-  if (message === SCREEN_TAKEN || message === SCREEN_IDLE) return "show";
-  if (/不支持|不可用|权限|更新 LinkShell/.test(message)) return "show";
-  if (state.retries < AUTO_RETRIES) return "retry";
-  if (state.canFallBack && /直连|超时|网络|无法建立|中断|断开/.test(message)) {
-    return "fallback";
-  }
-  return "show";
+  const failure =
+    typeof input === "string" ? normalizeLegacyScreenError(input) : input;
+  return evaluateNativeScreenFailure(failure, state);
 }
 
 export function targetChanged(
