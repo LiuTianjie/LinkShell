@@ -212,17 +212,19 @@ bool ScreenSession::Open(const json& request) {
     return false;
   }
 
-  display_ = *chosen;
-  auto [pw, ph] = ComputePictureSize(display_.width, display_.height, max_width_);
+  requested_display_ = *chosen;
+  requested_screen_ = requested_display_.screen;
+  auto [pw, ph] = ComputePictureSize(requested_display_.width, requested_display_.height, max_width_);
   pic_w_ = pw;
   pic_h_ = ph;
-  frame_rate_ = fixed_fps_.value_or(tuning::FullRate(max_fps_, display_.refresh_hz));
+  requested_target_ = MakeCaptureTarget(requested_display_, pic_w_, pic_h_);
+  frame_rate_ = fixed_fps_.value_or(tuning::FullRate(max_fps_, requested_display_.refresh_hz));
   if (!fixed_fps_ && frame_rate_ > 30) {
     fps_ctrl_ = std::make_unique<FrameRateController>(frame_rate_, frame_rate_ > 60 ? 60 : 30, 30);
   }
 
   awake_ = std::make_unique<AwakeGuard>();
-  input_->SetDisplay(display_);
+  input_->SetSuspended(true);
 
   useless_host_ips_ = CollectUselessHostAddresses();
   dropped_candidates_.store(0);
@@ -325,10 +327,15 @@ bool ScreenSession::Open(const json& request) {
 
   // Start GPU capture immediately so the first frame is ready the instant ICE connects.
   std::string cap_err;
-  if (!source_->StartDisplay(display_, pic_w_, pic_h_, frame_rate_, &cap_err)) {
+  if (!source_->StartDisplay(requested_display_, requested_target_.pic_w, requested_target_.pic_h, frame_rate_, &cap_err)) {
     Fail("屏幕捕获启动失败：" + cap_err);
     return false;
   }
+  active_display_ = requested_display_;
+  active_capture_target_ = requested_target_;
+  capture_active_ = true;
+  input_->SetDisplay(active_display_);
+  input_->SetSuspended(false);
 
   if (audio_enabled_) {
     audio_ = std::make_unique<AudioCapturer>(
@@ -337,10 +344,10 @@ bool ScreenSession::Open(const json& request) {
     audio_->Start();
   }
 
-  ipc_->Log("capturing display " + std::to_string(display_.screen) + " (" +
-            std::to_string(display_.width) + "x" + std::to_string(display_.height) + "@" +
-            std::to_string(display_.refresh_hz) + "Hz) as " +
-            std::to_string(pic_w_) + "x" + std::to_string(pic_h_) + " at " +
+  ipc_->Log("capturing display " + std::to_string(active_display_.screen) + " (" +
+            std::to_string(active_display_.width) + "x" + std::to_string(active_display_.height) + "@" +
+            std::to_string(active_display_.refresh_hz) + "Hz) as " +
+            std::to_string(active_capture_target_.pic_w) + "x" + std::to_string(active_capture_target_.pic_h) + " at " +
             std::to_string(frame_rate_) + " fps (codec=" + wanted_codec_ + ")");
 
   CreateOffer(false);
@@ -348,8 +355,21 @@ bool ScreenSession::Open(const json& request) {
   return true;
 }
 
+CaptureTarget ScreenSession::MakeCaptureTarget(const DisplayInfo& display, int pic_w, int pic_h) {
+  return CaptureTarget{
+      display.screen,
+      pic_w,
+      pic_h,
+      display.width,
+      display.height,
+      display.has_active_monitor,
+  };
+}
+
 int ScreenSession::CurrentCeilingBps() const {
-  int base = eased_bps_.value_or(tuning::MaxBitrateBps(pic_w_, pic_h_, frame_rate_));
+  const int w = capture_active_ ? active_capture_target_.pic_w : pic_w_;
+  const int h = capture_active_ ? active_capture_target_.pic_h : pic_h_;
+  int base = eased_bps_.value_or(tuning::MaxBitrateBps(w, h, frame_rate_));
   return relayed_ ? std::min(base, relay_kbps_ * 1000) : base;
 }
 
@@ -457,12 +477,22 @@ void ScreenSession::HandleIce(const json& msg) {
 }
 
 void ScreenSession::HandleConfigure(const json& msg) {
-  if (closed_.load()) return;
+  int fallback_screen = 0;
+  int fallback_max_w = tuning::kDefaultMaxWidth;
+  int fallback_max_fps = tuning::kFullFps;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (closed_.load()) return;
+    fallback_screen = requested_screen_;
+    fallback_max_w = max_width_;
+    fallback_max_fps = max_fps_;
+  }
+
   int req_id = msg.value("requestId", 0);
-  int next_screen = msg.value("screen", requested_screen_);
-  int next_max_w = std::clamp(msg.value("maxWidth", max_width_), tuning::kNarrowestPicture, tuning::kWidestPicture);
-  int next_max_fps = msg.value("maxFps", max_fps_);
-  if (next_max_fps != 30 && next_max_fps != 60 && next_max_fps != 120) next_max_fps = max_fps_;
+  int next_screen = msg.value("screen", fallback_screen);
+  int next_max_w = std::clamp(msg.value("maxWidth", fallback_max_w), tuning::kNarrowestPicture, tuning::kWidestPicture);
+  int next_max_fps = msg.value("maxFps", fallback_max_fps);
+  if (next_max_fps != 30 && next_max_fps != 60 && next_max_fps != 120) next_max_fps = fallback_max_fps;
   bool next_paused = msg.value("paused", false);
   std::optional<int64_t> next_gen;
   if (msg.contains("inputGeneration") && msg["inputGeneration"].is_number_integer()) {
@@ -470,60 +500,66 @@ void ScreenSession::HandleConfigure(const json& msg) {
   }
 
   auto chosen = FindDisplay(next_screen);
-  if (!chosen) {
+  if (!chosen || chosen->screen != next_screen) {
     ipc_->Emit({{"t", "rtc.configure.error"}, {"v", viewer_id_}, {"requestId", req_id}, {"message", "所选显示器已断开"}});
     return;
   }
 
   std::lock_guard<std::mutex> lock(mu_);
+  if (closed_.load() || !source_) return;
+
   input_->SetSuspended(true);
   input_->ReleaseAll();
 
-  const int prev_screen = requested_screen_;
-  const int prev_pic_w = pic_w_;
-  const int prev_pic_h = pic_h_;
-  const int prev_disp_w = display_.width;
-  const int prev_disp_h = display_.height;
-  const bool prev_active_mon = display_.has_active_monitor;
+  const auto [next_pic_w, next_pic_h] = ComputePictureSize(chosen->width, chosen->height, next_max_w);
+  const CaptureTarget next_target = MakeCaptureTarget(*chosen, next_pic_w, next_pic_h);
+  const int next_frame_rate = fixed_fps_.value_or(tuning::FullRate(next_max_fps, chosen->refresh_hz));
 
   requested_screen_ = next_screen;
   max_width_ = next_max_w;
   max_fps_ = next_max_fps;
-  display_ = *chosen;
-  auto [pw, ph] = ComputePictureSize(display_.width, display_.height, max_width_);
-  pic_w_ = pw;
-  pic_h_ = ph;
-  frame_rate_ = fixed_fps_.value_or(tuning::FullRate(max_fps_, display_.refresh_hz));
+  requested_display_ = *chosen;
+  requested_target_ = next_target;
+  pic_w_ = next_pic_w;
+  pic_h_ = next_pic_h;
+  frame_rate_ = next_frame_rate;
   fps_ctrl_ = (!fixed_fps_ && frame_rate_ > 30)
                   ? std::make_unique<FrameRateController>(frame_rate_, frame_rate_ > 60 ? 60 : 30, 30)
                   : nullptr;
   eased_bps_.reset();
   has_prev_stats_ = false;
 
-  input_->SetDisplay(display_);
-  input_->SetGeneration(next_gen);
-
-  const bool geometry_changed = (prev_screen != requested_screen_ || prev_pic_w != pic_w_ || prev_pic_h != pic_h_ ||
-                                 prev_disp_w != display_.width || prev_disp_h != display_.height ||
-                                 prev_active_mon != display_.has_active_monitor);
-
-  paused_.store(next_paused);
   if (next_paused) {
+    // Do NOT mutate active_capture_target_, active_display_, or input target while paused:
+    // the underlying capture worker still belongs to the previously active display until resume.
+    paused_.store(true);
     source_->SetPaused(true);
     awake_.reset();
   } else {
-    awake_ = std::make_unique<AwakeGuard>();
-    if (geometry_changed) {
+    const bool needs_restart = !capture_active_ || active_capture_target_ != requested_target_;
+    if (needs_restart) {
+      // Mark capture paused/inactive before restarting so async callbacks cannot resend
+      // frames or poll cursor coordinates against a stale display while switching.
+      paused_.store(true);
+      capture_active_ = false;
       std::string cap_err;
-      if (!source_->StartDisplay(display_, pic_w_, pic_h_, frame_rate_, &cap_err)) {
+      if (!source_->StartDisplay(requested_display_, requested_target_.pic_w, requested_target_.pic_h, frame_rate_, &cap_err)) {
+        awake_.reset();
         ipc_->Emit({{"t", "rtc.configure.error"}, {"v", viewer_id_}, {"requestId", req_id}, {"message", "屏幕捕获失败：" + cap_err}});
         return;
       }
+      active_display_ = requested_display_;
+      active_capture_target_ = requested_target_;
+      capture_active_ = true;
     } else {
       source_->SetTargetFps(frame_rate_);
       source_->SetPaused(false);
       source_->ResendLatest();
     }
+    paused_.store(false);
+    awake_ = std::make_unique<AwakeGuard>();
+    input_->SetDisplay(active_display_);
+    input_->SetGeneration(next_gen);
     ApplySenderParameters();
     input_->SetSuspended(false);
   }
@@ -532,9 +568,9 @@ void ScreenSession::HandleConfigure(const json& msg) {
       {"t", "rtc.configured"},
       {"v", viewer_id_},
       {"requestId", req_id},
-      {"screen", requested_screen_},
-      {"width", pic_w_},
-      {"height", pic_h_},
+      {"screen", requested_target_.screen},
+      {"width", requested_target_.pic_w},
+      {"height", requested_target_.pic_h},
       {"maxFps", max_fps_},
       {"paused", next_paused},
   };
@@ -788,8 +824,10 @@ void ScreenSession::OnStats(const webrtc::scoped_refptr<const webrtc::RTCStatsRe
     // Judge adaptive frame rate (120 -> 60 -> 30 fps without tearing down encoder).
     if (fps_ctrl_) {
       double captured = static_cast<double>(source_->ConsumeCapturedFrames());
-      if (sent_w > 0 && sent_h > 0 && pic_w_ > 0 && pic_h_ > 0) {
-        sent_share = static_cast<double>(sent_w * sent_h) / static_cast<double>(pic_w_ * pic_h_);
+      const int active_w = capture_active_ ? active_capture_target_.pic_w : pic_w_;
+      const int active_h = capture_active_ ? active_capture_target_.pic_h : pic_h_;
+      if (sent_w > 0 && sent_h > 0 && active_w > 0 && active_h > 0) {
+        sent_share = static_cast<double>(sent_w * sent_h) / static_cast<double>(active_w * active_h);
       }
       FrameRateController::Second fr_sec{captured, encoded_fps, sent_share, limitation, avail_bps, send_delay_ms};
       auto verdict = fps_ctrl_->Judge(fr_sec);
@@ -813,8 +851,8 @@ void ScreenSession::OnStats(const webrtc::scoped_refptr<const webrtc::RTCStatsRe
   json stats = {
       {"t", "rtc.stats"},
       {"v", viewer_id_},
-      {"width", sent_w > 0 ? sent_w : pic_w_},
-      {"height", sent_h > 0 ? sent_h : pic_h_},
+      {"width", sent_w > 0 ? sent_w : (capture_active_ ? active_capture_target_.pic_w : pic_w_)},
+      {"height", sent_h > 0 ? sent_h : (capture_active_ ? active_capture_target_.pic_h : pic_h_)},
       {"fps", encoded_fps.value_or(0.0)},
       {"bitrateKbps", bitrate_kbps},
       {"encoder", encoder_impl},
@@ -916,6 +954,7 @@ void ScreenSession::Close() {
     pc = std::move(pc_);
     pc_ = nullptr;
     transceiver_ = nullptr;
+    capture_active_ = false;
   }
   for (auto& ch : channels) {
     if (ch) {

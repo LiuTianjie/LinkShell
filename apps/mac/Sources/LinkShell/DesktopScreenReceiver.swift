@@ -4,13 +4,205 @@ import Foundation
 import QuartzCore
 import WebRTC
 
+/// Structured failure emitted by the native macOS screen receiver (S2).
+/// `code` matches `@linkshell/client-core`'s `ScreenFailureCode` verbatim so Desktop UI
+/// can choose retry, immediate compatible-stream fallback, or terminal display without
+/// matching Chinese error copy.
+struct DesktopScreenFailure: Equatable {
+  enum Code {
+    static let rtcUnsupportedFallback = "rtc_unsupported_fallback"
+    static let decoderUnsupported = "decoder_unsupported"
+    static let transportTimeout = "transport_timeout"
+    static let transportDisconnected = "transport_disconnected"
+    static let negotiationFailed = "negotiation_failed"
+    static let configFailed = "config_failed"
+    static let takenOver = "taken_over"
+    static let idleTimeout = "idle_timeout"
+    static let permissionDenied = "permission_denied"
+    static let hostOutdated = "host_outdated"
+    static let nativeUnavailable = "native_unavailable"
+    static let unknown = "unknown"
+
+    static let all: Set<String> = [
+      rtcUnsupportedFallback,
+      decoderUnsupported,
+      transportTimeout,
+      transportDisconnected,
+      negotiationFailed,
+      configFailed,
+      takenOver,
+      idleTimeout,
+      permissionDenied,
+      hostOutdated,
+      nativeUnavailable,
+      unknown,
+    ]
+  }
+
+  static let takenMessage = "屏幕画面被另一台设备接手了"
+  static let idleMessage = "长时间没有操作，画面已断开"
+  static let defaultMessage = "原生屏幕连接失败"
+  static let defaultRtcOffMessage = "此电脑或网络暂不支持原生视频直连，请检查网络后重新连接"
+  static let defaultConfigMessage = "电脑未能应用画面设置，请重新连接"
+
+  let code: String
+  let recoverable: Bool
+  let fallbackImmediately: Bool
+  let message: String
+
+  init(code: String, recoverable: Bool, fallbackImmediately: Bool = false, message: String) {
+    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.code = Code.all.contains(code) ? code : Code.unknown
+    self.recoverable = recoverable
+    self.fallbackImmediately = fallbackImmediately
+    self.message = trimmed.isEmpty ? Self.defaultMessage : String(trimmed.prefix(2048))
+  }
+
+  /// Fields merged into `linkshell-native-screen` error events (preserves `"error": String`).
+  var ipcPayload: [String: Any] {
+    [
+      "error": message,
+      "code": code,
+      "recoverable": recoverable,
+      "fallbackImmediately": fallbackImmediately,
+    ]
+  }
+
+  /// Full IPC error event emitted by `DesktopMedia` over stdout pipe.
+  var ipcEvent: [String: Any] {
+    [
+      "type": "error",
+      "error": message,
+      "code": code,
+      "recoverable": recoverable,
+      "fallbackImmediately": fallbackImmediately,
+    ]
+  }
+
+  static func defaults(for code: String) -> (recoverable: Bool, fallbackImmediately: Bool) {
+    let recoverable = ![Code.takenOver, Code.idleTimeout, Code.permissionDenied, Code.hostOutdated].contains(code)
+    let fallbackImmediately = [Code.rtcUnsupportedFallback, Code.decoderUnsupported, Code.nativeUnavailable].contains(code)
+    return (recoverable, fallbackImmediately)
+  }
+
+  static func fromRtcOff(_ rtc: [String: Any]) -> DesktopScreenFailure {
+    let rawMessage = (rtc["message"] as? String) ?? (rtc["error"] as? String)
+    let trimmed = rawMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let message = trimmed.isEmpty ? Self.defaultRtcOffMessage : String(trimmed.prefix(2048))
+    let recoverable = DesktopScreenBridge.boolean(rtc["recoverable"]) ?? true
+    let fallbackImmediately = DesktopScreenBridge.boolean(rtc["fallbackImmediately"]) ?? true
+    return DesktopScreenFailure(
+      code: Code.rtcUnsupportedFallback,
+      recoverable: recoverable,
+      fallbackImmediately: fallbackImmediately,
+      message: message
+    )
+  }
+
+  static func fromHostError(_ payload: [String: Any]) -> DesktopScreenFailure {
+    let rawMessage = (payload["error"] as? String) ?? (payload["message"] as? String) ?? Self.defaultMessage
+    let trimmed = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+    let message = trimmed.isEmpty ? Self.defaultMessage : String(trimmed.prefix(2048))
+    if let rawCode = (payload["code"] as? String) ?? (payload["reason"] as? String), Code.all.contains(rawCode) {
+      let defaults = Self.defaults(for: rawCode)
+      return DesktopScreenFailure(
+        code: rawCode,
+        recoverable: DesktopScreenBridge.boolean(payload["recoverable"]) ?? defaults.recoverable,
+        fallbackImmediately: DesktopScreenBridge.boolean(payload["fallbackImmediately"]) ?? defaults.fallbackImmediately,
+        message: message
+      )
+    }
+    return classifyLegacyMessage(message)
+  }
+
+  static func fromSessionError(_ session: [String: Any]) -> DesktopScreenFailure {
+    let rawMessage = (session["error"] as? String) ?? (session["message"] as? String) ?? Self.defaultConfigMessage
+    let trimmed = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+    let message = trimmed.isEmpty ? Self.defaultConfigMessage : String(trimmed.prefix(2048))
+    if let rawCode = (session["code"] as? String) ?? (session["reason"] as? String), Code.all.contains(rawCode) {
+      let defaults = Self.defaults(for: rawCode)
+      return DesktopScreenFailure(
+        code: rawCode,
+        recoverable: DesktopScreenBridge.boolean(session["recoverable"]) ?? defaults.recoverable,
+        fallbackImmediately: DesktopScreenBridge.boolean(session["fallbackImmediately"]) ?? defaults.fallbackImmediately,
+        message: message
+      )
+    }
+    return DesktopScreenFailure(
+      code: Code.configFailed,
+      recoverable: true,
+      fallbackImmediately: false,
+      message: message
+    )
+  }
+
+  static func fromDecoderError(_ message: String) -> DesktopScreenFailure {
+    DesktopScreenFailure(
+      code: Code.decoderUnsupported,
+      recoverable: true,
+      fallbackImmediately: true,
+      message: message
+    )
+  }
+
+  static func fromSurfaceError(_ message: String) -> DesktopScreenFailure {
+    let isDecoder = message.contains("硬件解码") || message.contains("像素格式")
+    return DesktopScreenFailure(
+      code: isDecoder ? Code.decoderUnsupported : Code.nativeUnavailable,
+      recoverable: true,
+      fallbackImmediately: true,
+      message: message
+    )
+  }
+
+  static func fromIpcPayload(_ payload: [String: Any]) -> DesktopScreenFailure {
+    fromHostError(payload)
+  }
+
+  static func classifyLegacyMessage(_ rawMessage: String) -> DesktopScreenFailure {
+    let trimmed = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+    let message = trimmed.isEmpty ? Self.defaultMessage : String(trimmed.prefix(2048))
+    if message == Self.takenMessage {
+      return DesktopScreenFailure(code: Code.takenOver, recoverable: false, fallbackImmediately: false, message: message)
+    }
+    if message == Self.idleMessage {
+      return DesktopScreenFailure(code: Code.idleTimeout, recoverable: false, fallbackImmediately: false, message: message)
+    }
+    if message.contains("暂不支持原生视频直连") {
+      return DesktopScreenFailure(code: Code.rtcUnsupportedFallback, recoverable: true, fallbackImmediately: true, message: message)
+    }
+    if message.contains("硬件解码") || message.contains("硬件像素格式") {
+      return DesktopScreenFailure(code: Code.decoderUnsupported, recoverable: true, fallbackImmediately: true, message: message)
+    }
+    if message.contains("原生屏幕组件不可用") || message.contains("Metal") {
+      return DesktopScreenFailure(code: Code.nativeUnavailable, recoverable: true, fallbackImmediately: true, message: message)
+    }
+    if message.contains("权限") || message.contains("录制屏幕") || message.contains("录屏") {
+      return DesktopScreenFailure(code: Code.permissionDenied, recoverable: false, fallbackImmediately: false, message: message)
+    }
+    if message.contains("更新 LinkShell") {
+      return DesktopScreenFailure(code: Code.hostOutdated, recoverable: false, fallbackImmediately: false, message: message)
+    }
+    if message.contains("不支持") || message.contains("不可用") {
+      return DesktopScreenFailure(code: Code.unknown, recoverable: false, fallbackImmediately: false, message: message)
+    }
+    if message.contains("超时") {
+      return DesktopScreenFailure(code: Code.transportTimeout, recoverable: true, fallbackImmediately: false, message: message)
+    }
+    if message.contains("直连") || message.contains("网络") || message.contains("无法建立") || message.contains("中断") || message.contains("断开") {
+      return DesktopScreenFailure(code: Code.transportDisconnected, recoverable: true, fallbackImmediately: false, message: message)
+    }
+    return DesktopScreenFailure(code: Code.unknown, recoverable: true, fallbackImmediately: false, message: message)
+  }
+}
+
 /// Only negotiation crosses WebKit. The peer owns native media and input for one screen mount.
 final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
   private let queue = DispatchQueue(label: "linkshell.desktop.screen", qos: .userInteractive)
   private let surface: DesktopScreenOutput
   private let onSignal: ([String: Any]) -> Void
   private let onStatus: ([String: Any]) -> Void
-  private let onFailure: (String) -> Void
+  private let onFailure: (DesktopScreenFailure) -> Void
   private var factory: RTCPeerConnectionFactory?
   private var peer: RTCPeerConnection?
   private var track: RTCVideoTrack?
@@ -50,15 +242,17 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
   /// Create on the main thread, where the surface lives. All supplied callbacks return there.
   init(surface: DesktopScreenOutput, smooth: Bool = false, preferH264: Bool = false, audioMuted: Bool = false,
        audioOutputEnabled: Bool = true, onSignal: @escaping ([String: Any]) -> Void,
-       onStatus: @escaping ([String: Any]) -> Void, onFailure: @escaping (String) -> Void) {
+       onStatus: @escaping ([String: Any]) -> Void, onScreenFailure: @escaping (DesktopScreenFailure) -> Void) {
     self.surface = surface; self.smooth = smooth; self.preferH264 = preferH264
     self.audioMuted = audioMuted
     self.audioPlayer = ScreenAudioPlayer(muted: audioMuted, outputEnabled: audioOutputEnabled)
-    self.onSignal = onSignal; self.onStatus = onStatus; self.onFailure = onFailure
+    self.onSignal = onSignal; self.onStatus = onStatus; self.onFailure = onScreenFailure
     super.init()
     surface.onInput = { [weak self] message, replaceable in self?.input(message, replaceable: replaceable) }
     surface.onFirstFrame = { [weak self] in self?.pictureArrived() }
-    surface.onFailure = { [weak self] message in self?.queue.async { [weak self] in self?.fail(message) } }
+    surface.onFailure = { [weak self] message in
+      self?.queue.async { [weak self] in self?.fail(DesktopScreenFailure.fromSurfaceError(message)) }
+    }
     queue.async { [self] in
       let timer = DispatchSource.makeTimerSource(queue: self.queue)
       timer.schedule(deadline: .now() + 1, repeating: 1)
@@ -66,6 +260,14 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
       timer.resume()
       self.timer = timer
     }
+  }
+
+  convenience init(surface: DesktopScreenOutput, smooth: Bool = false, preferH264: Bool = false, audioMuted: Bool = false,
+                   audioOutputEnabled: Bool = true, onSignal: @escaping ([String: Any]) -> Void,
+                   onStatus: @escaping ([String: Any]) -> Void, onFailure: @escaping (String) -> Void) {
+    self.init(surface: surface, smooth: smooth, preferH264: preferH264, audioMuted: audioMuted,
+              audioOutputEnabled: audioOutputEnabled, onSignal: onSignal, onStatus: onStatus,
+              onScreenFailure: { onFailure($0.message) })
   }
 
   func receive(_ message: [String: Any]) {
@@ -136,7 +338,7 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
 
   private func message(_ message: [String: Any]) {
     guard !closed else { return }
-    if let error = message["error"] as? String { return fail(String(error.prefix(2048))) }
+    if message["error"] is String { return fail(DesktopScreenFailure.fromHostError(message)) }
     if message["t"] as? String == "screen.configure" {
       // The web controller owns request IDs, but native input must observe the same barrier.
       // A new display, width or rate is applied in-band, as on the phone: the peer, track and
@@ -150,7 +352,7 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
       return
     }
     if let session = message["session"] as? [String: Any] {
-      if session["t"] as? String == "error" { return fail(String((session["error"] as? String ?? session["message"] as? String ?? "电脑未能应用画面设置，请重新连接").prefix(2048))) }
+      if session["t"] as? String == "error" { return fail(DesktopScreenFailure.fromSessionError(session)) }
       inputState.receive(session)
       // The host's helper takes held keys and the middle button: the view sends them that way.
       if session["t"] as? String == "capabilities", DesktopScreenBridge.boolean(session["keys"]) == true {
@@ -186,7 +388,7 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
     case "config": createPeer(rtc)
     case "offer": acceptOffer(rtc)
     case "ice": addCandidate(rtc)
-    case "off": fail("此电脑或网络暂不支持原生视频直连，请检查网络后重新连接")
+    case "off": fail(DesktopScreenFailure.fromRtcOff(rtc))
     default: break
     }
   }
@@ -213,24 +415,50 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
     let decoder = DesktopScreenDecoderFactory(onStatus: { [weak self] status in
       self?.queue.async { [weak self] in self?.status(status) }
     }, onFailure: { [weak self] message in
-      self?.queue.async { [weak self] in self?.fail(message) }
+      self?.queue.async { [weak self] in self?.fail(DesktopScreenFailure.fromDecoderError(message)) }
     })
-    guard !decoder.supportedCodecs().isEmpty else { return fail("此 Mac 不支持远程桌面硬件解码") }
+    guard !decoder.supportedCodecs().isEmpty else {
+      return fail(DesktopScreenFailure(
+        code: DesktopScreenFailure.Code.decoderUnsupported,
+        recoverable: true,
+        fallbackImmediately: true,
+        message: "此 Mac 不支持远程桌面硬件解码"
+      ))
+    }
     let factory = RTCPeerConnectionFactory(encoderFactory: nil, decoderFactory: decoder)
     self.factory = factory
     peer = factory.peerConnection(with: configuration, constraints: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil), delegate: self)
-    if peer == nil { fail("原生视频连接无法启动") }
+    if peer == nil {
+      fail(DesktopScreenFailure(
+        code: DesktopScreenFailure.Code.nativeUnavailable,
+        recoverable: true,
+        fallbackImmediately: true,
+        message: "原生视频连接无法启动"
+      ))
+    }
   }
 
   private func acceptOffer(_ rtc: [String: Any]) {
     guard let peer, !negotiating, let sdp = rtc["sdp"] as? String, sdp.utf8.count < 128_000 else {
-      return fail("电脑返回了无效的视频协商信息")
+      return fail(DesktopScreenFailure(
+        code: DesktopScreenFailure.Code.negotiationFailed,
+        recoverable: true,
+        fallbackImmediately: false,
+        message: "电脑返回了无效的视频协商信息"
+      ))
     }
     negotiating = true
     peer.setRemoteDescription(RTCSessionDescription(type: .offer, sdp: DesktopScreenCodec.canonicalNames(inOffer: sdp))) { [weak self, weak peer] error in
       self?.queue.async { [weak self, weak peer] in
         guard let self, let peer, !self.closed, self.peer === peer else { return }
-        if error != nil { return self.fail("视频格式协商失败") }
+        if error != nil {
+          return self.fail(DesktopScreenFailure(
+            code: DesktopScreenFailure.Code.negotiationFailed,
+            recoverable: true,
+            fallbackImmediately: false,
+            message: "视频格式协商失败"
+          ))
+        }
         for candidate in self.candidates { peer.add(candidate) { _ in } }
         self.candidates.removeAll()
         self.attachTrack(peer)
@@ -242,11 +470,25 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
         peer.answer(for: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)) { [weak self, weak peer] answer, error in
           self?.queue.async { [weak self, weak peer] in
             guard let self, let peer, !self.closed, self.peer === peer else { return }
-            guard error == nil, let answer else { return self.fail("无法应答电脑的视频连接") }
+            guard error == nil, let answer else {
+              return self.fail(DesktopScreenFailure(
+                code: DesktopScreenFailure.Code.negotiationFailed,
+                recoverable: true,
+                fallbackImmediately: false,
+                message: "无法应答电脑的视频连接"
+              ))
+            }
             peer.setLocalDescription(answer) { [weak self, weak peer] error in
               self?.queue.async { [weak self, weak peer] in
                 guard let self, let peer, !self.closed, self.peer === peer else { return }
-                if error != nil { return self.fail("视频连接应答失败") }
+                if error != nil {
+                  return self.fail(DesktopScreenFailure(
+                    code: DesktopScreenFailure.Code.negotiationFailed,
+                    recoverable: true,
+                    fallbackImmediately: false,
+                    message: "视频连接应答失败"
+                  ))
+                }
                 self.negotiating = false
                 self.attachTrack(peer)
                 self.signal(["t": "rtc.answer", "sdp": answer.sdp])
@@ -332,7 +574,14 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
   private func sendInput(_ message: [String: Any], replaceable: Bool) {
     guard let channel = channels[replaceable ? "pointer" : "input"], channel.readyState == .open else { return }
     if channel.bufferedAmount > (replaceable ? 16_384 : 262_144) {
-      if !replaceable { fail("控制连接拥堵，请重新连接") }
+      if !replaceable {
+        fail(DesktopScreenFailure(
+          code: DesktopScreenFailure.Code.transportDisconnected,
+          recoverable: true,
+          fallbackImmediately: false,
+          message: "控制连接拥堵，请重新连接"
+        ))
+      }
       return
     }
     eventNumber += 1
@@ -341,7 +590,14 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
     event["i"] = eventNumber
     guard let data = try? JSONSerialization.data(withJSONObject: event), data.count <= 64_000 else { return }
     if !channel.sendData(RTCDataBuffer(data: data, isBinary: false)) {
-      if !replaceable { fail("控制连接已中断，请重新连接") }
+      if !replaceable {
+        fail(DesktopScreenFailure(
+          code: DesktopScreenFailure.Code.transportDisconnected,
+          recoverable: true,
+          fallbackImmediately: false,
+          message: "控制连接已中断，请重新连接"
+        ))
+      }
       return
     }
     if message["t"] as? String == "move" {
@@ -378,8 +634,22 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
     guard !closed else { return }
     let now = CACurrentMediaTime()
     if now - startedAt >= 10, inputState.finishCapabilitiesWait() { requestControlIfReady(); updateControl() }
-    if presentationVisible, !receivedPicture, now - startedAt > 25 { return fail("原生视频直连超时，请检查网络后重新连接") }
-    if let disconnectedAt, now - disconnectedAt > 4 { fail("原生视频直连已中断，请重新连接") }
+    if presentationVisible, !receivedPicture, now - startedAt > 25 {
+      return fail(DesktopScreenFailure(
+        code: DesktopScreenFailure.Code.transportTimeout,
+        recoverable: true,
+        fallbackImmediately: false,
+        message: "原生视频直连超时，请检查网络后重新连接"
+      ))
+    }
+    if let disconnectedAt, now - disconnectedAt > 4 {
+      fail(DesktopScreenFailure(
+        code: DesktopScreenFailure.Code.transportDisconnected,
+        recoverable: true,
+        fallbackImmediately: false,
+        message: "原生视频直连已中断，请重新连接"
+      ))
+    }
     if now - lastStatsPoll >= 2 { pollTransportStats(force: false) }
   }
 
@@ -483,10 +753,10 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
     DispatchQueue.main.async { [weak self] in self?.onStatus(status) }
   }
 
-  private func fail(_ message: String) {
+  private func fail(_ failure: DesktopScreenFailure) {
     guard !closed else { return }
     close()
-    DispatchQueue.main.async { [weak self] in self?.onFailure(message) }
+    DispatchQueue.main.async { [weak self] in self?.onFailure(failure) }
   }
 
   private func close() {
@@ -520,7 +790,13 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
         self.status(["connected": true])
         self.pollTransportStats(force: true)
       case .disconnected: if self.disconnectedAt == nil { self.disconnectedAt = CACurrentMediaTime() }
-      case .failed, .closed: self.fail("当前网络无法保持原生视频直连，请重新连接")
+      case .failed, .closed:
+        self.fail(DesktopScreenFailure(
+          code: DesktopScreenFailure.Code.transportDisconnected,
+          recoverable: true,
+          fallbackImmediately: false,
+          message: "当前网络无法保持原生视频直连，请重新连接"
+        ))
       default: break
       }
     }
@@ -553,7 +829,14 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
         self.updateAudioStatus()
         return
       }
-      if dataChannel.label == "input", dataChannel.readyState == .closed { return self.fail("控制连接已中断，请重新连接") }
+      if dataChannel.label == "input", dataChannel.readyState == .closed {
+        return self.fail(DesktopScreenFailure(
+          code: DesktopScreenFailure.Code.transportDisconnected,
+          recoverable: true,
+          fallbackImmediately: false,
+          message: "控制连接已中断，请重新连接"
+        ))
+      }
       self.updateControl()
     }
   }

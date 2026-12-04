@@ -298,9 +298,9 @@ import WebKit
       }, onStatus: { [weak self] status in
         guard let self, self.screenID == id else { return }
         self.screenEvent(id: id, type: "status", value: ["status": status])
-      }, onFailure: { [weak self] error in
+      }, onScreenFailure: { [weak self] failure in
         guard let self, self.screenID == id else { return }
-        self.screenEvent(id: id, type: "error", value: ["error": error])
+        self.screenEvent(id: id, type: "error", value: failure.ipcPayload)
         self.stopNativeScreen()
       })
       layoutNativeScreen()

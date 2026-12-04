@@ -24,6 +24,20 @@
 
 namespace linkshell {
 
+// Exact display + picture geometry currently requested or actively captured.
+// Separating requested from active capture target ensures paused display switches
+// always restart capture before re-enabling input on resume.
+struct CaptureTarget {
+  int screen = 0;
+  int pic_w = 0;
+  int pic_h = 0;
+  int disp_w = 0;
+  int disp_h = 0;
+  bool has_active_monitor = false;
+
+  bool operator==(const CaptureTarget&) const = default;
+};
+
 // Full Mac-parity ScreenSession over native C++ libwebrtc PeerConnection.
 class ScreenSession {
  public:
@@ -60,6 +74,7 @@ class ScreenSession {
   void SendCursor(double x, double y);
   void SendShape(const CursorShapePayload& shape, bool force_full);
   void SendAudioPacket(const uint8_t* data, size_t size);
+  static CaptureTarget MakeCaptureTarget(const DisplayInfo& display, int pic_w, int pic_h);
   int CurrentCeilingBps() const;
   void Fail(const std::string& message);
 
@@ -82,7 +97,11 @@ class ScreenSession {
   std::atomic<bool> ever_connected_{false};
   std::atomic<bool> connected_{false};
 
-  DisplayInfo display_{};
+  DisplayInfo requested_display_{};
+  CaptureTarget requested_target_{};
+  DisplayInfo active_display_{};
+  CaptureTarget active_capture_target_{};
+  bool capture_active_ = false;
   int requested_screen_ = 0;
   int max_width_ = tuning::kDefaultMaxWidth;
   int max_fps_ = tuning::kFullFps;

@@ -57,8 +57,17 @@ bool ScreenVideoTrackSource::StartDisplay(
     dst_h_ = std::max(2, (dst_h / 2) * 2);
     backend_name_ = "initializing";
   }
+  {
+    // Clear cached frame and pacing state so frames from a prior display cannot bleed
+    // into the newly selected display via ResendLatest or repeat_if_due.
+    std::lock_guard<std::mutex> lock(latest_mu_);
+    latest_frame_ = nullptr;
+    last_fresh_ms_ = 0;
+    last_emit_us_ = 0;
+  }
   target_fps_.store(std::clamp(target_fps, tuning::kMinFps, tuning::kMaxFps));
   paused_.store(false);
+  captured_frames_.store(0);
   wgc_frames_.store(0);
   logged_first_frame_.store(false);
   logged_convert_err_.store(false);
@@ -90,8 +99,15 @@ bool ScreenVideoTrackSource::StartWindow(
     dst_h_ = std::max(2, (canvas_h / 2) * 2);
     backend_name_ = "wgc-window";
   }
+  {
+    std::lock_guard<std::mutex> lock(latest_mu_);
+    latest_frame_ = nullptr;
+    last_fresh_ms_ = 0;
+    last_emit_us_ = 0;
+  }
   target_fps_.store(std::clamp(target_fps, tuning::kMinFps, tuning::kMaxFps));
   paused_.store(false);
+  captured_frames_.store(0);
   wgc_frames_.store(0);
   logged_first_frame_.store(false);
   logged_convert_err_.store(false);
@@ -128,6 +144,8 @@ void ScreenVideoTrackSource::Stop() {
   }
   std::lock_guard<std::mutex> lock(latest_mu_);
   latest_frame_ = nullptr;
+  last_fresh_ms_ = 0;
+  last_emit_us_ = 0;
 }
 
 void ScreenVideoTrackSource::OnWgcFrame(ID3D11Texture2D* tex, int content_w, int content_h) {

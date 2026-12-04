@@ -59,8 +59,15 @@ final class DesktopMedia {
         ?? (DesktopScreenBridge.boolean(message["audio"]).map { !$0 })
         ?? false
       let preferH264 = DesktopScreenBridge.boolean(message["preferH264"]) == true
-      receiver = DesktopScreenReceiver(surface: output, smooth: message["smooth"] as? Bool == true, preferH264: preferH264, audioMuted: audioMuted, onSignal: { output.emit(["type": "signal", "message": $0]) },
-        onStatus: { output.emit(["type": "status", "status": $0]) }, onFailure: { output.emit(["type": "error", "error": $0]) })
+      receiver = DesktopScreenReceiver(
+        surface: output,
+        smooth: message["smooth"] as? Bool == true,
+        preferH264: preferH264,
+        audioMuted: audioMuted,
+        onSignal: { output.emit(["type": "signal", "message": $0]) },
+        onStatus: { output.emit(["type": "status", "status": $0]) },
+        onScreenFailure: { output.emit($0.ipcEvent) }
+      )
       stateLock.lock()
       self.output = output
       stateLock.unlock()

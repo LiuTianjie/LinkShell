@@ -4,6 +4,136 @@ import Foundation
 import IOSurface
 import LinkShellScreen
 
+/// Structured native screen failure payload matching `@linkshell/client-core`'s `ScreenFailureCode`
+/// and `DesktopMedia`'s IPC error schema so Electron forwards typed codes without string matching.
+struct DesktopScreenFailure: Equatable {
+  enum Code {
+    static let rtcUnsupportedFallback = "rtc_unsupported_fallback"
+    static let decoderUnsupported = "decoder_unsupported"
+    static let transportTimeout = "transport_timeout"
+    static let transportDisconnected = "transport_disconnected"
+    static let negotiationFailed = "negotiation_failed"
+    static let configFailed = "config_failed"
+    static let takenOver = "taken_over"
+    static let idleTimeout = "idle_timeout"
+    static let permissionDenied = "permission_denied"
+    static let hostOutdated = "host_outdated"
+    static let nativeUnavailable = "native_unavailable"
+    static let unknown = "unknown"
+
+    static let all: Set<String> = [
+      rtcUnsupportedFallback,
+      decoderUnsupported,
+      transportTimeout,
+      transportDisconnected,
+      negotiationFailed,
+      configFailed,
+      takenOver,
+      idleTimeout,
+      permissionDenied,
+      hostOutdated,
+      nativeUnavailable,
+      unknown,
+    ]
+  }
+
+  static let takenMessage = "屏幕画面被另一台设备接手了"
+  static let idleMessage = "长时间没有操作，画面已断开"
+  static let defaultMessage = "原生画面连接失败"
+
+  let code: String
+  let recoverable: Bool
+  let fallbackImmediately: Bool
+  let message: String
+
+  init(code: String, recoverable: Bool, fallbackImmediately: Bool = false, message: String) {
+    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.code = Code.all.contains(code) ? code : Code.unknown
+    self.recoverable = recoverable
+    self.fallbackImmediately = fallbackImmediately
+    self.message = trimmed.isEmpty ? Self.defaultMessage : String(trimmed.prefix(2048))
+  }
+
+  func ipcEvent(id: String) -> [String: Any] {
+    [
+      "id": id,
+      "type": "error",
+      "error": message,
+      "code": code,
+      "recoverable": recoverable,
+      "fallbackImmediately": fallbackImmediately,
+    ]
+  }
+
+  static func defaults(for code: String) -> (recoverable: Bool, fallbackImmediately: Bool) {
+    let recoverable = ![Code.takenOver, Code.idleTimeout, Code.permissionDenied, Code.hostOutdated].contains(code)
+    let fallbackImmediately = [Code.rtcUnsupportedFallback, Code.decoderUnsupported, Code.nativeUnavailable].contains(code)
+    return (recoverable, fallbackImmediately)
+  }
+
+  static func fromSurfaceError(_ message: String) -> DesktopScreenFailure {
+    let isDecoder = message.contains("硬件解码") || message.contains("像素格式")
+    return DesktopScreenFailure(
+      code: isDecoder ? Code.decoderUnsupported : Code.nativeUnavailable,
+      recoverable: true,
+      fallbackImmediately: true,
+      message: message
+    )
+  }
+
+  static func fromIpcError(_ value: [String: Any]) -> DesktopScreenFailure {
+    let rawMessage = (value["error"] as? String) ?? (value["message"] as? String) ?? Self.defaultMessage
+    let trimmed = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+    let message = trimmed.isEmpty ? Self.defaultMessage : String(trimmed.prefix(2048))
+    if let rawCode = value["code"] as? String, Code.all.contains(rawCode) {
+      let defaults = Self.defaults(for: rawCode)
+      return DesktopScreenFailure(
+        code: rawCode,
+        recoverable: DesktopScreenBridge.boolean(value["recoverable"]) ?? defaults.recoverable,
+        fallbackImmediately: DesktopScreenBridge.boolean(value["fallbackImmediately"]) ?? defaults.fallbackImmediately,
+        message: message
+      )
+    }
+    return classifyLegacyMessage(message)
+  }
+
+  private static func classifyLegacyMessage(_ rawMessage: String) -> DesktopScreenFailure {
+    let trimmed = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+    let message = trimmed.isEmpty ? Self.defaultMessage : String(trimmed.prefix(2048))
+    if message == Self.takenMessage {
+      return DesktopScreenFailure(code: Code.takenOver, recoverable: false, fallbackImmediately: false, message: message)
+    }
+    if message == Self.idleMessage {
+      return DesktopScreenFailure(code: Code.idleTimeout, recoverable: false, fallbackImmediately: false, message: message)
+    }
+    if message.contains("暂不支持原生视频直连") {
+      return DesktopScreenFailure(code: Code.rtcUnsupportedFallback, recoverable: true, fallbackImmediately: true, message: message)
+    }
+    if message.contains("硬件解码") || message.contains("硬件像素格式") {
+      return DesktopScreenFailure(code: Code.decoderUnsupported, recoverable: true, fallbackImmediately: true, message: message)
+    }
+    if message.contains("原生屏幕组件不可用") || message.contains("Metal") {
+      return DesktopScreenFailure(code: Code.nativeUnavailable, recoverable: true, fallbackImmediately: true, message: message)
+    }
+    if message.contains("权限") || message.contains("录制屏幕") || message.contains("录屏") {
+      return DesktopScreenFailure(code: Code.permissionDenied, recoverable: false, fallbackImmediately: false, message: message)
+    }
+    if message.contains("更新 LinkShell") {
+      return DesktopScreenFailure(code: Code.hostOutdated, recoverable: false, fallbackImmediately: false, message: message)
+    }
+    if message.contains("不支持") || message.contains("不可用") {
+      return DesktopScreenFailure(code: Code.unknown, recoverable: false, fallbackImmediately: false, message: message)
+    }
+    if message.contains("超时") {
+      return DesktopScreenFailure(code: Code.transportTimeout, recoverable: true, fallbackImmediately: false, message: message)
+    }
+    if message.contains("直连") || message.contains("网络") || message.contains("无法建立") || message.contains("中断") || message.contains("断开") {
+      return DesktopScreenFailure(code: Code.transportDisconnected, recoverable: true, fallbackImmediately: false, message: message)
+    }
+    return DesktopScreenFailure(code: Code.unknown, recoverable: true, fallbackImmediately: false, message: message)
+  }
+}
+
 /// Non-AppKit relay for background Mach/pipe/process callbacks so `NativeScreen` and its
 /// `NSView` hierarchy are never retained or deallocated off the main thread during rapid switching.
 private final class NativeScreenRelay {
@@ -73,7 +203,7 @@ private final class NativeScreenRelay {
     }
   }
 
-  func dispatchFailure(_ message: String) {
+  func dispatchFailure(_ failure: DesktopScreenFailure) {
     lock.lock()
     let isClosed = closed
     lock.unlock()
@@ -83,7 +213,7 @@ private final class NativeScreenRelay {
       self.lock.lock()
       let target = self.closed ? nil : self.screen
       self.lock.unlock()
-      target?.fail(message)
+      target?.fail(failure)
     }
   }
 }
@@ -162,7 +292,7 @@ final class NativeScreen: NSObject {
       self.pipe.send(["type": "input", "message": message, "replaceable": replaceable])
     }
     surface.onFirstFrame = { [weak self] in self?.pipe.send(["type": "presented"]) }
-    surface.onFailure = { [weak self] error in self?.fail(error) }
+    surface.onFailure = { [weak self] error in self?.fail(DesktopScreenFailure.fromSurfaceError(error)) }
     surface.onExitFullScreen = { [weak self] in
       guard let self, !self.closed else { return }
       self.callback.call(["id": self.id, "type": "status", "status": ["exitFullScreen": true]])
@@ -184,7 +314,12 @@ final class NativeScreen: NSObject {
     process.standardOutput = output
     process.standardError = FileHandle.standardError
     process.terminationHandler = { [weak relay] _ in
-      relay?.dispatchFailure("原生画面进程已退出，请重新连接")
+      relay?.dispatchFailure(DesktopScreenFailure(
+        code: DesktopScreenFailure.Code.transportDisconnected,
+        recoverable: true,
+        fallbackImmediately: false,
+        message: "原生画面进程已退出，请重新连接"
+      ))
     }
     do {
       try process.run()
@@ -196,11 +331,23 @@ final class NativeScreen: NSObject {
         relay.receiveFrame(shared, token: token, metadata: metadata) { pipe.send(["type": "release", "token": token]) }
       }
       DesktopMediaPipe.read(output.fileHandleForReading, each: { [weak relay] in relay?.dispatchEvent($0) }, end: { [weak relay] in
-        relay?.dispatchFailure("原生画面连接已关闭，请重新连接")
+        relay?.dispatchFailure(DesktopScreenFailure(
+          code: DesktopScreenFailure.Code.transportDisconnected,
+          recoverable: true,
+          fallbackImmediately: false,
+          message: "原生画面连接已关闭，请重新连接"
+        ))
       })
       pipe.send(["type": "start", "port": port.name, "smooth": smooth, "preferH264": preferH264, "audioMuted": audioMuted])
     } catch { stop(); throw error }
-    let timeout = DispatchWorkItem { [weak self] in self?.fail("原生画面进程未就绪，请重新连接") }
+    let timeout = DispatchWorkItem { [weak self] in
+      self?.fail(DesktopScreenFailure(
+        code: DesktopScreenFailure.Code.transportTimeout,
+        recoverable: true,
+        fallbackImmediately: false,
+        message: "原生画面进程未就绪，请重新连接"
+      ))
+    }
     startup = timeout; DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
     layout()
     // The rate this Mac can show, as the phone works out its own: frames beyond it would be
@@ -264,7 +411,7 @@ final class NativeScreen: NSObject {
       surface.physicalKeys = value["enabled"] as? Bool == true
       shortcutCapture.physicalKeys = surface.physicalKeys
     case "cursor": if let cursor = value["message"] as? [String: Any] { surface.updateCursor(cursor) }
-    case "error": fail(value["error"] as? String ?? "原生画面连接失败")
+    case "error": fail(DesktopScreenFailure.fromIpcError(value))
     case "signal", "status": callback.call(value.merging(["id": id]) { _, new in new })
     default: break
     }
@@ -330,7 +477,14 @@ final class NativeScreen: NSObject {
       let command: [String: Any] = ["type": "signal", "message": message]
       if ready { pipe.send(command) }
       else if pending.count < 128 { pending.append(command) }
-      else { fail("原生画面协商队列已满，请重新连接") }
+      else {
+        fail(DesktopScreenFailure(
+          code: DesktopScreenFailure.Code.negotiationFailed,
+          recoverable: true,
+          fallbackImmediately: false,
+          message: "原生画面协商队列已满，请重新连接"
+        ))
+      }
     default: break
     }
   }
@@ -414,9 +568,9 @@ final class NativeScreen: NSObject {
       fullScreenOverlay = nil
     }
   }
-  fileprivate func fail(_ error: String) {
+  fileprivate func fail(_ failure: DesktopScreenFailure) {
     guard !closed else { return }
-    callback.call(["id": id, "type": "error", "error": error])
+    callback.call(failure.ipcEvent(id: id))
     stop()
   }
   func stop() {
