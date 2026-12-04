@@ -1929,8 +1929,10 @@ function DriverChangeRow({
       <DesktopIcon name="terminal" size="xs" />
       <span>
         {item.driver === "desktop"
-          ? t("desktop.composer.releaseToDesktop")
-          : t("desktop.composer.takeover")}
+          ? t("desktop.timeline.driverDesktop")
+          : item.driver === "remote"
+            ? t("desktop.timeline.driverRemote")
+            : t("desktop.timeline.driverReleased")}
       </span>
     </div>
   );

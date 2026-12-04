@@ -26,6 +26,7 @@ export {
   extractBundlePath,
   extractEnvHomeFromText,
   extractHomeArg,
+  extractMenubarOwnerPid,
   findStaleArtifacts,
   inspectProcessInventory,
   isProtectedWindowsScreenService,

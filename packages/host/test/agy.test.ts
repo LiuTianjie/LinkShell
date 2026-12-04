@@ -812,4 +812,44 @@ describe("AgyDriver registration & protocol parity", () => {
       await desktopDriver.stop();
     }
   });
+
+  it("propagates CancelCascadeInvocation failure honestly instead of falsely marking an active desktop turn idle", async () => {
+    const home = makeTempDir("ls-agy-cancel-");
+    const data = join(home, ".gemini", "antigravity");
+    mkdirSync(join(data, "brain", "active-conv"), { recursive: true });
+    mkdirSync(join(data, "daemon"), { recursive: true });
+    writeFileSync(
+      join(data, "daemon", "hub_55401.json"),
+      JSON.stringify({ pid: process.pid, httpPort: 55401, csrfToken: "cancel-token" }),
+      { mode: 0o600 },
+    );
+    writeFileSync(join(data, "antigravity_state.pbtxt"), "last_selected_agent_model: MODEL_TEST\n");
+
+    const driver = new AntigravityDriver({
+      hostVersion: "test",
+      env: { PATH: "", HOME: home, LINKSHELL_HOME: home, ANTIGRAVITY_APP_DATA_DIR: data },
+    });
+    const { host, updates } = makeMockHost();
+    let failCancel = true;
+    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (String(url).endsWith("/CancelCascadeInvocation")) {
+        if (failCancel) return Response.json({ message: "server unavailable" }, { status: 503 });
+        return Response.json({});
+      }
+      return Response.json({});
+    });
+    try {
+      await driver.start(host);
+      await driver.prompt("active-conv", [{ type: "text", text: "run long task" }], "c-msg-1");
+      await expect(driver.cancel("active-conv")).rejects.toMatchObject({ appCode: "busy" });
+      expect(updates.some(({ update }) => (update as { sessionUpdate: string; state?: string }).sessionUpdate === "ls_turn" && (update as { state?: string }).state === "ended")).toBe(false);
+
+      failCancel = false;
+      await expect(driver.cancel("active-conv")).resolves.toBeUndefined();
+      expect(updates.some(({ update }) => (update as { sessionUpdate: string; state?: string; stopReason?: string }).sessionUpdate === "ls_turn" && (update as { stopReason?: string }).stopReason === "cancelled")).toBe(true);
+    } finally {
+      await driver.stop();
+      request.mockRestore();
+    }
+  });
 });

@@ -3858,14 +3858,32 @@ export class AntigravityDriver extends AcpDriver {
 
   override async cancel(nativeId: string): Promise<void> {
     if (this.isDesktopSession(nativeId)) {
-      const conn = await this.languageServer();
-      if (conn) {
-        await callLanguageServer(conn, "CancelCascadeInvocation", {
-          cascadeId: nativeId,
-          killBackgroundTasks: false,
-        }).catch(() => {});
-      }
       const watcher = this.desktopWatchers.get(nativeId);
+      const active = Boolean(watcher?.running || watcher?.pendingAction || this.isConversationRunningInDesktop(nativeId));
+      if (active) {
+        const conn = await this.requireConnection("停止回合");
+        try {
+          await callLanguageServer(conn, "CancelCascadeInvocation", {
+            cascadeId: nativeId,
+            killBackgroundTasks: false,
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          // Treat an already-finished cascade as settled; propagate real transport/server failures honestly
+          // instead of falsely marking an active desktop turn as cancelled.
+          if (!/not running|already (?:idle|finished|completed|stopped|cancelled)|no active/i.test(message)) {
+            throw error instanceof RpcError ? error : RpcError.app("busy", `没能停止 Antigravity 当前回合：${message}`);
+          }
+        }
+      } else {
+        const conn = await this.languageServer();
+        if (conn) {
+          await callLanguageServer(conn, "CancelCascadeInvocation", {
+            cascadeId: nativeId,
+            killBackgroundTasks: false,
+          }).catch(() => {});
+        }
+      }
       if (watcher) {
         if (watcher.pendingAction) {
           this.clearDesktopPendingAction(nativeId, watcher, { optionId: "cancel" });

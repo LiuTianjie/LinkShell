@@ -8,6 +8,7 @@ import {
   extractBundlePath,
   extractEnvHomeFromText,
   extractHomeArg,
+  extractMenubarOwnerPid,
   inspectProcessInventory,
   isProtectedWindowsScreenService,
   normalizeHomePath,
@@ -197,6 +198,52 @@ describe("process-inventory parsing and classification", () => {
       currentPid: 9999,
     });
     expect(classified.map((p) => p.pid)).toEqual([3001]);
+  });
+  it("protects detached macOS --menubar helpers owned by the current app ancestor chain while flagging stale ones", () => {
+    expect(
+      extractMenubarOwnerPid(
+        "/Applications/LinkShell.app/Contents/MacOS/LinkShell --menubar /var/folders/ab/cdef/T/linkshell-menubar-77440-5bba64e0.sock --home /Users/me/.linkshell",
+      ),
+    ).toBe(77440);
+    expect(extractMenubarOwnerPid("/Applications/LinkShell.app/Contents/MacOS/LinkShell --connect /tmp/other.sock")).toBeUndefined();
+
+    const entries: RawProcessEntry[] = [
+      // Current Electron main app (PID 77440) -> takeover CLI child (PID 77500)
+      { pid: 77440, ppid: 1, commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell Desktop" },
+      { pid: 77500, ppid: 77440, commandLine: "/Applications/LinkShell.app/Contents/MacOS/node cli.js desktop --action startup", envHome: "/Users/me/.linkshell" },
+      // Detached menubar launched by current Electron app via `/usr/bin/open -n` (ppid === 1!)
+      {
+        pid: 77727,
+        ppid: 1,
+        commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --menubar /var/folders/1c/abc/T/linkshell-menubar-77440-5bba64e0.sock --home /Users/me/.linkshell",
+      },
+      // Stale menubar left behind by an older Electron app PID (12345)
+      {
+        pid: 77728,
+        ppid: 1,
+        commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --menubar /var/folders/1c/abc/T/linkshell-menubar-12345-deadbeef.sock --home /Users/me/.linkshell",
+      },
+    ];
+
+    const classified = classifyProcesses(entries, {
+      home: "/Users/me/.linkshell",
+      defaultHome: "/Users/me/.linkshell",
+      platform: "darwin",
+      currentPid: 77500,
+    });
+    expect(classified.find((p) => p.pid === 77727)).toMatchObject({ kind: "menubar", protectedSelfOrAncestor: true });
+    expect(classified.find((p) => p.pid === 77728)).toMatchObject({ kind: "menubar", protectedSelfOrAncestor: false });
+
+    // Also respects explicit excludePids for owner PID.
+    const withExcludedOwner = classifyProcesses(entries, {
+      home: "/Users/me/.linkshell",
+      defaultHome: "/Users/me/.linkshell",
+      platform: "darwin",
+      currentPid: 99999,
+      excludePids: [77440],
+    });
+    expect(withExcludedOwner.find((p) => p.pid === 77727)).toMatchObject({ kind: "menubar", protectedSelfOrAncestor: true });
+    expect(withExcludedOwner.find((p) => p.pid === 77728)).toMatchObject({ kind: "menubar", protectedSelfOrAncestor: false });
   });
 });
 

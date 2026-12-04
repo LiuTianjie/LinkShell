@@ -379,6 +379,8 @@ export const hostFeatureCapabilitiesSchema = z.object({
   durableQueue: z.boolean().optional(),
   worktreeTriState: z.boolean().optional(),
   screenStructuredErrors: z.boolean().optional(),
+  /** Host tracks external desktop writer locks accurately (auto-unlocks idle locks & never marks shared threads locked). */
+  externalLockObservation: z.boolean().optional(),
 });
 export type HostFeatureCapabilities = z.infer<typeof hostFeatureCapabilitiesSchema>;
 

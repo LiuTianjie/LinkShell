@@ -1009,6 +1009,10 @@ export function SessionContent({
                 onRespond={(requestId, optionId) => actions.respond(id, requestId, optionId)}
                 onAnswer={(requestId, answers) => actions.answer(id, requestId, answers)}
                 onTakeover={() => actions.takeover(id)}
+                onFork={async () => {
+                  const session = await actions.forkSession(id, { worktree: false });
+                  router.push({ pathname: "/session/[id]", params: { id: session.id } });
+                }}
                 onSettings={() => router.push({ pathname: "/session/[id]/settings", params: { id } })}
               />
             </View>

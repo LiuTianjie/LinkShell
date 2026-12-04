@@ -1,5 +1,4 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -15,13 +14,6 @@ import {
   verifySqliteTableColumns,
 } from "../src/drivers/private-boundary.js";
 import {
-  desktopIpcBreaker,
-  interruptThroughDesktop,
-  MAX_IPC_FRAME_BYTES,
-  resetDesktopIpcBreaker,
-  steerThroughDesktop,
-} from "../src/drivers/codex/desktop-ipc.js";
-import {
   ANTIGRAVITY_ACP_TARGETS,
   antigravityDesktopBreaker,
   AntigravityDriver,
@@ -35,17 +27,9 @@ import type { DriverHost } from "../src/drivers/types.js";
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
-  resetDesktopIpcBreaker();
   resetAntigravityDesktopBoundary();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
-
-function encodeFrame(payload: unknown): Buffer {
-  const body = Buffer.from(JSON.stringify(payload), "utf8");
-  const head = Buffer.alloc(4);
-  head.writeUInt32LE(body.length, 0);
-  return Buffer.concat([head, body]);
-}
 
 describe("private-boundary primitives", () => {
   it("enforces byte caps, streaming response limits, and Zod schema guards", async () => {
@@ -124,76 +108,6 @@ describe("private-boundary primitives", () => {
     expect(breaker.isOpen()).toBe(false);
     expect(await breaker.guard(async () => "ok")).toBe("ok");
     expect(recovered).toEqual(["demo-ipc"]);
-  });
-});
-
-describe.skipIf(process.platform === "win32")("codex/desktop-ipc private boundary", () => {
-  async function startMockBus(onRequest: (socket: import("node:net").Socket, frame: Record<string, unknown>) => void): Promise<string> {
-    const dir = mkdtempSync(join(tmpdir(), "lsh-codex-ipc-"));
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    const sockPath = join(dir, "ipc.sock");
-    const server = createServer((socket) => {
-      let buf = Buffer.alloc(0);
-      socket.on("data", (chunk) => {
-        buf = Buffer.concat([buf, chunk]);
-        while (buf.length >= 4) {
-          const len = buf.readUInt32LE(0);
-          if (buf.length < 4 + len) return;
-          const msg = JSON.parse(buf.subarray(4, 4 + len).toString("utf8")) as Record<string, unknown>;
-          buf = buf.subarray(4 + len);
-          onRequest(socket, msg);
-        }
-      });
-    });
-    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
-    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
-    return sockPath;
-  }
-
-  it("rejects oversized IPC frame declarations (> 4 MiB) BEFORE buffering and trips breaker after repeated drift", async () => {
-    const sockPath = await startMockBus((socket) => {
-      // Send ONLY the 4-byte length header declaring MAX_IPC_FRAME_BYTES + 1 (no body needed!).
-      const badHeader = Buffer.alloc(4);
-      badHeader.writeUInt32LE(MAX_IPC_FRAME_BYTES + 1, 0);
-      socket.write(badHeader);
-    });
-
-    for (let i = 0; i < 3; i += 1) {
-      await expect(interruptThroughDesktop(sockPath, "th-1", "turn-1")).rejects.toMatchObject({
-        code: "payload_too_large",
-      });
-    }
-    expect(desktopIpcBreaker.isOpen()).toBe(true);
-    await expect(interruptThroughDesktop(sockPath, "th-1", "turn-1")).rejects.toMatchObject({
-      code: "circuit_open",
-    });
-  });
-
-  it("rejects schema-drifted IPC response frames via Zod boundary", async () => {
-    const sockPath = await startMockBus((socket, req) => {
-      socket.write(encodeFrame({ type: "response", requestId: req.requestId, resultType: "unexpected-enum" }));
-    });
-    await expect(interruptThroughDesktop(sockPath, "th-1", "turn-1")).rejects.toMatchObject({
-      code: "schema_drift",
-    });
-  });
-
-  it("accepts valid initialize -> discovery -> interrupt flow", async () => {
-    const methods: string[] = [];
-    const sockPath = await startMockBus((socket, req) => {
-      methods.push(String(req.method));
-      if (req.method === "initialize") {
-        socket.write(encodeFrame({ type: "response", requestId: req.requestId, resultType: "success", result: { clientId: "c-1" } }));
-      } else if (req.method === "thread-owner-discovery") {
-        socket.write(encodeFrame({ type: "response", requestId: req.requestId, resultType: "success", handledByClientId: "win-1" }));
-      } else {
-        socket.write(encodeFrame({ type: "response", requestId: req.requestId, resultType: "success", result: {} }));
-      }
-    });
-
-    await expect(interruptThroughDesktop(sockPath, "th-1", "turn-1")).resolves.toBeUndefined();
-    expect(methods).toEqual(["initialize", "thread-owner-discovery", "thread-follower-interrupt-turn"]);
-    expect(desktopIpcBreaker.isOpen()).toBe(false);
   });
 });
 
@@ -334,43 +248,5 @@ describe("acp/antigravity private boundary & win32-arm64 guard", () => {
 
     expect(internal.desktopRows()).toBeDefined();
     expect(internal.desktopMode).toBe(true);
-  });
-
-  it("accepts null initialize.result and null/empty handledByClientId in Codex desktop IPC without schema_drift", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "lsh-codex-null-"));
-    const socketPath = join(dir, "ipc.sock");
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-
-    const server = createServer((conn) => {
-      let buf = Buffer.alloc(0);
-      conn.on("data", (chunk) => {
-        buf = Buffer.concat([buf, chunk]);
-        while (buf.length >= 4) {
-          const len = buf.readUInt32LE(0);
-          if (buf.length < 4 + len) return;
-          const msg = JSON.parse(buf.subarray(4, 4 + len).toString("utf8")) as { requestId: string; method?: string };
-          buf = buf.subarray(4 + len);
-          let payload: Record<string, unknown>;
-          if (msg.method === "initialize") {
-            payload = { type: "response", requestId: msg.requestId, resultType: "success", result: null, handledByClientId: null };
-          } else if (msg.method === "thread-owner-discovery") {
-            payload = { type: "response", requestId: msg.requestId, resultType: "success", handledByClientId: "" };
-          } else {
-            payload = { type: "response", requestId: msg.requestId, resultType: "success", result: { ok: true } };
-          }
-          const body = Buffer.from(JSON.stringify(payload), "utf8");
-          const head = Buffer.alloc(4);
-          head.writeUInt32LE(body.length, 0);
-          conn.write(Buffer.concat([head, body]));
-        }
-      });
-    });
-    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
-    cleanups.push(() => server.close());
-
-    await expect(
-      steerThroughDesktop(socketPath, "thread-null", "turn-1", [{ type: "text", text: "hi" }]),
-    ).resolves.toBeUndefined();
-    expect(desktopIpcBreaker.isOpen()).toBe(false);
   });
 });

@@ -358,7 +358,7 @@ describe("SessionHub", () => {
     driver.emit({ sessionUpdate: "tool_call_update", toolCallId: "c1", appendOutput: "after 世界\n" });
     expect(hub.getSession("fake:s1").tasks).toEqual({ total: 1, running: 1 });
     expect(hub.taskOutput("fake:s1", "b1").text).toBe("before\nafter 世界\n");
-    await expect(hub.stopTask("fake:s1", "b1")).rejects.toThrow("不能在手机上停止");
+    await expect(hub.stopTask("fake:s1", "b1")).rejects.toThrow("不能在 LinkShell 中停止");
     expect(driver.cancels).toBe(0);
     driver.emit({ sessionUpdate: "ls_task", task: { ...task, state: "failed", exitCode: 3 } });
     const restored = new SessionHub(store, [driver]);
@@ -1037,6 +1037,7 @@ describe("SessionHub discovery refresh", () => {
         durableQueue: true,
         worktreeTriState: true,
         screenStructuredErrors: true,
+        externalLockObservation: true,
       });
     } finally {
       client.close();

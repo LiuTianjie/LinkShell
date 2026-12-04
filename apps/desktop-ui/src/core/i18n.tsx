@@ -159,6 +159,9 @@ const desktopZh = {
   "desktop.composer.sendFailed": "发送失败，输入和附件已保留；也可在消息卡片上重试。",
 
   // Conversation, Timeline, Approvals & Questions
+  "desktop.timeline.driverDesktop": "当前由电脑端控制",
+  "desktop.timeline.driverRemote": "已在 LinkShell 中接管",
+  "desktop.timeline.driverReleased": "已解除独占 · 可以在这里继续",
   "desktop.timeline.searchPlaceholder": "在当前会话中搜索",
   "desktop.timeline.outlineAll": "全部",
   "desktop.timeline.outlineQuestions": "提问",
@@ -504,6 +507,9 @@ const desktopEn: Record<DesktopI18nKey, string> = {
   "desktop.composer.contextUsage": "Context Window",
   "desktop.composer.sendFailed": "Delivery failed. Your draft and attachments were preserved.",
 
+  "desktop.timeline.driverDesktop": "Controlled on desktop",
+  "desktop.timeline.driverRemote": "Taken over in LinkShell",
+  "desktop.timeline.driverReleased": "Control released · Ready to continue here",
   "desktop.timeline.searchPlaceholder": "Find in session",
   "desktop.timeline.outlineAll": "All",
   "desktop.timeline.outlineQuestions": "Questions",
@@ -842,6 +848,9 @@ const desktopJa: Record<DesktopI18nKey, string> = {
   "desktop.composer.contextUsage": "コンテキスト使用量",
   "desktop.composer.sendFailed": "送信に失敗しました。下書きと添付ファイルは保持されています。",
 
+  "desktop.timeline.driverDesktop": "デスクトップ側で制御中",
+  "desktop.timeline.driverRemote": "LinkShell に引き継ぎました",
+  "desktop.timeline.driverReleased": "排他制御が解除されました · ここで続行できます",
   "desktop.timeline.searchPlaceholder": "セッション内を検索",
   "desktop.timeline.outlineAll": "すべて",
   "desktop.timeline.outlineQuestions": "質問",

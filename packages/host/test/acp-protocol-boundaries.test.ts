@@ -378,4 +378,59 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     expect(info.features.protocolVersion).toBe(2);
     expect(readFileSync(spawnLog, "utf8").trim().split("\n")).toHaveLength(2);
   }, 15_000);
+
+  it("settles cancel immediately when ACP connection is down and drains queued prompts when turn is already idle", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ls-acp-queue-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const { host, updates } = makeHost();
+    const driver = new AcpDriver(
+      {
+        id: "acp-queue-test",
+        label: "AcpQueueTest",
+        command: process.execPath,
+        args: ["-e", "process.stdin.resume()"],
+      },
+      { hostVersion: "test" },
+    );
+    (driver as unknown as { host: DriverHost }).host = host;
+
+    // 1. Dead connection during active turn: cancel settles immediately instead of waiting for recovery timer.
+    const state1 = (driver as unknown as { stateFor(id: string, cwd: string): {
+      loaded: boolean;
+      turnActive: boolean;
+      inflight: number;
+      queue: { content: { type: "text"; text: string }[]; clientMessageId: string }[];
+    } }).stateFor("s-dead", dir);
+    state1.loaded = true;
+    state1.turnActive = true;
+    state1.inflight = 1;
+    await driver.cancel("s-dead");
+    expect(state1.turnActive).toBe(false);
+    expect(updates.some((entry) => entry.nativeId === "s-dead" && entry.update.sessionUpdate === "ls_turn" && entry.update.state === "ended" && entry.update.stopReason === "cancelled")).toBe(true);
+
+    // 2. Idle session with lingering queued prompt: sendQueuedNow dispatches the chosen item immediately.
+    const state2 = (driver as unknown as { stateFor(id: string, cwd: string): {
+      loaded: boolean;
+      turnActive: boolean;
+      queue: { content: { type: "text"; text: string }[]; clientMessageId: string }[];
+    } }).stateFor("s-idle-q", dir);
+    state2.loaded = true;
+    state2.turnActive = false;
+    state2.queue.push(
+      { content: [{ type: "text", text: "first" }], clientMessageId: "q-1" },
+      { content: [{ type: "text", text: "second" }], clientMessageId: "q-2" },
+    );
+    const started: string[] = [];
+    (driver as unknown as { startTurn(nativeId: string, state: unknown, content: unknown, id: string): void }).startTurn = (
+      _nativeId,
+      _state,
+      _content,
+      id,
+    ) => {
+      started.push(id);
+    };
+    await driver.sendQueuedNow("s-idle-q", "q-2");
+    expect(started).toEqual(["q-2"]);
+    expect(state2.queue.map((entry) => entry.clientMessageId)).toEqual(["q-1"]);
+  });
 });

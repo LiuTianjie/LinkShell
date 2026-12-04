@@ -26,6 +26,8 @@ export const MIN_HOST_PROTOCOL: Record<keyof HostFeatureCapabilities, number> = 
   durableQueue: 5,
   worktreeTriState: 5,
   screenStructuredErrors: 5,
+  // Added post-v5: only hosts explicitly advertising `capabilities.externalLockObservation: true` have it.
+  externalLockObservation: Number.POSITIVE_INFINITY,
 };
 
 /**

@@ -809,16 +809,23 @@ export class AcpDriver implements AgentDriver {
   async cancel(nativeId: string): Promise<void> {
     const state = this.sessions.get(nativeId);
     if (!state) return;
-    if (state.turnActive) {
-      state.cancelling = true;
-      this.armCancelRecovery(nativeId, state);
-    }
     // Stopping stops what's waiting too; the apps put queued text back in the composer.
     const dropped = state.queue.splice(0);
     for (const entry of dropped) this.host?.releaseClientMessage?.(this.id, nativeId, entry.clientMessageId);
     this.reportQueue(nativeId, state);
     this.cancelPermissions(state);
-    this.connection?.notify("session/cancel", { sessionId: nativeId });
+    if (!this.connection?.alive) {
+      if (state.turnActive) {
+        state.inflight = 0;
+        this.finishTurn(nativeId, state, "cancelled");
+      }
+      return;
+    }
+    if (state.turnActive) {
+      state.cancelling = true;
+      this.armCancelRecovery(nativeId, state);
+    }
+    this.connection.notify("session/cancel", { sessionId: nativeId });
   }
 
   async cancelSubagent(nativeId: string, childId: string): Promise<void> {
@@ -844,7 +851,7 @@ export class AcpDriver implements AgentDriver {
   /** Stops the running turn only: the chosen (or first) queued message starts as soon as it has ended. */
   async sendQueuedNow(nativeId: string, clientMessageId?: string): Promise<void> {
     const state = this.sessions.get(nativeId);
-    if (!state?.turnActive || state.queue.length === 0) return;
+    if (!state || state.queue.length === 0) return;
     if (clientMessageId) {
       const index = state.queue.findIndex((entry) => entry.clientMessageId === clientMessageId);
       if (index > 0) {
@@ -853,10 +860,23 @@ export class AcpDriver implements AgentDriver {
         this.reportQueue(nativeId, state);
       }
     }
+    if (!state.turnActive) {
+      if (!state.loaded) return;
+      const next = state.queue.shift();
+      if (!next) return;
+      this.reportQueue(nativeId, state);
+      this.startTurn(nativeId, state, next.content, next.clientMessageId, next.context);
+      return;
+    }
+    this.cancelPermissions(state);
+    if (!this.connection?.alive) {
+      state.inflight = 0;
+      this.finishTurn(nativeId, state, "cancelled");
+      return;
+    }
     state.cancelling = true;
     this.armCancelRecovery(nativeId, state);
-    this.cancelPermissions(state);
-    this.connection?.notify("session/cancel", { sessionId: nativeId });
+    this.connection.notify("session/cancel", { sessionId: nativeId });
   }
 
   async respondPermission(nativeId: string, requestId: string, optionId: string): Promise<void> {

@@ -9,6 +9,7 @@ import type {
   ContentBlock,
   QueuedMessage,
   QuestionAnswer,
+  SessionDriver,
   SessionState,
   SessionUpdate,
   SessionNotice,
@@ -119,6 +120,8 @@ export interface DriverHost {
   tasks(agent: string, nativeId: string): BackgroundTask[];
   /** The terminal currently driving a handoff session, if any. */
   desktop(agent: string, nativeId: string): DesktopController | undefined;
+  /** Persisted `driver` currently stored on the session summary, if any. */
+  sessionDriver?(agent: string, nativeId: string): SessionDriver | undefined;
   /** Durable per-session values for the driver (survive host restarts). */
   state(agent: string, nativeId: string): { get(key: string): string | undefined; set(key: string, value: string): void };
   /** Durable values for the agent as a whole, not one session (survive host restarts). */

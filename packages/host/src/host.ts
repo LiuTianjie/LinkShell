@@ -57,6 +57,7 @@ const HOST_CAPABILITIES: HostFeatureCapabilities = {
   durableQueue: true,
   worktreeTriState: true,
   screenStructuredErrors: true,
+  externalLockObservation: true,
 };
 
 export interface HostPaths {

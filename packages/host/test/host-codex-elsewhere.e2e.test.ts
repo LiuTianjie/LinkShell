@@ -1,5 +1,4 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { createServer, type Socket } from "node:net";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,8 +13,9 @@ import { CodexDriver } from "../src/drivers/codex/driver.js";
 // Codex lets one process have a thread loaded at a time. These are the
 // threads loaded somewhere other than the host's own app-server: in Codex's
 // background server (a plain `codex` in a terminal), which the host joins, and
-// in a Codex that takes no other clients (the desktop app), which it can read,
-// leave messages for in Codex's own queue, and ask to stop through the app's bus.
+// in a Codex that takes no other clients (the desktop app), which LinkShell
+// observes read-only over official protocols, auto-promotes once the writer
+// lock is released, and can fork cleanly via official `thread/fork`.
 
 const FAKE_CODEX = fileURLToPath(new URL("./fixtures/fake-codex.mjs", import.meta.url));
 
@@ -85,7 +85,8 @@ function deskCodex(disk: string, id: string, cwd: string) {
   const write = () => writeFileSync(join(disk, `${id}.json`), JSON.stringify(stored));
   const turn = () => stored.turns[stored.turns.length - 1]!;
   return {
-    hold: () => writeFileSync(join(disk, `${id}.lock`), String(process.pid)),
+    hold: (variant?: "live-local") =>
+      writeFileSync(join(disk, `${id}.lock`), variant ? `${process.pid}:${variant}` : String(process.pid)),
     letGo: () => rmSync(join(disk, `${id}.lock`), { force: true }),
     startTurn(message: string) {
       const turnId = `turn-${stored.turns.length + 1}`;
@@ -147,59 +148,9 @@ function deskCodex(disk: string, id: string, cwd: string) {
   };
 }
 
-/**
- * The desktop app's end of the bus its windows share (length-prefixed JSON):
- * it registers whoever connects, asks it — as it asks every client — whether
- * it runs some thread, and answers a request about a thread it runs itself.
- */
-function desktopBus(path: string, handle: (request: { method: string; params: Record<string, unknown> }) => unknown) {
-  const requests: Record<string, unknown>[] = [];
-  const discoveryAnswers: unknown[] = [];
-  const owners: unknown[] = [];
-  const server = createServer((socket: Socket) => {
-    let buffered = Buffer.alloc(0);
-    const write = (message: Record<string, unknown>) => {
-      const body = Buffer.from(JSON.stringify(message), "utf8");
-      const head = Buffer.alloc(4);
-      head.writeUInt32LE(body.length, 0);
-      socket.write(Buffer.concat([head, body]));
-    };
-    socket.on("data", (chunk: Buffer) => {
-      buffered = Buffer.concat([buffered, chunk]);
-      while (buffered.length >= 4 && buffered.length >= 4 + buffered.readUInt32LE(0)) {
-        const length = buffered.readUInt32LE(0);
-        const message = JSON.parse(buffered.subarray(4, 4 + length).toString("utf8"));
-        buffered = buffered.subarray(4 + length);
-        if (message.type === "client-discovery-response") discoveryAnswers.push(message.response);
-        if (message.type !== "request") continue;
-        if (message.method === "initialize") {
-          write({ type: "response", requestId: message.requestId, resultType: "success", method: "initialize", handledByClientId: "client-9", result: { clientId: "client-9" } });
-          write({ type: "client-discovery-request", requestId: "who-runs-it", request: { type: "request", method: "thread-owner-discovery", params: {} } });
-          continue;
-        }
-        if (message.method === "thread-owner-discovery") {
-          // The window that runs the thread answers for it; the request proper is then sent to that window.
-          owners.push(message.params);
-          write({ type: "response", requestId: message.requestId, resultType: "success", method: message.method, handledByClientId: "owner", result: { supportsUntrustedAppInput: true } });
-          continue;
-        }
-        requests.push({ method: message.method, version: message.version, sourceClientId: message.sourceClientId, targetClientId: message.targetClientId, params: message.params });
-        try {
-          write({ type: "response", requestId: message.requestId, resultType: "success", method: message.method, handledByClientId: "owner", result: handle(message) });
-        } catch (error) {
-          write({ type: "response", requestId: message.requestId, resultType: "error", error: (error as Error).message });
-        }
-      }
-    });
-  });
-  server.listen(path);
-  return { requests, discoveryAnswers, owners, close: () => new Promise((resolve) => server.close(resolve)) };
-}
-
 let home: string;
 let disk: string;
 let sharedSocket: string;
-let busSocket: string;
 let shared: ChildProcess;
 let host: RunningHost;
 let phone: Awaited<ReturnType<typeof recorder>>;
@@ -216,7 +167,6 @@ beforeAll(async () => {
   home = mkdtempSync(join(tmpdir(), "lsh-else-"));
   disk = join(home, "codex-disk");
   sharedSocket = join(home, "shared.sock");
-  busSocket = join(home, "bus.sock");
   chmodSync(FAKE_CODEX, 0o755);
   shared = startShared();
   await waitFor(() => existsSync(sharedSocket));
@@ -231,10 +181,8 @@ beforeAll(async () => {
         env: { ...process.env, FAKE_CODEX_DISK: disk },
         hostVersion: "test",
         sharedSocketPath: sharedSocket,
-        desktopBusPath: busSocket,
         observeIntervalMs: 20,
         releaseDelayMs: 150,
-        confirmStartMs: 300,
       }),
     ],
     log: (message) => logs.push(message),
@@ -256,7 +204,7 @@ describe("a Codex thread held by a Codex that can't be joined (the desktop app)"
   const id = "codex:desk-thread";
   let desk: ReturnType<typeof deskCodex>;
 
-  it("shows async questions above a running desktop turn and sends answers immediately without queueing", async () => {
+  it("observes async questions read-only while locked, refuses remote answers cleanly without queueing, and syncs desktop answers", async () => {
     const desktop = deskCodex(disk, "async-input-thread", "/desk/questions");
     desktop.hold();
     desktop.startTurn("Implement it");
@@ -268,37 +216,49 @@ describe("a Codex thread held by a Codex that can't be joined (the desktop app)"
     await phone.client.call("sessions.subscribe", { sessionId, fromSeq: 0 });
     const pending = host.hub.getSession(sessionId).asyncQuestions!;
     expect(pending).toHaveLength(2);
-    expect(host.hub.getSession(sessionId)).toMatchObject({ state: "running", pendingPermissions: 0 });
+    expect(host.hub.getSession(sessionId)).toMatchObject({ state: "running", driver: "desktop", pendingPermissions: 0 });
     const reply = asyncQuestionReply([{ question: pending[0]!, answer: "My custom answer" }]);
-    // A missing desktop bus is an error, never a queued answer or an answered badge.
-    await expect(phone.client.call("sessions.prompt", { sessionId, clientMessageId: "async-answer", content: text(reply), whenBusy: "queue" })).rejects.toMatchObject({ appCode: "busy" });
+    // Locked externally: answer fails honestly without writing to a dead queue or polluting timeline notices.
+    await expect(phone.client.call("sessions.prompt", { sessionId, clientMessageId: "async-answer", content: text(reply), whenBusy: "queue" })).rejects.toMatchObject({
+      appCode: "busy",
+      message: expect.stringContaining("ChatGPT / Codex 桌面端运行"),
+    });
     expect(desktop.queue()).toEqual([]);
     expect(host.hub.getSession(sessionId).asyncQuestions).toHaveLength(2);
-    const bus = desktopBus(busSocket, ({ method, params }) => {
-      expect(method).toBe("thread-follower-steer-turn");
-      desktop.add({ type: "userMessage", id: `answer-${params.clientUserMessageId}`, clientId: params.clientUserMessageId, content: params.input });
-      return { result: { turnId: desktop.turnId() } };
-    });
-    try {
-      await waitFor(() => existsSync(busSocket));
-      expect(await phone.client.call("sessions.prompt", { sessionId, clientMessageId: "async-answer", content: text(reply), whenBusy: "queue" })).toEqual({ delivery: "steered" });
-      await waitFor(() => host.hub.getSession(sessionId).asyncQuestions?.length === 1);
-      expect(desktop.queue()).toEqual([]);
-      expect(host.hub.getSession(sessionId).asyncQuestions).toEqual([pending[1]]);
-      // Desktop answers the other question; phone clears it too, without ending the turn.
-      desktop.add({ type: "userMessage", id: "desktop-answer", content: input(asyncQuestionReply([{ question: pending[1]!, answer: "" }])) });
-      await waitFor(() => host.hub.getSession(sessionId).asyncQuestions?.length === 0);
-      expect(host.hub.getSession(sessionId).state).toBe("running");
-      desktop.add({ type: "agentMessage", id: "ask-again", text: "Next?", delivery: "async", questions: [{ title: "Next?" }] });
-      await waitFor(() => host.hub.getSession(sessionId).asyncQuestions?.length === 1);
-      await phone.client.call("sessions.unsubscribe", { sessionId });
-      await sleep(220);
-      await phone.client.call("sessions.subscribe", { sessionId, fromSeq: 0 });
-      expect(host.hub.getSession(sessionId).asyncQuestions).toHaveLength(1);
-      desktop.endTurn();
-      await waitFor(() => host.hub.getSession(sessionId).state === "idle");
-      expect(host.hub.getSession(sessionId).asyncQuestions).toEqual([]);
-    } finally { await bus.close(); }
+    expect(phone.of(sessionId).filter((e) => e.update.sessionUpdate === "ls_notice")).toEqual([]);
+
+    // Desktop answers both questions; LinkShell clears them in sync.
+    desktop.add({ type: "userMessage", id: "desktop-answer-1", content: input(asyncQuestionReply([{ question: pending[0]!, answer: "A" }])) });
+    await waitFor(() => host.hub.getSession(sessionId).asyncQuestions?.length === 1);
+    expect(host.hub.getSession(sessionId).asyncQuestions).toEqual([pending[1]]);
+    desktop.add({ type: "userMessage", id: "desktop-answer-2", content: input(asyncQuestionReply([{ question: pending[1]!, answer: "" }])) });
+    await waitFor(() => host.hub.getSession(sessionId).asyncQuestions?.length === 0);
+    expect(host.hub.getSession(sessionId).state).toBe("running");
+    desktop.add({ type: "agentMessage", id: "ask-again", text: "Next?", delivery: "async", questions: [{ title: "Next?" }] });
+    await waitFor(() => host.hub.getSession(sessionId).asyncQuestions?.length === 1);
+    await phone.client.call("sessions.unsubscribe", { sessionId });
+    await sleep(220);
+    await phone.client.call("sessions.subscribe", { sessionId, fromSeq: 0 });
+    expect(host.hub.getSession(sessionId).asyncQuestions).toHaveLength(1);
+    desktop.endTurn();
+    await waitFor(() => host.hub.getSession(sessionId).state === "idle");
+    expect(host.hub.getSession(sessionId).asyncQuestions).toEqual([]);
+    await phone.client.call("sessions.unsubscribe", { sessionId });
+  });
+
+  it("recognizes Codex 0.171 'already has a live local writer' lock errors as read-only observation", async () => {
+    const modern = deskCodex(disk, "live-local-thread", "/desk/modern");
+    modern.hold("live-local");
+    modern.startTurn("hello from ChatGPT app");
+    modern.add({ type: "agentMessage", id: "m1", text: "Working in ChatGPT." });
+    modern.endTurn();
+    await host.hub.refreshDiscovery();
+    const sessionId = "codex:live-local-thread";
+    await phone.client.call("sessions.subscribe", { sessionId, fromSeq: 0 });
+    expect(host.hub.getSession(sessionId)).toMatchObject({ state: "idle", driver: "desktop" });
+    expect(phone.agentText(sessionId)).toBe("Working in ChatGPT.");
+    expect(phone.of(sessionId).filter((e) => e.update.sessionUpdate === "ls_notice")).toEqual([]);
+    await phone.client.call("sessions.unsubscribe", { sessionId });
   });
 
   it("reports a desktop-owned running turn correctly through /status", async () => {
@@ -349,7 +309,7 @@ describe("a Codex thread held by a Codex that can't be joined (the desktop app)"
     await phone.client.call("sessions.unsubscribe", { sessionId });
   });
 
-  it("opens with what that Codex has finished so far, and shows it as running there", async () => {
+  it("opens with what that Codex has finished so far, shows driver=desktop, and emits zero persistent ls_notice spam", async () => {
     desk = deskCodex(disk, "desk-thread", "/desk/project");
     desk.hold();
     desk.startTurn("fix the build");
@@ -366,8 +326,7 @@ describe("a Codex thread held by a Codex that can't be joined (the desktop app)"
     await waitFor(() => phone.of(id).some((event) => event.update.sessionUpdate === "available_commands_update" && event.update.availableCommands.some((command) => command.name === "goal")));
     expect(await phone.client.call("sessions.goal", { sessionId: id, change: { action: "get" } })).toEqual({ goal: null });
     await expect(phone.client.call("sessions.goal", { sessionId: id, change: { action: "set", objective: "不要接管桌面会话" } })).rejects.toMatchObject({ appCode: "busy" });
-    const notice = phone.of(id).find((e) => e.update.sessionUpdate === "ls_notice")?.update;
-    expect(notice).toMatchObject({ title: expect.stringContaining("另一个 Codex") });
+    expect(phone.of(id).filter((e) => e.update.sessionUpdate === "ls_notice")).toEqual([]);
     expect(logs.filter((line) => line.includes("attach"))).toEqual([]);
   });
 
@@ -385,182 +344,78 @@ describe("a Codex thread held by a Codex that can't be joined (the desktop app)"
     expect(phone.tools(id)).toHaveLength(2);
   });
 
-  it("leaves a message from the phone in Codex's own queue, which that Codex starts when its turn ends", async () => {
-    expect(await prompt(id, "d0", "never mind")).toEqual({ delivery: "queued" });
-    expect(await prompt(id, "d1", "from the phone")).toEqual({ delivery: "queued" });
-    expect(host.hub.getSession(id).queue).toEqual([
-      { clientMessageId: "d0", text: "never mind", images: 0 },
-      { clientMessageId: "d1", text: "from the phone", images: 0 },
-    ]);
-    // Reordered in Codex's own queue, which is the order that Codex starts them in.
-    await phone.client.call("sessions.reorderQueue", { sessionId: id, clientMessageIds: ["d1", "d0"] });
-    expect(host.hub.getSession(id).queue?.map((entry) => entry.clientMessageId)).toEqual(["d1", "d0"]);
-    await waitFor(() => desk.queue().map((entry) => entry.clientUserMessageId).join() === "d1,d0");
-    await phone.client.call("sessions.reorderQueue", { sessionId: id, clientMessageIds: ["d0", "d1"] });
-    await waitFor(() => desk.queue().map((entry) => entry.clientUserMessageId).join() === "d0,d1");
-    // Taken back before it started.
-    expect(await phone.client.call("sessions.unqueue", { sessionId: id, clientMessageId: "d0" })).toEqual({ removed: true });
-    await waitFor(() => desk.queue().length === 1);
-    expect(desk.queue()[0]).toMatchObject({ clientUserMessageId: "d1", input: [{ type: "text", text: "from the phone" }] });
-    // What only the app-server that has the thread can do isn't queued.
-    await expect(prompt(id, "d2", "/compact")).rejects.toMatchObject({ appCode: "busy", message: expect.stringContaining("另一个 Codex") });
-    expect(phone.said(id)).toEqual(["fix the build"]);
-
-    desk.endTurn();
-    desk.runQueued("On it.");
-    await waitFor(() => phone.agentText(id) === "Looking.Built.On it.");
-    // The phone's own copy of the message is the one that shows as sent.
-    const sent = phone.of(id).find((e) => e.update.sessionUpdate === "user_message_chunk" && e.update.messageId === "local-d1");
-    expect(sent?.update).toMatchObject({ content: { type: "text", text: "from the phone" } });
-    await waitFor(() => host.hub.getSession(id).queue === undefined);
-    expect(host.hub.getSession(id).state).toBe("idle");
-  });
-
-  it("stops its turn by asking the desktop app, and says so when that can't be done", async () => {
-    desk.startTurn("a long job");
-    await waitFor(() => host.hub.getSession(id).state === "running");
-    // No desktop app to ask.
-    await expect(phone.client.call("sessions.cancel", { sessionId: id })).rejects.toMatchObject({
-      appCode: "busy",
-      message: expect.stringMatching(/Codex 桌面 App.*请在电脑上停止/),
-    });
-
-    const bus = desktopBus(busSocket, (request) => {
-      desk.endTurn("interrupted");
-      return { interruptedTurnId: request.params.expectedTurnId, ok: true };
-    });
-    await waitFor(() => existsSync(busSocket));
-    await phone.client.call("sessions.cancel", { sessionId: id });
-    expect(bus.requests).toEqual([
-      {
-        method: "thread-follower-interrupt-turn",
-        version: 4,
-        sourceClientId: "client-9",
-        targetClientId: "owner",
-        params: { conversationId: "desk-thread", mode: "user-stop", expectedTurnId: desk.turnId() },
-      },
-    ]);
-    expect(bus.owners).toEqual([{ hostId: "local", conversationId: "desk-thread" }]);
-    // Asked, like every client on the bus, whether it runs a thread: it never does.
-    expect(bus.discoveryAnswers).toEqual([{ canHandle: false }]);
-    await waitFor(() => host.hub.getSession(id).state === "idle");
-    // The app refusing is "can't be stopped from here" too.
-    desk.startTurn("another long job");
-    await waitFor(() => host.hub.getSession(id).state === "running");
-    await bus.close();
-    const refusing = desktopBus(busSocket, () => {
-      throw new Error("no-client-found");
-    });
-    await expect(phone.client.call("sessions.cancel", { sessionId: id })).rejects.toMatchObject({ appCode: "busy" });
-    await refusing.close();
-    desk.endTurn();
-    await waitFor(() => host.hub.getSession(id).state === "idle");
-  });
-
-  it("puts a waiting message into the running turn, and starts one at once when idle, by asking the desktop app", async () => {
-    desk.startTurn("a third long job");
-    await waitFor(() => host.hub.getSession(id).state === "running");
-    expect(await prompt(id, "s1", "look at main only")).toEqual({ delivery: "queued" });
-    await waitFor(() => desk.queue().length === 1);
-    // No desktop app to ask: it stays waiting, and the phone is told what can be done instead.
-    await expect(phone.client.call("sessions.sendQueued", { sessionId: id, clientMessageId: "s1" })).rejects.toMatchObject({
-      appCode: "busy",
-      message: expect.stringContaining("Steer"),
-    });
-    expect(desk.queue()).toHaveLength(1);
-
-    const bus = desktopBus(busSocket, (request) => {
-      const params = request.params as { clientUserMessageId?: string; input?: Record<string, unknown>[]; turnStart?: { request: { clientUserMessageId: string; input: Record<string, unknown>[] } } };
-      if (request.method === "thread-follower-steer-turn") {
-        desk.add({ type: "userMessage", id: `steered-${params.clientUserMessageId}`, clientId: params.clientUserMessageId, content: params.input });
-        return { result: { turnId: desk.turnId() } };
-      }
-      desk.start(params.turnStart!.request.clientUserMessageId, params.turnStart!.request.input);
-      return { result: { turn: { id: desk.turnId() } } };
-    });
-    await waitFor(() => existsSync(busSocket));
-    await phone.client.call("sessions.sendQueued", { sessionId: id, clientMessageId: "s1" });
-    expect(bus.requests).toEqual([
-      {
-        method: "thread-follower-steer-turn",
-        version: 1,
-        sourceClientId: "client-9",
-        targetClientId: "owner",
-        params: expect.objectContaining({
-          conversationId: "desk-thread",
-          clientUserMessageId: "s1",
-          input: [expect.objectContaining({ type: "text", text: "look at main only" })],
-          // The app reads these from every message it steers.
-          restoreMessage: expect.objectContaining({ id: "s1", text: "look at main only", cwd: "/desk/project", context: expect.objectContaining({ prompt: "look at main only" }) }),
-        }),
-      },
-    ]);
-    // In the turn, as the phone's own message, and no longer waiting anywhere.
-    await waitFor(() => phone.of(id).some((e) => e.update.sessionUpdate === "user_message_chunk" && e.update.messageId === "local-s1"));
-    await waitFor(() => host.hub.getSession(id).queue === undefined);
-    expect(desk.queue()).toEqual([]);
-
-    desk.endTurn();
-    await waitFor(() => host.hub.getSession(id).state === "idle");
-    // Idle: started there at once instead of waiting in the queue.
-    expect(await prompt(id, "s2", "and now the server")).toEqual({ delivery: "started" });
-    expect(bus.requests[1]).toMatchObject({
-      method: "thread-follower-start-turn",
-      version: 2,
-      targetClientId: "owner",
-      params: { conversationId: "desk-thread", turnStart: { request: { threadId: "desk-thread", clientUserMessageId: "s2", input: [{ type: "text", text: "and now the server" }] }, context: {} } },
-    });
-    expect(desk.queue()).toEqual([]);
-    await waitFor(() => phone.of(id).some((e) => e.update.sessionUpdate === "user_message_chunk" && e.update.messageId === "local-s2"));
-    await waitFor(() => host.hub.getSession(id).state === "running");
-    desk.endTurn();
-    await waitFor(() => host.hub.getSession(id).state === "idle");
-    await bus.close();
-  });
-
-  it("doesn't queue a message the desktop app started without saying so in time", async () => {
-    // The app gives its windows five seconds to answer each other; starting a turn can take it longer.
-    let starts = true;
-    const bus = desktopBus(busSocket, (request) => {
-      const { turnStart } = request.params as { turnStart: { request: { clientUserMessageId: string; input: Record<string, unknown>[] } } };
-      if (starts) desk.start(turnStart.request.clientUserMessageId, turnStart.request.input);
-      throw new Error("thread-follower-start-turn-timeout");
-    });
-    await waitFor(() => existsSync(busSocket));
-    expect(await prompt(id, "t1", "started late")).toEqual({ delivery: "started" });
-    // Said once: not left in the queue as well, to run again after this turn.
+  it("refuses writes, stops, and mid-turn permission edits cleanly while locked without queueing or notice spam", async () => {
+    // While running: refuses send, cancel, /compact, and live permission switch.
+    const sendRunningError = await prompt(id, "d-run", "please check tests").catch((error: unknown) => error);
+    expect(sendRunningError).toMatchObject({ appCode: "busy", message: expect.stringContaining("ChatGPT / Codex 桌面端运行") });
+    expect((sendRunningError as Error).message).not.toContain("从手机");
+    expect((sendRunningError as Error).message).not.toContain("重启 Codex 桌面 App");
     expect(desk.queue()).toEqual([]);
     expect(host.hub.getSession(id).queue).toBeUndefined();
-    await waitFor(() => phone.of(id).some((e) => e.update.sessionUpdate === "user_message_chunk" && e.update.messageId === "local-t1"));
+
+    await expect(phone.client.call("sessions.cancel", { sessionId: id })).rejects.toMatchObject({
+      appCode: "busy",
+      message: expect.stringContaining("无法从外部强制停止"),
+    });
+    await expect(prompt(id, "d-compact", "/compact")).rejects.toMatchObject({
+      appCode: "busy",
+      message: expect.stringContaining("独占打开"),
+    });
+    await expect(phone.client.call("sessions.setConfig", { sessionId: id, optionId: "permissions", value: "full-access" })).rejects.toMatchObject({
+      appCode: "not_supported",
+    });
+
+    // When idle but still locked by the desktop app: gives an accurate idle-lock message (not "running").
     desk.endTurn();
     await waitFor(() => host.hub.getSession(id).state === "idle");
-
-    // Asked, and nothing began: then it waits in the queue after all.
-    starts = false;
-    expect(await prompt(id, "t2", "never started there")).toEqual({ delivery: "queued" });
-    await waitFor(() => desk.queue().length === 1);
-    desk.runQueued("Late.");
-    await waitFor(() => host.hub.getSession(id).queue === undefined);
-    await bus.close();
+    expect(host.hub.getSession(id).driver).toBe("desktop");
+    const sendIdleError = await prompt(id, "d-idle", "follow up while idle").catch((error: unknown) => error);
+    expect(sendIdleError).toMatchObject({ appCode: "busy", message: expect.stringContaining("分叉并继续") });
+    expect((sendIdleError as Error).message).not.toContain("正在运行");
+    expect(desk.queue()).toEqual([]);
+    expect(phone.of(id).filter((e) => e.update.sessionUpdate === "ls_notice")).toEqual([]);
   });
 
-  it("is an ordinary session again once that Codex lets go, with nothing twice and nothing missing", async () => {
+  it("forks a locked desktop thread immediately via official thread/fork into a controllable LinkShell session", async () => {
+    const { session: forked } = await phone.client.call("sessions.fork", { sessionId: id, worktree: false });
+    expect(forked.id).not.toBe(id);
+    expect(forked.forkedFrom).toBe(id);
+    expect(forked.driver).toBeUndefined();
+
+    await phone.client.call("sessions.subscribe", { sessionId: forked.id, fromSeq: 0 });
+    expect(phone.said(forked.id)).toEqual(["fix the build"]);
+    expect(phone.agentText(forked.id)).toBe("Looking.Built.");
+    expect(await prompt(forked.id, "fork-msg-1", "continue in fork")).toEqual({ delivery: "started" });
+    await waitFor(() => phone.turnsEnded(forked.id).length === 1);
+    expect(phone.agentText(forked.id)).toBe("Looking.Built.echo: continue in fork");
+
+    // Because `fork()` tracks `forkedHere`, the forked thread is NOT misclassified as external `kept`
+    // and cleanly unloads + releases its writer lock once no client watches it.
+    await phone.client.call("sessions.unsubscribe", { sessionId: forked.id });
+    await waitFor(() => !existsSync(join(disk, `${forked.nativeId}.lock`)));
+  });
+
+  it("auto-promotes to full control as soon as the desktop app releases its lock, with nothing twice and nothing missing", async () => {
     // Written just before it closed, after the host last looked.
     desk.startTurn("one more thing");
     desk.add({ type: "agentMessage", id: "a3", text: "Done." });
     desk.endTurn();
     desk.letGo();
 
-    expect(await prompt(id, "d3", "from the phone again")).toEqual({ delivery: "started" });
-    await waitFor(() => phone.turnsEnded(id).length === 1);
-    expect(phone.said(id)).toEqual(["fix the build", "from the phone", "a long job", "another long job", "a third long job", "look at main only", "and now the server", "started late", "never started there", "one more thing", "from the phone again"]);
-    expect(phone.agentText(id)).toBe("Looking.Built.On it.Late.Done.echo: from the phone again");
-    expect(phone.tools(id)).toHaveLength(2);
+    // Auto-detection promotes while watched without requiring a failed send first.
+    await waitFor(() => host.hub.getSession(id).driver === "none");
     expect(host.hub.getSession(id)).toMatchObject({ state: "idle", driver: "none" });
-    // What the phone has is the log, in order.
+
+    expect(await prompt(id, "d3", "from LinkShell again")).toEqual({ delivery: "started" });
+    await waitFor(() => phone.turnsEnded(id).length === 1);
+    expect(phone.said(id)).toEqual(["fix the build", "one more thing", "from LinkShell again"]);
+    expect(phone.agentText(id)).toBe("Looking.Built.Done.echo: from LinkShell again");
+    expect(phone.tools(id)).toHaveLength(2);
+    expect(phone.of(id).filter((e) => e.update.sessionUpdate === "ls_notice")).toEqual([]);
+    // What the client has is the log, in order.
     expect(phone.of(id).map((e) => e.seq)).toEqual(Array.from({ length: phone.of(id).length }, (_, i) => i + 1));
 
-    // Nobody has it open: the host lets go of it, and that Codex can open it again.
+    // Nobody has it open: the host lets go of it, and another Codex can open it again.
     await phone.client.call("sessions.unsubscribe", { sessionId: id });
     await waitFor(() => !existsSync(join(disk, "desk-thread.lock")));
   });

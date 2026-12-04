@@ -87,11 +87,13 @@ describe("HOST_PROTOCOL & sacred invariants", () => {
         durableQueue: true,
         worktreeTriState: true,
         screenStructuredErrors: true,
+        externalLockObservation: true,
       },
       agents: [],
     });
     expect(machine.relayMachineId).toBe("peer-ed25519-id");
     expect(machine.capabilities?.durableQueue).toBe(true);
+    expect(machine.capabilities?.externalLockObservation).toBe(true);
 
     const wt = worktreeEntrySchema.parse({
       path: "/tmp/wt",

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   emptyView,
+  hasHostFeature,
   resolveSubmissionId,
   shownQueue,
   type ClientState,
@@ -85,6 +86,7 @@ export function SessionComposer({
   const reviewKey = diffReviewSessionKey(computerKey, session.id) ?? sessionKey;
 
   const online = useClientSelector(connection, (s) => s.status === "online", false);
+  const machine = useClientSelector(connection, (s) => s.machine, undefined);
   const agentInfo = useClientSelector(
     connection,
     (s) => s.machine?.agents.find((entry) => entry.id === session.agent),
@@ -195,13 +197,13 @@ export function SessionComposer({
   const isRunning = session.state === "running" || view.turnActive;
   const driver = view.driver ?? session.driver;
   const desktopDriven = driver === "desktop";
-  // Codex shares the owner's turn via steer/interrupt; it has no Claude-style driver handoff.
-  const externalCodex = desktopDriven && session.agent === "codex" && isRunning;
-  const controlKey = sessionKey;
-  const [controlled, setControlled] = useState<string>();
-  const [firstSteer, setFirstSteer] = useState(false);
-  const controllingCodex = externalCodex && controlled === controlKey;
-  const insertFirst = controllingCodex && firstSteer;
+  const handoffDriven = (agentInfo?.tier === "handoff" && desktopDriven) || (!agentInfo?.tier && session.agent === "claude" && desktopDriven);
+  // An observed multi-client session (e.g. Codex) is exclusively writer-locked by an external desktop app.
+  // Older hosts (without `externalLockObservation`) may leave `driver === "desktop"` stale while idle until
+  // the user sends a message to trigger `takeUp()`, so keep idle unlocked on older hosts for backward compatibility.
+  const multiClientDesktop = (agentInfo?.tier === "multi_client" || (!agentInfo?.tier && session.agent === "codex")) && desktopDriven;
+  const externalLocked = multiClientDesktop && (isRunning || hasHostFeature(machine, "externalLockObservation"));
+  const [forking, setForking] = useState(false);
   // While the computer's own terminal drives a handoff session, a message there can only stop
   // the turn; elsewhere the agent's capabilities say whether it can be taken into the turn.
   const canSteer = Boolean(
@@ -575,7 +577,6 @@ export function SessionComposer({
         return false;
       }
 
-      if (insertFirst) setFirstSteer(false);
       if (useOverride) {
         reviewPendingSubmissionRef.current = undefined;
       } else {
@@ -625,6 +626,19 @@ export function SessionComposer({
 
   const handleCancel = () => {
     reportOnFailure(connection.store.getState().cancel(session.id));
+  };
+
+  const handleForkAndContinue = async () => {
+    if (forking || !online) return;
+    setForking(true);
+    try {
+      const forked = await connection.store.getState().forkSession(session.id);
+      routerStore.getState().openSession(computerKey, forked.id);
+    } catch (error) {
+      reportDesktopError(describeActionError(error, copy.actionFailed, locale));
+    } finally {
+      if (aliveRef.current) setForking(false);
+    }
   };
 
   const handleMoveQueuedUp = async (index: number) => {
@@ -681,20 +695,22 @@ export function SessionComposer({
                 <span className="ls-composer-queue-text">{entry.text}</span>
                 {!entry.pending && (
                   <>
-                    <Tooltip content={t("desktop.composer.sendNow")}>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={!online}
-                        onClick={() =>
-                          reportOnFailure(connection.store
-                            .getState()
-                            .sendQueuedNow(session.id, entry.clientMessageId))
-                        }
-                      >
-                        {t("desktop.composer.sendNow")}
-                      </Button>
-                    </Tooltip>
+                    {!externalLocked && (
+                      <Tooltip content={t("desktop.composer.sendNow")}>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={!online}
+                          onClick={() =>
+                            reportOnFailure(connection.store
+                              .getState()
+                              .sendQueuedNow(session.id, entry.clientMessageId))
+                          }
+                        >
+                          {t("desktop.composer.sendNow")}
+                        </Button>
+                      </Tooltip>
+                    )}
                     <Tooltip content={t("desktop.composer.editQueued")}>
                       <IconButton
                         icon="edit"
@@ -767,24 +783,38 @@ export function SessionComposer({
           </div>
         )}
 
-        {/* Handoff takeover banner when session is currently driven in a local terminal */}
-        {(session.agent === "claude" && desktopDriven) || (externalCodex && !controllingCodex) ? (
-          <div className="ls-composer-box" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: "12px 16px" }}>
+        {/* Handoff takeover banner (Claude terminal) or truthful read-only lock banner (external Codex desktop app) */}
+        {handoffDriven || externalLocked ? (
+          <div className="ls-composer-box" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "12px 16px" }}>
             <span style={{ fontSize: 13, color: "var(--ls-fg-2)" }}>
-              {externalCodex ? copy.codexControlBanner : copy.desktopDrivenBanner}
+              {externalLocked
+                ? isRunning
+                  ? copy.codexLockedRunningBanner
+                  : copy.codexLockedIdleBanner
+                : copy.desktopDrivenBanner}
             </span>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={!online}
-              onClick={() => externalCodex ? (setControlled(controlKey), setFirstSteer(true)) : reportOnFailure(connection.store.getState().takeover(session.id))}
-            >
-              {t("desktop.composer.takeover")}
-            </Button>
+            {externalLocked ? (
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={!online || forking}
+                onClick={() => void handleForkAndContinue()}
+              >
+                {copy.forkAndContinue}
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={!online}
+                onClick={() => reportOnFailure(connection.store.getState().takeover(session.id))}
+              >
+                {t("desktop.composer.takeover")}
+              </Button>
+            )}
           </div>
         ) : (
           <ComposerBox
-            autoFocus={controllingCodex}
             value={text}
             onChange={setText}
             placeholder={
@@ -818,7 +848,7 @@ export function SessionComposer({
             onRemovePastedBlock={(id) =>
               setPastedBlocks((prev) => prev.filter((b) => b.id !== id))
             }
-            onSubmit={(options) => void submitMessage(insertFirst ? { steerNow: true } : options)}
+            onSubmit={(options) => void submitMessage(options)}
             onCycleMode={modeOption ? handleCycleMode : undefined}
             onCancel={isRunning && online ? handleCancel : undefined}
             leftControls={
@@ -854,7 +884,7 @@ export function SessionComposer({
                   </Tooltip>
                 )}
 
-                {isRunning && !insertFirst && hasSendablePayload && (
+                {isRunning && hasSendablePayload && (
                   <Button
                     variant="secondary"
                     size="sm"
@@ -866,18 +896,14 @@ export function SessionComposer({
                 )}
 
                 <Tooltip
-                  content={
-                    insertFirst ? t("desktop.composer.steer") : isRunning ? t("desktop.composer.queue") : t("desktop.composer.send")
-                  }
+                  content={isRunning ? t("desktop.composer.queue") : t("desktop.composer.send")}
                 >
                   <button
                     type="button"
                     className="ls-composer-send-btn"
-                    aria-label={
-                      insertFirst ? t("desktop.composer.steer") : isRunning ? t("desktop.composer.queue") : t("desktop.composer.send")
-                    }
+                    aria-label={isRunning ? t("desktop.composer.queue") : t("desktop.composer.send")}
                     disabled={sending || !hasSendablePayload}
-                    onClick={() => void submitMessage({ steerNow: insertFirst })}
+                    onClick={() => void submitMessage()}
                   >
                     <DesktopIcon name="arrow-up" size="sm" />
                   </button>

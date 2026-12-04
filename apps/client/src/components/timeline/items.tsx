@@ -548,10 +548,10 @@ export const TurnEnd = memo(function TurnEnd({ item }: { item: Of<"turn-end"> })
 export const DriverChange = memo(function DriverChange({ item }: { item: Of<"driver"> }) {
   const copy =
     item.driver === "remote"
-      ? { sf: "iphone" as const, md: "smartphone" as const, text: "手机接管了会话" }
+      ? { sf: "iphone" as const, md: "smartphone" as const, text: "已在 LinkShell 中接管" }
       : item.driver === "desktop"
-        ? { sf: "laptopcomputer" as const, md: "laptop_mac" as const, text: "回到电脑上继续" }
-        : { sf: "pause.circle" as const, md: "pause_circle" as const, text: "电脑终端已退出 · 可以在这里继续" };
+        ? { sf: "laptopcomputer" as const, md: "laptop_mac" as const, text: "当前由电脑端控制" }
+        : { sf: "checkmark.circle" as const, md: "check_circle" as const, text: "已解除独占 · 可以在这里继续" };
   return <CenterPill icon={<Icon sf={copy.sf} md={copy.md} size={13} color={colors.secondaryLabel} />} text={copy.text} />;
 });
 

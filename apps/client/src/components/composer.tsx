@@ -108,6 +108,8 @@ export interface ComposerProps {
   /** Answers the questions of a pending request. */
   onAnswer: (requestId: string, answers: QuestionAnswer[]) => Promise<void>;
   onTakeover: () => Promise<void>;
+  /** Forks an externally locked session into a LinkShell-owned thread and opens it. */
+  onFork?: () => Promise<void>;
   /** Opens the sheet with every session setting. */
   onSettings: () => void;
   /** Messages the computer holds until the current turn ends. */
@@ -200,10 +202,10 @@ export function Composer(props: ComposerProps) {
   const name = agentLook(agent).short;
   const blocked = blockedReason(props, pick);
   const tier = props.agentInfo?.tier;
-  const [codexControls, setCodexControls] = useState<{ session: string; first: boolean }>();
-  const externalCodex = agent === "codex" && driver === "desktop" && turnActive;
-  const insertFirst = externalCodex && codexControls?.session === props.sessionId && codexControls.first;
-  const desktopDriving = (tier === "handoff" && driver === "desktop") || (externalCodex && codexControls?.session !== props.sessionId);
+  const handoffDriving = (tier === "handoff" && driver === "desktop") || (!tier && agent === "claude" && driver === "desktop");
+  const multiClientDesktop = (tier === "multi_client" || (!tier && agent === "codex")) && driver === "desktop";
+  const externalLocked = multiClientDesktop && (turnActive || hasHostFeature(machine, "externalLockObservation"));
+  const desktopDriving = handoffDriving || externalLocked;
   const trimmed = text.trim();
   const canUploadFiles = Boolean(props.cwd && hasHostFeature(machine, "fileManage"));
   const canAttachImages = (props.agentInfo?.capabilities.images ?? false) || canUploadFiles;
@@ -477,12 +479,11 @@ export function Composer(props: ComposerProps) {
       setText("");
       setAttachments([]);
       clearedInput = true;
-      const delivery = await props.onSend(content, insertFirst, submission.clientMessageId);
+      const delivery = await props.onSend(content, false, submission.clientMessageId);
       if (delivery !== "failed") {
         pendingSubmissionRef.current = undefined;
         uploadCacheRef.current.clear();
       }
-      if (insertFirst && delivery !== "failed") setCodexControls({ session: props.sessionId, first: false });
       if (delivery === "steered") showFlash(pick({ zh: "已插话，正在调整方向", en: "Steered into current turn", ja: "現在のターンに指示を反映しました" }));
       else if (delivery === "failed") haptics.error();
     } catch (error) {
@@ -765,11 +766,13 @@ export function Composer(props: ComposerProps) {
                 sendAction={queuedSendAction(props.agentInfo, turnActive, driver)}
                 status={
                   blocked?.title ??
-                  (desktopDriving
-                    ? pick({ zh: "接管后可调整队列", en: "Take over to manage queue", ja: "引き継ぐとキューを編集できます" })
-                    : turnActive
-                      ? pick({ zh: "完成当前回合后依次发送", en: "Sends after current turn", ja: "現在のターン終了後に順次送信" })
-                      : pick({ zh: "等待电脑接收", en: "Waiting for computer", ja: "PC の受信待ち" }))
+                  (externalLocked
+                    ? pick({ zh: "电脑端独占锁定中，释放或分叉后可发送", en: "Locked by desktop app; release or fork to send", ja: "デスクトップアプリがロック中。解除またはフォーク後に送信できます" })
+                    : handoffDriving
+                      ? pick({ zh: "接管后可调整队列", en: "Take over to manage queue", ja: "引き継ぐとキューを編集できます" })
+                      : turnActive
+                        ? pick({ zh: "完成当前回合后依次发送", en: "Sends after current turn", ja: "現在のターン終了後に順次送信" })
+                        : pick({ zh: "等待电脑接收", en: "Waiting for computer", ja: "PC の受信待ち" }))
                 }
                 onSendNow={props.onSendQueuedNow}
                 onEdit={(clientMessageId) => void editQueued(clientMessageId)}
@@ -952,7 +955,11 @@ export function Composer(props: ComposerProps) {
               keyboardShouldPersistTaps="handled"
               bounces={false}
             >
-              <TakeoverPanel onTakeover={externalCodex ? async () => setCodexControls({ session: props.sessionId, first: true }) : props.onTakeover} onStop={turnActive ? stop : undefined} stopping={stopping} />
+              {externalLocked ? (
+                <ExternalLockedPanel running={turnActive} onFork={props.onFork} />
+              ) : (
+                <TakeoverPanel onTakeover={props.onTakeover} onStop={turnActive ? stop : undefined} stopping={stopping} />
+              )}
             </ScrollView>
           </View>
         ) : (
@@ -1066,7 +1073,7 @@ export function Composer(props: ComposerProps) {
                   {turnActive ? <RoundButton label={t("session.stop")} onPress={() => void stop()} busy={stopping} tone="stop" /> : null}
                   {turnActive && !hasContent ? null : (
                     <RoundButton
-                      label={insertFirst ? pick({ zh: "插入当前回合", en: "Steer", ja: "現在のターンに挿入" }) : turnActive ? pick({ zh: "排队", en: "Queue", ja: "予約" }) : t("composer.send")}
+                      label={turnActive ? pick({ zh: "排队", en: "Queue", ja: "予約" }) : t("composer.send")}
                       wide={turnActive && !compact}
                       onPress={() => void send()}
                       disabled={!hasContent || inputDisabled}
@@ -1220,6 +1227,88 @@ function TakeoverPanel({ onTakeover, onStop, stopping = false }: { onTakeover: (
         </View>
         {onStop ? <RoundButton label={t("session.stop")} onPress={() => void onStop()} busy={stopping} tone="stop" /> : null}
         <Button title={pick({ zh: "接管", en: "Take over", ja: "引き継ぐ" })} variant="primary" busy={busy} onPress={() => void takeover()} icon={{ sf: "iphone", md: "smartphone" }} />
+      </View>
+      {error ? (
+        <Text selectable style={[type.footnote, { color: colors.danger }]}>
+          {error}
+        </Text>
+      ) : null}
+    </Glass>
+  );
+}
+
+function ExternalLockedPanel({ running, onFork }: { running: boolean; onFork?: () => Promise<void> }) {
+  const { pick } = useLocale();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const forkNow = async () => {
+    if (!onFork || busy) return;
+    haptics.medium();
+    setBusy(true);
+    setError(null);
+    try {
+      await onFork();
+      haptics.success();
+    } catch (reason) {
+      haptics.error();
+      setError(describeActionError(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Glass style={{ borderRadius: radius.panel, padding: 14, gap: 12 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
+        <View
+          style={{
+            width: 40,
+            height: 40,
+            borderRadius: radius.control,
+            borderCurve: "continuous",
+            backgroundColor: colors.fill,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Icon sf="laptopcomputer" md="laptop_mac" size={20} color={colors.label} />
+        </View>
+        <View style={{ flex: 1, minWidth: 120, gap: 2 }}>
+          <Text style={[type.subhead, { color: colors.label, fontWeight: "600" }]}>
+            {running
+              ? pick({
+                  zh: "ChatGPT / Codex 桌面端正在运行此回合",
+                  en: "Running in ChatGPT / Codex desktop app",
+                  ja: "ChatGPT / Codex デスクトップで実行中",
+                })
+              : pick({
+                  zh: "ChatGPT / Codex 桌面端正独占此会话",
+                  en: "Locked by ChatGPT / Codex desktop app",
+                  ja: "ChatGPT / Codex デスクトップが占有中",
+                })}
+          </Text>
+          <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
+            {running
+              ? pick({
+                  zh: "实时只读同步中；请在电脑端停止并切走，或分叉到 LinkShell 继续",
+                  en: "Live read-only sync. Stop & switch away there, or fork into LinkShell to continue.",
+                  ja: "読み取り専用で同期中。あちらを停止して切り替えるか、フォークして続行できます。",
+                })
+              : pick({
+                  zh: "实时只读同步中；切走那边会自动解锁，或分叉到 LinkShell 立刻继续",
+                  en: "Live read-only sync. Unlocks when closed there, or fork into LinkShell now.",
+                  ja: "読み取り専用で同期中。あちらを閉じると自動解除、または今すぐフォークできます。",
+                })}
+          </Text>
+        </View>
+        {onFork ? (
+          <Button
+            title={pick({ zh: "分叉并继续", en: "Fork & Continue", ja: "フォークして続行" })}
+            variant="primary"
+            busy={busy}
+            onPress={() => void forkNow()}
+            icon={{ sf: "arrow.triangle.branch", md: "call_split" }}
+          />
+        ) : null}
       </View>
       {error ? (
         <Text selectable style={[type.footnote, { color: colors.danger }]}>

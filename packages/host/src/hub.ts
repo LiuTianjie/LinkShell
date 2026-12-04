@@ -199,6 +199,7 @@ export class SessionHub {
       }
     },
     desktop: (agent, nativeId) => this.desktops.get(sessionIdFor(agent, nativeId)),
+    sessionDriver: (agent, nativeId) => this.store.getSession(sessionIdFor(agent, nativeId))?.driver,
     state: (agent, nativeId) => {
       const sessionId = sessionIdFor(agent, nativeId);
       return {
@@ -1233,7 +1234,7 @@ export class SessionHub {
     if (!task) throw RpcError.app("not_found", "这个任务已经不在会话记录里");
     if (task.state !== "running") throw RpcError.app("busy", "这个任务已经结束了");
     const driver = this.requireDriver(summary.agent);
-    if (!task.canStop || !driver.stopTask) throw RpcError.app("not_supported", "这个任务不能在手机上停止");
+    if (!task.canStop || !driver.stopTask) throw RpcError.app("not_supported", "这个任务不能在 LinkShell 中停止");
     await driver.stopTask(summary.nativeId, taskId);
   }
 

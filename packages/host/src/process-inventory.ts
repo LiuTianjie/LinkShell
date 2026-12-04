@@ -181,6 +181,19 @@ export function extractHomeArg(commandLine: string): string | undefined {
   return unquoted?.[1]?.trim() || undefined;
 }
 
+/**
+ * Extracts the owning desktop app PID embedded in a macOS menubar helper socket path:
+ * `.../linkshell-menubar-<ownerPid>-<hex>.sock`.
+ * Because macOS launches the menubar helper via `/usr/bin/open -n`, its `ppid` becomes `1` (launchd)
+ * instead of the current Electron app, so ancestor traversal alone cannot identify ownership.
+ */
+export function extractMenubarOwnerPid(commandLine: string): number | undefined {
+  const match = /(?:^|[\s"'\\/])linkshell-menubar-(\d+)-[0-9a-f]+\.sock(?=$|[\s"'])/i.exec(commandLine);
+  if (!match?.[1]) return undefined;
+  const ownerPid = Number(match[1]);
+  return Number.isSafeInteger(ownerPid) && ownerPid > 0 ? ownerPid : undefined;
+}
+
 /** Extracts `LINKSHELL_HOME=<value>` from macOS `ps -Eww` output or NUL-delimited Linux `/proc/<pid>/environ`. */
 export function extractEnvHomeFromText(text: string): string | undefined {
   if (text.includes("\0")) {
@@ -437,6 +450,12 @@ export function classifyProcesses(entries: readonly RawProcessEntry[], options: 
       resolvedHome = targetHome;
     }
 
+    const menubarOwnerPid = kind === "menubar" ? extractMenubarOwnerPid(entry.commandLine) : undefined;
+    const protectedSelfOrAncestor =
+      ancestors.has(entry.pid) ||
+      excluded.has(entry.pid) ||
+      (menubarOwnerPid !== undefined && (ancestors.has(menubarOwnerPid) || excluded.has(menubarOwnerPid)));
+
     classified.push({
       pid: entry.pid,
       ppid: entry.ppid,
@@ -448,7 +467,7 @@ export function classifyProcesses(entries: readonly RawProcessEntry[], options: 
       explicitHome,
       ...(bundlePath ? { bundlePath } : {}),
       isUnpackedBundle,
-      protectedSelfOrAncestor: ancestors.has(entry.pid) || excluded.has(entry.pid),
+      protectedSelfOrAncestor,
     });
   }
 

@@ -36,6 +36,7 @@ import {
   sessionUiStore,
 } from "../src/features/session";
 import { desktopHostImageCache } from "../src/features/session/MarkdownView";
+import { SessionComposer } from "../src/features/session/SessionComposer";
 import { resolveFileHrefTarget } from "../src/features/session/session-helpers";
 import {
   inspectorTabsStore,
@@ -1862,5 +1863,229 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     expect(container.textContent).toContain("我会分两步看");
     expect(container.textContent).toContain("query_eu.py");
     expect(container.textContent).toContain("needle-secret-metric=2232");
+  });
+
+  it("renders truthful read-only lock banner + 1-click Fork and Continue for Codex desktop lock, while preserving Take Over for Claude", async () => {
+    const forkSpy = vi.fn(async () => ({
+      id: "codex:forked-from-lock",
+      agent: "codex",
+      nativeId: "forked-from-lock",
+      cwd: "/Users/dev/linkshell",
+      state: "idle" as const,
+      pendingPermissions: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      lastSeq: 0,
+      archived: false,
+    }));
+    const takeoverSpy = vi.fn(async () => {});
+    const codexLocked: SessionSummary = {
+      id: "codex:locked-1",
+      agent: "codex",
+      nativeId: "locked-1",
+      cwd: "/Users/dev/linkshell",
+      title: "Locked in ChatGPT",
+      state: "idle",
+      driver: "desktop",
+      pendingPermissions: 0,
+      createdAt: Date.now() - 10_000,
+      updatedAt: Date.now(),
+      lastSeq: 2,
+      archived: false,
+      queue: [{ clientMessageId: "q-leftover", text: "stale queued item", images: 0 }],
+    };
+    const claudeHandoff: SessionSummary = {
+      id: "claude:handoff-1",
+      agent: "claude",
+      nativeId: "handoff-1",
+      cwd: "/Users/dev/linkshell",
+      title: "Claude Terminal",
+      state: "idle",
+      driver: "desktop",
+      pendingPermissions: 0,
+      createdAt: Date.now() - 10_000,
+      updatedAt: Date.now(),
+      lastSeq: 1,
+      archived: false,
+    };
+
+    const { connection } = createMockConnection({
+      state: {
+        machine: {
+          machineId: "machine-local-1",
+          hostname: "MacBook Pro",
+          platform: "darwin",
+          hostVersion: "0.10.140",
+          protocol: 5,
+          capabilities: {
+            externalLockObservation: true,
+          },
+          agents: [
+            {
+              id: "codex",
+              label: "Codex",
+              tier: "multi_client",
+              installed: true,
+              capabilities: {
+                interrupt: true,
+                permissions: true,
+                images: true,
+                models: true,
+                modes: true,
+                steer: true,
+                fork: true,
+                forkTurn: true,
+                side: true,
+              },
+            },
+            {
+              id: "claude",
+              label: "Claude Code",
+              tier: "handoff",
+              installed: true,
+              capabilities: {
+                interrupt: true,
+                permissions: true,
+                images: true,
+                models: true,
+                modes: true,
+                steer: false,
+                fork: true,
+                forkTurn: false,
+                side: true,
+              },
+            },
+          ],
+        },
+        sessions: [codexLocked, claudeHandoff],
+        views: {
+          [codexLocked.id]: { ...emptyView(codexLocked.id), driver: "desktop" },
+          [claudeHandoff.id]: { ...emptyView(claudeHandoff.id), driver: "desktop" },
+        },
+        agents: [
+          {
+            id: "codex",
+            label: "Codex",
+            tier: "multi_client",
+            installed: true,
+            capabilities: {
+              interrupt: true,
+              permissions: true,
+              images: true,
+              models: true,
+              modes: true,
+              steer: true,
+              fork: true,
+              forkTurn: true,
+              side: true,
+            },
+          },
+          {
+            id: "claude",
+            label: "Claude Code",
+            tier: "handoff",
+            installed: true,
+            capabilities: {
+              interrupt: true,
+              permissions: true,
+              images: true,
+              models: true,
+              modes: true,
+              steer: false,
+              fork: true,
+              forkTurn: false,
+              side: true,
+            },
+          },
+        ],
+      },
+      actions: { forkSession: forkSpy, takeover: takeoverSpy },
+    });
+
+    // 1. Codex external lock (idle): shows read-only lock banner + Fork button, hides Send Now on queued item, no Take Over button.
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionComposer
+            computerKey={connection.computer.key}
+            connection={connection}
+            session={codexLocked}
+            view={connection.store.getState().views[codexLocked.id]!}
+          />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+
+    expect(container.textContent).toContain("Fork & Continue");
+    expect(container.textContent).toContain("read-only sync");
+    expect(container.textContent).not.toContain("Take Over Session");
+    expect(container.textContent).not.toContain("Send Now");
+    expect(container.textContent).toContain("stale queued item");
+
+    const forkBtn = [...container.querySelectorAll("button")].find((btn) => btn.textContent?.includes("Fork & Continue"));
+    expect(forkBtn).toBeDefined();
+    await act(async () => {
+      forkBtn!.click();
+    });
+    await flushAsync();
+    expect(forkSpy).toHaveBeenCalledWith(codexLocked.id);
+
+    // 2. Claude handoff: keeps Take Over Session button calling `takeover`.
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionComposer
+            computerKey={connection.computer.key}
+            connection={connection}
+            session={claudeHandoff}
+            view={connection.store.getState().views[claudeHandoff.id]!}
+          />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+
+    const takeoverBtn = [...container.querySelectorAll("button")].find((btn) => btn.textContent?.includes("Take Over Session"));
+    expect(takeoverBtn).toBeDefined();
+    await act(async () => {
+      takeoverBtn!.click();
+    });
+    await flushAsync();
+    expect(takeoverSpy).toHaveBeenCalledWith(claudeHandoff.id);
+
+    // 3. Backward compatibility with legacy v5 Host (<= 0.10.139, without `externalLockObservation`):
+    //    An idle Codex session with stale `driver: "desktop"` MUST keep the composer usable so un-upgraded hosts can recover.
+    const { connection: legacyConn } = createMockConnection({
+      state: {
+        machine: {
+          machineId: "machine-old-1",
+          hostname: "Old Mac",
+          platform: "darwin",
+          hostVersion: "0.10.139",
+          protocol: 5,
+          capabilities: { durableQueue: true },
+          agents: connection.store.getState().agents,
+        },
+        sessions: [codexLocked],
+        views: { [codexLocked.id]: { ...emptyView(codexLocked.id), driver: "desktop" } },
+        agents: connection.store.getState().agents,
+      },
+    });
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionComposer
+            computerKey={legacyConn.computer.key}
+            connection={legacyConn}
+            session={codexLocked}
+            view={legacyConn.store.getState().views[codexLocked.id]!}
+          />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+    expect(container.querySelector("textarea")).not.toBeNull();
+    expect(container.textContent).not.toContain("Fork & Continue");
   });
 });

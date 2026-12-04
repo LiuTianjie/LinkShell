@@ -350,7 +350,9 @@ export interface SessionCopy {
   cmdCodexCompact: string;
   cmdCodexReview: string;
   cmdClearDraft: string;
-  codexControlBanner: string;
+  codexLockedRunningBanner: string;
+  codexLockedIdleBanner: string;
+  forkAndContinue: string;
   desktopDrivenBanner: string;
   dropFilesHint: string;
   commandsHeading: string;
@@ -513,7 +515,9 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     cmdCodexCompact: "压缩当前对话上下文",
     cmdCodexReview: "对当前分支或未提交改动执行代码审查",
     cmdClearDraft: "清空当前已输入的草稿",
-    codexControlBanner: "Codex 正在电脑上运行。接管后可插入消息或停止本轮；接管本身不会打断它。",
+    codexLockedRunningBanner: "此会话正在电脑的 ChatGPT / Codex 桌面端运行（实时只读同步中）。无法从外部强制打断；可在那边停止并切走后继续，或直接分叉到 LinkShell 继续。",
+    codexLockedIdleBanner: "此会话正由电脑的 ChatGPT / Codex 桌面端独占打开（实时只读同步中）。切走或关闭那边后会自动解锁，或直接分叉到 LinkShell 立刻继续。",
+    forkAndContinue: "分叉并继续",
     desktopDrivenBanner: "此会话当前在电脑终端中操作，接管后即可在此继续对话。",
     dropFilesHint: "松开以添加附件（单文件上限 20 MB）",
     commandsHeading: "斜杠命令",
@@ -669,7 +673,9 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     cmdCodexCompact: "Compact the current conversation",
     cmdCodexReview: "Review the current branch or uncommitted changes",
     cmdClearDraft: "Clear what you've typed",
-    codexControlBanner: "Codex is running on your computer. Take control to steer or stop this turn without interrupting it on entry.",
+    codexLockedRunningBanner: "This turn is running in the ChatGPT / Codex desktop app (live read-only sync). Stop and switch away there to unlock, or fork into LinkShell to continue now.",
+    codexLockedIdleBanner: "This session is exclusively open in the ChatGPT / Codex desktop app (live read-only sync). Switch away or close it there to unlock automatically, or fork into LinkShell to reply now.",
+    forkAndContinue: "Fork & Continue",
     desktopDrivenBanner: "This session is currently controlled in the local terminal. Take over to reply here.",
     dropFilesHint: "Drop files to attach (up to 20 MB each)",
     commandsHeading: "Slash Commands",
@@ -825,7 +831,9 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     cmdCodexCompact: "現在の会話を圧縮",
     cmdCodexReview: "現在のブランチまたは未コミットの変更をレビュー",
     cmdClearDraft: "入力中の下書きを消去",
-    codexControlBanner: "Codex はコンピュータ上で実行中です。引き継いだ後にメッセージの挿入や停止ができます。",
+    codexLockedRunningBanner: "このターンは ChatGPT / Codex デスクトップアプリで実行中です（読み取り専用同期）。あちらで停止して別スレッドへ切り替えるか、LinkShell にフォークして続行してください。",
+    codexLockedIdleBanner: "このセッションは ChatGPT / Codex デスクトップアプリで排他的に開かれています（読み取り専用同期）。あちらを閉じると自動解除されますが、今すぐフォークして続行もできます。",
+    forkAndContinue: "フォークして続行",
     desktopDrivenBanner: "現在ターミナル側で操作中です。引き継ぐとここから返信できます。",
     dropFilesHint: "ドロップして添付（1ファイル上限 20 MB）",
     commandsHeading: "スラッシュコマンド",

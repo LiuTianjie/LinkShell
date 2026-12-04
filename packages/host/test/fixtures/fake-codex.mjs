@@ -76,18 +76,24 @@ function onDisk(id) {
 /** The process that has the thread loaded, if it is still alive. */
 function writer(id) {
   if (!DISK || !existsSync(lockPath(id))) return undefined;
-  const pid = Number(readFileSync(lockPath(id), "utf8"));
+  const raw = readFileSync(lockPath(id), "utf8").trim();
+  const [pidPart, variant] = raw.split(":");
+  const pid = Number(pidPart);
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
   try {
     process.kill(pid, 0);
-    return pid;
+    return { pid, variant };
   } catch {
     return undefined;
   }
 }
 function lock(id) {
   if (!DISK) return;
-  const pid = writer(id);
-  if (pid !== undefined && pid !== process.pid) throw { code: -32600, message: `thread ${id} already has an active writer` };
+  const holder = writer(id);
+  if (holder && holder.pid !== process.pid) {
+    const phrase = holder.variant === "live-local" ? "already has a live local writer" : "already has an active writer";
+    throw { code: -32600, message: `thread ${id} ${phrase}` };
+  }
   writeFileSync(lockPath(id), String(process.pid));
 }
 /** Like Codex: a thread nobody is subscribed to, and that isn't working, is unloaded and free for another process. */
@@ -95,7 +101,7 @@ function unloadIfUnused(thread) {
   if (thread.subscribers.size > 0 || thread.active) return;
   thread.loaded = false;
   if (!DISK) return;
-  if (writer(thread.meta.id) === process.pid) rmSync(lockPath(thread.meta.id), { force: true });
+  if (writer(thread.meta.id)?.pid === process.pid) rmSync(lockPath(thread.meta.id), { force: true });
   if (thread.turns.length > 0) threads.delete(thread.meta.id);
 }
 const queuePath = (id) => join(DISK, `${id}.queue.json`);
@@ -482,7 +488,7 @@ const handlers = {
     },
   }),
   "thread/fork": (params, conn) => {
-    const source = threads.get(params.threadId);
+    const source = threads.get(params.threadId) ?? onDisk(params.threadId);
     if (!source) throw { code: -32600, message: "unknown thread" };
     const end = params.lastTurnId ? source.turns.findIndex((turn) => turn.id === params.lastTurnId) : source.turns.length - 1;
     if (end < 0 && params.lastTurnId) throw { code: -32600, message: "unknown turn" };

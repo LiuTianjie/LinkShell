@@ -58,8 +58,15 @@ describe("host capabilities gate", () => {
     expect(hasHostFeature(machine, "durableQueue")).toBe(true);
     expect(hasHostFeature(machine, "worktreeTriState")).toBe(false);
     expect(hasHostFeature(machine, "gitDiff")).toBe(false);
-    // Unspecified keys fall back to protocol revision
+    // Unspecified keys fall back to protocol revision, except post-v5 explicit-only flags.
     expect(hasHostFeature(machine, "screenStructuredErrors")).toBe(true);
+    expect(hasHostFeature(machine, "externalLockObservation")).toBe(false);
+    expect(
+      hasHostFeature(
+        makeMachine({ protocol: 5, capabilities: { externalLockObservation: true } }),
+        "externalLockObservation",
+      ),
+    ).toBe(true);
   });
 
   it("falls back cleanly to MIN_HOST_PROTOCOL on legacy hosts without capabilities", () => {

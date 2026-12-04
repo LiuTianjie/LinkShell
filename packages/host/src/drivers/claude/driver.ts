@@ -981,7 +981,7 @@ export class ClaudeDriver extends AcpDriver {
     if (!(await busy())) return;
     // On Windows `process.kill(pid, "SIGINT")` invokes TerminateProcess and hard-kills the desktop app.
     if (process.platform === "win32") {
-      throw RpcError.app("busy", "Windows 上无法从手机中断电脑端正在运行的 Claude 回合：请在电脑上按 Esc 停止它");
+      throw RpcError.app("busy", "Windows 上无法从 LinkShell 中断电脑端正在运行的 Claude 回合：请在电脑上按 Esc 停止它");
     }
     const recorded = (await this.foreignHolders(nativeId)).map((holder) => holder.pid);
     const pids = recorded.length > 0 || this.hasHolderRecords() ? recorded : await this.commandLineHolders(nativeId);
@@ -1510,7 +1510,7 @@ export class ClaudeDriver extends AcpDriver {
     const task = tasks?.records.get(taskId);
     if (!tasks || !task) throw RpcError.app("not_found", "这个后台任务已经不在运行列表里");
     const file = tasks.file(nativeId, taskId);
-    if (!file || !task.canStop) throw RpcError.app("not_supported", "这个任务不能在手机上停止");
+    if (!file || !task.canStop) throw RpcError.app("not_supported", "这个任务不能在 LinkShell 中停止");
     const parents = new Set(sessionHolders(this.configDir, nativeId).map((holder) => holder.pid));
     if (parents.size === 0 || !(await stopTaskGroup(file, parents))) throw RpcError.app("busy", "没找到这个任务的进程，它可能已经结束了");
     tasks.stopped(taskId);

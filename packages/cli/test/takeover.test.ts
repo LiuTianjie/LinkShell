@@ -285,6 +285,58 @@ describe("Clean-Takeover 4-Phase Engine", () => {
     ).rejects.toThrow("777");
   });
 
+  it("preserves the current app's protected detached menubar helper while sweeping stale hosts and stale menubars", async () => {
+    let launched = false;
+    const signals: { pid: number; signal: string }[] = [];
+    let processes: ClassifiedProcess[] = [
+      makeProcess({ pid: 501, kind: "host", home }),
+      makeProcess({ pid: 504, kind: "menubar", home, protectedSelfOrAncestor: false }),
+      makeProcess({ pid: 77727, kind: "menubar", home, protectedSelfOrAncestor: true }),
+    ];
+
+    const report = await executeCleanTakeover(
+      { home, expectedVersion: "0.11.0", reason: "upgrade", gracefulTimeoutMs: 40, pollIntervalMs: 10 },
+      {
+        inspectInventory: async () => ({
+          home,
+          platform: "darwin",
+          currentPid: process.pid,
+          ancestorPids: [process.pid],
+          processes,
+          legacyArtifacts: [],
+        }),
+        queryLiveHost: async () =>
+          launched
+            ? makeLiveSnapshot({ hostVersion: "0.11.0", machineId: "machine-1", relayMachineId: "id-key-1" })
+            : makeLiveSnapshot({ hostVersion: "0.10.139", machineId: "machine-1", relayMachineId: "id-key-1" }),
+        sendShutdownRpc: async () => {},
+        resolveMode: async () => ({ hostMode: "app", serviceInstalled: false, serviceRunning: false }),
+        readHostPid: () => (launched ? 905 : 501),
+        readHostLaunchEnv: () => ({}),
+        signalProcess: async (pid, signal) => {
+          signals.push({ pid, signal });
+          if (signal === "SIGTERM" && (pid === 501 || pid === 504)) {
+            processes = processes.filter((p) => p.pid !== pid);
+          }
+        },
+        reapHostOrphans: async () => 0,
+        startDaemon: async () => {
+          launched = true;
+          processes = [
+            makeProcess({ pid: 905, kind: "host", home }),
+            makeProcess({ pid: 77727, kind: "menubar", home, protectedSelfOrAncestor: true }),
+          ];
+          return join(home, "run", "host.sock");
+        },
+      },
+    );
+
+    expect(report.ok).toBe(true);
+    expect(report.remainingStalePids).toEqual([]);
+    expect(report.gracefullyStoppedPids.sort()).toEqual([501, 504]);
+    expect(signals.some((s) => s.pid === 77727)).toBe(false);
+  });
+
   it("evaluates all takeover triggers and retires ~/.linkshell/LinkShell.app safely", () => {
     const inv: ProcessInventory = {
       home,
