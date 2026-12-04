@@ -168,7 +168,7 @@ function ensureCopyFilesPhase(proj, parentId, childId, options) {
     throw new Error(`Missing target for CopyFiles phase "${name}"`);
   }
 
-  let found = findCopyFilesPhase(proj, parentId, name);
+  const found = findCopyFilesPhase(proj, parentId, name);
   let phase;
   if (found) {
     phase = found.phase;
