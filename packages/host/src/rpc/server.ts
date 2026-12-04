@@ -25,6 +25,7 @@ import {
   type NotificationParams,
 } from "@linkshell/wire";
 import type { GatewayLink } from "../gateway.js";
+import type { DesktopYieldOutcome } from "../drivers/types.js";
 import type { SessionHub, Subscriber } from "../hub.js";
 import { coalesceWireEvents, isImmediateWireEvent } from "../hub-helpers.js";
 import { deletePath, downloadFile, listDirectory, listProjectFiles, makeDirectory, readFile, renamePath, searchDirectories, uploadFile, writeTextFile } from "../fs.js";
@@ -68,6 +69,14 @@ export function isLocalDevelopmentClient(headers: { host?: string; origin?: stri
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_HEARTBEAT_MS = 30_000;
+const DEFAULT_HANDOFF_YIELD_MS = 20_000;
+
+function defaultHandoffYieldMs(): number {
+  const raw = process.env.LINKSHELL_HANDOFF_YIELD_MS;
+  if (!raw) return DEFAULT_HANDOFF_YIELD_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : DEFAULT_HANDOFF_YIELD_MS;
+}
 
 export type DesktopOpenApp = "default" | "reveal" | "cursor" | "vscode" | "zed" | "terminal";
 
@@ -319,7 +328,7 @@ interface ConnectionContext {
   local: boolean;
   subscriptions: Map<string, Subscriber>;
   /** Handoff sessions this connection (a terminal shim) drives. */
-  desktops: Map<string, { unregister: () => void; pendingYield?: () => void }>;
+  desktops: Map<string, { unregister: () => void; pendingYield?: (outcome: DesktopYieldOutcome) => void; inFlightYield?: Promise<DesktopYieldOutcome> }>;
   /** Terminals this connection receives output from. */
   terminals: Map<string, OutputListener>;
   /** Preview streams to the host's local servers. */
@@ -634,7 +643,7 @@ export class HostRpcServer {
         hub.reorderQueue(params.sessionId, params.clientMessageIds);
         return {};
       },
-      "sessions.unqueue": (params: P<"sessions.unqueue">) => ({ removed: hub.unqueue(params.sessionId, params.clientMessageId) }),
+      "sessions.unqueue": (params: P<"sessions.unqueue">) => hub.unqueueMessage(params.sessionId, params.clientMessageId),
       "sessions.archive": async (params: P<"sessions.archive">) => {
         const session = await hub.archive(params.sessionId, params.archived);
         // Put away with its session: an archived session's shells have nothing left to do.
@@ -661,8 +670,9 @@ export class HostRpcServer {
       },
       "desktop.yielded": (params: P<"desktop.yielded">, context) => {
         const entry = context.desktops.get(params.sessionId);
-        entry?.pendingYield?.();
+        const finish = entry?.pendingYield;
         if (entry) entry.pendingYield = undefined;
+        finish?.("yielded");
         return {};
       },
       "gateway.status": () => this.gateway?.status() ?? { status: "off" as const, devices: [] },
@@ -954,12 +964,18 @@ export class HostRpcServer {
       maxPayload: 32 * 1024 * 1024,
       verifyClient: allowed && (({ req }: { req: IncomingMessage }) => allowed({ host: req.headers.host, origin: req.headers.origin })),
     });
+    wss.on("error", (error) => {
+      this.options.log(`[rpc] websocket server error: ${error instanceof Error ? error.message : String(error)}`);
+    });
     wss.on("connection", (socket, req) => this.accept(socket, isLocal(req)));
     this.servers.push(server);
     return new Promise((resolve, reject) => {
       server.once("error", reject);
       server.once("listening", () => {
         server.off("error", reject);
+        server.on("error", (error) => {
+          this.options.log(`[rpc] http server error: ${error instanceof Error ? error.message : String(error)}`);
+        });
         resolve();
       });
       bind(server);
@@ -970,18 +986,49 @@ export class HostRpcServer {
   private adoptDesktop(sessionId: string, context: ConnectionContext): void {
     // Already this terminal's session (e.g. after reclaim): keep the registration.
     if (context.desktops.has(sessionId)) return;
-    const entry: { unregister: () => void; pendingYield?: () => void } = { unregister: () => {} };
+    const entry: {
+      unregister: () => void;
+      pendingYield?: (outcome: DesktopYieldOutcome) => void;
+      inFlightYield?: Promise<DesktopYieldOutcome>;
+    } = { unregister: () => {} };
     entry.unregister = this.options.hub.registerDesktop(sessionId, {
-      yield: () =>
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(done, 15_000);
-          function done() {
+      yield: (timeoutMs?: number): Promise<DesktopYieldOutcome> => {
+        if (entry.inFlightYield) return entry.inFlightYield;
+        const budget =
+          timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
+            ? Math.trunc(timeoutMs)
+            : defaultHandoffYieldMs();
+        const promise = new Promise<DesktopYieldOutcome>((resolve) => {
+          let settled = false;
+          const finish = (outcome: DesktopYieldOutcome) => {
+            if (settled) return;
+            settled = true;
             clearTimeout(timer);
-            resolve();
+            if (entry.pendingYield === finish) entry.pendingYield = undefined;
+            if (entry.inFlightYield === promise) entry.inFlightYield = undefined;
+            resolve(outcome);
+          };
+          const timer = setTimeout(() => {
+            if (settled) return;
+            // Reset shim yielded state on timeout so desktop retains ownership cleanly.
+            try {
+              context.peer.notify("desktop.yieldCancel", { sessionId });
+            } catch {
+              // Peer may already be closing.
+            }
+            finish("timeout");
+          }, budget);
+          timer.unref?.();
+          entry.pendingYield = finish;
+          try {
+            context.peer.notify("desktop.yield", { sessionId });
+          } catch {
+            finish("disconnected");
           }
-          entry.pendingYield = done;
-          context.peer.notify("desktop.yield", { sessionId });
-        }),
+        });
+        entry.inFlightYield = promise;
+        return promise;
+      },
       activity: (line) => context.peer.notify("desktop.remoteActivity", { sessionId, line }),
     });
     context.desktops.set(sessionId, entry);
@@ -991,6 +1038,14 @@ export class HostRpcServer {
     this.sockets.add(socket);
     this.aliveSockets.add(socket);
     const listeners: { message?: (text: string) => void; close?: () => void } = {};
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      this.sockets.delete(socket);
+      this.aliveSockets.delete(socket);
+      listeners.close?.();
+    };
     socket.on("pong", () => {
       this.aliveSockets.add(socket);
     });
@@ -998,15 +1053,33 @@ export class HostRpcServer {
       this.aliveSockets.add(socket);
       listeners.message?.(data.toString());
     });
-    socket.on("close", () => {
-      this.sockets.delete(socket);
-      listeners.close?.();
+    socket.on("error", (error) => {
+      this.options.log(`[rpc] socket error: ${error instanceof Error ? error.message : String(error)}`);
+      cleanup();
+      try {
+        socket.terminate();
+      } catch {
+        // Socket already gone.
+      }
     });
+    socket.on("close", cleanup);
     this.connect({
       local,
       bufferedAmount: () => socket.bufferedAmount,
       send: (text) => {
-        if (socket.readyState === WebSocket.OPEN) socket.send(text);
+        if (socket.readyState === WebSocket.OPEN) {
+          try {
+            socket.send(text);
+          } catch (error) {
+            this.options.log(`[rpc] socket send failed: ${error instanceof Error ? error.message : String(error)}`);
+            cleanup();
+            try {
+              socket.terminate();
+            } catch {
+              // Socket already gone.
+            }
+          }
+        }
       },
       close: () => socket.close(),
       onMessage: (listener) => (listeners.message = listener),
@@ -1105,7 +1178,9 @@ export class HostRpcServer {
       context.subscriptions.clear();
       // A terminal that went away can't be driving anything; release waiters.
       for (const entry of context.desktops.values()) {
-        entry.pendingYield?.();
+        const finish = entry.pendingYield;
+        entry.pendingYield = undefined;
+        finish?.("disconnected");
         entry.unregister();
       }
       context.desktops.clear();

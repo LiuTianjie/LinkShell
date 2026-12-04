@@ -19,7 +19,7 @@ import type { ChildProcess } from "node:child_process";
 import { homedir, hostname, platform } from "node:os";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { DEFAULT_ICE_SERVERS, HOST_PROTOCOL, type GatewayStatus, type MachineInfo } from "@linkshell/wire";
+import { DEFAULT_ICE_SERVERS, HOST_PROTOCOL, type GatewayStatus, type HostFeatureCapabilities, type MachineInfo } from "@linkshell/wire";
 import { defaultDrivers, remoteDriver } from "./drivers/registry.js";
 import { AcpSettingsStore } from "./acp-settings.js";
 import type { AgentDriver } from "./drivers/types.js";
@@ -42,6 +42,22 @@ import { MdnsAdvertiser, hostFingerprint } from "./mdns.js";
 /** macOS sun_path is 104 bytes including the terminator. */
 const MAX_SOCKET_PATH = 100;
 const MAINTENANCE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+const HOST_CAPABILITIES: HostFeatureCapabilities = {
+  sideChat: true,
+  sessionTerminals: true,
+  machineMetrics: true,
+  keepAwake: true,
+  gitDiff: true,
+  projectFiles: true,
+  clipboard: true,
+  screenPrivacy: true,
+  fileManage: true,
+  pushToStart: true,
+  durableQueue: true,
+  worktreeTriState: true,
+  screenStructuredErrors: true,
+};
 
 export interface HostPaths {
   home: string;
@@ -372,6 +388,8 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
     children = openChildRegistry(paths.runDir);
 
     const machineId = loadMachineId(paths.home);
+    // Ensure identity.json exists up front so machineInfo.relayMachineId is always populated even when gateway is "off".
+    const hostIdentity = ensureIdentity(paths.home);
     const machineName = new MachineName(paths.home, options.gateway?.name ?? (process.env.LINKSHELL_MACHINE_NAME || hostname()).replace(/\.local$/, ""));
     // Agents and terminals start clean even when LinkShell ran inside a Claude Code session.
     const env = withoutClaudeSession(options.env ?? process.env);
@@ -427,12 +445,14 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
     const iceServers = options.iceServers ?? iceServersFromEnv(process.env.LINKSHELL_ICE_SERVERS);
     const machineInfo = (): MachineInfo => ({
       machineId,
+      relayMachineId: (gateway?.identity ?? hostIdentity).id,
       hostname: machineName.value,
       naming: machineName.info(),
       platform: platform(),
       ...hardware,
       hostVersion: options.version,
       protocol: HOST_PROTOCOL,
+      capabilities: HOST_CAPABILITIES,
       home: homedir(),
       agents: sessionHub.agents(),
       // LINKSHELL_ICE_SERVERS: STUN servers for the direct channel, comma separated ("off": never direct).

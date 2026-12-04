@@ -2,10 +2,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { RpcError } from "@linkshell/wire";
+import { HOST_PROTOCOL, RpcError } from "@linkshell/wire";
 import type { ContentBlock, SessionEvent, SessionNotice, SessionSummary, SessionUpdate } from "@linkshell/wire";
 import type { AgentDriver, DiscoveredSession, DriverHost, HistoryItem } from "../src/drivers/types.js";
 import type { DriverBehavior } from "../src/drivers/behavior.js";
+import { ensureIdentity } from "../src/gateway.js";
 import { startHost } from "../src/host.js";
 import { connectHost } from "../src/rpc/client.js";
 import { SessionHub } from "../src/hub.js";
@@ -1012,5 +1013,166 @@ describe("SessionHub discovery refresh", () => {
     await hub.refreshDiscovery();
     expect(summaries.slice(before).map((s) => s.id)).toEqual(["fake:s2"]);
     expect(hub.getSession("fake:s2").title).toBe("Made in a plain terminal");
+  });
+
+  it("populates machineInfo.capabilities and relayMachineId even when gateway is off", async () => {
+    const home = join(dir, "no-gateway");
+    const running = await startHost({ home, version: "0.10.136", drivers: () => [new FakeDriver()], log: () => {} });
+    const client = await connectHost(running.paths.hostSocket);
+    try {
+      const info = await client.call("machine.info", {});
+      expect(info.protocol).toBe(HOST_PROTOCOL);
+      expect(info.relayMachineId).toBe(ensureIdentity(home).id);
+      expect(info.capabilities).toEqual({
+        sideChat: true,
+        sessionTerminals: true,
+        machineMetrics: true,
+        keepAwake: true,
+        gitDiff: true,
+        projectFiles: true,
+        clipboard: true,
+        screenPrivacy: true,
+        fileManage: true,
+        pushToStart: true,
+        durableQueue: true,
+        worktreeTriState: true,
+        screenStructuredErrors: true,
+      });
+    } finally {
+      client.close();
+      await running.stop();
+    }
+  });
+
+  it("hydrates durable queued prompts after restart, returns full content on unqueue, and warns on indeterminate dispatches without replay", async () => {
+    const home = join(dir, "durable-queue");
+    const attachmentBlock: ContentBlock = {
+      type: "resource_link",
+      uri: "file:///w/app/design.pdf",
+      name: "design.pdf",
+      mimeType: "application/pdf",
+    };
+    const firstDriver = new FakeDriver();
+    const firstHost = await startHost({ home, version: "test", drivers: () => [firstDriver], log: () => {} });
+    const firstClient = await connectHost(firstHost.paths.hostSocket);
+    try {
+      await firstClient.call("sessions.subscribe", { sessionId: "fake:s1", fromSeq: 0 });
+      firstDriver.emit({ sessionUpdate: "ls_turn", state: "started", turnId: "t1" });
+      const blocks: ContentBlock[] = [text("queued with file"), attachmentBlock];
+      expect(await firstClient.call("sessions.prompt", {
+        sessionId: "fake:s1",
+        clientMessageId: "q-1",
+        content: blocks,
+        whenBusy: "queue",
+      })).toEqual({ delivery: "queued" });
+      // Retrying an already-queued id is idempotent ("queued", not "duplicate") and does not duplicate queue entries.
+      expect(await firstClient.call("sessions.prompt", {
+        sessionId: "fake:s1",
+        clientMessageId: "q-1",
+        content: blocks,
+        whenBusy: "queue",
+      })).toEqual({ delivery: "queued" });
+      expect(await firstClient.call("sessions.prompt", {
+        sessionId: "fake:s1",
+        clientMessageId: "q-2",
+        content: [text("second queued")],
+        whenBusy: "queue",
+      })).toEqual({ delivery: "queued" });
+      await firstClient.call("sessions.reorderQueue", { sessionId: "fake:s1", clientMessageIds: ["q-2", "q-1"] });
+
+      // Simulate a third message that crashed mid-dispatch before driver accepted it.
+      const internalStore = (firstHost.hub as unknown as { store: HostStore }).store;
+      expect(internalStore.enqueueClientMessage("fake:s1", "q-inflight", [text("maybe sent")])).toBe("queued");
+      expect(internalStore.markQueuedDispatching("fake:s1", "q-inflight")).toBe(true);
+    } finally {
+      firstClient.close();
+      await firstHost.stop();
+    }
+
+    // Restart on the same SQLite database.
+    const secondDriver = new FakeDriver();
+    const secondHost = await startHost({ home, version: "test", drivers: () => [secondDriver], log: () => {} });
+    const secondClient = await connectHost(secondHost.paths.hostSocket);
+    try {
+      // Never auto-replayed the indeterminate message.
+      expect(secondDriver.prompts).toEqual([]);
+      const { session } = await secondClient.call("sessions.get", { sessionId: "fake:s1" });
+      expect(session?.queue).toEqual([
+        { clientMessageId: "q-2", text: "second queued", images: 0 },
+        { clientMessageId: "q-1", text: "queued with file", images: 0, attachments: 1 },
+      ]);
+
+      // Indeterminate dispatch surfaced as a warning ls_notice in the session log.
+      const events: SessionEvent[] = [];
+      secondClient.on("session.event", (event) => events.push(event));
+      await secondClient.call("sessions.subscribe", { sessionId: "fake:s1", fromSeq: 0 });
+      expect(events.some((e) => e.update.sessionUpdate === "ls_notice" && e.update.level === "warning" && e.update.detail?.includes("maybe sent"))).toBe(true);
+
+      // v5 sessions.unqueue recovers full ContentBlock[] including resource_link across restarts/devices.
+      const unqueued = await secondClient.call("sessions.unqueue", { sessionId: "fake:s1", clientMessageId: "q-1" });
+      expect(unqueued).toEqual({ removed: true, content: [text("queued with file"), attachmentBlock] });
+
+      // Cancel drops remaining durable queue rows so they never resurrect.
+      await secondClient.call("sessions.cancel", { sessionId: "fake:s1" });
+      expect((await secondClient.call("sessions.get", { sessionId: "fake:s1" })).session?.queue).toBeUndefined();
+    } finally {
+      secondClient.close();
+      await secondHost.stop();
+    }
+
+    // Third restart confirms cancelled message did not resurrect and indeterminate notice was not duplicated.
+    const thirdStore = new HostStore(join(home, "state.db"));
+    try {
+      expect(thirdStore.listQueuedMessages("fake:s1")).toEqual([]);
+      const notices = thirdStore.readEvents("fake:s1", 0, 100).filter((e) => e.update.sessionUpdate === "ls_notice");
+      expect(notices).toHaveLength(1);
+    } finally {
+      thirdStore.close();
+    }
+  });
+
+  it("isolates hung driver warm-up and discovery with per-driver bulkhead timeouts", async () => {
+    const hung = new FakeDriver("hung");
+    hung.start = () => new Promise<never>(() => {});
+    const healthy = new FakeDriver("healthy");
+    const logs: string[] = [];
+    const bulkheadStore = new HostStore(join(dir, "bulkhead.db"));
+    const bulkheadHub = new SessionHub(bulkheadStore, [hung, healthy], (msg) => logs.push(msg));
+    try {
+      await bulkheadHub.start({ discoveryIntervalMs: 0, warmTimeoutMs: 60, discoveryTimeoutMs: 60 });
+      // Hung driver timed out and cleared its warming lock so waitForAgent never blocks indefinitely.
+      expect(bulkheadHub.waitForAgent({ agent: "hung" })).toBeUndefined();
+      expect(bulkheadHub.listSessions({}).sessions.map((s) => s.id)).toEqual(["healthy:s1"]);
+      expect(logs.some((line) => line.includes("hung") && line.includes("timed out"))).toBe(true);
+
+      // Discovery bulkhead: one hung listSessions() never blocks another driver's discovery.
+      const slowDiscovery = new FakeDriver("slow-disc");
+      let slowInstalled = false;
+      slowDiscovery.start = async (h) => {
+        slowDiscovery.host = h;
+        slowInstalled = true;
+        return { installed: true, version: "1.0" };
+      };
+      slowDiscovery.status = () => ({ installed: slowInstalled, version: "1.0" });
+      slowDiscovery.listSessions = async () => [];
+      const fastDiscovery = new FakeDriver("fast-disc");
+      const discHub = new SessionHub(bulkheadStore, [slowDiscovery, fastDiscovery], (msg) => logs.push(msg));
+      try {
+        await discHub.start({ discoveryIntervalMs: 0, warmTimeoutMs: 500, discoveryTimeoutMs: 60 });
+        slowDiscovery.listSessions = () => new Promise<never>(() => {});
+        fastDiscovery.sessions = [
+          ...fastDiscovery.sessions,
+          { nativeId: "fresh-2", cwd: "/w/app", createdAt: 10, updatedAt: 10 },
+        ];
+        await discHub.refreshDiscovery(50, 60);
+        expect(discHub.listSessions({}).sessions.some((s) => s.id === "fast-disc:fresh-2")).toBe(true);
+        expect(logs.some((line) => line.includes("slow-disc") && line.includes("timed out"))).toBe(true);
+      } finally {
+        await discHub.stop();
+      }
+    } finally {
+      await bulkheadHub.stop();
+      bulkheadStore.close();
+    }
   });
 });

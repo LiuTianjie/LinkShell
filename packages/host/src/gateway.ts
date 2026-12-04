@@ -50,6 +50,15 @@ const MAX_TUNNELS_PER_DEVICE = 4;
 /** Answering frames for channels this computer doesn't have: at most this many per device per window. */
 const UNKNOWN_CHANNEL_REPLIES = 8;
 const UNKNOWN_CHANNEL_WINDOW_MS = 10_000;
+/** Matches Gateway's `PAIR_DECISION_MS` so unconfirmed staged pairings expire cleanly. */
+const PENDING_PAIR_TTL_MS = 30_000;
+
+interface PendingPair {
+  device: PublicIdentity & { name: string };
+  code: string;
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout>;
+}
 
 interface Tunnel {
   channel: SecureChannel;
@@ -107,7 +116,11 @@ export class GatewayLink {
   readonly identity: Identity;
   private readonly relay: RelayClient;
   private readonly devicesPath: string;
+  private readonly pendingRevocationsPath: string;
   private devices: PairedDevice[];
+  private readonly pendingRevocations: Set<string>;
+  private readonly pendingPairs = new Map<string, PendingPair>();
+  private revocationFlush?: Promise<void>;
   private pairing?: Pairing;
   private readonly tunnels = new Map<string, Tunnel>();
   private readonly online = new Set<string>();
@@ -131,7 +144,9 @@ export class GatewayLink {
   constructor(private readonly options: GatewayLinkOptions) {
     this.identity = loadIdentity(options.home);
     this.devicesPath = join(options.home, "paired-devices.json");
+    this.pendingRevocationsPath = join(options.home, "pending-revocations.json");
     this.devices = this.loadDevices();
+    this.pendingRevocations = new Set(this.loadPendingRevocations());
     this.name = options.name ?? (process.env.LINKSHELL_MACHINE_NAME || hostname()).replace(/\.local$/, "");
     this.namingConfigured = options.namingConfigured ?? false;
     this.relay = new RelayClient({
@@ -149,6 +164,7 @@ export class GatewayLink {
     this.relay.onStatus((status, error) => {
       if (status === "online") {
         this.options.log(`[gateway] online as ${this.identity.id.slice(0, 8)}${this.relay.account ? ` (${this.relay.account.email ?? "account"})` : ""}`);
+        void this.flushPendingRevocations();
         void this.refreshPresence();
         void this.flushName();
         // Fetched now, so the first screen of the day doesn't wait for the gateway to start its picture.
@@ -163,6 +179,7 @@ export class GatewayLink {
     });
     this.relay.onFrame((from, via, frame) => this.onFrame(from, via, frame));
     this.relay.on("pair.request", (request) => void this.onPairRequest(request));
+    this.relay.on("pair.done", (done) => this.onPairDone(done));
     this.relay.on("presence", ({ id, online }) => {
       if (online) this.online.add(id);
       else {
@@ -184,6 +201,8 @@ export class GatewayLink {
     this.nameDirty = false;
     clearTimeout(this.nameRetry);
     this.nameRetry = undefined;
+    for (const pending of this.pendingPairs.values()) clearTimeout(pending.timer);
+    this.pendingPairs.clear();
     // Devices keep their own gateway socket open. Close their tunnels before
     // leaving so they reconnect now instead of waiting for an RPC heartbeat.
     for (const tunnel of this.tunnels.values()) this.closeTunnel(tunnel, "host stopping", true);
@@ -330,35 +349,120 @@ export class GatewayLink {
   async revoke(deviceId: string): Promise<void> {
     this.devices = this.devices.filter((device) => device.id !== deviceId);
     this.saveDevices();
+    this.online.delete(deviceId);
     for (const tunnel of this.tunnels.values()) if (tunnel.deviceId === deviceId) this.closeTunnel(tunnel, "unpaired");
-    await this.relay.request("devices.revoke", { deviceId }).catch(() => {});
+    this.pendingRevocations.add(deviceId);
+    this.savePendingRevocations();
     this.changed();
+    if (this.relay.status === "online") {
+      try {
+        await this.relay.request("devices.revoke", { deviceId }, 5000);
+        if (this.pendingRevocations.delete(deviceId)) {
+          this.savePendingRevocations();
+        }
+      } catch (error) {
+        this.options.log(`[gateway] deferred revoke for ${deviceId.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  private flushPendingRevocations(): Promise<void> | undefined {
+    if (this.stopped || this.pendingRevocations.size === 0 || this.relay.status !== "online") return;
+    if (this.revocationFlush) return this.revocationFlush;
+    const lifecycle = this.lifecycle;
+    this.revocationFlush = (async () => {
+      for (const deviceId of [...this.pendingRevocations]) {
+        if (this.stopped || lifecycle !== this.lifecycle || this.relay.status !== "online") break;
+        // A concurrent re-pair may have already removed this id from pendingRevocations.
+        if (!this.pendingRevocations.has(deviceId)) continue;
+        try {
+          await this.relay.request("devices.revoke", { deviceId }, 5000);
+          if (this.pendingRevocations.delete(deviceId)) {
+            this.savePendingRevocations();
+          }
+        } catch (error) {
+          this.options.log(`[gateway] pending revoke retry deferred for ${deviceId.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`);
+          break;
+        }
+      }
+    })().finally(() => {
+      this.revocationFlush = undefined;
+    });
+    return this.revocationFlush;
   }
 
   // ── pairing ───────────────────────────────────────────────────────
 
   private async onPairRequest(request: { requestId: string; device: PublicIdentity & { name: string }; proof: string; code: string }) {
+    const now = Date.now();
+    for (const [id, entry] of this.pendingPairs) {
+      if (entry.expiresAt <= now) {
+        clearTimeout(entry.timer);
+        this.pendingPairs.delete(id);
+      }
+    }
     const pairing = this.pairing;
     const valid =
       !!pairing &&
-      pairing.expiresAt > Date.now() &&
+      pairing.expiresAt > now &&
       request.code === pairing.code &&
       (checkPairingProof(pairing.secret, request.device, request.proof) || checkPairingProof(codeSecret(pairing.code), request.device, request.proof));
-    if (valid) {
-      this.devices = [
-        ...this.devices.filter((device) => device.id !== request.device.id),
-        { ...request.device, pairedAt: Date.now() },
-      ];
-      this.saveDevices();
-      this.pairing = undefined;
-      this.online.add(request.device.id);
-      this.options.log(`[gateway] paired with "${request.device.name}"`);
-      this.options.onPaired?.({ id: request.device.id, name: request.device.name });
-      this.changed();
-    } else {
+    if (!valid) {
       this.options.log(`[gateway] refused a pairing attempt from "${request.device.name}"`);
+      await this.relay.request("pair.decide", { requestId: request.requestId, accept: false }).catch(() => {});
+      return;
     }
-    await this.relay.request("pair.decide", { requestId: request.requestId, accept: valid }).catch(() => {});
+    // Stage until Gateway confirms `pair.done(accepted: true)` after persisting its own link.
+    const previous = this.pendingPairs.get(request.requestId);
+    if (previous) clearTimeout(previous.timer);
+    const timer = setTimeout(() => {
+      this.pendingPairs.delete(request.requestId);
+    }, PENDING_PAIR_TTL_MS);
+    timer.unref?.();
+    this.pendingPairs.set(request.requestId, {
+      device: request.device,
+      code: request.code,
+      expiresAt: now + PENDING_PAIR_TTL_MS,
+      timer,
+    });
+    try {
+      await this.relay.request("pair.decide", { requestId: request.requestId, accept: true });
+    } catch (error) {
+      const staged = this.pendingPairs.get(request.requestId);
+      if (staged) {
+        clearTimeout(staged.timer);
+        this.pendingPairs.delete(request.requestId);
+      }
+      this.options.log(`[gateway] pair.decide failed for "${request.device.name}": ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private onPairDone(done: { requestId: string; accepted: boolean; device?: { id: string; name: string; pairedAt?: number } }): void {
+    const staged = this.pendingPairs.get(done.requestId);
+    if (!staged) return;
+    clearTimeout(staged.timer);
+    this.pendingPairs.delete(done.requestId);
+    if (!done.accepted || staged.expiresAt <= Date.now()) {
+      this.options.log(`[gateway] pairing not confirmed for "${staged.device.name}"`);
+      return;
+    }
+    const pairedAt = done.device?.pairedAt ?? Date.now();
+    this.devices = [
+      ...this.devices.filter((device) => device.id !== staged.device.id),
+      { ...staged.device, pairedAt },
+    ];
+    this.saveDevices();
+    // Re-pairing this device supersedes any queued revocation so reconnect won't unpair it again.
+    if (this.pendingRevocations.delete(staged.device.id)) {
+      this.savePendingRevocations();
+    }
+    if (this.pairing?.code === staged.code) {
+      this.pairing = undefined;
+    }
+    this.online.add(staged.device.id);
+    this.options.log(`[gateway] paired with "${staged.device.name}"`);
+    this.options.onPaired?.({ id: staged.device.id, name: staged.device.name });
+    this.changed();
   }
 
   // ── channels ──────────────────────────────────────────────────────
@@ -503,5 +607,22 @@ export class GatewayLink {
   private saveDevices(): void {
     writeFileSync(this.devicesPath, `${JSON.stringify(this.devices, null, 2)}\n`, { mode: 0o600 });
     chmodSync(this.devicesPath, 0o600);
+  }
+
+  private loadPendingRevocations(): string[] {
+    if (!existsSync(this.pendingRevocationsPath)) return [];
+    try {
+      const parsed = JSON.parse(readFileSync(this.pendingRevocationsPath, "utf8")) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      const pairedIds = new Set(this.devices.map((device) => device.id));
+      return parsed.filter((entry): entry is string => typeof entry === "string" && entry.length > 0 && !pairedIds.has(entry));
+    } catch {
+      return [];
+    }
+  }
+
+  private savePendingRevocations(): void {
+    writeFileSync(this.pendingRevocationsPath, `${JSON.stringify([...this.pendingRevocations], null, 2)}\n`, { mode: 0o600 });
+    chmodSync(this.pendingRevocationsPath, 0o600);
   }
 }

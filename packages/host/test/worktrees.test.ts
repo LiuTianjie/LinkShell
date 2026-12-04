@@ -8,7 +8,7 @@ import type { AgentDriver, DiscoveredSession, DriverHost, ForkOptions } from "..
 import type { DriverBehavior } from "../src/drivers/behavior.js";
 import { SessionHub } from "../src/hub.js";
 import { HostStore } from "../src/store.js";
-import { createWorktree, gitBranch, gitInfo, removeWorktree, slug, worktreeState } from "../src/worktrees.js";
+import { createWorktree, gitBranch, gitInfo, probeWorktreeState, removeWorktree, slug, worktreeState } from "../src/worktrees.js";
 
 // Sessions in git worktrees, and forks: against a real repository.
 
@@ -73,8 +73,13 @@ describe("worktrees", () => {
     git(made.path, "add", "-A");
     git(made.path, "commit", "-q", "-m", "work");
     expect(await worktreeState(made.path, made.base)).toEqual({ dirty: false, ahead: 1 });
+    expect(await probeWorktreeState(made.path, made.base)).toEqual({ status: "dirty", dirty: false, ahead: 1 });
 
-    await removeWorktree(made);
+    // Non-force removal refuses to delete an unmerged branch (`git branch -d`).
+    await expect(removeWorktree(made, { force: false, home })).rejects.toMatchObject({ appCode: "git_failed" });
+    expect(git(repo, "branch", "--list", made.branch)).toContain(made.branch);
+
+    await removeWorktree(made, { force: true, home });
     expect(existsSync(made.path)).toBe(false);
     expect(git(repo, "branch", "--list", made.branch)).toBe("");
     expect(git(repo, "worktree", "list").split("\n")).toHaveLength(1);
@@ -102,7 +107,47 @@ describe("worktrees", () => {
     const made = await createWorktree(join(repo, "packages", "api"), home, "env bootstrap");
     expect(existsSync(join(made.path, ".env"))).toBe(true);
     expect(existsSync(join(made.cwd, ".env.local"))).toBe(true);
-    await removeWorktree(made);
+    // Untracked `.env*` files refuse non-force removal (no silent `--force` or `rmSync`).
+    await expect(removeWorktree(made, { force: false, home })).rejects.toMatchObject({ appCode: "dirty" });
+    expect(existsSync(join(made.path, ".env"))).toBe(true);
+    await removeWorktree(made, { force: true, home });
+  });
+
+  it("probes tri-state clean/dirty/unknown fail-closed and guards force rmSync to <home>/worktrees/", async () => {
+    const made = await createWorktree(repo, home, "tri state");
+    expect(await probeWorktreeState(made.path, made.base)).toEqual({ status: "clean", dirty: false, ahead: 0 });
+
+    // Invalid base revision -> unknown with legacy `dirty: true` so older clients fail closed.
+    const unknownBase = await probeWorktreeState(made.path, "deadbeef00000000000000000000000000000000");
+    expect(unknownBase).toMatchObject({ status: "unknown", dirty: true, ahead: 0 });
+    expect(unknownBase.reason).toBeTruthy();
+
+    // Missing directory (ENOENT) -> clean + missing: true.
+    expect(await probeWorktreeState(join(home, "worktrees", "does-not-exist"), made.base)).toEqual({
+      status: "clean",
+      dirty: false,
+      ahead: 0,
+      missing: true,
+    });
+
+    // Non-working-tree leftover INSIDE `<home>/worktrees/` can be cleaned with `{ force: true, home }`,
+    // never without force and never outside `<home>/worktrees/`.
+    const orphanInside = join(home, "worktrees", "shop", "orphan-dir");
+    mkdirSync(orphanInside, { recursive: true });
+    writeFileSync(join(orphanInside, "note.txt"), "leftover");
+    await expect(removeWorktree({ path: orphanInside, branch: "linkshell/none", source: repo }, { force: false, home })).rejects.toMatchObject({ appCode: "git_failed" });
+    expect(existsSync(orphanInside)).toBe(true);
+    await removeWorktree({ path: orphanInside, branch: "linkshell/none", source: repo }, { force: true, home });
+    expect(existsSync(orphanInside)).toBe(false);
+
+    const outsideDir = join(dir, "precious-outside");
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(outsideDir, "keep.txt"), "do not delete");
+    await expect(removeWorktree({ path: outsideDir, branch: "linkshell/none", source: repo }, { force: true, home })).rejects.toMatchObject({ appCode: "git_failed" });
+    expect(existsSync(join(outsideDir, "keep.txt"))).toBe(true);
+
+    await removeWorktree(made, { force: false, home });
+    expect(existsSync(made.path)).toBe(false);
   });
 
   it("derives distinct readable ASCII/hash slugs for CJK titles instead of identical session-xxxxxx branches", async () => {
@@ -225,6 +270,58 @@ describe("sessions in worktrees, and forks", () => {
     writeFileSync(join(again.cwd, "feature.ts"), "wip");
     await hub.delete(again.id, "remove");
     expect(await hub.listWorktrees()).toEqual([]);
+  });
+
+  it("surfaces unknown worktree state, refuses non-force remove/auto-clean, and keeps DB record when removal fails", async () => {
+    const session = await hub.createSession({ agent: "fake", cwd: repo, worktree: true });
+    const [wt] = await hub.listWorktrees();
+    expect(wt?.state).toBe("clean");
+
+    // Corrupt stored base commit so git rev-list fails -> status === "unknown", legacy dirty === true.
+    store.saveWorktree({
+      path: wt!.path,
+      branch: wt!.branch,
+      source: repo,
+      sourceCwd: repo,
+      base: "0000000000000000000000000000000000000000",
+      createdAt: wt!.createdAt,
+    });
+
+    // Auto-clean on hub.delete() must NOT delete an unknown-state worktree.
+    await hub.delete(session.id);
+    const [afterDelete] = await hub.listWorktrees();
+    expect(afterDelete).toMatchObject({ path: wt!.path, state: "unknown", dirty: true });
+    expect(afterDelete?.stateReason).toBeTruthy();
+    expect(existsSync(wt!.path)).toBe(true);
+
+    // Non-force removeWorktree rejects with worktree_unknown and keeps DB tracking intact.
+    await expect(hub.removeWorktree(wt!.path, false)).rejects.toMatchObject({ appCode: "worktree_unknown" });
+    expect(store.listWorktrees().map((entry) => entry.path)).toContain(wt!.path);
+
+    // Pointing source to a missing repo makes force removal fail too -> SQLite record must stay intact!
+    store.saveWorktree({
+      path: wt!.path,
+      branch: wt!.branch,
+      source: join(dir, "missing-repo"),
+      sourceCwd: repo,
+      base: "0000000000000000000000000000000000000000",
+      createdAt: wt!.createdAt,
+    });
+    await expect(hub.removeWorktree(wt!.path, true)).rejects.toMatchObject({ appCode: "git_failed" });
+    expect(store.listWorktrees().map((entry) => entry.path)).toContain(wt!.path);
+
+    // Restoring real source allows explicit force removal and clears the SQLite record afterward.
+    store.saveWorktree({
+      path: wt!.path,
+      branch: wt!.branch,
+      source: repo,
+      sourceCwd: repo,
+      base: "0000000000000000000000000000000000000000",
+      createdAt: wt!.createdAt,
+    });
+    await hub.removeWorktree(wt!.path, true);
+    expect(existsSync(wt!.path)).toBe(false);
+    expect(store.listWorktrees()).toEqual([]);
   });
 
   it("refuses a worktree outside a repository, without creating a session", async () => {

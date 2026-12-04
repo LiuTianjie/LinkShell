@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
-import { basename, join, relative, normalize } from "node:path";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import { promisify } from "node:util";
-import { RpcError, type GitInfo } from "@linkshell/wire";
+import { RpcError, type GitInfo, type WorktreeState } from "@linkshell/wire";
 
 // Git worktrees for sessions: a session that shouldn't touch the project's
 // working directory gets its own checkout on its own branch, made from the
@@ -128,22 +128,176 @@ export async function createWorktree(cwd: string, home: string, label: string): 
   return { path, cwd: subCwd, branch, source: info.root, base };
 }
 
-/** Whether removing the worktree would lose work: uncommitted changes, and commits since it was made. */
-export async function worktreeState(path: string, base: string): Promise<{ dirty: boolean; ahead: number }> {
-  if (!existsSync(path)) return { dirty: false, ahead: 0 };
-  const status = await git(path, ["status", "--porcelain"]).catch(() => "");
-  const ahead = Number(await git(path, ["rev-list", "--count", `${base}..HEAD`]).catch(() => "0"));
-  return { dirty: status.length > 0, ahead: Number.isFinite(ahead) ? ahead : 0 };
+export interface WorktreeProbeResult {
+  status: WorktreeState;
+  /** True for dirty worktrees AND when `status === "unknown"` so older clients fail closed. */
+  dirty: boolean;
+  ahead: number;
+  missing?: boolean;
+  reason?: string;
 }
 
-/** Removes a worktree and the branch made for it. */
-export async function removeWorktree(worktree: { path: string; branch: string; source: string }): Promise<void> {
-  if (existsSync(worktree.path)) {
-    await git(worktree.source, ["worktree", "remove", "--force", worktree.path]).catch(() => {
-      // Not (or no longer) known to git: the directory is all that is left.
-      rmSync(worktree.path, { recursive: true, force: true });
-    });
+export interface RemoveWorktreeOptions {
+  force?: boolean;
+  /** Host home directory; required before force `rmSync` fallback on verified non-working-tree leftovers. */
+  home?: string;
+}
+
+function errorText(error: unknown): string {
+  if (!error || typeof error !== "object") return String(error);
+  const record = error as { message?: unknown; stderr?: unknown };
+  const parts = [
+    typeof record.message === "string" ? record.message : "",
+    typeof record.stderr === "string"
+      ? record.stderr
+      : Buffer.isBuffer(record.stderr)
+        ? record.stderr.toString("utf8")
+        : "",
+  ].filter(Boolean);
+  return parts.join("\n");
+}
+
+function formatGitError(error: unknown): string {
+  const lines = errorText(error)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return (lines.slice(-2).join(" ") || String(error)).slice(0, 240);
+}
+
+function isNotAWorkingTreeError(error: unknown): boolean {
+  return /is not a working tree/i.test(errorText(error));
+}
+
+function isBranchNotFoundError(error: unknown): boolean {
+  return /branch .+ not found/i.test(errorText(error));
+}
+
+function isWorktreeDirtyError(error: unknown): boolean {
+  return /contains modified or untracked files|submodules cannot be removed/i.test(errorText(error));
+}
+
+/** Verifies `targetPath` resolves strictly inside `<home>/worktrees/` before allowing destructive `rmSync`. */
+function isInsideManagedWorktreesDir(targetPath: string, home?: string): boolean {
+  if (!home) return false;
+  const worktreesRoot = resolve(home, "worktrees");
+  const resolvedTarget = resolve(targetPath);
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(worktreesRoot);
+  } catch {
+    return false;
+  }
+  let realTarget: string;
+  try {
+    realTarget = realpathSync(resolvedTarget);
+  } catch {
+    try {
+      realTarget = join(realpathSync(dirname(resolvedTarget)), basename(resolvedTarget));
+    } catch {
+      return false;
+    }
+  }
+  const rel = relative(realRoot, realTarget);
+  return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/**
+ * Tri-state git verification for a worktree:
+ * - `clean`: verified no uncommitted changes and 0 commits ahead (or directory already `ENOENT`).
+ * - `dirty`: verified uncommitted changes or commits ahead of `base`.
+ * - `unknown`: git probe or filesystem check failed; sets legacy `dirty: true` so older clients fail closed.
+ */
+export async function probeWorktreeState(path: string, base: string): Promise<WorktreeProbeResult> {
+  try {
+    lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { status: "clean", dirty: false, ahead: 0, missing: true };
+    }
+    return { status: "unknown", dirty: true, ahead: 0, reason: formatGitError(error) };
+  }
+  try {
+    const [status, rawCount] = await Promise.all([
+      git(path, ["status", "--porcelain"]),
+      git(path, ["rev-list", "--count", `${base}..HEAD`]),
+    ]);
+    const trimmedCount = rawCount.trim();
+    const ahead = /^\d+$/.test(trimmedCount) ? Number(trimmedCount) : NaN;
+    if (!Number.isSafeInteger(ahead) || ahead < 0) {
+      return {
+        status: "unknown",
+        dirty: true,
+        ahead: 0,
+        reason: `invalid rev-list count: ${trimmedCount || "<empty>"}`,
+      };
+    }
+    const dirty = status.length > 0;
+    return {
+      status: dirty || ahead > 0 ? "dirty" : "clean",
+      dirty,
+      ahead,
+    };
+  } catch (error) {
+    return { status: "unknown", dirty: true, ahead: 0, reason: formatGitError(error) };
+  }
+}
+
+/** Whether removing the worktree would lose work: uncommitted changes, and commits since it was made. */
+export async function worktreeState(path: string, base: string): Promise<{ dirty: boolean; ahead: number }> {
+  const probe = await probeWorktreeState(path, base);
+  return { dirty: probe.dirty, ahead: probe.ahead };
+}
+
+/**
+ * Removes a worktree and the branch made for it.
+ * - Without `force`: runs `git worktree remove <path>` (no `--force`, no `rmSync` fallback) and `git branch -d`.
+ * - With `force`: runs `git worktree remove --force <path>` (allowing `rmSync` ONLY on a verified
+ *   `"is not a working tree"` error inside `<home>/worktrees/`) and `git branch -D`.
+ */
+export async function removeWorktree(
+  worktree: { path: string; branch: string; source: string },
+  options: RemoveWorktreeOptions = {},
+): Promise<void> {
+  const force = options.force === true;
+  let pathExists = true;
+  try {
+    lstatSync(worktree.path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      pathExists = false;
+    } else {
+      throw RpcError.app("git_failed", `无法访问 worktree 目录：${formatGitError(error)}`);
+    }
+  }
+  if (pathExists) {
+    if (!force) {
+      try {
+        await git(worktree.source, ["worktree", "remove", worktree.path]);
+      } catch (error) {
+        if (isWorktreeDirtyError(error)) {
+          throw RpcError.app("dirty", `这个 worktree 里有未提交的改动，删除会丢失：${formatGitError(error)}`);
+        }
+        throw RpcError.app("git_failed", `删除 worktree 失败：${formatGitError(error)}`);
+      }
+    } else {
+      try {
+        await git(worktree.source, ["worktree", "remove", "--force", worktree.path]);
+      } catch (error) {
+        if (isNotAWorkingTreeError(error) && isInsideManagedWorktreesDir(worktree.path, options.home)) {
+          rmSync(worktree.path, { recursive: true, force: true });
+        } else {
+          throw RpcError.app("git_failed", `强制删除 worktree 失败：${formatGitError(error)}`);
+        }
+      }
+    }
   }
   await git(worktree.source, ["worktree", "prune"]).catch(() => {});
-  await git(worktree.source, ["branch", "-D", worktree.branch]).catch(() => {});
+  try {
+    await git(worktree.source, ["branch", force ? "-D" : "-d", worktree.branch]);
+  } catch (error) {
+    if (!isBranchNotFoundError(error)) {
+      throw RpcError.app("git_failed", `删除 worktree 分支失败：${formatGitError(error)}`);
+    }
+  }
 }

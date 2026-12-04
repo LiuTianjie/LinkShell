@@ -1,9 +1,9 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
-import { createIdentity, openTunnel, publicIdentity, type Identity, type TunnelFrame } from "@linkshell/wire";
+import { createIdentity, decodePairingLink, openTunnel, pairingProof, publicIdentity, type Identity, type TunnelFrame } from "@linkshell/wire";
 import { GatewayLink } from "../src/gateway.js";
 import type { RpcTransport } from "../src/rpc/server.js";
 
@@ -23,15 +23,21 @@ async function until(check: () => boolean, ms = 3000) {
   }
 }
 
-async function world(options: { update?: (name: string, reply: (error?: { code: string; message: string }) => void) => void } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "lsh-gateway-link-"));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+async function world(options: {
+  dir?: string;
+  update?: (name: string, reply: (error?: { code: string; message: string }) => void) => void;
+  onReq?: (method: string, params: Record<string, unknown>, reply: (result?: unknown, error?: { code: string; message: string }) => void) => boolean;
+  onPaired?: (device: { id: string; name: string }) => void;
+} = {}) {
+  const dir = options.dir ?? mkdtempSync(join(tmpdir(), "lsh-gateway-link-"));
+  if (!options.dir) cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
   cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
   await new Promise((resolve) => server.once("listening", resolve));
   const sent: { to: string; frame: TunnelFrame }[] = [];
   const names: string[] = [];
   const signedInNames: string[] = [];
+  const reqs: { method: string; params: Record<string, unknown> }[] = [];
   let machine: WebSocket | undefined;
   server.on("connection", (socket) => {
     socket.send(JSON.stringify({ t: "challenge", nonce: "n" }));
@@ -42,12 +48,16 @@ async function world(options: { update?: (name: string, reply: (error?: { code: 
         signedInNames.push(frame.name);
         socket.send(JSON.stringify({ t: "ready", userId: "owner" }));
       } else if (frame.t === "req") {
+        reqs.push({ method: frame.method, params: frame.params ?? {} });
+        const reply = (result?: unknown, error?: { code: string; message: string }) =>
+          socket.send(JSON.stringify({ t: "res", id: frame.id, ...(error ? { error } : { result: result ?? {} }) }));
+        if (options.onReq?.(frame.method, frame.params ?? {}, reply)) return;
         if (frame.method === "machines.update") {
           names.push(frame.params.name);
-          const reply = (error?: { code: string; message: string }) => socket.send(JSON.stringify({ t: "res", id: frame.id, ...(error ? { error } : { result: {} }) }));
-          if (options.update) options.update(frame.params.name, reply);
-          else reply();
-        } else socket.send(JSON.stringify({ t: "res", id: frame.id, result: frame.method === "devices.list" ? { devices: [] } : {} }));
+          const updateReply = (error?: { code: string; message: string }) => reply({}, error);
+          if (options.update) options.update(frame.params.name, updateReply);
+          else updateReply();
+        } else reply(frame.method === "devices.list" ? { devices: [] } : {});
       } else if (frame.t === "to") {
         sent.push({ to: frame.to, frame: JSON.parse(frame.d) });
       }
@@ -65,6 +75,7 @@ async function world(options: { update?: (name: string, reply: (error?: { code: 
       transports.push(entry);
       transport.onClose(() => (entry.closed = true));
     },
+    onPaired: options.onPaired,
     log: () => {},
   });
   link.start();
@@ -73,8 +84,11 @@ async function world(options: { update?: (name: string, reply: (error?: { code: 
   const machineIdentity = publicIdentity(link.identity);
   const deliver = (device: Identity, frame: TunnelFrame, via: "paired" | "account" = "account") =>
     machine!.send(JSON.stringify({ t: "from", from: publicIdentity(device), via, d: JSON.stringify(frame) }));
+  const emitEvent = (name: string, data: unknown) =>
+    machine!.send(JSON.stringify({ t: "event", name, data }));
+  const dropMachine = () => machine?.terminate();
   const hello = (device: Identity, ch: string) => deliver(device, openTunnel(device, machineIdentity, ch).hello);
-  return { link, sent, transports, deliver, hello, names, signedInNames };
+  return { dir, link, sent, transports, deliver, emitEvent, dropMachine, hello, names, signedInNames, reqs };
 }
 
 describe("GatewayLink channels", () => {
@@ -177,4 +191,131 @@ describe("GatewayLink channels", () => {
     expect(transports[5]!.closed).toBe(true);
     expect(transports.slice(2, 5).every((entry) => !entry.closed)).toBe(true);
   });
+
+  it("commits paired-devices.json and fires onPaired ONLY on Gateway pair.done(accepted: true)", async () => {
+    const pairedEvents: { id: string; name: string }[] = [];
+    const { dir, link, emitEvent, reqs } = await world({
+      onPaired: (device) => pairedEvents.push(device),
+      onReq: (method, _params, reply) => {
+        if (method === "pair.offer") {
+          reply({ code: "123456", expiresAt: Date.now() + 60_000 });
+          return true;
+        }
+        return false;
+      },
+    });
+    const offer = await link.startPairing();
+    const secret = decodePairingLink(offer.link)!.secret;
+    const phone = createIdentity();
+    const device = { ...publicIdentity(phone), name: "iPhone" };
+    const proof = pairingProof(secret, device);
+
+    // Case 1: pair.decide accepted by host, but Gateway rejects (pair.done accepted: false) -> NOT saved!
+    emitEvent("pair.request", { requestId: "req-fail", device, proof, code: "123456" });
+    await until(() => reqs.some((r) => r.method === "pair.decide" && r.params.requestId === "req-fail"));
+    expect(link.status().devices).toEqual([]);
+    expect(pairedEvents).toEqual([]);
+    expect(existsSync(join(dir, "paired-devices.json"))).toBe(false);
+
+    emitEvent("pair.done", { requestId: "req-fail", accepted: false });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(link.status().devices).toEqual([]);
+    expect(pairedEvents).toEqual([]);
+
+    // Case 2: pair.decide accepted, then Gateway confirms pair.done(accepted: true) -> committed & onPaired fires!
+    emitEvent("pair.request", { requestId: "req-ok", device, proof, code: "123456" });
+    await until(() => reqs.some((r) => r.method === "pair.decide" && r.params.requestId === "req-ok"));
+    // Still staged before pair.done!
+    expect(link.status().devices).toEqual([]);
+    expect(pairedEvents).toEqual([]);
+
+    emitEvent("pair.done", { requestId: "req-ok", accepted: true, device: { ...device, online: true, pairedAt: 12345 } });
+    await until(() => pairedEvents.length === 1);
+    expect(pairedEvents).toEqual([{ id: phone.id, name: "iPhone" }]);
+    expect(link.status().devices).toEqual([{ id: phone.id, name: "iPhone", pairedAt: 12345, online: true }]);
+    const saved = JSON.parse(readFileSync(join(dir, "paired-devices.json"), "utf8")) as { id: string }[];
+    expect(saved.map((entry) => entry.id)).toEqual([phone.id]);
+  });
+
+  it("persists pending-revocations.json (0600), flushes on reconnect, and clears an id if re-paired", async () => {
+    let failRevoke = true;
+    const revokedOnGateway: string[] = [];
+    const { dir, link, emitEvent, dropMachine, reqs } = await world({
+      onReq: (method, params, reply) => {
+        if (method === "pair.offer") {
+          reply({ code: "654321", expiresAt: Date.now() + 60_000 });
+          return true;
+        }
+        if (method === "devices.revoke") {
+          if (failRevoke) {
+            reply(undefined, { code: "internal", message: "gateway temporarily unavailable" });
+          } else {
+            revokedOnGateway.push(String(params.deviceId));
+            reply({});
+          }
+          return true;
+        }
+        return false;
+      },
+    });
+
+    const pairDevice = async (phone: Identity, requestId: string) => {
+      const offer = await link.startPairing();
+      const secret = decodePairingLink(offer.link)!.secret;
+      const device = { ...publicIdentity(phone), name: `Phone-${requestId}` };
+      emitEvent("pair.request", { requestId, device, proof: pairingProof(secret, device), code: "654321" });
+      await until(() => reqs.some((r) => r.method === "pair.decide" && r.params.requestId === requestId));
+      emitEvent("pair.done", { requestId, accepted: true, device: { ...device, online: true, pairedAt: Date.now() } });
+      await until(() => link.status().devices.some((d) => d.id === phone.id));
+    };
+
+    const phoneA = createIdentity();
+    const phoneB = createIdentity();
+    await pairDevice(phoneA, "pair-a");
+    await pairDevice(phoneB, "pair-b");
+
+    // Revoke both while gateway devices.revoke fails: local removal is immediate, pending-revocations.json persisted (0600).
+    await link.revoke(phoneA.id);
+    await link.revoke(phoneB.id);
+    expect(link.status().devices).toEqual([]);
+    const revocationsPath = join(dir, "pending-revocations.json");
+    expect(existsSync(revocationsPath)).toBe(true);
+    if (process.platform !== "win32") {
+      expect(statSync(revocationsPath).mode & 0o777).toBe(0o600);
+    }
+    expect(JSON.parse(readFileSync(revocationsPath, "utf8"))).toEqual([phoneA.id, phoneB.id]);
+
+    // Re-pairing phoneB clears phoneB from pending-revocations.json so reconnect won't revoke it.
+    await pairDevice(phoneB, "pair-b-again");
+    expect(JSON.parse(readFileSync(revocationsPath, "utf8"))).toEqual([phoneA.id]);
+
+    // Gateway recovers and host reconnects -> pending revocation for phoneA flushes automatically, NOT phoneB.
+    failRevoke = false;
+    dropMachine();
+    await until(() => revokedOnGateway.includes(phoneA.id), 6000);
+    expect(revokedOnGateway).toEqual([phoneA.id]);
+    await until(() => (JSON.parse(readFileSync(revocationsPath, "utf8")) as string[]).length === 0);
+    expect(link.status().devices.map((d) => d.id)).toEqual([phoneB.id]);
+
+    // Also verify pending-revocations.json survives a full GatewayLink stop/restart cycle.
+    failRevoke = true;
+    await link.revoke(phoneB.id);
+    expect(JSON.parse(readFileSync(revocationsPath, "utf8"))).toEqual([phoneB.id]);
+    link.stop();
+    failRevoke = false;
+    const restarted = await world({
+      dir,
+      onReq: (method, params, reply) => {
+        if (method === "devices.revoke") {
+          revokedOnGateway.push(String(params.deviceId));
+          reply({});
+          return true;
+        }
+        return false;
+      },
+    });
+    await until(() => revokedOnGateway.includes(phoneB.id), 6000);
+    expect(restarted.link.status().devices).toEqual([]);
+    await until(() => (JSON.parse(readFileSync(revocationsPath, "utf8")) as string[]).length === 0);
+  }, 10_000);
 });

@@ -260,6 +260,7 @@ interface VideoViewer {
 }
 
 const RECENT_TOKENS = 4;
+type ScreenRtcOffReason = "rtc_unsupported_fallback" | "negotiation_failed" | "transport_disconnected";
 
 /** The loopback viewer server; started on first use, one capture per watching device. */
 export interface ScreenClipboard {
@@ -478,6 +479,9 @@ export class ScreenShare {
       response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(viewerPage(process.platform));
     });
     const sockets = new WebSocketServer({ noServer: true });
+    sockets.on("error", (error) => {
+      this.log(`[screen] websocket server error: ${error instanceof Error ? error.message : String(error)}`);
+    });
     server.on("upgrade", (request, socket, head) => {
       const url = new URL(request.url ?? "/", "http://localhost");
       if (url.pathname !== "/stream" || !this.authorized(url)) {
@@ -503,7 +507,13 @@ export class ScreenShare {
     this.server = server;
     return new Promise((resolve, reject) => {
       server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => resolve((server.address() as AddressInfo).port));
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        server.on("error", (error) => {
+          this.log(`[screen] http server error: ${error instanceof Error ? error.message : String(error)}`);
+        });
+        resolve((server.address() as AddressInfo).port);
+      });
     });
   }
 
@@ -1231,11 +1241,11 @@ export class ScreenShare {
         previous.close();
       }
     };
-    const startFallback = () => {
+    const startFallback = (reason: ScreenRtcOffReason = "rtc_unsupported_fallback") => {
       endVideo();
       if (!live()) return;
       claim();
-      tell({ rtc: { t: "off" } });
+      tell({ rtc: { t: "off", reason } });
       canConfigure = !!shown?.w && !!shown?.h;
       initialized = true;
       capabilities();
@@ -1248,7 +1258,7 @@ export class ScreenShare {
         }).catch(failure);
       }
     };
-    const fallBack = () => { if (video) startFallback(); };
+    const fallBack = (reason: ScreenRtcOffReason = "rtc_unsupported_fallback") => { if (video) startFallback(reason); };
 
     const dispose = () => {
       if (closed) return;
@@ -1267,6 +1277,15 @@ export class ScreenShare {
     };
     this.viewers.set(ws, dispose);
     this.notifyViewersChanged();
+    ws.on("error", (error) => {
+      this.log(`[screen] viewer socket error: ${error instanceof Error ? error.message : String(error)}`);
+      dispose();
+      try {
+        ws.terminate();
+      } catch {
+        // Socket already gone.
+      }
+    });
     ws.on("close", dispose);
     ws.on("message", (data, binary) => {
       if (binary || !live()) return;
@@ -1311,7 +1330,7 @@ export class ScreenShare {
       } else if (kind === "rtc.diagnosis") {
         const { reason, ice } = message as { reason?: unknown; ice?: unknown };
         this.log(`[screen] the video track was given up (${String(reason ?? "no reason").slice(0, 120)}): ${String(ice || "no ICE statistics").slice(0, 300)}`);
-      } else if (kind === "rtc.failed") fallBack();
+      } else if (kind === "rtc.failed") fallBack("negotiation_failed");
       else if (kind === "ping") tell({ pong: { n: (message as { n?: unknown }).n, at: (message as { at?: unknown }).at, now: Date.now() } });
       else if (kind === "measure") this.log(`[screen] measured: ${screenMeasurementLog(message)}`);
       else if (kind === "clipboard.write" || kind === "clipboard.read") {
@@ -1354,7 +1373,7 @@ export class ScreenShare {
       void this.offerVideo(shown?.screen ?? 0, width, maxFps, diagnostics, codec, turn, {
         match, ...(audio ? { audio: true } : {}), closed: () => !live(), claim, tell,
         refuse: (message) => { tell({ error: message }); dispose(); ws.close(); },
-        lost: () => { if (video) fallBack(); else lostWhileOpening = true; },
+        lost: () => { if (video) fallBack("transport_disconnected"); else lostWhileOpening = true; },
         path: (through) => {
           if (through === videoRelayed) return;
           videoRelayed = through;
@@ -1372,9 +1391,9 @@ export class ScreenShare {
       }).then((offered) => {
         if (offered === "refused") return;
         if (!live()) { offered?.end(); return; }
-        if (!offered) { startFallback(); return; }
+        if (!offered) { startFallback("rtc_unsupported_fallback"); return; }
         video = offered;
-        if (lostWhileOpening) { startFallback(); return; }
+        if (lostWhileOpening) { startFallback("transport_disconnected"); return; }
         if (!desired.paused && desiredAudio !== audio) video.setAudio?.(desiredAudio);
         initialized = true;
         canConfigure = offered.reconfigure === true;
@@ -1382,7 +1401,7 @@ export class ScreenShare {
         if (pending) void drain();
         else { inputEnabled = true; void startControl(); }
       }).catch(failure);
-    } else startFallback();
+    } else startFallback("rtc_unsupported_fallback");
   }
 
   stop(): void {

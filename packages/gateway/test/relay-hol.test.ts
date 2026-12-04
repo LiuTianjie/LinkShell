@@ -368,4 +368,115 @@ describe("Gateway HoL avoidance, machine replacement presence, and cleanup", () 
     socket.emit("message", "x".repeat(70 * 1024));
     expect(socket.closed).toEqual([{ code: 1009, reason: "message too big" }]);
   });
+
+  it("isolates per-socket and wss errors without crashing Gateway or disrupting healthy peers (G1)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lsh-ws-err-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const logs: string[] = [];
+
+    const gateway = new Gateway({
+      port: 0,
+      databasePath: join(dir, "relay.db"),
+      verifyToken: async () => ({ userId: "alice" }),
+      log: (msg) => logs.push(msg),
+    });
+    cleanups.push(() => gateway.stop());
+
+    const machineId = createIdentity();
+    const faultyDeviceId = createIdentity();
+    const healthyDeviceId = createIdentity();
+    const machineSocket = await connectPeer(gateway, machineId, "machine", { token: "tok" });
+    const faultySocket = await connectPeer(gateway, faultyDeviceId, "device", { token: "tok" });
+    const healthySocket = await connectPeer(gateway, healthyDeviceId, "device", { token: "tok" });
+
+    // Triggering wss error must log cleanly instead of throwing unhandled error.
+    const wss = (gateway as unknown as { wss: EventEmitter }).wss;
+    expect(() => wss.emit("error", new Error("wss simulated failure"))).not.toThrow();
+    expect(logs.some((msg) => msg.includes("wss simulated failure"))).toBe(true);
+
+    // Emitting error on faulty socket cleans up idempotently and terminates only faulty socket.
+    expect(() => faultySocket.emit("error", new Error("EPIPE simulated"))).not.toThrow();
+    expect(faultySocket.terminate).toHaveBeenCalledTimes(1);
+    expect(gateway.connected).toBe(2);
+    expect(logs.some((msg) => msg.includes("EPIPE simulated"))).toBe(true);
+
+    // Healthy peers continue routing normally.
+    machineSocket.receive({ t: "to", to: healthyDeviceId.id, d: "still-working" });
+    expect(healthySocket.frames()).toContainEqual(expect.objectContaining({ t: "from", d: "still-working" }));
+  });
+
+  it("reports accurate read-only operational stats via getStats() for /healthz", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lsh-stats-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    const gateway = new Gateway({
+      port: 0,
+      databasePath: join(dir, "relay.db"),
+      verifyToken: async () => ({ userId: "alice" }),
+      log: () => {},
+      maxBufferedBytes: 512,
+      backpressureTerminateMs: 0,
+    });
+    cleanups.push(() => gateway.stop());
+
+    expect(gateway.getStats()).toEqual({
+      peers: { total: 0, machines: 0, devices: 0 },
+      pollSessions: 0,
+      bufferedBytes: 0,
+      rateLimitedCount: 0,
+      backpressureDrops: 0,
+    });
+
+    const machineId = createIdentity();
+    const deviceId = createIdentity();
+    const pollDeviceId = createIdentity();
+    const machineSocket = await connectPeer(gateway, machineId, "machine", { token: "tok" });
+    const deviceSocket = await connectPeer(gateway, deviceId, "device", { token: "tok" });
+
+    // Simulate a PollSocket (implements optional `authenticated()`).
+    const pollSocket = new MockSocket() as MockSocket & { authenticated(): void };
+    pollSocket.authenticated = vi.fn();
+    gateway.acceptTransport(pollSocket);
+    const challenge = pollSocket.frames<{ t: string; nonce: string }>().find((f) => f.t === "challenge")!;
+    pollSocket.receive({
+      t: "auth",
+      role: "device",
+      identity: publicIdentity(pollDeviceId),
+      signature: sign(pollDeviceId, gatewayChallengeMessage(challenge.nonce)),
+      name: "Watch",
+      token: "tok",
+    });
+    await vi.waitFor(() => {
+      expect(pollSocket.frames<{ t: string }>().some((f) => f.t === "ready")).toBe(true);
+    });
+
+    deviceSocket.bufferedAmount = 256;
+    expect(gateway.getStats()).toEqual({
+      peers: { total: 3, machines: 1, devices: 2 },
+      pollSessions: 1,
+      bufferedBytes: 256,
+      rateLimitedCount: 0,
+      backpressureDrops: 0,
+    });
+
+    // Trigger a backpressure drop.
+    deviceSocket.bufferedAmount = 1024;
+    machineSocket.receive({ t: "to", to: deviceId.id, d: "overflow" });
+    expect(gateway.getStats().backpressureDrops).toBe(1);
+    expect(gateway.getStats().peers).toEqual({ total: 2, machines: 1, devices: 1 });
+
+    // Trigger pair.claim rate limit (7th attempt within 60s).
+    for (let i = 1; i <= 7; i += 1) {
+      pollSocket.receive({ t: "req", id: 100 + i, method: "pair.claim", params: { code: "000000", proof: "p" } });
+    }
+    await vi.waitFor(() => {
+      expect(pollSocket.frames<{ t: string; id?: number; error?: { code: string } }>().some((f) => f.id === 107 && f.error?.code === "rate_limited")).toBe(true);
+    });
+    expect(gateway.getStats().rateLimitedCount).toBe(1);
+
+    // Closing poll socket decrements pollSessions.
+    pollSocket.close(1000, "bye");
+    expect(gateway.getStats().pollSessions).toBe(0);
+    expect(gateway.getStats().peers).toEqual({ total: 1, machines: 1, devices: 0 });
+  });
 });

@@ -197,6 +197,12 @@ export function worktreeLossMessage(state: { dirty: boolean; ahead: number }): s
   return `这个 worktree 里有${parts.join("和")}，删除会丢失`;
 }
 
+export function worktreeUnknownMessage(reason?: string): string {
+  return reason
+    ? `无法确认这个 worktree 的 git 状态（${reason}），请确认后再强制删除`
+    : "无法确认这个 worktree 的 git 状态，请确认后再强制删除";
+}
+
 /** Driver-state key: when a session was renamed, and when it was last active before that. */
 export const RENAMED = "renamed";
 
@@ -455,11 +461,16 @@ export function applyLiveSummaryDecorations(
   if (live.queue || live.held.length > 0) {
     decorated.queue = [
       ...(live.queue ?? []),
-      ...live.held.map((entry) => ({
-        clientMessageId: entry.clientMessageId,
-        text: textOf(entry.content),
-        images: entry.content.filter((block) => block.type === "image").length,
-      })),
+      ...live.held.map((entry) => {
+        const images = entry.content.filter((block) => block.type === "image").length;
+        const attachments = entry.content.filter((block) => block.type !== "text").length;
+        return {
+          clientMessageId: entry.clientMessageId,
+          text: textOf(entry.content),
+          images,
+          ...(attachments > 0 ? { attachments } : {}),
+        };
+      }),
     ];
   }
   if (activity) decorated.activity = activity;

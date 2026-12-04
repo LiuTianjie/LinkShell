@@ -1,7 +1,9 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { ContentBlock } from "@linkshell/wire";
 import { HostStore } from "../src/store.js";
 
 let dir: string;
@@ -153,7 +155,7 @@ describe("HostStore", () => {
       .map((e) => e.update);
     expect(resolutions).toEqual([
       { sessionUpdate: "ls_permission_resolved", requestId: "req-done", optionId: "allow" },
-      { sessionUpdate: "ls_permission_resolved", requestId: "req-open" },
+      { sessionUpdate: "ls_permission_resolved", requestId: "req-open", reason: "host_restarted" },
     ]);
 
     // Late async callbacks after close() do not throw ERR_INVALID_STATE.
@@ -162,6 +164,88 @@ describe("HostStore", () => {
     expect(() => store.appendEvent("codex:perm", { sessionUpdate: "ls_status", state: "idle" })).not.toThrow();
     expect(() => store.appendTerminalFrames("t1", [{ frame: 1, cols: 80, rows: 24, data: "x" }])).not.toThrow();
     expect(() => store.setDriverState("codex:perm", "k", "v")).not.toThrow();
+  });
+
+  it("persists queued prompts atomically, enforces at-most-once recovery, and migrates legacy client_messages", () => {
+    const blocksA: ContentBlock[] = [
+      { type: "text", text: "first queued" },
+      { type: "resource_link", uri: "file:///tmp/spec.pdf", name: "spec.pdf", mimeType: "application/pdf" },
+    ];
+    const blocksB: ContentBlock[] = [{ type: "text", text: "second queued" }];
+    const blocksC: ContentBlock[] = [{ type: "text", text: "in-flight when crash happened" }];
+
+    store.upsertSession({ ...base, id: "codex:q", nativeId: "q" });
+
+    // Enqueue writes both tables atomically; retrying an already-queued id returns "queued" (not "duplicate").
+    expect(store.enqueueClientMessage("codex:q", "m-a", blocksA, 1000)).toBe("queued");
+    expect(store.enqueueClientMessage("codex:q", "m-a", blocksA, 1001)).toBe("queued");
+    expect(store.enqueueClientMessage("codex:q", "m-b", blocksB, 1002)).toBe("queued");
+    expect(store.enqueueClientMessage("codex:q", "m-c", blocksC, 1003)).toBe("queued");
+    expect(store.listQueuedMessages("codex:q").map((row) => row.clientMessageId)).toEqual(["m-a", "m-b", "m-c"]);
+
+    // Reorder persists across reopen.
+    store.reorderQueuedMessages("codex:q", ["m-b", "m-a"]);
+    expect(store.listQueuedMessages("codex:q").map((row) => row.clientMessageId)).toEqual(["m-b", "m-a", "m-c"]);
+
+    // Dispatch -> revert -> dispatch -> deliver lifecycle.
+    expect(store.markQueuedDispatching("codex:q", "m-b")).toBe(true);
+    expect(store.enqueueClientMessage("codex:q", "m-b", blocksB)).toBe("duplicate");
+    expect(store.unqueueClientMessage("codex:q", "m-b")).toEqual({ removed: false });
+    expect(store.revertQueuedToPending("codex:q", "m-b")).toBe(true);
+    expect(store.markQueuedDispatching("codex:q", "m-b")).toBe(true);
+    store.markClientMessageDelivered("codex:q", "m-b");
+    expect(store.enqueueClientMessage("codex:q", "m-b", blocksB)).toBe("duplicate");
+
+    // Simulate crash while m-c is dispatching and m-a is still queued.
+    expect(store.markQueuedDispatching("codex:q", "m-c")).toBe(true);
+    store.close();
+
+    store = new HostStore(join(dir, "state.db"));
+    const recovered = store.recoverQueuesOnStartup(2000);
+    expect(recovered.queued.get("codex:q")?.map((row) => ({ id: row.clientMessageId, content: row.content }))).toEqual([
+      { id: "m-a", content: blocksA },
+    ]);
+    expect(recovered.indeterminate).toEqual([
+      expect.objectContaining({ sessionId: "codex:q", clientMessageId: "m-c", status: "indeterminate", content: blocksC }),
+    ]);
+    // Second restart does not re-report already-indeterminate rows and refuses re-enqueuing them.
+    expect(store.recoverQueuesOnStartup(2001).indeterminate).toEqual([]);
+    expect(store.enqueueClientMessage("codex:q", "m-c", blocksC)).toBe("duplicate");
+
+    // Unqueue returns full persisted blocks and frees the id for edited resend.
+    expect(store.unqueueClientMessage("codex:q", "m-a")).toEqual({ removed: true, content: blocksA });
+    expect(store.unqueueClientMessage("codex:q", "m-a")).toEqual({ removed: false });
+    expect(store.enqueueClientMessage("codex:q", "m-a", blocksA, 2002)).toBe("queued");
+
+    // Maintenance does not prune active queued client_messages.
+    store.runMaintenance(2002 + 60 * 24 * 60 * 60 * 1000, { compactCold: false, slimArchived: false });
+    expect(store.listQueuedMessages("codex:q").map((row) => row.clientMessageId)).toEqual(["m-a"]);
+    expect(store.enqueueClientMessage("codex:q", "m-a", blocksA)).toBe("queued");
+
+    // Removing the session clears queued_messages too.
+    store.removeSession("codex:q");
+    expect(store.listQueuedMessages("codex:q")).toEqual([]);
+
+    // Additive migration on a legacy DB without client_messages.status or queued_messages.
+    const legacyPath = join(dir, "legacy.db");
+    const raw = new DatabaseSync(legacyPath);
+    raw.exec(`
+      CREATE TABLE client_messages (
+        session_id TEXT NOT NULL,
+        client_message_id TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        PRIMARY KEY (session_id, client_message_id)
+      ) WITHOUT ROWID;
+      INSERT INTO client_messages (session_id, client_message_id, ts) VALUES ('codex:old', 'old-1', 100);
+    `);
+    raw.close();
+    const migrated = new HostStore(legacyPath);
+    try {
+      expect(migrated.enqueueClientMessage("codex:old", "old-1", blocksB)).toBe("duplicate");
+      expect(migrated.enqueueClientMessage("codex:old", "new-1", blocksB)).toBe("queued");
+    } finally {
+      migrated.close();
+    }
   });
 });
 

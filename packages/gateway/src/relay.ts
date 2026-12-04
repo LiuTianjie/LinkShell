@@ -60,12 +60,25 @@ export interface GatewayOptions {
   slowPeerMs?: number;
 }
 
+export interface GatewayStats {
+  peers: {
+    total: number;
+    machines: number;
+    devices: number;
+  };
+  pollSessions: number;
+  bufferedBytes: number;
+  rateLimitedCount: number;
+  backpressureDrops: number;
+}
+
 /** The relay owns authentication/routing; transports only carry opaque v2 frames. */
 export interface GatewaySocket {
   readonly readyState: number;
   readonly bufferedAmount: number;
   on(event: "message", listener: (data: { toString(): string }) => void): unknown;
   on(event: "close" | "pong", listener: () => void): unknown;
+  on(event: "error", listener: (error: Error) => void): unknown;
   send(data: string): void;
   close(code?: number, reason?: string): void;
   terminate(): void;
@@ -122,6 +135,7 @@ export class Gateway {
   private server?: Server;
   private readonly peers = new Map<string, Peer>();
   private readonly sockets = new Set<GatewaySocket>();
+  private readonly pollSockets = new Set<GatewaySocket>();
   private readonly authTimers = new Map<GatewaySocket, ReturnType<typeof setTimeout>>();
   /** Machines that said they have an access password, as of their last sign-in (memory only: the schema stays as it is). */
   private readonly locked = new Set<string>();
@@ -134,6 +148,8 @@ export class Gateway {
   private readonly turnTimes = new Map<string, number[]>();
   private heartbeat?: ReturnType<typeof setInterval>;
   private lastCheckpointAt = 0;
+  private rateLimitedCount = 0;
+  private backpressureDrops = 0;
   /** Sockets that answered the last ping. */
   private readonly alive = new WeakSet<GatewaySocket>();
   private stopped = false;
@@ -142,6 +158,9 @@ export class Gateway {
   constructor(private readonly options: GatewayOptions) {
     this.store = new GatewayStore(options.databasePath);
     this.log = options.log ?? ((message) => process.stderr.write(`${new Date().toISOString()} [gateway] ${message}\n`));
+    this.wss.on("error", (error) => {
+      this.log(`websocket server error: ${error instanceof Error ? error.message : String(error)}`);
+    });
   }
 
   private readonly wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 48 * 1024 * 1024 });
@@ -163,6 +182,9 @@ export class Gateway {
         return;
       }
       this.handleUpgrade(request, socket, head);
+    });
+    server.on("error", (error) => {
+      this.log(`http server error: ${error instanceof Error ? error.message : String(error)}`);
     });
     this.server = server;
     await new Promise<void>((resolve) => server.listen(this.options.port, this.options.host ?? "0.0.0.0", resolve));
@@ -196,6 +218,28 @@ export class Gateway {
     return total;
   }
 
+  /** Records an external rate-limit refusal (e.g. HTTP/WS connection limiter) into gateway metrics. */
+  recordRateLimit(): void {
+    this.rateLimitedCount += 1;
+  }
+
+  /** Read-only operational snapshot for `/healthz` and diagnostics. */
+  getStats(): GatewayStats {
+    let machines = 0;
+    let devices = 0;
+    for (const peer of this.peers.values()) {
+      if (peer.record.role === "machine") machines += 1;
+      else devices += 1;
+    }
+    return {
+      peers: { total: machines + devices, machines, devices },
+      pollSessions: this.pollSockets.size,
+      bufferedBytes: this.bufferedBytes,
+      rateLimitedCount: this.rateLimitedCount,
+      backpressureDrops: this.backpressureDrops,
+    };
+  }
+
   /** Drops connections that didn't answer the previous ping, pings the rest; forgets what has run out. */
   private sweep(): void {
     const now = Date.now();
@@ -207,11 +251,23 @@ export class Gateway {
         void this.checkAdmission(peer).catch((error) => this.log(`admission recheck failed: ${String(error)}`));
       }
       if (!this.alive.has(peer.socket)) {
-        peer.socket.terminate();
+        try {
+          peer.socket.terminate();
+        } catch {
+          // Socket already gone.
+        }
         continue;
       }
       this.alive.delete(peer.socket);
-      peer.socket.ping();
+      try {
+        peer.socket.ping();
+      } catch {
+        try {
+          peer.socket.terminate();
+        } catch {
+          // Socket already gone.
+        }
+      }
     }
     if (now - this.lastCheckpointAt >= IDLE_CHECKPOINT_MS) {
       this.lastCheckpointAt = now;
@@ -278,6 +334,7 @@ export class Gateway {
     if (closing.length > 0) await Promise.all(closing);
     this.peers.clear();
     this.sockets.clear();
+    this.pollSockets.clear();
     await new Promise<void>((resolveClose) => {
       if (!this.server) return resolveClose();
       this.server.close(() => resolveClose());
@@ -298,19 +355,57 @@ export class Gateway {
       return;
     }
     this.sockets.add(socket);
+    if (typeof socket.authenticated === "function") this.pollSockets.add(socket);
     this.alive.add(socket);
     socket.on("pong", () => this.alive.add(socket));
     const nonce = randomBytes(32).toString("base64url");
     let peer: Peer | undefined;
     let authenticating = false;
-    const send = (frame: ServerFrame) => {
-      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));
-    };
+    let cleaned = false;
     const timer = setTimeout(() => {
       this.authTimers.delete(socket);
       if (!peer) socket.close(4001, "auth timeout");
     }, AUTH_TIMEOUT_MS);
     this.authTimers.set(socket, timer);
+
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearTimeout(timer);
+      this.authTimers.delete(socket);
+      this.sockets.delete(socket);
+      this.pollSockets.delete(socket);
+      const terminateTimer = this.pendingTerminations.get(socket);
+      if (terminateTimer) {
+        clearTimeout(terminateTimer);
+        this.pendingTerminations.delete(socket);
+      }
+      if (this.stopped || !peer || this.peers.get(peer.record.id)?.socket !== socket) return;
+      this.dropPeer(peer);
+    };
+
+    const failSocket = (label: string, error: unknown) => {
+      this.log(`${label}${peer ? ` (${peer.record.role} ${peer.record.id.slice(0, 8)})` : ""}: ${error instanceof Error ? error.message : String(error)}`);
+      cleanup();
+      try {
+        socket.terminate();
+      } catch {
+        // Socket already gone.
+      }
+    };
+
+    // Attach error/close isolation BEFORE sending the initial challenge frame.
+    socket.on("error", (error) => failSocket("socket error", error));
+    socket.on("close", cleanup);
+
+    const send = (frame: ServerFrame) => {
+      if (socket.readyState !== WebSocket.OPEN) return;
+      try {
+        socket.send(JSON.stringify(frame));
+      } catch (error) {
+        failSocket("socket send error", error);
+      }
+    };
     send({ t: "challenge", nonce });
 
     socket.on("message", async (data) => {
@@ -402,19 +497,6 @@ export class Gateway {
         case "auth":
           return;
       }
-    });
-
-    socket.on("close", () => {
-      clearTimeout(timer);
-      this.authTimers.delete(socket);
-      this.sockets.delete(socket);
-      const terminateTimer = this.pendingTerminations.get(socket);
-      if (terminateTimer) {
-        clearTimeout(terminateTimer);
-        this.pendingTerminations.delete(socket);
-      }
-      if (this.stopped || !peer || this.peers.get(peer.record.id)?.socket !== socket) return;
-      this.dropPeer(peer);
     });
   }
 
@@ -525,7 +607,11 @@ export class Gateway {
     const target = this.peers.get(to);
     const undeliverable = (reason: string) => {
       if (from.socket.readyState === WebSocket.OPEN) {
-        from.socket.send(JSON.stringify({ t: "undeliverable", to, reason } satisfies ServerFrame));
+        try {
+          from.socket.send(JSON.stringify({ t: "undeliverable", to, reason } satisfies ServerFrame));
+        } catch {
+          // Sender socket closed concurrently; its error/close handler cleans up.
+        }
       }
     };
     if (!via) return undeliverable("not_allowed");
@@ -541,18 +627,33 @@ export class Gateway {
       // freezing other devices and heartbeats sharing the machine's WebSocket.
       // Send 1013 so live clients know why they were disconnected, then force-terminate if
       // the peer is TCP-dead and never completes the closing handshake.
+      this.backpressureDrops += 1;
       this.log(`${target.record.role} ${target.record.id.slice(0, 8)} can't keep up; closing it`);
       this.dropPeer(target);
-      target.socket.close(1013, "backpressure");
+      try {
+        target.socket.close(1013, "backpressure");
+      } catch {
+        // Socket already closing/closed.
+      }
       const graceMs = this.options.backpressureTerminateMs ?? BACKPRESSURE_TERMINATE_MS;
       if (graceMs <= 0) {
-        target.socket.terminate();
+        try {
+          target.socket.terminate();
+        } catch {
+          // Socket already gone.
+        }
       } else {
         const previous = this.pendingTerminations.get(target.socket);
         if (previous) clearTimeout(previous);
         const terminateTimer = setTimeout(() => {
           this.pendingTerminations.delete(target.socket);
-          if (target.socket.readyState !== WebSocket.CLOSED) target.socket.terminate();
+          if (target.socket.readyState !== WebSocket.CLOSED) {
+            try {
+              target.socket.terminate();
+            } catch {
+              // Socket already gone.
+            }
+          }
         }, graceMs);
         terminateTimer.unref();
         this.pendingTerminations.set(target.socket, terminateTimer);
@@ -560,7 +661,18 @@ export class Gateway {
       return undeliverable("backpressure");
     }
     this.options.onRouted?.(frame);
-    target.socket.send(frame);
+    try {
+      target.socket.send(frame);
+    } catch (error) {
+      this.log(`route send failed (${target.record.role} ${target.record.id.slice(0, 8)}): ${error instanceof Error ? error.message : String(error)}`);
+      this.dropPeer(target);
+      try {
+        target.socket.terminate();
+      } catch {
+        // Socket already gone.
+      }
+      return undeliverable("offline");
+    }
   }
 
   private dropPeer(peer: Peer): void {
@@ -596,7 +708,13 @@ export class Gateway {
 
   private event<N extends keyof RelayEvents>(peerId: string, name: N, data: RelayEvents[N]): void {
     const peer = this.peers.get(peerId);
-    if (peer?.socket.readyState === WebSocket.OPEN) peer.socket.send(JSON.stringify({ t: "event", name, data } satisfies ServerFrame));
+    if (peer?.socket.readyState === WebSocket.OPEN) {
+      try {
+        peer.socket.send(JSON.stringify({ t: "event", name, data } satisfies ServerFrame));
+      } catch {
+        // Peer socket failed concurrently; its error/close handler cleans up.
+      }
+    }
   }
 
   /** Tells everyone who can reach `record` that it came or went. */
@@ -661,7 +779,10 @@ export class Gateway {
         if (this.peers.get(peer.record.id) !== peer || peer.socket.readyState !== WebSocket.OPEN) throw new RelayError("closed", "连接已经断开");
         const now = Date.now();
         const recent = (this.turnTimes.get(peer.record.id) ?? []).filter((t) => now - t < 60_000);
-        if (recent.length >= 30) throw new RelayError("rate_limited", "请求凭据太频繁了，请稍等一分钟");
+        if (recent.length >= 30) {
+          this.rateLimitedCount += 1;
+          throw new RelayError("rate_limited", "请求凭据太频繁了，请稍等一分钟");
+        }
         this.turnTimes.set(peer.record.id, [...recent, now]);
         return this.options.turn ? turnCredentials(this.options.turn, peer.record.id, now) : { servers: [], ttl: 0 };
       }
@@ -743,7 +864,10 @@ export class Gateway {
     // Throttle guessing: a handful of claims per device per minute.
     const now = Date.now();
     const recent = (this.claimTimes.get(device.record.id) ?? []).filter((t) => now - t < 60_000);
-    if (recent.length >= 6) throw new RelayError("rate_limited", "尝试配对太频繁了，请稍等一分钟");
+    if (recent.length >= 6) {
+      this.rateLimitedCount += 1;
+      throw new RelayError("rate_limited", "尝试配对太频繁了，请稍等一分钟");
+    }
     this.claimTimes.set(device.record.id, [...recent, now]);
 
     const code = typeof params.code === "string" ? params.code.replace(/\D/g, "") : undefined;

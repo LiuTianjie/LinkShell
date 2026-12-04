@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import WebSocket from "ws";
 import { closeInputApp, shippedApp } from "../src/input.js";
 import { AccessUnitSplitter, ScreenShare, captureArgs, endCapture, resolvedCandidate, videoMatch, videoWidth, videoMaxFps } from "../src/screen.js";
 import { answerClipboard } from "../src/screen.js";
@@ -162,5 +163,50 @@ describe("the viewer page's clipboard buttons", () => {
     expect(await answerClipboard({ t: "clipboard.write", text: "ok" }, clipboard)).toEqual({ clipboardResult: { ok: false, message: "电脑未安装剪贴板工具" } });
     const read = await answerClipboard({ t: "clipboard.read" }, clipboard) as { clipboard: { text: string } };
     expect(read.clipboard.text.length).toBe(100_000);
+  });
+});
+
+describe("structured rtc.off fallback reason and WS isolation (S2)", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("emits structured rtc.off reason='rtc_unsupported_fallback' when WebRTC video is disabled", async () => {
+    vi.stubEnv("LINKSHELL_SCREEN_VIDEO", "off");
+    const screen = new ScreenShare(() => {});
+    const internals = screen as unknown as {
+      displays: { index: number; screen: number; name: string; w: number; h: number }[];
+      tokens: string[];
+      listen: () => Promise<number>;
+      take: () => Promise<undefined>;
+    };
+    internals.displays = [{ index: 0, screen: 0, name: "Stub", w: 1280, h: 720 }];
+    internals.tokens = ["test-token"];
+    internals.take = async () => undefined;
+    try {
+      const port = await internals.listen();
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/stream?token=test-token&display=0&video=1`);
+      const messages: Record<string, unknown>[] = [];
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("timed out waiting for rtc.off")), 3000);
+        ws.on("message", (data, isBinary) => {
+          if (isBinary) return;
+          const parsed = JSON.parse(String(data)) as Record<string, unknown>;
+          messages.push(parsed);
+          if ((parsed.rtc as { t?: string } | undefined)?.t === "off") {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        ws.on("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+      expect(messages).toContainEqual({ rtc: { t: "off", reason: "rtc_unsupported_fallback" } });
+      ws.close();
+    } finally {
+      screen.stop();
+    }
   });
 });

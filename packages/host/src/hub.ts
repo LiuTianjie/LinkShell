@@ -39,7 +39,7 @@ import { canForkNatively } from "./drivers/behavior.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { PAGE, worktreeOf, type HostStore, type SessionPatch, type WorktreeRecord } from "./store.js";
-import { createWorktree, gitBranch, gitInfo, removeWorktree, worktreeState, type CreatedWorktree } from "./worktrees.js";
+import { createWorktree, gitBranch, gitInfo, probeWorktreeState, removeWorktree, type CreatedWorktree } from "./worktrees.js";
 import { conversationDigest, copied, isConversation } from "./carry.js";
 import { slimEvent } from "./slim.js";
 import { ComputerPreviews } from "./computer-preview.js";
@@ -71,9 +71,31 @@ import {
   textOf,
   trackSubagentUpdate,
   worktreeLossMessage,
+  worktreeUnknownMessage,
   type LiveSession,
   type Subscriber,
 } from "./hub-helpers.js";
+
+const DEFAULT_DRIVER_WARM_TIMEOUT_MS = 25_000;
+const DEFAULT_DRIVER_DISCOVERY_TIMEOUT_MS = 20_000;
+
+function envTimeoutMs(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : fallback;
+}
+
+function withBulkheadTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
 
 export { mergedArchive, type Subscriber };
 
@@ -210,6 +232,7 @@ export class SessionHub {
   }
 
   private readonly warming = new Map<string, Promise<void>>();
+  private discoveryTimeoutMs = DEFAULT_DRIVER_DISCOVERY_TIMEOUT_MS;
   private stopping = false;
 
   /** A request for Codex must not wait for a different, possibly offline agent. */
@@ -220,32 +243,56 @@ export class SessionHub {
     return agent ? this.warming.get(agent) : undefined;
   }
 
-  async start(options: { discoveryIntervalMs?: number; background?: boolean } = {}): Promise<void> {
+  async start(options: { discoveryIntervalMs?: number; background?: boolean; warmTimeoutMs?: number; discoveryTimeoutMs?: number } = {}): Promise<void> {
     for (const session of this.store.errorSessions()) {
       const state = this.store.historyFailureRecoveryState(session.id);
       if (state && state !== session.state) this.commit(session.id, { sessionUpdate: "ls_status", state });
     }
     for (const id of this.store.resetLiveSessions()) this.pendingQuestions.delete(id);
+    const recovered = this.store.recoverQueuesOnStartup();
+    for (const [sessionId, rows] of recovered.queued) {
+      const live = this.liveFor(sessionId);
+      live.held = rows.map((row) => ({ clientMessageId: row.clientMessageId, content: row.content }));
+    }
+    for (const row of recovered.indeterminate) {
+      const preview = compact(textOf(row.content), 80);
+      this.store.appendEvent(
+        row.sessionId,
+        {
+          sessionUpdate: "ls_notice",
+          level: "warning",
+          title: "排队消息在主机重启时正在发送，状态未知",
+          detail: preview ? `「${preview}」未自动重发，请确认后手动重试。` : "该消息未自动重发，请确认后手动重试。",
+        },
+        Date.now(),
+        false,
+      );
+    }
+    const warmTimeoutMs = options.warmTimeoutMs ?? envTimeoutMs("LINKSHELL_DRIVER_WARM_TIMEOUT_MS", DEFAULT_DRIVER_WARM_TIMEOUT_MS);
+    this.discoveryTimeoutMs = options.discoveryTimeoutMs ?? envTimeoutMs("LINKSHELL_DRIVER_DISCOVERY_TIMEOUT_MS", DEFAULT_DRIVER_DISCOVERY_TIMEOUT_MS);
     for (const driver of this.drivers.values()) {
-      const warm = (async () => {
-        try {
-          const status = await driver.start(this.driverHost);
-          if (this.stopping || !status.installed) return;
-          await this.refreshAuth(driver);
-          if (this.stopping || status.problem) return;
-          const sessions = await driver.listSessions(100);
-          if (this.stopping) return;
-          for (const session of sessions) this.recordDiscovered(driver.id, session);
-          await this.refreshArchives(driver);
-        } catch (error) {
-          if (!this.stopping) this.log(`[hub] ${driver.id} failed to start: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      })().finally(() => {
-        this.warming.delete(driver.id);
+      const work = (async () => {
+        const status = await driver.start(this.driverHost);
+        if (this.stopping || !status.installed) return;
+        await this.refreshAuth(driver);
+        if (this.stopping || status.problem) return;
+        const sessions = await driver.listSessions(100);
         if (this.stopping) return;
-        const info = this.agents().find((entry) => entry.id === driver.id);
-        if (info) for (const listener of this.agentListeners) listener(info);
-      });
+        for (const session of sessions) this.recordDiscovered(driver.id, session);
+        await this.refreshArchives(driver);
+      })();
+      // Prevent unhandled rejection if a hung driver eventually rejects after its bulkhead timer fires.
+      work.catch(() => {});
+      const warm = withBulkheadTimeout(work, warmTimeoutMs, `${driver.id} warm-up`)
+        .catch((error: unknown) => {
+          if (!this.stopping) this.log(`[hub] ${driver.id} failed to start: ${error instanceof Error ? error.message : String(error)}`);
+        })
+        .finally(() => {
+          if (this.warming.get(driver.id) === warm) this.warming.delete(driver.id);
+          if (this.stopping) return;
+          const info = this.agents().find((entry) => entry.id === driver.id);
+          if (info) for (const listener of this.agentListeners) listener(info);
+        });
       this.warming.set(driver.id, warm);
     }
     // Sessions also start outside LinkShell (a plain `claude`, the Codex app…).
@@ -260,7 +307,7 @@ export class SessionHub {
   private readonly discovering = new Map<string, Promise<void>>();
 
   /** Re-lists recent sessions from every running agent. */
-  async refreshDiscovery(limit = 50): Promise<void> {
+  async refreshDiscovery(limit = 50, timeoutMs = this.discoveryTimeoutMs): Promise<void> {
     await Promise.all(
       [...this.drivers.values()].map(async (driver) => {
         if (this.stopping || this.warming.has(driver.id)) return;
@@ -268,14 +315,20 @@ export class SessionHub {
         if (!status.installed || status.problem) return;
         const existing = this.discovering.get(driver.id);
         if (existing) return existing;
-        const refresh = (async () => { try {
-          for (const session of await driver.listSessions(limit)) this.recordDiscovered(driver.id, session);
+        const work = (async () => {
+          const sessions = await driver.listSessions(limit);
+          if (this.stopping) return;
+          for (const session of sessions) this.recordDiscovered(driver.id, session);
           await this.refreshArchives(driver);
-        } catch (error) {
-          this.log(`[hub] ${driver.id} discovery failed: ${error instanceof Error ? error.message : String(error)}`);
-        } })();
+        })();
+        work.catch(() => {});
+        const refresh = withBulkheadTimeout(work, timeoutMs, `${driver.id} discovery`).catch((error: unknown) => {
+          if (!this.stopping) this.log(`[hub] ${driver.id} discovery failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
         this.discovering.set(driver.id, refresh);
-        try { await refresh; } finally { this.discovering.delete(driver.id); }
+        try { await refresh; } finally {
+          if (this.discovering.get(driver.id) === refresh) this.discovering.delete(driver.id);
+        }
       }),
     );
   }
@@ -797,7 +850,11 @@ export class SessionHub {
       const discovered = await driver.createSession({ cwd: worktree?.cwd ?? input.cwd, model: input.model }).catch(async (error: unknown) => {
         // The app shows "not logged in" from the agent list; make it current.
         if (error instanceof RpcError && error.appCode === "not_logged_in") await this.refreshAuth(driver);
-        if (worktree) await this.dropWorktree(worktree.path);
+        if (worktree) {
+          await this.dropWorktree(worktree.path, true).catch((dropError: unknown) =>
+            this.log(`[hub] couldn't roll back worktree ${worktree.path}: ${String(dropError)}`),
+          );
+        }
         throw error;
       });
       this.recordDiscovered(driver.id, discovered);
@@ -881,7 +938,11 @@ export class SessionHub {
       this.recordDiscovered(driver.id, { ...discovered, title: discovered.title ?? summary.title, forkedFrom: summary.nativeId });
       return this.getSession(sessionIdFor(driver.id, discovered.nativeId));
     } catch (error) {
-      if (worktree) await this.dropWorktree(worktree.path);
+      if (worktree) {
+        await this.dropWorktree(worktree.path, true).catch((dropError: unknown) =>
+          this.log(`[hub] couldn't roll back worktree ${worktree.path}: ${String(dropError)}`),
+        );
+      }
       throw error;
     }
   }
@@ -940,24 +1001,30 @@ export class SessionHub {
     return created;
   }
 
-  private async dropWorktree(path: string): Promise<void> {
+  private async dropWorktree(path: string, force = false): Promise<void> {
     const worktree = this.store.listWorktrees().find((entry) => entry.path === path);
     if (!worktree) return;
-    await removeWorktree(worktree).catch((error: unknown) => this.log(`[hub] couldn't remove worktree ${path}: ${String(error)}`));
+    await removeWorktree(worktree, { force, home: this.home });
     this.store.deleteWorktree(path);
     this.worktreeCache = undefined;
   }
 
   async listWorktrees(): Promise<WorktreeEntry[]> {
     return Promise.all(
-      this.store.listWorktrees().map(async (worktree) => ({
-        path: worktree.path,
-        branch: worktree.branch,
-        source: worktree.sourceCwd,
-        createdAt: worktree.createdAt,
-        sessions: this.store.sessionsUnder(worktree.path),
-        ...(await worktreeState(worktree.path, worktree.base)),
-      })),
+      this.store.listWorktrees().map(async (worktree) => {
+        const probe = await probeWorktreeState(worktree.path, worktree.base);
+        return {
+          path: worktree.path,
+          branch: worktree.branch,
+          source: worktree.sourceCwd,
+          createdAt: worktree.createdAt,
+          sessions: this.store.sessionsUnder(worktree.path),
+          dirty: probe.dirty,
+          ahead: probe.ahead,
+          state: probe.status,
+          ...(probe.reason ? { stateReason: probe.reason } : {}),
+        };
+      }),
     );
   }
 
@@ -967,10 +1034,11 @@ export class SessionHub {
     if (!worktree) throw RpcError.app("not_found", "没有这个 worktree");
     if (this.store.sessionsUnder(path).length > 0) throw RpcError.app("busy", "还有会话在用这个 worktree：先删除那些会话");
     if (!force) {
-      const state = await worktreeState(path, worktree.base);
-      if (state.dirty || state.ahead > 0) throw RpcError.app("dirty", worktreeLossMessage(state));
+      const probe = await probeWorktreeState(path, worktree.base);
+      if (probe.status === "unknown") throw RpcError.app("worktree_unknown", worktreeUnknownMessage(probe.reason));
+      if (probe.status === "dirty" || probe.dirty || probe.ahead > 0) throw RpcError.app("dirty", worktreeLossMessage(probe));
     }
-    await this.dropWorktree(path);
+    await this.dropWorktree(path, force);
   }
 
   /**
@@ -1322,7 +1390,6 @@ export class SessionHub {
     }
     const afterAttach = this.promptsInFlight.get(inflightKey);
     if (afterAttach) return afterAttach;
-    if (!this.store.claimClientMessage(sessionId, clientMessageId)) return "duplicate";
     const live = this.liveFor(sessionId);
     // An answer belongs in the turn that asked it, even from an older client using the normal queue.
     // A Claude on the computer waiting on its question waits for nothing else: anything sent answers it.
@@ -1330,10 +1397,15 @@ export class SessionHub {
       (summary.agent === "codex" && content.length === 1 && content[0]?.type === "text" && questionReplies(content[0].text)) ||
       (summary.agent === "claude" && this.questionsOf(sessionId).length > 0);
     if (whenBusy === "queue" && !answersQuestion && (live.turnActive || live.held.length > 0)) {
-      live.held.push({ clientMessageId, content });
-      this.announce(sessionId);
+      const outcome = this.store.enqueueClientMessage(sessionId, clientMessageId, content);
+      if (outcome === "duplicate") return "duplicate";
+      if (!live.held.some((entry) => entry.clientMessageId === clientMessageId)) {
+        live.held.push({ clientMessageId, content });
+        this.announce(sessionId);
+      }
       return "queued";
     }
+    if (!this.store.claimClientMessage(sessionId, clientMessageId)) return "duplicate";
     const delivering = (async (): Promise<"started" | "steered" | "queued"> => {
       let delivery: "started" | "steered" | "queued";
       try {
@@ -1368,24 +1440,38 @@ export class SessionHub {
   }
 
   unqueue(sessionId: string, clientMessageId: string): boolean {
+    return this.unqueueMessage(sessionId, clientMessageId).removed;
+  }
+
+  /** Drops a queued message and returns its stored blocks when held durably by the host. */
+  unqueueMessage(sessionId: string, clientMessageId: string): { removed: boolean; content?: ContentBlock[] } {
     const summary = this.getSession(sessionId);
     const driver = this.requireDriver(summary.agent);
     const live = this.liveFor(sessionId);
-    const held = live.held.findIndex((entry) => entry.clientMessageId === clientMessageId);
-    if (held >= 0) {
-      live.held.splice(held, 1);
+    const heldIndex = live.held.findIndex((entry) => entry.clientMessageId === clientMessageId);
+    const heldEntry = heldIndex >= 0 ? live.held[heldIndex] : undefined;
+    const persisted = this.store.unqueueClientMessage(sessionId, clientMessageId);
+    if (heldIndex >= 0) {
+      live.held.splice(heldIndex, 1);
       this.announce(sessionId);
     }
-    const removed = held >= 0 || (driver.unqueue?.(summary.nativeId, clientMessageId) ?? false);
+    if (heldEntry || persisted.removed) {
+      // Release both tables in case the entry only existed in memory.
+      this.store.releaseClientMessage(sessionId, clientMessageId);
+      const content = persisted.content ?? heldEntry?.content;
+      return content ? { removed: true, content } : { removed: true };
+    }
+    const driverRemoved = driver.unqueue?.(summary.nativeId, clientMessageId) ?? false;
     // Sent again later, it should go through.
-    if (removed) this.store.releaseClientMessage(sessionId, clientMessageId);
-    return removed;
+    if (driverRemoved) this.store.releaseClientMessage(sessionId, clientMessageId);
+    return { removed: driverRemoved };
   }
 
   reorderQueue(sessionId: string, clientMessageIds: string[]): void {
     const summary = this.getSession(sessionId);
     const live = this.liveFor(sessionId);
     live.held = inOrder(live.held, clientMessageIds);
+    this.store.reorderQueuedMessages(sessionId, clientMessageIds);
     this.requireDriver(summary.agent).reorderQueue?.(summary.nativeId, clientMessageIds);
     this.announce(sessionId);
   }
@@ -1410,16 +1496,26 @@ export class SessionHub {
     if (live.turnActive && driver.behavior.busyInput === "queue") {
       // The turn has to end first: stop it, and this message is next.
       live.held.unshift(item);
+      this.store.reorderQueuedMessages(sessionId, live.held.map((entry) => entry.clientMessageId));
       this.announce(sessionId);
       await driver.cancel(summary.nativeId);
       return;
     }
+    this.store.markQueuedDispatching(sessionId, item.clientMessageId);
     this.announce(sessionId);
     try {
+      try {
+        await this.ensureAttached(sessionId);
+      } catch (attachError) {
+        if (!(attachError instanceof RpcError && attachError.appCode === "not_ready")) throw attachError;
+      }
       const delivery = await this.deliver(summary, driver, item.content, item.clientMessageId, true);
+      this.store.markClientMessageDelivered(sessionId, item.clientMessageId);
       if (delivery === "queued") await driver.sendQueuedNow?.(summary.nativeId, item.clientMessageId);
     } catch (error) {
+      this.store.revertQueuedToPending(sessionId, item.clientMessageId);
       live.held.unshift(item);
+      this.store.reorderQueuedMessages(sessionId, live.held.map((entry) => entry.clientMessageId));
       this.announce(sessionId);
       throw error;
     }
@@ -1441,10 +1537,12 @@ export class SessionHub {
         const next = live.held.shift()!;
         const turnSeqBefore = live.turnSeq ?? 0;
         const noticeSeqBefore = live.noticeSeq ?? 0;
+        this.store.markQueuedDispatching(sessionId, next.clientMessageId);
         this.announce(sessionId);
         let delivery: "started" | "steered" | "queued";
         try {
           delivery = await this.deliver(currentSummary, driver, next.content, next.clientMessageId);
+          this.store.markClientMessageDelivered(sessionId, next.clientMessageId);
         } catch (error) {
           this.store.releaseClientMessage(sessionId, next.clientMessageId);
           this.commit(sessionId, {
@@ -1571,8 +1669,16 @@ export class SessionHub {
     this.forget(sessionId);
     const own = worktreeOf(summary.cwd, this.store.listWorktrees());
     if (!own || worktree === "keep" || this.store.sessionsUnder(own.path).length > 0) return;
-    const state = await worktreeState(own.path, own.base);
-    if (worktree === "remove" || (!state.dirty && state.ahead === 0)) await this.dropWorktree(own.path);
+    if (worktree === "remove") {
+      await this.dropWorktree(own.path, true);
+      return;
+    }
+    const probe = await probeWorktreeState(own.path, own.base);
+    if (probe.status === "clean") {
+      await this.dropWorktree(own.path, false).catch((error: unknown) =>
+        this.log(`[hub] couldn't auto-clean worktree ${own.path}: ${error instanceof Error ? error.message : String(error)}`),
+      );
+    }
   }
 
   /** Drops a session from LinkShell and tells every client. */
@@ -1987,9 +2093,10 @@ export class SessionHub {
     }
     // A finished turn can't still be waiting on approvals; clear stale cards.
     if (update.sessionUpdate === "ls_turn" && update.state === "ended" && !update.parentToolCallId) {
+      const reason = update.stopReason === "cancelled" ? "cancelled" : "expired";
       for (const requestId of [...live.permissions.keys()]) {
         if (live.permissions.get(requestId)?.childSessionId) continue;
-        this.commit(sessionId, { sessionUpdate: "ls_permission_resolved", requestId });
+        this.commit(sessionId, { sessionUpdate: "ls_permission_resolved", requestId, reason });
       }
       if (!live.importing) {
         if (live.subscribers.size === 0) {

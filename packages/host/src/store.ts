@@ -2,6 +2,7 @@ import { chmodSync, existsSync } from "node:fs";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { basename, dirname, join } from "node:path";
 import type {
+  ContentBlock,
   ProjectSummary,
   SessionDriver,
   SessionEvent,
@@ -80,9 +81,21 @@ CREATE TABLE IF NOT EXISTS client_messages (
   session_id TEXT NOT NULL,
   client_message_id TEXT NOT NULL,
   ts INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'delivered',
   PRIMARY KEY (session_id, client_message_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS client_messages_by_ts ON client_messages (ts);
+CREATE TABLE IF NOT EXISTS queued_messages (
+  session_id TEXT NOT NULL,
+  client_message_id TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, client_message_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS queued_messages_by_session_pos ON queued_messages (session_id, position ASC);
 CREATE TABLE IF NOT EXISTS removed_sessions (
   id TEXT PRIMARY KEY,
   ts INTEGER NOT NULL
@@ -126,6 +139,38 @@ CREATE TABLE IF NOT EXISTS terminal_snapshots (
   data TEXT NOT NULL
 ) WITHOUT ROWID;
 `;
+
+export type ClientMessageStatus = "queued" | "dispatching" | "delivered" | "indeterminate";
+export type QueuedMessageStatus = "queued" | "dispatching" | "indeterminate";
+
+export interface QueuedMessageRow {
+  sessionId: string;
+  clientMessageId: string;
+  position: number;
+  content: ContentBlock[];
+  status: QueuedMessageStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface RawQueuedMessageRow {
+  session_id: string;
+  client_message_id: string;
+  position: number;
+  content: string;
+  status: string;
+  created_at: number;
+  updated_at: number;
+}
+
+function parseQueuedContent(raw: string): ContentBlock[] | undefined {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as ContentBlock[]) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export interface TerminalRecord {
   id: string;
@@ -321,7 +366,17 @@ interface PreparedStatements {
   markItemLogged: StatementSync;
   isItemLogged: StatementSync;
   claimClientMessage: StatementSync;
+  getClientMessageStatus: StatementSync;
+  insertClientMessage: StatementSync;
+  updateClientMessageStatus: StatementSync;
   releaseClientMessage: StatementSync;
+  nextQueuedPosition: StatementSync;
+  insertQueuedMessage: StatementSync;
+  getQueuedMessage: StatementSync;
+  updateQueuedStatus: StatementSync;
+  deleteQueuedMessage: StatementSync;
+  listQueuedForSession: StatementSync;
+  updateQueuedPosition: StatementSync;
   getDriverState: StatementSync;
   setDriverState: StatementSync;
   deleteDriverState: StatementSync;
@@ -399,6 +454,10 @@ export class HostStore {
     if (!columns.has("custom_title")) this.db.exec("ALTER TABLE sessions ADD COLUMN custom_title TEXT");
     const terminalColumns = new Set((this.db.prepare("PRAGMA table_info(terminals)").all() as { name: string }[]).map((c) => c.name));
     if (!terminalColumns.has("session_id")) this.db.exec("ALTER TABLE terminals ADD COLUMN session_id TEXT");
+    const clientMessageColumns = new Set((this.db.prepare("PRAGMA table_info(client_messages)").all() as { name: string }[]).map((c) => c.name));
+    if (!clientMessageColumns.has("status")) {
+      this.db.exec("ALTER TABLE client_messages ADD COLUMN status TEXT NOT NULL DEFAULT 'delivered'");
+    }
     // event_meta came later (and its sub-agent columns later still): describe
     // the events logged before it, once.
     const meta = new Set((this.db.prepare("PRAGMA table_info(event_meta)").all() as { name: string }[]).map((c) => c.name));
@@ -491,8 +550,26 @@ export class HostStore {
       ),
       markItemLogged: this.db.prepare("INSERT OR IGNORE INTO logged_items (session_id, item_id) VALUES (?, ?)"),
       isItemLogged: this.db.prepare("SELECT 1 FROM logged_items WHERE session_id = ? AND item_id = ?"),
-      claimClientMessage: this.db.prepare("INSERT OR IGNORE INTO client_messages (session_id, client_message_id, ts) VALUES (?, ?, ?)"),
+      claimClientMessage: this.db.prepare("INSERT OR IGNORE INTO client_messages (session_id, client_message_id, ts, status) VALUES (?, ?, ?, 'delivered')"),
+      getClientMessageStatus: this.db.prepare("SELECT status FROM client_messages WHERE session_id = ? AND client_message_id = ?"),
+      insertClientMessage: this.db.prepare("INSERT INTO client_messages (session_id, client_message_id, ts, status) VALUES (?, ?, ?, ?)"),
+      updateClientMessageStatus: this.db.prepare("UPDATE client_messages SET status = ? WHERE session_id = ? AND client_message_id = ?"),
       releaseClientMessage: this.db.prepare("DELETE FROM client_messages WHERE session_id = ? AND client_message_id = ?"),
+      nextQueuedPosition: this.db.prepare("SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM queued_messages WHERE session_id = ?"),
+      insertQueuedMessage: this.db.prepare(
+        `INSERT INTO queued_messages (session_id, client_message_id, position, content, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'queued', ?, ?)`,
+      ),
+      getQueuedMessage: this.db.prepare("SELECT content, status FROM queued_messages WHERE session_id = ? AND client_message_id = ?"),
+      updateQueuedStatus: this.db.prepare("UPDATE queued_messages SET status = ?, updated_at = ? WHERE session_id = ? AND client_message_id = ? AND status = ?"),
+      deleteQueuedMessage: this.db.prepare("DELETE FROM queued_messages WHERE session_id = ? AND client_message_id = ?"),
+      listQueuedForSession: this.db.prepare(
+        `SELECT session_id, client_message_id, position, content, status, created_at, updated_at
+         FROM queued_messages
+         WHERE session_id = ? AND status = 'queued'
+         ORDER BY position ASC, created_at ASC`,
+      ),
+      updateQueuedPosition: this.db.prepare("UPDATE queued_messages SET position = ?, updated_at = ? WHERE session_id = ? AND client_message_id = ?"),
       getDriverState: this.db.prepare("SELECT value FROM driver_state WHERE session_id = ? AND key = ?"),
       setDriverState: this.db.prepare(
         "INSERT INTO driver_state (session_id, key, value) VALUES (?, ?, ?) ON CONFLICT (session_id, key) DO UPDATE SET value = excluded.value",
@@ -573,7 +650,7 @@ export class HostStore {
         affected.add(candidate.id);
         // Close orphaned approval cards from a crashed/stopped host without bumping session activity.
         for (const requestId of unresolved) {
-          this.appendEvent(candidate.id, { sessionUpdate: "ls_permission_resolved", requestId }, now, false);
+          this.appendEvent(candidate.id, { sessionUpdate: "ls_permission_resolved", requestId, reason: "host_restarted" }, now, false);
         }
       }
     }
@@ -593,7 +670,7 @@ export class HostStore {
     if (this.closed) return;
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      for (const table of ["sessions", "events", "event_meta", "logged_items", "driver_state", "client_messages"]) {
+      for (const table of ["sessions", "events", "event_meta", "logged_items", "driver_state", "client_messages", "queued_messages"]) {
         const column = table === "sessions" ? "id" : "session_id";
         this.db.prepare(`DELETE FROM ${table} WHERE ${column} = ?`).run(id);
       }
@@ -1252,11 +1329,192 @@ export class HostStore {
     return this.stmts.isItemLogged.get(sessionId, itemId) !== undefined;
   }
 
-  /** Records a client message id. Returns false when it was already delivered. */
+  /** Records a client message id. Returns false when it was already delivered or queued. */
   claimClientMessage(sessionId: string, clientMessageId: string, ts = Date.now()): boolean {
     if (this.closed) return false;
     const result = this.stmts.claimClientMessage.run(sessionId, clientMessageId, ts);
     return Number(result.changes) > 0;
+  }
+
+  /**
+   * Atomically persists a queued prompt in both `client_messages` and `queued_messages`.
+   * Re-submitting an id that is already `status='queued'` returns `"queued"` (idempotent retry);
+   * any already-dispatched/delivered/indeterminate id returns `"duplicate"`.
+   */
+  enqueueClientMessage(
+    sessionId: string,
+    clientMessageId: string,
+    content: ContentBlock[],
+    ts = Date.now(),
+  ): "queued" | "duplicate" {
+    if (this.closed) return "duplicate";
+    return this.transaction(() => {
+      const existing = this.stmts.getClientMessageStatus.get(sessionId, clientMessageId) as
+        | { status: string }
+        | undefined;
+      if (existing) {
+        return existing.status === "queued" ? "queued" : "duplicate";
+      }
+      const next = this.stmts.nextQueuedPosition.get(sessionId) as { next_pos: number } | undefined;
+      const position = next?.next_pos ?? 0;
+      this.stmts.insertClientMessage.run(sessionId, clientMessageId, ts, "queued");
+      this.stmts.insertQueuedMessage.run(sessionId, clientMessageId, position, JSON.stringify(content), ts, ts);
+      return "queued";
+    });
+  }
+
+  /** Marks a durable queued prompt as in-flight (`dispatching`) before calling `driver.prompt`. */
+  markQueuedDispatching(sessionId: string, clientMessageId: string, ts = Date.now()): boolean {
+    if (this.closed) return false;
+    return this.transaction(() => {
+      const result = this.stmts.updateQueuedStatus.run("dispatching", ts, sessionId, clientMessageId, "queued");
+      if (Number(result.changes) === 0) return false;
+      this.stmts.updateClientMessageStatus.run("dispatching", sessionId, clientMessageId);
+      return true;
+    });
+  }
+
+  /** Finalizes delivery once `driver.prompt` has accepted the message. */
+  markClientMessageDelivered(sessionId: string, clientMessageId: string): void {
+    if (this.closed) return;
+    this.transaction(() => {
+      this.stmts.updateClientMessageStatus.run("delivered", sessionId, clientMessageId);
+      this.stmts.deleteQueuedMessage.run(sessionId, clientMessageId);
+    });
+  }
+
+  /** Reverts an in-flight queued prompt back to `queued` when dispatch failed before acceptance. */
+  revertQueuedToPending(sessionId: string, clientMessageId: string, ts = Date.now()): boolean {
+    if (this.closed) return false;
+    return this.transaction(() => {
+      const result = this.stmts.updateQueuedStatus.run("queued", ts, sessionId, clientMessageId, "dispatching");
+      if (Number(result.changes) === 0) return false;
+      this.stmts.updateClientMessageStatus.run("queued", sessionId, clientMessageId);
+      return true;
+    });
+  }
+
+  /** Removes a still-queued message and returns its persisted content blocks for cross-device editing. */
+  unqueueClientMessage(sessionId: string, clientMessageId: string): { removed: boolean; content?: ContentBlock[] } {
+    if (this.closed) return { removed: false };
+    return this.transaction(() => {
+      const row = this.stmts.getQueuedMessage.get(sessionId, clientMessageId) as
+        | { content: string; status: string }
+        | undefined;
+      if (!row || row.status !== "queued") return { removed: false };
+      this.stmts.deleteQueuedMessage.run(sessionId, clientMessageId);
+      this.stmts.releaseClientMessage.run(sessionId, clientMessageId);
+      const content = parseQueuedContent(row.content);
+      return content ? { removed: true, content } : { removed: true };
+    });
+  }
+
+  /** Persists queue ordering so restarts preserve the user's explicit order. */
+  reorderQueuedMessages(sessionId: string, clientMessageIds: string[], ts = Date.now()): void {
+    if (this.closed) return;
+    this.transaction(() => {
+      const rows = this.stmts.listQueuedForSession.all(sessionId) as unknown as RawQueuedMessageRow[];
+      if (rows.length <= 1) return;
+      const byId = new Map(rows.map((row) => [row.client_message_id, row]));
+      const ordered: RawQueuedMessageRow[] = [];
+      const seen = new Set<string>();
+      for (const id of clientMessageIds) {
+        if (seen.has(id)) continue;
+        const match = byId.get(id);
+        if (!match) continue;
+        seen.add(id);
+        ordered.push(match);
+      }
+      for (const row of rows) {
+        if (!seen.has(row.client_message_id)) ordered.push(row);
+      }
+      for (let index = 0; index < ordered.length; index += 1) {
+        this.stmts.updateQueuedPosition.run(index, ts, sessionId, ordered[index]!.client_message_id);
+      }
+    });
+  }
+
+  /** Lists pending (`queued`) durable messages for one session in delivery order. */
+  listQueuedMessages(sessionId: string): QueuedMessageRow[] {
+    if (this.closed) return [];
+    const rows = this.stmts.listQueuedForSession.all(sessionId) as unknown as RawQueuedMessageRow[];
+    const result: QueuedMessageRow[] = [];
+    for (const row of rows) {
+      const content = parseQueuedContent(row.content);
+      if (!content) continue;
+      result.push({
+        sessionId: row.session_id,
+        clientMessageId: row.client_message_id,
+        position: row.position,
+        content,
+        status: "queued",
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      });
+    }
+    return result;
+  }
+
+  /**
+   * Startup recovery for durable queued prompts (at-most-once):
+   * - `status='queued'` rows are returned per session to hydrate into `live.held` / `SessionSummary.queue`.
+   * - `status='dispatching'` rows (interrupted mid-send) transition to `'indeterminate'` and are returned
+   *   so the hub can surface a warning notice without blindly replaying them.
+   */
+  recoverQueuesOnStartup(ts = Date.now()): {
+    queued: Map<string, QueuedMessageRow[]>;
+    indeterminate: QueuedMessageRow[];
+  } {
+    const queued = new Map<string, QueuedMessageRow[]>();
+    const indeterminate: QueuedMessageRow[] = [];
+    if (this.closed) return { queued, indeterminate };
+    this.transaction(() => {
+      this.db.prepare("DELETE FROM queued_messages WHERE session_id NOT IN (SELECT id FROM sessions)").run();
+      const rows = this.db
+        .prepare(
+          `SELECT session_id, client_message_id, position, content, status, created_at, updated_at
+           FROM queued_messages
+           WHERE status IN ('queued', 'dispatching')
+           ORDER BY session_id ASC, position ASC, created_at ASC`,
+        )
+        .all() as unknown as RawQueuedMessageRow[];
+      for (const row of rows) {
+        const content = parseQueuedContent(row.content);
+        if (!content) {
+          this.stmts.deleteQueuedMessage.run(row.session_id, row.client_message_id);
+          continue;
+        }
+        if (row.status === "queued") {
+          let list = queued.get(row.session_id);
+          if (!list) {
+            list = [];
+            queued.set(row.session_id, list);
+          }
+          list.push({
+            sessionId: row.session_id,
+            clientMessageId: row.client_message_id,
+            position: row.position,
+            content,
+            status: "queued",
+            createdAt: row.created_at,
+            updatedAt: row.updated_at,
+          });
+        } else if (row.status === "dispatching") {
+          this.stmts.updateQueuedStatus.run("indeterminate", ts, row.session_id, row.client_message_id, "dispatching");
+          this.stmts.updateClientMessageStatus.run("indeterminate", row.session_id, row.client_message_id);
+          indeterminate.push({
+            sessionId: row.session_id,
+            clientMessageId: row.client_message_id,
+            position: row.position,
+            content,
+            status: "indeterminate",
+            createdAt: row.created_at,
+            updatedAt: ts,
+          });
+        }
+      }
+    });
+    return { queued, indeterminate };
   }
 
   /** Small per-session values a driver keeps across restarts (e.g. a transcript read offset). */
@@ -1293,7 +1551,10 @@ export class HostStore {
 
   releaseClientMessage(sessionId: string, clientMessageId: string): void {
     if (this.closed) return;
-    this.stmts.releaseClientMessage.run(sessionId, clientMessageId);
+    this.transaction(() => {
+      this.stmts.deleteQueuedMessage.run(sessionId, clientMessageId);
+      this.stmts.releaseClientMessage.run(sessionId, clientMessageId);
+    });
   }
 
   /**
@@ -1692,8 +1953,9 @@ export class HostStore {
       }
 
       prunedClientMessages = Number(
-        this.db.prepare("DELETE FROM client_messages WHERE ts < ?").run(ephemeralCutoff).changes,
+        this.db.prepare("DELETE FROM client_messages WHERE ts < ? AND status NOT IN ('queued', 'dispatching')").run(ephemeralCutoff).changes,
       );
+      this.db.prepare("DELETE FROM queued_messages WHERE status = 'indeterminate' AND updated_at < ?").run(ephemeralCutoff);
 
       const { total: totalRemoved } = this.db
         .prepare("SELECT COUNT(*) AS total FROM removed_sessions")
