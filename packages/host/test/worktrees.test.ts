@@ -378,4 +378,25 @@ describe("sessions in worktrees, and forks", () => {
     expect(second.cwd).not.toBe(isolated.cwd);
     expect(await hub.listProjects()).toMatchObject([{ cwd: project, sessionCount: 6, branch: "main" }]);
   });
+
+  it("removes a clean worktree created from another branch even after the main repo switches to main", async () => {
+    // Create feature-x with a commit not on main, then create a worktree from feature-x.
+    git(repo, "checkout", "-b", "feature-x");
+    writeFileSync(join(repo, "feature-x.txt"), "feature commit\n");
+    git(repo, "add", "feature-x.txt");
+    git(repo, "commit", "-m", "feature-x commit");
+
+    const session = await hub.createSession({ agent: "fake", cwd: repo, worktree: true });
+    const [wt] = await hub.listWorktrees();
+    expect(wt).toMatchObject({ state: "clean", dirty: false, ahead: 0 });
+
+    // Switch main repo back to main (which does NOT contain feature-x's commit).
+    git(repo, "checkout", "main");
+
+    // Deleting the unchanged worktree session must succeed cleanly and delete the DB row.
+    await hub.delete(session.id);
+    expect(existsSync(wt!.path)).toBe(false);
+    expect(await hub.listWorktrees()).toEqual([]);
+    expect(store.listWorktrees()).toEqual([]);
+  });
 });

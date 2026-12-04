@@ -256,7 +256,7 @@ export async function worktreeState(path: string, base: string): Promise<{ dirty
  *   `"is not a working tree"` error inside `<home>/worktrees/`) and `git branch -D`.
  */
 export async function removeWorktree(
-  worktree: { path: string; branch: string; source: string },
+  worktree: { path: string; branch: string; source: string; base?: string },
   options: RemoveWorktreeOptions = {},
 ): Promise<void> {
   const force = options.force === true;
@@ -293,8 +293,19 @@ export async function removeWorktree(
     }
   }
   await git(worktree.source, ["worktree", "prune"]).catch(() => {});
+  let deleteForce = force;
+  if (!deleteForce && worktree.base) {
+    try {
+      // A clean worktree created from another branch has 0 commits ahead of its base, even if the
+      // main checkout switched to a different branch where `git branch -d` would fail.
+      await git(worktree.source, ["merge-base", "--is-ancestor", worktree.branch, worktree.base]);
+      deleteForce = true;
+    } catch {
+      // Branch has commits not in `base` (or base ref unavailable): keep safe `-d`.
+    }
+  }
   try {
-    await git(worktree.source, ["branch", force ? "-D" : "-d", worktree.branch]);
+    await git(worktree.source, ["branch", deleteForce ? "-D" : "-d", worktree.branch]);
   } catch (error) {
     if (!isBranchNotFoundError(error)) {
       throw RpcError.app("git_failed", `删除 worktree 分支失败：${formatGitError(error)}`);

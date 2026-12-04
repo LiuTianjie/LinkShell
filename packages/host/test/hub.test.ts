@@ -1131,6 +1131,53 @@ describe("SessionHub discovery refresh", () => {
     }
   });
 
+  it("drains recovered durable queue cleanly when a new prompt arrives on an idle session after Host restart", async () => {
+    const home = join(dir, "durable-queue-drain");
+    const firstDriver = new FakeDriver();
+    const firstHost = await startHost({ home, version: "0.10.136", drivers: () => [firstDriver], log: () => {} });
+    const firstClient = await connectHost(firstHost.paths.hostSocket);
+    try {
+      await firstClient.call("sessions.subscribe", { sessionId: "fake:s1", fromSeq: 0 });
+      firstDriver.emit({ sessionUpdate: "ls_turn", state: "started" });
+      expect(
+        await firstClient.call("sessions.prompt", {
+          sessionId: "fake:s1",
+          content: [text("recovered first")],
+          clientMessageId: "q-rec-1",
+          whenBusy: "queue",
+        }),
+      ).toEqual({ delivery: "queued" });
+    } finally {
+      firstClient.close();
+      await firstHost.stop();
+    }
+
+    const secondDriver = new FakeDriver();
+    const secondHost = await startHost({ home, version: "0.10.136", drivers: () => [secondDriver], log: () => {} });
+    const secondClient = await connectHost(secondHost.paths.hostSocket);
+    try {
+      // Host restarted: session is idle with q-rec-1 recovered in live.held.
+      // Sending a new message must drain q-rec-1 (not deadlock the idle session).
+      const result = await secondClient.call("sessions.prompt", {
+        sessionId: "fake:s1",
+        content: [text("second after restart")],
+        clientMessageId: "q-rec-2",
+        whenBusy: "queue",
+      });
+      expect(result).toEqual({ delivery: "queued" });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(secondDriver.prompts.map((p) => p.clientMessageId)).toEqual(["q-rec-1"]);
+      // When q-rec-1 finishes, q-rec-2 drains in FIFO order.
+      secondDriver.emit({ sessionUpdate: "ls_turn", state: "started" });
+      secondDriver.emit({ sessionUpdate: "ls_turn", state: "ended", stopReason: "end_turn" });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(secondDriver.prompts.map((p) => p.clientMessageId)).toEqual(["q-rec-1", "q-rec-2"]);
+    } finally {
+      secondClient.close();
+      await secondHost.stop();
+    }
+  });
+
   it("isolates hung driver warm-up and discovery with per-driver bulkhead timeouts", async () => {
     const hung = new FakeDriver("hung");
     hung.start = () => new Promise<never>(() => {});

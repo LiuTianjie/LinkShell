@@ -44,9 +44,35 @@ const fullCaps: AgentCapabilities = {
 describe("attachments router & uploader", () => {
   it("classifies UTF-8 text bytes accurately and rejects NUL / invalid UTF-8 / oversized", () => {
     expect(isUtf8TextBytes(new TextEncoder().encode("hello 世界\n"))).toBe(true);
+    expect(isUtf8TextBytes(new TextEncoder().encode("emoji 🚀 café"))).toBe(true);
     expect(isUtf8TextBytes(new Uint8Array([0x41, 0x00, 0x42]))).toBe(false);
     expect(isUtf8TextBytes(new Uint8Array([0xff, 0xfe]))).toBe(false);
+    // Overlong 2-byte NUL / slash, UTF-16 surrogate U+D800, >U+10FFFF, truncated sequence
+    expect(isUtf8TextBytes(new Uint8Array([0xc0, 0xaf]))).toBe(false);
+    expect(isUtf8TextBytes(new Uint8Array([0xe0, 0x80, 0xaf]))).toBe(false);
+    expect(isUtf8TextBytes(new Uint8Array([0xed, 0xa0, 0x80]))).toBe(false);
+    expect(isUtf8TextBytes(new Uint8Array([0xf4, 0x90, 0x80, 0x80]))).toBe(false);
+    expect(isUtf8TextBytes(new Uint8Array([0xe2, 0x82]))).toBe(false);
     expect(isUtf8TextBytes(new Uint8Array(10), 5)).toBe(false);
+  });
+
+  it("validates UTF-8 text bytes without relying on TextDecoder (Hermes compatibility)", () => {
+    const original = globalThis.TextDecoder;
+    try {
+      // Simulate React Native Hermes where TextDecoder is absent
+      (globalThis as { TextDecoder?: unknown }).TextDecoder = undefined;
+      expect(isUtf8TextBytes(new TextEncoder().encode("# README\n你好世界 🎉\n"))).toBe(true);
+      expect(isUtf8TextBytes(new Uint8Array([0xed, 0xa0, 0x80]))).toBe(false);
+      // Simulate Hermes TextDecoder throwing RangeError on { fatal: true }
+      (globalThis as { TextDecoder?: unknown }).TextDecoder = class {
+        constructor() {
+          throw new RangeError("fatal option not supported");
+        }
+      };
+      expect(isUtf8TextBytes(new TextEncoder().encode("export const ok = true;\n"))).toBe(true);
+    } finally {
+      (globalThis as { TextDecoder?: unknown }).TextDecoder = original;
+    }
   });
 
   it("enforces attachment size limits with localized messages", () => {
@@ -87,6 +113,8 @@ describe("attachments router & uploader", () => {
       ),
     ).toBe(true);
     expect(attachmentsNeedUpload([{ mimeType: "image/png", size: 100 }], claudeCaps)).toBe(false);
+    // Non-native image formats (e.g. HEIC/TIFF) require upload even when capabilities.images is true
+    expect(attachmentsNeedUpload([{ mimeType: "image/heic", size: 1024 }], claudeCaps)).toBe(true);
   });
 
   it("chunks large base64 uploads on exact 3 MiB raw / 4 MiB base64 boundaries with running byte offsets", async () => {

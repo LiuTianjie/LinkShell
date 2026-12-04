@@ -58,30 +58,30 @@ const hubDescriptorSchema = z.looseObject({
   httpPort: z.coerce.number().int().min(1).max(65535),
   pid: z.number().int().positive(),
   csrfToken: z.string().trim().min(1),
-  lsVersion: z.string().optional(),
+  lsVersion: z.string().nullish(),
 });
 
 const lsResponseObjectSchema = z.record(z.string(), z.unknown());
 
 const LS_RESPONSE_SCHEMAS: Record<string, z.ZodType<Record<string, unknown>>> = {
   GetAllCascadeTrajectories: z.looseObject({
-    trajectorySummaries: z.record(z.string(), z.unknown()).optional(),
+    trajectorySummaries: z.record(z.string(), z.unknown()).nullish(),
   }),
   GetCascadeTrajectorySteps: z.looseObject({
-    steps: z.array(z.looseObject({})).optional(),
+    steps: z.array(z.looseObject({})).nullish(),
   }),
   StartCascade: z.looseObject({
-    cascadeId: z.string().optional(),
+    cascadeId: z.string().nullish(),
   }),
   ForkConversation: z.looseObject({
-    newCascadeId: z.string().optional(),
+    newCascadeId: z.string().nullish(),
   }),
   GetUserStatus: z.looseObject({
-    userStatus: z.looseObject({}).optional(),
+    userStatus: z.looseObject({}).nullish(),
   }),
   GetCascadeModelConfigData: z.looseObject({
-    clientModelConfigs: z.array(z.looseObject({})).optional(),
-    defaultOverrideModelConfig: z.looseObject({}).optional(),
+    clientModelConfigs: z.array(z.looseObject({})).nullish(),
+    defaultOverrideModelConfig: z.looseObject({}).nullish(),
   }),
 };
 
@@ -2074,6 +2074,7 @@ function firstUserTitle(transcriptPath: string): string | undefined {
  */
 export class AntigravityDriver extends AcpDriver {
   private desktopMode = false;
+  private desktopDegraded = false;
   private desktopSummaryTimer?: ReturnType<typeof setInterval>;
   /** The state last reported to the host for each desktop conversation. */
   private readonly desktopSessionStates = new Map<string, "running" | "waiting" | "idle">();
@@ -2179,10 +2180,9 @@ export class AntigravityDriver extends AcpDriver {
   /** Degrades cleanly out of undocumented desktop integration into ACP-only mode when upstream schema drifts. */
   private degradeDesktopIntegration(reason: string): void {
     this.host?.log(`[antigravity] desktop integration degraded (${reason}); switching to ACP-only mode`);
-    if (this.desktopSummaryTimer) {
-      clearInterval(this.desktopSummaryTimer);
-      this.desktopSummaryTimer = undefined;
-    }
+    // Keep desktopSummaryTimer alive (it no-ops while the circuit breaker is open) so desktop mode
+    // can probe and recover automatically once the cooldown elapses.
+    this.desktopDegraded = true;
     this.desktopRowsCache = undefined;
     if (!this.desktopMode) return;
     this.desktopMode = false;
@@ -2252,6 +2252,11 @@ export class AntigravityDriver extends AcpDriver {
         });
       }
       this.desktopRowsCache = { at: Date.now(), rows: map };
+      antigravityDesktopBreaker.recordSuccess();
+      if (this.desktopDegraded) {
+        this.desktopDegraded = false;
+        this.desktopMode = true;
+      }
       return map;
     } catch (error) {
       if (isPrivateBoundaryError(error)) {

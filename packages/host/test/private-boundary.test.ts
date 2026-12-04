@@ -19,6 +19,7 @@ import {
   interruptThroughDesktop,
   MAX_IPC_FRAME_BYTES,
   resetDesktopIpcBreaker,
+  steerThroughDesktop,
 } from "../src/drivers/codex/desktop-ipc.js";
 import {
   ANTIGRAVITY_ACP_TARGETS,
@@ -284,5 +285,92 @@ describe("acp/antigravity private boundary & win32-arm64 guard", () => {
     writeFileSync(goodPath, JSON.stringify({ httpPort: 8081, pid: process.pid, csrfToken: "valid-token", lsVersion: "1.4.0" }));
     chmodSync(goodPath, 0o600);
     expect(readHubDescriptor(goodPath, 8081)).toMatchObject({ httpPort: 8081, pid: process.pid, csrfToken: "valid-token", lsVersion: "1.4.0" });
+
+    // Nullable optional fields (protobuf-JSON null) must not trip schema_drift.
+    const nullablePath = join(root, "hub_8082.json");
+    writeFileSync(nullablePath, JSON.stringify({ httpPort: 8082, pid: process.pid, csrfToken: "valid-token", lsVersion: null }));
+    chmodSync(nullablePath, 0o600);
+    expect(readHubDescriptor(nullablePath, 8082)).toMatchObject({ httpPort: 8082, pid: process.pid, csrfToken: "valid-token" });
+  });
+
+  it("accepts protobuf-JSON null optional fields in LanguageServer responses and recovers desktopMode after cooldown", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ steps: null, trajectorySummaries: null }), { status: 200 }),
+    );
+    const res = await callLanguageServer({ httpPort: 9999, csrfToken: "tok" }, "GetCascadeTrajectorySteps", {});
+    expect(res).toEqual({ steps: null, trajectorySummaries: null });
+
+    // Degrade via column drift, then repair DB + reset breaker cooldown -> desktopRows recovers desktopMode.
+    const root = mkdtempSync(join(tmpdir(), "lsh-agy-recover-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const dataDir = join(root, ".gemini", "antigravity");
+    mkdirSync(dataDir, { recursive: true });
+    const dbPath = join(dataDir, "conversation_summaries.db");
+    let db = new DatabaseSync(dbPath);
+    db.exec("CREATE TABLE conversation_summaries (conversation_id TEXT)");
+    db.close();
+
+    const driver = new AntigravityDriver({
+      hostVersion: "test",
+      env: { HOME: root, PATH: "", ANTIGRAVITY_APP_DATA_DIR: dataDir },
+    });
+    const internal = driver as unknown as {
+      desktopMode: boolean;
+      desktopRows: () => Map<string, unknown> | undefined;
+    };
+    internal.desktopMode = true;
+    expect(internal.desktopRows()).toBeUndefined();
+    expect(internal.desktopMode).toBe(false);
+    expect(antigravityDesktopBreaker.isOpen()).toBe(true);
+
+    // Repair table and simulate cooldown elapsed.
+    db = new DatabaseSync(dbPath);
+    db.exec("DROP TABLE conversation_summaries");
+    db.exec(
+      "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, last_modified_time INTEGER, workspace_uris TEXT, status TEXT, parent_conversation_id TEXT, killed INTEGER)",
+    );
+    db.close();
+    antigravityDesktopBreaker.reset();
+
+    expect(internal.desktopRows()).toBeDefined();
+    expect(internal.desktopMode).toBe(true);
+  });
+
+  it("accepts null initialize.result and null/empty handledByClientId in Codex desktop IPC without schema_drift", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lsh-codex-null-"));
+    const socketPath = join(dir, "ipc.sock");
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    const server = createServer((conn) => {
+      let buf = Buffer.alloc(0);
+      conn.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length >= 4) {
+          const len = buf.readUInt32LE(0);
+          if (buf.length < 4 + len) return;
+          const msg = JSON.parse(buf.subarray(4, 4 + len).toString("utf8")) as { requestId: string; method?: string };
+          buf = buf.subarray(4 + len);
+          let payload: Record<string, unknown>;
+          if (msg.method === "initialize") {
+            payload = { type: "response", requestId: msg.requestId, resultType: "success", result: null, handledByClientId: null };
+          } else if (msg.method === "thread-owner-discovery") {
+            payload = { type: "response", requestId: msg.requestId, resultType: "success", handledByClientId: "" };
+          } else {
+            payload = { type: "response", requestId: msg.requestId, resultType: "success", result: { ok: true } };
+          }
+          const body = Buffer.from(JSON.stringify(payload), "utf8");
+          const head = Buffer.alloc(4);
+          head.writeUInt32LE(body.length, 0);
+          conn.write(Buffer.concat([head, body]));
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    cleanups.push(() => server.close());
+
+    await expect(
+      steerThroughDesktop(socketPath, "thread-null", "turn-1", [{ type: "text", text: "hi" }]),
+    ).resolves.toBeUndefined();
+    expect(desktopIpcBreaker.isOpen()).toBe(false);
   });
 });

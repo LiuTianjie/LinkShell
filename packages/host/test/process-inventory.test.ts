@@ -176,6 +176,28 @@ describe("process-inventory parsing and classification", () => {
     expect(inventory.processes.find((p) => p.pid === 1000)).toBeUndefined();
     expect(inventory.processes.find((p) => p.pid === 1003)).toBeUndefined();
   });
+
+  it("does not match sibling home prefixes like .linkshell-dev when classifying .linkshell processes", () => {
+    const entries: RawProcessEntry[] = [
+      {
+        pid: 3001,
+        ppid: 1,
+        commandLine: "/usr/local/bin/node /Users/alice/.linkshell/runtime/cli/dist/cli/src/index.js host --_foreground-host",
+      },
+      {
+        pid: 3002,
+        ppid: 1,
+        commandLine: "/usr/local/bin/node /Users/alice/.linkshell-dev/runtime/cli/dist/cli/src/index.js host --_foreground-host",
+      },
+    ];
+    const classified = classifyProcesses(entries, {
+      home: "/Users/alice/.linkshell",
+      defaultHome: "/Users/alice/.linkshell-other",
+      platform: "darwin",
+      currentPid: 9999,
+    });
+    expect(classified.map((p) => p.pid)).toEqual([3001]);
+  });
 });
 
 describe("samePhysicalPath (Windows 8.3 aliases, case variants, symlinks)", () => {

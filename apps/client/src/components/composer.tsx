@@ -345,6 +345,18 @@ export function Composer(props: ComposerProps) {
         );
       }
       if (picked.length) {
+        if (!canUploadFiles && attachmentsNeedUpload(picked.map(draftAttachmentToInput), props.agentInfo?.capabilities)) {
+          if (!hasHostFeature(machine, "fileManage")) {
+            requireHostFeature(machine, "fileManage");
+          }
+          throw new Error(
+            pick({
+              zh: "缺少会话目录，无法上传该图片",
+              en: "Missing session directory; cannot upload this image",
+              ja: "セッションディレクトリが不明なため画像をアップロードできません",
+            }),
+          );
+        }
         const room = Math.max(0, MAX_ATTACHMENTS - attachments.length);
         if (picked.length > room) showFlash(pick({ zh: `最多 ${MAX_ATTACHMENTS} 个附件，多出的没有添加`, en: `Up to ${MAX_ATTACHMENTS} attachments; the rest were not added`, ja: `添付は最大 ${MAX_ATTACHMENTS} 件です。残りは追加されませんでした` }));
         setAttachments((current) => [...current, ...picked].slice(0, MAX_ATTACHMENTS));

@@ -1625,7 +1625,7 @@ export class ClaudeDriver extends AcpDriver {
     for (const pid of new Set(pids)) {
       const args = await this.readHolderArgs(pid);
       if (!args) continue;
-      const policy = parseClaudeLaunchPolicy(args, { cwd: cwd || undefined });
+      const policy = parseClaudeLaunchPolicy(args, { cwd: cwd || undefined, stopAtPositional: true });
       if (!isEmptyLaunchPolicy(policy)) return policy;
     }
     return undefined;
@@ -1635,16 +1635,13 @@ export class ClaudeDriver extends AcpDriver {
     const stored = this.storedLaunchPolicy(nativeId);
     if (hasDesktopController) {
       if (stored) return stored;
-      const detected = await this.detectHolderLaunchPolicy(nativeId, cwd);
-      if (detected) this.persistLaunchPolicy(nativeId, detected);
-      return detected;
+      // Never persist best-effort `ps` heuristics into SQLite; only authoritative desktopLaunch args persist.
+      return this.detectHolderLaunchPolicy(nativeId, cwd);
     }
-    // Unmanaged holder: inspect its live argv first so newly added CLI restrictions cannot be bypassed.
+    // Unmanaged holder: inspect its live argv first so newly added CLI restrictions cannot be bypassed,
+    // without persisting heuristic `ps` parses that could permanently poison the session after exit.
     const detected = await this.detectHolderLaunchPolicy(nativeId, cwd);
-    if (detected) {
-      this.persistLaunchPolicy(nativeId, detected);
-      return detected;
-    }
+    if (detected) return detected;
     return stored;
   }
 

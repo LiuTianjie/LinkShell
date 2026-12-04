@@ -1403,6 +1403,9 @@ export class SessionHub {
         live.held.push({ clientMessageId, content });
         this.announce(sessionId);
       }
+      if (!live.turnActive && !live.sendingHeld && !live.settingsChange) {
+        void this.sendHeld(sessionId);
+      }
       return "queued";
     }
     if (!this.store.claimClientMessage(sessionId, clientMessageId)) return "duplicate";
@@ -1541,6 +1544,13 @@ export class SessionHub {
         this.announce(sessionId);
         let delivery: "started" | "steered" | "queued";
         try {
+          if (!live.attached) {
+            try {
+              await this.ensureAttached(sessionId);
+            } catch (attachError) {
+              if (!(attachError instanceof RpcError && attachError.appCode === "not_ready")) throw attachError;
+            }
+          }
           delivery = await this.deliver(currentSummary, driver, next.content, next.clientMessageId);
           this.store.markClientMessageDelivered(sessionId, next.clientMessageId);
         } catch (error) {

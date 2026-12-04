@@ -66,7 +66,7 @@ const ipcResponseFrameSchema = z.looseObject({
   resultType: z.enum(["success", "error"]),
   result: z.unknown().optional(),
   error: z.unknown().optional(),
-  handledByClientId: z.string().optional(),
+  handledByClientId: z.string().nullish(),
 });
 
 const ipcDiscoveryRequestSchema = z.looseObject({
@@ -80,11 +80,11 @@ const ipcInboundRequestSchema = z.looseObject({
 });
 
 const initializeResultSchema = z.looseObject({
-  clientId: z.union([z.string(), z.number()]).optional(),
+  clientId: z.union([z.string(), z.number()]).nullish(),
 });
 
 const ownerDiscoveryResponseSchema = z.looseObject({
-  handledByClientId: z.string().min(1).optional(),
+  handledByClientId: z.string().nullish(),
   result: z.unknown().optional(),
 });
 
@@ -151,7 +151,7 @@ async function askOwner(socketPath: string, threadId: string, method: string, pa
         const bus = busClient(socket);
         const registered = await bus.request("initialize", { clientType: "linkshell" }, 0, OWNER_TIMEOUT_MS);
         const initResult =
-          registered.result === undefined
+          registered.result == null
             ? {}
             : parseWithBoundary(initializeResultSchema, registered.result, INTEGRATION_NAME, "initialize.result");
         bus.clientId = String(initResult.clientId ?? "");
@@ -165,7 +165,7 @@ async function askOwner(socketPath: string, threadId: string, method: string, pa
           INTEGRATION_NAME,
           "thread-owner-discovery",
         );
-        const owner = validatedDiscovery.handledByClientId;
+        const owner = validatedDiscovery.handledByClientId?.trim() || undefined;
         const answered = await bus.request(method, params, version, timeoutMs, owner).catch((error: Error) => {
           if (isPrivateBoundaryError(error)) throw error;
           throw /timeout$/.test(error.message) ? new DesktopUnconfirmed(error.message) : error;

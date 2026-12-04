@@ -367,4 +367,34 @@ describe("ClaudeDriver C1 safe handoff & C2 policy enforcement", () => {
       additionalRoots: ["/var/data"],
     });
   });
+
+  it("C2: macOS unquoted ps prompt containing flag-like words does not poison session with policy_incompatible", async () => {
+    // Unquoted `claude "fix --settings bug"` under macOS `ps -o command=` flattens to tokens.
+    const args = parseCommandLineArgs(`/usr/local/bin/claude fix --settings bug`);
+    expect(parseClaudeLaunchPolicy(args, { stopAtPositional: true }).unrepresentableFlags).toEqual([]);
+
+    // Known value-taking flags before positional prompt are still skipped cleanly, while flags before prompt still register.
+    expect(
+      parseClaudeLaunchPolicy(["--resume", "sess-1", "fix", "--settings", "bug"], { stopAtPositional: true })
+        .unrepresentableFlags,
+    ).toEqual([]);
+    expect(
+      parseClaudeLaunchPolicy(["--resume", "sess-1", "--settings", "custom.json"], { stopAtPositional: true })
+        .unrepresentableFlags,
+    ).toEqual(["--settings"]);
+
+    // Best-effort `ps` detection must NOT persist unrepresentableFlags into SQLite after the holder exits.
+    const h = createDriverHarness(undefined);
+    const nativeId = "unmanaged-3";
+    h.registerSession(nativeId);
+    let holders: { pid: number }[] = [{ pid: 55555 }];
+    h.internal.foreignHolders = async () => holders;
+    h.internal.readHolderArgs = async () => ["--resume", nativeId, "--settings", "strict.json"];
+
+    await expect(h.driver.takeover(nativeId)).rejects.toMatchObject({ appCode: "policy_incompatible" });
+    // Once the unmanaged holder exits, takeover succeeds instead of being permanently poisoned in SQLite.
+    holders = [];
+    await h.driver.takeover(nativeId);
+    expect(h.resumeCalls).toHaveLength(1);
+  });
 });

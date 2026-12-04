@@ -110,9 +110,34 @@ function splitFlagToken(token: string): { flag: string; inlineValue?: string } {
  * classifies whether remote ACP resume can enforce them, and builds the exact args
  * to replay when reclaiming the desktop TUI.
  */
+/**
+ * Known Claude CLI flags that consume one following value token when not written as `--flag=value`.
+ * Used when `stopAtPositional` is enabled (best-effort `ps` argv) so a flag's value is not mistaken
+ * for the start of a positional prompt, while still stopping once a real positional prompt begins.
+ */
+const KNOWN_SINGLE_VALUE_FLAGS = new Set([
+  "--resume",
+  "-r",
+  "--session-id",
+  "--model",
+  "--fallback-model",
+  "--permission-mode",
+  "--output-format",
+  "--input-format",
+  "--effort",
+  "--name",
+  "--cwd",
+  "--worktree",
+  "-w",
+  "--agent",
+  "--agents",
+  "--print",
+  "-p",
+]);
+
 export function parseClaudeLaunchPolicy(
   args: readonly string[],
-  options?: { cwd?: string },
+  options?: { cwd?: string; stopAtPositional?: boolean },
 ): ClaudeLaunchPolicy {
   const allowedTools: string[] = [];
   const disallowedTools: string[] = [];
@@ -129,7 +154,10 @@ export function parseClaudeLaunchPolicy(
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i]!;
     if (token === "--") break;
-    if (!token.startsWith("-")) continue;
+    if (!token.startsWith("-")) {
+      if (options?.stopAtPositional) break;
+      continue;
+    }
 
     const { flag, inlineValue } = splitFlagToken(token);
 
@@ -263,6 +291,14 @@ export function parseClaudeLaunchPolicy(
         const { values, nextIndex } = consumeVariadic(args, i + 1);
         reclaimArgs.push(flag, ...values);
         if (values.length > 0) i = nextIndex;
+      }
+      continue;
+    }
+
+    if (options?.stopAtPositional && inlineValue === undefined && KNOWN_SINGLE_VALUE_FLAGS.has(flag)) {
+      const next = args[i + 1];
+      if (next !== undefined && next !== "--" && !next.startsWith("-")) {
+        i += 1;
       }
     }
   }

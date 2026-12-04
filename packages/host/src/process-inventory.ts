@@ -370,6 +370,23 @@ function readKnownHomePids(home: string): { pids: Set<number>; bridgePid: number
  * Unrelated user processes are ignored; current PID, ancestor chain, and `excludePids` are marked protected;
  * Windows elevated `LinkShellScreenService` is unconditionally excluded.
  */
+function commandLineContainsHomePath(commandLine: string, home: string): boolean {
+  const trimmed = home.replace(/[\\/]+$/, "");
+  if (trimmed.length <= 1) return false;
+  let from = 0;
+  while (from <= commandLine.length - trimmed.length) {
+    const idx = commandLine.indexOf(trimmed, from);
+    if (idx === -1) return false;
+    const before = idx === 0 ? undefined : commandLine[idx - 1];
+    const after = idx + trimmed.length >= commandLine.length ? undefined : commandLine[idx + trimmed.length];
+    const validBefore = before === undefined || /[\s"'=:;]/.test(before);
+    const validAfter = after === undefined || /[\\/\s"']/.test(after);
+    if (validBefore && validAfter) return true;
+    from = idx + 1;
+  }
+  return false;
+}
+
 export function classifyProcesses(entries: readonly RawProcessEntry[], options: ClassifyOptions): ClassifiedProcess[] {
   const platform = options.platform ?? process.platform;
   const currentPid = options.currentPid ?? process.pid;
@@ -407,7 +424,7 @@ export function classifyProcesses(entries: readonly RawProcessEntry[], options: 
     } else if (isUnpackedBundle) {
       resolvedHome = targetHome;
       explicitHome = true;
-    } else if (entry.commandLine.includes(options.home) && options.home.length > 1) {
+    } else if (commandLineContainsHomePath(entry.commandLine, options.home)) {
       resolvedHome = targetHome;
       explicitHome = true;
     }
