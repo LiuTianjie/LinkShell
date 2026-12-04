@@ -18,13 +18,17 @@ import { runLogin, type LoginResult } from "./login.js";
 import { loginWithOAuth, loginWithPassword, openInBrowser } from "./sign-in.js";
 import { LoginError } from "./login-error.js";
 import { runLogout } from "./logout.js";
-import { followAccountGateway, refreshGateway, silenceSqliteWarning } from "./host.js";
+import { isHostStarting } from "../utils/daemon.js";
+import { followAccountGateway, refreshGateway, resolveHostMode, silenceSqliteWarning } from "./host.js";
 import { DesktopClientState, validStorageKey } from "./desktop-workspace-state.js";
 import { HostControlWatcher, type HostLiveState } from "./desktop-host-watcher.js";
 import { readHostLogTail, streamHostLog } from "./desktop-log-stream.js";
 
 const MAX_REQUEST_BYTES = 1024 * 1024;
 const MAX_PROXY_BYTES = 40 * 1024 * 1024;
+export const ELECTRON_WORKSPACE_ORIGIN = "linkshell-app://workspace";
+const WS_TICKET_TTL_MS = 30_000;
+const MAX_WS_TICKETS = 64;
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
@@ -125,9 +129,27 @@ async function loadAssets(directory: string): Promise<Map<string, Buffer>> {
   return assets;
 }
 
+/**
+ * Read-only fallback for the local Host's public signing ID (`identity.json`).
+ * Keeps `localComputer.relayId` populated even before `gateway.status` or `machine.info` answers.
+ */
+function readDiskIdentityId(home: string): string | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(join(home, "identity.json"), "utf8")) as { id?: unknown };
+    if (typeof parsed.id === "string") {
+      const trimmed = parsed.id.trim();
+      if (trimmed.length > 0 && trimmed.length <= 128) return trimmed;
+    }
+  } catch {
+    // Fresh home before first Host startup: never create or mutate identity.json here.
+  }
+  return undefined;
+}
+
 async function localComputer(
   target: string,
   upstreams: Set<WebSocket>,
+  home: string,
   timeouts: { handshakeMs: number; finishMs: number } = { handshakeMs: 1_500, finishMs: 2_500 },
 ): Promise<LocalComputer | undefined> {
   // Query the existing socket directly: discovering this computer never starts a host.
@@ -137,14 +159,30 @@ async function localComputer(
     let computer: LocalComputer | undefined;
     let gatewayRead = false;
     let relayId: string | undefined;
+    let machineRelayId: string | undefined;
+    let settled = false;
+    const withRelayId = (result: LocalComputer | undefined): LocalComputer | undefined => {
+      if (!result) return undefined;
+      const resolvedRelayId = relayId ?? machineRelayId ?? readDiskIdentityId(home);
+      return resolvedRelayId ? { ...result, relayId: resolvedRelayId } : result;
+    };
     const finish = (result = computer) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timeout);
-      resolve(result && relayId ? { ...result, relayId } : result);
+      resolve(withRelayId(result));
       client.terminate();
     };
     const timeout = setTimeout(() => finish(), timeouts.finishMs);
     client.on("error", () => finish());
-    client.on("close", () => { upstreams.delete(client); clearTimeout(timeout); resolve(computer); });
+    client.on("close", () => {
+      upstreams.delete(client);
+      if (!settled) {
+        settled = true;
+        clearTimeout(timeout);
+        resolve(withRelayId(computer));
+      }
+    });
     client.on("open", () => {
       client.send(JSON.stringify({ jsonrpc: "2.0", id: "desktop-info", method: "machine.info", params: {} }));
       // The gateway identifies this host by its signing key, not machine.info's local UUID.
@@ -165,6 +203,7 @@ async function localComputer(
         const parsed = machineInfoSchema.safeParse("result" in response ? response.result : undefined);
         if (!parsed.success) { finish(); return; }
         const info = parsed.data;
+        machineRelayId = info.relayMachineId;
         computer = {
           key: "desktop:local", gateway: "desktop:local",
           machine: {
@@ -362,10 +401,10 @@ async function hostSnapshotRpc(
   });
 }
 
-function localComputerFromLive(live: HostLiveState | undefined): LocalComputer | undefined {
+function localComputerFromLive(live: HostLiveState | undefined, home: string): LocalComputer | undefined {
   if (!live) return undefined;
   const info = live.machine;
-  const relayId = live.gateway.machine?.id;
+  const relayId = info.relayMachineId ?? live.gateway.machine?.id ?? readDiskIdentityId(home);
   return {
     key: "desktop:local",
     gateway: "desktop:local",
@@ -388,6 +427,7 @@ async function workspaceSnapshot(
   hostSocket: string,
   upstreams: Set<WebSocket>,
   version: string,
+  revision: number,
   cachedLive?: HostLiveState | null,
 ) {
   let executable = process.argv[1] ?? "";
@@ -400,7 +440,12 @@ async function workspaceSnapshot(
   const appBundle = standaloneBundle();
   const source = appBundle ? "standalone" : executable.includes(`${sep}Cellar${sep}linkshell${sep}`) ? "homebrew" : "npm";
   const hostOwner = pid ? readHomeHostOwner(home, pid) ?? "external" : "none";
-  const live = cachedLive === null ? undefined : (cachedLive ?? await hostSnapshotRpc(hostSocket, upstreams));
+  const [live, modeStatus] = await Promise.all([
+    cachedLive === null ? Promise.resolve(undefined) : (cachedLive ? Promise.resolve(cachedLive) : hostSnapshotRpc(hostSocket, upstreams)),
+    typeof resolveHostMode === "function"
+      ? Promise.resolve(resolveHostMode(home)).catch(() => ({ hostMode: "app" as const, serviceInstalled: false, serviceRunning: false }))
+      : Promise.resolve({ hostMode: "app" as const, serviceInstalled: false, serviceRunning: false }),
+  ]);
   let password = live?.accessPassword;
   if (typeof password !== "boolean") {
     try {
@@ -410,10 +455,28 @@ async function workspaceSnapshot(
       password = false;
     }
   }
-  const base = { schema: 1 as const, cliVersion: version, home, source, executable, hostOwner, appBundle, account, access: { password } };
-  return live
-    ? { ...base, status: "running" as const, machine: live.machine, gateway: live.gateway }
-    : { ...base, status: pid ? ("unreachable" as const) : ("stopped" as const) };
+  const base = {
+    schema: 1 as const,
+    revision,
+    cliVersion: version,
+    home,
+    source,
+    executable,
+    hostOwner,
+    appBundle,
+    hostMode: modeStatus.hostMode,
+    serviceInstalled: modeStatus.serviceInstalled,
+    serviceRunning: modeStatus.serviceRunning,
+    account,
+    access: { password },
+  };
+  if (live) {
+    return { ...base, status: "running" as const, machine: live.machine, gateway: live.gateway };
+  }
+  if (pid) {
+    return { ...base, status: isHostStarting(home, { expectedPid: pid }) ? ("starting" as const) : ("unreachable" as const) };
+  }
+  return { ...base, status: isHostStarting(home) ? ("starting" as const) : ("stopped" as const) };
 }
 
 /** A capability-protected UI server owned by the native application's lifetime. */
@@ -441,6 +504,51 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
   const sockets = new Set<Socket>();
   const sseClients = new Set<ServerResponse>();
   const accountAbort = new AbortController();
+  let snapshotRevision = 0;
+  const nextRevision = () => ++snapshotRevision;
+  const wsTickets = new Map<string, number>();
+
+  const isAllowedOrigin = (origin: string | undefined): boolean =>
+    origin === workspaceOrigin || origin === ELECTRON_WORKSPACE_ORIGIN;
+
+  const pruneWsTickets = (now = Date.now()) => {
+    for (const [ticket, expiresAt] of wsTickets) {
+      if (expiresAt <= now) wsTickets.delete(ticket);
+    }
+  };
+
+  const issueWsTicket = (): { ticket: string; expiresAt: number; wsUrl: string } => {
+    const now = Date.now();
+    pruneWsTickets(now);
+    while (wsTickets.size >= MAX_WS_TICKETS) {
+      const oldest = wsTickets.keys().next().value;
+      if (oldest === undefined) break;
+      wsTickets.delete(oldest);
+    }
+    const ticket = randomBytes(32).toString("base64url");
+    const expiresAt = now + WS_TICKET_TTL_MS;
+    wsTickets.set(ticket, expiresAt);
+    return {
+      ticket,
+      expiresAt,
+      wsUrl: `${workspaceOrigin.replace(/^http:/, "ws:")}/desktop/host?ticket=${ticket}`,
+    };
+  };
+
+  const consumeWsTicket = (supplied: string | undefined): boolean => {
+    if (!supplied) return false;
+    const now = Date.now();
+    pruneWsTickets(now);
+    const suppliedBuf = Buffer.from(supplied);
+    for (const [ticket, expiresAt] of wsTickets) {
+      const ticketBuf = Buffer.from(ticket);
+      if (ticketBuf.length === suppliedBuf.length && timingSafeEqual(ticketBuf, suppliedBuf)) {
+        wsTickets.delete(ticket);
+        return expiresAt > now;
+      }
+    }
+    return false;
+  };
 
   const broadcastEvent = (event: string, data: unknown) => {
     if (sseClients.size === 0) return;
@@ -458,10 +566,11 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
   let pendingLivePush: HostLiveState | null | undefined;
   const pushStateNow = async (liveOverride?: HostLiveState | null) => {
     if (sseClients.size === 0) return;
+    const rev = nextRevision();
     const live = liveOverride === undefined ? hostWatcher.currentLive() : liveOverride;
-    const snap = await workspaceSnapshot(home, hostSocket, upstreams, version, live);
+    const snap = await workspaceSnapshot(home, hostSocket, upstreams, version, rev, live);
     broadcastEvent("snapshot", snap);
-    broadcastEvent("local", { computer: localComputerFromLive(live ?? undefined) ?? null });
+    broadcastEvent("local", { revision: rev, computer: localComputerFromLive(live ?? undefined, home) ?? null });
   };
   const scheduleStatePush = (live: HostLiveState | undefined) => {
     if (sseClients.size === 0) return;
@@ -525,24 +634,30 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
       if (!path.startsWith("/preview/")) throw new HttpError(404, "未找到资源");
     } else {
       const origin = request.headers.origin;
-      if (origin !== undefined && origin !== workspaceOrigin) throw new HttpError(403, "来源不受信任");
+      if (origin !== undefined && !isAllowedOrigin(origin)) throw new HttpError(403, "来源不受信任");
       if (path.startsWith("/desktop/")) {
         if (!hasToken(request.headers.authorization?.replace(/^Bearer /, "")) ||
             !request.headers.authorization?.startsWith("Bearer ")) throw new HttpError(401, "桌面连接已过期，请重新打开工作台");
-        // Same-origin GET fetches omit Origin. Mutations always send it in WebKit.
-        if (!["GET", "HEAD"].includes(request.method ?? "") && origin !== workspaceOrigin) throw new HttpError(403, "来源不受信任");
+        // Same-origin GET fetches omit Origin. Mutations always send it in Chromium/WebKit or Electron main proxy.
+        if (!["GET", "HEAD"].includes(request.method ?? "") && !isAllowedOrigin(origin)) throw new HttpError(403, "来源不受信任");
+        if (request.method === "POST" && path === "/desktop/ws-ticket") {
+          await optionalBody(request);
+          json(response, 200, issueWsTicket());
+          return;
+        }
         if (request.method === "GET" && path === "/desktop/bootstrap") {
-          json(response, 200, { ...state.snapshot(), localComputer: await localComputer(hostSocket, upstreams) }); return;
+          json(response, 200, { ...state.snapshot(), localComputer: await localComputer(hostSocket, upstreams, home) }); return;
         }
         if (request.method === "GET" && path === "/desktop/local") {
           const computer = hostWatcher.isConnected
-            ? localComputerFromLive(hostWatcher.currentLive())
-            : await localComputer(hostSocket, upstreams, { handshakeMs: 2_000, finishMs: 5_000 });
-          json(response, 200, { computer }); return;
+            ? localComputerFromLive(hostWatcher.currentLive(), home)
+            : await localComputer(hostSocket, upstreams, home, { handshakeMs: 2_000, finishMs: 5_000 });
+          json(response, 200, { revision: nextRevision(), computer }); return;
         }
         if (request.method === "GET" && path === "/desktop/snapshot") {
           const fresh = url.searchParams.get("fresh") === "1";
-          json(response, 200, await workspaceSnapshot(home, hostSocket, upstreams, version, fresh ? undefined : hostWatcher.currentLive())); return;
+          const rev = nextRevision();
+          json(response, 200, await workspaceSnapshot(home, hostSocket, upstreams, version, rev, fresh ? undefined : hostWatcher.currentLive())); return;
         }
         if (request.method === "GET" && path === "/desktop/events") {
           request.socket.setTimeout(0);
@@ -572,14 +687,15 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
           }
           void (async () => {
             try {
+              const rev = nextRevision();
               const live = hostWatcher.currentLive() ?? (await hostSnapshotRpc(hostSocket, upstreams)) ?? null;
               const [snap, acc] = await Promise.all([
-                workspaceSnapshot(home, hostSocket, upstreams, version, live),
+                workspaceSnapshot(home, hostSocket, upstreams, version, rev, live),
                 account(accountAbort.signal).catch(() => ({})),
               ]);
               sendInitial("snapshot", snap);
-              sendInitial("local", { computer: localComputerFromLive(live ?? undefined) ?? null });
-              sendInitial("account", acc);
+              sendInitial("local", { revision: rev, computer: localComputerFromLive(live ?? undefined, home) ?? null });
+              sendInitial("account", { ...acc, revision: rev });
             } catch { /* Subsequent watcher push will populate. */ }
           })();
           await new Promise<void>((resolve) => {
@@ -619,12 +735,13 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
             json(response, 200, actionResult.payload); return;
           }
           hostWatcher.nudge();
+          const rev = nextRevision();
           const freshLive = (await hostSnapshotRpc(hostSocket, upstreams)) ?? null;
-          const snap = await workspaceSnapshot(home, hostSocket, upstreams, version, freshLive);
+          const snap = await workspaceSnapshot(home, hostSocket, upstreams, version, rev, freshLive);
           broadcastEvent("snapshot", snap);
-          broadcastEvent("local", { computer: localComputerFromLive(freshLive ?? undefined) ?? null });
+          broadcastEvent("local", { revision: rev, computer: localComputerFromLive(freshLive ?? undefined, home) ?? null });
           if (name === "account-refresh") {
-            void account(accountAbort.signal).then((acc) => broadcastEvent("account", acc)).catch(() => undefined);
+            void account(accountAbort.signal).then((acc) => broadcastEvent("account", { ...acc, revision: nextRevision() })).catch(() => undefined);
           }
           json(response, 200, snap); return;
         }
@@ -716,7 +833,7 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
           hostWatcher.nudge();
           const currentAccount = await account(accountAbort.signal);
           broadcastEvent("login", { state: "done", method: wanted.method });
-          broadcastEvent("account", currentAccount);
+          broadcastEvent("account", { ...currentAccount, revision: nextRevision() });
           void pushStateNow();
           json(response, 200, currentAccount); return;
         }
@@ -735,7 +852,7 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
           await runLogout();
           await accountChanged();
           hostWatcher.nudge();
-          broadcastEvent("account", {});
+          broadcastEvent("account", { revision: nextRevision() });
           void pushStateNow();
           json(response, 200, {}); return;
         }
@@ -768,9 +885,14 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
     let url: URL;
     try { url = new URL(request.url ?? "", workspaceOrigin); }
     catch { socket.destroy(); return; }
-    if (request.headers.host !== workspaceHost || request.headers.origin !== workspaceOrigin ||
-        !request.url?.startsWith("/") || request.url.startsWith("//") || url.pathname !== "/desktop/host" ||
-        !hasToken(url.searchParams.get("token") ?? undefined)) {
+    if (request.headers.host !== workspaceHost || !isAllowedOrigin(request.headers.origin) ||
+        !request.url?.startsWith("/") || request.url.startsWith("//") || url.pathname !== "/desktop/host") {
+      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); return;
+    }
+    const ticket = url.searchParams.get("ticket") ?? undefined;
+    const token = url.searchParams.get("token") ?? undefined;
+    const authorized = ticket ? consumeWsTicket(ticket) : hasToken(token);
+    if (!authorized) {
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); return;
     }
     peers.handleUpgrade(request, socket, head, (client) => proxyHost(client, hostSocket, upstreams));
@@ -791,6 +913,7 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
       return stopping ??= (async () => {
         clearInterval(sseKeepalive);
         clearTimeout(statePushTimer);
+        wsTickets.clear();
         hostWatcher.stop();
         accountAbort.abort();
         login?.abort.abort();

@@ -1,7 +1,51 @@
 import type { ChildProcess } from "node:child_process";
+import { lstatSync, realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
-import { WorkspacePolicy } from "./policy.js";
+import { extname, join, sep } from "node:path";
+import { WORKSPACE_APP_ORIGIN, WORKSPACE_HOST, WORKSPACE_SCHEME, WorkspacePolicy } from "./policy.js";
 import type { Runtime } from "./runtime.js";
+
+const STATIC_MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".json": "application/json; charset=utf-8",
+  ".wasm": "application/wasm",
+};
+
+const MAX_PROXY_REQUEST_BYTES = 2 * 1024 * 1024;
+const FORWARDED_RESPONSE_HEADERS = [
+  "content-type",
+  "cache-control",
+  "x-content-type-options",
+  "x-accel-buffering",
+  "referrer-policy",
+  "x-frame-options",
+] as const;
+
+export interface SidecarEndpoint {
+  hostname: string;
+  port: number;
+  origin: string;
+  previewOrigin: string;
+  token: string;
+}
+
+export interface DesktopWsTicket {
+  ticket: string;
+  expiresAt: number;
+  wsUrl: string;
+}
 
 /** Signals that the warm sidecar isn't available or lacks the requested route (allowing CLI fallback). */
 export class SidecarUnavailableError extends Error {
@@ -11,18 +55,309 @@ export class SidecarUnavailableError extends Error {
   }
 }
 
+function jsonResponse(status: number, body: Record<string, unknown>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "x-frame-options": "DENY",
+    },
+  });
+}
+
+function safeAssetSegments(pathname: string): string[] | undefined {
+  const normalized = pathname === "/" ? "/index.html" : pathname;
+  if (!normalized.startsWith("/") || normalized.includes("\0") || normalized.includes("\\")) return undefined;
+  const rawSegments = normalized.slice(1).split("/");
+  const segments: string[] = [];
+  for (const part of rawSegments) {
+    if (!part) return undefined;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(part);
+    } catch {
+      return undefined;
+    }
+    if (!decoded || decoded === "." || decoded === ".." || decoded.includes("/") || decoded.includes("\\") || decoded.includes("\0")) {
+      return undefined;
+    }
+    segments.push(decoded);
+  }
+  return segments;
+}
+
+function resolveStaticAsset(assetsDir: string, pathname: string): { filePath: string; ext: string } | undefined {
+  const segments = safeAssetSegments(pathname);
+  if (!segments) return undefined;
+  let root: string;
+  try {
+    root = realpathSync(assetsDir);
+  } catch {
+    return undefined;
+  }
+  const candidate = join(root, ...segments);
+  try {
+    // Reject symlinks and directories; serve only regular bundled files inside `assetsDir`.
+    const stat = lstatSync(candidate);
+    if (!stat.isFile()) return undefined;
+    const real = realpathSync(candidate);
+    const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+    if (!real.startsWith(prefix)) return undefined;
+    return { filePath: real, ext: extname(real).toLowerCase() };
+  } catch {
+    return undefined;
+  }
+}
+
+async function proxyToSidecar(request: Request, url: URL, endpoint: SidecarEndpoint): Promise<Response> {
+  const method = request.method.toUpperCase();
+  if (!["GET", "HEAD", "POST", "PUT", "DELETE"].includes(method)) {
+    return jsonResponse(405, { error: "不支持此请求方法" });
+  }
+  if (request.signal?.aborted) {
+    return new Response(null, { status: 499 });
+  }
+
+  let bodyBuffer: Buffer | undefined;
+  if (method !== "GET" && method !== "HEAD") {
+    const raw = Buffer.from(await request.arrayBuffer());
+    if (raw.byteLength > MAX_PROXY_REQUEST_BYTES) {
+      return jsonResponse(413, { error: "请求内容过长" });
+    }
+    if (raw.byteLength > 0) bodyBuffer = raw;
+  }
+
+  const isStreamingPath = url.pathname === "/desktop/events" || url.pathname === "/desktop/log/stream";
+  const headers: Record<string, string> = {
+    host: `${endpoint.hostname}:${endpoint.port}`,
+    authorization: `Bearer ${endpoint.token}`,
+    origin: WORKSPACE_APP_ORIGIN,
+  };
+  const accept = request.headers.get("accept");
+  if (accept) headers.accept = accept;
+  const contentType = request.headers.get("content-type");
+  if (contentType) headers["content-type"] = contentType;
+  if (bodyBuffer) headers["content-length"] = String(bodyBuffer.byteLength);
+
+  return new Promise<Response>((resolve) => {
+    let settled = false;
+    const finish = (response: Response) => {
+      if (settled) return;
+      settled = true;
+      resolve(response);
+    };
+
+    const upstreamReq = httpRequest(
+      {
+        hostname: endpoint.hostname,
+        port: endpoint.port,
+        path: `${url.pathname}${url.search}`,
+        method,
+        headers,
+      },
+      (upstreamRes) => {
+        const responseHeaders = new Headers();
+        for (const name of FORWARDED_RESPONSE_HEADERS) {
+          const value = upstreamRes.headers[name];
+          if (typeof value === "string") responseHeaders.set(name, value);
+          else if (Array.isArray(value) && value.length > 0) responseHeaders.set(name, value.join(", "));
+        }
+        const status = upstreamRes.statusCode ?? 502;
+        const isSse = (upstreamRes.headers["content-type"] ?? "").includes("text/event-stream");
+        if (!isSse && typeof upstreamRes.headers["content-length"] === "string") {
+          responseHeaders.set("content-length", upstreamRes.headers["content-length"]);
+        }
+
+        if (method === "HEAD" || status === 204 || status === 304) {
+          cleanupAbort();
+          upstreamRes.resume();
+          finish(new Response(null, { status, headers: responseHeaders }));
+          return;
+        }
+
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            let closed = false;
+            const close = () => {
+              if (closed) return;
+              closed = true;
+              cleanupAbort();
+              try { controller.close(); } catch { /* Already closed. */ }
+            };
+            const fail = (err: unknown) => {
+              if (closed) return;
+              closed = true;
+              cleanupAbort();
+              try { controller.error(err); } catch { /* Already closed. */ }
+            };
+            upstreamRes.on("data", (chunk: Buffer | string) => {
+              if (closed) return;
+              const bytes = Buffer.isBuffer(chunk) ? new Uint8Array(chunk) : new TextEncoder().encode(chunk);
+              try {
+                controller.enqueue(bytes);
+              } catch {
+                closed = true;
+                cleanupAbort();
+                upstreamReq.destroy();
+              }
+            });
+            upstreamRes.on("end", close);
+            upstreamRes.on("close", close);
+            upstreamRes.on("error", fail);
+          },
+          cancel() {
+            cleanupAbort();
+            upstreamReq.destroy();
+          },
+        });
+        finish(new Response(stream, { status, headers: responseHeaders }));
+      },
+    );
+
+    const onAbort = () => {
+      upstreamReq.destroy();
+      finish(new Response(null, { status: 499 }));
+    };
+    const cleanupAbort = () => {
+      request.signal?.removeEventListener("abort", onAbort);
+    };
+
+    request.signal?.addEventListener("abort", onAbort, { once: true });
+    if (request.signal?.aborted) {
+      onAbort();
+      return;
+    }
+
+    upstreamReq.setTimeout(isStreamingPath ? 0 : 6 * 60_000, () => {
+      upstreamReq.destroy();
+      cleanupAbort();
+      finish(jsonResponse(504, { error: "桌面工作台请求超时，请重试" }));
+    });
+
+    upstreamReq.on("error", () => {
+      cleanupAbort();
+      finish(request.signal?.aborted ? new Response(null, { status: 499 }) : jsonResponse(502, { error: "桌面工作台连接已中断，请重试" }));
+    });
+    upstreamReq.on("close", () => {
+      if (settled) return;
+      cleanupAbort();
+    });
+
+    if (bodyBuffer) upstreamReq.write(bodyBuffer);
+    upstreamReq.end();
+  });
+}
+
 /**
- * The capability-protected local server (`linkshell desktop-workspace`) that serves the page,
- * keeps the client identity and drafts, proxies the local Host, and acts as the single warm
- * control plane for in-process management & auth calls (eliminating per-click CLI spawns).
+ * Main-process handler for `linkshell-app://workspace`:
+ * - Serves static workspace assets directly from `assetsDir` (no symlinks, no `/preview/*`).
+ * - Serves `/config.js` with isolated `previewOrigin: "http://localhost:<sidecarPort>"`.
+ * - Reverse-proxies `/desktop/*` (including streaming SSE) to the local sidecar while injecting
+ *   `Authorization: Bearer <cap>` in the main process and wiring `request.signal` abort -> `upstreamReq.destroy()`.
+ */
+export function createWorkspaceProtocolHandler(options: {
+  assetsDir: string;
+  getEndpoint: () => SidecarEndpoint | undefined;
+  platform?: NodeJS.Platform;
+}): (request: Request) => Promise<Response> {
+  const platform = options.platform ?? process.platform;
+  return async (request: Request): Promise<Response> => {
+    let url: URL;
+    try {
+      url = new URL(request.url);
+    } catch {
+      return jsonResponse(400, { error: "无效的请求地址" });
+    }
+    if (url.protocol !== `${WORKSPACE_SCHEME}:` || url.hostname !== WORKSPACE_HOST || url.username || url.password) {
+      return jsonResponse(404, { error: "未找到资源" });
+    }
+    const pathname = url.pathname || "/";
+    // Preview Service Workers must stay isolated on `http://localhost:<sidecarPort>`.
+    if (pathname === "/preview" || pathname.startsWith("/preview/")) {
+      return jsonResponse(404, { error: "未找到资源" });
+    }
+
+    if (pathname.startsWith("/desktop/")) {
+      const endpoint = options.getEndpoint();
+      if (!endpoint) return jsonResponse(503, { error: "桌面工作台尚未就绪，请重试" });
+      return proxyToSidecar(request, url, endpoint);
+    }
+
+    const method = request.method.toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse(405, { error: "不支持此请求方法" });
+    }
+
+    if (pathname === "/config.js") {
+      const endpoint = options.getEndpoint();
+      const config = {
+        desktop: true,
+        desktopPlatform: platform,
+        deployment: "official",
+        ...(endpoint?.previewOrigin ? { previewOrigin: endpoint.previewOrigin } : {}),
+      };
+      const payload = Buffer.from(`window.__LINKSHELL_CONFIG__ = ${JSON.stringify(config)};\n`, "utf8");
+      return new Response(method === "HEAD" ? null : payload, {
+        status: 200,
+        headers: {
+          "content-type": "text/javascript; charset=utf-8",
+          "content-length": String(payload.byteLength),
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+          "referrer-policy": "no-referrer",
+          "x-frame-options": "DENY",
+          "content-security-policy": "frame-ancestors 'none'",
+        },
+      });
+    }
+
+    const resolved = resolveStaticAsset(options.assetsDir, pathname);
+    if (!resolved) {
+      return jsonResponse(404, { error: "未找到资源" });
+    }
+    const content = await readFile(resolved.filePath);
+    return new Response(method === "HEAD" ? null : content, {
+      status: 200,
+      headers: {
+        "content-type": STATIC_MIME[resolved.ext] ?? "application/octet-stream",
+        "content-length": String(content.byteLength),
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        "x-frame-options": "DENY",
+        "content-security-policy": "frame-ancestors 'none'",
+      },
+    });
+  };
+}
+
+/**
+ * The capability-protected local server (`linkshell desktop-workspace`) that keeps the client
+ * identity and drafts, serves isolated preview frames on `http://localhost:<port>`, proxies the
+ * local Host, and acts as the single warm control plane for in-process management & auth calls.
  */
 export class WorkspaceServer {
   private child?: ChildProcess;
   private generation = 0;
+  private sidecarUrl?: URL;
+  private readonly protocolHandler: (request: Request) => Promise<Response>;
+  /** Page entry URL loaded by BrowserWindow & FusionHub (`linkshell-app://workspace/` by default). */
   url?: URL;
   policy?: WorkspacePolicy;
 
-  constructor(private readonly runtime: Runtime) {}
+  constructor(private readonly runtime: Runtime) {
+    this.protocolHandler = createWorkspaceProtocolHandler({
+      assetsDir: this.runtime.workspaceAssets,
+      getEndpoint: () => this.endpoint(),
+    });
+  }
+
+  handleProtocolRequest(request: Request): Promise<Response> {
+    return this.protocolHandler(request);
+  }
 
   start(onReady: (url: URL) => void, onFail: (message: string) => void): void {
     if (this.child) return;
@@ -40,17 +375,19 @@ export class WorkspaceServer {
     };
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
-      if (generation !== this.generation || this.url) return;
+      if (generation !== this.generation || this.sidecarUrl) return;
       stdout += chunk;
       if (stdout.length > 65_536) return fail("工作台启动响应过长，请更新配套 CLI 后重试。");
       const end = stdout.indexOf("\n");
       if (end < 0) return;
       try {
-        const url = WorkspacePolicy.readyURL(stdout.slice(0, end));
+        const sidecarUrl = WorkspacePolicy.readyURL(stdout.slice(0, end));
         clearTimeout(deadline);
-        this.url = url;
-        this.policy = new WorkspacePolicy(url);
-        onReady(url);
+        const policy = WorkspacePolicy.forSidecar(sidecarUrl, this.runtime.originMode);
+        this.sidecarUrl = sidecarUrl;
+        this.policy = policy;
+        this.url = policy.origin;
+        onReady(this.url);
       } catch (error) { fail(error instanceof Error ? error.message : String(error)); }
     });
     child.stderr?.setEncoding("utf8");
@@ -62,12 +399,19 @@ export class WorkspaceServer {
     });
   }
 
-  private endpoint(): { hostname: string; port: number; origin: string; token: string } | undefined {
-    const url = this.url;
+  endpoint(): SidecarEndpoint | undefined {
+    const url = this.sidecarUrl;
     if (!url || !this.child || this.child.exitCode !== null) return undefined;
     const token = new URLSearchParams(url.hash.slice(1)).get("desktop");
     if (!token) return undefined;
-    return { hostname: url.hostname, port: Number(url.port), origin: url.origin, token };
+    const port = Number(url.port);
+    return {
+      hostname: url.hostname,
+      port,
+      origin: url.origin,
+      previewOrigin: `http://localhost:${port}`,
+      token,
+    };
   }
 
   /** Loopback HTTP request immune to HTTP_PROXY env vars. Throws `SidecarUnavailableError` on 404/offline. */
@@ -124,6 +468,10 @@ export class WorkspaceServer {
     });
   }
 
+  wsTicket(): Promise<DesktopWsTicket> {
+    return this.request<DesktopWsTicket>("POST", "/desktop/ws-ticket", undefined, 5_000);
+  }
+
   async snapshot(options?: { fresh?: boolean }): Promise<Record<string, unknown> | undefined> {
     const path = options?.fresh ? "/desktop/snapshot?fresh=1" : "/desktop/snapshot";
     try { return await this.request<Record<string, unknown>>("GET", path, undefined, 10_000); }
@@ -154,6 +502,7 @@ export class WorkspaceServer {
     this.generation++;
     const child = this.child;
     this.child = undefined;
+    this.sidecarUrl = undefined;
     this.url = undefined;
     this.policy = undefined;
     if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();

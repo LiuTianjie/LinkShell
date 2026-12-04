@@ -147,7 +147,7 @@ async function attach() {
   const page = await until('Electron CDP page', async () => {
     const port = Number((await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]);
     const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(3000) })).json();
-    return pages.find(page => page.type === 'page' && page.url.startsWith('http://127.0.0.1:'));
+    return pages.find(page => page.type === 'page' && (page.url.startsWith('linkshell-app://workspace') || page.url.startsWith('http://127.0.0.1:')));
   });
   const socket = new WebSocket(page.webSocketDebuggerUrl), pending = new Map(); let sequence = 0;
   await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = () => reject(new Error('CDP connection failed')); });

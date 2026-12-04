@@ -1,6 +1,14 @@
+import type { SocketLike } from "@linkshell/client-core";
+
 export type DesktopAppearance = "light" | "dark" | "system";
 export type RawPlatform = "darwin" | "win32" | "linux";
 export type DesktopPlatform = "macos" | "windows" | "linux";
+
+export interface DesktopHostWsTicket {
+  ticket: string;
+  expiresAt: number;
+  wsUrl: string;
+}
 
 export interface DesktopFlushResult {
   saved: boolean;
@@ -39,6 +47,7 @@ export interface ElectronPreloadBridge {
   startLanDiscovery?(): Promise<LanHostEntry[]>;
   stopLanDiscovery?(): Promise<void>;
   getLanHosts?(): Promise<LanHostEntry[]>;
+  getHostWsTicket?(): Promise<DesktopHostWsTicket>;
 }
 
 export interface LinkShellAccountConfig {
@@ -154,12 +163,27 @@ export function isElectronRuntime(): boolean {
   );
 }
 
+/** True when loaded via the stable privileged Electron scheme `linkshell-app://workspace`. */
+export function isCustomDesktopOrigin(): boolean {
+  return typeof location !== "undefined" && location.protocol === "linkshell-app:";
+}
+
 /**
- * Returns `true` when backed by an Electron preload bridge or a local desktop sidecar (`#desktop=<capability>`),
- * and `false` when running as the standalone browser workspace served by `@linkshell/gateway`.
+ * True when the page can call `/desktop/*` HTTP/SSE sidecar routes directly:
+ * - On `linkshell-app://workspace` (Electron main injects `Authorization: Bearer <cap>`), OR
+ * - On legacy loopback fallback (`http://127.0.0.1:<port>/#desktop=<cap>`).
+ */
+export function hasSidecarTransport(): boolean {
+  return isCustomDesktopOrigin() || Boolean(getDesktopCapability());
+}
+
+/**
+ * Returns `true` when backed by an Electron preload bridge, custom `linkshell-app://workspace` origin,
+ * or a local desktop sidecar (`#desktop=<capability>`), and `false` when running as the standalone
+ * browser workspace served by `@linkshell/gateway`.
  */
 export function hasDesktopSidecar(): boolean {
-  return isElectronRuntime() || Boolean(getDesktopCapability());
+  return isElectronRuntime() || hasSidecarTransport();
 }
 
 export function gatewayDeployment(): "official" | "self-hosted" {
@@ -443,8 +467,9 @@ export async function desktopFetch<T = unknown>(
   path: string,
   init: DesktopFetchInit = {},
 ): Promise<T> {
-  const token = getDesktopCapability();
-  if (!token) {
+  const customOrigin = isCustomDesktopOrigin();
+  const token = customOrigin ? undefined : getDesktopCapability();
+  if (!customOrigin && !token) {
     throw new Error("桌面工作台尚未连接，请重新打开窗口");
   }
   if (!/^\/desktop\/[a-z-]+(?:\?[a-zA-Z0-9_=&%.-]+)?$/.test(path)) {
@@ -452,7 +477,9 @@ export async function desktopFetch<T = unknown>(
   }
   const { timeoutMs = 15_000, ...requestInit } = init;
   const headers = new Headers(requestInit.headers);
-  headers.set("Authorization", `Bearer ${token}`);
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
   if (requestInit.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
@@ -489,8 +516,9 @@ export function openDesktopEventStream(
   path: string,
   handlers: DesktopEventStreamHandlers,
 ): DesktopEventStreamHandle {
-  const token = getDesktopCapability();
-  if (!token) {
+  const customOrigin = isCustomDesktopOrigin();
+  const token = customOrigin ? undefined : getDesktopCapability();
+  if (!customOrigin && !token) {
     queueMicrotask(() => {
       handlers.onClose?.(new Error("桌面工作台尚未连接，请重新打开窗口"));
     });
@@ -536,12 +564,15 @@ export function openDesktopEventStream(
   void (async () => {
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
+      const headers: Record<string, string> = {
+        Accept: "text/event-stream",
+      };
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
       const response = await fetch(path, {
         method: "GET",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "text/event-stream",
-        },
+        headers,
         credentials: "omit",
         cache: "no-store",
         redirect: "error",
@@ -601,6 +632,7 @@ export function openDesktopEventStream(
 }
 
 export function desktopHostWsUrl(): string | undefined {
+  if (isCustomDesktopOrigin()) return undefined;
   const token = getDesktopCapability();
   if (!token || typeof location === "undefined" || !location.origin) {
     return undefined;
@@ -611,12 +643,160 @@ export function desktopHostWsUrl(): string | undefined {
   return url.toString();
 }
 
-export function openDesktopHostSocket(): WebSocket {
-  const url = desktopHostWsUrl();
-  if (!url) {
+/**
+ * Requests a short-lived single-use WS ticket (`ws://127.0.0.1:<port>/desktop/host?ticket=...`)
+ * via main-proxied `POST /desktop/ws-ticket` (or Electron preload IPC) so the long-lived capability
+ * token never enters the renderer.
+ */
+export async function requestDesktopHostWsUrl(): Promise<string> {
+  if (isCustomDesktopOrigin()) {
+    try {
+      const issued = await desktopFetch<DesktopHostWsTicket>("/desktop/ws-ticket", {
+        method: "POST",
+        timeoutMs: 5_000,
+      });
+      if (typeof issued?.wsUrl === "string" && issued.wsUrl.startsWith("ws://127.0.0.1:")) {
+        return issued.wsUrl;
+      }
+    } catch (error) {
+      const preloadTicket = getPreloadBridge()?.getHostWsTicket;
+      if (preloadTicket) {
+        const issued = await preloadTicket();
+        if (typeof issued?.wsUrl === "string" && issued.wsUrl.startsWith("ws://127.0.0.1:")) {
+          return issued.wsUrl;
+        }
+      }
+      throw error;
+    }
+  }
+  const preloadTicket = getPreloadBridge()?.getHostWsTicket;
+  if (preloadTicket) {
+    try {
+      const issued = await preloadTicket();
+      if (typeof issued?.wsUrl === "string" && issued.wsUrl.startsWith("ws://127.0.0.1:")) {
+        return issued.wsUrl;
+      }
+    } catch {
+      // Fall back to loopback token URL when running against an older sidecar or fallback mode.
+    }
+  }
+  const fallback = desktopHostWsUrl();
+  if (fallback) return fallback;
+  throw new Error("桌面连接已失效，请重新打开窗口");
+}
+
+class TicketedDesktopHostSocket implements SocketLike {
+  private inner?: WebSocket;
+  private closed = false;
+  private pending: string[] = [];
+  onopen: ((event: unknown) => void) | null = null;
+  onclose: ((event: unknown) => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+
+  constructor(requestUrl: () => Promise<string>) {
+    void requestUrl().then(
+      (wsUrl) => {
+        if (this.closed) return;
+        try {
+          const ws = new WebSocket(wsUrl);
+          this.inner = ws;
+          ws.onopen = (ev) => {
+            if (this.closed) {
+              ws.close();
+              return;
+            }
+            for (const frame of this.pending.splice(0)) {
+              try {
+                ws.send(frame);
+              } catch {
+                break;
+              }
+            }
+            this.onopen?.(ev);
+          };
+          ws.onmessage = (ev) => {
+            if (!this.closed) this.onmessage?.(ev);
+          };
+          ws.onerror = (ev) => {
+            if (!this.closed) this.onerror?.(ev);
+          };
+          ws.onclose = (ev) => {
+            this.closed = true;
+            this.pending = [];
+            this.onclose?.(ev);
+          };
+        } catch (error) {
+          this.fail(error);
+        }
+      },
+      (error: unknown) => this.fail(error),
+    );
+  }
+
+  get readyState(): number {
+    if (this.inner) return this.inner.readyState;
+    return this.closed ? 3 : 0;
+  }
+
+  get bufferedAmount(): number {
+    return this.inner?.bufferedAmount ?? 0;
+  }
+
+  send(data: string): void {
+    if (this.closed) return;
+    if (this.inner && this.inner.readyState === 1) {
+      this.inner.send(data);
+      return;
+    }
+    this.pending.push(data);
+  }
+
+  close(code?: number, reason?: string): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.pending = [];
+    if (this.inner) {
+      try {
+        if (code !== undefined) this.inner.close(code, reason);
+        else this.inner.close();
+      } catch {
+        // Ignore teardown errors on an already closing socket.
+      }
+      return;
+    }
+    queueMicrotask(() => {
+      this.onclose?.({ code: code ?? 1000, reason: reason ?? "" });
+    });
+  }
+
+  terminate(): void {
+    this.close(1000);
+  }
+
+  private fail(error: unknown): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.pending = [];
+    this.onerror?.(error);
+    this.onclose?.({
+      code: 1006,
+      reason: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+export function openDesktopHostSocket(): SocketLike {
+  if (!isCustomDesktopOrigin()) {
+    const syncUrl = desktopHostWsUrl();
+    if (syncUrl) {
+      return new WebSocket(syncUrl) as unknown as SocketLike;
+    }
+  }
+  if (!isCustomDesktopOrigin() && !getPreloadBridge()?.getHostWsTicket) {
     throw new Error("桌面连接已失效，请重新打开窗口");
   }
-  return new WebSocket(url);
+  return new TicketedDesktopHostSocket(() => requestDesktopHostWsUrl());
 }
 
 export function previewOriginUrl(): string | undefined {

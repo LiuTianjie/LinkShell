@@ -17,6 +17,7 @@ import {
   DESKTOP_VISIBILITY_EVENT,
   desktopInvoke,
   getShellVisible,
+  hasSidecarTransport,
   isElectronDesktop,
   openExternalUrl,
 } from "../bridge/desktop-bridge";
@@ -27,11 +28,13 @@ import { translateSystem, type SystemI18nKey } from "../features/system/system-i
 import { engine } from "./engine";
 import { getDesktopLocale } from "./i18n";
 import {
+  acquireSidecarFastFallback,
   isSidecarEventsConnected,
+  sidecarStateCoordinator,
   startSidecarEvents,
   subscribeSidecarEvents,
 } from "./sidecar-events";
-import { notifyDesktopHostChanged, reportDesktopError } from "./storage";
+import { reportDesktopError } from "./storage";
 
 export { DESKTOP_UPDATE_EVENT };
 export type { UsageReport };
@@ -84,14 +87,20 @@ export interface DesktopAccount {
   daysRemaining?: number;
 }
 
+export type DesktopHostMode = "app" | "service";
+
 export interface DesktopSnapshot {
   schema?: number;
+  revision?: number;
   status: string;
   cliVersion?: string;
   source?: string;
   hostOwner?: string;
   appBundle?: string;
   home?: string;
+  hostMode?: DesktopHostMode;
+  serviceInstalled?: boolean;
+  serviceRunning?: boolean;
   access?: { password: boolean };
   account?: DesktopAccount;
   accountWarning?: string;
@@ -210,6 +219,7 @@ export function serviceLabel(
   if (problem) return translateSystem(locale, "status.unknown");
   const key = ({
     running: "status.running",
+    starting: "status.starting",
     stopped: "status.stopped",
     unreachable: "status.unreachable",
   } as Record<string, SystemI18nKey>)[snapshot?.status ?? ""];
@@ -342,6 +352,7 @@ export interface ManagementState {
   /** The Host's keep-awake state as it last answered (mode and whether it holds the Mac awake now). */
   keepAwake?: MachineKeepAwake;
   keepAwakeError: ManagementMessage;
+  hostModeError: string;
   permissions: {
     known: boolean;
     recording: boolean;
@@ -402,6 +413,7 @@ const INITIAL_MANAGEMENT_STATE: ManagementState = {
   started: false,
   settings: { opaqueWindow: false, autoCheck: true, updateChannel: "stable", notifications: true },
   keepAwakeError: "",
+  hostModeError: "",
   permissions: { known: false, recording: false, control: false },
   elevatedServiceBusy: false,
   elevatedServiceMessage: "",
@@ -451,6 +463,7 @@ let verifiedAfterReady = false;
 let startupProblem: string | undefined;
 let polling = false;
 let revision = 0;
+let lastAppliedRevision = 0;
 let lastAccountRefresh = 0;
 let loginCancelled = false;
 let busyNoticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -475,7 +488,10 @@ export function managementEvent(text: ManagementMessage): void {
   set({ activity: [{ at: Date.now(), text }, ...get().activity].slice(0, 20) });
 }
 
-function applySnapshot(next: DesktopSnapshot) {
+function applySnapshot(next: DesktopSnapshot): boolean {
+  const rev = typeof next.revision === "number" ? next.revision : undefined;
+  if (rev !== undefined && rev < lastAppliedRevision) return false;
+  if (rev !== undefined) lastAppliedRevision = rev;
   const before = get().snapshot;
   if (before?.account?.userId !== next.account?.userId) {
     lastAccountRefresh = 0;
@@ -486,6 +502,7 @@ function applySnapshot(next: DesktopSnapshot) {
     // A stopped Host holds nothing: don't keep showing the last answer as if it still applied.
     set({ keepAwake: undefined, settings: { ...get().settings, keepAwake: undefined } });
   }
+  return true;
 }
 
 function reconcileSnapshot(next: DesktopSnapshot): { statusChanged: boolean } {
@@ -496,9 +513,11 @@ function reconcileSnapshot(next: DesktopSnapshot): { statusChanged: boolean } {
       key:
         next.status === "running"
           ? "activity.serviceConnected"
-          : next.status === "stopped"
-            ? "activity.serviceStopped"
-            : "activity.serviceUnreachable",
+          : next.status === "starting"
+            ? "activity.serviceStarting"
+            : next.status === "stopped"
+              ? "activity.serviceStopped"
+              : "activity.serviceUnreachable",
     });
   }
   if (before?.gateway?.status && before.gateway.status !== next.gateway?.status) {
@@ -507,7 +526,6 @@ function reconcileSnapshot(next: DesktopSnapshot): { statusChanged: boolean } {
   if (next.status === "running" && !next.error) startupProblem = undefined;
   applySnapshot(next);
   set({ problem: next.error ?? recoveryProblem ?? startupProblem });
-  if (statusChanged) notifyDesktopHostChanged();
   // A late healthy snapshot is not proof that update recovery preserved identity and pairs.
   // Re-run the real recovery once; a genuine mismatch remains visible and manually retryable.
   if (next.status !== "running") verifiedAfterReady = false;
@@ -518,9 +536,14 @@ function reconcileSnapshot(next: DesktopSnapshot): { statusChanged: boolean } {
   return { statusChanged };
 }
 
-/** Applies a sidecar-pushed snapshot without taking the busy lock or racing in-flight mutations. */
+/**
+ * Applies a sidecar-pushed snapshot monotonically — NEVER drops pushes during `busy || starting`
+ * so `starting -> running` transitions during startup or mutations always land cleanly.
+ */
 export function applyPushedSnapshot(next: DesktopSnapshot): void {
-  if (get().busy || get().starting) return;
+  const rev = typeof next.revision === "number" ? next.revision : undefined;
+  if (rev !== undefined && rev <= lastAppliedRevision) return;
+  if (rev !== undefined) lastAppliedRevision = rev;
   const { statusChanged } = reconcileSnapshot(next);
   if (statusChanged && next.status === "running") {
     void refreshKeepAwake();
@@ -614,7 +637,7 @@ export function startManagement(): void {
             ? "activity.startupReady"
             : "activity.startupCheck",
       });
-      notifyDesktopHostChanged();
+      sidecarStateCoordinator.notifyHostMutated();
       if (get().snapshot?.status === "running") void refreshKeepAwake();
     } catch (error) {
       const message = messageOf(error);
@@ -651,6 +674,8 @@ export function refreshManagement(options?: {
     try {
       const next = await invoke<DesktopSnapshot>("snapshot", {}, 30_000);
       if (get().busy || started !== revision) return;
+      const rev = typeof next.revision === "number" ? next.revision : undefined;
+      if (rev !== undefined && rev < lastAppliedRevision) return;
       reconcileSnapshot(next);
       if (!options?.invoke) void refreshPermissions();
     } catch (error) {
@@ -680,11 +705,46 @@ function shellVisible(): boolean {
 }
 
 /**
- * Polls while the window is on screen and refreshes as soon as it comes back. Every poll runs
- * the CLI, so a hidden window must not keep spawning one.
+ * Polls while the window is on screen and refreshes as soon as it comes back.
+ * When the unified `SidecarStateCoordinator` transport is active, snapshot polling is owned
+ * exclusively by the coordinator's single disconnected-only fallback poller (zero duplicate timers).
  */
 function pollWhileVisible(interval: number, keepAwake = false): () => void {
   if (typeof window === "undefined") return () => {};
+  if (hasSidecarTransport()) {
+    const releaseFast = keepAwake ? undefined : acquireSidecarFastFallback();
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let visible = shellVisible();
+    const syncVisible = () => {
+      if (!isSidecarEventsConnected()) {
+        void sidecarStateCoordinator.runFallbackPollNow();
+      }
+      if (keepAwake && get().snapshot?.status === "running") {
+        void refreshKeepAwake();
+      }
+    };
+    const onVisibility = (event: Event) => {
+      const detail = (event as CustomEvent<{ visible?: boolean }>).detail;
+      const next = detail ? detail.visible !== false : shellVisible();
+      if (next && !visible) syncVisible();
+      visible = next;
+    };
+    const onDocumentVisibility = () => onVisibility(new CustomEvent("visibility"));
+    window.addEventListener(DESKTOP_VISIBILITY_EVENT, onVisibility);
+    document.addEventListener("visibilitychange", onDocumentVisibility);
+    if (visible) syncVisible();
+    if (keepAwake) {
+      timer = setInterval(() => {
+        if (visible && get().snapshot?.status === "running") void refreshKeepAwake();
+      }, interval);
+    }
+    return () => {
+      releaseFast?.();
+      clearInterval(timer);
+      window.removeEventListener(DESKTOP_VISIBILITY_EVENT, onVisibility);
+      document.removeEventListener("visibilitychange", onDocumentVisibility);
+    };
+  }
   let timer: ReturnType<typeof setInterval> | undefined;
   let visible = shellVisible();
   const refresh = () => {
@@ -915,7 +975,7 @@ export function serviceAction(
             "recover-update": "activity.recovered",
           }[name] as SystemI18nKey,
         });
-        notifyDesktopHostChanged();
+        sidecarStateCoordinator.notifyHostMutated();
       } catch (error) {
         const message = messageOf(error);
         if (name === "recover-update") {
@@ -928,6 +988,32 @@ export function serviceAction(
     },
     { problem: undefined },
   );
+}
+
+/** Switches local Host ownership between `"app"` (run with app) and `"service"` (24/7 OS service). */
+export async function setHostMode(mode: DesktopHostMode): Promise<boolean> {
+  let saved = false;
+  await mutate(
+    async () => {
+      try {
+        const next = await desktopInvoke<DesktopSnapshot>("action", {
+          name: "set-host-mode",
+          input: { mode },
+        });
+        if (next.error) throw new Error(next.error);
+        applySnapshot(next);
+        saved = true;
+        managementEvent({
+          key: mode === "service" ? "activity.hostModeService" : "activity.hostModeApp",
+        });
+        sidecarStateCoordinator.notifyHostMutated();
+      } catch (error) {
+        set({ hostModeError: messageOf(error) });
+      }
+    },
+    { hostModeError: "" },
+  );
+  return saved;
 }
 
 /**
@@ -960,7 +1046,7 @@ async function signIn(
     signedIn = next.account?.state === "signed-in";
     set({ accountMessage: { key: "account.signedIn" } });
     managementEvent({ key: "activity.signedIn" });
-    notifyDesktopHostChanged();
+    sidecarStateCoordinator.notifyHostMutated();
   } catch (error) {
     set({ signInError: loginCancelled ? "" : messageOf(error) });
   } finally {
@@ -1015,7 +1101,7 @@ export function accountAction(name: "logout"): Promise<boolean> {
       try {
         applySnapshot(await desktopInvoke<DesktopSnapshot>("action", { name }));
         set({ accountMessage: { key: "account.signedOut" } });
-        notifyDesktopHostChanged();
+        sidecarStateCoordinator.notifyHostMutated();
       } catch (error) {
         set({ accountMessage: messageOf(error) });
       }
@@ -1145,7 +1231,7 @@ export async function setGateway(choice: GatewayChoice): Promise<boolean> {
               ? { key: "activity.gatewayOff" }
               : { key: "activity.gatewayOwn", params: { url: choice.url } },
         );
-        notifyDesktopHostChanged();
+        sidecarStateCoordinator.notifyHostMutated();
       } catch (error) {
         set({ gatewayMessage: messageOf(error) });
       }
@@ -1513,7 +1599,7 @@ export function upgradeInstall(): Promise<boolean> {
         },
       });
       managementEvent({ key: "activity.cliUpgraded" });
-      notifyDesktopHostChanged();
+      sidecarStateCoordinator.notifyHostMutated();
     } catch (error) {
       set({ update: { ...get().update, message: messageOf(error) } });
     }
@@ -1576,6 +1662,7 @@ export function resetManagementStoreForTests(): void {
   startupProblem = undefined;
   polling = false;
   revision = 0;
+  lastAppliedRevision = 0;
   lastAccountRefresh = 0;
   loginCancelled = false;
   usageRequest = 0;

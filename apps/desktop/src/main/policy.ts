@@ -1,7 +1,34 @@
+export const WORKSPACE_SCHEME = "linkshell-app";
+export const WORKSPACE_HOST = "workspace";
+export const WORKSPACE_APP_ORIGIN = `${WORKSPACE_SCHEME}://${WORKSPACE_HOST}`;
+export type DesktopOriginMode = "custom" | "loopback";
+
+/** Escape hatch: `LINKSHELL_DESKTOP_ORIGIN=loopback` retains legacy `http://127.0.0.1:<port>` mode without rollback. */
+export function desktopOriginMode(env: NodeJS.ProcessEnv = process.env): DesktopOriginMode {
+  return env.LINKSHELL_DESKTOP_ORIGIN?.trim().toLowerCase() === "loopback" ? "loopback" : "custom";
+}
+
 /** The signed page owns the native bridge. Screen and port frames never inherit that authority. */
 export class WorkspacePolicy {
   readonly origin: URL;
-  constructor(origin: URL) { this.origin = origin; }
+  readonly previewOrigin: URL;
+  readonly sidecarOrigin: URL;
+
+  constructor(origin: URL, previewOrigin?: URL, sidecarOrigin?: URL) {
+    this.origin = origin;
+    if (previewOrigin) {
+      this.previewOrigin = previewOrigin;
+    } else if (origin.protocol === "http:" && origin.hostname === "127.0.0.1" && origin.port) {
+      this.previewOrigin = new URL(`http://localhost:${origin.port}`);
+    } else {
+      throw new Error("预览来源地址无效");
+    }
+    this.sidecarOrigin =
+      sidecarOrigin ??
+      (origin.protocol === "http:" && origin.hostname === "127.0.0.1" && origin.port
+        ? origin
+        : new URL(`http://127.0.0.1:${this.previewOrigin.port}`));
+  }
 
   static readyURL(line: string): URL {
     let url: URL;
@@ -19,6 +46,13 @@ export class WorkspacePolicy {
     return url;
   }
 
+  /** Builds the workspace policy for either stable `linkshell-app://workspace` or loopback fallback. */
+  static forSidecar(sidecarUrl: URL, mode: DesktopOriginMode = desktopOriginMode()): WorkspacePolicy {
+    const previewOrigin = new URL(`http://localhost:${sidecarUrl.port}`);
+    const pageOrigin = mode === "custom" ? new URL(`${WORKSPACE_APP_ORIGIN}/`) : sidecarUrl;
+    return new WorkspacePolicy(pageOrigin, previewOrigin, new URL(sidecarUrl.origin));
+  }
+
   isTrusted(value: string | undefined): boolean {
     const url = parse(value);
     return !!url && url.protocol === this.origin.protocol && url.hostname === this.origin.hostname &&
@@ -27,8 +61,8 @@ export class WorkspacePolicy {
 
   isPreview(value: string | undefined): boolean {
     const url = parse(value);
-    return !!url && url.protocol === "http:" && url.hostname === "localhost" && url.port === this.origin.port &&
-      !url.username && !url.password;
+    return !!url && url.protocol === this.previewOrigin.protocol && url.hostname === this.previewOrigin.hostname &&
+      url.port === this.previewOrigin.port && !url.username && !url.password;
   }
 
   allowsBridge(value: string | undefined, mainFrame: boolean): boolean { return mainFrame && this.isTrusted(value); }

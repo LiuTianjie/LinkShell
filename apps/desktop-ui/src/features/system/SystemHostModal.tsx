@@ -252,8 +252,13 @@ export function SystemHostModal(): ReactElement {
   const healthy = isHealthy(state);
   // A hung Host (pid alive, socket silent) is recovered by restarting it; starting would only
   // spawn a second daemon beside it.
-  const hostProcess = state.snapshot?.status === "running" || state.snapshot?.status === "unreachable";
+  const hostStarting = state.snapshot?.status === "starting";
+  const hostProcess =
+    state.snapshot?.status === "running" ||
+    state.snapshot?.status === "unreachable" ||
+    hostStarting;
   const stopped = state.snapshot?.status === "stopped";
+  const isServiceMode = state.snapshot?.hostMode === "service";
   const newVersion = hasNewVersion(state);
   const titleId = useId();
   const descId = useId();
@@ -292,11 +297,13 @@ export function SystemHostModal(): ReactElement {
     ? ts("status.unknown")
     : state.snapshot?.status === "running"
       ? ts("status.running")
-      : state.snapshot?.status === "stopped"
-        ? ts("status.stopped")
-        : state.snapshot?.status === "unreachable"
-          ? ts("status.unreachable")
-          : ts("status.connecting");
+      : state.snapshot?.status === "starting"
+        ? ts("status.starting")
+        : state.snapshot?.status === "stopped"
+          ? ts("status.stopped")
+          : state.snapshot?.status === "unreachable"
+            ? ts("status.unreachable")
+            : ts("status.connecting");
 
   const headerSubtitle =
     page === "overview"
@@ -397,10 +404,6 @@ export function SystemHostModal(): ReactElement {
     return <BrowserPreferencesDialog open={open} onClose={closeModal} />;
   }
 
-  if (browserOnly) {
-    return <BrowserPreferencesDialog open={open} onClose={closeModal} />;
-  }
-
   return (
     <>
       <Dialog
@@ -432,14 +435,19 @@ export function SystemHostModal(): ReactElement {
                 tone={
                   healthy
                     ? "ok"
-                    : state.snapshot?.status === "unreachable"
-                      ? "danger"
-                      : "offline"
+                    : hostStarting
+                      ? "waiting"
+                      : state.snapshot?.status === "unreachable"
+                        ? "danger"
+                        : "offline"
                 }
               />
               <div className="ls-system-machine-copy">
                 <strong title={machineName}>{machineName}</strong>
-                <span>{ts("modal.serviceStatus", { status: serviceStatusText })}</span>
+                <span>
+                  {ts("modal.serviceStatus", { status: serviceStatusText })}
+                  {isServiceMode ? ` · ${ts("settings.hostModeServiceBadge")}` : ""}
+                </span>
               </div>
             </div>
 

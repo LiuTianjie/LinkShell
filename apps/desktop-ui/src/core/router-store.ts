@@ -347,6 +347,8 @@ export interface RouterState {
   pruneRoutes(shouldDrop: (route: WorkspaceRoute) => boolean): void;
   forgetSession(computerKey: string, sessionId: string): void;
   forgetComputer(computerKey: string): void;
+  /** Rewrites active route and history entries from `fromKey` to `toKey` without losing the current session. */
+  rebindComputer(fromKey: string, toKey: string): void;
   /** Back / forward step over entries this rejects (deleted sessions, forgotten computers). */
   setRouteValidator(validator: ((route: WorkspaceRoute) => boolean) | undefined): void;
   markRouteVerified(): void;
@@ -771,6 +773,31 @@ export function createRouterStore(options: CreateRouterStoreOptions = {}) {
         get().pruneRoutes((route) => "computerKey" in route && route.computerKey === computerKey);
       },
 
+      rebindComputer: (fromKey, toKey) => {
+        if (!fromKey || !toKey || fromKey === toKey) return;
+        const rewrite = (route: WorkspaceRoute): WorkspaceRoute =>
+          "computerKey" in route && route.computerKey === fromKey
+            ? { ...route, computerKey: toKey }
+            : route;
+        const current = get();
+        let changed = false;
+        const nextHistory = current.history.map((route) => {
+          const updated = rewrite(route);
+          if (updated !== route) changed = true;
+          return updated;
+        });
+        const nextActive = rewrite(current.activeRoute);
+        if (nextActive !== current.activeRoute) changed = true;
+        if (!changed) return;
+        set({
+          activeRoute: nextActive,
+          history: nextHistory,
+        });
+        if (nextActive !== current.activeRoute) {
+          syncUrlHash(nextActive, current.systemModal);
+        }
+      },
+
       setRouteValidator: (validator) => {
         routeValidator = validator;
       },
@@ -816,6 +843,9 @@ export const routerStore = createRouterStore({
   persistRoute: true,
 });
 subscribeStorageReady(() => routerStore.getState().hydrateLayout());
+engine.onComputerRebound((fromKey, toKey) => {
+  routerStore.getState().rebindComputer(fromKey, toKey);
+});
 
 function selectEngineComputer(computerKey: string): void {
   const computer = engine.computerForKey(computerKey);

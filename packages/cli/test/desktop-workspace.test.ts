@@ -10,14 +10,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostPaths, windowsPipe } from "@linkshell/host";
 import { once } from "node:events";
 import WebSocket, { WebSocketServer } from "ws";
-import { startDesktopWorkspace, type DesktopWorkspace } from "../src/commands/desktop-workspace.js";
+import { ELECTRON_WORKSPACE_ORIGIN, startDesktopWorkspace, type DesktopWorkspace } from "../src/commands/desktop-workspace.js";
 import { DesktopClientState } from "../src/commands/desktop-workspace-state.js";
 import { getValidToken, loadAuth } from "../src/auth.js";
 import { runLogin } from "../src/commands/login.js";
 import { loginWithOAuth, loginWithPassword, openInBrowser } from "../src/commands/sign-in.js";
 import { LoginError } from "../src/commands/login-error.js";
 import { runLogout } from "../src/commands/logout.js";
-import { refreshGateway } from "../src/commands/host.js";
+import { refreshGateway, resolveHostMode } from "../src/commands/host.js";
 
 vi.mock("../src/auth.js", () => ({
   loadAuth: vi.fn(),
@@ -28,7 +28,7 @@ vi.mock("../src/auth.js", () => ({
 vi.mock("../src/commands/login.js", () => ({ runLogin: vi.fn() }));
 vi.mock("../src/commands/sign-in.js", () => ({ loginWithPassword: vi.fn(), loginWithOAuth: vi.fn(), openInBrowser: vi.fn() }));
 vi.mock("../src/commands/logout.js", () => ({ runLogout: vi.fn() }));
-vi.mock("../src/commands/host.js", () => ({ silenceSqliteWarning: vi.fn(), refreshGateway: vi.fn(), followAccountGateway: vi.fn() }));
+vi.mock("../src/commands/host.js", () => ({ silenceSqliteWarning: vi.fn(), refreshGateway: vi.fn(), followAccountGateway: vi.fn(), resolveHostMode: vi.fn() }));
 
 let directory: string;
 let assets: string;
@@ -38,6 +38,7 @@ const cleanups: (() => Promise<unknown>)[] = [];
 
 beforeEach(async () => {
   vi.resetAllMocks();
+  vi.mocked(resolveHostMode).mockResolvedValue({ hostMode: "app", serviceInstalled: false, serviceRunning: false });
   directory = await mkdtemp(join(tmpdir(), "linkshell-workspace-"));
   assets = join(directory, "assets");
   home = join(directory, "home");
@@ -660,6 +661,111 @@ describe("native desktop workspace service", () => {
     expect(badAction.status).toBe(409);
 
     await sse.close();
+  });
+
+  it("issues single-use WS tickets for linkshell-app://workspace and rejects ticket replay or hostile Origin", async () => {
+    await fakeHost("relay-ticket");
+    const server = await workspace();
+
+    // Unauthenticated ticket request rejected.
+    expect((await fetch(`${server.origin}/desktop/ws-ticket`, { method: "POST" })).status).toBe(401);
+
+    // Custom protocol Origin is allowed when authenticated with sidecar capability.
+    const ticketRes = await fetch(`${server.origin}/desktop/ws-ticket`, {
+      method: "POST",
+      headers: { authorization: server.headers.authorization, origin: ELECTRON_WORKSPACE_ORIGIN },
+    });
+    expect(ticketRes.status).toBe(200);
+    const issued = await ticketRes.json() as { ticket: string; expiresAt: number; wsUrl: string };
+    expect(issued.ticket.length).toBeGreaterThanOrEqual(32);
+    expect(issued.expiresAt).toBeGreaterThan(Date.now());
+    expect(issued.wsUrl).toBe(`${server.origin.replace("http:", "ws:")}/desktop/host?ticket=${issued.ticket}`);
+
+    const rejectedStatus = (wsUrl: string, origin: string) =>
+      new Promise<number>((resolve, reject) => {
+        const client = new WebSocket(wsUrl, { origin });
+        client.on("unexpected-response", (_req, res) => { res.resume(); client.terminate(); resolve(res.statusCode!); });
+        client.on("error", () => {});
+        client.on("open", () => { client.terminate(); reject(new Error("unauthorized upgrade accepted")); });
+      });
+
+    // Hostile Origin cannot use or burn a valid ticket.
+    expect(await rejectedStatus(issued.wsUrl, "https://evil.example")).toBe(403);
+
+    // Valid linkshell-app://workspace Origin connects with the still-unconsumed ticket and exchanges JSON-RPC with Host.
+    const ws = await connected(issued.wsUrl, ELECTRON_WORKSPACE_ORIGIN);
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "sessions.list", params: {} }));
+    expect(await nextMessage(ws)).toMatchObject({ id: 7, result: { sessions: [] } });
+    ws.close();
+
+    // Ticket is strictly one-time: replaying it must fail with 403.
+    expect(await rejectedStatus(issued.wsUrl, ELECTRON_WORKSPACE_ORIGIN)).toBe(403);
+  });
+
+  it("emits monotonic revisions, hostMode metadata, starting state from host-launch.json, and identity.json relayId fallback", async () => {
+    vi.mocked(resolveHostMode).mockResolvedValue({ hostMode: "service", serviceInstalled: true, serviceRunning: true });
+    const bootingHost = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "--", "--_foreground-host"], { stdio: "ignore" });
+    cleanups.push(async () => {
+      try { bootingHost.kill("SIGKILL"); } catch {}
+    });
+    const hostPid = bootingHost.pid!;
+    await mkdir(join(home, "run"), { recursive: true });
+    await writeFile(join(home, "host.pid"), `${hostPid}\n`);
+    await writeFile(
+      join(home, "identity.json"),
+      JSON.stringify({ id: "disk-relay-id-42", secretKey: "SUPER_SECRET_NEVER_EXPOSE" }),
+    );
+    await writeFile(
+      join(home, "run", "host-launch.json"),
+      JSON.stringify({ pid: hostPid, startedAt: Date.now() }),
+    );
+
+    const server = await workspace();
+    const first = await (await fetch(`${server.origin}/desktop/snapshot`, { headers: server.headers })).json() as {
+      status: string;
+      revision: number;
+      hostMode?: string;
+      serviceInstalled?: boolean;
+      serviceRunning?: boolean;
+    };
+    expect(first.status).toBe("starting");
+    expect(first.revision).toBeGreaterThanOrEqual(1);
+    expect(first.hostMode).toBe("service");
+    expect(first.serviceInstalled).toBe(true);
+    expect(first.serviceRunning).toBe(true);
+
+    // While Host is not yet reachable, /desktop/local returns no computer and a monotonic revision.
+    const offlineLocal = await (await fetch(`${server.origin}/desktop/local`, { headers: server.headers })).json() as {
+      computer?: unknown;
+      revision?: number;
+    };
+    expect(offlineLocal.computer).toBeUndefined();
+    expect(offlineLocal.revision).toBeGreaterThan(first.revision);
+
+    // Stale host-launch.json (>25s) transitions snapshot from starting -> unreachable with higher revision.
+    await writeFile(
+      join(home, "run", "host-launch.json"),
+      JSON.stringify({ pid: hostPid, startedAt: Date.now() - 30_000 }),
+    );
+    const second = await (await fetch(`${server.origin}/desktop/snapshot`, { headers: server.headers })).json() as {
+      status: string;
+      revision: number;
+    };
+    expect(second.status).toBe("unreachable");
+    expect(second.revision).toBeGreaterThan(offlineLocal.revision!);
+
+    // When Host comes online without gateway.status.machine.id, disk identity.json fills relayId without leaking secrets.
+    await fakeHost(undefined);
+    const onlineBody = await (await fetch(`${server.origin}/desktop/local`, { headers: server.headers })).text();
+    expect(onlineBody).not.toContain("SUPER_SECRET_NEVER_EXPOSE");
+    const onlineLocal = JSON.parse(onlineBody) as {
+      revision?: number;
+      computer?: { key: string; relayId?: string; machine?: { id: string } };
+    };
+    expect(onlineLocal.revision).toBeGreaterThan(second.revision);
+    expect(onlineLocal.computer?.key).toBe("desktop:local");
+    expect(onlineLocal.computer?.machine?.id).toBe("this-mac");
+    expect(onlineLocal.computer?.relayId).toBe("disk-relay-id-42");
   });
 });
 

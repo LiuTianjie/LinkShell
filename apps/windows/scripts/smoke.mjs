@@ -48,7 +48,7 @@ async function windowSmoke() {
     while (!page) {
       if (Date.now() > deadline) throw new Error('The workspace page did not load');
       const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json().catch(() => []);
-      page = targets.find(target => target.type === 'page' && target.url.startsWith('http://127.0.0.1:'));
+      page = targets.find(target => target.type === 'page' && (target.url.startsWith('linkshell-app://workspace') || target.url.startsWith('http://127.0.0.1:')));
       if (!page) await wait();
     }
     const socket = new WebSocket(page.webSocketDebuggerUrl);

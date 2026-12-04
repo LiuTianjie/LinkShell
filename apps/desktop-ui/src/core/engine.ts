@@ -21,13 +21,13 @@ import {
 import {
   DESKTOP_RESUME_EVENT,
   desktopFetch,
-  desktopHostWsUrl,
   desktopPlatform,
   gatewayDeployment,
   hasDesktopSidecar,
   initialBrowserGateway,
   isElectronDesktop,
   isElectronRuntime,
+  openDesktopHostSocket,
   type LanHostEntry,
 } from "../bridge/desktop-bridge";
 import {
@@ -42,11 +42,14 @@ import {
 import { browserDirect } from "./direct";
 import { sessionPreferences } from "./session-preferences";
 import {
-  isSidecarEventsConnected,
   startSidecarEvents,
   stopSidecarEvents,
   subscribeSidecarEvents,
 } from "./sidecar-events";
+import {
+  clearDesktopStorePersistence,
+  createDesktopStorePersistence,
+} from "./store-persistence";
 import {
   DESKTOP_ACCOUNT_EVENT,
   DESKTOP_ERROR_EVENT,
@@ -113,11 +116,17 @@ export function validateGateway(value: string): string {
     throw new Error("请输入网关根地址，不需要附加路径");
   }
   const pageHttps = typeof location !== "undefined" && location.protocol === "https:";
+  const localOrigin =
+    typeof location !== "undefined" &&
+    (location.protocol === "linkshell-app:" || location.protocol === "http:");
   const sameHttpHost =
     typeof location !== "undefined" &&
     location.protocol === "http:" &&
     location.hostname.toLowerCase() === url.hostname.toLowerCase();
-  if (url.protocol === "ws:" && (pageHttps || (!isLocalOrLanHostname(url.hostname) && !sameHttpHost))) {
+  if (
+    url.protocol === "ws:" &&
+    (pageHttps || (!isLocalOrLanHostname(url.hostname) && !sameHttpHost) || (!localOrigin && typeof location !== "undefined" && location.protocol !== "" && !isLocalOrLanHostname(url.hostname)))
+  ) {
     throw new Error("请使用 wss:// 安全连接；ws:// 仅限本地或局域网 HTTP 环境");
   }
   return url.origin;
@@ -207,7 +216,6 @@ export class DesktopEngine {
   private pendingAccountFrom?: string | null;
   private accountRevision = 0;
   private generation = 0;
-  private desktopPoll?: ReturnType<typeof setInterval>;
   private accountAuthTimer?: ReturnType<typeof setTimeout>;
   private desktopRefresh?: Promise<void>;
   private desktopLocalRequest?: Promise<void>;
@@ -216,6 +224,7 @@ export class DesktopEngine {
   private desktopLocalRetry?: ReturnType<typeof setTimeout>;
   private desktopLocalAttempt?: number;
   private detachSidecarEvents?: () => void;
+  private readonly rebindListeners = new Set<(fromKey: string, toKey: string) => void>();
   private readonly connections = new ComputerConnections((computer) => this.openComputer(computer));
   private releaseSelected?: () => void;
 
@@ -267,6 +276,20 @@ export class DesktopEngine {
 
   clearError(): void {
     this.state.setState({ error: undefined });
+  }
+
+  /** Fires whenever a cold-boot relay alias (`${gw}#${relayId}`) is atomically promoted to `desktop:local`. */
+  onComputerRebound(listener: (fromKey: string, toKey: string) => void): () => void {
+    this.rebindListeners.add(listener);
+    return () => {
+      this.rebindListeners.delete(listener);
+    };
+  }
+
+  private notifyComputerRebound(fromKey: string, toKey: string): void {
+    for (const listener of this.rebindListeners) {
+      listener(fromKey, toKey);
+    }
   }
 
   async start(): Promise<void> {
@@ -370,10 +393,10 @@ export class DesktopEngine {
           applySidecarAccountPush(account);
           this.applyAccount(account);
         },
+        onHostMutated: () => {
+          if (this.active) this.onDesktopHostChanged();
+        },
       });
-      this.desktopPoll = setInterval(() => {
-        if (!isSidecarEventsConnected()) void this.refreshDesktop();
-      }, 30_000);
       void this.refreshDesktop();
     }
 
@@ -489,6 +512,8 @@ export class DesktopEngine {
       this.connections
         .values()
         .some((connection) => connection.computer.key === DESKTOP_LOCAL && connection.link.status === "online");
+    let resolvedLocal: Computer | undefined;
+    let reboundFromKey: string | undefined;
     this.state.setState((state) => {
       const previous = state.localComputer ?? state.computers.find((item) => item.key === DESKTOP_LOCAL);
       const local = computer
@@ -500,21 +525,54 @@ export class DesktopEngine {
         : previous
           ? { ...previous, machine: { ...previous.machine, online: Boolean(localOnline) } }
           : undefined;
+      resolvedLocal = local;
+      const merged = this.mergeComputers(
+        state.computers.filter((item) => item.key !== DESKTOP_LOCAL),
+        local,
+      );
+      if (
+        local?.machine.online &&
+        local.relayId &&
+        state.connection &&
+        state.connection.computer.key !== DESKTOP_LOCAL &&
+        (state.connection.computer.machine.id === local.relayId ||
+          state.connection.computer.key.endsWith(`#${local.relayId}`))
+      ) {
+        reboundFromKey = state.connection.computer.key;
+      }
       return {
         localComputer: local,
-        computers: this.mergeComputers(
-          state.computers.filter((item) => item.key !== DESKTOP_LOCAL),
-          local,
-        ),
+        computers: merged,
         localError: computer || localOnline ? undefined : "本机服务未运行，请在本机管理中启动。",
       };
     });
+
+    if (resolvedLocal?.machine.online && reboundFromKey) {
+      // Cold-boot relay alias was active while local Host booted: promote atomically to `desktop:local`.
+      this.select(resolvedLocal);
+      this.notifyComputerRebound(reboundFromKey, DESKTOP_LOCAL);
+      return;
+    }
+
     if (
-      computer &&
+      resolvedLocal?.machine.online &&
+      resolvedLocal.relayId &&
+      this.selected &&
+      this.selected !== DESKTOP_LOCAL &&
+      this.selected.endsWith(`#${resolvedLocal.relayId}`)
+    ) {
+      const previousSelected = this.selected;
+      this.select(resolvedLocal);
+      this.notifyComputerRebound(previousSelected, DESKTOP_LOCAL);
+      return;
+    }
+
+    if (
+      resolvedLocal?.machine.online &&
       !this.state.getState().connection &&
       (!this.selected || this.computerForKey(this.selected)?.key === DESKTOP_LOCAL)
     ) {
-      this.select(computer);
+      this.select(resolvedLocal);
     }
   }
 
@@ -836,9 +894,7 @@ export class DesktopEngine {
       url: computer.key,
       createSocket: () => {
         if (local) {
-          const wsUrl = desktopHostWsUrl();
-          if (!wsUrl) throw new Error("桌面连接已失效，请重新打开窗口");
-          return new WebSocket(wsUrl) as unknown as SocketLike;
+          return openDesktopHostSocket();
         }
         if (directUrl) {
           return new WebSocket(directUrl) as unknown as SocketLike;
@@ -858,7 +914,12 @@ export class DesktopEngine {
             },
           },
     });
-    const store = createClientStore(link, { lazyImages: true, sessionPreferences });
+    const persistence = createDesktopStorePersistence(computer.key);
+    const store = createClientStore(link, {
+      lazyImages: true,
+      sessionPreferences,
+      ...persistence,
+    });
     const sessions = new SessionSubscriptions(store);
     const streams = new HostStreams(link, {
       connector: local ? undefined : browserDirect,
@@ -887,6 +948,13 @@ export class DesktopEngine {
         }
       }
       if (state.machine === previous.machine) return;
+      if (local && state.machine?.relayMachineId) {
+        const learnedRelayId = state.machine.relayMachineId;
+        const currentLocal = this.state.getState().localComputer;
+        if (currentLocal && currentLocal.relayId !== learnedRelayId) {
+          this.setLocalComputer({ ...currentLocal, relayId: learnedRelayId });
+        }
+      }
       if (state.machine?.naming) {
         computerNames.sync(computer, state.machine);
         const name = state.machine.hostname;
@@ -1055,6 +1123,7 @@ export class DesktopEngine {
     this.paired = this.paired.filter((item) => item.key !== computer.key);
     saveLocal(STORAGE_KEYS.paired, this.paired);
     saveLocal(STORAGE_KEYS.accessToken(computer.key), undefined);
+    void clearDesktopStorePersistence(computer.key);
     if (this.state.getState().connection?.computer.key === computer.key) {
       this.disconnect();
     }
@@ -1115,8 +1184,6 @@ export class DesktopEngine {
     this.desktopLocalAbort = undefined;
     this.desktopLocalRequest = undefined;
     this.desktopRefresh = undefined;
-    if (this.desktopPoll) clearInterval(this.desktopPoll);
-    this.desktopPoll = undefined;
     this.detachSidecarEvents?.();
     this.detachSidecarEvents = undefined;
     stopSidecarEvents();

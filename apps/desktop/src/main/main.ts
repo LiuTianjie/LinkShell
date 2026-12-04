@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, powerMonitor, powerSaveBlocker, screen, shell, type WebContents } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, powerMonitor, powerSaveBlocker, protocol, screen, shell, type WebContents } from "electron";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { CommandQueue, type PageCommand } from "./command-queue.js";
+import { recordChildProcessCrash, recordRendererCrash } from "./crash-log.js";
 import { installEditingContextMenu } from "./editing-context-menu.js";
 import { FusionController } from "./fusion-controller.js";
 import { KeepAwake, normalizeKeepAwakeMode } from "./keep-awake.js";
@@ -15,7 +16,7 @@ import { MdnsLanBrowser } from "./mdns-browser.js";
 import { native, type NativeModule } from "./native.js";
 import { badgeCount } from "./notify.js";
 import { isOpenPathApp, openPathPlan } from "./open-path.js";
-import { WorkspacePolicy } from "./policy.js";
+import { desktopOriginMode, WORKSPACE_SCHEME, WorkspacePolicy } from "./policy.js";
 import { normalizePreviewSubPath, RemotePortProxyManager, validatePreviewPort } from "./remote-port-proxy.js";
 import { launchOptions, Runtime } from "./runtime.js";
 import { SettingsStore } from "./settings-store.js";
@@ -61,6 +62,13 @@ let nativeScreenShown = false;
 let pageReady = false;
 let quitting = false;
 let quitConfirmed = false;
+let quitStopAll = false;
+let workspaceProtocolRegistered = false;
+
+function requestQuitAll(): void {
+  quitStopAll = true;
+  app.quit();
+}
 
 const mdnsBrowser = new MdnsLanBrowser({ log: (line) => console.log(line) });
 mdnsBrowser.onChange((hosts) => send("linkshell-desktop-lan-hosts", hosts));
@@ -83,6 +91,9 @@ const trayMenu = new TrayMenuController({
   runtime,
   settings,
   t,
+  getLocale: () => locale,
+  getHostMode: () => settings.hostMode() ?? "app",
+  quitAll: requestQuitAll,
   getWindow: () => window,
   isVisible: () => visible,
   showWindow,
@@ -133,6 +144,19 @@ const remotePortProxies = new RemotePortProxyManager({
 // ── App bootstrap & single instance ──────────────────────────────────────────────────────
 
 app.setName("LinkShell");
+if (desktopOriginMode() === "custom") {
+  protocol.registerSchemesAsPrivileged([
+    {
+      scheme: WORKSPACE_SCHEME,
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        stream: true,
+      },
+    },
+  ]);
+}
 // Hidden or behind other windows, Chromium throttles timers: heartbeats would then come late, and a dead link look alive.
 app.commandLine.appendSwitch("disable-background-timer-throttling");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
@@ -153,6 +177,9 @@ if (!app.requestSingleInstanceLock({ scope: runtime.scope })) {
     }
     app.focus({ steal: true });
     showWindow();
+  });
+  app.on("child-process-gone", (_event, details) => {
+    recordChildProcessCrash(runtime.home, details, { version: app.getVersion() });
   });
   void app.whenReady().then(ready);
 }
@@ -491,7 +518,8 @@ function createWindow() {
       pageReadyTimer = setTimeout(() => { markPageReady(); }, 2500);
     }
   });
-  web.on("render-process-gone", () => {
+  web.on("render-process-gone", (_event, details) => {
+    recordRendererCrash(runtime.home, details, { version: app.getVersion() });
     clearHungTimer();
     clearPageReadyTimer();
     pageReady = false;
@@ -611,6 +639,7 @@ function startServer() {
   if (!window || window.isDestroyed()) return;
   showLoading();
   server.start((url) => {
+    void server.snapshot().then(syncHostModeFromSnapshot);
     if (!window || window.isDestroyed()) return;
     void window.loadURL(url.href).catch((error: Error & { code?: string }) => {
       if (error.code !== "ERR_ABORTED") showProblem(t("problem.open", { message: error.message }));
@@ -718,8 +747,21 @@ function closeTab() {
 const ACTION_TIMEOUTS: Record<string, number> = {
   startup: 60_000, start: 45_000, stop: 45_000, restart: 45_000, logout: 60_000, "connect-gateway": 60_000,
   "account-refresh": 60_000, "set-gateway": 60_000, "set-password": 45_000, "remove-password": 45_000,
-  "prepare-update": 45_000, "recover-update": 45_000, "stop-update-host": 45_000, pair: 30_000, "pair-qr": 30_000,
+  "prepare-update": 45_000, "recover-update": 45_000, "stop-update-host": 45_000,
+  "install-service": 60_000, "uninstall-service": 60_000, "set-host-mode": 60_000,
+  takeover: 75_000, pair: 30_000, "pair-qr": 30_000,
 };
+
+function syncHostModeFromSnapshot(payload: unknown): void {
+  if (!payload || typeof payload !== "object") return;
+  const mode = (payload as { hostMode?: unknown }).hostMode;
+  if (mode !== "app" && mode !== "service") return;
+  if (settings.hostMode() !== mode) {
+    settings.setHostMode(mode);
+    void settings.save();
+  }
+  trayMenu.setHostMode(mode);
+}
 
 async function withSidecarFallback<T>(viaSidecar: () => Promise<T>, viaCli: () => Promise<T>): Promise<T> {
   try { return await viaSidecar(); }
@@ -733,7 +775,10 @@ async function withSidecarFallback<T>(viaSidecar: () => Promise<T>, viaCli: () =
 const pendingActions = new Set<Promise<unknown>>();
 function runManagementAction(name: string, input?: unknown): Promise<Record<string, unknown>> {
   if (quitting) return Promise.reject(new Error(t("menu.quit")));
-  const task = performManagementAction(name, input);
+  const task = performManagementAction(name, input).then((result) => {
+    syncHostModeFromSnapshot(result);
+    return result;
+  });
   pendingActions.add(task);
   return task.finally(() => pendingActions.delete(task));
 }
@@ -911,8 +956,13 @@ async function legacyInvoke(sender: WebContents, message: Record<string, unknown
 
 async function handle(method: string, params: Record<string, unknown>): Promise<unknown> {
   switch (method) {
-    case "snapshot":
-      return withSidecarFallback(() => server.request("GET", "/desktop/snapshot", undefined, 10_000), () => management.snapshot());
+    case "snapshot": {
+      const snap = await withSidecarFallback(() => server.request("GET", "/desktop/snapshot", undefined, 10_000), () => management.snapshot());
+      syncHostModeFromSnapshot(snap);
+      return snap;
+    }
+    case "wsTicket":
+      return server.wsTicket();
     case "startup":
       return runManagementAction("startup");
     case "action":
@@ -1097,13 +1147,15 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   if (quitting) return;
   quitting = true;
+  const stopAll = quitStopAll;
+  quitStopAll = false;
   void flushOrConfirm(t("flush.quit")).then(async (confirmed) => {
     if (!confirmed) { quitting = false; return; }
     if (!updater.relaunching) {
       management.cancelSignIn();
       await server.cancelLogin().catch(() => {});
       await Promise.allSettled(pendingActions);
-      await management.run(["desktop", "--action", "quit-host"], { timeout: 55_000 });
+      await management.quitHost(stopAll);
     }
     await shutdownForQuit();
     quitConfirmed = true;
@@ -1184,7 +1236,7 @@ function openSetup(params?: Record<string, unknown>) {
 async function openRemotePortExternal(params: Record<string, unknown>): Promise<{ url: string; localPort: number }> {
   const computerKey = typeof params.computerKey === "string" ? params.computerKey.trim() : "";
   const isLocal = !computerKey || computerKey === "desktop:local";
-  const forbiddenPort = isLocal && server.policy ? Number(server.policy.origin.port) : undefined;
+  const forbiddenPort = isLocal && server.policy ? Number(server.policy.sidecarOrigin.port) : undefined;
   const port = validatePreviewPort(params.port, forbiddenPort);
   const safePath = normalizePreviewSubPath(params.path);
   const localPort = isLocal ? port : await remotePortProxies.ensureProxy(computerKey, port);
@@ -1403,6 +1455,10 @@ async function ready() {
   if (MAC && !runtime.bundle) {
     const dockIcon = join(app.getAppPath(), "../mac/assets/icon.png");
     if (existsSync(dockIcon)) app.dock?.setIcon(dockIcon);
+  }
+  if (desktopOriginMode() === "custom" && !workspaceProtocolRegistered) {
+    workspaceProtocolRegistered = true;
+    protocol.handle(WORKSPACE_SCHEME, (request) => server.handleProtocolRequest(request));
   }
   trayMenu.start();
   createWindow();

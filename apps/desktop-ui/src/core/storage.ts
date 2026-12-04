@@ -2,7 +2,7 @@ import { createIdentity, type Identity, type MachineEntry } from "@linkshell/wir
 import {
   desktopFetch,
   gatewayDeployment,
-  getDesktopCapability,
+  hasSidecarTransport,
   isElectronDesktop,
   registerDesktopFlush,
 } from "../bridge/desktop-bridge";
@@ -105,7 +105,7 @@ let pendingBrowserLogin:
   | undefined;
 
 function hasSidecarCapability(): boolean {
-  return Boolean(getDesktopCapability());
+  return hasSidecarTransport();
 }
 
 function loadBrowserDeviceIdentity(): Promise<Identity> {
@@ -399,11 +399,12 @@ function updateCachedAccount(next: DesktopSidecarAccount): DesktopSidecarAccount
   return next;
 }
 
-/** Applies a sidecar-pushed account update atomically, invalidating any older in-flight fetch. */
+/** Applies a sidecar-pushed account update atomically without firing browser window-event ping-pong. */
 export function applySidecarAccountPush(next: DesktopSidecarAccount): DesktopSidecarAccount {
   accountGeneration++;
   accountRequest = undefined;
-  return updateCachedAccount(next);
+  cachedAccount = next;
+  return next;
 }
 
 export function fetchDesktopAccount(): Promise<DesktopSidecarAccount> {

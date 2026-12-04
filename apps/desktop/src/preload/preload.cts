@@ -55,6 +55,9 @@ contextBridge.exposeInMainWorld("linkshellDesktop", {
   getLanHosts(): Promise<unknown[]> {
     return invokeMain<unknown[]>("getLanHosts", {}).catch(() => []);
   },
+  getHostWsTicket(): Promise<{ ticket: string; expiresAt: number; wsUrl: string }> {
+    return invokeMain<{ ticket: string; expiresAt: number; wsUrl: string }>("wsTicket", {});
+  },
 });
 
 ipcRenderer.on("linkshell:event", (_event, name: unknown, detail: unknown) => {

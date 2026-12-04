@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { WorkspacePolicy } from "../dist/main/policy.js";
+import { desktopOriginMode, WORKSPACE_APP_ORIGIN, WorkspacePolicy } from "../dist/main/policy.js";
 import { launchOptions } from "../dist/main/runtime.js";
 
 const ready = (url) => JSON.stringify({ url });
@@ -53,6 +53,44 @@ test("external links never open local files or loopback services", () => {
   ]) {
     assert.ok(!WorkspacePolicy.externalURL(bad), bad);
   }
+});
+
+test("custom linkshell-app://workspace origin tracks previewOrigin separately without breaking sandbox isolation", () => {
+  assert.equal(desktopOriginMode({}), "custom");
+  assert.equal(desktopOriginMode({ LINKSHELL_DESKTOP_ORIGIN: "loopback" }), "loopback");
+  assert.equal(desktopOriginMode({ LINKSHELL_DESKTOP_ORIGIN: "LOOPBACK" }), "loopback");
+
+  const sidecarUrl = WorkspacePolicy.readyURL(ready(`http://127.0.0.1:52455/#desktop=${token}`));
+  const policy = WorkspacePolicy.forSidecar(sidecarUrl, "custom");
+  assert.equal(policy.origin.href, `${WORKSPACE_APP_ORIGIN}/`);
+  assert.equal(policy.origin.port, "");
+  assert.equal(policy.previewOrigin.href, "http://localhost:52455/");
+  assert.equal(policy.sidecarOrigin.href, "http://127.0.0.1:52455/");
+
+  assert.ok(policy.isTrusted("linkshell-app://workspace/"));
+  assert.ok(policy.isTrusted("linkshell-app://workspace/fusion.html?hub=abc"));
+  assert.ok(!policy.isTrusted("linkshell-app://other/"));
+  assert.ok(!policy.isTrusted("http://127.0.0.1:52455/"));
+  assert.ok(!policy.isTrusted("http://localhost:52455/preview/bridge.html"));
+
+  assert.ok(policy.isPreview("http://localhost:52455/preview/bridge.html"));
+  assert.ok(!policy.isPreview("http://localhost:52456/preview/bridge.html"));
+  assert.ok(!policy.isPreview("linkshell-app://workspace/preview/bridge.html"));
+
+  assert.ok(policy.allowsBridge("linkshell-app://workspace/", true));
+  assert.ok(!policy.allowsBridge("linkshell-app://workspace/", false));
+  assert.ok(!policy.allowsBridge("http://localhost:52455/preview/bridge.html", true));
+  assert.ok(!policy.allowsBridge("http://127.0.0.1:52455/", true));
+
+  assert.ok(policy.allowsSubframe("http://localhost:52455/preview/bridge.html"));
+  assert.ok(policy.allowsSubframe("blob:linkshell-app://workspace/abc"));
+  assert.ok(policy.allowsSubframe("blob:http://localhost:52455/abc"));
+  assert.ok(!policy.allowsSubframe("blob:http://evil.example/abc"));
+
+  const loopbackPolicy = WorkspacePolicy.forSidecar(sidecarUrl, "loopback");
+  assert.equal(loopbackPolicy.origin.href, sidecarUrl.href);
+  assert.ok(loopbackPolicy.isTrusted("http://127.0.0.1:52455/"));
+  assert.ok(loopbackPolicy.isPreview("http://localhost:52455/preview/bridge.html"));
 });
 
 test("reads what the Swift launcher and `linkshell app` pass on", () => {

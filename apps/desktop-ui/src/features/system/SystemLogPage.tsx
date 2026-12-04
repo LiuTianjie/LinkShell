@@ -2,8 +2,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { dateLocaleTag } from "@linkshell/client-core";
 import {
   DESKTOP_VISIBILITY_EVENT,
-  getDesktopCapability,
   getShellVisible,
+  hasSidecarTransport,
   isElectronDesktop,
   openDesktopEventStream,
   type DesktopEventStreamHandle,
@@ -47,7 +47,7 @@ export function SystemLogPage() {
     const isVisible = () =>
       (typeof document === "undefined" || document.visibilityState !== "hidden") &&
       getShellVisible();
-    const canStream = isElectronDesktop && Boolean(getDesktopCapability());
+    const canStream = isElectronDesktop && hasSidecarTransport();
 
     let disposed = false;
     let visible = isVisible();

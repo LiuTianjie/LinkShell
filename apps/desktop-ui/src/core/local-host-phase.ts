@@ -15,7 +15,13 @@ export function resolveLocalHostPhase(
   state: Pick<ManagementState, "starting" | "snapshot" | "problem">,
 ): LocalHostPhase {
   if (state.snapshot?.status === "running" && !state.problem) return "running";
-  if (state.starting || (!state.snapshot && !state.problem)) return "starting";
+  if (
+    state.starting ||
+    (state.snapshot?.status === "starting" && !state.problem) ||
+    (!state.snapshot && !state.problem)
+  ) {
+    return "starting";
+  }
   if (state.snapshot?.status === "stopped") return "stopped";
   if (state.snapshot?.status === "unreachable") return "unreachable";
   return "error";

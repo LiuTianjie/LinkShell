@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { desktopOriginMode, type DesktopOriginMode } from "./policy.js";
 
 /** What the Swift launcher passed on: `linkshell app` names its exact Node and CLI (Finder's PATH need not hold them). */
 export interface LaunchOptions {
@@ -68,6 +69,9 @@ export class Runtime {
   }
 
   get home(): string { return this.launch.home ?? process.env.LINKSHELL_HOME ?? join(homedir(), ".linkshell"); }
+
+  /** Stable `linkshell-app://workspace` by default; `LINKSHELL_DESKTOP_ORIGIN=loopback` restores legacy mode. */
+  get originMode(): DesktopOriginMode { return desktopOriginMode(); }
 
   /** One window per state directory: an app using another home gets its own. */
   get scope(): string { return createHash("sha256").update(this.home).digest("hex"); }

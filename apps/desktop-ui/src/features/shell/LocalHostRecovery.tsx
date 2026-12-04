@@ -34,26 +34,31 @@ export function LocalHostRecovery({
 
   const phase = resolveLocalHostPhase(mgmt);
   const label = computerName || thisComputerLabel(locale);
+  const isStarting = phase === "starting";
   const isStopped = phase === "stopped";
   const isUnreachable = phase === "unreachable";
 
-  const title = isStopped
-    ? t("desktop.fleet.localStoppedTitle")
-    : t("desktop.fleet.localUnreachableTitle");
-  const description = isStopped
-    ? t("desktop.fleet.localStoppedDesc", { computer: label })
-    : mgmt.problem || t("desktop.fleet.localUnreachableDesc", { computer: label });
+  const title = isStarting
+    ? t("desktop.fleet.localStartingTitle")
+    : isStopped
+      ? t("desktop.fleet.localStoppedTitle")
+      : t("desktop.fleet.localUnreachableTitle");
+  const description = isStarting
+    ? t("desktop.fleet.localStartingDesc", { computer: label })
+    : isStopped
+      ? t("desktop.fleet.localStoppedDesc", { computer: label })
+      : mgmt.problem || t("desktop.fleet.localUnreachableDesc", { computer: label });
 
   const buttonSize = compact ? "sm" : undefined;
 
   return (
     <EmptyState
-      icon="host-daemon"
+      icon={isStarting ? "spinner" : "host-daemon"}
       title={title}
       description={description}
       actions={
         <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", flexWrap: "wrap", justifyContent: "center" }}>
-          {isStopped ? (
+          {isStarting ? null : isStopped ? (
             <Button
               size={buttonSize}
               variant="primary"
@@ -98,7 +103,7 @@ export function LocalHostRecovery({
             size={buttonSize}
             variant={showConnect ? "ghost" : "secondary"}
             leadingIcon="settings"
-            onClick={() => openSystemModal(isStopped ? "overview" : "log")}
+            onClick={() => openSystemModal(isStopped || isStarting ? "overview" : "log")}
           >
             {t("desktop.localManagement")}
           </Button>

@@ -20,6 +20,7 @@ import {
   serviceAction,
   setDesktopSetting,
   setElevatedScreenService,
+  setHostMode,
   setVirtualDisplay,
   setKeepAwakeMode,
   setLaunchAtLogin,
@@ -86,6 +87,9 @@ export function SystemSettingsPage() {
   // The Host's own mode; until it has answered, nothing is selected rather than a guess.
   const keepAwakeMode: "smart" | "always" | "off" | "" =
     state.keepAwake?.mode ?? "";
+  const hostMode = state.snapshot?.hostMode ?? "app";
+  const serviceInstalled = state.snapshot?.serviceInstalled === true;
+  const serviceRunning = state.snapshot?.serviceRunning === true;
 
   return (
     <div className="ls-system-stack">
@@ -243,6 +247,84 @@ export function SystemSettingsPage() {
           </p>
         ) : null}
         <p className="ls-system-note">{ts("settings.trayFoot")}</p>
+      </section>
+
+      {/* 1b. Host Service Lifecycle (`hostMode`: app vs 24/7 OS service) */}
+      <section
+        className="ls-system-group"
+        aria-label={ts("settings.hostModeGroup")}
+      >
+        <div className="ls-system-group__head">
+          <h3 className="ls-system-group__title">
+            {ts("settings.hostModeGroup")}
+          </h3>
+        </div>
+        <div className="ls-system-card">
+          <div className="ls-system-row">
+            <div className="ls-system-row__copy">
+              <span className="ls-system-row__title">
+                <DesktopIcon name="host-daemon" size="sm" />
+                {ts("settings.hostModeTitle")}
+              </span>
+              <span className="ls-system-row__detail">
+                {hostMode === "service"
+                  ? ts("settings.hostModeServiceDesc")
+                  : ts("settings.hostModeAppDesc")}
+              </span>
+            </div>
+            <div className="ls-system-row__controls">
+              <Badge
+                tone={
+                  serviceInstalled && serviceRunning
+                    ? "ok"
+                    : serviceInstalled
+                      ? "waiting"
+                      : "neutral"
+                }
+                dot={
+                  serviceInstalled && serviceRunning
+                    ? "ok"
+                    : serviceInstalled
+                      ? "waiting"
+                      : undefined
+                }
+              >
+                {serviceInstalled && serviceRunning
+                  ? ts("settings.hostModeServiceActive")
+                  : serviceInstalled
+                    ? ts("settings.hostModeServiceInstalled")
+                    : ts("settings.hostModeServiceNotInstalled")}
+              </Badge>
+              <Tabs
+                value={hostMode}
+                variant="segmented"
+                onValueChange={(next) => {
+                  if (
+                    (next === "app" || next === "service") &&
+                    next !== hostMode
+                  ) {
+                    void setHostMode(next);
+                  }
+                }}
+              >
+                <TabList label={ts("settings.hostModeTitle")}>
+                  <Tab value="app" disabled={state.busy}>
+                    {ts("settings.hostModeApp")}
+                  </Tab>
+                  <Tab value="service" disabled={state.busy}>
+                    {ts("settings.hostModeService")}
+                  </Tab>
+                </TabList>
+              </Tabs>
+            </div>
+          </div>
+        </div>
+        {state.hostModeError ? (
+          <p className="ls-system-note" data-tone="danger" role="alert">
+            {state.hostModeError}
+          </p>
+        ) : null}
+        <p className="ls-system-note">{ts("settings.hostModeFoot")}</p>
       </section>
 
       {/* 2. Keep-Awake Power Control */}
