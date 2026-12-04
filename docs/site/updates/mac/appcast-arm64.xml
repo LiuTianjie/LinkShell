@@ -3,13 +3,13 @@
     <channel>
         <title>LinkShell</title>
         <item>
-            <title>0.10.136</title>
-            <pubDate>Fri, 04 Dec 2026 15:38:12 +0800</pubDate>
-            <sparkle:version>0.10.136</sparkle:version>
-            <sparkle:shortVersionString>0.10.136</sparkle:shortVersionString>
+            <title>0.10.138</title>
+            <pubDate>Fri, 04 Dec 2026 17:58:31 +0800</pubDate>
+            <sparkle:version>0.10.138</sparkle:version>
+            <sparkle:shortVersionString>0.10.138</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.136/LinkShell-0.10.136-arm64.dmg" length="147573014" type="application/octet-stream" sparkle:edSignature="lzmWo2324QSj9qwI1fhQP1qJOqx4LfBtJAcRIDGfJ1HiWCTxH/iWHj4/dfhaXhkvM9OwnMNm/gGV8fDytomuBw=="/>
+            <enclosure url="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.138/LinkShell-0.10.138-arm64.dmg" length="147465953" type="application/octet-stream" sparkle:edSignature="ARUCGjXU747sC+H/68ZO3J4AZFKLFtnF/OCoAAfUWSn2xcR5gwbU7muZPFNYoz7VX3Z0sc9xCxLLbUkLX+tJBg=="/>
         </item>
     </channel>
 </rss>
