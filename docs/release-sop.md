@@ -216,7 +216,7 @@ luma builder status
 
 - `volumes: - linkshell-gateway-relay:/data`
 - `RELAY_DATA_PATH: /data/relay.db`
-- `AUTH_REQUIRED: "true"` 和三个 `SUPABASE_*`
+- `AUTH_REQUIRED: "true"`、`ITOOL_CORE_URL` 和 `ITOOL_CORE_BILLING_KEY` 的密钥引用
 
 > ⚠️ **`/data/relay.db` 所在的卷绝不能丢、不能改名、不能换路径**。里面是每台电脑和手机的公钥、所属账号和配对关系：没了它，所有配对过的手机都要重新配对。入口不能换成一个读别的路径的程序，`RELAY_DATA_PATH` 也不能改：网关会在一个空数据库上正常启动，`/healthz` 一切正常，而所有人已经被解除配对。
 
@@ -227,7 +227,7 @@ luma builder status
 LUMA_REF=gateway-vX.Y.Z bash scripts/deploy-luma.sh
 ```
 
-`SUPABASE_*` 在清单里是 `${…}` 占位符，由 Luma 的密钥库在服务端填入，本地不需要这些值。
+`ITOOL_CORE_BILLING_KEY` 使用 `${…}` 占位符，由 Luma 的密钥库在服务端填入；普通发版不需要读取或更换密钥。
 
 **部署后**
 
@@ -395,8 +395,8 @@ Windows 当前按未签名方式发布，无需等待 Authenticode 证书。发�
 1. `apps/windows/package.json` 与 CLI 版本保持一致，避免安装器显示版本与内置运行环境不一致。
 2. 对已推送的发布 tag 运行 `gh workflow run windows.yml --ref cli-vX.Y.Z`，确认该次运行的提交与发布提交一致，全部 CI 步骤通过。
 3. 自动更新或原生菜单改动必须在同一发布提交的 Windows workflow 中完成对应实际 E2E；打包 smoke 不能替代安装确认、校验失败保护、故障回滚、重试安装和身份/历史保留，也不能替代原生复制、剪切、粘贴、撤销。harness 失败时保留通过的具体场景，修复后重跑，不能将部分通过写成完整更新通过。
-4. 下载 `LinkShell-Windows-x64-unsigned` artifact，核对安装器 EXE、便携 ZIP 及各自的 `.sha256`，并核对 ZIP 中 `standalone.json`、`resources/app/package.json` 和内置 CLI 的版本。界面有改动时看一眼 `LinkShell-Windows-window-shots` 的三张截图（深色、浅色、本机管理）：打包 smoke 真实启动了 Electron 窗口，但只检查 DOM，看不出排版。
-5. 将这四个文件上传到 `desktop-vX.Y.Z` Release，保留已有 Mac DMG，桌面 Release 仍使用 `--latest=false`，带 APK 的移动版继续作为 latest。
+4. 按架构下载 `LinkShell-Windows-x64-unsigned`、`LinkShell-Windows-arm64-unsigned`；分别核对安装器 EXE、便携 ZIP 及各自的 `.sha256`，并核对 ZIP 中 `standalone.json`、`resources/app/package.json` 和内置 CLI 的版本。界面有改动时看一眼 `LinkShell-Windows-window-shots-<arch>` 的三张截图（深色、浅色、本机管理）：打包 smoke 真实启动了 Electron 窗口，但只检查 DOM，看不出排版。
+5. 将每个通过验收的架构的四个文件上传到 `desktop-vX.Y.Z` Release，保留已有 Mac DMG，桌面 Release 仍使用 `--latest=false`，带 APK 的移动版继续作为 latest。
 6. 核对远端文件大小和摘要、实际下载可用性后，清理本轮下载、解压及构建临时目录，保留最终制品与校验记录。原生 ARM64、手机真机与公网屏幕性能不属于 CI 构建或更新 E2E 证明。
 
 Use Luma CLI 0.2.79 or newer. The independent Builder owns the ACR
