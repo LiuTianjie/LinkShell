@@ -11,7 +11,7 @@ Windows 桌面端复用现有 Host / Gateway / 手机协议，窗口与 macOS �
 - 工作台支持本机和其他电脑的对话、继续会话、审批、问题回答、项目、终端、文件、Worktree 和多标签端口预览。本机通过命名管道连接，无需账号、会员或网关；远程电脑沿用账号和配对流程。
 - 管理页切换保留工作台实例和草稿。退出或重连前等待草稿与设置写入 `desktop-client.json`，保存失败时可返回重试，或明确选择丢弃。本机 Host 生命周期遵循 `config.json` 中的 `hostMode`（`app` 或 `service`）：在默认 `app` 模式下，退出桌面 App 会停止当前数据目录的 Host 并清理孤儿进程；在 `service` 模式（Windows 计划任务 24/7 托管）下，默认退出仅关闭桌面窗口与界面侧车、保持后台 Host 运行，托盘另提供「停止后台服务并退出」（`quit-all`）。
 - Windows 工作台通过 Chromium WebRTC 视频接收和 GPU 合成显示远程屏幕，输入沿用独立 DataChannel；兼容画面仍可通过中继接收。离开屏幕、进入管理、隐藏或最小化会销毁屏幕连接并释放输入，返回重新连接。此接收路径没有实现 macOS 的 VideoToolbox / Metal 原生接收器，也不保证硬件解码、120 fps 或弱网性能。
-- 工作台仅向可信主页面开放原生管理、外观和外部链接接口；屏幕 iframe 保持不透明隔离，端口预览保持独立 origin，不向它们开放原生桥、账号或客户端存储。下载经 Windows 保存对话框确认。
+- 工作台通过特权协议 `linkshell-app://workspace` 加载（排障可设 `LINKSHELL_DESKTOP_ORIGIN=loopback` 回退），仅向可信主页面开放原生管理、外观和外部链接接口；屏幕 iframe 保持不透明隔离，端口预览隔离在 `http://localhost:<port>/preview/` 独立 origin，不向它们开放原生桥、账号或客户端存储。渲染与子进程崩溃脱敏记录在 `desktop-crash.log`（自动轮转），配合 `last-takeover.json` 可由 `linkshell support-bundle` 一键导出排障包。下载经 Windows 保存对话框确认。
 
 - 本机管理包含总览、设备、访问密码、用量统计、日志、更新和设置，与 Mac 相同。设置页可开关登录时启动和远程屏幕，并可复制内置 `linkshell.cmd` 的路径。
 - 总览与设备页可生成二维码、六位配对码和有效期。新设备出现后提示配对成功，过期后需要重新生成。

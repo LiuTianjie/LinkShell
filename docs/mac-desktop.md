@@ -15,7 +15,7 @@
 - **局域网发现与服务管理：** 主进程内置零依赖 UDP 多播 mDNS 浏览器（`mdns-browser.ts`）并在配对/登录弹窗展示同局域网 Host（`PureMdnsResponder` 无需 Avahi/Bonjour）；CLI 另提供 `linkshell host install-service [--dry-run]` / `uninstall-service` / `service-status` 管理 LaunchAgent / systemd user / Windows 计划任务；窗口融合另支持 `file-clipboard`（50 MiB 总量、512 KiB 分块）双向文件剪贴板。
 - **本机管理：** 总览、设备、访问密码、用量统计、日志、更新、设置。「网关」一行的「更改…」可在官方网关、自建网关（填 `wss://` 地址）和关闭之间切换。
 
-界面资源随 App 一起构建和签名。`desktop-client.json` 保存独立的客户端身份、配对、草稿与偏好，使用 `0600` 权限；不会把 Host 的机器身份用于客户端。本机 Host 的生命周期由 `config.json` 中的显式 `hostMode`（`app` 或 `service`）统一管理：默认为 `app` 模式，退出 App（⌘Q 或托盘退出）会先保存工作区，再停止当前数据目录的 Host 并清理孤儿进程；若已安装并启用 OS 用户服务（`service` 模式，通过 `launchd` 7×24 托管），⌘Q 与托盘默认退出仅关闭桌面窗口与工作台进程、保留后台 Host，同时托盘与菜单额外提供「停止后台服务并退出」（`quit-all`）。
+界面资源随 App 一起构建和签名，通过 Electron 特权自定义协议 `linkshell-app://workspace` 加载（端口预览严格隔离在 `http://localhost:<port>/preview/`，不暴露原生桥；排障时可设 `LINKSHELL_DESKTOP_ORIGIN=loopback` 回退到本机环回来源）。渲染进程与子进程崩溃会以 `0600` 权限脱敏写入 `desktop-crash.log`（自动轮转）；排查故障可通过 `linkshell support-bundle` 一键打包脱敏日志、配置、`last-takeover.json` 与崩溃记录。`desktop-client.json` 保存独立的客户端身份、配对、草稿与偏好，使用 `0600` 权限；不会把 Host 的机器身份用于客户端。本机 Host 的生命周期由 `config.json` 中的显式 `hostMode`（`app` 或 `service`）统一管理：默认为 `app` 模式，退出 App（⌘Q 或托盘退出）会先保存工作区，再停止当前数据目录的 Host 并清理孤儿进程；若已安装并启用 OS 用户服务（`service` 模式，通过 `launchd` 7×24 托管），⌘Q 与托盘默认退出仅关闭桌面窗口与工作台进程、保留后台 Host，同时托盘与菜单额外提供「停止后台服务并退出」（`quit-all`）。
 
 ## 下载与首次使用
 

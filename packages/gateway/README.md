@@ -68,6 +68,11 @@ const gateway = await startGateway({ port: 8787, databasePath: "./relay.db" });
 | `PORT` | `8787` | 监听端口 |
 | `LOG_LEVEL` | `info` | 日志级别：debug / info / warn / error |
 | `RELAY_DATA_PATH` | `./data/relay.db` | 数据文件（SQLite）。Docker 镜像里是 `/data/relay.db` |
+| `REQUIRE_NON_EMPTY_DB` | `false` | 设为 `true` / `1` 时，启动前若 `relay.db` 不存在或 `peers` 与 `links` 均为空则快速失败退出（防止误挂空卷导致全员解绑） |
+| `EXPECTED_MIN_LINKS` | - | 可选非负整数；设置后启动前校验 `relay.db` 的 `links` 记录数不低于该值，否则快速失败退出 |
+| `WEB_CLIENT_DIR` | 内置目录 | 覆盖 `/` 静态网页工作台目录：`off` / `false` 关闭 `/`（返回 404）；传入绝对路径则托管外部构建产物 |
+| `LUMA_EYE_URL`、`LUMA_EYE_KEY` | - | 可选：向 `/config.js` 注入公开只写的 Luma Eye 采集配置；两项均合法时启用，否则关闭 |
+| `LUMA_EYE_PROJECT` | `linkshell-desktop` | 可选：网页端上报使用的 Luma Eye 项目标识 |
 | `TRUSTED_PROXIES` | 空 | 反向代理的 IP（网关看到的来源地址），逗号分隔；IPv4 可以写成网段，如 `172.16.0.0/12`。只有连接来自这些地址时才采信 `X-Forwarded-For`；留空则一律按直接连接的地址计算限流 |
 | `WS_CONNECT_RATE_LIMIT_MAX` | `20` | 每个 IP 在一个时间窗口内允许的连接次数（本机回环地址不限） |
 | `WS_CONNECT_RATE_LIMIT_WINDOW_MS` | `60000` | 上面的时间窗口 |
@@ -125,10 +130,17 @@ SUPABASE_SERVICE_ROLE_KEY=...
 
 ```bash
 curl http://localhost:8787/healthz
-# {"ok":true,"version":"0.6.0","relay":2,"memoryMb":61}
+# {
+#   "ok": true, "version": "0.6.x", "relay": 2, "memoryMb": 61,
+#   "uptimeSec": 3600, "peers": { "machines": 1, "devices": 1 },
+#   "pollSessions": 0, "bufferedBytes": 0,
+#   "rateLimitedCount": 0, "backpressureDrops": 0,
+#   "db": { "peersCount": 4, "pairedLinksCount": 2, "walBytes": 0 },
+#   "turnEnabled": true, "authRequired": true, "webClientMode": "bundled"
+# }
 ```
 
-`relay` 是当前在线的连接数（电脑加手机），`memoryMb` 是进程占用的内存。
+保留原有 `{ ok, version, relay, memoryMb }` 探针字段（`relay` 为当前在线连接总数，`memoryMb` 为进程 RSS 内存），并附带运维指标：进程运行秒数 `uptimeSec`、按角色拆分的在线对端 `peers`、长轮询会话 `pollSessions`、发送缓冲字节 `bufferedBytes`、限流与背压丢弃计数 `rateLimitedCount` / `backpressureDrops`、SQLite 计数与 WAL 体积 `db`、以及 `turnEnabled` / `authRequired` / `webClientMode`。
 
 ## 数据文件
 

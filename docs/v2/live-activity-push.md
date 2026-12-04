@@ -30,9 +30,9 @@ App ID 开启能力后，本地 Release 构建使用现有自动签名流程更�
 1. App 在前台创建 `Activity.request(..., pushType: .token)`，原生持续观察 `pushTokenUpdates`，同时恢复已存在的活动。普通 APNs device token 不能代替这个 token。
 2. 已登录的 App 将活动 token 和随机生成的单活动授权交给 HTTPS 服务。服务用 Supabase Auth 的 `/auth/v1/user` 校验账号，活动绑定账号，重复注册和 token 轮换不会延长活动寿命。客户端将授权存入 Keychain。
 3. App 通过原有端到端加密的 Host RPC 交接授权、活动 ID 和电脑标识。Host 将它们存到 `~/.linkshell/live-activities.json`（0600）。它不接收 APNs 私钥或账户 refresh token。
-4. Host 保留独立的会话订阅；手机 socket 关闭后仍观察 Agent 进度和终端变化，主机重启后恢复授权。约 5 秒合并一次变化，最长约 60 秒发送一次新鲜度更新；出错时退避，重试最新快照。
+4. Host 保留独立的会话订阅，并以显式状态机（`active` / `ending`）管理每张活动生命周期：手机 socket 关闭后仍观察 Agent 进度和终端变化，主机重启后恢复授权。约 5 秒合并一次变化，90 秒内未收到订阅更新或无活动时按 2 分钟 → 15 分钟指数退避收敛孤儿活动，进入待确认/待回答/错误状态时按 60 秒升级提醒；出错时退避并重试最新快照。
 5. `push.itool.tech` 将摘要通过 HTTP/2 发给 `https://api.push.apple.com`，固定 `apns-push-type: liveactivity` 和 `apns-topic: com.bd.linkshell.push-type.liveactivity`。普通更新优先级 5，新进入待确认/待回答/错误状态和结束用 10；状态转换附带去重的 `alert`，普通进度更新不提醒。
-6. 全部任务结束发送 `event: end`。带结束提醒时锁屏卡片最多保留 5 分钟，其他结束立即移除。Token 失效、撤销、退出登录、用户关闭活动和授权到期会终止相应更新。单次推送延迟不等于电脑离线；不使用短暂的 `stale-date` 把暂停的客户端误标为离线。
+6. 全部任务结束先进入 `ending` 状态并发送 `event: end`，随后执行结束后的状态对账（post-end reconcile），确保在结束窗口内出现的新任务不会漏发。带结束提醒时锁屏卡片最多保留 5 分钟，其他结束立即移除。Token 失效、撤销、退出登录、用户关闭活动和授权到期会终止相应更新。单次推送延迟不等于电脑离线；不使用短暂的 `stale-date` 把暂停的客户端误标为离线。
 
 服务只持久化账号 ID、活动 token、授权摘要、过期时间和顺序信息，不保存完整会话。为了渲染锁屏，Host 会向推送服务和 Apple 发送经过长度限制的标题、正文摘要、Agent 和选项；这是独立于 E2E 网关的明确数据通路。审批本身仍通过 App 的加密 Host 连接执行，推送服务没有审批接口。
 
@@ -48,7 +48,8 @@ App ID 开启能力后，本地 Release 构建使用现有自动签名流程更�
 
 Apple 对实时活动寿命和推送频率仍有限制。单张活动最长 8 小时，过期后需要重新在 App 中开启。当前仓库补齐了以下能力，真机 APNs / Android 通知栏仍待真机实测：
 
-- **iOS push-to-start 令牌注册**：`LinkLayoutModule.swift` 已监听 `Activity.pushToStartTokenUpdates` 并由客户端通过 `liveActivities.registerPushToStart` 交接给 Host（`packages/host/src/live-activities.ts`），仍需带生产推送 entitlement 的真机签名构建验收。
+- **iOS push-to-start 令牌注册与多电脑台账**：`LinkLayoutModule.swift` 已监听 `Activity.pushToStartTokenUpdates` 并由客户端通过 `liveActivities.registerPushToStart` 交接给 Host（`packages/host/src/live-activities.ts`），客户端与 Host 维护多电脑 `pushToStart` 台账，支持跨多台主机独立拉起与去重，仍需带生产推送 entitlement 的真机签名构建验收。
+- **冷启动扫描、后台续命与 7 小时+ 原子轮换**：`LinkLayoutAppDelegateSubscriber` 负责冷启动活动/队列扫描与引用计数后台任务保活；活动运行超过 7 小时后在前台触发原子轮换，Watch 同步携带 `runningCount` / `failedCount` 计数。
 - **iOS 本地可交互审批通知回退**：当 Live Activity 不可用、被系统禁用或创建失败时，`session-attention.ts` 调用 `syncNativeLocalApprovalNotification` 发送带「允许 / 拒绝」按钮（Category `LINKSHELL_APPROVAL`）的本地 `UNUserNotificationCenter` 通知，操作响应写入队列并在冷启动/回前台时消费分发。
 - **Android 通知栏操作按钮与前台保活服务**：`ActiveSessionForegroundService`（`foregroundServiceType="dataSync"`）在存在运行中轮次或待审批请求时维持后台保活与通知操作按钮（审批、拒绝、取消、打开），按钮事件由 `NotificationActionReceiver` + SharedPreferences `NotificationActionQueue` 持久化，确保 App 重启或唤起后不丢失操作。
 

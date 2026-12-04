@@ -9,6 +9,7 @@
 Host 的 SQLite 保存会话摘要与已经导入的消息。摘要出现在列表里，不代表当前仍有 Agent 在执行，也不代表原始消息已经加载。
 
 - Host 启动时，先把上次留下的 `running` / `waiting` 和审批标记置为待重新连接的 `offline`，清除过期的异步问题缓存；各驱动再根据当前证据恢复状态。历史、标题、归档和活动时间保留。
+- **持久化消息队列（H1）与三态 Worktree（H2）**：待发送排队消息持久化在 SQLite 的 `queued_messages` 表中，Host 重启后可按序恢复或清理，不再仅驻留内存；会话绑定的 Git worktree 明确区分三态（活跃 / 缺失 / 已清理），避免目录被外部删除时误判或重复创建。
 - 普通发现列表有分页与数量限制。没有出现在这一页里不能证明会话已删除，不据此删除或归档记录。
 - 读取历史失败通过可关闭的临时提示返回给当前客户端，继续提供本地缓存；不记作执行失败、不追加错误历史，也不进入 Live Activity。再次打开会重试。Host 0.4.68 / CLI 0.10.73 起会修正旧版本由读取失败产生的错误状态，并在回放时跳过这些合成错误；真实执行失败保留。
 - Claude 原始记录确认缺失时，会话从列表和项目统计中隐藏，并清除对应的 Live Activity 待发通知。缓存和归档选择保留，原记录恢复后重新发现即可恢复显示；这与用户主动删除的永久移除不同。权限或 IO 错误不能作为删除依据，新建未写入记录或仍被进程持有的会话继续保留。
@@ -18,9 +19,9 @@ Host 的 SQLite 保存会话摘要与已经导入的消息。摘要出现在列�
 
 | 驱动 | 活动状态 | 历史与归档 |
 |---|---|---|
-| Codex | 已订阅会话以实时事件为准；外部会话读取 rollout 的当前回合。`task_complete` 和 `turn_aborted` 都结束运行状态。 | 原生归档同步到 LinkShell；归档历史通过 `thread/read` 读取，不解除归档，不启动 Agent。 |
-| Claude | Host 驱动的回合使用本连接状态；桌面会话结合转录内容、持有会话的进程与终端注册判断。进程消失时清除未闭合的运行状态。 | 确认原始 transcript 缺失时隐藏会话并保留缓存；记录恢复后重新显示并导入。暂时无法读取时仅提示。归档仅作用于 LinkShell；重命名和主动删除使用 Claude 原生记录。 |
-| 通用 ACP | ACP 1 的 `session/list` 没有标准运行状态字段，不能沿用 SQLite 的旧运行标记。以本 Host 当前回合、审批和提问为准；ACP 2 使用 `state_update`，prompt 的确认响应不结束回合。 | 初始化完成后才读取能力；ACP 1 支持 `loadSession` 时加载历史，仅支持 `resume` 时提示只能显示缓存及之后的新消息；ACP 2 从头回放并按消息 ID 合并。归档仅作用于 LinkShell。 |
+| Codex | 已订阅会话以实时事件为准；外部会话读取 rollout 的当前回合。`task_complete` 和 `turn_aborted` 都结束运行状态。内置共享 app-server 重连恢复（X1）、显式权限作用域校验（X2）与分叉会话保护（X3）。 | 原生归档同步到 LinkShell；归档历史通过 `thread/read` 读取，不解除归档，不启动 Agent。 |
+| Claude | Host 驱动的回合使用本连接状态；桌面会话结合转录内容、持有会话的进程与终端注册判断。进程消失时清除未闭合的运行状态。交还/取消桌面控制权遵循显式回执 `desktop.yieldCancel`（C1）与统一启动策略 `launch-policy`（C2）。 | 确认原始 transcript 缺失时隐藏会话并保留缓存；记录恢复后重新显示并导入。暂时无法读取时仅提示。归档仅作用于 LinkShell；重命名和主动删除使用 Claude 原生记录。 |
+| 通用 ACP | ACP 1 的 `session/list` 没有标准运行状态字段，不能沿用 SQLite 的旧运行标记。以本 Host 当前回合、审批和提问为准；ACP 2 使用 `state_update`，prompt 的确认响应不结束回合（A1/A2/A3 严格隔离协议版本、重放边界与能力协商）。 | 初始化完成后才读取能力；ACP 1 支持 `loadSession` 时加载历史，仅支持 `resume` 时提示只能显示缓存及之后的新消息；ACP 2 从头回放并按消息 ID 合并。归档仅作用于 LinkShell。 |
 
 Codex 归档发现读取当前 `CODEX_HOME/archived_sessions` 下的 rollout 文件名，只更新 Host 已知的会话，不把整个原生归档导入列表。这是 Codex 本地存储兼容逻辑，不是 ACP API。原文件内容仍通过 app-server 读取。
 
@@ -78,4 +79,4 @@ LinkShell 的 v2 架构、Codex app-server 的 v2 API、网关的 `/v2/connect` 
 
 ### 从手机续发 Antigravity 会话
 
-`antigravity` 是桌面会话，`agy` 是独立的 CLI 会话。新版本 Desktop 在用户私有的 daemon 目录发布连接描述，Host 使用该桌面日志公布的 HTTP 端口匹配描述，不选“最新”的 hub（同一目录可能还有 Gemini）。CLI 只走 `agy acp`，不要求桌面应用打开。两者都经由现有 `sessions.prompt`，不需要网关理解 agent 类型。桌面未确认接收时不回显成已发送，不因发送被拒而擅自取消另一回合；手机点失败消息可查看原因并重试。
+`antigravity` 是桌面会话，`agy` 是独立的 CLI 会话。新版本 Desktop 在用户私有的 daemon 目录发布连接描述，Host 使用该桌面日志公布的 HTTP 端口匹配描述，不选“最新”的 hub（同一目录可能还有 Gemini）。CLI 只走 `agy acp`，不要求桌面应用打开。两者都经由现有 `sessions.prompt`，不需要网关理解 agent 类型。Host 对 Antigravity 的 goal 与会话元数据执行严格解析（拒绝畸形字段污染状态），并配备熔断与自动恢复机制（breaker recovery）；桌面未确认接收时不回显成已发送，不因发送被拒而擅自取消另一回合；手机点失败消息可查看原因并重试。
