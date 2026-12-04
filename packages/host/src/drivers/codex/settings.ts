@@ -78,8 +78,15 @@ export function presetOf(settings: CodexSettings): string | undefined {
 }
 
 export function settingsFrom(response: Record<string, unknown>): CodexSettings {
+  const thread = response.thread && typeof response.thread === "object" ? (response.thread as Record<string, unknown>) : undefined;
+  const model =
+    typeof response.model === "string"
+      ? response.model
+      : typeof thread?.model === "string"
+        ? thread.model
+        : undefined;
   return {
-    model: typeof response.model === "string" ? response.model : undefined,
+    model,
     effort: typeof response.reasoningEffort === "string" ? response.reasoningEffort : null,
     approvalPolicy: response.approvalPolicy,
     sandbox: response.sandbox && typeof response.sandbox === "object" ? (response.sandbox as SandboxPolicy) : undefined,
@@ -155,7 +162,10 @@ export function configOptions(settings: CodexSettings, overrides: CodexOverrides
   const { model, info, effort, permissions } = effective(settings, overrides, models);
   const options: SessionConfigOption[] = [];
   const values = modelValues(models, model);
-  if (model && values.length > 0) options.push({ id: "model", name: "Model", category: "model", current: model, values });
+  if (model) {
+    const choices = values.length > 0 ? values : [{ value: model, name: displayModelName(model), description: undefined }];
+    options.push({ id: "model", name: "Model", category: "model", current: model, values: choices });
+  }
   const efforts = info?.supportedReasoningEfforts ?? [];
   if (effort && efforts.length > 1) {
     options.push({

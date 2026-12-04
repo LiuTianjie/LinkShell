@@ -8,9 +8,10 @@ import {
   type QueueEntry,
   type SessionView,
 } from "@linkshell/client-core";
-import type {
-  SessionConfigOption,
-  SessionSummary,
+import {
+  displayModelName,
+  type SessionConfigOption,
+  type SessionSummary,
 } from "@linkshell/wire";
 import {
   composerPendingSubmissions,
@@ -228,10 +229,19 @@ export function SessionComposer({
       model_config: 3,
       other: 4,
     };
-    return [...(view.config ?? [])]
-      .filter((opt) => opt.values.length > 0)
-      .sort((a, b) => (rank[a.category] ?? 9) - (rank[b.category] ?? 9));
-  }, [view.config]);
+    const next = [...(view.config ?? [])].filter((opt) => opt.values.length > 0);
+    if (!next.some((opt) => opt.category === "model") && session.model?.trim()) {
+      const model = session.model.trim();
+      next.push({
+        id: "model",
+        name: "Model",
+        category: "model",
+        current: model,
+        values: [{ value: model, name: displayModelName(model) }],
+      });
+    }
+    return next.sort((a, b) => (rank[a.category] ?? 9) - (rank[b.category] ?? 9));
+  }, [session.model, view.config]);
 
   const modeOption = useMemo(
     () => orderedConfigs.find((opt) => opt.category === "mode"),
@@ -819,7 +829,7 @@ export function SessionComposer({
                     agent={session.agent}
                     option={option}
                     locale={locale}
-                    disabled={!online}
+                    disabled={!online || option.values.length <= 1}
                     onSelect={(val) => void handleSetConfig(option, val)}
                   />
                 ))}

@@ -665,7 +665,10 @@ export class CodexDriver implements AgentDriver {
           thread = read.thread;
         }
       }
-      this.settings.set(threadId, settingsFrom(resumed));
+      const resumedSettings = settingsFrom(resumed);
+      const rolloutContext = !resumedSettings.model && thread.path ? lastTurnContext(thread.path) : undefined;
+      const model = resumedSettings.model ?? thread.model ?? (typeof rolloutContext?.model === "string" ? rolloutContext.model : undefined);
+      this.settings.set(threadId, model ? { ...resumedSettings, model } : resumedSettings);
       if (thread.cwd) this.cwds.set(threadId, thread.cwd);
       return { thread, underWay };
     } catch (error) {
@@ -867,7 +870,7 @@ export class CodexDriver implements AgentDriver {
     this.host?.update(this.id, threadId, { sessionUpdate: "ls_status", state: running ? "running" : "idle" });
     this.reportHeld(threadId, true);
     this.announceQuestions(threadId, thread, true);
-    this.readHeldSettings(threadId, thread.path ?? undefined);
+    this.readHeldSettings(threadId, thread.path ?? undefined, thread.model ?? undefined);
     void this.announceCommands(threadId);
     void this.announceGoal(threadId);
     // What was queued for it before this host last started is still waiting.
@@ -901,7 +904,7 @@ export class CodexDriver implements AgentDriver {
       if (this.observed.get(threadId) !== watch) return;
       watch.stamp = stamp;
       watch.path = thread.path ?? undefined;
-      this.readHeldSettings(threadId, watch.path);
+      this.readHeldSettings(threadId, watch.path, thread.model ?? undefined);
       for (const item of history) {
         if (watch.seen.has(item.itemId)) continue;
         watch.seen.add(item.itemId);
@@ -947,10 +950,12 @@ export class CodexDriver implements AgentDriver {
    * from its rollout file: a thread that can only be read has no
    * `thread/resume` response to say so.
    */
-  private readHeldSettings(threadId: string, path: string | undefined): void {
+  private readHeldSettings(threadId: string, path: string | undefined, fallbackModel?: string): void {
     const context = path ? lastTurnContext(path) : undefined;
-    if (!context) return;
-    this.settings.set(threadId, settingsFromTurnContext(context));
+    if (!context && !fallbackModel) return;
+    const parsed = context ? settingsFromTurnContext(context) : {};
+    const model = parsed.model ?? fallbackModel;
+    this.settings.set(threadId, model ? { ...parsed, model } : parsed);
     void this.announceConfig(threadId);
   }
 

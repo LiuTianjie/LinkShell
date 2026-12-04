@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { enableArgs } from "../src/drivers/codex/app-server.js";
-import { configOptions, effective, newThreadModels, presetOf, turnOverrides, type CodexModel } from "../src/drivers/codex/settings.js";
+import { configOptions, effective, newThreadModels, presetOf, settingsFrom, turnOverrides, type CodexModel } from "../src/drivers/codex/settings.js";
 
 const models: CodexModel[] = [
   {
@@ -93,6 +93,19 @@ describe("Codex models for a new thread", () => {
       { value: "gpt-5-mini", name: "GPT-5 mini" },
     ] });
     expect(configOptions({}, { model: "gpt-5" }, withoutDefault).find((option) => option.id === "effort")?.values.map((entry) => entry.value)).toEqual(["low", "medium", "high"]);
+  });
+
+  it("still exposes a session's known model in configOptions when the model catalogue is empty or nested on thread", () => {
+    const fromThread = settingsFrom({ thread: { model: "gpt-5.4" }, approvalPolicy: "never", sandbox: { type: "dangerFullAccess" } });
+    expect(fromThread.model).toBe("gpt-5.4");
+    const options = configOptions(fromThread, {}, []);
+    expect(options.find((option) => option.category === "model")).toEqual({
+      id: "model",
+      name: "Model",
+      category: "model",
+      current: "gpt-5.4",
+      values: [{ value: "gpt-5.4", name: "GPT-5.4", description: undefined }],
+    });
   });
 });
 

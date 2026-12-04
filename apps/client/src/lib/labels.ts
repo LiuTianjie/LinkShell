@@ -1,4 +1,5 @@
 import {
+  formatComposerConfigSummary,
   formatConfigOptionLabel,
   formatConfigValueHint,
   formatConfigValueLabel,
@@ -12,6 +13,7 @@ import {
 import type { SessionConfigOption } from "@linkshell/wire";
 
 export {
+  formatComposerConfigSummary,
   formatConfigOptionLabel,
   formatConfigValueHint,
   formatConfigValueLabel,

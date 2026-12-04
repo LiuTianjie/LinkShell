@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { SessionConfigOption } from "@linkshell/wire";
 import {
+  formatComposerConfigSummary,
   formatConfigOptionLabel,
   formatConfigValueHint,
   formatConfigValueLabel,
@@ -115,5 +116,47 @@ describe("config labels formatter", () => {
     expect(isRiskyConfigValue("bypassPermissions")).toBe(true);
     expect(isRiskyConfigValue("yolo")).toBe(true);
     expect(isRiskyConfigValue("auto")).toBe(false);
+  });
+
+  it("formats composer config summary with sessionModel fallback and never repeats risky permission text", () => {
+    const riskyMode: SessionConfigOption = {
+      id: "permissions",
+      name: "Permissions",
+      category: "mode",
+      current: "full-access",
+      values: [
+        { value: "auto", name: "Auto" },
+        { value: "full-access", name: "Full access" },
+      ],
+    };
+    const safeMode: SessionConfigOption = { ...riskyMode, current: "auto" };
+    const xhighEffort: SessionConfigOption = {
+      id: "effort",
+      name: "Reasoning effort",
+      category: "effort",
+      current: "xhigh",
+      values: [
+        { value: "high", name: "high" },
+        { value: "xhigh", name: "xhigh" },
+      ],
+    };
+    const modelOption: SessionConfigOption = {
+      id: "model",
+      name: "Model",
+      category: "model",
+      current: "gpt-5.4",
+      values: [{ value: "gpt-5.4", name: "GPT-5.4" }],
+    };
+
+    // With explicit model option + risky mode + effort
+    expect(formatComposerConfigSummary([modelOption, riskyMode, xhighEffort], "zh")).toBe("GPT-5.4 · 超高");
+    // Missing model option (old host), but sessionModel fallback is provided
+    expect(formatComposerConfigSummary([riskyMode, xhighEffort], "zh", "gpt-5.4")).toBe("GPT-5.4 · 超高");
+    // Risky mode with unknown model: never print redundant "完全访问" next to shield icon
+    expect(formatComposerConfigSummary([riskyMode, xhighEffort], "zh")).toBe("超高");
+    expect(formatComposerConfigSummary([riskyMode, xhighEffort], "en")).toBe("Extra High");
+    expect(formatComposerConfigSummary([riskyMode], "zh")).toBe("");
+    // Non-risky mode still falls back to mode label when model is unknown
+    expect(formatComposerConfigSummary([safeMode, xhighEffort], "zh")).toBe("自动 · 超高");
   });
 });

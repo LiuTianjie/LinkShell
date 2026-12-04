@@ -957,6 +957,7 @@ export function SessionContent({
                 permissions={view?.permissions}
                 permissionCount={view?.permissions.length ?? 0}
                 config={view?.config ?? []}
+                sessionModel={summary.model}
                 commands={commandControls.commands}
                 usage={view?.usage}
                 bottomInset={bottomInset}

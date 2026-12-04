@@ -333,6 +333,31 @@ export function isToggleConfigOption(option: Pick<SessionConfigOption, "values">
   return values.length === 2 && values[0] === "off" && values[1] === "on";
 }
 
+/**
+ * Compact text label for a merged composer config pill (`model · effort`).
+ * Falls back to `sessionModel` when an older host omits the `model` config option.
+ * Never repeats a risky permission mode label (e.g. "完全访问" / "Full access") when
+ * the warning shield icon is already displayed alongside the text.
+ */
+export function formatComposerConfigSummary(
+  options: SessionConfigOption[],
+  locale: Locale = "zh",
+  sessionModel?: string,
+): string {
+  const model = options.find((option) => option.category === "model");
+  const effort = options.find((option) => option.category === "effort");
+  const mode = options.find((option) => option.category === "mode" && !isToggleConfigOption(option));
+  const risky = !!mode && isRiskyConfigValue(mode.current);
+  const modelText = model
+    ? formatModelChipLabel(model, locale)
+    : sessionModel?.trim()
+      ? displayModelName(sessionModel.trim())
+      : undefined;
+  const primary = modelText ?? (!risky && mode ? formatConfigValueLabel(mode, mode.current, locale) : undefined);
+  const effortText = effort ? formatConfigValueLabel(effort, effort.current, locale) : undefined;
+  return [primary, effortText].filter(Boolean).join(" · ");
+}
+
 /** True when a permission mode bypasses approval prompts and warrants warning styling. */
 export function isRiskyConfigValue(value: string): boolean {
   return value === "full-access" || value === "bypassPermissions" || value === "dontAsk" || value === "yolo";

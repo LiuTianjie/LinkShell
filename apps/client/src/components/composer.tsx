@@ -48,7 +48,7 @@ import {
 import { commandDetail, commandQuery, matchCommands, normalizeCommandText, type Command } from "@/lib/commands";
 import { haptics } from "@/lib/haptics";
 import { imageMimeType } from "@/lib/image-type";
-import { isRisky, isToggle, modelChipLabel, optionLabel, valueHint, valueLabel } from "@/lib/labels";
+import { formatComposerConfigSummary, isRisky, isToggle, optionLabel, valueHint, valueLabel } from "@/lib/labels";
 import { describeActionError, useLocale, type LocalizedTriplet } from "@/lib/locale";
 import { queuedSendAction } from "@/lib/queued-send-action";
 import { agentLook } from "@/theme/agents";
@@ -86,6 +86,8 @@ export interface ComposerProps {
   permissions?: PendingPermission[];
   permissionCount: number;
   config: SessionConfigOption[];
+  /** Fallback model from session summary when an older host omits a `model` config option. */
+  sessionModel?: string;
   commands: Command[];
   usage?: { usedTokens?: number; contextWindow?: number };
   bottomInset: number;
@@ -555,7 +557,7 @@ export function Composer(props: ComposerProps) {
 
   const order = { model: 0, model_config: 1, effort: 2, mode: 3, other: 4 } as const;
   const configShown = config
-    .filter((option) => option.values.length > 1)
+    .filter((option) => option.values.length > 1 || option.category === "model")
     .sort((a, b) => order[a.category] - order[b.category])
     .slice(0, 4);
 
@@ -826,6 +828,7 @@ export function Composer(props: ComposerProps) {
                   <ConfigPillMenu
                     options={configShown}
                     allOptions={config}
+                    sessionModel={props.sessionModel}
                     disabled={!props.online || !!blocked}
                     onSelectConfig={(optionId, value) =>
                       void setConfig(props.sessionId, optionId, value).catch((error: unknown) =>
@@ -999,6 +1002,7 @@ export function Composer(props: ComposerProps) {
                         <ConfigPillMenu
                           options={configShown}
                           allOptions={config}
+                          sessionModel={props.sessionModel}
                           disabled={!props.online || !!blocked}
                           onSelectConfig={(optionId, value) =>
                             void setConfig(props.sessionId, optionId, value).catch((error: unknown) =>
@@ -1219,28 +1223,24 @@ const MENU_CATEGORY_ORDER = { model: 0, mode: 1, effort: 2, model_config: 3, oth
 function ConfigPillMenu({
   options,
   allOptions,
+  sessionModel,
   disabled = false,
   onSelectConfig,
   onMoreSettings,
 }: {
   options: SessionConfigOption[];
   allOptions: SessionConfigOption[];
+  sessionModel?: string;
   disabled?: boolean;
   onSelectConfig: (optionId: string, value: string) => void;
   onMoreSettings: () => void;
 }) {
   const { locale, pick } = useLocale();
-  const model = options.find((option) => option.category === "model");
-  const effort = options.find((option) => option.category === "effort");
-  const mode = options.find((option) => option.category === "mode" && !isToggle(option));
+  const effectiveOptions = allOptions.length > 0 ? allOptions : options;
+  const mode = effectiveOptions.find((option) => option.category === "mode" && !isToggle(option));
   const risky = !!mode && isRisky(mode.current);
   const on = options.filter((option) => isToggle(option) && option.current === "on");
-  const words = [
-    model ? modelChipLabel(model, locale) : mode ? valueLabel(mode, mode.current, locale) : undefined,
-    effort ? valueLabel(effort, effort.current, locale) : undefined,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const words = formatComposerConfigSummary(effectiveOptions, locale, sessionModel);
   const label = options.map((option) => `${optionLabel(option, locale)}：${valueLabel(option, option.current, locale)}`).join("，");
 
   const { menuActions, handlers } = useMemo(() => {
