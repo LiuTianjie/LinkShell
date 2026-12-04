@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { commandDetail, commandQuery, matchCommands, normalizeCommandText, offeredCommands, parseCommand, sessionCommands, type Command } from "@/lib/commands";
+import type { SessionConfigOption } from "@linkshell/wire";
+import {
+  commandDetail,
+  commandQuery,
+  matchCommands,
+  normalizeCommandText,
+  offeredCommands,
+  parseCommand,
+  resolveSlashExecution,
+  sessionCommands,
+  type Command,
+} from "@/lib/commands";
 
 const command = (name: string, description = ""): Command => ({ name, description });
 const names = (commands: Command[]) => commands.map((entry) => entry.name);
@@ -45,7 +56,7 @@ describe("mobile command entry", () => {
 
   it("offers useful local controls before the native list arrives", () => {
     for (const agent of ["codex", "claude"]) {
-      expect(names(sessionCommands(agent, [], []))).toEqual(expect.arrayContaining(["help", "settings", "diff", "new", "rename"]));
+      expect(names(sessionCommands(agent, [], []))).toEqual(expect.arrayContaining(["help", "settings", "diff", "new", "rename", "fork", "stop", "context", "status"]));
       expect(names(sessionCommands(agent, [], []))).not.toContain("goal");
     }
   });
@@ -56,12 +67,92 @@ describe("mobile command entry", () => {
     expect(sessionCommands("gemini", [], []).some((entry) => entry.action === "side")).toBe(false);
   });
 
-  it("keeps remote Claude commands and maps reported settings to controls without duplicates", () => {
+  it("keeps remote Claude commands and maps reported settings to unified thick-core controls without duplicates", () => {
     const native = ["mcp", "output-style", "config", "reload-skills", "goal", "model", "fork"].map((name) => command(name));
     const list = sessionCommands("claude", native, [{ id: "model", name: "Model", category: "model", current: "sonnet", values: [{ value: "sonnet", name: "Sonnet" }] }]);
     expect(names(list)).toEqual(expect.arrayContaining(names(native)));
-    expect(list.filter((entry) => entry.name === "model")).toEqual([expect.objectContaining({ action: "settings", optionId: "model" })]);
-    expect(list.find((entry) => entry.name === "fork")?.action).toBeUndefined();
+    expect(list.filter((entry) => entry.name === "model")).toEqual([expect.objectContaining({ action: "set_config", optionId: "model" })]);
+    expect(list.find((entry) => entry.name === "fork")?.action).toBe("fork");
     expect(list.find((entry) => entry.name === "goal")?.action).toBe("goal");
+  });
+
+  it("rejects invalid arguments to local/config slash commands instead of falling through to sessions.prompt (A.4)", () => {
+    const config: SessionConfigOption[] = [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        current: "sonnet",
+        values: [
+          { value: "sonnet", name: "Sonnet" },
+          { value: "opus", name: "Opus" },
+        ],
+      },
+      {
+        id: "mode",
+        name: "Mode",
+        category: "mode",
+        current: "default",
+        values: [
+          { value: "default", name: "Default" },
+          { value: "plan", name: "Plan" },
+        ],
+      },
+      {
+        id: "effort",
+        name: "Effort",
+        category: "effort",
+        current: "medium",
+        values: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+        ],
+      },
+    ];
+    const commands = sessionCommands("claude", [], config);
+
+    expect(resolveSlashExecution({ text: "/model typo", commands, config, agent: "claude", locale: "zh" })).toMatchObject({
+      kind: "error",
+      code: "invalid_option_value",
+      validValues: ["sonnet", "opus"],
+    });
+    expect(resolveSlashExecution({ text: "/permissions bogus", commands, config, agent: "claude", locale: "zh" })).toMatchObject({
+      kind: "error",
+      code: "invalid_option_value",
+      validValues: ["default", "plan"],
+    });
+    expect(resolveSlashExecution({ text: "/effort extreme", commands, config, agent: "claude", locale: "zh" })).toMatchObject({
+      kind: "error",
+      code: "invalid_option_value",
+    });
+    expect(resolveSlashExecution({ text: "/fork extra args", commands, config, agent: "claude", locale: "zh" })).toMatchObject({
+      kind: "error",
+      code: "unexpected_args",
+    });
+    expect(resolveSlashExecution({ text: "/new extra", commands, config, agent: "claude", locale: "zh" })).toMatchObject({
+      kind: "error",
+      code: "unexpected_args",
+    });
+
+    // Valid invocations work cleanly (including full-width IME slash and `/plan <prompt>`).
+    expect(resolveSlashExecution({ text: "／model opus", commands, config, agent: "claude", locale: "zh" })).toMatchObject({
+      kind: "execute",
+      action: "set_config",
+      optionId: "model",
+      resolvedValue: "opus",
+    });
+    expect(resolveSlashExecution({ text: "/model", commands, config, agent: "claude", locale: "zh" })).toMatchObject({
+      kind: "execute",
+      action: "settings",
+      optionId: "model",
+    });
+    expect(resolveSlashExecution({ text: "/plan refactor auth", commands, config, agent: "claude", locale: "zh" })).toMatchObject({
+      kind: "execute",
+      action: "set_config",
+      optionId: "mode",
+      resolvedValue: "plan",
+      followUpPrompt: "refactor auth",
+    });
   });
 });

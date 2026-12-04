@@ -1,8 +1,10 @@
-import { MACHINE_METRICS_HISTORY_LIMIT, MACHINE_METRICS_INTERVAL_MS, RpcError, RPC_METHOD_NOT_FOUND, type MachineMetrics } from "@linkshell/wire";
+import { hasHostFeature, isFeatureUnsupportedError } from "@linkshell/client-core";
+import { MACHINE_METRICS_HISTORY_LIMIT, MACHINE_METRICS_INTERVAL_MS, type MachineMetrics } from "@linkshell/wire";
 import { useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useState } from "react";
 import { AppState } from "react-native";
 import { useClient, useConnection } from "./client";
+import { describeActionError } from "./locale";
 
 interface MetricsState {
   computer: string;
@@ -16,12 +18,11 @@ interface MetricsState {
 export function useMachineMetrics() {
   const { link, computer } = useConnection();
   const status = useClient((state) => state.status);
-  const protocol = useClient((state) => state.machine?.protocol);
+  const supported = useClient((state) => hasHostFeature(state.machine, "machineMetrics"));
   const [focused, setFocused] = useState(false);
   const [foreground, setForeground] = useState(AppState.currentState === "active");
   const [revision, setRevision] = useState(0);
   const [state, setState] = useState<MetricsState>({ computer: computer.key, history: [] });
-  const supported = (protocol ?? 0) >= 3;
   useFocusEffect(useCallback(() => { setFocused(true); return () => setFocused(false); }, []));
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (next) => setForeground(next === "active"));
@@ -41,8 +42,8 @@ export function useMachineMetrics() {
         setState({ computer: computer.key, metrics, history });
       } catch (reason) {
         if (disposed) return;
-        const unsupported = reason instanceof RpcError && (reason.code === RPC_METHOD_NOT_FOUND || reason.appCode === "not_supported" || reason.appCode === "host_outdated");
-        setState({ computer: computer.key, history: [], unsupported, error: reason instanceof Error ? reason.message : String(reason) });
+        const unsupported = isFeatureUnsupportedError(reason);
+        setState({ computer: computer.key, history: [], unsupported, error: describeActionError(reason) });
         if (unsupported) return;
       }
       if (!disposed) timer = setTimeout(() => void poll(), MACHINE_METRICS_INTERVAL_MS);

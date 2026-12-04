@@ -1,6 +1,12 @@
 import { WebView } from "react-native-webview";
-import { isHtmlPath, staticHtmlPreview, parentDirectory } from "@linkshell/client-core";
-import { RpcError } from "@linkshell/wire";
+import {
+  appendFileChunk,
+  FileChangedWhileReadingError,
+  isHtmlPath,
+  parentDirectory,
+  staticHtmlPreview,
+  type FileReadResult,
+} from "@linkshell/client-core";
 import * as Clipboard from "expo-clipboard";
 import { Image } from "expo-image";
 import { Stack, router, useLocalSearchParams } from "expo-router";
@@ -18,6 +24,7 @@ import { HeaderActions, useHeaderTitleWidth, type HeaderMenuItem } from "@/compo
 import { ScrollableState } from "@/components/scrollable-state";
 import { Markdown } from "@/components/markdown";
 import { EmptyState, LoadingState } from "@/components/state-views";
+import { errorCode } from "@/lib/action-error";
 import { deleteConfirmCopy, renameTargetPath } from "@/lib/file-actions";
 import { describeActionError } from "@/lib/locale";
 import { useConnection, useClient } from "@/lib/client";
@@ -27,18 +34,30 @@ import { LinkBase } from "@/lib/links";
 import { colors } from "@/theme/colors";
 import { mono, type } from "@/theme/type";
 
-type Loaded = {
-  path: string;
-  size: number;
-  modifiedAt: number;
-  kind: "text" | "image" | "binary";
-  text?: string;
-  data?: string;
-  mimeType?: string;
-  /** Text: more of the file follows what is loaded. */
-  truncated: boolean;
-  nextOffset?: number;
-};
+type Loaded = FileReadResult;
+
+export type FileChunkMergeResult =
+  | { status: "appended"; file: FileReadResult }
+  | { status: "changed" };
+
+/**
+ * Merges a subsequent paginated `fs.read` chunk using `@linkshell/client-core`'s revision guard (F1).
+ * Never stitches two different file versions together when the file changed on disk mid-read.
+ */
+export function mergeFilePreviewChunk(
+  current: FileReadResult,
+  chunk: FileReadResult,
+  expectedOffset: number,
+): FileChunkMergeResult {
+  try {
+    return { status: "appended", file: appendFileChunk(current, chunk, expectedOffset) };
+  } catch (reason) {
+    if (reason instanceof FileChangedWhileReadingError) {
+      return { status: "changed" };
+    }
+    throw reason;
+  }
+}
 
 const MARKDOWN = /\.(md|mdx|markdown)$/i;
 const LINE_HEIGHT = 19;
@@ -54,10 +73,37 @@ function atLimit(file: Loaded): boolean {
 }
 
 /** The end of a file that goes on: load the next part, or say why there is no more. */
-function MoreRow({ file, state, onPress }: { file: Loaded; state: "idle" | "loading" | "failed"; onPress: () => void }) {
+function MoreRow({
+  file,
+  state,
+  onPress,
+  onReload,
+}: {
+  file: Loaded;
+  state: "idle" | "loading" | "failed" | "changed";
+  onPress: () => void;
+  onReload: () => void;
+}) {
   const width = useContentWidth();
-  if (!file.truncated) return null;
+  if (!file.truncated && state !== "changed") return null;
   const note = { color: colors.secondaryLabel, textAlign: "center" } as const;
+  if (state === "changed") {
+    return (
+      <Pressable
+        onPress={onReload}
+        accessibilityRole="button"
+        accessibilityLabel="重新加载文件"
+        style={{ width, alignItems: "center", gap: 3, paddingHorizontal: 16, paddingVertical: 14 }}
+      >
+        <Text style={[type.subhead, { color: colors.waiting, fontWeight: "600" }]}>
+          文件已更新，点按重新加载
+        </Text>
+        <Text style={[type.caption, note]}>
+          读取期间文件内容发生了变化，已停止拼接旧版本
+        </Text>
+      </Pressable>
+    );
+  }
   if (atLimit(file)) {
     return (
       // Stay within the current pane beside lines that run past it.
@@ -195,8 +241,10 @@ export function FileContent({
   const insets = usePageInsets();
   const [currentPath, setCurrentPath] = useState(path);
   const [file, setFile] = useState<Loaded | null>(null);
+  const fileRef = useRef<Loaded | null>(null);
+  fileRef.current = file;
   const [error, setError] = useState<{ message: string; tooLarge: boolean } | null>(null);
-  const [more, setMore] = useState<"idle" | "loading" | "failed">("idle");
+  const [more, setMore] = useState<"idle" | "loading" | "failed" | "changed">("idle");
   const [htmlSourcePath, setHtmlSourcePath] = useState<string>();
   const html = useMemo(() => !line && htmlSourcePath !== currentPath && file?.path === currentPath && file.kind === "text" && isHtmlPath(currentPath) ? { html: staticHtmlPreview(file.text ?? "") } : undefined, [file, currentPath, htmlSourcePath, line]);
   const target = line ? Number(line) : undefined;
@@ -226,7 +274,7 @@ export function FileContent({
       .catch((reason: unknown) => {
         if (!open.current || request !== generation.current) return;
         // Too big for a phone: the computer says so, with the size.
-        const tooLarge = reason instanceof RpcError && reason.appCode === "too_large";
+        const tooLarge = errorCode(reason) === "too_large";
         setError({ message: describeActionError(reason), tooLarge });
       });
     return () => {
@@ -240,24 +288,43 @@ export function FileContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only the link coming back retries; a failure while online waits for the button.
   }, [online]);
 
+  const reload = useCallback(() => {
+    haptics.selection();
+    setAttempt((value) => value + 1);
+  }, []);
+
   const loadMore = useCallback(() => {
-    if (!file || file.kind !== "text" || !file.truncated || file.nextOffset === undefined || atLimit(file) || more === "loading") return;
+    if (!file || file.kind !== "text" || !file.truncated || file.nextOffset === undefined || atLimit(file) || more === "loading" || more === "changed") return;
     const offset = file.nextOffset;
     setMore("loading");
     const request = generation.current;
     link.call("fs.read", { path: currentPath, offset, maxBytes: Math.min(PART, MAX_TEXT - offset) }, 20_000).then(
       (part) => {
         if (!open.current || request !== generation.current) return;
-        setFile((current) =>
-          current && current.nextOffset === offset
-            ? { ...current, text: (current.text ?? "") + (part.text ?? ""), truncated: part.truncated, nextOffset: part.nextOffset }
-            : current,
-        );
+        const current = fileRef.current;
+        if (!current || current.nextOffset !== offset) {
+          setMore("idle");
+          return;
+        }
+        const merged = mergeFilePreviewChunk(current, part, offset);
+        if (merged.status === "changed") {
+          setMore("changed");
+          Alert.alert(
+            "文件内容已更新",
+            "读取期间该文件在电脑上发生了变化，已停止拼接旧内容。是否从头重新加载？",
+            [
+              { text: "稍后", style: "cancel" },
+              { text: "重新加载", onPress: reload },
+            ],
+          );
+          return;
+        }
+        setFile(merged.file);
         setMore("idle");
       },
       () => open.current && request === generation.current && setMore("failed"),
     );
-  }, [file, link, more, currentPath]);
+  }, [file, link, more, currentPath, reload]);
 
   // A link to a line further down than the first part reaches: keep loading up to it.
   const lineCount = useMemo(() => (target && file?.text ? file.text.split("\n").length : 0), [target, file?.text]);
@@ -268,7 +335,7 @@ export function FileContent({
   const name = baseName(currentPath);
   const markdown = MARKDOWN.test(currentPath);
   const directory = parentDirectory(currentPath);
-  const footer = file ? <MoreRow file={file} state={more} onPress={loadMore} /> : undefined;
+  const footer = file ? <MoreRow file={file} state={more} onPress={loadMore} onReload={reload} /> : undefined;
 
   const submitRename = useCallback(
     async (nextName: string) => {
@@ -430,7 +497,7 @@ export function FileContent({
       />
       </>}
       {savable ? saving.strip : null}
-      {editing ? <AcpFileEditor path={currentPath} onClose={() => { setEditing(false); void link.call("fs.read", { path: currentPath, maxBytes: PART }).then(setFile).catch(() => {}); }} /> : error ? (
+      {editing ? <AcpFileEditor path={currentPath} onClose={() => { setEditing(false); setAttempt((value) => value + 1); }} /> : error ? (
         <ScrollableState>
           {error.tooLarge ? (
             <EmptyState icon={{ sf: "doc.badge.ellipsis", md: "draft" }} title={error.message} message="可以保存到手机后用别的 App 打开。" action={saving.busy ? undefined : { title: "保存到文件", onPress: saving.save }} />

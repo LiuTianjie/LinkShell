@@ -1,20 +1,142 @@
+import {
+  restoreDraftFromBlocks,
+  type ComposerAttachmentInput,
+  type PendingSubmission,
+  type RestoredAttachment,
+} from "@linkshell/client-core";
+import type { ContentBlock } from "@linkshell/wire";
+import { Buffer } from "buffer";
 import { createStore } from "zustand/vanilla";
 
 export interface DraftAttachment {
-  kind?: "image" | "audio" | "resource";
+  id?: string;
+  kind?: "image" | "audio" | "resource" | "resource_link";
   name?: string;
+  size?: number;
+  isText?: boolean;
   text?: string;
   uri: string;
   mimeType: string;
   data: string;
+  uploadedPath?: string;
 }
 
 export interface ComposerDraft {
   text: string;
   attachments: DraftAttachment[];
+  pendingSubmission?: PendingSubmission;
 }
 
 export const EMPTY_DRAFT: ComposerDraft = { text: "", attachments: [] };
+
+/** Computes the decoded byte length of a base64 payload without allocating a decoded buffer. */
+export function base64ByteLength(base64: string): number {
+  const clean = base64.replace(/\s+/g, "");
+  if (!clean) return 0;
+  const padding = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+}
+
+/** Converts a mobile `DraftAttachment` into `@linkshell/client-core`'s canonical `ComposerAttachmentInput`. */
+export function draftAttachmentToInput(
+  attachment: DraftAttachment,
+  fallbackIndex = 0,
+): ComposerAttachmentInput {
+  const id = attachment.id ?? `${attachment.kind ?? "image"}:${attachment.uri}:${fallbackIndex}`;
+  const isText = attachment.isText ?? (attachment.kind === "resource" && attachment.text !== undefined);
+  const uploadedPath =
+    attachment.uploadedPath ?? (attachment.kind === "resource_link" ? attachment.uri : undefined);
+  const ext = attachment.mimeType.split("/")[1]?.replace("jpeg", "jpg") ?? "bin";
+  const name =
+    attachment.name ||
+    (uploadedPath
+      ? uploadedPath.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "file"
+      : attachment.kind === "audio"
+        ? `audio-${fallbackIndex + 1}.${ext}`
+        : `image-${fallbackIndex + 1}.${ext}`);
+  const size =
+    attachment.size ??
+    (isText && attachment.text !== undefined
+      ? Buffer.byteLength(attachment.text, "utf8")
+      : base64ByteLength(attachment.data));
+
+  return {
+    id,
+    name,
+    mimeType: attachment.mimeType,
+    size,
+    isText,
+    ...(uploadedPath ? { uploadedPath } : {}),
+    readBase64: async () => {
+      if (attachment.data) return attachment.data;
+      if (attachment.text !== undefined) return Buffer.from(attachment.text, "utf8").toString("base64");
+      return "";
+    },
+    ...(isText && attachment.text !== undefined ? { readText: async () => attachment.text! } : {}),
+  };
+}
+
+let fallbackDraftAttachmentSeq = 0;
+function defaultMintId(): string {
+  fallbackDraftAttachmentSeq += 1;
+  return `draft-att-${fallbackDraftAttachmentSeq}`;
+}
+
+/** Converts a restored attachment from `restoreDraftFromBlocks` back into a mobile `DraftAttachment`. */
+export function restoredAttachmentToDraft(
+  entry: RestoredAttachment,
+  mintId: () => string = defaultMintId,
+): DraftAttachment {
+  if (entry.kind === "image" || entry.kind === "audio") {
+    return {
+      id: mintId(),
+      kind: entry.kind,
+      name: entry.name,
+      size: base64ByteLength(entry.data),
+      isText: false,
+      uri: `data:${entry.mimeType};base64,${entry.data}`,
+      mimeType: entry.mimeType,
+      data: entry.data,
+    };
+  }
+  if (entry.kind === "resource_link") {
+    return {
+      id: mintId(),
+      kind: "resource_link",
+      name: entry.name,
+      size: 0,
+      isText: false,
+      uri: entry.uri,
+      mimeType: entry.mimeType ?? "application/octet-stream",
+      data: "",
+      uploadedPath: entry.uri,
+    };
+  }
+  const isText = entry.text !== undefined;
+  return {
+    id: mintId(),
+    kind: "resource",
+    name: entry.name,
+    size: isText ? Buffer.byteLength(entry.text!, "utf8") : base64ByteLength(entry.blob ?? ""),
+    isText,
+    uri: entry.uri,
+    mimeType: entry.mimeType,
+    data: entry.blob ?? "",
+    ...(isText ? { text: entry.text } : {}),
+  };
+}
+
+/** Restores mobile composer text and all attachment block types (`image`, `audio`, `resource`, `resource_link`). */
+export function restoreComposerDraft(
+  blocks: readonly ContentBlock[],
+  mintId: () => string = defaultMintId,
+): { text: string; attachments: DraftAttachment[] } {
+  const restored = restoreDraftFromBlocks(blocks);
+  return {
+    text: restored.text,
+    attachments: restored.attachments.map((entry) => restoredAttachmentToDraft(entry, mintId)),
+  };
+}
 
 /** Where the words of unsent drafts are kept between launches. */
 export interface DraftStorage {

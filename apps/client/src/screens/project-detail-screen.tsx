@@ -1,5 +1,5 @@
-import { RpcError, type SessionSummary, type WorktreeEntry } from "@linkshell/wire";
-import { groupProjects, projectLocation, sameProjectDirectory } from "@linkshell/client-core";
+import type { SessionSummary, WorktreeEntry } from "@linkshell/wire";
+import { groupProjects, hasHostFeature, projectLocation, sameProjectDirectory } from "@linkshell/client-core";
 import { router, Stack, useIsFocused, useLocalSearchParams } from "expo-router";
 import { useEffect, useMemo, useState } from "react";
 import { Alert, Pressable, ScrollView, StyleSheet, View } from "react-native";
@@ -9,16 +9,56 @@ import { SessionRow } from "@/components/session-row";
 import { TerminalRow } from "@/components/terminal-row";
 import { useTerminals } from "@/lib/terminals";
 import { EmptyState, LoadingState, WaitingForComputer, unreachable } from "@/components/state-views";
+import { errorCode } from "@/lib/action-error";
 import { useActions, useClient, useConnection, useConnectionRecovering, useConnectionStatus } from "@/lib/client";
 import { listComputers, retryComputerDiscovery, useComputerDiscovery, useComputers } from "@/lib/computers";
 import { haptics } from "@/lib/haptics";
 import { baseName, shortPath } from "@/lib/format";
+import { describeActionError } from "@/lib/locale";
 import { useNow } from "@/lib/use-now";
 import { colors } from "@/theme/colors";
 import { type, radius } from "@/theme/type";
 import { useFloatingTabInset } from "@/components/floating-tabs";
 import { HeaderActions } from "@/components/header-actions";
 import { useContentWidth } from "@/lib/content-width";
+
+export interface WorktreeEntryPresentation {
+  state: "clean" | "dirty" | "unknown";
+  label: string;
+  warning: boolean;
+}
+
+/** Formats tri-state worktree status cleanly while remaining compatible with older hosts lacking `entry.state`. */
+export function worktreeEntryPresentation(
+  entry: WorktreeEntry,
+  triStateSupported = true,
+): WorktreeEntryPresentation {
+  if (entry.state === "unknown") {
+    return {
+      state: "unknown",
+      label: entry.stateReason
+        ? `Git 状态未知（已保护）· ${entry.stateReason}`
+        : "Git 状态未知（已保护）",
+      warning: true,
+    };
+  }
+  const parts = [
+    entry.dirty ? "有未提交改动" : null,
+    entry.ahead ? `领先 ${entry.ahead} 个提交` : null,
+  ].filter(Boolean);
+  if (entry.state === "dirty" || (!entry.state && (entry.dirty || entry.ahead > 0))) {
+    return {
+      state: "dirty",
+      label: parts.join(" · "),
+      warning: false,
+    };
+  }
+  return {
+    state: "clean",
+    label: parts.length ? parts.join(" · ") : triStateSupported ? "工作区干净" : "",
+    warning: false,
+  };
+}
 
 /**
  * Worktrees of this project that no session uses any more: what is still in
@@ -28,6 +68,7 @@ function UnusedWorktrees({ source, sessionCount }: { source: string; sessionCoun
   const stacked = useContentWidth() < 480;
   const { listWorktrees, removeWorktree } = useActions();
   const online = useClient((state) => state.status === "online");
+  const triStateSupported = useClient((state) => hasHostFeature(state.machine, "worktreeTriState"));
   const [worktrees, setWorktrees] = useState<WorktreeEntry[]>([]);
   const [removing, setRemoving] = useState<string | null>(null);
 
@@ -49,8 +90,17 @@ function UnusedWorktrees({ source, sessionCount }: { source: string; sessionCoun
     removeWorktree(entry.path, force)
       .then(() => haptics.success())
       .catch((reason: unknown) => {
-        const code = reason instanceof RpcError ? reason.appCode : undefined;
-        if (code === "dirty") {
+        const code = errorCode(reason);
+        if (code === "worktree_unknown") {
+          Alert.alert(
+            "无法确认 Git 状态",
+            `${entry.stateReason ? `${entry.stateReason}\n` : ""}为防止丢失未提交修改，已保留这个 worktree。确认里面没有需要保留的改动后，可以强制删除。`,
+            [
+              { text: "取消", style: "cancel" },
+              { text: "强制删除", style: "destructive", onPress: () => run(entry, true) },
+            ],
+          );
+        } else if (code === "dirty") {
           Alert.alert("里面还有没保存到别处的工作", "未提交的改动或没合并的提交会一起丢掉，无法恢复。", [
             { text: "取消", style: "cancel" },
             { text: "仍然删除", style: "destructive", onPress: () => run(entry, true) },
@@ -59,7 +109,7 @@ function UnusedWorktrees({ source, sessionCount }: { source: string; sessionCoun
           Alert.alert("还有会话在用这个 worktree", "先删除那些会话，再删除它。");
         } else {
           haptics.error();
-          Alert.alert("没能删除", reason instanceof Error ? reason.message : String(reason));
+          Alert.alert("没能删除", describeActionError(reason));
         }
       })
       .finally(() => {
@@ -68,7 +118,19 @@ function UnusedWorktrees({ source, sessionCount }: { source: string; sessionCoun
       });
   };
   const remove = (entry: WorktreeEntry) => {
-    Alert.alert(`删除 worktree「${entry.branch.replace(/^linkshell\//, "")}」？`, "它的目录和分支会一起删除。", [
+    const shortBranch = entry.branch.replace(/^linkshell\//, "");
+    if (entry.state === "unknown") {
+      Alert.alert(
+        `无法确认 worktree「${shortBranch}」的 Git 状态`,
+        `${entry.stateReason ? `${entry.stateReason}\n` : ""}可能包含未提交的改动。普通删除不会自动强制清理，确认后再继续。`,
+        [
+          { text: "取消", style: "cancel" },
+          { text: "尝试删除", style: "destructive", onPress: () => run(entry, false) },
+        ],
+      );
+      return;
+    }
+    Alert.alert(`删除 worktree「${shortBranch}」？`, "它的目录和分支会一起删除。", [
       { text: "取消", style: "cancel" },
       { text: "删除", style: "destructive", onPress: () => run(entry, false) },
     ]);
@@ -79,7 +141,7 @@ function UnusedWorktrees({ source, sessionCount }: { source: string; sessionCoun
       <Text style={[type.footnote, { color: colors.tertiaryLabel, paddingHorizontal: 4 }]}>未使用的 worktree</Text>
       <View style={{ backgroundColor: colors.card, borderRadius: radius.card, borderCurve: "continuous", paddingLeft: 14 }}>
         {worktrees.map((entry, index) => {
-          const state = [entry.dirty ? "有未提交改动" : null, entry.ahead ? `领先 ${entry.ahead} 个提交` : null].filter(Boolean).join(" · ");
+          const presentation = worktreeEntryPresentation(entry, triStateSupported);
           return (
             <View
               key={entry.path}
@@ -96,8 +158,8 @@ function UnusedWorktrees({ source, sessionCount }: { source: string; sessionCoun
               }}
             >
               <BranchTag branch={entry.branch} font={type.subhead} max={26} color={colors.label} />
-              <Text numberOfLines={stacked ? 2 : 1} style={[type.footnote, { flex: stacked ? undefined : 1, color: colors.secondaryLabel }]}>
-                {state}
+              <Text numberOfLines={stacked ? 2 : 1} style={[type.footnote, { flex: stacked ? undefined : 1, color: presentation.warning ? colors.waiting : colors.secondaryLabel }]}>
+                {presentation.label}
               </Text>
               <Pressable
                 onPress={() => remove(entry)}
@@ -230,7 +292,7 @@ export function ProjectDetailScreen() {
         )}
         {nextBefore !== undefined ? <Pressable accessibilityRole="button" disabled={loadingMore || offline} onPress={() => {
           setLoadingMore(true);
-          void loadMoreSessions().catch((error: unknown) => Alert.alert("加载失败", error instanceof Error ? error.message : String(error))).finally(() => setLoadingMore(false));
+          void loadMoreSessions().catch((error: unknown) => Alert.alert("加载失败", describeActionError(error))).finally(() => setLoadingMore(false));
         }} style={{ paddingVertical: 14, alignItems: "center", opacity: loadingMore || offline ? 0.5 : 1 }}><Text style={[type.subhead, { color: colors.accent }]}>{loadingMore ? "正在加载…" : "加载更早的会话"}</Text></Pressable> : null}
         {!generated ? <UnusedWorktrees source={cwd ?? ""} sessionCount={entries.length} /> : null}
       </ScrollView>

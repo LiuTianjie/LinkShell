@@ -1,4 +1,11 @@
-import { isImageResource, presentError, reconnectLabel, reconnectOf, type TimelineItem } from "@linkshell/client-core";
+import {
+  isImageResource,
+  permissionOutcomeOf,
+  presentError,
+  reconnectLabel,
+  reconnectOf,
+  type TimelineItem,
+} from "@linkshell/client-core";
 import type { UserContext } from "@linkshell/wire";
 import * as Clipboard from "expo-clipboard";
 import { memo, useMemo, useState, type ComponentProps } from "react";
@@ -548,6 +555,32 @@ export const DriverChange = memo(function DriverChange({ item }: { item: Of<"dri
   return <CenterPill icon={<Icon sf={copy.sf} md={copy.md} size={13} color={colors.secondaryLabel} />} text={copy.text} />;
 });
 
+export function permissionResultDisplay(item: Pick<Of<"permission-result">, "outcome" | "allowed">) {
+  const outcome = permissionOutcomeOf(item);
+  if (outcome === "allowed") {
+    return {
+      outcome,
+      label: "已允许",
+      sf: "checkmark.shield.fill" as const,
+      md: "verified_user" as const,
+    };
+  }
+  if (outcome === "denied") {
+    return {
+      outcome,
+      label: "已拒绝",
+      sf: "xmark.shield.fill" as const,
+      md: "gpp_bad" as const,
+    };
+  }
+  return {
+    outcome,
+    label: "已关闭（未执行）",
+    sf: "minus.circle" as const,
+    md: "do_not_disturb_on" as const,
+  };
+}
+
 export const PermissionResult = memo(function PermissionResult({ item }: { item: Of<"permission-result"> }) {
   if (item.asked) {
     // Questions the agent asked: what was answered to each, or that they were skipped.
@@ -567,18 +600,18 @@ export const PermissionResult = memo(function PermissionResult({ item }: { item:
       </View>
     );
   }
-  const allowed = item.allowed !== false;
+  const display = permissionResultDisplay(item);
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 26 }}>
       <Icon
-        sf={allowed ? "checkmark.shield.fill" : "xmark.shield.fill"}
-        md={allowed ? "verified_user" : "gpp_bad"}
+        sf={display.sf}
+        md={display.md}
         size={14}
-        // Allowing and refusing are both the user's choice, neither a success nor a failure: grey.
-        color={colors.secondaryLabel}
+        // Allowing, refusing, and unknown closures are neutral records, not success/error badges.
+        color={display.outcome === "closed_unknown" ? colors.tertiaryLabel : colors.secondaryLabel}
       />
       <Text numberOfLines={1} style={[type.footnote, { flex: 1, color: colors.secondaryLabel }]}>
-        {allowed ? "已允许" : "已拒绝"} · {item.title}
+        {display.label} · {item.title}
       </Text>
     </View>
   );

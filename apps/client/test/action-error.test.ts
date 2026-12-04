@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { RpcError } from "@linkshell/wire";
-import { actionErrorText, errorCode } from "@/lib/action-error";
+import { RPC_METHOD_NOT_FOUND, RpcError } from "@linkshell/wire";
+import { actionErrorText, errorCode, isFeatureUnsupportedError } from "@/lib/action-error";
 
 describe("actionErrorText", () => {
   it("never shows the RPC method or its limit for a timeout or a dropped connection", () => {
@@ -19,6 +19,23 @@ describe("actionErrorText", () => {
     expect(actionErrorText(host, "zh")).toBe("找不到文件夹：/tmp/gone");
     expect(errorCode(host)).toBe("not_found");
     expect(actionErrorText(RpcError.app("offline", "没有连上电脑"), "ja")).toContain("PC");
+  });
+
+  it("localizes structured v5 AppErrorCode values and detects unsupported features", () => {
+    const methodMissing = new RpcError(RPC_METHOD_NOT_FOUND, "Method not found");
+    const outdated = RpcError.app("host_outdated", "old");
+    const notSupported = RpcError.app("not_supported", "no");
+
+    expect(isFeatureUnsupportedError(methodMissing)).toBe(true);
+    expect(isFeatureUnsupportedError(outdated)).toBe(true);
+    expect(isFeatureUnsupportedError(notSupported)).toBe(true);
+    expect(isFeatureUnsupportedError(RpcError.app("not_found", "missing"))).toBe(false);
+
+    expect(actionErrorText(methodMissing, "en")).toContain("older");
+    expect(actionErrorText(RpcError.app("handoff_timeout", ""), "zh")).toContain("接管");
+    expect(actionErrorText(RpcError.app("policy_incompatible", ""), "en")).toContain("launch restrictions");
+    expect(actionErrorText(RpcError.app("worktree_unknown", ""), "ja")).toContain("Worktree");
+    expect(actionErrorText(RpcError.app("busy", "too many"), "en", { context: "unlock" })).toContain("Too many attempts");
   });
 
   it("has something to say when the failure carries no words", () => {

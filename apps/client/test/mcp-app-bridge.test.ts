@@ -8,9 +8,11 @@ import {
   isMcpAppsCapable,
   isSafeExternalUrl,
   MCP_APP_PROTOCOL,
+  MCP_APP_SUPPORTED_VERSIONS,
   McpAppBridgeController,
   mcpAppTabId,
   mcpContentBlocks,
+  negotiateMcpAppProtocolVersion,
   parseMcpBridgeEnvelope,
 } from "../src/lib/mcp-app";
 
@@ -209,6 +211,87 @@ describe("MCP App sandbox, CSP, and JSON-RPC bridge", () => {
 
     await bridge.receive(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "unknown/method" }));
     expect(lastDelivered().error?.code).toBe(-32601);
+
+    bridge.dispose();
+  });
+
+  it("enforces strict SEP-1865 ui/initialize protocol version negotiation without echoing unknown versions (M1)", async () => {
+    const scripts: string[] = [];
+    const onProtocolMismatch = vi.fn();
+    const bridge = new McpAppBridgeController(
+      (script) => scripts.push(script),
+      {
+        callTool: vi.fn(async () => ({})),
+        readResource: vi.fn(async () => ({})),
+        openLink: vi.fn(),
+        onProtocolMismatch,
+        ready: vi.fn(),
+      },
+      {
+        theme: "light",
+        displayMode: "fullscreen",
+        availableDisplayModes: ["fullscreen"],
+        platform: "mobile",
+        locale: "en",
+      },
+    );
+
+    const lastDelivered = () => {
+      const script = scripts[scripts.length - 1]!;
+      const match = /__linkshellMcpDeliver\((.+)\); true;$/.exec(script);
+      return JSON.parse(match![1]!) as { id?: number; result?: { protocolVersion?: string } };
+    };
+
+    expect(MCP_APP_SUPPORTED_VERSIONS).toEqual(["2026-01-26"]);
+    expect(negotiateMcpAppProtocolVersion("2026-01-26")).toEqual({
+      protocolVersion: "2026-01-26",
+      matched: true,
+      requested: "2026-01-26",
+    });
+    expect(negotiateMcpAppProtocolVersion("2099-01-01")).toEqual({
+      protocolVersion: "2026-01-26",
+      matched: false,
+      requested: "2099-01-01",
+    });
+
+    // Supported version matches cleanly without mismatch callback.
+    await bridge.receive(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "ui/initialize",
+        params: { protocolVersion: "2026-01-26" },
+      }),
+    );
+    expect(lastDelivered().result?.protocolVersion).toBe("2026-01-26");
+    expect(bridge.negotiation).toEqual({
+      protocolVersion: "2026-01-26",
+      matched: true,
+      requested: "2026-01-26",
+    });
+    expect(onProtocolMismatch).not.toHaveBeenCalled();
+
+    // Unknown requested version is NEVER echoed verbatim; host replies with its supported version and signals mismatch.
+    await bridge.receive(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "ui/initialize",
+        params: { protocolVersion: "2099-05-01" },
+      }),
+    );
+    expect(lastDelivered().result?.protocolVersion).toBe("2026-01-26");
+    expect(lastDelivered().result?.protocolVersion).not.toBe("2099-05-01");
+    expect(bridge.negotiation).toEqual({
+      protocolVersion: "2026-01-26",
+      matched: false,
+      requested: "2099-05-01",
+    });
+    expect(onProtocolMismatch).toHaveBeenCalledWith({
+      protocolVersion: "2026-01-26",
+      matched: false,
+      requested: "2099-05-01",
+    });
 
     bridge.dispose();
   });

@@ -1,30 +1,97 @@
-import { useMemo } from "react";
-import { Alert } from "react-native";
-import { router } from "expo-router";
+import {
+  computeSubmissionFingerprint,
+  resolveSlashExecution,
+  resolveSubmissionId,
+  type PendingSubmission,
+} from "@linkshell/client-core";
 import type { ContentBlock, SessionConfigOption } from "@linkshell/wire";
+import { randomUUID } from "expo-crypto";
+import { router } from "expo-router";
+import { useEffect, useMemo, useRef } from "react";
+import { Alert } from "react-native";
 import { useActions, useClient } from "./client";
-import { parseCommand, sessionCommands } from "./commands";
+import { sessionCommands } from "./commands";
+import { modelChipLabel } from "./labels";
+import { useLocale } from "./locale";
 
 const NO_COMMANDS: { name: string; description: string }[] = [];
 const NO_CONFIG: SessionConfigOption[] = [];
 
-/** Both typed commands and the picker resolve against the same live catalog. */
+/** Both typed commands and the picker resolve against the same live catalog from `@linkshell/client-core`. */
 export function useSessionCommands(id: string, openSide?: (sideId?: string) => void) {
+  const { locale, pick } = useLocale();
   const session = useClient((state) => state.sessions[id]);
   const view = useClient((state) => state.views[id]);
   const actions = useActions();
   const native = view?.commands ?? NO_COMMANDS;
   const config = view?.config ?? NO_CONFIG;
   const side = useClient((state) => !!state.machine?.agents.find((agent) => agent.id === session?.agent)?.capabilities.side);
-  const commands = useMemo(() => sessionCommands(session?.agent ?? "", native, config, side), [session?.agent, native, config, side]);
+  const commands = useMemo(
+    () => sessionCommands(session?.agent ?? "", native, config, side, locale),
+    [session?.agent, native, config, side, locale],
+  );
+  const pendingSubmissionRef = useRef<PendingSubmission | undefined>(undefined);
+  useEffect(() => {
+    pendingSubmissionRef.current = undefined;
+  }, [id]);
 
-  const send = async (content: ContentBlock[], steer = false) => {
+  const sendPrompt = async (
+    blocks: ContentBlock[],
+    options?: { now?: boolean; steer?: boolean; clientMessageId?: string },
+  ) => {
+    const resolved = options?.clientMessageId
+      ? {
+          submission: {
+            clientMessageId: options.clientMessageId,
+            fingerprint: computeSubmissionFingerprint(blocks),
+            createdAt: Date.now(),
+          },
+          reused: false,
+        }
+      : resolveSubmissionId(pendingSubmissionRef.current, blocks, randomUUID);
+    pendingSubmissionRef.current = resolved.submission;
+    const delivery = await actions.send(id, blocks, {
+      ...(options?.now ? { now: true } : {}),
+      ...(options?.steer ? { steer: true } : {}),
+      clientMessageId: resolved.submission.clientMessageId,
+    });
+    if (delivery !== "failed") {
+      pendingSubmissionRef.current = undefined;
+    }
+    return delivery;
+  };
+
+  const send = async (content: ContentBlock[], steer = false, clientMessageId?: string) => {
     const text = content.length === 1 && content[0]?.type === "text" ? content[0].text : undefined;
-    const parsed = text ? parseCommand(text) : undefined;
-    const command = parsed && commands.find((entry) => entry.name === parsed.name);
-    if (!parsed || !command?.action || !session) return actions.send(id, content, steer ? { steer: true } : session?.agent === "codex" && parsed && ["status", "mcp", "apps", "ps", "stop"].includes(parsed.name) ? { now: true } : undefined);
-    const args = parsed.args;
-    switch (command.action) {
+    if (!text || !session) {
+      return sendPrompt(content, { steer: steer || undefined, clientMessageId });
+    }
+
+    const resolution = resolveSlashExecution({
+      text,
+      commands,
+      config,
+      agent: session.agent,
+      locale,
+      codexNativeStatus: true,
+    });
+
+    if (resolution.kind === "error") {
+      throw new Error(resolution.message);
+    }
+
+    if (resolution.kind === "passthrough") {
+      const effectiveContent: ContentBlock[] =
+        resolution.text === text ? content : [{ type: "text", text: resolution.text }];
+      return sendPrompt(effectiveContent, {
+        steer: steer || undefined,
+        now: !steer && resolution.immediate ? true : undefined,
+        clientMessageId,
+      });
+    }
+
+    const args = resolution.args;
+    switch (resolution.action) {
       case "commands":
         router.push({ pathname: "/session/[id]/commands", params: { id } });
         break;
@@ -32,28 +99,18 @@ export function useSessionCommands(id: string, openSide?: (sideId?: string) => v
         router.push({ pathname: "/session/[id]/agents", params: { id } });
         break;
       case "goal":
-        if (args && args !== "edit") return actions.send(id, content, { now: true });
         router.push({ pathname: "/session/[id]/goal", params: { id } });
         break;
-      case "settings": {
-        const option = config.find((entry) => entry.id === command.optionId);
-        if (command.name === "plan" && !args && option) {
-          await actions.setConfig(id, option.id, option.id === "plan" ? "on" : "plan");
-          break;
+      case "settings":
+        router.push({ pathname: "/session/[id]/settings", params: { id, option: resolution.optionId } });
+        break;
+      case "set_config": {
+        if (resolution.optionId && resolution.resolvedValue) {
+          await actions.setConfig(id, resolution.optionId, resolution.resolvedValue);
         }
-        if (!args || !option) {
-          router.push({ pathname: "/session/[id]/settings", params: { id, option: command.optionId } });
-          break;
+        if (resolution.followUpPrompt) {
+          return sendPrompt([{ type: "text", text: resolution.followUpPrompt }], { clientMessageId });
         }
-        const value = option.values.find((entry) => entry.value.toLowerCase() === args.toLowerCase() || entry.name.toLowerCase() === args.toLowerCase());
-        if (!value) {
-          if (command.name === "plan") {
-            await actions.setConfig(id, option.id, option.id === "plan" ? "on" : "plan");
-            return actions.send(id, [{ type: "text", text: args }]);
-          }
-          throw new Error(`可选值：${option.values.map((entry) => entry.value).join("、")}`);
-        }
-        await actions.setConfig(id, option.id, value.value);
         break;
       }
       case "changes":
@@ -71,22 +128,54 @@ export function useSessionCommands(id: string, openSide?: (sideId?: string) => v
         else router.push({ pathname: "/rename", params: { id } });
         break;
       case "new": {
-        if (args) throw new Error("请先新建会话，再输入消息");
         const created = await actions.createSession({ agent: session.agent, cwd: session.cwd });
         router.push({ pathname: "/session/[id]", params: { id: created.id } });
         break;
       }
       case "fork": {
-        if (args) throw new Error("/fork 不需要参数，请在分叉后的会话中继续");
         const created = await actions.forkSession(id);
         router.push({ pathname: "/session/[id]", params: { id: created.id } });
         break;
       }
+      case "stop":
+        await actions.cancel(id);
+        break;
       case "context": {
         const usage = view?.usage;
-        Alert.alert("上下文占用", usage?.contextWindow ? `${usage.usedTokens ?? 0} / ${usage.contextWindow} tokens` : "Agent 尚未报告上下文用量");
+        Alert.alert(
+          pick({ zh: "上下文占用", en: "Context Usage", ja: "コンテキスト使用量" }),
+          usage?.contextWindow
+            ? `${usage.usedTokens ?? 0} / ${usage.contextWindow} tokens`
+            : pick({
+                zh: "Agent 尚未报告上下文用量",
+                en: "The agent has not reported context usage yet.",
+                ja: "エージェントからコンテキスト使用量がまだ報告されていません。",
+              }),
+        );
         break;
       }
+      case "status": {
+        const modelOption = config.find((entry) => entry.category === "model");
+        const usage = view?.usage;
+        const lines = [
+          `${pick({ zh: "目录", en: "Folder", ja: "フォルダ" })}：${session.cwd}`,
+          ...(modelOption
+            ? [`${pick({ zh: "模型", en: "Model", ja: "モデル" })}：${modelChipLabel(modelOption, locale)}`]
+            : []),
+          ...(usage?.contextWindow
+            ? [
+                `${pick({ zh: "上下文", en: "Context", ja: "コンテキスト" })}：${usage.usedTokens ?? 0} / ${usage.contextWindow} tokens`,
+              ]
+            : []),
+        ];
+        Alert.alert(
+          pick({ zh: "会话状态", en: "Session Status", ja: "セッション状態" }),
+          lines.join("\n"),
+        );
+        break;
+      }
+      case "clear_draft":
+        break;
     }
     return "handled" as const;
   };

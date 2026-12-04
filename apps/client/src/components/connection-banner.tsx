@@ -1,5 +1,4 @@
-import { translateSocketError } from "@linkshell/client-core";
-import { HOST_PROTOCOL } from "@linkshell/wire";
+import { isHostOutdated, translateSocketError } from "@linkshell/client-core";
 import { router } from "expo-router";
 import { ActivityIndicator, Pressable, StyleSheet, View } from "react-native";
 import { Text } from "@/components/fixed-text";
@@ -75,8 +74,8 @@ export function ConnectionBanner() {
   const detail = useClient((state) => state.statusDetail);
   const formattedDetail = formatConnectionDetail(detail);
   const { link } = useConnection();
-  // An absent revision is a host from before revisions: older than this app either way.
-  const outdated = useClient((state) => !!state.machine && (state.machine.protocol ?? 0) < HOST_PROTOCOL);
+  // Non-blocking upgrade notice whenever an unlocked host lags behind `HOST_PROTOCOL` (v5).
+  const outdated = useClient((state) => isHostOutdated(state.machine));
   const hairline = StyleSheet.hairlineWidth ?? 0.5;
   const cardBorder = { borderWidth: hairline, borderColor: colors.separator };
   if (status === "online" && outdated) {

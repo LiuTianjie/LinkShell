@@ -1,11 +1,31 @@
-import type { PendingPermission, QueueEntry } from "@linkshell/client-core";
+import {
+  attachmentsNeedUpload,
+  buildPromptContentBlocks,
+  hasHostFeature,
+  isUtf8TextBytes,
+  MAX_ATTACHMENT_BYTES,
+  MAX_INLINE_BYTES,
+  requireHostFeature,
+  resolveSubmissionId,
+  UPLOAD_TIMEOUT_MS,
+  validateAttachmentSize,
+  type PendingPermission,
+  type PendingSubmission,
+  type QueueEntry,
+} from "@linkshell/client-core";
 import type { AgentInfo, ContentBlock, ProjectFileEntry, QuestionAnswer, SessionConfigOption, SessionDriver } from "@linkshell/wire";
+import { randomUUID } from "expo-crypto";
 import { Image } from "expo-image";
 import * as ImagePicker from "expo-image-picker";
 import * as DocumentPicker from "expo-document-picker";
 import { File, Paths } from "expo-file-system";
 import { Buffer } from "buffer";
-import type { DraftAttachment } from "@/lib/composer-drafts";
+import {
+  base64ByteLength,
+  draftAttachmentToInput,
+  restoreComposerDraft,
+  type DraftAttachment,
+} from "@/lib/composer-drafts";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, View, type LayoutChangeEvent } from "react-native";
 import { Text, TextInput } from "@/components/fixed-text";
@@ -16,7 +36,7 @@ import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
 import { useComposerDraft } from "@/lib/use-composer-draft";
 import { useIsFocused } from "expo-router/react-navigation";
 import type { MenuAction } from "@react-native-menu/menu";
-import { useConnection, useActions } from "@/lib/client";
+import { useActions, useClient, useConnection } from "@/lib/client";
 import {
   applyAtMention,
   defaultQuickPrompts,
@@ -25,7 +45,7 @@ import {
   saveCustomQuickPrompts,
   type QuickPromptItem,
 } from "@/lib/coding-ux";
-import { commandDetail, commandQuery, matchCommands, normalizeCommandText } from "@/lib/commands";
+import { commandDetail, commandQuery, matchCommands, normalizeCommandText, type Command } from "@/lib/commands";
 import { haptics } from "@/lib/haptics";
 import { imageMimeType } from "@/lib/image-type";
 import { isRisky, isToggle, modelChipLabel, optionLabel, valueHint, valueLabel } from "@/lib/labels";
@@ -48,7 +68,6 @@ import { QuestionCard } from "./question-card";
 import { UsageRing } from "./usage-ring";
 import { VoiceInputBar } from "./voice-input-bar";
 
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_ATTACHMENTS = 4;
 /** How far the cards' glass shadow reaches past them (pt); the composer's side padding bounds `side`. */
 const CARD_SHADOW = { top: 10, side: 10, bottom: 14 };
@@ -67,7 +86,7 @@ export interface ComposerProps {
   permissions?: PendingPermission[];
   permissionCount: number;
   config: SessionConfigOption[];
-  commands: { name: string; description: string; hint?: string }[];
+  commands: Command[];
   usage?: { usedTokens?: number; contextWindow?: number };
   bottomInset: number;
   accessoryHeight?: number;
@@ -77,7 +96,11 @@ export interface ComposerProps {
   onAutoStartVoiceConsumed?: () => void;
   leadingContent?: ReactNode;
   onLayout?: (event: LayoutChangeEvent) => void;
-  onSend: (content: ContentBlock[], steer?: boolean) => Promise<"started" | "steered" | "queued" | "duplicate" | "failed" | "handled">;
+  onSend: (
+    content: ContentBlock[],
+    steer?: boolean,
+    clientMessageId?: string,
+  ) => Promise<"started" | "steered" | "queued" | "duplicate" | "failed" | "handled">;
   onStop: () => Promise<void>;
   onRespond: (requestId: string, optionId: string) => Promise<void>;
   /** Answers the questions of a pending request. */
@@ -97,16 +120,6 @@ export interface ComposerProps {
 }
 
 type Blocked = { title: string; detail?: string } | null;
-
-/** A picked file's name back from the `attachment:` URI it was sent under. */
-function resourceName(uri: string): string {
-  const name = uri.replace(/^attachment:/, "");
-  try {
-    return decodeURIComponent(name);
-  } catch {
-    return name;
-  }
-}
 
 export function blockedReason(
   props: Pick<ComposerProps, "agent" | "online" | "connecting" | "agentInfo">,
@@ -148,6 +161,11 @@ export function Composer(props: ComposerProps) {
   const { locale, t, pick, speechLocale } = useLocale();
   const { link } = useConnection();
   const { setConfig } = useActions();
+  const machine = useClient((state) => state.machine);
+  const uploadCacheRef = useRef<Map<string, string>>(new Map());
+  const pendingSubmissionRef = useRef<PendingSubmission | undefined>(undefined);
+  const sendingRef = useRef(false);
+  const [sending, setSending] = useState(false);
   const allPermissions = useMemo(
     () => (permissionList?.length ? permissionList : firstPermission ? [firstPermission] : []),
     [permissionList, firstPermission],
@@ -155,6 +173,8 @@ export function Composer(props: ComposerProps) {
   const [permIndex, setPermIndex] = useState(0);
   useEffect(() => {
     setPermIndex(0);
+    uploadCacheRef.current.clear();
+    pendingSubmissionRef.current = undefined;
   }, [props.sessionId]);
   useEffect(() => {
     setPermIndex((current) => (allPermissions.length ? Math.min(current, allPermissions.length - 1) : 0));
@@ -183,14 +203,18 @@ export function Composer(props: ComposerProps) {
   const insertFirst = externalCodex && codexControls?.session === props.sessionId && codexControls.first;
   const desktopDriving = (tier === "handoff" && driver === "desktop") || (externalCodex && codexControls?.session !== props.sessionId);
   const trimmed = text.trim();
-  const canAttachImages = props.agentInfo?.capabilities.images ?? false;
-  const canAttachAudio = props.agentInfo?.capabilities.audio ?? false;
-  const canAttachFiles = props.agentInfo?.capabilities.embeddedContext ?? false;
+  const canUploadFiles = Boolean(props.cwd && hasHostFeature(machine, "fileManage"));
+  const canAttachImages = (props.agentInfo?.capabilities.images ?? false) || canUploadFiles;
+  const canAttachAudio = (props.agentInfo?.capabilities.audio ?? false) || canUploadFiles;
+  const canAttachFiles = (props.agentInfo?.capabilities.embeddedContext ?? false) || canUploadFiles;
   const hasContent = trimmed.length > 0 || attachments.length > 0;
   const input = useRef<TextInput>(null);
   const poseFocused = useRef(false);
   const slashQuery = commandQuery(text);
-  const suggestions = useMemo(() => (slashQuery === undefined ? [] : matchCommands(props.commands, slashQuery)), [props.commands, slashQuery]);
+  const suggestions = useMemo(
+    () => (slashQuery === undefined ? [] : matchCommands(props.commands, slashQuery, locale)),
+    [props.commands, slashQuery, locale],
+  );
   const hasCommands = tier !== "terminal";
 
   // `@file` fuzzy project autocomplete
@@ -266,6 +290,8 @@ export function Composer(props: ComposerProps) {
 
   const addImage = async (camera: boolean) => {
     const options: ImagePicker.ImagePickerOptions = { mediaTypes: ["images"], base64: true, quality: 0.75, allowsMultipleSelection: !camera, selectionLimit: 4 };
+    const maxBytes = canUploadFiles ? MAX_ATTACHMENT_BYTES : MAX_INLINE_BYTES;
+    const limitMb = Math.round(maxBytes / (1024 * 1024));
     try {
       if (camera) {
         const permissionRes = await ImagePicker.requestCameraPermissionsAsync();
@@ -281,8 +307,24 @@ export function Composer(props: ComposerProps) {
       if (result.canceled) return;
       const readable = result.assets.filter((asset) => !!asset.base64);
       const picked = readable
-        .filter((asset) => asset.base64!.length * 0.75 <= MAX_IMAGE_BYTES)
-        .map((asset) => ({ uri: asset.uri, mimeType: imageMimeType(asset.base64!, asset.mimeType), data: asset.base64! }));
+        .map((asset, index): DraftAttachment | null => {
+          const base64 = asset.base64!;
+          const size = base64ByteLength(base64);
+          if (size > maxBytes) return null;
+          const mimeType = imageMimeType(base64, asset.mimeType);
+          const ext = mimeType.split("/")[1]?.replace("jpeg", "jpg") ?? "jpg";
+          return {
+            id: randomUUID(),
+            kind: "image",
+            name: asset.fileName?.trim() || `image-${index + 1}.${ext}`,
+            size,
+            isText: false,
+            uri: asset.uri,
+            mimeType,
+            data: base64,
+          };
+        })
+        .filter((entry): entry is DraftAttachment => entry !== null);
       if (readable.length < result.assets.length) {
         // Not a size problem: the system handed over no data (a photo still in iCloud, say).
         Alert.alert(
@@ -292,11 +334,11 @@ export function Composer(props: ComposerProps) {
       }
       if (picked.length < readable.length) {
         Alert.alert(
-          pick({ zh: "图片超过 5 MB 上限", en: "Image exceeds 5 MB limit", ja: "画像が 5 MB の上限を超えています" }),
+          pick({ zh: `图片超过 ${limitMb} MB 上限`, en: `Image exceeds ${limitMb} MB limit`, ja: `画像が ${limitMb} MB の上限を超えています` }),
           pick({
-            zh: "单张图片不能超过 5 MB，已跳过过大的图片，请压缩或换一张更小的图片。",
-            en: "Each image must be 5 MB or smaller. Oversized images were skipped.",
-            ja: "1枚あたり 5 MB 以下にしてください。",
+            zh: `单张图片不能超过 ${limitMb} MB，已跳过过大的图片，请压缩或换一张更小的图片。`,
+            en: `Each image must be ${limitMb} MB or smaller. Oversized images were skipped.`,
+            ja: `1枚あたり ${limitMb} MB 以下にしてください。`,
           }),
         );
       }
@@ -307,24 +349,47 @@ export function Composer(props: ComposerProps) {
         haptics.selection();
       }
     } catch (error) {
-      Alert.alert(pick({ zh: "没能添加图片", en: "Could not add image", ja: "画像を追加できませんでした" }), error instanceof Error ? error.message : String(error));
+      Alert.alert(pick({ zh: "没能添加图片", en: "Could not add image", ja: "画像を追加できませんでした" }), describeActionError(error));
     }
   };
   const inputDisabled = !!blocked || desktopDriving;
   const addDocument = async (audio: boolean) => {
+    const maxBytes = canUploadFiles ? MAX_ATTACHMENT_BYTES : MAX_INLINE_BYTES;
     try {
       const result = await DocumentPicker.getDocumentAsync({ type: audio ? "audio/*" : "*/*", copyToCacheDirectory: true, multiple: false });
       if (result.canceled) return;
       const asset = result.assets[0]!;
       const file = new File(asset.uri);
       try {
-        if ((asset.size ?? file.size) > MAX_IMAGE_BYTES) throw new Error(pick({ zh: "单个附件不能超过 5 MB", en: "Attachment must be <= 5 MB", ja: "添付ファイルは 5 MB 以下にしてください" }));
-        const bytes = Buffer.from(await file.arrayBuffer());
-        if (bytes.length > MAX_IMAGE_BYTES) throw new Error(pick({ zh: "单个附件不能超过 5 MB", en: "Attachment must be <= 5 MB", ja: "添付ファイルは 5 MB 以下にしてください" }));
+        validateAttachmentSize({ name: asset.name, size: asset.size ?? file.size }, locale, maxBytes);
+        const rawBytes = new Uint8Array(await file.arrayBuffer());
+        validateAttachmentSize({ name: asset.name, size: rawBytes.byteLength }, locale, maxBytes);
         const mimeType = asset.mimeType ?? "application/octet-stream";
-        const decoded = bytes.toString("utf8");
-        const docText = !audio && (/^text\//.test(mimeType) || /\.(md|txt|json|csv|ts|tsx|js|jsx|py|swift|rs|go|yaml|yml)$/i.test(asset.name)) && Buffer.from(decoded).equals(bytes) ? decoded : undefined;
-        const picked: DraftAttachment = { kind: audio ? "audio" : "resource", name: asset.name, uri: `attachment:${encodeURIComponent(asset.name)}`, mimeType, data: bytes.toString("base64"), text: docText };
+        const isText = !audio && isUtf8TextBytes(rawBytes);
+        const docText = isText ? Buffer.from(rawBytes).toString("utf8") : undefined;
+        const picked: DraftAttachment = {
+          id: randomUUID(),
+          kind: audio ? "audio" : "resource",
+          name: asset.name,
+          size: rawBytes.byteLength,
+          isText,
+          uri: `attachment:${encodeURIComponent(asset.name)}`,
+          mimeType,
+          data: Buffer.from(rawBytes).toString("base64"),
+          ...(docText !== undefined ? { text: docText } : {}),
+        };
+        if (!canUploadFiles && attachmentsNeedUpload([draftAttachmentToInput(picked)], props.agentInfo?.capabilities)) {
+          if (!hasHostFeature(machine, "fileManage")) {
+            requireHostFeature(machine, "fileManage");
+          }
+          throw new Error(
+            pick({
+              zh: "缺少会话目录，无法上传该文件",
+              en: "Missing session directory; cannot upload this file",
+              ja: "セッションディレクトリが不明なためファイルをアップロードできません",
+            }),
+          );
+        }
         if (attachments.length >= MAX_ATTACHMENTS) showFlash(pick({ zh: `最多 ${MAX_ATTACHMENTS} 个附件，多出的没有添加`, en: `Up to ${MAX_ATTACHMENTS} attachments; the rest were not added`, ja: `添付は最大 ${MAX_ATTACHMENTS} 件です。残りは追加されませんでした` }));
         setAttachments((current) => [...current, picked].slice(0, MAX_ATTACHMENTS));
       } finally {
@@ -333,7 +398,7 @@ export function Composer(props: ComposerProps) {
         }
       }
     } catch (error) {
-      Alert.alert(pick({ zh: "没能添加附件", en: "Could not add attachment", ja: "添付ファイルを追加できませんでした" }), error instanceof Error ? error.message : String(error));
+      Alert.alert(pick({ zh: "没能添加附件", en: "Could not add attachment", ja: "添付ファイルを追加できませんでした" }), describeActionError(error));
     }
   };
   useEffect(() => {
@@ -353,29 +418,68 @@ export function Composer(props: ComposerProps) {
   };
 
   const sendWithText = async (overrideText?: string) => {
-    const body = (overrideText ?? text).trim();
-    const canSend = body.length > 0 || attachments.length > 0;
+    if (sendingRef.current) return;
+    const rawText = overrideText ?? text;
+    const body = rawText.trim();
+    const currentAttachments = attachments;
+    const canSend = body.length > 0 || currentAttachments.length > 0;
     if (!canSend || inputDisabled) return;
     haptics.light();
-    const content: ContentBlock[] = [
-      ...attachments.map((attachment): ContentBlock => attachment.kind === "resource"
-        ? { type: "resource", resource: { uri: attachment.uri, mimeType: attachment.mimeType, ...(attachment.text === undefined ? { blob: attachment.data } : { text: attachment.text }) } }
-        : { type: attachment.kind === "audio" ? "audio" : "image", mimeType: attachment.mimeType, data: attachment.data }),
-      ...(body ? [{ type: "text" as const, text: normalizeCommandText(body) }] : []),
-    ];
-    // Also for a message sent by voice: its words are already in the input, and left there a
-    // second tap on send would say them again.
-    setText("");
-    setAttachments([]);
+    sendingRef.current = true;
+    setSending(true);
+    let clearedInput = false;
     try {
-      const delivery = await props.onSend(content, insertFirst);
+      const inputs = currentAttachments.map((item, idx) => draftAttachmentToInput(item, idx));
+      if (attachmentsNeedUpload(inputs, props.agentInfo?.capabilities)) {
+        if (!hasHostFeature(machine, "fileManage")) {
+          requireHostFeature(machine, "fileManage");
+        }
+        if (!props.online) {
+          throw new Error(
+            pick({
+              zh: "电脑离线，连上后再上传附件",
+              en: "Computer is offline; reconnect to upload attachments",
+              ja: "PC がオフラインのため添付ファイルをアップロードできません",
+            }),
+          );
+        }
+      }
+      const content = await buildPromptContentBlocks({
+        text: body ? normalizeCommandText(body) : "",
+        attachments: inputs,
+        capabilities: props.agentInfo?.capabilities,
+        uploadDir: props.cwd,
+        uploadCache: uploadCacheRef.current,
+        callUpload: canUploadFiles
+          ? (params, timeoutMs) => link.call("fs.upload", params, timeoutMs ?? UPLOAD_TIMEOUT_MS)
+          : undefined,
+        locale,
+      });
+      if (content.length === 0) return;
+      const { submission } = resolveSubmissionId(pendingSubmissionRef.current, content, randomUUID);
+      pendingSubmissionRef.current = submission;
+      // Also for a message sent by voice: its words are already in the input, and left there a
+      // second tap on send would say them again.
+      setText("");
+      setAttachments([]);
+      clearedInput = true;
+      const delivery = await props.onSend(content, insertFirst, submission.clientMessageId);
+      if (delivery !== "failed") {
+        pendingSubmissionRef.current = undefined;
+        uploadCacheRef.current.clear();
+      }
       if (insertFirst && delivery !== "failed") setCodexControls({ session: props.sessionId, first: false });
       if (delivery === "steered") showFlash(pick({ zh: "已插话，正在调整方向", en: "Steered into current turn", ja: "現在のターンに指示を反映しました" }));
       else if (delivery === "failed") haptics.error();
     } catch (error) {
-      setText((current) => current || (overrideText ?? text));
-      setAttachments((current) => current.length ? current : attachments);
-      Alert.alert(pick({ zh: "命令未执行", en: "Command failed", ja: "送信できませんでした" }), error instanceof Error ? error.message : String(error));
+      if (clearedInput) {
+        setText((current) => current || rawText);
+        setAttachments((current) => (current.length ? current : currentAttachments));
+      }
+      Alert.alert(pick({ zh: "命令未执行", en: "Command failed", ja: "送信できませんでした" }), describeActionError(error));
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
     }
   };
 
@@ -419,17 +523,14 @@ export function Composer(props: ComposerProps) {
       return;
     }
     const queued = props.queue?.find((entry) => entry.clientMessageId === clientMessageId);
-    const pictures = content.filter((block) => block.type === "image").length;
-    // Queued from another device: the computer's queue only counts pictures, it doesn't hold them.
-    if (queued && queued.images > pictures) showFlash(pick({ zh: "图片不在这台手机上，只取回了文字", en: "Its pictures aren't on this phone; only the text came back", ja: "画像はこの端末にないため、テキストのみ戻しました" }));
-    const words = content.map((block) => (block.type === "text" ? block.text : "")).join("").trim();
-    const images = content.flatMap((block): DraftAttachment[] =>
-      (block.type === "image" || block.type === "audio") && block.data
-        ? [{ kind: block.type, uri: `data:${block.mimeType};base64,${block.data}`, mimeType: block.mimeType, data: block.data }]
-        : block.type === "resource" ? [{ kind: "resource", uri: block.resource.uri, name: resourceName(block.resource.uri), mimeType: block.resource.mimeType ?? "application/octet-stream", data: block.resource.blob ?? "", text: block.resource.text }] : [],
-    );
-    if (words) setText((current) => [words, current.trim()].filter(Boolean).join("\n\n"));
-    if (images.length) setAttachments((current) => [...images, ...current].slice(0, MAX_ATTACHMENTS));
+    const restored = restoreComposerDraft(content, randomUUID);
+    const expectedAttachments = queued ? (queued.attachments ?? queued.images) : 0;
+    // Queued from another device on an older host: the queue summary only counted attachments without returning blocks.
+    if (expectedAttachments > restored.attachments.length) {
+      showFlash(pick({ zh: "部分附件不在这台手机上，只取回了文字", en: "Some attachments aren't on this phone; only the text came back", ja: "一部の添付ファイルはこの端末にないため、テキストのみ戻しました" }));
+    }
+    if (restored.text) setText((current) => [restored.text, current.trim()].filter(Boolean).join("\n\n"));
+    if (restored.attachments.length) setAttachments((current) => [...restored.attachments, ...current].slice(0, MAX_ATTACHMENTS));
   };
 
   const stop = async () => {
@@ -513,7 +614,7 @@ export function Composer(props: ComposerProps) {
                     >
                       <Text numberOfLines={1} style={{ flexShrink: 1, maxWidth: "55%", fontFamily: mono, fontSize: 14, color: colors.accent, fontWeight: "600" }}>/{command.name}</Text>
                       <Text numberOfLines={1} style={[type.footnote, { flex: 1, color: colors.secondaryLabel }]}>
-                        {commandDetail(command)}
+                        {commandDetail(command, locale)}
                       </Text>
                     </Pressable>
                   ))}
@@ -680,10 +781,15 @@ export function Composer(props: ComposerProps) {
               {attachments.length ? (
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingHorizontal: 6, paddingTop: 8 }}>
                   {attachments.map((image, index) => (
-                    <View key={`${image.uri}-${index}`}>
-                      {image.kind === "audio" || image.kind === "resource" ? (
+                    <View key={`${image.id ?? image.uri}-${index}`}>
+                      {image.kind === "audio" || image.kind === "resource" || image.kind === "resource_link" ? (
                         <View style={{ width: 108, height: 64, borderRadius: radius.control, borderCurve: "continuous", backgroundColor: colors.fill, padding: 8, justifyContent: "center", gap: 4 }}>
-                          <Icon sf={image.kind === "audio" ? "waveform" : "doc"} md={image.kind === "audio" ? "graphic_eq" : "description"} size={18} color={colors.accent} />
+                          <Icon
+                            sf={image.kind === "audio" ? "waveform" : image.kind === "resource_link" ? "link" : "doc"}
+                            md={image.kind === "audio" ? "graphic_eq" : image.kind === "resource_link" ? "link" : "description"}
+                            size={18}
+                            color={colors.accent}
+                          />
                           <Text numberOfLines={1} style={[type.caption, { color: colors.label }]}>{image.name ?? "File"}</Text>
                         </View>
                       ) : (
@@ -948,6 +1054,7 @@ export function Composer(props: ComposerProps) {
                       wide={turnActive && !compact}
                       onPress={() => void send()}
                       disabled={!hasContent || inputDisabled}
+                      busy={sending}
                       tone="send"
                     />
                   )}
@@ -1066,7 +1173,7 @@ function TakeoverPanel({ onTakeover, onStop, stopping = false }: { onTakeover: (
       haptics.success();
     } catch (reason) {
       haptics.error();
-      setError(reason instanceof Error ? reason.message : String(reason));
+      setError(describeActionError(reason));
     } finally {
       setBusy(false);
     }
@@ -1122,18 +1229,19 @@ function ConfigPillMenu({
   onSelectConfig: (optionId: string, value: string) => void;
   onMoreSettings: () => void;
 }) {
+  const { locale, pick } = useLocale();
   const model = options.find((option) => option.category === "model");
   const effort = options.find((option) => option.category === "effort");
   const mode = options.find((option) => option.category === "mode" && !isToggle(option));
   const risky = !!mode && isRisky(mode.current);
   const on = options.filter((option) => isToggle(option) && option.current === "on");
   const words = [
-    model ? modelChipLabel(model) : mode ? valueLabel(mode, mode.current) : undefined,
-    effort ? valueLabel(effort, effort.current) : undefined,
+    model ? modelChipLabel(model, locale) : mode ? valueLabel(mode, mode.current, locale) : undefined,
+    effort ? valueLabel(effort, effort.current, locale) : undefined,
   ]
     .filter(Boolean)
     .join(" · ");
-  const label = options.map((option) => `${optionLabel(option)}：${valueLabel(option, option.current)}`).join("，");
+  const label = options.map((option) => `${optionLabel(option, locale)}：${valueLabel(option, option.current, locale)}`).join("，");
 
   const { menuActions, handlers } = useMemo(() => {
     const map = new Map<string, () => void>();
@@ -1142,8 +1250,8 @@ function ConfigPillMenu({
       .sort((a, b) => MENU_CATEGORY_ORDER[a.category] - MENU_CATEGORY_ORDER[b.category]);
     const actions: MenuAction[] = configurable.map((option) => ({
       id: `opt:${option.id}`,
-      title: optionLabel(option),
-      subtitle: valueLabel(option, option.current),
+      title: optionLabel(option, locale),
+      subtitle: valueLabel(option, option.current, locale),
       image:
         option.category === "model"
           ? "cpu"
@@ -1159,10 +1267,11 @@ function ConfigPillMenu({
         map.set(actionId, () => {
           if (entry.value !== option.current) onSelectConfig(option.id, entry.value);
         });
+        const formatted = valueLabel(option, entry.value, locale);
         return {
           id: actionId,
-          title: entry.group ? `${entry.group} · ${valueLabel(option, entry.value)}` : valueLabel(option, entry.value),
-          subtitle: entry.description ?? valueHint(option, entry.value),
+          title: entry.group && option.category !== "model" ? `${entry.group} · ${formatted}` : formatted,
+          subtitle: valueHint(option, entry.value, locale) ?? entry.description,
           state: entry.value === option.current ? ("on" as const) : ("off" as const),
           attributes: { disabled },
         };
@@ -1171,11 +1280,11 @@ function ConfigPillMenu({
     map.set("__more_settings__", onMoreSettings);
     actions.push({
       id: "__more_settings__",
-      title: "更多设置…",
+      title: pick({ zh: "更多设置…", en: "More settings…", ja: "詳細設定…" }),
       image: "slider.horizontal.3",
     });
     return { menuActions: actions, handlers: map };
-  }, [allOptions, disabled, onMoreSettings, onSelectConfig]);
+  }, [allOptions, disabled, locale, onMoreSettings, onSelectConfig, pick]);
 
   const chip = (
     <View
