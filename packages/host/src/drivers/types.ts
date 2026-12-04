@@ -146,10 +146,12 @@ export interface SideOutput {
   activity(line: string): void;
 }
 
+export type DesktopYieldOutcome = "yielded" | "disconnected" | "timeout";
+
 /** A terminal running an agent's native UI via `linkshell <agent>`. */
 export interface DesktopController {
-  /** Asks the terminal to exit its native UI; resolves once it has (or went away). */
-  yield(): Promise<void>;
+  /** Asks the terminal to exit its native UI; reports whether it genuinely yielded, disconnected, or timed out. */
+  yield(timeoutMs?: number): Promise<DesktopYieldOutcome | void>;
   /** Shows a line of remote progress in the terminal. */
   activity(line: string): void;
 }
