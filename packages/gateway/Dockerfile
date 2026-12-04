@@ -60,6 +60,10 @@ USER linkshell
 ENV NODE_ENV=production
 ENV PORT=8787
 ENV RELAY_DATA_PATH=/data/relay.db
+# Optional operational overrides:
+#   WEB_CLIENT_DIR=off|/path/to/web-dist  disable `/` or serve an externally mounted static web bundle
+#   REQUIRE_NON_EMPTY_DB=true             fail fast if `/data/relay.db` is missing or empty
+#   EXPECTED_MIN_LINKS=<n>                require at least <n> paired links on startup
 # Collect garbage well inside a 768 MB container instead of growing into its limit.
 ENV NODE_OPTIONS=--max-old-space-size=512
 EXPOSE 8787

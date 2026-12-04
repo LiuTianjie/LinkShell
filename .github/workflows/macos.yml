@@ -1,0 +1,48 @@
+name: macOS native helper
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/mac/**"
+      - "apps/desktop/**"
+      - "packages/host/src/screen*"
+      - "packages/host/src/input*"
+      - "packages/host/src/fusion*"
+      - ".github/workflows/macos.yml"
+  pull_request:
+    paths:
+      - "apps/mac/**"
+      - "apps/desktop/**"
+      - "packages/host/src/screen*"
+      - "packages/host/src/input*"
+      - "packages/host/src/fusion*"
+      - ".github/workflows/macos.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos:
+    name: LinkShell.app Swift tests & unsigned build
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.18.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Run SwiftPM unit tests
+        run: pnpm --filter @linkshell/mac test
+      - name: Verify unsigned Swift build
+        run: swift build --package-path apps/mac --scratch-path apps/mac/build/swiftpm

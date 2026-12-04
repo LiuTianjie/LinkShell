@@ -516,6 +516,22 @@ program
   });
 
 program
+  .command("support-bundle")
+  .description("Export a redacted diagnostic bundle (.tar.gz or JSON) with zero tokens, keys, or raw databases")
+  .option("-o, --output <path>", "Output .tar.gz file path")
+  .option("--json", "Output redacted diagnostics as JSON")
+  .action(async (options: { output?: string; json?: boolean }) => {
+    const { silenceSqliteWarning } = await import("./commands/host.js");
+    const { runSupportBundle } = await import("./commands/support-bundle.js");
+    silenceSqliteWarning();
+    await runSupportBundle({
+      output: options.output,
+      json: options.json === true,
+      cliVersion: pkg.version,
+    });
+  });
+
+program
   .command("setup")
   .description("Set this computer up, once: the host, the screen's permissions, and your phone")
   .action(async () => {

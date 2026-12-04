@@ -12,5 +12,5 @@ export default defineConfig({
       "@linkshell/client-core": fileURLToPath(new URL("../../packages/client-core/src/index.ts", import.meta.url).href),
     },
   },
-  test: { include: ["test/**/*.test.ts"] },
+  test: { include: ["test/**/*.test.{ts,tsx}"] },
 });

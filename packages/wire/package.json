@@ -28,6 +28,7 @@
   "scripts": {
     "build": "node ../../scripts/clean-build.mjs && tsc -p tsconfig.json",
     "prepack": "pnpm run build",
+    "prepublishOnly": "node ../../scripts/require-pnpm-publish.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },

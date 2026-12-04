@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -32,6 +32,10 @@ export interface StartGatewayOptions {
   wsConnectLimit?: { max: number; windowMs: number };
   /** The watch's HTTPS transport; the defaults suit production, tests shrink them. */
   pollLimits?: Partial<PollLimits>;
+  /** Opt-in startup guard refusing to start on a 0-row database (prevents mass unpairing on unmounted volumes). */
+  requireNonEmptyDb?: boolean;
+  /** Opt-in startup guard requiring at least this many paired links in SQLite before serving. */
+  expectedMinLinks?: number;
 }
 
 export interface RunningGateway {
@@ -46,6 +50,21 @@ export interface RunningGateway {
  * `RELAY_PATH`, a health check on `/healthz`, and the bundled browser client.
  */
 export async function startGateway(options: StartGatewayOptions): Promise<RunningGateway> {
+  // Validate WEB_CLIENT_DIR before opening SQLite or binding sockets.
+  const serveWeb = webHandler(options.web);
+
+  if (
+    (options.requireNonEmptyDb || (options.expectedMinLinks ?? 0) > 0) &&
+    options.databasePath !== ":memory:" &&
+    !existsSync(options.databasePath)
+  ) {
+    throw new Error(
+      `Gateway startup refused: database "${options.databasePath}" does not exist ` +
+        `(${options.requireNonEmptyDb ? "REQUIRE_NON_EMPTY_DB=true" : `EXPECTED_MIN_LINKS=${options.expectedMinLinks}`}; ` +
+        "check that the persistent volume is mounted).",
+    );
+  }
+
   if (options.databasePath !== ":memory:") {
     const dataDir = dirname(options.databasePath);
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -67,6 +86,16 @@ export async function startGateway(options: StartGatewayOptions): Promise<Runnin
     turn: options.turn,
     log: options.log,
   });
+  try {
+    relay.store.verifyStartupGuard({
+      requireNonEmptyDb: options.requireNonEmptyDb,
+      expectedMinLinks: options.expectedMinLinks,
+    });
+  } catch (error) {
+    await relay.stop();
+    throw error;
+  }
+  const startedAt = Date.now();
   const version = options.version ?? packageVersion();
   const trustedProxies = trustedProxySet(options.trustedProxies ?? []);
   const limit = options.wsConnectLimit ?? { max: 60, windowMs: 60_000 };
@@ -85,11 +114,31 @@ export async function startGateway(options: StartGatewayOptions): Promise<Runnin
   };
 
   const poll = new PollRelay(relay, options.pollLimits);
-  const serveWeb = webHandler(options.web);
   const server = createServer((request, response) => {
     if (request.method === "GET" && pathOf(request) === "/healthz") {
-      // memoryMb: what the process holds, to watch against the container's limit.
-      json(response, 200, { ok: true, version, relay: relay.connected, memoryMb: Math.round(process.memoryUsage.rss() / 1048576) });
+      // Preserve `{ ok, version, relay, memoryMb }` for existing probes and expose operational metrics.
+      const stats = relay.getStats();
+      const dbCounts = relay.store.counts();
+      json(response, 200, {
+        ok: true,
+        version,
+        relay: relay.connected,
+        memoryMb: Math.round(process.memoryUsage.rss() / 1048576),
+        uptimeSec: Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
+        peers: stats.peers,
+        pollSessions: stats.pollSessions,
+        bufferedBytes: stats.bufferedBytes,
+        rateLimitedCount: stats.rateLimitedCount,
+        backpressureDrops: stats.backpressureDrops,
+        db: {
+          peersCount: dbCounts.peersCount,
+          pairedLinksCount: dbCounts.pairedLinksCount,
+          walBytes: relay.store.walBytes(),
+        },
+        turnEnabled: Boolean(options.turn),
+        authRequired: Boolean(options.admit),
+        webClientMode: serveWeb.mode,
+      });
       return;
     }
     const requestPath = pathOf(request);
@@ -98,6 +147,7 @@ export async function startGateway(options: StartGatewayOptions): Promise<Runnin
         const ip = clientIp(request, trustedProxies);
         noteUntrustedProxy(request);
         if (!isLoopback(ip) && !connectLimiter.allow(ip)) {
+          relay.recordRateLimit();
           json(response, 429, { error: "rate_limited" });
           return;
         }
@@ -117,6 +167,7 @@ export async function startGateway(options: StartGatewayOptions): Promise<Runnin
     const ip = clientIp(request, trustedProxies);
     noteUntrustedProxy(request);
     if (!isLoopback(ip) && !connectLimiter.allow(ip)) {
+      relay.recordRateLimit();
       socket.write("HTTP/1.1 429 Too Many Requests\r\n\r\n");
       socket.destroy();
       return;

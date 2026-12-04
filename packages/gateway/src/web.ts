@@ -1,14 +1,21 @@
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { extname, join } from "node:path";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
+export type WebClientMode = "bundled" | "external" | "disabled";
+
 export interface WebOptions {
-  /** Override bundled assets for development, or disable the web client. */
+  /** Override bundled assets for development/external mounts, or `false` to disable the web client. */
   directory?: string | false;
   /** Only public account configuration belongs in the browser. */
   account?: { url: string; anonKey: string };
   previewOrigin?: string;
+}
+
+export interface WebRequestHandler {
+  (request: IncomingMessage, response: ServerResponse, path: string | undefined): boolean;
+  readonly mode: WebClientMode;
 }
 
 const types: Record<string, string> = {
@@ -19,10 +26,48 @@ const types: Record<string, string> = {
   ".json": "application/json",
 };
 
-export function webHandler(options: WebOptions = {}) {
-  const directory = options.directory === false ? undefined : options.directory ??
-    ["../web-client", "../../../web-client"].map((path) => fileURLToPath(new URL(path, import.meta.url)))
+/**
+ * Parses `WEB_CLIENT_DIR` from the environment:
+ * - unset / empty -> `undefined` (use bundled web-client assets)
+ * - `"off"` or `"false"` -> `false` (disable web client; `/` returns 404)
+ * - any path -> resolved directory path (validated for `index.html` by `webHandler`)
+ */
+export function parseWebClientDir(raw: string | undefined): string | false | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (lower === "off" || lower === "false") return false;
+  return trimmed;
+}
+
+export function webHandler(options: WebOptions = {}): WebRequestHandler {
+  let directory: string | undefined;
+  let mode: WebClientMode;
+
+  if (options.directory === false) {
+    mode = "disabled";
+  } else if (typeof options.directory === "string") {
+    const resolvedDir = resolve(options.directory);
+    const indexPath = join(resolvedDir, "index.html");
+    let hasIndex: boolean;
+    try {
+      hasIndex = existsSync(indexPath) && statSync(indexPath).isFile();
+    } catch {
+      hasIndex = false;
+    }
+    if (!hasIndex) {
+      throw new Error(`Invalid WEB_CLIENT_DIR "${resolvedDir}": missing index.html`);
+    }
+    directory = resolvedDir;
+    mode = "external";
+  } else {
+    directory = ["../web-client", "../../../web-client"]
+      .map((path) => fileURLToPath(new URL(path, import.meta.url)))
       .find((path) => existsSync(join(path, "index.html")));
+    mode = directory ? "bundled" : "disabled";
+  }
+
   // Assets are immutable for this process; an allowlist also keeps URL paths away from the filesystem.
   const assets = new Map<string, Buffer>();
   function load(path: string, prefix = "") {
@@ -32,7 +77,8 @@ export function webHandler(options: WebOptions = {}) {
     }
   }
   if (directory) load(directory);
-  return (request: IncomingMessage, response: ServerResponse, path: string | undefined): boolean => {
+
+  const handler = (request: IncomingMessage, response: ServerResponse, path: string | undefined): boolean => {
     if (!assets.has("/index.html") || !path || !["GET", "HEAD"].includes(request.method ?? "")) return false;
     let body: Buffer | string | undefined;
     if (path === "/config.js") {
@@ -60,4 +106,6 @@ export function webHandler(options: WebOptions = {}) {
     response.end(request.method === "HEAD" ? undefined : body);
     return true;
   };
+
+  return Object.assign(handler, { mode });
 }

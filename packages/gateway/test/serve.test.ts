@@ -6,7 +6,9 @@ import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { createIdentity, RELAY_PATH, RelayClient, type PeerRole, type RelaySocket } from "@linkshell/wire";
 import { startGateway, type StartGatewayOptions } from "../src/serve.js";
+import { GatewayStore, initializedSentinelPath } from "../src/store.js";
 import { requirePro, type SubscriptionCheck } from "../src/subscription.js";
+import { parseWebClientDir } from "../src/web.js";
 
 // The gateway as production runs it: one port, the health check, the relay behind the limiter.
 
@@ -38,9 +40,10 @@ async function gateway(options: Partial<StartGatewayOptions> = {}) {
 }
 
 function peer(url: string, role: PeerRole, token?: string) {
+  const identity = createIdentity();
   const relay = new RelayClient({
     url: url + RELAY_PATH,
-    identity: createIdentity(),
+    identity,
     role,
     name: role,
     token: token ? () => token : undefined,
@@ -52,7 +55,7 @@ function peer(url: string, role: PeerRole, token?: string) {
   });
   relay.start();
   cleanups.push(() => relay.stop());
-  return { relay, errors };
+  return { id: identity.id, relay, errors };
 }
 
 /** How an upgrade request ends: "open", or the HTTP status it was refused with (0: the socket was just closed). */
@@ -80,20 +83,57 @@ async function until(check: () => boolean | Promise<boolean>, ms = 5000) {
 }
 
 describe("startGateway", () => {
-  it("answers /healthz with the build, the peers connected and its memory", async () => {
-    const { http, ws } = await gateway();
+  it("answers /healthz with the build, the peers connected, its memory, and extended operational metrics", async () => {
+    const { http, ws, relay } = await gateway({
+      turn: { secret: "turn-secret", urls: ["turn:turn.example:3478"] },
+      admit: async () => undefined,
+      trustedProxies: ["127.0.0.1"],
+      wsConnectLimit: { max: 2, windowMs: 60_000 },
+    });
     const response = await fetch(`${http}/healthz`);
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("application/json");
     const health = (await response.json()) as Record<string, unknown>;
-    expect(Object.keys(health)).toEqual(["ok", "version", "relay", "memoryMb"]);
     const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
-    expect(health).toMatchObject({ ok: true, version: manifest.version, relay: 0 });
+    expect(health).toMatchObject({
+      ok: true,
+      version: manifest.version,
+      relay: 0,
+      peers: { total: 0, machines: 0, devices: 0 },
+      pollSessions: 0,
+      bufferedBytes: 0,
+      rateLimitedCount: 0,
+      backpressureDrops: 0,
+      db: { peersCount: 0, pairedLinksCount: 0 },
+      turnEnabled: true,
+      authRequired: true,
+    });
     expect(health.memoryMb).toBeGreaterThan(0);
+    expect(typeof health.uptimeSec).toBe("number");
+    expect(health.uptimeSec).toBeGreaterThanOrEqual(0);
+    expect(["bundled", "external", "disabled"]).toContain(health.webClientMode);
+    expect(typeof (health.db as { walBytes: number }).walBytes).toBe("number");
 
     const phone = peer(ws, "device");
+    const machine = peer(ws, "machine");
     expect(await phone.relay.waitOnline(5000)).toBe(true);
-    expect(await (await fetch(`${http}/healthz`)).json()).toMatchObject({ relay: 1 });
+    expect(await machine.relay.waitOnline(5000)).toBe(true);
+    relay.store.link(machine.id, phone.id);
+
+    // Trigger one 429 rate-limit refusal and verify `rateLimitedCount` increments in `/healthz`.
+    const forwarded = { "x-forwarded-for": "198.51.100.99" };
+    expect(await upgrade(`${ws}${RELAY_PATH}`, forwarded)).toBe("open");
+    expect(await upgrade(`${ws}${RELAY_PATH}`, forwarded)).toBe("open");
+    expect(await upgrade(`${ws}${RELAY_PATH}`, forwarded)).toBe(429);
+
+    const updated = (await (await fetch(`${http}/healthz`)).json()) as Record<string, unknown>;
+    expect(updated).toMatchObject({
+      ok: true,
+      relay: 2,
+      peers: { total: 2, machines: 1, devices: 1 },
+      rateLimitedCount: 1,
+      db: { peersCount: 2, pairedLinksCount: 1 },
+    });
   });
 
   it("serves bundled web assets with pairing-only runtime config and no filesystem fallback", async () => {
@@ -345,5 +385,139 @@ describe("startGateway", () => {
     expect(second.relay.store.peer(identity.id)?.name).toBe("Zero-Downtime Host");
     expect(await client.waitOnline(5000)).toBe(true);
     expect(second.relay.connected).toBe(1);
+  });
+
+  it("enforces empty-DB unpair guard via .initialized sentinel, REQUIRE_NON_EMPTY_DB, and EXPECTED_MIN_LINKS while skipping :memory:", async () => {
+    // 1. `:memory:` never creates a sentinel file on disk.
+    expect(initializedSentinelPath(":memory:")).toBeUndefined();
+    const memStore = new GatewayStore(":memory:");
+    memStore.upsertPeer({
+      id: "m-mem",
+      role: "machine",
+      signKey: "s",
+      boxKey: "b",
+      name: "Mem",
+      lastSeen: Date.now(),
+    });
+    expect(memStore.counts()).toEqual({ peersCount: 1, pairedLinksCount: 0 });
+    expect(memStore.walBytes()).toBe(0);
+    expect(existsSync(":memory:.initialized")).toBe(false);
+    memStore.close();
+
+    // 2. First peer insert creates `${databasePath}.initialized`; wiping DB while sentinel remains fails fast!
+    const dir = mkdtempSync(join(tmpdir(), "lsh-db-guard-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const databasePath = join(dir, "relay.db");
+    const sentinel = `${databasePath}.initialized`;
+
+    const first = await startGateway({ port: 0, host: "127.0.0.1", databasePath, log: () => {} });
+    expect(existsSync(sentinel)).toBe(false);
+    first.relay.store.upsertPeer({
+      id: "m1",
+      role: "machine",
+      signKey: "sk1",
+      boxKey: "bk1",
+      name: "Mac",
+      lastSeen: Date.now(),
+    });
+    first.relay.store.upsertPeer({
+      id: "d1",
+      role: "device",
+      signKey: "sk2",
+      boxKey: "bk2",
+      name: "iPhone",
+      lastSeen: Date.now(),
+    });
+    first.relay.store.link("m1", "d1");
+    expect(existsSync(sentinel)).toBe(true);
+    await first.close();
+
+    // Restart with existing populated DB succeeds (including under REQUIRE_NON_EMPTY_DB & EXPECTED_MIN_LINKS=1).
+    const healthyRestart = await startGateway({
+      port: 0,
+      host: "127.0.0.1",
+      databasePath,
+      requireNonEmptyDb: true,
+      expectedMinLinks: 1,
+      log: () => {},
+    });
+    await healthyRestart.close();
+
+    // Failing EXPECTED_MIN_LINKS threshold rejects cleanly.
+    await expect(
+      startGateway({
+        port: 0,
+        host: "127.0.0.1",
+        databasePath,
+        expectedMinLinks: 2,
+        log: () => {},
+      }),
+    ).rejects.toThrow(/EXPECTED_MIN_LINKS=2/);
+
+    // Removing sentinel on existing populated DB re-creates sentinel automatically on startup.
+    rmSync(sentinel);
+    const recreated = await startGateway({ port: 0, host: "127.0.0.1", databasePath, log: () => {} });
+    expect(existsSync(sentinel)).toBe(true);
+    await recreated.close();
+
+    // Wiping relay.db while `.initialized` sentinel still exists fails fast!
+    for (const file of [databasePath, `${databasePath}-wal`, `${databasePath}-shm`]) {
+      rmSync(file, { force: true });
+    }
+    expect(existsSync(sentinel)).toBe(true);
+    await expect(
+      startGateway({ port: 0, host: "127.0.0.1", databasePath, log: () => {} }),
+    ).rejects.toThrow(/empty-DB unpair guard/);
+
+    // Unmounted volume (neither relay.db nor sentinel exists) fails fast when REQUIRE_NON_EMPTY_DB=true.
+    const unmountedPath = join(dir, "unmounted", "relay.db");
+    await expect(
+      startGateway({
+        port: 0,
+        host: "127.0.0.1",
+        databasePath: unmountedPath,
+        requireNonEmptyDb: true,
+        log: () => {},
+      }),
+    ).rejects.toThrow(/REQUIRE_NON_EMPTY_DB=true/);
+    expect(existsSync(unmountedPath)).toBe(false);
+  });
+
+  it("supports WEB_CLIENT_DIR off/false, external directory validation, and reports webClientMode in /healthz", async () => {
+    expect(parseWebClientDir(undefined)).toBeUndefined();
+    expect(parseWebClientDir("   ")).toBeUndefined();
+    expect(parseWebClientDir("off")).toBe(false);
+    expect(parseWebClientDir("FALSE")).toBe(false);
+    expect(parseWebClientDir("/srv/web-dist")).toBe("/srv/web-dist");
+
+    // Disabled mode returns 404 at `/` and reports `webClientMode: "disabled"`.
+    const disabled = await gateway({ web: { directory: parseWebClientDir("off") } });
+    expect((await fetch(`${disabled.http}/`)).status).toBe(404);
+    expect(await (await fetch(`${disabled.http}/healthz`)).json()).toMatchObject({
+      webClientMode: "disabled",
+    });
+
+    // External directory with `index.html` serves assets and reports `webClientMode: "external"`.
+    const extDir = mkdtempSync(join(tmpdir(), "lsh-ext-web-"));
+    cleanups.push(() => rmSync(extDir, { recursive: true, force: true }));
+    writeFileSync(join(extDir, "index.html"), "<html>External Web</html>");
+    const external = await gateway({ web: { directory: parseWebClientDir(extDir) } });
+    expect(await (await fetch(`${external.http}/`)).text()).toBe("<html>External Web</html>");
+    expect(await (await fetch(`${external.http}/healthz`)).json()).toMatchObject({
+      webClientMode: "external",
+    });
+
+    // External directory missing `index.html` fails fast at startup.
+    const emptyExtDir = mkdtempSync(join(tmpdir(), "lsh-bad-web-"));
+    cleanups.push(() => rmSync(emptyExtDir, { recursive: true, force: true }));
+    await expect(
+      startGateway({
+        port: 0,
+        host: "127.0.0.1",
+        databasePath: ":memory:",
+        web: { directory: emptyExtDir },
+        log: () => {},
+      }),
+    ).rejects.toThrow(/missing index\.html/);
   });
 });

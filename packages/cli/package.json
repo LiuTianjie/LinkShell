@@ -32,6 +32,7 @@
   "scripts": {
     "build": "node ../../scripts/clean-build.mjs && tsc -p tsconfig.json",
     "prepack": "pnpm run build",
+    "prepublishOnly": "node ../../scripts/require-pnpm-publish.mjs",
     "postinstall": "node scripts/postinstall.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "tsx src/index.ts",

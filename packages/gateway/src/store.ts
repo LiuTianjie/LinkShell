@@ -1,4 +1,4 @@
-import { chmodSync, existsSync } from "node:fs";
+import { chmodSync, existsSync, statSync, writeFileSync } from "node:fs";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { PeerRole } from "@linkshell/wire";
 
@@ -7,12 +7,46 @@ import type { PeerRole } from "@linkshell/wire";
 
 function enforcePrivateDbPermissions(path: string): void {
   if (process.platform === "win32" || !path || path === ":memory:") return;
-  for (const candidate of [path, `${path}-wal`, `${path}-shm`]) {
+  for (const candidate of [path, `${path}-wal`, `${path}-shm`, `${path}.initialized`]) {
     try {
       if (existsSync(candidate)) chmodSync(candidate, 0o600);
     } catch {
       // Best-effort on restricted or virtual filesystems.
     }
+  }
+}
+
+export interface GatewayStoreCounts {
+  peersCount: number;
+  pairedLinksCount: number;
+}
+
+export interface DbStartupGuardOptions {
+  requireNonEmptyDb?: boolean;
+  expectedMinLinks?: number;
+}
+
+export function initializedSentinelPath(databasePath: string): string | undefined {
+  if (!databasePath || databasePath === ":memory:") return undefined;
+  return `${databasePath}.initialized`;
+}
+
+function writeInitializedSentinel(sentinelPath: string): void {
+  if (existsSync(sentinelPath)) return;
+  try {
+    writeFileSync(sentinelPath, `${JSON.stringify({ initializedAt: new Date().toISOString() })}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    if (process.platform !== "win32") {
+      try {
+        chmodSync(sentinelPath, 0o600);
+      } catch {
+        // Best-effort on restricted or virtual filesystems.
+      }
+    }
+  } catch {
+    // Best-effort on read-only or virtual filesystems.
   }
 }
 
@@ -29,8 +63,10 @@ export interface PeerRecord {
 
 export class GatewayStore {
   private readonly path: string;
+  private readonly sentinelPath: string | undefined;
   private readonly db: DatabaseSync;
   private closed = false;
+  private initializedMarkerWritten = false;
   /**
    * Who may reach whom, asked for every routed frame. Tracked per-peer so reconnects without
    * membership changes preserve the cache and mutations only invalidate affected peers/pairs.
@@ -49,9 +85,12 @@ export class GatewayStore {
   private readonly stmtReachableForMachine: StatementSync;
   private readonly stmtReachableForDevice: StatementSync;
   private readonly stmtOwnedPeers: StatementSync;
+  private readonly stmtPeersCount: StatementSync;
+  private readonly stmtLinksCount: StatementSync;
 
   constructor(path: string) {
     this.path = path;
+    this.sentinelPath = initializedSentinelPath(path);
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
@@ -97,6 +136,80 @@ export class GatewayStore {
       "SELECT p.*, l.created_at AS paired_at FROM links l JOIN peers p ON p.id = l.machine_id WHERE l.device_id = ?",
     );
     this.stmtOwnedPeers = this.db.prepare("SELECT * FROM peers WHERE user_id = ? AND role = ?");
+    this.stmtPeersCount = this.db.prepare("SELECT COUNT(*) AS count FROM peers");
+    this.stmtLinksCount = this.db.prepare("SELECT COUNT(*) AS count FROM links");
+
+    if (this.sentinelPath) {
+      const { peersCount, pairedLinksCount } = this.counts();
+      if (peersCount > 0 || pairedLinksCount > 0) {
+        writeInitializedSentinel(this.sentinelPath);
+        this.initializedMarkerWritten = true;
+      } else if (existsSync(this.sentinelPath)) {
+        this.db.close();
+        this.closed = true;
+        throw new Error(
+          `Gateway empty-DB unpair guard triggered: sentinel "${this.sentinelPath}" exists, ` +
+            `but "${this.path}" contains 0 peers and 0 paired links. Restore the database volume/backup, ` +
+            `or remove "${this.sentinelPath}" to explicitly start fresh.`,
+        );
+      }
+    }
+  }
+
+  counts(): GatewayStoreCounts {
+    const peersRow = this.stmtPeersCount.get() as { count?: unknown } | undefined;
+    const linksRow = this.stmtLinksCount.get() as { count?: unknown } | undefined;
+    return {
+      peersCount: Number(peersRow?.count ?? 0),
+      pairedLinksCount: Number(linksRow?.count ?? 0),
+    };
+  }
+
+  walBytes(): number {
+    if (!this.path || this.path === ":memory:") return 0;
+    try {
+      const walPath = `${this.path}-wal`;
+      return existsSync(walPath) ? statSync(walPath).size : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Fails fast at startup if an initialized sentinel sits beside an empty DB, or when
+   * `REQUIRE_NON_EMPTY_DB=true` / `EXPECTED_MIN_LINKS=<n>` is violated (preventing silent mass unpairing).
+   */
+  verifyStartupGuard(options: DbStartupGuardOptions = {}): GatewayStoreCounts {
+    const counts = this.counts();
+    if (this.sentinelPath && existsSync(this.sentinelPath) && counts.peersCount === 0 && counts.pairedLinksCount === 0) {
+      throw new Error(
+        `Gateway empty-DB unpair guard triggered: sentinel "${this.sentinelPath}" exists, ` +
+          `but "${this.path}" contains 0 peers and 0 paired links.`,
+      );
+    }
+    if (options.requireNonEmptyDb && counts.peersCount === 0 && counts.pairedLinksCount === 0) {
+      throw new Error(
+        `Gateway startup refused by REQUIRE_NON_EMPTY_DB=true: "${this.path}" has 0 peers and 0 paired links ` +
+          "(check that the persistent volume is mounted).",
+      );
+    }
+    if (
+      typeof options.expectedMinLinks === "number" &&
+      options.expectedMinLinks > 0 &&
+      counts.pairedLinksCount < options.expectedMinLinks
+    ) {
+      throw new Error(
+        `Gateway startup refused by EXPECTED_MIN_LINKS=${options.expectedMinLinks}: "${this.path}" ` +
+          `only has ${counts.pairedLinksCount} paired link(s).`,
+      );
+    }
+    return counts;
+  }
+
+  private ensureInitializedSentinel(): void {
+    if (this.initializedMarkerWritten || !this.sentinelPath) return;
+    writeInitializedSentinel(this.sentinelPath);
+    this.initializedMarkerWritten = true;
   }
 
   close(): void {
@@ -140,6 +253,7 @@ export class GatewayStore {
     if (!prev || prev.role !== peer.role || prevUserId !== peer.userId) {
       this.invalidatePeer(peer.id);
     }
+    this.ensureInitializedSentinel();
   }
 
   touch(id: string, at = Date.now()): void {
@@ -149,6 +263,7 @@ export class GatewayStore {
   link(machineId: string, deviceId: string, at = Date.now()): void {
     this.stmtLink.run(machineId, deviceId, at);
     this.invalidatePair(machineId, deviceId);
+    this.ensureInitializedSentinel();
   }
 
   unlink(machineId: string, deviceId: string): boolean {

@@ -1,0 +1,132 @@
+name: agent canary (@latest)
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-canary-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    name: agent canary (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      LINKSHELL_REAL_AGENT_REPORT_DIR: ${{ runner.temp }}/linkshell-agent-canary-report
+      CANARY_DIR: ${{ runner.temp }}/linkshell-agent-canary-cli
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.18.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r --filter "./packages/*" build
+
+      - name: Install @openai/codex@latest and @anthropic-ai/claude-code@latest in isolated temp dir
+        id: install_canary
+        run: |
+          mkdir -p "$CANARY_DIR" "$LINKSHELL_REAL_AGENT_REPORT_DIR"
+          npm --prefix "$CANARY_DIR" install --no-save --no-audit --no-fund \
+            @openai/codex@latest \
+            @anthropic-ai/claude-code@latest
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const canaryDir = process.env.CANARY_DIR;
+            const reportDir = process.env.LINKSHELL_REAL_AGENT_REPORT_DIR;
+            const pinnedPath = path.resolve("packages/host/test/real-agents/package.json");
+            const pinned = JSON.parse(fs.readFileSync(pinnedPath, "utf8")).dependencies;
+            const latest = {
+              "@openai/codex": JSON.parse(fs.readFileSync(path.join(canaryDir, "node_modules/@openai/codex/package.json"), "utf8")).version,
+              "@anthropic-ai/claude-code": JSON.parse(fs.readFileSync(path.join(canaryDir, "node_modules/@anthropic-ai/claude-code/package.json"), "utf8")).version,
+            };
+            fs.writeFileSync(path.join(reportDir, "canary-diff.json"), JSON.stringify({ pinned, latest }, null, 2));
+            console.log("Pinned:", pinned);
+            console.log("Latest:", latest);
+          '
+
+      - name: Run real-agent contracts against isolated @latest CLIs
+        id: canary_run
+        continue-on-error: true
+        run: |
+          cp packages/host/test/real-agents/package.json "$RUNNER_TEMP/real-agents-package.json.bak"
+          ln -s "$CANARY_DIR/node_modules" packages/host/test/real-agents/node_modules
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const diff = JSON.parse(fs.readFileSync(path.join(process.env.LINKSHELL_REAL_AGENT_REPORT_DIR, "canary-diff.json"), "utf8"));
+            const manifestPath = path.resolve("packages/host/test/real-agents/package.json");
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+            manifest.dependencies["@openai/codex"] = diff.latest["@openai/codex"];
+            manifest.dependencies["@anthropic-ai/claude-code"] = diff.latest["@anthropic-ai/claude-code"];
+            fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+          '
+          pnpm --filter @linkshell/host test:real-agents
+
+      - name: Publish canary version diff & contract summary
+        if: always()
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const reportDir = process.env.LINKSHELL_REAL_AGENT_REPORT_DIR;
+            const diffPath = path.join(reportDir, "canary-diff.json");
+            const summaryPath = path.join(reportDir, "summary.json");
+            const diff = fs.existsSync(diffPath) ? JSON.parse(fs.readFileSync(diffPath, "utf8")) : { pinned: {}, latest: {} };
+            const summary = fs.existsSync(summaryPath) ? JSON.parse(fs.readFileSync(summaryPath, "utf8")) : null;
+            const outcome = process.env.CANARY_OUTCOME || "unknown";
+            const lines = [
+              `### Agent Canary Report (${process.env.MATRIX_OS})`,
+              "",
+              "| Package | Pinned | Latest | Drift |",
+              "| --- | --- | --- | --- |",
+              ...["@openai/codex", "@anthropic-ai/claude-code"].map((name) => {
+                const p = diff.pinned?.[name] ?? "unknown";
+                const l = diff.latest?.[name] ?? "unknown";
+                return `| \`${name}\` | \`${p}\` | \`${l}\` | ${p === l ? "none" : "updated"} |`;
+              }),
+              "",
+              `**Contract suite outcome:** \`${outcome}\`${summary?.error ? ` — ${summary.error}` : ""}`,
+            ];
+            const markdown = lines.join("\n") + "\n";
+            fs.writeFileSync(path.join(reportDir, "canary-report.md"), markdown);
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, markdown);
+            }
+            console.log(markdown);
+          '
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          CANARY_OUTCOME: ${{ steps.canary_run.outcome }}
+
+      - name: Upload canary report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-canary-${{ matrix.os }}
+          path: ${{ env.LINKSHELL_REAL_AGENT_REPORT_DIR }}/*
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Restore repo files and clean isolated canary temp dir
+        if: always()
+        run: |
+          rm -rf packages/host/test/real-agents/node_modules "$CANARY_DIR" "$LINKSHELL_REAL_AGENT_REPORT_DIR"
+          if [ -f "$RUNNER_TEMP/real-agents-package.json.bak" ]; then
+            mv "$RUNNER_TEMP/real-agents-package.json.bak" packages/host/test/real-agents/package.json
+          fi
+          git diff --exit-code packages/host/test/real-agents/package.json packages/host/test/real-agents/package-lock.json

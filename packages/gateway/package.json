@@ -33,6 +33,7 @@
   "scripts": {
     "build": "node ../../scripts/clean-build.mjs && tsc -p tsconfig.json",
     "prepack": "pnpm run build && pnpm run build:web",
+    "prepublishOnly": "node ../../scripts/require-pnpm-publish.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "tsx src/main.ts",
     "test": "vitest run",

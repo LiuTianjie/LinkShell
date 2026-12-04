@@ -26,6 +26,7 @@
     "test": "swift test --scratch-path build/swiftpm",
     "check": "swift test --scratch-path build/swiftpm && node tools/input-check.mjs && node tools/stream-check.mjs --no-chrome && node tools/app-smoke.mjs && echo '[check] ok: LinkShell.app passed'",
     "prepack": "LINKSHELL_REQUIRE_SIGNED=1 node scripts/build-app.mjs",
+    "prepublishOnly": "node ../../scripts/require-pnpm-publish.mjs",
     "build:standalone": "node scripts/build-standalone.mjs"
   },
   "publishConfig": {

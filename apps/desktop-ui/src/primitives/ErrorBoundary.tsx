@@ -1,4 +1,9 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import {
+  captureClientError,
+  formatSanitizedCrashSummary,
+  scrubTelemetryString,
+} from "../core/observability";
 import { DesktopIcon } from "../icons";
 import { Button } from "./Button";
 import { cn } from "./utils";
@@ -9,6 +14,8 @@ export interface ErrorBoundaryProps {
   fallbackTitle?: ReactNode;
   fallbackDescription?: ReactNode;
   retryLabel?: string;
+  /** Identifies which boundary caught the fault when reporting opt-in telemetry. */
+  source?: string;
   /** Automatically clears captured error state when any key in this array changes. */
   resetKeys?: readonly unknown[];
   onReset?: () => void;
@@ -17,6 +24,8 @@ export interface ErrorBoundaryProps {
 
 interface ErrorBoundaryState {
   error: Error | null;
+  componentStack?: string;
+  copied: boolean;
 }
 
 function keysChanged(
@@ -33,22 +42,30 @@ function keysChanged(
 
 /**
  * Isolates rendering exceptions inside individual desktop panes (Main Stage, Inspector,
- * Bottom Terminal Dock, Remote Screen, System Modal) so a fault never white-screens the window.
+ * Bottom Terminal Dock, Remote Screen, System Modal) and the workspace root so a fault
+ * never white-screens the window.
  */
 export class ErrorBoundary extends Component<
   ErrorBoundaryProps,
   ErrorBoundaryState
 > {
-  override state: ErrorBoundaryState = { error: null };
+  override state: ErrorBoundaryState = { error: null, componentStack: undefined, copied: false };
 
-  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+  static getDerivedStateFromError(error: unknown): Partial<ErrorBoundaryState> {
     return {
       error: error instanceof Error ? error : new Error(String(error)),
+      copied: false,
     };
   }
 
   override componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error("[LinkShell ErrorBoundary]", error, info.componentStack);
+    const componentStack = info.componentStack ?? undefined;
+    this.setState({ componentStack });
+    captureClientError(error, {
+      tags: { boundary: this.props.source ?? "pane" },
+      extra: componentStack ? { componentStack } : undefined,
+    });
   }
 
   override componentDidUpdate(prevProps: ErrorBoundaryProps): void {
@@ -56,17 +73,29 @@ export class ErrorBoundary extends Component<
       this.state.error !== null &&
       keysChanged(prevProps.resetKeys, this.props.resetKeys)
     ) {
-      this.setState({ error: null });
+      this.setState({ error: null, componentStack: undefined, copied: false });
     }
   }
 
   private readonly handleReset = (): void => {
-    this.setState({ error: null });
+    this.setState({ error: null, componentStack: undefined, copied: false });
     this.props.onReset?.();
   };
 
+  private readonly handleCopySummary = (): void => {
+    if (!this.state.error) return;
+    const summary = formatSanitizedCrashSummary(this.state.error, this.state.componentStack);
+    const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    if (clipboard && typeof clipboard.writeText === "function") {
+      void clipboard.writeText(summary).then(
+        () => this.setState({ copied: true }),
+        () => {},
+      );
+    }
+  };
+
   override render(): ReactNode {
-    const { error } = this.state;
+    const { error, copied } = this.state;
     if (!error) {
       return this.props.children;
     }
@@ -77,6 +106,7 @@ export class ErrorBoundary extends Component<
       retryLabel = getPrimitiveLabels().retry,
       className,
     } = this.props;
+    const scrubbedMessage = error.message ? scrubTelemetryString(error.message) : "";
 
     return (
       <div className={cn("ls-error-boundary", className)} role="alert">
@@ -88,9 +118,9 @@ export class ErrorBoundary extends Component<
           {fallbackDescription ? (
             <p className="ls-error-boundary__desc">{fallbackDescription}</p>
           ) : null}
-          {error.message ? (
+          {scrubbedMessage ? (
             <pre className="ls-error-boundary__detail" tabIndex={0}>
-              {error.message}
+              {scrubbedMessage}
             </pre>
           ) : null}
           <div className="ls-error-boundary__actions">
@@ -101,6 +131,14 @@ export class ErrorBoundary extends Component<
               onClick={this.handleReset}
             >
               {retryLabel}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              leadingIcon="copy"
+              onClick={this.handleCopySummary}
+            >
+              {copied ? "已复制摘要" : "复制错误摘要"}
             </Button>
           </div>
         </div>

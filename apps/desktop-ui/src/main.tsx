@@ -2,13 +2,17 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { getDesktopCapability } from "./bridge";
 import { handleAccountOAuthCallback } from "./core";
+import { initObservability } from "./core/observability";
 import { App, resolveStoredAppearance } from "./App";
+import { ErrorBoundary } from "./primitives/ErrorBoundary";
 import { applyDesktopAppearance } from "./theme";
 import "./styles/index.css";
 
 // Capture `#desktop=<capability>` and apply initial theme synchronously before first paint.
 const desktopCapability = getDesktopCapability();
 applyDesktopAppearance(resolveStoredAppearance());
+// Strictly opt-in: no-op unless both VITE_LUMA_EYE_URL and VITE_LUMA_EYE_KEY are configured.
+initObservability();
 
 // OAuth popup callbacks forward their authorization code over BroadcastChannel without booting the workspace.
 const handledOAuthPopup = !desktopCapability && handleAccountOAuthCallback();
@@ -17,7 +21,13 @@ const container = document.getElementById("root");
 if (container && !handledOAuthPopup) {
   createRoot(container).render(
     <StrictMode>
-      <App />
+      <ErrorBoundary
+        source="root"
+        fallbackTitle="界面遇到意外错误"
+        fallbackDescription="工作台界面发生异常，请尝试重新加载，或复制脱敏后的错误摘要用于排查。"
+      >
+        <App />
+      </ErrorBoundary>
     </StrictMode>,
   );
 }

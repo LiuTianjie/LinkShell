@@ -2,7 +2,7 @@ import "@/lib/crypto-polyfill";
 import { DarkTheme, DefaultTheme, ThemeProvider } from "expo-router/react-navigation";
 import { Stack } from "expo-router/stack";
 import { StatusBar } from "expo-status-bar";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { Platform, useColorScheme } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
@@ -10,6 +10,7 @@ import { nativeStatusBar } from "@/lib/native-status-bar";
 import { ClientProvider } from "@/lib/client";
 import { ScreenSessionProvider } from "@/lib/screen-session";
 import { AndroidAttentionSync } from "@/components/android-attention-sync";
+import { ErrorBoundary } from "@/components/error-boundary";
 import { fixedHeaderFontSize } from "@/components/headers";
 import { IOSAttentionSync } from "@/components/ios-attention-sync";
 import { LanDiscoverySync } from "@/components/lan-discovery-sync";
@@ -17,6 +18,7 @@ import { LiveActivityActionNavigation } from "@/components/live-activity-action-
 import { NotificationActionSync } from "@/components/notification-action-sync";
 import { ShortcutUrlHandler } from "@/components/shortcut-url-handler";
 import { useLocale } from "@/lib/locale";
+import { initObservability } from "@/lib/observability";
 import { colors, palette } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 
@@ -34,6 +36,10 @@ export default function RootLayout() {
   const scheme = useColorScheme();
   const isDark = scheme === "dark";
   const { t, pick } = useLocale();
+  useEffect(() => {
+    // Strictly opt-in: no-op unless both EXPO_PUBLIC_LUMA_EYE_URL and EXPO_PUBLIC_LUMA_EYE_KEY are set.
+    initObservability();
+  }, []);
   // Derive theme-dependent options reactively instead of keying/remounting `<Stack>`,
   // which would wipe the user's navigation stack and local screen state on Android theme toggle.
   const sheetContent = useMemo(
@@ -65,7 +71,8 @@ export default function RootLayout() {
     <GestureHandlerRootView style={{ flex: 1 }}>
       <KeyboardProvider>
         <ThemeProvider value={isDark ? dark : light}>
-          <ClientProvider>
+          <ErrorBoundary source="root">
+            <ClientProvider>
             <ScreenSessionProvider>
             {Platform.OS === "ios" ? <IOSAttentionSync /> : null}
             {Platform.OS === "ios" ? <LiveActivityActionNavigation /> : null}
@@ -252,6 +259,7 @@ export default function RootLayout() {
               </Stack>
             </ScreenSessionProvider>
           </ClientProvider>
+          </ErrorBoundary>
         </ThemeProvider>
       </KeyboardProvider>
     </GestureHandlerRootView>

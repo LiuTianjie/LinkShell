@@ -35,6 +35,7 @@
   "scripts": {
     "build": "node ../../scripts/clean-build.mjs && tsc -p tsconfig.json && node scripts/copy-assets.mjs",
     "prepack": "pnpm run build",
+    "prepublishOnly": "node ../../scripts/require-pnpm-publish.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:real-agents": "tsc -p tsconfig.real-agents.json && tsx scripts/real-agent-regression.ts",

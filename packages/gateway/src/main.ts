@@ -2,10 +2,14 @@ import { supabaseVerifier } from "./accounts.js";
 import { packageVersion, startGateway } from "./serve.js";
 import { requirePro, supabaseSubscriptions } from "./subscription.js";
 import { turnOptionsFromEnv } from "./turn.js";
+import { parseWebClientDir } from "./web.js";
 
 // The gateway as a process (the Docker image runs this), configured by environment:
 //   PORT                          listen port (8787)
 //   RELAY_DATA_PATH               SQLite file with pairings and keys (./data/relay.db); keep it on a volume
+//   REQUIRE_NON_EMPTY_DB=true     fail fast at startup if relay.db is missing or has 0 rows (opt-in unmounted-volume guard)
+//   EXPECTED_MIN_LINKS=<n>        optional minimum paired links required in relay.db at startup
+//   WEB_CLIENT_DIR                optional web client override: `off`/`false` disables `/` (404); `/abs/path` serves an external bundle
 //   ITOOL_CORE_URL                unified iTool account backend (e.g. https://api.itool.tech)
 //   AUTH_REQUIRED=true            computers need an active Pro account (with ITOOL_CORE_BILLING_KEY)
 //   SUPABASE_URL + SUPABASE_ANON_KEY + SUPABASE_SERVICE_ROLE_KEY   legacy fallback for self-hosted deployments
@@ -40,12 +44,26 @@ const turn = turnOptionsFromEnv(process.env);
 const revalidateMembership = process.env.MEMBERSHIP_REVALIDATION_ENABLED === "true";
 const configuredGrace = Number(process.env.MEMBERSHIP_FAILURE_GRACE_SECONDS ?? 3600);
 const membershipGraceMs = (Number.isFinite(configuredGrace) && configuredGrace >= 300 ? configuredGrace : 3600) * 1000;
+const requireNonEmptyDb = process.env.REQUIRE_NON_EMPTY_DB === "true" || process.env.REQUIRE_NON_EMPTY_DB === "1";
+const rawExpectedMinLinks = process.env.EXPECTED_MIN_LINKS?.trim();
+let expectedMinLinks: number | undefined;
+if (rawExpectedMinLinks) {
+  const parsed = Number(rawExpectedMinLinks);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(`Invalid EXPECTED_MIN_LINKS "${rawExpectedMinLinks}": expected a non-negative integer.`);
+  }
+  expectedMinLinks = parsed;
+}
+const webDirectory = parseWebClientDir(process.env.WEB_CLIENT_DIR);
 
 const gateway = await startGateway({
   port,
   databasePath,
   version,
+  requireNonEmptyDb,
+  expectedMinLinks,
   web: {
+    directory: webDirectory,
     account: account.url && account.anonKey ? { url: account.url, anonKey: account.anonKey } : undefined,
     previewOrigin: process.env.WEB_PREVIEW_ORIGIN,
   },
