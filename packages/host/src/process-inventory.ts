@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, posix, win32 } from "node:path";
 import { promisify } from "node:util";
@@ -85,12 +85,61 @@ function pathApi(platform: NodeJS.Platform) {
   return platform === "win32" ? win32 : posix;
 }
 
+/** The filesystem questions behind physical path identity; injectable so other platforms' aliases can be tested. */
+export interface PhysicalPathFs {
+  realpath(path: string): string;
+  stat(path: string): { dev: bigint; ino: bigint };
+}
+
+const nodePhysicalPathFs: PhysicalPathFs = {
+  realpath: (path) => realpathSync.native(path),
+  stat: (path) => {
+    const stats = statSync(path, { bigint: true });
+    return { dev: stats.dev, ino: stats.ino };
+  },
+};
+
 export function normalizeHomePath(value: string, platform: NodeJS.Platform = process.platform): string {
   const api = pathApi(platform);
-  const resolved = api.resolve(value);
+  // Windows names one directory both `C:\Users\RUNNER~1` and `C:\Users\runneradmin`: .NET-launched processes
+  // see the long name while Node keeps whichever it was given. Only this machine's own filesystem can say which
+  // spellings are one directory, and only for paths that exist; everything else stays lexical.
+  let physical: string | undefined;
+  if (platform === "win32" && process.platform === "win32") {
+    try { physical = nodePhysicalPathFs.realpath(value); } catch { /* Missing path: lexical spelling. */ }
+  }
+  const resolved = api.resolve(physical ?? value);
   const root = api.parse(resolved).root;
   const trimmed = resolved.length > root.length ? resolved.replace(/[\\/]+$/, "") : resolved;
   return platform === "win32" ? trimmed.toLowerCase() : trimmed;
+}
+
+/**
+ * Whether two paths name the same directory: the same normalized spelling, or (on this machine's own filesystem)
+ * the same physical directory behind a symlink, a junction, a case variant or a Windows 8.3 alias.
+ */
+export function samePhysicalPath(
+  first: string,
+  second: string,
+  platform: NodeJS.Platform = process.platform,
+  fs?: PhysicalPathFs,
+): boolean {
+  if (normalizeHomePath(first, platform) === normalizeHomePath(second, platform)) return true;
+  if (!fs && platform !== process.platform) return false;
+  const io = fs ?? nodePhysicalPathFs;
+  try {
+    const left = io.realpath(first);
+    const right = io.realpath(second);
+    const a = io.stat(left);
+    const b = io.stat(right);
+    // Some Windows filesystems report no file id; their resolved spellings are then the only evidence.
+    if (a.ino === 0n || b.ino === 0n) {
+      return platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+    }
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
 }
 
 function resolveDefaultHome(platform: NodeJS.Platform, override?: string): string {

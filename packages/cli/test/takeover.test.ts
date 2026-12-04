@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -317,6 +317,47 @@ describe("Clean-Takeover 4-Phase Engine", () => {
 
     // Must never retire if standaloneApp itself IS <home>/LinkShell.app
     expect(retireMacUnpackedBundle(home, join(home, "LinkShell.app"), { platform: "darwin" })).toBeUndefined();
+  });
+
+  it("never calls the app's own bundle foreign when the Host recorded another spelling of it", () => {
+    const root = mkdtempSync(join(tmpdir(), "ls-owner-"));
+    try {
+      const bundle = join(root, "LinkShell");
+      const other = join(root, "Other");
+      mkdirSync(bundle);
+      mkdirSync(other);
+      const inv: ProcessInventory = {
+        home,
+        platform: process.platform,
+        currentPid: 1,
+        ancestorPids: [1],
+        processes: [makeProcess({ pid: 10, kind: "host", home })],
+        legacyArtifacts: [],
+      };
+      const check = (hostOwner: string) => evaluateTakeoverTriggers({
+        expectedVersion: "0.10.137",
+        liveHostVersion: "0.10.137",
+        hostOwner,
+        standaloneApp: bundle,
+        inventory: inv,
+      });
+
+      // The Windows installer reopens the app with the long name while the Host may hold the short (8.3) one;
+      // a trailing separator or another spelling of the same directory must not stop the just-recovered Host.
+      expect(check(`${bundle}/`).needed).toBe(false);
+      const link = join(root, "LinkShell-link");
+      let linked = true;
+      try { symlinkSync(bundle, link, "junction"); } catch { linked = false; }
+      if (linked) expect(check(link)).toMatchObject({ needed: false, foreignHostOwner: false });
+      const upper = join(root, "LINKSHELL");
+      if (existsSync(upper)) expect(check(upper)).toMatchObject({ needed: false, foreignHostOwner: false });
+
+      // A genuinely different installation still is foreign.
+      expect(check(other)).toMatchObject({ needed: true, reasons: ["foreign-host"], foreignHostOwner: true });
+      expect(check(join(root, "Missing"))).toMatchObject({ needed: true, foreignHostOwner: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

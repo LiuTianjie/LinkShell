@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -10,8 +10,11 @@ import {
   extractHomeArg,
   inspectProcessInventory,
   isProtectedWindowsScreenService,
+  normalizeHomePath,
   parseUnixPsOutput,
   parseWindowsCimOutput,
+  samePhysicalPath,
+  type PhysicalPathFs,
   type RawProcessEntry,
 } from "../src/process-inventory.js";
 import { resetShippedAppCache, resolveShippedApp } from "../src/input.js";
@@ -172,6 +175,72 @@ describe("process-inventory parsing and classification", () => {
     expect(pids).toEqual([1001, 1002, 1004]);
     expect(inventory.processes.find((p) => p.pid === 1000)).toBeUndefined();
     expect(inventory.processes.find((p) => p.pid === 1003)).toBeUndefined();
+  });
+});
+
+describe("samePhysicalPath (Windows 8.3 aliases, case variants, symlinks)", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  // A Windows volume where `C:\Users\RUNNER~1` is the 8.3 alias of `C:\Users\runneradmin`.
+  const shortName: PhysicalPathFs = {
+    realpath: (path) => {
+      const long = path.replace(/\\+$/, "").replace(/^C:\\Users\\RUNNER~1(?=\\|$)/i, "C:\\Users\\runneradmin");
+      if (!/^C:\\Users\\runneradmin\\AppData\\Local\\LinkShell$/i.test(long)) throw new Error(`ENOENT: ${path}`);
+      return "C:\\Users\\runneradmin\\AppData\\Local\\LinkShell";
+    },
+    stat: () => ({ dev: 7n, ino: 42n }),
+  };
+
+  it("treats an 8.3 short spelling and the long spelling of one Windows bundle as the same", () => {
+    const short = "C:\\Users\\RUNNER~1\\AppData\\Local\\LinkShell";
+    const long = "C:\\Users\\runneradmin\\AppData\\Local\\LinkShell";
+    // Lexically they differ, which is what made a recovered Host look foreign.
+    expect(normalizeHomePath(short, "win32")).not.toBe(normalizeHomePath(long, "win32"));
+    expect(samePhysicalPath(short, long, "win32", shortName)).toBe(true);
+    expect(samePhysicalPath(`${long}\\`, short.toLowerCase(), "win32", shortName)).toBe(true);
+  });
+
+  it("still tells different Windows bundles apart", () => {
+    const other: PhysicalPathFs = {
+      realpath: (path) => path,
+      stat: (path) => ({ dev: 7n, ino: path.includes("Other") ? 43n : 42n }),
+    };
+    expect(samePhysicalPath("C:\\Users\\a\\LinkShell", "C:\\Users\\a\\Other\\LinkShell", "win32", other)).toBe(false);
+    // A missing path is never the same as an existing one.
+    expect(samePhysicalPath("C:\\Users\\RUNNER~1\\Gone", "C:\\Users\\runneradmin\\AppData\\Local\\LinkShell", "win32", shortName)).toBe(false);
+  });
+
+  it("falls back to the resolved spellings when Windows reports no file id", () => {
+    const noIds: PhysicalPathFs = { realpath: shortName.realpath, stat: () => ({ dev: 0n, ino: 0n }) };
+    expect(samePhysicalPath("C:\\Users\\RUNNER~1\\AppData\\Local\\LinkShell", "C:\\Users\\runneradmin\\AppData\\Local\\LinkShell", "win32", noIds)).toBe(true);
+  });
+
+  it("compares other platforms' paths lexically without touching this filesystem", () => {
+    const foreign = process.platform === "win32" ? "darwin" : "win32";
+    expect(samePhysicalPath("C:\\Users\\RUNNER~1\\LinkShell", "C:\\Users\\runneradmin\\LinkShell", foreign)).toBe(false);
+    expect(samePhysicalPath("C:\\Users\\A\\LinkShell", "c:\\users\\a\\LinkShell\\", "win32")).toBe(true);
+  });
+
+  it("treats a symlink or a case variant of a real directory on this machine as the same directory", () => {
+    const root = mkdtempSync(join(tmpdir(), "ls-physical-"));
+    dirs.push(root);
+    const bundle = join(root, "LinkShell");
+    const other = join(root, "Other");
+    mkdirSync(bundle);
+    mkdirSync(other);
+    expect(samePhysicalPath(bundle, other)).toBe(false);
+
+    const link = join(root, "LinkShell-link");
+    let linked = true;
+    try { symlinkSync(bundle, link, "junction"); } catch { linked = false; }
+    if (linked) expect(samePhysicalPath(link, bundle)).toBe(true);
+
+    const upper = join(root, "LINKSHELL");
+    // Only a case-insensitive volume (macOS and Windows defaults) names one directory both ways.
+    if (existsSync(upper)) expect(samePhysicalPath(upper, bundle)).toBe(true);
   });
 });
 

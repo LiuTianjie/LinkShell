@@ -18,6 +18,7 @@ import {
   inspectProcessInventory,
   normalizeHomePath,
   reapOrphans,
+  samePhysicalPath,
   type ClassifiedProcess,
   type ProcessInventory,
 } from "@linkshell/host";
@@ -368,11 +369,13 @@ export function evaluateTakeoverTriggers(input: {
     reasons.push("version-mismatch");
   }
 
+  // By physical identity: a Windows 8.3 alias (`RUNNER~1` vs `runneradmin`), a case variant or a symlink of this
+  // very bundle is not a foreign Host, and taking it over would stop the Host the app has just recovered.
   const foreignHostOwner = Boolean(
     input.standaloneApp &&
     input.hostOwner &&
     input.hostOwner !== "none" &&
-    normalizeHomePath(input.hostOwner, input.inventory.platform) !== normalizeHomePath(input.standaloneApp, input.inventory.platform),
+    !samePhysicalPath(input.hostOwner, input.standaloneApp, input.inventory.platform),
   );
   if (foreignHostOwner) reasons.push("foreign-host");
 

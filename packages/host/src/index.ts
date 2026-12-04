@@ -31,11 +31,13 @@ export {
   isProtectedWindowsScreenService,
   normalizeHomePath,
   parseUnixPsOutput,
+  samePhysicalPath,
   parseWindowsCimOutput,
   type ClassifiedProcess,
   type ClassifyOptions,
   type InventoryOptions,
   type LinkShellProcessKind,
+  type PhysicalPathFs,
   type ProcessInventory,
   type RawProcessEntry,
 } from "./process-inventory.js";
