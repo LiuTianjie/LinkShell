@@ -253,8 +253,54 @@ describe("codex mapper", () => {
       { threadId: "t", permissions: { network: { enabled: true }, fileSystem: null } },
       "43",
     );
+    expect(permissions?.update).toMatchObject({
+      sessionUpdate: "ls_permission",
+      requestId: "43",
+      title: "Grant additional permissions",
+      detail: "网络访问：允许网络访问",
+      tool: {
+        title: "Permissions",
+        kind: "other",
+        rawInput: { permissions: { network: { enabled: true }, fileSystem: null } },
+        locations: [],
+      },
+    });
     expect(permissions?.respond("session")).toEqual({ permissions: { network: { enabled: true }, fileSystem: null }, scope: "session" });
     expect(permissions?.respond("deny")).toEqual({ permissions: {}, scope: "turn" });
+
+    // X2: Always format full structured permission scope alongside reason (never hide paths/hosts/entitlements/unknown keys).
+    const richPerms = {
+      fileSystem: { read: ["/repo/secrets", "/etc/hosts"], write: ["/repo/out"] },
+      network: { enabled: true, hosts: ["api.example.com", "cdn.example.com"], rules: [{ protocol: "https", port: 443 }] },
+      macos: { accessibility: true, preferences: "read_write", automations: { bundle_ids: ["com.apple.Safari"] } },
+      clipboard: { mode: "read" },
+    };
+    const scoped = mapApprovalRequest(
+      "item/permissions/requestApproval",
+      {
+        threadId: "t",
+        itemId: "perm-item-1",
+        reason: "Need to inspect logs and upload report",
+        permissions: richPerms,
+      },
+      "44",
+    );
+    expect(scoped?.update.detail).toContain("Need to inspect logs and upload report");
+    expect(scoped?.update.detail).toContain("/repo/secrets");
+    expect(scoped?.update.detail).toContain("/etc/hosts");
+    expect(scoped?.update.detail).toContain("/repo/out");
+    expect(scoped?.update.detail).toContain("api.example.com");
+    expect(scoped?.update.detail).toContain("cdn.example.com");
+    expect(scoped?.update.detail).toContain("accessibility");
+    expect(scoped?.update.detail).toContain("preferences=read_write");
+    expect(scoped?.update.detail).toContain("com.apple.Safari");
+    expect(scoped?.update.detail).toContain("clipboard");
+    expect(scoped?.update.tool).toEqual({
+      title: "Permissions",
+      kind: "other",
+      rawInput: { reason: "Need to inspect logs and upload report", permissions: richPerms },
+      locations: [{ path: "/repo/secrets" }, { path: "/etc/hosts" }, { path: "/repo/out" }],
+    });
     expect(mapApprovalRequest("item/tool/requestUserInput", { threadId: "t" }, "44")).toBeUndefined();
   });
 

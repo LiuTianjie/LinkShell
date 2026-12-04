@@ -22,6 +22,7 @@ import {
   type AcpFeatures,
   type AcpProvider,
   type PendingPermissionSummary,
+  type PermissionResolutionReason,
   type WorkflowAgentState,
   type EditorRequest,
   type EditorResult,
@@ -221,6 +222,8 @@ export class AcpDriver implements AgentDriver {
   private restartTimer?: ReturnType<typeof setTimeout>;
   private restartDelay = 1000;
   private stopped = false;
+  /** Set on ACP protocol version incompatibility (-32022 / mismatched version); halts auto-restarts until reconfigured. */
+  private protocolError?: AcpProtocolError;
   private nextPermissionId = 1;
   private authenticating?: { connection: AcpConnection; promise: Promise<void> };
   private credentialsChanged = false;
@@ -298,6 +301,7 @@ export class AcpDriver implements AgentDriver {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.protocolError = undefined;
     if (this.restartTimer) clearTimeout(this.restartTimer);
     for (const state of this.sessions.values()) {
       clearTimeout(state.cancelTimer);
@@ -314,9 +318,19 @@ export class AcpDriver implements AgentDriver {
     await this.mcp.close();
   }
 
+  private unavailableError(fallback: string): RpcError {
+    if (this.protocolError) {
+      return RpcError.app("protocol_incompatible", this.protocolError.message, {
+        requestedVersion: this.protocolError.requestedVersion,
+        agentVersions: this.protocolError.agentVersions,
+      });
+    }
+    return RpcError.app("agent_unavailable", this.current.problem ?? fallback);
+  }
+
   async acpInfo(nativeId?: string): Promise<{ features: AcpFeatures; settings: AcpAgentSettings; interactions: PendingPermissionSummary[] }> {
     await this.ensureStarted();
-    if (!this.connection?.alive) throw RpcError.app("agent_unavailable", this.current.problem ?? "ACP 启动失败");
+    if (!this.connection?.alive) throw this.unavailableError("ACP 启动失败");
     const caps = this.connection.capabilities;
     return { features: {
       protocolVersion: this.connection.protocolVersion,
@@ -349,6 +363,7 @@ export class AcpDriver implements AgentDriver {
     } else {
       await this.stop();
       this.stopped = false;
+      this.protocolError = undefined;
       this.children.clear();
       for (const [id, state] of this.sessions) {
         state.loaded = false;
@@ -626,7 +641,7 @@ export class AcpDriver implements AgentDriver {
   async attach(nativeId: string, context: AttachContext): Promise<HistoryItem[]> {
     // Lazy agents have no capabilities until initialize has completed.
     await this.ensureStarted();
-    if (!this.connection?.alive) throw RpcError.app("agent_unavailable", this.current.problem ?? `${this.label} 尚未启动`);
+    if (!this.connection?.alive) throw this.unavailableError(`${this.label} 尚未启动`);
     const state = this.stateFor(nativeId, context.cwd);
     if (state.loaded) {
       this.emitConfig(nativeId, state);
@@ -808,7 +823,21 @@ export class AcpDriver implements AgentDriver {
   async cancelSubagent(nativeId: string, childId: string): Promise<void> {
     const permitted = [...this.children.get(childId)?.entries() ?? []].some(([parent, association]) => association.canCancel && (parent === nativeId || this.isChildOf(parent, nativeId)));
     if (!permitted) throw RpcError.app("not_supported", "这个子代理未允许单独停止");
+    // A2: Invalidate ONLY the target subagent and its descendants BEFORE sending session/cancel;
+    // parent and sibling pending approvals remain untouched.
+    for (const targetId of this.collectSessionSubtree(childId)) {
+      const targetState = this.sessions.get(targetId);
+      if (targetState) this.cancelPermissions(targetState, "cancelled");
+    }
     this.connection?.notify("session/cancel", { sessionId: childId });
+  }
+
+  private collectSessionSubtree(rootId: string): string[] {
+    const targets: string[] = [rootId];
+    for (const id of this.sessions.keys()) {
+      if (id !== rootId && this.isChildOf(id, rootId)) targets.push(id);
+    }
+    return targets;
   }
 
   /** Stops the running turn only: the chosen (or first) queued message starts as soon as it has ended. */
@@ -907,6 +936,8 @@ export class AcpDriver implements AgentDriver {
     // The transport becomes alive before initialize returns. Concurrent calls
     // must wait for that handshake before reading capabilities or sending RPCs.
     if (this.booting) return this.booting;
+    // A3: Do not respawn or auto-upgrade after a protocol version incompatibility until user changes config.
+    if (this.protocolError) return Promise.resolve();
     const refresh = this.credentialsChanged && ![...this.sessions.values()].some((state) => state.turnActive);
     if (this.connection?.alive && !refresh) return Promise.resolve();
     clearTimeout(this.restartTimer); this.restartTimer = undefined;
@@ -968,6 +999,7 @@ export class AcpDriver implements AgentDriver {
         embeddedContext: caps.promptCapabilities?.embeddedContext === true,
       };
       this.current = { installed: true, version: this.current.version || init.agentInfo?.version };
+      this.protocolError = undefined;
       this.restartDelay = 1000;
     } catch (error) {
       await connection.stop();
@@ -976,7 +1008,16 @@ export class AcpDriver implements AgentDriver {
         version: this.current.version,
         problem: `${this.label} 启动失败：${error instanceof Error ? error.message : String(error)}`,
       };
-      if (!(error instanceof AcpProtocolError)) this.scheduleRestart();
+      if (error instanceof AcpProtocolError) {
+        this.protocolError = error;
+        if (this.restartTimer) {
+          clearTimeout(this.restartTimer);
+          this.restartTimer = undefined;
+        }
+      } else {
+        this.protocolError = undefined;
+        this.scheduleRestart();
+      }
     }
   }
 
@@ -996,7 +1037,7 @@ export class AcpDriver implements AgentDriver {
   }
 
   private scheduleRestart(): void {
-    if (this.stopped || this.restartTimer) return;
+    if (this.stopped || this.restartTimer || this.protocolError) return;
     const delay = this.restartDelay;
     this.restartDelay = Math.min(this.restartDelay * 2, 30_000);
     this.restartTimer = setTimeout(() => {
@@ -1306,6 +1347,14 @@ export class AcpDriver implements AgentDriver {
       return this.mcp.request(params, controller.signal).finally(() => this.serviceRequests.delete(id));
     }
     if (method.startsWith("fs/") || method.startsWith("terminal/")) {
+      const services = this.connection?.advertisedClientServices;
+      const allowed = method.startsWith("fs/") ? services?.fs === true : services?.terminal === true;
+      if (!allowed) {
+        throw new RpcError(
+          -32601,
+          `LinkShell does not advertise ${method} for ACP v${this.connection?.effectiveProtocolVersion ?? 2}`,
+        );
+      }
       const controller = new AbortController(); this.serviceRequests.set(id, controller);
       return this.services.request(method, params, controller.signal).finally(() => this.serviceRequests.delete(id));
     }
@@ -1392,13 +1441,13 @@ export class AcpDriver implements AgentDriver {
         if (pending.rpcId !== id) continue;
         state.permissions.delete(requestId);
         pending.resolve({ outcome: { outcome: "cancelled" } });
-        this.publish(sessionId, { sessionUpdate: "ls_permission_resolved", requestId });
+        this.publish(sessionId, { sessionUpdate: "ls_permission_resolved", requestId, reason: "cancelled" });
       }
       for (const [requestId, pending] of state.questions) {
         if (pending.rpcId !== id) continue;
         state.questions.delete(requestId);
         pending.resolve(pending.request.respond("cancel"));
-        this.publish(sessionId, { sessionUpdate: "ls_permission_resolved", requestId });
+        this.publish(sessionId, { sessionUpdate: "ls_permission_resolved", requestId, reason: "cancelled" });
       }
     }
   }
@@ -1415,9 +1464,9 @@ export class AcpDriver implements AgentDriver {
     this.publish(owner!.id, { sessionUpdate: "ls_permission_resolved", requestId, optionId: "answered", answers: recorded });
   }
 
-  private cancelPermissions(state: AcpSessionState): void {
+  private cancelPermissions(state: AcpSessionState, reason: PermissionResolutionReason = "cancelled"): void {
     const nativeId = [...this.sessions].find(([, value]) => value === state)?.[0];
-    if (nativeId) for (const requestId of [...state.permissions.keys(), ...state.questions.keys()]) this.publish(nativeId, { sessionUpdate: "ls_permission_resolved", requestId });
+    if (nativeId) for (const requestId of [...state.permissions.keys(), ...state.questions.keys()]) this.publish(nativeId, { sessionUpdate: "ls_permission_resolved", requestId, reason });
     for (const pending of state.permissions.values()) pending.resolve({ outcome: { outcome: "cancelled" } });
     state.permissions.clear();
     for (const pending of state.questions.values()) pending.resolve(pending.request.respond("cancel"));
@@ -1591,7 +1640,7 @@ export class AcpDriver implements AgentDriver {
   protected async rpc<T = unknown>(method: string, params: unknown, timeoutMs?: number): Promise<T> {
     if (!this.stopped && this.current.installed) await this.ensureStarted();
     if (!this.connection?.alive) {
-      throw RpcError.app("agent_unavailable", this.current.problem ?? `${this.label} 没有在运行`);
+      throw this.unavailableError(`${this.label} 没有在运行`);
     }
     const connection = this.connection;
     const opensSession = ["session/new", "session/load", "session/resume", "session/fork"].includes(method);

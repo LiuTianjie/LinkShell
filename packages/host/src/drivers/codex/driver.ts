@@ -35,7 +35,7 @@ import { nestHistory, nestUnder } from "../nesting.js";
 import { inOrder } from "../queue.js";
 import { configOptions, effective, newThreadModels, settingsFrom, settingsFromConfig, settingsFromTurnContext, turnOverrides, type CodexModel, type CodexOverrides, type CodexSettings } from "./settings.js";
 import { COMMANDS, INIT_PROMPT, commandOf, type CodexSkill } from "./commands.js";
-import { DesktopUnconfirmed, desktopBusSocket, interruptThroughDesktop, startThroughDesktop, steerThroughDesktop, updateSettingsThroughDesktop } from "./desktop-ipc.js";
+import { DesktopUnconfirmed, desktopBusSocket, interruptThroughDesktop, setDesktopIpcLogger, startThroughDesktop, steerThroughDesktop, updateSettingsThroughDesktop } from "./desktop-ipc.js";
 import { CodexMcpApps } from "./mcp-apps.js";
 
 export interface CodexDriverOptions {
@@ -61,6 +61,24 @@ export interface CodexDriverOptions {
   releaseDelayMs?: number;
   /** How long to look for a turn the desktop app was asked to start and didn't confirm. */
   confirmStartMs?: number;
+  /** Optional backoff schedule (ms) for Unix socket reconnect retries while the self-hosted app-server child stays alive. */
+  reconnectBackoffsMs?: readonly number[];
+}
+
+/**
+ * Codex `thread/fork` only honored `lastTurnId` truncation starting in 0.143.0
+ * (0.142.0 accepted the RPC and silently returned full history). Unversioned/fake
+ * dev builds (`0.0.0*` or missing) stay allowed so local/test fixtures keep working.
+ */
+export function supportsNativeMidTurnFork(version: string | undefined): boolean {
+  if (!version) return true;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+  if (!match) return true;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  if (major === 0 && minor === 0 && patch === 0) return true;
+  return major > 0 || (major === 0 && minor >= 143);
 }
 
 /** Where a thread is loaded: this host's app-server, or Codex's own background server. */
@@ -381,6 +399,7 @@ export class CodexDriver implements AgentDriver {
 
   async start(host: DriverHost): Promise<DriverStatus> {
     this.host = host;
+    setDesktopIpcLogger((message) => host.log(message));
     this.stopped = false;
     const installation = await findCodex(this.options.command, this.options.env);
     if (!installation) {
@@ -504,6 +523,12 @@ export class CodexDriver implements AgentDriver {
   async fork(nativeId: string, options: ForkOptions): Promise<DiscoveredSession> {
     let lastTurnId: string | undefined;
     if (options.upTo) {
+      if (!supportsNativeMidTurnFork(this.current.version)) {
+        throw RpcError.app(
+          "not_supported",
+          `当前 Codex 版本（${this.current.version}）不支持按指定轮次原生分叉（需 0.143.0 及以上）`,
+        );
+      }
       const thread = await this.readThread(nativeId, nativeId);
       const turns = thread.turns ?? [];
       const picked = options.upTo;
@@ -762,7 +787,7 @@ export class CodexDriver implements AgentDriver {
   }
 
   /** Says where the joined thread stands, then lets through what arrived while it was being read. */
-  private goLive(threadId: string, { thread, underWay }: Joined): void {
+  private goLive(threadId: string, { thread, underWay }: Joined, options?: { skipStartForTurnId?: string }): void {
     void this.syncTasks(threadId);
     const state = this.stateOf(threadId);
     const active = thread.turns?.find((turn) => turn.status === "inProgress");
@@ -771,7 +796,9 @@ export class CodexDriver implements AgentDriver {
     state.begun = undefined;
     state.joinedUnderWay = undefined;
     // A turn already running: the session shows as working, and its end has a start to close.
-    if (active) this.host?.update(this.id, threadId, { sessionUpdate: "ls_turn", state: "started", turnId: active.id });
+    if (active && active.id !== options?.skipStartForTurnId) {
+      this.host?.update(this.id, threadId, { sessionUpdate: "ls_turn", state: "started", turnId: active.id });
+    }
     this.host?.update(this.id, threadId, { sessionUpdate: "ls_status", state: threadStateOf(thread.status) });
     this.announceQuestions(threadId, thread, true);
     // Exclude in-progress items of an active turn: `threadToHistory` skipped them, so `underWay`
@@ -2146,9 +2173,12 @@ export class CodexDriver implements AgentDriver {
       command: this.command,
       env: this.options.env,
       clientVersion: this.options.hostVersion,
+      reconnectBackoffsMs: this.options.reconnectBackoffsMs,
       log: (message) => this.host?.log(message),
       onNotification: (method, params) => this.onNotification(method, params, "own"),
       onRequest: (method, params, id) => this.onServerRequest(method, params, id, "own"),
+      onDisconnected: (reason) => this.onDisconnected(reason),
+      onReconnected: () => this.onReconnected(),
       onDown: (reason) => this.onDown(reason),
     });
     this.server = server;
@@ -2165,6 +2195,69 @@ export class CodexDriver implements AgentDriver {
       };
       this.scheduleRestart();
     }
+  }
+
+  /**
+   * Unix control socket dropped while our self-hosted app-server PID is still alive.
+   * Preserve live turns & sibling TUI sessions instead of killing the subprocess.
+   */
+  private onDisconnected(reason: string): void {
+    this.paginatedTurns.delete("own");
+    if (this.stopped) return;
+    this.host?.log(`[codex] ${reason}; waiting for socket reconnect`);
+    // Approvals from the closed socket cannot be answered on the old RPC peer; clear them cleanly.
+    this.abandonApprovals("own");
+  }
+
+  /** Reconciles attached self-hosted threads against the still-running app-server after a socket reconnect. */
+  private onReconnected(): void {
+    if (this.stopped) return;
+    this.current = { installed: true, version: this.current.version };
+    this.restartDelay = this.options.restartDelayMs ?? 1000;
+    void this.reconcileOwnThreadsAfterReconnect();
+  }
+
+  private async reconcileOwnThreadsAfterReconnect(): Promise<void> {
+    const ownThreads = [...this.attached].filter((threadId) => !this.inShared.has(threadId));
+    for (const threadId of ownThreads) {
+      if (this.stopped || !this.attached.has(threadId) || this.inShared.has(threadId)) continue;
+      const prevTurnId = this.stateOf(threadId).activeTurnId;
+      try {
+        const joined = await this.subscribe(threadId);
+        if (this.stopped || !this.attached.has(threadId)) continue;
+        // Reconcile any items completed during the brief socket disconnect (host deduplicates by itemId).
+        const history = await this.withSubAgents(threadId, joined.thread, threadToHistory(joined.thread, this.mcpApps.lookup(threadId)));
+        for (const item of history) {
+          for (const update of item.updates) {
+            this.host?.update(this.id, threadId, update, item.itemId, item.ts);
+          }
+        }
+        const active = joined.thread.turns?.find((turn) => turn.status === "inProgress");
+        if (prevTurnId && active?.id !== prevTurnId) {
+          const prevTurn = joined.thread.turns?.find((turn) => turn.id === prevTurnId);
+          const stopReason =
+            prevTurn?.status === "interrupted"
+              ? "cancelled"
+              : prevTurn?.status === "failed"
+                ? "error"
+                : "end_turn";
+          this.host?.update(this.id, threadId, { sessionUpdate: "ls_turn", state: "ended", turnId: prevTurnId, stopReason });
+        }
+        this.goLive(threadId, joined, { skipStartForTurnId: prevTurnId });
+      } catch (error) {
+        if (error instanceof Error && /no rollout/i.test(error.message) && (this.fresh.has(threadId) || this.startedHere.has(threadId))) {
+          continue;
+        }
+        this.host?.log(`[codex] could not reconcile thread ${threadId} after reconnect: ${error instanceof Error ? error.message : String(error)}`);
+        this.attached.delete(threadId);
+        const turnId = this.stateOf(threadId).activeTurnId;
+        if (turnId) this.host?.update(this.id, threadId, { sessionUpdate: "ls_turn", state: "ended", turnId, stopReason: "error" });
+        this.threads.delete(threadId);
+        this.host?.update(this.id, threadId, { sessionUpdate: "ls_status", state: "offline" });
+        this.host?.detached(this.id, threadId);
+      }
+    }
+    if (!this.stopped) await this.reattachLoaded();
   }
 
   /** Follows every thread already live in the app-server (e.g. opened in the TUI). */

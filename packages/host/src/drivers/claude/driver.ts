@@ -13,6 +13,17 @@ import { parseClaudeAuthStatus, runStatusCommand } from "../auth.js";
 import type { AttachContext, DesktopLaunch, DesktopLaunchContext, DiscoveredSession, ForkOptions, HistoryItem, LaunchSpec, SessionLineage, SideOutput, SideRequest } from "../types.js";
 import type { DriverBehavior } from "../behavior.js";
 import { allSessionHolders, descendsFrom, isDesktopApp, sessionHolders, type SessionHolder } from "./holders.js";
+import {
+  assertRemoteTakeoverCompatible,
+  deserializeLaunchPolicy,
+  isEmptyLaunchPolicy,
+  LAUNCH_POLICY_STATE_KEY,
+  launchPolicyResumeMeta,
+  parseClaudeLaunchPolicy,
+  readProcessArgs,
+  serializeLaunchPolicy,
+  type ClaudeLaunchPolicy,
+} from "./launch-policy.js";
 import { processEnv, routingFrom, type ClaudeRouting } from "./routing.js";
 import { ClaudeTasks } from "./tasks.js";
 import { stopTaskGroup } from "./task-process.js";
@@ -1130,7 +1141,8 @@ export class ClaudeDriver extends AcpDriver {
     await this.leaveRemote(nativeId);
     this.setMode(nativeId, "desktop");
     this.setWriter(nativeId, "desktop");
-    return this.launchSpec(["--resume", nativeId]);
+    const policy = this.storedLaunchPolicy(nativeId);
+    return this.launchSpec(["--resume", nativeId, ...(policy?.reclaimArgs ?? [])]);
   }
 
   async desktopLaunch(args: string[], nativeId: string | undefined, context: DesktopLaunchContext): Promise<DesktopLaunch> {
@@ -1154,10 +1166,12 @@ export class ClaudeDriver extends AcpDriver {
       this.unwrittenSessions.add(forkTarget);
       this.modes.set(forkTarget, "desktop");
       this.setWriter(forkTarget, "desktop");
+      this.persistLaunchPolicy(forkTarget, parseClaudeLaunchPolicy(parsed.rest, { cwd: context.cwd }));
       return { ...this.launchSpec(launchArgs), nativeId: forkTarget, cwd: context.cwd };
     }
     let id = sourceId ?? parsed.sessionId;
-    let rest = parsed.rest;
+    const rawPolicyArgs = parsed.rest;
+    let rest = rawPolicyArgs;
     if (id) {
       await this.leaveRemote(id);
       rest = ["--resume", id, ...rest];
@@ -1169,6 +1183,7 @@ export class ClaudeDriver extends AcpDriver {
     if (sourceId ?? parsed.sessionId) this.setMode(id, "desktop");
     else this.modes.set(id, "desktop"); // brand new: not registered yet, attach() reports it
     this.setWriter(id, "desktop");
+    this.persistLaunchPolicy(id, parseClaudeLaunchPolicy(rawPolicyArgs, { cwd: context.cwd }));
     return { ...this.launchSpec(rest), nativeId: id, cwd: context.cwd };
   }
 
@@ -1328,9 +1343,25 @@ export class ClaudeDriver extends AcpDriver {
     // Before a `linkshell claude` terminal steps aside: its Claude is the one to read.
     if (!state?.loaded) await this.followHolder(nativeId);
     const desktop = this.host?.desktop(this.id, nativeId);
+    const policy = await this.resolveLaunchPolicy(nativeId, cwd, Boolean(desktop));
+    // C2: Refuse remote takeover BEFORE yielding desktop when unrepresentable CLI restrictions apply.
+    assertRemoteTakeoverCompatible(policy);
     let alsoOpenIn: "app" | "terminal" | undefined;
     if (desktop) {
-      await desktop.yield();
+      const outcome = await desktop.yield();
+      // C1: Never resume concurrently with a still-running desktop writer.
+      if (outcome === "timeout") {
+        throw RpcError.app("handoff_timeout", "电脑上的 Claude 没能在限定时间内退出，已保留电脑端控制权；请稍后重试。");
+      }
+      if (outcome !== "yielded") {
+        const clear = await this.waitForNoLiveHolders(nativeId);
+        if (!clear) {
+          throw RpcError.app(
+            "handoff_timeout",
+            "电脑上的 Claude 进程仍在运行，为避免同时写入会话记录已中止接管；请关闭电脑端 Claude 后重试。",
+          );
+        }
+      }
     } else if (this.modes.get(nativeId) !== "remote") {
       const other = await this.elsewhere(nativeId);
       // Two Claudes writing one turn at once would garble it; a message sent now waits instead (see prompt).
@@ -1351,9 +1382,9 @@ export class ClaudeDriver extends AcpDriver {
       if (!target.loaded) {
         this.restoreMessageAliases(nativeId, target);
         const baseParams = await this.sessionParameters(cwd, target.settings);
-        const routed = this.routedMeta(nativeId) as { _meta?: Record<string, unknown> };
+        const routed = this.routedMeta(nativeId, policy) as { _meta?: Record<string, unknown> };
         const mergedMeta = baseParams._meta || routed._meta
-          ? { _meta: { ...(baseParams._meta as Record<string, unknown> | undefined), ...routed._meta } }
+          ? { _meta: mergeMetaObjects(baseParams._meta as Record<string, unknown> | undefined, routed._meta) }
           : {};
         // Leaves a little of the budget for the settings below; omit replayFrom because the transcript owns history.
         const response = await this.rpc<Record<string, unknown>>("session/resume", { ...baseParams, ...mergedMeta, sessionId: nativeId }, Math.max(5000, deadline - Date.now() - 8000))
@@ -1575,12 +1606,97 @@ export class ClaudeDriver extends AcpDriver {
     }
   }
 
-  /** What opens the session in the adapter, with the API taken from the computer's Claude, if any. */
-  private routedMeta(nativeId: string): Record<string, unknown> {
-    const base = this.sessionMeta() as { _meta?: { claudeCode?: Record<string, unknown> } };
+  private storedLaunchPolicy(nativeId: string): ClaudeLaunchPolicy | undefined {
+    return deserializeLaunchPolicy(this.host?.state(this.id, nativeId).get(LAUNCH_POLICY_STATE_KEY));
+  }
+
+  private persistLaunchPolicy(nativeId: string, policy: ClaudeLaunchPolicy): void {
+    this.host?.state(this.id, nativeId).set(LAUNCH_POLICY_STATE_KEY, serializeLaunchPolicy(policy));
+  }
+
+  private async readHolderArgs(pid: number): Promise<string[] | undefined> {
+    return readProcessArgs(pid);
+  }
+
+  private async detectHolderLaunchPolicy(nativeId: string, cwd: string): Promise<ClaudeLaunchPolicy | undefined> {
+    if (process.platform === "win32") return undefined;
+    const recorded = (await this.foreignHolders(nativeId)).map((holder) => holder.pid);
+    const pids = recorded.length > 0 || this.hasHolderRecords() ? recorded : await this.commandLineHolders(nativeId);
+    for (const pid of new Set(pids)) {
+      const args = await this.readHolderArgs(pid);
+      if (!args) continue;
+      const policy = parseClaudeLaunchPolicy(args, { cwd: cwd || undefined });
+      if (!isEmptyLaunchPolicy(policy)) return policy;
+    }
+    return undefined;
+  }
+
+  private async resolveLaunchPolicy(nativeId: string, cwd: string, hasDesktopController: boolean): Promise<ClaudeLaunchPolicy | undefined> {
+    const stored = this.storedLaunchPolicy(nativeId);
+    if (hasDesktopController) {
+      if (stored) return stored;
+      const detected = await this.detectHolderLaunchPolicy(nativeId, cwd);
+      if (detected) this.persistLaunchPolicy(nativeId, detected);
+      return detected;
+    }
+    // Unmanaged holder: inspect its live argv first so newly added CLI restrictions cannot be bypassed.
+    const detected = await this.detectHolderLaunchPolicy(nativeId, cwd);
+    if (detected) {
+      this.persistLaunchPolicy(nativeId, detected);
+      return detected;
+    }
+    return stored;
+  }
+
+  private async hasLiveDesktopHolder(nativeId: string): Promise<boolean> {
+    const foreign = await this.foreignHolders(nativeId);
+    if (foreign.length > 0) return true;
+    if (!this.hasHolderRecords() && (await this.tuiProcessHolds(nativeId))) return true;
+    return false;
+  }
+
+  private async waitForNoLiveHolders(nativeId: string, waitMs = 1500): Promise<boolean> {
+    if (!(await this.hasLiveDesktopHolder(nativeId))) return true;
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      if (!(await this.hasLiveDesktopHolder(nativeId))) return true;
+    }
+    return false;
+  }
+
+  /** What opens the session in the adapter, with API routing and launch-policy restrictions applied. */
+  private routedMeta(nativeId: string, policy?: ClaudeLaunchPolicy): Record<string, unknown> {
+    const base = this.sessionMeta() as { _meta?: { claudeCode?: Record<string, unknown>; additionalRoots?: string[] } };
     const env = this.routes.get(nativeId);
-    if (!env) return base;
-    return { ...base, _meta: { ...base._meta, claudeCode: { ...base._meta?.claudeCode, options: { env } } } };
+    const policyMeta = launchPolicyResumeMeta(policy);
+    if (!env && !policyMeta.claudeCodeOptions && !policyMeta.additionalRoots?.length) return base;
+
+    const existingClaudeCode = base._meta?.claudeCode ?? {};
+    const existingOptions =
+      existingClaudeCode.options && typeof existingClaudeCode.options === "object" && !Array.isArray(existingClaudeCode.options)
+        ? (existingClaudeCode.options as Record<string, unknown>)
+        : {};
+    const mergedOptions: Record<string, unknown> = {
+      ...existingOptions,
+      ...(policyMeta.claudeCodeOptions ?? {}),
+      ...(env ? { env } : {}),
+    };
+    const nextMeta: Record<string, unknown> = {
+      ...base._meta,
+      ...(Object.keys(existingClaudeCode).length > 0 || Object.keys(mergedOptions).length > 0
+        ? {
+            claudeCode: {
+              ...existingClaudeCode,
+              ...(Object.keys(mergedOptions).length > 0 ? { options: mergedOptions } : {}),
+            },
+          }
+        : {}),
+      ...(policyMeta.additionalRoots?.length
+        ? { additionalRoots: [...new Set([...(base._meta?.additionalRoots ?? []), ...policyMeta.additionalRoots])] }
+        : {}),
+    };
+    return { ...base, _meta: nextMeta };
   }
 
   /** Running Claude processes on this session that this host didn't start. */
@@ -1804,6 +1920,46 @@ function sweepTranscript(path: string, forMs = 15_000): void {
     if (Date.now() < until) setTimeout(sweep, 250).unref();
   };
   sweep();
+}
+
+function mergeMetaObjects(
+  base: Record<string, unknown> | undefined,
+  extra: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...(base ?? {}), ...(extra ?? {}) };
+  const baseClaude =
+    base?.claudeCode && typeof base.claudeCode === "object" && !Array.isArray(base.claudeCode)
+      ? (base.claudeCode as Record<string, unknown>)
+      : undefined;
+  const extraClaude =
+    extra?.claudeCode && typeof extra.claudeCode === "object" && !Array.isArray(extra.claudeCode)
+      ? (extra.claudeCode as Record<string, unknown>)
+      : undefined;
+  if (baseClaude && extraClaude) {
+    const baseOpts =
+      baseClaude.options && typeof baseClaude.options === "object" && !Array.isArray(baseClaude.options)
+        ? (baseClaude.options as Record<string, unknown>)
+        : undefined;
+    const extraOpts =
+      extraClaude.options && typeof extraClaude.options === "object" && !Array.isArray(extraClaude.options)
+        ? (extraClaude.options as Record<string, unknown>)
+        : undefined;
+    merged.claudeCode = {
+      ...baseClaude,
+      ...extraClaude,
+      ...(baseOpts || extraOpts ? { options: { ...(baseOpts ?? {}), ...(extraOpts ?? {}) } } : {}),
+    };
+  }
+  const baseRoots = Array.isArray(base?.additionalRoots)
+    ? base.additionalRoots.filter((entry): entry is string => typeof entry === "string")
+    : undefined;
+  const extraRoots = Array.isArray(extra?.additionalRoots)
+    ? extra.additionalRoots.filter((entry): entry is string => typeof entry === "string")
+    : undefined;
+  if (baseRoots && extraRoots) {
+    merged.additionalRoots = [...new Set([...baseRoots, ...extraRoots])];
+  }
+  return merged;
 }
 
 /** The value of a setting that matches what the session was seen running with, if it says. */

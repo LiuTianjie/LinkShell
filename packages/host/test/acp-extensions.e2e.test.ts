@@ -116,18 +116,23 @@ describe("ACP optional capabilities across the host RPC", () => {
     expect(JSON.stringify(result)).not.toContain("test-only");
   });
 
-  it("keeps a child's approval after the parent turn ends and cancels only the selected child", async () => {
+  it("keeps a child's approval after the parent turn ends and cancels the selected child's pending approval before session/cancel", async () => {
     const f = await setup(); await f.send("CHILD"); await waitFor(() => f.ended() === 1 && f.view().permissions.length === 1);
     const { subagents } = await f.client.call("sessions.subagents", { sessionId: f.session.id });
     expect(subagents[0]).toMatchObject({ nativeSessionId: "child-1", canCancel: true, state: "running" });
     const permission = f.view().permissions[0]!;
     expect(permission.childSessionId).toBe("child-1");
     await f.client.call("sessions.cancelSubagent", { sessionId: f.session.id, nativeSessionId: "child-1" });
-    await waitFor(() => readFileSync(f.log, "utf8").includes('"method":"session/cancel"'));
+    await waitFor(() => f.view().permissions.length === 0 && readFileSync(f.log, "utf8").includes('"method":"session/cancel"'));
     const calls = readFileSync(f.log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
     expect(calls.filter((entry) => entry.method === "session/cancel").map((entry) => entry.params.sessionId)).toEqual(["child-1"]);
-    await f.client.call("sessions.permission", { sessionId: f.session.id, requestId: permission.requestId, optionId: "allow" });
-    await waitFor(() => f.view().permissions.length === 0);
+    const resolved = f.events.find(
+      (event) => event.update.sessionUpdate === "ls_permission_resolved" && event.update.requestId === permission.requestId,
+    );
+    expect(resolved?.update).toMatchObject({ sessionUpdate: "ls_permission_resolved", requestId: permission.requestId, reason: "cancelled" });
+    await expect(
+      f.client.call("sessions.permission", { sessionId: f.session.id, requestId: permission.requestId, optionId: "allow" }),
+    ).rejects.toThrow();
     const nested = f.view().items.find((item) => item.kind === "tool" && item.detail?.type === "subagent");
     expect(nested?.kind === "tool" && nested.sub?.items.some((item) => item.kind === "agent" && item.text === "子代理输出")).toBe(true);
   });

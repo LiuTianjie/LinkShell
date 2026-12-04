@@ -7,18 +7,49 @@ import { createHttpStream } from "@agentclientprotocol/sdk/experimental/http-cli
 import { createWebSocketStream } from "@agentclientprotocol/sdk/experimental/ws-client";
 import { ndJsonStream, type AnyWireMessage } from "@agentclientprotocol/sdk/experimental/v2";
 import WebSocket from "ws";
-import { RpcPeer, type RpcId } from "@linkshell/wire";
+import { RpcError, RpcPeer, type RpcId } from "@linkshell/wire";
 
 export const ACP_PROTOCOL_VERSION = 1;
+/** ACP v2 JSON-RPC error code returned when client and agent share no compatible protocol version. */
+export const ACP_ERR_INCOMPATIBLE_VERSION = -32022;
 // A new console window on Windows, not a process group.
 const grouped = process.platform !== "win32";
 type Json = Record<string, unknown>;
 const object = (value: unknown): Json => value && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
 const supported = (value: unknown) => value !== undefined && value !== null && value !== false;
 
+function extractSupportedVersions(data: unknown): number[] {
+  const record = object(data);
+  const candidates: unknown[] = [];
+  for (const key of ["supportedVersions", "agentVersions", "protocolVersions", "versions"]) {
+    const list = record[key];
+    if (Array.isArray(list)) candidates.push(...list);
+  }
+  if (record.protocolVersion !== undefined) candidates.push(record.protocolVersion);
+  if (record.version !== undefined) candidates.push(record.version);
+  const parsed = candidates
+    .map((entry) => (typeof entry === "number" ? entry : typeof entry === "string" && /^\d+$/.test(entry.trim()) ? Number(entry.trim()) : NaN))
+    .filter((num) => Number.isInteger(num) && num > 0);
+  return [...new Set(parsed)];
+}
+
 export class AcpProtocolError extends Error {
-  constructor(version: unknown, requested = ACP_PROTOCOL_VERSION) {
-    super(`这个 Agent 返回了不兼容的 ACP 协议版本（${String(version ?? "未提供")}）；当前启用 ACP ${requested === 2 ? "1 / 2" : "1"}。请使用兼容的 Agent 版本。`);
+  readonly requestedVersion: 1 | 2;
+  readonly agentVersions: number[];
+  readonly reportedVersion: unknown;
+
+  constructor(version: unknown, requested: 1 | 2 = ACP_PROTOCOL_VERSION, agentVersions?: number[]) {
+    const normalized = agentVersions?.length
+      ? [...new Set(agentVersions.filter((entry) => Number.isInteger(entry) && entry > 0))]
+      : typeof version === "number" && Number.isInteger(version) && version > 0
+        ? [version]
+        : [];
+    const label = normalized.length ? normalized.join(" / ") : String(version ?? "未提供");
+    super(`这个 Agent 返回了不兼容的 ACP 协议版本（${label}）；当前启用 ACP ${requested === 2 ? "1 / 2" : "1"}。请修改配置或使用兼容的 Agent 版本。`);
+    this.name = "AcpProtocolError";
+    this.requestedVersion = requested;
+    this.agentVersions = normalized;
+    this.reportedVersion = version;
   }
 }
 
@@ -127,16 +158,25 @@ export class AcpConnection {
   private stopping = false;
   private closed = false;
   private stderrTail = "";
+  private _effectiveProtocolVersion: 1 | 2 = 1;
+  private _isHybridV1 = false;
+  private _advertisedClientServices: { fs: boolean; terminal: boolean } = { fs: false, terminal: false };
   initializeResult: AcpInitializeResult = {};
   constructor(private readonly options: AcpConnectionOptions) {}
   get capabilities(): AcpAgentCapabilities { return this.initializeResult.agentCapabilities ?? {}; }
   /** The agent's last stderr lines: its own account of a request that hung or failed. */
   get recentStderr(): string { return this.stderrTail.trim().split("\n").slice(-6).join(" | "); }
   get alive(): boolean { return !!this.peer && !this.closed && !this.peer.isClosed; }
-  get protocolVersion(): 1 | 2 { return this.initializeResult.protocolVersion === 2 ? 2 : 1; }
+  get protocolVersion(): 1 | 2 { return this._effectiveProtocolVersion; }
+  get effectiveProtocolVersion(): 1 | 2 { return this._effectiveProtocolVersion; }
+  get isHybridV1(): boolean { return this._isHybridV1; }
+  get advertisedClientServices(): { fs: boolean; terminal: boolean } { return { ...this._advertisedClientServices }; }
 
   async start(): Promise<AcpInitializeResult> {
     this.stopping = false; this.closed = false; this.stderrTail = "";
+    this._effectiveProtocolVersion = 1;
+    this._isHybridV1 = false;
+    this._advertisedClientServices = { fs: false, terminal: false };
     const remote = this.options.transport;
     let stream;
     if (remote) {
@@ -192,13 +232,23 @@ export class AcpConnection {
       session: { notices: {}, compaction: {}, configOptions: { boolean: {} } },
       ...(this.options.experimental !== false ? { subagents: {}, plan: {} } : {}), ...editor,
       _meta: { "subagent-transcript": true, ...this.options.clientMeta } };
-    const raw = await peer.request<Json>("initialize", {
-      protocolVersion: version,
-      clientCapabilities: capabilities, clientInfo: info,
-      // Keeping the v1 fields in this first request lets a v1-only agent negotiate
-      // down without losing the client's v1 capabilities. Later messages are version-specific.
-      ...(version === 2 ? { info, capabilities: { auth: remote ? {} : { terminal: {} }, elicitation, ...editor } } : {}),
-    }, 30_000);
+    let raw: Json;
+    try {
+      raw = await peer.request<Json>("initialize", {
+        protocolVersion: version,
+        clientCapabilities: capabilities, clientInfo: info,
+        // Keeping the v1 fields in this first request lets a v1-only agent negotiate
+        // down without losing the client's v1 capabilities. Later messages are version-specific.
+        ...(version === 2 ? { info, capabilities: { auth: remote ? {} : { terminal: {} }, elicitation, ...editor } } : {}),
+      }, 30_000);
+    } catch (error) {
+      if (error instanceof RpcError && error.code === ACP_ERR_INCOMPATIBLE_VERSION) {
+        const agentVersions = extractSupportedVersions(error.data);
+        await this.stop();
+        throw new AcpProtocolError(agentVersions[0] ?? "不支持", version, agentVersions);
+      }
+      throw error;
+    }
     // Google's Antigravity ACP server (`antigravity-acp-server`) is configured with `protocolVersion: 2`
     // and returns `protocolVersion: 2` while using ACP v1's `agentCapabilities` / `agentInfo` / `authMethods[].id` wire schema.
     const hybridV1 = version === 2 && raw.protocolVersion === 2 && raw.agentCapabilities !== undefined && raw.capabilities === undefined;
@@ -206,6 +256,10 @@ export class AcpConnection {
       await this.stop(); throw new AcpProtocolError(raw.protocolVersion, version);
     }
     if (raw.protocolVersion === 2 && !hybridV1) {
+      this._effectiveProtocolVersion = 2;
+      this._isHybridV1 = false;
+      // ACP v2 removes client filesystem and terminal execution services; fail closed on inbound calls.
+      this._advertisedClientServices = { fs: false, terminal: false };
       const caps = object(raw.capabilities), session = object(caps.session), prompt = object(session.prompt), mcp = object(session.mcp);
       this.initializeResult = {
         protocolVersion: 2, agentInfo: object(raw.info), _meta: object(raw._meta),
@@ -219,7 +273,12 @@ export class AcpConnection {
         },
         authMethods: (Array.isArray(raw.authMethods) ? raw.authMethods : []).map((entry) => { const method = object(entry); return { ...method, id: String(method.methodId), env: Array.isArray(method.env) ? Object.fromEntries(method.env.map((entry) => [object(entry).name, object(entry).value])) : undefined }; }),
       };
-    } else this.initializeResult = { ...(raw as AcpInitializeResult), protocolVersion: 1 };
+    } else {
+      this._effectiveProtocolVersion = 1;
+      this._isHybridV1 = hybridV1;
+      this._advertisedClientServices = { fs: true, terminal: true };
+      this.initializeResult = { ...(raw as AcpInitializeResult), protocolVersion: 1 };
+    }
     return this.initializeResult;
   }
 

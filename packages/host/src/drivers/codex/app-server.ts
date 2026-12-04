@@ -36,6 +36,29 @@ export interface CodexAppServerOptions extends CodexConnectionOptions {
   command?: string;
   env?: NodeJS.ProcessEnv;
   log: (message: string) => void;
+  /** Called when the Unix control socket drops while the self-hosted app-server child is still alive. */
+  onDisconnected?: (reason: string) => void;
+  /** Called once the Unix control socket reconnects and re-initializes against the same running child. */
+  onReconnected?: () => void;
+  /** Backoff schedule (ms) for Unix socket reconnect attempts while child is alive; defaults to 5 attempts (200ms–4s). */
+  reconnectBackoffsMs?: readonly number[];
+}
+
+const DEFAULT_RECONNECT_BACKOFFS_MS = [200, 400, 800, 1600, 4000] as const;
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**
@@ -48,7 +71,11 @@ export function sharedServerSocket(env: NodeJS.ProcessEnv = process.env): string
 }
 
 /** A client connection to an app-server socket. The socket speaks WebSocket; permessage-deflate must be off or the upgrade is reset. */
-async function openConnection(options: CodexConnectionOptions, closing: () => boolean): Promise<{ socket: WebSocket; peer: RpcPeer }> {
+async function openConnection(
+  options: CodexConnectionOptions,
+  closing: () => boolean,
+  onClose?: (socket: WebSocket, reason: string) => void,
+): Promise<{ socket: WebSocket; peer: RpcPeer }> {
   if (closing()) throw new Error("codex app-server closing");
   const socket = new WebSocket(`ws+unix://${options.socketPath}:/`, { perMessageDeflate: false, handshakeTimeout: 10_000 });
   await new Promise<void>((resolve, reject) => {
@@ -69,7 +96,10 @@ async function openConnection(options: CodexConnectionOptions, closing: () => bo
   let ready = false;
   socket.on("close", () => {
     peer.close("codex app-server connection closed");
-    if (ready && !closing()) options.onDown("codex app-server connection closed");
+    if (ready && !closing()) {
+      if (onClose) onClose(socket, "codex app-server connection closed");
+      else options.onDown("codex app-server connection closed");
+    }
   });
   // A failure after the handshake arrives as "close" too; this only keeps it from being thrown.
   socket.on("error", () => {});
@@ -217,6 +247,9 @@ export class CodexAppServer {
   private socket?: WebSocket;
   private peer?: RpcPeer;
   private stopping = false;
+  private downEmitted = false;
+  private reconnecting?: Promise<void>;
+  private reconnectAbort?: AbortController;
 
   constructor(private readonly options: CodexAppServerOptions) {}
 
@@ -224,8 +257,20 @@ export class CodexAppServer {
     return this.options.socketPath;
   }
 
+  get pid(): number | undefined {
+    return this.child?.pid;
+  }
+
+  get isConnected(): boolean {
+    return Boolean(this.peer && !this.peer.isClosed);
+  }
+
   async start(): Promise<void> {
     this.stopping = false;
+    this.downEmitted = false;
+    this.reconnecting = undefined;
+    this.reconnectAbort?.abort();
+    this.reconnectAbort = undefined;
     if (process.platform !== "win32") {
       await stopOrphan(this.options.socketPath, this.options.log);
       if (this.stopping) throw new Error("codex app-server stopped before spawn");
@@ -255,8 +300,13 @@ export class CodexAppServer {
       child.once("exit", (code, signal) => {
         const said = exitReason(stderrTail);
         const reason = `codex app-server exited (${signal ?? code})${said ? `: ${said}` : ""}`;
-        this.peer?.close(reason);
-        if (!this.stopping) this.options.onDown(reason);
+        if (this.child === child) {
+          this.peer?.close(reason);
+          this.peer = undefined;
+          this.socket = undefined;
+          this.reconnectAbort?.abort();
+          this.emitDown(reason);
+        }
         reject(new Error(reason));
       });
       child.once("error", (error) => reject(error));
@@ -267,6 +317,8 @@ export class CodexAppServer {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.reconnectAbort?.abort();
+    this.reconnectAbort = undefined;
     this.peer?.close("stopping");
     this.socket?.close();
     this.peer = undefined;
@@ -280,6 +332,70 @@ export class CodexAppServer {
   request<T>(method: string, params: unknown, timeoutMs?: number): Promise<T> {
     if (!this.peer) return Promise.reject(new Error("codex app-server is not connected"));
     return this.peer.request<T>(method, params, timeoutMs);
+  }
+
+  private isProcessAlive(child: ChildProcess | undefined): boolean {
+    if (!child || this.child !== child) return false;
+    if (child.exitCode !== null || child.signalCode !== null || child.killed) return false;
+    return child.pid !== undefined ? alive(child.pid) : true;
+  }
+
+  private emitDown(reason: string): void {
+    if (this.stopping || this.downEmitted) return;
+    this.downEmitted = true;
+    this.reconnectAbort?.abort();
+    this.options.onDown(reason);
+  }
+
+  private handleSocketClose(child: ChildProcess, socket: WebSocket, reason: string): void {
+    if (this.socket !== socket) return;
+    this.socket = undefined;
+    this.peer = undefined;
+    if (this.stopping || this.downEmitted) return;
+    if (process.platform === "win32" || !this.isProcessAlive(child)) {
+      this.emitDown(reason);
+      return;
+    }
+    this.options.log(`[codex] app-server socket closed while pid ${child.pid} is still alive; reconnecting`);
+    this.options.onDisconnected?.(reason);
+    if (!this.reconnecting) {
+      this.reconnecting = this.reconnectSocket(child, reason).finally(() => {
+        this.reconnecting = undefined;
+      });
+    }
+  }
+
+  private async reconnectSocket(child: ChildProcess, reason: string): Promise<void> {
+    const backoffs = this.options.reconnectBackoffsMs ?? DEFAULT_RECONNECT_BACKOFFS_MS;
+    const controller = new AbortController();
+    this.reconnectAbort = controller;
+    const onChildExit = () => controller.abort();
+    child.once("exit", onChildExit);
+    let lastError: unknown;
+    try {
+      for (const delayMs of backoffs) {
+        if (this.stopping || this.downEmitted || !this.isProcessAlive(child)) return;
+        const waited = await abortableDelay(delayMs, controller.signal);
+        if (!waited || this.stopping || this.downEmitted || !this.isProcessAlive(child)) return;
+        try {
+          await this.connect(child);
+          if (this.stopping || this.downEmitted || !this.isProcessAlive(child)) return;
+          this.options.log(`[codex] reconnected to running app-server (pid ${child.pid})`);
+          this.options.onReconnected?.();
+          return;
+        } catch (error) {
+          lastError = error;
+          if (this.stopping || this.downEmitted || !this.isProcessAlive(child)) return;
+        }
+      }
+      if (!this.stopping && !this.downEmitted) {
+        const detail = lastError instanceof Error ? lastError.message : reason;
+        this.emitDown(`codex app-server reconnect failed after ${backoffs.length} attempts: ${detail}`);
+      }
+    } finally {
+      child.off("exit", onChildExit);
+      if (this.reconnectAbort === controller) this.reconnectAbort = undefined;
+    }
   }
 
   private async connectStdio(child: ChildProcess): Promise<void> {
@@ -328,7 +444,11 @@ export class CodexAppServer {
 
   private async connect(child: ChildProcess): Promise<void> {
     const isStale = () => this.stopping || this.child !== child || child.exitCode !== null || child.killed;
-    const { socket, peer } = await openConnection(this.options, isStale);
+    const { socket, peer } = await openConnection(
+      this.options,
+      isStale,
+      (closedSocket, reason) => this.handleSocketClose(child, closedSocket, reason),
+    );
     if (isStale()) {
       peer.close("stopping");
       socket.close();

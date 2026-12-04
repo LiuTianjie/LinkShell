@@ -12,6 +12,7 @@ import type {
   SessionUpdate,
   StopReason,
   ToolCallContent,
+  ToolCallLocation,
   ToolCallStatus,
   ToolDetail,
 } from "@linkshell/wire";
@@ -1200,6 +1201,144 @@ export interface ApprovalRequest {
   cancel?: () => unknown;
 }
 
+function formatPermissionValue(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return value.map((item) => formatPermissionValue(item)).filter(Boolean).join(", ");
+  if (value && typeof value === "object") {
+    const text = JSON.stringify(value);
+    return text.length > 300 ? `${text.slice(0, 297)}...` : text;
+  }
+  return "";
+}
+
+/**
+ * Formats every requested Codex permission field (filesystem read/write, network hosts/rules,
+ * macOS entitlements, and unknown/future keys) so users always see the concrete grant scope.
+ */
+function formatPermissionScope(requested: Json): { lines: string[]; locations: ToolCallLocation[] } {
+  const lines: string[] = [];
+  const locations: ToolCallLocation[] = [];
+  const seenPaths = new Set<string>();
+  const addLocation = (path: string) => {
+    const trimmed = path.trim();
+    if (!trimmed || seenPaths.has(trimmed)) return;
+    seenPaths.add(trimmed);
+    locations.push({ path: trimmed });
+  };
+
+  for (const [key, rawValue] of Object.entries(requested)) {
+    if (rawValue === null || rawValue === undefined || rawValue === false) continue;
+
+    if (key === "fileSystem" || key === "file_system") {
+      const fs = obj(rawValue);
+      if (fs) {
+        const readPaths = arr(fs.read).filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+        const writePaths = arr(fs.write).filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+        if (readPaths.length > 0) {
+          for (const path of readPaths) addLocation(path);
+          lines.push(`文件读取：${readPaths.join(", ")}`);
+        }
+        if (writePaths.length > 0) {
+          for (const path of writePaths) addLocation(path);
+          lines.push(`文件写入：${writePaths.join(", ")}`);
+        }
+        for (const [subKey, subVal] of Object.entries(fs)) {
+          if (subKey === "read" || subKey === "write" || subVal === null || subVal === undefined || subVal === false) continue;
+          const formatted = formatPermissionValue(subVal);
+          if (formatted) lines.push(`文件系统 (${subKey})：${formatted}`);
+        }
+      } else {
+        const formatted = formatPermissionValue(rawValue);
+        if (formatted) lines.push(`文件系统：${formatted}`);
+      }
+      continue;
+    }
+
+    if (key === "network") {
+      const net = obj(rawValue);
+      if (net) {
+        let described = false;
+        const allowListKeys = ["hosts", "domains", "allowedHosts", "allowedDomains", "allowed_hosts", "allowed_domains"];
+        const denyListKeys = ["deniedHosts", "deniedDomains", "denied_hosts", "denied_domains"];
+        const handledKeys = new Set(["enabled", "rules", ...allowListKeys, ...denyListKeys]);
+        const allowedHosts = allowListKeys.flatMap((field) =>
+          arr(net[field]).filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0),
+        );
+        const deniedHosts = denyListKeys.flatMap((field) =>
+          arr(net[field]).filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0),
+        );
+        if (allowedHosts.length > 0) {
+          lines.push(`网络访问：${[...new Set(allowedHosts)].join(", ")}`);
+          described = true;
+        }
+        if (deniedHosts.length > 0) {
+          lines.push(`网络拒绝：${[...new Set(deniedHosts)].join(", ")}`);
+          described = true;
+        }
+        const rules = arr(net.rules).map((rule) => formatPermissionValue(rule)).filter(Boolean);
+        if (rules.length > 0) {
+          lines.push(`网络规则：${rules.join("; ")}`);
+          described = true;
+        }
+        for (const [subKey, subVal] of Object.entries(net)) {
+          if (handledKeys.has(subKey) || subVal === null || subVal === undefined || subVal === false) continue;
+          const formatted = formatPermissionValue(subVal);
+          if (formatted) {
+            lines.push(`网络 (${subKey})：${formatted}`);
+            described = true;
+          }
+        }
+        if (net.enabled === true && !described) {
+          lines.push("网络访问：允许网络访问");
+        }
+      } else if (rawValue === true) {
+        lines.push("网络访问：允许网络访问");
+      } else {
+        const formatted = formatPermissionValue(rawValue);
+        if (formatted) lines.push(`网络访问：${formatted}`);
+      }
+      continue;
+    }
+
+    if (key === "macos" || key === "macOS") {
+      const mac = obj(rawValue);
+      if (mac) {
+        const parts: string[] = [];
+        for (const [subKey, subVal] of Object.entries(mac)) {
+          if (subVal === null || subVal === undefined || subVal === false) continue;
+          if (subVal === true) {
+            parts.push(subKey);
+          } else {
+            const subObj = obj(subVal);
+            const bundles = subObj
+              ? [...arr(subObj.bundle_ids), ...arr(subObj.bundleIds)].filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+              : [];
+            if (bundles.length > 0) {
+              parts.push(`${subKey}=${bundles.join(", ")}`);
+            } else {
+              const formatted = formatPermissionValue(subVal);
+              if (formatted) parts.push(`${subKey}=${formatted}`);
+            }
+          }
+        }
+        if (parts.length > 0) lines.push(`macOS 权限：${parts.join("；")}`);
+      } else if (rawValue === true) {
+        lines.push("macOS 权限：已请求");
+      } else {
+        const formatted = formatPermissionValue(rawValue);
+        if (formatted) lines.push(`macOS 权限：${formatted}`);
+      }
+      continue;
+    }
+
+    const formatted = formatPermissionValue(rawValue);
+    if (formatted) lines.push(`${key}：${formatted}`);
+  }
+
+  return { lines, locations };
+}
+
 export function mapApprovalRequest(method: string, rawParams: unknown, requestId: string): ApprovalRequest | undefined {
   const params = obj(rawParams);
   const threadId = str(params?.threadId);
@@ -1209,6 +1348,8 @@ export function mapApprovalRequest(method: string, rawParams: unknown, requestId
 
   if (method === "item/permissions/requestApproval") {
     const requested = obj(params.permissions) ?? {};
+    const { lines, locations } = formatPermissionScope(requested);
+    const detail = [reason, ...lines].filter(Boolean).join("\n") || undefined;
     return {
       threadId,
       update: {
@@ -1216,7 +1357,16 @@ export function mapApprovalRequest(method: string, rawParams: unknown, requestId
         requestId,
         toolCallId,
         title: "Grant additional permissions",
-        detail: reason ?? Object.keys(requested).filter((key) => requested[key]).join(", "),
+        detail,
+        tool: {
+          title: "Permissions",
+          kind: "other",
+          rawInput: {
+            ...(reason ? { reason } : {}),
+            permissions: requested,
+          },
+          locations,
+        },
         options: PERMISSION_OPTIONS,
       },
       respond: (optionId) =>

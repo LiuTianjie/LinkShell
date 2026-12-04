@@ -6,6 +6,7 @@ import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { z } from "zod";
 import {
   RpcError,
   type AgentAuth,
@@ -27,8 +28,94 @@ import type { AttachContext, DiscoveredSession, ForkOptions, HistoryItem, SideOu
 import { nestUnder } from "../nesting.js";
 import { AgySideRunner, resolveAgyBinary } from "./agy-side.js";
 import { AcpDriver, type AcpAgentSpec } from "./driver.js";
+import {
+  isPrivateBoundaryError,
+  parseWithBoundary,
+  PrivateBoundaryError,
+  PrivateCircuitBreaker,
+  readBoundedResponseText,
+  verifySqliteTableColumns,
+} from "../private-boundary.js";
 
 const execFileAsync = promisify(execFile);
+
+const ANTIGRAVITY_DESKTOP_INTEGRATION = "antigravity-desktop";
+/** Hard response cap for local Antigravity LanguageServer ConnectRPC JSON payloads. */
+export const MAX_ANTIGRAVITY_HTTP_BYTES = 16 * 1024 * 1024;
+const MAX_ANTIGRAVITY_ERROR_BYTES = 64 * 1024;
+
+const CONVERSATION_SUMMARIES_COLUMNS = [
+  "conversation_id",
+  "title",
+  "last_modified_time",
+  "workspace_uris",
+  "status",
+  "parent_conversation_id",
+  "killed",
+] as const;
+
+const hubDescriptorSchema = z.looseObject({
+  httpPort: z.coerce.number().int().min(1).max(65535),
+  pid: z.number().int().positive(),
+  csrfToken: z.string().trim().min(1),
+  lsVersion: z.string().optional(),
+});
+
+const lsResponseObjectSchema = z.record(z.string(), z.unknown());
+
+const LS_RESPONSE_SCHEMAS: Record<string, z.ZodType<Record<string, unknown>>> = {
+  GetAllCascadeTrajectories: z.looseObject({
+    trajectorySummaries: z.record(z.string(), z.unknown()).optional(),
+  }),
+  GetCascadeTrajectorySteps: z.looseObject({
+    steps: z.array(z.looseObject({})).optional(),
+  }),
+  StartCascade: z.looseObject({
+    cascadeId: z.string().optional(),
+  }),
+  ForkConversation: z.looseObject({
+    newCascadeId: z.string().optional(),
+  }),
+  GetUserStatus: z.looseObject({
+    userStatus: z.looseObject({}).optional(),
+  }),
+  GetCascadeModelConfigData: z.looseObject({
+    clientModelConfigs: z.array(z.looseObject({})).optional(),
+    defaultOverrideModelConfig: z.looseObject({}).optional(),
+  }),
+};
+
+const conversationSummaryRowSchema = z.looseObject({
+  conversation_id: z.string(),
+  title: z.string().nullable().optional(),
+  last_modified_time: z.union([z.string(), z.number()]).nullable().optional(),
+  workspace_uris: z.string().nullable().optional(),
+  status: z.string().nullable().optional(),
+  parent_conversation_id: z.string().nullable().optional(),
+  killed: z.union([z.number(), z.boolean()]).nullable().optional(),
+});
+
+let antigravityBoundaryLog: ((message: string) => void) | undefined;
+
+/** Circuit breaker isolating undocumented Antigravity desktop IPC/SQLite drift from ACP operation. */
+export const antigravityDesktopBreaker = new PrivateCircuitBreaker({
+  name: ANTIGRAVITY_DESKTOP_INTEGRATION,
+  failureThreshold: 3,
+  cooldownMs: 60_000,
+  onDegrade: (event) => {
+    antigravityBoundaryLog?.(
+      `[${event.integration}] degraded to ACP-only mode for ${Math.round(event.cooldownMs / 1000)}s after ${event.failures} boundary failures (${event.code ?? "error"}): ${event.reason}`,
+    );
+  },
+  onRecover: (name) => {
+    antigravityBoundaryLog?.(`[${name}] desktop integration recovered`);
+  },
+});
+
+export function resetAntigravityDesktopBoundary(): void {
+  antigravityDesktopBreaker.reset();
+  lsCache = undefined;
+}
 
 /**
  * Official Google Antigravity ACP distribution metadata (from the ACP Registry:
@@ -74,14 +161,8 @@ export const ANTIGRAVITY_ACP_TARGETS: Record<string, AntigravityReleaseTarget> =
     args: [],
     sha256: "d62bc2a1ca587849ecce838574523886729be3fb12867d22a666f149401325de",
   },
-  "win32-arm64": {
-    archiveUrl: "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.4.0-windows-aarch64.zip",
-    binaryName: "agy_acp_server.exe",
-    args: [],
-    // TODO: Verify upstream win32-arm64 archive checksum before enabling automated download;
-    // this value currently duplicates win32-x64 and will fail verification if upstream differs.
-    sha256: "d62bc2a1ca587849ecce838574523886729be3fb12867d22a666f149401325de",
-  },
+  // win32-arm64 automated download is intentionally omitted until its authentic upstream
+  // SHA-256 archive checksum is verified (never reuse the win32-x64 hash).
 };
 
 export interface ResolvedAntigravityLaunch {
@@ -259,7 +340,7 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-function readHubDescriptor(filePath: string, expectedPort?: number): ValidatedHubDescriptor | undefined {
+export function readHubDescriptor(filePath: string, expectedPort?: number): ValidatedHubDescriptor | undefined {
   let fd: number | undefined;
   try {
     fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
@@ -267,31 +348,15 @@ function readHubDescriptor(filePath: string, expectedPort?: number): ValidatedHu
     if (!file.isFile() || file.size > 4096 || (process.getuid && (file.uid !== process.getuid() || (file.mode & 0o022) !== 0))) {
       return undefined;
     }
-    const hub = JSON.parse(readFileSync(fd, "utf8")) as {
-      httpPort?: unknown;
-      pid?: unknown;
-      csrfToken?: unknown;
-      lsVersion?: unknown;
-    };
-    const httpPort = Number(hub.httpPort);
-    if (
-      !Number.isSafeInteger(httpPort) ||
-      httpPort < 1 ||
-      httpPort > 65535 ||
-      (expectedPort !== undefined && httpPort !== expectedPort) ||
-      !Number.isSafeInteger(hub.pid) ||
-      (hub.pid as number) < 1 ||
-      typeof hub.csrfToken !== "string" ||
-      !hub.csrfToken.trim()
-    ) {
-      return undefined;
-    }
-    if (!isProcessAlive(hub.pid as number)) return undefined; // A descriptor can outlive its desktop.
+    const raw: unknown = JSON.parse(readFileSync(fd, "utf8"));
+    const hub = parseWithBoundary(hubDescriptorSchema, raw, ANTIGRAVITY_DESKTOP_INTEGRATION, "hub descriptor");
+    if (expectedPort !== undefined && hub.httpPort !== expectedPort) return undefined;
+    if (!isProcessAlive(hub.pid)) return undefined; // A descriptor can outlive its desktop.
     return {
-      httpPort,
-      pid: hub.pid as number,
+      httpPort: hub.httpPort,
+      pid: hub.pid,
       csrfToken: hub.csrfToken,
-      ...(typeof hub.lsVersion === "string" && hub.lsVersion.trim() ? { lsVersion: hub.lsVersion.trim() } : {}),
+      ...(hub.lsVersion?.trim() ? { lsVersion: hub.lsVersion.trim() } : {}),
       mtimeMs: file.mtimeMs,
     };
   } catch {
@@ -1418,6 +1483,7 @@ async function lsAnswers(conn: LanguageServerConnection): Promise<boolean> {
       body: "{}",
       signal: AbortSignal.timeout(2000),
     });
+    void response.body?.cancel().catch(() => {});
     return response.ok;
   } catch {
     return false;
@@ -1579,41 +1645,72 @@ async function lookupLanguageServer(desktop: ResolvedAntigravityDesktop, cacheKe
   return undefined;
 }
 
-async function callLanguageServer<T = Record<string, unknown>>(
+export async function callLanguageServer<T = Record<string, unknown>>(
   conn: LanguageServerConnection,
   method: string,
   body: Record<string, unknown>,
   timeoutMs = 10_000,
 ): Promise<T> {
-  let response: Response;
-  try {
-    response = await fetch(`http://127.0.0.1:${conn.httpPort}/exa.language_server_pb.LanguageServerService/${method}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-codeium-csrf-token": conn.csrfToken,
-      },
-      body: JSON.stringify(body),
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (error) {
-    // The app quit or restarted on another port: look it up again next time.
-    lsCache = undefined;
-    throw RpcError.app("agent_unavailable", `连不上 Antigravity 桌面端（${error instanceof Error ? error.message : String(error)}），请确认电脑上的 Antigravity 已打开`);
-  }
-  if (!response.ok) {
-    if (response.status === 401 || response.status === 403) lsCache = undefined;
-    const text = await response.text().catch(() => "");
-    let message = text.slice(0, 300);
-    try {
-      message = (JSON.parse(text) as { message?: string }).message?.slice(0, 300) || message;
-    } catch {
-      // not a Connect error body
-    }
-    throw new Error(`Antigravity 桌面端接口 ${method} 调用失败（${response.status}）：${message}`);
-  }
-  return (await response.json()) as T;
+  return antigravityDesktopBreaker.guard(
+    async () => {
+      let response: Response;
+      try {
+        response = await fetch(`http://127.0.0.1:${conn.httpPort}/exa.language_server_pb.LanguageServerService/${method}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-codeium-csrf-token": conn.csrfToken,
+          },
+          body: JSON.stringify(body),
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (error) {
+        // The app quit or restarted on another port: look it up again next time.
+        lsCache = undefined;
+        throw RpcError.app("agent_unavailable", `连不上 Antigravity 桌面端（${error instanceof Error ? error.message : String(error)}），请确认电脑上的 Antigravity 已打开`);
+      }
+      if (!response.ok) {
+        if (response.status === 401 || response.status === 403) lsCache = undefined;
+        const text = await readBoundedResponseText(
+          response,
+          MAX_ANTIGRAVITY_ERROR_BYTES,
+          ANTIGRAVITY_DESKTOP_INTEGRATION,
+          `${method} error body`,
+        ).catch(() => "");
+        let message = text.slice(0, 300);
+        try {
+          message = (JSON.parse(text) as { message?: string }).message?.slice(0, 300) || message;
+        } catch {
+          // not a Connect error body
+        }
+        throw new Error(`Antigravity 桌面端接口 ${method} 调用失败（${response.status}）：${message}`);
+      }
+      const text = await readBoundedResponseText(
+        response,
+        MAX_ANTIGRAVITY_HTTP_BYTES,
+        ANTIGRAVITY_DESKTOP_INTEGRATION,
+        method,
+      );
+      let raw: unknown;
+      try {
+        raw = JSON.parse(text);
+      } catch {
+        throw new PrivateBoundaryError(
+          "schema_drift",
+          ANTIGRAVITY_DESKTOP_INTEGRATION,
+          `[${ANTIGRAVITY_DESKTOP_INTEGRATION}] ${method} returned invalid JSON`,
+          "invalid JSON response",
+        );
+      }
+      const schema = LS_RESPONSE_SCHEMAS[method] ?? lsResponseObjectSchema;
+      return parseWithBoundary(schema, raw, ANTIGRAVITY_DESKTOP_INTEGRATION, method) as T;
+    },
+    {
+      shouldTrip: (error) =>
+        isPrivateBoundaryError(error, "payload_too_large") || isPrivateBoundaryError(error, "schema_drift"),
+    },
+  );
 }
 
 function parseWorkspaceCwd(workspaceUrisJson: string | undefined, fallbackCwd: string): string {
@@ -1891,6 +1988,13 @@ export class AntigravityDriver extends AcpDriver {
   }
 
   private async requireConnection(action = "继续"): Promise<LanguageServerConnection> {
+    if (antigravityDesktopBreaker.isOpen()) {
+      this.degradeDesktopIntegration("desktop circuit breaker open");
+      throw RpcError.app(
+        "agent_unavailable",
+        `Antigravity 桌面端内部接口异常已暂时降级，请稍后重试或改用 ACP 模式${action}`,
+      );
+    }
     const env = this.options.env ?? process.env;
     const { conn, autoLaunchAttempted } = await ensureDesktopLanguageServer(
       this.desktop(),
@@ -1909,13 +2013,33 @@ export class AntigravityDriver extends AcpDriver {
   }
 
   private isDesktopSession(nativeId: string): boolean {
+    if (antigravityDesktopBreaker.isOpen() && !this.desktopWatchers.has(nativeId)) return false;
     if (this.desktopMode || this.desktopWatchers.has(nativeId)) return true;
     const transcriptPath = this.transcriptPathFor(nativeId);
     return Boolean(transcriptPath && existsSync(transcriptPath));
   }
 
+  /** Degrades cleanly out of undocumented desktop integration into ACP-only mode when upstream schema drifts. */
+  private degradeDesktopIntegration(reason: string): void {
+    this.host?.log(`[antigravity] desktop integration degraded (${reason}); switching to ACP-only mode`);
+    if (this.desktopSummaryTimer) {
+      clearInterval(this.desktopSummaryTimer);
+      this.desktopSummaryTimer = undefined;
+    }
+    this.desktopRowsCache = undefined;
+    if (!this.desktopMode) return;
+    this.desktopMode = false;
+    const resolved = resolveAntigravityLaunch(this.options.env ?? process.env);
+    if (resolved) {
+      this.spec.command = resolved.command;
+      this.spec.args = resolved.args;
+      void super.boot().catch(() => {});
+    }
+  }
+
   /** Every conversation row, read at most every two seconds however many watchers ask. */
   private desktopRows(): Map<string, DesktopRow> | undefined {
+    if (antigravityDesktopBreaker.isOpen()) return undefined;
     if (this.desktopRowsCache && Date.now() - this.desktopRowsCache.at < 2000) return this.desktopRowsCache.rows;
     const desktop = this.desktop();
     if (!desktop) return undefined;
@@ -1924,17 +2048,47 @@ export class AntigravityDriver extends AcpDriver {
     let db: DatabaseSync | undefined;
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
-      const rows = db
+      const schemaCheck = verifySqliteTableColumns(
+        db,
+        "conversation_summaries",
+        CONVERSATION_SUMMARIES_COLUMNS,
+        ANTIGRAVITY_DESKTOP_INTEGRATION,
+      );
+      if (!schemaCheck.ok) {
+        const drift = new PrivateBoundaryError(
+          "schema_drift",
+          ANTIGRAVITY_DESKTOP_INTEGRATION,
+          `[${ANTIGRAVITY_DESKTOP_INTEGRATION}] conversation_summaries.db schema drift: ${schemaCheck.reason}`,
+          schemaCheck.missing.join(","),
+        );
+        antigravityDesktopBreaker.recordFailure(drift, { tripImmediately: true });
+        this.degradeDesktopIntegration(schemaCheck.reason);
+        return undefined;
+      }
+      const rawRows = db
         .prepare(`SELECT conversation_id, title, last_modified_time, workspace_uris, status, parent_conversation_id, killed FROM conversation_summaries`)
-        .all() as { conversation_id: string; title: string | null; last_modified_time: string; workspace_uris: string; status: string | null; parent_conversation_id: string | null; killed: number }[];
+        .all();
+      const rows = parseWithBoundary(
+        z.array(conversationSummaryRowSchema),
+        rawRows,
+        ANTIGRAVITY_DESKTOP_INTEGRATION,
+        "conversation_summaries rows",
+      );
       const map = new Map<string, DesktopRow>();
       for (const row of rows) {
         if (!row.conversation_id) continue;
+        const lastModifiedRaw = row.last_modified_time;
+        const lastModified =
+          typeof lastModifiedRaw === "number"
+            ? lastModifiedRaw
+            : typeof lastModifiedRaw === "string"
+              ? Date.parse(lastModifiedRaw) || 0
+              : 0;
         map.set(row.conversation_id, {
           id: row.conversation_id,
           title: row.title?.trim() ?? "",
-          lastModified: Date.parse(row.last_modified_time) || 0,
-          workspaceUris: row.workspace_uris,
+          lastModified,
+          workspaceUris: row.workspace_uris ?? "",
           status: row.status ?? "",
           parent: row.parent_conversation_id ?? "",
           killed: Boolean(row.killed),
@@ -1942,7 +2096,12 @@ export class AntigravityDriver extends AcpDriver {
       }
       this.desktopRowsCache = { at: Date.now(), rows: map };
       return map;
-    } catch {
+    } catch (error) {
+      if (isPrivateBoundaryError(error)) {
+        antigravityDesktopBreaker.recordFailure(error, { tripImmediately: true });
+        this.degradeDesktopIntegration(error.message);
+        return undefined;
+      }
       // locked or mid-migration: keep the last good read
       return this.desktopRowsCache?.rows;
     } finally {
@@ -1996,6 +2155,7 @@ export class AntigravityDriver extends AcpDriver {
    * is followed (attached), and from then on its watcher reports its turns.
    */
   private syncDesktopSummaries(): void {
+    if (antigravityDesktopBreaker.isOpen()) return;
     // Keeps languageServerSeen() current (cached: a lookup at most every 15 s).
     void this.languageServer();
     for (const s of this.listDesktopSessions(30)) {
@@ -2018,6 +2178,7 @@ export class AntigravityDriver extends AcpDriver {
   }
 
   protected override async boot(): Promise<void> {
+    antigravityBoundaryLog = (message) => this.host?.log(message);
     const env = this.options.env ?? process.env;
     const resolved = resolveAntigravityLaunch(env);
     if (resolved) {
@@ -2027,7 +2188,7 @@ export class AntigravityDriver extends AcpDriver {
       await super.boot();
       return;
     }
-    const desktop = resolveAntigravityDesktop(env);
+    const desktop = antigravityDesktopBreaker.isOpen() ? undefined : resolveAntigravityDesktop(env);
     if (desktop) {
       this.desktopMode = true;
       this.capabilityState = {
@@ -2196,6 +2357,7 @@ export class AntigravityDriver extends AcpDriver {
 
   override async listSessions(limit: number): Promise<DiscoveredSession[]> {
     const acpSessions = !this.desktopMode && this.connection?.alive ? await super.listSessions(limit).catch(() => []) : [];
+    if (antigravityDesktopBreaker.isOpen()) return acpSessions.slice(0, limit);
     await this.languageServer();
     const desktopSessions = this.listDesktopSessions(limit);
     const merged = new Map<string, DiscoveredSession>();
