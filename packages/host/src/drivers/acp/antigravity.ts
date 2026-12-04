@@ -682,35 +682,161 @@ export function cleanAntigravityUserInput(content: string): string {
     .trim();
 }
 
+const SYSTEM_MESSAGE_PREAMBLE = /The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*/gi;
+
+function extractTopLevelTagBodies(content: string, tagName: string): string[] {
+  const bodies: string[] = [];
+  const tokenRe = new RegExp(`<(/?)${tagName}>`, "gi");
+  let depth = 0;
+  let outerStart = -1;
+  let lastCloseIdx = -1;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(content)) !== null) {
+    const isClose = match[1] === "/";
+    if (!isClose) {
+      if (depth === 0) {
+        outerStart = match.index + match[0].length;
+        lastCloseIdx = -1;
+      }
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      lastCloseIdx = match.index;
+      if (depth === 0 && outerStart !== -1) {
+        bodies.push(content.slice(outerStart, match.index));
+        outerStart = -1;
+        lastCloseIdx = -1;
+      }
+    }
+  }
+  if (depth > 0 && outerStart !== -1 && lastCloseIdx > outerStart) {
+    bodies.push(content.slice(outerStart, lastCloseIdx));
+  }
+  return bodies;
+}
+
+function stripTopLevelTagBlock(content: string, tagName: string): string {
+  const tokenRe = new RegExp(`<(/?)${tagName}>`, "gi");
+  let depth = 0;
+  let outerOpenIdx = -1;
+  let lastCloseEnd = -1;
+  let cursor = 0;
+  let out = "";
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(content)) !== null) {
+    const isClose = match[1] === "/";
+    if (!isClose) {
+      if (depth === 0) {
+        out += content.slice(cursor, match.index);
+        outerOpenIdx = match.index;
+        lastCloseEnd = -1;
+      }
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      lastCloseEnd = match.index + match[0].length;
+      if (depth === 0) {
+        cursor = lastCloseEnd;
+        outerOpenIdx = -1;
+        lastCloseEnd = -1;
+      }
+    }
+  }
+  if (depth > 0 && outerOpenIdx !== -1) {
+    if (lastCloseEnd > outerOpenIdx) {
+      out += content.slice(lastCloseEnd);
+    } else {
+      out += content.slice(outerOpenIdx);
+    }
+  } else {
+    out += content.slice(cursor);
+  }
+  return out;
+}
+
+function stripUserAndSystemBlocks(content: string): string {
+  const withoutPreamble = content.replace(SYSTEM_MESSAGE_PREAMBLE, "");
+  let stripped = stripTopLevelTagBlock(withoutPreamble, "SYSTEM_MESSAGE");
+  stripped = stripTopLevelTagBlock(stripped, "USER_REQUEST");
+  // Handle an unclosed <USER_REQUEST> that precedes a trailing metadata tag.
+  stripped = stripped.replace(
+    /<USER_REQUEST>[\s\S]*?(?=<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY|EPILOGUE|GOAL_MODE|PLAN|TEAMWORK|BOOST)>|$)/gi,
+    "",
+  );
+  return stripped;
+}
+
+function transformOutsideMarkdownCode(content: string, fn: (segment: string) => string): string {
+  const fencedRe = /(^|\n)(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\2[ \t]*(?=\n|$)|$)/g;
+  const applyInline = (plain: string): string => {
+    const inlineRe = /`[^`\n]+`/g;
+    let out = "";
+    let last = 0;
+    let match: RegExpExecArray | null;
+    while ((match = inlineRe.exec(plain)) !== null) {
+      if (match.index > last) out += fn(plain.slice(last, match.index));
+      out += match[0];
+      last = match.index + match[0].length;
+    }
+    if (last < plain.length) out += fn(plain.slice(last));
+    return out;
+  };
+  let out = "";
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = fencedRe.exec(content)) !== null) {
+    if (match.index > last) out += applyInline(content.slice(last, match.index));
+    out += match[0];
+    last = match.index + match[0].length;
+  }
+  if (last < content.length) out += applyInline(content.slice(last));
+  return out;
+}
+
 export function cleanAntigravityAgentContent(content: string): {
   text: string;
   goalComplete: boolean;
   goalCancelled: boolean;
 } {
-  const goalComplete = /<!--\s*GOAL_COMPLETE\s*-->/i.test(content);
-  const goalCancelled = /<!--\s*GOAL_CANCELLED\s*-->/i.test(content);
-  const text = stripTruncationMarkers(content)
-    .replace(/<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/gi, "")
-    .replace(
-      /<(?:SYSTEM_MESSAGE|EPILOGUE|GOAL_MODE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?<\/(?:SYSTEM_MESSAGE|EPILOGUE|GOAL_MODE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/gi,
-      "",
-    )
-    .trim();
+  let goalComplete = false;
+  let goalCancelled = false;
+  const text = transformOutsideMarkdownCode(stripTruncationMarkers(content), (segment) => {
+    let cleaned = segment.replace(SYSTEM_MESSAGE_PREAMBLE, "");
+    for (const tag of ["SYSTEM_MESSAGE", "EPILOGUE", "GOAL_MODE", "ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE"]) {
+      cleaned = stripTopLevelTagBlock(cleaned, tag);
+    }
+    if (/<!--\s*GOAL_COMPLETE\s*-->/i.test(cleaned)) goalComplete = true;
+    if (/<!--\s*GOAL_CANCELLED\s*-->/i.test(cleaned)) goalCancelled = true;
+    return cleaned.replace(/<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/gi, "");
+  }).trim();
   return { text, goalComplete, goalCancelled };
+}
+
+function hasGoalSlashCommandMetadata(content: string | undefined): boolean {
+  if (!content) return false;
+  const metadataOnly = stripUserAndSystemBlocks(content);
+  const blocks = extractTopLevelTagBodies(metadataOnly, "ADDITIONAL_METADATA");
+  return blocks.some((body) => /\/goal is a \[Slash Command\]:/i.test(body));
 }
 
 function extractModelSelectionFromContent(content: string | undefined): string | undefined {
   if (!content) return undefined;
-  // Names carry dots ("Claude Opus 5.5 (High)", "Gemini 3.8 Flash (Low)"): one ends at the sentence's
-  // full stop, a dot followed by a space or the line's end. Stopping at the first dot made the match
-  // skip ahead to "No need to comment…" and read that as the model.
+  // Model changes only come from <USER_SETTINGS_CHANGE> metadata blocks, never user prose or
+  // quoted subagent reports. Names carry dots ("Claude Opus 5.5 (High)", "Gemini 3.8 Flash (Low)"):
+  // one ends at the sentence's full stop, a dot followed by a space or the line's end.
+  const metadataOnly = stripUserAndSystemBlocks(content);
+  const blocks = extractTopLevelTagBodies(metadataOnly, "USER_SETTINGS_CHANGE");
+  if (blocks.length === 0) return undefined;
   const regex = /changed setting `?Model Selection`? from .+? to (.+?)(?:\.(?=\s|$)|<\/USER_SETTINGS_CHANGE>|$)/gim;
   let last: string | undefined;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(content)) !== null) {
-    const candidate = match[1]?.trim();
-    if (candidate && candidate.toLowerCase() !== "none") {
-      last = candidate;
+  for (const block of blocks) {
+    regex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(block)) !== null) {
+      const candidate = match[1]?.trim();
+      if (candidate && candidate.toLowerCase() !== "none") {
+        last = candidate;
+      }
     }
   }
   return last;
@@ -742,22 +868,49 @@ function parseGoalSystemMessage(
   content: string | undefined,
   previousGoal: SessionGoal | null,
 ): SessionGoal | undefined {
-  if (!content || !/Stop hook blocked termination:\s*You are still working toward the user's goal/i.test(content)) {
-    return undefined;
+  if (!content) return undefined;
+  const withoutPreamble = content.replace(SYSTEM_MESSAGE_PREAMBLE, "");
+  const blocks = /<SYSTEM_MESSAGE>/i.test(withoutPreamble)
+    ? extractTopLevelTagBodies(withoutPreamble, "SYSTEM_MESSAGE")
+    : [withoutPreamble];
+  let matched: SessionGoal | undefined;
+  for (const block of blocks) {
+    const body = block.trim();
+    // Authentic stop-hook blocks start with the stop-hook banner, never with `[Message]` or prose.
+    if (!/^Stop hook blocked termination:\s*You are still working toward the user's goal\b/i.test(body)) {
+      continue;
+    }
+    const iterMatch = /^Continuation:\s*#(\d+)\s*$/im.exec(body);
+    const timeMatch = /^Time spent so far:\s*([^\r\n]+)$/im.exec(body);
+    const origMatch = /^Original request:\s*([\s\S]*)$/im.exec(body);
+    if (!iterMatch && !origMatch && previousGoal?.status !== "active") {
+      continue;
+    }
+    const rawObjective = origMatch?.[1]?.trim().replace(/^\/goal(?:\s+|$)/i, "").trim();
+    const objective = rawObjective || previousGoal?.objective || "持续目标";
+    const iterations = iterMatch?.[1] ? Number(iterMatch[1]) : previousGoal?.iterations;
+    const timeUsedSeconds = parseGoalDurationSeconds(timeMatch?.[1]) ?? previousGoal?.timeUsedSeconds;
+    matched = {
+      objective,
+      status: "active",
+      ...(iterations !== undefined ? { iterations } : {}),
+      ...(timeUsedSeconds !== undefined ? { timeUsedSeconds } : {}),
+    };
   }
-  const iterMatch = /Continuation:\s*#(\d+)/i.exec(content);
-  const timeMatch = /Time spent so far:\s*([^\r\n]+)/i.exec(content);
-  const origMatch = /Original request:\s*([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|$)/i.exec(content);
-  const rawObjective = origMatch?.[1]?.trim().replace(/^\/goal(?:\s+|$)/i, "").trim();
-  const objective = rawObjective || previousGoal?.objective || "持续目标";
-  const iterations = iterMatch?.[1] ? Number(iterMatch[1]) : previousGoal?.iterations;
-  const timeUsedSeconds = parseGoalDurationSeconds(timeMatch?.[1]) ?? previousGoal?.timeUsedSeconds;
-  return {
-    objective,
-    status: "active",
-    ...(iterations !== undefined ? { iterations } : {}),
-    ...(timeUsedSeconds !== undefined ? { timeUsedSeconds } : {}),
-  };
+  return matched;
+}
+
+function lastGoalStatusInItems(items: HistoryItem[]): SessionGoal["status"] | null | undefined {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const updates = items[i]!.updates;
+    for (let j = updates.length - 1; j >= 0; j--) {
+      const update = updates[j]!;
+      if (update.sessionUpdate === "ls_goal") {
+        return update.goal?.status ?? null;
+      }
+    }
+  }
+  return undefined;
 }
 
 function readStepMediaBlocks(media: TranscriptMedia[] | undefined): ContentBlock[] {
@@ -1216,7 +1369,7 @@ export function parseTranscriptSteps(
       if (/^\/goal\s+(?:clear|stop|off|reset|none|cancel)\s*$/i.test(rawText)) {
         state.goal = null;
         goalUpdate = { sessionUpdate: "ls_goal", goal: null };
-      } else if (/^\/goal(?:\s+|$)/i.test(rawText) || (typeof step.content === "string" && /\/goal is a \[Slash Command\]:/i.test(step.content))) {
+      } else if (/^\/goal(?:\s+|$)/i.test(rawText) || hasGoalSlashCommandMetadata(step.content)) {
         const objective = rawText.replace(/^\/goal(?:\s+|$)/i, "").trim() || "持续目标";
         displayText = objective;
         state.goal = { objective, status: "active" };
@@ -1317,11 +1470,15 @@ export function parseTranscriptSteps(
           );
         }
         if (goalCancelled) {
-          state.goal = null;
-          updates.push({ sessionUpdate: "ls_goal", goal: null });
+          if (state.goal) {
+            state.goal = null;
+            updates.push({ sessionUpdate: "ls_goal", goal: null });
+          }
         } else if (goalComplete) {
-          state.goal = { ...(state.goal ?? { objective: "持续目标" }), status: "complete" };
-          updates.push({ sessionUpdate: "ls_goal", goal: state.goal });
+          if (state.goal) {
+            state.goal = { ...state.goal, status: "complete" };
+            updates.push({ sessionUpdate: "ls_goal", goal: state.goal });
+          }
         }
       }
 
@@ -3131,6 +3288,11 @@ export class AntigravityDriver extends AcpDriver {
       return;
     }
     if (watcher.pendingAction) return;
+    if (watcher.goal?.status === "active") {
+      watcher.goal = null;
+      watcher.tail.state.goal = null;
+      this.host?.update(this.id, nativeId, { sessionUpdate: "ls_goal", goal: null });
+    }
     this.host?.update(this.id, nativeId, { sessionUpdate: "ls_turn", state: "ended", stopReason: "end_turn" });
     this.host?.update(this.id, nativeId, { sessionUpdate: "ls_status", state: "idle", turnActive: false });
     // Followed only for its turn and nobody is looking: let go, and attach again on next use.
@@ -3164,6 +3326,12 @@ export class AntigravityDriver extends AcpDriver {
       const running = watcher.running;
       const state = watcher.pendingAction ? "waiting" : running ? "running" : "idle";
       this.desktopSessionStates.set(nativeId, state);
+      if (state === "idle" && watcher.goal?.status === "active") {
+        // Antigravity's stop hook blocks termination while a goal is active; once the
+        // conversation is idle without a pending interaction, the goal is no longer running.
+        watcher.goal = null;
+        watcher.tail.state.goal = null;
+      }
       if (state === "idle") {
         this.host?.update(this.id, nativeId, { sessionUpdate: "ls_turn", state: "ended", stopReason: "end_turn" });
       }
@@ -3173,7 +3341,13 @@ export class AntigravityDriver extends AcpDriver {
         turnActive: state === "running" || state === "waiting",
       });
       if (parsed?.goal !== undefined) {
-        this.host?.update(this.id, nativeId, { sessionUpdate: "ls_goal", goal: parsed.goal });
+        this.host?.update(this.id, nativeId, { sessionUpdate: "ls_goal", goal: watcher.goal ?? null });
+      }
+      if (state === "idle" && lastGoalStatusInItems(items) === "active") {
+        items.push({
+          itemId: `agy:goal-idle:${parsed?.lastStepIndex ?? items.length}`,
+          updates: [{ sessionUpdate: "ls_goal", goal: null }],
+        });
       }
       void this.emitDesktopConfig(nativeId, watcher.selectedModel).catch(() => {});
       return items;
