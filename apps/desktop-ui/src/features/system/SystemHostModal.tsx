@@ -20,6 +20,7 @@ import {
   pollManagement,
   readLocal,
   refreshManagement,
+  retryManagement,
   revokePairedDevice,
   routerStore,
   saveLocal,
@@ -587,7 +588,7 @@ export function SystemHostModal(): ReactElement {
                     variant="secondary"
                     disabled={state.busy}
                     onClick={() =>
-                      void (stopped ? serviceAction("start") : refreshManagement())
+                      void retryManagement()
                     }
                   >
                     {stopped ? ts("modal.startAgain") : ts("modal.retry")}

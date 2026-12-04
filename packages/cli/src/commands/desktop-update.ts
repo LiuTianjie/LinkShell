@@ -68,7 +68,15 @@ export async function recoverDesktopUpdate(version: string): Promise<void> {
     const app = standaloneBundle();
     const pid = readPid("host");
     if (!app || !pid || !sameInstallation(readHostOwner(pid), app)) return;
-    const machine = await withRunningHost((client) => client.call("machine.info", {}, 5000));
+    // A confirmed app-owned process may still be warming after a cold restart. Wait
+    // for its API before comparing versions, without touching a foreign installation.
+    let machine = await withRunningHost((client) => client.call("machine.info", {}, 5000));
+    if (!machine) {
+      await ensureHostRunning();
+      if (pid !== readPid("host") || !sameInstallation(readHostOwner(pid), app)) throw new Error("服务所有者已改变，请重新检查更新");
+      machine = await withRunningHost((client) => client.call("machine.info", {}, 5000));
+      if (!machine) throw new Error("本机服务尚未就绪");
+    }
     if (machine && machine.hostVersion !== version) {
       const cmp = (s: string) => /^\d+\.\d+\.\d+$/.test(s) ? s.split(".").map(Number) : undefined;
       const old = cmp(machine.hostVersion), next = cmp(version);

@@ -29,7 +29,7 @@ CLI and Node executable plus `LINKSHELL_HOME`. Standalone Finder launches use th
 and CLI; only CLI-managed helper builds fall back to the login shell's `linkshell`. A matching CLI is required: the UI reads `linkshell desktop` JSON snapshots every
 five seconds. Stopped, unreachable and unknown
 states are distinct; failed snapshots discard old live-status data. Activity is observed during this UI session, not a persisted
-audit log. Each data directory has one dashboard instance; screen and setup workers remain separate.
+audit log. Closing the window hides it in the menu bar. Quit saves the workspace and stops the local Host and its workers; other data directories and independently hosted gateways are unaffected.
 
 The bundled workspace is served by an App-owned `desktop-workspace` CLI process on a random
 loopback port. Its API validates a launch capability, Host and Origin; the local Host proxy rejects

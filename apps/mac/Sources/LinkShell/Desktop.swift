@@ -16,6 +16,7 @@ import SwiftUI
   private var appearanceSubscription: AnyCancellable?
   private var scope = ""
   private var lock: Int32 = -1
+  private var primary = false
   private var terminationPending = false
 
   static func run() -> Never {
@@ -32,10 +33,11 @@ import SwiftUI
     if !model.preview {
       let path = NSTemporaryDirectory() + "com.bd.linkshell.desktop.\(scope).lock"
       lock = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-      if lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0 {
+      if lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0 {
         DistributedNotificationCenter.default().postNotificationName(Self.wanted, object: scope, userInfo: ["checkUpdates": Launch.has("--check-updates")], deliverImmediately: true)
         NSApp.terminate(nil); return
       }
+      primary = true
       DistributedNotificationCenter.default().addObserver(self, selector: #selector(handleRequest(_:)), name: Self.wanted, object: scope, suspensionBehavior: .deliverImmediately)
     }
     if !model.preview {
@@ -118,7 +120,7 @@ import SwiftUI
     }
     app.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
     app.addItem(.separator())
-    app.addItem(withTitle: "退出 LinkShell 界面", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    app.addItem(withTitle: "退出 LinkShell", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     let editItem = NSMenuItem(); let edit = NSMenu(title: "编辑"); editItem.submenu = edit; main.addItem(editItem)
     edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
     edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
@@ -183,13 +185,20 @@ import SwiftUI
     if !model.preview { workspace.setWindowVisible(false); workspace.stop() }
   }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    guard !model.preview else { return .terminateNow }
+    guard primary && !model.preview else { return .terminateNow }
     guard !terminationPending else { return .terminateLater }
     terminationPending = true
     Task { @MainActor in
       let saved = await workspace.flushStorage()
       var confirmed = saved
       if !saved { confirmed = await workspace.confirmDiscard(continuing: "仍然退出") }
+      if confirmed && !model.appUpdater.prepared {
+        do { try await model.stopForQuit() }
+        catch {
+          confirmed = false
+          let alert = NSAlert(); alert.messageText = "未能退出 LinkShell"; alert.informativeText = error.localizedDescription; alert.runModal()
+        }
+      }
       terminationPending = false
       sender.reply(toApplicationShouldTerminate: confirmed)
     }

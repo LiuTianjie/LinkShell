@@ -6,11 +6,13 @@ import { RpcError } from "@linkshell/wire";
 import type { ContentBlock, SessionEvent, SessionNotice, SessionSummary, SessionUpdate } from "@linkshell/wire";
 import type { AgentDriver, DiscoveredSession, DriverHost, HistoryItem } from "../src/drivers/types.js";
 import type { DriverBehavior } from "../src/drivers/behavior.js";
+import { startHost } from "../src/host.js";
+import { connectHost } from "../src/rpc/client.js";
 import { SessionHub } from "../src/hub.js";
 import { HostStore } from "../src/store.js";
 
 class FakeDriver implements AgentDriver {
-  readonly id = "fake";
+  constructor(readonly id = "fake") {}
   readonly label = "Fake";
   tier: "multi_client" | "handoff" = "multi_client";
   readonly capabilities = { interrupt: true, steer: false, permissions: true, images: false, fork: false, models: false, modes: false };
@@ -106,6 +108,24 @@ afterEach(async () => {
 });
 
 describe("SessionHub", () => {
+  it("serves management and a ready agent while another agent is still starting", async () => {
+    const slow = new FakeDriver("slow");
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const start = slow.start.bind(slow);
+    slow.start = async host => { await blocked; return start(host); };
+    const running = await startHost({ home: join(dir, "cold"), version: "test", drivers: () => [new FakeDriver(), slow], backgroundAgentStartup: true });
+    const client = await connectHost(running.paths.hostSocket);
+    try {
+      expect((await client.call("machine.info", {})).hostVersion).toBe("test");
+      const { session } = await client.call("sessions.create", { agent: "fake", cwd: dir });
+      expect(session.agent).toBe("fake");
+      const pending = client.call("sessions.create", { agent: "slow", cwd: dir });
+      release();
+      expect((await pending).session.agent).toBe("slow");
+    } finally { release(); client.close(); await running.stop(); }
+  });
+
   it("detaches a session nobody has open from a driver that pays to follow it, not while something runs, and attaches it again", async () => {
     driver.detachWhenIdle = true;
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

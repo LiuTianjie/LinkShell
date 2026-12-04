@@ -60,10 +60,15 @@ test("has the system open the menu bar process, sends it the menu, and hears its
     const agent = menuBarProcess(bar.path);
     await until(() => agent.lines.length === 1);
     assert.deepEqual(agent.lines[0], { t: "menu", tooltip: "LinkShell", items: [{ id: "open", label: "打开 LinkShell" }, { separator: true }] });
-    // A change reaches it as it happens.
-    bar.show("LinkShell", [{ id: "quit", label: "退出 LinkShell 界面" }]);
+    // Cold login may deliver several previously timed-out LaunchServices opens at once.
+    const late = Array.from({ length: 4 }, () => menuBarProcess(bar.path));
+    await Promise.all(late.map(({ socket }) => new Promise(resolve => socket.once("close", resolve))));
+    assert.ok(late.every(agent => !agent.lines.length));
+    // A change reaches only the elected helper; rejected ones don't schedule more opens.
+
+    bar.show("LinkShell", [{ id: "quit", label: "退出 LinkShell" }]);
     await until(() => agent.lines.length === 2);
-    assert.deepEqual(agent.lines[1].items, [{ id: "quit", label: "退出 LinkShell 界面" }]);
+    assert.deepEqual(agent.lines[1].items, [{ id: "quit", label: "退出 LinkShell" }]);
 
     // A line may arrive in pieces.
     agent.socket.write('{"t":"click",');

@@ -25,10 +25,6 @@ import AppKit
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
-    MenuBar.placeFirstTime()
-    item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    item.button?.image = MenuBar.icon()
-    item.button?.toolTip = "LinkShell"
     link.read(each: { [weak self] message in self?.handle(message) }, end: { exit(0) })
   }
 
@@ -40,6 +36,12 @@ import AppKit
 
   private func handle(_ message: [String: Any]) {
     guard message["t"] as? String == "menu" else { return }
+    // Connection alone is not ownership: the window rejects duplicate/late helpers by EOF.
+    if item == nil {
+      MenuBar.placeFirstTime()
+      item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+      item.button?.image = MenuBar.icon()
+    }
     if let tooltip = message["tooltip"] as? String { item.button?.toolTip = tooltip }
     item.menu = MenuBar.menu(message["items"] as? [[String: Any]] ?? [], target: self)
   }

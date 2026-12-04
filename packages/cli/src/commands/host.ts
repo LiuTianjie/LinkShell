@@ -228,6 +228,8 @@ export async function runHostForeground(version: string): Promise<void> {
   let requestShutdown: (() => void) | undefined;
   const running = await host.startHost({
     version,
+    backgroundAgentStartup: true,
+    onListening: (port) => { daemon.savePid("host", process.pid); daemon.saveHostLaunch(process.pid, port); },
     env,
     log,
     shutdown: () => { if (requestShutdown) requestShutdown(); else earlyShutdown = true; },
@@ -243,16 +245,8 @@ export async function runHostForeground(version: string): Promise<void> {
     claudeCommand: process.env.LINKSHELL_CLAUDE_COMMAND || undefined,
     claudeAdapter: adapter ? { command: adapter, args: [] } : undefined,
   });
-  daemon.savePid("host", process.pid);
-  daemon.saveHostLaunch(process.pid, running.server.tcpAddress());
-  const info = running.machineInfo();
   log(`[host] LinkShell host ${version} listening on ${running.paths.hostSocket}`);
   if (devPort !== undefined) log(`[host] development API on ws://127.0.0.1:${running.server.tcpAddress() ?? devPort} (loopback only)`);
-  for (const agent of info.agents) {
-    log(
-      `[host] ${agent.label}: ${agent.installed ? `v${agent.version ?? "?"}${agent.problem ? ` — ${agent.problem}` : ""}` : "not installed"}`,
-    );
-  }
   const shutdown = async () => {
     if (shutdownRequested) return;
     shutdownRequested = true;
@@ -280,13 +274,20 @@ export async function runHostForeground(version: string): Promise<void> {
   await new Promise(() => {});
 }
 
-/** Starts the host in the background unless one already answers. */
-export async function ensureHostRunning(env?: NodeJS.ProcessEnv): Promise<string> {
+let startingHost: Promise<string> | undefined;
+/** Concurrent startup/recovery from the same workspace joins one launch. */
+export function ensureHostRunning(env?: NodeJS.ProcessEnv): Promise<string> {
+  return startingHost ??= startOrJoinHost(env).finally(() => { startingHost = undefined; });
+}
+
+async function startOrJoinHost(env?: NodeJS.ProcessEnv): Promise<string> {
   const host = await loadHost();
   const { hostSocket } = host.hostPaths();
   if (await host.isHostRunning(hostSocket)) return hostSocket;
-  daemon.spawnDaemon("host", ["host", "--_foreground-host"], env);
-  const deadline = Date.now() + 20_000;
+  // The pid is recorded before the control socket is bound. Attach to a cold start
+  // already in progress rather than overwriting its pid with a losing second daemon.
+  if (!daemon.readPid("host")) daemon.spawnDaemon("host", ["host", "--_foreground-host"], env);
+  const deadline = Date.now() + 40_000;
   while (Date.now() < deadline) {
     if (await host.isHostRunning(hostSocket)) return hostSocket;
     await new Promise((resolve) => setTimeout(resolve, 150));

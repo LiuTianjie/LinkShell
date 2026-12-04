@@ -114,7 +114,7 @@ import Sparkle
   private var installRequested = false
   private var waiting: (() -> Void)?
   private var preparing = false
-  private var prepared = false
+  private(set) var prepared = false
 
   init(model: DesktopModel) { self.model = model; super.init() }
 

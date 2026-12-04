@@ -393,7 +393,7 @@ const systemZh = {
   "updates.installFailed": "更新未完成：{message}",
   "settings.notifications": "会话等你处理或完成时通知",
   "settings.notificationsDesc": "窗口不在前台时，用系统通知提醒待审批、待回答和已完成的会话",
-  "settings.keepAwakeNote": "由本机服务执行，关闭窗口或退出界面后仍然生效。智能模式只在会话运行、待审批或远程连接时阻止休眠；不能阻止手动睡眠、低电量或合盖触发的睡眠。",
+  "settings.keepAwakeNote": "由本机服务执行，关闭窗口后仍然生效，退出 LinkShell 后停止。智能模式只在会话运行、待审批或远程连接时阻止休眠；不能阻止手动睡眠、低电量或合盖触发的睡眠。",
   "settings.keepAwakeActive": "当前正在阻止系统休眠",
   "settings.keepAwakeIdle": "当前没有阻止系统休眠",
   "settings.keepAwakeNeedsHost": "启动本机服务后可以设置",

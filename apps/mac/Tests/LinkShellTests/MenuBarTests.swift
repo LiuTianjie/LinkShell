@@ -10,9 +10,9 @@ final class MenuBarTests: XCTestCase {
       ["id": "manage"],
       ["separator": true],
       ["label": "no id"],
-      ["id": "quit", "label": "退出 LinkShell 界面"],
+      ["id": "quit", "label": "退出 LinkShell"],
     ], target: target)
-    XCTAssertEqual(menu.items.map(\.title), ["打开 LinkShell", "", "退出 LinkShell 界面"])
+    XCTAssertEqual(menu.items.map(\.title), ["打开 LinkShell", "", "退出 LinkShell"])
     XCTAssertTrue(menu.items[1].isSeparatorItem)
     XCTAssertEqual(menu.items[0].representedObject as? String, "open")
     XCTAssertEqual(menu.items[2].representedObject as? String, "quit")

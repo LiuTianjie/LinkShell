@@ -42,6 +42,7 @@ export class TrayMenuController {
   }
 
   start(): void {
+    if (this.menuBar || this.tray) return;
     const { mac, runtime } = this.deps;
     this.installMenu();
     const iconPath = join(app.getAppPath(), mac ? "assets/trayTemplate.png" : "assets/tray.png");

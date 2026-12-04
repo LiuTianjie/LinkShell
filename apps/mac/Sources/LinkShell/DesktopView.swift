@@ -497,7 +497,7 @@ struct DesktopView: View {
       }.rowsCard()
       DesktopGroupLabel(title: "数据").padding(.top, 22)
       VStack(alignment: .leading, spacing: 0) { valueRow("数据目录", model.home, monospaced: true) }.rowsCard()
-      Text("窗口关闭后，LinkShell 留在菜单栏。退出界面不会停止 Host 或代理任务。")
+      Text("窗口关闭后，LinkShell 留在菜单栏。退出 LinkShell 会停止本机服务并断开远程连接。")
         .font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary).lineSpacing(4).padding(.top, 16)
       if model.standalone {
         DesktopGroupLabel(title: "命令行工具").padding(.top, 22)
@@ -511,7 +511,7 @@ struct DesktopView: View {
         }.desktopCard()
       }
       HStack {
-        Button("退出 LinkShell 界面") { NSApp.terminate(nil) }.buttonStyle(DesktopButtonStyle(.quiet))
+        Button("退出 LinkShell") { NSApp.terminate(nil) }.buttonStyle(DesktopButtonStyle(.quiet))
       }.padding(.top, 18)
     }
   }

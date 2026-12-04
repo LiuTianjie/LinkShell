@@ -209,32 +209,52 @@ export class SessionHub {
     for (const id of store.activeGoalSessionIds()) this.activeGoals.add(id);
   }
 
-  async start(options: { discoveryIntervalMs?: number } = {}): Promise<void> {
+  private readonly warming = new Map<string, Promise<void>>();
+  private stopping = false;
+
+  /** A request for Codex must not wait for a different, possibly offline agent. */
+  waitForAgent(params: { agent?: unknown; sessionId?: unknown }): Promise<void> | undefined {
+    if (!this.warming.size) return;
+    const agent = typeof params.agent === "string" ? params.agent
+      : typeof params.sessionId === "string" ? this.store.getSession(params.sessionId)?.agent : undefined;
+    return agent ? this.warming.get(agent) : undefined;
+  }
+
+  async start(options: { discoveryIntervalMs?: number; background?: boolean } = {}): Promise<void> {
     for (const session of this.store.errorSessions()) {
       const state = this.store.historyFailureRecoveryState(session.id);
       if (state && state !== session.state) this.commit(session.id, { sessionUpdate: "ls_status", state });
     }
     for (const id of this.store.resetLiveSessions()) this.pendingQuestions.delete(id);
-    await Promise.all(
-      [...this.drivers.values()].map(async (driver) => {
+    for (const driver of this.drivers.values()) {
+      const warm = (async () => {
         try {
           const status = await driver.start(this.driverHost);
-          if (!status.installed) return;
+          if (this.stopping || !status.installed) return;
           await this.refreshAuth(driver);
-          if (status.problem) return;
-          for (const session of await driver.listSessions(100)) this.recordDiscovered(driver.id, session);
+          if (this.stopping || status.problem) return;
+          const sessions = await driver.listSessions(100);
+          if (this.stopping) return;
+          for (const session of sessions) this.recordDiscovered(driver.id, session);
           await this.refreshArchives(driver);
         } catch (error) {
-          this.log(`[hub] ${driver.id} failed to start: ${error instanceof Error ? error.message : String(error)}`);
+          if (!this.stopping) this.log(`[hub] ${driver.id} failed to start: ${error instanceof Error ? error.message : String(error)}`);
         }
-      }),
-    );
+      })().finally(() => {
+        this.warming.delete(driver.id);
+        if (this.stopping) return;
+        const info = this.agents().find((entry) => entry.id === driver.id);
+        if (info) for (const listener of this.agentListeners) listener(info);
+      });
+      this.warming.set(driver.id, warm);
+    }
     // Sessions also start outside LinkShell (a plain `claude`, the Codex app…).
     const interval = options.discoveryIntervalMs ?? 30_000;
     if (interval > 0) {
       this.discoveryTimer = setInterval(() => void this.refreshDiscovery(), interval);
       this.discoveryTimer.unref?.();
     }
+    if (!options.background) await Promise.all(this.warming.values());
   }
 
   private readonly discovering = new Map<string, Promise<void>>();
@@ -243,6 +263,7 @@ export class SessionHub {
   async refreshDiscovery(limit = 50): Promise<void> {
     await Promise.all(
       [...this.drivers.values()].map(async (driver) => {
+        if (this.stopping || this.warming.has(driver.id)) return;
         const status = driver.status();
         if (!status.installed || status.problem) return;
         const existing = this.discovering.get(driver.id);
@@ -311,6 +332,7 @@ export class SessionHub {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
     if (this.discoveryTimer) clearInterval(this.discoveryTimer);
     for (const timer of this.idleTimers.values()) clearTimeout(timer);
     this.idleTimers.clear();
@@ -322,7 +344,11 @@ export class SessionHub {
     this.permissionsInFlight.clear();
     this.claimedPermissions.clear();
     await this.sides.stop((sessionId) => this.sideTarget(sessionId));
+    const warming = [...this.warming];
     await Promise.allSettled([...this.drivers.values()].map((driver) => driver.stop()));
+    // A driver already inside start() can finish spawning after the first stop. Drain it
+    // before releasing its registry/DB, and stop that driver once more if necessary.
+    await Promise.allSettled(warming.map(async ([id, ready]) => { await ready; await this.drivers.get(id)?.stop(); }));
     await this.previews.stop();
   }
 
@@ -534,7 +560,7 @@ export class SessionHub {
   refreshAuthIfStale(maxAgeMs = 60_000): Promise<void> {
     if (this.authRefreshing) return this.authRefreshing;
     const stale = [...this.drivers.values()].filter(
-      (driver) => driver.status().installed && Date.now() - (this.auth.get(driver.id)?.checkedAt ?? 0) > maxAgeMs,
+      (driver) => !this.warming.has(driver.id) && driver.status().installed && Date.now() - (this.auth.get(driver.id)?.checkedAt ?? 0) > maxAgeMs,
     );
     if (stale.length === 0) return Promise.resolve();
     this.authRefreshing = Promise.all(stale.map((driver) => this.refreshAuth(driver))).then(() => {

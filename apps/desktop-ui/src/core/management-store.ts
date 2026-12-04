@@ -447,6 +447,7 @@ const messageOf = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
 let recoveryProblem: string | undefined;
+let verifiedAfterReady = false;
 let startupProblem: string | undefined;
 let polling = false;
 let revision = 0;
@@ -507,6 +508,13 @@ function reconcileSnapshot(next: DesktopSnapshot): { statusChanged: boolean } {
   applySnapshot(next);
   set({ problem: next.error ?? recoveryProblem ?? startupProblem });
   if (statusChanged) notifyDesktopHostChanged();
+  // A late healthy snapshot is not proof that update recovery preserved identity and pairs.
+  // Re-run the real recovery once; a genuine mismatch remains visible and manually retryable.
+  if (next.status !== "running") verifiedAfterReady = false;
+  else if (recoveryProblem && !next.error && next.machine?.hostVersion === next.cliVersion && !verifiedAfterReady && !get().busy) {
+    verifiedAfterReady = true;
+    void serviceAction("recover-update");
+  }
   return { statusChanged };
 }
 
@@ -613,7 +621,6 @@ export function startManagement(): void {
       if (message.startsWith("服务恢复")) recoveryProblem = message;
       else startupProblem = message;
       set({ problem: message });
-      reportDesktopError(message);
     }
     set({ busy: false, starting: false });
     if (startupOk) {
@@ -884,6 +891,11 @@ async function mutate(
     void refreshManagement();
   }
   return true;
+}
+
+export function retryManagement() {
+  if (recoveryProblem) return serviceAction("recover-update");
+  return get().snapshot?.status === "stopped" ? serviceAction("start") : refreshManagement();
 }
 
 export function serviceAction(
@@ -1560,6 +1572,7 @@ function receiveUpdate(event: Event) {
 
 export function resetManagementStoreForTests(): void {
   recoveryProblem = undefined;
+  verifiedAfterReady = false;
   startupProblem = undefined;
   polling = false;
   revision = 0;

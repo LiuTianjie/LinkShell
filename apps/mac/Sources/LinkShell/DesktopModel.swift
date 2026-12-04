@@ -390,6 +390,15 @@ enum DesktopCommand {
 
   func openLoginItems() { SMAppService.openSystemSettingsLoginItems() }
 
+  func stopForQuit() async throws {
+    if signingIn { cancelLogin() }
+    // Let an in-flight startup or restart finish before issuing the final, verified stop.
+    while busy { try await Task.sleep(nanoseconds: 100_000_000) }
+    busy = true
+    defer { busy = false }
+    _ = try await Task.detached { try DesktopCommand.run(["desktop", "--action", "quit-host"], timeout: 55) }.value
+  }
+
   func action(_ action: String) {
     guard !preview, !busy else { return }
     busy = true; problem = nil

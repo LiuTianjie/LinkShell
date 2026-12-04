@@ -10,7 +10,7 @@ import { realpathSync } from "node:fs";
 import { standaloneBundle } from "../utils/standalone.js";
 import { prepareDesktopUpdate, recoverDesktopUpdate, stopDesktopUpdateHost } from "./desktop-update.js";
 import { sep, join } from "node:path";
-import { ensureHostRunning, silenceSqliteWarning, withRunningHost } from "./host.js";
+import { ensureHostRunning, silenceSqliteWarning, stopHost, withRunningHost } from "./host.js";
 import { linkshellDir, readHostLaunch, readHostOwner, readPid, stopDaemonAndWait } from "../utils/daemon.js";
 import { cachedMembership, refreshMembership } from "../pro-membership.js";
 import { accessPasswordEnabled, applyAccessPassword } from "./password.js";
@@ -119,6 +119,16 @@ async function credentialsInput(input: AsyncIterable<string | Buffer>): Promise<
 export async function runDesktop(version: string, action: string, input: AsyncIterable<string | Buffer> = process.stdin, options: { provider?: string } = {}): Promise<void> {
   silenceSqliteWarning();
   try {
+    if (action === "quit-host") {
+      // Unlike an update handoff this is an explicit Quit of this profile. A supervised
+      // host must be stopped through its supervisor or it could immediately respawn.
+      await stopHost();
+      if (readPid("host") || await withRunningHost(async () => true)) throw new Error("本机服务尚未停止");
+      const { hostPaths, reapOrphans } = await import("@linkshell/host");
+      await reapOrphans(hostPaths().runDir, (line) => process.stderr.write(`${line}\n`));
+      process.stdout.write('{"status":"stopped"}\n');
+      return;
+    }
     if (action === "account-refresh") await followAccountGateway((await refreshMembership()).plan);
     else if (action === "pair" || action === "pair-qr") {
       const result = await withRunningHost(async client => {

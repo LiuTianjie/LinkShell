@@ -1131,6 +1131,11 @@ export class HostRpcServer {
     }
     const handler = this.handlers[method] as Handler;
     try {
+      const warming = this.options.hub.waitForAgent(parsed.data as { agent?: string; sessionId?: string });
+      if (warming) {
+        await warming;
+        if (signal.aborted) throw RpcError.app("internal", `请求已取消（${method}）`);
+      }
       return await handler(parsed.data as never, context, signal);
     } catch (error) {
       if (!(error instanceof RpcError)) this.options.log(`[rpc] ${method} failed: ${error instanceof Error ? error.stack : String(error)}`);

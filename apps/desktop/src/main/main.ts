@@ -140,10 +140,11 @@ const forcedLanguage = ({ zh: "zh-CN", en: "en-US", ja: "ja" } as Record<string,
 if (forcedLanguage) app.commandLine.appendSwitch("lang", forcedLanguage);
 
 if (!app.requestSingleInstanceLock({ scope: runtime.scope })) {
-  app.quit();
+  app.exit(0); // A losing launcher must never run the primary's service shutdown.
 } else {
   app.on("second-instance", (_event, argv) => {
     const opts = launchOptions(argv);
+    if (quitting || opts.hidden) return;
     if (opts.checkUpdates) { openManagement("updates"); updater.check(); }
     if (opts.fusionConnect) {
       command({ command: "fusion", computerKey: opts.fusionConnect, launchBundle: opts.fusionLaunch });
@@ -419,8 +420,9 @@ function createWindow() {
   window.on("restore", () => setVisible(true));
   window.on("close", (event) => {
     rememberBounds();
-    if (quitting || created.isDestroyed()) return;
+    if (quitConfirmed || created.isDestroyed()) return;
     event.preventDefault();
+    if (quitting) return;
     wantedFullScreen = undefined;
     wantedImmersiveFullScreen = false;
     nativeModule?.setImmersiveFullScreen(false);
@@ -727,7 +729,16 @@ async function withSidecarFallback<T>(viaSidecar: () => Promise<T>, viaCli: () =
   }
 }
 
-async function runManagementAction(name: string, input?: unknown): Promise<Record<string, unknown>> {
+// An in-flight startup/restart must not bring the Host back after Quit has stopped it.
+const pendingActions = new Set<Promise<unknown>>();
+function runManagementAction(name: string, input?: unknown): Promise<Record<string, unknown>> {
+  if (quitting) return Promise.reject(new Error(t("menu.quit")));
+  const task = performManagementAction(name, input);
+  pendingActions.add(task);
+  return task.finally(() => pendingActions.delete(task));
+}
+
+async function performManagementAction(name: string, input?: unknown): Promise<Record<string, unknown>> {
   if (!(name in ACTION_TIMEOUTS)) throw new Error("不支持的操作");
   if (name === "logout") {
     return withSidecarFallback(
@@ -1088,9 +1099,19 @@ app.on("before-quit", (event) => {
   quitting = true;
   void flushOrConfirm(t("flush.quit")).then(async (confirmed) => {
     if (!confirmed) { quitting = false; return; }
-    quitConfirmed = true;
+    if (!updater.relaunching) {
+      management.cancelSignIn();
+      await server.cancelLogin().catch(() => {});
+      await Promise.allSettled(pendingActions);
+      await management.run(["desktop", "--action", "quit-host"], { timeout: 55_000 });
+    }
     await shutdownForQuit();
+    quitConfirmed = true;
     app.quit();
+  }).catch((error: unknown) => {
+    quitting = false;
+    showWindow();
+    dialog.showErrorBox(t("quit.failed"), error instanceof Error ? error.message : String(error));
   });
 });
 

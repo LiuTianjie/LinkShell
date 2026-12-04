@@ -61,7 +61,7 @@ export function menuBarEvents(buffer: string): { events: MenuBarEvent[]; rest: s
  */
 export class MenuBar {
   private server?: Server;
-  private readonly sockets = new Set<Socket>();
+  private owner?: Socket;
   private menu: { tooltip: string; items: MenuBarEntry[] } = { tooltip: "LinkShell", items: [] };
   private stopped = false;
   private starts = 0;
@@ -76,7 +76,7 @@ export class MenuBar {
   ) {}
 
   start(): void {
-    rmSync(this.path, { force: true });
+    if (this.server || this.stopped) return;
     this.server = createServer((socket) => this.connected(socket));
     this.server.on("error", (error) => this.log(`[menubar] ${error.message}`));
     this.server.listen(this.path, () => this.open());
@@ -84,13 +84,13 @@ export class MenuBar {
 
   show(tooltip: string, items: MenuBarEntry[]): void {
     this.menu = { tooltip, items };
-    for (const socket of this.sockets) this.send(socket);
+    if (this.owner) this.send(this.owner);
   }
 
   stop(): void {
     this.stopped = true;
     clearTimeout(this.timer);
-    for (const socket of this.sockets) socket.destroy();
+    this.owner?.destroy();
     this.server?.close();
     rmSync(this.path, { force: true });
   }
@@ -110,14 +110,17 @@ export class MenuBar {
   private retry(after: number): void {
     clearTimeout(this.timer);
     this.timer = setTimeout(() => {
-      if (this.stopped || this.sockets.size > 0) return;
+      if (this.stopped || this.owner) return;
       if (this.starts >= 5) { this.log("[menubar] the menu bar item did not start"); return; }
       this.open();
     }, after);
   }
 
   private connected(socket: Socket): void {
-    this.sockets.add(socket);
+    // LaunchServices may finish several queued -n launches together after login. Only
+    // the elected connection gets a menu; late helpers see EOF without drawing an icon.
+    if (this.stopped || this.owner) { socket.destroy(); return; }
+    this.owner = socket;
     clearTimeout(this.timer);
     const connectedAt = Date.now();
     this.send(socket);
@@ -130,12 +133,12 @@ export class MenuBar {
     });
     socket.on("error", () => { /* "close" follows. */ });
     socket.on("close", () => {
-      this.sockets.delete(socket);
+      this.owner = undefined;
       // The give-up limit is for an item that never starts or crashes at once, not for one that
       // ran for a while: otherwise a few crashes over days would leave no menu bar item at all.
       if (Date.now() - connectedAt > 60_000) this.starts = 0;
       // Quit from Activity Monitor, or crashed: the item comes back.
-      if (!this.stopped && this.sockets.size === 0) this.retry(1000 * Math.max(1, this.starts));
+      if (!this.stopped) this.retry(1000 * Math.max(1, this.starts));
     });
   }
 

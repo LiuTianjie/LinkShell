@@ -120,6 +120,9 @@ export interface HostOptions {
    * on the same network.
    */
   iceServers?: string[] | false;
+  /** Desktop/daemon readiness is the local API, not the slowest optional agent. */
+  backgroundAgentStartup?: boolean;
+  onListening?(tcpPort?: number): void;
   codexCommand?: string;
   claudeCommand?: string;
   /** Overrides the bundled Claude ACP adapter. */
@@ -403,7 +406,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       },
     });
     hub = sessionHub;
-    const [hardware] = await Promise.all([readMachineHardware(), sessionHub.start({ discoveryIntervalMs: options.discoveryIntervalMs })]);
+    const [hardware] = await Promise.all([readMachineHardware(), sessionHub.start({ discoveryIntervalMs: options.discoveryIntervalMs, background: options.backgroundAgentStartup })]);
     try {
       hostStore.runMaintenance();
     } catch (error) {
@@ -518,6 +521,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       rpcServer.refreshKeepAwakeMetrics();
     });
     await rpcServer.start();
+    options.onListening?.(rpcServer.tcpAddress());
     keepAwakeManager.start();
     rpcServer.refreshKeepAwakeMetrics();
 

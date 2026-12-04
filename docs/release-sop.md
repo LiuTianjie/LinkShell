@@ -283,7 +283,7 @@ iOS 正式版默认打开实时活动远程推送（`LINKSHELL_LIVE_ACTIVITY_PUS
 - 每次都是从干净的 prebuild 开始的完整构建，没有“快速”版本。
 - 在不是自己登录 shell 的环境里构建（脚本、后台任务）要补上环境变量，否则 CocoaPods / Gradle 一上来就失败：`LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 ANDROID_HOME=$HOME/Library/Android/sdk`。
 - Android release 用 Expo 模板的 `debug.keystore` 签名，和之前发布的所有版本相同，所以 APK 可以直接覆盖安装。
-- iOS 需要本机 Xcode 登录了 team `L95PYLFT86`；上传后在 App Store Connect 处理完成才会出现在 TestFlight。
+- iOS 需要本机 Xcode 登录了 team `L95PYLFT86`；上传后在 App Store Connect 处理完成才会出现在 TestFlight。如果 Xcode 的上传登录过期但已有签名 IPA，可直接用已登录同一团队的 macOS Transporter 添加并交付这个包，无需重新构建或登录网页；以交付记录中的版本、构建号及内部测试状态验收。
 - 本地构建会重新生成 `ios/`、`android/`（正式版）；之后跑开发版需要 `APP_VARIANT=development npx expo prebuild --clean`。
 - `vX.Y.Z` 不触发移动端构建。先完成本机归档和上传，再核对 TestFlight 处理状态、GitHub Release 的 APK/AAB 和对应 tag；只推 tag 不能算移动端发版完成。
 

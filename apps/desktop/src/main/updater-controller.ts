@@ -52,6 +52,7 @@ export interface UpdaterDeps {
  * one clean controller, ensuring drafts, bounds, and sidecar flush cleanly before relaunch.
  */
 export class UpdaterController {
+  relaunching = false;
   private windowsUpdate: UpdateState = { checking: false, installing: false, available: false, message: "" };
   private windowsInstaller?: WindowsRelease;
   private windowsDownloaded?: DownloadedInstaller;
@@ -182,7 +183,7 @@ export class UpdaterController {
         return this.deps.runHostAction("prepare-update");
       },
       recover: () => this.deps.runHostAction("recover-update"),
-      resume: () => this.deps.getNative()?.updaterPrepared(),
+      resume: () => { this.relaunching = true; this.deps.getNative()?.updaterPrepared(); },
       text: {
         paused: (why) => t("mac.paused", { message: why }),
         recover: (why) => t("mac.recoverSentence", { message: why }),
@@ -202,6 +203,7 @@ export class UpdaterController {
           return;
         }
         if (name === "recover") {
+          this.relaunching = false;
           void this.deps.runHostAction("recover-update").catch((error: unknown) => {
             this.deps.send("linkshell-desktop-update", {
               name: "message",
