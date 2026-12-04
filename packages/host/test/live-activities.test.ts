@@ -458,4 +458,264 @@ describe("Host-owned Live Activity updates", () => {
     await s.relay.flush();
     expect(s.request).not.toHaveBeenCalled();
   });
+
+  it("fixes N1 end-vs-start race: excludes ending registrations from hasForegroundFor and reconciles waiting sessions immediately on 2xx end", async () => {
+    const s = setup();
+    const ptsGrant = "d".repeat(64);
+    s.relay.registerPushToStart({
+      deviceId: "ios-n1",
+      pushToStartToken: "fe".repeat(32),
+      platform: "ios",
+      serviceUrl: "https://push.itool.tech",
+      grant: ptsGrant,
+      expiresAt: Date.now() + 24 * 3_600_000,
+      computerKey: "computer-1",
+    });
+    s.relay.subscribe({
+      ...s.subscription,
+      activityId: "act-ending",
+      deviceId: "ios-n1",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    await s.relay.flush();
+    s.request.mockClear();
+
+    // Task 1 finishes -> flush starts sending event:"end" and holds it in flight.
+    let finishEnd!: (response: Response) => void;
+    s.request.mockImplementationOnce(() => new Promise<Response>((resolve) => { finishEnd = resolve; }));
+    s.setSessions([{ ...first, state: "idle", updatedAt: 10 }]);
+    const endFlush = s.relay.flush();
+
+    // Registration MUST be in "ending" state while the end request is in flight.
+    expect(s.relay.getDiagnostics().registrations).toEqual([
+      expect.objectContaining({ activityId: "act-ending", state: "ending" }),
+    ]);
+
+    // While `end` is in flight, a second session hits waiting_for_approval!
+    // Because ending registrations are excluded from hasForegroundFor, pendingStart MUST be queued.
+    const urgentTask: SessionSummary = {
+      ...first,
+      id: "task-urgent",
+      nativeId: "native-urgent",
+      state: "waiting",
+      pendingPermissions: 1,
+      permission: { requestId: "req-n1", title: "允许部署？", options: [{ optionId: "accept", name: "Allow", kind: "allow_once" }] },
+      updatedAt: 11,
+    };
+    s.setSessions([{ ...first, state: "idle", updatedAt: 10 }, urgentTask]);
+    expect(s.relay.getDiagnostics().pushToStart[0]?.hasPendingStart).toBe(true);
+
+    // Complete the in-flight `end` with 200 OK -> post-retire reconciliation & startSends MUST immediately fire push-to-start!
+    finishEnd(new Response(JSON.stringify({ accepted: true }), { status: 200 }));
+    await endFlush;
+
+    const calls = s.request.mock.calls.map(([url, init]) => ({
+      url: String(url),
+      body: JSON.parse(String(init?.body)),
+    }));
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatchObject({
+      url: "https://push.itool.tech/v1/activities/act-ending/events",
+      body: { event: "end" },
+    });
+    expect(calls[1]).toMatchObject({
+      url: "https://push.itool.tech/v1/activities/start",
+      body: { deviceId: "ios-n1", computerKey: "computer-1", phase: "waiting_for_approval" },
+    });
+    expect(s.relay.getDiagnostics().registrations).toEqual([]);
+    expect(s.relay.getDiagnostics().pushToStart[0]?.ptsState).toBe("starting_pending_subscribe");
+  });
+
+  it("reconciles waiting sessions immediately when an active registration retires with HTTP 410", async () => {
+    const s = setup();
+    s.relay.registerPushToStart({
+      deviceId: "ios-410",
+      pushToStartToken: "ab".repeat(32),
+      platform: "ios",
+      serviceUrl: "https://push.itool.tech",
+      grant: "e".repeat(64),
+      expiresAt: Date.now() + 24 * 3_600_000,
+      computerKey: "computer-1",
+    });
+    s.relay.subscribe({
+      ...s.subscription,
+      activityId: "act-dead",
+      deviceId: "ios-410",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    await s.relay.flush();
+    s.request.mockClear();
+
+    // Update for a waiting session gets 410 (token expired/revoked on APNs).
+    s.request.mockResolvedValueOnce(new Response(null, { status: 410 }));
+    s.setSessions([{
+      ...first,
+      state: "waiting",
+      pendingPermissions: 1,
+      permission: { requestId: "req-410", title: "确认操作", options: [{ optionId: "accept", name: "Allow", kind: "allow_once" }] },
+      updatedAt: 20,
+    }]);
+    await s.relay.flush();
+
+    // Post-retire reconciliation MUST see the waiting session and immediately fire push-to-start.
+    expect(s.request).toHaveBeenCalledTimes(2);
+    expect(s.request.mock.calls[0]![0]).toBe("https://push.itool.tech/v1/activities/act-dead/events");
+    expect(s.request.mock.calls[1]![0]).toBe("https://push.itool.tech/v1/activities/start");
+    expect(s.body()).toMatchObject({ deviceId: "ios-410", phase: "waiting_for_approval" });
+  });
+
+  it("applies 90s subscribe-pending deadline and exponential 2m->4m->8m->15m orphan backoff, with 60s escalation bypass and clean-end strike reset", async () => {
+    const s = setup();
+    s.relay.registerPushToStart({
+      deviceId: "ios-fsm",
+      pushToStartToken: "cd".repeat(32),
+      platform: "ios",
+      serviceUrl: "https://push.itool.tech",
+      grant: "f".repeat(64),
+      expiresAt: Date.now() + 24 * 3_600_000,
+      computerKey: "computer-1",
+    });
+
+    // Strike 1 start at t=0 -> starting_pending_subscribe for 90s.
+    s.setSessions([{
+      ...first,
+      state: "error",
+      updatedAt: 10,
+    }]);
+    await s.relay.flush();
+    expect(s.request).toHaveBeenCalledTimes(1);
+    expect(s.relay.getDiagnostics().pushToStart[0]).toMatchObject({
+      ptsState: "starting_pending_subscribe",
+      orphanStrikes: 0,
+    });
+
+    // At +60s (< 90s deadline), still pending subscribe -> suppressed.
+    s.advance(60_000);
+    s.setSessions([{ ...first, state: "running", updatedAt: 11 }]);
+    s.setSessions([{ ...first, state: "error", updatedAt: 12 }]);
+    await s.relay.flush();
+    expect(s.request).toHaveBeenCalledTimes(1);
+
+    // At +90s without subscribe -> transitions to orphan_backoff (strike 1 = 2m = 120s).
+    s.advance(30_000);
+    expect(s.relay.getDiagnostics().pushToStart[0]).toMatchObject({
+      ptsState: "orphan_backoff",
+      orphanStrikes: 1,
+    });
+
+    // Within 2m backoff, non-escalating same-phase error is blocked.
+    s.advance(119_000);
+    s.setSessions([{ ...first, state: "running", updatedAt: 13 }]);
+    s.setSessions([{ ...first, state: "error", updatedAt: 14 }]);
+    await s.relay.flush();
+    expect(s.request).toHaveBeenCalledTimes(1);
+
+    // At exactly 2m after deadline -> backoff expires, eligible again -> Start 2 fires!
+    s.advance(1_000);
+    s.setSessions([{ ...first, state: "running", updatedAt: 15 }]);
+    s.setSessions([{ ...first, state: "error", updatedAt: 16 }]);
+    await s.relay.flush();
+    expect(s.request).toHaveBeenCalledTimes(2);
+
+    // Strike 2: 90s timeout -> 4m (240s) backoff!
+    s.advance(90_000);
+    expect(s.relay.getDiagnostics().pushToStart[0]).toMatchObject({
+      ptsState: "orphan_backoff",
+      orphanStrikes: 2,
+    });
+    // Still blocked at +3m59s.
+    s.advance(239_000);
+    s.setSessions([{ ...first, state: "running", updatedAt: 17 }]);
+    s.setSessions([{ ...first, state: "error", updatedAt: 18 }]);
+    await s.relay.flush();
+    expect(s.request).toHaveBeenCalledTimes(2);
+
+    // Phase escalation (failed -> waiting_for_approval) after 60s anti-spam floor bypasses backoff!
+    s.setSessions([{
+      ...first,
+      state: "waiting",
+      pendingPermissions: 1,
+      permission: { requestId: "req-escalate-1", title: "需要批准", options: [{ optionId: "accept", name: "Allow", kind: "allow_once" }] },
+      updatedAt: 19,
+    }]);
+    await s.relay.flush();
+    expect(s.request).toHaveBeenCalledTimes(3);
+    expect(s.body()).toMatchObject({ phase: "waiting_for_approval" });
+
+    // Strike 3: 90s timeout -> 8m (480s) backoff; new distinct requestId after 60s bypasses!
+    s.advance(90_000);
+    expect(s.relay.getDiagnostics().pushToStart[0]).toMatchObject({
+      ptsState: "orphan_backoff",
+      orphanStrikes: 3,
+    });
+    s.setSessions([{
+      ...first,
+      state: "waiting",
+      pendingPermissions: 1,
+      permission: { requestId: "req-escalate-2", title: "新的批准请求", options: [{ optionId: "accept", name: "Allow", kind: "allow_once" }] },
+      updatedAt: 20,
+    }]);
+    await s.relay.flush();
+    expect(s.request).toHaveBeenCalledTimes(4);
+
+    // Strike 4: 90s timeout -> capped at 15m (900s), never exceeds 15m!
+    s.advance(90_000);
+    const strike4Diag = s.relay.getDiagnostics().pushToStart[0]!;
+    expect(strike4Diag.ptsState).toBe("orphan_backoff");
+    expect(strike4Diag.orphanStrikes).toBe(4);
+    expect(strike4Diag.backoffUntil! - Date.now()).toBe(15 * 60_000);
+
+    // Clean foreground subscribe + normal completion end resets orphanStrikes to 0 immediately.
+    s.relay.subscribe({
+      ...s.subscription,
+      activityId: "act-clean",
+      deviceId: "ios-fsm",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    expect(s.relay.getDiagnostics().pushToStart[0]).toMatchObject({
+      ptsState: "idle",
+      orphanStrikes: 0,
+    });
+    s.setSessions([{ ...first, state: "idle", updatedAt: 21 }]);
+    await s.relay.flush();
+    expect(s.relay.getDiagnostics().pushToStart[0]).toMatchObject({
+      ptsState: "idle",
+      orphanStrikes: 0,
+    });
+  });
+
+  it("exposes non-secret getDiagnostics() snapshot with zero tokens or grants", () => {
+    const s = setup();
+    const regGrant = "a1".repeat(32);
+    const ptsGrant = "b2".repeat(32);
+    const ptsToken = "deadbeef".repeat(8);
+    s.relay.subscribe({
+      ...s.subscription,
+      activityId: "act-diag-1",
+      deviceId: "ios-diag",
+      grant: regGrant,
+      expiresAt: Date.now() + 60_000,
+    });
+    s.relay.registerPushToStart({
+      deviceId: "ios-diag",
+      pushToStartToken: ptsToken,
+      platform: "ios",
+      serviceUrl: "https://push.itool.tech",
+      grant: ptsGrant,
+      expiresAt: Date.now() + 3_600_000,
+      computerKey: "computer-1",
+    });
+
+    const diag = s.relay.getDiagnostics();
+    const serialized = JSON.stringify(diag);
+    expect(serialized).not.toContain(regGrant);
+    expect(serialized).not.toContain(ptsGrant);
+    expect(serialized).not.toContain(ptsToken);
+    expect(diag).toMatchObject({
+      serviceUrl: "https://push.itool.tech",
+      stopped: false,
+      registrations: [expect.objectContaining({ activityId: "act-diag-1", state: "active", deviceId: "ios-diag" })],
+      pushToStart: [expect.objectContaining({ deviceId: "ios-diag", ptsState: "idle", orphanStrikes: 0 })],
+    });
+  });
 });

@@ -1,6 +1,17 @@
 const { withXcodeProject, withEntitlementsPlist, withInfoPlist } = require("expo/config-plugins");
 const fs = require("node:fs");
 const path = require("node:path");
+const {
+  createTargetClean,
+  ensureCopyFilesPhase,
+  ensureGroup,
+  ensureSourceFile,
+  ensureTargetDependency,
+  findMainAppTarget,
+  findTargetByName,
+  resolveDevelopmentTeam,
+  stripQuotes,
+} = require("./xcode-helpers");
 
 const accountConfig = require("../config/account.json");
 
@@ -111,31 +122,6 @@ function buildWatchEntitlements(appGroup) {
 `;
 }
 
-function ensureSource(proj, targetId, groupId, filename) {
-  const group = proj.getPBXGroupByKey(groupId);
-  const refs = proj.pbxFileReferenceSection();
-  let fileRef = group?.children?.find(({ value }) =>
-    String(refs[value]?.path || "").replaceAll('"', "") === filename,
-  )?.value;
-  if (!fileRef) fileRef = proj.addFile(filename, groupId).fileRef;
-
-  if (!targetId) return;
-  const sources = proj.hash.project.objects.PBXSourcesBuildPhase || {};
-  const files = proj.pbxBuildFileSection();
-  const target = proj.pbxNativeTargetSection()[targetId];
-  if (!target) return;
-  const present = (target.buildPhases || []).some(({ value }) =>
-    sources[value]?.files?.some((file) => files[file.value]?.fileRef === fileRef),
-  );
-  if (present) return;
-  if (!(target.buildPhases || []).some(({ value }) => sources[value])) {
-    proj.addBuildPhase([], "PBXSourcesBuildPhase", "Sources", targetId);
-  }
-  const file = { uuid: proj.generateUuid(), fileRef, basename: filename, group: "Sources", target: targetId };
-  proj.addToPbxBuildFileSection(file);
-  proj.addToPbxSourcesBuildPhase(file);
-}
-
 function materializeWatchDirectory(platformProjectRoot, { bundleId, appGroup, scheme }) {
   const watchDir = path.join(platformProjectRoot, TARGET_NAME);
   fs.mkdirSync(watchDir, { recursive: true });
@@ -161,24 +147,13 @@ function materializeWatchDirectory(platformProjectRoot, { bundleId, appGroup, sc
 // Explicit embedding keeps the WidgetKit extension inside the watch app rather
 // than node-xcode's default (the first, iPhone target).
 function embedTarget(proj, parentId, childId, name, destination, destinationPath = '""') {
-  const objects = proj.hash.project.objects;
-  const parent = objects.PBXNativeTarget[parentId];
-  const child = objects.PBXNativeTarget[childId];
-  const existing = parent.buildPhases.find(({ value }) => objects.PBXCopyFilesBuildPhase?.[value]?.name === `"${name}"`);
-  if (!existing) {
-    const phase = proj.addBuildPhase([], "PBXCopyFilesBuildPhase", name, parentId).buildPhase;
-    phase.dstSubfolderSpec = destination;
-    phase.dstPath = destinationPath;
-    const id = proj.generateUuid();
-    objects.PBXBuildFile[id] = {
-      isa: "PBXBuildFile", fileRef: child.productReference,
-      settings: { ATTRIBUTES: ["RemoveHeadersOnCopy"] },
-    };
-    phase.files.push({ value: id, comment: name });
-  }
-  if (!parent.dependencies.some(({ value }) => objects.PBXTargetDependency[value]?.target === childId)) {
-    proj.addTargetDependency(parentId, [childId]);
-  }
+  ensureCopyFilesPhase(proj, parentId, childId, {
+    name,
+    dstSubfolderSpec: destination,
+    dstPath: destinationPath,
+    attributes: ["RemoveHeadersOnCopy"],
+  });
+  ensureTargetDependency(proj, parentId, childId);
 }
 
 function configureWatchProject(proj, config) {
@@ -187,32 +162,18 @@ function configureWatchProject(proj, config) {
   const scheme = Array.isArray(config.scheme) ? config.scheme[0] : config.scheme || "linkshell";
   materializeWatchDirectory(config.modRequest.platformProjectRoot, { bundleId, appGroup, scheme });
   const objects = proj.hash.project.objects;
-  objects.PBXTargetDependency ||= {};
-  objects.PBXContainerItemProxy ||= {};
-  let groupId = Object.keys(objects.PBXGroup).find((key) => objects.PBXGroup[key] === proj.pbxGroupByName(TARGET_NAME));
-  if (!groupId) {
-    groupId = proj.addPbxGroup([], TARGET_NAME, TARGET_NAME).uuid;
-    proj.addToPbxGroup(groupId, proj.getFirstProject().firstProject.mainGroup);
-  }
-  const hostId = proj.getFirstTarget().uuid;
+  const groupId = ensureGroup(proj, TARGET_NAME, []);
+  const hostId = findMainAppTarget(proj, bundleId).uuid;
+  const teamId = resolveDevelopmentTeam(config);
   function target(name, extension) {
-    let id = Object.keys(proj.pbxNativeTargetSection()).find((key) => String(proj.pbxNativeTargetSection()[key]?.name || "").replaceAll('"', "") === name);
+    let id = findTargetByName(proj, name)?.uuid;
     if (!id) {
-      const host = objects.PBXNativeTarget[hostId];
-      const phases = [...host.buildPhases];
-      const dependencies = [...host.dependencies];
-      id = proj.addTarget(name, extension ? "app_extension" : "application", TARGET_NAME).uuid;
-      for (const added of host.buildPhases.filter((entry) => !phases.includes(entry))) {
-        delete objects.PBXCopyFilesBuildPhase[added.value];
-        delete objects.PBXCopyFilesBuildPhase[`${added.value}_comment`];
-      }
-      host.buildPhases = phases;
-      host.dependencies = dependencies;
+      id = createTargetClean(proj, name, extension ? "app_extension" : "application", TARGET_NAME).uuid;
       proj.addBuildPhase([], "PBXFrameworksBuildPhase", "Frameworks", id);
       proj.addBuildPhase([], "PBXResourcesBuildPhase", "Resources", id);
     }
     for (const filename of extension ? ["WatchModels.swift", "WatchComplications.swift"] : WATCH_SOURCE_FILES) {
-      ensureSource(proj, id, groupId, filename);
+      ensureSourceFile(proj, id, groupId, filename);
     }
     const list = proj.pbxXCConfigurationList()[objects.PBXNativeTarget[id].buildConfigurationList];
     for (const entry of list.buildConfigurations) {
@@ -221,7 +182,7 @@ function configureWatchProject(proj, config) {
         CLANG_ENABLE_MODULES: "YES", CODE_SIGN_STYLE: "Automatic",
         CODE_SIGN_ENTITLEMENTS: `"${TARGET_NAME}/${name}.entitlements"`,
         CURRENT_PROJECT_VERSION: config.ios?.buildNumber || "1",
-        DEVELOPMENT_TEAM: config.ios?.appleTeamId || "L95PYLFT86",
+        DEVELOPMENT_TEAM: teamId,
         GENERATE_INFOPLIST_FILE: "NO", INFOPLIST_FILE: `"${TARGET_NAME}/${name}-Info.plist"`,
         MARKETING_VERSION: config.version || "1.0.0",
         PRODUCT_BUNDLE_IDENTIFIER: `"${bundleId}.watchkitapp${extension ? ".widgets" : ""}"`,
@@ -240,7 +201,12 @@ function configureWatchProject(proj, config) {
   const watchId = target(TARGET_NAME, false);
   const widgetsId = target("LinkShellWatchWidgets", true);
   const resources = proj.buildPhaseObject("PBXResourcesBuildPhase", "Resources", watchId);
-  if (!resources.files.some((entry) => entry.comment === "Assets.xcassets in Resources")) {
+  const refs = proj.pbxFileReferenceSection();
+  const hasAssets = (resources.files || []).some((entry) => {
+    const fileRef = objects.PBXBuildFile?.[entry.value]?.fileRef;
+    return entry.comment === "Assets.xcassets in Resources" || stripQuotes(refs[fileRef]?.path) === "Assets.xcassets";
+  });
+  if (!hasAssets) {
     // Fresh Expo projects need not have the legacy Resources group expected by
     // node-xcode.addResourceFile; attach the catalog to our own group directly.
     const asset = proj.addFile("Assets.xcassets", groupId);

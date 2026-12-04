@@ -82,16 +82,15 @@ public class LinkLayoutModule: Module {
   private var simulatorWaveTimer: Timer?
   private var activeActivityId: String?
   private let activityQueue = LiveActivitySerialQueue()
-  private var activityUpdatesTask: Task<Void, Never>?
   private var pushTokenTasks: [String: Task<Void, Never>] = [:]
   private var pushToStartTask: Task<Void, Never>?
   private var activityStateTasks: [String: Task<Void, Never>] = [:]
+  private var rotatingActivityPairs: [String: String] = [:]
   private var activityActionObserver: NSObjectProtocol?
   private var localNotificationObserver: NSObjectProtocol?
   private var watchCommandObserver: NSObjectProtocol?
   private var watchStatusObserver: NSObjectProtocol?
   private var lanDiscovery: LanDiscoveryIOS?
-  private var pushRegistrationBackgroundTask: UIBackgroundTaskIdentifier = .invalid
   private lazy var speechSynthesizer = AVSpeechSynthesizer()
 
   public func definition() -> ModuleDefinition {
@@ -121,15 +120,15 @@ public class LinkLayoutModule: Module {
       self?.lanDiscovery = nil
       if let self {
         Task { @MainActor in
-          self.activityUpdatesTask?.cancel()
-          self.activityUpdatesTask = nil
+          LiveActivityEarlyObserver.shared.detach()
           self.pushToStartTask?.cancel()
           self.pushToStartTask = nil
           self.pushTokenTasks.values.forEach { $0.cancel() }
           self.activityStateTasks.values.forEach { $0.cancel() }
           self.pushTokenTasks.removeAll()
           self.activityStateTasks.removeAll()
-          self.endPushRegistrationTask()
+          self.rotatingActivityPairs.removeAll()
+          LiveActivityEarlyObserver.shared.releaseAllBackgroundTasks()
           if self.speechSynthesizer.isSpeaking {
             self.speechSynthesizer.stopSpeaking(at: .immediate)
           }
@@ -253,6 +252,27 @@ public class LinkLayoutModule: Module {
       await self.endNativeLiveActivity()
     }
 
+    AsyncFunction("endLiveActivityById") { [weak self] (activityId: String) in
+      guard let self else { return }
+      await self.endNativeLiveActivityById(activityId: activityId)
+    }
+
+    AsyncFunction("listLiveActivities") { [weak self] () async -> [[String: Any]] in
+      guard let self else { return [] }
+      return await self.listNativeLiveActivities()
+    }
+
+    AsyncFunction("createReplacementLiveActivity") { [weak self] (oldActivityId: String) async -> [String: Any]? in
+      guard let self else { return nil }
+      return await self.createReplacementNativeLiveActivity(oldActivityId: oldActivityId)
+    }
+
+    AsyncFunction("releaseLiveActivityRegistrationTask") { (id: String) async in
+      await MainActor.run {
+        LiveActivityEarlyObserver.shared.releaseBackgroundTask(for: id)
+      }
+    }
+
     AsyncFunction("consumeLiveActivityAction") { (id: String) -> [String: Any]? in
       guard let action = LiveActivityActionQueue.consume(id),
             let data = try? JSONEncoder().encode(action) else { return nil }
@@ -270,10 +290,12 @@ public class LinkLayoutModule: Module {
     }
     AsyncFunction("setLiveActivityPushReady") { (id: String) async in
       await MainActor.run {
+        #if canImport(ActivityKit)
         if #available(iOS 16.2, *), Activity<LinkShellAttentionAttributes>.activities.contains(where: { $0.id == id && ($0.activityState == .active || $0.activityState == .stale) }) {
           UserDefaults.standard.set(true, forKey: "LinkShellLiveActivity.remote." + id)
-          self.endPushRegistrationTask()
         }
+        #endif
+        LiveActivityEarlyObserver.shared.releaseBackgroundTask(for: id)
       }
     }
 
@@ -525,10 +547,35 @@ public class LinkLayoutModule: Module {
   @MainActor private func observeExistingActivities() {
     #if canImport(ActivityKit)
     if #available(iOS 16.2, *) {
-      for activity in Activity<LinkShellAttentionAttributes>.activities {
-        observeActivityLifecycle(activity)
+      LiveActivityEarlyObserver.shared.start()
+      let buffered = LiveActivityEarlyObserver.shared.attach { [weak self] activityId in
+        guard let self else { return }
+        if let activity = Activity<LinkShellAttentionAttributes>.activities.first(where: { $0.id == activityId }) {
+          Task { [weak self] in
+            await self?.handleObservedActivity(activity)
+          }
+        } else {
+          LiveActivityEarlyObserver.shared.releaseBackgroundTask(for: activityId)
+        }
       }
-      observeActivityUpdates()
+      for activity in Activity<LinkShellAttentionAttributes>.activities {
+        LiveActivityMetadata.recordIfMissing(activityID: activity.id)
+        observeActivityLifecycle(activity)
+        if !Self.pushServiceURL.isEmpty,
+           (activity.activityState == .active || activity.activityState == .stale),
+           !Self.isRemoteReady(activity.id) {
+          LiveActivityEarlyObserver.shared.acquireBackgroundTask(for: activity.id)
+        }
+      }
+      for bufferedId in buffered {
+        if let activity = Activity<LinkShellAttentionAttributes>.activities.first(where: { $0.id == bufferedId }) {
+          Task { [weak self] in
+            await self?.handleObservedActivity(activity)
+          }
+        } else {
+          LiveActivityEarlyObserver.shared.releaseBackgroundTask(for: bufferedId)
+        }
+      }
       Task { [weak self] in
         await self?.reconcileNativeLiveActivities()
       }
@@ -541,35 +588,37 @@ public class LinkLayoutModule: Module {
 
   #if canImport(ActivityKit)
   @available(iOS 16.2, *)
-  @MainActor private func observeActivityUpdates() {
-    guard activityUpdatesTask == nil else { return }
-    activityUpdatesTask = Task { [weak self] in
-      // Catch push-to-start activities created while the app is running or suspended
-      // so they are immediately deduplicated, observed, and handed off to JS/Host.
-      for await activity in Activity<LinkShellAttentionAttributes>.activityUpdates {
-        if Task.isCancelled { break }
-        guard let self else { break }
-        await self.handleObservedActivity(activity)
-      }
-    }
+  private static func activityStateString(_ state: ActivityState) -> String {
+    if state == .active { return "active" }
+    if state == .stale { return "stale" }
+    if state == .dismissed { return "dismissed" }
+    return "ended"
   }
 
   @available(iOS 16.2, *)
   private func handleObservedActivity(_ activity: Activity<LinkShellAttentionAttributes>) async {
     await activityQueue.enqueue { [weak self] in
       guard let self else { return }
-      guard activity.activityState == .active || activity.activityState == .stale else { return }
+      guard activity.activityState == .active || activity.activityState == .stale else {
+        LiveActivityEarlyObserver.shared.releaseBackgroundTask(for: activity.id)
+        return
+      }
+      LiveActivityMetadata.recordIfMissing(activityID: activity.id)
       self.observeActivityLifecycle(activity)
+      if !Self.pushServiceURL.isEmpty && !Self.isRemoteReady(activity.id) {
+        // Hold refcounted background execution time even before `pushToken` is assigned.
+        LiveActivityEarlyObserver.shared.acquireBackgroundTask(for: activity.id)
+      }
       let key = Self.normalizedComputerKey(activity.attributes.computerKey)
       await self.reconcileActivitiesLocked(preferredActivityId: activity.id, targetComputerKey: key)
       let survived = Activity<LinkShellAttentionAttributes>.activities.contains {
         $0.id == activity.id && ($0.activityState == .active || $0.activityState == .stale)
       }
-      guard survived else { return }
+      guard survived else {
+        LiveActivityEarlyObserver.shared.releaseBackgroundTask(for: activity.id)
+        return
+      }
       if !Self.pushServiceURL.isEmpty {
-        if activity.pushToken != nil && !Self.isRemoteReady(activity.id) {
-          self.beginPushRegistrationTask()
-        }
         self.sendEvent("onLiveActivityPushToken", ["activityId": activity.id])
       }
     }
@@ -618,17 +667,29 @@ public class LinkLayoutModule: Module {
   }
 
   @available(iOS 16.2, *)
+  @MainActor private func clearRotationReferences(for activityId: String) {
+    rotatingActivityPairs.removeValue(forKey: activityId)
+    for (oldId, newId) in rotatingActivityPairs where newId == activityId {
+      rotatingActivityPairs.removeValue(forKey: oldId)
+    }
+  }
+
+  @available(iOS 16.2, *)
   @MainActor private func endActivityLocked(_ activity: Activity<LinkShellAttentionAttributes>) async {
     pushTokenTasks.removeValue(forKey: activity.id)?.cancel()
     activityStateTasks.removeValue(forKey: activity.id)?.cancel()
+    clearRotationReferences(for: activity.id)
     UserDefaults.standard.removeObject(forKey: "LinkShellLiveActivity.remote." + activity.id)
+    LiveActivityMetadata.clear(activityID: activity.id)
     LiveActivityBrowsing.clear(activityID: activity.id)
+    LiveActivityEarlyObserver.shared.releaseBackgroundTask(for: activity.id)
     if activeActivityId == activity.id { activeActivityId = nil }
     await activity.end(nil, dismissalPolicy: .immediate)
     sendEvent("onLiveActivityPushToken", ["activityId": activity.id, "ended": true])
   }
 
-  /// Enforces strictly at most 1 live activity per computerKey and cleans up untagged zombies.
+  /// Enforces strictly at most 1 live activity per computerKey (unless an atomic foreground
+  /// rotation pair is mid-handoff) and cleans up untagged zombies.
   @available(iOS 16.2, *)
   @MainActor private func reconcileActivitiesLocked(
     preferredActivityId: String? = nil,
@@ -638,6 +699,13 @@ public class LinkLayoutModule: Module {
     let live = Activity<LinkShellAttentionAttributes>.activities.filter {
       $0.activityState == .active || $0.activityState == .stale
     }
+    let liveIds = Set(live.map(\.id))
+    // Drop stale rotation pairs once either side has exited ActivityKit.
+    for (oldId, newId) in rotatingActivityPairs where !liveIds.contains(oldId) || !liveIds.contains(newId) {
+      rotatingActivityPairs.removeValue(forKey: oldId)
+    }
+    let protectedRotationIds = Set(rotatingActivityPairs.keys).union(rotatingActivityPairs.values)
+
     var grouped: [String: [Activity<LinkShellAttentionAttributes>]] = [:]
     var untagged: [Activity<LinkShellAttentionAttributes>] = []
     for activity in live {
@@ -665,8 +733,45 @@ public class LinkLayoutModule: Module {
       }
       observeActivityLifecycle(keeper)
       for duplicate in group where duplicate.id != keeper.id {
+        if protectedRotationIds.contains(duplicate.id) && protectedRotationIds.contains(keeper.id) {
+          observeActivityLifecycle(duplicate)
+          continue
+        }
         await endActivityLocked(duplicate)
       }
+    }
+  }
+
+  @available(iOS 16.2, *)
+  private func waitForPushToken(activityId: String, timeoutSeconds: Double = 3.0) async -> String? {
+    let existingHex: String? = await MainActor.run {
+      guard let activity = Activity<LinkShellAttentionAttributes>.activities.first(where: { $0.id == activityId }),
+            let data = activity.pushToken else { return nil }
+      let hex = data.map { String(format: "%02x", $0) }.joined()
+      return hex.isEmpty ? nil : hex
+    }
+    if let existingHex { return existingHex }
+    return await withTaskGroup(of: String?.self) { group in
+      group.addTask { @MainActor in
+        guard let activity = Activity<LinkShellAttentionAttributes>.activities.first(where: { $0.id == activityId }) else { return nil }
+        if let data = activity.pushToken {
+          let hex = data.map { String(format: "%02x", $0) }.joined()
+          if !hex.isEmpty { return hex }
+        }
+        for await data in activity.pushTokenUpdates {
+          if Task.isCancelled { return nil }
+          let hex = data.map { String(format: "%02x", $0) }.joined()
+          if !hex.isEmpty { return hex }
+        }
+        return nil
+      }
+      group.addTask {
+        try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+        return nil
+      }
+      let result = await group.next() ?? nil
+      group.cancelAll()
+      return result
     }
   }
   #endif
@@ -701,11 +806,16 @@ public class LinkLayoutModule: Module {
 
   @available(iOS 16.2, *)
   @MainActor private func observeActivityLifecycle(_ activity: Activity<LinkShellAttentionAttributes>) {
+    LiveActivityMetadata.recordIfMissing(activityID: activity.id)
     if !Self.pushServiceURL.isEmpty, pushTokenTasks[activity.id] == nil {
       pushTokenTasks[activity.id] = Task { [weak self] in
         for await _ in activity.pushTokenUpdates {
           if Task.isCancelled { break }
-          self?.sendEvent("onLiveActivityPushToken", ["activityId": activity.id])
+          guard let self else { break }
+          if !Self.isRemoteReady(activity.id) {
+            LiveActivityEarlyObserver.shared.acquireBackgroundTask(for: activity.id)
+          }
+          self.sendEvent("onLiveActivityPushToken", ["activityId": activity.id])
         }
       }
     }
@@ -718,7 +828,10 @@ public class LinkLayoutModule: Module {
               UserDefaults.standard.set(activity.content.state.workloadKey, forKey: "LinkShellLiveActivity.dismissed." + computerKey)
             }
             UserDefaults.standard.removeObject(forKey: "LinkShellLiveActivity.remote." + activity.id)
+            LiveActivityMetadata.clear(activityID: activity.id)
             LiveActivityBrowsing.clear(activityID: activity.id)
+            LiveActivityEarlyObserver.shared.releaseBackgroundTask(for: activity.id)
+            self?.clearRotationReferences(for: activity.id)
             self?.pushTokenTasks.removeValue(forKey: activity.id)?.cancel()
             self?.activityStateTasks.removeValue(forKey: activity.id)
             if self?.activeActivityId == activity.id { self?.activeActivityId = nil }
@@ -727,6 +840,104 @@ public class LinkLayoutModule: Module {
           }
         }
       }
+    }
+  }
+
+  @MainActor private func listNativeLiveActivities() -> [[String: Any]] {
+    var items: [[String: Any]] = []
+    #if canImport(ActivityKit)
+    if #available(iOS 16.2, *) {
+      for activity in Activity<LinkShellAttentionAttributes>.activities {
+        let createdAtSec = LiveActivityMetadata.recordIfMissing(activityID: activity.id)
+        var entry: [String: Any] = [
+          "activityId": activity.id,
+          "computerKey": Self.normalizedComputerKey(activity.attributes.computerKey) ?? "",
+          "computerName": activity.attributes.computerName,
+          "remoteReady": Self.isRemoteReady(activity.id),
+          "createdAt": Int(createdAtSec * 1000.0),
+          "activityState": Self.activityStateString(activity.activityState),
+        ]
+        if let token = activity.pushToken {
+          let hex = token.map { String(format: "%02x", $0) }.joined()
+          if !hex.isEmpty { entry["token"] = hex }
+        }
+        items.append(entry)
+      }
+    }
+    #endif
+    return items
+  }
+
+  private func createReplacementNativeLiveActivity(oldActivityId: String) async -> [String: Any]? {
+    #if canImport(ActivityKit)
+    if #available(iOS 16.2, *) {
+      let created: (activityId: String, computerKey: String, createdAtMs: Int)? = await activityQueue.enqueue { [weak self] in
+        guard let self else { return nil }
+        guard UIApplication.shared.applicationState == .active,
+              ActivityAuthorizationInfo().areActivitiesEnabled else { return nil }
+        guard let old = Activity<LinkShellAttentionAttributes>.activities.first(where: {
+          $0.id == oldActivityId && ($0.activityState == .active || $0.activityState == .stale)
+        }) else { return nil }
+        let pushEnabled = !Self.pushServiceURL.isEmpty
+        var state = old.content.state
+        state.remotePending = pushEnabled ? true : nil
+        let attributes = LinkShellAttentionAttributes(
+          computerName: old.attributes.computerName,
+          computerKey: old.attributes.computerKey,
+          remoteUpdates: pushEnabled
+        )
+        do {
+          let replacement = try Activity.request(
+            attributes: attributes,
+            content: ActivityContent(state: state, staleDate: nil),
+            pushType: pushEnabled ? .token : nil
+          )
+          let createdAtSec = LiveActivityMetadata.recordIfMissing(activityID: replacement.id)
+          self.rotatingActivityPairs[oldActivityId] = replacement.id
+          self.observeActivityLifecycle(replacement)
+          if pushEnabled {
+            LiveActivityEarlyObserver.shared.acquireBackgroundTask(for: replacement.id)
+          }
+          self.activeActivityId = replacement.id
+          return (
+            activityId: replacement.id,
+            computerKey: Self.normalizedComputerKey(old.attributes.computerKey) ?? "",
+            createdAtMs: Int(createdAtSec * 1000.0)
+          )
+        } catch {
+          return nil
+        }
+      }
+      guard let created else { return nil }
+      let token = await waitForPushToken(activityId: created.activityId, timeoutSeconds: 3.0)
+      var result: [String: Any] = [
+        "activityId": created.activityId,
+        "computerKey": created.computerKey,
+        "createdAt": created.createdAtMs,
+      ]
+      if let token { result["token"] = token }
+      return result
+    }
+    #endif
+    return nil
+  }
+
+  private func endNativeLiveActivityById(activityId: String) async {
+    await activityQueue.enqueue { [weak self] in
+      guard let self else { return }
+      #if canImport(ActivityKit)
+      if #available(iOS 16.2, *) {
+        self.clearRotationReferences(for: activityId)
+        if let target = Activity<LinkShellAttentionAttributes>.activities.first(where: { $0.id == activityId }) {
+          await self.endActivityLocked(target)
+        } else {
+          UserDefaults.standard.removeObject(forKey: "LinkShellLiveActivity.remote." + activityId)
+          LiveActivityMetadata.clear(activityID: activityId)
+          LiveActivityBrowsing.clear(activityID: activityId)
+          LiveActivityEarlyObserver.shared.releaseBackgroundTask(for: activityId)
+        }
+      }
+      #endif
     }
   }
 
@@ -752,7 +963,9 @@ public class LinkLayoutModule: Module {
         if group.count > 1 { needsReconcile = true }
         guard let winner = bestActivity(in: group, pushEnabled: true, preferredActivityId: nil),
               let token = winner.pushToken else { continue }
-        if !Self.isRemoteReady(winner.id) { beginPushRegistrationTask() }
+        if !Self.isRemoteReady(winner.id) {
+          LiveActivityEarlyObserver.shared.acquireBackgroundTask(for: winner.id)
+        }
         registrations.append(["activityId": winner.id, "computerKey": computerKey, "token": token.map { String(format: "%02x", $0) }.joined()])
       }
       if needsReconcile {
@@ -763,19 +976,6 @@ public class LinkLayoutModule: Module {
     }
     #endif
     return registrations
-  }
-
-  @MainActor private func beginPushRegistrationTask() {
-    guard pushRegistrationBackgroundTask == .invalid else { return }
-    pushRegistrationBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Connect live activity updates") { [weak self] in
-      self?.endPushRegistrationTask()
-    }
-  }
-
-  @MainActor private func endPushRegistrationTask() {
-    guard pushRegistrationBackgroundTask != .invalid else { return }
-    UIApplication.shared.endBackgroundTask(pushRegistrationBackgroundTask)
-    pushRegistrationBackgroundTask = .invalid
   }
 
   private static func measureLevel(buffer: AVAudioPCMBuffer) -> (Double, Double) {
@@ -801,6 +1001,30 @@ public class LinkLayoutModule: Module {
     }
   }
 
+  #if canImport(ActivityKit)
+  @available(iOS 16.2, *)
+  private static func makeContentState(input: LiveActivitySyncInput, remotePending: Bool?) -> LinkShellAttentionAttributes.ContentState {
+    LinkShellAttentionAttributes.ContentState(
+      phase: input.phase,
+      title: input.title,
+      subtitle: input.subtitle,
+      project: input.project,
+      agent: input.agent,
+      agents: input.agents,
+      actions: input.actionsData.flatMap { try? JSONDecoder().decode([LiveActivityAction].self, from: $0) },
+      hasMoreActions: input.hasMoreActions,
+      tasks: input.tasksData.flatMap { try? JSONDecoder().decode([LiveActivityTask].self, from: $0) },
+      noticeId: input.noticeId,
+      selectionVersion: nil,
+      remotePending: remotePending,
+      waitingCount: input.waitingCount,
+      runningCount: input.runningCount,
+      failedCount: input.failedCount,
+      deepLink: input.deepLink
+    )
+  }
+  #endif
+
   @MainActor private func syncNativeLiveActivityLocked(input: LiveActivitySyncInput) async -> Bool {
     #if canImport(ActivityKit)
     if #available(iOS 16.2, *) {
@@ -816,54 +1040,46 @@ public class LinkLayoutModule: Module {
         ($0.activityState == .active || $0.activityState == .stale)
           && Self.normalizedComputerKey($0.attributes.computerKey) == computerKey
       }
-      // Once delegated, the host owns background and routine progress updates.
-      // A cached/offline phone snapshot must not end an activity before its final alert.
-      // However, when the app is active in foreground with a live online snapshot and the card
-      // is still stuck displaying a resolved attention prompt (waiting/failed), reconcile locally
-      // right away so an already-answered prompt never lingers if APNs delivery was delayed.
+      // Once delegated, the host owns background updates and routine `running` progress ticks;
+      // an offline/cached snapshot must never end an activity before its final alert.
+      // When the app is active in foreground with a live online snapshot, ALWAYS:
+      // 1) end zombie cards when `!input.active`,
+      // 2) apply foreground updates whenever `workloadKey`, `actions`, or `phase` changed
+      //    (preserving `remotePending: nil`), suppressing only routine `running` subtitle chatter.
       let survivingRemoteReady = surviving.map { Self.isRemoteReady($0.id) } ?? false
       if let surviving, survivingRemoteReady {
         observeActivityLifecycle(surviving)
         activeActivityId = surviving.id
-        let isAttentionPhase: (String) -> Bool = { phase in
-          phase == "waiting_for_approval" || phase == "waiting_for_input" || phase == "failed"
-        }
-        let resolvedInForeground =
-          input.online &&
-          UIApplication.shared.applicationState == .active &&
-          isAttentionPhase(surviving.content.state.phase) &&
-          (!input.active || !isAttentionPhase(input.phase))
-        if !resolvedInForeground {
+        let isForegroundOnline = input.online && UIApplication.shared.applicationState == .active
+        guard isForegroundOnline else {
           return true
         }
         if !input.active {
+          if let computerKey { UserDefaults.standard.removeObject(forKey: "LinkShellLiveActivity.dismissed." + computerKey) }
           await endActivityLocked(surviving)
           return true
         }
+        let candidateState = Self.makeContentState(input: input, remotePending: nil)
+        let currentState = surviving.content.state
+        let structurallyChanged =
+          currentState.workloadKey != candidateState.workloadKey ||
+          currentState.actions != candidateState.actions ||
+          currentState.phase != candidateState.phase
+        if !structurallyChanged && currentState.phase == "running" && candidateState.phase == "running" {
+          return true
+        }
+        if !structurallyChanged && currentState == candidateState {
+          return true
+        }
+        await surviving.update(ActivityContent(state: candidateState, staleDate: nil))
+        return true
       }
       if !input.active {
         if let computerKey { UserDefaults.standard.removeObject(forKey: "LinkShellLiveActivity.dismissed." + computerKey) }
         await endNativeLiveActivityLocked(computerKey: computerKey)
         return true
       }
-      let state = LinkShellAttentionAttributes.ContentState(
-        phase: input.phase,
-        title: input.title,
-        subtitle: input.subtitle,
-        project: input.project,
-        agent: input.agent,
-        agents: input.agents,
-        actions: input.actionsData.flatMap { try? JSONDecoder().decode([LiveActivityAction].self, from: $0) },
-        hasMoreActions: input.hasMoreActions,
-        tasks: input.tasksData.flatMap { try? JSONDecoder().decode([LiveActivityTask].self, from: $0) },
-        noticeId: input.noticeId,
-        selectionVersion: nil,
-        remotePending: (pushEnabled && !survivingRemoteReady) ? true : nil,
-        waitingCount: input.waitingCount,
-        runningCount: input.runningCount,
-        failedCount: input.failedCount,
-        deepLink: input.deepLink
-      )
+      let state = Self.makeContentState(input: input, remotePending: (pushEnabled && !survivingRemoteReady) ? true : nil)
       // Delivery may be deferred by iOS. Keep the latest snapshot until an
       // explicit state change instead of declaring a live task dead on a timer.
       let content = ActivityContent(state: state, staleDate: nil)
@@ -883,6 +1099,10 @@ public class LinkLayoutModule: Module {
            UserDefaults.standard.string(forKey: "LinkShellLiveActivity.dismissed." + computerKey) == state.workloadKey { return true }
         let attributes = LinkShellAttentionAttributes(computerName: input.computerName, computerKey: computerKey, remoteUpdates: pushEnabled)
         let created = try Activity.request(attributes: attributes, content: content, pushType: pushEnabled ? .token : nil)
+        LiveActivityMetadata.recordIfMissing(activityID: created.id)
+        if pushEnabled {
+          LiveActivityEarlyObserver.shared.acquireBackgroundTask(for: created.id)
+        }
         observeActivityLifecycle(created)
         sendEvent("onLiveActivityPushToken", ["activityId": created.id])
         activeActivityId = created.id
@@ -908,7 +1128,8 @@ public class LinkLayoutModule: Module {
       let targetKey = Self.normalizedComputerKey(computerKey)
       if targetKey == nil {
         activeActivityId = nil
-        endPushRegistrationTask()
+        rotatingActivityPairs.removeAll()
+        LiveActivityEarlyObserver.shared.releaseAllBackgroundTasks()
       }
       for activity in Activity<LinkShellAttentionAttributes>.activities {
         let activityKey = Self.normalizedComputerKey(activity.attributes.computerKey)
@@ -918,7 +1139,7 @@ public class LinkLayoutModule: Module {
       let remaining = Activity<LinkShellAttentionAttributes>.activities.contains {
         $0.activityState == .active || $0.activityState == .stale
       }
-      if !remaining { endPushRegistrationTask() }
+      if !remaining { LiveActivityEarlyObserver.shared.releaseAllBackgroundTasks() }
     }
     #endif
   }

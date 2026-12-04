@@ -2,20 +2,62 @@ import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "
 import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import {
-  buildLiveActivitySnapshot, liveActivityActions, liveActivityContent, liveActivityDetailLink, liveActivityNoticeSchema,
-  liveActivityPushToStartSchema, liveActivitySessionTask, liveActivitySubscriptionSchema, liveActivityTerminalTask,
-  needsAttention, RpcError, terminalState, wakeupNoticeSchema,
+  buildLiveActivitySnapshot, classifySessionPhase, liveActivityActions, liveActivityContent, liveActivityDetailLink,
+  liveActivityNoticeSchema, liveActivityPushToStartSchema, liveActivitySessionTask, liveActivitySubscriptionSchema,
+  liveActivityTerminalTask, needsAttention, phasePriority, RpcError, terminalState, wakeupNoticeSchema,
   type LiveActivityNotice, type LiveActivityPushToStart, type LiveActivitySubscription, type LiveActivityTask,
   type SessionSummary, type TerminalInfo, type WakeupEventType, type WakeupNotice,
 } from "@linkshell/wire";
 import type { SessionHub, Subscriber } from "./hub.js";
 import type { TerminalManager } from "./terminals.js";
 
-const DEFAULT_PUSH_TO_START_COOLDOWN_MS = 15 * 60 * 1000;
+export const SUBSCRIBE_PENDING_MS = 90_000;
+export const ORPHAN_BACKOFF_BASE_MS = 120_000;
+export const ORPHAN_BACKOFF_CAP_MS = 15 * 60 * 1000;
+export const ESCALATION_FLOOR_MS = 60_000;
 const ROUTINE_COALESCE_MS = 15_000;
 const DEFAULT_SCHEDULE_MS = 5000;
 
+export type RegistrationState = "active" | "ending";
+export type PushToStartState = "idle" | "starting_pending_subscribe" | "orphan_backoff";
+
+export interface LiveActivityRegistrationDiagnostic {
+  activityId: string;
+  computerKey: string;
+  deviceId?: string;
+  state: RegistrationState;
+  expiresAt: number;
+  sequence: number;
+  failures: number;
+  retryAfter?: number;
+  pendingNotices: number;
+}
+
+export interface PushToStartDiagnostic {
+  deviceId: string;
+  platform: LiveActivityPushToStart["platform"];
+  computerKey: string;
+  ptsState: PushToStartState;
+  expiresAt: number;
+  orphanStrikes: number;
+  lastAttemptAt?: number;
+  subscribeDeadlineAt?: number;
+  backoffUntil?: number;
+  hasPendingStart: boolean;
+  failures: number;
+}
+
+export interface LiveActivityDiagnostics {
+  serviceUrl: string;
+  stopped: boolean;
+  flushing: boolean;
+  watchedSessions: number;
+  registrations: LiveActivityRegistrationDiagnostic[];
+  pushToStart: PushToStartDiagnostic[];
+}
+
 interface Registration extends LiveActivitySubscription {
+  state: RegistrationState;
   sequence: number; retryAfter?: number; failures?: number;
   notices?: LiveActivityNotice[]; lastNoticeId?: string;
   /** In-memory digest of the last accepted delivery to avoid burning APNs budget on unchanged heartbeats. */
@@ -25,6 +67,7 @@ interface Registration extends LiveActivitySubscription {
 interface PendingPushToStart {
   sessionId: string;
   phase: LiveActivityTask["phase"];
+  requestKey: string;
   wakeup?: WakeupNotice;
   createdAt: number;
 }
@@ -34,7 +77,53 @@ interface PushToStartRegistration extends LiveActivityPushToStart {
   retryAfter?: number;
   failures?: number;
   pendingStart?: PendingPushToStart;
+  ptsState: PushToStartState;
   lastPushToStartAt?: number;
+  lastAttemptAt?: number;
+  subscribeDeadlineAt?: number;
+  backoffUntil?: number;
+  orphanStrikes: number;
+  lastStartRequestKey?: string;
+  lastStartPhase?: LiveActivityTask["phase"];
+}
+
+function sessionRequestKey(value: SessionSummary): string {
+  return [value.permission?.requestId, ...(value.asyncQuestions ?? []).map((question) => question.id)]
+    .filter(Boolean)
+    .join(":");
+}
+
+function isPhaseEscalation(
+  previousPhase: LiveActivityTask["phase"] | undefined,
+  nextPhase: LiveActivityTask["phase"],
+): boolean {
+  return previousPhase === "failed" && (nextPhase === "waiting_for_approval" || nextPhase === "waiting_for_input");
+}
+
+function pickHighestAttentionSession(sessions: SessionSummary[]): SessionSummary | undefined {
+  const urgent = sessions.filter((session) => !session.archived && (needsAttention(session) || session.state === "error"));
+  if (!urgent.length) return undefined;
+  return urgent.sort((a, b) => {
+    const pa = phasePriority(classifySessionPhase(a, true));
+    const pb = phasePriority(classifySessionPhase(b, true));
+    if (pa !== pb) return pa - pb;
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+    return a.id.localeCompare(b.id);
+  })[0];
+}
+
+function isValidPushToStartState(value: unknown): value is PushToStartState {
+  return value === "idle" || value === "starting_pending_subscribe" || value === "orphan_backoff";
+}
+
+function isValidPhase(value: unknown): value is LiveActivityTask["phase"] {
+  return value === "waiting_for_approval"
+    || value === "waiting_for_input"
+    || value === "failed"
+    || value === "running"
+    || value === "starting"
+    || value === "completed"
+    || value === "stale";
 }
 
 function isSupersededRegistration(existing: Registration, incoming: LiveActivitySubscription): boolean {
@@ -73,13 +162,19 @@ export class LiveActivityRelay {
     onWakeup?: (notice: WakeupNotice) => void;
     serviceUrl?: string;
     pushToStartCooldownMs?: number;
+    pushToStartSubscribePendingMs?: number;
+    pushToStartBackoffBaseMs?: number;
+    pushToStartEscalationFloorMs?: number;
     request?: typeof fetch;
     log: (message: string) => void;
   }) {}
 
   private get serviceUrl() { return (this.options.serviceUrl ?? "https://push.itool.tech").replace(/\/$/, ""); }
   private get pushToStartPath() { return `${this.options.path.replace(/\.json$/, "")}-push-to-start.json`; }
-  private get pushToStartCooldownMs() { return this.options.pushToStartCooldownMs ?? DEFAULT_PUSH_TO_START_COOLDOWN_MS; }
+  private get orphanBackoffCapMs() { return this.options.pushToStartCooldownMs ?? ORPHAN_BACKOFF_CAP_MS; }
+  private get subscribePendingMs() { return this.options.pushToStartSubscribePendingMs ?? SUBSCRIBE_PENDING_MS; }
+  private get orphanBackoffBaseMs() { return this.options.pushToStartBackoffBaseMs ?? ORPHAN_BACKOFF_BASE_MS; }
+  private get escalationFloorMs() { return this.options.pushToStartEscalationFloorMs ?? ESCALATION_FLOOR_MS; }
   private resolveComputerName() {
     const configured = this.options.computerName?.()?.trim();
     return [...(configured || hostname().trim() || "LinkShell")].slice(0, 80).join("") || "LinkShell";
@@ -89,24 +184,93 @@ export class LiveActivityRelay {
   }
   private hasForegroundFor(computerKey: string, deviceId?: string, now = Date.now()) {
     for (const row of this.registrations.values()) {
-      if (row.computerKey !== computerKey || row.expiresAt <= now) continue;
+      // A registration whose `end` is in flight cannot absorb new attention (fixes N1 end-vs-start race).
+      if (row.state === "ending" || row.computerKey !== computerKey || row.expiresAt <= now) continue;
       if (!row.deviceId || !deviceId || row.deviceId === deviceId) return true;
     }
     return false;
   }
-  private isPushToStartCoolingDown(row: PushToStartRegistration, now = Date.now()) {
-    const cooldownMs = this.pushToStartCooldownMs;
-    return cooldownMs > 0 && typeof row.lastPushToStartAt === "number" && now - row.lastPushToStartAt < cooldownMs;
+  private advancePushToStartState(row: PushToStartRegistration, now = Date.now()): boolean {
+    let changed = false;
+    if (this.orphanBackoffCapMs <= 0) {
+      if (row.ptsState !== "idle" || row.subscribeDeadlineAt !== undefined || row.backoffUntil !== undefined) {
+        row.ptsState = "idle";
+        row.subscribeDeadlineAt = undefined;
+        row.backoffUntil = undefined;
+        changed = true;
+      }
+      return changed;
+    }
+    if (row.ptsState === "starting_pending_subscribe") {
+      const deadline = row.subscribeDeadlineAt ?? ((row.lastAttemptAt ?? row.lastPushToStartAt ?? 0) + this.subscribePendingMs);
+      if (now >= deadline) {
+        row.orphanStrikes = (row.orphanStrikes ?? 0) + 1;
+        const backoffMs = Math.min(this.orphanBackoffCapMs, this.orphanBackoffBaseMs * 2 ** (row.orphanStrikes - 1));
+        row.ptsState = "orphan_backoff";
+        row.backoffUntil = deadline + backoffMs;
+        row.subscribeDeadlineAt = undefined;
+        changed = true;
+      }
+    }
+    if (row.ptsState === "orphan_backoff") {
+      if (typeof row.backoffUntil !== "number" || now >= row.backoffUntil) {
+        row.ptsState = "idle";
+        row.backoffUntil = undefined;
+        changed = true;
+      }
+    }
+    return changed;
   }
-  private resetPushToStartCooldown(computerKey: string, deviceId?: string, now = Date.now()) {
+  private canStartPushToStart(
+    row: PushToStartRegistration,
+    candidate: { requestKey: string; phase: LiveActivityTask["phase"] },
+    now = Date.now(),
+  ): boolean {
+    if (this.advancePushToStartState(row, now)) this.savePushToStart();
+    if (this.orphanBackoffCapMs <= 0) return true;
+    if (row.ptsState === "idle") return true;
+    if (row.ptsState === "starting_pending_subscribe") return false;
+    // Inside orphan_backoff: permit bypass after the anti-spam floor for a genuinely new
+    // approval/question requestId or a phase escalation (failed -> waiting_*).
+    const lastAttempt = row.lastAttemptAt ?? row.lastPushToStartAt ?? 0;
+    if (now - lastAttempt < this.escalationFloorMs) return false;
+    const isNewDistinctRequest = Boolean(candidate.requestKey) && candidate.requestKey !== (row.lastStartRequestKey ?? "");
+    const isEscalation = isPhaseEscalation(row.lastStartPhase, candidate.phase);
+    return isNewDistinctRequest || isEscalation;
+  }
+  private resetPushToStartState(
+    computerKey: string,
+    deviceId?: string,
+    options: { clearPending?: boolean; now?: number } = {},
+  ) {
+    const now = options.now ?? Date.now();
     let changed = false;
     for (const row of this.pushToStart.values()) {
       if (row.computerKey !== computerKey) continue;
       if (deviceId && row.deviceId !== deviceId) continue;
-      if (this.hasForegroundFor(computerKey, row.deviceId, now)) continue;
-      if (row.lastPushToStartAt !== undefined) {
+      if (!options.clearPending && this.hasForegroundFor(computerKey, row.deviceId, now)) continue;
+      if (
+        row.ptsState !== "idle" ||
+        row.orphanStrikes !== 0 ||
+        row.lastPushToStartAt !== undefined ||
+        row.lastAttemptAt !== undefined ||
+        row.subscribeDeadlineAt !== undefined ||
+        row.backoffUntil !== undefined ||
+        row.lastStartRequestKey !== undefined ||
+        row.lastStartPhase !== undefined
+      ) {
+        row.ptsState = "idle";
+        row.orphanStrikes = 0;
         row.lastPushToStartAt = undefined;
+        row.lastAttemptAt = undefined;
+        row.subscribeDeadlineAt = undefined;
+        row.backoffUntil = undefined;
+        row.lastStartRequestKey = undefined;
+        row.lastStartPhase = undefined;
         changed = true;
+      }
+      if (options.clearPending && row.pendingStart) {
+        row.pendingStart = undefined;
       }
     }
     if (changed) this.savePushToStart();
@@ -116,6 +280,68 @@ export class LiveActivityRelay {
       if (row.pendingStart) return true;
     }
     return false;
+  }
+
+  /** Non-secret diagnostic snapshot for `support-bundle` and runtime inspection (zero tokens/grants). */
+  getDiagnostics(now = Date.now()): LiveActivityDiagnostics {
+    const registrations: LiveActivityRegistrationDiagnostic[] = [...this.registrations.values()].map((row) => ({
+      activityId: row.activityId,
+      computerKey: row.computerKey,
+      ...(row.deviceId ? { deviceId: row.deviceId } : {}),
+      state: row.state,
+      expiresAt: row.expiresAt,
+      sequence: row.sequence,
+      failures: row.failures ?? 0,
+      ...(row.retryAfter ? { retryAfter: row.retryAfter } : {}),
+      pendingNotices: row.notices?.length ?? 0,
+    }));
+    const pushToStart: PushToStartDiagnostic[] = [...this.pushToStart.values()].map((row) => {
+      let ptsState = row.ptsState;
+      let orphanStrikes = row.orphanStrikes;
+      let subscribeDeadlineAt = row.subscribeDeadlineAt;
+      let backoffUntil = row.backoffUntil;
+      if (this.orphanBackoffCapMs <= 0) {
+        ptsState = "idle";
+        subscribeDeadlineAt = undefined;
+        backoffUntil = undefined;
+      } else {
+        if (ptsState === "starting_pending_subscribe") {
+          const deadline = subscribeDeadlineAt ?? ((row.lastAttemptAt ?? row.lastPushToStartAt ?? 0) + this.subscribePendingMs);
+          if (now >= deadline) {
+            orphanStrikes += 1;
+            const backoffMs = Math.min(this.orphanBackoffCapMs, this.orphanBackoffBaseMs * 2 ** (orphanStrikes - 1));
+            ptsState = "orphan_backoff";
+            backoffUntil = deadline + backoffMs;
+            subscribeDeadlineAt = undefined;
+          }
+        }
+        if (ptsState === "orphan_backoff" && (typeof backoffUntil !== "number" || now >= backoffUntil)) {
+          ptsState = "idle";
+          backoffUntil = undefined;
+        }
+      }
+      return {
+        deviceId: row.deviceId,
+        platform: row.platform,
+        computerKey: row.computerKey,
+        ptsState,
+        expiresAt: row.expiresAt,
+        orphanStrikes,
+        ...(row.lastAttemptAt !== undefined ? { lastAttemptAt: row.lastAttemptAt } : {}),
+        ...(subscribeDeadlineAt !== undefined ? { subscribeDeadlineAt } : {}),
+        ...(backoffUntil !== undefined ? { backoffUntil } : {}),
+        hasPendingStart: Boolean(row.pendingStart),
+        failures: row.failures ?? 0,
+      };
+    });
+    return {
+      serviceUrl: this.serviceUrl,
+      stopped: this.stopped,
+      flushing: this.flushing,
+      watchedSessions: this.watched.size,
+      registrations,
+      pushToStart,
+    };
   }
 
   start() {
@@ -131,6 +357,7 @@ export class LiveActivityRelay {
             }).slice(-8);
             const restored: Registration = {
               ...parsed.data,
+              state: "active",
               sequence: Number.isSafeInteger(item.sequence) ? item.sequence : 0,
               notices,
               lastNoticeId: typeof item.lastNoticeId === "string" ? item.lastNoticeId.slice(0, 128) : undefined,
@@ -148,17 +375,56 @@ export class LiveActivityRelay {
     try {
       if (existsSync(this.pushToStartPath)) {
         const saved: unknown = JSON.parse(readFileSync(this.pushToStartPath, "utf8"));
+        const now = Date.now();
         if (Array.isArray(saved)) for (const item of saved.slice(0, 16)) {
           const parsed = liveActivityPushToStartSchema.safeParse(item);
-          if (parsed.success && parsed.data.expiresAt > Date.now() && parsed.data.serviceUrl === this.serviceUrl) {
+          if (parsed.success && parsed.data.expiresAt > now && parsed.data.serviceUrl === this.serviceUrl) {
             const key = this.pushToStartKey(parsed.data);
-            const seq = (item as { sequence?: unknown }).sequence;
-            const lastSent = (item as { lastPushToStartAt?: unknown }).lastPushToStartAt;
-            this.pushToStart.set(key, {
+            const raw = item as Record<string, unknown>;
+            const seq = raw.sequence;
+            const lastSent = typeof raw.lastPushToStartAt === "number" && Number.isSafeInteger(raw.lastPushToStartAt) && raw.lastPushToStartAt > 0
+              ? raw.lastPushToStartAt
+              : undefined;
+            const lastAttemptAt = typeof raw.lastAttemptAt === "number" && Number.isSafeInteger(raw.lastAttemptAt) && raw.lastAttemptAt > 0
+              ? raw.lastAttemptAt
+              : lastSent;
+            const orphanStrikes = typeof raw.orphanStrikes === "number" && Number.isSafeInteger(raw.orphanStrikes) && raw.orphanStrikes >= 0
+              ? raw.orphanStrikes
+              : 0;
+            const subscribeDeadlineAt = typeof raw.subscribeDeadlineAt === "number" && Number.isSafeInteger(raw.subscribeDeadlineAt) && raw.subscribeDeadlineAt > 0
+              ? raw.subscribeDeadlineAt
+              : undefined;
+            const backoffUntil = typeof raw.backoffUntil === "number" && Number.isSafeInteger(raw.backoffUntil) && raw.backoffUntil > 0
+              ? raw.backoffUntil
+              : undefined;
+            const lastStartRequestKey = typeof raw.lastStartRequestKey === "string" ? raw.lastStartRequestKey.slice(0, 512) : undefined;
+            const lastStartPhase = isValidPhase(raw.lastStartPhase) ? raw.lastStartPhase : undefined;
+
+            let ptsState: PushToStartState = isValidPushToStartState(raw.ptsState) ? raw.ptsState : "idle";
+            let resolvedSubscribeDeadlineAt = subscribeDeadlineAt;
+            let resolvedBackoffUntil = backoffUntil;
+            let resolvedStrikes = orphanStrikes;
+            if (!isValidPushToStartState(raw.ptsState) && lastSent !== undefined) {
+              // Seamless migration from legacy persisted `lastPushToStartAt`.
+              ptsState = "starting_pending_subscribe";
+              resolvedSubscribeDeadlineAt = lastSent + this.subscribePendingMs;
+              resolvedBackoffUntil = undefined;
+              resolvedStrikes = 0;
+            }
+            const restored: PushToStartRegistration = {
               ...parsed.data,
               sequence: typeof seq === "number" && Number.isSafeInteger(seq) ? seq : 0,
-              lastPushToStartAt: typeof lastSent === "number" && Number.isSafeInteger(lastSent) && lastSent > 0 ? lastSent : undefined,
-            });
+              ptsState,
+              lastPushToStartAt: lastSent,
+              lastAttemptAt,
+              subscribeDeadlineAt: resolvedSubscribeDeadlineAt,
+              backoffUntil: resolvedBackoffUntil,
+              orphanStrikes: resolvedStrikes,
+              lastStartRequestKey,
+              lastStartPhase,
+            };
+            this.advancePushToStartState(restored, now);
+            this.pushToStart.set(key, restored);
           }
         }
       }
@@ -199,13 +465,17 @@ export class LiveActivityRelay {
     }
     const previous = this.registrations.get(data.activityId);
     // Clear lastPayloadHash on (re)subscribe so foreground resume always pushes one fresh reconciliation snapshot.
-    this.registrations.set(data.activityId, { ...previous, ...data, sequence: previous?.sequence ?? 0, lastPayloadHash: undefined });
+    this.registrations.set(data.activityId, {
+      ...previous,
+      ...data,
+      state: "active",
+      sequence: previous?.sequence ?? 0,
+      lastPayloadHash: undefined,
+    });
     if (!previous) this.options.log(`[live-activity] registered ${data.activityId}`);
-    for (const row of this.pushToStart.values()) {
-      if (row.computerKey === data.computerKey && (!data.deviceId || row.deviceId === data.deviceId)) {
-        row.pendingStart = undefined;
-      }
-    }
+    // Successful foreground subscribe proves the device woke cleanly: clear pendingStart,
+    // reset orphan strikes to 0, and return push-to-start FSM to idle.
+    this.resetPushToStartState(data.computerKey, data.deviceId, { clearPending: true });
     this.save();
     this.schedule(0);
   }
@@ -254,6 +524,8 @@ export class LiveActivityRelay {
       ...previous,
       ...data,
       sequence: previous?.sequence ?? 0,
+      ptsState: previous?.ptsState ?? "idle",
+      orphanStrikes: previous?.orphanStrikes ?? 0,
       failures: 0,
       retryAfter: 0,
     });
@@ -268,7 +540,7 @@ export class LiveActivityRelay {
     this.registrations.delete(activityId);
     if (registration) {
       this.options.log(`[live-activity] revoked by device ${activityId}`);
-      this.resetPushToStartCooldown(registration.computerKey, registration.deviceId);
+      this.resetPushToStartState(registration.computerKey, registration.deviceId, { clearPending: false });
     }
     this.save();
     if (!this.registrations.size && !this.pushToStart.size) this.reconcileWatches([]);
@@ -285,7 +557,6 @@ export class LiveActivityRelay {
   private sessionChanged(session: SessionSummary) {
     const before = this.sessions.get(session.id);
     this.sessions.set(session.id, session);
-    const request = (value: SessionSummary) => [value.permission?.requestId, ...(value.asyncQuestions ?? []).map((question) => question.id)].filter(Boolean).join(":");
     let immediate = false;
     let routineRunning = false;
     if (!session.archived) {
@@ -294,15 +565,24 @@ export class LiveActivityRelay {
       const attention = needsAttention(session) || session.state === "error";
       const wasAttention = !!before && (needsAttention(before) || before.state === "error");
       const attentionCleared = wasAttention && !attention;
-      const attentionTransition = attention && (!before || beforePhase !== task.phase || request(before) !== request(session));
+      const currentRequestKey = sessionRequestKey(session);
+      const beforeRequestKey = before ? sessionRequestKey(before) : "";
+      const attentionTransition = attention && (!before || beforePhase !== task.phase || beforeRequestKey !== currentRequestKey);
       const completedTransition = session.state === "idle" && !!before && (before.state === "running" || needsAttention(before));
       routineRunning = !attention && !wasAttention && !completedTransition && before?.state === "running" && session.state === "running";
+
+      // If an earlier `end` failed before flush and active work reappears, restore registration to active.
+      if (!this.flushing && (attention || session.state === "running")) {
+        for (const row of this.registrations.values()) {
+          if (row.state === "ending") row.state = "active";
+        }
+      }
 
       if (this.registrations.size) {
         // Discovery can replay existing work after a restart. Alert on a transition
         // we observed, not on a historical question being discovered for the first time.
-        if (attention && before && (beforePhase !== task.phase || request(before) !== request(session))) {
-          this.enqueue(task, request(session) || String(session.updatedAt));
+        if (attention && before && (beforePhase !== task.phase || beforeRequestKey !== currentRequestKey)) {
+          this.enqueue(task, currentRequestKey || String(session.updatedAt));
           immediate = true;
         } else if (completedTransition) {
           this.enqueue(task, String(session.updatedAt));
@@ -344,16 +624,17 @@ export class LiveActivityRelay {
       }
 
       // Push-to-start wakes idle devices ONLY for actionable/urgent transitions (waiting or error),
-      // never for routine running/starting turns, and respects per-(device, computerKey) cooldown.
+      // never for routine running/starting turns, and respects the 3-state FSM + escalation floor.
       if (this.pushToStart.size && attentionTransition) {
         let queued = false;
         for (const row of this.pushToStart.values()) {
           if (row.expiresAt <= now) continue;
           if (this.hasForegroundFor(row.computerKey, row.deviceId, now)) continue;
-          if (this.isPushToStartCoolingDown(row, now)) continue;
+          if (!this.canStartPushToStart(row, { requestKey: currentRequestKey, phase: task.phase }, now)) continue;
           row.pendingStart = {
             sessionId: session.id,
             phase: task.phase,
+            requestKey: currentRequestKey,
             wakeup,
             createdAt: now,
           };
@@ -422,14 +703,18 @@ export class LiveActivityRelay {
   }
   private save() {
     const temporary = `${this.options.path}.tmp`;
-    const entries = [...this.registrations.values()].map(({ retryAfter: _retry, failures: _failures, lastPayloadHash: _hash, ...entry }) => entry);
+    const entries = [...this.registrations.values()].map(
+      ({ state: _state, retryAfter: _retry, failures: _failures, lastPayloadHash: _hash, ...entry }) => entry,
+    );
     writeFileSync(temporary, JSON.stringify(entries), { mode: 0o600 });
     chmodSync(temporary, 0o600);
     renameSync(temporary, this.options.path);
   }
   private savePushToStart() {
     const temporary = `${this.pushToStartPath}.tmp`;
-    const entries = [...this.pushToStart.values()].map(({ retryAfter: _retry, failures: _failures, pendingStart: _pending, ...entry }) => entry);
+    const entries = [...this.pushToStart.values()].map(
+      ({ retryAfter: _retry, failures: _failures, pendingStart: _pending, ...entry }) => entry,
+    );
     writeFileSync(temporary, JSON.stringify(entries), { mode: 0o600 });
     chmodSync(temporary, 0o600);
     renameSync(temporary, this.pushToStartPath);
@@ -463,6 +748,47 @@ export class LiveActivityRelay {
     }
   }
 
+  private reconcileAfterRetire(retired: Array<{ computerKey: string; deviceId?: string }>) {
+    if (this.stopped || !retired.length || !this.pushToStart.size) return;
+    const latestSessions = this.options.hub.listSessions({ limit: 200 }).sessions;
+    const topAttention = pickHighestAttentionSession(latestSessions);
+    if (!topAttention) return;
+    const task = liveActivitySessionTask(topAttention);
+    const requestKey = sessionRequestKey(topAttention);
+    const now = Date.now();
+    const eventType: WakeupEventType = task.phase === "waiting_for_approval"
+      ? "approval"
+      : task.phase === "waiting_for_input"
+        ? "question"
+        : "error";
+    const wakeup = wakeupNoticeSchema.parse({
+      machineId: this.options.machineId?.() || "local",
+      sessionId: topAttention.id,
+      eventType,
+      createdAt: now,
+    });
+    let queued = false;
+    for (const row of this.pushToStart.values()) {
+      const affected = retired.some((item) => item.computerKey === row.computerKey && (!item.deviceId || item.deviceId === row.deviceId));
+      if (!affected || row.expiresAt <= now) continue;
+      if (this.hasForegroundFor(row.computerKey, row.deviceId, now)) continue;
+      if (row.pendingStart) {
+        queued = true;
+        continue;
+      }
+      if (!this.canStartPushToStart(row, { requestKey, phase: task.phase }, now)) continue;
+      row.pendingStart = {
+        sessionId: topAttention.id,
+        phase: task.phase,
+        requestKey,
+        wakeup,
+        createdAt: now,
+      };
+      queued = true;
+    }
+    if (queued) this.schedule(0);
+  }
+
   async flush() {
     if (this.stopped) return;
     if (this.flushing) { this.schedule(); return; }
@@ -474,15 +800,23 @@ export class LiveActivityRelay {
         this.options.log(`[live-activity] authorization expired ${id}`);
       }
       let pushToStartChanged = false;
-      for (const [key, row] of this.pushToStart) if (row.expiresAt <= now) {
-        this.pushToStart.delete(key);
-        pushToStartChanged = true;
-        this.options.log(`[live-activity] push-to-start authorization expired ${key}`);
+      for (const [key, row] of this.pushToStart) {
+        if (row.expiresAt <= now) {
+          this.pushToStart.delete(key);
+          pushToStartChanged = true;
+          this.options.log(`[live-activity] push-to-start authorization expired ${key}`);
+        } else if (this.advancePushToStartState(row, now)) {
+          pushToStartChanged = true;
+        }
       }
       const sessions = this.options.hub.listSessions({ limit: 200 }).sessions;
       this.reconcileWatches(sessions);
       const terminals = this.options.terminals.list();
       const computerName = this.resolveComputerName();
+      const retired: Array<{ computerKey: string; deviceId?: string }> = [];
+
+      // Phase 1: run activity updates/ends BEFORE evaluating push-to-start requests so an
+      // in-flight `end` (marked state="ending") can retire and immediately reconcile new attention.
       const sends = [...this.registrations.values()].filter((row) => (row.retryAfter ?? 0) <= Date.now()).map(async (row) => {
         const payload = buildLiveActivitySnapshot(computerName, sessions, terminals, true, row.computerKey);
         row.notices = row.notices?.filter((notice) => {
@@ -509,8 +843,10 @@ export class LiveActivityRelay {
           .update(JSON.stringify({ event, contentState, hasNotice: Boolean(notice), noticeId: notice?.id ?? null }))
           .digest("hex");
         if (event === "update" && !notice && row.lastPayloadHash === payloadHash) {
+          row.state = "active";
           return;
         }
+        row.state = event === "end" ? "ending" : "active";
         row.sequence = Math.max(Date.now(), row.sequence + 1);
         try {
           const response = await this.request()(`${this.serviceUrl}/v1/activities/${row.activityId}/events`, {
@@ -523,9 +859,11 @@ export class LiveActivityRelay {
           // token. Keep the grant so the next snapshot can recover unattended.
           if (response.status === 410 || (response.ok && event === "end")) {
             this.registrations.delete(row.activityId);
-            this.resetPushToStartCooldown(row.computerKey, row.deviceId);
+            this.resetPushToStartState(row.computerKey, row.deviceId, { clearPending: false });
+            retired.push({ computerKey: row.computerKey, deviceId: row.deviceId });
             this.options.log(`[live-activity] retired ${row.activityId}: ${response.status === 410 ? "registration expired" : "completed"}`);
           } else if (response.ok) {
+            row.state = "active";
             row.failures = 0; row.retryAfter = 0;
             row.lastPayloadHash = payloadHash;
             if (notice) {
@@ -552,13 +890,27 @@ export class LiveActivityRelay {
         }
       });
 
+      if (this.registrations.size || existsSync(this.options.path)) this.save();
+      if (pushToStartChanged) this.savePushToStart();
+      await Promise.allSettled(sends);
+
+      // Phase 2: post-retire reconciliation — if any activity ended (2xx or 410) while urgent
+      // work exists, immediately enqueue push-to-start so no waiting/failed session is stranded.
+      if (!this.stopped && retired.length > 0) {
+        this.reconcileAfterRetire(retired);
+      }
+
+      // Phase 3: dispatch pending push-to-start requests after updates/ends have settled.
       const startSends = [...this.pushToStart.entries()]
         .filter(([, row]) => Boolean(row.pendingStart) && (row.retryAfter ?? 0) <= Date.now())
         .map(async ([key, row]) => {
           const pending = row.pendingStart;
           if (!pending) return;
           const sendNow = Date.now();
-          if (this.hasForegroundFor(row.computerKey, row.deviceId, sendNow) || this.isPushToStartCoolingDown(row, sendNow)) {
+          if (
+            this.hasForegroundFor(row.computerKey, row.deviceId, sendNow) ||
+            !this.canStartPushToStart(row, { requestKey: pending.requestKey, phase: pending.phase }, sendNow)
+          ) {
             row.pendingStart = undefined;
             return;
           }
@@ -598,9 +950,16 @@ export class LiveActivityRelay {
               this.pushToStart.delete(key);
               this.options.log(`[live-activity] retired push-to-start ${key}: registration expired`);
             } else if (response.ok) {
+              const sentAt = Date.now();
               row.failures = 0;
               row.retryAfter = 0;
-              row.lastPushToStartAt = Date.now();
+              row.lastPushToStartAt = sentAt;
+              row.lastAttemptAt = sentAt;
+              row.ptsState = "starting_pending_subscribe";
+              row.subscribeDeadlineAt = sentAt + this.subscribePendingMs;
+              row.backoffUntil = undefined;
+              row.lastStartRequestKey = pending.requestKey;
+              row.lastStartPhase = pending.phase;
               if (row.pendingStart === pending) row.pendingStart = undefined;
             } else {
               this.options.log(`[live-activity] push-to-start HTTP ${response.status} for ${key}; retaining registration`);
@@ -614,9 +973,7 @@ export class LiveActivityRelay {
           }
         });
 
-      if (this.registrations.size || existsSync(this.options.path)) this.save();
-      if (pushToStartChanged) this.savePushToStart();
-      await Promise.allSettled([...sends, ...startSends]);
+      await Promise.allSettled(startSends);
       if (!this.stopped) {
         if (this.registrations.size || existsSync(this.options.path)) this.save();
         if (pushToStartChanged) this.savePushToStart();

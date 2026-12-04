@@ -799,8 +799,10 @@ export function createAttentionSyncScheduler(
         (ok) => {
           const accepted = ok !== false;
           if (lastSyncPromise === inFlight) lastSyncSucceeded = accepted;
-          // Activity.request cannot start while backgrounded (or if disabled in Settings): retry on foreground return.
-          if (ok === false && payload.active && (sentInBackground || Boolean(syncLocalApproval))) {
+          // Activity.request cannot start while backgrounded, and Swift defers remote-ready
+          // foreground reconciliation while backgrounded (so dropped APNs ends or new approvals
+          // observed in background must be reconciled once the app returns to foreground).
+          if (sentInBackground || (ok === false && payload.active && Boolean(syncLocalApproval))) {
             needsForegroundRetry = true;
           }
           return accepted;

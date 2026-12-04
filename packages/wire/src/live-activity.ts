@@ -229,7 +229,9 @@ export function needsAttention(session: SessionSummary): boolean {
   return session.state === "waiting" || needsUserInput(session);
 }
 
-const SHELLS = /^-?(zsh|bash|sh|fish|dash|ksh|tcsh|nu|pwsh|powershell)\b/;
+/** Shared idle-shell regex pattern kept in 1:1 parity with `WatchSnapshotBuilder.swift`. */
+export const IDLE_SHELL_PATTERN = "^(?:-?(?:zsh|bash|sh|fish|dash|ksh|csh|tcsh|nu)|(?:powershell|pwsh|cmd)(?:\\.exe)?)(?:\\s|$)";
+const SHELLS = new RegExp(IDLE_SHELL_PATTERN, "i");
 
 /**
  * A start command as a one-line title. The UI font has no Nerd Font glyphs
@@ -243,7 +245,8 @@ export function commandTitle(command: string): string {
 /** How a terminal reads in a list: its title, what it's doing, and whether it has ended. */
 export function terminalState(terminal: TerminalInfo) {
   const ended = terminal.exitCode !== undefined || terminal.interrupted === true;
-  const foreground = ended || SHELLS.test(terminal.title) ? undefined : terminal.title;
+  const trimmedTitle = terminal.title.trim();
+  const foreground = ended || !trimmedTitle || SHELLS.test(trimmedTitle) ? undefined : terminal.title;
   const failed = !terminal.interrupted && typeof terminal.exitCode === "number" && terminal.exitCode !== 0;
   const detail = terminal.interrupted
     ? "电脑重启时中断"

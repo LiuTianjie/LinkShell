@@ -45,6 +45,23 @@ export type { LiveActivityPayload, LiveActivityAction, WatchSnapshot, WatchComma
 
 export interface NativeLiveActivityRegistration { activityId: string; computerKey: string; token: string }
 
+export interface NativeLiveActivityInfo {
+  activityId: string;
+  computerKey: string;
+  computerName: string;
+  token?: string;
+  remoteReady: boolean;
+  createdAt: number;
+  activityState: "active" | "stale" | "dismissed" | "ended";
+}
+
+export interface ReplacementLiveActivityResult {
+  activityId: string;
+  computerKey: string;
+  token?: string;
+  createdAt: number;
+}
+
 export interface AndroidNotificationActionInput {
   id: string;
   label: string;
@@ -142,6 +159,10 @@ interface NativeLayoutModuleType {
   isLiveActivityAvailable?: () => Promise<boolean>;
   syncLiveActivity?: (payload: LiveActivityPayload) => Promise<boolean>;
   endLiveActivity?: () => Promise<void>;
+  endLiveActivityById?: (activityId: string) => Promise<void>;
+  listLiveActivities?: () => Promise<NativeLiveActivityInfo[]>;
+  createReplacementLiveActivity?: (oldActivityId: string) => Promise<ReplacementLiveActivityResult | null>;
+  releaseLiveActivityRegistrationTask?: (activityId: string) => Promise<void>;
   consumeLiveActivityAction?: (id: string) => Promise<LiveActivityAction | null>;
   pendingLiveActivityActionId?: () => Promise<string | null>;
   liveActivityPushURL?: string;
@@ -350,6 +371,20 @@ export async function getNativeLiveActivityRegistrations(): Promise<NativeLiveAc
 }
 export function setNativeLiveActivityPushReady(id: string): Promise<void> {
   return nativeLayout?.setLiveActivityPushReady?.(id) ?? Promise.resolve();
+}
+export function listNativeLiveActivities(): Promise<NativeLiveActivityInfo[]> {
+  return nativeLayout?.listLiveActivities?.() ?? Promise.resolve([]);
+}
+export function createReplacementNativeLiveActivity(oldActivityId: string): Promise<ReplacementLiveActivityResult | null> {
+  return serializeActivityWork(
+    () => nativeLayout?.createReplacementLiveActivity?.(oldActivityId) ?? Promise.resolve(null),
+  );
+}
+export function endNativeLiveActivityById(activityId: string): Promise<void> {
+  return serializeActivityWork(() => nativeLayout?.endLiveActivityById?.(activityId) ?? Promise.resolve());
+}
+export function releaseNativeLiveActivityRegistrationTask(activityId: string): Promise<void> {
+  return nativeLayout?.releaseLiveActivityRegistrationTask?.(activityId) ?? Promise.resolve();
 }
 export function subscribeNativeLiveActivityTokens(listener: (event: { activityId?: string; ended?: boolean }) => void): () => void {
   if (!nativeLayout?.getLiveActivityPushRegistration || !nativeLayout.addListener) return () => {};

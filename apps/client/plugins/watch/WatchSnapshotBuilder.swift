@@ -716,6 +716,84 @@ enum WatchFormat {
 enum WatchSnapshotBuilder {
   static func computerKey(gateway: URL, machine: WatchMachine) -> String { "watch:\(gateway.absoluteString):\(machine.id)" }
 
+  struct WatchTerminalState {
+    let title: String
+    let ended: Bool
+    let busy: Bool
+    let failed: Bool
+    let detail: String
+    let exitCode: Int?
+  }
+
+  /// Kept in 1:1 parity with `IDLE_SHELL_PATTERN` in `packages/wire/src/live-activity.ts`.
+  private static let idleShellPattern = "^(?:-?(?:zsh|bash|sh|fish|dash|ksh|csh|tcsh|nu)|(?:powershell|pwsh|cmd)(?:\\.exe)?)(?:\\s|$)"
+
+  static func commandTitle(_ command: String) -> String {
+    var scalars = String.UnicodeScalarView()
+    for scalar in command.unicodeScalars {
+      let value = scalar.value
+      if (value >= 0xE000 && value <= 0xF8FF) || (value >= 0xF0000 && value <= 0xFFFFD) || (value >= 0x100000 && value <= 0x10FFFD) {
+        continue
+      }
+      scalars.append(scalar)
+    }
+    return String(scalars)
+      .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private static func extractExitCode(_ raw: Any?) -> Int? {
+    guard let raw else { return nil }
+    if let intVal = raw as? Int { return intVal }
+    if let num = raw as? NSNumber {
+      if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+      return num.intValue
+    }
+    return nil
+  }
+
+  /// Kept in 1:1 parity with `terminalState` in `packages/wire/src/live-activity.ts`.
+  static func terminalState(_ terminal: [String: Any]) -> WatchTerminalState {
+    let exitCode = extractExitCode(terminal["exitCode"])
+    let interrupted = (terminal["interrupted"] as? Bool) == true
+    let ended = exitCode != nil || interrupted
+    let rawTitle = terminal["title"] as? String ?? ""
+    let trimmedTitle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    let isIdleShell = !trimmedTitle.isEmpty &&
+      trimmedTitle.range(of: idleShellPattern, options: [.regularExpression, .caseInsensitive]) != nil
+    let foreground: String? = (ended || trimmedTitle.isEmpty || isIdleShell) ? nil : rawTitle
+    let failed = !interrupted && exitCode != nil && exitCode != 0
+    let detail: String
+    if interrupted {
+      detail = "电脑重启时中断"
+    } else if ended {
+      detail = failed ? "已退出 · 代码 \(exitCode!)" : "已结束"
+    } else if let foreground {
+      detail = "正在运行 \(foreground)"
+    } else {
+      detail = "空闲"
+    }
+    let rawCommand = terminal["command"] as? String ?? ""
+    let cleanedCommand = rawCommand.isEmpty ? "" : commandTitle(rawCommand)
+    let title = cleanedCommand.isEmpty ? "终端" : cleanedCommand
+    return WatchTerminalState(
+      title: title,
+      ended: ended,
+      busy: foreground != nil,
+      failed: failed,
+      detail: detail,
+      exitCode: exitCode
+    )
+  }
+
+  static func needsAttention(_ session: [String: Any]) -> Bool {
+    let state = session["state"] as? String
+    let permission = session["permission"] as? [String: Any]
+    let hasQuestions = !(permission?["questions"] as? [Any] ?? []).isEmpty
+    let hasAsync = !(session["asyncQuestions"] as? [Any] ?? []).isEmpty
+    return state == "waiting" || hasQuestions || hasAsync
+  }
+
   /// The wire's `classifySessionPhase`: an unknown state is still starting, not offline.
   static func phase(_ session: [String: Any], online: Bool) -> String {
     let state = session["state"] as? String
@@ -828,14 +906,42 @@ enum WatchSnapshotBuilder {
       }
       return card
     }
-    let terminalCards = terminals.values.sorted { ($0["activeAt"] as? Double ?? 0) > ($1["activeAt"] as? Double ?? 0) }.prefix(20).map { terminal -> [String: Any] in
+    let allTerminalEntries = terminals.values.map { (terminal: $0, state: terminalState($0)) }
+    let sortedTerminals = allTerminalEntries.sorted { lhs, rhs in
+      let rankL = lhs.state.failed ? 0 : lhs.state.busy ? 1 : 2
+      let rankR = rhs.state.failed ? 0 : rhs.state.busy ? 1 : 2
+      if rankL != rankR { return rankL < rankR }
+      let activeL = lhs.terminal["activeAt"] as? Double ?? 0
+      let activeR = rhs.terminal["activeAt"] as? Double ?? 0
+      if activeL != activeR { return activeL > activeR }
+      return (lhs.terminal["id"] as? String ?? "") < (rhs.terminal["id"] as? String ?? "")
+    }
+    let terminalCards = sortedTerminals.prefix(20).map { entry -> [String: Any] in
+      let terminal = entry.terminal
+      let tState = entry.state
       let id = terminal["id"] as? String ?? "", cwd = terminal["cwd"] as? String ?? ""
-      var card: [String: Any] = ["id": id, "title": terminal["title"] as? String ?? "终端", "subtitle": terminal["command"] as? String ?? cwd,
-        "project": URL(fileURLWithPath: cwd).lastPathComponent, "cwd": cwd, "phase": online ? (terminal["exitCode"] == nil ? "running" : (terminal["exitCode"] as? Int ?? 0) == 0 ? "completed" : "failed") : "stale",
-        "activeAt": terminal["activeAt"] as? Double ?? 0, "deepLink": ""]
-      card["command"] = terminal["command"]; card["exitCode"] = terminal["exitCode"]; card["outputPreview"] = outputs[id].map(cleanTerminal)
+      let terminalPhase = online ? (tState.failed ? "failed" : tState.busy ? "running" : "completed") : "stale"
+      var card: [String: Any] = [
+        "id": id,
+        "title": String(tState.title.prefix(96)),
+        "subtitle": String((tState.detail.isEmpty ? URL(fileURLWithPath: cwd).lastPathComponent : tState.detail).prefix(120)),
+        "project": URL(fileURLWithPath: cwd).lastPathComponent,
+        "cwd": cwd,
+        "phase": terminalPhase,
+        "activeAt": terminal["activeAt"] as? Double ?? 0,
+        "deepLink": "",
+      ]
+      card["command"] = terminal["command"]
+      if let exitCode = tState.exitCode { card["exitCode"] = exitCode }
+      card["outputPreview"] = outputs[id].map(cleanTerminal)
       return card
     }
+    let waitingCount = active.filter { needsAttention($0) }.count
+    let busyTerminalsCount = allTerminalEntries.filter { $0.state.busy }.count
+    let failedTerminalsCount = allTerminalEntries.filter { $0.state.failed }.count
+    let runningCount = active.filter { !needsAttention($0) && ($0["state"] as? String) == "running" }.count + busyTerminalsCount
+    let failedCount = active.filter { !needsAttention($0) && ($0["state"] as? String) == "error" }.count + failedTerminalsCount
+    let completedCount = active.filter { !needsAttention($0) && ($0["state"] as? String) == "idle" }.count
     var paths = Set<String>()
     var workspaces: [[String: String]] = []
     for path in projects.compactMap({ $0["path"] as? String ?? $0["cwd"] as? String }) + active.compactMap({ $0["cwd"] as? String }) + [info["home"] as? String ?? ""] {
@@ -846,10 +952,10 @@ enum WatchSnapshotBuilder {
       "statusLabel": online ? "已独立连接" : "连接中断", "computers": machines.map {
         ["key": computerKey(gateway: gateway, machine: $0), "name": $0.name, "online": $0.online, "selected": $0.id == machine?.id, "platform": $0.platform ?? "unknown"]
       },
-      "waitingCount": active.filter { phase($0, online: online).hasPrefix("waiting") }.count,
-      "runningCount": active.filter { phase($0, online: online) == "running" }.count,
-      "failedCount": active.filter { phase($0, online: online) == "failed" }.count,
-      "completedCount": active.filter { phase($0, online: online) == "completed" }.count,
+      "waitingCount": waitingCount,
+      "runningCount": runningCount,
+      "failedCount": failedCount,
+      "completedCount": completedCount,
       // As the phone lists them: terminal-tier agents are started from a terminal, not a session.
       "availableAgents": agents.filter { $0["installed"] as? Bool == true && $0["tier"] as? String != "terminal" }.compactMap { $0["id"] as? String },
       "workspaces": workspaces, "sessions": cards, "terminals": terminalCards]

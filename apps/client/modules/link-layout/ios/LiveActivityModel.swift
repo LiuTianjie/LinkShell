@@ -33,10 +33,15 @@ public struct LinkShellAttentionAttributes: ActivityAttributes {
     public var deepLink: String
 
     public var workloadKey: String {
-      // Progress text changes frequently; dismissing a card suppresses this
-      // workload until its membership or attention state changes.
+      // Progress text changes frequently; dismissing a running card suppresses it
+      // across subtitle ticks, while any new attention phase or approval/question
+      // requestId/noticeId on the same session immediately un-suppresses and displays.
       let entries = tasks?.map { $0.selectionKey + ":" + $0.phase }.sorted() ?? [deepLink + ":" + phase]
-      return (try? String(data: JSONEncoder().encode(entries), encoding: .utf8)) ?? ""
+      let attentionId = (phase.hasPrefix("waiting") || phase == "failed")
+        ? (noticeId ?? actions?.first?.requestId ?? "")
+        : ""
+      let keyEntries = attentionId.isEmpty ? entries : entries + ["attention:" + attentionId]
+      return (try? String(data: JSONEncoder().encode(keyEntries), encoding: .utf8)) ?? ""
     }
 
     public func selectedIndex(activityID: String) -> Int? {
@@ -109,5 +114,44 @@ public enum LiveActivityBrowsing {
     url.path = "/activity"
     url.queryItems = [URLQueryItem(name: "computer", value: computerKey ?? ""), URLQueryItem(name: task.kind, value: task.id)]
     return url.string ?? "linkshell:///"
+  }
+}
+
+public enum LiveActivityMetadata {
+  private struct Meta: Codable {
+    var createdAt: TimeInterval
+  }
+
+  private static var defaults: UserDefaults {
+    guard let group = Bundle.main.object(forInfoDictionaryKey: "LinkShellLiveActivityAppGroup") as? String,
+          let defaults = UserDefaults(suiteName: group) else { return .standard }
+    return defaults
+  }
+
+  @discardableResult
+  public static func recordIfMissing(activityID: String, now: TimeInterval = Date().timeIntervalSince1970) -> TimeInterval {
+    let key = "activity.meta." + activityID
+    if let data = defaults.data(forKey: key),
+       let existing = try? JSONDecoder().decode(Meta.self, from: data),
+       existing.createdAt > 0 {
+      return existing.createdAt
+    }
+    let meta = Meta(createdAt: now)
+    if let encoded = try? JSONEncoder().encode(meta) {
+      defaults.set(encoded, forKey: key)
+    }
+    return now
+  }
+
+  public static func createdAt(activityID: String) -> TimeInterval? {
+    let key = "activity.meta." + activityID
+    guard let data = defaults.data(forKey: key),
+          let existing = try? JSONDecoder().decode(Meta.self, from: data),
+          existing.createdAt > 0 else { return nil }
+    return existing.createdAt
+  }
+
+  public static func clear(activityID: String) {
+    defaults.removeObject(forKey: "activity.meta." + activityID)
   }
 }

@@ -1,5 +1,8 @@
 {
   "platforms": ["apple", "android"],
-  "apple": { "modules": ["LinkLayoutModule"] },
+  "apple": {
+    "modules": ["LinkLayoutModule"],
+    "appDelegateSubscribers": ["LinkLayoutAppDelegateSubscriber"]
+  },
   "android": { "modules": ["expo.modules.linklayout.LinkLayoutModule"] }
 }

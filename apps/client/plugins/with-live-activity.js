@@ -1,6 +1,16 @@
 const { withAppDelegate, withXcodeProject, withEntitlementsPlist, withInfoPlist } = require("expo/config-plugins");
 const fs = require("node:fs");
 const path = require("node:path");
+const {
+  createTargetClean,
+  ensureCopyFilesPhase,
+  ensureGroup,
+  ensureSourceFile,
+  ensureTargetDependency,
+  findMainAppTarget,
+  findTargetByName,
+  resolveDevelopmentTeam,
+} = require("./xcode-helpers");
 
 const TARGET_NAME = "LinkShellLiveActivity";
 const SOURCE_FILE = "LinkShellLiveActivity.swift";
@@ -411,32 +421,100 @@ struct ActivityActionsView: View {
 
 ` + fs.readFileSync(path.join(__dirname, "live-activity/LiveActivityViews.swift"), "utf8");
 
-function ensureSource(proj, targetId, groupId, filename) {
-  const group = proj.getPBXGroupByKey(groupId);
-  const refs = proj.pbxFileReferenceSection();
-  let fileRef = group.children.find(({ value }) =>
-    String(refs[value]?.path || "").replaceAll('"', "") === filename,
-  )?.value;
-  if (!fileRef) fileRef = proj.addFile(filename, groupId).fileRef;
-
-  const sources = proj.hash.project.objects.PBXSourcesBuildPhase || {};
-  const files = proj.pbxBuildFileSection();
-  const target = proj.pbxNativeTargetSection()[targetId];
-  const present = (target.buildPhases || []).some(({ value }) =>
-    sources[value]?.files?.some((file) => files[file.value]?.fileRef === fileRef),
-  );
-  if (present) return;
-  if (!(target.buildPhases || []).some(({ value }) => sources[value])) {
-    proj.addBuildPhase([], "PBXSourcesBuildPhase", "Sources", targetId);
+function applyLiveActivityAppDelegate(src) {
+  if (src.includes("LocalApprovalNotifications.shared.install()")) return src;
+  let next = src;
+  if (!next.includes("import LinkLayout")) {
+    next = `#if canImport(LinkLayout)\ninternal import LinkLayout\n#endif\n${next}`;
   }
-  // Share the grouped file reference, but give each target its own build file.
-  // addBuildPhase(paths) creates ungrouped references and reuses build files.
-  const file = { uuid: proj.generateUuid(), fileRef, basename: filename, group: "Sources", target: targetId };
-  proj.addToPbxBuildFileSection(file);
-  proj.addToPbxSourcesBuildPhase(file);
+  return next.replace(
+    /return\s+super\.application\(application,\s*didFinishLaunchingWithOptions:\s*launchOptions\)/,
+    [
+      "let launched = super.application(application, didFinishLaunchingWithOptions: launchOptions)",
+      "    #if canImport(LinkLayout)",
+      "    LocalApprovalNotifications.shared.install()",
+      "    #endif",
+      "    return launched",
+    ].join("\n"),
+  );
 }
 
-module.exports = function withLiveActivity(config) {
+function configureLiveActivityProject(proj, config) {
+  const bundleId = config.ios?.bundleIdentifier || "com.bd.linkshell";
+  const appGroup = bundleId === "com.bd.linkshell" ? "group.com.bd.linkshell" : `group.${bundleId}.liveactivity`;
+  const extDir = path.join(config.modRequest.platformProjectRoot, TARGET_NAME);
+  const modelFile = "LiveActivityModel.swift";
+  const entitlementsFile = `${TARGET_NAME}.entitlements`;
+  fs.mkdirSync(extDir, { recursive: true });
+  const scheme = Array.isArray(config.scheme) ? config.scheme[0] : config.scheme || "linkshell";
+  fs.writeFileSync(path.join(extDir, INFO_PLIST_FILE), INFO_PLIST_CONTENT.replace("  <key>NSExtension</key>",
+    `  <key>LinkShellURLScheme</key>\n  <string>${scheme}</string>\n  <key>LinkShellLiveActivityAppGroup</key>\n  <string>${appGroup}</string>\n  <key>NSExtension</key>`));
+  fs.writeFileSync(path.join(extDir, entitlementsFile), `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.application-groups</key><array><string>${appGroup}</string></array></dict></plist>
+`);
+  fs.writeFileSync(path.join(extDir, SOURCE_FILE), SWIFT_SOURCE_CONTENT);
+  fs.copyFileSync(path.join(__dirname, "../modules/link-layout/ios/LiveActivityModel.swift"), path.join(extDir, modelFile));
+  const actionSource = fs.readFileSync(path.join(__dirname, "../modules/link-layout/ios/LiveActivityAction.swift"), "utf8")
+    + "\n" + fs.readFileSync(path.join(__dirname, "live-activity/LiveActivityActionIntent.swift"), "utf8")
+    + "\n" + fs.readFileSync(path.join(__dirname, "live-activity/LiveActivityBrowseIntent.swift"), "utf8");
+  fs.writeFileSync(path.join(extDir, ACTION_FILE), actionSource);
+
+  const mainApp = findMainAppTarget(proj, bundleId);
+  let targetId;
+  const existing = findTargetByName(proj, TARGET_NAME);
+  if (existing) {
+    targetId = existing.uuid;
+  } else {
+    const created = createTargetClean(proj, TARGET_NAME, "app_extension", TARGET_NAME, `${bundleId}.LiveActivity`);
+    targetId = created.uuid;
+    proj.addBuildPhase([], "PBXFrameworksBuildPhase", "Frameworks", targetId);
+    proj.addBuildPhase([], "PBXResourcesBuildPhase", "Resources", targetId);
+  }
+  const groupId = ensureGroup(proj, TARGET_NAME, [INFO_PLIST_FILE, entitlementsFile]);
+
+  ensureSourceFile(proj, targetId, groupId, SOURCE_FILE);
+  const project = proj.getFirstProject().firstProject;
+  project.attributes ||= {};
+  project.attributes.TargetAttributes ||= {};
+  for (const id of [targetId, mainApp.uuid]) {
+    const attributes = project.attributes.TargetAttributes[id] ||= {};
+    attributes.SystemCapabilities ||= {};
+    attributes.SystemCapabilities["com.apple.ApplicationGroups.iOS"] = { enabled: 1 };
+  }
+  for (const filename of [modelFile, ACTION_FILE]) {
+    ensureSourceFile(proj, targetId, groupId, filename);
+    ensureSourceFile(proj, mainApp.uuid, groupId, filename);
+  }
+
+  ensureCopyFilesPhase(proj, mainApp.uuid, targetId, {
+    name: "Embed Foundation Extensions",
+    dstSubfolderSpec: 13,
+    dstPath: '""',
+    attributes: ["RemoveHeadersOnCopy"],
+  });
+  ensureTargetDependency(proj, mainApp.uuid, targetId);
+
+  const configList = proj.pbxXCConfigurationList()[proj.pbxNativeTargetSection()[targetId].buildConfigurationList];
+  const buildConfigs = proj.pbxXCBuildConfigurationSection();
+  const teamId = resolveDevelopmentTeam(config);
+  for (const entry of configList?.buildConfigurations || []) {
+    const bc = buildConfigs[entry.value];
+    if (!bc?.buildSettings) continue;
+    Object.assign(bc.buildSettings, {
+      APPLICATION_EXTENSION_API_ONLY: "YES", CLANG_ENABLE_MODULES: "YES", CODE_SIGN_STYLE: "Automatic",
+      CODE_SIGN_ENTITLEMENTS: `"${TARGET_NAME}/${entitlementsFile}"`,
+      CURRENT_PROJECT_VERSION: config.ios?.buildNumber || "1", DEVELOPMENT_TEAM: teamId,
+      GENERATE_INFOPLIST_FILE: "NO", INFOPLIST_FILE: `"${TARGET_NAME}/${INFO_PLIST_FILE}"`, IPHONEOS_DEPLOYMENT_TARGET: "16.2",
+      LD_RUNPATH_SEARCH_PATHS: '"$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"',
+      MARKETING_VERSION: config.version || "2.3.30", PRODUCT_BUNDLE_IDENTIFIER: `"${bundleId}.LiveActivity"`,
+      PRODUCT_NAME: '"$(TARGET_NAME)"', SKIP_INSTALL: "YES", SWIFT_EMIT_LOC_STRINGS: "NO", SWIFT_VERSION: "5.0", TARGETED_DEVICE_FAMILY: '"1,2"',
+    });
+  }
+  return proj;
+}
+
+function withLiveActivity(config) {
   const bundleId = config.ios?.bundleIdentifier || "com.bd.linkshell";
   // The released app already shares this group with its other extensions.
   const appGroup = bundleId === "com.bd.linkshell" ? "group.com.bd.linkshell" : `group.${bundleId}.liveactivity`;
@@ -454,93 +532,15 @@ module.exports = function withLiveActivity(config) {
   // returns so iOS cold-launch approval button taps are never dropped.
   config = withAppDelegate(config, (config) => {
     if (config.modResults.language !== "swift") return config;
-    let src = config.modResults.contents;
-    if (!src.includes("LocalApprovalNotifications.shared.install()")) {
-      if (!src.includes("import LinkLayout")) {
-        src = `#if canImport(LinkLayout)\ninternal import LinkLayout\n#endif\n${src}`;
-      }
-      src = src.replace(
-        /return\s+super\.application\(application,\s*didFinishLaunchingWithOptions:\s*launchOptions\)/,
-        [
-          "let launched = super.application(application, didFinishLaunchingWithOptions: launchOptions)",
-          "    #if canImport(LinkLayout)",
-          "    LocalApprovalNotifications.shared.install()",
-          "    #endif",
-          "    return launched",
-        ].join("\n"),
-      );
-      config.modResults.contents = src;
-    }
+    config.modResults.contents = applyLiveActivityAppDelegate(config.modResults.contents);
     return config;
   });
   return withXcodeProject(config, (config) => {
-    const extDir = path.join(config.modRequest.platformProjectRoot, TARGET_NAME);
-    const modelFile = "LiveActivityModel.swift";
-    const entitlementsFile = `${TARGET_NAME}.entitlements`;
-    fs.mkdirSync(extDir, { recursive: true });
-    const scheme = Array.isArray(config.scheme) ? config.scheme[0] : config.scheme || "linkshell";
-    fs.writeFileSync(path.join(extDir, INFO_PLIST_FILE), INFO_PLIST_CONTENT.replace("  <key>NSExtension</key>",
-      `  <key>LinkShellURLScheme</key>\n  <string>${scheme}</string>\n  <key>LinkShellLiveActivityAppGroup</key>\n  <string>${appGroup}</string>\n  <key>NSExtension</key>`));
-    fs.writeFileSync(path.join(extDir, entitlementsFile), `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>com.apple.security.application-groups</key><array><string>${appGroup}</string></array></dict></plist>
-`);
-    fs.writeFileSync(path.join(extDir, SOURCE_FILE), SWIFT_SOURCE_CONTENT);
-    fs.copyFileSync(path.join(__dirname, "../modules/link-layout/ios/LiveActivityModel.swift"), path.join(extDir, modelFile));
-    const actionSource = fs.readFileSync(path.join(__dirname, "../modules/link-layout/ios/LiveActivityAction.swift"), "utf8")
-      + "\n" + fs.readFileSync(path.join(__dirname, "live-activity/LiveActivityActionIntent.swift"), "utf8")
-      + "\n" + fs.readFileSync(path.join(__dirname, "live-activity/LiveActivityBrowseIntent.swift"), "utf8");
-    fs.writeFileSync(path.join(extDir, ACTION_FILE), actionSource);
-
-    const proj = config.modResults;
-    let targetId, groupId;
-    const existing = proj.pbxTargetByName(TARGET_NAME);
-    if (existing) {
-      targetId = Object.keys(proj.pbxNativeTargetSection()).find((key) => proj.pbxNativeTargetSection()[key] === existing);
-      const group = proj.pbxGroupByName(TARGET_NAME);
-      groupId = Object.keys(proj.hash.project.objects.PBXGroup).find((key) => proj.hash.project.objects.PBXGroup[key] === group);
-    } else {
-      proj.hash.project.objects.PBXTargetDependency ||= {};
-      proj.hash.project.objects.PBXContainerItemProxy ||= {};
-      const target = proj.addTarget(TARGET_NAME, "app_extension", TARGET_NAME, `${bundleId}.LiveActivity`);
-      targetId = target.uuid;
-      const group = proj.addPbxGroup([INFO_PLIST_FILE, entitlementsFile], TARGET_NAME, TARGET_NAME);
-      groupId = group.uuid;
-      proj.addToPbxGroup(groupId, proj.getFirstProject().firstProject.mainGroup);
-      proj.addBuildPhase([], "PBXFrameworksBuildPhase", "Frameworks", targetId);
-      proj.addBuildPhase([], "PBXResourcesBuildPhase", "Resources", targetId);
-    }
-    ensureSource(proj, targetId, groupId, SOURCE_FILE);
-    const project = proj.getFirstProject().firstProject;
-    project.attributes.TargetAttributes ||= {};
-    for (const id of [targetId, proj.getFirstTarget().uuid]) {
-      const attributes = project.attributes.TargetAttributes[id] ||= {};
-      attributes.SystemCapabilities ||= {};
-      attributes.SystemCapabilities["com.apple.ApplicationGroups.iOS"] = { enabled: 1 };
-    }
-    for (const filename of [modelFile, ACTION_FILE]) {
-      ensureSource(proj, targetId, groupId, filename);
-      ensureSource(proj, proj.getFirstTarget().uuid, groupId, filename);
-    }
-
-    for (const bf of Object.values(proj.pbxBuildFileSection())) {
-      if (bf && typeof bf === "object" && bf.fileRef_comment === `${TARGET_NAME}.appex`) bf.settings = { ATTRIBUTES: ["RemoveHeadersOnCopy"] };
-    }
-    const configList = proj.pbxXCConfigurationList()[proj.pbxNativeTargetSection()[targetId].buildConfigurationList];
-    const buildConfigs = proj.pbxXCBuildConfigurationSection();
-    for (const entry of configList?.buildConfigurations || []) {
-      const bc = buildConfigs[entry.value];
-      if (!bc?.buildSettings) continue;
-      Object.assign(bc.buildSettings, {
-        APPLICATION_EXTENSION_API_ONLY: "YES", CLANG_ENABLE_MODULES: "YES", CODE_SIGN_STYLE: "Automatic",
-        CODE_SIGN_ENTITLEMENTS: `"${TARGET_NAME}/${entitlementsFile}"`,
-        CURRENT_PROJECT_VERSION: config.ios?.buildNumber || "1", DEVELOPMENT_TEAM: "L95PYLFT86",
-        GENERATE_INFOPLIST_FILE: "NO", INFOPLIST_FILE: `"${TARGET_NAME}/${INFO_PLIST_FILE}"`, IPHONEOS_DEPLOYMENT_TARGET: "16.2",
-        LD_RUNPATH_SEARCH_PATHS: '"$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"',
-        MARKETING_VERSION: config.version || "2.3.30", PRODUCT_BUNDLE_IDENTIFIER: `"${bundleId}.LiveActivity"`,
-        PRODUCT_NAME: '"$(TARGET_NAME)"', SKIP_INSTALL: "YES", SWIFT_EMIT_LOC_STRINGS: "NO", SWIFT_VERSION: "5.0", TARGETED_DEVICE_FAMILY: '"1,2"',
-      });
-    }
+    configureLiveActivityProject(config.modResults, config);
     return config;
   });
-};
+}
+
+module.exports = withLiveActivity;
+module.exports.configureLiveActivityProject = configureLiveActivityProject;
+module.exports.applyLiveActivityAppDelegate = applyLiveActivityAppDelegate;

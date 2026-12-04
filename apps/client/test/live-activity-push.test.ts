@@ -1,37 +1,114 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 interface NativeRegistration { activityId: string; computerKey: string; token: string }
-interface SavedRegistration extends NativeRegistration { grant: string; owner: string; ended?: boolean }
+interface NativeActivityInfo {
+  activityId: string;
+  computerKey: string;
+  computerName: string;
+  token?: string;
+  remoteReady: boolean;
+  createdAt: number;
+  activityState: "active" | "stale" | "dismissed" | "ended";
+}
+interface SavedRegistration extends NativeRegistration {
+  grant: string;
+  owner: string;
+  serviceUrl?: string;
+  expiresAt?: number;
+  registeredAt?: number;
+  pendingHostSubscribe?: boolean;
+  ended?: boolean;
+}
+interface SavedBundleState {
+  schema?: number;
+  deviceId?: string;
+  records: SavedRegistration[];
+  pushToStartAuth?: {
+    deviceId: string;
+    token: string;
+    grant: string;
+    owner: string;
+    serviceUrl: string;
+    expiresAt?: number;
+    registeredAt?: number;
+  };
+  pushToStartHosts?: Record<string, { token: string; grantHash: string; expiresAt: number; syncedAt: number }>;
+}
+interface FakeTransientLink {
+  url: string;
+  start: ReturnType<typeof vi.fn>;
+  stop: ReturnType<typeof vi.fn>;
+  call: ReturnType<typeof vi.fn>;
+}
+interface MockRelayComputer {
+  key: string;
+  kind: "relay";
+  gateway: string;
+  machine: { id: string; name: string; signKey: string; boxKey: string; online: boolean };
+}
 const harness = vi.hoisted(() => ({
   effects: [] as Array<() => void | (() => void)>,
   owner: "owner-1" as string | undefined,
   online: true,
+  available: true,
+  appState: "active",
   computerKey: "computer-1",
   serviceUrl: "https://push.itool.tech",
-  saved: undefined as { records: SavedRegistration[] } | null | undefined,
+  saved: undefined as SavedBundleState | null | undefined,
   native: { activityId: "activity-1", computerKey: "computer-1", token: "ab".repeat(32) },
+  listedActivities: [] as NativeActivityInfo[],
+  knownComputers: [] as MockRelayComputer[],
+  relayStatus: {} as Record<string, string>,
   pushToStartToken: null as string | null,
   onToken: undefined as undefined | ((event: { activityId?: string; ended?: boolean }) => void),
   onPushToStart: undefined as undefined | (() => void),
   onAppState: undefined as undefined | ((state: string) => void),
   onOnline: undefined as undefined | (() => void),
   getNative: vi.fn(), ready: vi.fn(), end: vi.fn(), call: vi.fn(), token: vi.fn(),
+  endById: vi.fn(), listNative: vi.fn(), createReplacement: vi.fn(), releaseBgTask: vi.fn(),
+  isAvailable: vi.fn(),
+  transientLinks: [] as FakeTransientLink[],
+  transientCall: vi.fn<(url: string, method: string, params: unknown) => Promise<unknown>>(),
   reconnectNow: vi.fn(), reconnectRelays: vi.fn(),
+  randomFill: 7,
 }));
 vi.mock("react", () => ({ useEffect: (effect: () => void | (() => void)) => harness.effects.push(effect) }));
-vi.mock("react-native", () => ({ AppState: {
-  currentState: "active",
-  addEventListener: (_name: string, callback: (state: string) => void) => {
-    harness.onAppState = callback;
-    return { remove: () => { harness.onAppState = undefined; } };
+vi.mock("react-native", () => ({
+  Platform: { OS: "ios" },
+  AppState: {
+    get currentState() { return harness.appState; },
+    addEventListener: (_name: string, callback: (state: string) => void) => {
+      harness.onAppState = callback;
+      return { remove: () => { harness.onAppState = undefined; } };
+    },
   },
-} }));
-vi.mock("expo-crypto", () => ({ getRandomBytes: (count: number) => new Uint8Array(count).fill(7) }));
+}));
+vi.mock("expo-crypto", () => ({
+  getRandomBytes: (count: number) => new Uint8Array(count).fill(harness.randomFill),
+}));
+vi.mock("@linkshell/client-core", () => ({
+  HostLink: class {
+    url: string;
+    start = vi.fn();
+    stop = vi.fn();
+    call = vi.fn((method: string, params: unknown) => harness.transientCall(this.url, method, params));
+    constructor(options: { url: string }) {
+      this.url = options.url;
+      harness.transientLinks.push(this);
+    }
+  },
+  TunnelSocket: class {},
+}));
 vi.mock("../modules/link-layout", () => ({
   get liveActivityPushURL() { return harness.serviceUrl; },
+  isNativeLiveActivityAvailable: harness.isAvailable,
   getNativeLiveActivityRegistrations: harness.getNative,
   getNativeLiveActivityPushToStartToken: async () => harness.pushToStartToken,
   setNativeLiveActivityPushReady: harness.ready,
+  listNativeLiveActivities: harness.listNative,
+  createReplacementNativeLiveActivity: harness.createReplacement,
+  endNativeLiveActivityById: harness.endById,
+  releaseNativeLiveActivityRegistrationTask: harness.releaseBgTask,
   endNativeLiveActivity: harness.end,
   subscribeNativeLiveActivityTokens: (callback: typeof harness.onToken) => {
     harness.onToken = callback;
@@ -44,7 +121,7 @@ vi.mock("../modules/link-layout", () => ({
 }));
 vi.mock("../src/lib/secure", () => ({
   readSecret: () => harness.saved,
-  writeSecret: (_key: string, record: { records: SavedRegistration[] } | null) => { harness.saved = structuredClone(record); },
+  writeSecret: (_key: string, record: SavedBundleState | null) => { harness.saved = structuredClone(record); },
   deleteSecret: async () => { harness.saved = undefined; },
 }));
 vi.mock("../src/lib/account", () => {
@@ -53,15 +130,35 @@ vi.mock("../src/lib/account", () => {
 });
 vi.mock("../src/lib/computers", () => ({
   reconnectRelays: harness.reconnectRelays,
+  relayFor: () => ({ status: "online", reconnectNow: vi.fn() }),
+  listComputers: () => harness.knownComputers,
+  useComputers: {
+    getState: () => ({ saved: { relay: [], direct: [] }, live: {}, relayStatus: harness.relayStatus }),
+    subscribe: () => () => {},
+  },
+}));
+vi.mock("../src/lib/socket", () => ({
+  createSocket: vi.fn(),
+}));
+vi.mock("../src/lib/identity", () => ({
+  deviceIdentity: vi.fn(() => ({ id: "dev-1" })),
 }));
 vi.mock("../src/lib/client", () => ({
+  accessToken: () => ({ load: () => undefined, save: vi.fn() }),
   useConnection: () => ({ computer: { key: harness.computerKey }, link: {
     call: harness.call, reconnectNow: harness.reconnectNow, get status() { return harness.online ? "online" : "reconnecting"; },
     onOnline: (callback: () => void) => { harness.onOnline = callback; return () => { harness.onOnline = undefined; }; },
   } }),
   useClient: (select: (state: { status: string }) => unknown) => select({ status: harness.online ? "online" : "offline" }),
 }));
-const { useLiveActivityPush } = await import("../src/lib/live-activity-push");
+const {
+  useLiveActivityPush,
+  useLiveActivityStatus,
+  migrateSavedRegistrations,
+  hashGrant,
+  ACTIVITY_ROTATE_AGE_MS,
+  TRANSIENT_TUNNEL_TIMEOUT_MS,
+} = await import("../src/lib/live-activity-push");
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -83,17 +180,36 @@ describe("ActivityKit registration handoff", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.clearAllMocks();
-    harness.owner = "owner-1"; harness.online = true; harness.computerKey = "computer-1";
+    harness.owner = "owner-1"; harness.online = true; harness.available = true; harness.appState = "active";
+    harness.computerKey = "computer-1";
     harness.serviceUrl = "https://push.itool.tech"; harness.saved = undefined;
     harness.native = { activityId: "activity-1", computerKey: "computer-1", token: "ab".repeat(32) };
+    harness.listedActivities = [];
+    harness.knownComputers = [];
+    harness.relayStatus = {};
+    harness.transientLinks = [];
+    harness.randomFill = 7;
     harness.pushToStartToken = null;
     harness.onToken = undefined; harness.onPushToStart = undefined; harness.onAppState = undefined;
+    harness.isAvailable.mockImplementation(async () => harness.available);
     harness.getNative.mockImplementation(async () => [{ ...harness.native }]);
+    harness.listNative.mockImplementation(async () => harness.listedActivities);
+    harness.createReplacement.mockResolvedValue(null);
+    harness.endById.mockResolvedValue(undefined);
+    harness.releaseBgTask.mockResolvedValue(undefined);
+    harness.transientCall.mockResolvedValue({ ok: true });
     harness.token.mockResolvedValue("account-access-token");
     harness.call.mockResolvedValue({ ok: true });
     harness.ready.mockResolvedValue(true);
     harness.end.mockResolvedValue(undefined);
-    request.mockImplementation(async (_url, init) => init?.method === "PUT" ? registered() : new Response(null, { status: 204 }));
+    request.mockImplementation(async (url, init) => {
+      if (init?.method === "PUT") {
+        const match = String(url).match(/\/v1\/activities\/([^/]+)$/);
+        if (match) return Response.json({ activityId: match[1], expiresAt: Date.now() + 3_600_000 });
+        return Response.json({ expiresAt: Date.now() + 24 * 3_600_000 });
+      }
+      return new Response(null, { status: 204 });
+    });
     vi.stubGlobal("fetch", request);
   });
   afterEach(() => {
@@ -438,5 +554,283 @@ describe("ActivityKit registration handoff", () => {
       expect.objectContaining({ activityId: "activity-1", computerKey: "computer-1" }),
     );
     expect(harness.ready).toHaveBeenCalledWith("activity-1");
+  });
+
+  it("migrates legacy schema v1 Keychain bundle seamlessly to schema v2 without rotating pushToStart grant", () => {
+    const now = Date.now();
+    const migrated = migrateSavedRegistrations({
+      deviceId: "ios-legacy-1",
+      records: [],
+      pushToStart: {
+        deviceId: "ios-legacy-1",
+        token: "fe".repeat(32),
+        grant: "aa".repeat(32),
+        owner: "owner-1",
+        serviceUrl: "https://push.itool.tech",
+        computerKey: "mac-a",
+        expiresAt: now + 3_600_000,
+        registeredAt: now - 10_000,
+      },
+    });
+    expect(migrated.schema).toBe(2);
+    expect(migrated.deviceId).toBe("ios-legacy-1");
+    expect(migrated.pushToStartAuth).toEqual({
+      deviceId: "ios-legacy-1",
+      token: "fe".repeat(32),
+      grant: "aa".repeat(32),
+      owner: "owner-1",
+      serviceUrl: "https://push.itool.tech",
+      expiresAt: now + 3_600_000,
+      registeredAt: now - 10_000,
+    });
+    expect(migrated.pushToStartHosts["mac-a"]).toEqual({
+      token: "fe".repeat(32),
+      grantHash: hashGrant("aa".repeat(32)),
+      expiresAt: now + 3_600_000,
+      syncedAt: now - 10_000,
+    });
+  });
+
+  it("preserves device-scoped pushToStart grant across computer switches, fans out to all online computers, and re-syncs onOnline when stale (>5m)", async () => {
+    harness.getNative.mockImplementation(async () => []);
+    harness.pushToStartToken = "fe".repeat(32);
+    harness.relayStatus = { "wss://gateway.itool.tech": "online" };
+    harness.knownComputers = [
+      { key: "computer-1", kind: "relay", gateway: "wss://gateway.itool.tech", machine: { id: "m1", name: "Mac 1", signKey: "s1", boxKey: "b1", online: true } },
+      { key: "computer-2", kind: "relay", gateway: "wss://gateway.itool.tech", machine: { id: "m2", name: "Mac 2", signKey: "s2", boxKey: "b2", online: true } },
+      { key: "computer-3", kind: "relay", gateway: "wss://gateway.itool.tech", machine: { id: "m3", name: "Mac 3", signKey: "s3", boxKey: "b3", online: true } },
+    ];
+
+    mount(); await settle();
+    const initialGrant = harness.saved?.pushToStartAuth?.grant;
+    expect(initialGrant).toBe("07".repeat(32));
+    // Selected computer-1 got registerPushToStart on primary link; computer-2 and computer-3 got fan-out via transient tunnels!
+    expect(harness.call).toHaveBeenCalledWith("liveActivities.registerPushToStart", expect.objectContaining({
+      computerKey: "computer-1",
+      grant: initialGrant,
+    }));
+    const fanoutCalls = harness.transientCall.mock.calls.filter(([, method]) => method === "liveActivities.registerPushToStart");
+    expect(fanoutCalls.map(([, , params]) => (params as { computerKey: string }).computerKey).sort()).toEqual([
+      "computer-2",
+      "computer-3",
+    ]);
+    for (const [, , params] of fanoutCalls) {
+      expect((params as { grant: string }).grant).toBe(initialGrant);
+    }
+    expect(Object.keys(harness.saved?.pushToStartHosts ?? {}).sort()).toEqual(["computer-1", "computer-2", "computer-3"]);
+    expect(useLiveActivityStatus.getState()).toMatchObject({
+      status: "push_to_start_ready",
+      pushToStartComputers: 3,
+    });
+
+    // Switch selected computer to computer-2 with a different RNG fill -> MUST NOT rotate grant or re-PUT!
+    harness.randomFill = 9;
+    harness.computerKey = "computer-2";
+    const putsBeforeSwitch = request.mock.calls.filter(([url, init]) => String(url).includes("/v1/push-to-start/") && init?.method === "PUT").length;
+    mount(); await settle();
+    expect(harness.saved?.pushToStartAuth?.grant).toBe(initialGrant);
+    expect(request.mock.calls.filter(([url, init]) => String(url).includes("/v1/push-to-start/") && init?.method === "PUT")).toHaveLength(putsBeforeSwitch);
+
+    // onOnline after 6 minutes (> 5m resync window) MUST re-sync registerPushToStart with the same grant.
+    harness.call.mockClear();
+    vi.advanceTimersByTime(6 * 60_000);
+    harness.onOnline?.();
+    await settle();
+    expect(harness.call).toHaveBeenCalledWith("liveActivities.registerPushToStart", expect.objectContaining({
+      computerKey: "computer-2",
+      grant: initialGrant,
+    }));
+  });
+
+  it("never treats HTTP 404 on PUT /v1/push-to-start/:deviceId as success", async () => {
+    harness.getNative.mockImplementation(async () => []);
+    harness.pushToStartToken = "fe".repeat(32);
+    request.mockImplementation(async () => new Response(JSON.stringify({ error: "not_found" }), { status: 404 }));
+
+    mount(); await settle();
+    expect(harness.call).not.toHaveBeenCalledWith("liveActivities.registerPushToStart", expect.anything());
+    expect(harness.saved?.pushToStartAuth?.registeredAt).toBeUndefined();
+    expect(harness.saved?.pushToStartHosts).toEqual({});
+    expect(useLiveActivityStatus.getState().status).toBe("error");
+  });
+
+  it("subscribes non-selected computer push-to-start via bounded 12s transient tunnel and marks setNativeLiveActivityPushReady", async () => {
+    harness.computerKey = "mac-b";
+    harness.native = { activityId: "pts-from-mac-a", computerKey: "mac-a", token: "ee".repeat(32) };
+    harness.knownComputers = [
+      { key: "mac-a", kind: "relay", gateway: "wss://gateway.itool.tech", machine: { id: "ma", name: "Mac A", signKey: "sa", boxKey: "ba", online: true } },
+      { key: "mac-b", kind: "relay", gateway: "wss://gateway.itool.tech", machine: { id: "mb", name: "Mac B", signKey: "sb", boxKey: "bb", online: true } },
+    ];
+
+    mount(); await settle();
+    // Registered token with push.itool.tech
+    expect(request).toHaveBeenCalledWith("https://push.itool.tech/v1/activities/pts-from-mac-a", expect.objectContaining({ method: "PUT" }));
+    // Did NOT subscribe on mac-b's link; opened transient tunnel to mac-a instead!
+    expect(harness.call).not.toHaveBeenCalledWith("liveActivities.subscribe", expect.anything());
+    expect(harness.transientCall).toHaveBeenCalledWith(
+      "mac-a",
+      "liveActivities.subscribe",
+      expect.objectContaining({ activityId: "pts-from-mac-a", computerKey: "mac-a" }),
+    );
+    // CRITICAL (#13 #2): MUST mark native push ready and cleanly stop the transient link.
+    expect(harness.ready).toHaveBeenCalledWith("pts-from-mac-a");
+    expect(harness.transientLinks[0]?.stop).toHaveBeenCalled();
+    expect(harness.saved?.records.find((r) => r.activityId === "pts-from-mac-a")?.pendingHostSubscribe).toBe(false);
+  });
+
+  it("releases native background task and keeps pendingHostSubscribe=true when non-selected transient tunnel times out after 12s", async () => {
+    harness.computerKey = "mac-b";
+    harness.native = { activityId: "pts-timeout-a", computerKey: "mac-a", token: "dd".repeat(32) };
+    harness.knownComputers = [
+      { key: "mac-a", kind: "relay", gateway: "wss://gateway.itool.tech", machine: { id: "ma", name: "Mac A", signKey: "sa", boxKey: "ba", online: true } },
+    ];
+    // Transient call hangs forever -> must time out at 12s!
+    harness.transientCall.mockImplementation(() => new Promise(() => {}));
+
+    mount();
+    await settle();
+    await vi.advanceTimersByTimeAsync(TRANSIENT_TUNNEL_TIMEOUT_MS + 10);
+
+    expect(harness.ready).not.toHaveBeenCalledWith("pts-timeout-a");
+    expect(harness.releaseBgTask).toHaveBeenCalledWith("pts-timeout-a");
+    expect(harness.transientLinks[0]?.stop).toHaveBeenCalled();
+    expect(harness.saved?.records.find((r) => r.activityId === "pts-timeout-a")?.pendingHostSubscribe).toBe(true);
+  });
+
+  it("atomically rotates active activities >= 7h old on foreground resume (create -> register -> subscribe -> ready -> end old)", async () => {
+    const now = Date.now();
+    harness.getNative.mockImplementation(async () => []);
+    harness.listedActivities = [
+      {
+        activityId: "act-old-7h",
+        computerKey: "computer-1",
+        computerName: "Mac",
+        token: "aa".repeat(32),
+        remoteReady: true,
+        createdAt: now - ACTIVITY_ROTATE_AGE_MS - 60_000,
+        activityState: "active",
+      },
+    ];
+    harness.saved = {
+      schema: 2,
+      records: [{
+        activityId: "act-old-7h",
+        computerKey: "computer-1",
+        token: "aa".repeat(32),
+        grant: "11".repeat(32),
+        owner: "owner-1",
+        serviceUrl: "https://push.itool.tech",
+        expiresAt: now + 30 * 60_000,
+        registeredAt: now - 60_000,
+      }],
+      pushToStartHosts: {},
+    };
+    const order: string[] = [];
+    harness.createReplacement.mockImplementation(async () => {
+      order.push("createReplacement");
+      return { activityId: "act-fresh-8h", computerKey: "computer-1", token: "bb".repeat(32), createdAt: Date.now() };
+    });
+    harness.call.mockImplementation(async (method: string) => {
+      order.push(`host:${method}`);
+      return { ok: true };
+    });
+    harness.ready.mockImplementation(async (id: string) => {
+      order.push(`ready:${id}`);
+    });
+    harness.endById.mockImplementation(async (id: string) => {
+      order.push(`endById:${id}`);
+    });
+
+    mount(); await settle();
+
+    expect(order).toEqual([
+      "createReplacement",
+      "host:liveActivities.subscribe",
+      "ready:act-fresh-8h",
+      "endById:act-old-7h",
+      "host:liveActivities.unsubscribe",
+    ]);
+    expect(request).toHaveBeenCalledWith("https://push.itool.tech/v1/activities/act-fresh-8h", expect.objectContaining({ method: "PUT" }));
+    expect(request).toHaveBeenCalledWith("https://push.itool.tech/v1/activities/act-old-7h", expect.objectContaining({ method: "DELETE" }));
+    expect(harness.saved?.records.map((r) => r.activityId)).toEqual(["act-fresh-8h"]);
+  });
+
+  it("rolls back replacement activity if subscribe fails during 8h rotation, preserving the existing card", async () => {
+    const now = Date.now();
+    harness.getNative.mockImplementation(async () => []);
+    harness.listedActivities = [
+      {
+        activityId: "act-stale-1",
+        computerKey: "computer-1",
+        computerName: "Mac",
+        token: "aa".repeat(32),
+        remoteReady: true,
+        createdAt: now - 1000,
+        activityState: "stale",
+      },
+    ];
+    harness.createReplacement.mockResolvedValueOnce({
+      activityId: "act-broken-new",
+      computerKey: "computer-1",
+      token: "cc".repeat(32),
+      createdAt: now,
+    });
+    harness.call.mockRejectedValueOnce(new Error("host offline"));
+
+    mount(); await settle();
+    expect(harness.endById).toHaveBeenCalledWith("act-broken-new");
+    expect(harness.endById).not.toHaveBeenCalledWith("act-stale-1");
+    expect(request).toHaveBeenCalledWith("https://push.itool.tech/v1/activities/act-broken-new", expect.objectContaining({ method: "DELETE" }));
+  });
+
+  it("publishes honest Chinese observable status via useLiveActivityStatus() across disabled, local-only, remote-active, and expiring-soon states", async () => {
+    // 1. Logged out / QR-paired -> local_only_no_account
+    harness.owner = undefined;
+    mount(); await settle();
+    expect(useLiveActivityStatus.getState()).toMatchObject({
+      status: "local_only_no_account",
+      canOpenSystemSettings: false,
+    });
+    expect(useLiveActivityStatus.getState().detail).toContain("登录账号");
+
+    // 2. Disabled in iOS Settings -> disabled_in_settings with Settings deep-link flag
+    harness.owner = "owner-1";
+    harness.available = false;
+    mount(); await settle();
+    expect(useLiveActivityStatus.getState()).toMatchObject({
+      status: "disabled_in_settings",
+      canOpenSystemSettings: true,
+    });
+    expect(useLiveActivityStatus.getState().label).toContain("系统设置");
+
+    // 3. Active remote activity near 8h cutoff -> remote_expiring_soon
+    harness.available = true;
+    harness.appState = "background"; // don't trigger rotation while checking expiring-soon copy
+    const now = Date.now();
+    harness.listedActivities = [{
+      activityId: "activity-1",
+      computerKey: "computer-1",
+      computerName: "Mac",
+      token: "ab".repeat(32),
+      remoteReady: true,
+      createdAt: now - 6.7 * 60 * 60 * 1000,
+      activityState: "active",
+    }];
+    mount(); await settle();
+    expect(useLiveActivityStatus.getState().status).toBe("remote_expiring_soon");
+    expect(useLiveActivityStatus.getState().detail).toContain("8 小时");
+
+    // 4. Fresh remote activity -> remote_active
+    harness.listedActivities = [{
+      activityId: "activity-1",
+      computerKey: "computer-1",
+      computerName: "Mac",
+      token: "ab".repeat(32),
+      remoteReady: true,
+      createdAt: now - 60_000,
+      activityState: "active",
+    }];
+    mount(); await settle();
+    expect(useLiveActivityStatus.getState().status).toBe("remote_active");
   });
 });
