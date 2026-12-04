@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { rmSync } from "node:fs";
+import { chmodSync, rmSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,58 @@ export type MenuBarEntry = { id: string; label: string } | { separator: true };
 
 /** What the menu bar process reports: a click on an entry, or LinkShell opened again with it in front. */
 export type MenuBarEvent = { t: "click"; id: string } | { t: "reopen" };
+
+export type DesktopHostMode = "app" | "service";
+export type MenuBarLocale = "zh" | "en" | "ja";
+
+export interface TrayQuitLabels {
+  quitWindow: string;
+  quitAll: string;
+}
+
+const SERVICE_QUIT_LABELS: Record<MenuBarLocale, TrayQuitLabels> = {
+  zh: {
+    quitWindow: "退出桌面窗口（保持后台服务运行）",
+    quitAll: "停止后台服务并退出",
+  },
+  en: {
+    quitWindow: "Quit Desktop Window (Keep Service Running)",
+    quitAll: "Stop Background Service and Quit",
+  },
+  ja: {
+    quitWindow: "デスクトップを終了（バックグラウンドサービスを維持）",
+    quitAll: "バックグラウンドサービスを停止して終了",
+  },
+};
+
+export function serviceQuitLabels(locale: MenuBarLocale = "zh"): TrayQuitLabels {
+  return SERVICE_QUIT_LABELS[locale] ?? SERVICE_QUIT_LABELS.zh;
+}
+
+/** Pure builder for tray / macOS menubar entries honoring `hostMode: "app" | "service"`. */
+export function buildTrayMenuEntries(options: {
+  hostMode: DesktopHostMode;
+  locale?: MenuBarLocale;
+  openLabel: string;
+  settingsLabel: string;
+  updateLabel: string;
+  defaultQuitLabel: string;
+}): MenuBarEntry[] {
+  const entries: MenuBarEntry[] = [
+    { id: "open", label: options.openLabel },
+    { id: "manage", label: options.settingsLabel },
+    { id: "update", label: options.updateLabel },
+    { separator: true },
+  ];
+  if (options.hostMode === "service") {
+    const labels = serviceQuitLabels(options.locale ?? "zh");
+    entries.push({ id: "quit", label: labels.quitWindow });
+    entries.push({ id: "quit-all", label: labels.quitAll });
+  } else {
+    entries.push({ id: "quit", label: options.defaultQuitLabel });
+  }
+  return entries;
+}
 
 /**
  * What the updater has found, from its events (Sparkle's and the Windows check's): a version,
@@ -32,7 +84,9 @@ export function updateLabel(found: string | undefined, labels: UpdateLabels = ZH
 
 function openMenuBar(bundle: string, socket: string): void {
   // -n: an instance of its own beside this one; -g: without taking the focus.
-  const child = spawn("/usr/bin/open", ["-n", "-g", "-a", bundle, "--args", "--menubar", socket], { stdio: "ignore", detached: true });
+  // Pass --home when LINKSHELL_HOME is set so process-inventory scopes menubar helpers accurately.
+  const homeArgs = process.env.LINKSHELL_HOME ? ["--home", process.env.LINKSHELL_HOME] : [];
+  const child = spawn("/usr/bin/open", ["-n", "-g", "-a", bundle, "--args", "--menubar", socket, ...homeArgs], { stdio: "ignore", detached: true });
   child.on("error", () => { /* Not connecting in time is what counts: it is opened again. */ });
   child.unref();
 }
@@ -79,7 +133,12 @@ export class MenuBar {
     if (this.server || this.stopped) return;
     this.server = createServer((socket) => this.connected(socket));
     this.server.on("error", (error) => this.log(`[menubar] ${error.message}`));
-    this.server.listen(this.path, () => this.open());
+    this.server.listen(this.path, () => {
+      if (process.platform !== "win32") {
+        try { chmodSync(this.path, 0o600); } catch {}
+      }
+      this.open();
+    });
   }
 
   show(tooltip: string, items: MenuBarEntry[]): void {
@@ -90,6 +149,9 @@ export class MenuBar {
   stop(): void {
     this.stopped = true;
     clearTimeout(this.timer);
+    if (this.owner && !this.owner.destroyed) {
+      try { this.owner.write('{"t":"shutdown"}\n'); } catch {}
+    }
     this.owner?.destroy();
     this.server?.close();
     rmSync(this.path, { force: true });

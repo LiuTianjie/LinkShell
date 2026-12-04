@@ -1,8 +1,17 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { parseShellEnvOutput, resolveDefaultShell, resolveLoginShellEnv, withCommonPaths, withoutClaudeSession } from "../src/shell-env.js";
+import {
+  DEFAULT_SHELL_ENV_BUDGET_MS,
+  INTERACTIVE_SHELL_BUDGET_MS,
+  LOGIN_SHELL_BUDGET_MS,
+  parseShellEnvOutput,
+  resolveDefaultShell,
+  resolveLoginShellEnv,
+  withCommonPaths,
+  withoutClaudeSession,
+} from "../src/shell-env.js";
 import { defaultTerminalLocale } from "../src/terminals.js";
 
 describe("withoutClaudeSession", () => {
@@ -78,6 +87,52 @@ describe.skipIf(process.platform === "win32")("resolveLoginShellEnv", () => {
     const env = await resolveLoginShellEnv(5000, (message) => logged.push(message));
     expect(env.FROM_PROFILE).toBeUndefined();
     expect(logged.join("\n")).toContain("couldn't read the login shell's environment");
+  });
+
+  it("enforces the hard 8s wall-clock budget (5s -ilc + 3s -lc) and kills detached hung subshells", async () => {
+    expect(DEFAULT_SHELL_ENV_BUDGET_MS).toBe(8_000);
+    expect(INTERACTIVE_SHELL_BUDGET_MS).toBe(5_000);
+    expect(LOGIN_SHELL_BUDGET_MS).toBe(3_000);
+
+    dir = mkdtempSync(join(tmpdir(), "linkshell-shell-hung-"));
+    const childPidFile = join(dir, "child.pid");
+    const shellPath = join(dir, "hung-shell");
+    // Spawn a background child sleeping 30s and then hang the shell itself.
+    writeFileSync(
+      shellPath,
+      `#!/bin/sh\nsleep 30 &\necho $! >> "${childPidFile}"\nsleep 30\n`,
+    );
+    chmodSync(shellPath, 0o755);
+    process.env.SHELL = shellPath;
+
+    const logged: string[] = [];
+    const started = Date.now();
+    const env = await resolveLoginShellEnv(700, (message) => logged.push(message));
+    const elapsed = Date.now() - started;
+
+    // Must complete within total wall-clock budget (plus small scheduling headroom), NOT 2x budget!
+    expect(elapsed).toBeLessThan(1_800);
+    expect(env.PATH).toBeTruthy();
+    expect(logged.join("\n")).toContain("couldn't read the login shell's environment");
+
+    // Wait briefly past the 150ms SIGKILL grace so process-group kill finishes, then verify zero child survivors.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const recordedPids = readFileSync(childPidFile, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map(Number)
+      .filter((pid) => Number.isSafeInteger(pid) && pid > 0);
+    expect(recordedPids.length).toBeGreaterThan(0);
+    for (const pid of recordedPids) {
+      let alive: boolean;
+      try {
+        process.kill(pid, 0);
+        alive = true;
+      } catch {
+        alive = false;
+      }
+      expect(alive).toBe(false);
+    }
   });
 });
 

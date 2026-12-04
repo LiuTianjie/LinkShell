@@ -209,7 +209,8 @@ namespace LinkShell.Windows {
                 if (elapsed.ElapsedMilliseconds >= 60000) throw new TimeoutException("LinkShell 尚未退出。请保存内容并从托盘退出，再点击重试更新。");
                 parent.WaitForExit(200);
             }
-            // Chromium's renderer/GPU children can outlive the main process briefly and still hold the bundle.
+            // Chromium's renderer/GPU children and user-session media/screen helpers can outlive the main
+            // process briefly and still hold the bundle. Never touch elevated %ProgramFiles%\LinkShell\ScreenService.
             while (DesktopRunning()) {
                 cancellation.ThrowIfCancellationRequested();
                 if (elapsed.ElapsedMilliseconds >= 60000) throw new TimeoutException("LinkShell 后台窗口进程尚未退出，请稍后点击重试更新。");
@@ -219,12 +220,33 @@ namespace LinkShell.Windows {
             ValidatePaths();
         }
 
+        internal static bool IsProtectedScreenServicePath(string imagePath) {
+            if (String.IsNullOrEmpty(imagePath)) return false;
+            string normalized = imagePath.Replace('/', '\\');
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            if (!String.IsNullOrEmpty(programFiles)) {
+                string protectedBinary = Path.Combine(programFiles, "LinkShell", "ScreenService", "LinkShell.Screen.exe");
+                if (String.Equals(normalized, protectedBinary, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return normalized.IndexOf(@"\LinkShell\ScreenService\LinkShell.Screen.exe", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         bool DesktopRunning() {
-            foreach (var process in Process.GetProcessesByName("LinkShell")) {
-                using (process) {
-                    try {
-                        if (!process.HasExited && SameExistingEntry(ProcessImagePath(process), Path.Combine(Target, "LinkShell.exe"), false)) return true;
-                    } catch (InvalidOperationException) { if (!process.HasExited) throw; }
+            string[] names = new[] { "LinkShell", "LinkShell.Media", "LinkShell.Screen" };
+            string[] files = new[] { "LinkShell.exe", "LinkShell.Media.exe", "LinkShell.Screen.exe" };
+            for (int i = 0; i < names.Length; i++) {
+                string expectedBinary = Path.Combine(Target, files[i]);
+                if (!File.Exists(expectedBinary)) continue;
+                foreach (var process in Process.GetProcessesByName(names[i])) {
+                    using (process) {
+                        try {
+                            if (process.HasExited) continue;
+                            string imagePath = ProcessImagePath(process);
+                            if (IsProtectedScreenServicePath(imagePath)) continue;
+                            if (SameExistingEntry(imagePath, expectedBinary, false)) return true;
+                        } catch (InvalidOperationException) { if (!process.HasExited) throw; }
+                        catch (Win32Exception) { }
+                    }
                 }
             }
             return false;

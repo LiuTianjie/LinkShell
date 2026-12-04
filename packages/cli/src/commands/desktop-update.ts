@@ -1,18 +1,174 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
-import { ensureHostRunning, withRunningHost } from "./host.js";
-import { linkshellDir, readHostLaunch, readHostOwner, readPid, stopDaemonAndWait } from "../utils/daemon.js";
+import { inspectProcessInventory } from "@linkshell/host";
+import {
+  resolveHostMode,
+  stopHost,
+  withRunningHost,
+  type HostMode,
+} from "./host.js";
+import {
+  ensurePrivateDir,
+  isHostStarting,
+  linkshellDir,
+  readHostLaunch,
+  readHostOwner,
+  readPid,
+  stopDaemonAndWait,
+} from "../utils/daemon.js";
 import { standaloneBundle } from "../utils/standalone.js";
+import {
+  evaluateTakeoverTriggers,
+  executeCleanTakeover,
+  readLocalIdentityId,
+  readLocalMachineId,
+  type CleanTakeoverDeps,
+  type TakeoverReason,
+} from "../utils/takeover.js";
 
-type Marker = {
+/** Legacy v1 marker written by LinkShell <= 0.10.135 before upgrade. */
+export interface UpdateMarkerV1 {
   schema: 1;
   app: string;
   machineId: string;
   gatewayKey?: string;
   deviceIds: string[];
   env: NodeJS.ProcessEnv;
-};
-const markerPath = () => join(linkshellDir(), "desktop-update.json");
+}
+
+/** v2 marker with timestamp, version, ownership, hostMode, and attempt counter. */
+export interface UpdateMarkerV2 {
+  schema: 2;
+  version: 2;
+  createdAt: string;
+  fromVersion?: string;
+  targetVersion?: string;
+  fromOwner?: string;
+  app: string;
+  machineId: string;
+  identityId?: string;
+  hostMode: HostMode;
+  deviceIds: string[];
+  attempts: number;
+  env: NodeJS.ProcessEnv;
+}
+
+export interface NormalizedUpdateMarker {
+  schema: 1 | 2;
+  createdAt?: string;
+  fromVersion?: string;
+  targetVersion?: string;
+  fromOwner?: string;
+  app: string;
+  machineId: string;
+  identityId?: string;
+  hostMode?: HostMode;
+  deviceIds: string[];
+  attempts: number;
+  env: NodeJS.ProcessEnv;
+}
+
+/** Markers older than 24 hours are archived to `desktop-update.stale.json` instead of deadlocking updates. */
+export const STALE_UPDATE_MARKER_MS = 24 * 60 * 60 * 1000;
+
+const markerPath = (home = linkshellDir()) => join(home, "desktop-update.json");
+const staleMarkerPath = (home = linkshellDir()) => join(home, "desktop-update.stale.json");
+
+function sanitizeEnv(raw: unknown): NodeJS.ProcessEnv {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === "string") result[key] = value;
+  }
+  return result;
+}
+
+/**
+ * Parses BOTH `schema: 1` (written by 0.10.135 before upgrading to the new version)
+ * AND `schema: 2` (`version: 2`) markers into one normalized shape.
+ */
+export function parseUpdateMarker(raw: unknown): NormalizedUpdateMarker | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const isV1 = obj.schema === 1;
+  const isV2 = obj.schema === 2 || obj.version === 2;
+  if (!isV1 && !isV2) return undefined;
+  if (typeof obj.app !== "string" || !obj.app.trim()) return undefined;
+  if (typeof obj.machineId !== "string" || !obj.machineId.trim()) return undefined;
+  const deviceIds = Array.isArray(obj.deviceIds)
+    ? obj.deviceIds.filter((item): item is string => typeof item === "string" && item.length > 0)
+    : [];
+  const identityId =
+    typeof obj.identityId === "string" && obj.identityId.trim()
+      ? obj.identityId.trim()
+      : typeof obj.gatewayKey === "string" && obj.gatewayKey.trim()
+        ? obj.gatewayKey.trim()
+        : undefined;
+  const hostMode = obj.hostMode === "service" || obj.hostMode === "app" ? obj.hostMode : undefined;
+  return {
+    schema: isV2 ? 2 : 1,
+    ...(typeof obj.createdAt === "string" && obj.createdAt ? { createdAt: obj.createdAt } : {}),
+    ...(typeof obj.fromVersion === "string" && obj.fromVersion ? { fromVersion: obj.fromVersion } : {}),
+    ...(typeof obj.targetVersion === "string" && obj.targetVersion ? { targetVersion: obj.targetVersion } : {}),
+    ...(typeof obj.fromOwner === "string" && obj.fromOwner ? { fromOwner: obj.fromOwner } : {}),
+    app: obj.app,
+    machineId: obj.machineId,
+    ...(identityId ? { identityId } : {}),
+    ...(hostMode ? { hostMode } : {}),
+    deviceIds,
+    attempts: typeof obj.attempts === "number" && Number.isFinite(obj.attempts) && obj.attempts >= 0 ? obj.attempts : 0,
+    env: sanitizeEnv(obj.env),
+  };
+}
+
+function writeMarkerAtomic(home: string, marker: UpdateMarkerV2): void {
+  ensurePrivateDir(home);
+  const target = markerPath(home);
+  const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(marker, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+  renameSync(temporary, target);
+  if (process.platform !== "win32") {
+    try { chmodSync(target, 0o600); } catch {}
+  }
+}
+
+function archiveStaleMarker(home: string): void {
+  const src = markerPath(home);
+  if (!existsSync(src)) return;
+  const dst = staleMarkerPath(home);
+  try {
+    rmSync(dst, { force: true });
+    renameSync(src, dst);
+    if (process.platform !== "win32") {
+      try { chmodSync(dst, 0o600); } catch {}
+    }
+  } catch {
+    rmSync(src, { force: true });
+  }
+}
+
+function isMarkerStale(marker: NormalizedUpdateMarker, filePath: string, nowMs: number): boolean {
+  const createdMs = marker.createdAt ? Date.parse(marker.createdAt) : Number.NaN;
+  if (Number.isFinite(createdMs)) {
+    return nowMs - createdMs > STALE_UPDATE_MARKER_MS;
+  }
+  try {
+    return nowMs - statSync(filePath).mtimeMs > STALE_UPDATE_MARKER_MS;
+  } catch {
+    return false;
+  }
+}
 
 function sameInstallation(first: string | undefined, second: string): boolean {
   if (!first) return false;
@@ -25,80 +181,332 @@ function sameInstallation(first: string | undefined, second: string): boolean {
     // A Windows parent directory can be case-sensitive; aliases must still identify one directory.
     const a = statSync(left, { bigint: true }), b = statSync(right, { bigint: true });
     return a.isDirectory() && b.isDirectory() && a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
   }
-  catch { return false; }
 }
 
-/** A failed Windows update must release the new executable before moving the old bundle back. */
+function compareSemver(a: string, b: string): number | undefined {
+  const parse = (s: string) => /^(\d+)\.(\d+)\.(\d+)/.exec(s)?.slice(1, 4).map(Number);
+  const left = parse(a);
+  const right = parse(b);
+  if (!left || !right) return undefined;
+  for (let i = 0; i < 3; i++) {
+    if (left[i]! !== right[i]!) return left[i]! - right[i]!;
+  }
+  return 0;
+}
+
+/** A failed Windows update must release the new executable before moving the old bundle back. Supports v1 & v2 markers. */
 export async function stopDesktopUpdateHost(): Promise<void> {
-  if (!existsSync(markerPath())) return;
+  const home = linkshellDir();
+  const file = markerPath(home);
+  if (!existsSync(file)) return;
   const app = standaloneBundle();
-  const marker = JSON.parse(readFileSync(markerPath(), "utf8")) as Marker;
+  let marker: NormalizedUpdateMarker | undefined;
+  try {
+    marker = parseUpdateMarker(JSON.parse(readFileSync(file, "utf8")));
+  } catch {
+    return;
+  }
+  if (!app || !marker || !sameInstallation(marker.app, app)) return;
+
   const pid = readPid("host");
-  if (app && marker.schema === 1 && sameInstallation(marker.app, app) && pid && sameInstallation(readHostOwner(pid), app)) {
-    await stopDaemonAndWait("host", 30_000, pid);
+  const owner = pid ? readHostOwner(pid) : undefined;
+  // Only stop if the running host belongs to this installation (or service mode manages it).
+  if (pid && owner && sameInstallation(owner, app)) {
+    if (marker.hostMode === "service") {
+      await stopHost();
+    } else {
+      await stopDaemonAndWait("host", 30_000, pid);
+    }
   }
 }
 
-/** Called only after the desktop's explicit install confirmation. External hosts are left alone. */
-export async function prepareDesktopUpdate(): Promise<void> {
+/**
+ * Called only after the desktop's explicit install confirmation.
+ * Writes schema v2 `desktop-update.json` (self-healing any stale >24h marker) and cleanly stops
+ * the running Host (including cross-channel npm/brew hosts so Standalone upgrades cleanly take over).
+ */
+export async function prepareDesktopUpdate(
+  options: { targetVersion?: string; force?: boolean; now?: () => number; takeoverDeps?: CleanTakeoverDeps } = {},
+): Promise<void> {
   const app = standaloneBundle();
   if (!app) throw new Error("只有独立 App 可以协调自身更新");
-  if (existsSync(markerPath())) throw new Error("上次更新尚未恢复，请先重新打开 LinkShell");
+  const home = linkshellDir();
+  const file = markerPath(home);
+  const nowMs = (options.now ?? Date.now)();
+
+  if (existsSync(file)) {
+    let existing: NormalizedUpdateMarker | undefined;
+    try {
+      existing = parseUpdateMarker(JSON.parse(readFileSync(file, "utf8")));
+    } catch {
+      existing = undefined;
+    }
+    if (!existing || options.force || isMarkerStale(existing, file, nowMs)) {
+      archiveStaleMarker(home);
+    } else {
+      // Check whether the existing marker was already satisfied before refusing.
+      const liveNow = await withRunningHost(async (client) => ({
+        machine: await client.call("machine.info", {}, 5_000),
+      })).catch(() => undefined);
+      const localIdentity = readLocalIdentityId(home);
+      const identityOk = !existing.identityId || !localIdentity || existing.identityId === localIdentity;
+      if (
+        liveNow &&
+        liveNow.machine.machineId === existing.machineId &&
+        identityOk &&
+        (!existing.targetVersion || liveNow.machine.hostVersion === existing.targetVersion)
+      ) {
+        unlinkSync(file);
+      } else {
+        archiveStaleMarker(home);
+      }
+    }
+  }
+
   const pid = readPid("host");
-  if (!pid || !sameInstallation(readHostOwner(pid), app)) return;
   const before = await withRunningHost(async (client) => ({
-    machine: await client.call("machine.info", {}, 5000),
-    gateway: await client.call("gateway.status", {}, 5000),
+    machine: await client.call("machine.info", {}, 5_000),
+    gateway: await client.call("gateway.status", {}, 5_000),
   }));
+
+  if (!pid && !before) return;
   if (!before) throw new Error("无法确认正在运行的服务状态，更新已暂停");
-  const marker: Marker = { schema: 1, app, machineId: before.machine.machineId, gatewayKey: before.gateway.machine?.id, deviceIds: before.gateway.devices.map((d) => d.id), env: readHostLaunch(pid) };
-  mkdirSync(linkshellDir(), { recursive: true });
-  const temporary = `${markerPath()}.${process.pid}.tmp`;
-  writeFileSync(temporary, JSON.stringify(marker), { mode: 0o600, flag: "wx" });
-  renameSync(temporary, markerPath());
+
+  const modeStatus = await resolveHostMode(home);
+  const fromOwner = pid ? readHostOwner(pid) ?? "external" : "external";
+  const identityId =
+    before.machine.relayMachineId ??
+    readLocalIdentityId(home) ??
+    before.gateway.machine?.id;
+
+  const marker: UpdateMarkerV2 = {
+    schema: 2,
+    version: 2,
+    createdAt: new Date(nowMs).toISOString(),
+    fromVersion: before.machine.hostVersion,
+    ...(options.targetVersion ? { targetVersion: options.targetVersion } : {}),
+    fromOwner,
+    app,
+    machineId: before.machine.machineId,
+    ...(identityId ? { identityId } : {}),
+    hostMode: modeStatus.hostMode,
+    deviceIds: before.gateway.devices.map((device) => device.id),
+    attempts: 0,
+    env: pid ? readHostLaunch(pid) : {},
+  };
+
+  mkdirSync(home, { recursive: true });
+  writeMarkerAtomic(home, marker);
+
   // Keep the recovery marker even on a failed stop; never allow bundle replacement after this fails.
-  await stopDaemonAndWait("host", 30_000, pid);
+  if (modeStatus.hostMode === "service" && modeStatus.serviceInstalled) {
+    await stopHost();
+  } else if (pid) {
+    await stopDaemonAndWait("host", 30_000, pid);
+  } else {
+    // Orphan host without PID file: sweep cleanly via Phases 1-3.
+    await executeCleanTakeover(
+      {
+        home,
+        expectedVersion: options.targetVersion ?? before.machine.hostVersion,
+        reason: "update-marker",
+        standaloneApp: app,
+        skipStart: true,
+      },
+      options.takeoverDeps,
+    );
+  }
 }
 
-/** New app and canceled update both run this, using their own bundled runtime and preserved settings. */
-export async function recoverDesktopUpdate(version: string): Promise<void> {
-  if (!existsSync(markerPath())) {
-    // A DMG drag-install or interrupted updater can leave an old daemon alive with no update marker.
-    const app = standaloneBundle();
-    const pid = readPid("host");
-    if (!app || !pid || !sameInstallation(readHostOwner(pid), app)) return;
-    // A confirmed app-owned process may still be warming after a cold restart. Wait
-    // for its API before comparing versions, without touching a foreign installation.
-    let machine = await withRunningHost((client) => client.call("machine.info", {}, 5000));
-    if (!machine) {
-      await ensureHostRunning();
-      if (pid !== readPid("host") || !sameInstallation(readHostOwner(pid), app)) throw new Error("服务所有者已改变，请重新检查更新");
-      machine = await withRunningHost((client) => client.call("machine.info", {}, 5000));
-      if (!machine) throw new Error("本机服务尚未就绪");
-    }
-    if (machine && machine.hostVersion !== version) {
-      const cmp = (s: string) => /^\d+\.\d+\.\d+$/.test(s) ? s.split(".").map(Number) : undefined;
-      const old = cmp(machine.hostVersion), next = cmp(version);
-      const diff = old && next && next.map((v, i) => v - old[i]!).find(v => v !== 0);
-      if (!diff || diff < 0) throw new Error(`正在运行的 Host ${machine.hostVersion} 与桌面版本 ${version} 不匹配；不会降级正在运行的服务`);
-      await prepareDesktopUpdate();
-      if (!existsSync(markerPath())) throw new Error("服务所有者已改变，请重新检查更新");
-    } else return;
-  }
-  const marker = JSON.parse(readFileSync(markerPath(), "utf8")) as Marker;
+export interface RecoverDesktopUpdateOptions {
+  now?: () => number;
+  takeoverDeps?: CleanTakeoverDeps;
+}
+
+/**
+ * Post-update & cold-startup recovery with Clean-Takeover:
+ * - Reads BOTH `schema: 1` (0.10.135) and `schema: 2` `desktop-update.json` markers.
+ * - Hard local invariants: `machineId`, `identityId`, `hostVersion === version`, zero stale PIDs.
+ * - Soft warnings ONLY (never deadlock marker): offline gateway, unpaired devices.
+ * - Cross-channel takeover: removes old `hostOwner` skip so npm/brew -> Standalone upgrades cleanly take over.
+ * - Self-healing: auto-clears satisfied markers and archives stale (>24h) or corrupt markers to `desktop-update.stale.json`.
+ */
+export async function recoverDesktopUpdate(
+  version: string,
+  options: RecoverDesktopUpdateOptions = {},
+): Promise<void> {
+  const home = linkshellDir();
+  const file = markerPath(home);
   const app = standaloneBundle();
-  if (!app || marker.schema !== 1 || !sameInstallation(marker.app, app)) return;
-  const pid = readPid("host");
-  if (pid && !sameInstallation(readHostOwner(pid), app)) throw new Error("另一套安装正在运行，未自动替换该服务。请先停止它，再重试恢复。");
-  await ensureHostRunning({ ...process.env, ...marker.env, LINKSHELL_APP_BUNDLE: app });
-  const after = await withRunningHost(async (client) => ({
-    machine: await client.call("machine.info", {}, 5000),
-    gateway: await client.call("gateway.status", {}, 5000),
-  }));
-  if (!after || after.machine.hostVersion !== version) throw new Error("新版 Host 尚未就绪，请查看日志并重试恢复");
-  if (after.machine.machineId !== marker.machineId || (marker.gatewayKey && after.gateway.machine?.id !== marker.gatewayKey) || marker.deviceIds.some((id) => !after.gateway.devices.some((device) => device.id === id))) {
-    throw new Error("恢复后的身份或配对信息不一致；保留恢复记录，请查看日志");
+  const nowMs = (options.now ?? Date.now)();
+
+  if (existsSync(file)) {
+    let marker: NormalizedUpdateMarker | undefined;
+    try {
+      marker = parseUpdateMarker(JSON.parse(readFileSync(file, "utf8")));
+    } catch {
+      marker = undefined;
+    }
+
+    if (!marker || isMarkerStale(marker, file, nowMs)) {
+      archiveStaleMarker(home);
+    } else if (app) {
+      // Check if the marker is ALREADY satisfied (idempotent auto-clear without restarting a healthy new host).
+      const liveNow = await withRunningHost(async (client) => ({
+        machine: await client.call("machine.info", {}, 5_000),
+        gateway: await client.call("gateway.status", {}, 5_000),
+      })).catch(() => undefined);
+
+      const inventory = options.takeoverDeps?.inspectInventory
+        ? await options.takeoverDeps.inspectInventory(home)
+        : await inspectProcessInventory({ home });
+      const triggers = evaluateTakeoverTriggers({
+        expectedVersion: version,
+        liveHostVersion: liveNow?.machine.hostVersion,
+        hasUpdateMarker: false,
+        hostOwner: (() => {
+          const currentPid = readPid("host");
+          return currentPid ? readHostOwner(currentPid) ?? "external" : "none";
+        })(),
+        standaloneApp: app,
+        inventory,
+      });
+
+      const currentIdentityId =
+        liveNow?.machine.relayMachineId ??
+        readLocalIdentityId(home) ??
+        liveNow?.gateway.machine?.id;
+
+      const identityMatches =
+        !marker.identityId ||
+        !currentIdentityId ||
+        currentIdentityId === marker.identityId;
+      const gatewayIdentityMatches =
+        !marker.identityId ||
+        !liveNow?.gateway.machine?.id ||
+        liveNow.gateway.machine.id === marker.identityId;
+
+      if (
+        liveNow &&
+        liveNow.machine.hostVersion === version &&
+        liveNow.machine.machineId === marker.machineId &&
+        identityMatches &&
+        gatewayIdentityMatches &&
+        !triggers.needed
+      ) {
+        unlinkSync(file);
+        return;
+      }
+
+      // Bump attempts counter on schema 2 markers so diagnostics track retries without deadlocking.
+      if (marker.schema === 2) {
+        try {
+          const modeStatus = await resolveHostMode(home);
+          writeMarkerAtomic(home, {
+            schema: 2,
+            version: 2,
+            createdAt: marker.createdAt ?? new Date(nowMs).toISOString(),
+            ...(marker.fromVersion ? { fromVersion: marker.fromVersion } : {}),
+            targetVersion: version,
+            ...(marker.fromOwner ? { fromOwner: marker.fromOwner } : {}),
+            app,
+            machineId: marker.machineId,
+            ...(marker.identityId ? { identityId: marker.identityId } : {}),
+            hostMode: marker.hostMode ?? modeStatus.hostMode,
+            deviceIds: marker.deviceIds,
+            attempts: marker.attempts + 1,
+            env: marker.env,
+          });
+        } catch {
+          // Non-fatal if marker rewrite fails; continue takeover.
+        }
+      }
+
+      await executeCleanTakeover(
+        {
+          home,
+          expectedVersion: version,
+          reason: "update-marker",
+          env: marker.env,
+          expectedMachineId: marker.machineId,
+          expectedIdentityId: marker.identityId,
+          expectedDeviceIds: marker.deviceIds,
+          standaloneApp: app,
+        },
+        options.takeoverDeps,
+      );
+
+      if (existsSync(file)) unlinkSync(file);
+      return;
+    } else {
+      // Non-standalone CLI running while an app update marker sits on disk: leave it unless stale (handled above).
+      return;
+    }
   }
-  unlinkSync(markerPath());
+
+  // No active update marker: check whether standalone Desktop startup needs an automatic Clean-Takeover
+  // (version mismatch, foreign npm/brew host, duplicate processes, or macOS dual-bundle).
+  if (!app) return;
+
+  const pid = readPid("host");
+  const live = await withRunningHost(async (client) => ({
+    machine: await client.call("machine.info", {}, 5_000),
+    gateway: await client.call("gateway.status", {}, 5_000),
+  })).catch(() => undefined);
+
+  // If a host is currently cold-starting within the 25s window, let it finish instead of racing takeover.
+  if (!live && isHostStarting(home, { now: nowMs, expectedPid: pid })) {
+    return;
+  }
+
+  const inventory = options.takeoverDeps?.inspectInventory
+    ? await options.takeoverDeps.inspectInventory(home)
+    : await inspectProcessInventory({ home });
+  const hostOwner = pid ? readHostOwner(pid) ?? "external" : "none";
+
+  const triggers = evaluateTakeoverTriggers({
+    expectedVersion: version,
+    liveHostVersion: live?.machine.hostVersion,
+    hasUpdateMarker: false,
+    hostOwner,
+    standaloneApp: app,
+    inventory,
+  });
+
+  if (!triggers.needed) return;
+
+  // Never silently downgrade a newer running host owned by this installation when no update marker exists.
+  if (live && live.machine.hostVersion !== version) {
+    const cmp = compareSemver(version, live.machine.hostVersion);
+    if (cmp !== undefined && cmp < 0 && sameInstallation(hostOwner, app)) {
+      throw new Error(
+        `正在运行的 Host ${live.machine.hostVersion} 与桌面版本 ${version} 不匹配；不会降级正在运行的服务`,
+      );
+    }
+  }
+
+  const primaryReason: TakeoverReason = triggers.reasons[0] ?? "version-mismatch";
+  const localMachineId = live?.machine.machineId ?? readLocalMachineId(home);
+  const localIdentityId =
+    live?.machine.relayMachineId ??
+    readLocalIdentityId(home) ??
+    live?.gateway.machine?.id;
+
+  await executeCleanTakeover(
+    {
+      home,
+      expectedVersion: version,
+      reason: primaryReason,
+      expectedMachineId: localMachineId,
+      expectedIdentityId: localIdentityId,
+      expectedDeviceIds: live?.gateway.devices.map((device) => device.id),
+      standaloneApp: app,
+      // If no host was running at all and we only detected a dual-bundle or stray helper, still start cleanly
+      // via Phase 4 so Desktop startup lands directly on a verified host.
+    },
+    options.takeoverDeps,
+  );
 }

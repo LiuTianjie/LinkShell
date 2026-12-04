@@ -185,6 +185,13 @@ export async function runUpgrade(current: string, options: { check?: boolean } =
     const runningHost = await withRunningHost((client) => client.call("machine.info", {}, 3000)).catch(() => undefined);
     const cliOutdated = latest !== current;
     const hostOutdated = Boolean(runningHost && runningHost.hostVersion !== current);
+    const inventory = await import("@linkshell/host")
+      .then(({ inspectProcessInventory }) => inspectProcessInventory({ home: linkshellDir() }))
+      .catch(() => undefined);
+    const staleHostCount = Math.max(
+      0,
+      (inventory?.processes.filter((proc) => proc.kind === "host" && !proc.protectedSelfOrAncestor).length ?? 0) - 1,
+    );
     process.stderr.write(`  CLI version:    ${current}${cliOutdated ? ` → ${style.green(latest)} available` : ` (${style.green("up to date")})`}\n`);
     process.stderr.write(`  Latest version: ${latest} (${registry})\n`);
     if (runningHost) {
@@ -194,9 +201,12 @@ export async function runUpgrade(current: string, options: { check?: boolean } =
     } else {
       process.stderr.write("  Running host:   stopped\n");
     }
+    if (staleHostCount > 0) {
+      process.stderr.write(`  ${style.yellow("⚠")} Detected ${staleHostCount} duplicate LinkShell host process(es) — run \`linkshell upgrade\` to clean and take over.\n`);
+    }
     if (cliOutdated) {
       process.stderr.write("\n  Run `linkshell upgrade` to install the latest release.\n\n");
-    } else if (hostOutdated) {
+    } else if (hostOutdated || staleHostCount > 0) {
       process.stderr.write("\n  Run `linkshell host restart` (or `linkshell upgrade`) to update the running host.\n\n");
     } else {
       process.stderr.write("\n");

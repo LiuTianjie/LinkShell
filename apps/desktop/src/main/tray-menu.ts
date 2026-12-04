@@ -2,11 +2,23 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { app, Menu, nativeImage, Notification, Tray, type BrowserWindow, type MenuItemConstructorOptions } from "electron";
 import type { PageCommand } from "./command-queue.js";
-import type { MainKey } from "./locale.js";
-import { MenuBar, updateFound, updateLabel, type MenuBarEntry, type MenuBarEvent } from "./menubar.js";
+import type { MainKey, MainLocale } from "./locale.js";
+import {
+  buildTrayMenuEntries,
+  MenuBar,
+  serviceQuitLabels,
+  updateFound,
+  updateLabel,
+  type DesktopHostMode,
+  type MenuBarEntry,
+  type MenuBarEvent,
+  type TrayQuitLabels,
+} from "./menubar.js";
 import { parseNotification, shouldNotify } from "./notify.js";
 import type { Runtime } from "./runtime.js";
 import type { SettingsStore } from "./settings-store.js";
+
+export { buildTrayMenuEntries, serviceQuitLabels, type DesktopHostMode, type TrayQuitLabels };
 
 export interface TrayMenuDeps {
   mac: boolean;
@@ -14,6 +26,9 @@ export interface TrayMenuDeps {
   runtime: Runtime;
   settings: SettingsStore;
   t: (key: MainKey, params?: Record<string, string | number>) => string;
+  getLocale?: () => MainLocale;
+  getHostMode?: () => DesktopHostMode;
+  quitAll?: () => void;
   getWindow: () => BrowserWindow | undefined;
   isVisible: () => boolean;
   showWindow: () => void;
@@ -33,9 +48,21 @@ export class TrayMenuController {
   private tray?: Tray;
   private menuBar?: MenuBar;
   private updateAvailable?: string;
+  private hostModeOverride?: DesktopHostMode;
   private readonly notifications = new Map<string, Notification>();
 
   constructor(private readonly deps: TrayMenuDeps) {}
+
+  getHostMode(): DesktopHostMode {
+    return this.hostModeOverride ?? this.deps.getHostMode?.() ?? this.deps.settings.hostMode() ?? "app";
+  }
+
+  setHostMode(mode: DesktopHostMode): void {
+    if (this.hostModeOverride === mode) return;
+    this.hostModeOverride = mode;
+    this.updateTray();
+    this.installMenu();
+  }
 
   getUpdateAvailable(): string | undefined {
     return this.updateAvailable;
@@ -78,19 +105,33 @@ export class TrayMenuController {
 
   private trayItems(): MenuBarEntry[] {
     const { t } = this.deps;
-    return [
-      { id: "open", label: t("tray.open") },
-      { id: "manage", label: t("tray.settings") },
-      { id: "update", label: updateLabel(this.updateAvailable, { check: t("update.check"), to: (version) => t("update.to", { version }), found: t("update.found") }) },
-      { separator: true },
-      { id: "quit", label: t("menu.quit") },
-    ];
+    return buildTrayMenuEntries({
+      hostMode: this.getHostMode(),
+      locale: this.deps.getLocale?.() ?? "zh",
+      openLabel: t("tray.open"),
+      settingsLabel: t("tray.settings"),
+      updateLabel: updateLabel(this.updateAvailable, {
+        check: t("update.check"),
+        to: (version) => t("update.to", { version }),
+        found: t("update.found"),
+      }),
+      defaultQuitLabel: t("menu.quit"),
+    });
+  }
+
+  private triggerQuitAll(): void {
+    if (this.deps.quitAll) {
+      this.deps.quitAll();
+    } else {
+      app.quit();
+    }
   }
 
   private trayClicked(id: string): void {
     if (id === "open") { this.deps.openWorkspace(); this.deps.showWindow(); }
     else if (id === "manage") { this.deps.openManagement("settings"); this.deps.showWindow(); }
     else if (id === "update") { this.deps.openManagement("updates"); this.deps.showWindow(); if (this.updateAvailable === undefined) this.deps.checkUpdates(); }
+    else if (id === "quit-all") this.triggerQuitAll();
     else if (id === "quit") app.quit();
   }
 
@@ -104,6 +145,7 @@ export class TrayMenuController {
 
   private onMenuBarEvent(event: MenuBarEvent): void {
     if (event.t === "click" && event.id === "quit") { app.quit(); return; }
+    if (event.t === "click" && event.id === "quit-all") { this.triggerQuitAll(); return; }
     app.focus({ steal: true });
     if (event.t === "click") this.trayClicked(event.id);
     else this.deps.showWindow();
@@ -112,6 +154,14 @@ export class TrayMenuController {
   installMenu(): void {
     const { mac, t } = this.deps;
     if (!mac) { Menu.setApplicationMenu(null); return; }
+    const mode = this.getHostMode();
+    const serviceLabels = serviceQuitLabels(this.deps.getLocale?.() ?? "zh");
+    const quitItems: MenuItemConstructorOptions[] = mode === "service"
+      ? [
+          { label: serviceLabels.quitWindow, accelerator: "CmdOrCtrl+Q", click: () => app.quit() },
+          { label: serviceLabels.quitAll, click: () => this.triggerQuitAll() },
+        ]
+      : [{ label: t("menu.quit"), accelerator: "CmdOrCtrl+Q", click: () => app.quit() }];
     const template: MenuItemConstructorOptions[] = [
       { label: "LinkShell", submenu: [
         { label: t("menu.about"), role: "about" },
@@ -124,7 +174,7 @@ export class TrayMenuController {
         { label: t("menu.showAll"), role: "unhide" },
         { type: "separator" },
         { label: t("menu.closeTab"), accelerator: "CmdOrCtrl+W", click: () => this.deps.closeTab() },
-        { label: t("menu.quit"), accelerator: "CmdOrCtrl+Q", click: () => app.quit() },
+        ...quitItems,
       ] },
       { label: t("menu.edit"), submenu: [
         { label: t("menu.undo"), role: "undo" }, { label: t("menu.redo"), role: "redo" }, { type: "separator" },

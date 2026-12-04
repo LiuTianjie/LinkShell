@@ -1,7 +1,9 @@
 import type { GatewayStatus, MachineInfo } from "@linkshell/wire";
-import { ensureHostRunning, resolveGateway, withRunningHost } from "./host.js";
+import { inspectProcessInventory } from "@linkshell/host";
+import { ensureHostRunning, resolveGateway, resolveHostMode, withRunningHost } from "./host.js";
 import * as daemon from "../utils/daemon.js";
 import { restartManagedHostService } from "./service.js";
+import { executeCleanTakeover, type CleanTakeoverDeps } from "../utils/takeover.js";
 
 interface HostSnapshot {
   machine: MachineInfo;
@@ -10,6 +12,7 @@ interface HostSnapshot {
 
 export interface UpgradeHostDeps {
   restartManagedService?: (home: string) => Promise<"restarted" | "not-managed">;
+  takeoverDeps?: CleanTakeoverDeps;
 }
 
 function checkIdentity(before: HostSnapshot, after: HostSnapshot): void {
@@ -21,7 +24,7 @@ function checkIdentity(before: HostSnapshot, after: HostSnapshot): void {
   }
 }
 
-/** Runs in the installed CLI, including when a second upgrade repairs an older host. */
+/** Runs in the installed CLI, including when a second upgrade repairs an older host or sweeps stale duplicates. */
 export async function upgradeRunningHost(version: string, deps: UpgradeHostDeps = {}): Promise<void> {
   const before = await withRunningHost(async (client) => ({
     machine: await client.call("machine.info", {}, 3000),
@@ -31,8 +34,15 @@ export async function upgradeRunningHost(version: string, deps: UpgradeHostDeps 
     process.stderr.write(`  Host is stopped; its next start will use ${version}.\n`);
     return;
   }
-  if (before.machine.hostVersion !== version) {
-    const home = daemon.linkshellDir();
+
+  const home = daemon.linkshellDir();
+  const inventory = deps.takeoverDeps?.inspectInventory
+    ? await deps.takeoverDeps.inspectInventory(home)
+    : await inspectProcessInventory({ home }).catch(() => undefined);
+  const activeHosts = inventory?.processes.filter((p) => p.kind === "host" && !p.protectedSelfOrAncestor) ?? [];
+  const hasDuplicates = activeHosts.length > 1 || Boolean(inventory?.processes.some((p) => p.kind === "legacy-bridge"));
+
+  if (before.machine.hostVersion !== version || hasDuplicates) {
     const restartManaged =
       deps.restartManagedService ??
       ((targetHome: string) => restartManagedHostService({ linkshellHome: targetHome, waitTimeoutMs: 20_000 }));
@@ -51,16 +61,35 @@ export async function upgradeRunningHost(version: string, deps: UpgradeHostDeps 
       process.stderr.write(`  Restarted supervised host service ${before.machine.hostVersion} → ${version}.\n`);
     } else {
       const pid = daemon.readPid("host");
-      if (!pid) throw new Error("The running host has no PID file; could not restart it safely.");
-      const env = { ...process.env, ...daemon.readHostLaunch(pid) };
+      const env = { ...process.env, ...(pid ? daemon.readHostLaunch(pid) : {}) };
       // Older hosts did not save launch options. Keep even an environment-only
       // gateway choice while continuing to use the same home, keys and login.
       if ((before.gateway.url ?? "off") !== (resolveGateway(home) ?? "off")) {
         env.LINKSHELL_GATEWAY = before.gateway.url ?? "off";
       }
       process.stderr.write(`  Restarting host ${before.machine.hostVersion} → ${version} (running agent turns will stop)...\n`);
-      await daemon.stopDaemonAndWait("host", 30_000, pid);
-      await ensureHostRunning(env);
+      if (pid && !hasDuplicates && !deps.takeoverDeps) {
+        // Fast path preserving exact daemon stop semantics, followed by orphan/stale sweep if any remain.
+        await daemon.stopDaemonAndWait("host", 30_000, pid);
+        await ensureHostRunning(env);
+      } else {
+        // Missing PID file, duplicate processes, or explicit clean-takeover path: run full 4-phase sweeper.
+        await executeCleanTakeover(
+          {
+            home,
+            expectedVersion: version,
+            reason: "upgrade",
+            env,
+            expectedMachineId: before.machine.machineId,
+            expectedIdentityId: before.machine.relayMachineId ?? before.gateway.machine?.id,
+            expectedDeviceIds: before.gateway.devices.map((d) => d.id),
+          },
+          {
+            resolveMode: async () => resolveHostMode(home).catch(() => ({ hostMode: "app", serviceInstalled: false, serviceRunning: false })),
+            ...deps.takeoverDeps,
+          },
+        );
+      }
     }
   }
 

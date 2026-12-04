@@ -3,6 +3,30 @@ import CryptoKit
 import Combine
 import SwiftUI
 
+/// Pure helper reading `hostMode` (`"app"` | `"service"`) from `<home>/config.json` and producing
+/// dynamic quit menu titles matching Pillar 2.1 ownership semantics.
+enum DesktopHostOwnership {
+  static func readHostMode(home: String) -> String {
+    let url = URL(fileURLWithPath: home).appendingPathComponent("config.json")
+    guard let data = try? Data(contentsOf: url),
+          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let raw = object["hostMode"] as? String else {
+      return "app"
+    }
+    return raw == "service" ? "service" : "app"
+  }
+
+  static func quitMenuTitle(hostMode: String) -> String {
+    hostMode == "service" ? "退出桌面窗口（保持后台服务运行）" : "退出 LinkShell"
+  }
+
+  static let quitAllMenuTitle = "停止后台服务并退出"
+
+  static func quitActionName(forceStopAll: Bool) -> String {
+    forceStopAll ? "quit-all" : "quit-host"
+  }
+}
+
 /// The status UI has its own lifecycle; screen workers still exit with their host socket.
 @MainActor final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
   private let model = DesktopModel()
@@ -18,6 +42,9 @@ import SwiftUI
   private var lock: Int32 = -1
   private var primary = false
   private var terminationPending = false
+  private var stopAllOnQuit = false
+  private var lastHostMode = "app"
+  private var termSignalSource: DispatchSourceSignal?
 
   static func run() -> Never {
     let app = NSApplication.shared
@@ -62,6 +89,7 @@ import SwiftUI
     if !model.preview { window.setFrameAutosaveName("LinkShellDesktop") }
     window.center()
     installMenu()
+    installTermHandler()
     model.start()
     if model.preview && Launch.has("--workspace-preview-management") { workspace.setManaging(true) }
     if !model.preview { workspace.start() }
@@ -97,7 +125,10 @@ import SwiftUI
     statusItem.button?.image = DesktopStatusIcon.make()
     updateStatusIcon()
     statusSubscription = model.objectWillChange.sink { [weak self] _ in
-      DispatchQueue.main.async { self?.updateStatusIcon() }
+      DispatchQueue.main.async {
+        self?.updateStatusIcon()
+        self?.refreshQuitMenuIfNeeded()
+      }
     }
     statusItem.button?.target = self
     statusItem.button?.action = #selector(togglePopover)
@@ -111,7 +142,27 @@ import SwiftUI
     showWindow()
   }
 
+  private func installTermHandler() {
+    signal(SIGTERM, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    source.setEventHandler {
+      // Takeover sends SIGTERM when replacing a stale native dashboard instance.
+      NSApp.terminate(nil)
+    }
+    source.resume()
+    termSignalSource = source
+  }
+
+  private func refreshQuitMenuIfNeeded() {
+    let mode = DesktopHostOwnership.readHostMode(home: model.home)
+    if mode != lastHostMode {
+      installMenu()
+    }
+  }
+
   private func installMenu() {
+    let mode = DesktopHostOwnership.readHostMode(home: model.home)
+    lastHostMode = mode
     let main = NSMenu(); let app = NSMenu(); let item = NSMenuItem(); item.submenu = app; main.addItem(item)
     app.addItem(withTitle: "打开 LinkShell", action: #selector(reopen), keyEquivalent: "0").target = self
     if !model.preview {
@@ -120,7 +171,10 @@ import SwiftUI
     }
     app.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
     app.addItem(.separator())
-    app.addItem(withTitle: "退出 LinkShell", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    app.addItem(withTitle: DesktopHostOwnership.quitMenuTitle(hostMode: mode), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    if mode == "service" {
+      app.addItem(withTitle: DesktopHostOwnership.quitAllMenuTitle, action: #selector(quitAll), keyEquivalent: "").target = self
+    }
     let editItem = NSMenuItem(); let edit = NSMenu(title: "编辑"); editItem.submenu = edit; main.addItem(editItem)
     edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
     edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
@@ -136,6 +190,10 @@ import SwiftUI
   }
   @objc private func openWorkspace() { workspace.setManaging(false); showWindow() }
   @objc private func openManagement() { workspace.setManaging(true); showWindow() }
+  @objc private func quitAll() {
+    stopAllOnQuit = true
+    NSApp.terminate(nil)
+  }
   private func updateStatusIcon() {
     statusItem.button?.title = ""
     statusItem.button?.toolTip = "LinkShell · \(model.serviceLabel) · \(model.pending) 个请求待确认"
@@ -193,11 +251,22 @@ import SwiftUI
       var confirmed = saved
       if !saved { confirmed = await workspace.confirmDiscard(continuing: "仍然退出") }
       if confirmed && !model.appUpdater.prepared {
-        do { try await model.stopForQuit() }
+        let forceStopAll = stopAllOnQuit
+        stopAllOnQuit = false
+        do {
+          if forceStopAll {
+            _ = try await Task.detached { try DesktopCommand.run(["desktop", "--action", DesktopHostOwnership.quitActionName(forceStopAll: true)], timeout: 55) }.value
+          } else {
+            // `quit-host` honors `hostMode` ("service" preserves 24/7 Host; "app" stops Host & sweeps orphans).
+            try await model.stopForQuit()
+          }
+        }
         catch {
           confirmed = false
           let alert = NSAlert(); alert.messageText = "未能退出 LinkShell"; alert.informativeText = error.localizedDescription; alert.runModal()
         }
+      } else {
+        stopAllOnQuit = false
       }
       terminationPending = false
       sender.reply(toApplicationShouldTerminate: confirmed)

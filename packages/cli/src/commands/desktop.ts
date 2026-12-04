@@ -1,19 +1,16 @@
-import { loadAuth } from "../auth.js";
-import { runLogin } from "./login.js";
-import { loginWithOAuth, loginWithPassword, openInBrowser, OAUTH_PROVIDERS, type OAuthProvider } from "./sign-in.js";
-import { runLogout } from "./logout.js";
-import { followAccountGateway, joinGatewayAfterLogin, readHostConfig, writeHostConfig, refreshGateway } from "./host.js";
 import { execFile, spawn } from "node:child_process";
-import { promisify } from "node:util";
-import { createRequire } from "node:module";
 import { realpathSync } from "node:fs";
+import { join, sep } from "node:path";
+import { promisify } from "node:util";
+import { loadAuth } from "../auth.js";
+import { cachedMembership } from "../pro-membership.js";
+import { isHostStarting, linkshellDir, readHostOwner, readPid } from "../utils/daemon.js";
 import { standaloneBundle } from "../utils/standalone.js";
-import { prepareDesktopUpdate, recoverDesktopUpdate, stopDesktopUpdateHost } from "./desktop-update.js";
-import { sep, join } from "node:path";
-import { ensureHostRunning, silenceSqliteWarning, stopHost, withRunningHost } from "./host.js";
-import { linkshellDir, readHostLaunch, readHostOwner, readPid, stopDaemonAndWait } from "../utils/daemon.js";
-import { cachedMembership, refreshMembership } from "../pro-membership.js";
-import { accessPasswordEnabled, applyAccessPassword } from "./password.js";
+import { gatewayChoice, runDesktopSidecarAction } from "./desktop-actions.js";
+import { resolveHostMode, silenceSqliteWarning, withRunningHost } from "./host.js";
+import { accessPasswordEnabled } from "./password.js";
+
+export { gatewayChoice };
 
 export function installationSource(path: string): "homebrew" | "npm" {
   return path.includes(`${sep}Cellar${sep}linkshell${sep}`) ? "homebrew" : "npm";
@@ -28,46 +25,56 @@ function desktopAccount() {
 export async function desktopSnapshot(version: string, options: { includeSessions?: boolean } = {}) {
   let executable = process.argv[1]!;
   try { executable = realpathSync(executable); } catch { /* Retain the launch path for diagnosis. */ }
+  const home = linkshellDir();
   const account = desktopAccount();
   const pid = readPid("host");
   const includeSessions = options.includeSessions !== false;
   let liveAccess: { password?: boolean } | undefined;
-  const result = await withRunningHost(async (client) => {
-    const [machine, gateway, accessResult, sessions] = await Promise.all([
-      client.call("machine.info", {}, 5000),
-      client.call("gateway.status", {}, 5000),
-      client.call("access.status", {}, 5000).catch(() => undefined),
-      includeSessions ? client.call("sessions.list", { limit: 200 }, 5000) : Promise.resolve(undefined),
-    ]);
-    liveAccess = accessResult;
-    return {
-      machine,
-      gateway,
-      ...(sessions ? { sessions: sessions.sessions, hasMoreSessions: Boolean(sessions.nextBefore) } : {}),
-    };
-  });
+  const [result, modeStatus] = await Promise.all([
+    withRunningHost(async (client) => {
+      const [machine, gateway, accessResult, sessions] = await Promise.all([
+        client.call("machine.info", {}, 5000),
+        client.call("gateway.status", {}, 5000),
+        client.call("access.status", {}, 5000).catch(() => undefined),
+        includeSessions ? client.call("sessions.list", { limit: 200 }, 5000) : Promise.resolve(undefined),
+      ]);
+      liveAccess = accessResult;
+      return {
+        machine,
+        gateway,
+        ...(sessions ? { sessions: sessions.sessions, hasMoreSessions: Boolean(sessions.nextBefore) } : {}),
+      };
+    }),
+    resolveHostMode(home).catch(() => ({
+      hostMode: "app" as const,
+      serviceInstalled: false,
+      serviceRunning: false,
+    })),
+  ]);
   const access = {
     password: typeof liveAccess?.password === "boolean"
       ? liveAccess.password
       : await accessPasswordEnabled({ live: false }).catch(() => false),
   };
-  const base = { account, access, schema: 1, cliVersion: version, home: linkshellDir(), source: standaloneBundle() ? "standalone" : installationSource(executable), executable, hostOwner: pid ? readHostOwner(pid) ?? "external" : "none", appBundle: standaloneBundle() };
-  return result ? { ...base, status: "running", ...result } : { ...base, status: pid ? "unreachable" : "stopped" };
-}
-
-/** The new password, as JSON on stdin (never on the command line, where `ps` shows it). */
-/**
- * The gateway the window chose: `off`, or the address of one's own (ws, wss, http or https; the
- * host speaks WebSocket to either). The official one is `connect-gateway`.
- */
-export function gatewayChoice(raw: unknown): string {
-  if (raw === "off") return "off";
-  if (typeof raw !== "string" || !raw.trim() || raw.length > 2048) throw new Error("请输入网关地址");
-  let url: URL;
-  try { url = new URL(raw.trim()); } catch { throw new Error("网关地址格式不正确，例如 wss://gateway.example.com"); }
-  if (!["ws:", "wss:", "http:", "https:"].includes(url.protocol) || !url.hostname) throw new Error("网关地址需要以 wss://、ws://、https:// 或 http:// 开头");
-  if (url.username || url.password) throw new Error("网关地址里不能带用户名或密码");
-  return url.toString().replace(/\/+$/, "");
+  const base = {
+    account,
+    access,
+    schema: 1,
+    cliVersion: version,
+    home,
+    source: standaloneBundle() ? "standalone" : installationSource(executable),
+    executable,
+    hostOwner: pid ? readHostOwner(pid) ?? "external" : "none",
+    appBundle: standaloneBundle(),
+    hostMode: modeStatus.hostMode,
+    serviceInstalled: modeStatus.serviceInstalled,
+    serviceRunning: modeStatus.serviceRunning,
+  };
+  if (result) return { ...base, status: "running", ...result };
+  if (pid) {
+    return { ...base, status: isHostStarting(home, { expectedPid: pid }) ? "starting" : "unreachable" };
+  }
+  return { ...base, status: isHostStarting(home) ? "starting" : "stopped" };
 }
 
 async function jsonInput(input: AsyncIterable<string | Buffer>): Promise<Record<string, unknown>> {
@@ -79,7 +86,12 @@ async function jsonInput(input: AsyncIterable<string | Buffer>): Promise<Record<
     if (length > 8192) throw new Error("输入过长");
     chunks.push(buffer);
   }
-  try { return JSON.parse(Buffer.concat(chunks).toString("utf8")) ?? {}; } catch { return {}; }
+  try {
+    const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
 }
 
 async function passwordInput(input: AsyncIterable<string | Buffer>): Promise<string> {
@@ -116,111 +128,58 @@ async function credentialsInput(input: AsyncIterable<string | Buffer>): Promise<
   throw new Error("请输入邮箱和密码。");
 }
 
-export async function runDesktop(version: string, action: string, input: AsyncIterable<string | Buffer> = process.stdin, options: { provider?: string } = {}): Promise<void> {
+/** Thin CLI dispatcher delegating all management actions to `desktop-actions.ts`. */
+export async function runDesktop(
+  version: string,
+  action: string,
+  input: AsyncIterable<string | Buffer> = process.stdin,
+  options: { provider?: string } = {},
+): Promise<void> {
   silenceSqliteWarning();
   try {
-    if (action === "quit-host") {
-      // Unlike an update handoff this is an explicit Quit of this profile. A supervised
-      // host must be stopped through its supervisor or it could immediately respawn.
-      await stopHost();
-      if (readPid("host") || await withRunningHost(async () => true)) throw new Error("本机服务尚未停止");
-      const { hostPaths, reapOrphans } = await import("@linkshell/host");
-      await reapOrphans(hostPaths().runDir, (line) => process.stderr.write(`${line}\n`));
-      process.stdout.write('{"status":"stopped"}\n');
+    if (action === "snapshot") {
+      process.stdout.write(`${JSON.stringify(await desktopSnapshot(version))}\n`);
       return;
     }
-    if (action === "account-refresh") await followAccountGateway((await refreshMembership()).plan);
-    else if (action === "pair" || action === "pair-qr") {
-      const result = await withRunningHost(async client => {
-        const gateway = await client.call("gateway.status", {});
-        if (gateway.status !== "online") throw new Error("请先连接网关。官方网关需要登录 iTool 会员账号；自建网关可以免登录配对。");
-        return client.call("pairing.start", {}, 20_000);
-      });
-      if (!result) throw new Error("请先启动本机服务");
-      if (action === "pair-qr") {
-        // Reuse the encoder already shipped for terminal pairing; the desktop draws the matrix.
-        const require = createRequire(import.meta.url);
-        const QRCode = require("qrcode-terminal/vendor/QRCode") as new (type: number, level: number) => { addData(text: string): void; make(): void; modules: boolean[][] };
-        const qr = new QRCode(-1, 0); // M error correction, matching the Mac pairing card.
-        qr.addData(result.link); qr.make();
-        process.stdout.write(`${JSON.stringify({ ...result, qr: qr.modules })}\n`);
-      } else process.stdout.write(`${JSON.stringify(result)}\n`);
-      return;
-    }
+
+    let actionName = action;
+    let payload: Record<string, unknown> = {};
+
     if (action.startsWith("usage-")) {
       const match = /^usage-(1|7|30)-(.{1,128})$/.exec(action);
       if (!match) throw new Error("无效的用量筛选条件");
-      const result = await withRunningHost(client => client.call("usage.summary", { days: Number(match[1]) as 1 | 7 | 30, agent: match[2]! }, 120_000));
-      if (!result) throw new Error("请先启动本机服务");
-      process.stdout.write(`${JSON.stringify(result)}\n`);
-      return;
+      actionName = "usage";
+      payload = { days: Number(match[1]), agent: match[2]! };
+    } else if (action === "login-password") {
+      payload = await credentialsInput(input);
+    } else if (action === "login-oauth") {
+      payload = { provider: options.provider };
+    } else if (action === "set-password") {
+      payload = { password: await passwordInput(input) };
+    } else if (
+      action === "set-gateway" ||
+      action === "set-host-mode" ||
+      action === "install-service" ||
+      action === "uninstall-service" ||
+      action === "prepare-update"
+    ) {
+      payload = await jsonInput(input);
     }
-    if (action === "login") {
-      const result = await runLogin();
-      if (!result) throw new Error("登录未完成或已超时，请重试。");
-      await joinGatewayAfterLogin(result.plan);
-    }
-    else if (action === "login-password") {
-      const result = await loginWithPassword(await credentialsInput(input));
-      await joinGatewayAfterLogin(result.plan);
-    }
-    else if (action === "login-oauth") {
-      const provider = options.provider as OAuthProvider;
-      if (!OAUTH_PROVIDERS.includes(provider)) throw new Error("不支持的登录方式");
-      const result = await loginWithOAuth({
-        provider,
+
+    const result = await runDesktopSidecarAction(version, actionName, payload, {
+      onAuthorize: (provider, url) => {
         // A line before the result: the window shows the link to reopen or copy while it waits.
-        open: (url) => {
-          process.stdout.write(`${JSON.stringify({ event: "authorize", provider, url })}\n`);
-          openInBrowser(url);
-        },
-      });
-      await joinGatewayAfterLogin(result.plan);
-    }
-    else if (action === "logout") await runLogout();
-    else if (action === "connect-gateway") {
-      if (!loadAuth()?.userId) throw new Error("请先登录账号。");
-      if (process.env.LINKSHELL_GATEWAY) throw new Error("网关由启动环境指定，请移除 LINKSHELL_GATEWAY 后重新打开 App。");
-      const config = readHostConfig(linkshellDir());
-      delete config.gateway;
-      writeHostConfig(linkshellDir(), config);
-      await ensureHostRunning();
-      await refreshGateway(15_000);
-    }
-    else if (action === "set-gateway") {
-      if (process.env.LINKSHELL_GATEWAY) throw new Error("网关由启动环境指定，请移除 LINKSHELL_GATEWAY 后重新打开 App。");
-      const gateway = gatewayChoice((await jsonInput(input)).gateway);
-      writeHostConfig(linkshellDir(), { ...readHostConfig(linkshellDir()), gateway });
-      await ensureHostRunning();
-      await refreshGateway(15_000);
-    }
-    else if (action === "set-password") await applyAccessPassword(await passwordInput(input));
-    else if (action === "remove-password") await applyAccessPassword(undefined);
-    else if (action === "prepare-update") { await prepareDesktopUpdate(); }
-    else if (action === "recover-update") { await recoverDesktopUpdate(version); }
-    else if (action === "stop-update-host") { await stopDesktopUpdateHost(); }
-    else if (action === "startup") {
-      // Combine update recovery, stopped-host auto-start and initial snapshot into one process spawn.
-      try { await recoverDesktopUpdate(version); }
-      catch (error) { throw new Error(`服务恢复需要处理：${error instanceof Error ? error.message : String(error)}`, { cause: error }); }
-      const current = await desktopSnapshot(version, { includeSessions: false });
-      if (current.status !== "stopped") {
-        process.stdout.write(`${JSON.stringify(current)}\n`);
-        return;
-      }
-      try { await ensureHostRunning(); }
-      catch (error) { throw new Error(`后台服务启动失败：${error instanceof Error ? error.message : String(error)}`, { cause: error }); }
-      process.stdout.write(`${JSON.stringify(await desktopSnapshot(version, { includeSessions: false }))}\n`);
+        process.stdout.write(`${JSON.stringify({ event: "authorize", provider, url })}\n`);
+      },
+      stderr: (line) => { process.stderr.write(`${line}\n`); },
+    });
+
+    if (result.kind === "json") {
+      process.stdout.write(`${JSON.stringify(result.payload)}\n`);
       return;
     }
-    else if (action === "start") await ensureHostRunning();
-    else if (action === "stop" || action === "restart") {
-      const pid = readPid("host");
-      const env = { ...process.env, ...(pid ? readHostLaunch(pid) : {}) };
-      await stopDaemonAndWait("host", 30_000, pid ?? undefined);
-      if (action === "restart") await ensureHostRunning(env);
-    } else if (action !== "snapshot" && action !== "account-refresh") throw new Error("Unknown desktop action");
-    process.stdout.write(`${JSON.stringify(await desktopSnapshot(version))}\n`);
+    const snapshot = await desktopSnapshot(version, { includeSessions: action !== "startup" });
+    process.stdout.write(`${JSON.stringify(snapshot)}\n`);
   } catch (error) {
     process.stdout.write(`${JSON.stringify({ schema: 1, status: "unknown", error: error instanceof Error ? error.message : String(error) })}\n`);
     process.exitCode = 1;

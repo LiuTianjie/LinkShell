@@ -15,7 +15,7 @@
 - **局域网发现与服务管理：** 主进程内置零依赖 UDP 多播 mDNS 浏览器（`mdns-browser.ts`）并在配对/登录弹窗展示同局域网 Host（`PureMdnsResponder` 无需 Avahi/Bonjour）；CLI 另提供 `linkshell host install-service [--dry-run]` / `uninstall-service` / `service-status` 管理 LaunchAgent / systemd user / Windows 计划任务；窗口融合另支持 `file-clipboard`（50 MiB 总量、512 KiB 分块）双向文件剪贴板。
 - **本机管理：** 总览、设备、访问密码、用量统计、日志、更新、设置。「网关」一行的「更改…」可在官方网关、自建网关（填 `wss://` 地址）和关闭之间切换。
 
-界面资源随 App 一起构建和签名。`desktop-client.json` 保存独立的客户端身份、配对、草稿与偏好，使用 `0600` 权限；不会把 Host 的机器身份用于客户端。退出 App 结束本次工作台服务，不停止本机 Host。
+界面资源随 App 一起构建和签名。`desktop-client.json` 保存独立的客户端身份、配对、草稿与偏好，使用 `0600` 权限；不会把 Host 的机器身份用于客户端。本机 Host 的生命周期由 `config.json` 中的显式 `hostMode`（`app` 或 `service`）统一管理：默认为 `app` 模式，退出 App（⌘Q 或托盘退出）会先保存工作区，再停止当前数据目录的 Host 并清理孤儿进程；若已安装并启用 OS 用户服务（`service` 模式，通过 `launchd` 7×24 托管），⌘Q 与托盘默认退出仅关闭桌面窗口与工作台进程、保留后台 Host，同时托盘与菜单额外提供「停止后台服务并退出」（`quit-all`）。
 
 ## 下载与首次使用
 
@@ -37,9 +37,14 @@
 
 App 内的 CLI、Host 和 Node 是配套版本。设置里的“安装到 ~/.local/bin”是可选项：它创建指向 App 的命令入口，供终端使用 `linkshell`。需要把 `~/.local/bin` 加入 shell 的 PATH；已有同名入口不会被静默覆盖。
 
-以前通过 npm / Homebrew 安装的 CLI 是另一套安装。App 不覆盖它；如果当前 Host 由另一套安装启动，总览会说明来源，只有你确认切换后才停止原 Host、使用 App 内置版本重启。切换可能中断正在执行的任务与终端。
+以前通过 npm / Homebrew 安装的 CLI 是另一套安装。App 不会改写你的全局 npm/Homebrew 包，但在独立 App 启动、版本更新或检测到跨通道旧 Host / 重复进程 / 双重 bundle（`~/.linkshell/LinkShell.app` 与 `/Applications/LinkShell.app` 并存）时，会自动执行四阶段 **Clean-Takeover** 彻底接管：先优雅关闭并按需强制清理旧版 Host、侧车、菜单栏与屏幕/融合辅助进程，清理过期锁/socket 与 `~/.linkshell/LinkShell.app` 副本，再由当前版本启动并强校验版本、机器身份与零残留旧进程，最后写入脱敏后的 `last-takeover.json`。
 
-关闭窗口只收起到菜单栏，手机仍可连接；托盘菜单或 ⌘Q「退出 LinkShell」会保存工作区，停止当前数据目录的 Host、断开远程连接并移除菜单栏图标。再次打开会重新启动服务。自建网关服务器不随桌面 App 更新或重启。
+本机 Host 生命周期遵循单一权威契约 `hostMode: "app" | "service"`（持久化于 `config.json`，首次运行若检测到已安装且启用的 `launchd` 用户服务则推断为 `service`，否则为 `app`）：
+
+- **`app` 模式（桌面默认）**：关闭窗口只收起到菜单栏，手机仍可连接；托盘菜单或 ⌘Q「退出 LinkShell」会保存工作区，停止当前数据目录的 Host、清理残留子进程、断开远程连接并移除菜单栏图标。再次打开会重新启动服务。
+- **`service` 模式（24/7 OS 托管）**：界面启动 / 停止 / 重启全部经由 `launchctl` 执行，不会绕过系统托管直接杀进程。关闭窗口收起到菜单栏；⌘Q 与托盘默认动作显示为「退出桌面窗口（保持后台服务运行）」，仅关闭桌面窗口与界面侧车、保持后台 Host 24/7 在线；托盘与菜单另提供显式操作「停止后台服务并退出」（`quit-all`）用于一并停服并退出。
+
+自建网关服务器不随桌面 App 更新或重启。
 
 设置中的“登录 Mac 时自动启动”控制系统登录项，首次安装不会自动开启。开启后，在登录 macOS 时打开桌面版（不是登录前的系统服务）；若系统要求批准，设置中会提供登录项设置入口。
 
@@ -47,7 +52,7 @@ App 内的 CLI、Host 和 Node 是配套版本。设置里的“安装到 ~/.loc
 
 保持唤醒不能绕过手动睡眠、低电量保护或 MacBook 合盖睡眠。合盖继续使用需要满足 macOS 支持的外接显示器及供电条件；LinkShell 不提供绕过合盖睡眠的驱动或系统改写。远程观看期间，屏幕 helper 原有的显示器唤醒断言继续独立按观看生命周期管理。
 
-独立桌面版每次启动时先恢复未完成的更新，再自动启动已停止的 Host，并按已有配置连接网关。已有运行中或暂时无法连接的 Host 不会被自动替换；启动失败会显示错误。手动停止服务后，状态轮询不会再次启动它，下次重新启动桌面版才会自动启动。屏幕采集仍按远程查看请求启动，权限仍需事先授予。
+独立桌面版每次启动时先执行更新恢复与 Clean-Takeover 检查（处理未完成的 `desktop-update.json` v1/v2 标记、版本不一致、跨通道旧 Host、重复进程或 `~/.linkshell/LinkShell.app` 双 bundle 残留），再按 `hostMode` 自动启动已停止的 Host 并连接网关。冷启动期间若 Host 已拉起且仍在 25 秒启动窗口内（`run/host-launch.json`），快照报告 `starting` 而非报错；登录 shell 环境变量解析受 8 秒硬预算保护（`-ilc` 5 秒 + `-lc` 3 秒，超时清理整个进程组）。手动停止服务后，状态轮询不会再次启动它，下次重新启动桌面版才会自动启动。屏幕采集仍按远程查看请求启动，权限仍需事先授予。
 
 ## 外观与用量统计
 
@@ -63,7 +68,7 @@ Host 按需读取 `CODEX_HOME` 下的 `sessions` / `archived_sessions` 和 `CLAU
 
 “更新”页检查独立 App 的版本，提供稳定版 / 测试版通道。自动检查只查版本，不会静默安装。测试版通道可接收标记为 beta 的发布，也会接收稳定版；切换通道不会强制降级。
 
-点击安装并确认后，App 保存恢复信息、暂停由自身托管的 Host，交由 Sparkle 验证签名并替换 App。新版打开后恢复 Host，并核对版本、机器身份及配对设备。取消或失败会尝试恢复；失败时保留恢复记录和错误，可在设置重试。更新期间正在执行的 Agent 轮次、终端或远程连接可能中断，请先完成重要操作。
+点击安装并确认后，App 写入 `desktop-update.json`（v2，兼容从旧版 `0.10.135` 写入的 v1 升级）、按 `hostMode` 优雅停止运行中的 Host（含跨通道 npm/Homebrew Host），交由 Sparkle 验证签名并替换 App。新版打开后通过 Clean-Takeover 恢复并启动新版 Host，强校验版本、本地 `machineId` 与 `identityId` 且确认零残留旧进程，同时移除冗余的 `~/.linkshell/LinkShell.app` 副本。网关暂时离线或配对设备变动仅记录软告警而不再造成恢复标记死锁；超过 24 小时的过期标记自动归档至 `desktop-update.stale.json`。取消或失败会尝试恢复；更新期间正在执行的 Agent 轮次、终端或远程连接可能中断，请先完成重要操作。
 
 **只改 CLI 或 Host 也会发布新版独立 App。** 用户一次更新即可，不需要分别运行 npm。由 App 安装的 `linkshell upgrade` 会打开 App 更新器；外部 npm/Homebrew 安装继续走自己的升级流程。
 

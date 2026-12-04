@@ -1,0 +1,301 @@
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  buildAncestorSet,
+  classifyProcesses,
+  extractBundlePath,
+  extractEnvHomeFromText,
+  extractHomeArg,
+  inspectProcessInventory,
+  isProtectedWindowsScreenService,
+  parseUnixPsOutput,
+  parseWindowsCimOutput,
+  type RawProcessEntry,
+} from "../src/process-inventory.js";
+import { resetShippedAppCache, resolveShippedApp } from "../src/input.js";
+
+describe("process-inventory parsing and classification", () => {
+  it("parses Unix ps output and Windows CIM JSON (single object and array)", () => {
+    const unix = parseUnixPsOutput([
+      "  101     1   101  01:20:05 /usr/local/bin/node /opt/linkshell/index.js host --_foreground-host",
+      "  202   101   202     00:12 /Applications/LinkShell.app/Contents/MacOS/LinkShell --menubar /tmp/linkshell-menubar-99-abcd.sock --home /Users/me/.linkshell",
+      "  303     1   303  00:00:01 /usr/bin/python3 -m http.server 8000",
+    ].join("\n"));
+    expect(unix).toHaveLength(3);
+    expect(unix[0]).toMatchObject({ pid: 101, ppid: 1, pgid: 101 });
+    expect(unix[1]!.commandLine).toContain("--menubar");
+
+    const winSingle = parseWindowsCimOutput(JSON.stringify({
+      ProcessId: 400,
+      ParentProcessId: 10,
+      ExecutablePath: "C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Media.exe",
+      CommandLine: "\"C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Media.exe\" --home C:\\Users\\me\\.linkshell",
+    }));
+    expect(winSingle).toHaveLength(1);
+    expect(winSingle[0]).toMatchObject({ pid: 400, ppid: 10 });
+
+    const winArray = parseWindowsCimOutput(JSON.stringify([
+      { ProcessId: 401, ParentProcessId: 400, ExecutablePath: "C:\\Program Files\\LinkShell\\ScreenService\\LinkShell.Screen.exe", CommandLine: "\"C:\\Program Files\\LinkShell\\ScreenService\\LinkShell.Screen.exe\" --service" },
+      { ProcessId: 402, ParentProcessId: 12, ExecutablePath: "C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Screen.exe", CommandLine: "\"C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Screen.exe\"" },
+    ]));
+    expect(winArray).toHaveLength(2);
+  });
+
+  it("extracts --home args, LINKSHELL_HOME env markers, and bundle paths", () => {
+    expect(extractHomeArg("node cli.js --home /tmp/my-home --connect /tmp/s.sock")).toBe("/tmp/my-home");
+    expect(extractHomeArg('node cli.js --home="/tmp/space home"')).toBe("/tmp/space home");
+    expect(extractHomeArg('node cli.js --home "/tmp/space home" --menubar /tmp/a')).toBe("/tmp/space home");
+    expect(extractEnvHomeFromText("PATH=/usr/bin\0LINKSHELL_HOME=/var/lib/lsh\0HOME=/root\0")).toBe("/var/lib/lsh");
+    expect(extractEnvHomeFromText("node script.js USER=me LINKSHELL_HOME=/tmp/custom home/dir TERM=xterm")).toBe("/tmp/custom home/dir");
+    expect(extractBundlePath("/Applications/LinkShell.app/Contents/MacOS/LinkShell --menubar /tmp/a")).toBe("/Applications/LinkShell.app");
+    expect(extractBundlePath("", "C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Media.exe")).toBe("C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell");
+  });
+
+  it("strictly excludes Windows elevated LocalSystem LinkShellScreenService", () => {
+    expect(isProtectedWindowsScreenService({
+      executablePath: "C:\\Program Files\\LinkShell\\ScreenService\\LinkShell.Screen.exe",
+      commandLine: "\"C:\\Program Files\\LinkShell\\ScreenService\\LinkShell.Screen.exe\"",
+    })).toBe(true);
+
+    expect(isProtectedWindowsScreenService({
+      executablePath: "C:\\Program Files (x86)\\LinkShell\\ScreenService\\LinkShell.Screen.exe",
+      commandLine: "LinkShell.Screen.exe",
+    })).toBe(true);
+
+    expect(isProtectedWindowsScreenService({
+      executablePath: "D:\\CustomProgramFiles\\LinkShell\\ScreenService\\LinkShell.Screen.exe",
+      commandLine: "LinkShell.Screen.exe",
+    }, "D:\\CustomProgramFiles")).toBe(true);
+
+    expect(isProtectedWindowsScreenService({
+      executablePath: "C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Screen.exe",
+      commandLine: "\"C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Screen.exe\" --service",
+    })).toBe(true);
+
+    // User-session LinkShell.Screen.exe in AppData is NOT the elevated system service.
+    expect(isProtectedWindowsScreenService({
+      executablePath: "C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Screen.exe",
+      commandLine: "\"C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Screen.exe\" 0",
+    })).toBe(false);
+  });
+
+  it("scopes strictly to LINKSHELL_HOME, protects self + ancestor chain, and flags dual-bundle helpers", () => {
+    const entries: RawProcessEntry[] = [
+      { pid: 10, ppid: 1, commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell Desktop" },
+      { pid: 20, ppid: 10, commandLine: "/Applications/LinkShell.app/Contents/MacOS/node /Applications/LinkShell.app/Contents/Resources/runtime/cli/dist/cli/src/index.js desktop-workspace --assets /app", envHome: "/Users/me/.linkshell" },
+      { pid: 30, ppid: 20, commandLine: "/Applications/LinkShell.app/Contents/MacOS/node /Applications/LinkShell.app/Contents/Resources/runtime/cli/dist/cli/src/index.js desktop --action startup", envHome: "/Users/me/.linkshell" },
+      // Foreign npm host for default home (no PID file, untagged legacy env)
+      { pid: 100, ppid: 1, commandLine: "/opt/homebrew/bin/node /opt/homebrew/lib/node_modules/linkshell-cli/dist/cli/src/index.js host --_foreground-host" },
+      // Unpacked ~/.linkshell/LinkShell.app helper (dual-bundle!)
+      { pid: 101, ppid: 100, commandLine: "/Users/me/.linkshell/LinkShell.app/Contents/MacOS/LinkShell --connect /tmp/linkshell-input-100.sock" },
+      // Isolated test home host — MUST NOT be touched when scanning default home!
+      { pid: 200, ppid: 1, commandLine: "/opt/homebrew/bin/node /repo/cli/index.js host --_foreground-host", envHome: "/tmp/other-test-home" },
+      // Legacy 1.x bridge
+      { pid: 300, ppid: 1, commandLine: "/usr/local/bin/node /usr/local/lib/linkshell-bridge.js" },
+      // Unrelated user node process — MUST NEVER be classified
+      { pid: 400, ppid: 1, commandLine: "/usr/local/bin/node /Users/me/app/server.js" },
+    ];
+
+    const ancestors = buildAncestorSet(entries, 30);
+    expect([...ancestors].sort((a, b) => a - b)).toEqual([10, 20, 30]);
+
+    // Scanning default home `~/.linkshell` as PID 30
+    const defaultScan = classifyProcesses(entries, {
+      home: "/Users/me/.linkshell",
+      defaultHome: "/Users/me/.linkshell",
+      platform: "darwin",
+      currentPid: 30,
+      bridgePid: 300,
+    });
+    expect(defaultScan.map((p) => p.pid).sort((a, b) => a - b)).toEqual([20, 100, 101, 300]);
+    expect(defaultScan.find((p) => p.pid === 20)?.protectedSelfOrAncestor).toBe(true);
+    expect(defaultScan.find((p) => p.pid === 100)).toMatchObject({ kind: "host", protectedSelfOrAncestor: false });
+    expect(defaultScan.find((p) => p.pid === 101)).toMatchObject({ kind: "mac-helper", isUnpackedBundle: true, protectedSelfOrAncestor: false });
+    expect(defaultScan.find((p) => p.pid === 300)).toMatchObject({ kind: "legacy-bridge", protectedSelfOrAncestor: false });
+
+    // Scanning isolated custom test home `/tmp/other-test-home`: MUST ONLY see PID 200, NEVER PID 100/101/300!
+    const customScan = classifyProcesses(entries, {
+      home: "/tmp/other-test-home",
+      defaultHome: "/Users/me/.linkshell",
+      platform: "darwin",
+      currentPid: 999,
+    });
+    expect(customScan.map((p) => p.pid)).toEqual([200]);
+  });
+
+  it("classifies Windows processes while excluding elevated ScreenService and installers", async () => {
+    const winHome = "C:\\Users\\me\\.linkshell";
+    const entries: RawProcessEntry[] = [
+      {
+        pid: 1000,
+        ppid: 1,
+        executablePath: "C:\\Program Files\\LinkShell\\ScreenService\\LinkShell.Screen.exe",
+        commandLine: "\"C:\\Program Files\\LinkShell\\ScreenService\\LinkShell.Screen.exe\"",
+      },
+      {
+        pid: 1001,
+        ppid: 50,
+        executablePath: "C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Screen.exe",
+        commandLine: "\"C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Screen.exe\" 0",
+      },
+      {
+        pid: 1002,
+        ppid: 50,
+        executablePath: "C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Media.exe",
+        commandLine: "\"C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Media.exe\" --connect pipe",
+      },
+      {
+        pid: 1003,
+        ppid: 1,
+        executablePath: "C:\\Users\\me\\Downloads\\LinkShell-Setup-0.11.0-windows-x64.exe",
+        commandLine: "\"C:\\Users\\me\\Downloads\\LinkShell-Setup-0.11.0-windows-x64.exe\" --update",
+      },
+      {
+        pid: 1004,
+        ppid: 1,
+        executablePath: "C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\runtime\\node.exe",
+        commandLine: "\"C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\runtime\\node.exe\" \"C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\runtime\\cli\\dist\\cli\\src\\index.js\" host --_foreground-host",
+      },
+    ];
+
+    const inventory = await inspectProcessInventory({
+      home: winHome,
+      defaultHome: winHome,
+      platform: "win32",
+      currentPid: 9999,
+      enumerate: async () => entries,
+    });
+
+    const pids = inventory.processes.map((p) => p.pid).sort((a, b) => a - b);
+    expect(pids).toEqual([1001, 1002, 1004]);
+    expect(inventory.processes.find((p) => p.pid === 1000)).toBeUndefined();
+    expect(inventory.processes.find((p) => p.pid === 1003)).toBeUndefined();
+  });
+});
+
+describe("resolveShippedApp (#13 #4 version & dev-checkout guard)", () => {
+  let root: string | undefined;
+
+  afterEach(() => {
+    resetShippedAppCache();
+    if (root) rmSync(root, { recursive: true, force: true });
+    root = undefined;
+  });
+
+  function makeFakeApp(baseDir: string, name: string, options: { bundleId?: string; version?: string; standalone?: boolean } = {}): string {
+    const app = join(baseDir, name);
+    mkdirSync(join(app, "Contents/MacOS"), { recursive: true });
+    mkdirSync(join(app, "Contents/Resources"), { recursive: true });
+    const bin = join(app, "Contents/MacOS/LinkShell");
+    writeFileSync(bin, "#!/bin/sh\nexit 0\n");
+    chmodSync(bin, 0o755);
+    writeFileSync(
+      join(app, "Contents/Info.plist"),
+      `<plist><dict><key>CFBundleIdentifier</key><string>${options.bundleId ?? "com.bd.linkshell.host"}</string></dict></plist>`,
+    );
+    if (options.standalone !== false) {
+      writeFileSync(
+        join(app, "Contents/Resources/standalone.json"),
+        JSON.stringify({ version: options.version ?? "0.10.135", cliVersion: options.version ?? "0.10.135" }),
+      );
+    }
+    return app;
+  }
+
+  it("prefers explicit LINKSHELL_APP_BUNDLE first, then local dev build over /Applications/LinkShell.app", () => {
+    root = mkdtempSync(join(tmpdir(), "linkshell-shipped-"));
+    const explicit = makeFakeApp(root, "Explicit.app", { version: "0.10.135" });
+    const devBuilt = makeFakeApp(root, "DevBuilt.app", { standalone: false });
+    const appsInstalled = makeFakeApp(root, "ApplicationsLinkShell.app", { version: "0.11.0" });
+
+    expect(
+      resolveShippedApp({
+        platform: "darwin",
+        arch: "arm64",
+        homeDir: root,
+        env: { HOME: root, LINKSHELL_APP_BUNDLE: explicit },
+        builtAppPath: devBuilt,
+        installedCandidates: [appsInstalled],
+        unpackFallback: () => "/fallback/unpacked.app",
+      }),
+    ).toBe(explicit);
+
+    // Local dev checkout build/LinkShell.app MUST NOT be hijacked by /Applications/LinkShell.app.
+    expect(
+      resolveShippedApp({
+        platform: "darwin",
+        arch: "arm64",
+        homeDir: root,
+        env: { HOME: root },
+        builtAppPath: devBuilt,
+        installedCandidates: [appsInstalled],
+        unpackFallback: () => "/fallback/unpacked.app",
+      }),
+    ).toBe(devBuilt);
+  });
+
+  it("prefers /Applications/LinkShell.app ONLY on default home with valid bundleId and version >= currentVersion", () => {
+    root = mkdtempSync(join(tmpdir(), "linkshell-shipped-"));
+    const appsNew = makeFakeApp(root, "New.app", { version: "0.10.136" });
+    const appsOld = makeFakeApp(root, "Old.app", { version: "0.10.120" });
+    const wrongBundle = makeFakeApp(root, "Impostor.app", { version: "0.11.0", bundleId: "com.other.app" });
+
+    // Valid newer standalone app on default home -> preferred over unpacked archive fallback
+    expect(
+      resolveShippedApp({
+        platform: "darwin",
+        arch: "arm64",
+        homeDir: root,
+        env: { HOME: root },
+        currentVersion: "0.10.135",
+        builtAppPath: "",
+        installedCandidates: [appsNew],
+        unpackFallback: () => "/fallback/unpacked.app",
+      }),
+    ).toBe(appsNew);
+
+    // Custom LINKSHELL_HOME (tests/isolated profile) -> skips /Applications/LinkShell.app
+    expect(
+      resolveShippedApp({
+        platform: "darwin",
+        arch: "arm64",
+        homeDir: root,
+        env: { HOME: root, LINKSHELL_HOME: join(root, "custom-home") },
+        currentVersion: "0.10.135",
+        builtAppPath: "",
+        installedCandidates: [appsNew],
+        unpackFallback: () => "/fallback/unpacked.app",
+      }),
+    ).toBe("/fallback/unpacked.app");
+
+    // Older /Applications/LinkShell.app (0.10.120 < 0.10.135) -> NEVER downgrade a newer npm/brew CLI
+    expect(
+      resolveShippedApp({
+        platform: "darwin",
+        arch: "arm64",
+        homeDir: root,
+        env: { HOME: root },
+        currentVersion: "0.10.135",
+        builtAppPath: "",
+        installedCandidates: [appsOld],
+        unpackFallback: () => "/fallback/unpacked.app",
+      }),
+    ).toBe("/fallback/unpacked.app");
+
+    // Wrong CFBundleIdentifier -> rejected
+    expect(
+      resolveShippedApp({
+        platform: "darwin",
+        arch: "arm64",
+        homeDir: root,
+        env: { HOME: root },
+        currentVersion: "0.10.135",
+        builtAppPath: "",
+        installedCandidates: [wrongBundle],
+        unpackFallback: () => "/fallback/unpacked.app",
+      }),
+    ).toBe("/fallback/unpacked.app");
+  });
+});

@@ -90,25 +90,34 @@ export class Management {
 
   snapshot() { return this.run(["desktop"]); }
 
-  /** Recover updates first; never replace a running or temporarily unreachable host. */
+  /** Recover updates / execute clean-takeover first; then start a stopped host via its owner mode. */
   async startup() {
     try {
-      return await this.run(["desktop", "--action", "startup"], { timeout: 60_000 });
+      return await this.run(["desktop", "--action", "startup"], { timeout: 75_000 });
     } catch (error) {
       if (!(error instanceof Error) || !/Unknown desktop action/i.test(error.message)) throw error;
     }
-    const recovered = await this.run(["desktop", "--action", "recover-update"], { timeout: 45_000 })
+    const recovered = await this.run(["desktop", "--action", "recover-update"], { timeout: 60_000 })
       .catch((error: Error) => { throw new Error(`服务恢复需要处理：${error.message}`); });
     if (recovered.status !== "stopped") return recovered;
     return this.run(["desktop", "--action", "start"], { timeout: 45_000 })
       .catch((error: Error) => { throw new Error(`后台服务启动失败：${error.message}`); });
   }
 
+  /** Honors `hostMode` unless `stopAll` is true (explicit "停止后台服务并退出"). */
+  quitHost(stopAll = false) {
+    return this.run(["desktop", "--action", stopAll ? "quit-all" : "quit-host"], { timeout: 55_000 });
+  }
+
   action(name: string, input?: unknown) {
     const allowed: Record<string, number> = {
       start: 45_000, stop: 45_000, restart: 45_000, logout: 60_000, "connect-gateway": 60_000,
       "account-refresh": 60_000, "set-gateway": 60_000, "set-password": 45_000, "remove-password": 45_000,
-      "prepare-update": 45_000, "recover-update": 45_000, "stop-update-host": 45_000, pair: 30_000, "pair-qr": 30_000,
+      "prepare-update": 60_000, "recover-update": 60_000, "stop-update-host": 45_000,
+      "quit-host": 55_000, "quit-all": 55_000,
+      "install-service": 60_000, "uninstall-service": 60_000, "set-host-mode": 60_000,
+      takeover: 75_000,
+      pair: 30_000, "pair-qr": 30_000,
     };
     if (!(name in allowed)) return Promise.reject(new Error("不支持的操作"));
     return this.run(["desktop", "--action", name], { timeout: allowed[name], input });

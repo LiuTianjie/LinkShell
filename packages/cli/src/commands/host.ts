@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { constants as osConstants, networkInterfaces } from "node:os";
 import { join } from "node:path";
 import {
@@ -24,6 +24,8 @@ export function silenceSqliteWarning(): void {
   }) as typeof process.emitWarning;
 }
 
+export type HostMode = "app" | "service";
+
 export interface HostConfig {
   /** v2 gateway base URL (ws:// or wss://), or "off". Unset: the official gateway once logged in. */
   gateway?: string;
@@ -33,7 +35,81 @@ export interface HostConfig {
   keepAwake?: KeepAwakeMode;
   /** Same-Wi-Fi LAN gateway port configured via `linkshell host --lan`. */
   lanPort?: number;
+  /** Explicit Host lifecycle owner: "app" (Desktop quits Host) or "service" (24/7 OS supervisor). */
+  hostMode?: HostMode;
   [key: string]: unknown;
+}
+
+export interface HostModeStatus {
+  hostMode: HostMode;
+  serviceInstalled: boolean;
+  serviceRunning: boolean;
+}
+
+export function normalizeHostMode(value: unknown): HostMode | undefined {
+  return value === "app" || value === "service" ? value : undefined;
+}
+
+/**
+ * Resolves the authoritative `hostMode` ("app" | "service") for `home`, along with OS service state.
+ * If `config.json` has no `hostMode` yet, infers `"service"` when the home-matching OS service is
+ * installed and enabled, else `"app"`. Optionally persists the inferred mode on first run.
+ */
+export async function resolveHostMode(
+  home = daemon.linkshellDir(),
+  options: {
+    persistInferred?: boolean;
+    getServiceStatus?: (home: string) => Promise<{ installed: boolean; running: boolean; loaded?: boolean; enabled?: boolean } | undefined>;
+  } = {},
+): Promise<HostModeStatus> {
+  const config = readHostConfig(home);
+  const serviceStatus = options.getServiceStatus
+    ? await options.getServiceStatus(home).catch(() => undefined)
+    : await import("./service.js")
+        .then(({ getHomeServiceStatus }) => getHomeServiceStatus({ linkshellHome: home }))
+        .catch(() => undefined);
+
+  const serviceInstalled = Boolean(serviceStatus?.installed);
+  const serviceRunning = Boolean(serviceStatus?.running);
+  const configured = normalizeHostMode(config.hostMode);
+  if (configured) {
+    return { hostMode: configured, serviceInstalled, serviceRunning };
+  }
+
+  const inferred: HostMode =
+    serviceInstalled && serviceStatus?.enabled !== false && (serviceRunning || serviceStatus?.loaded || serviceStatus?.enabled === true)
+      ? "service"
+      : "app";
+
+  if (options.persistInferred) {
+    try {
+      writeHostConfig(home, { ...config, hostMode: inferred });
+    } catch {
+      // Non-fatal if home is read-only or virtual in unit tests.
+    }
+  }
+  return { hostMode: inferred, serviceInstalled, serviceRunning };
+}
+
+/** Explicitly switches `hostMode` between `"app"` (Desktop-owned) and `"service"` (24/7 OS supervisor). */
+export async function setHostMode(
+  mode: HostMode,
+  options: { home?: string; ensureRunning?: boolean; gateway?: string } = {},
+): Promise<HostModeStatus> {
+  const home = options.home ?? daemon.linkshellDir();
+  const { runInstallService, runUninstallService } = await import("./service.js");
+  if (mode === "service") {
+    await runInstallService({ linkshellHome: home, gateway: options.gateway });
+    writeHostConfig(home, { ...readHostConfig(home), hostMode: "service" });
+  } else {
+    const wasRunning = Boolean(daemon.readPid("host")) || Boolean(await withRunningHost(async () => true));
+    await runUninstallService({ linkshellHome: home });
+    writeHostConfig(home, { ...readHostConfig(home), hostMode: "app" });
+    if (options.ensureRunning !== false && wasRunning) {
+      await ensureHostRunning();
+    }
+  }
+  return resolveHostMode(home);
 }
 
 export function parseKeepAwakeOption(raw: string): KeepAwakeMode {
@@ -179,10 +255,112 @@ export function readHostConfig(home: string): HostConfig {
 export function writeHostConfig(home: string, config: HostConfig): void {
   daemon.ensurePrivateDir(home);
   const target = configPath(home);
-  writeFileSync(target, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  const temporary = `${target}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  renameSync(temporary, target);
   if (process.platform !== "win32") {
     try { chmodSync(target, 0o600); } catch {}
   }
+}
+
+const TRANSIENT_HOST_ERROR_CODES = new Set(["EPIPE", "ECONNRESET", "ERR_IPC_CHANNEL_CLOSED"]);
+
+function errorCodeOf(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string" && code) return code;
+  const cause = (error as { cause?: unknown }).cause;
+  return cause && cause !== error ? errorCodeOf(cause) : undefined;
+}
+
+/** Transient socket/pipe errors that must be logged without crashing the Host daemon. */
+export function isTransientHostError(error: unknown): boolean {
+  const code = errorCodeOf(error);
+  return Boolean(code && TRANSIENT_HOST_ERROR_CODES.has(code));
+}
+
+function redactCrashText(text: string): string {
+  return text
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/desktop=[A-Za-z0-9_-]+/g, "desktop=[REDACTED]")
+    .replace(/\b[a-f0-9]{64}\b/gi, "[REDACTED_HEX64]");
+}
+
+/** Atomically writes `<home>/host-crash.json` (`0600`) for post-mortem diagnostics and `support-bundle`. */
+export function writeHostCrashRecord(home: string, error: unknown, version: string): string {
+  daemon.ensurePrivateDir(home);
+  const target = join(home, "host-crash.json");
+  const err = error instanceof Error ? error : new Error(String(error));
+  const payload = {
+    ts: new Date().toISOString(),
+    pid: process.pid,
+    version,
+    platform: process.platform,
+    arch: process.arch,
+    name: err.name,
+    code: errorCodeOf(error) ?? null,
+    message: redactCrashText(err.message),
+    stack: err.stack ? redactCrashText(err.stack) : undefined,
+  };
+  const temporary = `${target}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+  renameSync(temporary, target);
+  if (process.platform !== "win32") {
+    try { chmodSync(target, 0o600); } catch {}
+  }
+  return target;
+}
+
+export interface UncaughtExceptionPolicyDeps {
+  home: string;
+  version: string;
+  log: (message: string) => void;
+  gracefulClose: () => Promise<void>;
+  cleanupPid?: () => void;
+  exit?: (code: number) => void;
+  forceExitMs?: number;
+}
+
+/**
+ * Pillar 3.1 Host `uncaughtException` policy:
+ * - Transient socket/pipe errors (`EPIPE`, `ECONNRESET`, `ERR_IPC_CHANNEL_CLOSED`): log and keep running.
+ * - Fatal throws: log stack, write `<home>/host-crash.json` (`0600`), trigger bounded graceful shutdown,
+ *   and enforce a hard 3s `process.exit(1)` (`.unref()`) so `launchd`/`systemd`/Desktop cleanly restarts Host.
+ */
+export function createUncaughtExceptionHandler(deps: UncaughtExceptionPolicyDeps): (error: unknown) => void {
+  let fatalInProgress = false;
+  const exit = deps.exit ?? ((code: number) => process.exit(code));
+  const cleanupPid = deps.cleanupPid ?? (() => daemon.removePid("host"));
+  const forceExitMs = deps.forceExitMs ?? 3_000;
+
+  return (error: unknown) => {
+    const err = error instanceof Error ? error : new Error(String(error));
+    if (isTransientHostError(error)) {
+      deps.log(`[host] transient uncaught (${errorCodeOf(error)}): ${err.message}`);
+      return;
+    }
+    deps.log(`[host] fatal uncaught exception: ${err.stack ?? err.message}`);
+    if (fatalInProgress) return;
+    fatalInProgress = true;
+    try {
+      writeHostCrashRecord(deps.home, err, deps.version);
+    } catch (writeError) {
+      deps.log(`[host] failed to write host-crash.json: ${writeError instanceof Error ? writeError.message : String(writeError)}`);
+    }
+    const forceTimer = setTimeout(() => {
+      deps.log(`[host] fatal shutdown timed out after ${forceExitMs}ms; forcing exit(1)`);
+      try { cleanupPid(); } catch {}
+      exit(1);
+    }, forceExitMs);
+    forceTimer.unref();
+    void deps.gracefulClose()
+      .catch(() => {})
+      .finally(() => {
+        clearTimeout(forceTimer);
+        try { cleanupPid(); } catch {}
+        exit(1);
+      });
+  };
 }
 
 /** The host keeps its state in node:sqlite, unflagged from Node 22.13. */
@@ -208,9 +386,21 @@ async function loadHost() {
 
 /** Runs the host in this process until SIGINT/SIGTERM/SIGHUP. */
 export async function runHostForeground(version: string): Promise<void> {
+  process.env.LINKSHELL_HOST_VERSION = version;
   const host = await loadHost();
+  const home = host.defaultHome();
+  daemon.ensurePrivateDir(home);
   const log = (message: string) => process.stderr.write(`${new Date().toISOString()} ${message}\n`);
-  process.on("uncaughtException", (error) => log(`[host] uncaught: ${error.stack ?? error.message}`));
+  let gracefulStop: (() => Promise<void>) | undefined;
+  const onUncaught = createUncaughtExceptionHandler({
+    home,
+    version,
+    log,
+    gracefulClose: async () => {
+      if (gracefulStop) await gracefulStop();
+    },
+  });
+  process.on("uncaughtException", onUncaught);
   process.on("unhandledRejection", (reason) =>
     log(`[host] unhandled rejection: ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}`),
   );
@@ -219,8 +409,6 @@ export async function runHostForeground(version: string): Promise<void> {
   const env = process.env.LINKSHELL_ENV_FROM_TERMINAL === "1" ? process.env : await host.resolveLoginShellEnv(undefined, log);
   const adapter = process.env.LINKSHELL_CLAUDE_ADAPTER;
   const devPort = process.env.LINKSHELL_DEV_PORT ? Number(process.env.LINKSHELL_DEV_PORT) : undefined;
-  const home = host.defaultHome();
-  daemon.ensurePrivateDir(home);
   const stopLogRotation = daemon.startPeriodicLogRotation(daemon.getLogFile("host"));
 
   let shutdownRequested = false;
@@ -229,7 +417,11 @@ export async function runHostForeground(version: string): Promise<void> {
   const running = await host.startHost({
     version,
     backgroundAgentStartup: true,
-    onListening: (port) => { daemon.savePid("host", process.pid); daemon.saveHostLaunch(process.pid, port); },
+    onListening: (port) => {
+      daemon.savePid("host", process.pid);
+      daemon.saveHostLaunch(process.pid, port);
+      daemon.clearHostLaunchState(home);
+    },
     env,
     log,
     shutdown: () => { if (requestShutdown) requestShutdown(); else earlyShutdown = true; },
@@ -245,6 +437,10 @@ export async function runHostForeground(version: string): Promise<void> {
     claudeCommand: process.env.LINKSHELL_CLAUDE_COMMAND || undefined,
     claudeAdapter: adapter ? { command: adapter, args: [] } : undefined,
   });
+  gracefulStop = async () => {
+    stopLogRotation();
+    await running.stop();
+  };
   log(`[host] LinkShell host ${version} listening on ${running.paths.hostSocket}`);
   if (devPort !== undefined) log(`[host] development API on ws://127.0.0.1:${running.server.tcpAddress() ?? devPort} (loopback only)`);
   const shutdown = async () => {
@@ -295,7 +491,31 @@ async function startOrJoinHost(env?: NodeJS.ProcessEnv): Promise<string> {
   throw new Error(`LinkShell host did not start; see ${daemon.getLogFile("host")}`);
 }
 
-/** Stops the host cleanly via its OS service manager (systemd/launchd) if supervised, else via daemon PID. */
+/**
+ * Starts the host cleanly via its OS service manager (`launchd` / `systemd` / Task Scheduler) when
+ * in `service` mode and the service is installed for this home, otherwise starts a background daemon.
+ */
+export async function startHost(env?: NodeJS.ProcessEnv): Promise<{ managed: boolean; socket: string }> {
+  const host = await loadHost();
+  const { hostSocket } = host.hostPaths();
+  const home = daemon.linkshellDir();
+  if (await host.isHostRunning(hostSocket)) {
+    const mode = await resolveHostMode(home);
+    return { managed: mode.hostMode === "service" && mode.serviceInstalled, socket: hostSocket };
+  }
+  const mode = await resolveHostMode(home);
+  if (mode.hostMode === "service" && mode.serviceInstalled) {
+    const { startManagedHostService } = await import("./service.js");
+    const outcome = await startManagedHostService({ linkshellHome: home, waitTimeoutMs: 25_000 });
+    if (outcome === "started") {
+      return { managed: true, socket: hostSocket };
+    }
+  }
+  const socket = await ensureHostRunning(env);
+  return { managed: false, socket };
+}
+
+/** Stops the host cleanly via its OS service manager (systemd/launchd/schtasks) if supervised, else via daemon PID. */
 export async function stopHost(): Promise<{ stopped: boolean; managed: boolean }> {
   try {
     const { stopManagedHostService } = await import("./service.js");
@@ -317,13 +537,14 @@ export async function stopHost(): Promise<{ stopped: boolean; managed: boolean }
   return { stopped, managed: false };
 }
 
-/** Restarts the host cleanly (service-aware on systemd/launchd; preserves host-launch.json env for daemon mode). */
+/** Restarts the host cleanly (service-aware on systemd/launchd/schtasks; preserves host-launch.json env for daemon mode). */
 export async function restartHost(): Promise<{ managed: boolean; socket: string }> {
   const host = await loadHost();
   const { hostSocket } = host.hostPaths();
+  const home = daemon.linkshellDir();
   try {
     const { restartManagedHostService } = await import("./service.js");
-    const outcome = await restartManagedHostService({ linkshellHome: daemon.linkshellDir() });
+    const outcome = await restartManagedHostService({ linkshellHome: home });
     if (outcome === "restarted") {
       return { managed: true, socket: hostSocket };
     }
@@ -339,6 +560,12 @@ export async function restartHost(): Promise<{ managed: boolean; socket: string 
   const env = { ...process.env, ...savedEnv };
   if (pid) {
     await daemon.stopDaemonAndWait("host", 30_000, pid);
+  }
+  const mode = await resolveHostMode(home);
+  if (mode.hostMode === "service" && mode.serviceInstalled) {
+    const { startManagedHostService } = await import("./service.js");
+    const started = await startManagedHostService({ linkshellHome: home, waitTimeoutMs: 25_000 });
+    if (started === "started") return { managed: true, socket: hostSocket };
   }
   const socket = await ensureHostRunning(env);
   return { managed: false, socket };
@@ -724,6 +951,35 @@ export function waitForKey(stdin: TtyReadable = process.stdin as TtyReadable): P
   });
 }
 
+export interface ShimYieldController {
+  readonly yielded: boolean;
+  reset(): void;
+  onYield(targetSessionId: string, killChild: () => void): void;
+  onYieldCancel(targetSessionId: string): void;
+}
+
+/**
+ * Tracks Claude desktop shim yield state. If Host `desktop.yield` times out (`handoff_timeout`)
+ * while the TUI ignored SIGTERM, `desktop.yieldCancel` resets `yielded = false` so a later normal
+ * TUI exit never falsely enters remote-handoff mode.
+ */
+export function createShimYieldController(sessionId: string): ShimYieldController {
+  let yielded = false;
+  return {
+    get yielded() { return yielded; },
+    reset() { yielded = false; },
+    onYield(targetSessionId: string, killChild: () => void) {
+      if (targetSessionId !== sessionId) return;
+      yielded = true;
+      killChild();
+    },
+    onYieldCancel(targetSessionId: string) {
+      if (targetSessionId !== sessionId) return;
+      yielded = false;
+    },
+  };
+}
+
 /**
  * `linkshell <agent> [args…]`: starts the agent's native UI attached to the
  * host, so the same session is live on the desktop and on every paired device.
@@ -753,22 +1009,23 @@ export async function runAgentShim(agent: string, args: string[]): Promise<void>
   }
 
   const sessionId = launch.sessionId;
+  const yieldState = createShimYieldController(sessionId);
   let child: ChildProcess | undefined;
-  let yielded: boolean;
   let showingRemote = false;
   client.on("desktop.yield", ({ sessionId: target }) => {
-    if (target !== sessionId) return;
-    yielded = true;
-    child?.kill("SIGTERM");
+    yieldState.onYield(target, () => { child?.kill("SIGTERM"); });
+  });
+  client.on("desktop.yieldCancel", ({ sessionId: target }) => {
+    yieldState.onYieldCancel(target);
   });
   client.on("desktop.remoteActivity", ({ sessionId: target, line }) => {
     if (target === sessionId && showingRemote) process.stdout.write(`${line}\n`);
   });
 
   for (;;) {
-    yielded = false;
+    yieldState.reset();
     const code = await runChild(launch, env, (spawned) => (child = spawned));
-    if (!yielded) {
+    if (!yieldState.yielded) {
       // The user quit the TUI: the session stays available on every device.
       client.close();
       process.exit(code);

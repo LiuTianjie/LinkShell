@@ -10,9 +10,23 @@ import AppKit
 @MainActor final class MenuBar: NSObject, NSApplicationDelegate {
   private let link: Link
   private var item: NSStatusItem!
+  private var termSource: DispatchSourceSignal?
 
   private init(link: Link) {
     self.link = link
+  }
+
+  /// Dynamic quit menu entries matching Pillar 2.1 `hostMode: "app" | "service"` semantics.
+  static func hostModeQuitEntries(hostMode: String) -> [[String: Any]] {
+    if hostMode == "service" {
+      return [
+        ["id": "quit", "label": "退出桌面窗口（保持后台服务运行）"],
+        ["id": "quit-all", "label": "停止后台服务并退出"],
+      ]
+    }
+    return [
+      ["id": "quit", "label": "退出 LinkShell"],
+    ]
   }
 
   static func run(link: Link) -> Never {
@@ -25,6 +39,11 @@ import AppKit
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    signal(SIGTERM, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    source.setEventHandler { exit(0) }
+    source.resume()
+    termSource = source
     link.read(each: { [weak self] message in self?.handle(message) }, end: { exit(0) })
   }
 
@@ -35,7 +54,11 @@ import AppKit
   }
 
   private func handle(_ message: [String: Any]) {
-    guard message["t"] as? String == "menu" else { return }
+    let type = message["t"] as? String
+    if type == "shutdown" {
+      exit(0)
+    }
+    guard type == "menu" else { return }
     // Connection alone is not ownership: the window rejects duplicate/late helpers by EOF.
     if item == nil {
       MenuBar.placeFirstTime()

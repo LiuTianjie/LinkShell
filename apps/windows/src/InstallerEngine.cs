@@ -61,7 +61,12 @@ namespace LinkShell.Windows {
                 enterCommit();
                 Report(progress, 88, replacing ? "准备更新后台服务" : "写入应用", replacing ? "保存服务状态、机器身份和设备配对…" : "正在写入 LinkShell…");
                 try {
-                    if (replacing) { prepared = true; runCli(Destination, "prepare-update"); MoveBundle(Destination, backup); }
+                    if (replacing) {
+                        prepared = true;
+                        runCli(Destination, "prepare-update");
+                        ReleaseTargetHelpers(Destination);
+                        MoveBundle(Destination, backup);
+                    }
                     Directory.CreateDirectory(Path.GetDirectoryName(Destination));
                     MoveBundle(scratch, Destination);
                     Report(progress, 94, "恢复后台服务", replacing ? "检查服务恢复与配对信息…" : "正在完成安装…");
@@ -72,6 +77,7 @@ namespace LinkShell.Windows {
                         if (Directory.Exists(backup)) {
                             if (Directory.Exists(Destination)) {
                                 runCli(Destination, "stop-update-host");
+                                ReleaseTargetHelpers(Destination);
                                 MoveBundle(Destination, Destination + ".failed-" + Guid.NewGuid().ToString("N"));
                             }
                             MoveBundle(backup, Destination);
@@ -192,6 +198,45 @@ namespace LinkShell.Windows {
             return null;
         }
 
+        static bool IsProtectedScreenServicePath(string imagePath) {
+            if (String.IsNullOrEmpty(imagePath)) return false;
+            string normalized = imagePath.Replace('/', '\\');
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            if (!String.IsNullOrEmpty(programFiles)) {
+                string protectedBinary = Path.Combine(programFiles, "LinkShell", "ScreenService", "LinkShell.Screen.exe");
+                if (String.Equals(normalized, protectedBinary, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return normalized.IndexOf(@"\LinkShell\ScreenService\LinkShell.Screen.exe", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// Sweeps any remaining user-session helper processes locked inside <paramref name="root"/>
+        /// right before bundle replacement, while strictly excluding the elevated LocalSystem ScreenService.
+        /// </summary>
+        static void ReleaseTargetHelpers(string root) {
+            string normalizedRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            int selfPid = Process.GetCurrentProcess().Id;
+            string[] names = new[] { "LinkShell.Media", "LinkShell.Screen", "node" };
+            foreach (string name in names) {
+                foreach (var process in Process.GetProcessesByName(name)) {
+                    try {
+                        if (process.Id == selfPid || process.HasExited) continue;
+                        string imagePath = TryQueryProcessPath(process);
+                        if (String.IsNullOrEmpty(imagePath) || IsProtectedScreenServicePath(imagePath)) continue;
+                        string fullImage = Path.GetFullPath(imagePath);
+                        if (!fullImage.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!process.WaitForExit(1500)) {
+                            try { process.Kill(); process.WaitForExit(3000); }
+                            catch (Win32Exception) { }
+                            catch (InvalidOperationException) { }
+                        }
+                    } catch (Win32Exception) {
+                    } catch (InvalidOperationException) {
+                    } finally { process.Dispose(); }
+                }
+            }
+        }
+
         static void CheckRunning(string root) {
             string target = Path.GetFullPath(Path.Combine(root, "LinkShell.exe"));
             foreach (var process in Process.GetProcessesByName("LinkShell")) {
@@ -276,7 +321,7 @@ namespace LinkShell.Windows {
             if (home != null) start.EnvironmentVariables["LINKSHELL_HOME"] = home;
             using (var child = Process.Start(start)) {
                 var output = child.StandardOutput.ReadToEndAsync(); var errors = child.StandardError.ReadToEndAsync();
-                if (!child.WaitForExit(60000)) { child.Kill(); child.WaitForExit(); throw new TimeoutException("停止或恢复后台服务超时，请检查服务状态。"); }
+                if (!child.WaitForExit(90000)) { child.Kill(); child.WaitForExit(); throw new TimeoutException("停止或恢复后台服务超时，请检查服务状态。"); }
                 if (child.ExitCode != 0) throw new IOException(output.Result + errors.Result);
             }
         }

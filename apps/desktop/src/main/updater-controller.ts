@@ -37,7 +37,7 @@ export interface UpdaterDeps {
   getLocale: () => MainLocale;
   t: (key: MainKey, params?: Record<string, string | number>) => string;
   getNative: () => NativeModule | undefined;
-  runHostAction: (name: string) => Promise<unknown>;
+  runHostAction: (name: string, input?: unknown) => Promise<unknown>;
   send: (name: string, detail: unknown) => void;
   noteUpdate: (name: string, version?: unknown) => void;
   getUpdateAvailable: () => string | undefined;
@@ -176,11 +176,15 @@ export class UpdaterController {
     const native = this.deps.getNative();
     if (!native || !runtime.standalone) return;
     const prepare = macUpdatePreparation({
-      prepare: async () => {
+      prepare: async (options) => {
         await this.deps.flush().catch(() => undefined);
         this.deps.rememberBounds();
         await settings.save();
-        return this.deps.runHostAction("prepare-update");
+        const targetVersion = this.macUpdate.version || this.deps.getUpdateAvailable();
+        return this.deps.runHostAction("prepare-update", {
+          ...(targetVersion ? { targetVersion } : {}),
+          ...(options?.force ? { force: true } : {}),
+        });
       },
       recover: () => this.deps.runHostAction("recover-update"),
       resume: () => { this.relaunching = true; this.deps.getNative()?.updaterPrepared(); },
@@ -199,7 +203,8 @@ export class UpdaterController {
     native.updaterStart({
       event: (name, detail) => {
         if (name === "prepare") {
-          void prepare();
+          // User explicitly confirmed install via Sparkle: pass force so stale/stuck markers self-heal.
+          void prepare({ force: true });
           return;
         }
         if (name === "recover") {

@@ -158,10 +158,20 @@ import Sparkle
     updater.checkForUpdates()
   }
 
+  /// Clean-takeover CLI arguments for Sparkle preparation & post-update recovery.
+  nonisolated static func prepareCommandArgs() -> [String] { ["desktop", "--action", "prepare-update"] }
+  nonisolated static func recoverCommandArgs() -> [String] { ["desktop", "--action", "recover-update"] }
+  nonisolated static func prepareInputData(targetVersion: String?, force: Bool = true) -> Data? {
+    var payload: [String: Any] = [:]
+    if let targetVersion, !targetVersion.isEmpty { payload["targetVersion"] = targetVersion }
+    if force { payload["force"] = true }
+    return try? JSONSerialization.data(withJSONObject: payload)
+  }
+
   func recover() async {
     guard DesktopRuntime.bundled else { return }
     do {
-      _ = try await Task.detached { try DesktopCommand.run(["desktop", "--action", "recover-update"], timeout: 45) }.value
+      _ = try await Task.detached { try DesktopCommand.run(Self.recoverCommandArgs(), timeout: 60) }.value
       model?.recoveryProblem = nil
     } catch { model?.recoveryProblem = "服务恢复需要处理：\(error.localizedDescription)" }
     model?.busy = false
@@ -200,8 +210,10 @@ import Sparkle
     defer { preparing = false }
     model?.busy = true
     model?.updateMessage = "正在安装，LinkShell 将重新打开…"
+    let targetVersion = model?.latest
+    let input = Self.prepareInputData(targetVersion: targetVersion, force: true)
     do {
-      _ = try await Task.detached { try DesktopCommand.run(["desktop", "--action", "prepare-update"], timeout: 45) }.value
+      _ = try await Task.detached { try DesktopCommand.run(Self.prepareCommandArgs(), timeout: 60, input: input) }.value
       guard let resume = waiting else { await recover(); return }
       waiting = nil; prepared = true
       resume()

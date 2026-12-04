@@ -76,16 +76,22 @@ export class HostControlWatcher {
     }
   }
 
-  /** Re-queries the live Host immediately, or wakes a sleeping reconnect timer right after start/restart. */
-  nudge(): void {
+  /** Re-queries the live Host immediately, or wakes/reopens the socket right after start, restart, or takeover. */
+  nudge(forceReconnect = false): void {
     if (!this.active) return;
-    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+    if (!forceReconnect && this.socket && this.socket.readyState === WebSocket.OPEN) {
       this.requestRefresh(this.socket);
       return;
     }
     clearTimeout(this.retryTimer);
     this.retryTimer = undefined;
     this.attempt = 0;
+    if (this.socket && (forceReconnect || this.socket.readyState !== WebSocket.OPEN)) {
+      const stale = this.socket;
+      this.socket = undefined;
+      this.upstreams.delete(stale);
+      stale.terminate();
+    }
     if (!this.socket) this.connect();
   }
 

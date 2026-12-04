@@ -1,62 +1,157 @@
 import { createRequire } from "node:module";
 import { loadAuth } from "../auth.js";
 import { refreshMembership } from "../pro-membership.js";
-import { linkshellDir, readHostLaunch, readPid, stopDaemonAndWait } from "../utils/daemon.js";
-import { gatewayChoice } from "./desktop.js";
+import { isHostStarting, linkshellDir, readPid } from "../utils/daemon.js";
+import { executeCleanTakeover } from "../utils/takeover.js";
 import { prepareDesktopUpdate, recoverDesktopUpdate, stopDesktopUpdateHost } from "./desktop-update.js";
 import {
-  ensureHostRunning,
   followAccountGateway,
+  joinGatewayAfterLogin,
+  normalizeHostMode,
   readHostConfig,
   refreshGateway,
+  resolveHostMode,
+  restartHost,
+  setHostMode,
+  startHost,
+  stopHost,
   withRunningHost,
   writeHostConfig,
 } from "./host.js";
+import { runLogin } from "./login.js";
+import { runLogout } from "./logout.js";
 import { applyAccessPassword } from "./password.js";
+import {
+  loginWithOAuth,
+  loginWithPassword,
+  OAUTH_PROVIDERS,
+  openInBrowser,
+  type OAuthProvider,
+} from "./sign-in.js";
 
 export type DesktopSidecarActionResult =
   | { kind: "snapshot" }
   | { kind: "json"; payload: unknown };
 
+export interface DesktopActionHooks {
+  onAuthorize?: (provider: OAuthProvider, url: string) => void;
+  stderr?: (line: string) => void;
+}
+
 /**
- * Runs desktop management actions in-process inside the warm Workspace Sidecar,
- * eliminating per-click Node CLI cold starts (and Windows Defender scan latency).
+ * The gateway the window chose: `off`, or the address of one's own (ws, wss, http or https; the
+ * host speaks WebSocket to either). The official one is `connect-gateway`.
+ */
+export function gatewayChoice(raw: unknown): string {
+  if (raw === "off") return "off";
+  if (typeof raw !== "string" || !raw.trim() || raw.length > 2048) throw new Error("请输入网关地址");
+  let url: URL;
+  try { url = new URL(raw.trim()); } catch { throw new Error("网关地址格式不正确，例如 wss://gateway.example.com"); }
+  if (!["ws:", "wss:", "http:", "https:"].includes(url.protocol) || !url.hostname) {
+    throw new Error("网关地址需要以 wss://、ws://、https:// 或 http:// 开头");
+  }
+  if (url.username || url.password) throw new Error("网关地址里不能带用户名或密码");
+  return url.toString().replace(/\/+$/, "");
+}
+
+async function stopHostAndSweepOrphans(stderr: (line: string) => void): Promise<void> {
+  await stopHost();
+  if (readPid("host") || await withRunningHost(async () => true)) {
+    throw new Error("本机服务尚未停止");
+  }
+  const { hostPaths, reapOrphans } = await import("@linkshell/host");
+  await reapOrphans(hostPaths().runDir, stderr);
+}
+
+/**
+ * Single source of truth for desktop management actions — invoked both in-process by the warm
+ * Workspace Sidecar and by the thin `linkshell desktop` CLI dispatcher.
+ *
+ * All start/stop/restart actions delegate to OS-service-aware `startHost`/`stopHost`/`restartHost`
+ * and respect `hostMode: "app" | "service"`.
  */
 export async function runDesktopSidecarAction(
   version: string,
   name: string,
   input: Record<string, unknown> = {},
+  hooks: DesktopActionHooks = {},
 ): Promise<DesktopSidecarActionResult> {
+  const home = linkshellDir();
+  const stderr = hooks.stderr ?? ((line: string) => { process.stderr.write(`${line}\n`); });
+
   switch (name) {
     case "startup": {
       try { await recoverDesktopUpdate(version); }
       catch (error) { throw new Error(`服务恢复需要处理：${error instanceof Error ? error.message : String(error)}`, { cause: error }); }
+      await resolveHostMode(home, { persistInferred: true }).catch(() => undefined);
       const running = await withRunningHost(async (client) => {
         await client.call("machine.info", {}, 5_000);
         return true;
       }).catch(() => false);
-      if (!running && !readPid("host")) {
-        try { await ensureHostRunning(); }
+      const pid = readPid("host");
+      if (!running && !pid && !isHostStarting(home)) {
+        try { await startHost(); }
         catch (error) { throw new Error(`后台服务启动失败：${error instanceof Error ? error.message : String(error)}`, { cause: error }); }
       }
       return { kind: "snapshot" };
     }
     case "start":
-      await ensureHostRunning();
+      await startHost();
       return { kind: "snapshot" };
     case "stop":
-    case "restart": {
-      const pid = readPid("host");
-      const env = { ...process.env, ...(pid ? readHostLaunch(pid) : {}) };
-      await stopDaemonAndWait("host", 30_000, pid ?? undefined);
-      if (name === "restart") await ensureHostRunning(env);
+      await stopHost();
       return { kind: "snapshot" };
+    case "restart":
+      await restartHost();
+      return { kind: "snapshot" };
+    case "quit-host": {
+      // Honor explicit `hostMode`:
+      // - "service": OS supervisor owns the 24/7 Host; quitting the desktop window keeps Host running.
+      // - "app": Desktop app owns Host; quitting stops Host and reaps orphans.
+      const modeStatus = await resolveHostMode(home);
+      if (modeStatus.hostMode === "service") {
+        return { kind: "json", payload: { status: "running", hostMode: "service", keptRunning: true } };
+      }
+      await stopHostAndSweepOrphans(stderr);
+      return { kind: "json", payload: { status: "stopped", hostMode: "app" } };
+    }
+    case "quit-all": {
+      // Explicit tray/menu action ("停止后台服务并退出"): stops Host even in `service` mode via OS supervisor.
+      const modeStatus = await resolveHostMode(home);
+      await stopHostAndSweepOrphans(stderr);
+      return { kind: "json", payload: { status: "stopped", hostMode: modeStatus.hostMode } };
+    }
+    case "install-service": {
+      const gateway = typeof input.gateway === "string" ? input.gateway : undefined;
+      await setHostMode("service", { home, gateway });
+      return { kind: "snapshot" };
+    }
+    case "uninstall-service": {
+      await setHostMode("app", { home, ensureRunning: input.ensureRunning !== false });
+      return { kind: "snapshot" };
+    }
+    case "set-host-mode": {
+      const mode = normalizeHostMode(input.mode);
+      if (!mode) throw new Error("无效的服务运行模式（仅支持 app 或 service）");
+      await setHostMode(mode, { home, ensureRunning: input.ensureRunning !== false });
+      return { kind: "snapshot" };
+    }
+    case "takeover": {
+      const report = await executeCleanTakeover({
+        home,
+        expectedVersion: version,
+        reason: "manual",
+      });
+      return { kind: "json", payload: report };
     }
     case "recover-update":
       await recoverDesktopUpdate(version);
       return { kind: "snapshot" };
     case "prepare-update":
-      await prepareDesktopUpdate();
+      await prepareDesktopUpdate({
+        targetVersion: typeof input.targetVersion === "string" ? input.targetVersion : undefined,
+        force: input.force === true,
+      });
       return { kind: "snapshot" };
     case "stop-update-host":
       await stopDesktopUpdateHost();
@@ -64,21 +159,53 @@ export async function runDesktopSidecarAction(
     case "account-refresh":
       await followAccountGateway((await refreshMembership()).plan);
       return { kind: "snapshot" };
+    case "login": {
+      const result = await runLogin();
+      if (!result) throw new Error("登录未完成或已超时，请重试。");
+      await joinGatewayAfterLogin(result.plan);
+      return { kind: "snapshot" };
+    }
+    case "login-password": {
+      const email = input.email;
+      const password = input.password;
+      if (typeof email !== "string" || typeof password !== "string" || !email.trim() || !password) {
+        throw new Error("请输入邮箱和密码。");
+      }
+      const result = await loginWithPassword({ email, password });
+      await joinGatewayAfterLogin(result.plan);
+      return { kind: "snapshot" };
+    }
+    case "login-oauth": {
+      const provider = input.provider as OAuthProvider;
+      if (!OAUTH_PROVIDERS.includes(provider)) throw new Error("不支持的登录方式");
+      const result = await loginWithOAuth({
+        provider,
+        open: (url) => {
+          hooks.onAuthorize?.(provider, url);
+          openInBrowser(url);
+        },
+      });
+      await joinGatewayAfterLogin(result.plan);
+      return { kind: "snapshot" };
+    }
+    case "logout":
+      await runLogout();
+      return { kind: "snapshot" };
     case "connect-gateway": {
       if (!loadAuth()?.userId) throw new Error("请先登录账号。");
       if (process.env.LINKSHELL_GATEWAY) throw new Error("网关由启动环境指定，请移除 LINKSHELL_GATEWAY 后重新打开 App。");
-      const config = readHostConfig(linkshellDir());
+      const config = readHostConfig(home);
       delete config.gateway;
-      writeHostConfig(linkshellDir(), config);
-      await ensureHostRunning();
+      writeHostConfig(home, config);
+      await startHost();
       await refreshGateway(15_000);
       return { kind: "snapshot" };
     }
     case "set-gateway": {
       if (process.env.LINKSHELL_GATEWAY) throw new Error("网关由启动环境指定，请移除 LINKSHELL_GATEWAY 后重新打开 App。");
       const gateway = gatewayChoice(input.gateway);
-      writeHostConfig(linkshellDir(), { ...readHostConfig(linkshellDir()), gateway });
-      await ensureHostRunning();
+      writeHostConfig(home, { ...readHostConfig(home), gateway });
+      await startHost();
       await refreshGateway(15_000);
       return { kind: "snapshot" };
     }
@@ -104,12 +231,13 @@ export async function runDesktopSidecarAction(
       });
       if (!result) throw new Error("请先启动本机服务");
       if (name === "pair-qr") {
+        // Reuse the encoder already shipped for terminal pairing; the desktop draws the matrix.
         const require = createRequire(import.meta.url);
         const QRCode = require("qrcode-terminal/vendor/QRCode") as new (
           type: number,
           level: number,
         ) => { addData(text: string): void; make(): void; modules: boolean[][] };
-        const qr = new QRCode(-1, 0);
+        const qr = new QRCode(-1, 0); // M error correction, matching the Mac pairing card.
         qr.addData(result.link);
         qr.make();
         return { kind: "json", payload: { ...result, qr: qr.modules } };
@@ -129,6 +257,6 @@ export async function runDesktopSidecarAction(
       return { kind: "json", payload: result };
     }
     default:
-      throw new Error("不支持的操作");
+      throw new Error("Unknown desktop action");
   }
 }

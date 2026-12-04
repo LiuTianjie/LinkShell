@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { posix, win32 } from "node:path";
 import { stdoutStyle } from "../utils/format.js";
@@ -48,6 +48,7 @@ export interface ServiceContext {
   entryScript: string;
   pathEnv?: string;
   gateway?: string;
+  appBundle?: string;
 }
 
 export interface InstallServicePlan {
@@ -210,7 +211,8 @@ export function resolveServiceContext(options: ServiceContextOptions = {}): Serv
     throw new Error("Could not resolve LinkShell CLI entry script path.");
   }
   // Resolve symlinks only for standalone app bundles; package-manager bin symlinks stay valid across upgrades.
-  const entryScript = !options.entryScript && standaloneBundle(rawEntry) ? realpathSync(rawEntry) : pathApi.resolve(rawEntry);
+  const bundle = !options.entryScript ? standaloneBundle(rawEntry) : undefined;
+  const entryScript = bundle ? realpathSync(rawEntry) : pathApi.resolve(rawEntry);
   const execArgv =
     options.execArgv !== undefined
       ? [...options.execArgv]
@@ -229,6 +231,7 @@ export function resolveServiceContext(options: ServiceContextOptions = {}): Serv
     entryScript,
     pathEnv: env.PATH?.trim() || undefined,
     gateway: normalizeGatewayOption(options.gateway),
+    ...(bundle ? { appBundle: bundle } : {}),
   };
 }
 
@@ -303,6 +306,9 @@ function buildServiceEnvironment(ctx: ServiceContext, includeGateway = true): Re
   }
   if (includeGateway && ctx.gateway !== undefined) {
     env.LINKSHELL_GATEWAY = ctx.gateway;
+  }
+  if (ctx.appBundle) {
+    env.LINKSHELL_APP_BUNDLE = ctx.appBundle;
   }
   return env;
 }
@@ -867,6 +873,40 @@ async function ensureLinuxLingerAndReport(
   };
 }
 
+function writeServiceFileAtomic(fsImpl: ServiceFs, filePath: string, content: string, mode: number): void {
+  if (fsImpl !== DEFAULT_FS) {
+    fsImpl.writeFileSync(filePath, content, { mode });
+    return;
+  }
+  const temporary = `${filePath}.${process.pid}.tmp`;
+  writeFileSync(temporary, content, { mode });
+  renameSync(temporary, filePath);
+}
+
+function persistHostModeConfig(linkshellHome: string, mode: "app" | "service", fsImpl: ServiceFs): void {
+  if (fsImpl !== DEFAULT_FS) return;
+  try {
+    mkdirSync(linkshellHome, { recursive: true, mode: 0o700 });
+    const configPath = (process.platform === "win32" ? win32 : posix).join(linkshellHome, "config.json");
+    let existing: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(readFileSync(configPath, "utf8")) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>;
+      }
+    } catch {}
+    const next = { ...existing, hostMode: mode };
+    const temporary = `${configPath}.${process.pid}.tmp`;
+    writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    renameSync(temporary, configPath);
+    if (process.platform !== "win32") {
+      try { chmodSync(configPath, 0o600); } catch {}
+    }
+  } catch {
+    // Non-fatal: config persistence must not block service management.
+  }
+}
+
 export async function runInstallService(
   options: ServiceContextOptions & { dryRun?: boolean } = {},
   deps: ServiceDeps = {},
@@ -903,7 +943,7 @@ export async function runInstallService(
   if (plan.platform !== "win32" && fsImpl === DEFAULT_FS) {
     try { chmodSync(plan.linkshellHome, 0o700); } catch {}
   }
-  fsImpl.writeFileSync(plan.filePath, plan.fileContent, { mode: plan.fileMode });
+  writeServiceFileAtomic(fsImpl, plan.filePath, plan.fileContent, plan.fileMode);
 
   let lingerNote: { lingerEnabled?: boolean; banner?: string } = {};
 
@@ -944,6 +984,8 @@ export async function runInstallService(
       await runServiceCommand(runner, cmd);
     }
   }
+
+  persistHostModeConfig(plan.linkshellHome, "service", fsImpl);
 
   stdout(
     [
@@ -996,6 +1038,8 @@ export async function runUninstallService(
     await runServiceCommand(runner, cmd);
   }
 
+  persistHostModeConfig(resolveServiceContext(options).linkshellHome, "app", fsImpl);
+
   stdout(
     hadFile
       ? `\n  ${style.green("✓")} Uninstalled LinkShell host service (${plan.serviceName})\n\n`
@@ -1039,7 +1083,7 @@ export async function runInstallGatewayService(
   if (fsImpl === DEFAULT_FS) {
     try { chmodSync(plan.linkshellHome, 0o700); } catch {}
   }
-  fsImpl.writeFileSync(plan.filePath, plan.fileContent, { mode: plan.fileMode });
+  writeServiceFileAtomic(fsImpl, plan.filePath, plan.fileContent, plan.fileMode);
 
   let lingerNote: { lingerEnabled?: boolean; banner?: string } = {};
 
@@ -1507,6 +1551,142 @@ function unitMatchesHome(platform: ServicePlatform, fileContent: string, ctx: Se
 }
 
 /**
+ * Returns the OS service status scoped strictly to `options.linkshellHome`.
+ * If an installed service unit targets a DIFFERENT `LINKSHELL_HOME`, reports `not-installed`
+ * so isolated profiles/tests never inherit or interfere with the default `~/.linkshell` service.
+ */
+export async function getHomeServiceStatus(
+  options: ServiceContextOptions = {},
+  deps: ServiceDeps = {},
+): Promise<ServiceStatusResult> {
+  const ctx = resolveServiceContext(options);
+  const fsImpl = deps.fs ?? DEFAULT_FS;
+  const status = await getServiceStatus(options, deps);
+  if (!status.installed) return status;
+  try {
+    const content = fsImpl.readFileSync(status.filePath, "utf8");
+    if (!unitMatchesHome(ctx.platform, content, ctx)) {
+      return {
+        platform: ctx.platform,
+        serviceName: status.serviceName,
+        filePath: status.filePath,
+        installed: false,
+        loaded: false,
+        running: false,
+        state: "not-installed",
+      };
+    }
+  } catch {}
+  return status;
+}
+
+/**
+ * Atomically updates an installed OS service unit/plist/wrapper if `nodePath`, `entryScript`, or
+ * bundle environment changed (e.g. during Clean-Takeover Phase 2 before unloading the old host).
+ */
+export async function syncManagedHostServiceUnit(
+  options: ServiceContextOptions = {},
+  deps: ServiceDeps = {},
+): Promise<{ updated: boolean; matched: boolean; filePath?: string }> {
+  let ctx: ServiceContext;
+  try {
+    ctx = resolveServiceContext(options);
+  } catch {
+    return { updated: false, matched: false };
+  }
+  const fsImpl = deps.fs ?? DEFAULT_FS;
+  const runner = deps.runner ?? defaultRunner;
+  const filePath = resolveServiceFilePath(ctx);
+  if (!fsImpl.existsSync(filePath)) return { updated: false, matched: false, filePath };
+
+  let existingContent: string;
+  try {
+    existingContent = fsImpl.readFileSync(filePath, "utf8");
+    if (!unitMatchesHome(ctx.platform, existingContent, ctx)) return { updated: false, matched: false, filePath };
+  } catch {
+    return { updated: false, matched: false, filePath };
+  }
+
+  const preservedGateway = options.gateway ?? extractGatewayFromServiceFile(ctx.platform, existingContent);
+  const updatedPlan = planInstallService({ ...options, gateway: preservedGateway });
+  if (existingContent === updatedPlan.fileContent) {
+    return { updated: false, matched: true, filePath };
+  }
+  writeServiceFileAtomic(fsImpl, updatedPlan.filePath, updatedPlan.fileContent, updatedPlan.fileMode);
+  if (ctx.platform === "linux") {
+    await runServiceCommand(runner, { command: "systemctl", args: ["--user", "daemon-reload"] });
+  }
+  return { updated: true, matched: true, filePath };
+}
+
+/**
+ * Starts an installed OS-supervised host service for `options.linkshellHome` without spawning
+ * an unsupervised duplicate daemon. Refreshes the service unit atomically if binary paths changed.
+ */
+export async function startManagedHostService(
+  options: ServiceContextOptions & { waitTimeoutMs?: number } = {},
+  deps: ServiceDeps = {},
+): Promise<"started" | "not-managed"> {
+  let ctx: ServiceContext;
+  try {
+    ctx = resolveServiceContext(options);
+  } catch {
+    return "not-managed";
+  }
+  const runner = deps.runner ?? defaultRunner;
+  const waitReady = deps.waitForHostReady ?? (deps.runner ? undefined : defaultWaitForHostReady);
+  const status = await getHomeServiceStatus(options, deps).catch(() => undefined);
+  if (!status || !status.installed) return "not-managed";
+
+  const synced = await syncManagedHostServiceUnit(options, deps);
+  if (!synced.matched) return "not-managed";
+
+  if (ctx.platform === "linux") {
+    if (status.running && !synced.updated) return "started";
+    await runServiceCommand(runner, {
+      command: "systemctl",
+      args: ["--user", synced.updated ? "restart" : "start", LINUX_SERVICE_UNIT],
+    });
+  } else if (ctx.platform === "darwin") {
+    const domain = `gui/${ctx.uid}`;
+    if (status.running && !synced.updated) return "started";
+    if (status.loaded && !synced.updated) {
+      const kick = await runner("launchctl", ["kickstart", "-k", `${domain}/${MACOS_SERVICE_LABEL}`]);
+      if (kick.exitCode !== 0) {
+        await runner("launchctl", ["bootout", `${domain}/${MACOS_SERVICE_LABEL}`]);
+        await runServiceCommand(runner, { command: "launchctl", args: ["bootstrap", domain, status.filePath] });
+      }
+    } else {
+      await runner("launchctl", ["bootout", `${domain}/${MACOS_SERVICE_LABEL}`]);
+      const bootRes = await runner("launchctl", ["bootstrap", domain, status.filePath]);
+      if (bootRes.exitCode !== 0 && isLegacyLaunchctlUnsupported(bootRes)) {
+        await runner("launchctl", ["unload", "-w", status.filePath]);
+        await runServiceCommand(runner, { command: "launchctl", args: ["load", "-w", status.filePath] });
+      } else if (bootRes.exitCode !== 0) {
+        throw new Error(formatCommandFailure({ command: "launchctl", args: ["bootstrap", domain, status.filePath] }, bootRes));
+      }
+    }
+  } else {
+    if (status.running && !synced.updated) return "started";
+    if (synced.updated && status.running) {
+      await runner("schtasks", ["/End", "/TN", WINDOWS_TASK_NAME]);
+    }
+    await runServiceCommand(runner, { command: "schtasks", args: ["/Run", "/TN", WINDOWS_TASK_NAME] });
+  }
+
+  if (waitReady) {
+    const ready = await waitReady(ctx.linkshellHome, options.waitTimeoutMs ?? 20_000);
+    if (!ready) {
+      const logPath = platformPath(ctx.platform).join(ctx.linkshellHome, "host.log");
+      throw new Error(
+        `LinkShell host service (${status.serviceName}) started, but host did not become ready within ${(options.waitTimeoutMs ?? 20_000) / 1000}s; see ${logPath}`,
+      );
+    }
+  }
+  return "started";
+}
+
+/**
  * Stops the LinkShell host via its OS service manager if the service is actively managing it.
  * Prevents systemd `Restart=on-failure` or launchd `KeepAlive` from immediately respawning the host.
  */
@@ -1615,14 +1795,14 @@ export async function restartManagedHostService(
 
   if (ctx.platform === "linux") {
     if (unitChanged) {
-      fsImpl.writeFileSync(updatedPlan.filePath, updatedPlan.fileContent, { mode: updatedPlan.fileMode });
+      writeServiceFileAtomic(fsImpl, updatedPlan.filePath, updatedPlan.fileContent, updatedPlan.fileMode);
       await runServiceCommand(runner, { command: "systemctl", args: ["--user", "daemon-reload"] });
     }
     await runServiceCommand(runner, { command: "systemctl", args: ["--user", "restart", LINUX_SERVICE_UNIT] });
   } else if (ctx.platform === "darwin") {
     const domain = `gui/${ctx.uid}`;
     if (unitChanged) {
-      fsImpl.writeFileSync(updatedPlan.filePath, updatedPlan.fileContent, { mode: updatedPlan.fileMode });
+      writeServiceFileAtomic(fsImpl, updatedPlan.filePath, updatedPlan.fileContent, updatedPlan.fileMode);
       await runner("launchctl", ["bootout", `${domain}/${MACOS_SERVICE_LABEL}`]);
       const bootRes = await runner("launchctl", ["bootstrap", domain, updatedPlan.filePath]);
       if (bootRes.exitCode !== 0 && isLegacyLaunchctlUnsupported(bootRes)) {
@@ -1640,7 +1820,7 @@ export async function restartManagedHostService(
     }
   } else {
     if (unitChanged) {
-      fsImpl.writeFileSync(updatedPlan.filePath, updatedPlan.fileContent, { mode: updatedPlan.fileMode });
+      writeServiceFileAtomic(fsImpl, updatedPlan.filePath, updatedPlan.fileContent, updatedPlan.fileMode);
     }
     await runner("schtasks", ["/End", "/TN", WINDOWS_TASK_NAME]);
     await runServiceCommand(runner, { command: "schtasks", args: ["/Run", "/TN", WINDOWS_TASK_NAME] });

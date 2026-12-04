@@ -4,7 +4,7 @@ import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, 
 import { createRequire } from "node:module";
 import { createServer, type Server, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 import { windowsHelper } from "./windows-screen.js";
@@ -208,8 +208,22 @@ export function unpackedApp(archive: string, at = join(home(), "LinkShell.app"))
   }
 }
 
+/** The local dev-checkout built app from `@linkshell/mac` (unarchived `build/LinkShell.app`). */
+function builtPackagedApp(): string | undefined {
+  let root: string;
+  try {
+    root = dirname(createRequire(import.meta.url).resolve("@linkshell/mac/package.json"));
+  } catch {
+    return undefined;
+  }
+  const built = join(root, "build/LinkShell.app");
+  return runnable(programOf(built)) ? built : undefined;
+}
+
 /** The app from `@linkshell/mac`: as built, in a checkout; out of its archive, in an installation. */
 function packagedApp(): string | undefined {
+  const built = builtPackagedApp();
+  if (built) return built;
   let root: string;
   try {
     root = dirname(createRequire(import.meta.url).resolve("@linkshell/mac/package.json"));
@@ -217,26 +231,153 @@ function packagedApp(): string | undefined {
     // Not a Mac, or installed without optional packages.
     return undefined;
   }
-  const built = join(root, "build/LinkShell.app");
-  if (runnable(programOf(built))) return built;
   const archive = join(root, "build/LinkShell.app.tar.gz");
   return existsSync(archive) ? unpackedApp(archive) : undefined;
 }
 
-let found: { app: string | undefined } | undefined;
+export const MAC_BUNDLE_ID = "com.bd.linkshell.host";
+
+function parseSemver(version: string | undefined): [number, number, number] | undefined {
+  if (!version) return undefined;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+  if (!match) return undefined;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareSemver(a: string | undefined, b: string | undefined): number | undefined {
+  const left = parseSemver(a);
+  const right = parseSemver(b);
+  if (!left || !right) return undefined;
+  for (let i = 0; i < 3; i++) {
+    if (left[i]! !== right[i]!) return left[i]! - right[i]!;
+  }
+  return 0;
+}
+
+function readStandaloneVersion(appPath: string): string | undefined {
+  try {
+    const raw = JSON.parse(readFileSync(join(appPath, "Contents/Resources/standalone.json"), "utf8")) as {
+      cliVersion?: unknown;
+      version?: unknown;
+    };
+    if (typeof raw.cliVersion === "string" && raw.cliVersion.trim()) return raw.cliVersion.trim();
+    if (typeof raw.version === "string" && raw.version.trim()) return raw.version.trim();
+  } catch {}
+  return undefined;
+}
+
+function hasExpectedBundleId(appPath: string): boolean {
+  try {
+    const plist = readFileSync(join(appPath, "Contents/Info.plist"), "utf8");
+    return new RegExp(`<key>CFBundleIdentifier</key>\\s*<string>${MAC_BUNDLE_ID.replace(/\./g, "\\.")}</string>`).test(plist);
+  } catch {
+    return false;
+  }
+}
+
+function inferCurrentCliVersion(): string | undefined {
+  if (process.env.LINKSHELL_HOST_VERSION?.trim()) return process.env.LINKSHELL_HOST_VERSION.trim();
+  const entry = process.argv[1];
+  if (entry) {
+    let dir = dirname(resolve(entry));
+    for (let depth = 0; depth < 6; depth++) {
+      const candidate = join(dir, "package.json");
+      try {
+        const pkg = JSON.parse(readFileSync(candidate, "utf8")) as { name?: unknown; version?: unknown };
+        if (pkg.name === "linkshell-cli" && typeof pkg.version === "string") return pkg.version;
+      } catch {}
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return undefined;
+}
+
+export interface ResolveShippedAppOptions {
+  platform?: NodeJS.Platform;
+  arch?: string;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  currentVersion?: string;
+  builtAppPath?: string;
+  installedCandidates?: string[];
+  unpackFallback?: () => string | undefined;
+  isRunnable?: (executablePath: string) => boolean;
+}
+
+/**
+ * Pure resolution order for macOS `LinkShell.app` (preventing dual-bundle Dock/TCC splits):
+ * 1. Explicit `LINKSHELL_APP_BUNDLE` (standalone bundle)
+ * 2. Local dev checkout (`@linkshell/mac/build/LinkShell.app`) — never hijacked by `/Applications`
+ * 3. Installed standalone `/Applications/LinkShell.app` or `~/Applications/LinkShell.app`
+ *    ONLY when using the default `~/.linkshell` home AND bundleId matches `com.bd.linkshell.host`
+ *    AND its `standalone.json` version >= current CLI/host version (never downgrade a newer npm/brew CLI)
+ * 4. Archive unpack fallback (`@linkshell/mac/build/LinkShell.app.tar.gz` -> `~/.linkshell/LinkShell.app`)
+ */
+export function resolveShippedApp(options: ResolveShippedAppOptions = {}): string | undefined {
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  const env = options.env ?? process.env;
+  if (platform !== "darwin" || (arch !== "arm64" && arch !== "x64") || env.LINKSHELL_INPUT_APP === "off") {
+    return undefined;
+  }
+  const canRun = options.isRunnable ?? runnable;
+  const bundled = env.LINKSHELL_APP_BUNDLE;
+  if (bundled && canRun(programOf(bundled)) && existsSync(join(bundled, "Contents/Resources/standalone.json"))) {
+    return bundled;
+  }
+
+  // Never let an installed `/Applications/LinkShell.app` hijack a local dev checkout.
+  const built = options.builtAppPath !== undefined ? options.builtAppPath : builtPackagedApp();
+  if (built && canRun(programOf(built))) return built;
+
+  const userHome = options.homeDir ?? env.HOME ?? homedir();
+  const defaultHomePath = resolve(join(userHome, ".linkshell"));
+  const activeHomePath = resolve(env.LINKSHELL_HOME || defaultHomePath);
+  const isCustomHome = activeHomePath !== defaultHomePath;
+
+  if (!isCustomHome) {
+    const currentVersion = options.currentVersion ?? env.LINKSHELL_HOST_VERSION ?? inferCurrentCliVersion();
+    const candidates = options.installedCandidates ?? [
+      "/Applications/LinkShell.app",
+      join(userHome, "Applications/LinkShell.app"),
+    ];
+    for (const candidate of candidates) {
+      if (!canRun(programOf(candidate))) continue;
+      if (!existsSync(join(candidate, "Contents/Resources/standalone.json"))) continue;
+      if (!hasExpectedBundleId(candidate)) continue;
+      if (currentVersion) {
+        const bundleVersion = readStandaloneVersion(candidate);
+        const cmp = compareSemver(bundleVersion, currentVersion);
+        if (cmp === undefined || cmp < 0) continue;
+      }
+      return candidate;
+    }
+  }
+
+  return options.unpackFallback ? options.unpackFallback() : packagedApp();
+}
+
+let found: { key: string; app: string | undefined } | undefined;
+
+export function resetShippedAppCache(): void {
+  found = undefined;
+}
 
 /** The universal app ships both native Mac architectures (Node calls x86_64 "x64"). */
 export function macAppSupported(): boolean {
   return process.platform === "darwin" && (process.arch === "arm64" || process.arch === "x64");
 }
 
-/** LinkShell.app, with `@linkshell/mac` installed beside the host. */
-export function shippedApp(): string | undefined {
+/** LinkShell.app, preferring standalone `/Applications/LinkShell.app` when safe, else `@linkshell/mac`. */
+export function shippedApp(currentVersion?: string): string | undefined {
   if (!macAppSupported() || process.env.LINKSHELL_INPUT_APP === "off") return undefined;
-  const bundled = process.env.LINKSHELL_APP_BUNDLE;
-  if (bundled && runnable(programOf(bundled)) && existsSync(join(bundled, "Contents/Resources/standalone.json"))) return bundled;
-  found ??= { app: packagedApp() };
-  return found.app;
+  const cacheKey = `${process.env.LINKSHELL_APP_BUNDLE ?? ""}|${process.env.LINKSHELL_HOME ?? ""}|${currentVersion ?? process.env.LINKSHELL_HOST_VERSION ?? ""}`;
+  if (found?.key === cacheKey) return found.app;
+  const app = resolveShippedApp({ currentVersion });
+  found = { key: cacheKey, app };
+  return app;
 }
 
 /** The optional package may have been omitted on either Mac architecture. */
@@ -343,7 +484,7 @@ export class HelperApp {
       server.listen(path, () => {
         chmodSync(path, 0o600);
         // Opened by the system, not started as a child: that is what makes it an app of its own to the privacy settings.
-        execFile("/usr/bin/open", ["-n", "-g", "-a", this.app, "--args", "--connect", path, ...(this.dryRun ? ["--dry-run"] : []), ...(measuring() ? ["--clock"] : [])], (error) => {
+        execFile("/usr/bin/open", ["-n", "-g", "-a", this.app, "--args", "--connect", path, "--home", home(), ...(this.dryRun ? ["--dry-run"] : []), ...(measuring() ? ["--clock"] : [])], (error) => {
           if (error) fail(new Error(`LinkShell.app could not be opened: ${error.message}`));
         });
       });

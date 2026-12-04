@@ -137,7 +137,10 @@ export async function downloadWindowsInstaller(
   }
 }
 
-/** A new app can clean its previous downloads after the installer exits; never touch an active installer. */
+/**
+ * Cleans completed/abandoned Windows installer downloads and stale `.tmp` artifacts
+ * after restart while never touching an active download or running installer process.
+ */
 export async function cleanWindowsUpdateDownloads(cache: string): Promise<void> {
   const entries = await readdir(cache, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {

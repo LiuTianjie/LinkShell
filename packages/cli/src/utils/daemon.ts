@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { createRequire } from "node:module";
 import { homedir, uptime } from "node:os";
 import { execFileSync, spawn } from "node:child_process";
 
@@ -31,6 +32,100 @@ const HOST_ENV = [
 ] as const;
 const hostLaunchFile = join(LINKSHELL_DIR, "host-launch.json");
 const gatewayLaunchFile = join(LINKSHELL_DIR, "gateway-launch.json");
+
+/** Cold-start window during which an alive host whose socket isn't bound yet reports `"starting"`. */
+export const HOST_STARTING_WINDOW_MS = 25_000;
+
+export interface HostLaunchState {
+  pid: number;
+  startedAt: number;
+  version?: string;
+}
+
+let cachedCliVersion: string | undefined;
+function readCliPackageVersion(): string | undefined {
+  if (cachedCliVersion !== undefined) return cachedCliVersion || undefined;
+  try {
+    const require = createRequire(import.meta.url);
+    const pkg = require("../../../package.json") as { version?: unknown };
+    cachedCliVersion = typeof pkg.version === "string" ? pkg.version : "";
+  } catch {
+    cachedCliVersion = "";
+  }
+  return cachedCliVersion || undefined;
+}
+
+function hostLaunchStatePath(home = LINKSHELL_DIR): string {
+  return join(home, "run", "host-launch.json");
+}
+
+/** Atomically writes `<home>/run/host-launch.json` so Desktop UI can distinguish `"starting"` from `"unreachable"`. */
+export function saveHostLaunchState(
+  pid: number,
+  version: string | undefined = readCliPackageVersion(),
+  home = LINKSHELL_DIR,
+  startedAt = Date.now(),
+): void {
+  const runDir = join(home, "run");
+  ensurePrivateDir(home);
+  ensurePrivateDir(runDir);
+  const target = hostLaunchStatePath(home);
+  const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
+  const payload: HostLaunchState = { pid, startedAt, ...(version ? { version } : {}) };
+  writeFileSync(temporary, `${JSON.stringify(payload)}\n`, { encoding: "utf8", mode: 0o600 });
+  tightenFileMode(temporary, 0o600);
+  renameSync(temporary, target);
+  tightenFileMode(target, 0o600);
+}
+
+export function readHostLaunchState(home = LINKSHELL_DIR): HostLaunchState | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(hostLaunchStatePath(home), "utf8")) as {
+      pid?: unknown;
+      startedAt?: unknown;
+      version?: unknown;
+    };
+    if (
+      typeof parsed.pid !== "number" ||
+      !Number.isSafeInteger(parsed.pid) ||
+      parsed.pid <= 0 ||
+      typeof parsed.startedAt !== "number" ||
+      !Number.isFinite(parsed.startedAt)
+    ) {
+      return undefined;
+    }
+    return {
+      pid: parsed.pid,
+      startedAt: parsed.startedAt,
+      ...(typeof parsed.version === "string" && parsed.version ? { version: parsed.version } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function clearHostLaunchState(home = LINKSHELL_DIR): void {
+  try { unlinkSync(hostLaunchStatePath(home)); } catch {}
+}
+
+/**
+ * True when `<home>/run/host-launch.json` records a host launched within `HOST_STARTING_WINDOW_MS`
+ * whose PID is still alive and verified as a LinkShell host.
+ */
+export function isHostStarting(
+  home = LINKSHELL_DIR,
+  options: { now?: number; windowMs?: number; expectedPid?: number | null } = {},
+): boolean {
+  const state = readHostLaunchState(home);
+  if (!state) return false;
+  if (options.expectedPid && state.pid !== options.expectedPid) return false;
+  const now = options.now ?? Date.now();
+  const windowMs = options.windowMs ?? HOST_STARTING_WINDOW_MS;
+  const age = now - state.startedAt;
+  if (age < 0 || age >= windowMs) return false;
+  if (!isProcessAlive(state.pid)) return false;
+  return verifyDaemonIdentity("host", state.pid);
+}
 
 /** Creates a private state directory (0700) and tightens existing permissions on multi-user POSIX systems. */
 export function ensurePrivateDir(dir: string): void {
@@ -289,7 +384,10 @@ export function readPid(service: ServiceName): number | null {
 export function removePid(service: ServiceName): void {
   try { unlinkSync(pidFile(service)); } catch {}
   try { unlinkSync(metadataFile(service)); } catch {}
-  if (service === "host") { try { unlinkSync(hostLaunchFile); } catch {} }
+  if (service === "host") {
+    try { unlinkSync(hostLaunchFile); } catch {}
+    clearHostLaunchState(LINKSHELL_DIR);
+  }
   if (service === "gateway") { try { unlinkSync(gatewayLaunchFile); } catch {} }
 }
 
@@ -402,7 +500,12 @@ export function startPeriodicLogRotation(
   return () => clearInterval(timer);
 }
 
-export function spawnDaemon(service: ServiceName, args: string[], env: NodeJS.ProcessEnv = process.env): number {
+export function spawnDaemon(
+  service: ServiceName,
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+  options: { version?: string } = {},
+): number {
   ensurePrivateDir(LINKSHELL_DIR);
   const log = logFile(service);
   rotateLog(log);
@@ -422,13 +525,25 @@ export function spawnDaemon(service: ServiceName, args: string[], env: NodeJS.Pr
         windowsHide: true,
         stdio: ["ignore", out, err],
         // The launching terminal's environment is the most faithful one agents can get.
-        env: { ...env, LINKSHELL_ENV_FROM_TERMINAL: env.LINKSHELL_APP_BUNDLE ? "0" : "1" },
+        // Always stamp LINKSHELL_HOME so process-inventory can scope every spawned daemon precisely.
+        env: {
+          ...env,
+          LINKSHELL_HOME: env.LINKSHELL_HOME || LINKSHELL_DIR,
+          LINKSHELL_ENV_FROM_TERMINAL: env.LINKSHELL_APP_BUNDLE ? "0" : "1",
+        },
       },
     );
 
     child.unref();
     const pid = child.pid!;
     savePid(service, pid);
+    if (service === "host") {
+      try {
+        saveHostLaunchState(pid, options.version, LINKSHELL_DIR);
+      } catch {
+        // Non-fatal: cold-start indicator is advisory.
+      }
+    }
     return pid;
   } finally {
     try { closeSync(out); } catch {}

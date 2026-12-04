@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
@@ -90,27 +90,52 @@ export function parseShellEnvOutput(stdout: string, markers: ShellEnvMarkers): N
   return undefined;
 }
 
+/** Total wall-clock budget for login shell env resolution: 5s interactive (-ilc) + 3s plain login (-lc). */
+export const DEFAULT_SHELL_ENV_BUDGET_MS = 8_000;
+export const INTERACTIVE_SHELL_BUDGET_MS = 5_000;
+export const LOGIN_SHELL_BUDGET_MS = 3_000;
+const SHELL_ENV_MAX_BUFFER = 16 * 1024 * 1024;
+
 /**
  * The environment the user's agents see in their own terminal: runs the login
  * shell once and captures its env (the same approach editors use). A daemon
  * started by launchd or from a bare process would otherwise miss PATH
  * additions, API keys and proxy settings from the user's shell profile, and
- * agents would fail auth. Falls back to the current environment.
+ * agents would fail auth. Falls back to the current environment within a hard
+ * 8s wall-clock budget (5s `-ilc` + 3s `-lc`) so a slow/hung `.zshrc` never
+ * stalls cold host startup.
  */
-export async function resolveLoginShellEnv(timeoutMs = 20_000, log?: (message: string) => void): Promise<NodeJS.ProcessEnv> {
+export async function resolveLoginShellEnv(
+  timeoutMs = DEFAULT_SHELL_ENV_BUDGET_MS,
+  log?: (message: string) => void,
+): Promise<NodeJS.ProcessEnv> {
   if (process.platform === "win32") return withRegistryPath(process.env);
   const shell = resolveDefaultShell(process.env);
+  const totalBudgetMs = Math.max(200, timeoutMs);
+  const deadline = Date.now() + totalBudgetMs;
+  const interactiveBudget = Math.min(INTERACTIVE_SHELL_BUDGET_MS, Math.max(100, Math.round(totalBudgetMs * (5 / 8))));
+  const loginCap = Math.min(LOGIN_SHELL_BUDGET_MS, totalBudgetMs);
+  const attempts: Array<{ flags: "-ilc" | "-lc"; capMs: number }> = [
+    { flags: "-ilc", capMs: interactiveBudget },
+    { flags: "-lc", capMs: loginCap },
+  ];
   const problems: string[] = [];
   // Interactive first: most people set PATH and proxies in .zshrc. A profile that
   // breaks without a terminal still usually works as a plain login shell.
-  for (const flags of ["-ilc", "-lc"]) {
+  for (const { flags, capMs } of attempts) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      problems.push(`${flags}: skipped (wall-clock budget exhausted)`);
+      break;
+    }
+    const attemptTimeoutMs = Math.min(capMs, remaining);
     try {
-      const resolved = await shellEnv(shell, flags, timeoutMs);
+      const resolved = await shellEnv(shell, flags, attemptTimeoutMs);
       if (resolved) return withCommonPaths({ ...process.env, ...resolved });
       problems.push(`${flags}: no environment in its output`);
     } catch (error) {
       const killed = (error as { killed?: boolean }).killed;
-      problems.push(`${flags}: ${killed ? `no answer in ${timeoutMs / 1000} s` : (error as Error).message.split("\n")[0]}`);
+      problems.push(`${flags}: ${killed ? `no answer in ${(attemptTimeoutMs / 1000).toFixed(1)}s` : (error as Error).message.split("\n")[0]}`);
     }
   }
   // Without it, a host started by the desktop app has Finder's PATH (/usr/bin:/bin…):
@@ -121,6 +146,21 @@ export async function resolveLoginShellEnv(timeoutMs = 20_000, log?: (message: s
 
 function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (!pid || pid <= 0) return;
+  try {
+    process.kill(-pid, signal);
+    return;
+  } catch {
+    // Fall back to direct child signaling if process group already exited or unsupported.
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // Already exited.
+  }
 }
 
 async function shellEnv(shell: string, flags: string, timeoutMs: number): Promise<NodeJS.ProcessEnv | undefined> {
@@ -138,16 +178,96 @@ async function shellEnv(shell: string, flags: string, timeoutMs: number): Promis
   const command = isFish
     ? `printf '%s' '${markers.jsonStart}'; ${nodeDump}; and printf '%s' '${markers.jsonEnd}'; or begin; printf '%s' '${markers.nulStart}'; command env -0; or begin; printf '%s' '${markers.lineStart}'; command env; end; end`
     : `printf '%s' '${markers.jsonStart}'; ${nodeDump} && printf '%s' '${markers.jsonEnd}' || { printf '%s' '${markers.nulStart}'; command env -0 || { printf '%s' '${markers.lineStart}'; command env; }; }`;
-  const child = execFileAsync(shell, [flags, command], {
-    timeout: timeoutMs,
-    maxBuffer: 16 * 1024 * 1024,
-    env: { ...process.env, LINKSHELL_RESOLVING_SHELL_ENV: "1" },
+
+  return new Promise<NodeJS.ProcessEnv | undefined>((resolve, reject) => {
+    const child = spawn(shell, [flags, command], {
+      detached: true,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, LINKSHELL_RESOLVING_SHELL_ENV: "1" },
+    });
+    // An open stdin lets a profile's prompt (compinit's "insecure directories", a
+    // `read`) wait for an answer until the timeout; end-of-input answers it.
+    child.stdin?.end();
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+    let exitDrainTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanupGroup = () => {
+      killProcessGroup(child.pid, "SIGTERM");
+      const force = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 150);
+      force.unref();
+    };
+
+    const finish = (error?: Error, env?: NodeJS.ProcessEnv) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (exitDrainTimer) clearTimeout(exitDrainTimer);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      if (error) reject(error);
+      else resolve(env);
+    };
+
+    const timer = setTimeout(() => {
+      cleanupGroup();
+      const timeoutError = Object.assign(new Error(`Shell env lookup timed out after ${timeoutMs}ms`), { killed: true });
+      finish(timeoutError);
+    }, timeoutMs);
+    timer.unref();
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      totalBytes += chunk.byteLength;
+      if (totalBytes > SHELL_ENV_MAX_BUFFER) {
+        cleanupGroup();
+        finish(Object.assign(new Error("Shell env output exceeded maxBuffer"), { killed: true }));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    // Drain stderr so verbose shell profiles cannot stall on a full pipe buffer.
+    child.stderr?.resume();
+
+    child.once("error", (error) => {
+      cleanupGroup();
+      finish(error);
+    });
+
+    const parseCollected = (code: number | null, signal: NodeJS.Signals | null) => {
+      const stdout = Buffer.concat(chunks).toString("utf8");
+      if (code === 0) {
+        finish(undefined, parseShellEnvOutput(stdout, markers));
+        return;
+      }
+      const parsed = parseShellEnvOutput(stdout, markers);
+      if (parsed) {
+        finish(undefined, parsed);
+        return;
+      }
+      const exitErr = Object.assign(
+        new Error(`Shell exited with ${signal ? `signal ${signal}` : `code ${code ?? "unknown"}`}`),
+        { killed: Boolean(signal) },
+      );
+      finish(exitErr);
+    };
+
+    child.once("exit", (code, signal) => {
+      if (settled) return;
+      // If a background subshell from .zshrc inherited stdout, don't hang waiting for EOF past 100ms.
+      exitDrainTimer = setTimeout(() => {
+        if (settled) return;
+        cleanupGroup();
+        parseCollected(code, signal);
+      }, 100);
+      exitDrainTimer.unref();
+    });
+
+    child.once("close", (code, signal) => {
+      parseCollected(code, signal);
+    });
   });
-  // An open stdin lets a profile's prompt (compinit's "insecure directories", a
-  // `read`) wait for an answer until the timeout; end-of-input answers it.
-  child.child.stdin?.end();
-  const { stdout } = await child;
-  return parseShellEnvOutput(stdout, markers);
 }
 
 /**

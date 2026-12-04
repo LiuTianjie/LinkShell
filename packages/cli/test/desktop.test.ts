@@ -1,11 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { desktopSnapshot, runDesktop } from "../src/commands/desktop.js";
-import { ensureHostRunning, withRunningHost } from "../src/commands/host.js";
+import {
+  ensureHostRunning,
+  followAccountGateway,
+  joinGatewayAfterLogin,
+  resolveHostMode,
+  restartHost,
+  startHost,
+  stopHost,
+  withRunningHost,
+} from "../src/commands/host.js";
 import { loadAuth } from "../src/auth.js";
 import { runLogin } from "../src/commands/login.js";
 import { loginWithOAuth, loginWithPassword, openInBrowser } from "../src/commands/sign-in.js";
-import { followAccountGateway, joinGatewayAfterLogin } from "../src/commands/host.js";
-import { readPid, stopDaemonAndWait } from "../src/utils/daemon.js";
+import { isHostStarting, readPid, stopDaemonAndWait } from "../src/utils/daemon.js";
 import { cachedMembership, refreshMembership } from "../src/pro-membership.js";
 import { Readable } from "node:stream";
 
@@ -13,11 +21,38 @@ vi.mock("../src/auth.js", () => ({ loadAuth: vi.fn() }));
 vi.mock("../src/pro-membership.js", () => ({ cachedMembership: vi.fn(), refreshMembership: vi.fn() }));
 vi.mock("../src/commands/login.js", () => ({ runLogin: vi.fn() }));
 vi.mock("../src/commands/sign-in.js", () => ({ loginWithPassword: vi.fn(), loginWithOAuth: vi.fn(), openInBrowser: vi.fn(), OAUTH_PROVIDERS: ["github", "google"] }));
-vi.mock("../src/commands/host.js", () => ({ followAccountGateway: vi.fn(), joinGatewayAfterLogin: vi.fn(), refreshGateway: vi.fn(), readHostConfig: vi.fn(), writeHostConfig: vi.fn(), ensureHostRunning: vi.fn(), withRunningHost: vi.fn(), silenceSqliteWarning: vi.fn() }));
-vi.mock("../src/utils/daemon.js", () => ({ linkshellDir: () => "/isolated", readPid: vi.fn(), readHostOwner: vi.fn(), readHostLaunch: () => ({}), stopDaemonAndWait: vi.fn() }));
+vi.mock("../src/commands/host.js", () => ({
+  followAccountGateway: vi.fn(),
+  joinGatewayAfterLogin: vi.fn(),
+  refreshGateway: vi.fn(),
+  readHostConfig: vi.fn(() => ({})),
+  writeHostConfig: vi.fn(),
+  ensureHostRunning: vi.fn(),
+  startHost: vi.fn(),
+  stopHost: vi.fn(),
+  restartHost: vi.fn(),
+  resolveHostMode: vi.fn(),
+  setHostMode: vi.fn(),
+  normalizeHostMode: (v: unknown) => (v === "app" || v === "service" ? v : undefined),
+  withRunningHost: vi.fn(),
+  silenceSqliteWarning: vi.fn(),
+}));
+vi.mock("../src/utils/daemon.js", () => ({
+  linkshellDir: () => "/isolated",
+  readPid: vi.fn(),
+  readHostOwner: vi.fn(),
+  readHostLaunch: () => ({}),
+  stopDaemonAndWait: vi.fn(),
+  isHostStarting: vi.fn(() => false),
+}));
 beforeEach(() => {
   vi.resetAllMocks(); process.exitCode = 0;
   vi.mocked(cachedMembership).mockReturnValue({ plan: "unknown", planExpiresAt: null });
+  vi.mocked(resolveHostMode).mockResolvedValue({ hostMode: "app", serviceInstalled: false, serviceRunning: false });
+  vi.mocked(isHostStarting).mockReturnValue(false);
+  vi.mocked(startHost).mockResolvedValue({ managed: false, socket: "/isolated/run/host.sock" });
+  vi.mocked(stopHost).mockResolvedValue({ stopped: true, managed: false });
+  vi.mocked(restartHost).mockResolvedValue({ managed: false, socket: "/isolated/run/host.sock" });
 });
 afterEach(() => { vi.restoreAllMocks(); process.exitCode = 0; });
 
@@ -176,9 +211,9 @@ describe("native desktop snapshots", () => {
       .mockImplementationOnce(async (use) => use({ call } as never));
     const out = vi.spyOn(process.stdout, "write").mockReturnValue(true);
     await runDesktop("1.0.0", "startup");
-    expect(ensureHostRunning).toHaveBeenCalledTimes(1);
+    expect(startHost).toHaveBeenCalledTimes(1);
     const snapshot = JSON.parse(String(out.mock.calls[0]![0]));
-    expect(snapshot).toMatchObject({ status: "running", access: { password: true } });
+    expect(snapshot).toMatchObject({ status: "running", access: { password: true }, hostMode: "app", serviceInstalled: false, serviceRunning: false });
     expect(snapshot).not.toHaveProperty("sessions");
     expect(call).not.toHaveBeenCalledWith("sessions.list", expect.anything(), expect.anything());
     expect(call).not.toHaveBeenCalledWith("screen.access", expect.anything(), expect.anything());
@@ -188,8 +223,49 @@ describe("native desktop snapshots", () => {
     vi.mocked(readPid).mockReturnValue(456);
     const out = vi.spyOn(process.stdout, "write").mockReturnValue(true);
     await runDesktop("1.0.0", "startup");
-    expect(ensureHostRunning).not.toHaveBeenCalled();
+    expect(startHost).not.toHaveBeenCalled();
     expect(JSON.parse(String(out.mock.calls[0]![0]))).toMatchObject({ status: "unreachable" });
+  });
+  it("reports starting status during cold-boot window instead of unreachable", async () => {
+    vi.mocked(withRunningHost).mockResolvedValue(undefined);
+    vi.mocked(readPid).mockReturnValue(456);
+    vi.mocked(isHostStarting).mockReturnValue(true);
+    const snapshot = await desktopSnapshot("1.0.0");
+    expect(snapshot).toMatchObject({ status: "starting", hostMode: "app", serviceInstalled: false, serviceRunning: false });
+  });
+  it("routes start/stop/restart through OS-service-aware host controls and never raw stopDaemonAndWait", async () => {
+    vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    await runDesktop("1.0.0", "start");
+    await runDesktop("1.0.0", "stop");
+    await runDesktop("1.0.0", "restart");
+    expect(startHost).toHaveBeenCalledTimes(1);
+    expect(stopHost).toHaveBeenCalledTimes(1);
+    expect(restartHost).toHaveBeenCalledTimes(1);
+    expect(stopDaemonAndWait).not.toHaveBeenCalled();
+  });
+  it("honors hostMode on quit-host (preserves 24/7 service host, stops app host) and supports explicit quit-all", async () => {
+    const out = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    // In service mode, quit-host preserves the 24/7 Host!
+    vi.mocked(resolveHostMode).mockResolvedValue({ hostMode: "service", serviceInstalled: true, serviceRunning: true });
+    await runDesktop("1.0.0", "quit-host");
+    expect(stopHost).not.toHaveBeenCalled();
+    expect(JSON.parse(String(out.mock.calls[0]![0]))).toMatchObject({ status: "running", hostMode: "service", keptRunning: true });
+
+    // Explicit quit-all stops the supervised service host too
+    out.mockClear();
+    vi.mocked(readPid).mockReturnValue(null);
+    vi.mocked(withRunningHost).mockResolvedValue(undefined);
+    await runDesktop("1.0.0", "quit-all");
+    expect(stopHost).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(out.mock.calls[0]![0]))).toMatchObject({ status: "stopped", hostMode: "service" });
+
+    // In app mode, quit-host stops the host
+    out.mockClear();
+    vi.mocked(stopHost).mockClear();
+    vi.mocked(resolveHostMode).mockResolvedValue({ hostMode: "app", serviceInstalled: false, serviceRunning: false });
+    await runDesktop("1.0.0", "quit-host");
+    expect(stopHost).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(out.mock.calls[0]![0]))).toMatchObject({ status: "stopped", hostMode: "app" });
   });
   it("reports a failed query as unknown instead of reusing a green snapshot", async () => {
     vi.mocked(withRunningHost).mockRejectedValue(new Error("RPC disconnected"));

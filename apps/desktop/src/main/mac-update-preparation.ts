@@ -1,5 +1,5 @@
 interface Preparation {
-  prepare(): Promise<unknown>;
+  prepare(options?: { force?: boolean }): Promise<unknown>;
   recover(): Promise<unknown>;
   resume(): void;
   failed(message: string): void;
@@ -15,15 +15,19 @@ const ZH_TEXT = {
 
 const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-/** Sparkle must keep waiting until this app's Host is confirmed stopped. */
-export function macUpdatePreparation(actions: Preparation): () => Promise<void> {
+/**
+ * Coordinates Sparkle's postponed relaunch with Clean-Takeover `prepare-update`:
+ * Sparkle waits until the running Host (whether app-owned, service-owned, or cross-channel)
+ * is confirmed stopped and the v2 update marker is written.
+ */
+export function macUpdatePreparation(actions: Preparation): (options?: { force?: boolean }) => Promise<void> {
   let pending: Promise<void> | undefined;
-  const prepare = async () => {
-    try { await actions.prepare(); }
+  const prepare = async (options?: { force?: boolean }) => {
+    try { await actions.prepare(options); }
     catch (error) {
       const text = actions.text ?? ZH_TEXT;
       let message = text.paused(reason(error));
-      // A timed-out command may have stopped the Host before it could report success.
+      // A timed-out command may have stopped the Host before it could report success; clean-takeover recover restores it.
       try { await actions.recover(); }
       catch (recovery) { message += text.recover(reason(recovery)); }
       actions.failed(`${message}${text.retry}`);
@@ -31,5 +35,5 @@ export function macUpdatePreparation(actions: Preparation): () => Promise<void> 
     }
     actions.resume();
   };
-  return () => pending ??= prepare().finally(() => { pending = undefined; });
+  return (options?: { force?: boolean }) => pending ??= prepare(options).finally(() => { pending = undefined; });
 }

@@ -56,13 +56,24 @@ export class SettingsStore {
     return this.values.get("notifications") !== false;
   }
 
+  hostMode(): "app" | "service" | undefined {
+    const value = this.values.get("hostMode");
+    return value === "service" || value === "app" ? value : undefined;
+  }
+
+  setHostMode(mode: "app" | "service"): void {
+    this.values.set("hostMode", mode);
+  }
+
   snapshot() {
+    const mode = this.hostMode();
     return {
       opaqueWindow: this.opaqueWindow(),
       autoCheck: this.autoCheck(),
       updateChannel: this.updateChannel(),
       keepAwake: normalizeKeepAwakeMode(this.values.get("keepAwake")),
       notifications: this.notifications(),
+      ...(mode ? { hostMode: mode } : {}),
     };
   }
 
