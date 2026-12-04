@@ -8,7 +8,7 @@ import { createIdentity, RELAY_PATH, RelayClient, type PeerRole, type RelaySocke
 import { startGateway, type StartGatewayOptions } from "../src/serve.js";
 import { GatewayStore, initializedSentinelPath } from "../src/store.js";
 import { requirePro, type SubscriptionCheck } from "../src/subscription.js";
-import { parseWebClientDir } from "../src/web.js";
+import { parseObservabilityFromEnv, parseWebClientDir } from "../src/web.js";
 
 // The gateway as production runs it: one port, the health check, the relay behind the limiter.
 
@@ -171,8 +171,71 @@ describe("startGateway", () => {
     expect(config).toContain('"deployment":"official"');
     expect(config).toContain('"anonKey":"public"');
     expect(config).toContain('"previewOrigin":"https://preview.example"');
+    expect(config).not.toContain('"observability"');
     expect(config).not.toContain("secret");
     expect(config).not.toContain("serviceRoleKey");
+  });
+
+  it("emits public observability config in /config.js only when configured with a valid HTTP(S) endpoint and key", async () => {
+    expect(parseObservabilityFromEnv({})).toBeUndefined();
+    expect(parseObservabilityFromEnv({ LUMA_EYE_URL: "https://eye.example.com" })).toBeUndefined();
+    expect(parseObservabilityFromEnv({ LUMA_EYE_KEY: "pk_test_123" })).toBeUndefined();
+    expect(
+      parseObservabilityFromEnv({ LUMA_EYE_URL: "ftp://eye.example.com", LUMA_EYE_KEY: "pk_test_123" }),
+    ).toBeUndefined();
+    expect(
+      parseObservabilityFromEnv({
+        LUMA_EYE_URL: "https://eye.example.com",
+        LUMA_EYE_KEY: "pk_test_123",
+      }),
+    ).toEqual({
+      endpoint: "https://eye.example.com",
+      key: "pk_test_123",
+      project: "linkshell-desktop",
+    });
+    expect(
+      parseObservabilityFromEnv({
+        LUMA_EYE_URL: "https://eye.example.com",
+        LUMA_EYE_KEY: "pk_test_123",
+        LUMA_EYE_PROJECT: "custom-project",
+      }),
+    ).toEqual({
+      endpoint: "https://eye.example.com",
+      key: "pk_test_123",
+      project: "custom-project",
+    });
+
+    const dir = mkdtempSync(join(tmpdir(), "lsh-web-obs-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(join(dir, "index.html"), "web");
+
+    const withObs = await gateway({
+      web: {
+        directory: dir,
+        observability: {
+          endpoint: "https://eye.itool.tech",
+          key: "pk_public_desktop",
+          project: "linkshell-desktop",
+          adminToken: "must-never-leak",
+        } as unknown as { endpoint: string; key: string; project: string },
+      },
+    });
+    const configWithObs = await (await fetch(withObs.http + "/config.js")).text();
+    expect(configWithObs).toContain(
+      '"observability":{"endpoint":"https://eye.itool.tech","key":"pk_public_desktop","project":"linkshell-desktop"}',
+    );
+    expect(configWithObs).not.toContain("must-never-leak");
+    expect(configWithObs).not.toContain("adminToken");
+
+    const invalidObs = await gateway({
+      web: {
+        directory: dir,
+        observability: { endpoint: "javascript:alert(1)", key: "pk_bad", project: "linkshell-desktop" },
+      },
+    });
+    const configInvalid = await (await fetch(invalidObs.http + "/config.js")).text();
+    expect(configInvalid).not.toContain('"observability"');
+    expect(configInvalid).not.toContain("pk_bad");
   });
 
   it("reports the version it is given", async () => {

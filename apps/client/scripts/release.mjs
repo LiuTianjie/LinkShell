@@ -33,6 +33,12 @@ delete env.APP_VARIANT;
 // builds without the push service).
 if (platform === "ios") env.LINKSHELL_LIVE_ACTIVITY_PUSH ??= "1";
 const livePush = platform === "ios" && env.LINKSHELL_LIVE_ACTIVITY_PUSH === "1";
+// Official mobile releases default to the public write-only Luma Eye mobile key unless opted out (=0).
+if (env.LINKSHELL_LUMA_EYE !== "0") {
+  env.EXPO_PUBLIC_LUMA_EYE_URL ||= "https://eye.itool.tech";
+  env.EXPO_PUBLIC_LUMA_EYE_KEY ||= "pk_linkshell-mobile_813dba132122a6c2";
+  env.EXPO_PUBLIC_LUMA_EYE_PROJECT ||= "linkshell-mobile";
+}
 
 function run(command, args, cwd = root) {
   console.log(`\n$ ${command} ${args.join(" ")}`);
@@ -72,6 +78,9 @@ if (version) {
   app.expo.ios.buildNumber = String(code);
   app.expo.android.versionCode = code;
   writeFileSync(appJsonPath, `${JSON.stringify(app, null, 2)}\n`);
+}
+if (env.LINKSHELL_LUMA_EYE !== "0") {
+  env.EXPO_PUBLIC_APP_VERSION ||= app.expo.version;
 }
 console.log(`LinkShell ${app.expo.version} (${platform === "ios" ? app.expo.ios.buildNumber : app.expo.android.versionCode})`);
 

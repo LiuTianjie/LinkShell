@@ -55,6 +55,12 @@ export interface LinkShellAccountConfig {
   anonKey: string;
 }
 
+export interface LinkShellObservabilityConfig {
+  endpoint: string;
+  key: string;
+  project?: string;
+}
+
 export interface LinkShellRuntimeConfig {
   desktop?: boolean;
   desktopPlatform?: string;
@@ -62,6 +68,7 @@ export interface LinkShellRuntimeConfig {
   gatewayUrl?: string;
   account?: LinkShellAccountConfig;
   previewOrigin?: string;
+  observability?: LinkShellObservabilityConfig;
 }
 
 declare global {

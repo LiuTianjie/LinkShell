@@ -227,14 +227,15 @@ export function formatSanitizedCrashSummary(error: unknown, componentStack?: str
 }
 
 function readProcessEnv(): MobileObservabilityEnv {
-  const env = typeof process !== "undefined" ? process.env : undefined;
+  // Expo's `babel-preset-expo` only statically inlines direct literal `process.env.EXPO_PUBLIC_*`
+  // member expressions; never alias `process.env` into a local variable.
   return {
-    EXPO_PUBLIC_LUMA_EYE_URL: env?.EXPO_PUBLIC_LUMA_EYE_URL,
-    EXPO_PUBLIC_LUMA_EYE_KEY: env?.EXPO_PUBLIC_LUMA_EYE_KEY,
-    EXPO_PUBLIC_LUMA_EYE_PROJECT: env?.EXPO_PUBLIC_LUMA_EYE_PROJECT,
-    EXPO_PUBLIC_APP_VERSION: env?.EXPO_PUBLIC_APP_VERSION,
-    EXPO_PUBLIC_GIT_SHA: env?.EXPO_PUBLIC_GIT_SHA,
-    NODE_ENV: env?.NODE_ENV,
+    EXPO_PUBLIC_LUMA_EYE_URL: process.env.EXPO_PUBLIC_LUMA_EYE_URL,
+    EXPO_PUBLIC_LUMA_EYE_KEY: process.env.EXPO_PUBLIC_LUMA_EYE_KEY,
+    EXPO_PUBLIC_LUMA_EYE_PROJECT: process.env.EXPO_PUBLIC_LUMA_EYE_PROJECT,
+    EXPO_PUBLIC_APP_VERSION: process.env.EXPO_PUBLIC_APP_VERSION,
+    EXPO_PUBLIC_GIT_SHA: process.env.EXPO_PUBLIC_GIT_SHA,
+    NODE_ENV: process.env.NODE_ENV,
   };
 }
 

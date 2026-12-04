@@ -2,7 +2,7 @@ import { supabaseVerifier } from "./accounts.js";
 import { packageVersion, startGateway } from "./serve.js";
 import { requirePro, supabaseSubscriptions } from "./subscription.js";
 import { turnOptionsFromEnv } from "./turn.js";
-import { parseWebClientDir } from "./web.js";
+import { parseObservabilityFromEnv, parseWebClientDir } from "./web.js";
 
 // The gateway as a process (the Docker image runs this), configured by environment:
 //   PORT                          listen port (8787)
@@ -10,6 +10,8 @@ import { parseWebClientDir } from "./web.js";
 //   REQUIRE_NON_EMPTY_DB=true     fail fast at startup if relay.db is missing or has 0 rows (opt-in unmounted-volume guard)
 //   EXPECTED_MIN_LINKS=<n>        optional minimum paired links required in relay.db at startup
 //   WEB_CLIENT_DIR                optional web client override: `off`/`false` disables `/` (404); `/abs/path` serves an external bundle
+//   LUMA_EYE_URL + LUMA_EYE_KEY   optional public write-only Luma Eye config emitted in `/config.js` (off unless both are valid)
+//   LUMA_EYE_PROJECT              optional Luma Eye project slug for the web client (default `linkshell-desktop`)
 //   ITOOL_CORE_URL                unified iTool account backend (e.g. https://api.itool.tech)
 //   AUTH_REQUIRED=true            computers need an active Pro account (with ITOOL_CORE_BILLING_KEY)
 //   SUPABASE_URL + SUPABASE_ANON_KEY + SUPABASE_SERVICE_ROLE_KEY   legacy fallback for self-hosted deployments
@@ -55,6 +57,7 @@ if (rawExpectedMinLinks) {
   expectedMinLinks = parsed;
 }
 const webDirectory = parseWebClientDir(process.env.WEB_CLIENT_DIR);
+const webObservability = parseObservabilityFromEnv(process.env);
 
 const gateway = await startGateway({
   port,
@@ -66,6 +69,7 @@ const gateway = await startGateway({
     directory: webDirectory,
     account: account.url && account.anonKey ? { url: account.url, anonKey: account.anonKey } : undefined,
     previewOrigin: process.env.WEB_PREVIEW_ORIGIN,
+    observability: webObservability,
   },
   log: (message) => log("info", `[relay] ${message}`),
   verifyToken: account.url && account.anonKey ? supabaseVerifier(account.url, account.anonKey) : undefined,

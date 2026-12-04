@@ -53,6 +53,7 @@ describe("desktop-ui observability and ErrorBoundary", () => {
       root.unmount();
     });
     container.remove();
+    delete window.__LINKSHELL_CONFIG__;
     resetObservabilityForTests();
     vi.restoreAllMocks();
   });
@@ -83,6 +84,49 @@ describe("desktop-ui observability and ErrorBoundary", () => {
     expect(initSdk).not.toHaveBeenCalled();
     expect(isObservabilityEnabled()).toBe(false);
     expect(() => captureClientError(new Error("silent no-op"))).not.toThrow();
+  });
+
+  it("falls back to window.__LINKSHELL_CONFIG__.observability when build-time env is unset while respecting explicit options.env", () => {
+    const { client } = createMockClient();
+    const configs: LumaEyeConfig[] = [];
+    const initSdk = vi.fn((cfg: LumaEyeConfig) => {
+      configs.push(cfg);
+      return client;
+    });
+
+    // Invalid runtime config stays a zero-telemetry no-op.
+    window.__LINKSHELL_CONFIG__ = {
+      deployment: "official",
+      observability: { endpoint: "ftp://eye.example.com", key: "pk_bad" },
+    };
+    expect(initObservability({ initSdk })).toBeNull();
+    expect(initSdk).not.toHaveBeenCalled();
+
+    // Valid runtime config enables observability when options.env is omitted.
+    window.__LINKSHELL_CONFIG__ = {
+      deployment: "official",
+      observability: {
+        endpoint: "https://eye.itool.tech",
+        key: "pk_runtime_desktop",
+        project: "linkshell-desktop",
+      },
+    };
+    // Explicit options.env override remains isolated from window.__LINKSHELL_CONFIG__.
+    expect(initObservability({ env: {}, initSdk })).toBeNull();
+    expect(initSdk).not.toHaveBeenCalled();
+
+    const initialized = initObservability({ initSdk });
+    expect(initialized).toBe(client);
+    expect(isObservabilityEnabled()).toBe(true);
+    expect(configs).toHaveLength(1);
+    expect(configs[0]).toMatchObject({
+      endpoint: "https://eye.itool.tech",
+      key: "pk_runtime_desktop",
+      project: "linkshell-desktop",
+      replay: false,
+      autoErrors: false,
+      captureConsoleLogs: false,
+    });
   });
 
   it("initializes Luma Eye with replay disabled and scrubs every secret, path, grant, and prompt before capture", () => {

@@ -5,12 +5,20 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 export type WebClientMode = "bundled" | "external" | "disabled";
 
+export interface WebObservabilityOptions {
+  endpoint: string;
+  key: string;
+  project: string;
+}
+
 export interface WebOptions {
   /** Override bundled assets for development/external mounts, or `false` to disable the web client. */
   directory?: string | false;
   /** Only public account configuration belongs in the browser. */
   account?: { url: string; anonKey: string };
   previewOrigin?: string;
+  /** Public write-only Luma Eye config passed to the browser via `/config.js`; omitted when unset. */
+  observability?: WebObservabilityOptions;
 }
 
 export interface WebRequestHandler {
@@ -39,6 +47,46 @@ export function parseWebClientDir(raw: string | undefined): string | false | und
   const lower = trimmed.toLowerCase();
   if (lower === "off" || lower === "false") return false;
   return trimmed;
+}
+
+function isValidHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeObservability(
+  value: WebObservabilityOptions | undefined,
+): WebObservabilityOptions | undefined {
+  if (!value) return undefined;
+  const endpoint = value.endpoint?.trim();
+  const key = value.key?.trim();
+  if (!endpoint || !key || !isValidHttpUrl(endpoint)) return undefined;
+  return {
+    endpoint,
+    key,
+    project: value.project?.trim() || "linkshell-desktop",
+  };
+}
+
+/**
+ * Reads optional Luma Eye config (`LUMA_EYE_URL`, `LUMA_EYE_KEY`, `LUMA_EYE_PROJECT`) from env.
+ * Returns `undefined` unless both URL (valid HTTP/HTTPS) and non-empty public key are configured.
+ */
+export function parseObservabilityFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): WebObservabilityOptions | undefined {
+  const endpoint = env.LUMA_EYE_URL?.trim();
+  const key = env.LUMA_EYE_KEY?.trim();
+  if (!endpoint || !key || !isValidHttpUrl(endpoint)) return undefined;
+  return {
+    endpoint,
+    key,
+    project: env.LUMA_EYE_PROJECT?.trim() || "linkshell-desktop",
+  };
 }
 
 export function webHandler(options: WebOptions = {}): WebRequestHandler {
@@ -82,10 +130,12 @@ export function webHandler(options: WebOptions = {}): WebRequestHandler {
     if (!assets.has("/index.html") || !path || !["GET", "HEAD"].includes(request.method ?? "")) return false;
     let body: Buffer | string | undefined;
     if (path === "/config.js") {
+      const observability = sanitizeObservability(options.observability);
       const config = {
         deployment: options.account ? "official" : "self-hosted",
         ...(options.account ? { account: { url: options.account.url, anonKey: options.account.anonKey } } : {}),
         ...(options.previewOrigin ? { previewOrigin: options.previewOrigin } : {}),
+        ...(observability ? { observability } : {}),
       };
       body = `window.__LINKSHELL_CONFIG__ = ${JSON.stringify(config).replaceAll("<", "\\u003c")};\n`;
     } else {

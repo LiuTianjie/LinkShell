@@ -131,8 +131,17 @@ try {
     const desktop = join(root, 'apps/desktop');
     const electron = capture('node', [join(desktop, 'scripts/electron-dist.mjs'), arch]);
     const packaged = join(scratch, 'packaged');
+    // Official standalone desktop builds default to the public write-only Luma Eye desktop key unless opted out (=0).
+    const lumaEyeEnv = process.env.LINKSHELL_LUMA_EYE === '0'
+      ? {}
+      : {
+          VITE_LUMA_EYE_URL: process.env.VITE_LUMA_EYE_URL || 'https://eye.itool.tech',
+          VITE_LUMA_EYE_KEY: process.env.VITE_LUMA_EYE_KEY || 'pk_linkshell-deskto_112ba9fef0e259d2',
+          VITE_LUMA_EYE_PROJECT: process.env.VITE_LUMA_EYE_PROJECT || 'linkshell-desktop',
+          VITE_GIT_SHA: process.env.VITE_GIT_SHA || version,
+        };
     run('node', [join(desktop, 'scripts/package.mjs'), '--app', app, '--out', packaged, '--electron', electron], {
-      cwd: desktop, env: { ...process.env, LINKSHELL_SIGN_IDENTITY: identity, LINKSHELL_REQUIRE_SIGNED: '1' },
+      cwd: desktop, env: { ...process.env, ...lumaEyeEnv, LINKSHELL_SIGN_IDENTITY: identity, LINKSHELL_REQUIRE_SIGNED: '1' },
     });
     rmSync(app, { recursive: true });
     renameSync(join(packaged, 'LinkShell.app'), app);

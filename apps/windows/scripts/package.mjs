@@ -83,15 +83,25 @@ async function runPackage() {
   const bundle = join(scratch, 'LinkShell');
   const runtime = join(bundle, 'runtime');
   const cli = join(runtime, 'cli');
-  const run = (command, args, cwd = root) => {
-    const result = spawnSync(command, args, { cwd, windowsHide: true, stdio: 'inherit' });
+  const run = (command, args, cwd = root, env = process.env) => {
+    const result = spawnSync(command, args, { cwd, env, windowsHide: true, stdio: 'inherit' });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(`${command} failed (${result.status})`);
   };
   const pnpm = process.env.npm_execpath;
   if (!pnpm || !/pnpm\.(?:c?js)$/.test(pnpm)) throw new Error('Run through pnpm: pnpm --filter @linkshell/windows build:standalone');
+  // Official standalone desktop builds default to the public write-only Luma Eye desktop key unless opted out (=0).
+  const desktopUiEnv = process.env.LINKSHELL_LUMA_EYE === '0'
+    ? process.env
+    : {
+        ...process.env,
+        VITE_LUMA_EYE_URL: process.env.VITE_LUMA_EYE_URL || 'https://eye.itool.tech',
+        VITE_LUMA_EYE_KEY: process.env.VITE_LUMA_EYE_KEY || 'pk_linkshell-deskto_112ba9fef0e259d2',
+        VITE_LUMA_EYE_PROJECT: process.env.VITE_LUMA_EYE_PROJECT || 'linkshell-desktop',
+        VITE_GIT_SHA: process.env.VITE_GIT_SHA || version,
+      };
   run(process.execPath, [join(app, 'scripts/build.mjs'), `--arch=${arch}`]);
-  run(process.execPath, [pnpm, '--filter', '@linkshell/desktop-ui', 'build']);
+  run(process.execPath, [pnpm, '--filter', '@linkshell/desktop-ui', 'build'], root, desktopUiEnv);
   run(process.execPath, [pnpm, '--filter', '@linkshell/desktop', 'exec', 'tsc', '-p', 'tsconfig.json']);
   mkdirSync(runtime, { recursive: true });
   // Deploy the locked production graph. The portable copy replaces junctions with real files.

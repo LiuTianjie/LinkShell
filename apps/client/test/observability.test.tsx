@@ -159,6 +159,53 @@ describe("mobile client observability and ErrorBoundary", () => {
     expect(() => captureClientError(new Error("silent"))).not.toThrow();
   });
 
+  it("reads direct process.env.EXPO_PUBLIC_* values when options.env is omitted", () => {
+    const keys = [
+      "EXPO_PUBLIC_LUMA_EYE_URL",
+      "EXPO_PUBLIC_LUMA_EYE_KEY",
+      "EXPO_PUBLIC_LUMA_EYE_PROJECT",
+      "EXPO_PUBLIC_APP_VERSION",
+    ] as const;
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    try {
+      for (const k of keys) delete process.env[k];
+      const initSdk = vi.fn();
+      expect(initObservability({ initSdk, errorUtils: null })).toBeNull();
+      expect(initSdk).not.toHaveBeenCalled();
+
+      process.env.EXPO_PUBLIC_LUMA_EYE_URL = "https://eye.itool.tech";
+      process.env.EXPO_PUBLIC_LUMA_EYE_KEY = "pk_mobile_env";
+      process.env.EXPO_PUBLIC_LUMA_EYE_PROJECT = "linkshell-mobile";
+      process.env.EXPO_PUBLIC_APP_VERSION = "2.9.1";
+
+      const { client } = createMockRNClient();
+      const configs: LumaEyeRNConfig[] = [];
+      const initialized = initObservability({
+        initSdk: (cfg) => {
+          configs.push(cfg);
+          return client;
+        },
+        errorUtils: null,
+      });
+      expect(initialized).toBe(client);
+      expect(isObservabilityEnabled()).toBe(true);
+      expect(configs).toHaveLength(1);
+      expect(configs[0]).toMatchObject({
+        endpoint: "https://eye.itool.tech",
+        key: "pk_mobile_env",
+        project: "linkshell-mobile",
+        release: "2.9.1",
+        autoErrors: false,
+        captureConsoleLogs: false,
+      });
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    }
+  });
+
   it("wraps expo-sqlite/kv-store with sync & async fallback and isolates storage failures", async () => {
     const syncAdapter = createExpoKVStorage(mocks.storage);
     syncAdapter.setItem("outbox", "payload-1");

@@ -23,12 +23,17 @@ resources:
 env:
   PORT: "8787"
   RELAY_DATA_PATH: /data/relay.db
+  REQUIRE_NON_EMPTY_DB: "true"
   AUTH_REQUIRED: "true"
   # Trust node-edge internal proxy networks so rate limiting keys off each client's real IP.
   TRUSTED_PROXIES: "10.0.0.0/8,172.16.0.0/12,100.64.0.0/10,127.0.0.1"
   WS_CONNECT_RATE_LIMIT_MAX: "600"
   ITOOL_CORE_URL: https://api.itool.tech
   ITOOL_CORE_BILLING_KEY: ${ITOOL_CORE_BILLING_KEY}
+  # Public write-only Luma Eye browser telemetry config exposed to the official web workspace via `/config.js`.
+  LUMA_EYE_URL: https://eye.itool.tech
+  LUMA_EYE_KEY: pk_linkshell-deskto_112ba9fef0e259d2
+  LUMA_EYE_PROJECT: linkshell-desktop
   # The coturn on tecent (deploy/turn/): its shared secret and its stun:/turn: addresses, lent to computers for
   # screen video that finds no direct path. 6000 kbps (6 Mbps) keeps 1080p/1440p desktop text & motion smooth.
   TURN_SECRET: ${TURN_SECRET}

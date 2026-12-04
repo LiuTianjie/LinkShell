@@ -156,9 +156,37 @@ export function formatSanitizedCrashSummary(error: unknown, componentStack?: str
   return lines.join("\n");
 }
 
+interface WindowWithRuntimeObservability {
+  __LINKSHELL_CONFIG__?: {
+    observability?: {
+      endpoint?: unknown;
+      key?: unknown;
+      project?: unknown;
+    };
+  };
+}
+
 function readRuntimeEnv(): ObservabilityEnv {
-  const metaEnv = (import.meta as ImportMeta & { env?: ObservabilityEnv }).env;
-  return metaEnv ?? {};
+  // Vite statically replaces direct `import.meta.env.VITE_*` member expressions in production builds.
+  return {
+    VITE_LUMA_EYE_URL: import.meta.env.VITE_LUMA_EYE_URL,
+    VITE_LUMA_EYE_KEY: import.meta.env.VITE_LUMA_EYE_KEY,
+    VITE_LUMA_EYE_PROJECT: import.meta.env.VITE_LUMA_EYE_PROJECT,
+    VITE_GIT_SHA: import.meta.env.VITE_GIT_SHA,
+    MODE: import.meta.env.MODE,
+  };
+}
+
+function readWindowObservabilityConfig(): { endpoint: string; key: string; project?: string } | null {
+  const obs = (globalThis as { window?: WindowWithRuntimeObservability }).window
+    ?.__LINKSHELL_CONFIG__?.observability;
+  if (!obs || typeof obs !== "object") return null;
+  const endpoint = typeof obs.endpoint === "string" ? obs.endpoint.trim() : "";
+  const key = typeof obs.key === "string" ? obs.key.trim() : "";
+  if (!endpoint || !key || !isValidHttpUrl(endpoint)) return null;
+  const project =
+    typeof obs.project === "string" && obs.project.trim() ? obs.project.trim() : undefined;
+  return { endpoint, key, project };
 }
 
 function isValidHttpUrl(value: string): boolean {
@@ -176,14 +204,26 @@ export function isObservabilityEnabled(): boolean {
 
 /**
  * Strictly opt-in Luma Eye initialization for Desktop / Web UI.
- * Remains a complete zero-telemetry no-op unless BOTH `VITE_LUMA_EYE_URL` and `VITE_LUMA_EYE_KEY` are set.
+ * Remains a complete zero-telemetry no-op unless BOTH build-time `VITE_LUMA_EYE_URL` / `VITE_LUMA_EYE_KEY`
+ * or runtime `window.__LINKSHELL_CONFIG__.observability` (`endpoint` + `key`) are valid.
  */
 export function initObservability(options: InitObservabilityOptions = {}): LumaEyeClient | null {
   if (activeClient) return activeClient;
 
   const env = options.env ?? readRuntimeEnv();
-  const endpoint = env.VITE_LUMA_EYE_URL?.trim();
-  const key = env.VITE_LUMA_EYE_KEY?.trim();
+  let endpoint = env.VITE_LUMA_EYE_URL?.trim();
+  let key = env.VITE_LUMA_EYE_KEY?.trim();
+  let project = env.VITE_LUMA_EYE_PROJECT?.trim();
+
+  if ((!endpoint || !key || !isValidHttpUrl(endpoint)) && options.env === undefined) {
+    const runtimeConfig = readWindowObservabilityConfig();
+    if (runtimeConfig) {
+      endpoint = runtimeConfig.endpoint;
+      key = runtimeConfig.key;
+      project = runtimeConfig.project;
+    }
+  }
+
   if (!endpoint || !key || !isValidHttpUrl(endpoint)) {
     return null;
   }
@@ -195,7 +235,7 @@ export function initObservability(options: InitObservabilityOptions = {}): LumaE
     const client = initSdk({
       endpoint,
       key,
-      project: env.VITE_LUMA_EYE_PROJECT?.trim() || "linkshell-desktop",
+      project: project || "linkshell-desktop",
       env: env.MODE?.trim() || "production",
       release: env.VITE_GIT_SHA?.trim() || "dev",
       replay: false,
