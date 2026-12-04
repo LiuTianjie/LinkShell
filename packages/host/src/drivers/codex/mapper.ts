@@ -36,6 +36,8 @@ export interface CodexThread {
   model?: string | null;
   createdAt: number;
   updatedAt: number;
+  /** Unix timestamp (in seconds) used by Codex for sidebar recency ordering; untouched by thread/resume. */
+  recencyAt?: number | null;
   status?: { type: string; activeFlags?: string[] };
   /** The thread's file on disk, when the server says where it is. */
   path?: string | null;
@@ -147,6 +149,10 @@ export function threadStateOf(status: CodexThread["status"]): SessionState {
 }
 
 export function threadToDiscovered(thread: CodexThread): DiscoveredSession {
+  const activityAt =
+    typeof thread.recencyAt === "number" && Number.isFinite(thread.recencyAt) && thread.recencyAt > 0
+      ? thread.recencyAt
+      : thread.updatedAt;
   return {
     nativeId: thread.id,
     cwd: thread.cwd,
@@ -154,7 +160,7 @@ export function threadToDiscovered(thread: CodexThread): DiscoveredSession {
     preview: thread.preview || undefined,
     model: thread.model ?? undefined,
     createdAt: thread.createdAt * 1000,
-    updatedAt: thread.updatedAt * 1000,
+    updatedAt: activityAt * 1000,
     state: threadStateOf(thread.status),
     forkedFrom: thread.forkedFromId ?? undefined,
   };

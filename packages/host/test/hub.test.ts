@@ -1222,4 +1222,77 @@ describe("SessionHub discovery refresh", () => {
       bulkheadStore.close();
     }
   });
+
+  it("keeps updatedAt stable across idle attach, non-activity updates, missing discovery timestamps, and attach-window metadata bumps", async () => {
+    const oldTs = Date.now() - 3 * 3_600_000;
+    let discoveredUpdatedAt = oldTs;
+    const stableDriver = new FakeDriver("stable");
+    stableDriver.sessions = [
+      { nativeId: "s-idle", cwd: "/w/app", createdAt: oldTs, updatedAt: discoveredUpdatedAt, state: "idle" },
+    ];
+    stableDriver.listSessions = async () => [
+      { nativeId: "s-idle", cwd: "/w/app", createdAt: oldTs, updatedAt: discoveredUpdatedAt, state: "idle" },
+    ];
+    stableDriver.attach = async (nativeId) => {
+      // Simulate an agent whose session/load or thread/resume touches its own metadata timestamp to now
+      // and emits standing/non-activity updates (status, mode, notice) + historical replay info.
+      discoveredUpdatedAt = Math.floor(Date.now() / 1000) * 1000;
+      stableDriver.emit({ sessionUpdate: "ls_status", state: "idle", turnActive: false }, undefined, nativeId);
+      stableDriver.emit({ sessionUpdate: "current_mode_update", currentModeId: "default" }, undefined, nativeId);
+      stableDriver.emit({ sessionUpdate: "ls_notice", level: "info", title: "Loaded from cache" }, undefined, nativeId);
+      return [
+        {
+          itemId: "h-info",
+          ts: oldTs,
+          updates: [{ sessionUpdate: "session_info_update", title: "Old Title", updatedAt: new Date().toISOString() }],
+        },
+        {
+          itemId: "h-msg",
+          ts: oldTs,
+          updates: [{ sessionUpdate: "ls_message", messageId: "m1", role: "agent", content: [text("old reply")] }],
+        },
+      ];
+    };
+
+    const tsStore = new HostStore(join(dir, "stable-order.db"));
+    const tsHub = new SessionHub(tsStore, [stableDriver], () => {});
+    try {
+      await tsHub.start({ discoveryIntervalMs: 0 });
+      expect(tsHub.getSession("stable:s-idle").updatedAt).toBe(oldTs);
+
+      // 1. Subscribing (clicking/opening) the idle session must NOT bump updatedAt.
+      const sub = { event: () => {} };
+      const joined = await tsHub.subscribe("stable:s-idle", 0, sub);
+      expect(joined.session.updatedAt).toBe(oldTs);
+
+      // 2. Subsequent discovery seeing the attach-window timestamp bump still preserves oldTs.
+      await tsHub.refreshDiscovery();
+      expect(tsHub.getSession("stable:s-idle").updatedAt).toBe(oldTs);
+
+      // 3. Discovery omitting updatedAt (0) preserves existing updatedAt rather than fabricating Date.now().
+      discoveredUpdatedAt = 0;
+      await tsHub.refreshDiscovery();
+      expect(tsHub.getSession("stable:s-idle").updatedAt).toBe(oldTs);
+
+      // 4. Historical activity update carrying an explicit old ts does not stomp updatedAt with Date.now().
+      stableDriver.host?.update("stable", "s-idle", {
+        sessionUpdate: "ls_message",
+        messageId: "m-hist",
+        role: "agent",
+        content: [text("historical reconciliation")],
+      }, undefined, oldTs - 5000);
+      expect(tsHub.getSession("stable:s-idle").updatedAt).toBe(oldTs);
+
+      // 5. Real future activity (outside the attach window) DOES advance updatedAt.
+      const realFutureTs = Date.now() + 10_000;
+      discoveredUpdatedAt = realFutureTs;
+      await tsHub.refreshDiscovery();
+      expect(tsHub.getSession("stable:s-idle").updatedAt).toBe(realFutureTs);
+
+      tsHub.unsubscribe("stable:s-idle", sub);
+    } finally {
+      await tsHub.stop();
+      tsStore.close();
+    }
+  });
 });

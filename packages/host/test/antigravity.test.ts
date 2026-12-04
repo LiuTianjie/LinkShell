@@ -719,12 +719,19 @@ describe("Antigravity goal and metadata hardening", () => {
       harness.followChildren = () => {};
       harness.followDbChildren = () => {};
 
-      // 1. Idle session on attach: must reconcile active goal to null in both host update and history items.
+      // 1. Idle session on attach: must reconcile active goal to null in both host update and history items,
+      //    and must NOT emit a synthetic ls_turn (which would bump updatedAt on read-only clicks).
       let running = false;
       harness.isConversationRunningInDesktop = () => running;
       const idleItems = await driver.attach("sess-idle", { cwd: root });
       const idleWatcher = harness.desktopWatchers.get("sess-idle");
       expect(idleWatcher?.goal).toBeNull();
+      expect(updates.some((u) => u.sessionUpdate === "ls_turn")).toBe(false);
+      expect(updates.filter((u) => u.sessionUpdate === "ls_status").at(-1)).toEqual({
+        sessionUpdate: "ls_status",
+        state: "idle",
+        turnActive: false,
+      });
       expect(updates.filter((u) => u.sessionUpdate === "ls_goal").at(-1)).toEqual({ sessionUpdate: "ls_goal", goal: null });
       const lastHistoryGoal = idleItems.flatMap((i) => i.updates).filter((u) => u.sessionUpdate === "ls_goal").at(-1);
       expect(lastHistoryGoal).toEqual({ sessionUpdate: "ls_goal", goal: null });

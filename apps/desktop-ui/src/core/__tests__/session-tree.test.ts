@@ -392,6 +392,13 @@ describe("consolidateProjectRoot & desktopSessionTree smart root consolidation",
       ["desktop:local", "local-wait"],
       ["wss://gateway.itool.tech#offline-win", "win-s1"],
     ]);
+    // Cross-computer `activeEntries` ONLY contains waiting + running (never idle `mini-s-old`).
+    expect(result.activeEntries.map((entry) => entry.session.id)).toEqual([
+      "mini-s-new",
+      "local-wait",
+      "win-s1",
+      "local-run",
+    ]);
 
     // 6. Live streaming token deltas within the same 1-minute bucket NEVER reorder computers, projects, or sessions
     const afterStream = computerSessionTrees([

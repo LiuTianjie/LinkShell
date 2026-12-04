@@ -156,12 +156,14 @@ export function isActivity(update: SessionUpdate): boolean {
     case "ls_config":
     case "ls_goal":
     case "available_commands_update":
+    case "current_mode_update":
     case "usage_update":
     // What state a session is in and who drives it are said again whenever it
     // is opened; a turn starting or ending is what counts.
     case "ls_async_questions":
     case "ls_status":
     case "ls_driver":
+    case "ls_notice":
     // A task's record is said again whenever the session is opened; its end is followed by the agent's turn about it.
     case "ls_task":
       return false;

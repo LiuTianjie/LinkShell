@@ -504,7 +504,8 @@ export class AcpDriver implements AgentDriver {
       for (const info of page.sessions ?? []) {
         if (!wanted(info.sessionId) || !this.sessionExists(info.sessionId, info.cwd)) continue;
         if (Array.isArray(info.additionalDirectories) && info.additionalDirectories.every((path) => typeof path === "string" && isAbsolute(path))) this.discoveredDirectories.set(info.sessionId, info.additionalDirectories);
-        const updatedAt = info.updatedAt ? Date.parse(info.updatedAt) || Date.now() : Date.now();
+        const parsedUpdatedAt = info.updatedAt ? Date.parse(info.updatedAt) : Number.NaN;
+        const updatedAt = Number.isFinite(parsedUpdatedAt) && parsedUpdatedAt > 0 ? parsedUpdatedAt : 0;
         found.push({
           nativeId: info.sessionId, cwd: info.cwd, title: info.title ?? undefined, createdAt: updatedAt, updatedAt,
           state: await this.discoveredState(info.sessionId, info.cwd),

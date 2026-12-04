@@ -158,16 +158,20 @@ describe("Slice 2A-4 Core Engine, Fusion, Management, Screen & Unified Router", 
         "s-recent-idle",
       ]);
 
-      // 3. `selectActiveSidebarSessions` / `tree.active` tiers: waiting -> running -> <6h recent (excluding >6h stale `s-stale-tmp`)
+      // 3. `selectActiveSidebarSessions` / `tree.active` ONLY includes genuinely active sessions (waiting -> running);
+      //    idle sessions (even freshly finished 30m ago) stay in the project tree and are never listed as active.
       expect(tree.active.map((s) => s.id)).toEqual([
         "s-old-resumed",
         "s-run-a",
         "s-run-b",
-        "s-recent-idle",
       ]);
       expect(
-        selectActiveSidebarSessions(initialSessions, now, 1).map((s) => s.id),
-      ).toEqual(["s-old-resumed", "s-run-a", "s-run-b", "s-recent-idle"]);
+        selectActiveSidebarSessions([
+          makeSession("s-just-finished", now - 10_000, { state: "idle", updatedAt: now - 1_000 }),
+          makeSession("s-failed", now - 20_000, { state: "error", updatedAt: now - 2_000 }),
+          makeSession("s-offline", now - 30_000, { state: "offline", updatedAt: now - 3_000 }),
+        ]),
+      ).toEqual([]);
     });
 
     it("nests forked and subagent children under their root ancestor and handles parent cycles safely", () => {

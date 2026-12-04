@@ -372,6 +372,12 @@ export class CodexDriver implements AgentDriver {
   private readonly announced = new Map<string, string>();
   /** Per-server support for paginated turn hydration (`excludeTurns` + `thread/turns/list`); cleared on reconnect. */
   private readonly paginatedTurns = new Map<Home, boolean>();
+  /** Whether the own app-server accepts `sortKey: "recency_at"` on `thread/list`; cleared on reconnect. */
+  private recencySortSupported?: boolean;
+  /** Last known real activity timestamp per thread (ms), used when older Codex builds omit `recencyAt`. */
+  private readonly knownActivityAt = new Map<string, number>();
+  /** Holds pre-resume timestamps for older Codex builds whose `thread/resume` bumps `updatedAt` without `recencyAt`. */
+  private readonly resumeTimestampHold = new Map<string, { before: number; bumped: number }>();
   private readonly observeIntervalMs: number;
   private readonly releaseDelayMs: number;
   private readonly confirmStartMs: number;
@@ -445,6 +451,9 @@ export class CodexDriver implements AgentDriver {
     await this.server?.stop();
     this.server = undefined;
     this.paginatedTurns.clear();
+    this.recencySortSupported = undefined;
+    this.knownActivityAt.clear();
+    this.resumeTimestampHold.clear();
   }
 
   private readonly attention = new Map<string, { stamp: string; value: CodexAttention | undefined; path: string; session: DiscoveredSession }>();
@@ -479,17 +488,49 @@ export class CodexDriver implements AgentDriver {
     return archivedThreadIds((this.options.env ?? process.env).CODEX_HOME || join(homedir(), ".codex"));
   }
 
+  private discoveredOf(thread: CodexThread): DiscoveredSession {
+    const discovered = threadToDiscovered(thread);
+    if (typeof thread.recencyAt === "number" && Number.isFinite(thread.recencyAt) && thread.recencyAt > 0) {
+      this.resumeTimestampHold.delete(thread.id);
+      this.knownActivityAt.set(thread.id, discovered.updatedAt);
+      return discovered;
+    }
+    const hold = this.resumeTimestampHold.get(thread.id);
+    if (hold) {
+      if (discovered.updatedAt === hold.bumped) {
+        return { ...discovered, updatedAt: hold.before };
+      }
+      this.resumeTimestampHold.delete(thread.id);
+    }
+    this.knownActivityAt.set(thread.id, discovered.updatedAt);
+    return discovered;
+  }
+
+  private async listThreads(limit: number): Promise<{ data: CodexThread[] }> {
+    const base = { limit, archived: false, modelProviders: [], useStateDbOnly: true };
+    if (this.recencySortSupported !== false) {
+      try {
+        const result = await this.rpc<{ data: CodexThread[] }>("thread/list", { ...base, sortKey: "recency_at" });
+        this.recencySortSupported = true;
+        return result;
+      } catch (error) {
+        if (!(error instanceof RpcError && (error.code === -32602 || error.code === -32600))) throw error;
+        this.recencySortSupported = false;
+      }
+    }
+    return this.rpc<{ data: CodexThread[] }>("thread/list", { ...base, sortKey: "updated_at" }).catch((error: unknown) => {
+      if (!(error instanceof RpcError && error.code === -32602)) throw error;
+      return this.rpc<{ data: CodexThread[] }>("thread/list", { limit, archived: false });
+    });
+  }
+
   async listSessions(limit: number): Promise<DiscoveredSession[]> {
     // A scan-and-repair of the entire rollout directory on every poll times out on large histories.
     // Other interactive clients can also be using a different provider, or an older active thread.
     void this.connectShared(); // Also receive thread/started when the desktop uses its local daemon.
-    const params = { limit, archived: false, sortKey: "updated_at", modelProviders: [], useStateDbOnly: true };
-    const result = await this.rpc<{ data: CodexThread[] }>("thread/list", params).catch((error: unknown) => {
-      if (!(error instanceof RpcError && error.code === -32602)) throw error;
-      return this.rpc<{ data: CodexThread[] }>("thread/list", { limit, archived: false });
-    });
+    const result = await this.listThreads(limit);
     return result.data.map((thread) => {
-      const discovered = { ...threadToDiscovered(thread), archived: false };
+      const discovered = { ...this.discoveredOf(thread), archived: false };
       // This host's app-server only knows the state of the threads loaded in it.
       const state = this.stateElsewhere(thread.id);
       const stamp = thread.path ? fileStamp(thread.path) : undefined;
@@ -544,7 +585,7 @@ export class CodexDriver implements AgentDriver {
     });
     // (Not `startedHere`: unlike a new thread, a fork has turns to import when it is opened.)
     this.settings.set(result.thread.id, settingsFrom(result as unknown as Record<string, unknown>));
-    const discovered = threadToDiscovered(result.thread);
+    const discovered = this.discoveredOf(result.thread);
     return { ...discovered, cwd: discovered.cwd || options.cwd, model: discovered.model ?? result.model };
   }
 
@@ -566,7 +607,7 @@ export class CodexDriver implements AgentDriver {
     } finally {
       this.startsInFlight.delete(starting);
     }
-    const discovered = threadToDiscovered(result.thread);
+    const discovered = this.discoveredOf(result.thread);
     return { ...discovered, model: discovered.model ?? result.model };
   }
 
@@ -591,7 +632,7 @@ export class CodexDriver implements AgentDriver {
       if (error instanceof Error && /session .+ is archived\b/i.test(error.message)) {
         // Archives remain readable; opening history must not unarchive or resume the agent.
         const thread = await this.readThread(nativeId);
-        this.host?.sessionSeen(this.id, { ...threadToDiscovered(thread), archived: true, state: "idle", asyncQuestions: [] });
+        this.host?.sessionSeen(this.id, { ...this.discoveredOf(thread), archived: true, state: "idle", asyncQuestions: [] });
         const history = await this.withSubAgents(nativeId, thread, threadToHistory(thread, this.mcpApps.lookup(nativeId)));
         this.host?.update(this.id, nativeId, { sessionUpdate: "ls_status", state: "idle" });
         return history;
@@ -624,6 +665,7 @@ export class CodexDriver implements AgentDriver {
    * server sends from then on is held until `goLive`.
    */
   private async subscribe(threadId: string): Promise<Joined> {
+    const beforeActivityAt = this.knownActivityAt.get(threadId);
     this.joining.set(threadId, []);
     try {
       // On a running thread, thread/resume rejoins it; otherwise it loads it from disk.
@@ -670,6 +712,23 @@ export class CodexDriver implements AgentDriver {
       const model = resumedSettings.model ?? thread.model ?? (typeof rolloutContext?.model === "string" ? rolloutContext.model : undefined);
       this.settings.set(threadId, model ? { ...resumedSettings, model } : resumedSettings);
       if (thread.cwd) this.cwds.set(threadId, thread.cwd);
+      // Older Codex builds lack `recencyAt` and bump `updatedAt` on `thread/resume` even for idle reads.
+      if (
+        !(typeof thread.recencyAt === "number" && Number.isFinite(thread.recencyAt) && thread.recencyAt > 0) &&
+        !thread.turns?.some((turn) => turn.status === "inProgress")
+      ) {
+        const lastTurn = thread.turns?.at(-1);
+        const lastStamp = lastTurn?.completedAt ?? lastTurn?.startedAt;
+        const inferredBefore =
+          typeof lastStamp === "number" && Number.isFinite(lastStamp) && lastStamp > 0
+            ? (lastStamp < 1e12 ? lastStamp * 1000 : lastStamp)
+            : undefined;
+        const before = beforeActivityAt ?? inferredBefore;
+        const bumped = thread.updatedAt * 1000;
+        if (before !== undefined && bumped > before) {
+          this.resumeTimestampHold.set(threadId, { before, bumped });
+        }
+      }
       return { thread, underWay };
     } catch (error) {
       this.joining.delete(threadId);
@@ -1458,6 +1517,7 @@ export class CodexDriver implements AgentDriver {
   }
 
   async prompt(nativeId: string, content: ContentBlock[], clientMessageId: string, _context?: string, steer = false): Promise<"started" | "steered" | "queued"> {
+    this.resumeTimestampHold.delete(nativeId);
     await this.takeUp(nativeId);
     const command = commandOf(content);
     if (command) {
@@ -2208,6 +2268,7 @@ export class CodexDriver implements AgentDriver {
    */
   private onDisconnected(reason: string): void {
     this.paginatedTurns.delete("own");
+    this.recencySortSupported = undefined;
     if (this.stopped) return;
     this.host?.log(`[codex] ${reason}; waiting for socket reconnect`);
     // Approvals from the closed socket cannot be answered on the old RPC peer; clear them cleanly.
@@ -2301,6 +2362,7 @@ export class CodexDriver implements AgentDriver {
 
   private onDown(reason: string): void {
     this.paginatedTurns.delete("own");
+    this.recencySortSupported = undefined;
     this.clearModels();
     this.skills.clear();
     if (this.stopped) return;
@@ -2454,7 +2516,7 @@ export class CodexDriver implements AgentDriver {
         this.subThreads.add(thread.id);
         return;
       }
-      this.host?.sessionSeen(this.id, threadToDiscovered(thread));
+      this.host?.sessionSeen(this.id, this.discoveredOf(thread));
       if (from === "shared") {
         // A plain `codex` opened it in Codex's background server. It is joined
         // there when a device opens it: until then this host keeps nothing loaded.
@@ -2531,6 +2593,7 @@ export class CodexDriver implements AgentDriver {
       // A message that waited in Codex's queue has started.
       if (update.sessionUpdate === "user_message_chunk" && this.waiting.has(mapped.threadId)) void this.syncWaiting(mapped.threadId);
       if (update.sessionUpdate !== "ls_turn") continue;
+      this.resumeTimestampHold.delete(mapped.threadId);
       if (update.state === "started") this.fresh.delete(mapped.threadId);
       else { void this.syncTasks(mapped.threadId); this.considerRelease(mapped.threadId); }
     }

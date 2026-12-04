@@ -453,9 +453,17 @@ export class ClaudeDriver extends AcpDriver {
       history = toHistory(mergeByTime(transcript.updates, nested), state.tracker, (update) => transcriptTimes.get(update), underway)
         .map((item) => ({ ...item, updates: item.updates.map((update) => this.withPage(nativeId, update)) }));
       const working = (await this.discoveredState(nativeId, context.cwd)) === "running";
+      let fallbackTs: number | undefined;
+      try {
+        fallbackTs = Math.floor(statSync(path).mtimeMs);
+      } catch {
+        fallbackTs = history.at(-1)?.ts;
+      }
       for (const update of underway) {
         const call = (update as { parentToolCallId?: string; toolCallId?: string }).parentToolCallId ?? (update as { toolCallId?: string }).toolCallId;
-        if (working || (call && (transcript.agents.has(call) || activity.isRunning(call)))) this.host?.update(this.id, nativeId, update, undefined, transcriptTimes.get(update));
+        if (working || (call && (transcript.agents.has(call) || activity.isRunning(call)))) {
+          this.host?.update(this.id, nativeId, update, undefined, transcriptTimes.get(update) ?? fallbackTs);
+        }
       }
       // A terminal tool item is deduplicated during history import. Its workflow
       // sidecars can still have changed while the host was down, so reconcile the
@@ -467,7 +475,9 @@ export class ClaudeDriver extends AcpDriver {
       for (const update of nested) {
         if (update.sessionUpdate === "ls_turn" && update.parentToolCallId && calls.has(update.parentToolCallId)) turns.set(update.parentToolCallId, update);
       }
-      for (const update of [...snapshots, ...turns.values()]) this.host?.update(this.id, nativeId, update, undefined, transcriptTimes.get(update));
+      for (const update of [...snapshots, ...turns.values()]) {
+        this.host?.update(this.id, nativeId, update, undefined, transcriptTimes.get(update) ?? fallbackTs);
+      }
       offset = transcript.size;
       this.backgroundAgents.set(nativeId, transcript.agents);
       this.seenLines.set(nativeId, transcript.seen);

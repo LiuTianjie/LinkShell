@@ -574,4 +574,34 @@ describe("token usage and mid-turn command streaming", () => {
       replaceOutput: "pre-join\nlive line\n",
     });
   });
+
+  it("prefers Codex recencyAt over metadata updatedAt in threadToDiscovered", () => {
+    expect(
+      threadToDiscovered({
+        id: "t-recency",
+        cwd: "/w",
+        createdAt: 1000,
+        updatedAt: 5000,
+        recencyAt: 2000,
+      }).updatedAt,
+    ).toBe(2_000_000);
+    expect(
+      threadToDiscovered({
+        id: "t-legacy",
+        cwd: "/w",
+        createdAt: 1000,
+        updatedAt: 5000,
+        recencyAt: null,
+      }).updatedAt,
+    ).toBe(5_000_000);
+    expect(
+      threadToDiscovered({
+        id: "t-zero",
+        cwd: "/w",
+        createdAt: 1000,
+        updatedAt: 5000,
+        recencyAt: 0,
+      }).updatedAt,
+    ).toBe(5_000_000);
+  });
 });

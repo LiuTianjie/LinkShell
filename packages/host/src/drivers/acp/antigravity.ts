@@ -2467,7 +2467,7 @@ export class AntigravityDriver extends AcpDriver {
         const brainDir = join(desktop.dataDir, "brain", row.id);
         if (!existsSync(brainDir) && !this.desktopWatchers.has(row.id)) continue;
         const cwd = parseWorkspaceCwd(row.workspaceUris, home);
-        const updatedAt = row.lastModified || Date.now();
+        const updatedAt = Number.isFinite(row.lastModified) && row.lastModified > 0 ? row.lastModified : 0;
         const title = row.title || this.untitledTitle(row.id, resolveDesktopTranscriptPath(desktop.dataDir, row.id));
         const watcher = this.desktopWatchers.get(row.id);
         // A followed conversation's watcher knows best (it also covers a turn the phone just started).
@@ -3337,9 +3337,8 @@ export class AntigravityDriver extends AcpDriver {
         watcher.goal = null;
         watcher.tail.state.goal = null;
       }
-      if (state === "idle") {
-        this.host?.update(this.id, nativeId, { sessionUpdate: "ls_turn", state: "ended", stopReason: "end_turn" });
-      }
+      // Report state via ls_status (non-activity) instead of synthesizing ls_turn: ended;
+      // opening an idle conversation to read it must not bump updatedAt or append turn-end rows.
       this.host?.update(this.id, nativeId, {
         sessionUpdate: "ls_status",
         state,

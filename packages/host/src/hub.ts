@@ -123,6 +123,12 @@ export class SessionHub {
   private readonly permissionsInFlight = new Map<string, Promise<void>>();
   private readonly claimedPermissions = new Set<string>();
   private readonly activeGoals = new Set<string>();
+  /**
+   * Time window of an idle read-only `driver.attach()` per session. If an agent's own
+   * `session/load` or `thread/resume` touched its metadata timestamp during that exact
+   * window without starting any turn, discovery ignores that bump so clicking never reorders.
+   */
+  private readonly attachIdleWindows = new Map<string, { start: number; end: number }>();
   private readonly auth = new Map<string, { value: AgentAuth; checkedAt: number }>();
   /** Terminals (`linkshell <agent>`) currently driving handoff sessions. */
   private readonly desktops = new Map<string, DesktopController>();
@@ -1390,6 +1396,7 @@ export class SessionHub {
     }
     const afterAttach = this.promptsInFlight.get(inflightKey);
     if (afterAttach) return afterAttach;
+    this.attachIdleWindows.delete(sessionId);
     const live = this.liveFor(sessionId);
     // An answer belongs in the turn that asked it, even from an older client using the normal queue.
     // A Claude on the computer waiting on its question waits for nothing else: anything sent answers it.
@@ -1947,7 +1954,9 @@ export class SessionHub {
       return Promise.reject(error);
     }
     live.buffer = [];
+    const attachStart = Date.now();
     live.attaching = (async () => {
+      let attached = false;
       try {
         const history = await driver.attach(summary.nativeId, { cwd: summary.cwd });
         // Old turns are not live: replay them quietly and announce the result once.
@@ -1984,16 +1993,37 @@ export class SessionHub {
         const archived = Boolean(this.store.getSession(sessionId)?.archived);
         live.attached = !archived;
         live.driverAttached = true;
+        attached = true;
         if (archived && live.subscribers.size === 0 && driver.detachWhenIdle) {
           this.detachWhenIdle(sessionId, 0);
         }
       } finally {
         const buffered = live.buffer ?? [];
         live.buffer = undefined;
+        let bufferedActivity = false;
         for (const { update, itemId, ts } of buffered) {
           // History already covered this item; skip its completion to avoid a duplicate.
           if (itemId && this.store.isItemLogged(sessionId, itemId)) continue;
+          if (isActivity(update)) bufferedActivity = true;
           this.commit(sessionId, update, itemId, ts);
+        }
+        if (attached) {
+          const current = this.store.getSession(sessionId);
+          const idleAfterAttach =
+            !bufferedActivity &&
+            !live.turnActive &&
+            live.permissions.size === 0 &&
+            current?.state !== "running" &&
+            current?.state !== "waiting";
+          if (idleAfterAttach) {
+            const attachEnd = Date.now();
+            this.attachIdleWindows.set(sessionId, {
+              start: Math.floor(attachStart / 1000) * 1000,
+              end: Math.ceil(attachEnd / 1000) * 1000,
+            });
+          } else {
+            this.attachIdleWindows.delete(sessionId);
+          }
         }
         live.attaching = undefined;
       }
@@ -2003,8 +2033,9 @@ export class SessionHub {
 
   private recordDiscovered(agent: string, session: DiscoveredSession): void {
     // Deleted in LinkShell: an agent without native delete keeps listing it.
-    if (this.store.isRemoved(sessionIdFor(agent, session.nativeId))) return;
-    const before = this.store.getSession(sessionIdFor(agent, session.nativeId));
+    const id = sessionIdFor(agent, session.nativeId);
+    if (this.store.isRemoved(id)) return;
+    const before = this.store.getSession(id);
     const driver = this.drivers.get(agent);
     const availability = driver?.nativeSessionAvailability?.(session.nativeId, session.cwd);
     if (availability === "missing") {
@@ -2013,16 +2044,33 @@ export class SessionHub {
     }
     const restored = availability === "available" && !!before && this.store.isNativeMissing(before.id);
     if (restored) this.store.setNativeMissing(before!.id, false);
-    if (before && session.updatedAt > before.updatedAt) {
+    const now = Date.now();
+    const reportedUpdatedAt = Number.isFinite(session.updatedAt) && session.updatedAt > 0 ? session.updatedAt : undefined;
+    const reportedCreatedAt = Number.isFinite(session.createdAt) && session.createdAt > 0 ? session.createdAt : undefined;
+    let resolvedUpdatedAt = reportedUpdatedAt ?? before?.updatedAt ?? now;
+    const resolvedCreatedAt = reportedCreatedAt ?? before?.createdAt ?? resolvedUpdatedAt;
+    if (session.state === "running" || session.state === "waiting") {
+      this.attachIdleWindows.delete(id);
+    } else if (before && resolvedUpdatedAt > before.updatedAt) {
+      const attachWin = this.attachIdleWindows.get(id);
+      if (attachWin) {
+        if (resolvedUpdatedAt >= attachWin.start && resolvedUpdatedAt <= attachWin.end) {
+          resolvedUpdatedAt = before.updatedAt;
+        } else if (resolvedUpdatedAt > attachWin.end) {
+          this.attachIdleWindows.delete(id);
+        }
+      }
+    }
+    if (before && resolvedUpdatedAt > before.updatedAt) {
       // Renamed just now: the session keeps its place in the list.
       const renamed = this.store.getDriverState(before.id, RENAMED);
       const hold = this.parseDriverJson<{ updatedAt: number; until: number } | undefined>(renamed, undefined);
-      if (hold && typeof hold.until === "number" && session.updatedAt <= hold.until) {
-        session = { ...session, updatedAt: before.updatedAt };
+      if (hold && typeof hold.until === "number" && resolvedUpdatedAt <= hold.until) {
+        resolvedUpdatedAt = before.updatedAt;
       }
     }
     const stored = this.store.upsertSession({
-      id: sessionIdFor(agent, session.nativeId),
+      id,
       agent,
       nativeId: session.nativeId,
       cwd: session.cwd,
@@ -2030,8 +2078,8 @@ export class SessionHub {
       preview: session.preview ? compact(session.preview, PREVIEW_LENGTH) : undefined,
       model: session.model,
       state: session.state,
-      createdAt: session.createdAt,
-      updatedAt: session.updatedAt,
+      createdAt: resolvedCreatedAt,
+      updatedAt: resolvedUpdatedAt,
     });
     const { created } = stored;
     const summary = this.reconcileAppArchive(session.archived !== undefined && session.archived !== stored.summary.archived
@@ -2091,9 +2139,11 @@ export class SessionHub {
     } else if (update.sessionUpdate === "ls_notice") {
       live.noticeSeq = (live.noticeSeq ?? 0) + 1;
     }
-    const event = this.store.appendEvent(sessionId, update, ts, isActivity(update));
+    const activity = isActivity(update);
+    if (!live.importing && activity) this.attachIdleWindows.delete(sessionId);
+    const event = this.store.appendEvent(sessionId, update, ts, activity);
     if (itemId) this.store.markItemLogged(sessionId, itemId);
-    this.applyToSummary(sessionId, live, update);
+    this.applyToSummary(sessionId, live, update, ts);
     for (const subscriber of live.subscribers) {
       try {
         subscriber.event(event);
@@ -2120,7 +2170,7 @@ export class SessionHub {
     }
   }
 
-  private applyToSummary(sessionId: string, live: LiveSession, update: SessionUpdate): void {
+  private applyToSummary(sessionId: string, live: LiveSession, update: SessionUpdate, ts?: number): void {
     const before = this.store.getSession(sessionId);
     if (!before) return;
     let activityChanged = this.trackSubagent(live, update) && !live.importing;
@@ -2157,11 +2207,15 @@ export class SessionHub {
     if (live.importing) {
       // History keeps its own timestamps; don't make an old session look fresh.
       if (patch.state === "running" || patch.state === "waiting") delete patch.state;
+      delete patch.updatedAt;
       if (Object.keys(patch).length > 0) this.store.patchSession(sessionId, patch);
       live.importChanged = true;
       return;
     }
-    if (isActivity(update)) patch.updatedAt = Date.now();
+    if (isActivity(update)) {
+      const activityTs = ts ?? Date.now();
+      if (activityTs > before.updatedAt) patch.updatedAt = activityTs;
+    }
     this.emitSummary(this.store.patchSession(sessionId, patch));
   }
 

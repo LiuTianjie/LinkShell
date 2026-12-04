@@ -70,8 +70,6 @@ export function sessionTitle(session: Pick<SessionSummary, "title" | "preview" |
 }
 
 const RUNNING_SORT_BUCKET_MS = 60_000;
-const ACTIVE_RECENT_WINDOW_MS = 6 * 3_600_000;
-const DEFAULT_ACTIVE_RECENT_LIMIT = 6;
 
 export function sessionSortTimestamp(session: SessionSummary): number {
   const raw = session.updatedAt ?? session.createdAt;
@@ -88,10 +86,13 @@ export function byRecencyDesc(a: SessionSummary, b: SessionSummary): number {
   );
 }
 
+/**
+ * Selects genuinely active top-level sessions for the sidebar's Active section:
+ * only sessions waiting for user action (`waiting`) or actively running (`running`).
+ * Idle, errored, or offline sessions stay in the project tree and are never listed as active.
+ */
 export function selectActiveSidebarSessions(
   sessions: readonly SessionSummary[],
-  now: number = Date.now(),
-  recentLimit: number = DEFAULT_ACTIVE_RECENT_LIMIT,
 ): SessionSummary[] {
   const live = sessions.filter((session) => !session.archived);
   const liveIds = new Set(live.map((session) => session.id));
@@ -104,16 +105,7 @@ export function selectActiveSidebarSessions(
   const runningTier = topLevel
     .filter((session) => sessionGroup(session) === "running")
     .sort(byRecencyDesc);
-  const cutoff = now - ACTIVE_RECENT_WINDOW_MS;
-  const recentTier = topLevel
-    .filter(
-      (session) =>
-        sessionGroup(session) === "recent" &&
-        (session.updatedAt ?? session.createdAt) >= cutoff,
-    )
-    .sort(byRecencyDesc)
-    .slice(0, Math.max(0, recentLimit));
-  return [...waitingTier, ...runningTier, ...recentTier];
+  return [...waitingTier, ...runningTier];
 }
 
 /** Workspace container folders directly under `$HOME` that never absorb sibling child repos. */
@@ -447,7 +439,6 @@ export interface DesktopSessionTree {
 
 export interface DesktopSessionTreeOptions {
   now?: number;
-  recentLimit?: number;
 }
 
 /**
@@ -459,7 +450,7 @@ export interface DesktopSessionTreeOptions {
 export function desktopSessionTree(
   projects: ProjectSummary[],
   sessions: SessionSummary[],
-  options?: DesktopSessionTreeOptions,
+  _options?: DesktopSessionTreeOptions,
 ): DesktopSessionTree {
   const live = sessions.filter((session) => !session.archived);
 
@@ -672,7 +663,7 @@ export function desktopSessionTree(
   );
 
   return {
-    active: selectActiveSidebarSessions(live, options?.now, options?.recentLimit),
+    active: selectActiveSidebarSessions(live),
     groups: rankedGroups.map((item) => item.group),
   };
 }
@@ -804,20 +795,15 @@ export function computerSessionTrees(
   inputs: readonly ComputerSessionInput[],
   options?: DesktopSessionTreeOptions,
 ): ComputerSessionTreesResult {
-  const now = options?.now ?? Date.now();
-  const recentLimit = options?.recentLimit ?? DEFAULT_ACTIVE_RECENT_LIMIT;
-  const recentCutoff = now - ACTIVE_RECENT_WINDOW_MS;
-
   const computers: ComputerSessionTree[] = [];
   const waitingTier: ComputerActiveSession[] = [];
   const runningTier: ComputerActiveSession[] = [];
-  const recentTier: ComputerActiveSession[] = [];
 
   for (const input of inputs) {
     const isLocal = input.isLocal ?? input.key === DESKTOP_LOCAL;
     const online = Boolean(input.online);
     const loaded = Boolean(input.loaded);
-    const tree = desktopSessionTree(input.projects, input.sessions, { now, recentLimit });
+    const tree = desktopSessionTree(input.projects, input.sessions, options);
 
     const liveSessions = input.sessions.filter((s) => !s.archived);
     const liveIds = new Set(liveSessions.map((s) => s.id));
@@ -828,8 +814,6 @@ export function computerSessionTrees(
         waitingTier.push({ computerKey: input.key, session });
       } else if (grp === "running") {
         runningTier.push({ computerKey: input.key, session });
-      } else if ((session.updatedAt ?? session.createdAt) >= recentCutoff) {
-        recentTier.push({ computerKey: input.key, session });
       }
     }
 
@@ -874,12 +858,10 @@ export function computerSessionTrees(
 
   waitingTier.sort(compareCrossComputerActive);
   runningTier.sort(compareCrossComputerActive);
-  recentTier.sort(compareCrossComputerActive);
 
   const activeEntries: ComputerActiveSession[] = [
     ...waitingTier,
     ...runningTier,
-    ...recentTier.slice(0, Math.max(0, recentLimit)),
   ];
 
   let totalProjects = 0;

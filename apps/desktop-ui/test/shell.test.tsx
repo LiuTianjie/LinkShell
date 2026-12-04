@@ -777,9 +777,22 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
       createdAt: 30_000,
       updatedAt: 30_000,
     };
+    const recentIdleSess: SessionSummary = {
+      id: "sess-idle-1",
+      agent: "antigravity",
+      nativeId: "native-idle-1",
+      cwd: "/Users/dev/claude-remote",
+      title: "Fresh Idle Session",
+      state: "idle",
+      pendingPermissions: 0,
+      lastSeq: 3,
+      archived: false,
+      createdAt: Date.now() - 10_000,
+      updatedAt: Date.now() - 1_000,
+    };
 
     const localConn = makeMockConnection(localMac, {
-      sessions: [waitingSess, runningSess],
+      sessions: [waitingSess, runningSess, recentIdleSess],
     });
     engine.state.setState({
       computers: [localMac, remoteMac],
@@ -811,19 +824,25 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
 
     // 3. Sidebar Active + By Project UX overhaul:
     //    - Zero duplicate search IconButton in .sidebar-section__header
-    //    - Active section (`section[data-section="active"]`) pins waiting + running + <6h recent (2-line with .tree-session__sub)
+    //    - Active section (`section[data-section="active"]`) ONLY pins waiting + running (never idle, even 1s old)
     //    - By Project (`按项目`) session rows are single-line (no .tree-session__sub repeating project monogram)
     expect(
       host.querySelector('.sidebar-section__header [aria-label="搜索与命令"]'),
     ).toBeNull();
     const activeSection = host.querySelector('section[data-section="active"]');
     expect(activeSection).not.toBeNull();
-    expect(activeSection?.textContent).toContain("活跃会话");
+    expect(activeSection?.textContent).toContain("活跃会话 (2)");
     expect(
       host.querySelector('[data-pinned-session-id="sess-wait-1"] .tree-session__sub'),
     ).not.toBeNull();
     expect(
       host.querySelector('[data-pinned-session-id="sess-run-1"] .tree-session__sub'),
+    ).not.toBeNull();
+    expect(
+      host.querySelector('[data-pinned-session-id="sess-idle-1"]'),
+    ).toBeNull();
+    expect(
+      host.querySelector('.tree-session[data-session-id="sess-idle-1"]'),
     ).not.toBeNull();
     const projectsSection = host.querySelector('section[aria-label="项目"]');
     expect(projectsSection?.querySelector(".sidebar-section__title")?.textContent).toContain(

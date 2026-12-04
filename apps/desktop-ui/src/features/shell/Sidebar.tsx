@@ -1169,7 +1169,7 @@ export function Sidebar({
           </div>
         ) : null}
 
-        {/* Status Section 1: Active Working Set (waiting -> running -> <6h recent) */}
+        {/* Status Section 1: Active Sessions (waiting -> running only; hidden when none are active) */}
         {activeEntries.length > 0 ? (
           <section
             className="sidebar-section"

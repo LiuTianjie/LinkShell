@@ -1139,6 +1139,94 @@ describe("B. Codex app-server protocol fixes", () => {
       { method: "thread/resume", params: { threadId: "t-new-thread", excludeTurns: true } },
       { method: "thread/turns/list", params: { threadId: "t-new-thread", sortDirection: "asc", itemsView: "full", limit: 100 } },
     ]);
+
+    // Codex listSessions prefers sortKey="recency_at" and recencyAt, falls back to "updated_at" on older app-servers,
+    // and holds pre-resume updatedAt when an older app-server without recencyAt bumps updatedAt on idle attach.
+    const recencyDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const recencyInternal = recencyDriver as unknown as typeof internal;
+    const recencyRequests: { method: string; params: unknown }[] = [];
+    recencyInternal.host = host;
+    recencyInternal.models = Promise.resolve([]);
+    let modernThreadUpdatedAt = 200;
+    recencyInternal.server = {
+      request: async (method, params) => {
+        recencyRequests.push({ method, params });
+        const p = params as Record<string, unknown>;
+        if (method === "thread/list") {
+          return {
+            data: [{ id: "t-modern", cwd: "/repo", createdAt: 100, updatedAt: modernThreadUpdatedAt, recencyAt: 200, status: { type: "notLoaded" } }],
+          };
+        }
+        if (method === "thread/resume") {
+          modernThreadUpdatedAt = 900;
+          return {
+            thread: { id: p.threadId, cwd: "/repo", createdAt: 100, updatedAt: modernThreadUpdatedAt, recencyAt: 200, status: { type: "idle" }, turns: [] },
+            model: "gpt-5.4",
+            cwd: "/repo",
+          };
+        }
+        if (method === "thread/turns/list") return { data: [], nextCursor: null, backwardsCursor: null };
+        if (method === "skills/list" || method === "thread/backgroundTerminals/list") return { data: [] };
+        if (method === "thread/goal/get") return { goal: null };
+        return {};
+      },
+    };
+    const modernListedBefore = await recencyDriver.listSessions(10);
+    expect(recencyRequests[0]).toEqual({
+      method: "thread/list",
+      params: { limit: 10, archived: false, modelProviders: [], useStateDbOnly: true, sortKey: "recency_at" },
+    });
+    expect(modernListedBefore[0]?.updatedAt).toBe(200_000);
+    await recencyDriver.attach("t-modern");
+    const modernListedAfter = await recencyDriver.listSessions(10);
+    expect(modernListedAfter[0]?.updatedAt).toBe(200_000);
+
+    // Older Codex server that rejects sortKey="recency_at" and omits recencyAt still does not jump on idle resume.
+    const oldSortDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const oldSortInternal = oldSortDriver as unknown as typeof internal;
+    const oldSortRequests: { method: string; params: unknown }[] = [];
+    oldSortInternal.host = host;
+    oldSortInternal.models = Promise.resolve([]);
+    let legacyUpdatedAt = 200;
+    oldSortInternal.server = {
+      request: async (method, params) => {
+        oldSortRequests.push({ method, params });
+        const p = params as Record<string, unknown>;
+        if (method === "thread/list") {
+          if (p.sortKey === "recency_at") throw new RpcError(-32602, "unknown sortKey recency_at");
+          return {
+            data: [{ id: "t-old-sort", cwd: "/repo", createdAt: 100, updatedAt: legacyUpdatedAt, status: { type: "notLoaded" } }],
+          };
+        }
+        if (method === "thread/resume") {
+          legacyUpdatedAt = 900;
+          return {
+            thread: { id: p.threadId, cwd: "/repo", createdAt: 100, updatedAt: legacyUpdatedAt, status: { type: "idle" }, turns: [] },
+            model: "gpt-5.4",
+            cwd: "/repo",
+          };
+        }
+        if (method === "thread/turns/list") return { data: [], nextCursor: null, backwardsCursor: null };
+        if (method === "skills/list" || method === "thread/backgroundTerminals/list") return { data: [] };
+        if (method === "thread/goal/get") return { goal: null };
+        return {};
+      },
+    };
+    const oldBefore = await oldSortDriver.listSessions(10);
+    expect(oldBefore[0]?.updatedAt).toBe(200_000);
+    await oldSortDriver.attach("t-old-sort");
+    oldSortRequests.length = 0;
+    const oldAfter = await oldSortDriver.listSessions(10);
+    // Cached fallback skips recency_at on subsequent polls and holds pre-resume updatedAt.
+    expect(oldSortRequests[0]).toEqual({
+      method: "thread/list",
+      params: { limit: 10, archived: false, modelProviders: [], useStateDbOnly: true, sortKey: "updated_at" },
+    });
+    expect(oldAfter[0]?.updatedAt).toBe(200_000);
+    // Once real conversation activity advances updatedAt further, the new timestamp is accepted.
+    legacyUpdatedAt = 1200;
+    const oldRealActivity = await oldSortDriver.listSessions(10);
+    expect(oldRealActivity[0]?.updatedAt).toBe(1_200_000);
   });
 });
 
