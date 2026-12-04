@@ -1,6 +1,7 @@
 import type {
   ContentBlock,
   PermissionOption,
+  PermissionResolutionReason,
   PlanEntry,
   Question,
   QuestionAnswer,
@@ -28,6 +29,8 @@ import { toolAction } from "./tool-labels.js";
 
 import type { AsyncQuestion } from "@linkshell/wire";
 export { asyncQuestionReply, questionReplies, answeredQuestions, type AsyncQuestion, type QuestionReply } from "@linkshell/wire";
+
+export type PermissionOutcome = "allowed" | "denied" | "closed_unknown";
 
 export type TimelineItem =
   | {
@@ -89,12 +92,29 @@ export type TimelineItem =
       detail?: string;
       optionName?: string;
       allowed?: boolean;
+      /** Tri-state resolution outcome so closed/expired approvals never render as allowed or denied. */
+      outcome?: PermissionOutcome;
+      /** Structured reason when supplied by protocol v5+ hosts. */
+      resolutionReason?: PermissionResolutionReason;
       /** For a request that asked questions: each with what was answered (none: it was skipped). */
       answers?: { question: string; answer: string }[];
       /** The request was questions, not a permission. */
       asked?: boolean;
       ts: number;
     };
+
+/**
+ * Resolves the display outcome for a `permission-result` item, including legacy snapshots
+ * written before `outcome` existed.
+ */
+export function permissionOutcomeOf(
+  item: Pick<Extract<TimelineItem, { kind: "permission-result" }>, "outcome" | "allowed">,
+): PermissionOutcome {
+  if (item.outcome) return item.outcome;
+  if (item.allowed === true) return "allowed";
+  if (item.allowed === false) return "denied";
+  return "closed_unknown";
+}
 
 export interface PendingPermission {
   requestId: string;
@@ -914,6 +934,8 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
       const request = view.permissions.find((p) => p.requestId === update.requestId);
       if (!request) return view;
       const option = request.options.find((o) => o.optionId === update.optionId);
+      const allowed = option ? option.kind.startsWith("allow") : undefined;
+      const outcome: PermissionOutcome = option ? (allowed ? "allowed" : "denied") : "closed_unknown";
       const permissions = view.permissions.filter((p) => p.requestId !== update.requestId);
       const next = patchView(
         view,
@@ -931,7 +953,9 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
           title: request.questions ? questionTitle(request.title) : request.title,
           detail: request.detail,
           optionName: option && (request.questions ? questionOptionName(option) : option.name),
-          allowed: option ? option.kind.startsWith("allow") : undefined,
+          allowed,
+          outcome,
+          ...(update.reason ? { resolutionReason: update.reason } : {}),
           asked: request.questions ? true : undefined,
           answers: request.questions && update.answers ? answered(request.questions, update.answers) : undefined,
           ts,

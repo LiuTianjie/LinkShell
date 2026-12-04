@@ -725,10 +725,12 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         outboxCreatedAt.set(clientMessageId, Date.now());
         set((state) => ({ outbox: { ...state.outbox, [clientMessageId]: { sessionId, content } } }));
         if (queues) {
+          const attachments = content.filter((block) => block.type !== "text").length;
           const entry: QueueEntry = {
             clientMessageId,
             text: content.map((block) => (block.type === "text" ? block.text : "")).join("").trim(),
             images: content.filter((block) => block.type === "image").length,
+            ...(attachments > 0 ? { attachments } : {}),
             pending: true,
           };
           set((state) => ({ queueing: { ...state.queueing, [sessionId]: [...(state.queueing[sessionId] ?? []), entry] } }));
@@ -858,10 +860,14 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
 
       async takeQueued(sessionId, clientMessageId) {
         const entry = get().sessions[sessionId]?.queue?.find((queued) => queued.clientMessageId === clientMessageId);
-        const { removed } = await link.call("sessions.unqueue", { sessionId, clientMessageId });
+        const { removed, content: serverContent } = await link.call("sessions.unqueue", { sessionId, clientMessageId });
         if (!removed) return undefined;
-        // Queued from this device: everything it carried. From another one: its text.
-        const content = queuedContent.get(clientMessageId) ?? (entry?.text ? [{ type: "text" as const, text: entry.text }] : []);
+        // Prefer full host-stored blocks (protocol v5+) so cross-device / post-restart edits
+        // keep every attachment; fall back to local cache or text summary for older hosts.
+        const content =
+          serverContent?.length
+            ? serverContent
+            : queuedContent.get(clientMessageId) ?? (entry?.text ? [{ type: "text" as const, text: entry.text }] : []);
         queuedContent.delete(clientMessageId);
         return content;
       },

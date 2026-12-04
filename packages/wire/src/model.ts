@@ -174,6 +174,8 @@ export const queuedMessageSchema = z.object({
   /** The message's text (images are counted, not sent). */
   text: z.string(),
   images: z.number().int().nonnegative(),
+  /** Total non-text attachments (images, audio, resources, links). Absent on older hosts. */
+  attachments: z.number().int().nonnegative().optional(),
 });
 export type QueuedMessage = z.infer<typeof queuedMessageSchema>;
 
@@ -317,6 +319,9 @@ export const gitInfoSchema = z.object({
 });
 export type GitInfo = z.infer<typeof gitInfoSchema>;
 
+export const worktreeStateSchema = z.enum(["clean", "dirty", "unknown"]);
+export type WorktreeState = z.infer<typeof worktreeStateSchema>;
+
 /** A worktree LinkShell made for sessions. */
 export const worktreeEntrySchema = z.object({
   /** The worktree's top directory. */
@@ -327,10 +332,14 @@ export const worktreeEntrySchema = z.object({
   createdAt: z.number(),
   /** Sessions working in it. */
   sessions: z.array(z.string()),
-  /** Uncommitted changes in it. */
+  /** Uncommitted changes in it (also true when `state === "unknown"` so older clients fail closed). */
   dirty: z.boolean(),
   /** Commits made in it since it was created. */
   ahead: z.number().int().nonnegative(),
+  /** Tri-state git verification result; absent on older hosts. */
+  state: worktreeStateSchema.optional(),
+  /** Diagnostic explanation when `state === "unknown"`. */
+  stateReason: z.string().optional(),
 });
 export type WorktreeEntry = z.infer<typeof worktreeEntrySchema>;
 
@@ -355,8 +364,28 @@ export const macModelFamilySchema = z.enum(["MacBook Air", "MacBook Pro", "MacBo
 export type MacModelFamily = z.infer<typeof macModelFamilySchema>;
 const hardwareModelSchema = z.object({ family: macModelFamilySchema, productName: z.string().min(1).max(100).optional(), artworkId: z.string().regex(/^[a-f0-9]{64}$/).optional() });
 
+/** Structured host RPC feature flags advertised by v5+ hosts; older hosts omit it and fall back to `protocol`. */
+export const hostFeatureCapabilitiesSchema = z.object({
+  sideChat: z.boolean().optional(),
+  sessionTerminals: z.boolean().optional(),
+  machineMetrics: z.boolean().optional(),
+  keepAwake: z.boolean().optional(),
+  gitDiff: z.boolean().optional(),
+  projectFiles: z.boolean().optional(),
+  clipboard: z.boolean().optional(),
+  screenPrivacy: z.boolean().optional(),
+  fileManage: z.boolean().optional(),
+  pushToStart: z.boolean().optional(),
+  durableQueue: z.boolean().optional(),
+  worktreeTriState: z.boolean().optional(),
+  screenStructuredErrors: z.boolean().optional(),
+});
+export type HostFeatureCapabilities = z.infer<typeof hostFeatureCapabilitiesSchema>;
+
 export const machineInfoSchema = z.object({
   machineId: z.string().min(1),
+  /** Gateway relay peer identity id (Ed25519 fingerprint), even when gateway is off, for local-computer dedup. */
+  relayMachineId: z.string().min(1).optional(),
   hostname: z.string(),
   /** Host-owned display name; its presence also advertises `machine.rename`. */
   naming: z.object({ defaultName: z.string(), customName: z.string().optional(), configured: z.boolean() }).optional(),
@@ -366,6 +395,8 @@ export const machineInfoSchema = z.object({
   hostVersion: z.string(),
   /** The host's RPC revision (`HOST_PROTOCOL`); absent from hosts older than it. */
   protocol: z.number().int().nonnegative().optional(),
+  /** Structured feature capability flags; absent from older hosts (fall back to `protocol`). */
+  capabilities: hostFeatureCapabilitiesSchema.optional(),
   /** The host user's home directory, so apps can show paths as `~/…`. */
   home: z.string().optional(),
   agents: z.array(agentInfoSchema),

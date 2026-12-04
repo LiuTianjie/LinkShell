@@ -1,4 +1,4 @@
-import type { RpcErrorObject, RpcId } from "./rpc.js";
+import type { AppErrorCode, RpcErrorObject, RpcId } from "./rpc.js";
 import { RPC_APP_ERROR, RPC_METHOD_NOT_FOUND } from "./rpc.js";
 
 /** An error that crosses the wire as a JSON-RPC error object. */
@@ -12,14 +12,14 @@ export class RpcError extends Error {
     this.name = "RpcError";
   }
 
-  static app(appCode: string, message: string, extra?: Record<string, unknown>): RpcError {
+  static app(appCode: AppErrorCode, message: string, extra?: Record<string, unknown>): RpcError {
     return new RpcError(RPC_APP_ERROR, message, { code: appCode, ...extra });
   }
 
   /** The `data.code` of an application error, if any. */
-  get appCode(): string | undefined {
+  get appCode(): AppErrorCode | (string & {}) | undefined {
     const data = this.data as { code?: unknown } | undefined;
-    return typeof data?.code === "string" ? data.code : undefined;
+    return typeof data?.code === "string" ? (data.code as AppErrorCode | (string & {})) : undefined;
   }
 
   toObject(): RpcErrorObject {
@@ -27,6 +27,12 @@ export class RpcError extends Error {
       ? { code: this.code, message: this.message }
       : { code: this.code, message: this.message, data: this.data };
   }
+}
+
+/** Narrowing helper for application-level `RpcError` instances. */
+export function isAppError(error: unknown, code?: AppErrorCode): error is RpcError {
+  if (!(error instanceof RpcError)) return false;
+  return code === undefined ? error.appCode !== undefined : error.appCode === code;
 }
 
 /** Returned by a request handler to leave a request unanswered for good. */
@@ -77,7 +83,7 @@ export class RpcPeer {
   constructor(private readonly options: RpcPeerOptions) {}
 
   request<T = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<T> {
-    if (this.closed) return Promise.reject(new RpcError(RPC_APP_ERROR, `连接已断开（${method}）`));
+    if (this.closed) return Promise.reject(RpcError.app("closed", `连接已断开（${method}）`));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       const entry: Pending = { resolve: resolve as (v: unknown) => void, reject, method };

@@ -86,6 +86,15 @@ export const sessionConfigOptionSchema = z.object({
 });
 export type SessionConfigOption = z.infer<typeof sessionConfigOptionSchema>;
 
+export const permissionResolutionReasonSchema = z.enum([
+  "selected",
+  "cancelled",
+  "expired",
+  "resolved_elsewhere",
+  "host_restarted",
+]);
+export type PermissionResolutionReason = z.infer<typeof permissionResolutionReasonSchema>;
+
 export const sessionUpdateSchema = z.discriminatedUnion("sessionUpdate", [
   z.object({
     sessionUpdate: z.literal("ls_message"),
@@ -254,6 +263,8 @@ export const sessionUpdateSchema = z.discriminatedUnion("sessionUpdate", [
     sessionUpdate: z.literal("ls_permission_resolved"),
     requestId: z.string(),
     optionId: z.string().optional(),
+    /** Why this pending request closed when no explicit user option was chosen. */
+    reason: permissionResolutionReasonSchema.optional(),
     /** How questions were answered, for the record. */
     answers: z.array(questionAnswerSchema).optional(),
   }),

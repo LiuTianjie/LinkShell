@@ -1,0 +1,339 @@
+import { displayModelName, type SessionConfigOption } from "@linkshell/wire";
+import type { Locale } from "./i18n.js";
+
+type Copy = Record<Locale, string>;
+
+interface ScopedLabelEntry {
+  name: Copy;
+  hint?: Copy;
+}
+
+const OPTION_LABELS: Record<string, Copy> = {
+  model: { zh: "模型", en: "Model", ja: "モデル" },
+  effort: { zh: "推理强度", en: "Reasoning Effort", ja: "推論強度" },
+  reasoning_effort: { zh: "推理强度", en: "Reasoning Effort", ja: "推論強度" },
+  thought_level: { zh: "推理强度", en: "Reasoning Effort", ja: "推論強度" },
+  mode: { zh: "权限模式", en: "Permission Mode", ja: "権限モード" },
+  permissions: { zh: "权限", en: "Permissions", ja: "権限" },
+  fast: { zh: "快速模式", en: "Fast Mode", ja: "高速モード" },
+  plan: { zh: "计划模式", en: "Plan Mode", ja: "プランモード" },
+  agent: { zh: "Agent 角色", en: "Agent Role", ja: "エージェント役割" },
+};
+
+const GENERIC_VALUE_LABELS: Record<string, Copy> = {
+  default: { zh: "默认", en: "Default", ja: "デフォルト" },
+  "default (recommended)": { zh: "默认（推荐）", en: "Default (Recommended)", ja: "デフォルト（推奨）" },
+  none: { zh: "关闭", en: "Off", ja: "オフ" },
+  minimal: { zh: "最低", en: "Minimal", ja: "最小" },
+  low: { zh: "低", en: "Low", ja: "低" },
+  medium: { zh: "中", en: "Medium", ja: "中" },
+  high: { zh: "高", en: "High", ja: "高" },
+  xhigh: { zh: "超高", en: "Extra High", ja: "超高" },
+  max: { zh: "最高", en: "Max", ja: "最大" },
+  ultra: { zh: "极高", en: "Ultra", ja: "極高" },
+  on: { zh: "开", en: "On", ja: "オン" },
+  off: { zh: "关", en: "Off", ja: "オフ" },
+  custom: { zh: "自定义", en: "Custom", ja: "カスタム" },
+  ask: { zh: "每次询问", en: "Ask Every Time", ja: "毎回確認" },
+  manual: { zh: "每次询问", en: "Ask Every Time", ja: "毎回確認" },
+  "read only": { zh: "只读", en: "Read Only", ja: "読み取り専用" },
+  "read-only": { zh: "只读", en: "Read Only", ja: "読み取り専用" },
+  auto: { zh: "自动", en: "Auto", ja: "自動" },
+  "full access": { zh: "完全访问", en: "Full Access", ja: "フルアクセス" },
+  "full-access": { zh: "完全访问", en: "Full Access", ja: "フルアクセス" },
+  "accept edits": { zh: "自动接受编辑", en: "Accept Edits", ja: "編集を自動承認" },
+  acceptedits: { zh: "自动接受编辑", en: "Accept Edits", ja: "編集を自動承認" },
+  "bypass permissions": { zh: "跳过所有确认", en: "Bypass Permissions", ja: "すべての確認をスキップ" },
+  bypasspermissions: { zh: "跳过所有确认", en: "Bypass Permissions", ja: "すべての確認をスキップ" },
+  dontask: { zh: "不询问", en: "Don't Ask", ja: "確認しない" },
+  plan: { zh: "计划模式", en: "Plan Mode", ja: "プランモード" },
+  "plan mode": { zh: "计划模式", en: "Plan Mode", ja: "プランモード" },
+  "auto edit": { zh: "自动编辑", en: "Auto Edit", ja: "自動編集" },
+  autoedit: { zh: "自动编辑", en: "Auto Edit", ja: "自動編集" },
+  yolo: { zh: "全部自动批准", en: "Auto-Approve All", ja: "すべて自動承認" },
+};
+
+/**
+ * Context-scoped labels & hints: `auto` means different things in Claude's `mode`
+ * versus Codex's `permissions` preset.
+ */
+const SCOPED_VALUE_LABELS: Record<string, Record<string, ScopedLabelEntry>> = {
+  mode: {
+    default: {
+      name: { zh: "每次询问", en: "Ask Every Time", ja: "毎回確認" },
+      hint: {
+        zh: "改文件或运行命令前先问你",
+        en: "Ask before editing files or running commands",
+        ja: "ファイル編集やコマンド実行の前に確認します",
+      },
+    },
+    acceptedits: {
+      name: { zh: "自动接受编辑", en: "Accept Edits", ja: "編集を自動承認" },
+      hint: {
+        zh: "文件修改直接接受，命令仍会询问",
+        en: "Auto-accept file edits; commands still ask",
+        ja: "ファイル編集を自動承認し、コマンド実行は確認します",
+      },
+    },
+    plan: {
+      name: { zh: "计划模式", en: "Plan Mode", ja: "プランモード" },
+      hint: {
+        zh: "先出计划，不改文件",
+        en: "Plan first without modifying files",
+        ja: "ファイルを変更せず先に計画を立てます",
+      },
+    },
+    auto: {
+      name: { zh: "自动判断", en: "Auto", ja: "自動判断" },
+      hint: {
+        zh: "Agent 自己判断哪些操作需要问你",
+        en: "Agent decides which actions need confirmation",
+        ja: "確認が必要な操作をエージェントが判断します",
+      },
+    },
+    bypasspermissions: {
+      name: { zh: "跳过所有确认", en: "Bypass Permissions", ja: "すべての確認をスキップ" },
+      hint: {
+        zh: "不再询问任何操作",
+        en: "Skip all confirmation prompts",
+        ja: "すべての確認プロンプトをスキップします",
+      },
+    },
+    dontask: {
+      name: { zh: "不询问", en: "Don't Ask", ja: "確認しない" },
+    },
+    autoedit: {
+      name: { zh: "自动编辑", en: "Auto Edit", ja: "自動編集" },
+      hint: {
+        zh: "自动批准编辑，其他操作仍会询问",
+        en: "Auto-approve edits; other actions still ask",
+        ja: "編集を自動承認し、他の操作は確認します",
+      },
+    },
+    yolo: {
+      name: { zh: "全部自动批准", en: "Auto-Approve All", ja: "すべて自動承認" },
+      hint: {
+        zh: "所有操作都不再询问",
+        en: "Approve all actions without asking",
+        ja: "すべての操作を確認なしで承認します",
+      },
+    },
+  },
+  permissions: {
+    "read-only": {
+      name: { zh: "只读", en: "Read Only", ja: "読み取り専用" },
+      hint: {
+        zh: "能读文件，改文件或运行命令前先问你",
+        en: "Read files freely; ask before editing or running commands",
+        ja: "読み取りは自由で、編集やコマンド実行前に確認します",
+      },
+    },
+    auto: {
+      name: { zh: "自动", en: "Auto", ja: "自動" },
+      hint: {
+        zh: "可在项目里改文件、运行命令，其它操作先问你",
+        en: "Edit files and run commands in the project; ask for everything else",
+        ja: "プロジェクト内の編集・実行を許可し、その他は確認します",
+      },
+    },
+    "full-access": {
+      name: { zh: "完全访问", en: "Full Access", ja: "フルアクセス" },
+      hint: {
+        zh: "不再询问，直接改文件、运行任何命令",
+        en: "Edit files and run any command without asking",
+        ja: "確認なしでファイル編集やあらゆるコマンドを実行します",
+      },
+    },
+    custom: {
+      name: { zh: "自定义", en: "Custom", ja: "カスタム" },
+    },
+  },
+  fast: {
+    on: {
+      name: { zh: "开", en: "On", ja: "オン" },
+      hint: {
+        zh: "更快的输出，额度消耗更多",
+        en: "Faster output with higher quota usage",
+        ja: "高速出力（クォータ消費が増加します）",
+      },
+    },
+    off: { name: { zh: "关", en: "Off", ja: "オフ" } },
+  },
+  plan: {
+    on: {
+      name: { zh: "开", en: "On", ja: "オン" },
+      hint: {
+        zh: "先讨论、出计划，谈好了再动手",
+        en: "Discuss and align on a plan before making changes",
+        ja: "変更前に計画を相談・合意します",
+      },
+    },
+    off: { name: { zh: "关", en: "Off", ja: "オフ" } },
+  },
+};
+
+/** Shipped driver English descriptions mapped to localized hints. */
+const DRIVER_HINT_MAP: Record<string, Copy> = {
+  "fast responses with lighter reasoning": {
+    zh: "回复快，思考较浅",
+    en: "Fast responses with lighter reasoning",
+    ja: "素早い応答（浅めの推論）",
+  },
+  "balances speed and reasoning depth for everyday tasks": {
+    zh: "兼顾速度和思考深度，适合日常任务",
+    en: "Balances speed and reasoning depth for everyday tasks",
+    ja: "速度と推論の深さのバランスが良い標準設定",
+  },
+  "greater reasoning depth for complex problems": {
+    zh: "思考更深，适合复杂问题",
+    en: "Greater reasoning depth for complex problems",
+    ja: "複雑な問題向けの深い推論",
+  },
+  "extra high reasoning depth for complex problems": {
+    zh: "思考很深，适合复杂问题",
+    en: "Extra high reasoning depth for complex problems",
+    ja: "難題向けの非常に深い推論",
+  },
+  "maximum reasoning depth for the hardest problems": {
+    zh: "最深的思考，适合最难的问题",
+    en: "Maximum reasoning depth for the hardest problems",
+    ja: "最難関の課題向けの最大推論",
+  },
+  "maximum reasoning with automatic task delegation": {
+    zh: "最深的思考，并自动分派子任务",
+    en: "Maximum reasoning with automatic task delegation",
+    ja: "最大推論とサブタスクの自動委任",
+  },
+  "standard claude code agent": {
+    zh: "标准的 Claude Code Agent",
+    en: "Standard Claude Code agent",
+    ja: "標準の Claude Code エージェント",
+  },
+};
+
+const DEFAULT_MODEL_HINT: Copy = {
+  zh: "推荐，跟随 Agent 的默认选择",
+  en: "Recommended; follows the agent's default",
+  ja: "推奨・エージェントの既定に従います",
+};
+
+/** Localized heading for a `SessionConfigOption` (Model / Reasoning Effort / Permission Mode / …). */
+export function formatConfigOptionLabel(
+  option: Pick<SessionConfigOption, "id" | "name" | "category">,
+  locale: Locale = "zh",
+): string {
+  const byId = OPTION_LABELS[option.id.trim().toLowerCase()];
+  if (byId) return byId[locale];
+  if (option.category === "effort") return OPTION_LABELS.effort![locale];
+  if (option.category === "mode") return OPTION_LABELS.mode![locale];
+  if (option.category === "model") return OPTION_LABELS.model![locale];
+  return option.name;
+}
+
+/** Localizes a standalone option value name (`low`, `xhigh`, `bypassPermissions`, model ids, …). */
+export function formatOptionValueName(raw: string, locale: Locale = "zh"): string {
+  const key = raw.trim().toLowerCase();
+  const mapped = GENERIC_VALUE_LABELS[key];
+  if (mapped) return mapped[locale];
+  return displayModelName(raw);
+}
+
+function resolveScopedLabel(
+  option: Pick<SessionConfigOption, "id" | "category">,
+  valueKey: string,
+): ScopedLabelEntry | undefined {
+  const scopeKey = option.id.trim().toLowerCase();
+  if (scopeKey in SCOPED_VALUE_LABELS) {
+    return SCOPED_VALUE_LABELS[scopeKey]?.[valueKey];
+  }
+  if (option.category && option.category in SCOPED_VALUE_LABELS) {
+    return SCOPED_VALUE_LABELS[option.category]?.[valueKey];
+  }
+  return undefined;
+}
+
+/**
+ * Localized display label for a specific `value` of a `SessionConfigOption`.
+ * Honors `zh` / `en` / `ja` consistently across Mobile and Desktop.
+ */
+export function formatConfigValueLabel(
+  option: Pick<SessionConfigOption, "id" | "category" | "values">,
+  value: string,
+  locale: Locale = "zh",
+): string {
+  const reported = option.values.find((entry) => entry.value === value);
+  if (option.category === "model") {
+    const defaultWord = GENERIC_VALUE_LABELS.default![locale];
+    if (value === "default" && reported?.description && reported.description.length <= 24) {
+      return `${defaultWord} · ${reported.description}`;
+    }
+    const base =
+      value === "default"
+        ? defaultWord
+        : reported?.name
+          ? formatOptionValueName(reported.name, locale)
+          : displayModelName(value);
+    return reported?.group ? `${reported.group} · ${base}` : base;
+  }
+  const valueKey = value.trim().toLowerCase();
+  const scoped = resolveScopedLabel(option, valueKey);
+  if (scoped) return scoped.name[locale];
+  const genericByValue = GENERIC_VALUE_LABELS[valueKey];
+  if (genericByValue) return genericByValue[locale];
+  if (reported?.name) {
+    const genericByName = GENERIC_VALUE_LABELS[reported.name.trim().toLowerCase()];
+    if (genericByName) return genericByName[locale];
+    return reported.name;
+  }
+  return value;
+}
+
+/** Localized explanatory hint for a `SessionConfigOption` value, if any. */
+export function formatConfigValueHint(
+  option: Pick<SessionConfigOption, "id" | "category" | "values">,
+  value: string,
+  locale: Locale = "zh",
+): string | undefined {
+  const reported = option.values.find((entry) => entry.value === value)?.description;
+  if (option.category === "model") {
+    return value === "default" ? DEFAULT_MODEL_HINT[locale] : reported;
+  }
+  const scoped = resolveScopedLabel(option, value.trim().toLowerCase());
+  if (scoped?.hint) return scoped.hint[locale];
+  if (!reported) return undefined;
+  const translated = DRIVER_HINT_MAP[reported.trim().toLowerCase()];
+  return translated ? translated[locale] : reported;
+}
+
+/** Compact chip label for a model option (resolves `"default"` to its short model description when present). */
+export function formatModelChipLabel(option: SessionConfigOption, locale: Locale = "zh"): string {
+  const current = option.values.find((entry) => entry.value === option.current);
+  if (option.current === "default" && current?.description && current.description.length <= 24) {
+    return current.description;
+  }
+  if (option.current === "default") return GENERIC_VALUE_LABELS.default![locale];
+  return displayModelName(current?.name ?? option.current);
+}
+
+/** Formats a pre-session model menu entry (`agents.models` item) honoring `group` and `locale`. */
+export function formatModelListItem(
+  entry: { value?: string; name: string; description?: string; group?: string },
+  locale: Locale = "zh",
+): string {
+  const base =
+    entry.value === "default" && entry.description && entry.description.length <= 24
+      ? `${GENERIC_VALUE_LABELS.default![locale]} · ${entry.description}`
+      : formatOptionValueName(entry.name, locale);
+  return entry.group ? `${entry.group} · ${base}` : base;
+}
+
+/** True when an option is a binary `on`/`off` toggle rather than a multi-choice picker. */
+export function isToggleConfigOption(option: Pick<SessionConfigOption, "values">): boolean {
+  const values = option.values.map((v) => v.value).sort();
+  return values.length === 2 && values[0] === "off" && values[1] === "on";
+}
+
+/** True when a permission mode bypasses approval prompts and warrants warning styling. */
+export function isRiskyConfigValue(value: string): boolean {
+  return value === "full-access" || value === "bypassPermissions" || value === "dontAsk" || value === "yolo";
+}

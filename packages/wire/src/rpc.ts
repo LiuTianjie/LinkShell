@@ -64,6 +64,33 @@ export const appErrorCodeSchema = z.enum([
   /** The computer has an access password and this connection hasn't been unlocked (`access.unlock`). */
   "locked",
   "internal",
+  "agent_error",
+  /** Transport closed while an RPC request was in flight or before it could be sent. */
+  "closed",
+  "conflict",
+  "dirty",
+  "forbidden",
+  "git_failed",
+  "history_unavailable",
+  /** Client called an RPC method not implemented by an older host. */
+  "host_outdated",
+  "model_list_failed",
+  "not_a_repo",
+  "not_logged_in",
+  "permission_denied",
+  "question_resolved",
+  "timeout",
+  "too_large",
+  "unauthorized",
+  "wrong_password",
+  /** Worktree git state could not be determined safely (probe error/timeout). */
+  "worktree_unknown",
+  /** Desktop handoff CLI did not confirm exit within the yield budget. */
+  "handoff_timeout",
+  /** Desktop session carries CLI tool restrictions that cannot be enforced remotely. */
+  "policy_incompatible",
+  /** Agent ACP protocol version negotiation failed (-32022) and cannot auto-retry. */
+  "protocol_incompatible",
 ]);
 export type AppErrorCode = z.infer<typeof appErrorCodeSchema>;
 
@@ -84,8 +111,11 @@ export const RPC_APP_ERROR = -32000;
  *    diff/revert (`git.diff`, `git.revertFile`), fast `@file` search (`fs.projectFiles`),
  *    clipboard & screen privacy (`clipboard.*`, `screen.privacy`), push-to-start wakeup
  *    (`liveActivities.registerPushToStart`), and file management (`fs.rename`, `fs.delete`).
+ * 5: structured `machine.info.capabilities` & `relayMachineId`, durable SQLite queued prompts
+ *    with `sessions.unqueue` block recovery, tri-state worktree probe (`clean`/`dirty`/`unknown`),
+ *    `ls_permission_resolved.reason`, `desktop.yieldCancel`, and structured screen fallback codes.
  */
-export const HOST_PROTOCOL = 4;
+export const HOST_PROTOCOL = 5;
 
 const empty = z.looseObject({});
 
@@ -481,7 +511,11 @@ const coreMethods = {
   /** Drops a message still waiting in the host's queue (see SessionSummary.queue). */
   "sessions.unqueue": {
     params: z.object({ sessionId: z.string().min(1), clientMessageId: z.string().min(1) }),
-    result: z.object({ removed: z.boolean() }),
+    result: z.object({
+      removed: z.boolean(),
+      /** Full queued blocks returned by v5+ hosts so any device can edit queued attachments intact. */
+      content: z.array(contentBlockSchema).optional(),
+    }),
   },
   /** Archives (or restores) a session: hidden from lists, kept on disk; natively where the agent supports it. */
   "sessions.archive": {
@@ -956,6 +990,8 @@ export const notifications = {
   "session.preview.show": z.object({ sessionId: z.string() }),
   /** To a desktop shim: a device is taking over; exit the native UI, then call desktop.yielded. */
   "desktop.yield": z.object({ sessionId: z.string() }),
+  /** To a desktop shim: the takeover attempt timed out or aborted; desktop retains ownership. */
+  "desktop.yieldCancel": z.object({ sessionId: z.string() }),
   /** To a desktop shim: progress from the remote driver, to show in the terminal. */
   "desktop.remoteActivity": z.object({ sessionId: z.string(), line: z.string() }),
   "pairing.done": z.object({ device: z.object({ id: z.string(), name: z.string() }) }),

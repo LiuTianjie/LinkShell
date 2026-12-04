@@ -1,0 +1,119 @@
+import { describe, expect, it } from "vitest";
+import type { SessionConfigOption } from "@linkshell/wire";
+import {
+  formatConfigOptionLabel,
+  formatConfigValueHint,
+  formatConfigValueLabel,
+  formatModelChipLabel,
+  formatModelListItem,
+  formatOptionValueName,
+  isRiskyConfigValue,
+  isToggleConfigOption,
+} from "../src/index.js";
+
+const claudeMode: SessionConfigOption = {
+  id: "mode",
+  name: "Mode",
+  category: "mode",
+  current: "auto",
+  values: [
+    { value: "default", name: "Default" },
+    { value: "acceptEdits", name: "Accept Edits" },
+    { value: "auto", name: "Auto" },
+    { value: "bypassPermissions", name: "Bypass" },
+  ],
+};
+
+const codexPermissions: SessionConfigOption = {
+  id: "permissions",
+  name: "Permissions",
+  category: "mode",
+  current: "auto",
+  values: [
+    { value: "read-only", name: "Read Only" },
+    { value: "auto", name: "Auto" },
+    { value: "full-access", name: "Full Access" },
+  ],
+};
+
+const effortOption: SessionConfigOption = {
+  id: "effort",
+  name: "Effort",
+  category: "effort",
+  current: "xhigh",
+  values: [
+    { value: "minimal", name: "Minimal" },
+    { value: "low", name: "Low", description: "Fast responses with lighter reasoning" },
+    { value: "xhigh", name: "Extra High" },
+    { value: "max", name: "Max" },
+  ],
+};
+
+const modelOption: SessionConfigOption = {
+  id: "model",
+  name: "Model",
+  category: "model",
+  current: "default",
+  values: [
+    { value: "default", name: "Default", description: "Sonnet 4.6" },
+    { value: "claude-opus-4-6", name: "claude-opus-4-6", group: "Anthropic" },
+  ],
+};
+
+describe("config labels formatter", () => {
+  it("formats option headings across zh / en / ja", () => {
+    expect(formatConfigOptionLabel(effortOption, "zh")).toBe("推理强度");
+    expect(formatConfigOptionLabel(effortOption, "en")).toBe("Reasoning Effort");
+    expect(formatConfigOptionLabel(effortOption, "ja")).toBe("推論強度");
+
+    expect(formatConfigOptionLabel(codexPermissions, "zh")).toBe("权限");
+    expect(formatConfigOptionLabel(claudeMode, "en")).toBe("Permission Mode");
+  });
+
+  it("unifies effort labels (minimal/xhigh/max) across zh / en / ja without Mobile/Desktop drift", () => {
+    expect(formatConfigValueLabel(effortOption, "minimal", "zh")).toBe("最低");
+    expect(formatConfigValueLabel(effortOption, "xhigh", "zh")).toBe("超高");
+    expect(formatConfigValueLabel(effortOption, "max", "zh")).toBe("最高");
+
+    expect(formatConfigValueLabel(effortOption, "xhigh", "en")).toBe("Extra High");
+    expect(formatConfigValueLabel(effortOption, "max", "ja")).toBe("最大");
+
+    expect(formatConfigValueHint(effortOption, "low", "zh")).toBe("回复快，思考较浅");
+    expect(formatConfigValueHint(effortOption, "low", "en")).toBe("Fast responses with lighter reasoning");
+    expect(formatConfigValueHint(effortOption, "low", "ja")).toBe("素早い応答（浅めの推論）");
+  });
+
+  it("scopes 'auto' and 'default' separately for Claude mode vs Codex permissions", () => {
+    expect(formatConfigValueLabel(claudeMode, "auto", "zh")).toBe("自动判断");
+    expect(formatConfigValueLabel(codexPermissions, "auto", "zh")).toBe("自动");
+
+    expect(formatConfigValueLabel(claudeMode, "default", "zh")).toBe("每次询问");
+    expect(formatConfigValueHint(claudeMode, "auto", "en")).toContain("Agent decides");
+    expect(formatConfigValueHint(codexPermissions, "auto", "en")).toContain("Edit files and run commands");
+  });
+
+  it("formats model chips, grouped model items, toggle detection, and risk checks", () => {
+    expect(formatModelChipLabel(modelOption, "zh")).toBe("Sonnet 4.6");
+    expect(formatConfigValueLabel(modelOption, "default", "en")).toBe("Default · Sonnet 4.6");
+    expect(formatConfigValueLabel(modelOption, "claude-opus-4-6", "en")).toContain("Anthropic · ");
+    expect(formatOptionValueName("bypassPermissions", "zh")).toBe("跳过所有确认");
+    expect(
+      formatModelListItem({ value: "default", name: "Default", description: "GPT-5.4", group: "OpenAI" }, "ja"),
+    ).toBe("OpenAI · デフォルト · GPT-5.4");
+
+    expect(
+      isToggleConfigOption({
+        values: [
+          { value: "on", name: "On" },
+          { value: "off", name: "Off" },
+        ],
+      }),
+    ).toBe(true);
+    expect(isToggleConfigOption(effortOption)).toBe(false);
+
+    expect(isRiskyConfigValue("full-access")).toBe(true);
+    expect(isRiskyConfigValue("bypassPermissions")).toBe(true);
+    expect(isRiskyConfigValue("yolo")).toBe(true);
+    expect(isRiskyConfigValue("auto")).toBe(false);
+  });
+});

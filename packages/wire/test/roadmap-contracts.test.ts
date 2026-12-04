@@ -1,24 +1,126 @@
 import { describe, expect, it } from "vitest";
 import {
+  appErrorCodeSchema,
   estimateModelCostUsd,
   gitDiffResultSchema,
   HOST_PROTOCOL,
+  isAppError,
   isMethodName,
   liveActivityPushToStartSchema,
+  machineInfoSchema,
   machineMetricsSchema,
   machineMetricsSnapshotSchema,
   methods,
   notifications,
   RELAY_PATH,
+  RpcError,
+  RpcPeer,
   serverFrameSchema,
+  sessionUpdateSchema,
   usageReportSchema,
   wakeupNoticeSchema,
+  worktreeEntrySchema,
 } from "../src/index.js";
 
 describe("HOST_PROTOCOL & sacred invariants", () => {
-  it("bumps HOST_PROTOCOL to 4 while preserving RELAY_PATH", () => {
-    expect(HOST_PROTOCOL).toBe(4);
+  it("bumps HOST_PROTOCOL to 5 while preserving RELAY_PATH", () => {
+    expect(HOST_PROTOCOL).toBe(5);
     expect(RELAY_PATH).toBe("/v2/connect");
+  });
+
+  it("declares all 30 formal AppErrorCode values and tags closed RpcPeer requests", async () => {
+    expect(appErrorCodeSchema.options).toHaveLength(30);
+    for (const code of [
+      "invalid_params",
+      "not_found",
+      "agent_unavailable",
+      "not_supported",
+      "not_ready",
+      "busy",
+      "offline",
+      "locked",
+      "internal",
+      "agent_error",
+      "closed",
+      "conflict",
+      "dirty",
+      "forbidden",
+      "git_failed",
+      "history_unavailable",
+      "host_outdated",
+      "model_list_failed",
+      "not_a_repo",
+      "not_logged_in",
+      "permission_denied",
+      "question_resolved",
+      "timeout",
+      "too_large",
+      "unauthorized",
+      "wrong_password",
+      "worktree_unknown",
+      "handoff_timeout",
+      "policy_incompatible",
+      "protocol_incompatible",
+    ] as const) {
+      expect(appErrorCodeSchema.safeParse(code).success).toBe(true);
+      const err = RpcError.app(code, "msg");
+      expect(isAppError(err, code)).toBe(true);
+    }
+
+    const peer = new RpcPeer({ send: () => {} });
+    peer.close("bye");
+    await expect(peer.request("machine.info", {})).rejects.toSatisfy(
+      (err: unknown) => isAppError(err, "closed"),
+    );
+  });
+
+  it("validates additive v5 schemas (capabilities, relayMachineId, worktree tri-state, unqueue content, permission reason, desktop.yieldCancel)", () => {
+    const machine = machineInfoSchema.parse({
+      machineId: "m-1",
+      relayMachineId: "peer-ed25519-id",
+      hostname: "MacBook",
+      platform: "darwin",
+      hostVersion: "0.10.136",
+      protocol: HOST_PROTOCOL,
+      capabilities: {
+        sideChat: true,
+        durableQueue: true,
+        worktreeTriState: true,
+        screenStructuredErrors: true,
+      },
+      agents: [],
+    });
+    expect(machine.relayMachineId).toBe("peer-ed25519-id");
+    expect(machine.capabilities?.durableQueue).toBe(true);
+
+    const wt = worktreeEntrySchema.parse({
+      path: "/tmp/wt",
+      branch: "linkshell/fix",
+      source: "/repo",
+      createdAt: 1,
+      sessions: [],
+      dirty: true,
+      ahead: 0,
+      state: "unknown",
+      stateReason: "git status failed",
+    });
+    expect(wt.state).toBe("unknown");
+    expect(wt.stateReason).toBe("git status failed");
+
+    const unqueueRes = methods["sessions.unqueue"].result.parse({
+      removed: true,
+      content: [{ type: "text", text: "hello" }],
+    });
+    expect(unqueueRes.content).toHaveLength(1);
+
+    const resolved = sessionUpdateSchema.parse({
+      sessionUpdate: "ls_permission_resolved",
+      requestId: "req-1",
+      reason: "host_restarted",
+    });
+    expect(resolved.sessionUpdate === "ls_permission_resolved" && resolved.reason).toBe("host_restarted");
+
+    expect(notifications["desktop.yieldCancel"].parse({ sessionId: "claude:1" })).toEqual({ sessionId: "claude:1" });
   });
 });
 
