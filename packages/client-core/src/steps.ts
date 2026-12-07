@@ -436,11 +436,40 @@ function isResultImage(item: TimelineItem): boolean {
 /** Retain answer text (including partial answers and unclassified older messages), approvals and errors in order. */
 function nativeTurnRows(items: TimelineItem[], raw: TimelineItem[], active: boolean, options: FoldTurnOptions, open: ReadonlySet<string>, out: TurnTimelineRow[]): void {
   const codex = options.agent === "codex";
-  const final = [...items].reverse().find((it): it is Extract<TimelineItem, { kind: "agent" }> =>
-    isVisibleAgentMessage(it) && (it.phase === "final_answer" || (!active && !it.phase)));
-  const interrupted = items.some(it => it.kind === "turn-end" && it.stopReason !== "end_turn");
-  const fold = codex && !interrupted && (final?.phase === "final_answer" || (!active && (!!final || items.some(isResultImage))));
-  const lastWork = final && [...items.slice(0, items.indexOf(final))].reverse().find(isNativeWork);
+  const interrupted = items.some((it) => it.kind === "turn-end" && it.stopReason !== "end_turn");
+  const isFinalCandidate = (it: TimelineItem): it is Extract<TimelineItem, { kind: "agent" }> =>
+    isVisibleAgentMessage(it) && (!codex || interrupted || !it.incomplete);
+  const final =
+    [...items].reverse().find((it): it is Extract<TimelineItem, { kind: "agent" }> => isFinalCandidate(it) && it.phase === "final_answer") ??
+    (!active
+      ? [...items].reverse().find((it): it is Extract<TimelineItem, { kind: "agent" }> => isFinalCandidate(it) && !it.phase)
+      : undefined);
+  const rawFinalIdx = final ? items.indexOf(final) : -1;
+  // Drop uncommitted stream drafts superseded by a completed final reply in historical Codex event logs.
+  const effectiveItems =
+    codex && !active && !interrupted && rawFinalIdx > 0
+      ? items.filter(
+          (it, idx) =>
+            !(
+              idx < rawFinalIdx &&
+              it.kind === "agent" &&
+              it.incomplete &&
+              !it.questions?.length &&
+              !it.attachments?.length
+            ),
+        )
+      : items;
+  const finalIdx = final ? effectiveItems.indexOf(final) : -1;
+  const fold = codex && !interrupted && (final?.phase === "final_answer" || (!active && (!!final || effectiveItems.some(isResultImage))));
+  const lastWork =
+    final && finalIdx > 0
+      ? (() => {
+          for (let i = finalIdx - 1; i >= 0; i -= 1) {
+            if (isNativeWork(effectiveItems[i]!, i)) return effectiveItems[i];
+          }
+          return undefined;
+        })()
+      : undefined;
   let group: TimelineItem[] = [];
   const flush = () => {
     if (!group.length) return;
@@ -449,7 +478,7 @@ function nativeTurnRows(items: TimelineItem[], raw: TimelineItem[], active: bool
     if (fold && work.length) {
       const key = `work-${work[0]!.id}`;
       const durationMs = final && !active && lastWork && work.includes(lastWork)
-        ? resolveTurnDuration(raw, items, final, steps, options.turnDurations) : undefined;
+        ? resolveTurnDuration(raw, effectiveItems, final, steps, options.turnDurations) : undefined;
       out.push({ type: "work", key, items: work, steps, durationMs });
       // Expanded history keeps the original position of result images; don't show them twice.
       if (open.has(key) && (group.length > DIRECT_EXPAND_MAX_STEPS || group.some(it => it.kind === "agent"))) {
@@ -464,12 +493,25 @@ function nativeTurnRows(items: TimelineItem[], raw: TimelineItem[], active: bool
     } else emitStepRuns(group, open, false, out);
     group = [];
   };
-  function isNativeWork(item: TimelineItem): boolean {
-    return (item.kind === "tool" && toolAction(item) === "compaction" && item.status === "completed") || isStep(item) ||
-      (fold && ((item.kind === "agent" && item.phase === "commentary" && !item.questions?.length && !item.attachments?.length) || item.kind === "permission-result"));
+  function isNativeWork(item: TimelineItem, idx: number): boolean {
+    return (
+      (item.kind === "tool" && toolAction(item) === "compaction" && item.status === "completed") ||
+      isStep(item) ||
+      (fold &&
+        ((item.kind === "agent" &&
+          !item.streaming &&
+          !item.questions?.length &&
+          !item.attachments?.length &&
+          (item.phase === "commentary" || (finalIdx >= 0 && idx < finalIdx && item.phase !== "partial_answer"))) ||
+          item.kind === "permission-result"))
+    );
   }
-  for (const item of items) {
-    if (isNativeWork(item) || (fold && isResultImage(item))) { group.push(item); continue; }
+  for (let i = 0; i < effectiveItems.length; i += 1) {
+    const item = effectiveItems[i]!;
+    if (isNativeWork(item, i) || (fold && isResultImage(item))) {
+      group.push(item);
+      continue;
+    }
     flush();
     out.push({ type: "item", item });
   }

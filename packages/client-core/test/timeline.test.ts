@@ -686,5 +686,49 @@ describe("Codex automation & heartbeat message formatting", () => {
     const joined = prependEvents(later, [e1, e2], 0);
     expect(findTool(joined, "t2")?.content).toEqual([c1, c2, c3]);
   });
+
+  it("removes retracted stream drafts cleanly and tracks incomplete messages across page boundaries", () => {
+    seq = 0;
+    const e1 = ev({ sessionUpdate: "ls_turn", state: "started", turnId: "t1" }, 1000);
+    const e2 = ev({ sessionUpdate: "agent_thought_chunk", messageId: "r1", content: text("aborted thought") }, 1005);
+    const e3 = ev({ sessionUpdate: "agent_message_chunk", messageId: "m-draft", content: text("所以我对这轮实验的结论是：**针对") }, 1010);
+    const e4 = ev({ sessionUpdate: "agent_thought_chunk", messageId: "r1", content: text(""), replace: true }, 1015);
+    const e5 = ev({ sessionUpdate: "ls_message_done", messageId: "r1", role: "thought" }, 1016);
+    const e6 = ev({ sessionUpdate: "agent_message_chunk", messageId: "m-draft", content: text(""), replace: true }, 1020);
+    const e7 = ev({ sessionUpdate: "ls_message_done", messageId: "m-draft", role: "agent" }, 1021);
+    const e8 = ev({ sessionUpdate: "agent_message_chunk", messageId: "m-final", phase: "final_answer", content: text("对，推荐的单人 windows_activity") }, 1030);
+    const e9 = ev({ sessionUpdate: "ls_message_done", messageId: "m-final", role: "agent", phase: "final_answer" }, 1040);
+    const e10 = ev({ sessionUpdate: "ls_turn", state: "ended", turnId: "t1", stopReason: "end_turn" }, 1050);
+
+    const all = [e1, e2, e3, e4, e5, e6, e7, e8, e9, e10];
+    const whole = applyEvents(emptyView("s"), all);
+    expect(whole.items).toEqual([
+      {
+        kind: "agent",
+        id: "m-final",
+        phase: "final_answer",
+        text: "对，推荐的单人 windows_activity",
+        attachments: undefined,
+        streaming: false,
+        ts: 1030,
+      },
+    ]);
+
+    // Retracted items stay removed and completed items clear `incomplete` regardless of where a page boundary cuts.
+    for (let cut = 1; cut < all.length; cut += 1) {
+      const later = applyEvents(startWindow(emptyView("s"), cut), all.slice(cut));
+      const joined = prependEvents(later, all.slice(0, cut), 0);
+      expect(joined.items, `cut after ${cut}`).toEqual(whole.items);
+    }
+
+    // An uncommitted stream settled by turn end without `ls_message_done` is marked `incomplete: true`.
+    seq = 0;
+    const legacy = applyEvents(emptyView("s"), [
+      ev({ sessionUpdate: "ls_turn", state: "started", turnId: "t2" }, 2000),
+      ev({ sessionUpdate: "agent_message_chunk", messageId: "m-orphan", content: text("truncated draft") }, 2010),
+      ev({ sessionUpdate: "ls_turn", state: "ended", turnId: "t2", stopReason: "end_turn" }, 2020),
+    ]);
+    expect(legacy.items[0]).toMatchObject({ kind: "agent", id: "m-orphan", streaming: false, incomplete: true });
+  });
 });
 

@@ -59,6 +59,8 @@ export type TimelineItem =
       /** Questions it asks without stopping (Codex Desktop): answered with `asyncQuestionReply`. */
       questions?: AsyncQuestion[];
       streaming: boolean;
+      /** Streamed chunks settled at a turn/tool boundary without `ls_message_done`. */
+      incomplete?: boolean;
       ts: number;
     }
   | { kind: "thought"; id: string; text: string; streaming: boolean; ts: number; endedTs?: number }
@@ -276,6 +278,7 @@ function patchView(view: SessionView, patch: Partial<SessionView>, batch?: Batch
     return view;
   }
   const next: SessionView = { ...view, ...patch };
+  copyViewMeta(view, next);
   batch?.views.add(next);
   return next;
 }
@@ -384,6 +387,34 @@ function preserveToolMeta<T extends TimelineItem>(next: T, prev?: TimelineItem):
   );
 }
 
+interface OrphanMessageEnd {
+  retracted?: boolean;
+  phase?: "commentary" | "partial_answer" | "final_answer";
+  questions?: AsyncQuestion[];
+  endedTs?: number;
+}
+
+/**
+ * Tracks `ls_message_done` updates whose opening chunks live in an earlier unloaded history page,
+ * or items retracted to empty within this page so prepending earlier chunks does not resurrect them.
+ */
+const orphanMessageEnds = new WeakMap<SessionView, Map<string, OrphanMessageEnd>>();
+
+function copyViewMeta(from: SessionView, to: SessionView): SessionView {
+  if (from === to) return to;
+  const ends = orphanMessageEnds.get(from);
+  if (ends) orphanMessageEnds.set(to, ends);
+  return to;
+}
+
+function recordOrphanMessageEnd(view: SessionView, id: string, entry: OrphanMessageEnd, batch?: BatchState): SessionView {
+  const nextMap = new Map(orphanMessageEnds.get(view));
+  nextMap.set(id, entry);
+  const target = patchView(view, {}, batch);
+  orphanMessageEnds.set(target, nextMap);
+  return target;
+}
+
 /** Stops every streaming message (turn ended, or a message boundary). */
 function settleStreaming(view: SessionView, ts: number, batch?: BatchState): SessionView {
   if (batch && batch.items.has(view.items)) {
@@ -393,7 +424,9 @@ function settleStreaming(view: SessionView, ts: number, batch?: BatchState): Ses
       const item = view.items[i]!;
       if ((item.kind === "agent" || item.kind === "thought") && item.streaming) {
         view.items[i] = withReplacedText(
-          item.kind === "thought" ? { ...item, streaming: false, endedTs: item.endedTs ?? ts } : { ...item, streaming: false },
+          item.kind === "thought"
+            ? { ...item, streaming: false, endedTs: item.endedTs ?? ts }
+            : { ...item, streaming: false, incomplete: true },
           replacedText.has(item),
         );
       }
@@ -407,7 +440,9 @@ function settleStreaming(view: SessionView, ts: number, batch?: BatchState): Ses
     if ((item.kind === "agent" || item.kind === "thought") && item.streaming) {
       items ??= mutableItems(view, batch);
       items[i] = withReplacedText(
-        item.kind === "thought" ? { ...item, streaming: false, endedTs: item.endedTs ?? ts } : { ...item, streaming: false },
+        item.kind === "thought"
+          ? { ...item, streaming: false, endedTs: item.endedTs ?? ts }
+          : { ...item, streaming: false, incomplete: true },
         replacedText.has(item),
       );
       batch?.streaming.get(items)?.delete(i);
@@ -682,10 +717,49 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
     case "ls_message_done": {
       const id = update.role === "thought" ? `thought:${update.messageId}` : update.messageId;
       const agent = get(view, id, "agent");
-      if (agent) return upsert(view, withReplacedText({ ...agent, phase: update.phase ?? agent.phase, streaming: false, ...(update.questions?.length ? { questions: update.questions } : {}) }, replacedText.has(agent)), batch);
+      if (agent) {
+        const questions = update.questions?.length ? update.questions : agent.questions;
+        if (!agent.text && !agent.attachments?.length && !questions?.length) {
+          const removed = removeItemInternal(view, id, batch);
+          return replacedText.has(agent) ? recordOrphanMessageEnd(removed, id, { retracted: true }, batch) : removed;
+        }
+        const { incomplete: _incomplete, ...rest } = agent;
+        return upsert(
+          view,
+          withReplacedText(
+            {
+              ...rest,
+              phase: update.phase ?? agent.phase,
+              streaming: false,
+              ...(questions?.length ? { questions } : {}),
+            },
+            replacedText.has(agent),
+          ),
+          batch,
+        );
+      }
       const thought = get(view, id, "thought");
-      if (thought) return upsert(view, withReplacedText({ ...thought, streaming: false, endedTs: thought.endedTs ?? ts }, replacedText.has(thought)), batch);
-      return view;
+      if (thought) {
+        if (!thought.text) {
+          const removed = removeItemInternal(view, id, batch);
+          return replacedText.has(thought) ? recordOrphanMessageEnd(removed, id, { retracted: true }, batch) : removed;
+        }
+        return upsert(
+          view,
+          withReplacedText({ ...thought, streaming: false, endedTs: thought.endedTs ?? ts }, replacedText.has(thought)),
+          batch,
+        );
+      }
+      return recordOrphanMessageEnd(
+        view,
+        id,
+        {
+          ...(update.phase ? { phase: update.phase } : {}),
+          ...(update.questions?.length ? { questions: update.questions } : {}),
+          endedTs: ts,
+        },
+        batch,
+      );
     }
     case "tool_call": {
       const existing = get(view, update.toolCallId, "tool");
@@ -1010,7 +1084,7 @@ function mergeText(blocks: ContentBlock[]): ContentBlock[] {
 export function applyEvent(view: SessionView, event: SessionEvent): SessionView {
   if (event.seq <= view.lastSeq) return view;
   const next = applyUpdate(view, event.update, event.ts, String(event.seq));
-  return next === view ? { ...view, lastSeq: event.seq } : { ...next, lastSeq: event.seq };
+  return copyViewMeta(next, next === view ? { ...view, lastSeq: event.seq } : { ...next, lastSeq: event.seq });
 }
 
 export function applyEvents(view: SessionView, events: SessionEvent[]): SessionView {
@@ -1120,11 +1194,47 @@ function joinItem(earlier: TimelineItem, later: TimelineItem): TimelineItem {
 function joinViews(earlier: SessionView, later: SessionView): SessionView {
   const items: TimelineItem[] = [];
   const joined = new Set<string>();
+  const laterEnds = orphanMessageEnds.get(later);
+  const consumedEnds = new Set<string>();
   // A turn that ended with a plan the later page took down now ends with what came before it.
   const moved = new Map<string, string | undefined>();
   for (const item of earlier.items) {
     const at = later.index[item.id];
-    if (at === undefined) items.push(item);
+    if (at === undefined) {
+      const orphan = laterEnds?.get(item.id);
+      if (orphan) {
+        consumedEnds.add(item.id);
+        if (orphan.retracted) continue;
+        if (item.kind === "agent") {
+          const questions = orphan.questions?.length ? orphan.questions : item.questions;
+          if (!item.text && !item.attachments?.length && !questions?.length) continue;
+          const { incomplete: _incomplete, ...rest } = item;
+          items.push(
+            withReplacedText(
+              {
+                ...rest,
+                phase: orphan.phase ?? item.phase,
+                streaming: false,
+                ...(questions?.length ? { questions } : {}),
+              },
+              replacedText.has(item),
+            ),
+          );
+          continue;
+        }
+        if (item.kind === "thought") {
+          if (!item.text) continue;
+          items.push(
+            withReplacedText(
+              { ...item, streaming: false, endedTs: item.endedTs ?? orphan.endedTs },
+              replacedText.has(item),
+            ),
+          );
+          continue;
+        }
+      }
+      items.push(item);
+    }
     // A plan updated in a later turn was taken down there: the later place is its place.
     else if (item.kind === "plan") moved.set(item.id, items.at(-1)?.id);
     else {
@@ -1153,13 +1263,24 @@ function joinViews(earlier: SessionView, later: SessionView): SessionView {
     }
   }
   const hasDurations = Object.keys(durations).length > 0;
-  return {
+  const merged: SessionView = {
     ...later,
     items,
     index,
     ...(breaks.length ? { turnBreaks: breaks } : {}),
     ...(hasDurations ? { turnDurations: durations } : {}),
   };
+  const earlierEnds = orphanMessageEnds.get(earlier);
+  if (earlierEnds || laterEnds) {
+    const remaining = new Map(earlierEnds);
+    if (laterEnds) {
+      for (const [id, entry] of laterEnds) {
+        if (!consumedEnds.has(id)) remaining.set(id, entry);
+      }
+    }
+    if (remaining.size > 0) orphanMessageEnds.set(merged, remaining);
+  }
+  return merged;
 }
 
 /**
@@ -1181,7 +1302,7 @@ export function prependEvents(view: SessionView, events: SessionEvent[], startSe
   // when native IDs prove it belongs to the same turn, not just another active one.
   const sameTurn = view.turnId !== undefined && view.turnId === earlier.turnId;
   const turnStartedAt = view.turnStartedAt ?? (view.turnActive && earlier.turnActive && sameTurn ? earlier.turnStartedAt : undefined);
-  return { ...joined, startSeq, ...(turnStartedAt !== undefined ? { turnStartedAt } : {}) };
+  return copyViewMeta(joined, { ...joined, startSeq, ...(turnStartedAt !== undefined ? { turnStartedAt } : {}) });
 }
 
 /**

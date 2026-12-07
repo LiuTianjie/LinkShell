@@ -280,4 +280,47 @@ describe("finished-turn work folding across all agents", () => {
     // Missing duration degrades cleanly to action summary.
     expect(describeTurnWork([bash("ls"), read("/w/a.ts")], undefined).label).toBe("已运行 1 个命令，已读取 a.ts");
   });
+
+  it("matches Codex native turn folding: drops historical aborted stream drafts, folds pre-final unphased messages, and preserves partial_answer and interrupted turns", () => {
+    // 1. Historical event log with an uncommitted aborted draft (`...所以我对这轮实验的结论是：**针对`) before the real final reply.
+    let view = emptyView("codex:s1");
+    view = applyUpdate(view, { sessionUpdate: "user_message_chunk", messageId: "u1", content: { type: "text", text: "验证结论" } }, 1000, "1");
+    view = applyUpdate(view, { sessionUpdate: "ls_turn", state: "started", turnId: "t1" }, 1000, "2");
+    view = applyUpdate(view, { sessionUpdate: "agent_message_chunk", messageId: "c-unphased", content: { type: "text", text: "我先跑两组消融对照。" } }, 1200, "3");
+    view = applyUpdate(view, { sessionUpdate: "ls_message_done", messageId: "c-unphased", role: "agent" }, 1300, "4");
+    view = applyUpdate(view, { sessionUpdate: "tool_call", toolCallId: "cmd1", title: "python train.py", kind: "execute", status: "completed" }, 2000, "5");
+    view = applyUpdate(view, { sessionUpdate: "agent_message_chunk", messageId: "p1", phase: "partial_answer", content: { type: "text", text: "第一组结果已产出。" } }, 2500, "6");
+    view = applyUpdate(view, { sessionUpdate: "ls_message_done", messageId: "p1", role: "agent", phase: "partial_answer" }, 2600, "7");
+    view = applyUpdate(view, { sessionUpdate: "agent_message_chunk", messageId: "m-aborted", content: { type: "text", text: "所以我对这轮实验的结论是：**针对" } }, 3000, "8");
+    // Stream aborted and restarted under a new messageId without `ls_message_done` for `m-aborted`:
+    view = applyUpdate(view, { sessionUpdate: "agent_message_chunk", messageId: "m-final", phase: "final_answer", content: { type: "text", text: "对，推荐的单人 windows_activity 和队伍 context_mean 都完全移除了 Transformer。" } }, 4000, "9");
+    view = applyUpdate(view, { sessionUpdate: "ls_message_done", messageId: "m-final", role: "agent", phase: "final_answer" }, 4500, "10");
+    view = applyUpdate(view, { sessionUpdate: "ls_turn", state: "ended", turnId: "t1", stopReason: "end_turn" }, 5000, "11");
+
+    const rows = foldTurnTimeline(view.items, new Set(), {
+      agent: "codex",
+      turnBreaks: view.turnBreaks,
+      turnDurations: view.turnDurations,
+      turnActive: view.turnActive,
+    });
+    // `c-unphased` + `cmd1` fold into `work`; `p1` (`partial_answer`) stays visible; `m-aborted` is dropped; `m-final` is the final answer.
+    expect(rows.map((r) => (r.type === "item" ? r.item.id : r.type))).toEqual(["u1", "work", "p1", "m-final"]);
+    if (rows[1]!.type === "work") {
+      expect(rows[1]!.items.map((it) => it.id)).toEqual(["c-unphased", "cmd1"]);
+    }
+
+    // 2. User-interrupted Codex turn (`cancelled`) preserves partial uncommitted text without dropping it.
+    let cancelled = emptyView("codex:s2");
+    cancelled = applyUpdate(cancelled, { sessionUpdate: "user_message_chunk", messageId: "u2", content: { type: "text", text: "写一段" } }, 6000, "12");
+    cancelled = applyUpdate(cancelled, { sessionUpdate: "ls_turn", state: "started", turnId: "t2" }, 6000, "13");
+    cancelled = applyUpdate(cancelled, { sessionUpdate: "agent_message_chunk", messageId: "m-cut", content: { type: "text", text: "写到一半被中断" } }, 6500, "14");
+    cancelled = applyUpdate(cancelled, { sessionUpdate: "ls_turn", state: "ended", turnId: "t2", stopReason: "cancelled" }, 7000, "15");
+
+    const cancelledRows = foldTurnTimeline(cancelled.items, new Set(), {
+      agent: "codex",
+      turnBreaks: cancelled.turnBreaks,
+      turnActive: cancelled.turnActive,
+    });
+    expect(cancelledRows.map((r) => (r.type === "item" ? r.item.id : r.type))).toEqual(["u2", "m-cut", "turn-end-15"]);
+  });
 });

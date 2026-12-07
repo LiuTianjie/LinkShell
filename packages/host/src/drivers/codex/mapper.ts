@@ -76,6 +76,10 @@ export interface CodexThreadState {
   activeTurnId?: string;
   /** Messages whose text arrived as it was written; one that only arrives whole is sent when it completes. */
   streamed?: Set<string>;
+  /** Running SHA-256 digest and char length of uncommitted streamed messages, for retraction and final-text reconciliation. */
+  messageStream?: Map<string, { role: "agent" | "thought"; phase?: MessagePhase; hash: Hash; length: number }>;
+  /** Number of `agentMessage` / `plan` items that reached `item/completed` in the active turn. */
+  completedAgentMessages?: number;
   /** Between a review starting and finishing: the instruction Codex gives itself isn't something the user said. */
   reviewing?: boolean;
   /**
@@ -698,12 +702,13 @@ export function itemToHistory(raw: Json, lookup?: McpToolLookup): HistoryItem | 
     case "plan": {
       const text = str(raw.text) ?? "";
       if (!text) return undefined;
+      const phase = messagePhase(raw.phase);
       const questions = asyncQuestions(raw);
       return {
         itemId: id,
         updates: [
-          { sessionUpdate: "agent_message_chunk", messageId: id, ...(messagePhase(raw.phase) ? { phase: messagePhase(raw.phase) } : {}), content: { type: "text", text } },
-          { sessionUpdate: "ls_message_done", messageId: id, role: "agent", ...(questions ? { questions } : {}) },
+          { sessionUpdate: "agent_message_chunk", messageId: id, ...(phase ? { phase } : {}), content: { type: "text", text } },
+          { sessionUpdate: "ls_message_done", messageId: id, role: "agent", ...(phase ? { phase } : {}), ...(questions ? { questions } : {}) },
         ],
       };
     }
@@ -873,6 +878,67 @@ export function mapNotification(
   const out = (update: SessionUpdate, itemId?: string): MappedUpdate => ({ threadId, update, itemId });
   /** False for a message that was already being written when the thread was joined. */
   const fromItsStart = (itemId: string): boolean => !state.midTurn || state.begun?.has(itemId) === true;
+  const recordMessageChunk = (itemId: string, role: "agent" | "thought", delta: string, phase?: MessagePhase): void => {
+    (state.streamed ??= new Set()).add(itemId);
+    const streams = (state.messageStream ??= new Map());
+    let entry = streams.get(itemId);
+    if (!entry) {
+      entry = { role, phase, hash: createHash("sha256"), length: 0 };
+      streams.set(itemId, entry);
+      if (streams.size > 500) streams.delete(streams.keys().next().value!);
+    } else if (phase && !entry.phase) {
+      entry.phase = phase;
+    }
+    entry.hash.update(delta, "utf8");
+    entry.length += delta.length;
+  };
+  /** Retracts uncommitted streamed items discarded by a stream retry, model reroute, or superseding message. */
+  const retractUncommitted = (
+    predicate?: (id: string, entry: { role: "agent" | "thought"; phase?: MessagePhase }) => boolean,
+  ): MappedUpdate[] => {
+    if (!state.messageStream || state.messageStream.size === 0) return [];
+    const retracted: MappedUpdate[] = [];
+    for (const [id, entry] of [...state.messageStream.entries()]) {
+      if (predicate && !predicate(id, entry)) continue;
+      state.messageStream.delete(id);
+      state.streamed?.delete(id);
+      const phase = entry.phase ?? state.phases?.get(id);
+      state.phases?.delete(id);
+      state.begun?.delete(id);
+      if (entry.role === "agent") {
+        retracted.push(
+          out({
+            sessionUpdate: "agent_message_chunk",
+            messageId: id,
+            ...(phase ? { phase } : {}),
+            content: { type: "text", text: "" },
+            replace: true,
+          }),
+          out({
+            sessionUpdate: "ls_message_done",
+            messageId: id,
+            role: "agent",
+            ...(phase ? { phase } : {}),
+          }),
+        );
+      } else {
+        retracted.push(
+          out({
+            sessionUpdate: "agent_thought_chunk",
+            messageId: id,
+            content: { type: "text", text: "" },
+            replace: true,
+          }),
+          out({
+            sessionUpdate: "ls_message_done",
+            messageId: id,
+            role: "thought",
+          }),
+        );
+      }
+    }
+    return retracted;
+  };
 
   switch (method) {
     case "thread/goal/updated": {
@@ -885,23 +951,43 @@ export function mapNotification(
       const turn = obj(params.turn);
       state.activeTurnId = str(turn?.id);
       state.midTurn = undefined;
+      state.messageStream = undefined;
+      state.streamed = undefined;
+      state.completedAgentMessages = 0;
       return [out({ sessionUpdate: "ls_turn", state: "started", turnId: state.activeTurnId })];
     }
     case "turn/completed": {
       const turn = obj(params.turn) as unknown as CodexTurn | undefined;
+      const updates: MappedUpdate[] = [];
+      if ((turn?.status ?? "completed") === "completed") {
+        const hasCommittedList =
+          Array.isArray(turn?.items) && (turn.items.length > 0 || turn.itemsView === "full");
+        const committedIds = hasCommittedList
+          ? new Set(turn!.items.map((it) => str(obj(it)?.id)).filter((id): id is string => Boolean(id)))
+          : undefined;
+        updates.push(
+          ...retractUncommitted((id, entry) =>
+            entry.role === "thought" ||
+            (state.completedAgentMessages ?? 0) > 0 ||
+            (committedIds !== undefined && !committedIds.has(id)),
+          ),
+        );
+      }
       state.activeTurnId = undefined;
       state.reviewing = false;
       state.streamed = undefined;
+      state.messageStream = undefined;
+      state.completedAgentMessages = undefined;
       state.phases = undefined;
       state.midTurn = undefined;
-      const updates = [
+      updates.push(
         out({
           sessionUpdate: "ls_turn",
           state: "ended",
           turnId: turn?.id,
           stopReason: stopReasonOf(turn?.status ?? "completed"),
         }),
-      ];
+      );
       if (turn?.status === "failed" && turn.error?.message) {
         updates.push(
           out(
@@ -957,11 +1043,12 @@ export function mapNotification(
       return [out({ sessionUpdate: "plan", entries: planEntries(params.plan), ...(explanation ? { explanation } : {}) })];
     }
     case "model/rerouted": {
+      const retracted = retractUncommitted();
       const fromModel = str(params.fromModel);
       const toModel = str(params.toModel);
       const reason = str(params.reason);
       const title = fromModel && toModel ? `模型已切换：${fromModel} → ${toModel}` : toModel ? `模型已切换为 ${toModel}` : "模型已自动切换";
-      return [out({ sessionUpdate: "ls_notice", level: "warning", title, ...(reason ? { detail: reason } : {}) })];
+      return [...retracted, out({ sessionUpdate: "ls_notice", level: "warning", title, ...(reason ? { detail: reason } : {}) })];
     }
     // `warning`, `deprecationNotice`, and `configWarning` are ephemeral runtime/config diagnostics
     // (re-emitted on every thread resume), not conversation transcript items; CodexDriver logs them.
@@ -1010,10 +1097,11 @@ export function mapNotification(
       // A retry ("Reconnecting... 2/5") keeps the turn going: a warning, which clients fold into one
       // line counting up. The cause stays with it, for a client to tell a busy server from a lost line.
       if (params.willRetry === true) {
+        const retracted = retractUncommitted();
         const title = str(error?.message);
-        if (!title) return [];
+        if (!title) return retracted;
         const cause = [errorInfoCode(error?.codexErrorInfo), str(error?.additionalDetails)].filter(Boolean).join(": ");
-        return [out({ sessionUpdate: "ls_notice", level: "warning", title, ...(cause ? { detail: cause } : {}) })];
+        return [...retracted, out({ sessionUpdate: "ls_notice", level: "warning", title, ...(cause ? { detail: cause } : {}) })];
       }
       return [
         out({
@@ -1033,22 +1121,32 @@ export function mapNotification(
       const itemId = str(params.itemId);
       const delta = str(params.delta);
       if (!itemId || !delta || !fromItsStart(itemId)) return [];
-      (state.streamed ??= new Set()).add(itemId);
-      return [out({ sessionUpdate: "agent_message_chunk", messageId: itemId, ...(state.phases?.has(itemId) ? { phase: state.phases.get(itemId) } : {}), content: { type: "text", text: delta } })];
+      const retracted = retractUncommitted((id, entry) => id !== itemId && entry.role === "agent");
+      const phase = state.phases?.get(itemId);
+      recordMessageChunk(itemId, "agent", delta, phase);
+      return [
+        ...retracted,
+        out({
+          sessionUpdate: "agent_message_chunk",
+          messageId: itemId,
+          ...(phase ? { phase } : {}),
+          content: { type: "text", text: delta },
+        }),
+      ];
     }
     case "item/reasoning/summaryTextDelta":
     case "item/reasoning/textDelta": {
       const itemId = str(params.itemId);
       const delta = str(params.delta);
       if (!itemId || !delta || !fromItsStart(itemId)) return [];
-      (state.streamed ??= new Set()).add(itemId);
+      recordMessageChunk(itemId, "thought", delta);
       return [out({ sessionUpdate: "agent_thought_chunk", messageId: itemId, content: { type: "text", text: delta } })];
     }
     case "item/reasoning/summaryPartAdded": {
       const itemId = str(params.itemId);
       const summaryIndex = num(params.summaryIndex);
       if (!itemId || !summaryIndex || summaryIndex <= 0 || !fromItsStart(itemId)) return [];
-      (state.streamed ??= new Set()).add(itemId);
+      recordMessageChunk(itemId, "thought", "\n\n");
       return [out({ sessionUpdate: "agent_thought_chunk", messageId: itemId, content: { type: "text", text: "\n\n" } })];
     }
     case "item/commandExecution/outputDelta": {
@@ -1095,25 +1193,33 @@ export function mapNotification(
     case "item/started": {
       const item = obj(params.item);
       if (!item) return [];
+      const itemId = str(item.id);
+      const retracted =
+        itemId && (item.type === "agentMessage" || item.type === "plan")
+          ? retractUncommitted((id, entry) => id !== itemId && entry.role === "agent")
+          : [];
       const phase = messagePhase(item.phase);
-      if (item.type === "agentMessage" && phase && str(item.id)) (state.phases ??= new Map()).set(str(item.id)!, phase);
-      if (str(item.id)) {
+      if (item.type === "agentMessage" && phase && itemId) (state.phases ??= new Map()).set(itemId, phase);
+      if (itemId) {
         const begun = (state.begun ??= new Set());
-        begun.add(str(item.id)!);
+        begun.add(itemId);
         // (One that never finishes — its turn was interrupted — would stay for good.)
         if (begun.size > 500) begun.delete(begun.values().next().value!);
       }
       if (item.type === "enteredReviewMode") state.reviewing = true;
-      if (isReviewPrompt(item, state.reviewing)) return [];
+      if (isReviewPrompt(item, state.reviewing)) return retracted;
       if (item.type === "userMessage") {
         const history = itemToHistory(item);
-        if (!history) return [];
-        return history.updates.map((update, index) =>
-          out(update, index === history.updates.length - 1 ? history.itemId : undefined),
-        );
+        if (!history) return retracted;
+        return [
+          ...retracted,
+          ...history.updates.map((update, index) =>
+            out(update, index === history.updates.length - 1 ? history.itemId : undefined),
+          ),
+        ];
       }
       const start = toolStart(item, lookup);
-      return start ? [out(start)] : [];
+      return start ? [...retracted, out(start)] : retracted;
     }
     case "item/completed": {
       const item = obj(params.item);
@@ -1135,15 +1241,40 @@ export function mapNotification(
           return [];
         case "agentMessage":
         case "plan": {
+          state.completedAgentMessages = (state.completedAgentMessages ?? 0) + 1;
           const questions = asyncQuestions(item);
           const done = out({ sessionUpdate: "ls_message_done", messageId: itemId, role: "agent", ...(phase ? { phase } : {}), ...(questions ? { questions } : {}) }, itemId);
-          // A review's findings arrive whole, not written out bit by bit.
-          const text = state.streamed?.delete(itemId) ? undefined : str(item.text);
-          return text ? [out({ sessionUpdate: "agent_message_chunk", messageId: itemId, ...(phase ? { phase } : {}), content: { type: "text", text } }), done] : [done];
+          const stream = state.messageStream?.get(itemId);
+          state.messageStream?.delete(itemId);
+          const wasStreamed = state.streamed?.delete(itemId) === true || Boolean(stream);
+          const fullText = str(item.text);
+          if (!wasStreamed) {
+            return fullText ? [out({ sessionUpdate: "agent_message_chunk", messageId: itemId, ...(phase ? { phase } : {}), content: { type: "text", text: fullText } }), done] : [done];
+          }
+          if (stream && fullText !== undefined) {
+            const matches =
+              stream.length === fullText.length &&
+              stream.hash.digest("hex") === createHash("sha256").update(fullText, "utf8").digest("hex");
+            if (!matches) {
+              return [
+                out({
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: itemId,
+                  ...(phase ? { phase } : {}),
+                  content: { type: "text", text: fullText },
+                  replace: true,
+                }),
+                done,
+              ];
+            }
+          }
+          return [done];
         }
         case "reasoning": {
           const done = out({ sessionUpdate: "ls_message_done", messageId: itemId, role: "thought" }, itemId);
-          if (state.streamed?.delete(itemId)) return [done];
+          const stream = state.messageStream?.get(itemId);
+          state.messageStream?.delete(itemId);
+          if (state.streamed?.delete(itemId) || stream) return [done];
           const summary = arr(item.summary).filter((part): part is string => typeof part === "string");
           const text = (summary.length > 0 ? summary : arr(item.content).filter((part): part is string => typeof part === "string")).join("\n\n");
           return text ? [out({ sessionUpdate: "agent_thought_chunk", messageId: itemId, content: { type: "text", text } }), done] : [done];

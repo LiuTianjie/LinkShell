@@ -88,14 +88,29 @@ describe("codex mapper", () => {
     ]);
   });
 
-  it("streams an agent message and marks it done", () => {
+  it("streams an agent message, reconciles mismatched final text, and marks it done", () => {
     const { map } = mapper();
     expect(map("item/agentMessage/delta", { threadId: "t", turnId: "u", itemId: "m", delta: "Hel" })).toEqual([
       { threadId: "t", update: { sessionUpdate: "agent_message_chunk", messageId: "m", content: { type: "text", text: "Hel" } } },
     ]);
+    expect(map("item/agentMessage/delta", { threadId: "t", turnId: "u", itemId: "m", delta: "lo" })).toEqual([
+      { threadId: "t", update: { sessionUpdate: "agent_message_chunk", messageId: "m", content: { type: "text", text: "lo" } } },
+    ]);
     expect(
       map("item/completed", { threadId: "t", turnId: "u", item: { type: "agentMessage", id: "m", text: "Hello" } }),
     ).toEqual([{ threadId: "t", update: { sessionUpdate: "ls_message_done", messageId: "m", role: "agent" }, itemId: "m" }]);
+
+    // If a delta was dropped or rewritten before completion, `item.text` replaces the partial stream.
+    map("item/agentMessage/delta", { threadId: "t", turnId: "u", itemId: "m2", delta: "Hel" });
+    expect(
+      map("item/completed", { threadId: "t", turnId: "u", item: { type: "agentMessage", id: "m2", text: "Hello", phase: "final_answer" } }),
+    ).toEqual([
+      {
+        threadId: "t",
+        update: { sessionUpdate: "agent_message_chunk", messageId: "m2", phase: "final_answer", content: { type: "text", text: "Hello" }, replace: true },
+      },
+      { threadId: "t", update: { sessionUpdate: "ls_message_done", messageId: "m2", role: "agent", phase: "final_answer" }, itemId: "m2" },
+    ]);
   });
 
   it("shows a review as its start, its findings and its end — not the instruction Codex gives itself", () => {
@@ -469,7 +484,13 @@ describe("Codex Desktop's async questions", () => {
   const expected = [{ id: JSON.stringify(["request_user_input_async", "call_06bc", 0]), title: "文字是否还会明显先于背景变化？", options: ["已经同步", "仍然文字先变"] }];
 
   it("come with the message in history, quoted by the id Desktop's answer uses", () => {
-    expect(itemToHistory(asked)?.updates.at(-1)).toEqual({ sessionUpdate: "ls_message_done", messageId: "call_06bc", role: "agent", questions: expected });
+    expect(itemToHistory(asked)?.updates.at(-1)).toEqual({
+      sessionUpdate: "ls_message_done",
+      messageId: "call_06bc",
+      role: "agent",
+      phase: "final_answer",
+      questions: expected,
+    });
   });
 
   it("come with the message live, whether its start was seen or not", () => {
@@ -603,5 +624,70 @@ describe("token usage and mid-turn command streaming", () => {
         recencyAt: 0,
       }).updatedAt,
     ).toBe(5_000_000);
+  });
+
+  it("retracts uncommitted streamed messages on retry, model reroute, superseding message, or completed turn while preserving interrupted turns", () => {
+    const { map } = mapper();
+
+    // 1. Stream retry (`willRetry: true`) retracts uncommitted thought and agent message drafts.
+    map("turn/started", { threadId: "t", turn: { id: "turn-1", items: [], status: "inProgress" } });
+    map("item/reasoning/summaryTextDelta", { threadId: "t", turnId: "turn-1", itemId: "r-aborted", delta: "thinking..." });
+    map("item/started", { threadId: "t", turnId: "turn-1", item: { type: "agentMessage", id: "m-aborted", phase: "final_answer", text: "" } });
+    map("item/agentMessage/delta", { threadId: "t", turnId: "turn-1", itemId: "m-aborted", delta: "所以我对这轮实验的结论是：**针对" });
+
+    const onRetry = map("error", {
+      threadId: "t",
+      turnId: "turn-1",
+      willRetry: true,
+      error: { message: "Reconnecting... 1/5", codexErrorInfo: "serverOverloaded" },
+    }).map((e) => e.update);
+    expect(onRetry).toEqual([
+      { sessionUpdate: "agent_thought_chunk", messageId: "r-aborted", content: { type: "text", text: "" }, replace: true },
+      { sessionUpdate: "ls_message_done", messageId: "r-aborted", role: "thought" },
+      { sessionUpdate: "agent_message_chunk", messageId: "m-aborted", phase: "final_answer", content: { type: "text", text: "" }, replace: true },
+      { sessionUpdate: "ls_message_done", messageId: "m-aborted", role: "agent", phase: "final_answer" },
+      { sessionUpdate: "ls_notice", level: "warning", title: "Reconnecting... 1/5", detail: "overloaded" },
+    ]);
+
+    // 2. A second `agentMessage` starting while an earlier `agentMessage` never completed retracts the aborted draft.
+    map("item/agentMessage/delta", { threadId: "t", turnId: "turn-1", itemId: "m-draft", delta: "Half sentence..." });
+    const onNextStart = map("item/started", {
+      threadId: "t",
+      turnId: "turn-1",
+      item: { type: "agentMessage", id: "m-final", phase: "final_answer", text: "" },
+    }).map((e) => e.update);
+    expect(onNextStart).toEqual([
+      { sessionUpdate: "agent_message_chunk", messageId: "m-draft", content: { type: "text", text: "" }, replace: true },
+      { sessionUpdate: "ls_message_done", messageId: "m-draft", role: "agent" },
+    ]);
+    map("item/agentMessage/delta", { threadId: "t", turnId: "turn-1", itemId: "m-final", delta: "对，推荐的单人 windows_activity" });
+    map("item/completed", {
+      threadId: "t",
+      turnId: "turn-1",
+      item: { type: "agentMessage", id: "m-final", phase: "final_answer", text: "对，推荐的单人 windows_activity" },
+    });
+
+    // 3. Trailing uncommitted draft at normal `turn/completed` (when a completed message already exists) is retracted.
+    map("item/agentMessage/delta", { threadId: "t", turnId: "turn-1", itemId: "m-stray", delta: "dangling" });
+    const onTurnDone = map("turn/completed", {
+      threadId: "t",
+      turn: { id: "turn-1", items: [], status: "completed" },
+    }).map((e) => e.update);
+    expect(onTurnDone).toEqual([
+      { sessionUpdate: "agent_message_chunk", messageId: "m-stray", content: { type: "text", text: "" }, replace: true },
+      { sessionUpdate: "ls_message_done", messageId: "m-stray", role: "agent" },
+      { sessionUpdate: "ls_turn", state: "ended", turnId: "turn-1", stopReason: "end_turn" },
+    ]);
+
+    // 4. User-interrupted turn (`status: "interrupted"`) does NOT retract partial streamed output.
+    map("turn/started", { threadId: "t", turn: { id: "turn-2", items: [], status: "inProgress" } });
+    map("item/agentMessage/delta", { threadId: "t", turnId: "turn-2", itemId: "m-partial", delta: "User hit stop here" });
+    const onInterrupted = map("turn/completed", {
+      threadId: "t",
+      turn: { id: "turn-2", items: [], status: "interrupted" },
+    }).map((e) => e.update);
+    expect(onInterrupted).toEqual([
+      { sessionUpdate: "ls_turn", state: "ended", turnId: "turn-2", stopReason: "cancelled" },
+    ]);
   });
 });
