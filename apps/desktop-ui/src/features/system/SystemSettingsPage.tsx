@@ -7,6 +7,9 @@ import {
   setAppearanceBridge,
 } from "../../bridge/desktop-bridge";
 import {
+  DEFAULT_CODE_FONT_SIZE,
+  MAX_CODE_FONT_SIZE,
+  MIN_CODE_FONT_SIZE,
   STORAGE_KEYS,
   copyCommandPath,
   healthy as isHealthy,
@@ -18,6 +21,10 @@ import {
   reportDesktopError,
   saveLocal,
   serviceAction,
+  setCodeFontCustomFamily,
+  setCodeFontPreset,
+  setCodeFontSize,
+  stepCodeFontSize,
   setDesktopSetting,
   setElevatedScreenService,
   setHostMode,
@@ -28,10 +35,22 @@ import {
   splitPath,
   standalone as isStandalone,
   useActiveDesktopPlatform,
+  useCodeFontPreferences,
   useManagement,
+  type CodeFontPreset,
 } from "../../core";
 import { DesktopIcon } from "../../icons";
-import { Badge, Button, Select, Switch, Tab, TabList, Tabs } from "../../primitives";
+import {
+  Badge,
+  Button,
+  IconButton,
+  Input,
+  Select,
+  Switch,
+  Tab,
+  TabList,
+  Tabs,
+} from "../../primitives";
 import { applyDesktopAppearance, type ThemeMode } from "../../theme";
 import { useSystemI18n } from "./system-i18n";
 
@@ -65,6 +84,7 @@ export function SystemSettingsPage() {
   const revealable = /^(?:\/|[A-Za-z]:[\\/])/.test(homePath);
 
   const [themeMode, setThemeMode] = useState<ThemeMode>(readAppearanceMode);
+  const codeFont = useCodeFontPreferences();
   const hostRunning = isHealthy(state);
 
   useEffect(() => {
@@ -151,6 +171,92 @@ export function SystemSettingsPage() {
                   <Tab value="dark">{ts("settings.themeDark")}</Tab>
                 </TabList>
               </Tabs>
+            </div>
+          </div>
+
+          <div className="ls-system-row">
+            <div className="ls-system-row__copy">
+              <span className="ls-system-row__title">
+                <DesktopIcon name="code" size="sm" />
+                {ts("settings.codeFont")}
+              </span>
+              <span className="ls-system-row__detail">
+                {ts("settings.codeFontDesc")}
+              </span>
+            </div>
+            <div className="ls-system-row__controls">
+              <Select
+                size="sm"
+                ariaLabel={ts("settings.codeFont")}
+                value={codeFont.preset}
+                onValueChange={(next) =>
+                  setCodeFontPreset(next as CodeFontPreset)
+                }
+                options={[
+                  { value: "system", label: ts("settings.codeFontSystem") },
+                  { value: "JetBrains Mono", label: "JetBrains Mono" },
+                  { value: "Fira Code", label: "Fira Code" },
+                  { value: "Cascadia Mono", label: "Cascadia Mono" },
+                  { value: "SF Mono", label: "SF Mono" },
+                  { value: "Menlo", label: "Menlo" },
+                  { value: "Monaco", label: "Monaco" },
+                  { value: "Consolas", label: "Consolas" },
+                  { value: "Maple Mono", label: "Maple Mono" },
+                  { value: "Sarasa Mono SC", label: "Sarasa Mono SC" },
+                  { value: "Source Code Pro", label: "Source Code Pro" },
+                  { value: "IBM Plex Mono", label: "IBM Plex Mono" },
+                  { value: "custom", label: ts("settings.codeFontCustom") },
+                ]}
+              />
+              {codeFont.preset === "custom" ? (
+                <Input
+                  size="sm"
+                  className="ls-system-font-input"
+                  aria-label={ts("settings.codeFontCustomLabel")}
+                  placeholder={ts("settings.codeFontCustomPlaceholder")}
+                  value={codeFont.customFamily}
+                  onChange={(e) => setCodeFontCustomFamily(e.target.value)}
+                />
+              ) : null}
+            </div>
+          </div>
+
+          <div className="ls-system-row">
+            <div className="ls-system-row__copy">
+              <span className="ls-system-row__title">
+                {ts("settings.codeFontSize")}
+              </span>
+              <span className="ls-system-row__detail">
+                {ts("settings.codeFontSizeDesc")}
+              </span>
+            </div>
+            <div className="ls-system-row__controls">
+              <IconButton
+                icon="minus"
+                size="icon-sm"
+                label={ts("settings.codeFontSmaller")}
+                disabled={codeFont.fontSize <= MIN_CODE_FONT_SIZE}
+                onClick={() => stepCodeFontSize(-1)}
+              />
+              <Badge variant="tag" tone="neutral" data-tabular="">
+                {`${codeFont.fontSize}px`}
+              </Badge>
+              <IconButton
+                icon="plus"
+                size="icon-sm"
+                label={ts("settings.codeFontLarger")}
+                disabled={codeFont.fontSize >= MAX_CODE_FONT_SIZE}
+                onClick={() => stepCodeFontSize(1)}
+              />
+              {codeFont.fontSize !== DEFAULT_CODE_FONT_SIZE ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => setCodeFontSize(DEFAULT_CODE_FONT_SIZE)}
+                >
+                  {ts("settings.codeFontSizeReset")}
+                </Button>
+              ) : null}
             </div>
           </div>
 

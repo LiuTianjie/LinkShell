@@ -1,4 +1,11 @@
-import { STORAGE_KEYS, readLocal, saveLocal } from "./storage";
+import {
+  DEFAULT_CODE_FONT_SIZE,
+  MAX_CODE_FONT_SIZE,
+  MIN_CODE_FONT_SIZE,
+  clampCodeFontSize,
+  readCodeFontSize,
+  setCodeFontSize,
+} from "./code-font";
 
 /** A recording contains the geometry before each chunk, including resize-only frames. */
 export interface TerminalFrame {
@@ -26,24 +33,21 @@ export interface ReplayTerminal {
   write(data: string, callback: () => void): void;
 }
 
-export const MIN_TERMINAL_FONT_SIZE = 10;
-export const MAX_TERMINAL_FONT_SIZE = 24;
-export const DEFAULT_TERMINAL_FONT_SIZE = 13;
+export const MIN_TERMINAL_FONT_SIZE = MIN_CODE_FONT_SIZE;
+export const MAX_TERMINAL_FONT_SIZE = MAX_CODE_FONT_SIZE;
+export const DEFAULT_TERMINAL_FONT_SIZE = DEFAULT_CODE_FONT_SIZE;
 export const MAX_WARM_TERMINALS = 4;
 
 export function clampTerminalFontSize(size: number): number {
-  if (!Number.isFinite(size)) return DEFAULT_TERMINAL_FONT_SIZE;
-  return Math.max(MIN_TERMINAL_FONT_SIZE, Math.min(MAX_TERMINAL_FONT_SIZE, Math.round(size)));
+  return clampCodeFontSize(size);
 }
 
 export function readTerminalFontSize(): number {
-  return clampTerminalFontSize(readLocal<number>(STORAGE_KEYS.terminalFontSize, DEFAULT_TERMINAL_FONT_SIZE));
+  return readCodeFontSize();
 }
 
 export function saveTerminalFontSize(size: number): number {
-  const clamped = clampTerminalFontSize(size);
-  saveLocal(STORAGE_KEYS.terminalFontSize, clamped);
-  return clamped;
+  return setCodeFontSize(size);
 }
 
 /** Updates an ordered warm terminal LRU list (`maxWarm = 4`), returning `{ next, evicted }`. */

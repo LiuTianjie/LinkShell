@@ -538,6 +538,12 @@
     justify-content: flex-end;
   }
 
+  .ls-system-font-input {
+    inline-size: 200px;
+    max-inline-size: 100%;
+    font-family: var(--font-mono);
+  }
+
   .ls-system-value {
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);

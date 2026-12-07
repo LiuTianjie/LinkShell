@@ -177,8 +177,12 @@
 
     --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB",
       system-ui, sans-serif;
-    --font-mono: "SF Mono", "JetBrains Mono", "Cascadia Mono", Consolas, "PingFang SC",
-      "Microsoft YaHei UI", ui-monospace, monospace;
+    --ls-default-font-mono: ui-monospace, "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas,
+      "Liberation Mono", "DejaVu Sans Mono", "PingFang SC", "Hiragino Sans GB",
+      "Microsoft YaHei UI", monospace;
+    --font-mono: var(--ls-custom-font-mono, var(--ls-default-font-mono));
+    --ls-code-font-size: 13px;
+    --ls-code-line-height: 20px;
 
     --ls-text-xs: 11px;
     --ls-leading-xs: 16px;

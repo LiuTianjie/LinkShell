@@ -938,7 +938,7 @@
 
   .ls-markdown :not(pre) > code {
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: max(11px, calc(var(--ls-code-font-size, 13px) - 1px));
     padding-inline: 5px;
     padding-block: 1.5px;
     border-radius: var(--ls-radius-xs);
@@ -1005,8 +1005,8 @@
     padding: 12px;
     overflow-x: auto;
     font-family: var(--font-mono);
-    font-size: 12px;
-    line-height: 19px;
+    font-size: var(--ls-code-font-size, 13px);
+    line-height: var(--ls-code-line-height, 20px);
     color: var(--ls-code-fg);
     tab-size: 2;
   }
@@ -1287,8 +1287,8 @@
     background: var(--ls-code);
     color: var(--ls-code-fg);
     font-family: var(--font-mono);
-    font-size: var(--ls-text-xs);
-    line-height: 18px;
+    font-size: max(11px, calc(var(--ls-code-font-size, 13px) - 1px));
+    line-height: max(18px, calc(var(--ls-code-line-height, 20px) - 2px));
     white-space: pre-wrap;
     word-break: break-word;
   }
@@ -1458,8 +1458,8 @@
   .ls-diff-scroll {
     overflow-x: auto;
     font-family: var(--font-mono);
-    font-size: 12px;
-    line-height: 19px;
+    font-size: var(--ls-code-font-size, 13px);
+    line-height: var(--ls-code-line-height, 20px);
   }
 
   .ls-diff-table {
@@ -1870,8 +1870,8 @@
     background: light-dark(#f4f5f8, #0b0c0f);
     color: var(--ls-code-fg);
     font-family: var(--font-mono);
-    font-size: var(--ls-text-xs);
-    line-height: 18px;
+    font-size: max(11px, calc(var(--ls-code-font-size, 13px) - 1px));
+    line-height: max(18px, calc(var(--ls-code-line-height, 20px) - 2px));
     white-space: pre-wrap;
     word-break: break-word;
   }

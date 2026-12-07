@@ -324,6 +324,20 @@ describe("WCAG AA >= 4.5:1 multi-elevation contrast across Light and Dark modes"
     expect(tokensCss).not.toContain(".ls-terminal-well");
     expect(chromeCss).not.toContain(".ls-terminal-well");
     expect(inspectorCss).not.toContain("color-scheme: dark;");
+
+    // Regression guard: Western monospace families (`ui-monospace`, `Menlo`, `Consolas`) MUST precede
+    // proportional CJK fallbacks (`PingFang SC`, `Microsoft YaHei UI`) so ASCII code stays monospace.
+    expect(tokensCss).toContain("--font-mono: var(--ls-custom-font-mono, var(--ls-default-font-mono));");
+    expect(chromeCss).toContain("--font-mono: var(--ls-custom-font-mono, var(--ls-default-font-mono));");
+    expect(tokensCss.indexOf("ui-monospace")).toBeLessThan(tokensCss.indexOf('"PingFang SC"', tokensCss.indexOf("--ls-default-font-mono")));
+    expect(tokensCss.indexOf("Menlo")).toBeLessThan(tokensCss.indexOf('"PingFang SC"', tokensCss.indexOf("--ls-default-font-mono")));
+    const winMonoIdx = chromeCss.indexOf("--ls-default-font-mono");
+    expect(chromeCss.indexOf("Consolas", winMonoIdx)).toBeLessThan(
+      chromeCss.indexOf('"Microsoft YaHei UI"', winMonoIdx),
+    );
+    expect(chromeCss.indexOf("ui-monospace", winMonoIdx)).toBeLessThan(
+      chromeCss.indexOf('"Microsoft YaHei UI"', winMonoIdx),
+    );
   });
 });
 

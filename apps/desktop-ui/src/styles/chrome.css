@@ -17,8 +17,9 @@
 
   .desktop-root[data-platform="windows"] {
     --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
-    --font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, "Microsoft YaHei UI", ui-monospace,
-      monospace;
+    --ls-default-font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, ui-monospace,
+      "Liberation Mono", "Microsoft YaHei UI", "PingFang SC", monospace;
+    --font-mono: var(--ls-custom-font-mono, var(--ls-default-font-mono));
     /* Crisp 1px hairlines across 100%, 125%, 150%, 175% Windows fractional DPI */
     --ls-hairline: 1px;
   }

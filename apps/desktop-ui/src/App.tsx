@@ -24,6 +24,7 @@ import {
   startSessionAttention,
   STORAGE_KEYS,
   subscribeStorageReady,
+  syncCodeFontFromStorage,
   useRouter,
 } from "./core";
 import {
@@ -82,6 +83,7 @@ function DesktopWorkspaceRoot() {
   useEffect(() => {
     getDesktopCapability();
     applyDesktopAppearance(resolveStoredAppearance());
+    syncCodeFontFromStorage();
 
     void engine.start();
     startManagement();
@@ -118,6 +120,7 @@ function DesktopWorkspaceRoot() {
     const stopAttention = startSessionAttention();
     const detachStorageTheme = subscribeStorageReady(() => {
       applyDesktopAppearance(resolveStoredAppearance());
+      syncCodeFontFromStorage();
       sendLocale();
     });
 

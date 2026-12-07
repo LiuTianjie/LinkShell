@@ -34,6 +34,7 @@ import {
   revealOnDesktop,
 } from "../../bridge/desktop-bridge";
 import type { Connection } from "../../core/connections";
+import { useCodeFontPreferences } from "../../core/code-font";
 import { engine } from "../../core/engine";
 import {
   HighlightedCodeBlock,
@@ -317,7 +318,6 @@ function toLoadedFile(res: FileReadResult): LoadedFileState {
 
 const READ_CHUNK_BYTES = 512_000;
 const VIRTUALIZE_LINE_THRESHOLD = 400;
-const SOURCE_LINE_HEIGHT_PX = 20;
 const SOURCE_OVERSCAN_LINES = 30;
 const DEFAULT_VIEWPORT_HEIGHT_PX = 600;
 
@@ -363,6 +363,7 @@ export function FileViewerTabPanel({
 }: FileViewerTabPanelProps): JSX.Element {
   const targetPlatform = useConnectionTargetPlatform(connection);
   const { locale, t, ti, revealLabel, resolvedPlatform } = useInspectorI18n(targetPlatform);
+  const { lineHeightPx: sourceLineHeightPx } = useCodeFontPreferences();
   const machine = useConnectionMachine(connection);
   const canManageFiles = hasHostFeature(machine, "fileManage");
   const canSearchProjectFiles = hasHostFeature(machine, "projectFiles");
@@ -847,15 +848,15 @@ export function FileViewerTabPanel({
     const viewport = Math.max(sourceViewportHeight, DEFAULT_VIEWPORT_HEIGHT_PX);
     const startIdx = Math.max(
       0,
-      Math.floor(sourceScrollTop / SOURCE_LINE_HEIGHT_PX) - SOURCE_OVERSCAN_LINES,
+      Math.floor(sourceScrollTop / sourceLineHeightPx) - SOURCE_OVERSCAN_LINES,
     );
     const endIdx = Math.min(
       sourceLines.length,
-      Math.ceil((sourceScrollTop + viewport) / SOURCE_LINE_HEIGHT_PX) +
+      Math.ceil((sourceScrollTop + viewport) / sourceLineHeightPx) +
         SOURCE_OVERSCAN_LINES,
     );
     return { startIdx, endIdx };
-  }, [isVirtualized, sourceLines.length, sourceScrollTop, sourceViewportHeight]);
+  }, [isVirtualized, sourceLineHeightPx, sourceLines.length, sourceScrollTop, sourceViewportHeight]);
 
   // Measure the source viewport for windowed line rendering when showing large files.
   useEffect(() => {
@@ -889,7 +890,7 @@ export function FileViewerTabPanel({
       const viewport = el.clientHeight || sourceViewportHeight || DEFAULT_VIEWPORT_HEIGHT_PX;
       const targetTop = Math.max(
         0,
-        (highlightRange.start - 1) * SOURCE_LINE_HEIGHT_PX - viewport / 2,
+        (highlightRange.start - 1) * sourceLineHeightPx - viewport / 2,
       );
       el.scrollTop = targetTop;
       setSourceScrollTop(targetTop);
@@ -899,7 +900,7 @@ export function FileViewerTabPanel({
       `[data-line-number="${highlightRange.start}"]`,
     );
     row?.scrollIntoView({ block: "center" });
-  }, [highlightRange, isVirtualized, loadedFile?.path, loadedFile?.text, markdownMode, sourceViewportHeight]);
+  }, [highlightRange, isVirtualized, loadedFile?.path, loadedFile?.text, markdownMode, sourceLineHeightPx, sourceViewportHeight]);
 
   const handleSourceScroll = useCallback(() => {
     if (!isVirtualized) return;
@@ -1491,7 +1492,7 @@ export function FileViewerTabPanel({
               {isVirtualized && visibleWindow.startIdx > 0 ? (
                 <div
                   aria-hidden="true"
-                  style={{ height: visibleWindow.startIdx * SOURCE_LINE_HEIGHT_PX }}
+                  style={{ height: visibleWindow.startIdx * sourceLineHeightPx }}
                 />
               ) : null}
               {sourceLines
@@ -1553,7 +1554,7 @@ export function FileViewerTabPanel({
                   style={{
                     height:
                       (sourceLines.length - visibleWindow.endIdx) *
-                      SOURCE_LINE_HEIGHT_PX,
+                      sourceLineHeightPx,
                   }}
                 />
               ) : null}

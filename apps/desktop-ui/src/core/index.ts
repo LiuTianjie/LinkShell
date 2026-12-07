@@ -15,6 +15,7 @@ export * from "./composer-draft";
 export * from "./attachments";
 export * from "./markdown-shiki";
 export * from "./line-diff";
+export * from "./code-font";
 export * from "./terminal-replay";
 export * from "./port-tabs";
 export * from "./mcp-bridge";

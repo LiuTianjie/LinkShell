@@ -8,6 +8,7 @@ import {
 } from "@linkshell/client-core";
 import { toBase64, type TerminalInfo } from "@linkshell/wire";
 import { createStore, type StoreApi } from "zustand/vanilla";
+import { codeFontStore } from "../../core/code-font";
 import type { Connection } from "../../core/connections";
 import { engine } from "../../core/engine";
 import { STORAGE_KEYS, readLocal, saveLocal } from "../../core/storage";
@@ -28,9 +29,6 @@ export const MAX_TERMINAL_QUEUE_BYTES = 4 * 1024 * 1024;
 
 const MIN_FIT_WIDTH_PX = 40;
 const MIN_FIT_HEIGHT_PX = 24;
-
-const TERMINAL_FONT_FAMILY =
-  '"SF Mono", "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace';
 
 function ensureMatchMediaShim(): void {
   if (typeof window === "undefined") return;
@@ -150,6 +148,7 @@ interface MountedTerminalSurface {
   getDims: () => { cols: number; rows: number };
   fit: () => { cols: number; rows: number } | null;
   setFontSize: (fontSize: number) => void;
+  setFontFamily: (fontFamily: string) => void;
   setInputEnabled: (enabled: boolean) => void;
   focus: () => void;
   paste: (text: string) => void;
@@ -196,6 +195,7 @@ function subscribeTerminalThemeSync(onSync: () => void): () => void {
 function mountXtermOrHeadless(
   hostEl: HTMLDivElement,
   initialFontSize: number,
+  initialFontFamily: string,
   hooks: SurfaceHooks,
 ): MountedTerminalSurface {
   ensureMatchMediaShim();
@@ -212,7 +212,7 @@ function mountXtermOrHeadless(
         allowProposedApi: true,
         cursorBlink: true,
         fontSize: initialFontSize,
-        fontFamily: TERMINAL_FONT_FAMILY,
+        fontFamily: initialFontFamily,
         lineHeight: 1.25,
         scrollback: 5000,
         theme: { ...getTerminalAnsiPalette(getResolvedTheme()) },
@@ -327,6 +327,16 @@ function mountXtermOrHeadless(
             }
           }
         },
+        setFontFamily: (family) => {
+          term.options.fontFamily = family;
+          if (canMeasureTerminalHost(mountEl)) {
+            try {
+              fitAddon.fit();
+            } catch {
+              // Ignore when detached or hidden.
+            }
+          }
+        },
         setInputEnabled: (enabled) => {
           term.options.disableStdin = !enabled;
           term.options.cursorBlink = enabled;
@@ -358,7 +368,7 @@ function mountXtermOrHeadless(
   screenEl.tabIndex = 0;
   screenEl.style.margin = "0";
   screenEl.style.fontSize = `${initialFontSize}px`;
-  screenEl.style.fontFamily = TERMINAL_FONT_FAMILY;
+  screenEl.style.fontFamily = initialFontFamily;
   screenEl.style.whiteSpace = "pre-wrap";
   const applyHeadlessTheme = () => {
     const resolved = getResolvedTheme();
@@ -402,6 +412,9 @@ function mountXtermOrHeadless(
     fit: () => ({ cols, rows }),
     setFontSize: (size) => {
       screenEl.style.fontSize = `${size}px`;
+    },
+    setFontFamily: (family) => {
+      screenEl.style.fontFamily = family;
     },
     setInputEnabled: (enabled) => {
       inputEnabled = enabled;
@@ -470,6 +483,7 @@ export class TerminalStageController {
   private connection?: Connection;
   private warmSessions = new Map<string, WarmTerminalSession>();
   private connectionUnsub?: () => void;
+  private codeFontUnsub?: () => void;
   private resizeObserver?: ResizeObserver;
   private fitRafId = 0;
   private autoOpenedCwds = new Set<string>();
@@ -497,6 +511,28 @@ export class TerminalStageController {
       loading: false,
       restore: {},
     }));
+
+    this.codeFontUnsub = codeFontStore.subscribe((next, prev) => {
+      let changed = false;
+      if (next.fontSize !== prev.fontSize) {
+        if (this.store.getState().fontSize !== next.fontSize) {
+          this.store.setState({ fontSize: next.fontSize });
+        }
+        for (const warm of this.warmSessions.values()) {
+          warm.surface.setFontSize(next.fontSize);
+        }
+        changed = true;
+      }
+      if (next.fontFamily !== prev.fontFamily) {
+        for (const warm of this.warmSessions.values()) {
+          warm.surface.setFontFamily(next.fontFamily);
+        }
+        changed = true;
+      }
+      if (changed) {
+        this.fitActive();
+      }
+    });
 
     if (typeof ResizeObserver !== "undefined") {
       this.resizeObserver = new ResizeObserver(() => {
@@ -907,7 +943,8 @@ export class TerminalStageController {
     this.stageEl.appendChild(hostEl);
 
     const fontSize = this.store.getState().fontSize;
-    const surface = mountXtermOrHeadless(hostEl, fontSize, {
+    const fontFamily = codeFontStore.getState().fontFamily;
+    const surface = mountXtermOrHeadless(hostEl, fontSize, fontFamily, {
       onUserInput: (data) => {
         if (!this.connection) return;
         const warm = this.warmSessions.get(terminalId);
@@ -1063,6 +1100,8 @@ export class TerminalStageController {
     }
     this.connectionUnsub?.();
     this.connectionUnsub = undefined;
+    this.codeFontUnsub?.();
+    this.codeFontUnsub = undefined;
     this.connection = undefined;
     this.linkHandler = undefined;
     this.resizeObserver?.disconnect();
