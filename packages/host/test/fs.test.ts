@@ -66,6 +66,30 @@ describe("fs.list", () => {
     expect(await readFile({ path: join(root, "blob.bin"), maxBytes: 1000 })).toMatchObject({ kind: "binary" });
     expect(await readFile({ path: join(root, "big.txt"), maxBytes: 10 })).toMatchObject({ truncated: true, text: "x".repeat(10) });
     await expect(readFile({ path: root, maxBytes: 10 })).rejects.toThrow();
+
+    // Conditional knownRevision returns unchanged:true without payload until file changes on disk.
+    const initial = await readFile({ path: join(root, "CHANGELOG.md"), maxBytes: 1000 });
+    const revalidated = await readFile({
+      path: join(root, "CHANGELOG.md"),
+      maxBytes: 1000,
+      knownRevision: { size: initial.size, modifiedAt: initial.modifiedAt },
+    });
+    expect(revalidated).toMatchObject({
+      unchanged: true,
+      size: initial.size,
+      modifiedAt: initial.modifiedAt,
+      kind: "text",
+    });
+    expect(revalidated.text).toBeUndefined();
+
+    writeFileSync(join(root, "CHANGELOG.md"), "# 0.2.80\n- 更新内容");
+    const afterEdit = await readFile({
+      path: join(root, "CHANGELOG.md"),
+      maxBytes: 1000,
+      knownRevision: { size: initial.size, modifiedAt: initial.modifiedAt },
+    });
+    expect(afterEdit.unchanged).toBeUndefined();
+    expect(afterEdit.text).toBe("# 0.2.80\n- 更新内容");
   });
 
   it("normalizes leading-slash Windows drive paths on win32 without altering POSIX or UNC paths", () => {

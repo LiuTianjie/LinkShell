@@ -7,6 +7,7 @@ import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync,
 import net from "node:net";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import WebSocket, { WebSocketServer } from "ws";
 import {
@@ -154,10 +155,21 @@ export function buildDesktopOpenCommand(
   isDirectory: boolean,
   app: DesktopOpenApp = "default",
   platform: NodeJS.Platform = process.platform,
-  options?: { env?: NodeJS.ProcessEnv; hasCommand?: (cmd: string) => boolean },
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    hasCommand?: (cmd: string) => boolean;
+    line?: number;
+    column?: number;
+  },
 ): { command: string; args: string[] } {
   const dirTarget = isDirectory ? resolvedPath : dirname(resolvedPath);
+  const line = !isDirectory && options?.line && options.line > 0 ? Math.trunc(options.line) : undefined;
+  const col = line && options?.column && options.column > 0 ? Math.trunc(options.column) : 1;
   if (platform === "darwin") {
+    if (line && (app === "cursor" || app === "vscode" || app === "zed")) {
+      const editorUrl = `${app}://file${pathToFileURL(resolvedPath).pathname}:${line}:${col}`;
+      return { command: "/usr/bin/open", args: [editorUrl] };
+    }
     switch (app) {
       case "reveal":
         return { command: "/usr/bin/open", args: ["-R", resolvedPath] };
@@ -178,11 +190,20 @@ export function buildDesktopOpenCommand(
       case "reveal":
         return { command: "explorer.exe", args: [isDirectory ? resolvedPath : `/select,${resolvedPath}`] };
       case "cursor":
-        return { command: "cursor.exe", args: ["--", resolvedPath] };
+        return {
+          command: "cursor.exe",
+          args: line ? ["--goto", `${resolvedPath}:${line}:${col}`] : ["--", resolvedPath],
+        };
       case "vscode":
-        return { command: "code.exe", args: ["--", resolvedPath] };
+        return {
+          command: "code.exe",
+          args: line ? ["--goto", `${resolvedPath}:${line}:${col}`] : ["--", resolvedPath],
+        };
       case "zed":
-        return { command: "zed.exe", args: [resolvedPath] };
+        return {
+          command: "zed.exe",
+          args: [line ? `${resolvedPath}:${line}:${col}` : resolvedPath],
+        };
       case "terminal":
         return { command: "wt.exe", args: ["-d", dirTarget] };
       default:
@@ -193,11 +214,20 @@ export function buildDesktopOpenCommand(
     case "reveal":
       return { command: "xdg-open", args: [dirTarget] };
     case "cursor":
-      return { command: "cursor", args: ["--", resolvedPath] };
+      return {
+        command: "cursor",
+        args: line ? ["--goto", `${resolvedPath}:${line}:${col}`] : ["--", resolvedPath],
+      };
     case "vscode":
-      return { command: "code", args: ["--", resolvedPath] };
+      return {
+        command: "code",
+        args: line ? ["--goto", `${resolvedPath}:${line}:${col}`] : ["--", resolvedPath],
+      };
     case "zed":
-      return { command: "zed", args: [resolvedPath] };
+      return {
+        command: "zed",
+        args: [line ? `${resolvedPath}:${line}:${col}` : resolvedPath],
+      };
     case "terminal":
       return resolveLinuxTerminalCommand(dirTarget, options);
     default:
@@ -206,7 +236,7 @@ export function buildDesktopOpenCommand(
 }
 
 export async function openDesktopPath(
-  params: { path: string; app?: DesktopOpenApp },
+  params: { path: string; app?: DesktopOpenApp; line?: number; column?: number },
   runner?: (command: string, args: string[]) => Promise<void>,
   platform: NodeJS.Platform = process.platform,
 ): Promise<{ ok: boolean }> {
@@ -225,7 +255,10 @@ export async function openDesktopPath(
   } catch {
     throw RpcError.app("not_found", `找不到路径：${expanded}`);
   }
-  const spec = buildDesktopOpenCommand(expanded, info.isDirectory(), params.app ?? "default", platform);
+  const spec = buildDesktopOpenCommand(expanded, info.isDirectory(), params.app ?? "default", platform, {
+    line: params.line,
+    column: params.column,
+  });
   try {
     if (runner) {
       await runner(spec.command, spec.args);

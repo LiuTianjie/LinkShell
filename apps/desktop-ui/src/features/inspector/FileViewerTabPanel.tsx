@@ -1,20 +1,25 @@
 import {
+  isValidElement,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
   type JSX,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
 } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   FileChangedWhileReadingError,
   appendFileChunk,
+  downloadAborted,
   downloadFile,
   downloadName,
+  extractNonLineHashFragment,
   extractRpcErrorCode,
   formatActionError,
   hasHostFeature,
@@ -23,9 +28,12 @@ import {
   isSameFileRevision,
   normalizeMarkdownForDisplay,
   readFileAtLine,
+  slugifyMarkdownHeading,
   staticHtmlPreview,
+  type DownloadProgress,
+  type KnownFileRevision,
 } from "@linkshell/client-core";
-import type { AgentInfo, MethodResult } from "@linkshell/wire";
+import { fromBase64, toBase64, type AgentInfo, type MethodResult } from "@linkshell/wire";
 import {
   DESKTOP_LOCAL,
   desktopInvoke,
@@ -33,6 +41,7 @@ import {
   openExternalUrl,
   revealOnDesktop,
 } from "../../bridge/desktop-bridge";
+import { DESKTOP_SHORTCUTS, matchesShortcut } from "../../bridge/shortcuts";
 import type { Connection } from "../../core/connections";
 import { useCodeFontPreferences } from "../../core/code-font";
 import { engine } from "../../core/engine";
@@ -75,6 +84,7 @@ import {
   setFileDraft,
 } from "./inspector-tabs-store";
 import {
+  formatFileTargetTooltip,
   parentOfPath,
   resolveFileHrefTarget,
 } from "../session/session-helpers";
@@ -160,14 +170,15 @@ export function parseFileSpec(spec: string): ParsedFileSpec {
   if (nonLineHash && nonLineHash[1]) {
     clean = nonLineHash[1];
   }
-  const colonMatch = /^(.*?):(\d+)(?::\d+)?$/.exec(clean);
+  const colonMatch = /^(.*?):(\d+)(?::\d+)?(?:-L?(\d+)(?::\d+)?)?$/i.exec(clean);
   if (colonMatch && colonMatch[1] && !/^[A-Za-z]$/.test(colonMatch[1])) {
     const start = Number(colonMatch[2]);
+    const end = colonMatch[3] ? Number(colonMatch[3]) : start;
     const basePath = /^\/+[A-Za-z]:[\\/]/.test(colonMatch[1]) ? colonMatch[1].replace(/^\/+/, "") : colonMatch[1];
     return {
       path: basePath,
-      startLine: start,
-      endLine: start,
+      startLine: Math.min(start, end),
+      endLine: Math.max(start, end),
     };
   }
   const normalized = /^\/+[A-Za-z]:[\\/]/.test(clean) ? clean.replace(/^\/+/, "") : clean;
@@ -183,6 +194,71 @@ export function formatByteSize(bytes: number | undefined): string {
 
 export function isMarkdownPath(path: string): boolean {
   return /\.(md|mdx|markdown)$/i.test(path);
+}
+
+export function isSvgPath(path: string): boolean {
+  return /\.svg$/i.test(path);
+}
+
+function isPreviewTogglePath(path: string): boolean {
+  return isMarkdownPath(path) || isHtmlPath(path) || isSvgPath(path);
+}
+
+function decodeBase64Utf8(data: string | undefined): string | undefined {
+  if (!data) return undefined;
+  try {
+    return new TextDecoder("utf-8", { fatal: false }).decode(fromBase64(data));
+  } catch {
+    return undefined;
+  }
+}
+
+function scoreSuffixPathMatch(
+  candidatePath: string,
+  targetPath: string,
+  cwd?: string,
+): number {
+  const normCand = candidatePath.replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase();
+  let normTarget = targetPath.replace(/\\/g, "/").toLowerCase();
+  if (cwd) {
+    const normCwd = cwd.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    if (normCwd && normTarget.startsWith(`${normCwd}/`)) {
+      normTarget = normTarget.slice(normCwd.length + 1);
+    }
+  }
+  const candParts = normCand.split("/").filter(Boolean);
+  const targetParts = normTarget.split("/").filter(Boolean);
+  let matched = 0;
+  while (
+    matched < candParts.length &&
+    matched < targetParts.length &&
+    candParts[candParts.length - 1 - matched] ===
+      targetParts[targetParts.length - 1 - matched]
+  ) {
+    matched += 1;
+  }
+  return matched * 100 - candParts.length;
+}
+
+function charOffsetForLine(text: string, lineNumber: number): number {
+  if (lineNumber <= 1 || !text) return 0;
+  let currentLine = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      currentLine += 1;
+      if (currentLine >= lineNumber) return i + 1;
+    }
+  }
+  return text.length;
+}
+
+function extractNodePlainText(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractNodePlainText).join("");
+  if (isValidElement<{ children?: ReactNode }>(node)) {
+    return extractNodePlainText(node.props.children);
+  }
+  return "";
 }
 
 /**
@@ -204,10 +280,12 @@ export function canOpenOnThisComputer(connection?: Connection): boolean {
 export async function openPathInExternalApp(params: {
   targetPath: string;
   app: ExternalOpenTarget;
+  line?: number;
+  column?: number;
   connection?: Connection;
   onOpenTerminalAt?: (dir: string) => void;
 }): Promise<void> {
-  const { targetPath, app, connection, onOpenTerminalAt } = params;
+  const { targetPath, app, line, column, connection, onOpenTerminalAt } = params;
   if (app === "terminal" && onOpenTerminalAt) {
     onOpenTerminalAt(targetPath);
     return;
@@ -217,6 +295,10 @@ export async function openPathInExternalApp(params: {
     const ok = await revealOnDesktop(targetPath);
     if (ok) return;
   }
+  const linePayload =
+    line && line > 0 && (app === "vscode" || app === "cursor" || app === "zed")
+      ? { line, ...(column && column > 0 ? { column } : {}) }
+      : {};
   if (app === "xcode") {
     await desktopInvoke("openPath", { path: targetPath, app });
     return;
@@ -226,6 +308,7 @@ export async function openPathInExternalApp(params: {
     await connection.link.call("desktop.openPath", {
       path: targetPath,
       app,
+      ...linePayload,
     });
     return;
   }
@@ -236,6 +319,7 @@ export async function openPathInExternalApp(params: {
     await existingLocal.link.call("desktop.openPath", {
       path: targetPath,
       app,
+      ...linePayload,
     });
     return;
   }
@@ -246,13 +330,14 @@ export async function openPathInExternalApp(params: {
       await retained.connection.link.call("desktop.openPath", {
         path: targetPath,
         app,
+        ...linePayload,
       });
     } finally {
       retained.release();
     }
     return;
   }
-  await desktopInvoke("openPath", { path: targetPath, app });
+  await desktopInvoke("openPath", { path: targetPath, app, ...linePayload });
 }
 
 type FileReadResult = MethodResult<"fs.read">;
@@ -267,19 +352,23 @@ export {
 export async function triggerRemoteFileDownload(
   connection: Connection,
   targetPath: string,
+  options?: {
+    signal?: AbortSignal;
+    onProgress?: (progress: DownloadProgress) => void;
+  },
 ): Promise<void> {
   const chunks: Uint8Array[] = [];
-  await downloadFile(connection.link, targetPath, (bytes) => {
-    chunks.push(bytes);
-  });
-  const total = chunks.reduce((sum, part) => sum + part.byteLength, 0);
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const part of chunks) {
-    merged.set(part, offset);
-    offset += part.byteLength;
-  }
-  const blob = new Blob([merged]);
+  await downloadFile(
+    connection.link,
+    targetPath,
+    (bytes) => {
+      chunks.push(bytes);
+    },
+    options,
+  );
+  if (options?.signal?.aborted) throw downloadAborted();
+  // Chain chunks directly into Blob without allocating a duplicate full-file Uint8Array copy.
+  const blob = new Blob(chunks as BlobPart[]);
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -291,10 +380,12 @@ export async function triggerRemoteFileDownload(
 }
 
 interface LoadedFileState {
+  requestedPath: string;
   path: string;
   size: number;
   modifiedAt?: number;
   kind: "text" | "image" | "binary";
+  hasTextSource: boolean;
   text: string;
   data?: string;
   mimeType?: string;
@@ -302,13 +393,20 @@ interface LoadedFileState {
   nextOffset?: number;
 }
 
-function toLoadedFile(res: FileReadResult): LoadedFileState {
+function toLoadedFile(res: FileReadResult, requestedPath: string): LoadedFileState {
+  const svgSource =
+    res.kind === "image" &&
+    (res.mimeType === "image/svg+xml" || isSvgPath(res.path))
+      ? decodeBase64Utf8(res.data)
+      : undefined;
   return {
+    requestedPath,
     path: res.path,
     size: res.size,
     modifiedAt: res.modifiedAt,
     kind: res.kind,
-    text: res.text ?? "",
+    hasTextSource: res.kind === "text" || svgSource !== undefined,
+    text: res.text ?? svgSource ?? "",
     data: res.data,
     mimeType: res.mimeType,
     truncated: res.truncated,
@@ -316,10 +414,34 @@ function toLoadedFile(res: FileReadResult): LoadedFileState {
   };
 }
 
+function toCachedFileReadResult(file: LoadedFileState): FileReadResult {
+  return {
+    path: file.path,
+    size: file.size,
+    modifiedAt: file.modifiedAt ?? 0,
+    kind: file.kind,
+    ...(file.kind === "text" ? { text: file.text } : {}),
+    ...(file.data !== undefined ? { data: file.data } : {}),
+    ...(file.mimeType !== undefined ? { mimeType: file.mimeType } : {}),
+    truncated: file.truncated,
+    ...(file.nextOffset !== undefined ? { nextOffset: file.nextOffset } : {}),
+  };
+}
+
 const READ_CHUNK_BYTES = 512_000;
+const MAX_AUTO_LINE_CHASE_BYTES = 4 * 1024 * 1024;
 const VIRTUALIZE_LINE_THRESHOLD = 400;
 const SOURCE_OVERSCAN_LINES = 30;
+const SCROLL_QUANTUM_LINES = 10;
+const MAX_RENDERED_LINE_CHARS = 4_000;
+const MAX_FIND_MATCHES = 5_000;
 const DEFAULT_VIEWPORT_HEIGHT_PX = 600;
+
+interface FileFindMatch {
+  line: number;
+  col: number;
+  length: number;
+}
 
 function useConnectionMachine(connection?: Connection) {
   return useSyncExternalStore(
@@ -335,6 +457,8 @@ export interface FileViewerTabPanelProps {
   sessionId?: string;
   /** Inspector tab owning this view; its unsaved draft is kept under this id. */
   tabId?: string;
+  /** False while hidden behind another inspector tab (`content-visibility: hidden`). */
+  active?: boolean;
   connection?: Connection;
   online: boolean;
   cwd?: string;
@@ -351,6 +475,7 @@ export function FileViewerTabPanel({
   computerKey,
   sessionId,
   tabId,
+  active = true,
   connection,
   online,
   cwd,
@@ -389,8 +514,13 @@ export function FileViewerTabPanel({
         }
       : null,
   );
+  const [anchorJumpSeq, setAnchorJumpSeq] = useState(() =>
+    parsedAnchor.startLine ? 1 : 0,
+  );
 
   const [loadedFile, setLoadedFile] = useState<LoadedFileState | null>(null);
+  const loadedFileRef = useRef<LoadedFileState | null>(null);
+  loadedFileRef.current = loadedFile;
   const [fileLoading, setFileLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
@@ -400,7 +530,11 @@ export function FileViewerTabPanel({
 
   const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
   const [markdownMode, setMarkdownMode] = useState<"preview" | "source">(() =>
-    (isMarkdownPath(effectivePath) || isHtmlPath(effectivePath)) ? "preview" : "source",
+    parsedAnchor.startLine
+      ? "source"
+      : isPreviewTogglePath(effectivePath)
+        ? "preview"
+        : "source",
   );
   const html = useMemo(() => loadedFile?.kind === "text" && isHtmlPath(loadedFile.path) && markdownMode === "preview" ? staticHtmlPreview(loadedFile.text) : undefined, [loadedFile, markdownMode]);
   const [editing, setEditing] = useState(false);
@@ -409,22 +543,48 @@ export function FileViewerTabPanel({
   const savingRef = useRef(false);
   const [savedNotice, setSavedNotice] = useState(false);
 
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [activeFindIdx, setActiveFindIdx] = useState(0);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [expandedLongLines, setExpandedLongLines] = useState<Set<number>>(
+    () => new Set(),
+  );
+  const [jumpFlashActive, setJumpFlashActive] = useState(false);
+  const jumpFlashTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  const [downloadPercent, setDownloadPercent] = useState<number | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
+
   const sourcePreRef = useRef<HTMLPreElement | null>(null);
+  const markdownBodyRef = useRef<HTMLDivElement | null>(null);
+  const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingEditorTargetRef = useRef<{
+    line: number;
+    scrollTop: number;
+  } | null>(null);
+  const initialEditorScrollTopRef = useRef(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const readSeqRef = useRef(0);
   const scrollRafRef = useRef(0);
+  const liveScrollTopRef = useRef(0);
+  const lastCommittedScrollTopRef = useRef(0);
   const [sourceScrollTop, setSourceScrollTop] = useState(0);
   const [sourceViewportHeight, setSourceViewportHeight] = useState(
     DEFAULT_VIEWPORT_HEIGHT_PX,
   );
 
   const isDirty = Boolean(
-    editing && loadedFile?.kind === "text" && draftText !== loadedFile.text,
+    editing && loadedFile?.hasTextSource && draftText !== loadedFile.text,
   );
 
   // The draft lives in the tab store: closing the tab asks, and a session switch that unmounts
   // this view finds it again on return.
   useEffect(() => {
-    if (!loadedFile || loadedFile.kind !== "text") return;
+    if (!loadedFile || !loadedFile.hasTextSource) return;
     setFileDraft(
       draftOwner,
       sessionId,
@@ -439,18 +599,58 @@ export function FileViewerTabPanel({
     );
   }, [draftOwner, draftTabId, draftText, editing, loadedFile, sessionId]);
 
-  // Sync incoming `#L` anchor updates without discarding an already loaded file.
+  const triggerJumpFlash = useCallback(() => {
+    setJumpFlashActive(false);
+    if (jumpFlashTimerRef.current) clearTimeout(jumpFlashTimerRef.current);
+    // Queue on next microtask so repeated jumps re-trigger the CSS keyframe cleanly.
+    queueMicrotask(() => {
+      setJumpFlashActive(true);
+      jumpFlashTimerRef.current = setTimeout(() => {
+        setJumpFlashActive(false);
+      }, 700);
+    });
+  }, []);
+
+  // Sync incoming `#L` anchor updates (including re-clicking the same `#L` citation, which bumps
+  // `reloadNonce`) without discarding an already loaded file.
+  const lastAnchorSyncRef = useRef({
+    path: effectivePath,
+    spec: lineSpec,
+    nonce: reloadNonce,
+  });
   useEffect(() => {
+    const prev = lastAnchorSyncRef.current;
+    const pathChanged = prev.path !== effectivePath;
+    const specChanged = prev.spec !== lineSpec;
+    const nonceChanged = prev.nonce !== reloadNonce;
+    lastAnchorSyncRef.current = {
+      path: effectivePath,
+      spec: lineSpec,
+      nonce: reloadNonce,
+    };
+    if (!pathChanged && !specChanged && !nonceChanged) return;
+
     if (parsedAnchor.startLine) {
       setHighlightRange({
         start: parsedAnchor.startLine,
         end: parsedAnchor.endLine ?? parsedAnchor.startLine,
       });
-      if ((isMarkdownPath(effectivePath) || isHtmlPath(effectivePath))) {
+      setAnchorJumpSeq((n) => n + 1);
+      triggerJumpFlash();
+      if (isPreviewTogglePath(effectivePath)) {
         setMarkdownMode("source");
       }
+    } else if (pathChanged || specChanged) {
+      setHighlightRange(null);
     }
-  }, [effectivePath, parsedAnchor.endLine, parsedAnchor.startLine]);
+  }, [
+    effectivePath,
+    lineSpec,
+    parsedAnchor.endLine,
+    parsedAnchor.startLine,
+    reloadNonce,
+    triggerJumpFlash,
+  ]);
 
   // An unsaved edit wins over "show me the file again"; the reload button can still discard it.
   // Skip bumping reloadTick when effectivePath changed in the same render (e.g. tab rename),
@@ -469,12 +669,13 @@ export function FileViewerTabPanel({
   }, [draftOwner, draftTabId, effectivePath, reloadNonce, sessionId]);
 
   const readAt = useCallback(
-    (path: string, offset?: number) => {
+    (path: string, offset?: number, knownRevision?: KnownFileRevision) => {
       if (!connection) return Promise.reject(new Error("offline"));
       return connection.link.call("fs.read", {
         path,
         offset: offset ?? 0,
         maxBytes: READ_CHUNK_BYTES,
+        ...(knownRevision ? { knownRevision } : {}),
       });
     },
     [connection],
@@ -485,35 +686,71 @@ export function FileViewerTabPanel({
     if (!connection || !online || !effectivePath) return;
     const seq = ++readSeqRef.current;
     const draft = getFileDraft(draftOwner, sessionId, draftTabId);
+    const currentLoaded = loadedFileRef.current;
+    const switchingPath =
+      currentLoaded !== null && currentLoaded.requestedPath !== effectivePath;
+    if (switchingPath) {
+      setLoadedFile(null);
+      setSourceScrollTop(0);
+      liveScrollTopRef.current = 0;
+      lastCommittedScrollTopRef.current = 0;
+      setExpandedLongLines(new Set());
+    }
     // Leaving edit mode would clear the stored draft; with one, stay put until the read lands.
     if (!draft) setEditing(false);
     setSavedNotice(false);
     setAlternatePath(null);
-    setMarkdownMode(
-      parsedAnchor.startLine || draft
-        ? "source"
-        : (isMarkdownPath(effectivePath) || isHtmlPath(effectivePath))
-          ? "preview"
-          : "source",
-    );
+    if (!currentLoaded || switchingPath) {
+      setMarkdownMode(
+        parsedAnchor.startLine || draft
+          ? "source"
+          : isPreviewTogglePath(effectivePath)
+            ? "preview"
+            : "source",
+      );
+    } else if (parsedAnchor.startLine || draft) {
+      setMarkdownMode("source");
+    }
     setFileLoading(true);
     setFileError(null);
 
+    const cachedForRevalidate =
+      !switchingPath && currentLoaded && !draft
+        ? toCachedFileReadResult(currentLoaded)
+        : undefined;
+
     void readFileAtLine(
-      (offset) => readAt(effectivePath, offset),
+      (offset, knownRevision) => readAt(effectivePath, offset, knownRevision),
       parsedAnchor.endLine ?? parsedAnchor.startLine,
+      {
+        cached: cachedForRevalidate,
+        maxBytes: MAX_AUTO_LINE_CHASE_BYTES,
+      },
     )
       .then((res) => {
         if (seq !== readSeqRef.current) return;
-        const next = toLoadedFile(res);
-        if (draft && next.kind === "text") {
+        const next = toLoadedFile(res, effectivePath);
+        if (draft && next.hasTextSource) {
           // Compare and save against what the draft was written over, so a change on disk
           // since then still surfaces as a conflict.
           next.text = draft.baseText;
           next.modifiedAt = draft.baseModifiedAt ?? next.modifiedAt;
         }
-        setLoadedFile(next);
-        if (draft && next.kind === "text") {
+        setLoadedFile((prev) =>
+          prev &&
+          prev.requestedPath === next.requestedPath &&
+          prev.path === next.path &&
+          prev.size === next.size &&
+          prev.modifiedAt === next.modifiedAt &&
+          prev.text === next.text &&
+          prev.data === next.data &&
+          prev.truncated === next.truncated &&
+          prev.nextOffset === next.nextOffset
+            ? prev
+            : next,
+        );
+        setFileLoading(false);
+        if (draft && next.hasTextSource) {
           setDraftText(draft.text);
           setEditing(true);
         } else {
@@ -523,12 +760,13 @@ export function FileViewerTabPanel({
       .catch(async (err: unknown) => {
         if (seq !== readSeqRef.current) return;
         setLoadedFile(null);
+        setFileLoading(false);
         setFileError(
           err instanceof FileChangedWhileReadingError
             ? ti("fileChangedWhileReading")
             : formatActionError(err, locale),
         );
-        // A path from an agent can be stale; offer (never silently open) a same-named file.
+        // A path from an agent can be stale; offer (never silently open) the closest suffix match.
         const baseName = basenameOfFilePath(effectivePath);
         if (
           extractRpcErrorCode(err).appCode !== "not_found" ||
@@ -542,25 +780,26 @@ export function FileViewerTabPanel({
           const searchRes = await connection.link.call("fs.projectFiles", {
             cwd,
             query: baseName,
-            limit: 30,
+            limit: 40,
           });
           if (seq !== readSeqRef.current) return;
-          const exact = (searchRes?.files ?? []).find(
+          const sameBase = (searchRes?.files ?? []).filter(
             (item) => !item.isDir && basenameOfFilePath(item.path) === baseName,
           );
-          if (!exact) return;
+          if (sameBase.length === 0) return;
+          sameBase.sort(
+            (a, b) =>
+              scoreSuffixPathMatch(b.relativePath || b.path, effectivePath, cwd) -
+              scoreSuffixPathMatch(a.relativePath || a.path, effectivePath, cwd),
+          );
+          const best = sameBase[0]!;
           const candidate =
-            exact.path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(exact.path)
-              ? exact.path
-              : joinDirAndRelative(cwd, exact.path);
+            best.path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(best.path)
+              ? best.path
+              : joinDirAndRelative(cwd, best.path);
           if (candidate !== effectivePath) setAlternatePath(candidate);
         } catch {
           // The original error is what the user needs to see.
-        }
-      })
-      .finally(() => {
-        if (seq === readSeqRef.current) {
-          setFileLoading(false);
         }
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- Reload only when connection, online, target path or an explicit reload changes.
@@ -593,7 +832,7 @@ export function FileViewerTabPanel({
         chunk,
         expectedOffset,
       );
-      const next = toLoadedFile(merged);
+      const next = toLoadedFile(merged, loadedFile.requestedPath);
       setLoadedFile(next);
       setDraftText(next.text);
     } catch (err) {
@@ -678,16 +917,28 @@ export function FileViewerTabPanel({
 
   const finishSave = useCallback(
     (text: string, result?: { modifiedAt: number; size: number }) => {
-      setLoadedFile((prev) =>
-        prev
-          ? {
-              ...prev,
-              text,
-              size: result?.size ?? new TextEncoder().encode(text).byteLength,
-              modifiedAt: result?.modifiedAt ?? prev.modifiedAt,
-            }
-          : null,
-      );
+      if (
+        editorTextareaRef.current &&
+        editorTextareaRef.current.scrollTop !== initialEditorScrollTopRef.current
+      ) {
+        const nextTop = editorTextareaRef.current.scrollTop;
+        liveScrollTopRef.current = nextTop;
+        lastCommittedScrollTopRef.current = nextTop;
+        setSourceScrollTop(nextTop);
+      }
+      setLoadedFile((prev) => {
+        if (!prev) return null;
+        const encodedBytes = new TextEncoder().encode(text);
+        return {
+          ...prev,
+          text,
+          ...(prev.kind === "image" && isSvgPath(prev.path)
+            ? { data: toBase64(encodedBytes) }
+            : {}),
+          size: result?.size ?? encodedBytes.byteLength,
+          modifiedAt: result?.modifiedAt ?? prev.modifiedAt,
+        };
+      });
       setFileDraft(draftOwner, sessionId, draftTabId, undefined);
       setEditing(false);
       setSavedNotice(true);
@@ -700,7 +951,7 @@ export function FileViewerTabPanel({
   const handleSaveFile = useCallback(
     async (overwrite = false) => {
       // A ref, not state: the overwrite retry runs from inside the first attempt's handler.
-      if (!connection || !loadedFile || loadedFile.kind !== "text" || savingRef.current) {
+      if (!connection || !loadedFile || !loadedFile.hasTextSource || savingRef.current) {
         return;
       }
       const text = draftText;
@@ -782,6 +1033,7 @@ export function FileViewerTabPanel({
         await openPathInExternalApp({
           targetPath,
           app,
+          line: highlightRange?.start,
           connection,
           onOpenTerminalAt,
         });
@@ -789,16 +1041,34 @@ export function FileViewerTabPanel({
         await dialogs.alert(formatActionError(err, locale));
       }
     },
-    [connection, dialogs, locale, onOpenTerminalAt],
+    [connection, dialogs, highlightRange?.start, locale, onOpenTerminalAt],
   );
 
   const handleDownload = useCallback(
     async (targetPath: string) => {
       if (!connection) return;
+      downloadAbortRef.current?.abort();
+      const controller = new AbortController();
+      downloadAbortRef.current = controller;
+      setDownloadPercent(0);
       try {
-        await triggerRemoteFileDownload(connection, targetPath);
+        await triggerRemoteFileDownload(connection, targetPath, {
+          signal: controller.signal,
+          onProgress: ({ received, total }) => {
+            if (total > 0) {
+              setDownloadPercent(Math.min(100, Math.round((received / total) * 100)));
+            }
+          },
+        });
       } catch (err) {
-        await dialogs.alert(formatActionError(err, locale));
+        if ((err as { name?: string })?.name !== "AbortError") {
+          await dialogs.alert(formatActionError(err, locale));
+        }
+      } finally {
+        if (downloadAbortRef.current === controller) {
+          downloadAbortRef.current = null;
+          setDownloadPercent(null);
+        }
       }
     },
     [connection, dialogs, locale],
@@ -817,14 +1087,34 @@ export function FileViewerTabPanel({
     if (!match) return;
     const start = Number(match[1]);
     const end = match[2] ? Number(match[2]) : start;
-    if ((isMarkdownPath(effectivePath) || isHtmlPath(effectivePath))) {
+    if (isPreviewTogglePath(effectivePath)) {
       setMarkdownMode("source");
     }
     setHighlightRange({
       start: Math.min(start, end),
       end: Math.max(start, end),
     });
-  }, [dialogs, effectivePath, highlightRange, ti]);
+    setAnchorJumpSeq((n) => n + 1);
+    triggerJumpFlash();
+  }, [dialogs, effectivePath, highlightRange, ti, triggerJumpFlash]);
+
+  const showBlockingLoading =
+    fileLoading && (!loadedFile || loadedFile.requestedPath !== effectivePath);
+  const showImagePreview = Boolean(
+    loadedFile?.kind === "image" &&
+      loadedFile.data &&
+      (!loadedFile.hasTextSource || (!editing && markdownMode === "preview")),
+  );
+  const isSourceViewVisible = Boolean(
+    !showBlockingLoading &&
+      !fileError &&
+      loadedFile &&
+      loadedFile.hasTextSource &&
+      !editing &&
+      !showImagePreview &&
+      html === undefined &&
+      !(isMarkdownPath(loadedFile.path) && markdownMode === "preview"),
+  );
 
   const activePath = loadedFile?.path ?? effectivePath;
   const displayRelPath = useMemo(
@@ -837,10 +1127,52 @@ export function FileViewerTabPanel({
     [loadedFile],
   );
   const sourceLines = useMemo(
-    () => (loadedFile?.kind === "text" ? loadedFile.text.split("\n") : []),
+    () => (loadedFile?.hasTextSource ? loadedFile.text.split("\n") : []),
     [loadedFile],
   );
+
+  const findMatches = useMemo<FileFindMatch[]>(() => {
+    const needle = findQuery.trim().toLowerCase();
+    if (!findOpen || !needle || sourceLines.length === 0) return [];
+    const hits: FileFindMatch[] = [];
+    for (let idx = 0; idx < sourceLines.length; idx += 1) {
+      const lower = sourceLines[idx]!.toLowerCase();
+      let from = 0;
+      while (from <= lower.length - needle.length) {
+        const col = lower.indexOf(needle, from);
+        if (col === -1) break;
+        hits.push({ line: idx + 1, col, length: needle.length });
+        if (hits.length >= MAX_FIND_MATCHES) return hits;
+        from = col + Math.max(1, needle.length);
+      }
+    }
+    return hits;
+  }, [findOpen, findQuery, sourceLines]);
+
+  const matchesByLine = useMemo(() => {
+    const map = new Map<number, Array<{ col: number; length: number; active: boolean }>>();
+    if (findMatches.length === 0) return map;
+    const clampedActive = ((activeFindIdx % findMatches.length) + findMatches.length) % findMatches.length;
+    for (let i = 0; i < findMatches.length; i += 1) {
+      const m = findMatches[i]!;
+      const list = map.get(m.line);
+      const item = { col: m.col, length: m.length, active: i === clampedActive };
+      if (list) list.push(item);
+      else map.set(m.line, [item]);
+    }
+    return map;
+  }, [activeFindIdx, findMatches]);
+
   const isVirtualized = sourceLines.length > VIRTUALIZE_LINE_THRESHOLD;
+  const clampedScrollTop = useMemo(() => {
+    if (!isVirtualized) return 0;
+    const viewport = Math.max(sourceViewportHeight, DEFAULT_VIEWPORT_HEIGHT_PX);
+    const maxScrollTop = Math.max(
+      0,
+      sourceLines.length * sourceLineHeightPx - viewport,
+    );
+    return Math.min(Math.max(0, sourceScrollTop), maxScrollTop);
+  }, [isVirtualized, sourceLineHeightPx, sourceLines.length, sourceScrollTop, sourceViewportHeight]);
   const visibleWindow = useMemo(() => {
     if (!isVirtualized) {
       return { startIdx: 0, endIdx: sourceLines.length };
@@ -848,20 +1180,74 @@ export function FileViewerTabPanel({
     const viewport = Math.max(sourceViewportHeight, DEFAULT_VIEWPORT_HEIGHT_PX);
     const startIdx = Math.max(
       0,
-      Math.floor(sourceScrollTop / sourceLineHeightPx) - SOURCE_OVERSCAN_LINES,
+      Math.floor(clampedScrollTop / sourceLineHeightPx) - SOURCE_OVERSCAN_LINES,
     );
     const endIdx = Math.min(
       sourceLines.length,
-      Math.ceil((sourceScrollTop + viewport) / sourceLineHeightPx) +
+      Math.ceil((clampedScrollTop + viewport) / sourceLineHeightPx) +
         SOURCE_OVERSCAN_LINES,
     );
     return { startIdx, endIdx };
-  }, [isVirtualized, sourceLineHeightPx, sourceLines.length, sourceScrollTop, sourceViewportHeight]);
+  }, [clampedScrollTop, isVirtualized, sourceLineHeightPx, sourceLines.length, sourceViewportHeight]);
+
+  const scrollSourceToLine = useCallback(
+    (lineNumber: number) => {
+      const el = sourcePreRef.current;
+      if (!el) return;
+      if (isVirtualized) {
+        const viewport =
+          el.clientHeight > 0
+            ? el.clientHeight
+            : sourceViewportHeight || DEFAULT_VIEWPORT_HEIGHT_PX;
+        const clampedLine = Math.min(
+          Math.max(1, lineNumber),
+          Math.max(1, sourceLines.length),
+        );
+        const maxScrollTop = Math.max(
+          0,
+          sourceLines.length * sourceLineHeightPx - viewport,
+        );
+        const targetTop = Math.min(
+          maxScrollTop,
+          Math.max(0, (clampedLine - 1) * sourceLineHeightPx - viewport / 2),
+        );
+        el.scrollTop = targetTop;
+        liveScrollTopRef.current = targetTop;
+        lastCommittedScrollTopRef.current = targetTop;
+        setSourceScrollTop(targetTop);
+      } else {
+        const row = el.querySelector<HTMLElement>(
+          `[data-line-number="${lineNumber}"]`,
+        );
+        row?.scrollIntoView({ block: "center" });
+      }
+    },
+    [isVirtualized, sourceLineHeightPx, sourceLines.length, sourceViewportHeight],
+  );
+
+  // Position `<textarea>` cursor and scrollTop at the active `#L` or viewed line on entering Edit.
+  useLayoutEffect(() => {
+    if (!editing) return;
+    const textarea = editorTextareaRef.current;
+    const target = pendingEditorTargetRef.current;
+    if (!textarea) return;
+    pendingEditorTargetRef.current = null;
+    textarea.focus();
+    if (!target) return;
+    const offset = charOffsetForLine(textarea.value, target.line);
+    try {
+      textarea.setSelectionRange(offset, offset);
+    } catch {
+      // Ignore selection errors in detached test elements.
+    }
+    textarea.scrollTop = target.scrollTop;
+    initialEditorScrollTopRef.current = textarea.scrollTop;
+  }, [editing]);
 
   // Measure the source viewport for windowed line rendering when showing large files.
   useEffect(() => {
     const el = sourcePreRef.current;
-    if (!el || !isVirtualized) return;
+    if (!el || !isVirtualized || !isSourceViewVisible || !active) return;
     const syncHeight = () => {
       if (el.clientHeight > 0) {
         setSourceViewportHeight(el.clientHeight);
@@ -872,59 +1258,190 @@ export function FileViewerTabPanel({
     const observer = new ResizeObserver(syncHeight);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [isVirtualized, loadedFile?.path, markdownMode, editing]);
+  }, [active, isSourceViewVisible, isVirtualized, loadedFile?.path]);
+
+  useEffect(() => {
+    if (!isSourceViewVisible || !active) {
+      if (scrollRafRef.current && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = 0;
+      }
+    }
+  }, [active, isSourceViewVisible]);
 
   useEffect(
     () => () => {
       if (scrollRafRef.current && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(scrollRafRef.current);
       }
+      if (jumpFlashTimerRef.current) clearTimeout(jumpFlashTimerRef.current);
+      downloadAbortRef.current?.abort();
     },
     [],
   );
 
-  useEffect(() => {
+  const appliedJumpRef = useRef<{
+    seq: number;
+    path: string;
+    reachedTarget: boolean;
+  } | null>(null);
+  const wasSourceReadyRef = useRef(false);
+
+  // Keep DOM `<pre>.scrollTop` and virtualized `sourceScrollTop` aligned across initial `#L`
+  // opens, same-file `#L` jumps, and `<pre>` remounts (edit cancel, preview->source, tab reveal).
+  useLayoutEffect(() => {
+    const ready = isSourceViewVisible && active;
+    const justBecameReady = ready && !wasSourceReadyRef.current;
+    wasSourceReadyRef.current = ready;
+
     const el = sourcePreRef.current;
-    if (!highlightRange || !el) return;
-    if (isVirtualized) {
-      const viewport = el.clientHeight || sourceViewportHeight || DEFAULT_VIEWPORT_HEIGHT_PX;
-      const targetTop = Math.max(
-        0,
-        (highlightRange.start - 1) * sourceLineHeightPx - viewport / 2,
-      );
-      el.scrollTop = targetTop;
-      setSourceScrollTop(targetTop);
+    if (!ready || !el) return;
+
+    const prevJump = appliedJumpRef.current;
+    const needsAnchorJump =
+      Boolean(highlightRange) &&
+      anchorJumpSeq > 0 &&
+      (!prevJump ||
+        prevJump.seq !== anchorJumpSeq ||
+        prevJump.path !== activePath ||
+        (!prevJump.reachedTarget &&
+          sourceLines.length >= (highlightRange?.start ?? 0)));
+
+    if (needsAnchorJump && highlightRange) {
+      appliedJumpRef.current = {
+        seq: anchorJumpSeq,
+        path: activePath,
+        reachedTarget: sourceLines.length >= highlightRange.start,
+      };
+      scrollSourceToLine(highlightRange.start);
       return;
     }
-    const row = el.querySelector<HTMLElement>(
-      `[data-line-number="${highlightRange.start}"]`,
-    );
-    row?.scrollIntoView({ block: "center" });
-  }, [highlightRange, isVirtualized, loadedFile?.path, loadedFile?.text, markdownMode, sourceLineHeightPx, sourceViewportHeight]);
+
+    if (justBecameReady && isVirtualized) {
+      const maxScrollTop = Math.max(
+        0,
+        sourceLines.length * sourceLineHeightPx -
+          Math.max(sourceViewportHeight, DEFAULT_VIEWPORT_HEIGHT_PX),
+      );
+      const restoreTop = Math.min(
+        Math.max(0, liveScrollTopRef.current || clampedScrollTop),
+        maxScrollTop,
+      );
+      if (Math.abs(el.scrollTop - restoreTop) > 1) {
+        el.scrollTop = restoreTop;
+      }
+      if (restoreTop !== sourceScrollTop) {
+        lastCommittedScrollTopRef.current = restoreTop;
+        setSourceScrollTop(restoreTop);
+      }
+    }
+  }, [
+    active,
+    activePath,
+    anchorJumpSeq,
+    clampedScrollTop,
+    highlightRange,
+    isSourceViewVisible,
+    isVirtualized,
+    scrollSourceToLine,
+    sourceLineHeightPx,
+    sourceLines.length,
+    sourceScrollTop,
+    sourceViewportHeight,
+  ]);
+
+  // Scroll to active in-file find match when query or match cursor moves.
+  useLayoutEffect(() => {
+    if (!findOpen || findMatches.length === 0 || !isSourceViewVisible) return;
+    const idx = ((activeFindIdx % findMatches.length) + findMatches.length) % findMatches.length;
+    const target = findMatches[idx];
+    if (target) {
+      scrollSourceToLine(target.line);
+    }
+  }, [activeFindIdx, findMatches, findOpen, isSourceViewVisible, scrollSourceToLine]);
+
+  const openInFileFind = useCallback(() => {
+    if (!loadedFile?.hasTextSource || editing) return;
+    if (isPreviewTogglePath(loadedFile.path) && markdownMode === "preview") {
+      setMarkdownMode("source");
+    }
+    setFindOpen(true);
+    queueMicrotask(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    });
+  }, [editing, loadedFile, markdownMode]);
+
+  const stepFindMatch = useCallback(
+    (delta: 1 | -1) => {
+      if (findMatches.length === 0) return;
+      setActiveFindIdx(
+        (prev) => ((prev + delta) % findMatches.length + findMatches.length) % findMatches.length,
+      );
+    },
+    [findMatches.length],
+  );
+
+  const handlePanelKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (isImeComposing(event)) return;
+      if (matchesShortcut(event.nativeEvent, DESKTOP_SHORTCUTS.findInSession)) {
+        if (loadedFile?.hasTextSource && !editing) {
+          event.preventDefault();
+          event.stopPropagation();
+          openInFileFind();
+        }
+        return;
+      }
+      if (event.key === "Escape" && findOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        setFindOpen(false);
+        sourcePreRef.current?.focus();
+      }
+    },
+    [editing, findOpen, loadedFile?.hasTextSource, openInFileFind],
+  );
 
   const handleSourceScroll = useCallback(() => {
-    if (!isVirtualized) return;
+    if (!isVirtualized || !activeRef.current) return;
     const el = sourcePreRef.current;
     if (!el) return;
-    const nextTop = el.scrollTop;
+    liveScrollTopRef.current = el.scrollTop;
+    const commitIfCrossedQuantum = (currentTop: number, scroller: HTMLElement) => {
+      const quantumPx = SCROLL_QUANTUM_LINES * sourceLineHeightPx;
+      const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight - 2);
+      if (
+        currentTop <= 0 ||
+        currentTop >= maxTop ||
+        Math.abs(currentTop - lastCommittedScrollTopRef.current) >= quantumPx
+      ) {
+        lastCommittedScrollTopRef.current = currentTop;
+        setSourceScrollTop(currentTop);
+      }
+    };
     if (typeof requestAnimationFrame === "function") {
       if (scrollRafRef.current) return;
       scrollRafRef.current = requestAnimationFrame(() => {
         scrollRafRef.current = 0;
+        if (!activeRef.current) return;
         const current = sourcePreRef.current;
-        if (current) setSourceScrollTop(current.scrollTop);
+        if (current) {
+          liveScrollTopRef.current = current.scrollTop;
+          commitIfCrossedQuantum(current.scrollTop, current);
+        }
       });
     } else {
-      setSourceScrollTop(nextTop);
+      commitIfCrossedQuantum(el.scrollTop, el);
     }
-  }, [isVirtualized]);
+  }, [isVirtualized, sourceLineHeightPx]);
   const shouldHighlightSource = Boolean(
-    loadedFile?.kind === "text" &&
+    loadedFile?.hasTextSource &&
       !editing &&
-      (markdownMode === "source" || !(isMarkdownPath(loadedFile.path) || isHtmlPath(loadedFile.path))),
+      (markdownMode === "source" || !isPreviewTogglePath(loadedFile.path)),
   );
   const highlightedTokens = useHighlight(
-    loadedFile?.kind === "text" ? loadedFile.text : "",
+    loadedFile?.hasTextSource ? loadedFile.text : "",
     sourceLanguage,
     shouldHighlightSource,
   );
@@ -974,7 +1491,9 @@ export function FileViewerTabPanel({
       setFileDraft(draftOwner, sessionId, draftTabId, undefined);
       setEditing(false);
       retargetOpenTabsAfterRename(owner, activePath, actualTo);
-      setLoadedFile((prev) => (prev ? { ...prev, path: actualTo } : prev));
+      setLoadedFile((prev) =>
+        prev ? { ...prev, path: actualTo, requestedPath: actualTo } : prev,
+      );
       window.dispatchEvent(new CustomEvent(INSPECTOR_FILES_CHANGED_EVENT));
     } catch (err) {
       await dialogs.alert(formatActionError(err, locale));
@@ -1033,6 +1552,7 @@ export function FileViewerTabPanel({
     <div
       className="ls-file-tab-panel inspector-panel-fill"
       data-testid={`file-tab-panel:${activePath}`}
+      onKeyDown={handlePanelKeyDown}
     >
       <div className="ls-file-tab-header inspector-subbar">
         <div className="ls-file-tab-header__left">
@@ -1058,12 +1578,30 @@ export function FileViewerTabPanel({
           >
             {displayRelPath}
           </span>
+          {highlightRange ? (
+            <button
+              type="button"
+              className="ls-file-tab-header__line"
+              title={ti("jumpToLineAction")}
+              onClick={() => {
+                void handlePromptJumpToLine();
+              }}
+            >
+              {highlightRange.end > highlightRange.start
+                ? `:L${highlightRange.start}-${highlightRange.end}`
+                : `:L${highlightRange.start}`}
+            </button>
+          ) : null}
           {loadedFile ? (
             <span className="ls-file-tab-header__size" data-tabular="">
               {formatByteSize(loadedFile.size)}
             </span>
           ) : null}
-          {isDirty ? (
+          {downloadPercent !== null ? (
+            <Badge variant="tag" tone="waiting">
+              {ti("downloadingProgress", { percent: downloadPercent })}
+            </Badge>
+          ) : isDirty ? (
             <Badge variant="tag" tone="waiting">
               {ti("unsavedBadge")}
             </Badge>
@@ -1075,8 +1613,8 @@ export function FileViewerTabPanel({
         </div>
 
         <div className="ls-file-tab-header__actions">
-          {loadedFile?.kind === "text" &&
-          (isMarkdownPath(loadedFile.path) || isHtmlPath(loadedFile.path)) &&
+          {loadedFile?.hasTextSource &&
+          isPreviewTogglePath(loadedFile.path) &&
           !editing ? (
             <div
               className="inspector-segmented"
@@ -1102,7 +1640,7 @@ export function FileViewerTabPanel({
             </div>
           ) : null}
 
-          {loadedFile?.kind === "text" ? (
+          {loadedFile?.hasTextSource ? (
             editing ? (
               <>
                 <Button
@@ -1123,6 +1661,16 @@ export function FileViewerTabPanel({
                   onClick={() => {
                     void (async () => {
                       if (await confirmDiscardIfDirty()) {
+                        if (
+                          editorTextareaRef.current &&
+                          editorTextareaRef.current.scrollTop !==
+                            initialEditorScrollTopRef.current
+                        ) {
+                          const nextTop = editorTextareaRef.current.scrollTop;
+                          liveScrollTopRef.current = nextTop;
+                          lastCommittedScrollTopRef.current = nextTop;
+                          setSourceScrollTop(nextTop);
+                        }
                         setDraftText(loadedFile.text);
                         setEditing(false);
                       }
@@ -1134,6 +1682,19 @@ export function FileViewerTabPanel({
               </>
             ) : (
               <>
+                <IconButton
+                  icon="search"
+                  size="icon-sm"
+                  label={ti("findInFile")}
+                  aria-pressed={findOpen}
+                  onClick={() => {
+                    if (findOpen) {
+                      setFindOpen(false);
+                    } else {
+                      openInFileFind();
+                    }
+                  }}
+                />
                 {saveUnsupported ? null : (
                   <Button
                     size="xs"
@@ -1144,6 +1705,30 @@ export function FileViewerTabPanel({
                       loadedFile.truncated ? ti("truncatedNote") : undefined
                     }
                     onClick={() => {
+                      const currentScroll =
+                        sourcePreRef.current?.scrollTop ?? liveScrollTopRef.current;
+                      const topVisibleLine = Math.max(
+                        1,
+                        Math.floor(currentScroll / sourceLineHeightPx) + 1,
+                      );
+                      const bottomVisibleLine =
+                        topVisibleLine +
+                        Math.ceil(
+                          Math.max(sourceViewportHeight, DEFAULT_VIEWPORT_HEIGHT_PX) /
+                            sourceLineHeightPx,
+                        );
+                      const highlightVisible =
+                        highlightRange !== null &&
+                        highlightRange.start >= topVisibleLine &&
+                        highlightRange.start <= bottomVisibleLine;
+                      const targetLine = highlightVisible
+                        ? highlightRange.start
+                        : topVisibleLine;
+                      pendingEditorTargetRef.current = {
+                        line: targetLine,
+                        scrollTop: currentScroll,
+                      };
+                      setFindOpen(false);
                       setDraftText(loadedFile.text);
                       setEditing(true);
                     }}
@@ -1158,6 +1743,15 @@ export function FileViewerTabPanel({
                 />
               </>
             )
+          ) : null}
+
+          {downloadPercent !== null ? (
+            <IconButton
+              icon="close"
+              size="icon-sm"
+              label={ti("cancelDownload")}
+              onClick={() => downloadAbortRef.current?.abort()}
+            />
           ) : null}
 
           <IconButton
@@ -1184,7 +1778,7 @@ export function FileViewerTabPanel({
               </Button>
             }
           >
-            {loadedFile?.kind === "text" && !editing ? (
+            {loadedFile?.hasTextSource && !editing ? (
               <MenuItem
                 icon="corner-down-left"
                 onSelect={() => {
@@ -1291,8 +1885,67 @@ export function FileViewerTabPanel({
         </div>
       </div>
 
+      {findOpen && isSourceViewVisible ? (
+        <div className="ls-file-find-bar" role="search">
+          <input
+            ref={findInputRef}
+            type="search"
+            className="ls-file-find-input"
+            aria-label={ti("findInFile")}
+            placeholder={ti("findInFilePlaceholder")}
+            value={findQuery}
+            onChange={(e) => {
+              setFindQuery(e.target.value);
+              setActiveFindIdx(0);
+            }}
+            onKeyDown={(e) => {
+              if (isImeComposing(e)) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                stepFindMatch(e.shiftKey ? -1 : 1);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setFindOpen(false);
+                sourcePreRef.current?.focus();
+              }
+            }}
+          />
+          <span className="ls-file-find-count" data-tabular="">
+            {!findQuery.trim()
+              ? ""
+              : findMatches.length === 0
+                ? ti("noMatches")
+                : `${(((activeFindIdx % findMatches.length) + findMatches.length) % findMatches.length) + 1}/${findMatches.length}`}
+          </span>
+          <IconButton
+            icon="chevron-up"
+            size="icon-sm"
+            label={ti("previousMatch")}
+            disabled={findMatches.length === 0}
+            onClick={() => stepFindMatch(-1)}
+          />
+          <IconButton
+            icon="chevron-down"
+            size="icon-sm"
+            label={ti("nextMatch")}
+            disabled={findMatches.length === 0}
+            onClick={() => stepFindMatch(1)}
+          />
+          <IconButton
+            icon="close"
+            size="icon-sm"
+            label={ti("cancel")}
+            onClick={() => {
+              setFindOpen(false);
+              sourcePreRef.current?.focus();
+            }}
+          />
+        </div>
+      ) : null}
+
       <div className="ls-file-tab-body inspector-panel-fill">
-        {fileLoading ? (
+        {showBlockingLoading ? (
           <EmptyState compact icon="spinner" title={ti("loading")} />
         ) : fileError ? (
           <EmptyState
@@ -1338,7 +1991,7 @@ export function FileViewerTabPanel({
             title={ti("noFileSelectedTitle")}
             description={ti("noFileSelectedDesc")}
           />
-        ) : loadedFile.kind === "image" && loadedFile.data ? (
+        ) : showImagePreview && loadedFile.data ? (
           <div className="inspector-panel-scroll">
             <img
               src={`data:${loadedFile.mimeType ?? "image/png"};base64,${loadedFile.data}`}
@@ -1350,23 +2003,39 @@ export function FileViewerTabPanel({
           <EmptyState
             icon="file"
             title={ti("binaryFileTitle")}
-            description={formatByteSize(loadedFile.size)}
+            description={
+              downloadPercent !== null
+                ? ti("downloadingProgress", { percent: downloadPercent })
+                : formatByteSize(loadedFile.size)
+            }
             actions={
-              <Button
-                size="sm"
-                variant="primary"
-                leadingIcon="download"
-                onClick={() => {
-                  void handleDownload(loadedFile.path);
-                }}
-              >
-                {t("desktop.inspector.download")}
-              </Button>
+              downloadPercent !== null ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  leadingIcon="close"
+                  onClick={() => downloadAbortRef.current?.abort()}
+                >
+                  {ti("cancelDownload")}
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  leadingIcon="download"
+                  onClick={() => {
+                    void handleDownload(loadedFile.path);
+                  }}
+                >
+                  {t("desktop.inspector.download")}
+                </Button>
+              )
             }
           />
         ) : editing ? (
           <textarea
-            // Edit means "let me type": the caret is in the file as soon as the editor shows.
+            ref={editorTextareaRef}
+            // Edit means "let me type": the caret is positioned at the active line as soon as the editor shows.
             autoFocus
             aria-label={loadedFile.path}
             className="inspector-editor-textarea"
@@ -1378,25 +2047,92 @@ export function FileViewerTabPanel({
         ) : html !== undefined ? (
           <><iframe sandbox="" title={t("desktop.inspector.preview")} referrerPolicy="no-referrer" srcDoc={html} style={{ border: 0, width: "100%", flex: 1, minHeight: 240 }} />{loadMoreBanner}</>
         ) : isMarkdownPath(loadedFile.path) && markdownMode === "preview" ? (
-          <div className="inspector-markdown-body ls-markdown">
+          <div ref={markdownBodyRef} className="inspector-markdown-body ls-markdown">
             {loadMoreBanner}
             <ReactMarkdown
               remarkPlugins={[remarkGfm]}
               skipHtml
               urlTransform={safeMarkdownUrlTransform}
               components={{
+                h1({ children }) {
+                  return <h1 id={slugifyMarkdownHeading(extractNodePlainText(children))}>{children}</h1>;
+                },
+                h2({ children }) {
+                  return <h2 id={slugifyMarkdownHeading(extractNodePlainText(children))}>{children}</h2>;
+                },
+                h3({ children }) {
+                  return <h3 id={slugifyMarkdownHeading(extractNodePlainText(children))}>{children}</h3>;
+                },
+                h4({ children }) {
+                  return <h4 id={slugifyMarkdownHeading(extractNodePlainText(children))}>{children}</h4>;
+                },
+                h5({ children }) {
+                  return <h5 id={slugifyMarkdownHeading(extractNodePlainText(children))}>{children}</h5>;
+                },
+                h6({ children }) {
+                  return <h6 id={slugifyMarkdownHeading(extractNodePlainText(children))}>{children}</h6>;
+                },
                 a(anchorProps) {
                   const safeHref = anchorProps.href ?? "";
-                  const fileTarget = resolveFileHrefTarget(
-                    safeHref,
-                    parentOfPath(loadedFile.path) || cwd,
-                  );
+                  const baseDir = parentOfPath(loadedFile.path) || cwd;
+                  const fileTarget = resolveFileHrefTarget(safeHref, baseDir);
+                  const headingFragment = extractNonLineHashFragment(safeHref);
+                  const isSameDocHeading =
+                    Boolean(headingFragment) &&
+                    (safeHref.trim().startsWith("#") ||
+                      (fileTarget !== null &&
+                        !fileTarget.line &&
+                        fileTarget.path === loadedFile.path));
                   return (
                     <a
                       href={safeHref}
-                      className={fileTarget ? "ls-md-file-link" : undefined}
+                      title={
+                        fileTarget && !isSameDocHeading
+                          ? formatFileTargetTooltip(fileTarget, cwd)
+                          : undefined
+                      }
+                      className={
+                        fileTarget || isSameDocHeading || /^#L\d+/i.test(safeHref.trim())
+                          ? "ls-md-file-link"
+                          : undefined
+                      }
                       onClick={(event) => {
                         event.preventDefault();
+                        const localLineMatch = /^#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i.exec(
+                          safeHref.trim(),
+                        );
+                        if (localLineMatch) {
+                          const start = Number(localLineMatch[1]);
+                          const end = localLineMatch[2] ? Number(localLineMatch[2]) : start;
+                          setMarkdownMode("source");
+                          setHighlightRange({
+                            start: Math.min(start, end),
+                            end: Math.max(start, end),
+                          });
+                          setAnchorJumpSeq((n) => n + 1);
+                          triggerJumpFlash();
+                          return;
+                        }
+                        if (isSameDocHeading && headingFragment) {
+                          const slug = slugifyMarkdownHeading(headingFragment);
+                          const container = markdownBodyRef.current;
+                          const headings = container
+                            ? Array.from(
+                                container.querySelectorAll<HTMLElement>(
+                                  "h1, h2, h3, h4, h5, h6",
+                                ),
+                              )
+                            : [];
+                          const hit =
+                            headings.find(
+                              (h) =>
+                                h.id === headingFragment ||
+                                h.id === slug ||
+                                slugifyMarkdownHeading(h.textContent ?? "") === slug,
+                            ) ?? null;
+                          hit?.scrollIntoView({ block: "start" });
+                          return;
+                        }
                         if (fileTarget && computerKey) {
                           const spec =
                             fileTarget.line && fileTarget.line > 0
@@ -1505,11 +2241,22 @@ export function FileViewerTabPanel({
                     lineNum >= highlightRange.start &&
                     lineNum <= highlightRange.end;
                   const lineTokens = highlightedTokens?.[idx];
+                  const lineFindHits = matchesByLine.get(lineNum);
+                  const isLongLine =
+                    lineText.length > MAX_RENDERED_LINE_CHARS &&
+                    !expandedLongLines.has(lineNum) &&
+                    !lineFindHits;
+                  const displayedText = isLongLine
+                    ? lineText.slice(0, MAX_RENDERED_LINE_CHARS)
+                    : lineText;
                   return (
                     <div
                       key={lineNum}
                       data-line-number={lineNum}
                       data-highlighted={isHighlighted ? "true" : undefined}
+                      data-jump-flash={
+                        isHighlighted && jumpFlashActive ? "true" : undefined
+                      }
                       className="inspector-source-line"
                     >
                       <button
@@ -1529,21 +2276,66 @@ export function FileViewerTabPanel({
                         {lineNum}
                       </button>
                       <span className="inspector-source-code">
-                        {lineTokens && lineTokens.length > 0
-                          ? lineTokens.map((tok, tIdx) =>
-                              tok.color ? (
-                                <span
-                                  key={tIdx}
-                                  data-syntax-token=""
-                                  style={{ color: tok.color }}
-                                >
-                                  {tok.content}
-                                </span>
-                              ) : (
-                                tok.content
+                        {lineFindHits && lineFindHits.length > 0
+                          ? (() => {
+                              const parts: ReactNode[] = [];
+                              let cursor = 0;
+                              for (let hIdx = 0; hIdx < lineFindHits.length; hIdx += 1) {
+                                const hit = lineFindHits[hIdx]!;
+                                if (hit.col > cursor) {
+                                  parts.push(lineText.slice(cursor, hit.col));
+                                }
+                                parts.push(
+                                  <mark
+                                    key={hIdx}
+                                    className="ls-search-mark"
+                                    data-active-match={hit.active ? "true" : undefined}
+                                  >
+                                    {lineText.slice(hit.col, hit.col + hit.length)}
+                                  </mark>,
+                                );
+                                cursor = hit.col + hit.length;
+                              }
+                              if (cursor < lineText.length) {
+                                parts.push(lineText.slice(cursor));
+                              }
+                              return parts;
+                            })()
+                          : !isLongLine && lineTokens && lineTokens.length > 0
+                            ? lineTokens.map((tok, tIdx) =>
+                                tok.color ? (
+                                  <span
+                                    key={tIdx}
+                                    data-syntax-token=""
+                                    style={{ color: tok.color }}
+                                  >
+                                    {tok.content}
+                                  </span>
+                                ) : (
+                                  tok.content
+                                ),
+                              )
+                            : displayedText || " "}
+                        {isLongLine ? (
+                          <button
+                            type="button"
+                            className="inspector-long-line-expand"
+                            onClick={() =>
+                              setExpandedLongLines((prev) => {
+                                const next = new Set(prev);
+                                next.add(lineNum);
+                                return next;
+                              })
+                            }
+                          >
+                            …{" "}
+                            {ti("expandLongLine", {
+                              rest: formatByteSize(
+                                lineText.length - MAX_RENDERED_LINE_CHARS,
                               ),
-                            )
-                          : lineText || " "}
+                            })}
+                          </button>
+                        ) : null}
                       </span>
                     </div>
                   );

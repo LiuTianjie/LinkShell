@@ -1,12 +1,14 @@
 import { WebView } from "react-native-webview";
 import {
   appendFileChunk,
+  countTextLines,
   FileChangedWhileReadingError,
   isHtmlPath,
   parentDirectory,
   staticHtmlPreview,
   type FileReadResult,
 } from "@linkshell/client-core";
+import { fromBase64 } from "@linkshell/wire";
 import * as Clipboard from "expo-clipboard";
 import { Image } from "expo-image";
 import { Stack, router, useLocalSearchParams } from "expo-router";
@@ -60,6 +62,7 @@ export function mergeFilePreviewChunk(
 }
 
 const MARKDOWN = /\.(md|mdx|markdown)$/i;
+const SVG_FILE = /\.svg$/i;
 const LINE_HEIGHT = 19;
 
 /** Text comes a part at a time, and no more of it than this is ever on screen (or in memory). */
@@ -133,21 +136,37 @@ function MoreRow({
   );
 }
 
-/** Code and logs: line numbers, no wrapping, the linked line highlighted and scrolled to. */
-function CodeView({ text, line, wrap, footer }: { text: string; line?: number; wrap: boolean; footer?: React.ReactElement }) {
+/** Code and logs: line numbers, no wrapping, the linked line (or range) highlighted and scrolled to. */
+function CodeView({
+  text,
+  line,
+  endLine,
+  wrap,
+  footer,
+}: {
+  text: string;
+  line?: number;
+  endLine?: number;
+  wrap: boolean;
+  footer?: React.ReactElement;
+}) {
   const insets = usePageInsets();
   const width = useContentWidth();
   const lines = useMemo(() => text.replace(/\n$/, "").split("\n"), [text]);
   const gutter = String(lines.length).length * 8 + 18;
   const list = useRef<FlatList<string>>(null);
-  const longest = useMemo(() => lines.reduce((max, l) => Math.max(max, Math.min(l.length, 8192)), 0), [lines]);
+  const longest = useMemo(
+    () => lines.reduce((max, l) => Math.max(max, Math.min(l.length, 1000)), 0),
+    [lines],
+  );
+  const minRowWidth = Math.max(width ?? 0, gutter + longest * 7.6 + 16);
 
-  // Once: a part loaded later mustn't pull the reader back to the linked line.
-  const shown = useRef(false);
+  // Once per target line: a part loaded later mustn't pull the reader back, while a new line jump scrolls again.
+  const shownForLine = useRef<number | undefined>(undefined);
   useEffect(() => {
-    if (!line || line > lines.length || shown.current) return;
+    if (!line || line > lines.length || shownForLine.current === line) return;
     const timer = setTimeout(() => {
-      shown.current = true;
+      shownForLine.current = line;
       list.current?.scrollToIndex({ index: Math.max(line - 6, 0), animated: false });
     }, 60);
     return () => clearTimeout(timer);
@@ -166,9 +185,18 @@ function CodeView({ text, line, wrap, footer }: { text: string; line?: number; w
         style={{ minWidth: width, ...(wrap ? { flex: 1 } : {}) }}
         ListFooterComponent={footer}
         renderItem={({ item, index }) => {
-          const current = index + 1 === line;
+          const lineNum = index + 1;
+          const current =
+            line !== undefined && lineNum >= line && lineNum <= (endLine ?? line);
           return (
-            <View style={{ flexDirection: "row", minHeight: LINE_HEIGHT, backgroundColor: current ? colors.accentSoft : undefined }}>
+            <View
+              style={{
+                flexDirection: "row",
+                minHeight: LINE_HEIGHT,
+                ...(wrap ? {} : { minWidth: minRowWidth }),
+                backgroundColor: current ? colors.accentSoft : undefined,
+              }}
+            >
               <Text
                 style={{
                   width: gutter,
@@ -190,7 +218,7 @@ function CodeView({ text, line, wrap, footer }: { text: string; line?: number; w
                   lineHeight: LINE_HEIGHT,
                   color: colors.codeText,
                   paddingRight: 16,
-                  ...(wrap ? { flex: 1 } : { minWidth: longest * 7.6 }),
+                  ...(wrap ? { flex: 1 } : {}),
                 }}
               >
                 {item || " "}
@@ -213,14 +241,15 @@ const WRAPS = /\.(log|txt|out|err|csv|tsv|rst|adoc|org)$|^[^.]+$/i;
 
 /** A file on the computer, opened from a link in a message or from the project's files. */
 export function FileScreen() {
-  const { path, line } = useLocalSearchParams<{ path: string; line?: string }>();
-  return <FileContent key={path} path={path} line={line} />;
+  const { path, line, endLine } = useLocalSearchParams<{ path: string; line?: string; endLine?: string }>();
+  return <FileContent key={path} path={path} line={line} endLine={endLine} />;
 }
 
 /** A pane keeps the same reader mounted while the directory column is hidden. */
 export function FileContent({
   path,
   line,
+  endLine,
   embedded = false,
   onBack,
   backLabel = "返回文件列表",
@@ -229,6 +258,7 @@ export function FileContent({
 }: {
   path: string;
   line?: string;
+  endLine?: string;
   embedded?: boolean;
   onBack?: () => void;
   backLabel?: string;
@@ -245,9 +275,29 @@ export function FileContent({
   fileRef.current = file;
   const [error, setError] = useState<{ message: string; tooLarge: boolean } | null>(null);
   const [more, setMore] = useState<"idle" | "loading" | "failed" | "changed">("idle");
-  const [htmlSourcePath, setHtmlSourcePath] = useState<string>();
-  const html = useMemo(() => !line && htmlSourcePath !== currentPath && file?.path === currentPath && file.kind === "text" && isHtmlPath(currentPath) ? { html: staticHtmlPreview(file.text ?? "") } : undefined, [file, currentPath, htmlSourcePath, line]);
-  const target = line ? Number(line) : undefined;
+  const parsedStart = line ? Number(line) : undefined;
+  const parsedEnd = endLine ? Number(endLine) : undefined;
+  const target = parsedStart && Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : undefined;
+  const targetEnd =
+    target !== undefined
+      ? parsedEnd && Number.isFinite(parsedEnd) && parsedEnd >= target
+        ? parsedEnd
+        : target
+      : undefined;
+  const [previewOverride, setPreviewOverride] = useState<{ path: string; mode: "preview" | "source" }>();
+  useEffect(() => {
+    setPreviewOverride(undefined);
+  }, [currentPath, line, endLine]);
+  const showHtmlPreview =
+    isHtmlPath(currentPath) &&
+    (previewOverride?.path === currentPath ? previewOverride.mode === "preview" : !target);
+  const html = useMemo(
+    () =>
+      showHtmlPreview && file?.path === currentPath && file.kind === "text"
+        ? { html: staticHtmlPreview(file.text ?? "") }
+        : undefined,
+    [file, currentPath, showHtmlPreview],
+  );
   const [wrap, setWrap] = useState(() => WRAPS.test(baseName(path)));
   const [editing, setEditing] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -264,13 +314,33 @@ export function FileContent({
   useEffect(() => {
     const request = ++generation.current;
     open.current = true;
-    // (The screen can be pointed at another file without being left.)
-    setFile(null);
+    const prev = fileRef.current;
+    const samePath = prev?.path === currentPath;
+    if (!samePath) {
+      // (The screen can be pointed at another file without being left.)
+      setFile(null);
+    }
     setError(null);
     setMore("idle");
+    const knownRevision =
+      samePath && prev && prev.modifiedAt > 0
+        ? { size: prev.size, modifiedAt: prev.modifiedAt }
+        : undefined;
     link
-      .call("fs.read", { path: currentPath, maxBytes: PART }, 20_000)
-      .then((result) => open.current && request === generation.current && setFile(result))
+      .call(
+        "fs.read",
+        {
+          path: currentPath,
+          maxBytes: PART,
+          ...(knownRevision ? { knownRevision } : {}),
+        },
+        20_000,
+      )
+      .then((result) => {
+        if (!open.current || request !== generation.current) return;
+        if (result.unchanged && prev) return;
+        setFile(result);
+      })
       .catch((reason: unknown) => {
         if (!open.current || request !== generation.current) return;
         // Too big for a phone: the computer says so, with the size.
@@ -327,13 +397,35 @@ export function FileContent({
   }, [file, link, more, currentPath, reload]);
 
   // A link to a line further down than the first part reaches: keep loading up to it.
-  const lineCount = useMemo(() => (target && file?.text ? file.text.split("\n").length : 0), [target, file?.text]);
+  const neededLine = targetEnd ?? target;
+  const lineCount = useMemo(
+    () => (neededLine && file?.text ? countTextLines(file.text) : 0),
+    [neededLine, file?.text],
+  );
   useEffect(() => {
-    if (target && more === "idle" && lineCount > 0 && lineCount <= target) loadMore();
-  }, [target, more, lineCount, loadMore]);
+    if (neededLine && more === "idle" && lineCount > 0 && lineCount <= neededLine) loadMore();
+  }, [neededLine, more, lineCount, loadMore]);
 
   const name = baseName(currentPath);
-  const markdown = MARKDOWN.test(currentPath);
+  const isMarkdownFile = MARKDOWN.test(currentPath);
+  const isSvgFile = SVG_FILE.test(currentPath);
+  const svgSourceText = useMemo(() => {
+    if (!file || file.kind !== "image" || !file.data) return undefined;
+    if (file.mimeType !== "image/svg+xml" && !isSvgFile) return undefined;
+    try {
+      return new TextDecoder("utf-8", { fatal: false }).decode(fromBase64(file.data));
+    } catch {
+      return undefined;
+    }
+  }, [file, isSvgFile]);
+  const sourceText = file?.text ?? svgSourceText;
+  const showSvgImage =
+    file?.kind === "image" &&
+    (svgSourceText === undefined ||
+      (previewOverride?.path === currentPath ? previewOverride.mode === "preview" : !target));
+  const markdown =
+    isMarkdownFile &&
+    (previewOverride?.path === currentPath ? previewOverride.mode === "preview" : !target);
   const directory = parentDirectory(currentPath);
   const footer = file ? <MoreRow file={file} state={more} onPress={loadMore} onReload={reload} /> : undefined;
 
@@ -396,21 +488,50 @@ export function FileContent({
   const saving = useFileSave(currentPath);
   const savable = !editing && (!!file || !!error?.tooLarge);
   const items: HeaderMenuItem[] = [
-    ...(file?.kind === "text" && isHtmlPath(currentPath) && !line ? [{ title: html ? "查看源代码" : "静态预览", icon: { sf: "doc.text" as const, md: "description" as const }, onPress: () => setHtmlSourcePath(html ? currentPath : undefined) }] : []),
+    ...(file?.kind === "text" && isHtmlPath(currentPath)
+      ? [
+          {
+            title: html ? "查看源代码" : "静态预览",
+            icon: { sf: "doc.text" as const, md: "description" as const },
+            onPress: () =>
+              setPreviewOverride({ path: currentPath, mode: html ? "source" : "preview" }),
+          },
+        ]
+      : []),
+    ...(file?.kind === "text" && isMarkdownFile
+      ? [
+          {
+            title: markdown ? "查看源代码" : "渲染预览",
+            icon: { sf: "doc.text" as const, md: "description" as const },
+            onPress: () =>
+              setPreviewOverride({ path: currentPath, mode: markdown ? "source" : "preview" }),
+          },
+        ]
+      : []),
+    ...(svgSourceText !== undefined
+      ? [
+          {
+            title: showSvgImage ? "查看源代码" : "图片预览",
+            icon: { sf: "doc.text" as const, md: "description" as const },
+            onPress: () =>
+              setPreviewOverride({ path: currentPath, mode: showSvgImage ? "source" : "preview" }),
+          },
+        ]
+      : []),
     ...(file?.kind === "text" && !file.truncated ? [{ title: "AI 编辑建议", icon: { sf: "pencil" as const, md: "edit" as const }, onPress: () => setEditing(true) }] : []),
-    ...(file?.text !== undefined
+    ...(sourceText !== undefined
       ? [
           {
             title: "复制内容",
             icon: { sf: "doc.on.doc", md: "content_copy" } as const,
             onPress: () => {
-              void Clipboard.setStringAsync(file.text ?? "");
+              void Clipboard.setStringAsync(sourceText);
               haptics.success();
             },
           },
         ]
       : []),
-    ...(!markdown && file?.kind === "text"
+    ...(!markdown && !showSvgImage && sourceText !== undefined
       ? [{ title: wrap ? "不换行" : "自动换行", icon: { sf: "text.word.spacing", md: "wrap_text" } as const, onPress: () => setWrap((value) => !value) }]
       : []),
     {
@@ -507,7 +628,7 @@ export function FileContent({
         </ScrollableState>
       ) : !file ? (
         <ScrollableState><LoadingState label="正在读取…" /></ScrollableState>
-      ) : file.kind === "image" ? (
+      ) : file.kind === "image" && showSvgImage ? (
         <Image source={{ uri: `data:${file.mimeType};base64,${file.data}` }} style={{ flex: 1, margin: 16 }} contentFit="contain" />
       ) : file.kind === "binary" ? (
         <ScrollableState>
@@ -525,7 +646,7 @@ export function FileContent({
           </ScrollView>
         </LinkBase>
       ) : (
-        <CodeView key={currentPath} text={file.text ?? ""} line={target} wrap={wrap} footer={footer} />
+        <CodeView key={currentPath} text={sourceText ?? ""} line={target} endLine={targetEnd} wrap={wrap} footer={footer} />
       )}
       </ContentWidth>
       <TextPromptModal

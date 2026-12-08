@@ -719,10 +719,16 @@ export function DesktopAppShell({
         requestGoToFile();
       },
       findInSession: () => {
-        // The session workspace owns its find bar; route the key there however focus wandered.
-        const workspace = document.querySelector<HTMLElement>(".ls-session-workspace");
         const isMac = getActiveDesktopPlatform() === "macos";
-        workspace?.dispatchEvent(
+        const activeFilePanel =
+          document.activeElement instanceof Element
+            ? document.activeElement.closest<HTMLElement>(".ls-file-tab-panel")
+            : null;
+        // If focus is inside an active file viewer, route Find there; otherwise the session workspace owns it.
+        const target =
+          activeFilePanel ??
+          document.querySelector<HTMLElement>(".ls-session-workspace");
+        target?.dispatchEvent(
           new KeyboardEvent("keydown", {
             key: "f",
             code: "KeyF",
@@ -770,9 +776,13 @@ export function DesktopAppShell({
         if (editable && editingKeys.has(id)) return;
         if (DESKTOP_SHORTCUT_META[id].scope === "session" && !inSession) return;
         if (id === "findInSession" && event.target instanceof Node) {
-          // Already inside the workspace: its own handler sees this keydown, don't open the bar twice.
+          // Already inside the workspace or file viewer: its own handler sees this keydown, don't open twice.
           const workspace = document.querySelector(".ls-session-workspace");
-          if (workspace?.contains(event.target)) return;
+          const filePanel =
+            event.target instanceof Element
+              ? event.target.closest(".ls-file-tab-panel")
+              : null;
+          if (filePanel || workspace?.contains(event.target)) return;
         }
         event.preventDefault();
         run[id]();

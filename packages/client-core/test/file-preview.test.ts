@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   FileChangedWhileReadingError,
   appendFileChunk,
+  countTextLines,
   isSameFileRevision,
   readFileAtLine,
   type FileReadResult,
+  type KnownFileRevision,
 } from "../src/index.js";
 
 function makeChunk(overrides: Partial<FileReadResult> = {}): FileReadResult {
@@ -90,5 +92,53 @@ describe("file preview revision guard (F1)", () => {
     const consistent = await readFileAtLine(readWithMidMutation, 4, { maxRestarts: 1 });
     expect(consistent.modifiedAt).toBe(2000);
     expect(consistent.text).toBe("v2-1\nv2-2\nv2-3\nv2-4\nv2-5");
+  });
+
+  it("reuses cached chunk 0 on unchanged:true and continues fetching deeper chunks when needed", async () => {
+    expect(countTextLines("")).toBe(0);
+    expect(countTextLines("a\nb\nc")).toBe(3);
+
+    const cached = makeChunk({
+      size: 200,
+      modifiedAt: 5000,
+      truncated: true,
+      nextOffset: 50,
+      text: "l1\nl2\n",
+    });
+    const seenCalls: Array<{ offset?: number; known?: KnownFileRevision }> = [];
+    const reader = async (offset?: number, known?: KnownFileRevision): Promise<FileReadResult> => {
+      seenCalls.push({ offset, known });
+      if (offset === undefined) {
+        return {
+          path: cached.path,
+          kind: "text",
+          size: cached.size,
+          modifiedAt: cached.modifiedAt,
+          truncated: false,
+          unchanged: true,
+        };
+      }
+      return makeChunk({
+        size: 200,
+        modifiedAt: 5000,
+        truncated: false,
+        nextOffset: undefined,
+        text: "l3\nl4\nl5",
+      });
+    };
+
+    // Target line 2 is already in cached chunk 0 -> 1 lightweight stat RPC, 0 payload transfer!
+    const fast = await readFileAtLine(reader, 2, { cached });
+    expect(fast).toBe(cached);
+    expect(seenCalls).toEqual([{ offset: undefined, known: { size: 200, modifiedAt: 5000 } }]);
+
+    // Target line 5 is beyond cached chunk 0 -> reuses chunk 0 and fetches only offset 50!
+    seenCalls.length = 0;
+    const extended = await readFileAtLine(reader, 5, { cached });
+    expect(extended.text).toBe("l1\nl2\nl3\nl4\nl5");
+    expect(seenCalls).toEqual([
+      { offset: undefined, known: { size: 200, modifiedAt: 5000 } },
+      { offset: 50, known: { size: 200, modifiedAt: 5000 } },
+    ]);
   });
 });

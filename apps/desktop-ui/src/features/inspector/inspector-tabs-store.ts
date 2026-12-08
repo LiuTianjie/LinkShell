@@ -424,19 +424,27 @@ export function openSubagentInInspector(
   );
 }
 
-function splitFileSpecPath(specOrPath: string): { path: string } {
+function splitFileSpecPath(specOrPath: string): { path: string; suffix: string } {
   const hashIdx = specOrPath.lastIndexOf("#L");
   if (hashIdx > 0) {
     const anchor = specOrPath.slice(hashIdx + 2);
     if (/^(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i.test(anchor)) {
-      return { path: specOrPath.slice(0, hashIdx) };
+      return { path: specOrPath.slice(0, hashIdx), suffix: specOrPath.slice(hashIdx) };
     }
   }
-  const colonMatch = /^(.*?):(\d+)(?::\d+)?$/.exec(specOrPath);
+  const colonMatch = /^(.*?):(\d+)(?::\d+)?(?:-L?(\d+)(?::\d+)?)?$/i.exec(specOrPath);
   if (colonMatch && colonMatch[1] && !/^[A-Za-z]$/.test(colonMatch[1])) {
-    return { path: colonMatch[1] };
+    return { path: colonMatch[1], suffix: specOrPath.slice(colonMatch[1].length) };
   }
-  return { path: specOrPath };
+  return { path: specOrPath, suffix: "" };
+}
+
+function normalizeFileTabMatchKey(filePath: string): string {
+  const clean = filePath.replace(/[\\/]+$/, "");
+  if (/^[A-Za-z]:[\\/]/.test(clean) || clean.startsWith("\\\\")) {
+    return clean.replace(/\\/g, "/").toLowerCase();
+  }
+  return clean || filePath;
 }
 
 function basenameOfFile(filePath: string): string {
@@ -585,19 +593,26 @@ export function openFileTabInInspector(
   if (!trimmed) return;
   const parsed = splitFileSpecPath(trimmed);
   if (!parsed.path) return;
-  const id = `file:${parsed.path}`;
+  const matchKey = normalizeFileTabMatchKey(parsed.path);
   const existing = getInspectorScopeTabs(computerKey, sessionId).tabs.find(
-    (t) => t.id === id,
+    (t) =>
+      t.id === `file:${parsed.path}` ||
+      (t.kind === "file" &&
+        Boolean(t.path) &&
+        normalizeFileTabMatchKey(t.path!) === matchKey),
   );
+  const canonicalPath = existing?.path ?? parsed.path;
+  const id = existing?.id ?? `file:${canonicalPath}`;
+  const lineSpec = parsed.suffix ? `${canonicalPath}${parsed.suffix}` : canonicalPath;
   openInspectorTab(
     computerKey,
     sessionId,
     {
       id,
       kind: "file",
-      path: parsed.path,
-      lineSpec: trimmed,
-      title: basenameOfFile(parsed.path),
+      path: canonicalPath,
+      lineSpec,
+      title: basenameOfFile(canonicalPath),
       // Asking for an open file again means "show me what is on disk now".
       reloadNonce: existing ? (existing.reloadNonce ?? 0) + 1 : 0,
     },

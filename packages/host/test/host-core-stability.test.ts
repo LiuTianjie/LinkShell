@@ -387,6 +387,12 @@ describe("Host lockfile, secure runDir, live socket probe, WS heartbeat, session
     expect(macReveal).toEqual({ command: "/usr/bin/open", args: ["-R", targetFile] });
     const linuxVscode = buildDesktopOpenCommand(targetFile, false, "vscode", "linux");
     expect(linuxVscode).toEqual({ command: "code", args: ["--", targetFile] });
+    const linuxVscodeLine = buildDesktopOpenCommand(targetFile, false, "vscode", "linux", { line: 42, column: 5 });
+    expect(linuxVscodeLine).toEqual({ command: "code", args: ["--goto", `${targetFile}:42:5`] });
+    const winZedLine = buildDesktopOpenCommand("C:\\repo\\a.ts", false, "zed", "win32", { line: 99 });
+    expect(winZedLine).toEqual({ command: "zed.exe", args: ["C:\\repo\\a.ts:99:1"] });
+    const macCursorLine = buildDesktopOpenCommand("/Users/dev/my app/a.ts", false, "cursor", "darwin", { line: 25 });
+    expect(macCursorLine).toEqual({ command: "/usr/bin/open", args: ["cursor://file/Users/dev/my%20app/a.ts:25:1"] });
     const winTerminal = buildDesktopOpenCommand(targetFile, false, "terminal", "win32");
     expect(winTerminal).toEqual({ command: "wt.exe", args: ["-d", home] });
 

@@ -216,46 +216,90 @@ function incompleteTail(buffer: Buffer): number {
 }
 
 /**
- * Reads a file for the phone's viewer. Text is detected by content, not
- * extension, and comes in parts (`offset`, `maxBytes`); a picture comes whole.
+ * Reads a file for the viewer. Opens the descriptor once and stats that same handle so
+ * atomic renames cannot mix metadata from one version with bytes from another.
  */
-export async function readFile(input: { path: string; offset?: number; maxBytes: number }) {
+export async function readFile(input: {
+  path: string;
+  offset?: number;
+  maxBytes: number;
+  knownRevision?: { size: number; modifiedAt: number };
+}) {
   const path = expand(input.path);
-  let info;
-  try {
-    info = await stat(path);
-  } catch {
-    throw RpcError.app("not_found", `找不到文件：${path}`);
-  }
-  if (!info.isFile()) throw RpcError.app("invalid_params", `这不是文件：${path}`);
   const extension = path.split(".").pop()?.toLowerCase() ?? "";
   const image = IMAGE_TYPES[extension];
-  const base = { path, size: info.size, modifiedAt: info.mtimeMs };
-  if (image && info.size > MAX_IMAGE_FILE) {
-    const preview = await largeImagePreview(path, info.size, extension);
-    return { ...base, kind: "image" as const, mimeType: "image/webp", data: preview.toString("base64"), truncated: false };
-  }
-  // HTML is read as paged, inert source; its total size need not fit in memory. Do not relax the edit limit.
-  if (!image && info.size > MAX_TEXT_FILE && !["html", "htm"].includes(extension)) {
-    throw RpcError.app("too_large", `文件太大（${megabytes(info.size)}），暂不支持预览`);
-  }
-  const offset = image ? 0 : Math.min(input.offset ?? 0, info.size);
-  const length = image ? info.size : Math.min(info.size - offset, input.maxBytes);
-  const handle = await open(path, "r");
-  let buffer = Buffer.alloc(length);
+
+  const handle = await open(path, "r").catch(async (error: unknown) => {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "EISDIR") throw RpcError.app("invalid_params", `这不是文件：${path}`);
+    if (code === "EACCES" || code === "EPERM") {
+      const dirCheck = await stat(path).catch(() => undefined);
+      if (dirCheck?.isDirectory()) throw RpcError.app("invalid_params", `这不是文件：${path}`);
+      throw RpcError.app("forbidden", `没有权限读取：${path}`);
+    }
+    throw RpcError.app("not_found", `找不到文件：${path}`);
+  });
+
+  let buffer: Buffer;
+  let base: { path: string; size: number; modifiedAt: number };
+  let offset = 0;
   try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw RpcError.app("invalid_params", `这不是文件：${path}`);
+    base = { path, size: info.size, modifiedAt: info.mtimeMs };
+
+    const rawOffset = input.offset ?? 0;
+    const revisionMatches =
+      input.knownRevision !== undefined &&
+      info.size === input.knownRevision.size &&
+      info.mtimeMs === input.knownRevision.modifiedAt;
+
+    // Conditional revalidation: when the caller already holds chunk 0 of this exact revision,
+    // verify size limits and return `unchanged: true` without reading or re-transmitting up to 512 KB.
+    if (
+      rawOffset === 0 &&
+      revisionMatches &&
+      (image ? info.size <= MAX_THUMBNAIL_INPUT : info.size <= MAX_TEXT_FILE || ["html", "htm"].includes(extension))
+    ) {
+      return {
+        ...base,
+        kind: image ? ("image" as const) : ("text" as const),
+        ...(image ? { mimeType: info.size > MAX_IMAGE_FILE ? "image/webp" : image } : {}),
+        truncated: false,
+        unchanged: true,
+      };
+    }
+
+    if (image && info.size > MAX_IMAGE_FILE) {
+      // Close our fd before sharp opens the path so Windows file-sharing locks never interfere.
+      await handle.close();
+      const preview = await largeImagePreview(path, info.size, extension);
+      return { ...base, kind: "image" as const, mimeType: "image/webp", data: preview.toString("base64"), truncated: false };
+    }
+    // HTML is read as paged, inert source; its total size need not fit in memory. Do not relax the edit limit.
+    if (!image && info.size > MAX_TEXT_FILE && !["html", "htm"].includes(extension)) {
+      throw RpcError.app("too_large", `文件太大（${megabytes(info.size)}），暂不支持预览`);
+    }
+
+    offset = image ? 0 : Math.min(rawOffset, info.size);
+    const length = image ? info.size : Math.min(info.size - offset, input.maxBytes);
+    buffer = Buffer.alloc(length);
     // Text or not: no NUL bytes in the file's first 8 KB, wherever this part starts.
-    const head = offset === 0 ? undefined : Buffer.alloc(Math.min(8192, info.size));
+    // Skip re-reading the head when the caller already validated chunk 0 of this exact revision.
+    const needHeadProbe = !image && offset > 0 && !revisionMatches;
+    const head = needHeadProbe ? Buffer.alloc(Math.min(8192, info.size)) : undefined;
     if (head) await handle.read(head, 0, head.length, 0);
     const { bytesRead } = await handle.read(buffer, 0, length, offset);
     buffer = buffer.subarray(0, bytesRead);
     if (image) return { ...base, kind: "image" as const, data: buffer.toString("base64"), mimeType: image, truncated: false };
-    if ((head ?? buffer.subarray(0, 8192)).includes(0)) return { ...base, kind: "binary" as const, truncated: false };
+    if (!revisionMatches && (head ?? buffer.subarray(0, 8192)).includes(0)) {
+      return { ...base, kind: "binary" as const, truncated: false };
+    }
   } finally {
-    await handle.close();
+    await handle.close().catch(() => undefined);
   }
   // Don't end on half a multi-byte character: the next part starts with it.
-  const more = offset + buffer.length < info.size;
+  const more = offset + buffer.length < base.size;
   if (more) buffer = buffer.subarray(0, buffer.length - incompleteTail(buffer));
   return { ...base, kind: "text" as const, text: buffer.toString("utf8"), truncated: more, nextOffset: more ? offset + buffer.length : undefined };
 }

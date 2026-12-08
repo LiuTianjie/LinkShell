@@ -20,7 +20,7 @@ const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
 const LEADING_SLASH_WINDOWS_DRIVE_RE = /^\/+([A-Za-z]:[\\/])/;
 const LINE_HASH_RE = /^#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i;
 const TRAILING_LINE_HASH_RE = /^(.*)#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i;
-const TRAILING_COLON_LINE_RE = /^(.*?):(\d+)(?::\d+)?$/;
+const TRAILING_COLON_LINE_RE = /^(.*?):(\d+)(?::\d+)?(?:-L?(\d+)(?::\d+)?)?$/i;
 const IMAGE_EXTENSION_RE = /\.(?:png|jpe?g|gif|webp|svg|heic|heif|avif|bmp|ico)$/i;
 
 function safeDecodeURIComponent(value: string): string {
@@ -161,9 +161,15 @@ export function parseFileLink(
   if (line === undefined) {
     const colonMatch = TRAILING_COLON_LINE_RE.exec(rawPath);
     if (colonMatch && colonMatch[1] && !/^[A-Za-z]$/.test(colonMatch[1])) {
-      const parsedLine = Number(colonMatch[2]);
+      const parsedStart = Number(colonMatch[2]);
+      const parsedEnd = colonMatch[3] ? Number(colonMatch[3]) : undefined;
       rawPath = colonMatch[1];
-      if (parsedLine > 0) line = parsedLine;
+      if (parsedStart > 0 && parsedEnd && parsedEnd > 0) {
+        line = Math.min(parsedStart, parsedEnd);
+        endLine = Math.max(parsedStart, parsedEnd);
+      } else if (parsedStart > 0) {
+        line = parsedStart;
+      }
     }
   }
 
@@ -191,6 +197,28 @@ export function parseFileLink(
     ...(line !== undefined ? { line } : {}),
     ...(endLine !== undefined ? { endLine } : {}),
   };
+}
+
+/** GitHub-flavored heading slug for matching `#section-heading` Markdown links (ASCII + CJK). */
+export function slugifyMarkdownHeading(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]/gu, "")
+    .trim()
+    .replace(/\s+/g, "-");
+}
+
+/** Extracts a non-line `#heading` fragment from a link (returns `undefined` for `#L42` line anchors). */
+export function extractNonLineHashFragment(href: string): string | undefined {
+  const trimmed = href.trim();
+  const hashIdx = trimmed.indexOf("#");
+  if (hashIdx < 0) return undefined;
+  const rawHash = trimmed.slice(hashIdx);
+  if (rawHash.length <= 1 || LINE_HASH_RE.test(rawHash)) return undefined;
+  // Ignore `#` inside directory paths like `/repo/c#/app.cs` (has `/` or `\` after `#`).
+  if (/[\\/]/.test(rawHash)) return undefined;
+  return safeDecodeURIComponent(rawHash.slice(1)).trim() || undefined;
 }
 
 /** Whether a path or URL points to an image file based on its extension (ignoring query/fragment). */

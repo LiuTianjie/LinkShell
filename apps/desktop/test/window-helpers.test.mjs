@@ -92,7 +92,9 @@ test("open-in-editor never goes through a shell and accepts only the allow-liste
   assert.deepEqual(openPathPlan("darwin", "xcode", "/tmp/a b;rm -rf"), { kind: "spawn", file: "/usr/bin/open", args: ["-a", "Xcode", "--", "/tmp/a b;rm -rf"] });
   assert.deepEqual(openPathPlan("darwin", "reveal", "/tmp"), { kind: "reveal" });
   assert.deepEqual(openPathPlan("linux", "vscode", "/tmp/a b"), { kind: "url", url: "vscode://file/tmp/a%20b" });
+  assert.deepEqual(openPathPlan("darwin", "cursor", "/tmp/a b.ts", { line: 42 }), { kind: "url", url: "cursor://file/tmp/a%20b.ts:42:1" });
   assert.deepEqual(openPathPlan("win32", "vscode", "C:\\Users\\a b\\x"), { kind: "url", url: "vscode://file/C:/Users/a%20b/x" });
+  assert.deepEqual(openPathPlan("win32", "zed", "C:\\Users\\a b\\x.py", { line: 18, column: 4 }), { kind: "url", url: "zed://file/C:/Users/a%20b/x.py:18:4" });
   assert.throws(() => openPathPlan("win32", "xcode", "C:\\x"));
 });
 

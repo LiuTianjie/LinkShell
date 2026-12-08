@@ -39,6 +39,7 @@ import {
   activateInspectorTab,
   cycleInspectorTab,
   inspectorScopeKey,
+  inspectorTabsStore,
   openFileTabInInspector,
   openInspectorTab,
   requestCloseInspectorTab,
@@ -122,6 +123,20 @@ export function InspectorWorkbench({
   const activeTabItem: InspectorTabItem =
     scopeTabs.tabs.find((item) => item.id === scopeTabs.activeId) ??
     scopeTabs.tabs[0] ?? { id: "new-tab", kind: "new-tab" };
+  const drafts = useStore(inspectorTabsStore, (s) => s.drafts);
+
+  // Keep up to 6 most-recently-visited clean file tabs mounted for instant switching while
+  // bounding DOM & line-array memory if a person clicks through dozens of files in one session.
+  const recentFileTabsRef = useRef<string[]>([]);
+  if (activeTabItem.kind === "file") {
+    const prev = recentFileTabsRef.current;
+    if (prev[0] !== activeTabItem.id) {
+      recentFileTabsRef.current = [
+        activeTabItem.id,
+        ...prev.filter((id) => id !== activeTabItem.id),
+      ].slice(0, 24);
+    }
+  }
 
   const tabstripRef = useRef<HTMLDivElement | null>(null);
   const lastRouterSyncRef = useRef<{
@@ -637,8 +652,32 @@ export function InspectorWorkbench({
         </header>
 
         <div className="inspector-body">
-          {scopeTabs.tabs.map((tab) => {
+          {(() => {
+            const MAX_MOUNTED_FILE_TABS = 6;
+            const openFileIds = new Set(
+              scopeTabs.tabs.filter((t) => t.kind === "file").map((t) => t.id),
+            );
+            const mountedFileIds = new Set<string>();
+            if (activeTabItem.kind === "file") {
+              mountedFileIds.add(activeTabItem.id);
+            }
+            for (const t of scopeTabs.tabs) {
+              if (t.kind === "file" && `${scopeKey}|${t.id}` in drafts) {
+                mountedFileIds.add(t.id);
+              }
+            }
+            for (const id of recentFileTabsRef.current) {
+              if (mountedFileIds.size >= MAX_MOUNTED_FILE_TABS) break;
+              if (openFileIds.has(id)) mountedFileIds.add(id);
+            }
+            for (const t of scopeTabs.tabs) {
+              if (mountedFileIds.size >= MAX_MOUNTED_FILE_TABS) break;
+              if (t.kind === "file") mountedFileIds.add(t.id);
+            }
+            return scopeTabs.tabs.map((tab) => {
             const isSelected = tab.id === activeTabItem.id;
+            const unmountBackgroundFile =
+              tab.kind === "file" && !isSelected && !mountedFileIds.has(tab.id);
             return (
               // Keyed per scope: a tab id like "changes" exists in every session, and sharing
               // one component instance would carry drafts and commit messages across sessions.
@@ -697,19 +736,22 @@ export function InspectorWorkbench({
                       onOpenTerminalAt={handleOpenTerminalAt}
                     />
                   ) : tab.kind === "file" ? (
-                    <MemoFileViewer
-                      computerKey={computerKey}
-                      sessionId={sessionId}
-                      tabId={tab.id}
-                      connection={connection}
-                      online={online}
-                      cwd={cwd}
-                      agents={agents}
-                      filePath={tab.path ?? ""}
-                      lineSpec={tab.lineSpec}
-                      reloadNonce={tab.reloadNonce}
-                      onOpenTerminalAt={handleOpenTerminalAt}
-                    />
+                    unmountBackgroundFile ? null : (
+                      <MemoFileViewer
+                        computerKey={computerKey}
+                        sessionId={sessionId}
+                        tabId={tab.id}
+                        active={isSelected}
+                        connection={connection}
+                        online={online}
+                        cwd={cwd}
+                        agents={agents}
+                        filePath={tab.path ?? ""}
+                        lineSpec={tab.lineSpec}
+                        reloadNonce={tab.reloadNonce}
+                        onOpenTerminalAt={handleOpenTerminalAt}
+                      />
+                    )
                   ) : tab.kind === "terminal" ? (
                     <MemoTerminalPanel
                       computerKey={computerKey}
@@ -785,7 +827,8 @@ export function InspectorWorkbench({
                 </ErrorBoundary>
               </div>
             );
-          })}
+          });
+          })()}
         </div>
       </div>
     </aside>

@@ -1139,6 +1139,62 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .ls-file-tab-header__line {
+    flex-shrink: 0;
+    padding: 1px 5px;
+    border: 0;
+    border-radius: var(--ls-radius-sm, 4px);
+    background-color: var(--ls-accent-soft);
+    color: var(--ls-accent);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+  }
+
+  .ls-file-tab-header__line:hover {
+    filter: brightness(1.08);
+  }
+
+  .ls-file-find-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-bg);
+    flex-shrink: 0;
+  }
+
+  .ls-file-find-input {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    block-size: 24px;
+    padding-inline: 8px;
+    border-radius: var(--ls-radius-sm, 5px);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
+    color: var(--ls-fg);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    outline: none;
+  }
+
+  .ls-file-find-input:focus-visible {
+    border-color: var(--ls-accent);
+  }
+
+  .ls-file-find-count {
+    flex-shrink: 0;
+    min-inline-size: 46px;
+    text-align: right;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+  }
+
   .ls-file-tab-header__actions {
     display: inline-flex;
     align-items: center;
@@ -1185,6 +1241,39 @@
   .inspector-source-line[data-highlighted="true"] {
     background-color: var(--ls-accent-soft);
     box-shadow: inset 2px 0 0 var(--ls-accent);
+  }
+
+  @keyframes ls-source-jump-pulse {
+    0% {
+      background-color: color-mix(in srgb, var(--ls-accent) 30%, transparent);
+    }
+    100% {
+      background-color: var(--ls-accent-soft);
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .inspector-source-line[data-highlighted="true"][data-jump-flash="true"] {
+      animation: ls-source-jump-pulse 650ms ease-out;
+    }
+  }
+
+  .inspector-source-code .ls-search-mark[data-active-match="true"] {
+    outline: 1.5px solid var(--ls-accent);
+    border-radius: 2px;
+  }
+
+  .inspector-long-line-expand {
+    margin-inline-start: 8px;
+    padding: 0 6px;
+    border: var(--ls-hairline) solid var(--ls-border);
+    border-radius: var(--ls-radius-sm, 4px);
+    background-color: var(--ls-card);
+    color: var(--ls-accent);
+    font-family: var(--font-sans);
+    font-size: 11px;
+    line-height: 18px;
+    cursor: pointer;
   }
 
   .inspector-source-ln {

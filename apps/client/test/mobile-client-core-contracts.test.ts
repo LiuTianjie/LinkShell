@@ -20,6 +20,10 @@ import {
 
 // Lightweight RN/Expo mocks so we can directly unit-test exported pure helpers from screen/component modules.
 vi.mock("react-native-webview", () => ({ WebView: "WebView" }));
+vi.mock("expo-web-browser", () => ({
+  WebBrowserPresentationStyle: { PAGE_SHEET: "pageSheet" },
+  openBrowserAsync: vi.fn(),
+}));
 vi.mock("expo-clipboard", () => ({ setStringAsync: vi.fn() }));
 vi.mock("expo-image", () => ({ Image: "Image" }));
 vi.mock("expo-router", () => ({
@@ -372,5 +376,18 @@ describe("Mobile thick-core contracts", () => {
     // Verify composer preserves tier-based handoff detection (`tier === "handoff" && driver === "desktop"`).
     const composerSrc = readFileSync(resolve(CLIENT_ROOT, "src/components/composer.tsx"), "utf8");
     expect(composerSrc).toContain('tier === "handoff" && driver === "desktop"');
+  });
+
+  it("preserves #Lstart-Lend line ranges in mobile fileTarget and openFile navigation params", async () => {
+    const { router } = await import("expo-router");
+    const actualLinks = await vi.importActual<typeof import("../src/lib/links")>("../src/lib/links");
+    const parsed = actualLinks.fileTarget("file:///repo/infer.py#L42-L58");
+    expect(parsed).toEqual({ path: "/repo/infer.py", line: 42, endLine: 58 });
+
+    actualLinks.openFile(parsed!);
+    expect(router.push).toHaveBeenCalledWith({
+      pathname: "/file",
+      params: { path: "/repo/infer.py", line: "42", endLine: "58" },
+    });
   });
 });

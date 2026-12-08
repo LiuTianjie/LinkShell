@@ -202,6 +202,8 @@ const coreMethods = {
     params: z.object({
       path: z.string().min(1),
       app: z.enum(["default", "reveal", "cursor", "vscode", "zed", "terminal"]).optional(),
+      line: z.number().int().positive().optional(),
+      column: z.number().int().positive().optional(),
     }),
     result: z.object({ ok: z.boolean() }),
   },
@@ -687,6 +689,13 @@ const coreMethods = {
       path: z.string().min(1),
       offset: z.number().int().nonnegative().default(0),
       maxBytes: z.number().int().min(1).max(2_000_000).default(512_000),
+      /** Revision from an earlier read; skips payload transfer (`unchanged: true`) when `offset === 0` and disk matches. */
+      knownRevision: z
+        .object({
+          size: z.number().int().nonnegative(),
+          modifiedAt: z.number(),
+        })
+        .optional(),
     }),
     result: z.object({
       path: z.string(),
@@ -700,6 +709,8 @@ const coreMethods = {
       truncated: z.boolean(),
       /** Where the next part starts (pass it as `offset`). */
       nextOffset: z.number().int().optional(),
+      /** True when `knownRevision` matched on disk and payload bytes were omitted. */
+      unchanged: z.boolean().optional(),
     }),
   },
   /** Original file bytes, in bounded chunks, independently of preview limits. */

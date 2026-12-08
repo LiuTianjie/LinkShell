@@ -28,12 +28,25 @@ export function isOpenPathApp(value: unknown): value is OpenPathApp {
  * How to open `path` in `app`, never through a shell: the path is always one argv entry or a
  * URL-encoded file URL, so nothing in it can be read as a command.
  */
-export function openPathPlan(platform: NodeJS.Platform, app: OpenPathApp, path: string): OpenPathPlan {
+export function openPathPlan(
+  platform: NodeJS.Platform,
+  app: OpenPathApp,
+  path: string,
+  options?: { line?: number; column?: number },
+): OpenPathPlan {
   if (app === "default") return { kind: "default" };
   if (app === "reveal") return { kind: "reveal" };
+  const scheme = URL_SCHEMES[app];
+  const line = options?.line && Number.isInteger(options.line) && options.line > 0 ? options.line : undefined;
+  const col = line && options?.column && Number.isInteger(options.column) && options.column > 0 ? options.column : 1;
+  if (scheme && line) {
+    return {
+      kind: "url",
+      url: `${scheme}://file${pathToFileURL(path, { windows: platform === "win32" }).pathname}:${line}:${col}`,
+    };
+  }
   if (platform === "darwin") return { kind: "spawn", file: "/usr/bin/open", args: ["-a", MAC_APPS[app]!, "--", path] };
   if (app === "xcode") throw new Error("Xcode 只在 macOS 上可用");
-  const scheme = URL_SCHEMES[app];
   // Editors register a URL handler on Windows and Linux; their command-line launchers are .cmd
   // scripts on Windows, which Node can only run through a shell.
   // `platform`'s path rules, not this process's: a POSIX path must not pick up a drive letter.

@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  extractNonLineHashFragment,
   HostImageCache,
   isImagePath,
   isImageResource,
   normalizeMarkdownForDisplay,
   parentDirectory,
   parseFileLink,
+  slugifyMarkdownHeading,
   splitMarkdownImages,
 } from "../src/file-links.js";
 
@@ -64,6 +66,26 @@ describe("parseFileLink", () => {
       path: "c:/Users/dev/a.ts",
       line: 9,
     });
+    expect(parseFileLink("/repo/src/infer.py:42-58")).toEqual({
+      path: "/repo/src/infer.py",
+      line: 42,
+      endLine: 58,
+    });
+    expect(parseFileLink("C:\\repo\\src\\infer.py:42:5-58:10")).toEqual({
+      path: "C:\\repo\\src\\infer.py",
+      line: 42,
+      endLine: 58,
+    });
+  });
+
+  it("slugifies ASCII + CJK Markdown headings and extracts non-line hash fragments", () => {
+    expect(slugifyMarkdownHeading("一、协议与跨端通信层 (Wire & Host)")).toBe(
+      "一协议与跨端通信层-wire-host",
+    );
+    expect(extractNonLineHashFragment("README.md#installation")).toBe("installation");
+    expect(extractNonLineHashFragment("#一协议与跨端通信层")).toBe("一协议与跨端通信层");
+    expect(extractNonLineHashFragment("src/a.ts#L42-L50")).toBeUndefined();
+    expect(extractNonLineHashFragment("/repo/c#/app.cs")).toBeUndefined();
   });
 
   it("joins relative paths against Windows and POSIX base directories", () => {

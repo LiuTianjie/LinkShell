@@ -19,17 +19,29 @@ export function useLinkBase(): string | undefined {
 export interface FileTarget {
   path: string;
   line?: number;
+  endLine?: number;
 }
 
 /** A link that names a file on the computer, or undefined for anything else. */
 export function fileTarget(url: string, base?: string): FileTarget | undefined {
   const parsed = parseFileLink(url, base);
   if (!parsed) return undefined;
-  return parsed.line !== undefined ? { path: parsed.path, line: parsed.line } : { path: parsed.path };
+  return {
+    path: parsed.path,
+    ...(parsed.line !== undefined ? { line: parsed.line } : {}),
+    ...(parsed.endLine !== undefined ? { endLine: parsed.endLine } : {}),
+  };
 }
 
 export function openFile(target: FileTarget): void {
-  router.push({ pathname: "/file", params: { path: target.path, ...(target.line ? { line: String(target.line) } : {}) } });
+  router.push({
+    pathname: "/file",
+    params: {
+      path: target.path,
+      ...(target.line ? { line: String(target.line) } : {}),
+      ...(target.endLine ? { endLine: String(target.endLine) } : {}),
+    },
+  });
 }
 
 export function openLink(url: string, base?: string): void {

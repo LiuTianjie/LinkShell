@@ -286,7 +286,7 @@ export function openFileInInspector(
     try {
       window.dispatchEvent(
         new CustomEvent(INSPECTOR_OPEN_FILE_EVENT, {
-          detail: { computerKey, sessionId, path, line },
+          detail: { computerKey, sessionId, path, line, endLine },
         }),
       );
     } finally {
@@ -1381,6 +1381,31 @@ export function resolveFileHrefTarget(
     line: parsed.line,
     endLine: parsed.endLine,
   };
+}
+
+export function formatFileTargetTooltip(
+  target: { path: string; line?: number; endLine?: number },
+  cwd?: string,
+): string {
+  let display = target.path;
+  if (cwd) {
+    const normPath = target.path.replace(/\\/g, "/");
+    const normCwd = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (normCwd) {
+      const isWin = /^[A-Za-z]:\//.test(normPath) || /^[A-Za-z]:\//.test(normCwd);
+      const cmpPath = isWin ? normPath.toLowerCase() : normPath;
+      const cmpCwd = isWin ? normCwd.toLowerCase() : normCwd;
+      if (cmpPath.startsWith(`${cmpCwd}/`)) {
+        display = normPath.slice(normCwd.length + 1);
+      }
+    }
+  }
+  if (target.line && target.line > 0) {
+    return target.endLine && target.endLine > target.line
+      ? `${display}:${target.line}-${target.endLine}`
+      : `${display}:${target.line}`;
+  }
+  return display;
 }
 
 export function localizedValueName(

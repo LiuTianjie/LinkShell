@@ -22,7 +22,12 @@ import {
   type Connection,
 } from "@/core";
 import { CopyButton } from "@/primitives";
-import { basenameOfPath, openFileInInspector, resolveFileHrefTarget } from "./session-helpers";
+import {
+  basenameOfPath,
+  formatFileTargetTooltip,
+  openFileInInspector,
+  resolveFileHrefTarget,
+} from "./session-helpers";
 
 export const desktopHostImageCache = new HostImageCache();
 const DIRECT_IMAGE_URL = /^(?:data:image\/|https?:\/\/|blob:)/i;
@@ -341,14 +346,27 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
             <code
               role="button"
               tabIndex={0}
+              title={formatFileTargetTooltip(fileTarget, cwd)}
               style={{ cursor: "pointer" }}
               onClick={() =>
-                openFileInInspector(computerKey, sessionId, fileTarget.path, fileTarget.line)
+                openFileInInspector(
+                  computerKey,
+                  sessionId,
+                  fileTarget.path,
+                  fileTarget.line,
+                  fileTarget.endLine,
+                )
               }
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
-                  openFileInInspector(computerKey, sessionId, fileTarget.path, fileTarget.line);
+                  openFileInInspector(
+                    computerKey,
+                    sessionId,
+                    fileTarget.path,
+                    fileTarget.line,
+                    fileTarget.endLine,
+                  );
                 }
               }}
             >
@@ -388,6 +406,7 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
         return (
           <a
             href={safeHref || (fileTarget ? `file://${fileTarget.path}` : "#")}
+            title={fileTarget ? formatFileTargetTooltip(fileTarget, cwd) : undefined}
             className={fileTarget ? "ls-md-file-link" : undefined}
             onClick={(event) => {
               event.preventDefault();

@@ -1201,7 +1201,9 @@ async function openPath(params: Record<string, unknown>): Promise<{ ok: boolean 
   const targetApp = params.app ?? "default";
   if (!isAbsolute(path) || !existsSync(path)) throw new Error("这个位置已经不在了");
   if (!isOpenPathApp(targetApp)) throw new Error("不支持的打开方式");
-  const plan = openPathPlan(process.platform, targetApp, path);
+  const line = typeof params.line === "number" && Number.isInteger(params.line) && params.line > 0 ? params.line : undefined;
+  const column = typeof params.column === "number" && Number.isInteger(params.column) && params.column > 0 ? params.column : undefined;
+  const plan = openPathPlan(process.platform, targetApp, path, { line, column });
   if (plan.kind === "default") {
     const failed = await shell.openPath(path);
     if (failed) throw new Error(failed);

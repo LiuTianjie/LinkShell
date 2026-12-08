@@ -238,6 +238,14 @@ const inspectorZh = {
   dirTruncatedNote: "此文件夹内容太多，只显示前 1000 项。",
   fileChangedWhileReading: "文件在读取过程中被修改，请重新载入",
   unchangedLines: "已折叠 {count} 行未改动代码",
+  findInFile: "在文件中查找",
+  findInFilePlaceholder: "在文件中查找…",
+  previousMatch: "上一处匹配",
+  nextMatch: "下一处匹配",
+  noMatches: "无匹配",
+  expandLongLine: "展开完整行（+{rest}）",
+  downloadingProgress: "下载中 {percent}%",
+  cancelDownload: "取消下载",
 } as const;
 
 export type InspectorCopyKey = keyof typeof inspectorZh;
@@ -461,6 +469,14 @@ const inspectorEn: Record<InspectorCopyKey, string> = {
   dirTruncatedNote: "This folder has too many entries; showing the first 1000.",
   fileChangedWhileReading: "The file changed while it was being read. Reload it.",
   unchangedLines: "{count} unchanged lines",
+  findInFile: "Find in File",
+  findInFilePlaceholder: "Find in file…",
+  previousMatch: "Previous match",
+  nextMatch: "Next match",
+  noMatches: "No matches",
+  expandLongLine: "Expand full line (+{rest})",
+  downloadingProgress: "Downloading {percent}%",
+  cancelDownload: "Cancel download",
 };
 
 const inspectorJa: Record<InspectorCopyKey, string> = {
@@ -682,6 +698,14 @@ const inspectorJa: Record<InspectorCopyKey, string> = {
   dirTruncatedNote: "項目が多すぎるため先頭 1000 件のみ表示しています。",
   fileChangedWhileReading: "読み込み中にファイルが変更されました。再読み込みしてください。",
   unchangedLines: "変更のない {count} 行を折りたたみ",
+  findInFile: "ファイル内検索",
+  findInFilePlaceholder: "ファイル内を検索…",
+  previousMatch: "前の一致",
+  nextMatch: "次の一致",
+  noMatches: "一致なし",
+  expandLongLine: "行全体を表示 (+{rest})",
+  downloadingProgress: "ダウンロード中 {percent}%",
+  cancelDownload: "ダウンロードを中止",
 };
 
 const INSPECTOR_DICTS: Record<Locale, Record<InspectorCopyKey, string>> = {
