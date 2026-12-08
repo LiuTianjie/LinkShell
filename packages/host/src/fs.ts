@@ -242,7 +242,7 @@ export async function readFile(input: {
 
   let buffer: Buffer;
   let base: { path: string; size: number; modifiedAt: number };
-  let offset = 0;
+  let offset: number;
   try {
     const info = await handle.stat();
     if (!info.isFile()) throw RpcError.app("invalid_params", `这不是文件：${path}`);
