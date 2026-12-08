@@ -3,7 +3,7 @@
 ## 常规发版：先看这四步
 
 1. **定范围**：按下表选这次实际变化的发布渠道及其依赖；一次确定目标版本、tag 和提交。没改移动端就不重打 App。
-2. **构建和发布**：用下文现有脚本走对应渠道。iOS 已有签名 IPA 时，Xcode 上传登录过期可直接用本机 Transporter 交付同一包，不重打、不改构建号。
+2. **构建和发布**：用下文现有脚本走对应渠道。iOS 默认命令行上传；Xcode 提示登录过期时，先通知发布人重新登录，保留归档和 IPA，不自行切换上传方式。
 3. **官方网关**：沿用 `scripts/deploy-luma.sh`。如果 Luma 报 workflow 差异，先列出前后值；发布人已明确确认**同一差异**时直接执行，不重复询问。不要把 `--accept-workflow-change` 做成默认参数；节点、鉴权和数据卷等意外差异必须停下核对。
 4. **验收、再改下载链接**：桌面升级看实际运行的 `machine.info.hostVersion`，而不只看 App 的显示版本。网关重连逻辑未变时，核对生产 `/healthz`、在线连接数和已有 Host 的自动重连记录即可，不主动断开用户连接做实验。对应架构的远端安装包、摘要和更新源确认后再更新官网，最后清理本次临时产物。
 
@@ -290,7 +290,7 @@ iOS 正式版默认打开实时活动远程推送（`LINKSHELL_LIVE_ACTIVITY_PUS
 - 每次都是从干净的 prebuild 开始的完整构建，没有“快速”版本。
 - 在不是自己登录 shell 的环境里构建（脚本、后台任务）要补上环境变量，否则 CocoaPods / Gradle 一上来就失败：`LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 ANDROID_HOME=$HOME/Library/Android/sdk`。
 - Android release 用 Expo 模板的 `debug.keystore` 签名，和之前发布的所有版本相同，所以 APK 可以直接覆盖安装。
-- iOS 需要本机 Xcode 登录了 team `L95PYLFT86`；上传后在 App Store Connect 处理完成才会出现在 TestFlight。如果 Xcode 的上传登录过期但已有签名 IPA，可直接用已登录同一团队的 macOS Transporter 添加并交付这个包，无需重新构建或登录网页；以交付记录中的版本、构建号及内部测试状态验收。
+- iOS 需要本机 Xcode 登录了 team `L95PYLFT86`；上传后在 App Store Connect 处理完成才会出现在 TestFlight。如果 `xcodebuild` 提示 `Your session has expired`，请发布人在 Xcode → Settings → Apple Accounts 中重新登录原发布账号。待发布人确认后，核对同一版本及构建号是否已交付；若未交付，使用保留的归档继续命令行上传，不重新构建。只有发布人明确选择备用方式时才用 Transporter。
 - 本地构建会重新生成 `ios/`、`android/`（正式版）；之后跑开发版需要 `APP_VARIANT=development npx expo prebuild --clean`。
 - `vX.Y.Z` 不触发移动端构建。先完成本机归档和上传，再核对 TestFlight 处理状态、GitHub Release 的 APK/AAB 和对应 tag；只推 tag 不能算移动端发版完成。
 
