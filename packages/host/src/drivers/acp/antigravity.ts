@@ -1924,6 +1924,41 @@ interface DesktopPendingPermissionAction {
 
 type DesktopPendingAction = DesktopPendingQuestionAction | DesktopPendingPermissionAction;
 
+export type AntigravityDesktopMode = "request-review" | "auto" | "turbo";
+
+export const ANTIGRAVITY_DESKTOP_MODES: { value: AntigravityDesktopMode; name: string; description: string }[] = [
+  { value: "request-review", name: "Request Review", description: "沙箱内自动执行，敏感操作前先确认" },
+  { value: "auto", name: "Auto", description: "自动判断安全命令，高风险操作前先确认" },
+  { value: "turbo", name: "Turbo", description: "无限制全自动执行，所有操作不再询问" },
+];
+
+export function parseAntigravityDesktopMode(value: string | undefined): AntigravityDesktopMode | undefined {
+  if (!value) return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "request-review" || normalized === "auto" || normalized === "turbo") {
+    return normalized;
+  }
+  return undefined;
+}
+
+export function desktopModeFromPolicy(policy: string | undefined): AntigravityDesktopMode {
+  if (!policy) return "request-review";
+  if (/(?:eager|turbo|always_proceed)/i.test(policy)) return "turbo";
+  if (/(?:^|_)auto$/i.test(policy.trim())) return "auto";
+  return "request-review";
+}
+
+export function policyFromDesktopMode(mode: AntigravityDesktopMode): string {
+  switch (mode) {
+    case "turbo":
+      return "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER";
+    case "auto":
+      return "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO";
+    case "request-review":
+      return "CASCADE_COMMANDS_AUTO_EXECUTION_OFF";
+  }
+}
+
 interface DesktopWatcher {
   timer: ReturnType<typeof setInterval>;
   tail: TranscriptTail;
@@ -1937,6 +1972,7 @@ interface DesktopWatcher {
   transcriptPending?: PendingDesktopAskQuestion;
   resolvedStepIndices: Set<number>;
   selectedModel?: string;
+  selectedMode?: AntigravityDesktopMode;
   lastModelLabel?: string;
   goal?: SessionGoal | null;
   pendingClientMessages: { clientMessageId: string; texts: string[]; confirm?: () => void }[];
@@ -2358,6 +2394,7 @@ export class AntigravityDriver extends AcpDriver {
         permissions: true,
         images: true,
         models: true,
+        modes: true,
       };
       this.current = { installed: true, version: desktop.version };
       if (!this.desktopSummaryTimer) {
@@ -2558,11 +2595,53 @@ export class AntigravityDriver extends AcpDriver {
    * server, cached) and the model a new conversation gets, chosen as
    * createSession chooses it. Through ACP: what the latest session was told.
    */
-  override async listModels(): Promise<{ models: { value: string; name: string; description?: string }[]; current?: string }> {
+  override async listModels(): Promise<{
+    models: { value: string; name: string; description?: string }[];
+    current?: string;
+    config?: SessionConfigOption[];
+  }> {
     if (!this.desktopMode) return super.listModels();
     const models = await this.loadDesktopModels();
-    if (models.length === 0) return { models: [] };
-    return { models, current: (await this.resolveSessionModel("", models))?.value };
+    const conn = await this.languageServer();
+    const mode = await this.resolveSessionMode("", conn);
+    const config: SessionConfigOption[] = [this.desktopModeOption(mode)];
+    if (models.length === 0) return { models: [], config };
+    return { models, current: (await this.resolveSessionModel("", models))?.value, config };
+  }
+
+  private desktopModeOption(current: AntigravityDesktopMode): SessionConfigOption {
+    return {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      current,
+      values: ANTIGRAVITY_DESKTOP_MODES.map((entry) => ({ ...entry })),
+    };
+  }
+
+  private persistedDesktopMode(nativeId: string): AntigravityDesktopMode | undefined {
+    const watcher = nativeId ? this.desktopWatchers.get(nativeId) : undefined;
+    if (watcher?.selectedMode) return watcher.selectedMode;
+    if (!nativeId) return undefined;
+    return parseAntigravityDesktopMode(this.host?.state(this.id, nativeId).get("agy-selected-mode") ?? undefined);
+  }
+
+  private async resolveSessionMode(
+    nativeId: string,
+    conn?: LanguageServerConnection,
+    explicitMode?: AntigravityDesktopMode,
+  ): Promise<AntigravityDesktopMode> {
+    if (explicitMode) return explicitMode;
+    const saved = this.persistedDesktopMode(nativeId);
+    if (saved) return saved;
+    const activeConn = conn ?? (await this.languageServer());
+    if (activeConn) {
+      const inherited = await this.inheritedSettings(activeConn, nativeId);
+      if (inherited.autoExecutionPolicy) {
+        return desktopModeFromPolicy(inherited.autoExecutionPolicy);
+      }
+    }
+    return "request-review";
   }
 
   private async loadDesktopModels(): Promise<{ value: string; name: string; description?: string }[]> {
@@ -2789,7 +2868,11 @@ export class AntigravityDriver extends AcpDriver {
     }
   }
 
-  private async emitDesktopConfig(nativeId: string, selectedModel?: string): Promise<void> {
+  private async emitDesktopConfig(
+    nativeId: string,
+    selectedModel?: string,
+    selectedMode?: AntigravityDesktopMode,
+  ): Promise<void> {
     const models = await this.loadDesktopModels();
     const conn = await this.languageServer();
     let commands: { name: string; description: string; hint?: string }[] = ANTIGRAVITY_DESKTOP_COMMANDS;
@@ -2806,18 +2889,25 @@ export class AntigravityDriver extends AcpDriver {
       }
     }
     this.host?.update(this.id, nativeId, { sessionUpdate: "available_commands_update", availableCommands: commands });
-    if (!matched) return;
+    const mode = await this.resolveSessionMode(nativeId, conn, selectedMode);
     const options: SessionConfigOption[] = [
-      {
-        id: "model",
-        name: "Model",
-        category: "model",
-        current: matched.value,
-        values: models,
-      },
+      ...(matched
+        ? [
+            {
+              id: "model",
+              name: "Model",
+              category: "model" as const,
+              current: matched.value,
+              values: models,
+            },
+          ]
+        : []),
+      this.desktopModeOption(mode),
     ];
     this.host?.update(this.id, nativeId, { sessionUpdate: "ls_config", options });
-    this.host?.update(this.id, nativeId, { sessionUpdate: "session_info_update", model: matched.name });
+    if (matched) {
+      this.host?.update(this.id, nativeId, { sessionUpdate: "session_info_update", model: matched.name });
+    }
   }
 
   private emitDesktopPendingAction(nativeId: string, watcher: DesktopWatcher, action: DesktopPendingAction): void {
@@ -3010,6 +3100,18 @@ export class AntigravityDriver extends AcpDriver {
       }
 
       if (foundAction) {
+        if (foundAction.kind === "permission" && this.persistedDesktopMode(nativeId) === "turbo" && conn) {
+          try {
+            await this.submitDesktopPermissionInteraction(conn, nativeId, foundAction, true);
+            watcher.resolvedStepIndices.add(foundAction.stepIndex);
+            if (watcher.pendingAction?.requestId === foundAction.requestId) {
+              this.clearDesktopPendingAction(nativeId, watcher, { optionId: "allow" });
+            }
+            return;
+          } catch {
+            // Fall back to surfacing the permission prompt if automatic approval fails.
+          }
+        }
         if (watcher.pendingAction?.requestId !== foundAction.requestId) {
           if (watcher.pendingAction) {
             this.clearDesktopPendingAction(nativeId, watcher);
@@ -3231,6 +3333,9 @@ export class AntigravityDriver extends AcpDriver {
       transcriptPending: initial?.pendingAskQuestion,
       resolvedStepIndices: existing?.resolvedStepIndices ?? new Set<number>(),
       selectedModel: existing?.selectedModel ?? this.host?.state(this.id, nativeId).get("agy-selected-model") ?? undefined,
+      selectedMode:
+        existing?.selectedMode ??
+        parseAntigravityDesktopMode(this.host?.state(this.id, nativeId).get("agy-selected-mode") ?? undefined),
       lastModelLabel: state.lastModelLabel ?? existing?.lastModelLabel,
       goal: initial ? state.goal : existing?.goal,
       pendingClientMessages: existing?.pendingClientMessages ?? [],
@@ -3458,6 +3563,39 @@ export class AntigravityDriver extends AcpDriver {
     await super.answerQuestion(nativeId, requestId, answers);
   }
 
+  private async submitDesktopPermissionInteraction(
+    conn: LanguageServerConnection,
+    nativeId: string,
+    pending: DesktopPendingPermissionAction,
+    allow: boolean,
+  ): Promise<void> {
+    const interactionPayload: Record<string, unknown> = {
+      trajectoryId: pending.trajectoryId,
+      stepIndex: pending.stepIndex,
+    };
+    if (pending.interactionType === "runCommand") {
+      interactionPayload.runCommand = {
+        confirm: allow,
+        proposedCommandLine: pending.proposedCommandLine ?? "",
+        submittedCommandLine: pending.proposedCommandLine ?? "",
+      };
+    } else if (pending.interactionType === "filePermission") {
+      interactionPayload.filePermission = {
+        allow,
+        ...(pending.absolutePathUri ? { absolutePathUri: pending.absolutePathUri } : {}),
+      };
+    } else if (pending.interactionType === "permission") {
+      interactionPayload.permission = { allow };
+    } else {
+      interactionPayload[pending.interactionType] = { confirm: allow };
+    }
+
+    await callLanguageServer(conn, "HandleCascadeUserInteraction", {
+      cascadeId: nativeId,
+      interaction: interactionPayload,
+    });
+  }
+
   override async respondPermission(
     nativeId: string,
     requestId: string,
@@ -3493,31 +3631,7 @@ export class AntigravityDriver extends AcpDriver {
       }
 
       const allow = optionId !== "reject" && optionId !== "cancel";
-      const interactionPayload: Record<string, unknown> = {
-        trajectoryId: pending.trajectoryId,
-        stepIndex: pending.stepIndex,
-      };
-      if (pending.interactionType === "runCommand") {
-        interactionPayload.runCommand = {
-          confirm: allow,
-          proposedCommandLine: pending.proposedCommandLine ?? "",
-          submittedCommandLine: pending.proposedCommandLine ?? "",
-        };
-      } else if (pending.interactionType === "filePermission") {
-        interactionPayload.filePermission = {
-          allow,
-          ...(pending.absolutePathUri ? { absolutePathUri: pending.absolutePathUri } : {}),
-        };
-      } else if (pending.interactionType === "permission") {
-        interactionPayload.permission = { allow };
-      } else {
-        interactionPayload[pending.interactionType] = { confirm: allow };
-      }
-
-      await callLanguageServer(conn, "HandleCascadeUserInteraction", {
-        cascadeId: nativeId,
-        interaction: interactionPayload,
-      });
+      await this.submitDesktopPermissionInteraction(conn, nativeId, pending, allow);
       this.clearDesktopPendingAction(nativeId, watcher, { optionId });
       return;
     }
@@ -3745,6 +3859,11 @@ export class AntigravityDriver extends AcpDriver {
 
     const planModel = await this.resolvePlanModelEnum(conn, nativeId, watcher.selectedModel);
     const inherited = await this.inheritedSettings(conn, nativeId);
+    const explicitMode = this.persistedDesktopMode(nativeId);
+    if (explicitMode) watcher.selectedMode = explicitMode;
+    const autoExecutionPolicy = explicitMode
+      ? policyFromDesktopMode(explicitMode)
+      : inherited.autoExecutionPolicy;
 
     // A known command goes as the desktop sends it (a slash-command item), so the agent gets its instructions.
     const items: Record<string, unknown>[] = [];
@@ -3789,8 +3908,8 @@ export class AntigravityDriver extends AcpDriver {
       cascadeConfig: {
         plannerConfig: {
           supportsLatexRendering: true,
-          ...(inherited.autoExecutionPolicy
-            ? { toolConfig: { runCommand: { autoCommandConfig: { autoExecutionPolicy: inherited.autoExecutionPolicy } } } }
+          ...(autoExecutionPolicy
+            ? { toolConfig: { runCommand: { autoCommandConfig: { autoExecutionPolicy } } } }
             : {}),
           planModel,
           useAiCredits: inherited.useAiCredits ?? false,
@@ -3901,12 +4020,35 @@ export class AntigravityDriver extends AcpDriver {
 
   override async setConfig(nativeId: string, optionId: string, value: string): Promise<void> {
     if (this.isDesktopSession(nativeId)) {
-      if (optionId !== "model") throw RpcError.app("not_supported", `Antigravity 暂不支持设置 ${optionId}`);
-      const watcher = this.desktopWatchers.get(nativeId);
-      if (watcher) watcher.selectedModel = value;
-      this.host?.state(this.id, nativeId).set("agy-selected-model", value);
-      await this.emitDesktopConfig(nativeId, value);
-      return;
+      if (optionId === "model") {
+        const watcher = this.desktopWatchers.get(nativeId);
+        if (watcher) watcher.selectedModel = value;
+        this.host?.state(this.id, nativeId).set("agy-selected-model", value);
+        await this.emitDesktopConfig(nativeId, value);
+        return;
+      }
+      if (optionId === "mode") {
+        const mode = parseAntigravityDesktopMode(value);
+        if (!mode) throw RpcError.app("invalid_params", `未知的权限模式：${value}`);
+        const watcher = this.desktopWatchers.get(nativeId);
+        if (watcher) watcher.selectedMode = mode;
+        this.host?.state(this.id, nativeId).set("agy-selected-mode", mode);
+        await this.emitDesktopConfig(nativeId, undefined, mode);
+        if (mode === "turbo" && watcher?.pendingAction?.kind === "permission") {
+          const conn = await this.languageServer();
+          if (conn) {
+            await this.submitDesktopPermissionInteraction(conn, nativeId, watcher.pendingAction, true)
+              .then(() => {
+                if (watcher.pendingAction?.kind === "permission") {
+                  this.clearDesktopPendingAction(nativeId, watcher, { optionId: "allow" });
+                }
+              })
+              .catch(() => {});
+          }
+        }
+        return;
+      }
+      throw RpcError.app("not_supported", `Antigravity 暂不支持设置 ${optionId}`);
     }
     await super.setConfig(nativeId, optionId, value);
   }

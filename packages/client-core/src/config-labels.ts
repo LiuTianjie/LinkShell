@@ -42,7 +42,10 @@ const GENERIC_VALUE_LABELS: Record<string, Copy> = {
   "full access": { zh: "完全访问", en: "Full Access", ja: "フルアクセス" },
   "full-access": { zh: "完全访问", en: "Full Access", ja: "フルアクセス" },
   "accept edits": { zh: "自动接受编辑", en: "Accept Edits", ja: "編集を自動承認" },
+  "accept-edits": { zh: "自动接受编辑", en: "Accept Edits", ja: "編集を自動承認" },
   acceptedits: { zh: "自动接受编辑", en: "Accept Edits", ja: "編集を自動承認" },
+  "request review": { zh: "请求审查", en: "Request Review", ja: "確認を求める" },
+  "request-review": { zh: "请求审查", en: "Request Review", ja: "確認を求める" },
   "bypass permissions": { zh: "跳过所有确认", en: "Bypass Permissions", ja: "すべての確認をスキップ" },
   bypasspermissions: { zh: "跳过所有确认", en: "Bypass Permissions", ja: "すべての確認をスキップ" },
   dontask: { zh: "不询问", en: "Don't Ask", ja: "確認しない" },
@@ -51,6 +54,7 @@ const GENERIC_VALUE_LABELS: Record<string, Copy> = {
   "auto edit": { zh: "自动编辑", en: "Auto Edit", ja: "自動編集" },
   autoedit: { zh: "自动编辑", en: "Auto Edit", ja: "自動編集" },
   yolo: { zh: "全部自动批准", en: "Auto-Approve All", ja: "すべて自動承認" },
+  turbo: { zh: "Turbo", en: "Turbo", ja: "Turbo" },
 };
 
 /**
@@ -73,6 +77,22 @@ const SCOPED_VALUE_LABELS: Record<string, Record<string, ScopedLabelEntry>> = {
         zh: "文件修改直接接受，命令仍会询问",
         en: "Auto-accept file edits; commands still ask",
         ja: "ファイル編集を自動承認し、コマンド実行は確認します",
+      },
+    },
+    "accept-edits": {
+      name: { zh: "自动接受编辑", en: "Accept Edits", ja: "編集を自動承認" },
+      hint: {
+        zh: "文件修改直接接受，命令仍会询问",
+        en: "Auto-accept file edits; commands still ask",
+        ja: "ファイル編集を自動承認し、コマンド実行は確認します",
+      },
+    },
+    "request-review": {
+      name: { zh: "请求审查", en: "Request Review", ja: "確認を求める" },
+      hint: {
+        zh: "沙箱内自动执行，敏感操作前先问你",
+        en: "Run in sandbox; ask before sensitive operations",
+        ja: "サンドボックス内で実行し、重要な操作前に確認します",
       },
     },
     plan: {
@@ -116,6 +136,14 @@ const SCOPED_VALUE_LABELS: Record<string, Record<string, ScopedLabelEntry>> = {
         zh: "所有操作都不再询问",
         en: "Approve all actions without asking",
         ja: "すべての操作を確認なしで承認します",
+      },
+    },
+    turbo: {
+      name: { zh: "Turbo", en: "Turbo", ja: "Turbo" },
+      hint: {
+        zh: "无限制全自动执行，所有操作不再询问",
+        en: "Run all commands and edits without restrictions or prompts",
+        ja: "制限や確認なしですべての操作を自動実行します",
       },
     },
   },
@@ -360,5 +388,5 @@ export function formatComposerConfigSummary(
 
 /** True when a permission mode bypasses approval prompts and warrants warning styling. */
 export function isRiskyConfigValue(value: string): boolean {
-  return value === "full-access" || value === "bypassPermissions" || value === "dontAsk" || value === "yolo";
+  return value === "full-access" || value === "bypassPermissions" || value === "dontAsk" || value === "yolo" || value === "turbo";
 }

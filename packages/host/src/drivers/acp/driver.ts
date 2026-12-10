@@ -54,8 +54,8 @@ import {
   type SourcedConfigOption,
 } from "./mapper.js";
 
-/** Permission modes whose point is not to be asked (Claude's bypass, Gemini's and Qwen's yolo, TRAE's bypass_permissions). */
-const NO_ASK_MODES = new Set(["bypassPermissions", "bypass_permissions", "yolo"]);
+/** Permission modes whose point is not to be asked (Claude's bypass, Gemini's and Qwen's yolo, TRAE's bypass_permissions, AGY's turbo). */
+const NO_ASK_MODES = new Set(["bypassPermissions", "bypass_permissions", "yolo", "turbo"]);
 
 export interface AcpLaunchCandidate {
   command: string;
@@ -125,7 +125,14 @@ export interface AcpSessionState {
   /** session/prompt requests in flight; with steering, a turn spans several. */
   inflight: number;
   queue: PendingPrompt[];
-  permissions: Map<string, { rpcId: RpcId; resolve: (outcome: unknown) => void }>;
+  permissions: Map<
+    string,
+    {
+      rpcId: RpcId;
+      options: { optionId: string; name: string; kind?: string }[];
+      resolve: (outcome: unknown) => void;
+    }
+  >;
   /** Keep the native response adapter until the user answers or the agent cancels the request. */
   questions: Map<string, { rpcId: RpcId; request: AcpQuestionRequest; resolve: (response: unknown) => void }>;
   /** Cursor's documented question extension omits sessionId; tool calls provide its routing context. */
@@ -623,7 +630,7 @@ export class AcpDriver implements AgentDriver {
     this.signedOut = undefined;
     const state = this.stateFor(response.sessionId, options.cwd);
     state.loaded = true;
-    state.config = toConfigOptions(response);
+    state.config = this.normalizeSessionConfig(response.sessionId, toConfigOptions(response));
     this.rememberModels(state.config, true);
     this.sessionCommands(state, response);
     if (options.model) {
@@ -641,8 +648,8 @@ export class AcpDriver implements AgentDriver {
 
   async attach(nativeId: string, context: AttachContext): Promise<HistoryItem[]> {
     // Lazy agents have no capabilities until initialize has completed.
-    await this.ensureStarted();
-    if (!this.connection?.alive) throw this.unavailableError(`${this.label} 尚未启动`);
+    const connection = await this.ensureSessionConnection(nativeId);
+    if (!connection?.alive) throw this.unavailableError(`${this.label} 尚未启动`);
     const state = this.stateFor(nativeId, context.cwd);
     if (state.loaded) {
       this.emitConfig(nativeId, state);
@@ -651,7 +658,7 @@ export class AcpDriver implements AgentDriver {
       return [];
     }
     this.restoreMessageAliases(nativeId, state);
-    const historyBehavior = this.acpBehavior.history;
+    const historyBehavior = acpBehavior(this.spec.tier, connection.initializeResult).history;
     let history: HistoryItem[] = [];
     state.config = []; state.commands = undefined;
     if (historyBehavior === "load-replay" || historyBehavior === "resume-replay") {
@@ -663,7 +670,9 @@ export class AcpDriver implements AgentDriver {
           ...await this.sessionParameters(context.cwd, state.settings),
           ...(historyBehavior === "resume-replay" ? { replayFrom: { type: "start" } } : {}),
         });
-        if (response.configOptions !== undefined || response.modes !== undefined || response.models !== undefined) state.config = this.mergeConfig(state, toConfigOptions(response));
+        if (response.configOptions !== undefined || response.modes !== undefined || response.models !== undefined) {
+          state.config = this.normalizeSessionConfig(nativeId, this.mergeConfig(state, toConfigOptions(response)));
+        }
         this.sessionCommands(state, response);
         state.tracker = new AcpItemTracker();
         const unfinished: SessionUpdate[] = [];
@@ -677,7 +686,7 @@ export class AcpDriver implements AgentDriver {
         sessionId: nativeId,
         ...await this.sessionParameters(context.cwd, state.settings),
       });
-      state.config = toConfigOptions(response);
+      state.config = this.normalizeSessionConfig(nativeId, toConfigOptions(response));
       this.sessionCommands(state, response);
       history.push({
         itemId: "linkshell:acp-history-unavailable",
@@ -814,7 +823,8 @@ export class AcpDriver implements AgentDriver {
     for (const entry of dropped) this.host?.releaseClientMessage?.(this.id, nativeId, entry.clientMessageId);
     this.reportQueue(nativeId, state);
     this.cancelPermissions(state);
-    if (!this.connection?.alive) {
+    const connection = this.connectionForSession(nativeId);
+    if (!connection?.alive) {
       if (state.turnActive) {
         state.inflight = 0;
         this.finishTurn(nativeId, state, "cancelled");
@@ -825,7 +835,7 @@ export class AcpDriver implements AgentDriver {
       state.cancelling = true;
       this.armCancelRecovery(nativeId, state);
     }
-    this.connection.notify("session/cancel", { sessionId: nativeId });
+    connection.notify("session/cancel", { sessionId: nativeId });
   }
 
   async cancelSubagent(nativeId: string, childId: string): Promise<void> {
@@ -837,7 +847,7 @@ export class AcpDriver implements AgentDriver {
       const targetState = this.sessions.get(targetId);
       if (targetState) this.cancelPermissions(targetState, "cancelled");
     }
-    this.connection?.notify("session/cancel", { sessionId: childId });
+    (this.connectionForSession(childId) ?? this.connectionForSession(nativeId))?.notify("session/cancel", { sessionId: childId });
   }
 
   private collectSessionSubtree(rootId: string): string[] {
@@ -869,14 +879,15 @@ export class AcpDriver implements AgentDriver {
       return;
     }
     this.cancelPermissions(state);
-    if (!this.connection?.alive) {
+    const connection = this.connectionForSession(nativeId);
+    if (!connection?.alive) {
       state.inflight = 0;
       this.finishTurn(nativeId, state, "cancelled");
       return;
     }
     state.cancelling = true;
     this.armCancelRecovery(nativeId, state);
-    this.connection.notify("session/cancel", { sessionId: nativeId });
+    connection.notify("session/cancel", { sessionId: nativeId });
   }
 
   async respondPermission(nativeId: string, requestId: string, optionId: string): Promise<void> {
@@ -913,11 +924,12 @@ export class AcpDriver implements AgentDriver {
     } else if (option.source === "models") {
       await this.rpc("session/set_model", { sessionId: nativeId, modelId: value });
     } else {
+      const connection = this.connectionForSession(nativeId);
       const response = await this.rpc<Record<string, unknown>>("session/set_config_option", {
-        sessionId: nativeId, configId: optionId, ...(option.type === "boolean" ? { type: "boolean", value: value === "on" } : { ...(this.connection?.protocolVersion === 2 ? { type: "id" } : {}), value }),
+        sessionId: nativeId, configId: optionId, ...(option.type === "boolean" ? { type: "boolean", value: value === "on" } : { ...(connection?.protocolVersion === 2 ? { type: "id" } : {}), value }),
       });
       if (Array.isArray(response.configOptions)) {
-        state.config = this.mergeConfig(state, toConfigOptions(response));
+        state.config = this.normalizeSessionConfig(nativeId, this.mergeConfig(state, toConfigOptions(response)));
         this.emitConfig(nativeId, state);
         return;
       }
@@ -975,7 +987,10 @@ export class AcpDriver implements AgentDriver {
     return this.booting;
   }
 
-  protected async boot(): Promise<void> {
+  protected createConnection(options?: {
+    extraArgs?: string[];
+    onExit?: (reason: string) => void;
+  }): AcpConnection {
     const settings = this.settings();
     const remote = this.spec.transport === "http" || this.spec.transport === "websocket";
     const headers: Record<string, string> = {};
@@ -984,9 +999,9 @@ export class AcpDriver implements AgentDriver {
       if (value) headers[key] = value;
     }
     const launch = this.resolvedLaunch ?? this.spec;
-    const connection = new AcpConnection({
+    return new AcpConnection({
       command: launch.command,
-      args: launch.args,
+      args: [...launch.args, ...(options?.extraArgs ?? [])],
       env: this.env,
       protocolVersion: settings.protocolVersion,
       experimental: settings.experimental,
@@ -1007,8 +1022,41 @@ export class AcpDriver implements AgentDriver {
         }
       },
       onStdoutLine: (line) => this.onStdoutLine(line),
-      onExit: (reason) => this.onExit(reason),
+      onExit: (reason) => (options?.onExit ? options.onExit(reason) : this.onExit(reason)),
     });
+  }
+
+  protected connectionForSession(_sessionId?: string): AcpConnection | undefined {
+    return this.connection;
+  }
+
+  protected async ensureSessionConnection(sessionId?: string): Promise<AcpConnection | undefined> {
+    if (!this.stopped && this.current.installed) await this.ensureStarted();
+    return this.connectionForSession(sessionId);
+  }
+
+  protected normalizeSessionConfig(_nativeId: string, config: SourcedConfigOption[]): SourcedConfigOption[] {
+    return config;
+  }
+
+  protected autoPermissionOption(
+    _sessionId: string,
+    _options: { optionId: string; name: string; kind?: string }[],
+    _params: unknown,
+  ): string | undefined {
+    return undefined;
+  }
+
+  protected onTurnFinished(_nativeId: string, _state: AcpSessionState): void {
+    // Subclasses can react when an active turn settles.
+  }
+
+  protected beforeSendPrompt(_nativeId: string, _state: AcpSessionState): Promise<void> | void {
+    // Subclasses return a Promise only when a deferred connection/mode transition is pending.
+  }
+
+  protected async boot(): Promise<void> {
+    const connection = this.createConnection();
     this.connection = connection;
     try {
       const init = await connection.start();
@@ -1069,17 +1117,9 @@ export class AcpDriver implements AgentDriver {
     }, delay);
   }
 
-  private onExit(reason: string): void {
-    if (this.stopped) return;
-    this.host?.log(`[${this.id}] ${reason}`);
-    for (const controller of this.serviceRequests.values()) controller.abort();
-    this.serviceRequests.clear(); this.terminalCalls.clear();
-    void this.services.close();
-    void this.mcp.close();
-    void this.edits.close();
-    for (const id of [...this.interactions.keys()]) this.resolveInteraction(id, "cancel");
+  protected teardownConnectionSessions(connection: AcpConnection | undefined): void {
     for (const [nativeId, state] of this.sessions) {
-      if (!state.loaded) continue;
+      if (!state.loaded || this.connectionForSession(nativeId) !== connection) continue;
       clearTimeout(state.cancelTimer);
       state.cancelTimer = undefined;
       state.loaded = false;
@@ -1100,6 +1140,33 @@ export class AcpDriver implements AgentDriver {
       this.host?.update(this.id, nativeId, { sessionUpdate: "ls_status", state: "offline" });
       this.host?.detached(this.id, nativeId);
     }
+  }
+
+  protected approvePendingPermissions(
+    nativeId: string,
+    pick: (options: { optionId: string; name: string; kind?: string }[]) => string | undefined,
+  ): void {
+    const state = this.sessions.get(nativeId);
+    if (!state || state.permissions.size === 0) return;
+    for (const [requestId, pending] of [...state.permissions.entries()]) {
+      const optionId = pick(pending.options);
+      if (!optionId) continue;
+      state.permissions.delete(requestId);
+      pending.resolve({ outcome: { outcome: "selected", optionId } });
+      this.publish(nativeId, { sessionUpdate: "ls_permission_resolved", requestId, optionId });
+    }
+  }
+
+  private onExit(reason: string): void {
+    if (this.stopped) return;
+    this.host?.log(`[${this.id}] ${reason}`);
+    for (const controller of this.serviceRequests.values()) controller.abort();
+    this.serviceRequests.clear(); this.terminalCalls.clear();
+    void this.services.close();
+    void this.mcp.close();
+    void this.edits.close();
+    for (const id of [...this.interactions.keys()]) this.resolveInteraction(id, "cancel");
+    this.teardownConnectionSessions(this.connection);
     this.current = { installed: true, version: this.current.version, problem: `${this.label} 正在重启` };
     this.scheduleRestart();
   }
@@ -1181,7 +1248,7 @@ export class AcpDriver implements AgentDriver {
     if (update?.sessionUpdate === "available_commands_update") state.commands = update;
   }
 
-  private mergeConfig(state: AcpSessionState, options: SourcedConfigOption[]): SourcedConfigOption[] {
+  protected mergeConfig(state: AcpSessionState, options: SourcedConfigOption[]): SourcedConfigOption[] {
     return [...options, ...state.config.filter((option) => option.source !== "configOptions" && !options.some((next) => next.id === option.id || next.category === option.category))];
   }
 
@@ -1268,7 +1335,7 @@ export class AcpDriver implements AgentDriver {
       return;
     }
     const state = this.sessions.get(sessionId);
-    const version = this.connection?.protocolVersion ?? 1;
+    const version = this.connectionForSession(sessionId)?.protocolVersion ?? 1;
     if (record?.sessionUpdate === "subagent_update" && (version === 2 || this.settings().experimental)) { this.subagentUpdate(sessionId, raw); return; }
     if (this.acpBehavior.turnCompletion === "state-update" && state && record?.sessionUpdate === "state_update") {
       const status = raw as {
@@ -1339,16 +1406,19 @@ export class AcpDriver implements AgentDriver {
     if (update.sessionUpdate === "current_mode_update" && state) {
       const mode = state.config.find((option) => option.category === "mode");
       if (mode) { mode.current = update.currentModeId; state.modeRevision += 1; }
+      state.config = this.normalizeSessionConfig(sessionId, state.config);
+      const normalizedMode = state.config.find((option) => option.category === "mode");
+      if (normalizedMode) update = { ...update, currentModeId: normalizedMode.current };
     }
     if (update.sessionUpdate === "ls_config" && state) {
-      state.config = this.mergeConfig(state, update.options.map((option) => ({ ...option, source: "configOptions" as const })));
+      state.config = this.normalizeSessionConfig(sessionId, this.mergeConfig(state, update.options.map((option) => ({ ...option, source: "configOptions" as const }))));
       this.noteCapabilities(state.config);
       update = { ...update, options: state.config.map(({ source: _source, ...option }) => option) };
     }
     if (update.sessionUpdate === "available_commands_update" && state) state.commands = update;
     if (state?.replaying) { state.replaying.push(update); return; }
     this.emit(sessionId, update);
-    if (this.connection?.protocolVersion !== 2 && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) {
+    if (this.connectionForSession(sessionId)?.protocolVersion !== 2 && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) {
       for (const content of update.content ?? []) {
         if (content.type !== "terminal") continue;
         const key = `${sessionId}\n${content.terminalId}`;
@@ -1368,12 +1438,14 @@ export class AcpDriver implements AgentDriver {
       return this.mcp.request(params, controller.signal).finally(() => this.serviceRequests.delete(id));
     }
     if (method.startsWith("fs/") || method.startsWith("terminal/")) {
-      const services = this.connection?.advertisedClientServices;
+      const reqSessionId = (params as { sessionId?: unknown } | undefined)?.sessionId;
+      const conn = (typeof reqSessionId === "string" ? this.connectionForSession(reqSessionId) : undefined) ?? this.connection;
+      const services = conn?.advertisedClientServices;
       const allowed = method.startsWith("fs/") ? services?.fs === true : services?.terminal === true;
       if (!allowed) {
         throw new RpcError(
           -32601,
-          `LinkShell does not advertise ${method} for ACP v${this.connection?.effectiveProtocolVersion ?? 2}`,
+          `LinkShell does not advertise ${method} for ACP v${conn?.effectiveProtocolVersion ?? 2}`,
         );
       }
       const controller = new AbortController(); this.serviceRequests.set(id, controller);
@@ -1396,6 +1468,10 @@ export class AcpDriver implements AgentDriver {
       }
       return { outcome: { outcome: "cancelled" } };
     }
+    const autoOptionId = this.autoPermissionOption(sessionId as string, mapped.update.options, params);
+    if (autoOptionId) {
+      return { outcome: { outcome: "selected", optionId: autoOptionId } };
+    }
     // Asked although the session is in a mode that shouldn't ask: the agent
     // decided this one is exempt. Said, or the mode looks like it didn't take.
     const mode = state.config.find((option) => option.category === "mode")?.current;
@@ -1403,7 +1479,7 @@ export class AcpDriver implements AgentDriver {
       ? { ...mapped.update, detail: [mapped.update.detail, this.exemptNote()].filter(Boolean).join("\n\n") }
       : mapped.update;
     return new Promise((resolve) => {
-      state.permissions.set(requestId, { rpcId: id, resolve });
+      state.permissions.set(requestId, { rpcId: id, options: mapped.update.options, resolve });
       this.closeMessage(sessionId as string);
       this.publish(sessionId as string, update);
     });
@@ -1532,6 +1608,8 @@ export class AcpDriver implements AgentDriver {
     const completion = this.acpBehavior.turnCompletion;
     let stopReason: StopReason | undefined;
     try {
+      const prep = state.inflight === 1 ? this.beforeSendPrompt(nativeId, state) : undefined;
+      if (prep) await prep;
       const result = await this.rpc<{ stopReason?: unknown; messageId?: string; usage?: unknown }>("session/prompt", { sessionId: nativeId, prompt }, 0);
       if (state.turnGen !== turnGen) return;
       if (completion === "state-update") {
@@ -1594,6 +1672,7 @@ export class AcpDriver implements AgentDriver {
     state.toolCalls.clear();
     this.cancelPermissions(state);
     this.emit(nativeId, { sessionUpdate: "ls_turn", state: "ended", stopReason });
+    this.onTurnFinished(nativeId, state);
     const next = state.queue.shift();
     if (next) this.reportQueue(nativeId, state);
     if (next && state.loaded) this.startTurn(nativeId, state, next.content, next.clientMessageId, next.context);
@@ -1659,11 +1738,17 @@ export class AcpDriver implements AgentDriver {
   }
 
   protected async rpc<T = unknown>(method: string, params: unknown, timeoutMs?: number): Promise<T> {
-    if (!this.stopped && this.current.installed) await this.ensureStarted();
-    if (!this.connection?.alive) {
+    const sessionId =
+      params && typeof params === "object" && typeof (params as { sessionId?: unknown }).sessionId === "string"
+        ? (params as { sessionId: string }).sessionId
+        : undefined;
+    let connection = this.connectionForSession(sessionId);
+    if (!connection?.alive) {
+      connection = await this.ensureSessionConnection(sessionId);
+    }
+    if (!connection?.alive) {
       throw this.unavailableError(`${this.label} 没有在运行`);
     }
-    const connection = this.connection;
     const opensSession = ["session/new", "session/load", "session/resume", "session/fork"].includes(method);
     const serverIds = opensSession ? ((params as { mcpServers?: { type?: string; serverId?: string }[] }).mcpServers ?? []).flatMap((server) => server.type === "acp" && server.serverId ? [server.serverId] : []) : [];
     let succeeded = false;

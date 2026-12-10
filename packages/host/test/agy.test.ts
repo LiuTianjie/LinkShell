@@ -3,8 +3,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AgyDriver, agySpec, parseAgyModelsOutput } from "../src/drivers/acp/agy.js";
-import { AntigravityDriver, parseAntigravityTranscript } from "../src/drivers/acp/antigravity.js";
+import {
+  AGY_SKIP_PERMISSIONS_FLAG,
+  AGY_TURBO_MODE,
+  AgyDriver,
+  agySpec,
+  parseAgyModelsOutput,
+  pickAgyTurboAllowOption,
+} from "../src/drivers/acp/agy.js";
+import {
+  AntigravityDriver,
+  desktopModeFromPolicy,
+  parseAntigravityTranscript,
+  policyFromDesktopMode,
+} from "../src/drivers/acp/antigravity.js";
 import { normalizeAcpUpdate } from "../src/drivers/acp/mapper.js";
 import { mapAcpQuestions, questionMethod } from "../src/drivers/acp/questions.js";
 import { ACP_AGENTS, defaultDrivers } from "../src/drivers/registry.js";
@@ -35,6 +47,9 @@ function makeFakeAgyBinary(
     customModels?: { value: string; name: string }[];
     listedSessions?: { sessionId: string; cwd: string; title: string }[];
     cancelRejects?: boolean;
+    rejectTurboFlag?: boolean;
+    requestPermissionOnPrompt?: boolean;
+    includeAutoMode?: boolean;
   } = {},
 ): string {
   const binPath = join(dir, "agy");
@@ -44,6 +59,7 @@ const path = require("node:path");
 const readline = require("node:readline");
 const args = process.argv.slice(2);
 const arg = args[0];
+const hasSkipPermissions = args.includes("--dangerously-skip-permissions");
 if (arg === "--version") {
   console.log("1.5.14");
   process.exit(0);
@@ -84,14 +100,22 @@ if (args.includes("--output-format") && args.some((a) => a.startsWith("-p="))) {
 if (arg !== "acp") {
   process.exit(2);
 }
+if (hasSkipPermissions && ${JSON.stringify(Boolean(options.rejectTurboFlag))}) {
+  console.error("flag provided but not defined: -dangerously-skip-permissions");
+  process.exit(2);
+}
 
 const customModels = ${JSON.stringify(options.customModels ?? null)};
 const listedSessions = ${JSON.stringify(options.listedSessions ?? [])};
 const cancelRejects = ${JSON.stringify(Boolean(options.cancelRejects))};
+const requestPermissionOnPrompt = ${JSON.stringify(Boolean(options.requestPermissionOnPrompt))};
+const includeAutoMode = ${JSON.stringify(Boolean(options.includeAutoMode))};
 let currentModel = customModels ? customModels[0].value : "gemini-4-neon";
 let currentThought = "high";
 let currentMode = "default";
+let sessionCounter = 0;
 let inflightPromptId = null;
+let pendingPermissionWaiter = null;
 
 function configOptions() {
   const opts = [
@@ -128,16 +152,19 @@ function configOptions() {
           ],
     });
   }
+  const modeValues = [
+    { value: "default", name: "Default" },
+    { value: "accept-edits", name: "Accept edits" },
+    ...(includeAutoMode ? [{ value: "auto", name: "Auto" }] : []),
+    { value: "plan", name: "Plan" },
+  ];
   opts.push({
     id: "mode",
     name: "Mode",
     category: "mode",
     type: "select",
     currentValue: currentMode,
-    options: [
-      { value: "default", name: "Default" },
-      { value: "plan", name: "Plan" },
-    ],
+    options: modeValues,
   });
   return opts;
 }
@@ -146,6 +173,12 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method && pendingPermissionWaiter && msg.id === pendingPermissionWaiter.id) {
+    const waiter = pendingPermissionWaiter;
+    pendingPermissionWaiter = null;
+    waiter.resolve(msg.result);
+    return;
+  }
   const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");
   if (msg.method === "initialize") {
     reply({
@@ -160,7 +193,11 @@ rl.on("line", (line) => {
   } else if (msg.method === "session/list") {
     reply({ sessions: listedSessions });
   } else if (msg.method === "session/new") {
-    reply({ sessionId: "cli-session-new", configOptions: configOptions() });
+    const id = sessionCounter === 0 ? "cli-session-new" : "cli-session-" + sessionCounter;
+    sessionCounter += 1;
+    reply({ sessionId: id, configOptions: configOptions() });
+  } else if (msg.method === "session/resume" || msg.method === "session/load") {
+    reply({ sessionId: msg.params.sessionId, configOptions: configOptions() });
   } else if (msg.method === "session/set_config_option") {
     if (msg.params.configId === "model") currentModel = msg.params.value;
     if (msg.params.configId === "thought_level") currentThought = msg.params.value;
@@ -182,18 +219,44 @@ rl.on("line", (line) => {
       inflightPromptId = msg.id;
       return;
     }
-    process.stdout.write(JSON.stringify({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: msg.params.sessionId,
-        update: {
-          sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: \`model=\${currentModel} thought=\${currentThought} mode=\${currentMode} text=\${text}\` },
+    const finishPrompt = (permResult) => {
+      const permTag = permResult ? \` perm=\${permResult.outcome && permResult.outcome.optionId}\` : "";
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: \`model=\${currentModel} thought=\${currentThought} mode=\${currentMode} skip=\${hasSkipPermissions}\${permTag} text=\${text}\`,
+            },
+          },
         },
-      },
-    }) + "\\n");
-    reply({ stopReason: "end_turn" });
+      }) + "\\n");
+      reply({ stopReason: "end_turn" });
+    };
+    if (requestPermissionOnPrompt || text.includes("ASK_PERM")) {
+      const reqId = "perm-" + String(msg.id);
+      pendingPermissionWaiter = { id: reqId, resolve: finishPrompt };
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: reqId,
+        method: "session/request_permission",
+        params: {
+          sessionId: msg.params.sessionId,
+          toolCall: { toolCallId: "tc-perm", title: "Run command", kind: "execute" },
+          options: [
+            { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+            { optionId: "allow_always", name: "Allow always", kind: "allow_always" },
+            { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+          ],
+        },
+      }) + "\\n");
+      return;
+    }
+    finishPrompt(null);
   } else {
     reply({});
   }
@@ -847,6 +910,248 @@ describe("AgyDriver registration & protocol parity", () => {
       failCancel = false;
       await expect(driver.cancel("active-conv")).resolves.toBeUndefined();
       expect(updates.some(({ update }) => (update as { sessionUpdate: string; state?: string; stopReason?: string }).sessionUpdate === "ls_turn" && (update as { stopReason?: string }).stopReason === "cancelled")).toBe(true);
+    } finally {
+      await driver.stop();
+      request.mockRestore();
+    }
+  });
+
+  it("advertises Turbo mode on agySpec/listModels and isolates --dangerously-skip-permissions per session", async () => {
+    const dir = makeTempDir("ls-agy-turbo-");
+    const bin = makeFakeAgyBinary(dir, { requestPermissionOnPrompt: true, includeAutoMode: true });
+    const spec = agySpec({ LINKSHELL_AGY_PATH: bin });
+    expect(spec.env).toMatchObject({ AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
+    expect(AGY_SKIP_PERMISSIONS_FLAG).toBe("--dangerously-skip-permissions");
+    expect(
+      pickAgyTurboAllowOption([
+        { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+        { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+        { optionId: "allow_always", name: "Allow always", kind: "allow_always" },
+      ]),
+    ).toBe("allow_always");
+
+    const driver = new AgyDriver({
+      hostVersion: "test",
+      env: { ...process.env, LINKSHELL_AGY_PATH: bin, HOME: dir },
+    });
+    drivers.push(driver);
+    const { host, updates, waitForTurnEnd } = makeMockHost();
+    await driver.start(host);
+
+    const listed = await driver.listModels();
+    const listedMode = listed.config?.find((opt) => opt.category === "mode");
+    expect(listedMode?.values.map((v) => v.value)).toEqual(["default", "accept-edits", "auto", "plan", "turbo"]);
+
+    const turboSession = await driver.createSession({ cwd: dir });
+    const normalSession = await driver.createSession({ cwd: dir });
+    await driver.setConfig(turboSession.nativeId, "model", "gemini-3.8-flash");
+    await driver.setConfig(turboSession.nativeId, "mode", AGY_TURBO_MODE);
+
+    const lastTurboConfig = [...updates]
+      .reverse()
+      .find((entry) => entry.nativeId === turboSession.nativeId && (entry.update as { sessionUpdate?: string }).sessionUpdate === "ls_config");
+    const turboModeOpt = (lastTurboConfig?.update as { options?: { category?: string; current?: string; values?: { value: string }[] }[] })?.options?.find(
+      (opt) => opt.category === "mode",
+    );
+    expect(turboModeOpt?.current).toBe("turbo");
+    expect(turboModeOpt?.values?.some((v) => v.value === "turbo")).toBe(true);
+
+    // Sending a prompt on the Turbo session runs on the --dangerously-skip-permissions process
+    // and auto-approves any remaining permission request without emitting ls_permission.
+    await driver.prompt(turboSession.nativeId, [{ type: "text", text: "go-turbo" }], "m-turbo-1");
+    await waitForTurnEnd(turboSession.nativeId);
+    const turboText = updates
+      .filter((u) => u.nativeId === turboSession.nativeId && (u.update as { sessionUpdate?: string }).sessionUpdate === "agent_message_chunk")
+      .map((u) => (u.update as { content?: { text?: string } }).content?.text ?? "")
+      .join("");
+    expect(turboText).toContain("model=gemini-3.8-flash");
+    expect(turboText).toContain("skip=true");
+    expect(turboText).toContain("perm=allow_always");
+    expect(
+      updates.some((u) => u.nativeId === turboSession.nativeId && (u.update as { sessionUpdate?: string }).sessionUpdate === "ls_permission"),
+    ).toBe(false);
+
+    // Switching back to a non-turbo mode migrates off the turbo connection cleanly.
+    await driver.setConfig(turboSession.nativeId, "mode", "plan");
+    updates.length = 0;
+    await driver.prompt(turboSession.nativeId, [{ type: "text", text: "after-plan" }], "m-plan-1");
+    await new Promise((r) => setTimeout(r, 80));
+    const permPrompt = updates.find(
+      (u) => u.nativeId === turboSession.nativeId && (u.update as { sessionUpdate?: string }).sessionUpdate === "ls_permission",
+    );
+    expect(permPrompt).toBeDefined();
+    await driver.respondPermission(
+      turboSession.nativeId,
+      (permPrompt!.update as { requestId: string }).requestId,
+      "allow_once",
+    );
+    await waitForTurnEnd(turboSession.nativeId);
+    const planText = updates
+      .filter((u) => u.nativeId === turboSession.nativeId && (u.update as { sessionUpdate?: string }).sessionUpdate === "agent_message_chunk")
+      .map((u) => (u.update as { content?: { text?: string } }).content?.text ?? "")
+      .join("");
+    expect(planText).toContain("mode=plan");
+    expect(planText).toContain("skip=false");
+
+    // Sibling session remained unaffected in normal mode.
+    updates.length = 0;
+    await driver.prompt(normalSession.nativeId, [{ type: "text", text: "stay-normal" }], "m-normal-1");
+    await new Promise((r) => setTimeout(r, 80));
+    const normalPerm = updates.find(
+      (u) => u.nativeId === normalSession.nativeId && (u.update as { sessionUpdate?: string }).sessionUpdate === "ls_permission",
+    );
+    expect(normalPerm).toBeDefined();
+    await driver.respondPermission(
+      normalSession.nativeId,
+      (normalPerm!.update as { requestId: string }).requestId,
+      "allow_once",
+    );
+    await waitForTurnEnd(normalSession.nativeId);
+    const normalText = updates
+      .filter((u) => u.nativeId === normalSession.nativeId && (u.update as { sessionUpdate?: string }).sessionUpdate === "agent_message_chunk")
+      .map((u) => (u.update as { content?: { text?: string } }).content?.text ?? "")
+      .join("");
+    expect(normalText).toContain("skip=false");
+  });
+
+  it("falls back smoothly to client auto-approve when --dangerously-skip-permissions is unsupported and handles missing auto mode", async () => {
+    const dir = makeTempDir("ls-agy-turbo-fallback-");
+    const bin = makeFakeAgyBinary(dir, {
+      rejectTurboFlag: true,
+      requestPermissionOnPrompt: true,
+      includeAutoMode: false,
+    });
+    const driver = new AgyDriver({
+      hostVersion: "test",
+      env: { ...process.env, LINKSHELL_AGY_PATH: bin, HOME: dir },
+    });
+    drivers.push(driver);
+    const { host, updates, waitForTurnEnd } = makeMockHost();
+    await driver.start(host);
+
+    const session = await driver.createSession({ cwd: dir });
+    // Requesting unsupported `auto` degrades gracefully to `default` instead of throwing.
+    await expect(driver.setConfig(session.nativeId, "mode", "auto")).resolves.toBeUndefined();
+
+    // Switching to Turbo on an older CLI that rejects `--dangerously-skip-permissions`
+    // succeeds seamlessly via client-side auto-approval.
+    await expect(driver.setConfig(session.nativeId, "mode", AGY_TURBO_MODE)).resolves.toBeUndefined();
+    await driver.prompt(session.nativeId, [{ type: "text", text: "fallback-turbo" }], "m-fb-1");
+    await waitForTurnEnd(session.nativeId);
+    const replyText = updates
+      .filter((u) => u.nativeId === session.nativeId && (u.update as { sessionUpdate?: string }).sessionUpdate === "agent_message_chunk")
+      .map((u) => (u.update as { content?: { text?: string } }).content?.text ?? "")
+      .join("");
+    expect(replyText).toContain("skip=false");
+    expect(replyText).toContain("perm=allow_always");
+  });
+
+  it("exposes Request Review / Auto / Turbo on Antigravity Desktop, sends EAGER policy, and auto-approves permissions in Turbo", async () => {
+    expect(desktopModeFromPolicy("CASCADE_COMMANDS_AUTO_EXECUTION_EAGER")).toBe("turbo");
+    expect(desktopModeFromPolicy("CASCADE_COMMANDS_AUTO_EXECUTION_AUTO")).toBe("auto");
+    expect(desktopModeFromPolicy("CASCADE_COMMANDS_AUTO_EXECUTION_OFF")).toBe("request-review");
+    expect(policyFromDesktopMode("turbo")).toBe("CASCADE_COMMANDS_AUTO_EXECUTION_EAGER");
+    expect(policyFromDesktopMode("auto")).toBe("CASCADE_COMMANDS_AUTO_EXECUTION_AUTO");
+    expect(policyFromDesktopMode("request-review")).toBe("CASCADE_COMMANDS_AUTO_EXECUTION_OFF");
+
+    const home = makeTempDir("ls-agy-desktop-turbo-");
+    const data = join(home, ".gemini", "antigravity");
+    mkdirSync(join(data, "brain", "desk-conv"), { recursive: true });
+    mkdirSync(join(data, "daemon"), { recursive: true });
+    writeFileSync(
+      join(data, "daemon", "hub_55402.json"),
+      JSON.stringify({ pid: process.pid, httpPort: 55402, csrfToken: "turbo-token" }),
+      { mode: 0o600 },
+    );
+    writeFileSync(join(data, "antigravity_state.pbtxt"), "last_selected_agent_model: MODEL_NEON_HIGH\n");
+
+    const driver = new AntigravityDriver({
+      hostVersion: "test",
+      env: { PATH: "", HOME: home, LINKSHELL_HOME: home, ANTIGRAVITY_APP_DATA_DIR: data },
+    });
+    const { host, updates } = makeMockHost();
+    const sentBodies: Record<string, unknown>[] = [];
+    const interactions: Record<string, unknown>[] = [];
+    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const endpoint = String(url);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (endpoint.endsWith("/GetCascadeModelConfigData")) {
+        return Response.json({
+          clientModelConfigs: [{ label: "Gemini 4 Neon (High)", modelOrAlias: { model: "MODEL_NEON_HIGH" } }],
+        });
+      }
+      if (endpoint.endsWith("/GetCascadeTrajectoryGeneratorMetadata")) {
+        return Response.json({
+          generatorMetadata: [
+            {
+              plannerConfig: {
+                planModel: "MODEL_NEON_HIGH",
+                toolConfig: { runCommand: { autoCommandConfig: { autoExecutionPolicy: "CASCADE_COMMANDS_AUTO_EXECUTION_OFF" } } },
+              },
+            },
+          ],
+        });
+      }
+      if (endpoint.endsWith("/SendUserCascadeMessage")) {
+        sentBodies.push(body);
+        return Response.json({});
+      }
+      if (endpoint.endsWith("/GetCascadeTrajectorySteps")) {
+        return Response.json({
+          steps: [
+            {
+              status: "CORTEX_STEP_STATUS_WAITING",
+              metadata: { sourceTrajectoryStepInfo: { trajectoryId: "traj-1", stepIndex: 3 } },
+              requestedInteraction: { runCommand: { proposedCommandLine: "pnpm test" } },
+            },
+          ],
+        });
+      }
+      if (endpoint.endsWith("/HandleCascadeUserInteraction")) {
+        interactions.push(body);
+        return Response.json({});
+      }
+      return Response.json({});
+    });
+
+    try {
+      await driver.start(host);
+      expect(driver.capabilities.modes).toBe(true);
+
+      const models = await driver.listModels();
+      const modeOption = models.config?.find((opt) => opt.category === "mode");
+      expect(modeOption?.values.map((v) => v.value)).toEqual(["request-review", "auto", "turbo"]);
+      expect(modeOption?.current).toBe("request-review");
+
+      await driver.attach("desk-conv", { cwd: home });
+      await driver.setConfig("desk-conv", "mode", "turbo");
+
+      const latestConfig = [...updates]
+        .reverse()
+        .find((u) => u.nativeId === "desk-conv" && (u.update as { sessionUpdate?: string }).sessionUpdate === "ls_config");
+      const modeOpt = (latestConfig?.update as { options?: { category?: string; current?: string }[] })?.options?.find(
+        (opt) => opt.category === "mode",
+      );
+      expect(modeOpt?.current).toBe("turbo");
+
+      await driver.prompt("desk-conv", [{ type: "text", text: "run tests in turbo" }], "desk-msg-1");
+      expect(sentBodies.length).toBe(1);
+      expect(
+        (
+          sentBodies[0] as {
+            cascadeConfig?: { plannerConfig?: { toolConfig?: { runCommand?: { autoCommandConfig?: { autoExecutionPolicy?: string } } } } };
+          }
+        ).cascadeConfig?.plannerConfig?.toolConfig?.runCommand?.autoCommandConfig?.autoExecutionPolicy,
+      ).toBe("CASCADE_COMMANDS_AUTO_EXECUTION_EAGER");
+
+      // Wait for pollDesktopInteractions to observe the waiting runCommand step and auto-approve it.
+      await new Promise((r) => setTimeout(r, 1700));
+      expect(interactions.some((payload) => (payload.interaction as { runCommand?: { confirm?: boolean } })?.runCommand?.confirm === true)).toBe(
+        true,
+      );
+      expect(
+        updates.some((u) => u.nativeId === "desk-conv" && (u.update as { sessionUpdate?: string }).sessionUpdate === "ls_permission"),
+      ).toBe(false);
     } finally {
       await driver.stop();
       request.mockRestore();

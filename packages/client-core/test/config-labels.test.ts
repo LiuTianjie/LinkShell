@@ -115,7 +115,26 @@ describe("config labels formatter", () => {
     expect(isRiskyConfigValue("full-access")).toBe(true);
     expect(isRiskyConfigValue("bypassPermissions")).toBe(true);
     expect(isRiskyConfigValue("yolo")).toBe(true);
+    expect(isRiskyConfigValue("turbo")).toBe(true);
     expect(isRiskyConfigValue("auto")).toBe(false);
+    expect(isRiskyConfigValue("request-review")).toBe(false);
+
+    const agyMode: SessionConfigOption = {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      current: "turbo",
+      values: [
+        { value: "request-review", name: "Request Review" },
+        { value: "accept-edits", name: "Accept edits" },
+        { value: "auto", name: "Auto" },
+        { value: "turbo", name: "Turbo" },
+      ],
+    };
+    expect(formatConfigValueLabel(agyMode, "request-review", "zh")).toBe("请求审查");
+    expect(formatConfigValueLabel(agyMode, "accept-edits", "zh")).toBe("自动接受编辑");
+    expect(formatConfigValueLabel(agyMode, "turbo", "zh")).toBe("Turbo");
+    expect(formatConfigValueHint(agyMode, "turbo", "zh")).toContain("无限制全自动执行");
   });
 
   it("formats composer config summary with sessionModel fallback and never repeats risky permission text", () => {
