@@ -712,6 +712,10 @@ export class LiveActivityRelay {
         for (const row of this.pushToStart.values()) {
           if (row.expiresAt <= now) continue;
           if (this.hasForegroundFor(row.computerKey, row.deviceId, now)) continue;
+          // An already-bound push-to-start card receives the transition directly in Phase 1b
+          // with a priority-10 notice alert; if the card was dismissed (`idle: true`), Phase 2
+          // immediately falls back to `/v1/activities/start`.
+          if (row.ptsActivityBound && this.isPushToStartActivityAlive(row, now)) continue;
           if (!this.canStartPushToStart(row, { requestKey: currentRequestKey, phase: task.phase }, now)) continue;
           row.pendingStart = {
             sessionId: session.id,
@@ -777,20 +781,30 @@ export class LiveActivityRelay {
     for (const row of this.pushToStart.values()) row.ptsNotices = row.ptsNotices?.filter((notice) =>
       notice.task.id !== task.id || notice.task.kind !== task.kind || notice.task.phase === task.phase);
   }
+  private makeNotice(task: LiveActivityTask, transition: string, now = Date.now()): LiveActivityNotice {
+    return {
+      id: createHash("sha256").update(JSON.stringify([task.kind, task.id, task.phase, transition])).digest("hex"),
+      createdAt: now,
+      task: { ...task, title: task.title.slice(0, 160), subtitle: task.subtitle.slice(0, 360), project: task.project.slice(0, 160) },
+    };
+  }
+  private enqueuePushToStartNotice(row: PushToStartRegistration, task: LiveActivityTask, transition: string, now = Date.now()) {
+    const notice = this.makeNotice(task, transition, now);
+    if (row.ptsLastNoticeId !== notice.id) {
+      row.ptsNotices = [...(row.ptsNotices ?? []).filter((item) => item.task.id !== task.id || item.task.kind !== task.kind), notice].slice(-8);
+    }
+  }
   private enqueue(task: LiveActivityTask, transition: string) {
     const now = Date.now();
-    const notice: LiveActivityNotice = {
-      id: createHash("sha256").update(JSON.stringify([task.kind, task.id, task.phase, transition])).digest("hex"),
-      createdAt: now, task: { ...task, title: task.title.slice(0, 160), subtitle: task.subtitle.slice(0, 360), project: task.project.slice(0, 160) },
-    };
+    const notice = this.makeNotice(task, transition, now);
     for (const row of this.registrations.values()) {
       if (row.lastNoticeId !== notice.id) row.notices = [...(row.notices ?? []).filter((item) => item.task.id !== task.id || item.task.kind !== task.kind), notice].slice(-8);
     }
     for (const row of this.pushToStart.values()) {
       // Only attach notices to push-to-start activities that are already confirmed bound;
       // unbound initial starts already deliver an APNs alert in event:"start".
-      if (row.ptsActivityBound && this.isPushToStartActivityAlive(row, now) && row.ptsLastNoticeId !== notice.id) {
-        row.ptsNotices = [...(row.ptsNotices ?? []).filter((item) => item.task.id !== task.id || item.task.kind !== task.kind), notice].slice(-8);
+      if (row.ptsActivityBound && this.isPushToStartActivityAlive(row, now)) {
+        this.enqueuePushToStartNotice(row, task, transition, now);
       }
     }
     if (this.registrations.size) this.save();
@@ -1021,9 +1035,9 @@ export class LiveActivityRelay {
           row.ptsNotices = built.activeNotices;
           const { notice, event, contentState, payloadHash } = built;
           // Before the push service confirms an iOS activity token is bound, only forward
-          // attention-clearing / completion transitions (leaving waiting/error or ending) so
+          // attention-clearing / completion transitions or explicit suppressed-start notices so
           // unanswered prompts clear immediately without spamming unbound cooldown cards.
-          if (!row.ptsActivityBound && event === "update" && isUrgentPhase(contentState.phase)) return;
+          if (!row.ptsActivityBound && !notice && event === "update" && isUrgentPhase(contentState.phase)) return;
           if (event === "update" && !notice && row.ptsLastPayloadHash === payloadHash) return;
           row.sequence = Math.max(Date.now(), row.sequence + 1);
           pushToStartChanged = true;
@@ -1080,6 +1094,13 @@ export class LiveActivityRelay {
                 }
               } else if (resBody.idle) {
                 this.clearPushToStartActivity(row);
+                row.ptsState = "idle";
+                row.orphanStrikes = 0;
+                row.subscribeDeadlineAt = undefined;
+                row.backoffUntil = undefined;
+                row.lastStartRequestKey = undefined;
+                row.lastStartPhase = undefined;
+                retired.push({ computerKey: row.computerKey, deviceId: row.deviceId });
               } else if (resBody.queued && event === "end") {
                 // Push service buffered `end` until iOS binds the token; stop repeating `end`.
                 this.clearPushToStartActivity(row);
@@ -1181,8 +1202,19 @@ export class LiveActivityRelay {
                 row.ptsActivityActive = true;
                 row.ptsActivityStartedAt = startBody.suppressed && row.ptsActivityStartedAt ? row.ptsActivityStartedAt : sentAt;
                 if (startBody.suppressed === "active_activity_exists" || startBody.suppressed === "cooldown") {
-                  // An existing card is already on the device: immediately push the latest state to it.
+                  // An existing card is already on the device and did not receive an APNs start alert:
+                  // enqueue a notice for the urgent request so the follow-up update expands the Dynamic
+                  // Island at priority 10 with aps.alert and brings the waiting task to the front.
                   if (startBody.suppressed === "active_activity_exists") row.ptsActivityBound = true;
+                  const latestSessions = this.options.hub.listSessions({ limit: 200 }).sessions;
+                  const currentSession = latestSessions.find((session) => session.id === pending.sessionId && !session.archived);
+                  if (currentSession) {
+                    const currentTask = liveActivitySessionTask(currentSession);
+                    const stillUrgent = needsAttention(currentSession) || currentSession.state === "error";
+                    if (stillUrgent && currentTask.phase === pending.phase) {
+                      this.enqueuePushToStartNotice(row, currentTask, pending.requestKey || String(currentSession.updatedAt), sentAt);
+                    }
+                  }
                   row.ptsLastPayloadHash = undefined;
                   followUpImmediate = true;
                 } else {

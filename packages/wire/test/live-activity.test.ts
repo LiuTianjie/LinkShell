@@ -48,6 +48,36 @@ describe("Live Activity task browsing payloads", () => {
     expect(changed.tasks?.map((task) => task.id)).toEqual(payload.tasks?.map((task) => task.id));
   });
 
+  it("keeps waiting and failed sessions featured ahead of newer running sessions and busy terminals", () => {
+    const waiting: SessionSummary = {
+      ...session,
+      id: "agy-waiting",
+      agent: "antigravity",
+      state: "waiting",
+      title: "等待回答",
+      updatedAt: 100,
+      pendingPermissions: 1,
+      permission: {
+        requestId: "req-1",
+        title: "是否继续？",
+        options: [{ optionId: "submit", name: "提交", kind: "allow_once" }],
+        questions: [{ id: "q1", text: "选择", kind: "choice", options: [{ value: "yes", label: "继续" }] }],
+      },
+    };
+    const newerRunning: SessionSummary = { ...session, id: "codex-running", agent: "codex", state: "running", updatedAt: 500 };
+    const busyTerminal = { id: "term-1", title: "pnpm test", command: "pnpm test", cwd: "/test", cols: 80, rows: 24, createdAt: 1, activeAt: 999 };
+    const payload = buildLiveActivitySnapshot("Mac", [newerRunning, waiting], [busyTerminal], true, "computer:1");
+    expect(payload).toMatchObject({
+      agent: "antigravity",
+      agents: ["antigravity", "terminal", "codex"],
+      phase: "waiting_for_input",
+      waitingCount: 1,
+      runningCount: 2,
+      deepLink: liveActivityDetailLink("computer:1", "session", "agy-waiting"),
+    });
+    expect(payload.actions?.map((action) => action.label)).toEqual(["继续"]);
+  });
+
   it("shows readable progress for common commands while keeping unknown tool context", () => {
     for (const [title, expected] of [["rg --files --hidden node_modules/", "正在查找项目文件与代码"], ["pnpm --filter app test", "正在运行测试"], ["git diff --stat", "正在检查分支与代码改动"]]) {
       expect(liveActivitySessionTask({ ...session, activity: { kind: "tool", toolKind: "execute", title } }).subtitle).toBe(expected);

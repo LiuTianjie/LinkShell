@@ -431,10 +431,10 @@ export function buildLiveActivitySnapshot(
   const runningCount = runningSessions.length + busyTerminals.length;
 
   const candidates = [...waiting, ...failed, ...runningSessions].sort((a, b) => {
-    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
     const pa = phasePriority(classifySessionPhase(a, online));
     const pb = phasePriority(classifySessionPhase(b, online));
     if (pa !== pb) return pa - pb;
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
     return a.id.localeCompare(b.id);
   });
 
@@ -443,17 +443,19 @@ export function buildLiveActivitySnapshot(
     return { active: false, computerName };
   }
 
-  // Keep the featured task first; one icon represents every task using the same agent.
+  const heroPriority = hero ? phasePriority(classifySessionPhase(hero, online)) : Number.POSITIVE_INFINITY;
+  // Keep the featured task's agent first; one icon represents every task using the same agent.
   const agents = [...new Set([
-    ...candidates.map((session) => ({ agent: session.agent, at: session.updatedAt })),
-    ...busyTerminals.map((terminal) => ({ agent: "terminal", at: terminal.activeAt })),
-  ].sort((a, b) => b.at - a.at).map((item) => item.agent))];
+    ...candidates.map((session) => ({ agent: session.agent, priority: phasePriority(classifySessionPhase(session, online)), at: session.updatedAt })),
+    ...busyTerminals.map((terminal) => ({ agent: "terminal", priority: 2, at: terminal.activeAt })),
+  ].sort((a, b) => a.priority - b.priority || b.at - a.at).map((item) => item.agent))];
   const tasks = [
     ...candidates.map((session) => ({ task: liveActivitySessionTask(session, online), at: session.createdAt })),
     ...busyTerminals.map((terminal) => ({ task: liveActivityTerminalTask(terminal, online), at: terminal.createdAt })),
   ].sort((a, b) => a.at - b.at || a.task.id.localeCompare(b.task.id)).map(({ task }) => task);
 
-  if (hero && (!busyTerminals[0] || hero.updatedAt >= busyTerminals[0].activeAt)) {
+  // Waiting/failed sessions stay featured even while another session or terminal ticks rapidly.
+  if (hero && (!busyTerminals[0] || heroPriority < 2 || hero.updatedAt >= busyTerminals[0].activeAt)) {
     const phase = classifySessionPhase(hero, online);
     const heroGoal = goals[hero.id];
     const subtitle =

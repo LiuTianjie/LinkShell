@@ -873,4 +873,90 @@ describe("Host-owned Live Activity updates", () => {
     expect(s.request).toHaveBeenCalledTimes(2);
     expect(s.relay.getDiagnostics().pushToStart[0]?.ptsActivityActive).toBeUndefined();
   });
+
+  it("attaches a notice alert when /v1/activities/start is suppressed by active_activity_exists and sends subsequent bound urgent transitions directly with fallback on idle", async () => {
+    const s = setup();
+    const ptsGrant = "e5".repeat(32);
+    s.relay.registerPushToStart({
+      deviceId: "ios-multi-alert",
+      pushToStartToken: "ab".repeat(32),
+      platform: "ios",
+      serviceUrl: "https://push.itool.tech",
+      grant: ptsGrant,
+      expiresAt: Date.now() + 24 * 3_600_000,
+      computerKey: "computer-1",
+    });
+
+    const codexRunning: SessionSummary = { ...first, id: "codex-1", agent: "codex", state: "running", title: "检查电路", updatedAt: 50 };
+    const agyWaiting: SessionSummary = {
+      ...first,
+      id: "agy-1",
+      agent: "antigravity",
+      state: "waiting",
+      title: "需要确认",
+      updatedAt: 20,
+      pendingPermissions: 1,
+      permission: {
+        requestId: "agy-q-1",
+        title: "是否继续？",
+        options: [{ optionId: "submit", name: "提交", kind: "allow_once" }],
+        questions: [{ id: "q1", text: "选择", kind: "choice", options: [{ value: "yes", label: "继续" }] }],
+      },
+    };
+
+    // 1. /start is suppressed because an activity is already bound on push.itool.tech ->
+    //    follow-up /events MUST carry a non-null `notice` (so APNs expands Dynamic Island with alert)
+    //    and feature agyWaiting ahead of the newer codexRunning session with its action button.
+    s.request
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, suppressed: "active_activity_exists" }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ accepted: true, delivered: true, activityId: "ACT-EXISTING" }), { status: 200 }));
+    s.setSessions([codexRunning, agyWaiting]);
+    await s.relay.flush();
+    await vi.waitFor(() => expect(s.request).toHaveBeenCalledTimes(2));
+
+    expect(s.request.mock.calls[0]![0]).toBe("https://push.itool.tech/v1/activities/start");
+    expect(s.request.mock.calls[1]![0]).toBe("https://push.itool.tech/v1/push-to-start/ios-multi-alert/events");
+    const firstEventBody = JSON.parse(String(s.request.mock.calls[1]![1]?.body));
+    expect(firstEventBody).toMatchObject({
+      computerKey: "computer-1",
+      event: "update",
+      notice: { task: { id: "agy-1", phase: "waiting_for_input" } },
+      contentState: {
+        agent: "antigravity",
+        phase: "waiting_for_input",
+        waitingCount: 1,
+        runningCount: 1,
+        actions: [expect.objectContaining({ label: "继续" })],
+      },
+    });
+
+    // 2. Now ptsActivityBound is true: a second urgent request goes DIRECTLY to /events with a notice
+    //    (skipping a redundant /start round-trip).
+    s.request.mockResolvedValueOnce(new Response(JSON.stringify({ accepted: true, delivered: true, activityId: "ACT-EXISTING" }), { status: 200 }));
+    s.setSessions([
+      { ...codexRunning, updatedAt: 90 },
+      { ...agyWaiting, updatedAt: 80, permission: { ...agyWaiting.permission!, requestId: "agy-q-2", title: "第二问" } },
+    ]);
+    await s.relay.flush();
+    expect(s.request).toHaveBeenCalledTimes(3);
+    expect(s.request.mock.calls[2]![0]).toBe("https://push.itool.tech/v1/push-to-start/ios-multi-alert/events");
+    expect(JSON.parse(String(s.request.mock.calls[2]![1]?.body))).toMatchObject({
+      notice: { task: { id: "agy-1", phase: "waiting_for_input", subtitle: "第二问" } },
+      contentState: { phase: "waiting_for_input" },
+    });
+
+    // 3. If the user dismissed the card on iPhone (`idle: true`), the same flush immediately falls back
+    //    to `/v1/activities/start` so a brand-new urgent request is never stranded!
+    s.request
+      .mockResolvedValueOnce(new Response(JSON.stringify({ accepted: true, idle: true }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    s.setSessions([
+      { ...codexRunning, updatedAt: 120 },
+      { ...agyWaiting, updatedAt: 110, permission: { ...agyWaiting.permission!, requestId: "agy-q-3", title: "第三问" } },
+    ]);
+    await s.relay.flush();
+    expect(s.request).toHaveBeenCalledTimes(5);
+    expect(s.request.mock.calls[3]![0]).toBe("https://push.itool.tech/v1/push-to-start/ios-multi-alert/events");
+    expect(s.request.mock.calls[4]![0]).toBe("https://push.itool.tech/v1/activities/start");
+  });
 });

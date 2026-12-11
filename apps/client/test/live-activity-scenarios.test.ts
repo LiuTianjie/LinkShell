@@ -90,18 +90,32 @@ describe("Live Activity simulator scenarios", () => {
     expect(after).toMatchObject({ agent: "claude", agents: ["claude", "codex"], title: "接入实时活动更新", subtitle: "已整理好 ActivityKit 的接入方案", runningCount: 2, deepLink: "linkshell:///session/recency-claude" });
   });
 
-  it("lets fresh progress lead while preserving waiting counts and stabilizes timestamp ties", () => {
+  it("keeps waiting sessions featured ahead of newer running progress while preserving counts and tie ordering", () => {
     const newer = session({ id: "claude-new", agent: "claude", updatedAt: 4000 });
-    const payload = buildLiveActivityPayload("Mac", [waiting, newer], [], true);
-    expect(payload).toMatchObject({ agent: "claude", agents: ["claude", "codex"], waitingCount: 1, runningCount: 1 });
-    expect(buildLiveActivityPayload("Mac", [newer, waiting], [], true)).toEqual(payload);
-    const tie = { ...newer, updatedAt: waiting.updatedAt };
-    expect(buildLiveActivityPayload("Mac", [tie, waiting], [], true).phase).toBe("waiting_for_approval");
+    const payload = buildLiveActivityPayload("Mac", [waiting, newer], [], true, undefined, undefined, "computer-1");
+    expect(payload).toMatchObject({
+      agent: "codex",
+      agents: ["codex", "claude"],
+      phase: "waiting_for_approval",
+      waitingCount: 1,
+      runningCount: 1,
+    });
+    expect(payload.actions?.length).toBeGreaterThan(0);
+    expect(buildLiveActivityPayload("Mac", [newer, waiting], [], true, undefined, undefined, "computer-1")).toEqual(payload);
+    const newerWaiting = session({ id: "claude-waiting", agent: "claude", state: "waiting", pendingPermissions: 1, permission, updatedAt: 4000 });
+    expect(buildLiveActivityPayload("Mac", [waiting, newerWaiting], [], true)).toMatchObject({
+      agent: "claude",
+      agents: ["claude", "codex"],
+      phase: "waiting_for_approval",
+      waitingCount: 2,
+    });
   });
 
-  it("can feature a newly active terminal without dropping other task counts", () => {
+  it("keeps waiting and failed sessions featured ahead of a newly active terminal without dropping counts", () => {
     expect(buildLiveActivityPayload("Mac", [waiting, failed], [{ ...terminal, activeAt: 5000 }], true))
-      .toMatchObject({ agent: "terminal", agents: ["terminal", "codex"], waitingCount: 1, runningCount: 1, failedCount: 1 });
+      .toMatchObject({ agent: "codex", agents: ["codex", "terminal"], phase: "waiting_for_approval", waitingCount: 1, runningCount: 1, failedCount: 1 });
+    expect(buildLiveActivityPayload("Mac", [running], [{ ...terminal, activeAt: 5000 }], true))
+      .toMatchObject({ agent: "terminal", agents: ["terminal", "codex"], phase: "running", waitingCount: 0, runningCount: 2 });
   });
 
   it("does not leave actionable choices on stale content", () => {
