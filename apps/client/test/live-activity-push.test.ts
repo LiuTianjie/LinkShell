@@ -66,6 +66,8 @@ const harness = vi.hoisted(() => ({
   onOnline: undefined as undefined | (() => void),
   getNative: vi.fn(), ready: vi.fn(), end: vi.fn(), call: vi.fn(), token: vi.fn(),
   endById: vi.fn(), listNative: vi.fn(), createReplacement: vi.fn(), releaseBgTask: vi.fn(),
+  setNativePtsAuth: vi.fn(),
+  probe: vi.fn(),
   isAvailable: vi.fn(),
   transientLinks: [] as FakeTransientLink[],
   transientCall: vi.fn<(url: string, method: string, params: unknown) => Promise<unknown>>(),
@@ -104,6 +106,7 @@ vi.mock("../modules/link-layout", () => ({
   isNativeLiveActivityAvailable: harness.isAvailable,
   getNativeLiveActivityRegistrations: harness.getNative,
   getNativeLiveActivityPushToStartToken: async () => harness.pushToStartToken,
+  setNativeLiveActivityPushToStartAuth: harness.setNativePtsAuth,
   setNativeLiveActivityPushReady: harness.ready,
   listNativeLiveActivities: harness.listNative,
   createReplacementNativeLiveActivity: harness.createReplacement,
@@ -146,7 +149,7 @@ vi.mock("../src/lib/identity", () => ({
 vi.mock("../src/lib/client", () => ({
   accessToken: () => ({ load: () => undefined, save: vi.fn() }),
   useConnection: () => ({ computer: { key: harness.computerKey }, link: {
-    call: harness.call, reconnectNow: harness.reconnectNow, get status() { return harness.online ? "online" : "reconnecting"; },
+    call: harness.call, reconnectNow: harness.reconnectNow, probe: harness.probe, get status() { return harness.online ? "online" : "reconnecting"; },
     onOnline: (callback: () => void) => { harness.onOnline = callback; return () => { harness.onOnline = undefined; }; },
   } }),
   useClient: (select: (state: { status: string }) => unknown) => select({ status: harness.online ? "online" : "offline" }),
@@ -197,6 +200,8 @@ describe("ActivityKit registration handoff", () => {
     harness.createReplacement.mockResolvedValue(null);
     harness.endById.mockResolvedValue(undefined);
     harness.releaseBgTask.mockResolvedValue(undefined);
+    harness.setNativePtsAuth.mockResolvedValue(undefined);
+    harness.probe.mockResolvedValue(true);
     harness.transientCall.mockResolvedValue({ ok: true });
     harness.token.mockResolvedValue("account-access-token");
     harness.call.mockResolvedValue({ ok: true });
@@ -832,5 +837,66 @@ describe("ActivityKit registration handoff", () => {
     }];
     mount(); await settle();
     expect(useLiveActivityStatus.getState().status).toBe("remote_active");
+  });
+
+  it("mirrors push-to-start credentials to native Swift Keychain on sync, mount, 410, and logout", async () => {
+    harness.getNative.mockResolvedValue([]);
+    harness.pushToStartToken = "cc".repeat(32);
+
+    mount(); await settle();
+    const savedAuth = harness.saved?.pushToStartAuth;
+    expect(savedAuth).toBeDefined();
+    expect(harness.setNativePtsAuth).toHaveBeenLastCalledWith({
+      deviceId: savedAuth!.deviceId,
+      grant: savedAuth!.grant,
+      serviceUrl: "https://push.itool.tech",
+    });
+
+    // Remounting with existing saved pushToStartAuth mirrors it immediately (upgrade path).
+    harness.setNativePtsAuth.mockClear();
+    mount(); await settle();
+    expect(harness.setNativePtsAuth).toHaveBeenCalledWith({
+      deviceId: savedAuth!.deviceId,
+      grant: savedAuth!.grant,
+      serviceUrl: "https://push.itool.tech",
+    });
+
+    // Sign-out clears native Swift Keychain credentials cleanly.
+    harness.setNativePtsAuth.mockClear();
+    harness.owner = undefined;
+    mount(); await settle();
+    expect(harness.setNativePtsAuth).toHaveBeenCalledWith(null);
+  });
+
+  it("forces reconnect and awaits bounded liveActivities.subscribe on background wakeup for selected computer", async () => {
+    harness.appState = "background";
+    harness.online = false;
+    harness.native = { activityId: "pts-bg-1", computerKey: "computer-1", token: "dd".repeat(32) };
+
+    mount(); await settle();
+    expect(harness.reconnectRelays).toHaveBeenCalledWith({ force: true });
+    expect(harness.reconnectNow).toHaveBeenCalledWith(true);
+    expect(harness.call).toHaveBeenCalledWith(
+      "liveActivities.subscribe",
+      expect.objectContaining({ activityId: "pts-bg-1", computerKey: "computer-1" }),
+      TRANSIENT_TUNNEL_TIMEOUT_MS,
+    );
+    expect(harness.ready).toHaveBeenCalledWith("pts-bg-1");
+
+    // Zombie "online" socket in background: failed probe forces reconnect before subscribing.
+    vi.clearAllMocks();
+    harness.saved = undefined;
+    harness.online = true;
+    harness.probe.mockResolvedValueOnce(false);
+    harness.native = { activityId: "pts-bg-2", computerKey: "computer-1", token: "ee".repeat(32) };
+    mount(); await settle();
+    expect(harness.probe).toHaveBeenCalledWith(1500, { reconnect: false });
+    expect(harness.reconnectRelays).toHaveBeenCalledWith({ force: true });
+    expect(harness.reconnectNow).toHaveBeenCalledWith(true);
+    expect(harness.call).toHaveBeenCalledWith(
+      "liveActivities.subscribe",
+      expect.objectContaining({ activityId: "pts-bg-2", computerKey: "computer-1" }),
+      TRANSIENT_TUNNEL_TIMEOUT_MS,
+    );
   });
 });

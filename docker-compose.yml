@@ -12,9 +12,9 @@ services:
       - PORT=8787
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - AUTH_REQUIRED=${AUTH_REQUIRED:-false}
-      - SUPABASE_URL=${SUPABASE_URL:-}
-      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY:-}
-      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
+      - ITOOL_CORE_URL=${ITOOL_CORE_URL:-}
+      - ITOOL_CORE_ANON_KEY=${ITOOL_CORE_ANON_KEY:-}
+      - ITOOL_CORE_BILLING_KEY=${ITOOL_CORE_BILLING_KEY:-}
     volumes:
       # Pairings and machine/device keys (RELAY_DATA_PATH=/data/relay.db).
       - linkshell-gateway:/data

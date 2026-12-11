@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import {
@@ -6,6 +6,8 @@ import {
   attachmentsNeedUpload as coreAttachmentsNeedUpload,
   buildPromptContentBlocks as coreBuildPromptContentBlocks,
   buildSlashCommands,
+  computeSubmissionFingerprint,
+  connectionErrorKind,
   extractSlashQuery,
   formatActionError,
   formatConfigOptionLabel,
@@ -35,6 +37,9 @@ import {
   type ClientActions,
   type ClientState,
   type ComposerAttachmentInput,
+  type ConnectionErrorKind,
+  type QueueEntry,
+  type SessionView,
   type SlashCommandSpec,
   type TimelineItem,
   type UploadCall,
@@ -247,6 +252,198 @@ export function describeActionError(
   locale: Locale = getDesktopLocale(),
 ): string {
   return formatActionError(error, locale, { fallback });
+}
+
+export interface SetTransientActionErrorOptions {
+  /** Raw or structured error used to classify disconnect vs timeout failures. */
+  source?: unknown;
+  /** Explicit classification for local guards (e.g. sending while offline). */
+  connectionKind?: ConnectionErrorKind;
+  /** Submission ID associated with this error so host confirmation clears it. */
+  clientMessageId?: string;
+  /** Override baseline timeline `lastSeq` snapshot at the moment of failure. */
+  lastSeqAtError?: number;
+}
+
+interface TransientActionErrorState {
+  message: string;
+  disconnect: boolean;
+  clearWhenReady: boolean;
+  clearOnReconnect: boolean;
+  lastSeqAtError: number;
+  clientMessageId?: string;
+}
+
+/**
+ * Holds an inline composer/card action error and automatically clears stale disconnect or
+ * timeout banners when the link recovers (or when live session events prove the link is back).
+ */
+export function useTransientActionError(options: {
+  ready: boolean;
+  readReadyNow: () => boolean;
+  lastSeq?: number;
+  resetKey?: string;
+}) {
+  const { ready, readReadyNow, lastSeq, resetKey } = options;
+  const [state, setState] = useState<TransientActionErrorState | undefined>();
+  const readReadyNowRef = useRef(readReadyNow);
+  readReadyNowRef.current = readReadyNow;
+  const lastSeqRef = useRef(lastSeq);
+  lastSeqRef.current = lastSeq;
+  const prevResetKeyRef = useRef(resetKey);
+
+  useEffect(() => {
+    if (prevResetKeyRef.current !== resetKey) {
+      prevResetKeyRef.current = resetKey;
+      setState(undefined);
+    }
+  }, [resetKey]);
+
+  useEffect(() => {
+    if (!state) return;
+    if (ready) {
+      if (
+        state.clearWhenReady ||
+        (state.disconnect && lastSeq !== undefined && lastSeq > state.lastSeqAtError)
+      ) {
+        setState(undefined);
+      }
+    } else if (state.clearOnReconnect && !state.clearWhenReady) {
+      setState((curr) =>
+        curr && curr.clearOnReconnect && !curr.clearWhenReady
+          ? { ...curr, clearWhenReady: true }
+          : curr,
+      );
+    }
+  }, [lastSeq, ready, state]);
+
+  const setError = useCallback(
+    (message: string | undefined, opts?: SetTransientActionErrorOptions) => {
+      if (!message) {
+        setState(undefined);
+        return;
+      }
+      const kind =
+        opts?.connectionKind ??
+        (opts?.source !== undefined ? connectionErrorKind(opts.source) : undefined);
+      const readyNow = readReadyNowRef.current();
+      setState({
+        message,
+        disconnect: kind === "disconnect",
+        clearWhenReady: kind !== undefined && !readyNow,
+        clearOnReconnect: kind !== undefined,
+        lastSeqAtError: opts?.lastSeqAtError ?? lastSeqRef.current ?? 0,
+        clientMessageId: opts?.clientMessageId,
+      });
+    },
+    [],
+  );
+
+  const clearError = useCallback(() => {
+    setState(undefined);
+  }, []);
+
+  const clearForSubmission = useCallback((clientMessageId: string) => {
+    setState((curr) =>
+      curr && (curr.clientMessageId === clientMessageId || curr.clearOnReconnect || curr.clearWhenReady)
+        ? undefined
+        : curr,
+    );
+  }, []);
+
+  return {
+    error: state?.message,
+    setError,
+    clearError,
+    clearForSubmission,
+  };
+}
+
+/** Returns the latest host-confirmed timeline item id (ignoring optimistic/failed local bubbles). */
+export function lastConfirmedItemId(view: SessionView | undefined): string | undefined {
+  if (!view?.items?.length) return undefined;
+  for (let i = view.items.length - 1; i >= 0; i -= 1) {
+    const item = view.items[i]!;
+    if (item.kind === "user" && (item.pending || item.failed)) continue;
+    return item.id;
+  }
+  return undefined;
+}
+
+/** Synchronous fingerprint for a text + pasted-block draft (no local file attachments). */
+export function computeDraftTextFingerprint(
+  text: string,
+  pastedBlocks: readonly PastedTextBlock[],
+): string | undefined {
+  const blocks: ContentBlock[] = [];
+  const trimmed = text.trim();
+  if (trimmed) blocks.push({ type: "text", text: trimmed });
+  for (const pasted of pastedBlocks) {
+    if (pasted.text.trim()) blocks.push({ type: "text", text: pasted.text });
+  }
+  return blocks.length > 0 ? computeSubmissionFingerprint(blocks) : undefined;
+}
+
+/**
+ * True once the host has authoritatively accepted a submission — either by echoing
+ * `local-<clientMessageId>` in the timeline, listing `clientMessageId` in `session.queue`,
+ * or (for older drivers that omit `clientId`) echoing an identical user message after the
+ * submission's baseline timeline seq.
+ */
+export function isSubmissionConfirmedByHost(
+  view: SessionView | undefined,
+  queue: readonly QueueEntry[] | undefined,
+  clientMessageId: string,
+  fallback?: {
+    fingerprint: string;
+    baselineLastSeq: number;
+    baselineTailItemId?: string;
+  },
+): boolean {
+  const items = view?.items;
+  if (view && items) {
+    const localId = `local-${clientMessageId}`;
+    const idx = view.index?.[localId];
+    const item =
+      idx !== undefined ? items[idx] : items.find((entry) => entry.id === localId);
+    if (item?.kind === "user" && !item.pending && !item.failed) {
+      return true;
+    }
+  }
+  if (queue?.some((entry) => entry.clientMessageId === clientMessageId && !entry.pending)) {
+    return true;
+  }
+  if (fallback && view && items && (view.lastSeq ?? 0) > fallback.baselineLastSeq) {
+    let startIdx: number | undefined;
+    if (fallback.baselineTailItemId !== undefined) {
+      const indexed = view.index?.[fallback.baselineTailItemId];
+      const tailIdx =
+        indexed !== undefined
+          ? indexed
+          : items.findIndex((entry) => entry.id === fallback.baselineTailItemId);
+      if (tailIdx >= 0) {
+        startIdx = tailIdx + 1;
+      } else if ((view.startSeq ?? 0) >= fallback.baselineLastSeq) {
+        startIdx = 0;
+      }
+    } else {
+      startIdx = 0;
+    }
+    if (startIdx !== undefined) {
+      for (let i = startIdx; i < items.length; i += 1) {
+        const item = items[i]!;
+        if (
+          item.kind === "user" &&
+          !item.pending &&
+          !item.failed &&
+          computeSubmissionFingerprint(item.blocks) === fallback.fingerprint
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 export function useSessionUi(computerKey: string, sessionId: string): SessionUiEntry {

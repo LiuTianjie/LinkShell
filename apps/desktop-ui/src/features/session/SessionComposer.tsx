@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  computeSubmissionFingerprint,
   emptyView,
   hasHostFeature,
   resolveSubmissionId,
@@ -10,11 +11,14 @@ import {
   type SessionView,
 } from "@linkshell/client-core";
 import {
+  RpcError,
   displayModelName,
+  type AppErrorCode,
   type SessionConfigOption,
   type SessionSummary,
 } from "@linkshell/wire";
 import {
+  composerDrafts,
   composerPendingSubmissions,
   diffReviewSessionKey,
   diffReviewStore,
@@ -28,6 +32,7 @@ import {
   useI18n,
   type Connection,
   type Locale,
+  type PastedTextBlock,
 } from "@/core";
 import { AgentMark, DesktopIcon } from "@/icons";
 import {
@@ -45,12 +50,15 @@ import { openInspectorTab, openSubagentInInspector } from "../inspector";
 import {
   buildPromptContentBlocks,
   buildSessionCommands,
+  computeDraftTextFingerprint,
   configCategoryIcon,
   configOptionDisplayLabel,
   configValueDisplayName,
   describeActionError,
   formatConfigOptionLabel,
   formatConfigValueHint,
+  isSubmissionConfirmedByHost,
+  lastConfirmedItemId,
   reportOnFailure,
   resolveSlashExecution,
   restoreComposerDraftFromBlocks,
@@ -60,6 +68,7 @@ import {
   sideCommandName,
   useClientSelector,
   useSessionCopy,
+  useTransientActionError,
   type ComposerAttachment,
 } from "./session-helpers";
 
@@ -86,6 +95,12 @@ export function SessionComposer({
   const reviewKey = diffReviewSessionKey(computerKey, session.id) ?? sessionKey;
 
   const online = useClientSelector(connection, (s) => s.status === "online", false);
+  const sessionReady = useClientSelector(
+    connection,
+    (s) => Boolean(s.ready[session.id]),
+    false,
+  );
+  const linkReady = online && sessionReady;
   const machine = useClientSelector(connection, (s) => s.machine, undefined);
   const agentInfo = useClientSelector(
     connection,
@@ -170,13 +185,27 @@ export function SessionComposer({
     clearSubmitted,
     pastedBlocks,
     setPastedBlocks,
+    pendingSubmission,
     setPendingSubmission,
     clearPendingSubmission,
   } = useComposerDraft(draftKey);
 
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState<string | undefined>();
+  const {
+    error: sendError,
+    setError: setSendError,
+    clearError: clearSendError,
+    clearForSubmission: clearSendErrorForSubmission,
+  } = useTransientActionError({
+    ready: linkReady,
+    readReadyNow: () => {
+      const state = connection.store.getState();
+      return state.status === "online" && Boolean(state.ready[session.id]);
+    },
+    lastSeq: view.lastSeq,
+    resetKey: sessionKey,
+  });
 
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
@@ -184,7 +213,26 @@ export function SessionComposer({
   const aliveRef = useRef(true);
   // The same attachment is uploaded once even when the send is retried.
   const uploadCacheRef = useRef(new Map<string, string>());
-  const reviewPendingSubmissionRef = useRef<PendingSubmission | undefined>(undefined);
+  const submittedDraftRef = useRef<
+    | {
+        clientMessageId: string;
+        fingerprint: string;
+        rawDraftText: string;
+        pastedBlocks: readonly PastedTextBlock[];
+        attachments: readonly ComposerAttachment[];
+        baselineLastSeq: number;
+        baselineTailItemId?: string;
+      }
+    | undefined
+  >(undefined);
+  const reviewPendingSubmissionRef = useRef<
+    | {
+        submission: PendingSubmission;
+        baselineLastSeq: number;
+        baselineTailItemId?: string;
+      }
+    | undefined
+  >(undefined);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -193,6 +241,117 @@ export function SessionComposer({
       revokeAttachmentPreviews(attachmentsRef.current);
     };
   }, []);
+
+  const clearSubmittedDraftSnapshot = useCallback(
+    (
+      snapshot: NonNullable<typeof submittedDraftRef.current>,
+      options?: { requireUneditedTextForAttachments?: boolean },
+    ) => {
+      if (submittedDraftRef.current?.clientMessageId === snapshot.clientMessageId) {
+        submittedDraftRef.current = undefined;
+      }
+      clearPendingSubmission();
+      const unedited = composerDrafts.getState().read(draftKey) === snapshot.rawDraftText;
+      clearSubmitted(snapshot.rawDraftText);
+      if (options?.requireUneditedTextForAttachments && !unedited) {
+        return;
+      }
+      if (snapshot.pastedBlocks.length > 0) {
+        setPastedBlocks((prev) => prev.filter((item) => !snapshot.pastedBlocks.includes(item)));
+      }
+      if (snapshot.attachments.length > 0) {
+        revokeAttachmentPreviews(snapshot.attachments);
+        if (aliveRef.current) {
+          setAttachments((prev) => prev.filter((item) => !snapshot.attachments.includes(item)));
+        }
+      }
+    },
+    [clearPendingSubmission, clearSubmitted, draftKey, setPastedBlocks],
+  );
+
+  // Reconcile a submission that actually reached the host before a network blip or timeout:
+  // once the host confirms it via timeline echo or queue summary, clear the unedited draft and error.
+  const pendingConfirmed = useMemo(() => {
+    if (!pendingSubmission) return false;
+    const snapshot =
+      submittedDraftRef.current?.clientMessageId === pendingSubmission.clientMessageId
+        ? submittedDraftRef.current
+        : undefined;
+    return isSubmissionConfirmedByHost(
+      view,
+      session.queue,
+      pendingSubmission.clientMessageId,
+      snapshot
+        ? {
+            fingerprint: snapshot.fingerprint,
+            baselineLastSeq: snapshot.baselineLastSeq,
+            baselineTailItemId: snapshot.baselineTailItemId,
+          }
+        : undefined,
+    );
+  }, [pendingSubmission, session.queue, view]);
+
+  useEffect(() => {
+    if (!pendingSubmission || !pendingConfirmed) return;
+    const snapshot =
+      submittedDraftRef.current?.clientMessageId === pendingSubmission.clientMessageId
+        ? submittedDraftRef.current
+        : undefined;
+    if (snapshot) {
+      clearSubmittedDraftSnapshot(snapshot, { requireUneditedTextForAttachments: true });
+    } else {
+      clearPendingSubmission();
+      if (
+        attachmentsRef.current.length === 0 &&
+        computeDraftTextFingerprint(text, pastedBlocks) === pendingSubmission.fingerprint
+      ) {
+        clearSubmitted(text);
+        if (pastedBlocks.length > 0) {
+          setPastedBlocks([]);
+        }
+      }
+    }
+    clearSendErrorForSubmission(pendingSubmission.clientMessageId);
+  }, [
+    clearPendingSubmission,
+    clearSendErrorForSubmission,
+    clearSubmitted,
+    clearSubmittedDraftSnapshot,
+    pastedBlocks,
+    pendingConfirmed,
+    pendingSubmission,
+    setPastedBlocks,
+    text,
+  ]);
+
+  useEffect(() => {
+    const pendingReview = reviewPendingSubmissionRef.current;
+    if (!pendingReview) return;
+    if (
+      !isSubmissionConfirmedByHost(
+        view,
+        session.queue,
+        pendingReview.submission.clientMessageId,
+        {
+          fingerprint: pendingReview.submission.fingerprint,
+          baselineLastSeq: pendingReview.baselineLastSeq,
+          baselineTailItemId: pendingReview.baselineTailItemId,
+        },
+      )
+    ) {
+      return;
+    }
+    reviewPendingSubmissionRef.current = undefined;
+    const prompt = formatDiffReviewPrompt(reviews);
+    if (
+      prompt &&
+      computeSubmissionFingerprint([{ type: "text", text: prompt }]) ===
+        pendingReview.submission.fingerprint
+    ) {
+      diffReviewStore.getState().clearSession(reviewKey);
+    }
+    clearSendErrorForSubmission(pendingReview.submission.clientMessageId);
+  }, [clearSendErrorForSubmission, reviewKey, reviews, session.queue, view]);
 
   const isRunning = session.state === "running" || view.turnActive;
   const driver = view.driver ?? session.driver;
@@ -302,7 +461,7 @@ export function SessionComposer({
       case "side": {
         if (resolution.args) {
           if (!online) {
-            setSendError(copy.offlineSendBlocked);
+            setSendError(copy.offlineSendBlocked, { connectionKind: "disconnect" });
             return { handled: true, ok: false };
           }
           await actions.askSide(session.id, resolution.args);
@@ -342,7 +501,7 @@ export function SessionComposer({
 
       case "fork": {
         if (!online) {
-          setSendError(copy.offlineSendBlocked);
+          setSendError(copy.offlineSendBlocked, { connectionKind: "disconnect" });
           return { handled: true, ok: false };
         }
         const forked = await actions.forkSession(session.id);
@@ -354,7 +513,7 @@ export function SessionComposer({
 
       case "rename": {
         if (!online) {
-          setSendError(copy.offlineSendBlocked);
+          setSendError(copy.offlineSendBlocked, { connectionKind: "disconnect" });
           return { handled: true, ok: false };
         }
         const directTitle = resolution.args.trim();
@@ -454,7 +613,7 @@ export function SessionComposer({
           return { handled: true, ok: false };
         }
         if (!online) {
-          setSendError(copy.offlineSendBlocked);
+          setSendError(copy.offlineSendBlocked, { connectionKind: "disconnect" });
           return { handled: true, ok: false };
         }
         if (resolution.resolvedValue !== option.current) {
@@ -483,7 +642,7 @@ export function SessionComposer({
   /** Resolves true once the host has the message; failures are told in the composer itself. */
   const submitMessage = async (options?: { steerNow?: boolean; overrideText?: string }): Promise<boolean> => {
     if (sending) return false;
-    setSendError(undefined);
+    clearSendError();
 
     let effectiveText = options?.overrideText ?? text;
     let immediateCommand = false;
@@ -496,7 +655,7 @@ export function SessionComposer({
         immediateCommand = Boolean(slashStep.immediate);
       } catch (error) {
         if (aliveRef.current) {
-          setSendError(describeActionError(error, copy.actionFailed, locale));
+          setSendError(describeActionError(error, copy.actionFailed, locale), { source: error });
         }
         return false;
       }
@@ -514,7 +673,7 @@ export function SessionComposer({
     // Typing stays open while the link recovers; only sending waits for the synced session (as the web client).
     const current = connection.store.getState();
     if (current.status !== "online" || !current.ready[session.id]) {
-      setSendError(copy.offlineSendBlocked);
+      setSendError(copy.offlineSendBlocked, { connectionKind: "disconnect" });
       return false;
     }
 
@@ -536,7 +695,7 @@ export function SessionComposer({
 
       // U1 Retry Idempotency: unedited retry reuses the same `clientMessageId`; substantive edit mints a fresh ID.
       const priorPending = useOverride
-        ? reviewPendingSubmissionRef.current
+        ? reviewPendingSubmissionRef.current?.submission
         : composerPendingSubmissions.getState().read(draftKey);
       const { submission, supersededClientMessageId } = resolveSubmissionId(
         priorPending,
@@ -546,9 +705,28 @@ export function SessionComposer({
       if (supersededClientMessageId) {
         connection.store.getState().discard(supersededClientMessageId);
       }
+      const baselineView = connection.store.getState().views[session.id] ?? view;
+      const baselineLastSeq = baselineView.lastSeq;
+      const baselineTailItemId = lastConfirmedItemId(baselineView);
+      const draftSnapshot = useOverride
+        ? undefined
+        : {
+            clientMessageId: submission.clientMessageId,
+            fingerprint: submission.fingerprint,
+            rawDraftText,
+            pastedBlocks: currentPasted,
+            attachments: currentAttachments,
+            baselineLastSeq,
+            baselineTailItemId,
+          };
       if (useOverride) {
-        reviewPendingSubmissionRef.current = submission;
+        reviewPendingSubmissionRef.current = {
+          submission,
+          baselineLastSeq,
+          baselineTailItemId,
+        };
       } else {
+        submittedDraftRef.current = draftSnapshot;
         setPendingSubmission(submission);
       }
 
@@ -564,14 +742,55 @@ export function SessionComposer({
         // One owner for a failed send: the composer keeps the text, attachments, and `pendingSubmission`
         // so an unedited retry reuses the exact same `clientMessageId`, while discarding the store's
         // duplicate failed card from the timeline.
-        const failedView = connection.store.getState().views[session.id];
-        const failedItem = failedView?.items[failedView.index[`local-${submission.clientMessageId}`] ?? -1];
+        const failedState = connection.store.getState();
+        const failedView = failedState.views[session.id];
+        const failedSession = failedState.sessions[session.id];
+        const alreadyConfirmed = isSubmissionConfirmedByHost(
+          failedView,
+          failedSession?.queue,
+          submission.clientMessageId,
+          {
+            fingerprint: submission.fingerprint,
+            baselineLastSeq,
+            baselineTailItemId,
+          },
+        );
+        if (alreadyConfirmed) {
+          connection.store.getState().discard(submission.clientMessageId);
+          if (useOverride) {
+            reviewPendingSubmissionRef.current = undefined;
+          } else if (
+            draftSnapshot &&
+            submittedDraftRef.current?.clientMessageId === submission.clientMessageId
+          ) {
+            clearSubmittedDraftSnapshot(draftSnapshot);
+          }
+          clearSendErrorForSubmission(submission.clientMessageId);
+          return true;
+        }
+        const localId = `local-${submission.clientMessageId}`;
+        const failedIdx = failedView?.index?.[localId];
+        const failedItem =
+          failedIdx !== undefined
+            ? failedView?.items?.[failedIdx]
+            : failedView?.items?.find((entry) => entry.id === localId);
         connection.store.getState().discard(submission.clientMessageId);
         if (aliveRef.current) {
+          const failureSource =
+            failedItem?.kind === "user"
+              ? failedItem.failureCode
+                ? RpcError.app(failedItem.failureCode as AppErrorCode, failedItem.failureReason ?? "")
+                : failedItem.failureReason
+              : undefined;
           setSendError(
-            failedItem?.kind === "user" && failedItem.failureReason
-              ? describeActionError(failedItem.failureReason, copy.sendFailedKept, locale)
+            failureSource
+              ? describeActionError(failureSource, copy.sendFailedKept, locale)
               : copy.sendFailedKept,
+            {
+              source: failureSource,
+              clientMessageId: submission.clientMessageId,
+              lastSeqAtError: failedView?.lastSeq ?? baselineLastSeq,
+            },
           );
         }
         return false;
@@ -579,18 +798,19 @@ export function SessionComposer({
 
       if (useOverride) {
         reviewPendingSubmissionRef.current = undefined;
+      } else if (
+        draftSnapshot &&
+        submittedDraftRef.current?.clientMessageId === submission.clientMessageId
+      ) {
+        clearSubmittedDraftSnapshot(draftSnapshot);
       } else {
         clearPendingSubmission();
-        clearSubmitted(rawDraftText);
-        revokeAttachmentPreviews(currentAttachments);
-        setPastedBlocks((prev) => prev.filter((item) => !currentPasted.includes(item)));
-        if (aliveRef.current) {
-          setAttachments((prev) => prev.filter((item) => !currentAttachments.includes(item)));
-        }
       }
       return true;
     } catch (error) {
-      if (aliveRef.current) setSendError(describeActionError(error, copy.sendFailedKept, locale));
+      if (aliveRef.current) {
+        setSendError(describeActionError(error, copy.sendFailedKept, locale), { source: error });
+      }
       return false;
     } finally {
       if (aliveRef.current) setSending(false);
@@ -618,6 +838,9 @@ export function SessionComposer({
       }
       if (restored.attachments.length > 0) {
         setAttachments((prev) => [...prev, ...restored.attachments]);
+      }
+      if (restored.text || restored.attachments.length > 0) {
+        clearSendError();
       }
     } catch (error) {
       reportDesktopError(describeActionError(error, copy.actionFailed, locale));
@@ -816,7 +1039,10 @@ export function SessionComposer({
         ) : (
           <ComposerBox
             value={text}
-            onChange={setText}
+            onChange={(next) => {
+              setText(next);
+              clearSendError();
+            }}
             placeholder={
               isRunning
                 ? canSteer
@@ -829,25 +1055,34 @@ export function SessionComposer({
             cwd={session.cwd}
             commands={commands}
             attachments={attachments}
-            onAddAttachments={(added) => setAttachments((prev) => [...prev, ...added])}
-            onRemoveAttachment={(id) =>
+            onAddAttachments={(added) => {
+              setAttachments((prev) => [...prev, ...added]);
+              clearSendError();
+            }}
+            onRemoveAttachment={(id) => {
               setAttachments((prev) => {
                 const target = prev.find((item) => item.id === id);
                 if (target) revokeAttachmentPreviews([target]);
                 return prev.filter((item) => item.id !== id);
-              })
-            }
+              });
+              clearSendError();
+            }}
             pastedBlocks={pastedBlocks}
-            onAddPastedBlock={(block) => setPastedBlocks((prev) => [...prev, block])}
+            onAddPastedBlock={(block) => {
+              setPastedBlocks((prev) => [...prev, block]);
+              clearSendError();
+            }}
             onExpandPastedBlock={(id) => {
               const target = pastedBlocks.find((b) => b.id === id);
               if (!target) return;
               setPastedBlocks((prev) => prev.filter((b) => b.id !== id));
               setText((curr) => (curr ? `${curr}\n${target.text}` : target.text));
+              clearSendError();
             }}
-            onRemovePastedBlock={(id) =>
-              setPastedBlocks((prev) => prev.filter((b) => b.id !== id))
-            }
+            onRemovePastedBlock={(id) => {
+              setPastedBlocks((prev) => prev.filter((b) => b.id !== id));
+              clearSendError();
+            }}
             onSubmit={(options) => void submitMessage(options)}
             onCycleMode={modeOption ? handleCycleMode : undefined}
             onCancel={isRunning && online ? handleCancel : undefined}
@@ -905,7 +1140,11 @@ export function SessionComposer({
                     disabled={sending || !hasSendablePayload}
                     onClick={() => void submitMessage()}
                   >
-                    <DesktopIcon name="arrow-up" size="sm" />
+                    {sending ? (
+                      <DesktopIcon name="spinner" size="sm" />
+                    ) : (
+                      <DesktopIcon name="arrow-up" size="sm" />
+                    )}
                   </button>
                 </Tooltip>
               </>

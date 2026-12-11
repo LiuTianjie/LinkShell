@@ -1,4 +1,4 @@
-// What the iTool account service (Supabase auth, or itool.tech's proxy in front of it) answers
+// What the self-hosted iTool Core account service (or itool.tech's proxy) answers
 // when a sign-in fails, in the words the app and the desktop show. One table, so the phone and
 // the computer never describe the same refusal differently. No I/O and no imports: the CLI
 // compiles this file directly.
@@ -22,7 +22,7 @@ export type AccountErrorCode =
   | "unknown";
 
 export const ACCOUNT_ERROR_MESSAGES: Record<AccountErrorCode, string> = {
-  // Supabase answers the same for a wrong password and for an account that has none (signed up
+  // The auth service answers the same for a wrong password and for an account that has none (signed up
   // with GitHub or Google), so the message has to cover both.
   invalid_credentials: "邮箱或密码不正确。用 GitHub 或 Google 注册的账号没有密码，请用对应的按钮登录。",
   email_not_confirmed: "邮箱还没有验证，请先查收 iTool 发送的验证邮件。",
@@ -46,7 +46,7 @@ export function accountErrorMessage(code: AccountErrorCode): string {
   return ACCOUNT_ERROR_MESSAGES[code];
 }
 
-/** A refusal that a retry elsewhere (the other route to Supabase) would only repeat. */
+/** A refusal that a retry elsewhere (another route to iTool Core) would only repeat. */
 export function isDefinitiveAccountError(code: AccountErrorCode): boolean {
   return !["unavailable", "network", "timeout", "unknown"].includes(code);
 }

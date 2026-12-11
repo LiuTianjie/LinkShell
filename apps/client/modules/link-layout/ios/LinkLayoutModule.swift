@@ -288,6 +288,21 @@ public class LinkLayoutModule: Module {
     AsyncFunction("getLiveActivityPushToStartToken") { () async -> String? in
       await self.liveActivityPushToStartToken()
     }
+    AsyncFunction("setLiveActivityPushToStartAuth") { (payload: [String: String]?) async in
+      if let payload,
+         let deviceId = payload["deviceId"],
+         let grant = payload["grant"],
+         let serviceUrl = payload["serviceUrl"] {
+        LiveActivityPushToStartStore.save(
+          LiveActivityPushToStartAuth(deviceId: deviceId, grant: grant, serviceUrl: serviceUrl)
+        )
+        await MainActor.run {
+          LiveActivityEarlyObserver.shared.retryUnboundActivities()
+        }
+      } else {
+        LiveActivityPushToStartStore.clear()
+      }
+    }
     AsyncFunction("setLiveActivityPushReady") { (id: String) async in
       await MainActor.run {
         #if canImport(ActivityKit)
@@ -682,7 +697,7 @@ public class LinkLayoutModule: Module {
     UserDefaults.standard.removeObject(forKey: "LinkShellLiveActivity.remote." + activity.id)
     LiveActivityMetadata.clear(activityID: activity.id)
     LiveActivityBrowsing.clear(activityID: activity.id)
-    LiveActivityEarlyObserver.shared.releaseBackgroundTask(for: activity.id)
+    LiveActivityEarlyObserver.shared.cleanupActivity(activity.id)
     if activeActivityId == activity.id { activeActivityId = nil }
     await activity.end(nil, dismissalPolicy: .immediate)
     sendEvent("onLiveActivityPushToken", ["activityId": activity.id, "ended": true])
@@ -830,7 +845,7 @@ public class LinkLayoutModule: Module {
             UserDefaults.standard.removeObject(forKey: "LinkShellLiveActivity.remote." + activity.id)
             LiveActivityMetadata.clear(activityID: activity.id)
             LiveActivityBrowsing.clear(activityID: activity.id)
-            LiveActivityEarlyObserver.shared.releaseBackgroundTask(for: activity.id)
+            LiveActivityEarlyObserver.shared.cleanupActivity(activity.id)
             self?.clearRotationReferences(for: activity.id)
             self?.pushTokenTasks.removeValue(forKey: activity.id)?.cancel()
             self?.activityStateTasks.removeValue(forKey: activity.id)
@@ -934,7 +949,7 @@ public class LinkLayoutModule: Module {
           UserDefaults.standard.removeObject(forKey: "LinkShellLiveActivity.remote." + activityId)
           LiveActivityMetadata.clear(activityID: activityId)
           LiveActivityBrowsing.clear(activityID: activityId)
-          LiveActivityEarlyObserver.shared.releaseBackgroundTask(for: activityId)
+          LiveActivityEarlyObserver.shared.cleanupActivity(activityId)
         }
       }
       #endif

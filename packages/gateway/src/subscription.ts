@@ -1,8 +1,8 @@
 import type { GatewayOptions } from "./relay.js";
 
 // The official gateway is part of the iTool membership: any active member (monthly or yearly)
-// has LinkShell. The gateway asks iTool's `itool_entitlement_for(uid, 'linkshell')` with the
-// service-role key, on its own behalf, not with the user's token.
+// has LinkShell. The gateway asks iTool Core's `itool_entitlement_for(uid, 'linkshell')` with the
+// server billing key, on its own behalf, not with the user's token.
 
 // Locale-neutral www URL: itool.tech routes /pro to /zh/pro or /en/pro from the browser's locale.
 export const MEMBERSHIP_URL = "https://www.itool.tech/pro?from=linkshell";
@@ -57,14 +57,14 @@ export function subscriptionFromEntitlement(value: unknown): SubscriptionCheck {
   return { status: body.active ? "active" : "inactive" };
 }
 
-export function supabaseSubscriptions(supabase: { url: string; anonKey: string; serviceRoleKey: string }): CheckSubscription {
+export function accountSubscriptions(account: { url: string; anonKey: string; billingKey: string }): CheckSubscription {
   return async (userId) => {
-    if (!supabase.url || !supabase.anonKey) return { status: "unknown", reason: "missing_supabase_config" };
-    if (!supabase.serviceRoleKey) return { status: "unknown", reason: "missing_service_role_key" };
+    if (!account.url || !account.anonKey) return { status: "unknown", reason: "missing_account_config" };
+    if (!account.billingKey) return { status: "unknown", reason: "missing_billing_key" };
     try {
-      const response = await fetch(`${supabase.url.replace(/\/$/, "")}/rest/v1/rpc/itool_entitlement_for`, {
+      const response = await fetch(`${account.url.replace(/\/$/, "")}/rest/v1/rpc/itool_entitlement_for`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${supabase.serviceRoleKey}`, apikey: supabase.anonKey, "Content-Type": "application/json" },
+        headers: { Authorization: `Bearer ${account.billingKey}`, apikey: account.anonKey, "Content-Type": "application/json" },
         body: JSON.stringify({ p_user: userId, p_product: "linkshell" }),
         signal: AbortSignal.timeout(5_000),
       });
@@ -145,7 +145,7 @@ export function requirePro(
       await entry.pending;
     }
     // Roll out revalidation explicitly; a code upgrade alone must preserve the
-    // existing admission behavior during a Supabase/network incident.
+    // existing admission behavior during an iTool Core/network incident.
     if (!options.enforceGrace) {
       if (account.result?.status === "inactive") return admissionDenialMessage(MEMBERSHIP_REQUIRED_CODE, options.locale);
       return undefined;

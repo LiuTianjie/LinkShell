@@ -14,7 +14,7 @@ const { LoginError } = await import("../src/commands/login-error.js");
 const auth = await import("../src/auth.js");
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 
-const SUPABASE = "https://api.itool.tech";
+const ACCOUNT_CORE = "https://api.itool.tech";
 const realFetch = globalThis.fetch;
 const existing = { accessToken: "existing", refreshToken: "existing-refresh", userId: "existing-user", expiresAt: Date.now() + 3_600_000 };
 const session = (access = "access-new") => ({
@@ -57,9 +57,9 @@ describe("PKCE", () => {
     expect(a.challenge).toBe(signIn.pkceChallenge(a.verifier));
   });
 
-  it("asks Supabase for the provider with the loopback the allowlist names", () => {
+  it("asks iTool Core for the provider with the loopback the allowlist names", () => {
     const github = new URL(signIn.authorizeURL("github", "http://127.0.0.1:5123/linkshell/callback", "challenge"));
-    expect(`${github.origin}${github.pathname}`).toBe(`${SUPABASE}/auth/v1/authorize`);
+    expect(`${github.origin}${github.pathname}`).toBe(`${ACCOUNT_CORE}/auth/v1/authorize`);
     expect(Object.fromEntries(github.searchParams)).toEqual({
       provider: "github", redirect_to: "http://127.0.0.1:5123/linkshell/callback",
       code_challenge: "challenge", code_challenge_method: "s256", scopes: "read:user user:email",
@@ -73,7 +73,7 @@ describe("email and password", () => {
     const calls = remote(() => Response.json(session()));
     const result = await signIn.loginWithPassword({ email: "  new@example.com ", password: "secret pw" });
     expect(result).toEqual({ success: true, plan: "pro", tier: "yearly", email: "new@example.com", userId: "u-new", accessToken: "access-new" });
-    expect(calls[0]).toEqual({ url: `${SUPABASE}/auth/v1/token?grant_type=password`, body: { email: "new@example.com", password: "secret pw" } });
+    expect(calls[0]).toEqual({ url: `${ACCOUNT_CORE}/auth/v1/token?grant_type=password`, body: { email: "new@example.com", password: "secret pw" } });
     expect(calls.some(({ url }) => url.includes("/auth/v1/user"))).toBe(false);
     expect(calls.some(({ url }) => url.includes("www.itool.tech"))).toBe(false);
     const file = join(home, "auth.json");
@@ -91,7 +91,7 @@ describe("email and password", () => {
       const failure = await signIn.loginWithPassword({ email: "new@example.com", password: "wrong" }).catch((reason: unknown) => reason);
       expect(failure).toBeInstanceOf(LoginError);
       expect((failure as InstanceType<typeof LoginError>).code).toBe(code);
-      expect(calls.map(({ url }) => url)).toEqual([`${SUPABASE}/auth/v1/token?grant_type=password`]);
+      expect(calls.map(({ url }) => url)).toEqual([`${ACCOUNT_CORE}/auth/v1/token?grant_type=password`]);
       expect(auth.loadAuth()?.userId).toBe("existing-user");
     }
   });
@@ -116,7 +116,7 @@ describe("email and password", () => {
     const controller = new AbortController();
     vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === `${SUPABASE}/auth/v1/token?grant_type=password`) return Response.json(session());
+      if (url === `${ACCOUNT_CORE}/auth/v1/token?grant_type=password`) return Response.json(session());
       // The plan lookup is in flight when the person cancels.
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
@@ -152,7 +152,7 @@ describe("GitHub and Google through the loopback", () => {
     expect(answer.headers.get("location")).toBe("/linkshell/done?status=ok");
     expect(await login.result).toMatchObject({ success: true, userId: "u-new", accessToken: "oauth" });
 
-    const exchange = calls.find(({ url }) => url === `${SUPABASE}/auth/v1/token?grant_type=pkce`)!.body as { auth_code: string; code_verifier: string };
+    const exchange = calls.find(({ url }) => url === `${ACCOUNT_CORE}/auth/v1/token?grant_type=pkce`)!.body as { auth_code: string; code_verifier: string };
     expect(exchange.auth_code).toBe("one-time-code");
     expect(signIn.pkceChallenge(exchange.code_verifier)).toBe(authorize.searchParams.get("code_challenge"));
     expect(auth.loadAuth()).toMatchObject({ accessToken: "oauth", userId: "u-new" });
@@ -173,7 +173,7 @@ describe("GitHub and Google through the loopback", () => {
     const callback = await login.callback;
     await realFetch(`${callback}?code=c1`, { redirect: "manual" });
     expect(await failure).toMatchObject({ code: "network" });
-    expect(calls.map(({ url }) => url)).toEqual([`${SUPABASE}/auth/v1/token?grant_type=pkce`]);
+    expect(calls.map(({ url }) => url)).toEqual([`${ACCOUNT_CORE}/auth/v1/token?grant_type=pkce`]);
   });
 
   it("reports the provider's refusal and keeps the existing login", async () => {
@@ -195,7 +195,7 @@ describe("GitHub and Google through the loopback", () => {
     await expect(login.result).rejects.toThrow("这个邮箱已经用另一种方式注册过");
   });
 
-  it("passes an error Supabase put in the fragment on, and nothing else from it", async () => {
+  it("passes an error the auth service put in the fragment on, and nothing else from it", async () => {
     remote(() => { throw new Error("no request expected"); });
     const login = start();
     const callback = await login.callback;

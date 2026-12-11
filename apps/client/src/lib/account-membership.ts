@@ -13,7 +13,7 @@ async function tokenFor(userId: string): Promise<string> {
 
 export async function loadAccountMembership(userId: string) {
   return fetchProMembership({
-    supabaseUrl: accountConfig.url,
+    accountUrl: accountConfig.url,
     anonKey: accountConfig.anonKey,
     accessToken: await tokenFor(userId),
     userId,

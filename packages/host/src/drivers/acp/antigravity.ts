@@ -2240,7 +2240,7 @@ export class AntigravityDriver extends AcpDriver {
     if (!existsSync(dbPath)) return undefined;
     let db: DatabaseSync | undefined;
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
       const schemaCheck = verifySqliteTableColumns(
         db,
         "conversation_summaries",
@@ -2248,6 +2248,10 @@ export class AntigravityDriver extends AcpDriver {
         ANTIGRAVITY_DESKTOP_INTEGRATION,
       );
       if (!schemaCheck.ok) {
+        if (/database is locked|SQLITE_BUSY/i.test(schemaCheck.reason)) {
+          // Transient SQLite write lock from Antigravity Desktop is not a schema drift.
+          return this.desktopRowsCache?.rows;
+        }
         const drift = new PrivateBoundaryError(
           "schema_drift",
           ANTIGRAVITY_DESKTOP_INTEGRATION,

@@ -76,12 +76,10 @@ const gateway = await startGateway({ port: 8787, databasePath: "./relay.db" });
 | `TRUSTED_PROXIES` | 空 | 反向代理的 IP（网关看到的来源地址），逗号分隔；IPv4 可以写成网段，如 `172.16.0.0/12`。只有连接来自这些地址时才采信 `X-Forwarded-For`；留空则一律按直接连接的地址计算限流 |
 | `WS_CONNECT_RATE_LIMIT_MAX` | `20` | 每个 IP 在一个时间窗口内允许的连接次数（本机回环地址不限） |
 | `WS_CONNECT_RATE_LIMIT_WINDOW_MS` | `60000` | 上面的时间窗口 |
-| `ITOOL_CORE_URL` | - | iTool 账号 API 地址。设置后优先用于账号与权益校验 |
+| `ITOOL_CORE_URL` | - | 自托管 iTool Core 账号 API 地址（如 `https://api.itool.tech`） |
 | `ITOOL_CORE_ANON_KEY` | `itool-core` | iTool Core 的公开请求标识 |
 | `ITOOL_CORE_BILLING_KEY` | - | 官方网关查询 LinkShell 权益的服务端密钥 |
-| `SUPABASE_URL`、`SUPABASE_ANON_KEY` | - | 原有 Supabase 账号部署的兼容配置 |
 | `AUTH_REQUIRED` | `false` | 设为 `true`：电脑必须登录账号并且订阅有效才能接入（手机不受影响） |
-| `SUPABASE_SERVICE_ROLE_KEY` | - | Supabase 账号部署查询权益使用的服务端密钥 |
 | `MEMBERSHIP_REVALIDATION_ENABLED` | `false` | 显式启用已连接电脑的周期权益复检、TURN 发证复检及有限故障宽限。默认保持原有仅连接时检查策略 |
 | `MEMBERSHIP_FAILURE_GRACE_SECONDS` | `3600` | 启用复检时的故障宽限，单位秒，最小 `300`；不改变会员套餐和到期时间 |
 | `TURN_SECRET`、`TURN_URLS` | - | 两个都设置后，给电脑签发 TURN 临时凭证，屏幕视频在直连不通时经这台 coturn 中继。`TURN_SECRET` 与 coturn 的 `static-auth-secret` 相同；`TURN_URLS` 是逗号分隔的 `stun:`/`turn:`/`turns:` 地址。部署见 `deploy/turn/` 和 docs/deploy.md |
@@ -98,19 +96,18 @@ const gateway = await startGateway({ port: 8787, databasePath: "./relay.db" });
 
 ### 带账号和订阅校验的部署
 
-官方网关使用 iTool Core（`ITOOL_CORE_URL=https://api.itool.tech`），并通过 `ITOOL_CORE_BILLING_KEY` 查询 LinkShell 权益。配对模式可直接运行，无需账号变量。下面是已有 Supabase 账号部署的兼容配置。
+官方网关使用自托管 iTool Core（`ITOOL_CORE_URL=https://api.itool.tech`），并通过 `ITOOL_CORE_BILLING_KEY` 查询 LinkShell 权益。配对模式可直接运行，无需账号变量。
 
 官方网关是这样配置的（见仓库根目录的 `luma-gateway.yml`）：
 
 ```bash
 AUTH_REQUIRED=true
-SUPABASE_URL=https://<project>.supabase.co
-SUPABASE_ANON_KEY=...
-SUPABASE_SERVICE_ROLE_KEY=...
+ITOOL_CORE_URL=https://api.itool.tech
+ITOOL_CORE_BILLING_KEY=...
 ```
 
-- 账号令牌通过所选账号后端的 `/auth/v1/user` 校验。
-- 会员查的是 iTool 的 `itool_entitlement_for(uid, 'linkshell')`（service-role key）：`active` 为 true 才算有效。月度、年度会员都包含 LinkShell，在 https://www.itool.tech/zh/pro?from=linkshell 开通。
+- 账号令牌通过 iTool Core 的 `/auth/v1/user` 校验。
+- 会员查的是 iTool Core 的 `itool_entitlement_for(uid, 'linkshell')`（使用 `ITOOL_CORE_BILLING_KEY`）：`active` 为 true 才算有效。月度、年度会员都包含 LinkShell，在 https://www.itool.tech/zh/pro?from=linkshell 开通。
 - 默认仍只在电脑连接时检查一次，查询失败时保持现有放行行为。仅更新代码不会主动复检或踢掉已有连接。
 - 经单独启用 `MEMBERSHIP_REVALIDATION_ENABLED=true` 后，电脑连接时、每 5 分钟以及签发 TURN 凭证前检查权益；同账号查询合并，并缓存 1 分钟。已明确到期时断开官方网关连接。
 - 启用复检后，查询失败时保留有限宽限：最近一次确认有效后的默认 60 分钟内可继续使用；网关启动后的前 60 分钟也允许首次查询故障。连续失败、重连或清理闲置缓存不会重置宽限；同一网关进程中已确认到期的账号不会因后续网络故障放行。网关重启会重新开始启动宽限，恢复查询后按真实权益处理。可用 `MEMBERSHIP_FAILURE_GRACE_SECONDS` 调整此窗口。
@@ -126,7 +123,7 @@ SUPABASE_SERVICE_ROLE_KEY=...
 | `WS` | `/v2/connect` | 电脑（host）和手机 App 的连接 |
 | `GET` | `/healthz` | 健康检查 |
 
-`/` 提供新版网页客户端，`/assets/*` 提供静态资源，`/config.js` 返回公开部署配置。未配置 Supabase 时自动使用当前网关配对；官方配置启用账号入口。`WEB_PREVIEW_ORIGIN` 可指定独立端口预览来源。其他路径返回 404。
+`/` 提供新版网页客户端，`/assets/*` 提供静态资源，`/config.js` 返回公开部署配置。未配置 `ITOOL_CORE_URL` 时自动使用当前网关配对；官方配置启用账号入口。`WEB_PREVIEW_ORIGIN` 可指定独立端口预览来源。其他路径返回 404。
 
 ```bash
 curl http://localhost:8787/healthz
@@ -153,7 +150,7 @@ curl http://localhost:8787/healthz
 0.6.0 去掉了 1.x 的那一半，只保留中继：
 
 - 1.x 的接口没有了：`/ws`、`/pairings*`、`/sessions*`、`/tunnel/*`，以及根路径上的网页控制台。1.x 的 App 和 `linkshell start` 不能再连接这个网关。
-- 这些环境变量不再读取，可以删掉：`PAIRING_TTL_MS`、`PAIRING_RATE_LIMIT_*`、`CLAIM_FAILURE_RATE_LIMIT_*`、`SUPABASE_GATEWAY_TOKEN_TABLE`、`SUPABASE_GATEWAY_PAIRING_TABLE`、`SUPABASE_STATE_TIMEOUT_MS`、`WEB_DIST`。
+- 这些 1.x 环境变量不再读取，可以删掉：`PAIRING_TTL_MS`、`PAIRING_RATE_LIMIT_*`、`CLAIM_FAILURE_RATE_LIMIT_*`、`WEB_DIST` 以及旧版外部账号表/超时配置。
 - 数据文件和格式没有变：沿用原来的 `relay.db`（Docker 沿用原来的卷），已配对的手机不用重新配对。2.x 的 CLI 和 App 不需要任何改动。
 - 作为库使用时：`@linkshell/gateway/embedded` 的 `startEmbeddedGateway` 换成 `startGateway`；`@linkshell/gateway-v2` 已并入本包，不再单独发布。
 

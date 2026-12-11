@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fetchProMembership, MembershipError, type MembershipTier } from "../../client-core/src/pro-membership.js";
-import { getValidToken, loadAuth, SUPABASE_ANON_KEY, SUPABASE_URL } from "./auth.js";
+import { ACCOUNT_ANON_KEY, ACCOUNT_URL, getValidToken, loadAuth } from "./auth.js";
 import { linkshellDir } from "./utils/daemon.js";
 
 export interface DesktopMembership {
@@ -63,7 +63,7 @@ async function accountToken(expectedUserId?: string): Promise<{ userId: string; 
 
 /** Looks up LinkShell entitlement directly against the account service (`api.itool.tech`). */
 export async function lookupMembership(accessToken: string, signal?: AbortSignal): Promise<DesktopMembership> {
-  const membership = await fetchProMembership({ accessToken, supabaseUrl: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY, signal });
+  const membership = await fetchProMembership({ accessToken, accountUrl: ACCOUNT_URL, anonKey: ACCOUNT_ANON_KEY, signal });
   return {
     plan: membership.plan,
     planExpiresAt: membership.expiresAt ?? null,

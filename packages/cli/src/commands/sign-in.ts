@@ -1,7 +1,7 @@
 import * as http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
-import { saveAuth, SUPABASE_ANON_KEY, SUPABASE_URL, type AuthTokens } from "../auth.js";
+import { ACCOUNT_ANON_KEY, ACCOUNT_URL, saveAuth, type AuthTokens } from "../auth.js";
 import { isHeadlessSession } from "../utils/format.js";
 import { cacheMembership, lookupMembership, type DesktopMembership } from "../pro-membership.js";
 import { oauthErrorCode, tokenErrorCode } from "../../../client-core/src/account-errors.js";
@@ -24,7 +24,7 @@ export interface LoginResult {
   accessToken: string;
 }
 
-/** A Supabase session, as `/auth/v1/token` (and itool.tech's proxy of it) returns it. */
+/** An iTool Core session, as `/auth/v1/token` returns it. */
 export interface SessionGrant {
   accessToken: string;
   refreshToken: string;
@@ -60,8 +60,8 @@ function bounded(signal: AbortSignal | undefined, timeout: AbortSignal): AbortSi
 async function fetchUser(accessToken: string, signal?: AbortSignal): Promise<{ id: string; email?: string }> {
   let response: Response;
   try {
-    response = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
-      headers: { Authorization: `Bearer ${accessToken}`, apikey: SUPABASE_ANON_KEY },
+    response = await fetch(`${ACCOUNT_URL}/auth/v1/user`, {
+      headers: { Authorization: `Bearer ${accessToken}`, apikey: ACCOUNT_ANON_KEY },
       signal: bounded(signal, AbortSignal.timeout(USER_TIMEOUT_MS)),
     });
   } catch {
@@ -127,9 +127,9 @@ export async function exchangeGrant(grant: Grant, signal?: AbortSignal): Promise
   const timeout = AbortSignal.timeout(EXCHANGE_TIMEOUT_MS);
   let response: Response;
   try {
-    response = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=${type}`, {
+    response = await fetch(`${ACCOUNT_URL}/auth/v1/token?grant_type=${type}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY },
+      headers: { "Content-Type": "application/json", apikey: ACCOUNT_ANON_KEY },
       body: JSON.stringify(fields),
       signal: bounded(signal, timeout),
     });
@@ -172,7 +172,7 @@ export function authorizeURL(provider: OAuthProvider, redirectTo: string, challe
     // As the app asks: without user:email a GitHub account with a private email has none.
     ...(provider === "github" ? { scopes: "read:user user:email" } : {}),
   });
-  return `${SUPABASE_URL}/auth/v1/authorize?${query}`;
+  return `${ACCOUNT_URL}/auth/v1/authorize?${query}`;
 }
 
 export function openInBrowser(url: string): void {
@@ -231,7 +231,7 @@ function loopbackPage(state: PageState | "forward"): string {
 </main>
 <script>
   var state = ${JSON.stringify(state)};
-  ${state === "forward" ? `// Supabase can put an OAuth error in the fragment, which never reaches a server: pass only
+  ${state === "forward" ? `// The auth service can put an OAuth error in the fragment, which never reaches a server: pass only
   // the error fields on to the listener, nothing else the fragment might hold.
   var fragment = new URLSearchParams(location.hash.slice(1));
   var forward = new URLSearchParams();

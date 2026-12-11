@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-// Account tokens (Supabase JWTs from the iTool login). The gateway only needs
+// Account tokens (JWTs from the self-hosted iTool Core auth service). The gateway only needs
 // to know whose token it is; it never sees passwords.
 
 export interface Account {
@@ -13,7 +13,7 @@ export type VerifyToken = (token: string) => Promise<Account | undefined>;
 const DEFAULT_CACHE_TTL_MS = 45_000;
 const DEFAULT_MAX_CACHE_ENTRIES = 5000;
 
-export function supabaseVerifier(
+export function accountVerifier(
   url: string,
   anonKey: string,
   options: { now?: () => number; ttlMs?: number; maxEntries?: number } = {},

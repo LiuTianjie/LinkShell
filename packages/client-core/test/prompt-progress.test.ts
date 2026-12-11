@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { SessionEvent, SessionSummary } from "@linkshell/wire";
+import { RpcError, type SessionEvent, type SessionSummary } from "@linkshell/wire";
 import { HostLink, type LinkStatus } from "../src/host-link.js";
 import { createClientStore } from "../src/store.js";
 import { emptyView } from "../src/timeline.js";
@@ -168,5 +168,27 @@ describe("prompt feedback across delivery and turn events", () => {
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({ kind: "user", id: "local-message-1" });
     expect((items[0] as { failed?: boolean }).failed).toBeUndefined();
+  });
+
+  it("preserves structured failureCode on failed user items and clears outbox on local ls_message echoes", async () => {
+    const { store, call, event } = setup();
+    call.mockRejectedValueOnce(RpcError.app("closed", "连接已断开 (sessions.prompt)"));
+    await expect(store.getState().send(session.id, content)).resolves.toBe("failed");
+    expect(store.getState().views[session.id]?.items[0]).toMatchObject({
+      kind: "user",
+      id: "local-message-1",
+      failed: true,
+      failureCode: "closed",
+      failureReason: "连接已断开 (sessions.prompt)",
+    });
+
+    event(1, { sessionUpdate: "ls_message", messageId: "local-message-1", role: "user", content });
+    vi.advanceTimersByTime(16);
+    expect(store.getState().outbox["message-1"]).toBeUndefined();
+    expect(store.getState().views[session.id]?.items[0]).toMatchObject({
+      kind: "user",
+      id: "local-message-1",
+    });
+    expect((store.getState().views[session.id]?.items[0] as { failed?: boolean }).failed).toBeUndefined();
   });
 });

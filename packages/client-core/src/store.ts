@@ -20,6 +20,7 @@ import {
   type WorktreeEntry,
   type SideChat,
 } from "@linkshell/wire";
+import { extractRpcErrorCode } from "./action-errors.js";
 import type { HostLink, LinkStatus } from "./host-link.js";
 import { resolveSessionPreferences, type SessionPreferencesStore } from "./session-preferences.js";
 import { applyTaskEvent, mergeTaskList, type TaskRecords } from "./tasks.js";
@@ -340,14 +341,19 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
     const subagentEntries = hasSubagentViews ? Object.entries(subagentViews) : undefined;
     const bySubagent = hasSubagentViews ? new Map<string, SessionEvent[]>() : undefined;
     for (const event of batch) {
-      if (event.update.sessionUpdate === "user_message_chunk" && event.update.messageId?.startsWith("local-")) {
-        const confirmedId = event.update.messageId.slice("local-".length);
-        if (confirmedId in outbox) {
-          outbox = { ...outbox };
-          delete outbox[confirmedId];
-          outboxCreatedAt.delete(confirmedId);
-          dismissedOutbox.add(confirmedId);
-        }
+      const confirmedId =
+        event.update.sessionUpdate === "user_message_chunk" && event.update.messageId?.startsWith("local-")
+          ? event.update.messageId.slice("local-".length)
+          : event.update.sessionUpdate === "ls_message" &&
+              event.update.role === "user" &&
+              event.update.messageId.startsWith("local-")
+            ? event.update.messageId.slice("local-".length)
+            : undefined;
+      if (confirmedId && confirmedId in outbox) {
+        outbox = { ...outbox };
+        delete outbox[confirmedId];
+        outboxCreatedAt.delete(confirmedId);
+        dismissedOutbox.add(confirmedId);
       }
       const records = tasks[event.sessionId] ?? {};
       const nextTasks = applyTaskEvent(records, event);
@@ -624,9 +630,10 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
           return "failed" as const;
         }
         const reason = error instanceof Error ? error.message.trim().slice(0, 320) : undefined;
+        const code = extractRpcErrorCode(error).appCode;
         // A failed enqueue may not have an optimistic bubble yet.
         updateView(pending.sessionId, (view) => markMessageFailed(view.index[`local-${clientMessageId}`] === undefined
-          ? addOptimisticMessage(view, clientMessageId, pending.content) : view, clientMessageId, reason));
+          ? addOptimisticMessage(view, clientMessageId, pending.content) : view, clientMessageId, reason, code));
         return "failed" as const;
       }
     };

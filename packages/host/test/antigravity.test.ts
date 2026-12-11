@@ -529,7 +529,7 @@ describe("Antigravity transcript tail and tool mapping", () => {
               { id: "w", name: "write_to_file", args: { TargetFile: "/repo/a.ts", CodeContent: "export {};\n" } },
               { id: "r", name: "replace_file_content", args: { TargetFile: "/repo/b.ts", TargetContent: "old", ReplacementContent: "new" } },
               { id: "s", name: "invoke_subagent", args: { Subagents: [{ TypeName: "research", Role: "Researcher", Prompt: "Look around" }] } },
-              { id: "m", name: "call_mcp_tool", args: { ServerName: "supabase", ToolName: "execute_sql", Arguments: { query: "select 1" } } },
+              { id: "m", name: "call_mcp_tool", args: { ServerName: "postgres", ToolName: "execute_sql", Arguments: { query: "select 1" } } },
             ],
           }),
           line({ step_index: 2, type: "GENERIC", status: "DONE", content: "Created file" }),
@@ -547,7 +547,7 @@ describe("Antigravity transcript tail and tool mapping", () => {
         toolCallId: "s",
         detail: { type: "subagent", action: "spawn", agentType: "research", name: "Researcher", task: "Look around", nativeSessionId: "1387c386-51c1-4a2c-b02a-a266794155bd" },
       });
-      expect(calls[3]).toMatchObject({ toolCallId: "m", detail: { type: "mcp", server: "supabase", tool: "execute_sql" }, rawInput: { query: "select 1" } });
+      expect(calls[3]).toMatchObject({ toolCallId: "m", detail: { type: "mcp", server: "postgres", tool: "execute_sql" }, rawInput: { query: "select 1" } });
       expect(calls[4]).toMatchObject({ toolCallId: "agy:checkpoint:6", detail: { type: "compaction" } });
     } finally {
       rmSync(root, { recursive: true, force: true });

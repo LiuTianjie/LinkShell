@@ -9,7 +9,7 @@ import type { Socket } from "node:net";
 import WebSocket, { WebSocketServer } from "ws";
 import { localWebSocket } from "@linkshell/host/local-transport";
 import { gatewayStatusSchema, isMethodName, machineInfoSchema, rpcMessageSchema, type GatewayStatus, type MachineEntry, type MachineInfo } from "@linkshell/wire";
-import { getValidToken, loadAuth, SUPABASE_ANON_KEY, SUPABASE_URL } from "../auth.js";
+import { ACCOUNT_ANON_KEY, ACCOUNT_URL, getValidToken, loadAuth } from "../auth.js";
 import { cachedMembership, cacheMembership } from "../pro-membership.js";
 import { standaloneBundle } from "../utils/standalone.js";
 import { fetchProMembership, fetchReferralSummary, MembershipError } from "../../../client-core/src/pro-membership.js";
@@ -757,8 +757,8 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
           let membership;
           try {
             membership = await fetchProMembership({
-              supabaseUrl: SUPABASE_URL,
-              anonKey: SUPABASE_ANON_KEY,
+              accountUrl: ACCOUNT_URL,
+              anonKey: ACCOUNT_ANON_KEY,
               accessToken: current.accessToken,
               userId: current.userId,
               signal: accountAbort.signal,
@@ -789,8 +789,8 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
           let referral;
           try {
             referral = await fetchReferralSummary({
-              supabaseUrl: SUPABASE_URL,
-              anonKey: SUPABASE_ANON_KEY,
+              accountUrl: ACCOUNT_URL,
+              anonKey: ACCOUNT_ANON_KEY,
               accessToken: current.accessToken,
               userId: current.userId,
               locale,

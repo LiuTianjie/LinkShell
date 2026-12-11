@@ -172,9 +172,9 @@ Host 的 `LINKSHELL_ICE_SERVERS` 设置 STUN 列表；`off` 禁用通用 DataCha
 
 ## 网页客户端
 
-同一个网关镜像在根路径提供新版网页，官方入口为 `https://gateway.itool.tech`。自托管无需 Supabase，打开自己的网关域名即可使用设备配对。账号入口由网关的公开账号配置决定。官方网关使用 iTool Core，自建账号模式也兼容原有的 Supabase 配置。端口预览需要独立来源，可将另一个域名路由到同一容器并设置 `WEB_PREVIEW_ORIGIN=https://preview.example.net`；主网页与预览不能同源。
+同一个网关镜像在根路径提供新版网页，官方入口为 `https://gateway.itool.tech`。自托管无需任何账号服务，打开自己的网关域名即可使用设备配对。账号入口由网关的公开账号配置决定，官方网关使用自托管 iTool Core（`ITOOL_CORE_URL`）。端口预览需要独立来源，可将另一个域名路由到同一容器并设置 `WEB_PREVIEW_ORIGIN=https://preview.example.net`；主网页与预览不能同源。
 
-官方的 OAuth 回调由 iTool 账号服务管理，地址为 `https://gateway.itool.tech/?linkshell-auth-callback=1`。自建网关使用 Supabase 账号模式时，在 Authentication → URL Configuration 里将同样的回调路径加入白名单，域名用自己的工作台来源。保留已有网站、CLI 和手机回调。Google/GitHub 在独立窗口登录，原工作台持有 PKCE verifier 并交换回调 code；回调窗口不启动电脑连接。开发环境 `127.0.0.1` 使用已有的 `http://127.0.0.1:*/linkshell/callback` 白名单。
+官方的 OAuth 回调由自托管 iTool Core 账号服务管理，地址为 `https://gateway.itool.tech/?linkshell-auth-callback=1`。自建网关若启用自托管账号服务，将对应工作台来源的 `/?linkshell-auth-callback=1` 加入 OAuth 重定向白名单即可，同时保留已有网站、CLI 和手机回调。Google/GitHub 在独立窗口登录，原工作台持有 PKCE verifier 并交换回调 code；回调窗口不启动电脑连接。开发环境 `127.0.0.1` 使用已有的 `http://127.0.0.1:*/linkshell/callback` 白名单。
 
 ## 独立 Mac App 连接自建网关
 

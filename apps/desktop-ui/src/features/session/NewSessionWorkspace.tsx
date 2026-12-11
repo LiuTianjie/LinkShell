@@ -56,6 +56,7 @@ import {
   useClientSelector,
   useSessionConnection,
   useSessionCopy,
+  useTransientActionError,
   type ComposerAttachment,
   type UploadCall,
 } from "./session-helpers";
@@ -247,7 +248,15 @@ export function NewSessionWorkspace({
   } = useComposerDraft(draftKey);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [creating, setCreating] = useState(false);
-  const [createError, setCreateError] = useState<string | undefined>();
+  const {
+    error: createError,
+    setError: setCreateError,
+    clearError: clearCreateError,
+  } = useTransientActionError({
+    ready: online,
+    readReadyNow: () => Boolean(connection && connection.store.getState().status === "online"),
+    resetKey: computerKey,
+  });
 
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
@@ -279,7 +288,7 @@ export function NewSessionWorkspace({
 
   const handleStartSession = async () => {
     if (!connection || !canStartSession) return;
-    setCreateError(undefined);
+    clearCreateError();
 
     let effectiveText = text;
     if (attachments.length === 0 && pastedBlocks.length === 0 && text.trim()) {
@@ -449,7 +458,9 @@ export function NewSessionWorkspace({
 
       routerStore.getState().openSession(computerKey, created.id);
     } catch (error) {
-      if (aliveRef.current) setCreateError(describeActionError(error, copy.actionFailed, locale));
+      if (aliveRef.current) {
+        setCreateError(describeActionError(error, copy.actionFailed, locale), { source: error });
+      }
     } finally {
       if (aliveRef.current) setCreating(false);
     }
@@ -603,7 +614,10 @@ export function NewSessionWorkspace({
         {/* Codex-grade Composer Stage */}
         <ComposerBox
           value={text}
-          onChange={setText}
+          onChange={(next) => {
+            setText(next);
+            clearCreateError();
+          }}
           placeholder={copy.composerPlaceholder}
           textareaAriaLabel={copy.taskLabel}
           disabled={!online || !usable || creating}
@@ -611,25 +625,34 @@ export function NewSessionWorkspace({
           cwd={cwd}
           commands={newSessionCommandItems}
           attachments={attachments}
-          onAddAttachments={(added) => setAttachments((prev) => [...prev, ...added])}
-          onRemoveAttachment={(id) =>
+          onAddAttachments={(added) => {
+            setAttachments((prev) => [...prev, ...added]);
+            clearCreateError();
+          }}
+          onRemoveAttachment={(id) => {
             setAttachments((prev) => {
               const found = prev.find((a) => a.id === id);
               if (found) revokeAttachmentPreviews([found]);
               return prev.filter((a) => a.id !== id);
-            })
-          }
+            });
+            clearCreateError();
+          }}
           pastedBlocks={pastedBlocks}
-          onAddPastedBlock={(block) => setPastedBlocks((prev) => [...prev, block])}
+          onAddPastedBlock={(block) => {
+            setPastedBlocks((prev) => [...prev, block]);
+            clearCreateError();
+          }}
           onExpandPastedBlock={(id) => {
             const found = pastedBlocks.find((b) => b.id === id);
             if (!found) return;
             setPastedBlocks((prev) => prev.filter((b) => b.id !== id));
             setText((curr) => (curr ? `${curr}\n${found.text}` : found.text));
+            clearCreateError();
           }}
-          onRemovePastedBlock={(id) =>
-            setPastedBlocks((prev) => prev.filter((b) => b.id !== id))
-          }
+          onRemovePastedBlock={(id) => {
+            setPastedBlocks((prev) => prev.filter((b) => b.id !== id));
+            clearCreateError();
+          }}
           onSubmit={() => void handleStartSession()}
           onCycleMode={modeOption ? handleCycleMode : undefined}
           autoFocus

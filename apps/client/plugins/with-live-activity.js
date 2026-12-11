@@ -211,7 +211,13 @@ enum ActivityPalette {
 @available(iOS 16.2, *)
 extension ActivityViewContext where Attributes == LinkShellAttentionAttributes {
   var displayState: LinkShellAttentionAttributes.ContentState {
-    state.displayingSelection(activityID: activityID, computerKey: attributes.computerKey)
+    var resolved = state.displayingSelection(activityID: activityID, computerKey: attributes.computerKey)
+    if isStale && resolved.phase != "completed" {
+      resolved.phase = "stale"
+      resolved.actions = []
+      resolved.hasMoreActions = false
+    }
+    return resolved
   }
 }
 

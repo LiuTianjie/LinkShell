@@ -68,10 +68,10 @@ export function isLoggedIn(): boolean {
   return auth !== null && auth.accessToken.length > 0;
 }
 
-const SUPABASE_URL = "https://api.itool.tech";
-const SUPABASE_ANON_KEY = "itool-core";
+const ACCOUNT_URL = "https://api.itool.tech";
+const ACCOUNT_ANON_KEY = "itool-core";
 
-export { SUPABASE_URL, SUPABASE_ANON_KEY };
+export { ACCOUNT_URL, ACCOUNT_ANON_KEY };
 
 let inflightRefresh: Promise<AuthTokens | null> | null = null;
 
@@ -215,9 +215,9 @@ function exchangeSignal(signal?: AbortSignal): AbortSignal {
 
 async function exchangeRefreshToken(refreshToken: string, signal?: AbortSignal): Promise<ExchangeOutcome> {
   try {
-    const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+    const res = await fetch(`${ACCOUNT_URL}/auth/v1/token?grant_type=refresh_token`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY },
+      headers: { "Content-Type": "application/json", apikey: ACCOUNT_ANON_KEY },
       body: JSON.stringify({ refresh_token: refreshToken }),
       signal: exchangeSignal(signal),
     });
@@ -265,7 +265,7 @@ export async function getValidToken(options: { signal?: AbortSignal } = {}): Pro
  * The access token on hand right now, without ever blocking on the network. Returns whatever is
  * saved (even if expired), and kicks off a background refresh when it is close to expiring. The
  * gateway keeps a peer's account binding when an expired token is presented, so a stale token here
- * still connects — the point is that a slow or unreachable Supabase can't stall the handshake.
+ * still connects — the point is that a slow or unreachable account service can't stall the handshake.
  */
 export function getCachedToken(): string | null {
   const auth = loadAuth();

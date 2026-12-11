@@ -7,24 +7,24 @@ import {
   membershipUrl,
   requirePro,
   subscriptionFromEntitlement,
-  supabaseSubscriptions,
+  accountSubscriptions,
   type SubscriptionCheck,
 } from "../src/subscription.js";
 
-const supabase = { url: "https://project.supabase.co/", anonKey: "anon", serviceRoleKey: "service" };
+const account = { url: "https://api.itool.tech/", anonKey: "itool-core", billingKey: "billing-secret" };
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe("the gateway's membership check", () => {
-  it("asks itool_entitlement_for with the service-role key, for LinkShell", async () => {
+  it("asks itool_entitlement_for with the billing key, for LinkShell", async () => {
     const fetch = vi.fn().mockResolvedValue(Response.json({ ok: true, product: "linkshell", active: true, tier: "monthly" }));
     vi.stubGlobal("fetch", fetch);
-    await expect(supabaseSubscriptions(supabase)("user-1")).resolves.toEqual({ status: "active" });
+    await expect(accountSubscriptions(account)("user-1")).resolves.toEqual({ status: "active" });
     const [url, init] = fetch.mock.calls[0]!;
-    expect(url).toBe("https://project.supabase.co/rest/v1/rpc/itool_entitlement_for");
+    expect(url).toBe("https://api.itool.tech/rest/v1/rpc/itool_entitlement_for");
     expect(init).toMatchObject({
       method: "POST",
-      headers: { Authorization: "Bearer service", apikey: "anon", "Content-Type": "application/json" },
+      headers: { Authorization: "Bearer billing-secret", apikey: "itool-core", "Content-Type": "application/json" },
       body: JSON.stringify({ p_user: "user-1", p_product: "linkshell" }),
     });
   });
@@ -41,10 +41,10 @@ describe("the gateway's membership check", () => {
 
   it("treats a failing lookup as unknown, never as lapsed", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("nope", { status: 500 })));
-    await expect(supabaseSubscriptions(supabase)("u")).resolves.toEqual({ status: "unknown", reason: "entitlement_lookup_http_500" });
+    await expect(accountSubscriptions(account)("u")).resolves.toEqual({ status: "unknown", reason: "entitlement_lookup_http_500" });
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
-    await expect(supabaseSubscriptions(supabase)("u")).resolves.toEqual({ status: "unknown", reason: "entitlement_lookup_failed" });
-    await expect(supabaseSubscriptions({ ...supabase, serviceRoleKey: "" })("u")).resolves.toMatchObject({ status: "unknown" });
+    await expect(accountSubscriptions(account)("u")).resolves.toEqual({ status: "unknown", reason: "entitlement_lookup_failed" });
+    await expect(accountSubscriptions({ ...account, billingKey: "" })("u")).resolves.toMatchObject({ status: "unknown" });
   });
 });
 

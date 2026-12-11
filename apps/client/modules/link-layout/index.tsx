@@ -169,6 +169,7 @@ interface NativeLayoutModuleType {
   getLiveActivityPushRegistration?: () => Promise<NativeLiveActivityRegistration | null>;
   getLiveActivityPushRegistrations?: () => Promise<NativeLiveActivityRegistration[]>;
   getLiveActivityPushToStartToken?: () => Promise<string | null>;
+  setLiveActivityPushToStartAuth?: (auth: { deviceId: string; grant: string; serviceUrl: string } | null) => Promise<void>;
   setLiveActivityPushReady?: (id: string) => Promise<void>;
   getWatchStatus?: () => Promise<NativeWatchStatus>;
   syncWatchSnapshot?: (payload: WatchSnapshot) => Promise<boolean>;
@@ -394,6 +395,12 @@ export function subscribeNativeLiveActivityTokens(listener: (event: { activityId
 
 export function getNativeLiveActivityPushToStartToken(): Promise<string | null> {
   return nativeLayout?.getLiveActivityPushToStartToken?.() ?? Promise.resolve(null);
+}
+
+export function setNativeLiveActivityPushToStartAuth(
+  auth: { deviceId: string; grant: string; serviceUrl: string } | null,
+): Promise<void> {
+  return nativeLayout?.setLiveActivityPushToStartAuth?.(auth) ?? Promise.resolve();
 }
 
 export function subscribeNativeLiveActivityPushToStartToken(listener: (event: { token?: string }) => void): () => void {

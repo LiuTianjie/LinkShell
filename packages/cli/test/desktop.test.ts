@@ -163,16 +163,16 @@ describe("native desktop snapshots", () => {
   });
   it("prints the provider's link before the result of a GitHub or Google sign-in", async () => {
     vi.mocked(loginWithOAuth).mockImplementation(async ({ open }) => {
-      await open?.("https://example.supabase.co/auth/v1/authorize?provider=google");
+      await open?.("https://api.itool.tech/auth/v1/authorize?provider=google");
       return { success: true, plan: "pro", email: "me@example.com", userId: "u1", accessToken: "secret" };
     });
     vi.mocked(withRunningHost).mockResolvedValue(undefined);
     const out = vi.spyOn(process.stdout, "write").mockReturnValue(true);
     await runDesktop("1.0.0", "login-oauth", Readable.from([]), { provider: "google" });
     const lines = out.mock.calls.map(([chunk]) => JSON.parse(String(chunk)));
-    expect(lines[0]).toEqual({ event: "authorize", provider: "google", url: "https://example.supabase.co/auth/v1/authorize?provider=google" });
+    expect(lines[0]).toEqual({ event: "authorize", provider: "google", url: "https://api.itool.tech/auth/v1/authorize?provider=google" });
     expect(lines.at(-1)).toMatchObject({ schema: 1, status: "stopped" });
-    expect(openInBrowser).toHaveBeenCalledWith("https://example.supabase.co/auth/v1/authorize?provider=google");
+    expect(openInBrowser).toHaveBeenCalledWith("https://api.itool.tech/auth/v1/authorize?provider=google");
     expect(joinGatewayAfterLogin).toHaveBeenCalledWith("pro");
     out.mockClear();
     await runDesktop("1.0.0", "login-oauth", Readable.from([]), { provider: "gitlab" });

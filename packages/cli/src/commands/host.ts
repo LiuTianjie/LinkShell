@@ -429,7 +429,7 @@ export async function runHostForeground(version: string): Promise<void> {
       url: () => resolveGateway(home),
       // The account is LinkShell's, so its token goes to LinkShell's gateway and to no other: a
       // gateway of one's own has no accounts, and would refuse a computer that offered one.
-      // Never blocks: the cached token (even expired) goes out at once so a slow Supabase can't
+      // Never blocks: the cached token (even expired) goes out at once so a slow account service can't
       // stall the gateway handshake; a background refresh keeps it fresh for the next connection.
       token: async () => (sameGateway(resolveGateway(home), OFFICIAL_GATEWAY) ? (getCachedToken() ?? undefined) : undefined),
     },

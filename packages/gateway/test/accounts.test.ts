@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { supabaseVerifier } from "../src/accounts.js";
+import { accountVerifier } from "../src/accounts.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("supabaseVerifier", () => {
+describe("accountVerifier", () => {
   it("coalesces concurrent in-flight verification requests for the same token", async () => {
     let resolveFetch!: (value: Response) => void;
     const fetchMock = vi.fn(
@@ -13,7 +13,7 @@ describe("supabaseVerifier", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const verify = supabaseVerifier("https://auth.example", "anon");
+    const verify = accountVerifier("https://auth.example", "anon");
     const first = verify("jwt-same");
     const second = verify("jwt-same");
     const third = verify("jwt-same");
@@ -41,7 +41,7 @@ describe("supabaseVerifier", () => {
       .mockResolvedValueOnce(Response.json({ id: "user-2", email: "two-refreshed@example.com" }));
     vi.stubGlobal("fetch", fetchMock);
 
-    const verify = supabaseVerifier("https://auth.example", "anon", { now: () => now });
+    const verify = accountVerifier("https://auth.example", "anon", { now: () => now });
 
     // Failures are not cached.
     await expect(verify("tok")).resolves.toBeUndefined();
@@ -69,7 +69,7 @@ describe("supabaseVerifier", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const verify = supabaseVerifier("https://auth.example", "anon", { now: () => now, maxEntries: 2, ttlMs: 45_000 });
+    const verify = accountVerifier("https://auth.example", "anon", { now: () => now, maxEntries: 2, ttlMs: 45_000 });
     await verify("tok-a");
     await verify("tok-b");
     expect(fetchMock).toHaveBeenCalledTimes(2);

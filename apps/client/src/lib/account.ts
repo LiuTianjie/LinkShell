@@ -5,11 +5,11 @@ import { create } from "zustand";
 import { accountErrorMessage, oauthErrorCode, tokenErrorCode } from "@linkshell/client-core";
 import { deleteSecret, readSecret, writeSecret } from "./secure";
 
-// The iTool account (Supabase auth, shared with iTool and `linkshell login`).
+// The iTool account (self-hosted iTool Core auth, shared with iTool and `linkshell login`).
 // Signing in lets the phone reach every computer signed in to the same account
-// without pairing. The anon key is public by design.
+// without pairing. The public client key is public by design.
 
-const { url: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY } = accountConfig;
+const { url: ACCOUNT_URL, anonKey: ACCOUNT_ANON_KEY } = accountConfig;
 const KEY = "linkshell.account.v2";
 const AUTH_TIMEOUT_MS = 15_000;
 
@@ -21,7 +21,7 @@ export function setAppBackgrounded(backgrounded: boolean): void {
 
 export const SIGN_UP_URL = "https://itool.tech/zh/register";
 
-/** Must be in the Supabase project's Redirect URLs, or the provider sends the browser to itool.tech instead. */
+/** Must be in iTool Core's Redirect URLs allowlist, or the provider sends the browser to itool.tech instead. */
 export const OAUTH_REDIRECT = "linkshell://auth-callback";
 
 export type OAuthProvider = "github" | "google";
@@ -63,9 +63,9 @@ async function auth(path: string, body: unknown): Promise<AccountSession> {
   let json: Record<string, unknown>;
   try {
     try {
-      response = await fetch(`${SUPABASE_URL}/auth/v1/${path}`, {
+      response = await fetch(`${ACCOUNT_URL}/auth/v1/${path}`, {
         method: "POST",
-        headers: { "content-type": "application/json", apikey: SUPABASE_ANON_KEY },
+        headers: { "content-type": "application/json", apikey: ACCOUNT_ANON_KEY },
         body: JSON.stringify(body),
         signal: controller.signal,
       });
@@ -108,7 +108,7 @@ function bytesToBase64url(bytes: Uint8Array): string {
   return base64url(btoa(binary));
 }
 
-/** OAuth error text from the redirect, which Supabase may put in the query or the fragment. */
+/** OAuth error text from the redirect, which the auth server may put in the query or the fragment. */
 function redirectParams(url: string): URLSearchParams {
   const params = new URLSearchParams(url.split("?")[1]?.split("#")[0] ?? "");
   for (const [key, value] of new URLSearchParams(url.split("#")[1] ?? "")) params.set(key, value);
@@ -132,7 +132,7 @@ async function oauth(provider: OAuthProvider): Promise<AccountSession | undefine
     code_challenge_method: "s256",
     ...(provider === "github" ? { scopes: "read:user user:email" } : {}),
   });
-  const result = await WebBrowser.openAuthSessionAsync(`${SUPABASE_URL}/auth/v1/authorize?${query}`, OAUTH_REDIRECT);
+  const result = await WebBrowser.openAuthSessionAsync(`${ACCOUNT_URL}/auth/v1/authorize?${query}`, OAUTH_REDIRECT);
   if (result.type !== "success") return undefined;
   const params = redirectParams(result.url);
   const failure = params.get("error_description") ?? params.get("error");

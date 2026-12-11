@@ -46,6 +46,7 @@ export type TimelineItem =
       accepted?: boolean;
       failed?: boolean;
       failureReason?: string;
+      failureCode?: string;
     }
   | {
       kind: "agent";
@@ -1313,9 +1314,17 @@ export function addOptimisticMessage(view: SessionView, clientMessageId: string,
   return upsert(view, { kind: "user", id: `local-${clientMessageId}`, blocks, ts, pending: true, ...(accepted ? { accepted: true } : {}) });
 }
 
-export function markMessageFailed(view: SessionView, clientMessageId: string, failureReason?: string): SessionView {
+export function markMessageFailed(view: SessionView, clientMessageId: string, failureReason?: string, failureCode?: string): SessionView {
   const item = get(view, `local-${clientMessageId}`, "user");
-  return item && item.pending ? upsert(view, { ...item, pending: false, failed: true, ...(failureReason ? { failureReason } : {}) }) : view;
+  return item && item.pending
+    ? upsert(view, {
+        ...item,
+        pending: false,
+        failed: true,
+        ...(failureReason ? { failureReason } : {}),
+        ...(failureCode ? { failureCode } : {}),
+      })
+    : view;
 }
 
 export function markMessageAccepted(view: SessionView, clientMessageId: string): SessionView {

@@ -465,6 +465,9 @@ describe("client message ids", () => {
     const history = itemToHistory({ type: "userMessage", id: "u9", clientId: "c-42", content: [{ type: "text", text: "hi" }] });
     expect(history?.itemId).toBe("u9");
     expect(history?.updates[0]).toMatchObject({ messageId: "local-c-42" });
+    expect(
+      itemToHistory({ type: "userMessage", id: "u10", clientUserMessageId: "c-43", content: [{ type: "text", text: "hi2" }] })?.updates[0],
+    ).toMatchObject({ messageId: "local-c-43" });
     expect(itemToHistory({ type: "userMessage", id: "u8", clientId: null, content: [{ type: "text", text: "tui" }] })?.updates[0]).toMatchObject({
       messageId: "u8",
     });

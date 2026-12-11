@@ -173,7 +173,36 @@ export function formatActionError(
 
   // Legacy peers before `RpcPeer` attached `{ code: "timeout" | "closed" }` on transport rejections.
   if (/^请求超时（/.test(rawMessage)) return CODE_COPY.timeout![locale];
-  if (/^(连接已断开|正在重新连接|连接已停止)\s*[（(]/.test(rawMessage)) return CODE_COPY.closed![locale];
+  if (/^(连接已断开|正在重新连接|连接已停止|电脑没有响应|发送失败)\s*[（(]/.test(rawMessage)) return CODE_COPY.closed![locale];
 
   return rawMessage || options.fallback || UNKNOWN_ERROR[locale];
+}
+
+export type ConnectionErrorKind = "disconnect" | "timeout";
+
+/**
+ * Classifies transient transport errors (`closed` / `offline` vs `timeout`) so inline UI alerts
+ * can clear automatically when the link recovers, without clearing validation or semantic errors.
+ */
+export function connectionErrorKind(error: unknown): ConnectionErrorKind | undefined {
+  const { appCode } = extractRpcErrorCode(error);
+  if (appCode === "closed" || appCode === "offline") return "disconnect";
+  if (appCode === "timeout") return "timeout";
+  const rawMessage = (
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : ""
+  ).trim();
+  if (/^请求超时（/.test(rawMessage)) return "timeout";
+  if (/^(连接已断开|正在重新连接|连接已停止|电脑没有响应|发送失败)\s*[（(]/.test(rawMessage)) {
+    return "disconnect";
+  }
+  return undefined;
+}
+
+/** True when an error represents a transient link drop, offline state, or RPC timeout. */
+export function isConnectionActionError(error: unknown): boolean {
+  return connectionErrorKind(error) !== undefined;
 }

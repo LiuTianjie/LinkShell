@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { RPC_METHOD_NOT_FOUND, RpcError } from "@linkshell/wire";
 import {
+  connectionErrorKind,
   extractRpcErrorCode,
   formatActionError,
+  isConnectionActionError,
   isFeatureUnsupportedError,
 } from "../src/index.js";
 
@@ -70,7 +72,25 @@ describe("action errors", () => {
       "didn't respond in time",
     );
     expect(formatActionError(new Error("连接已断开（sessions.list）"), "ja")).toContain("接続が切れました");
+    expect(formatActionError(new Error("电脑没有响应 (sessions.prompt)"), "zh")).toBe("连接断开了，连上后再试");
+    expect(formatActionError(new Error("发送失败 (sessions.prompt)"), "zh")).toBe("连接断开了，连上后再试");
     expect(formatActionError(undefined, "en", { fallback: "Custom fallback" })).toBe("Custom fallback");
     expect(formatActionError(undefined, "zh")).toBe("操作没有完成，请重试");
+  });
+
+  it("classifies transient disconnect and timeout errors separately from non-connection failures", () => {
+    expect(connectionErrorKind(RpcError.app("closed", "连接已断开 (sessions.prompt)"))).toBe("disconnect");
+    expect(connectionErrorKind(RpcError.app("offline", "没有连上电脑"))).toBe("disconnect");
+    expect(connectionErrorKind(RpcError.app("timeout", "请求超时（sessions.prompt，30000 ms）"))).toBe("timeout");
+    expect(connectionErrorKind("正在重新连接 (sessions.prompt)")).toBe("disconnect");
+    expect(connectionErrorKind("电脑没有响应 (sessions.prompt)")).toBe("disconnect");
+    expect(connectionErrorKind("发送失败 (sessions.prompt)")).toBe("disconnect");
+    expect(connectionErrorKind("请求超时（sessions.prompt，30000 ms）")).toBe("timeout");
+
+    expect(isConnectionActionError(RpcError.app("closed", "dropped"))).toBe(true);
+    expect(isConnectionActionError(RpcError.app("timeout", "slow"))).toBe(true);
+    expect(isConnectionActionError(RpcError.app("busy", "desktop locked"))).toBe(false);
+    expect(isConnectionActionError(RpcError.app("forbidden", "no"))).toBe(false);
+    expect(isConnectionActionError(new Error("ENOSPC"))).toBe(false);
   });
 });

@@ -20,8 +20,8 @@ import {
 const now = "2026-10-19T10:00:00.000Z";
 const validUntil = "2026-11-19T10:00:00.000Z";
 const options = {
-  supabaseUrl: "https://project.supabase.co/",
-  anonKey: "public-anon-key",
+  accountUrl: "https://api.itool.tech/",
+  anonKey: "itool-core",
   accessToken: "user-access-token",
   userId: "user-id",
 };
@@ -151,7 +151,7 @@ describe("entitlement mapping", () => {
 });
 
 describe("fetchProMembership", () => {
-  it("calls the account service RPC directly by default when supabaseUrl is configured", async () => {
+  it("calls the account service RPC directly by default when accountUrl is configured", async () => {
     respond(entitlement);
     await expect(fetchProMembership(options)).resolves.toEqual({
       plan: "pro",
@@ -161,7 +161,7 @@ describe("fetchProMembership", () => {
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe("https://project.supabase.co/rest/v1/rpc/itool_entitlement");
+    expect(url).toBe("https://api.itool.tech/rest/v1/rpc/itool_entitlement");
     expect(init).toMatchObject({
       method: "POST",
       credentials: "omit",
@@ -210,7 +210,7 @@ describe("fetchProMembership", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("without Supabase settings, reports an unavailable service as such", async () => {
+  it("without account service settings, reports an unavailable service as such", async () => {
     respond({ ok: false, code: "temporarily_unavailable" }, 503);
     const error = await fetchProMembership({ accessToken: "t" }).catch((reason) => reason);
     expect(error).toBeInstanceOf(MembershipError);
@@ -252,7 +252,7 @@ describe("fetchReferralSummary & referralFromResponse", () => {
       earnedDays: 44,
       shareUrl: "https://www.itool.tech/en/pro?product=linkshell&ref=AB2C3D4E",
     });
-    expect(fetchMock.mock.calls[0]![0]).toBe("https://project.supabase.co/rest/v1/rpc/itool_my_referral");
+    expect(fetchMock.mock.calls[0]![0]).toBe("https://api.itool.tech/rest/v1/rpc/itool_my_referral");
   });
 
   it("falls back to RPC itool_my_referral when prefer is itool and itool.tech is unreachable", async () => {
@@ -263,7 +263,7 @@ describe("fetchReferralSummary & referralFromResponse", () => {
     expect(summary.earnedDays).toBe(44);
     expect(summary.shareUrl).toBe("https://www.itool.tech/pro?product=linkshell&ref=AB2C3D4E");
     expect(fetchMock.mock.calls[0]![0]).toBe(ITOOL_REFERRAL_URL);
-    expect(fetchMock.mock.calls[1]![0]).toBe("https://project.supabase.co/rest/v1/rpc/itool_my_referral");
+    expect(fetchMock.mock.calls[1]![0]).toBe("https://api.itool.tech/rest/v1/rpc/itool_my_referral");
   });
 
   it("rejects invalid referral codes or login_required responses", () => {

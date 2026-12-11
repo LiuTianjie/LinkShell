@@ -22,8 +22,8 @@ import { refreshGateway, resolveHostMode } from "../src/commands/host.js";
 vi.mock("../src/auth.js", () => ({
   loadAuth: vi.fn(),
   getValidToken: vi.fn(),
-  SUPABASE_URL: "https://api.itool.tech",
-  SUPABASE_ANON_KEY: "itool-core",
+  ACCOUNT_URL: "https://api.itool.tech",
+  ACCOUNT_ANON_KEY: "itool-core",
 }));
 vi.mock("../src/commands/login.js", () => ({ runLogin: vi.fn() }));
 vi.mock("../src/commands/sign-in.js", () => ({ loginWithPassword: vi.fn(), loginWithOAuth: vi.fn(), openInBrowser: vi.fn() }));
@@ -336,15 +336,15 @@ describe("native desktop workspace service", () => {
     let started!: () => void;
     const waiting = new Promise<void>((resolve) => { started = resolve; });
     vi.mocked(loginWithOAuth).mockImplementation(({ signal, open }) => new Promise((_resolve, reject) => {
-      void open?.("https://example.supabase.co/auth/v1/authorize?provider=github");
+      void open?.("https://api.itool.tech/auth/v1/authorize?provider=github");
       started();
       signal!.addEventListener("abort", () => reject(new LoginError("cancelled")), { once: true });
     }));
     const pending = fetch(`${server.origin}/desktop/login`, { method: "POST", headers: { ...server.headers, "content-type": "application/json" }, body: JSON.stringify({ method: "github" }) });
     await waiting;
-    expect(openInBrowser).toHaveBeenCalledWith("https://example.supabase.co/auth/v1/authorize?provider=github");
+    expect(openInBrowser).toHaveBeenCalledWith("https://api.itool.tech/auth/v1/authorize?provider=github");
     const state = await (await fetch(`${server.origin}/desktop/login`, { headers: server.headers })).json();
-    expect(state).toEqual({ pending: { method: "github", url: "https://example.supabase.co/auth/v1/authorize?provider=github" } });
+    expect(state).toEqual({ pending: { method: "github", url: "https://api.itool.tech/auth/v1/authorize?provider=github" } });
     expect((await fetch(`${server.origin}/desktop/login`, { method: "DELETE", headers: server.headers })).status).toBe(200);
     const cancelled = await pending;
     expect(cancelled.status).toBe(409);
@@ -626,7 +626,7 @@ describe("native desktop workspace service", () => {
     vi.mocked(loadAuth).mockReturnValue({ userId: "u-sse", email: "sse@example.com", accessToken: "tok-sse", refreshToken: "ref", expiresAt: Date.now() + 60_000 });
     vi.mocked(getValidToken).mockResolvedValue("tok-sse");
     vi.mocked(loginWithOAuth).mockImplementation(async ({ open }) => {
-      await open?.("https://example.supabase.co/auth/v1/authorize?provider=github");
+      await open?.("https://api.itool.tech/auth/v1/authorize?provider=github");
       return { success: true, userId: "u-sse", email: "sse@example.com", accessToken: "tok-sse", plan: "pro" };
     });
 
@@ -828,7 +828,7 @@ describe("desktop workspace process ownership", () => {
     await writeFile(join(home, "auth.json"), JSON.stringify({ accessToken: "dummy-access", refreshToken: "dummy-refresh", expiresAt: 0, userId: "dummy-user" }));
     const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
     const entry = new URL("../src/commands/desktop-workspace.ts", import.meta.url).href;
-    const script = `const originalFetch = globalThis.fetch; const stalls = (u) => u.startsWith('https://api.itool.tech/') || u.startsWith('https://mkbeusztkzffnzjdwmqk.supabase.co/') || u.startsWith('https://www.itool.tech/api/linkshell/token'); globalThis.fetch = (input, init) => originalFetch(stalls(String(input)) ? 'http://127.0.0.1:${address.port}/never' : input, init); const { runDesktopWorkspace } = await import(${JSON.stringify(entry)}); await runDesktopWorkspace(${JSON.stringify(assets)});`;
+    const script = `const originalFetch = globalThis.fetch; const stalls = (u) => u.startsWith('https://api.itool.tech/') || u.startsWith('https://www.itool.tech/api/linkshell/token'); globalThis.fetch = (input, init) => originalFetch(stalls(String(input)) ? 'http://127.0.0.1:${address.port}/never' : input, init); const { runDesktopWorkspace } = await import(${JSON.stringify(entry)}); await runDesktopWorkspace(${JSON.stringify(assets)});`;
     const child = spawn(process.execPath, ["--import", loader, "--input-type=module", "--eval", script], {
       stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, PATH: "/usr/bin:/bin", LINKSHELL_HOME: home },
     });

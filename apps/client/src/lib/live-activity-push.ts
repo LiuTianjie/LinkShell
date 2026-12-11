@@ -512,6 +512,13 @@ export function useLiveActivityPush() {
     const pushURL = linkLayout.liveActivityPushURL;
     const checkAvailable = optionalLinkLayoutFn("isNativeLiveActivityAvailable");
     const releaseBgTask = optionalLinkLayoutFn("releaseNativeLiveActivityRegistrationTask");
+    const setNativePtsAuth = optionalLinkLayoutFn("setNativeLiveActivityPushToStartAuth");
+    const mirrorPushToStartAuth = (auth: SavedPushToStartAuth | undefined) => {
+      if (!setNativePtsAuth) return;
+      void setNativePtsAuth(
+        auth ? { deviceId: auth.deviceId, grant: auth.grant, serviceUrl: auth.serviceUrl } : null,
+      ).catch(() => {});
+    };
     const platformOS = Platform?.OS;
     if (platformOS && platformOS !== "ios") {
       setLiveActivityStatus(buildLiveActivityStatusSnapshot({ status: "unsupported" }));
@@ -539,6 +546,7 @@ export function useLiveActivityPush() {
     const previous = bundle.records;
     const previousPushToStart = bundle.pushToStartAuth;
     if (!owner) {
+      mirrorPushToStartAuth(undefined);
       if (previous.length || previousPushToStart || Object.keys(bundle.pushToStartHosts).length) {
         // A late async Keychain deletion could erase a new login's registration.
         writeSecret(KEY, null);
@@ -615,7 +623,15 @@ export function useLiveActivityPush() {
         pushToStartHosts: obsoletePushToStart ? {} : bundle.pushToStartHosts,
       });
       for (const record of obsolete) void revoke(record);
-      if (obsoletePushToStart) void revokePushToStart(obsoletePushToStart);
+      if (obsoletePushToStart) {
+        void revokePushToStart(obsoletePushToStart);
+        mirrorPushToStartAuth(undefined);
+      }
+    }
+    if (previousPushToStart && !obsoletePushToStart) {
+      // Mirror existing push-to-start credentials into native Keychain on mount so upgrading
+      // devices immediately enable pure-Swift background token binding.
+      mirrorPushToStartAuth(previousPushToStart);
     }
     const reset = obsolete.length ? linkLayout.endNativeLiveActivity() : Promise.resolve();
 
@@ -916,6 +932,7 @@ export function useLiveActivityPush() {
           if (!response.ok) {
             if (response.status === 410) {
               savePushToStartAuth(undefined, {});
+              mirrorPushToStartAuth(undefined);
             }
             lastError = `自动拉起注册失败 (HTTP ${response.status})`;
             return;
@@ -940,6 +957,7 @@ export function useLiveActivityPush() {
       }
       if (disposed) return;
       savePushToStartAuth(auth);
+      mirrorPushToStartAuth(auth);
 
       const gHash = hashGrant(auth.grant);
       const syncNow = Date.now();
@@ -1064,12 +1082,24 @@ export function useLiveActivityPush() {
               continue;
             }
             // A push-to-start activity woken while suspended may arrive while the E2E link is
-            // still reconnecting: wake the relay + host link right away AND register the new
-            // activity token with the push service so Host handoff completes promptly.
-            if (currentComputer && link.status !== "online") {
+            // dead (half-open zombie TCP socket) or still reconnecting: probe/wake right away
+            // AND register the new activity token with the push service so Host handoff completes.
+            const inBackground = AppState.currentState !== "active";
+            if (currentComputer) {
               try {
-                computersModule.reconnectRelays();
-                (link as { reconnectNow?: () => void }).reconnectNow?.();
+                if (link.status !== "online") {
+                  computersModule.reconnectRelays(inBackground ? { force: true } : undefined);
+                  (link as { reconnectNow?: (force?: boolean) => void }).reconnectNow?.(inBackground);
+                } else if (inBackground) {
+                  const probeFn = (link as { probe?: (timeoutMs?: number, options?: { reconnect?: boolean }) => Promise<boolean> }).probe;
+                  if (typeof probeFn === "function") {
+                    const alive = await Promise.resolve(probeFn.call(link, 1500, { reconnect: false })).catch(() => false);
+                    if (!alive) {
+                      computersModule.reconnectRelays({ force: true });
+                      (link as { reconnectNow?: (force?: boolean) => void }).reconnectNow?.(true);
+                    }
+                  }
+                }
               } catch {
                 /* Best-effort wakeup during background registration. */
               }
@@ -1130,7 +1160,7 @@ export function useLiveActivityPush() {
                 return;
               }
               if (!ok) {
-                if (!currentComputer) void releaseBgTask?.(record.activityId);
+                if (!currentComputer || inBackground) void releaseBgTask?.(record.activityId);
                 continue;
               }
             }
@@ -1155,14 +1185,22 @@ export function useLiveActivityPush() {
               expiresAt: record.expiresAt!,
               deviceId,
             };
-            if (currentComputer && link.status === "online") {
-              await link.call("liveActivities.subscribe", subscribePayload);
-              if (disposed || globalGeneration !== startGlobal) return;
-              if (invalidated()) continue;
-              record.pendingHostSubscribe = false;
+            if (currentComputer && (link.status === "online" || inBackground)) {
+              record.pendingHostSubscribe = true;
               save(record);
-              await linkLayout.setNativeLiveActivityPushReady(record.activityId);
-              handedOff.set(signature, Date.now());
+              try {
+                await (inBackground
+                  ? link.call("liveActivities.subscribe", subscribePayload, TRANSIENT_TUNNEL_TIMEOUT_MS)
+                  : link.call("liveActivities.subscribe", subscribePayload));
+                if (disposed || globalGeneration !== startGlobal) return;
+                if (invalidated()) continue;
+                record.pendingHostSubscribe = false;
+                save(record);
+                await linkLayout.setNativeLiveActivityPushReady(record.activityId);
+                handedOff.set(signature, Date.now());
+              } catch {
+                void releaseBgTask?.(record.activityId);
+              }
             } else if (currentComputer) {
               record.pendingHostSubscribe = true;
               save(record);

@@ -15,7 +15,7 @@ import {
   type QuestionAnswer,
 } from "@linkshell/wire";
 import { openExternalUrl } from "@/bridge/desktop-bridge";
-import { reportDesktopError, useT, type Connection } from "@/core";
+import { reportDesktopError, useI18n, type Connection } from "@/core";
 import { DesktopIcon } from "@/icons";
 import { Badge, Button, Input, isImeComposing, useDialogs } from "@/primitives";
 import { DiffBlock } from "./DiffBlock";
@@ -25,6 +25,7 @@ import {
   reportOnFailure,
   useClientSelector,
   useSessionCopy,
+  useTransientActionError,
 } from "./session-helpers";
 
 type QuestionOption = NonNullable<Question["options"]>[number];
@@ -48,7 +49,7 @@ export function ApprovalCard({
   cwd,
   sessionKey,
 }: ApprovalCardProps) {
-  const t = useT();
+  const { locale, t } = useI18n();
   const copy = useSessionCopy();
   const dialogs = useDialogs();
   const formId = useId();
@@ -56,7 +57,15 @@ export function ApprovalCard({
 
   const [busy, setBusy] = useState(false);
   const [submitted, setSubmitted] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | undefined>();
+  const {
+    error: errorMsg,
+    setError: setErrorMsg,
+    clearError: clearErrorMsg,
+  } = useTransientActionError({
+    ready: online,
+    readReadyNow: () => connection.store.getState().status === "online",
+    resetKey: permission.requestId,
+  });
 
   const defaults = useMemo(
     () =>
@@ -78,8 +87,8 @@ export function ApprovalCard({
     setAnswers(defaults);
     setOtherChecked({});
     setSubmitted(false);
-    setErrorMsg(undefined);
-  }, [permission.requestId, defaults]);
+    clearErrorMsg();
+  }, [clearErrorMsg, permission.requestId, defaults]);
 
   const asks = Boolean(permission.questions && permission.questions.length > 0);
   const body = useMemo(() => permissionContent(permission), [permission]);
@@ -158,7 +167,7 @@ export function ApprovalCard({
       }
       setSubmitted(true);
     } catch (error) {
-      setErrorMsg(describeActionError(error, copy.actionFailed));
+      setErrorMsg(describeActionError(error, copy.actionFailed, locale), { source: error });
     } finally {
       setBusy(false);
     }
@@ -190,7 +199,7 @@ export function ApprovalCard({
       }
       setSubmitted(true);
     } catch (error) {
-      setErrorMsg(describeActionError(error, copy.actionFailed));
+      setErrorMsg(describeActionError(error, copy.actionFailed, locale), { source: error });
     } finally {
       setBusy(false);
     }

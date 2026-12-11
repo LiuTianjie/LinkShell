@@ -15,6 +15,7 @@ export const SUBSCRIBE_PENDING_MS = 90_000;
 export const ORPHAN_BACKOFF_BASE_MS = 120_000;
 export const ORPHAN_BACKOFF_CAP_MS = 15 * 60 * 1000;
 export const ESCALATION_FLOOR_MS = 60_000;
+const PUSH_TO_START_ACTIVITY_MAX_AGE_MS = 8 * 60 * 60 * 1000;
 const ROUTINE_COALESCE_MS = 15_000;
 const DEFAULT_SCHEDULE_MS = 5000;
 
@@ -44,6 +45,8 @@ export interface PushToStartDiagnostic {
   subscribeDeadlineAt?: number;
   backoffUntil?: number;
   hasPendingStart: boolean;
+  ptsActivityActive?: boolean;
+  ptsActivityBound?: boolean;
   failures: number;
 }
 
@@ -85,12 +88,24 @@ interface PushToStartRegistration extends LiveActivityPushToStart {
   orphanStrikes: number;
   lastStartRequestKey?: string;
   lastStartPhase?: LiveActivityTask["phase"];
+  /** True after push-to-start launched a card so desktop answers/ends forward via /v1/push-to-start/:deviceId/events. */
+  ptsActivityActive?: boolean;
+  /** True once /v1/push-to-start/:deviceId/events confirmed APNs delivery to a background-bound activity token. */
+  ptsActivityBound?: boolean;
+  ptsActivityStartedAt?: number;
+  ptsLastPayloadHash?: string;
+  ptsNotices?: LiveActivityNotice[];
+  ptsLastNoticeId?: string;
 }
 
 function sessionRequestKey(value: SessionSummary): string {
   return [value.permission?.requestId, ...(value.asyncQuestions ?? []).map((question) => question.id)]
     .filter(Boolean)
     .join(":");
+}
+
+function isUrgentPhase(phase: LiveActivityTask["phase"]): boolean {
+  return phase === "waiting_for_approval" || phase === "waiting_for_input" || phase === "failed";
 }
 
 function isPhaseEscalation(
@@ -190,8 +205,52 @@ export class LiveActivityRelay {
     }
     return false;
   }
+  private isPushToStartActivityAlive(row: PushToStartRegistration, now = Date.now()): boolean {
+    if (!row.ptsActivityActive || row.expiresAt <= now) return false;
+    if (this.hasForegroundFor(row.computerKey, row.deviceId, now)) return false;
+    if (row.ptsActivityStartedAt && now - row.ptsActivityStartedAt >= PUSH_TO_START_ACTIVITY_MAX_AGE_MS) return false;
+    return true;
+  }
+  private hasActivePushToStartActivity(now = Date.now()): boolean {
+    for (const row of this.pushToStart.values()) {
+      if (this.isPushToStartActivityAlive(row, now)) return true;
+    }
+    return false;
+  }
+  private clearPushToStartActivity(row: PushToStartRegistration): boolean {
+    const had = Boolean(
+      row.ptsActivityActive ||
+      row.ptsActivityBound ||
+      row.ptsActivityStartedAt !== undefined ||
+      row.ptsLastPayloadHash !== undefined ||
+      row.ptsNotices?.length ||
+      row.ptsLastNoticeId !== undefined,
+    );
+    row.ptsActivityActive = false;
+    row.ptsActivityBound = false;
+    row.ptsActivityStartedAt = undefined;
+    row.ptsLastPayloadHash = undefined;
+    row.ptsNotices = undefined;
+    row.ptsLastNoticeId = undefined;
+    return had;
+  }
   private advancePushToStartState(row: PushToStartRegistration, now = Date.now()): boolean {
     let changed = false;
+    if (row.ptsActivityActive && row.ptsActivityStartedAt && now - row.ptsActivityStartedAt >= PUSH_TO_START_ACTIVITY_MAX_AGE_MS) {
+      this.clearPushToStartActivity(row);
+      changed = true;
+    }
+    if (row.ptsActivityBound) {
+      // Confirmed bound via push-to-start bridge: not an orphan.
+      if (row.ptsState !== "idle" || row.orphanStrikes !== 0 || row.subscribeDeadlineAt !== undefined || row.backoffUntil !== undefined) {
+        row.ptsState = "idle";
+        row.orphanStrikes = 0;
+        row.subscribeDeadlineAt = undefined;
+        row.backoffUntil = undefined;
+        changed = true;
+      }
+      return changed;
+    }
     if (this.orphanBackoffCapMs <= 0) {
       if (row.ptsState !== "idle" || row.subscribeDeadlineAt !== undefined || row.backoffUntil !== undefined) {
         row.ptsState = "idle";
@@ -227,6 +286,9 @@ export class LiveActivityRelay {
     now = Date.now(),
   ): boolean {
     if (this.advancePushToStartState(row, now)) this.savePushToStart();
+    // An activity already confirmed bound on the push service receives live updates via /events
+    // and must not spawn a duplicate push-to-start card.
+    if (row.ptsActivityBound && this.isPushToStartActivityAlive(row, now)) return false;
     if (this.orphanBackoffCapMs <= 0) return true;
     if (row.ptsState === "idle") return true;
     if (row.ptsState === "starting_pending_subscribe") return false;
@@ -249,6 +311,7 @@ export class LiveActivityRelay {
       if (row.computerKey !== computerKey) continue;
       if (deviceId && row.deviceId !== deviceId) continue;
       if (!options.clearPending && this.hasForegroundFor(computerKey, row.deviceId, now)) continue;
+      if (this.clearPushToStartActivity(row)) changed = true;
       if (
         row.ptsState !== "idle" ||
         row.orphanStrikes !== 0 ||
@@ -331,6 +394,8 @@ export class LiveActivityRelay {
         ...(subscribeDeadlineAt !== undefined ? { subscribeDeadlineAt } : {}),
         ...(backoffUntil !== undefined ? { backoffUntil } : {}),
         hasPendingStart: Boolean(row.pendingStart),
+        ...(row.ptsActivityActive ? { ptsActivityActive: true } : {}),
+        ...(row.ptsActivityBound ? { ptsActivityBound: true } : {}),
         failures: row.failures ?? 0,
       };
     });
@@ -411,6 +476,11 @@ export class LiveActivityRelay {
               resolvedBackoffUntil = undefined;
               resolvedStrikes = 0;
             }
+            const ptsActivityStartedAt = typeof raw.ptsActivityStartedAt === "number" && Number.isSafeInteger(raw.ptsActivityStartedAt) && raw.ptsActivityStartedAt > 0
+              ? raw.ptsActivityStartedAt
+              : undefined;
+            const ptsActivityActive = raw.ptsActivityActive === true && (!ptsActivityStartedAt || now - ptsActivityStartedAt < PUSH_TO_START_ACTIVITY_MAX_AGE_MS);
+            const ptsActivityBound = ptsActivityActive && raw.ptsActivityBound === true;
             const restored: PushToStartRegistration = {
               ...parsed.data,
               sequence: typeof seq === "number" && Number.isSafeInteger(seq) ? seq : 0,
@@ -422,6 +492,8 @@ export class LiveActivityRelay {
               orphanStrikes: resolvedStrikes,
               lastStartRequestKey,
               lastStartPhase,
+              ...(ptsActivityActive ? { ptsActivityActive: true, ptsActivityStartedAt } : {}),
+              ...(ptsActivityBound ? { ptsActivityBound: true } : {}),
             };
             this.advancePushToStartState(restored, now);
             this.pushToStart.set(key, restored);
@@ -520,12 +592,21 @@ export class LiveActivityRelay {
     const key = this.pushToStartKey(data);
     if (!this.pushToStart.has(key) && this.pushToStart.size >= 16) throw RpcError.app("busy", "实时活动数量已达上限");
     const previous = this.pushToStart.get(key);
+    const sameGrant = previous?.grant === data.grant;
     this.pushToStart.set(key, {
       ...previous,
       ...data,
       sequence: previous?.sequence ?? 0,
       ptsState: previous?.ptsState ?? "idle",
       orphanStrikes: previous?.orphanStrikes ?? 0,
+      ...(sameGrant ? {} : {
+        ptsActivityActive: false,
+        ptsActivityBound: false,
+        ptsActivityStartedAt: undefined,
+        ptsLastPayloadHash: undefined,
+        ptsNotices: undefined,
+        ptsLastNoticeId: undefined,
+      }),
       failures: 0,
       retryAfter: 0,
     });
@@ -578,7 +659,8 @@ export class LiveActivityRelay {
         }
       }
 
-      if (this.registrations.size) {
+      const hasActivePts = this.hasActivePushToStartActivity();
+      if (this.registrations.size || hasActivePts) {
         // Discovery can replay existing work after a restart. Alert on a transition
         // we observed, not on a historical question being discovered for the first time.
         if (attention && before && (beforePhase !== task.phase || beforeRequestKey !== currentRequestKey)) {
@@ -650,12 +732,13 @@ export class LiveActivityRelay {
       for (const row of this.registrations.values()) row.notices = row.notices?.filter((notice) => notice.task.kind !== "session" || notice.task.id !== session.id);
       for (const row of this.pushToStart.values()) {
         if (row.pendingStart?.sessionId === session.id) row.pendingStart = undefined;
+        row.ptsNotices = row.ptsNotices?.filter((notice) => notice.task.kind !== "session" || notice.task.id !== session.id);
       }
       if (before && (needsAttention(before) || before.state === "running" || before.state === "error")) immediate = true;
     }
     // Keep desktop sessions subscribed for push-to-start-only hosts so waiting/answer transitions
     // are observed in real time rather than waiting for the 30s catalog refresh.
-    if (this.pushToStart.size && !this.registrations.size && !this.hasPendingPushToStart()) {
+    if (this.pushToStart.size && !this.registrations.size) {
       const stateChanged = !before || before.state !== session.state || before.archived !== session.archived || needsAttention(before) !== needsAttention(session);
       if (stateChanged) this.reconcileWatches(this.options.hub.listSessions({ limit: 200 }).sessions);
     }
@@ -671,6 +754,7 @@ export class LiveActivityRelay {
     for (const row of this.registrations.values()) row.notices = row.notices?.filter((notice) => notice.task.kind !== "session" || notice.task.id !== sessionId);
     for (const row of this.pushToStart.values()) {
       if (row.pendingStart?.sessionId === sessionId) row.pendingStart = undefined;
+      row.ptsNotices = row.ptsNotices?.filter((notice) => notice.task.kind !== "session" || notice.task.id !== sessionId);
     }
     if (this.registrations.size) this.save();
     this.schedule(0);
@@ -683,20 +767,31 @@ export class LiveActivityRelay {
       this.enqueue(task, String(terminal.activeAt));
     } else if (closed) {
       for (const row of this.registrations.values()) row.notices = row.notices?.filter((notice) => notice.task.kind !== "terminal" || notice.task.id !== terminal.id);
+      for (const row of this.pushToStart.values()) row.ptsNotices = row.ptsNotices?.filter((notice) => notice.task.kind !== "terminal" || notice.task.id !== terminal.id);
     } else this.removeOutdatedNotices(task);
     this.schedule();
   }
   private removeOutdatedNotices(task: LiveActivityTask) {
     for (const row of this.registrations.values()) row.notices = row.notices?.filter((notice) =>
       notice.task.id !== task.id || notice.task.kind !== task.kind || notice.task.phase === task.phase);
+    for (const row of this.pushToStart.values()) row.ptsNotices = row.ptsNotices?.filter((notice) =>
+      notice.task.id !== task.id || notice.task.kind !== task.kind || notice.task.phase === task.phase);
   }
   private enqueue(task: LiveActivityTask, transition: string) {
+    const now = Date.now();
     const notice: LiveActivityNotice = {
       id: createHash("sha256").update(JSON.stringify([task.kind, task.id, task.phase, transition])).digest("hex"),
-      createdAt: Date.now(), task: { ...task, title: task.title.slice(0, 160), subtitle: task.subtitle.slice(0, 360), project: task.project.slice(0, 160) },
+      createdAt: now, task: { ...task, title: task.title.slice(0, 160), subtitle: task.subtitle.slice(0, 360), project: task.project.slice(0, 160) },
     };
     for (const row of this.registrations.values()) {
       if (row.lastNoticeId !== notice.id) row.notices = [...(row.notices ?? []).filter((item) => item.task.id !== task.id || item.task.kind !== task.kind), notice].slice(-8);
+    }
+    for (const row of this.pushToStart.values()) {
+      // Only attach notices to push-to-start activities that are already confirmed bound;
+      // unbound initial starts already deliver an APNs alert in event:"start".
+      if (row.ptsActivityBound && this.isPushToStartActivityAlive(row, now) && row.ptsLastNoticeId !== notice.id) {
+        row.ptsNotices = [...(row.ptsNotices ?? []).filter((item) => item.task.id !== task.id || item.task.kind !== task.kind), notice].slice(-8);
+      }
     }
     if (this.registrations.size) this.save();
     this.schedule(0);
@@ -713,14 +808,22 @@ export class LiveActivityRelay {
   private savePushToStart() {
     const temporary = `${this.pushToStartPath}.tmp`;
     const entries = [...this.pushToStart.values()].map(
-      ({ retryAfter: _retry, failures: _failures, pendingStart: _pending, ...entry }) => entry,
+      ({
+        retryAfter: _retry,
+        failures: _failures,
+        pendingStart: _pending,
+        ptsLastPayloadHash: _ptsHash,
+        ptsNotices: _ptsNotices,
+        ptsLastNoticeId: _ptsLastNoticeId,
+        ...entry
+      }) => entry,
     );
     writeFileSync(temporary, JSON.stringify(entries), { mode: 0o600 });
     chmodSync(temporary, 0o600);
     renameSync(temporary, this.pushToStartPath);
   }
   private schedule(delay = 5000) {
-    if (this.stopped || (!this.registrations.size && !this.hasPendingPushToStart())) return;
+    if (this.stopped || (!this.registrations.size && !this.hasPendingPushToStart() && !this.hasActivePushToStartActivity())) return;
     const at = Date.now() + delay;
     if (this.timer && this.scheduledAt <= at) return;
     clearTimeout(this.timer);
@@ -789,6 +892,41 @@ export class LiveActivityRelay {
     if (queued) this.schedule(0);
   }
 
+  private buildDeliveryPayload(
+    computerName: string,
+    computerKey: string,
+    sessions: SessionSummary[],
+    terminals: TerminalInfo[],
+    notices: LiveActivityNotice[] | undefined,
+    lastNoticeId: string | undefined,
+  ) {
+    const payload = buildLiveActivitySnapshot(computerName, sessions, terminals, true, computerKey);
+    const activeNotices = notices?.filter((notice) => {
+      if (Date.now() - notice.createdAt >= 180_000) return false;
+      // Discovery may reconcile removed or stale sessions before this relay starts.
+      if (notice.task.kind === "session") {
+        const session = sessions.find((session) => session.id === notice.task.id);
+        return session && !session.archived && liveActivitySessionTask(session).phase === notice.task.phase;
+      }
+      const terminal = terminals.find((terminal) => terminal.id === notice.task.id);
+      return terminal && liveActivityTerminalTask(terminal).phase === notice.task.phase;
+    });
+    const notice = activeNotices?.[0];
+    const selected = notice?.task.kind === "session" ? sessions.find((session) => session.id === notice.task.id) : undefined;
+    const buttons = selected ? liveActivityActions(selected, computerKey) : { actions: [], hasMoreActions: false };
+    const event: "update" | "end" = payload.active || (activeNotices?.length ?? 0) > 1 ? "update" : "end";
+    const contentState = liveActivityContent(notice ? {
+      ...payload, ...notice.task, ...buttons, noticeId: notice.id,
+      deepLink: liveActivityDetailLink(computerKey, notice.task.kind, notice.task.id),
+      tasks: [notice.task, ...(payload.tasks ?? []).filter((task) => task.id !== notice.task.id || task.kind !== notice.task.kind)],
+    } : payload.active ? { ...payload, noticeId: lastNoticeId }
+      : { ...payload, phase: "completed", title: "任务已结束", subtitle: "打开 App 查看结果", noticeId: lastNoticeId });
+    const payloadHash = createHash("sha256")
+      .update(JSON.stringify({ event, contentState, hasNotice: Boolean(notice), noticeId: notice?.id ?? null }))
+      .digest("hex");
+    return { activeNotices, notice, event, contentState, payloadHash };
+  }
+
   async flush() {
     if (this.stopped) return;
     if (this.flushing) { this.schedule(); return; }
@@ -800,6 +938,7 @@ export class LiveActivityRelay {
         this.options.log(`[live-activity] authorization expired ${id}`);
       }
       let pushToStartChanged = false;
+      let followUpImmediate = false;
       for (const [key, row] of this.pushToStart) {
         if (row.expiresAt <= now) {
           this.pushToStart.delete(key);
@@ -815,33 +954,12 @@ export class LiveActivityRelay {
       const computerName = this.resolveComputerName();
       const retired: Array<{ computerKey: string; deviceId?: string }> = [];
 
-      // Phase 1: run activity updates/ends BEFORE evaluating push-to-start requests so an
+      // Phase 1a: run foreground activity updates/ends BEFORE evaluating push-to-start requests so an
       // in-flight `end` (marked state="ending") can retire and immediately reconcile new attention.
       const sends = [...this.registrations.values()].filter((row) => (row.retryAfter ?? 0) <= Date.now()).map(async (row) => {
-        const payload = buildLiveActivitySnapshot(computerName, sessions, terminals, true, row.computerKey);
-        row.notices = row.notices?.filter((notice) => {
-          if (Date.now() - notice.createdAt >= 180_000) return false;
-          // Discovery may reconcile removed or stale sessions before this relay starts.
-          if (notice.task.kind === "session") {
-            const session = sessions.find((session) => session.id === notice.task.id);
-            return session && !session.archived && liveActivitySessionTask(session).phase === notice.task.phase;
-          }
-          const terminal = terminals.find((terminal) => terminal.id === notice.task.id);
-          return terminal && liveActivityTerminalTask(terminal).phase === notice.task.phase;
-        });
-        const notice = row.notices?.[0];
-        const selected = notice?.task.kind === "session" ? sessions.find((session) => session.id === notice.task.id) : undefined;
-        const buttons = selected ? liveActivityActions(selected, row.computerKey) : { actions: [], hasMoreActions: false };
-        const event = payload.active || (row.notices?.length ?? 0) > 1 ? "update" : "end";
-        const contentState = liveActivityContent(notice ? {
-          ...payload, ...notice.task, ...buttons, noticeId: notice.id,
-          deepLink: liveActivityDetailLink(row.computerKey, notice.task.kind, notice.task.id),
-          tasks: [notice.task, ...(payload.tasks ?? []).filter((task) => task.id !== notice.task.id || task.kind !== notice.task.kind)],
-        } : payload.active ? { ...payload, noticeId: row.lastNoticeId }
-          : { ...payload, phase: "completed", title: "任务已结束", subtitle: "打开 App 查看结果", noticeId: row.lastNoticeId });
-        const payloadHash = createHash("sha256")
-          .update(JSON.stringify({ event, contentState, hasNotice: Boolean(notice), noticeId: notice?.id ?? null }))
-          .digest("hex");
+        const built = this.buildDeliveryPayload(computerName, row.computerKey, sessions, terminals, row.notices, row.lastNoticeId);
+        row.notices = built.activeNotices;
+        const { notice, event, contentState, payloadHash } = built;
         if (event === "update" && !notice && row.lastPayloadHash === payloadHash) {
           row.state = "active";
           return;
@@ -890,9 +1008,105 @@ export class LiveActivityRelay {
         }
       });
 
+      // Phase 1b: forward state transitions (especially desktop-answered questions and turn ends)
+      // to push-to-start activities whose update tokens were bound directly by iOS in background.
+      const ptsEventSends = [...this.pushToStart.entries()]
+        .filter(([, row]) =>
+          this.isPushToStartActivityAlive(row, now) &&
+          !row.pendingStart &&
+          (row.retryAfter ?? 0) <= now,
+        )
+        .map(async ([key, row]) => {
+          const built = this.buildDeliveryPayload(computerName, row.computerKey, sessions, terminals, row.ptsNotices, row.ptsLastNoticeId);
+          row.ptsNotices = built.activeNotices;
+          const { notice, event, contentState, payloadHash } = built;
+          // Before the push service confirms an iOS activity token is bound, only forward
+          // attention-clearing / completion transitions (leaving waiting/error or ending) so
+          // unanswered prompts clear immediately without spamming unbound cooldown cards.
+          if (!row.ptsActivityBound && event === "update" && isUrgentPhase(contentState.phase)) return;
+          if (event === "update" && !notice && row.ptsLastPayloadHash === payloadHash) return;
+          row.sequence = Math.max(Date.now(), row.sequence + 1);
+          pushToStartChanged = true;
+          try {
+            const response = await this.request()(`${this.serviceUrl}/v1/push-to-start/${encodeURIComponent(row.deviceId)}/events`, {
+              method: "POST",
+              headers: { Authorization: `Bearer ${row.grant}`, "content-type": "application/json" },
+              body: JSON.stringify({
+                computerKey: row.computerKey,
+                sequence: row.sequence,
+                event,
+                contentState,
+                notice: notice ?? null,
+              }),
+              signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(15_000)]),
+              redirect: "error",
+            });
+            if (this.pushToStart.get(key) !== row || this.stopped) return;
+            if (response.status === 410) {
+              this.pushToStart.delete(key);
+              this.options.log(`[live-activity] retired push-to-start ${key}: registration expired`);
+            } else if (response.status === 404) {
+              // Older push service without /v1/push-to-start/:deviceId/events support.
+              this.clearPushToStartActivity(row);
+            } else if (response.status === 409) {
+              row.failures = 0;
+              row.retryAfter = 0;
+            } else if (response.ok) {
+              const resBody = await response.json().catch(() => ({})) as {
+                delivered?: boolean;
+                queued?: boolean;
+                idle?: boolean;
+                ended?: boolean;
+              };
+              row.failures = 0;
+              row.retryAfter = 0;
+              row.ptsLastPayloadHash = payloadHash;
+              if (notice) {
+                row.ptsNotices = row.ptsNotices?.filter((item) => item.id !== notice.id);
+                row.ptsLastNoticeId = notice.id;
+              }
+              if (resBody.delivered) {
+                row.ptsActivityBound = true;
+                row.ptsState = "idle";
+                row.orphanStrikes = 0;
+                row.subscribeDeadlineAt = undefined;
+                row.backoffUntil = undefined;
+                if (event === "end" || resBody.ended) {
+                  this.clearPushToStartActivity(row);
+                  row.lastStartRequestKey = undefined;
+                  row.lastStartPhase = undefined;
+                  retired.push({ computerKey: row.computerKey, deviceId: row.deviceId });
+                  this.options.log(`[live-activity] retired push-to-start activity ${key}: completed`);
+                }
+              } else if (resBody.idle) {
+                this.clearPushToStartActivity(row);
+              } else if (resBody.queued && event === "end") {
+                // Push service buffered `end` until iOS binds the token; stop repeating `end`.
+                this.clearPushToStartActivity(row);
+              }
+            } else if (response.status === 429) {
+              const retryAfterSec = Number(response.headers?.get?.("retry-after"));
+              const retryDelayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+                ? Math.min(15_000, Math.ceil(retryAfterSec * 1000) + 150)
+                : 1500;
+              row.retryAfter = Date.now() + retryDelayMs;
+              this.options.log(`[live-activity] coalesced HTTP 429 for push-to-start ${key}; retrying in ${retryDelayMs}ms`);
+              this.schedule(retryDelayMs);
+            } else {
+              this.options.log(`[live-activity] push-to-start event HTTP ${response.status} for ${key}; retaining registration`);
+              throw new Error("push-to-start event unavailable");
+            }
+          } catch {
+            if (this.pushToStart.get(key) !== row || this.stopped) return;
+            row.failures = Math.min((row.failures ?? 0) + 1, 5);
+            row.retryAfter = Date.now() + Math.min(60_000, 5000 * 2 ** (row.failures - 1));
+            this.schedule();
+          }
+        });
+
       if (this.registrations.size || existsSync(this.options.path)) this.save();
       if (pushToStartChanged) this.savePushToStart();
-      await Promise.allSettled(sends);
+      await Promise.allSettled([...sends, ...ptsEventSends]);
 
       // Phase 2: post-retire reconciliation — if any activity ended (2xx or 410) while urgent
       // work exists, immediately enqueue push-to-start so no waiting/failed session is stranded.
@@ -914,6 +1128,7 @@ export class LiveActivityRelay {
             row.pendingStart = undefined;
             return;
           }
+          const startBaselineHash = this.buildDeliveryPayload(computerName, row.computerKey, sessions, terminals, undefined, undefined).payloadHash;
           const wakeup: WakeupNotice = pending.wakeup ?? {
             machineId: this.options.machineId?.() || "local",
             sessionId: pending.sessionId,
@@ -950,6 +1165,7 @@ export class LiveActivityRelay {
               this.pushToStart.delete(key);
               this.options.log(`[live-activity] retired push-to-start ${key}: registration expired`);
             } else if (response.ok) {
+              const startBody = await response.json().catch(() => ({})) as { suppressed?: string };
               const sentAt = Date.now();
               row.failures = 0;
               row.retryAfter = 0;
@@ -961,6 +1177,30 @@ export class LiveActivityRelay {
               row.lastStartRequestKey = pending.requestKey;
               row.lastStartPhase = pending.phase;
               if (row.pendingStart === pending) row.pendingStart = undefined;
+              if (startBody.suppressed !== "non_urgent_status") {
+                row.ptsActivityActive = true;
+                row.ptsActivityStartedAt = startBody.suppressed && row.ptsActivityStartedAt ? row.ptsActivityStartedAt : sentAt;
+                if (startBody.suppressed === "active_activity_exists" || startBody.suppressed === "cooldown") {
+                  // An existing card is already on the device: immediately push the latest state to it.
+                  if (startBody.suppressed === "active_activity_exists") row.ptsActivityBound = true;
+                  row.ptsLastPayloadHash = undefined;
+                  followUpImmediate = true;
+                } else {
+                  row.ptsLastPayloadHash = startBaselineHash;
+                  // If the user already answered on desktop while /start was in flight, flush the clear right away.
+                  const latestSessions = this.options.hub.listSessions({ limit: 200 }).sessions;
+                  const latestTerminals = this.options.terminals.list();
+                  const latestHash = this.buildDeliveryPayload(
+                    computerName,
+                    row.computerKey,
+                    latestSessions,
+                    latestTerminals,
+                    undefined,
+                    undefined,
+                  ).payloadHash;
+                  if (latestHash !== startBaselineHash) followUpImmediate = true;
+                }
+              }
             } else {
               this.options.log(`[live-activity] push-to-start HTTP ${response.status} for ${key}; retaining registration`);
               throw new Error("push-to-start delivery unavailable");
@@ -978,10 +1218,15 @@ export class LiveActivityRelay {
         if (this.registrations.size || existsSync(this.options.path)) this.save();
         if (pushToStartChanged) this.savePushToStart();
         if (!this.registrations.size && !this.pushToStart.size) this.reconcileWatches([]);
-        if ([...this.registrations.values()].some((row) => row.notices?.length)) this.schedule(1000);
+        if (followUpImmediate) this.schedule(0);
         else if (
+          [...this.registrations.values()].some((row) => row.notices?.length) ||
+          [...this.pushToStart.values()].some((row) => row.ptsNotices?.length)
+        ) {
+          this.schedule(1000);
+        } else if (
           [...this.registrations.values()].some((row) => row.retryAfter) ||
-          [...this.pushToStart.values()].some((row) => row.retryAfter && row.pendingStart)
+          [...this.pushToStart.values()].some((row) => row.retryAfter && (row.pendingStart || row.ptsActivityActive))
         ) {
           this.schedule();
         }

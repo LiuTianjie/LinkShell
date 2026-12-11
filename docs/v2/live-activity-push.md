@@ -18,7 +18,7 @@ App ID 开启能力后，本地 Release 构建使用现有自动签名流程更�
 ## 配置放在哪里
 
 - 客户端：把 `apps/client/.env.live-activity.example` 中两项合并进 `apps/client/.env.local`。它们只是编译开关和服务地址，不是秘密。
-- 服务端：在独立私有项目的环境配置中填 Key ID、Team ID 和完整 `.p8` 的 Base64，具体部署见该项目的 README。现有网关的 Supabase URL/公开 anon key 可复用，仅用于校验登录用户，不需要 service-role key，也不创建 Supabase 表。
+- 服务端：在独立私有项目的环境配置中填 Key ID、Team ID 和完整 `.p8` 的 Base64，具体部署见该项目的 README。复用自托管 iTool Core 的 `ITOOL_CORE_URL`（默认 `https://api.itool.tech`）与公开 `ITOOL_CORE_ANON_KEY`（默认 `itool-core`），仅用于校验登录用户，不需要服务端账单密钥，也不依赖外部数据库表。
 - 原始 `.p8` 保存在开源仓库之外。私钥和服务端环境文件在部署时注入 Luma 的 `linkshell-push` 服务作用域，不能复制进镜像。
 
 `.gitignore` 只防止误提交，不能防止配置进入 App 或镜像。仓库也排除了 Docker 上下文中的 `.env*`、`.secrets/`、`.p8`、`.p12`。私钥不得进入 `EXPO_PUBLIC_*`、Expo `extra`、Info.plist、客户端 JS 或构建日志；Base64 只是便于传输，不是加密。
@@ -28,7 +28,7 @@ App ID 开启能力后，本地 Release 构建使用现有自动签名流程更�
 ## 更新链路
 
 1. App 在前台创建 `Activity.request(..., pushType: .token)`，原生持续观察 `pushTokenUpdates`，同时恢复已存在的活动。普通 APNs device token 不能代替这个 token。
-2. 已登录的 App 将活动 token 和随机生成的单活动授权交给 HTTPS 服务。服务用 Supabase Auth 的 `/auth/v1/user` 校验账号，活动绑定账号，重复注册和 token 轮换不会延长活动寿命。客户端将授权存入 Keychain。
+2. 已登录的 App 将活动 token 和随机生成的单活动授权交给 HTTPS 服务。服务用自托管 iTool Core 的 `/auth/v1/user` 校验账号，活动绑定账号，重复注册和 token 轮换不会延长活动寿命。客户端将授权存入 Keychain。
 3. App 通过原有端到端加密的 Host RPC 交接授权、活动 ID 和电脑标识。Host 将它们存到 `~/.linkshell/live-activities.json`（0600）。它不接收 APNs 私钥或账户 refresh token。
 4. Host 保留独立的会话订阅，并以显式状态机（`active` / `ending`）管理每张活动生命周期：手机 socket 关闭后仍观察 Agent 进度和终端变化，主机重启后恢复授权。约 5 秒合并一次变化，90 秒内未收到订阅更新或无活动时按 2 分钟 → 15 分钟指数退避收敛孤儿活动，进入待确认/待回答/错误状态时按 60 秒升级提醒；出错时退避并重试最新快照。
 5. `push.itool.tech` 将摘要通过 HTTP/2 发给 `https://api.push.apple.com`，固定 `apns-push-type: liveactivity` 和 `apns-topic: com.bd.linkshell.push-type.liveactivity`。普通更新优先级 5，新进入待确认/待回答/错误状态和结束用 10；状态转换附带去重的 `alert`，普通进度更新不提醒。

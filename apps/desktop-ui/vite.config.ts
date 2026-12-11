@@ -16,7 +16,6 @@ export default defineConfig({
         manualChunks(id) {
           if (id.includes("/@xterm/")) return "terminal";
           if (id.includes("/shiki/") || id.includes("/@shikijs/")) return "shiki";
-          if (id.includes("/@supabase/")) return "account";
           if (
             /node_modules.*(remark-|rehype-|micromark|mdast-|hast-|react-markdown|unified)/.test(
               id,

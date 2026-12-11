@@ -87,6 +87,7 @@ import {
   useClientSelector,
   useSessionCopy,
   useSessionUi,
+  useTransientActionError,
 } from "./session-helpers";
 
 function formatDurationMs(ms: number): string {
@@ -1671,19 +1672,29 @@ function WrapUpTurnCard({
   const wrap = useMemo(() => wrapUpOf(item), [item]);
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState<number>();
-  const [error, setError] = useState<string>();
+  const { error, setError, clearError } = useTransientActionError({
+    ready: online,
+    readReadyNow: () => connection.store.getState().status === "online",
+    resetKey: item.id,
+  });
 
   const reply = async (index: number, message: string) => {
     setBusy(true);
-    setError(undefined);
+    clearError();
     try {
       const delivery = await connection.store
         .getState()
         .send(sessionId, [{ type: "text", text: message }]);
-      if (delivery === "failed") setError(copy.wrapUpSendFailed);
-      else setSent(index);
+      if (delivery === "failed") {
+        setError(copy.wrapUpSendFailed, {
+          connectionKind:
+            connection.store.getState().status !== "online" ? "disconnect" : undefined,
+        });
+      } else {
+        setSent(index);
+      }
     } catch (failure) {
-      setError(describeActionError(failure, copy.wrapUpSendFailed, locale));
+      setError(describeActionError(failure, copy.wrapUpSendFailed, locale), { source: failure });
     } finally {
       setBusy(false);
     }

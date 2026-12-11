@@ -718,4 +718,159 @@ describe("Host-owned Live Activity updates", () => {
       pushToStart: [expect.objectContaining({ deviceId: "ios-diag", ptsState: "idle", orphanStrikes: 0 })],
     });
   });
+
+  it("forwards desktop-answered updates and ends via /v1/push-to-start/:deviceId/events without foreground subscribe", async () => {
+    const s = setup();
+    const ptsGrant = "c3".repeat(32);
+    s.relay.registerPushToStart({
+      deviceId: "ios-pts-clear",
+      pushToStartToken: "de".repeat(32),
+      platform: "ios",
+      serviceUrl: "https://push.itool.tech",
+      grant: ptsGrant,
+      expiresAt: Date.now() + 24 * 3_600_000,
+      computerKey: "computer-1",
+    });
+
+    // 1. Antigravity asks a question while iPhone app is suspended -> push-to-start fires.
+    s.request.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    s.setSessions([{
+      ...first,
+      agent: "antigravity",
+      state: "waiting",
+      pendingPermissions: 1,
+      permission: {
+        requestId: "agy-ask:1:54",
+        title: "请确认实现方案",
+        options: [{ optionId: "submit", name: "提交", kind: "allow_once" }],
+        questions: [{ id: "q_0", text: "是否继续？", kind: "choice", options: [{ value: "yes", label: "继续" }] }],
+      },
+      updatedAt: 10,
+    }]);
+    await s.relay.flush();
+    expect(s.request).toHaveBeenCalledTimes(1);
+    expect(s.request.mock.calls[0]![0]).toBe("https://push.itool.tech/v1/activities/start");
+    expect(s.relay.getDiagnostics().pushToStart[0]).toMatchObject({
+      ptsState: "starting_pending_subscribe",
+      ptsActivityActive: true,
+    });
+
+    // 2. User answers on Mac 2 minutes later (even after the 90s subscribe deadline elapsed!).
+    //    Host MUST still clear the waiting card via /v1/push-to-start/:deviceId/events.
+    s.advance(120_000);
+    s.request.mockResolvedValueOnce(
+      new Response(JSON.stringify({ accepted: true, delivered: true, activityId: "ACT-PTS-1" }), { status: 200 }),
+    );
+    s.setSessions([{
+      ...first,
+      agent: "antigravity",
+      state: "running",
+      pendingPermissions: 0,
+      permission: undefined,
+      updatedAt: 11,
+    }]);
+    await s.relay.flush();
+
+    expect(s.request).toHaveBeenCalledTimes(2);
+    expect(s.request.mock.calls[1]![0]).toBe("https://push.itool.tech/v1/push-to-start/ios-pts-clear/events");
+    expect(s.request.mock.calls[1]![1]?.headers).toMatchObject({ Authorization: `Bearer ${ptsGrant}` });
+    expect(JSON.parse(String(s.request.mock.calls[1]![1]?.body))).toMatchObject({
+      computerKey: "computer-1",
+      event: "update",
+      contentState: { phase: "running", waitingCount: 0, runningCount: 1 },
+    });
+    expect(s.relay.getDiagnostics().pushToStart[0]).toMatchObject({
+      ptsState: "idle",
+      orphanStrikes: 0,
+      ptsActivityActive: true,
+      ptsActivityBound: true,
+    });
+
+    // 3. Antigravity finishes turn -> Host sends `end` via push-to-start bridge and retires cleanly.
+    s.request.mockResolvedValueOnce(
+      new Response(JSON.stringify({ accepted: true, delivered: true, activityId: "ACT-PTS-1", ended: true }), { status: 200 }),
+    );
+    s.setSessions([{
+      ...first,
+      agent: "antigravity",
+      state: "idle",
+      pendingPermissions: 0,
+      permission: undefined,
+      updatedAt: 12,
+    }]);
+    await s.relay.flush();
+
+    expect(s.request).toHaveBeenCalledTimes(3);
+    expect(s.request.mock.calls[2]![0]).toBe("https://push.itool.tech/v1/push-to-start/ios-pts-clear/events");
+    expect(JSON.parse(String(s.request.mock.calls[2]![1]?.body))).toMatchObject({
+      computerKey: "computer-1",
+      event: "end",
+      contentState: { phase: "completed" },
+    });
+    expect(s.relay.getDiagnostics().pushToStart[0]).toMatchObject({
+      ptsState: "idle",
+      orphanStrikes: 0,
+    });
+    expect(s.relay.getDiagnostics().pushToStart[0]?.ptsActivityActive).toBeUndefined();
+  });
+
+  it("clears a push-to-start card immediately if answered while /v1/activities/start is in flight, and handles 404/foreground handoff cleanly", async () => {
+    const s = setup();
+    s.relay.registerPushToStart({
+      deviceId: "ios-race-host",
+      pushToStartToken: "ef".repeat(32),
+      platform: "ios",
+      serviceUrl: "https://push.itool.tech",
+      grant: "d4".repeat(32),
+      expiresAt: Date.now() + 24 * 3_600_000,
+      computerKey: "computer-1",
+    });
+
+    let finishStart!: (res: Response) => void;
+    s.request.mockImplementationOnce(() => new Promise<Response>((resolve) => { finishStart = resolve; }));
+    s.setSessions([{
+      ...first,
+      state: "waiting",
+      pendingPermissions: 1,
+      permission: { requestId: "req-race", title: "是否执行？", options: [{ optionId: "accept", name: "Allow", kind: "allow_once" }] },
+      updatedAt: 10,
+    }]);
+    const flushPromise = s.relay.flush();
+    // Phase 1 awaits Promise.allSettled before Phase 3 invokes /v1/activities/start.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // User answers on desktop BEFORE /v1/activities/start resolves!
+    s.setSessions([{ ...first, state: "idle", pendingPermissions: 0, permission: undefined, updatedAt: 11 }]);
+    s.request.mockResolvedValueOnce(new Response(JSON.stringify({ accepted: true, queued: true }), { status: 202 }));
+    finishStart(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await flushPromise;
+
+    // Immediate follow-up flush (0ms) fires `/v1/push-to-start/ios-race-host/events` with `end`.
+    await vi.waitFor(() => expect(s.request).toHaveBeenCalledTimes(2));
+    expect(s.request.mock.calls[1]![0]).toBe("https://push.itool.tech/v1/push-to-start/ios-race-host/events");
+    expect(JSON.parse(String(s.request.mock.calls[1]![1]?.body))).toMatchObject({
+      computerKey: "computer-1",
+      event: "end",
+    });
+
+    // Legacy push server returning 404 on /events cleanly stops forwarding without retry loop.
+    s.request.mockClear();
+    s.advance(15 * 60_000);
+    s.request
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "not_found" }), { status: 404 }));
+    s.setSessions([{
+      ...first,
+      state: "waiting",
+      pendingPermissions: 1,
+      permission: { requestId: "req-404", title: "确认？", options: [{ optionId: "accept", name: "Allow", kind: "allow_once" }] },
+      updatedAt: 12,
+    }]);
+    await s.relay.flush();
+    s.setSessions([{ ...first, state: "running", pendingPermissions: 0, permission: undefined, updatedAt: 13 }]);
+    await s.relay.flush();
+    expect(s.request).toHaveBeenCalledTimes(2);
+    expect(s.relay.getDiagnostics().pushToStart[0]?.ptsActivityActive).toBeUndefined();
+  });
 });

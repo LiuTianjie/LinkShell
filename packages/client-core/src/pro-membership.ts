@@ -23,10 +23,10 @@ export interface ProMembershipOptions {
   /** Kept for callers that pass it; the entitlement is read for the token's own user. */
   userId?: string;
   /** Account service base URL (e.g. https://api.itool.tech); called directly by default when set. */
-  supabaseUrl?: string;
+  accountUrl?: string;
   anonKey?: string;
-  /** "supabase" (default when supabaseUrl+anonKey are set) calls the account service directly; "itool" prefers itool.tech first. */
-  prefer?: "itool" | "supabase";
+  /** "core" (default when accountUrl+anonKey are set) calls iTool Core directly; "itool" prefers itool.tech first. */
+  prefer?: "itool" | "core";
   signal?: AbortSignal;
 }
 
@@ -232,15 +232,15 @@ function checkStatus(response: Response): void {
 async function withFallback<T>(
   options: ProMembershipOptions,
   viaItoolFn: () => Promise<T>,
-  viaSupabaseFn?: () => Promise<T>,
+  viaCoreFn?: () => Promise<T>,
 ): Promise<T> {
   if (!options.accessToken.trim()) throw new MembershipError(LOGIN_REQUIRED, "login");
   // When the direct account API (`api.itool.tech`) is configured, call it directly without hopping
   // through the itool.tech website unless a caller explicitly opts into `prefer: "itool"`.
-  if (viaSupabaseFn && options.prefer !== "itool") {
-    return viaSupabaseFn();
+  if (viaCoreFn && options.prefer !== "itool") {
+    return viaCoreFn();
   }
-  const [first, second] = [viaItoolFn, viaSupabaseFn];
+  const [first, second] = [viaItoolFn, viaCoreFn];
   try {
     return await first();
   } catch (error) {
@@ -256,7 +256,7 @@ async function withFallback<T>(
   }
 }
 
-/** itool.tech's route: reachable from networks where supabase.co is not. */
+/** itool.tech's website route fallback. */
 async function viaItool(options: ProMembershipOptions): Promise<ProMembership> {
   const { response, body } = await request(ITOOL_ENTITLEMENT_URL, {
     headers: { Authorization: `Bearer ${options.accessToken}` },
@@ -266,8 +266,8 @@ async function viaItool(options: ProMembershipOptions): Promise<ProMembership> {
   return membershipFromEntitlement(body);
 }
 
-async function viaSupabase(options: ProMembershipOptions & { supabaseUrl: string; anonKey: string }): Promise<ProMembership> {
-  const { response, body } = await request(`${options.supabaseUrl.replace(/\/$/, "")}/rest/v1/rpc/itool_entitlement`, {
+async function viaCore(options: ProMembershipOptions & { accountUrl: string; anonKey: string }): Promise<ProMembership> {
+  const { response, body } = await request(`${options.accountUrl.replace(/\/$/, "")}/rest/v1/rpc/itool_entitlement`, {
     method: "POST",
     headers: { apikey: options.anonKey, Authorization: `Bearer ${options.accessToken}`, "Content-Type": "application/json" },
     body: JSON.stringify({ p_product: LINKSHELL_PRODUCT }),
@@ -279,13 +279,13 @@ async function viaSupabase(options: ProMembershipOptions & { supabaseUrl: string
 
 /** The entitlement is read with the user's own token; only the server can grant it. */
 export async function fetchProMembership(options: ProMembershipOptions): Promise<ProMembership> {
-  const supabase = options.supabaseUrl && options.anonKey
-    ? { ...options, supabaseUrl: options.supabaseUrl, anonKey: options.anonKey }
+  const core = options.accountUrl && options.anonKey
+    ? { ...options, accountUrl: options.accountUrl, anonKey: options.anonKey }
     : undefined;
   return withFallback(
     options,
     () => viaItool(options),
-    supabase ? () => viaSupabase(supabase) : undefined,
+    core ? () => viaCore(core) : undefined,
   );
 }
 
@@ -298,8 +298,8 @@ async function referralViaItool(options: ReferralOptions): Promise<ReferralSumma
   return referralFromResponse(body, options.locale);
 }
 
-async function referralViaSupabase(options: ReferralOptions & { supabaseUrl: string; anonKey: string }): Promise<ReferralSummary> {
-  const { response, body } = await request(`${options.supabaseUrl.replace(/\/$/, "")}/rest/v1/rpc/itool_my_referral`, {
+async function referralViaCore(options: ReferralOptions & { accountUrl: string; anonKey: string }): Promise<ReferralSummary> {
+  const { response, body } = await request(`${options.accountUrl.replace(/\/$/, "")}/rest/v1/rpc/itool_my_referral`, {
     method: "POST",
     headers: { apikey: options.anonKey, Authorization: `Bearer ${options.accessToken}`, "Content-Type": "application/json" },
     body: JSON.stringify({}),
@@ -311,15 +311,15 @@ async function referralViaSupabase(options: ReferralOptions & { supabaseUrl: str
 
 /**
  * Reads (or lazily creates) the signed-in user's 8-character invite code and earned reward days,
- * calling the account service RPC `itool_my_referral` directly when `supabaseUrl` is provided.
+ * calling the iTool Core RPC `itool_my_referral` directly when `accountUrl` is provided.
  */
 export async function fetchReferralSummary(options: ReferralOptions): Promise<ReferralSummary> {
-  const supabase = options.supabaseUrl && options.anonKey
-    ? { ...options, supabaseUrl: options.supabaseUrl, anonKey: options.anonKey }
+  const core = options.accountUrl && options.anonKey
+    ? { ...options, accountUrl: options.accountUrl, anonKey: options.anonKey }
     : undefined;
   return withFallback(
     options,
     () => referralViaItool(options),
-    supabase ? () => referralViaSupabase(supabase) : undefined,
+    core ? () => referralViaCore(core) : undefined,
   );
 }

@@ -76,13 +76,13 @@ export interface WebAccountClient {
   auth: WebAccountAuth;
 }
 
-function accountConfig(): { supabaseUrl: string; anonKey: string } {
+function accountConfig(): { accountUrl: string; anonKey: string } {
   const configured =
     typeof window !== "undefined"
       ? window.__LINKSHELL_CONFIG__?.account
       : undefined;
   return {
-    supabaseUrl: (configured?.url ?? CORE_URL).replace(/\/+$/, ""),
+    accountUrl: (configured?.url ?? CORE_URL).replace(/\/+$/, ""),
     anonKey: configured?.anonKey ?? CORE_PUBLIC_KEY,
   };
 }
@@ -483,11 +483,11 @@ function createCoreWebClient(baseUrl: string): WebAccountClient {
 let cachedClient: { url: string; instance: WebAccountClient } | undefined;
 
 export function accountClient(): WebAccountClient {
-  const { supabaseUrl } = accountConfig();
-  if (!cachedClient || cachedClient.url !== supabaseUrl) {
+  const { accountUrl } = accountConfig();
+  if (!cachedClient || cachedClient.url !== accountUrl) {
     cachedClient = {
-      url: supabaseUrl,
-      instance: createCoreWebClient(supabaseUrl),
+      url: accountUrl,
+      instance: createCoreWebClient(accountUrl),
     };
   }
   return cachedClient.instance;

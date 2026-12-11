@@ -18,6 +18,7 @@ import type {
 import {
   DESKTOP_LOCAL,
   composerDrafts,
+  composerPendingSubmissions,
   diffReviewStore,
   draftKeyFor,
   engine,
@@ -1422,6 +1423,7 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
       store.setState({ status: "online" });
     });
     await flushAsync();
+    expect(container.querySelector(".ls-composer-send-error")).toBeNull();
     await act(async () => {
       textarea.dispatchEvent(
         new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, isComposing: true }),
@@ -2087,5 +2089,358 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     await flushAsync();
     expect(container.querySelector("textarea")).not.toBeNull();
     expect(container.textContent).not.toContain("Fork & Continue");
+  });
+
+  it("clears both the input draft and disconnect banner when a lag-failed send is confirmed after reconnect, and clears stale disconnect prompts once online", async () => {
+    const sessionId = "codex:lag-recover-1";
+    const draftKey = draftKeyFor(DESKTOP_LOCAL, sessionId);
+    const baseSession = runningSession(sessionId, { state: "idle", lastSeq: 4 });
+    const initialView: SessionView = {
+      ...emptyView(sessionId),
+      lastSeq: 4,
+      items: [{ kind: "agent", id: "a-prev", text: "Ready.", streaming: false, ts: 1 }],
+      index: { "a-prev": 0 },
+    };
+
+    const { connection, store, spies } = createMockConnection({
+      state: {
+        status: "online",
+        sessions: { [sessionId]: baseSession },
+        views: { [sessionId]: initialView },
+        ready: { [sessionId]: true },
+      },
+    });
+
+    // Simulate a network blip mid-send: the host received "继续", but the socket dropped before
+    // the RPC response arrived, so `status` flips to `reconnecting`, `ready` clears, and `send`
+    // returns `"failed"` with `failureCode: "closed"`.
+    spies.sendSpy.mockImplementationOnce(async (_sid, blocks, opts) => {
+      const id = opts?.clientMessageId ?? "lag-msg-1";
+      const failedItem = {
+        kind: "user" as const,
+        id: `local-${id}`,
+        blocks,
+        ts: Date.now(),
+        pending: false,
+        failed: true,
+        failureCode: "closed",
+        failureReason: "连接已断开 (sessions.prompt)",
+      };
+      store.setState((state) => {
+        const current = state.views[sessionId] ?? initialView;
+        const items = [...current.items, failedItem];
+        return {
+          status: "reconnecting",
+          ready: {},
+          views: {
+            ...state.views,
+            [sessionId]: {
+              ...current,
+              items,
+              index: { ...current.index, [failedItem.id]: items.length - 1 },
+            },
+          },
+        };
+      });
+      return "failed";
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+
+    const textarea = container.querySelector<HTMLTextAreaElement>(".ls-composer-textarea")!;
+    act(() => {
+      composerDrafts.getState().update(draftKey, "继续");
+    });
+    await flushAsync();
+
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    await flushAsync();
+
+    const sentId = spies.sendSpy.mock.calls[0]?.[2]?.clientMessageId;
+    expect(sentId).toEqual(expect.any(String));
+    // While disconnected, draft stays safe and disconnect prompt is visible.
+    expect(composerDrafts.getState().read(draftKey)).toBe("继续");
+    expect(container.querySelector(".ls-composer-send-error")?.textContent).toMatch(
+      /连接断开了，连上后再试|connection dropped/i,
+    );
+
+    // Network recovers and host replays the confirmed `local-<sentId>` message + running turn.
+    await act(async () => {
+      store.setState((state) => {
+        const current = state.views[sessionId]!;
+        const confirmed = {
+          kind: "user" as const,
+          id: `local-${sentId}`,
+          blocks: [{ type: "text" as const, text: "继续" }],
+          ts: Date.now(),
+        };
+        const items = [current.items[0]!, confirmed];
+        return {
+          status: "online",
+          ready: { [sessionId]: true },
+          sessions: {
+            ...state.sessions,
+            [sessionId]: { ...baseSession, state: "running", lastSeq: 5 },
+          },
+          views: {
+            ...state.views,
+            [sessionId]: {
+              ...current,
+              lastSeq: 5,
+              state: "running",
+              turnActive: true,
+              items,
+              index: { "a-prev": 0, [confirmed.id]: 1 },
+            },
+          },
+        };
+      });
+    });
+    await flushAsync();
+
+    // Both the confirmed input draft and the stale disconnect banner MUST clear automatically.
+    expect(composerDrafts.getState().read(draftKey)).toBe("");
+    expect(composerPendingSubmissions.getState().read(draftKey)).toBeUndefined();
+    expect(container.querySelector(".ls-composer-send-error")).toBeNull();
+
+    // Part 2: When a send genuinely dropped BEFORE reaching the host, reconnecting MUST clear the
+    // stale disconnect banner while preserving the unsent draft for retry.
+    spies.sendSpy.mockImplementationOnce(async (_sid, blocks, opts) => {
+      const id = opts?.clientMessageId ?? "lag-msg-2";
+      const failedItem = {
+        kind: "user" as const,
+        id: `local-${id}`,
+        blocks,
+        ts: Date.now(),
+        pending: false,
+        failed: true,
+        failureCode: "closed",
+        failureReason: "连接已断开 (sessions.prompt)",
+      };
+      store.setState((state) => {
+        const current = state.views[sessionId]!;
+        const items = [...current.items, failedItem];
+        return {
+          status: "reconnecting",
+          ready: {},
+          views: {
+            ...state.views,
+            [sessionId]: {
+              ...current,
+              items,
+              index: { ...current.index, [failedItem.id]: items.length - 1 },
+            },
+          },
+        };
+      });
+      return "failed";
+    });
+
+    act(() => {
+      composerDrafts.getState().update(draftKey, "没发出去的消息");
+    });
+    await flushAsync();
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    await flushAsync();
+    expect(container.querySelector(".ls-composer-send-error")?.textContent).toMatch(
+      /连接断开了，连上后再试|connection dropped/i,
+    );
+    expect(composerDrafts.getState().read(draftKey)).toBe("没发出去的消息");
+
+    // Reconnect without host confirmation: error disappears, unsent text stays!
+    await act(async () => {
+      store.setState({ status: "online", ready: { [sessionId]: true } });
+    });
+    await flushAsync();
+    expect(container.querySelector(".ls-composer-send-error")).toBeNull();
+    expect(composerDrafts.getState().read(draftKey)).toBe("没发出去的消息");
+    expect(connection.store.getState().status).toBe("online");
+  });
+
+  it("preserves user edits when a prior failed send confirms later, clears queued confirmations, and keeps non-connection errors across reconnects until edited", async () => {
+    const sessionId = "codex:lag-recover-2";
+    const draftKey = draftKeyFor(DESKTOP_LOCAL, sessionId);
+    const baseSession = runningSession(sessionId, { state: "running", lastSeq: 10 });
+    const initialView: SessionView = {
+      ...emptyView(sessionId),
+      lastSeq: 10,
+      state: "running",
+      turnActive: true,
+      items: [{ kind: "agent", id: "a-10", text: "Working...", streaming: true, ts: 1 }],
+      index: { "a-10": 0 },
+    };
+
+    const { store, spies } = createMockConnection({
+      state: {
+        status: "online",
+        sessions: { [sessionId]: baseSession },
+        views: { [sessionId]: initialView },
+        ready: { [sessionId]: true },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+
+    const textarea = container.querySelector<HTMLTextAreaElement>(".ls-composer-textarea")!;
+
+    // 1. Queued follow-up fails with timeout while still online -> timeout banner stays visible
+    //    until host confirms the message in `session.queue`, which clears BOTH draft and banner.
+    spies.sendSpy.mockImplementationOnce(async (_sid, blocks, opts) => {
+      const id = opts?.clientMessageId ?? "q-1";
+      const failedItem = {
+        kind: "user" as const,
+        id: `local-${id}`,
+        blocks,
+        ts: Date.now(),
+        pending: false,
+        failed: true,
+        failureCode: "timeout",
+        failureReason: "请求超时（sessions.prompt，30000 ms）",
+      };
+      store.setState((state) => {
+        const current = state.views[sessionId]!;
+        const items = [...current.items, failedItem];
+        return {
+          views: {
+            ...state.views,
+            [sessionId]: {
+              ...current,
+              items,
+              index: { ...current.index, [failedItem.id]: items.length - 1 },
+            },
+          },
+        };
+      });
+      return "failed";
+    });
+
+    act(() => {
+      composerDrafts.getState().update(draftKey, "排队继续");
+    });
+    await flushAsync();
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    await flushAsync();
+
+    const queuedId = spies.sendSpy.mock.calls[0]?.[2]?.clientMessageId;
+    expect(queuedId).toEqual(expect.any(String));
+    expect(container.querySelector(".ls-composer-send-error")?.textContent).toMatch(
+      /没有及时响应|didn't respond in time/i,
+    );
+    expect(composerDrafts.getState().read(draftKey)).toBe("排队继续");
+
+    await act(async () => {
+      store.setState((state) => ({
+        sessions: {
+          ...state.sessions,
+          [sessionId]: {
+            ...state.sessions[sessionId]!,
+            queue: [{ clientMessageId: queuedId as string, text: "排队继续", images: 0 }],
+          },
+        },
+      }));
+    });
+    await flushAsync();
+
+    expect(composerDrafts.getState().read(draftKey)).toBe("");
+    expect(container.querySelector(".ls-composer-send-error")).toBeNull();
+
+    // 2. If the user already edited the draft after a failed send, late host confirmation MUST
+    //    NOT wipe their edited text (only clears stale pendingSubmission & error).
+    spies.sendSpy.mockResolvedValueOnce("failed");
+    act(() => {
+      composerDrafts.getState().update(draftKey, "继续");
+    });
+    await flushAsync();
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    await flushAsync();
+    const editedId = spies.sendSpy.mock.calls[1]?.[2]?.clientMessageId;
+
+    act(() => {
+      composerDrafts.getState().update(draftKey, "继续，顺便跑下测试");
+    });
+    await flushAsync();
+
+    // Host later confirms the original message (even via legacy native id without `local-` prefix).
+    await act(async () => {
+      store.setState((state) => {
+        const current = state.views[sessionId]!;
+        const confirmed = {
+          kind: "user" as const,
+          id: "native-u99",
+          blocks: [{ type: "text" as const, text: "继续" }],
+          ts: Date.now(),
+        };
+        const items = [...current.items, confirmed];
+        return {
+          views: {
+            ...state.views,
+            [sessionId]: {
+              ...current,
+              lastSeq: 11,
+              items,
+              index: { ...current.index, [confirmed.id]: items.length - 1 },
+            },
+          },
+        };
+      });
+    });
+    await flushAsync();
+
+    expect(editedId).toEqual(expect.any(String));
+    expect(composerDrafts.getState().read(draftKey)).toBe("继续，顺便跑下测试");
+    expect(composerPendingSubmissions.getState().read(draftKey)).toBeUndefined();
+    expect(container.querySelector(".ls-composer-send-error")).toBeNull();
+
+    // 3. Non-connection validation error survives a disconnect/reconnect cycle, and clears when edited.
+    act(() => {
+      composerDrafts.getState().update(draftKey, "/model nonexistent-typo");
+    });
+    await flushAsync();
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    await flushAsync();
+    expect(container.querySelector(".ls-composer-send-error")?.textContent?.trim()).toBeTruthy();
+
+    await act(async () => {
+      store.setState({ status: "reconnecting", ready: {} });
+    });
+    await flushAsync();
+    await act(async () => {
+      store.setState({ status: "online", ready: { [sessionId]: true } });
+    });
+    await flushAsync();
+    expect(container.querySelector(".ls-composer-send-error")?.textContent?.trim()).toBeTruthy();
+
+    // Editing the textarea clears the stale validation error.
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setter?.call(textarea, "改回普通消息");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushAsync();
+    expect(container.querySelector(".ls-composer-send-error")).toBeNull();
   });
 });

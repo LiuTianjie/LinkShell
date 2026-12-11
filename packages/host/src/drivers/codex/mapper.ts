@@ -108,7 +108,7 @@ export function turnUnderWay(turn: CodexTurn | undefined): boolean {
 
 /** Codex's own review instruction, recorded as a user message inside the review. */
 function isReviewPrompt(item: Json, reviewing: boolean | undefined): boolean {
-  return reviewing === true && item.type === "userMessage" && !str(item.clientId);
+  return reviewing === true && item.type === "userMessage" && !str(item.clientId) && !str(item.clientUserMessageId);
 }
 
 const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
@@ -692,7 +692,8 @@ export function itemToHistory(raw: Json, lookup?: McpToolLookup): HistoryItem | 
     case "userMessage": {
       // A message sent through LinkShell carries the client's id; clients match
       // their optimistic copy by `local-<clientMessageId>` (same as ACP drivers).
-      const messageId = str(raw.clientId) ? `local-${str(raw.clientId)}` : id;
+      const clientId = str(raw.clientId) ?? str(raw.clientUserMessageId);
+      const messageId = clientId ? `local-${clientId}` : id;
       const updates = userContent(raw).map(
         (content): SessionUpdate => ({ sessionUpdate: "user_message_chunk", messageId, content }),
       );
