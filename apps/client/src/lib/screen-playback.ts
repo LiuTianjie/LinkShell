@@ -30,6 +30,8 @@ export interface ScreenFailureResolution {
 /**
  * Resolves the 3-layer fallback transition (`native` -> `standard` WebView WebRTC -> `relay` RPC byte relay)
  * uniformly for iOS and Android unless the screen was taken over or ended idle.
+ * When a playback mode had already delivered live video (`wasLive`), prefer auto-reconnecting on that
+ * same path instead of silently downgrading native WebRTC after an OS background suspension or network blip.
  */
 export function resolveScreenPlaybackFailure(params: {
   failedPlayback: ScreenPlaybackMode;
@@ -37,9 +39,25 @@ export function resolveScreenPlaybackFailure(params: {
   takenMessage: string;
   idleMessage: string;
   defaultFailureMessage?: string;
+  wasLive?: boolean;
+  canAutoReconnect?: boolean;
 }): ScreenFailureResolution {
-  const { failedPlayback, description, takenMessage, idleMessage, defaultFailureMessage = "屏幕显示已中断，请重新连接" } = params;
-  if (failedPlayback === "relay" || description === takenMessage || description === idleMessage) {
+  const {
+    failedPlayback,
+    description,
+    takenMessage,
+    idleMessage,
+    defaultFailureMessage = "屏幕显示已中断，请重新连接",
+    wasLive = false,
+    canAutoReconnect = false,
+  } = params;
+  if (description === takenMessage || description === idleMessage) {
+    return { failure: description };
+  }
+  if (wasLive && canAutoReconnect) {
+    return { nextPlayback: failedPlayback };
+  }
+  if (failedPlayback === "relay") {
     return { failure: description || defaultFailureMessage };
   }
   return { nextPlayback: failedPlayback === "native" ? "standard" : "relay" };

@@ -17,6 +17,9 @@ public class LinkScreenModule: Module {
 /// React Native mounts the existing viewer WebView as our child. WebKit sends control
 /// messages straight to this receiver; React Native never transports frames or pointer moves.
 final class LinkScreenView: ExpoView {
+  private static let screenTakenMessage = "屏幕画面被另一台设备接手了"
+  private static let screenIdleMessage = "长时间没有操作，画面已断开"
+
   let onState = EventDispatcher()
   private var renderer: ScreenMetalView?
   private var connection: ScreenConnection?
@@ -27,6 +30,10 @@ final class LinkScreenView: ExpoView {
   private var audioAvailable = false
   private var lastPictureSize: CGSize?
   private var applicationActive = true
+  private var applicationBackgrounded = false
+  private var paused = false
+  private var deferredFailure: String?
+  private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
   private var supportsConfiguration = false
   private var supportsPause = false
   private var controlsReady = false
@@ -38,25 +45,36 @@ final class LinkScreenView: ExpoView {
   private var observers: [NSObjectProtocol] = []
   private lazy var controls = ScreenControlsBridge { [weak self] message in self?.control(message) }
 
+  private var isBackgrounded: Bool {
+    applicationBackgrounded || UIApplication.shared.applicationState == .background
+  }
+
+  private var acceptsInput: Bool {
+    active && (applicationActive || UIApplication.shared.applicationState == .active) && !isBackgrounded
+  }
+
   required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
-    applicationActive = UIApplication.shared.applicationState == .active
+    let appState = UIApplication.shared.applicationState
+    applicationActive = appState == .active
+    applicationBackgrounded = appState == .background
     clipsToBounds = true
     backgroundColor = .black
     let center = NotificationCenter.default
-    // Transient inactive transitions (Control Center, Face ID, Duo fold) only pause capture/rendering;
-    // only moving to background tears down the WebRTC session.
+    // Transient inactive overlays (Notification Center, Control Center, App Switcher peek, Face ID)
+    // only gate remote input while keeping rendering and WebRTC live. Backgrounding pauses Metal
+    // and capture while holding a short background task so brief app switches stay connected.
     observers.append(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
       self?.applicationActive = false
-      self?.pauseForInactive()
     })
     observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-      self?.applicationActive = false
-      self?.disconnect()
+      self?.handleEnterBackground()
+    })
+    observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+      self?.handleEnterForeground()
     })
     observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-      self?.applicationActive = true
-      self?.resumeFromActive()
+      self?.handleBecomeActive()
     })
     for name in [ProcessInfo.thermalStateDidChangeNotification, Notification.Name.NSProcessInfoPowerStateDidChange] {
       observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -67,6 +85,9 @@ final class LinkScreenView: ExpoView {
   }
 
   deinit {
+    let taskId = backgroundTaskId
+    backgroundTaskId = .invalid
+    if taskId != .invalid { UIApplication.shared.endBackgroundTask(taskId) }
     attachment?.cancel()
     for observer in observers { NotificationCenter.default.removeObserver(observer) }
     controls.detach()
@@ -108,21 +129,43 @@ final class LinkScreenView: ExpoView {
     guard active != value else { return }
     active = value
     if !value {
-      guard supportsPause else { disconnect(); return }
-      connection?.setActive(false)
-      renderer?.pause()
-      controls.session(["active": false, "maxFps": receiverRate])
-    } else if let connection, applicationActive, window != nil {
-      connection.setActive(true)
-      renderer?.start(fps: receiverRate)
-      controls.session(["active": true, "maxFps": receiverRate])
+      pauseSession(disconnectIfUnsupported: !isBackgrounded)
     } else {
-      disconnect()
-      connect()
+      if UIApplication.shared.applicationState != .background {
+        applicationBackgrounded = false
+        endBackgroundKeepAlive()
+      }
+      resumeOrConnect()
     }
   }
 
-  private func pauseForInactive() {
+  private func handleEnterBackground() {
+    applicationBackgrounded = true
+    applicationActive = false
+    if connection != nil { beginBackgroundKeepAlive() }
+    pauseSession(disconnectIfUnsupported: false)
+  }
+
+  private func handleEnterForeground() {
+    endBackgroundKeepAlive()
+    applicationBackgrounded = false
+    resumeOrConnect()
+  }
+
+  private func handleBecomeActive() {
+    endBackgroundKeepAlive()
+    applicationActive = true
+    applicationBackgrounded = false
+    resumeOrConnect()
+  }
+
+  private func pauseSession(disconnectIfUnsupported: Bool) {
+    if disconnectIfUnsupported && !supportsPause {
+      disconnect()
+      return
+    }
+    guard !paused else { return }
+    paused = true
     connection?.setActive(false)
     renderer?.pause()
     if supportsPause {
@@ -130,22 +173,44 @@ final class LinkScreenView: ExpoView {
     }
   }
 
-  private func resumeFromActive() {
-    guard active, window != nil else { return }
+  private func resumeOrConnect() {
+    guard active, !isBackgrounded, window != nil else { return }
+    if let failure = deferredFailure {
+      deferredFailure = nil
+      onState(["state": "failed", "message": failure])
+      return
+    }
     if let connection {
+      guard paused else { return }
+      paused = false
       connection.setActive(true)
       renderer?.start(fps: receiverRate)
       if supportsPause {
         controls.session(["active": true, "maxFps": receiverRate])
       }
     } else {
+      paused = false
       connect()
     }
   }
 
+  private func beginBackgroundKeepAlive() {
+    guard backgroundTaskId == .invalid else { return }
+    backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "LinkShellScreenKeepAlive") { [weak self] in
+      DispatchQueue.main.async { self?.endBackgroundKeepAlive() }
+    }
+  }
+
+  private func endBackgroundKeepAlive() {
+    guard backgroundTaskId != .invalid else { return }
+    let taskId = backgroundTaskId
+    backgroundTaskId = .invalid
+    UIApplication.shared.endBackgroundTask(taskId)
+  }
+
   private func updateReceiverRate() {
     guard connection != nil, supportsConfiguration else { disconnect(); connect(); return }
-    if active && applicationActive { renderer?.start(fps: receiverRate) }
+    if active && !isBackgrounded && !paused { renderer?.start(fps: receiverRate) }
     controls.session(["maxFps": receiverRate])
   }
 
@@ -154,12 +219,13 @@ final class LinkScreenView: ExpoView {
     if window == nil {
       attachment?.cancel(); attachment = nil
       controls.detach()
-      if !active && supportsPause && applicationActive { renderer?.pause() }
+      if isBackgrounded || (!active && supportsPause) { renderer?.pause() }
       else { disconnect() }
     } else {
       attachmentStarted = CACurrentMediaTime()
       attachControls()
-      connect()
+      if connection == nil { connect() }
+      else { resumeOrConnect() }
     }
   }
 
@@ -198,7 +264,9 @@ final class LinkScreenView: ExpoView {
   }
 
   private func connect() {
-    guard active, applicationActive, window != nil, connection == nil, !url.isEmpty else { return }
+    guard active, !isBackgrounded, window != nil, connection == nil, !url.isEmpty else { return }
+    paused = false
+    deferredFailure = nil
     // Connection info can ask for lightweight WebRTC stats; normal playback still has
     // neither decoder instrumentation nor drawable presentation callbacks.
     let diagnostics = URLComponents(string: url)?.queryItems?.contains { $0.name == "diagnostics" && $0.value == "1" } == true
@@ -255,13 +323,22 @@ final class LinkScreenView: ExpoView {
     }
     renderer.onFailure = { [weak self, weak connection] message in
       guard let self, let connection, self.connection === connection else { return }
+      let wasBackgrounded = self.isBackgrounded
       self.disconnect()
+      if wasBackgrounded { return }
       if self.active { self.onState(["state": "failed", "message": message]) }
     }
     connection.onFailure = { [weak self, weak connection] message in
       DispatchQueue.main.async {
         guard let self, let connection, self.connection === connection else { return }
+        let wasBackgrounded = self.isBackgrounded
         self.disconnect()
+        if wasBackgrounded {
+          if message == Self.screenTakenMessage || message == Self.screenIdleMessage {
+            self.deferredFailure = message
+          }
+          return
+        }
         if self.active { self.onState(["state": "failed", "message": message]) }
       }
     }
@@ -298,6 +375,9 @@ final class LinkScreenView: ExpoView {
   }
 
   private func disconnect() {
+    endBackgroundKeepAlive()
+    paused = false
+    deferredFailure = nil
     connection?.stop(); connection = nil
     supportsConfiguration = false; supportsPause = false
     audioAvailable = false; lastPictureSize = nil
@@ -336,7 +416,7 @@ final class LinkScreenView: ExpoView {
       pictureRect = CGRect(x: x, y: y, width: width, height: height)
       renderer?.externalContentRect = pictureRect
     case "input":
-      guard active, applicationActive, let input = message["message"] as? [String: Any],
+      guard acceptsInput, let input = message["message"] as? [String: Any],
             let kind = input["t"] as? String,
             ["move", "scroll", "down", "up", "key", "text", "prompt"].contains(kind) else { return }
       connection?.input(input, replaceable: message["replaceable"] as? Bool == true && ["move", "scroll"].contains(kind))
@@ -345,10 +425,10 @@ final class LinkScreenView: ExpoView {
       switch signal["t"] as? String {
       case "screen.configure": connection?.configure(signal, maxFps: receiverRate)
       case "audio": if let enabled = signal["enabled"] as? Bool { setAudio(enabled) }
-      case "control": if active && applicationActive { connection?.requestControl(signal) }
-      case "prompt": if active && applicationActive { connection?.input(signal) }
-      case "activity": if active && applicationActive { connection?.activity() }
-      case "clipboard.read", "clipboard.write": if active && applicationActive { connection?.clipboard(signal) }
+      case "control": if acceptsInput { connection?.requestControl(signal) }
+      case "prompt": if acceptsInput { connection?.input(signal) }
+      case "activity": if acceptsInput { connection?.activity() }
+      case "clipboard.read", "clipboard.write": if acceptsInput { connection?.clipboard(signal) }
       default: break
       }
     case "stats": connection?.requestStats()

@@ -114,12 +114,19 @@ const SCREEN_TAKEN = "屏幕画面被另一台设备接手了";
 /** The host's words when it ends a relayed picture no one used for minutes (screen-viewer.ts SCREEN_IDLE). */
 export const SCREEN_IDLE = "长时间没有操作，画面已断开";
 
-/** Transient `inactive` states (Control Center, Face ID, Duo fold) pause capture; only `background` tears down. */
-export function screenAppStateAction(state: AppStateStatus): "resume" | "pause" | "reset" {
+/**
+ * Transient `inactive` states (Notification Center, Control Center, App Switcher peek, Face ID)
+ * keep the screen live and visible; `background` pauses capture/Metal while retaining the session
+ * so brief app switches resume without disconnecting.
+ */
+export function screenAppStateAction(state: AppStateStatus): "resume" | "keep" | "pause" {
   if (state === "active") return "resume";
-  if (state === "background") return "reset";
-  return "pause";
+  if (state === "background") return "pause";
+  return "keep";
 }
+
+const MAX_POST_LIVE_AUTO_RECONNECTS = 2;
+const LIVE_STABILITY_RESET_MS = 10_000;
 
 const ScreenSessionContext = createContext<ScreenSessionContextValue | null>(null);
 const initialPlayback = (): ScreenPlaybackMode => nativeScreenAvailable ? "native" : "standard";
@@ -136,9 +143,13 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     if (lease.isCurrent(generation) && !lease.getSnapshot().active) lease.reset();
   }));
   const snapshot = lease.getSnapshot();
-  const [foreground, setForeground] = useState(AppState.currentState === "active");
+  const [foreground, setForeground] = useState(AppState.currentState !== "background");
+  const backgroundPaused = useRef(AppState.currentState === "background");
   const [failure, setFailure] = useState<string | null>(null);
   const [stageState, setStageState] = useState<{ generation: number; stage: ScreenConnectStage }>({ generation: snapshot.generation, stage: "connecting" });
+  const stageStateRef = useRef(stageState);
+  stageStateRef.current = stageState;
+  const autoReconnects = useRef(0);
   const [display, setDisplay] = useState<number | null>(null);
   const [width, setWidth] = useState(loadScreenWidth);
   const [mode, setMode] = useState(loadScreenMode);
@@ -190,6 +201,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   useLayoutEffect(() => {
     if (context.current.link === link && context.current.accountId === accountId) return;
     context.current = { link, accountId };
+    autoReconnects.current = 0;
     setDisplay(null);
     resumeWith.current = null;
     setPlayback(initialPlayback());
@@ -204,19 +216,31 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (next) => {
       const action = screenAppStateAction(next);
-      setForeground(action === "resume");
-      if (action === "reset") {
-        reset();
-      } else if (action === "pause") {
+      if (action === "keep") return;
+      if (action === "pause") {
+        backgroundPaused.current = true;
+        setForeground(false);
         sendSession(false);
       } else {
+        const wasBackgroundPaused = backgroundPaused.current;
+        backgroundPaused.current = false;
+        if (wasBackgroundPaused) autoReconnects.current = 0;
+        setForeground(true);
         pauseWatchdog.clear();
-        if (lease.getSnapshot().active) sendSession(true);
+        if (wasBackgroundPaused && lease.getSnapshot().active) sendSession(true);
       }
     });
     return () => subscription.remove();
-  }, [lease, pauseWatchdog, reset, sendSession]);
+  }, [lease, pauseWatchdog, sendSession]);
   useEffect(() => () => { pauseWatchdog.clear(); lease.dispose(); }, [lease, pauseWatchdog]);
+
+  useEffect(() => {
+    if (stageState.stage !== "live" || !foreground) return;
+    const timer = setTimeout(() => {
+      autoReconnects.current = 0;
+    }, LIVE_STABILITY_RESET_MS);
+    return () => clearTimeout(timer);
+  }, [stageState.generation, stageState.stage, foreground]);
 
   const measureRoot = useCallback(() => root.current?.measureInWindow((x, y) => {
     setOrigin((previous) => previous.x === x && previous.y === y ? previous : { x, y });
@@ -228,6 +252,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   }, [failure]);
   const attach = useCallback((nextOwner: object) => {
     pauseWatchdog.clear();
+    autoReconnects.current = 0;
     owner.current = nextOwner;
     lease.activate(nextOwner);
     measureRoot();
@@ -240,7 +265,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       setPlayback(resumeWith.current ?? initialPlayback());
       resumeWith.current = null;
     }
-    sendSession(AppState.currentState === "active");
+    sendSession(AppState.currentState !== "background");
   }, [lease, measureRoot, pauseWatchdog, sendSession]);
   const detach = useCallback((previousOwner: object) => {
     if (owner.current !== previousOwner) return;
@@ -260,7 +285,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     sendChrome();
   }, [measureRoot, sendChrome]);
   const inject = useCallback((routeOwner: object, script: string, generation?: number) => {
-    if (owner.current !== routeOwner || !lease.getSnapshot().active || AppState.currentState !== "active" || (generation !== undefined && !lease.isCurrent(generation))) return;
+    if (owner.current !== routeOwner || !lease.getSnapshot().active || AppState.currentState === "background" || (generation !== undefined && !lease.isCurrent(generation))) return;
     web.current?.injectJavaScript(script);
   }, [lease]);
   const focus = useCallback((routeOwner: object) => {
@@ -285,6 +310,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     setAudio(!audioRef.current);
   }, [setAudio]);
   const retry = useCallback(() => {
+    autoReconnects.current = 0;
     setFailure(null);
     // After an idle end the path that worked is still the one that works: no waiting for the others to fail again.
     setPlayback(resumeWith.current ?? initialPlayback());
@@ -346,21 +372,31 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     if (viewer) sendSession(active);
   }, [viewer, active, display, width, sendSession]);
 
+  const consumeAutoReconnect = useCallback(() => {
+    if (autoReconnects.current >= MAX_POST_LIVE_AUTO_RECONNECTS) return false;
+    autoReconnects.current += 1;
+    return true;
+  }, []);
+
   const unavailable = useCallback((failed: Viewer, description?: string) => {
     if (lease.getSnapshot().resource !== failed) return;
     // Ended for being unused: the next path would only start the picture again by itself.
     if (description === SCREEN_IDLE) resumeWith.current = failed.playback;
+    const wasLive = stageStateRef.current.generation === failed.generation && stageStateRef.current.stage === "live";
+    const canAutoReconnect = wasLive && description !== SCREEN_TAKEN && description !== SCREEN_IDLE && consumeAutoReconnect();
     // Another device has the screen now: trying the next path would only take it back from them.
     const resolution = resolveScreenPlaybackFailure({
       failedPlayback: failed.playback,
       description,
       takenMessage: SCREEN_TAKEN,
       idleMessage: SCREEN_IDLE,
+      wasLive,
+      canAutoReconnect,
     });
     if (resolution.failure) setFailure(resolution.failure);
-    else if (resolution.nextPlayback) setPlayback(resolution.nextPlayback);
+    else if (resolution.nextPlayback && resolution.nextPlayback !== failed.playback) setPlayback(resolution.nextPlayback);
     reset();
-  }, [lease, reset]);
+  }, [lease, reset, consumeAutoReconnect]);
 
   const enableLegacy = useCallback((current: Viewer) => {
     if (lease.getSnapshot().resource !== current) return;
@@ -377,7 +413,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     try { message = JSON.parse(event.nativeEvent.data) as ScreenPageMessage; } catch { return; }
     if (!message || typeof message !== "object") return;
     if (message.type === "screenRetry") {
-      if (lease.getSnapshot().active && AppState.currentState === "active") retry();
+      if (lease.getSnapshot().active && AppState.currentState !== "background") retry();
       return;
     }
     if (message.type === "screenClosed") {
@@ -386,6 +422,17 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       pauseWatchdog.clear();
       configurable.current = null;
       if (message.reason === "idle") resumeWith.current = current.playback;
+      const wasLive = stageStateRef.current.generation === current.generation && stageStateRef.current.stage === "live";
+      if (
+        wasActive &&
+        message.reason !== "taken" &&
+        message.reason !== "idle" &&
+        (wasLive || backgroundPaused.current) &&
+        consumeAutoReconnect()
+      ) {
+        setStageState({ generation: lease.getSnapshot().generation, stage: "connecting" });
+        return;
+      }
       setFailure(wasActive ? (message.reason === "taken" ? SCREEN_TAKEN : message.reason === "idle" ? SCREEN_IDLE : "屏幕连接已断开，请重新连接") : null);
       return;
     }
@@ -440,11 +487,11 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
         // newer hosts hand loading ownership to RN until pictureReady / native onState("ready").
         advanceStage(current.generation, message.nativeLoading ? "receiving" : "live");
         sendChrome();
-        sendSession(lease.getSnapshot().active && AppState.currentState === "active");
+        sendSession(lease.getSnapshot().active && AppState.currentState !== "background");
       }
     }
-    if (owner.current && lease.getSnapshot().active && AppState.currentState === "active") route.current?.onMessage(message, current.generation);
-  }, [lease, pauseWatchdog, unavailable, enableLegacy, reset, retry, sendChrome, sendSession, advanceStage]);
+    if (owner.current && lease.getSnapshot().active && AppState.currentState !== "background") route.current?.onMessage(message, current.generation);
+  }, [lease, pauseWatchdog, unavailable, enableLegacy, reset, retry, sendChrome, sendSession, advanceStage, consumeAutoReconnect]);
 
   const onLoading = useCallback((_current: Viewer) => {}, []);
 
@@ -454,7 +501,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     const audioSync = audioRef.current ? screenAudioInjectScript(true) : "";
     web.current?.injectJavaScript(`${current.playback === "native" ? 'if (!window.linkshellNative) window.ReactNativeWebView.postMessage(JSON.stringify({type:"nativeUnavailable"}));' : ""} if (typeof window.linkshellSession !== "function") window.ReactNativeWebView.postMessage(JSON.stringify({type:"screenLegacy"})); ${audioBridge} ${audioSync} true;`);
     sendChrome();
-    sendSession(lease.getSnapshot().active && AppState.currentState === "active");
+    sendSession(lease.getSnapshot().active && AppState.currentState !== "background");
   }, [lease, sendChrome, sendSession]);
 
   const onNativeState = useCallback((current: Viewer, state: ScreenState) => {

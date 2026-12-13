@@ -467,6 +467,19 @@ internal class ScreenConnectionAndroid private constructor(
         }
       } else {
         startedAtMs = SystemClock.elapsedRealtime()
+        when (peer?.iceConnectionState()) {
+          PeerConnection.IceConnectionState.FAILED,
+          PeerConnection.IceConnectionState.CLOSED -> {
+            fail("视频直连已中断，请重新连接")
+            return@post
+          }
+          PeerConnection.IceConnectionState.DISCONNECTED -> {
+            disconnectedAtMs = SystemClock.elapsedRealtime()
+          }
+          else -> {
+            disconnectedAtMs = null
+          }
+        }
         flushConfiguration()
       }
     }
@@ -741,7 +754,7 @@ internal class ScreenConnectionAndroid private constructor(
       return
     }
     val disconnected = disconnectedAtMs
-    if (disconnected != null && nowMs - disconnected > 4_000L) {
+    if (session.active && disconnected != null && nowMs - disconnected > 4_000L) {
       fail("视频直连已中断，请重新连接")
       return
     }

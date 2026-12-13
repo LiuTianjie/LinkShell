@@ -312,13 +312,23 @@ export function ClientProvider({ children }: { children: ReactNode }) {
         link.reconnectNow();
       }
     }, 12_000);
+    let lastAppState: string = AppState.currentState;
+    let leftForeground = AppState.currentState === "background";
     setAppBackgrounded(AppState.currentState !== "active");
     const subscription = AppState.addEventListener("change", (state) => {
+      const previousAppState = lastAppState;
+      lastAppState = state;
+      if (state === "background") leftForeground = true;
       setAppBackgrounded(state !== "active");
       if (state !== "active" && hasComputer) {
         store.getState().flushSnapshot?.();
       }
       if (state === "active") {
+        // Transient inactive overlays (Notification Center, Control Center, Face ID, App Switcher peek)
+        // never suspend sockets; skip the aggressive 1.5s probe while online so active streams aren't churned.
+        const wasTransientInactive = previousAppState === "inactive" && !leftForeground;
+        leftForeground = false;
+        if (wasTransientInactive && hasComputer && link.status === "online") return;
         // Back from the background, sessions show their latest turns at once; earlier ones load
         // on scroll. Only for this return: a reconnect later (a network blip while reading)
         // catches up in place.

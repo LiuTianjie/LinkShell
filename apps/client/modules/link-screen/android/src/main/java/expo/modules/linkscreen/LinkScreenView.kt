@@ -51,6 +51,8 @@ class LinkScreenView(
   private var audio: Boolean = false
   private var audioAvailable: Boolean = false
   private var applicationActive: Boolean = true
+  private var paused: Boolean = false
+  private var deferredFailure: String? = null
   private var supportsConfiguration: Boolean = false
   private var supportsPause: Boolean = false
   private var controlsReady: Boolean = false
@@ -123,25 +125,9 @@ class LinkScreenView(
     if (active == value) return
     active = value
     if (!value) {
-      if (!supportsPause) {
-        disconnect()
-        return
-      }
-      connection?.setActive(false)
-      renderer?.pauseVideo()
-      // Hide SurfaceViewRenderer so its hardware Surface never punches a frozen hole through other screens during the 120s reuse window.
-      renderer?.visibility = View.GONE
-      rendererContainer.visibility = View.GONE
-      controlsSession(JSONObject().put("active", false).put("maxFps", receiverRate()))
-    } else if (connection != null && applicationActive && isAttachedToWindow) {
-      rendererContainer.visibility = View.VISIBLE
-      renderer?.visibility = View.VISIBLE
-      connection?.setActive(true)
-      renderer?.disableFpsReduction()
-      controlsSession(JSONObject().put("active", true).put("maxFps", receiverRate()))
+      pauseSession(disconnectIfUnsupported = applicationActive, hideSurface = true)
     } else {
-      disconnect()
-      connect()
+      resumeOrConnect()
     }
   }
 
@@ -155,8 +141,52 @@ class LinkScreenView(
     if (applicationActive == activeState) return
     applicationActive = activeState
     if (!activeState) {
-      disconnect()
+      pauseSession(disconnectIfUnsupported = false, hideSurface = false)
     } else {
+      resumeOrConnect()
+    }
+  }
+
+  private fun pauseSession(disconnectIfUnsupported: Boolean, hideSurface: Boolean) {
+    if (disconnectIfUnsupported && !supportsPause) {
+      disconnect()
+      return
+    }
+    if (hideSurface) {
+      // Hide SurfaceViewRenderer so its hardware Surface never punches a frozen hole through other screens during the 120s reuse window.
+      renderer?.visibility = View.GONE
+      rendererContainer.visibility = View.GONE
+    }
+    if (paused) return
+    paused = true
+    connection?.setActive(false)
+    renderer?.pauseVideo()
+    if (supportsPause) {
+      controlsSession(JSONObject().put("active", false).put("maxFps", receiverRate()))
+    }
+  }
+
+  private fun resumeOrConnect() {
+    if (disposed || !active || !applicationActive || !isAttachedToWindow) return
+    val failure = deferredFailure
+    if (failure != null) {
+      deferredFailure = null
+      onState(mapOf("state" to "failed", "message" to failure))
+      return
+    }
+    val existing = connection
+    if (existing != null) {
+      rendererContainer.visibility = View.VISIBLE
+      renderer?.visibility = View.VISIBLE
+      if (!paused) return
+      paused = false
+      existing.setActive(true)
+      renderer?.disableFpsReduction()
+      if (supportsPause) {
+        controlsSession(JSONObject().put("active", true).put("maxFps", receiverRate()))
+      }
+    } else {
+      paused = false
       attachStartMs = SystemClock.elapsedRealtime()
       attachControls()
       connect()
@@ -209,13 +239,13 @@ class LinkScreenView(
     super.onAttachedToWindow()
     attachStartMs = SystemClock.elapsedRealtime()
     attachControls()
-    connect()
+    if (connection == null) connect() else resumeOrConnect()
   }
 
   override fun onDetachedFromWindow() {
     cancelAttachPolling()
     detachControls()
-    if (!active && supportsPause && applicationActive) {
+    if (!applicationActive || (!active && supportsPause)) {
       renderer?.pauseVideo()
       renderer?.visibility = View.GONE
       rendererContainer.visibility = View.GONE
@@ -305,6 +335,8 @@ class LinkScreenView(
     if (disposed || !active || !applicationActive || !isAttachedToWindow || connection != null || url.isEmpty()) {
       return
     }
+    paused = false
+    deferredFailure = null
     val sharedEgl = eglBase ?: EglBase.create().also { eglBase = it }
     val surfaceRenderer = SurfaceViewRenderer(context)
     renderer = surfaceRenderer
@@ -398,7 +430,14 @@ class LinkScreenView(
     conn.onFailure = { message ->
       mainHandler.post {
         if (disposed || connection !== conn) return@post
+        val wasBackgrounded = !applicationActive
         disconnect()
+        if (wasBackgrounded) {
+          if (message == SCREEN_TAKEN_MESSAGE || message == SCREEN_IDLE_MESSAGE) {
+            deferredFailure = message
+          }
+          return@post
+        }
         if (active) {
           onState(mapOf("state" to "failed", "message" to message))
         }
@@ -462,6 +501,8 @@ class LinkScreenView(
   }
 
   private fun disconnect() {
+    paused = false
+    deferredFailure = null
     connection?.stop()
     connection = null
     supportsConfiguration = false
@@ -655,6 +696,8 @@ class LinkScreenView(
 
   companion object {
     private const val BRIDGE_NAME = "linkshellAndroidScreen"
+    private const val SCREEN_TAKEN_MESSAGE = "屏幕画面被另一台设备接手了"
+    private const val SCREEN_IDLE_MESSAGE = "长时间没有操作，画面已断开"
 
     private const val SHIM_SCRIPT = """
       (function() {

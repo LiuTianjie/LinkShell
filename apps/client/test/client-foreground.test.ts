@@ -299,6 +299,33 @@ describe("ClientProvider foreground reconnect & outboxStorage wiring", () => {
     expect(callOrder).toEqual(["relays", "link"]);
   });
 
+  it("skips aggressive foreground probe across transient inactive overlays while online", async () => {
+    harness.linkStatus = "online";
+    mountProvider();
+    vi.clearAllMocks();
+    harness.recoveringHistory.length = 0;
+
+    // Pulling down Notification Center / Control Center transitions active -> inactive -> active without backgrounding.
+    harness.appStateListener?.("inactive");
+    harness.appStateListener?.("active");
+    await Promise.resolve();
+
+    expect(harness.linkProbe).not.toHaveBeenCalled();
+    expect(harness.probeRelays).not.toHaveBeenCalled();
+    expect(harness.linkReconnectNow).not.toHaveBeenCalled();
+    expect(harness.recoveringHistory).toEqual([]);
+
+    // Actually entering background and returning via inactive -> active still probes as expected.
+    harness.appStateListener?.("inactive");
+    harness.appStateListener?.("background");
+    harness.appStateListener?.("inactive");
+    harness.appStateListener?.("active");
+    await Promise.resolve();
+
+    expect(harness.linkProbe).toHaveBeenCalledWith(FOREGROUND_PROBE_MS, { reconnect: false });
+    expect(harness.probeRelays).toHaveBeenCalledWith(FOREGROUND_PROBE_MS);
+  });
+
   it("forces immediate reconnectNow(true) + reconnectRelays({ force: true }) on foreground active when offline", () => {
     harness.linkStatus = "reconnecting";
     mountProvider();

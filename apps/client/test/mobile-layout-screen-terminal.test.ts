@@ -139,12 +139,27 @@ describe("Android header font scaling consistency", () => {
 });
 
 describe("ScreenSessionProvider AppState lifecycle & connecting UX invariants", () => {
-  it("pauses on transient inactive states and only resets on background", () => {
+  it("keeps live screen uninterrupted on transient inactive states and pauses instead of resetting on background", () => {
     expect(screenAppStateAction("active")).toBe("resume");
-    expect(screenAppStateAction("inactive")).toBe("pause");
-    expect(screenAppStateAction("extension")).toBe("pause");
-    expect(screenAppStateAction("unknown")).toBe("pause");
-    expect(screenAppStateAction("background")).toBe("reset");
+    expect(screenAppStateAction("inactive")).toBe("keep");
+    expect(screenAppStateAction("extension")).toBe("keep");
+    expect(screenAppStateAction("unknown")).toBe("keep");
+    expect(screenAppStateAction("background")).toBe("pause");
+  });
+
+  it("keeps iOS and Android LinkScreenView connected across transient overlays and brief background switches", () => {
+    const iosModule = readFileSync(resolve(CLIENT_ROOT, "modules/link-screen/ios/LinkScreenModule.swift"), "utf8");
+    expect(iosModule).toContain("willEnterForegroundNotification");
+    expect(iosModule).toContain("beginBackgroundTask(withName: \"LinkShellScreenKeepAlive\")");
+    expect(iosModule).not.toContain("pauseForInactive");
+    expect(iosModule).not.toMatch(/didEnterBackgroundNotification[\s\S]{0,160}self\?\.disconnect\(\)/);
+
+    const androidView = readFileSync(
+      resolve(CLIENT_ROOT, "modules/link-screen/android/src/main/java/expo/modules/linkscreen/LinkScreenView.kt"),
+      "utf8",
+    );
+    expect(androidView).toContain("pauseSession(disconnectIfUnsupported = false");
+    expect(androidView).not.toMatch(/fun setApplicationActive[\s\S]{0,180}disconnect\(\)/);
   });
 
   it("advances connecting stage strictly monotonically so users never see backwards jumps", () => {

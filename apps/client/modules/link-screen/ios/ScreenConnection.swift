@@ -151,6 +151,19 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
         if self.session.supportsPause { self.signal(["t": "hidden"]) }
       } else {
         self.startedAt = CACurrentMediaTime()
+        if let peer = self.peer {
+          switch peer.iceConnectionState {
+          case .failed, .closed:
+            self.fail("视频直连已中断，请重新连接")
+            return
+          case .disconnected:
+            self.disconnectedAt = CACurrentMediaTime()
+          default:
+            self.disconnectedAt = nil
+          }
+        } else {
+          self.disconnectedAt = nil
+        }
         self.flushConfiguration()
       }
     }
@@ -419,7 +432,7 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     // A phone on a cellular network can need well over ten seconds to find a path through
     // the gateway's signalling; the picture falls back to the relay only after this.
     if session.active, !receivedPicture, now - startedAt > Self.patience { return diagnoseThenFail("视频直连超时", reason: "no picture within \(Int(Self.patience)) s") }
-    if let disconnectedAt, now - disconnectedAt > 4 { return fail("视频直连已中断，请重新连接") }
+    if session.active, let disconnectedAt, now - disconnectedAt > 4 { return fail("视频直连已中断，请重新连接") }
     guard session.active, metrics.enabled || requested, !statsPending, now - previousAt >= (requested ? 1 : 5), let peer else { return }
     statsPending = true
     peer.statistics { [weak self, weak peer] report in
