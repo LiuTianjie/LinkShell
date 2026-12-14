@@ -997,7 +997,13 @@ let mouseHeld = null, mouseClicks = { t: 0, n: 0, x: 0, y: 0, b: 0 };
 function mouseDown(event) {
   if (!controlling()) { mouseHeld = "pan"; return; }
   // Keys go to the computer as they are pressed, unless text is being written here to be sent whole.
-  if (!composerOpen) typing.focus({ preventScroll: true });
+  // In the native iOS/iPadOS receiver, LinkScreenView owns hardware keyboard input without opening
+  // the software keyboard or virtual key bar; keep focus there instead of focusing the hidden textarea.
+  if (nativePicture) {
+    if (!composerOpen) syncHardwareKeys(true);
+  } else if (!composerOpen && !coarse) {
+    typing.focus({ preventScroll: true });
+  }
   event.preventDefault();
   if (!pointAt(event.clientX, event.clientY)) return;
   const now = performance.now();
@@ -1123,6 +1129,47 @@ function isLeftover(text) {
   leftover = null;
   return mine;
 }
+const isEditableElement = (el) => {
+  if (!el || el === document.body || el === document.documentElement) return false;
+  const tag = el.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable === true;
+};
+
+function syncHardwareKeys(focus) {
+  if (!nativePicture) return;
+  nativePost({
+    kind: "hardwareKeys",
+    controlling: mode !== "view",
+    webInputFocused: isEditableElement(document.activeElement),
+    focus: focus === true,
+  });
+}
+
+document.addEventListener("focusin", () => { if (!switching) syncHardwareKeys(false); });
+document.addEventListener("focusout", () => {
+  if (switching) return;
+  queueMicrotask(() => { if (!switching) syncHardwareKeys(false); });
+});
+
+// Direct hardware keyboard fallback for browsers / non-native WebView when no local input is focused.
+document.addEventListener("keydown", (event) => {
+  if (nativePicture || !controlling() || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+  if (composerOpen || isEditableElement(document.activeElement)) return;
+  const name = NAMED[event.key] || (/^F([1-9]|1[0-2])$/.test(event.key) ? event.key.toLowerCase() : null);
+  if (name) {
+    event.preventDefault();
+    return press(name, hardMods(event));
+  }
+  if ((event.metaKey || event.ctrlKey || event.altKey) && event.key.length === 1) {
+    event.preventDefault();
+    return press(KEY_OF[event.key] || event.key.toLowerCase(), hardMods(event));
+  }
+  if (!event.metaKey && !event.ctrlKey && !event.altKey && event.key.length === 1) {
+    event.preventDefault();
+    typed(event.key);
+  }
+});
+
 const fieldFocused = () => document.activeElement === typing || document.activeElement === shortcut;
 function syncField() {
   if (!fieldFocused()) return;
@@ -1304,6 +1351,7 @@ function setMode(next) {
     explain(false);
   }
   refresh();
+  syncHardwareKeys(mode !== "view");
 }
 
 function closeMenu() {
@@ -1415,6 +1463,11 @@ async function status() {
   const choosing = (live || windowsHost) && (canChooseWidth || session.supported());
   if ($("widths").classList.contains("gone") === choosing) {
     $("widths").classList.toggle("gone", !choosing);
+    layout();
+  }
+  const matchShown = live && canChooseMatch();
+  if ($("match").classList.contains("gone") === matchShown) {
+    $("match").classList.toggle("gone", !matchShown);
     layout();
   }
   // Only a video track has a jitter buffer to keep; the socket's picture is paced by this page.

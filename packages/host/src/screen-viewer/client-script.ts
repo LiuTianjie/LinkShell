@@ -32,6 +32,8 @@ const LANGS = {
     connTitle: "连接信息", closeInfo: "关闭连接信息",
     widthsTitle: "清晰度（直连视频）",
     w1280: "流畅", w1920: "标准", w2560: "高清", wNative: "原生", wNativeSub: "最高 4K",
+    matchTitle: "屏幕比例", matchOn: "适配本机", matchOnSub: "消除黑边", matchOff: "原始比例", matchOffSub: "不改分辨率",
+    matchOnHint: "已适配本机屏幕比例，重新连接生效", matchOffHint: "已切回电脑原始比例，重新连接生效",
     pacingTitle: "画面节奏",
     pImmediate: "延迟优先", pImmediateSub: "最跟手",
     pSmooth: "流畅优先", pSmoothSub: "适合观看",
@@ -67,6 +69,8 @@ const LANGS = {
     connTitle: "Connection & Privacy", closeInfo: "Close panel",
     widthsTitle: "Resolution (Direct Video)",
     w1280: "Smooth", w1920: "Standard", w2560: "HD", wNative: "Native", wNativeSub: "Up to 4K",
+    matchTitle: "Display Aspect", matchOn: "Match Screen", matchOnSub: "No black bars", matchOff: "Remote Original", matchOffSub: "Keep host size",
+    matchOnHint: "Matching this screen's aspect ratio", matchOffHint: "Using remote computer's original aspect ratio",
     pacingTitle: "Frame Pacing",
     pImmediate: "Low Latency", pImmediateSub: "Responsive",
     pSmooth: "Smooth", pSmoothSub: "Even cadence",
@@ -102,6 +106,8 @@ const LANGS = {
     connTitle: "接続とプライバシー", closeInfo: "閉じる",
     widthsTitle: "画質（直接ビデオ）",
     w1280: "軽量", w1920: "標準", w2560: "高画質", wNative: "ネイティブ", wNativeSub: "最大 4K",
+    matchTitle: "画面比率", matchOn: "この画面に合致", matchOnSub: "黒帯なし", matchOff: "元の比率", matchOffSub: "解像度維持",
+    matchOnHint: "この画面の比率に合わせて再接続します", matchOffHint: "PC 元の比率に戻して再接続します",
     pacingTitle: "フレーム制御",
     pImmediate: "低遅延優先", pImmediateSub: "操作向き",
     pSmooth: "なめらか優先", pSmoothSub: "視聴向き",
@@ -319,6 +325,29 @@ try { keptPacing = localStorage.getItem("linkshell.screen.pacing"); } catch {}
 const pacing = query.get("pacing") === "smooth" || (!app && query.get("pacing") === null && keptPacing === "smooth") ? "smooth" : "immediate";
 // An app that reconnects for it says so; a srcdoc page has no address to load again.
 const canChoosePacing = () => (app ? chrome.canPace === true : !framed);
+function browserScreenMatch() {
+  const sw = Math.round(window.screen?.width || innerWidth || 0);
+  const sh = Math.round(window.screen?.height || innerHeight || 0);
+  const longSide = Math.max(sw, sh), shortSide = Math.min(sw, sh);
+  if (!(longSide >= 800 && shortSide >= 500)) return null;
+  const scale = Math.min(4, Math.max(1, Math.round((window.devicePixelRatio || 1) * 100) / 100));
+  return longSide + "x" + shortSide + "@" + scale;
+}
+let keptMatch = null;
+try { keptMatch = localStorage.getItem("linkshell.screen.match"); } catch {}
+let matchOn = app ? (typeof chrome.match === "boolean" ? chrome.match : query.has("match")) : (query.get("match") === "off" ? false : query.has("match") ? true : keptMatch !== "off");
+const canChooseMatch = () => (app ? chrome.canMatch === true : !framed && !!browserScreenMatch());
+if (!app) {
+  if (matchOn) {
+    if (!asked.has("match") || asked.get("match") === "off") {
+      const spec = browserScreenMatch();
+      if (spec) asked.set("match", spec);
+      else asked.delete("match");
+    }
+  } else {
+    asked.delete("match");
+  }
+}
 const ws = nativePicture
   ? { readyState: 1, send: (data) => nativePost({ kind: "signal", message: JSON.parse(data) }) }
   : new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/stream?" + asked);

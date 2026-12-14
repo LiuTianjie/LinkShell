@@ -35,6 +35,7 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
   private var controlMessage: [String: Any] = ["t": "control"]
   private var ready = false
   private var eventNumber = 0
+  private var lastHardwareActivityAt = -Double.infinity
   private var timer: DispatchSourceTimer?
   private var startedAt = CACurrentMediaTime()
   private var previousAt = CACurrentMediaTime()
@@ -214,22 +215,45 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
   func input(_ message: [String: Any], replaceable: Bool = false) {
     queue.async {
       guard !self.closed, self.session.acceptsInput(message), self.trusted || message["t"] as? String == "prompt" else { return }
-      // A full reliable queue means the old input is no longer safe to act on. Closing the
-      // peer also releases held keys on the host, instead of leaving a delayed mouse-up behind.
-      let channel = self.channels[replaceable ? "pointer" : "input"]
-      guard let channel, channel.readyState == .open else { return }
-      // A deliberate paste can be larger than pointer traffic; it still has a strict bound.
-      if channel.bufferedAmount > (replaceable ? 16_384 : 262_144) {
-        if !replaceable { self.fail("控制连接拥堵，请重新连接") }
-        return
+      self.sendInputOnQueue(message, replaceable: replaceable)
+    }
+  }
+
+  /// Sends a native hardware-keyboard event stamped with the active display generation
+  /// (and keeps relayed idle timers alive while typing without a WebView text field).
+  func hardwareInput(_ message: [String: Any]) {
+    queue.async {
+      guard !self.closed, self.session.allowsInput, self.trusted else { return }
+      var payload = message
+      if self.session.supportsConfiguration {
+        guard let generation = self.session.currentGeneration else { return }
+        payload["screenGeneration"] = generation
       }
-      self.eventNumber += 1
-      var event = message
-      event["i"] = self.eventNumber
-      guard let data = try? JSONSerialization.data(withJSONObject: event), data.count <= 64_000 else { return }
-      if !channel.sendData(RTCDataBuffer(data: data, isBinary: false)), !replaceable {
-        self.fail("控制连接已中断，请重新连接")
+      self.sendInputOnQueue(payload, replaceable: false)
+      let now = CACurrentMediaTime()
+      if self.ready, now - self.lastHardwareActivityAt >= 15 {
+        self.lastHardwareActivityAt = now
+        self.signal(["t": "activity"])
       }
+    }
+  }
+
+  private func sendInputOnQueue(_ message: [String: Any], replaceable: Bool) {
+    // A full reliable queue means the old input is no longer safe to act on. Closing the
+    // peer also releases held keys on the host, instead of leaving a delayed mouse-up behind.
+    let channel = self.channels[replaceable ? "pointer" : "input"]
+    guard let channel, channel.readyState == .open else { return }
+    // A deliberate paste can be larger than pointer traffic; it still has a strict bound.
+    if channel.bufferedAmount > (replaceable ? 16_384 : 262_144) {
+      if !replaceable { self.fail("控制连接拥堵，请重新连接") }
+      return
+    }
+    self.eventNumber += 1
+    var event = message
+    event["i"] = self.eventNumber
+    guard let data = try? JSONSerialization.data(withJSONObject: event), data.count <= 64_000 else { return }
+    if !channel.sendData(RTCDataBuffer(data: data, isBinary: false)), !replaceable {
+      self.fail("控制连接已中断，请重新连接")
     }
   }
 

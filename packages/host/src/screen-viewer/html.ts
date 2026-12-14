@@ -39,6 +39,13 @@ ${SCREEN_LOADING_HTML}
       <div class="tile" role="button" aria-label="原生，屏幕本身的分辨率" data-width="native"><b>原生</b><span>最高 4K</span></div>
     </div>
   </div>
+  <div id="match" class="gone">
+    <div class="group"><span id="matchhead">屏幕比例</span></div>
+    <div class="tiles two">
+      <div class="tile" role="button" aria-label="适配本机屏幕，消除黑边" data-match="on"><b>适配本机</b><span>消除黑边</span></div>
+      <div class="tile" role="button" aria-label="电脑原始比例，不改分辨率" data-match="off"><b>原始比例</b><span>不改分辨率</span></div>
+    </div>
+  </div>
   <div id="pacing" class="gone">
     <div class="group"><span id="pacinghead">画面节奏</span></div>
     <div class="tiles">

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { initialScreenPlayback, resolveScreenPlaybackFailure, screenPlayback } from "../src/lib/screen-playback";
+import { buildScreenViewerQuery, initialScreenPlayback, mobileScreenMatch, resolveScreenPlaybackFailure, screenPlayback } from "../src/lib/screen-playback";
 
 describe("automatic screen playback", () => {
   it("starts with the native receiver where available, otherwise the standard receiver", () => {
@@ -50,5 +50,33 @@ describe("automatic screen playback", () => {
     expect(resolveScreenPlaybackFailure({ ...base, failedPlayback: "native", wasLive: true, canAutoReconnect: false })).toEqual({
       nextPlayback: "standard",
     });
+  });
+
+  it("matches tablet/iPad aspect ratio without reshaping narrow phone displays", () => {
+    // iPad Pro 13" landscape
+    expect(mobileScreenMatch({ width: 1366, height: 1024, scale: 2 }, { width: 1366, height: 1024, scale: 2 })).toBe("1366x1024@2");
+    // iPad Pro 11" started in portrait before entering fullscreen landscape
+    expect(mobileScreenMatch({ width: 834, height: 1194, scale: 2 }, { width: 834, height: 1194, scale: 2 })).toBe("1194x834@2");
+    // iPad Stage Manager custom landscape window
+    expect(mobileScreenMatch({ width: 1000, height: 750, scale: 2 }, { width: 1366, height: 1024, scale: 2 })).toBe("1000x750@2");
+    // iPhone Pro Max (portrait or landscape) never triggers desktop resolution matching
+    expect(mobileScreenMatch({ width: 440, height: 956, scale: 3 }, { width: 440, height: 956, scale: 3 })).toBeUndefined();
+    expect(mobileScreenMatch({ width: 956, height: 440, scale: 3 }, { width: 956, height: 440, scale: 3 })).toBeUndefined();
+  });
+
+  it("includes match query parameter when tablet resolution matching is enabled", () => {
+    const query = buildScreenViewerQuery({
+      token: "tok",
+      playback: "native",
+      display: 0,
+      width: "1920",
+      mode: "trackpad",
+      via: "direct",
+      isDirectComputer: false,
+      pacing: "immediate",
+      audio: false,
+      match: "1366x1024@2",
+    });
+    expect(query.get("match")).toBe("1366x1024@2");
   });
 });

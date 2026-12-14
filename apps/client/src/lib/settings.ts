@@ -163,3 +163,22 @@ export function saveScreenAudio(enabled: boolean): void {
     // Default back to muted if storage write fails.
   }
 }
+
+const SCREEN_MATCH_KEY = "screen.match";
+
+/**
+ * Whether a tablet / large-screen device asks the remote Mac or Windows host to match its screen
+ * aspect ratio and DPI (`match=WxH@scale`), eliminating letterbox black bars. Defaults to enabled
+ * (matching desktop-ui); phones are unaffected because `mobileScreenMatch` returns undefined there.
+ */
+export function loadScreenMatch(): boolean {
+  return read(SCREEN_MATCH_KEY) !== "0";
+}
+
+export function saveScreenMatch(enabled: boolean): void {
+  try {
+    Storage.setItemSync(SCREEN_MATCH_KEY, enabled ? "1" : "0");
+  } catch {
+    // Default back to matched resolution if storage write fails.
+  }
+}

@@ -1,6 +1,6 @@
 import { createContext, use, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { describeActionError } from "@/lib/locale";
-import { AppState, View, type AppStateStatus } from "react-native";
+import { AppState, Dimensions, View, type AppStateStatus } from "react-native";
 import Animated from "react-native-reanimated";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
 import type { HostLink } from "@linkshell/client-core";
@@ -14,6 +14,7 @@ import { ScreenSessionLease, ScreenSessionPauseWatchdog } from "./screen-session
 import {
   buildScreenViewerQuery,
   isScreenAudioAvailable,
+  mobileScreenMatch,
   resolveScreenPlaybackFailure,
   screenAudioBridgeInstallScript,
   screenAudioInjectScript,
@@ -23,10 +24,12 @@ import {
   isScreenPacing,
   isScreenWidth,
   loadScreenAudio,
+  loadScreenMatch,
   loadScreenMode,
   loadScreenPacing,
   loadScreenWidth,
   saveScreenAudio,
+  saveScreenMatch,
   saveScreenMode,
   saveScreenPacing,
   saveScreenWidth,
@@ -97,6 +100,8 @@ interface ScreenSessionContextValue {
   playback: ScreenPlaybackMode;
   audio: boolean;
   audioAvailable: boolean;
+  match: boolean;
+  canMatch: boolean;
   attach(owner: object): void;
   detach(owner: object): void;
   present(owner: object, presentation: ScreenPresentation): void;
@@ -154,9 +159,12 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const [width, setWidth] = useState(loadScreenWidth);
   const [mode, setMode] = useState(loadScreenMode);
   const [audio, setAudioState] = useState(loadScreenAudio);
+  const [match, setMatch] = useState(loadScreenMatch);
   const [nativeAudioAvailable, setNativeAudioAvailable] = useState<boolean | undefined>(undefined);
   // Read when a viewer starts: a new choice is a new negotiation, so it takes a new viewer.
   const pacing = useRef(loadScreenPacing());
+  const matchRef = useRef(match);
+  matchRef.current = match;
   const audioRef = useRef(audio);
   audioRef.current = audio;
   const [playback, setPlayback] = useState(initialPlayback);
@@ -350,6 +358,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
         isDirectComputer: computer.kind === "direct",
         pacing: pacing.current,
         audio: audioRef.current,
+        match: matchRef.current ? mobileScreenMatch(Dimensions.get("window"), Dimensions.get("screen")) : undefined,
       });
       const initialChrome = route.current?.chrome ?? "{}";
       const viewer: Viewer = {
@@ -469,6 +478,13 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
         // A new viewer the same way the picture came (playback is kept): only the answer changes.
         reset();
       }
+    } else if (message.type === "match" && typeof message.enabled === "boolean") {
+      saveScreenMatch(message.enabled);
+      if (matchRef.current !== message.enabled) {
+        matchRef.current = message.enabled;
+        setMatch(message.enabled);
+        reset();
+      }
     } else if (message.type === "pictureReady") {
       advanceStage(current.generation, "live");
     } else if (message.type === "screenLoading") {
@@ -527,9 +543,10 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const showOverlay = visible && (viewer !== null || status === "online" || status === "connecting");
   const showLoading = showOverlay && !pictureReady;
   const audioAvailable = isScreenAudioAvailable(playback, nativeAudioAvailable);
+  const canMatch = mobileScreenMatch(Dimensions.get("window"), Dimensions.get("screen")) !== undefined;
   const value = useMemo<ScreenSessionContextValue>(
-    () => ({ viewer, failure, preparing, connectStage, pictureReady, generation: snapshot.generation, display, mode, playback, audio, audioAvailable, attach, detach, present, inject, focus, selectDisplay, setAudio, toggleAudio, retry, cancel }),
-    [viewer, failure, preparing, connectStage, pictureReady, snapshot.generation, display, mode, playback, audio, audioAvailable, attach, detach, present, inject, focus, selectDisplay, setAudio, toggleAudio, retry, cancel],
+    () => ({ viewer, failure, preparing, connectStage, pictureReady, generation: snapshot.generation, display, mode, playback, audio, audioAvailable, match, canMatch, attach, detach, present, inject, focus, selectDisplay, setAudio, toggleAudio, retry, cancel }),
+    [viewer, failure, preparing, connectStage, pictureReady, snapshot.generation, display, mode, playback, audio, audioAvailable, match, canMatch, attach, detach, present, inject, focus, selectDisplay, setAudio, toggleAudio, retry, cancel],
   );
 
   return <ScreenSessionContext value={value}>

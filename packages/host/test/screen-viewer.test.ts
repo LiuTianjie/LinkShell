@@ -74,9 +74,9 @@ describe("the viewer page", () => {
   });
 
   it("has the keyboard's fields, the shortcuts and the box text is written in, and the words it says to the app", () => {
-    for (const id of ["typing", "shortcut", "keys", "quick", "quickkey", "composekey", "sheet", "actions", "maker", "makerkey", "makername", "composer", "words", "pasteclip", "sendwords", "sendreturn"])
+    for (const id of ["typing", "shortcut", "keys", "quick", "quickkey", "composekey", "sheet", "actions", "maker", "makerkey", "makername", "composer", "words", "pasteclip", "sendwords", "sendreturn", "match", "matchhead"])
       expect(page).toContain(`id="${id}"`);
-    for (const said of ['type: "keyboard"', 'type: "shortcuts"', 'type: "clipboard"', "linkshellKeyboard", "linkshellClipboard", "linkshellChrome"]) expect(script).toContain(said);
+    for (const said of ['type: "keyboard"', 'type: "shortcuts"', 'type: "clipboard"', 'type: "match"', 'kind: "hardwareKeys"', "linkshellKeyboard", "linkshellClipboard", "linkshellChrome"]) expect(script).toContain(said);
     // The script is one template: a backtick in it would have ended it.
     expect(script).not.toContain("`");
   });

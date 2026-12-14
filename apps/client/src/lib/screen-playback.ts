@@ -63,6 +63,40 @@ export function resolveScreenPlaybackFailure(params: {
   return { nextPlayback: failedPlayback === "native" ? "standard" : "relay" };
 }
 
+export interface ScreenDimensionMetrics {
+  width: number;
+  height: number;
+  scale?: number;
+}
+
+/**
+ * Formats a tablet / large-screen viewer's geometry as `WxH@scale` for the host's `match` query
+ * so macOS (`ScreenMatch`) and Windows (`MttVDD`) hosts match the iPad/tablet aspect ratio and
+ * eliminate top/bottom letterbox bars. Returns undefined on narrow phone screens.
+ */
+export function mobileScreenMatch(
+  windowMetrics?: ScreenDimensionMetrics,
+  screenMetrics?: ScreenDimensionMetrics,
+): string | undefined {
+  const format = (w: number, h: number, rawScale: number | undefined): string | undefined => {
+    const width = Math.round(w);
+    const height = Math.round(h);
+    if (!(width >= 800 && height >= 500 && width >= height)) return undefined;
+    const scale = Math.min(4, Math.max(1, Math.round((rawScale || 1) * 100) / 100));
+    return `${width}x${height}@${scale}`;
+  };
+  if (windowMetrics) {
+    const fromWindow = format(windowMetrics.width, windowMetrics.height, windowMetrics.scale ?? screenMetrics?.scale);
+    if (fromWindow) return fromWindow;
+  }
+  if (screenMetrics) {
+    const longSide = Math.max(screenMetrics.width, screenMetrics.height);
+    const shortSide = Math.min(screenMetrics.width, screenMetrics.height);
+    return format(longSide, shortSide, screenMetrics.scale ?? windowMetrics?.scale);
+  }
+  return undefined;
+}
+
 /** Builds the viewer page query parameters shared identically by iOS and Android receivers. */
 export function buildScreenViewerQuery(params: {
   token: string;
@@ -74,6 +108,7 @@ export function buildScreenViewerQuery(params: {
   isDirectComputer: boolean;
   pacing: ScreenPacing;
   audio: boolean;
+  match?: string;
 }): URLSearchParams {
   const query = new URLSearchParams({
     token: params.token,
@@ -86,6 +121,7 @@ export function buildScreenViewerQuery(params: {
   if (params.playback !== "relay") query.set("fallback", "relay");
   if (params.pacing === "smooth") query.set("pacing", "smooth");
   if (params.audio && params.playback !== "native") query.set("audio", "1");
+  if (params.match) query.set("match", params.match);
   query.set("turn", "1");
   return query;
 }

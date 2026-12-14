@@ -7,12 +7,14 @@ struct ScreenSessionState {
   private(set) var active = true
   private(set) var supportsConfiguration = false
   private(set) var supportsPause = false
+  private(set) var supportsPhysicalKeys = false
   private(set) var latestRequestID: Int?
   private var awaitingConfiguration = false
   private var needsConfiguration = false
   private var requestedPaused = false
   private var requestedDisplay: Int?
   private var generation: Int?
+  var currentGeneration: Int? { generation }
   var allowsInput: Bool { active && !awaitingConfiguration && (!supportsConfiguration || generation != nil) }
 
   func acceptsInput(_ message: [String: Any]) -> Bool {
@@ -34,6 +36,7 @@ struct ScreenSessionState {
       guard Self.integer(session["version"]) == 1 else { return }
       supportsConfiguration = Self.boolean(session["configure"]) == true
       supportsPause = supportsConfiguration && Self.boolean(session["pause"]) == true
+      supportsPhysicalKeys = Self.boolean(session["keys"]) == true
     case "configured":
       guard !needsConfiguration, let requestID = Self.integer(session["requestId"]), requestID == latestRequestID,
             let display = Self.integer(session["display"]), display == requestedDisplay,

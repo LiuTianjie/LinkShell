@@ -7,7 +7,12 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import WebSocket from "ws";
 import { ABANDON, RpcPeer, type RpcId } from "@linkshell/wire";
-import { macAppCodexCandidates, windowsDesktopCodexCandidates } from "./installation.js";
+import {
+  compareCodexVersions,
+  macAppCodexCandidates,
+  windowsDesktopCodexCandidates,
+  windowsStoreCodexCandidates,
+} from "./installation.js";
 
 
 // Notifications LinkShell never renders; opting out keeps the socket quiet.
@@ -132,15 +137,47 @@ export async function detectCodex(command = "codex", env?: NodeJS.ProcessEnv): P
   }
 }
 
-/** Keep the detected command for every subsequent call, including restarts and auth. */
-export async function findCodex(command?: string, env: NodeJS.ProcessEnv = process.env): Promise<{ command: string; version: string } | undefined> {
-  const bundled = process.platform === "win32" ? windowsDesktopCodexCandidates(env) : process.platform === "darwin" ? macAppCodexCandidates(env.HOME) : [];
-  const candidates = command !== undefined ? [command] : ["codex", ...bundled];
-  for (const candidate of candidates) {
-    const version = await detectCodex(candidate, env);
-    if (version) return { command: candidate, version };
+/**
+ * Keep the detected command for every subsequent call, including restarts and auth.
+ * When no explicit command is configured, probes PATH alongside bundled desktop installs
+ * (including Microsoft Store WindowsApps) and selects the newest runnable version,
+ * preferring PATH on version ties.
+ */
+export async function findCodex(
+  command?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  extraCandidates?: readonly string[],
+): Promise<{ command: string; version: string } | undefined> {
+  if (command !== undefined) {
+    const version = await detectCodex(command, env);
+    return version ? { command, version } : undefined;
   }
-  return undefined;
+  const bundled = extraCandidates !== undefined
+    ? [...extraCandidates]
+    : process.platform === "win32"
+      ? [...windowsDesktopCodexCandidates(env), ...(await windowsStoreCodexCandidates(env))]
+      : process.platform === "darwin"
+        ? macAppCodexCandidates(env.HOME)
+        : [];
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  for (const candidate of ["codex", ...bundled]) {
+    const key = process.platform === "win32" ? candidate.toLowerCase() : candidate;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push(candidate);
+  }
+  const probed = await Promise.all(
+    candidates.map(async (candidate, index) => {
+      const version = await detectCodex(candidate, env);
+      return version ? { command: candidate, version, index } : undefined;
+    }),
+  );
+  const working = probed.filter((entry): entry is { command: string; version: string; index: number } => Boolean(entry));
+  if (working.length === 0) return undefined;
+  working.sort((a, b) => compareCodexVersions(b.version, a.version) || a.index - b.index);
+  const best = working[0]!;
+  return { command: best.command, version: best.version };
 }
 
 /**

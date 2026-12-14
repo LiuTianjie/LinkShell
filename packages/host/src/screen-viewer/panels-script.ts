@@ -41,6 +41,35 @@ for (const tile of $("widths").querySelectorAll(".tile")) {
     window.linkshellSession({ width: chosen });
   });
 }
+function refreshMatchTiles() {
+  const modeValue = matchOn ? "on" : "off";
+  for (const tile of $("match").querySelectorAll(".tile")) {
+    const selected = tile.dataset.match === modeValue;
+    tile.classList.toggle("on", selected);
+    tile.setAttribute("aria-pressed", String(selected));
+  }
+}
+refreshMatchTiles();
+for (const tile of $("match").querySelectorAll(".tile")) {
+  pressable(tile, () => {
+    const enabled = tile.dataset.match === "on";
+    if (enabled === matchOn || !canChooseMatch()) return;
+    matchOn = enabled;
+    refreshMatchTiles();
+    try { localStorage.setItem("linkshell.screen.match", enabled ? "on" : "off"); } catch {}
+    hint(enabled ? L().matchOnHint : L().matchOffHint, 2500);
+    if (app) return tellApp({ type: "match", enabled });
+    const next = new URLSearchParams(location.search);
+    const spec = browserScreenMatch();
+    if (enabled && spec) next.set("match", spec);
+    else next.set("match", "off");
+    next.set("width", width);
+    next.set("display", String(session.desired().display));
+    next.set("mode", mode);
+    next.set("lang", lang);
+    location.replace(location.pathname + "?" + next);
+  });
+}
 for (const tile of $("pacing").querySelectorAll(".tile")) {
   tile.classList.toggle("on", tile.dataset.pacing === pacing);
   tile.setAttribute("aria-pressed", String(tile.dataset.pacing === pacing));
@@ -455,6 +484,15 @@ function applyLang(force) {
     if (b) b.textContent = entry[0];
     if (span) span.textContent = entry[1];
   }
+  $("matchhead").textContent = copy.matchTitle;
+  const matchCopy = { on: [copy.matchOn, copy.matchOnSub], off: [copy.matchOff, copy.matchOffSub] };
+  for (const tile of $("match").querySelectorAll(".tile")) {
+    const entry = matchCopy[tile.dataset.match];
+    if (!entry) continue;
+    const b = tile.querySelector("b"), span = tile.querySelector("span");
+    if (b) b.textContent = entry[0];
+    if (span) span.textContent = entry[1];
+  }
   $("pacinghead").textContent = copy.pacingTitle;
   const pacingCopy = { immediate: [copy.pImmediate, copy.pImmediateSub], smooth: [copy.pSmooth, copy.pSmoothSub] };
   for (const tile of $("pacing").querySelectorAll(".tile")) {
@@ -538,6 +576,10 @@ window.linkshellChrome = (next) => {
   if (typeof next.fullscreen === "boolean" && next.fullscreen !== chrome.fullscreen) beginPresentation(next.fullscreen);
   const was = chrome.keyboard;
   Object.assign(chrome, next);
+  if (typeof next.match === "boolean") {
+    matchOn = next.match;
+    refreshMatchTiles();
+  }
   if (next.locale && LOCALES.includes(next.locale) && next.locale !== lang) setLang(next.locale);
   if (next.privacy && typeof next.privacy === "object") receivePrivacyState(next.privacy);
   if (chrome.keyboard === true) wentDown = false;
@@ -743,6 +785,7 @@ if (nativePicture) {
   const attachNative = () => {
     if (window.webkit?.messageHandlers?.linkshellScreen) {
       nativePost({ kind: "ready", version: 1 });
+      syncHardwareKeys(mode !== "view");
       ws.onopen();
     } else if (performance.now() - waitingSince < 5000) setTimeout(attachNative, 50);
     else tellApp({ type: "nativeUnavailable" });

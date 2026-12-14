@@ -36,6 +36,14 @@ final class LinkScreenView: ExpoView {
   private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
   private var supportsConfiguration = false
   private var supportsPause = false
+  private var supportsPhysicalKeys = false
+  private var remoteControlActive = false
+  private var webInputActive = false
+  private var hardwareKeysReported = false
+  private var heldPhysicalCodes: Set<String> = []
+  private var repeatDelayWork: DispatchWorkItem?
+  private var repeatTimer: Timer?
+  private var repeatingUsage: Int?
   private var controlsReady = false
   private var pendingMessages: [[String: Any]] = []
   private var latestStats: [String: Any]?
@@ -53,6 +61,19 @@ final class LinkScreenView: ExpoView {
     active && (applicationActive || UIApplication.shared.applicationState == .active) && !isBackgrounded
   }
 
+  private var acceptsHardwareKeyboard: Bool {
+    acceptsInput && remoteControlActive && !webInputActive && connection != nil
+  }
+
+  override var canBecomeFirstResponder: Bool {
+    acceptsInput && remoteControlActive && !webInputActive
+  }
+
+  override func resignFirstResponder() -> Bool {
+    releaseHardwareKeys()
+    return super.resignFirstResponder()
+  }
+
   required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
     let appState = UIApplication.shared.applicationState
@@ -66,6 +87,7 @@ final class LinkScreenView: ExpoView {
     // and capture while holding a short background task so brief app switches stay connected.
     observers.append(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
       self?.applicationActive = false
+      self?.releaseHardwareKeys()
     })
     observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
       self?.handleEnterBackground()
@@ -85,6 +107,7 @@ final class LinkScreenView: ExpoView {
   }
 
   deinit {
+    cancelHardwareRepeat()
     let taskId = backgroundTaskId
     backgroundTaskId = .invalid
     if taskId != .invalid { UIApplication.shared.endBackgroundTask(taskId) }
@@ -102,6 +125,9 @@ final class LinkScreenView: ExpoView {
     url = value
     controls.expectedURL = URL(string: value)
     controlsReady = false
+    remoteControlActive = false
+    webInputActive = false
+    hardwareKeysReported = false
     pendingMessages.removeAll()
     latestStats = nil
     pictureRect = nil
@@ -142,6 +168,7 @@ final class LinkScreenView: ExpoView {
   private func handleEnterBackground() {
     applicationBackgrounded = true
     applicationActive = false
+    releaseHardwareKeys()
     if connection != nil { beginBackgroundKeepAlive() }
     pauseSession(disconnectIfUnsupported: false)
   }
@@ -150,6 +177,7 @@ final class LinkScreenView: ExpoView {
     endBackgroundKeepAlive()
     applicationBackgrounded = false
     resumeOrConnect()
+    syncHardwareKeyboardFocus()
   }
 
   private func handleBecomeActive() {
@@ -157,9 +185,12 @@ final class LinkScreenView: ExpoView {
     applicationActive = true
     applicationBackgrounded = false
     resumeOrConnect()
+    syncHardwareKeyboardFocus()
   }
 
   private func pauseSession(disconnectIfUnsupported: Bool) {
+    releaseHardwareKeys()
+    if isFirstResponder { _ = resignFirstResponder() }
     if disconnectIfUnsupported && !supportsPause {
       disconnect()
       return
@@ -188,9 +219,11 @@ final class LinkScreenView: ExpoView {
       if supportsPause {
         controls.session(["active": true, "maxFps": receiverRate])
       }
+      syncHardwareKeyboardFocus()
     } else {
       paused = false
       connect()
+      syncHardwareKeyboardFocus()
     }
   }
 
@@ -217,6 +250,7 @@ final class LinkScreenView: ExpoView {
   override func didMoveToWindow() {
     super.didMoveToWindow()
     if window == nil {
+      releaseHardwareKeys()
       attachment?.cancel(); attachment = nil
       controls.detach()
       if isBackgrounded || (!active && supportsPause) { renderer?.pause() }
@@ -226,6 +260,7 @@ final class LinkScreenView: ExpoView {
       attachControls()
       if connection == nil { connect() }
       else { resumeOrConnect() }
+      syncHardwareKeyboardFocus()
     }
   }
 
@@ -348,6 +383,7 @@ final class LinkScreenView: ExpoView {
         if let session = message["session"] as? [String: Any], session["t"] as? String == "capabilities", session["version"] as? Int == 1 {
           self.supportsConfiguration = session["configure"] as? Bool == true
           self.supportsPause = self.supportsConfiguration && session["pause"] as? Bool == true
+          self.supportsPhysicalKeys = session["keys"] as? Bool == true
         }
         if self.controlsReady {
           self.controls.call("message", message)
@@ -375,14 +411,149 @@ final class LinkScreenView: ExpoView {
   }
 
   private func disconnect() {
+    releaseHardwareKeys()
+    if isFirstResponder { _ = resignFirstResponder() }
     endBackgroundKeepAlive()
     paused = false
     deferredFailure = nil
     connection?.stop(); connection = nil
-    supportsConfiguration = false; supportsPause = false
+    supportsConfiguration = false; supportsPause = false; supportsPhysicalKeys = false
     audioAvailable = false; lastPictureSize = nil
     pendingMessages.removeAll(); latestStats = nil
     renderer?.stop(); renderer?.removeFromSuperview(); renderer = nil
+  }
+
+  /// Claims UIKit first responder without conforming to `UIKeyInput`/`UITextInput`, so hardware
+  /// keyboards (Apple Universal Control, Magic Keyboard, Bluetooth) type directly into the remote
+  /// desktop while touch-only iPads/iPhones never pop up the software keyboard.
+  private func syncHardwareKeyboardFocus(force: Bool = false) {
+    if acceptsInput && remoteControlActive && !webInputActive && window != nil {
+      if force || !isFirstResponder {
+        _ = becomeFirstResponder()
+      }
+    } else {
+      releaseHardwareKeys()
+      if isFirstResponder {
+        _ = resignFirstResponder()
+      }
+    }
+  }
+
+  private func cancelHardwareRepeat() {
+    repeatDelayWork?.cancel()
+    repeatDelayWork = nil
+    repeatTimer?.invalidate()
+    repeatTimer = nil
+    repeatingUsage = nil
+  }
+
+  private func releaseHardwareKeys() {
+    cancelHardwareRepeat()
+    guard !heldPhysicalCodes.isEmpty else { return }
+    let codes = heldPhysicalCodes
+    heldPhysicalCodes.removeAll()
+    for code in codes {
+      connection?.hardwareInput(["t": "keyup", "c": code])
+    }
+  }
+
+  private func scheduleHardwareRepeat(usage: Int, payload: [String: Any]) {
+    cancelHardwareRepeat()
+    repeatingUsage = usage
+    let work = DispatchWorkItem { [weak self] in
+      guard let self, self.repeatingUsage == usage, self.acceptsHardwareKeyboard else { return }
+      self.connection?.hardwareInput(payload)
+      self.repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        guard let self, self.repeatingUsage == usage, self.acceptsHardwareKeyboard else {
+          self?.cancelHardwareRepeat()
+          return
+        }
+        self.connection?.hardwareInput(payload)
+      }
+    }
+    repeatDelayWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+  }
+
+  private func modifierNames(from flags: UIKeyModifierFlags) -> [String] {
+    var names: [String] = []
+    if flags.contains(.command) { names.append("cmd") }
+    if flags.contains(.control) { names.append("ctrl") }
+    if flags.contains(.alternate) { names.append("alt") }
+    if flags.contains(.shift) { names.append("shift") }
+    return names
+  }
+
+  override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    guard acceptsHardwareKeyboard, hardwareKeysReported || isFirstResponder else {
+      super.pressesBegan(presses, with: event)
+      return
+    }
+    var unhandled = Set<UIPress>()
+    for press in presses {
+      guard let key = press.key else {
+        unhandled.insert(press)
+        continue
+      }
+      let usage = Int(key.keyCode.rawValue)
+      if supportsPhysicalKeys, let code = ScreenHardwareKeys.w3cCode(forUsage: usage) {
+        let isRepeat = heldPhysicalCodes.contains(code)
+        heldPhysicalCodes.insert(code)
+        var payload: [String: Any] = ["t": "keydown", "c": code]
+        if isRepeat { payload["r"] = true }
+        connection?.hardwareInput(payload)
+        if !ScreenHardwareKeys.isModifier(code: code) {
+          scheduleHardwareRepeat(usage: usage, payload: ["t": "keydown", "c": code, "r": true])
+        }
+      } else if let fallback = ScreenHardwareKeys.fallbackEvent(
+        usage: usage,
+        characters: key.characters,
+        charactersIgnoringModifiers: key.charactersIgnoringModifiers,
+        modifiers: modifierNames(from: key.modifierFlags)
+      ) {
+        connection?.hardwareInput(fallback)
+        scheduleHardwareRepeat(usage: usage, payload: fallback)
+      } else if ScreenHardwareKeys.w3cCode(forUsage: usage).map(ScreenHardwareKeys.isModifier(code:)) == true {
+        // Modifier press on a non-physical-key host: consume cleanly without invoking system focus UI.
+        continue
+      } else {
+        unhandled.insert(press)
+      }
+    }
+    if !unhandled.isEmpty {
+      super.pressesBegan(unhandled, with: event)
+    }
+  }
+
+  override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    handleHardwarePressEnd(presses, with: event, cancelled: false)
+  }
+
+  override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    handleHardwarePressEnd(presses, with: event, cancelled: true)
+  }
+
+  private func handleHardwarePressEnd(_ presses: Set<UIPress>, with event: UIPressesEvent?, cancelled: Bool) {
+    var unhandled = Set<UIPress>()
+    for press in presses {
+      guard let key = press.key else {
+        unhandled.insert(press)
+        continue
+      }
+      let usage = Int(key.keyCode.rawValue)
+      if repeatingUsage == usage {
+        cancelHardwareRepeat()
+      }
+      if let code = ScreenHardwareKeys.w3cCode(forUsage: usage), heldPhysicalCodes.remove(code) != nil {
+        connection?.hardwareInput(["t": "keyup", "c": code])
+      } else if !acceptsHardwareKeyboard || !(hardwareKeysReported || isFirstResponder) {
+        unhandled.insert(press)
+      }
+    }
+    if !unhandled.isEmpty {
+      if cancelled { super.pressesCancelled(unhandled, with: event) }
+      else { super.pressesEnded(unhandled, with: event) }
+    }
   }
 
   private func control(_ message: [String: Any]) {
@@ -418,14 +589,30 @@ final class LinkScreenView: ExpoView {
     case "input":
       guard acceptsInput, let input = message["message"] as? [String: Any],
             let kind = input["t"] as? String,
-            ["move", "scroll", "down", "up", "key", "text", "prompt"].contains(kind) else { return }
+            ["move", "scroll", "down", "up", "key", "text", "keydown", "keyup", "prompt"].contains(kind) else { return }
       connection?.input(input, replaceable: message["replaceable"] as? Bool == true && ["move", "scroll"].contains(kind))
+    case "hardwareKeys":
+      hardwareKeysReported = true
+      if let controlling = message["controlling"] as? Bool {
+        remoteControlActive = controlling
+      }
+      if let webInputFocused = message["webInputFocused"] as? Bool {
+        webInputActive = webInputFocused
+      }
+      syncHardwareKeyboardFocus(force: message["focus"] as? Bool == true)
     case "signal":
       guard let signal = message["message"] as? [String: Any] else { return }
       switch signal["t"] as? String {
       case "screen.configure": connection?.configure(signal, maxFps: receiverRate)
       case "audio": if let enabled = signal["enabled"] as? Bool { setAudio(enabled) }
-      case "control": if acceptsInput { connection?.requestControl(signal) }
+      case "control":
+        if acceptsInput {
+          connection?.requestControl(signal)
+          if !hardwareKeysReported {
+            remoteControlActive = true
+            syncHardwareKeyboardFocus()
+          }
+        }
       case "prompt": if acceptsInput { connection?.input(signal) }
       case "activity": if acceptsInput { connection?.activity() }
       case "clipboard.read", "clipboard.write": if acceptsInput { connection?.clipboard(signal) }

@@ -46,8 +46,8 @@ export const VIEWER_STYLE = String.raw`
   .choice.on { background: rgba(255,255,255,0.16); }
   .choice b { display: block; font-weight: 600; font-size: calc(15px * var(--text-scale, 1)); }
   .choice span { display: block; font-size: calc(12px * var(--text-scale, 1)); color: rgba(255,255,255,0.62); }
-  #widths, #pacing, #clipboard, #privacy, #langs { padding: 0 6px 6px; }
-  #widths .group, #pacing .group, #clipboard .group, #privacy .group, #langs .group { padding-top: 4px; }
+  #widths, #match, #pacing, #clipboard, #privacy, #langs { padding: 0 6px 6px; }
+  #widths .group, #match .group, #pacing .group, #clipboard .group, #privacy .group, #langs .group { padding-top: 4px; }
   #pacing .tiles, .tiles.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tiles.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   #status { padding: 2px 10px 10px; font-size: calc(12px * var(--text-scale, 1)); line-height: 1.5;

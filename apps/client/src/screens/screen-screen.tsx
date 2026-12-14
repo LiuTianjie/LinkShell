@@ -63,6 +63,8 @@ export function ScreenScreen() {
     playback,
     audio,
     audioAvailable,
+    match,
+    canMatch,
     attach,
     detach,
     present: publishPresentation,
@@ -170,6 +172,8 @@ export function ScreenScreen() {
         nativeLoading: true,
         // This app starts a new viewer for a new pacing choice (`pacing` in the address).
         canPace: true,
+        canMatch,
+        match,
         relayFallback: !relayOnly,
         clear: null,
         // Whether the keyboard is on the screen: the system tells the app, and a page only its field's focus,
@@ -180,7 +184,7 @@ export function ScreenScreen() {
         // The keyboard covers the bottom edge while it is up.
         insets: { top: fullscreen ? insets.top : topInset, right: insets.right, bottom: keyboardOpen ? 0 : insets.bottom, left: insets.left },
       }),
-    [fullscreen, landscape, window.fontScale, topInset, keyboardOpen, shortcuts, layout?.divisions, insets.top, insets.right, insets.bottom, insets.left, relayOnly, playback, mode],
+    [fullscreen, landscape, window.fontScale, topInset, keyboardOpen, shortcuts, layout?.divisions, insets.top, insets.right, insets.bottom, insets.left, relayOnly, playback, mode, canMatch, match],
   );
   const onMessage = useCallback(
     (message: ScreenPageMessage, generation: number) => {
