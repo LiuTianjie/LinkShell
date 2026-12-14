@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildScreenViewerQuery, initialScreenPlayback, mobileScreenMatch, resolveScreenPlaybackFailure, screenPlayback } from "../src/lib/screen-playback";
+import { buildScreenViewerQuery, initialScreenPlayback, mobileScreenMatch, resolveScreenPlaybackFailure, screenNativePointerBridgeScript, screenPlayback } from "../src/lib/screen-playback";
 
 describe("automatic screen playback", () => {
   it("starts with the native receiver where available, otherwise the standard receiver", () => {
@@ -78,5 +78,93 @@ describe("automatic screen playback", () => {
       match: "1366x1024@2",
     });
     expect(query.get("match")).toBe("1366x1024@2");
+  });
+
+  it("generates an executable iOS native pointer bridge that blocks stray typing focus on older hosts", () => {
+    const script = screenNativePointerBridgeScript();
+    const posted: unknown[] = [];
+    const listeners = new Map<string, { fn: (ev: any) => void; capture: boolean }[]>();
+    const makeEl = (id: string, classes: string[] = []) => {
+      const set = new Set(classes);
+      let focused = 0;
+      let blurred = 0;
+      return {
+        id,
+        tagName: id === "typing" || id === "shortcut" ? "TEXTAREA" : "DIV",
+        classList: { contains: (c: string) => set.has(c), add: (c: string) => set.add(c), remove: (c: string) => set.delete(c) },
+        addEventListener: (type: string, fn: (ev: any) => void, opts?: any) => {
+          const key = `${id}:${type}`;
+          const list = listeners.get(key) ?? [];
+          list.push({ fn, capture: opts === true || opts?.capture === true });
+          listeners.set(key, list);
+        },
+        focus: () => { focused += 1; },
+        blur: () => { blurred += 1; },
+        get focused() { return focused; },
+        get blurred() { return blurred; },
+      };
+    };
+    const elements: Record<string, ReturnType<typeof makeEl>> = {
+      mode: makeEl("mode", ["on"]),
+      menu: makeEl("menu", ["gone"]),
+      connection: makeEl("connection", ["gone"]),
+      sheet: makeEl("sheet", ["gone"]),
+      composer: makeEl("composer", ["gone"]),
+      keyboard: makeEl("keyboard"),
+      sheetkeys: makeEl("sheetkeys"),
+      keys: makeEl("keys"),
+      typing: makeEl("typing"),
+      shortcut: makeEl("shortcut"),
+      stage: makeEl("stage"),
+    };
+    const styles: { textContent: string }[] = [];
+    const fakeDocument = {
+      activeElement: null,
+      body: {},
+      documentElement: { appendChild: (node: any) => styles.push(node) },
+      head: { appendChild: (node: any) => styles.push(node) },
+      createElement: () => ({ textContent: "" }),
+      getElementById: (id: string) => elements[id] ?? null,
+      addEventListener: () => {},
+    };
+    const fakeWindow: any = {
+      webkit: { messageHandlers: { linkshellScreen: { postMessage: (msg: unknown) => posted.push(msg) } } },
+    };
+
+    const run = new Function("window", "document", "getComputedStyle", script);
+    run(fakeWindow, fakeDocument, () => ({ display: "block" }));
+
+    expect(styles[0]?.textContent).toContain("pointer-events:none");
+    expect(posted[0]).toEqual({ kind: "hardwareKeys", controlling: true, webInputFocused: false, panelOpen: false, focus: false });
+
+    // Stray typing.focus() from an older host's mouseDown is blocked and redirects focus to native hardwareKeys.
+    elements.typing.focus();
+    expect(elements.typing.focused).toBe(0);
+    expect(posted.at(-1)).toEqual({ kind: "hardwareKeys", controlling: true, webInputFocused: false, panelOpen: false, focus: true });
+
+    // Explicit tap on #keyboard unlocks typing.focus().
+    for (const h of listeners.get("keyboard:pointerdown") ?? []) h.fn({});
+    elements.typing.focus();
+    expect(elements.typing.focused).toBe(1);
+
+    // Mouse pointerdown on #stage re-locks typing.focus() and suppresses duplicate right-click (button 2).
+    let prevented = false;
+    let stopped = false;
+    for (const h of listeners.get("stage:pointerdown") ?? []) {
+      h.fn({ pointerType: "mouse", button: 2, preventDefault: () => { prevented = true; }, stopImmediatePropagation: () => { stopped = true; } });
+    }
+    expect(prevented).toBe(true);
+    expect(stopped).toBe(true);
+    elements.typing.focus();
+    expect(elements.typing.focused).toBe(1);
+
+    // Non-ctrl wheel on #stage is suppressed so native indirectScrollRecognizer owns scrolling.
+    let wheelPrevented = false;
+    let wheelStopped = false;
+    for (const h of listeners.get("stage:wheel") ?? []) {
+      h.fn({ ctrlKey: false, preventDefault: () => { wheelPrevented = true; }, stopImmediatePropagation: () => { wheelStopped = true; } });
+    }
+    expect(wheelPrevented).toBe(true);
+    expect(wheelStopped).toBe(true);
   });
 });

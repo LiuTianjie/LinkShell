@@ -219,9 +219,9 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     }
   }
 
-  /// Sends a native hardware-keyboard event stamped with the active display generation
-  /// (and keeps relayed idle timers alive while typing without a WebView text field).
-  func hardwareInput(_ message: [String: Any]) {
+  /// Sends a native hardware-keyboard or indirect-pointer event stamped with the active display
+  /// generation (and keeps relayed idle timers alive while interacting without a WebView text field).
+  func hardwareInput(_ message: [String: Any], replaceable: Bool = false) {
     queue.async {
       guard !self.closed, self.session.allowsInput, self.trusted else { return }
       var payload = message
@@ -229,7 +229,7 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
         guard let generation = self.session.currentGeneration else { return }
         payload["screenGeneration"] = generation
       }
-      self.sendInputOnQueue(payload, replaceable: false)
+      self.sendInputOnQueue(payload, replaceable: replaceable)
       let now = CACurrentMediaTime()
       if self.ready, now - self.lastHardwareActivityAt >= 15 {
         self.lastHardwareActivityAt = now

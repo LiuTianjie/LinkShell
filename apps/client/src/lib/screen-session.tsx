@@ -1,6 +1,6 @@
 import { createContext, use, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { describeActionError } from "@/lib/locale";
-import { AppState, Dimensions, View, type AppStateStatus } from "react-native";
+import { AppState, Dimensions, Platform, View, type AppStateStatus } from "react-native";
 import Animated from "react-native-reanimated";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
 import type { HostLink } from "@linkshell/client-core";
@@ -18,6 +18,7 @@ import {
   resolveScreenPlaybackFailure,
   screenAudioBridgeInstallScript,
   screenAudioInjectScript,
+  screenNativePointerBridgeScript,
   type ScreenPlaybackMode,
 } from "./screen-playback";
 import {
@@ -515,7 +516,8 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     if (lease.getSnapshot().resource !== current) return;
     const audioBridge = screenAudioBridgeInstallScript();
     const audioSync = audioRef.current ? screenAudioInjectScript(true) : "";
-    web.current?.injectJavaScript(`${current.playback === "native" ? 'if (!window.linkshellNative) window.ReactNativeWebView.postMessage(JSON.stringify({type:"nativeUnavailable"}));' : ""} if (typeof window.linkshellSession !== "function") window.ReactNativeWebView.postMessage(JSON.stringify({type:"screenLegacy"})); ${audioBridge} ${audioSync} true;`);
+    const nativePointerBridge = Platform.OS === "ios" && current.playback === "native" ? screenNativePointerBridgeScript() : "";
+    web.current?.injectJavaScript(`${current.playback === "native" ? 'if (!window.linkshellNative) window.ReactNativeWebView.postMessage(JSON.stringify({type:"nativeUnavailable"}));' : ""} if (typeof window.linkshellSession !== "function") window.ReactNativeWebView.postMessage(JSON.stringify({type:"screenLegacy"})); ${audioBridge} ${audioSync} ${nativePointerBridge} true;`);
     sendChrome();
     sendSession(lease.getSnapshot().active && AppState.currentState !== "background");
   }, [lease, sendChrome, sendSession]);

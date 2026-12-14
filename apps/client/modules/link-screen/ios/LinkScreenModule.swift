@@ -16,7 +16,7 @@ public class LinkScreenModule: Module {
 
 /// React Native mounts the existing viewer WebView as our child. WebKit sends control
 /// messages straight to this receiver; React Native never transports frames or pointer moves.
-final class LinkScreenView: ExpoView {
+final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
   private static let screenTakenMessage = "屏幕画面被另一台设备接手了"
   private static let screenIdleMessage = "长时间没有操作，画面已断开"
 
@@ -39,11 +39,16 @@ final class LinkScreenView: ExpoView {
   private var supportsPhysicalKeys = false
   private var remoteControlActive = false
   private var webInputActive = false
+  private var webPanelOpen = false
   private var hardwareKeysReported = false
   private var heldPhysicalCodes: Set<String> = []
   private var repeatDelayWork: DispatchWorkItem?
   private var repeatTimer: Timer?
   private var repeatingUsage: Int?
+  private var scrollRemainderX = 0.0
+  private var scrollRemainderY = 0.0
+  private var indirectScrollRecognizer: UIPanGestureRecognizer?
+  private var secondaryClickRecognizer: UITapGestureRecognizer?
   private var controlsReady = false
   private var pendingMessages: [[String: Any]] = []
   private var latestStats: [String: Any]?
@@ -104,6 +109,118 @@ final class LinkScreenView: ExpoView {
         self.updateReceiverRate()
       })
     }
+    installIndirectPointerGestures()
+  }
+
+  /// Captures iPadOS mouse wheel / Universal Control trackpad scroll and secondary (right) click
+  /// natively, because WKWebView with `scrollEnabled = false` drops or swallows `wheel` and
+  /// `button === 2` pointer events on iPadOS.
+  private func installIndirectPointerGestures() {
+    let scroll = UIPanGestureRecognizer(target: self, action: #selector(handleIndirectScroll(_:)))
+    scroll.allowedScrollTypesMask = [.continuous, .discrete]
+    scroll.allowedTouchTypes = []
+    scroll.cancelsTouchesInView = false
+    scroll.delaysTouchesBegan = false
+    scroll.delegate = self
+    addGestureRecognizer(scroll)
+    indirectScrollRecognizer = scroll
+
+    let secondary = UITapGestureRecognizer(target: self, action: #selector(handleSecondaryClick(_:)))
+    secondary.buttonMaskRequired = .secondary
+    secondary.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+    secondary.cancelsTouchesInView = true
+    secondary.delaysTouchesBegan = false
+    secondary.delegate = self
+    addGestureRecognizer(secondary)
+    secondaryClickRecognizer = secondary
+  }
+
+  private func remotePoint(for location: CGPoint) -> (x: Double, y: Double)? {
+    guard let rect = pictureRect else { return nil }
+    return ScreenHardwareKeys.normalizedPoint(
+      x: Double(location.x),
+      y: Double(location.y),
+      rectX: Double(rect.minX),
+      rectY: Double(rect.minY),
+      rectWidth: Double(rect.width),
+      rectHeight: Double(rect.height)
+    )
+  }
+
+  @objc private func handleIndirectScroll(_ gesture: UIPanGestureRecognizer) {
+    guard acceptsInput, remoteControlActive, !webPanelOpen, connection != nil else {
+      scrollRemainderX = 0
+      scrollRemainderY = 0
+      return
+    }
+    switch gesture.state {
+    case .began:
+      scrollRemainderX = 0
+      scrollRemainderY = 0
+      if let point = remotePoint(for: gesture.location(in: self)) {
+        connection?.hardwareInput(["t": "move", "x": point.x, "y": point.y], replaceable: false)
+      }
+      if !webInputActive { syncHardwareKeyboardFocus() }
+    case .changed:
+      let delta = gesture.translation(in: self)
+      gesture.setTranslation(.zero, in: self)
+      if let step = ScreenHardwareKeys.consumeScrollDelta(
+        deltaX: Double(delta.x),
+        deltaY: Double(delta.y),
+        remainderX: &scrollRemainderX,
+        remainderY: &scrollRemainderY
+      ) {
+        var payload: [String: Any] = ["t": "scroll", "dx": step.dx, "dy": step.dy]
+        let modifiers = modifierNames(from: gesture.modifierFlags)
+        if !modifiers.isEmpty { payload["m"] = modifiers }
+        connection?.hardwareInput(payload, replaceable: true)
+      }
+    case .ended, .cancelled, .failed:
+      scrollRemainderX = 0
+      scrollRemainderY = 0
+    default:
+      break
+    }
+  }
+
+  @objc private func handleSecondaryClick(_ gesture: UITapGestureRecognizer) {
+    guard gesture.state == .ended, acceptsInput, remoteControlActive, !webPanelOpen, connection != nil else { return }
+    guard let point = remotePoint(for: gesture.location(in: self)) else { return }
+    if !webInputActive { syncHardwareKeyboardFocus(force: true) }
+    let modifiers = modifierNames(from: gesture.modifierFlags)
+    var downPayload: [String: Any] = ["t": "down", "b": "right", "n": 1]
+    var upPayload: [String: Any] = ["t": "up", "b": "right", "n": 1]
+    if !modifiers.isEmpty {
+      downPayload["m"] = modifiers
+      upPayload["m"] = modifiers
+    }
+    connection?.hardwareInput(["t": "move", "x": point.x, "y": point.y], replaceable: false)
+    connection?.hardwareInput(downPayload, replaceable: false)
+    connection?.hardwareInput(upPayload, replaceable: false)
+  }
+
+  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+    if gestureRecognizer === indirectScrollRecognizer {
+      return false
+    }
+    if gestureRecognizer === secondaryClickRecognizer {
+      return acceptsInput && remoteControlActive && !webPanelOpen && touch.type == .indirectPointer
+    }
+    return true
+  }
+
+  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool {
+    if gestureRecognizer === indirectScrollRecognizer {
+      return acceptsInput && remoteControlActive && !webPanelOpen && event.type == .scroll
+    }
+    if gestureRecognizer === secondaryClickRecognizer {
+      return acceptsInput && remoteControlActive && !webPanelOpen && event.buttonMask.contains(.secondary)
+    }
+    return true
+  }
+
+  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+    gestureRecognizer === indirectScrollRecognizer || gestureRecognizer === secondaryClickRecognizer
   }
 
   deinit {
@@ -127,7 +244,10 @@ final class LinkScreenView: ExpoView {
     controlsReady = false
     remoteControlActive = false
     webInputActive = false
+    webPanelOpen = false
     hardwareKeysReported = false
+    scrollRemainderX = 0
+    scrollRemainderY = 0
     pendingMessages.removeAll()
     latestStats = nil
     pictureRect = nil
@@ -598,6 +718,9 @@ final class LinkScreenView: ExpoView {
       }
       if let webInputFocused = message["webInputFocused"] as? Bool {
         webInputActive = webInputFocused
+      }
+      if let panelOpen = message["panelOpen"] as? Bool {
+        webPanelOpen = panelOpen
       }
       syncHardwareKeyboardFocus(force: message["focus"] as? Bool == true)
     case "signal":

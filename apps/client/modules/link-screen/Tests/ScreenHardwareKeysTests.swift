@@ -50,4 +50,24 @@ final class ScreenHardwareKeysTests: XCTestCase {
     XCTAssertEqual(state.currentGeneration, 7)
     XCTAssertTrue(state.allowsInput)
   }
+
+  func testNormalizesIndirectPointerCoordinatesInsidePictureRect() {
+    let mid = ScreenHardwareKeys.normalizedPoint(x: 600, y: 400, rectX: 100, rectY: 100, rectWidth: 1000, rectHeight: 600)
+    XCTAssertNotNil(mid)
+    XCTAssertEqual(mid?.x ?? -1, 0.5, accuracy: 0.0001)
+    XCTAssertEqual(mid?.y ?? -1, 0.5, accuracy: 0.0001)
+
+    XCTAssertNil(ScreenHardwareKeys.normalizedPoint(x: 50, y: 400, rectX: 100, rectY: 100, rectWidth: 1000, rectHeight: 600))
+    XCTAssertNil(ScreenHardwareKeys.normalizedPoint(x: 600, y: 800, rectX: 100, rectY: 100, rectWidth: 1000, rectHeight: 600))
+  }
+
+  func testAccumulatesSubPixelScrollDeltasWithoutLosingDirection() {
+    var remX = 0.0
+    var remY = 0.0
+    XCTAssertNil(ScreenHardwareKeys.consumeScrollDelta(deltaX: 0, deltaY: -0.2, remainderX: &remX, remainderY: &remY, gain: 2.0))
+    let step = ScreenHardwareKeys.consumeScrollDelta(deltaX: 0, deltaY: -0.4, remainderX: &remX, remainderY: &remY, gain: 2.0)
+    XCTAssertEqual(step?.dx, 0)
+    XCTAssertEqual(step?.dy, -1)
+    XCTAssertEqual(remY, -0.2, accuracy: 0.0001)
+  }
 }

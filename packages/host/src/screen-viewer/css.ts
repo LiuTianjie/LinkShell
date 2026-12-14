@@ -115,5 +115,5 @@ export const VIEWER_STYLE = String.raw`
     color: rgba(255,255,255,0.36); pointer-events: none; }
   #sendrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   #typing, #shortcut { position: absolute; left: 0; top: 0; width: 2px; height: 2px; padding: 0; border: 0; outline: 0; resize: none; opacity: 0;
-    background: transparent; color: transparent; caret-color: transparent; font-size: calc(16px * var(--text-scale, 1)); -webkit-user-select: text; user-select: text; }
+    background: transparent; color: transparent; caret-color: transparent; font-size: calc(16px * var(--text-scale, 1)); -webkit-user-select: text; user-select: text; pointer-events: none; }
 `;

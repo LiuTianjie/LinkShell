@@ -710,6 +710,7 @@ function releaseInput() {
   composed = "";
   leftover = wanted = null;
   askedAt = -Infinity;
+  keysWanted = false;
   keysOpen = false;
   if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
   resetTyping();
@@ -965,7 +966,7 @@ function lift(event, cancelled) {
     if (mode === "touch" && !pointAt(g.c0.x, g.c0.y)) return;
     click("right", 1);
     tellApp({ type: "haptic", kind: "light" });
-  } else if (g.kind === "three" && mode !== "view") toggleKeys();
+  } else if (g.kind === "three" && mode !== "view" && Math.min(screen.width, screen.height) < 700) toggleKeys();
 }
 stage.addEventListener("pointerup", (event) => lift(event, false));
 stage.addEventListener("pointercancel", (event) => lift(event, true));
@@ -1001,6 +1002,7 @@ function mouseDown(event) {
   // the software keyboard or virtual key bar; keep focus there instead of focusing the hidden textarea.
   if (nativePicture) {
     if (!composerOpen) syncHardwareKeys(true);
+    if (event.button === 2) { event.preventDefault(); return; }
   } else if (!composerOpen && !coarse) {
     typing.focus({ preventScroll: true });
   }
@@ -1024,6 +1026,7 @@ function mouseUp(event) {
 stage.addEventListener("wheel", (event) => {
   event.preventDefault();
   if (!session.active() || presentation.active) return;
+  if (nativePicture && controlling() && !event.ctrlKey) return;
   if (controlling() && !event.ctrlKey) return act({ t: "scroll", dx: -event.deltaX, dy: -event.deltaY });
   zoomTo(zoom * Math.exp(-event.deltaY / 300), { x: event.clientX, y: event.clientY });
 }, { passive: false });
@@ -1135,12 +1138,15 @@ const isEditableElement = (el) => {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable === true;
 };
 
+if (nativePicture) window.__linkshellNativePointerHandled = true;
+
 function syncHardwareKeys(focus) {
   if (!nativePicture) return;
   nativePost({
     kind: "hardwareKeys",
     controlling: mode !== "view",
     webInputFocused: isEditableElement(document.activeElement),
+    panelOpen: popoverOpen(menu) || popoverOpen(connection) || sheetOpen || composerOpen,
     focus: focus === true,
   });
 }
@@ -1170,6 +1176,7 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
+let keysWanted = false;
 const fieldFocused = () => document.activeElement === typing || document.activeElement === shortcut;
 function syncField() {
   if (!fieldFocused()) return;
@@ -1180,8 +1187,27 @@ function syncField() {
   switching = false;
 }
 for (const field of [typing, shortcut]) {
-  field.addEventListener("focus", () => { if (switching) return; resetTyping(); keysOpen = coarse; layout(); refresh(); });
-  field.addEventListener("blur", () => { if (switching) return; keysOpen = false; mods.clear(); drawKeys(); layout(); refresh(); });
+  field.addEventListener("focus", () => {
+    if (switching) return;
+    if (nativePicture && !keysWanted) {
+      field.blur();
+      syncHardwareKeys(true);
+      return;
+    }
+    resetTyping();
+    keysOpen = coarse;
+    layout();
+    refresh();
+  });
+  field.addEventListener("blur", () => {
+    if (switching) return;
+    keysWanted = false;
+    keysOpen = false;
+    mods.clear();
+    drawKeys();
+    layout();
+    refresh();
+  });
 }
 
 // A field with the focus is not a keyboard on the screen. A phone takes its keyboard down without the field
@@ -1208,6 +1234,7 @@ function ask(field, again) {
   if (!again) tellApp({ type: "keyboard" });
   askedAt = performance.now();
   wanted = field;
+  if (field === typing || field === shortcut) keysWanted = true;
   // Focusing the field that has the focus does nothing: one the keyboard was taken from is let go of first,
   // without the page taking that for the keyboard going.
   if (document.activeElement === field) {
@@ -1225,6 +1252,7 @@ window.linkshellKeyboard = () => {
 /** The keyboard goes, and the key bar with it: said here too, for a field that hears nothing because the page is not the one the keys go to. */
 function dropKeys() {
   wanted = null;
+  keysWanted = false;
   if (fieldFocused()) document.activeElement.blur();
   if (!keysOpen && !mods.size) return;
   keysOpen = false;
@@ -1360,6 +1388,7 @@ function closeMenu() {
   presentPopover(connection, false);
   clearInterval(statusTimer);
   wake();
+  syncHardwareKeys(false);
   return true;
 }
 

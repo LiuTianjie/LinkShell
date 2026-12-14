@@ -110,4 +110,39 @@ enum ScreenHardwareKeys {
     if usage == 0x27 { return "0" }
     return nil
   }
+
+  /// Normalizes a point in view coordinates into `[0, 1] × [0, 1]` relative to `pictureRect`.
+  /// Returns nil when the point lies outside the displayed remote picture.
+  static func normalizedPoint(
+    x: Double,
+    y: Double,
+    rectX: Double,
+    rectY: Double,
+    rectWidth: Double,
+    rectHeight: Double
+  ) -> (x: Double, y: Double)? {
+    guard rectWidth > 0, rectHeight > 0 else { return nil }
+    let u = (x - rectX) / rectWidth
+    let v = (y - rectY) / rectHeight
+    guard u >= 0, u <= 1, v >= 0, v <= 1 else { return nil }
+    return (x: u, y: v)
+  }
+
+  /// Accumulates sub-pixel scroll deltas and emits whole-pixel steps for remote scroll events.
+  static func consumeScrollDelta(
+    deltaX: Double,
+    deltaY: Double,
+    remainderX: inout Double,
+    remainderY: inout Double,
+    gain: Double = 1.8
+  ) -> (dx: Int, dy: Int)? {
+    remainderX += deltaX * gain
+    remainderY += deltaY * gain
+    let dx = Int(remainderX.rounded(.towardZero))
+    let dy = Int(remainderY.rounded(.towardZero))
+    guard dx != 0 || dy != 0 else { return nil }
+    remainderX -= Double(dx)
+    remainderY -= Double(dy)
+    return (dx: dx, dy: dy)
+  }
 }

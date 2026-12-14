@@ -13,12 +13,14 @@ function toggleConnectionPanel() {
     statusTimer = setInterval(status, 1500);
   }
   layout();
+  syncHardwareKeys(false);
 }
 pressable($("mode"), () => {
   closeSheet();
   const wasOpen = popoverOpen(menu);
   closeMenu();
   if (!wasOpen) presentPopover(menu, true);
+  syncHardwareKeys(false);
 });
 pressable($("clipbar"), toggleConnectionPanel);
 const audiobarButton = $("audiobar");
@@ -279,6 +281,7 @@ function openSheet() {
   drawMine();
   showMaker(false);
   refresh();
+  syncHardwareKeys(false);
 }
 
 /** True when there was a sheet to close. toKeys: the keyboard it took the place of comes back. */
@@ -289,6 +292,7 @@ function closeSheet(toKeys) {
   disarm();
   if (document.activeElement === naming) naming.blur();
   refresh();
+  syncHardwareKeys(false);
   if (toKeys) raiseKeys();
   return true;
 }
@@ -327,6 +331,7 @@ function openComposer() {
     $("pasteclip").classList.toggle("gone", app ? !helped() : !(navigator.clipboard && navigator.clipboard.readText));
     refresh();
     grow();
+    syncHardwareKeys(false);
   }
   ask(words);
 }
@@ -338,6 +343,7 @@ function closeComposer() {
   writing = false;
   if (document.activeElement === words) words.blur();
   refresh();
+  syncHardwareKeys(false);
 }
 
 function sendWords(andReturn) {

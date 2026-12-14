@@ -1441,4 +1441,16 @@ describe("mobile remote-desktop touch gestures", () => {
     view.up(302, 201);
     expect(view.state().zoom).toBe(2.5);
   });
+
+  it("keeps hidden keyboard fields non-interactive and coordinates iPadOS native scroll, right-click, and panel state", () => {
+    const page = viewerPage();
+    expect(page).toContain("#typing, #shortcut {");
+    expect(page).toMatch(/#typing, #shortcut \{[^}]*pointer-events: none;/);
+    expect(page).toContain("window.__linkshellNativePointerHandled = true");
+    expect(page).toContain("panelOpen: popoverOpen(menu) || popoverOpen(connection) || sheetOpen || composerOpen");
+    expect(page).toContain("if (nativePicture && !keysWanted)");
+    expect(page).toContain("if (event.button === 2) { event.preventDefault(); return; }");
+    expect(page).toContain("if (nativePicture && controlling() && !event.ctrlKey) return;");
+    expect(page).toContain('g.kind === "three" && mode !== "view" && Math.min(screen.width, screen.height) < 700');
+  });
 });
