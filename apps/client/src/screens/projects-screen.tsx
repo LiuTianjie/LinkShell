@@ -1,7 +1,7 @@
 import { groupProjects, type ProjectGroup } from "@linkshell/client-core";
 import { router, Stack, useIsFocused } from "expo-router";
 import { useMemo, useState } from "react";
-import { Platform, Pressable, ScrollView, View } from "react-native";
+import { Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Text } from "@/components/fixed-text";
 import { AdaptiveGrid, usePageInsets } from "@/components/adaptive-page";
@@ -38,31 +38,40 @@ function activityOf(project: ProjectGroup): string {
 }
 
 function ProjectCard({ project, now, computerKey }: { project: ProjectGroup; now: number; computerKey?: string }) {
+  const activity = activityOf(project);
+  const hasWaiting = project.sessions.some((session) => session.state === "waiting" || session.pendingPermissions > 0 || Boolean(session.asyncQuestions?.length));
   return (
     <Pressable
       onPress={() => openProject(project, computerKey)}
       accessibilityRole="button"
       accessibilityLabel={`${project.name}，${project.sessionCount} 个会话`}
       style={({ pressed }) => ({
-        padding: 20, gap: 18, minHeight: 188, borderRadius: radius.card, borderCurve: "continuous",
+        flex: 1,
+        padding: 18,
+        gap: 14,
+        minHeight: 158,
+        borderRadius: radius.card,
+        borderCurve: "continuous",
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: colors.separator,
         backgroundColor: pressed ? colors.fill : colors.card,
       })}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-        <View style={{ width: 44, height: 44, borderRadius: radius.control, backgroundColor: colors.accentSoft, alignItems: "center", justifyContent: "center" }}>
-          <Icon sf={project.generated ? "bubble.left.and.bubble.right.fill" : "square.stack.3d.up.fill"} md={project.generated ? "forum" : "stacks"} size={24} color={colors.accent} />
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+        <View style={{ width: 38, height: 38, borderRadius: radius.control, borderCurve: "continuous", backgroundColor: colors.accentSoft, alignItems: "center", justifyContent: "center" }}>
+          <Icon sf={project.generated ? "bubble.left.and.bubble.right.fill" : "square.stack.3d.up.fill"} md={project.generated ? "forum" : "stacks"} size={20} color={colors.accent} />
         </View>
-        <Text style={[type.footnote, { flex: 1, textAlign: "right", color: colors.secondaryLabel }]}>{relativeTime(project.lastActiveAt, now)}</Text>
+        <Text style={[type.footnote, { flex: 1, textAlign: "right", color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>{relativeTime(project.lastActiveAt, now)}</Text>
         <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.tertiaryLabel} />
       </View>
-      <View style={{ gap: 5 }}>
-        <Text numberOfLines={2} style={[type.title3, { color: colors.label }]}>{project.name}</Text>
+      <View style={{ gap: 4 }}>
+        <Text numberOfLines={2} style={[type.headline, { color: colors.label }]}>{project.name}</Text>
         <Text numberOfLines={1} ellipsizeMode="middle" style={[type.footnote, { color: colors.secondaryLabel }]}>{project.generated ? "Codex 自动创建的会话目录" : shortPath(project.cwd)}</Text>
       </View>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12, marginTop: "auto" }}>
-        <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{project.sessionCount} 个会话</Text>
-        {activityOf(project) ? <Text style={[type.footnote, { color: colors.accent }]}>{activityOf(project)}</Text> : null}
-        {project.branch ? <BranchTag branch={project.branch} font={type.footnote} max={24} /> : null}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10, marginTop: "auto" }}>
+        <Text style={[type.footnote, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>{project.sessionCount} 个会话</Text>
+        {activity ? <Text style={[type.footnote, { color: hasWaiting ? colors.waiting : colors.accent, fontWeight: "600" }]}>{activity}</Text> : null}
+        {project.branch ? <BranchTag branch={project.branch} font={type.footnote} max={20} /> : null}
       </View>
     </Pressable>
   );
@@ -115,7 +124,7 @@ function ComputerProjects({ computer, current, enabled, query, now, wide }: {
         </Pressable>
       ) : !overview.loaded ? <LoadingState label="正在读取项目…" /> : null}
       {overview.loaded && projects.length === 0 ? <Text style={[type.footnote, { color: colors.secondaryLabel, padding: 12 }]}>{query ? "没有匹配的项目" : "还没有项目"}</Text> : null}
-      {wide ? <AdaptiveGrid minimum={360}>{projects.map((project) => <ProjectCard key={project.key} project={project} now={now} computerKey={computer.key} />)}</AdaptiveGrid> : projects.map((project, index) => <ProjectRow key={project.key} project={project} position={positionOf(index, projects.length)} now={now} computerKey={computer.key} />)}
+      {wide ? <AdaptiveGrid minimum={310}>{projects.map((project) => <ProjectCard key={project.key} project={project} now={now} computerKey={computer.key} />)}</AdaptiveGrid> : projects.map((project, index) => <ProjectRow key={project.key} project={project} position={positionOf(index, projects.length)} now={now} computerKey={computer.key} />)}
       {overview.partial ? <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>显示最近活动，进入项目可加载更早的会话。</Text> : null}
     </View>
   );
@@ -125,7 +134,7 @@ export function ProjectsScreen() {
   const insets = usePageInsets();
   const systemInsets = useSafeAreaInsets();
   const inlineControls = Platform.OS !== "ios" || !hasSideToolbar(systemInsets);
-  const cardMinimum = 360;
+  const cardMinimum = 310;
   const wide = useContentWidth() >= cardMinimum * 2 + 48;
   const tabInset = useFloatingTabInset();
   const projects = useClient((state) => state.projects);
@@ -170,10 +179,45 @@ export function ProjectsScreen() {
         }}
       >
         {!inlineControls ? <HeaderActions actions={[{ ...NEW_SESSION, kind: "button" }]} /> : null}
-        <PageSearch value={query} onChangeText={setQuery} placeholder="搜索项目" action={inlineControls ? NEW_SESSION : undefined} />
-        {computers.length > 1 ? <View accessibilityRole="tablist" style={{ flexDirection: "row", backgroundColor: colors.fill, borderRadius: radius.control, padding: 3, marginTop: 12 }}>
-          {([ ["current", "当前电脑"], ["all", "所有电脑"] ] as const).map(([value, label]) => <Pressable key={value} accessibilityRole="tab" accessibilityState={{ selected: scope === value }} onPress={() => setScope(value)} style={{ flex: 1, minHeight: 40, borderRadius: 9, justifyContent: "center", alignItems: "center", backgroundColor: scope === value ? colors.card : "transparent" }}><Text style={[type.subhead, { color: scope === value ? colors.label : colors.secondaryLabel }]}>{label}</Text></Pressable>)}
-        </View> : null}
+        <View style={wide ? { flexDirection: "row", alignItems: "center", gap: 12 } : { gap: 12 }}>
+          <View style={wide ? { flex: 1, minWidth: 0 } : undefined}>
+            <PageSearch value={query} onChangeText={setQuery} placeholder="搜索项目" action={inlineControls ? NEW_SESSION : undefined} />
+          </View>
+          {computers.length > 1 ? (
+            <View
+              accessibilityRole="tablist"
+              style={{
+                flexDirection: "row",
+                backgroundColor: colors.fill,
+                borderRadius: radius.control,
+                borderCurve: "continuous",
+                padding: 3,
+                ...(wide ? { width: 224, flexShrink: 0 } : {}),
+              }}
+            >
+              {([["current", "当前电脑"], ["all", "所有电脑"]] as const).map(([value, label]) => (
+                <Pressable
+                  key={value}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: scope === value }}
+                  onPress={() => setScope(value)}
+                  style={{
+                    flex: 1,
+                    minHeight: 38,
+                    paddingHorizontal: 10,
+                    borderRadius: 9,
+                    borderCurve: "continuous",
+                    justifyContent: "center",
+                    alignItems: "center",
+                    backgroundColor: scope === value ? colors.card : "transparent",
+                  }}
+                >
+                  <Text style={[type.subhead, { color: scope === value ? colors.label : colors.secondaryLabel, fontWeight: scope === value ? "600" : "500" }]}>{label}</Text>
+                </Pressable>
+              ))}
+            </View>
+          ) : null}
+        </View>
         {scope === "current" ? <ConnectionBanner /> : null}
         {!hasComputer ? (
           <Welcome />

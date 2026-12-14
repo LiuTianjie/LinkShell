@@ -687,7 +687,7 @@ export function TerminalScreen() {
             </View>
           ) : null}
         </View>
-        <View style={{ paddingHorizontal: 10, paddingTop: 4, paddingBottom: keyboardOpen ? 6 : insets.bottom + 8 }}>
+        <View style={{ paddingHorizontal: 10, paddingTop: 4, paddingBottom: keyboardOpen ? 6 : insets.bottom + 8, width: "100%", maxWidth: 820, alignSelf: "center" }}>
           <Glass style={{ borderRadius: radius.panel, overflow: "hidden" }}>
             {ended ? (
               <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 14, paddingVertical: 10 }}>

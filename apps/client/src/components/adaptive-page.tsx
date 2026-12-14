@@ -44,8 +44,23 @@ export function adaptiveScreen(Screen: ComponentType, options: Options = {}) {
   return function AdaptiveRoute() { return <AdaptivePage {...options}><Screen /></AdaptivePage>; };
 }
 
-export function AdaptiveGrid({ children, minimum = 340 }: { children: ReactNode; minimum?: number }) {
+export function adaptiveGridColumns(width: number, minimum = 340, gap = 16, maxColumns = 3): number {
+  if (width <= 0) return 1;
+  return Math.max(1, Math.min(maxColumns, Math.floor((width + gap) / (minimum + gap))));
+}
+
+export function AdaptiveGrid({ children, minimum = 340, maxColumns = 3 }: { children: ReactNode; minimum?: number; maxColumns?: number }) {
   const width = useContentWidth() - 32;
-  const columns = width >= minimum * 2 + 16 ? 2 : 1;
-  return <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16, alignItems: "flex-start" }}>{Children.toArray(children).map((child, index) => <View key={index} style={{ width: columns === 2 ? (width - 16) / 2 : "100%", minWidth: 0 }}>{child}</View>)}</View>;
+  const gap = 16;
+  const columns = adaptiveGridColumns(width, minimum, gap, maxColumns);
+  const itemWidth = columns > 1 ? (width - gap * (columns - 1)) / columns : "100%";
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap, alignItems: "stretch" }}>
+      {Children.toArray(children).map((child, index) => (
+        <View key={index} style={{ width: itemWidth, minWidth: 0 }}>
+          {child}
+        </View>
+      ))}
+    </View>
+  );
 }

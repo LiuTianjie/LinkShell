@@ -22,7 +22,9 @@ import { TerminalRow } from "@/components/terminal-row";
 import { searchWords, sessionMatches, terminalMatches } from "@/lib/search";
 import { terminalState, useTerminals } from "@/lib/terminals";
 import { EmptyState, LoadingState, LockedComputer, unreachable, WaitingForComputer } from "@/components/state-views";
-import { LinkDot } from "@/components/status";
+import { BranchTag } from "@/components/branch-tag";
+import { branchOf, useGitInfo } from "@/lib/worktree";
+import { LinkDot, StatusDot, stateColor } from "@/components/status";
 import { useActions, useClient, useConnection, useConnectionSettling, useConnectionStatus, useHasComputer } from "@/lib/client";
 import { reconnectRelays } from "@/lib/computers";
 import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
@@ -49,7 +51,7 @@ import { PageSearch } from "@/components/page-header";
 import { SessionContent } from "./session-screen";
 import { MountedMotionPane, type PaneFrame } from "@/components/mounted-motion-pane";
 import { useLayoutGeometry } from "@/lib/use-layout-geometry";
-import { workspaceLayout } from "@/lib/workspace-layout";
+import { homeSplitMetrics, workspaceLayout } from "@/lib/workspace-layout";
 import { homeNavigationLayout, homeUsesInlineControls } from "@/lib/home-layout";
 import { SessionFoldLayoutContext } from "@/lib/session-fold-layout";
 import { baseName } from "@/lib/format";
@@ -401,9 +403,23 @@ function HomeWorkspace() {
   useEffect(() => {
     if (showDetail) setDetailVisited(true);
   }, [showDetail]);
+  const online = useClient((state) => state.status === "online");
   const showTools = !!selected && tool !== null;
-  const showSidebar = laptop ? (!selected || laptopListOpen) && !showTools : split ? !sidebarCollapsed && !showTools : !showDetail && !showTools;
-  const sidebarWidth = folded ? layout.before : Math.min(350, Math.max(290, width * 0.36));
+  const splitMetrics = homeSplitMetrics({
+    width,
+    fontScale: window.fontScale,
+    split,
+    folded,
+    axis,
+    before: layout.before,
+    after: layout.after,
+    sidebarCollapsed,
+    showTools,
+    showDetail,
+    hasSelection: !!selected,
+    laptopListOpen,
+  });
+  const { threePane, showSidebar, sidebarWidth, toolWidth } = splitMetrics;
   const gap = split ? (folded ? layout.gap : 12) : 0;
   const navigationTop = Platform.OS === "ios" ? navigationLayout.contentTop : 0;
   const paneTop = split ? Math.max(8, navigationTop, insets.top) : navigationTop;
@@ -448,7 +464,6 @@ function HomeWorkspace() {
       : showSidebar && split && axis === "row"
         ? sidebarWidth + gap
         : 0;
-  const toolWidth = Math.max(0, split ? layout.after - 12 : width);
   // In tabletop/laptop mode, keep the detail pane cleanly below the horizontal hinge
   // so chat messages and the composer never straddle the crease or sit under top overlays.
   const laptopDetailTop = Math.max(paneTop, layout.before + layout.gap);
@@ -477,11 +492,11 @@ function HomeWorkspace() {
     } else if (!split) {
       setDetailOpened(false);
       setTool(null);
-    } else if (showTools) {
+    } else if (!threePane && showTools) {
       setTool(null);
       setSidebarCollapsed(false);
     } else setSidebarCollapsed((value) => !value);
-  }, [laptop, split, showTools]);
+  }, [laptop, split, threePane, showTools]);
   const openTool = useCallback((panel: Panel) => {
     setMotionAction((value) => value + 1);
     setLaptopListOpen(false);
@@ -526,18 +541,21 @@ function HomeWorkspace() {
     return () => subscription.remove();
   }, [homeFocused, showTools, split, showDetail, laptop, laptopListOpen, closeTool]);
   const detailTopInset = Math.max(0, insets.top - detail.top);
-  const sessionTools: HeaderAction[] = [
-    { ...NEW_SESSION, kind: "button" },
-    ...(["changes", "preview"] as const).map(
-      (panel): HeaderAction => ({
-        kind: "button",
-        key: panel,
-        icon: panel === "changes" ? { sf: "plus.forwardslash.minus", md: "difference" } : { sf: "globe", md: "language" },
-        label: panel === "changes" ? t("nav.changes") : t("nav.ports"),
-        onPress: () => toggleTool(panel),
-      }),
-    ),
-  ];
+  const showPaneHeader = Platform.OS === "ios" && split && (!folded || axis === "row");
+  const sessionTools: HeaderAction[] = showPaneHeader
+    ? [{ ...NEW_SESSION, kind: "button" }]
+    : [
+        { ...NEW_SESSION, kind: "button" },
+        ...(["changes", "preview"] as const).map(
+          (panel): HeaderAction => ({
+            kind: "button",
+            key: panel,
+            icon: panel === "changes" ? { sf: "plus.forwardslash.minus", md: "difference" } : { sf: "globe", md: "language" },
+            label: panel === "changes" ? t("nav.changes") : t("nav.ports"),
+            onPress: () => toggleTool(panel),
+          }),
+        ),
+      ];
   return (
     <View style={{ flex: 1, backgroundColor: colors.background }}>
       {Platform.OS === "ios" ? (
@@ -582,12 +600,26 @@ function HomeWorkspace() {
           visible={detailVisible}
           action={motionAction}
           geometry={motionGeometry}
-          style={{ borderRadius: split ? radius.panel : 0, borderCurve: "continuous", backgroundColor: colors.plain }}
+          style={{
+            borderRadius: split ? radius.panel : 0,
+            borderCurve: "continuous",
+            backgroundColor: colors.plain,
+            borderWidth: split ? StyleSheet.hairlineWidth : 0,
+            borderColor: colors.separator,
+          }}
         >
           <ConsumedTopInset height={detail.top}>
           <SessionFoldLayoutContext value={foldLayout}>
             {selected && (showDetail || detailVisited) ? (
               <>
+                {showPaneHeader ? (
+                  <WorkspacePaneHeader
+                    session={selected}
+                    online={online}
+                    tool={tool}
+                    onToggleTool={toggleTool}
+                  />
+                ) : null}
                 {Platform.OS !== "ios" ? (
                   <View
                     style={{
@@ -659,6 +691,7 @@ function HomeWorkspace() {
                   navigation={Platform.OS === "ios" && showDetail}
                   navigationTitle={split ? "" : undefined}
                   toolbarActions={split ? sessionTools : []}
+                  suppressChangesAction={showPaneHeader}
                   onOpenPanel={openTool}
                   onDismiss={dismissDetail}
                   panelsBeside={split}
@@ -674,7 +707,14 @@ function HomeWorkspace() {
           action={motionAction}
           geometry={motionGeometry}
           fixedWidth={split && axis === "column" ? width : toolWidth}
-          style={{ zIndex: laptop ? 2 : 0, borderRadius: split ? radius.panel : 0, borderCurve: "continuous", backgroundColor: colors.plain }}
+          style={{
+            zIndex: laptop ? 2 : 0,
+            borderRadius: split ? radius.panel : 0,
+            borderCurve: "continuous",
+            backgroundColor: colors.plain,
+            borderWidth: split ? StyleSheet.hairlineWidth : 0,
+            borderColor: colors.separator,
+          }}
         >
           <ConsumedTopInset height={tools.top}>
             {selected ? (
@@ -691,6 +731,112 @@ function HomeWorkspace() {
             ) : null}
           </ConsumedTopInset>
         </MountedMotionPane>
+      </View>
+    </View>
+  );
+}
+
+function WorkspacePaneHeader({
+  session,
+  online,
+  tool,
+  onToggleTool,
+}: {
+  session: SessionSummary;
+  online: boolean;
+  tool: Panel | null;
+  onToggleTool: (panel: Panel) => void;
+}) {
+  const { t, pick } = useLocale();
+  const git = useGitInfo(session.cwd);
+  const branch = branchOf(git) ?? session.worktree?.branch;
+  const waiting = needsAttention(session);
+  const running = session.state === "running";
+  return (
+    <View
+      style={{
+        minHeight: 52,
+        paddingHorizontal: 14,
+        paddingVertical: 8,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 10,
+        borderBottomWidth: StyleSheet.hairlineWidth,
+        borderBottomColor: colors.separator,
+      }}
+    >
+      <SessionAvatar session={session} size={28} />
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <Text numberOfLines={1} style={[type.subhead, { color: colors.label, fontWeight: "600" }]}>
+          {sessionTitle(session)}
+        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          {waiting || running || session.state === "error" ? (
+            <StatusDot color={waiting ? colors.waiting : stateColor(session.state)} />
+          ) : null}
+          <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, flexShrink: 1 }]}>
+            {baseName(session.cwd)}
+          </Text>
+          {branch ? <BranchTag branch={branch} max={18} own={!!session.worktree} /> : null}
+        </View>
+      </View>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        {online ? (
+          <Pressable
+            onPress={() => {
+              haptics.selection();
+              router.push("/screen");
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={pick({ zh: "打开远程屏幕", en: "Remote screen", ja: "リモート画面" })}
+            hitSlop={4}
+            style={({ pressed }) => ({
+              minHeight: 34,
+              paddingHorizontal: 10,
+              borderRadius: radius.control,
+              borderCurve: "continuous",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              backgroundColor: pressed ? colors.fillStrong : colors.fill,
+            })}
+          >
+            <Icon sf="display" md="desktop_windows" size={14} color={colors.label} />
+            <Text style={[type.caption, { color: colors.label, fontWeight: "600" }]}>{t("nav.screen")}</Text>
+          </Pressable>
+        ) : null}
+        {(["changes", "preview"] as const).map((panel) => {
+          const active = tool === panel;
+          return (
+            <Pressable
+              key={panel}
+              onPress={() => {
+                haptics.selection();
+                onToggleTool(panel);
+              }}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              accessibilityLabel={panel === "changes" ? t("nav.changes") : t("nav.ports")}
+              hitSlop={4}
+              style={({ pressed }) => ({
+                width: 34,
+                height: 34,
+                borderRadius: radius.control,
+                borderCurve: "continuous",
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: active ? colors.accentSoft : pressed ? colors.fill : "transparent",
+              })}
+            >
+              <Icon
+                sf={panel === "changes" ? "plus.forwardslash.minus" : "globe"}
+                md={panel === "changes" ? "difference" : "language"}
+                size={15}
+                color={active ? colors.accent : colors.secondaryLabel}
+              />
+            </Pressable>
+          );
+        })}
       </View>
     </View>
   );

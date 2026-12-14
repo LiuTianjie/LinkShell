@@ -1,6 +1,6 @@
 import { ComputerPreviewVisible } from "@/lib/use-computer-preview";
 import { createContext, use, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { ActivityIndicator, BackHandler, Platform, Pressable, View } from "react-native";
+import { ActivityIndicator, BackHandler, Platform, Pressable, StyleSheet, View } from "react-native";
 import { useHeaderHeight, useIsFocused } from "expo-router/react-navigation";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
@@ -103,7 +103,7 @@ export function SessionWorkspace({ sessionId, initialPanel, children }: { sessio
           <MountedMotionPane frame={chat} visible={chatVisible} action={motionAction} geometry={motionGeometry}>
             <ConsumedTopInset height={consumedChatTop}><SessionFoldLayoutContext value={foldLayout}><ComputerPreviewVisible value={chatVisible}>{children}</ComputerPreviewVisible></SessionFoldLayoutContext></ConsumedTopInset>
           </MountedMotionPane>
-          <MountedMotionPane fixedWidth={Math.max(0, split && axis === "row" ? after - 12 : width)} frame={tools} visible={toolsOpen} action={motionAction} geometry={motionGeometry} style={{ borderRadius: radius.panel, borderCurve: "continuous", backgroundColor: colors.background }}>
+          <MountedMotionPane fixedWidth={Math.max(0, split && axis === "row" ? after - 12 : width)} frame={tools} visible={toolsOpen} action={motionAction} geometry={motionGeometry} style={{ borderRadius: radius.panel, borderCurve: "continuous", backgroundColor: colors.background, borderWidth: split ? StyleSheet.hairlineWidth : 0, borderColor: colors.separator }}>
             <ConsumedTopInset height={consumedToolsTop}>
               <SessionTools sessionId={sessionId} panel={panel} requestedPort={requestedPort} onPanel={showPanel} onClose={closeTools} active={toolsOpen} motionAction={motionAction} motionGeometry={motionGeometry} />
             </ConsumedTopInset>
@@ -130,7 +130,7 @@ export function SessionTools({ sessionId, panel, requestedPort, onPanel, onClose
   const panels: Panel[] = side ? ["changes", "preview", "side"] : ["changes", "preview"];
   return (
     <View style={{ flex: 1 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", padding: 12, gap: 4 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", paddingHorizontal: 12, paddingVertical: 6, minHeight: 52, gap: 4, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator }}>
         {panels.map((item) => (
           <Pressable
             key={item}

@@ -151,6 +151,7 @@ export function SessionContent({
   embedded = false,
   navigation = !embedded,
   toolbarActions = [],
+  suppressChangesAction = false,
   onOpenPanel,
   onDismiss,
   panelsBeside = false,
@@ -164,6 +165,7 @@ export function SessionContent({
   navigationTitle?: string;
   consumedBottomInset?: number;
   toolbarActions?: HeaderAction[];
+  suppressChangesAction?: boolean;
   onOpenPanel?: (panel: Panel) => void;
   onDismiss?: () => void;
   panelsBeside?: boolean;
@@ -620,7 +622,7 @@ export function SessionContent({
                         },
                       ]
                     : []),
-                  ...(changeCount > 0 && !toolbarActions.some((action) => action.key === "changes")
+                  ...(changeCount > 0 && !suppressChangesAction && !toolbarActions.some((action) => action.key === "changes")
                     ? [
                         {
                           kind: "button" as const,
@@ -914,8 +916,10 @@ export function SessionContent({
               {linkStatus === "locked" ? <LockedComputer /> : <WaitingForComputer what={pick({ zh: "这段对话", en: "this conversation", ja: "この会話" })} />}
             </Animated.View>
           ) : null}
-          <View pointerEvents="box-none" style={{ position: "absolute", left: 16, right: 16, top: headerConsumed ? 4 : headerHeight + 4, zIndex: 10 }}>
-            <ConnectionBanner />
+          <View pointerEvents="box-none" style={{ position: "absolute", left: 0, right: 0, paddingHorizontal: 16, top: headerConsumed ? 4 : headerHeight + 4, zIndex: 10, alignItems: "center" }}>
+            <View pointerEvents="box-none" style={{ width: "100%", maxWidth: 788 }}>
+              <ConnectionBanner />
+            </View>
           </View>
           {forking ? (
             <View style={{ position: "absolute", inset: 0, alignItems: "center", justifyContent: "center" }} accessibilityViewIsModal>
@@ -943,7 +947,7 @@ export function SessionContent({
                 </Pressable>
               </View>
             ) : null}
-            <View onLayout={(event) => composerInset.set(event.nativeEvent.layout.height)}>
+            <View onLayout={(event) => composerInset.set(event.nativeEvent.layout.height)} style={{ width: "100%", maxWidth: 820, alignSelf: "center" }}>
               <Composer
                 sessionId={id}
                 cwd={summary.cwd}

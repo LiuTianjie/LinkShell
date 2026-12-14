@@ -40,6 +40,9 @@ export default function RootLayout() {
     // Strictly opt-in: no-op unless both EXPO_PUBLIC_LUMA_EYE_URL and EXPO_PUBLIC_LUMA_EYE_KEY are set.
     initObservability();
   }, []);
+  const isPad = Platform.OS === "ios" && Platform.isPad;
+  const padDetents = (detents: number[] | "fitToContents", initial?: number) =>
+    isPad ? {} : { sheetAllowedDetents: detents, ...(initial !== undefined ? { sheetInitialDetentIndex: initial } : {}) };
   // Derive theme-dependent options reactively instead of keying/remounting `<Stack>`,
   // which would wipe the user's navigation stack and local screen state on Android theme toggle.
   const sheetContent = useMemo(
@@ -103,9 +106,8 @@ export default function RootLayout() {
                   name="session/[id]/agent/[call]"
                   options={{
                     presentation: "formSheet",
-                    sheetGrabberVisible: true,
-                    sheetAllowedDetents: [0.62, 1],
-                    sheetInitialDetentIndex: 0,
+                    sheetGrabberVisible: !isPad,
+                    ...padDetents([0.62, 1], 0),
                     sheetCornerRadius: radius.panel,
                     sheetExpandsWhenScrolledToEdge: true,
                     contentStyle: sheetContent,
@@ -116,9 +118,8 @@ export default function RootLayout() {
                   name="session/[id]/agents"
                   options={{
                     presentation: "formSheet",
-                    sheetGrabberVisible: true,
-                    sheetAllowedDetents: [0.62, 1],
-                    sheetInitialDetentIndex: 0,
+                    sheetGrabberVisible: !isPad,
+                    ...padDetents([0.62, 1], 0),
                     sheetCornerRadius: radius.panel,
                     sheetExpandsWhenScrolledToEdge: true,
                     contentStyle: sheetContent,
@@ -129,8 +130,8 @@ export default function RootLayout() {
                   name="session/[id]/commands"
                   options={{
                     presentation: "formSheet",
-                    sheetGrabberVisible: true,
-                    sheetAllowedDetents: [0.92],
+                    sheetGrabberVisible: !isPad,
+                    ...padDetents([0.92]),
                     // The list scrolls inside the sheet; the search field stays put.
                     sheetExpandsWhenScrolledToEdge: false,
                     sheetCornerRadius: radius.panel,
@@ -138,27 +139,27 @@ export default function RootLayout() {
                     headerShown: true,
                   }}
                 />
-                <Stack.Screen name="session/[id]/task/[task]" options={{ presentation: "formSheet", sheetGrabberVisible: true, sheetAllowedDetents: [0.92], sheetExpandsWhenScrolledToEdge: false, sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }} />
+                <Stack.Screen name="session/[id]/task/[task]" options={{ presentation: "formSheet", sheetGrabberVisible: !isPad, ...padDetents([0.92]), sheetExpandsWhenScrolledToEdge: false, sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }} />
                 <Stack.Screen
                   name="session/[id]/goal"
-                  options={{ presentation: "formSheet", sheetGrabberVisible: true, sheetAllowedDetents: [0.92], sheetExpandsWhenScrolledToEdge: false, sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }}
+                  options={{ presentation: "formSheet", sheetGrabberVisible: !isPad, ...padDetents([0.92]), sheetExpandsWhenScrolledToEdge: false, sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }}
                 />
                 <Stack.Screen
                   name="session/[id]/side"
-                  options={{ presentation: "formSheet", sheetGrabberVisible: true, sheetAllowedDetents: [0.62, 0.92], sheetInitialDetentIndex: 1, sheetExpandsWhenScrolledToEdge: false, sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }}
+                  options={{ presentation: "formSheet", sheetGrabberVisible: !isPad, ...padDetents([0.62, 0.92], 1), sheetExpandsWhenScrolledToEdge: false, sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }}
                 />
                 <Stack.Screen
                   name="session/[id]/settings"
                   // A few rows: the sheet is as tall as they are.
-                  options={{ presentation: "formSheet", sheetGrabberVisible: true, sheetAllowedDetents: "fitToContents", sheetExpandsWhenScrolledToEdge: false, sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }}
+                  options={{ presentation: "formSheet", sheetGrabberVisible: !isPad, ...padDetents("fitToContents"), sheetExpandsWhenScrolledToEdge: false, sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }}
                 />
                 <Stack.Screen
                   name="new"
                   options={{
                     presentation: "formSheet",
                     sheetExpandsWhenScrolledToEdge: false,
-                    sheetGrabberVisible: true,
-                    sheetAllowedDetents: [0.92],
+                    sheetGrabberVisible: !isPad,
+                    ...padDetents([0.92]),
                     sheetCornerRadius: radius.panel,
                     contentStyle: sheetContent,
                     headerShown: true,
@@ -168,8 +169,8 @@ export default function RootLayout() {
                   name="browse"
                   options={{
                     presentation: "formSheet",
-                    sheetGrabberVisible: true,
-                    sheetAllowedDetents: [0.92],
+                    sheetGrabberVisible: !isPad,
+                    ...padDetents([0.92]),
                     // The list scrolls inside the sheet; the header stays put.
                     sheetExpandsWhenScrolledToEdge: false,
                     sheetCornerRadius: radius.panel,
@@ -182,8 +183,8 @@ export default function RootLayout() {
                   options={{
                     presentation: "formSheet",
                     sheetExpandsWhenScrolledToEdge: false,
-                    sheetGrabberVisible: true,
-                    sheetAllowedDetents: [0.92],
+                    sheetGrabberVisible: !isPad,
+                    ...padDetents([0.92]),
                     sheetCornerRadius: radius.panel,
                     contentStyle: sheetContent,
                     headerShown: true,
@@ -194,16 +195,16 @@ export default function RootLayout() {
                   name="rename"
                   options={{
                     presentation: "formSheet",
-                    sheetGrabberVisible: true,
-                    sheetAllowedDetents: [0.42],
+                    sheetGrabberVisible: !isPad,
+                    ...padDetents([0.42]),
                     sheetCornerRadius: radius.panel,
                     contentStyle: sheetContent,
                     headerShown: true,
                   }}
                 />
                 <Stack.Screen name="archived" options={{ title: t("nav.archived") }} />
-                <Stack.Screen name="rename-computer" options={{ presentation: "formSheet", sheetGrabberVisible: true, sheetAllowedDetents: [0.5], sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }} />
-                <Stack.Screen name="unlock" options={{ presentation: "formSheet", sheetGrabberVisible: true, sheetAllowedDetents: [0.5], sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }} />
+                <Stack.Screen name="rename-computer" options={{ presentation: "formSheet", sheetGrabberVisible: !isPad, ...padDetents([0.5]), sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }} />
+                <Stack.Screen name="unlock" options={{ presentation: "formSheet", sheetGrabberVisible: !isPad, ...padDetents([0.5]), sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }} />
                 <Stack.Screen
                   name="screen"
                   options={{
@@ -222,21 +223,21 @@ export default function RootLayout() {
                   options={{
                     presentation: "formSheet",
                     sheetExpandsWhenScrolledToEdge: false,
-                    sheetGrabberVisible: true,
-                    sheetAllowedDetents: "fitToContents",
+                    sheetGrabberVisible: !isPad,
+                    ...padDetents("fitToContents"),
                     sheetCornerRadius: radius.panel,
                     contentStyle: sheetContent,
                     headerShown: true,
                   }}
                 />
-                <Stack.Screen name="computer-details" options={{ presentation: "formSheet", sheetGrabberVisible: true, sheetAllowedDetents: [0.78, 1], sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: false }} />
+                <Stack.Screen name="computer-details" options={{ presentation: "formSheet", sheetGrabberVisible: !isPad, ...padDetents([0.78, 1]), sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: false }} />
                 <Stack.Screen
                   name="computers"
                   options={{
                     presentation: "formSheet",
-                    sheetGrabberVisible: true,
+                    sheetGrabberVisible: !isPad,
                     // As tall as the list: two computers don't need half the screen.
-                    sheetAllowedDetents: "fitToContents",
+                    ...padDetents("fitToContents"),
                     sheetExpandsWhenScrolledToEdge: false,
                     sheetCornerRadius: radius.panel,
                     contentStyle: sheetContent,
@@ -249,8 +250,8 @@ export default function RootLayout() {
                   options={{
                     presentation: "formSheet",
                     sheetExpandsWhenScrolledToEdge: false,
-                    sheetGrabberVisible: true,
-                    sheetAllowedDetents: Platform.OS === "ios" && Platform.isPad ? [0.92] : [0.6, 0.92],
+                    sheetGrabberVisible: !isPad,
+                    ...padDetents([0.6, 0.92]),
                     sheetCornerRadius: radius.panel,
                     contentStyle: sheetContent,
                     headerShown: true,

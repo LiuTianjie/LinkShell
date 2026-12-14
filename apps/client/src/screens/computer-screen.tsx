@@ -304,15 +304,19 @@ function ComputerWorkspace() {
             accessibilityLabel={`${t("nav.computer")} · ${name}`}
             onPress={picker}
             style={({ pressed }) => ({
-              minHeight: 44,
+              minHeight: 38,
+              paddingHorizontal: wide ? 12 : 0,
+              borderRadius: 19,
+              borderCurve: "continuous",
+              backgroundColor: wide ? (pressed ? colors.fillStrong : colors.fill) : "transparent",
               flexDirection: "row",
               alignItems: "center",
               gap: 7,
-              opacity: pressed ? 0.6 : 1,
+              opacity: !wide && pressed ? 0.6 : 1,
             })}
           >
-            <Icon sf="rectangle.on.rectangle" md="devices" size={18} color={colors.secondaryLabel} />
-            <Text style={[type.subhead, { color: colors.secondaryLabel, fontWeight: "600" }]}>{t("nav.computer")}</Text>
+            <Icon sf="rectangle.on.rectangle" md="devices" size={16} color={wide ? colors.label : colors.secondaryLabel} />
+            <Text style={[type.subhead, { color: wide ? colors.label : colors.secondaryLabel, fontWeight: "600" }]}>{t("nav.computer")}</Text>
             <Icon sf="chevron.down" md="expand_more" size={12} color={colors.secondaryLabel} />
           </Pressable>
           <Pressable
@@ -341,12 +345,25 @@ function ComputerWorkspace() {
             style={{
               flex: 1,
               flexDirection: wide ? "row" : "column",
-              gap: wide ? 12 : 0,
-              ...(wide ? { alignItems: "flex-start", padding: 16, paddingBottom: bottom } : {}),
+              gap: wide ? 18 : 0,
+              ...(wide ? { alignItems: "stretch", paddingHorizontal: padding, paddingTop: 12, paddingBottom: bottom } : {}),
             }}
           >
             <View
-              style={{ ...(wide ? { flex: 1 } : {}), paddingHorizontal: padding, paddingTop: 12, paddingBottom: 24 }}
+              style={{
+                ...(wide
+                  ? {
+                      flex: 1,
+                      borderRadius: radius.panel,
+                      borderCurve: "continuous",
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: colors.separator,
+                      backgroundColor: colors.card,
+                      padding: 24,
+                      justifyContent: "space-between",
+                    }
+                  : { paddingHorizontal: padding, paddingTop: 12, paddingBottom: 24 }),
+              }}
             >
               <Text
                 accessibilityRole="header"
@@ -438,12 +455,21 @@ function ComputerWorkspace() {
               style={{
                 flexGrow: 1,
                 ...(wide
-                  ? { flex: 1.15, borderRadius: radius.panel }
-                  : { borderTopLeftRadius: radius.panel, borderTopRightRadius: radius.panel }),
+                  ? {
+                      flex: 1.15,
+                      borderRadius: radius.panel,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: colors.separator,
+                      padding: 24,
+                    }
+                  : {
+                      borderTopLeftRadius: radius.panel,
+                      borderTopRightRadius: radius.panel,
+                      paddingHorizontal: padding,
+                      paddingTop: 12,
+                      paddingBottom: bottom,
+                    }),
                 borderCurve: "continuous",
-                paddingHorizontal: padding,
-                paddingTop: 12,
-                paddingBottom: wide ? 20 : bottom,
                 backgroundColor: colors.card,
               }}
             >

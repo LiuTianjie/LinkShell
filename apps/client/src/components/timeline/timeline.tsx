@@ -419,12 +419,12 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       // An opened fold's steps hang off it: indented under its glyph, along a rule, so it's clear where the run ends.
       if (row.nested) {
         return (
-          <View style={{ paddingHorizontal: 16 }}>
+          <View style={{ paddingHorizontal: 16, width: "100%", maxWidth: 820, alignSelf: "center" }}>
             <View style={{ marginLeft: GLYPH / 2, paddingLeft: GLYPH / 2 + 4, paddingTop: row.gap, borderLeftWidth: 1.5, borderLeftColor: colors.separator }}>{content}</View>
           </View>
         );
       }
-      return <View style={{ paddingHorizontal: 16, paddingTop: row.gap }}>{content}</View>;
+      return <View style={{ paddingHorizontal: 16, paddingTop: row.gap, width: "100%", maxWidth: 820, alignSelf: "center" }}>{content}</View>;
     },
     [onFailedMessage, planId, turnActive, toggle, lastId],
   );
@@ -451,7 +451,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       keyboardDismissMode="interactive"
       keyboardShouldPersistTaps="handled"
       contentContainerStyle={{ paddingBottom: 12 }}
-      ListFooterComponent={activity ? <TurnActivity activity={activity} onLayout={toEnd} /> : null}
+      ListFooterComponent={activity ? <View style={{ width: "100%", maxWidth: 820, alignSelf: "center" }}><TurnActivity activity={activity} onLayout={toEnd} /></View> : null}
       ListHeaderComponent={
         earlier ? (
           <>
