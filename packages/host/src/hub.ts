@@ -136,13 +136,17 @@ export class SessionHub {
   private readonly branches = new Map<string, { at: number; branch: Promise<string | undefined> }>();
   private worktreeCache?: WorktreeRecord[];
   private authRefreshing?: Promise<void>;
+  private installationsRefreshing?: Promise<void>;
+  private lastInstallationRefreshAt = 0;
+  private readonly knownInstalled = new Set<string>();
   readonly previews: ComputerPreviews;
 
   readonly driverHost: DriverHost = {
     authChanged: (agent) => {
       const driver = this.drivers.get(agent); if (!driver) return;
-      void this.refreshAuth(driver).then(() => { const info = this.agents().find((entry) => entry.id === agent); if (info) for (const listener of this.agentListeners) listener(info); }).catch(() => {});
+      void this.refreshAuth(driver).then(() => this.emitAgentChanged(agent)).catch(() => {});
     },
+    statusChanged: (agent) => this.handleDriverStatusChanged(agent),
     agentSettings: (agent) => this.acpServices!.settings.settings(agent),
     loginTerminal: async (agent, launch) => {
       if (!this.acpServices) throw RpcError.app("not_supported", "终端登录不可用");
@@ -281,6 +285,7 @@ export class SessionHub {
       const work = (async () => {
         const status = await driver.start(this.driverHost);
         if (this.stopping || !status.installed) return;
+        this.knownInstalled.add(driver.id);
         await this.refreshAuth(driver);
         if (this.stopping || status.problem) return;
         const sessions = await driver.listSessions(100);
@@ -315,6 +320,7 @@ export class SessionHub {
 
   /** Re-lists recent sessions from every running agent. */
   async refreshDiscovery(limit = 50, timeoutMs = this.discoveryTimeoutMs): Promise<void> {
+    void this.refreshInstallationsIfStale(60_000);
     await Promise.all(
       [...this.drivers.values()].map(async (driver) => {
         if (this.stopping || this.warming.has(driver.id)) return;
@@ -629,6 +635,62 @@ export class SessionHub {
     return this.authRefreshing;
   }
 
+  /**
+   * Re-checks agent binary installations in the background (discovers newly installed agents
+   * and triggers quiescent hot-swaps for upgraded binaries without restarting the host).
+   */
+  refreshInstallationsIfStale(maxAgeMs = 30_000): Promise<void> {
+    if (this.stopping) return Promise.resolve();
+    if (this.installationsRefreshing) return this.installationsRefreshing;
+    if (Date.now() - this.lastInstallationRefreshAt < maxAgeMs) return Promise.resolve();
+    const candidates = [...this.drivers.values()].filter((driver) => !this.warming.has(driver.id) && typeof driver.refreshInstallation === "function");
+    if (candidates.length === 0) return Promise.resolve();
+    this.lastInstallationRefreshAt = Date.now();
+    this.installationsRefreshing = Promise.all(
+      candidates.map((driver) =>
+        withBulkheadTimeout(
+          driver.refreshInstallation!(),
+          Math.min(this.discoveryTimeoutMs, 20_000),
+          `${driver.id} installation check`,
+        ).catch((error: unknown) => {
+          if (!this.stopping) this.log(`[hub] ${driver.id} installation check failed: ${error instanceof Error ? error.message : String(error)}`);
+        }),
+      ),
+    )
+      .then(() => undefined)
+      .finally(() => {
+        this.installationsRefreshing = undefined;
+      });
+    return this.installationsRefreshing;
+  }
+
+  private emitAgentChanged(agent: string): void {
+    const info = this.agents().find((entry) => entry.id === agent);
+    if (info) for (const listener of this.agentListeners) listener(info);
+  }
+
+  private handleDriverStatusChanged(agent: string): void {
+    const driver = this.drivers.get(agent);
+    if (!driver || this.stopping) return;
+    const status = driver.status();
+    const becameInstalled = status.installed && !this.knownInstalled.has(agent);
+    if (status.installed) this.knownInstalled.add(agent);
+    this.emitAgentChanged(agent);
+    if (!becameInstalled) return;
+    void (async () => {
+      await this.refreshAuth(driver);
+      if (this.stopping) return;
+      this.emitAgentChanged(agent);
+      if (driver.status().problem) return;
+      const sessions = await driver.listSessions(100);
+      if (this.stopping) return;
+      for (const session of sessions) this.recordDiscovered(driver.id, session);
+      await this.refreshArchives(driver);
+    })().catch((error: unknown) => {
+      if (!this.stopping) this.log(`[hub] ${driver.id} post-discovery warm-up failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+
   private async refreshAuth(driver: AgentDriver): Promise<void> {
     if (!driver.authStatus) return;
     try {
@@ -785,7 +847,7 @@ export class SessionHub {
 
   /** What a new session of `agent` could run on (see `agents.models`): nothing from a driver that can't tell before a session exists. */
   async agentModels(agent: string, cwd?: string, model?: string): Promise<MethodResult<"agents.models">> {
-    const driver = this.requireDriver(agent);
+    const driver = await this.requireDriverFresh(agent);
     return (await driver.listModels?.(cwd, model)) ?? { models: [] };
   }
 
@@ -843,7 +905,7 @@ export class SessionHub {
     const cached = requestId ? this.recentCreates.get(requestId) : undefined;
     let sessionId = cached && this.findSession(cached.sessionId) ? cached.sessionId : undefined;
     if (!sessionId) {
-      const driver = this.requireDriver(input.agent);
+      const driver = await this.requireDriverFresh(input.agent);
       const config = Object.entries(input.config ?? {});
       if (config.length) {
         if (!driver.setConfig) throw RpcError.app("not_supported", `${driver.label} 不支持新会话设置`);
@@ -1914,6 +1976,14 @@ export class SessionHub {
   }
 
   // ── internals ──────────────────────────────────────────────────────
+
+  private async requireDriverFresh(agent: string): Promise<AgentDriver> {
+    const driver = this.drivers.get(agent);
+    if (driver && !driver.status().installed && !this.warming.has(driver.id) && driver.refreshInstallation) {
+      await driver.refreshInstallation({ force: true }).catch(() => false);
+    }
+    return this.requireDriver(agent);
+  }
 
   private requireDriver(agent: string): AgentDriver {
     const driver = this.drivers.get(agent);

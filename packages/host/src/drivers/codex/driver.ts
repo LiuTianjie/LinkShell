@@ -11,6 +11,8 @@ import { parseCodexAccountStatus, parseCodexLoginStatus, runStatusCommand } from
 import type { AgentDriver, DiscoveredSession, DriverHost, DriverStatus, ForkOptions, HistoryItem, LaunchSpec, SideOutput, SideRequest } from "../types.js";
 import { behaviorCapabilities, type DriverBehavior } from "../behavior.js";
 import { CodexAppServer, CodexSharedServer, findCodex, sharedServerSocket } from "./app-server.js";
+import { macAppCodexCandidates, windowsDesktopCodexCandidates } from "./installation.js";
+import { binaryFingerprint, candidateSignature, envWithLiveUserPaths } from "../binary-fingerprint.js";
 import {
   APPROVAL_METHODS,
   QUESTION_METHODS,
@@ -62,6 +64,8 @@ export interface CodexDriverOptions {
   confirmStartMs?: number;
   /** Optional backoff schedule (ms) for Unix socket reconnect retries while the self-hosted app-server child stays alive. */
   reconnectBackoffsMs?: readonly number[];
+  /** Minimum interval (ms) between periodic `--version` probes when binary metadata did not change; defaults to 30s. */
+  installCheckIntervalMs?: number;
 }
 
 /**
@@ -387,7 +391,15 @@ export class CodexDriver implements AgentDriver {
   private readonly resumeTimestampHold = new Map<string, { before: number; bumped: number }>();
   private readonly observeIntervalMs: number;
   private readonly releaseDelayMs: number;
+  private readonly installCheckIntervalMs: number;
   private readonly sharedSocketPath?: string;
+  private started = false;
+  private lastInstallCheckAt = 0;
+  private lastCandidateSignature?: string;
+  private installedRealPath?: string;
+  private pendingInstall?: { command: string; version: string; realPath?: string; signature?: string };
+  private installCheckInFlight?: Promise<boolean>;
+  private upgrading?: Promise<void>;
   readonly mcpApps = new CodexMcpApps({
     request: (method, params, threadId) => (threadId ? this.rpcFor(threadId, method, params) : this.rpc(method, params)),
     reach: (threadId) => (this.observed.has(threadId) ? "held" : this.attached.has(threadId) ? "joined" : "unloaded"),
@@ -400,26 +412,212 @@ export class CodexDriver implements AgentDriver {
     this.sharedSocketPath = options.sharedSocketPath === false ? undefined : (options.sharedSocketPath ?? sharedServerSocket(options.env));
     this.observeIntervalMs = options.observeIntervalMs ?? 2000;
     this.releaseDelayMs = options.releaseDelayMs ?? 30_000;
+    this.installCheckIntervalMs = options.installCheckIntervalMs ?? 30_000;
   }
 
   status(): DriverStatus {
     return this.current;
   }
 
+  private runtimeEnv(): NodeJS.ProcessEnv {
+    return envWithLiveUserPaths(this.options.env ?? process.env);
+  }
+
+  private candidateCommands(env: NodeJS.ProcessEnv): string[] {
+    if (this.options.command !== undefined) return [this.options.command];
+    const extra =
+      process.platform === "darwin"
+        ? macAppCodexCandidates(env.HOME)
+        : process.platform === "win32"
+          ? windowsDesktopCodexCandidates(env)
+          : [];
+    return ["codex", ...extra];
+  }
+
   async start(host: DriverHost): Promise<DriverStatus> {
     this.host = host;
+    this.started = true;
     this.stopped = false;
-    const installation = await findCodex(this.options.command, this.options.env);
+    this.pendingInstall = undefined;
+    const env = this.runtimeEnv();
+    this.lastCandidateSignature = candidateSignature(this.candidateCommands(env), env);
+    this.lastInstallCheckAt = Date.now();
+    const installation = await findCodex(this.options.command, env);
     if (!installation) {
       this.current = { installed: false };
       return this.current;
     }
     this.command = installation.command;
+    this.installedRealPath = binaryFingerprint(installation.command, env).realPath;
     // Not the user's own `codex` on PATH: an app's bundled copy, which may be another version.
     if (installation.command !== (this.options.command ?? "codex")) host.log(`[codex] using ${installation.command} (v${installation.version})`);
     this.current = { installed: true, version: installation.version };
     await this.boot();
     return this.current;
+  }
+
+  refreshInstallation(options?: { force?: boolean }): Promise<boolean> {
+    return this.maybeCheckInstallation(Boolean(options?.force), this.installCheckIntervalMs) ?? Promise.resolve(false);
+  }
+
+  /**
+   * Synchronous fast-path: returns `undefined` (zero microtask overhead) when the driver has not
+   * been started or neither disk metadata nor the probe cooldown require checking.
+   */
+  private maybeCheckInstallation(force: boolean, cooldownMs: number): Promise<boolean> | undefined {
+    if (!this.started || !this.host || this.stopped) return undefined;
+    if (this.upgrading) return this.upgrading.then(() => false);
+    if (this.installCheckInFlight) return this.installCheckInFlight;
+    const env = this.runtimeEnv();
+    const signature = candidateSignature(this.candidateCommands(env), env);
+    const signatureChanged = signature !== this.lastCandidateSignature;
+    const cooldownElapsed = Date.now() - this.lastInstallCheckAt >= cooldownMs;
+    if (!force && !signatureChanged && !cooldownElapsed) {
+      return this.pendingInstall ? this.applyPendingInstallIfQuiescent() : undefined;
+    }
+    const run = (async (): Promise<boolean> => {
+      this.lastInstallCheckAt = Date.now();
+      this.lastCandidateSignature = signature;
+      const installation = await findCodex(this.options.command, env);
+      if (this.stopped) return false;
+      if (!installation) {
+        // Do not tear down an active installation on transient ENOENT while an installer replaces files.
+        return false;
+      }
+      const realPath = binaryFingerprint(installation.command, env).realPath;
+      if (!this.current.installed) {
+        this.command = installation.command;
+        this.installedRealPath = realPath;
+        if (installation.command !== (this.options.command ?? "codex")) {
+          this.host?.log(`[codex] discovered ${installation.command} (v${installation.version})`);
+        } else {
+          this.host?.log(`[codex] discovered codex v${installation.version}`);
+        }
+        this.current = { installed: true, version: installation.version };
+        await this.boot();
+        if (!this.stopped) this.host?.statusChanged?.(this.id);
+        return true;
+      }
+      const changed =
+        installation.version !== this.current.version ||
+        installation.command !== this.command ||
+        (realPath !== undefined && this.installedRealPath !== undefined && realPath !== this.installedRealPath);
+      if (!changed) {
+        this.pendingInstall = undefined;
+        return false;
+      }
+      this.pendingInstall = { command: installation.command, version: installation.version, realPath, signature };
+      const applied = await this.applyPendingInstallIfQuiescent();
+      if (!applied) {
+        this.host?.log(
+          `[codex] detected codex v${installation.version} (running v${this.current.version ?? "unknown"}); deferring app-server restart until active turns finish`,
+        );
+      }
+      return applied;
+    })().finally(() => {
+      if (this.installCheckInFlight === run) this.installCheckInFlight = undefined;
+    });
+    this.installCheckInFlight = run;
+    return run;
+  }
+
+  private isQuiescent(): boolean {
+    if (this.stopped) return false;
+    if (this.startsInFlight.size > 0 || this.joining.size > 0 || this.permissionResumes.size > 0 || this.takingUp.size > 0) return false;
+    for (const [threadId, state] of this.threads) {
+      if (this.inShared.has(threadId)) continue;
+      if (state.activeTurnId) return false;
+    }
+    for (const pending of this.approvals.values()) {
+      if (!this.inShared.has(pending.threadId)) return false;
+    }
+    for (const side of this.sides.values()) {
+      if (!this.inShared.has(side.threadId)) return false;
+    }
+    for (const threadId of this.fresh) {
+      if (this.watching.has(threadId)) return false;
+    }
+    return true;
+  }
+
+  private maybeApplyPendingInstall(): void {
+    if (!this.pendingInstall || this.upgrading || !this.isQuiescent()) return;
+    void this.applyPendingInstallIfQuiescent().catch((error: unknown) => {
+      this.host?.log(`[codex] deferred app-server upgrade failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+
+  private async applyPendingInstallIfQuiescent(): Promise<boolean> {
+    if (!this.pendingInstall || !this.isQuiescent()) return false;
+    const next = this.pendingInstall;
+    await this.hotSwapServer(next);
+    return true;
+  }
+
+  private async hotSwapServer(next: { command: string; version: string; realPath?: string; signature?: string }): Promise<void> {
+    if (this.stopped) return;
+    if (this.upgrading) return this.upgrading;
+    const swap = (async () => {
+      const previousVersion = this.current.version;
+      const previousCommand = this.command;
+      this.host?.log(
+        `[codex] detected installation change (${previousCommand} v${previousVersion ?? "unknown"} -> ${next.command} v${next.version}); restarting app-server`,
+      );
+      // Snapshot currently viewed idle threads so their composer model pickers refresh after swap.
+      const toReattach = [...this.watching].filter((id) => !this.inShared.has(id) && !this.fresh.has(id) && this.attached.has(id));
+      if (this.restartTimer) {
+        clearTimeout(this.restartTimer);
+        this.restartTimer = undefined;
+      }
+      for (const timer of this.followRetries.values()) clearTimeout(timer);
+      this.followRetries.clear();
+      for (const timer of this.releases.values()) clearTimeout(timer);
+      this.releases.clear();
+
+      const oldServer = this.server;
+      this.server = undefined;
+      await oldServer?.stop();
+      if (this.stopped) return;
+
+      this.paginatedTurns.delete("own");
+      this.recencySortSupported = undefined;
+      this.clearModels();
+      this.skills.clear();
+      for (const threadId of [...this.attached]) {
+        if (this.inShared.has(threadId)) continue;
+        this.loseTasks(threadId);
+        this.attached.delete(threadId);
+        this.threads.delete(threadId);
+        this.host?.detached(this.id, threadId);
+      }
+      for (const threadId of [...this.observed.keys()]) {
+        this.stopObserving(threadId);
+        this.host?.detached(this.id, threadId);
+      }
+      this.startedHere.clear();
+      this.forkedHere.clear();
+      this.fresh.clear();
+      this.kept.clear();
+
+      this.command = next.command;
+      this.installedRealPath = next.realPath;
+      if (next.signature !== undefined) this.lastCandidateSignature = next.signature;
+      this.current = { installed: true, version: next.version };
+      this.pendingInstall = undefined;
+
+      await this.boot();
+      if (this.stopped) return;
+      this.host?.statusChanged?.(this.id);
+
+      for (const threadId of toReattach) {
+        if (this.stopped || !this.watching.has(threadId)) continue;
+        void this.host?.follow(this.id, threadId).catch(() => {});
+      }
+    })().finally(() => {
+      if (this.upgrading === swap) this.upgrading = undefined;
+    });
+    this.upgrading = swap;
+    return swap;
   }
 
   async authStatus(): Promise<AgentAuth> {
@@ -429,7 +627,7 @@ export class CodexDriver implements AgentDriver {
     } catch {
       // Older app-servers may not expose account/read. The CLI is advisory too.
     }
-    return parseCodexLoginStatus(await runStatusCommand(this.command, ["login", "status"], this.options.env));
+    return parseCodexLoginStatus(await runStatusCommand(this.command, ["login", "status"], this.runtimeEnv()));
   }
 
   async stop(): Promise<void> {
@@ -438,7 +636,9 @@ export class CodexDriver implements AgentDriver {
     this.attentionTimer = undefined;
     for (const timer of this.taskPolls.values()) clearTimeout(timer);
     this.taskPolls.clear();
+    this.started = false;
     this.stopped = true;
+    this.pendingInstall = undefined;
     this.clearModels();
     if (this.restartTimer) clearTimeout(this.restartTimer);
     for (const timer of this.followRetries.values()) clearTimeout(timer);
@@ -612,6 +812,8 @@ export class CodexDriver implements AgentDriver {
   }
 
   async createSession(options: { cwd: string; model?: string }): Promise<DiscoveredSession> {
+    const installCheck = this.maybeCheckInstallation(false, Math.min(this.installCheckIntervalMs, 10_000));
+    if (installCheck) await installCheck;
     const starting = this.rpc<{ thread: CodexThread; model?: string }>("thread/start", {
       cwd: options.cwd,
       model: options.model ?? null,
@@ -1934,6 +2136,8 @@ export class CodexDriver implements AgentDriver {
 
   /** Refresh when a client opens the picker; a long-running host must pick up models added since its first session. */
   async listModels(cwd?: string, model?: string): Promise<import("@linkshell/wire").MethodResult<"agents.models">> {
+    const installCheck = this.maybeCheckInstallation(false, Math.min(this.installCheckIntervalMs, 10_000));
+    if (installCheck) await installCheck;
     const [models, configured] = await Promise.all([this.loadModels(true, true), this.configuredSettings(cwd)]);
     const listed = newThreadModels(models, configured.model);
     const selected = model && listed.models.some((entry) => entry.value === model) ? model : undefined;
@@ -2119,6 +2323,7 @@ export class CodexDriver implements AgentDriver {
     pending.answer(pending.request.respond(optionId));
     this.host?.update(this.id, nativeId, { sessionUpdate: "ls_permission_resolved", requestId, optionId });
     if (optionId === "cancel") await this.cancel(nativeId).catch(() => {});
+    this.maybeApplyPendingInstall();
   }
 
   async answerQuestion(nativeId: string, requestId: string, answers: QuestionAnswer[]): Promise<void> {
@@ -2129,6 +2334,7 @@ export class CodexDriver implements AgentDriver {
     this.approvals.delete(requestId);
     pending.answer(pending.request.answer(answers));
     this.host?.update(this.id, nativeId, { sessionUpdate: "ls_permission_resolved", requestId, optionId: "answered", answers });
+    this.maybeApplyPendingInstall();
   }
 
   async desktopLaunch(args: string[], nativeId?: string): Promise<LaunchSpec> {
@@ -2155,7 +2361,7 @@ export class CodexDriver implements AgentDriver {
     const server = new CodexAppServer({
       socketPath: this.options.socketPath,
       command: this.command,
-      env: this.options.env,
+      env: this.runtimeEnv(),
       clientVersion: this.options.hostVersion,
       reconnectBackoffsMs: this.options.reconnectBackoffsMs,
       log: (message) => this.host?.log(message),
@@ -2247,7 +2453,7 @@ export class CodexDriver implements AgentDriver {
 
   /** Follows every thread already live in the app-server (e.g. opened in the TUI). */
   private async reattachLoaded(): Promise<void> {
-    const loaded = await this.rpc<{ data: string[] }>("thread/loaded/list", {}).catch(() => ({ data: [] }));
+    const loaded = (await this.server?.request<{ data: string[] }>("thread/loaded/list", {}).catch(() => ({ data: [] }))) ?? { data: [] };
     for (const threadId of loaded.data) {
       this.kept.add(threadId);
       this.follow(threadId);
@@ -2319,8 +2525,24 @@ export class CodexDriver implements AgentDriver {
     this.restartDelay = Math.min(this.restartDelay * 2, 30_000);
     this.restartTimer = setTimeout(() => {
       this.restartTimer = undefined;
-      void this.server?.stop().finally(() => {
-        if (!this.stopped) void this.boot();
+      void this.server?.stop().finally(async () => {
+        if (this.stopped) return;
+        const env = this.runtimeEnv();
+        const latest = await findCodex(this.options.command, env).catch(() => undefined);
+        if (this.stopped) return;
+        let versionChanged = false;
+        if (latest) {
+          versionChanged = latest.version !== this.current.version || latest.command !== this.command;
+          this.command = latest.command;
+          this.installedRealPath = binaryFingerprint(latest.command, env).realPath;
+          this.lastCandidateSignature = candidateSignature(this.candidateCommands(env), env);
+          this.lastInstallCheckAt = Date.now();
+          // Preserve `problem` until `boot()` actually reconnects so callers wait for the restarted server.
+          this.current = { ...this.current, installed: true, version: latest.version };
+          this.pendingInstall = undefined;
+        }
+        await this.boot();
+        if (!this.stopped && versionChanged) this.host?.statusChanged?.(this.id);
       });
     }, delay);
   }
@@ -2515,7 +2737,11 @@ export class CodexDriver implements AgentDriver {
       if (update.sessionUpdate !== "ls_turn") continue;
       this.resumeTimestampHold.delete(mapped.threadId);
       if (update.state === "started") this.fresh.delete(mapped.threadId);
-      else { void this.syncTasks(mapped.threadId); this.considerRelease(mapped.threadId); }
+      else {
+        void this.syncTasks(mapped.threadId);
+        this.considerRelease(mapped.threadId);
+        this.maybeApplyPendingInstall();
+      }
     }
   }
 
@@ -2671,8 +2897,9 @@ export class CodexDriver implements AgentDriver {
     if (this.toolTitles.size > 200) this.toolTitles.delete(this.toolTitles.keys().next().value!);
   }
 
-  private rpc<T = unknown>(method: string, params: unknown): Promise<T> {
-    if (!this.server) return Promise.reject(RpcError.app("agent_unavailable", "Codex 没有在运行"));
+  private async rpc<T = unknown>(method: string, params: unknown): Promise<T> {
+    if (this.upgrading) await this.upgrading;
+    if (!this.server) throw RpcError.app("agent_unavailable", "Codex 没有在运行");
     return this.server.request<T>(method, params);
   }
 

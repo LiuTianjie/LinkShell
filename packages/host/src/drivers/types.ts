@@ -94,6 +94,8 @@ export interface DriverHost {
   interaction?(agent: string, request: PendingPermissionSummary | { requestId: string; resolved: true }): void;
   loginTerminal?(agent: string, launch: LaunchSpec): Promise<{ terminalId: string; exited: Promise<number | null> }>;
   authChanged?(agent: string): void;
+  /** The driver's status (installed, version, problem) changed outside startup (e.g. hot-upgraded or newly discovered). */
+  statusChanged?(agent: string): void;
   /** Independent computer-use surface; never a conversation image. */
   preview?(agent: string, nativeId: string, frame: PreviewInput): void;
   /** A session was created or changed outside of any client request (e.g. in the desktop TUI). */
@@ -200,6 +202,12 @@ export interface AgentDriver {
   start(host: DriverHost): Promise<DriverStatus>;
   stop(): Promise<void>;
   status(): DriverStatus;
+  /**
+   * Checks whether the underlying CLI binary was installed or upgraded since this driver started.
+   * Restarts managed subprocesses transparently when quiescent, or defers until active turns finish.
+   * Returns true if the driver's installed state or running version changed.
+   */
+  refreshInstallation?(options?: { force?: boolean }): Promise<boolean>;
   /** The agent's own report of how it is logged in. Must not read or return secrets. */
   authStatus?(): Promise<AgentAuth>;
   acpInfo?(nativeId?: string): Promise<{ features: AcpFeatures; settings: AcpAgentSettings; interactions: PendingPermissionSummary[] }>;

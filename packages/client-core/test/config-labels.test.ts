@@ -115,9 +115,38 @@ describe("config labels formatter", () => {
     expect(isRiskyConfigValue("full-access")).toBe(true);
     expect(isRiskyConfigValue("bypassPermissions")).toBe(true);
     expect(isRiskyConfigValue("yolo")).toBe(true);
+    expect(isRiskyConfigValue("always-approve")).toBe(true);
+    expect(isRiskyConfigValue("always_approve")).toBe(true);
     expect(isRiskyConfigValue("turbo")).toBe(true);
     expect(isRiskyConfigValue("auto")).toBe(false);
     expect(isRiskyConfigValue("request-review")).toBe(false);
+
+    const grokMode: SessionConfigOption = {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      current: "default",
+      values: [
+        { value: "default", name: "Default" },
+        { value: "plan", name: "Plan" },
+        { value: "ask", name: "Ask" },
+        { value: "yolo", name: "Auto-Approve All" },
+      ],
+    };
+    expect(formatConfigValueLabel(grokMode, "default", "zh")).toBe("每次询问");
+    expect(formatConfigValueLabel(grokMode, "plan", "zh")).toBe("计划模式");
+    expect(formatConfigValueLabel(grokMode, "ask", "zh")).toBe("问答模式");
+    expect(formatConfigValueHint(grokMode, "ask", "zh")).toBe("只讨论和问答，不修改文件");
+    expect(formatConfigValueLabel(grokMode, "ask", "en")).toBe("Ask Mode");
+    expect(formatConfigValueLabel(grokMode, "yolo", "zh")).toBe("全部自动批准");
+    expect(formatConfigValueLabel({ ...grokMode, values: [{ value: "always-approve", name: "always-approve" }] }, "always-approve", "zh")).toBe("全部自动批准");
+    expect(
+      formatConfigValueLabel(
+        { id: "mode", name: "Mode", category: "mode", current: "ask", values: [{ value: "ask", name: "Ask" }, { value: "auto", name: "Auto" }] },
+        "ask",
+        "zh",
+      ),
+    ).toBe("每次询问");
 
     const agyMode: SessionConfigOption = {
       id: "mode",

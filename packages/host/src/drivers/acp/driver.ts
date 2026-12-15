@@ -41,6 +41,7 @@ import { AcpConnection, AcpProtocolError } from "./connection.js";
 import { acpBehavior } from "./behavior.js";
 import { behaviorCapabilities, type DriverBehavior } from "../behavior.js";
 import { mapAcpQuestions, questionMethod, type AcpQuestionRequest } from "./questions.js";
+import { binaryFingerprint, candidateSignature, envWithLiveUserPaths } from "../binary-fingerprint.js";
 import {
   AcpItemTracker,
   mapPermissionRequest,
@@ -54,8 +55,43 @@ import {
   type SourcedConfigOption,
 } from "./mapper.js";
 
-/** Permission modes whose point is not to be asked (Claude's bypass, Gemini's and Qwen's yolo, TRAE's bypass_permissions, AGY's turbo). */
-const NO_ASK_MODES = new Set(["bypassPermissions", "bypass_permissions", "yolo", "turbo"]);
+/** Permission modes whose point is not to be asked (Claude's bypass, Gemini's and Qwen's yolo, TRAE's bypass_permissions, AGY's turbo, Grok's always-approve). */
+const NO_ASK_MODES = new Set(["bypassPermissions", "bypass_permissions", "yolo", "turbo", "always-approve", "always_approve"]);
+
+const GROK_YOLO_MODE = "yolo";
+const GROK_DEFAULT_MODES: SessionConfigOption = {
+  id: "mode",
+  name: "Mode",
+  category: "mode",
+  current: "default",
+  values: [
+    { value: "default", name: "Default" },
+    { value: "plan", name: "Plan" },
+    { value: "ask", name: "Ask" },
+    { value: GROK_YOLO_MODE, name: "Auto-Approve All" },
+  ],
+};
+
+function withGrokYoloOption<T extends SessionConfigOption>(option: T): T {
+  if (option.category !== "mode") return option;
+  if (option.values.some((entry) => NO_ASK_MODES.has(entry.value))) return option;
+  return {
+    ...option,
+    values: [...option.values, { value: GROK_YOLO_MODE, name: "Auto-Approve All" }],
+  };
+}
+
+function pickAllowPermissionOption(options: { optionId: string; name: string; kind?: string }[]): string | undefined {
+  return (
+    options.find((entry) => entry.kind === "allow_always")?.optionId ??
+    options.find((entry) => entry.kind === "allow_once")?.optionId ??
+    options.find(
+      (entry) =>
+        !/reject|deny|cancel|decline/i.test(`${entry.optionId} ${entry.name}`) &&
+        /allow|approve|accept/i.test(`${entry.optionId} ${entry.name}`),
+    )?.optionId
+  );
+}
 
 export interface AcpLaunchCandidate {
   command: string;
@@ -246,6 +282,18 @@ export class AcpDriver implements AgentDriver {
   private reportedModels?: MethodResult<"agents.models">;
   /** The launch candidate found by `detectVersion` (primary spec by default). */
   protected resolvedLaunch?: AcpLaunchCandidate;
+  private started = false;
+  private lastInstallCheckAt = 0;
+  private lastInstallSignature?: string;
+  private installedRealPath?: string;
+  private pendingUpgrade?: { version: string; launch?: AcpLaunchCandidate; realPath?: string; signature?: string };
+  private installCheckInFlight?: Promise<boolean>;
+  private upgrading?: Promise<void>;
+  private readonly installCheckIntervalMs = 30_000;
+  /** Grok sessions opted into client-side always-approve (YOLO) mode; mirrored to durable session state. */
+  private readonly grokYoloSessions = new Set<string>();
+  /** True when Grok's ACP server natively reports its own no-ask mode in modes/configOptions. */
+  private grokNativeNoAskMode = false;
 
   constructor(
     protected readonly spec: AcpAgentSpec,
@@ -285,7 +333,22 @@ export class AcpDriver implements AgentDriver {
   }
 
   protected get env(): NodeJS.ProcessEnv {
-    return { ...(this.options.env ?? process.env), ...this.spec.env };
+    return { ...envWithLiveUserPaths(this.options.env ?? process.env), ...this.spec.env };
+  }
+
+  protected probeCandidates(): string[] {
+    if (this.spec.transport === "http" || this.spec.transport === "websocket") return [];
+    const candidates: AcpLaunchCandidate[] = [
+      { command: this.spec.command, args: this.spec.args, version: this.spec.version },
+      ...(this.spec.alternatives ?? []),
+    ];
+    return [...new Set(candidates.map((candidate) => (candidate.version ?? candidate).command).filter(Boolean))];
+  }
+
+  private resolvedBinaryRealPath(): string | undefined {
+    const launch = this.resolvedLaunch ?? this.spec;
+    const probeCommand = (launch.version ?? launch).command;
+    return probeCommand ? binaryFingerprint(probeCommand, this.env).realPath : undefined;
   }
 
   async authStatus(): Promise<AgentAuth> {
@@ -295,19 +358,153 @@ export class AcpDriver implements AgentDriver {
 
   async start(host: DriverHost): Promise<DriverStatus> {
     this.host = host;
+    this.started = true;
     this.stopped = false;
+    this.pendingUpgrade = undefined;
+    const probeCommands = this.probeCandidates();
+    this.lastInstallSignature = probeCommands.length ? candidateSignature(probeCommands, this.env) : undefined;
+    this.lastInstallCheckAt = Date.now();
     const version = await this.detectVersion();
     if (version === undefined) {
       this.current = { installed: false };
       return this.current;
     }
+    this.installedRealPath = this.resolvedBinaryRealPath();
     this.current = { installed: true, version: version || undefined };
     if (this.spec.discover) await this.ensureStarted();
     return this.current;
   }
 
+  refreshInstallation(options?: { force?: boolean }): Promise<boolean> {
+    return this.maybeCheckInstallation(Boolean(options?.force), this.installCheckIntervalMs) ?? Promise.resolve(false);
+  }
+
+  protected maybeCheckInstallation(force: boolean, cooldownMs: number): Promise<boolean> | undefined {
+    if (!this.started || !this.host || this.stopped) return undefined;
+    if (this.spec.transport === "http" || this.spec.transport === "websocket") return undefined;
+    if (this.upgrading) return this.upgrading.then(() => false);
+    if (this.installCheckInFlight) return this.installCheckInFlight;
+    const probeCommands = this.probeCandidates();
+    const signature = probeCommands.length ? candidateSignature(probeCommands, this.env) : undefined;
+    const signatureChanged = signature !== undefined && signature !== this.lastInstallSignature;
+    const cooldownElapsed = Date.now() - this.lastInstallCheckAt >= cooldownMs;
+    if (!force && !signatureChanged && !cooldownElapsed) {
+      return this.pendingUpgrade ? this.applyPendingUpgradeIfQuiescent() : undefined;
+    }
+    const run = (async (): Promise<boolean> => {
+      const previousLaunch = this.resolvedLaunch;
+      const previousCommand = (previousLaunch ?? this.spec).command;
+      const previousVersion = this.current.version;
+      this.lastInstallCheckAt = Date.now();
+      this.lastInstallSignature = signature;
+      const version = await this.detectVersion();
+      if (this.stopped) return false;
+      if (version === undefined) {
+        // Restore previous launch target and never tear down an installed driver on transient ENOENT during upgrade.
+        this.resolvedLaunch = previousLaunch;
+        return false;
+      }
+      const nextLaunch = this.resolvedLaunch;
+      const nextCommand = (nextLaunch ?? this.spec).command;
+      const nextRealPath = this.resolvedBinaryRealPath();
+      if (!this.current.installed) {
+        this.installedRealPath = nextRealPath;
+        this.current = { installed: true, version: version || undefined };
+        this.host?.log(`[${this.id}] discovered installation${version ? ` (v${version})` : ""}`);
+        if (this.spec.discover) await this.ensureStarted();
+        if (!this.stopped) this.host?.statusChanged?.(this.id);
+        return true;
+      }
+      const nextVersion = version || undefined;
+      const versionChanged = nextVersion !== undefined && nextVersion !== previousVersion;
+      const pathChanged =
+        nextCommand !== previousCommand ||
+        (nextRealPath !== undefined && this.installedRealPath !== undefined && nextRealPath !== this.installedRealPath);
+      if (!versionChanged && !pathChanged) {
+        this.pendingUpgrade = undefined;
+        return false;
+      }
+      this.pendingUpgrade = { version, launch: nextLaunch, realPath: nextRealPath, signature };
+      const applied = await this.applyPendingUpgradeIfQuiescent();
+      if (!applied) {
+        this.host?.log(
+          `[${this.id}] detected updated binary${nextVersion ? ` (v${nextVersion})` : ""}; deferring restart until active turns finish`,
+        );
+      }
+      return applied;
+    })().finally(() => {
+      if (this.installCheckInFlight === run) this.installCheckInFlight = undefined;
+    });
+    this.installCheckInFlight = run;
+    return run;
+  }
+
+  protected isHotSwapSafe(): boolean {
+    if (this.stopped || this.booting || this.interactions.size > 0) return false;
+    for (const state of this.sessions.values()) {
+      if (state.turnActive || state.permissions.size > 0 || state.questions.size > 0) return false;
+    }
+    return true;
+  }
+
+  protected maybeApplyPendingUpgrade(): void {
+    if (!this.pendingUpgrade || this.upgrading || !this.isHotSwapSafe()) return;
+    void this.applyPendingUpgradeIfQuiescent().catch((error: unknown) => {
+      this.host?.log(`[${this.id}] deferred upgrade restart failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+
+  private async applyPendingUpgradeIfQuiescent(): Promise<boolean> {
+    if (!this.pendingUpgrade || !this.isHotSwapSafe()) return false;
+    const next = this.pendingUpgrade;
+    if (this.upgrading) {
+      await this.upgrading;
+      return false;
+    }
+    const swap = (async () => {
+      this.host?.log(
+        `[${this.id}] detected installation change (v${this.current.version ?? "unknown"} -> v${next.version || "unknown"}); restarting managed process`,
+      );
+      this.pendingUpgrade = undefined;
+      this.resolvedLaunch = next.launch ?? this.resolvedLaunch;
+      this.installedRealPath = next.realPath;
+      if (next.signature !== undefined) this.lastInstallSignature = next.signature;
+      this.current = { installed: true, version: next.version || undefined };
+      this.protocolError = undefined;
+      this.reportedModels = undefined;
+      await this.resetManagedConnectionForUpgrade();
+      if (!this.stopped) this.host?.statusChanged?.(this.id);
+    })().finally(() => {
+      if (this.upgrading === swap) this.upgrading = undefined;
+    });
+    this.upgrading = swap;
+    await swap;
+    return true;
+  }
+
+  protected async resetManagedConnectionForUpgrade(): Promise<void> {
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = undefined;
+    }
+    if (this.connection) {
+      const old = this.connection;
+      this.connection = undefined;
+      await old.stop();
+      for (const [id, state] of this.sessions) {
+        if (!state.loaded) continue;
+        state.loaded = false;
+        this.host?.detached(this.id, id);
+      }
+    }
+    if (!this.stopped && this.spec.discover) await this.ensureStarted();
+  }
+
   async stop(): Promise<void> {
+    this.started = false;
     this.stopped = true;
+    this.pendingUpgrade = undefined;
+    this.grokYoloSessions.clear();
     this.protocolError = undefined;
     if (this.restartTimer) clearTimeout(this.restartTimer);
     for (const state of this.sessions.values()) {
@@ -563,7 +760,13 @@ export class AcpDriver implements AgentDriver {
    * an agent that hasn't had a session here has none to offer.
    */
   async listModels(): Promise<MethodResult<"agents.models">> {
-    return this.knownModels() ?? { models: [] };
+    const known = this.knownModels();
+    if (!known) return { models: [] };
+    if (this.id !== "grok") return known;
+    const baseConfig = (known.config ?? []).map((entry) => withGrokYoloOption(entry));
+    const hasMode = baseConfig.some((entry) => entry.category === "mode");
+    const config = hasMode ? baseConfig : [...baseConfig, GROK_DEFAULT_MODES];
+    return { ...known, ...(config.length ? { config } : {}) };
   }
 
   protected noteCapabilities(config: SessionConfigOption[]): void {
@@ -617,6 +820,8 @@ export class AcpDriver implements AgentDriver {
   }
 
   async createSession(options: { cwd: string; model?: string }): Promise<DiscoveredSession> {
+    const installCheck = this.maybeCheckInstallation(false, Math.min(this.installCheckIntervalMs, 10_000));
+    if (installCheck) await installCheck;
     await this.ensureStarted();
     if (this.connection?.capabilities.sessions === false) throw RpcError.app("not_supported", "这个 ACP Agent 不支持会话，可在文件中使用编辑建议");
     let response: { sessionId: string } & Record<string, unknown>;
@@ -905,6 +1110,37 @@ export class AcpDriver implements AgentDriver {
     owner!.state.permissions.delete(requestId);
     pending.resolve({ outcome: { outcome: "selected", optionId } });
     this.publish(owner!.id, { sessionUpdate: "ls_permission_resolved", requestId, optionId });
+    this.maybeApplyPendingUpgrade();
+  }
+
+  private isGrokYolo(nativeId: string): boolean {
+    if (this.id !== "grok") return false;
+    if (this.grokYoloSessions.has(nativeId)) return true;
+    const persisted = this.host?.state(this.id, nativeId).get("yolo");
+    if (persisted === "1") {
+      this.grokYoloSessions.add(nativeId);
+      return true;
+    }
+    return false;
+  }
+
+  private setGrokYolo(nativeId: string, enabled: boolean): void {
+    if (this.id !== "grok") return;
+    if (enabled) this.grokYoloSessions.add(nativeId);
+    else this.grokYoloSessions.delete(nativeId);
+    this.host?.state(this.id, nativeId).set("yolo", enabled ? "1" : "");
+  }
+
+  private approvePendingGrokPermissions(nativeId: string): void {
+    const state = this.sessions.get(nativeId);
+    if (!state) return;
+    for (const [requestId, pending] of [...state.permissions]) {
+      const optionId = pickAllowPermissionOption(pending.options);
+      if (!optionId) continue;
+      state.permissions.delete(requestId);
+      pending.resolve({ outcome: { outcome: "selected", optionId } });
+      this.publish(nativeId, { sessionUpdate: "ls_permission_resolved", requestId, optionId });
+    }
   }
 
   async setConfig(nativeId: string, optionId: string, value: string): Promise<void> {
@@ -912,6 +1148,27 @@ export class AcpDriver implements AgentDriver {
     const option = state?.config.find((entry) => entry.id === optionId);
     if (!state || !option) throw RpcError.app("not_found", `未知设置项：${optionId}`);
     if (!option.values.some((entry) => entry.value === value)) throw RpcError.app("invalid_params", `未知取值：${value}`);
+    if (this.id === "grok" && option.category === "mode" && !this.grokNativeNoAskMode) {
+      if (value === GROK_YOLO_MODE) {
+        const previousMode = option.current;
+        this.setGrokYolo(nativeId, true);
+        // Leave read-only modes (plan / ask) so tool calls actually execute under auto-approve.
+        if (previousMode !== "default" && previousMode !== GROK_YOLO_MODE) {
+          if (option.source === "modes") {
+            await this.rpc("session/set_mode", { sessionId: nativeId, modeId: "default" }).catch(() => {});
+          } else {
+            await this.rpc("session/set_config_option", { sessionId: nativeId, configId: optionId, value: "default" }).catch(() => {});
+          }
+        }
+        this.approvePendingGrokPermissions(nativeId);
+        option.current = GROK_YOLO_MODE;
+        this.emitConfig(nativeId, state);
+        return;
+      }
+      if (this.isGrokYolo(nativeId)) {
+        this.setGrokYolo(nativeId, false);
+      }
+    }
     // Modes and legacy model lists predate configOptions and have their own methods.
     if (option.source === "modes") {
       const revision = state.modeRevision;
@@ -1035,15 +1292,39 @@ export class AcpDriver implements AgentDriver {
     return this.connectionForSession(sessionId);
   }
 
-  protected normalizeSessionConfig(_nativeId: string, config: SourcedConfigOption[]): SourcedConfigOption[] {
-    return config;
+  protected normalizeSessionConfig(nativeId: string, config: SourcedConfigOption[]): SourcedConfigOption[] {
+    if (this.id !== "grok") return config;
+    let hasMode = false;
+    const yolo = this.isGrokYolo(nativeId);
+    const next = config.map((option) => {
+      if (option.category !== "mode") return option;
+      hasMode = true;
+      const nativeNoAsk = option.values.some((entry) => NO_ASK_MODES.has(entry.value) && entry.value !== GROK_YOLO_MODE);
+      if (nativeNoAsk) this.grokNativeNoAskMode = true;
+      const augmented = withGrokYoloOption(option);
+      if (yolo && !this.grokNativeNoAskMode && (augmented.current === "default" || augmented.current === GROK_YOLO_MODE)) {
+        return { ...augmented, current: GROK_YOLO_MODE };
+      }
+      return augmented;
+    });
+    if (!hasMode) {
+      next.push({
+        ...GROK_DEFAULT_MODES,
+        current: yolo ? GROK_YOLO_MODE : "default",
+        source: "modes",
+      });
+    }
+    return next;
   }
 
   protected autoPermissionOption(
-    _sessionId: string,
-    _options: { optionId: string; name: string; kind?: string }[],
+    sessionId: string,
+    options: { optionId: string; name: string; kind?: string }[],
     _params: unknown,
   ): string | undefined {
+    if (this.id === "grok" && this.isGrokYolo(sessionId)) {
+      return pickAllowPermissionOption(options);
+    }
     return undefined;
   }
 
@@ -1405,6 +1686,9 @@ export class AcpDriver implements AgentDriver {
     if (state?.turnActive && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) state.toolCalls.add(update.toolCallId);
     if (update.sessionUpdate === "current_mode_update" && state) {
       const mode = state.config.find((option) => option.category === "mode");
+      if (this.id === "grok" && !this.grokNativeNoAskMode && this.isGrokYolo(sessionId) && update.currentModeId !== "default" && update.currentModeId !== GROK_YOLO_MODE) {
+        this.setGrokYolo(sessionId, false);
+      }
       if (mode) { mode.current = update.currentModeId; state.modeRevision += 1; }
       state.config = this.normalizeSessionConfig(sessionId, state.config);
       const normalizedMode = state.config.find((option) => option.category === "mode");
@@ -1673,6 +1957,7 @@ export class AcpDriver implements AgentDriver {
     this.cancelPermissions(state);
     this.emit(nativeId, { sessionUpdate: "ls_turn", state: "ended", stopReason });
     this.onTurnFinished(nativeId, state);
+    this.maybeApplyPendingUpgrade();
     const next = state.queue.shift();
     if (next) this.reportQueue(nativeId, state);
     if (next && state.loaded) this.startTurn(nativeId, state, next.content, next.clientMessageId, next.context);

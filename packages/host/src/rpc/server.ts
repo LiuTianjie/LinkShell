@@ -464,8 +464,11 @@ export class HostRpcServer {
           const info = options.machineInfo();
           return { machineId: info.machineId, hostname: info.hostname, platform: info.platform, hostVersion: info.hostVersion, agents: [], locked: true };
         }
-        // Lightweight heartbeat probes pass `{ ping: true }` so they don't spawn auth subprocesses.
-        if (!(params as { ping?: boolean })?.ping) void hub.refreshAuthIfStale();
+        // Lightweight heartbeat probes pass `{ ping: true }` so they don't spawn auth or install-probe subprocesses.
+        if (!(params as { ping?: boolean })?.ping) {
+          void hub.refreshAuthIfStale();
+          void hub.refreshInstallationsIfStale();
+        }
         return options.machineInfo();
       },
       "machine.artwork": async ({ id }: P<"machine.artwork">) => {

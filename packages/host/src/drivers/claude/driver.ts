@@ -292,6 +292,7 @@ export class ClaudeDriver extends AcpDriver {
     const claudeCommand = options.claudeCommand ?? "claude";
     const adapter = options.adapter ?? defaultAdapter();
     const claudePath = resolveExecutable(claudeCommand, env);
+    const resolvedRef = { path: claudePath };
     const adapterMissing = !adapter;
     super(
       {
@@ -306,12 +307,13 @@ export class ClaudeDriver extends AcpDriver {
         // and remote turns read and write the same transcript format.
         env: claudePath ? { CLAUDE_CODE_EXECUTABLE: claudePath } : {},
         authStatus: async (runEnv) =>
-          parseClaudeAuthStatus(await runStatusCommand(claudePath ?? claudeCommand, ["auth", "status", "--json"], runEnv)),
+          parseClaudeAuthStatus(await runStatusCommand(resolvedRef.path ?? claudeCommand, ["auth", "status", "--json"], runEnv)),
       },
       { env: options.env, hostVersion: options.hostVersion },
     );
     this.claudeCommand = claudeCommand;
     this.claudePath = claudePath;
+    this.resolvedRef = resolvedRef;
     this.configDir = claudeConfigDir(env);
     this.transcriptIndex = new ClaudeTranscriptIndex(this.configDir);
     this.appSessions = new ClaudeAppSessions(options.appSessionRoots ?? claudeAppSessionRoots(env), (ids) => this.host?.nativeRecordsChanged?.(this.id, ids));
@@ -322,6 +324,7 @@ export class ClaudeDriver extends AcpDriver {
   }
 
   private readonly adapterMissing: boolean;
+  private readonly resolvedRef: { path?: string };
   /** MCP tools with pages (StupidMirror, Figma), through the host's own connection to the user's servers. */
   readonly mcpApps: ClaudeMcpApps = new ClaudeMcpApps({
     env: () => this.env,
@@ -345,6 +348,28 @@ export class ClaudeDriver extends AcpDriver {
   private readonly attentionRefreshes = new Set<string>();
   private tickHolders?: Map<string, SessionHolder[]>;
   private tickPsLines?: string[];
+
+  protected override get env(): NodeJS.ProcessEnv {
+    const base = super.env;
+    return this.claudePath ? { ...base, CLAUDE_CODE_EXECUTABLE: this.claudePath } : base;
+  }
+
+  protected override probeCandidates(): string[] {
+    return [this.claudeCommand];
+  }
+
+  protected override async detectVersion(): Promise<string | undefined> {
+    const latestPath = resolveExecutable(this.claudeCommand, super.env);
+    this.claudePath = latestPath;
+    this.resolvedRef.path = latestPath;
+    this.spec.version = { command: latestPath ?? this.claudeCommand, args: ["--version"] };
+    return super.detectVersion();
+  }
+
+  override refreshInstallation(options?: { force?: boolean }): Promise<boolean> {
+    if (this.adapterMissing) return Promise.resolve(false);
+    return super.refreshInstallation(options);
+  }
 
   override async start(host: import("../types.js").DriverHost) {
     if (!this.adapterMissing) return super.start(host);

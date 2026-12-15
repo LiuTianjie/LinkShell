@@ -54,6 +54,8 @@ const GENERIC_VALUE_LABELS: Record<string, Copy> = {
   "auto edit": { zh: "自动编辑", en: "Auto Edit", ja: "自動編集" },
   autoedit: { zh: "自动编辑", en: "Auto Edit", ja: "自動編集" },
   yolo: { zh: "全部自动批准", en: "Auto-Approve All", ja: "すべて自動承認" },
+  "always-approve": { zh: "全部自动批准", en: "Always Approve", ja: "常に自動承認" },
+  always_approve: { zh: "全部自动批准", en: "Always Approve", ja: "常に自動承認" },
   turbo: { zh: "Turbo", en: "Turbo", ja: "Turbo" },
 };
 
@@ -132,6 +134,22 @@ const SCOPED_VALUE_LABELS: Record<string, Record<string, ScopedLabelEntry>> = {
     },
     yolo: {
       name: { zh: "全部自动批准", en: "Auto-Approve All", ja: "すべて自動承認" },
+      hint: {
+        zh: "所有操作都不再询问",
+        en: "Approve all actions without asking",
+        ja: "すべての操作を確認なしで承認します",
+      },
+    },
+    "always-approve": {
+      name: { zh: "全部自动批准", en: "Always Approve", ja: "常に自動承認" },
+      hint: {
+        zh: "所有操作都不再询问",
+        en: "Approve all actions without asking",
+        ja: "すべての操作を確認なしで承認します",
+      },
+    },
+    always_approve: {
+      name: { zh: "全部自动批准", en: "Always Approve", ja: "常に自動承認" },
       hint: {
         zh: "所有操作都不再询问",
         en: "Approve all actions without asking",
@@ -266,11 +284,25 @@ export function formatOptionValueName(raw: string, locale: Locale = "zh"): strin
   return displayModelName(raw);
 }
 
+/** Read-only Q&A mode (`ask`) when paired with `default` (Cursor / Grok: default + plan + ask). */
+const ASK_QA_MODE_LABEL: ScopedLabelEntry = {
+  name: { zh: "问答模式", en: "Ask Mode", ja: "質問モード" },
+  hint: {
+    zh: "只讨论和问答，不修改文件",
+    en: "Answer questions without modifying files",
+    ja: "ファイルを変更せず質問に答えます",
+  },
+};
+
 function resolveScopedLabel(
-  option: Pick<SessionConfigOption, "id" | "category">,
+  option: Pick<SessionConfigOption, "id" | "category" | "values">,
   valueKey: string,
 ): ScopedLabelEntry | undefined {
   const scopeKey = option.id.trim().toLowerCase();
+  const isModeScope = scopeKey === "mode" || option.category === "mode";
+  if (isModeScope && valueKey === "ask" && option.values.some((entry) => entry.value.trim().toLowerCase() === "default")) {
+    return ASK_QA_MODE_LABEL;
+  }
   if (scopeKey in SCOPED_VALUE_LABELS) {
     return SCOPED_VALUE_LABELS[scopeKey]?.[valueKey];
   }
@@ -388,5 +420,13 @@ export function formatComposerConfigSummary(
 
 /** True when a permission mode bypasses approval prompts and warrants warning styling. */
 export function isRiskyConfigValue(value: string): boolean {
-  return value === "full-access" || value === "bypassPermissions" || value === "dontAsk" || value === "yolo" || value === "turbo";
+  return (
+    value === "full-access" ||
+    value === "bypassPermissions" ||
+    value === "dontAsk" ||
+    value === "yolo" ||
+    value === "always-approve" ||
+    value === "always_approve" ||
+    value === "turbo"
+  );
 }
