@@ -27,6 +27,7 @@ import {
   isHtmlPath,
   isSameFileRevision,
   normalizeMarkdownForDisplay,
+  normalizeMathDelimiters,
   readFileAtLine,
   slugifyMarkdownHeading,
   staticHtmlPreview,
@@ -50,6 +51,7 @@ import {
   grammarForPath,
   useHighlight,
 } from "../../core/markdown-shiki";
+import { useMathPlugins } from "../../core/markdown-math";
 import {
   Badge,
   Button,
@@ -537,6 +539,14 @@ export function FileViewerTabPanel({
         : "source",
   );
   const html = useMemo(() => loadedFile?.kind === "text" && isHtmlPath(loadedFile.path) && markdownMode === "preview" ? staticHtmlPreview(loadedFile.text) : undefined, [loadedFile, markdownMode]);
+  const previewMarkdown = useMemo(
+    () =>
+      loadedFile?.kind === "text" && isMarkdownPath(loadedFile.path) && markdownMode === "preview"
+        ? normalizeMathDelimiters(normalizeMarkdownForDisplay(loadedFile.text))
+        : undefined,
+    [loadedFile, markdownMode],
+  );
+  const previewMathPlugins = useMathPlugins(Boolean(previewMarkdown?.includes("$$")));
   const [editing, setEditing] = useState(false);
   const [draftText, setDraftText] = useState("");
   const [saving, setSaving] = useState(false);
@@ -2050,7 +2060,8 @@ export function FileViewerTabPanel({
           <div ref={markdownBodyRef} className="inspector-markdown-body ls-markdown">
             {loadMoreBanner}
             <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
+              remarkPlugins={previewMathPlugins ? previewMathPlugins.remarkPlugins : [remarkGfm]}
+              rehypePlugins={previewMathPlugins ? previewMathPlugins.rehypePlugins : undefined}
               skipHtml
               urlTransform={safeMarkdownUrlTransform}
               components={{
@@ -2194,7 +2205,7 @@ export function FileViewerTabPanel({
                 },
               }}
             >
-              {normalizeMarkdownForDisplay(loadedFile.text)}
+              {previewMarkdown ?? ""}
             </ReactMarkdown>
             <Dialog
               open={Boolean(lightboxImage)}

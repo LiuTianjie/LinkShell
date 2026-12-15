@@ -510,6 +510,7 @@ export function markdownBlocks(text: string): string[] {
   const blocks: string[] = [];
   let current: string[] = [];
   let fence: { char: string; length: number } | undefined;
+  let mathBlock: "$$" | "\\[" | undefined;
   const joined = (line: string | undefined) =>
     Boolean(
       line &&
@@ -517,19 +518,35 @@ export function markdownBlocks(text: string): string[] {
     );
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]!;
-    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    if (marker) {
-      if (!fence) fence = { char: marker[0]!, length: marker.length };
-      else if (
-        marker[0] === fence.char &&
-        marker.length >= fence.length &&
-        /^ {0,3}[`~]+\s*$/.test(line)
-      ) {
-        fence = undefined;
+    const trimmed = line.trim();
+    if (!mathBlock) {
+      const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+      if (marker) {
+        if (!fence) fence = { char: marker[0]!, length: marker.length };
+        else if (
+          marker[0] === fence.char &&
+          marker.length >= fence.length &&
+          /^ {0,3}[`~]+\s*$/.test(line)
+        ) {
+          fence = undefined;
+        }
+      }
+    }
+    if (!fence) {
+      if (!mathBlock) {
+        if (trimmed === "$$" || (trimmed.startsWith("$$") && !trimmed.slice(2).includes("$$"))) {
+          mathBlock = "$$";
+        } else if (trimmed.startsWith("\\[") && !trimmed.includes("\\]")) {
+          mathBlock = "\\[";
+        }
+      } else if (mathBlock === "$$" && (trimmed === "$$" || trimmed.endsWith("$$"))) {
+        mathBlock = undefined;
+      } else if (mathBlock === "\\[" && trimmed.includes("\\]")) {
+        mathBlock = undefined;
       }
     }
     current.push(line);
-    if (fence || line.trim() !== "" || index === lines.length - 1) continue;
+    if (fence || mathBlock || line.trim() !== "" || index === lines.length - 1) continue;
     let before: string | undefined;
     for (let i = current.length - 1; i >= 0; i--) {
       if (current[i]!.trim() !== "") {

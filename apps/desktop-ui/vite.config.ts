@@ -17,6 +17,13 @@ export default defineConfig({
           if (id.includes("/@xterm/")) return "terminal";
           if (id.includes("/shiki/") || id.includes("/@shikijs/")) return "shiki";
           if (
+            /node_modules.*(katex|remark-math|rehype-katex|micromark-extension-math|mdast-util-math)/.test(
+              id,
+            )
+          ) {
+            return "math";
+          }
+          if (
             /node_modules.*(remark-|rehype-|micromark|mdast-|hast-|react-markdown|unified)/.test(
               id,
             )

@@ -810,6 +810,24 @@
     margin-block-end: 0;
   }
 
+  .ls-markdown .katex {
+    font-size: 1.04em;
+    color: var(--ls-fg);
+  }
+
+  .ls-markdown .katex-display {
+    margin-block: 12px;
+    padding-block: 4px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    max-inline-size: 100%;
+    scrollbar-width: thin;
+  }
+
+  .ls-markdown .katex-display > .katex {
+    white-space: nowrap;
+  }
+
   .ls-markdown h1,
   .ls-markdown h2,
   .ls-markdown h3,

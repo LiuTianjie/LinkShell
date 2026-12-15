@@ -11,15 +11,17 @@ import {
 } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { HostImageCache, normalizeMarkdownForDisplay } from "@linkshell/client-core";
+import { HostImageCache, normalizeMarkdownForDisplay, normalizeMathDelimiters } from "@linkshell/client-core";
 import { openExternalUrl } from "@/bridge/desktop-bridge";
 import {
   engine,
   markdownBlocks,
   renderHighlightedTokens,
   useHighlight,
+  useMathPlugins,
   useSmoothText,
   type Connection,
+  type MathPluginBundle,
 } from "@/core";
 import { CopyButton } from "@/primitives";
 import {
@@ -299,6 +301,7 @@ export function MarkdownImage({
 interface MarkdownBlockProps {
   block: string;
   streaming: boolean;
+  mathPlugins: MathPluginBundle | null;
   computerKey?: string;
   connection?: Connection;
   sessionId?: string;
@@ -310,6 +313,7 @@ interface MarkdownBlockProps {
 const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
   block,
   streaming,
+  mathPlugins,
   computerKey,
   connection,
   sessionId,
@@ -464,9 +468,12 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
     [computerKey, connection, cwd, onOpenImage, searchQuery, sessionId, streaming],
   );
 
+  const useMath = Boolean(mathPlugins && block.includes("$$"));
+
   return (
     <ReactMarkdown
-      remarkPlugins={REMARK_PLUGINS}
+      remarkPlugins={useMath ? mathPlugins!.remarkPlugins : REMARK_PLUGINS}
+      rehypePlugins={useMath ? mathPlugins!.rehypePlugins : undefined}
       urlTransform={safeMarkdownUrlTransform}
       components={components}
     >
@@ -497,7 +504,11 @@ export function MarkdownView({
   onOpenImage,
 }: MarkdownViewProps) {
   const smoothed = useSmoothText(text, streaming);
-  const normalized = useMemo(() => normalizeMarkdownForDisplay(smoothed), [smoothed]);
+  const normalized = useMemo(
+    () => normalizeMathDelimiters(normalizeMarkdownForDisplay(smoothed)),
+    [smoothed],
+  );
+  const mathPlugins = useMathPlugins(normalized.includes("$$"));
   const blocks = useMemo(() => markdownBlocks(normalized), [normalized]);
 
   if (!smoothed) return null;
@@ -511,6 +522,7 @@ export function MarkdownView({
             key={index}
             block={block}
             streaming={streaming && isTail}
+            mathPlugins={block.includes("$$") ? mathPlugins : null}
             computerKey={computerKey}
             connection={connection}
             sessionId={sessionId}

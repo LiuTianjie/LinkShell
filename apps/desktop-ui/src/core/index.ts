@@ -14,6 +14,7 @@ export * from "./agent-models";
 export * from "./composer-draft";
 export * from "./attachments";
 export * from "./markdown-shiki";
+export * from "./markdown-math";
 export * from "./line-diff";
 export * from "./code-font";
 export * from "./terminal-replay";

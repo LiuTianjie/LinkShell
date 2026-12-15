@@ -1,10 +1,17 @@
-import { normalizeMarkdownForDisplay, splitMarkdownImages } from "@linkshell/client-core";
+import {
+  normalizeMarkdownForDisplay,
+  replaceInlineMathWithUnicode,
+  splitMarkdownDisplayMath,
+  splitMarkdownImages,
+  type MarkdownSegment,
+} from "@linkshell/client-core";
 import { memo, useMemo } from "react";
 import { Platform, View, useColorScheme } from "react-native";
 import { openLink, useLinkBase } from "@/lib/links";
 import { EnrichedMarkdownText, type MarkdownStyle, type TextContextMenuItem, type TextSelectionMenuConfig } from "react-native-enriched-markdown";
 import { palette, type Palette } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
+import { MathBlock } from "./math-block";
 import { MarkdownImage } from "./timeline/attachments";
 
 function markdownStyle(p: Palette, dark: boolean, variant: "chat" | "thought"): MarkdownStyle {
@@ -90,10 +97,20 @@ export const Markdown = memo(function Markdown({
   menu?: TextContextMenuItem[];
 }) {
   const dark = useColorScheme() === "dark";
+  const colors = dark ? palette.dark : palette.light;
   const base = useLinkBase();
-  const style = useMemo(() => markdownStyle(dark ? palette.dark : palette.light, dark, variant), [dark, variant]);
-  const segments = useMemo(() => splitMarkdownImages(normalizeMarkdownForDisplay(text)), [text]);
-  const selectionColor = dark ? palette.dark.accent : palette.light.accent;
+  const style = useMemo(() => markdownStyle(colors, dark, variant), [colors, dark, variant]);
+  const segments = useMemo((): Array<MarkdownSegment | { kind: "math"; tex: string }> => {
+    const normalized = normalizeMarkdownForDisplay(text);
+    const mathSegments = splitMarkdownDisplayMath(normalized);
+    const out: Array<MarkdownSegment | { kind: "math"; tex: string }> = [];
+    for (const seg of mathSegments) {
+      if (seg.kind === "math") out.push(seg);
+      else out.push(...splitMarkdownImages(replaceInlineMathWithUnicode(seg.text)));
+    }
+    return out;
+  }, [text]);
+  const selectionColor = colors.accent;
 
   if (segments.length === 1 && segments[0]!.kind === "markdown") {
     return (
@@ -118,6 +135,8 @@ export const Markdown = memo(function Markdown({
       {segments.map((segment, index) =>
         segment.kind === "image" ? (
           <MarkdownImage key={`img:${index}:${segment.url}`} url={segment.url} alt={segment.alt} />
+        ) : segment.kind === "math" ? (
+          <MathBlock key={`math:${index}`} tex={segment.tex} colors={colors} compact={variant === "thought"} />
         ) : (
           <EnrichedMarkdownText
             key={`md:${index}`}
