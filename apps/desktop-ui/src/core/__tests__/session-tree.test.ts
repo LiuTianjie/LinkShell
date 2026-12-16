@@ -447,4 +447,70 @@ describe("consolidateProjectRoot & desktopSessionTree smart root consolidation",
       "mini-s-old",
     ]);
   });
+
+  it("never lets non-standard $HOME directories swallow child projects when homeDir is provided", () => {
+    const projects: ProjectSummary[] = [
+      makeProject("/data/firowang", { createdAt: 4_000, sessionCount: 2 }),
+      makeProject("/data/firowang/pubgm_all", { createdAt: 3_500, sessionCount: 5 }),
+      makeProject("/data/firowang/pubgm_all/server", { createdAt: 3_400, sessionCount: 2 }),
+      makeProject("/data/firowang/pubgm_all/runs/20261216-eval/01", { createdAt: 3_300, sessionCount: 1 }),
+      makeProject("/data/firowang/projects", { createdAt: 3_200, sessionCount: 1 }),
+      makeProject("/data/firowang/projects/alpha", { createdAt: 3_100, sessionCount: 3 }),
+    ];
+    const sessions: SessionSummary[] = [
+      makeSession("home-s1", "/data/firowang", 4_000),
+      makeSession("pubgm-s1", "/data/firowang/pubgm_all", 3_500),
+      makeSession("pubgm-sub", "/data/firowang/pubgm_all/server", 3_400),
+      makeSession("alpha-s1", "/data/firowang/projects/alpha", 3_100),
+    ];
+
+    const tree = desktopSessionTree(projects, sessions, { homeDir: "/data/firowang" });
+    expect(tree.groups.map((g) => g.cwd)).toEqual([
+      "/data/firowang",
+      "/data/firowang/pubgm_all",
+      "/data/firowang/projects",
+      "/data/firowang/projects/alpha",
+    ]);
+    const pubgm = tree.groups.find((g) => g.cwd === "/data/firowang/pubgm_all")!;
+    expect(pubgm.sessionCount).toBe(8);
+    expect(pubgm.sessions.map((s) => s.id)).toEqual(["pubgm-s1", "pubgm-sub"]);
+
+    // Also works per-computer in scope='all'
+    const multi = computerSessionTrees([
+      {
+        key: "wss://gateway.itool.tech#linux-vm",
+        online: true,
+        loaded: true,
+        orderLabel: "VM-96-115",
+        homeDir: "/data/firowang",
+        projects,
+        sessions,
+      },
+    ]);
+    expect(multi.computers[0]!.groups.map((g) => g.cwd)).toEqual([
+      "/data/firowang",
+      "/data/firowang/pubgm_all",
+      "/data/firowang/projects",
+      "/data/firowang/projects/alpha",
+    ]);
+  });
+
+  it("recognizes mounted Linux home paths like /data/home/<user> and /var/home/<user> even without homeDir", () => {
+    const projects: ProjectSummary[] = [
+      makeProject("/data/home/firowang", { createdAt: 5_000, sessionCount: 1 }),
+      makeProject("/data/home/firowang/pubgm_all", { createdAt: 4_500, sessionCount: 4 }),
+      makeProject("/data/home/firowang/pubgm_all/tools", { createdAt: 4_400, sessionCount: 1 }),
+      makeProject("/var/home/alice", { createdAt: 3_000, sessionCount: 1 }),
+      makeProject("/var/home/alice/app", { createdAt: 2_500, sessionCount: 2 }),
+    ];
+
+    const tree = desktopSessionTree(projects, []);
+    expect(tree.groups.map((g) => g.cwd)).toEqual([
+      "/data/home/firowang",
+      "/data/home/firowang/pubgm_all",
+      "/var/home/alice",
+      "/var/home/alice/app",
+    ]);
+    expect(tree.groups[1]!.sessionCount).toBe(5);
+  });
 });

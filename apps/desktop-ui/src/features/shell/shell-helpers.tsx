@@ -178,6 +178,7 @@ export function useRetainedMetadataConnections(
             state.sessionsLoaded !== prev.sessionsLoaded ||
             state.sessions !== prev.sessions ||
             state.projects !== prev.projects ||
+            state.machine?.home !== prev.machine?.home ||
             state.archivedNextBefore !== prev.archivedNextBefore ||
             state.archivedNextBeforeId !== prev.archivedNextBeforeId
           ) {
@@ -218,6 +219,7 @@ export function useRetainedMetadataConnections(
         state.sessionsLoaded !== prev.sessionsLoaded ||
         state.sessions !== prev.sessions ||
         state.projects !== prev.projects ||
+        state.machine?.home !== prev.machine?.home ||
         state.archivedNextBefore !== prev.archivedNextBefore ||
         state.archivedNextBeforeId !== prev.archivedNextBeforeId
       ) {
@@ -402,6 +404,7 @@ export function buildComputerSessionInputs(
       online,
       loaded,
       orderLabel: displayComputerName(comp, names, locale),
+      homeDir: state?.machine?.home,
       projects: state?.projects ?? [],
       sessions: state ? Object.values(state.sessions) : [],
     };
@@ -431,8 +434,23 @@ export function formatPlatformLabel(platform?: string): string {
   return platform;
 }
 
-export function shortenHomePath(pathValue: string): string {
+export function shortenHomePath(pathValue: string, homeDir?: string): string {
   if (!pathValue) return "";
+  if (homeDir) {
+    const cleanHome = homeDir.replace(/[\\/]+$/, "");
+    if (cleanHome) {
+      const isWin = /^[A-Za-z]:/.test(cleanHome) || cleanHome.startsWith("\\\\");
+      const matches = isWin
+        ? pathValue.toLowerCase() === cleanHome.toLowerCase() ||
+          pathValue.toLowerCase().startsWith(`${cleanHome.toLowerCase()}/`) ||
+          pathValue.toLowerCase().startsWith(`${cleanHome.toLowerCase()}\\`)
+        : pathValue === cleanHome || pathValue.startsWith(`${cleanHome}/`);
+      if (matches) {
+        const rest = pathValue.slice(cleanHome.length);
+        return rest ? `~${rest}` : "~";
+      }
+    }
+  }
   const unixMatch = /^\/(?:Users|home)\/[^/]+(\/.*)?$/.exec(pathValue);
   if (unixMatch) {
     return `~${unixMatch[1] ?? ""}`;

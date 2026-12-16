@@ -758,6 +758,7 @@ export function Sidebar({
 
   const sessionsMap = useConnectionStore(activeConnection, (s) => s.sessions);
   const projectsList = useConnectionStore(activeConnection, (s) => s.projects);
+  const machineHome = useConnectionStore(activeConnection, (s) => s.machine?.home);
   const linkStatus = useConnectionStore(activeConnection, (s) => s.status);
   const sessionsLoaded = useConnectionStore(activeConnection, (s) => s.sessionsLoaded);
   const listState = sessionListState(activeComputer, linkStatus, sessionsLoaded);
@@ -769,8 +770,8 @@ export function Sidebar({
     [sessions],
   );
   const tree = useMemo(
-    () => desktopSessionTree(projectsList, sessions),
-    [projectsList, sessions],
+    () => desktopSessionTree(projectsList, sessions, { homeDir: machineHome }),
+    [projectsList, sessions, machineHome],
   );
 
   const isAllScope = scope === "all";

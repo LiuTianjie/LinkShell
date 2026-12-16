@@ -250,11 +250,45 @@ export function projectFoldKey(
   return normalizeProjectPathKey(groupOrKey.cwd || groupOrKey.key);
 }
 
-function detectHomeSegmentLength(parsed: ParsedOsPath): number | undefined {
+function parseHomeDir(homeDir: string | undefined): ParsedOsPath | undefined {
+  if (!homeDir?.trim()) return undefined;
+  const parsed = parseOsPath(homeDir);
+  if (parsed.segments.length === 0 || parsed.kind === "relative") return undefined;
+  return parsed;
+}
+
+function matchesHomePrefix(parsed: ParsedOsPath, home: ParsedOsPath): boolean {
+  if (parsed.kind !== home.kind || parsed.segments.length < home.segments.length) return false;
+  if (parsed.caseInsensitive) {
+    if (parsed.prefix.toLowerCase() !== home.prefix.toLowerCase()) return false;
+    for (let i = 0; i < home.segments.length; i++) {
+      if (parsed.segments[i]!.toLowerCase() !== home.segments[i]!.toLowerCase()) return false;
+    }
+    return true;
+  }
+  if (parsed.prefix !== home.prefix) return false;
+  for (let i = 0; i < home.segments.length; i++) {
+    if (parsed.segments[i] !== home.segments[i]) return false;
+  }
+  return true;
+}
+
+function detectHomeSegmentLength(parsed: ParsedOsPath, parsedHome?: ParsedOsPath): number | undefined {
+  if (parsedHome && matchesHomePrefix(parsed, parsedHome)) {
+    return parsedHome.segments.length;
+  }
   const { kind, segments } = parsed;
   if (kind === "posix") {
     if ((segments[0] === "Users" || segments[0] === "home") && segments.length >= 2) {
       return 2;
+    }
+    // Common cloud/mounted Linux home roots (e.g. /data/home/<user>, /var/home/<user>).
+    if (
+      segments.length >= 3 &&
+      segments[1] === "home" &&
+      /^(?:data\d*|var|mnt|srv|opt|volume\d*)$/i.test(segments[0]!)
+    ) {
+      return 3;
     }
     if (segments[0] === "root") {
       return 1;
@@ -291,9 +325,9 @@ function isCloudHomeSegment(segment: string | undefined): boolean {
  * and a directory shorter than this (the home directory, Desktop, a drive's top-level `code`,
  * `/tmp`) never takes the projects below it as its own, even with a session opened in it.
  */
-function minimumProjectDepth(parsed: ParsedOsPath): number {
+function minimumProjectDepth(parsed: ParsedOsPath, parsedHome?: ParsedOsPath): number {
   const { segments } = parsed;
-  const homeLen = detectHomeSegmentLength(parsed);
+  const homeLen = detectHomeSegmentLength(parsed, parsedHome);
   if (homeLen !== undefined) {
     let at = homeLen;
     if (parsed.kind === "win-drive" && isCloudHomeSegment(segments[at])) at += 1;
@@ -330,9 +364,9 @@ function minimumProjectDepth(parsed: ParsedOsPath): number {
  * holds it. (Not to a folder a fixed number of levels below the home directory: that made
  * `OneDrive`, or Visual Studio's `source\repos`, the project of everything inside it.)
  */
-function projectBaseSegments(parsed: ParsedOsPath): string[] {
+function projectBaseSegments(parsed: ParsedOsPath, parsedHome?: ParsedOsPath): string[] {
   const { segments } = parsed;
-  const floor = minimumProjectDepth(parsed);
+  const floor = minimumProjectDepth(parsed, parsedHome);
   if (segments.length <= floor) return segments;
   let cut = segments.length;
   for (let idx = floor; idx < segments.length; idx++) {
@@ -389,6 +423,7 @@ export interface ConsolidatedProjectRoot {
 export function consolidateProjectRoot(
   cwd: string,
   explicitRoots?: ReadonlySet<string>,
+  homeDir?: string,
 ): ConsolidatedProjectRoot {
   const location = projectLocation(cwd);
   if (location.generated) {
@@ -406,11 +441,12 @@ export function consolidateProjectRoot(
     return { key: rootCwd, cwd: rootCwd, name: rootCwd, generated: false };
   }
 
-  const base = projectBaseSegments(parsed);
+  const parsedHome = parseHomeDir(homeDir);
+  const base = projectBaseSegments(parsed, parsedHome);
   const baseCwd = formatParsedPath(parsed, base);
   let resolved = base;
   if (explicitRoots !== undefined && explicitRoots.size > 0) {
-    const floor = minimumProjectDepth(parsed);
+    const floor = minimumProjectDepth(parsed, parsedHome);
     for (let length = Math.max(1, floor); length < base.length; length++) {
       const ancestor = base.slice(0, length);
       if (explicitRoots.has(normalizeProjectPathKey(formatParsedPath(parsed, ancestor)))) { resolved = ancestor; break; }
@@ -439,6 +475,8 @@ export interface DesktopSessionTree {
 
 export interface DesktopSessionTreeOptions {
   now?: number;
+  /** The computer's real `$HOME` directory (`machine.home`), so non-standard homes never swallow child projects. */
+  homeDir?: string;
 }
 
 /**
@@ -450,15 +488,16 @@ export interface DesktopSessionTreeOptions {
 export function desktopSessionTree(
   projects: ProjectSummary[],
   sessions: SessionSummary[],
-  _options?: DesktopSessionTreeOptions,
+  options?: DesktopSessionTreeOptions,
 ): DesktopSessionTree {
+  const homeDir = options?.homeDir;
   const live = sessions.filter((session) => !session.archived);
 
   // Pass 1: every project's and live session's directory, without its run folders. A directory
   // goes to the topmost of these above it (`consolidateProjectRoot`).
   const explicitCandidateRoots = new Set<string>();
   const registerExplicitRoot = (rawCwd: string) => {
-    const firstPass = consolidateProjectRoot(rawCwd);
+    const firstPass = consolidateProjectRoot(rawCwd, undefined, homeDir);
     if (!firstPass.generated && firstPass.candidateRootKey) explicitCandidateRoots.add(firstPass.candidateRootKey);
   };
   for (const project of projects) {
@@ -472,7 +511,7 @@ export function desktopSessionTree(
   for (const session of sessions) {
     if (!session.archived) continue;
     const archivedCwd = session.worktree?.source ?? session.cwd;
-    const root = consolidateProjectRoot(archivedCwd, explicitCandidateRoots);
+    const root = consolidateProjectRoot(archivedCwd, explicitCandidateRoots, homeDir);
     const mapKey = root.generated ? root.key : normalizeProjectPathKey(root.cwd);
     archivedCountByGroup.set(mapKey, (archivedCountByGroup.get(mapKey) ?? 0) + 1);
   }
@@ -501,7 +540,7 @@ export function desktopSessionTree(
       lastActiveAt: number;
     },
   ): MutableGroup => {
-    const root = consolidateProjectRoot(rawCwd, explicitCandidateRoots);
+    const root = consolidateProjectRoot(rawCwd, explicitCandidateRoots, homeDir);
     const mapKey = root.generated ? root.key : normalizeProjectPathKey(root.cwd);
     const isExactRoot =
       !root.generated &&
@@ -702,6 +741,7 @@ export function sessionFamilies(sessions: SessionSummary[]): SessionFamily[] {
 
 export interface ProjectComputerInput {
   key: string;
+  homeDir?: string;
   projects: ProjectSummary[];
   sessions: SessionSummary[];
 }
@@ -719,7 +759,7 @@ export interface CrossComputerProject {
 export function crossComputerProjects(computers: ProjectComputerInput[]): CrossComputerProject[] {
   const grouped = new Map<string, CrossComputerProject>();
   for (const computer of [...computers].sort((a, b) => a.key.localeCompare(b.key))) {
-    for (const project of desktopSessionTree(computer.projects, computer.sessions).groups) {
+    for (const project of desktopSessionTree(computer.projects, computer.sessions, { homeDir: computer.homeDir }).groups) {
       const key = JSON.stringify([project.generated, project.name]);
       const group: CrossComputerProject = grouped.get(key) ?? {
         key,
@@ -754,6 +794,7 @@ export interface ComputerSessionInput {
   online?: boolean;
   loaded?: boolean;
   orderLabel?: string;
+  homeDir?: string;
   projects: ProjectSummary[];
   sessions: SessionSummary[];
 }
@@ -772,6 +813,7 @@ export interface ComputerSessionTree {
   loaded: boolean;
   syncing: boolean;
   orderLabel?: string;
+  homeDir?: string;
   tree: DesktopSessionTree;
   groups: DesktopProjectGroup[];
   active: SessionSummary[];
@@ -803,7 +845,11 @@ export function computerSessionTrees(
     const isLocal = input.isLocal ?? input.key === DESKTOP_LOCAL;
     const online = Boolean(input.online);
     const loaded = Boolean(input.loaded);
-    const tree = desktopSessionTree(input.projects, input.sessions, options);
+    const tree = desktopSessionTree(
+      input.projects,
+      input.sessions,
+      input.homeDir !== undefined ? { ...options, homeDir: input.homeDir } : options,
+    );
 
     const liveSessions = input.sessions.filter((s) => !s.archived);
     const liveIds = new Set(liveSessions.map((s) => s.id));
@@ -836,6 +882,7 @@ export function computerSessionTrees(
       loaded,
       syncing,
       orderLabel: input.orderLabel,
+      homeDir: input.homeDir,
       tree,
       groups: tree.groups,
       active: tree.active,

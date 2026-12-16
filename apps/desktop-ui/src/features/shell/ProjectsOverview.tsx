@@ -88,6 +88,7 @@ interface ProjectListRowProps {
   computer: Computer | undefined;
   computerTitle: string;
   showComputerBadge: boolean;
+  homeDir?: string;
   group: DesktopProjectGroup;
   onRequestNewSession: (computerKey?: string, cwd?: string) => void;
 }
@@ -97,6 +98,7 @@ function ProjectListRow({
   computer,
   computerTitle,
   showComputerBadge,
+  homeDir,
   group,
   onRequestNewSession,
 }: ProjectListRowProps) {
@@ -197,7 +199,7 @@ function ProjectListRow({
 
           {projectPath && !group.generated ? (
             <span className="ls-entity-row__path ls-truncate" title={projectPath}>
-              {shortenHomePath(projectPath)}
+              {shortenHomePath(projectPath, homeDir)}
             </span>
           ) : null}
         </button>
@@ -371,6 +373,7 @@ export function ProjectsOverview({ onRequestNewSession }: ProjectsOverviewProps)
 
   const sessionsMap = useConnectionStore(activeConnection, (s) => s.sessions);
   const projectsList = useConnectionStore(activeConnection, (s) => s.projects);
+  const machineHome = useConnectionStore(activeConnection, (s) => s.machine?.home);
   const linkStatus = useConnectionStore(activeConnection, (s) => s.status);
   const sessionsLoaded = useConnectionStore(activeConnection, (s) => s.sessionsLoaded);
   const listState = sessionListState(activeComputer, linkStatus, sessionsLoaded);
@@ -391,8 +394,8 @@ export function ProjectsOverview({ onRequestNewSession }: ProjectsOverviewProps)
   }, [isAllScope, computers, activeConnection, retainedMap, names, locale]);
 
   const singleTree = useMemo(
-    () => desktopSessionTree(projectsList, Object.values(sessionsMap)),
-    [projectsList, sessionsMap],
+    () => desktopSessionTree(projectsList, Object.values(sessionsMap), { homeDir: machineHome }),
+    [projectsList, sessionsMap, machineHome],
   );
 
   const query = filter.trim().toLowerCase();
@@ -562,6 +565,7 @@ export function ProjectsOverview({ onRequestNewSession }: ProjectsOverviewProps)
                             computer={comp}
                             computerTitle={compTitle}
                             showComputerBadge={false}
+                            homeDir={compTree.homeDir}
                             group={group}
                             onRequestNewSession={onRequestNewSession}
                           />
@@ -598,6 +602,7 @@ export function ProjectsOverview({ onRequestNewSession }: ProjectsOverviewProps)
                     computer={activeComputer}
                     computerTitle={compTitle}
                     showComputerBadge={false}
+                    homeDir={machineHome}
                     group={group}
                     onRequestNewSession={onRequestNewSession}
                   />
