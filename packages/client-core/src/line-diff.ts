@@ -105,13 +105,19 @@ export function parsePatch(diff: string): DiffLine[] {
   return out;
 }
 
+// A change keeps its object while the call it belongs to updates, so its lines and stats are worked out once.
+const cachedLines = new WeakMap<object, DiffLine[]>();
+const stats = new WeakMap<object, { added: number; removed: number }>();
+
 /** A change's lines, whatever form the agent reported it in (before and after, or a patch). */
 export function changeLines(change: Extract<ToolCallContent, { type: "diff" | "patch" }>): DiffLine[] {
-  return change.type === "diff" ? diffLines(change.oldText ?? "", change.newText) : parsePatch(change.diff);
+  let lines = cachedLines.get(change);
+  if (!lines) {
+    lines = change.type === "diff" ? diffLines(change.oldText ?? "", change.newText) : parsePatch(change.diff);
+    cachedLines.set(change, lines);
+  }
+  return lines;
 }
-
-// A change keeps its object while the call it belongs to updates, so its diff is worked out once.
-const stats = new WeakMap<object, { added: number; removed: number }>();
 
 /** Lines a change adds and removes, counted as its diff view shows them. */
 export function changeStat(change: Extract<ToolCallContent, { type: "diff" | "patch" }>): { added: number; removed: number } {

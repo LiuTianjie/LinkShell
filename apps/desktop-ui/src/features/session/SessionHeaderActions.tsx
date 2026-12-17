@@ -11,6 +11,7 @@ import {
   useActiveDesktopPlatform,
   useI18n,
   useT,
+  type Connection,
   type SessionActionDialogs,
 } from "@/core";
 import { DesktopIcon } from "@/icons";
@@ -73,9 +74,9 @@ export function SessionHeaderActions({
     (s) => s.sessions[sessionId],
     undefined,
   );
-  const view = useClientSelector(
+  const viewDriver = useClientSelector(
     connection,
-    (s) => s.views[sessionId],
+    (s) => s.views[sessionId]?.driver,
     undefined,
   );
 
@@ -101,54 +102,7 @@ export function SessionHeaderActions({
   }, [connection, online, session?.cwd]);
 
   const [outlineFilter, setOutlineFilter] = useState<OutlineFilter>("all");
-
-  const safeView = view ?? emptyView(sessionId);
-  const outlineEntries = useMemo<OutlineEntry[]>(() => {
-    const list: OutlineEntry[] = [];
-    for (const item of safeView.items) {
-      if (item.kind === "user") {
-        const text = userMessageText(item.blocks).trim();
-        if (text) {
-          list.push({
-            id: item.id,
-            kind: "question",
-            label: text.slice(0, 90),
-          });
-        }
-      } else if (item.kind === "permission-result") {
-        list.push({
-          id: item.id,
-          kind: "approval",
-          label: item.title,
-        });
-      } else if (item.kind === "error") {
-        list.push({
-          id: item.id,
-          kind: "error",
-          label: item.message,
-        });
-      }
-    }
-    for (const perm of safeView.permissions) {
-      list.push({
-        id: perm.requestId,
-        kind: perm.questions?.length ? "question" : "approval",
-        label: perm.title,
-      });
-    }
-    return list;
-  }, [safeView.items, safeView.permissions]);
-
-  const filteredOutline = useMemo(() => {
-    if (outlineFilter === "all") return outlineEntries;
-    if (outlineFilter === "questions") {
-      return outlineEntries.filter((e) => e.kind === "question");
-    }
-    if (outlineFilter === "approvals") {
-      return outlineEntries.filter((e) => e.kind === "approval");
-    }
-    return outlineEntries.filter((e) => e.kind === "error");
-  }, [outlineEntries, outlineFilter]);
+  const [outlineOpen, setOutlineOpen] = useState(false);
 
   if (!connection || !session) {
     return <div className="ls-session-header-actions" />;
@@ -156,7 +110,7 @@ export function SessionHeaderActions({
 
   const isLocal = isLocalDesktopConnection(connection);
   const branchName = session.worktree?.branch ?? gitInfo?.branch;
-  const driver = safeView.driver ?? session.driver;
+  const driver = viewDriver ?? session.driver;
 
   const openPathWith = async (
     app: "cursor" | "vscode" | "zed" | "reveal" | "terminal",
@@ -241,7 +195,7 @@ export function SessionHeaderActions({
       )}
 
       {/* Turn Outline Popover (`全部 | 提问 | 审批 | 报错`) */}
-      <Popover>
+      <Popover open={outlineOpen} onOpenChange={setOutlineOpen}>
         <PopoverTrigger>
           <button
             type="button"
@@ -255,12 +209,15 @@ export function SessionHeaderActions({
           </button>
         </PopoverTrigger>
         <PopoverContent placement="bottom-end" className="ls-outline-popover">
-          <OutlinePopoverBody
-            filter={outlineFilter}
-            onFilterChange={setOutlineFilter}
-            entries={filteredOutline}
-            sessionKey={sessionKey}
-          />
+          {outlineOpen ? (
+            <OutlinePopoverBody
+              connection={connection}
+              sessionId={sessionId}
+              filter={outlineFilter}
+              onFilterChange={setOutlineFilter}
+              sessionKey={sessionKey}
+            />
+          ) : null}
         </PopoverContent>
       </Popover>
 
@@ -398,18 +355,69 @@ export function SessionHeaderActions({
 }
 
 function OutlinePopoverBody({
+  connection,
+  sessionId,
   filter,
   onFilterChange,
-  entries,
   sessionKey,
 }: {
+  connection: Connection;
+  sessionId: string;
   filter: OutlineFilter;
   onFilterChange: (next: OutlineFilter) => void;
-  entries: readonly OutlineEntry[];
   sessionKey: string;
 }) {
   const t = useT();
   const closePopover = usePopoverClose();
+  const view = useClientSelector(connection, (s) => s.views[sessionId], undefined);
+  const safeView = view ?? emptyView(sessionId);
+
+  const outlineEntries = useMemo<OutlineEntry[]>(() => {
+    const list: OutlineEntry[] = [];
+    for (const item of safeView.items) {
+      if (item.kind === "user") {
+        const text = userMessageText(item.blocks).trim();
+        if (text) {
+          list.push({
+            id: item.id,
+            kind: "question",
+            label: text.slice(0, 90),
+          });
+        }
+      } else if (item.kind === "permission-result") {
+        list.push({
+          id: item.id,
+          kind: "approval",
+          label: item.title,
+        });
+      } else if (item.kind === "error") {
+        list.push({
+          id: item.id,
+          kind: "error",
+          label: item.message,
+        });
+      }
+    }
+    for (const perm of safeView.permissions) {
+      list.push({
+        id: perm.requestId,
+        kind: perm.questions?.length ? "question" : "approval",
+        label: perm.title,
+      });
+    }
+    return list;
+  }, [safeView.items, safeView.permissions]);
+
+  const entries = useMemo(() => {
+    if (filter === "all") return outlineEntries;
+    if (filter === "questions") {
+      return outlineEntries.filter((e) => e.kind === "question");
+    }
+    if (filter === "approvals") {
+      return outlineEntries.filter((e) => e.kind === "approval");
+    }
+    return outlineEntries.filter((e) => e.kind === "error");
+  }, [filter, outlineEntries]);
 
   const filters: { id: OutlineFilter; label: string }[] = [
     { id: "all", label: t("desktop.timeline.outlineAll") },

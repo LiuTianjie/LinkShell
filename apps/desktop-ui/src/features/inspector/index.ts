@@ -27,6 +27,7 @@ export {
   cycleInspectorTab,
   openInspectorGoToFile,
   requestCloseInspectorTab,
+  inspectorScopeKey,
   inspectorTabsStore,
   openFileTabInInspector,
   openInspectorTab,

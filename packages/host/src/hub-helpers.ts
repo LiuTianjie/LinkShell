@@ -138,8 +138,10 @@ export function isImmediateWireEvent(update: SessionUpdate): boolean {
     case "ls_async_questions":
     case "ls_driver":
     case "ls_goal":
-    case "tool_call":
       return true;
+    case "tool_call":
+      // Nested sub-agent tool calls can coalesce inside the 16 ms wire buffer.
+      return !update.parentToolCallId;
     default:
       return false;
   }
@@ -526,6 +528,7 @@ export function computeSummaryPatch(
       break;
     }
     case "agent_message_chunk":
+      if (update.parentToolCallId) break;
       if (update.content.type === "text") {
         live.messageText.set(
           update.messageId,
@@ -535,12 +538,15 @@ export function computeSummaryPatch(
       if (live.turnActive) setActivity({ kind: "responding" });
       break;
     case "agent_thought_chunk":
+      if (update.parentToolCallId) break;
       if (live.turnActive) setActivity({ kind: "thinking" });
       break;
     case "tool_call":
+      if (update.parentToolCallId) break;
       if (live.turnActive) setActivity({ kind: "tool", title: compact(update.title, TITLE_LENGTH), toolKind: update.kind });
       break;
     case "ls_message_done": {
+      if (update.parentToolCallId) break;
       const text = live.messageText.get(update.messageId);
       live.messageText.delete(update.messageId);
       if (update.role === "agent" && text?.trim()) patch.preview = compact(text, PREVIEW_LENGTH);

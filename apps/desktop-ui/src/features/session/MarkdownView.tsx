@@ -112,7 +112,7 @@ export interface CodeFenceProps {
   searchQuery?: string;
 }
 
-export function CodeFence({
+export const CodeFence = memo(function CodeFence({
   code,
   language,
   streaming = false,
@@ -139,7 +139,7 @@ export function CodeFence({
       </pre>
     </div>
   );
-}
+});
 
 export interface MarkdownImageProps {
   src?: string;
@@ -504,7 +504,7 @@ export interface MarkdownViewProps {
   onOpenImage?: (src: string, alt: string) => void;
 }
 
-export function MarkdownView({
+export const MarkdownView = memo(function MarkdownView({
   text,
   streaming = false,
   computerKey,
@@ -515,11 +515,14 @@ export function MarkdownView({
   onOpenImage,
 }: MarkdownViewProps) {
   const smoothed = useSmoothText(text, streaming);
-  const normalized = useMemo(
-    () => normalizeMathDelimiters(normalizeMarkdownForDisplay(smoothed)),
-    [smoothed],
-  );
-  const mathPlugins = useMathPlugins(normalized.includes("$$"));
+  const normalized = useMemo(() => {
+    const display = normalizeMarkdownForDisplay(smoothed);
+    // Fast-path: skip math delimiter scanner when the text has no `$` or `\` delimiters.
+    if (!display.includes("$") && !display.includes("\\")) return display;
+    return normalizeMathDelimiters(display);
+  }, [smoothed]);
+  const hasMath = normalized.includes("$$");
+  const mathPlugins = useMathPlugins(hasMath);
   const blocks = useMemo(() => markdownBlocks(normalized), [normalized]);
 
   if (!smoothed) return null;
@@ -533,7 +536,7 @@ export function MarkdownView({
             key={index}
             block={block}
             streaming={streaming && isTail}
-            mathPlugins={block.includes("$$") ? mathPlugins : null}
+            mathPlugins={hasMath && block.includes("$$") ? mathPlugins : null}
             computerKey={computerKey}
             connection={connection}
             sessionId={sessionId}
@@ -545,4 +548,4 @@ export function MarkdownView({
       })}
     </div>
   );
-}
+});

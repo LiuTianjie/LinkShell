@@ -1,189 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  createCssVariablesTheme,
-  createHighlighterCore,
-  type HighlighterCore,
-  type LanguageRegistration,
-} from "shiki/core";
-import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
+  grammarFor,
+  grammarForPath,
+  loadableGrammars,
+  tokenizeInProcess,
+  type HighlightToken,
+} from "./shiki-grammars";
+import type { ShikiWorkerRequest, ShikiWorkerResponse } from "./shiki-worker";
 
-/** A run of code in one CSS variable colour; undefined means the block's default text colour. */
-export interface HighlightToken {
-  content: string;
-  color?: string;
-}
-
-const grammarLoaders: Record<string, () => Promise<{ default: LanguageRegistration[] }>> = {
-  astro: () => import("shiki/langs/astro.mjs"),
-  bash: () => import("shiki/langs/bash.mjs"),
-  bat: () => import("shiki/langs/bat.mjs"),
-  c: () => import("shiki/langs/c.mjs"),
-  clojure: () => import("shiki/langs/clojure.mjs"),
-  cpp: () => import("shiki/langs/cpp.mjs"),
-  csharp: () => import("shiki/langs/csharp.mjs"),
-  css: () => import("shiki/langs/css.mjs"),
-  dart: () => import("shiki/langs/dart.mjs"),
-  diff: () => import("shiki/langs/diff.mjs"),
-  dockerfile: () => import("shiki/langs/dockerfile.mjs"),
-  elixir: () => import("shiki/langs/elixir.mjs"),
-  go: () => import("shiki/langs/go.mjs"),
-  graphql: () => import("shiki/langs/graphql.mjs"),
-  haskell: () => import("shiki/langs/haskell.mjs"),
-  hcl: () => import("shiki/langs/hcl.mjs"),
-  html: () => import("shiki/langs/html.mjs"),
-  ini: () => import("shiki/langs/ini.mjs"),
-  java: () => import("shiki/langs/java.mjs"),
-  javascript: () => import("shiki/langs/javascript.mjs"),
-  json: () => import("shiki/langs/json.mjs"),
-  jsonc: () => import("shiki/langs/jsonc.mjs"),
-  jsx: () => import("shiki/langs/jsx.mjs"),
-  kotlin: () => import("shiki/langs/kotlin.mjs"),
-  latex: () => import("shiki/langs/latex.mjs"),
-  less: () => import("shiki/langs/less.mjs"),
-  lua: () => import("shiki/langs/lua.mjs"),
-  makefile: () => import("shiki/langs/makefile.mjs"),
-  markdown: () => import("shiki/langs/markdown.mjs"),
-  nginx: () => import("shiki/langs/nginx.mjs"),
-  nix: () => import("shiki/langs/nix.mjs"),
-  "objective-c": () => import("shiki/langs/objective-c.mjs"),
-  perl: () => import("shiki/langs/perl.mjs"),
-  php: () => import("shiki/langs/php.mjs"),
-  powershell: () => import("shiki/langs/powershell.mjs"),
-  prisma: () => import("shiki/langs/prisma.mjs"),
-  proto: () => import("shiki/langs/proto.mjs"),
-  python: () => import("shiki/langs/python.mjs"),
-  r: () => import("shiki/langs/r.mjs"),
-  ruby: () => import("shiki/langs/ruby.mjs"),
-  rust: () => import("shiki/langs/rust.mjs"),
-  sass: () => import("shiki/langs/sass.mjs"),
-  scala: () => import("shiki/langs/scala.mjs"),
-  scss: () => import("shiki/langs/scss.mjs"),
-  sql: () => import("shiki/langs/sql.mjs"),
-  svelte: () => import("shiki/langs/svelte.mjs"),
-  swift: () => import("shiki/langs/swift.mjs"),
-  terraform: () => import("shiki/langs/terraform.mjs"),
-  toml: () => import("shiki/langs/toml.mjs"),
-  tsx: () => import("shiki/langs/tsx.mjs"),
-  typescript: () => import("shiki/langs/typescript.mjs"),
-  vim: () => import("shiki/langs/vim.mjs"),
-  vue: () => import("shiki/langs/vue.mjs"),
-  xml: () => import("shiki/langs/xml.mjs"),
-  yaml: () => import("shiki/langs/yaml.mjs"),
-  zig: () => import("shiki/langs/zig.mjs"),
-};
-
-export const loadableGrammars = Object.keys(grammarLoaders);
-const grammarSet = new Set(loadableGrammars);
-
-const languageAliases: Record<string, string> = {
-  ts: "typescript",
-  mts: "typescript",
-  cts: "typescript",
-  js: "javascript",
-  mjs: "javascript",
-  cjs: "javascript",
-  node: "javascript",
-  sh: "bash",
-  shell: "bash",
-  zsh: "bash",
-  console: "bash",
-  shellscript: "bash",
-  fish: "bash",
-  ksh: "bash",
-  py: "python",
-  python3: "python",
-  rb: "ruby",
-  rs: "rust",
-  golang: "go",
-  yml: "yaml",
-  md: "markdown",
-  mdx: "markdown",
-  kt: "kotlin",
-  kts: "kotlin",
-  objc: "objective-c",
-  "objective-c": "objective-c",
-  m: "objective-c",
-  mm: "objective-c",
-  cs: "csharp",
-  "c#": "csharp",
-  "c++": "cpp",
-  cc: "cpp",
-  cxx: "cpp",
-  hpp: "cpp",
-  hh: "cpp",
-  h: "c",
-  docker: "dockerfile",
-  containerfile: "dockerfile",
-  tf: "terraform",
-  tfvars: "terraform",
-  ps1: "powershell",
-  pwsh: "powershell",
-  ps: "powershell",
-  cmd: "bat",
-  batch: "bat",
-  htm: "html",
-  xhtml: "html",
-  svg: "xml",
-  plist: "xml",
-  xsd: "xml",
-  patch: "diff",
-  gql: "graphql",
-  tex: "latex",
-  mk: "makefile",
-  make: "makefile",
-  protobuf: "proto",
-  conf: "ini",
-  cfg: "ini",
-  properties: "ini",
-  env: "ini",
-  json5: "jsonc",
-  jsonl: "json",
-  ndjson: "json",
-  babelrc: "json",
-  eslintrc: "jsonc",
-  ex: "elixir",
-  exs: "elixir",
-  hs: "haskell",
-  clj: "clojure",
-  cljs: "clojure",
-  pl: "perl",
-  rmd: "r",
-};
-
-const knownFileNames: Record<string, string> = {
-  dockerfile: "dockerfile",
-  containerfile: "dockerfile",
-  makefile: "makefile",
-  gnumakefile: "makefile",
-  gemfile: "ruby",
-  rakefile: "ruby",
-  podfile: "ruby",
-  brewfile: "ruby",
-  "cmakelists.txt": "makefile",
-  ".bashrc": "bash",
-  ".zshrc": "bash",
-  ".profile": "bash",
-  ".env": "ini",
-  ".gitconfig": "ini",
-  ".editorconfig": "ini",
-};
-
-export function grammarFor(language: string | undefined): string | undefined {
-  if (!language) return undefined;
-  const name = language.trim().toLowerCase();
-  const resolved = languageAliases[name] ?? name;
-  return grammarSet.has(resolved) ? resolved : undefined;
-}
-
-export function grammarForPath(path: string): string | undefined {
-  const leaf = path.split(/[\\/]/).at(-1);
-  if (!leaf) return undefined;
-  const name = leaf.toLowerCase();
-  if (knownFileNames[name]) return knownFileNames[name];
-  if (name.startsWith("dockerfile.")) return "dockerfile";
-  const dot = name.lastIndexOf(".");
-  return dot > 0 ? grammarFor(name.slice(dot + 1)) : undefined;
-}
+export { grammarFor, grammarForPath, loadableGrammars, type HighlightToken };
 
 const MAX_HIGHLIGHT_CHARS = 60_000;
 const MAX_HIGHLIGHT_LINES = 2_000;
@@ -204,65 +29,69 @@ export function yieldToMain(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-const shikiTheme = createCssVariablesTheme({
-  name: "linkshell",
-  variablePrefix: "--code-",
-  fontStyle: false,
-});
-const plainColor = "var(--code-foreground)";
-
-let highlighterPromise: Promise<HighlighterCore> | undefined;
-const loadingGrammars = new Map<string, Promise<void>>();
-
-async function ensureLanguageLoaded(language: string): Promise<HighlighterCore> {
-  highlighterPromise ??= createHighlighterCore({
-    themes: [shikiTheme],
-    langs: [],
-    engine: createJavaScriptRegexEngine({ forgiving: true }),
-  });
-  const core = await highlighterPromise;
-  if (!core.getLoadedLanguages().includes(language)) {
-    let pending = loadingGrammars.get(language);
-    if (!pending) {
-      const loader = grammarLoaders[language];
-      if (!loader) throw new Error(`Unsupported Shiki grammar: ${language}`);
-      pending = loader().then((mod) => core.loadLanguage(...mod.default));
-      loadingGrammars.set(language, pending);
-      pending.catch(() => loadingGrammars.delete(language));
-    }
-    await pending;
-  }
-  return core;
-}
-
 const nowMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
-export async function tokenize(code: string, language: string): Promise<HighlightToken[][]> {
-  const core = await ensureLanguageLoaded(language);
-  const started = nowMs();
-  const rawLines = core.codeToTokensBase(code, { lang: language, theme: "linkshell" });
-  if (nowMs() - started > 45) {
-    await yieldToMain();
+let shikiWorker: Worker | null | undefined;
+let workerNextId = 1;
+const workerPending = new Map<
+  number,
+  { resolve: (tokens: HighlightToken[][]) => void; reject: (err: Error) => void }
+>();
+
+function getShikiWorker(): Worker | null {
+  if (shikiWorker !== undefined) return shikiWorker;
+  if (typeof Worker !== "function" || typeof window === "undefined") {
+    shikiWorker = null;
+    return null;
   }
-  const out: HighlightToken[][] = new Array(rawLines.length);
-  let sliceStart = nowMs();
-  for (let i = 0; i < rawLines.length; i++) {
-    const line = rawLines[i]!;
-    out[i] = line.map((token) =>
-      token.color && token.color !== plainColor
-        ? { content: token.content, color: token.color }
-        : { content: token.content },
-    );
-    if ((i & 255) === 255 && nowMs() - sliceStart > 45) {
-      await yieldToMain();
-      sliceStart = nowMs();
+  try {
+    const worker = new Worker(new URL("./shiki-worker.ts", import.meta.url), {
+      type: "module",
+    });
+    worker.addEventListener("message", (event: MessageEvent<ShikiWorkerResponse>) => {
+      const { id, tokens, error } = event.data;
+      const entry = workerPending.get(id);
+      if (!entry) return;
+      workerPending.delete(id);
+      if (tokens) entry.resolve(tokens);
+      else entry.reject(new Error(error ?? "Shiki worker error"));
+    });
+    worker.addEventListener("error", () => {
+      // Fall back cleanly to in-process highlighting if worker fails to boot (e.g. strict CSP).
+      shikiWorker = null;
+      worker.terminate();
+      for (const [, entry] of workerPending) {
+        entry.reject(new Error("Shiki worker unavailable"));
+      }
+      workerPending.clear();
+    });
+    shikiWorker = worker;
+  } catch {
+    shikiWorker = null;
+  }
+  return shikiWorker;
+}
+
+export async function tokenize(code: string, language: string): Promise<HighlightToken[][]> {
+  const worker = getShikiWorker();
+  if (worker) {
+    try {
+      return await new Promise<HighlightToken[][]>((resolve, reject) => {
+        const id = workerNextId++;
+        workerPending.set(id, { resolve, reject });
+        const request: ShikiWorkerRequest = { id, code, language };
+        worker.postMessage(request);
+      });
+    } catch {
+      // Worker failed mid-flight: fall through to in-process tokenizer.
     }
   }
-  return out;
+  return tokenizeInProcess(code, language);
 }
 
 const tokenCache = new Map<string, HighlightToken[][]>();
-const TOKEN_CACHE_LIMIT = 200;
+const inFlightTokens = new Map<string, Promise<HighlightToken[][]>>();
+const TOKEN_CACHE_LIMIT = 240;
 
 function rememberTokens(key: string, tokens: HighlightToken[][]): void {
   tokenCache.delete(key);
@@ -275,16 +104,35 @@ function rememberTokens(key: string, tokens: HighlightToken[][]): void {
 
 export function clearHighlightCacheForTests(): void {
   tokenCache.clear();
+  inFlightTokens.clear();
 }
 
 const waitForIdle = () =>
   new Promise<void>((resolve) => {
     if (typeof requestIdleCallback === "function") {
-      requestIdleCallback(() => resolve(), { timeout: 300 });
+      requestIdleCallback(() => resolve(), { timeout: 250 });
     } else {
       setTimeout(resolve, 16);
     }
   });
+
+function requestTokens(key: string, code: string, grammar: string): Promise<HighlightToken[][]> {
+  const cached = tokenCache.get(key);
+  if (cached) return Promise.resolve(cached);
+  let pending = inFlightTokens.get(key);
+  if (!pending) {
+    pending = (getShikiWorker() ? tokenize(code, grammar) : waitForIdle().then(() => tokenize(code, grammar)))
+      .then((tokens) => {
+        rememberTokens(key, tokens);
+        return tokens;
+      })
+      .finally(() => {
+        inFlightTokens.delete(key);
+      });
+    inFlightTokens.set(key, pending);
+  }
+  return pending;
+}
 
 export function useHighlight(
   code: string,
@@ -298,11 +146,8 @@ export function useHighlight(
   useEffect(() => {
     if (!enabled || !key || !grammar || tokenCache.has(key) || !worthHighlighting(code)) return;
     let alive = true;
-    void waitForIdle()
-      .then(() => (alive ? tokenize(code, grammar) : undefined))
+    void requestTokens(key, code, grammar)
       .then((tokens) => {
-        if (!tokens) return;
-        rememberTokens(key, tokens);
         if (alive) setResult({ key, tokens });
       })
       .catch(() => undefined);
@@ -481,7 +326,9 @@ export function useSmoothText(text: string, streaming: boolean): string {
           publish((value) => value + 1);
         }
       }
-      if (buffer.pending) timer.current = setTimeout(tick, 50);
+      // Slightly ease release cadence on very large single streaming messages (>4 KB) to keep
+      // ReactMarkdown tail parsing well inside the 60/120 Hz frame budget.
+      if (buffer.pending) timer.current = setTimeout(tick, text.length > 4000 ? 80 : 50);
     };
     if (timer.current === undefined) tick();
   }, [text, streaming]);

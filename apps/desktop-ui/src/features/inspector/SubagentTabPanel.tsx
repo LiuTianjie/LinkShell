@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState, type JSX } from "react";
+import { memo, useCallback, useEffect, useMemo, useState, type JSX } from "react";
 import {
   subagentKey,
   userMessageText,
   type SessionView,
   type TimelineItem,
+  type ToolItem,
 } from "@linkshell/client-core";
 import type { SubagentInfo } from "@linkshell/wire";
 import { DesktopIcon, SubagentGlyph } from "../../icons";
@@ -12,6 +13,9 @@ import { MarkdownView } from "../session/MarkdownView";
 import { ImageLightboxDialog, type LightboxImage } from "../session/ImageLightboxDialog";
 import { useInspectorI18n } from "./i18n-inspector";
 import type { InspectorSessionActions } from "./use-inspector-connection";
+
+const MAX_SUBAGENT_OUTPUT_LINES = 120;
+const MAX_SUBAGENT_OUTPUT_CHARS = 24_000;
 
 export interface SubagentTabPanelProps {
   computerKey?: string;
@@ -25,20 +29,110 @@ export interface SubagentTabPanelProps {
   actions?: InspectorSessionActions;
 }
 
-function renderSubagentTimelineItem(
-  item: TimelineItem,
-  ctx: {
-    computerKey?: string;
-    sessionId?: string;
-    cwd?: string;
-    onOpenImage?: (src: string, alt: string) => void;
-  },
-): JSX.Element | null {
+function findToolInView(view: SessionView | undefined, toolCallId: string): ToolItem | undefined {
+  if (!view) return undefined;
+  const indexed = view.index?.[toolCallId];
+  if (indexed !== undefined) {
+    const candidate = view.items[indexed];
+    if (candidate?.kind === "tool" && candidate.id === toolCallId) {
+      return candidate;
+    }
+  }
+  for (const entry of view.items) {
+    if (entry.kind === "tool" && entry.id === toolCallId) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
+const SubagentToolLogRow = memo(function SubagentToolLogRow({
+  item,
+  outputText,
+  statusIcon,
+  showFullLabel,
+}: {
+  item: ToolItem;
+  outputText: string;
+  statusIcon: "alert-circle" | "check-circle" | "spinner";
+  showFullLabel: (lines: number) => string;
+}) {
+  const [opened, setOpened] = useState(false);
+  const [expandedAll, setExpandedAll] = useState(false);
+
+  const preview = useMemo(() => {
+    if (!opened) return null;
+    if (expandedAll) return { text: outputText, truncated: false, totalLines: 0 };
+    const lines = outputText.split("\n");
+    const needsTrim =
+      lines.length > MAX_SUBAGENT_OUTPUT_LINES || outputText.length > MAX_SUBAGENT_OUTPUT_CHARS;
+    if (!needsTrim) return { text: outputText, truncated: false, totalLines: lines.length };
+    const tail = lines.slice(-MAX_SUBAGENT_OUTPUT_LINES).join("\n");
+    const clipped =
+      tail.length > MAX_SUBAGENT_OUTPUT_CHARS
+        ? tail.slice(-MAX_SUBAGENT_OUTPUT_CHARS)
+        : tail;
+    return { text: clipped, truncated: true, totalLines: lines.length };
+  }, [opened, expandedAll, outputText]);
+
+  return (
+    <CollapsibleLog
+      title={
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
+            minInlineSize: 0,
+          }}
+        >
+          <DesktopIcon name={statusIcon} size="xs" />
+          <span className="ls-truncate">{item.title}</span>
+        </span>
+      }
+      logText={outputText}
+      onOpenChange={setOpened}
+    >
+      {preview ? (
+        <>
+          {preview.truncated ? (
+            <button
+              type="button"
+              className="ls-subagent-output-expand"
+              onClick={() => setExpandedAll(true)}
+            >
+              {showFullLabel(preview.totalLines)}
+            </button>
+          ) : null}
+          <pre tabIndex={0} className="ls-collapsible-log__pre">
+            {preview.text}
+          </pre>
+        </>
+      ) : null}
+    </CollapsibleLog>
+  );
+});
+
+const SubagentTimelineRow = memo(function SubagentTimelineRow({
+  item,
+  computerKey,
+  sessionId,
+  cwd,
+  showFullLabel,
+  onOpenImage,
+}: {
+  item: TimelineItem;
+  computerKey?: string;
+  sessionId?: string;
+  cwd?: string;
+  showFullLabel: (lines: number) => string;
+  onOpenImage: (src: string, alt: string) => void;
+}): JSX.Element | null {
   if (item.kind === "user") {
     const text = userMessageText(item.blocks).trim();
     if (!text) return null;
     return (
-      <div key={item.id} className="ls-subagent-turn ls-subagent-turn--user">
+      <div className="ls-subagent-turn ls-subagent-turn--user">
         <div className="ls-subagent-turn__text">{text}</div>
       </div>
     );
@@ -47,13 +141,14 @@ function renderSubagentTimelineItem(
   if (item.kind === "agent") {
     if (!item.text.trim()) return null;
     return (
-      <div key={item.id} className="ls-subagent-turn ls-subagent-turn--agent">
+      <div className="ls-subagent-turn ls-subagent-turn--agent">
         <MarkdownView
           text={item.text}
-          computerKey={ctx.computerKey}
-          sessionId={ctx.sessionId}
-          cwd={ctx.cwd}
-          onOpenImage={ctx.onOpenImage}
+          streaming={item.streaming}
+          computerKey={computerKey}
+          sessionId={sessionId}
+          cwd={cwd}
+          onOpenImage={onOpenImage}
         />
       </div>
     );
@@ -62,7 +157,7 @@ function renderSubagentTimelineItem(
   if (item.kind === "thought") {
     if (!item.text.trim()) return null;
     return (
-      <div key={item.id} className="ls-subagent-thought">
+      <div className="ls-subagent-thought">
         <DesktopIcon name="sparkles" size="xs" />
         <span>{item.text}</span>
       </div>
@@ -81,36 +176,17 @@ function renderSubagentTimelineItem(
 
     if (outputText) {
       return (
-        <CollapsibleLog
-          key={item.id}
-          title={
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-                minInlineSize: 0,
-              }}
-            >
-              <DesktopIcon name={statusIcon} size="xs" />
-              <span className="ls-truncate">{item.title}</span>
-            </span>
-          }
-          logText={outputText}
-        >
-          <pre tabIndex={0} className="ls-collapsible-log__pre">
-            {outputText}
-          </pre>
-        </CollapsibleLog>
+        <SubagentToolLogRow
+          item={item}
+          outputText={outputText}
+          statusIcon={statusIcon}
+          showFullLabel={showFullLabel}
+        />
       );
     }
 
     return (
-      <div
-        key={item.id}
-        className="ls-subagent-tool"
-        data-status={item.status}
-      >
+      <div className="ls-subagent-tool" data-status={item.status}>
         <div className="ls-subagent-tool__head">
           <DesktopIcon name={statusIcon} size="xs" />
           <span className="ls-subagent-tool__title ls-truncate">
@@ -123,7 +199,7 @@ function renderSubagentTimelineItem(
 
   if (item.kind === "error") {
     return (
-      <div key={item.id} className="ls-subagent-error" role="alert">
+      <div className="ls-subagent-error" role="alert">
         <DesktopIcon name="alert-circle" size="xs" />
         <span>{item.message}</span>
       </div>
@@ -131,7 +207,7 @@ function renderSubagentTimelineItem(
   }
 
   return null;
-}
+});
 
 export function SubagentTabPanel({
   computerKey,
@@ -159,15 +235,10 @@ export function SubagentTabPanel({
     };
   }, [actions, sessionId, toolCallId]);
 
-  const spawnedTool = useMemo(() => {
-    if (!parentView) return undefined;
-    for (const entry of parentView.items) {
-      if (entry.kind === "tool" && entry.id === toolCallId) {
-        return entry;
-      }
-    }
-    return undefined;
-  }, [parentView, toolCallId]);
+  const spawnedTool = useMemo(
+    () => findToolInView(parentView, toolCallId),
+    [parentView, toolCallId],
+  );
 
   const info = useMemo(
     () => subagents.find((s) => s.toolCallId === toolCallId),
@@ -180,10 +251,8 @@ export function SubagentTabPanel({
 
   const liveSubView = useMemo(() => {
     if (openedView) {
-      const rootTool = openedView.items.find(
-        (it) => it.kind === "tool" && it.id === toolCallId,
-      );
-      if (rootTool && rootTool.kind === "tool" && rootTool.sub) {
+      const rootTool = findToolInView(openedView, toolCallId);
+      if (rootTool?.sub) {
         return rootTool.sub;
       }
       return openedView;
@@ -234,20 +303,20 @@ export function SubagentTabPanel({
     }
   };
 
-  const renderedItems = useMemo(() => {
+  const showFullLabel = useMemo(
+    () => (lines: number) => ti("showFullOutput", { lines }),
+    [ti],
+  );
+
+  const visibleItems = useMemo(() => {
     const items = liveSubView?.items ?? [];
-    return items
-      .filter((it) => !(it.kind === "tool" && it.id === toolCallId))
-      .map((it) =>
-        renderSubagentTimelineItem(it, {
-          computerKey,
-          sessionId,
-          cwd,
-          onOpenImage: openImage,
-        }),
-      )
-      .filter((node): node is JSX.Element => node !== null);
-  }, [liveSubView?.items, toolCallId, computerKey, sessionId, cwd, openImage]);
+    return items.filter((it) => {
+      if (it.kind === "tool" && it.id === toolCallId) return false;
+      if (it.kind === "user") return userMessageText(it.blocks).trim().length > 0;
+      if (it.kind === "agent" || it.kind === "thought") return it.text.trim().length > 0;
+      return it.kind === "tool" || it.kind === "error";
+    });
+  }, [liveSubView?.items, toolCallId]);
 
   return (
     <div
@@ -295,8 +364,20 @@ export function SubagentTabPanel({
           <div className="ls-subagent-panel__task">{taskSummary}</div>
         ) : null}
 
-        {renderedItems.length > 0 ? (
-          <div className="ls-subagent-panel__stream">{renderedItems}</div>
+        {visibleItems.length > 0 ? (
+          <div className="ls-subagent-panel__stream">
+            {visibleItems.map((it) => (
+              <SubagentTimelineRow
+                key={it.id}
+                item={it}
+                computerKey={computerKey}
+                sessionId={sessionId}
+                cwd={cwd}
+                showFullLabel={showFullLabel}
+                onOpenImage={openImage}
+              />
+            ))}
+          </div>
         ) : (
           <div className="ls-subagent-panel__empty">
             {ti("subagentEmptyLogs")}

@@ -1,6 +1,7 @@
 import {
   memo,
   useCallback,
+  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -13,9 +14,11 @@ import {
   ELAPSED_FROM,
   cardsAtTurnEnd,
   cleanAgentHeartbeatText,
+  compactionLabel,
   describeFailures,
   describeSteps,
   describeTurnWork,
+  emptyView,
   exitNote,
   foldTurnTimeline,
   isImageResource,
@@ -72,15 +75,22 @@ import { ApprovalCard, AsyncQuestionsBar } from "./ApprovalQuestionCards";
 import { DiffBlock, DiffStatBadge } from "./DiffBlock";
 import { CopyImageButton, ImageLightboxDialog } from "./ImageLightboxDialog";
 import { MarkdownView, desktopHostImageCache } from "./MarkdownView";
-import { openSubagentInInspector, useInspectorTabs } from "../inspector";
+import {
+  inspectorScopeKey,
+  inspectorTabsStore,
+  openSubagentInInspector,
+} from "../inspector";
 import { SelectionActions } from "./SelectionActions";
 import {
   describeActionError,
+  desktopTimelineItems,
+  formatTimelineClock,
   openFileInInspector,
   reportOnFailure,
   resolveFileHrefTarget,
   sessionKeyOf,
-  timelineItemSearchText,
+  summarizeSubagentActivity,
+  timelineItemMatchesQuery,
   useClientSelector,
   useSessionCopy,
   useSessionUi,
@@ -101,17 +111,102 @@ function formatDurationMs(ms: number): string {
 export interface TimelineViewProps {
   connection: Connection;
   session: SessionSummary;
-  view: SessionView;
+  /** Optional explicit view override (primarily for tests); normally subscribed directly inside TimelineView. */
+  view?: SessionView;
   systemNote?: string;
 }
 
 const FOLLOW_DISTANCE_PX = 72;
+/** Prefetch earlier history ahead of the reader so scrolling up rarely hits the top edge. */
+const EARLIER_PREFETCH_MIN_PX = 400;
+/** While pinned to the bottom on open, auto-fill when the top edge is nearly visible (e.g. folded turns). */
+const EARLIER_FOLLOW_FILL_PX = 120;
+/** Cap consecutive bottom-following auto-fills so invisible subagent pages don't fetch endlessly before scrollback. */
+const MAX_FOLLOW_AUTO_FILL_PAGES = 4;
+/** Cooldown before an explicit upward wheel/key at the very top retries a stalled history fetch. */
+const STALLED_RETRY_COOLDOWN_MS = 1500;
+/** Show a quiet centered clock divider when consecutive turns are more than 15 minutes apart. */
+const TIME_GAP_MS = 15 * 60_000;
+/** Consecutive subagent groups larger than this collapse excess rows with a 1-click expand toggle. */
+const MAX_VISIBLE_SUBAGENTS_COLLAPSED = 5;
+/** Cap initial inline tool stdout lines so giant build logs never freeze timeline layout. */
+const MAX_INLINE_OUTPUT_LINES = 120;
+const MAX_INLINE_OUTPUT_CHARS = 24_000;
+/** Windowed virtualization bounds: keep DOM & React Fibers O(viewport) on 1,000+ turn sessions. */
+const VIRTUALIZE_MIN_ENTRIES = 48;
+const VIRTUALIZE_OVERSCAN_PX = 1200;
+const VIRTUALIZE_TAIL_PIN = 10;
+const VIRTUALIZE_GAP_PX = 8;
 
-/** The first row whose bottom is below the top of the view (rows stack, so a binary search finds it). */
+function isSubagentSpawnItem(item: TimelineItem): item is ToolItem {
+  return (
+    item.kind === "tool" &&
+    item.detail?.type === "subagent" &&
+    item.detail.action === "spawn"
+  );
+}
+
+function rowKindOf(item: TimelineItem): string {
+  if (item.kind === "user") return "user";
+  if (item.kind === "agent") return "agent";
+  if (item.kind === "thought") return "tool";
+  if (item.kind === "permission-result" || item.kind === "driver" || item.kind === "turn-end") {
+    return "meta";
+  }
+  if (item.kind === "plan" || item.kind === "notice" || item.kind === "error") {
+    return "card";
+  }
+  const action = toolAction(item);
+  if (action === "compaction" || action === "chapter") return "divider";
+  if (action === "wrap_up" || action === "start_session") return "card";
+  if (isSubagentSpawnItem(item)) return "subagent";
+  return "tool";
+}
+
+function subagentStatusOf(item: ToolItem): {
+  state: "running" | "paused" | "stopped" | "unknown" | "failed" | "completed";
+  isRunning: boolean;
+  isFailed: boolean;
+} {
+  const detail = item.detail?.type === "subagent" ? item.detail : undefined;
+  const raw = detail?.workflow?.state ?? detail?.state;
+  if (raw === "failed" || (!raw && item.status === "failed")) {
+    return { state: "failed", isRunning: false, isFailed: true };
+  }
+  if (raw === "paused") return { state: "paused", isRunning: true, isFailed: false };
+  if (raw === "stopped") return { state: "stopped", isRunning: false, isFailed: false };
+  if (raw === "unknown") return { state: "unknown", isRunning: false, isFailed: false };
+  if (raw === "running" || raw === "pending") {
+    return { state: "running", isRunning: true, isFailed: false };
+  }
+  if (!raw && (item.status === "in_progress" || item.status === "pending")) {
+    return { state: "running", isRunning: true, isFailed: false };
+  }
+  return { state: "completed", isRunning: false, isFailed: false };
+}
+
+function earlierPrefetchThreshold(scroller: HTMLDivElement, following: boolean): number {
+  if (following) return EARLIER_FOLLOW_FILL_PX;
+  return Math.max(EARLIER_PREFETCH_MIN_PX, scroller.clientHeight);
+}
+
+/** The first content row whose bottom is below the top of the view (rows stack, so a binary search finds it). */
 function firstVisibleRow(track: HTMLElement, viewTop: number): Element | null {
   const rows = track.children;
   let low = 0;
+  // Skip the top pagination sentinel and virtualizer spacers so prepended history keeps the first
+  // real message anchored instead of locking scrollTop at 0.
+  while (
+    low < rows.length &&
+    (rows[low]!.classList.contains("ls-timeline-earlier") ||
+      rows[low]!.classList.contains("ls-timeline-spacer"))
+  ) {
+    low += 1;
+  }
   let high = rows.length - 1;
+  while (high >= low && rows[high]!.classList.contains("ls-timeline-spacer")) {
+    high -= 1;
+  }
   let found: Element | null = null;
   while (low <= high) {
     const middle = (low + high) >> 1;
@@ -126,18 +221,88 @@ function firstVisibleRow(track: HTMLElement, viewTop: number): Element | null {
   return found;
 }
 
+type DisplayEntry =
+  | { kind: "time"; key: string; label: string }
+  | { kind: "row"; row: TurnTimelineRow; index: number }
+  | { kind: "nested-group"; key: string; rows: { row: TurnTimelineRow; index: number }[] }
+  | { kind: "subagent-group"; key: string; items: ToolItem[]; lastIndex: number };
+
+function displayEntryKey(entry: DisplayEntry): string {
+  if (entry.kind === "row") {
+    return entry.row.type === "item" ? entry.row.item.id : entry.row.key;
+  }
+  return entry.key;
+}
+
+function estimateDisplayEntryHeight(entry: DisplayEntry): number {
+  if (entry.kind === "time") return 30;
+  if (entry.kind === "subagent-group") {
+    const shown = Math.min(entry.items.length, MAX_VISIBLE_SUBAGENTS_COLLAPSED);
+    return shown * 46 + (entry.items.length > MAX_VISIBLE_SUBAGENTS_COLLAPSED ? 64 : 4);
+  }
+  if (entry.kind === "nested-group") {
+    return Math.max(44, entry.rows.length * 40);
+  }
+  if (entry.row.type === "work" || entry.row.type === "steps") return 34;
+  switch (entry.row.item.kind) {
+    case "user":
+      return 88;
+    case "agent":
+      return 152;
+    case "plan":
+      return 140;
+    case "error":
+      return 96;
+    case "notice":
+      return 56;
+    case "tool":
+      return isSubagentSpawnItem(entry.row.item) ? 54 : 34;
+    default:
+      return 34;
+  }
+}
+
+function entryContainsItemId(entry: DisplayEntry, itemId: string): boolean {
+  if (entry.kind === "time") return false;
+  if (entry.kind === "subagent-group") {
+    return entry.items.some((item) => item.id === itemId);
+  }
+  if (entry.kind === "nested-group") {
+    return entry.rows.some(
+      ({ row }) =>
+        (row.type === "item" && row.item.id === itemId) ||
+        (row.type === "steps" && row.steps.some((step) => step.id === itemId)),
+    );
+  }
+  if (entry.row.type === "item") return entry.row.item.id === itemId;
+  if (entry.row.type === "work") return entry.row.items.some((it) => it.id === itemId);
+  return entry.row.steps.some((step) => step.id === itemId);
+}
+
 export function TimelineView({
   connection,
   session,
-  view,
+  view: passedView,
   systemNote,
 }: TimelineViewProps) {
-  const t = useT();
+  const { locale, t } = useI18n();
   const copy = useSessionCopy();
   const computerKey = connection.computer.key;
   const sessionKey = sessionKeyOf(computerKey, session.id);
   const ui = useSessionUi(computerKey, session.id);
-  const searchQuery = ui.searchOpen ? ui.searchQuery.trim() : "";
+  const rawSearchQuery = ui.searchOpen ? ui.searchQuery.trim() : "";
+  const searchQuery = useDeferredValue(rawSearchQuery);
+  const lowerSearchQuery = searchQuery.toLowerCase();
+
+  const storedView = useClientSelector(
+    connection,
+    (s) => (passedView ? undefined : s.views[session.id]),
+    undefined,
+  );
+  const view = useMemo(
+    () => passedView ?? storedView ?? emptyView(session.id),
+    [passedView, session.id, storedView],
+  );
 
   const loadingEarlier = useClientSelector(
     connection,
@@ -146,6 +311,8 @@ export function TimelineView({
   );
   const online = useClientSelector(connection, (s) => s.status === "online", false);
   const ready = useClientSelector(connection, (s) => Boolean(s.ready[session.id]), false);
+  const subagents = useClientSelector(connection, (s) => s.subagents?.[session.id], undefined);
+  const workflows = useClientSelector(connection, (s) => s.workflows?.[session.id], undefined);
   const sideSupported = useClientSelector(
     connection,
     (s) => Boolean(s.machine?.agents?.find((agent) => agent.id === session.agent)?.capabilities?.side),
@@ -156,6 +323,17 @@ export function TimelineView({
     (s) => s.promptProgress?.[session.id]?.phase,
     undefined,
   );
+  // Narrow derived selectors: switching Files / Terminal / Changes / Preview tabs or toggling the
+  // Inspector when no subagent tab is active returns `null`/`false` and causes 0 re-renders here.
+  const scopeKey = inspectorScopeKey(computerKey, session.id);
+  const activeSubagentTabId = useStore(inspectorTabsStore, (s) => {
+    const id = s.byScope[scopeKey]?.activeId ?? "";
+    return id.startsWith("subagent:") ? id.slice("subagent:".length) : null;
+  });
+  const inspectorOpenForSubagent = useStore(routerStore, (s) =>
+    activeSubagentTabId !== null ? s.inspectorOpen : false,
+  );
+  const activeSubagentId = inspectorOpenForSubagent ? activeSubagentTabId : null;
 
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
@@ -169,11 +347,29 @@ export function TimelineView({
   const [isAtBottom, setIsAtBottom] = useState(true);
   const isAtBottomRef = useRef(true);
   const pendingJumpRef = useRef<string | null>(null);
+  const fetchingEarlierRef = useRef(false);
+  const stalledAtRef = useRef<number | null>(null);
+  const followAutoFillCountRef = useRef(0);
+  const [autoLoadTick, setAutoLoadTick] = useState(0);
 
   const [openStepKeys, setOpenStepKeys] = useState<Set<string>>(() => new Set());
+  const [seams, setSeams] = useState<ReadonlySet<string>>(() => new Set());
   const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(
     null,
   );
+  const clockNowRef = useRef(Date.now());
+  // Ref holds top item id so `triggerLoadEarlier` / `ResizeObserver` never depend on `view.items`.
+  const topItemIdRef = useRef<string | undefined>(view.items[0]?.id);
+  topItemIdRef.current = view.items[0]?.id;
+
+  // Measured height cache + windowed viewport range for O(viewport) DOM on long sessions.
+  const heightCacheRef = useRef(new Map<string, number>());
+  const [viewportMetrics, setViewportMetrics] = useState<{ scrollTop: number; clientHeight: number }>({
+    scrollTop: 0,
+    clientHeight: 0,
+  });
+  const [pinnedEntryIndex, setPinnedEntryIndex] = useState<number | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
 
   const markAtBottom = useCallback((value: boolean) => {
     if (isAtBottomRef.current === value) return;
@@ -193,8 +389,8 @@ export function TimelineView({
   const openImage = useCallback((src: string, alt: string) => setLightboxImage({ src, alt }), []);
 
   const orderedItems = useMemo(
-    () => cardsAtTurnEnd(view.items, view.turnBreaks),
-    [view.items, view.turnBreaks],
+    () => desktopTimelineItems(cardsAtTurnEnd(view.items, view.turnBreaks), workflows, subagents),
+    [subagents, view.items, view.turnBreaks, workflows],
   );
 
   const openWrapUpId = useMemo(() => openWrapUp(view.items), [view.items]);
@@ -207,16 +403,15 @@ export function TimelineView({
       agent: session.agent,
       turnDurations: view.turnDurations,
       turnActive,
+      seams,
     }),
-    [session.agent, turnActive, view.turnBreaks, view.turnDurations],
+    [seams, session.agent, turnActive, view.turnBreaks, view.turnDurations],
   );
 
   // A search opens any folded turn-work block or step run that holds a match.
   const effectiveOpenSteps = useMemo(() => {
-    const needle = searchQuery.toLowerCase();
-    if (!needle) return openStepKeys;
-    const matches = (item: TimelineItem) =>
-      timelineItemSearchText(item).toLowerCase().includes(needle);
+    if (!lowerSearchQuery) return openStepKeys;
+    const matches = (item: TimelineItem) => timelineItemMatchesQuery(item, lowerSearchQuery);
     let expanded: Set<string> | undefined;
     for (const row of foldTurnTimeline(orderedItems, openStepKeys, foldOptions)) {
       if (row.type === "work" && !openStepKeys.has(row.key) && row.items.some(matches)) {
@@ -236,22 +431,21 @@ export function TimelineView({
       }
     }
     return expanded ?? openStepKeys;
-  }, [foldOptions, openStepKeys, orderedItems, searchQuery]);
+  }, [foldOptions, lowerSearchQuery, openStepKeys, orderedItems]);
 
   const rows = useMemo(
     () => foldTurnTimeline(orderedItems, effectiveOpenSteps, foldOptions),
     [effectiveOpenSteps, foldOptions, orderedItems],
   );
 
-  // Group consecutive nested rows (revealed under an expanded work/steps toggle) so one
-  // unbroken vertical guide rail frames the expanded work process cleanly.
-  type DisplayEntry =
-    | { kind: "row"; row: TurnTimelineRow; index: number }
-    | { kind: "nested-group"; key: string; rows: { row: TurnTimelineRow; index: number }[] };
-
+  // Group consecutive nested rows (under an expanded work/steps toggle) and consecutive top-level
+  // subagent spawns (parallel workers), and insert quiet clock dividers on >15m turn gaps.
   const displayEntries = useMemo<DisplayEntry[]>(() => {
     const entries: DisplayEntry[] = [];
     let nestedGroup: { row: TurnTimelineRow; index: number }[] = [];
+    let subagentGroup: { item: ToolItem; index: number }[] = [];
+    let previousTs = 0;
+
     const flushNested = () => {
       if (nestedGroup.length === 0) return;
       const first = nestedGroup[0]!.row;
@@ -260,17 +454,168 @@ export function TimelineView({
       entries.push({ kind: "nested-group", key: groupKey, rows: nestedGroup });
       nestedGroup = [];
     };
+
+    const flushSubagents = () => {
+      if (subagentGroup.length === 0) return;
+      if (subagentGroup.length === 1) {
+        const only = subagentGroup[0]!;
+        entries.push({ kind: "row", row: { type: "item", item: only.item }, index: only.index });
+      } else {
+        entries.push({
+          kind: "subagent-group",
+          key: `subagents-${subagentGroup[0]!.item.id}`,
+          items: subagentGroup.map((entry) => entry.item),
+          lastIndex: subagentGroup[subagentGroup.length - 1]!.index,
+        });
+      }
+      subagentGroup = [];
+    };
+
     rows.forEach((row, index) => {
       if ("nested" in row && row.nested) {
+        flushSubagents();
         nestedGroup.push({ row, index });
-      } else {
-        flushNested();
-        entries.push({ kind: "row", row, index });
+        return;
+      }
+      flushNested();
+      if (row.type === "item" && isSubagentSpawnItem(row.item)) {
+        subagentGroup.push({ item: row.item, index });
+        if (row.item.ts > 0) previousTs = row.item.ts;
+        return;
+      }
+      flushSubagents();
+      if (
+        row.type === "item" &&
+        row.item.kind === "user" &&
+        row.item.ts > 0 &&
+        previousTs > 0 &&
+        row.item.ts - previousTs > TIME_GAP_MS
+      ) {
+        entries.push({
+          kind: "time",
+          key: `time-${row.item.id}`,
+          label: formatTimelineClock(
+            row.item.ts,
+            clockNowRef.current,
+            locale,
+            copy.yesterdayLabel,
+          ),
+        });
+      }
+      entries.push({ kind: "row", row, index });
+      if (row.type === "item" && row.item.ts > 0) {
+        previousTs = row.item.ts;
+      } else if (row.type === "work") {
+        const lastTs = row.items[row.items.length - 1]?.ts ?? 0;
+        if (lastTs > 0) previousTs = lastTs;
+      } else if (row.type === "steps") {
+        const lastTs = row.steps[row.steps.length - 1]?.ts ?? 0;
+        if (lastTs > 0) previousTs = lastTs;
       }
     });
     flushNested();
+    flushSubagents();
     return entries;
-  }, [rows]);
+  }, [copy.yesterdayLabel, locale, rows]);
+
+  // Cumulative estimated/measured offsets for O(viewport) windowed virtualization on long sessions.
+  const entryOffsets = useMemo(() => {
+    const n = displayEntries.length;
+    const offsets = new Float64Array(n + 1);
+    const cache = heightCacheRef.current;
+    for (let i = 0; i < n; i++) {
+      const entry = displayEntries[i]!;
+      const h = cache.get(displayEntryKey(entry)) ?? estimateDisplayEntryHeight(entry);
+      offsets[i + 1] = offsets[i]! + h + (i > 0 ? VIRTUALIZE_GAP_PX : 0);
+    }
+    return offsets;
+  }, [displayEntries]);
+
+  const isVirtualized =
+    displayEntries.length >= VIRTUALIZE_MIN_ENTRIES && viewportMetrics.clientHeight > 0;
+
+  const virtualWindow = useMemo(() => {
+    const n = displayEntries.length;
+    if (!isVirtualized || n === 0) {
+      return { startIdx: 0, endIdx: n, topSpacerPx: 0, bottomSpacerPx: 0 };
+    }
+    const totalHeight = entryOffsets[n]!;
+    let startIdx: number;
+    let endIdx: number;
+
+    if (followRef.current) {
+      const topLimit = Math.max(0, totalHeight - viewportMetrics.clientHeight - VIRTUALIZE_OVERSCAN_PX);
+      let lo = 0;
+      let hi = n - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (entryOffsets[mid + 1]! < topLimit) lo = mid + 1;
+        else hi = mid;
+      }
+      startIdx = Math.min(lo, Math.max(0, n - VIRTUALIZE_TAIL_PIN));
+      startIdx = startIdx & ~3;
+      endIdx = n;
+    } else {
+      const minTop = Math.max(0, viewportMetrics.scrollTop - VIRTUALIZE_OVERSCAN_PX);
+      const maxBottom =
+        viewportMetrics.scrollTop + viewportMetrics.clientHeight + VIRTUALIZE_OVERSCAN_PX;
+      let lo = 0;
+      let hi = n - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (entryOffsets[mid + 1]! < minTop) lo = mid + 1;
+        else hi = mid;
+      }
+      startIdx = lo & ~3;
+      lo = startIdx;
+      hi = n;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (entryOffsets[mid]! <= maxBottom) lo = mid + 1;
+        else hi = mid;
+      }
+      endIdx = Math.min(n, Math.max(lo, startIdx + 4));
+    }
+
+    if (pinnedEntryIndex !== null && pinnedEntryIndex >= 0 && pinnedEntryIndex < n) {
+      if (pinnedEntryIndex < startIdx) startIdx = pinnedEntryIndex & ~3;
+      if (pinnedEntryIndex >= endIdx) endIdx = Math.min(n, pinnedEntryIndex + 4);
+    }
+
+    const topSpacerPx =
+      startIdx > 0 ? Math.max(0, Math.round(entryOffsets[startIdx]! - VIRTUALIZE_GAP_PX)) : 0;
+    const bottomSpacerPx =
+      endIdx < n
+        ? Math.max(0, Math.round(totalHeight - entryOffsets[endIdx]! - VIRTUALIZE_GAP_PX))
+        : 0;
+    return { startIdx, endIdx, topSpacerPx, bottomSpacerPx };
+  }, [displayEntries.length, entryOffsets, isVirtualized, pinnedEntryIndex, viewportMetrics]);
+
+  const measureVisibleEntries = useCallback(() => {
+    const track = trackRef.current;
+    if (!track) return;
+    const cache = heightCacheRef.current;
+    const children = track.children;
+    for (let i = 0; i < children.length; i++) {
+      const el = children[i] as HTMLElement;
+      const key = el.dataset.entryKey;
+      if (!key) continue;
+      const h = el.offsetHeight;
+      if (h > 0) cache.set(key, h);
+    }
+  }, []);
+
+  const syncViewportMetrics = useCallback(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    const nextTop = Math.round(scroller.scrollTop / 64) * 64;
+    const nextHeight = scroller.clientHeight;
+    setViewportMetrics((prev) =>
+      prev.scrollTop === nextTop && prev.clientHeight === nextHeight
+        ? prev
+        : { scrollTop: nextTop, clientHeight: nextHeight },
+    );
+  }, []);
 
   const noteAnchor = useCallback(() => {
     // While following the bottom we never restore a top anchor, so skip layout reads to avoid
@@ -294,34 +639,44 @@ export function TimelineView({
   }, []);
 
   const writeScrollTop = useCallback((scroller: HTMLDivElement, top: number) => {
+    const before = scroller.scrollTop;
     scroller.scrollTop = top;
-    expectedTopRef.current = scroller.scrollTop;
+    if (scroller.scrollTop !== before) {
+      expectedTopRef.current = scroller.scrollTop;
+    }
   }, []);
 
   /** After any change of height: back to the newest message, or the top row where it was. */
   const settle = useCallback(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
+    measureVisibleEntries();
     if (followRef.current) {
       writeScrollTop(scroller, scroller.scrollHeight);
       anchorRef.current = null;
       return;
     }
     const anchor = anchorRef.current;
+    let adjusted = false;
     if (anchor) {
       const viewTop = scroller.getBoundingClientRect().top;
       const moved = anchor.node.isConnected
         ? anchor.node.getBoundingClientRect().top - viewTop - anchor.offset
         : // The row was replaced (a folded run regrouped): hold the distance from the end.
           scroller.scrollHeight - scroller.scrollTop - anchor.fromBottom;
-      if (Math.abs(moved) >= 0.5) writeScrollTop(scroller, scroller.scrollTop + moved);
-    }
-      const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      if (distance < FOLLOW_DISTANCE_PX) {
-        markAtBottom(true);
+      if (Math.abs(moved) >= 0.5) {
+        writeScrollTop(scroller, scroller.scrollTop + moved);
+        adjusted = true;
       }
+    }
+    const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    if (distance < FOLLOW_DISTANCE_PX) {
+      markAtBottom(true);
+    }
+    if (adjusted || !anchor || !anchor.node.isConnected) {
       noteAnchor();
-  }, [markAtBottom, noteAnchor, writeScrollTop]);
+    }
+  }, [markAtBottom, measureVisibleEntries, noteAnchor, writeScrollTop]);
 
   // Text released by the streaming smoother, images and highlighting all change height without a
   // new render here; the observer sees every one of them before paint.
@@ -345,17 +700,130 @@ export function TimelineView({
     settle();
   }, [markAtBottom, settle, ui.followNonce]);
 
-  const triggerLoadEarlier = useCallback(async () => {
-    if (loadingEarlier || view.startSeq <= 0 || !online) return;
-    try {
-      // The anchor keeps the reader's place when the page lands; nothing to restore on failure.
-      await connection.store.getState().loadEarlier(session.id);
-    } catch (error) {
-      reportDesktopError(error);
-    }
-  }, [connection.store, loadingEarlier, online, session.id, view.startSeq]);
+  useEffect(() => {
+    fetchingEarlierRef.current = false;
+    stalledAtRef.current = null;
+    followAutoFillCountRef.current = 0;
+    heightCacheRef.current.clear();
+    setPinnedEntryIndex(null);
+    setSeams(new Set());
+  }, [session.id]);
 
-  // Turn Outline and Find jumps: a target folded into a step run is opened first.
+  useEffect(
+    () => () => {
+      if (scrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (online) stalledAtRef.current = null;
+  }, [online]);
+
+  const triggerLoadEarlier = useCallback(
+    async (asked = false) => {
+      if (
+        fetchingEarlierRef.current ||
+        loadingEarlier ||
+        view.startSeq <= 0 ||
+        !online ||
+        !ready
+      ) {
+        return;
+      }
+      if (!asked && stalledAtRef.current !== null) return;
+      const following = followRef.current;
+      if (!asked && following && followAutoFillCountRef.current >= MAX_FOLLOW_AUTO_FILL_PAGES) {
+        return;
+      }
+      if (!asked && following) {
+        followAutoFillCountRef.current += 1;
+      }
+      const beforeStartSeq = view.startSeq;
+      const seamCandidate = topItemIdRef.current;
+      fetchingEarlierRef.current = true;
+      stalledAtRef.current = null;
+      try {
+        // Record the current top item as a fold seam so prepended history doesn't merge across it
+        // and replace the anchored DOM node.
+        if (seamCandidate) {
+          setSeams((prev) => (prev.has(seamCandidate) ? prev : new Set(prev).add(seamCandidate)));
+        }
+        // The anchor keeps the reader's place when the page lands; nothing to restore on failure.
+        const landed = await connection.store.getState().loadEarlier(session.id);
+        const nextStartSeq =
+          connection.store.getState().views[session.id]?.startSeq ?? beforeStartSeq;
+        if (!landed || nextStartSeq >= beforeStartSeq) {
+          stalledAtRef.current = Date.now();
+        }
+      } catch (error) {
+        stalledAtRef.current = Date.now();
+        reportDesktopError(error);
+      } finally {
+        fetchingEarlierRef.current = false;
+      }
+      if (stalledAtRef.current === null) {
+        setAutoLoadTick((n) => n + 1);
+      }
+    },
+    [connection.store, loadingEarlier, online, ready, session.id, view.startSeq],
+  );
+
+  const maybeAutoLoadEarlier = useCallback(
+    (options?: { allowStalledRetry?: boolean; requireLayout?: boolean }) => {
+      const scroller = scrollerRef.current;
+      if (!scroller) return;
+      if (options?.requireLayout && scroller.clientHeight <= 0) return;
+      if (view.startSeq <= 0 || !online || !ready || loadingEarlier || fetchingEarlierRef.current) {
+        return;
+      }
+      const threshold = earlierPrefetchThreshold(scroller, followRef.current);
+      if (scroller.scrollTop >= threshold) {
+        stalledAtRef.current = null;
+        return;
+      }
+      if (stalledAtRef.current !== null) {
+        if (
+          !options?.allowStalledRetry ||
+          Date.now() - stalledAtRef.current < STALLED_RETRY_COOLDOWN_MS
+        ) {
+          return;
+        }
+      }
+      void triggerLoadEarlier(Boolean(options?.allowStalledRetry));
+    },
+    [loadingEarlier, online, ready, triggerLoadEarlier, view.startSeq],
+  );
+
+  const maybeAutoLoadEarlierRef = useRef(maybeAutoLoadEarlier);
+  maybeAutoLoadEarlierRef.current = maybeAutoLoadEarlier;
+
+  // After layout settles (initial open with folded rows, a page of subagent-only updates that added
+  // little height, collapsing steps, or reconnecting), keep loading automatically if still near top.
+  useEffect(() => {
+    maybeAutoLoadEarlierRef.current({ requireLayout: true });
+  }, [autoLoadTick, loadingEarlier, online, ready, rows.length, view.startSeq]);
+
+  // Growing the viewport (e.g. maximizing the window) updates virtualizer metrics and can bring
+  // the top edge into the prefetch zone. Mounted once per session (zero 60 Hz teardown/recreate).
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    syncViewportMetrics();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      syncViewportMetrics();
+      settle();
+      maybeAutoLoadEarlierRef.current({ requireLayout: true });
+    });
+    observer.observe(scroller);
+    return () => observer.disconnect();
+  }, [settle, syncViewportMetrics]);
+
+  // Turn Outline and Find jumps: a target folded into a step run is opened first; if off-window
+  // in the virtualizer, jump straight to its cached offset and pin it until mounted.
   useEffect(() => {
     if (ui.scrollToItemId) pendingJumpRef.current = ui.scrollToItemId;
   }, [ui.scrollNonce, ui.scrollToItemId]);
@@ -385,7 +853,20 @@ export function TimelineView({
     const target = scroller.querySelector<HTMLElement>(
       `[data-turn-item-id="${escapedId}"]`,
     );
-    if (!target) return;
+    if (!target) {
+      if (isVirtualized) {
+        const entryIdx = displayEntries.findIndex((entry) => entryContainsItemId(entry, itemId));
+        if (entryIdx >= 0 && pinnedEntryIndex !== entryIdx) {
+          followRef.current = false;
+          markAtBottom(false);
+          const approxTop = Math.max(0, entryOffsets[entryIdx]! - scroller.clientHeight * 0.35);
+          writeScrollTop(scroller, approxTop);
+          setPinnedEntryIndex(entryIdx);
+          syncViewportMetrics();
+        }
+      }
+      return;
+    }
     pendingJumpRef.current = null;
     followRef.current = false;
     markAtBottom(false);
@@ -393,7 +874,20 @@ export function TimelineView({
       target.scrollIntoView({ block: "center" });
     }
     noteAnchor();
-  }, [effectiveOpenSteps, markAtBottom, noteAnchor, rows, ui.scrollNonce]);
+    if (pinnedEntryIndex !== null) setPinnedEntryIndex(null);
+  }, [
+    displayEntries,
+    effectiveOpenSteps,
+    entryOffsets,
+    isVirtualized,
+    markAtBottom,
+    noteAnchor,
+    pinnedEntryIndex,
+    rows,
+    syncViewportMetrics,
+    ui.scrollNonce,
+    writeScrollTop,
+  ]);
 
   const handleScroll = () => {
     const scroller = scrollerRef.current;
@@ -404,16 +898,28 @@ export function TimelineView({
     const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
     const nearBottom = distance < FOLLOW_DISTANCE_PX;
     followRef.current = nearBottom;
+    if (!nearBottom) followAutoFillCountRef.current = 0;
     markAtBottom(nearBottom);
     noteAnchor();
-    if (scroller.scrollTop < 64 && view.startSeq > 0 && !loadingEarlier) {
-      void triggerLoadEarlier();
+    maybeAutoLoadEarlier();
+    if (displayEntries.length >= VIRTUALIZE_MIN_ENTRIES) {
+      if (typeof requestAnimationFrame === "function") {
+        if (scrollRafRef.current === null) {
+          scrollRafRef.current = requestAnimationFrame(() => {
+            scrollRafRef.current = null;
+            syncViewportMetrics();
+          });
+        }
+      } else {
+        syncViewportMetrics();
+      }
     }
   };
 
   // Reading back starts with the wheel, a key or the scrollbar, before the scroll event lands;
   // stop following right away or a streamed chunk would pull the view back down first.
   const stopFollowing = () => {
+    followAutoFillCountRef.current = 0;
     if (!followRef.current) return;
     followRef.current = false;
     noteAnchor();
@@ -427,17 +933,26 @@ export function TimelineView({
     markAtBottom(true);
     // Instant: a smooth scroll's own intermediate events would read as reading back.
     writeScrollTop(scroller, scroller.scrollHeight);
+    if (displayEntries.length >= VIRTUALIZE_MIN_ENTRIES) {
+      syncViewportMetrics();
+    }
   };
 
-  const historicalCutoff = Math.max(0, rows.length - 12);
+  const historicalCutoff = Math.max(0, rows.length - 16);
   const showLiveRow = turnActive || promptPhase !== undefined;
 
-  const renderTimelineRow = (row: TurnTimelineRow, idx: number, nested = false) => {
-    const isHistorical = !searchQuery && !nested && idx < historicalCutoff;
+  const renderTimelineRow = (
+    row: TurnTimelineRow,
+    idx: number,
+    nested = false,
+    entryKey?: string,
+  ) => {
+    const isHistorical = !lowerSearchQuery && !nested && idx < historicalCutoff;
     if (row.type === "work") {
       return (
         <TurnWorkRow
           key={row.key}
+          entryKey={entryKey}
           workKey={row.key}
           steps={row.steps}
           durationMs={row.durationMs}
@@ -451,6 +966,7 @@ export function TimelineView({
       return (
         <StepSummaryRow
           key={row.key}
+          entryKey={entryKey}
           stepKey={row.key}
           steps={row.steps}
           open={effectiveOpenSteps.has(row.key)}
@@ -459,17 +975,26 @@ export function TimelineView({
         />
       );
     }
+    // Only pass a non-empty `searchQuery` to items that actually match, so `⌘F` never mounts
+    // unrelated collapsed tool bodies or lifts giant-log truncation across the whole session.
+    const itemSearchQuery =
+      lowerSearchQuery && timelineItemMatchesQuery(row.item, lowerSearchQuery)
+        ? searchQuery
+        : "";
     return (
       <TimelineItemRow
         key={row.item.id}
+        entryKey={entryKey}
         item={row.item}
-        historical={isHistorical}
+        historical={isHistorical && !itemSearchQuery}
         compact={nested}
+        online={online}
+        isSubagentTabOpen={activeSubagentId === row.item.id}
         connection={connection}
         sessionId={session.id}
         cwd={session.cwd}
         sessionKey={sessionKey}
-        searchQuery={searchQuery}
+        searchQuery={itemSearchQuery}
         isTurnActive={row.item.kind === "notice" && turnActive}
         showItemQuestions={showItemQuestions}
         wrapUpOpen={row.item.id === openWrapUpId}
@@ -486,10 +1011,22 @@ export function TimelineView({
           className="ls-timeline-scroller"
           onScroll={handleScroll}
           onWheel={(event) => {
-            if (event.deltaY < 0) stopFollowing();
+            if (event.deltaY < 0) {
+              stopFollowing();
+              maybeAutoLoadEarlier({
+                allowStalledRetry: (scrollerRef.current?.scrollTop ?? 0) <= 1,
+                requireLayout: true,
+              });
+            }
           }}
           onKeyDown={(event) => {
-            if (["ArrowUp", "PageUp", "Home"].includes(event.key)) stopFollowing();
+            if (["ArrowUp", "PageUp", "Home"].includes(event.key)) {
+              stopFollowing();
+              maybeAutoLoadEarlier({
+                allowStalledRetry: (scrollerRef.current?.scrollTop ?? 0) <= 1,
+                requireLayout: true,
+              });
+            }
           }}
           onPointerDown={(event) => {
             if (event.target === event.currentTarget) stopFollowing();
@@ -499,17 +1036,18 @@ export function TimelineView({
           aria-relevant="additions"
         >
           <div ref={trackRef} className="ls-timeline-track">
-            {/* Top pagination control */}
+            {/* Top pagination sentinel: auto-loads near top, stays clickable as a fallback */}
             {view.startSeq > 0 && (
               <div className="ls-timeline-earlier">
                 <Button
-                  variant="secondary"
+                  variant="ghost"
                   size="sm"
                   loading={loadingEarlier}
+                  loadingLabel={copy.loadingEarlier}
                   disabled={!online || loadingEarlier}
-                  onClick={() => void triggerLoadEarlier()}
+                  onClick={() => void triggerLoadEarlier(true)}
                 >
-                  {loadingEarlier ? copy.loadingEarlier : copy.loadEarlier}
+                  {copy.loadEarlier}
                 </Button>
               </div>
             )}
@@ -527,14 +1065,77 @@ export function TimelineView({
               </div>
             )}
 
-            {displayEntries.map((entry) =>
-              entry.kind === "nested-group" ? (
-                <div key={entry.key} className="ls-timeline-nested-group">
-                  {entry.rows.map(({ row, index }) => renderTimelineRow(row, index, true))}
-                </div>
-              ) : (
-                renderTimelineRow(entry.row, entry.index, false)
-              ),
+            {virtualWindow.topSpacerPx > 0 && (
+              <div
+                className="ls-timeline-spacer"
+                style={{ blockSize: virtualWindow.topSpacerPx }}
+                aria-hidden="true"
+              />
+            )}
+
+            {displayEntries
+              .slice(virtualWindow.startIdx, virtualWindow.endIdx)
+              .map((entry) => {
+                const key = displayEntryKey(entry);
+                if (entry.kind === "time") {
+                  return (
+                    <div
+                      key={entry.key}
+                      data-entry-key={key}
+                      className="ls-timeline-item ls-timeline-time-sep"
+                      data-row-kind="time"
+                    >
+                      <span>{entry.label}</span>
+                    </div>
+                  );
+                }
+                if (entry.kind === "nested-group") {
+                  const groupHistorical =
+                    !lowerSearchQuery &&
+                    entry.rows[entry.rows.length - 1]!.index < historicalCutoff;
+                  return (
+                    <div
+                      key={entry.key}
+                      data-entry-key={key}
+                      className="ls-timeline-nested-group"
+                      data-historical={groupHistorical ? "true" : undefined}
+                    >
+                      {entry.rows.map(({ row, index }) => renderTimelineRow(row, index, true))}
+                    </div>
+                  );
+                }
+                if (entry.kind === "subagent-group") {
+                  const groupHistorical =
+                    !lowerSearchQuery && entry.lastIndex < historicalCutoff;
+                  const groupHasMatch = Boolean(
+                    lowerSearchQuery &&
+                      entry.items.some((item) =>
+                        timelineItemMatchesQuery(item, lowerSearchQuery),
+                      ),
+                  );
+                  return (
+                    <SubagentGroupRow
+                      key={entry.key}
+                      entryKey={key}
+                      items={entry.items}
+                      historical={groupHistorical && !groupHasMatch}
+                      online={online}
+                      activeSubagentId={activeSubagentId}
+                      searchQuery={groupHasMatch ? searchQuery : ""}
+                      connection={connection}
+                      sessionId={session.id}
+                    />
+                  );
+                }
+                return renderTimelineRow(entry.row, entry.index, false, key);
+              })}
+
+            {virtualWindow.bottomSpacerPx > 0 && (
+              <div
+                className="ls-timeline-spacer"
+                style={{ blockSize: virtualWindow.bottomSpacerPx }}
+                aria-hidden="true"
+              />
             )}
 
             {/* Pending Session Approvals & Questions */}
@@ -633,6 +1234,7 @@ export function TimelineView({
 
 const TurnWorkRow = memo(
   function TurnWorkRow({
+    entryKey,
     workKey,
     steps,
     durationMs,
@@ -640,6 +1242,7 @@ const TurnWorkRow = memo(
     historical,
     onToggle,
   }: {
+    entryKey?: string;
     workKey: string;
     steps: Step[];
     durationMs?: number;
@@ -650,7 +1253,12 @@ const TurnWorkRow = memo(
     const summary = useMemo(() => describeTurnWork(steps, durationMs), [durationMs, steps]);
 
     return (
-      <div className="ls-timeline-item" data-historical={historical ? "true" : undefined}>
+      <div
+        className="ls-timeline-item"
+        data-entry-key={entryKey}
+        data-row-kind="work"
+        data-historical={historical ? "true" : undefined}
+      >
         <button
           type="button"
           className="ls-turn-work-btn"
@@ -672,13 +1280,15 @@ const TurnWorkRow = memo(
     );
   },
   (prev, next) =>
+    prev.entryKey === next.entryKey &&
     prev.workKey === next.workKey &&
     prev.durationMs === next.durationMs &&
     prev.open === next.open &&
     prev.historical === next.historical &&
     prev.onToggle === next.onToggle &&
-    prev.steps.length === next.steps.length &&
-    prev.steps.every((s, idx) => s === next.steps[idx]),
+    (prev.steps === next.steps ||
+      (prev.steps.length === next.steps.length &&
+        prev.steps.every((s, idx) => s === next.steps[idx]))),
 );
 
 /* ============================================================================
@@ -687,12 +1297,14 @@ const TurnWorkRow = memo(
 
 const StepSummaryRow = memo(
   function StepSummaryRow({
+    entryKey,
     stepKey,
     steps,
     open,
     historical,
     onToggle,
   }: {
+    entryKey?: string;
     stepKey: string;
     steps: Step[];
     open: boolean;
@@ -705,7 +1317,12 @@ const StepSummaryRow = memo(
     const hasAgentFailure = tally.failedAgents > 0;
 
     return (
-      <div className="ls-timeline-item" data-historical={historical ? "true" : undefined}>
+      <div
+        className="ls-timeline-item"
+        data-entry-key={entryKey}
+        data-row-kind="tool"
+        data-historical={historical ? "true" : undefined}
+      >
         <button
           type="button"
           className="ls-step-summary-btn"
@@ -730,12 +1347,14 @@ const StepSummaryRow = memo(
     );
   },
   (prev, next) =>
+    prev.entryKey === next.entryKey &&
     prev.stepKey === next.stepKey &&
     prev.open === next.open &&
     prev.historical === next.historical &&
     prev.onToggle === next.onToggle &&
-    prev.steps.length === next.steps.length &&
-    prev.steps.every((s, idx) => s === next.steps[idx]),
+    (prev.steps === next.steps ||
+      (prev.steps.length === next.steps.length &&
+        prev.steps.every((s, idx) => s === next.steps[idx]))),
 );
 
 /* ============================================================================
@@ -743,9 +1362,12 @@ const StepSummaryRow = memo(
  * ============================================================================ */
 
 interface TimelineItemRowProps {
+  entryKey?: string;
   item: TimelineItem;
   historical: boolean;
   compact?: boolean;
+  online: boolean;
+  isSubagentTabOpen: boolean;
   connection: Connection;
   sessionId: string;
   cwd: string;
@@ -760,9 +1382,12 @@ interface TimelineItemRowProps {
 }
 
 const TimelineItemRow = memo(function TimelineItemRow({
+  entryKey,
   item,
   historical,
   compact = false,
+  online,
+  isSubagentTabOpen,
   connection,
   sessionId,
   cwd,
@@ -777,12 +1402,15 @@ const TimelineItemRow = memo(function TimelineItemRow({
   return (
     <div
       className="ls-timeline-item"
+      data-entry-key={entryKey}
       data-turn-item-id={item.id}
+      data-row-kind={rowKindOf(item)}
       data-historical={historical ? "true" : undefined}
     >
       {item.kind === "user" && (
         <UserTurnRow
           item={item}
+          online={online}
           connection={connection}
           sessionId={sessionId}
           cwd={cwd}
@@ -808,6 +1436,8 @@ const TimelineItemRow = memo(function TimelineItemRow({
         <ToolCallRow
           item={item}
           compact={compact}
+          online={online}
+          isSubagentTabOpen={isSubagentTabOpen}
           connection={connection}
           sessionId={sessionId}
           cwd={cwd}
@@ -842,8 +1472,9 @@ const TimelineItemRow = memo(function TimelineItemRow({
  * User Turn
  * ============================================================================ */
 
-function UserTurnRow({
+const UserTurnRow = memo(function UserTurnRow({
   item,
+  online,
   connection,
   sessionId,
   cwd,
@@ -851,6 +1482,7 @@ function UserTurnRow({
   onOpenImage,
 }: {
   item: Extract<TimelineItem, { kind: "user" }>;
+  online: boolean;
   connection: Connection;
   sessionId: string;
   cwd: string;
@@ -858,7 +1490,6 @@ function UserTurnRow({
   onOpenImage: (src: string, alt: string) => void;
 }) {
   const copy = useSessionCopy();
-  const online = useClientSelector(connection, (s) => s.status === "online", false);
 
   const parsedView = useMemo(() => userMessageView(item.blocks), [item.blocks]);
   const rawText = useMemo(() => userMessageText(item.blocks), [item.blocks]);
@@ -1000,7 +1631,7 @@ function UserTurnRow({
       </div>
     </div>
   );
-}
+});
 
 const DIRECT_THUMB_URI = /^(?:data:image\/|https?:\/\/|blob:)/i;
 
@@ -1140,7 +1771,7 @@ function SessionImageThumb({
  * Agent Turn
  * ============================================================================ */
 
-function AgentTurnRow({
+const AgentTurnRow = memo(function AgentTurnRow({
   item,
   connection,
   sessionId,
@@ -1215,7 +1846,7 @@ function AgentTurnRow({
       )}
     </div>
   );
-}
+});
 
 function ThoughtTurnRow({
   item,
@@ -1225,19 +1856,54 @@ function ThoughtTurnRow({
   searchQuery: string;
 }) {
   const copy = useSessionCopy();
+  const [hasOpened, setHasOpened] = useState(() => Boolean(searchQuery));
+  const shouldMountBody = hasOpened || Boolean(searchQuery);
   if (!item.text.trim()) return null;
   return (
     <CollapsibleLog
       className="ls-timeline-thought-log"
+      open={searchQuery ? true : undefined}
       defaultOpen={Boolean(searchQuery)}
+      onOpenChange={(open) => {
+        if (open) setHasOpened(true);
+      }}
       title={
         <span className="ls-thought-summary-text">
           {copy.thoughtLabel}
         </span>
       }
     >
-      <MarkdownView text={item.text} streaming={item.streaming} searchQuery={searchQuery} />
+      {shouldMountBody ? (
+        <MarkdownView text={item.text} streaming={item.streaming} searchQuery={searchQuery} />
+      ) : null}
     </CollapsibleLog>
+  );
+}
+
+/** A calm hairline divider for context compaction and chapter markers. */
+function TimelineDivider({
+  label,
+  busy = false,
+  strong = false,
+}: {
+  label: string;
+  busy?: boolean;
+  strong?: boolean;
+}) {
+  return (
+    <div
+      className="ls-timeline-divider"
+      data-strong={strong ? "true" : undefined}
+      role="separator"
+      aria-label={label}
+    >
+      <span className="ls-timeline-divider__line" aria-hidden="true" />
+      <span className="ls-timeline-divider__label">
+        {busy && <DesktopIcon name="spinner" size="xs" />}
+        <span>{label}</span>
+      </span>
+      <span className="ls-timeline-divider__line" aria-hidden="true" />
+    </div>
   );
 }
 
@@ -1248,6 +1914,8 @@ function ThoughtTurnRow({
 function ToolCallRow({
   item,
   compact = false,
+  online,
+  isSubagentTabOpen,
   connection,
   sessionId,
   cwd,
@@ -1258,6 +1926,8 @@ function ToolCallRow({
 }: {
   item: ToolItem;
   compact?: boolean;
+  online: boolean;
+  isSubagentTabOpen: boolean;
   connection: Connection;
   sessionId: string;
   cwd: string;
@@ -1266,13 +1936,75 @@ function ToolCallRow({
   wrapUpOpen: boolean;
   onOpenImage: (src: string, alt: string) => void;
 }) {
+  const copy = useSessionCopy();
   const action = toolAction(item);
+
+  const diffChanges = useMemo(
+    () =>
+      item.content.filter(
+        (c): c is Extract<typeof c, { type: "diff" | "patch" }> =>
+          c.type === "diff" || c.type === "patch",
+      ),
+    [item.content],
+  );
+  const imageOutputs = useMemo(
+    () =>
+      item.content.flatMap((c): Extract<ContentBlock, { type: "image" }>[] => {
+        if (c.type !== "content") return [];
+        if (c.content.type === "image") return [c.content];
+        if (
+          c.content.type === "resource_link" &&
+          c.content.kind !== "skill" &&
+          isImageResource(c.content.uri, c.content.mimeType)
+        ) {
+          return [{ type: "image", mimeType: c.content.mimeType || "image/*", uri: c.content.uri }];
+        }
+        return [];
+      }),
+    [item.content],
+  );
+  const totalStat = useMemo(
+    () =>
+      diffChanges.reduce(
+        (acc, change) => {
+          const s = changeStat(change);
+          return { added: acc.added + s.added, removed: acc.removed + s.removed };
+        },
+        { added: 0, removed: 0 },
+      ),
+    [diffChanges],
+  );
+
+  const planMarkdown = proposedPlan(item);
+  const defaultOpen =
+    (!compact && (diffChanges.length > 0 || Boolean(planMarkdown))) || Boolean(searchQuery);
+  const [hasOpened, setHasOpened] = useState(defaultOpen);
+  const [showAllOutput, setShowAllOutput] = useState(false);
+
+  // Compaction / chapter markers render as sleek hairline dividers (matching Claude Desktop & mobile).
+  if (action === "compaction") {
+    return (
+      <TimelineDivider
+        label={compactionLabel(item)}
+        busy={item.status === "in_progress"}
+      />
+    );
+  }
+  if (action === "chapter") {
+    return (
+      <TimelineDivider
+        label={toolLabel(item).subject ?? copy.newChapter}
+        strong
+      />
+    );
+  }
 
   // Wrap-up card at end of turn
   if (action === "wrap_up") {
     return (
       <WrapUpTurnCard
         item={item}
+        online={online}
         connection={connection}
         sessionId={sessionId}
         cwd={cwd}
@@ -1289,10 +2021,12 @@ function ToolCallRow({
   }
 
   // Subagent spawn card
-  if (item.detail?.type === "subagent" && item.detail.action === "spawn") {
+  if (isSubagentSpawnItem(item)) {
     return (
       <SubagentSpawnCard
         item={item}
+        online={online}
+        isTabOpen={isSubagentTabOpen}
         connection={connection}
         sessionId={sessionId}
       />
@@ -1304,34 +2038,8 @@ function ToolCallRow({
   const outcome = toolOutcome(item);
   const cmd = toolCommand(item);
   const output = toolOutput(item);
-  const planMarkdown = proposedPlan(item);
   const path = toolPath(item);
   const note = exitNote(item);
-
-  const diffChanges = item.content.filter(
-    (c): c is Extract<typeof c, { type: "diff" | "patch" }> =>
-      c.type === "diff" || c.type === "patch",
-  );
-  const imageOutputs = item.content.flatMap((c): Extract<ContentBlock, { type: "image" }>[] => {
-    if (c.type !== "content") return [];
-    if (c.content.type === "image") return [c.content];
-    if (
-      c.content.type === "resource_link" &&
-      c.content.kind !== "skill" &&
-      isImageResource(c.content.uri, c.content.mimeType)
-    ) {
-      return [{ type: "image", mimeType: c.content.mimeType || "image/*", uri: c.content.uri }];
-    }
-    return [];
-  });
-
-  const totalStat = diffChanges.reduce(
-    (acc, change) => {
-      const s = changeStat(change);
-      return { added: acc.added + s.added, removed: acc.removed + s.removed };
-    },
-    { added: 0, removed: 0 },
-  );
 
   const hasBody =
     !isQuietTool(item) &&
@@ -1364,6 +2072,7 @@ function ToolCallRow({
         <span
           className="ls-tool-subject"
           data-code={label.style === "code" ? "true" : undefined}
+          title={parts.subject}
           onClick={
             path
               ? (e) => {
@@ -1388,191 +2097,430 @@ function ToolCallRow({
     return <div className="ls-tool-row-inline">{summaryContent}</div>;
   }
 
+  const shouldMountBody = hasOpened || defaultOpen || Boolean(searchQuery);
+  const trimmedOutput = output.trim();
+  const outputTail = (() => {
+    if (!shouldMountBody || !trimmedOutput || diffChanges.length > 0) {
+      return { text: "", hiddenLines: 0, totalLines: 0 };
+    }
+    const lines = output.replace(/\n+$/, "").split("\n");
+    const exceeds =
+      lines.length > MAX_INLINE_OUTPUT_LINES || output.length > MAX_INLINE_OUTPUT_CHARS;
+    if (showAllOutput || Boolean(searchQuery) || !exceeds) {
+      return { text: output, hiddenLines: 0, totalLines: lines.length };
+    }
+    const kept = lines.slice(-MAX_INLINE_OUTPUT_LINES);
+    const tailText = kept.join("\n");
+    const clipped =
+      tailText.length > MAX_INLINE_OUTPUT_CHARS
+        ? tailText.slice(-MAX_INLINE_OUTPUT_CHARS)
+        : tailText;
+    return {
+      text: clipped,
+      hiddenLines: Math.max(1, lines.length - kept.length),
+      totalLines: lines.length,
+    };
+  })();
+
   return (
     <CollapsibleLog
       className="ls-timeline-tool-log"
-      defaultOpen={(!compact && (diffChanges.length > 0 || Boolean(planMarkdown))) || Boolean(searchQuery)}
+      open={searchQuery ? true : undefined}
+      defaultOpen={defaultOpen}
+      onOpenChange={(open) => {
+        if (open) setHasOpened(true);
+      }}
       title={summaryContent}
     >
-      <div className="ls-tool-body">
-        {planMarkdown && (
-          <MarkdownView
-            text={planMarkdown}
-            computerKey={connection.computer.key}
-            connection={connection}
-            sessionId={sessionId}
-            cwd={cwd}
-            searchQuery={searchQuery}
-            onOpenImage={onOpenImage}
-          />
-        )}
+      {shouldMountBody ? (
+        <div className="ls-tool-body">
+          {planMarkdown && (
+            <MarkdownView
+              text={planMarkdown}
+              computerKey={connection.computer.key}
+              connection={connection}
+              sessionId={sessionId}
+              cwd={cwd}
+              searchQuery={searchQuery}
+              onOpenImage={onOpenImage}
+            />
+          )}
 
-        {diffChanges.map((change, idx) => (
-          <DiffBlock
-            key={idx}
-            change={change}
-            computerKey={connection.computer.key}
-            sessionId={sessionId}
-            sessionKey={sessionKey}
-            cwd={cwd}
-          />
-        ))}
+          {diffChanges.map((change, idx) => (
+            <DiffBlock
+              key={idx}
+              change={change}
+              computerKey={connection.computer.key}
+              sessionId={sessionId}
+              sessionKey={sessionKey}
+              cwd={cwd}
+            />
+          ))}
 
-        {cmd && (
-          <pre className="ls-tool-pre" tabIndex={0}>
-            $ {cmd}
-          </pre>
-        )}
+          {cmd && (
+            <pre className="ls-tool-pre" tabIndex={0}>
+              $ {cmd}
+            </pre>
+          )}
 
-        {output.trim() && diffChanges.length === 0 && (
-          <pre className="ls-tool-pre" tabIndex={0}>
-            {output}
-          </pre>
-        )}
+          {trimmedOutput && diffChanges.length === 0 && (
+            <>
+              {(outputTail.hiddenLines > 0 || showAllOutput) && (
+                <button
+                  type="button"
+                  className="ls-tool-output-toggle"
+                  onClick={() => setShowAllOutput((v) => !v)}
+                >
+                  {showAllOutput
+                    ? copy.collapseOutput
+                    : copy.showFullOutput(outputTail.hiddenLines, outputTail.totalLines)}
+                </button>
+              )}
+              <pre className="ls-tool-pre" tabIndex={0}>
+                {outputTail.text}
+              </pre>
+            </>
+          )}
 
-        {imageOutputs.map((block, idx) => (
-          <SessionImageThumb
-            key={idx}
-            block={block}
-            connection={connection}
-            sessionId={sessionId}
-            cwd={cwd}
-            onOpen={onOpenImage}
-          />
-        ))}
+          {imageOutputs.map((block, idx) => (
+            <SessionImageThumb
+              key={idx}
+              block={block}
+              connection={connection}
+              sessionId={sessionId}
+              cwd={cwd}
+              onOpen={onOpenImage}
+            />
+          ))}
 
-        {note && <div className="ls-tool-exit-note">{note}</div>}
-      </div>
+          {note && <div className="ls-tool-exit-note">{note}</div>}
+        </div>
+      ) : null}
     </CollapsibleLog>
   );
 }
 
 /* ============================================================================
- * Subagent Spawn Card (`<SubagentGlyph>` + Cancel + Nested Timeline)
+ * Subagent Group & Spawn Card (`<SubagentGlyph>` + Live Activity + Cancel)
  * ============================================================================ */
 
-function SubagentSpawnCard({
-  item,
-  connection,
-  sessionId,
-}: {
+const SubagentGroupRow = memo(
+  function SubagentGroupRow({
+    entryKey,
+    items,
+    historical,
+    online,
+    activeSubagentId,
+    searchQuery,
+    connection,
+    sessionId,
+  }: {
+    entryKey?: string;
+    items: ToolItem[];
+    historical: boolean;
+    online: boolean;
+    activeSubagentId: string | null;
+    searchQuery: string;
+    connection: Connection;
+    sessionId: string;
+  }) {
+    const copy = useSessionCopy();
+    const [expanded, setExpanded] = useState(false);
+
+    const stats = useMemo(() => {
+      let running = 0;
+      let failed = 0;
+      for (const item of items) {
+        const s = subagentStatusOf(item);
+        if (s.isFailed) failed += 1;
+        else if (s.isRunning) running += 1;
+      }
+      return { running, failed };
+    }, [items]);
+
+    const canCollapse = items.length > MAX_VISIBLE_SUBAGENTS_COLLAPSED;
+    const isExpanded = expanded || Boolean(searchQuery) || !canCollapse;
+
+    const visibleItems = useMemo(() => {
+      if (isExpanded) return items;
+      // Prioritize failed, active-tab, running, then newest — keeping original order among chosen rows.
+      const ranked = items.map((item, idx) => {
+        const s = subagentStatusOf(item);
+        const priority = s.isFailed
+          ? 4
+          : item.id === activeSubagentId
+            ? 3
+            : s.isRunning
+              ? 2
+              : 1;
+        return { item, idx, priority };
+      });
+      ranked.sort((a, b) => b.priority - a.priority || b.idx - a.idx);
+      const chosen = new Set(
+        ranked.slice(0, MAX_VISIBLE_SUBAGENTS_COLLAPSED).map((entry) => entry.idx),
+      );
+      return items.filter((_, idx) => chosen.has(idx));
+    }, [activeSubagentId, isExpanded, items]);
+
+    const hiddenCount = items.length - visibleItems.length;
+
+    return (
+      <div
+        className="ls-timeline-item ls-subagent-group"
+        data-entry-key={entryKey}
+        data-row-kind="subagent"
+        data-historical={historical ? "true" : undefined}
+      >
+        {canCollapse && (
+          <div className="ls-subagent-group__head">
+            <span className="ls-subagent-group__summary">
+              {stats.running > 0 && <StatusDot tone="running" />}
+              <span>{copy.subagentGroupTitle(items.length, stats.running, stats.failed)}</span>
+            </span>
+            <button
+              type="button"
+              className="ls-subagent-group__toggle"
+              aria-expanded={isExpanded}
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {isExpanded
+                ? copy.subagentGroupCollapse
+                : copy.subagentGroupShowMore(hiddenCount)}
+            </button>
+          </div>
+        )}
+        <div className="ls-subagent-group__list">
+          {visibleItems.map((item) => (
+            <div key={item.id} data-turn-item-id={item.id}>
+              <SubagentSpawnCard
+                item={item}
+                grouped
+                online={online}
+                isTabOpen={activeSubagentId === item.id}
+                connection={connection}
+                sessionId={sessionId}
+              />
+            </div>
+          ))}
+        </div>
+        {canCollapse && !isExpanded && hiddenCount > 0 && (
+          <button
+            type="button"
+            className="ls-subagent-group__more"
+            onClick={() => setExpanded(true)}
+          >
+            {copy.subagentGroupShowMore(hiddenCount)}
+          </button>
+        )}
+      </div>
+    );
+  },
+  (prev, next) =>
+    prev.entryKey === next.entryKey &&
+    prev.historical === next.historical &&
+    prev.online === next.online &&
+    prev.activeSubagentId === next.activeSubagentId &&
+    prev.searchQuery === next.searchQuery &&
+    prev.sessionId === next.sessionId &&
+    prev.connection === next.connection &&
+    (prev.items === next.items ||
+      (prev.items.length === next.items.length &&
+        prev.items.every((item, idx) => item === next.items[idx]))),
+);
+
+interface SubagentSpawnCardProps {
   item: ToolItem;
+  grouped?: boolean;
+  online: boolean;
+  isTabOpen: boolean;
   connection: Connection;
   sessionId: string;
-}) {
-  const t = useT();
-  const copy = useSessionCopy();
-  const online = useClientSelector(connection, (s) => s.status === "online", false);
-  const inspectorOpen = useStore(routerStore, (s) => s.inspectorOpen);
-  const inspectorTabs = useInspectorTabs(connection.computer.key, sessionId);
-  const [cancelling, setCancelling] = useState(false);
-
-  const detail = item.detail?.type === "subagent" ? item.detail : undefined;
-  const subState = detail?.workflow?.state ?? detail?.state;
-  const isRunning =
-    subState === "running" ||
-    (!subState && (item.status === "in_progress" || item.status === "pending"));
-  const isFailed = subState === "failed" || item.status === "failed";
-  const canCancel = Boolean(isRunning && detail?.canCancel && detail?.nativeSessionId);
-  const subagentTitle = detail?.name || detail?.agentType || copy.subagentFallback;
-  const isTabOpen = inspectorOpen && inspectorTabs.activeId === `subagent:${item.id}`;
-
-  const handleOpenSubagentTab = () => {
-    openSubagentInInspector(connection.computer.key, sessionId, {
-      toolCallId: item.id,
-      title: subagentTitle,
-      agent: detail?.agentType,
-    });
-  };
-
-  const handleCancelSubagent = async () => {
-    if (!detail?.nativeSessionId || !online || cancelling) return;
-    setCancelling(true);
-    try {
-      await connection.link.call("sessions.cancelSubagent", {
-        sessionId: sessionId,
-        nativeSessionId: detail.nativeSessionId,
-      });
-    } catch (error) {
-      reportDesktopError(error);
-    } finally {
-      setCancelling(false);
-    }
-  };
-
-  return (
-    <div
-      className="ls-subagent-card"
-      data-agent-failed={isFailed ? "true" : undefined}
-      data-tab-open={isTabOpen ? "true" : undefined}
-    >
-      <div
-        className="ls-subagent-header ls-subagent-card__head"
-        role="button"
-        tabIndex={0}
-        aria-expanded={isTabOpen}
-        onClick={handleOpenSubagentTab}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            handleOpenSubagentTab();
-          }
-        }}
-      >
-        <SubagentGlyph
-          sessionId={sessionId}
-          toolCallId={item.id}
-          size="md"
-        />
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <span className="ls-subagent-title">{subagentTitle}</span>
-            <Badge tone={isFailed ? "danger" : isRunning ? "accent" : "neutral"}>
-              {isFailed
-                ? t("desktop.timeline.agentFailed")
-                : isRunning
-                  ? copy.subagentRunning
-                  : subState === "stopped"
-                    ? copy.subagentStopped
-                    : copy.subagentDone}
-            </Badge>
-          </div>
-          {detail?.task && (
-            <div
-              style={{
-                fontSize: 12,
-                color: "var(--ls-fg-2)",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {detail.task}
-            </div>
-          )}
-        </div>
-
-        {canCancel && (
-          <Button
-            variant="ghost"
-            size="sm"
-            loading={cancelling}
-            disabled={!online}
-            onClick={(e) => {
-              e.stopPropagation();
-              void handleCancelSubagent();
-            }}
-            onKeyDown={(e) => e.stopPropagation()}
-          >
-            {t("desktop.timeline.cancelSubagent")}
-          </Button>
-        )}
-
-        <DesktopIcon name="chevron-right" size="sm" />
-      </div>
-    </div>
-  );
 }
+
+const SubagentSpawnCard = memo(
+  function SubagentSpawnCard({
+    item,
+    grouped = false,
+    online,
+    isTabOpen,
+    connection,
+    sessionId,
+  }: SubagentSpawnCardProps) {
+    const t = useT();
+    const copy = useSessionCopy();
+    const [cancelling, setCancelling] = useState(false);
+
+    const detail = item.detail?.type === "subagent" ? item.detail : undefined;
+    const workflow = detail?.workflow;
+    const status = subagentStatusOf(item);
+    const canCancel = Boolean(status.isRunning && detail?.canCancel && detail?.nativeSessionId);
+    const cleanedTitle = item.title
+      ? item.title.replace(/^(?:Sub-?agent|Agent|Workflow)\s*[:：]\s*/i, "").trim()
+      : "";
+    const subagentTitle =
+      workflow?.name ||
+      detail?.name ||
+      detail?.agentType ||
+      (cleanedTitle && cleanedTitle !== "Sub-agent" ? cleanedTitle : "") ||
+      copy.subagentFallback;
+
+    const { activity, stepCount } = useMemo(
+      () => summarizeSubagentActivity(item, copy),
+      [copy, item],
+    );
+
+    const workflowSummary = workflow
+      ? workflow.started !== undefined
+        ? copy.workflowProgress(workflow.completed ?? 0, workflow.started)
+        : copy.workflowStarting
+      : undefined;
+
+    const subtitle =
+      workflowSummary ||
+      (status.isRunning && activity ? activity : undefined) ||
+      detail?.task ||
+      activity;
+
+    const statusLabel =
+      status.state === "failed"
+        ? t("desktop.timeline.agentFailed")
+        : status.state === "running"
+          ? copy.subagentWorking
+          : status.state === "paused"
+            ? copy.subagentPaused
+            : status.state === "stopped"
+              ? copy.subagentStopped
+              : status.state === "unknown"
+                ? copy.subagentUnknown
+                : copy.subagentFinished;
+
+    const handleOpenSubagentTab = () => {
+      openSubagentInInspector(connection.computer.key, sessionId, {
+        toolCallId: item.id,
+        title: subagentTitle,
+        agent: detail?.agentType,
+      });
+    };
+
+    const handleCancelSubagent = async () => {
+      if (!detail?.nativeSessionId || !online || cancelling) return;
+      setCancelling(true);
+      try {
+        await connection.link.call("sessions.cancelSubagent", {
+          sessionId: sessionId,
+          nativeSessionId: detail.nativeSessionId,
+        });
+      } catch (error) {
+        reportDesktopError(error);
+      } finally {
+        setCancelling(false);
+      }
+    };
+
+    return (
+      <div
+        className="ls-subagent-card"
+        data-grouped={grouped ? "true" : undefined}
+        data-agent-failed={status.isFailed ? "true" : undefined}
+        data-tab-open={isTabOpen ? "true" : undefined}
+      >
+        <div
+          className="ls-subagent-header ls-subagent-card__head"
+          role="button"
+          tabIndex={0}
+          aria-expanded={isTabOpen}
+          onClick={handleOpenSubagentTab}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              handleOpenSubagentTab();
+            }
+          }}
+        >
+          <SubagentGlyph
+            sessionId={sessionId}
+            toolCallId={item.id}
+            size={grouped ? "sm" : "md"}
+          />
+          <div className="ls-subagent-main">
+            <div className="ls-subagent-title-line">
+              <span className="ls-subagent-title">{subagentTitle}</span>
+              {detail?.model && <span className="ls-subagent-model">{detail.model}</span>}
+              {!grouped && subtitle && (
+                <span className="ls-subagent-inline-task">{subtitle}</span>
+              )}
+            </div>
+            {grouped && subtitle && <div className="ls-subagent-subtitle">{subtitle}</div>}
+            {!grouped && detail?.task && subtitle !== detail.task && (
+              <div className="ls-subagent-subtitle">{detail.task}</div>
+            )}
+          </div>
+
+          <div className="ls-subagent-meta">
+            {stepCount > 0 && (
+              <span className="ls-subagent-steps">{copy.subagentStepsCount(stepCount)}</span>
+            )}
+            <span
+              className="ls-subagent-status"
+              data-state={status.state}
+            >
+              {status.state === "running" && <DesktopIcon name="spinner" size="xs" />}
+              <span>{statusLabel}</span>
+            </span>
+          </div>
+
+          {canCancel && (
+            <Button
+              variant="ghost"
+              size="xs"
+              loading={cancelling}
+              disabled={!online}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleCancelSubagent();
+              }}
+              onKeyDown={(e) => e.stopPropagation()}
+            >
+              {t("desktop.timeline.cancelSubagent")}
+            </Button>
+          )}
+
+          <DesktopIcon name="chevron-right" size="xs" />
+        </div>
+      </div>
+    );
+  },
+  (prev, next) => {
+    if (
+      prev.grouped !== next.grouped ||
+      prev.online !== next.online ||
+      prev.isTabOpen !== next.isTabOpen ||
+      prev.sessionId !== next.sessionId ||
+      prev.connection !== next.connection
+    ) {
+      return false;
+    }
+    if (prev.item === next.item) return true;
+    if (
+      prev.item.id !== next.item.id ||
+      prev.item.status !== next.item.status ||
+      prev.item.title !== next.item.title ||
+      prev.item.detail !== next.item.detail
+    ) {
+      return false;
+    }
+    // Avoid re-rendering when subagent streams tokens whose summarized 1-line activity didn't change.
+    const prevSub = summarizeSubagentActivity(prev.item, {
+      subagentThinking: "t",
+      subagentWritingReply: "w",
+    });
+    const nextSub = summarizeSubagentActivity(next.item, {
+      subagentThinking: "t",
+      subagentWritingReply: "w",
+    });
+    return prevSub.activity === nextSub.activity && prevSub.stepCount === nextSub.stepCount;
+  },
+);
 
 /* ============================================================================
  * Plan Card, WrapUp Card, Notice, Error & Live Activity
@@ -1650,6 +2598,7 @@ function PlanTurnCard({
 /** The Claude app's end-of-turn box (ported from the web client): a reply sends its message once; the app's own actions are done there. */
 function WrapUpTurnCard({
   item,
+  online,
   connection,
   sessionId,
   cwd,
@@ -1658,6 +2607,7 @@ function WrapUpTurnCard({
   onOpenImage,
 }: {
   item: ToolItem;
+  online: boolean;
   connection: Connection;
   sessionId: string;
   cwd: string;
@@ -1667,7 +2617,6 @@ function WrapUpTurnCard({
 }) {
   const { locale } = useI18n();
   const copy = useSessionCopy();
-  const online = useClientSelector(connection, (s) => s.status === "online", false);
   const wrap = useMemo(() => wrapUpOf(item), [item]);
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState<number>();

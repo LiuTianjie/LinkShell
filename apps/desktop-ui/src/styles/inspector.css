@@ -2630,6 +2630,31 @@
     gap: 10px;
   }
 
+  .ls-subagent-panel__stream > :nth-last-child(n + 9) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 72px;
+  }
+
+  .ls-subagent-output-expand {
+    display: block;
+    inline-size: 100%;
+    padding: 5px 10px;
+    border: 0;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: var(--ls-inset);
+    color: var(--ls-fg-2);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-xs);
+    text-align: center;
+    cursor: pointer;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
+  }
+
+  .ls-subagent-output-expand:hover {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
   .ls-subagent-panel__empty {
     padding: 28px 12px;
     text-align: center;

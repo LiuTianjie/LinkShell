@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { memo, useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   changeLines,
   changeStat,
@@ -76,6 +76,35 @@ function pairHunkLinesForSplit(lines: readonly DiffLine[]): SplitPair[] {
   return pairs;
 }
 
+const EMPTY_REVIEWS: readonly DiffReviewComment[] = [];
+/** Cap initial inline diff rendering so multi-thousand-line edits never stall timeline layout or Shiki. */
+const MAX_INITIAL_DIFF_LINES = 250;
+
+function sliceHunksToLineBudget(
+  allHunks: readonly DiffHunk[],
+  budget: number,
+): { visible: DiffHunk[]; totalLines: number; remainingLines: number } {
+  let totalLines = 0;
+  for (const hunk of allHunks) totalLines += hunk.lines.length;
+  if (totalLines <= budget) {
+    return { visible: allHunks as DiffHunk[], totalLines, remainingLines: 0 };
+  }
+  const visible: DiffHunk[] = [];
+  let kept = 0;
+  for (const hunk of allHunks) {
+    if (kept >= budget) break;
+    const room = budget - kept;
+    if (hunk.lines.length <= room) {
+      visible.push(hunk);
+      kept += hunk.lines.length;
+    } else {
+      visible.push({ ...hunk, lines: hunk.lines.slice(0, room) });
+      kept += room;
+    }
+  }
+  return { visible, totalLines, remainingLines: totalLines - kept };
+}
+
 function buildHunksForChange(change: DiffOrPatchContent): DiffHunk[] {
   return hunks(changeLines(change));
 }
@@ -104,7 +133,7 @@ export interface DiffBlockProps {
   cwd?: string;
 }
 
-export function DiffBlock({
+export const DiffBlock = memo(function DiffBlock({
   change,
   computerKey,
   sessionId,
@@ -114,37 +143,50 @@ export function DiffBlock({
   const t = useT();
   const copy = useSessionCopy();
   const [mode, setMode] = useState<"unified" | "split">("unified");
+  const [showAllLines, setShowAllLines] = useState(false);
   const [draftAnchor, setDraftAnchor] = useState<{
     side: "old" | "new";
     line: number;
     excerpt: string;
   } | null>(null);
-  const [draftComment, setDraftComment] = useState("");
+  const draftAnchorRef = useRef(draftAnchor);
+  draftAnchorRef.current = draftAnchor;
 
   const filePath = change.type === "patch" ? change.movePath ?? change.path : change.path;
   const reviewPath = useMemo(() => normalizeReviewPath(filePath, cwd), [filePath, cwd]);
   const reviewKey = diffReviewSessionKey(computerKey, sessionId) ?? sessionKey;
   const stat = useMemo(() => changeStat(change), [change]);
   const parsedHunks = useMemo(() => buildHunksForChange(change), [change]);
+  const { visible: displayHunks, remainingLines } = useMemo(
+    () =>
+      showAllLines
+        ? { visible: parsedHunks, totalLines: 0, remainingLines: 0 }
+        : sliceHunksToLineBudget(parsedHunks, MAX_INITIAL_DIFF_LINES),
+    [parsedHunks, showAllLines],
+  );
   const splitHunks = useMemo(
     () =>
-      parsedHunks.map((hunk) => ({
-        hunk,
-        pairs: pairHunkLinesForSplit(hunk.lines),
-      })),
-    [parsedHunks],
+      mode === "split"
+        ? displayHunks.map((hunk) => ({
+            hunk,
+            pairs: pairHunkLinesForSplit(hunk.lines),
+          }))
+        : [],
+    [mode, displayHunks],
   );
 
   // Highlight old and new sides in separate buffers so deleted syntax constructs cannot
   // corrupt tokenization for added/context lines in either unified or split view.
-  const { oldCode, newCode, lineTokenIndex } = useMemo(() => {
+  const { oldCode, newCode, hasDelLines, lineTokenIndex } = useMemo(() => {
     const indexMap = new Map<DiffLine, { oldIdx?: number; newIdx?: number }>();
     const oldLines: string[] = [];
     const newLines: string[] = [];
-    for (const hunk of parsedHunks) {
+    let anyDel = false;
+    for (const hunk of displayHunks) {
       for (const line of hunk.lines) {
         let oldIdx: number | undefined;
         let newIdx: number | undefined;
+        if (line.kind === "del") anyDel = true;
         if (line.kind !== "add") {
           oldIdx = oldLines.length;
           oldLines.push(line.text);
@@ -159,52 +201,79 @@ export function DiffBlock({
     return {
       oldCode: oldLines.join("\n"),
       newCode: newLines.join("\n"),
+      hasDelLines: anyDel,
       lineTokenIndex: indexMap,
     };
-  }, [parsedHunks]);
+  }, [displayHunks]);
 
   const language = useMemo(() => grammarForPath(reviewPath), [reviewPath]);
-  const oldTokens = useHighlight(oldCode, language, oldCode.length > 0);
+  const oldTokens = useHighlight(oldCode, language, oldCode.length > 0 && (hasDelLines || mode === "split"));
   const newTokens = useHighlight(newCode, language, newCode.length > 0);
-  const tokensForLine = (line: DiffLine, side: "old" | "new") => {
-    const slot = lineTokenIndex.get(line);
-    if (!slot) return undefined;
-    if (side === "old") {
-      return slot.oldIdx !== undefined ? oldTokens?.[slot.oldIdx] : undefined;
-    }
-    return slot.newIdx !== undefined ? newTokens?.[slot.newIdx] : undefined;
-  };
-
-  const allReviews = useDiffReviews(reviewKey);
-  const fileReviews = useMemo(
-    () => allReviews.filter((entry) => entry.path === reviewPath),
-    [allReviews, reviewPath],
+  const tokensForLine = useCallback(
+    (line: DiffLine, side: "old" | "new") => {
+      const slot = lineTokenIndex.get(line);
+      if (!slot) return undefined;
+      if (side === "old") {
+        return slot.oldIdx !== undefined ? oldTokens?.[slot.oldIdx] : undefined;
+      }
+      return slot.newIdx !== undefined ? newTokens?.[slot.newIdx] : undefined;
+    },
+    [lineTokenIndex, oldTokens, newTokens],
   );
 
-  const openEditorForLine = (side: "old" | "new", lineNumber: number | undefined, text: string) => {
-    if (!reviewKey || lineNumber === undefined) return;
-    setDraftAnchor({ side, line: lineNumber, excerpt: text });
-    setDraftComment("");
-  };
+  const allReviews = useDiffReviews(reviewKey);
+  const reviewsByLineKey = useMemo(() => {
+    const map = new Map<string, DiffReviewComment[]>();
+    for (const entry of allReviews) {
+      if (entry.path !== reviewPath) continue;
+      const key = `${entry.side}:${entry.startLine}`;
+      const bucket = map.get(key);
+      if (bucket) bucket.push(entry);
+      else map.set(key, [entry]);
+    }
+    return map;
+  }, [allReviews, reviewPath]);
 
-  const submitLineComment = () => {
-    if (!reviewKey || !draftAnchor || !draftComment.trim()) return;
-    diffReviewStore.getState().addComment({
-      sessionKey: reviewKey,
-      path: reviewPath,
-      side: draftAnchor.side,
-      startLine: draftAnchor.line,
-      endLine: draftAnchor.line,
-      excerpt: draftAnchor.excerpt,
-      comment: draftComment.trim(),
-    });
+  const openEditorForLine = useCallback(
+    (side: "old" | "new", lineNumber: number | undefined, text: string) => {
+      if (!reviewKey || lineNumber === undefined) return;
+      setDraftAnchor({ side, line: lineNumber, excerpt: text });
+    },
+    [reviewKey],
+  );
+
+  const submitLineComment = useCallback(
+    (commentText: string) => {
+      const anchor = draftAnchorRef.current;
+      const trimmed = commentText.trim();
+      if (!reviewKey || !anchor || !trimmed) return;
+      diffReviewStore.getState().addComment({
+        sessionKey: reviewKey,
+        path: reviewPath,
+        side: anchor.side,
+        startLine: anchor.line,
+        endLine: anchor.line,
+        excerpt: anchor.excerpt,
+        comment: trimmed,
+      });
+      setDraftAnchor(null);
+    },
+    [reviewKey, reviewPath],
+  );
+
+  const cancelComment = useCallback(() => {
     setDraftAnchor(null);
-    setDraftComment("");
-  };
+  }, []);
 
-  const removeReview = (id: string) => {
-    if (reviewKey) diffReviewStore.getState().removeComment(reviewKey, id);
-  };
+  const removeReview = useCallback(
+    (id: string) => {
+      if (reviewKey) diffReviewStore.getState().removeComment(reviewKey, id);
+    },
+    [reviewKey],
+  );
+
+  const commentLabel = t("desktop.timeline.addLineComment");
+  const canComment = Boolean(reviewKey);
 
   return (
     <div className="ls-diff-block">
@@ -252,20 +321,18 @@ export function DiffBlock({
         {mode === "unified" ? (
           <table className="ls-diff-table">
             <tbody>
-              {parsedHunks.map((hunk, hunkIdx) => (
+              {displayHunks.map((hunk, hunkIdx) => (
                 <UnifiedHunkRows
                   key={hunkIdx}
                   hunk={hunk}
                   showSeparator={hunkIdx > 0}
-                  canComment={Boolean(reviewKey)}
-                  commentLabel={t("desktop.timeline.addLineComment")}
-                  reviews={fileReviews}
+                  canComment={canComment}
+                  commentLabel={commentLabel}
+                  reviewsByLineKey={reviewsByLineKey}
                   draftAnchor={draftAnchor}
-                  draftComment={draftComment}
-                  onDraftCommentChange={setDraftComment}
                   onOpenComment={openEditorForLine}
                   onSubmitComment={submitLineComment}
-                  onCancelComment={() => setDraftAnchor(null)}
+                  onCancelComment={cancelComment}
                   onDeleteReview={removeReview}
                   tokensForLine={tokensForLine}
                   copy={copy}
@@ -286,24 +353,47 @@ export function DiffBlock({
                     <col className="ls-diff-col-code" />
                   </colgroup>
                   <tbody>
-                    {pairs.map((pair, pairIdx) => (
-                      <SplitPairRows
-                        key={pairIdx}
-                        pair={pair}
-                        canComment={Boolean(reviewKey)}
-                        commentLabel={t("desktop.timeline.addLineComment")}
-                        reviews={fileReviews}
-                        draftAnchor={draftAnchor}
-                        draftComment={draftComment}
-                        onDraftCommentChange={setDraftComment}
-                        onOpenComment={openEditorForLine}
-                        onSubmitComment={submitLineComment}
-                        onCancelComment={() => setDraftAnchor(null)}
-                        onDeleteReview={removeReview}
-                        tokensForLine={tokensForLine}
-                        copy={copy}
-                      />
-                    ))}
+                    {pairs.map((pair, pairIdx) => {
+                      const leftNum = pair.oldLine?.old;
+                      const rightNum = pair.newLine?.new;
+                      const leftReviews =
+                        leftNum !== undefined
+                          ? (reviewsByLineKey.get(`old:${leftNum}`) ?? EMPTY_REVIEWS)
+                          : EMPTY_REVIEWS;
+                      const rightReviews =
+                        rightNum !== undefined
+                          ? (reviewsByLineKey.get(`new:${rightNum}`) ?? EMPTY_REVIEWS)
+                          : EMPTY_REVIEWS;
+                      const editingLeft =
+                        draftAnchor !== null &&
+                        draftAnchor.side === "old" &&
+                        leftNum !== undefined &&
+                        draftAnchor.line === leftNum;
+                      const editingRight =
+                        draftAnchor !== null &&
+                        draftAnchor.side === "new" &&
+                        rightNum !== undefined &&
+                        draftAnchor.line === rightNum;
+                      return (
+                        <SplitPairRows
+                          key={pairIdx}
+                          pair={pair}
+                          canComment={canComment}
+                          commentLabel={commentLabel}
+                          leftReviews={leftReviews}
+                          rightReviews={rightReviews}
+                          editingLeft={editingLeft}
+                          editingRight={editingRight}
+                          leftTokens={pair.oldLine ? tokensForLine(pair.oldLine, "old") : undefined}
+                          rightTokens={pair.newLine ? tokensForLine(pair.newLine, "new") : undefined}
+                          onOpenComment={openEditorForLine}
+                          onSubmitComment={submitLineComment}
+                          onCancelComment={cancelComment}
+                          onDeleteReview={removeReview}
+                          copy={copy}
+                        />
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -311,36 +401,41 @@ export function DiffBlock({
           </div>
         )}
       </div>
+      {remainingLines > 0 ? (
+        <button
+          type="button"
+          className="ls-diff-expand-btn"
+          onClick={() => setShowAllLines(true)}
+        >
+          {copy.showFullDiff(remainingLines)}
+        </button>
+      ) : null}
     </div>
   );
-}
+});
 
 interface UnifiedHunkRowsProps {
   hunk: DiffHunk;
   showSeparator: boolean;
   canComment: boolean;
   commentLabel: string;
-  reviews: readonly DiffReviewComment[];
+  reviewsByLineKey: ReadonlyMap<string, DiffReviewComment[]>;
   draftAnchor: { side: "old" | "new"; line: number; excerpt: string } | null;
-  draftComment: string;
-  onDraftCommentChange: (next: string) => void;
   onOpenComment: (side: "old" | "new", line: number | undefined, text: string) => void;
-  onSubmitComment: () => void;
+  onSubmitComment: (commentText: string) => void;
   onCancelComment: () => void;
   onDeleteReview: (id: string) => void;
   tokensForLine: (line: DiffLine, side: "old" | "new") => HighlightToken[] | undefined;
   copy: ReturnType<typeof useSessionCopy>;
 }
 
-function UnifiedHunkRows({
+const UnifiedHunkRows = memo(function UnifiedHunkRows({
   hunk,
   showSeparator,
   canComment,
   commentLabel,
-  reviews,
+  reviewsByLineKey,
   draftAnchor,
-  draftComment,
-  onDraftCommentChange,
   onOpenComment,
   onSubmitComment,
   onCancelComment,
@@ -360,9 +455,10 @@ function UnifiedHunkRows({
       {hunk.lines.map((line, idx) => {
         const side: "old" | "new" = line.kind === "del" ? "old" : "new";
         const lineNum = side === "old" ? line.old : line.new;
-        const matchingReviews = reviews.filter(
-          (item) => item.side === side && item.startLine === lineNum,
-        );
+        const matchingReviews =
+          lineNum !== undefined
+            ? (reviewsByLineKey.get(`${side}:${lineNum}`) ?? EMPTY_REVIEWS)
+            : EMPTY_REVIEWS;
         const isEditingThis =
           draftAnchor !== null && draftAnchor.side === side && draftAnchor.line === lineNum;
         const sign = line.kind === "add" ? "+" : line.kind === "del" ? "−" : " ";
@@ -371,15 +467,15 @@ function UnifiedHunkRows({
           <UnifiedLineFragment
             key={idx}
             line={line}
+            side={side}
+            lineNum={lineNum}
             sign={sign}
             tokens={tokensForLine(line, side)}
             canComment={canComment && lineNum !== undefined}
             commentLabel={commentLabel}
-            onCommentClick={() => onOpenComment(side, lineNum, line.text)}
+            onOpenComment={onOpenComment}
             matchingReviews={matchingReviews}
             isEditingThis={isEditingThis}
-            draftComment={draftComment}
-            onDraftCommentChange={onDraftCommentChange}
             onSubmitComment={onSubmitComment}
             onCancelComment={onCancelComment}
             onDeleteReview={onDeleteReview}
@@ -389,35 +485,35 @@ function UnifiedHunkRows({
       })}
     </>
   );
-}
+});
 
-function UnifiedLineFragment({
+const UnifiedLineFragment = memo(function UnifiedLineFragment({
   line,
+  side,
+  lineNum,
   sign,
   tokens,
   canComment,
   commentLabel,
-  onCommentClick,
+  onOpenComment,
   matchingReviews,
   isEditingThis,
-  draftComment,
-  onDraftCommentChange,
   onSubmitComment,
   onCancelComment,
   onDeleteReview,
   copy,
 }: {
   line: DiffLine;
+  side: "old" | "new";
+  lineNum: number | undefined;
   sign: string;
   tokens: HighlightToken[] | undefined;
   canComment: boolean;
   commentLabel: string;
-  onCommentClick: () => void;
+  onOpenComment: (side: "old" | "new", line: number | undefined, text: string) => void;
   matchingReviews: readonly DiffReviewComment[];
   isEditingThis: boolean;
-  draftComment: string;
-  onDraftCommentChange: (next: string) => void;
-  onSubmitComment: () => void;
+  onSubmitComment: (commentText: string) => void;
   onCancelComment: () => void;
   onDeleteReview: (id: string) => void;
   copy: ReturnType<typeof useSessionCopy>;
@@ -435,7 +531,7 @@ function UnifiedLineFragment({
               className="ls-diff-comment-btn"
               aria-label={commentLabel}
               title={commentLabel}
-              onClick={onCommentClick}
+              onClick={() => onOpenComment(side, lineNum, line.text)}
             >
               +
             </button>
@@ -449,7 +545,7 @@ function UnifiedLineFragment({
             <SavedCommentRow
               review={review}
               deleteLabel={copy.deleteComment}
-              onDelete={() => onDeleteReview(review.id)}
+              onDelete={onDeleteReview}
             />
           </td>
         </tr>
@@ -458,9 +554,8 @@ function UnifiedLineFragment({
         <tr>
           <td colSpan={4}>
             <InlineCommentComposer
+              key={`${side}:${lineNum}`}
               lineLabel={`L${line.kind === "del" ? line.old : line.new}`}
-              value={draftComment}
-              onChange={onDraftCommentChange}
               onSave={onSubmitComment}
               onCancel={onCancelComment}
               copy={copy}
@@ -470,35 +565,37 @@ function UnifiedLineFragment({
       )}
     </>
   );
-}
+});
 
-function SplitPairRows({
+const SplitPairRows = memo(function SplitPairRows({
   pair,
   canComment,
   commentLabel,
-  reviews,
-  draftAnchor,
-  draftComment,
-  onDraftCommentChange,
+  leftReviews,
+  rightReviews,
+  editingLeft,
+  editingRight,
+  leftTokens,
+  rightTokens,
   onOpenComment,
   onSubmitComment,
   onCancelComment,
   onDeleteReview,
-  tokensForLine,
   copy,
 }: {
   pair: SplitPair;
   canComment: boolean;
   commentLabel: string;
-  reviews: readonly DiffReviewComment[];
-  draftAnchor: { side: "old" | "new"; line: number; excerpt: string } | null;
-  draftComment: string;
-  onDraftCommentChange: (next: string) => void;
+  leftReviews: readonly DiffReviewComment[];
+  rightReviews: readonly DiffReviewComment[];
+  editingLeft: boolean;
+  editingRight: boolean;
+  leftTokens: HighlightToken[] | undefined;
+  rightTokens: HighlightToken[] | undefined;
   onOpenComment: (side: "old" | "new", line: number | undefined, text: string) => void;
-  onSubmitComment: () => void;
+  onSubmitComment: (commentText: string) => void;
   onCancelComment: () => void;
   onDeleteReview: (id: string) => void;
-  tokensForLine: (line: DiffLine, side: "old" | "new") => HighlightToken[] | undefined;
   copy: ReturnType<typeof useSessionCopy>;
 }) {
   const leftLine = pair.oldLine;
@@ -507,19 +604,6 @@ function SplitPairRows({
   const rightNum = rightLine?.new;
   const leftKind = !leftLine ? "empty" : leftLine.kind === "del" ? "del" : "same";
   const rightKind = !rightLine ? "empty" : rightLine.kind === "add" ? "add" : "same";
-
-  const leftReviews =
-    leftNum !== undefined
-      ? reviews.filter((item) => item.side === "old" && item.startLine === leftNum)
-      : [];
-  const rightReviews =
-    rightNum !== undefined
-      ? reviews.filter((item) => item.side === "new" && item.startLine === rightNum)
-      : [];
-  const editingLeft =
-    draftAnchor !== null && draftAnchor.side === "old" && leftNum !== undefined && draftAnchor.line === leftNum;
-  const editingRight =
-    draftAnchor !== null && draftAnchor.side === "new" && rightNum !== undefined && draftAnchor.line === rightNum;
 
   return (
     <>
@@ -541,7 +625,7 @@ function SplitPairRows({
                   +
                 </button>
               )}
-              {renderTokenLine(tokensForLine(leftLine, "old"), leftLine.text)}
+              {renderTokenLine(leftTokens, leftLine.text)}
             </>
           ) : (
             " "
@@ -564,7 +648,7 @@ function SplitPairRows({
                   +
                 </button>
               )}
-              {renderTokenLine(tokensForLine(rightLine, "new"), rightLine.text)}
+              {renderTokenLine(rightTokens, rightLine.text)}
             </>
           ) : (
             " "
@@ -577,7 +661,7 @@ function SplitPairRows({
             <SavedCommentRow
               review={review}
               deleteLabel={copy.deleteComment}
-              onDelete={() => onDeleteReview(review.id)}
+              onDelete={onDeleteReview}
             />
           </td>
         </tr>
@@ -586,9 +670,8 @@ function SplitPairRows({
         <tr>
           <td colSpan={4}>
             <InlineCommentComposer
+              key={`old:${leftNum}`}
               lineLabel={`L${leftNum}`}
-              value={draftComment}
-              onChange={onDraftCommentChange}
               onSave={onSubmitComment}
               onCancel={onCancelComment}
               copy={copy}
@@ -602,7 +685,7 @@ function SplitPairRows({
             <SavedCommentRow
               review={review}
               deleteLabel={copy.deleteComment}
-              onDelete={() => onDeleteReview(review.id)}
+              onDelete={onDeleteReview}
             />
           </td>
         </tr>
@@ -611,9 +694,8 @@ function SplitPairRows({
         <tr>
           <td colSpan={4}>
             <InlineCommentComposer
+              key={`new:${rightNum}`}
               lineLabel={`L${rightNum}`}
-              value={draftComment}
-              onChange={onDraftCommentChange}
               onSave={onSubmitComment}
               onCancel={onCancelComment}
               copy={copy}
@@ -623,16 +705,16 @@ function SplitPairRows({
       )}
     </>
   );
-}
+});
 
-function SavedCommentRow({
+const SavedCommentRow = memo(function SavedCommentRow({
   review,
   deleteLabel,
   onDelete,
 }: {
   review: DiffReviewComment;
   deleteLabel: string;
-  onDelete: () => void;
+  onDelete: (id: string) => void;
 }) {
   return (
     <div className="ls-diff-saved-comment">
@@ -644,27 +726,29 @@ function SavedCommentRow({
         icon="trash"
         size="icon-sm"
         label={deleteLabel}
-        onClick={onDelete}
+        onClick={() => onDelete(review.id)}
       />
     </div>
   );
-}
+});
 
-function InlineCommentComposer({
+/** Owns its own textarea state so typing a line comment never re-renders the surrounding diff table. */
+const InlineCommentComposer = memo(function InlineCommentComposer({
   lineLabel,
-  value,
-  onChange,
   onSave,
   onCancel,
   copy,
 }: {
   lineLabel: string;
-  value: string;
-  onChange: (next: string) => void;
-  onSave: () => void;
+  onSave: (commentText: string) => void;
   onCancel: () => void;
   copy: ReturnType<typeof useSessionCopy>;
 }) {
+  const [value, setValue] = useState("");
+  const submit = () => {
+    if (!value.trim()) return;
+    onSave(value);
+  };
   return (
     <div className="ls-diff-comment-box">
       <div className="ls-composer-chip-desc">{lineLabel}</div>
@@ -673,11 +757,11 @@ function InlineCommentComposer({
         rows={2}
         value={value}
         placeholder={copy.reviewPlaceholder}
-        onChange={(e) => onChange(e.target.value)}
+        onChange={(e) => setValue(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
-            onSave();
+            submit();
           } else if (e.key === "Escape") {
             e.preventDefault();
             onCancel();
@@ -689,10 +773,10 @@ function InlineCommentComposer({
         <Button size="sm" variant="ghost" onClick={onCancel}>
           {copy.cancelAction}
         </Button>
-        <Button size="sm" variant="primary" disabled={!value.trim()} onClick={onSave}>
+        <Button size="sm" variant="primary" disabled={!value.trim()} onClick={submit}>
           {copy.saveComment}
         </Button>
       </div>
     </div>
   );
-}
+});

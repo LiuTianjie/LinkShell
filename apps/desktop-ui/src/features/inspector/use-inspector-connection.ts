@@ -94,8 +94,10 @@ export function useInspectorConnection(params: {
   cwd?: string;
   /** Every session summary; only the worktree list needs it, and it changes with any session. */
   withSessionsMap?: boolean;
+  /** Subscribe to the live `SessionView` (60 Hz while streaming); opt out when the panel doesn't render it. */
+  withView?: boolean;
 }): ResolvedInspectorConnection {
-  const { computerKey, sessionId, cwd, withSessionsMap = false } = params;
+  const { computerKey, sessionId, cwd, withSessionsMap = false, withView = true } = params;
   // Narrow selectors: the whole engine and client stores change on every streamed event.
   const engineConnection = useStore(engine.state, (s) => s.connection);
   const engineComputers = useStore(engine.state, (s) => s.computers);
@@ -157,7 +159,7 @@ export function useInspectorConnection(params: {
     sessionId ? s.sessions[sessionId] : undefined,
   );
   const view = useStore(clientStore, (s) =>
-    sessionId ? s.views[sessionId] : undefined,
+    withView && sessionId ? s.views[sessionId] : undefined,
   );
   const subagentViews = useStore(
     clientStore,

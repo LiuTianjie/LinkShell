@@ -2,12 +2,15 @@ import {
   memo,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type JSX,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { useStore } from "zustand";
+import { createStore } from "zustand/vanilla";
+import type { ClientActions, ClientState } from "@linkshell/client-core";
 import { DESKTOP_COMMAND_EVENT } from "../../bridge/desktop-bridge";
 import {
   DESKTOP_SHORTCUTS,
@@ -27,7 +30,8 @@ import {
 } from "../../primitives";
 import {
   ChangesPanel,
-  useSessionChangesSummary,
+  sessionChangesFromView,
+  sessionDiffSignatureFromView,
   type ChangesStatsSummary,
 } from "./ChangesPanel";
 import { FilesPanel } from "./FilesPanel";
@@ -61,6 +65,10 @@ import { TerminalPanel } from "./TerminalPanel";
 import { isDispatchingOpenFileInInspector } from "../session/session-helpers";
 import { getTerminalStageController } from "./terminal-runtime";
 import { useInspectorConnection } from "./use-inspector-connection";
+
+const EMPTY_DIFF_STORE = createStore<ClientState & ClientActions>(
+  () => ({ views: {} }) as unknown as ClientState & ClientActions,
+);
 
 export type InspectorActiveTab =
   | "new-tab"
@@ -150,6 +158,8 @@ export function InspectorWorkbench({
   const [portCount, setPortCount] = useState(0);
   const [gitBranch, setGitBranch] = useState<string | undefined>(undefined);
 
+  const needsLiveView =
+    activeTabItem.kind === "changes" || activeTabItem.kind === "subagent";
   const {
     connection,
     computer,
@@ -168,13 +178,33 @@ export function InspectorWorkbench({
     computerKey,
     sessionId,
     cwd: cwdProp,
+    withView: needsLiveView,
   });
+
+  // Subscribe only to a primitive diff signature so streaming text chunks do not re-render
+  // InspectorWorkbench when viewing Files, Terminal, Ports, Preview, or New Tab.
+  const diffSignature = useStore(
+    connection?.store ?? EMPTY_DIFF_STORE,
+    (s) => (sessionId ? sessionDiffSignatureFromView(s.views[sessionId]) : ""),
+  );
+  const sessionSummaryStats = useMemo<ChangesStatsSummary>(() => {
+    if (!connection || !sessionId || !diffSignature) {
+      return { files: 0, added: 0, removed: 0 };
+    }
+    const entries = sessionChangesFromView(connection.store.getState().views[sessionId]);
+    let added = 0;
+    let removed = 0;
+    for (const entry of entries) {
+      added += entry.added;
+      removed += entry.removed;
+    }
+    return { files: entries.length, added, removed };
+  }, [connection, diffSignature, sessionId]);
 
   const sessionAgent = session?.agent;
   const agentInfo = sessionAgent ? agents.find((agent) => agent.id === sessionAgent) : undefined;
   // Unknown until the machine's agent list arrives: don't hide the side chat on a guess.
   const sideSupported = agentInfo ? agentHasSide(agents, sessionAgent) : undefined;
-  const sessionSummaryStats = useSessionChangesSummary(view);
   const [panelStats, setPanelStats] = useState<ChangesStatsSummary | null>(
     null,
   );

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   computeSubmissionFingerprint,
   emptyView,
@@ -9,6 +9,7 @@ import {
   type PendingSubmission,
   type QueueEntry,
   type SessionView,
+  type TimelineItem,
 } from "@linkshell/client-core";
 import {
   RpcError,
@@ -73,6 +74,38 @@ import {
 } from "./session-helpers";
 
 const EMPTY_SUBAGENTS: NonNullable<ClientState["subagents"][string]> = [];
+const EMPTY_COMMANDS: SessionView["commands"] = [];
+const EMPTY_CONFIG: SessionView["config"] = [];
+
+/** Primitive signature for the floating subagent pill so 60 Hz text chunks never re-render SessionComposer. */
+function computeSubagentPillKey(items: readonly TimelineItem[] | undefined): string {
+  if (!items || items.length === 0) return "";
+  let spawnedCount = 0;
+  let spawnedRunning = 0;
+  let latestItemId = "";
+  let latestTitle = "";
+  let latestAgent = "";
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    if (
+      item.kind === "tool" &&
+      item.detail?.type === "subagent" &&
+      item.detail.action === "spawn"
+    ) {
+      spawnedCount += 1;
+      latestItemId = item.id;
+      latestTitle = item.detail.name || item.detail.agentType || "";
+      latestAgent = item.detail.agentType || "";
+      const st = item.detail.workflow?.state ?? item.detail.state;
+      const active =
+        st === "running" ||
+        (!st && (item.status === "in_progress" || item.status === "pending"));
+      if (active) spawnedRunning += 1;
+    }
+  }
+  if (spawnedCount === 0) return "";
+  return `${spawnedCount}\0${spawnedRunning}\0${latestItemId}\0${latestTitle}\0${latestAgent}`;
+}
 
 export interface SessionComposerProps {
   connection: Connection;
@@ -81,7 +114,7 @@ export interface SessionComposerProps {
   onSystemFeedback?: (message: string) => void;
 }
 
-export function SessionComposer({
+export const SessionComposer = memo(function SessionComposer({
   connection,
   session,
   view: passedView,
@@ -108,12 +141,47 @@ export function SessionComposer({
     undefined,
   );
   const agentCapabilities = agentInfo?.capabilities;
-  const storeView = useClientSelector(
+
+  // Narrow selectors isolate SessionComposer from 60 Hz `views[sessionId]` text/tool churn.
+  const storeTurnActive = useClientSelector(
     connection,
-    (s) => s.views[session.id],
+    (s) => Boolean(s.views[session.id]?.turnActive),
+    false,
+  );
+  const storeDriver = useClientSelector(
+    connection,
+    (s) => s.views[session.id]?.driver,
     undefined,
   );
-  const view = passedView ?? storeView ?? emptyView(session.id);
+  const storeCommands = useClientSelector(
+    connection,
+    (s) => s.views[session.id]?.commands ?? EMPTY_COMMANDS,
+    EMPTY_COMMANDS,
+  );
+  const storeConfig = useClientSelector(
+    connection,
+    (s) => s.views[session.id]?.config ?? EMPTY_CONFIG,
+    EMPTY_CONFIG,
+  );
+  const storeUsage = useClientSelector(
+    connection,
+    (s) => s.views[session.id]?.usage,
+    undefined,
+  );
+  const storeSubagentPillKey = useClientSelector(
+    connection,
+    (s) => computeSubagentPillKey(s.views[session.id]?.items),
+    "",
+  );
+
+  const viewTurnActive = passedView ? passedView.turnActive : storeTurnActive;
+  const viewDriver = passedView ? passedView.driver : storeDriver;
+  const viewCommands = passedView ? passedView.commands : storeCommands;
+  const viewConfig = passedView ? passedView.config : storeConfig;
+  const viewUsage = passedView ? passedView.usage : storeUsage;
+  const subagentPillKey = passedView
+    ? computeSubagentPillKey(passedView.items)
+    : storeSubagentPillKey;
 
   const queueing = useClientSelector(
     connection,
@@ -132,22 +200,13 @@ export function SessionComposer({
     let latestItemId: string | undefined;
     let latestTitle: string | undefined;
     let latestAgent: string | undefined;
-    for (const item of view.items) {
-      if (
-        item.kind === "tool" &&
-        item.detail?.type === "subagent" &&
-        item.detail.action === "spawn"
-      ) {
-        spawnedCount += 1;
-        latestItemId = item.id;
-        latestTitle = item.detail.name || item.detail.agentType;
-        latestAgent = item.detail.agentType;
-        const st = item.detail.workflow?.state ?? item.detail.state;
-        const active =
-          st === "running" ||
-          (!st && (item.status === "in_progress" || item.status === "pending"));
-        if (active) spawnedRunning += 1;
-      }
+    if (subagentPillKey) {
+      const [cnt, run, id, title, agent] = subagentPillKey.split("\0");
+      spawnedCount = Number(cnt) || 0;
+      spawnedRunning = Number(run) || 0;
+      latestItemId = id || undefined;
+      latestTitle = title || undefined;
+      latestAgent = agent || undefined;
     }
     if (storeSubagents.length > spawnedCount) {
       const activeStore = storeSubagents.filter((s) => s.state === "running").length;
@@ -167,7 +226,7 @@ export function SessionComposer({
       latestTitle,
       latestAgent,
     };
-  }, [storeSubagents, view.items]);
+  }, [storeSubagents, subagentPillKey]);
 
   const hasStatusPills = subagentSummary.running > 0;
 
@@ -192,6 +251,21 @@ export function SessionComposer({
 
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [sending, setSending] = useState(false);
+  const [watchingErrorSeq, setWatchingErrorSeq] = useState(false);
+  const [hasReviewPending, setHasReviewPending] = useState(false);
+  const watchFullView = Boolean(pendingSubmission || hasReviewPending);
+  const watchedStoreView = useClientSelector(
+    connection,
+    (s) => (watchFullView ? s.views[session.id] : undefined),
+    undefined,
+  );
+  const watchedLastSeq = useClientSelector(
+    connection,
+    (s) => (watchingErrorSeq || watchFullView ? (s.views[session.id]?.lastSeq ?? 0) : 0),
+    0,
+  );
+  const reconcileView = passedView ?? watchedStoreView ?? emptyView(session.id);
+
   const {
     error: sendError,
     setError: setSendError,
@@ -203,9 +277,13 @@ export function SessionComposer({
       const state = connection.store.getState();
       return state.status === "online" && Boolean(state.ready[session.id]);
     },
-    lastSeq: view.lastSeq,
+    lastSeq: passedView ? passedView.lastSeq : watchedLastSeq,
     resetKey: sessionKey,
   });
+
+  useEffect(() => {
+    setWatchingErrorSeq(Boolean(sendError));
+  }, [sendError]);
 
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
@@ -278,7 +356,7 @@ export function SessionComposer({
         ? submittedDraftRef.current
         : undefined;
     return isSubmissionConfirmedByHost(
-      view,
+      reconcileView,
       session.queue,
       pendingSubmission.clientMessageId,
       snapshot
@@ -289,7 +367,7 @@ export function SessionComposer({
           }
         : undefined,
     );
-  }, [pendingSubmission, session.queue, view]);
+  }, [pendingSubmission, reconcileView, session.queue]);
 
   useEffect(() => {
     if (!pendingSubmission || !pendingConfirmed) return;
@@ -329,7 +407,7 @@ export function SessionComposer({
     if (!pendingReview) return;
     if (
       !isSubmissionConfirmedByHost(
-        view,
+        reconcileView,
         session.queue,
         pendingReview.submission.clientMessageId,
         {
@@ -342,6 +420,7 @@ export function SessionComposer({
       return;
     }
     reviewPendingSubmissionRef.current = undefined;
+    setHasReviewPending(false);
     const prompt = formatDiffReviewPrompt(reviews);
     if (
       prompt &&
@@ -351,10 +430,10 @@ export function SessionComposer({
       diffReviewStore.getState().clearSession(reviewKey);
     }
     clearSendErrorForSubmission(pendingReview.submission.clientMessageId);
-  }, [clearSendErrorForSubmission, reviewKey, reviews, session.queue, view]);
+  }, [clearSendErrorForSubmission, reconcileView, reviewKey, reviews, session.queue]);
 
-  const isRunning = session.state === "running" || view.turnActive;
-  const driver = view.driver ?? session.driver;
+  const isRunning = session.state === "running" || viewTurnActive;
+  const driver = viewDriver ?? session.driver;
   const desktopDriven = driver === "desktop";
   const handoffDriven = (agentInfo?.tier === "handoff" && desktopDriven) || (!agentInfo?.tier && session.agent === "claude" && desktopDriven);
   // An observed multi-client session (e.g. Codex) is exclusively writer-locked by an external desktop app.
@@ -372,13 +451,13 @@ export function SessionComposer({
 
   const commands = useMemo(
     () =>
-      buildSessionCommands(session.agent, view.commands, copy, {
+      buildSessionCommands(session.agent, viewCommands, copy, {
         sideCommand,
-        config: view.config,
+        config: viewConfig,
         capabilities: agentCapabilities,
         locale,
       }),
-    [agentCapabilities, copy, locale, session.agent, sideCommand, view.commands, view.config],
+    [agentCapabilities, copy, locale, session.agent, sideCommand, viewCommands, viewConfig],
   );
 
   // Order config options cleanly: model -> mode -> effort -> other
@@ -390,7 +469,7 @@ export function SessionComposer({
       model_config: 3,
       other: 4,
     };
-    const next = [...(view.config ?? [])].filter((opt) => opt.values.length > 0);
+    const next = [...(viewConfig ?? [])].filter((opt) => opt.values.length > 0);
     if (!next.some((opt) => opt.category === "model") && session.model?.trim()) {
       const model = session.model.trim();
       next.push({
@@ -402,7 +481,7 @@ export function SessionComposer({
       });
     }
     return next.sort((a, b) => (rank[a.category] ?? 9) - (rank[b.category] ?? 9));
-  }, [session.model, view.config]);
+  }, [session.model, viewConfig]);
 
   const modeOption = useMemo(
     () => orderedConfigs.find((opt) => opt.category === "mode"),
@@ -441,7 +520,7 @@ export function SessionComposer({
     const resolution = resolveSlashExecution({
       text,
       commands,
-      config: view.config,
+      config: viewConfig,
       agent: session.agent,
       locale,
     });
@@ -550,8 +629,8 @@ export function SessionComposer({
       case "context": {
         clearSubmitted(text);
         clearPendingSubmission();
-        const used = view.usage?.usedTokens ?? view.usage?.tokens?.totalTokens;
-        const win = view.usage?.contextWindow;
+        const used = viewUsage?.usedTokens ?? viewUsage?.tokens?.totalTokens;
+        const win = viewUsage?.contextWindow;
         onSystemFeedback?.(
           used !== undefined && win
             ? `${t("desktop.composer.contextUsage")}: ${Math.round((used / win) * 100)}% (${used.toLocaleString()}/${win.toLocaleString()})`
@@ -563,8 +642,8 @@ export function SessionComposer({
       case "status": {
         clearSubmitted(text);
         clearPendingSubmission();
-        const used = view.usage?.usedTokens ?? view.usage?.tokens?.totalTokens;
-        const win = view.usage?.contextWindow;
+        const used = viewUsage?.usedTokens ?? viewUsage?.tokens?.totalTokens;
+        const win = viewUsage?.contextWindow;
         const usageNote =
           used !== undefined && win
             ? ` · ${Math.round((used / win) * 100)}% (${used.toLocaleString()}/${win.toLocaleString()})`
@@ -585,7 +664,7 @@ export function SessionComposer({
         clearSubmitted(text);
         clearPendingSubmission();
         const targetOption = resolution.optionId
-          ? view.config.find((opt) => opt.id === resolution.optionId)
+          ? viewConfig.find((opt) => opt.id === resolution.optionId)
           : undefined;
         if (targetOption) {
           onSystemFeedback?.(
@@ -607,7 +686,7 @@ export function SessionComposer({
       }
 
       case "set_config": {
-        const option = view.config.find((opt) => opt.id === resolution.optionId);
+        const option = viewConfig.find((opt) => opt.id === resolution.optionId);
         if (!option || !resolution.resolvedValue) {
           setSendError(copy.actionFailed);
           return { handled: true, ok: false };
@@ -705,7 +784,7 @@ export function SessionComposer({
       if (supersededClientMessageId) {
         connection.store.getState().discard(supersededClientMessageId);
       }
-      const baselineView = connection.store.getState().views[session.id] ?? view;
+      const baselineView = connection.store.getState().views[session.id] ?? emptyView(session.id);
       const baselineLastSeq = baselineView.lastSeq;
       const baselineTailItemId = lastConfirmedItemId(baselineView);
       const draftSnapshot = useOverride
@@ -725,6 +804,7 @@ export function SessionComposer({
           baselineLastSeq,
           baselineTailItemId,
         };
+        setHasReviewPending(true);
       } else {
         submittedDraftRef.current = draftSnapshot;
         setPendingSubmission(submission);
@@ -759,6 +839,7 @@ export function SessionComposer({
           connection.store.getState().discard(submission.clientMessageId);
           if (useOverride) {
             reviewPendingSubmissionRef.current = undefined;
+            setHasReviewPending(false);
           } else if (
             draftSnapshot &&
             submittedDraftRef.current?.clientMessageId === submission.clientMessageId
@@ -798,6 +879,7 @@ export function SessionComposer({
 
       if (useOverride) {
         reviewPendingSubmissionRef.current = undefined;
+        setHasReviewPending(false);
       } else if (
         draftSnapshot &&
         submittedDraftRef.current?.clientMessageId === submission.clientMessageId
@@ -1102,7 +1184,7 @@ export function SessionComposer({
             }
             rightControls={
               <>
-                <ContextUsageRing usage={view.usage} label={t("desktop.composer.contextUsage")} />
+                <ContextUsageRing usage={viewUsage} label={t("desktop.composer.contextUsage")} />
 
                 {isRunning && (
                   <Tooltip content={t("desktop.composer.stop")}>
@@ -1160,7 +1242,7 @@ export function SessionComposer({
       </div>
     </div>
   );
-}
+});
 
 /**
  * Mandatory E2E contract (`apps/windows/scripts/model-ui-e2e.mjs`):

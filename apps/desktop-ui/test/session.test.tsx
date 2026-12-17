@@ -9,6 +9,7 @@ import {
   type ClientActions,
   type ClientState,
   type SessionView,
+  type TimelineItem,
 } from "@linkshell/client-core";
 import type {
   MethodResult,
@@ -36,9 +37,13 @@ import {
   sessionKeyOf,
   sessionUiStore,
 } from "../src/features/session";
+import { DiffBlock } from "../src/features/session/DiffBlock";
 import { desktopHostImageCache } from "../src/features/session/MarkdownView";
 import { SessionComposer } from "../src/features/session/SessionComposer";
-import { resolveFileHrefTarget } from "../src/features/session/session-helpers";
+import {
+  desktopTimelineItems,
+  resolveFileHrefTarget,
+} from "../src/features/session/session-helpers";
 import {
   inspectorTabsStore,
   resetInspectorTabsForTests,
@@ -2442,5 +2447,806 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     });
     await flushAsync();
     expect(container.querySelector(".ls-composer-send-error")).toBeNull();
+  });
+
+  it("auto-prefetches earlier history near the top, chains across low-height pages, and stops without spinning when stalled", async () => {
+    const sessionId = "codex:s-earlier-auto";
+    const baseView = emptyView(sessionId);
+    const tailItem = {
+      kind: "agent" as const,
+      id: "a-tail",
+      text: "latest message",
+      streaming: false,
+      ts: Date.now(),
+    };
+    const initialView = {
+      ...baseView,
+      startSeq: 200,
+      lastSeq: 300,
+      items: [tailItem],
+      index: { [tailItem.id]: 0 },
+    };
+
+    let pageCall = 0;
+    const loadEarlierSpy = vi.fn(async (sid: string) => {
+      pageCall += 1;
+      if (pageCall === 1) {
+        // First page decreases startSeq (e.g. subagent-only events) without adding main-timeline height.
+        store.setState((state) => ({
+          views: {
+            ...state.views,
+            [sid]: { ...state.views[sid]!, startSeq: 100 },
+          },
+        }));
+        return true;
+      }
+      if (pageCall === 2) {
+        // Second page finishes history.
+        store.setState((state) => ({
+          views: {
+            ...state.views,
+            [sid]: { ...state.views[sid]!, startSeq: 0 },
+          },
+        }));
+        return true;
+      }
+      return false;
+    });
+
+    const { store } = createMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: {
+            id: sessionId,
+            agent: "codex",
+            nativeId: "s-earlier-auto",
+            cwd: "/Users/dev/linkshell",
+            state: "idle",
+            pendingPermissions: 0,
+            createdAt: Date.now() - 1000,
+            updatedAt: Date.now(),
+            lastSeq: 300,
+            archived: false,
+          },
+        },
+        views: { [sessionId]: initialView },
+        ready: { [sessionId]: true },
+      },
+      actions: { loadEarlier: loadEarlierSpy },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+
+    const scroller = container.querySelector<HTMLDivElement>(".ls-timeline-scroller")!;
+    expect(scroller).toBeTruthy();
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 800 });
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 2400 });
+
+    // Scrolling within 1 viewport of the top (e.g. scrollTop=500 < 800) starts loading automatically
+    // and chains through the zero-height page until startSeq reaches 0 without manual clicks.
+    await act(async () => {
+      scroller.scrollTop = 500;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    await flushAsync();
+    await flushAsync();
+
+    expect(loadEarlierSpy).toHaveBeenCalledTimes(2);
+    expect(store.getState().views[sessionId]?.startSeq).toBe(0);
+    expect(container.querySelector(".ls-timeline-earlier")).toBeNull();
+  });
+
+  it("anchors scroll position to the first content row rather than .ls-timeline-earlier when prepending history", async () => {
+    const sessionId = "codex:s-earlier-anchor";
+    const baseView = emptyView(sessionId);
+    const firstMsg = {
+      kind: "agent" as const,
+      id: "a-first",
+      text: "existing row",
+      streaming: false,
+      ts: Date.now(),
+    };
+    const initialView = {
+      ...baseView,
+      startSeq: 100,
+      lastSeq: 120,
+      items: [firstMsg],
+      index: { [firstMsg.id]: 0 },
+    };
+
+    let prependedHeight = 0;
+    const loadEarlierSpy = vi.fn(async (sid: string) => {
+      prependedHeight = 900;
+      const olderMsg = {
+        kind: "user" as const,
+        id: "u-old",
+        blocks: [{ type: "text" as const, text: "older turn" }],
+        ts: Date.now() - 5000,
+      };
+      store.setState((state) => {
+        const current = state.views[sid]!;
+        const items = [olderMsg, ...current.items];
+        return {
+          views: {
+            ...state.views,
+            [sid]: {
+              ...current,
+              startSeq: 50,
+              items,
+              index: Object.fromEntries(items.map((item, idx) => [item.id, idx])),
+            },
+          },
+        };
+      });
+      return true;
+    });
+
+    const { store } = createMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: {
+            id: sessionId,
+            agent: "codex",
+            nativeId: "s-earlier-anchor",
+            cwd: "/Users/dev/linkshell",
+            state: "idle",
+            pendingPermissions: 0,
+            createdAt: Date.now() - 1000,
+            updatedAt: Date.now(),
+            lastSeq: 120,
+            archived: false,
+          },
+        },
+        views: { [sessionId]: initialView },
+        ready: { [sessionId]: true },
+      },
+      actions: { loadEarlier: loadEarlierSpy },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+
+    const scroller = container.querySelector<HTMLDivElement>(".ls-timeline-scroller")!;
+    const earlierEl = container.querySelector<HTMLDivElement>(".ls-timeline-earlier")!;
+    const existingRow = container.querySelector<HTMLElement>('[data-turn-item-id="a-first"]')!;
+    expect(earlierEl).toBeTruthy();
+    expect(existingRow).toBeTruthy();
+
+    let scrollTopValue = 1600;
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 800 });
+    Object.defineProperty(scroller, "scrollHeight", {
+      configurable: true,
+      get: () => 2400 + prependedHeight,
+    });
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: (value: number) => {
+        scrollTopValue = Math.max(0, value);
+      },
+    });
+    scroller.getBoundingClientRect = () =>
+      ({ top: 0, bottom: 800, left: 0, right: 800, width: 800, height: 800 }) as DOMRect;
+    earlierEl.getBoundingClientRect = () =>
+      ({
+        top: 0 - scrollTopValue,
+        bottom: 40 - scrollTopValue,
+        left: 0,
+        right: 740,
+        width: 740,
+        height: 40,
+      }) as DOMRect;
+    existingRow.getBoundingClientRect = () =>
+      ({
+        top: 56 + prependedHeight - scrollTopValue,
+        bottom: 136 + prependedHeight - scrollTopValue,
+        left: 0,
+        right: 740,
+        width: 740,
+        height: 80,
+      }) as DOMRect;
+
+    // Scroll all the way to the top (scrollTop=0): `.ls-timeline-earlier` is visible at top,
+    // yet anchor must lock onto `a-first` so prepending 900px shifts scrollTop to 900.
+    await act(async () => {
+      scrollTopValue = 0;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    await flushAsync();
+    await flushAsync();
+
+    expect(loadEarlierSpy).toHaveBeenCalledTimes(1);
+    expect(scrollTopValue).toBe(900);
+  });
+
+  it("pauses auto-loading after a stalled load instead of looping, while keeping manual retry working", async () => {
+    const sessionId = "codex:s-earlier-stall";
+    const baseView = emptyView(sessionId);
+    const tailItem = {
+      kind: "agent" as const,
+      id: "a-stall",
+      text: "only message",
+      streaming: false,
+      ts: Date.now(),
+    };
+    const initialView = {
+      ...baseView,
+      startSeq: 80,
+      lastSeq: 100,
+      items: [tailItem],
+      index: { [tailItem.id]: 0 },
+    };
+
+    const loadEarlierSpy = vi.fn(async () => false);
+    createMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: {
+            id: sessionId,
+            agent: "codex",
+            nativeId: "s-earlier-stall",
+            cwd: "/Users/dev/linkshell",
+            state: "idle",
+            pendingPermissions: 0,
+            createdAt: Date.now() - 1000,
+            updatedAt: Date.now(),
+            lastSeq: 100,
+            archived: false,
+          },
+        },
+        views: { [sessionId]: initialView },
+        ready: { [sessionId]: true },
+      },
+      actions: { loadEarlier: loadEarlierSpy },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+
+    const scroller = container.querySelector<HTMLDivElement>(".ls-timeline-scroller")!;
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 800 });
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 2400 });
+
+    await act(async () => {
+      scroller.scrollTop = 20;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    await flushAsync();
+    await flushAsync();
+
+    // Failed load must not spin in a retry loop on repeated scroll events near the top.
+    expect(loadEarlierSpy).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    await flushAsync();
+    expect(loadEarlierSpy).toHaveBeenCalledTimes(1);
+
+    // Manual fallback click still triggers immediately.
+    const fallbackBtn = container.querySelector<HTMLButtonElement>(".ls-timeline-earlier button")!;
+    expect(fallbackBtn).toBeTruthy();
+    await act(async () => {
+      fallbackBtn.click();
+    });
+    await flushAsync();
+    expect(loadEarlierSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("deduplicates workflow worker placeholders, enriches subagent names/activity, and groups >5 parallel subagents into a collapsible stack", async () => {
+    const sessionId = "claude:s-subagent-group";
+    const now = Date.now();
+    const workflowCallId = "wf-1";
+    const wfWorkerId = "wf-worker-1";
+
+    const workerPlaceholder: TimelineItem = {
+      kind: "tool",
+      id: wfWorkerId,
+      title: "Sub-agent",
+      status: "in_progress",
+      content: [],
+      detail: { type: "subagent", action: "spawn" },
+      ts: now - 10_000,
+    };
+
+    const standaloneSubagents: TimelineItem[] = Array.from({ length: 7 }, (_, i) => ({
+      kind: "tool",
+      id: `sub-${i + 1}`,
+      title: "Sub-agent",
+      status: i === 2 ? "failed" : "in_progress",
+      content: [],
+      detail: {
+        type: "subagent",
+        action: "spawn",
+        ...(i === 2 ? { state: "failed" as const } : {}),
+      },
+      sub:
+        i === 0
+          ? {
+              ...emptyView(sessionId),
+              items: [
+                {
+                  kind: "tool",
+                  id: "inner-read-1",
+                  title: "Read src/theme.ts",
+                  toolKind: "read",
+                  status: "in_progress",
+                  content: [],
+                  rawInput: { file_path: "src/theme.ts" },
+                  ts: now - 500,
+                },
+              ],
+            }
+          : undefined,
+      ts: now - 9_000 + i * 100,
+    }));
+
+    const items: TimelineItem[] = [workerPlaceholder, ...standaloneSubagents];
+    const initialView: SessionView = {
+      ...emptyView(sessionId),
+      lastSeq: 50,
+      items,
+      index: Object.fromEntries(items.map((item, idx) => [item.id, idx])),
+    };
+
+    createMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: {
+            id: sessionId,
+            agent: "claude",
+            nativeId: "s-subagent-group",
+            cwd: "/Users/dev/linkshell",
+            state: "running",
+            pendingPermissions: 0,
+            createdAt: now - 20_000,
+            updatedAt: now,
+            lastSeq: 50,
+            archived: false,
+          },
+        },
+        views: { [sessionId]: initialView },
+        ready: { [sessionId]: true },
+        workflows: {
+          [sessionId]: {
+            [workflowCallId]: {
+              toolCallId: workflowCallId,
+              task: "Night mode audit",
+              startedAt: now - 15_000,
+              lastSeq: 40,
+              workflow: {
+                name: "NightModeWorkflow",
+                state: "running",
+                started: 1,
+                completed: 0,
+                agents: [{ toolCallId: wfWorkerId, name: "wf-child", state: "running" }],
+              },
+            },
+          },
+        },
+        subagents: {
+          [sessionId]: [
+            {
+              toolCallId: wfWorkerId,
+              parentToolCallId: workflowCallId,
+              name: "wf-child",
+              task: "Should be deduplicated",
+              startedAt: now - 10_000,
+              running: true,
+            },
+            ...standaloneSubagents.map((item, i) => ({
+              toolCallId: item.id,
+              name: `worker-${i + 1}`,
+              task: `Migrate screen ${i + 1}`,
+              startedAt: now - 9_000 + i * 100,
+              running: i !== 2,
+              failed: i === 2,
+              state: i === 2 ? ("failed" as const) : ("running" as const),
+            })),
+          ],
+        },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+
+    // Workflow worker placeholder must be stripped from main timeline.
+    expect(container.querySelector(`[data-turn-item-id="${wfWorkerId}"]`)).toBeNull();
+
+    // 7 consecutive standalone subagents collapse into one unified `.ls-subagent-group` showing 5 by default.
+    const group = container.querySelector(".ls-subagent-group")!;
+    expect(group).toBeTruthy();
+    expect(group.querySelectorAll(".ls-subagent-card")).toHaveLength(5);
+    // Failed worker-3 is prioritized into the visible 5.
+    expect(group.querySelector('[data-turn-item-id="sub-3"]')?.textContent).toContain("worker-3");
+
+    // Clicking "show more" reveals all 7, including enriched name + live activity from `sub-1`.
+    const moreBtn = group.querySelector<HTMLButtonElement>(".ls-subagent-group__more")!;
+    expect(moreBtn).toBeTruthy();
+    await act(async () => {
+      moreBtn.click();
+    });
+    await flushAsync();
+
+    expect(group.querySelectorAll(".ls-subagent-card")).toHaveLength(7);
+    const firstCard = group.querySelector('[data-turn-item-id="sub-1"]')!;
+    expect(firstCard.textContent).toContain("worker-1");
+    expect(firstCard.textContent).toContain("theme.ts");
+  });
+
+  it("lazy-mounts collapsed tool output, truncates oversized stdout with expand toggle, and renders compaction & time-gap dividers", async () => {
+    const sessionId = "claude:s-lazy-output";
+    const now = Date.now();
+    const longOutput = Array.from({ length: 200 }, (_, i) => `log-line-${i + 1}`).join("\n");
+
+    const items: TimelineItem[] = [
+      {
+        kind: "user",
+        id: "u-1",
+        blocks: [{ type: "text", text: "first prompt" }],
+        ts: now - 40 * 60_000,
+      },
+      {
+        kind: "agent",
+        id: "a-1",
+        text: "Tests finished.",
+        streaming: false,
+        ts: now - 38 * 60_000,
+      },
+      {
+        kind: "tool",
+        id: "t-compact",
+        title: "Compact",
+        status: "completed",
+        content: [],
+        detail: { type: "compaction", trigger: "auto" },
+        ts: now - 35 * 60_000,
+      },
+      {
+        kind: "user",
+        id: "u-2",
+        blocks: [{ type: "text", text: "later prompt" }],
+        ts: now - 1 * 60_000,
+      },
+      {
+        kind: "tool",
+        id: "t-bash",
+        title: "pnpm test",
+        toolKind: "execute",
+        status: "completed",
+        rawInput: { command: "pnpm test" },
+        content: [{ type: "content", content: { type: "text", text: longOutput } }],
+        ts: now - 30_000,
+      },
+    ];
+
+    const initialView: SessionView = {
+      ...emptyView(sessionId),
+      lastSeq: 10,
+      items,
+      index: Object.fromEntries(items.map((item, idx) => [item.id, idx])),
+    };
+
+    createMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: {
+            id: sessionId,
+            agent: "claude",
+            nativeId: "s-lazy-output",
+            cwd: "/Users/dev/linkshell",
+            state: "idle",
+            pendingPermissions: 0,
+            createdAt: now - 40 * 60_000,
+            updatedAt: now,
+            lastSeq: 10,
+            archived: false,
+          },
+        },
+        views: { [sessionId]: initialView },
+        ready: { [sessionId]: true },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+
+    // Compaction renders as a hairline separator, and >15m gap renders a clock separator.
+    expect(container.querySelector('.ls-timeline-divider[role="separator"]')).toBeTruthy();
+    expect(container.querySelector(".ls-timeline-time-sep")).toBeTruthy();
+
+    // Collapsed bash tool does NOT eagerly mount its <pre> body.
+    const toolRow = container.querySelector<HTMLElement>('[data-turn-item-id="t-bash"]')!;
+    expect(toolRow.querySelector(".ls-tool-pre")).toBeNull();
+
+    // Opening the tool mounts the tail 120 lines and offers a toggle to reveal all 200 lines.
+    const trigger = toolRow.querySelector<HTMLButtonElement>(".ls-collapsible-log__trigger")!;
+    await act(async () => {
+      trigger.click();
+    });
+    await flushAsync();
+
+    const preAfterOpen = toolRow.querySelectorAll<HTMLPreElement>(".ls-tool-pre");
+    const outputPre = preAfterOpen[preAfterOpen.length - 1]!;
+    expect(outputPre.textContent).toContain("log-line-200");
+    expect(outputPre.textContent).not.toContain("log-line-1\n");
+
+    const toggleOutputBtn = toolRow.querySelector<HTMLButtonElement>(".ls-tool-output-toggle")!;
+    expect(toggleOutputBtn).toBeTruthy();
+    await act(async () => {
+      toggleOutputBtn.click();
+    });
+    await flushAsync();
+
+    expect(toolRow.querySelectorAll<HTMLPreElement>(".ls-tool-pre")[preAfterOpen.length - 1]!.textContent).toContain("log-line-1\n");
+  });
+
+  it("preserves enriched subagent item object identity across consecutive frames in desktopTimelineItems", () => {
+    const baseSubagent: TimelineItem = {
+      kind: "tool",
+      id: "sub-stable",
+      title: "Subagent",
+      status: "in_progress",
+      content: [],
+      detail: { type: "subagent", action: "spawn" },
+      ts: 1000,
+    };
+    const listed = [
+      {
+        toolCallId: "sub-stable",
+        name: "researcher",
+        agentType: "Explore",
+        task: "Inspect timeline performance",
+        running: true,
+        failed: false,
+      },
+    ];
+    const first = desktopTimelineItems([baseSubagent], undefined, listed);
+    const second = desktopTimelineItems([baseSubagent], undefined, listed);
+
+    expect(first).toHaveLength(1);
+    expect(second).toHaveLength(1);
+    expect(first[0]).toBe(second[0]);
+    expect(first[0]!.kind === "tool" && first[0]!.detail?.type === "subagent" ? first[0]!.detail.name : undefined).toBe(
+      "researcher",
+    );
+  });
+
+  it("virtualizes long timelines (>= 48 entries) with spacers and mounts off-window entries on requestScrollToItem", async () => {
+    const sessionId = "claude:s-virtualized";
+    const now = Date.now();
+    const items: TimelineItem[] = [];
+    for (let i = 0; i < 40; i++) {
+      items.push({
+        kind: "user",
+        id: `u-${i}`,
+        blocks: [{ type: "text", text: `User prompt #${i}` }],
+        ts: now - (80 - i * 2) * 1000,
+      });
+      items.push({
+        kind: "agent",
+        id: `a-${i}`,
+        text: `Agent answer #${i}`,
+        streaming: false,
+        ts: now - (79 - i * 2) * 1000,
+      });
+    }
+
+    const view: SessionView = {
+      ...emptyView(sessionId),
+      lastSeq: 100,
+      items,
+      index: Object.fromEntries(items.map((item, idx) => [item.id, idx])),
+    };
+
+    createMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: {
+            id: sessionId,
+            agent: "claude",
+            nativeId: "s-virtualized",
+            cwd: "/Users/dev/linkshell",
+            state: "idle",
+            pendingPermissions: 0,
+            createdAt: now - 100_000,
+            updatedAt: now,
+            lastSeq: 100,
+            archived: false,
+          },
+        },
+        views: { [sessionId]: view },
+        ready: { [sessionId]: true },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+
+    // Simulate a real 800px viewport positioned at the bottom of an 80-item conversation.
+    const scroller = container.querySelector<HTMLDivElement>(".ls-timeline-scroller")!;
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 800 });
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => 9600 });
+    Object.defineProperty(scroller, "scrollTop", { configurable: true, value: 8800, writable: true });
+
+    await act(async () => {
+      scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    });
+    await flushAsync();
+
+    const mountedRows = container.querySelectorAll("[data-entry-key]");
+    expect(mountedRows.length).toBeGreaterThan(0);
+    expect(mountedRows.length).toBeLessThan(80);
+    expect(container.querySelector(".ls-timeline-spacer")).toBeTruthy();
+    // Very first item is outside the bottom viewport window initially.
+    expect(container.querySelector('[data-turn-item-id="u-0"]')).toBeNull();
+
+    // Jumping to an off-window item (e.g. from Outline or ⌘F) pins and mounts it immediately.
+    const sessionKey = sessionKeyOf(DESKTOP_LOCAL, sessionId);
+    await act(async () => {
+      sessionUiStore.getState().requestScrollToItem(sessionKey, "u-0");
+    });
+    await flushAsync();
+
+    expect(container.querySelector('[data-turn-item-id="u-0"]')).toBeTruthy();
+  });
+
+  it("scopes in-session search expansion to matching tools without mounting unrelated collapsed tools", async () => {
+    const sessionId = "claude:s-scoped-search";
+    const now = Date.now();
+    const items: TimelineItem[] = [
+      {
+        kind: "user",
+        id: "u-1",
+        blocks: [{ type: "text", text: "run checks" }],
+        ts: now - 30_000,
+      },
+      {
+        kind: "tool",
+        id: "t-hit",
+        title: "run target",
+        toolKind: "execute",
+        status: "completed",
+        rawInput: { command: "echo target" },
+        content: [{ type: "content", content: { type: "text", text: "needle-match-token" } }],
+        ts: now - 25_000,
+      },
+      {
+        kind: "agent",
+        id: "a-1",
+        text: "First check done.",
+        streaming: false,
+        ts: now - 20_000,
+      },
+      {
+        kind: "tool",
+        id: "t-miss",
+        title: "run unrelated",
+        toolKind: "execute",
+        status: "completed",
+        rawInput: { command: "echo other" },
+        content: [{ type: "content", content: { type: "text", text: "completely-different-log" } }],
+        ts: now - 15_000,
+      },
+    ];
+
+    const view: SessionView = {
+      ...emptyView(sessionId),
+      lastSeq: 10,
+      items,
+      index: Object.fromEntries(items.map((item, idx) => [item.id, idx])),
+    };
+
+    createMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: {
+            id: sessionId,
+            agent: "claude",
+            nativeId: "s-scoped-search",
+            cwd: "/Users/dev/linkshell",
+            state: "idle",
+            pendingPermissions: 0,
+            createdAt: now - 40_000,
+            updatedAt: now,
+            lastSeq: 10,
+            archived: false,
+          },
+        },
+        views: { [sessionId]: view },
+        ready: { [sessionId]: true },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+
+    // Neither collapsed tool mounts its <pre> before search.
+    expect(container.querySelector('[data-turn-item-id="t-hit"] .ls-tool-pre')).toBeNull();
+    expect(container.querySelector('[data-turn-item-id="t-miss"] .ls-tool-pre')).toBeNull();
+
+    const sessionKey = sessionKeyOf(DESKTOP_LOCAL, sessionId);
+    await act(async () => {
+      sessionUiStore.getState().setSearchOpen(sessionKey, true);
+      sessionUiStore.getState().setSearchQuery(sessionKey, "needle-match-token");
+    });
+    await flushAsync();
+
+    // Only the matching tool mounts and opens; the unrelated tool stays unmounted.
+    const hitPres = Array.from(container.querySelectorAll('[data-turn-item-id="t-hit"] .ls-tool-pre'));
+    expect(hitPres.length).toBeGreaterThan(0);
+    expect(hitPres.map((node) => node.textContent).join("\n")).toContain("needle-match-token");
+    expect(container.querySelector('[data-turn-item-id="t-miss"] .ls-tool-pre')).toBeNull();
+  });
+
+  it("caps oversized DiffBlock rendering at 250 lines with an expand toggle", async () => {
+    const newText = Array.from({ length: 300 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join("\n");
+    await act(async () => {
+      root.render(
+        <DiffBlock
+          change={{ type: "diff", path: "src/huge.ts", oldText: "", newText }}
+          computerKey={DESKTOP_LOCAL}
+          sessionId="claude:s-diff-cap"
+        />,
+      );
+    });
+    await flushAsync();
+
+    expect(container.querySelectorAll("tr.ls-diff-row")).toHaveLength(250);
+    const expandBtn = container.querySelector<HTMLButtonElement>(".ls-diff-expand-btn")!;
+    expect(expandBtn).toBeTruthy();
+
+    await act(async () => {
+      expandBtn.click();
+    });
+    await flushAsync();
+
+    expect(container.querySelectorAll("tr.ls-diff-row")).toHaveLength(300);
+    expect(container.querySelector(".ls-diff-expand-btn")).toBeNull();
   });
 });

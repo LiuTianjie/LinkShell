@@ -129,18 +129,37 @@ function sessionDiffParts(view: SessionView | undefined): SessionDiffPart[] {
   return parts;
 }
 
-/** Changes only when a diff part is added or replaced, not on every streamed token. */
+/** Changes only when a diff part is added or replaced, not on every streamed token. O(1) per part (zero JSON.stringify). */
 function sessionDiffSignature(parts: readonly SessionDiffPart[]): string {
   let sig = "";
   for (const { path, change } of parts) {
     const size =
       change.type === "diff"
         ? (change.oldText?.length ?? -1) + ":" + change.newText.length
-        : String(JSON.stringify(change).length);
+        : `p:${change.diff.length}:${change.movePath ?? ""}`;
     sig += `${path}|${size};`;
   }
   return sig;
 }
+
+/** Cheap primitive diff-signature selector for Inspector badges without subscribing to whole `SessionView`. */
+export function sessionDiffSignatureFromView(view: SessionView | undefined): string {
+  if (!view) return "";
+  return sessionDiffSignature(sessionDiffParts(view));
+}
+
+interface CachedMergedFileEntry {
+  first?: string;
+  last?: string;
+  created: boolean;
+  patchCount: number;
+  lastPatch?: DiffLine[];
+  cwd?: string;
+  result: UnifiedChangeEntry | null;
+}
+
+const mergedFileCache = new Map<string, CachedMergedFileEntry>();
+const MERGED_FILE_CACHE_LIMIT = 400;
 
 /**
  * One entry per file with its net change: a file edited several times shows the first old text
@@ -171,27 +190,58 @@ export function mergeSessionChanges(
 
   const out: UnifiedChangeEntry[] = [];
   for (const [rawPath, entry] of byPath) {
+    const cacheKey = `${cwd ?? ""}\0${rawPath}`;
+    const lastPatch = entry.patches[entry.patches.length - 1];
+    const cached = mergedFileCache.get(cacheKey);
+    if (
+      cached &&
+      cached.first === entry.first &&
+      cached.last === entry.last &&
+      cached.created === entry.created &&
+      cached.patchCount === entry.patches.length &&
+      cached.lastPatch === lastPatch &&
+      cached.cwd === cwd
+    ) {
+      if (cached.result) out.push(cached.result);
+      continue;
+    }
     const lines =
       entry.last !== undefined
         ? diffLines(entry.first ?? "", entry.last)
         : entry.patches.flat();
     const stat = diffStat(lines);
-    if (lines.length > 0 && stat.added === 0 && stat.removed === 0) continue;
-    const status: GitDiffFileStatus =
-      entry.created || (stat.removed === 0 && stat.added > 0 && !entry.first)
-        ? "added"
-        : entry.last === "" && stat.added === 0
-          ? "deleted"
-          : "modified";
-    out.push({
-      key: `session:${rawPath}`,
-      rawPath,
-      path: toRepoRelativePath(rawPath, cwd),
-      status,
-      lines,
-      added: stat.added,
-      removed: stat.removed,
-      canRevert: false,
+    let result: UnifiedChangeEntry | null = null;
+    if (!(lines.length > 0 && stat.added === 0 && stat.removed === 0)) {
+      const status: GitDiffFileStatus =
+        entry.created || (stat.removed === 0 && stat.added > 0 && !entry.first)
+          ? "added"
+          : entry.last === "" && stat.added === 0
+            ? "deleted"
+            : "modified";
+      result = {
+        key: `session:${rawPath}`,
+        rawPath,
+        path: toRepoRelativePath(rawPath, cwd),
+        status,
+        lines,
+        added: stat.added,
+        removed: stat.removed,
+        canRevert: false,
+      };
+      out.push(result);
+    }
+    if (mergedFileCache.size >= MERGED_FILE_CACHE_LIMIT) {
+      const oldest = mergedFileCache.keys().next().value;
+      if (oldest !== undefined) mergedFileCache.delete(oldest);
+    }
+    mergedFileCache.set(cacheKey, {
+      first: entry.first,
+      last: entry.last,
+      created: entry.created,
+      patchCount: entry.patches.length,
+      lastPatch,
+      cwd,
+      result,
     });
   }
   return out;
@@ -483,8 +533,12 @@ function DiffFileCard({
 }: DiffFileCardProps) {
   const { t, ti } = useInspectorI18n();
 
-  const visibleHunks = useMemo(() => hunks(entry.lines, 3), [entry.lines]);
+  const visibleHunks = useMemo(
+    () => (isOpen ? hunks(entry.lines, 3) : []),
+    [entry.lines, isOpen],
+  );
   const flattenedLines = useMemo(() => {
+    if (!isOpen || layout !== "unified") return [];
     const out: Array<DiffLine | { kind: "skip"; count: number }> = [];
     for (const hunk of visibleHunks) {
       if (hunk.skipped > 0) {
@@ -493,30 +547,34 @@ function DiffFileCard({
       out.push(...hunk.lines);
     }
     return out;
-  }, [visibleHunks]);
+  }, [isOpen, layout, visibleHunks]);
 
   const splitHunks = useMemo(
     () =>
-      visibleHunks.map((hunk) => ({
-        skipped: hunk.skipped,
-        pairs: pairDiffLinesForSplit(hunk.lines),
-      })),
-    [visibleHunks],
+      isOpen && layout === "split"
+        ? visibleHunks.map((hunk) => ({
+            skipped: hunk.skipped,
+            pairs: pairDiffLinesForSplit(hunk.lines),
+          }))
+        : [],
+    [isOpen, layout, visibleHunks],
   );
 
   // Tokenize old and new file views independently so deleted multi-line strings or comments
   // never corrupt Shiki grammar state for subsequent added/context lines.
-  const { oldCode, newCode, lineTokenIndex } = useMemo(() => {
+  const { oldCode, newCode, hasDelLines, lineTokenIndex } = useMemo(() => {
     const indexMap = new Map<DiffLine, { oldIdx?: number; newIdx?: number }>();
     if (!isOpen || entry.binary || visibleHunks.length === 0) {
-      return { oldCode: "", newCode: "", lineTokenIndex: indexMap };
+      return { oldCode: "", newCode: "", hasDelLines: false, lineTokenIndex: indexMap };
     }
     const oldLines: string[] = [];
     const newLines: string[] = [];
+    let anyDel = false;
     for (const hunk of visibleHunks) {
       for (const line of hunk.lines) {
         let oldIdx: number | undefined;
         let newIdx: number | undefined;
+        if (line.kind === "del") anyDel = true;
         if (line.kind !== "add") {
           oldIdx = oldLines.length;
           oldLines.push(line.text);
@@ -531,6 +589,7 @@ function DiffFileCard({
     return {
       oldCode: oldLines.join("\n"),
       newCode: newLines.join("\n"),
+      hasDelLines: anyDel,
       lineTokenIndex: indexMap,
     };
   }, [isOpen, entry.binary, visibleHunks]);
@@ -539,7 +598,7 @@ function DiffFileCard({
   const oldTokens = useHighlight(
     oldCode,
     language,
-    isOpen && !entry.binary && oldCode.length > 0,
+    isOpen && !entry.binary && oldCode.length > 0 && (hasDelLines || layout === "split"),
   );
   const newTokens = useHighlight(
     newCode,

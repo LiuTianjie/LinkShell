@@ -449,6 +449,7 @@ export function BottomTerminalDock({
     computerKey,
     sessionId,
     cwd: cwdProp,
+    withView: false,
   });
 
   if (!bottomDockOpen) {

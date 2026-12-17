@@ -433,16 +433,27 @@ function isResultImage(item: TimelineItem): boolean {
     item.content.some((entry) => entry.type === "content" && entry.content.type === "image");
 }
 
+function findLastAgent(
+  items: readonly TimelineItem[],
+  predicate: (it: Extract<TimelineItem, { kind: "agent" }>) => boolean,
+): Extract<TimelineItem, { kind: "agent" }> | undefined {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const it = items[i]!;
+    if (it.kind === "agent" && predicate(it)) return it;
+  }
+  return undefined;
+}
+
 /** Retain answer text (including partial answers and unclassified older messages), approvals and errors in order. */
 function nativeTurnRows(items: TimelineItem[], raw: TimelineItem[], active: boolean, options: FoldTurnOptions, open: ReadonlySet<string>, out: TurnTimelineRow[]): void {
   const codex = options.agent === "codex";
   const interrupted = items.some((it) => it.kind === "turn-end" && it.stopReason !== "end_turn");
-  const isFinalCandidate = (it: TimelineItem): it is Extract<TimelineItem, { kind: "agent" }> =>
+  const isFinalCandidate = (it: Extract<TimelineItem, { kind: "agent" }>): boolean =>
     isVisibleAgentMessage(it) && (!codex || interrupted || !it.incomplete);
   const final =
-    [...items].reverse().find((it): it is Extract<TimelineItem, { kind: "agent" }> => isFinalCandidate(it) && it.phase === "final_answer") ??
+    findLastAgent(items, (it) => isFinalCandidate(it) && it.phase === "final_answer") ??
     (!active
-      ? [...items].reverse().find((it): it is Extract<TimelineItem, { kind: "agent" }> => isFinalCandidate(it) && !it.phase)
+      ? findLastAgent(items, (it) => isFinalCandidate(it) && !it.phase)
       : undefined);
   const rawFinalIdx = final ? items.indexOf(final) : -1;
   // Drop uncommitted stream drafts superseded by a completed final reply in historical Codex event logs.
@@ -527,6 +538,25 @@ function nativeTurnRows(items: TimelineItem[], raw: TimelineItem[], active: bool
  *   collapses into one quiet `work` row right above the final answer. Errors, notices, live tools,
  *   generated images, plans, and end-of-turn cards stay outside so nothing critical is ever hidden.
  */
+interface CachedFinishedTurn {
+  raw: TimelineItem[];
+  agent: string | undefined;
+  open: ReadonlySet<string>;
+  durationValue: number | undefined;
+  rows: TurnTimelineRow[];
+}
+
+const finishedTurnCache = new WeakMap<TimelineItem, CachedFinishedTurn>();
+
+function finishedTurnDurationKey(raw: readonly TimelineItem[], durations: Readonly<Record<string, number>> | undefined): number | undefined {
+  if (!durations) return undefined;
+  for (let i = raw.length - 1; i >= 0; i -= 1) {
+    const val = durations[raw[i]!.id];
+    if (val !== undefined) return val;
+  }
+  return undefined;
+}
+
 export function foldTurnTimeline(
   items: TimelineItem[],
   open: ReadonlySet<string>,
@@ -581,17 +611,46 @@ export function foldTurnTimeline(
     }
 
     const { raw, closedByBreak } = part.segment;
+    const isActiveTurn = Boolean(options.turnActive) && p === lastTurnPartIdx && !closedByBreak;
+
+    // Cache completed historical turn segments keyed by their first item reference so 60 Hz
+    // streaming only re-folds the active tail turn and keeps stable `work`/`steps` row identities.
+    const firstRaw = raw[0];
+    const durationValue = !isActiveTurn ? finishedTurnDurationKey(raw, options.turnDurations) : undefined;
+    if (!isActiveTurn && firstRaw) {
+      const cached = finishedTurnCache.get(firstRaw);
+      if (
+        cached &&
+        cached.agent === options.agent &&
+        cached.open === open &&
+        cached.durationValue === durationValue &&
+        cached.raw.length === raw.length &&
+        cached.raw.every((it, idx) => it === raw[idx])
+      ) {
+        for (const r of cached.rows) out.push(r);
+        continue;
+      }
+    }
+
     const visibleItems = raw.filter((item) => {
       if (isHiddenItem(item)) return false;
       if (item.kind === "agent" && !isVisibleAgentMessage(item)) return false;
       if (item.kind === "turn-end" && item.stopReason === "end_turn") return false;
       return true;
     });
-    if (visibleItems.length === 0) continue;
+    if (visibleItems.length === 0) {
+      if (!isActiveTurn && firstRaw) {
+        finishedTurnCache.set(firstRaw, { raw, agent: options.agent, open, durationValue, rows: [] });
+      }
+      continue;
+    }
 
-    const isActiveTurn = Boolean(options.turnActive) && p === lastTurnPartIdx && !closedByBreak;
+    const segmentStart = out.length;
     if (options.agent === "codex" || options.agent === "claude") {
       nativeTurnRows(visibleItems, raw, isActiveTurn, options, open, out);
+      if (!isActiveTurn && firstRaw) {
+        finishedTurnCache.set(firstRaw, { raw, agent: options.agent, open, durationValue, rows: out.slice(segmentStart) });
+      }
       continue;
     }
     if (isActiveTurn) {
@@ -605,6 +664,9 @@ export function foldTurnTimeline(
     const finalCandidate = tailIdx >= 0 ? visibleItems[tailIdx] : undefined;
     if (!finalCandidate || !isVisibleAgentMessage(finalCandidate) || finalCandidate.streaming) {
       emitStepRuns(visibleItems, open, false, out);
+      if (firstRaw) {
+        finishedTurnCache.set(firstRaw, { raw, agent: options.agent, open, durationValue, rows: out.slice(segmentStart) });
+      }
       continue;
     }
 
@@ -619,6 +681,9 @@ export function foldTurnTimeline(
     }
     if (lastToolIdx < 0) {
       emitStepRuns(visibleItems, open, false, out);
+      if (firstRaw) {
+        finishedTurnCache.set(firstRaw, { raw, agent: options.agent, open, durationValue, rows: out.slice(segmentStart) });
+      }
       continue;
     }
 
@@ -687,6 +752,9 @@ export function foldTurnTimeline(
     }
 
     for (const item of suffix) out.push({ type: "item", item });
+    if (firstRaw) {
+      finishedTurnCache.set(firstRaw, { raw, agent: options.agent, open, durationValue, rows: out.slice(segmentStart) });
+    }
   }
 
   return out;

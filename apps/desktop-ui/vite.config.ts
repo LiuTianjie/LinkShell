@@ -4,6 +4,9 @@ import { fileURLToPath } from "node:url";
 
 export default defineConfig({
   plugins: [tailwindcss()],
+  worker: {
+    format: "es",
+  },
   build: {
     target: ["es2022", "chrome120", "safari17.4", "firefox128"],
     rollupOptions: {

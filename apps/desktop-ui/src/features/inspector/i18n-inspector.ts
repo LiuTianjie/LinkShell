@@ -246,6 +246,7 @@ const inspectorZh = {
   expandLongLine: "展开完整行（+{rest}）",
   downloadingProgress: "下载中 {percent}%",
   cancelDownload: "取消下载",
+  showFullOutput: "展开全部输出（共 {lines} 行）",
 } as const;
 
 export type InspectorCopyKey = keyof typeof inspectorZh;
@@ -477,6 +478,7 @@ const inspectorEn: Record<InspectorCopyKey, string> = {
   expandLongLine: "Expand full line (+{rest})",
   downloadingProgress: "Downloading {percent}%",
   cancelDownload: "Cancel download",
+  showFullOutput: "Show full output ({lines} lines)",
 };
 
 const inspectorJa: Record<InspectorCopyKey, string> = {
@@ -706,6 +708,7 @@ const inspectorJa: Record<InspectorCopyKey, string> = {
   expandLongLine: "行全体を表示 (+{rest})",
   downloadingProgress: "ダウンロード中 {percent}%",
   cancelDownload: "ダウンロードを中止",
+  showFullOutput: "全出力を表示（全 {lines} 行）",
 };
 
 const INSPECTOR_DICTS: Record<Locale, Record<InspectorCopyKey, string>> = {

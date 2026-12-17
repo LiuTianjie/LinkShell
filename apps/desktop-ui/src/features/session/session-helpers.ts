@@ -42,13 +42,17 @@ import {
   type SessionView,
   type SlashCommandSpec,
   type TimelineItem,
+  type ToolItem,
   type UploadCall,
+  type WorkflowRecords,
 } from "@linkshell/client-core";
 import type {
   AgentCapabilities,
   AgentInfo,
   ContentBlock,
   SessionConfigOption,
+  SubagentInfo,
+  Workflow,
 } from "@linkshell/wire";
 import {
   DESKTOP_LOCAL,
@@ -589,6 +593,23 @@ export interface SessionCopy {
   subagentRunning: string;
   subagentDone: string;
   subagentStopped: string;
+  subagentPaused: string;
+  subagentUnknown: string;
+  subagentWorking: string;
+  subagentFinished: string;
+  subagentFailedShort: string;
+  subagentStepsCount: (count: number) => string;
+  subagentWritingReply: string;
+  subagentThinking: string;
+  subagentGroupTitle: (total: number, running: number, failed: number) => string;
+  subagentGroupShowMore: (hidden: number) => string;
+  subagentGroupCollapse: string;
+  workflowProgress: (completed: number, started: number) => string;
+  workflowStarting: string;
+  showFullOutput: (hiddenLines: number, totalLines: number) => string;
+  collapseOutput: string;
+  newChapter: string;
+  yesterdayLabel: string;
 
   // Header & Outline
   turnOutlineLabel: string;
@@ -610,6 +631,7 @@ export interface SessionCopy {
   saveComment: string;
   cancelAction: string;
   deleteComment: string;
+  showFullDiff: (remainingLines: number) => string;
 
   // Floating Context Status Pills
   tasksPillLabel: (done: number, total: number) => string;
@@ -753,6 +775,28 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     subagentRunning: "子智能体运行中",
     subagentDone: "子智能体已完成",
     subagentStopped: "已停止",
+    subagentPaused: "已暂停",
+    subagentUnknown: "结果待确认",
+    subagentWorking: "运行中",
+    subagentFinished: "已完成",
+    subagentFailedShort: "失败",
+    subagentStepsCount: (count) => `${count} 步`,
+    subagentWritingReply: "正在写回复…",
+    subagentThinking: "思考中…",
+    subagentGroupTitle: (total, running, failed) => {
+      const parts = [`${total} 个子智能体`];
+      if (running > 0) parts.push(`${running} 运行中`);
+      if (failed > 0) parts.push(`${failed} 失败`);
+      return parts.join(" · ");
+    },
+    subagentGroupShowMore: (hidden) => `展开其余 ${hidden} 个子智能体`,
+    subagentGroupCollapse: "收起列表",
+    workflowProgress: (completed, started) => `已完成 ${completed} / 已启动 ${started} 个 Agent`,
+    workflowStarting: "正在启动…",
+    showFullOutput: (hiddenLines, totalLines) => `展开全部输出（省略了前 ${hiddenLines} 行，共 ${totalLines} 行）`,
+    collapseOutput: "仅显示末尾",
+    newChapter: "新章节",
+    yesterdayLabel: "昨天",
 
     turnOutlineLabel: "对话大纲与跳转",
     findInSession: "会话内查找",
@@ -772,6 +816,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     saveComment: "添加批注",
     cancelAction: "取消",
     deleteComment: "删除",
+    showFullDiff: (remainingLines) => `展开剩余 ${remainingLines} 行差异`,
 
     tasksPillLabel: (done, total) => `${done}/${total} 任务`,
     subagentsPillLabel: (count, running) =>
@@ -911,6 +956,28 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     subagentRunning: "Subagent running",
     subagentDone: "Subagent completed",
     subagentStopped: "Stopped",
+    subagentPaused: "Paused",
+    subagentUnknown: "Outcome unknown",
+    subagentWorking: "Running",
+    subagentFinished: "Done",
+    subagentFailedShort: "Failed",
+    subagentStepsCount: (count) => (count === 1 ? "1 step" : `${count} steps`),
+    subagentWritingReply: "Writing reply…",
+    subagentThinking: "Thinking…",
+    subagentGroupTitle: (total, running, failed) => {
+      const parts = [`${total} subagents`];
+      if (running > 0) parts.push(`${running} running`);
+      if (failed > 0) parts.push(`${failed} failed`);
+      return parts.join(" · ");
+    },
+    subagentGroupShowMore: (hidden) => `Show ${hidden} more subagents`,
+    subagentGroupCollapse: "Show fewer",
+    workflowProgress: (completed, started) => `${completed} completed / ${started} started`,
+    workflowStarting: "Starting…",
+    showFullOutput: (hiddenLines, totalLines) => `Show full output (${hiddenLines} earlier lines hidden, ${totalLines} total)`,
+    collapseOutput: "Show tail only",
+    newChapter: "New chapter",
+    yesterdayLabel: "Yesterday",
 
     turnOutlineLabel: "Turn Outline",
     findInSession: "Find in session",
@@ -930,6 +997,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     saveComment: "Add Comment",
     cancelAction: "Cancel",
     deleteComment: "Remove",
+    showFullDiff: (remainingLines) => `Show remaining ${remainingLines} diff lines`,
 
     tasksPillLabel: (done, total) => `${done}/${total} tasks`,
     subagentsPillLabel: (count, running) =>
@@ -1069,6 +1137,28 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     subagentRunning: "サブエージェント実行中",
     subagentDone: "サブエージェント完了",
     subagentStopped: "停止済み",
+    subagentPaused: "一時停止",
+    subagentUnknown: "結果未確認",
+    subagentWorking: "実行中",
+    subagentFinished: "完了",
+    subagentFailedShort: "失敗",
+    subagentStepsCount: (count) => `${count} ステップ`,
+    subagentWritingReply: "返信を作成中…",
+    subagentThinking: "思考中…",
+    subagentGroupTitle: (total, running, failed) => {
+      const parts = [`${total} サブエージェント`];
+      if (running > 0) parts.push(`${running} 実行中`);
+      if (failed > 0) parts.push(`${failed} 失敗`);
+      return parts.join(" · ");
+    },
+    subagentGroupShowMore: (hidden) => `残り ${hidden} 件を表示`,
+    subagentGroupCollapse: "折りたたむ",
+    workflowProgress: (completed, started) => `${completed} 完了 / ${started} 起動済み`,
+    workflowStarting: "起動中…",
+    showFullOutput: (hiddenLines, totalLines) => `すべて表示（先頭 ${hiddenLines} 行を省略、全 ${totalLines} 行）`,
+    collapseOutput: "末尾のみ表示",
+    newChapter: "新しいチャプター",
+    yesterdayLabel: "昨日",
 
     turnOutlineLabel: "アウトライン移動",
     findInSession: "セッション内検索",
@@ -1088,6 +1178,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     saveComment: "コメント追加",
     cancelAction: "キャンセル",
     deleteComment: "削除",
+    showFullDiff: (remainingLines) => `残りの差分 ${remainingLines} 行を表示`,
 
     tasksPillLabel: (done, total) => `${done}/${total} タスク`,
     subagentsPillLabel: (count, running) =>
@@ -1489,31 +1580,43 @@ export function attachmentsFromBlocks(blocks: readonly ContentBlock[]): Composer
   return restoreComposerDraftFromBlocks(blocks).attachments;
 }
 
+const searchTextCache = new WeakMap<TimelineItem, string>();
+const searchTextLowerCache = new WeakMap<TimelineItem, string>();
+
 /** Everything a person could be looking for in an item, folded tool output included (ported from the web client). */
 export function timelineItemSearchText(item: TimelineItem): string {
+  const cached = searchTextCache.get(item);
+  if (cached !== undefined) return cached;
+  let result: string;
   switch (item.kind) {
     case "user":
-      return [
+      result = [
         userMessageView(item.blocks).text,
         ...(item.agentMessages?.flatMap((mail) => [mail.sender, mail.summary, mail.body]) ?? []),
       ]
         .filter(Boolean)
         .join("\n");
+      break;
     case "agent":
     case "thought":
-      return item.text;
+      result = item.text;
+      break;
     case "error": {
       const shown = presentError(item);
-      return [item.message, shown.title, shown.hint, shown.detail].filter(Boolean).join("\n");
+      result = [item.message, shown.title, shown.hint, shown.detail].filter(Boolean).join("\n");
+      break;
     }
     case "notice":
-      return [item.title, item.detail].filter(Boolean).join("\n");
+      result = [item.title, item.detail].filter(Boolean).join("\n");
+      break;
     case "plan":
-      return [item.title, item.markdown, ...item.entries.map((entry) => entry.content)]
+      result = [item.title, item.markdown, ...item.entries.map((entry) => entry.content)]
         .filter(Boolean)
         .join("\n");
+      break;
     case "permission-result":
-      return [item.title, item.optionName].filter(Boolean).join("\n");
+      result = [item.title, item.optionName].filter(Boolean).join("\n");
+      break;
     case "tool": {
       const label = toolLabel(item);
       const changes = item.content.flatMap((entry) => {
@@ -1522,7 +1625,7 @@ export function timelineItemSearchText(item: TimelineItem): string {
         if (entry.type === "content" && entry.content.type === "text") return [entry.content.text];
         return [];
       });
-      return [
+      result = [
         item.title,
         toolLabelText(label, { note: true }),
         label.action === "command" ? toolCommand(item) : undefined,
@@ -1532,10 +1635,25 @@ export function timelineItemSearchText(item: TimelineItem): string {
       ]
         .filter(Boolean)
         .join("\n");
+      break;
     }
     default:
-      return "";
+      result = "";
+      break;
   }
+  searchTextCache.set(item, result);
+  return result;
+}
+
+/** Fast cached lowercase substring match so `⌘F` only expands/highlights actually matching items. */
+export function timelineItemMatchesQuery(item: TimelineItem, lowerNeedle: string): boolean {
+  if (!lowerNeedle) return false;
+  let lower = searchTextLowerCache.get(item);
+  if (lower === undefined) {
+    lower = timelineItemSearchText(item).toLowerCase();
+    searchTextLowerCache.set(item, lower);
+  }
+  return lower.includes(lowerNeedle);
 }
 
 /* ============================================================================
@@ -1662,4 +1780,238 @@ export function configCategoryIcon(
 
 export function isLocalDesktopConnection(connection: Connection | undefined): boolean {
   return Boolean(connection && connection.computer.key === DESKTOP_LOCAL);
+}
+
+/* ============================================================================
+ * Timeline Workflow Deduplication, Subagent Enrichment & Clock Formatting
+ * ============================================================================ */
+
+/**
+ * Keeps paginated workflow worker placeholders out of the main conversation (exact `toolCallId`
+ * and explicit `parentToolCallId` chains only, matching `docs/v2/claude-activity.md`), and
+ * enriches surviving subagent/workflow items with metadata from `sessions.subagents` and the
+ * workflow roster while preserving object identity for unchanged items.
+ */
+interface CachedEnrichedSubagent {
+  name?: string;
+  agentType?: string;
+  task?: string;
+  state?: string;
+  nativeSessionId?: string;
+  canCancel?: boolean;
+  workflow?: Workflow;
+  enriched: TimelineItem;
+}
+
+// Preserves exact object & `detail` identity across 60 Hz streaming renders whenever an enriched
+// subagent/workflow item's metadata hasn't changed, keeping React.memo hits intact.
+const enrichedSubagentCache = new WeakMap<TimelineItem, CachedEnrichedSubagent>();
+
+export function desktopTimelineItems(
+  items: TimelineItem[],
+  records: WorkflowRecords | undefined,
+  listed: SubagentInfo[] | undefined,
+): TimelineItem[] {
+  const hasRecords = Boolean(records && Object.keys(records).length > 0);
+  const hasListed = Boolean(listed && listed.length > 0);
+  if (!hasRecords && !hasListed) return items;
+
+  const workflows = new Map<string, Workflow>();
+  const parents = new Map<string, string>();
+  const children = new Set<string>();
+  const entries = new Map(listed?.map((entry) => [entry.toolCallId, entry]));
+
+  const visit = (list: TimelineItem[], parent?: string) => {
+    for (const item of list) {
+      if (item.kind !== "tool") continue;
+      if (parent) parents.set(item.id, parent);
+      if (item.detail?.type === "subagent" && item.detail.workflow) {
+        workflows.set(item.id, item.detail.workflow);
+      }
+      if (item.sub) visit(item.sub.items, item.id);
+    }
+  };
+  visit(items);
+
+  for (const entry of listed ?? []) {
+    if (entry.parentToolCallId) parents.set(entry.toolCallId, entry.parentToolCallId);
+    if (entry.workflow) workflows.set(entry.toolCallId, entry.workflow);
+  }
+  for (const record of Object.values(records ?? {})) {
+    workflows.set(record.toolCallId, record.workflow);
+  }
+  for (const [call, workflow] of workflows) {
+    for (const agent of workflow.agents ?? []) {
+      if (agent.toolCallId) parents.set(agent.toolCallId, call);
+    }
+  }
+  for (const call of parents.keys()) {
+    const seen = new Set([call]);
+    let parent = parents.get(call);
+    while (parent && !seen.has(parent)) {
+      if (workflows.has(parent)) {
+        children.add(call);
+        break;
+      }
+      seen.add(parent);
+      parent = parents.get(parent);
+    }
+  }
+
+  let changed = false;
+  const out: TimelineItem[] = [];
+  for (const item of items) {
+    if (item.kind !== "tool") {
+      out.push(item);
+      continue;
+    }
+    if (children.has(item.id)) {
+      changed = true;
+      continue;
+    }
+    const workflow = workflows.get(item.id);
+    const entry = entries.get(item.id);
+    if (!workflow && !entry) {
+      out.push(item);
+      continue;
+    }
+    const detail = item.detail?.type === "subagent" ? item.detail : undefined;
+    const nextName = detail?.name ?? entry?.name;
+    const nextAgentType = detail?.agentType ?? entry?.agentType;
+    const nextTask = detail?.task ?? records?.[item.id]?.task ?? entry?.task;
+    const nextState =
+      detail?.state ??
+      entry?.state ??
+      (entry?.running ? "running" : entry?.failed ? "failed" : undefined);
+    const nextNativeSessionId = detail?.nativeSessionId ?? entry?.nativeSessionId;
+    const nextCanCancel = detail?.canCancel ?? entry?.canCancel;
+    const nextWorkflow = workflow ?? detail?.workflow;
+
+    if (
+      detail &&
+      detail.action === "spawn" &&
+      detail.name === nextName &&
+      detail.agentType === nextAgentType &&
+      detail.task === nextTask &&
+      detail.state === nextState &&
+      detail.nativeSessionId === nextNativeSessionId &&
+      detail.canCancel === nextCanCancel &&
+      detail.workflow === nextWorkflow
+    ) {
+      out.push(item);
+      continue;
+    }
+
+    changed = true;
+    const prevCached = enrichedSubagentCache.get(item);
+    if (
+      prevCached &&
+      prevCached.name === nextName &&
+      prevCached.agentType === nextAgentType &&
+      prevCached.task === nextTask &&
+      prevCached.state === nextState &&
+      prevCached.nativeSessionId === nextNativeSessionId &&
+      prevCached.canCancel === nextCanCancel &&
+      prevCached.workflow === nextWorkflow
+    ) {
+      out.push(prevCached.enriched);
+      continue;
+    }
+
+    const enriched: TimelineItem = {
+      ...item,
+      detail: {
+        ...detail,
+        type: "subagent",
+        action: "spawn",
+        ...(nextName !== undefined ? { name: nextName } : {}),
+        ...(nextAgentType !== undefined ? { agentType: nextAgentType } : {}),
+        ...(nextTask !== undefined ? { task: nextTask } : {}),
+        ...(nextState !== undefined ? { state: nextState } : {}),
+        ...(nextNativeSessionId !== undefined ? { nativeSessionId: nextNativeSessionId } : {}),
+        ...(nextCanCancel !== undefined ? { canCancel: nextCanCancel } : {}),
+        ...(nextWorkflow !== undefined ? { workflow: nextWorkflow } : {}),
+      },
+    };
+    enrichedSubagentCache.set(item, {
+      name: nextName,
+      agentType: nextAgentType,
+      task: nextTask,
+      state: nextState,
+      nativeSessionId: nextNativeSessionId,
+      canCancel: nextCanCancel,
+      workflow: nextWorkflow,
+      enriched,
+    });
+    out.push(enriched);
+  }
+  return changed ? out : items;
+}
+
+function stripMarkdownPreview(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/^\s*(?:[-*+]|\d+\.)\s+/gm, "")
+    .replace(/[#*_`>|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Concise one-line live activity and step count from a subagent's nested timeline. */
+export function summarizeSubagentActivity(
+  item: ToolItem,
+  copy: Pick<SessionCopy, "subagentThinking" | "subagentWritingReply">,
+): { activity?: string; stepCount: number } {
+  const children = item.sub?.items;
+  if (!children || children.length === 0) return { stepCount: 0 };
+  let stepCount = 0;
+  let activity: string | undefined;
+  for (let i = children.length - 1; i >= 0; i--) {
+    const child = children[i]!;
+    if (child.kind === "tool") stepCount += 1;
+    if (activity !== undefined) continue;
+    if (child.kind === "tool") {
+      activity = toolLabelText(toolLabel(child));
+    } else if (child.kind === "thought" && child.streaming) {
+      activity = copy.subagentThinking;
+    } else if (child.kind === "agent" && child.text.trim()) {
+      activity = child.streaming
+        ? copy.subagentWritingReply
+        : stripMarkdownPreview(child.text).slice(0, 120);
+    }
+  }
+  return { activity, stepCount };
+}
+
+/** Compact clock label for timeline gaps (> 15 minutes between turns). */
+export function formatTimelineClock(
+  ts: number,
+  now: number,
+  locale: Locale,
+  yesterdayLabel: string,
+): string {
+  const date = new Date(ts);
+  const current = new Date(now);
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const time = `${hh}:${mm}`;
+  const sameDay =
+    date.getFullYear() === current.getFullYear() &&
+    date.getMonth() === current.getMonth() &&
+    date.getDate() === current.getDate();
+  if (sameDay) return time;
+  const yesterday = new Date(current.getFullYear(), current.getMonth(), current.getDate() - 1);
+  if (
+    date.getFullYear() === yesterday.getFullYear() &&
+    date.getMonth() === yesterday.getMonth() &&
+    date.getDate() === yesterday.getDate()
+  ) {
+    return `${yesterdayLabel} ${time}`;
+  }
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  if (date.getFullYear() === current.getFullYear()) {
+    return locale === "en" ? `${month}/${day} ${time}` : `${month}月${day}日 ${time}`;
+  }
+  return `${date.getFullYear()}/${month}/${day} ${time}`;
 }

@@ -1021,11 +1021,23 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         try {
           const { events } = await link.call("sessions.subagent", { sessionId, toolCallId, lazyImages: options.lazyImages }, 30_000);
           flushEvents();
-          let view = emptyView(sessionId);
+          const knownTools = new Set<string>([toolCallId]);
+          const ownEvents: SessionEvent[] = [];
           for (const event of [...events, ...meanwhile]) {
-            const own = eventForSubagent(view, toolCallId, event);
-            if (own) view = applyEvents(view, [own]);
+            const update = event.update as { parentToolCallId?: string; toolCallId?: string };
+            if (update.toolCallId === toolCallId) {
+              ownEvents.push({
+                ...event,
+                update: { ...event.update, parentToolCallId: undefined } as SessionEvent["update"],
+              });
+              continue;
+            }
+            if (update.parentToolCallId && knownTools.has(update.parentToolCallId)) {
+              if (update.toolCallId) knownTools.add(update.toolCallId);
+              ownEvents.push(event);
+            }
           }
+          const view = ownEvents.length > 0 ? applyEvents(emptyView(sessionId), ownEvents) : emptyView(sessionId);
           set((state) => ({ subagentViews: { ...state.subagentViews, [key]: view } }));
           return true;
         } catch {
@@ -1265,7 +1277,10 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         return;
       }
       snapshotDirty = true;
-      snapshotSaveTimer ??= setTimeout(flushSnapshotNow, snapshotDebounceMs);
+      // True trailing debounce so 60 Hz streaming does not clone and persist full snapshots every
+      // `snapshotDebounceMs`; once a turn pauses or finishes, one clean write lands after the delay.
+      if (snapshotSaveTimer) clearTimeout(snapshotSaveTimer);
+      snapshotSaveTimer = setTimeout(flushSnapshotNow, snapshotDebounceMs);
     });
 
     const hydrateSnapshot = (snap: ClientSnapshot | undefined | null) => {
