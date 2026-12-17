@@ -432,21 +432,90 @@ enum NativeSenderInput {
 
 /// Parses optional `turnServers` (ICE server dict array or JSON string) and `relayKbps`
 /// (`turn_max_kbps`) from `native.open` IPC payloads.
+///
+/// Host packs both Gateway/Host `stun:` URLs and optional `turn:` relay credentials into
+/// `turnServers` (even when `turn=0`, `turnServers` may contain STUN-only entries). Separating
+/// `hasTurnRelay` from `stunServersCsv` ensures:
+/// 1. `handshakeTimeoutMs` stretches to `6000 ms` ONLY when a usable UDP TURN relay exists
+///    (avoiding premature 2s abort on real cellular/symmetric-NAT TURN handshakes without slowing
+///    STUN-only `turn=0` failures).
+/// 2. Gateway/Host China-reachable `stun:` servers propagate into `cfg.stunServers` in order.
 enum NativeSenderTurnConfig {
-  static func parse(command: [String: Any]) -> (turnServersJson: String?, turnMaxKbps: UInt32) {
-    var json: String? = nil
+  static let directHandshakeTimeoutMs: UInt32 = 2000
+  static let turnHandshakeTimeoutMs: UInt32 = 6000
+
+  struct Parsed: Equatable {
+    let turnServersJson: String?
+    let stunServersCsv: String?
+    let hasTurnRelay: Bool
+    let turnMaxKbps: UInt32
+
+    var handshakeTimeoutMs: UInt32 {
+      hasTurnRelay ? NativeSenderTurnConfig.turnHandshakeTimeoutMs : NativeSenderTurnConfig.directHandshakeTimeoutMs
+    }
+  }
+
+  static func parse(command: [String: Any]) -> Parsed {
+    var rawJson: String? = nil
+    var entries: [[String: Any]] = []
+
     if let raw = command["turnServers"] as? String {
       let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !trimmed.isEmpty { json = trimmed }
-    } else if let list = command["turnServers"] as? [[String: Any]], !list.isEmpty,
-              let data = try? JSONSerialization.data(withJSONObject: list),
-              let str = String(data: data, encoding: .utf8), !str.isEmpty {
-      json = str
+      if !trimmed.isEmpty {
+        rawJson = trimmed
+        if let data = trimmed.data(using: .utf8),
+           let decoded = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] {
+          entries = decoded
+        }
+      }
+    } else if let list = command["turnServers"] as? [[String: Any]], !list.isEmpty {
+      entries = list
+      if let data = try? JSONSerialization.data(withJSONObject: list),
+         let str = String(data: data, encoding: .utf8), !str.isEmpty {
+        rawJson = str
+      }
     } else if let list = command["turnServers"] as? [Any], !list.isEmpty,
-              JSONSerialization.isValidJSONObject(list),
-              let data = try? JSONSerialization.data(withJSONObject: list),
-              let str = String(data: data, encoding: .utf8), !str.isEmpty {
-      json = str
+              JSONSerialization.isValidJSONObject(list) {
+      entries = list.compactMap { $0 as? [String: Any] }
+      if let data = try? JSONSerialization.data(withJSONObject: list),
+         let str = String(data: data, encoding: .utf8), !str.isEmpty {
+        rawJson = str
+      }
+    }
+
+    var hasTurnRelay = false
+    var stunUrls: [String] = []
+    var seenStun: Set<String> = []
+
+    for entry in entries {
+      let urls: [String]
+      if let list = entry["urls"] as? [String] {
+        urls = list
+      } else if let list = entry["urls"] as? [Any] {
+        urls = list.compactMap { $0 as? String }
+      } else if let single = entry["urls"] as? String {
+        urls = [single]
+      } else {
+        urls = []
+      }
+
+      let user = (entry["username"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let cred = (entry["credential"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let hasCreds = !user.isEmpty && !cred.isEmpty
+
+      for url in urls {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { continue }
+        let lower = trimmed.lowercased()
+        let isTcp = lower.contains("transport=tcp")
+        if lower.hasPrefix("stun:"), !isTcp {
+          if seenStun.insert(lower).inserted {
+            stunUrls.append(trimmed)
+          }
+        } else if lower.hasPrefix("turn:"), !isTcp, hasCreds {
+          hasTurnRelay = true
+        }
+      }
     }
 
     var maxKbps: UInt32 = 0
@@ -454,7 +523,13 @@ enum NativeSenderTurnConfig {
       let v = num.intValue
       if v > 0 { maxKbps = UInt32(min(v, Int(UInt32.max))) }
     }
-    return (json, maxKbps)
+
+    return Parsed(
+      turnServersJson: hasTurnRelay ? rawJson : nil,
+      stunServersCsv: stunUrls.isEmpty ? nil : stunUrls.joined(separator: ","),
+      hasTurnRelay: hasTurnRelay,
+      turnMaxKbps: maxKbps
+    )
   }
 }
 
@@ -528,8 +603,7 @@ final class NativeScreenSender {
   private let initialMaxFps: Int
   private let initialCodec: String
   private let initialChromaPref: String
-  private let initialTurnServersJson: String?
-  private let initialTurnMaxKbps: UInt32
+  private let initialTurnConfig: NativeSenderTurnConfig.Parsed
   private let matchWanted: ScreenMatch.Wanted?
   private var audioEnabled: Bool
   private var excludesCurrentProcessAudio: Bool
@@ -621,9 +695,7 @@ final class NativeScreenSender {
     self.initialCodec = (command["codec"] as? String) == "h264" ? "h264" : "hevc"
     let rawChroma = (command["chroma"] as? String)?.lowercased() ?? "auto"
     self.initialChromaPref = ["444", "420", "auto"].contains(rawChroma) ? rawChroma : "auto"
-    let turnCfg = NativeSenderTurnConfig.parse(command: command)
-    self.initialTurnServersJson = turnCfg.turnServersJson
-    self.initialTurnMaxKbps = turnCfg.turnMaxKbps
+    self.initialTurnConfig = NativeSenderTurnConfig.parse(command: command)
     self.matchWanted = ScreenMatch.Wanted(command["match"])
     self.audioEnabled = (command["audio"] as? Bool) ?? false
     self.excludesCurrentProcessAudio = (command["excludesCurrentProcessAudio"] as? Bool) ?? false
@@ -644,13 +716,14 @@ final class NativeScreenSender {
     cfg.initialBitrateBps = 20_000_000
     cfg.minBitrateBps = 350_000
     cfg.maxBitrateBps = 65_000_000
-    cfg.handshakeTimeoutMs = 2000
+    cfg.handshakeTimeoutMs = initialTurnConfig.handshakeTimeoutMs
     cfg.frameDeadlineMs = 150
     cfg.supportsHevc = initialCodec != "h264"
     cfg.supportsYuv444 = offer444
     cfg.supportsLtr = true
-    cfg.turnServersJson = initialTurnServersJson
-    cfg.turnMaxKbps = initialTurnMaxKbps
+    cfg.stunServers = initialTurnConfig.stunServersCsv
+    cfg.turnServersJson = initialTurnConfig.turnServersJson
+    cfg.turnMaxKbps = initialTurnConfig.turnMaxKbps
 
     // Initialize and lock-publish `micReceiver` BEFORE creating `NativeTransportSession` / wiring
     // callbacks so the Rust I/O thread never races with main-thread mic setup.
@@ -683,7 +756,7 @@ final class NativeScreenSender {
     }
     emitMicStatus(receiver.currentStatus())
 
-    link.log("native UDP sender offer: ips=\(advertised.joined(separator: ",")) maxWidth=\(initialMaxWidth) maxFps=\(initialMaxFps) codec=\(initialCodec) chromaPref=\(initialChromaPref) hw444=\(localHardware444) turn=\(initialTurnServersJson != nil) relayKbps=\(initialTurnMaxKbps)")
+    link.log("native UDP sender offer: ips=\(advertised.joined(separator: ",")) maxWidth=\(initialMaxWidth) maxFps=\(initialMaxFps) codec=\(initialCodec) chromaPref=\(initialChromaPref) hw444=\(localHardware444) turn=\(initialTurnConfig.hasTurnRelay) hsMs=\(initialTurnConfig.handshakeTimeoutMs) relayKbps=\(initialTurnConfig.turnMaxKbps) stun=\(initialTurnConfig.stunServersCsv ?? "default")")
 
     // Emit offer immediately before ScreenCaptureKit finishes warming up (saves 40-150 ms).
     emit([

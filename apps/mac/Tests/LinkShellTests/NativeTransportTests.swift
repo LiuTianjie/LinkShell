@@ -1270,33 +1270,76 @@ final class NativeTransportTests: XCTestCase {
   }
 
   func testNativeSenderTurnConfigCandidateQueueAndPathRelayTracker() throws {
-    // 1. Parse `turnServers` array of ICE dicts + `relayKbps` from `native.open`.
+    // 1. Parse `turnServers` array of ICE dicts + `relayKbps` from `native.open`:
+    //    detects usable UDP TURN relay (`hasTurnRelay == true`, 6000ms timeout) AND extracts
+    //    ordered deduplicated `stun:` servers (Gateway China STUN first).
     let parsedArray = NativeSenderTurnConfig.parse(command: [
       "turnServers": [
         [
-          "urls": ["turn:1.2.3.4:3478?transport=udp", "stun:1.2.3.4:3478"],
+          "urls": [
+            "stun:turn.itool.tech:3478",
+            "turn:turn.itool.tech:3478?transport=udp",
+            "turn:turn.itool.tech:3478?transport=tcp",
+            "turns:turn.itool.tech:5349",
+          ],
           "username": "1734400000:machine1",
           "credential": "secret-hmac",
+        ],
+        [
+          "urls": ["stun:turn.itool.tech:3478", "stun:stun.cloudflare.com:3478"],
         ],
       ],
       "relayKbps": 4500,
     ])
+    XCTAssertTrue(parsedArray.hasTurnRelay)
+    XCTAssertEqual(parsedArray.handshakeTimeoutMs, 6000)
+    XCTAssertEqual(parsedArray.stunServersCsv, "stun:turn.itool.tech:3478,stun:stun.cloudflare.com:3478")
     let jsonStr = try XCTUnwrap(parsedArray.turnServersJson)
     let jsonObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [[String: Any]])
-    XCTAssertEqual(jsonObj.count, 1)
+    XCTAssertEqual(jsonObj.count, 2)
     XCTAssertEqual(jsonObj[0]["username"] as? String, "1734400000:machine1")
     XCTAssertEqual(parsedArray.turnMaxKbps, 4500)
 
-    // Pre-serialized JSON string + invalid/boolean `relayKbps` handled safely.
-    let parsedString = NativeSenderTurnConfig.parse(command: [
-      "turnServers": " [{\"urls\":[\"turn:5.6.7.8:3478\"]}] ",
+    // STUN-only `turnServers` (Host `turn=0` shape): `hasTurnRelay == false`, keeps fast 2000ms timeout,
+    // nil `turnServersJson`, and still propagates `stunServersCsv`.
+    let parsedStunOnly = NativeSenderTurnConfig.parse(command: [
+      "turnServers": [
+        ["urls": ["stun:stun.cloudflare.com:3478"]],
+      ],
+    ])
+    XCTAssertFalse(parsedStunOnly.hasTurnRelay)
+    XCTAssertEqual(parsedStunOnly.handshakeTimeoutMs, 2000)
+    XCTAssertNil(parsedStunOnly.turnServersJson)
+    XCTAssertEqual(parsedStunOnly.stunServersCsv, "stun:stun.cloudflare.com:3478")
+
+    // TCP-only / TLS-only / credential-less TURN entries must NOT set `hasTurnRelay = true`.
+    let parsedNonUdpTurn = NativeSenderTurnConfig.parse(command: [
+      "turnServers": [
+        ["urls": ["turn:5.6.7.8:3478?transport=tcp", "turns:5.6.7.8:5349"], "username": "u", "credential": "p"],
+        ["urls": ["turn:5.6.7.8:3478?transport=udp"], "username": "", "credential": "p"],
+      ],
       "relayKbps": true,
     ])
-    XCTAssertEqual(parsedString.turnServersJson, "[{\"urls\":[\"turn:5.6.7.8:3478\"]}]")
-    XCTAssertEqual(parsedString.turnMaxKbps, 0)
+    XCTAssertFalse(parsedNonUdpTurn.hasTurnRelay)
+    XCTAssertEqual(parsedNonUdpTurn.handshakeTimeoutMs, 2000)
+    XCTAssertNil(parsedNonUdpTurn.turnServersJson)
+    XCTAssertNil(parsedNonUdpTurn.stunServersCsv)
+    XCTAssertEqual(parsedNonUdpTurn.turnMaxKbps, 0)
+
+    // Pre-serialized JSON string with valid UDP TURN credentials parses cleanly too.
+    let parsedString = NativeSenderTurnConfig.parse(command: [
+      "turnServers": " [{\"urls\":[\"stun:5.6.7.8:3478\",\"turn:5.6.7.8:3478\"],\"username\":\"u\",\"credential\":\"p\"}] ",
+    ])
+    XCTAssertTrue(parsedString.hasTurnRelay)
+    XCTAssertEqual(parsedString.handshakeTimeoutMs, 6000)
+    XCTAssertEqual(parsedString.stunServersCsv, "stun:5.6.7.8:3478")
+    XCTAssertEqual(parsedString.turnServersJson, "[{\"urls\":[\"stun:5.6.7.8:3478\",\"turn:5.6.7.8:3478\"],\"username\":\"u\",\"credential\":\"p\"}]")
 
     let parsedEmpty = NativeSenderTurnConfig.parse(command: ["turnServers": [], "relayKbps": -100])
+    XCTAssertFalse(parsedEmpty.hasTurnRelay)
+    XCTAssertEqual(parsedEmpty.handshakeTimeoutMs, 2000)
     XCTAssertNil(parsedEmpty.turnServersJson)
+    XCTAssertNil(parsedEmpty.stunServersCsv)
     XCTAssertEqual(parsedEmpty.turnMaxKbps, 0)
 
     // 2. Bounded FIFO early remote candidate queue.
