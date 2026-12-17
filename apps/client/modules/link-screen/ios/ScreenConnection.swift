@@ -46,10 +46,15 @@ final class ScreenConnection {
   private var answerSent = false
   private var pendingRemoteCandidates = NativeRemoteCandidateQueue()
   private var pathTracker = NativePathRelayTracker()
+  private var localIsLan = false
+  private var localRelayed = false
+  private var remoteRelayed = false
   private var lastReportedPath: NativeScreenPath?
+  private var lastReportedRelayed: Bool?
 
   private let decodeMailboxLock = NSLock()
   private var decodeMailbox = NativeDecodeMailbox<(data: Data, session: NativeTransportSessionIOS?)>()
+  private var decodePaused = false
 
   private let telemetryLock = NSLock()
   private var decodedFramesTotal: UInt64 = 0
@@ -235,6 +240,7 @@ final class ScreenConnection {
       guard let self, !self.closed, self.session.active, self.micEnabled, self.connected,
             let transport = self.transport else { return }
       transport.sendAudio(isMic: true, data: data)
+      self.noteLocalActivityIfNeeded()
     }
   }
 
@@ -254,6 +260,8 @@ final class ScreenConnection {
         self.controlRequested = false
         self.resetScrollAccumulator()
         self.sendReleaseAll()
+        // Pause decode and release VideoToolbox BEFORE iOS revokes HW decoder on backgrounding.
+        self.setDecodePaused(true)
         // This immediate native signal releases held input even before WebKit processes
         // its matching full configuration. The page owns the resume and its request ID.
         if self.session.supportsPause { self.signal(["t": "hidden"]) }
@@ -272,7 +280,13 @@ final class ScreenConnection {
         } else {
           self.disconnectedAt = nil
         }
-        self.flushConfiguration()
+        self.setDecodePaused(false)
+        if !self.flushConfiguration() {
+          // Even when no `screen.configure` was pending (e.g. brief background switch or
+          // non-configurable host), reset VT & transport recovery so the sender emits a fresh IDR.
+          self.transport?.resetRecovery()
+          self.requestDecoderReset()
+        }
       }
     }
   }
@@ -295,9 +309,10 @@ final class ScreenConnection {
     }
   }
 
-  private func flushConfiguration() {
+  @discardableResult
+  private func flushConfiguration() -> Bool {
     guard ready, session.supportsConfiguration, let configuration = pendingConfiguration,
-          session.active || configuration["paused"] as? Bool == true else { return }
+          session.active || configuration["paused"] as? Bool == true else { return false }
     pendingConfiguration = nil
     resetScrollAccumulator()
     hasLastPointer = false
@@ -305,6 +320,7 @@ final class ScreenConnection {
     transport?.resetRecovery()
     requestDecoderReset()
     signal(configuration)
+    return true
   }
 
   /// Someone uses the picture (the page says so, at most every 15 s): a relayed one is ended when no one does.
@@ -335,7 +351,14 @@ final class ScreenConnection {
 
   func input(_ message: [String: Any], replaceable: Bool = false) {
     queue.async {
-      guard !self.closed, self.session.acceptsInput(message), self.trusted || message["t"] as? String == "prompt" else { return }
+      guard !self.closed else { return }
+      // `prompt` triggers the host's macOS Accessibility dialog over WebSocket signaling (must work
+      // even before control is trusted or native UDP finishes connecting).
+      if message["t"] as? String == "prompt" {
+        if self.ready, self.session.active { self.signal(message) }
+        return
+      }
+      guard self.session.acceptsInput(message), self.trusted else { return }
       self.sendInputOnQueue(message, replaceable: replaceable)
     }
   }
@@ -351,11 +374,17 @@ final class ScreenConnection {
         payload["screenGeneration"] = generation
       }
       self.sendInputOnQueue(payload, replaceable: replaceable)
-      let now = CACurrentMediaTime()
-      if self.ready, now - self.lastHardwareActivityAt >= 15 {
-        self.lastHardwareActivityAt = now
-        self.signal(["t": "activity"])
-      }
+      self.noteLocalActivityIfNeeded()
+    }
+  }
+
+  /// Keeps host TURN idle timers alive (at most every 15 s) while native hardware input or
+  /// hands-free virtual mic packets are flowing without WebView touch events.
+  private func noteLocalActivityIfNeeded() {
+    let now = CACurrentMediaTime()
+    if ready, now - lastHardwareActivityAt >= 15 {
+      lastHardwareActivityAt = now
+      signal(["t": "activity"])
     }
   }
 
@@ -540,11 +569,15 @@ final class ScreenConnection {
     resetScrollAccumulator()
     pendingRemoteCandidates.clear()
     pathTracker.reset()
+    localIsLan = false
+    localRelayed = false
+    remoteRelayed = false
     lastReportedPath = nil
+    lastReportedRelayed = nil
     audioPlayer.stop()
     timer?.cancel(); timer = nil
     transport?.close(); transport = nil
-    requestDecoderReset()
+    setDecodePaused(true)
     socket?.stateUpdateHandler = nil
     socket?.cancel(); socket = nil
   }
@@ -650,6 +683,13 @@ final class ScreenConnection {
             _ = pendingRemoteCandidates.enqueue(candidate)
           }
         }
+      case "path":
+        if let relayed = native["relayed"] as? Bool {
+          remoteRelayed = relayed
+          if connected {
+            publishPathIfChanged()
+          }
+        }
       case "stats":
         senderStats = native
       case "off":
@@ -721,6 +761,7 @@ final class ScreenConnection {
             self.onReceiving?()
           }
         case .disconnected:
+          self.connected = false
           if self.disconnectedAt == nil { self.disconnectedAt = CACurrentMediaTime() }
         case .failed:
           self.diagnoseThenFail(
@@ -780,14 +821,40 @@ final class ScreenConnection {
     }
   }
 
+  private var effectiveRelayed: Bool { localRelayed || remoteRelayed }
+
+  private func publishPathIfChanged() {
+    let relayed = effectiveRelayed
+    let path = NativeScreenPath.resolve(isLan: localIsLan, isRelayed: relayed)
+    if lastReportedPath != path || lastReportedRelayed != relayed {
+      lastReportedPath = path
+      lastReportedRelayed = relayed
+      onPathChanged?(path, relayed)
+    }
+  }
+
   private func syncRelayPath(stats: NativeTransportStatsIOS) {
-    let path = NativeScreenPath.resolve(isLan: stats.isLan, isRelayed: stats.isRelayed)
+    localIsLan = stats.isLan
+    localRelayed = stats.isRelayed
+    // Send ONLY our local relay observation to the host so asymmetric TURN never echoes back.
     if pathTracker.observe(relayed: stats.isRelayed), ready {
       signal(["t": "native.path", "relayed": stats.isRelayed])
     }
-    if lastReportedPath != path {
-      lastReportedPath = path
-      onPathChanged?(path, stats.isRelayed)
+    publishPathIfChanged()
+  }
+
+  private func setDecodePaused(_ paused: Bool) {
+    var shouldStartReset = false
+    decodeMailboxLock.lock()
+    decodePaused = paused
+    if paused {
+      shouldStartReset = decodeMailbox.requestReset()
+    }
+    decodeMailboxLock.unlock()
+    if shouldStartReset {
+      decodeQueue.async { [weak self] in
+        self?.drainDecodeQueue()
+      }
     }
   }
 
@@ -805,6 +872,10 @@ final class ScreenConnection {
   private func enqueueDecodeFrame(meta: NativeFrameMeta, data: Data, session: NativeTransportSessionIOS?) {
     let now = ProcessInfo.processInfo.systemUptime
     decodeMailboxLock.lock()
+    if decodePaused {
+      decodeMailboxLock.unlock()
+      return
+    }
     let outcome = decodeMailbox.enqueue(meta: meta, payload: (data: data, session: session), now: now)
     decodeMailboxLock.unlock()
 
@@ -821,6 +892,7 @@ final class ScreenConnection {
   private func drainDecodeQueue() {
     while true {
       decodeMailboxLock.lock()
+      let isPaused = decodePaused
       let outcome = decodeMailbox.dequeueNext(now: ProcessInfo.processInfo.systemUptime)
       decodeMailboxLock.unlock()
 
@@ -830,16 +902,21 @@ final class ScreenConnection {
       case .reset:
         decoder.reset()
         continue
+      case .markRecovery:
+        if !isPaused { decoder.markNeedsRecovery() }
+        continue
       case .staleShed(let frameId, let payload, let markRecovery):
+        guard !isPaused else { continue }
         if markRecovery { decoder.markNeedsRecovery() }
         payload.session?.notifyFrameDiscontinuity(frameId: frameId, ltrToken: 0)
         continue
       case .frame(let entry, let resetBefore, let markRecoveryBefore):
         if resetBefore {
           decoder.reset()
-        } else if markRecoveryBefore {
+        } else if markRecoveryBefore && !isPaused {
           decoder.markNeedsRecovery()
         }
+        guard !isPaused else { continue }
         let meta = entry.meta
         let timestamp = meta.frameId
         metrics.decoding(timestamp)
@@ -925,8 +1002,9 @@ final class ScreenConnection {
     stats["transport"] = "native-udp"
     stats["codec"] = chroma == .yuv444 ? "\(codec.label) 4:4:4" : codec.label
     stats["chroma"] = chroma.label
-    stats["path"] = NativeScreenPath.resolve(isLan: st.isLan, isRelayed: st.isRelayed).rawValue
-    stats["relayed"] = st.isRelayed
+    let relayed = effectiveRelayed
+    stats["path"] = NativeScreenPath.resolve(isLan: st.isLan, isRelayed: relayed).rawValue
+    stats["relayed"] = relayed
     if width > 0 { stats["width"] = width }
     if height > 0 { stats["height"] = height }
     if st.rttUs > 0 { stats["rttMs"] = Double(st.rttUs) / 1000.0 }

@@ -267,7 +267,7 @@ final class NativeTransportSessionIOS {
     lock.lock(); defer { lock.unlock() }
     guard let handle else { return nil }
     let bytes = Array(json.utf8)
-    var outBuf = [CChar](repeating: 0, count: 4096)
+    var outBuf = [CChar](repeating: 0, count: 16384)
     let len: Int32 = bytes.withUnsafeBufferPointer { raw in
       guard let base = raw.baseAddress else { return -1 }
       return ls_transport_receiver_connect_offer_json(

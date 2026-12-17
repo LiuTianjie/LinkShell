@@ -256,10 +256,17 @@ final class NativeVideoDecoderIOS {
         ]
       : [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
 
+    let spec: CFDictionary?
     #if os(macOS)
-    let spec: CFDictionary? = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true] as CFDictionary
+    spec = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true] as CFDictionary
+    #elseif targetEnvironment(simulator)
+    spec = nil
     #else
-    let spec: CFDictionary? = nil
+    if #available(iOS 17.0, *) {
+      spec = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true] as CFDictionary
+    } else {
+      spec = nil
+    }
     #endif
 
     for pixFmt in preferredFormats {
@@ -278,6 +285,10 @@ final class NativeVideoDecoderIOS {
         decompressionSessionOut: &made
       )
       if status == noErr, let made {
+        if chroma == .yuv444, !Self.isUsingHardwareDecoder(made) {
+          VTDecompressionSessionInvalidate(made)
+          continue
+        }
         VTSessionSetProperty(made, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         #if os(macOS)
         VTSessionSetProperty(made, key: kVTDecompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
@@ -287,6 +298,31 @@ final class NativeVideoDecoderIOS {
       }
     }
     return false
+  }
+
+  private static func isUsingHardwareDecoder(_ session: VTDecompressionSession) -> Bool {
+    #if os(macOS)
+    var hwVal: Unmanaged<CFTypeRef>?
+    let st = VTSessionCopyProperty(
+      session,
+      key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+      allocator: nil,
+      valueOut: &hwVal
+    )
+    return st == noErr && (hwVal?.takeRetainedValue() as? Bool) == true
+    #elseif targetEnvironment(simulator)
+    return false
+    #else
+    guard #available(iOS 17.0, *) else { return false }
+    var hwVal: Unmanaged<CFTypeRef>?
+    let st = VTSessionCopyProperty(
+      session,
+      key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+      allocator: nil,
+      valueOut: &hwVal
+    )
+    return st == noErr && (hwVal?.takeRetainedValue() as? Bool) == true
+    #endif
   }
 
   private func invalidate() {
@@ -321,6 +357,18 @@ final class NativeVideoDecoderIOS {
   ])
 
   static func probeStatic444Decode() -> Bool {
+    let decSpec: CFDictionary
+    #if os(macOS)
+    decSpec = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true] as CFDictionary
+    #elseif targetEnvironment(simulator)
+    return false
+    #else
+    // Hardware-only HEVC Main44410 specification/property requires iOS 17.0+; stay conservatively
+    // on 4:2:0 on iOS 16 so non-Pro / older iPhones never fall back to CPU software 4:4:4 decode.
+    guard #available(iOS 17.0, *) else { return false }
+    decSpec = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true] as CFDictionary
+    #endif
+
     guard VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC),
           let fd = formatDescription([static444VPS, static444SPS, static444PPS], codec: .hevc),
           let ext = CMFormatDescriptionGetExtensions(fd) as? [String: Any],
@@ -350,11 +398,6 @@ final class NativeVideoDecoderIOS {
       sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize, sampleBufferOut: &sample
     ) == noErr, let sample else { return false }
 
-    #if os(macOS)
-    let decSpec: CFDictionary? = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true] as CFDictionary
-    #else
-    let decSpec: CFDictionary? = nil
-    #endif
     let formats: [OSType] = [
       kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
       kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
@@ -371,6 +414,8 @@ final class NativeVideoDecoderIOS {
         imageBufferAttributes: decAttrs as CFDictionary, outputCallback: nil, decompressionSessionOut: &dec
       ) == noErr, let dec else { continue }
       defer { VTDecompressionSessionInvalidate(dec) }
+
+      guard isUsingHardwareDecoder(dec) else { continue }
 
       var ok = false
       let st = VTDecompressionSessionDecodeFrame(dec, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { s, _, img, _, _ in

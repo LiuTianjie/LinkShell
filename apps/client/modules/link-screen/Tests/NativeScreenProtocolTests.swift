@@ -60,7 +60,7 @@ final class NativeScreenProtocolTests: XCTestCase {
     let mixed = NativeIceConfig.parse(from: [
       "relayKbps": 4500,
       "turnServers": [
-        ["urls": ["stun:coturn.itool.tech:3478", "stun:stun.cloudflare.com:3478", "stun:COTURN.ITOOL.TECH:3478", "stun:tcp.only:3478?transport=tcp"]],
+        ["urls": ["stun://coturn.itool.tech:3478", "stun:stun.cloudflare.com:3478", "stun:COTURN.ITOOL.TECH:3478", "stun:tcp.only:3478?transport=tcp"]],
         ["urls": ["turn:coturn.itool.tech:3478?transport=udp", "turn:coturn.itool.tech:3478?transport=tcp"], "username": "u1", "credential": "p1"],
       ],
     ])
@@ -202,5 +202,39 @@ final class NativeScreenProtocolTests: XCTestCase {
     _ = mailbox.enqueue(meta: meta(id: 40), payload: 40, now: 30.0)
     _ = mailbox.enqueue(meta: meta(id: 41, flags: NativeFrameFlags.ltrRefresh), payload: 41, now: 30.01)
     XCTAssertEqual(mailbox.entries.map(\.meta.frameId), [41])
+  }
+
+  func testDecodeMailboxDeltaOnlyOverflowEmitsMarkRecoveryInsteadOfDroppingIt() {
+    func deltaMeta(id: UInt32) -> NativeFrameMeta {
+      NativeFrameMeta(frameId: id, refFrameId: id - 1, ltrToken: 0, capturedUs: 0, width: 1920, height: 1080, codec: .hevc, chroma: .yuv420, flags: 0, dirtyPct: 20)
+    }
+
+    var mailbox = NativeDecodeMailbox<UInt32>()
+    for id in UInt32(10)...33 {
+      let res = mailbox.enqueue(meta: deltaMeta(id: id), payload: id, now: 50.0)
+      XCTAssertNil(res.shedFrameId)
+    }
+    XCTAssertEqual(mailbox.entries.count, 24)
+
+    // 25th delta with NO front anchor clears entries and sets pendingRecovery = true.
+    let overflow = mailbox.enqueue(meta: deltaMeta(id: 34), payload: 34, now: 50.01)
+    XCTAssertEqual(overflow.shedFrameId, 34)
+    XCTAssertTrue(mailbox.entries.isEmpty)
+    XCTAssertTrue(mailbox.pendingRecovery)
+
+    // Next dequeue MUST emit .markRecovery (not .idle) so decoder.markNeedsRecovery() actually runs.
+    if case .markRecovery = mailbox.dequeueNext(now: 50.02) {
+      XCTAssertTrue(mailbox.consumerRunning)
+      XCTAssertFalse(mailbox.pendingRecovery)
+    } else {
+      XCTFail("Expected .markRecovery when delta-only overflow emptied the queue")
+    }
+
+    // Subsequent empty dequeue transitions cleanly to .idle.
+    if case .idle = mailbox.dequeueNext(now: 50.03) {
+      XCTAssertFalse(mailbox.consumerRunning)
+    } else {
+      XCTFail("Expected .idle after .markRecovery drained")
+    }
   }
 }

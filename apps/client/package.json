@@ -63,7 +63,7 @@
   "scripts": {
     "start": "expo start",
     "ios": "node scripts/build-transport-ios.mjs && APP_VARIANT=development expo run:ios",
-    "android": "APP_VARIANT=development expo run:android",
+    "android": "node -e \"const fs=require('fs'),cp=require('child_process');if(fs.existsSync('scripts/build-transport-android.mjs'))cp.execFileSync(process.execPath,['scripts/build-transport-android.mjs'],{stdio:'inherit'})\" && APP_VARIANT=development expo run:android",
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src",

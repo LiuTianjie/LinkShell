@@ -530,7 +530,10 @@ struct NativeIceConfig: Equatable, Sendable {
   }
 
   private static func normalizeStunHostPort(_ raw: String) -> String? {
-    let withoutScheme = String(raw.dropFirst("stun:".count))
+    var withoutScheme = String(raw.dropFirst("stun:".count))
+    if withoutScheme.hasPrefix("//") {
+      withoutScheme = String(withoutScheme.dropFirst(2))
+    }
     let base = withoutScheme.split(separator: "?", maxSplits: 1).first.map(String.init) ?? withoutScheme
     let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
@@ -605,6 +608,7 @@ struct NativeDecodeMailbox<Payload> {
   enum DequeueOutcome {
     case idle
     case reset
+    case markRecovery
     case frame(entry: Entry, resetBefore: Bool, markRecoveryBefore: Bool)
     case staleShed(frameId: UInt32, payload: Payload, markRecovery: Bool)
   }
@@ -675,6 +679,9 @@ struct NativeDecodeMailbox<Payload> {
     guard !entries.isEmpty else {
       if shouldReset {
         return .reset
+      }
+      if markRecovery {
+        return .markRecovery
       }
       consumerRunning = false
       return .idle
