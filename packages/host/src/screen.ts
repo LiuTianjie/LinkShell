@@ -884,10 +884,7 @@ export class ScreenShare {
             const { v: _viewer, t: _kind, ...rest } = message;
             viewer.tell({ native: { ...rest, t: "state" } });
           } else if (kind === "native.path") {
-            const isRelayed = message.relayed === true;
-            viewer.path(isRelayed);
-            const { v: _viewer, t: _kind, ...rest } = message;
-            viewer.tell({ native: { ...rest, t: "path", relayed: isRelayed } });
+            viewer.path(message.relayed === true);
           } else if (kind === "native.activity") {
             viewer.activity();
           } else if (kind === "native.candidate" && typeof message.candidate === "string" && message.candidate.length > 0) {
@@ -1037,10 +1034,7 @@ export class ScreenShare {
           const { v: _viewer, t: _kind, ...rest } = message;
           viewer.tell({ native: { ...rest, t: "state" } });
         } else if (kind === "native.path") {
-          const isRelayed = message.relayed === true;
-          viewer.path(isRelayed);
-          const { v: _viewer, t: _kind, ...rest } = message;
-          viewer.tell({ native: { ...rest, t: "path", relayed: isRelayed } });
+          viewer.path(message.relayed === true);
         } else if (kind === "native.activity") {
           viewer.activity();
         } else if (kind === "native.candidate" && typeof message.candidate === "string" && message.candidate.length > 0) {
@@ -1399,6 +1393,9 @@ export class ScreenShare {
     const idleMs = turn ? screenIdleMs() : 0;
     let usedAt = Date.now();
     let videoRelayed = false;
+    let nativeHelperRelayed = false;
+    let nativeViewerRelayed = false;
+    let nativePathPublished: boolean | undefined;
     const used = () => { usedAt = Date.now(); };
     const updateVideoPath = (through: boolean, transport: "native" | "rtc" = video?.native ? "native" : "rtc") => {
       if (through === videoRelayed) return;
@@ -1407,6 +1404,18 @@ export class ScreenShare {
       const limit = idleMs ? `it is ended after ${Math.round(idleMs / 1000)} s unused` : "the idle limit is off";
       const label = transport === "native" ? "native UDP stream" : "video track";
       this.log(`[screen] the ${label} ${through ? `goes through a TURN relay: ${limit}` : "no longer goes through a relay"}`);
+    };
+    const updateNativePath = (source: "helper" | "viewer", relayedNow: boolean) => {
+      if (source === "helper") nativeHelperRelayed = relayedNow;
+      else nativeViewerRelayed = relayedNow;
+      // Asymmetric TURN: either peer relaying through coturn costs relay traffic until BOTH report direct.
+      const effectiveRelayed = nativeHelperRelayed || nativeViewerRelayed;
+      updateVideoPath(effectiveRelayed, "native");
+      // Forward only the helper's own path so viewers compute `localRelayed || remoteRelayed` with zero echo lag.
+      if (source === "helper" && nativePathPublished !== nativeHelperRelayed) {
+        nativePathPublished = nativeHelperRelayed;
+        tell({ native: { t: "path", relayed: nativeHelperRelayed } });
+      }
     };
     const costsRelay = () => (video ? videoRelayed : initialized && relayed);
     const idleCheck = idleMs ? setInterval(() => {
@@ -1495,6 +1504,9 @@ export class ScreenShare {
       const ended = video;
       video = undefined;
       videoRelayed = false;
+      nativeHelperRelayed = false;
+      nativeViewerRelayed = false;
+      nativePathPublished = undefined;
       if (nativeControlStop) {
         nativeControlStop();
         nativeControlStop = undefined;
@@ -1853,7 +1865,7 @@ export class ScreenShare {
         const relayedNow = (message as { relayed?: unknown }).relayed;
         if (typeof relayedNow === "boolean") {
           if (video?.native) {
-            updateVideoPath(relayedNow, "native");
+            updateNativePath("viewer", relayedNow);
           } else if (nativeOpening) {
             pendingNativeRelayed = relayedNow;
           }
@@ -1990,7 +2002,7 @@ export class ScreenShare {
               lostWhileOpening = true;
             }
           },
-          path: (through) => updateVideoPath(through, "native"),
+          path: (through) => updateNativePath("helper", through),
           activity: used,
           input: () => {},
           nativeOff: () => { nativeOffSent = true; },
@@ -2008,7 +2020,7 @@ export class ScreenShare {
             startWebRtcOffer(true);
             return;
           }
-          if (queuedRelayed !== undefined) updateVideoPath(queuedRelayed, "native");
+          if (queuedRelayed !== undefined) updateNativePath("viewer", queuedRelayed);
           for (const queued of queuedSignals) {
             signals = signals.then(() => {
               const target = video;

@@ -1049,6 +1049,42 @@ describe("direct Rust UDP native screen transport", () => {
     second.socket.receive({ t: "native.path", relayed: false });
     await vi.advanceTimersByTimeAsync(600_000);
     expect(ended(second.socket)).toBe(false);
+
+    // 3. Asymmetric TURN (helper relayed=true, viewer relayed=false): idle timer MUST stay armed until BOTH sides are direct!
+    const asymHelper = await connectNative(true, "420");
+    const asymHelperId = asymHelper.helper.offerNativeVideo.mock.calls[0]![0];
+    asymHelper.helper.routes.get(asymHelperId)?.({ t: "native.path", v: asymHelperId, relayed: true });
+    asymHelper.socket.receive({ t: "native.path", relayed: false });
+    await vi.advanceTimersByTimeAsync(170_000);
+    expect(ended(asymHelper.socket)).toBe(false);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(ended(asymHelper.socket)).toBe(true);
+    expect(asymHelper.helper.endNativeVideo).toHaveBeenCalledWith(asymHelperId);
+
+    // 4. Opposite asymmetric TURN (viewer relayed=true, helper relayed=false): stays armed, does NOT echo viewer's path back, disarms once viewer also roams direct.
+    const asymViewer = await connectNative(true, "420");
+    const asymViewerId = asymViewer.helper.offerNativeVideo.mock.calls[0]![0];
+    const pathMsgsBefore = asymViewer.socket.messages.filter((m) => (m.native as { t?: string } | undefined)?.t === "path").length;
+    asymViewer.socket.receive({ t: "native.path", relayed: true });
+    expect(asymViewer.socket.messages.filter((m) => (m.native as { t?: string } | undefined)?.t === "path")).toHaveLength(pathMsgsBefore);
+    asymViewer.helper.routes.get(asymViewerId)?.({ t: "native.path", v: asymViewerId, relayed: false });
+    expect(asymViewer.socket.messages.filter((m) => (m.native as { t?: string } | undefined)?.t === "path").at(-1)).toEqual({
+      native: { t: "path", relayed: false },
+    });
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(ended(asymViewer.socket)).toBe(false);
+    // Disarms cleanly once both sides report direct (viewer roams up to false while helper is already false).
+    asymViewer.socket.receive({ t: "native.path", relayed: false });
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(ended(asymViewer.socket)).toBe(false);
+
+    // If viewer stays relayed while helper is direct and no activity happens, idle timeout still fires at 180s.
+    const asymViewerIdle = await connectNative(true, "420");
+    const asymViewerIdleId = asymViewerIdle.helper.offerNativeVideo.mock.calls[0]![0];
+    asymViewerIdle.socket.receive({ t: "native.path", relayed: true });
+    asymViewerIdle.helper.routes.get(asymViewerIdleId)?.({ t: "native.path", v: asymViewerIdleId, relayed: false });
+    await vi.advanceTimersByTimeAsync(190_000);
+    expect(ended(asymViewerIdle.socket)).toBe(true);
   });
 
   it("emits native.off on unsupported platforms like Linux so transport=native viewers fall back cleanly", async () => {

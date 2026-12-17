@@ -2060,8 +2060,17 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
     expect(wsSent).toContainEqual({ t: "native.candidate", candidate: peerCand });
     expect(container.textContent).toContain("中继");
 
-    // Viewer roams up to direct path via outgoing native.path(false): forwards to host and updates badge.
+    // Asymmetric TURN: local viewer status/signal reports direct (relayed=false) while remote host is still relayed=true -> badge MUST stay "中继"!
     await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(DESKTOP_NATIVE_SCREEN_EVENT, {
+          detail: {
+            id: startMsg!.id,
+            type: "status",
+            status: { live: true, transport: "native-udp", path: "direct", relayed: false, width: 1920, height: 1080, fps: 60 },
+          },
+        }),
+      );
       window.dispatchEvent(
         new CustomEvent(DESKTOP_NATIVE_SCREEN_EVENT, {
           detail: {
@@ -2075,6 +2084,43 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
     });
 
     expect(wsSent).toContainEqual({ t: "native.path", relayed: false });
+    expect(container.textContent).toContain("中继");
+
+    // Once remote host ALSO roams up to direct (relayed=false), badge flips cleanly to "直连".
+    await act(async () => {
+      wsEvents?.data(JSON.stringify({ native: { t: "path", relayed: false } }));
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain("直连");
+
+    // Opposite asymmetry: local viewer switches to relayed=true while remote host is direct (relayed=false) -> immediately shows "中继", then flips back to "直连" in 0 RTT when local viewer roams direct.
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(DESKTOP_NATIVE_SCREEN_EVENT, {
+          detail: {
+            id: startMsg!.id,
+            type: "signal",
+            message: { t: "native.path", relayed: true },
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("中继");
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(DESKTOP_NATIVE_SCREEN_EVENT, {
+          detail: {
+            id: startMsg!.id,
+            type: "signal",
+            message: { t: "native.path", relayed: false },
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
     expect(container.textContent).toContain("直连");
   });
 });

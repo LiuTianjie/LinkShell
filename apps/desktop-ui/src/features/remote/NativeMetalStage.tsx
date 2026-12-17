@@ -482,6 +482,28 @@ export function NativeMetalStage({
     };
     liveSessionRef.current = sessionHandle;
 
+    let localRelayed = false;
+    let remoteRelayed = false;
+    let lastLocalPath: NativeScreenStatus["path"];
+
+    const applyCombinedPath = (nextPatch?: Partial<NativeScreenStatus>) => {
+      // Asymmetric TURN: keep "relay" active whenever either peer reports relaying through coturn.
+      const effectiveRelayed = localRelayed || remoteRelayed;
+      setNativeStatus((prev) => {
+        const merged: NativeScreenStatus = nextPatch ? { ...prev, ...nextPatch } : { ...prev };
+        merged.relayed = effectiveRelayed;
+        if (effectiveRelayed) {
+          merged.path = "relay";
+        } else if (nextPatch?.path !== undefined && nextPatch.path !== "relay") {
+          merged.path = nextPatch.path;
+        } else if (merged.path === "relay") {
+          merged.path =
+            lastLocalPath && lastLocalPath !== "relay" ? lastLocalPath : "direct";
+        }
+        return merged;
+      });
+    };
+
     const onNativeEvent = (event: Event) => {
       const detail = (event as CustomEvent<NativeScreenEvent>).detail;
       if (!alive || detail?.id !== id) return;
@@ -490,16 +512,8 @@ export function NativeMetalStage({
           detail.message.t === "native.path" &&
           typeof detail.message.relayed === "boolean"
         ) {
-          const isRelayed = detail.message.relayed;
-          setNativeStatus((prev) => ({
-            ...prev,
-            relayed: isRelayed,
-            ...(isRelayed
-              ? { path: "relay" }
-              : prev.path === "relay"
-                ? { path: "direct" }
-                : {}),
-          }));
+          localRelayed = detail.message.relayed;
+          applyCombinedPath();
         }
         sendSignal(detail.message);
       } else if (detail.type === "error") {
@@ -525,14 +539,26 @@ export function NativeMetalStage({
           cachedNativeDisplayFps = next.displayFps;
           setDisplayFps(next.displayFps);
         }
-        setNativeStatus((prev) => {
-          const merged: NativeScreenStatus = { ...prev, ...next };
-          if (next.path === undefined && typeof next.relayed === "boolean") {
-            if (next.relayed) merged.path = "relay";
-            else if (prev.path === "relay") merged.path = "direct";
-          }
-          return merged;
-        });
+        if (next.path !== undefined && next.path !== "relay") {
+          lastLocalPath = next.path;
+        }
+        if (typeof next.relayed === "boolean") {
+          localRelayed = next.relayed;
+        } else if (next.path === "relay") {
+          localRelayed = true;
+        } else if (next.path === "lan" || next.path === "direct") {
+          localRelayed = false;
+        }
+        if (
+          localRelayed ||
+          remoteRelayed ||
+          next.relayed !== undefined ||
+          next.path !== undefined
+        ) {
+          applyCombinedPath(next);
+        } else {
+          setNativeStatus((prev) => ({ ...prev, ...next }));
+        }
         if (next.live) {
           clearTimeout(connectTimer);
           setRetrying(false);
@@ -646,16 +672,8 @@ export function NativeMetalStage({
                     nativeSignal?.t === "path" &&
                     typeof nativeSignal.relayed === "boolean"
                   ) {
-                    const isRelayed = nativeSignal.relayed;
-                    setNativeStatus((prev) => ({
-                      ...prev,
-                      relayed: isRelayed,
-                      ...(isRelayed
-                        ? { path: "relay" }
-                        : prev.path === "relay"
-                          ? { path: "direct" }
-                          : {}),
-                    }));
+                    remoteRelayed = nativeSignal.relayed;
+                    applyCombinedPath();
                   }
                   const sess = message.session as
                     | {
@@ -826,12 +844,10 @@ export function NativeMetalStage({
         engine: nativeStatus.renderer === "DXGI" ? "dxgi" : "metal",
         transport: nativeStatus.transport,
         path:
-          nativeStatus.path ??
-          (nativeStatus.relayed === true
+          nativeStatus.relayed === true && nativeStatus.path !== "socket"
             ? "relay"
-            : nativeStatus.relayed === false
-              ? "direct"
-              : undefined),
+            : (nativeStatus.path ??
+              (nativeStatus.relayed === false ? "direct" : undefined)),
         width: nativeStatus.width,
         height: nativeStatus.height,
         fps: nativeStatus.fps,
