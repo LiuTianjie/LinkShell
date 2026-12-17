@@ -555,7 +555,7 @@ webrtc::scoped_refptr<webrtc::VideoFrameBuffer> D3DContext::ConvertBgraToFrame(
   return webrtc::make_ref_counted<D3D11TextureBuffer>(std::move(i420), fusion_layout);
 }
 
-ComPtr<ID3D11Texture2D> D3DContext::UploadBgraToNv12(
+bool D3DContext::UploadBgraToNv12Slot(
     const uint8_t* bgra_pixels,
     int src_w,
     int src_h,
@@ -564,8 +564,9 @@ ComPtr<ID3D11Texture2D> D3DContext::UploadBgraToNv12(
     int dst_h,
     bool canvas_paste,
     int paste_w,
-    int paste_h) {
-  if (!bgra_pixels || src_w <= 0 || src_h <= 0) return nullptr;
+    int paste_h,
+    PooledNv12* out_slot) {
+  if (!bgra_pixels || src_w <= 0 || src_h <= 0 || !out_slot) return false;
   std::lock_guard<std::mutex> lock(gpu_mu_);
   if (!cpu_upload_bgra_ || cpu_upload_w_ != src_w || cpu_upload_h_ != src_h) {
     cpu_upload_bgra_.Reset();
@@ -585,15 +586,29 @@ ComPtr<ID3D11Texture2D> D3DContext::UploadBgraToNv12(
       hr = device_->CreateTexture2D(&desc, nullptr, &cpu_upload_bgra_);
       if (FAILED(hr)) {
         SetError("cpu_upload_bgra CreateTexture2D failed: " + HexHr(hr));
-        return nullptr;
+        return false;
       }
     }
     cpu_upload_w_ = src_w;
     cpu_upload_h_ = src_h;
   }
   context_->UpdateSubresource(cpu_upload_bgra_.Get(), 0, nullptr, bgra_pixels, static_cast<UINT>(stride), 0);
+  return ConvertBgraToNv12SlotLocked(
+      cpu_upload_bgra_.Get(), src_w, src_h, dst_w, dst_h, canvas_paste, paste_w, paste_h, out_slot);
+}
+
+ComPtr<ID3D11Texture2D> D3DContext::UploadBgraToNv12(
+    const uint8_t* bgra_pixels,
+    int src_w,
+    int src_h,
+    int stride,
+    int dst_w,
+    int dst_h,
+    bool canvas_paste,
+    int paste_w,
+    int paste_h) {
   PooledNv12 slot;
-  if (!ConvertBgraToNv12SlotLocked(cpu_upload_bgra_.Get(), src_w, src_h, dst_w, dst_h, canvas_paste, paste_w, paste_h, &slot)) {
+  if (!UploadBgraToNv12Slot(bgra_pixels, src_w, src_h, stride, dst_w, dst_h, canvas_paste, paste_w, paste_h, &slot)) {
     return nullptr;
   }
   return slot.texture;

@@ -7,6 +7,7 @@
 #include <sstream>
 
 #include "common.hpp"
+#include "native_core.hpp"
 
 namespace linkshell {
 
@@ -124,30 +125,48 @@ HRESULT DxgiDuplicationCapturer::Acquire(
 
   uint8_t computed_dirty_pct = 100;
   if (out_dirty_pct && info.TotalMetadataBufferSize > 0 && width_ > 0 && height_ > 0) {
-    UINT needed = info.TotalMetadataBufferSize;
-    size_t max_rects = (needed / sizeof(RECT)) + 1;
-    if (dirty_rects_buf_.size() < max_rects) dirty_rects_buf_.resize(max_rects);
+    const UINT needed = info.TotalMetadataBufferSize;
+    const size_t max_dirty = (needed / sizeof(RECT)) + 1;
+    if (dirty_rects_buf_.size() < max_dirty) dirty_rects_buf_.resize(max_dirty);
+    const size_t max_moves = (needed / sizeof(DXGI_OUTDUPL_MOVE_RECT)) + 1;
+    if (move_rects_buf_.size() < max_moves) move_rects_buf_.resize(max_moves);
+
     UINT dirty_bytes = 0;
-    if (SUCCEEDED(dup_->GetFrameDirtyRects(
-            static_cast<UINT>(dirty_rects_buf_.size() * sizeof(RECT)),
-            dirty_rects_buf_.data(),
-            &dirty_bytes))) {
-      size_t count = dirty_bytes / sizeof(RECT);
-      if (count == 0) {
-        computed_dirty_pct = 0;
-      } else {
-        int64_t total_pixels = static_cast<int64_t>(width_) * static_cast<int64_t>(height_);
-        int64_t dirty_pixels = 0;
+    const bool got_dirty = SUCCEEDED(dup_->GetFrameDirtyRects(
+        static_cast<UINT>(dirty_rects_buf_.size() * sizeof(RECT)),
+        dirty_rects_buf_.data(),
+        &dirty_bytes));
+
+    UINT move_bytes = 0;
+    const bool got_moves = SUCCEEDED(dup_->GetFrameMoveRects(
+        static_cast<UINT>(move_rects_buf_.size() * sizeof(DXGI_OUTDUPL_MOVE_RECT)),
+        move_rects_buf_.data(),
+        &move_bytes));
+
+    if (got_dirty || got_moves) {
+      std::vector<linkshell::native_core::PixelRect> dirty_list;
+      if (got_dirty) {
+        const size_t count = dirty_bytes / sizeof(RECT);
+        dirty_list.reserve(count);
         for (size_t i = 0; i < count; ++i) {
-          LONG l = std::clamp<LONG>(dirty_rects_buf_[i].left, 0, width_);
-          LONG t = std::clamp<LONG>(dirty_rects_buf_[i].top, 0, height_);
-          LONG r = std::clamp<LONG>(dirty_rects_buf_[i].right, l, width_);
-          LONG b = std::clamp<LONG>(dirty_rects_buf_[i].bottom, t, height_);
-          dirty_pixels += static_cast<int64_t>(r - l) * static_cast<int64_t>(b - t);
+          dirty_list.push_back({
+              dirty_rects_buf_[i].left,
+              dirty_rects_buf_[i].top,
+              dirty_rects_buf_[i].right,
+              dirty_rects_buf_[i].bottom,
+          });
         }
-        double ratio = std::min(1.0, static_cast<double>(dirty_pixels) / static_cast<double>(std::max<int64_t>(1, total_pixels)));
-        computed_dirty_pct = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(ratio * 100.0)), 0, 100));
       }
+      std::vector<linkshell::native_core::PixelRect> move_list;
+      if (got_moves) {
+        const size_t mcount = move_bytes / sizeof(DXGI_OUTDUPL_MOVE_RECT);
+        move_list.reserve(mcount);
+        for (size_t i = 0; i < mcount; ++i) {
+          const RECT& dst = move_rects_buf_[i].DestinationRect;
+          move_list.push_back({dst.left, dst.top, dst.right, dst.bottom});
+        }
+      }
+      computed_dirty_pct = linkshell::native_core::ComputeCombinedDirtyPct(width_, height_, dirty_list, move_list);
     }
   }
 

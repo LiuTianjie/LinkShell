@@ -17,6 +17,9 @@
 #include <cmath>
 #include <cstring>
 
+#include "common.hpp"
+#include "native_core.hpp"
+
 #ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
 #define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM 0x80000000
 #endif
@@ -38,7 +41,7 @@ constexpr uint8_t kAudioCodecOpusMono = 3;
 constexpr uint8_t kAudioCodecPcm16Mono = 4;
 constexpr size_t kAudioHeaderBytes = 8;
 constexpr int kCanonicalRate = 48000;
-constexpr size_t kMaxQueuedPackets = 8;
+constexpr size_t kMaxQueuedPackets = 6;
 constexpr size_t kMaxPacketBytes = 16384;
 
 // MFAudioFormat_Opus ({0000704F-0000-0010-8000-00AA00389B71}, WAVE_FORMAT_OPUS = 0x704F).
@@ -49,6 +52,15 @@ inline int16_t FloatToPcm16(float sample) {
   float clamped = std::clamp(sample, -1.0f, 1.0f);
   int scaled = static_cast<int>(std::lrintf(clamped * 32767.0f));
   return static_cast<int16_t>(std::clamp(scaled, -32768, 32767));
+}
+
+inline float CatmullRom(float p0, float p1, float p2, float p3, float t) {
+  const float t2 = t * t;
+  const float t3 = t2 * t;
+  return 0.5f * ((2.0f * p1) +
+                 (-p0 + p2) * t +
+                 (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
+                 (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
 }
 
 // Optional Media Foundation Opus decoder MFT wrapper. If Windows does not provide a registered
@@ -240,7 +252,6 @@ class MfOpusDecoder {
       ComPtr<IMFTransform> cand;
       if (FAILED(activates[i]->ActivateObject(IID_PPV_ARGS(&cand))) || !cand) continue;
 
-      // Skip asynchronous MFTs on the synchronous playback path.
       ComPtr<IMFAttributes> attrs;
       UINT32 is_async = 0;
       if (SUCCEEDED(cand->GetAttributes(&attrs)) && attrs &&
@@ -259,7 +270,6 @@ class MfOpusDecoder {
       in_type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, static_cast<UINT32>(kCanonicalRate));
       in_type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, static_cast<UINT32>(channels));
 
-      // Standard RFC 7845 19-byte OpusHead extradata.
       const uint8_t opus_head[19] = {
           'O', 'p', 'u', 's', 'H', 'e', 'a', 'd',
           1,
@@ -336,12 +346,23 @@ class MfOpusDecoder {
       } else {
         const double step = static_cast<double>(out_rate_) / static_cast<double>(kCanonicalRate);
         for (double pos = 0.0; pos < static_cast<double>(frames); pos += step) {
-          size_t idx0 = static_cast<size_t>(pos);
-          size_t idx1 = std::min(idx0 + 1, frames - 1);
-          float frac = static_cast<float>(pos - static_cast<double>(idx0));
-          float l = static_cast<float>(temp[idx0 * 2]) * (1.0f - frac) + static_cast<float>(temp[idx1 * 2]) * frac;
-          float r =
-              static_cast<float>(temp[idx0 * 2 + 1]) * (1.0f - frac) + static_cast<float>(temp[idx1 * 2 + 1]) * frac;
+          size_t idx1 = static_cast<size_t>(pos);
+          size_t idx0 = idx1 > 0 ? idx1 - 1 : 0;
+          size_t idx2 = std::min(idx1 + 1, frames - 1);
+          size_t idx3 = std::min(idx1 + 2, frames - 1);
+          float frac = static_cast<float>(pos - static_cast<double>(idx1));
+          float l = CatmullRom(
+              static_cast<float>(temp[idx0 * 2]),
+              static_cast<float>(temp[idx1 * 2]),
+              static_cast<float>(temp[idx2 * 2]),
+              static_cast<float>(temp[idx3 * 2]),
+              frac);
+          float r = CatmullRom(
+              static_cast<float>(temp[idx0 * 2 + 1]),
+              static_cast<float>(temp[idx1 * 2 + 1]),
+              static_cast<float>(temp[idx2 * 2 + 1]),
+              static_cast<float>(temp[idx3 * 2 + 1]),
+              frac);
           out_stereo->push_back(static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(l)), -32768, 32767)));
           out_stereo->push_back(static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(r)), -32768, 32767)));
         }
@@ -365,13 +386,19 @@ class MfOpusDecoder {
 struct WasapiOutput {
   ComPtr<IAudioClient> client;
   ComPtr<IAudioRenderClient> render;
+  HANDLE sample_ready_event = nullptr;
   UINT32 buffer_frames = 0;
   int rate = kCanonicalRate;
   int channels = 2;
   bool is_float = false;
   bool autoconvert_pcm16 = false;
+  bool event_driven = false;
   bool started = false;
   double resample_phase = 0.0;
+  std::vector<int16_t> pull_scratch;
+  std::vector<int16_t> resampled_scratch;
+
+  ~WasapiOutput() { Close(); }
 
   void Close() {
     if (client && started) {
@@ -380,7 +407,12 @@ struct WasapiOutput {
     started = false;
     render.Reset();
     client.Reset();
+    if (sample_ready_event) {
+      CloseHandle(sample_ready_event);
+      sample_ready_event = nullptr;
+    }
     buffer_frames = 0;
+    event_driven = false;
     resample_phase = 0.0;
   }
 
@@ -406,12 +438,11 @@ struct WasapiOutput {
     if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !device) {
       return false;
     }
-    if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client)) || !client) {
-      return false;
-    }
+    sample_ready_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
-    // Prefer Windows 10/11 WASAPI automatic PCM conversion at canonical 48 kHz stereo PCM16
-    // (60 ms shared buffer for jitter resilience without adding audible latency).
+    // Prefer Windows 10/11 event-driven WASAPI shared mode with automatic PCM conversion at
+    // canonical 48 kHz stereo PCM16 (hnsBufferDuration = 0 selects the minimum engine period,
+    // typically 10-20 ms, replacing the legacy 60 ms polling spin loop).
     WAVEFORMATEX wfx{};
     wfx.wFormatTag = WAVE_FORMAT_PCM;
     wfx.nChannels = 2;
@@ -421,22 +452,28 @@ struct WasapiOutput {
     wfx.nAvgBytesPerSec = static_cast<DWORD>(kCanonicalRate * 4);
     wfx.cbSize = 0;
 
-    HRESULT hr = client->Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-        600'000,
-        0,
-        &wfx,
-        nullptr);
-    if (SUCCEEDED(hr)) {
-      rate = kCanonicalRate;
-      channels = 2;
-      is_float = false;
-      autoconvert_pcm16 = true;
-    } else {
-      // Re-activate a fresh IAudioClient on fallback so a failed AUTOCONVERTPCM Initialize
-      // cannot leave driver state dirty, and validate the mix format before calling Initialize.
-      client.Reset();
+    bool initialized = false;
+    if (sample_ready_event &&
+        SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client)) &&
+        client) {
+      DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
+                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+      HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &wfx, nullptr);
+      if (SUCCEEDED(hr) && SUCCEEDED(client->SetEventHandle(sample_ready_event))) {
+        rate = kCanonicalRate;
+        channels = 2;
+        is_float = false;
+        autoconvert_pcm16 = true;
+        event_driven = true;
+        initialized = true;
+      } else {
+        client.Reset();
+      }
+    }
+
+    // Fallback 1: event-driven shared mode on the endpoint's native mix format.
+    if (!initialized) {
       if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client)) || !client) {
         Close();
         return false;
@@ -465,9 +502,28 @@ struct WasapiOutput {
         Close();
         return false;
       }
-      hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 600'000, 0, mix, nullptr);
+
+      HRESULT hr = E_FAIL;
+      if (sample_ready_event) {
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mix, nullptr);
+        if (SUCCEEDED(hr) && SUCCEEDED(client->SetEventHandle(sample_ready_event))) {
+          event_driven = true;
+          initialized = true;
+        } else {
+          client.Reset();
+        }
+      }
+      if (!initialized) {
+        if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client)) && client) {
+          hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 250'000, 0, mix, nullptr);
+          if (SUCCEEDED(hr)) {
+            event_driven = false;
+            initialized = true;
+          }
+        }
+      }
       CoTaskMemFree(mix);
-      if (FAILED(hr)) {
+      if (!initialized) {
         Close();
         return false;
       }
@@ -493,108 +549,124 @@ struct WasapiOutput {
     return true;
   }
 
-  bool WriteStereo48kPcm16(
-      const int16_t* stereo_pcm,
-      size_t in_frames,
-      const std::atomic<bool>& running,
-      const std::atomic<bool>& muted,
-      const std::atomic<bool>& flush_requested) {
-    if (!stereo_pcm || in_frames == 0) return true;
-    if (!EnsureStarted()) return false;
+  // Pulls exactly the available frames WASAPI is ready for right now from the adaptive jitter
+  // buffer and writes them with zero Sleep() calls.
+  bool PumpFromJitterBuffer(linkshell::native_core::AudioJitterBuffer* jb, bool* out_wrote_any) {
+    if (out_wrote_any) *out_wrote_any = false;
+    if (!client || !render || !jb || !jb->primed()) return true;
 
-    // Resample to endpoint rate if running on the mix-format fallback path.
-    std::vector<int16_t> resampled;
-    const int16_t* src_pcm = stereo_pcm;
-    size_t total_frames = in_frames;
-    if (!autoconvert_pcm16 && rate != kCanonicalRate) {
+    UINT32 padding = 0;
+    HRESULT hr = client->GetCurrentPadding(&padding);
+    if (FAILED(hr)) {
+      Close();
+      return false;
+    }
+    const UINT32 avail = (buffer_frames > padding) ? (buffer_frames - padding) : 0;
+    if (avail == 0) return true;
+
+    // Limit maximum pre-fill in the WASAPI endpoint buffer to keep total latency <= 40 ms
+    // even if a virtual audio device reports a larger shared buffer.
+    const UINT32 max_endpoint_frames = std::max<UINT32>(1, static_cast<UINT32>(rate / 40));  // ~25 ms
+    UINT32 want_out = avail;
+    if (padding >= max_endpoint_frames) return true;
+    want_out = std::min<UINT32>(avail, max_endpoint_frames - padding);
+    if (want_out == 0) return true;
+
+    const int16_t* write_pcm = nullptr;
+    UINT32 write_frames = 0;
+
+    if (autoconvert_pcm16 || rate == kCanonicalRate) {
+      pull_scratch.resize(static_cast<size_t>(want_out) * 2);
+      size_t got = jb->PullStereoFrames(pull_scratch.data(), want_out);
+      if (got == 0) return true;
+      write_pcm = pull_scratch.data();
+      write_frames = static_cast<UINT32>(got);
+    } else {
+      // Catmull-Rom cubic resample from 48 kHz canonical jitter buffer to native endpoint rate.
       const double step = static_cast<double>(kCanonicalRate) / static_cast<double>(rate);
+      const size_t needed_in = static_cast<size_t>(std::ceil(resample_phase + static_cast<double>(want_out) * step)) + 2;
+      pull_scratch.resize(needed_in * 2);
+      size_t got_in = jb->PullStereoFrames(pull_scratch.data(), needed_in);
+      if (got_in == 0) return true;
+
+      resampled_scratch.clear();
+      resampled_scratch.reserve(static_cast<size_t>(want_out) * 2);
       double pos = resample_phase;
-      const double limit = static_cast<double>(in_frames);
-      resampled.reserve(static_cast<size_t>(std::ceil(limit / step) + 4) * 2);
-      while (pos < limit) {
-        size_t idx0 = static_cast<size_t>(pos);
-        size_t idx1 = std::min(idx0 + 1, in_frames - 1);
-        float frac = static_cast<float>(pos - static_cast<double>(idx0));
-        float l =
-            static_cast<float>(stereo_pcm[idx0 * 2]) * (1.0f - frac) + static_cast<float>(stereo_pcm[idx1 * 2]) * frac;
-        float r = static_cast<float>(stereo_pcm[idx0 * 2 + 1]) * (1.0f - frac) +
-                  static_cast<float>(stereo_pcm[idx1 * 2 + 1]) * frac;
-        resampled.push_back(static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(l)), -32768, 32767)));
-        resampled.push_back(static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(r)), -32768, 32767)));
+      const double limit = static_cast<double>(got_in);
+      while (resampled_scratch.size() / 2 < want_out && pos < limit) {
+        size_t idx1 = static_cast<size_t>(pos);
+        size_t idx0 = idx1 > 0 ? idx1 - 1 : 0;
+        size_t idx2 = std::min(idx1 + 1, got_in - 1);
+        size_t idx3 = std::min(idx1 + 2, got_in - 1);
+        float frac = static_cast<float>(pos - static_cast<double>(idx1));
+        float l = CatmullRom(
+            static_cast<float>(pull_scratch[idx0 * 2]),
+            static_cast<float>(pull_scratch[idx1 * 2]),
+            static_cast<float>(pull_scratch[idx2 * 2]),
+            static_cast<float>(pull_scratch[idx3 * 2]),
+            frac);
+        float r = CatmullRom(
+            static_cast<float>(pull_scratch[idx0 * 2 + 1]),
+            static_cast<float>(pull_scratch[idx1 * 2 + 1]),
+            static_cast<float>(pull_scratch[idx2 * 2 + 1]),
+            static_cast<float>(pull_scratch[idx3 * 2 + 1]),
+            frac);
+        resampled_scratch.push_back(static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(l)), -32768, 32767)));
+        resampled_scratch.push_back(static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(r)), -32768, 32767)));
         pos += step;
       }
-      resample_phase = pos - limit;
-      src_pcm = resampled.data();
-      total_frames = resampled.size() / 2;
-      if (total_frames == 0) return true;
+      resample_phase = std::max(0.0, pos - limit);
+      if (resampled_scratch.empty()) return true;
+      write_pcm = resampled_scratch.data();
+      write_frames = static_cast<UINT32>(resampled_scratch.size() / 2);
     }
 
-    size_t written = 0;
-    int waits = 0;
-    while (written < total_frames && running.load() && !muted.load() && !flush_requested.load()) {
-      UINT32 padding = 0;
-      HRESULT hr = client->GetCurrentPadding(&padding);
-      if (FAILED(hr)) {
-        Close();
-        return false;
-      }
-      UINT32 avail = (buffer_frames > padding) ? (buffer_frames - padding) : 0;
-      if (avail == 0) {
-        if (++waits > 8) {
-          // Drop excess audio rather than accumulating latency behind live video.
-          break;
-        }
-        Sleep(3);
-        continue;
-      }
-      UINT32 chunk = std::min<UINT32>(avail, static_cast<UINT32>(total_frames - written));
-      BYTE* dst = nullptr;
-      hr = render->GetBuffer(chunk, &dst);
-      if (FAILED(hr) || !dst) {
-        Close();
-        return false;
-      }
-
-      if (autoconvert_pcm16) {
-        std::memcpy(dst, src_pcm + written * 2, static_cast<size_t>(chunk) * 2 * sizeof(int16_t));
-      } else if (is_float) {
-        float* out = reinterpret_cast<float*>(dst);
-        std::memset(out, 0, static_cast<size_t>(chunk) * static_cast<size_t>(channels) * sizeof(float));
-        for (UINT32 i = 0; i < chunk; ++i) {
-          float l = static_cast<float>(src_pcm[(written + i) * 2]) / 32768.0f;
-          float r = static_cast<float>(src_pcm[(written + i) * 2 + 1]) / 32768.0f;
-          float* frame = out + static_cast<size_t>(i) * static_cast<size_t>(channels);
-          if (channels == 1) {
-            frame[0] = 0.5f * (l + r);
-          } else {
-            frame[0] = l;
-            frame[1] = r;
-          }
-        }
-      } else {
-        int16_t* out = reinterpret_cast<int16_t*>(dst);
-        std::memset(out, 0, static_cast<size_t>(chunk) * static_cast<size_t>(channels) * sizeof(int16_t));
-        for (UINT32 i = 0; i < chunk; ++i) {
-          int16_t l = src_pcm[(written + i) * 2];
-          int16_t r = src_pcm[(written + i) * 2 + 1];
-          int16_t* frame = out + static_cast<size_t>(i) * static_cast<size_t>(channels);
-          if (channels == 1) {
-            frame[0] = static_cast<int16_t>((static_cast<int>(l) + static_cast<int>(r)) / 2);
-          } else {
-            frame[0] = l;
-            frame[1] = r;
-          }
-        }
-      }
-
-      hr = render->ReleaseBuffer(chunk, 0);
-      if (FAILED(hr)) {
-        Close();
-        return false;
-      }
-      written += chunk;
+    BYTE* dst = nullptr;
+    hr = render->GetBuffer(write_frames, &dst);
+    if (FAILED(hr) || !dst) {
+      Close();
+      return false;
     }
-    return true;
+
+    if (autoconvert_pcm16) {
+      std::memcpy(dst, write_pcm, static_cast<size_t>(write_frames) * 2 * sizeof(int16_t));
+    } else if (is_float) {
+      float* out = reinterpret_cast<float*>(dst);
+      std::memset(out, 0, static_cast<size_t>(write_frames) * static_cast<size_t>(channels) * sizeof(float));
+      for (UINT32 i = 0; i < write_frames; ++i) {
+        float l = static_cast<float>(write_pcm[i * 2]) / 32768.0f;
+        float r = static_cast<float>(write_pcm[i * 2 + 1]) / 32768.0f;
+        float* frame = out + static_cast<size_t>(i) * static_cast<size_t>(channels);
+        if (channels == 1) {
+          frame[0] = 0.5f * (l + r);
+        } else {
+          frame[0] = l;
+          frame[1] = r;
+        }
+      }
+    } else {
+      int16_t* out = reinterpret_cast<int16_t*>(dst);
+      std::memset(out, 0, static_cast<size_t>(write_frames) * static_cast<size_t>(channels) * sizeof(int16_t));
+      for (UINT32 i = 0; i < write_frames; ++i) {
+        int16_t l = write_pcm[i * 2];
+        int16_t r = write_pcm[i * 2 + 1];
+        int16_t* frame = out + static_cast<size_t>(i) * static_cast<size_t>(channels);
+        if (channels == 1) {
+          frame[0] = static_cast<int16_t>((static_cast<int>(l) + static_cast<int>(r)) / 2);
+        } else {
+          frame[0] = l;
+          frame[1] = r;
+        }
+      }
+    }
+
+    hr = render->ReleaseBuffer(write_frames, 0);
+    if (FAILED(hr)) {
+      Close();
+      return false;
+    }
+    if (out_wrote_any) *out_wrote_any = true;
+    return EnsureStarted();
   }
 };
 
@@ -606,10 +678,17 @@ WasapiAudioPlayer::~WasapiAudioPlayer() {
   Stop();
 }
 
+void WasapiAudioPlayer::SignalWake() {
+  if (wake_event_) {
+    SetEvent(static_cast<HANDLE>(wake_event_));
+  }
+}
+
 void WasapiAudioPlayer::Start(bool initially_muted) {
   muted_.store(initially_muted);
   flush_requested_.store(false);
   if (running_.exchange(true)) return;
+  wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   thread_ = std::thread(&WasapiAudioPlayer::RunLoop, this);
 }
 
@@ -619,9 +698,13 @@ void WasapiAudioPlayer::Stop() {
     std::lock_guard<std::mutex> lock(queue_mu_);
     queue_.clear();
   }
-  queue_cv_.notify_all();
+  SignalWake();
   if (thread_.joinable()) {
     thread_.join();
+  }
+  if (wake_event_) {
+    CloseHandle(static_cast<HANDLE>(wake_event_));
+    wake_event_ = nullptr;
   }
 }
 
@@ -634,7 +717,7 @@ void WasapiAudioPlayer::SetMuted(bool muted) {
       queue_.clear();
     }
   }
-  queue_cv_.notify_all();
+  SignalWake();
 }
 
 void WasapiAudioPlayer::EnqueuePacket(const uint8_t* data, size_t len) {
@@ -648,7 +731,7 @@ void WasapiAudioPlayer::EnqueuePacket(const uint8_t* data, size_t len) {
     }
     queue_.emplace_back(data, data + len);
   }
-  queue_cv_.notify_one();
+  SignalWake();
 }
 
 void WasapiAudioPlayer::RunLoop() {
@@ -659,96 +742,107 @@ void WasapiAudioPlayer::RunLoop() {
 
   WasapiOutput output;
   MfOpusDecoder opus;
+  linkshell::native_core::AudioJitterBuffer jitter_buf;
   std::vector<int16_t> pcm_stereo;
-  auto last_open_fail = std::chrono::steady_clock::time_point::min();
+  std::deque<std::vector<uint8_t>> local_packets;
+  int64_t last_open_fail_ms = -10'000;
+  int64_t last_audio_ms = 0;
 
   while (running_.load()) {
-    if (flush_requested_.exchange(false) || (muted_.load() && output.started)) {
+    if (flush_requested_.exchange(false) || (muted_.load() && (output.started || jitter_buf.BufferedFrames() > 0))) {
       output.ResetStream();
       opus.Flush();
+      jitter_buf.Reset();
     }
 
-    std::vector<uint8_t> packet;
-    bool idle_timeout = false;
+    // Drain any queued incoming packets into the adaptive 20-40 ms jitter buffer.
     {
-      std::unique_lock<std::mutex> lock(queue_mu_);
-      auto ready = [this]() {
-        return !running_.load() || flush_requested_.load() || (!muted_.load() && !queue_.empty());
-      };
-      if (!ready()) {
-        if (!muted_.load() && output.started) {
-          // Only arm the 150 ms idle timer while WASAPI is actively streaming so muted/idle
-          // sessions sleep with zero timer wakeups.
-          queue_cv_.wait_for(lock, std::chrono::milliseconds(150), ready);
-        } else {
-          queue_cv_.wait(lock, ready);
+      std::lock_guard<std::mutex> lock(queue_mu_);
+      if (!muted_.load() && !queue_.empty()) {
+        local_packets.swap(queue_);
+      } else if (muted_.load()) {
+        queue_.clear();
+      }
+    }
+
+    while (!local_packets.empty()) {
+      auto packet = std::move(local_packets.front());
+      local_packets.pop_front();
+      if (packet.size() <= kAudioHeaderBytes || packet[0] != kAudioVersion) continue;
+      const uint8_t codec = packet[1];
+      const uint8_t* payload = packet.data() + kAudioHeaderBytes;
+      const size_t payload_len = packet.size() - kAudioHeaderBytes;
+
+      pcm_stereo.clear();
+      if (codec == kAudioCodecPcm16Stereo) {
+        const size_t sample_count = (payload_len / sizeof(int16_t)) & ~size_t(1);
+        if (sample_count == 0) continue;
+        pcm_stereo.resize(sample_count);
+        std::memcpy(pcm_stereo.data(), payload, sample_count * sizeof(int16_t));
+      } else if (codec == kAudioCodecPcm16Mono) {
+        const size_t mono_count = payload_len / sizeof(int16_t);
+        if (mono_count == 0) continue;
+        pcm_stereo.reserve(mono_count * 2);
+        const auto* mono = reinterpret_cast<const int16_t*>(payload);
+        for (size_t i = 0; i < mono_count; ++i) {
+          pcm_stereo.push_back(mono[i]);
+          pcm_stereo.push_back(mono[i]);
+        }
+      } else if (codec == kAudioCodecOpusStereo) {
+        if (!opus.DecodeToStereo48kPcm16(payload, payload_len, 2, &pcm_stereo)) continue;
+      } else if (codec == kAudioCodecOpusMono) {
+        if (!opus.DecodeToStereo48kPcm16(payload, payload_len, 1, &pcm_stereo)) continue;
+      } else {
+        continue;
+      }
+
+      if (!pcm_stereo.empty()) {
+        jitter_buf.PushStereoFrames(pcm_stereo.data(), pcm_stereo.size() / 2, NowMicros());
+        last_audio_ms = NowMillis();
+      }
+    }
+
+    // Open WASAPI lazily once primed audio is ready, and pump available frames.
+    if (!muted_.load() && jitter_buf.primed()) {
+      if (!output.client) {
+        int64_t now_ms = NowMillis();
+        if (now_ms - last_open_fail_ms >= 500) {
+          if (!output.Open()) {
+            last_open_fail_ms = now_ms;
+          }
         }
       }
-      if (!running_.load()) break;
-      if (flush_requested_.load() || muted_.load()) {
-        queue_.clear();
-        continue;
+      if (output.client) {
+        bool wrote = false;
+        if (!output.PumpFromJitterBuffer(&jitter_buf, &wrote)) {
+          last_open_fail_ms = NowMillis();
+        }
       }
-      if (queue_.empty()) {
-        idle_timeout = true;
-      } else {
-        packet = std::move(queue_.front());
-        queue_.pop_front();
-      }
-    }
-
-    if (idle_timeout) {
-      // Stop WASAPI outside queue_mu_ so COM audio IPC never blocks EnqueuePacket on the UDP thread.
+    } else if (output.started && last_audio_ms > 0 && (NowMillis() - last_audio_ms) >= 180) {
+      // Idle silence: stop WASAPI so the thread sleeps with zero timer wakeups until audio resumes.
       output.ResetStream();
-      continue;
+      jitter_buf.Reset();
     }
 
-    if (packet.size() <= kAudioHeaderBytes || packet[0] != kAudioVersion) continue;
-    const uint8_t codec = packet[1];
-    const uint8_t* payload = packet.data() + kAudioHeaderBytes;
-    const size_t payload_len = packet.size() - kAudioHeaderBytes;
+    if (!running_.load()) break;
 
-    pcm_stereo.clear();
-    if (codec == kAudioCodecPcm16Stereo) {
-      const size_t sample_count = (payload_len / sizeof(int16_t)) & ~size_t(1);
-      if (sample_count == 0) continue;
-      pcm_stereo.resize(sample_count);
-      std::memcpy(pcm_stereo.data(), payload, sample_count * sizeof(int16_t));
-    } else if (codec == kAudioCodecPcm16Mono) {
-      const size_t mono_count = payload_len / sizeof(int16_t);
-      if (mono_count == 0) continue;
-      pcm_stereo.reserve(mono_count * 2);
-      const auto* mono = reinterpret_cast<const int16_t*>(payload);
-      for (size_t i = 0; i < mono_count; ++i) {
-        pcm_stereo.push_back(mono[i]);
-        pcm_stereo.push_back(mono[i]);
-      }
-    } else if (codec == kAudioCodecOpusStereo) {
-      if (!opus.DecodeToStereo48kPcm16(payload, payload_len, 2, &pcm_stereo)) continue;
-    } else if (codec == kAudioCodecOpusMono) {
-      if (!opus.DecodeToStereo48kPcm16(payload, payload_len, 1, &pcm_stereo)) continue;
+    // Wait event-driven on BOTH incoming packets (wake_event_) AND WASAPI buffer callbacks
+    // (sample_ready_event) — zero polling spin loops!
+    HANDLE handles[2] = {};
+    DWORD count = 0;
+    if (wake_event_) handles[count++] = static_cast<HANDLE>(wake_event_);
+    if (output.started && output.event_driven && output.sample_ready_event) {
+      handles[count++] = output.sample_ready_event;
+    }
+
+    DWORD timeout_ms = INFINITE;
+    if (output.started) {
+      timeout_ms = output.event_driven ? 150 : 8;
+    }
+    if (count > 0) {
+      WaitForMultipleObjects(count, handles, FALSE, timeout_ms);
     } else {
-      // Unknown / unsupported codec: ignore gracefully.
-      continue;
-    }
-
-    if (pcm_stereo.empty()) continue;
-
-    if (!output.client) {
-      auto now = std::chrono::steady_clock::now();
-      if (last_open_fail != std::chrono::steady_clock::time_point::min() &&
-          now - last_open_fail < std::chrono::milliseconds(500)) {
-        continue;
-      }
-      if (!output.Open()) {
-        last_open_fail = now;
-        continue;
-      }
-      last_open_fail = std::chrono::steady_clock::time_point::min();
-    }
-
-    if (!output.WriteStereo48kPcm16(pcm_stereo.data(), pcm_stereo.size() / 2, running_, muted_, flush_requested_)) {
-      last_open_fail = std::chrono::steady_clock::now();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
   }
 

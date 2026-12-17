@@ -155,22 +155,8 @@ bool IsUselessHostCandidate(
 
 bool LanFloor::IsLocal(const std::optional<Endpoint>& ep) {
   if (!ep) return false;
-  if (ep->type != "host" && ep->type != "prflx") return false;
-  std::string addr = ToLower(ep->address);
-  if (addr.size() >= 6 && addr.compare(addr.size() - 6, 6, ".local") == 0) return true;
-  if (addr.find(':') != std::string::npos) {
-    return addr == "::1" || addr.rfind("fe8", 0) == 0 || addr.rfind("fe9", 0) == 0 ||
-           addr.rfind("fea", 0) == 0 || addr.rfind("feb", 0) == 0 ||
-           addr.rfind("fc", 0) == 0 || addr.rfind("fd", 0) == 0;
-  }
-  int a = -1, b = -1, c = -1, d = -1;
-  if (std::sscanf(addr.c_str(), "%d.%d.%d.%d", &a, &b, &c, &d) != 4) return false;
-  if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) return false;
-  if (a == 10 || a == 127) return true;
-  if (a == 192 && b == 168) return true;
-  if (a == 169 && b == 254) return true;
-  if (a == 172 && b >= 16 && b <= 31) return true;
-  return false;
+  return linkshell::native_core::LanFloorCore::IsLocalEndpoint(
+      linkshell::native_core::LanFloorCore::Endpoint{ep->type, ep->address});
 }
 
 std::string LanFloor::Describe(const Endpoint& local, const Endpoint& remote) {
@@ -181,66 +167,25 @@ std::string LanFloor::Describe(const Endpoint& local, const Endpoint& remote) {
 }
 
 LanFloor::Action LanFloor::Judge(const Second& second, int ceiling_bps) {
-  if (second.rtt_ms && std::isfinite(*second.rtt_ms) && *second.rtt_ms >= 0.0) {
-    rtts_.push_back(*second.rtt_ms);
-    while (static_cast<int>(rtts_.size()) > tuning::kLanFloorWindow) rtts_.pop_front();
+  linkshell::native_core::LanFloorCore::Second s{};
+  if (second.local) s.local = {second.local->type, second.local->address};
+  if (second.remote) s.remote = {second.remote->type, second.remote->address};
+  s.rtt_ms = second.rtt_ms;
+  s.fraction_lost = second.fraction_lost;
+  s.send_delay_ms = second.send_delay_ms;
+
+  auto act = core_.Judge(s, ceiling_bps);
+  Action out{};
+  if (act.kind == linkshell::native_core::LanFloorCore::ActionKind::kApply) {
+    out.kind = ActionKind::kApply;
+  } else if (act.kind == linkshell::native_core::LanFloorCore::ActionKind::kLift) {
+    out.kind = ActionKind::kLift;
+  } else {
+    out.kind = ActionKind::kKeep;
   }
-  bool local = IsLocal(second.local) && IsLocal(second.remote);
-  double lost = second.fraction_lost.value_or(0.0);
-  double waited = second.send_delay_ms.value_or(0.0);
-
-  if (floor_) {
-    held_ += 1;
-    if (!local) return Lift("the media left the local network");
-    if (lost > tuning::kLanFloorLiftLoss) {
-      char buf[96];
-      std::snprintf(buf, sizeof(buf), "%.0f%% of packets were lost", lost * 100.0);
-      return Lift(buf);
-    }
-    queued_ = (held_ > tuning::kLanFloorSettle && waited > tuning::kLanFloorLiftSendDelayMs) ? (queued_ + 1) : 0;
-    if (queued_ >= tuning::kLanFloorLiftSendDelaySeconds) {
-      char buf[128];
-      std::snprintf(buf, sizeof(buf), "packets waited %.0f ms to be sent, for %d s running", waited, queued_);
-      return Lift(buf);
-    }
-    if (held_ > tuning::kLanFloorSettle && static_cast<int>(rtts_.size()) >= tuning::kLanFloorWindow) {
-      double lowest = *std::min_element(rtts_.begin(), rtts_.end());
-      if (lowest > tuning::kLanFloorLiftRttMs) {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "the round trip stayed above %.0f ms", lowest);
-        return Lift(buf);
-      }
-    }
-    int wanted = std::min(tuning::kLanFloorBps, ceiling_bps);
-    if (wanted != *floor_) {
-      floor_ = wanted;
-      return {ActionKind::kApply, wanted, {}};
-    }
-    return {ActionKind::kKeep, 0, {}};
-  }
-
-  if (lifts_ >= tuning::kLanFloorMaxLifts) return {ActionKind::kKeep, 0, {}};
-  bool quiet = local && lost < tuning::kLanFloorLoss && waited <= tuning::kLanFloorSendDelayMs &&
-               static_cast<int>(rtts_.size()) >= tuning::kLanFloorWindow &&
-               (*std::min_element(rtts_.begin(), rtts_.end()) < tuning::kLanFloorRttMs);
-  calm_ = quiet ? (calm_ + 1) : 0;
-  if (calm_ < (lifts_ == 0 ? 1 : tuning::kLanFloorRecalm)) return {ActionKind::kKeep, 0, {}};
-
-  int wanted = std::min(tuning::kLanFloorBps, ceiling_bps);
-  floor_ = wanted;
-  held_ = 0;
-  queued_ = 0;
-  return {ActionKind::kApply, wanted, {}};
-}
-
-LanFloor::Action LanFloor::Lift(std::string reason) {
-  floor_.reset();
-  rtts_.clear();
-  calm_ = 0;
-  held_ = 0;
-  queued_ = 0;
-  lifts_ += 1;
-  return {ActionKind::kLift, 0, std::move(reason)};
+  out.floor_bps = act.floor_bps;
+  out.reason = std::move(act.reason);
+  return out;
 }
 
 // ── FrameRateController ─────────────────────────────────────────────────────

@@ -1,12 +1,15 @@
 #include "helper/helper_core.hpp"
+#include "native_core.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
 
 using namespace linkshell::helper;
+using namespace linkshell::native_core;
 
 int main() {
   // 1. Constant-time token comparison.
@@ -129,6 +132,192 @@ int main() {
   assert(MapNamedKeyToVk("ArrowUp") == 0x26);
   assert(MapNamedKeyToVk("F12") == 0x7B);
   assert(MapNamedKeyToVk("UnknownKey") == 0);
+
+  // 7. Candidate IPv4 filtering & ranking (allow Tailscale/WireGuard tunnel, exclude WSL/Hyper-V/Fake-IP, LAN first).
+  {
+    std::vector<CandidateIpEntry> entries = {
+        {"127.0.0.1", "Loopback", "Software Loopback", false, false},
+        {"169.254.12.34", "Ethernet 2", "Realtek PCIe", false, false},
+        {"198.18.0.1", "Meta", "Mihomo TUN", true, false},
+        {"172.24.16.1", "vEthernet (WSL (Hyper-V firewall))", "Hyper-V Virtual Ethernet Adapter", false, false},
+        {"100.116.180.12", "Tailscale", "Tailscale Tunnel", true, false},
+        {"192.168.1.42", "Wi-Fi", "Intel Wi-Fi 6E", false, true},
+        {"172.17.0.1", "vEthernet (DockerNAT)", "Hyper-V Virtual Ethernet Adapter", false, false},
+        {"10.0.0.5", "WireGuard", "WireGuard Tunnel", true, false},
+    };
+    auto ips = SelectCandidateIPs(entries);
+    assert(ips.size() == 3);
+    assert(ips[0] == "192.168.1.42");    // Physical LAN first
+    assert(ips[1] == "100.116.180.12");  // Tailscale tunnel allowed after LAN
+    assert(ips[2] == "10.0.0.5");        // WireGuard tunnel allowed after LAN
+
+    // Isolated VM fallback: gatewayed Hyper-V external switch kept when no physical NIC exists.
+    std::vector<CandidateIpEntry> vm_only = {
+        {"10.20.0.15", "vEthernet (External)", "Hyper-V Virtual Ethernet Adapter", false, true},
+    };
+    auto vm_ips = SelectCandidateIPs(vm_only);
+    assert(vm_ips.size() == 1 && vm_ips[0] == "10.20.0.15");
+  }
+
+  // 8. DecodeGate: needsKey after Reset()/error preserves LTR-refresh while rejecting dependent deltas.
+  {
+    DecodeGate gate;
+    gate.OnMftCreated();
+    assert(!gate.ShouldAccept(0, false));                    // reject P before first IDR
+    assert(!gate.ShouldAccept(kFrameFlagLtrRefresh, false)); // reject LTR-P before first IDR on fresh MFT
+    assert(gate.ShouldAccept(kFrameFlagKey, true));          // accept IDR
+    gate.OnFrameDecoded(kFrameFlagKey, true);
+    assert(gate.ShouldAccept(0, false));                     // accept normal delta
+
+    gate.OnReset();
+    assert(!gate.ShouldAccept(0, false));                    // gate stale delta after Reset()
+    assert(gate.ShouldAccept(kFrameFlagLtrRefresh, false));  // preserve LTR-refresh frame!
+    gate.OnFrameDecoded(kFrameFlagLtrRefresh, false);
+    assert(gate.ShouldAccept(0, false));                     // resumed cleanly without giant IDR!
+
+    gate.OnRecoverableError();
+    assert(!gate.ShouldAccept(0, false));
+    assert(gate.ShouldAccept(kFrameFlagLtrRefresh, false));
+  }
+
+  // 9. Compact 7-byte & 3-byte click payloads + CompactPointerState scroll fixed-point scaling.
+  {
+    auto p7 = PackClickPayload(1, 3, 0x05, 0xABCD, 0x1234);
+    assert(p7.size() == 7);
+    ClickPayload decoded{};
+    assert(UnpackClickPayload(p7.data(), p7.size(), &decoded));
+    assert(decoded.button == 1 && decoded.clicks == 3 && decoded.mods == 0x05);
+    assert(decoded.has_coords && decoded.x_u16 == 0xABCD && decoded.y_u16 == 0x1234);
+
+    const uint8_t p3[3] = {2, 2, 0x02};
+    assert(UnpackClickPayload(p3, sizeof(p3), &decoded));
+    assert(decoded.button == 2 && decoded.clicks == 2 && decoded.mods == 0x02 && !decoded.has_coords);
+
+    const uint8_t bad[2] = {1, 1};
+    assert(!UnpackClickPayload(bad, sizeof(bad), &decoded));
+
+    assert(ScaleScrollToI16(12.5) == 125);
+    assert(ScaleScrollToI16(-60.0) == -600);
+    assert(std::abs(DecodeScrollFromI16(125) - 12.5) < 1e-6);
+    assert(ScaleScrollToI16(99999.0) == 32767);
+    assert(ScaleScrollToI16(-99999.0) == -32767);
+  }
+
+  // 10. Triple-click tracker & 1000Hz mouse move coalescer + UTF-8 chunking.
+  {
+    MultiClickTracker clicks;
+    assert(clicks.RecordClick(1, 1000, 100, 200, 500, 8, 8) == 1);
+    assert(clicks.RecordClick(1, 1150, 101, 200, 500, 8, 8) == 2);
+    assert(clicks.RecordClick(1, 1300, 100, 201, 500, 8, 8) == 3);
+    assert(clicks.RecordClick(1, 1450, 100, 201, 500, 8, 8) == 1);  // wraps after triple
+    assert(clicks.RecordClick(1, 2500, 100, 201, 500, 8, 8) == 1);  // timeout reset
+    assert(clicks.RecordClick(2, 2600, 100, 201, 500, 8, 8) == 1);  // button change reset
+
+    PointerCoalescer coal(4000);
+    auto m1 = coal.OnMove(1000, 100, 100, 0, 0);
+    assert(m1.has_value() && m1->x == 100);
+    assert(!coal.OnMove(2000, 110, 100, 0, 0).has_value());  // coalesced within 4ms
+    assert(!coal.OnMove(3000, 120, 100, 0, 0).has_value());  // overwrites pending
+    assert(coal.has_pending());
+    auto flushed = coal.FlushPending(3500);
+    assert(flushed.has_value() && flushed->x == 120);        // trailing pixel preserved!
+    auto m2 = coal.OnMove(4000, 125, 100, 1, 0);             // button change flushes immediately
+    assert(m2.has_value() && m2->buttons == 1);
+
+    std::string cjk;
+    for (int i = 0; i < 300; ++i) cjk += "\xe4\xb8\xad";  // 900 UTF-8 bytes (3 bytes each)
+    auto chunks = ChunkUtf8Text(cjk, 768);
+    assert(chunks.size() == 2);
+    assert(chunks[0].size() == 768);  // 256 complete 3-byte chars, never split mid-codepoint
+    assert(chunks[1].size() == 132);
+    assert(chunks[0] + chunks[1] == cjk);
+  }
+
+  // 11. Adaptive AudioJitterBuffer (20-40ms target, smooth crossfade trim & underrun fade).
+  {
+    AudioJitterBuffer jb;
+    std::vector<int16_t> tone(960 * 2, 10000);  // 20 ms at 48 kHz stereo
+    jb.PushStereoFrames(tone.data(), 960, 100'000);
+    assert(jb.primed());
+    assert(jb.target_ms() == 20);
+
+    // Push burst exceeding 60 ms hard cap -> trimmed smoothly down to target_ms.
+    for (int i = 1; i <= 5; ++i) {
+      jb.PushStereoFrames(tone.data(), 960, 100'000 + i * 20'000);
+    }
+    assert(jb.BufferedFrames() <= static_cast<size_t>(AudioJitterBuffer::kHardCapMs) * AudioJitterBuffer::kFramesPerMs);
+
+    std::vector<int16_t> out(480 * 2, 0);
+    size_t got = jb.PullStereoFrames(out.data(), 480);
+    assert(got == 480);
+    // First pulled sample after prime must fade in from near-zero rather than full step.
+    assert(std::abs(out[0]) < 500);
+    assert(out[479 * 2] == 10000);
+  }
+
+  // 12. Precise QPC FrameRateCapper & Async PendingFrameMetaQueue & Combined Move+Dirty Rects.
+  {
+    FrameRateCapper capper;
+    int emitted = 0;
+    // Simulate 240 Hz desktop monitor (4166 us cadence) with 60 fps cap over 1 second.
+    for (int64_t t = 0; t < 1'000'000; t += 4166) {
+      if (capper.TryConsume(t, 60, false)) ++emitted;
+    }
+    assert(emitted >= 59 && emitted <= 61);
+    assert(capper.TryConsume(1'001'000, 60, true));  // urgent IDR bypasses interval
+
+    PendingFrameMetaQueue fifo;
+    fifo.Push({true, true, 0, 11, false, 1000, 100});
+    fifo.Push({false, false, 0, 0, false, 2000, 5});
+    auto first = fifo.PopOrDefault();
+    assert(first.force_key && first.mark_ltr && first.ltr_token == 11 && first.captured_us == 1000);
+    auto second = fifo.PopOrDefault();
+    assert(!second.force_key && !second.mark_ltr && second.captured_us == 2000);
+    assert(fifo.Empty());
+
+    // Scrolling with tiny 2% dirty strip + 80% MoveRect reports ~82%, NOT 2%.
+    std::vector<PixelRect> dirty = {{0, 1058, 1920, 1080}};
+    std::vector<PixelRect> moves = {{0, 0, 1920, 864}};
+    uint8_t pct = ComputeCombinedDirtyPct(1920, 1080, dirty, moves);
+    assert(pct >= 80 && pct <= 84);
+  }
+
+  // 13. DXGI tearing safety policy & Wi-Fi-safe LanFloorCore (#12 regression guard).
+  {
+    assert(!ShouldUseAllowTearing(false, true, true, false, false));   // never on DirectComposition
+    assert(!ShouldUseAllowTearing(false, true, false, true, false));   // never on WS_CHILD
+    assert(!ShouldUseAllowTearing(false, true, false, false, true));   // never with SetWindowRgn cutout
+    assert(!ShouldUseAllowTearing(true, true, false, false, false));   // never in smooth VSync mode
+    assert(ShouldUseAllowTearing(false, true, false, false, false));   // only valid on top-level non-cutout
+
+    LanFloorCore lf;
+    LanFloorCore::Endpoint loc{"host", "192.168.1.9"};
+    LanFloorCore::Endpoint rem{"host", "192.168.1.16"};
+    // 4-second window: first 3 seconds must NOT apply floor yet!
+    for (int i = 0; i < 3; ++i) {
+      auto a = lf.Judge({loc, rem, 4.0, 0.0, 1.0}, 20'000'000);
+      assert(a.kind == LanFloorCore::ActionKind::kKeep);
+    }
+    // 4th calm second applies safe 8 Mbps floor (NOT 16 Mbps!).
+    auto applied = lf.Judge({loc, rem, 4.0, 0.0, 1.0}, 20'000'000);
+    assert(applied.kind == LanFloorCore::ActionKind::kApply);
+    assert(applied.floor_bps == 8'000'000);
+
+    // High packet loss lifts floor; after 2 lifts, floor stays lifted permanently.
+    auto lift1 = lf.Judge({loc, rem, 15.0, 0.08, 2.0}, 20'000'000);
+    assert(lift1.kind == LanFloorCore::ActionKind::kLift && lf.lifts() == 1);
+    for (int i = 0; i < 33; ++i) {
+      lf.Judge({loc, rem, 4.0, 0.0, 1.0}, 20'000'000);
+    }
+    assert(lf.current_floor().has_value());
+    auto lift2 = lf.Judge({loc, rem, 15.0, 0.09, 2.0}, 20'000'000);
+    assert(lift2.kind == LanFloorCore::ActionKind::kLift && lf.lifts() == 2);
+    for (int i = 0; i < 60; ++i) {
+      auto a = lf.Judge({loc, rem, 3.0, 0.0, 1.0}, 20'000'000);
+      assert(a.kind == LanFloorCore::ActionKind::kKeep);
+    }
+    assert(!lf.current_floor().has_value());
+  }
 
   std::cout << "helper_core_test passed\n";
   return 0;

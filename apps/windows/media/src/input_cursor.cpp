@@ -279,13 +279,20 @@ bool InputCursorController::HandleEvent(const json& event, bool lossy) {
   // (including physical keydown/keyup scan codes now handled by LinkShell.Screen.exe).
   bool force_elev_check = (type != "move" && type != "scroll");
   if (ShouldForwardElevated(force_elev_check)) {
+    // If a 7-byte click/scroll carries pinned coordinates, ensure the elevated worker moves
+    // the cursor to (x, y) before applying the button/scroll event.
+    if ((type == "down" || type == "up" || type == "scroll") &&
+        event.contains("x") && event.contains("y") &&
+        event["x"].is_number() && event["y"].is_number()) {
+      json move_ev = {{"t", "move"}, {"x", event["x"]}, {"y", event["y"]}};
+      ForwardToService(move_ev);
+    }
     if (ForwardToService(event)) return true;
   }
 
-  if (type == "move") {
-    if (!event.contains("x") || !event.contains("y") || !event["x"].is_number() || !event["y"].is_number()) return false;
-    double x = std::clamp(event["x"].get<double>(), 0.0, 1.0);
-    double y = std::clamp(event["y"].get<double>(), 0.0, 1.0);
+  auto move_cursor_normalized = [&](double raw_x, double raw_y) {
+    double x = std::clamp(raw_x, 0.0, 1.0);
+    double y = std::clamp(raw_y, 0.0, 1.0);
     int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1);
@@ -295,6 +302,11 @@ bool InputCursorController::HandleEvent(const json& event, bool lossy) {
     int abs_x = static_cast<int>((static_cast<int64_t>(px - vx) * 65535) / vw);
     int abs_y = static_cast<int>((static_cast<int64_t>(py - vy) * 65535) / vh);
     SendMouse(MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE, abs_x, abs_y);
+  };
+
+  if (type == "move") {
+    if (!event.contains("x") || !event.contains("y") || !event["x"].is_number() || !event["y"].is_number()) return false;
+    move_cursor_normalized(event["x"].get<double>(), event["y"].get<double>());
     return true;
   }
 
@@ -332,6 +344,10 @@ bool InputCursorController::HandleEvent(const json& event, bool lossy) {
 
   bool ok = true;
   if (type == "down" || type == "up") {
+    // Apply pinned (x, y) from 7-byte click payloads atomically before button state changes.
+    if (event.contains("x") && event.contains("y") && event["x"].is_number() && event["y"].is_number()) {
+      move_cursor_normalized(event["x"].get<double>(), event["y"].get<double>());
+    }
     bool down = (type == "down");
     std::string b = event.contains("b") && event["b"].is_string() ? event["b"].get<std::string>() : "left";
     if (b == "right") {
@@ -345,6 +361,9 @@ bool InputCursorController::HandleEvent(const json& event, bool lossy) {
       left_down_ = down;
     }
   } else if (type == "scroll") {
+    if (event.contains("x") && event.contains("y") && event["x"].is_number() && event["y"].is_number()) {
+      move_cursor_normalized(event["x"].get<double>(), event["y"].get<double>());
+    }
     double dx = event.contains("dx") && event["dx"].is_number() ? event["dx"].get<double>() : 0.0;
     double dy = event.contains("dy") && event["dy"].is_number() ? event["dy"].get<double>() : 0.0;
     int idy = std::clamp(static_cast<int>(std::llround(dy)), -12000, 12000);

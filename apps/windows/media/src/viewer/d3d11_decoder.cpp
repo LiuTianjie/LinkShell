@@ -59,6 +59,30 @@ class DecoderAsyncWaiter final : public IMFAsyncCallback {
 
 namespace {
 
+bool ContainsKeyNal(const uint8_t* data, size_t len, LsVideoCodec codec) {
+  if (!data || len < 5) return false;
+  const bool hevc = (codec == LS_CODEC_HEVC);
+  for (size_t i = 0; i + 4 <= len; ++i) {
+    size_t sc = 0;
+    if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+      sc = 3;
+    } else if (i + 4 < len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) {
+      sc = 4;
+    }
+    if (sc == 0 || i + sc >= len) continue;
+    uint8_t hdr = data[i + sc];
+    if (hevc) {
+      uint8_t nal = (hdr >> 1) & 0x3F;
+      if (nal == 19 || nal == 20 || nal == 21) return true;  // IDR_W_RADL / IDR_N_LP / CRA
+    } else {
+      uint8_t nal = hdr & 0x1F;
+      if (nal == 5) return true;  // H.264 IDR
+    }
+    i += sc;
+  }
+  return false;
+}
+
 bool ProbeD3D11AwareDecoderMft(const GUID& in_subtype, const GUID* out_subtype) {
   MFT_REGISTER_TYPE_INFO input_info{MFMediaType_Video, in_subtype};
   MFT_REGISTER_TYPE_INFO output_info{};
@@ -119,7 +143,9 @@ bool HasHardwareDecoderMft(const GUID& subtype) {
 }
 
 bool HasHardware444DecoderMft() {
-  return ProbeD3D11AwareDecoderMft(MFVideoFormat_HEVC, &MFVideoFormat_AYUV);
+  // Probe BOTH 10-bit 4:4:4 (MFVideoFormat_Y410, matching macOS HEVC_Main44410) and 8-bit 4:4:4 (AYUV).
+  return ProbeD3D11AwareDecoderMft(MFVideoFormat_HEVC, &MFVideoFormat_Y410) ||
+         ProbeD3D11AwareDecoderMft(MFVideoFormat_HEVC, &MFVideoFormat_AYUV);
 }
 
 }  // namespace
@@ -131,17 +157,16 @@ D3D11VideoDecoder::~D3D11VideoDecoder() {
 }
 
 bool D3D11VideoDecoder::SupportsHardwareHevc() {
-  return HasHardwareDecoderMft(MFVideoFormat_HEVC);
+  static const bool supported = HasHardwareDecoderMft(MFVideoFormat_HEVC);
+  return supported;
 }
 
 bool D3D11VideoDecoder::SupportsHardware444() {
-  return HasHardware444DecoderMft();
+  static const bool supported = HasHardware444DecoderMft();
+  return supported;
 }
 
-bool D3D11VideoDecoder::Initialize(std::string* error) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (device_) return true;
-
+bool D3D11VideoDecoder::CreateD3DDeviceLocked(std::string* error) {
   UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
   D3D_FEATURE_LEVEL levels[] = {
       D3D_FEATURE_LEVEL_11_1,
@@ -187,6 +212,28 @@ bool D3D11VideoDecoder::Initialize(std::string* error) {
   return true;
 }
 
+bool D3D11VideoDecoder::Initialize(std::string* error) {
+  std::lock_guard<std::mutex> lock(mu_);
+  shutting_down_.store(false);
+  if (device_) return true;
+  return CreateD3DDeviceLocked(error);
+}
+
+bool D3D11VideoDecoder::Reinitialize(std::string* error) {
+  std::lock_guard<std::mutex> lock(mu_);
+  DestroyMft();
+  dxgi_manager_.Reset();
+  video_context_.Reset();
+  video_device_.Reset();
+  context_.Reset();
+  device_.Reset();
+  terminal_failure_.store(false);
+  consecutive_errors_ = 0;
+  gate_.OnMftCreated();
+  shutting_down_.store(false);
+  return CreateD3DDeviceLocked(error);
+}
+
 void D3D11VideoDecoder::Reset() {
   std::lock_guard<std::mutex> lock(mu_);
   if (mft_) {
@@ -194,9 +241,18 @@ void D3D11VideoDecoder::Reset() {
   }
   pending_need_input_ = 0;
   consecutive_errors_ = 0;
+  // Gate stale delta frames after Reset() while preserving LTR-refresh recovery frames!
+  gate_.OnReset();
+}
+
+void D3D11VideoDecoder::MarkRecoverableDiscontinuity() {
+  std::lock_guard<std::mutex> lock(mu_);
+  // Keep MFT DPB + LTR reference frames intact; accept either IDR or LTR-refresh next.
+  gate_.OnRecoverableError();
 }
 
 void D3D11VideoDecoder::Shutdown() {
+  shutting_down_.store(true);
   std::lock_guard<std::mutex> lock(mu_);
   DestroyMft();
   dxgi_manager_.Reset();
@@ -229,13 +285,19 @@ void D3D11VideoDecoder::DestroyMft() {
   output_ring_idx_ = 0;
   is_async_ = false;
   pending_need_input_ = 0;
-  is_hardware_ = false;
+  is_hardware_.store(false);
   mft_provides_samples_ = false;
   active_output_444_ = false;
+  active_output_10bit_ = false;
+  active_full_range_ = false;
+  active_bt2020_ = false;
+  active_srgb_transfer_ = false;
+  gate_.OnMftCreated();
 }
 
 HRESULT D3D11VideoDecoder::GetAsyncEventWithTimeout(int timeout_ms, ComPtr<IMFMediaEvent>* out_ev) {
   if (!event_gen_ || !out_ev) return E_POINTER;
+  if (shutting_down_.load()) return E_ABORT;
   out_ev->Reset();
 
   // If a prior BeginGetEvent is still in flight after a timeout, continue awaiting it so we
@@ -267,11 +329,35 @@ HRESULT D3D11VideoDecoder::GetAsyncEventWithTimeout(int timeout_ms, ComPtr<IMFMe
 
   const int64_t deadline_us = NowMicros() + static_cast<int64_t>(timeout_ms) * 1000;
   for (;;) {
+    if (shutting_down_.load()) return E_ABORT;
     out_ev->Reset();
     hr = event_gen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, out_ev->GetAddressOf());
     if (hr != MF_E_NO_EVENTS_AVAILABLE) return hr;
     if (NowMicros() >= deadline_us) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+void D3D11VideoDecoder::RefreshOutputColorMetadata() {
+  active_full_range_ = false;
+  active_bt2020_ = false;
+  active_srgb_transfer_ = false;
+  if (!mft_) return;
+
+  ComPtr<IMFMediaType> cur;
+  if (FAILED(mft_->GetOutputCurrentType(0, &cur)) || !cur) return;
+
+  UINT32 range = 0;
+  if (SUCCEEDED(cur->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &range))) {
+    active_full_range_ = (range == MFNominalRange_0_255);
+  }
+  UINT32 matrix = 0;
+  if (SUCCEEDED(cur->GetUINT32(MF_MT_YUV_MATRIX, &matrix))) {
+    active_bt2020_ = (matrix == MFVideoTransferMatrix_BT2020_10 || matrix == MFVideoTransferMatrix_BT2020_12);
+  }
+  UINT32 transfer = 0;
+  if (SUCCEEDED(cur->GetUINT32(MF_MT_TRANSFER_FUNCTION, &transfer))) {
+    active_srgb_transfer_ = (transfer == MFVideoTransFunc_sRGB);
   }
 }
 
@@ -311,8 +397,14 @@ bool D3D11VideoDecoder::CreateDecoderMft(LsVideoCodec codec, LsChromaMode chroma
       if (SUCCEEDED(candidate->GetAttributes(&attrs)) && attrs) {
         UINT32 is_async_val = 0;
         if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &is_async_val)) && is_async_val) {
-          if (FAILED(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE))) continue;
-          if (FAILED(candidate.As(&ev_gen)) || !ev_gen) continue;
+          if (FAILED(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE))) {
+            activates[i]->ShutdownObject();
+            continue;
+          }
+          if (FAILED(candidate.As(&ev_gen)) || !ev_gen) {
+            activates[i]->ShutdownObject();
+            continue;
+          }
           async = true;
         }
         attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_aware);
@@ -337,7 +429,10 @@ bool D3D11VideoDecoder::CreateDecoderMft(LsVideoCodec codec, LsChromaMode chroma
       }
 
       ComPtr<IMFMediaType> in_type;
-      if (FAILED(MFCreateMediaType(&in_type))) continue;
+      if (FAILED(MFCreateMediaType(&in_type))) {
+        activates[i]->ShutdownObject();
+        continue;
+      }
       in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
       in_type->SetGUID(MF_MT_SUBTYPE, subtype);
       if (width > 0 && height > 0) {
@@ -356,7 +451,7 @@ bool D3D11VideoDecoder::CreateDecoderMft(LsVideoCodec codec, LsChromaMode chroma
       event_gen_ = ev_gen;
       is_async_ = async;
       pending_need_input_ = 0;
-      is_hardware_ = true;
+      is_hardware_.store(true);
       if (!ConfigureOutputType(chroma)) {
         DestroyMft();
         activates[i]->ShutdownObject();
@@ -374,6 +469,7 @@ bool D3D11VideoDecoder::CreateDecoderMft(LsVideoCodec codec, LsChromaMode chroma
       active_chroma_ = chroma;
       active_width_ = width;
       active_height_ = height;
+      gate_.OnMftCreated();
     }
 
     for (UINT32 i = 0; i < count; ++i) {
@@ -387,13 +483,20 @@ bool D3D11VideoDecoder::CreateDecoderMft(LsVideoCodec codec, LsChromaMode chroma
 
 bool D3D11VideoDecoder::ConfigureOutputType(LsChromaMode preferred_chroma) {
   if (!mft_) return false;
-  // Ordered output preference: AYUV (4:4:4) first when requested, then NV12 (4:2:0 VRAM native).
+  // Ordered output preference:
+  // - For 4:4:4 streams (e.g. macOS HEVC Main 4:4:4 10-bit): prefer native 10-bit Y410 first,
+  //   then 8-bit AYUV, then 10-bit P010, then 8-bit NV12.
+  // - For 4:2:0 streams: prefer NV12 -> P010 -> Y410 -> AYUV.
   std::vector<GUID> wanted;
   if (preferred_chroma == LS_CHROMA_444) {
+    wanted.push_back(MFVideoFormat_Y410);
     wanted.push_back(MFVideoFormat_AYUV);
+    wanted.push_back(MFVideoFormat_P010);
     wanted.push_back(MFVideoFormat_NV12);
   } else {
     wanted.push_back(MFVideoFormat_NV12);
+    wanted.push_back(MFVideoFormat_P010);
+    wanted.push_back(MFVideoFormat_Y410);
     wanted.push_back(MFVideoFormat_AYUV);
   }
 
@@ -405,7 +508,9 @@ bool D3D11VideoDecoder::ConfigureOutputType(LsChromaMode preferred_chroma) {
       GUID sub{};
       if (SUCCEEDED(out_type->GetGUID(MF_MT_SUBTYPE, &sub)) && sub == target) {
         if (SUCCEEDED(mft_->SetOutputType(0, out_type.Get(), 0))) {
-          active_output_444_ = (target == MFVideoFormat_AYUV);
+          active_output_444_ = (target == MFVideoFormat_Y410 || target == MFVideoFormat_AYUV);
+          active_output_10bit_ = (target == MFVideoFormat_Y410 || target == MFVideoFormat_P010);
+          RefreshOutputColorMetadata();
           return true;
         }
       }
@@ -494,10 +599,19 @@ bool D3D11VideoDecoder::ExtractFrameFromSample(IMFSample* sample, int fallback_w
         out->subresource_index = subresource;
         out->ring_lease.reset();
       }
-      out->width = fallback_w > 0 ? fallback_w : static_cast<int>(desc.Width);
-      out->height = fallback_h > 0 ? fallback_h : static_cast<int>(desc.Height);
-      out->is_444 = active_output_444_ || (desc.Format == DXGI_FORMAT_AYUV);
-      out->is_hardware = is_hardware_;
+      out->format = desc.Format;
+      out->width = (fallback_w > 0 && static_cast<UINT>(fallback_w) <= desc.Width)
+                       ? fallback_w
+                       : static_cast<int>(desc.Width);
+      out->height = (fallback_h > 0 && static_cast<UINT>(fallback_h) <= desc.Height)
+                        ? fallback_h
+                        : static_cast<int>(desc.Height);
+      out->is_444 = active_output_444_ || (desc.Format == DXGI_FORMAT_AYUV) || (desc.Format == DXGI_FORMAT_Y410);
+      out->is_10bit = active_output_10bit_ || (desc.Format == DXGI_FORMAT_Y410) || (desc.Format == DXGI_FORMAT_P010);
+      out->full_range = active_full_range_;
+      out->bt2020 = active_bt2020_;
+      out->srgb_transfer = active_srgb_transfer_;
+      out->is_hardware = is_hardware_.load();
       return true;
     }
   }
@@ -535,7 +649,7 @@ bool D3D11VideoDecoder::DrainOutputOnce(
     if (ohr == MF_E_TRANSFORM_STREAM_CHANGE) {
       if (out_data.pEvents) out_data.pEvents->Release();
       if (!ConfigureOutputType(chroma)) {
-        terminal_failure_ = true;
+        terminal_failure_.store(true);
         return false;
       }
       MFT_OUTPUT_STREAM_INFO osi{};
@@ -573,6 +687,7 @@ bool D3D11VideoDecoder::Decode(
     size_t len,
     LsVideoCodec codec,
     LsChromaMode chroma,
+    uint8_t flags,
     int width,
     int height,
     uint32_t frame_id,
@@ -581,14 +696,20 @@ bool D3D11VideoDecoder::Decode(
     bool* decode_ok) {
   std::lock_guard<std::mutex> lock(mu_);
   if (decode_ok) *decode_ok = false;
-  if (!annex_b || len == 0 || !out_frame || !device_) return false;
+  if (shutting_down_.load() || !annex_b || len == 0 || !out_frame || !device_) return false;
 
   if (!mft_ || active_codec_ != codec || active_chroma_ != chroma ||
       (width > 0 && height > 0 && (active_width_ != width || active_height_ != height))) {
     if (!CreateDecoderMft(codec, chroma, width, height)) {
-      terminal_failure_ = true;
+      terminal_failure_.store(true);
       return false;
     }
+  }
+
+  const bool has_key_nal = ContainsKeyNal(annex_b, len, codec);
+  // Gate dependent delta frames after Reset() or transient errors while preserving LTR-refresh frames!
+  if (!gate_.ShouldAccept(flags, has_key_nal)) {
+    return false;
   }
 
   ComPtr<IMFSample> in_sample;
@@ -606,12 +727,24 @@ bool D3D11VideoDecoder::Decode(
   in_sample->SetSampleDuration(83333);  // 120 Hz nominal
   sample_time_100ns_ += 83333;
 
+  auto on_decode_failure = [&]() {
+    const bool is_ltr_refresh = (flags & LS_FRAME_FLAG_LTR_REFRESH) != 0;
+    if (has_key_nal || is_ltr_refresh) {
+      // If an IDR keyframe or LTR-refresh recovery frame itself fails to decode, reset a
+      // potentially wedged MFT cleanly so the next IDR recovers instead of remaining wedged.
+      DestroyMft();
+    } else {
+      gate_.OnRecoverableError();
+    }
+    if (++consecutive_errors_ >= 6) terminal_failure_.store(true);
+  };
+
   bool got_frame = false;
   if (is_async_) {
     // Asynchronous hardware decoder MFT: follow METransformNeedInput / METransformHaveOutput contract.
-    for (int tries = 0; tries < 32 && pending_need_input_ <= 0; ++tries) {
+    for (int tries = 0; tries < 16 && pending_need_input_ <= 0 && !shutting_down_.load(); ++tries) {
       ComPtr<IMFMediaEvent> ev;
-      if (FAILED(GetAsyncEventWithTimeout(200, &ev)) || !ev) break;
+      if (FAILED(GetAsyncEventWithTimeout(25, &ev)) || !ev) break;
       MediaEventType et = MEUnknown;
       ev->GetType(&et);
       if (et == METransformNeedInput) {
@@ -621,43 +754,46 @@ bool D3D11VideoDecoder::Decode(
         // hold 3 leases concurrently with DxgiPresenter's last_frame and pending_frame_ mailbox.
         *out_frame = DecodedGpuFrame{};
         bool dummy_more = false;
-        DrainOutputOnce(chroma, width, height, frame_id, captured_us, out_frame, &got_frame, &dummy_more);
+        if (!DrainOutputOnce(chroma, width, height, frame_id, captured_us, out_frame, &got_frame, &dummy_more)) {
+          on_decode_failure();
+          return false;
+        }
       } else if (et == MEError) {
-        consecutive_errors_++;
-        if (consecutive_errors_ >= 6) terminal_failure_ = true;
+        on_decode_failure();
         return false;
       }
     }
     if (pending_need_input_ <= 0) {
-      consecutive_errors_++;
-      if (consecutive_errors_ >= 6) terminal_failure_ = true;
+      on_decode_failure();
       return false;
     }
     pending_need_input_ -= 1;
     if (FAILED(mft_->ProcessInput(0, in_sample.Get(), 0))) {
-      consecutive_errors_++;
-      if (consecutive_errors_ >= 6) terminal_failure_ = true;
+      on_decode_failure();
       return false;
     }
-    for (int tries = 0; tries < 16 && !got_frame; ++tries) {
+    for (int tries = 0; tries < 12 && !got_frame && !shutting_down_.load(); ++tries) {
       ComPtr<IMFMediaEvent> ev;
-      if (FAILED(GetAsyncEventWithTimeout(120, &ev)) || !ev) break;
+      if (FAILED(GetAsyncEventWithTimeout(25, &ev)) || !ev) break;
       MediaEventType et = MEUnknown;
       ev->GetType(&et);
       if (et == METransformHaveOutput) {
         bool dummy_more = false;
-        DrainOutputOnce(chroma, width, height, frame_id, captured_us, out_frame, &got_frame, &dummy_more);
+        if (!DrainOutputOnce(chroma, width, height, frame_id, captured_us, out_frame, &got_frame, &dummy_more)) {
+          on_decode_failure();
+          return false;
+        }
         break;
       } else if (et == METransformNeedInput) {
         pending_need_input_ += 1;
         break;
       } else if (et == MEError) {
-        consecutive_errors_++;
-        if (consecutive_errors_ >= 6) terminal_failure_ = true;
+        on_decode_failure();
         return false;
       }
     }
     consecutive_errors_ = 0;
+    gate_.OnFrameDecoded(flags, has_key_nal);
     if (decode_ok) *decode_ok = true;
     return got_frame;
   }
@@ -670,19 +806,20 @@ bool D3D11VideoDecoder::Decode(
     hr = mft_->ProcessInput(0, in_sample.Get(), 0);
   }
   if (FAILED(hr)) {
-    consecutive_errors_++;
-    if (consecutive_errors_ >= 6) terminal_failure_ = true;
+    on_decode_failure();
     return false;
   }
 
   if (!got_frame) {
     bool need_more = false;
     if (!DrainOutputOnce(chroma, width, height, frame_id, captured_us, out_frame, &got_frame, &need_more)) {
+      on_decode_failure();
       return false;
     }
   }
 
   consecutive_errors_ = 0;
+  gate_.OnFrameDecoded(flags, has_key_nal);
   if (decode_ok) *decode_ok = true;
   return got_frame;
 }

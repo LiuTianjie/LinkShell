@@ -117,8 +117,34 @@ class D3DContext : public std::enable_shared_from_this<D3DContext> {
     uint64_t vp_gen = 0;
   };
 
-  // Returns an NV12 texture + cached output view to the ring pool when a D3D11TextureBuffer dies.
+  // Returns an NV12 texture + cached output view to the ring pool when a D3D11TextureBuffer
+  // or NativeScreenSender frame slot is finished with it.
   void ReleaseNv12(PooledNv12 slot);
+
+  // Pool-backed BGRA GPU -> NV12 conversion; caller returns `out_slot` via ReleaseNv12().
+  bool ConvertBgraToNv12Slot(
+      ID3D11Texture2D* src_bgra,
+      int src_w,
+      int src_h,
+      int dst_w,
+      int dst_h,
+      bool canvas_paste,
+      int paste_w,
+      int paste_h,
+      PooledNv12* out_slot);
+
+  // Pool-backed CPU BGRA -> NV12 upload; caller returns `out_slot` via ReleaseNv12().
+  bool UploadBgraToNv12Slot(
+      const uint8_t* bgra_pixels,
+      int src_w,
+      int src_h,
+      int stride,
+      int dst_w,
+      int dst_h,
+      bool canvas_paste,
+      int paste_w,
+      int paste_h,
+      PooledNv12* out_slot);
 
  private:
   enum class VpColorMode { kNone, kBgraToNv12, kNv12ToNv12 };
@@ -130,16 +156,6 @@ class D3DContext : public std::enable_shared_from_this<D3DContext> {
   ComPtr<ID3D11Texture2D> CreateNv12Texture(int width, int height);
   bool AcquireNv12Locked(int width, int height, PooledNv12* out);
   bool ConvertBgraToNv12SlotLocked(
-      ID3D11Texture2D* src_bgra,
-      int src_w,
-      int src_h,
-      int dst_w,
-      int dst_h,
-      bool canvas_paste,
-      int paste_w,
-      int paste_h,
-      PooledNv12* out_slot);
-  bool ConvertBgraToNv12Slot(
       ID3D11Texture2D* src_bgra,
       int src_w,
       int src_h,

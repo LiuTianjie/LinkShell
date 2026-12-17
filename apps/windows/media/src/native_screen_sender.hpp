@@ -10,7 +10,9 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -24,15 +26,17 @@
 #include "dxgi_capturer.hpp"
 #include "input_cursor.hpp"
 #include "linkshell_transport.h"
+#include "native_core.hpp"
 
 namespace linkshell {
 
 class SenderAsyncWaiter;
 
 // Direct Rust UDP screen sender for Windows (`LinkShell.Media.exe`), bypassing libwebrtc on native
-// links: DXGI Desktop Duplication (with dirty rects) -> D3D11 NV12/AYUV -> Media Foundation
-// hardware encoder (H.264 / HEVC / HEVC 4:4:4 + LTR recovery) -> linkshell_transport (XChaCha20-Poly1305
-// UDP + RS-FEC + desktop burst CC) + direct compact binary input -> InputCursorController.
+// links: DXGI Desktop Duplication (with dirty + move rects, QPC frame-rate cap, and UAC/Lock
+// Screen secure-desktop pipe fallback) -> pooled D3D11 NV12 -> Media Foundation hardware encoder
+// (H.264 / HEVC + LTR recovery + async PendingFrameMeta FIFO) -> linkshell_transport (XChaCha20-
+// Poly1305 UDP + RS-FEC + desktop CC) + dedicated off-I/O-thread input queue -> InputCursorController.
 class NativeScreenSender {
  public:
   NativeScreenSender(std::string viewer_id, std::shared_ptr<D3DContext> d3d, IpcChannel* ipc);
@@ -47,6 +51,12 @@ class NativeScreenSender {
   static bool SupportsHardware444();
 
  private:
+  struct EncodedFrameOutput {
+    std::vector<uint8_t> annex_b;
+    bool is_key = false;
+    linkshell::native_core::PendingFrameMeta meta{};
+  };
+
   struct RawMfEncoder {
     Microsoft::WRL::ComPtr<IMFTransform> mft;
     Microsoft::WRL::ComPtr<ICodecAPI> codec_api;
@@ -68,6 +78,7 @@ class NativeScreenSender {
     std::vector<uint8_t> cached_vps;
     std::vector<uint8_t> cached_sps;
     std::vector<uint8_t> cached_pps;
+    linkshell::native_core::PendingFrameMetaQueue pending_meta;
 
     bool Init(
         D3DContext* d3d,
@@ -80,22 +91,27 @@ class NativeScreenSender {
         bool want_ltr);
     void SetBitrate(int bps);
     HRESULT GetAsyncEventWithTimeout(int timeout_ms, Microsoft::WRL::ComPtr<IMFMediaEvent>* out_ev);
-    bool DrainOutputSample(std::vector<uint8_t>* out_annex_b, bool force_key, bool* out_is_key);
+    bool DrainOutputSample(std::vector<EncodedFrameOutput>* out_frames);
     void CacheAndPrependParamSets(std::vector<uint8_t>* annex_b, bool* is_key);
     bool EncodeTexture(
         D3DContext* d3d,
         ID3D11Texture2D* tex,
-        bool force_key,
-        bool mark_ltr,
-        uint32_t mark_ltr_slot,
-        bool use_ltr_refresh,
+        const linkshell::native_core::PendingFrameMeta& input_meta,
         uint32_t use_ltr_slot,
-        std::vector<uint8_t>* out_annex_b,
-        bool* out_is_key);
+        std::vector<EncodedFrameOutput>* out_frames);
     void Reset();
   };
 
+  struct QueuedInputItem {
+    bool is_release_all = false;
+    bool is_lossy_pointer = false;
+    bool is_pure_move = false;
+    uint32_t generation = 0;
+    json event;
+  };
+
   static void OnTransportState(uint32_t state, uint32_t rtt_us, uint8_t is_lan, void* user_data);
+  static void OnEncoderAdvice(const LsEncoderAdvice* advice, void* user_data);
   static void OnPointerEvent(
       uint32_t generation,
       uint32_t seq,
@@ -116,6 +132,7 @@ class NativeScreenSender {
       void* user_data);
 
   void CaptureThreadMain();
+  void InputThreadMain();
   void CursorAndStatsThreadMain();
   void Emit(json payload);
   static std::string LocalCandidateIPsCsv();
@@ -150,9 +167,20 @@ class NativeScreenSender {
   uint32_t next_ltr_token_ = 1;
   uint32_t cursor_seq_ = 1;
 
+  std::mutex capture_wake_mu_;
+  std::condition_variable capture_wake_cv_;
+  std::atomic<bool> urgent_recovery_requested_{false};
+
+  std::mutex input_mu_;
+  std::condition_variable input_cv_;
+  std::deque<QueuedInputItem> input_queue_;
+  std::atomic<bool> input_running_{false};
+  std::thread input_thread_;
+
   std::atomic<bool> running_{false};
   std::atomic<bool> closed_{false};
   std::atomic<bool> connected_{false};
+  std::atomic<uint32_t> last_rtt_us_{0};
   std::thread capture_thread_;
   std::thread aux_thread_;
 };

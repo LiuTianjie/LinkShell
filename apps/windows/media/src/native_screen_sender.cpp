@@ -64,6 +64,20 @@ class SenderAsyncWaiter final : public IMFAsyncCallback {
 
 namespace {
 
+int64_t QpcNowMicros() {
+  static const int64_t kFreq = []() {
+    LARGE_INTEGER f{};
+    QueryPerformanceFrequency(&f);
+    return f.QuadPart > 0 ? f.QuadPart : 1'000'000LL;
+  }();
+  LARGE_INTEGER now{};
+  QueryPerformanceCounter(&now);
+  // Split quotient + remainder to avoid int64 overflow after long system uptime.
+  const int64_t sec = now.QuadPart / kFreq;
+  const int64_t rem = now.QuadPart % kFreq;
+  return sec * 1'000'000LL + (rem * 1'000'000LL) / kFreq;
+}
+
 struct RawNalSpan {
   size_t nal_offset;
   size_t end;
@@ -94,18 +108,12 @@ void AppendStartCodeNal(std::vector<uint8_t>& dst, const std::vector<uint8_t>& n
   dst.insert(dst.end(), nal.begin(), nal.end());
 }
 
-bool IsUselessIpv4(const std::string& ip) {
-  if (ip.rfind("127.", 0) == 0 || ip.rfind("169.254.", 0) == 0 || ip == "0.0.0.0") return true;
-  if (ip.rfind("198.18.", 0) == 0 || ip.rfind("198.19.", 0) == 0) return true;
-  return false;
-}
-
 bool ContainsKeyNal(const uint8_t* data, size_t len, bool hevc) {
   if (!data || len < 5) return false;
-  for (size_t i = 0; i + 4 < len; ++i) {
+  for (size_t i = 0; i + 4 <= len; ++i) {
     size_t sc = 0;
     if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) sc = 3;
-    else if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) sc = 4;
+    else if (i + 4 < len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) sc = 4;
     if (sc == 0 || i + sc >= len) continue;
     uint8_t hdr = data[i + sc];
     if (hevc) {
@@ -129,30 +137,62 @@ std::vector<std::string> DecodeModifiers(uint8_t mask) {
   return mods;
 }
 
+bool SetCodecBool(ICodecAPI* api, const GUID& key, bool value) {
+  if (!api) return false;
+  VARIANT var{};
+  VariantInit(&var);
+  var.vt = VT_BOOL;
+  var.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
+  return SUCCEEDED(api->SetValue(&key, &var));
+}
+
+bool SetCodecU32(ICodecAPI* api, const GUID& key, uint32_t value) {
+  if (!api) return false;
+  VARIANT var{};
+  VariantInit(&var);
+  var.vt = VT_UI4;
+  var.ulVal = value;
+  return SUCCEEDED(api->SetValue(&key, &var));
+}
+
+void ApplyCodecRateProperties(ICodecAPI* api, int bps) {
+  if (!api) return;
+  const uint32_t bps_u32 = static_cast<uint32_t>(std::clamp(bps, 300'000, 65'000'000));
+  const uint32_t max_u32 = static_cast<uint32_t>(
+      std::min<int64_t>(65'000'000LL, (static_cast<int64_t>(bps_u32) * 5LL) / 4LL));
+  const uint32_t vbv_u32 = std::max<uint32_t>(65536u, bps_u32 / 8u);
+  SetCodecU32(api, CODECAPI_AVEncCommonMeanBitRate, bps_u32);
+  SetCodecU32(api, CODECAPI_AVEncCommonMaxBitRate, max_u32);
+  SetCodecU32(api, CODECAPI_AVEncCommonBufferSize, vbv_u32);
+}
+
 }  // namespace
 
 // ── RawMfEncoder ────────────────────────────────────────────────────────────
 
 bool NativeScreenSender::SupportsHardware444() {
-  MFT_REGISTER_TYPE_INFO in_info{MFMediaType_Video, MFVideoFormat_AYUV};
-  MFT_REGISTER_TYPE_INFO out_info{MFMediaType_Video, MFVideoFormat_HEVC};
-  IMFActivate** activates = nullptr;
-  UINT32 count = 0;
-  HRESULT hr = MFTEnumEx(
-      MFT_CATEGORY_VIDEO_ENCODER,
-      MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-      &in_info,
-      &out_info,
-      &activates,
-      &count);
-  bool found = SUCCEEDED(hr) && count > 0;
-  if (activates) {
-    for (UINT32 i = 0; i < count; ++i) {
-      if (activates[i]) activates[i]->Release();
+  static const bool kSupported = []() {
+    MFT_REGISTER_TYPE_INFO in_info{MFMediaType_Video, MFVideoFormat_AYUV};
+    MFT_REGISTER_TYPE_INFO out_info{MFMediaType_Video, MFVideoFormat_HEVC};
+    IMFActivate** activates = nullptr;
+    UINT32 count = 0;
+    HRESULT hr = MFTEnumEx(
+        MFT_CATEGORY_VIDEO_ENCODER,
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+        &in_info,
+        &out_info,
+        &activates,
+        &count);
+    bool found = SUCCEEDED(hr) && count > 0;
+    if (activates) {
+      for (UINT32 i = 0; i < count; ++i) {
+        if (activates[i]) activates[i]->Release();
+      }
+      CoTaskMemFree(activates);
     }
-    CoTaskMemFree(activates);
-  }
-  return found;
+    return found;
+  }();
+  return kSupported;
 }
 
 void NativeScreenSender::RawMfEncoder::Reset() {
@@ -181,6 +221,7 @@ void NativeScreenSender::RawMfEncoder::Reset() {
   cached_vps.clear();
   cached_sps.clear();
   cached_pps.clear();
+  pending_meta.Clear();
 }
 
 HRESULT NativeScreenSender::RawMfEncoder::GetAsyncEventWithTimeout(int timeout_ms, ComPtr<IMFMediaEvent>* out_ev) {
@@ -258,7 +299,8 @@ void NativeScreenSender::RawMfEncoder::CacheAndPrependParamSets(std::vector<uint
   }
 }
 
-bool NativeScreenSender::RawMfEncoder::DrainOutputSample(std::vector<uint8_t>* out_annex_b, bool force_key, bool* out_is_key) {
+bool NativeScreenSender::RawMfEncoder::DrainOutputSample(std::vector<EncodedFrameOutput>* out_frames) {
+  if (!out_frames) return false;
   for (int attempt = 0; attempt < 4; ++attempt) {
     MFT_OUTPUT_DATA_BUFFER out_data{};
     ComPtr<IMFSample> alloc_sample;
@@ -296,10 +338,15 @@ bool NativeScreenSender::RawMfEncoder::DrainOutputSample(std::vector<uint8_t>* o
       BYTE* ptr = nullptr;
       DWORD cur_len = 0;
       if (SUCCEEDED(out_buf->Lock(&ptr, nullptr, &cur_len)) && ptr && cur_len > 0) {
-        out_annex_b->assign(ptr, ptr + cur_len);
-        bool key = force_key || ContainsKeyNal(ptr, cur_len, hevc);
-        CacheAndPrependParamSets(out_annex_b, &key);
-        if (out_is_key) *out_is_key = key;
+        EncodedFrameOutput item{};
+        item.meta = pending_meta.PopOrDefault();
+        item.annex_b.assign(ptr, ptr + cur_len);
+        // Determine keyframe strictly from actual bitstream NALs (never OR current force_key
+        // onto a delayed async P-frame!).
+        bool key = ContainsKeyNal(ptr, cur_len, hevc);
+        CacheAndPrependParamSets(&item.annex_b, &key);
+        item.is_key = key;
+        out_frames->push_back(std::move(item));
         ok = true;
         out_buf->Unlock();
       }
@@ -389,40 +436,26 @@ bool NativeScreenSender::RawMfEncoder::Init(
       ComPtr<ICodecAPI> api;
       cand.As(&api);
       bool ltr_ok = false;
-      if (api) {
-        auto set_bool = [&](const GUID& k, bool v) {
-          VARIANT var{};
-          VariantInit(&var);
-          var.vt = VT_BOOL;
-          var.boolVal = v ? VARIANT_TRUE : VARIANT_FALSE;
-          return SUCCEEDED(api->SetValue(&k, &var));
-        };
-        auto set_u32 = [&](const GUID& k, uint32_t v) {
-          VARIANT var{};
-          VariantInit(&var);
-          var.vt = VT_UI4;
-          var.ulVal = v;
-          return SUCCEEDED(api->SetValue(&k, &var));
-        };
-        set_u32(CODECAPI_AVScenarioInfo, eAVScenarioInfo_DisplayRemoting);
-        set_bool(CODECAPI_AVLowLatencyMode, true);
-        if (!(att.hw && set_u32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_LowDelayVBR))) {
-          set_u32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
+      auto apply_low_latency_props = [&]() {
+        if (!api) return;
+        SetCodecU32(api.Get(), CODECAPI_AVScenarioInfo, eAVScenarioInfo_DisplayRemoting);
+        SetCodecBool(api.Get(), CODECAPI_AVLowLatencyMode, true);
+        if (!(att.hw && SetCodecU32(api.Get(), CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_LowDelayVBR))) {
+          SetCodecU32(api.Get(), CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
         }
-        uint32_t bps_u32 = static_cast<uint32_t>(std::max(300'000, target_bitrate));
-        set_u32(CODECAPI_AVEncCommonMeanBitRate, bps_u32);
-        set_u32(CODECAPI_AVEncCommonMaxBitRate, std::min<uint32_t>(65'000'000u, bps_u32 * 5 / 4));
-        set_u32(CODECAPI_AVEncCommonBufferSize, std::max<uint32_t>(65536u, bps_u32 / 8));
-        set_u32(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-        set_u32(CODECAPI_AVEncVideoMaxNumRefFrame, 2);
-        set_u32(CODECAPI_AVEncMPVGOPSize, 0xFFFFFFFFu);
-        set_u32(CODECAPI_AVEncCommonQualityVsSpeed, 0);
-        if (want_ltr) {
+        ApplyCodecRateProperties(api.Get(), target_bitrate);
+        SetCodecU32(api.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+        SetCodecU32(api.Get(), CODECAPI_AVEncVideoMaxNumRefFrame, 2);
+        SetCodecU32(api.Get(), CODECAPI_AVEncMPVGOPSize, 0xFFFFFFFFu);
+        SetCodecU32(api.Get(), CODECAPI_AVEncCommonQualityVsSpeed, 0);
+        if (want_ltr && !ltr_ok) {
           // Request 2 Long-Term Reference slots + Trust-Until mode (bit 16 = 1), falling back to 2u.
-          ltr_ok = set_u32(CODECAPI_AVEncVideoLTRBufferControl, (1u << 16) | 2u) ||
-                   set_u32(CODECAPI_AVEncVideoLTRBufferControl, 2u);
+          ltr_ok = SetCodecU32(api.Get(), CODECAPI_AVEncVideoLTRBufferControl, (1u << 16) | 2u) ||
+                   SetCodecU32(api.Get(), CODECAPI_AVEncVideoLTRBufferControl, 2u);
         }
-      }
+      };
+
+      apply_low_latency_props();
 
       ComPtr<IMFMediaType> out_type;
       if (FAILED(MFCreateMediaType(&out_type))) {
@@ -431,7 +464,7 @@ bool NativeScreenSender::RawMfEncoder::Init(
       }
       out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
       out_type->SetGUID(MF_MT_SUBTYPE, out_sub);
-      out_type->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(std::max(300'000, target_bitrate)));
+      out_type->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(std::clamp(target_bitrate, 300'000, 65'000'000)));
       MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(w), static_cast<UINT32>(h));
       MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(std::max(1, target_fps)), 1);
       MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
@@ -479,6 +512,11 @@ bool NativeScreenSender::RawMfEncoder::Init(
         continue;
       }
 
+      // Re-apply low-latency, 0-B-frame, GOP, and VBV properties AFTER SetOutputType/SetInputType
+      // (matching mf_encoder.cpp:435-446; required by Intel QSV & AMD AMF so drivers do not revert
+      // to multi-frame lookahead and B-frames!).
+      apply_low_latency_props();
+
       MFT_OUTPUT_STREAM_INFO osi{};
       cand->GetOutputStreamInfo(0, &osi);
       cand->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -498,7 +536,8 @@ bool NativeScreenSender::RawMfEncoder::Init(
       width = w;
       height = h;
       fps = target_fps;
-      bitrate_bps = target_bitrate;
+      bitrate_bps = std::clamp(target_bitrate, 300'000, 65'000'000);
+      pending_meta.Clear();
     }
 
     for (UINT32 i = 0; i < count; ++i) {
@@ -514,49 +553,30 @@ void NativeScreenSender::RawMfEncoder::SetBitrate(int bps) {
   bps = std::clamp(bps, 300'000, 65'000'000);
   if (!codec_api || std::abs(bps - bitrate_bps) * 10 < std::max(1, bitrate_bps)) return;
   bitrate_bps = bps;
-  VARIANT var{};
-  VariantInit(&var);
-  var.vt = VT_UI4;
-  var.ulVal = static_cast<uint32_t>(bps);
-  codec_api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var);
+  // Update MeanBitRate, MaxBitRate, AND VBV BufferSize together (preventing stale 25 Mbps caps).
+  ApplyCodecRateProperties(codec_api.Get(), bps);
 }
 
 bool NativeScreenSender::RawMfEncoder::EncodeTexture(
     D3DContext* d3d,
     ID3D11Texture2D* tex,
-    bool force_key,
-    bool mark_ltr,
-    uint32_t mark_ltr_slot,
-    bool use_ltr_refresh,
+    const linkshell::native_core::PendingFrameMeta& input_meta,
     uint32_t use_ltr_slot,
-    std::vector<uint8_t>* out_annex_b,
-    bool* out_is_key) {
-  if (!mft || !tex || !out_annex_b) return false;
+    std::vector<EncodedFrameOutput>* out_frames) {
+  if (!mft || !tex || !out_frames) return false;
 
   if (codec_api) {
-    if (force_key) {
-      VARIANT var{};
-      VariantInit(&var);
-      var.vt = VT_UI4;
-      var.ulVal = 1;
-      codec_api->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &var);
+    if (input_meta.force_key) {
+      SetCodecU32(codec_api.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
     }
     // Always apply LTR marking even on keyframes so the IDR itself becomes a confirmed LTR anchor!
     if (ltr_enabled) {
-      if (!force_key && use_ltr_refresh) {
-        VARIANT var{};
-        VariantInit(&var);
-        var.vt = VT_UI4;
+      if (!input_meta.force_key && input_meta.use_ltr_refresh) {
         // Bits [0..15]: allowed LTR slot bitmap; bit 16 = 1 restricts subsequent frames from older STRs.
-        var.ulVal = (1u << 16) | (1u << (use_ltr_slot & 1u));
-        codec_api->SetValue(&CODECAPI_AVEncVideoUseLTRFrame, &var);
+        SetCodecU32(codec_api.Get(), CODECAPI_AVEncVideoUseLTRFrame, (1u << 16) | (1u << (use_ltr_slot & 1u)));
       }
-      if (mark_ltr) {
-        VARIANT var{};
-        VariantInit(&var);
-        var.vt = VT_UI4;
-        var.ulVal = mark_ltr_slot & 1u;
-        codec_api->SetValue(&CODECAPI_AVEncVideoMarkLTRFrame, &var);
+      if (input_meta.mark_ltr) {
+        SetCodecU32(codec_api.Get(), CODECAPI_AVEncVideoMarkLTRFrame, input_meta.mark_ltr_slot & 1u);
       }
     }
   }
@@ -612,42 +632,46 @@ bool NativeScreenSender::RawMfEncoder::EncodeTexture(
   if (is_async) {
     for (int tries = 0; tries < 32 && pending_need_input <= 0; ++tries) {
       ComPtr<IMFMediaEvent> ev;
-      if (FAILED(GetAsyncEventWithTimeout(1000, &ev)) || !ev) return false;
+      if (FAILED(GetAsyncEventWithTimeout(500, &ev)) || !ev) return !out_frames->empty();
       MediaEventType et = MEUnknown;
       ev->GetType(&et);
       if (et == METransformNeedInput) {
         pending_need_input += 1;
       } else if (et == METransformHaveOutput) {
-        std::vector<uint8_t> discard;
-        DrainOutputSample(&discard, false, nullptr);
+        // Capture delayed FIFO output instead of discarding it!
+        DrainOutputSample(out_frames);
       } else if (et == MEError) {
-        return false;
+        return !out_frames->empty();
       }
     }
-    if (pending_need_input <= 0) return false;
+    if (pending_need_input <= 0) return !out_frames->empty();
     pending_need_input -= 1;
-    if (FAILED(mft->ProcessInput(0, sample.Get(), 0))) return false;
+    if (FAILED(mft->ProcessInput(0, sample.Get(), 0))) return !out_frames->empty();
+    pending_meta.Push(input_meta);
 
     for (int tries = 0; tries < 16; ++tries) {
       ComPtr<IMFMediaEvent> ev;
-      if (FAILED(GetAsyncEventWithTimeout(1000, &ev)) || !ev) return false;
+      if (FAILED(GetAsyncEventWithTimeout(500, &ev)) || !ev) break;
       MediaEventType et = MEUnknown;
       ev->GetType(&et);
       if (et == METransformHaveOutput) {
-        return DrainOutputSample(out_annex_b, force_key, out_is_key);
+        DrainOutputSample(out_frames);
+        break;
       } else if (et == METransformNeedInput) {
         pending_need_input += 1;
-        // 1-frame pipeline prime on very first frame: caller continues smoothly on next frame.
-        return false;
+        // 1-frame pipeline prime on very first frame: input_meta remains at front of FIFO
+        // so frame #1's keyframe + LTR metadata matches when output arrives on the next call!
+        break;
       } else if (et == MEError) {
-        return false;
+        break;
       }
     }
-    return false;
+    return !out_frames->empty();
   }
 
   if (FAILED(mft->ProcessInput(0, sample.Get(), 0))) return false;
-  return DrainOutputSample(out_annex_b, force_key, out_is_key);
+  pending_meta.Push(input_meta);
+  return DrainOutputSample(out_frames);
 }
 
 // ── NativeScreenSender ──────────────────────────────────────────────────────
@@ -663,37 +687,37 @@ NativeScreenSender::~NativeScreenSender() {
 }
 
 std::string NativeScreenSender::LocalCandidateIPsCsv() {
-  ULONG size = 16 * 1024;
+  ULONG size = 32 * 1024;
   std::vector<uint8_t> buf(size);
   auto* addrs = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
-  ULONG rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, addrs, &size);
-  if (rc == ERROR_BUFFER_OVERFLOW) {
+  const ULONG flags =
+      GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
+  ULONG rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &size);
+  if (rc == ERROR_BUFFER_OVERFLOW && size > 0 && size <= 4 * 1024 * 1024) {
     buf.resize(size);
     addrs = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
-    rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, addrs, &size);
+    rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &size);
   }
   if (rc != NO_ERROR) return "127.0.0.1";
 
-  std::vector<std::string> ips;
+  std::vector<linkshell::native_core::CandidateIpEntry> entries;
   for (auto* a = addrs; a; a = a->Next) {
     if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+    const bool is_tunnel = (a->IfType == IF_TYPE_TUNNEL);
+    const bool has_gw = (a->FirstGatewayAddress != nullptr);
+    const std::string friendly = a->FriendlyName ? WideToUtf8(a->FriendlyName) : std::string{};
+    const std::string desc = a->Description ? WideToUtf8(a->Description) : std::string{};
     for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
       if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
       char str[INET_ADDRSTRLEN] = {};
       auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
       if (!inet_ntop(AF_INET, &sin->sin_addr, str, sizeof(str))) continue;
-      std::string ip(str);
-      if (IsUselessIpv4(ip)) continue;
-      if (std::find(ips.begin(), ips.end(), ip) == ips.end()) ips.push_back(ip);
+      entries.push_back({std::string(str), friendly, desc, is_tunnel, has_gw});
     }
   }
-  if (ips.empty()) return "127.0.0.1";
-  std::string csv;
-  for (size_t i = 0; i < ips.size(); ++i) {
-    if (i > 0) csv.push_back(',');
-    csv += ips[i];
-  }
-  return csv;
+  auto selected = linkshell::native_core::SelectCandidateIPs(entries, 8);
+  if (selected.empty()) return "127.0.0.1";
+  return linkshell::native_core::JoinCandidateIPsCsv(selected);
 }
 
 bool NativeScreenSender::Open(const json& msg) {
@@ -732,11 +756,20 @@ bool NativeScreenSender::Open(const json& msg) {
 
   LsTransportCallbacks cbs{};
   cbs.on_state_changed = &NativeScreenSender::OnTransportState;
+  cbs.on_encoder_advice = &NativeScreenSender::OnEncoderAdvice;
   cbs.on_pointer_event = &NativeScreenSender::OnPointerEvent;
   cbs.on_input_event = &NativeScreenSender::OnInputEvent;
 
+  // Start dedicated off-I/O-thread input thread BEFORE creating transport so incoming UDP
+  // input callbacks never invoke SendInput synchronously on the Rust UDP I/O thread.
+  input_running_.store(true);
+  input_thread_ = std::thread(&NativeScreenSender::InputThreadMain, this);
+
   LsTransport* tr = ls_transport_create_sender(&cfg, &cbs, this);
   if (!tr) {
+    input_running_.store(false);
+    input_cv_.notify_all();
+    if (input_thread_.joinable()) input_thread_.join();
     Emit({{"t", "native.state"}, {"state", "failed"}, {"reason", "native_udp_init_failed"}});
     return false;
   }
@@ -745,6 +778,9 @@ bool NativeScreenSender::Open(const json& msg) {
   int32_t offer_len = ls_transport_sender_local_offer_json(tr, offer_buf, sizeof(offer_buf));
   if (offer_len <= 0) {
     ls_transport_destroy(tr);
+    input_running_.store(false);
+    input_cv_.notify_all();
+    if (input_thread_.joinable()) input_thread_.join();
     Emit({{"t", "native.state"}, {"state", "failed"}, {"reason", "native_offer_failed"}});
     return false;
   }
@@ -819,6 +855,8 @@ void NativeScreenSender::HandleConfigure(const json& msg) {
     encoder_reinit_needed_ = true;
     force_next_key_ = true;
   }
+  capture_wake_cv_.notify_one();
+
   input_.SetDisplay(*found);
   input_.SetSuspended(req_paused);
   if (req_gen.has_value()) input_.SetGeneration(req_gen);
@@ -869,19 +907,34 @@ void NativeScreenSender::Close() {
   if (closed_.exchange(true)) return;
   running_.store(false);
   connected_.store(false);
+  capture_wake_cv_.notify_all();
   if (audio_) {
     audio_->Stop();
     audio_.reset();
   }
   if (capture_thread_.joinable()) capture_thread_.join();
   if (aux_thread_.joinable()) aux_thread_.join();
+
+  // Destroy transport outside transport_mu_ so in-flight callbacks cannot deadlock during teardown.
+  LsTransport* tr = nullptr;
   {
     std::lock_guard<std::mutex> lock(transport_mu_);
-    if (transport_) {
-      ls_transport_destroy(transport_);
-      transport_ = nullptr;
-    }
+    tr = transport_;
+    transport_ = nullptr;
   }
+  if (tr) {
+    ls_transport_destroy(tr);
+  }
+
+  // Now no transport input callbacks can fire; stop and join the dedicated input thread.
+  {
+    std::lock_guard<std::mutex> lock(input_mu_);
+    input_running_.store(false);
+    input_queue_.clear();
+  }
+  input_cv_.notify_all();
+  if (input_thread_.joinable()) input_thread_.join();
+
   input_.ReleaseAll();
   awake_.reset();
 }
@@ -890,6 +943,7 @@ void NativeScreenSender::OnTransportState(uint32_t state, uint32_t rtt_us, uint8
   auto* self = static_cast<NativeScreenSender*>(user_data);
   if (!self || self->closed_.load()) return;
 
+  self->last_rtt_us_.store(rtt_us);
   const char* name = "idle";
   switch (state) {
     case LS_STATE_CONNECTING: name = "connecting"; break;
@@ -901,8 +955,11 @@ void NativeScreenSender::OnTransportState(uint32_t state, uint32_t rtt_us, uint8
 
   if (state == LS_STATE_CONNECTED) {
     self->connected_.store(true);
-    std::lock_guard<std::mutex> lock(self->cfg_mu_);
-    self->force_next_key_ = true;
+    {
+      std::lock_guard<std::mutex> lock(self->cfg_mu_);
+      self->force_next_key_ = true;
+    }
+    self->capture_wake_cv_.notify_one();
   } else if (state == LS_STATE_FAILED || state == LS_STATE_DISCONNECTED) {
     self->connected_.store(false);
   }
@@ -915,27 +972,86 @@ void NativeScreenSender::OnTransportState(uint32_t state, uint32_t rtt_us, uint8
   });
 }
 
+void NativeScreenSender::OnEncoderAdvice(const LsEncoderAdvice* advice, void* user_data) {
+  auto* self = static_cast<NativeScreenSender*>(user_data);
+  if (!self || self->closed_.load() || !advice) return;
+  if (advice->request_keyframe != 0 || advice->request_ltr_refresh != 0) {
+    self->urgent_recovery_requested_.store(true);
+    self->capture_wake_cv_.notify_one();
+  }
+}
+
+// Runs on the Rust UDP I/O thread: enqueue onto dedicated input_thread_ immediately so
+// Win32 SendInput / service pipe writes never stall UDP packet I/O.
 void NativeScreenSender::OnPointerEvent(
     uint32_t generation,
     uint32_t seq,
     uint16_t x_u16,
     uint16_t y_u16,
     uint8_t,
-    uint8_t,
-    int16_t,
-    int16_t,
-    uint8_t,
+    uint8_t mods_mask,
+    int16_t scroll_dx,
+    int16_t scroll_dy,
+    uint8_t flags,
     void* user_data) {
   auto* self = static_cast<NativeScreenSender*>(user_data);
   if (!self || self->closed_.load()) return;
-  json ev = {
-      {"t", "move"},
-      {"x", static_cast<double>(x_u16) / 65535.0},
-      {"y", static_cast<double>(y_u16) / 65535.0},
-      {"i", seq},
-      {"screenGeneration", generation},
-  };
-  self->input_.HandleEvent(ev, true);
+
+  const double nx = static_cast<double>(x_u16) / 65535.0;
+  const double ny = static_cast<double>(y_u16) / 65535.0;
+  const bool has_scroll = ((flags & LS_POINTER_FLAG_HAS_SCROLL) != 0) || scroll_dx != 0 || scroll_dy != 0;
+
+  QueuedInputItem item{};
+  item.is_lossy_pointer = true;
+  item.generation = generation;
+  if (has_scroll) {
+    item.is_pure_move = false;
+    item.event = {
+        {"t", "scroll"},
+        {"x", nx},
+        {"y", ny},
+        {"dx", linkshell::native_core::DecodeScrollFromI16(scroll_dx)},
+        {"dy", linkshell::native_core::DecodeScrollFromI16(scroll_dy)},
+        {"i", seq},
+        {"screenGeneration", generation},
+    };
+    auto mods = DecodeModifiers(mods_mask);
+    if (!mods.empty()) item.event["m"] = std::move(mods);
+  } else {
+    item.is_pure_move = true;
+    item.event = {
+        {"t", "move"},
+        {"x", nx},
+        {"y", ny},
+        {"i", seq},
+        {"screenGeneration", generation},
+    };
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(self->input_mu_);
+    if (!self->input_running_.load()) return;
+    if (item.is_pure_move && !self->input_queue_.empty() &&
+        self->input_queue_.back().is_pure_move &&
+        self->input_queue_.back().generation == generation) {
+      // Latest-state coalescing for replaceable pointer moves.
+      self->input_queue_.back() = std::move(item);
+    } else {
+      if (self->input_queue_.size() >= 256) {
+        // Shed oldest lossy pointer event first so reliable key/click events are preserved.
+        auto it = std::find_if(self->input_queue_.begin(), self->input_queue_.end(), [](const QueuedInputItem& q) {
+          return q.is_lossy_pointer;
+        });
+        if (it != self->input_queue_.end()) {
+          self->input_queue_.erase(it);
+        } else {
+          self->input_queue_.pop_front();
+        }
+      }
+      self->input_queue_.push_back(std::move(item));
+    }
+  }
+  self->input_cv_.notify_one();
 }
 
 std::optional<json> NativeScreenSender::UnpackCompactInput(
@@ -947,18 +1063,23 @@ std::optional<json> NativeScreenSender::UnpackCompactInput(
   switch (kind) {
     case LS_INPUT_MOUSE_DOWN:
     case LS_INPUT_MOUSE_UP: {
-      if (!payload || len < 3) return std::nullopt;
-      const char* btn = payload[0] == 1 ? "left" : payload[0] == 2 ? "right" : payload[0] == 3 ? "middle" : nullptr;
+      linkshell::native_core::ClickPayload click{};
+      if (!linkshell::native_core::UnpackClickPayload(payload, len, &click)) return std::nullopt;
+      const char* btn = click.button == 1 ? "left" : click.button == 2 ? "right" : click.button == 3 ? "middle" : nullptr;
       if (!btn) return std::nullopt;
       json ev = {
           {"t", kind == LS_INPUT_MOUSE_DOWN ? "down" : "up"},
           {"b", btn},
-          {"n", std::clamp<int>(payload[1], 1, 3)},
+          {"n", static_cast<int>(click.clicks)},
           {"i", seq},
           {"screenGeneration", generation},
       };
-      auto mods = DecodeModifiers(payload[2]);
-      if (!mods.empty()) ev["m"] = mods;
+      if (click.has_coords) {
+        ev["x"] = static_cast<double>(click.x_u16) / 65535.0;
+        ev["y"] = static_cast<double>(click.y_u16) / 65535.0;
+      }
+      auto mods = DecodeModifiers(click.mods);
+      if (!mods.empty()) ev["m"] = std::move(mods);
       return ev;
     }
     case LS_INPUT_SCROLL: {
@@ -967,13 +1088,13 @@ std::optional<json> NativeScreenSender::UnpackCompactInput(
       int16_t dyi = static_cast<int16_t>((static_cast<uint16_t>(payload[2]) << 8) | payload[3]);
       json ev = {
           {"t", "scroll"},
-          {"dx", static_cast<double>(dxi) / 10.0},
-          {"dy", static_cast<double>(dyi) / 10.0},
+          {"dx", linkshell::native_core::DecodeScrollFromI16(dxi)},
+          {"dy", linkshell::native_core::DecodeScrollFromI16(dyi)},
           {"i", seq},
           {"screenGeneration", generation},
       };
       auto mods = DecodeModifiers(payload[4]);
-      if (!mods.empty()) ev["m"] = mods;
+      if (!mods.empty()) ev["m"] = std::move(mods);
       return ev;
     }
     case LS_INPUT_KEY_DOWN:
@@ -994,7 +1115,7 @@ std::optional<json> NativeScreenSender::UnpackCompactInput(
       std::string key(reinterpret_cast<const char*>(payload + 1), len - 1);
       json ev = {{"t", "key"}, {"k", key}, {"i", seq}, {"screenGeneration", generation}};
       auto mods = DecodeModifiers(payload[0]);
-      if (!mods.empty()) ev["m"] = mods;
+      if (!mods.empty()) ev["m"] = std::move(mods);
       return ev;
     }
     case LS_INPUT_TEXT: {
@@ -1026,11 +1147,52 @@ void NativeScreenSender::OnInputEvent(
   if (!self || self->closed_.load()) return;
   auto ev = UnpackCompactInput(generation, seq, kind, payload, len);
   if (!ev.has_value()) return;
-  if (ev->value("t", std::string{}) == "releaseAll") {
-    self->input_.ReleaseAll();
-    return;
+
+  QueuedInputItem item{};
+  item.is_release_all = (ev->value("t", std::string{}) == "releaseAll");
+  item.is_lossy_pointer = false;
+  item.is_pure_move = false;
+  item.generation = generation;
+  item.event = std::move(*ev);
+
+  {
+    std::lock_guard<std::mutex> lock(self->input_mu_);
+    if (!self->input_running_.load()) return;
+    if (item.is_release_all) {
+      self->input_queue_.clear();
+    } else if (self->input_queue_.size() >= 256) {
+      auto it = std::find_if(self->input_queue_.begin(), self->input_queue_.end(), [](const QueuedInputItem& q) {
+        return q.is_lossy_pointer;
+      });
+      if (it != self->input_queue_.end()) {
+        self->input_queue_.erase(it);
+      } else {
+        self->input_queue_.pop_front();
+      }
+    }
+    self->input_queue_.push_back(std::move(item));
   }
-  self->input_.HandleEvent(*ev, false);
+  self->input_cv_.notify_one();
+}
+
+void NativeScreenSender::InputThreadMain() {
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+  while (true) {
+    QueuedInputItem item{};
+    {
+      std::unique_lock<std::mutex> lock(input_mu_);
+      input_cv_.wait(lock, [this]() { return !input_running_.load() || !input_queue_.empty(); });
+      if (!input_running_.load() && input_queue_.empty()) break;
+      if (input_queue_.empty()) continue;
+      item = std::move(input_queue_.front());
+      input_queue_.pop_front();
+    }
+    if (item.is_release_all) {
+      input_.ReleaseAll();
+    } else {
+      input_.HandleEvent(item.event, item.is_lossy_pointer);
+    }
+  }
 }
 
 void NativeScreenSender::CaptureThreadMain() {
@@ -1040,23 +1202,35 @@ void NativeScreenSender::CaptureThreadMain() {
   DxgiDuplicationCapturer dxgi(d3d_);
   GdiAndSecureCapturer gdi;
   RawMfEncoder encoder;
+  linkshell::native_core::FrameRateCapper fps_capper;
   int opened_screen = -1;
   bool dxgi_open = false;
-  std::vector<uint8_t> annex_b;
-  ComPtr<ID3D11Texture2D> last_nv12_tex;
+  bool using_secure = false;
+  std::vector<uint8_t> secure_bgra;
+  std::vector<EncodedFrameOutput> encoded_outputs;
+  D3DContext::PooledNv12 last_nv12_slot{};
   int last_out_w = 0;
   int last_out_h = 0;
   uint32_t ltr_slot_tokens[2] = {0, 0};
   uint32_t confirmed_ltr_slot = 0;
   bool has_confirmed_ltr = false;
+  int64_t last_recovery_tx_us = 0;
+
+  auto release_last_slot = [&]() {
+    if (last_nv12_slot.texture && d3d_) {
+      d3d_->ReleaseNv12(std::move(last_nv12_slot));
+    }
+    last_nv12_slot = {};
+    last_out_w = 0;
+    last_out_h = 0;
+  };
 
   while (running_.load()) {
     DisplayInfo disp{};
     int max_w = 1920;
-    int target_fps = 60;
+    int req_fps = 60;
     bool paused = false;
     bool use_hevc = true;
-    bool use_444 = false;
     bool use_ltr = true;
     bool reinit_enc = false;
     bool force_key = false;
@@ -1064,10 +1238,9 @@ void NativeScreenSender::CaptureThreadMain() {
       std::lock_guard<std::mutex> lock(cfg_mu_);
       disp = display_;
       max_w = max_width_;
-      target_fps = max_fps_;
+      req_fps = max_fps_;
       paused = paused_;
       use_hevc = want_hevc_ && peer_hevc_;
-      use_444 = use_hevc && chroma_pref_ != "420" && peer_444_ && SupportsHardware444();
       use_ltr = peer_ltr_;
       reinit_enc = encoder_reinit_needed_;
       encoder_reinit_needed_ = false;
@@ -1075,82 +1248,182 @@ void NativeScreenSender::CaptureThreadMain() {
     }
 
     if (paused || !connected_.load()) {
-      Sleep(10);
+      std::unique_lock<std::mutex> wlock(capture_wake_mu_);
+      capture_wake_cv_.wait_for(wlock, std::chrono::milliseconds(10));
       continue;
     }
 
-    if (opened_screen != disp.screen || !dxgi_open) {
-      dxgi.Close();
-      dxgi_open = dxgi.Open(disp, nullptr);
-      opened_screen = disp.screen;
-      last_nv12_tex.Reset();
+    // Clamp target_fps to both viewer's max_fps_ and monitor refresh rate so 60Hz hosts aren't
+    // bitrate-starved and 144Hz/240Hz monitors honor max_fps_ via QPC pacing.
+    const int target_fps = std::clamp(
+        disp.refresh_hz > 0 ? std::min(req_fps, disp.refresh_hz) : req_fps,
+        1,
+        tuning::kMaxFps);
+
+    const int out_w = std::min(max_w, std::max(2, disp.width)) & ~1;
+    const int out_h =
+        std::max(2, static_cast<int>(std::lround(static_cast<double>(out_w) * disp.height / std::max(1, disp.width)))) & ~1;
+
+    // Precise QPC frame-rate pacing: wait until next frame slot BEFORE acquiring DXGI so high-Hz
+    // monitors (144/240Hz) coalesce intermediate frames in the OS without burning GPU/encoder work,
+    // while waking immediately on urgent recovery requests.
+    const bool urgent_now = force_key || urgent_recovery_requested_.load();
+    if (!urgent_now) {
+      const int64_t rem_us = fps_capper.RemainingWaitUs(QpcNowMicros(), target_fps);
+      if (rem_us > 0) {
+        std::unique_lock<std::mutex> wlock(capture_wake_mu_);
+        capture_wake_cv_.wait_for(wlock, std::chrono::microseconds(rem_us), [this]() {
+          return !running_.load() || urgent_recovery_requested_.load();
+        });
+        if (!running_.load()) break;
+      }
     }
 
-    int out_w = std::min(max_w, std::max(2, disp.width)) & ~1;
-    int out_h = std::max(2, static_cast<int>(std::lround(static_cast<double>(out_w) * disp.height / std::max(1, disp.width)))) & ~1;
+    // Handle UAC / Lock Screen Secure Desktop transitions via LinkShellScreenService pipe.
+    const bool default_desk = IsDefaultDesktopActive();
+    if (!default_desk && !using_secure) {
+      dxgi.Close();
+      dxgi_open = false;
+      if (gdi.OpenSecurePipe(disp.screen, out_w, out_h, std::min(30, target_fps))) {
+        using_secure = true;
+        if (ipc_) ipc_->Log("native sender switched to LinkShellScreenService secure desktop capture (UAC/Lock Screen)");
+      } else {
+        std::unique_lock<std::mutex> wlock(capture_wake_mu_);
+        capture_wake_cv_.wait_for(wlock, std::chrono::milliseconds(100));
+        continue;
+      }
+    } else if (default_desk && using_secure) {
+      gdi.CloseSecurePipe();
+      using_secure = false;
+      dxgi_open = false;
+      opened_screen = -1;
+      if (auto refreshed = FindDisplay(disp.screen)) {
+        disp = *refreshed;
+        std::lock_guard<std::mutex> lock(cfg_mu_);
+        display_ = disp;
+      }
+      if (ipc_) ipc_->Log("native sender returned from secure desktop; resuming DXGI capture");
+    }
 
     ComPtr<ID3D11Texture2D> gpu_frame;
     int cap_w = 0, cap_h = 0;
     uint8_t dirty_pct = 100;
-    int wait_ms = std::max(4, 1000 / std::max(1, target_fps));
+    const int wait_ms = std::clamp(1000 / std::max(1, target_fps), 4, 33);
     bool timed_out = false;
+    bool got_secure_frame = false;
 
-    if (dxgi_open) {
-      HRESULT hr = dxgi.Acquire(wait_ms, &gpu_frame, &cap_w, &cap_h, &dirty_pct);
-      if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        timed_out = true;
-        dirty_pct = 0;
-      } else if (FAILED(hr)) {
-        dxgi_open = false;
+    if (using_secure) {
+      int sw = 0, sh = 0;
+      if (gdi.ReadSecureFrame(&secure_bgra, &sw, &sh) && !secure_bgra.empty()) {
+        cap_w = sw;
+        cap_h = sh;
+        dirty_pct = 100;
+        got_secure_frame = true;
+      } else {
+        using_secure = false;
+        gdi.CloseSecurePipe();
+        std::unique_lock<std::mutex> wlock(capture_wake_mu_);
+        capture_wake_cv_.wait_for(wlock, std::chrono::milliseconds(100));
+        continue;
+      }
+    } else {
+      if (opened_screen != disp.screen || !dxgi_open) {
+        dxgi.Close();
+        dxgi_open = dxgi.Open(disp, nullptr);
+        opened_screen = disp.screen;
+        release_last_slot();
+        fps_capper.Reset();
+      }
+      if (dxgi_open) {
+        HRESULT hr = dxgi.Acquire(wait_ms, &gpu_frame, &cap_w, &cap_h, &dirty_pct);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+          timed_out = true;
+          dirty_pct = 0;
+        } else if (FAILED(hr)) {
+          dxgi_open = false;
+        }
       }
     }
 
     // Query transport advice BEFORE skipping idle timeouts so packet loss on a still desktop
-    // immediately triggers an LTR refresh or IDR using the cached GPU texture instead of freezing!
+    // immediately triggers an LTR refresh or IDR using the cached pooled GPU texture!
+    urgent_recovery_requested_.store(false);
     LsEncoderAdvice advice{};
     {
       std::lock_guard<std::mutex> lock(transport_mu_);
       if (!transport_ || ls_transport_query_encoder_advice(transport_, dirty_pct, &advice) != 0) continue;
     }
 
-    bool need_key = force_key || (advice.request_keyframe != 0);
-    bool need_ltr_refresh = !need_key && (advice.request_ltr_refresh != 0) && use_ltr;
+    const int64_t now_qpc_us = QpcNowMicros();
+    const int64_t recovery_cooldown_us = std::max<int64_t>(120'000, static_cast<int64_t>(last_rtt_us_.load()) * 2);
+    const bool recovery_allowed = (now_qpc_us - last_recovery_tx_us) >= recovery_cooldown_us;
+
+    bool need_key = force_key || (advice.request_keyframe != 0 && recovery_allowed);
+    bool need_ltr_refresh = !need_key && (advice.request_ltr_refresh != 0 && recovery_allowed) && use_ltr;
     if (timed_out && !need_key && !need_ltr_refresh) {
       continue;
     }
 
-    ComPtr<ID3D11Texture2D> nv12_tex;
-    if (gpu_frame) {
-      nv12_tex = d3d_->ConvertBgraToNv12(gpu_frame.Get(), cap_w, cap_h, out_w, out_h);
-      if (nv12_tex) {
-        last_nv12_tex = nv12_tex;
-        last_out_w = out_w;
-        last_out_h = out_h;
+    // Enforce QPC frame-rate cap on non-urgent frames.
+    if (!fps_capper.TryConsume(now_qpc_us, target_fps, need_key || need_ltr_refresh)) {
+      continue;
+    }
+
+    // Acquire a pooled NV12 slot (zero per-frame D3D11 texture/view allocations!) or reuse last_nv12_slot on idle recovery.
+    D3DContext::PooledNv12 current_slot{};
+    ID3D11Texture2D* encode_tex = nullptr;
+    bool using_fresh_slot = false;
+
+    if (got_secure_frame) {
+      if (d3d_->UploadBgraToNv12Slot(
+              secure_bgra.data(), cap_w, cap_h, cap_w * 4, out_w, out_h, false, 0, 0, &current_slot) &&
+          current_slot.texture) {
+        encode_tex = current_slot.texture.Get();
+        using_fresh_slot = true;
       }
-    } else if (timed_out && last_nv12_tex && last_out_w == out_w && last_out_h == out_h) {
-      nv12_tex = last_nv12_tex;
+    } else if (gpu_frame) {
+      if (d3d_->ConvertBgraToNv12Slot(
+              gpu_frame.Get(), cap_w, cap_h, out_w, out_h, false, 0, 0, &current_slot) &&
+          current_slot.texture) {
+        encode_tex = current_slot.texture.Get();
+        using_fresh_slot = true;
+      }
+    } else if (timed_out && last_nv12_slot.texture && last_out_w == out_w && last_out_h == out_h) {
+      encode_tex = last_nv12_slot.texture.Get();
     } else {
       const uint8_t* ptr = nullptr;
       int gw = 0, gh = 0;
       if (gdi.CaptureGdiDirect(disp.bounds, &ptr, &gw, &gh) && ptr) {
-        nv12_tex = d3d_->UploadBgraToNv12(ptr, gw, gh, gw * 4, out_w, out_h);
-        if (nv12_tex) {
-          last_nv12_tex = nv12_tex;
-          last_out_w = out_w;
-          last_out_h = out_h;
+        if (d3d_->UploadBgraToNv12Slot(ptr, gw, gh, gw * 4, out_w, out_h, false, 0, 0, &current_slot) &&
+            current_slot.texture) {
+          encode_tex = current_slot.texture.Get();
+          using_fresh_slot = true;
+          dirty_pct = 100;
         }
-        dirty_pct = 100;
       } else {
-        Sleep(wait_ms);
+        std::unique_lock<std::mutex> wlock(capture_wake_mu_);
+        capture_wake_cv_.wait_for(wlock, std::chrono::milliseconds(wait_ms));
         continue;
       }
     }
-    if (!nv12_tex) continue;
 
-    if (!advice.admit_frame && !need_key && !need_ltr_refresh) continue;
+    if (!encode_tex) {
+      if (using_fresh_slot) d3d_->ReleaseNv12(std::move(current_slot));
+      continue;
+    }
 
-    if (reinit_enc || !encoder.mft || encoder.width != out_w || encoder.height != out_h) {
-      // Currently NV12 zero-copy texture feeds hardware MFT; AYUV 4:4:4 falls back seamlessly if input format differs.
+    if (!advice.admit_frame && !need_key && !need_ltr_refresh) {
+      if (using_fresh_slot) {
+        // Keep the newest surface cached for any imminent idle recovery while recycling the previous slot.
+        release_last_slot();
+        last_nv12_slot = std::move(current_slot);
+        last_out_w = out_w;
+        last_out_h = out_h;
+      }
+      continue;
+    }
+
+    if (reinit_enc || !encoder.mft || encoder.width != out_w || encoder.height != out_h || encoder.fps != target_fps) {
       encoder.Init(d3d_.get(), out_w, out_h, target_fps, static_cast<int>(advice.target_bitrate_bps), use_hevc, false, use_ltr);
       has_confirmed_ltr = false;
       ltr_slot_tokens[0] = 0;
@@ -1158,7 +1431,10 @@ void NativeScreenSender::CaptureThreadMain() {
       need_key = true;
       need_ltr_refresh = false;
     }
-    if (!encoder.mft) continue;
+    if (!encoder.mft) {
+      if (using_fresh_slot) d3d_->ReleaseNv12(std::move(current_slot));
+      continue;
+    }
 
     encoder.SetBitrate(static_cast<int>(advice.target_bitrate_bps));
     if (advice.has_acked_ltr != 0 && advice.acked_ltr_token != 0) {
@@ -1176,61 +1452,79 @@ void NativeScreenSender::CaptureThreadMain() {
       need_ltr_refresh = false;
     }
 
-    bool mark_ltr = encoder.ltr_enabled && (need_key || (next_frame_id_ % 30 == 0));
-    uint32_t mark_slot = has_confirmed_ltr ? (confirmed_ltr_slot ^ 1u) : 0u;
+    const bool mark_ltr = encoder.ltr_enabled && (need_key || (next_frame_id_ % 30 == 0));
+    const uint32_t mark_slot = has_confirmed_ltr ? (confirmed_ltr_slot ^ 1u) : 0u;
     uint32_t this_ltr_token = 0;
     if (mark_ltr) {
       this_ltr_token = next_ltr_token_++;
       if (this_ltr_token == 0) this_ltr_token = next_ltr_token_++;
     }
 
-    bool is_key = false;
-    annex_b.clear();
-    if (!encoder.EncodeTexture(
-            d3d_.get(),
-            nv12_tex.Get(),
-            need_key,
-            mark_ltr,
-            mark_slot,
-            need_ltr_refresh,
-            confirmed_ltr_slot,
-            &annex_b,
-            &is_key) ||
-        annex_b.empty()) {
+    linkshell::native_core::PendingFrameMeta in_meta{};
+    in_meta.force_key = need_key;
+    in_meta.mark_ltr = mark_ltr;
+    in_meta.mark_ltr_slot = mark_slot;
+    in_meta.ltr_token = this_ltr_token;
+    in_meta.use_ltr_refresh = need_ltr_refresh;
+    in_meta.captured_us = static_cast<uint64_t>(NowMicros());
+    in_meta.dirty_pct = dirty_pct;
+
+    encoded_outputs.clear();
+    const bool produced = encoder.EncodeTexture(d3d_.get(), encode_tex, in_meta, confirmed_ltr_slot, &encoded_outputs);
+
+    // Recycle the previous pooled NV12 texture and retain current_slot for idle recovery resend.
+    if (using_fresh_slot) {
+      release_last_slot();
+      last_nv12_slot = std::move(current_slot);
+      last_out_w = out_w;
+      last_out_h = out_h;
+    }
+
+    if (!produced || encoded_outputs.empty()) {
       continue;
     }
-    if (mark_ltr && this_ltr_token != 0) {
-      ltr_slot_tokens[mark_slot & 1u] = this_ltr_token;
-    }
-    if (is_key) {
-      if (!mark_ltr) has_confirmed_ltr = false;
-      std::lock_guard<std::mutex> lock(cfg_mu_);
-      force_next_key_ = false;
-    }
 
-    uint8_t flags = 0;
-    if (is_key) flags |= LS_FRAME_FLAG_KEY;
-    if (need_ltr_refresh && !is_key) flags |= LS_FRAME_FLAG_LTR_REFRESH;
-    if (mark_ltr) flags |= LS_FRAME_FLAG_LTR_MARK;
-    if (encoder.yuv444) flags |= LS_FRAME_FLAG_YUV444;
+    for (const auto& out : encoded_outputs) {
+      if (out.annex_b.empty()) continue;
 
-    LsVideoFrameMeta meta{};
-    meta.frame_id = next_frame_id_++;
-    meta.ltr_token = this_ltr_token;
-    meta.captured_us = static_cast<uint64_t>(NowMicros());
-    meta.width = static_cast<uint16_t>(out_w);
-    meta.height = static_cast<uint16_t>(out_h);
-    meta.codec = encoder.hevc ? LS_CODEC_HEVC : LS_CODEC_H264;
-    meta.chroma = encoder.yuv444 ? LS_CHROMA_444 : LS_CHROMA_420;
-    meta.flags = flags;
-    meta.dirty_pct = dirty_pct;
+      if (out.meta.mark_ltr && out.meta.ltr_token != 0) {
+        ltr_slot_tokens[out.meta.mark_ltr_slot & 1u] = out.meta.ltr_token;
+      }
+      if (out.is_key) {
+        if (!out.meta.mark_ltr) has_confirmed_ltr = false;
+        last_recovery_tx_us = now_qpc_us;
+        std::lock_guard<std::mutex> lock(cfg_mu_);
+        force_next_key_ = false;
+      } else if (out.meta.use_ltr_refresh && encoder.ltr_enabled) {
+        last_recovery_tx_us = now_qpc_us;
+      }
 
-    std::lock_guard<std::mutex> lock(transport_mu_);
-    if (transport_) {
-      ls_transport_send_video_frame(transport_, &meta, annex_b.data(), annex_b.size(), nullptr);
+      uint8_t flags = 0;
+      if (out.is_key) flags |= LS_FRAME_FLAG_KEY;
+      if (out.meta.use_ltr_refresh && !out.is_key && encoder.ltr_enabled) flags |= LS_FRAME_FLAG_LTR_REFRESH;
+      if (out.meta.mark_ltr) flags |= LS_FRAME_FLAG_LTR_MARK;
+      if (encoder.yuv444) flags |= LS_FRAME_FLAG_YUV444;
+
+      LsVideoFrameMeta meta{};
+      meta.frame_id = next_frame_id_++;
+      meta.ltr_token = out.meta.ltr_token;
+      meta.captured_us = out.meta.captured_us > 0 ? out.meta.captured_us : static_cast<uint64_t>(NowMicros());
+      meta.width = static_cast<uint16_t>(out_w);
+      meta.height = static_cast<uint16_t>(out_h);
+      meta.codec = encoder.hevc ? LS_CODEC_HEVC : LS_CODEC_H264;
+      meta.chroma = encoder.yuv444 ? LS_CHROMA_444 : LS_CHROMA_420;
+      meta.flags = flags;
+      meta.dirty_pct = out.meta.dirty_pct;
+
+      std::lock_guard<std::mutex> lock(transport_mu_);
+      if (transport_) {
+        ls_transport_send_video_frame(transport_, &meta, out.annex_b.data(), out.annex_b.size(), nullptr);
+      }
     }
   }
 
+  release_last_slot();
+  gdi.CloseSecurePipe();
   encoder.Reset();
   dxgi.Close();
   if (mmcss) AvRevertMmThreadCharacteristics(mmcss);

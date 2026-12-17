@@ -7,6 +7,7 @@
 #include <shellscalingapi.h>
 #include <wincrypt.h>
 #include <windows.h>
+#include <avrt.h>
 #include <mmsystem.h>
 
 #include <algorithm>
@@ -18,8 +19,10 @@ using std::min;
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -30,6 +33,7 @@ using std::min;
 
 #include "common.hpp"
 #include "linkshell_transport.h"
+#include "native_core.hpp"
 #include "viewer/d3d11_decoder.hpp"
 #include "viewer/dxgi_presenter.hpp"
 #include "viewer/raw_input_handler.hpp"
@@ -93,90 +97,92 @@ std::vector<ViewerRect> ParseHoles(const json& arr) {
   return out;
 }
 
-bool IsUselessViewerIpv4(const std::string& ip) {
-  if (ip.rfind("127.", 0) == 0 || ip.rfind("169.254.", 0) == 0 || ip == "0.0.0.0") return true;
-  if (ip.rfind("198.18.", 0) == 0 || ip.rfind("198.19.", 0) == 0) return true;
-  return false;
-}
-
 std::string LocalViewerCandidateIPsCsv() {
-  std::vector<std::string> ips;
-  ULONG buf_len = 16384;
+  ULONG buf_len = 32768;
   std::vector<uint8_t> buf(buf_len);
   auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-  ULONG rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, addrs, &buf_len);
-  if (rc == ERROR_BUFFER_OVERFLOW) {
+  const ULONG flags =
+      GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
+  ULONG rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &buf_len);
+  if (rc == ERROR_BUFFER_OVERFLOW && buf_len > 0 && buf_len <= 4 * 1024 * 1024) {
     buf.resize(buf_len);
     addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-    rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, addrs, &buf_len);
+    rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &buf_len);
   }
-  if (rc == NO_ERROR) {
-    for (auto* a = addrs; a != nullptr; a = a->Next) {
-      if (a->OperStatus != IfOperStatusUp) continue;
-      if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL) continue;
-      for (auto* ua = a->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
-        if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
-        char ip_str[INET_ADDRSTRLEN] = {};
-        auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
-        if (inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str))) {
-          std::string ip(ip_str);
-          if (!IsUselessViewerIpv4(ip) && std::find(ips.begin(), ips.end(), ip) == ips.end()) {
-            ips.push_back(ip);
-            if (ips.size() >= 6) break;
-          }
-        }
+  if (rc != NO_ERROR) return {};
+
+  std::vector<linkshell::native_core::CandidateIpEntry> entries;
+  for (auto* a = addrs; a != nullptr; a = a->Next) {
+    if (a->OperStatus != IfOperStatusUp) continue;
+    if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+    // Allow IF_TYPE_TUNNEL (Tailscale / WireGuard / WinTUN) while SelectCandidateIPs excludes
+    // loopback/link-local/Fake-IP/WSL/Hyper-V/Docker virtual adapters and ranks physical LAN first.
+    const bool is_tunnel = (a->IfType == IF_TYPE_TUNNEL);
+    const bool has_gw = (a->FirstGatewayAddress != nullptr);
+    const std::string friendly = a->FriendlyName ? WideToUtf8(a->FriendlyName) : std::string{};
+    const std::string desc = a->Description ? WideToUtf8(a->Description) : std::string{};
+    for (auto* ua = a->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+      if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+      char ip_str[INET_ADDRSTRLEN] = {};
+      auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
+      if (inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str))) {
+        entries.push_back({std::string(ip_str), friendly, desc, is_tunnel, has_gw});
       }
-      if (ips.size() >= 6) break;
     }
   }
-  std::string csv;
-  for (size_t i = 0; i < ips.size(); ++i) {
-    if (i > 0) csv.push_back(',');
-    csv += ips[i];
-  }
-  return csv;
+  return linkshell::native_core::JoinCandidateIPsCsv(linkshell::native_core::SelectCandidateIPs(entries, 8));
 }
 
-HCURSOR CreateCursorFromBase64Png(
+struct CachedCursorShape {
+  HCURSOR hcursor = nullptr;
+  std::vector<uint8_t> premul_bgra;
+  int width = 0;
+  int height = 0;
+  int hot_x = 0;
+  int hot_y = 0;
+};
+
+bool DecodeCursorFromBase64Png(
     const std::string& png_b64,
     double hot_x,
     double hot_y,
     double logical_w,
     double logical_h,
-    double scale) {
-  if (png_b64.empty() || png_b64.size() > 256 * 1024) return nullptr;
+    double scale,
+    CachedCursorShape* out) {
+  if (!out || png_b64.empty() || png_b64.size() > 256 * 1024) return false;
   DWORD bin_len = 0;
   if (!CryptStringToBinaryA(png_b64.c_str(), static_cast<DWORD>(png_b64.size()), CRYPT_STRING_BASE64, nullptr, &bin_len, nullptr, nullptr) || bin_len == 0) {
-    return nullptr;
+    return false;
   }
   HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, bin_len);
-  if (!hmem) return nullptr;
+  if (!hmem) return false;
   void* ptr = GlobalLock(hmem);
   if (!ptr) {
     GlobalFree(hmem);
-    return nullptr;
+    return false;
   }
   bool ok = CryptStringToBinaryA(png_b64.c_str(), static_cast<DWORD>(png_b64.size()), CRYPT_STRING_BASE64, static_cast<BYTE*>(ptr), &bin_len, nullptr, nullptr) != FALSE;
   GlobalUnlock(hmem);
   if (!ok) {
     GlobalFree(hmem);
-    return nullptr;
+    return false;
   }
   Microsoft::WRL::ComPtr<IStream> stream;
   if (FAILED(CreateStreamOnHGlobal(hmem, TRUE, &stream)) || !stream) {
     GlobalFree(hmem);
-    return nullptr;
+    return false;
   }
   std::unique_ptr<Gdiplus::Bitmap> bmp(Gdiplus::Bitmap::FromStream(stream.Get()));
-  if (!bmp || bmp->GetLastStatus() != Gdiplus::Ok) return nullptr;
+  if (!bmp || bmp->GetLastStatus() != Gdiplus::Ok) return false;
 
   const int bmp_w = static_cast<int>(bmp->GetWidth());
   const int bmp_h = static_cast<int>(bmp->GetHeight());
-  if (bmp_w <= 0 || bmp_h <= 0 || bmp_w > 512 || bmp_h > 512) return nullptr;
+  if (bmp_w <= 0 || bmp_h <= 0 || bmp_w > 512 || bmp_h > 512) return false;
 
   // PointerShape (macOS) sends hotX/hotY in logical points with a 2x PNG bitmap (scale=2),
   // whereas Windows InputCursorController sends bitmap pixels (scale=1). Scale hotspot into
-  // decoded bitmap pixels so CreateIconIndirect always lands on the exact pointer tip.
+  // decoded bitmap pixels so CreateIconIndirect and DComp cursor overlay land on the exact tip.
   const double safe_scale = (std::isfinite(scale) && scale > 0.0 && scale <= 8.0) ? scale : 1.0;
   const double sx = (std::isfinite(logical_w) && logical_w > 0.0) ? (static_cast<double>(bmp_w) / logical_w) : safe_scale;
   const double sy = (std::isfinite(logical_h) && logical_h > 0.0) ? (static_cast<double>(bmp_h) / logical_h) : safe_scale;
@@ -189,8 +195,30 @@ HCURSOR CreateCursorFromBase64Png(
       0,
       std::max(0, bmp_h - 1));
 
+  // Extract premultiplied BGRA bitmap for DirectComposition view-only remote cursor overlay.
+  if (bmp_w <= 256 && bmp_h <= 256) {
+    Gdiplus::Rect lock_rc(0, 0, bmp_w, bmp_h);
+    Gdiplus::BitmapData bd{};
+    if (bmp->LockBits(&lock_rc, Gdiplus::ImageLockModeRead, PixelFormat32bppPARGB, &bd) == Gdiplus::Ok) {
+      out->premul_bgra.resize(static_cast<size_t>(bmp_w) * static_cast<size_t>(bmp_h) * 4);
+      const auto* src_base = static_cast<const uint8_t*>(bd.Scan0);
+      for (int row = 0; row < bmp_h; ++row) {
+        const uint8_t* src_row = src_base + static_cast<std::ptrdiff_t>(row) * bd.Stride;
+        std::memcpy(
+            out->premul_bgra.data() + static_cast<size_t>(row) * static_cast<size_t>(bmp_w) * 4,
+            src_row,
+            static_cast<size_t>(bmp_w) * 4);
+      }
+      bmp->UnlockBits(&bd);
+      out->width = bmp_w;
+      out->height = bmp_h;
+      out->hot_x = px_hot_x;
+      out->hot_y = px_hot_y;
+    }
+  }
+
   HICON temp_icon = nullptr;
-  if (bmp->GetHICON(&temp_icon) != Gdiplus::Ok || !temp_icon) return nullptr;
+  if (bmp->GetHICON(&temp_icon) != Gdiplus::Ok || !temp_icon) return false;
 
   ICONINFO ii{};
   HCURSOR result = nullptr;
@@ -203,7 +231,8 @@ HCURSOR CreateCursorFromBase64Png(
     if (ii.hbmColor) DeleteObject(ii.hbmColor);
   }
   DestroyIcon(temp_icon);
-  return result;
+  out->hcursor = result;
+  return result != nullptr;
 }
 
 class NativeViewerSession {
@@ -231,7 +260,9 @@ class NativeViewerSession {
     }
 
     prefer_h264_ = JsonBool(cmd, "preferH264", false);
-    smooth_ = JsonBool(cmd, "smooth", false);
+    smooth_ = JsonBool(cmd, "smooth", true);
+    const bool fullscreen = JsonBool(cmd, "fullscreen", false);
+    fullscreen_.store(fullscreen);
     const bool audio_muted = JsonBool(cmd, "audioMuted", false);
     {
       std::lock_guard<std::mutex> lock(state_mu_);
@@ -248,7 +279,7 @@ class NativeViewerSession {
 
     raw_input_ = std::make_unique<RawInputHandler>(
         [this]() { return presenter_.content_rect(); },
-        [this](uint16_t x, uint16_t y, uint8_t btn, uint8_t mods, bool replaceable) {
+        [this](uint16_t x, uint16_t y, uint8_t btn, uint8_t mods, int16_t scroll_dx, int16_t scroll_dy, uint8_t flags) {
           bool allow = false;
           uint32_t gen = 0;
           {
@@ -257,18 +288,10 @@ class NativeViewerSession {
             gen = active_generation_;
           }
           if (!allow) return;
+          last_local_move_us_.store(NowMicros());
           std::lock_guard<std::mutex> lock(transport_mu_);
           if (transport_) {
-            ls_transport_send_pointer(
-                transport_,
-                gen,
-                x,
-                y,
-                btn,
-                mods,
-                0,
-                0,
-                replaceable ? LS_POINTER_FLAG_REPLACEABLE : 0);
+            ls_transport_send_pointer(transport_, gen, x, y, btn, mods, scroll_dx, scroll_dy, flags);
           }
         },
         [this](uint8_t kind, const uint8_t* payload, size_t len) {
@@ -285,6 +308,7 @@ class NativeViewerSession {
             ls_transport_send_input_event(transport_, gen, kind, payload, len);
           }
         });
+    raw_input_->SetFullscreen(fullscreen);
 
     if (!presenter_.Start(
             parent,
@@ -298,10 +322,17 @@ class NativeViewerSession {
             [this](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT* res) {
               return raw_input_ ? raw_input_->HandleMessage(hwnd, msg, wp, lp, res) : false;
             },
+            [this]() { return RecoverFromDeviceLost(); },
             &err)) {
       EmitError("native_unavailable", true, true, "无法创建 DXGI 原生渲染表面：" + err);
       return false;
     }
+    presenter_.SetFullscreen(fullscreen);
+
+    // Start dedicated high-priority single-slot video decode thread BEFORE accepting any offer
+    // so OnTransportVideoFrame NEVER stalls the Rust UDP I/O thread.
+    decode_running_.store(true);
+    decode_thread_ = std::thread(&NativeViewerSession::DecodeThreadMain, this);
 
     audio_player_.Start(audio_muted);
     started_.store(true);
@@ -336,6 +367,12 @@ class NativeViewerSession {
       }
       presenter_.SetVisible(vis);
       UpdateControlGate();
+    } else if (type == "fullscreen") {
+      bool fs = JsonBool(cmd, "enabled", false);
+      fullscreen_.store(fs);
+      presenter_.SetFullscreen(fs);
+      if (raw_input_) raw_input_->SetFullscreen(fs);
+      ipc_->Emit({{"type", "status"}, {"status", {{"fullscreen", fs}}}});
     } else if (type == "control") {
       bool enabled = JsonBool(cmd, "enabled", false);
       {
@@ -360,7 +397,7 @@ class NativeViewerSession {
       audio_player_.SetMuted(muted);
       ipc_->Emit({{"type", "status"}, {"status", {{"audioMuted", muted}}}});
     } else if (type == "pacing") {
-      smooth_ = JsonBool(cmd, "smooth", false);
+      smooth_ = JsonBool(cmd, "smooth", true);
       presenter_.SetSmooth(smooth_);
       ipc_->Emit({{"type", "status"}, {"status", {{"pacing", smooth_ ? "smooth" : "immediate"}}}});
     } else if (type == "signal") {
@@ -374,7 +411,7 @@ class NativeViewerSession {
 
   void Stop() {
     if (stopped_.exchange(true)) return;
-    // Destroy transport FIRST so no OnTransportState callback can launch stats_thread_ after join.
+    // Destroy transport FIRST so no callbacks can enqueue new video frames or launch stats_thread_.
     LsTransport* tr = nullptr;
     {
       std::lock_guard<std::mutex> lock(transport_mu_);
@@ -384,26 +421,70 @@ class NativeViewerSession {
     if (tr) {
       ls_transport_destroy(tr);
     }
+
+    // Wake and join dedicated decode thread before stopping presenter, and stop presenter BEFORE
+    // destroying the shared ID3D11Device inside decoder_.Shutdown().
+    {
+      std::lock_guard<std::mutex> lock(decode_mu_);
+      decode_running_.store(false);
+      decode_queue_.clear();
+      last_decoded_frame_id_.store(0);
+    }
+    decoder_.RequestAbort();
+    decode_cv_.notify_all();
+    if (decode_thread_.joinable()) decode_thread_.join();
+
     {
       std::lock_guard<std::mutex> lock(stats_mu_);
       stats_running_.store(false);
     }
     stats_cv_.notify_all();
     if (stats_thread_.joinable()) stats_thread_.join();
+
     audio_player_.Stop();
     presenter_.SetCustomCursor(nullptr);
     presenter_.Stop();
+    decoder_.Shutdown();
     {
       std::lock_guard<std::mutex> lock(cursor_mu_);
       for (auto& kv : cursor_cache_) {
-        if (kv.second) DestroyIcon(reinterpret_cast<HICON>(kv.second));
+        if (kv.second.hcursor) DestroyIcon(reinterpret_cast<HICON>(kv.second.hcursor));
       }
       cursor_cache_.clear();
     }
-    decoder_.Shutdown();
   }
 
  private:
+  struct PendingEncodedFrame {
+    LsVideoFrameMeta meta{};
+    std::vector<uint8_t> data;
+    bool dropped_prior_delta = false;
+  };
+
+  bool RecoverFromDeviceLost() {
+    if (stopped_.load()) return false;
+    {
+      std::lock_guard<std::mutex> lock(decode_mu_);
+      decode_queue_.clear();
+      last_decoded_frame_id_.store(0);
+    }
+    std::string err;
+    if (!decoder_.Reinitialize(&err)) {
+      EmitError("decoder_unsupported", true, true, "显卡设备重置后无法恢复硬件解码，切换到兼容模式：" + err);
+      return false;
+    }
+    presenter_.RebindDevice(
+        decoder_.device(),
+        decoder_.context(),
+        decoder_.video_device(),
+        decoder_.video_context());
+    {
+      std::lock_guard<std::mutex> lock(transport_mu_);
+      if (transport_) ls_transport_reset_recovery(transport_);
+    }
+    return true;
+  }
+
   void HandleSignal(const json& msg) {
     if (stopped_.load()) return;
 
@@ -438,6 +519,11 @@ class NativeViewerSession {
         control_trusted_ = false;
       }
       SendReleaseAll();
+      {
+        std::lock_guard<std::mutex> lock(decode_mu_);
+        decode_queue_.clear();
+        last_decoded_frame_id_.store(0);
+      }
       {
         std::lock_guard<std::mutex> lock(transport_mu_);
         if (transport_) ls_transport_reset_recovery(transport_);
@@ -559,6 +645,7 @@ class NativeViewerSession {
     LsTransportCallbacks cbs{};
     cbs.on_state_changed = &NativeViewerSession::OnTransportState;
     cbs.on_video_frame = &NativeViewerSession::OnTransportVideoFrame;
+    cbs.on_cursor_event = &NativeViewerSession::OnTransportCursorEvent;
     cbs.on_audio_packet = &NativeViewerSession::OnTransportAudioPacket;
     cbs.on_control_message = &NativeViewerSession::OnTransportControlMessage;
 
@@ -636,77 +723,207 @@ class NativeViewerSession {
     }
   }
 
+  // Runs on the Rust UDP I/O thread: MUST remain non-blocking (O(1) memcpy into bounded
+  // 2-slot consumer queue) so UDP recv/NACK/ACK/input are never stalled by D3D11VA/MF decode!
   static void OnTransportVideoFrame(const LsVideoFrameMeta* meta, const uint8_t* data, size_t len, void* user_data) {
     auto* self = static_cast<NativeViewerSession*>(user_data);
     if (!self || self->stopped_.load() || !meta || !data || len == 0) return;
 
-    DecodedGpuFrame frame{};
-    bool decode_ok = false;
-    bool got = self->decoder_.Decode(
-        data,
-        len,
-        static_cast<LsVideoCodec>(meta->codec),
-        static_cast<LsChromaMode>(meta->chroma),
-        meta->width,
-        meta->height,
-        meta->frame_id,
-        meta->captured_us,
-        &frame,
-        &decode_ok);
-
+    const bool incoming_independent = (meta->flags & (LS_FRAME_FLAG_KEY | LS_FRAME_FLAG_LTR_REFRESH)) != 0;
+    PendingEncodedFrame entry{};
+    entry.meta = *meta;
+    entry.data.assign(data, data + len);
+    entry.dropped_prior_delta = false;
     {
-      std::lock_guard<std::mutex> lock(self->transport_mu_);
-      if (self->transport_) {
-        // Only acknowledge an LTR token when hardware decode actually produced a decoded frame.
-        uint32_t ack_ltr = (got && frame.texture) ? meta->ltr_token : 0u;
-        ls_transport_notify_frame_decoded(self->transport_, meta->frame_id, ack_ltr, decode_ok ? 1 : 0);
+      std::lock_guard<std::mutex> lock(self->decode_mu_);
+      if (!self->decode_running_.load()) return;
+      if (incoming_independent) {
+        // Independent IDR/LTR-refresh supersedes any stale queued frames.
+        self->decode_queue_.clear();
+        self->decode_queue_.push_back(std::move(entry));
+      } else if (self->decode_queue_.size() < 2) {
+        // Keep up to 2 frames so an unread IDR/LTR + immediate P1 both decode in order.
+        self->decode_queue_.push_back(std::move(entry));
+      } else {
+        // Queue overflow (>=2): never overwrite an unread front KEY/LTR frame; shed stale delta
+        // and flag discontinuity so DecodeGate triggers fast LTR recovery instead of broken refs.
+        const bool front_independent =
+            (self->decode_queue_.front().meta.flags & (LS_FRAME_FLAG_KEY | LS_FRAME_FLAG_LTR_REFRESH)) != 0;
+        entry.dropped_prior_delta = true;
+        if (front_independent) {
+          self->decode_queue_.back() = std::move(entry);
+        } else {
+          self->decode_queue_.clear();
+          self->decode_queue_.push_back(std::move(entry));
+        }
+      }
+    }
+    self->decode_cv_.notify_one();
+  }
+
+  void DecodeThreadMain() {
+    HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool uninit = SUCCEEDED(hr_co);
+    DWORD task_idx = 0;
+    HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Playback", &task_idx);
+    if (!mmcss) {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+
+    while (decode_running_.load() && !stopped_.load()) {
+      PendingEncodedFrame item{};
+      {
+        std::unique_lock<std::mutex> lock(decode_mu_);
+        decode_cv_.wait(lock, [this]() {
+          return !decode_running_.load() || stopped_.load() || !decode_queue_.empty();
+        });
+        if (!decode_running_.load() || stopped_.load()) break;
+        item = std::move(decode_queue_.front());
+        decode_queue_.pop_front();
+      }
+
+      const bool incoming_independent =
+          (item.meta.flags & (LS_FRAME_FLAG_KEY | LS_FRAME_FLAG_LTR_REFRESH)) != 0;
+      const uint32_t prev_id = last_decoded_frame_id_.load();
+      bool has_gap = item.dropped_prior_delta;
+      if (!has_gap && !incoming_independent && prev_id != 0 && item.meta.frame_id != 0) {
+        if (item.meta.ref_frame_id != 0) {
+          has_gap = (item.meta.ref_frame_id != prev_id);
+        } else {
+          has_gap = (static_cast<uint32_t>(item.meta.frame_id - prev_id) != 1u);
+        }
+      }
+      if (has_gap) {
+        decoder_.MarkRecoverableDiscontinuity();
+      }
+
+      DecodedGpuFrame frame{};
+      bool decode_ok = false;
+      bool got = decoder_.Decode(
+          item.data.data(),
+          item.data.size(),
+          static_cast<LsVideoCodec>(item.meta.codec),
+          static_cast<LsChromaMode>(item.meta.chroma),
+          item.meta.flags,
+          item.meta.width,
+          item.meta.height,
+          item.meta.frame_id,
+          item.meta.captured_us,
+          &frame,
+          &decode_ok);
+
+      if (decode_ok && item.meta.frame_id != 0) {
+        last_decoded_frame_id_.store(item.meta.frame_id);
+      }
+
+      {
+        std::lock_guard<std::mutex> lock(transport_mu_);
+        if (transport_) {
+          // Only acknowledge an LTR token when hardware decode actually produced a decoded frame.
+          uint32_t ack_ltr = (got && frame.texture) ? item.meta.ltr_token : 0u;
+          ls_transport_notify_frame_decoded(transport_, item.meta.frame_id, ack_ltr, decode_ok ? 1 : 0);
+        }
+      }
+
+      if (got && frame.texture) {
+        decoded_frames_.fetch_add(1);
+        uint8_t chroma_val = frame.is_444 ? LS_CHROMA_444 : LS_CHROMA_420;
+        int prev_w = last_width_.exchange(frame.width);
+        int prev_h = last_height_.exchange(frame.height);
+        uint8_t prev_codec = last_codec_.exchange(item.meta.codec);
+        uint8_t prev_chroma = last_chroma_.exchange(chroma_val);
+        bool format_changed =
+            (prev_w != frame.width || prev_h != frame.height || prev_codec != item.meta.codec || prev_chroma != chroma_val);
+        presenter_.SubmitFrame(std::move(frame));
+
+        bool was_first = !received_first_frame_.exchange(true);
+        if (was_first || format_changed) {
+          std::string codec_label = (item.meta.codec == LS_CODEC_HEVC) ? "H265" : "H264";
+          bool is_444 = (chroma_val == LS_CHROMA_444);
+          if (is_444) codec_label += " 4:4:4";
+          ipc_->Emit({
+              {"type", "status"},
+              {"status",
+               {
+                   {"live", true},
+                   {"hardware", decoder_.is_hardware()},
+                   {"transport", "native-udp"},
+                   {"renderer", "DXGI"},
+                   {"codec", codec_label},
+                   {"chroma", is_444 ? "4:4:4" : "4:2:0"},
+                   {"width", last_width_.load()},
+                   {"height", last_height_.load()},
+                   {"path", last_is_lan_.load() ? "lan" : "direct"},
+                   {"relayed", false},
+                   {"rttMs", static_cast<int>(std::lround(last_rtt_us_.load() / 1000.0))},
+               }},
+          });
+          if (was_first) {
+            UpdateControlGate();
+          }
+        }
+      } else if (decoder_.has_terminal_failure()) {
+        EmitError("decoder_unsupported", true, true, "D3D11VA 硬件解码不支持当前流格式，切换到兼容模式");
       }
     }
 
-    if (got && frame.texture) {
-      self->decoded_frames_.fetch_add(1);
-      uint8_t chroma_val = frame.is_444 ? LS_CHROMA_444 : LS_CHROMA_420;
-      int prev_w = self->last_width_.exchange(frame.width);
-      int prev_h = self->last_height_.exchange(frame.height);
-      uint8_t prev_codec = self->last_codec_.exchange(meta->codec);
-      uint8_t prev_chroma = self->last_chroma_.exchange(chroma_val);
-      bool format_changed = (prev_w != frame.width || prev_h != frame.height || prev_codec != meta->codec || prev_chroma != chroma_val);
-      self->presenter_.SubmitFrame(std::move(frame));
+    if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+    if (uninit) CoUninitialize();
+  }
 
-      bool was_first = !self->received_first_frame_.exchange(true);
-      if (was_first || format_changed) {
-        std::string codec_label = (meta->codec == LS_CODEC_HEVC) ? "H265" : "H264";
-        bool is_444 = (chroma_val == LS_CHROMA_444) || ((meta->flags & LS_FRAME_FLAG_YUV444) != 0);
-        if (is_444) codec_label += " 4:4:4";
-        self->ipc_->Emit({
-            {"type", "status"},
-            {"status",
-             {
-                 {"live", true},
-                 {"hardware", self->decoder_.is_hardware()},
-                 {"transport", "native-udp"},
-                 {"renderer", "DXGI"},
-                 {"codec", codec_label},
-                 {"chroma", is_444 ? "4:4:4" : "4:2:0"},
-                 {"width", self->last_width_.load()},
-                 {"height", self->last_height_.load()},
-                 {"path", self->last_is_lan_.load() ? "lan" : "direct"},
-                 {"relayed", false},
-                 {"rttMs", static_cast<int>(std::lround(self->last_rtt_us_.load() / 1000.0))},
-             }},
-        });
-        if (was_first) {
-          self->UpdateControlGate();
-        }
-      }
-    } else if (self->decoder_.has_terminal_failure()) {
-      self->EmitError("decoder_unsupported", true, true, "D3D11VA 硬件解码不支持当前流格式，切换到兼容模式");
+  static void OnTransportCursorEvent(uint32_t seq, uint16_t x_u16, uint16_t y_u16, uint8_t, void* user_data) {
+    auto* self = static_cast<NativeViewerSession*>(user_data);
+    if (!self || self->stopped_.load()) return;
+
+    uint32_t prev_seq = self->last_cursor_seq_.load();
+    for (;;) {
+      if (prev_seq != 0 && seq <= prev_seq) return;
+      if (self->last_cursor_seq_.compare_exchange_weak(prev_seq, seq)) break;
+    }
+
+    const bool controlling = self->controlling_.load();
+    const int64_t now_us = NowMicros();
+    if (controlling && (now_us - self->last_local_move_us_.load()) < 250'000) {
+      return;
+    }
+
+    const double norm_x = static_cast<double>(x_u16) / 65535.0;
+    const double norm_y = static_cast<double>(y_u16) / 65535.0;
+    {
+      std::lock_guard<std::mutex> lock(self->cursor_pos_mu_);
+      self->last_remote_cursor_x_ = norm_x;
+      self->last_remote_cursor_y_ = norm_y;
+      self->has_remote_cursor_ = true;
+    }
+    // Always update the in-process DirectComposition remote cursor overlay at full rate in view-only mode.
+    self->presenter_.SetRemoteCursorPosition(norm_x, norm_y, !controlling);
+
+    // Forward throttled cursor position updates (~60 Hz) to Electron/overlay.
+    int64_t prev_emit = self->last_cursor_ipc_us_.load();
+    if (now_us - prev_emit >= 16'000 &&
+        self->last_cursor_ipc_us_.compare_exchange_strong(prev_emit, now_us)) {
+      self->ipc_->Emit({
+          {"type", "status"},
+          {"status",
+           {
+               {"cursor",
+                {
+                    {"x", norm_x},
+                    {"y", norm_y},
+                    {"seq", seq},
+                    {"visible", !controlling},
+                }},
+           }},
+      });
     }
   }
 
   static void OnTransportAudioPacket(uint8_t is_mic, const uint8_t* data, size_t len, void* user_data) {
     auto* self = static_cast<NativeViewerSession*>(user_data);
     if (!self || self->stopped_.load() || is_mic != 0 || !data || len == 0) return;
+    if (!self->audio_available_.exchange(true)) {
+      self->ipc_->Emit({{"type", "status"}, {"status", {{"audioAvailable", true}, {"audioMuted", self->audio_player_.is_muted()}}}});
+    }
     self->audio_player_.EnqueuePacket(data, len);
   }
 
@@ -721,11 +938,21 @@ class NativeViewerSession {
     if (id.empty()) return;
 
     HCURSOR cur = nullptr;
+    std::vector<uint8_t> overlay_bgra;
+    int overlay_w = 0;
+    int overlay_h = 0;
+    int overlay_hx = 0;
+    int overlay_hy = 0;
     {
       std::lock_guard<std::mutex> lock(self->cursor_mu_);
       auto it = self->cursor_cache_.find(id);
       if (it != self->cursor_cache_.end()) {
-        cur = it->second;
+        cur = it->second.hcursor;
+        overlay_bgra = it->second.premul_bgra;
+        overlay_w = it->second.width;
+        overlay_h = it->second.height;
+        overlay_hx = it->second.hot_x;
+        overlay_hy = it->second.hot_y;
       } else if (self->cursor_cache_.size() < 64 && msg.contains("png") && msg["png"].is_string()) {
         double hot_x = msg.contains("hotX") && msg["hotX"].is_number()
                            ? msg["hotX"].get<double>()
@@ -736,15 +963,24 @@ class NativeViewerSession {
         double logical_w = JsonDouble(msg, "w", 0.0);
         double logical_h = JsonDouble(msg, "h", 0.0);
         double scale = JsonDouble(msg, "scale", 1.0);
-        cur = CreateCursorFromBase64Png(
-            msg["png"].get<std::string>(), hot_x, hot_y, logical_w, logical_h, scale);
-        if (cur) {
-          self->cursor_cache_[id] = cur;
+        CachedCursorShape decoded{};
+        if (DecodeCursorFromBase64Png(
+                msg["png"].get<std::string>(), hot_x, hot_y, logical_w, logical_h, scale, &decoded)) {
+          cur = decoded.hcursor;
+          overlay_bgra = decoded.premul_bgra;
+          overlay_w = decoded.width;
+          overlay_h = decoded.height;
+          overlay_hx = decoded.hot_x;
+          overlay_hy = decoded.hot_y;
+          self->cursor_cache_[id] = std::move(decoded);
         }
       }
     }
     if (cur) {
       self->presenter_.SetCustomCursor(cur);
+    }
+    if (!overlay_bgra.empty() && overlay_w > 0 && overlay_h > 0) {
+      self->presenter_.SetRemoteCursorBitmap(std::move(overlay_bgra), overlay_w, overlay_h, overlay_hx, overlay_hy);
     }
   }
 
@@ -795,6 +1031,8 @@ class NativeViewerSession {
                  {"height", last_height_.load()},
                  {"codec", codec_label},
                  {"chroma", is_444 ? "4:4:4" : "4:2:0"},
+                 {"audioAvailable", audio_available_.load()},
+                 {"audioMuted", audio_player_.is_muted()},
                  {"fecRecovered", st.fec_recovered_shards},
                  {"ltrRecoveries", st.ltr_recoveries},
              }},
@@ -844,7 +1082,21 @@ class NativeViewerSession {
         changed = true;
       }
     }
+    controlling_.store(enabled);
     if (raw_input_) raw_input_->SetControlEnabled(enabled);
+    {
+      double cx = 0.5, cy = 0.5;
+      bool has_cursor = false;
+      {
+        std::lock_guard<std::mutex> lock(cursor_pos_mu_);
+        cx = last_remote_cursor_x_;
+        cy = last_remote_cursor_y_;
+        has_cursor = has_remote_cursor_;
+      }
+      if (has_cursor) {
+        presenter_.SetRemoteCursorPosition(cx, cy, !enabled);
+      }
+    }
     if (changed) {
       ipc_->Emit({{"type", "status"}, {"status", {{"control", enabled}, {"controlRequested", requested}}}});
     }
@@ -893,7 +1145,7 @@ class NativeViewerSession {
 
   std::mutex state_mu_;
   bool prefer_h264_ = false;
-  bool smooth_ = false;
+  bool smooth_ = true;
   bool capabilities_known_ = false;
   bool configurable_ = false;
   bool paused_ = false;
@@ -906,13 +1158,28 @@ class NativeViewerSession {
   bool published_control_ = false;
 
   std::mutex cursor_mu_;
-  std::unordered_map<std::string, HCURSOR> cursor_cache_;
+  std::unordered_map<std::string, CachedCursorShape> cursor_cache_;
+
+  std::mutex cursor_pos_mu_;
+  double last_remote_cursor_x_ = 0.5;
+  double last_remote_cursor_y_ = 0.5;
+  bool has_remote_cursor_ = false;
+
+  std::mutex decode_mu_;
+  std::condition_variable decode_cv_;
+  std::deque<PendingEncodedFrame> decode_queue_;
+  std::atomic<uint32_t> last_decoded_frame_id_{0};
+  std::atomic<bool> decode_running_{false};
+  std::thread decode_thread_;
 
   std::atomic<bool> started_{false};
   std::atomic<bool> stopped_{false};
   std::atomic<bool> visible_{true};
+  std::atomic<bool> fullscreen_{false};
+  std::atomic<bool> controlling_{false};
   std::atomic<bool> connected_{false};
   std::atomic<bool> received_first_frame_{false};
+  std::atomic<bool> audio_available_{false};
   std::atomic<bool> emitted_terminal_{false};
   std::atomic<bool> stats_running_{false};
   std::atomic<uint64_t> decoded_frames_{0};
@@ -922,6 +1189,9 @@ class NativeViewerSession {
   std::atomic<int> last_height_{0};
   std::atomic<uint8_t> last_codec_{LS_CODEC_HEVC};
   std::atomic<uint8_t> last_chroma_{LS_CHROMA_420};
+  std::atomic<uint32_t> last_cursor_seq_{0};
+  std::atomic<int64_t> last_local_move_us_{0};
+  std::atomic<int64_t> last_cursor_ipc_us_{0};
 
   std::mutex stats_mu_;
   std::condition_variable stats_cv_;

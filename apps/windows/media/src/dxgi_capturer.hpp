@@ -48,6 +48,7 @@ class DxgiDuplicationCapturer {
   int width_ = 0;
   int height_ = 0;
   std::vector<RECT> dirty_rects_buf_;
+  std::vector<DXGI_OUTDUPL_MOVE_RECT> move_rects_buf_;
 };
 
 // GDI capture + LinkShellScreenService Secure Desktop (UAC / Lock Screen) raw BGRA reader.

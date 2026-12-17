@@ -1,7 +1,6 @@
 #pragma once
 
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -11,9 +10,10 @@
 
 namespace linkshell::viewer {
 
-// Low-latency WASAPI shared-mode audio player for incoming native UDP ScreenAudioPacket frames.
-// Decodes 48 kHz stereo/mono PCM16 natively, and decodes Opus when Windows Media Foundation's
-// MFAudioFormat_Opus decoder MFT is present on the system (gracefully ignoring unsupported codecs).
+// Event-driven low-latency WASAPI shared-mode audio player for incoming native UDP
+// ScreenAudioPacket frames. Uses AUDCLNT_STREAMFLAGS_EVENTCALLBACK with an adaptive 20-40 ms
+// jitter buffer (smooth crossfade on trim/underrun, zero Sleep() spin loops). Decodes 48 kHz
+// stereo/mono PCM16 natively and Opus via Windows Media Foundation when available.
 class WasapiAudioPlayer {
  public:
   WasapiAudioPlayer();
@@ -32,14 +32,15 @@ class WasapiAudioPlayer {
 
  private:
   void RunLoop();
+  void SignalWake();
 
   std::atomic<bool> running_{false};
   std::atomic<bool> muted_{false};
   std::atomic<bool> flush_requested_{false};
 
   std::mutex queue_mu_;
-  std::condition_variable queue_cv_;
   std::deque<std::vector<uint8_t>> queue_;
+  void* wake_event_ = nullptr;  // Win32 HANDLE (auto-reset)
   std::thread thread_;
 };
 

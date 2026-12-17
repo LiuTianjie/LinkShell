@@ -120,13 +120,10 @@ class ScreenSession {
   int frame_rate_ = tuning::kFullFps;
   std::optional<int> eased_bps_;
   bool relayed_ = false;
-  bool lan_jumpstarted_ = false;
-  int lan_jumpstarted_ceiling_ = 0;
   bool offer_sent_ = false;
   std::vector<json> pending_local_ice_;
   bool remote_description_set_ = false;
   std::vector<std::unique_ptr<webrtc::IceCandidate>> pending_remote_ice_;
-  std::atomic<int64_t> early_probe_at_ms_{0};
   bool audio_enabled_ = false;
   int ice_restarts_ = 0;
   int64_t offer_sent_ms_ = 0;

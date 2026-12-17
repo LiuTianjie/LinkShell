@@ -37,8 +37,8 @@ inline constexpr int kMinFps = 1;
 inline constexpr int kStartBitrateBps = 6'000'000;
 inline constexpr int kRelayDefaultKbps = 3000;
 
-inline constexpr int kLanFloorBps = 16'000'000;
-inline constexpr int kLanFloorWindow = 2;
+inline constexpr int kLanFloorBps = 8'000'000;
+inline constexpr int kLanFloorWindow = 4;
 inline constexpr double kLanFloorRttMs = 20.0;
 inline constexpr double kLanFloorLiftRttMs = 65.0;
 inline constexpr double kLanFloorLoss = 0.01;
@@ -47,8 +47,8 @@ inline constexpr double kLanFloorSendDelayMs = 10.0;
 inline constexpr double kLanFloorLiftSendDelayMs = 50.0;
 inline constexpr int kLanFloorSettle = 5;
 inline constexpr int kLanFloorLiftSendDelaySeconds = 3;
-inline constexpr int kLanFloorRecalm = 20;
-inline constexpr int kLanFloorMaxLifts = 6;
+inline constexpr int kLanFloorRecalm = 30;
+inline constexpr int kLanFloorMaxLifts = 2;
 
 inline constexpr int kIceRestartAfterSeconds = 8;
 inline constexpr int kIceRestartLimit = 2;
@@ -76,8 +76,8 @@ inline constexpr int kSettleRepeatMs = 100;
 inline constexpr int kSettleWindowMs = 1000;
 inline constexpr int kIdleRepeatMs = 250;
 
-inline constexpr int kCursorIntervalMs = 8;   // ~120 Hz for ProMotion / high-refresh receivers
-inline constexpr int kShapeIntervalMs = 200;  // 5 Hz
+inline constexpr int kCursorIntervalMs = 8;  // ~120 Hz for ProMotion / high-refresh receivers
+inline constexpr int kShapeIntervalMs = 33;  // ~30 Hz (change-detected via HCURSOR identity)
 inline constexpr size_t kMaxEventBytes = 64'000;
 
 inline int FullRate(int viewer_max_fps, int display_hz) {

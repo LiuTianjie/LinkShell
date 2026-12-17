@@ -9,7 +9,7 @@ import { createRequire } from 'node:module';
 
 const helper = resolve('build/LinkShell.Screen.exe');
 const supported = process.platform === 'win32' && existsSync(helper);
-const sharp = createRequire(new URL('../../../packages/host/package.json', import.meta.url))('sharp');
+const loadSharp = () => createRequire(new URL('../../../packages/host/package.json', import.meta.url))('sharp');
 test('native screen enumerates physical displays and returns a bounded JPEG', { skip: !supported, timeout: 15_000 }, async context => {
   let displays;
   try { displays = JSON.parse(execFileSync(helper, ['--displays'], { windowsHide: true, encoding: 'utf8', stdio: 'pipe' })); }
@@ -45,6 +45,7 @@ test('input helper reports readiness, accepts Unicode in dry run, and exits on E
   assert.match(output, /"trusted":true/); assert.match(output, /Windows 中文输入/);
 });
 test('capture changes size and quality without restarting, pauses, and wakes on a keyframe request', { skip: !supported, timeout: 25_000 }, async context => {
+  const sharp = loadSharp();
   try { execFileSync(helper, ['--displays'], { windowsHide: true, stdio: 'pipe' }); }
   catch (error) {
     if (/无法访问当前 Windows 桌面：\d+|请解锁 Windows|屏幕共享需要登录 Windows 桌面/.test(String(error.stderr))) { context.skip('Windows desktop unavailable'); return; }

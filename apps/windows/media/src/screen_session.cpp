@@ -242,11 +242,8 @@ bool ScreenSession::Open(const json& request) {
   config.continual_gathering_policy = webrtc::PeerConnectionInterface::GATHER_CONTINUALLY;
   config.disable_link_local_networks = true;
   config.prune_turn_ports = true;
-  config.presume_writable_when_fully_relayed = true;
-  config.ice_candidate_pool_size = 2;
-  config.ice_check_min_interval = 10;
-  config.ice_check_interval_weak_connectivity = 15;
-  config.set_video_rtcp_report_interval_ms(200);
+  config.presume_writable_when_fully_relayed = false;
+  config.ice_candidate_pool_size = 0;
   config.set_dscp(true);
 
   pc_observer_ = std::make_unique<PcObserver>(this);
@@ -286,11 +283,23 @@ bool ScreenSession::Open(const json& request) {
 
   ApplySenderParameters();
 
+  bool has_turn = false;
+  for (const auto& srv : config.servers) {
+    for (const auto& url : srv.urls) {
+      if (url.rfind("turn:", 0) == 0 || url.rfind("turns:", 0) == 0) {
+        has_turn = true;
+        break;
+      }
+    }
+    if (has_turn) break;
+  }
+
   webrtc::BitrateSettings bwe;
-  // Start at full 6 Mbps even when TURN servers exist in config: OnConnectionState(kConnected)
-  // probes immediately and clamps to relay_kbps_ if TURN is nominated, while LAN/direct avoids
-  // a blurry 3 Mbps start and jumpstarts straight to 24-37 Mbps on connect.
-  bwe.start_bitrate_bps = tuning::kStartBitrateBps;
+  // Cap initial bitrate to relay_kbps_ (3 Mbps) when TURN servers are present so WAN/TURN
+  // never bursts 6 Mbps before ICE finishes nominating direct vs relayed paths.
+  bwe.start_bitrate_bps = has_turn
+                              ? std::min(tuning::kStartBitrateBps, std::max(1'500'000, relay_kbps_ * 1000))
+                              : tuning::kStartBitrateBps;
   pc_->SetBitrate(bwe);
 
   // Create the 5 LinkShell DataChannels (exact Mac parity).
@@ -389,12 +398,8 @@ bool ScreenSession::Open(const json& request) {
           tx = transceiver_;
           next_ceiling = CurrentCeilingBps();
           next_fps = frame_rate_;
-          if (next_ceiling > lan_jumpstarted_ceiling_) {
-            lan_jumpstarted_ = false;
-          }
           if (connected_.load()) {
             source_->ResendLatest();
-            early_probe_at_ms_.store(NowMillis());
           }
         }
       }
@@ -697,10 +702,6 @@ void ScreenSession::HandleConfigure(const json& msg) {
       next_ceiling = CurrentCeilingBps();
       applied_fps = frame_rate_;
       should_apply_params = true;
-      if (next_ceiling > lan_jumpstarted_ceiling_) {
-        lan_jumpstarted_ = false;
-        if (connected_.load()) early_probe_at_ms_.store(NowMillis());
-      }
       input_->SetSuspended(false);
     }
 
@@ -794,8 +795,8 @@ void ScreenSession::OnConnectionState(webrtc::PeerConnectionInterface::PeerConne
       std::lock_guard<std::mutex> lock(mu_);
       pc = pc_;
     }
-    // Immediately inspect the nominated candidate pair so relayed_ ceiling or LAN jumpstart applies
-    // within milliseconds of connect rather than waiting up to 1 s for MonitorLoop.
+    // Immediately inspect the nominated candidate pair for path logging and relayed_ ceiling
+    // ONLY (probe_only = true NEVER feeds LanFloor::Judge!).
     if (pc) {
       auto cb = webrtc::make_ref_counted<StatsCallback>(this, life_, /*probe_only=*/true);
       pc->GetStats(cb.get());
@@ -960,39 +961,26 @@ void ScreenSession::OnStats(const webrtc::scoped_refptr<const webrtc::RTCStatsRe
     }
   }
 
+  // Probe-only stats (from OnConnectionState) MUST stop after path/relayed detection:
+  // LanFloor assumes strict 1 Hz ticks with real send_delay_ms deltas and must NEVER be driven
+  // by sub-second probes.
+  if (probe_only) return;
+
   // Clear one-second ease cap after frame-rate ramp-up.
-  if (!probe_only && eased_bps_.has_value()) {
+  if (eased_bps_.has_value()) {
     eased_bps_.reset();
     ApplySenderParameters();
   }
 
-  // Judge LAN jumpstart & floor (Mac parity: jump immediately on LAN connect + 250 ms follow-up probe).
+  // Judge Wi-Fi-safe LAN floor (8 Mbps floor, 4s window, 30s recalm, max 2 lifts; never slam
+  // start_bitrate_bps so GCC ramps cleanly up to ceiling without blowing up home Wi-Fi AP buffers).
   if (connected_.load() && !paused_.load()) {
     const int ceiling = CurrentCeilingBps();
-    const int lan_target = std::min(ceiling, std::max(tuning::kLanFloorBps, ceiling * 3 / 4));
-    const bool is_lan = !is_relayed && LanFloor::IsLocal(local_ep) && LanFloor::IsLocal(remote_ep);
-    if (is_lan && !lan_jumpstarted_ && (!rtt_ms.has_value() || *rtt_ms < tuning::kLanFloorRttMs)) {
-      lan_jumpstarted_ = true;
-      lan_jumpstarted_ceiling_ = ceiling;
-      // Leave `max_bitrate_bps` unset so PeerConnection BWE never permanently caps future
-      // resolution/fps upgrades; `ApplySenderParameters()` owns the dynamic ceiling.
-      webrtc::BitrateSettings bwe;
-      bwe.start_bitrate_bps = lan_target;
-      pc_->SetBitrate(bwe);
-      ipc_->Log("LAN path detected: jumping initial bitrate estimate to " + std::to_string(lan_target / 1000) + " kbps");
-      if (!lan_floor_.current_floor().has_value()) {
-        early_probe_at_ms_.store(NowMillis() + 250);
-      }
-    }
-
     LanFloor::Second lf_sec{local_ep, remote_ep, rtt_ms, fraction_lost, send_delay_ms};
     auto action = lan_floor_.Judge(lf_sec, ceiling);
     if (action.kind == LanFloor::ActionKind::kApply) {
-      early_probe_at_ms_.store(0);
-      lan_jumpstarted_ceiling_ = std::max(lan_jumpstarted_ceiling_, ceiling);
       webrtc::BitrateSettings bwe;
       bwe.min_bitrate_bps = action.floor_bps;
-      bwe.start_bitrate_bps = lan_target;
       pc_->SetBitrate(bwe);
       ipc_->Log("LAN bitrate floor applied: " + std::to_string(action.floor_bps / 1000) + " kbps");
     } else if (action.kind == LanFloor::ActionKind::kLift) {
@@ -1001,8 +989,6 @@ void ScreenSession::OnStats(const webrtc::scoped_refptr<const webrtc::RTCStatsRe
       pc_->SetBitrate(bwe);
       ipc_->Log("LAN bitrate floor lifted: " + action.reason);
     }
-
-    if (probe_only) return;
 
     // Judge adaptive frame rate (120 -> 60 -> 30 fps without tearing down encoder).
     if (fps_ctrl_) {
@@ -1030,8 +1016,6 @@ void ScreenSession::OnStats(const webrtc::scoped_refptr<const webrtc::RTCStatsRe
       }
     }
   }
-
-  if (probe_only) return;
 
   json stats = {
       {"t", "rtc.stats"},
@@ -1064,19 +1048,6 @@ void ScreenSession::MonitorLoop() {
         if (auto sh = input_->PollShape(false)) {
           SendShape(*sh, false);
         }
-      }
-    }
-
-    int64_t early_due = early_probe_at_ms_.load();
-    if (early_due > 0 && now >= early_due && early_probe_at_ms_.compare_exchange_strong(early_due, 0)) {
-      webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;
-      {
-        std::lock_guard<std::mutex> lock(mu_);
-        pc = pc_;
-      }
-      if (pc && connected_.load() && !paused_.load()) {
-        auto cb = webrtc::make_ref_counted<StatsCallback>(this, life_, /*probe_only=*/true);
-        pc->GetStats(cb.get());
       }
     }
 

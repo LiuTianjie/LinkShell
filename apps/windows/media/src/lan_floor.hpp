@@ -6,6 +6,7 @@
 #include <unordered_set>
 
 #include "common.hpp"
+#include "native_core.hpp"
 
 namespace linkshell {
 
@@ -44,21 +45,27 @@ class LanFloor {
   };
 
   Action Judge(const Second& second, int ceiling_bps);
-  std::optional<int> current_floor() const { return floor_; }
-  int lifts() const { return lifts_; }
+  std::optional<int> current_floor() const { return core_.current_floor(); }
+  int lifts() const { return core_.lifts(); }
 
   static bool IsLocal(const std::optional<Endpoint>& ep);
   static std::string Describe(const Endpoint& local, const Endpoint& remote);
 
  private:
-  Action Lift(std::string reason);
-
-  std::optional<int> floor_;
-  std::deque<double> rtts_;
-  int calm_ = 0;
-  int lifts_ = 0;
-  int held_ = 0;
-  int queued_ = 0;
+  linkshell::native_core::LanFloorCore core_{linkshell::native_core::LanFloorTuning{
+      tuning::kLanFloorBps,
+      tuning::kLanFloorWindow,
+      tuning::kLanFloorRttMs,
+      tuning::kLanFloorLiftRttMs,
+      tuning::kLanFloorLoss,
+      tuning::kLanFloorLiftLoss,
+      tuning::kLanFloorSendDelayMs,
+      tuning::kLanFloorLiftSendDelayMs,
+      tuning::kLanFloorSettle,
+      tuning::kLanFloorLiftSendDelaySeconds,
+      tuning::kLanFloorRecalm,
+      tuning::kLanFloorMaxLifts,
+  }};
 };
 
 // Exact port of apps/mac/Sources/LinkShell/FrameRate.swift.

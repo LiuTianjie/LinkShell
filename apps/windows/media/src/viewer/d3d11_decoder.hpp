@@ -8,15 +8,18 @@
 #include <mfidl.h>
 #include <mfobjects.h>
 #include <mftransform.h>
+#include <strmif.h>
 #include <codecapi.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 
 #include "linkshell_transport.h"
+#include "native_core.hpp"
 
 namespace linkshell::viewer {
 
@@ -28,9 +31,14 @@ class DecoderAsyncWaiter;
 struct DecodedGpuFrame {
   ComPtr<ID3D11Texture2D> texture;
   UINT subresource_index = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   int width = 0;
   int height = 0;
   bool is_444 = false;
+  bool is_10bit = false;
+  bool full_range = false;
+  bool bt2020 = false;
+  bool srgb_transfer = false;
   bool is_hardware = true;
   uint32_t frame_id = 0;
   uint64_t captured_us = 0;
@@ -38,7 +46,7 @@ struct DecodedGpuFrame {
 };
 
 // Native Windows D3D11VA / Media Foundation low-latency hardware video decoder.
-// Decodes H.264, HEVC (4:2:0), and HEVC Range Extensions (4:4:4 AYUV where supported by GPU)
+// Decodes H.264, HEVC (4:2:0 NV12/P010), and HEVC Range Extensions (10-bit 4:4:4 Y410 & 8-bit AYUV)
 // directly into ID3D11Texture2D surfaces shared with DxgiPresenter on the same D3D11 device.
 class D3D11VideoDecoder {
  public:
@@ -46,21 +54,26 @@ class D3D11VideoDecoder {
   ~D3D11VideoDecoder();
 
   bool Initialize(std::string* error = nullptr);
+  bool Reinitialize(std::string* error = nullptr);
   void Reset();
+  // Marks a stream discontinuity (e.g. single-slot drop) without wiping the MFT DPB so LTR recovery works.
+  void MarkRecoverableDiscontinuity();
+  void RequestAbort() noexcept { shutting_down_.store(true); }
   void Shutdown();
 
-  // Probes whether this GPU provides a hardware Media Foundation decoder MFT for HEVC or 4:4:4.
+  // Probes (cached once per process) whether this GPU provides a hardware MF decoder MFT for HEVC or 4:4:4 (Y410/AYUV).
   static bool SupportsHardwareHevc();
   static bool SupportsHardware444();
 
   // Decodes a complete Annex-B access unit. Returns true when a VRAM frame was produced in `out_frame`,
-  // or when the frame was buffered/accepted cleanly (`out_frame->texture` may be null if awaiting keyframe).
-  // Sets `*decode_ok = false` on fatal/corrupt decode so the caller can immediately trigger LTR/IDR recovery.
+  // or false when gated/buffered/failed.
+  // Sets `*decode_ok = false` on gated/corrupt decode so the caller can immediately trigger LTR/IDR recovery.
   bool Decode(
       const uint8_t* annex_b,
       size_t len,
       LsVideoCodec codec,
       LsChromaMode chroma,
+      uint8_t flags,
       int width,
       int height,
       uint32_t frame_id,
@@ -72,12 +85,14 @@ class D3D11VideoDecoder {
   ID3D11DeviceContext* context() const { return context_.Get(); }
   ID3D11VideoDevice* video_device() const { return video_device_.Get(); }
   ID3D11VideoContext* video_context() const { return video_context_.Get(); }
-  bool has_terminal_failure() const { return terminal_failure_; }
-  bool is_hardware() const { return is_hardware_; }
+  bool has_terminal_failure() const { return terminal_failure_.load(); }
+  bool is_hardware() const { return is_hardware_.load(); }
 
  private:
+  bool CreateD3DDeviceLocked(std::string* error);
   bool CreateDecoderMft(LsVideoCodec codec, LsChromaMode chroma, int width, int height);
   bool ConfigureOutputType(LsChromaMode preferred_chroma);
+  void RefreshOutputColorMetadata();
   void DestroyMft();
   bool ExtractFrameFromSample(IMFSample* sample, int fallback_w, int fallback_h, DecodedGpuFrame* out);
   HRESULT GetAsyncEventWithTimeout(int timeout_ms, ComPtr<IMFMediaEvent>* out_ev);
@@ -92,6 +107,7 @@ class D3D11VideoDecoder {
       bool* need_more_input);
 
   std::mutex mu_;
+  std::atomic<bool> shutting_down_{false};
   ComPtr<ID3D11Device> device_;
   ComPtr<ID3D11DeviceContext> context_;
   ComPtr<ID3D11VideoDevice> video_device_;
@@ -116,16 +132,22 @@ class D3D11VideoDecoder {
   UINT output_ring_h_ = 0;
   DXGI_FORMAT output_ring_fmt_ = DXGI_FORMAT_UNKNOWN;
   int output_ring_idx_ = 0;
+
   LsVideoCodec active_codec_ = LS_CODEC_H264;
   LsChromaMode active_chroma_ = LS_CHROMA_420;
   int active_width_ = 0;
   int active_height_ = 0;
-  bool is_hardware_ = false;
+  std::atomic<bool> is_hardware_{false};
   bool mft_provides_samples_ = false;
   bool active_output_444_ = false;
-  bool terminal_failure_ = false;
+  bool active_output_10bit_ = false;
+  bool active_full_range_ = false;
+  bool active_bt2020_ = false;
+  bool active_srgb_transfer_ = false;
+  std::atomic<bool> terminal_failure_{false};
   int consecutive_errors_ = 0;
   int64_t sample_time_100ns_ = 0;
+  linkshell::native_core::DecodeGate gate_;
 };
 
 }  // namespace linkshell::viewer

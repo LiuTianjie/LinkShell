@@ -314,6 +314,77 @@ test('Windows native C++20 helpers and WPF setup engine maintain multi-GPU, dyna
   assert.match(viewerMain, /\bParseParentPidArg\b/);
   assert.match(viewerMain, /\bParentProcessWatchdog\b/);
   assert.match(viewerMain, /ParentExited\(\)/);
+  assert.match(viewerMain, /\bDecodeThreadMain\b/);
+  assert.match(viewerMain, /cbs\.on_cursor_event\s*=/);
+  assert.match(viewerMain, /type\s*==\s*"fullscreen"/);
+  assert.match(viewerMain, /\bSelectCandidateIPs\b/);
+
+  const d3dDecoder = readMedia('src/viewer/d3d11_decoder.cpp');
+  assert.match(d3dDecoder, /\bMFVideoFormat_Y410\b/);
+  assert.match(d3dDecoder, /\bDXGI_FORMAT_Y410\b/);
+  assert.match(d3dDecoder, /gate_\.ShouldAccept/);
+  assert.match(d3dDecoder, /gate_\.OnReset/);
+
+  const dxgiPresenter = readMedia('src/viewer/dxgi_presenter.cpp');
+  assert.match(dxgiPresenter, /\bCreateSwapChainForComposition\b/);
+  assert.match(dxgiPresenter, /\bIDCompositionVisual\b/);
+  assert.match(dxgiPresenter, /\bDXGI_ERROR_DEVICE_REMOVED\b/);
+  assert.match(dxgiPresenter, /\bShouldUseAllowTearing\b/);
+  assert.match(dxgiPresenter, /\bGetOrCreateInputView\b/);
+  assert.match(dxgiPresenter, /\bGetOrCreateOutputView\b/);
+  assert.match(dxgiPresenter, /\bSelectInputColorSpace\b/);
+
+  const rawInput = readMedia('src/viewer/raw_input_handler.cpp');
+  assert.match(rawInput, /\bPackClickPayload\b/);
+  assert.match(rawInput, /\bLS_POINTER_FLAG_HAS_SCROLL\b/);
+  assert.match(rawInput, /\bMultiClickTracker\b|click_tracker_/);
+  assert.match(rawInput, /\bpointer_coalescer_\b/);
+  assert.match(rawInput, /\bVK_F11\b/);
+  assert.match(rawInput, /\bVK_PROCESSKEY\b/);
+  assert.match(rawInput, /\bWM_IME_STARTCOMPOSITION\b/);
+
+  const wasapiPlayer = readMedia('src/viewer/wasapi_audio_player.cpp');
+  assert.match(wasapiPlayer, /\bAUDCLNT_STREAMFLAGS_EVENTCALLBACK\b/);
+  assert.match(wasapiPlayer, /\bSetEventHandle\b/);
+  assert.match(wasapiPlayer, /\bAudioJitterBuffer\b/);
+  assert.doesNotMatch(wasapiPlayer, /\bSleep\s*\(\s*3\s*\)/);
+
+  const nativeSenderHpp = readMedia('src/native_screen_sender.hpp');
+  assert.match(nativeSenderHpp, /#include\s+<strmif\.h>/);
+  assert.match(cmake, /synchronization\.lib/);
+
+  const nativeSenderCpp = readMedia('src/native_screen_sender.cpp');
+  assert.match(nativeSenderCpp, /static const bool kSupported/);
+  assert.match(nativeSenderCpp, /\bQpcNowMicros\b/);
+  assert.match(nativeSenderCpp, /\bConvertBgraToNv12Slot\b/);
+  assert.match(nativeSenderCpp, /\bReleaseNv12\b/);
+  assert.match(nativeSenderCpp, /\bPendingFrameMeta\b/);
+  assert.match(nativeSenderCpp, /\bInputThreadMain\b/);
+  assert.match(nativeSenderCpp, /\bUnpackClickPayload\b/);
+  assert.match(nativeSenderCpp, /\bOpenSecurePipe\b/);
+  assert.match(nativeSenderCpp, /\bCODECAPI_AVEncCommonMaxBitRate\b/);
+  assert.match(nativeSenderCpp, /\bCODECAPI_AVEncCommonBufferSize\b/);
+
+  const dxgiCapturer = readMedia('src/dxgi_capturer.cpp');
+  assert.match(dxgiCapturer, /\bGetFrameMoveRects\b/);
+  assert.match(dxgiCapturer, /\bComputeCombinedDirtyPct\b/);
+
+  assert.match(mediaCommon, /kLanFloorBps\s*=\s*8'000'000/);
+  assert.match(mediaCommon, /kLanFloorWindow\s*=\s*4/);
+  assert.match(mediaCommon, /kLanFloorRecalm\s*=\s*30/);
+  assert.match(mediaCommon, /kLanFloorMaxLifts\s*=\s*2/);
+
+  const screenSession = readMedia('src/screen_session.cpp');
+  assert.match(screenSession, /presume_writable_when_fully_relayed\s*=\s*false/);
+  assert.match(screenSession, /ice_candidate_pool_size\s*=\s*0/);
+  assert.match(screenSession, /\bhas_turn\b/);
+  assert.doesNotMatch(screenSession, /\blan_jumpstarted_\b/);
+  assert.doesNotMatch(screenSession, /\bearly_probe_at_ms_\b/);
+  assert.ok(
+    screenSession.indexOf('if (probe_only) return;') >= 0 &&
+      screenSession.indexOf('if (probe_only) return;') < screenSession.indexOf('lan_floor_.Judge('),
+    'ScreenSession::OnStats must return early on probe_only before calling lan_floor_.Judge()',
+  );
 
   const manifest = readSrc('app.manifest');
   assert.match(manifest, /PerMonitorV2/);
