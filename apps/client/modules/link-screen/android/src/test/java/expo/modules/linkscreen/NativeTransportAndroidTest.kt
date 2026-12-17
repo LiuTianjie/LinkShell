@@ -81,7 +81,7 @@ class NativeTransportAndroidTest {
   fun inspectIceServersDistinguishesTurnAndExtractsChinaStun() {
     // Mixed Gateway TURN + STUN list
     val mixed = JSONArray()
-      .put(JSONObject().put("urls", JSONArray().put("stun:turn-cn.itool.tech:3478").put("stun:stun.cloudflare.com")))
+      .put(JSONObject().put("urls", JSONArray().put("stun://turn-cn.itool.tech:3478").put("stun:stun.cloudflare.com")))
       .put(
         JSONObject()
           .put("urls", JSONArray().put("turn:turn-cn.itool.tech:3478?transport=udp").put("turn:turn-cn.itool.tech:3478?transport=tcp"))
@@ -135,5 +135,25 @@ class NativeTransportAndroidTest {
     assertEquals(19, nals[3].kind)
     assertTrue(NativeVideoDecoderAndroid.isKey(nals[3].kind, NativeVideoCodec.HEVC))
     assertTrue(NativeVideoDecoderAndroid.isPicture(nals[3].kind, NativeVideoCodec.HEVC))
+  }
+
+  @Test
+  fun surfaceOutputRendersZeroSizeCodec2FramesButSkipsEmptyEosAndInvalidSurface() {
+    // Codec2 hardware decoders routinely return info.size == 0 for valid Surface GraphicBuffers.
+    assertTrue(NativeVideoDecoderAndroid.shouldRenderSurfaceOutput(bufferFlags = 0, bufferSize = 0, surfaceValid = true))
+    assertTrue(NativeVideoDecoderAndroid.shouldRenderSurfaceOutput(bufferFlags = 0, bufferSize = 1024, surfaceValid = true))
+    // Empty EOS marker (BUFFER_FLAG_END_OF_STREAM == 4) must not be rendered.
+    assertFalse(NativeVideoDecoderAndroid.shouldRenderSurfaceOutput(bufferFlags = 4, bufferSize = 0, surfaceValid = true))
+    // Non-empty EOS frame with valid surface still renders.
+    assertTrue(NativeVideoDecoderAndroid.shouldRenderSurfaceOutput(bufferFlags = 4, bufferSize = 64, surfaceValid = true))
+    // Invalid surface must never render.
+    assertFalse(NativeVideoDecoderAndroid.shouldRenderSurfaceOutput(bufferFlags = 0, bufferSize = 0, surfaceValid = false))
+
+    // KEY_MAX_INPUT_SIZE sizing clamps cleanly between 2 MiB (720p/1080p) and 8 MiB (5K).
+    assertEquals(2 * 1024 * 1024, NativeVideoDecoderAndroid.computeMaxInputSize(1280, 720))
+    assertEquals(2 * 1024 * 1024, NativeVideoDecoderAndroid.computeMaxInputSize(1920, 1080))
+    assertEquals(2560 * 1440, NativeVideoDecoderAndroid.computeMaxInputSize(2560, 1440))
+    assertEquals(3840 * 2160, NativeVideoDecoderAndroid.computeMaxInputSize(3840, 2160))
+    assertEquals(8 * 1024 * 1024, NativeVideoDecoderAndroid.computeMaxInputSize(5120, 2880))
   }
 }

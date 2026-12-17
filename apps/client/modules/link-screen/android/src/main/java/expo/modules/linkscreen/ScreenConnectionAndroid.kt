@@ -243,6 +243,7 @@ internal class ScreenConnectionAndroid private constructor(
     private const val MAX_CONTROL_JSON_BYTES = 256_000
     private const val SCROLL_COALESCE_MS = 4L
     private const val CURSOR_ECHO_SUPPRESS_MS = 250L
+    private const val MIC_ACTIVITY_THROTTLE_MS = 15_000L
     private const val HANDSHAKE_TIMEOUT_DIRECT_MS = 2_500
     private const val HANDSHAKE_TIMEOUT_TURN_MS = 6_000
     private val STRIPPED_QUERY_KEYS = setOf(
@@ -310,6 +311,7 @@ internal class ScreenConnectionAndroid private constructor(
   var onFailure: ((String) -> Unit)? = null
   var onStats: ((JSONObject) -> Unit)? = null
   var onPictureRendered: ((Int, Int) -> Unit)? = null
+  var onPathChanged: ((String, Boolean) -> Unit)? = null
   var onAudioAvailable: ((Boolean) -> Unit)? = null
   var onMicAvailable: ((Boolean) -> Unit)? = null
   var onMicStatus: ((JSONObject) -> Unit)? = null
@@ -379,7 +381,10 @@ internal class ScreenConnectionAndroid private constructor(
   private var transportConnected = false
   private var lastTransportState = NativeTransportState.IDLE
   private var lastReportedLocalRelayed: Boolean? = null
+  private var lastLocalRelayed = false
   private var remoteRelayed = false
+  private var lastPublishedPath: String? = null
+  private var lastPublishedRelayed: Boolean? = null
   private var lastIsLan = false
   private var lastRttUs = 0L
 
@@ -400,6 +405,7 @@ internal class ScreenConnectionAndroid private constructor(
   private var micAvailable = false
   private var micSyncPending = false
   private var micHostInstalled = false
+  private var lastMicActivityAtMs = -100_000L
 
   // Pointer & continuous scroll state (mirrors macOS NativeDirectReceiver)
   private var lastPointerX = 0.5
@@ -443,10 +449,12 @@ internal class ScreenConnectionAndroid private constructor(
 
   fun attachSurface(surface: Surface?) {
     if (closed) return
-    videoDecoder.attachSurface(surface)
-    post {
-      if (!closed && transportConnected && surface != null && surface.isValid) {
-        transport?.resetRecovery()
+    val needsFreshKey = videoDecoder.attachSurface(surface)
+    if (needsFreshKey) {
+      post {
+        if (!closed && transportConnected && surface != null && surface.isValid) {
+          transport?.resetRecovery()
+        }
       }
     }
   }
@@ -597,7 +605,13 @@ internal class ScreenConnectionAndroid private constructor(
   private fun sendMicPacket(bytes: ByteArray) {
     post {
       if (closed || !session.active || !micEnabled || !transportConnected) return@post
-      transport?.sendAudio(isMic = true, data = bytes)
+      if (transport?.sendAudio(isMic = true, data = bytes) == true && ready) {
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs - lastMicActivityAtMs >= MIC_ACTIVITY_THROTTLE_MS) {
+          lastMicActivityAtMs = nowMs
+          signal(JSONObject().put("t", "activity"))
+        }
+      }
     }
   }
 
@@ -991,6 +1005,9 @@ internal class ScreenConnectionAndroid private constructor(
       }
       "path" -> {
         remoteRelayed = native.optBoolean("relayed", false)
+        if (transportConnected) {
+          publishEffectivePath(lastLocalRelayed, lastIsLan)
+        }
       }
       "stats" -> {
         senderStats = native
@@ -1095,6 +1112,20 @@ internal class ScreenConnectionAndroid private constructor(
     signal(JSONObject().put("t", "native.path").put("relayed", localRelayed))
   }
 
+  private fun publishEffectivePath(localRelayed: Boolean, isLan: Boolean) {
+    if (closed) return
+    val effectiveRelayed = localRelayed || remoteRelayed
+    val path = when {
+      effectiveRelayed -> "relay"
+      isLan -> "lan"
+      else -> "direct"
+    }
+    if (lastPublishedPath == path && lastPublishedRelayed == effectiveRelayed) return
+    lastPublishedPath = path
+    lastPublishedRelayed = effectiveRelayed
+    onPathChanged?.invoke(path, effectiveRelayed)
+  }
+
   private fun updateMediaAvailability(available: Boolean) {
     if (audioAvailable != available) {
       audioAvailable = available
@@ -1122,7 +1153,10 @@ internal class ScreenConnectionAndroid private constructor(
     val stats = current.getStats() ?: return
 
     if (transportConnected) {
+      lastLocalRelayed = stats.isRelayed
+      lastIsLan = stats.isLan
       maybeReportLocalRelayedPath(stats.isRelayed)
+      publishEffectivePath(stats.isRelayed, stats.isLan)
     }
 
     if (!session.active || (!diagnosticsEnabled && !requested)) return
@@ -1183,7 +1217,10 @@ internal class ScreenConnectionAndroid private constructor(
     transportConnected = false
     answerSent = false
     lastReportedLocalRelayed = null
+    lastLocalRelayed = false
     remoteRelayed = false
+    lastPublishedPath = null
+    lastPublishedRelayed = null
     audioAvailable = false
     micAvailable = false
     micEnabled = false
@@ -1221,7 +1258,13 @@ internal class ScreenConnectionAndroid private constructor(
           transportConnected = true
           disconnectedAtMs = null
           updateMediaAvailability(true)
-          transport?.getStats()?.let { maybeReportLocalRelayedPath(it.isRelayed) }
+          val st = transport?.getStats()
+          val localRelayedNow = st?.isRelayed == true
+          val lanNow = st?.isLan ?: isLan
+          lastLocalRelayed = localRelayedNow
+          lastIsLan = lanNow
+          maybeReportLocalRelayedPath(localRelayedNow)
+          publishEffectivePath(localRelayedNow, lanNow)
           if (!receivedPicture) onReceiving?.invoke()
         }
         NativeTransportState.DISCONNECTED -> {

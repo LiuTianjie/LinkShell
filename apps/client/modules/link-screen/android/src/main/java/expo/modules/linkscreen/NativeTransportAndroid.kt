@@ -502,7 +502,7 @@ internal class NativeTransportAndroid private constructor(
           if (lower.startsWith("turn:") && !isTcp && hasCreds) {
             hasTurnRelay = true
           } else if (lower.startsWith("stun:") && !isTcp) {
-            val cleaned = rawUrl.substring(5).substringBefore('?').trim()
+            val cleaned = rawUrl.substring(5).removePrefix("//").substringBefore('?').trim()
             val normalized = if (cleaned.isEmpty()) {
               ""
             } else if (cleaned.startsWith("[")) {

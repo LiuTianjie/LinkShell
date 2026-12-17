@@ -62,6 +62,8 @@ class LinkScreenView(
   private var micAvailable: Boolean = false
   private var micStatusMap: Map<String, Any>? = null
   private var lastEmittedMicLevel: Double? = null
+  private var connectionPath: String? = null
+  private var connectionRelayed: Boolean? = null
   private var applicationActive: Boolean = true
   private var paused: Boolean = false
   private var deferredFailure: String? = null
@@ -121,6 +123,8 @@ class LinkScreenView(
     micAvailable = false
     micStatusMap = null
     lastEmittedMicLevel = null
+    connectionPath = null
+    connectionRelayed = null
     reloadedForBridge = false
     attachStartMs = SystemClock.elapsedRealtime()
     requestLayout()
@@ -212,6 +216,8 @@ class LinkScreenView(
     payload["maxFps"] = receiverRate()
     payload["audioAvailable"] = audioAvailable
     payload["micAvailable"] = micAvailable
+    connectionPath?.let { payload["path"] = it }
+    connectionRelayed?.let { payload["relayed"] = it }
     micStatusMap?.let { payload["micStatus"] = it }
     payload.putAll(extra)
     onState(payload)
@@ -529,7 +535,17 @@ class LinkScreenView(
     conn.onReceiving = {
       mainHandler.post {
         if (disposed || connection !== conn || !active || reportedPictureWidth > 0) return@post
-        onState(mapOf("state" to "receiving", "maxFps" to receiverRate()))
+        emitState()
+      }
+    }
+
+    conn.onPathChanged = { path, relayed ->
+      mainHandler.post {
+        if (disposed || connection !== conn) return@post
+        if (connectionPath == path && connectionRelayed == relayed) return@post
+        connectionPath = path
+        connectionRelayed = relayed
+        emitState()
       }
     }
 
@@ -665,6 +681,8 @@ class LinkScreenView(
     micAvailable = false
     micStatusMap = null
     lastEmittedMicLevel = null
+    connectionPath = null
+    connectionRelayed = null
     firstFrameSeen = false
     lastPictureWidth = 0
     lastPictureHeight = 0
