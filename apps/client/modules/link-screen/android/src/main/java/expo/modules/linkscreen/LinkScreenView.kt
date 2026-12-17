@@ -56,7 +56,7 @@ class LinkScreenView(
   private var micAutoSwitch: Boolean = true
   private var micInstallToken: Int = 0
   private var micAvailable: Boolean = false
-  private var micStatusMap: Map<String, Any?>? = null
+  private var micStatusMap: Map<String, Any>? = null
   private var applicationActive: Boolean = true
   private var paused: Boolean = false
   private var deferredFailure: String? = null
@@ -181,20 +181,22 @@ class LinkScreenView(
     connection?.setMic(micEnabled, micMode, micTalking, micAutoSwitch)
   }
 
-  private fun jsonToMap(obj: JSONObject): Map<String, Any?> {
-    val map = HashMap<String, Any?>()
+  private fun jsonToMap(obj: JSONObject): Map<String, Any> {
+    val map = HashMap<String, Any>()
     val keys = obj.keys()
     while (keys.hasNext()) {
       val k = keys.next()
       val v = obj.opt(k)
-      map[k] = if (v == null || v === JSONObject.NULL) null else v
+      if (v != null && v !== JSONObject.NULL) {
+        map[k] = v
+      }
     }
     return map
   }
 
-  private fun emitState(extra: Map<String, Any?> = emptyMap()) {
+  private fun emitState(extra: Map<String, Any> = emptyMap()) {
     if (!active) return
-    val payload = HashMap<String, Any?>()
+    val payload = HashMap<String, Any>()
     payload["state"] = if (reportedPictureWidth > 0 && reportedPictureHeight > 0) "ready" else "receiving"
     if (reportedPictureWidth > 0 && reportedPictureHeight > 0) {
       payload["width"] = reportedPictureWidth
