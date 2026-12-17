@@ -27,6 +27,7 @@ pub const RECOVERY_KEY_NEEDED: u8 = 3;
 
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const VIDEO_SHARD_HEADER_LEN: usize = 48;
+pub const TURN_SHARD_DATA_CHUNK: usize = 1140; // 1140 + 48 + 36 = 1224B LSU2 + 4B ChannelData = 1228B UDP
 pub const WAN_SHARD_DATA_CHUNK: usize = MAX_PLAINTEXT_BYTES - VIDEO_SHARD_HEADER_LEN; // 1148 bytes
 pub const LAN_SHARD_DATA_CHUNK: usize = LAN_PLAINTEXT_BYTES - VIDEO_SHARD_HEADER_LEN; // 1316 bytes
 pub const SHARD_DATA_CHUNK: usize = WAN_SHARD_DATA_CHUNK;

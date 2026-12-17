@@ -38,6 +38,8 @@ pub struct LsTransportConfig {
     pub supports_yuv444: u8,
     pub supports_ltr: u8,
     pub stun_servers: *const c_char,
+    pub turn_servers_json: *const c_char,
+    pub turn_max_kbps: u32,
 }
 
 #[repr(C)]
@@ -94,6 +96,7 @@ pub struct LsTransportStats {
     pub keyframe_recoveries: u64,
     pub replay_rejects: u64,
     pub auth_rejects: u64,
+    pub is_relayed: u8,
 }
 
 #[repr(C)]
@@ -109,6 +112,7 @@ pub struct LsTransportCallbacks {
     pub on_cursor_event: Option<extern "C" fn(u32, u16, u16, u8, *mut c_void)>,
     pub on_audio_packet: Option<extern "C" fn(u8, *const u8, usize, *mut c_void)>,
     pub on_control_message: Option<extern "C" fn(*const u8, usize, *mut c_void)>,
+    pub on_local_candidate: Option<extern "C" fn(*const c_char, usize, *mut c_void)>,
 }
 
 struct FfiCallbacks {
@@ -198,6 +202,16 @@ impl EngineCallbacks for FfiCallbacks {
             f(data.as_ptr(), data.len(), self.user_data as *mut c_void);
         }
     }
+
+    fn on_local_candidate(&self, json: &str) {
+        if let Some(f) = self.raw.on_local_candidate {
+            // Pass a NUL-terminated buffer as well as exact UTF-8 byte length so C/Swift/Kotlin
+            // callers can safely use either `len` or `CStr`.
+            if let Ok(cstr) = std::ffi::CString::new(json) {
+                f(cstr.as_ptr(), json.len(), self.user_data as *mut c_void);
+            }
+        }
+    }
 }
 
 pub struct LsTransport {
@@ -242,6 +256,7 @@ fn stats_to_c(s: TransportStats) -> LsTransportStats {
         keyframe_recoveries: s.keyframe_recoveries,
         replay_rejects: s.replay_rejects,
         auth_rejects: s.auth_rejects,
+        is_relayed: s.is_relayed as u8,
     }
 }
 
@@ -253,6 +268,8 @@ unsafe fn parse_config(role: Role, cfg_ptr: *const LsTransportConfig) -> EngineC
             bind_addr: "0.0.0.0:0".to_string(),
             advertised_ips: Vec::new(),
             stun_servers: None,
+            turn_servers_json: None,
+            turn_max_kbps: 0,
             identity: IdentityKeys::generate(),
             expected_peer_sign_public: None,
             cc: default_cc,
@@ -321,11 +338,27 @@ unsafe fn parse_config(role: Role, cfg_ptr: *const LsTransportConfig) -> EngineC
                 .to_string(),
         )
     };
+    let turn_servers_json = if cfg.turn_servers_json.is_null() {
+        None
+    } else {
+        let s = CStr::from_ptr(cfg.turn_servers_json)
+            .to_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    };
     EngineConfig {
         role,
         bind_addr,
         advertised_ips,
         stun_servers,
+        turn_servers_json,
+        turn_max_kbps: cfg.turn_max_kbps,
         identity,
         expected_peer_sign_public,
         cc,
@@ -386,6 +419,7 @@ unsafe fn create_with_role(
                 on_cursor_event: None,
                 on_audio_packet: None,
                 on_control_message: None,
+                on_local_candidate: None,
             }
         } else {
             *callbacks
@@ -754,6 +788,26 @@ pub unsafe extern "C" fn ls_transport_active_peer_addr(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ls_transport_add_remote_candidate_json(
+    handle: *mut LsTransport,
+    json_utf8: *const c_char,
+    json_len: usize,
+) -> i32 {
+    if handle.is_null() || json_utf8.is_null() || json_len == 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let bytes = slice::from_raw_parts(json_utf8.cast::<u8>(), json_len);
+        let Ok(text) = std::str::from_utf8(bytes) else { return -2 };
+        match (*handle).engine.add_remote_candidate_json(text) {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ls_transport_destroy(handle: *mut LsTransport) {
     if handle.is_null() {
         return;
@@ -841,6 +895,8 @@ mod tests {
                 supports_yuv444: 1,
                 supports_ltr: 1,
                 stun_servers: std::ptr::null(),
+                turn_servers_json: std::ptr::null(),
+                turn_max_kbps: 0,
             };
             let r_cfg = LsTransportConfig {
                 identity: recv_id,
@@ -867,6 +923,7 @@ mod tests {
                 on_cursor_event: None,
                 on_audio_packet: None,
                 on_control_message: None,
+                on_local_candidate: None,
             };
 
             let sender = ls_transport_create_sender(
@@ -960,6 +1017,27 @@ mod tests {
             assert_eq!(ls_transport_get_stats(sender, &mut stats), 0);
             assert!(stats.auth_rejects >= 1, "rogue spoofed packet must be rejected");
             assert_eq!(stats.frames_sent, 1);
+            assert_eq!(stats.is_relayed, 0);
+
+            // Verify Phase 6A trickle candidate C ABI accepts valid JSON and rejects malformed JSON.
+            let cand_ok = b"{\"ip\":\"203.0.113.50\",\"port\":49160,\"relayed\":true}";
+            assert_eq!(
+                ls_transport_add_remote_candidate_json(
+                    sender,
+                    cand_ok.as_ptr() as *const c_char,
+                    cand_ok.len()
+                ),
+                0
+            );
+            let cand_bad = b"not-json";
+            assert_ne!(
+                ls_transport_add_remote_candidate_json(
+                    sender,
+                    cand_bad.as_ptr() as *const c_char,
+                    cand_bad.len()
+                ),
+                0
+            );
 
             let mut peer_buf = [0 as c_char; 128];
             let peer_len = ls_transport_active_peer_addr(sender, peer_buf.as_mut_ptr(), peer_buf.len());

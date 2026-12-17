@@ -103,6 +103,10 @@ typedef struct LsTransportConfig {
   uint8_t supports_ltr;
   /* Optional comma-separated STUN servers ("host:port,..."). NULL uses defaults/env; "" or "off" disables STUN. */
   const char *stun_servers;
+  /* Optional JSON array of TURN servers (WebRTC iceServers / turn.credentials shape). NULL/"" disables TURN. */
+  const char *turn_servers_json;
+  /* Maximum video bitrate in kbps while active path is TURN-relayed (0 defaults to 6000 kbps). */
+  uint32_t turn_max_kbps;
 } LsTransportConfig;
 
 /* Per-frame metadata exchanged across the C ABI */
@@ -156,6 +160,8 @@ typedef struct LsTransportStats {
   uint64_t keyframe_recoveries;
   uint64_t replay_rejects;
   uint64_t auth_rejects;
+  /* 1 if active media path is relayed via TURN, 0 if direct (LAN / WAN / Tailscale). */
+  uint8_t is_relayed;
 } LsTransportStats;
 
 /* Callback table invoked from transport I/O thread (must not call ls_transport_destroy inline) */
@@ -184,6 +190,9 @@ typedef struct LsTransportCallbacks {
   void (*on_cursor_event)(uint32_t seq, uint16_t x_u16, uint16_t y_u16, uint8_t flags, void *user_data);
   void (*on_audio_packet)(uint8_t is_mic, const uint8_t *data, size_t len, void *user_data);
   void (*on_control_message)(const uint8_t *data, size_t len, void *user_data);
+  /* Optional trickle callback emitted when async STUN reflexive or TURN relayed candidates arrive.
+   * json_utf8 is {"ip":"...","port":12345,"relayed":true|false}. May be NULL. */
+  void (*on_local_candidate)(const char *json_utf8, size_t len, void *user_data);
 } LsTransportCallbacks;
 
 typedef struct LsTransport LsTransport;
@@ -307,12 +316,19 @@ int32_t ls_transport_get_stats(
     const LsTransport *handle,
     LsTransportStats *out_stats);
 
-/* Writes the currently selected active peer endpoint ("ip:port", NUL-terminated) into out_buf.
- * Returns byte length (>0), 0 if no active peer yet, or <0 on error. */
+/* Writes the currently selected active peer endpoint ("ip:port", or "turn:ip:port" when relayed,
+ * NUL-terminated) into out_buf. Returns byte length (>0), 0 if no active peer yet, or <0 on error. */
 int32_t ls_transport_active_peer_addr(
     const LsTransport *handle,
     char *out_buf,
     size_t out_cap);
+
+/* Ingest a trickled remote candidate JSON ({"ip":"...","port":12345,"relayed":true|false} or
+ * {"endpoint":"ip:port","relayed":true|false}). Returns 0 on success or <0 on error. */
+int32_t ls_transport_add_remote_candidate_json(
+    LsTransport *handle,
+    const char *json_utf8,
+    size_t json_len);
 
 /* Stop I/O thread, close socket, zeroize keys, and free handle. Safe with NULL. */
 void ls_transport_destroy(LsTransport *handle);

@@ -16,6 +16,7 @@ use crate::crypto::{
     PACKET_HEADER_LEN,
 };
 use crate::fec::AdaptiveFecPolicy;
+use crate::nat_map::{self, ActiveNatMapping};
 use crate::protocol::{
     decode_input_bundle, fragment_video_frame_ex, CompactPointerState, FeedbackWire,
     FrameReassembler, InputReceiverGate, InputSenderQueue, LtrRecoveryTracker, NackEntry,
@@ -23,9 +24,10 @@ use crate::protocol::{
     FRAME_FLAG_KEY, FRAME_FLAG_LTR_REFRESH, LAN_SHARD_DATA_CHUNK, MAX_FRAME_BYTES, PKT_AUDIO,
     PKT_CONTROL, PKT_FEEDBACK, PKT_HELLO, PKT_HELLO_ACK, PKT_INPUT_ACK, PKT_INPUT_BUNDLE,
     PKT_KEEPALIVE, PKT_RECOVERY_REQ, PKT_VIDEO_SHARD, RECOVERY_DECODE_ERR, RECOVERY_EXPIRED,
-    RECOVERY_KEY_NEEDED, WAN_SHARD_DATA_CHUNK,
+    RECOVERY_KEY_NEEDED, TURN_SHARD_DATA_CHUNK, WAN_SHARD_DATA_CHUNK,
 };
-use crate::stun;
+use crate::stun::{self, DualStunTracker};
+use crate::turn::{self, ResolvedTurnServer, TurnClient, TurnEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -59,6 +61,10 @@ pub struct EngineConfig {
     pub supports_hevc: bool,
     pub supports_yuv444: bool,
     pub supports_ltr: bool,
+    /// Optional JSON array of TURN servers (same schema as WebRTC `iceServers` / `turn.credentials`).
+    pub turn_servers_json: Option<String>,
+    /// Maximum bitrate cap (kbps) while active path is relayed via TURN (`0` defaults to `6000`).
+    pub turn_max_kbps: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -98,6 +104,7 @@ pub struct TransportStats {
     pub keyframe_recoveries: u64,
     pub replay_rejects: u64,
     pub auth_rejects: u64,
+    pub is_relayed: bool,
 }
 
 pub trait EngineCallbacks: Send + Sync + 'static {
@@ -109,6 +116,7 @@ pub trait EngineCallbacks: Send + Sync + 'static {
     fn on_cursor_event(&self, _seq: u32, _x_u16: u16, _y_u16: u16, _flags: u8) {}
     fn on_audio_packet(&self, _is_mic: bool, _data: &[u8]) {}
     fn on_control_message(&self, _data: &[u8]) {}
+    fn on_local_candidate(&self, _json: &str) {}
 }
 
 struct CachedShard {
@@ -134,12 +142,25 @@ const HELLO_FLAG_V2_EXT: u16 = 1 << 3;
 const PKT_FLAG_HANDSHAKE_CONFIRM: u16 = 1 << 14;
 const PKT_FLAG_PROBE: u16 = 1 << 15;
 
-const MAX_PATHS: usize = 8;
+const MAX_PATHS: usize = 24;
+const DEFAULT_TURN_MAX_KBPS: u32 = 6_000;
+/// Give direct candidates (LAN, IPv4 Direct, Global IPv6, UPnP/PCP, Dual-STUN predicted)
+/// a 380ms head start before punching Tier 4 TURN relay so direct paths always win first.
+const TURN_PUNCH_HEADSTART_US: u64 = 380_000;
 const PATH_PROBE_INTERVAL_US: u64 = 3_000_000;
 const PATH_HOLD_US: u64 = 500_000;
 const PATH_HYSTERESIS_US: f64 = 3_000.0;
 const PATH_STALE_FAILOVER_US: u64 = 2_500_000;
 const PATH_ALIVE_WINDOW_US: u64 = 4_500_000;
+
+#[inline]
+fn format_socket_addr(addr: SocketAddr) -> String {
+    let norm = normalize_addr(addr);
+    match norm {
+        SocketAddr::V4(v4) => format!("{}:{}", v4.ip(), v4.port()),
+        SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
+    }
+}
 
 #[inline]
 fn normalize_addr(addr: SocketAddr) -> SocketAddr {
@@ -214,9 +235,18 @@ fn shares_private_lan_subnet(local_eps: &[String], remote_eps: &[String]) -> boo
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PathKey {
+    pub addr: SocketAddr,
+    pub via_turn: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PathEntry {
     pub addr: SocketAddr,
+    pub via_turn: bool,
+    pub remote_relayed: bool,
+    pub is_predicted: bool,
     pub is_private_lan: bool,
     pub is_tailscale: bool,
     pub srtt_us: f64,
@@ -227,11 +257,14 @@ pub(crate) struct PathEntry {
 }
 
 impl PathEntry {
-    fn new(addr: SocketAddr) -> Self {
+    fn new(addr: SocketAddr, via_turn: bool, remote_relayed: bool, is_predicted: bool) -> Self {
         let norm = normalize_addr(addr);
         let (is_private_lan, is_tailscale) = classify_peer_addr(norm);
         Self {
             addr: norm,
+            via_turn,
+            remote_relayed,
+            is_predicted,
             is_private_lan,
             is_tailscale,
             srtt_us: 0.0,
@@ -240,6 +273,19 @@ impl PathEntry {
             last_rx_us: 0,
             last_probe_tx_us: 0,
         }
+    }
+
+    #[inline]
+    pub fn key(&self) -> PathKey {
+        PathKey {
+            addr: self.addr,
+            via_turn: self.via_turn,
+        }
+    }
+
+    #[inline]
+    pub fn is_relayed(&self) -> bool {
+        self.via_turn || self.remote_relayed
     }
 
     fn is_fresh(&self, now_us: u64) -> bool {
@@ -251,12 +297,15 @@ impl PathEntry {
     }
 
     /// Priority tier (lower is better):
-    /// 0 = healthy RFC1918/local LAN (<20ms min RTT, <100ms SRTT, <15% loss)
+    /// 0 = healthy RFC1918/local LAN (<35ms min RTT, <100ms SRTT, <15% loss)
     /// 1 = degraded private LAN
-    /// 2 = direct WAN (public IPv4/IPv6 via STUN or direct)
+    /// 2 = direct WAN (public IPv4, UPnP/PCP mapped, Dual-STUN predicted, Global IPv6 2000::/3)
     /// 3 = Tailscale CGNAT (100.64/10 or fd7a:115c:a1e0::/48)
+    /// 4 = TURN Relay (local `via_turn` or remote relayed candidate)
     fn tier(&self) -> u8 {
-        if self.is_private_lan {
+        if self.is_relayed() {
+            4
+        } else if self.is_private_lan {
             let rtt_ok = (!self.min_rtt_us.is_finite() || self.min_rtt_us < 35_000.0)
                 && (self.srtt_us <= 0.0 || self.srtt_us < 100_000.0);
             if rtt_ok && self.loss_ewma < 0.15 {
@@ -279,78 +328,146 @@ impl PathEntry {
         } else {
             50_000.0
         };
-        let tailscale_penalty = if self.is_tailscale { 2_000.0 } else { 0.0 };
-        rtt + (self.loss_ewma as f64) * 200_000.0 + tailscale_penalty
+        let penalty = if self.is_relayed() {
+            5_000.0
+        } else if self.is_tailscale {
+            2_000.0
+        } else {
+            0.0
+        };
+        rtt + (self.loss_ewma as f64) * 200_000.0 + penalty
     }
 }
 
-/// Scored multi-path peer table (up to 8 candidates) preventing slower Tailscale/WAN hole-punch
-/// packets from hijacking an active RFC1918 LAN path, while supporting seamless LAN roaming and failover.
+/// Scored multi-path peer table (up to 24 candidates across LAN, Direct WAN/IPv6/UPnP/Predicted,
+/// Tailscale, and Tier 4 TURN Relay) preventing slower Tailscale/WAN/TURN packets from hijacking
+/// a higher-priority path, while supporting instant roam-up from TURN -> Direct/LAN and failover.
 #[derive(Debug, Default)]
 pub(crate) struct PathTable {
     entries: Vec<PathEntry>,
-    active: Option<SocketAddr>,
+    active: Option<PathKey>,
     active_switched_us: u64,
 }
 
 impl PathTable {
+    #[cfg(test)]
     pub fn add_candidate(&mut self, addr: SocketAddr) {
+        let _ = self.add_candidate_ex(addr, false, false, false);
+    }
+
+    pub fn add_candidate_ex(
+        &mut self,
+        addr: SocketAddr,
+        via_turn: bool,
+        remote_relayed: bool,
+        is_predicted: bool,
+    ) -> bool {
         let norm = normalize_addr(addr);
-        if self.entries.iter().any(|e| e.addr == norm) {
-            return;
+        let key = PathKey {
+            addr: norm,
+            via_turn,
+        };
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.key() == key) {
+            if !is_predicted {
+                existing.is_predicted = false;
+            }
+            if remote_relayed {
+                existing.remote_relayed = true;
+            }
+            return false;
         }
-        let cand = PathEntry::new(norm);
+        let cand = PathEntry::new(norm, via_turn, remote_relayed, is_predicted);
         if self.entries.len() < MAX_PATHS {
             self.entries.push(cand);
-        } else if cand.is_private_lan {
-            // Evict a non-active, non-LAN entry so LAN candidates are never crowded out.
-            if let Some(pos) = self
+        } else if !is_predicted {
+            // Never let predicted guesses crowd out real candidates; evict an unresponded predicted
+            // entry first, or else a non-active lower-tier entry.
+            let evict_pos = self
                 .entries
                 .iter()
-                .position(|e| Some(e.addr) != self.active && !e.is_private_lan)
-            {
+                .position(|e| Some(e.key()) != self.active && e.is_predicted && e.last_rx_us == 0)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| Some(e.key()) != self.active && e.tier() > cand.tier())
+                        .max_by_key(|(_, e)| e.tier())
+                        .map(|(i, _)| i)
+                });
+            if let Some(pos) = evict_pos {
                 self.entries[pos] = cand;
+            } else {
+                return false;
             }
+        } else {
+            return false;
         }
-        // Keep private LAN candidates first for initial handshake fanout order.
+        // Keep highest-priority candidates first for handshake fanout order:
+        // LAN -> Direct WAN (IPv4/IPv6/UPnP) -> Predicted -> Tailscale -> TURN Relay.
+        self.entries.sort_by_key(|e| {
+            (
+                e.is_relayed(),
+                !e.is_private_lan,
+                e.is_tailscale,
+                e.is_predicted,
+            )
+        });
+        true
+    }
+
+    pub fn candidate_keys(&self, include_relayed: bool) -> Vec<PathKey> {
         self.entries
-            .sort_by_key(|e| (!e.is_private_lan, e.is_tailscale));
+            .iter()
+            .filter(|e| include_relayed || !e.is_relayed())
+            .map(|e| e.key())
+            .collect()
     }
 
-    pub fn candidate_addrs(&self) -> Vec<SocketAddr> {
-        self.entries.iter().map(|e| e.addr).collect()
+    pub fn has_non_relayed_candidate(&self) -> bool {
+        self.entries.iter().any(|e| !e.is_relayed())
     }
 
+    #[cfg(test)]
     pub fn active_addr(&self) -> Option<SocketAddr> {
+        self.active.map(|k| k.addr)
+    }
+
+    pub fn active_key(&self) -> Option<PathKey> {
         self.active
     }
 
     pub fn active_entry(&self) -> Option<&PathEntry> {
         let active = self.active?;
-        self.entries.iter().find(|e| e.addr == active)
+        self.entries.iter().find(|e| e.key() == active)
     }
 
-    fn upsert_idx(&mut self, addr: SocketAddr, now_us: u64) -> Option<usize> {
-        let norm = normalize_addr(addr);
-        if let Some(idx) = self.entries.iter().position(|e| e.addr == norm) {
+    fn upsert_idx(&mut self, key: PathKey, now_us: u64) -> Option<usize> {
+        let norm_key = PathKey {
+            addr: normalize_addr(key.addr),
+            via_turn: key.via_turn,
+        };
+        if let Some(idx) = self.entries.iter().position(|e| e.key() == norm_key) {
             return Some(idx);
         }
-        let entry = PathEntry::new(norm);
+        let entry = PathEntry::new(norm_key.addr, norm_key.via_turn, false, false);
         if self.entries.len() < MAX_PATHS {
             self.entries.push(entry);
             return Some(self.entries.len() - 1);
         }
-        // Evict the worst non-active entry (prefer evicting stale or lower-tier entries).
+        // Evict the worst non-active entry (prefer unresponded predicted, then stale or lower-tier).
         let evict_idx = self
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| Some(e.addr) != self.active)
+            .filter(|(_, e)| Some(e.key()) != self.active)
             .max_by(|(_, a), (_, b)| {
+                let a_pred_dead = a.is_predicted && a.last_rx_us == 0;
+                let b_pred_dead = b.is_predicted && b.last_rx_us == 0;
                 let a_dead = !a.is_alive(now_us);
                 let b_dead = !b.is_alive(now_us);
-                a_dead
-                    .cmp(&b_dead)
+                a_pred_dead
+                    .cmp(&b_pred_dead)
+                    .then_with(|| a_dead.cmp(&b_dead))
                     .then_with(|| a.tier().cmp(&b.tier()))
                     .then_with(|| a.score_us().total_cmp(&b.score_us()))
             })
@@ -359,49 +476,84 @@ impl PathTable {
         Some(evict_idx)
     }
 
-    /// Records authenticated packet receipt from `addr` and evaluates path selection with
-    /// strict anti-hijack & hysteresis guards. Returns `Some(new_active)` if active path changed.
+    /// Legacy non-TURN wrapper used by existing unit tests.
+    #[cfg(test)]
     pub fn on_rx(&mut self, addr: SocketAddr, now_us: u64) -> Option<SocketAddr> {
-        let Some(idx) = self.upsert_idx(addr, now_us) else {
+        self.on_rx_key(
+            PathKey {
+                addr: normalize_addr(addr),
+                via_turn: false,
+            },
+            now_us,
+        )
+        .map(|k| k.addr)
+    }
+
+    /// Records authenticated packet receipt on `key` and evaluates path selection with
+    /// strict anti-hijack & hysteresis guards. Returns `Some(new_active)` if active path changed.
+    pub fn on_rx_key(&mut self, key: PathKey, now_us: u64) -> Option<PathKey> {
+        let Some(idx) = self.upsert_idx(key, now_us) else {
             return None;
         };
         self.entries[idx].last_rx_us = now_us.max(1);
-        self.select_best(now_us)
+        self.entries[idx].is_predicted = false;
+        self.select_best_key(now_us)
     }
 
-    /// Records a measured RTT sample on `addr` and evaluates path roaming with hysteresis.
+    /// Legacy non-TURN wrapper used by existing unit tests.
+    #[cfg(test)]
     pub fn on_rtt(&mut self, addr: SocketAddr, rtt_us: u64, now_us: u64) -> Option<SocketAddr> {
-        let Some(idx) = self.upsert_idx(addr, now_us) else {
+        self.on_rtt_key(
+            PathKey {
+                addr: normalize_addr(addr),
+                via_turn: false,
+            },
+            rtt_us,
+            now_us,
+        )
+        .map(|k| k.addr)
+    }
+
+    /// Records a measured RTT sample on `key` and evaluates path roaming with hysteresis.
+    pub fn on_rtt_key(&mut self, key: PathKey, rtt_us: u64, now_us: u64) -> Option<PathKey> {
+        let Some(idx) = self.upsert_idx(key, now_us) else {
             return None;
         };
         let rtt = (rtt_us as f64).clamp(50.0, 5_000_000.0);
         let e = &mut self.entries[idx];
         e.last_rx_us = now_us.max(1);
+        e.is_predicted = false;
         e.min_rtt_us = e.min_rtt_us.min(rtt);
         if e.srtt_us <= 0.0 {
             e.srtt_us = rtt;
         } else {
             e.srtt_us = e.srtt_us * 0.75 + rtt * 0.25;
         }
-        self.select_best(now_us)
+        self.select_best_key(now_us)
     }
 
     pub fn update_active_loss(&mut self, loss: f32) {
         if let Some(active) = self.active {
-            if let Some(e) = self.entries.iter_mut().find(|e| e.addr == active) {
+            if let Some(e) = self.entries.iter_mut().find(|e| e.key() == active) {
                 e.loss_ewma = e.loss_ewma * 0.75 + loss.clamp(0.0, 1.0) * 0.25;
             }
         }
     }
 
-    pub fn select_best(&mut self, now_us: u64) -> Option<SocketAddr> {
+    pub fn select_best_key(&mut self, now_us: u64) -> Option<PathKey> {
         // Prefer freshly-responsive paths (< 2.5s since last RX) so a dead/stale active LAN
-        // immediately fails over to a live Tailscale/WAN path instead of waiting 4.5s.
+        // immediately fails over to a live Direct/Tailscale/TURN path instead of waiting 4.5s.
         let pick_from = |fresh_only: bool| {
             self.entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| if fresh_only { e.is_fresh(now_us) } else { e.is_alive(now_us) })
+                .filter(|(_, e)| {
+                    if fresh_only {
+                        e.is_fresh(now_us)
+                    } else {
+                        e.is_alive(now_us)
+                    }
+                })
                 .min_by(|(_, a), (_, b)| {
                     a.tier()
                         .cmp(&b.tier())
@@ -412,17 +564,18 @@ impl PathTable {
         let best_idx = pick_from(true).or_else(|| pick_from(false))?;
 
         let best = &self.entries[best_idx];
-        let Some(cur_addr) = self.active else {
-            self.active = Some(best.addr);
+        let best_key = best.key();
+        let Some(cur_key) = self.active else {
+            self.active = Some(best_key);
             self.active_switched_us = now_us;
             return self.active;
         };
-        if cur_addr == best.addr {
+        if cur_key == best_key {
             return None;
         }
 
-        let Some(cur) = self.entries.iter().find(|e| e.addr == cur_addr) else {
-            self.active = Some(best.addr);
+        let Some(cur) = self.entries.iter().find(|e| e.key() == cur_key) else {
+            self.active = Some(best_key);
             self.active_switched_us = now_us;
             return self.active;
         };
@@ -430,28 +583,29 @@ impl PathTable {
         let cur_stale = cur.last_rx_us == 0
             || now_us.saturating_sub(cur.last_rx_us) >= PATH_STALE_FAILOVER_US;
         if cur_stale {
-            self.active = Some(best.addr);
+            self.active = Some(best_key);
             self.active_switched_us = now_us;
             return self.active;
         }
 
         let cur_tier = cur.tier();
         let best_tier = best.tier();
-        // NEVER allow a lower-priority tier (e.g. Tailscale 100.64/10 or WAN) to hijack
-        // a live higher-priority path (e.g. RFC1918 LAN <20ms)!
+        // NEVER allow a lower-priority tier (e.g. Tailscale 100.64/10, WAN, or TURN) to hijack
+        // a live higher-priority path (e.g. RFC1918 LAN or Direct WAN)!
         if best_tier > cur_tier {
             return None;
         }
-        // Upgrading to a strictly better tier (e.g. roaming from Tailscale/WAN onto confirmed RFC1918 LAN):
-        // allow immediately once the LAN path has proved live (or measured <20ms RTT)!
+        // Upgrading to a strictly better tier:
+        // - Roam immediately when reaching Tier 0 LAN OR roaming UP off Tier 4 TURN Relay!
+        // - Otherwise require the 500ms hold window.
         if best_tier < cur_tier {
-            if best_tier == 0 {
-                self.active = Some(best.addr);
+            if best_tier == 0 || cur_tier == 4 {
+                self.active = Some(best_key);
                 self.active_switched_us = now_us;
                 return self.active;
             }
             if now_us.saturating_sub(self.active_switched_us) >= PATH_HOLD_US {
-                self.active = Some(best.addr);
+                self.active = Some(best_key);
                 self.active_switched_us = now_us;
                 return self.active;
             }
@@ -467,7 +621,7 @@ impl PathTable {
             return None;
         }
         if cur.srtt_us <= 0.0 || (cur.score_us() - best.score_us()) >= PATH_HYSTERESIS_US {
-            self.active = Some(best.addr);
+            self.active = Some(best_key);
             self.active_switched_us = now_us;
             return self.active;
         }
@@ -475,17 +629,29 @@ impl PathTable {
     }
 
     /// Returns non-active candidates due for periodic roaming probes (every 3 seconds).
-    pub fn take_due_probes(&mut self, now_us: u64) -> Vec<SocketAddr> {
+    /// Skips unresponded symmetric-NAT predicted guesses once connected, and skips probing
+    /// Tier 4 TURN paths while a direct/LAN path is fresh (avoiding idle TURN bandwidth).
+    pub fn take_due_probes_keys(&mut self, now_us: u64) -> Vec<PathKey> {
+        let active_non_relayed_fresh = self
+            .active_entry()
+            .map(|e| !e.is_relayed() && e.is_fresh(now_us))
+            .unwrap_or(false);
         let mut out = Vec::new();
         for e in &mut self.entries {
-            if Some(e.addr) == self.active {
+            if Some(e.key()) == self.active {
+                continue;
+            }
+            if e.is_predicted && e.last_rx_us == 0 {
+                continue;
+            }
+            if active_non_relayed_fresh && e.is_relayed() {
                 continue;
             }
             if e.last_probe_tx_us == 0
                 || now_us.saturating_sub(e.last_probe_tx_us) >= PATH_PROBE_INTERVAL_US
             {
                 e.last_probe_tx_us = now_us.max(1);
-                out.push(e.addr);
+                out.push(e.key());
             }
         }
         out
@@ -651,8 +817,12 @@ struct SharedState {
     supports_ltr: bool,
     peer_supports_v2: bool,
     local_endpoints: Vec<String>,
-    stun_tx_id: Option<[u8; 12]>,
+    dual_stun: Option<DualStunTracker>,
     stun_done: bool,
+    turn: Option<TurnClient>,
+    turn_max_kbps: u32,
+    nat_mapping: Option<ActiveNatMapping>,
+    pending_local_candidates: VecDeque<String>,
     remote_sign_pub: Option<[u8; 32]>,
     remote_box_pub: Option<[u8; 32]>,
     remote_eph_pub: Option<[u8; 32]>,
@@ -747,25 +917,59 @@ impl SharedState {
 
     fn sync_cc_active_path(&mut self) {
         if let Some(entry) = self.paths.active_entry() {
-            let priv_lan = entry.is_private_lan;
+            let relayed = entry.is_relayed();
+            let priv_lan = entry.is_private_lan && !relayed;
+            let relay_cap = if relayed {
+                Some(self.turn_max_kbps.saturating_mul(1_000))
+            } else {
+                None
+            };
             self.cc.set_peer_private_lan(priv_lan);
+            self.cc.set_relay_bitrate_cap(relay_cap);
         }
     }
 
+    fn add_remote_endpoint(
+        &mut self,
+        addr: SocketAddr,
+        remote_relayed: bool,
+        is_predicted: bool,
+    ) -> bool {
+        let norm = normalize_addr(addr);
+        let mut added = self
+            .paths
+            .add_candidate_ex(norm, false, remote_relayed, is_predicted);
+        if !is_predicted && turn::is_turn_allowed_peer_ip(norm.ip()) {
+            if let Some(turn) = self.turn.as_mut() {
+                if turn.ensure_peer(norm) {
+                    added |= self.paths.add_candidate_ex(norm, true, remote_relayed, false);
+                }
+            }
+        }
+        added
+    }
+
     /// Applies an active-path transition (`prev_active -> new_active`), resetting CC's OWD/RTT
-    /// baselines when migrating across distinct paths so LAN -> Tailscale/WAN failover never
-    /// latches stale LAN baselines into permanent false `Overusing`, dropping any oversized
-    /// LAN-PMTU shards on downgrade to WAN/Tailscale, and returning a state notification when
-    /// already `Connected` so callers update `is_lan` / `rtt_us` immediately.
+    /// baselines when migrating across distinct paths so LAN -> Tailscale/WAN/TURN failover never
+    /// latches stale baselines into permanent false `Overusing`, updating the TURN bitrate cap,
+    /// dropping any oversized shards on PMTU downgrade, and returning a state notification when
+    /// already `Connected` so callers update `is_lan` / `rtt_us` / `is_relayed` immediately.
     fn apply_path_switch(
         &mut self,
-        prev_active: Option<SocketAddr>,
-        switched: Option<SocketAddr>,
+        prev_active: Option<PathKey>,
+        switched: Option<PathKey>,
         now_us: u64,
     ) -> Option<(TransportState, u32, bool)> {
-        if let (Some(old_addr), Some(new_addr)) = (prev_active, switched) {
-            if old_addr != new_addr {
+        if let (Some(old_key), Some(new_key)) = (prev_active, switched) {
+            if old_key != new_key {
                 if let Some(entry) = self.paths.active_entry().cloned() {
+                    let relayed = entry.is_relayed();
+                    let priv_lan = entry.is_private_lan && !relayed;
+                    let relay_cap = if relayed {
+                        Some(self.turn_max_kbps.saturating_mul(1_000))
+                    } else {
+                        None
+                    };
                     let path_rtt = if entry.srtt_us > 0.0 {
                         Some(entry.srtt_us.round() as u64)
                     } else if entry.min_rtt_us.is_finite() {
@@ -773,12 +977,14 @@ impl SharedState {
                     } else {
                         None
                     };
-                    self.cc.on_path_switched(entry.is_private_lan, path_rtt);
+                    self.cc.set_relay_bitrate_cap(relay_cap);
+                    self.cc.on_path_switched(priv_lan, path_rtt);
                     if path_rtt.is_none() {
                         self.last_keepalive_tx_us = 0;
                     }
-                    if self.active_shard_data_chunk() <= WAN_SHARD_DATA_CHUNK {
-                        let _ = self.drop_oversized_lan_shards(now_us);
+                    let max_chunk = self.active_shard_data_chunk();
+                    if max_chunk <= WAN_SHARD_DATA_CHUNK {
+                        let _ = self.drop_oversized_shards(max_chunk, now_us);
                     }
                     if self.state == TransportState::Connected {
                         return Some((
@@ -795,15 +1001,13 @@ impl SharedState {
         None
     }
 
-    /// Drops queued/cached video shards exceeding WAN PMTU (`WAN_SHARD_DATA_CHUNK`) after an
-    /// `EMSGSIZE` error (e.g. RFC1918 VPN with low MTU) or a LAN -> Tailscale/WAN failover,
-    /// triggering recovery if any in-flight data shard was evicted so the next frame encodes
-    /// cleanly at `WAN_SHARD_DATA_CHUNK` (`<= 1232B` UDP).
-    fn drop_oversized_lan_shards(&mut self, now_us: u64) -> bool {
+    /// Drops queued/cached video shards exceeding `max_chunk` after an `EMSGSIZE` error
+    /// or a LAN -> WAN/TURN failover, triggering recovery if any in-flight data shard was evicted.
+    fn drop_oversized_shards(&mut self, max_chunk: usize, now_us: u64) -> bool {
         let mut evicted_data = false;
         let mut retained_bytes = 0usize;
         self.paced_shards.retain(|item| {
-            let keep = item.shard.payload.len() <= WAN_SHARD_DATA_CHUNK;
+            let keep = item.shard.payload.len() <= max_chunk;
             if keep {
                 retained_bytes += item.shard.payload.len() + 64;
             } else if !item.is_parity {
@@ -814,12 +1018,12 @@ impl SharedState {
         self.paced_bytes = retained_bytes;
         self.cc.set_queued_bytes(retained_bytes);
         self.urgent_shards
-            .retain(|sh| sh.payload.len() <= WAN_SHARD_DATA_CHUNK);
+            .retain(|sh| sh.payload.len() <= max_chunk);
         self.retransmit_cache.retain(|(_, cached)| {
             cached
                 .shards
                 .values()
-                .all(|e| e.shard.payload.len() <= WAN_SHARD_DATA_CHUNK)
+                .all(|e| e.shard.payload.len() <= max_chunk)
         });
         if evicted_data {
             let last_f = self.last_encoded_frame_id;
@@ -830,12 +1034,23 @@ impl SharedState {
         evicted_data
     }
 
+    #[cfg(test)]
+    fn drop_oversized_lan_shards(&mut self, now_us: u64) -> bool {
+        self.drop_oversized_shards(WAN_SHARD_DATA_CHUNK, now_us)
+    }
+
     fn active_shard_data_chunk(&self) -> usize {
-        if !self.lan_pmtu_disabled && self.peer_supports_v2 && self.cc.is_lan() {
-            if let Some(entry) = self.paths.active_entry() {
-                if entry.is_private_lan && !entry.is_tailscale {
-                    return LAN_SHARD_DATA_CHUNK;
-                }
+        if let Some(entry) = self.paths.active_entry() {
+            if entry.is_relayed() {
+                return TURN_SHARD_DATA_CHUNK;
+            }
+            if !self.lan_pmtu_disabled
+                && self.peer_supports_v2
+                && self.cc.is_lan()
+                && entry.is_private_lan
+                && !entry.is_tailscale
+            {
+                return LAN_SHARD_DATA_CHUNK;
             }
         }
         WAN_SHARD_DATA_CHUNK
@@ -958,6 +1173,11 @@ impl SharedState {
             keyframe_recoveries: self.ltr.keyframe_recoveries,
             replay_rejects: self.replay_rejects,
             auth_rejects: self.auth_rejects,
+            is_relayed: self
+                .paths
+                .active_entry()
+                .map(|e| e.is_relayed())
+                .unwrap_or(false),
         }
     }
 
@@ -1030,6 +1250,8 @@ pub struct TransportEngine {
     stun_notify: Arc<(Mutex<bool>, Condvar)>,
     stun_started: Instant,
     stun_deadline: Instant,
+    turn_notify: Arc<(Mutex<bool>, Condvar)>,
+    turn_started: Instant,
     callbacks: Arc<dyn EngineCallbacks>,
     running: Arc<AtomicBool>,
     waiter: Arc<IoWaiter>,
@@ -1895,12 +2117,48 @@ impl TransportEngine {
             0
         };
         let local_eph = EphemeralX25519::generate();
+        let is_loopback_only = local_addr.ip().is_loopback()
+            || (!cfg.advertised_ips.is_empty()
+                && cfg.advertised_ips.iter().all(|ip| {
+                    ip.trim()
+                        .parse::<IpAddr>()
+                        .map(|a| a.is_loopback())
+                        .unwrap_or(false)
+                }));
+        let is_offline_test = is_loopback_only
+            || cfg
+                .stun_servers
+                .as_deref()
+                .map(|s| {
+                    let t = s.trim();
+                    t.eq_ignore_ascii_case("off")
+                        || t.eq_ignore_ascii_case("none")
+                        || t.contains("127.0.0.1")
+                        || t.contains("[::1]")
+                })
+                .unwrap_or(false)
+            || cfg
+                .turn_servers_json
+                .as_deref()
+                .map(|s| s.contains("127.0.0.1") || s.contains("[::1]"))
+                .unwrap_or(false);
+
         let mut endpoints: Vec<String> = cfg
             .advertised_ips
             .iter()
             .filter_map(|ip| format_endpoint(ip, local_port))
             .collect();
-        // Keep private LAN endpoints ahead of Tailscale/WAN in advertised lists.
+        // Discover local Global Unicast IPv6 (2000::/3, CGNAT bypass) and advertise immediately
+        // as Tier 2 Direct WAN alongside IPv4 candidates.
+        if !is_offline_test && socket_is_v6 {
+            for v6 in stun::discover_local_global_ipv6_addrs() {
+                let ep = format!("[{v6}]:{local_port}");
+                if !endpoints.contains(&ep) {
+                    endpoints.push(ep);
+                }
+            }
+        }
+        // Keep private LAN endpoints first, then Direct WAN (IPv4 + Global IPv6), then Tailscale.
         endpoints.sort_by_key(|ep| {
             ep.parse::<SocketAddr>()
                 .map(|sa| {
@@ -1920,25 +2178,20 @@ impl TransportEngine {
             }
         }
 
-        let is_loopback_only = local_addr.ip().is_loopback()
-            || (!cfg.advertised_ips.is_empty()
-                && cfg.advertised_ips.iter().all(|ip| {
-                    ip.trim()
-                        .parse::<IpAddr>()
-                        .map(|a| a.is_loopback())
-                        .unwrap_or(false)
-                }));
         let stun_servers = if is_loopback_only && cfg.stun_servers.is_none() {
             Vec::new()
         } else {
             stun::resolve_stun_server_list(cfg.stun_servers.as_deref())
         };
-        let stun_tx_id = if !stun_servers.is_empty() {
-            Some(stun::generate_transaction_id())
+        let dual_stun = if !stun_servers.is_empty() {
+            Some(DualStunTracker::new(stun_servers.len().min(2)))
         } else {
             None
         };
-        let stun_done = stun_tx_id.is_none();
+        let stun_tx_ids = dual_stun
+            .as_ref()
+            .map(|t| (t.v4_tx_ids, t.v6_tx_ids));
+        let stun_done = dual_stun.is_none();
         let stun_started = Instant::now();
         let stun_deadline = if stun_done {
             stun_started
@@ -1946,6 +2199,42 @@ impl TransportEngine {
             stun_started + Duration::from_millis(200)
         };
         let stun_notify = Arc::new((Mutex::new(stun_done), Condvar::new()));
+
+        // Parse optional TURN servers JSON (`iceServers` / `turn.credentials` format).
+        let turn_specs = cfg
+            .turn_servers_json
+            .as_deref()
+            .map(turn::parse_turn_servers_json)
+            .unwrap_or_default();
+        let mut literal_turn_servers: Vec<ResolvedTurnServer> = Vec::new();
+        let mut hostname_turn_specs = Vec::new();
+        for spec in turn_specs {
+            if let Ok(addr) = spec.host_port.parse::<SocketAddr>() {
+                literal_turn_servers.push(ResolvedTurnServer {
+                    addr: normalize_addr(addr),
+                    username: spec.username,
+                    credential: spec.credential,
+                });
+            } else {
+                hostname_turn_specs.push(spec);
+            }
+        }
+        let has_turn = !literal_turn_servers.is_empty() || !hostname_turn_specs.is_empty();
+        let turn_client = if has_turn {
+            Some(TurnClient::new(
+                literal_turn_servers,
+                !hostname_turn_specs.is_empty(),
+            ))
+        } else {
+            None
+        };
+        let turn_started = Instant::now();
+        let turn_notify = Arc::new((Mutex::new(!has_turn), Condvar::new()));
+        let turn_max_kbps = if cfg.turn_max_kbps == 0 {
+            DEFAULT_TURN_MAX_KBPS
+        } else {
+            cfg.turn_max_kbps
+        };
 
         let deadline_ms = if cfg.frame_deadline_ms == 0 {
             150
@@ -1971,8 +2260,12 @@ impl TransportEngine {
             supports_ltr: cfg.supports_ltr,
             peer_supports_v2: false,
             local_endpoints: endpoints,
-            stun_tx_id,
+            dual_stun,
             stun_done,
+            turn: turn_client,
+            turn_max_kbps,
+            nat_mapping: None,
+            pending_local_candidates: VecDeque::new(),
             remote_sign_pub: None,
             remote_box_pub: None,
             remote_eph_pub: None,
@@ -2061,35 +2354,200 @@ impl TransportEngine {
         };
         let waiter = Arc::new(IoWaiter::new(&socket, wake_target));
 
-        // Fire non-blocking RFC 5389 STUN Binding probe from the exact same bound UDP socket
-        // on a detached helper thread so slow DNS can never stall startup or LAN handshakes.
-        if let Some(tx_id) = stun_tx_id {
+        let running = Arc::new(AtomicBool::new(true));
+
+        // Fire non-blocking dual-server IPv4 + IPv6 RFC 5389 STUN Binding probes from the exact
+        // same bound UDP socket on a detached helper thread (zero LAN stall; enables linear-stride
+        // symmetric NAT prediction + IPv6 reflexive discovery).
+        if let Some((v4_tx_ids, v6_tx_ids)) = stun_tx_ids {
             if let Ok(stun_sock) = socket.try_clone() {
-                let req = stun::build_binding_request(&tx_id);
+                let s_shared = Arc::clone(&shared);
+                let s_notify = Arc::clone(&stun_notify);
                 let _ = thread::Builder::new()
                     .name("linkshell-stun-probe".to_string())
                     .spawn(move || {
+                        let mut v4_targets: Vec<SocketAddr> = Vec::new();
+                        let mut v6_targets: Vec<SocketAddr> = Vec::new();
                         for server in stun_servers {
                             if let Ok(addrs) = server.to_socket_addrs() {
-                                for addr in addrs.take(2) {
-                                    let _ = send_udp_to(&stun_sock, socket_is_v6, &req, addr);
+                                for raw_addr in addrs {
+                                    let norm = normalize_addr(raw_addr);
+                                    match norm {
+                                        SocketAddr::V4(_) => {
+                                            if v4_targets.len() < 2 && !v4_targets.contains(&norm) {
+                                                v4_targets.push(norm);
+                                            }
+                                        }
+                                        SocketAddr::V6(_) if socket_is_v6 => {
+                                            if v6_targets.len() < 2 && !v6_targets.contains(&norm) {
+                                                v6_targets.push(norm);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
+                        }
+                        if v4_targets.is_empty() && v6_targets.is_empty() {
+                            if let Ok(mut s) = s_shared.lock() {
+                                s.stun_done = true;
+                            }
+                            let (lock, cvar) = &*s_notify;
+                            if let Ok(mut done) = lock.lock() {
+                                *done = true;
+                                cvar.notify_all();
+                            }
+                            return;
+                        }
+                        if let Ok(mut s) = s_shared.lock() {
+                            if let Some(ds) = s.dual_stun.as_mut() {
+                                ds.set_expected_v4_probes(v4_targets.len().max(1));
+                            }
+                        }
+                        if let Some(&t0) = v4_targets.first() {
+                            let req0 = stun::build_binding_request(&v4_tx_ids[0]);
+                            let _ = send_udp_to(&stun_sock, socket_is_v6, &req0, t0);
+                        }
+                        for (idx, &t6) in v6_targets.iter().enumerate().take(2) {
+                            let req6 = stun::build_binding_request(&v6_tx_ids[idx]);
+                            let _ = send_udp_to(&stun_sock, socket_is_v6, &req6, t6);
+                        }
+                        if let Some(&t1) = v4_targets.get(1) {
+                            // 12ms spacing ensures NAT allocates mapping #1 strictly before #2
+                            // so linear stride sign (`port2 - port1`) is deterministic.
+                            thread::sleep(Duration::from_millis(12));
+                            let req1 = stun::build_binding_request(&v4_tx_ids[1]);
+                            let _ = send_udp_to(&stun_sock, socket_is_v6, &req1, t1);
                         }
                     });
             }
         }
 
-        let running = Arc::new(AtomicBool::new(true));
+        // Resolve TURN server hostnames asynchronously so slow DNS never stalls startup or LAN.
+        if !hostname_turn_specs.is_empty() {
+            let t_shared = Arc::clone(&shared);
+            let t_notify = Arc::clone(&turn_notify);
+            let t_waiter = Arc::clone(&waiter);
+            let _ = thread::Builder::new()
+                .name("linkshell-turn-resolve".to_string())
+                .spawn(move || {
+                    let mut resolved = Vec::new();
+                    for spec in hostname_turn_specs {
+                        if let Ok(addrs) = spec.host_port.as_str().to_socket_addrs() {
+                            let mut v4_added = false;
+                            let mut v6_added = false;
+                            for raw in addrs {
+                                let norm = normalize_addr(raw);
+                                match norm {
+                                    SocketAddr::V4(_) if !v4_added => {
+                                        v4_added = true;
+                                        resolved.push(ResolvedTurnServer {
+                                            addr: norm,
+                                            username: spec.username.clone(),
+                                            credential: spec.credential.clone(),
+                                        });
+                                    }
+                                    SocketAddr::V6(_) if socket_is_v6 && !v6_added => {
+                                        v6_added = true;
+                                        resolved.push(ResolvedTurnServer {
+                                            addr: norm,
+                                            username: spec.username.clone(),
+                                            credential: spec.credential.clone(),
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    let all_failed = {
+                        if let Ok(mut s) = t_shared.lock() {
+                            if let Some(turn) = s.turn.as_mut() {
+                                turn.set_resolved_servers(resolved);
+                                turn.is_done()
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                    };
+                    if all_failed {
+                        let (lock, cvar) = &*t_notify;
+                        if let Ok(mut done) = lock.lock() {
+                            *done = true;
+                            cvar.notify_all();
+                        }
+                    }
+                    t_waiter.wake();
+                });
+        }
+
+        // Asynchronous PCP / NAT-PMP / UPnP IGD proactive router port mapping (never blocks LAN!).
+        if !is_offline_test {
+            let m_shared = Arc::clone(&shared);
+            let m_running = Arc::clone(&running);
+            let m_waiter = Arc::clone(&waiter);
+            let _ = thread::Builder::new()
+                .name("linkshell-nat-map".to_string())
+                .spawn(move || {
+                    if let Some(mapping) =
+                        nat_map::discover_and_map_port(local_port, nat_map::DEFAULT_LEASE_SECS)
+                    {
+                        if !m_running.load(Ordering::SeqCst) {
+                            mapping.release_nonblocking();
+                            return;
+                        }
+                        let mapped_addr = mapping.external_addr;
+                        let ep = format_socket_addr(mapped_addr);
+                        let cand_json = turn::format_local_candidate_json(mapped_addr, false);
+                        let mut stored = false;
+                        if let Ok(mut s) = m_shared.lock() {
+                            if m_running.load(Ordering::SeqCst) {
+                                if !s.local_endpoints.contains(&ep) {
+                                    s.local_endpoints.push(ep);
+                                    s.local_endpoints.sort_by_key(|e| {
+                                        e.parse::<SocketAddr>()
+                                            .map(|sa| {
+                                                let (lan, ts) = classify_peer_addr(sa);
+                                                (!lan, ts)
+                                            })
+                                            .unwrap_or((true, true))
+                                    });
+                                }
+                                s.pending_local_candidates.push_back(cand_json);
+                                s.nat_mapping = Some(mapping);
+                                stored = true;
+                            }
+                        }
+                        if stored {
+                            m_waiter.wake();
+                        }
+                    }
+                });
+        }
+
         let t_shared = Arc::clone(&shared);
         let t_stun = Arc::clone(&stun_notify);
+        let t_turn = Arc::clone(&turn_notify);
         let t_cbs = Arc::clone(&callbacks);
         let t_run = Arc::clone(&running);
         let t_waiter = Arc::clone(&waiter);
 
         let io_thread = thread::Builder::new()
             .name("linkshell-udp-io".to_string())
-            .spawn(move || io_loop(socket, socket_is_v6, t_shared, t_stun, t_cbs, t_run, t_waiter))
+            .spawn(move || {
+                io_loop(
+                    socket,
+                    socket_is_v6,
+                    t_shared,
+                    t_stun,
+                    t_turn,
+                    t_cbs,
+                    t_run,
+                    t_waiter,
+                )
+            })
             .map_err(|e| format!("failed to spawn udp io thread: {e}"))?;
 
         Ok(Self {
@@ -2098,6 +2556,8 @@ impl TransportEngine {
             stun_notify,
             stun_started,
             stun_deadline,
+            turn_notify,
+            turn_started,
             callbacks,
             running,
             waiter,
@@ -2122,6 +2582,21 @@ impl TransportEngine {
         }
     }
 
+    fn wait_for_turn_briefly(&self, max_total_ms: u64) {
+        let target_deadline = self.turn_started + Duration::from_millis(max_total_ms);
+        let now = Instant::now();
+        if now >= target_deadline {
+            return;
+        }
+        let budget = target_deadline.saturating_duration_since(now);
+        let (lock, cvar) = &*self.turn_notify;
+        if let Ok(done) = lock.lock() {
+            if !*done {
+                let _ = cvar.wait_timeout_while(done, budget, |finished| !*finished);
+            }
+        }
+    }
+
     fn wake_io(&self) {
         self.waiter.wake();
     }
@@ -2132,17 +2607,37 @@ impl TransportEngine {
 
     pub fn active_peer_addr(&self) -> Option<String> {
         let guard = self.shared.lock().ok()?;
-        let addr = guard.paths.active_addr()?;
-        Some(match addr {
-            SocketAddr::V4(v4) => format!("{}:{}", v4.ip(), v4.port()),
-            SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
-        })
+        let entry = guard.paths.active_entry()?;
+        let formatted = format_socket_addr(entry.addr);
+        if entry.is_relayed() {
+            Some(format!("turn:{formatted}"))
+        } else {
+            Some(formatted)
+        }
+    }
+
+    pub fn add_remote_candidate_json(&self, json: &str) -> Result<(), String> {
+        let (addr, relayed, predicted) = turn::parse_candidate_json_ex(json)
+            .ok_or_else(|| "invalid remote candidate JSON".to_string())?;
+        {
+            let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
+            let added = s.add_remote_endpoint(addr, relayed, predicted);
+            if added && s.state == TransportState::Connecting {
+                if s.role == Role::Receiver {
+                    s.last_hello_tx_us = 0;
+                } else {
+                    s.last_punch_tx_us = 0;
+                }
+            }
+        }
+        self.wake_io();
+        Ok(())
     }
 
     pub fn sender_local_offer_json(&self) -> Result<String, String> {
         // When private-LAN candidates already exist, cap STUN wait aggressively (<=35ms from start)
-        // so blocked/slow STUN never adds +220ms to LAN connect-to-first-frame, while still waking
-        // immediately on reachable STUN replies (~10-25ms) or allowing <=200ms on WAN-only hosts.
+        // and NEVER block on TURN allocation (0ms TURN wait on LAN!). On WAN-only hosts without
+        // private-LAN candidates, allow <=200ms STUN and <=300ms TURN inline before returning.
         let has_private_lan = self
             .shared
             .lock()
@@ -2156,6 +2651,9 @@ impl TransportEngine {
             })
             .unwrap_or(false);
         self.wait_for_stun_briefly(if has_private_lan { 35 } else { 200 });
+        if !has_private_lan {
+            self.wait_for_turn_briefly(300);
+        }
         let s = self.shared.lock().map_err(|_| "lock poisoned")?;
         if s.role != Role::Sender {
             return Err("not a sender".to_string());
@@ -2215,7 +2713,7 @@ impl TransportEngine {
             s.ltr.supports_ltr = s.supports_ltr && answer.supports_ltr;
             for ep in &answer.endpoints {
                 if let Ok(addr) = ep.parse::<SocketAddr>() {
-                    s.paths.add_candidate(addr);
+                    s.add_remote_endpoint(addr, false, false);
                 }
             }
             if s.cipher.is_none() {
@@ -2261,7 +2759,8 @@ impl TransportEngine {
             .map_err(|_| "invalid offer signature".to_string())?;
 
         // Cap Receiver STUN wait aggressively when LAN candidates exist (<=15ms on same subnet,
-        // <=35ms when offer advertises any private LAN, <=200ms on pure WAN/Tailscale).
+        // <=35ms when offer advertises any private LAN, <=200ms on pure WAN/Tailscale), and NEVER
+        // block on TURN when private-LAN candidates exist!
         let offer_has_lan = offer.endpoints.iter().any(|e| {
             e.parse::<SocketAddr>()
                 .map(is_private_lan_peer)
@@ -2281,6 +2780,9 @@ impl TransportEngine {
             200
         };
         self.wait_for_stun_briefly(stun_budget_ms);
+        if !same_lan_subnet && !offer_has_lan {
+            self.wait_for_turn_briefly(300);
+        }
 
         let (answer_json, state_event) = {
             let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
@@ -2311,10 +2813,10 @@ impl TransportEngine {
             s.paths = PathTable::default();
             for ep in &offer.endpoints {
                 if let Ok(addr) = ep.parse::<SocketAddr>() {
-                    s.paths.add_candidate(addr);
+                    s.add_remote_endpoint(addr, false, false);
                 }
             }
-            if s.paths.candidate_addrs().is_empty() {
+            if s.paths.candidate_keys(true).is_empty() {
                 return Err("no parseable sender endpoints".to_string());
             }
 
@@ -2780,11 +3282,38 @@ enum SendOutcome {
     Failed,
 }
 
+fn send_path_datagram(
+    socket: &UdpSocket,
+    socket_is_v6: bool,
+    s: &mut SharedState,
+    target: PathKey,
+    payload: &[u8],
+    turn_scratch: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    if target.via_turn {
+        let Some(turn) = s.turn.as_mut() else {
+            return Err(std::io::Error::new(
+                ErrorKind::NotConnected,
+                "turn client not active",
+            ));
+        };
+        let Some(server_addr) = turn.wrap_outgoing(target.addr, payload, turn_scratch) else {
+            return Err(std::io::Error::new(
+                ErrorKind::NotConnected,
+                "turn allocation not ready",
+            ));
+        };
+        send_udp_to(socket, socket_is_v6, turn_scratch, server_addr)
+    } else {
+        send_udp_to(socket, socket_is_v6, payload, target.addr)
+    }
+}
+
 fn send_sealed_to(
     socket: &UdpSocket,
     socket_is_v6: bool,
     s: &mut SharedState,
-    peer: SocketAddr,
+    peer: PathKey,
     pkt_type: u8,
     flags: u16,
     plaintext: &[u8],
@@ -2792,27 +3321,32 @@ fn send_sealed_to(
     is_probe: bool,
     now_us: u64,
     scratch: &mut Vec<u8>,
+    turn_scratch: &mut Vec<u8>,
 ) -> SendOutcome {
-    let Some(cipher) = s.cipher.as_mut() else {
-        return SendOutcome::Failed;
-    };
-    let seq = if is_probe {
-        match cipher.seal_probe_preview_into(pkt_type, flags, plaintext, scratch) {
-            Ok(seq) => seq,
-            Err(_) => return SendOutcome::Failed,
+    let seq = {
+        let Some(cipher) = s.cipher.as_mut() else {
+            return SendOutcome::Failed;
+        };
+        if is_probe {
+            match cipher.seal_probe_preview_into(pkt_type, flags, plaintext, scratch) {
+                Ok(seq) => seq,
+                Err(_) => return SendOutcome::Failed,
+            }
+        } else {
+            match cipher.seal_preview_into(pkt_type, flags, plaintext, scratch) {
+                Ok(seq) => seq,
+                Err(_) => return SendOutcome::Failed,
+            }
         }
-    } else {
-        match cipher.seal_preview_into(pkt_type, flags, plaintext, scratch) {
-            Ok(seq) => seq,
-            Err(_) => return SendOutcome::Failed,
-        }
     };
-    match send_udp_to(socket, socket_is_v6, scratch, peer) {
+    match send_path_datagram(socket, socket_is_v6, s, peer, scratch, turn_scratch) {
         Ok(written) => {
-            if is_probe {
-                cipher.commit_probe_seq(seq);
-            } else {
-                cipher.commit_seq(seq);
+            if let Some(cipher) = s.cipher.as_mut() {
+                if is_probe {
+                    cipher.commit_probe_seq(seq);
+                } else {
+                    cipher.commit_seq(seq);
+                }
             }
             s.packets_sent += 1;
             s.bytes_sent += written as u64;
@@ -2848,8 +3382,9 @@ fn send_sealed(
     is_priority: bool,
     now_us: u64,
     scratch: &mut Vec<u8>,
+    turn_scratch: &mut Vec<u8>,
 ) -> SendOutcome {
-    let Some(peer) = s.paths.active_addr() else {
+    let Some(peer) = s.paths.active_key() else {
         return SendOutcome::Failed;
     };
     send_sealed_to(
@@ -2864,6 +3399,7 @@ fn send_sealed(
         false,
         now_us,
         scratch,
+        turn_scratch,
     )
 }
 
@@ -2872,9 +3408,10 @@ fn handle_incoming_hello(
     socket_is_v6: bool,
     s: &mut SharedState,
     raw: &[u8],
-    from: SocketAddr,
+    from_key: PathKey,
     now_us: u64,
     scratch: &mut Vec<u8>,
+    turn_scratch: &mut Vec<u8>,
 ) -> Option<(TransportState, u32, bool)> {
     // Expected layout: 20B header + 32B sign_pub + 32B box_pub + 32B eph_pub + 8B client_us + 64B sig = 188B.
     if s.role != Role::Sender || raw.len() != PACKET_HEADER_LEN + 168 {
@@ -2958,14 +3495,19 @@ fn handle_incoming_hello(
             }
         }
     }
-    let _ = s.paths.on_rx(from, now_us);
+    if from_key.via_turn {
+        if let Some(turn) = s.turn.as_mut() {
+            let _ = turn.ensure_peer(from_key.addr);
+        }
+    }
+    let _ = s.paths.on_rx_key(from_key, now_us);
     s.sync_cc_active_path();
     s.last_rx_us = now_us;
     if s.handshake_ack_sent_us == 0 {
         s.handshake_ack_sent_us = now_us;
     }
 
-    // Reply directly to `from` with encrypted HELLO_ACK echoing client_us + sender now_us.
+    // Reply directly to `from_key` with encrypted HELLO_ACK echoing client_us + sender now_us.
     // For v2 peers, wait 0.5 RTT for HELLO_CONFIRM so Sender measures exact handshake RTT
     // and enables `is_lan` + LAN fast-start BEFORE emitting Connected / frame #1!
     let mut ack_plain = [0u8; 16];
@@ -2976,7 +3518,7 @@ fn handle_incoming_hello(
         socket,
         socket_is_v6,
         s,
-        from,
+        from_key,
         PKT_HELLO_ACK,
         ack_flags,
         &ack_plain,
@@ -2984,6 +3526,7 @@ fn handle_incoming_hello(
         false,
         now_us,
         scratch,
+        turn_scratch,
     );
     if peer_v2 {
         if s.state == TransportState::Idle {
@@ -3003,6 +3546,7 @@ fn io_loop(
     socket_is_v6: bool,
     shared: Arc<Mutex<SharedState>>,
     stun_notify: Arc<(Mutex<bool>, Condvar)>,
+    turn_notify: Arc<(Mutex<bool>, Condvar)>,
     callbacks: Arc<dyn EngineCallbacks>,
     running: Arc<AtomicBool>,
     waiter: Arc<IoWaiter>,
@@ -3010,10 +3554,11 @@ fn io_loop(
     #[cfg(windows)]
     let _timer_period = WinTimerPeriodGuard::acquire();
 
-    let mut recv_buf = [0u8; MAX_RX_DATAGRAM_BYTES + 64];
+    let mut recv_buf = [0u8; MAX_RX_DATAGRAM_BYTES + 128];
     let mut plain_buf = Vec::with_capacity(MAX_RX_PLAINTEXT_BYTES);
     let mut wire_buf = Vec::with_capacity(MAX_RX_DATAGRAM_BYTES);
     let mut body_buf = Vec::with_capacity(MAX_RX_PLAINTEXT_BYTES);
+    let mut turn_scratch = Vec::with_capacity(MAX_RX_DATAGRAM_BYTES + 128);
 
     while running.load(Ordering::Relaxed) {
         let mut did_work = false;
@@ -3028,27 +3573,123 @@ fn io_loop(
                         continue;
                     }
                     did_work = true;
-                    let from = normalize_addr(raw_from);
+                    let mut from = normalize_addr(raw_from);
                     let raw = &recv_buf[..len];
+                    let mut rx_via_turn = false;
+                    let mut turn_unwrapped: Option<Vec<u8>> = None;
 
-                    // Handle lightweight RFC 5389 STUN Binding Responses directly on media socket.
-                    if stun::is_stun_packet(raw) {
-                        let mut signal_stun = false;
+                    // 1a. RFC 5766 TURN demux FIRST — strictly gated on `turn.matches_server(from)`
+                    // so `LSU2` ('L' = 0x4C, top bits 0b01) from direct peers can NEVER collide with
+                    // `ChannelData` (`0x4000..=0x7FFF`).
+                    let is_from_turn_server = shared
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.turn.as_ref().map(|t| t.matches_server(from)))
+                        .unwrap_or(false);
+                    if is_from_turn_server {
+                        let mut signal_turn = false;
+                        let mut turn_outbound = Vec::new();
+                        let mut turn_local_cands: Vec<String> = Vec::new();
                         if let Ok(mut s) = shared.lock() {
-                            if let Some(tx_id) = s.stun_tx_id {
-                                if let Some(reflexive) = stun::parse_binding_response(raw, &tx_id) {
-                                    let norm = normalize_addr(reflexive);
-                                    let ep = match norm {
-                                        SocketAddr::V4(v4) => format!("{}:{}", v4.ip(), v4.port()),
-                                        SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
-                                    };
+                            let now_us = s.now_us();
+                            let turn_ev = if let Some(turn) = s.turn.as_mut() {
+                                let (ev, out) = turn.on_datagram(from, raw, now_us);
+                                turn_outbound = out;
+                                ev
+                            } else {
+                                None
+                            };
+                            match turn_ev {
+                                Some(TurnEvent::Allocated {
+                                    relayed_addr,
+                                    mapped_addr,
+                                }) => {
+                                    let ep = format_socket_addr(relayed_addr);
                                     if !s.local_endpoints.contains(&ep) {
                                         s.local_endpoints.push(ep);
                                     }
+                                    turn_local_cands
+                                        .push(turn::format_local_candidate_json(relayed_addr, true));
+                                    if let Some(mapped) = mapped_addr {
+                                        let mep = format_socket_addr(mapped);
+                                        if !s.local_endpoints.contains(&mep) {
+                                            s.local_endpoints.push(mep);
+                                            turn_local_cands
+                                                .push(turn::format_local_candidate_json(mapped, false));
+                                        }
+                                    }
+                                    signal_turn = true;
+                                }
+                                Some(TurnEvent::Failed) => {
+                                    signal_turn = true;
+                                }
+                                Some(TurnEvent::InboundData { peer_addr, payload }) => {
+                                    from = normalize_addr(peer_addr);
+                                    rx_via_turn = true;
+                                    turn_unwrapped = Some(payload);
+                                }
+                                None => {}
+                            }
+                        }
+                        for (dst, pkt) in turn_outbound {
+                            let _ = send_udp_to(&socket, socket_is_v6, &pkt, dst);
+                        }
+                        if signal_turn {
+                            let (lock, cvar) = &*turn_notify;
+                            if let Ok(mut done) = lock.lock() {
+                                *done = true;
+                                cvar.notify_all();
+                            }
+                        }
+                        for cand in turn_local_cands {
+                            callbacks.on_local_candidate(&cand);
+                        }
+                        if turn_unwrapped.is_none() {
+                            continue;
+                        }
+                    }
+
+                    let payload_slice: &[u8] = turn_unwrapped.as_deref().unwrap_or(raw);
+                    let rx_key = PathKey {
+                        addr: from,
+                        via_turn: rx_via_turn,
+                    };
+
+                    // 1b. Handle lightweight RFC 5389 Dual-STUN (IPv4 stride + IPv6) Binding Responses.
+                    if !rx_via_turn && stun::is_stun_packet(payload_slice) {
+                        let mut signal_stun = false;
+                        let mut stun_local_cands: Vec<String> = Vec::new();
+                        if let Ok(mut s) = shared.lock() {
+                            if let Some(res) = s
+                                .dual_stun
+                                .as_mut()
+                                .and_then(|ds| ds.on_response(from, payload_slice))
+                            {
+                                let norm = normalize_addr(res.reflexive);
+                                let ep = format_socket_addr(norm);
+                                if !s.local_endpoints.contains(&ep) {
+                                    s.local_endpoints.push(ep);
+                                    stun_local_cands
+                                        .push(turn::format_local_candidate_json(norm, false));
+                                }
+                                for pred in res.predicted {
+                                    let pnorm = normalize_addr(pred);
+                                    let pep = format_socket_addr(pnorm);
+                                    if !s.local_endpoints.contains(&pep) {
+                                        s.local_endpoints.push(pep);
+                                        stun_local_cands.push(
+                                            turn::format_local_candidate_json_ex(pnorm, false, true),
+                                        );
+                                    }
+                                }
+                                if res.all_v4_complete {
                                     s.stun_done = true;
                                     signal_stun = true;
                                 }
                             }
+                        }
+                        for cand in stun_local_cands {
+                            callbacks.on_local_candidate(&cand);
                         }
                         if signal_stun {
                             let (lock, cvar) = &*stun_notify;
@@ -3073,25 +3714,27 @@ fn io_loop(
                         let Ok(mut s) = shared.lock() else { break };
                         let now_us = s.now_us();
                         s.packets_received += 1;
-                        s.bytes_received += len as u64;
+                        s.bytes_received += payload_slice.len() as u64;
 
-                        if raw.len() >= PACKET_HEADER_LEN && raw[5] == PKT_HELLO {
+                        if payload_slice.len() >= PACKET_HEADER_LEN && payload_slice[5] == PKT_HELLO
+                        {
                             state_event = handle_incoming_hello(
                                 &socket,
                                 socket_is_v6,
                                 &mut s,
-                                raw,
-                                from,
+                                payload_slice,
+                                rx_key,
                                 now_us,
                                 &mut wire_buf,
+                                &mut turn_scratch,
                             );
                         } else if let Some(cipher) = s.cipher.as_mut() {
-                            match cipher.open_into(raw, &mut plain_buf) {
+                            match cipher.open_into(payload_slice, &mut plain_buf) {
                                 Ok(hdr) => {
-                                    // Scored PathTable update: NEVER let a late slower Tailscale/WAN
-                                    // hole-punch hijack an active RFC1918 LAN path!
-                                    let prev_active = s.paths.active_addr();
-                                    let switched_rx = s.paths.on_rx(from, now_us);
+                                    // Scored PathTable update: NEVER let a late slower Tailscale/WAN/TURN
+                                    // hole-punch hijack an active RFC1918 LAN or Direct WAN path!
+                                    let prev_active = s.paths.active_key();
+                                    let switched_rx = s.paths.on_rx_key(rx_key, now_us);
                                     if let Some(ev) =
                                         s.apply_path_switch(prev_active, switched_rx, now_us)
                                     {
@@ -3120,10 +3763,10 @@ fn io_loop(
                                         s.has_seen_aead = true;
                                         let elapsed = now_us.saturating_sub(s.handshake_ack_sent_us);
                                         if elapsed > 0 && elapsed <= 30_000 {
-                                            let prev_a = s.paths.active_addr();
-                                            let sw = s.paths.on_rtt(from, elapsed, now_us);
+                                            let prev_a = s.paths.active_key();
+                                            let sw = s.paths.on_rtt_key(rx_key, elapsed, now_us);
                                             let _ = s.apply_path_switch(prev_a, sw, now_us);
-                                            if s.paths.active_addr() == Some(from) {
+                                            if s.paths.active_key() == Some(rx_key) {
                                                 s.cc.on_handshake_rtt(elapsed, now_us);
                                             } else if let Some(active_rtt) =
                                                 s.paths.active_entry().and_then(|e| {
@@ -3155,15 +3798,16 @@ fn io_loop(
                                             if (hdr.flags & HELLO_FLAG_V2_EXT) != 0 {
                                                 s.peer_supports_v2 = true;
                                             }
-                                            let prev_a = s.paths.active_addr();
-                                            let switched_ack = s.paths.on_rtt(from, rtt_us, now_us);
+                                            let prev_a = s.paths.active_key();
+                                            let switched_ack =
+                                                s.paths.on_rtt_key(rx_key, rtt_us, now_us);
                                             if let Some(ev) =
                                                 s.apply_path_switch(prev_a, switched_ack, now_us)
                                             {
                                                 state_event = Some(ev);
                                             }
                                             if s.state != TransportState::Connected {
-                                                if s.paths.active_addr() == Some(from) {
+                                                if s.paths.active_key() == Some(rx_key) {
                                                     s.cc.on_handshake_rtt(rtt_us, now_us);
                                                 } else if let Some(active_rtt) =
                                                     s.paths.active_entry().and_then(|e| {
@@ -3183,7 +3827,7 @@ fn io_loop(
                                                 s.rx_loss.reset_at(if is_probe_pkt { 0 } else { hdr.packet_seq });
                                                 state_event =
                                                     s.transition_state(TransportState::Connected);
-                                            } else if s.paths.active_addr() == Some(from) {
+                                            } else if s.paths.active_key() == Some(rx_key) {
                                                 let prev_lan = s.cc.is_lan();
                                                 if s.cc.rtt_us() == 0 {
                                                     s.cc.on_handshake_rtt(rtt_us, now_us);
@@ -3199,7 +3843,7 @@ fn io_loop(
                                                     ));
                                                 }
                                             }
-                                            // 3-way handshake confirm: immediately echo sender_now_us back to `from`
+                                            // 3-way handshake confirm: immediately echo sender_now_us back to `rx_key`
                                             // so Sender measures exact RTT and activates `is_lan` on frame #1!
                                             let mut confirm = [0u8; 9];
                                             confirm[0] = 1;
@@ -3208,7 +3852,7 @@ fn io_loop(
                                                 &socket,
                                                 socket_is_v6,
                                                 &mut s,
-                                                from,
+                                                rx_key,
                                                 PKT_KEEPALIVE,
                                                 PKT_FLAG_HANDSHAKE_CONFIRM,
                                                 &confirm,
@@ -3216,6 +3860,7 @@ fn io_loop(
                                                 false,
                                                 now_us,
                                                 &mut wire_buf,
+                                                &mut turn_scratch,
                                             );
                                         }
                                         PKT_VIDEO_SHARD => {
@@ -3223,7 +3868,7 @@ fn io_loop(
                                                 s.last_shard_send_us = shard.send_us;
                                                 s.last_shard_recv_us = now_us;
                                                 s.has_fresh_shard_sample = true;
-                                                s.recv_acked_bytes += len as u64;
+                                                s.recv_acked_bytes += payload_slice.len() as u64;
                                                 if let Some(frame) =
                                                     s.reassembler.on_shard(shard, now_us)
                                                 {
@@ -3542,16 +4187,20 @@ fn io_loop(
                                                 && s.state == TransportState::Connecting
                                             {
                                                 // Sender hole-punch reached us through NAT: register reflexive path.
-                                                let before = s.paths.candidate_addrs().len();
-                                                s.paths.add_candidate(from);
-                                                if s.paths.candidate_addrs().len() > before {
+                                                if s.paths.add_candidate_ex(
+                                                    rx_key.addr,
+                                                    rx_key.via_turn,
+                                                    rx_key.via_turn,
+                                                    false,
+                                                ) {
                                                     s.last_hello_tx_us = 0;
                                                 }
                                             }
                                             if is_reply {
                                                 let rtt_us = now_us.saturating_sub(ts);
-                                                let prev_a = s.paths.active_addr();
-                                                let switched = s.paths.on_rtt(from, rtt_us, now_us);
+                                                let prev_a = s.paths.active_key();
+                                                let switched =
+                                                    s.paths.on_rtt_key(rx_key, rtt_us, now_us);
                                                 if let Some(ev) =
                                                     s.apply_path_switch(prev_a, switched, now_us)
                                                 {
@@ -3564,10 +4213,10 @@ fn io_loop(
                                                     && (is_hs_confirm || s.handshake_ack_sent_us > 0)
                                                 {
                                                     s.has_seen_aead = true;
-                                                    // Only feed `rtt_us` into CC if `from` IS the active path!
-                                                    // A slower non-active Tailscale confirm must NEVER poison
+                                                    // Only feed `rtt_us` into CC if `rx_key` IS the active path!
+                                                    // A slower non-active Tailscale/TURN confirm must NEVER poison
                                                     // an active LAN path's `is_lan` / `min_rtt_us`.
-                                                    if s.paths.active_addr() == Some(from) {
+                                                    if s.paths.active_key() == Some(rx_key) {
                                                         s.cc.on_handshake_rtt(rtt_us, now_us);
                                                     } else if let Some(active_rtt) =
                                                         s.paths.active_entry().and_then(|e| {
@@ -3589,7 +4238,7 @@ fn io_loop(
                                                     });
                                                     state_event =
                                                         s.transition_state(TransportState::Connected);
-                                                } else if s.paths.active_addr() == Some(from) {
+                                                } else if s.paths.active_key() == Some(rx_key) {
                                                     let prev_lan = s.cc.is_lan();
                                                     if s.cc.rtt_us() == 0 {
                                                         s.cc.on_handshake_rtt(rtt_us, now_us);
@@ -3608,7 +4257,7 @@ fn io_loop(
                                                     }
                                                 }
                                             } else {
-                                                // Reply directly to `from` (preserving probe namespace if probed)
+                                                // Reply directly to `rx_key` (preserving probe namespace if probed)
                                                 // so peer measures exact per-path RTT without hijacking active path!
                                                 let mut pong = [0u8; 9];
                                                 pong[0] = 1;
@@ -3618,7 +4267,7 @@ fn io_loop(
                                                     &socket,
                                                     socket_is_v6,
                                                     &mut s,
-                                                    from,
+                                                    rx_key,
                                                     PKT_KEEPALIVE,
                                                     reply_flags,
                                                     &pong,
@@ -3626,6 +4275,7 @@ fn io_loop(
                                                     is_probe_pkt,
                                                     now_us,
                                                     &mut wire_buf,
+                                                    &mut turn_scratch,
                                                 );
                                             }
                                         }
@@ -3680,16 +4330,36 @@ fn io_loop(
             }
         }
 
-        // 2. Outgoing scheduling: handshake, Priority 0 input/acks/feedback, Priority 1 NACKs, Priority 2-3 paced video.
+        // 2. Outgoing scheduling: TURN control, NAT-map candidates, handshake, Priority 0..4 media.
         let mut sleep_us = 4_000u64;
         let mut loop_state_event = None;
         let mut loop_advice = None;
+        let mut loop_local_candidates: Vec<String> = Vec::new();
+        let mut loop_turn_failed = false;
+        let mut loop_turn_outbound: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
         {
             let Ok(mut s) = shared.lock() else { break };
             let now_us = s.now_us();
 
+            while let Some(cand) = s.pending_local_candidates.pop_front() {
+                loop_local_candidates.push(cand);
+            }
+
+            if let Some(turn) = s.turn.as_mut() {
+                let (ev, out) = turn.poll(now_us);
+                if matches!(ev, Some(TurnEvent::Failed)) {
+                    loop_turn_failed = true;
+                }
+                if !out.is_empty() {
+                    loop_turn_outbound = out;
+                    did_work = true;
+                }
+            }
+
             // 2a. Handshake fanout (Receiver 0-RTT HELLO + Sender NAT hole-punch) & timeout.
             if s.state == TransportState::Connecting {
+                let include_relayed = !s.paths.has_non_relayed_candidate()
+                    || now_us.saturating_sub(s.handshake_started_us) >= TURN_PUNCH_HEADSTART_US;
                 if s.role == Role::Receiver {
                     if s.hello_packet_bytes.is_some()
                         && (s.last_hello_tx_us == 0
@@ -3709,8 +4379,15 @@ fn io_loop(
                                 s.supports_yuv444,
                                 s.supports_ltr,
                             );
-                            for addr in s.paths.candidate_addrs() {
-                                if let Ok(n) = send_udp_to(&socket, socket_is_v6, &hello, addr) {
+                            for key in s.paths.candidate_keys(include_relayed) {
+                                if let Ok(n) = send_path_datagram(
+                                    &socket,
+                                    socket_is_v6,
+                                    &mut s,
+                                    key,
+                                    &hello,
+                                    &mut turn_scratch,
+                                ) {
                                     s.packets_sent += 1;
                                     s.bytes_sent += n as u64;
                                 }
@@ -3720,8 +4397,8 @@ fn io_loop(
                         }
                     }
                 } else if s.role == Role::Sender
-                    && s.paths.active_addr().is_none()
-                    && !s.paths.candidate_addrs().is_empty()
+                    && s.paths.active_key().is_none()
+                    && !s.paths.candidate_keys(include_relayed).is_empty()
                     && (s.last_punch_tx_us == 0
                         || now_us.saturating_sub(s.last_punch_tx_us) >= 40_000)
                 {
@@ -3733,12 +4410,12 @@ fn io_loop(
                     ping[1..9].copy_from_slice(&now_us.to_be_bytes());
                     let use_probe_seq = s.peer_supports_v2;
                     let punch_flags = if use_probe_seq { PKT_FLAG_PROBE } else { 0 };
-                    for addr in s.paths.candidate_addrs() {
+                    for key in s.paths.candidate_keys(include_relayed) {
                         let _ = send_sealed_to(
                             &socket,
                             socket_is_v6,
                             &mut s,
-                            addr,
+                            key,
                             PKT_KEEPALIVE,
                             punch_flags,
                             &ping,
@@ -3746,6 +4423,7 @@ fn io_loop(
                             use_probe_seq,
                             now_us,
                             &mut wire_buf,
+                            &mut turn_scratch,
                         );
                     }
                     s.last_punch_tx_us = now_us;
@@ -3781,6 +4459,7 @@ fn io_loop(
                             true,
                             now_us,
                             &mut wire_buf,
+                            &mut turn_scratch,
                         );
                         s.audio_rx_pending.retain(|_, entry| {
                             now_us.saturating_sub(entry.first_arrived_us)
@@ -3790,19 +4469,19 @@ fn io_loop(
                     }
 
                     // Periodic multi-path roaming probes every 3s (isolated probe_seq namespace)
-                    // so a session that started on Tailscale/WAN seamlessly roams back to LAN!
+                    // so a session on TURN/Tailscale/WAN seamlessly roams UP to Direct/LAN!
                     if s.peer_supports_v2 {
-                        let due_probes = s.paths.take_due_probes(now_us);
+                        let due_probes = s.paths.take_due_probes_keys(now_us);
                         if !due_probes.is_empty() {
                             let mut ping = [0u8; 9];
                             ping[0] = 0;
                             ping[1..9].copy_from_slice(&now_us.to_be_bytes());
-                            for addr in due_probes {
+                            for key in due_probes {
                                 let _ = send_sealed_to(
                                     &socket,
                                     socket_is_v6,
                                     &mut s,
-                                    addr,
+                                    key,
                                     PKT_KEEPALIVE,
                                     PKT_FLAG_PROBE,
                                     &ping,
@@ -3810,6 +4489,7 @@ fn io_loop(
                                     true,
                                     now_us,
                                     &mut wire_buf,
+                                    &mut turn_scratch,
                                 );
                             }
                         }
@@ -3828,6 +4508,7 @@ fn io_loop(
                                 true,
                                 now_us,
                                 &mut wire_buf,
+                                &mut turn_scratch,
                             );
                             did_work = true;
                         }
@@ -3861,6 +4542,7 @@ fn io_loop(
                             true,
                             now_us,
                             &mut wire_buf,
+                            &mut turn_scratch,
                         );
                         did_work = true;
                     }
@@ -3932,6 +4614,7 @@ fn io_loop(
                                 true,
                                 now_us,
                                 &mut wire_buf,
+                                &mut turn_scratch,
                             ) {
                                 SendOutcome::WouldBlock => {
                                     s.pending_recovery_req = Some((last_good, last_ltr, reason));
@@ -4000,6 +4683,7 @@ fn io_loop(
                                 true,
                                 now_us,
                                 &mut wire_buf,
+                                &mut turn_scratch,
                             );
                             did_work = true;
                         }
@@ -4020,6 +4704,7 @@ fn io_loop(
                             true,
                             now_us,
                             &mut wire_buf,
+                            &mut turn_scratch,
                         ) == SendOutcome::WouldBlock
                         {
                             s.pending_ctrl_ack = Some(ack_id);
@@ -4056,6 +4741,7 @@ fn io_loop(
                             true,
                             now_us,
                             &mut wire_buf,
+                            &mut turn_scratch,
                         );
                         did_work = true;
                     }
@@ -4082,6 +4768,7 @@ fn io_loop(
                                 false,
                                 now_us,
                                 &mut wire_buf,
+                                &mut turn_scratch,
                             ) {
                                 SendOutcome::Sent => {
                                     did_work = true;
@@ -4092,7 +4779,8 @@ fn io_loop(
                                     break;
                                 }
                                 SendOutcome::MsgTooLong => {
-                                    let _ = s.drop_oversized_lan_shards(now_us);
+                                    let max_chunk = s.active_shard_data_chunk();
+                                    let _ = s.drop_oversized_shards(max_chunk, now_us);
                                     let last_f = s.last_encoded_frame_id;
                                     let srtt = s.cc.rtt_us();
                                     s.ltr.on_recovery_request_at(
@@ -4182,6 +4870,7 @@ fn io_loop(
                                     false,
                                     now_us,
                                     &mut wire_buf,
+                                    &mut turn_scratch,
                                 ) {
                                     SendOutcome::Sent => {
                                         s.paced_bytes = s.paced_bytes.saturating_sub(item_bytes);
@@ -4218,7 +4907,8 @@ fn io_loop(
                                     }
                                     SendOutcome::MsgTooLong => {
                                         s.paced_bytes = s.paced_bytes.saturating_sub(item_bytes);
-                                        let _ = s.drop_oversized_lan_shards(now_us);
+                                        let max_chunk = s.active_shard_data_chunk();
+                                        let _ = s.drop_oversized_shards(max_chunk, now_us);
                                         if !item.is_parity {
                                             let last_f = s.last_encoded_frame_id;
                                             let srtt = s.cc.rtt_us();
@@ -4272,6 +4962,7 @@ fn io_loop(
                                 true,
                                 now_us,
                                 &mut wire_buf,
+                                &mut turn_scratch,
                             ) == SendOutcome::WouldBlock
                             {
                                 s.audio_tx.push_front((is_mic, audio));
@@ -4299,6 +4990,7 @@ fn io_loop(
                                         true,
                                         now_us,
                                         &mut wire_buf,
+                                        &mut turn_scratch,
                                     );
                                 }
                             }
@@ -4309,6 +5001,19 @@ fn io_loop(
             }
         }
 
+        for (dst, pkt) in loop_turn_outbound {
+            let _ = send_udp_to(&socket, socket_is_v6, &pkt, dst);
+        }
+        if loop_turn_failed {
+            let (lock, cvar) = &*turn_notify;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                cvar.notify_all();
+            }
+        }
+        for cand in loop_local_candidates {
+            callbacks.on_local_candidate(&cand);
+        }
         if let Some((st, rtt, is_lan)) = loop_state_event {
             callbacks.on_state_changed(st, rtt, is_lan);
         }
@@ -4319,6 +5024,24 @@ fn io_loop(
         if !did_work {
             waiter.wait(&socket, sleep_us);
         }
+    }
+
+    // Clean teardown on `Drop`: send a single RFC 5766 `Refresh(LIFETIME = 0)` to free
+    // coturn `--user-quota=12` allocation immediately, and release any router port mapping.
+    let (dealloc_pkt, nat_mapping) = shared
+        .lock()
+        .ok()
+        .map(|mut s| {
+            let pkt = s.turn.as_ref().and_then(|t| t.build_deallocate_packet());
+            let map = s.nat_mapping.take();
+            (pkt, map)
+        })
+        .unwrap_or((None, None));
+    if let Some((srv, pkt)) = dealloc_pkt {
+        let _ = send_udp_to(&socket, socket_is_v6, &pkt, srv);
+    }
+    if let Some(mapping) = nat_mapping {
+        mapping.release_nonblocking();
     }
 }
 
@@ -4336,6 +5059,7 @@ mod tests {
         cursors: Mutex<Vec<(u32, u16, u16)>>,
         controls: Mutex<Vec<Vec<u8>>>,
         audio: Mutex<Vec<(bool, Vec<u8>)>>,
+        local_candidates: Mutex<Vec<String>>,
         advice_ltr: AtomicU32,
         advice_calls: AtomicUsize,
     }
@@ -4351,6 +5075,7 @@ mod tests {
                 cursors: Mutex::new(Vec::new()),
                 controls: Mutex::new(Vec::new()),
                 audio: Mutex::new(Vec::new()),
+                local_candidates: Mutex::new(Vec::new()),
                 advice_ltr: AtomicU32::new(0),
                 advice_calls: AtomicUsize::new(0),
             }
@@ -4389,6 +5114,9 @@ mod tests {
         fn on_control_message(&self, data: &[u8]) {
             self.controls.lock().unwrap().push(data.to_vec());
         }
+        fn on_local_candidate(&self, json: &str) {
+            self.local_candidates.lock().unwrap().push(json.to_string());
+        }
     }
 
     #[test]
@@ -4412,6 +5140,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: true,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -4431,6 +5161,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: true,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             recv_cb.clone(),
         )
@@ -4567,6 +5299,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -4586,6 +5320,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             recv_cb.clone(),
         )
@@ -4701,6 +5437,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: true,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -4719,6 +5457,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: true,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             recv_cb.clone(),
         )
@@ -4832,6 +5572,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -4850,6 +5592,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             recv_cb.clone(),
         )
@@ -5000,6 +5744,8 @@ mod tests {
                     supports_hevc: true,
                     supports_yuv444: false,
                     supports_ltr: true,
+                    turn_servers_json: None,
+                    turn_max_kbps: 0,
                 },
                 s_cb.clone(),
             )
@@ -5020,6 +5766,8 @@ mod tests {
                     supports_hevc: true,
                     supports_yuv444: false,
                     supports_ltr: true,
+                    turn_servers_json: None,
+                    turn_max_kbps: 0,
                 },
                 r_cb.clone(),
             )
@@ -5065,6 +5813,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -5083,6 +5833,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             recv_cb.clone(),
         )
@@ -5240,6 +5992,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -5258,6 +6012,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             recv_cb.clone(),
         )
@@ -5419,6 +6175,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -5437,6 +6195,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             recv_cb.clone(),
         )
@@ -5537,6 +6297,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -5555,6 +6317,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             recv_cb.clone(),
         )
@@ -5639,6 +6403,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -5657,6 +6423,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             recv_cb.clone(),
         )
@@ -5792,6 +6560,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: true,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             Arc::new(TestCallbacks::default()),
         )
@@ -5976,6 +6746,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: true,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             s_cb.clone(),
         )
@@ -5994,6 +6766,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: true,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             r_cb.clone(),
         )
@@ -6096,6 +6870,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: true,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             Arc::new(TestCallbacks::default()),
         )
@@ -6194,6 +6970,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             Arc::new(TestCallbacks::default()),
         )
@@ -6230,6 +7008,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             s_cb.clone(),
         )
@@ -6248,6 +7028,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             r_cb.clone(),
         )
@@ -6318,6 +7100,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -6336,6 +7120,8 @@ mod tests {
                 supports_hevc: true,
                 supports_yuv444: false,
                 supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             recv_cb.clone(),
         )
@@ -6555,6 +7341,8 @@ mod tests {
                 handshake_timeout_ms: 2500,
                 cc: CcConfig::default(),
                 stun_servers: Some("off".to_string()),
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -6728,6 +7516,8 @@ mod tests {
                 handshake_timeout_ms: 2500,
                 cc: CcConfig::default(),
                 stun_servers: Some("off".to_string()),
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -6746,6 +7536,8 @@ mod tests {
                 handshake_timeout_ms: 2500,
                 cc: CcConfig::default(),
                 stun_servers: Some("off".to_string()),
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             recv_cb.clone(),
         )
@@ -6881,6 +7673,8 @@ mod tests {
                 handshake_timeout_ms: 2500,
                 cc: CcConfig::default(),
                 stun_servers: Some("off".to_string()),
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb,
         )
@@ -6903,8 +7697,15 @@ mod tests {
         assert_eq!(s.active_shard_data_chunk(), LAN_SHARD_DATA_CHUNK);
 
         // Non-active Tailscale RTT report arrives (45ms): active path stays LAN, CC stays LAN!
-        let prev = s.paths.active_addr();
-        let sw = s.paths.on_rtt(ts_addr, 45_000, 120_000);
+        let prev = s.paths.active_key();
+        let sw = s.paths.on_rtt_key(
+            PathKey {
+                addr: ts_addr,
+                via_turn: false,
+            },
+            45_000,
+            120_000,
+        );
         assert_eq!(sw, None);
         assert!(s.apply_path_switch(prev, sw, 120_000).is_none());
         assert_eq!(s.paths.active_addr(), Some(lan_addr));
@@ -6981,9 +7782,22 @@ mod tests {
             is_parity: false,
         });
         s.paced_bytes = LAN_SHARD_DATA_CHUNK + 64;
-        let prev2 = s.paths.active_addr();
-        let sw2 = s.paths.on_rtt(ts_addr, 45_000, 3_000_000);
-        assert_eq!(sw2, Some(ts_addr));
+        let prev2 = s.paths.active_key();
+        let sw2 = s.paths.on_rtt_key(
+            PathKey {
+                addr: ts_addr,
+                via_turn: false,
+            },
+            45_000,
+            3_000_000,
+        );
+        assert_eq!(
+            sw2,
+            Some(PathKey {
+                addr: ts_addr,
+                via_turn: false
+            })
+        );
         let ev = s
             .apply_path_switch(prev2, sw2, 3_000_000)
             .expect("LAN -> Tailscale failover must emit Connected state update");
@@ -7021,6 +7835,8 @@ mod tests {
                 handshake_timeout_ms: 2500,
                 cc: CcConfig::default(),
                 stun_servers: Some("off".to_string()),
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -7039,6 +7855,8 @@ mod tests {
                 handshake_timeout_ms: 2500,
                 cc: CcConfig::default(),
                 stun_servers: Some("off".to_string()),
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             recv_cb.clone(),
         )
@@ -7252,6 +8070,8 @@ mod tests {
                 handshake_timeout_ms: 2500,
                 cc: CcConfig::default(),
                 stun_servers: Some("off".to_string()),
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -7270,6 +8090,8 @@ mod tests {
                 handshake_timeout_ms: 2500,
                 cc: CcConfig::default(),
                 stun_servers: Some("off".to_string()),
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             recv_cb.clone(),
         )
@@ -7430,6 +8252,8 @@ mod tests {
                 handshake_timeout_ms: 2500,
                 cc: CcConfig::default(),
                 stun_servers: Some(dead_stun_ep.clone()),
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             sender_cb.clone(),
         )
@@ -7448,6 +8272,8 @@ mod tests {
                 handshake_timeout_ms: 2500,
                 cc: CcConfig::default(),
                 stun_servers: Some(dead_stun_ep),
+                turn_servers_json: None,
+                turn_max_kbps: 0,
             },
             recv_cb.clone(),
         )
@@ -7484,5 +8310,1000 @@ mod tests {
         );
         assert!(receiver.stats().unwrap().is_lan);
         assert!(sender.stats().unwrap().is_lan);
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 6A: In-Process RFC 5766 Mock Coturn Server + NAT Traversal Tests
+    // -----------------------------------------------------------------------
+
+    #[derive(Default)]
+    struct MockCoturnMetrics {
+        auth_401_count: AtomicUsize,
+        stale_438_count: AtomicUsize,
+        alloc_ok_count: AtomicUsize,
+        channel_bind_ok_count: AtomicUsize,
+        channel_data_relayed_count: AtomicUsize,
+        denied_peer_attempts: AtomicUsize,
+        dealloc_zero_count: AtomicUsize,
+    }
+
+    struct MockCoturnServer {
+        addr: SocketAddr,
+        metrics: Arc<MockCoturnMetrics>,
+        running: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockCoturnServer {
+        fn start(username: &str, password: &str, force_one_stale_nonce: bool) -> Self {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sock.set_read_timeout(Some(Duration::from_millis(25))).unwrap();
+            let addr = sock.local_addr().unwrap();
+            let metrics = Arc::new(MockCoturnMetrics::default());
+            let running = Arc::new(AtomicBool::new(true));
+
+            let m = Arc::clone(&metrics);
+            let run = Arc::clone(&running);
+            let user = username.to_string();
+            let pass = password.to_string();
+
+            let handle = thread::spawn(move || {
+                const REALM: &str = "linkshell";
+                const NONCE_V1: &str = "coturn-nonce-v1";
+                const NONCE_V2: &str = "coturn-nonce-v2";
+                let key = turn::long_term_key(&user, REALM, &pass);
+
+                struct AllocEntry {
+                    client_addr: SocketAddr,
+                    relayed_addr: SocketAddr,
+                    active_nonce: &'static str,
+                    forced_stale_once: bool,
+                    perms: Vec<IpAddr>,
+                    ch_to_peer: HashMap<u16, SocketAddr>,
+                    peer_to_ch: HashMap<SocketAddr, u16>,
+                }
+
+                let mut allocs_by_client: HashMap<SocketAddr, AllocEntry> = HashMap::new();
+                let mut relayed_to_client: HashMap<SocketAddr, SocketAddr> = HashMap::new();
+                let mut next_relay_idx: u8 = 1;
+
+                let build_error_resp = |msg_type: u16,
+                                        tx_id: &[u8; 12],
+                                        code: u16,
+                                        nonce: Option<&str>|
+                 -> Vec<u8> {
+                    let mut out = Vec::with_capacity(96);
+                    out.extend_from_slice(&msg_type.to_be_bytes());
+                    out.extend_from_slice(&0u16.to_be_bytes());
+                    out.extend_from_slice(&stun::STUN_MAGIC_BYTES);
+                    out.extend_from_slice(tx_id);
+                    let class = (code / 100) as u8;
+                    let num = (code % 100) as u8;
+                    turn::append_attr(&mut out, turn::ATTR_ERROR_CODE, &[0, 0, class, num]);
+                    if let Some(n) = nonce {
+                        turn::append_attr(&mut out, turn::ATTR_REALM, REALM.as_bytes());
+                        turn::append_attr(&mut out, turn::ATTR_NONCE, n.as_bytes());
+                    }
+                    turn::finalize_stun_message(&mut out, None);
+                    out
+                };
+
+                let extract_channel_attr = |raw: &[u8]| -> Option<u16> {
+                    let msg_len = u16::from_be_bytes([raw[2], raw[3]]) as usize;
+                    let end = (stun::STUN_HEADER_LEN + msg_len).min(raw.len());
+                    let mut off = stun::STUN_HEADER_LEN;
+                    while off + 4 <= end {
+                        let at = u16::from_be_bytes([raw[off], raw[off + 1]]);
+                        let al = u16::from_be_bytes([raw[off + 2], raw[off + 3]]) as usize;
+                        off += 4;
+                        if off + al > end {
+                            break;
+                        }
+                        if at == turn::ATTR_CHANNEL_NUMBER && al >= 2 {
+                            return Some(u16::from_be_bytes([raw[off], raw[off + 1]]));
+                        }
+                        off += (al + 3) & !3;
+                    }
+                    None
+                };
+
+                let mut buf = [0u8; 4096];
+                while run.load(Ordering::Relaxed) {
+                    let Ok((n, raw_from)) = sock.recv_from(&mut buf) else {
+                        continue;
+                    };
+                    let from = normalize_addr(raw_from);
+                    let pkt = &buf[..n];
+                    if pkt.len() < 4 {
+                        continue;
+                    }
+
+                    // Fast path: ChannelData relay (`0x4000..=0x7FFF`).
+                    if (pkt[0] & 0xc0) == 0x40 {
+                        let ch = u16::from_be_bytes([pkt[0], pkt[1]]);
+                        let plen = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+                        if 4 + plen <= pkt.len() {
+                            let payload = &pkt[4..4 + plen];
+                            let route = allocs_by_client.get(&from).and_then(|src| {
+                                let dst_relayed = *src.ch_to_peer.get(&ch)?;
+                                let dst_client = *relayed_to_client.get(&dst_relayed)?;
+                                Some((src.relayed_addr, dst_client))
+                            });
+                            if let Some((src_relayed, dst_client)) = route {
+                                if let Some(dst_alloc) = allocs_by_client.get(&dst_client) {
+                                    if dst_alloc.perms.contains(&src_relayed.ip()) {
+                                        m.channel_data_relayed_count.fetch_add(1, Ordering::SeqCst);
+                                        if let Some(&dst_ch) = dst_alloc.peer_to_ch.get(&src_relayed)
+                                        {
+                                            let mut framed = Vec::with_capacity(4 + payload.len());
+                                            turn::wrap_channel_data(dst_ch, payload, &mut framed);
+                                            let _ = sock.send_to(&framed, dst_alloc.client_addr);
+                                        } else {
+                                            let tx = turn::gen_tx_id();
+                                            let mut ind = Vec::with_capacity(64 + payload.len());
+                                            ind.extend_from_slice(
+                                                &turn::TURN_DATA_INDICATION.to_be_bytes(),
+                                            );
+                                            ind.extend_from_slice(&0u16.to_be_bytes());
+                                            ind.extend_from_slice(&stun::STUN_MAGIC_BYTES);
+                                            ind.extend_from_slice(&tx);
+                                            let xp = turn::encode_xor_address(src_relayed, &tx);
+                                            turn::append_attr(
+                                                &mut ind,
+                                                turn::ATTR_XOR_PEER_ADDRESS,
+                                                &xp,
+                                            );
+                                            turn::append_attr(&mut ind, turn::ATTR_DATA, payload);
+                                            turn::finalize_stun_message(&mut ind, None);
+                                            let _ = sock.send_to(&ind, dst_alloc.client_addr);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    let Some((msg_type, tx_id, attrs)) = turn::parse_stun_message(pkt) else {
+                        continue;
+                    };
+                    // Enforce coturn `--fingerprint` strictly on EVERY message!
+                    if !attrs.has_fingerprint || !attrs.fingerprint_valid {
+                        continue;
+                    }
+
+                    if msg_type == turn::TURN_SEND_INDICATION {
+                        if let (Some(dst_relayed), Some(payload)) = (attrs.xor_peer, attrs.data) {
+                            let route = allocs_by_client.get(&from).and_then(|src| {
+                                if !src.perms.contains(&dst_relayed.ip()) {
+                                    return None;
+                                }
+                                let dst_client = *relayed_to_client.get(&dst_relayed)?;
+                                Some((src.relayed_addr, dst_client))
+                            });
+                            if let Some((src_relayed, dst_client)) = route {
+                                if let Some(dst_alloc) = allocs_by_client.get(&dst_client) {
+                                    if dst_alloc.perms.contains(&src_relayed.ip()) {
+                                        if let Some(&dst_ch) = dst_alloc.peer_to_ch.get(&src_relayed)
+                                        {
+                                            let mut framed = Vec::with_capacity(4 + payload.len());
+                                            turn::wrap_channel_data(dst_ch, payload, &mut framed);
+                                            let _ = sock.send_to(&framed, dst_alloc.client_addr);
+                                        } else {
+                                            let tx = turn::gen_tx_id();
+                                            let mut ind = Vec::with_capacity(64 + payload.len());
+                                            ind.extend_from_slice(
+                                                &turn::TURN_DATA_INDICATION.to_be_bytes(),
+                                            );
+                                            ind.extend_from_slice(&0u16.to_be_bytes());
+                                            ind.extend_from_slice(&stun::STUN_MAGIC_BYTES);
+                                            ind.extend_from_slice(&tx);
+                                            let xp = turn::encode_xor_address(src_relayed, &tx);
+                                            turn::append_attr(
+                                                &mut ind,
+                                                turn::ATTR_XOR_PEER_ADDRESS,
+                                                &xp,
+                                            );
+                                            turn::append_attr(&mut ind, turn::ATTR_DATA, payload);
+                                            turn::finalize_stun_message(&mut ind, None);
+                                            let _ = sock.send_to(&ind, dst_alloc.client_addr);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    match msg_type {
+                        turn::TURN_ALLOCATE_REQUEST => {
+                            if !turn::verify_message_integrity(pkt, &key)
+                                || attrs.nonce.as_deref() != Some(NONCE_V1)
+                                    && attrs.nonce.as_deref() != Some(NONCE_V2)
+                            {
+                                m.auth_401_count.fetch_add(1, Ordering::SeqCst);
+                                let err = build_error_resp(
+                                    turn::TURN_ALLOCATE_ERROR,
+                                    &tx_id,
+                                    401,
+                                    Some(NONCE_V1),
+                                );
+                                let _ = sock.send_to(&err, from);
+                                continue;
+                            }
+                            let relayed_addr = if let Some(existing) = allocs_by_client.get(&from) {
+                                existing.relayed_addr
+                            } else {
+                                let idx = next_relay_idx;
+                                next_relay_idx = next_relay_idx.saturating_add(1);
+                                let ra = SocketAddr::new(
+                                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, idx)),
+                                    49160 + idx as u16,
+                                );
+                                allocs_by_client.insert(
+                                    from,
+                                    AllocEntry {
+                                        client_addr: from,
+                                        relayed_addr: ra,
+                                        active_nonce: NONCE_V1,
+                                        forced_stale_once: false,
+                                        perms: Vec::new(),
+                                        ch_to_peer: HashMap::new(),
+                                        peer_to_ch: HashMap::new(),
+                                    },
+                                );
+                                relayed_to_client.insert(ra, from);
+                                m.alloc_ok_count.fetch_add(1, Ordering::SeqCst);
+                                ra
+                            };
+                            let mut resp = Vec::with_capacity(96);
+                            resp.extend_from_slice(&turn::TURN_ALLOCATE_SUCCESS.to_be_bytes());
+                            resp.extend_from_slice(&0u16.to_be_bytes());
+                            resp.extend_from_slice(&stun::STUN_MAGIC_BYTES);
+                            resp.extend_from_slice(&tx_id);
+                            let xr = turn::encode_xor_address(relayed_addr, &tx_id);
+                            turn::append_attr(&mut resp, turn::ATTR_XOR_RELAYED_ADDRESS, &xr);
+                            let xm = turn::encode_xor_address(
+                                SocketAddr::new(
+                                    IpAddr::V4(Ipv4Addr::new(203, 0, 113, 200)),
+                                    from.port(),
+                                ),
+                                &tx_id,
+                            );
+                            turn::append_attr(&mut resp, turn::ATTR_XOR_MAPPED_ADDRESS, &xm);
+                            turn::append_attr(&mut resp, turn::ATTR_LIFETIME, &600u32.to_be_bytes());
+                            turn::finalize_stun_message(&mut resp, None);
+                            let _ = sock.send_to(&resp, from);
+                        }
+                        turn::TURN_CREATE_PERM_REQUEST => {
+                            if !turn::verify_message_integrity(pkt, &key) {
+                                continue;
+                            }
+                            let Some(peer) = attrs.xor_peer else { continue };
+                            if !turn::is_turn_allowed_peer_ip(peer.ip()) {
+                                m.denied_peer_attempts.fetch_add(1, Ordering::SeqCst);
+                                let err =
+                                    build_error_resp(turn::TURN_CREATE_PERM_ERROR, &tx_id, 403, None);
+                                let _ = sock.send_to(&err, from);
+                                continue;
+                            }
+                            if let Some(alloc) = allocs_by_client.get_mut(&from) {
+                                if attrs.nonce.as_deref() != Some(alloc.active_nonce) {
+                                    let err = build_error_resp(
+                                        turn::TURN_CREATE_PERM_ERROR,
+                                        &tx_id,
+                                        438,
+                                        Some(alloc.active_nonce),
+                                    );
+                                    let _ = sock.send_to(&err, from);
+                                    continue;
+                                }
+                                if !alloc.perms.contains(&peer.ip()) {
+                                    alloc.perms.push(peer.ip());
+                                }
+                                let mut resp = Vec::with_capacity(48);
+                                resp.extend_from_slice(&turn::TURN_CREATE_PERM_SUCCESS.to_be_bytes());
+                                resp.extend_from_slice(&0u16.to_be_bytes());
+                                resp.extend_from_slice(&stun::STUN_MAGIC_BYTES);
+                                resp.extend_from_slice(&tx_id);
+                                turn::finalize_stun_message(&mut resp, None);
+                                let _ = sock.send_to(&resp, from);
+                            }
+                        }
+                        turn::TURN_CHANNEL_BIND_REQUEST => {
+                            if !turn::verify_message_integrity(pkt, &key) {
+                                continue;
+                            }
+                            let (Some(peer), Some(ch)) = (attrs.xor_peer, extract_channel_attr(pkt))
+                            else {
+                                continue;
+                            };
+                            if !turn::is_turn_allowed_peer_ip(peer.ip()) {
+                                m.denied_peer_attempts.fetch_add(1, Ordering::SeqCst);
+                                let err = build_error_resp(
+                                    turn::TURN_CHANNEL_BIND_ERROR,
+                                    &tx_id,
+                                    403,
+                                    None,
+                                );
+                                let _ = sock.send_to(&err, from);
+                                continue;
+                            }
+                            if let Some(alloc) = allocs_by_client.get_mut(&from) {
+                                // Simulate coturn `--stale-nonce` rotation ONCE per allocation!
+                                if force_one_stale_nonce && !alloc.forced_stale_once {
+                                    alloc.forced_stale_once = true;
+                                    alloc.active_nonce = NONCE_V2;
+                                    m.stale_438_count.fetch_add(1, Ordering::SeqCst);
+                                    let err = build_error_resp(
+                                        turn::TURN_CHANNEL_BIND_ERROR,
+                                        &tx_id,
+                                        438,
+                                        Some(NONCE_V2),
+                                    );
+                                    let _ = sock.send_to(&err, from);
+                                    continue;
+                                }
+                                if attrs.nonce.as_deref() != Some(alloc.active_nonce) {
+                                    let err = build_error_resp(
+                                        turn::TURN_CHANNEL_BIND_ERROR,
+                                        &tx_id,
+                                        438,
+                                        Some(alloc.active_nonce),
+                                    );
+                                    let _ = sock.send_to(&err, from);
+                                    continue;
+                                }
+                                if !alloc.perms.contains(&peer.ip()) {
+                                    alloc.perms.push(peer.ip());
+                                }
+                                alloc.ch_to_peer.insert(ch, peer);
+                                alloc.peer_to_ch.insert(peer, ch);
+                                m.channel_bind_ok_count.fetch_add(1, Ordering::SeqCst);
+                                let mut resp = Vec::with_capacity(48);
+                                resp.extend_from_slice(&turn::TURN_CHANNEL_BIND_SUCCESS.to_be_bytes());
+                                resp.extend_from_slice(&0u16.to_be_bytes());
+                                resp.extend_from_slice(&stun::STUN_MAGIC_BYTES);
+                                resp.extend_from_slice(&tx_id);
+                                turn::finalize_stun_message(&mut resp, None);
+                                let _ = sock.send_to(&resp, from);
+                            }
+                        }
+                        turn::TURN_REFRESH_REQUEST => {
+                            if !turn::verify_message_integrity(pkt, &key) {
+                                continue;
+                            }
+                            let lt = attrs.lifetime_s.unwrap_or(600);
+                            if lt == 0 {
+                                m.dealloc_zero_count.fetch_add(1, Ordering::SeqCst);
+                                if let Some(removed) = allocs_by_client.remove(&from) {
+                                    relayed_to_client.remove(&removed.relayed_addr);
+                                }
+                            }
+                            let mut resp = Vec::with_capacity(48);
+                            resp.extend_from_slice(&turn::TURN_REFRESH_SUCCESS.to_be_bytes());
+                            resp.extend_from_slice(&0u16.to_be_bytes());
+                            resp.extend_from_slice(&stun::STUN_MAGIC_BYTES);
+                            resp.extend_from_slice(&tx_id);
+                            turn::append_attr(&mut resp, turn::ATTR_LIFETIME, &lt.to_be_bytes());
+                            turn::finalize_stun_message(&mut resp, None);
+                            let _ = sock.send_to(&resp, from);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            Self {
+                addr,
+                metrics,
+                running,
+                handle: Some(handle),
+            }
+        }
+
+        fn turn_servers_json(&self, username: &str, password: &str) -> String {
+            format!(
+                "[{{\"urls\":[\"turn:{}:{}?transport=udp\",\"turn:{}:{}?transport=tcp\"],\"username\":\"{}\",\"credential\":\"{}\"}}]",
+                self.addr.ip(),
+                self.addr.port(),
+                self.addr.ip(),
+                self.addr.port(),
+                username,
+                password
+            )
+        }
+    }
+
+    impl Drop for MockCoturnServer {
+        fn drop(&mut self) {
+            self.running.store(false, Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[test]
+    fn path_table_tiers_lan_direct_ipv6_tailscale_and_turn_roam_up() {
+        let mut pt = PathTable::default();
+        let lan: SocketAddr = "192.168.1.10:50000".parse().unwrap();
+        let v6_direct: SocketAddr = "[2001:4860:4860::8888]:50000".parse().unwrap();
+        let ts: SocketAddr = "100.64.0.10:50000".parse().unwrap();
+        let relay: SocketAddr = "198.51.100.1:49160".parse().unwrap();
+        let predicted: SocketAddr = "203.0.113.10:42004".parse().unwrap();
+
+        pt.add_candidate_ex(relay, true, true, false);
+        pt.add_candidate_ex(ts, false, false, false);
+        pt.add_candidate_ex(v6_direct, false, false, false);
+        pt.add_candidate_ex(lan, false, false, false);
+        pt.add_candidate_ex(predicted, false, false, true);
+
+        // Start on Tier 4 TURN Relay.
+        let relay_key = PathKey {
+            addr: relay,
+            via_turn: true,
+        };
+        assert_eq!(pt.on_rtt_key(relay_key, 25_000, 100_000), Some(relay_key));
+        assert!(pt.active_entry().unwrap().is_relayed());
+        assert_eq!(pt.active_entry().unwrap().tier(), 4);
+
+        // Tailscale (Tier 3) beats TURN immediately (roam UP from Tier 4!).
+        let ts_key = PathKey {
+            addr: ts,
+            via_turn: false,
+        };
+        assert_eq!(pt.on_rtt_key(ts_key, 30_000, 150_000), Some(ts_key));
+        assert!(!pt.active_entry().unwrap().is_relayed());
+        assert_eq!(pt.active_entry().unwrap().tier(), 3);
+
+        // Global IPv6 Direct (Tier 2) beats Tailscale (Tier 3) after 500ms hold!
+        let v6_key = PathKey {
+            addr: v6_direct,
+            via_turn: false,
+        };
+        assert_eq!(pt.on_rtt_key(v6_key, 32_000, 700_000), Some(v6_key));
+        assert_eq!(pt.active_entry().unwrap().tier(), 2);
+
+        // Late TURN packet can NEVER hijack active Global IPv6 Direct!
+        assert_eq!(pt.on_rtt_key(relay_key, 10_000, 750_000), None);
+        assert_eq!(pt.active_key(), Some(v6_key));
+
+        // Healthy LAN (Tier 0) beats Global IPv6 Direct immediately!
+        let lan_key = PathKey {
+            addr: lan,
+            via_turn: false,
+        };
+        assert_eq!(pt.on_rtt_key(lan_key, 4_000, 760_000), Some(lan_key));
+        assert_eq!(pt.active_entry().unwrap().tier(), 0);
+
+        // While LAN is fresh, `take_due_probes_keys` skips Tier 4 TURN AND unresponded predicted guesses!
+        let probes = pt.take_due_probes_keys(800_000);
+        assert!(!probes.contains(&relay_key), "must not probe TURN while LAN is fresh");
+        assert!(
+            !probes.iter().any(|k| k.addr == predicted),
+            "must not keep probing unresponded predicted ports after connect"
+        );
+    }
+
+    #[test]
+    fn real_udp_turn_relay_end_to_end_video_audio_mic_input_cap_and_dealloc() {
+        let coturn = MockCoturnServer::start("1799999999:ls-test", "super-secret-turn", true);
+        let turn_json = coturn.turn_servers_json("1799999999:ls-test", "super-secret-turn");
+
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        {
+            let sender = TransportEngine::start(
+                EngineConfig {
+                    role: Role::Sender,
+                    bind_addr: "127.0.0.1:0".to_string(),
+                    // Advertise an unreachable RFC 5737 TEST-NET address so direct UDP CANNOT succeed
+                    // and traffic MUST traverse our in-process RFC 5766 Mock Coturn server!
+                    advertised_ips: vec!["198.51.100.250".to_string()],
+                    stun_servers: Some("off".to_string()),
+                    identity: sender_id.clone(),
+                    expected_peer_sign_public: Some(recv_id.sign_public),
+                    cc: CcConfig::default(),
+                    handshake_timeout_ms: 4000,
+                    frame_deadline_ms: 250,
+                    supports_hevc: true,
+                    supports_yuv444: true,
+                    supports_ltr: true,
+                    turn_servers_json: Some(turn_json.clone()),
+                    turn_max_kbps: 4_500,
+                },
+                sender_cb.clone(),
+            )
+            .unwrap();
+
+            let receiver = TransportEngine::start(
+                EngineConfig {
+                    role: Role::Receiver,
+                    bind_addr: "127.0.0.1:0".to_string(),
+                    advertised_ips: vec!["198.51.100.251".to_string()],
+                    stun_servers: Some("off".to_string()),
+                    identity: recv_id.clone(),
+                    expected_peer_sign_public: Some(sender_id.sign_public),
+                    cc: CcConfig::default(),
+                    handshake_timeout_ms: 4000,
+                    frame_deadline_ms: 250,
+                    supports_hevc: true,
+                    supports_yuv444: true,
+                    supports_ltr: true,
+                    turn_servers_json: Some(turn_json),
+                    turn_max_kbps: 4_500,
+                },
+                recv_cb.clone(),
+            )
+            .unwrap();
+
+            let offer = sender.sender_local_offer_json().unwrap();
+            let answer = receiver.receiver_connect_offer_json(&offer).unwrap();
+            sender.sender_accept_answer_json(&answer).unwrap();
+
+            // Wait for both sides to emit local relayed candidates via `on_local_candidate`,
+            // then trickle them across via `add_remote_candidate_json` (exact Phase 6 signaling contract!).
+            let wait_cands = Instant::now();
+            while sender_cb.local_candidates.lock().unwrap().is_empty()
+                || recv_cb.local_candidates.lock().unwrap().is_empty()
+            {
+                assert!(
+                    wait_cands.elapsed() < Duration::from_secs(2),
+                    "TURN local candidates did not arrive"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            for c in sender_cb.local_candidates.lock().unwrap().iter() {
+                receiver.add_remote_candidate_json(c).unwrap();
+            }
+            for c in recv_cb.local_candidates.lock().unwrap().iter() {
+                sender.add_remote_candidate_json(c).unwrap();
+            }
+
+            // Wait for full encrypted 3-way handshake through Mock Coturn.
+            let wait_conn = Instant::now();
+            while !(sender_cb.connected.load(Ordering::SeqCst)
+                && recv_cb.connected.load(Ordering::SeqCst))
+            {
+                assert!(
+                    wait_conn.elapsed() < Duration::from_secs(3),
+                    "TURN-relayed handshake timed out"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            // Verify relay telemetry, TURN MTU chunking, bitrate cap, 401 + 438 + ChannelBind!
+            let s_stats = sender.stats().unwrap();
+            let r_stats = receiver.stats().unwrap();
+            assert!(s_stats.is_relayed, "Sender must report is_relayed == true");
+            assert!(r_stats.is_relayed, "Receiver must report is_relayed == true");
+            assert!(!s_stats.is_lan, "TURN relay must never report is_lan == true");
+            assert!(
+                s_stats.target_bitrate_bps <= 4_500_000,
+                "TURN relay must enforce turn_max_kbps cap (got {})",
+                s_stats.target_bitrate_bps
+            );
+            assert!(
+                sender.active_peer_addr().unwrap().starts_with("turn:"),
+                "active_peer_addr must carry turn: prefix (got {:?})",
+                sender.active_peer_addr()
+            );
+            assert!(
+                receiver.active_peer_addr().unwrap().starts_with("turn:"),
+                "receiver active_peer_addr must carry turn: prefix (got {:?})",
+                receiver.active_peer_addr()
+            );
+            assert_eq!(
+                sender.shared.lock().unwrap().active_shard_data_chunk(),
+                TURN_SHARD_DATA_CHUNK
+            );
+
+            // Send encrypted video IDR (40 KB) + delta + screen audio + virtual mic + pointer + input over TURN!
+            let key_payload: Vec<u8> = (0..40_000usize).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
+            sender
+                .send_video_frame(
+                    VideoFrameMeta {
+                        frame_id: 0,
+                        ref_frame_id: 0,
+                        ltr_token: 77,
+                        captured_us: 10_000,
+                        width: 1920,
+                        height: 1080,
+                        codec: 2,
+                        chroma: 0,
+                        flags: FRAME_FLAG_KEY,
+                        dirty_pct: 100,
+                    },
+                    &key_payload,
+                )
+                .unwrap();
+            let delta_payload = vec![0x5a; 8_000];
+            sender
+                .send_video_frame(
+                    VideoFrameMeta {
+                        frame_id: 0,
+                        ref_frame_id: 1,
+                        ltr_token: 0,
+                        captured_us: 26_000,
+                        width: 1920,
+                        height: 1080,
+                        codec: 2,
+                        chroma: 0,
+                        flags: 0,
+                        dirty_pct: 25,
+                    },
+                    &delta_payload,
+                )
+                .unwrap();
+            sender.send_audio(0, vec![0x11; 320]).unwrap(); // screen audio
+            receiver.send_audio(1, vec![0x22; 320]).unwrap(); // virtual mic
+            receiver.send_pointer(1, 12345, 54321, 1, 0, 0, 0, 1).unwrap();
+            receiver.send_input_event(1, 2, b"key-down-A".to_vec()).unwrap();
+
+            let wait_media = Instant::now();
+            while recv_cb.frames.lock().unwrap().len() < 2
+                || recv_cb.audio.lock().unwrap().is_empty()
+                || sender_cb.audio.lock().unwrap().is_empty()
+                || sender_cb.pointers.lock().unwrap().is_empty()
+                || sender_cb.inputs.lock().unwrap().is_empty()
+            {
+                assert!(
+                    wait_media.elapsed() < Duration::from_secs(3),
+                    "TURN media/audio/input delivery timed out"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(recv_cb.frames.lock().unwrap()[0].1, key_payload);
+            assert_eq!(recv_cb.frames.lock().unwrap()[1].1, delta_payload);
+            assert_eq!(recv_cb.audio.lock().unwrap()[0], (false, vec![0x11; 320]));
+            assert_eq!(sender_cb.audio.lock().unwrap()[0], (true, vec![0x22; 320]));
+            assert_eq!(sender_cb.inputs.lock().unwrap()[0].payload, b"key-down-A");
+
+            // Verify coturn wire invariants: 401 auth, 438 stale-nonce retry, ChannelData, zero denied peers!
+            assert!(coturn.metrics.auth_401_count.load(Ordering::SeqCst) >= 2);
+            assert!(
+                coturn.metrics.stale_438_count.load(Ordering::SeqCst) >= 2,
+                "both peers must transparently recover from 438 Stale Nonce"
+            );
+            assert!(
+                coturn.metrics.channel_data_relayed_count.load(Ordering::SeqCst) > 10,
+                "media must ride 4-byte ChannelData once ChannelBind completes"
+            );
+            assert_eq!(
+                coturn.metrics.denied_peer_attempts.load(Ordering::SeqCst),
+                0,
+                "client must never send CreatePermission/ChannelBind for denied peer IPs"
+            );
+        }
+
+        // After BOTH engines Drop, wait briefly for Refresh(LIFETIME=0) deallocation packets!
+        let wait_dealloc = Instant::now();
+        while coturn.metrics.dealloc_zero_count.load(Ordering::SeqCst) < 2 {
+            assert!(
+                wait_dealloc.elapsed() < Duration::from_secs(1),
+                "expected 2 TURN Refresh(LIFETIME=0) deallocations on Drop, got {}",
+                coturn.metrics.dealloc_zero_count.load(Ordering::SeqCst)
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn turn_relay_roams_up_to_direct_path_and_clears_is_relayed() {
+        let coturn = MockCoturnServer::start("1799999999:roam", "roam-secret", false);
+        let turn_json = coturn.turn_servers_json("1799999999:roam", "roam-secret");
+
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["198.51.100.250".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 4000,
+                frame_deadline_ms: 250,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: Some(turn_json.clone()),
+                turn_max_kbps: 4_500,
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["198.51.100.251".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: recv_id.clone(),
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 4000,
+                frame_deadline_ms: 250,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: Some(turn_json),
+                turn_max_kbps: 4_500,
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+
+        let offer = sender.sender_local_offer_json().unwrap();
+        let answer = receiver.receiver_connect_offer_json(&offer).unwrap();
+        sender.sender_accept_answer_json(&answer).unwrap();
+
+        let wait_cands = Instant::now();
+        while sender_cb.local_candidates.lock().unwrap().is_empty()
+            || recv_cb.local_candidates.lock().unwrap().is_empty()
+        {
+            assert!(wait_cands.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        for c in sender_cb.local_candidates.lock().unwrap().iter() {
+            receiver.add_remote_candidate_json(c).unwrap();
+        }
+        for c in recv_cb.local_candidates.lock().unwrap().iter() {
+            sender.add_remote_candidate_json(c).unwrap();
+        }
+
+        let wait_conn = Instant::now();
+        while !(sender_cb.connected.load(Ordering::SeqCst)
+            && recv_cb.connected.load(Ordering::SeqCst))
+        {
+            assert!(wait_conn.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(sender.stats().unwrap().is_relayed);
+        assert!(receiver.stats().unwrap().is_relayed);
+
+        // Now trickle direct reachable candidates -> both sides MUST roam UP from TURN to direct!
+        let direct_sender = format!(
+            "{{\"ip\":\"127.0.0.1\",\"port\":{},\"relayed\":false}}",
+            sender.local_port()
+        );
+        let direct_recv = format!(
+            "{{\"ip\":\"127.0.0.1\",\"port\":{},\"relayed\":false}}",
+            receiver.local_port()
+        );
+        receiver.add_remote_candidate_json(&direct_sender).unwrap();
+        sender.add_remote_candidate_json(&direct_recv).unwrap();
+
+        let wait_roam = Instant::now();
+        while sender.stats().unwrap().is_relayed || receiver.stats().unwrap().is_relayed {
+            assert!(
+                wait_roam.elapsed() < Duration::from_secs(2),
+                "expected roam-up from TURN -> direct (sender={}, recv={})",
+                sender.stats().unwrap().is_relayed,
+                receiver.stats().unwrap().is_relayed
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(sender.active_peer_addr().unwrap().starts_with("127.0.0.1:"));
+        assert!(receiver.active_peer_addr().unwrap().starts_with("127.0.0.1:"));
+    }
+
+    #[test]
+    fn dual_stun_symmetric_nat_stride_predicts_and_punches_direct_over_udp() {
+        // Spin up 2 distinct mock STUN servers simulating a +2 linear-stride symmetric NAT.
+        let stun1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stun2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stun1_addr = stun1.local_addr().unwrap();
+        let stun2_addr = stun2.local_addr().unwrap();
+
+        let spawn_mock_stun = |sock: UdpSocket, mapped_port: u16| {
+            thread::spawn(move || {
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 512];
+                if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                    if stun::is_stun_packet(&buf[..n]) {
+                        let mut tx_id = [0u8; 12];
+                        tx_id.copy_from_slice(&buf[8..20]);
+                        let resp = stun::build_xor_mapped_response(
+                            &tx_id,
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44)), mapped_port),
+                        );
+                        let _ = sock.send_to(&resp, from);
+                    }
+                }
+            })
+        };
+        let h1 = spawn_mock_stun(stun1, 42000);
+        let h2 = spawn_mock_stun(stun2, 42002);
+
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        let stun_csv = format!("{},{}", stun1_addr, stun2_addr);
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["198.51.100.250".to_string()],
+                stun_servers: Some(stun_csv),
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2500,
+                frame_deadline_ms: 200,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+
+        let offer_json = sender.sender_local_offer_json().unwrap();
+        let _ = h1.join();
+        let _ = h2.join();
+
+        let offer = NativeOfferTicket::from_json(&offer_json).unwrap();
+        assert!(offer.endpoints.contains(&"203.0.113.44:42000".to_string()));
+        assert!(offer.endpoints.contains(&"203.0.113.44:42002".to_string()));
+        assert!(
+            offer.endpoints.contains(&"203.0.113.44:42004".to_string()),
+            "dual-STUN +2 stride must predict port 42004 in offer: {:?}",
+            offer.endpoints
+        );
+
+        let predicted_cands: Vec<String> = sender_cb
+            .local_candidates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains("\"predicted\":true"))
+            .cloned()
+            .collect();
+        assert!(
+            (10..=12).contains(&predicted_cands.len()),
+            "predicted candidates must be capped at 10..=12 (got {})",
+            predicted_cands.len()
+        );
+
+        // Verify a Receiver punches directly to a trickled `"predicted":true` candidate!
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: recv_id,
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2500,
+                frame_deadline_ms: 200,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+
+        let answer = receiver.receiver_connect_offer_json(&offer_json).unwrap();
+        sender.sender_accept_answer_json(&answer).unwrap();
+        let predicted_direct = format!(
+            "{{\"ip\":\"127.0.0.1\",\"port\":{},\"relayed\":false,\"predicted\":true}}",
+            sender.local_port()
+        );
+        receiver.add_remote_candidate_json(&predicted_direct).unwrap();
+
+        let wait_direct = Instant::now();
+        while !(sender_cb.connected.load(Ordering::SeqCst)
+            && recv_cb.connected.load(Ordering::SeqCst))
+        {
+            assert!(wait_direct.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!receiver.stats().unwrap().is_relayed);
+        assert!(!sender.stats().unwrap().is_relayed);
+    }
+
+    #[test]
+    fn lan_offer_and_answer_never_block_on_dead_turn_server() {
+        // Blackholed TURN UDP socket (never replies) must add ZERO latency to LAN offer/answer/connect!
+        let dead_turn = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_turn.local_addr().unwrap();
+        let dead_turn_json = format!(
+            "[{{\"urls\":[\"turn:{}:{}?transport=udp\"],\"username\":\"u\",\"credential\":\"p\"}}]",
+            dead_addr.ip(),
+            dead_addr.port()
+        );
+
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        let t0 = Instant::now();
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2500,
+                frame_deadline_ms: 150,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: Some(dead_turn_json.clone()),
+                turn_max_kbps: 6_000,
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: recv_id,
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2500,
+                frame_deadline_ms: 150,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: Some(dead_turn_json),
+                turn_max_kbps: 6_000,
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+
+        let offer = sender.sender_local_offer_json().unwrap();
+        let answer = receiver.receiver_connect_offer_json(&offer).unwrap();
+        sender.sender_accept_answer_json(&answer).unwrap();
+        let offer_answer_ms = t0.elapsed().as_millis();
+
+        while !(sender_cb.connected.load(Ordering::SeqCst)
+            && recv_cb.connected.load(Ordering::SeqCst))
+        {
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+        let connect_ms = t0.elapsed().as_millis();
+
+        assert!(
+            offer_answer_ms <= 60,
+            "dead TURN server must NOT block LAN offer/answer (took {offer_answer_ms}ms)"
+        );
+        assert!(
+            connect_ms <= 100,
+            "LAN connect with dead TURN must stay <100ms (took {connect_ms}ms)"
+        );
+        assert!(sender.stats().unwrap().is_lan);
+        assert!(!sender.stats().unwrap().is_relayed);
+        assert!(receiver.stats().unwrap().is_lan);
+        assert!(!receiver.stats().unwrap().is_relayed);
     }
 }

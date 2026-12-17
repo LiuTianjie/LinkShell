@@ -73,6 +73,8 @@ pub struct DesktopCongestionController {
     wan_startup: bool,
     wan_startup_capped: bool,
     last_measured_bps: f64,
+    /// Optional bitrate ceiling enforced while active path is TURN-relayed (default 6 Mbps).
+    relay_max_bitrate_bps: Option<f64>,
 
     // Clock-offset-invariant one-way delay baseline & trendline
     owd_samples: VecDeque<(u64, i64)>, // (now_us, raw_owd_us = recv_us - send_us)
@@ -130,6 +132,7 @@ impl DesktopCongestionController {
             wan_startup: true,
             wan_startup_capped: false,
             last_measured_bps: 0.0,
+            relay_max_bitrate_bps: None,
             owd_samples: VecDeque::with_capacity(128),
             min_owd_us: None,
             owd_excess_ms: 0.0,
@@ -199,6 +202,37 @@ impl DesktopCongestionController {
         }
     }
 
+    /// Sets or clears an active TURN relay bitrate ceiling (in bits/sec).
+    /// Immediately clamps `target_bitrate_bps` when entering a relayed path, and lifts the
+    /// cap cleanly when roaming up to a direct LAN/WAN path.
+    pub fn set_relay_bitrate_cap(&mut self, max_bps: Option<u32>) {
+        self.relay_max_bitrate_bps = max_bps.map(|b| {
+            (b as f64).clamp(
+                self.cfg.min_bitrate_bps as f64,
+                self.cfg.max_bitrate_bps as f64,
+            )
+        });
+        if let Some(cap) = self.relay_max_bitrate_bps {
+            if self.target_bitrate_bps > cap {
+                self.target_bitrate_bps = cap;
+            }
+            if self.delivered_bitrate_bps > cap {
+                self.delivered_bitrate_bps = cap;
+            }
+            self.is_lan = false;
+            self.burst_credit_bytes = self.burst_credit_bytes.min(self.max_burst_credit_bytes());
+        }
+    }
+
+    #[inline]
+    fn effective_max_bitrate_bps(&self) -> f64 {
+        let base = self.cfg.max_bitrate_bps as f64;
+        match self.relay_max_bitrate_bps {
+            Some(cap) => base.min(cap),
+            None => base,
+        }
+    }
+
     /// Applies the disciplined WAN Startup bitrate cap (<= 6 Mbps) on initial non-LAN connect
     /// so Frame #1 never blasts a speculative 20 Mbps / 500 KB IDR into a 5.5 Mbps uplink.
     pub fn apply_wan_startup_cap(&mut self) {
@@ -219,6 +253,12 @@ impl DesktopCongestionController {
     }
 
     fn update_is_lan(&mut self) {
+        if self.relay_max_bitrate_bps.is_some() {
+            // A TURN-relayed connection must NEVER classify as LAN even if the relay POP
+            // sits in the same city at <8ms RTT.
+            self.is_lan = false;
+            return;
+        }
         if !self.min_rtt_us.is_finite() {
             return;
         }
@@ -371,7 +411,7 @@ impl DesktopCongestionController {
         self.last_feedback_us = fb.now_us;
 
         let min_bps = self.cfg.min_bitrate_bps as f64;
-        let max_bps = self.cfg.max_bitrate_bps as f64;
+        let max_bps = self.effective_max_bitrate_bps();
 
         // 2. Delivered throughput measurement with idle-gap reset & 10s max-BW filter over
         //    network-limited intervals only (eliminates desktop stillness poisoning!).
@@ -507,7 +547,12 @@ impl DesktopCongestionController {
 
         if congestion_event {
             self.state = CongestionState::Overusing;
-            self.wan_startup = false;
+            // Require sustained OWD overuse (>=2 consecutive spikes) or real congestion loss
+            // before exiting WAN Startup so a single transient Tailscale micro-spike at t=0.3s
+            // never strands a clean 25-100 Mbps WAN at 5.5 Mbps (#108/#109).
+            if self.consecutive_owd_spikes >= 2 || loss_class == LossClass::Congestion {
+                self.wan_startup = false;
+            }
             if self.owd_excess_ms > 35.0
                 && (self.congestion_loss_ewma >= 0.015 || self.net_limited_streak >= 3)
             {
@@ -543,17 +588,31 @@ impl DesktopCongestionController {
                 self.burst_credit_bytes *= 0.65;
                 self.last_decrease_us = fb.now_us;
             }
-        } else if self.owd_excess_ms < 8.0 && self.owd_gradient_ms_per_s <= 5.0 {
+        } else if (self.owd_excess_ms < 8.0 && self.owd_gradient_ms_per_s <= 5.0)
+            || (!self.is_lan
+                && !self.wan_startup
+                && self.delivered_bitrate_bps > self.target_bitrate_bps * 1.5
+                && self.congestion_loss_ewma < 0.005
+                && self.owd_excess_ms < 10.0
+                && self.owd_gradient_ms_per_s <= 5.0)
+        {
             self.state = CongestionState::Normal;
             self.sustained_overuse_count = self.sustained_overuse_count.saturating_sub(1);
             let startup_active = !self.is_lan
                 && self.wan_startup
                 && self.congestion_loss_ewma < 0.005
                 && self.last_measured_bps >= self.target_bitrate_bps * 0.35;
+            let wan_clean_headroom = !self.is_lan
+                && !startup_active
+                && self.delivered_bitrate_bps > self.target_bitrate_bps * 1.5
+                && self.congestion_loss_ewma < 0.005
+                && self.owd_excess_ms < 10.0;
             let probe_interval_us = if startup_active {
                 (self.srtt_us as u64).clamp(75_000, 120_000)
             } else if self.is_lan {
                 120_000
+            } else if wan_clean_headroom {
+                180_000
             } else {
                 250_000
             };
@@ -564,6 +623,8 @@ impl DesktopCongestionController {
                     (1.25, 150_000.0)
                 } else if self.is_lan {
                     (1.12, 250_000.0)
+                } else if wan_clean_headroom {
+                    (1.15, 150_000.0)
                 } else {
                     (1.07, 80_000.0)
                 };
@@ -714,7 +775,9 @@ impl DesktopCongestionController {
     }
 
     pub fn target_bitrate_bps(&self) -> u32 {
-        self.target_bitrate_bps.round() as u32
+        self.target_bitrate_bps
+            .min(self.effective_max_bitrate_bps())
+            .round() as u32
     }
 
     pub fn delivered_bitrate_bps(&self) -> u32 {
@@ -723,8 +786,9 @@ impl DesktopCongestionController {
 
     pub fn pacing_bitrate_bps(&self) -> f64 {
         let gain = if self.is_lan { 2.0 } else { 1.25 };
-        let nominal = self.target_bitrate_bps * gain;
-        let floor = (self.target_bitrate_bps * 1.15).max(self.cfg.min_bitrate_bps as f64);
+        let eff_target = self.target_bitrate_bps.min(self.effective_max_bitrate_bps());
+        let nominal = eff_target * gain;
+        let floor = (eff_target * 1.15).max(self.cfg.min_bitrate_bps as f64);
         match self.pacing_ceiling_bps {
             Some(c) => nominal.min(c).max(floor),
             None => nominal.max(floor),
@@ -733,8 +797,9 @@ impl DesktopCongestionController {
 
     pub fn burst_pacing_bitrate_bps(&self) -> f64 {
         let gain = if self.is_lan { 3.0 } else { 1.5 };
-        let burst = self.target_bitrate_bps * gain;
-        let cap = (self.cfg.max_bitrate_bps as f64) * gain;
+        let eff_target = self.target_bitrate_bps.min(self.effective_max_bitrate_bps());
+        let burst = eff_target * gain;
+        let cap = self.effective_max_bitrate_bps() * gain;
         let floor = self.pacing_bitrate_bps();
         match self.pacing_ceiling_bps {
             Some(c) => burst.min(c * if self.is_lan { 1.5 } else { 1.15 }).min(cap).max(floor),
@@ -1228,6 +1293,94 @@ mod tests {
             lan.keyframe_budget_bytes() >= 400 * 1024,
             "LAN keyframe budget must remain high, got {}",
             lan.keyframe_budget_bytes()
+        );
+    }
+
+    #[test]
+    fn wan_startup_tolerates_single_owd_spike_and_relay_cap_clamps_and_lifts() {
+        let mut cc = DesktopCongestionController::new(CcConfig {
+            min_bitrate_bps: 300_000,
+            max_bitrate_bps: 40_000_000,
+            initial_bitrate_bps: 16_000_000,
+            max_queue_ms: 60.0,
+        });
+        cc.set_peer_private_lan(false);
+        cc.on_handshake_rtt(24_000, 100_000);
+        assert_eq!(cc.target_bitrate_bps(), 6_000_000);
+
+        let mut now = 100_000u64;
+        let mut acked = 0u64;
+        // 1. Establish clean OWD baseline during initial WAN Startup (~7 Mbps initial stream).
+        for _ in 0..3 {
+            now += 50_000;
+            acked += 43_750; // ~7 Mbps
+            cc.on_feedback(NetworkFeedback {
+                now_us: now,
+                echoed_send_us: now - 24_000,
+                recv_now_us: now - 12_000,
+                acked_bytes_total: acked,
+                lost_packets: 0,
+                received_packets: 40,
+            });
+        }
+        assert!(cc.wan_startup, "should still be in wan_startup around 7-8M");
+        // 2. Single transient Tailscale OWD micro-spike (+35ms, 0% loss) must NOT exit wan_startup!
+        now += 50_000;
+        acked += 43_750;
+        cc.on_feedback(NetworkFeedback {
+            now_us: now,
+            echoed_send_us: now - 59_000,
+            recv_now_us: now - 12_000 + 35_000,
+            acked_bytes_total: acked,
+            lost_packets: 0,
+            received_packets: 40,
+        });
+        assert!(
+            cc.wan_startup,
+            "single zero-loss OWD micro-spike must not prematurely exit wan_startup"
+        );
+
+        // 3. Subsequent clean feedbacks recover rapidly past 18 Mbps.
+        for _ in 0..10 {
+            now += 50_000;
+            acked += 156_250;
+            cc.on_feedback(NetworkFeedback {
+                now_us: now,
+                echoed_send_us: now - 24_000,
+                recv_now_us: now - 12_000,
+                acked_bytes_total: acked,
+                lost_packets: 0,
+                received_packets: 80,
+            });
+        }
+        assert!(
+            cc.target_bitrate_bps() >= 18_000_000,
+            "25M WAN must still ramp cleanly past 18M after single OWD spike (got {})",
+            cc.target_bitrate_bps()
+        );
+
+        // 4. Active TURN relay cap clamps target & pacing cleanly, then lifts on roam-up.
+        cc.set_relay_bitrate_cap(Some(4_500_000));
+        assert!(cc.target_bitrate_bps() <= 4_500_000);
+        assert!(cc.pacing_bitrate_bps() <= 4_500_000.0 * 2.5);
+        cc.set_relay_bitrate_cap(None);
+        // Steady-state clean headroom (`delivered > target * 1.5 && owd < 10ms`) climbs at 1.15x / 180ms!
+        for _ in 0..20 {
+            now += 100_000;
+            acked += 312_500; // 25 Mbps
+            cc.on_feedback(NetworkFeedback {
+                now_us: now,
+                echoed_send_us: now - 24_000,
+                recv_now_us: now - 12_000 + 8_500, // 8.5ms (<10ms)
+                acked_bytes_total: acked,
+                lost_packets: 0,
+                received_packets: 120,
+            });
+        }
+        assert!(
+            cc.target_bitrate_bps() >= 15_000_000,
+            "clean steady-state WAN headroom must reclaim >=15M rapidly after relay lift (got {})",
+            cc.target_bitrate_bps()
         );
     }
 }

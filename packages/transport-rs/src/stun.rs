@@ -25,13 +25,18 @@ pub fn generate_transaction_id() -> [u8; 12] {
     tx_id
 }
 
-/// Builds a 20-byte RFC 5389 STUN Binding Request with zero attributes.
-pub fn build_binding_request(tx_id: &[u8; 12]) -> [u8; STUN_HEADER_LEN] {
-    let mut buf = [0u8; STUN_HEADER_LEN];
+/// Builds a 28-byte RFC 5389 STUN Binding Request with `FINGERPRINT` (`0x8028`,
+/// CRC-32 XOR `0x5354554e`) so servers enforcing `--fingerprint` (e.g. `coturn:4.6`) accept it.
+pub fn build_binding_request(tx_id: &[u8; 12]) -> [u8; STUN_HEADER_LEN + 8] {
+    let mut buf = [0u8; STUN_HEADER_LEN + 8];
     buf[0..2].copy_from_slice(&STUN_BINDING_REQUEST.to_be_bytes());
-    buf[2..4].copy_from_slice(&0u16.to_be_bytes());
+    buf[2..4].copy_from_slice(&8u16.to_be_bytes());
     buf[4..8].copy_from_slice(&STUN_MAGIC_BYTES);
     buf[8..20].copy_from_slice(tx_id);
+    let fp = crate::turn::crc32_ieee(&buf[..20]) ^ crate::turn::STUN_FINGERPRINT_XOR;
+    buf[20..22].copy_from_slice(&crate::turn::ATTR_FINGERPRINT.to_be_bytes());
+    buf[22..24].copy_from_slice(&4u16.to_be_bytes());
+    buf[24..28].copy_from_slice(&fp.to_be_bytes());
     buf
 }
 
@@ -241,6 +246,247 @@ pub fn resolve_stun_server_list(explicit_csv: Option<&str>) -> Vec<String> {
     DEFAULT_STUN_SERVERS.iter().map(|s| (*s).to_string()).collect()
 }
 
+// ---------------------------------------------------------------------------
+// Global Unicast IPv6 Discovery (`2000::/3`, CGNAT bypass)
+// ---------------------------------------------------------------------------
+
+/// Returns true ONLY for globally routable unicast IPv6 addresses (`2000::/3`),
+/// strictly excluding loopback (`::1`), unspecified (`::`), IPv4-mapped (`::ffff:0:0/96`),
+/// link-local (`fe80::/10`), ULA (`fc00::/7`), Tailscale (`fd7a:115c:a1e0::/48`), and multicast (`ff00::/8`).
+#[inline]
+pub fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    (s[0] & 0xe000) == 0x2000
+}
+
+/// Discovers local interface global unicast IPv6 (`2000::/3`) addresses in pure Rust via
+/// `getifaddrs` (macOS, iOS, Linux, Android), returning up to 2 deduplicated addresses.
+/// On Windows, IPv6 addresses are accepted from `EngineConfig::advertised_ips` (`local_ips_csv`).
+#[cfg(unix)]
+pub fn discover_local_global_ipv6_addrs() -> Vec<Ipv6Addr> {
+    #[cfg(target_vendor = "apple")]
+    const AF_INET6: u16 = 30;
+    #[cfg(not(target_vendor = "apple"))]
+    const AF_INET6: u16 = 10;
+    const IFF_UP: u32 = 0x1;
+    const IFF_LOOPBACK: u32 = 0x8;
+
+    #[repr(C)]
+    struct IfAddrs {
+        ifa_next: *mut IfAddrs,
+        ifa_name: *mut core::ffi::c_char,
+        ifa_flags: u32,
+        ifa_addr: *mut core::ffi::c_void,
+        ifa_netmask: *mut core::ffi::c_void,
+        ifa_dstaddr: *mut core::ffi::c_void,
+        ifa_data: *mut core::ffi::c_void,
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[repr(C)]
+    struct SockAddrHdr {
+        sa_len: u8,
+        sa_family: u8,
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    #[repr(C)]
+    struct SockAddrHdr {
+        sa_family: u16,
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[repr(C)]
+    struct SockAddrIn6 {
+        sin6_len: u8,
+        sin6_family: u8,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    #[repr(C)]
+    struct SockAddrIn6 {
+        sin6_family: u16,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
+
+    extern "C" {
+        fn getifaddrs(ifap: *mut *mut IfAddrs) -> i32;
+        fn freeifaddrs(ifa: *mut IfAddrs);
+    }
+
+    let mut head: *mut IfAddrs = std::ptr::null_mut();
+    let mut out = Vec::new();
+    unsafe {
+        if getifaddrs(&mut head) != 0 || head.is_null() {
+            return out;
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if (ifa.ifa_flags & IFF_UP) != 0
+                && (ifa.ifa_flags & IFF_LOOPBACK) == 0
+                && !ifa.ifa_addr.is_null()
+            {
+                let hdr = &*(ifa.ifa_addr as *const SockAddrHdr);
+                let family = hdr.sa_family as u16;
+                if family == AF_INET6 {
+                    let sin6 = &*(ifa.ifa_addr as *const SockAddrIn6);
+                    let ip = Ipv6Addr::from(sin6.sin6_addr);
+                    if is_global_unicast_ipv6(ip) && !out.contains(&ip) {
+                        out.push(ip);
+                        if out.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        freeifaddrs(head);
+    }
+    out
+}
+
+#[cfg(not(unix))]
+pub fn discover_local_global_ipv6_addrs() -> Vec<Ipv6Addr> {
+    Vec::new()
+}
+
+// ---------------------------------------------------------------------------
+// Dual-STUN Port-Stride Prediction (linear symmetric NAT, <= 12 ports, NO spraying)
+// ---------------------------------------------------------------------------
+
+/// Strict cap on predicted ports (never > 16; NO 256-port birthday spraying).
+pub const MAX_PREDICTED_PORTS: usize = 12;
+pub const MAX_LINEAR_STRIDE: i32 = 32;
+
+/// Given two STUN reflexive responses from distinct STUN servers on the SAME local UDP socket,
+/// detects linear-stride symmetric NAT (`ip1 == ip2`, `0 < |port2 - port1| <= 32`) and predicts
+/// up to `MAX_PREDICTED_PORTS` (12) candidate endpoints (`port2 + k * delta` for `k = 1..=10`,
+/// plus `±1` fallback around `port2 + delta`).
+pub fn predict_symmetric_stride_ports(first: SocketAddr, second: SocketAddr) -> Vec<SocketAddr> {
+    if first.ip() != second.ip() || first.port() == second.port() {
+        return Vec::new();
+    }
+    let delta = (second.port() as i32) - (first.port() as i32);
+    if delta == 0 || delta.abs() > MAX_LINEAR_STRIDE {
+        return Vec::new();
+    }
+
+    let ip = second.ip();
+    let p1 = first.port();
+    let p2 = second.port();
+    let mut ports: Vec<u16> = Vec::with_capacity(MAX_PREDICTED_PORTS);
+
+    let mut push_port = |cand: i32| {
+        if ports.len() >= MAX_PREDICTED_PORTS {
+            return;
+        }
+        if (1024..=65535).contains(&cand) {
+            let p = cand as u16;
+            if p != p1 && p != p2 && !ports.contains(&p) {
+                ports.push(p);
+            }
+        }
+    };
+
+    for k in 1..=10i32 {
+        push_port((p2 as i32) + k * delta);
+    }
+    // ±1 fallback around the immediate next expected port (`port2 + delta`) and `port2`.
+    let next_expected = (p2 as i32) + delta;
+    push_port(next_expected + 1);
+    push_port(next_expected - 1);
+    push_port((p2 as i32) + 1);
+    push_port((p2 as i32) - 1);
+
+    ports
+        .into_iter()
+        .map(|port| SocketAddr::new(ip, port))
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct DualStunResult {
+    pub reflexive: SocketAddr,
+    pub predicted: Vec<SocketAddr>,
+    pub all_v4_complete: bool,
+}
+
+/// Tracks up to 2 IPv4 STUN probes (for linear-stride symmetric NAT detection) and
+/// up to 2 IPv6 STUN probes on the shared media UDP socket.
+#[derive(Debug, Clone)]
+pub struct DualStunTracker {
+    pub v4_tx_ids: [[u8; 12]; 2],
+    pub v6_tx_ids: [[u8; 12]; 2],
+    v4_samples: [Option<(SocketAddr, SocketAddr)>; 2],
+    v6_samples: [Option<SocketAddr>; 2],
+    expected_v4_probes: usize,
+    predicted_emitted: bool,
+}
+
+impl DualStunTracker {
+    pub fn new(expected_v4_probes: usize) -> Self {
+        Self {
+            v4_tx_ids: [generate_transaction_id(), generate_transaction_id()],
+            v6_tx_ids: [generate_transaction_id(), generate_transaction_id()],
+            v4_samples: [None, None],
+            v6_samples: [None, None],
+            expected_v4_probes: expected_v4_probes.clamp(1, 2),
+            predicted_emitted: false,
+        }
+    }
+
+    pub fn set_expected_v4_probes(&mut self, count: usize) {
+        self.expected_v4_probes = count.clamp(1, 2);
+    }
+
+    pub fn is_v4_complete(&self) -> bool {
+        let got = self.v4_samples.iter().filter(|s| s.is_some()).count();
+        got >= self.expected_v4_probes
+    }
+
+    pub fn on_response(&mut self, from_server: SocketAddr, raw: &[u8]) -> Option<DualStunResult> {
+        for slot in 0..2 {
+            if let Some(reflexive) = parse_binding_response(raw, &self.v4_tx_ids[slot]) {
+                self.v4_samples[slot] = Some((from_server, reflexive));
+                let mut predicted = Vec::new();
+                if !self.predicted_emitted {
+                    if let (Some((srv0, ref0)), Some((srv1, ref1))) =
+                        (self.v4_samples[0], self.v4_samples[1])
+                    {
+                        if srv0 != srv1 {
+                            predicted = predict_symmetric_stride_ports(ref0, ref1);
+                            self.predicted_emitted = true;
+                        }
+                    }
+                }
+                return Some(DualStunResult {
+                    reflexive,
+                    predicted,
+                    all_v4_complete: self.is_v4_complete(),
+                });
+            }
+        }
+        for slot in 0..2 {
+            if let Some(reflexive) = parse_binding_response(raw, &self.v6_tx_ids[slot]) {
+                self.v6_samples[slot] = Some(reflexive);
+                return Some(DualStunResult {
+                    reflexive,
+                    predicted: Vec::new(),
+                    all_v4_complete: self.is_v4_complete(),
+                });
+            }
+        }
+        None
+    }
+}
+
 /// Builds a synthetic RFC 5389 Binding Success Response containing `XOR-MAPPED-ADDRESS`
 /// (used by unit/integration tests to verify real UDP STUN discovery without internet access).
 #[cfg(test)]
@@ -335,5 +581,100 @@ mod tests {
                 "[2001:db8::1]:3478".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn global_unicast_ipv6_filtering_strictly_excludes_local_ula_tailscale() {
+        // Global unicast (2000::/3)
+        assert!(is_global_unicast_ipv6("2001:4860:4860::8888".parse().unwrap()));
+        assert!(is_global_unicast_ipv6("2408:8207:1234::1".parse().unwrap()));
+        assert!(is_global_unicast_ipv6("2606:4700:4700::1111".parse().unwrap()));
+        assert!(is_global_unicast_ipv6("3fff::1".parse().unwrap()));
+
+        // Excluded: unspecified, loopback, link-local, ULA, Tailscale, IPv4-mapped, multicast
+        assert!(!is_global_unicast_ipv6("::".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fe80::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fc00::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fd12:3456:789a::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fd7a:115c:a1e0::ab12:3456".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("::ffff:192.168.1.10".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("ff02::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn dual_stun_linear_stride_prediction_supports_plus1_plus2_plus4_and_caps_count() {
+        // +1 stride
+        let p1 = predict_symmetric_stride_ports(
+            "203.0.113.10:40000".parse().unwrap(),
+            "203.0.113.10:40001".parse().unwrap(),
+        );
+        assert!(!p1.is_empty() && p1.len() <= MAX_PREDICTED_PORTS);
+        assert_eq!(p1[0].port(), 40002);
+        assert_eq!(p1[9].port(), 40011);
+
+        // +2 stride (with ±1 fallback around 40004)
+        let p2 = predict_symmetric_stride_ports(
+            "203.0.113.10:40000".parse().unwrap(),
+            "203.0.113.10:40002".parse().unwrap(),
+        );
+        assert_eq!(p2.len(), 12);
+        assert_eq!(p2[0].port(), 40004);
+        assert_eq!(p2[1].port(), 40006);
+        assert!(p2.iter().any(|a| a.port() == 40005));
+        assert!(p2.iter().any(|a| a.port() == 40003));
+
+        // +4 stride
+        let p4 = predict_symmetric_stride_ports(
+            "203.0.113.10:50000".parse().unwrap(),
+            "203.0.113.10:50004".parse().unwrap(),
+        );
+        assert_eq!(p4.len(), 12);
+        assert_eq!(p4[0].port(), 50008);
+        assert_eq!(p4[4].port(), 50024);
+
+        // Cone NAT (same port) -> no predictions
+        assert!(predict_symmetric_stride_ports(
+            "203.0.113.10:40000".parse().unwrap(),
+            "203.0.113.10:40000".parse().unwrap(),
+        )
+        .is_empty());
+
+        // Random/non-linear stride (> 32) -> no predictions (NO 256-port spraying!)
+        assert!(predict_symmetric_stride_ports(
+            "203.0.113.10:40000".parse().unwrap(),
+            "203.0.113.10:40500".parse().unwrap(),
+        )
+        .is_empty());
+
+        // Different external IPs -> no predictions
+        assert!(predict_symmetric_stride_ports(
+            "203.0.113.10:40000".parse().unwrap(),
+            "203.0.113.11:40002".parse().unwrap(),
+        )
+        .is_empty());
+
+        // Full DualStunTracker flow
+        let mut tracker = DualStunTracker::new(2);
+        let r0 = build_xor_mapped_response(
+            &tracker.v4_tx_ids[0],
+            "203.0.113.55:45000".parse().unwrap(),
+        );
+        let res0 = tracker
+            .on_response("198.51.100.1:3478".parse().unwrap(), &r0)
+            .unwrap();
+        assert!(!res0.all_v4_complete);
+        assert!(res0.predicted.is_empty());
+
+        let r1 = build_xor_mapped_response(
+            &tracker.v4_tx_ids[1],
+            "203.0.113.55:45002".parse().unwrap(),
+        );
+        let res1 = tracker
+            .on_response("198.51.100.2:19302".parse().unwrap(), &r1)
+            .unwrap();
+        assert!(res1.all_v4_complete);
+        assert_eq!(res1.predicted.len(), 12);
+        assert_eq!(res1.predicted[0], "203.0.113.55:45004".parse().unwrap());
     }
 }
