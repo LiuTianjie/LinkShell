@@ -851,11 +851,17 @@ impl SharedState {
         if next == TransportState::Connected {
             let now = self.now_us();
             self.connected_since_us = now;
-            let private_lan_not_yet_lan = self
+            let active_is_private_lan = self
                 .paths
                 .active_entry()
-                .map(|e| e.is_private_lan && !self.cc.is_lan())
+                .map(|e| e.is_private_lan)
                 .unwrap_or(false);
+            if !active_is_private_lan && !self.cc.is_lan() {
+                // Ensure even fallback/legacy non-LAN connections start with the disciplined
+                // <=6 Mbps / <=96 KB WAN Startup cap before Frame #1 is encoded (#95).
+                self.cc.apply_wan_startup_cap();
+            }
+            let private_lan_not_yet_lan = active_is_private_lan && !self.cc.is_lan();
             if self.cc.rtt_us() > 0 && !private_lan_not_yet_lan {
                 self.last_keepalive_tx_us = now.max(1);
             } else {

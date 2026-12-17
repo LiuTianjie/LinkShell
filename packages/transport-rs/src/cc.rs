@@ -67,6 +67,12 @@ pub struct DesktopCongestionController {
     peer_is_private_lan: bool,
     is_lan: bool,
     lan_fast_started: bool,
+    /// Active on initial non-LAN connections so Frame #1 starts at a disciplined <=6 Mbps /
+    /// <=96 KB keyframe budget (preventing 5.5 Mbps WAN cold-start NACK storms) and ramps
+    /// cleanly to 20+ Mbps in <1.0s on healthy 25+ Mbps WAN links, exiting immediately on congestion.
+    wan_startup: bool,
+    wan_startup_capped: bool,
+    last_measured_bps: f64,
 
     // Clock-offset-invariant one-way delay baseline & trendline
     owd_samples: VecDeque<(u64, i64)>, // (now_us, raw_owd_us = recv_us - send_us)
@@ -121,6 +127,9 @@ impl DesktopCongestionController {
             peer_is_private_lan: false,
             is_lan: false,
             lan_fast_started: false,
+            wan_startup: true,
+            wan_startup_capped: false,
+            last_measured_bps: 0.0,
             owd_samples: VecDeque::with_capacity(128),
             min_owd_us: None,
             owd_excess_ms: 0.0,
@@ -183,6 +192,30 @@ impl DesktopCongestionController {
             self.is_lan = false;
         }
         self.burst_credit_bytes = self.burst_credit_bytes.min(self.max_burst_credit_bytes());
+        if !self.is_lan {
+            // Established session failing over from LAN -> WAN keeps its proven rate and adapts smoothly.
+            self.wan_startup = false;
+            self.wan_startup_capped = true;
+        }
+    }
+
+    /// Applies the disciplined WAN Startup bitrate cap (<= 6 Mbps) on initial non-LAN connect
+    /// so Frame #1 never blasts a speculative 20 Mbps / 500 KB IDR into a 5.5 Mbps uplink.
+    pub fn apply_wan_startup_cap(&mut self) {
+        if self.is_lan || self.lan_fast_started || self.wan_startup_capped {
+            return;
+        }
+        self.wan_startup_capped = true;
+        self.wan_startup = true;
+        let wan_initial = 6_000_000.0_f64.clamp(
+            self.cfg.min_bitrate_bps as f64,
+            self.cfg.max_bitrate_bps as f64,
+        );
+        if self.target_bitrate_bps > wan_initial {
+            self.target_bitrate_bps = wan_initial;
+            self.delivered_bitrate_bps = self.delivered_bitrate_bps.min(wan_initial);
+        }
+        self.burst_credit_bytes = self.burst_credit_bytes.min(self.max_burst_credit_bytes());
     }
 
     fn update_is_lan(&mut self) {
@@ -214,8 +247,11 @@ impl DesktopCongestionController {
     }
 
     fn maybe_trigger_lan_fast_start(&mut self) {
-        // LAN fast-start: jump straight to high desktop clarity bitrate instead of 5s ramp.
-        // Keep Wi-Fi LANs (>=4 ms) at 16 Mbps initially so first IDR doesn't spike AP queues.
+        // LAN fast-start: jump straight to high desktop clarity bitrate instead of slow ramp.
+        // Keep Wi-Fi LANs (>=4 ms) at >=16 Mbps (or caller's higher LAN initial) and wired LAN at >=24 Mbps.
+        if self.is_lan {
+            self.wan_startup = false;
+        }
         if self.is_lan && !self.lan_fast_started {
             self.lan_fast_started = true;
             let desired = if self.min_rtt_us < 4_000.0 {
@@ -223,7 +259,9 @@ impl DesktopCongestionController {
             } else {
                 16_000_000.0_f64
             };
-            let lan_start = desired.min(self.cfg.max_bitrate_bps as f64);
+            let cfg_init = (self.cfg.initial_bitrate_bps as f64)
+                .clamp(self.cfg.min_bitrate_bps as f64, self.cfg.max_bitrate_bps as f64);
+            let lan_start = desired.max(cfg_init).min(self.cfg.max_bitrate_bps as f64);
             self.target_bitrate_bps = self.target_bitrate_bps.max(lan_start);
             self.delivered_bitrate_bps = self.target_bitrate_bps;
             self.burst_credit_bytes = self.max_burst_credit_bytes();
@@ -237,7 +275,12 @@ impl DesktopCongestionController {
         self.update_is_lan();
         self.last_credit_refill_us = now_us;
         self.last_feedback_us = now_us;
-        self.maybe_trigger_lan_fast_start();
+        self.last_increase_us = now_us;
+        if self.is_lan {
+            self.maybe_trigger_lan_fast_start();
+        } else {
+            self.apply_wan_startup_cap();
+        }
     }
 
     /// Lightweight RTT refresh from keepalive pongs: smooths SRTT/min_rtt/is_lan
@@ -345,8 +388,10 @@ impl DesktopCongestionController {
                 self.media_bytes_sent_window = 0;
                 self.peak_queued_bytes_window = self.queued_bytes;
                 self.net_limited_streak = 0;
+                self.last_measured_bps = 0.0;
             } else if delta_us >= 40_000 && delta_bytes >= 1_200 {
                 let bps = (delta_bytes as f64) * 8.0 * 1_000_000.0 / (delta_us as f64);
+                self.last_measured_bps = bps;
                 let is_app_limited = if self.pacer_ever_used {
                     let expected_bytes =
                         self.target_bitrate_bps * (delta_us as f64 / 1_000_000.0) / 8.0;
@@ -462,6 +507,7 @@ impl DesktopCongestionController {
 
         if congestion_event {
             self.state = CongestionState::Overusing;
+            self.wan_startup = false;
             if self.owd_excess_ms > 35.0
                 && (self.congestion_loss_ewma >= 0.015 || self.net_limited_streak >= 3)
             {
@@ -500,17 +546,39 @@ impl DesktopCongestionController {
         } else if self.owd_excess_ms < 8.0 && self.owd_gradient_ms_per_s <= 5.0 {
             self.state = CongestionState::Normal;
             self.sustained_overuse_count = self.sustained_overuse_count.saturating_sub(1);
-            let probe_interval_us = if self.is_lan { 120_000 } else { 250_000 };
+            let startup_active = !self.is_lan
+                && self.wan_startup
+                && self.congestion_loss_ewma < 0.005
+                && self.last_measured_bps >= self.target_bitrate_bps * 0.35;
+            let probe_interval_us = if startup_active {
+                (self.srtt_us as u64).clamp(75_000, 120_000)
+            } else if self.is_lan {
+                120_000
+            } else {
+                250_000
+            };
             if fb.now_us.saturating_sub(self.last_increase_us) >= probe_interval_us {
                 // Note: RandomWireless loss does NOT prevent bitrate maintenance or gentle growth
                 // (FEC handles it without turning crisp text blurry).
-                let growth = if self.is_lan { 1.12 } else { 1.07 };
-                let additive = if self.is_lan { 250_000.0 } else { 80_000.0 };
+                let (growth, additive) = if startup_active {
+                    (1.25, 150_000.0)
+                } else if self.is_lan {
+                    (1.12, 250_000.0)
+                } else {
+                    (1.07, 80_000.0)
+                };
                 let mut next = (self.target_bitrate_bps * growth + additive).min(max_bps);
+                if startup_active && self.delivered_bitrate_bps > self.target_bitrate_bps {
+                    // Adopt empirically proven delivered headroom cleanly during WAN Startup.
+                    next = next.max((self.delivered_bitrate_bps * 0.90).min(max_bps));
+                }
                 if let Some(floor) = self.lan_floor_bps() {
                     next = next.max(floor);
                 }
                 self.target_bitrate_bps = next;
+                if self.wan_startup && (next >= 20_000_000.0 || next >= max_bps * 0.95) {
+                    self.wan_startup = false;
+                }
                 if let Some(ceil) = self.pacing_ceiling_bps {
                     let next_ceil = (ceil * 1.15 + 200_000.0).max(self.target_bitrate_bps * 1.5);
                     self.pacing_ceiling_bps = if next_ceil >= max_bps * 2.5 {
@@ -538,6 +606,7 @@ impl DesktopCongestionController {
                 (self.target_bitrate_bps * 0.75).max(self.cfg.min_bitrate_bps as f64);
             self.burst_credit_bytes *= 0.25;
             self.last_decrease_us = now_us;
+            self.wan_startup = false;
             self.state = CongestionState::Overusing;
         }
     }
@@ -673,10 +742,17 @@ impl DesktopCongestionController {
         }
     }
 
-    /// Keyframe byte budget (~160 ms at pacing rate, floored at 32 KB) so recovery frames never choke.
+    /// Keyframe byte budget (~160 ms at pacing rate on LAN; capped <= 96 KB during initial WAN
+    /// Startup before link capacity is proven so Frame #1 never triggers a 5.5 Mbps NACK storm).
     pub fn keyframe_budget_bytes(&self) -> u32 {
-        let bytes = (self.pacing_bitrate_bps() * 0.16 / 8.0) as u32;
-        bytes.clamp(32 * 1024, 512 * 1024)
+        if !self.is_lan && self.wan_startup {
+            let bytes = (self.target_bitrate_bps * 0.13 / 8.0) as u32;
+            return bytes.clamp(32 * 1024, 96 * 1024);
+        }
+        let window_s = if self.is_lan { 0.16 } else { 0.13 };
+        let cap = if self.is_lan { 512 * 1024 } else { 256 * 1024 };
+        let bytes = (self.pacing_bitrate_bps() * window_s / 8.0) as u32;
+        bytes.clamp(32 * 1024, cap)
     }
 
     pub fn is_lan(&self) -> bool {
@@ -1053,6 +1129,105 @@ mod tests {
             cc.target_bitrate_bps() >= pre_failover_bps,
             "clean 40ms failover path must keep bitrate high: pre={pre_failover_bps} post={}",
             cc.target_bitrate_bps()
+        );
+    }
+
+    #[test]
+    fn wan_startup_caps_initial_bitrate_and_key_budget_while_ramping_to_20m_under_1s() {
+        // Verifies #95 item 2:
+        // 1. Non-LAN WAN starts capped <= 6 Mbps and keyframe_budget_bytes <= 100 KB even when
+        //    config specifies initial_bitrate_bps = 20-30 Mbps (prevents 500 KB Frame #1 bomb on 5.5M WAN).
+        let mut wan = DesktopCongestionController::new(CcConfig {
+            initial_bitrate_bps: 25_000_000,
+            min_bitrate_bps: 350_000,
+            max_bitrate_bps: 35_000_000,
+            max_queue_ms: 60.0,
+        });
+        wan.set_peer_private_lan(false);
+        wan.on_handshake_rtt(38_000, 1_000_000);
+        assert!(!wan.is_lan());
+        assert!(
+            wan.target_bitrate_bps() <= 6_000_000,
+            "WAN initial bitrate must cap <= 6 Mbps, got {}",
+            wan.target_bitrate_bps()
+        );
+        assert!(
+            wan.keyframe_budget_bytes() <= 100 * 1024,
+            "WAN Startup keyframe budget must stay <= 100 KB, got {}",
+            wan.keyframe_budget_bytes()
+        );
+
+        // 2. On a healthy 25 Mbps WAN (38ms RTT, clean OWD), Startup ramps from 6 Mbps -> >=20 Mbps in <1.0s!
+        let mut bytes = 0u64;
+        for step in 1..=18u64 {
+            let now = 1_000_000 + step * 50_000; // up to +900 ms (< 1.0 s)
+            let send_bytes = ((wan.target_bitrate_bps() as u64) * 50 / 8_000).max(30_000);
+            wan.set_queued_bytes(8_000);
+            wan.on_packet_sent(send_bytes as usize, now - 10_000, false);
+            bytes += send_bytes;
+            wan.on_feedback(NetworkFeedback {
+                now_us: now,
+                echoed_send_us: now - 38_000,
+                recv_now_us: now - 19_000,
+                acked_bytes_total: bytes,
+                lost_packets: 0,
+                received_packets: 60,
+            });
+        }
+        assert!(
+            wan.target_bitrate_bps() >= 20_000_000,
+            "healthy 25M WAN must ramp 6M -> >=20M in <1.0s, got {}",
+            wan.target_bitrate_bps()
+        );
+
+        // 3. Still desktop on WAN (app-limited 200 kbps) must NOT blindly inflate Startup to 20M!
+        let mut still_wan = DesktopCongestionController::new(CcConfig {
+            initial_bitrate_bps: 20_000_000,
+            min_bitrate_bps: 350_000,
+            max_bitrate_bps: 35_000_000,
+            max_queue_ms: 60.0,
+        });
+        still_wan.set_peer_private_lan(false);
+        still_wan.on_handshake_rtt(38_000, 1_000_000);
+        let mut sbytes = 0u64;
+        for step in 1..=18u64 {
+            let now = 1_000_000 + step * 50_000;
+            sbytes += 1_500; // ~240 kbps still desktop
+            still_wan.on_packet_sent(1_500, now - 10_000, false);
+            still_wan.on_feedback(NetworkFeedback {
+                now_us: now,
+                echoed_send_us: now - 38_000,
+                recv_now_us: now - 19_000,
+                acked_bytes_total: sbytes,
+                lost_packets: 0,
+                received_packets: 4,
+            });
+        }
+        assert!(
+            still_wan.target_bitrate_bps() <= 9_000_000,
+            "still desktop on WAN must not blindly ramp Startup to 20M, got {}",
+            still_wan.target_bitrate_bps()
+        );
+
+        // 4. LAN fast-start (20-30 Mbps) stays completely untouched!
+        let mut lan = DesktopCongestionController::new(CcConfig {
+            initial_bitrate_bps: 25_000_000,
+            min_bitrate_bps: 350_000,
+            max_bitrate_bps: 50_000_000,
+            max_queue_ms: 60.0,
+        });
+        lan.set_peer_private_lan(true);
+        lan.on_handshake_rtt(6_000, 1_000_000);
+        assert!(lan.is_lan());
+        assert!(
+            lan.target_bitrate_bps() >= 25_000_000,
+            "LAN fast-start must stay untouched at >=25 Mbps, got {}",
+            lan.target_bitrate_bps()
+        );
+        assert!(
+            lan.keyframe_budget_bytes() >= 400 * 1024,
+            "LAN keyframe budget must remain high, got {}",
+            lan.keyframe_budget_bytes()
         );
     }
 }
