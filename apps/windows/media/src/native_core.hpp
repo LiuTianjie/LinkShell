@@ -31,17 +31,25 @@ inline constexpr uint8_t kPointerFlagHasScroll = (1u << 1);
 
 inline bool ParseIpv4Octets(std::string_view ip, int out[4]) noexcept {
   if (ip.empty() || ip.size() > 15) return false;
-  char buf[16] = {};
-  for (size_t i = 0; i < ip.size(); ++i) buf[i] = ip[i];
-  int a = -1, b = -1, c = -1, d = -1;
-  char extra = 0;
-  if (std::sscanf(buf, "%d.%d.%d.%d%c", &a, &b, &c, &d, &extra) != 4) return false;
-  if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) return false;
-  out[0] = a;
-  out[1] = b;
-  out[2] = c;
-  out[3] = d;
-  return true;
+  size_t pos = 0;
+  for (int part = 0; part < 4; ++part) {
+    if (pos >= ip.size() || ip[pos] < '0' || ip[pos] > '9') return false;
+    int val = 0;
+    size_t digits = 0;
+    while (pos < ip.size() && ip[pos] >= '0' && ip[pos] <= '9') {
+      val = val * 10 + (ip[pos] - '0');
+      if (val > 255) return false;
+      ++pos;
+      ++digits;
+    }
+    if (digits == 0 || digits > 3) return false;
+    out[part] = val;
+    if (part < 3) {
+      if (pos >= ip.size() || ip[pos] != '.') return false;
+      ++pos;
+    }
+  }
+  return pos == ip.size();
 }
 
 inline bool IsUselessCandidateIpv4(std::string_view ip) noexcept {
