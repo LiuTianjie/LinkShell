@@ -69,6 +69,100 @@ inline bool IsTailscaleCgnatIpv4(std::string_view ip) noexcept {
   return o[0] == 100 && o[1] >= 64 && o[1] <= 127;
 }
 
+inline int HexDigitValue(char c) noexcept {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+// Strict RFC 4291 hex-group IPv6 parser (supports `::` compression; rejects `%zone` suffixes and
+// dotted-IPv4 embedded tails, neither of which are global unicast IPv6).
+inline bool ParseIpv6Bytes(std::string_view ip, uint8_t out[16]) noexcept {
+  if (ip.empty() || ip.size() > 39) return false;
+  uint16_t head[8] = {};
+  uint16_t tail[8] = {};
+  size_t head_len = 0;
+  size_t tail_len = 0;
+  bool seen_compress = false;
+  size_t i = 0;
+  const size_t n = ip.size();
+
+  if (n >= 2 && ip[0] == ':' && ip[1] == ':') {
+    seen_compress = true;
+    i = 2;
+    if (i == n) {
+      for (size_t b = 0; b < 16; ++b) out[b] = 0;
+      return true;
+    }
+  } else if (ip[0] == ':') {
+    return false;
+  }
+
+  while (i < n) {
+    uint32_t val = 0;
+    size_t digits = 0;
+    while (i < n && ip[i] != ':') {
+      int d = HexDigitValue(ip[i]);
+      if (d < 0 || digits >= 4) return false;
+      val = (val << 4) | static_cast<uint32_t>(d);
+      ++digits;
+      ++i;
+    }
+    if (digits == 0) return false;
+    if (!seen_compress) {
+      if (head_len >= 8) return false;
+      head[head_len++] = static_cast<uint16_t>(val);
+    } else {
+      if (tail_len >= 8) return false;
+      tail[tail_len++] = static_cast<uint16_t>(val);
+    }
+    if (i == n) break;
+    // ip[i] == ':'
+    ++i;
+    if (i == n) return false;  // trailing single ':'
+    if (ip[i] == ':') {
+      if (seen_compress) return false;  // second '::'
+      seen_compress = true;
+      ++i;
+      if (i == n) break;  // trailing '::' is valid (e.g. "2408:8207::")
+    }
+  }
+
+  if (seen_compress) {
+    if (head_len + tail_len >= 8) return false;
+  } else {
+    if (head_len != 8) return false;
+  }
+
+  uint16_t segs[8] = {};
+  for (size_t k = 0; k < head_len; ++k) segs[k] = head[k];
+  const size_t tail_start = 8 - tail_len;
+  for (size_t k = 0; k < tail_len; ++k) segs[tail_start + k] = tail[k];
+  for (size_t k = 0; k < 8; ++k) {
+    out[k * 2] = static_cast<uint8_t>((segs[k] >> 8) & 0xFF);
+    out[k * 2 + 1] = static_cast<uint8_t>(segs[k] & 0xFF);
+  }
+  return true;
+}
+
+// Returns true strictly for routable Global Unicast IPv6 (`2000::/3`), excluding `::1`,
+// link-local (`fe80::/10`), ULA (`fc00::/7`, incl. Tailscale `fd7a:115c:a1e0::/48`), multicast,
+// IPv4-mapped, Teredo (`2001:0000::/32`), benchmarking (`2001:2::/48`), documentation
+// (`2001:db8::/32`), and 6to4 (`2002::/16`).
+inline bool IsGlobalUnicastIpv6(std::string_view ip) noexcept {
+  uint8_t b[16] = {};
+  if (!ParseIpv6Bytes(ip, b)) return false;
+  if ((b[0] & 0xE0u) != 0x20u) return false;
+  if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x00u && b[3] == 0x00u) return false;  // Teredo
+  if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x00u && b[3] == 0x02u && b[4] == 0x00u && b[5] == 0x00u) {
+    return false;  // RFC 5180 benchmarking
+  }
+  if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x0du && b[3] == 0xb8u) return false;  // RFC 3849 doc
+  if (b[0] == 0x20u && b[1] == 0x02u) return false;                                     // 6to4
+  return true;
+}
+
 inline bool IsOverlayTunnelAdapter(std::string_view friendly, std::string_view desc, std::string_view ip) {
   if (IsTailscaleCgnatIpv4(ip)) return true;
   static constexpr const char* kOverlayPatterns[] = {
@@ -127,11 +221,13 @@ struct CandidateIpEntry {
 };
 
 // Filters out loopback/link-local/Fake-IP/WSL/Hyper-V/Docker virtual adapters while preserving
-// Tailscale/WireGuard (`IF_TYPE_TUNNEL`) and prioritizing physical RFC1918 LAN adapters first.
+// Tailscale/WireGuard (`IF_TYPE_TUNNEL`) and Global Unicast IPv6 (`2000::/3`, max 2 addresses),
+// prioritizing physical RFC1918 LAN IPv4 first, then Global IPv6 / Public IPv4, then overlay tunnels.
 inline std::vector<std::string> SelectCandidateIPs(const std::vector<CandidateIpEntry>& entries, size_t max_ips = 8) {
   struct Ranked {
     int rank;
     size_t order;
+    bool is_ipv6;
     std::string ip;
   };
   std::vector<Ranked> ranked;
@@ -140,6 +236,21 @@ inline std::vector<std::string> SelectCandidateIPs(const std::vector<CandidateIp
 
   for (size_t i = 0; i < entries.size(); ++i) {
     const auto& e = entries[i];
+    const bool is_v6 = (e.ip.find(':') != std::string::npos);
+    if (is_v6) {
+      if (!IsGlobalUnicastIpv6(e.ip)) continue;
+      const bool virt = IsVirtualAdapterName(e.friendly_name, e.description);
+      if (virt) {
+        if (e.has_gateway && !e.is_tunnel) {
+          vm_fallback.push_back({4, i, true, e.ip});
+        }
+        continue;
+      }
+      int score = e.is_tunnel ? 3 : (e.has_gateway ? 1 : 2);
+      ranked.push_back({score, i, true, e.ip});
+      continue;
+    }
+
     if (IsUselessCandidateIpv4(e.ip)) continue;
 
     const bool overlay = IsOverlayTunnelAdapter(e.friendly_name, e.description, e.ip);
@@ -149,7 +260,7 @@ inline std::vector<std::string> SelectCandidateIPs(const std::vector<CandidateIp
       // Hyper-V External Virtual Switch or cloud VM primary NIC (has a default gateway):
       // keep only as lowest-priority fallback when no physical NIC exists.
       if (e.has_gateway && !e.is_tunnel) {
-        vm_fallback.push_back({4, i, e.ip});
+        vm_fallback.push_back({4, i, false, e.ip});
       }
       continue;
     }
@@ -164,7 +275,7 @@ inline std::vector<std::string> SelectCandidateIPs(const std::vector<CandidateIp
     } else {
       score = e.has_gateway ? 1 : 2;
     }
-    ranked.push_back({score, i, e.ip});
+    ranked.push_back({score, i, false, e.ip});
   }
 
   if (ranked.empty()) {
@@ -178,9 +289,13 @@ inline std::vector<std::string> SelectCandidateIPs(const std::vector<CandidateIp
 
   std::vector<std::string> out;
   out.reserve(std::min(max_ips, ranked.size()));
+  size_t ipv6_count = 0;
+  constexpr size_t kMaxGlobalIpv6 = 2;
   for (const auto& r : ranked) {
+    if (r.is_ipv6 && ipv6_count >= kMaxGlobalIpv6) continue;
     if (std::find(out.begin(), out.end(), r.ip) == out.end()) {
       out.push_back(r.ip);
+      if (r.is_ipv6) ++ipv6_count;
       if (out.size() >= max_ips) break;
     }
   }
@@ -953,5 +1068,77 @@ class VideoDecodeQueue {
  private:
   std::deque<Entry> queue_;
 };
+
+// ── Phase 6B Trickle Candidate FIFO, TURN Relay Path Tracker & Helpers ──────
+
+// Bounded FIFO buffer for remote `native.candidate` JSON strings arriving before the Rust
+// transport handle is installed, or local candidates arriving before `native.offer`/`answer`.
+class EarlyCandidateQueue {
+ public:
+  static constexpr size_t kMaxQueued = 64;
+  static constexpr size_t kMaxCandidateBytes = 2048;
+
+  bool Push(std::string candidate_json) {
+    if (candidate_json.empty() || candidate_json.size() > kMaxCandidateBytes) return false;
+    if (queue_.size() >= kMaxQueued) return false;
+    queue_.push_back(std::move(candidate_json));
+    return true;
+  }
+
+  std::vector<std::string> Drain() {
+    std::vector<std::string> out;
+    out.reserve(queue_.size());
+    while (!queue_.empty()) {
+      out.push_back(std::move(queue_.front()));
+      queue_.pop_front();
+    }
+    return out;
+  }
+
+  void Clear() { queue_.clear(); }
+  bool Empty() const noexcept { return queue_.empty(); }
+  size_t Size() const noexcept { return queue_.size(); }
+
+ private:
+  std::deque<std::string> queue_;
+};
+
+// Deduplicates `native.path` (`{ "t": "native.path", "relayed": bool }`) emissions: emits once
+// on initial connection and whenever `is_relayed` flips (e.g. TURN -> Direct roam-up or fallback).
+class RelayedPathTracker {
+ public:
+  void Reset() noexcept {
+    has_published_ = false;
+    last_relayed_ = false;
+  }
+
+  std::optional<bool> Observe(bool relayed) noexcept {
+    if (!has_published_ || last_relayed_ != relayed) {
+      has_published_ = true;
+      last_relayed_ = relayed;
+      return relayed;
+    }
+    return std::nullopt;
+  }
+
+  bool has_published() const noexcept { return has_published_; }
+  bool last_relayed() const noexcept { return last_relayed_; }
+
+ private:
+  bool has_published_ = false;
+  bool last_relayed_ = false;
+};
+
+inline const char* PathLabel(bool is_lan, bool is_relayed) noexcept {
+  if (is_relayed) return "relay";
+  return is_lan ? "lan" : "direct";
+}
+
+inline uint32_t SanitizeTurnMaxKbps(int64_t relay_kbps) noexcept {
+  if (relay_kbps <= 0) return 0;  // 0 lets transport-rs use its 6000 kbps default
+  if (relay_kbps < 250) return 250;
+  if (relay_kbps > 50'000) return 50'000;
+  return static_cast<uint32_t>(relay_kbps);
+}
 
 }  // namespace linkshell::native_core

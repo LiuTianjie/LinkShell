@@ -432,6 +432,85 @@ int main() {
     assert(q.Empty());
   }
 
+  // 15. Phase 6B: Global IPv6 (2000::/3) filtering/ranking, EarlyCandidateQueue FIFO, RelayedPathTracker & TURN helpers.
+  {
+    assert(IsGlobalUnicastIpv6("2408:8207:1234:5678::1"));
+    assert(IsGlobalUnicastIpv6("2409:8a1e:abcd:1234:5678:9abc:def0:1"));
+    assert(IsGlobalUnicastIpv6("2606:4700:4700::1111"));
+    assert(IsGlobalUnicastIpv6("2408:8207::"));
+    assert(!IsGlobalUnicastIpv6("::1"));                           // loopback
+    assert(!IsGlobalUnicastIpv6("::"));                            // unspecified
+    assert(!IsGlobalUnicastIpv6("fe80::1a2b:3c4d:5e6f:7890"));     // link-local
+    assert(!IsGlobalUnicastIpv6("fe80::1%12"));                    // scoped link-local
+    assert(!IsGlobalUnicastIpv6("fc00::1"));                       // ULA
+    assert(!IsGlobalUnicastIpv6("fd7a:115c:a1e0::ab12:cd34"));     // Tailscale ULA
+    assert(!IsGlobalUnicastIpv6("ff02::1"));                       // multicast
+    assert(!IsGlobalUnicastIpv6("::ffff:192.168.1.1"));            // IPv4-mapped
+    assert(!IsGlobalUnicastIpv6("2001:db8::1"));                   // RFC 3849 documentation
+    assert(!IsGlobalUnicastIpv6("2001:0::1"));                     // Teredo
+    assert(!IsGlobalUnicastIpv6("2002:c000:0201::1"));             // 6to4
+    assert(!IsGlobalUnicastIpv6("2001::1::2"));                    // malformed double '::'
+    assert(!IsGlobalUnicastIpv6("2408:8207:1:"));                  // malformed trailing ':'
+
+    // Mixed IPv4 + Global IPv6 + Tailscale + virtual adapter ranking & 2-IPv6 SLAAC cap.
+    std::vector<CandidateIpEntry> mixed = {
+        {"::1", "Loopback", "Software Loopback", false, false},
+        {"fe80::1234", "Wi-Fi", "Intel Wi-Fi 6E", false, true},
+        {"fd7a:115c:a1e0::1", "Tailscale", "Tailscale Tunnel", true, false},
+        {"2408:8207:1::1", "vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", false, false},
+        {"100.116.180.12", "Tailscale", "Tailscale Tunnel", true, false},
+        {"2408:8207:2::10", "Wi-Fi", "Intel Wi-Fi 6E", false, true},
+        {"2408:8207:2::11", "Wi-Fi", "Intel Wi-Fi 6E", false, true},
+        {"2408:8207:2::12", "Wi-Fi", "Intel Wi-Fi 6E", false, true},  // 3rd SLAAC v6 capped out
+        {"192.168.1.42", "Wi-Fi", "Intel Wi-Fi 6E", false, true},
+    };
+    auto selected = SelectCandidateIPs(mixed, 8);
+    assert(selected.size() == 4);
+    assert(selected[0] == "192.168.1.42");       // Physical LAN IPv4 first (rank 0)
+    assert(selected[1] == "2408:8207:2::10");    // Global IPv6 #1 (rank 1)
+    assert(selected[2] == "2408:8207:2::11");    // Global IPv6 #2 (rank 1, capped at 2)
+    assert(selected[3] == "100.116.180.12");     // Tailscale overlay after LAN & direct IPv6 (rank 3)
+
+    // EarlyCandidateQueue preserves FIFO order, drops empty/oversized, and caps at 64.
+    EarlyCandidateQueue cands;
+    assert(!cands.Push(""));
+    assert(!cands.Push(std::string(EarlyCandidateQueue::kMaxCandidateBytes + 1, 'x')));
+    assert(cands.Push("{\"ip\":\"1.2.3.4\",\"port\":5000,\"relayed\":false}"));
+    assert(cands.Push("{\"ip\":\"5.6.7.8\",\"port\":6000,\"relayed\":true}"));
+    auto drained = cands.Drain();
+    assert(drained.size() == 2);
+    assert(drained[0].find("1.2.3.4") != std::string::npos);
+    assert(drained[1].find("5.6.7.8") != std::string::npos);
+    assert(cands.Empty());
+    for (size_t i = 0; i < EarlyCandidateQueue::kMaxQueued; ++i) {
+      assert(cands.Push("{\"ip\":\"1.2.3.4\",\"port\":5000}"));
+    }
+    assert(!cands.Push("{\"ip\":\"1.2.3.4\",\"port\":5001}"));  // capped at 64
+
+    // RelayedPathTracker deduplicates initial + TURN <-> Direct transitions and resets cleanly.
+    RelayedPathTracker tracker;
+    auto p1 = tracker.Observe(true);
+    assert(p1.has_value() && *p1 == true);
+    assert(!tracker.Observe(true).has_value());   // deduplicated
+    auto p2 = tracker.Observe(false);             // direct roam-up
+    assert(p2.has_value() && *p2 == false);
+    assert(!tracker.Observe(false).has_value());  // deduplicated
+    tracker.Reset();
+    auto p3 = tracker.Observe(false);
+    assert(p3.has_value() && *p3 == false);
+
+    assert(std::string(PathLabel(true, false)) == "lan");
+    assert(std::string(PathLabel(false, false)) == "direct");
+    assert(std::string(PathLabel(true, true)) == "relay");
+    assert(std::string(PathLabel(false, true)) == "relay");
+
+    assert(SanitizeTurnMaxKbps(0) == 0u);
+    assert(SanitizeTurnMaxKbps(-100) == 0u);
+    assert(SanitizeTurnMaxKbps(100) == 250u);
+    assert(SanitizeTurnMaxKbps(3000) == 3000u);
+    assert(SanitizeTurnMaxKbps(999999) == 50'000u);
+  }
+
   std::cout << "helper_core_test passed\n";
   return 0;
 }

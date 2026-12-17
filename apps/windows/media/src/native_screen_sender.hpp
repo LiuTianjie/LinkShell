@@ -44,6 +44,7 @@ class NativeScreenSender {
 
   bool Open(const json& msg);
   void HandleAnswer(const std::string& answer_json);
+  void HandleCandidate(const std::string& candidate_json);
   void HandleConfigure(const json& msg);
   void SetAudio(bool enabled);
   void Close();
@@ -112,6 +113,7 @@ class NativeScreenSender {
 
   static void OnTransportState(uint32_t state, uint32_t rtt_us, uint8_t is_lan, void* user_data);
   static void OnEncoderAdvice(const LsEncoderAdvice* advice, void* user_data);
+  static void OnLocalCandidate(const char* json_utf8, size_t len, void* user_data);
   static void OnPointerEvent(
       uint32_t generation,
       uint32_t seq,
@@ -134,6 +136,7 @@ class NativeScreenSender {
   void CaptureThreadMain();
   void InputThreadMain();
   void CursorAndStatsThreadMain();
+  void PublishRelayedIfChanged(bool relayed);
   void Emit(json payload);
   static std::string LocalCandidateIPsCsv();
   static std::optional<json> UnpackCompactInput(uint32_t generation, uint32_t seq, uint8_t kind, const uint8_t* payload, size_t len);
@@ -148,6 +151,17 @@ class NativeScreenSender {
 
   std::mutex transport_mu_;
   LsTransport* transport_ = nullptr;
+  linkshell::native_core::EarlyCandidateQueue pending_remote_candidates_;
+
+  std::mutex local_cand_mu_;
+  bool offer_emitted_ = false;
+  linkshell::native_core::EarlyCandidateQueue pending_local_candidates_;
+
+  std::mutex path_mu_;
+  linkshell::native_core::RelayedPathTracker relayed_tracker_;
+  std::atomic<bool> path_check_needed_{false};
+  std::atomic<bool> last_is_relayed_{false};
+  std::atomic<int64_t> last_activity_emit_ms_{0};
 
   std::mutex cfg_mu_;
   DisplayInfo display_{};

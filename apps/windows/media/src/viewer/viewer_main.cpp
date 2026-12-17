@@ -1,6 +1,6 @@
 #include <winsock2.h>
-#include <iphlpapi.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <mfapi.h>
 #include <objbase.h>
 #include <objidl.h>
@@ -98,16 +98,16 @@ std::vector<ViewerRect> ParseHoles(const json& arr) {
 }
 
 std::string LocalViewerCandidateIPsCsv() {
-  ULONG buf_len = 32768;
+  ULONG buf_len = 64 * 1024;
   std::vector<uint8_t> buf(buf_len);
   auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
   const ULONG flags =
       GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
-  ULONG rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &buf_len);
+  ULONG rc = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, addrs, &buf_len);
   if (rc == ERROR_BUFFER_OVERFLOW && buf_len > 0 && buf_len <= 4 * 1024 * 1024) {
     buf.resize(buf_len);
     addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-    rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &buf_len);
+    rc = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, addrs, &buf_len);
   }
   if (rc != NO_ERROR) return {};
 
@@ -115,22 +115,33 @@ std::string LocalViewerCandidateIPsCsv() {
   for (auto* a = addrs; a != nullptr; a = a->Next) {
     if (a->OperStatus != IfOperStatusUp) continue;
     if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-    // Allow IF_TYPE_TUNNEL (Tailscale / WireGuard / WinTUN) while SelectCandidateIPs excludes
-    // loopback/link-local/Fake-IP/WSL/Hyper-V/Docker virtual adapters and ranks physical LAN first.
+    // Allow IF_TYPE_TUNNEL (Tailscale / WireGuard / WinTUN) and Global Unicast IPv6 (2000::/3),
+    // while SelectCandidateIPs excludes loopback/link-local/ULA/Fake-IP/WSL/Hyper-V/Docker
+    // virtual adapters and ranks physical LAN IPv4 first.
     const bool is_tunnel = (a->IfType == IF_TYPE_TUNNEL);
     const bool has_gw = (a->FirstGatewayAddress != nullptr);
     const std::string friendly = a->FriendlyName ? WideToUtf8(a->FriendlyName) : std::string{};
     const std::string desc = a->Description ? WideToUtf8(a->Description) : std::string{};
     for (auto* ua = a->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
-      if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
-      char ip_str[INET_ADDRSTRLEN] = {};
-      auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
-      if (inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str))) {
-        entries.push_back({std::string(ip_str), friendly, desc, is_tunnel, has_gw});
+      if (!ua->Address.lpSockaddr) continue;
+      const ADDRESS_FAMILY family = ua->Address.lpSockaddr->sa_family;
+      if (family == AF_INET) {
+        char ip_str[INET_ADDRSTRLEN] = {};
+        auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
+        if (inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str))) {
+          entries.push_back({std::string(ip_str), friendly, desc, is_tunnel, has_gw});
+        }
+      } else if (family == AF_INET6) {
+        if (ua->DadState != IpDadStatePreferred) continue;
+        char ip_str[INET6_ADDRSTRLEN] = {};
+        auto* sin6 = reinterpret_cast<sockaddr_in6*>(ua->Address.lpSockaddr);
+        if (inet_ntop(AF_INET6, &sin6->sin6_addr, ip_str, sizeof(ip_str))) {
+          entries.push_back({std::string(ip_str), friendly, desc, is_tunnel, has_gw});
+        }
       }
     }
   }
-  return linkshell::native_core::JoinCandidateIPsCsv(linkshell::native_core::SelectCandidateIPs(entries, 8));
+  return linkshell::native_core::JoinCandidateIPsCsv(linkshell::native_core::SelectCandidateIPs(entries, 10));
 }
 
 struct CachedCursorShape {
@@ -418,10 +429,24 @@ class NativeViewerSession {
       std::lock_guard<std::mutex> lock(transport_mu_);
       tr = transport_;
       transport_ = nullptr;
+      pending_remote_candidates_.Clear();
     }
     if (tr) {
       ls_transport_destroy(tr);
     }
+    {
+      std::lock_guard<std::mutex> lock(local_cand_mu_);
+      answer_emitted_ = false;
+      pending_local_candidates_.Clear();
+    }
+    {
+      std::lock_guard<std::mutex> lock(path_mu_);
+      relayed_tracker_.Reset();
+      last_published_path_label_.clear();
+    }
+    has_published_path_.store(false);
+    last_is_relayed_.store(false);
+    path_check_needed_.store(false);
 
     // Wake and join dedicated decode thread before stopping presenter, and stop presenter BEFORE
     // destroying the shared ID3D11Device inside decoder_.Shutdown().
@@ -614,11 +639,39 @@ class NativeViewerSession {
     if (msg.contains("native") && msg["native"].is_object()) {
       const auto& native = msg["native"];
       std::string kind = JsonString(native, "t");
-      if (kind == "offer") {
+      if (kind == "config") {
+        ApplyNativeTurnConfig(native);
+      } else if (kind == "offer") {
+        ApplyNativeTurnConfig(native);
         AcceptNativeOffer(JsonString(native, "offer"));
+      } else if (kind == "candidate") {
+        HandleRemoteCandidate(JsonString(native, "candidate"));
       } else if (kind == "off") {
         EmitError("rtc_unsupported_fallback", true, true, "原生直连不可用，正在切换到 WebRTC 兼容模式");
       }
+    }
+  }
+
+  void ApplyNativeTurnConfig(const json& native) {
+    if (!native.is_object()) return;
+    std::lock_guard<std::mutex> lock(turn_cfg_mu_);
+    if (native.contains("turnServers") && native["turnServers"].is_array()) {
+      const auto& arr = native["turnServers"];
+      turn_servers_json_ = arr.empty() ? std::string{} : arr.dump();
+    }
+    if (native.contains("relayKbps") && native["relayKbps"].is_number()) {
+      turn_max_kbps_ = linkshell::native_core::SanitizeTurnMaxKbps(
+          static_cast<int64_t>(std::llround(native["relayKbps"].get<double>())));
+    }
+  }
+
+  void HandleRemoteCandidate(const std::string& candidate_json) {
+    if (stopped_.load() || candidate_json.empty()) return;
+    std::lock_guard<std::mutex> lock(transport_mu_);
+    if (transport_) {
+      ls_transport_add_remote_candidate_json(transport_, candidate_json.data(), candidate_json.size());
+    } else {
+      pending_remote_candidates_.Push(candidate_json);
     }
   }
 
@@ -633,15 +686,25 @@ class NativeViewerSession {
       return;
     }
 
+    std::string turn_servers_json;
+    uint32_t turn_max_kbps = 0;
+    {
+      std::lock_guard<std::mutex> lock(turn_cfg_mu_);
+      turn_servers_json = turn_servers_json_;
+      turn_max_kbps = turn_max_kbps_;
+    }
+
     std::string local_ips = LocalViewerCandidateIPsCsv();
     LsTransportConfig cfg{};
     cfg.bind_addr = "0.0.0.0:0";
     cfg.advertised_ips = local_ips.empty() ? nullptr : local_ips.c_str();
-    cfg.handshake_timeout_ms = 1800;
+    cfg.handshake_timeout_ms = turn_servers_json.empty() ? 1800 : 5000;
     cfg.frame_deadline_ms = 150;
     cfg.supports_hevc = (!prefer_h264_ && D3D11VideoDecoder::SupportsHardwareHevc()) ? 1 : 0;
     cfg.supports_yuv444 = (!prefer_h264_ && D3D11VideoDecoder::SupportsHardware444()) ? 1 : 0;
     cfg.supports_ltr = 1;
+    cfg.turn_servers_json = turn_servers_json.empty() ? nullptr : turn_servers_json.c_str();
+    cfg.turn_max_kbps = turn_max_kbps;
 
     LsTransportCallbacks cbs{};
     cbs.on_state_changed = &NativeViewerSession::OnTransportState;
@@ -649,6 +712,21 @@ class NativeViewerSession {
     cbs.on_cursor_event = &NativeViewerSession::OnTransportCursorEvent;
     cbs.on_audio_packet = &NativeViewerSession::OnTransportAudioPacket;
     cbs.on_control_message = &NativeViewerSession::OnTransportControlMessage;
+    cbs.on_local_candidate = &NativeViewerSession::OnTransportLocalCandidate;
+
+    {
+      std::lock_guard<std::mutex> lock(local_cand_mu_);
+      answer_emitted_ = false;
+      pending_local_candidates_.Clear();
+    }
+    {
+      std::lock_guard<std::mutex> lock(path_mu_);
+      relayed_tracker_.Reset();
+      last_published_path_label_.clear();
+    }
+    has_published_path_.store(false);
+    last_is_relayed_.store(false);
+    path_check_needed_.store(false);
 
     LsTransport* tr = ls_transport_create_receiver(&cfg, &cbs, this);
     if (!tr) {
@@ -688,6 +766,47 @@ class NativeViewerSession {
         {"type", "signal"},
         {"message", {{"t", "native.answer"}, {"answer", std::string(answer_buf, static_cast<size_t>(ans_len))}}},
     });
+
+    // Flush any async local STUN/TURN/UPnP candidates strictly AFTER native.answer.
+    std::vector<std::string> early_locals;
+    {
+      std::lock_guard<std::mutex> lock(local_cand_mu_);
+      answer_emitted_ = true;
+      early_locals = pending_local_candidates_.Drain();
+    }
+    for (auto& cand : early_locals) {
+      ipc_->Emit({
+          {"type", "signal"},
+          {"message", {{"t", "native.candidate"}, {"candidate", std::move(cand)}}},
+      });
+    }
+
+    // Drain any remote candidates that arrived ahead of native.offer.
+    {
+      std::lock_guard<std::mutex> lock(transport_mu_);
+      if (transport_ == tr) {
+        for (const auto& cand : pending_remote_candidates_.Drain()) {
+          ls_transport_add_remote_candidate_json(transport_, cand.data(), cand.size());
+        }
+      }
+    }
+  }
+
+  static void OnTransportLocalCandidate(const char* json_utf8, size_t len, void* user_data) {
+    auto* self = static_cast<NativeViewerSession*>(user_data);
+    if (!self || self->stopped_.load() || !json_utf8 || len == 0) return;
+    std::string cand(json_utf8, len);
+    {
+      std::lock_guard<std::mutex> lock(self->local_cand_mu_);
+      if (!self->answer_emitted_) {
+        self->pending_local_candidates_.Push(std::move(cand));
+        return;
+      }
+    }
+    self->ipc_->Emit({
+        {"type", "signal"},
+        {"message", {{"t", "native.candidate"}, {"candidate", std::move(cand)}}},
+    });
   }
 
   static void OnTransportState(uint32_t state, uint32_t rtt_us, uint8_t is_lan, void* user_data) {
@@ -700,16 +819,21 @@ class NativeViewerSession {
     if (state == LS_STATE_CONNECTED) {
       self->connected_.store(true);
       self->StartStatsThread();
+      {
+        std::lock_guard<std::mutex> lock(self->stats_mu_);
+        self->path_check_needed_.store(true);
+      }
+      self->stats_cv_.notify_one();
       self->RequestControlIfReady();
       self->UpdateControlGate();
+      // Let QueryAndPublishPath() on stats_thread_ (woken immediately above) emit the
+      // authoritative path/relayed/peer/native.path values without a stale pre-roam guess.
       self->ipc_->Emit({
           {"type", "status"},
           {"status",
            {
                {"transport", "native-udp"},
                {"renderer", "DXGI"},
-               {"path", is_lan ? "lan" : "direct"},
-               {"relayed", false},
                {"rttMs", static_cast<int>(std::lround(rtt_us / 1000.0))},
            }},
       });
@@ -825,23 +949,23 @@ class NativeViewerSession {
           std::string codec_label = (item.meta.codec == LS_CODEC_HEVC) ? "H265" : "H264";
           bool is_444 = (chroma_val == LS_CHROMA_444);
           if (is_444) codec_label += " 4:4:4";
-          ipc_->Emit({
-              {"type", "status"},
-              {"status",
-               {
-                   {"live", true},
-                   {"hardware", decoder_.is_hardware()},
-                   {"transport", "native-udp"},
-                   {"renderer", "DXGI"},
-                   {"codec", codec_label},
-                   {"chroma", is_444 ? "4:4:4" : "4:2:0"},
-                   {"width", last_width_.load()},
-                   {"height", last_height_.load()},
-                   {"path", last_is_lan_.load() ? "lan" : "direct"},
-                   {"relayed", false},
-                   {"rttMs", static_cast<int>(std::lround(last_rtt_us_.load() / 1000.0))},
-               }},
-          });
+          json first_status = {
+              {"live", true},
+              {"hardware", decoder_.is_hardware()},
+              {"transport", "native-udp"},
+              {"renderer", "DXGI"},
+              {"codec", codec_label},
+              {"chroma", is_444 ? "4:4:4" : "4:2:0"},
+              {"width", last_width_.load()},
+              {"height", last_height_.load()},
+              {"rttMs", static_cast<int>(std::lround(last_rtt_us_.load() / 1000.0))},
+          };
+          if (has_published_path_.load()) {
+            const bool relayed = last_is_relayed_.load();
+            first_status["path"] = linkshell::native_core::PathLabel(last_is_lan_.load(), relayed);
+            first_status["relayed"] = relayed;
+          }
+          ipc_->Emit({{"type", "status"}, {"status", std::move(first_status)}});
           if (was_first) {
             UpdateControlGate();
           }
@@ -968,6 +1092,56 @@ class NativeViewerSession {
     }
   }
 
+  bool QueryAndPublishPath(LsTransportStats* out_stats, std::string* out_peer) {
+    LsTransportStats st{};
+    char peer_buf[128] = {};
+    int32_t peer_len = 0;
+    {
+      std::lock_guard<std::mutex> lock(transport_mu_);
+      if (!transport_ || ls_transport_get_stats(transport_, &st) != 0) return false;
+      peer_len = ls_transport_active_peer_addr(transport_, peer_buf, sizeof(peer_buf));
+    }
+    const bool is_lan = (st.is_lan != 0);
+    const bool relayed = (st.is_relayed != 0);
+    std::string peer = (peer_len > 0) ? std::string(peer_buf, static_cast<size_t>(peer_len)) : std::string{};
+    last_is_lan_.store(is_lan);
+    last_is_relayed_.store(relayed);
+
+    std::optional<bool> path_change;
+    bool label_changed = false;
+    {
+      std::lock_guard<std::mutex> lock(path_mu_);
+      path_change = relayed_tracker_.Observe(relayed);
+      const char* next_label = linkshell::native_core::PathLabel(is_lan, relayed);
+      if (last_published_path_label_ != next_label) {
+        last_published_path_label_ = next_label;
+        label_changed = true;
+      }
+    }
+    if (path_change.has_value()) {
+      has_published_path_.store(true);
+      ipc_->Emit({
+          {"type", "signal"},
+          {"message", {{"t", "native.path"}, {"relayed", *path_change}}},
+      });
+    }
+    if (path_change.has_value() || label_changed) {
+      has_published_path_.store(true);
+      json path_status = {
+          {"transport", "native-udp"},
+          {"renderer", "DXGI"},
+          {"path", linkshell::native_core::PathLabel(is_lan, relayed)},
+          {"relayed", relayed},
+          {"rttMs", static_cast<int>(std::lround(st.rtt_us / 1000.0))},
+      };
+      if (!peer.empty()) path_status["peer"] = peer;
+      ipc_->Emit({{"type", "status"}, {"status", std::move(path_status)}});
+    }
+    if (out_stats) *out_stats = st;
+    if (out_peer) *out_peer = std::move(peer);
+    return true;
+  }
+
   void StartStatsThread() {
     std::lock_guard<std::mutex> lock(stats_mu_);
     if (stopped_.load() || stats_running_.exchange(true)) return;
@@ -975,19 +1149,25 @@ class NativeViewerSession {
       uint64_t last_bytes = 0;
       double last_at = NowSeconds();
       while (stats_running_.load() && !stopped_.load()) {
+        const double elapsed_ms = (NowSeconds() - last_at) * 1000.0;
+        const int wait_ms = std::clamp(static_cast<int>(std::lround(1000.0 - elapsed_ms)), 10, 1000);
         {
           std::unique_lock<std::mutex> wait_lock(stats_mu_);
-          stats_cv_.wait_for(wait_lock, std::chrono::seconds(1), [this]() {
-            return !stats_running_.load() || stopped_.load();
+          stats_cv_.wait_for(wait_lock, std::chrono::milliseconds(wait_ms), [this]() {
+            return !stats_running_.load() || stopped_.load() || path_check_needed_.load();
           });
         }
         if (!stats_running_.load() || stopped_.load()) break;
+        const bool woke_for_path = path_check_needed_.exchange(false);
+
         LsTransportStats st{};
-        {
-          std::lock_guard<std::mutex> lock(transport_mu_);
-          if (!transport_ || ls_transport_get_stats(transport_, &st) != 0) continue;
-        }
+        std::string peer;
+        if (!QueryAndPublishPath(&st, &peer)) continue;
+
         double now = NowSeconds();
+        if (woke_for_path && (now - last_at) < 0.95) {
+          continue;
+        }
         double dt = std::max(0.1, now - last_at);
         last_at = now;
         uint64_t frames = decoded_frames_.exchange(0);
@@ -998,29 +1178,28 @@ class NativeViewerSession {
         bool is_444 = last_chroma_.load() == LS_CHROMA_444;
         std::string codec_label = (last_codec_.load() == LS_CODEC_HEVC) ? "H265" : "H264";
         if (is_444) codec_label += " 4:4:4";
-        ipc_->Emit({
-            {"type", "status"},
-            {"status",
-             {
-                 {"live", received_first_frame_.load()},
-                 {"hardware", decoder_.is_hardware()},
-                 {"transport", "native-udp"},
-                 {"renderer", "DXGI"},
-                 {"path", st.is_lan ? "lan" : "direct"},
-                 {"relayed", false},
-                 {"rttMs", static_cast<int>(std::lround(st.rtt_us / 1000.0))},
-                 {"fps", fps},
-                 {"bitrateMbps", mbps},
-                 {"width", last_width_.load()},
-                 {"height", last_height_.load()},
-                 {"codec", codec_label},
-                 {"chroma", is_444 ? "4:4:4" : "4:2:0"},
-                 {"audioAvailable", audio_available_.load()},
-                 {"audioMuted", audio_player_.is_muted()},
-                 {"fecRecovered", st.fec_recovered_shards},
-                 {"ltrRecoveries", st.ltr_recoveries},
-             }},
-        });
+        const bool relayed = (st.is_relayed != 0);
+        json stats_status = {
+            {"live", received_first_frame_.load()},
+            {"hardware", decoder_.is_hardware()},
+            {"transport", "native-udp"},
+            {"renderer", "DXGI"},
+            {"path", linkshell::native_core::PathLabel(st.is_lan != 0, relayed)},
+            {"relayed", relayed},
+            {"rttMs", static_cast<int>(std::lround(st.rtt_us / 1000.0))},
+            {"fps", fps},
+            {"bitrateMbps", mbps},
+            {"width", last_width_.load()},
+            {"height", last_height_.load()},
+            {"codec", codec_label},
+            {"chroma", is_444 ? "4:4:4" : "4:2:0"},
+            {"audioAvailable", audio_available_.load()},
+            {"audioMuted", audio_player_.is_muted()},
+            {"fecRecovered", st.fec_recovered_shards},
+            {"ltrRecoveries", st.ltr_recoveries},
+        };
+        if (!peer.empty()) stats_status["peer"] = peer;
+        ipc_->Emit({{"type", "status"}, {"status", std::move(stats_status)}});
       }
     });
   }
@@ -1126,6 +1305,22 @@ class NativeViewerSession {
 
   std::mutex transport_mu_;
   LsTransport* transport_ = nullptr;
+  linkshell::native_core::EarlyCandidateQueue pending_remote_candidates_;
+
+  std::mutex turn_cfg_mu_;
+  std::string turn_servers_json_;
+  uint32_t turn_max_kbps_ = 0;
+
+  std::mutex local_cand_mu_;
+  bool answer_emitted_ = false;
+  linkshell::native_core::EarlyCandidateQueue pending_local_candidates_;
+
+  std::mutex path_mu_;
+  linkshell::native_core::RelayedPathTracker relayed_tracker_;
+  std::string last_published_path_label_;
+  std::atomic<bool> has_published_path_{false};
+  std::atomic<bool> last_is_relayed_{false};
+  std::atomic<bool> path_check_needed_{false};
 
   std::mutex state_mu_;
   bool prefer_h264_ = false;

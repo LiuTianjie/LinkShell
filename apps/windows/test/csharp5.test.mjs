@@ -304,6 +304,8 @@ test('Windows native C++20 helpers and WPF setup engine maintain multi-GPU, dyna
   const mediaMain = readMedia('src/main.cpp');
   assert.match(mediaMain, /\bParseParentPidArg\b/);
   assert.match(mediaMain, /\bParentProcessWatchdog\b/);
+  assert.match(mediaMain, /type\s*==\s*"native\.candidate"/);
+  assert.match(mediaMain, /HandleCandidate\s*\(/);
   const mediaEngineBlock = mediaMain.slice(mediaMain.indexOf('Persistent JSON-lines engine mode'));
   assert.ok(
     mediaEngineBlock.indexOf('parent_watchdog.Start(parent_pid)') >= 0 &&
@@ -320,6 +322,17 @@ test('Windows native C++20 helpers and WPF setup engine maintain multi-GPU, dyna
   assert.match(viewerMain, /cbs\.on_cursor_event\s*=/);
   assert.match(viewerMain, /type\s*==\s*"fullscreen"/);
   assert.match(viewerMain, /\bSelectCandidateIPs\b/);
+  assert.match(viewerMain, /\bAF_UNSPEC\b/);
+  assert.match(viewerMain, /\bAF_INET6\b/);
+  assert.match(viewerMain, /cfg\.turn_servers_json\s*=/);
+  assert.match(viewerMain, /cfg\.turn_max_kbps\s*=/);
+  assert.match(viewerMain, /cbs\.on_local_candidate\s*=/);
+  assert.match(viewerMain, /\bls_transport_add_remote_candidate_json\b/);
+  assert.match(viewerMain, /\bls_transport_active_peer_addr\b/);
+  assert.match(viewerMain, /kind\s*==\s*"config"/);
+  assert.match(viewerMain, /kind\s*==\s*"candidate"/);
+  assert.match(viewerMain, /"native\.path"/);
+  assert.match(viewerMain, /st\.is_relayed/);
 
   const d3dDecoder = readMedia('src/viewer/d3d11_decoder.cpp');
   assert.match(d3dDecoder, /\bMFVideoFormat_Y410\b/);
@@ -374,6 +387,17 @@ test('Windows native C++20 helpers and WPF setup engine maintain multi-GPU, dyna
   assert.match(nativeSenderCpp, /\bCODECAPI_AVEncCommonMaxBitRate\b/);
   assert.match(nativeSenderCpp, /\bCODECAPI_AVEncCommonBufferSize\b/);
   assert.match(nativeSenderCpp, /\bcapture_wake_seq_\b/);
+  assert.match(nativeSenderCpp, /\bAF_UNSPEC\b/);
+  assert.match(nativeSenderCpp, /\bAF_INET6\b/);
+  assert.match(nativeSenderCpp, /cfg\.turn_servers_json\s*=/);
+  assert.match(nativeSenderCpp, /cfg\.turn_max_kbps\s*=/);
+  assert.match(nativeSenderCpp, /cbs\.on_local_candidate\s*=/);
+  assert.match(nativeSenderCpp, /\bls_transport_add_remote_candidate_json\b/);
+  assert.match(nativeSenderCpp, /\bls_transport_active_peer_addr\b/);
+  assert.match(nativeSenderCpp, /"native\.candidate"/);
+  assert.match(nativeSenderCpp, /"native\.path"/);
+  assert.match(nativeSenderCpp, /"native\.activity"/);
+  assert.match(nativeSenderCpp, /st\.is_relayed/);
 
   const dxgiCapturer = readMedia('src/dxgi_capturer.cpp');
   assert.match(dxgiCapturer, /\bGetFrameMoveRects\b/);

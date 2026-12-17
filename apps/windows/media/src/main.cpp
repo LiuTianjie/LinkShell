@@ -437,6 +437,13 @@ int main(int argc, char** argv) {
           if (auto it = native_sessions.find(v); it != native_sessions.end()) {
             it->second->HandleAnswer(msg.value("answer", std::string{}));
           }
+        } else if (type == "native.candidate") {
+          std::string v = msg.value("v", std::string{});
+          if (auto it = native_sessions.find(v); it != native_sessions.end()) {
+            if (msg.contains("candidate") && msg["candidate"].is_string()) {
+              it->second->HandleCandidate(msg["candidate"].get<std::string>());
+            }
+          }
         } else if (type == "native.configure") {
           std::string v = msg.value("v", std::string{});
           if (auto it = native_sessions.find(v); it != native_sessions.end()) {

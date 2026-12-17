@@ -1,8 +1,8 @@
 #ifdef LINKSHELL_HAS_RUST_TRANSPORT
 
 #include <winsock2.h>
-#include <iphlpapi.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <avrt.h>
 #include <mferror.h>
 
@@ -687,16 +687,16 @@ NativeScreenSender::~NativeScreenSender() {
 }
 
 std::string NativeScreenSender::LocalCandidateIPsCsv() {
-  ULONG size = 32 * 1024;
+  ULONG size = 64 * 1024;
   std::vector<uint8_t> buf(size);
   auto* addrs = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
   const ULONG flags =
       GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
-  ULONG rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &size);
+  ULONG rc = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, addrs, &size);
   if (rc == ERROR_BUFFER_OVERFLOW && size > 0 && size <= 4 * 1024 * 1024) {
     buf.resize(size);
     addrs = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
-    rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &size);
+    rc = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, addrs, &size);
   }
   if (rc != NO_ERROR) return "127.0.0.1";
 
@@ -708,14 +708,23 @@ std::string NativeScreenSender::LocalCandidateIPsCsv() {
     const std::string friendly = a->FriendlyName ? WideToUtf8(a->FriendlyName) : std::string{};
     const std::string desc = a->Description ? WideToUtf8(a->Description) : std::string{};
     for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
-      if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
-      char str[INET_ADDRSTRLEN] = {};
-      auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
-      if (!inet_ntop(AF_INET, &sin->sin_addr, str, sizeof(str))) continue;
-      entries.push_back({std::string(str), friendly, desc, is_tunnel, has_gw});
+      if (!u->Address.lpSockaddr) continue;
+      const ADDRESS_FAMILY family = u->Address.lpSockaddr->sa_family;
+      if (family == AF_INET) {
+        char str[INET_ADDRSTRLEN] = {};
+        auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+        if (!inet_ntop(AF_INET, &sin->sin_addr, str, sizeof(str))) continue;
+        entries.push_back({std::string(str), friendly, desc, is_tunnel, has_gw});
+      } else if (family == AF_INET6) {
+        if (u->DadState != IpDadStatePreferred) continue;
+        char str[INET6_ADDRSTRLEN] = {};
+        auto* sin6 = reinterpret_cast<const sockaddr_in6*>(u->Address.lpSockaddr);
+        if (!inet_ntop(AF_INET6, &sin6->sin6_addr, str, sizeof(str))) continue;
+        entries.push_back({std::string(str), friendly, desc, is_tunnel, has_gw});
+      }
     }
   }
-  auto selected = linkshell::native_core::SelectCandidateIPs(entries, 8);
+  auto selected = linkshell::native_core::SelectCandidateIPs(entries, 10);
   if (selected.empty()) return "127.0.0.1";
   return linkshell::native_core::JoinCandidateIPsCsv(selected);
 }
@@ -728,6 +737,16 @@ bool NativeScreenSender::Open(const json& msg) {
   want_hevc_ = msg.value("codec", std::string{"hevc"}) != "h264";
   chroma_pref_ = msg.value("chroma", std::string{"auto"});
   audio_enabled_ = msg.value("audio", false);
+
+  std::string turn_servers_json;
+  if (msg.contains("turnServers") && msg["turnServers"].is_array() && !msg["turnServers"].empty()) {
+    turn_servers_json = msg["turnServers"].dump();
+  }
+  uint32_t turn_max_kbps = 0;
+  if (msg.contains("relayKbps") && msg["relayKbps"].is_number()) {
+    turn_max_kbps = linkshell::native_core::SanitizeTurnMaxKbps(
+        static_cast<int64_t>(std::llround(msg["relayKbps"].get<double>())));
+  }
 
   auto found = FindDisplay(screen_index_);
   if (!found) found = FindDisplay(0);
@@ -748,17 +767,32 @@ bool NativeScreenSender::Open(const json& msg) {
   cfg.initial_bitrate_bps = 20'000'000;
   cfg.min_bitrate_bps = 350'000;
   cfg.max_bitrate_bps = 65'000'000;
-  cfg.handshake_timeout_ms = 2000;
+  cfg.handshake_timeout_ms = turn_servers_json.empty() ? 2000 : 5000;
   cfg.frame_deadline_ms = 150;
   cfg.supports_hevc = want_hevc_ ? 1 : 0;
   cfg.supports_yuv444 = offer_444 ? 1 : 0;
   cfg.supports_ltr = 1;
+  cfg.turn_servers_json = turn_servers_json.empty() ? nullptr : turn_servers_json.c_str();
+  cfg.turn_max_kbps = turn_max_kbps;
 
   LsTransportCallbacks cbs{};
   cbs.on_state_changed = &NativeScreenSender::OnTransportState;
   cbs.on_encoder_advice = &NativeScreenSender::OnEncoderAdvice;
   cbs.on_pointer_event = &NativeScreenSender::OnPointerEvent;
   cbs.on_input_event = &NativeScreenSender::OnInputEvent;
+  cbs.on_local_candidate = &NativeScreenSender::OnLocalCandidate;
+
+  {
+    std::lock_guard<std::mutex> lock(local_cand_mu_);
+    offer_emitted_ = false;
+    pending_local_candidates_.Clear();
+  }
+  {
+    std::lock_guard<std::mutex> lock(path_mu_);
+    relayed_tracker_.Reset();
+  }
+  last_is_relayed_.store(false);
+  path_check_needed_.store(false);
 
   // Start dedicated off-I/O-thread input thread BEFORE creating transport so incoming UDP
   // input callbacks never invoke SendInput synchronously on the Rust UDP I/O thread.
@@ -788,6 +822,9 @@ bool NativeScreenSender::Open(const json& msg) {
   {
     std::lock_guard<std::mutex> lock(transport_mu_);
     transport_ = tr;
+    for (const auto& cand : pending_remote_candidates_.Drain()) {
+      ls_transport_add_remote_candidate_json(transport_, cand.data(), cand.size());
+    }
   }
 
   awake_ = std::make_unique<AwakeGuard>();
@@ -801,10 +838,58 @@ bool NativeScreenSender::Open(const json& msg) {
       {"ltr", true},
   });
 
+  // Flush any async local STUN/TURN/UPnP candidates that arrived between local_offer_json() and
+  // Emit("native.offer"), preserving strict offer-before-candidate signaling order.
+  std::vector<std::string> early_locals;
+  {
+    std::lock_guard<std::mutex> lock(local_cand_mu_);
+    offer_emitted_ = true;
+    early_locals = pending_local_candidates_.Drain();
+  }
+  for (auto& cand : early_locals) {
+    Emit({{"t", "native.candidate"}, {"candidate", std::move(cand)}});
+  }
+
   capture_thread_ = std::thread(&NativeScreenSender::CaptureThreadMain, this);
   aux_thread_ = std::thread(&NativeScreenSender::CursorAndStatsThreadMain, this);
   if (audio_enabled_) SetAudio(true);
   return true;
+}
+
+void NativeScreenSender::HandleCandidate(const std::string& candidate_json) {
+  if (closed_.load() || candidate_json.empty()) return;
+  std::lock_guard<std::mutex> lock(transport_mu_);
+  if (transport_) {
+    ls_transport_add_remote_candidate_json(transport_, candidate_json.data(), candidate_json.size());
+  } else {
+    pending_remote_candidates_.Push(candidate_json);
+  }
+}
+
+void NativeScreenSender::OnLocalCandidate(const char* json_utf8, size_t len, void* user_data) {
+  auto* self = static_cast<NativeScreenSender*>(user_data);
+  if (!self || self->closed_.load() || !json_utf8 || len == 0) return;
+  std::string cand(json_utf8, len);
+  {
+    std::lock_guard<std::mutex> lock(self->local_cand_mu_);
+    if (!self->offer_emitted_) {
+      self->pending_local_candidates_.Push(std::move(cand));
+      return;
+    }
+  }
+  self->Emit({{"t", "native.candidate"}, {"candidate", std::move(cand)}});
+}
+
+void NativeScreenSender::PublishRelayedIfChanged(bool relayed) {
+  last_is_relayed_.store(relayed);
+  std::optional<bool> emit_relayed;
+  {
+    std::lock_guard<std::mutex> lock(path_mu_);
+    emit_relayed = relayed_tracker_.Observe(relayed);
+  }
+  if (emit_relayed.has_value()) {
+    Emit({{"t", "native.path"}, {"relayed", *emit_relayed}});
+  }
 }
 
 void NativeScreenSender::HandleAnswer(const std::string& answer_json) {
@@ -929,10 +1014,22 @@ void NativeScreenSender::Close() {
     std::lock_guard<std::mutex> lock(transport_mu_);
     tr = transport_;
     transport_ = nullptr;
+    pending_remote_candidates_.Clear();
   }
   if (tr) {
     ls_transport_destroy(tr);
   }
+  {
+    std::lock_guard<std::mutex> lock(local_cand_mu_);
+    offer_emitted_ = false;
+    pending_local_candidates_.Clear();
+  }
+  {
+    std::lock_guard<std::mutex> lock(path_mu_);
+    relayed_tracker_.Reset();
+  }
+  last_is_relayed_.store(false);
+  path_check_needed_.store(false);
 
   // Now no transport input callbacks can fire; stop and join the dedicated input thread.
   {
@@ -971,6 +1068,7 @@ void NativeScreenSender::OnTransportState(uint32_t state, uint32_t rtt_us, uint8
       self->connected_.store(true);
       ++self->capture_wake_seq_;
     }
+    self->path_check_needed_.store(true);
     self->capture_wake_cv_.notify_one();
   } else if (state == LS_STATE_FAILED || state == LS_STATE_DISCONNECTED) {
     std::lock_guard<std::mutex> lock(self->capture_wake_mu_);
@@ -1209,6 +1307,11 @@ void NativeScreenSender::InputThreadMain() {
       input_.ReleaseAll();
     } else {
       input_.HandleEvent(item.event, item.is_lossy_pointer);
+      const int64_t now_ms = NowMillis();
+      int64_t prev_act = last_activity_emit_ms_.load();
+      if (now_ms - prev_act >= 5000 && last_activity_emit_ms_.compare_exchange_strong(prev_act, now_ms)) {
+        Emit({{"t", "native.activity"}});
+      }
     }
   }
 }
@@ -1592,29 +1695,46 @@ void NativeScreenSender::CursorAndStatsThreadMain() {
       }
     }
 
-    if (now - last_stats_ms >= 1000) {
-      last_stats_ms = now;
+    const bool check_path = path_check_needed_.exchange(false);
+    const bool emit_stats = (now - last_stats_ms >= 1000);
+    if (check_path || emit_stats) {
+      if (emit_stats) last_stats_ms = now;
       LsTransportStats st{};
+      char peer_buf[128] = {};
+      int32_t peer_len = 0;
       bool ok = false;
       {
         std::lock_guard<std::mutex> lock(transport_mu_);
-        ok = transport_ && ls_transport_get_stats(transport_, &st) == 0;
+        if (transport_ && ls_transport_get_stats(transport_, &st) == 0) {
+          ok = true;
+          peer_len = ls_transport_active_peer_addr(transport_, peer_buf, sizeof(peer_buf));
+        }
       }
       if (ok) {
-        Emit({
-            {"t", "native.stats"},
-            {"rttMs", static_cast<double>(st.rtt_us) / 1000.0},
-            {"owdExcessMs", static_cast<double>(st.owd_excess_us) / 1000.0},
-            {"targetKbps", static_cast<int>(st.target_bitrate_bps / 1000)},
-            {"deliveredKbps", static_cast<int>(st.delivered_bitrate_bps / 1000)},
-            {"fecPct", static_cast<int>(st.fec_overhead_pct)},
-            {"ltrRecoveries", st.ltr_recoveries},
-            {"keyframeRecoveries", st.keyframe_recoveries},
-            {"nackRetransmits", st.nack_retransmits},
-            {"fecRecovered", st.fec_recovered_shards},
-            {"framesSent", st.frames_sent},
-            {"isLan", st.is_lan != 0},
-        });
+        const bool relayed = (st.is_relayed != 0);
+        PublishRelayedIfChanged(relayed);
+        if (emit_stats) {
+          json stats_msg = {
+              {"t", "native.stats"},
+              {"rttMs", static_cast<double>(st.rtt_us) / 1000.0},
+              {"owdExcessMs", static_cast<double>(st.owd_excess_us) / 1000.0},
+              {"targetKbps", static_cast<int>(st.target_bitrate_bps / 1000)},
+              {"deliveredKbps", static_cast<int>(st.delivered_bitrate_bps / 1000)},
+              {"fecPct", static_cast<int>(st.fec_overhead_pct)},
+              {"ltrRecoveries", st.ltr_recoveries},
+              {"keyframeRecoveries", st.keyframe_recoveries},
+              {"nackRetransmits", st.nack_retransmits},
+              {"fecRecovered", st.fec_recovered_shards},
+              {"framesSent", st.frames_sent},
+              {"isLan", st.is_lan != 0},
+              {"relayed", relayed},
+              {"path", linkshell::native_core::PathLabel(st.is_lan != 0, relayed)},
+          };
+          if (peer_len > 0) {
+            stats_msg["peer"] = std::string(peer_buf, static_cast<size_t>(peer_len));
+          }
+          Emit(std::move(stats_msg));
+        }
       }
     }
   }
