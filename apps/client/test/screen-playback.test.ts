@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildScreenViewerQuery, initialScreenPlayback, mobileScreenMatch, resolveScreenPlaybackFailure, screenNativePointerBridgeScript, screenPlayback } from "../src/lib/screen-playback";
+import { buildScreenViewerQuery, formatScreenConnectionPath, initialScreenPlayback, mobileScreenMatch, resolveScreenPlaybackFailure, screenNativePointerBridgeScript, screenPlayback } from "../src/lib/screen-playback";
 
 describe("automatic screen playback", () => {
   it("starts with the native receiver where available, otherwise the standard receiver", () => {
@@ -64,7 +64,7 @@ describe("automatic screen playback", () => {
     expect(mobileScreenMatch({ width: 956, height: 440, scale: 3 }, { width: 956, height: 440, scale: 3 })).toBeUndefined();
   });
 
-  it("includes match query parameter when tablet resolution matching is enabled", () => {
+  it("includes match and transport=native query parameters when native playback is active", () => {
     const query = buildScreenViewerQuery({
       token: "tok",
       playback: "native",
@@ -78,6 +78,32 @@ describe("automatic screen playback", () => {
       match: "1366x1024@2",
     });
     expect(query.get("match")).toBe("1366x1024@2");
+    expect(query.get("transport")).toBe("native");
+    expect(query.get("turn")).toBe("1");
+
+    const standardQuery = buildScreenViewerQuery({
+      token: "tok",
+      playback: "standard",
+      display: 0,
+      width: "1920",
+      mode: "trackpad",
+      via: "relay",
+      isDirectComputer: false,
+      pacing: "immediate",
+      audio: true,
+    });
+    expect(standardQuery.get("transport")).toBeNull();
+    expect(standardQuery.get("audio")).toBe("1");
+  });
+
+  it("formats native LAN, direct WAN, TURN relay, and gateway fallback path labels accurately", () => {
+    expect(formatScreenConnectionPath({ playback: "native", nativePath: "lan", streamVia: "relay", isDirectComputer: false })).toBe("局域网直连");
+    expect(formatScreenConnectionPath({ playback: "native", nativePath: "direct", streamVia: "relay", isDirectComputer: false })).toBe("直连");
+    expect(formatScreenConnectionPath({ playback: "native", nativePath: "relay", streamVia: "direct", isDirectComputer: false })).toBe("经中转服务器");
+    expect(formatScreenConnectionPath({ playback: "native", nativePath: null, streamVia: "relay", isDirectComputer: false })).toBe("经网关中转");
+    expect(formatScreenConnectionPath({ playback: "standard", nativePath: "lan", streamVia: "relay", isDirectComputer: false })).toBe("经网关中转");
+    expect(formatScreenConnectionPath({ playback: "standard", nativePath: null, streamVia: "direct", isDirectComputer: false })).toBe("直连");
+    expect(formatScreenConnectionPath({ playback: "relay", nativePath: null, streamVia: "relay", isDirectComputer: true })).toBe("直连");
   });
 
   it("generates an executable iOS native pointer bridge that blocks stray typing focus on older hosts", () => {

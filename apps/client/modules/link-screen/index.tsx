@@ -2,12 +2,16 @@ import { requireNativeView, requireOptionalNativeModule } from "expo";
 import { Platform, type NativeSyntheticEvent, type ViewProps } from "react-native";
 import type { ScreenMicMode, ScreenMicStatus } from "@linkshell/wire";
 
+export type NativeScreenPath = "lan" | "direct" | "relay";
+
 export interface ScreenState {
   state: "connecting" | "receiving" | "ready" | "failed";
   message?: string;
   maxFps?: number;
   width?: number;
   height?: number;
+  path?: NativeScreenPath;
+  relayed?: boolean;
   audioAvailable?: boolean;
   micAvailable?: boolean;
   micStatus?: ScreenMicStatus;

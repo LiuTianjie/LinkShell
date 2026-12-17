@@ -141,7 +141,6 @@ vi.mock("../src/lib/socket", () => ({
     };
   },
 }));
-vi.mock("../src/lib/direct", () => ({ directConnector: {} }));
 vi.mock("../src/lib/session-subscriptions", () => ({ createSessionSubscriptions: () => () => () => {} }));
 vi.mock("../src/lib/computer-names", () => ({ syncComputerName: vi.fn() }));
 vi.mock("../src/lib/account", () => ({

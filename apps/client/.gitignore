@@ -40,3 +40,6 @@ yarn-error.*
 /ios
 /android
 /build
+
+# Rust transport XCFramework built by scripts/build-transport-ios.mjs
+/modules/link-screen/ios/Frameworks/LinkShellTransport.xcframework/

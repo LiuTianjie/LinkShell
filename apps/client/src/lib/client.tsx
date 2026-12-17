@@ -21,7 +21,6 @@ import { deviceIdentity } from "./identity";
 import { HybridLanGatewaySocket } from "./lan-socket";
 import { DEFAULT_HOST_URL } from "./settings";
 import * as socketTransport from "./socket";
-import { directConnector } from "./direct";
 import { createSessionSubscriptions } from "./session-subscriptions";
 import { syncComputerName } from "./computer-names";
 import { setAppBackgrounded, useAccount } from "./account";
@@ -175,7 +174,8 @@ function createConnection(computer: Computer): Connection {
   });
   // Paths render as ~/… with this computer's home, set before anything renders them.
   setHostHome(store.getState().machine?.home);
-  const streams = new HostStreams(link, { connector: directConnector, iceServers: () => store.getState().machine?.direct?.iceServers });
+  // Port previews and screen signalling ride the encrypted LAN/Gateway tunnel; screen media uses native UDP + TURN.
+  const streams = new HostStreams(link, { iceServers: () => undefined });
   const subscribeSession = createSessionSubscriptions((id) => store.getState().openSession(id), (id) => store.getState().closeSession(id));
   return { key: computer.key, computer, latestComputerRef, url, link, store, streams, subscribeSession };
 }

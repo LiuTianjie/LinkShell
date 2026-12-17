@@ -3,18 +3,20 @@ import Metal
 import MetalKit
 import QuartzCore
 import UIKit
-import WebRTC
 
 private struct ScreenPicture {
-  let frame: RTCVideoFrame
   let buffer: CVPixelBuffer
+  let width: Int
+  let height: Int
+  let rotationStep: UInt32
   let timestamp: UInt32
 }
 
-/// A display-synchronised mailbox, not a playback FIFO. Decode keeps running on WebRTC's
-/// thread while one GPU submission is in flight; the next display opportunity takes the newest
-/// decoded picture. Reference-frame ordering stays entirely inside WebRTC/VideoToolbox.
-final class ScreenMetalView: UIView, RTCVideoRenderer {
+/// A display-synchronised mailbox, not a playback FIFO. Hardware VideoToolbox decode keeps
+/// running on its dedicated decode queue while up to two GPU submissions are in flight; the next
+/// display opportunity takes the newest decoded IOSurface `CVPixelBuffer` (NV12 4:2:0, 8/10-bit
+/// 4:4:4 `444v`/`x444`, or `32BGRA`).
+final class ScreenMetalView: UIView {
   override class var layerClass: AnyClass { CAMetalLayer.self }
   let metrics: ScreenMetrics
   var onFailure: ((String) -> Void)?
@@ -34,9 +36,12 @@ final class ScreenMetalView: UIView, RTCVideoRenderer {
     isUserInteractionEnabled = false
     clipsToBounds = true
     backgroundColor = .black
-    renderer = ScreenMetalRenderer(surface: layer as! CAMetalLayer, metrics: metrics,
+    renderer = ScreenMetalRenderer(
+      surface: layer as! CAMetalLayer,
+      metrics: metrics,
       picture: { [weak self] size in self?.pictureSize = size; self?.onPicture?(size) },
-      failure: { [weak self] message in self?.onFailure?(message) })
+      failure: { [weak self] message in self?.onFailure?(message) }
+    )
     let size = CGSize(width: 18, height: 26)
     let image = UIGraphicsImageRenderer(size: size).image { _ in
       let path = UIBezierPath()
@@ -64,18 +69,37 @@ final class ScreenMetalView: UIView, RTCVideoRenderer {
   }
 
   var contentRect: CGRect { renderer.presentation.read().contentRect(picture: pictureSize) }
+
   func setCursor(_ image: UIImage, size: CGSize, hotspot: CGPoint) {
     guard let cg = image.cgImage else { return }
     renderer.setCursor(cg, size: size, hotspot: hotspot)
   }
+
   func start(fps: Int) {
     requestedFps = min(fps, window?.screen.maximumFramesPerSecond ?? UIScreen.main.maximumFramesPerSecond)
     updatePresentation(); renderer.start(fps: requestedFps)
   }
+
   func pause() { renderer.pause() }
   func stop() { renderer.stop() }
-  func setSize(_ size: CGSize) { /* The frame and its dimensions must be consumed together. */ }
-  func renderFrame(_ frame: RTCVideoFrame?) { if let frame { renderer.receive(frame) } }
+
+  func renderFrame(_ pixelBuffer: CVPixelBuffer, rotation: Int = 0, timestamp: UInt32 = 0) {
+    let step: UInt32
+    switch ((rotation % 360) + 360) % 360 {
+    case 90: step = 1
+    case 180: step = 2
+    case 270: step = 3
+    default: step = 0
+    }
+    renderer.receive(
+      buffer: pixelBuffer,
+      width: CVPixelBufferGetWidth(pixelBuffer),
+      height: CVPixelBufferGetHeight(pixelBuffer),
+      rotationStep: step,
+      timestamp: timestamp
+    )
+  }
+
   func takeReplacements() -> Int { renderer.takeReplacements() }
 }
 
@@ -91,6 +115,7 @@ private struct ScreenPresentation {
   var cursorSize = CGSize(width: 18, height: 26)
   var cursorHotspot = CGPoint.zero
   var revision: UInt64 = 0
+
   func contentRect(picture: CGSize) -> CGRect {
     if let externalRect { return externalRect }
     let fit = min(bounds.width / max(1, picture.width), bounds.height / max(1, picture.height))
@@ -124,7 +149,8 @@ private final class ScreenMetalRenderer {
   private var presentedRevision: UInt64?
   private var queue: MTLCommandQueue?
   private var yuvPipeline: MTLRenderPipelineState?
-  private var rgbaPipeline: MTLRenderPipelineState?
+  private var bgraPipeline: MTLRenderPipelineState?
+  private var cursorPipeline: MTLRenderPipelineState?
   private var cache: CVMetalTextureCache?
   private var driver: ScreenDisplayDriver?
   private var metalLink: AnyObject?
@@ -140,12 +166,15 @@ private final class ScreenMetalRenderer {
 
   private struct FragmentParams {
     var range: SIMD4<Float>
+    var matrix: SIMD4<Float>
     var texSize: SIMD2<Float>
     var invTexSize: SIMD2<Float>
+    var uvTexSize: SIMD2<Float>
+    var invUvTexSize: SIMD2<Float>
     var sharpAmount: Float
     var sampleMode: UInt32
-    var pad0: Float = 0
-    var pad1: Float = 0
+    var uvSampleMode: UInt32
+    var pad0: UInt32 = 0
   }
 
   init(surface: CAMetalLayer, metrics: ScreenMetrics, picture: @escaping (CGSize) -> Void, failure: @escaping (String) -> Void) {
@@ -184,7 +213,8 @@ private final class ScreenMetalRenderer {
         return try device.makeRenderPipelineState(descriptor: descriptor)
       }
       yuvPipeline = try pipeline("screenYUV", blend: false)
-      rgbaPipeline = try pipeline("screenRGBA", blend: true)
+      bgraPipeline = try pipeline("screenBGRA", blend: false)
+      cursorPipeline = try pipeline("screenRGBA", blend: true)
     } catch { fail("原生屏幕渲染初始化失败") }
   }
 
@@ -262,20 +292,16 @@ private final class ScreenMetalRenderer {
       legacy?.invalidate()
     }
   }
-  func receive(_ frame: RTCVideoFrame) {
+
+  func receive(buffer: CVPixelBuffer, width: Int, height: Int, rotationStep: UInt32, timestamp: UInt32) {
     let life = lifecycle.read()
     guard life.active else { return }
-    guard let native = frame.buffer as? RTCCVPixelBuffer else {
-      worker.perform { [weak self] in self?.fail("当前视频格式无法使用原生屏幕渲染", generation: life.generation) }
-      return
-    }
-    let timestamp = UInt32(bitPattern: frame.timeStamp)
     // Publish under the lifecycle lock so stop/pause cannot clear the mailbox and then
     // receive a frame whose earlier active check belonged to a previous generation.
     lifecycle.update { current in
       guard current == life else { return }
       metrics.received(timestamp)
-      mailbox.put(ScreenPicture(frame: frame, buffer: native.pixelBuffer, timestamp: timestamp))
+      mailbox.put(ScreenPicture(buffer: buffer, width: width, height: height, rotationStep: rotationStep, timestamp: timestamp))
     }
   }
 
@@ -319,42 +345,55 @@ private final class ScreenMetalRenderer {
     dirty = dirty || presentedRevision != view.revision
     guard dirty, let picture = current, let cache, let queue,
           let command = queue.makeCommandBuffer(), let drawable = supplied ?? surface.nextDrawable() else { return }
-    let rotationStep: UInt32
-    switch picture.frame.rotation {
-    case ._90: rotationStep = 1
-    case ._180: rotationStep = 2
-    case ._270: rotationStep = 3
-    default: rotationStep = 0
-    }
+
+    let rotationStep = picture.rotationStep
     let rotated = rotationStep == 1 || rotationStep == 3
     let pictureSize = CGSize(
-      width: Int(rotated ? picture.frame.height : picture.frame.width),
-      height: Int(rotated ? picture.frame.width : picture.frame.height)
+      width: Int(rotated ? picture.height : picture.width),
+      height: Int(rotated ? picture.width : picture.height)
     )
     let contentRect = view.contentRect(picture: pictureSize)
     let format = CVPixelBufferGetPixelFormatType(picture.buffer)
+    let isBGRA = format == kCVPixelFormatType_32BGRA
+    let is10Bit444 = format == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
+      || format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+    let is8BitBiPlanar = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+      || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+      || format == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+      || format == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+    guard isBGRA || is10Bit444 || is8BitBiPlanar else {
+      return fail("原生屏幕收到不支持的像素格式", generation: life.generation)
+    }
+
     var heldTextures: [CVMetalTexture] = []
-    func texture(_ plane: Int, _ format: MTLPixelFormat, planar: Bool) -> MTLTexture? {
+    func texture(_ plane: Int, _ mtlFormat: MTLPixelFormat, planar: Bool) -> MTLTexture? {
       var cv: CVMetalTexture?
       let width = planar ? CVPixelBufferGetWidthOfPlane(picture.buffer, plane) : CVPixelBufferGetWidth(picture.buffer)
       let height = planar ? CVPixelBufferGetHeightOfPlane(picture.buffer, plane) : CVPixelBufferGetHeight(picture.buffer)
-      guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, picture.buffer, nil, format, width, height, plane, &cv) == kCVReturnSuccess,
-            let cv, let texture = CVMetalTextureGetTexture(cv) else { return nil }
+      guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, picture.buffer, nil, mtlFormat, width, height, plane, &cv) == kCVReturnSuccess,
+            let cv, let tex = CVMetalTextureGetTexture(cv) else { return nil }
       heldTextures.append(cv)
-      return texture
+      return tex
     }
-    let planar = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-    guard planar || format == kCVPixelFormatType_32BGRA else { return fail("原生屏幕收到不支持的像素格式", generation: life.generation) }
-    guard let first = texture(0, planar ? .r8Unorm : .bgra8Unorm, planar: planar),
-          let pipeline = planar ? yuvPipeline : rgbaPipeline else { return fail("屏幕纹理创建失败", generation: life.generation) }
-    let uv = planar ? texture(1, .rg8Unorm, planar: true) : nil
-    if planar, uv == nil { return fail("屏幕色彩纹理创建失败", generation: life.generation) }
+
+    let planar = !isBGRA
+    let firstFormat: MTLPixelFormat = isBGRA ? .bgra8Unorm : (is10Bit444 ? .r16Unorm : .r8Unorm)
+    guard let first = texture(0, firstFormat, planar: planar),
+          let pipeline = planar ? yuvPipeline : bgraPipeline else {
+      return fail("屏幕纹理创建失败", generation: life.generation)
+    }
+    let uv: MTLTexture? = planar ? texture(1, is10Bit444 ? .rg16Unorm : .rg8Unorm, planar: true) : nil
+    if planar, uv == nil {
+      return fail("屏幕色彩纹理创建失败", generation: life.generation)
+    }
+
     let pass = MTLRenderPassDescriptor()
     pass.colorAttachments[0].texture = drawable.texture
     pass.colorAttachments[0].loadAction = .clear
     pass.colorAttachments[0].storeAction = .store
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
     guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
+
     let drawableBounds = CGRect(
       x: 0,
       y: 0,
@@ -384,47 +423,101 @@ private final class ScreenMetalRenderer {
       )
       return (vp, VertexParams(uvRect: SIMD4<Float>(u0, v0, u1, v1), rotation: rotation))
     }
+
     if let (vp, params) = clippedQuad(contentRect, rotation: rotationStep) {
       var vertexParams = params
       encoder.setViewport(vp)
       encoder.setRenderPipelineState(pipeline)
       encoder.setVertexBytes(&vertexParams, length: MemoryLayout<VertexParams>.stride, index: 0)
       encoder.setFragmentTexture(first, index: 0)
-      encoder.setFragmentTexture(uv, index: 1)
-      if planar {
-        let full = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-        let destPxW = contentRect.width * view.scale
-        let destPxH = contentRect.height * view.scale
-        let ratioX = pictureSize.width / max(1.0, destPxW)
-        let ratioY = pictureSize.height / max(1.0, destPxH)
-        let maxRatio = max(ratioX, ratioY)
-        let matched = abs(destPxW - pictureSize.width) < 0.75 && abs(destPxH - pictureSize.height) < 0.75
-        let sampleMode: UInt32
-        let sharpAmount: Float
-        if matched {
-          sampleMode = 0
-          sharpAmount = 0
-        } else if maxRatio > 2.0 {
-          sampleMode = 2
-          sharpAmount = 0.12
-        } else {
-          sampleMode = 1
-          sharpAmount = maxRatio > 1.02 ? Float(min(0.12, (maxRatio - 1.02) * 0.24)) : 0
-        }
-        let texW = Float(max(1, first.width))
-        let texH = Float(max(1, first.height))
-        var fragmentParams = FragmentParams(
-          range: SIMD4<Float>(full ? 1 : 255.0 / 219, full ? 0 : 16.0 / 255, full ? 1 : 255.0 / 224, 0),
-          texSize: SIMD2<Float>(texW, texH),
-          invTexSize: SIMD2<Float>(1.0 / texW, 1.0 / texH),
-          sharpAmount: sharpAmount,
-          sampleMode: sampleMode
-        )
-        encoder.setFragmentBytes(&fragmentParams, length: MemoryLayout<FragmentParams>.stride, index: 0)
+      if let uv { encoder.setFragmentTexture(uv, index: 1) }
+
+      let destPxW = contentRect.width * view.scale
+      let destPxH = contentRect.height * view.scale
+      let ratioX = pictureSize.width / max(1.0, destPxW)
+      let ratioY = pictureSize.height / max(1.0, destPxH)
+      let maxRatio = max(ratioX, ratioY)
+      let matched = abs(destPxW - pictureSize.width) < 0.75 && abs(destPxH - pictureSize.height) < 0.75
+      let sampleMode: UInt32
+      let sharpAmount: Float
+      if matched {
+        sampleMode = 0
+        sharpAmount = 0
+      } else if maxRatio > 2.0 {
+        sampleMode = 2
+        sharpAmount = 0.12
+      } else {
+        sampleMode = 1
+        sharpAmount = maxRatio > 1.02 ? Float(min(0.12, (maxRatio - 1.02) * 0.24)) : 0
       }
+
+      let texW = Float(max(1, first.width))
+      let texH = Float(max(1, first.height))
+      let uvW = Float(max(1, uv?.width ?? first.width))
+      let uvH = Float(max(1, uv?.height ?? first.height))
+
+      let full = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        || format == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+        || format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+      let range: SIMD4<Float>
+      if is10Bit444 {
+        // CoreVideo 10-bit biplanar (`x444`/`xf44`) stores 10-bit samples MSB-aligned in 16-bit
+        // (`val10 << 6`, low 6 bits zero); Metal `.r16Unorm`/`.rg16Unorm` normalizes by 65535.0.
+        range = SIMD4<Float>(
+          full ? (65535.0 / 65472.0) : (65535.0 / 56064.0),
+          full ? 0.0 : (4096.0 / 65535.0),
+          full ? (65535.0 / 65472.0) : (65535.0 / 57344.0),
+          32768.0 / 65535.0
+        )
+      } else {
+        range = SIMD4<Float>(
+          full ? 1.0 : (255.0 / 219.0),
+          full ? 0.0 : (16.0 / 255.0),
+          full ? 1.0 : (255.0 / 224.0),
+          128.0 / 255.0
+        )
+      }
+
+      let matrixAttachment = CVBufferCopyAttachment(picture.buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
+      let matrix: SIMD4<Float>
+      if matrixAttachment == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) {
+        matrix = SIMD4<Float>(1.402, -0.344136, -0.714136, 1.772)
+      } else if matrixAttachment == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) {
+        matrix = SIMD4<Float>(1.4746, -0.164553, -0.571353, 1.8814)
+      } else {
+        matrix = SIMD4<Float>(1.5748, -0.187324, -0.468124, 1.8556)
+      }
+
+      let uvSubsampled = planar && ((uv?.width ?? first.width) < first.width || (uv?.height ?? first.height) < first.height)
+      let uvSampleMode: UInt32
+      if !planar || uvSubsampled {
+        // Bilinear on 4:2:0 subsampled chroma keeps GPU cost minimal without ringing.
+        uvSampleMode = 3
+      } else if matched {
+        // Exact 1:1 4:4:4 chroma uses nearest point sampling for zero color blur.
+        uvSampleMode = 0
+      } else if maxRatio > 2.0 {
+        uvSampleMode = 2
+      } else {
+        uvSampleMode = 1
+      }
+
+      var fragmentParams = FragmentParams(
+        range: range,
+        matrix: matrix,
+        texSize: SIMD2<Float>(texW, texH),
+        invTexSize: SIMD2<Float>(1.0 / texW, 1.0 / texH),
+        uvTexSize: SIMD2<Float>(uvW, uvH),
+        invUvTexSize: SIMD2<Float>(1.0 / uvW, 1.0 / uvH),
+        sharpAmount: sharpAmount,
+        sampleMode: sampleMode,
+        uvSampleMode: uvSampleMode
+      )
+      encoder.setFragmentBytes(&fragmentParams, length: MemoryLayout<FragmentParams>.stride, index: 0)
       encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     }
-    if view.showsPointer, let cursorTexture = view.cursor, let rgbaPipeline {
+
+    if view.showsPointer, let cursorTexture = view.cursor, let cursorPipeline {
       let rect = contentRect
       let cursorRect = CGRect(
         x: rect.minX + view.pointer.x * rect.width - view.cursorHotspot.x,
@@ -435,12 +528,13 @@ private final class ScreenMetalRenderer {
       if let (vp, params) = clippedQuad(cursorRect, rotation: 0) {
         var vertexParams = params
         encoder.setViewport(vp)
-        encoder.setRenderPipelineState(rgbaPipeline)
+        encoder.setRenderPipelineState(cursorPipeline)
         encoder.setVertexBytes(&vertexParams, length: MemoryLayout<VertexParams>.stride, index: 0)
         encoder.setFragmentTexture(cursorTexture, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
       }
     }
+
     encoder.endEncoding()
     guard lifecycle.read() == life else { return }
     // The simulator SDK has no drawable presentation feedback. Substituting GPU completion
@@ -524,12 +618,15 @@ private final class ScreenMetalRenderer {
   struct VertexParams { float4 uvRect; uint rotation; uint pad0; uint pad1; uint pad2; };
   struct FragmentParams {
     float4 range;
+    float4 matrix;
     float2 texSize;
     float2 invTexSize;
+    float2 uvTexSize;
+    float2 invUvTexSize;
     float sharpAmount;
     uint sampleMode;
-    float pad0;
-    float pad1;
+    uint uvSampleMode;
+    uint pad0;
   };
   struct V { float4 position [[position]]; float2 uv; };
   vertex V screenVertex(uint i [[vertex_id]], constant VertexParams& params [[buffer(0)]]) {
@@ -553,7 +650,7 @@ private final class ScreenMetalRenderer {
     }
     return {float4(p[i],0,1),uv};
   }
-  static inline float sampleLumaCatmullRom(texture2d<float> y, sampler s, float2 uv, float2 texSize, float2 invTexSize) {
+  static inline float4 sampleCatmullRom(texture2d<float> tex, sampler s, float2 uv, float2 texSize, float2 invTexSize) {
     float2 samplePos = uv * texSize;
     float2 texPos1 = floor(samplePos - 0.5) + 0.5;
     float2 f = samplePos - texPos1;
@@ -566,56 +663,74 @@ private final class ScreenMetalRenderer {
     float2 w3 = -0.5 * f2 + 0.5 * f3;
 
     float2 w12 = w1 + w2;
-    float2 offset12 = w2 / w12;
+    float2 offset12 = w2 / max(w12, float2(1e-5));
 
     float2 texPos0 = (texPos1 - 1.0) * invTexSize;
     float2 texPos3 = (texPos1 + 2.0) * invTexSize;
     float2 texPos12 = (texPos1 + offset12) * invTexSize;
 
-    float result = 0.0;
-    result += y.sample(s, float2(texPos0.x, texPos0.y)).r * (w0.x * w0.y);
-    result += y.sample(s, float2(texPos12.x, texPos0.y)).r * (w12.x * w0.y);
-    result += y.sample(s, float2(texPos3.x, texPos0.y)).r * (w3.x * w0.y);
+    float4 result = float4(0.0);
+    result += tex.sample(s, float2(texPos0.x, texPos0.y)) * (w0.x * w0.y);
+    result += tex.sample(s, float2(texPos12.x, texPos0.y)) * (w12.x * w0.y);
+    result += tex.sample(s, float2(texPos3.x, texPos0.y)) * (w3.x * w0.y);
 
-    result += y.sample(s, float2(texPos0.x, texPos12.y)).r * (w0.x * w12.y);
-    result += y.sample(s, float2(texPos12.x, texPos12.y)).r * (w12.x * w12.y);
-    result += y.sample(s, float2(texPos3.x, texPos12.y)).r * (w3.x * w12.y);
+    result += tex.sample(s, float2(texPos0.x, texPos12.y)) * (w0.x * w12.y);
+    result += tex.sample(s, float2(texPos12.x, texPos12.y)) * (w12.x * w12.y);
+    result += tex.sample(s, float2(texPos3.x, texPos12.y)) * (w3.x * w12.y);
 
-    result += y.sample(s, float2(texPos0.x, texPos3.y)).r * (w0.x * w3.y);
-    result += y.sample(s, float2(texPos12.x, texPos3.y)).r * (w12.x * w3.y);
-    result += y.sample(s, float2(texPos3.x, texPos3.y)).r * (w3.x * w3.y);
+    result += tex.sample(s, float2(texPos0.x, texPos3.y)) * (w0.x * w3.y);
+    result += tex.sample(s, float2(texPos12.x, texPos3.y)) * (w12.x * w3.y);
+    result += tex.sample(s, float2(texPos3.x, texPos3.y)) * (w3.x * w3.y);
     return result;
   }
-  static inline float sampleLumaLanczosDown(texture2d<float> y, sampler s, float2 uv, float2 duvX, float2 duvY) {
+  static inline float4 sampleLanczosDown(texture2d<float> tex, sampler s, float2 uv, float2 duvX, float2 duvY) {
     // 4-tap separable Lanczos-2 (a=2) in destination-pixel space prevents >2x downscale shimmer.
     const float offsets[4] = {-0.75, -0.25, 0.25, 0.75};
     const float weights[4] = {-0.0625, 0.5625, 0.5625, -0.0625};
-    float result = 0.0;
+    float4 result = float4(0.0);
     for (int iy = 0; iy < 4; ++iy) {
-      float row = 0.0;
+      float4 row = float4(0.0);
       float2 baseUV = uv + duvY * offsets[iy];
       for (int ix = 0; ix < 4; ++ix) {
-        row += y.sample(s, baseUV + duvX * offsets[ix]).r * weights[ix];
+        row += tex.sample(s, baseUV + duvX * offsets[ix]) * weights[ix];
       }
       result += row * weights[iy];
     }
     return result;
   }
-  fragment float4 screenYUV(V v [[stage_in]], texture2d<float> y [[texture(0)]], texture2d<float> uv [[texture(1)]], constant FragmentParams& p [[buffer(0)]]) {
+  static inline float4 sampleModeTex(
+    texture2d<float> tex,
+    sampler sLinear,
+    sampler sNearest,
+    float2 uv,
+    float2 texSize,
+    float2 invTexSize,
+    float2 duvX,
+    float2 duvY,
+    uint mode
+  ) {
+    if (mode == 0u) {
+      return tex.sample(sNearest, uv);
+    } else if (mode == 2u) {
+      return sampleLanczosDown(tex, sLinear, uv, duvX, duvY);
+    } else if (mode == 1u) {
+      return sampleCatmullRom(tex, sLinear, uv, texSize, invTexSize);
+    } else {
+      return tex.sample(sLinear, uv);
+    }
+  }
+  fragment float4 screenYUV(
+    V v [[stage_in]],
+    texture2d<float> y [[texture(0)]],
+    texture2d<float> uv [[texture(1)]],
+    constant FragmentParams& p [[buffer(0)]]
+  ) {
     constexpr sampler sLinear(filter::linear, address::clamp_to_edge);
     constexpr sampler sNearest(filter::nearest, address::clamp_to_edge);
     float2 duvX = dfdx(v.uv);
     float2 duvY = dfdy(v.uv);
 
-    float rawY;
-    if (p.sampleMode == 0u) {
-      rawY = y.sample(sNearest, v.uv).r;
-    } else if (p.sampleMode == 2u) {
-      rawY = sampleLumaLanczosDown(y, sLinear, v.uv, duvX, duvY);
-    } else {
-      rawY = sampleLumaCatmullRom(y, sLinear, v.uv, p.texSize, p.invTexSize);
-    }
-
+    float rawY = sampleModeTex(y, sLinear, sNearest, v.uv, p.texSize, p.invTexSize, duvX, duvY, p.sampleMode).r;
     float l = clamp((rawY - p.range.y) * p.range.x, 0.0, 1.0);
     if (p.sharpAmount > 0.0) {
       float lN = clamp((y.sample(sLinear, v.uv - duvY).r - p.range.y) * p.range.x, 0.0, 1.0);
@@ -626,20 +741,44 @@ private final class ScreenMetalRenderer {
       float mx = max(l, max(max(lN, lS), max(lW, lE)));
       float amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
       float w = amp * (-p.sharpAmount);
-      l = clamp((l + (lN + lS + lW + lE) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+      l = clamp((l + (lN + lS + lW + lE) * w) / max(1.0 + 4.0 * w, 1e-4), mn, mx);
     }
 
-    float2 c = (uv.sample(sLinear, v.uv).rg - float2(128.0 / 255.0)) * p.range.z;
+    float2 rawUV = sampleModeTex(uv, sLinear, sNearest, v.uv, p.uvTexSize, p.invUvTexSize, duvX, duvY, p.uvSampleMode).rg;
+    float2 c = (rawUV - float2(p.range.w)) * p.range.z;
     return float4(
-      clamp(l + 1.5748 * c.y, 0.0, 1.0),
-      clamp(l - 0.187324 * c.x - 0.468124 * c.y, 0.0, 1.0),
-      clamp(l + 1.8556 * c.x, 0.0, 1.0),
+      clamp(l + p.matrix.x * c.y, 0.0, 1.0),
+      clamp(l + p.matrix.y * c.x + p.matrix.z * c.y, 0.0, 1.0),
+      clamp(l + p.matrix.w * c.x, 0.0, 1.0),
       1.0
     );
   }
+  fragment float4 screenBGRA(
+    V v [[stage_in]],
+    texture2d<float> t [[texture(0)]],
+    constant FragmentParams& p [[buffer(0)]]
+  ) {
+    constexpr sampler sLinear(filter::linear, address::clamp_to_edge);
+    constexpr sampler sNearest(filter::nearest, address::clamp_to_edge);
+    float2 duvX = dfdx(v.uv);
+    float2 duvY = dfdy(v.uv);
+    float3 rgb = saturate(sampleModeTex(t, sLinear, sNearest, v.uv, p.texSize, p.invTexSize, duvX, duvY, p.sampleMode).rgb);
+    if (p.sharpAmount > 0.0) {
+      float3 n = t.sample(sLinear, v.uv - duvY).rgb;
+      float3 s = t.sample(sLinear, v.uv + duvY).rgb;
+      float3 w = t.sample(sLinear, v.uv - duvX).rgb;
+      float3 e = t.sample(sLinear, v.uv + duvX).rgb;
+      float3 mn = min(rgb, min(min(n, s), min(w, e)));
+      float3 mx = max(rgb, max(max(n, s), max(w, e)));
+      float3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, float3(1e-4)), 0.0, 1.0));
+      float3 weight = amp * (-p.sharpAmount);
+      rgb = clamp((rgb + (n + s + w + e) * weight) / max(1.0 + 4.0 * weight, float3(1e-4)), mn, mx);
+    }
+    return float4(saturate(rgb), 1.0);
+  }
   fragment float4 screenRGBA(V v [[stage_in]], texture2d<float> t [[texture(0)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    return t.sample(s,v.uv);
+    return t.sample(s, v.uv);
   }
   """
 }

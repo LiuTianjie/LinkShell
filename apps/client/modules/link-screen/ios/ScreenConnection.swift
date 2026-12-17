@@ -1,11 +1,12 @@
+import CoreVideo
 import Foundation
 import Network
 import QuartzCore
-import WebRTC
 
-/// Signalling uses the existing authenticated, encrypted loopback forwarder. Only video and
-/// input use the peer connection; no second account, pairing or media-relay protocol is added.
-final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
+/// Signalling uses the existing authenticated, encrypted loopback forwarder (`/stream`).
+/// Encrypted video, compact binary input, cursor updates, screen audio, and virtual mic packets
+/// travel directly over LinkShell's Rust UDP + RFC 5766 TURN transport (`LinkShellTransport`).
+final class ScreenConnection {
   var onMessage: (([String: Any]) -> Void)?
   var onReceiving: (() -> Void)?
   var onFailure: ((String) -> Void)?
@@ -15,6 +16,7 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
   var onMicStatus: (([String: Any]) -> Void)?
   var onMicLevel: ((Double) -> Void)?
   var onMicPermissionDenied: (() -> Void)?
+  var onPathChanged: ((NativeScreenPath, Bool) -> Void)?
 
   private let audioPlayer: ScreenAudioPlayer
   private var audioEnabled: Bool
@@ -27,62 +29,92 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
   private var micAvailable = false
   private var micSyncPending = false
   private var micHostInstalled = false
+
   private let queue = DispatchQueue(label: "linkshell.screen.connection", qos: .userInteractive)
+  private let decodeQueue = DispatchQueue(label: "linkshell.screen.decode", qos: .userInteractive)
   private let renderer: ScreenMetalView
   private let metrics: ScreenMetrics
+  private let decoder = NativeVideoDecoderIOS()
   private let url: URL
   private var maxFps: Int
   private var session = ScreenSessionState()
   private var pendingConfiguration: [String: Any]?
   private var socket: NWConnection?
-  private var factory: RTCPeerConnectionFactory?
-  private var peer: RTCPeerConnection?
-  private var track: RTCVideoTrack?
-  private var channels: [String: RTCDataChannel] = [:]
-  private var candidates: [RTCIceCandidate] = []
+  private var transport: NativeTransportSessionIOS?
+  private var iceConfig = NativeIceConfig()
+  private var receivedNativeConfig = false
+  private var answerSent = false
+  private var pendingRemoteCandidates = NativeRemoteCandidateQueue()
+  private var pathTracker = NativePathRelayTracker()
+  private var lastReportedPath: NativeScreenPath?
+
+  private let decodeMailboxLock = NSLock()
+  private var decodeMailbox = NativeDecodeMailbox<(data: Data, session: NativeTransportSessionIOS?)>()
+
+  private let telemetryLock = NSLock()
+  private var decodedFramesTotal: UInt64 = 0
+  private var lastDecodedWidth = 0
+  private var lastDecodedHeight = 0
+  private var lastDecodedCodec: NativeVideoCodec = .h264
+  private var lastDecodedChroma: NativeChromaMode = .yuv420
+
   private var closed = false
+  private var connected = false
   private var trusted = false
   private var controlRequested = false
   private var controlMessage: [String: Any] = ["t": "control"]
   private var ready = false
-  private var eventNumber = 0
   private var lastHardwareActivityAt = -Double.infinity
+  private var lastCursorSeq: UInt32 = 0
+  private var lastPointerX: Double = 0.5
+  private var lastPointerY: Double = 0.5
+  private var hasLastPointer = false
+  private var scrollAccumDx: Double = 0
+  private var scrollAccumDy: Double = 0
+  private var scrollAccumMods: UInt8 = 0
+  private var lastScrollPointerSentAt: Double = -10
+  private var scrollFlushTimer: DispatchSourceTimer?
+
   private var timer: DispatchSourceTimer?
   private var startedAt = CACurrentMediaTime()
   private var previousAt = CACurrentMediaTime()
-  private var previousFrames: Double?
-  private var jitterBufferTime = ScreenCounterAverage()
-  private var decoderTime = ScreenCounterAverage()
-  private var statsPending = false
+  private var previousDecodedFrames: UInt64 = 0
   private var senderStats: [String: Any] = [:]
   private var disconnectedAt: Double?
   private var receivedPicture = false
   private var diagnosing = false
-  /// Declines the sender's playout-delay header (0/0): libwebrtc's adaptive jitter buffer then paces the
-  /// frames evenly, about +50 ms on Wi-Fi (apps/mac ScreenPacing.swift has the measurements).
-  private let smooth: Bool
-  private static let playoutDelayURI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
-  private static let initialize: Void = { RTCInitializeSSL() }()
 
   init?(url: String, maxFps: Int, renderer: ScreenMetalView, metrics: ScreenMetrics, audio: Bool = false) {
     guard var target = URLComponents(string: url), target.scheme == "http", target.host == "127.0.0.1", target.port != nil else { return nil }
+    NativeVideoDecoderIOS.warmCapabilities()
     target.scheme = "ws"
     target.path = "/stream"
     target.fragment = nil
-    target.queryItems = (target.queryItems ?? []).filter { !["video", "maxFps", "diagnostics", "codec", "turn", "audio"].contains($0.name) }
-      + [URLQueryItem(name: "video", value: "1"), URLQueryItem(name: "maxFps", value: String(maxFps)), URLQueryItem(name: "diagnostics", value: metrics.enabled ? "1" : "0"),
-         URLQueryItem(name: "audio", value: audio ? "1" : "0"),
-         // This receiver passes a TURN server's login on to WebRTC: the host may give it one.
-         URLQueryItem(name: "turn", value: "1")]
-      // The same picture in fewer bits; a host or Mac app that doesn't know it sends H.264.
-      + (HEVCDecoder.available ? [URLQueryItem(name: "codec", value: "hevc")] : [])
+    let filtered = (target.queryItems ?? []).filter {
+      !["video", "transport", "maxFps", "diagnostics", "codec", "chroma", "turn", "audio"].contains($0.name)
+    }
+    var queryItems = filtered + [
+      URLQueryItem(name: "video", value: "1"),
+      URLQueryItem(name: "transport", value: "native"),
+      URLQueryItem(name: "maxFps", value: String(maxFps)),
+      URLQueryItem(name: "diagnostics", value: metrics.enabled ? "1" : "0"),
+      URLQueryItem(name: "audio", value: audio ? "1" : "0"),
+      URLQueryItem(name: "turn", value: "1"),
+      URLQueryItem(name: "chroma", value: "auto"),
+    ]
+    if NativeVideoDecoderIOS.supportsHardwareHevc {
+      queryItems.append(URLQueryItem(name: "codec", value: "hevc"))
+    }
+    target.queryItems = queryItems
     guard let address = target.url else { return nil }
-    // The viewer's choice (`pacing=smooth` in the page's address): even pacing over the lowest latency.
-    smooth = target.queryItems?.contains { $0.name == "pacing" && $0.value == "smooth" } == true
-    self.url = address; self.maxFps = maxFps; self.renderer = renderer; self.metrics = metrics
+
+    self.url = address
+    self.maxFps = maxFps
+    self.renderer = renderer
+    self.metrics = metrics
     self.audioEnabled = audio
     self.audioPlayer = ScreenAudioPlayer(muted: !audio)
-    super.init()
+
     self.audioPlayer.onMicPacket = { [weak self] packet in
       self?.sendMicPacket(packet)
     }
@@ -101,9 +133,8 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
   }
 
   func start() {
-    queue.async {
-      guard !self.closed else { return }
-      _ = Self.initialize
+    queue.async { [weak self] in
+      guard let self, !self.closed else { return }
       let options = NWProtocolWebSocket.Options()
       options.autoReplyPing = true
       options.maximumMessageSize = 512 * 1024
@@ -133,8 +164,10 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
           if case .posix(.ECONNREFUSED) = error {
             self.fail("屏幕连接失败")
           }
-        case .failed: self.fail("屏幕连接失败")
-        default: break
+        case .failed:
+          self.fail("屏幕连接失败")
+        default:
+          break
         }
       }
       self.startedAt = CACurrentMediaTime()
@@ -199,10 +232,9 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
 
   private func sendMicPacket(_ data: Data) {
     queue.async { [weak self] in
-      guard let self, !self.closed, self.session.active, self.micEnabled,
-            let channel = self.channels["mic"], channel.readyState == .open else { return }
-      guard channel.bufferedAmount < 65_536 else { return }
-      _ = channel.sendData(RTCDataBuffer(data: data, isBinary: true))
+      guard let self, !self.closed, self.session.active, self.micEnabled, self.connected,
+            let transport = self.transport else { return }
+      transport.sendAudio(isMic: true, data: data)
     }
   }
 
@@ -220,14 +252,16 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
       if !active {
         self.trusted = false
         self.controlRequested = false
+        self.resetScrollAccumulator()
+        self.sendReleaseAll()
         // This immediate native signal releases held input even before WebKit processes
         // its matching full configuration. The page owns the resume and its request ID.
         if self.session.supportsPause { self.signal(["t": "hidden"]) }
       } else {
         self.startedAt = CACurrentMediaTime()
-        if let peer = self.peer {
-          switch peer.iceConnectionState {
-          case .failed, .closed:
+        if let st = self.transport?.stats()?.state {
+          switch st {
+          case .failed:
             self.fail("视频直连已中断，请重新连接")
             return
           case .disconnected:
@@ -265,6 +299,11 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     guard ready, session.supportsConfiguration, let configuration = pendingConfiguration,
           session.active || configuration["paused"] as? Bool == true else { return }
     pendingConfiguration = nil
+    resetScrollAccumulator()
+    hasLastPointer = false
+    sendReleaseAll()
+    transport?.resetRecovery()
+    requestDecoderReset()
     signal(configuration)
   }
 
@@ -320,41 +359,192 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     }
   }
 
+  private var activeGenerationU32: UInt32 {
+    UInt32(clamping: max(0, session.currentGeneration ?? 0))
+  }
+
   private func sendInputOnQueue(_ message: [String: Any], replaceable: Bool) {
-    // A full reliable queue means the old input is no longer safe to act on. Closing the
-    // peer also releases held keys on the host, instead of leaving a delayed mouse-up behind.
-    let channel = self.channels[replaceable ? "pointer" : "input"]
-    guard let channel, channel.readyState == .open else { return }
-    // A deliberate paste can be larger than pointer traffic; it still has a strict bound.
-    if channel.bufferedAmount > (replaceable ? 16_384 : 262_144) {
-      if !replaceable { self.fail("控制连接拥堵，请重新连接") }
+    guard connected, let transport = self.transport, let kind = message["t"] as? String else { return }
+    let generation = activeGenerationU32
+
+    if kind == "move",
+       let x = (message["x"] as? NSNumber)?.doubleValue,
+       let y = (message["y"] as? NSNumber)?.doubleValue,
+       x.isFinite, y.isFinite {
+      sendPointerWithPendingScroll(transport: transport, generation: generation, x: x, y: y, replaceable: replaceable)
       return
     }
-    self.eventNumber += 1
-    var event = message
-    event["i"] = self.eventNumber
-    guard let data = try? JSONSerialization.data(withJSONObject: event), data.count <= 64_000 else { return }
-    if !channel.sendData(RTCDataBuffer(data: data, isBinary: false)), !replaceable {
-      self.fail("控制连接已中断，请重新连接")
+
+    // Route continuous mid-stream scroll over lossy `CompactPointerState` (0.1 px sub-pixel
+    // accumulation + 4 ms coalescing) so 120 Hz trackpad gestures never HoL-block clicks/keys.
+    if kind == "scroll", replaceable,
+       let dx = (message["dx"] as? NSNumber)?.doubleValue,
+       let dy = (message["dy"] as? NSNumber)?.doubleValue,
+       dx.isFinite, dy.isFinite {
+      if let x = (message["x"] as? NSNumber)?.doubleValue,
+         let y = (message["y"] as? NSNumber)?.doubleValue,
+         x.isFinite, y.isFinite {
+        lastPointerX = x
+        lastPointerY = y
+        hasLastPointer = true
+      }
+      if hasLastPointer {
+        let mods = NativeCompactInput.encodeModifiers(message["m"] as? [String])
+        enqueueContinuousScroll(transport: transport, generation: generation, dx: dx, dy: dy, mods: mods)
+        return
+      }
+      // Without a known pointer coordinate, fall through to reliable `LS_INPUT_SCROLL` to avoid
+      // teleporting the cursor to (0.5, 0.5).
     }
+
+    flushAccumulatedScroll(transport: transport, generation: generation)
+    if kind == "scroll" {
+      let phase = (message["p"] as? NSNumber)?.intValue ?? 0
+      let momentum = (message["mp"] as? NSNumber)?.intValue ?? 0
+      if phase == 4 || phase == 8 || momentum == 3 {
+        resetScrollAccumulator()
+      }
+    } else if kind == "releaseAll" {
+      resetScrollAccumulator()
+    }
+
+    var outgoing = message
+    if kind == "down" || kind == "up" {
+      if let x = (message["x"] as? NSNumber)?.doubleValue,
+         let y = (message["y"] as? NSNumber)?.doubleValue,
+         x.isFinite, y.isFinite {
+        lastPointerX = x
+        lastPointerY = y
+        hasLastPointer = true
+      } else if hasLastPointer {
+        outgoing["x"] = lastPointerX
+        outgoing["y"] = lastPointerY
+      }
+    }
+
+    for packed in NativeCompactInput.packCommands(command: outgoing) {
+      transport.sendInputEvent(generation: generation, kind: packed.kind, payload: packed.payload)
+    }
+  }
+
+  private func sendPointerWithPendingScroll(
+    transport: NativeTransportSessionIOS,
+    generation: UInt32,
+    x: Double,
+    y: Double,
+    replaceable: Bool
+  ) {
+    lastPointerX = x
+    lastPointerY = y
+    hasLastPointer = true
+    let dxi = NativeCompactInput.encodeScrollDelta(scrollAccumDx)
+    let dyi = NativeCompactInput.encodeScrollDelta(scrollAccumDy)
+    var mods: UInt8 = 0
+    if dxi != 0 || dyi != 0 {
+      scrollAccumDx -= Double(dxi) / 10.0
+      scrollAccumDy -= Double(dyi) / 10.0
+      mods = scrollAccumMods
+      lastScrollPointerSentAt = CACurrentMediaTime()
+      scrollFlushTimer?.cancel()
+      scrollFlushTimer = nil
+    }
+    transport.sendPointer(
+      generation: generation,
+      x: x,
+      y: y,
+      modsMask: mods,
+      scrollDx: dxi,
+      scrollDy: dyi,
+      replaceable: replaceable
+    )
+  }
+
+  private func enqueueContinuousScroll(
+    transport: NativeTransportSessionIOS,
+    generation: UInt32,
+    dx: Double,
+    dy: Double,
+    mods: UInt8
+  ) {
+    if mods != scrollAccumMods,
+       NativeCompactInput.encodeScrollDelta(scrollAccumDx) != 0 || NativeCompactInput.encodeScrollDelta(scrollAccumDy) != 0 {
+      flushAccumulatedScroll(transport: transport, generation: generation)
+    }
+    scrollAccumMods = mods
+    scrollAccumDx += dx
+    scrollAccumDy += dy
+
+    let now = CACurrentMediaTime()
+    if now - lastScrollPointerSentAt >= 0.004 {
+      flushAccumulatedScroll(transport: transport, generation: generation)
+      return
+    }
+    guard scrollFlushTimer == nil else { return }
+    let remaining = max(0.0005, 0.004 - (now - lastScrollPointerSentAt))
+    let timer = DispatchSource.makeTimerSource(queue: queue)
+    timer.schedule(deadline: .now() + remaining)
+    timer.setEventHandler { [weak self] in
+      guard let self else { return }
+      self.scrollFlushTimer?.cancel()
+      self.scrollFlushTimer = nil
+      guard !self.closed, self.connected, self.session.allowsInput, self.trusted,
+            let transport = self.transport else { return }
+      self.flushAccumulatedScroll(transport: transport, generation: self.activeGenerationU32)
+    }
+    timer.resume()
+    scrollFlushTimer = timer
+  }
+
+  private func flushAccumulatedScroll(transport: NativeTransportSessionIOS, generation: UInt32) {
+    scrollFlushTimer?.cancel()
+    scrollFlushTimer = nil
+    let dxi = NativeCompactInput.encodeScrollDelta(scrollAccumDx)
+    let dyi = NativeCompactInput.encodeScrollDelta(scrollAccumDy)
+    guard dxi != 0 || dyi != 0 else { return }
+    scrollAccumDx -= Double(dxi) / 10.0
+    scrollAccumDy -= Double(dyi) / 10.0
+    lastScrollPointerSentAt = CACurrentMediaTime()
+    transport.sendPointer(
+      generation: generation,
+      x: lastPointerX,
+      y: lastPointerY,
+      modsMask: scrollAccumMods,
+      scrollDx: dxi,
+      scrollDy: dyi,
+      replaceable: true
+    )
+  }
+
+  private func resetScrollAccumulator() {
+    scrollFlushTimer?.cancel()
+    scrollFlushTimer = nil
+    scrollAccumDx = 0
+    scrollAccumDy = 0
+    scrollAccumMods = 0
+  }
+
+  private func sendReleaseAll() {
+    guard connected, let transport else { return }
+    transport.sendInputEvent(generation: activeGenerationU32, kind: NativeInputKind.releaseAll.rawValue, payload: Data())
   }
 
   private func close() {
     guard !closed else { return }
     closed = true
+    connected = false
+    answerSent = false
     audioAvailable = false
     micAvailable = false
     micEnabled = false
     micTalking = false
+    resetScrollAccumulator()
+    pendingRemoteCandidates.clear()
+    pathTracker.reset()
+    lastReportedPath = nil
     audioPlayer.stop()
     timer?.cancel(); timer = nil
-    track?.remove(renderer); track = nil
-    for channel in channels.values { channel.delegate = nil }
-    channels.removeAll()
-    peer?.delegate = nil
-    peer?.close(); peer = nil
-    factory = nil
-    candidates.removeAll()
+    transport?.close(); transport = nil
+    requestDecoderReset()
     socket?.stateUpdateHandler = nil
     socket?.cancel(); socket = nil
   }
@@ -365,39 +555,26 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     onFailure?(message)
   }
 
-  /// Seconds a path may take to be found before the relay takes over.
+  /// Seconds a path may take to be found before falling back.
   static let patience: Double = 25
 
-  /// Tells the host what ICE gathered and tried (for its log), then fails.
   private func diagnoseThenFail(_ message: String, reason: String) {
     guard !closed, !diagnosing else { return }
-    // Signalling may stall before config creates the peer; diagnostics must never prevent fallback.
-    guard let peer else { return fail(message) }
+    guard transport != nil || receivedNativeConfig else { return fail(message) }
     diagnosing = true
-    // Statistics are best-effort. Even a stalled callback must release the native receiver.
-    queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.fail(message) }
-    peer.statistics { [weak self] report in
-      self?.queue.async { [weak self] in
-        guard let self, !self.closed else { return }
-        self.signal(["t": "rtc.diagnosis", "reason": reason, "ice": Self.iceSummary(report, peer: peer)])
-        // The message has to leave before the socket closes.
-        self.queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.fail(message) }
-      }
-    }
+    let summary = transportDiagnosisSummary()
+    signal(["t": "rtc.diagnosis", "reason": reason, "ice": summary])
+    // Give the WebSocket frame a brief moment to flush before tearing down the socket.
+    queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.fail(message) }
   }
 
-  static func iceSummary(_ report: RTCStatisticsReport, peer: RTCPeerConnection) -> String {
-    var local: [String: Int] = [:], remote: [String: Int] = [:], pairs: [String: Int] = [:]
-    for record in report.statistics.values {
-      switch record.type {
-      case "local-candidate": local[record.values["candidateType"] as? String ?? "?", default: 0] += 1
-      case "remote-candidate": remote[record.values["candidateType"] as? String ?? "?", default: 0] += 1
-      case "candidate-pair": pairs[record.values["state"] as? String ?? "?", default: 0] += 1
-      default: break
-      }
+  private func transportDiagnosisSummary() -> String {
+    guard let stats = transport?.stats() else {
+      return "native-udp transport=pending config=\(receivedNativeConfig) turn=\(iceConfig.hasTurnRelay)"
     }
-    func list(_ counts: [String: Int]) -> String { counts.isEmpty ? "none" : counts.sorted { $0.key < $1.key }.map { "\($0.key)×\($0.value)" }.joined(separator: ",") }
-    return "local \(list(local)); remote \(list(remote)); pairs \(list(pairs)); ice \(peer.iceConnectionState.rawValue)/\(peer.iceGatheringState.rawValue) (native)"
+    let peer = transport?.activePeerAddr() ?? "none"
+    let path = NativeScreenPath.resolve(isLan: stats.isLan, isRelayed: stats.isRelayed).rawValue
+    return "native-udp state=\(stats.state.rawValue) path=\(path) turn=\(iceConfig.hasTurnRelay) peer=\(peer) rxPkts=\(stats.packetsReceived) txPkts=\(stats.packetsSent) rttMs=\(stats.rttUs / 1000)"
   }
 
   private func signal(_ message: [String: Any]) {
@@ -428,7 +605,12 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
       onMessage?(["session": state])
     }
     if let state = message["control"] as? [String: Any] {
+      let wasTrusted = trusted
       trusted = state["available"] as? Bool == true && state["trusted"] as? Bool == true
+      if wasTrusted && !trusted {
+        resetScrollAccumulator()
+        sendReleaseAll()
+      }
       onMessage?(["control": state])
     }
     if let clip = message["clipboard"] as? [String: Any] {
@@ -453,242 +635,314 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
       onMicStatus?(mic)
       onMessage?(["mic": mic])
     }
-    guard let rtc = message["rtc"] as? [String: Any], let type = rtc["t"] as? String else { return }
-    switch type {
-    case "config":
-      guard peer == nil else { return }
-      let configuration = RTCConfiguration()
-      configuration.sdpSemantics = .unifiedPlan
-      configuration.bundlePolicy = .maxBundle
-      configuration.rtcpMuxPolicy = .require
-      configuration.continualGatheringPolicy = .gatherContinually
-      // Link-local interfaces (awdl, 169.254, fe80) reach no computer: not worth a candidate pair.
-      configuration.disableLinkLocalNetworks = true
-      configuration.iceServers = ((rtc["iceServers"] as? [[String: Any]]) ?? []).compactMap { server in
-        guard let urls = server["urls"] as? [String], !urls.isEmpty else { return nil }
-        return RTCIceServer(urlStrings: urls, username: server["username"] as? String, credential: server["credential"] as? String)
-      }
-      let factory = RTCPeerConnectionFactory(encoderFactory: nil, decoderFactory: ScreenDecoderFactory(metrics: metrics))
-      self.factory = factory
-      peer = factory.peerConnection(with: configuration, constraints: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil), delegate: self)
-      if peer == nil { fail("原生视频连接无法启动") }
-    case "offer":
-      guard let peer, let sdp = rtc["sdp"] as? String, sdp.utf8.count < 128_000 else { return fail("电脑返回了无效的视频协商信息") }
-      peer.setRemoteDescription(RTCSessionDescription(type: .offer, sdp: sdp)) { [weak self, weak peer] error in
-        self?.queue.async { [weak self, weak peer] in
-          guard let self, let peer, !self.closed, self.peer === peer else { return }
-          if error != nil { return self.fail("视频格式协商失败") }
-          for candidate in self.candidates { peer.add(candidate) { _ in } }
-          self.candidates.removeAll()
-          self.attachTrack(peer)
-          if let video = peer.transceivers.first(where: { $0.mediaType == .video }) {
-            self.preferCodecs(video)
-            if self.smooth { self.declinePlayoutDelay(video) }
+    if let native = message["native"] as? [String: Any], let type = native["t"] as? String {
+      switch type {
+      case "config":
+        receivedNativeConfig = true
+        iceConfig = NativeIceConfig.parse(from: native, fallback: iceConfig)
+      case "offer":
+        acceptNativeOffer(native)
+      case "candidate":
+        if let candidate = native["candidate"] as? String, !candidate.isEmpty {
+          if let transport, answerSent {
+            transport.addRemoteCandidate(json: candidate)
+          } else {
+            _ = pendingRemoteCandidates.enqueue(candidate)
           }
-          peer.answer(for: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)) { [weak self, weak peer] answer, error in
-            guard let self, let peer else { return }
-            self.queue.async {
-              guard !self.closed, self.peer === peer else { return }
-              guard error == nil, let answer else { return self.fail("无法应答电脑的视频连接") }
-              peer.setLocalDescription(answer) { [weak self, weak peer] error in
-                self?.queue.async { [weak self, weak peer] in
-                  guard let self, let peer, !self.closed, self.peer === peer else { return }
-                  if error != nil { return self.fail("视频连接应答失败") }
-                  self.attachTrack(peer)
-                  self.signal(["t": "rtc.answer", "sdp": answer.sdp])
-                }
-              }
+        }
+      case "stats":
+        senderStats = native
+      case "off":
+        fail("当前网络无法建立视频直连")
+      default:
+        break
+      }
+      return
+    }
+    // Host fell back to WebRTC because native UDP transport is unavailable on that platform/version.
+    if message["rtc"] is [String: Any] {
+      fail("当前电脑不支持原生直连，正在切换兼容模式")
+    }
+  }
+
+  private func acceptNativeOffer(_ native: [String: Any]) {
+    guard transport == nil, !closed else { return }
+    guard let offerJson = native["offer"] as? String, !offerJson.isEmpty, offerJson.utf8.count < 128_000 else {
+      return fail("电脑返回了无效的视频协商信息")
+    }
+    iceConfig = NativeIceConfig.parse(from: native, fallback: iceConfig)
+    let localIPs = NativeCandidateFilter.discoverLocalCandidateIPs()
+
+    var cfg = NativeTransportConfigIOS()
+    cfg.bindAddr = "0.0.0.0:0"
+    cfg.advertisedIPs = localIPs
+    cfg.handshakeTimeoutMs = iceConfig.recommendedHandshakeTimeoutMs
+    cfg.frameDeadlineMs = 150
+    cfg.supportsHevc = NativeVideoDecoderIOS.supportsHardwareHevc
+    cfg.supportsYuv444 = NativeVideoDecoderIOS.supportsHardware444
+    cfg.supportsLtr = true
+    cfg.stunServers = iceConfig.stunServersCsv
+    cfg.turnServersJson = iceConfig.turnServersJson
+    cfg.turnMaxKbps = iceConfig.turnMaxKbps
+
+    guard let session = NativeTransportSessionIOS(config: cfg) else {
+      return fail("原生视频连接无法启动")
+    }
+
+    // Wire all callbacks strictly BEFORE `receiverConnectOffer` so no early local candidate or
+    // immediate handshake state transition can be lost; serial `self.queue` ensures trickled
+    // `native.candidate` messages always leave strictly AFTER `native.answer`.
+    session.onLocalCandidate = { [weak self, weak session] candidateJson in
+      self?.queue.async { [weak self, weak session] in
+        guard let self, let session, !self.closed, self.transport === session, self.ready else { return }
+        self.signal(["t": "native.candidate", "candidate": candidateJson])
+      }
+    }
+
+    session.onStateChanged = { [weak self, weak session] state, _, _ in
+      self?.queue.async { [weak self, weak session] in
+        guard let self, let session, !self.closed, self.transport === session else { return }
+        switch state {
+        case .connected:
+          self.connected = true
+          self.disconnectedAt = nil
+          if !self.audioAvailable {
+            self.audioAvailable = true
+            self.onAudioAvailable?(true)
+          }
+          if !self.micAvailable {
+            self.micAvailable = true
+            self.onMicAvailable?(true)
+          }
+          if let st = session.stats() {
+            self.syncRelayPath(stats: st)
+          }
+          if !self.receivedPicture {
+            self.onReceiving?()
+          }
+        case .disconnected:
+          if self.disconnectedAt == nil { self.disconnectedAt = CACurrentMediaTime() }
+        case .failed:
+          self.diagnoseThenFail(
+            self.receivedPicture ? "视频直连已中断，请重新连接" : "当前网络无法建立视频直连",
+            reason: "native UDP failed"
+          )
+        default:
+          break
+        }
+      }
+    }
+
+    session.onVideoFrame = { [weak self, weak session] meta, data in
+      self?.enqueueDecodeFrame(meta: meta, data: data, session: session)
+    }
+
+    session.onCursorEvent = { [weak self, weak session] seq, x, y, _ in
+      self?.queue.async { [weak self, weak session] in
+        guard let self, let session, !self.closed, self.transport === session, seq > self.lastCursorSeq else { return }
+        self.lastCursorSeq = seq
+        self.onMessage?(["t": "cursor", "x": x, "y": y, "i": Int(seq)])
+      }
+    }
+
+    session.onControlMessage = { [weak self, weak session] data in
+      guard data.count <= 256_000 else { return }
+      self?.queue.async { [weak self, weak session] in
+        guard let self, let session, !self.closed, self.transport === session else { return }
+        guard let message = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        self.onMessage?(message)
+      }
+    }
+
+    session.onAudioPacket = { [weak self, weak session] isMic, data in
+      guard !isMic,
+            data.count >= ScreenAudioConstants.headerBytes,
+            data.count <= ScreenAudioConstants.maxPacketBytes else { return }
+      self?.queue.async { [weak self, weak session] in
+        guard let self, let session, !self.closed, self.session.active, self.audioEnabled,
+              self.transport === session else { return }
+        self.audioPlayer.enqueue(data)
+      }
+    }
+
+    guard let answerJson = session.receiverConnectOffer(json: offerJson) else {
+      session.close()
+      return fail("无法应答电脑的视频连接")
+    }
+    self.transport = session
+    signal(["t": "native.answer", "answer": answerJson])
+    answerSent = true
+
+    // Drain any remote trickled candidates that arrived before `native.offer` AFTER
+    // `receiverConnectOffer` initialized Rust's `PathTable`.
+    for candidate in pendingRemoteCandidates.drainAll() {
+      session.addRemoteCandidate(json: candidate)
+    }
+  }
+
+  private func syncRelayPath(stats: NativeTransportStatsIOS) {
+    let path = NativeScreenPath.resolve(isLan: stats.isLan, isRelayed: stats.isRelayed)
+    if pathTracker.observe(relayed: stats.isRelayed), ready {
+      signal(["t": "native.path", "relayed": stats.isRelayed])
+    }
+    if lastReportedPath != path {
+      lastReportedPath = path
+      onPathChanged?(path, stats.isRelayed)
+    }
+  }
+
+  private func requestDecoderReset() {
+    decodeMailboxLock.lock()
+    let shouldStart = decodeMailbox.requestReset()
+    decodeMailboxLock.unlock()
+    if shouldStart {
+      decodeQueue.async { [weak self] in
+        self?.drainDecodeQueue()
+      }
+    }
+  }
+
+  private func enqueueDecodeFrame(meta: NativeFrameMeta, data: Data, session: NativeTransportSessionIOS?) {
+    let now = ProcessInfo.processInfo.systemUptime
+    decodeMailboxLock.lock()
+    let outcome = decodeMailbox.enqueue(meta: meta, payload: (data: data, session: session), now: now)
+    decodeMailboxLock.unlock()
+
+    if let shedFrameId = outcome.shedFrameId {
+      session?.notifyFrameDiscontinuity(frameId: shedFrameId, ltrToken: 0)
+    }
+    if outcome.shouldStartConsumer {
+      decodeQueue.async { [weak self] in
+        self?.drainDecodeQueue()
+      }
+    }
+  }
+
+  private func drainDecodeQueue() {
+    while true {
+      decodeMailboxLock.lock()
+      let outcome = decodeMailbox.dequeueNext(now: ProcessInfo.processInfo.systemUptime)
+      decodeMailboxLock.unlock()
+
+      switch outcome {
+      case .idle:
+        return
+      case .reset:
+        decoder.reset()
+        continue
+      case .staleShed(let frameId, let payload, let markRecovery):
+        if markRecovery { decoder.markNeedsRecovery() }
+        payload.session?.notifyFrameDiscontinuity(frameId: frameId, ltrToken: 0)
+        continue
+      case .frame(let entry, let resetBefore, let markRecoveryBefore):
+        if resetBefore {
+          decoder.reset()
+        } else if markRecoveryBefore {
+          decoder.markNeedsRecovery()
+        }
+        let meta = entry.meta
+        let timestamp = meta.frameId
+        metrics.decoding(timestamp)
+        let result = decoder.decodeResult(
+          annexB: entry.payload.data,
+          codec: meta.codec,
+          chroma: meta.chroma,
+          isLtrRefresh: meta.isLtrRefresh,
+          frameId: meta.frameId,
+          refFrameId: meta.refFrameId
+        )
+        switch result {
+        case .decoded(let pixelBuffer):
+          metrics.decoded(timestamp)
+          entry.payload.session?.notifyFrameDecoded(frameId: meta.frameId, ltrToken: meta.ltrToken, ok: true)
+          let actualChroma = NativeVideoDecoderIOS.decodedChroma(of: pixelBuffer)
+          let width = CVPixelBufferGetWidth(pixelBuffer)
+          let height = CVPixelBufferGetHeight(pixelBuffer)
+          telemetryLock.lock()
+          decodedFramesTotal &+= 1
+          lastDecodedWidth = width
+          lastDecodedHeight = height
+          lastDecodedCodec = meta.codec
+          lastDecodedChroma = actualChroma
+          telemetryLock.unlock()
+          renderer.renderFrame(pixelBuffer, rotation: 0, timestamp: timestamp)
+        case .parameterSetsOnly:
+          entry.payload.session?.notifyFrameDecoded(frameId: meta.frameId, ltrToken: 0, ok: true)
+        case .discontinuity:
+          entry.payload.session?.notifyFrameDiscontinuity(frameId: meta.frameId, ltrToken: 0)
+        case .error:
+          entry.payload.session?.notifyFrameDecoded(frameId: meta.frameId, ltrToken: 0, ok: false)
+          if decoder.hasTerminalFailure {
+            queue.async { [weak self] in
+              self?.fail("原生视频解码失败，正在切换兼容模式")
             }
           }
         }
       }
-    case "ice":
-      guard let line = rtc["candidate"] as? String, line.utf8.count < 8192 else { return }
-      let candidate = RTCIceCandidate(sdp: line, sdpMLineIndex: Int32(clamping: (rtc["sdpMLineIndex"] as? Int) ?? 0), sdpMid: rtc["sdpMid"] as? String)
-      if let peer, peer.remoteDescription != nil { peer.add(candidate) { _ in } }
-      else if candidates.count < 256 { candidates.append(candidate) }
-    case "stats": senderStats = rtc
-    case "off": fail("当前网络无法建立视频直连")
-    default: break
     }
-  }
-
-  /// Prefer hardware HEVC/H.264 and strip FlexFEC-03 so repair packets never steal video bitrate even against older hosts.
-  private func preferCodecs(_ transceiver: RTCRtpTransceiver) {
-    guard let factory else { return }
-    let available = factory.rtpReceiverCapabilities(forKind: kRTCMediaStreamTrackKindVideo).codecs.filter {
-      $0.name.uppercased() != "FLEXFEC-03"
-    }
-    let preferHEVC = HEVCDecoder.available
-    func rank(_ codec: RTCRtpCodecCapability) -> Int {
-      switch codec.name.uppercased() {
-      case "H265": return preferHEVC ? 0 : 2
-      case "H264": return preferHEVC ? 1 : 0
-      case "RTX", "RED", "ULPFEC": return 9
-      default: return 4
-      }
-    }
-    let ordered = available.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
-    guard !ordered.isEmpty else { return }
-    try? transceiver.setCodecPreferences(ordered)
-  }
-
-  /// After the offer is set and before the answer is made. An older sender offers no such header: nothing to decline.
-  private func declinePlayoutDelay(_ transceiver: RTCRtpTransceiver) {
-    let extensions = transceiver.headerExtensionsToNegotiate
-    guard let offered = extensions.first(where: { $0.uri == Self.playoutDelayURI }), offered.direction != .stopped else { return }
-    offered.direction = .stopped
-    try? transceiver.setHeaderExtensionsToNegotiate(extensions)
-  }
-
-  private func attachTrack(_ peer: RTCPeerConnection) {
-    guard let incoming = peer.transceivers.first(where: { $0.mediaType == .video })?.receiver.track as? RTCVideoTrack, incoming !== track else { return }
-    track?.remove(renderer)
-    track = incoming
-    incoming.add(renderer)
   }
 
   private func report(requested: Bool = false) {
     guard !closed else { return }
     let now = CACurrentMediaTime()
-    // A phone on a cellular network can need well over ten seconds to find a path through
-    // the gateway's signalling; the picture falls back to the relay only after this.
-    if session.active, !receivedPicture, now - startedAt > Self.patience { return diagnoseThenFail("视频直连超时", reason: "no picture within \(Int(Self.patience)) s") }
-    if session.active, let disconnectedAt, now - disconnectedAt > 4 { return fail("视频直连已中断，请重新连接") }
-    guard session.active, metrics.enabled || requested, !statsPending, now - previousAt >= (requested ? 1 : 5), let peer else { return }
-    statsPending = true
-    peer.statistics { [weak self, weak peer] report in
-      self?.queue.async { [weak self, weak peer] in
-        guard let self, let peer, !self.closed, self.peer === peer else { return }
-        self.statsPending = false
-        let elapsed = now - self.previousAt
-        self.previousAt = now
-        let records = Array(report.statistics.values)
-        let inbound = records.first { $0.type == "inbound-rtp" && (($0.values["kind"] as? String ?? $0.values["mediaType"] as? String) == "video") }
-        let transport = records.first { $0.type == "transport" }
-        let pairID = transport?.values["selectedCandidatePairId"] as? String
-        let pair = records.first { $0.type == "candidate-pair" && $0.id == pairID }
-          ?? records.first { $0.type == "candidate-pair" && ($0.values["nominated"] as? NSNumber)?.boolValue == true && $0.values["state"] as? String == "succeeded" }
-        func number(_ record: RTCStatistics?, _ key: String) -> Double? { (record?.values[key] as? NSNumber)?.doubleValue }
-        var stats = self.metrics.snapshot(seconds: elapsed)
-        #if targetEnvironment(simulator)
-        stats["presentationTimingAvailable"] = false
-        #else
-        stats["presentationTimingAvailable"] = true
-        #endif
-        if let frames = number(inbound, "framesDecoded") {
-          if let previous = self.previousFrames { stats["decodedFps"] = max(0, frames - previous) / max(0.001, elapsed) }
-          else { stats["decodedFps"] = number(inbound, "framesPerSecond") }
-          self.previousFrames = frames
-        }
-        stats["requestedFps"] = self.maxFps
-        stats["jitterBufferMs"] = self.jitterBufferTime.milliseconds(seconds: number(inbound, "jitterBufferDelay"), count: number(inbound, "jitterBufferEmittedCount"))
-        stats["webrtcDecodeMeanMs"] = self.decoderTime.milliseconds(seconds: number(inbound, "totalDecodeTime"), count: number(inbound, "framesDecoded"))
-        stats["framesDropped"] = number(inbound, "framesDropped")
-        stats["freezeCount"] = number(inbound, "freezeCount")
-        stats["replacedFrames"] = self.renderer.takeReplacements()
-        stats["decoder"] = inbound?.values["decoderImplementation"] as? String
-        stats["codec"] = (records.first { $0.type == "codec" && $0.id == inbound?.values["codecId"] as? String }?.values["mimeType"] as? String)?.replacingOccurrences(of: "video/", with: "")
-        stats["width"] = number(inbound, "frameWidth")
-        stats["height"] = number(inbound, "frameHeight")
-        stats["rttMs"] = number(pair, "currentRoundTripTime").map { $0 * 1000 }
-        stats["packetsLost"] = number(inbound, "packetsLost")
-        stats["nack"] = number(inbound, "nackCount")
-        stats["pli"] = number(inbound, "pliCount")
-        stats["sender"] = self.senderStats
-        self.onStats?(stats)
-        var measured = stats
-        measured.removeValue(forKey: "trace")
-        measured["t"] = "measure"; measured["mode"] = "native"
-        if self.metrics.enabled { self.signal(measured) }
-      }
+    // A phone on a cellular network can need well over ten seconds to complete signalling and
+    // TURN allocation; fall back only after patience expires.
+    if session.active, !receivedPicture, now - startedAt > Self.patience {
+      return diagnoseThenFail("视频直连超时", reason: "no picture within \(Int(Self.patience)) s")
     }
-  }
+    if session.active, let disconnectedAt, now - disconnectedAt > 4 {
+      return fail("视频直连已中断，请重新连接")
+    }
+    guard let st = transport?.stats() else { return }
+    if connected {
+      syncRelayPath(stats: st)
+    }
+    guard session.active, metrics.enabled || requested, now - previousAt >= (requested ? 1 : 5) else { return }
 
-  func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
-    queue.async {
-      guard !self.closed, self.peer === peerConnection else { return }
-      self.signal(["t": "rtc.ice", "candidate": candidate.sdp, "sdpMid": candidate.sdpMid ?? NSNull(), "sdpMLineIndex": candidate.sdpMLineIndex])
-    }
-  }
-  func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
-    queue.async {
-      guard !self.closed, self.peer === peerConnection else { return }
-      switch newState {
-      case .connected, .completed:
-        self.disconnectedAt = nil
-        self.attachTrack(peerConnection)
-        if !self.receivedPicture { self.onReceiving?() }
-      case .disconnected: if self.disconnectedAt == nil { self.disconnectedAt = CACurrentMediaTime() }
-      case .failed: self.diagnoseThenFail("当前网络无法建立视频直连", reason: "ICE failed")
-      default: break
-      }
-    }
-  }
-  private func updateAudioAvailabilityIfNeeded() {
-    let available = channels["audio"]?.readyState == .open
-    guard available != audioAvailable else { return }
-    audioAvailable = available
-    onAudioAvailable?(available)
-  }
+    let elapsed = now - previousAt
+    previousAt = now
+    telemetryLock.lock()
+    let totalFrames = decodedFramesTotal
+    let width = lastDecodedWidth
+    let height = lastDecodedHeight
+    let codec = lastDecodedCodec
+    let chroma = lastDecodedChroma
+    telemetryLock.unlock()
 
-  private func updateMicAvailabilityIfNeeded() {
-    let available = channels["mic"]?.readyState == .open
-    guard available != micAvailable else { return }
-    micAvailable = available
-    onMicAvailable?(available)
-  }
+    let deltaFrames = totalFrames >= previousDecodedFrames ? (totalFrames - previousDecodedFrames) : 0
+    previousDecodedFrames = totalFrames
 
-  func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
-    queue.async {
-      guard !self.closed, self.peer === peerConnection else { return }
-      self.channels[dataChannel.label] = dataChannel
-      dataChannel.delegate = self
-      if dataChannel.label == "audio" {
-        self.updateAudioAvailabilityIfNeeded()
-      } else if dataChannel.label == "mic" {
-        self.updateMicAvailabilityIfNeeded()
-      }
-    }
-  }
-  func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCSignalingState) {}
-  func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {}
-  func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
-  func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) {}
-  func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {}
-  func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
-  func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
-    guard dataChannel.label == "audio" || dataChannel.label == "mic" else { return }
-    queue.async {
-      guard !self.closed, self.channels[dataChannel.label] === dataChannel else { return }
-      if dataChannel.label == "audio" {
-        self.updateAudioAvailabilityIfNeeded()
-      } else if dataChannel.label == "mic" {
-        self.updateMicAvailabilityIfNeeded()
-      }
-    }
-  }
-  func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
-    if dataChannel.label == "audio" {
-      guard buffer.isBinary,
-            buffer.data.count >= ScreenAudioConstants.headerBytes,
-            buffer.data.count <= ScreenAudioConstants.maxPacketBytes else { return }
-      let data = buffer.data
-      queue.async {
-        guard !self.closed,
-              self.session.active,
-              self.audioEnabled,
-              self.channels["audio"] === dataChannel else { return }
-        self.audioPlayer.enqueue(data)
-      }
-      return
-    }
-    guard !buffer.isBinary, buffer.data.count <= 256_000 else { return }
-    let data = buffer.data
-    queue.async {
-      guard !self.closed, self.channels[dataChannel.label] === dataChannel else { return }
-      guard let message = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
-      self.onMessage?(message)
+    var stats = metrics.snapshot(seconds: elapsed)
+    #if targetEnvironment(simulator)
+    stats["presentationTimingAvailable"] = false
+    #else
+    stats["presentationTimingAvailable"] = true
+    #endif
+    stats["decodedFps"] = Double(deltaFrames) / max(0.001, elapsed)
+    stats["requestedFps"] = maxFps
+    stats["replacedFrames"] = renderer.takeReplacements()
+    stats["decoder"] = "VideoToolbox"
+    stats["transport"] = "native-udp"
+    stats["codec"] = chroma == .yuv444 ? "\(codec.label) 4:4:4" : codec.label
+    stats["chroma"] = chroma.label
+    stats["path"] = NativeScreenPath.resolve(isLan: st.isLan, isRelayed: st.isRelayed).rawValue
+    stats["relayed"] = st.isRelayed
+    if width > 0 { stats["width"] = width }
+    if height > 0 { stats["height"] = height }
+    if st.rttUs > 0 { stats["rttMs"] = Double(st.rttUs) / 1000.0 }
+    stats["nack"] = Double(st.nackRetransmits)
+    stats["fecRecovered"] = Double(st.fecRecoveredShards)
+    stats["ltrRecoveries"] = Double(st.ltrRecoveries)
+    stats["pli"] = Double(st.keyframeRecoveries)
+    if let peer = transport?.activePeerAddr() { stats["peer"] = peer }
+    stats["sender"] = senderStats
+    onStats?(stats)
+    if metrics.enabled {
+      var measured = stats
+      measured.removeValue(forKey: "trace")
+      measured["t"] = "measure"
+      measured["mode"] = "native"
+      signal(measured)
     }
   }
 }

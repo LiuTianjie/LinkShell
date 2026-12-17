@@ -41,6 +41,8 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
   private var micAvailable = false
   private var micStatus: [String: Any]?
   private var lastEmittedMicLevel: Double?
+  private var nativePath: String?
+  private var nativeRelayed: Bool?
   private var lastPictureSize: CGSize?
   private var applicationActive = true
   private var applicationBackgrounded = false
@@ -101,8 +103,8 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     backgroundColor = .black
     let center = NotificationCenter.default
     // Transient inactive overlays (Notification Center, Control Center, App Switcher peek, Face ID)
-    // only gate remote input while keeping rendering and WebRTC live. Backgrounding pauses Metal
-    // and capture while holding a short background task so brief app switches stay connected.
+    // only gate remote input while keeping rendering and native UDP transport live. Backgrounding
+    // pauses Metal and capture while holding a short background task so brief app switches stay connected.
     observers.append(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
       self?.applicationActive = false
       self?.releaseHardwareKeys()
@@ -268,10 +270,12 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     micAvailable = false
     micStatus = nil
     lastEmittedMicLevel = nil
+    nativePath = nil
+    nativeRelayed = nil
     lastPictureSize = nil
     attachmentStarted = CACurrentMediaTime()
     attachControls()
-    // Start native WebRTC signaling & ICE immediately in parallel with WebView HTML/JS load.
+    // Start native UDP signaling immediately in parallel with WebView HTML/JS load.
     connect()
   }
 
@@ -331,6 +335,12 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     }
     if let micStatus {
       payload["micStatus"] = micStatus
+    }
+    if let nativePath {
+      payload["path"] = nativePath
+    }
+    if let nativeRelayed {
+      payload["relayed"] = nativeRelayed
     }
     for (k, v) in extra { payload[k] = v }
     onState(payload)
@@ -493,7 +503,7 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     guard active, !isBackgrounded, window != nil, connection == nil, !url.isEmpty else { return }
     paused = false
     deferredFailure = nil
-    // Connection info can ask for lightweight WebRTC stats; normal playback still has
+    // Connection info can ask for lightweight native UDP stats; normal playback still has
     // neither decoder instrumentation nor drawable presentation callbacks.
     let diagnostics = URLComponents(string: url)?.queryItems?.contains { $0.name == "diagnostics" && $0.value == "1" } == true
     let metrics = ScreenMetrics(enabled: diagnostics)
@@ -556,6 +566,16 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
         self.micEnabled = false
         self.micTalking = false
         self.emitReadyState(extra: ["micPermission": "denied"])
+      }
+    }
+    connection.onPathChanged = { [weak self, weak connection] path, relayed in
+      DispatchQueue.main.async {
+        guard let self, let connection, self.connection === connection else { return }
+        let raw = path.rawValue
+        guard self.nativePath != raw || self.nativeRelayed != relayed else { return }
+        self.nativePath = raw
+        self.nativeRelayed = relayed
+        self.emitReadyState()
       }
     }
     renderer.onPicture = { [weak self, weak connection] size in
@@ -632,7 +652,7 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     deferredFailure = nil
     connection?.stop(); connection = nil
     supportsConfiguration = false; supportsPause = false; supportsPhysicalKeys = false
-    audioAvailable = false; micAvailable = false; micStatus = nil; lastEmittedMicLevel = nil; lastPictureSize = nil
+    audioAvailable = false; micAvailable = false; micStatus = nil; lastEmittedMicLevel = nil; nativePath = nil; nativeRelayed = nil; lastPictureSize = nil
     pendingMessages.removeAll(); latestStats = nil
     renderer?.stop(); renderer?.removeFromSuperview(); renderer = nil
   }

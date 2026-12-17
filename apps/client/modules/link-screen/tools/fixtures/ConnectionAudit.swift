@@ -1,8 +1,11 @@
 import UIKit
 import Network
 
-// Exercises the actual receiver against sockets that never deliver a picture. One withholds
-// config (there is no peer), the other sends config but no offer (diagnostics can run).
+// Exercises the actual native UDP ScreenConnection against loopback sockets:
+// 1) no native config (times out cleanly after 25s),
+// 2) native config without offer (emits diagnostics + times out cleanly after 25s),
+// 3) legacy WebRTC-only host (fails immediately so RN switches to WebView without stalling),
+// 4) session reuse (keeps one socket across display/width/fps changes and pause/resume).
 @main final class ConnectionAudit: UIResponder, UIApplicationDelegate {
   func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
                    options: UIScene.ConnectionOptions) -> UISceneConfiguration {
@@ -15,8 +18,10 @@ import Network
 final class ConnectionScene: UIResponder, UIWindowSceneDelegate {
   var window: UIWindow?
   private var probes: [Probe] = []
+  private var legacyProbe: LegacyHostProbe?
   private var reuse: ReuseProbe?
   private var results: [[String: Any]] = []
+  private let expectedCount = 5
 
   func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
     guard let scene = scene as? UIWindowScene else { return }
@@ -29,34 +34,117 @@ final class ConnectionScene: UIResponder, UIWindowSceneDelegate {
         DispatchQueue.main.async {
           guard let self else { return }
           self.results.append(result)
-          if self.results.count == 3 { self.writeResults() }
+          if self.results.count == self.expectedCount { self.writeResults() }
         }
       }
       probes.append(probe)
       probe.start()
     }
+    let legacy = LegacyHostProbe { [weak self] result in
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.results.append(result)
+        if self.results.count == self.expectedCount { self.writeResults() }
+      }
+    }
+    self.legacyProbe = legacy
+    legacy.start()
+
     let reuse = ReuseProbe { [weak self] result in
       DispatchQueue.main.async {
         guard let self else { return }
         self.results.append(result)
-        if self.results.count == 3 { self.writeResults() }
+        if self.results.count == self.expectedCount { self.writeResults() }
       }
     }
     self.reuse = reuse
     reuse.start()
+
+    // Live runtime check that LinkShellTransport.xcframework links and executes cleanly on iOS.
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      var cfg = NativeTransportConfigIOS()
+      cfg.bindAddr = "127.0.0.1:0"
+      cfg.advertisedIPs = ["127.0.0.1"]
+      cfg.stunServers = "off"
+      let session = NativeTransportSessionIOS(config: cfg)
+      let port = session?.localPort ?? 0
+      let st = session?.stats()
+      let ok = session != nil && port > 0 && st != nil && st?.isRelayed == false
+      session?.close()
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.results.append(["transportAbi": true, "localPort": Int(port), "passed": ok])
+        if self.results.count == self.expectedCount { self.writeResults() }
+      }
+    }
+
     DispatchQueue.main.asyncAfter(deadline: .now() + 31) { [weak self] in self?.writeResults() }
   }
 
   private func writeResults() {
-    let output: [String: Any] = ["checks": results, "passed": results.count == 3 && results.allSatisfy { $0["passed"] as? Bool == true }]
+    let output: [String: Any] = ["checks": results, "passed": results.count == expectedCount && results.allSatisfy { $0["passed"] as? Bool == true }]
     let destination = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("result.json")
     try? JSONSerialization.data(withJSONObject: output, options: [.prettyPrinted, .sortedKeys]).write(to: destination)
   }
 }
 
+/// Verifies a host that responds with legacy `{ "rtc": ... }` instead of `{ "native": ... }`
+/// triggers fast fallback without waiting 25 seconds.
+private final class LegacyHostProbe {
+  private let done: ([String: Any]) -> Void
+  private let queue = DispatchQueue(label: "screen-legacy-audit")
+  private var listener: NWListener?
+  private var sockets: [NWConnection] = []
+  private var connection: ScreenConnection?
+  private var started = 0.0
+  private var finished = false
+
+  init(done: @escaping ([String: Any]) -> Void) { self.done = done }
+
+  func start() {
+    let parameters = NWParameters.tcp
+    parameters.defaultProtocolStack.applicationProtocols.insert(NWProtocolWebSocket.Options(), at: 0)
+    do { listener = try NWListener(using: parameters, on: .any) }
+    catch { return finish(message: String(describing: error)) }
+    listener?.newConnectionHandler = { [weak self] socket in
+      guard let self else { return }
+      self.sockets.append(socket)
+      socket.stateUpdateHandler = { [weak self] state in
+        guard let self, case .ready = state else { return }
+        let context = NWConnection.ContentContext(identifier: "legacy", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
+        socket.send(content: Data(#"{"rtc":{"t":"config","iceServers":[]}}"#.utf8), contentContext: context, isComplete: true, completion: .idempotent)
+      }
+      socket.start(queue: self.queue)
+    }
+    listener?.stateUpdateHandler = { [weak self] state in
+      guard let self, case .ready = state, let port = self.listener?.port else { return }
+      DispatchQueue.main.async {
+        let metrics = ScreenMetrics()
+        let renderer = ScreenMetalView(metrics: metrics)
+        let connection = ScreenConnection(url: "http://127.0.0.1:\(port.rawValue)?token=legacy", maxFps: 60, renderer: renderer, metrics: metrics)!
+        self.connection = connection
+        self.started = ProcessInfo.processInfo.systemUptime
+        connection.onFailure = { [weak self] message in self?.queue.async { self?.finish(message: message) } }
+        connection.start()
+      }
+    }
+    listener?.start(queue: queue)
+    queue.asyncAfter(deadline: .now() + 5) { [weak self] in self?.finish(message: "legacy timeout") }
+  }
+
+  private func finish(message: String) {
+    guard !finished else { return }
+    finished = true
+    let elapsed = ProcessInfo.processInfo.systemUptime - started
+    done(["legacyFallback": true, "message": message, "seconds": elapsed, "passed": elapsed < 3.0 && message != "legacy timeout"])
+    connection?.stop()
+    sockets.forEach { $0.cancel() }
+    listener?.cancel()
+  }
+}
+
 /// The real receiver keeps one signalling socket while targets change and while a page's
-/// resume request arrives before the native visibility prop. No capture or second peer is
-/// started by this fixture; sender/receiver media identity is checked in the Mac loopback.
+/// resume request arrives before the native visibility prop.
 private final class ReuseProbe {
   private let done: ([String: Any]) -> Void
   private let queue = DispatchQueue(label: "screen-reuse-audit")
@@ -81,7 +169,7 @@ private final class ReuseProbe {
       socket.stateUpdateHandler = { [weak self] state in
         guard let self, case .ready = state else { return }
         self.send(["session": ["t": "capabilities", "version": 1, "configure": true, "pause": true]], socket)
-        self.send(["rtc": ["t": "config", "iceServers": []]], socket)
+        self.send(["native": ["t": "config", "turnServers": []]], socket)
         self.receive(socket)
       }
       socket.start(queue: self.queue)
@@ -156,6 +244,7 @@ private final class ReuseProbe {
     finished = true
     let ids = configurations.compactMap { $0["requestId"] as? Int }
     let passed = error == nil && sockets.count == 1 && ids == [1, 2, 3, 4] && hidden && !prematureResume
+      && configurations.count >= 4
       && configurations[1]["display"] as? Int == 1 && configurations[1]["width"] as? Int == 1280
       && configurations[1]["maxFps"] as? Int == 60 && configurations[2]["paused"] as? Bool == true
       && configurations[3]["paused"] as? Bool == false
@@ -193,7 +282,7 @@ private final class Probe {
         if self.config {
           let metadata = NWProtocolWebSocket.Metadata(opcode: .text)
           let context = NWConnection.ContentContext(identifier: "config", metadata: [metadata])
-          socket.send(content: Data(#"{"rtc":{"t":"config","iceServers":[]}}"#.utf8), contentContext: context, isComplete: true, completion: .idempotent)
+          socket.send(content: Data(#"{"native":{"t":"config","turnServers":[]}}"#.utf8), contentContext: context, isComplete: true, completion: .idempotent)
         }
         self.receive(socket)
       }

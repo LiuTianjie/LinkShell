@@ -84,6 +84,12 @@ if (env.LINKSHELL_LUMA_EYE !== "0") {
 }
 console.log(`LinkShell ${app.expo.version} (${platform === "ios" ? app.expo.ios.buildNumber : app.expo.android.versionCode})`);
 
+if (platform === "ios") {
+  run("node", ["scripts/build-transport-ios.mjs"]);
+} else if (platform === "android" && existsSync(join(root, "scripts/build-transport-android.mjs"))) {
+  run("node", ["scripts/build-transport-android.mjs"]);
+}
+
 run("npx", ["expo", "prebuild", "--platform", platform, "--clean"]);
 
 const outDir = join(root, "build", "release");

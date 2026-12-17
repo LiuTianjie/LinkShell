@@ -8,7 +8,7 @@ import type { ScreenMicMode, ScreenMicStatus } from "@linkshell/wire";
 import { NativeScreenPane } from "@/components/native-screen-pane";
 import { ScreenConnectionLoading } from "@/components/screen-connection-loading";
 import { ScreenMicDock } from "@/components/screen-mic-dock";
-import { nativeScreenAvailable, type ScreenState } from "../../modules/link-screen";
+import { nativeScreenAvailable, type NativeScreenPath, type ScreenState } from "../../modules/link-screen";
 import { useAccount } from "./account";
 import { useClient, useConnection, useStreamPath } from "./client";
 import { forwardPort, type Forward } from "./preview";
@@ -108,6 +108,7 @@ interface ScreenSessionContextValue {
   display: number | null;
   mode: ScreenMode;
   playback: ScreenPlaybackMode;
+  nativePath: NativeScreenPath | null;
   audio: boolean;
   audioAvailable: boolean;
   micEnabled: boolean;
@@ -198,6 +199,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const [audio, setAudioState] = useState(loadScreenAudio);
   const [match, setMatch] = useState(loadScreenMatch);
   const [nativeAudioAvailable, setNativeAudioAvailable] = useState<boolean | undefined>(undefined);
+  const [nativePath, setNativePath] = useState<NativeScreenPath | null>(null);
   const [micEnabled, setMicEnabledState] = useState(false);
   const [micMode, setMicModeState] = useState<ScreenMicMode>(loadScreenMicMode);
   const [micTalking, setMicTalkingState] = useState(false);
@@ -250,6 +252,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     pauseWatchdog.clear();
     configurable.current = null;
     setNativeAudioAvailable(undefined);
+    setNativePath(null);
     setNativeMicAvailable(undefined);
     setMicStatus(null);
     setMicEnabledState(false);
@@ -478,8 +481,8 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     if (starting.current === generation || !lease.isCurrent(generation) || !lease.getSnapshot().active) return;
     starting.current = generation;
     const via = playback === "relay" || path !== "direct" ? "relay" : "direct";
-    // Start immediately without stalling on the unrelated bulk DataChannel: screen.start is tiny JSON
-    // over the open RPC tunnel and native WebRTC opens its own direct media transport in parallel.
+    // Start immediately without stalling on unrelated bulk channels: screen.start is tiny JSON
+    // over the open RPC tunnel and the native receiver opens its own UDP + TURN media transport in parallel.
     void link.call("screen.start", {}, 20_000).then(async ({ port, token, displays }) => {
       if (!lease.isCurrent(generation)) return;
       advanceStage(generation, "receiving");
@@ -676,6 +679,10 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     if (typeof state.audioAvailable === "boolean") {
       setNativeAudioAvailable(state.audioAvailable);
     }
+    if (state.path === "lan" || state.path === "direct" || state.path === "relay") {
+      const nextPath = state.path;
+      setNativePath((previous) => (previous === nextPath ? previous : nextPath));
+    }
     if (typeof state.micAvailable === "boolean") {
       setNativeMicAvailable(state.micAvailable);
     }
@@ -717,7 +724,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const value = useMemo<ScreenSessionContextValue>(
     () => ({
       viewer, failure, preparing, connectStage, pictureReady, generation: snapshot.generation,
-      display, mode, playback, audio, audioAvailable,
+      display, mode, playback, nativePath, audio, audioAvailable,
       micEnabled, micAvailable, micStatus, micMode, micTalking, micAutoSwitch,
       match, canMatch,
       attach, detach, present, inject, focus, selectDisplay,
@@ -726,7 +733,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     }),
     [
       viewer, failure, preparing, connectStage, pictureReady, snapshot.generation,
-      display, mode, playback, audio, audioAvailable,
+      display, mode, playback, nativePath, audio, audioAvailable,
       micEnabled, micAvailable, micStatus, micMode, micTalking, micAutoSwitch,
       match, canMatch,
       attach, detach, present, inject, focus, selectDisplay,

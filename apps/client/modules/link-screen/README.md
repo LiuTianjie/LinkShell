@@ -1,9 +1,11 @@
-# Native iOS screen receiver
+# Native mobile screen receiver
 
-This local Expo module owns the WebRTC receiver, decoded-frame mailbox and Metal
-presentation. It shares one libwebrtc (M154)
-with `react-native-webrtc`. The existing host forwarder carries authenticated
-signalling; the media track remains DTLS-SRTP peer to peer.
+This local Expo module owns LinkShell's native Rust UDP + RFC 5766 TURN receiver
+(`LinkShellTransport.xcframework` on iOS, JNI `liblinkshell_transport.so` on Android),
+hardware VideoToolbox / MediaCodec decoding, decoded-frame mailbox, and Metal / Surface
+presentation. Zero `libwebrtc` or `react-native-webrtc` dependency is linked. The existing
+host forwarder carries authenticated signalling; media, compact binary input, cursor updates,
+screen audio, and virtual mic packets travel end-to-end encrypted over the native UDP/TURN transport.
 
 The host's existing viewer page owns the floating toolbar, collapsible orb,
 control-mode menu, connection/resolution popover, keyboard, shortcuts, text
@@ -38,21 +40,22 @@ its `direct` status does not prove media connectivity. The native receiver opens
 with `video=1` and its capability-limited `maxFps`. Host/Mac signalling remains necessary
 throughout the session.
 
-The module targets iOS 16.4+. It uses `WebRTC-lib 154.0.0`, the same M154 as the Mac;
-`react-native-webrtc` is patched (`patches/react-native-webrtc@124.0.8.patch`) to share it. The
-native decoder factory offers HEVC first where the device decodes it in hardware
-(`ios/HEVCDecoder.swift`, also linked into apps/mac for its loopback receiver), then H.264. FlexFEC
-is offered by the Mac, but actual negotiation, received protection packets and recovered loss
-must be validated separately; neither Mac loopback results nor WKWebView support establish
-the native receiver's capabilities.
+The module targets iOS 16.4+. It links `LinkShellTransport.xcframework` built from
+`packages/transport-rs` via `node apps/client/scripts/build-transport-ios.mjs` (invoked
+automatically by `apps/client/scripts/release.mjs` and `pnpm dev:ios`). Hardware decoding
+uses pure Apple VideoToolbox (`ios/NativeVideoDecoderIOS.swift`) supporting H.264, HEVC 4:2:0,
+and HEVC Main44410 (10-bit `x444` / 8-bit `444v` crisp desktop text), rendered on a triple-buffered
+ProMotion 120Hz Metal surface (`maximumDrawableCount = 3`, `inFlight = 2`, Catmull-Rom / Lanczos-2 /
+CAS sharpening).
 
 ```mermaid
 flowchart LR
-  track["WebRTC H.264 track"] --> decode["VideoToolbox / CVPixelBuffer"]
+  udp["Rust UDP + RFC 5766 TURN (LinkShellTransport)"] --> mailbox["Bounded 24-frame / 150ms decode mailbox"]
+  mailbox --> decode["VideoToolbox / CVPixelBuffer (420v / x444 / 444v)"]
   decode --> latest["Latest decoded-frame mailbox"]
   latest --> texture["CVMetalTextureCache"]
-  texture --> metal["Metal / display link"]
-  web["Transparent WebView: controls, gestures, cursor"] --> bridge["WebKit → Swift → input channels"]
+  texture --> metal["Metal / CAMetalDisplayLink"]
+  web["Transparent WebView: controls, gestures, cursor"] --> bridge["WebKit → Swift → compact binary input"]
 ```
 
 This module requires a native app build. With an older host missing the control bridge, or

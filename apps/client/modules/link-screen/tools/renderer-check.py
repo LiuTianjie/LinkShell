@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Check Metal submission during a main-thread stall in an owned, disposable simulator.
 
-python3 tools/renderer-check.py [--reference <git-commit>] [--json <result>]
-Requires Xcode, an installed iOS 17+ simulator runtime and the client's installed WebRTC pod.
+python3 tools/renderer-check.py [--reference <git-commit>] [--connection] [--json <result>]
+Requires Xcode and an installed iOS 17+ simulator runtime (plus LinkShellTransport.xcframework
+built by `node apps/client/scripts/build-transport-ios.mjs` when running `--connection`).
 This measures GPU submissions, not phone presentation latency or end-to-end screen latency.
 """
 
 import argparse
 import json
 import plistlib
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,11 +21,18 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, capture_output=True, text=True, **kwargs).stdout.strip()
 
 
+def find_transport_simulator_slice(module: Path):
+    xc = module / "ios/Frameworks/LinkShellTransport.xcframework"
+    if not xc.is_dir():
+        return None
+    slices = sorted(p for p in xc.glob("ios-*-simulator") if (p / "LinkShellTransport.framework").is_dir())
+    return slices[0] if slices else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference")
-    parser.add_argument("--connection", action="store_true", help="Check native timeout fallback with and without RTC config instead of renderer cadence")
-    parser.add_argument("--webrtc-framework", type=Path, help="Use an existing WebRTC.framework without generating a client iOS project")
+    parser.add_argument("--connection", action="store_true", help="Check native UDP connection timeout, legacy fallback, and session reuse instead of renderer cadence")
     parser.add_argument("--json", type=Path)
     options = parser.parse_args()
     if options.connection and options.reference:
@@ -33,16 +40,15 @@ def main():
     module = Path(__file__).resolve().parents[1]
     repo = module.parents[3]
     source = module / "ios"
-    frameworks = [path for pod in ("WebRTC-lib", "JitsiWebRTC")
-                  for path in (module.parents[1] / f"ios/Pods/{pod}/WebRTC.xcframework").glob("ios-*-simulator")]
-    framework = next((path for path in frameworks if path.is_dir()), None)
-    if options.webrtc_framework:
-        supplied = options.webrtc_framework.resolve()
-        if supplied.name != "WebRTC.framework" or not supplied.is_dir():
-            parser.error("--webrtc-framework must name an existing WebRTC.framework directory")
-        framework = supplied.parent
-    if framework is None:
-        raise RuntimeError("The client's simulator WebRTC pod is missing; install its native dependencies first.")
+
+    transport_slice = None
+    if options.connection:
+        transport_slice = find_transport_simulator_slice(module)
+        if transport_slice is None:
+            raise RuntimeError(
+                "LinkShellTransport.xcframework simulator slice is missing; run `node apps/client/scripts/build-transport-ios.mjs` first."
+            )
+
     sdk = run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-path")
     arch = run("uname", "-m")
     runtimes = json.loads(run("xcrun", "simctl", "list", "runtimes", "-j"))["runtimes"]
@@ -80,14 +86,21 @@ def main():
             (app / "Info.plist").write_bytes(plistlib.dumps(info))
             files = [*sorted((source / "Core").glob("*.swift")), source / "ScreenMetrics.swift", metal,
                      module / "tools/fixtures/RendererAudit.swift"]
+            extra_flags = []
             if options.connection:
-                files[-1:] = [source / "ScreenAudioPlayer.swift", source / "HEVCDecoder.swift", source / "ScreenDecoder.swift", source / "ScreenConnection.swift", module / "tools/fixtures/ConnectionAudit.swift"]
+                files[-1:] = [
+                    source / "ScreenAudioPlayer.swift",
+                    source / "NativeTransportBridgeIOS.swift",
+                    source / "NativeVideoDecoderIOS.swift",
+                    source / "ScreenConnection.swift",
+                    module / "tools/fixtures/ConnectionAudit.swift",
+                ]
+                extra_flags = ["-F", str(transport_slice), "-framework", "LinkShellTransport", "-framework", "Security"]
             checks = ["-D", "SCREEN_RENDER_PAUSE_CHECK"] if name == "worker" and not options.connection else []
-            run("xcrun", "--sdk", "iphonesimulator", "swiftc", "-swift-version", "5", *checks, "-target", arch + "-apple-ios16.4-simulator",
-                "-sdk", sdk, "-F", str(framework), "-framework", "WebRTC", "-Xlinker", "-rpath", "-Xlinker", "@executable_path/Frameworks",
+            run("xcrun", "--sdk", "iphonesimulator", "swiftc", "-swift-version", "5", *checks,
+                "-target", arch + "-apple-ios16.4-simulator",
+                "-sdk", sdk, *extra_flags,
                 *map(str, files), "-o", str(app / "RenderCheck"))
-            shutil.copytree(framework / "WebRTC.framework", app / "Frameworks/WebRTC.framework", symlinks=True)
-            run("codesign", "--force", "--sign", "-", str(app / "Frameworks/WebRTC.framework"))
             run("codesign", "--force", "--sign", "-", str(app))
             apps.append((name, app, bundle))
         owned = run("xcrun", "simctl", "create", "LinkShell Render Check " + work.name, device["identifier"], runtime["identifier"])
@@ -107,7 +120,7 @@ def main():
                 data = json.loads(result.read_text())
                 if options.connection:
                     results["runs"]["connection"] = data
-                    assert data["passed"], "Native timeout fallback failed: " + json.dumps(data)
+                    assert data["passed"], "Native connection audit failed: " + json.dumps(data)
                     run("xcrun", "simctl", "terminate", owned, bundle)
                     continue
                 blocked = [r["gpuSubmissions"] for r in data["rows"] if r["blocked"] and 2.1 < r["second"] < 2.55]

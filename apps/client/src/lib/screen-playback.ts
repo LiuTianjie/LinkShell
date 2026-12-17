@@ -28,10 +28,10 @@ export interface ScreenFailureResolution {
 }
 
 /**
- * Resolves the 3-layer fallback transition (`native` -> `standard` WebView WebRTC -> `relay` RPC byte relay)
+ * Resolves the 3-layer fallback transition (`native` Rust UDP + TURN -> `standard` WebView -> `relay` RPC byte relay)
  * uniformly for iOS and Android unless the screen was taken over or ended idle.
  * When a playback mode had already delivered live video (`wasLive`), prefer auto-reconnecting on that
- * same path instead of silently downgrading native WebRTC after an OS background suspension or network blip.
+ * same path instead of silently downgrading native playback after an OS background suspension or network blip.
  */
 export function resolveScreenPlaybackFailure(params: {
   failedPlayback: ScreenPlaybackMode;
@@ -117,6 +117,7 @@ export function buildScreenViewerQuery(params: {
     width: params.width,
     mode: params.mode,
   });
+  if (params.playback === "native") query.set("transport", "native");
   if (params.via === "relay" && !params.isDirectComputer) query.set("q", "low");
   if (params.playback !== "relay") query.set("fallback", "relay");
   if (params.pacing === "smooth") query.set("pacing", "smooth");
@@ -124,6 +125,21 @@ export function buildScreenViewerQuery(params: {
   if (params.match) query.set("match", params.match);
   query.set("turn", "1");
   return query;
+}
+
+/** Formats the active remote screen transport path label for mobile UI headers. */
+export function formatScreenConnectionPath(params: {
+  playback: ScreenPlaybackMode;
+  nativePath?: "lan" | "direct" | "relay" | null;
+  streamVia?: "direct" | "relay";
+  isDirectComputer: boolean;
+}): string {
+  if (params.playback === "native" && params.nativePath) {
+    if (params.nativePath === "lan") return "局域网直连";
+    if (params.nativePath === "direct") return "直连";
+    return "经中转服务器";
+  }
+  return params.streamVia === "direct" || params.isDirectComputer ? "直连" : "经网关中转";
 }
 
 /** Host WebSocket control payload toggling remote audio streaming. */
@@ -146,7 +162,7 @@ export function screenAudioBridgeInstallScript(): string {
 }
 
 /**
- * Compatibility bridge injected on iOS native WebRTC playback so older hosts (whose viewer page
+ * Compatibility bridge injected on iOS native playback so older hosts (whose viewer page
  * focused `#typing` on every mouse click and didn't report popover state to `LinkScreenView`)
  * never pop up the `#keys` toolbar on mouse clicks, never double-fire scroll/right-click events
  * handled natively by `LinkScreenView`, and keep `hardwareKeys` + `panelOpen` state in sync.

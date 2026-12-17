@@ -20,6 +20,7 @@ import { ScreenConnectionLoading } from "@/components/screen-connection-loading"
 import { Icon } from "@/components/icon";
 import { useConnection, useConnectionStatus } from "@/lib/client";
 import { SCREEN_IDLE, useScreenSession, type ScreenPageMessage, type ScreenPresentation, type ScreenViewport } from "@/lib/screen-session";
+import { formatScreenConnectionPath } from "@/lib/screen-playback";
 import { haptics } from "@/lib/haptics";
 import { type ScreenMode, loadScreenShortcuts, saveScreenShortcuts, screenShortcuts } from "@/lib/settings";
 import { type } from "@/theme/type";
@@ -61,6 +62,7 @@ export function ScreenScreen() {
     display,
     mode,
     playback,
+    nativePath,
     audio,
     audioAvailable,
     micEnabled,
@@ -292,7 +294,10 @@ export function ScreenScreen() {
               <Text style={[type.headline, { color: "#ffffff" }]}>电脑屏幕</Text>
               {viewer ? (
                 <Text numberOfLines={1} style={[type.caption, { color: "rgba(255,255,255,0.6)" }]}>
-                  {[current && viewer.displays.length > 1 ? current.name : null, streamVia === "direct" || computer.kind === "direct" ? "直连" : "经网关中转"].filter(Boolean).join(" · ")}
+                  {[
+                    current && viewer.displays.length > 1 ? current.name : null,
+                    formatScreenConnectionPath({ playback, nativePath, streamVia, isDirectComputer: computer.kind === "direct" }),
+                  ].filter(Boolean).join(" · ")}
                 </Text>
               ) : null}
             </View>

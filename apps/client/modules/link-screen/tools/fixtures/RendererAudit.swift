@@ -1,6 +1,5 @@
 import UIKit
 import CoreVideo
-import WebRTC
 
 @main final class RenderApp: UIResponder, UIApplicationDelegate {
   func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
@@ -141,11 +140,8 @@ final class RenderScene: UIResponder, UIWindowSceneDelegate {
     CVPixelBufferUnlockBaseAddress(made, [])
     counter += 1
     let timestamp = UInt32(counter * 1500)
-    let frame = RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: made), rotation: ._0,
-      timeStampNs: Int64(ProcessInfo.processInfo.systemUptime * 1e9))
-    frame.timeStamp = Int32(bitPattern: timestamp)
     metrics.decoding(timestamp); metrics.decoded(timestamp)
-    sink.read()?.renderFrame(frame)
+    sink.read()?.renderFrame(made, rotation: 0, timestamp: timestamp)
   }
 
   func sample() {
