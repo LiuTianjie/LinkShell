@@ -11,6 +11,7 @@ import {
   useDialogs,
 } from "../../primitives";
 import { MarkdownView } from "../session/MarkdownView";
+import { ImageLightboxDialog, type LightboxImage } from "../session/ImageLightboxDialog";
 import { useInspectorI18n } from "./i18n-inspector";
 import {
   consumeSideChatRequest,
@@ -54,6 +55,8 @@ export function SideChatTabPanel({
   );
   const { draft, setDraft, clearSubmitted } = useSideChatDraft(computerKey, sessionId);
   const [asking, setAsking] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
+  const openImage = useCallback((src: string, alt: string) => setLightboxImage({ src, alt }), []);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const focusFrameRef = useRef(0);
   const pendingRequest = usePendingSideChatRequest(computerKey, sessionId);
@@ -190,6 +193,7 @@ export function SideChatTabPanel({
                         computerKey={computerKey}
                         sessionId={sessionId}
                         cwd={cwd}
+                        onOpenImage={openImage}
                       />
                     </div>
                   )}
@@ -345,6 +349,10 @@ export function SideChatTabPanel({
           )}
         </div>
       </form>
+      <ImageLightboxDialog
+        image={lightboxImage}
+        onClose={() => setLightboxImage(null)}
+      />
     </div>
   );
 }

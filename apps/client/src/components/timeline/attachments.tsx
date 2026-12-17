@@ -4,7 +4,7 @@ import { Image } from "expo-image";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { File, Paths } from "expo-file-system";
 import { Buffer } from "buffer";
-import { ActivityIndicator, Modal, Pressable, StatusBar, StyleSheet, View } from "react-native";
+import { ActivityIndicator, Alert, Modal, Pressable, StatusBar, StyleSheet, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dimensions";
 import { Gesture, GestureDetector, GestureHandlerRootView } from "react-native-gesture-handler";
@@ -19,9 +19,11 @@ import { useContentWidth } from "@/lib/content-width";
 import { baseName } from "@/lib/format";
 import { fileTarget, openFile, openLink, useLinkBase } from "@/lib/links";
 import { haptics } from "@/lib/haptics";
+import { copyImageUriToClipboard, saveImageUriToPhotos, shareImageUri } from "@/lib/image-clipboard";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
-import { Icon } from "../icon";
+import { OwnedFloatingMenu, type FloatingMenuHandle } from "../app-menu";
+import { Icon, type IconProps } from "../icon";
 import { PressableFeedback } from "../pressable-feedback";
 import { useTimelineSession } from "./context";
 
@@ -148,8 +150,7 @@ export function useImage(block: ImageBlock | AudioBlock): LoadedImage {
 }
 
 /** Pinch, pan and double-tap zoom; a downward swipe at 1× dismisses. */
-function ZoomableImage({ block, onClose, width, height }: { block: ImageBlock; onClose: () => void; width: number; height: number }) {
-  const image = useImage(block);
+function ZoomableImage({ image, onClose, width, height }: { image: LoadedImage; onClose: () => void; width: number; height: number }) {
   const scale = useSharedValue(1);
   const savedScale = useSharedValue(1);
   const x = useSharedValue(0);
@@ -257,47 +258,191 @@ function ZoomableImage({ block, onClose, width, height }: { block: ImageBlock; o
 }
 
 /** Its own tap gesture: RN touchables don't reliably get touches beside the zoom gestures. */
-function CloseButton({ top, right, onClose }: { top: number; right: number; onClose: () => void }) {
+function ViewerControlButton({
+  icon,
+  label,
+  color = "#ffffff",
+  busy = false,
+  onPress,
+}: {
+  icon: Pick<IconProps, "sf" | "md">;
+  label: string;
+  color?: string;
+  busy?: boolean;
+  onPress: () => void;
+}) {
   const tap = Gesture.Tap()
-    .hitSlop(12)
+    .enabled(!busy)
+    .hitSlop(8)
     .onEnd(() => {
-      runOnJS(onClose)();
+      runOnJS(onPress)();
     });
   return (
     <GestureDetector gesture={tap}>
       <View
         accessible
         accessibilityRole="button"
-        accessibilityLabel="关闭"
-        onAccessibilityTap={onClose}
+        accessibilityLabel={label}
+        accessibilityState={{ busy }}
+        onAccessibilityTap={busy ? undefined : onPress}
         style={{
-          position: "absolute",
-          top,
-          right,
           width: 44,
           height: 44,
           borderRadius: 22,
           backgroundColor: "rgba(255,255,255,0.16)",
           alignItems: "center",
           justifyContent: "center",
+          opacity: busy ? 0.65 : 1,
         }}
       >
-        <Icon sf="xmark" md="close" size={15} color="#ffffff" weight="semibold" />
+        {busy ? (
+          <ActivityIndicator size="small" color="#ffffff" />
+        ) : (
+          <Icon sf={icon.sf} md={icon.md} size={16} color={color} weight="semibold" />
+        )}
       </View>
     </GestureDetector>
   );
 }
+
+const IMAGE_MENU_ACTIONS = [
+  { id: "copy", title: "复制图片", image: "doc.on.doc" },
+  { id: "save", title: "保存到相册", image: "square.and.arrow.down" },
+  { id: "share", title: "分享图片", image: "square.and.arrow.up" },
+];
 
 function ViewerContent({ block, onClose }: { block: ImageBlock; onClose: () => void }) {
   const fallback = useSafeAreaInsets();
   const window = useWindowDimensions();
   const geometry = useLayoutGeometry();
   const insets = safeContentInsets(geometry.metrics, fallback);
+  const image = useImage(block);
+  const [busyAction, setBusyAction] = useState<"copy" | "save" | "share" | null>(null);
+  const [doneAction, setDoneAction] = useState<"copy" | "save" | null>(null);
+  const [toast, setToast] = useState<{ text: string; tone: "ok" | "error" } | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const doneTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+      if (doneTimer.current) clearTimeout(doneTimer.current);
+    },
+    [],
+  );
+
+  const showToast = useCallback((text: string, tone: "ok" | "error") => {
+    setToast({ text, tone });
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => {
+      setToast(null);
+      toastTimer.current = null;
+    }, tone === "error" ? 2400 : 1600);
+  }, []);
+
+  const markDone = useCallback((action: "copy" | "save") => {
+    setDoneAction(action);
+    if (doneTimer.current) clearTimeout(doneTimer.current);
+    doneTimer.current = setTimeout(() => {
+      setDoneAction(null);
+      doneTimer.current = null;
+    }, 1600);
+  }, []);
+
+  const runAction = useCallback(
+    async (action: "copy" | "save" | "share") => {
+      if (!image.uri || busyAction) return;
+      setBusyAction(action);
+      try {
+        if (action === "copy") {
+          await copyImageUriToClipboard(image.uri, block.mimeType);
+          haptics.success();
+          markDone("copy");
+          showToast("已复制图片", "ok");
+        } else if (action === "save") {
+          await saveImageUriToPhotos(image.uri, block.mimeType);
+          haptics.success();
+          markDone("save");
+          showToast("已保存到相册", "ok");
+        } else {
+          await shareImageUri(image.uri, block.mimeType);
+        }
+      } catch (reason) {
+        haptics.error();
+        const message = reason instanceof Error && reason.message ? reason.message : "操作失败，请重试";
+        showToast(message, "error");
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [block.mimeType, busyAction, image.uri, markDone, showToast],
+  );
+
   return (
     <GestureHandlerRootView onLayout={geometry.onLayout} style={{ flex: 1 }}>
       <LayoutProbe revision={geometry.revision} onMetrics={geometry.onMetrics} />
-      <ZoomableImage block={block} onClose={onClose} width={geometry.frame.width || window.width} height={geometry.frame.height || window.height} />
-      <CloseButton top={insets.top + 8} right={insets.right + 16} onClose={onClose} />
+      <ZoomableImage image={image} onClose={onClose} width={geometry.frame.width || window.width} height={geometry.frame.height || window.height} />
+      <View
+        style={{
+          position: "absolute",
+          top: insets.top + 8,
+          right: insets.right + 16,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 10,
+        }}
+      >
+        {image.uri ? (
+          <>
+            <ViewerControlButton
+              icon={doneAction === "copy" ? { sf: "checkmark", md: "check" } : { sf: "doc.on.doc", md: "content_copy" }}
+              label="复制图片"
+              color={doneAction === "copy" ? "#4ade80" : "#ffffff"}
+              busy={busyAction === "copy"}
+              onPress={() => void runAction("copy")}
+            />
+            <ViewerControlButton
+              icon={doneAction === "save" ? { sf: "checkmark", md: "check" } : { sf: "square.and.arrow.down", md: "file_download" }}
+              label="保存到相册"
+              color={doneAction === "save" ? "#4ade80" : "#ffffff"}
+              busy={busyAction === "save"}
+              onPress={() => void runAction("save")}
+            />
+            <ViewerControlButton
+              icon={{ sf: "square.and.arrow.up", md: "share" }}
+              label="分享图片"
+              busy={busyAction === "share"}
+              onPress={() => void runAction("share")}
+            />
+          </>
+        ) : null}
+        <ViewerControlButton icon={{ sf: "xmark", md: "close" }} label="关闭" onPress={onClose} />
+      </View>
+      {toast ? (
+        <View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            left: 24,
+            right: 24,
+            bottom: insets.bottom + 28,
+            alignItems: "center",
+          }}
+        >
+          <View
+            style={{
+              paddingHorizontal: 14,
+              paddingVertical: 8,
+              borderRadius: 999,
+              backgroundColor: toast.tone === "error" ? "rgba(180,35,24,0.88)" : "rgba(24,25,30,0.84)",
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: "rgba(255,255,255,0.16)",
+            }}
+          >
+            <Text style={[type.footnote, { color: "#ffffff", fontWeight: "500" }]}>{toast.text}</Text>
+          </View>
+        </View>
+      ) : null}
     </GestureHandlerRootView>
   );
 }
@@ -332,70 +477,147 @@ export const ImageThumb = memo(function ImageThumb({
   const image = useImage(block);
   const [decodeFailedUri, setDecodeFailedUri] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [badgeText, setBadgeText] = useState<string | null>(null);
+  const badgeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const menuRef = useRef<FloatingMenuHandle>(null);
   const failed = image.failed || (Boolean(image.uri) && decodeFailedUri === image.uri);
   const frame = typeof size === "number" ? { width: size, height: size } : size;
   useEffect(() => {
     if (failed) onError?.(image.errorMessage);
   }, [failed, image.errorMessage, onError]);
+  useEffect(
+    () => () => {
+      if (badgeTimer.current) clearTimeout(badgeTimer.current);
+    },
+    [],
+  );
+
+  const flashBadge = useCallback((label: string) => {
+    setBadgeText(label);
+    if (badgeTimer.current) clearTimeout(badgeTimer.current);
+    badgeTimer.current = setTimeout(() => {
+      setBadgeText(null);
+      badgeTimer.current = null;
+    }, 1400);
+  }, []);
+
+  const handleMenuAction = useCallback(
+    async (actionId: string) => {
+      if (!image.uri) return;
+      try {
+        if (actionId === "copy") {
+          await copyImageUriToClipboard(image.uri, block.mimeType);
+          haptics.success();
+          flashBadge("已复制");
+        } else if (actionId === "save") {
+          await saveImageUriToPhotos(image.uri, block.mimeType);
+          haptics.success();
+          flashBadge("已保存");
+        } else if (actionId === "share") {
+          await shareImageUri(image.uri, block.mimeType);
+        }
+      } catch (reason) {
+        haptics.error();
+        const message = reason instanceof Error && reason.message ? reason.message : "操作失败，请重试";
+        Alert.alert(actionId === "copy" ? "无法复制图片" : actionId === "save" ? "无法保存图片" : "无法分享图片", message);
+      }
+    },
+    [block.mimeType, flashBadge, image.uri],
+  );
+
   return (
     <>
-      <PressableFeedback
-        feedback="button"
-        onPress={() => {
-          haptics.selection();
-          // The viewer loads the picture itself, so it opens on one that isn't here yet.
-          if (failed) {
-            setDecodeFailedUri(null);
-            setReloadNonce((value) => value + 1);
-            image.retry();
-          } else {
-            setOpen(true);
-          }
-        }}
-        accessibilityRole="imagebutton"
-        accessibilityLabel={failed ? "图片加载失败，点按重试" : accessibilityLabel || "查看图片"}
+      <OwnedFloatingMenu
+        handle={menuRef}
+        actions={IMAGE_MENU_ACTIONS}
+        onPressAction={({ nativeEvent }) => void handleMenuAction(nativeEvent.event)}
       >
-        <View
-          style={{
-            ...frame,
-            borderRadius: radius.control,
-            borderCurve: "continuous",
-            overflow: "hidden",
-            backgroundColor: colors.fill,
-            alignItems: "center",
-            justifyContent: "center",
+        <PressableFeedback
+          feedback="button"
+          onPress={() => {
+            haptics.selection();
+            // The viewer loads the picture itself, so it opens on one that isn't here yet.
+            if (failed) {
+              setDecodeFailedUri(null);
+              setReloadNonce((value) => value + 1);
+              image.retry();
+            } else {
+              setOpen(true);
+            }
           }}
+          onLongPress={
+            image.uri && !failed
+              ? () => {
+                  menuRef.current?.open();
+                }
+              : undefined
+          }
+          accessibilityRole="imagebutton"
+          accessibilityLabel={failed ? "图片加载失败，点按重试" : accessibilityLabel || "查看图片"}
+          accessibilityHint={failed ? undefined : "长按可复制或保存图片"}
         >
-          {image.uri && !failed ? (
-            <Image
-              key={reloadNonce}
-              source={{ uri: image.uri }}
-              style={frame}
-              contentFit={contentFit}
-              autoplay
-              transition={image.cached ? 0 : 120}
-              onLoad={
-                onRatio
-                  ? (event) => {
-                      const { width: w, height: h } = event.source;
-                      if (w > 0 && h > 0) onRatio(w / h);
-                    }
-                  : undefined
-              }
-              onError={() => {
-                if (image.uri) setDecodeFailedUri(image.uri);
-              }}
-            />
-          ) : failed ? (
-            <View style={{ alignItems: "center", gap: 4, paddingHorizontal: 6 }}>
-              <Icon sf="arrow.clockwise" md="refresh" size={15} color={colors.secondaryLabel} />
-              <Text style={[type.caption, { color: colors.secondaryLabel, textAlign: "center" }]}>加载失败，点按重试</Text>
-            </View>
-          ) : (
-            <ActivityIndicator size="small" color={colors.tertiaryLabel} />
-          )}
-        </View>
-      </PressableFeedback>
+          <View
+            style={{
+              ...frame,
+              borderRadius: radius.control,
+              borderCurve: "continuous",
+              overflow: "hidden",
+              backgroundColor: colors.fill,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            {image.uri && !failed ? (
+              <Image
+                key={reloadNonce}
+                source={{ uri: image.uri }}
+                style={frame}
+                contentFit={contentFit}
+                autoplay
+                transition={image.cached ? 0 : 120}
+                onLoad={
+                  onRatio
+                    ? (event) => {
+                        const { width: w, height: h } = event.source;
+                        if (w > 0 && h > 0) onRatio(w / h);
+                      }
+                    : undefined
+                }
+                onError={() => {
+                  if (image.uri) setDecodeFailedUri(image.uri);
+                }}
+              />
+            ) : failed ? (
+              <View style={{ alignItems: "center", gap: 4, paddingHorizontal: 6 }}>
+                <Icon sf="arrow.clockwise" md="refresh" size={15} color={colors.secondaryLabel} />
+                <Text style={[type.caption, { color: colors.secondaryLabel, textAlign: "center" }]}>加载失败，点按重试</Text>
+              </View>
+            ) : (
+              <ActivityIndicator size="small" color={colors.tertiaryLabel} />
+            )}
+            {badgeText ? (
+              <View
+                pointerEvents="none"
+                style={{
+                  position: "absolute",
+                  top: 6,
+                  right: 6,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderRadius: 999,
+                  backgroundColor: "rgba(24,25,30,0.82)",
+                }}
+              >
+                <Icon sf="checkmark" md="check" size={11} color="#4ade80" weight="bold" />
+                <Text style={[type.caption, { color: "#ffffff", fontWeight: "600" }]}>{badgeText}</Text>
+              </View>
+            ) : null}
+          </View>
+        </PressableFeedback>
+      </OwnedFloatingMenu>
       {open ? <Viewer block={block} onClose={() => setOpen(false)} /> : null}
     </>
   );

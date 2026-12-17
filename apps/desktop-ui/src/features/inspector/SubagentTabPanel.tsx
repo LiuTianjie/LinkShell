@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type JSX } from "react";
+import { useCallback, useEffect, useMemo, useState, type JSX } from "react";
 import {
   subagentKey,
   userMessageText,
@@ -9,6 +9,7 @@ import type { SubagentInfo } from "@linkshell/wire";
 import { DesktopIcon, SubagentGlyph } from "../../icons";
 import { Badge, Button, CollapsibleLog, useDialogs } from "../../primitives";
 import { MarkdownView } from "../session/MarkdownView";
+import { ImageLightboxDialog, type LightboxImage } from "../session/ImageLightboxDialog";
 import { useInspectorI18n } from "./i18n-inspector";
 import type { InspectorSessionActions } from "./use-inspector-connection";
 
@@ -26,7 +27,12 @@ export interface SubagentTabPanelProps {
 
 function renderSubagentTimelineItem(
   item: TimelineItem,
-  ctx: { computerKey?: string; sessionId?: string; cwd?: string },
+  ctx: {
+    computerKey?: string;
+    sessionId?: string;
+    cwd?: string;
+    onOpenImage?: (src: string, alt: string) => void;
+  },
 ): JSX.Element | null {
   if (item.kind === "user") {
     const text = userMessageText(item.blocks).trim();
@@ -47,6 +53,7 @@ function renderSubagentTimelineItem(
           computerKey={ctx.computerKey}
           sessionId={ctx.sessionId}
           cwd={ctx.cwd}
+          onOpenImage={ctx.onOpenImage}
         />
       </div>
     );
@@ -140,6 +147,8 @@ export function SubagentTabPanel({
   const { ti } = useInspectorI18n();
   const dialogs = useDialogs();
   const [cancelling, setCancelling] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
+  const openImage = useCallback((src: string, alt: string) => setLightboxImage({ src, alt }), []);
 
   useEffect(() => {
     if (!sessionId || !toolCallId || !actions) return undefined;
@@ -230,10 +239,15 @@ export function SubagentTabPanel({
     return items
       .filter((it) => !(it.kind === "tool" && it.id === toolCallId))
       .map((it) =>
-        renderSubagentTimelineItem(it, { computerKey, sessionId, cwd }),
+        renderSubagentTimelineItem(it, {
+          computerKey,
+          sessionId,
+          cwd,
+          onOpenImage: openImage,
+        }),
       )
       .filter((node): node is JSX.Element => node !== null);
-  }, [liveSubView?.items, toolCallId, computerKey, sessionId, cwd]);
+  }, [liveSubView?.items, toolCallId, computerKey, sessionId, cwd, openImage]);
 
   return (
     <div
@@ -289,6 +303,10 @@ export function SubagentTabPanel({
           </div>
         )}
       </div>
+      <ImageLightboxDialog
+        image={lightboxImage}
+        onClose={() => setLightboxImage(null)}
+      />
     </div>
   );
 }

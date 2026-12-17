@@ -15,9 +15,11 @@ const observed = { menu: undefined };
 let count = 0;
 const contexts = [];
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const html = `<!doctype html><meta charset="utf-8"><style>body{margin:20px}textarea,input,p,button{display:block;margin:16px;width:400px;height:44px}</style>
+const SAMPLE_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+const html = `<!doctype html><meta charset="utf-8"><style>body{margin:20px}textarea,input,p,button{display:block;margin:16px;width:400px;height:44px}img{display:block;margin:16px;width:64px;height:64px}</style>
 <p id="text">Copyable conversation text</p><textarea id="editable">editable original</textarea>
 <textarea id="readonly" readonly>readonly original</textarea><input id="password" type="password" value="fixture-password">
+<img id="picture" src="${SAMPLE_PNG}" alt="fixture image">
 <button id="product">Product row</button><iframe sandbox="allow-scripts" src="http://localhost:PORT/preview"></iframe>
 <script>document.querySelector('#product').oncontextmenu=event=>{event.preventDefault();window.productHandled=true;};</script>`;
 
@@ -90,6 +92,23 @@ app.whenReady().then(async () => {
   const before = await open("product", false);
   assert.equal(count, before, "product menu must not also open the editing menu");
   assert.equal(await run("window.productHandled"), true);
+  await run(`new Promise((resolve) => {
+    const img = document.getElementById("picture");
+    if (img.complete && img.naturalWidth > 0) return resolve();
+    img.onload = () => resolve();
+  })`);
+  const copiedAt = [];
+  const origCopyImageAt = window.webContents.copyImageAt.bind(window.webContents);
+  window.webContents.copyImageAt = (x, y) => { copiedAt.push({ x, y }); };
+  await open("picture", false);
+  const copyImageItem = observed.menu?.items.find((entry) => entry.label === "复制图片");
+  assert.ok(copyImageItem, "right-clicking an image shows Copy Image");
+  assert.equal(copyImageItem.enabled, true, "Copy Image is enabled for loaded image");
+  assert.equal(item("cut"), undefined, "standalone image menu omits editing-only Cut");
+  copyImageItem.click();
+  assert.equal(copiedAt.length, 1, "clicking Copy Image calls webContents.copyImageAt");
+  assert.ok(copiedAt[0].x > 0 && copiedAt[0].y > 0, "copyImageAt receives valid click coordinates");
+  window.webContents.copyImageAt = origCopyImageAt;
   const frame = window.webContents.mainFrame.frames.find((entry) => entry.url.includes("/preview"));
   assert.ok(frame, "isolated preview loaded");
   assert.equal(await frame.executeJavaScript("typeof window.linkshellDesktop"), "undefined");

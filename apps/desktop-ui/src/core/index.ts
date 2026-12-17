@@ -13,6 +13,7 @@ export * from "./session-actions";
 export * from "./agent-models";
 export * from "./composer-draft";
 export * from "./attachments";
+export * from "./image-clipboard";
 export * from "./markdown-shiki";
 export * from "./markdown-math";
 export * from "./line-diff";

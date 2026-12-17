@@ -244,11 +244,13 @@ export const Dialog = forwardRef<HTMLDialogElement, DialogProps>(
 export interface DialogHeaderProps extends HTMLAttributes<HTMLDivElement> {
   onClose?: () => void;
   closeLabel?: string;
+  actions?: ReactNode;
 }
 
 export function DialogHeader({
   onClose,
   closeLabel,
+  actions,
   className,
   children,
   ...props
@@ -257,15 +259,20 @@ export function DialogHeader({
   return (
     <div className={cn("ls-dialog__header", className)} {...props}>
       <div className="ls-dialog__header-main">{children}</div>
-      {onClose ? (
-        <IconButton
-          icon="close"
-          label={closeLabel ?? labels.close}
-          size="icon-sm"
-          variant="ghost"
-          className="ls-dialog__close"
-          onClick={onClose}
-        />
+      {actions || onClose ? (
+        <div className="ls-dialog__header-actions">
+          {actions}
+          {onClose ? (
+            <IconButton
+              icon="close"
+              label={closeLabel ?? labels.close}
+              size="icon-sm"
+              variant="ghost"
+              className="ls-dialog__close"
+              onClick={onClose}
+            />
+          ) : null}
+        </div>
       ) : null}
     </div>
   );

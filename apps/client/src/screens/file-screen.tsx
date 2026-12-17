@@ -32,6 +32,7 @@ import { describeActionError } from "@/lib/locale";
 import { useConnection, useClient } from "@/lib/client";
 import { baseName, fileSize, relativeTime, shortPath } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
+import { copyImageUriToClipboard } from "@/lib/image-clipboard";
 import { LinkBase } from "@/lib/links";
 import { colors } from "@/theme/colors";
 import { mono, type } from "@/theme/type";
@@ -519,6 +520,24 @@ export function FileContent({
         ]
       : []),
     ...(file?.kind === "text" && !file.truncated ? [{ title: "AI 编辑建议", icon: { sf: "pencil" as const, md: "edit" as const }, onPress: () => setEditing(true) }] : []),
+    ...(file?.kind === "image" && file.data && showSvgImage && svgSourceText === undefined
+      ? [
+          {
+            title: "复制图片",
+            icon: { sf: "doc.on.doc", md: "content_copy" } as const,
+            onPress: () => {
+              const uri = `data:${file.mimeType ?? "image/png"};base64,${file.data}`;
+              void copyImageUriToClipboard(uri, file.mimeType).then(
+                () => haptics.success(),
+                (reason: unknown) => {
+                  haptics.error();
+                  Alert.alert("无法复制图片", reason instanceof Error && reason.message ? reason.message : "请重试");
+                },
+              );
+            },
+          },
+        ]
+      : []),
     ...(sourceText !== undefined
       ? [
           {

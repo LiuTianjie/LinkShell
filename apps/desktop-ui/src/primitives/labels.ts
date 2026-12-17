@@ -16,6 +16,9 @@ export interface PrimitiveLabels {
   promptHint: string;
   copy: string;
   copied: string;
+  copyImage: string;
+  copyFailed: string;
+  image: string;
   select: string;
   filter: string;
   noMatches: string;
@@ -39,6 +42,9 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     promptHint: "填写后确认，取消不会修改。",
     copy: "复制",
     copied: "已复制",
+    copyImage: "复制图片",
+    copyFailed: "复制失败",
+    image: "图片",
     select: "选择",
     filter: "筛选",
     noMatches: "无匹配结果",
@@ -58,6 +64,9 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     promptHint: "Confirm to apply; cancelling changes nothing.",
     copy: "Copy",
     copied: "Copied",
+    copyImage: "Copy image",
+    copyFailed: "Copy failed",
+    image: "Image",
     select: "Select",
     filter: "Filter",
     noMatches: "No matches",
@@ -77,6 +86,9 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     promptHint: "入力して確定します。キャンセルしても変更されません。",
     copy: "コピー",
     copied: "コピーしました",
+    copyImage: "画像をコピー",
+    copyFailed: "コピー失敗",
+    image: "画像",
     select: "選択",
     filter: "絞り込み",
     noMatches: "一致する項目がありません",

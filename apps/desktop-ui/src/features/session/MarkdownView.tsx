@@ -5,6 +5,7 @@ import {
   memo,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactElement,
   type ReactNode,
@@ -24,6 +25,7 @@ import {
   type MathPluginBundle,
 } from "@/core";
 import { CopyButton } from "@/primitives";
+import { CopyImageButton } from "./ImageLightboxDialog";
 import {
   basenameOfPath,
   formatFileTargetTooltip,
@@ -176,6 +178,7 @@ export function MarkdownImage({
       ? `${resolvedConnection.computer.key}\0${hostTarget.path}`
       : undefined;
 
+  const imgRef = useRef<HTMLImageElement | null>(null);
   const [resolvedSrc, setResolvedSrc] = useState<string | undefined>(() =>
     isDirect ? cleanSrc : cacheKey ? desktopHostImageCache.peek(cacheKey) : undefined,
   );
@@ -224,27 +227,35 @@ export function MarkdownImage({
 
   if (resolvedSrc && !failedMessage) {
     return (
-      <img
-        className="ls-md-image"
-        src={resolvedSrc}
-        alt={label}
-        loading="lazy"
-        referrerPolicy="no-referrer"
-        data-zoomable={onOpenImage ? "true" : undefined}
-        onClick={
-          onOpenImage
-            ? (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                onOpenImage(resolvedSrc, label);
-              }
-            : undefined
-        }
-        onError={() => {
-          setResolvedSrc(undefined);
-          setFailedMessage("图片加载失败");
-        }}
-      />
+      <span className="ls-md-image-wrap">
+        <img
+          ref={imgRef}
+          className="ls-md-image"
+          src={resolvedSrc}
+          alt={label}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          data-zoomable={onOpenImage ? "true" : undefined}
+          onClick={
+            onOpenImage
+              ? (event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onOpenImage(resolvedSrc, label);
+                }
+              : undefined
+          }
+          onError={() => {
+            setResolvedSrc(undefined);
+            setFailedMessage("图片加载失败");
+          }}
+        />
+        <CopyImageButton
+          src={resolvedSrc}
+          imgRef={imgRef}
+          className="ls-image-copy-btn"
+        />
+      </span>
     );
   }
 

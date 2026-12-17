@@ -64,16 +64,13 @@ import {
   Button,
   CollapsibleLog,
   CopyButton,
-  Dialog,
-  DialogBody,
-  DialogHeader,
-  DialogTitle,
   IconButton,
   StatusDot,
   Tooltip,
 } from "@/primitives";
 import { ApprovalCard, AsyncQuestionsBar } from "./ApprovalQuestionCards";
 import { DiffBlock, DiffStatBadge } from "./DiffBlock";
+import { CopyImageButton, ImageLightboxDialog } from "./ImageLightboxDialog";
 import { MarkdownView, desktopHostImageCache } from "./MarkdownView";
 import { openSubagentInInspector, useInspectorTabs } from "../inspector";
 import { SelectionActions } from "./SelectionActions";
@@ -622,24 +619,10 @@ export function TimelineView({
       />
 
       {/* Lightbox dialog for message / tool images */}
-      <Dialog
-        open={Boolean(lightboxImage)}
-        onOpenChange={(open) => {
-          if (!open) setLightboxImage(null);
-        }}
-        size="lg"
-      >
-        <DialogHeader>
-          <DialogTitle>{lightboxImage?.alt || copy.imageLabel}</DialogTitle>
-        </DialogHeader>
-        <DialogBody>
-          {lightboxImage && (
-            <div className="ls-lightbox-frame">
-              <img src={lightboxImage.src} alt={lightboxImage.alt} />
-            </div>
-          )}
-        </DialogBody>
-      </Dialog>
+      <ImageLightboxDialog
+        image={lightboxImage}
+        onClose={() => setLightboxImage(null)}
+      />
     </>
   );
 }
@@ -841,6 +824,7 @@ const TimelineItemRow = memo(function TimelineItemRow({
           sessionId={sessionId}
           cwd={cwd}
           searchQuery={searchQuery}
+          onOpenImage={onOpenImage}
         />
       )}
       {item.kind === "notice" && (
@@ -1034,6 +1018,7 @@ function SessionImageThumb({
   onOpen: (src: string, alt: string) => void;
 }) {
   const copy = useSessionCopy();
+  const imgRef = useRef<HTMLImageElement | null>(null);
   const inlineSrc = block.data
     ? `data:${block.mimeType || "image/png"};base64,${block.data}`
     : undefined;
@@ -1130,16 +1115,24 @@ function SessionImageThumb({
   }
 
   return (
-    <img
-      src={resolvedSrc}
-      alt={copy.attachedImage}
-      className="ls-user-image-thumb"
-      onClick={() => onOpen(resolvedSrc, copy.attachedImage)}
-      onError={() => {
-        setResolvedSrc(undefined);
-        setFailed(true);
-      }}
-    />
+    <span className="ls-user-image-wrap">
+      <img
+        ref={imgRef}
+        src={resolvedSrc}
+        alt={copy.attachedImage}
+        className="ls-user-image-thumb"
+        onClick={() => onOpen(resolvedSrc, copy.attachedImage)}
+        onError={() => {
+          setResolvedSrc(undefined);
+          setFailed(true);
+        }}
+      />
+      <CopyImageButton
+        src={resolvedSrc}
+        imgRef={imgRef}
+        className="ls-image-copy-btn"
+      />
+    </span>
   );
 }
 
@@ -1285,6 +1278,7 @@ function ToolCallRow({
         cwd={cwd}
         searchQuery={searchQuery}
         open={wrapUpOpen}
+        onOpenImage={onOpenImage}
       />
     );
   }
@@ -1590,12 +1584,14 @@ function PlanTurnCard({
   sessionId,
   cwd,
   searchQuery,
+  onOpenImage,
 }: {
   item: Extract<TimelineItem, { kind: "plan" }>;
   connection: Connection;
   sessionId: string;
   cwd: string;
   searchQuery: string;
+  onOpenImage: (src: string, alt: string) => void;
 }) {
   const copy = useSessionCopy();
   const completedCount = item.entries.filter((e) => e.status === "completed").length;
@@ -1643,6 +1639,7 @@ function PlanTurnCard({
             sessionId={sessionId}
             cwd={cwd}
             searchQuery={searchQuery}
+            onOpenImage={onOpenImage}
           />
         </div>
       )}
@@ -1658,6 +1655,7 @@ function WrapUpTurnCard({
   cwd,
   searchQuery,
   open,
+  onOpenImage,
 }: {
   item: ToolItem;
   connection: Connection;
@@ -1665,6 +1663,7 @@ function WrapUpTurnCard({
   cwd: string;
   searchQuery: string;
   open: boolean;
+  onOpenImage: (src: string, alt: string) => void;
 }) {
   const { locale } = useI18n();
   const copy = useSessionCopy();
@@ -1714,6 +1713,7 @@ function WrapUpTurnCard({
             sessionId={sessionId}
             cwd={cwd}
             searchQuery={searchQuery}
+            onOpenImage={onOpenImage}
           />
         )}
         {wrap.ask && <div className="ls-wrap-up-ask">{wrap.ask}</div>}

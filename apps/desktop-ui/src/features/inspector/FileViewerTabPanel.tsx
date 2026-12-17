@@ -56,10 +56,6 @@ import {
   Badge,
   Button,
   CopyButton,
-  Dialog,
-  DialogBody,
-  DialogHeader,
-  DialogTitle,
   EmptyState,
   IconButton,
   Menu,
@@ -91,6 +87,7 @@ import {
   resolveFileHrefTarget,
 } from "../session/session-helpers";
 import { MarkdownImage } from "../session/MarkdownView";
+import { CopyImageButton, ImageLightboxDialog } from "../session/ImageLightboxDialog";
 
 function safeMarkdownUrlTransform(url: string): string {
   const trimmed = url.trim();
@@ -2003,11 +2000,17 @@ export function FileViewerTabPanel({
           />
         ) : showImagePreview && loadedFile.data ? (
           <div className="inspector-panel-scroll">
-            <img
-              src={`data:${loadedFile.mimeType ?? "image/png"};base64,${loadedFile.data}`}
-              alt={loadedFile.path}
-              className="inspector-file-image"
-            />
+            <div className="inspector-file-image-wrap">
+              <img
+                src={`data:${loadedFile.mimeType ?? "image/png"};base64,${loadedFile.data}`}
+                alt={loadedFile.path}
+                className="inspector-file-image"
+              />
+              <CopyImageButton
+                src={`data:${loadedFile.mimeType ?? "image/png"};base64,${loadedFile.data}`}
+                className="ls-image-copy-btn"
+              />
+            </div>
           </div>
         ) : loadedFile.kind === "binary" ? (
           <EmptyState
@@ -2207,24 +2210,10 @@ export function FileViewerTabPanel({
             >
               {previewMarkdown ?? ""}
             </ReactMarkdown>
-            <Dialog
-              open={Boolean(lightboxImage)}
-              onOpenChange={(open) => {
-                if (!open) setLightboxImage(null);
-              }}
-              size="lg"
-            >
-              <DialogHeader>
-                <DialogTitle>{lightboxImage?.alt || "图片"}</DialogTitle>
-              </DialogHeader>
-              <DialogBody>
-                {lightboxImage && (
-                  <div className="ls-lightbox-frame">
-                    <img src={lightboxImage.src} alt={lightboxImage.alt} />
-                  </div>
-                )}
-              </DialogBody>
-            </Dialog>
+            <ImageLightboxDialog
+              image={lightboxImage}
+              onClose={() => setLightboxImage(null)}
+            />
           </div>
         ) : (
           <>

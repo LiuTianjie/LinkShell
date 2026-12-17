@@ -3027,7 +3027,14 @@
     opacity: 1;
   }
 
+  .inspector-file-image-wrap {
+    position: relative;
+    display: inline-block;
+    max-inline-size: 100%;
+  }
+
   .inspector-file-image {
+    display: block;
     max-inline-size: 100%;
     border-radius: var(--ls-radius-md);
   }

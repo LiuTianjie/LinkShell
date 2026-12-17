@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, powerMonitor, powerSaveBlocker, protocol, screen, shell, type WebContents } from "electron";
+import { app, BrowserWindow, ClipboardItem, clipboard, dialog, ipcMain, nativeImage, nativeTheme, powerMonitor, powerSaveBlocker, protocol, screen, shell, type WebContents } from "electron";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -574,7 +574,7 @@ async function offerReload() {
 
 function guard(web: WebContents) {
   installEditingContextMenu(web, () => window, () => server.policy?.isTrusted(web.getURL()) ?? false, () => ({
-    undo: t("menu.undo"), redo: t("menu.redo"), cut: t("menu.cut"), copy: t("menu.copy"),
+    undo: t("menu.undo"), redo: t("menu.redo"), cut: t("menu.cut"), copy: t("menu.copy"), copyImage: t("menu.copyImage"),
     paste: t("menu.paste"), delete: t("menu.delete"), selectAll: t("menu.selectAll"),
   }));
   web.setWindowOpenHandler(({ url }) => {
@@ -1064,6 +1064,7 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
       clipboard.writeText(path);
       return { path };
     }
+    case "copyImage": return copyImageToClipboard(params);
     case "settings": return settings.snapshot();
     case "setSetting": {
       const key = String(params.key ?? "");
@@ -1195,6 +1196,32 @@ app.on("window-all-closed", () => { /* LinkShell stays in the menu bar. */ });
 app.on("will-quit", () => keepAwake.set(false));
 
 // ── Native helpers ───────────────────────────────────────────────────────────────────────
+
+const MAX_COPY_IMAGE_DATA_URL_CHARS = 40 * 1024 * 1024;
+
+async function copyImageToClipboard(params: Record<string, unknown>): Promise<{ ok: true }> {
+  const dataUrl = typeof params.dataUrl === "string" ? params.dataUrl : "";
+  if (dataUrl) {
+    if (dataUrl.length > MAX_COPY_IMAGE_DATA_URL_CHARS || !/^data:image\/(?:png|jpe?g);base64,/i.test(dataUrl)) {
+      throw new Error("图片格式不支持复制");
+    }
+    const image = nativeImage.createFromDataURL(dataUrl);
+    if (image.isEmpty()) throw new Error("无法读取图片内容");
+    const png = image.toPNG();
+    await clipboard.write([
+      new ClipboardItem({ "image/png": new Blob([new Uint8Array(png)], { type: "image/png" }) }),
+    ]);
+    return { ok: true };
+  }
+  const x = typeof params.x === "number" && Number.isFinite(params.x) ? params.x : undefined;
+  const y = typeof params.y === "number" && Number.isFinite(params.y) ? params.y : undefined;
+  if (x !== undefined && y !== undefined && window && !window.isDestroyed()) {
+    const zoom = window.webContents.getZoomFactor();
+    window.webContents.copyImageAt(Math.round(x * zoom), Math.round(y * zoom));
+    return { ok: true };
+  }
+  throw new Error("无法复制图片");
+}
 
 async function openPath(params: Record<string, unknown>): Promise<{ ok: boolean }> {
   const path = typeof params.path === "string" ? params.path : "";

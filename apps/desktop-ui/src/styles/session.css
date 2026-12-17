@@ -760,7 +760,14 @@
     margin-block-start: 8px;
   }
 
+  .ls-user-image-wrap {
+    position: relative;
+    display: inline-flex;
+    vertical-align: top;
+  }
+
   .ls-user-image-thumb {
+    display: block;
     max-inline-size: 200px;
     max-block-size: 150px;
     border-radius: var(--ls-radius-md);
@@ -914,6 +921,14 @@
     text-underline-offset: 2px;
   }
 
+  .ls-markdown .ls-md-image-wrap {
+    position: relative;
+    display: inline-block;
+    max-inline-size: min(100%, 560px);
+    margin-block: 8px;
+    vertical-align: top;
+  }
+
   .ls-markdown .ls-md-image {
     display: block;
     max-inline-size: min(100%, 560px);
@@ -923,6 +938,51 @@
     border-radius: var(--ls-radius-md);
     border: 1px solid var(--ls-border);
     background: var(--ls-inset);
+  }
+
+  .ls-markdown .ls-md-image-wrap > .ls-md-image {
+    max-inline-size: 100%;
+    margin-block: 0;
+  }
+
+  .ls-image-copy-btn {
+    position: absolute;
+    inset-block-start: 6px;
+    inset-inline-end: 6px;
+    z-index: 2;
+    opacity: 0;
+    transition: opacity 120ms ease-out;
+  }
+
+  .ls-image-copy-btn .ls-copy-btn {
+    border-color: var(--ls-border);
+    background-color: color-mix(in srgb, var(--ls-card) 86%, transparent);
+    backdrop-filter: blur(8px);
+    box-shadow: var(--ls-shadow-control, 0 1px 3px rgba(0, 0, 0, 0.16));
+  }
+
+  .ls-image-copy-btn .ls-copy-btn:hover:not(:disabled),
+  .ls-image-copy-btn .ls-copy-btn:focus-visible:not(:disabled) {
+    background-color: var(--ls-card);
+  }
+
+  .ls-image-copy-btn .ls-copy-status {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: clip;
+    clip-path: inset(50%);
+  }
+
+  .ls-md-image-wrap:hover > .ls-image-copy-btn,
+  .ls-md-image-wrap:focus-within > .ls-image-copy-btn,
+  .ls-user-image-wrap:hover > .ls-image-copy-btn,
+  .ls-user-image-wrap:focus-within > .ls-image-copy-btn,
+  .inspector-file-image-wrap:hover > .ls-image-copy-btn,
+  .inspector-file-image-wrap:focus-within > .ls-image-copy-btn,
+  .ls-image-copy-btn[data-copied="true"],
+  .ls-image-copy-btn[data-failed="true"] {
+    opacity: 1;
   }
 
   .ls-markdown .ls-md-image[data-zoomable="true"] {

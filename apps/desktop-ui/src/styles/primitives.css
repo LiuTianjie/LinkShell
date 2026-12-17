@@ -640,6 +640,13 @@
     min-inline-size: 0;
   }
 
+  .ls-dialog__header-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
   .ls-dialog__title {
     margin: 0;
     font-size: var(--ls-text-lg);
@@ -1707,6 +1714,10 @@
 
   .ls-copy-btn[data-copied="true"] {
     color: var(--ls-ok);
+  }
+
+  .ls-copy-btn[data-failed="true"] {
+    color: var(--ls-danger);
   }
 
   .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn {

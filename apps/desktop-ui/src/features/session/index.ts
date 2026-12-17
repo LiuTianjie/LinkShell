@@ -35,6 +35,14 @@ export {
 } from "./MarkdownView";
 
 export {
+  CopyImageButton,
+  ImageLightboxDialog,
+  type CopyImageButtonProps,
+  type ImageLightboxDialogProps,
+  type LightboxImage,
+} from "./ImageLightboxDialog";
+
+export {
   INSPECTOR_OPEN_FILE_EVENT,
   openFileInInspector,
   sessionKeyOf,
