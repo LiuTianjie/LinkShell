@@ -560,10 +560,18 @@ final class VideoCompressor {
   private func holdRefineQuantizer() -> Bool {
     let range: ClosedRange<Int>? = state.withLock { state in
       guard state.qpHoldInFlight == 0 else { return nil }
-      let tightBudget = (state.keyPlan?.budget ?? 100_000) < 48_000
-      let low = tightBudget ? 22 : 18
-      let high = tightBudget ? 26 : 22
+      let budget = state.keyPlan?.budget ?? 120_000
+      let low: Int
+      let high: Int
+      if budget < 48_000 {
+        low = 24; high = 28
+      } else if budget < 96_000 {
+        low = 21; high = 25
+      } else {
+        low = 18; high = 22
+      }
       state.holding = true
+      state.heldTo = nil
       state.qpHoldActive = true
       state.qpHoldInFlight += 1
       return low...high

@@ -745,9 +745,9 @@ final class NativeScreenSender {
       self.control = nil
     }
 
-    encodeGate.reset()
-    recoveryGate.resetForNewStream()
     encodeQueue.async { [weak self] in
+      self?.encodeGate.reset()
+      self?.recoveryGate.resetForNewStream()
       self?.compressor = nil
       self?.clearLtrTokens()
     }
@@ -1017,14 +1017,16 @@ final class NativeScreenSender {
     let proceed = { [weak self] in
       guard let self, !self.closed, self.captureGeneration == gen else { return }
       if config.paused {
-        self.encodeGate.reset()
-        self.recoveryGate.resetForNewStream()
         self.encodeQueue.async { [weak self] in
-          self?.encodePaused = true
-          self?.compressor = nil
-          self?.clearLtrTokens()
+          guard let self else { return }
+          self.encodePaused = true
+          self.compressor = nil
+          self.lastKeyBudgetBytes = 0
+          self.clearLtrTokens()
+          self.encodeGate.reset()
+          self.recoveryGate.resetForNewStream()
+          self.transport?.resetRecovery()
         }
-        self.transport?.resetRecovery()
         self.appliedConfiguration = config
         if let work { self.finishConfiguration(work, ok: true, error: nil) }
         return
@@ -1055,8 +1057,6 @@ final class NativeScreenSender {
       )
       let want444Capture = chosenChroma == .yuv444
 
-      self.encodeGate.reset()
-      self.recoveryGate.resetForNewStream()
       self.encodeQueue.async { [weak self] in
         guard let self else { return }
         self.encodePaused = false
@@ -1072,8 +1072,12 @@ final class NativeScreenSender {
         self.chromaPolicy.reset()
         self.clearLtrTokens()
         self.lastAckedLtrToken = 0
+        // Reset gates & transport recovery strictly inside `encodeQueue` alongside `compressor = nil`
+        // so no in-flight `encodeAdmittedFrame` can consume the new stream's initial keyframe.
+        self.encodeGate.reset()
+        self.recoveryGate.resetForNewStream()
+        self.transport?.resetRecovery()
       }
-      self.transport?.resetRecovery()
 
       let newCapturer = ScreenCapturer()
       newCapturer.onStop = { [weak self] reason in
@@ -1277,6 +1281,7 @@ final class NativeScreenSender {
       // 1 slot for this frame's immediate IDR on the new compressor.
       activeGateGen = encodeGate.resetAndClaimSlot()
       recoveryGate.resetForNewStream()
+      transport.resetRecovery()
       link.log(String(format: "native UDP dynamic chroma switch: %@ -> %@ (target=%d kbps, encEma=%.1fms, path=%@)",
                       prev.label, desiredChroma.label, targetBps / 1000, chromaPolicy.encodeMsEma, isLan ? "LAN" : "WAN"))
       DispatchQueue.main.async { [weak self] in
@@ -1284,13 +1289,17 @@ final class NativeScreenSender {
       }
     }
 
+    // Gate still-text refinement on CC admission & >= 4 Mbps so a congested WAN link never bursts
+    // a ~200+ KB low-QP refinement frame into a full pacer.
+    let canRefineOnLink = decision.shouldRefineStill && advice.admitFrame && targetBps >= 4_000_000
+
     // Fast skip for duplicate idle repeats when no recovery or refinement is due.
     let recoveryWanted = recoveryGate.hasPendingKey || advice.requestKeyframe || advice.requestLtrRefresh
-    if decision.shouldSkipDuplicate && !recoveryWanted && !decision.shouldRefineStill {
+    if decision.shouldSkipDuplicate && !recoveryWanted && !canRefineOnLink {
       releaseAndDrain(generation: activeGateGen)
       return
     }
-    if !advice.admitFrame && !recoveryWanted && !decision.shouldRefineStill {
+    if !advice.admitFrame && !recoveryWanted {
       releaseAndDrain(generation: activeGateGen)
       return
     }
@@ -1314,10 +1323,12 @@ final class NativeScreenSender {
       compressor.keyPlan = VideoCompressor.KeyPlan(budget: keyBudget, finest: nil)
     }
 
+    // Keep pending LTR ack local until all skip/defer gates pass so skipped frames never drop an ACK.
+    var pendingAckToken32: UInt32? = nil
     var ackedTokens: [UInt64] = []
     if compressor.longTermReferences, advice.hasAckedLtr, advice.ackedLtrToken != 0,
        advice.ackedLtrToken != lastAckedLtrToken {
-      lastAckedLtrToken = advice.ackedLtrToken
+      pendingAckToken32 = advice.ackedLtrToken
       let fullToken = lookupLtrToken(advice.ackedLtrToken) ?? UInt64(advice.ackedLtrToken)
       ackedTokens.append(fullToken)
     }
@@ -1333,7 +1344,7 @@ final class NativeScreenSender {
     let wantKey = recoveryDecision.action == .keyframe
     let wantRefresh = recoveryDecision.action == .ltrRefresh
     let isRecoveryFrame = wantKey || wantRefresh
-    let wantRefine = decision.shouldRefineStill && !isRecoveryFrame
+    let wantRefine = canRefineOnLink && !isRecoveryFrame
 
     // Re-check admission after single-flight recovery gate (a suppressed duplicate recovery on a
     // repeat frame or CC-skipped frame should not emit a redundant P-frame).
@@ -1342,7 +1353,7 @@ final class NativeScreenSender {
         releaseAndDrain(generation: activeGateGen)
         return
       }
-      if !advice.admitFrame && !wantRefine {
+      if !advice.admitFrame {
         releaseAndDrain(generation: activeGateGen)
         return
       }
@@ -1351,6 +1362,11 @@ final class NativeScreenSender {
       if compressor.hasActiveQpHold, encodeGate.deferWhileBusy(frame, generation: activeGateGen) {
         return
       }
+    }
+
+    // Commit LTR ACK latch only now that this frame is guaranteed to enter `compressor.encode(...)`.
+    if let ack32 = pendingAckToken32, !wantKey {
+      lastAckedLtrToken = ack32
     }
 
     let pts = CMTime(value: frame.stampNs, timescale: 1_000_000_000)
