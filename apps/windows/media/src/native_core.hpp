@@ -858,4 +858,100 @@ class LanFloorCore {
   int queued_ = 0;
 };
 
+// ── Receiver Bounded Video Decode Queue & Soft-Recovery Status Codes ────────
+
+// Wire-compatible status codes passed to `ls_transport_notify_frame_decoded(..., ok)`:
+//   0 = real hardware decoder failure (triggers hard DPB wipe / RECOVERY_DECODE_ERR -> true IDR)
+//   1 = decoded cleanly
+//   2 = soft discontinuity / gated delta / queue overflow (triggers LTR-preserving RECOVERY_EXPIRED)
+inline constexpr uint8_t kDecodeError = 0;
+inline constexpr uint8_t kDecodeOk = 1;
+inline constexpr uint8_t kDecodeSoftDiscontinuity = 2;
+
+// Bounded FIFO queue between the Rust UDP I/O thread and the dedicated D3D11VA decode thread.
+// Absorbs 3-16 frame Wi-Fi `take_ready()` bursts cleanly (capacity = 24, age cap = 150 ms) with
+// zero shed-induced IDR loops, while letting incoming independent KEY/LTR-refresh frames supersede
+// stale backlog immediately and never evicting an unread front KEY/LTR frame.
+template <typename T>
+class VideoDecodeQueue {
+ public:
+  static constexpr size_t kMaxPendingFrames = 24;
+  static constexpr int64_t kMaxQueueAgeUs = 150'000;  // 150 ms
+
+  struct Entry {
+    T value{};
+    bool independent = false;
+    int64_t enqueued_us = 0;
+    bool dropped_prior_delta = false;
+  };
+
+  void Clear() { queue_.clear(); }
+  bool Empty() const noexcept { return queue_.empty(); }
+  size_t Size() const noexcept { return queue_.size(); }
+
+  // Enqueues a frame on the UDP I/O thread. Returns true when stale delta frames were shed due
+  // to overflow (>24 frames) or age (>150 ms), signaling a soft discontinuity.
+  bool Enqueue(T value, bool independent, int64_t now_us) {
+    Entry entry{std::move(value), independent, now_us, false};
+    if (independent) {
+      // Independent IDR or LTR-refresh immediately supersedes any stale queued backlog.
+      queue_.clear();
+      queue_.push_back(std::move(entry));
+      return false;
+    }
+
+    const bool front_independent = !queue_.empty() && queue_.front().independent;
+    if (!queue_.empty() && !front_independent &&
+        now_us >= queue_.front().enqueued_us &&
+        (now_us - queue_.front().enqueued_us) > kMaxQueueAgeUs) {
+      // Queue stalled past 150 ms on deltas: shed stale backlog and request LTR-preserving recovery.
+      queue_.clear();
+      entry.dropped_prior_delta = true;
+      queue_.push_back(std::move(entry));
+      return true;
+    }
+
+    if (queue_.size() < kMaxPendingFrames) {
+      queue_.push_back(std::move(entry));
+      return false;
+    }
+
+    // True overflow (>= 24 queued frames): never destroy an unread front KEY/LTR frame; shed
+    // intermediate deltas and flag soft discontinuity for LTR-preserving recovery.
+    entry.dropped_prior_delta = true;
+    if (front_independent) {
+      Entry front = std::move(queue_.front());
+      queue_.clear();
+      queue_.push_back(std::move(front));
+      queue_.push_back(std::move(entry));
+    } else {
+      queue_.clear();
+      queue_.push_back(std::move(entry));
+    }
+    return true;
+  }
+
+  // Pops the next frame for the decode thread. If multiple non-independent deltas have sat beyond
+  // `kMaxQueueAgeUs` during a temporary decoder stall, skips stale intermediate deltas cleanly
+  // to the newest delta and marks `dropped_prior_delta = true` for LTR-preserving soft recovery.
+  bool Pop(int64_t now_us, Entry* out) {
+    if (queue_.empty() || !out) return false;
+    if (queue_.size() >= 2 && !queue_.front().independent &&
+        now_us >= queue_.front().enqueued_us &&
+        (now_us - queue_.front().enqueued_us) > kMaxQueueAgeUs) {
+      Entry latest = std::move(queue_.back());
+      queue_.clear();
+      latest.dropped_prior_delta = !latest.independent;
+      *out = std::move(latest);
+      return true;
+    }
+    *out = std::move(queue_.front());
+    queue_.pop_front();
+    return true;
+  }
+
+ private:
+  std::deque<Entry> queue_;
+};
+
 }  // namespace linkshell::native_core

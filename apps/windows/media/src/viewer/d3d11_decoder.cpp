@@ -695,9 +695,9 @@ bool D3D11VideoDecoder::Decode(
     uint32_t frame_id,
     uint64_t captured_us,
     DecodedGpuFrame* out_frame,
-    bool* decode_ok) {
+    uint8_t* decode_status) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (decode_ok) *decode_ok = false;
+  if (decode_status) *decode_status = linkshell::native_core::kDecodeError;
   if (shutting_down_.load() || !annex_b || len == 0 || !out_frame || !device_) return false;
 
   if (!mft_ || active_codec_ != codec || active_chroma_ != chroma ||
@@ -709,8 +709,10 @@ bool D3D11VideoDecoder::Decode(
   }
 
   const bool has_key_nal = ContainsKeyNal(annex_b, len, codec);
-  // Gate dependent delta frames after Reset() or transient errors while preserving LTR-refresh frames!
+  // Gate dependent delta frames after Reset() or discontinuities while preserving LTR-refresh
+  // frames and reporting kDecodeSoftDiscontinuity (2) so LTR references are NOT wiped!
   if (!gate_.ShouldAccept(flags, has_key_nal)) {
+    if (decode_status) *decode_status = linkshell::native_core::kDecodeSoftDiscontinuity;
     return false;
   }
 
@@ -796,7 +798,7 @@ bool D3D11VideoDecoder::Decode(
     }
     consecutive_errors_ = 0;
     gate_.OnFrameDecoded(flags, has_key_nal);
-    if (decode_ok) *decode_ok = true;
+    if (decode_status) *decode_status = linkshell::native_core::kDecodeOk;
     return got_frame;
   }
 
@@ -822,7 +824,7 @@ bool D3D11VideoDecoder::Decode(
 
   consecutive_errors_ = 0;
   gate_.OnFrameDecoded(flags, has_key_nal);
-  if (decode_ok) *decode_ok = true;
+  if (decode_status) *decode_status = linkshell::native_core::kDecodeOk;
   return got_frame;
 }
 

@@ -315,6 +315,8 @@ test('Windows native C++20 helpers and WPF setup engine maintain multi-GPU, dyna
   assert.match(viewerMain, /\bParentProcessWatchdog\b/);
   assert.match(viewerMain, /ParentExited\(\)/);
   assert.match(viewerMain, /\bDecodeThreadMain\b/);
+  assert.match(viewerMain, /\bVideoDecodeQueue\b/);
+  assert.match(viewerMain, /ls_transport_notify_frame_decoded\s*\([^)]*decode_status\s*\)/);
   assert.match(viewerMain, /cbs\.on_cursor_event\s*=/);
   assert.match(viewerMain, /type\s*==\s*"fullscreen"/);
   assert.match(viewerMain, /\bSelectCandidateIPs\b/);
@@ -324,6 +326,7 @@ test('Windows native C++20 helpers and WPF setup engine maintain multi-GPU, dyna
   assert.match(d3dDecoder, /\bDXGI_FORMAT_Y410\b/);
   assert.match(d3dDecoder, /gate_\.ShouldAccept/);
   assert.match(d3dDecoder, /gate_\.OnReset/);
+  assert.match(d3dDecoder, /\bkDecodeSoftDiscontinuity\b/);
 
   const dxgiPresenter = readMedia('src/viewer/dxgi_presenter.cpp');
   assert.match(dxgiPresenter, /\bCreateSwapChainForComposition\b/);

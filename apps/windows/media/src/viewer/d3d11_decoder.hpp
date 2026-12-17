@@ -68,7 +68,10 @@ class D3D11VideoDecoder {
 
   // Decodes a complete Annex-B access unit. Returns true when a VRAM frame was produced in `out_frame`,
   // or false when gated/buffered/failed.
-  // Sets `*decode_ok = false` on gated/corrupt decode so the caller can immediately trigger LTR/IDR recovery.
+  // Sets `*decode_status` to:
+  //   kDecodeOk (1)                - decoded cleanly
+  //   kDecodeSoftDiscontinuity (2) - gated by DecodeGate (no hardware DPB corruption; preserves LTR)
+  //   kDecodeError (0)             - actual D3D11VA/MF decode failure (triggers RECOVERY_DECODE_ERR)
   bool Decode(
       const uint8_t* annex_b,
       size_t len,
@@ -80,7 +83,7 @@ class D3D11VideoDecoder {
       uint32_t frame_id,
       uint64_t captured_us,
       DecodedGpuFrame* out_frame,
-      bool* decode_ok);
+      uint8_t* decode_status);
 
   ID3D11Device* device() const { return device_.Get(); }
   ID3D11DeviceContext* context() const { return context_.Get(); }

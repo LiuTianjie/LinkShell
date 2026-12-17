@@ -375,6 +375,63 @@ int main() {
     assert(!lf.current_floor().has_value());
   }
 
+  // 14. Receiver VideoDecodeQueue (24-slot Wi-Fi burst drain, KEY/LTR superseding, 150ms age cap, soft status codes).
+  {
+    static_assert(VideoDecodeQueue<uint32_t>::kMaxPendingFrames == 24);
+    static_assert(kDecodeError == 0 && kDecodeOk == 1 && kDecodeSoftDiscontinuity == 2);
+
+    // 12-frame Wi-Fi `take_ready()` burst must drain cleanly with 0 sheds and 0 discontinuities.
+    VideoDecodeQueue<uint32_t> q;
+    int shed_count = 0;
+    for (uint32_t fid = 100; fid < 112; ++fid) {
+      if (q.Enqueue(fid, false, 1'000'000 + static_cast<int64_t>(fid - 100) * 100)) {
+        ++shed_count;
+      }
+    }
+    assert(shed_count == 0);
+    assert(q.Size() == 12);
+    for (uint32_t fid = 100; fid < 112; ++fid) {
+      VideoDecodeQueue<uint32_t>::Entry e{};
+      assert(q.Pop(1'020'000, &e));
+      assert(e.value == fid && !e.dropped_prior_delta);
+    }
+    assert(q.Empty());
+
+    // Incoming independent KEY / LTR-refresh frame immediately supersedes stale delta backlog.
+    for (uint32_t fid = 200; fid < 210; ++fid) {
+      assert(!q.Enqueue(fid, false, 2'000'000 + static_cast<int64_t>(fid - 200) * 1000));
+    }
+    assert(!q.Enqueue(210, true, 2'015'000));
+    assert(q.Size() == 1);
+    VideoDecodeQueue<uint32_t>::Entry key_e{};
+    assert(q.Pop(2'016'000, &key_e));
+    assert(key_e.value == 210 && key_e.independent && !key_e.dropped_prior_delta);
+
+    // Overflow past 24 frames NEVER destroys an unread front KEY/LTR frame, while flagging soft discontinuity on tail.
+    assert(!q.Enqueue(300, true, 3'000'000));
+    for (uint32_t i = 1; i <= 23; ++i) {
+      assert(!q.Enqueue(300 + i, false, 3'000'000 + static_cast<int64_t>(i) * 1000));
+    }
+    assert(q.Size() == 24);
+    assert(q.Enqueue(324, false, 3'024'000));  // 25th frame triggers overflow shed
+    assert(q.Size() == 2);
+    VideoDecodeQueue<uint32_t>::Entry front_key{};
+    VideoDecodeQueue<uint32_t>::Entry tail_delta{};
+    assert(q.Pop(3'025'000, &front_key));
+    assert(front_key.value == 300 && front_key.independent && !front_key.dropped_prior_delta);
+    assert(q.Pop(3'026'000, &tail_delta));
+    assert(tail_delta.value == 324 && !tail_delta.independent && tail_delta.dropped_prior_delta);
+
+    // Delta-only queue stalled beyond 150 ms sheds cleanly to latest with soft discontinuity.
+    assert(!q.Enqueue(400, false, 4'000'000));
+    assert(!q.Enqueue(401, false, 4'016'000));
+    assert(!q.Enqueue(402, false, 4'032'000));
+    VideoDecodeQueue<uint32_t>::Entry aged{};
+    assert(q.Pop(4'200'000, &aged));  // 200 ms > 150 ms age guard
+    assert(aged.value == 402 && aged.dropped_prior_delta);
+    assert(q.Empty());
+  }
+
   std::cout << "helper_core_test passed\n";
   return 0;
 }

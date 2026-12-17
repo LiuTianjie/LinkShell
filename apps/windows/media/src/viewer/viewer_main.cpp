@@ -428,7 +428,7 @@ class NativeViewerSession {
     {
       std::lock_guard<std::mutex> lock(decode_mu_);
       decode_running_.store(false);
-      decode_queue_.clear();
+      decode_queue_.Clear();
       last_decoded_frame_id_.store(0);
     }
     decoder_.RequestAbort();
@@ -459,14 +459,13 @@ class NativeViewerSession {
   struct PendingEncodedFrame {
     LsVideoFrameMeta meta{};
     std::vector<uint8_t> data;
-    bool dropped_prior_delta = false;
   };
 
   bool RecoverFromDeviceLost() {
     if (stopped_.load()) return false;
     {
       std::lock_guard<std::mutex> lock(decode_mu_);
-      decode_queue_.clear();
+      decode_queue_.Clear();
       last_decoded_frame_id_.store(0);
     }
     std::string err;
@@ -523,7 +522,7 @@ class NativeViewerSession {
       SendReleaseAll();
       {
         std::lock_guard<std::mutex> lock(decode_mu_);
-        decode_queue_.clear();
+        decode_queue_.Clear();
         last_decoded_frame_id_.store(0);
       }
       {
@@ -726,7 +725,8 @@ class NativeViewerSession {
   }
 
   // Runs on the Rust UDP I/O thread: MUST remain non-blocking (O(1) memcpy into bounded
-  // 2-slot consumer queue) so UDP recv/NACK/ACK/input are never stalled by D3D11VA/MF decode!
+  // 24-slot / 150 ms consumer queue) so Wi-Fi take_ready() bursts drain smoothly through D3D11VA
+  // without stalling UDP recv/NACK/ACK/input or triggering shed-induced IDR loops!
   static void OnTransportVideoFrame(const LsVideoFrameMeta* meta, const uint8_t* data, size_t len, void* user_data) {
     auto* self = static_cast<NativeViewerSession*>(user_data);
     if (!self || self->stopped_.load() || !meta || !data || len == 0) return;
@@ -735,30 +735,10 @@ class NativeViewerSession {
     PendingEncodedFrame entry{};
     entry.meta = *meta;
     entry.data.assign(data, data + len);
-    entry.dropped_prior_delta = false;
     {
       std::lock_guard<std::mutex> lock(self->decode_mu_);
       if (!self->decode_running_.load()) return;
-      if (incoming_independent) {
-        // Independent IDR/LTR-refresh supersedes any stale queued frames.
-        self->decode_queue_.clear();
-        self->decode_queue_.push_back(std::move(entry));
-      } else if (self->decode_queue_.size() < 2) {
-        // Keep up to 2 frames so an unread IDR/LTR + immediate P1 both decode in order.
-        self->decode_queue_.push_back(std::move(entry));
-      } else {
-        // Queue overflow (>=2): never overwrite an unread front KEY/LTR frame; shed stale delta
-        // and flag discontinuity so DecodeGate triggers fast LTR recovery instead of broken refs.
-        const bool front_independent =
-            (self->decode_queue_.front().meta.flags & (LS_FRAME_FLAG_KEY | LS_FRAME_FLAG_LTR_REFRESH)) != 0;
-        entry.dropped_prior_delta = true;
-        if (front_independent) {
-          self->decode_queue_.back() = std::move(entry);
-        } else {
-          self->decode_queue_.clear();
-          self->decode_queue_.push_back(std::move(entry));
-        }
-      }
+      self->decode_queue_.Enqueue(std::move(entry), incoming_independent, NowMicros());
     }
     self->decode_cv_.notify_one();
   }
@@ -773,21 +753,20 @@ class NativeViewerSession {
     }
 
     while (decode_running_.load() && !stopped_.load()) {
-      PendingEncodedFrame item{};
+      linkshell::native_core::VideoDecodeQueue<PendingEncodedFrame>::Entry qentry{};
       {
         std::unique_lock<std::mutex> lock(decode_mu_);
         decode_cv_.wait(lock, [this]() {
-          return !decode_running_.load() || stopped_.load() || !decode_queue_.empty();
+          return !decode_running_.load() || stopped_.load() || !decode_queue_.Empty();
         });
         if (!decode_running_.load() || stopped_.load()) break;
-        item = std::move(decode_queue_.front());
-        decode_queue_.pop_front();
+        if (!decode_queue_.Pop(NowMicros(), &qentry)) continue;
       }
 
-      const bool incoming_independent =
-          (item.meta.flags & (LS_FRAME_FLAG_KEY | LS_FRAME_FLAG_LTR_REFRESH)) != 0;
+      PendingEncodedFrame& item = qentry.value;
+      const bool incoming_independent = qentry.independent;
       const uint32_t prev_id = last_decoded_frame_id_.load();
-      bool has_gap = item.dropped_prior_delta;
+      bool has_gap = qentry.dropped_prior_delta;
       if (!has_gap && !incoming_independent && prev_id != 0 && item.meta.frame_id != 0) {
         if (item.meta.ref_frame_id != 0) {
           has_gap = (item.meta.ref_frame_id != prev_id);
@@ -800,7 +779,7 @@ class NativeViewerSession {
       }
 
       DecodedGpuFrame frame{};
-      bool decode_ok = false;
+      uint8_t decode_status = linkshell::native_core::kDecodeError;
       bool got = decoder_.Decode(
           item.data.data(),
           item.data.size(),
@@ -812,9 +791,9 @@ class NativeViewerSession {
           item.meta.frame_id,
           item.meta.captured_us,
           &frame,
-          &decode_ok);
+          &decode_status);
 
-      if (decode_ok && item.meta.frame_id != 0) {
+      if (decode_status == linkshell::native_core::kDecodeOk && item.meta.frame_id != 0) {
         last_decoded_frame_id_.store(item.meta.frame_id);
       }
 
@@ -822,8 +801,11 @@ class NativeViewerSession {
         std::lock_guard<std::mutex> lock(transport_mu_);
         if (transport_) {
           // Only acknowledge an LTR token when hardware decode actually produced a decoded frame.
-          uint32_t ack_ltr = (got && frame.texture) ? item.meta.ltr_token : 0u;
-          ls_transport_notify_frame_decoded(transport_, item.meta.frame_id, ack_ltr, decode_ok ? 1 : 0);
+          // Route soft discontinuity / gated deltas as 2 (RECOVERY_EXPIRED, preserving LTR) and
+          // reserve 0 strictly for actual D3D11VA/MF decode errors (RECOVERY_DECODE_ERR).
+          uint32_t ack_ltr =
+              (got && frame.texture && decode_status == linkshell::native_core::kDecodeOk) ? item.meta.ltr_token : 0u;
+          ls_transport_notify_frame_decoded(transport_, item.meta.frame_id, ack_ltr, decode_status);
         }
       }
 
@@ -1169,7 +1151,7 @@ class NativeViewerSession {
 
   std::mutex decode_mu_;
   std::condition_variable decode_cv_;
-  std::deque<PendingEncodedFrame> decode_queue_;
+  linkshell::native_core::VideoDecodeQueue<PendingEncodedFrame> decode_queue_;
   std::atomic<uint32_t> last_decoded_frame_id_{0};
   std::atomic<bool> decode_running_{false};
   std::thread decode_thread_;
