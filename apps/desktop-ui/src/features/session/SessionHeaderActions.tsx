@@ -29,6 +29,8 @@ import {
   usePopoverClose,
 } from "@/primitives";
 import {
+  downloadTextFile,
+  formatSessionAsMarkdown,
   isLocalDesktopConnection,
   reportOnFailure,
   sessionKeyOf,
@@ -154,6 +156,14 @@ export function SessionHeaderActions({
     } catch (error) {
       reportDesktopError(error);
     }
+  };
+
+  const handleExportMarkdown = () => {
+    const view = connection.store.getState().views[session.id] ?? emptyView(session.id);
+    const title = sessionTitle(session);
+    const md = formatSessionAsMarkdown(title, session.cwd, view.items);
+    const base = title.replace(/\.md$/i, "") || session.id;
+    downloadTextFile(`${base}.md`, md);
   };
 
   const handleDelete = async () => {
@@ -330,6 +340,12 @@ export function SessionHeaderActions({
           onSelect={() => reportOnFailure(copyClipboard(session.id))}
         >
           {t("desktop.menu.copyId")}
+        </MenuItem>
+        <MenuItem
+          icon="download"
+          onSelect={handleExportMarkdown}
+        >
+          {copy.exportMarkdown}
         </MenuItem>
         <MenuSeparator />
         <MenuItem

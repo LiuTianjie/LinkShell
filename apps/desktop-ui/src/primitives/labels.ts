@@ -19,6 +19,20 @@ export interface PrimitiveLabels {
   copyImage: string;
   copyFailed: string;
   image: string;
+  zoomIn: string;
+  zoomOut: string;
+  zoomReset: string;
+  actualSize: string;
+  rotateImage: string;
+  toggleCheckerboard: string;
+  downloadImage: string;
+  prevImage: string;
+  nextImage: string;
+  previewImage: string;
+  copyTable: string;
+  copyTableMarkdown: string;
+  wrapLines: string;
+  unwrapLines: string;
   select: string;
   filter: string;
   noMatches: string;
@@ -45,6 +59,20 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     copyImage: "复制图片",
     copyFailed: "复制失败",
     image: "图片",
+    zoomIn: "放大 (+)",
+    zoomOut: "缩小 (-)",
+    zoomReset: "适应窗口 (0)",
+    actualSize: "1:1 原始尺寸 (1)",
+    rotateImage: "顺时针旋转 90° (R)",
+    toggleCheckerboard: "切换透明背景棋盘格",
+    downloadImage: "下载图片",
+    prevImage: "上一张 (←)",
+    nextImage: "下一张 (→)",
+    previewImage: "放大查看",
+    copyTable: "复制表格",
+    copyTableMarkdown: "Markdown",
+    wrapLines: "自动换行",
+    unwrapLines: "取消换行",
     select: "选择",
     filter: "筛选",
     noMatches: "无匹配结果",
@@ -67,6 +95,20 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     copyImage: "Copy image",
     copyFailed: "Copy failed",
     image: "Image",
+    zoomIn: "Zoom in (+)",
+    zoomOut: "Zoom out (-)",
+    zoomReset: "Fit to window (0)",
+    actualSize: "Actual size 1:1 (1)",
+    rotateImage: "Rotate 90° CW (R)",
+    toggleCheckerboard: "Toggle checkerboard background",
+    downloadImage: "Download image",
+    prevImage: "Previous image (←)",
+    nextImage: "Next image (→)",
+    previewImage: "Zoom preview",
+    copyTable: "Copy table",
+    copyTableMarkdown: "Markdown",
+    wrapLines: "Wrap lines",
+    unwrapLines: "Unwrap lines",
     select: "Select",
     filter: "Filter",
     noMatches: "No matches",
@@ -89,6 +131,20 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     copyImage: "画像をコピー",
     copyFailed: "コピー失敗",
     image: "画像",
+    zoomIn: "拡大 (+)",
+    zoomOut: "縮小 (-)",
+    zoomReset: "ウィンドウに合わせる (0)",
+    actualSize: "原寸 1:1 (1)",
+    rotateImage: "90°回転 (R)",
+    toggleCheckerboard: "透過背景を切替",
+    downloadImage: "画像を保存",
+    prevImage: "前の画像 (←)",
+    nextImage: "次の画像 (→)",
+    previewImage: "拡大表示",
+    copyTable: "表をコピー",
+    copyTableMarkdown: "Markdown",
+    wrapLines: "折り返し",
+    unwrapLines: "折り返し解除",
     select: "選択",
     filter: "絞り込み",
     noMatches: "一致する項目がありません",

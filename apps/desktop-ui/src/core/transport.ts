@@ -147,39 +147,62 @@ export function encodeWs(payload: Uint8Array, opcode: number): Uint8Array {
 
 export class WsDecoder {
   private buffer: Uint8Array = new Uint8Array();
+  private offset = 0;
   private fragments: Uint8Array[] = [];
+  private fragmentBytes = 0;
   private opcode = 0;
 
   push(bytes: Uint8Array): { opcode: number; bytes: Uint8Array }[] {
-    this.buffer = joinBytes([this.buffer, bytes]);
+    if (bytes.length > 0) {
+      const remaining = this.buffer.length - this.offset;
+      if (remaining === 0) {
+        this.buffer = bytes;
+        this.offset = 0;
+      } else {
+        const merged = new Uint8Array(remaining + bytes.length);
+        merged.set(this.buffer.subarray(this.offset), 0);
+        merged.set(bytes, remaining);
+        this.buffer = merged;
+        this.offset = 0;
+      }
+    }
     const out: { opcode: number; bytes: Uint8Array }[] = [];
-    while (this.buffer.length >= 2) {
-      const first = this.buffer[0]!;
-      const second = this.buffer[1]!;
+    while (this.buffer.length - this.offset >= 2) {
+      const base = this.offset;
+      const available = this.buffer.length - base;
+      const first = this.buffer[base]!;
+      const second = this.buffer[base + 1]!;
       const opcode = first & 15;
       let length = second & 127;
       let header = 2;
       if (length === 126) {
-        if (this.buffer.length < 4) break;
-        length = new DataView(this.buffer.buffer, this.buffer.byteOffset, this.buffer.byteLength).getUint16(2);
+        if (available < 4) break;
+        length = (this.buffer[base + 2]! << 8) | this.buffer[base + 3]!;
         header = 4;
       } else if (length === 127) {
-        if (this.buffer.length < 10) break;
-        const big = new DataView(this.buffer.buffer, this.buffer.byteOffset, this.buffer.byteLength).getBigUint64(2);
+        if (available < 10) break;
+        const big = new DataView(
+          this.buffer.buffer,
+          this.buffer.byteOffset + base,
+          available,
+        ).getBigUint64(2);
         if (big > BigInt(32 * 1024 * 1024)) throw new Error("WebSocket 帧过大");
         length = Number(big);
         header = 10;
       }
       const masked = (second & 128) !== 0;
       const total = header + (masked ? 4 : 0) + length;
-      if (this.buffer.length < total) break;
-      const payload = this.buffer.slice(header + (masked ? 4 : 0), total);
+      if (available < total) break;
+      const payloadStart = base + header + (masked ? 4 : 0);
+      const payloadEnd = base + total;
+      const payload = this.buffer.slice(payloadStart, payloadEnd);
       if (masked) {
+        const maskStart = base + header;
         for (let index = 0; index < payload.length; index++) {
-          payload[index] = payload[index]! ^ this.buffer[header + (index % 4)]!;
+          payload[index] = payload[index]! ^ this.buffer[maskStart + (index & 3)]!;
         }
       }
-      this.buffer = this.buffer.slice(total);
+      this.offset = payloadEnd;
       if (opcode >= 8) {
         out.push({ opcode, bytes: payload });
         continue;
@@ -187,15 +210,28 @@ export class WsDecoder {
       if (opcode !== 0) {
         this.opcode = opcode;
         this.fragments = [];
+        this.fragmentBytes = 0;
       }
       this.fragments.push(payload);
-      if (this.fragments.reduce((sum, chunk) => sum + chunk.length, 0) > 32 * 1024 * 1024) {
+      this.fragmentBytes += payload.length;
+      if (this.fragmentBytes > 32 * 1024 * 1024) {
         throw new Error("WebSocket 消息过大");
       }
       if ((first & 128) !== 0) {
-        out.push({ opcode: this.opcode, bytes: joinBytes(this.fragments) });
+        out.push({
+          opcode: this.opcode,
+          bytes: this.fragments.length === 1 ? this.fragments[0]! : joinBytes(this.fragments),
+        });
         this.fragments = [];
+        this.fragmentBytes = 0;
       }
+    }
+    if (this.offset === this.buffer.length) {
+      this.buffer = new Uint8Array();
+      this.offset = 0;
+    } else if (this.offset > 65_536 && this.offset * 2 >= this.buffer.length) {
+      this.buffer = this.buffer.subarray(this.offset);
+      this.offset = 0;
     }
     return out;
   }

@@ -453,6 +453,38 @@ export const UI_ICON_GLYPHS = {
       <path d="M15.5 9.5L20.5 14.5M20.5 9.5L15.5 14.5" />
     </>
   ),
+  "zoom-in": (
+    <>
+      <circle cx="11" cy="11" r="7" />
+      <path d="M20 20L16.2 16.2M11 8V14M8 11H14" />
+    </>
+  ),
+  "zoom-out": (
+    <>
+      <circle cx="11" cy="11" r="7" />
+      <path d="M20 20L16.2 16.2M8 11H14" />
+    </>
+  ),
+  "rotate-cw": (
+    <>
+      <path d="M20 12A8 8 0 1 1 17.66 6.34L20 8.5" />
+      <path d="M20 4V8.5H15.5" />
+    </>
+  ),
+  "wrap-text": (
+    <>
+      <path d="M3 6H21M3 12H17.5A2.5 2.5 0 0 1 17.5 17H13.5" />
+      <path d="M15.5 15L13.5 17L15.5 19M3 18H9" />
+    </>
+  ),
+  grid: (
+    <>
+      <rect x="4" y="4" width="6.5" height="6.5" rx="1" />
+      <rect x="13.5" y="4" width="6.5" height="6.5" rx="1" />
+      <rect x="4" y="13.5" width="6.5" height="6.5" rx="1" />
+      <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1" />
+    </>
+  ),
 } satisfies Record<string, ReactNode>;
 
 export type UiIconName = keyof typeof UI_ICON_GLYPHS;

@@ -24,8 +24,9 @@ import {
   type Connection,
   type MathPluginBundle,
 } from "@/core";
-import { CopyButton } from "@/primitives";
-import { CopyImageButton } from "./ImageLightboxDialog";
+import { CopyButton, usePrimitiveLabels } from "@/primitives";
+import { DesktopIcon } from "@/icons";
+import { CopyImageButton, downloadImageFile } from "./ImageLightboxDialog";
 import {
   basenameOfPath,
   formatFileTargetTooltip,
@@ -105,6 +106,95 @@ function highlightTextNodes(node: ReactNode, query: string): ReactNode {
   return node;
 }
 
+export function extractTableRows(table: HTMLTableElement): string[][] {
+  const rows: string[][] = [];
+  for (const tr of Array.from(table.querySelectorAll("tr"))) {
+    const cells = Array.from(tr.children)
+      .filter((cell) => cell.tagName === "TH" || cell.tagName === "TD")
+      .map((cell) => (cell.textContent ?? "").replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim());
+    if (cells.length > 0) rows.push(cells);
+  }
+  return rows;
+}
+
+/** Formats an HTML table as Tab-Separated Values so pasting into Excel / Feishu Sheets / Numbers aligns cleanly. */
+export function extractTableTsv(table: HTMLTableElement): string {
+  return extractTableRows(table)
+    .map((row) => row.map((cell) => cell.replace(/\t+/g, " ")).join("\t"))
+    .join("\n");
+}
+
+/** Formats an HTML table back into standard GFM Markdown (`| a | b |`). */
+export function extractTableMarkdown(table: HTMLTableElement): string {
+  const rows = extractTableRows(table);
+  if (rows.length === 0) return "";
+  const width = Math.max(...rows.map((r) => r.length));
+  const normalize = (row: string[]) => {
+    const padded = Array.from({ length: width }, (_, i) => (row[i] ?? "").replace(/\|/g, "\\|"));
+    return `| ${padded.join(" | ")} |`;
+  };
+  const header = normalize(rows[0]!);
+  const sep = `| ${Array.from({ length: width }, () => "---").join(" | ")} |`;
+  const body = rows.slice(1).map(normalize);
+  return [header, sep, ...body].join("\n");
+}
+
+function MarkdownTable({ children }: { children: ReactNode }) {
+  const labels = usePrimitiveLabels();
+  const tableRef = useRef<HTMLTableElement | null>(null);
+  const [copiedMode, setCopiedMode] = useState<"tsv" | "md" | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+  }, []);
+
+  const copyMode = (mode: "tsv" | "md") => {
+    const table = tableRef.current;
+    if (!table || typeof navigator === "undefined" || !navigator.clipboard) return;
+    const text = mode === "tsv" ? extractTableTsv(table) : extractTableMarkdown(table);
+    if (!text) return;
+    void navigator.clipboard.writeText(text).then(() => {
+      setCopiedMode(mode);
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        setCopiedMode(null);
+        timerRef.current = null;
+      }, 1200);
+    }).catch(() => {});
+  };
+
+  return (
+    <div className="ls-md-table-shell">
+      <div className="ls-md-table-actions">
+        <button
+          type="button"
+          className="ls-md-table-btn"
+          data-copied={copiedMode === "tsv" ? "true" : undefined}
+          title={labels.copyTable}
+          onClick={() => copyMode("tsv")}
+        >
+          <DesktopIcon name={copiedMode === "tsv" ? "check" : "copy"} size="xs" />
+          <span>{copiedMode === "tsv" ? labels.copied : labels.copyTable}</span>
+        </button>
+        <button
+          type="button"
+          className="ls-md-table-btn"
+          data-copied={copiedMode === "md" ? "true" : undefined}
+          title={labels.copyTableMarkdown}
+          onClick={() => copyMode("md")}
+        >
+          <DesktopIcon name={copiedMode === "md" ? "check" : "code"} size="xs" />
+          <span>{copiedMode === "md" ? labels.copied : labels.copyTableMarkdown}</span>
+        </button>
+      </div>
+      <div className="ls-md-table-wrap" tabIndex={0}>
+        <table ref={tableRef}>{children}</table>
+      </div>
+    </div>
+  );
+}
+
 export interface CodeFenceProps {
   code: string;
   language?: string;
@@ -118,6 +208,8 @@ export const CodeFence = memo(function CodeFence({
   streaming = false,
   searchQuery,
 }: CodeFenceProps) {
+  const labels = usePrimitiveLabels();
+  const [wrapped, setWrapped] = useState(false);
   const trimmedCode = code.replace(/\n$/, "");
   const tokens = useHighlight(trimmedCode, language, !streaming && !searchQuery);
 
@@ -128,13 +220,28 @@ export const CodeFence = memo(function CodeFence({
     return tokens ? renderHighlightedTokens(tokens) : trimmedCode;
   }, [searchQuery, tokens, trimmedCode]);
 
+  const wrapLabel = wrapped ? labels.unwrapLines : labels.wrapLines;
+
   return (
     <div className="ls-code-fence">
       <div className="ls-code-header">
         <span className="ls-code-lang">{language || "text"}</span>
-        <CopyButton value={trimmedCode} revealOnHover />
+        <div className="ls-code-actions">
+          <button
+            type="button"
+            className="ls-code-wrap-btn"
+            data-active={wrapped ? "true" : undefined}
+            aria-pressed={wrapped}
+            aria-label={wrapLabel}
+            title={wrapLabel}
+            onClick={() => setWrapped((prev) => !prev)}
+          >
+            <DesktopIcon name="wrap-text" size="sm" />
+          </button>
+          <CopyButton value={trimmedCode} revealOnHover />
+        </div>
       </div>
-      <pre className="ls-code-pre" tabIndex={0}>
+      <pre className="ls-code-pre" data-wrapped={wrapped ? "true" : undefined} tabIndex={0}>
         <code>{rendered}</code>
       </pre>
     </div>
@@ -178,6 +285,7 @@ export function MarkdownImage({
       ? `${resolvedConnection.computer.key}\0${hostTarget.path}`
       : undefined;
 
+  const labels = usePrimitiveLabels();
   const imgRef = useRef<HTMLImageElement | null>(null);
   const [resolvedSrc, setResolvedSrc] = useState<string | undefined>(() =>
     isDirect ? cleanSrc : cacheKey ? desktopHostImageCache.peek(cacheKey) : undefined,
@@ -250,11 +358,30 @@ export function MarkdownImage({
             setFailedMessage("图片加载失败");
           }}
         />
-        <CopyImageButton
-          src={resolvedSrc}
-          imgRef={imgRef}
-          className="ls-image-copy-btn"
-        />
+        <span className="ls-image-hover-actions">
+          <CopyImageButton
+            src={resolvedSrc}
+            imgRef={imgRef}
+            className="ls-image-action-copy"
+          />
+          <button
+            type="button"
+            className="ls-copy-btn"
+            data-size="sm"
+            data-icon-only="true"
+            aria-label={labels.downloadImage}
+            title={labels.downloadImage}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              void downloadImageFile(resolvedSrc, label, imgRef.current);
+            }}
+          >
+            <span className="ls-copy-btn__icon" aria-hidden="true">
+              <DesktopIcon name="download" size="sm" />
+            </span>
+          </button>
+        </span>
       </span>
     );
   }
@@ -445,11 +572,7 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
         );
       },
       table({ children }) {
-        return (
-          <div className="ls-md-table-wrap" tabIndex={0}>
-            <table>{children}</table>
-          </div>
-        );
+        return <MarkdownTable>{children}</MarkdownTable>;
       },
       p({ children }) {
         return <p>{searchQuery ? highlightTextNodes(children, searchQuery) : children}</p>;

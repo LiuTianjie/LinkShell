@@ -962,7 +962,8 @@ export class ScreenReceiver {
   private sent = 0;
   private readonly held = new Map<string, ScreenInput & { t: "down" }>();
   private pendingMove?: { x: number; y: number };
-  private moveFrame = 0;
+  private moveTimer?: ReturnType<typeof setTimeout>;
+  private lastMoveSentAt = -Infinity;
   private lastLane: InputLane = "input";
   private rest?: ReturnType<typeof setTimeout>;
   private movedAt = -Infinity;
@@ -1156,8 +1157,9 @@ export class ScreenReceiver {
     this.timers.clear();
     if (this.statsTimer !== undefined) clearInterval(this.statsTimer);
     if (this.ackTimer !== undefined) clearTimeout(this.ackTimer);
-    if (this.moveFrame && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(this.moveFrame);
+    if (this.moveTimer !== undefined) {
+      clearTimeout(this.moveTimer);
+      this.moveTimer = undefined;
     }
     this.dropPeer();
     this.socket?.close();
@@ -1395,7 +1397,11 @@ export class ScreenReceiver {
       });
     let pc: RTCPeerConnection;
     try {
-      pc = new RTCPeerConnection({ iceServers, bundlePolicy: "max-bundle" });
+      pc = new RTCPeerConnection({
+        iceServers,
+        bundlePolicy: "max-bundle",
+        iceCandidatePoolSize: 2,
+      });
     } catch (error) {
       this.giveUp(
         `the receiver could not start: ${
@@ -1805,26 +1811,53 @@ export class ScreenReceiver {
     }
     const channel = this.channels[lane]!;
     if (lane === "pointer" && channel.bufferedAmount > 16_384) return;
-    channel.send(JSON.stringify({ ...stamped, i: ++this.sent }));
+    const seq = ++this.sent;
+    if (event.t === "move") {
+      if (!Number.isFinite(event.x) || !Number.isFinite(event.y)) return;
+      const gen = (stamped as { screenGeneration?: number }).screenGeneration;
+      const cx = Math.min(1, Math.max(0, event.x));
+      const cy = Math.min(1, Math.max(0, event.y));
+      const x = Math.round(cx * 100_000) / 100_000;
+      const y = Math.round(cy * 100_000) / 100_000;
+      channel.send(
+        gen !== undefined
+          ? `{"t":"move","x":${x},"y":${y},"i":${seq},"screenGeneration":${gen}}`
+          : `{"t":"move","x":${x},"y":${y},"i":${seq}}`,
+      );
+      return;
+    }
+    channel.send(JSON.stringify({ ...stamped, i: seq }));
   }
 
   pointer(x: number, y: number): void {
     if (!this.state.canInput) return;
+    const now = nowClock();
     this.pendingMove = { x, y };
-    this.movedAt = nowClock();
-    // Leading-edge immediate send + per-frame coalescing cuts first-move latency by up to 16 ms.
-    if (!this.moveFrame) {
-      this.flushMove(false);
-      if (typeof requestAnimationFrame === "function") {
-        this.moveFrame = requestAnimationFrame(() => {
-          this.moveFrame = 0;
-          if (this.pendingMove) this.flushMove(false);
-        });
+    this.movedAt = now;
+    // Leading-edge immediate send + 4 ms (~250 Hz) coalescing (matching native macOS) instead of
+    // 16.7 ms rAF throttling keeps mouse tracking crisp on 60/120/240 Hz displays without SCTP floods.
+    if (now - this.lastMoveSentAt >= 4) {
+      if (this.moveTimer !== undefined) {
+        clearTimeout(this.moveTimer);
+        this.moveTimer = undefined;
       }
+      this.flushMove(false);
+      return;
+    }
+    if (this.moveTimer === undefined) {
+      const wait = Math.max(1, Math.ceil(4 - (now - this.lastMoveSentAt)));
+      this.moveTimer = setTimeout(() => {
+        this.moveTimer = undefined;
+        if (!this.closed && this.pendingMove) this.flushMove(false);
+      }, wait);
     }
   }
 
   private flushMove(placed: boolean) {
+    if (placed && this.moveTimer !== undefined) {
+      clearTimeout(this.moveTimer);
+      this.moveTimer = undefined;
+    }
     const move = this.pendingMove;
     if (!move) {
       if (placed && this.lastLane === "pointer" && this.trail.length) {
@@ -1836,6 +1869,7 @@ export class ScreenReceiver {
     }
     this.pendingMove = undefined;
     const now = nowClock();
+    this.lastMoveSentAt = now;
     this.trail.push({ ...move, t: now });
     while (this.trail.length && now - this.trail[0]!.t > 1000) this.trail.shift();
     const lane: InputLane = placed || this.held.size ? "input" : "pointer";
@@ -1921,6 +1955,11 @@ export class ScreenReceiver {
   }
 
   releaseAll(): void {
+    this.pendingMove = undefined;
+    if (this.moveTimer !== undefined) {
+      clearTimeout(this.moveTimer);
+      this.moveTimer = undefined;
+    }
     const held = [...this.held.values()];
     this.held.clear();
     for (const event of held) this.sendRelease(event);

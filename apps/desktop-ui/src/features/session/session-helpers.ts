@@ -614,6 +614,7 @@ export interface SessionCopy {
   // Header & Outline
   turnOutlineLabel: string;
   findInSession: string;
+  exportMarkdown: string;
   closeFind: string;
   matchesCount: (count: number) => string;
   openInEditor: string;
@@ -800,6 +801,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
 
     turnOutlineLabel: "对话大纲与跳转",
     findInSession: "会话内查找",
+    exportMarkdown: "导出为 Markdown",
     closeFind: "关闭查找",
     matchesCount: (count) => `${count} 处匹配`,
     openInEditor: "打开项目",
@@ -981,6 +983,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
 
     turnOutlineLabel: "Turn Outline",
     findInSession: "Find in session",
+    exportMarkdown: "Export as Markdown",
     closeFind: "Close find",
     matchesCount: (count) => `${count} matches`,
     openInEditor: "Open In",
@@ -1162,6 +1165,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
 
     turnOutlineLabel: "アウトライン移動",
     findInSession: "セッション内検索",
+    exportMarkdown: "Markdown で書き出し",
     closeFind: "検索を閉じる",
     matchesCount: (count) => `${count} 件一致`,
     openInEditor: "外部で開く",
@@ -2014,4 +2018,48 @@ export function formatTimelineClock(
     return locale === "en" ? `${month}/${day} ${time}` : `${month}月${day}日 ${time}`;
   }
   return `${date.getFullYear()}/${month}/${day} ${time}`;
+}
+
+/** Formats a session's user prompts and assistant replies into a portable Markdown report. */
+export function formatSessionAsMarkdown(
+  title: string,
+  cwd: string | undefined,
+  items: readonly TimelineItem[],
+): string {
+  const sections: string[] = [`# ${title || "LinkShell Session"}`];
+  if (cwd) {
+    sections.push(`> \`${cwd}\``);
+  }
+  for (const item of items) {
+    if (item.kind === "user") {
+      const text = userMessageView(item.blocks).text.trim();
+      if (!text) continue;
+      sections.push(`## User\n\n${text}`);
+    } else if (item.kind === "agent") {
+      const text = item.text.trim();
+      if (!text) continue;
+      sections.push(`## Assistant\n\n${text}`);
+    }
+  }
+  return `${sections.join("\n\n---\n\n")}\n`;
+}
+
+export function downloadTextFile(filename: string, content: string, mime = "text/markdown;charset=utf-8"): void {
+  if (typeof document === "undefined") return;
+  const safeName =
+    Array.from(filename.trim())
+      .map((ch) => (ch.charCodeAt(0) < 32 ? "_" : ch))
+      .join("")
+      .replace(/[\\/:*?"<>|]+/g, "_")
+      .slice(0, 80) || "session.md";
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = safeName;
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
 }

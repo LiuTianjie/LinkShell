@@ -20,6 +20,7 @@ import {
 } from "@/core";
 import { DesktopIcon } from "@/icons";
 import { IconButton, Tooltip, isImeComposing } from "@/primitives";
+import { ImageLightboxDialog, type LightboxImage } from "./ImageLightboxDialog";
 import {
   detectAtFileMention,
   extractCommandQuery,
@@ -87,6 +88,7 @@ export function ComposerBox({
 
   const [caretOffset, setCaretOffset] = useState(value.length);
   const [dragging, setDragging] = useState(false);
+  const [previewAttachment, setPreviewAttachment] = useState<LightboxImage | null>(null);
   const [dismissedPopupKey, setDismissedPopupKey] = useState<string | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [fileCandidates, setFileCandidates] = useState<ProjectFileEntry[]>([]);
@@ -411,20 +413,38 @@ export function ComposerBox({
           {attachments.map((item) => (
             <span key={item.id} className="ls-attachment-pill" title={item.name}>
               {item.previewUrl ? (
-                <img src={item.previewUrl} alt={item.name} className="ls-attachment-thumb" />
+                <button
+                  type="button"
+                  className="ls-attachment-preview-trigger"
+                  onClick={() => setPreviewAttachment({ src: item.previewUrl!, alt: item.name })}
+                >
+                  <img src={item.previewUrl} alt={item.name} className="ls-attachment-thumb" />
+                  <span
+                    style={{
+                      maxWidth: 160,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {item.name}
+                  </span>
+                </button>
               ) : (
-                <DesktopIcon name={item.isImage ? "image" : "paperclip"} size="xs" />
+                <>
+                  <DesktopIcon name={item.isImage ? "image" : "paperclip"} size="xs" />
+                  <span
+                    style={{
+                      maxWidth: 160,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {item.name}
+                  </span>
+                </>
               )}
-              <span
-                style={{
-                  maxWidth: 160,
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {item.name}
-              </span>
               <button
                 type="button"
                 className="ls-attachment-remove"
@@ -478,6 +498,10 @@ export function ComposerBox({
         </div>
         <div className="ls-composer-actions">{rightControls}</div>
       </div>
+      <ImageLightboxDialog
+        image={previewAttachment}
+        onClose={() => setPreviewAttachment(null)}
+      />
     </div>
   );
 }

@@ -4,6 +4,7 @@ import { DIRECT_LABEL } from "@linkshell/wire";
 export const browserDirect: DirectConnector = (iceServers) => {
   const peer = new RTCPeerConnection({
     iceServers: iceServers.map((urls) => ({ urls })),
+    iceCandidatePoolSize: 2,
   });
   const channel = peer.createDataChannel(DIRECT_LABEL, { ordered: true });
   channel.binaryType = "arraybuffer";
@@ -13,16 +14,45 @@ export const browserDirect: DirectConnector = (iceServers) => {
       await peer.setLocalDescription(await peer.createOffer());
       if (peer.iceGatheringState !== "complete") {
         await new Promise<void>((resolve) => {
+          let settled = false;
+          let hasHost = false;
+          let hasSrflx = false;
+          let settleTimer: ReturnType<typeof setTimeout> | undefined;
           const finish = () => {
-            clearTimeout(timer);
-            peer.removeEventListener("icegatheringstatechange", check);
+            if (settled) return;
+            settled = true;
+            clearTimeout(hardTimer);
+            if (settleTimer) clearTimeout(settleTimer);
+            peer.removeEventListener("icegatheringstatechange", checkState);
+            peer.removeEventListener("icecandidate", onCandidate);
             resolve();
           };
-          const check = () => {
+          const armSettle = (delayMs: number) => {
+            if (settleTimer) clearTimeout(settleTimer);
+            settleTimer = setTimeout(finish, delayMs);
+          };
+          const checkState = () => {
             if (peer.iceGatheringState === "complete") finish();
           };
-          const timer = setTimeout(finish, 2000);
-          peer.addEventListener("icegatheringstatechange", check);
+          // Resolve early once host + srflx candidates arrive instead of waiting the full 1.5-2 s
+          // for unreachable IPv6 / secondary STUN timeouts before opening HostStreams on LAN/WAN.
+          const onCandidate = (event: RTCPeerConnectionIceEvent) => {
+            const line = event.candidate?.candidate;
+            if (!line) {
+              finish();
+              return;
+            }
+            if (line.includes(" typ host")) hasHost = true;
+            if (line.includes(" typ srflx")) hasSrflx = true;
+            if (hasHost && hasSrflx) {
+              armSettle(50);
+            } else if (hasHost && !settleTimer) {
+              armSettle(250);
+            }
+          };
+          const hardTimer = setTimeout(finish, 1500);
+          peer.addEventListener("icegatheringstatechange", checkState);
+          peer.addEventListener("icecandidate", onCandidate);
         });
       }
       if (!peer.localDescription?.sdp) throw new Error("无法建立直连通道");

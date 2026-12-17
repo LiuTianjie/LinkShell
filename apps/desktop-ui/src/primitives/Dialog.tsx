@@ -23,7 +23,7 @@ import { Button, IconButton } from "./Button";
 import { cn, isImeComposing, mergeRefs } from "./utils";
 import { getPrimitiveLabels, usePrimitiveLabels } from "./labels";
 
-export type DialogSize = "sm" | "md" | "palette" | "lg" | "system";
+export type DialogSize = "sm" | "md" | "palette" | "lg" | "system" | "lightbox";
 
 export interface DialogProps
   extends Omit<DialogHTMLAttributes<HTMLDialogElement>, "open" | "onClose"> {

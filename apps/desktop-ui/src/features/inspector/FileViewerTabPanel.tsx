@@ -86,8 +86,9 @@ import {
   parentOfPath,
   resolveFileHrefTarget,
 } from "../session/session-helpers";
+import { DesktopIcon } from "@/icons";
 import { MarkdownImage } from "../session/MarkdownView";
-import { CopyImageButton, ImageLightboxDialog } from "../session/ImageLightboxDialog";
+import { CopyImageButton, ImageLightboxDialog, downloadImageFile } from "../session/ImageLightboxDialog";
 
 function safeMarkdownUrlTransform(url: string): string {
   const trimmed = url.trim();
@@ -2000,17 +2001,55 @@ export function FileViewerTabPanel({
           />
         ) : showImagePreview && loadedFile.data ? (
           <div className="inspector-panel-scroll">
-            <div className="inspector-file-image-wrap">
-              <img
-                src={`data:${loadedFile.mimeType ?? "image/png"};base64,${loadedFile.data}`}
-                alt={loadedFile.path}
-                className="inspector-file-image"
-              />
-              <CopyImageButton
-                src={`data:${loadedFile.mimeType ?? "image/png"};base64,${loadedFile.data}`}
-                className="ls-image-copy-btn"
-              />
-            </div>
+            {(() => {
+              const imageSrc = `data:${loadedFile.mimeType ?? "image/png"};base64,${loadedFile.data}`;
+              return (
+                <div className="inspector-file-image-wrap">
+                  <img
+                    src={imageSrc}
+                    alt={loadedFile.path}
+                    className="inspector-file-image"
+                    data-zoomable="true"
+                    onClick={() => setLightboxImage({ src: imageSrc, alt: loadedFile.path })}
+                  />
+                  <span className="ls-image-hover-actions">
+                    <button
+                      type="button"
+                      className="ls-copy-btn"
+                      data-size="sm"
+                      data-icon-only="true"
+                      aria-label={t("desktop.inspector.preview")}
+                      title={t("desktop.inspector.preview")}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setLightboxImage({ src: imageSrc, alt: loadedFile.path });
+                      }}
+                    >
+                      <span className="ls-copy-btn__icon" aria-hidden="true">
+                        <DesktopIcon name="zoom-in" size="sm" />
+                      </span>
+                    </button>
+                    <CopyImageButton src={imageSrc} />
+                    <button
+                      type="button"
+                      className="ls-copy-btn"
+                      data-size="sm"
+                      data-icon-only="true"
+                      aria-label={t("desktop.inspector.download")}
+                      title={t("desktop.inspector.download")}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        void downloadImageFile(imageSrc, loadedFile.path);
+                      }}
+                    >
+                      <span className="ls-copy-btn__icon" aria-hidden="true">
+                        <DesktopIcon name="download" size="sm" />
+                      </span>
+                    </button>
+                  </span>
+                </div>
+              );
+            })()}
           </div>
         ) : loadedFile.kind === "binary" ? (
           <EmptyState

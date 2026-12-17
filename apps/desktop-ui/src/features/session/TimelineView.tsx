@@ -354,9 +354,10 @@ export function TimelineView({
 
   const [openStepKeys, setOpenStepKeys] = useState<Set<string>>(() => new Set());
   const [seams, setSeams] = useState<ReadonlySet<string>>(() => new Set());
-  const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(
-    null,
-  );
+  const [lightboxState, setLightboxState] = useState<{
+    image: { src: string; alt: string };
+    gallery: { src: string; alt: string }[];
+  } | null>(null);
   const clockNowRef = useRef(Date.now());
   // Ref holds top item id so `triggerLoadEarlier` / `ResizeObserver` never depend on `view.items`.
   const topItemIdRef = useRef<string | undefined>(view.items[0]?.id);
@@ -386,7 +387,25 @@ export function TimelineView({
     });
   }, []);
 
-  const openImage = useCallback((src: string, alt: string) => setLightboxImage({ src, alt }), []);
+  const openImage = useCallback((src: string, alt: string) => {
+    const gallery: { src: string; alt: string }[] = [];
+    const seen = new Set<string>();
+    const root = trackRef.current;
+    if (root) {
+      for (const el of Array.from(
+        root.querySelectorAll<HTMLImageElement>("img.ls-md-image[src], img.ls-attachment-img[src]"),
+      )) {
+        const s = el.getAttribute("src") ?? el.src;
+        if (!s || seen.has(s)) continue;
+        seen.add(s);
+        gallery.push({ src: s, alt: el.alt || "" });
+      }
+    }
+    if (!seen.has(src)) {
+      gallery.push({ src, alt });
+    }
+    setLightboxState({ image: { src, alt }, gallery });
+  }, []);
 
   const orderedItems = useMemo(
     () => desktopTimelineItems(cardsAtTurnEnd(view.items, view.turnBreaks), workflows, subagents),
@@ -1221,8 +1240,12 @@ export function TimelineView({
 
       {/* Lightbox dialog for message / tool images */}
       <ImageLightboxDialog
-        image={lightboxImage}
-        onClose={() => setLightboxImage(null)}
+        image={lightboxState?.image ?? null}
+        gallery={lightboxState?.gallery}
+        onSelectImage={(next) =>
+          setLightboxState((prev) => (prev ? { ...prev, image: next } : { image: next, gallery: [next] }))
+        }
+        onClose={() => setLightboxState(null)}
       />
     </>
   );

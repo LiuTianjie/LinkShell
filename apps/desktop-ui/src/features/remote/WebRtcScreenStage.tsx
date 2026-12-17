@@ -58,6 +58,8 @@ export function WebRtcScreenStage({
 }: SharedStageProps): JSX.Element {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
+  const frameRectRef = useRef<{ x: number; y: number; width: number; height: number } | null>(null);
+  const cursorEchoRef = useRef<HTMLSpanElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeRef = useRef<HTMLTextAreaElement | null>(null);
@@ -72,11 +74,6 @@ export function WebRtcScreenStage({
     dpr: number;
   }>({ width: 1280, height: 720, dpr: 1 });
   const [receiverState, setReceiverState] = useState<ReceiverState | null>(null);
-  const [cursorEcho, setCursorEcho] = useState<{
-    x: number;
-    y: number;
-    at: number;
-  } | null>(null);
 
   const localPlat = screenPlatform(rawPlatform);
   const remotePlat = screenPlatform(remotePlatform);
@@ -154,6 +151,7 @@ export function WebRtcScreenStage({
     if (!video || !canvas) return undefined;
 
     const initial = latestTargetRef.current;
+    const cursorEchoEl = cursorEchoRef.current;
     let echoClearTimer: ReturnType<typeof setTimeout> | undefined;
 
     const receiver = new ScreenReceiver({
@@ -181,10 +179,17 @@ export function WebRtcScreenStage({
         }
       },
       onCursor: (x, y) => {
-        setCursorEcho({ x, y, at: Date.now() });
+        // Mutate the cursor echo element directly instead of triggering React re-renders on cursor updates.
+        if (cursorEchoEl) {
+          cursorEchoEl.style.left = `${(x * 100).toFixed(2)}%`;
+          cursorEchoEl.style.top = `${(y * 100).toFixed(2)}%`;
+          cursorEchoEl.style.opacity = "1";
+        }
         clearTimeout(echoClearTimer);
         echoClearTimer = setTimeout(() => {
-          setCursorEcho(null);
+          if (cursorEchoEl) {
+            cursorEchoEl.style.opacity = "0";
+          }
         }, 900);
       },
     });
@@ -194,6 +199,9 @@ export function WebRtcScreenStage({
     return () => {
       latestTargetRef.current.onRegisterAudioUnlock?.(undefined);
       clearTimeout(echoClearTimer);
+      if (cursorEchoEl) {
+        cursorEchoEl.style.opacity = "0";
+      }
       receiver.stop();
       if (receiverRef.current === receiver) receiverRef.current = null;
     };
@@ -320,18 +328,45 @@ export function WebRtcScreenStage({
     return snappedRect(raw, stageSize.dpr);
   }, [receiverState?.picture, stageSize.dpr, stageSize.height, stageSize.width]);
 
+  const refreshFrameRect = useCallback(() => {
+    const node = frameRef.current;
+    if (!node) {
+      frameRectRef.current = null;
+      return;
+    }
+    const box = node.getBoundingClientRect();
+    frameRectRef.current = { x: box.left, y: box.top, width: box.width, height: box.height };
+  }, []);
+
+  // Cache `frameRef.getBoundingClientRect()` across resize/scroll/layout changes so high-frequency
+  // `pointermove` events (120-1000 Hz) never trigger synchronous browser layout reflows.
+  useEffect(() => {
+    const node = frameRef.current;
+    if (!node) return undefined;
+    refreshFrameRect();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(refreshFrameRect) : undefined;
+    observer?.observe(node);
+    if (viewportRef.current) observer?.observe(viewportRef.current);
+    window.addEventListener("resize", refreshFrameRect);
+    window.addEventListener("scroll", refreshFrameRect, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", refreshFrameRect);
+      window.removeEventListener("scroll", refreshFrameRect, true);
+    };
+  }, [refreshFrameRect, snappedStageBox.height, snappedStageBox.width, stageSize.height, stageSize.width, fullscreen]);
+
   const resolvePointerFraction = useCallback(
     (clientX: number, clientY: number, clamp = false) => {
-      const node = frameRef.current;
-      if (!node) return undefined;
-      const box = node.getBoundingClientRect();
-      return pictureFraction(
-        { x: box.left, y: box.top, width: box.width, height: box.height },
-        clientX,
-        clientY,
-        clamp,
-        fullscreen,
-      );
+      let box = frameRectRef.current;
+      if (!box || box.width <= 0 || box.height <= 0) {
+        const node = frameRef.current;
+        if (!node) return undefined;
+        const measured = node.getBoundingClientRect();
+        box = { x: measured.left, y: measured.top, width: measured.width, height: measured.height };
+        if (box.width > 0 && box.height > 0) frameRectRef.current = box;
+      }
+      return pictureFraction(box, clientX, clientY, clamp, fullscreen);
     },
     [fullscreen],
   );
@@ -474,6 +509,7 @@ export function WebRtcScreenStage({
           cursor: customCursorStyle,
         }}
         className="ls-screen-fitted-frame"
+        onPointerEnter={refreshFrameRect}
         onPointerMove={handlePointerMove}
         onPointerDown={handlePointerDown}
         onPointerUp={handlePointerUp}
@@ -487,6 +523,7 @@ export function WebRtcScreenStage({
           ref={videoRef}
           muted
           playsInline
+          disablePictureInPicture
           data-hidden={!showVideo ? "true" : undefined}
           className="ls-screen-media"
         />
@@ -495,16 +532,15 @@ export function WebRtcScreenStage({
           data-hidden={!showCanvas ? "true" : undefined}
           className="ls-screen-media"
         />
-        {cursorEcho && (showVideo || showCanvas) ? (
-          <span
-            aria-hidden="true"
-            style={{
-              left: `${(cursorEcho.x * 100).toFixed(2)}%`,
-              top: `${(cursorEcho.y * 100).toFixed(2)}%`,
-            }}
-            className="ls-screen-cursor-echo"
-          />
-        ) : null}
+        <span
+          ref={cursorEchoRef}
+          aria-hidden="true"
+          style={{
+            opacity: 0,
+            display: showVideo || showCanvas ? undefined : "none",
+          }}
+          className="ls-screen-cursor-echo"
+        />
       </div>
 
       <textarea

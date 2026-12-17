@@ -75,6 +75,9 @@ function toScreenFailureReason(reason: unknown): ScreenFailureReason {
  * out of the Metal layer (`holes`) so it shows and takes its clicks while the picture stays live
  * around it; an unmeasurable open `<select>` picker collapses the rect to `0×0` until it closes.
  */
+/** Last known display refresh rate reported by NativeScreen, reused across mounts to prevent 60 Hz startup mismatch. */
+let cachedNativeDisplayFps: number | undefined;
+
 export function NativeMetalStage({
   link,
   streams,
@@ -107,7 +110,9 @@ export function NativeMetalStage({
   const [retrying, setRetrying] = useState(false);
   const [dormant, setDormant] = useState(false);
   const [fittedWidth, setFittedWidth] = useState<string | undefined>(undefined);
-  const [displayFps, setDisplayFps] = useState<number | undefined>(undefined);
+  const [displayFps, setDisplayFps] = useState<number | undefined>(
+    () => cachedNativeDisplayFps,
+  );
   const [displays, setDisplays] = useState<ScreenDisplayInfo[]>([]);
   const [nativeStatus, setNativeStatus] = useState<NativeScreenStatus>({});
   const [error, setError] = useState<string | undefined>(undefined);
@@ -458,6 +463,7 @@ export function NativeMetalStage({
           return;
         }
         if (typeof next.displayFps === "number" && next.displayFps > 0) {
+          cachedNativeDisplayFps = next.displayFps;
           setDisplayFps(next.displayFps);
         }
         setNativeStatus((prev) => ({ ...prev, ...next }));
