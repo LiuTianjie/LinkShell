@@ -381,11 +381,6 @@ public final class NativeDirectReceiver {
   /// - `.ok` -> `decode_ok = 1` (acknowledges `ltrToken`)
   /// - `.discontinuity` -> `decode_ok = 2` (LTR-preserving `RECOVERY_EXPIRED`, keeps `confirmed_ltr_token`)
   /// - `.error` -> `decode_ok = 0` (`RECOVERY_DECODE_ERR`, reserved for cold-start / actual VT failure)
-  ///
-  /// Integration note (`@integrator`): once `@mac-sender`'s
-  /// `NativeTransportSession.notifyFrameDiscontinuity(frameId:ltrToken:)` is cherry-picked onto
-  /// `NativeTransportBridge.swift`, switch `.discontinuity` below to:
-  /// `session.notifyFrameDiscontinuity(frameId: frameId, ltrToken: 0)`.
   private func reportDecodeFeedback(
     session: NativeTransportSession?,
     frameId: UInt32,
@@ -398,9 +393,7 @@ public final class NativeDirectReceiver {
     case .ok:
       session.notifyFrameDecoded(frameId: frameId, ltrToken: ltrToken, ok: true)
     case .discontinuity:
-      // Pre-integration fallback until `NativeTransportSession.notifyFrameDiscontinuity(frameId:ltrToken:)`
-      // lands from `@mac-sender` on `NativeTransportBridge.swift`.
-      session.notifyFrameDecoded(frameId: frameId, ltrToken: 0, ok: false)
+      session.notifyFrameDiscontinuity(frameId: frameId, ltrToken: 0)
     case .error:
       session.notifyFrameDecoded(frameId: frameId, ltrToken: 0, ok: false)
     }
