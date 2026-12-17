@@ -90,6 +90,7 @@ describe("browserDirect early ICE offer resolution", () => {
 
       constructor(config: RTCConfiguration) {
         this.config = config;
+        // eslint-disable-next-line @typescript-eslint/no-this-alias
         lastInstance = this;
       }
 
@@ -234,6 +235,7 @@ describe("ScreenReceiver early ICE ordering, frame callback stop & scroll placem
       oniceconnectionstatechange: unknown = null;
 
       constructor() {
+        // eslint-disable-next-line @typescript-eslint/no-this-alias
         pcInstance = this;
       }
 
@@ -724,6 +726,7 @@ describe("Round 2 desktop LAN racing, zero-RTT capabilities, physical keys, sust
       onconnectionstatechange: unknown = null;
       oniceconnectionstatechange: unknown = null;
       constructor() {
+        // eslint-disable-next-line @typescript-eslint/no-this-alias
         pcInstance = this;
       }
       getTransceivers() {

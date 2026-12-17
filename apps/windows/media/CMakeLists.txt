@@ -203,6 +203,7 @@ if(LINKSHELL_BUILD_VIEWER AND LINKSHELL_TRANSPORT_LIB AND EXISTS "${LINKSHELL_TR
     advapi32.lib
     userenv.lib
     ntdll.lib
+    synchronization.lib
   )
 endif()
 
@@ -357,6 +358,6 @@ target_link_libraries(LinkShell.Media PRIVATE
 if(LINKSHELL_TRANSPORT_LIB AND EXISTS "${LINKSHELL_TRANSPORT_LIB}")
   target_include_directories(LinkShell.Media PRIVATE "${LINKSHELL_TRANSPORT_INCLUDE}")
   target_compile_definitions(LinkShell.Media PRIVATE LINKSHELL_HAS_RUST_TRANSPORT=1)
-  target_link_libraries(LinkShell.Media PRIVATE "${LINKSHELL_TRANSPORT_LIB}")
+  target_link_libraries(LinkShell.Media PRIVATE "${LINKSHELL_TRANSPORT_LIB}" synchronization.lib)
 endif()
 endif()

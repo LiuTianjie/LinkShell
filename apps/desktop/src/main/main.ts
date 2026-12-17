@@ -1461,12 +1461,12 @@ async function setMacVirtualMic(action: "install" | "uninstall"): Promise<MacVir
     if (out.startsWith("{")) {
       try {
         const parsed = JSON.parse(out) as { error?: string };
-        if (parsed.error) throw new Error(parsed.error);
+        if (parsed.error) throw new Error(parsed.error, { cause: error });
       } catch (inner) {
         if (inner instanceof Error && inner.message !== out) throw inner;
       }
     }
-    throw new Error(err.message || (action === "install" ? "虚拟麦克风安装失败" : "虚拟麦克风卸载失败"));
+    throw new Error(err.message || (action === "install" ? "虚拟麦克风安装失败" : "虚拟麦克风卸载失败"), { cause: error });
   }
 }
 

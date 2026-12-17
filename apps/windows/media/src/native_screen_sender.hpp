@@ -2,6 +2,7 @@
 
 #ifdef LINKSHELL_HAS_RUST_TRANSPORT
 
+#include <strmif.h>
 #include <codecapi.h>
 #include <mfapi.h>
 #include <mfidl.h>

@@ -83,7 +83,7 @@ describe("automatic screen playback", () => {
   it("generates an executable iOS native pointer bridge that blocks stray typing focus on older hosts", () => {
     const script = screenNativePointerBridgeScript();
     const posted: unknown[] = [];
-    const listeners = new Map<string, { fn: (ev: any) => void; capture: boolean }[]>();
+    const listeners = new Map<string, { fn: (ev: unknown) => void; capture: boolean }[]>();
     const makeEl = (id: string, classes: string[] = []) => {
       const set = new Set(classes);
       let focused = 0;
@@ -92,10 +92,10 @@ describe("automatic screen playback", () => {
         id,
         tagName: id === "typing" || id === "shortcut" ? "TEXTAREA" : "DIV",
         classList: { contains: (c: string) => set.has(c), add: (c: string) => set.add(c), remove: (c: string) => set.delete(c) },
-        addEventListener: (type: string, fn: (ev: any) => void, opts?: any) => {
+        addEventListener: (type: string, fn: (ev: unknown) => void, opts?: boolean | { capture?: boolean }) => {
           const key = `${id}:${type}`;
           const list = listeners.get(key) ?? [];
-          list.push({ fn, capture: opts === true || opts?.capture === true });
+          list.push({ fn, capture: opts === true || (typeof opts === "object" && opts?.capture === true) });
           listeners.set(key, list);
         },
         focus: () => { focused += 1; },
@@ -121,13 +121,16 @@ describe("automatic screen playback", () => {
     const fakeDocument = {
       activeElement: null,
       body: {},
-      documentElement: { appendChild: (node: any) => styles.push(node) },
-      head: { appendChild: (node: any) => styles.push(node) },
+      documentElement: { appendChild: (node: { textContent: string }) => styles.push(node) },
+      head: { appendChild: (node: { textContent: string }) => styles.push(node) },
       createElement: () => ({ textContent: "" }),
       getElementById: (id: string) => elements[id] ?? null,
       addEventListener: () => {},
     };
-    const fakeWindow: any = {
+    const fakeWindow: {
+      webkit: { messageHandlers: { linkshellScreen: { postMessage: (msg: unknown) => void } } };
+      __linkshellNativePointerState?: unknown;
+    } = {
       webkit: { messageHandlers: { linkshellScreen: { postMessage: (msg: unknown) => posted.push(msg) } } },
     };
 
