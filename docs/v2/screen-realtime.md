@@ -113,7 +113,7 @@ Host 验证、合并并串行应用配置。Mac 用 `rtc.configure` 调整采集
 
 H.264 能力同时提供 Constrained High（`640c`）和 High（`6400`），均使用现有 High 编码实现。ObjC 工厂原本只列出前者，而 Chrome 的接收能力列出后者；libwebrtc 将两者视为不同 profile，只有前者时 Chrome 会退到 Baseline。新增 High 能力保留原生 profile 的优先顺序以及 Baseline 兼容选项，不改写 offer/answer，不调整采集、码率或帧率策略。网页连接信息显示实际协商的 codec/profile 和接收码率；诊断模式另外记录浏览器愿意提供的解码器信息，缺失时不推断是否硬解。
 
-`MaxFrameDelayCount=0` 只是尝试设置；历史硬件检查不支持该属性的设置/读取，不能据此声称编码零排队。iOS 原生接收端在硬件支持时请求 HEVC（`?codec=hevc`）：Mac 在低延迟硬件编码器探测通过后，用同一低延迟 VideoToolbox 模式编 HEVC，不支持时保留 H.264；libwebrtc M154 负责 H.265 RTP 打包/拆包，两端的 VideoToolbox 解码器是 `apps/client/modules/link-screen/ios/HEVCDecoder.swift`（Mac 回环接收端链接同一文件）。旧主机或旧 Mac App 不认这个参数，照旧发 H.264；网页工作台仅在浏览器的 WebRTC 接收能力明确包含 H.265 时请求 HEVC，也可手动选择 H.264；Android 不请求 HEVC。AV1、HDR、4:4:4 不是现行主链路能力。
+`MaxFrameDelayCount=0` 只是尝试设置；历史硬件检查不支持该属性的设置/读取，不能据此声称编码零排队。移动端（iOS / Android）原生接收端通过自研 Rust UDP + 纯 Rust RFC 5766 TURN（`?transport=native&turn=1&codec=hevc`）直接接收低延迟 HEVC / H.264（支持硬件 10-bit 4:4:4 时协商 HEVC Main44410，不支持时保留 4:2:0 / H.264）；浏览器兼容 WebRTC 路径由 Mac 端独立的 `apps/mac/Sources/LinkShell/HEVCDecoder.swift` 与 `libwebrtc M154` 承担。旧主机或不提供原生通道的主机会通过 `native.off` / `rtc.offer` 自动回退到兼容模式。
 
 ### 3.3 网络、恢复与播放等待
 
@@ -124,16 +124,16 @@ Mac 使用未修改上游的 stasel/WebRTC M154 预编译框架。libwebrtc 负�
 - 协商成功、收到保护包、实际恢复丢包、减少冻结是四层不同的证据。现有回环只证明前两层，不能代替手机弱网验收。
 - ICE 持续收集候选，可尝试已配置的 TURN。Wi-Fi 与蜂窝切换后的恢复效果仍需设备测试。
 
-## 4. iOS 原生接收与显示
+## 4. 移动端原生接收与显示（iOS / Android）
 
-`apps/client/modules/link-screen` 和 `react-native-webrtc` 共用一份 libwebrtc：iOS 自 2026-10-12 起与 Mac 同为 M154（`WebRTC-lib 154.0.0`，stasel 的上游未改构建）。`react-native-webrtc` 124.0.8 只认 JitsiWebRTC 124，经 `patches/react-native-webrtc@124.0.8.patch` 改依赖并适配 M154 的 `RTCCryptoOptions` 初始化；Android 仍用它自带的 124。WKWebView 的能力仍不能由此推定。
+`apps/client/modules/link-screen` 已完全移除 `react-native-webrtc`、`WebRTC-lib` 与 `org.jitsi:webrtc` 依赖，两端均直接链接自研 Rust 传输核心（`packages/transport-rs`：Noise_KK + XChaCha20-Poly1305、BBRv2 混合拥塞控制、SIMD RS-FEC、LTR + `decode_ok=2` 软恢复、Global IPv6 / PCP / NAT-PMP / UPnP / Dual-STUN 及纯 Rust RFC 5766 TURN）。iOS 通过静态 `LinkShellTransport.xcframework` + `NativeVideoDecoderIOS`（VideoToolbox H.264 / HEVC 4:2:0 / 10-bit 4:4:4）+ `ScreenMetalView` 渲染；Android 通过 JNI `liblinkshell_transport_jni.so` + 零拷贝硬件 `MediaCodec` + 原生 `SurfaceView` 渲染。WKWebView / Android WebView 仅保留兼容回退与控制层。
 
 ### 4.1 解码、最新帧与 Metal
 
-1. `ScreenConnection` 通过本机转发器上的 WebSocket 收发信令，原生 PeerConnection 接收视频轨道。
-2. WebRTC 的 VideoToolbox H.264 解码器输出 `RTCCVPixelBuffer`；正常播放不加逐帧诊断包装。
-3. `ScreenMailbox` 只保留最新的待呈现已解码帧。新帧替换尚未使用的旧帧，压住这一段的画面年龄；压缩参考帧仍由 WebRTC 管理，不能任意丢弃。
-4. `CVMetalTextureCache` 将 NV12 的 Y / UV 平面映射为 `R8` / `RG8` 纹理，一次 Metal 绘制完成 YUV 转换、缩放和画面呈现。代码同时兼容解码器给出的 BGRA 缓冲。
+1. `ScreenConnection` 通过本机转发器上的 WebSocket 收发 `native.*` 信令（含 `turnServers`、`native.candidate` trickle 与 `native.path`），由自研 Rust UDP 通道承载视频、音频、虚拟麦克风与紧凑二进制输入。
+2. iOS `NativeVideoDecoderIOS` 通过 VideoToolbox 直接输出 `CVPixelBuffer`（支持 10-bit `x444` / 8-bit `444v` / `420v` / `32BGRA`），经 24 帧 / 150 ms 解码邮箱保留最新 KEY/LTR 锚点；Android `NativeVideoDecoderAndroid` 直接解码至 `SurfaceView` 的 GPU `Surface`。
+3. `ScreenMailbox` 只保留最新的待呈现已解码帧，避免渲染积压；网络与参考帧恢复由 Rust 传输层（NACK / RS-FEC / LTR 刷新）与接收端 `decode_ok`（`1` 成功 / `2` 软不连续 / `0` 硬解错误）闭环驱动。
+4. `CVMetalTextureCache` 将 10-bit / 8-bit YUV 平面直接映射为 Metal 纹理（`.r16Unorm` / `.rg16Unorm` 或 `.r8Unorm` / `.rg8Unorm`），一次 Metal 绘制完成色彩矩阵转换、Catmull-Rom / CAS 锐化与呈现。
 5. 纹理和画面保持存活直到 GPU 完成读取。帧不进入 WebView JS 或 React Native JS，也不先转换成 UIImage。
 
 ### 4.2 按显示时机提交
