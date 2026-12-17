@@ -12,7 +12,8 @@ use crate::cc::{CcConfig, DesktopCongestionController, NetworkFeedback};
 use crate::crypto::{
     answer_sign_message, derive_session_keys, hello_sign_message, offer_sign_message,
     verify_ed25519, CryptoError, EphemeralX25519, IdentityKeys, PacketCipher, PacketHeader,
-    MAX_PLAINTEXT_BYTES, MAX_RX_DATAGRAM_BYTES, MAX_RX_PLAINTEXT_BYTES, PACKET_HEADER_LEN,
+    MAX_DATAGRAM_BYTES, MAX_PLAINTEXT_BYTES, MAX_RX_DATAGRAM_BYTES, MAX_RX_PLAINTEXT_BYTES,
+    PACKET_HEADER_LEN,
 };
 use crate::fec::AdaptiveFecPolicy;
 use crate::protocol::{
@@ -470,9 +471,15 @@ pub(crate) struct RxLossTracker {
 
 impl RxLossTracker {
     pub fn reset_at(&mut self, base_seq: u64) {
-        self.initialized = base_seq > 0;
-        self.committed_seq = base_seq;
-        self.highest_seq = base_seq;
+        if base_seq == 0 || PacketCipher::is_probe_seq(base_seq) {
+            self.initialized = false;
+            self.committed_seq = 0;
+            self.highest_seq = 0;
+        } else {
+            self.initialized = true;
+            self.committed_seq = base_seq;
+            self.highest_seq = base_seq;
+        }
         self.missing.clear();
         self.received_since_take = 0;
         self.lost_since_take = 0;
@@ -641,6 +648,9 @@ struct SharedState {
     retransmit_cache: VecDeque<(u32, CachedFrameShards)>,
     frame_deadline_us: u64,
     last_fec_overhead_pct: u8,
+    /// Latched true if an RFC1918 VPN/tunnel returns `EMSGSIZE` on `LAN_SHARD_DATA_CHUNK` (1400B UDP),
+    /// permanently falling back to MTU-safe `WAN_SHARD_DATA_CHUNK` (1232B UDP) for the session.
+    lan_pmtu_disabled: bool,
     pending_cursor: Option<(u32, u16, u16, u8)>,
 
     // Video receiver state
@@ -649,6 +659,11 @@ struct SharedState {
     last_acked_ltr_token: u32,
     last_fb_decoded_frame: u32,
     last_fb_ltr_token: u32,
+    /// Set by Receiver `reset_recovery()` / `notify_frame_decoded(..., false)` and cleared ONLY
+    /// once a real post-request `FRAME_FLAG_KEY` is assembled and confirmed decoded cleanly,
+    /// ensuring periodic retries never downgrade to `RECOVERY_EXPIRED`.
+    needs_true_keyframe: bool,
+    last_post_req_keyframe_id: u32,
     pending_recovery_req: Option<(u32, u32, u8)>,
     last_shard_send_us: u64,
     last_shard_recv_us: u64,
@@ -699,8 +714,86 @@ impl SharedState {
         }
     }
 
+    /// Applies an active-path transition (`prev_active -> new_active`), resetting CC's OWD/RTT
+    /// baselines when migrating across distinct paths so LAN -> Tailscale/WAN failover never
+    /// latches stale LAN baselines into permanent false `Overusing`, dropping any oversized
+    /// LAN-PMTU shards on downgrade to WAN/Tailscale, and returning a state notification when
+    /// already `Connected` so callers update `is_lan` / `rtt_us` immediately.
+    fn apply_path_switch(
+        &mut self,
+        prev_active: Option<SocketAddr>,
+        switched: Option<SocketAddr>,
+        now_us: u64,
+    ) -> Option<(TransportState, u32, bool)> {
+        if let (Some(old_addr), Some(new_addr)) = (prev_active, switched) {
+            if old_addr != new_addr {
+                if let Some(entry) = self.paths.active_entry().cloned() {
+                    let path_rtt = if entry.srtt_us > 0.0 {
+                        Some(entry.srtt_us.round() as u64)
+                    } else if entry.min_rtt_us.is_finite() {
+                        Some(entry.min_rtt_us.round() as u64)
+                    } else {
+                        None
+                    };
+                    self.cc.on_path_switched(entry.is_private_lan, path_rtt);
+                    if path_rtt.is_none() {
+                        self.last_keepalive_tx_us = 0;
+                    }
+                    if self.active_shard_data_chunk() <= WAN_SHARD_DATA_CHUNK {
+                        let _ = self.drop_oversized_lan_shards(now_us);
+                    }
+                    if self.state == TransportState::Connected {
+                        return Some((
+                            TransportState::Connected,
+                            self.cc.rtt_us(),
+                            self.cc.is_lan(),
+                        ));
+                    }
+                }
+                return None;
+            }
+        }
+        self.sync_cc_active_path();
+        None
+    }
+
+    /// Drops queued/cached video shards exceeding WAN PMTU (`WAN_SHARD_DATA_CHUNK`) after an
+    /// `EMSGSIZE` error (e.g. RFC1918 VPN with low MTU) or a LAN -> Tailscale/WAN failover,
+    /// triggering recovery if any in-flight data shard was evicted so the next frame encodes
+    /// cleanly at `WAN_SHARD_DATA_CHUNK` (`<= 1232B` UDP).
+    fn drop_oversized_lan_shards(&mut self, now_us: u64) -> bool {
+        let mut evicted_data = false;
+        let mut retained_bytes = 0usize;
+        self.paced_shards.retain(|item| {
+            let keep = item.shard.payload.len() <= WAN_SHARD_DATA_CHUNK;
+            if keep {
+                retained_bytes += item.shard.payload.len() + 64;
+            } else if !item.is_parity {
+                evicted_data = true;
+            }
+            keep
+        });
+        self.paced_bytes = retained_bytes;
+        self.cc.set_queued_bytes(retained_bytes);
+        self.urgent_shards
+            .retain(|sh| sh.payload.len() <= WAN_SHARD_DATA_CHUNK);
+        self.retransmit_cache.retain(|(_, cached)| {
+            cached
+                .shards
+                .values()
+                .all(|e| e.shard.payload.len() <= WAN_SHARD_DATA_CHUNK)
+        });
+        if evicted_data {
+            let last_f = self.last_encoded_frame_id;
+            let srtt = self.cc.rtt_us();
+            self.ltr
+                .on_recovery_request_at(last_f, 0, RECOVERY_EXPIRED, now_us, srtt);
+        }
+        evicted_data
+    }
+
     fn active_shard_data_chunk(&self) -> usize {
-        if self.peer_supports_v2 && self.cc.is_lan() {
+        if !self.lan_pmtu_disabled && self.peer_supports_v2 && self.cc.is_lan() {
             if let Some(entry) = self.paths.active_entry() {
                 if entry.is_private_lan && !entry.is_tailscale {
                     return LAN_SHARD_DATA_CHUNK;
@@ -718,7 +811,15 @@ impl SharedState {
         }
         self.state = next;
         if next == TransportState::Connected {
-            self.connected_since_us = self.now_us();
+            let now = self.now_us();
+            self.connected_since_us = now;
+            if self.cc.rtt_us() > 0 {
+                self.last_keepalive_tx_us = now.max(1);
+            } else {
+                // Force an immediate keepalive ping on the active path so true RTT / `is_lan`
+                // are measured right away even when connected via fallback or legacy peer.
+                self.last_keepalive_tx_us = 0;
+            }
         }
         Some((next, self.cc.rtt_us(), self.cc.is_lan()))
     }
@@ -1073,8 +1174,8 @@ fn wait_socket_readable(socket: &UdpSocket, timeout_us: u64) {
     {
         #[repr(C)]
         struct Timespec {
-            tv_sec: i64,
-            tv_nsec: i64,
+            tv_sec: isize,
+            tv_nsec: isize,
         }
         extern "C" {
             fn ppoll(
@@ -1092,7 +1193,7 @@ fn wait_socket_readable(socket: &UdpSocket, timeout_us: u64) {
         let clamped_us = timeout_us.clamp(25, 10_000);
         let ts = Timespec {
             tv_sec: 0,
-            tv_nsec: (clamped_us * 1_000) as i64,
+            tv_nsec: (clamped_us * 1_000) as isize,
         };
         unsafe {
             let _ = ppoll(&mut pfd, 1, &ts, std::ptr::null());
@@ -1412,6 +1513,25 @@ fn is_transient_tx_full(err: &std::io::Error) -> bool {
         // ENOBUFS: macOS/BSD = 55, Linux = 105, Windows WSAENOBUFS = 10055, WSAEWOULDBLOCK = 10035
         Some(55) | Some(105) | Some(10055) | Some(10035) => true,
         _ => false,
+    }
+}
+
+#[inline]
+fn is_msg_too_long(err: &std::io::Error) -> bool {
+    #[cfg(target_vendor = "apple")]
+    const EMSGSIZE_CODE: i32 = 40;
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    const EMSGSIZE_CODE: i32 = 90;
+    #[cfg(windows)]
+    const EMSGSIZE_CODE: i32 = 10040;
+    #[cfg(any(unix, windows))]
+    {
+        err.raw_os_error() == Some(EMSGSIZE_CODE)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = err;
+        false
     }
 }
 
@@ -1788,6 +1908,7 @@ impl TransportEngine {
             retransmit_cache: VecDeque::with_capacity(MAX_RETRANSMIT_CACHE_MIN_FRAMES),
             frame_deadline_us: (deadline_ms as u64) * 1000,
             last_fec_overhead_pct: 0,
+            lan_pmtu_disabled: false,
             pending_cursor: None,
 
             reassembler: FrameReassembler::new(deadline_ms),
@@ -1795,6 +1916,8 @@ impl TransportEngine {
             last_acked_ltr_token: 0,
             last_fb_decoded_frame: 0,
             last_fb_ltr_token: 0,
+            needs_true_keyframe: false,
+            last_post_req_keyframe_id: 0,
             pending_recovery_req: None,
             last_shard_send_us: 0,
             last_shard_recv_us: 0,
@@ -2311,6 +2434,16 @@ impl TransportEngine {
         {
             let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
             if decode_ok {
+                if s.needs_true_keyframe {
+                    // Only clear `needs_true_keyframe` once a real post-request `FRAME_FLAG_KEY`
+                    // has been assembled and confirmed decoded cleanly; ignore stale pre-reset ACKs.
+                    if s.last_post_req_keyframe_id > 0 && frame_id >= s.last_post_req_keyframe_id {
+                        s.needs_true_keyframe = false;
+                        s.last_post_req_keyframe_id = 0;
+                    } else {
+                        return Ok(());
+                    }
+                }
                 if frame_id > s.last_decoded_frame {
                     s.last_decoded_frame = frame_id;
                 }
@@ -2319,11 +2452,17 @@ impl TransportEngine {
                     wake = true;
                 }
             } else {
+                let already_waiting_pre_key =
+                    s.needs_true_keyframe && s.last_post_req_keyframe_id == 0;
                 s.reassembler.mark_decode_error();
                 let last_good = s.last_decoded_frame;
                 s.last_acked_ltr_token = 0;
-                s.pending_recovery_req = Some((last_good, 0, RECOVERY_DECODE_ERR));
-                wake = true;
+                s.needs_true_keyframe = true;
+                s.last_post_req_keyframe_id = 0;
+                if !already_waiting_pre_key {
+                    s.pending_recovery_req = Some((last_good, 0, RECOVERY_DECODE_ERR));
+                    wake = true;
+                }
             }
         }
         if wake {
@@ -2437,13 +2576,18 @@ impl TransportEngine {
             s.ltr.reset_require_keyframe();
             s.paced_shards.clear();
             s.paced_bytes = 0;
+            s.cc.set_queued_bytes(0);
             s.urgent_shards.clear();
             s.reassembler.reset();
             s.audio_rx_pending.clear();
+            s.last_decoded_frame = 0;
+            s.last_fb_decoded_frame = 0;
             s.last_acked_ltr_token = 0;
             s.last_fb_ltr_token = 0;
+            s.last_post_req_keyframe_id = 0;
             s.has_fresh_shard_sample = false;
             if s.role == Role::Receiver {
+                s.needs_true_keyframe = true;
                 s.pending_recovery_req = Some((0, 0, RECOVERY_KEY_NEEDED));
             }
         }
@@ -2471,6 +2615,7 @@ impl Drop for TransportEngine {
 enum SendOutcome {
     Sent,
     WouldBlock,
+    MsgTooLong,
     Failed,
 }
 
@@ -2518,6 +2663,15 @@ fn send_sealed_to(
         Err(ref e) if is_transient_tx_full(e) => {
             // NEVER burn `cipher.next_seq` on EAGAIN/ENOBUFS — caller will re-queue at front!
             SendOutcome::WouldBlock
+        }
+        Err(ref e) if is_msg_too_long(e) => {
+            // Corporate RFC1918 VPNs (WireGuard/IPSec) often cap MTU at 1280-1400B.
+            // Latch `lan_pmtu_disabled` so subsequent frames drop cleanly to 1232B WAN PMTU
+            // without ever burning `cipher.next_seq`!
+            if scratch.len() > MAX_DATAGRAM_BYTES {
+                s.lan_pmtu_disabled = true;
+            }
+            SendOutcome::MsgTooLong
         }
         Err(_) => SendOutcome::Failed,
     }
@@ -2775,11 +2929,19 @@ fn io_loop(
                                 Ok(hdr) => {
                                     // Scored PathTable update: NEVER let a late slower Tailscale/WAN
                                     // hole-punch hijack an active RFC1918 LAN path!
-                                    let _ = s.paths.on_rx(from, now_us);
-                                    s.sync_cc_active_path();
+                                    let prev_active = s.paths.active_addr();
+                                    let switched_rx = s.paths.on_rx(from, now_us);
+                                    if let Some(ev) =
+                                        s.apply_path_switch(prev_active, switched_rx, now_us)
+                                    {
+                                        state_event = Some(ev);
+                                    }
                                     s.last_rx_us = now_us;
 
                                     let is_probe_pkt = PacketCipher::is_probe_seq(hdr.packet_seq);
+                                    let is_keepalive_reply = hdr.pkt_type == PKT_KEEPALIVE
+                                        && !plain_buf.is_empty()
+                                        && plain_buf[0] != 0;
                                     if s.state == TransportState::Connected {
                                         s.has_seen_aead = true;
                                         if !is_probe_pkt {
@@ -2787,19 +2949,36 @@ fn io_loop(
                                         }
                                     } else if s.role == Role::Sender
                                         && s.state == TransportState::Connecting
-                                        && hdr.pkt_type != PKT_KEEPALIVE
+                                        && s.handshake_ack_sent_us > 0
+                                        && !is_keepalive_reply
                                     {
-                                        // Fallback completion if HELLO_CONFIRM was dropped or peer is legacy.
+                                        // Fallback completion if HELLO_CONFIRM dropped (incl. PKT_KEEPALIVE ping!)
+                                        // or peer is legacy. Only feed elapsed time as RTT if fresh (<=30ms) AND
+                                        // from the active path; otherwise trigger an immediate keepalive ping to
+                                        // measure true active-path RTT without poisoning LAN classification!
                                         s.has_seen_aead = true;
-                                        if s.handshake_ack_sent_us > 0 {
-                                            let rtt_us = now_us
-                                                .saturating_sub(s.handshake_ack_sent_us)
-                                                .clamp(100, 2_000_000);
-                                            let _ = s.paths.on_rtt(from, rtt_us, now_us);
-                                            s.sync_cc_active_path();
-                                            s.cc.on_handshake_rtt(rtt_us, now_us);
+                                        let elapsed = now_us.saturating_sub(s.handshake_ack_sent_us);
+                                        if elapsed > 0 && elapsed <= 30_000 {
+                                            let prev_a = s.paths.active_addr();
+                                            let sw = s.paths.on_rtt(from, elapsed, now_us);
+                                            let _ = s.apply_path_switch(prev_a, sw, now_us);
+                                            if s.paths.active_addr() == Some(from) {
+                                                s.cc.on_handshake_rtt(elapsed, now_us);
+                                            } else if let Some(active_rtt) =
+                                                s.paths.active_entry().and_then(|e| {
+                                                    if e.srtt_us > 0.0 {
+                                                        Some(e.srtt_us.round() as u64)
+                                                    } else if e.min_rtt_us.is_finite() {
+                                                        Some(e.min_rtt_us.round() as u64)
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                            {
+                                                s.cc.on_handshake_rtt(active_rtt, now_us);
+                                            }
                                         }
-                                        s.rx_loss.reset_at(hdr.packet_seq);
+                                        s.rx_loss.reset_at(if is_probe_pkt { 0 } else { hdr.packet_seq });
                                         state_event = s.transition_state(TransportState::Connected);
                                     }
 
@@ -2815,17 +2994,48 @@ fn io_loop(
                                             if (hdr.flags & HELLO_FLAG_V2_EXT) != 0 {
                                                 s.peer_supports_v2 = true;
                                             }
-                                            let _ = s.paths.on_rtt(from, rtt_us, now_us);
-                                            s.sync_cc_active_path();
+                                            let prev_a = s.paths.active_addr();
+                                            let switched_ack = s.paths.on_rtt(from, rtt_us, now_us);
+                                            if let Some(ev) =
+                                                s.apply_path_switch(prev_a, switched_ack, now_us)
+                                            {
+                                                state_event = Some(ev);
+                                            }
                                             if s.state != TransportState::Connected {
-                                                s.cc.on_handshake_rtt(rtt_us, now_us);
+                                                if s.paths.active_addr() == Some(from) {
+                                                    s.cc.on_handshake_rtt(rtt_us, now_us);
+                                                } else if let Some(active_rtt) =
+                                                    s.paths.active_entry().and_then(|e| {
+                                                        if e.srtt_us > 0.0 {
+                                                            Some(e.srtt_us.round() as u64)
+                                                        } else if e.min_rtt_us.is_finite() {
+                                                            Some(e.min_rtt_us.round() as u64)
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
+                                                {
+                                                    s.cc.on_handshake_rtt(active_rtt, now_us);
+                                                }
                                                 s.hello_packet_bytes = None;
                                                 // Reset loss baseline at Connected so handshake probes never look like loss.
-                                                s.rx_loss.reset_at(hdr.packet_seq);
+                                                s.rx_loss.reset_at(if is_probe_pkt { 0 } else { hdr.packet_seq });
                                                 state_event =
                                                     s.transition_state(TransportState::Connected);
                                             } else if s.paths.active_addr() == Some(from) {
-                                                s.cc.on_keepalive_rtt(rtt_us);
+                                                let prev_lan = s.cc.is_lan();
+                                                if s.cc.rtt_us() == 0 {
+                                                    s.cc.on_handshake_rtt(rtt_us, now_us);
+                                                } else {
+                                                    s.cc.on_keepalive_rtt(rtt_us);
+                                                }
+                                                if s.cc.is_lan() != prev_lan && state_event.is_none() {
+                                                    state_event = Some((
+                                                        TransportState::Connected,
+                                                        s.cc.rtt_us(),
+                                                        s.cc.is_lan(),
+                                                    ));
+                                                }
                                             }
                                             // 3-way handshake confirm: immediately echo sender_now_us back to `from`
                                             // so Sender measures exact RTT and activates `is_lan` on frame #1!
@@ -2855,11 +3065,21 @@ fn io_loop(
                                                 if let Some(frame) =
                                                     s.reassembler.on_shard(shard, now_us)
                                                 {
+                                                    if frame.meta.is_key() {
+                                                        s.last_post_req_keyframe_id = s
+                                                            .last_post_req_keyframe_id
+                                                            .max(frame.meta.frame_id);
+                                                    }
                                                     s.frames_received += 1;
                                                     assembled_videos.push(frame);
                                                     // Drain all chained frames unblocked by repairing a predecessor!
                                                     while let Some(next) = s.reassembler.take_ready()
                                                     {
+                                                        if next.meta.is_key() {
+                                                            s.last_post_req_keyframe_id = s
+                                                                .last_post_req_keyframe_id
+                                                                .max(next.meta.frame_id);
+                                                        }
                                                         s.frames_received += 1;
                                                         assembled_videos.push(next);
                                                     }
@@ -3148,8 +3368,13 @@ fn io_loop(
                                             }
                                             if is_reply {
                                                 let rtt_us = now_us.saturating_sub(ts);
+                                                let prev_a = s.paths.active_addr();
                                                 let switched = s.paths.on_rtt(from, rtt_us, now_us);
-                                                s.sync_cc_active_path();
+                                                if let Some(ev) =
+                                                    s.apply_path_switch(prev_a, switched, now_us)
+                                                {
+                                                    state_event = Some(ev);
+                                                }
                                                 let is_hs_confirm =
                                                     (hdr.flags & PKT_FLAG_HANDSHAKE_CONFIRM) != 0;
                                                 if s.role == Role::Sender
@@ -3157,17 +3382,47 @@ fn io_loop(
                                                     && (is_hs_confirm || s.handshake_ack_sent_us > 0)
                                                 {
                                                     s.has_seen_aead = true;
-                                                    s.cc.on_handshake_rtt(rtt_us, now_us);
-                                                    s.rx_loss.reset_at(hdr.packet_seq);
+                                                    // Only feed `rtt_us` into CC if `from` IS the active path!
+                                                    // A slower non-active Tailscale confirm must NEVER poison
+                                                    // an active LAN path's `is_lan` / `min_rtt_us`.
+                                                    if s.paths.active_addr() == Some(from) {
+                                                        s.cc.on_handshake_rtt(rtt_us, now_us);
+                                                    } else if let Some(active_rtt) =
+                                                        s.paths.active_entry().and_then(|e| {
+                                                            if e.srtt_us > 0.0 {
+                                                                Some(e.srtt_us.round() as u64)
+                                                            } else if e.min_rtt_us.is_finite() {
+                                                                Some(e.min_rtt_us.round() as u64)
+                                                            } else {
+                                                                None
+                                                            }
+                                                        })
+                                                    {
+                                                        s.cc.on_handshake_rtt(active_rtt, now_us);
+                                                    }
+                                                    s.rx_loss.reset_at(if is_probe_pkt {
+                                                        0
+                                                    } else {
+                                                        hdr.packet_seq
+                                                    });
                                                     state_event =
                                                         s.transition_state(TransportState::Connected);
-                                                } else if s.paths.active_addr() == Some(from)
-                                                    || switched.is_some()
-                                                {
+                                                } else if s.paths.active_addr() == Some(from) {
+                                                    let prev_lan = s.cc.is_lan();
                                                     if s.cc.rtt_us() == 0 {
                                                         s.cc.on_handshake_rtt(rtt_us, now_us);
                                                     } else {
                                                         s.cc.on_keepalive_rtt(rtt_us);
+                                                    }
+                                                    if s.state == TransportState::Connected
+                                                        && s.cc.is_lan() != prev_lan
+                                                        && state_event.is_none()
+                                                    {
+                                                        state_event = Some((
+                                                            TransportState::Connected,
+                                                            s.cc.rtt_us(),
+                                                            s.cc.is_lan(),
+                                                        ));
                                                     }
                                                 }
                                             } else {
@@ -3289,11 +3544,13 @@ fn io_loop(
                         || now_us.saturating_sub(s.last_punch_tx_us) >= 40_000)
                 {
                     // Authenticated NAT hole-punch toward receiver endpoints advertised in NativeAnswerTicket.
-                    // Uses isolated probe_seq namespace so probes to unreachable candidates NEVER
-                    // leave holes in active-path CC packet sequence!
+                    // Gate probe_seq namespace (`>= 1<<62`) strictly on `peer_supports_v2` so legacy
+                    // v0.10.153 receivers (single ReplayWindow) never have `highest` jumped to `1<<62`!
                     let mut ping = [0u8; 9];
                     ping[0] = 0;
                     ping[1..9].copy_from_slice(&now_us.to_be_bytes());
+                    let use_probe_seq = s.peer_supports_v2;
+                    let punch_flags = if use_probe_seq { PKT_FLAG_PROBE } else { 0 };
                     for addr in s.paths.candidate_addrs() {
                         let _ = send_sealed_to(
                             &socket,
@@ -3301,10 +3558,10 @@ fn io_loop(
                             &mut s,
                             addr,
                             PKT_KEEPALIVE,
-                            PKT_FLAG_PROBE,
+                            punch_flags,
                             &ping,
                             true,
-                            true,
+                            use_probe_seq,
                             now_us,
                             &mut wire_buf,
                         );
@@ -3324,8 +3581,11 @@ fn io_loop(
                 if s.last_rx_us > 0 && now_us.saturating_sub(s.last_rx_us) > 6_000_000 {
                     loop_state_event = s.transition_state(TransportState::Disconnected);
                 } else {
-                    // Keepalive ping on active path every 500 ms.
-                    if now_us.saturating_sub(s.last_keepalive_tx_us) >= 500_000 {
+                    // Keepalive ping on active path immediately when unmeasured (`last_keepalive_tx_us == 0`)
+                    // and every 500 ms thereafter.
+                    if s.last_keepalive_tx_us == 0
+                        || now_us.saturating_sub(s.last_keepalive_tx_us) >= 500_000
+                    {
                         let mut ping = [0u8; 9];
                         ping[0] = 0;
                         ping[1..9].copy_from_slice(&now_us.to_be_bytes());
@@ -3344,7 +3604,7 @@ fn io_loop(
                             now_us.saturating_sub(entry.first_arrived_us)
                                 <= AUDIO_REASSEMBLY_TIMEOUT_US
                         });
-                        s.last_keepalive_tx_us = now_us;
+                        s.last_keepalive_tx_us = now_us.max(1);
                     }
 
                     // Periodic multi-path roaming probes every 3s (isolated probe_seq namespace)
@@ -3435,20 +3695,26 @@ fn io_loop(
                         );
                         if (expired || periodic_rec) && s.pending_recovery_req.is_none() {
                             let last_good = s.last_decoded_frame;
-                            let last_ltr = s.last_acked_ltr_token;
-                            let reason = if last_good == 0 {
-                                RECOVERY_KEY_NEEDED
+                            if s.needs_true_keyframe {
+                                // Never downgrade a reset_recovery() / decode_ok==false retry
+                                // to RECOVERY_EXPIRED — keep demanding a true IDR until one decodes!
+                                s.pending_recovery_req = Some((last_good, 0, RECOVERY_KEY_NEEDED));
                             } else {
-                                RECOVERY_EXPIRED
-                            };
-                            s.pending_recovery_req = Some((last_good, last_ltr, reason));
+                                let last_ltr = s.last_acked_ltr_token;
+                                let reason = if last_good == 0 {
+                                    RECOVERY_KEY_NEEDED
+                                } else {
+                                    RECOVERY_EXPIRED
+                                };
+                                s.pending_recovery_req = Some((last_good, last_ltr, reason));
+                            }
                         }
                         if let Some((last_good, last_ltr, reason)) = s.pending_recovery_req.take() {
                             let mut rec = [0u8; 9];
                             rec[0..4].copy_from_slice(&last_good.to_be_bytes());
                             rec[4..8].copy_from_slice(&last_ltr.to_be_bytes());
                             rec[8] = reason;
-                            if send_sealed(
+                            match send_sealed(
                                 &socket,
                                 socket_is_v6,
                                 &mut s,
@@ -3458,9 +3724,14 @@ fn io_loop(
                                 true,
                                 now_us,
                                 &mut wire_buf,
-                            ) == SendOutcome::WouldBlock
-                            {
-                                s.pending_recovery_req = Some((last_good, last_ltr, reason));
+                            ) {
+                                SendOutcome::WouldBlock => {
+                                    s.pending_recovery_req = Some((last_good, last_ltr, reason));
+                                }
+                                SendOutcome::Sent => {
+                                    s.reassembler.note_recovery_req_sent(now_us);
+                                }
+                                SendOutcome::MsgTooLong | SendOutcome::Failed => {}
                             }
                             did_work = true;
                         }
@@ -3612,6 +3883,20 @@ fn io_loop(
                                     tx_would_block = true;
                                     break;
                                 }
+                                SendOutcome::MsgTooLong => {
+                                    let _ = s.drop_oversized_lan_shards(now_us);
+                                    let last_f = s.last_encoded_frame_id;
+                                    let srtt = s.cc.rtt_us();
+                                    s.ltr.on_recovery_request_at(
+                                        last_f,
+                                        0,
+                                        RECOVERY_EXPIRED,
+                                        now_us,
+                                        srtt,
+                                    );
+                                    loop_advice = Some(s.peek_encoder_advice(100));
+                                    break;
+                                }
                                 SendOutcome::Failed => break,
                             }
                         }
@@ -3704,6 +3989,23 @@ fn io_loop(
                                         // Re-queue at front untouched so next tick retries without dropping!
                                         s.paced_shards.push_front(item);
                                         tx_would_block = true;
+                                        break;
+                                    }
+                                    SendOutcome::MsgTooLong => {
+                                        s.paced_bytes = s.paced_bytes.saturating_sub(item_bytes);
+                                        let _ = s.drop_oversized_lan_shards(now_us);
+                                        if !item.is_parity {
+                                            let last_f = s.last_encoded_frame_id;
+                                            let srtt = s.cc.rtt_us();
+                                            s.ltr.on_recovery_request_at(
+                                                last_f,
+                                                0,
+                                                RECOVERY_EXPIRED,
+                                                now_us,
+                                                srtt,
+                                            );
+                                            loop_advice = Some(s.peek_encoder_advice(100));
+                                        }
                                         break;
                                     }
                                     SendOutcome::Failed => {
@@ -3802,6 +4104,7 @@ mod tests {
 
     struct TestCallbacks {
         connected: AtomicBool,
+        is_lan: AtomicBool,
         frames: Mutex<Vec<(VideoFrameMeta, Vec<u8>)>>,
         pointers: Mutex<Vec<CompactPointerState>>,
         inputs: Mutex<Vec<ReliableInputEvent>>,
@@ -3816,6 +4119,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 connected: AtomicBool::new(false),
+                is_lan: AtomicBool::new(false),
                 frames: Mutex::new(Vec::new()),
                 pointers: Mutex::new(Vec::new()),
                 inputs: Mutex::new(Vec::new()),
@@ -3829,9 +4133,10 @@ mod tests {
     }
 
     impl EngineCallbacks for TestCallbacks {
-        fn on_state_changed(&self, state: TransportState, _rtt_us: u32, _is_lan: bool) {
+        fn on_state_changed(&self, state: TransportState, _rtt_us: u32, is_lan: bool) {
             if state == TransportState::Connected {
                 self.connected.store(true, Ordering::SeqCst);
+                self.is_lan.store(is_lan, Ordering::SeqCst);
             }
         }
         fn on_video_frame(&self, meta: VideoFrameMeta, data: &[u8]) {
@@ -5947,5 +6252,720 @@ mod tests {
             "FEC overhead exceeded 25%: {}%",
             st.fec_overhead_pct
         );
+    }
+
+    #[test]
+    fn rx_loss_tracker_ignores_probe_seq_in_reset_at() {
+        let mut rx = RxLossTracker::default();
+        // Calling reset_at with a probe-namespace seq (`>= 1<<62`) must NEVER blind active seqs!
+        rx.reset_at(crate::crypto::PROBE_SEQ_BASE + 7);
+        assert!(!rx.initialized);
+        assert_eq!(rx.committed_seq, 0);
+        assert_eq!(rx.highest_seq, 0);
+
+        // Active seqs 1..=25 (seq 1 sets baseline, seq 3 dropped -> 23 received, 1 lost).
+        for seq in 1..=25u64 {
+            if seq == 3 {
+                continue;
+            }
+            rx.on_packet(seq, 100_000 + seq * 500);
+        }
+        let (lost, recvd) = rx.take_window(200_000, 10_000);
+        assert_eq!(lost, 1, "active seq 3 drop must be detected after probe-seq reset_at");
+        assert_eq!(recvd, 23);
+    }
+
+    #[test]
+    fn v2_sender_hole_punch_connects_cleanly_to_legacy_single_replay_window_peer() {
+        // Reproduces #57 Item 1: Sender sends pre-connect NAT hole-punch BEFORE receiving HELLO
+        // from a legacy v0.10.153 receiver with a single ReplayWindow. Every pre-connect punch
+        // MUST stay in active seq space (< PROBE_SEQ_BASE) so legacy ReplayWindow is never bumped to 1<<62!
+        let sender_id = IdentityKeys::generate();
+        let legacy_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                identity: sender_id,
+                expected_peer_sign_public: Some(legacy_id.sign_public),
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                frame_deadline_ms: 150,
+                handshake_timeout_ms: 2500,
+                cc: CcConfig::default(),
+                stun_servers: Some("off".to_string()),
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+
+        let offer_json = sender.sender_local_offer_json().unwrap();
+        let offer = NativeOfferTicket::from_json(&offer_json).unwrap();
+        let sender_addr: SocketAddr = format!("127.0.0.1:{}", sender.local_port()).parse().unwrap();
+
+        // Bind a raw UDP socket simulating a legacy v0.10.153 receiver.
+        let legacy_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        legacy_sock
+            .set_read_timeout(Some(Duration::from_millis(800)))
+            .unwrap();
+        let legacy_port = legacy_sock.local_addr().unwrap().port();
+        let legacy_eph = EphemeralX25519::generate();
+
+        let sign_msg = answer_sign_message(
+            offer.session_id,
+            &legacy_id.box_public,
+            &legacy_eph.public,
+            &offer.ephemeral_key,
+        );
+        let answer = NativeAnswerTicket {
+            version: 1,
+            session_id: offer.session_id,
+            endpoints: vec![format!("127.0.0.1:{legacy_port}")],
+            sign_key: legacy_id.sign_public,
+            box_key: legacy_id.box_public,
+            ephemeral_key: legacy_eph.public,
+            signature: legacy_id.sign(&sign_msg),
+            supports_hevc: true,
+            supports_yuv444: false,
+            supports_ltr: true,
+        };
+        let answer_json = answer.to_json();
+
+        // Derive the legacy receiver's single-ReplayWindow cipher.
+        let sender_box = offer.box_key;
+        let sender_eph = offer.ephemeral_key;
+        let sender_sign = offer.sign_key;
+        let mat = derive_session_keys(
+            true,
+            offer.session_id,
+            &legacy_id,
+            &legacy_eph,
+            &sender_box,
+            &sender_eph,
+        )
+        .unwrap();
+        let mut legacy_cipher = PacketCipher::new(offer.session_id, &mat);
+
+        // Give Sender the answer BEFORE legacy receiver sends HELLO -> triggers Sender NAT hole-punch!
+        sender.sender_accept_answer_json(&answer_json).unwrap();
+
+        let mut buf = [0u8; 2048];
+        let mut plain = Vec::new();
+        let (n, _from) = legacy_sock
+            .recv_from(&mut buf)
+            .expect("legacy receiver must receive Sender pre-connect hole-punch");
+        let punch_hdr = legacy_cipher
+            .open_into(&buf[..n], &mut plain)
+            .expect("legacy receiver must decrypt hole-punch cleanly");
+        assert_eq!(punch_hdr.pkt_type, PKT_KEEPALIVE);
+        assert!(
+            !PacketCipher::is_probe_seq(punch_hdr.packet_seq),
+            "pre-connect hole-punch to unknown/legacy peer MUST NOT use probe_seq >= 1<<62 (got {})",
+            punch_hdr.packet_seq
+        );
+
+        // Now legacy receiver sends a legacy PKT_HELLO (flags WITHOUT HELLO_FLAG_V2_EXT!).
+        let mut hello = Vec::with_capacity(PACKET_HEADER_LEN + 168);
+        let mut hdr_bytes = [0u8; PACKET_HEADER_LEN];
+        PacketHeader {
+            pkt_type: PKT_HELLO,
+            flags: 0x05, // hevc + ltr, NO HELLO_FLAG_V2_EXT
+            session_id: offer.session_id,
+            packet_seq: 0,
+        }
+        .write_to(&mut hdr_bytes);
+        hello.extend_from_slice(&hdr_bytes);
+        hello.extend_from_slice(&legacy_id.sign_public);
+        hello.extend_from_slice(&legacy_id.box_public);
+        hello.extend_from_slice(&legacy_eph.public);
+        hello.extend_from_slice(&1_000u64.to_be_bytes());
+        let hello_sig_msg = hello_sign_message(
+            offer.session_id,
+            &sender_sign,
+            &sender_eph,
+            &legacy_id.box_public,
+            &legacy_eph.public,
+            1_000,
+        );
+        hello.extend_from_slice(&legacy_id.sign(&hello_sig_msg));
+        legacy_sock.send_to(&hello, sender_addr).unwrap();
+
+        // Legacy receiver must receive PKT_HELLO_ACK without Replay rejection!
+        let mut got_hello_ack = false;
+        let t0 = Instant::now();
+        while !got_hello_ack && t0.elapsed() < Duration::from_secs(2) {
+            if let Ok((rn, _)) = legacy_sock.recv_from(&mut buf) {
+                let h = legacy_cipher
+                    .open_into(&buf[..rn], &mut plain)
+                    .expect("legacy peer must never hit CryptoError::Replay after hole-punch");
+                assert!(!PacketCipher::is_probe_seq(h.packet_seq));
+                if h.pkt_type == PKT_HELLO_ACK {
+                    got_hello_ack = true;
+                }
+            }
+        }
+        assert!(got_hello_ack, "legacy receiver must receive PKT_HELLO_ACK cleanly");
+        assert!(sender_cb.connected.load(Ordering::SeqCst), "Sender must connect to legacy receiver");
+
+        // Send a video keyframe and verify legacy receiver decrypts every shard with zero Replay errors.
+        let payload = vec![0x5a; 8_000];
+        sender
+            .send_video_frame(
+                VideoFrameMeta {
+                    frame_id: 0,
+                    ref_frame_id: 0,
+                    ltr_token: 1,
+                    captured_us: 10_000,
+                    width: 1280,
+                    height: 720,
+                    codec: 2,
+                    chroma: 0,
+                    flags: FRAME_FLAG_KEY,
+                    dirty_pct: 100,
+                },
+                &payload,
+            )
+            .unwrap();
+        let mut video_shards_seen = 0usize;
+        let t1 = Instant::now();
+        while video_shards_seen < 4 && t1.elapsed() < Duration::from_secs(2) {
+            if let Ok((rn, _)) = legacy_sock.recv_from(&mut buf) {
+                let h = legacy_cipher
+                    .open_into(&buf[..rn], &mut plain)
+                    .expect("video shard must decrypt cleanly on legacy single-ReplayWindow peer");
+                assert!(!PacketCipher::is_probe_seq(h.packet_seq));
+                if h.pkt_type == PKT_VIDEO_SHARD {
+                    video_shards_seen += 1;
+                }
+            }
+        }
+        assert!(video_shards_seen >= 4, "legacy receiver must receive decrypted video shards");
+    }
+
+    #[test]
+    fn dropped_hello_confirm_completes_handshake_without_poisoning_lan_rtt() {
+        // Reproduces #57 Item 4: Receiver's single PKT_FLAG_HANDSHAKE_CONFIRM drops on Wi-Fi,
+        // and the next Receiver packet arrives >35ms later. Sender must STILL connect, trigger an
+        // immediate keepalive ping instead of feeding >30ms fallback delay into min_rtt_us, and
+        // measure true sub-20ms LAN RTT (`is_lan == true`).
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                frame_deadline_ms: 150,
+                handshake_timeout_ms: 2500,
+                cc: CcConfig::default(),
+                stun_servers: Some("off".to_string()),
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                identity: recv_id.clone(),
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                frame_deadline_ms: 150,
+                handshake_timeout_ms: 2500,
+                cc: CcConfig::default(),
+                stun_servers: Some("off".to_string()),
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+
+        let sender_addr: SocketAddr = format!("127.0.0.1:{}", sender.local_port()).parse().unwrap();
+        let recv_addr: SocketAddr = format!("127.0.0.1:{}", receiver.local_port()).parse().unwrap();
+        let proxy_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        proxy_sock.set_nonblocking(true).unwrap();
+        let proxy_port = proxy_sock.local_addr().unwrap().port();
+        let proxy_run = Arc::new(AtomicBool::new(true));
+        let dropped_confirm = Arc::new(AtomicBool::new(false));
+        let p_run = proxy_run.clone();
+        let p_drop = dropped_confirm.clone();
+
+        let proxy_handle = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut delayed_r2s: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+            let mut delay_once_after_drop = true;
+            while p_run.load(Ordering::SeqCst) {
+                while let Ok((n, from)) = proxy_sock.recv_from(&mut buf) {
+                    let pkt = buf[..n].to_vec();
+                    if from == sender_addr {
+                        let _ = proxy_sock.send_to(&pkt, recv_addr);
+                    } else if from == recv_addr {
+                        if pkt.len() >= PACKET_HEADER_LEN {
+                            let pkt_type = pkt[5];
+                            let flags = u16::from_be_bytes([pkt[6], pkt[7]]);
+                            if pkt_type == PKT_KEEPALIVE
+                                && (flags & PKT_FLAG_HANDSHAKE_CONFIRM) != 0
+                                && !p_drop.swap(true, Ordering::SeqCst)
+                            {
+                                // Drop Receiver's HELLO_CONFIRM!
+                                continue;
+                            }
+                            if p_drop.load(Ordering::SeqCst)
+                                && delay_once_after_drop
+                                && pkt_type != PKT_HELLO
+                            {
+                                // Delay first fallback packet by 45ms (> 30ms threshold!).
+                                delay_once_after_drop = false;
+                                delayed_r2s.push_back((Instant::now() + Duration::from_millis(45), pkt));
+                                continue;
+                            }
+                        }
+                        let _ = proxy_sock.send_to(&pkt, sender_addr);
+                    }
+                }
+                let now = Instant::now();
+                while let Some((due, _)) = delayed_r2s.front() {
+                    if *due <= now {
+                        let (_, pkt) = delayed_r2s.pop_front().unwrap();
+                        let _ = proxy_sock.send_to(&pkt, sender_addr);
+                    } else {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        let raw_offer = sender.sender_local_offer_json().unwrap();
+        let proxied_offer = raw_offer.replace(
+            &format!("127.0.0.1:{}", sender.local_port()),
+            &format!("127.0.0.1:{proxy_port}"),
+        );
+        // 0-RTT connect without pre-connect hole-punch so HELLO_CONFIRM is the sole confirmation packet.
+        let _raw_answer = receiver.receiver_connect_offer_json(&proxied_offer).unwrap();
+
+        // Trigger a receiver packet (pointer) right after Receiver connects so fallback completes at >45ms.
+        let t0 = Instant::now();
+        while !recv_cb.connected.load(Ordering::SeqCst) {
+            assert!(t0.elapsed() < Duration::from_secs(2), "receiver connect timeout");
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Wait briefly for HELLO_CONFIRM to hit proxy and be dropped before sending fallback pointer.
+        let t_drop = Instant::now();
+        while !dropped_confirm.load(Ordering::SeqCst) && t_drop.elapsed() < Duration::from_millis(500) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        receiver.send_pointer(1, 100, 100, 0, 0, 0, 0, 0).unwrap();
+
+        // Wait for Sender to connect AND measure true LAN RTT via immediate keepalive ping!
+        let t1 = Instant::now();
+        let mut achieved_lan = false;
+        while t1.elapsed() < Duration::from_secs(2) {
+            if sender_cb.connected.load(Ordering::SeqCst) && sender_cb.is_lan.load(Ordering::SeqCst) {
+                achieved_lan = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let st = sender.stats().unwrap();
+        proxy_run.store(false, Ordering::SeqCst);
+        let _ = proxy_handle.join();
+
+        assert!(dropped_confirm.load(Ordering::SeqCst), "proxy must have dropped HELLO_CONFIRM");
+        assert!(sender_cb.connected.load(Ordering::SeqCst), "Sender must still connect after dropped HELLO_CONFIRM");
+        assert!(
+            achieved_lan,
+            "Sender must recover true is_lan=true via immediate keepalive without poisoning RTT (rtt_us={})",
+            st.rtt_us
+        );
+        assert!(
+            st.rtt_us > 0 && st.rtt_us < 20_000,
+            "true loopback RTT must be < 20ms, got {}us",
+            st.rtt_us
+        );
+    }
+
+    #[test]
+    fn non_active_tailscale_confirm_and_emsgsize_pmtu_fallback_and_path_switch_notify() {
+        // Covers #59 Item 2 + #57 Item 3:
+        // 1. Active RFC1918 LAN path uses LAN_SHARD_DATA_CHUNK (1316B), and a non-active Tailscale RTT
+        //    must NOT poison CC's LAN classification.
+        // 2. Latching `lan_pmtu_disabled` (EMSGSIZE on RFC1918 VPN) drops `active_shard_data_chunk()`
+        //    to WAN_SHARD_DATA_CHUNK (1148B) and `drop_oversized_lan_shards` purges queued/cached 1316B shards.
+        // 3. Failing over from dead RFC1918 LAN -> 45ms Tailscale via `apply_path_switch` resets CC OWD/RTT,
+        //    drops oversized LAN shards, and returns a Connected state notification with `is_lan = false`.
+        let sender_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                identity: sender_id,
+                expected_peer_sign_public: None,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                frame_deadline_ms: 150,
+                handshake_timeout_ms: 2500,
+                cc: CcConfig::default(),
+                stun_servers: Some("off".to_string()),
+            },
+            sender_cb,
+        )
+        .unwrap();
+
+        let lan_addr: SocketAddr = "192.168.1.50:5000".parse().unwrap();
+        let ts_addr: SocketAddr = "100.64.10.20:5000".parse().unwrap();
+
+        let mut s = sender.shared.lock().unwrap();
+        s.peer_supports_v2 = true;
+        s.state = TransportState::Connected;
+        s.paths.add_candidate(lan_addr);
+        s.paths.add_candidate(ts_addr);
+        let _ = s.paths.on_rx(lan_addr, 100_000);
+        let _ = s.paths.on_rtt(lan_addr, 3_000, 105_000);
+        s.sync_cc_active_path();
+        s.cc.on_handshake_rtt(3_000, 105_000);
+        assert_eq!(s.paths.active_addr(), Some(lan_addr));
+        assert!(s.cc.is_lan());
+        assert_eq!(s.active_shard_data_chunk(), LAN_SHARD_DATA_CHUNK);
+
+        // Non-active Tailscale RTT report arrives (45ms): active path stays LAN, CC stays LAN!
+        let prev = s.paths.active_addr();
+        let sw = s.paths.on_rtt(ts_addr, 45_000, 120_000);
+        assert_eq!(sw, None);
+        assert!(s.apply_path_switch(prev, sw, 120_000).is_none());
+        assert_eq!(s.paths.active_addr(), Some(lan_addr));
+        assert!(s.cc.is_lan());
+        assert_eq!(s.cc.rtt_us(), 3_000);
+
+        // Enqueue an oversized 1316B LAN shard into paced_shards, urgent_shards, and retransmit_cache.
+        let make_lan_shard = || VideoShard {
+            meta: VideoFrameMeta {
+                frame_id: 7,
+                ref_frame_id: 6,
+                ltr_token: 0,
+                captured_us: 120_000,
+                width: 1920,
+                height: 1080,
+                codec: 2,
+                chroma: 0,
+                flags: 0,
+                dirty_pct: 40,
+            },
+            frame_bytes: 1316,
+            total_stripes: 1,
+            stripe_id: 0,
+            stripe_data_shards: 1,
+            stripe_parity_shards: 0,
+            shard_in_stripe: 0,
+            shard_len: LAN_SHARD_DATA_CHUNK as u16,
+            send_us: 120_000,
+            prev_frame_total_stripes: 1,
+            payload: vec![0xab; LAN_SHARD_DATA_CHUNK],
+        };
+        s.paced_shards.push_back(QueuedShard {
+            shard: make_lan_shard(),
+            deadline_us: 300_000,
+            is_parity: false,
+        });
+        s.paced_bytes = LAN_SHARD_DATA_CHUNK + 64;
+        s.urgent_shards.push_back(make_lan_shard());
+        let mut cache_map = HashMap::new();
+        cache_map.insert(
+            (0, 0),
+            CachedShard {
+                shard: make_lan_shard(),
+                first_tx_us: 120_000,
+                last_retransmit_us: 0,
+            },
+        );
+        s.retransmit_cache.push_back((
+            7,
+            CachedFrameShards {
+                created_us: 120_000,
+                shards: cache_map,
+            },
+        ));
+
+        // Simulate RFC1918 VPN EMSGSIZE latching `lan_pmtu_disabled = true`.
+        s.lan_pmtu_disabled = true;
+        assert_eq!(
+            s.active_shard_data_chunk(),
+            WAN_SHARD_DATA_CHUNK,
+            "EMSGSIZE latch must drop active chunk size to WAN_SHARD_DATA_CHUNK even on RFC1918 LAN"
+        );
+        assert!(s.drop_oversized_lan_shards(125_000));
+        assert!(s.paced_shards.is_empty());
+        assert!(s.urgent_shards.is_empty());
+        assert!(s.retransmit_cache.is_empty());
+        assert_eq!(s.paced_bytes, 0);
+
+        // Reset `lan_pmtu_disabled` and simulate LAN going stale (>2.5s) -> failover to 45ms Tailscale.
+        s.lan_pmtu_disabled = false;
+        s.paced_shards.push_back(QueuedShard {
+            shard: make_lan_shard(),
+            deadline_us: 4_000_000,
+            is_parity: false,
+        });
+        s.paced_bytes = LAN_SHARD_DATA_CHUNK + 64;
+        let prev2 = s.paths.active_addr();
+        let sw2 = s.paths.on_rtt(ts_addr, 45_000, 3_000_000);
+        assert_eq!(sw2, Some(ts_addr));
+        let ev = s
+            .apply_path_switch(prev2, sw2, 3_000_000)
+            .expect("LAN -> Tailscale failover must emit Connected state update");
+        assert_eq!(ev.0, TransportState::Connected);
+        assert_eq!(ev.1, 45_000);
+        assert!(!ev.2, "failover to 45ms Tailscale must notify is_lan = false");
+        assert!(!s.cc.is_lan());
+        assert_eq!(s.active_shard_data_chunk(), WAN_SHARD_DATA_CHUNK);
+        assert!(s.paced_shards.is_empty(), "oversized LAN shards must be purged on WAN failover");
+    }
+
+    #[test]
+    fn receiver_decode_err_and_reset_recovery_retries_keep_demanding_true_keyframe() {
+        // Reproduces #59 Item 1 end-to-end:
+        // When Receiver's single PKT_RECOVERY_REQ from `notify_frame_decoded(..., false)` OR
+        // `reset_recovery()` drops on UDP, the periodic retry (~150ms later) MUST keep demanding
+        // a true IDR (`request_keyframe == true`, NOT downgraded to `RECOVERY_EXPIRED` / LTR-P)
+        // even when Sender already holds a confirmed LTR token!
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                frame_deadline_ms: 150,
+                handshake_timeout_ms: 2500,
+                cc: CcConfig::default(),
+                stun_servers: Some("off".to_string()),
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                identity: recv_id.clone(),
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                frame_deadline_ms: 150,
+                handshake_timeout_ms: 2500,
+                cc: CcConfig::default(),
+                stun_servers: Some("off".to_string()),
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+
+        let sender_addr: SocketAddr = format!("127.0.0.1:{}", sender.local_port()).parse().unwrap();
+        let recv_addr: SocketAddr = format!("127.0.0.1:{}", receiver.local_port()).parse().unwrap();
+        let proxy_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        proxy_sock.set_nonblocking(true).unwrap();
+        let proxy_port = proxy_sock.local_addr().unwrap().port();
+        let proxy_run = Arc::new(AtomicBool::new(true));
+        let drop_next_recovery = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p_run = proxy_run.clone();
+        let p_drop = drop_next_recovery.clone();
+
+        let proxy_handle = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while p_run.load(Ordering::SeqCst) {
+                while let Ok((n, from)) = proxy_sock.recv_from(&mut buf) {
+                    if from == sender_addr {
+                        let _ = proxy_sock.send_to(&buf[..n], recv_addr);
+                    } else if from == recv_addr {
+                        if n >= PACKET_HEADER_LEN && buf[5] == PKT_RECOVERY_REQ {
+                            let rem = p_drop.load(Ordering::SeqCst);
+                            if rem > 0 {
+                                p_drop.fetch_sub(1, Ordering::SeqCst);
+                                continue;
+                            }
+                        }
+                        let _ = proxy_sock.send_to(&buf[..n], sender_addr);
+                    }
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        let raw_offer = sender.sender_local_offer_json().unwrap();
+        let proxied_offer = raw_offer.replace(
+            &format!("127.0.0.1:{}", sender.local_port()),
+            &format!("127.0.0.1:{proxy_port}"),
+        );
+        let raw_answer = receiver.receiver_connect_offer_json(&proxied_offer).unwrap();
+        let proxied_answer = raw_answer.replace(
+            &format!("127.0.0.1:{}", receiver.local_port()),
+            &format!("127.0.0.1:{proxy_port}"),
+        );
+        sender.sender_accept_answer_json(&proxied_answer).unwrap();
+
+        let t0 = Instant::now();
+        while !(sender_cb.connected.load(Ordering::SeqCst)
+            && recv_cb.connected.load(Ordering::SeqCst))
+        {
+            assert!(t0.elapsed() < Duration::from_secs(2), "handshake timeout");
+            thread::sleep(Duration::from_millis(3));
+        }
+
+        // 1. Send IDR frame #1 with LTR token 77 and delta frame #2, confirm decode on receiver.
+        let payload = vec![0x33; 4_000];
+        let f1 = sender
+            .send_video_frame(
+                VideoFrameMeta {
+                    frame_id: 0,
+                    ref_frame_id: 0,
+                    ltr_token: 77,
+                    captured_us: 10_000,
+                    width: 1920,
+                    height: 1080,
+                    codec: 2,
+                    chroma: 0,
+                    flags: FRAME_FLAG_KEY | crate::protocol::FRAME_FLAG_LTR_MARK,
+                    dirty_pct: 100,
+                },
+                &payload,
+            )
+            .unwrap();
+        let f2 = sender
+            .send_video_frame(
+                VideoFrameMeta {
+                    frame_id: 0,
+                    ref_frame_id: f1,
+                    ltr_token: 0,
+                    captured_us: 26_000,
+                    width: 1920,
+                    height: 1080,
+                    codec: 2,
+                    chroma: 0,
+                    flags: 0,
+                    dirty_pct: 20,
+                },
+                &payload,
+            )
+            .unwrap();
+
+        let t1 = Instant::now();
+        while recv_cb.frames.lock().unwrap().len() < 2 {
+            assert!(t1.elapsed() < Duration::from_secs(2), "frames 1..2 not received");
+            thread::sleep(Duration::from_millis(3));
+        }
+        receiver.notify_frame_decoded(f1, 77, true).unwrap();
+        receiver.notify_frame_decoded(f2, 0, true).unwrap();
+
+        // Wait until Sender confirms LTR token 77!
+        let t2 = Instant::now();
+        while sender.query_encoder_advice(20).unwrap().acked_ltr_token != 77 {
+            assert!(t2.elapsed() < Duration::from_secs(2), "Sender did not confirm LTR token 77");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // 2. Arm proxy to drop the initial RECOVERY_DECODE_ERR packet, then trigger decode failure!
+        drop_next_recovery.store(1, Ordering::SeqCst);
+        receiver.notify_frame_decoded(f2, 0, false).unwrap();
+
+        // Periodic retry (~150ms) MUST arrive as RECOVERY_KEY_NEEDED (NOT downgraded to LTR-P)!
+        let t3 = Instant::now();
+        let mut got_true_idr_req = false;
+        while t3.elapsed() < Duration::from_secs(2) {
+            let adv = sender.query_encoder_advice(50).unwrap();
+            if adv.request_keyframe {
+                assert!(
+                    !adv.request_ltr_refresh,
+                    "dropped decode_err retry must demand true IDR, never LTR-P"
+                );
+                got_true_idr_req = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            got_true_idr_req,
+            "periodic retry after dropped RECOVERY_DECODE_ERR must trigger request_keyframe=true"
+        );
+        assert_eq!(drop_next_recovery.load(Ordering::SeqCst), 0, "first recovery packet must have been dropped");
+
+        // 3. Deliver fresh IDR #3 with LTR token 88, confirm decode cleanly clears needs_true_keyframe.
+        let f3 = sender
+            .send_video_frame(
+                VideoFrameMeta {
+                    frame_id: 0,
+                    ref_frame_id: 0,
+                    ltr_token: 88,
+                    captured_us: 250_000,
+                    width: 1920,
+                    height: 1080,
+                    codec: 2,
+                    chroma: 0,
+                    flags: FRAME_FLAG_KEY | crate::protocol::FRAME_FLAG_LTR_MARK,
+                    dirty_pct: 100,
+                },
+                &payload,
+            )
+            .unwrap();
+        let t4 = Instant::now();
+        while recv_cb.frames.lock().unwrap().len() < 3 {
+            assert!(t4.elapsed() < Duration::from_secs(2), "IDR #3 not received");
+            thread::sleep(Duration::from_millis(3));
+        }
+        receiver.notify_frame_decoded(f3, 88, true).unwrap();
+        let t5 = Instant::now();
+        while sender.query_encoder_advice(20).unwrap().acked_ltr_token != 88 {
+            assert!(t5.elapsed() < Duration::from_secs(2), "Sender did not confirm LTR token 88");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // 4. Arm proxy to drop initial `reset_recovery()` packet -> periodic retry must STILL demand true IDR
+        //    and MUST NOT be suppressed by Sender's cooldown after IDR #3!
+        drop_next_recovery.store(1, Ordering::SeqCst);
+        receiver.reset_recovery().unwrap();
+        let t6 = Instant::now();
+        let mut got_reset_idr_req = false;
+        while t6.elapsed() < Duration::from_secs(2) {
+            let adv = sender.query_encoder_advice(50).unwrap();
+            if adv.request_keyframe {
+                assert!(!adv.request_ltr_refresh);
+                got_reset_idr_req = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        proxy_run.store(false, Ordering::SeqCst);
+        let _ = proxy_handle.join();
+
+        assert!(
+            got_reset_idr_req,
+            "periodic retry after dropped reset_recovery() must trigger request_keyframe=true"
+        );
+        assert_eq!(drop_next_recovery.load(Ordering::SeqCst), 0);
     }
 }

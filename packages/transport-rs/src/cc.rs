@@ -158,6 +158,33 @@ impl DesktopCongestionController {
         self.maybe_trigger_lan_fast_start();
     }
 
+    /// Resets OWD and RTT baselines when `PathTable` switches to a different active peer path
+    /// (e.g. dead 3ms LAN -> 40ms Tailscale/WAN failover, or Tailscale -> LAN roaming) so a
+    /// stale baseline from the old path can never cause permanent false `Overusing` or stale `is_lan`.
+    pub fn on_path_switched(&mut self, private_lan: bool, path_rtt_us: Option<u64>) {
+        self.peer_is_private_lan = private_lan;
+        self.owd_samples.clear();
+        self.min_owd_us = None;
+        self.owd_excess_ms = 0.0;
+        self.prev_owd_excess_ms = 0.0;
+        self.owd_gradient_ms_per_s = 0.0;
+        self.consecutive_owd_spikes = 0;
+        self.sustained_overuse_count = 0;
+        self.state = CongestionState::Normal;
+        if let Some(rtt_us) = path_rtt_us {
+            let rtt = (rtt_us as f64).clamp(50.0, 5_000_000.0);
+            self.min_rtt_us = rtt;
+            self.srtt_us = rtt;
+            self.update_is_lan();
+            self.maybe_trigger_lan_fast_start();
+        } else {
+            self.min_rtt_us = f64::MAX;
+            self.srtt_us = 0.0;
+            self.is_lan = false;
+        }
+        self.burst_credit_bytes = self.burst_credit_bytes.min(self.max_burst_credit_bytes());
+    }
+
     fn update_is_lan(&mut self) {
         if !self.min_rtt_us.is_finite() {
             return;
@@ -961,5 +988,65 @@ mod tests {
         assert!(!cc.admit_frame(50, false));
         assert!(!cc.admit_frame(50, false));
         assert!(cc.admit_frame(50, false));
+    }
+
+    #[test]
+    fn lan_to_wan_path_failover_resets_owd_and_avoids_false_overusing() {
+        let mut cc = DesktopCongestionController::new(CcConfig {
+            initial_bitrate_bps: 16_000_000,
+            min_bitrate_bps: 350_000,
+            max_bitrate_bps: 40_000_000,
+            max_queue_ms: 60.0,
+        });
+        cc.set_peer_private_lan(true);
+        cc.on_handshake_rtt(3_000, 1_000_000);
+        assert!(cc.is_lan());
+
+        // Establish 1.5ms LAN OWD baseline.
+        let mut bytes = 0u64;
+        for step in 1..=5u64 {
+            let now = 1_000_000 + step * 40_000;
+            bytes += 80_000;
+            cc.on_feedback(NetworkFeedback {
+                now_us: now,
+                echoed_send_us: now - 3_000,
+                recv_now_us: now - 1_500,
+                acked_bytes_total: bytes,
+                lost_packets: 0,
+                received_packets: 80,
+            });
+        }
+        let pre_failover_bps = cc.target_bitrate_bps();
+
+        // Active path fails over from dead 3ms LAN -> clean 40ms Tailscale/WAN path!
+        cc.on_path_switched(false, Some(40_000));
+        assert!(!cc.is_lan(), "40ms Tailscale/WAN path must clear is_lan");
+        assert_eq!(cc.rtt_us(), 40_000);
+        assert_eq!(cc.min_rtt_us(), 40_000);
+
+        // Clean steady 40ms WAN traffic (20ms OWD) must NOT falsely trigger Overusing!
+        for step in 1..=10u64 {
+            let now = 2_000_000 + step * 50_000;
+            bytes += 100_000; // 16 Mbps
+            cc.on_feedback(NetworkFeedback {
+                now_us: now,
+                echoed_send_us: now - 40_000,
+                recv_now_us: now - 20_000,
+                acked_bytes_total: bytes,
+                lost_packets: 0,
+                received_packets: 100,
+            });
+        }
+        assert_eq!(
+            cc.state(),
+            CongestionState::Normal,
+            "clean failover WAN path must not falsely enter Overusing (owd_excess_us={})",
+            cc.owd_excess_us()
+        );
+        assert!(
+            cc.target_bitrate_bps() >= pre_failover_bps,
+            "clean 40ms failover path must keep bitrate high: pre={pre_failover_bps} post={}",
+            cc.target_bitrate_bps()
+        );
     }
 }

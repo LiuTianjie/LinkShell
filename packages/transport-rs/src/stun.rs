@@ -148,17 +148,29 @@ fn parse_mapped_address(val: &[u8]) -> Option<SocketAddr> {
     }
 }
 
-/// Normalizes a STUN server entry (`stun:host:port`, `host:port`, or `host`) into `host:port`.
+/// Normalizes a UDP STUN server entry (`stun:host:port`, `host:port`, or `host`) into `host:port`.
+/// Filters out non-UDP-STUN schemes (`turn:`, `turns:`, `stuns:`) and TCP transport hints
+/// case-insensitively so mixed ICE server lists never trigger bogus UDP DNS lookups.
 fn normalize_stun_entry(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let stripped = trimmed
-        .strip_prefix("stun:")
-        .or_else(|| trimmed.strip_prefix("STUN:"))
-        .unwrap_or(trimmed)
-        .trim_start_matches("//");
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("turn:")
+        || lower.starts_with("turns:")
+        || lower.starts_with("stuns:")
+        || lower.contains("transport=tcp")
+    {
+        return None;
+    }
+    let stripped = if lower.starts_with("stun:") {
+        &trimmed[5..]
+    } else {
+        trimmed
+    }
+    .trim_start_matches("//");
+    let stripped = stripped.split('?').next().unwrap_or(stripped).trim();
     if stripped.is_empty() {
         return None;
     }
@@ -204,7 +216,6 @@ pub fn resolve_stun_server_list(explicit_csv: Option<&str>) -> Vec<String> {
         }
         let parsed: Vec<String> = t
             .split(',')
-            .filter(|s| !s.trim().starts_with("turn:"))
             .filter_map(normalize_stun_entry)
             .take(4)
             .collect();
@@ -312,6 +323,16 @@ mod tests {
             vec![
                 "stun.example.com:3478".to_string(),
                 "stun2.example.com:3478".to_string()
+            ]
+        );
+        // Case-insensitive filtering of turn:/turns:/stuns: and TCP transport hints.
+        assert_eq!(
+            resolve_stun_server_list(Some(
+                "turn:relay.example.com:3478, TURNS:relay2.example.com:5349, TURN:relay3.example.com:3478, stuns:tls.example.com:5349, STUNS:tls2.example.com:5349, stun:tcp.example.com:3478?transport=tcp, Stun:good.example.com:19302?transport=udp, STUN://[2001:db8::1]"
+            )),
+            vec![
+                "good.example.com:19302".to_string(),
+                "[2001:db8::1]:3478".to_string()
             ]
         );
     }

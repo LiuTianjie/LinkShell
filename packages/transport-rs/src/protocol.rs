@@ -419,6 +419,9 @@ pub struct FrameReassembler {
     complete: BTreeMap<u32, (u64, AssembledFrame)>, // (completed_at_us, frame)
     last_released_frame: u32,
     needs_recovery: bool,
+    /// Set by `mark_decode_error()` / `reset()` so an in-flight LTR-P frame can never satisfy
+    /// a broken/reset decoder that requires a true `FRAME_FLAG_KEY` IDR.
+    needs_keyframe: bool,
     recovery_pending_notify: bool,
     last_recovery_req_us: u64,
     frame_deadline_us: u64,
@@ -435,6 +438,7 @@ impl FrameReassembler {
             complete: BTreeMap::new(),
             last_released_frame: 0,
             needs_recovery: true,
+            needs_keyframe: false,
             recovery_pending_notify: false,
             last_recovery_req_us: 0,
             frame_deadline_us: (frame_deadline_ms.clamp(40, 1000) as u64) * 1000,
@@ -447,6 +451,18 @@ impl FrameReassembler {
 
     pub fn needs_recovery(&self) -> bool {
         self.needs_recovery
+    }
+
+    pub fn needs_keyframe(&self) -> bool {
+        self.needs_keyframe
+    }
+
+    /// Stamps when an explicit `PKT_RECOVERY_REQ` (e.g. from `reset_recovery()` or
+    /// `notify_frame_decoded(..., false)`) was transmitted so periodic retries fire cleanly
+    /// every `max(2*srtt, 150ms)` if that packet drops.
+    pub fn note_recovery_req_sent(&mut self, now_us: u64) {
+        self.recovery_pending_notify = false;
+        self.last_recovery_req_us = now_us.max(1);
     }
 
     /// Periodic + immediate recovery request gate.
@@ -490,8 +506,14 @@ impl FrameReassembler {
             return None;
         }
 
-        // An independent recovery frame (IDR / LTR-refresh) clears stale pre-recovery partial frames.
-        if shard.meta.is_independent() {
+        // An independent recovery frame clears stale pre-recovery partial frames.
+        // When waiting specifically for a true IDR (`needs_keyframe`), only an IDR resets the chain.
+        let can_reset_chain = if self.needs_keyframe {
+            shard.meta.is_key()
+        } else {
+            shard.meta.is_independent()
+        };
+        if can_reset_chain {
             self.pending.retain(|&id, _| id >= fid);
             self.complete.retain(|&id, _| id >= fid);
         }
@@ -576,12 +598,18 @@ impl FrameReassembler {
 
     /// Releases the next decodable frame in dependency order (or jumps straight to newest IDR/LTR-refresh).
     pub fn take_ready(&mut self) -> Option<AssembledFrame> {
-        // Prefer the newest complete independent recovery frame (IDR or LTR-refresh) if present.
+        // Prefer the newest complete independent recovery frame (true IDR only when `needs_keyframe`).
         let latest_indep = self
             .complete
             .iter()
             .rev()
-            .find(|(_, (_, f))| f.meta.is_independent())
+            .find(|(_, (_, f))| {
+                if self.needs_keyframe {
+                    f.meta.is_key()
+                } else {
+                    f.meta.is_independent()
+                }
+            })
             .map(|(&id, _)| id);
 
         let chosen_id = if let Some(indep_id) = latest_indep {
@@ -601,6 +629,7 @@ impl FrameReassembler {
         let (_, frame) = self.complete.remove(&chosen_id)?;
         self.last_released_frame = chosen_id;
         self.needs_recovery = false;
+        self.needs_keyframe = false;
         self.recovery_pending_notify = false;
         self.last_recovery_req_us = 0;
         self.pending.retain(|&id, _| id > chosen_id);
@@ -654,10 +683,17 @@ impl FrameReassembler {
                 to_remove.push(fid);
                 continue;
             }
-            // While waiting for recovery, don't waste NACK bandwidth on useless delta frames;
-            // still NACK in-flight independent recovery frames aggressively!
-            if self.needs_recovery && !assembly.meta.is_independent() {
-                continue;
+            // While waiting for recovery, don't waste NACK bandwidth on useless delta frames
+            // (or LTR-P frames when a true IDR is required); still NACK valid recovery frames!
+            if self.needs_recovery {
+                let valid_recovery = if self.needs_keyframe {
+                    assembly.meta.is_key()
+                } else {
+                    assembly.meta.is_independent()
+                };
+                if !valid_recovery {
+                    continue;
+                }
             }
             let newer_frame_started = highest_seen > fid;
             let quiet_us = now_us.saturating_sub(assembly.last_arrived_us);
@@ -778,6 +814,7 @@ impl FrameReassembler {
 
     pub fn mark_decode_error(&mut self) {
         self.needs_recovery = true;
+        self.needs_keyframe = true;
         self.recovery_pending_notify = true;
         self.complete.clear();
         self.complete_gap_since_us = None;
@@ -789,6 +826,7 @@ impl FrameReassembler {
         self.complete.clear();
         self.last_released_frame = 0;
         self.needs_recovery = true;
+        self.needs_keyframe = true;
         self.recovery_pending_notify = false;
         self.last_recovery_req_us = 0;
         self.complete_gap_since_us = None;
@@ -807,6 +845,7 @@ pub struct LtrRecoveryTracker {
     pending_ltr_refresh: bool,
     last_recovery_sent_frame: u32,
     last_recovery_sent_us: u64,
+    last_recovery_was_key: bool,
     pub ltr_recoveries: u64,
     pub keyframe_recoveries: u64,
 }
@@ -836,11 +875,13 @@ impl LtrRecoveryTracker {
             self.pending_ltr_refresh = false;
             self.last_recovery_sent_frame = frame_id;
             self.last_recovery_sent_us = now_us;
+            self.last_recovery_was_key = true;
             self.keyframe_recoveries += 1;
         } else if meta.is_ltr_refresh() {
             self.pending_ltr_refresh = false;
             self.last_recovery_sent_frame = frame_id;
             self.last_recovery_sent_us = now_us;
+            self.last_recovery_was_key = false;
             self.ltr_recoveries += 1;
         }
     }
@@ -886,7 +927,27 @@ impl LtrRecoveryTracker {
         // Hardware decode error or explicit keyframe request invalidates the receiver DPB
         // (e.g., VideoToolbox/MF decoder reset), so an LTR-P frame cannot be decoded — force a true IDR!
         if reason == RECOVERY_KEY_NEEDED || reason == RECOVERY_DECODE_ERR {
-            if in_flight_cooldown && self.confirmed_ltr_token.is_none() {
+            // An in-flight LTR-P NEVER satisfies a true IDR request, and a post-start receiver reset
+            // (`last_good_frame == 0 && last_recovery_sent_frame > 1`, e.g. display/chroma switch)
+            // must NEVER be suppressed by a prior IDR cooldown!
+            let is_post_start_reset = reason == RECOVERY_KEY_NEEDED
+                && last_good_frame == 0
+                && self.last_recovery_sent_frame > 1;
+            let suppress = if reason == RECOVERY_DECODE_ERR {
+                // Only dedupe pre-IDR pipeline decode errors arriving within < 1 RTT of a true IDR
+                // (never suppress if an LTR-P was sent or if >= 1 RTT elapsed so the IDR itself may have failed).
+                let one_rtt_guard_us = (srtt_us as u64).clamp(15_000, 120_000);
+                in_flight_cooldown
+                    && self.last_recovery_was_key
+                    && self.confirmed_ltr_token.is_none()
+                    && now_us.saturating_sub(self.last_recovery_sent_us) < one_rtt_guard_us
+            } else {
+                in_flight_cooldown
+                    && self.last_recovery_was_key
+                    && self.confirmed_ltr_token.is_none()
+                    && !is_post_start_reset
+            };
+            if suppress {
                 return;
             }
             self.confirmed_ltr_token = None;
@@ -917,6 +978,7 @@ impl LtrRecoveryTracker {
         self.pending_keyframe = true;
         self.pending_ltr_refresh = false;
         self.last_recovery_sent_us = 0;
+        self.last_recovery_was_key = false;
     }
 
     pub fn advice(&self) -> (bool, bool, Option<u32>) {
@@ -2034,5 +2096,110 @@ mod tests {
         assert_eq!(nacks[0].stripe_id, 0);
         assert_eq!(nacks[1].stripe_id, 1);
         assert_eq!(nacks[2].stripe_id, 2);
+    }
+
+    #[test]
+    fn ltr_recovery_never_suppresses_true_idr_after_ltr_p_or_post_start_reset() {
+        let make_meta = |fid: u32, flags: u8, token: u32| VideoFrameMeta {
+            frame_id: fid,
+            ref_frame_id: 0,
+            ltr_token: token,
+            captured_us: fid as u64 * 16_000,
+            width: 1920,
+            height: 1080,
+            codec: 2,
+            chroma: 0,
+            flags,
+            dirty_pct: 100,
+        };
+
+        // 1. An in-flight LTR-P must NEVER suppress RECOVERY_KEY_NEEDED or RECOVERY_DECODE_ERR
+        //    even inside the cooldown window and even when confirmed_ltr_token is None.
+        let mut ltr = LtrRecoveryTracker::new(true);
+        ltr.on_frame_encoded_at(1, &make_meta(1, FRAME_FLAG_KEY | FRAME_FLAG_LTR_MARK, 10), 10_000);
+        ltr.on_frame_decoded_ack(1, 10);
+        ltr.on_frame_encoded_at(20, &make_meta(20, FRAME_FLAG_LTR_REFRESH, 10), 100_000);
+        assert_eq!(ltr.advice(), (false, false, Some(10)));
+        ltr.on_recovery_request_at(15, 0, RECOVERY_KEY_NEEDED, 110_000, 20_000);
+        assert_eq!(
+            ltr.advice(),
+            (true, false, None),
+            "in-flight LTR-P must NOT suppress explicit RECOVERY_KEY_NEEDED"
+        );
+
+        // 2. Post-start receiver reset (`last_good_frame == 0 && last_recovery_sent_frame > 1`)
+        //    must NEVER be suppressed by a prior IDR cooldown (e.g. display/chroma switch).
+        let mut ltr_reset = LtrRecoveryTracker::new(false);
+        ltr_reset.on_frame_encoded_at(25, &make_meta(25, FRAME_FLAG_KEY, 0), 200_000);
+        assert_eq!(ltr_reset.advice(), (false, false, None));
+        ltr_reset.on_recovery_request_at(0, 0, RECOVERY_KEY_NEEDED, 220_000, 20_000);
+        assert_eq!(
+            ltr_reset.advice(),
+            (true, false, None),
+            "post-start receiver reset (last_good=0, last_recovery_sent_frame>1) must trigger immediate IDR"
+        );
+
+        // 3. Startup frame #1 IDR duplicate `RECOVERY_KEY_NEEDED` within cooldown IS still deduped.
+        let mut ltr_start = LtrRecoveryTracker::new(false);
+        ltr_start.on_frame_encoded_at(1, &make_meta(1, FRAME_FLAG_KEY, 0), 10_000);
+        ltr_start.on_recovery_request_at(0, 0, RECOVERY_KEY_NEEDED, 30_000, 20_000);
+        assert_eq!(ltr_start.advice(), (false, false, None), "startup IDR duplicate should be deduped inside cooldown");
+
+        // 4. `supports_ltr == false`: RECOVERY_DECODE_ERR >= 1 RTT after an IDR (meaning the IDR itself
+        //    could have failed decode) MUST NOT be suppressed for 120-600ms!
+        let mut ltr_noltr = LtrRecoveryTracker::new(false);
+        ltr_noltr.on_frame_encoded_at(10, &make_meta(10, FRAME_FLAG_KEY, 0), 100_000);
+        ltr_noltr.on_recovery_request_at(9, 0, RECOVERY_DECODE_ERR, 130_000, 20_000);
+        assert_eq!(
+            ltr_noltr.advice(),
+            (true, false, None),
+            "RECOVERY_DECODE_ERR after >= 1 RTT must immediately force a fresh IDR even when supports_ltr==false"
+        );
+    }
+
+    #[test]
+    fn reassembler_mark_decode_error_and_reset_require_true_keyframe_not_ltr_p() {
+        let mut reassembler = FrameReassembler::new(150);
+        let make_meta = |fid: u32, ref_id: u32, flags: u8| VideoFrameMeta {
+            frame_id: fid,
+            ref_frame_id: ref_id,
+            ltr_token: 5,
+            captured_us: fid as u64 * 16_000,
+            width: 1920,
+            height: 1080,
+            codec: 2,
+            chroma: 0,
+            flags,
+            dirty_pct: 50,
+        };
+        let s1 = fragment_video_frame(make_meta(1, 0, FRAME_FLAG_KEY), &[1u8; 400], 1_000, |_| 0).unwrap();
+        assert_eq!(reassembler.on_shard(s1[0].clone(), 1_000).unwrap().meta.frame_id, 1);
+
+        // Hardware decode error invalidates DPB -> an in-flight LTR-P MUST NOT satisfy recovery!
+        reassembler.mark_decode_error();
+        assert!(reassembler.needs_recovery());
+        assert!(reassembler.needs_keyframe());
+        let ltr_p = fragment_video_frame(make_meta(2, 0, FRAME_FLAG_LTR_REFRESH), &[2u8; 400], 17_000, |_| 0).unwrap();
+        assert!(
+            reassembler.on_shard(ltr_p[0].clone(), 17_000).is_none(),
+            "in-flight LTR-P must NOT clear mark_decode_error() recovery"
+        );
+        assert!(reassembler.needs_recovery());
+        assert!(reassembler.needs_keyframe());
+
+        // Real IDR clears both flags and releases cleanly.
+        let idr3 = fragment_video_frame(make_meta(3, 0, FRAME_FLAG_KEY), &[3u8; 400], 33_000, |_| 0).unwrap();
+        assert_eq!(reassembler.on_shard(idr3[0].clone(), 33_000).unwrap().meta.frame_id, 3);
+        assert!(!reassembler.needs_recovery());
+        assert!(!reassembler.needs_keyframe());
+
+        // Same guarantee for `reset()` (display/chroma switch).
+        reassembler.reset();
+        assert!(reassembler.needs_keyframe());
+        let ltr_p4 = fragment_video_frame(make_meta(4, 0, FRAME_FLAG_LTR_REFRESH), &[4u8; 400], 50_000, |_| 0).unwrap();
+        assert!(reassembler.on_shard(ltr_p4[0].clone(), 50_000).is_none());
+        let idr5 = fragment_video_frame(make_meta(5, 0, FRAME_FLAG_KEY), &[5u8; 400], 66_000, |_| 0).unwrap();
+        assert_eq!(reassembler.on_shard(idr5[0].clone(), 66_000).unwrap().meta.frame_id, 5);
+        assert!(!reassembler.needs_keyframe());
     }
 }
