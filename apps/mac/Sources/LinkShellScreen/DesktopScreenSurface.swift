@@ -869,6 +869,8 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
       "t": "scroll",
       "dx": dx,
       "dy": dy,
+      "x": Double(point.x),
+      "y": Double(point.y),
       "c": continuous,
       "p": phase,
       "mp": momentum,
@@ -880,6 +882,7 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
   }
   private func releaseInput() {
     cancelPendingMove()
+    lastScrollMovePoint = CGPoint(x: -1, y: -1)
     pendingWindowDrag = false
     downEvent = nil
     downPoint = .zero
@@ -1477,6 +1480,9 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
         lock.lock()
         skippedDeadlines += 1
         lock.unlock()
+        timingLock.lock()
+        gpuSeconds = max(0.0005, gpuSeconds * 0.85)
+        timingLock.unlock()
         return
       }
     }
@@ -1619,8 +1625,9 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     command.addCompletedHandler { [weak self, heldTextures, inFlight] buffer in
       _ = heldTextures; _ = picture
       if let self, buffer.gpuEndTime > buffer.gpuStartTime {
+        let sample = min(0.012, buffer.gpuEndTime - buffer.gpuStartTime)
         self.timingLock.lock()
-        self.gpuSeconds = self.gpuSeconds * 0.8 + (buffer.gpuEndTime - buffer.gpuStartTime) * 0.2
+        self.gpuSeconds = self.gpuSeconds * 0.8 + sample * 0.2
         self.timingLock.unlock()
       }
       inFlight.signal()

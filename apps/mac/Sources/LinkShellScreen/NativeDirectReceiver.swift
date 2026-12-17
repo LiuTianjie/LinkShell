@@ -31,6 +31,7 @@ public final class NativeDirectReceiver {
   private var pendingDecodeFrames: [(meta: NativeFrameMeta, data: Data, session: NativeTransportSession?)] = []
   private var decodeConsumerRunning = false
   private var pendingDecoderRecovery = false
+  private var pendingDecoderReset = false
 
   private let smoothLock = NSLock()
   private var smooth: Bool
@@ -161,9 +162,20 @@ public final class NativeDirectReceiver {
          let dx = (command["dx"] as? NSNumber)?.doubleValue,
          let dy = (command["dy"] as? NSNumber)?.doubleValue,
          dx.isFinite, dy.isFinite {
-        let mods = NativeCompactInput.encodeModifiers(command["m"] as? [String])
-        self.enqueueContinuousScroll(transport: transport, dx: dx, dy: dy, mods: mods)
-        return
+        if let x = (command["x"] as? NSNumber)?.doubleValue,
+           let y = (command["y"] as? NSNumber)?.doubleValue,
+           x.isFinite, y.isFinite {
+          self.lastPointerX = x
+          self.lastPointerY = y
+          self.hasLastPointer = true
+        }
+        if self.hasLastPointer {
+          let mods = NativeCompactInput.encodeModifiers(command["m"] as? [String])
+          self.enqueueContinuousScroll(transport: transport, dx: dx, dy: dy, mods: mods)
+          return
+        }
+        // Without a known pointer coordinate (e.g. momentum scroll before first move), avoid
+        // teleporting the cursor to (0.5, 0.5) by falling through to reliable `LS_INPUT_SCROLL`.
       }
       // Flush any accumulated continuous scroll before ordering-sensitive reliable events.
       self.flushAccumulatedScroll(transport: transport)
@@ -212,10 +224,7 @@ public final class NativeDirectReceiver {
       transport?.close()
       transport = nil
     }
-    clearPendingDecodeFrames()
-    decodeQueue.async { [decoder] in
-      decoder.reset()
-    }
+    requestDecoderReset()
   }
 
   private func sendPointerWithPendingScroll(
@@ -319,6 +328,26 @@ public final class NativeDirectReceiver {
     decodeMailboxLock.unlock()
   }
 
+  /// Atomically clears queued frames and schedules `decoder.reset()` ahead of any subsequent
+  /// frames on the single decode consumer so a newly arriving frame can never race a reset.
+  private func requestDecoderReset() {
+    var shouldStartConsumer = false
+    decodeMailboxLock.lock()
+    pendingDecodeFrames.removeAll(keepingCapacity: true)
+    pendingDecoderRecovery = false
+    pendingDecoderReset = true
+    if !decodeConsumerRunning {
+      decodeConsumerRunning = true
+      shouldStartConsumer = true
+    }
+    decodeMailboxLock.unlock()
+    if shouldStartConsumer {
+      decodeQueue.async { [weak self] in
+        self?.drainDecodeQueue()
+      }
+    }
+  }
+
   private func enqueueDecodeFrame(meta: NativeFrameMeta, data: Data, session: NativeTransportSession?) {
     var shedFrameId: UInt32?
     var shouldStartConsumer = false
@@ -356,7 +385,9 @@ public final class NativeDirectReceiver {
   private func drainDecodeQueue() {
     while true {
       decodeMailboxLock.lock()
-      let markRecovery = pendingDecoderRecovery
+      let shouldReset = pendingDecoderReset
+      pendingDecoderReset = false
+      let markRecovery = !shouldReset && pendingDecoderRecovery
       pendingDecoderRecovery = false
       let next: (meta: NativeFrameMeta, data: Data, session: NativeTransportSession?)?
       if !pendingDecodeFrames.isEmpty {
@@ -367,7 +398,9 @@ public final class NativeDirectReceiver {
       }
       decodeMailboxLock.unlock()
 
-      if markRecovery {
+      if shouldReset {
+        decoder.reset()
+      } else if markRecovery {
         decoder.markNeedsRecovery()
       }
       guard let item = next else { return }
@@ -378,7 +411,8 @@ public final class NativeDirectReceiver {
         codec: meta.codec,
         chroma: meta.chroma,
         isLtrRefresh: meta.isLtrRefresh,
-        frameId: meta.frameId
+        frameId: meta.frameId,
+        refFrameId: meta.refFrameId
       )
       // Only acknowledge an LTR token when hardware decode actually produced a decoded frame.
       item.session?.notifyFrameDecoded(frameId: meta.frameId, ltrToken: frame != nil ? meta.ltrToken : 0, ok: ok)
@@ -453,12 +487,12 @@ public final class NativeDirectReceiver {
         paused = isPaused
       }
       resetScrollAccumulator()
+      hasLastPointer = false
       sendReleaseAll()
       controlAsked = false
       controlTrusted = false
       transport?.resetRecovery()
-      clearPendingDecodeFrames()
-      decodeQueue.async { [decoder] in decoder.reset() }
+      requestDecoderReset()
       updateControl()
       return
     }

@@ -344,8 +344,9 @@ public final class ScreenAudioEncoder {
 }
 
 /// Adaptive 20-40 ms audio jitter & drift controller: avoids 160 ms queue bloat and hard
-/// `AVAudioPlayerNode.stop()` clicks by gently time-compressing frames on mild drift and
-/// smoothly dropping+fading burst excess.
+/// `AVAudioPlayerNode.stop()` clicks by gently time-compressing frames (<= 1.7%) on mild drift
+/// and smoothly dropping+fading burst excess. Counts include the 1 actively playing buffer inside
+/// `AVAudioPlayerNode` (`1 playing + N queued ahead`).
 public struct ScreenAudioJitterPolicy {
   public enum Decision: Equatable {
     case play
@@ -359,10 +360,13 @@ public struct ScreenAudioJitterPolicy {
 
   public init() {}
 
-  public var targetBuffers: Int { jitterMs < 6.0 ? 1 : 2 }
-  public var softCeilingBuffers: Int { targetBuffers + 1 }
-  public var hardCeilingBuffers: Int { targetBuffers + 2 }
-  public static let panicFlushBuffers = 6
+  /// Total in-flight buffers (1 actively playing + queued ahead):
+  /// LAN (`jitterMs < 6 ms`): target 2 (20–40 ms), soft 4 (60–80 ms), hard 5 (80–100 ms), panic 8.
+  /// Jittery Wi-Fi/WAN: target 3 (40–60 ms), soft 5 (80–100 ms), hard 6 (100–120 ms), panic 9.
+  public var targetBuffers: Int { jitterMs < 6.0 ? 2 : 3 }
+  public var softCeilingBuffers: Int { targetBuffers + 2 }
+  public var hardCeilingBuffers: Int { targetBuffers + 3 }
+  public var panicFlushBuffers: Int { targetBuffers + 6 }
 
   public mutating func reset() {
     jitterMs = 0
@@ -384,14 +388,15 @@ public struct ScreenAudioJitterPolicy {
     }
     lastTransitMs = transit
 
-    if queuedBuffers >= Self.panicFlushBuffers {
+    if queuedBuffers >= panicFlushBuffers {
       return .flushAndPlay
     }
     if queuedBuffers >= hardCeilingBuffers {
       return .drop
     }
     if queuedBuffers >= softCeilingBuffers, frameLength >= 256 {
-      let shave = min(72, max(16, frameLength / 13))
+      // Subtle 1.25–1.67% time-compression (12 samples out of 960): inaudible drift recovery.
+      let shave = min(16, max(8, frameLength / 80))
       return .compress(frameLength - shave)
     }
     return .play
@@ -403,6 +408,7 @@ public struct ScreenAudioJitterPolicy {
 /// adaptive jitter target and smooth drift/fade transitions.
 public final class ScreenAudioPlayer {
   private static let fadeSamples = 144 // 3 ms @ 48 kHz
+  private static let underrunGapMs = 60.0
 
   private let queue = DispatchQueue(label: "com.bd.linkshell.audio.player", qos: .userInteractive)
   private let pendingLock = NSLock()
@@ -420,6 +426,7 @@ public final class ScreenAudioPlayer {
   private var jitterPolicy = ScreenAudioJitterPolicy()
   private var pendingBuffers = 0
   private var fadeInNext = true
+  private var lastScheduledAtMs: Double?
   private var playbackGeneration: UInt64 = 0
   private var muted: Bool
   private var stopped = false
@@ -452,9 +459,11 @@ public final class ScreenAudioPlayer {
         self.opusMonoDecoder?.reset()
         self.jitterPolicy.reset()
         self.fadeInNext = true
+        self.lastScheduledAtMs = nil
       } else {
         self.playerNode?.volume = 1
         self.fadeInNext = true
+        self.lastScheduledAtMs = nil
         _ = self.ensureStartedIfNeeded()
       }
     }
@@ -534,10 +543,14 @@ public final class ScreenAudioPlayer {
       break
     }
 
-    if fadeInNext || queued == 0 {
+    // Apply a 3 ms fade-in ONLY on initial start, post-drop/flush recovery, or a real underrun
+    // gap (> 60 ms since last scheduled buffer) — never on normal back-to-back 20 ms LAN packets.
+    let hadPlaybackGap = lastScheduledAtMs.map { nowMs - $0 > Self.underrunGapMs } ?? true
+    if fadeInNext || hadPlaybackGap {
       Self.applyFadeIn(bufferToPlay, samples: Self.fadeSamples)
       fadeInNext = false
     }
+    lastScheduledAtMs = nowMs
 
     pendingLock.lock()
     pendingBuffers += 1
@@ -781,6 +794,7 @@ public final class ScreenAudioPlayer {
     playbackGeneration &+= 1
     pendingBuffers = 0
     pendingLock.unlock()
+    lastScheduledAtMs = nil
     playerNode?.stop()
     if !stopped, !isMuted, engine?.isRunning == true {
       playerNode?.play()

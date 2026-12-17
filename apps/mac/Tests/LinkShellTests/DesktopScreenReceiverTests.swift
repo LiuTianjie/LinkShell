@@ -615,6 +615,41 @@ final class DesktopScreenReceiverTests: XCTestCase {
     XCTAssertNotNil(idrPic)
     XCTAssertFalse(decoder.isAwaitingRecovery)
     XCTAssertEqual(decoder.sessionCreateCount, 1, "Same-format IDR after transient delta error must reuse existing VT session")
+
+    // 7. Non-consecutive `frameId` whose explicit `refFrameId` matches `lastDecodedFrameId` (8)
+    //    must NOT false-trigger recovery!
+    let f6 = try encodeOne(idx: 7, key: false, refresh: false, acked: [])
+    let (nonConsecPic, nonConsecOk) = decoder.decode(
+      annexB: try XCTUnwrap(f6.accessUnit()),
+      codec: decCodec,
+      chroma: decChroma,
+      frameId: 12,
+      refFrameId: 8
+    )
+    XCTAssertTrue(nonConsecOk, "Explicit refFrameId matching lastDecodedFrameId must decode even if frameId skipped")
+    XCTAssertNotNil(nonConsecPic)
+    XCTAssertFalse(decoder.isAwaitingRecovery)
+    XCTAssertEqual(decoder.sessionCreateCount, 1)
+
+    // 8. A failed `isLtrRefresh` decode indicates a broken DPB reference and MUST invalidate the session
+    //    so the next IDR rebuilds cleanly without incrementing terminal key failures.
+    let (badLtrPic, badLtrOk) = decoder.decode(
+      annexB: corruptDelta,
+      codec: decCodec,
+      chroma: decChroma,
+      isLtrRefresh: true,
+      frameId: 13
+    )
+    XCTAssertNil(badLtrPic)
+    XCTAssertFalse(badLtrOk)
+    XCTAssertTrue(decoder.isAwaitingRecovery)
+    XCTAssertFalse(decoder.hasTerminalFailure)
+
+    let f7 = try encodeOne(idx: 8, key: true, refresh: false, acked: [])
+    let (rebuiltPic, rebuiltOk) = decoder.decode(annexB: try XCTUnwrap(f7.accessUnit()), codec: decCodec, chroma: decChroma, frameId: 14)
+    XCTAssertTrue(rebuiltOk)
+    XCTAssertNotNil(rebuiltPic)
+    XCTAssertEqual(decoder.sessionCreateCount, 2, "Failed LTR refresh must invalidate session so next IDR rebuilds fresh")
   }
 
   func testStaticBlob444DecodeProbeRunsWithoutEncoderAndReportsActualDecodedChroma() throws {
@@ -795,12 +830,14 @@ final class DesktopScreenReceiverTests: XCTestCase {
     // Give receiver queue a brief moment to flip `receivedFirstFrame` and `canSendInput`.
     Thread.sleep(forTimeInterval: 0.03)
 
-    // 1. Move pointer, then send continuous mid-stream scroll (`replaceable: true`) -> MUST go via CompactPointerState.
-    receiver.sendPointerMove(x: 0.4, y: 0.6, replaceable: true)
-    receiver.sendInput(["t": "scroll", "dx": -3.5, "dy": 12.0, "c": true, "p": 2, "mp": 0, "m": ["alt"]], replaceable: true)
+    // 1. Send continuous scroll WITH embedded (x, y) BEFORE any prior pointer move -> must route via
+    //    CompactPointerState using exact (0.2, 0.8), never teleporting to default (0.5, 0.5).
+    receiver.sendInput(["t": "scroll", "dx": -3.5, "dy": 12.0, "x": 0.2, "y": 0.8, "c": true, "p": 2, "mp": 0, "m": ["alt"]], replaceable: true)
     wait(for: [pointerScrollExp], timeout: 2.0)
 
-    // 2. Send discrete wheel tick (`replaceable: false`) and click -> MUST go via reliable input with 7-byte coords.
+    // 2. Move pointer to (0.4, 0.6), then send discrete wheel tick (`replaceable: false`) and click
+    //    -> MUST go via reliable input with 7-byte coords at (0.4, 0.6).
+    receiver.sendPointerMove(x: 0.4, y: 0.6, replaceable: true)
     receiver.sendInput(["t": "scroll", "dx": 0.0, "dy": -36.0, "c": false, "p": 0, "mp": 0, "m": []], replaceable: false)
     receiver.sendInput(["t": "down", "b": "left", "n": 1, "m": []], replaceable: false)
     wait(for: [reliableEventsExp], timeout: 2.0)
@@ -808,6 +845,8 @@ final class DesktopScreenReceiverTests: XCTestCase {
     eventLock.lock()
     defer { eventLock.unlock() }
     let scrollPtr = try XCTUnwrap(pointerScrollEvents.first)
+    XCTAssertEqual(scrollPtr.x, 0.2, accuracy: 0.001, "Continuous scroll before first move must use scroll's own (x, y), not (0.5, 0.5)")
+    XCTAssertEqual(scrollPtr.y, 0.8, accuracy: 0.001)
     XCTAssertEqual(scrollPtr.scrollDx, -35)
     XCTAssertEqual(scrollPtr.scrollDy, 120)
     XCTAssertEqual(scrollPtr.modsMask, UInt8(LS_MOD_ALT))
@@ -859,18 +898,34 @@ final class DesktopScreenReceiverTests: XCTestCase {
     XCTAssertEqual(decodedMono.floatChannelData![0][0], 0.25, accuracy: 0.001)
     XCTAssertEqual(decodedMono.floatChannelData![1][0], 0.25, accuracy: 0.001)
 
-    // 2. Adaptive 20-40ms jitter policy: clean LAN targets 1 buffer (20ms), smoothly compresses at 2, drops burst at 3+.
+    // 2. Adaptive 20-40ms jitter policy accounting for the 1 actively playing buffer:
+    //    Clean LAN targets 2 in-flight (1 playing + 1 queued = 20-40ms); queued 0..3 play normally,
+    //    queued == 4 gently shaves <= 1.7% (12/960 samples), queued == 5 drops without stop(), queued == 8 flushes.
     var policy = ScreenAudioJitterPolicy()
     XCTAssertEqual(policy.decide(packetTimestampMs: 0, arrivalMs: 100, queuedBuffers: 0, frameLength: 960), .play)
     XCTAssertEqual(policy.decide(packetTimestampMs: 20, arrivalMs: 120, queuedBuffers: 1, frameLength: 960), .play)
-    XCTAssertEqual(policy.targetBuffers, 1)
-    if case .compress(let trimmed) = policy.decide(packetTimestampMs: 40, arrivalMs: 140, queuedBuffers: 2, frameLength: 960) {
-      XCTAssertLessThan(trimmed, 960)
-      XCTAssertGreaterThanOrEqual(trimmed, 880)
+    XCTAssertEqual(policy.decide(packetTimestampMs: 40, arrivalMs: 140, queuedBuffers: 2, frameLength: 960), .play)
+    XCTAssertEqual(policy.decide(packetTimestampMs: 60, arrivalMs: 160, queuedBuffers: 3, frameLength: 960), .play)
+    XCTAssertEqual(policy.targetBuffers, 2)
+    if case .compress(let trimmed) = policy.decide(packetTimestampMs: 80, arrivalMs: 180, queuedBuffers: 4, frameLength: 960) {
+      XCTAssertEqual(trimmed, 948, "Mild drift compression must stay subtle (~1.25%, 12 samples off 960)")
     } else {
-      XCTFail("Expected gentle frame time-compression on mild 40ms drift instead of hard flush")
+      XCTFail("Expected gentle frame time-compression at softCeilingBuffers (4)")
     }
-    XCTAssertEqual(policy.decide(packetTimestampMs: 60, arrivalMs: 160, queuedBuffers: 3, frameLength: 960), .drop)
+    XCTAssertEqual(policy.decide(packetTimestampMs: 100, arrivalMs: 200, queuedBuffers: 5, frameLength: 960), .drop)
+    XCTAssertEqual(policy.decide(packetTimestampMs: 120, arrivalMs: 220, queuedBuffers: 8, frameLength: 960), .flushAndPlay)
+
+    // High-jitter WAN adapts upward to targetBuffers == 3 (40-60ms), soft == 5, hard == 6.
+    var wanPolicy = ScreenAudioJitterPolicy()
+    for i in 0..<20 {
+      let ts = UInt32(i * 20)
+      let arrival = Double(i * 20) + (i % 2 == 0 ? 0.0 : 35.0)
+      _ = wanPolicy.decide(packetTimestampMs: ts, arrivalMs: arrival, queuedBuffers: 2, frameLength: 960)
+    }
+    XCTAssertEqual(wanPolicy.targetBuffers, 3)
+    XCTAssertEqual(wanPolicy.decide(packetTimestampMs: 400, arrivalMs: 420, queuedBuffers: 4, frameLength: 960), .play)
+    XCTAssertEqual(wanPolicy.decide(packetTimestampMs: 420, arrivalMs: 440, queuedBuffers: 5, frameLength: 960), .compress(948))
+    XCTAssertEqual(wanPolicy.decide(packetTimestampMs: 440, arrivalMs: 460, queuedBuffers: 6, frameLength: 960), .drop)
   }
 
   private var capabilities: [String: Any] { ["t": "capabilities", "version": 1, "configure": true, "pause": true] }

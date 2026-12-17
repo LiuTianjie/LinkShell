@@ -96,7 +96,8 @@ public final class NativeVideoDecoder {
     codec nextCodec: NativeVideoCodec,
     chroma nextChroma: NativeChromaMode,
     isLtrRefresh: Bool = false,
-    frameId: UInt32? = nil
+    frameId: UInt32? = nil,
+    refFrameId: UInt32? = nil
   ) -> (frame: DesktopScreenFrame?, ok: Bool) {
     if nextCodec != codec || nextChroma != chroma {
       reset()
@@ -135,12 +136,20 @@ public final class NativeVideoDecoder {
       guard hasKey else { return (nil, false) }
     } else if !hasKey && !isLtrRefresh {
       if needsKey { return (nil, false) }
-      // Never feed an orphaned delta across a missing frameId gap into AppleAVD: feeding an
+      // Never feed an orphaned delta across a missing predecessor gap into AppleAVD: feeding an
       // orphaned delta causes `-12909` which locks the hardware decoder until an IDR, breaking
-      // non-IDR LTR-refresh recovery. Gate before VT so DPB & LTR references stay clean!
-      if let frameId, frameId > 0, let lastId = lastDecodedFrameId, frameId != lastId &+ 1 {
-        needsKey = true
-        return (nil, false)
+      // non-IDR LTR-refresh recovery. Prefer explicit `refFrameId` when supplied so valid
+      // non-consecutive references never false-trigger recovery; fall back to `frameId` continuity.
+      if let lastId = lastDecodedFrameId {
+        if let refFrameId, refFrameId > 0 {
+          if refFrameId != lastId {
+            needsKey = true
+            return (nil, false)
+          }
+        } else if let frameId, frameId > 0, frameId != lastId &+ 1 {
+          needsKey = true
+          return (nil, false)
+        }
       }
     }
 
@@ -197,10 +206,14 @@ public final class NativeVideoDecoder {
         || callbackStatus == kVTInvalidSessionErr
         || status == kVTVideoDecoderMalfunctionErr
         || callbackStatus == kVTVideoDecoderMalfunctionErr
+        || status == kVTVideoDecoderNotAvailableNowErr
+        || callbackStatus == kVTVideoDecoderNotAvailableNowErr
       if hasKey {
         consecutiveKeyFailures += 1
         invalidate()
-      } else if sessionFatal {
+      } else if isLtrRefresh || sessionFatal {
+        // Failed LTR-refresh means DPB reference is missing/corrupt; fatal VT errors occur on
+        // GPU switch or sleep-wake — tear down cleanly so the next IDR rebuilds the session.
         invalidate()
       } else {
         // Preserve VTDecompressionSession + DPB + acknowledged LTR references across transient delta errors.
