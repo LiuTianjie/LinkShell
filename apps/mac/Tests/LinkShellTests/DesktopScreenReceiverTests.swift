@@ -879,6 +879,193 @@ final class DesktopScreenReceiverTests: XCTestCase {
     )
   }
 
+  func testNativeDirectReceiverTurnConfigParsingReachabilityAndTimeouts() throws {
+    // 1. `parseTurnConfig` supports ICE server dict arrays, pre-serialized JSON strings, and rejects bools.
+    let fromArray = NativeDirectReceiver.parseTurnConfig(from: [
+      "turnServers": [
+        ["urls": ["turn:1.2.3.4:3478?transport=udp"], "username": "u", "credential": "p"],
+      ],
+      "relayKbps": 4500,
+    ])
+    XCTAssertNotNil(fromArray.turnServersJson)
+    XCTAssertTrue(NativeDirectReceiver.hasUdpTurnUrl(in: fromArray.turnServersJson))
+    XCTAssertEqual(fromArray.turnMaxKbps, 4500)
+
+    let fromString = NativeDirectReceiver.parseTurnConfig(from: [
+      "turnServers": "[{\"urls\":\"turn:1.2.3.4:3478\",\"username\":\"u\",\"credential\":\"p\"}]",
+      "relayKbps": true, // JSON boolean must never coerce to 1 kbps
+    ])
+    XCTAssertEqual(fromString.turnServersJson, "[{\"urls\":\"turn:1.2.3.4:3478\",\"username\":\"u\",\"credential\":\"p\"}]")
+    XCTAssertTrue(NativeDirectReceiver.hasUdpTurnUrl(in: fromString.turnServersJson))
+    XCTAssertNil(fromString.turnMaxKbps)
+
+    // Unauthenticated turn:, STUN-only, TCP-only TURN, and turns: are not usable UDP TURN relays.
+    XCTAssertFalse(NativeDirectReceiver.hasUdpTurnUrl(in: "[{\"urls\":[\"turn:1.2.3.4:3478\"]}]"))
+    XCTAssertFalse(NativeDirectReceiver.hasUdpTurnUrl(in: "[{\"urls\":[\"stun:stun.l.google.com:19302\"]}]"))
+    XCTAssertFalse(NativeDirectReceiver.hasUdpTurnUrl(in: "[{\"urls\":[\"turn:1.2.3.4:3478?transport=tcp\"],\"username\":\"u\",\"credential\":\"p\"}]"))
+    XCTAssertFalse(NativeDirectReceiver.hasUdpTurnUrl(in: "[{\"urls\":[\"turns:1.2.3.4:5349\"],\"username\":\"u\",\"credential\":\"p\"}]"))
+    XCTAssertFalse(NativeDirectReceiver.hasUdpTurnUrl(in: nil))
+
+    // Gateway/Host STUN URLs inside `turnServers` are extracted in order and deduplicated into CSV.
+    let mixedIceJson = """
+    [
+      {"urls":["stun:turn.cn.example.com:3478?transport=udp","turn:turn.cn.example.com:3478?transport=udp"],"username":"u","credential":"p"},
+      {"urls":["stun:turn.cn.example.com:3478","stuns:ignored.example.com:5349","stun:tcp.example.com:3478?transport=tcp","stun:stun.cloudflare.com:3478"]}
+    ]
+    """
+    XCTAssertEqual(
+      NativeDirectReceiver.extractStunServersCsv(from: mixedIceJson),
+      "turn.cn.example.com:3478,stun.cloudflare.com:3478"
+    )
+    XCTAssertNil(NativeDirectReceiver.extractStunServersCsv(from: fromArray.turnServersJson))
+
+    // 2. Tagged Phase 6A endpoints ("turn:", "pred:") and Global IPv6 vs ULA classify accurately.
+    XCTAssertEqual(
+      NativeDirectReceiver.classifyOfferReachability(
+        offerJson: "{\"endpoints\":[\"192.168.50.10:5000\",\"turn:203.0.113.5:3478\"]}",
+        localIPs: ["192.168.1.9"]
+      ),
+      .directWanOrOverlay
+    )
+    XCTAssertEqual(
+      NativeDirectReceiver.classifyOfferReachability(
+        offerJson: "{\"endpoints\":[\"192.168.50.10:5000\",\"pred:203.0.113.5:54321\"]}",
+        localIPs: ["192.168.1.9"]
+      ),
+      .directWanOrOverlay
+    )
+    XCTAssertEqual(
+      NativeDirectReceiver.classifyOfferReachability(
+        offerJson: "{\"endpoints\":[\"[240e:390:1234::1]:54321\"]}",
+        localIPs: ["192.168.1.9"]
+      ),
+      .directWanOrOverlay
+    )
+    XCTAssertEqual(
+      NativeDirectReceiver.classifyOfferReachability(
+        offerJson: "{\"endpoints\":[\"[fd7a:115c:a1e0::1]:54321\"]}",
+        localIPs: ["192.168.1.9"]
+      ),
+      .privateUnmatched
+    )
+
+    // 3. TURN-enabled sessions use a 6000 ms handshake timeout (even on LAN for AP-isolated Wi-Fi)
+    //    while non-TURN sessions keep fast fallback timeouts.
+    XCTAssertEqual(NativeDirectReceiver.handshakeTimeoutMs(for: .privateUnmatched, hasTurn: false), 400)
+    XCTAssertEqual(NativeDirectReceiver.handshakeTimeoutMs(for: .localLan, hasTurn: true), 6000)
+    XCTAssertEqual(NativeDirectReceiver.handshakeTimeoutMs(for: .privateUnmatched, hasTurn: true), 6000)
+    XCTAssertEqual(NativeDirectReceiver.handshakeTimeoutMs(for: .directWanOrOverlay, hasTurn: true), 6000)
+  }
+
+  func testNativeDirectReceiverEarlyCandidateFifoAndRelayPathStatusTransitions() throws {
+    final class DummySink: DesktopScreenFrameSink {
+      func receive(_ picture: DesktopScreenFrame) {}
+      func receiveImmediate(_ picture: DesktopScreenFrame) {}
+    }
+
+    var senderCfg = NativeTransportConfig()
+    senderCfg.bindAddr = "127.0.0.1:0"
+    senderCfg.advertisedIPs = ["127.0.0.1"]
+    senderCfg.stunServers = "off"
+    senderCfg.supportsHevc = false
+    senderCfg.supportsYuv444 = false
+    senderCfg.supportsLtr = true
+    let sender = try XCTUnwrap(NativeTransportSession(sender: true, config: senderCfg))
+    defer { sender.close() }
+
+    // Replace the sender's initial offer endpoint with an unreachable TEST-NET IP so the receiver
+    // can ONLY connect if early-queued `native.candidate` FIFO flush actually feeds Rust!
+    let rawOffer = try XCTUnwrap(sender.senderOfferJSON())
+    var offerObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(rawOffer.utf8)) as? [String: Any])
+    offerObj["endpoints"] = ["192.0.2.1:9"]
+    let unreachableOfferData = try JSONSerialization.data(withJSONObject: offerObj)
+    let unreachableOffer = try XCTUnwrap(String(data: unreachableOfferData, encoding: .utf8))
+
+    let receiver = NativeDirectReceiver(frameSink: DummySink(), smooth: true, preferH264: true)
+    receiver.stunServersOverride = "off"
+    defer { receiver.stop() }
+
+    let stateLock = NSLock()
+    var emittedSignals: [[String: Any]] = []
+    var emittedStatuses: [[String: Any]] = []
+    let directPathExp = expectation(description: "connected direct path + native.path(false)")
+    let relayedPathExp = expectation(description: "late relayed candidate flips native.path(true) + path=relay")
+    var directFulfilled = false
+    var relayedFulfilled = false
+
+    receiver.onSignal = { msg in
+      stateLock.lock()
+      emittedSignals.append(msg)
+      let kind = msg["t"] as? String
+      if kind == "native.answer", let answer = msg["answer"] as? String {
+        stateLock.unlock()
+        _ = sender.senderAcceptAnswer(json: answer)
+        return
+      }
+      if kind == "native.candidate", let cand = msg["candidate"] as? String {
+        stateLock.unlock()
+        _ = sender.addRemoteCandidateJson(cand)
+        return
+      }
+      if kind == "native.path", let relayed = msg["relayed"] as? Bool {
+        if !relayed && !directFulfilled {
+          directFulfilled = true
+          directPathExp.fulfill()
+        } else if relayed && !relayedFulfilled {
+          relayedFulfilled = true
+          relayedPathExp.fulfill()
+        }
+      }
+      stateLock.unlock()
+    }
+
+    receiver.onStatus = { status in
+      stateLock.lock()
+      emittedStatuses.append(status)
+      stateLock.unlock()
+    }
+
+    // 1. Deliver `native.config` AND an early `native.candidate` BEFORE `native.offer` arrives.
+    receiver.receiveSignal([
+      "native": [
+        "t": "config",
+        "turnServers": [["urls": ["stun:127.0.0.1:9"]]],
+        "relayKbps": 4500,
+      ],
+    ])
+    let directCandidateJson = "{\"ip\":\"127.0.0.1\",\"port\":\(sender.localPort),\"relayed\":false}"
+    receiver.receiveSignal(["native": ["t": "candidate", "candidate": directCandidateJson]])
+
+    // 2. Deliver `native.offer` with unreachable endpoint -> must flush early candidate and connect!
+    receiver.receiveSignal(["native": ["t": "offer", "offer": unreachableOffer]])
+    wait(for: [directPathExp], timeout: 3.0)
+
+    // 3. Now trickle a late `relayed: true` candidate for the active peer -> Rust flips `is_relayed = 1`
+    //    and re-emits `onStateChanged(.connected)` -> receiver must emit `native.path(true)` + `path: "relay"`.
+    let relayedCandidateJson = "{\"ip\":\"127.0.0.1\",\"port\":\(sender.localPort),\"relayed\":true}"
+    receiver.receiveSignal(["native": ["t": "candidate", "candidate": relayedCandidateJson]])
+    wait(for: [relayedPathExp], timeout: 3.0)
+    // Allow status callback posted right after `syncLocalRelayPath` on `queue` to settle.
+    Thread.sleep(forTimeInterval: 0.03)
+
+    stateLock.lock()
+    let signals = emittedSignals
+    let statuses = emittedStatuses
+    stateLock.unlock()
+
+    XCTAssertEqual(signals.first?["t"] as? String, "native.answer", "native.answer must precede native.path/native.candidate")
+    let pathSignals = signals.filter { ($0["t"] as? String) == "native.path" }.compactMap { $0["relayed"] as? Bool }
+    XCTAssertEqual(pathSignals, [false, true], "native.path must be deduplicated and emit false -> true transition")
+    XCTAssertTrue(
+      statuses.contains { ($0["relayed"] as? Bool) == false && ($0["path"] as? String) == "lan" },
+      "Initial loopback connect must publish relayed=false, path=lan"
+    )
+    XCTAssertTrue(
+      statuses.contains { ($0["relayed"] as? Bool) == true && ($0["path"] as? String) == "relay" },
+      "Relayed transition must publish relayed=true, path=relay"
+    )
+  }
+
   func testScreenAudioSupportsMonoPacketsAndAdaptive20To40MsJitterPolicy() throws {
     let player = ScreenAudioPlayer(muted: false, outputEnabled: false)
     defer { player.stop() }

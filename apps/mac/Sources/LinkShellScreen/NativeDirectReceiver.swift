@@ -104,7 +104,16 @@ public final class NativeDirectReceiver {
   private var lastCodec: NativeVideoCodec = .hevc
   private var lastChroma: NativeChromaMode = .yuv420
   private var lastIsLan = false
+  private var lastIsRelayed = false
+  private var lastReportedRelayed: Bool?
   private var lastRttUs: UInt32 = 0
+
+  // Phase 6B TURN credentials & early remote trickle candidate buffer (owned by `queue`)
+  private static let maxPendingRemoteCandidates = 64
+  private var configuredTurnServersJson: String?
+  private var configuredTurnMaxKbps: UInt32?
+  private var pendingRemoteCandidates: [String] = []
+  internal var stunServersOverride: String?
 
   public init(
     frameSink: DesktopScreenFrameSink,
@@ -252,6 +261,11 @@ public final class NativeDirectReceiver {
       statsTimer = nil
       transport?.close()
       transport = nil
+      pendingRemoteCandidates.removeAll(keepingCapacity: false)
+      configuredTurnServersJson = nil
+      configuredTurnMaxKbps = nil
+      lastIsRelayed = false
+      lastReportedRelayed = nil
     }
     requestDecoderReset()
   }
@@ -550,7 +564,9 @@ public final class NativeDirectReceiver {
           if !self.receivedFirstFrame || formatChanged {
             let wasFirst = !self.receivedFirstFrame
             self.receivedFirstFrame = true
-            self.onStatus?([
+            let isRelayed = self.transport?.stats()?.isRelayed ?? self.lastIsRelayed
+            self.syncLocalRelayPath(isRelayed)
+            var status: [String: Any] = [
               "live": true,
               "hardware": true,
               "transport": "native-udp",
@@ -559,12 +575,16 @@ public final class NativeDirectReceiver {
               "chroma": actualChroma.label,
               "width": frame.width,
               "height": frame.height,
-              "path": self.lastIsLan ? "lan" : "direct",
-              "relayed": false,
+              "path": self.currentPathLabel(isLan: self.lastIsLan, relayed: isRelayed),
+              "relayed": isRelayed,
               "rttMs": Int((Double(self.lastRttUs) / 1000.0).rounded()),
               "audioAvailable": self.audioAvailable,
               "audioMuted": self.audioMuted,
-            ])
+            ]
+            if let peer = self.transport?.activePeerAddr() {
+              status["peer"] = peer
+            }
+            self.onStatus?(status)
             if wasFirst {
               self.updateControl()
             }
@@ -658,14 +678,130 @@ public final class NativeDirectReceiver {
     }
     if let native = message["native"] as? [String: Any], let kind = native["t"] as? String {
       switch kind {
+      case "config":
+        let parsed = Self.parseTurnConfig(from: native)
+        if let json = parsed.turnServersJson {
+          configuredTurnServersJson = json
+        } else if native["turnServers"] != nil {
+          configuredTurnServersJson = nil
+        }
+        if let maxKbps = parsed.turnMaxKbps {
+          configuredTurnMaxKbps = maxKbps
+        }
       case "offer":
         acceptNativeOffer(native)
+      case "candidate":
+        guard !fellBack, let candidate = native["candidate"] as? String, !candidate.isEmpty else { break }
+        if let transport {
+          _ = transport.addRemoteCandidateJson(candidate)
+        } else {
+          if pendingRemoteCandidates.count >= Self.maxPendingRemoteCandidates {
+            pendingRemoteCandidates.removeFirst()
+          }
+          pendingRemoteCandidates.append(candidate)
+        }
       case "off":
         triggerFallback(native["reason"] as? String ?? "native_unsupported")
       default:
         break
       }
     }
+  }
+
+  /// Parses optional `turnServers` (ICE server array or pre-serialized JSON string) and
+  /// `relayKbps` (`turn_max_kbps`) from `{ native: { t: "config" | "offer" } }` signaling payloads.
+  public static func parseTurnConfig(from native: [String: Any]) -> (turnServersJson: String?, turnMaxKbps: UInt32?) {
+    var json: String? = nil
+    if let raw = native["turnServers"] as? String {
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmed.isEmpty { json = trimmed }
+    } else if let list = native["turnServers"] as? [[String: Any]], !list.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: list),
+              let str = String(data: data, encoding: .utf8), !str.isEmpty {
+      json = str
+    } else if let list = native["turnServers"] as? [Any], !list.isEmpty,
+              JSONSerialization.isValidJSONObject(list),
+              let data = try? JSONSerialization.data(withJSONObject: list),
+              let str = String(data: data, encoding: .utf8), !str.isEmpty {
+      json = str
+    }
+
+    var maxKbps: UInt32? = nil
+    if let num = native["relayKbps"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+      let v = num.intValue
+      if v > 0 { maxKbps = UInt32(min(v, Int(UInt32.max))) }
+    }
+    return (json, maxKbps)
+  }
+
+  /// Returns `true` when `turnServersJson` contains at least one usable authenticated UDP `turn:`
+  /// entry (non-empty `username` and `credential`, ignoring STUN-only entries, `turns:`, and
+  /// `?transport=tcp` per coturn `--no-tcp-relay`).
+  public static func hasUdpTurnUrl(in turnServersJson: String?) -> Bool {
+    guard let turnServersJson, !turnServersJson.isEmpty,
+          let data = turnServersJson.data(using: .utf8),
+          let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+      return false
+    }
+    for entry in entries {
+      let username = (entry["username"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let credential = (entry["credential"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      guard !username.isEmpty, !credential.isEmpty else { continue }
+      let urls: [String]
+      if let list = entry["urls"] as? [String] {
+        urls = list
+      } else if let single = entry["urls"] as? String {
+        urls = [single]
+      } else {
+        continue
+      }
+      for url in urls {
+        let lower = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix("turn:") && !lower.contains("transport=tcp") {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  /// Extracts ordered, deduplicated UDP `stun:` entries from `turnServersJson` (preserving the
+  /// gateway's low-latency regional `stun:<coturn>:3478` and `LINKSHELL_ICE_SERVERS`) as
+  /// comma-separated `"host:port,..."` for `NativeTransportConfig.stunServers`.
+  public static func extractStunServersCsv(from turnServersJson: String?) -> String? {
+    guard let turnServersJson, !turnServersJson.isEmpty,
+          let data = turnServersJson.data(using: .utf8),
+          let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+      return nil
+    }
+    var seen: Set<String> = []
+    var ordered: [String] = []
+    for entry in entries {
+      let urls: [String]
+      if let list = entry["urls"] as? [String] {
+        urls = list
+      } else if let single = entry["urls"] as? String {
+        urls = [single]
+      } else {
+        continue
+      }
+      for rawUrl in urls {
+        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("stun:"), !lower.contains("transport=tcp") else { continue }
+        var hostPort = String(trimmed.dropFirst(5))
+        if let qIdx = hostPort.firstIndex(of: "?") {
+          hostPort = String(hostPort[..<qIdx])
+        }
+        hostPort = hostPort.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !hostPort.isEmpty else { continue }
+        let key = hostPort.lowercased()
+        if seen.insert(key).inserted {
+          ordered.append(hostPort)
+        }
+      }
+    }
+    return ordered.isEmpty ? nil : ordered.joined(separator: ",")
   }
 
   public enum OfferReachability: Equatable {
@@ -699,18 +835,23 @@ public final class NativeDirectReceiver {
         if let subnet = lanSubnetKey(ip), localLanSubnets.contains(subnet) {
           return .localLan
         }
-      } else if isCGNATOverlay(ip) {
+      } else if isCGNATOverlay(ip) || isIpv6ULA(ip) {
         if localHasOverlay {
           sawPublicOrOverlay = true
         }
-      } else if !ip.hasPrefix("169.254.") && !ip.hasPrefix("fe80:") {
+      } else if !ip.hasPrefix("169.254.") && !ip.lowercased().hasPrefix("fe80:") {
         sawPublicOrOverlay = true
       }
     }
     return sawPublicOrOverlay ? .directWanOrOverlay : .privateUnmatched
   }
 
-  public static func handshakeTimeoutMs(for reachability: OfferReachability) -> UInt32 {
+  public static func handshakeTimeoutMs(for reachability: OfferReachability, hasTurn: Bool = false) -> UInt32 {
+    if hasTurn {
+      // Real symmetric-NAT / cellular TURN (or AP-isolated Wi-Fi) needs room for the 380 ms
+      // direct-first head-start + DNS + Allocate/401/200 + E2E trickle + ChannelBind + HELLO + RTO.
+      return 6000
+    }
     switch reachability {
     case .localLan: return 900
     case .directWanOrOverlay: return 1100
@@ -718,13 +859,25 @@ public final class NativeDirectReceiver {
     }
   }
 
-  private static func extractHostIP(_ endpoint: String) -> String? {
+  private static func extractHostIP(_ rawEndpoint: String) -> String? {
+    var endpoint = rawEndpoint
+    if endpoint.hasPrefix("turn:") {
+      endpoint = String(endpoint.dropFirst(5))
+    } else if endpoint.hasPrefix("pred:") {
+      endpoint = String(endpoint.dropFirst(5))
+    }
     if endpoint.hasPrefix("["), let end = endpoint.firstIndex(of: "]") {
       return String(endpoint[endpoint.index(after: endpoint.startIndex)..<end])
     }
     guard let colon = endpoint.lastIndex(of: ":") else { return endpoint.isEmpty ? nil : endpoint }
     let host = String(endpoint[..<colon])
     return host.isEmpty ? nil : host
+  }
+
+  private static func isIpv6ULA(_ ip: String) -> Bool {
+    guard ip.contains(":") else { return false }
+    let lower = ip.lowercased()
+    return lower.hasPrefix("fc") || lower.hasPrefix("fd")
   }
 
   private static func isRFC1918(_ ip: String) -> Bool {
@@ -753,54 +906,87 @@ public final class NativeDirectReceiver {
     return "\(parts[0]).\(parts[1])"
   }
 
+  private func syncLocalRelayPath(_ relayed: Bool) {
+    lastIsRelayed = relayed
+    guard lastReportedRelayed != relayed else { return }
+    lastReportedRelayed = relayed
+    onSignal?(["t": "native.path", "relayed": relayed])
+  }
+
+  private func currentPathLabel(isLan: Bool, relayed: Bool) -> String {
+    relayed ? "relay" : (isLan ? "lan" : "direct")
+  }
+
   private func acceptNativeOffer(_ native: [String: Any]) {
     guard transport == nil, !fellBack else { return }
     guard let offerJson = native["offer"] as? String, !offerJson.isEmpty else {
       triggerFallback("invalid_native_offer")
       return
     }
+    let offerTurn = Self.parseTurnConfig(from: native)
+    let turnServersJson = offerTurn.turnServersJson ?? configuredTurnServersJson
+    let turnMaxKbps = offerTurn.turnMaxKbps ?? configuredTurnMaxKbps ?? 0
+    let hasTurn = Self.hasUdpTurnUrl(in: turnServersJson)
+    let stunServersCsv = Self.extractStunServersCsv(from: turnServersJson)
+
     let localIPs = Self.localCandidateIPv4s()
     let reachability = Self.classifyOfferReachability(offerJson: offerJson, localIPs: localIPs)
-    if reachability != .localLan {
+    if !hasTurn && reachability != .localLan {
       onWarmFallbackNeeded?()
     }
 
     var cfg = NativeTransportConfig()
     cfg.bindAddr = "0.0.0.0:0"
     cfg.advertisedIPs = localIPs
-    cfg.handshakeTimeoutMs = Self.handshakeTimeoutMs(for: reachability)
+    cfg.handshakeTimeoutMs = Self.handshakeTimeoutMs(for: reachability, hasTurn: hasTurn)
     cfg.frameDeadlineMs = 150
     cfg.supportsHevc = !preferH264 && NativeVideoDecoder.supportsHardwareHevc
     cfg.supportsYuv444 = !preferH264 && NativeVideoDecoder.supportsHardware444
     cfg.supportsLtr = true
+    cfg.stunServers = stunServersOverride ?? stunServersCsv
+    cfg.turnServersJson = hasTurn ? turnServersJson : nil
+    cfg.turnMaxKbps = turnMaxKbps
 
     guard let session = NativeTransportSession(sender: false, config: cfg) else {
       triggerFallback("udp_socket_create_failed")
       return
     }
 
-    session.onStateChanged = { [weak self] state, rttUs, isLan in
-      self?.queue.async { [weak self] in
-        guard let self, !self.closed else { return }
+    // Wire `onLocalCandidate` strictly BEFORE `receiverConnectOffer(json:)` so async post-answer
+    // trickle candidates are never missed and always emit strictly after `native.answer` on `queue`.
+    session.onLocalCandidate = { [weak self, weak session] candJson in
+      self?.queue.async { [weak self, weak session] in
+        guard let self, let session, !self.closed, !self.fellBack, self.transport === session, !candJson.isEmpty else {
+          return
+        }
+        self.onSignal?(["t": "native.candidate", "candidate": candJson])
+      }
+    }
+
+    session.onStateChanged = { [weak self, weak session] state, rttUs, isLan in
+      self?.queue.async { [weak self, weak session] in
+        guard let self, let session, !self.closed, self.transport === session else { return }
         self.lastRttUs = rttUs
         self.lastIsLan = isLan
         switch state {
         case .connected:
           self.connected = true
           self.audioAvailable = true
+          let isRelayed = session.stats()?.isRelayed ?? false
+          self.syncLocalRelayPath(isRelayed)
           self.startStatsTimerIfNeeded()
           self.requestControlIfReady()
           self.updateControl()
           var connectedStatus: [String: Any] = [
             "transport": "native-udp",
             "renderer": "Metal",
-            "path": isLan ? "lan" : "direct",
-            "relayed": false,
+            "path": self.currentPathLabel(isLan: isLan, relayed: isRelayed),
+            "relayed": isRelayed,
             "rttMs": Int((Double(rttUs) / 1000.0).rounded()),
             "audioAvailable": true,
             "audioMuted": self.audioMuted,
           ]
-          if let peer = self.transport?.activePeerAddr() {
+          if let peer = session.activePeerAddr() {
             connectedStatus["peer"] = peer
           }
           self.onStatus?(connectedStatus)
@@ -861,6 +1047,15 @@ public final class NativeDirectReceiver {
     }
     self.transport = session
     onSignal?(["t": "native.answer", "answer": answerJson])
+
+    // Flush any early remote trickle candidates received before `transport` existed in FIFO order.
+    if !pendingRemoteCandidates.isEmpty {
+      let early = pendingRemoteCandidates
+      pendingRemoteCandidates.removeAll(keepingCapacity: false)
+      for candidateJson in early {
+        _ = session.addRemoteCandidateJson(candidateJson)
+      }
+    }
   }
 
   private func triggerFallback(_ reason: String) {
@@ -871,6 +1066,11 @@ public final class NativeDirectReceiver {
     statsTimer = nil
     transport?.close()
     transport = nil
+    pendingRemoteCandidates.removeAll(keepingCapacity: false)
+    configuredTurnServersJson = nil
+    configuredTurnMaxKbps = nil
+    lastIsRelayed = false
+    lastReportedRelayed = nil
     clearPendingDecodeFrames()
     onFallbackToWebRTC?(reason)
   }
@@ -916,6 +1116,7 @@ public final class NativeDirectReceiver {
 
   private func publishStats() {
     guard !closed, connected, let stats = transport?.stats() else { return }
+    syncLocalRelayPath(stats.isRelayed)
     let now = ProcessInfo.processInfo.systemUptime
     let dt = max(0.1, now - lastStatsAt)
     lastStatsAt = now
@@ -929,8 +1130,8 @@ public final class NativeDirectReceiver {
       "hardware": true,
       "transport": "native-udp",
       "renderer": "Metal",
-      "path": stats.isLan ? "lan" : "direct",
-      "relayed": false,
+      "path": currentPathLabel(isLan: stats.isLan, relayed: stats.isRelayed),
+      "relayed": stats.isRelayed,
       "rttMs": Int((Double(stats.rttUs) / 1000.0).rounded()),
       "fps": fps,
       "bitrateMbps": mbps,
