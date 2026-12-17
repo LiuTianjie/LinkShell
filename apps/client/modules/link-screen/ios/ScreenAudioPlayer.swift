@@ -58,6 +58,7 @@ final class ScreenAudioPlayer {
   private var playbackGeneration: UInt64 = 0
   private var sessionActive = false
   private var sessionDuplex = false
+  private var sessionVoiceProcessing = false
   private var muted: Bool
   private var stopped = false
   private var nextExpectedSeq: UInt16?
@@ -441,14 +442,19 @@ final class ScreenAudioPlayer {
   private func activateSessionIfNeeded() {
     guard outputEnabled else { return }
     let wantDuplex = micEnabled
-    if sessionActive && sessionDuplex == wantDuplex { return }
+    let wantVPIO = wantDuplex && !vpioDisabled
+    if sessionActive && sessionDuplex == wantDuplex && sessionVoiceProcessing == wantVPIO { return }
 #if os(iOS) || os(tvOS)
     let session = AVAudioSession.sharedInstance()
     do {
       if wantDuplex {
-        // .voiceChat enables Apple's hardware VoiceProcessingIO AEC + NS + AGC;
-        // .defaultToSpeaker keeps output on the main speaker instead of the earpiece.
-        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
+        // .voiceChat enables Apple's hardware VoiceProcessingIO AEC + NS + AGC; falling back to
+        // .default when VPIO is disabled prevents OS voice-processing from breaking Bluetooth/USB routes.
+        try session.setCategory(
+          .playAndRecord,
+          mode: wantVPIO ? .voiceChat : .default,
+          options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+        )
         try? session.setPreferredSampleRate(Double(ScreenAudioConstants.sampleRate))
         try? session.setPreferredIOBufferDuration(0.01)
       } else {
@@ -457,12 +463,14 @@ final class ScreenAudioPlayer {
       try session.setActive(true)
       sessionActive = true
       sessionDuplex = wantDuplex
+      sessionVoiceProcessing = wantVPIO
     } catch {
       // Allow playback attempt even if simulator or route setup ignores session activation.
     }
 #else
     sessionActive = true
     sessionDuplex = wantDuplex
+    sessionVoiceProcessing = wantVPIO
 #endif
   }
 
@@ -470,6 +478,7 @@ final class ScreenAudioPlayer {
     guard sessionActive else { return }
     sessionActive = false
     sessionDuplex = false
+    sessionVoiceProcessing = false
 #if os(iOS) || os(tvOS)
     try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
 #endif
@@ -506,9 +515,11 @@ final class ScreenAudioPlayer {
       return true
     }
     if allowVPIO {
-      // Retry once without VoiceProcessingIO so mic capture still works on devices/routes that reject VPIO.
+      // Retry once without VoiceProcessingIO (and switch AVAudioSession out of .voiceChat) so
+      // mic capture still works on devices/routes that reject VPIO.
       vpioDisabled = true
       vpioConfigChangeTimes.removeAll()
+      activateSessionIfNeeded()
       return buildAndStartEngine(wantMic: wantMic, allowVPIO: false)
     }
     return false
@@ -554,6 +565,10 @@ final class ScreenAudioPlayer {
           self?.handleMicInputBuffer(buffer)
         }
         micTapInstalled = true
+      } else if allowVPIO {
+        // VPIO left the input node at an invalid 0 Hz / 0 ch format: fail so the caller retries without VPIO.
+        engine.detach(playerNode)
+        return false
       }
     }
 

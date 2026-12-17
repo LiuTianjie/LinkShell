@@ -118,9 +118,12 @@ final class HEVCDecoder: NSObject, RTCVideoDecoder {
     if status != noErr || outputStatus != noErr || !decoded {
       let failedStatus = status != noErr ? status : outputStatus
       // Keep the VTDecompressionSession alive across transient corrupted/dropped delta frames so
-      // recovery does not trigger 20-50ms session rebuild + PLI freeze cascades. Only invalidate
-      // when the session itself is dead (e.g. backgrounding or media services reset).
-      if failedStatus == kVTInvalidSessionErr || failedStatus == kVTVideoDecoderMalfunctionErr {
+      // recovery does not trigger 20-50ms session rebuild + PLI freeze cascades. Invalidate when
+      // an IDR keyframe itself fails or the session is dead/unavailable (e.g. after backgrounding).
+      if hasKeyframeUnit
+          || failedStatus == kVTInvalidSessionErr
+          || failedStatus == kVTVideoDecoderMalfunctionErr
+          || failedStatus == kVTVideoDecoderNotAvailableNowErr {
         invalidate()
       }
       needsKeyframe = true

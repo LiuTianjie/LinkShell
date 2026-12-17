@@ -55,8 +55,8 @@ internal class ScreenMicCapturerAndroid(
 
   private var thread: Thread? = null
   private var previousAudioMode: Int? = null
-  private var seq = 0
-  private var timestampMs = 0L
+  @Volatile private var seq = 0
+  @Volatile private var timestampMs = 0L
 
   fun updateState(enabled: Boolean, mode: String, talking: Boolean) {
     val isHandsfree = mode == "handsfree"
@@ -297,7 +297,9 @@ internal class ScreenMicCapturerAndroid(
           } finally {
             codec.releaseOutputBuffer(outIdx, false)
           }
-          timeoutUs = 0L
+          if (frames.isNotEmpty()) {
+            timeoutUs = 0L
+          }
         } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
           continue
         } else {
