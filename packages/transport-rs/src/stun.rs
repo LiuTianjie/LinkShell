@@ -13,7 +13,12 @@ const ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 
 /// Default lightweight public STUN servers used when none are explicitly configured.
+/// Includes China-direct STUN endpoints alongside Cloudflare/Google so self-hosted or
+/// split-tunnel proxy (Clash/Surge) hosts discover their real domestic ISP IP as well as
+/// global reflexive endpoints without burning latency in either region.
 pub const DEFAULT_STUN_SERVERS: &[&str] = &[
+    "stun.miwifi.com:3478",
+    "stun.chat.bilibili.com:3478",
     "stun.cloudflare.com:3478",
     "stun.l.google.com:19302",
 ];
@@ -418,13 +423,13 @@ pub struct DualStunResult {
     pub all_complete: bool,
 }
 
-/// Tracks up to 2 IPv4 STUN probes (for linear-stride symmetric NAT detection) and
-/// up to 2 IPv6 STUN probes on the shared media UDP socket.
+/// Tracks up to 4 IPv4 STUN probes (for China + Global dual-server linear-stride symmetric NAT
+/// detection even behind split-tunnel proxies) and up to 2 IPv6 STUN probes on the shared media UDP socket.
 #[derive(Debug, Clone)]
 pub struct DualStunTracker {
-    pub v4_tx_ids: [[u8; 12]; 2],
+    pub v4_tx_ids: [[u8; 12]; 4],
     pub v6_tx_ids: [[u8; 12]; 2],
-    v4_samples: [Option<(SocketAddr, SocketAddr)>; 2],
+    v4_samples: [Option<(SocketAddr, SocketAddr)>; 4],
     v6_samples: [Option<SocketAddr>; 2],
     expected_v4_probes: usize,
     expected_v6_probes: usize,
@@ -434,9 +439,14 @@ pub struct DualStunTracker {
 impl DualStunTracker {
     pub fn new(expected_v4_probes: usize) -> Self {
         Self {
-            v4_tx_ids: [generate_transaction_id(), generate_transaction_id()],
+            v4_tx_ids: [
+                generate_transaction_id(),
+                generate_transaction_id(),
+                generate_transaction_id(),
+                generate_transaction_id(),
+            ],
             v6_tx_ids: [generate_transaction_id(), generate_transaction_id()],
-            v4_samples: [None, None],
+            v4_samples: [None, None, None, None],
             v6_samples: [None, None],
             expected_v4_probes: expected_v4_probes.min(2),
             expected_v6_probes: 0,
@@ -461,17 +471,27 @@ impl DualStunTracker {
     }
 
     pub fn on_response(&mut self, from_server: SocketAddr, raw: &[u8]) -> Option<DualStunResult> {
-        for slot in 0..2 {
+        for slot in 0..4 {
             if let Some(reflexive) = parse_binding_response(raw, &self.v4_tx_ids[slot]) {
                 self.v4_samples[slot] = Some((from_server, reflexive));
                 let mut predicted = Vec::new();
                 if !self.predicted_emitted {
-                    if let (Some((srv0, ref0)), Some((srv1, ref1))) =
-                        (self.v4_samples[0], self.v4_samples[1])
-                    {
-                        if srv0 != srv1 {
-                            predicted = predict_symmetric_stride_ports(ref0, ref1);
-                            self.predicted_emitted = true;
+                    // Find any ordered pair (earlier < later) from distinct STUN servers that
+                    // observed the SAME external IPv4 (handles split-tunnel proxies cleanly where
+                    // 2 domestic STUNs see the real ISP IP while an overseas STUN sees a proxy IP).
+                    'pair: for i in 0..4 {
+                        let Some((srv_a, ref_a)) = self.v4_samples[i] else {
+                            continue;
+                        };
+                        for j in (i + 1)..4 {
+                            let Some((srv_b, ref_b)) = self.v4_samples[j] else {
+                                continue;
+                            };
+                            if srv_a != srv_b && ref_a.ip() == ref_b.ip() {
+                                predicted = predict_symmetric_stride_ports(ref_a, ref_b);
+                                self.predicted_emitted = true;
+                                break 'pair;
+                            }
                         }
                     }
                 }
@@ -697,5 +717,44 @@ mod tests {
             .on_response("[2001:4860:4860::1]:3478".parse().unwrap(), &r6)
             .unwrap();
         assert!(res6.all_complete);
+
+        // China-direct STUN defaults come ahead of Cloudflare/Google, and split-tunnel proxy
+        // response on slot 2 does NOT break domestic linear-stride detection on slots 0 & 1.
+        assert_eq!(DEFAULT_STUN_SERVERS[0], "stun.miwifi.com:3478");
+        assert_eq!(DEFAULT_STUN_SERVERS[1], "stun.chat.bilibili.com:3478");
+        assert_eq!(DEFAULT_STUN_SERVERS[2], "stun.cloudflare.com:3478");
+        assert_eq!(DEFAULT_STUN_SERVERS[3], "stun.l.google.com:19302");
+
+        let mut split = DualStunTracker::new(2);
+        let dom0 = build_xor_mapped_response(
+            &split.v4_tx_ids[0],
+            "183.221.18.51:41000".parse().unwrap(),
+        );
+        let proxy2 = build_xor_mapped_response(
+            &split.v4_tx_ids[2],
+            "34.1.139.127:55555".parse().unwrap(),
+        );
+        let dom1 = build_xor_mapped_response(
+            &split.v4_tx_ids[1],
+            "183.221.18.51:41002".parse().unwrap(),
+        );
+        assert!(split
+            .on_response("198.51.100.1:3478".parse().unwrap(), &dom0)
+            .unwrap()
+            .predicted
+            .is_empty());
+        assert!(split
+            .on_response("198.51.100.3:3478".parse().unwrap(), &proxy2)
+            .unwrap()
+            .predicted
+            .is_empty());
+        let dom_res = split
+            .on_response("198.51.100.2:3478".parse().unwrap(), &dom1)
+            .unwrap();
+        assert_eq!(dom_res.predicted.len(), 12);
+        assert_eq!(
+            dom_res.predicted[0],
+            "183.221.18.51:41004".parse().unwrap()
+        );
     }
 }

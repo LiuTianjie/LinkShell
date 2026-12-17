@@ -368,6 +368,17 @@ impl PathEntry {
         }
     }
 
+    #[inline]
+    fn measured_rtt_us(&self) -> Option<f64> {
+        if self.srtt_us > 0.0 {
+            Some(self.srtt_us)
+        } else if self.min_rtt_us.is_finite() {
+            Some(self.min_rtt_us)
+        } else {
+            None
+        }
+    }
+
     fn score_us(&self) -> f64 {
         let rtt = if self.srtt_us > 0.0 {
             self.srtt_us
@@ -591,90 +602,215 @@ impl PathTable {
         }
     }
 
+    /// Returns true if Tier 2 Direct WAN candidate `t2` is healthy enough to promote over
+    /// an already-verified Tier 3 Tailscale path `t3` (blocks overseas Clash/Surge proxy-STUN
+    /// exits like 440ms from hijacking a 37ms Tailscale path while letting 34ms domestic ISP
+    /// direct promote cleanly!).
+    #[inline]
+    fn tier2_can_promote_over_tier3(t2: &PathEntry, t3: &PathEntry) -> bool {
+        let Some(cand_rtt) = t2.measured_rtt_us() else {
+            // NEVER promote an unmeasured Tier 2 path over an active verified Tier 3 path!
+            return false;
+        };
+        match t3.measured_rtt_us() {
+            Some(active_rtt) => cand_rtt <= active_rtt * 1.35 + 30_000.0,
+            None => true,
+        }
+    }
+
+    /// Returns true if an active slow Tier 2 path (e.g. 440ms proxy exit) should be actively
+    /// demoted to a verified much-faster Tier 3 Tailscale path (`> 2x + 40ms` — leaves a wide
+    /// anti-flap dead-band vs the `1.35x + 30ms` promotion guard).
+    #[inline]
+    fn tier2_should_demote_to_tier3(t2: &PathEntry, t3: &PathEntry) -> bool {
+        let (Some(active_rtt), Some(t3_rtt)) = (t2.measured_rtt_us(), t3.measured_rtt_us()) else {
+            return false;
+        };
+        active_rtt > t3_rtt * 2.0 + 40_000.0
+    }
+
     pub fn select_best_key(&mut self, now_us: u64) -> Option<PathKey> {
-        // Prefer freshly-responsive paths (< 2.5s since last RX) so a dead/stale active LAN
-        // immediately fails over to a live Direct/Tailscale/TURN path instead of waiting 4.5s.
-        let pick_from = |fresh_only: bool| {
+        // Pick the best candidate within each priority tier independently (ranking measured
+        // RTT ahead of unmeasured, then by `score_us()`), preferring fresh (<2.5s) paths over
+        // merely-alive (<4.5s) paths so a dead active path fails over immediately.
+        let pick_tier = |tier_want: u8, fresh_only: bool, measured_only: bool| -> Option<usize> {
             self.entries
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| {
-                    if fresh_only {
-                        e.is_fresh(now_us)
-                    } else {
-                        e.is_alive(now_us)
-                    }
+                    e.tier() == tier_want
+                        && if fresh_only {
+                            e.is_fresh(now_us)
+                        } else {
+                            e.is_alive(now_us)
+                        }
+                        && (!measured_only || e.measured_rtt_us().is_some())
                 })
                 .min_by(|(_, a), (_, b)| {
-                    a.tier()
-                        .cmp(&b.tier())
+                    a.measured_rtt_us()
+                        .is_none()
+                        .cmp(&b.measured_rtt_us().is_none())
                         .then_with(|| a.score_us().total_cmp(&b.score_us()))
                 })
                 .map(|(i, _)| i)
         };
-        let best_idx = pick_from(true).or_else(|| pick_from(false))?;
 
-        let best = &self.entries[best_idx];
-        let best_key = best.key();
+        let has_any_fresh = self.entries.iter().any(|e| e.is_fresh(now_us));
+        let fresh = has_any_fresh;
+        let best_t0 = pick_tier(0, fresh, false);
+        let best_t1 = pick_tier(1, fresh, false);
+        let best_t2 = pick_tier(2, fresh, false);
+        let best_t2_measured = pick_tier(2, fresh, true);
+        let best_t3 = pick_tier(3, fresh, false);
+        let best_t3_measured = pick_tier(3, fresh, true);
+        let best_t4 = pick_tier(4, fresh, false);
+
+        // Best candidate across the WAN/Overlay band (Tier 2 Direct WAN vs Tier 3 Tailscale),
+        // respecting the RTT sanity guard so a 440ms proxy exit never beats a 37ms Tailscale path.
+        let best_wan_idx = match (best_t2, best_t3) {
+            (Some(i2), Some(i3)) => {
+                let e2 = &self.entries[i2];
+                let e3 = &self.entries[i3];
+                if e3.measured_rtt_us().is_some() && !Self::tier2_can_promote_over_tier3(e2, e3) {
+                    Some(i3)
+                } else {
+                    Some(i2)
+                }
+            }
+            (Some(i2), None) => Some(i2),
+            (None, Some(i3)) => Some(i3),
+            (None, None) => None,
+        };
+        let overall_best_idx = best_t0.or(best_t1).or(best_wan_idx).or(best_t4)?;
+
         let Some(cur_key) = self.active else {
-            self.active = Some(best_key);
-            self.active_switched_us = now_us;
-            return self.active;
-        };
-        if cur_key == best_key {
-            return None;
-        }
-
-        let Some(cur) = self.entries.iter().find(|e| e.key() == cur_key) else {
-            self.active = Some(best_key);
+            let chosen = self.entries[overall_best_idx].key();
+            self.active = Some(chosen);
             self.active_switched_us = now_us;
             return self.active;
         };
 
+        let Some(cur_idx) = self.entries.iter().position(|e| e.key() == cur_key) else {
+            let chosen = self.entries[overall_best_idx].key();
+            self.active = Some(chosen);
+            self.active_switched_us = now_us;
+            return self.active;
+        };
+
+        let cur = &self.entries[cur_idx];
         let cur_stale = cur.last_rx_us == 0
             || now_us.saturating_sub(cur.last_rx_us) >= PATH_STALE_FAILOVER_US;
         if cur_stale {
-            self.active = Some(best_key);
+            let chosen = self.entries[overall_best_idx].key();
+            if chosen == cur_key {
+                return None;
+            }
+            self.active = Some(chosen);
             self.active_switched_us = now_us;
             return self.active;
         }
 
         let cur_tier = cur.tier();
-        let best_tier = best.tier();
-        // NEVER allow a lower-priority tier (e.g. Tailscale 100.64/10, WAN, or TURN) to hijack
-        // a live higher-priority path (e.g. RFC1918 LAN or Direct WAN)!
-        if best_tier > cur_tier {
-            return None;
-        }
-        // Upgrading to a strictly better tier:
-        // - Roam immediately when reaching Tier 0 LAN OR roaming UP off Tier 4 TURN Relay!
-        // - Otherwise require the 500ms hold window.
-        if best_tier < cur_tier {
-            if best_tier == 0 || cur_tier == 4 {
-                self.active = Some(best_key);
-                self.active_switched_us = now_us;
-                return self.active;
+        let hold_elapsed = now_us.saturating_sub(self.active_switched_us) >= PATH_HOLD_US;
+
+        // 1. Healthy RFC1918/local LAN (Tier 0) ALWAYS beats any non-Tier-0 path immediately!
+        if cur_tier > 0 {
+            if let Some(i0) = best_t0 {
+                let k0 = self.entries[i0].key();
+                if k0 != cur_key {
+                    self.active = Some(k0);
+                    self.active_switched_us = now_us;
+                    return self.active;
+                }
             }
-            if now_us.saturating_sub(self.active_switched_us) >= PATH_HOLD_US {
-                self.active = Some(best_key);
-                self.active_switched_us = now_us;
-                return self.active;
+        }
+
+        // 2. Active Tier 4 TURN Relay immediately roams UP to ANY live non-relayed path!
+        if cur_tier == 4 {
+            if let Some(up_idx) = best_t0.or(best_t1).or(best_wan_idx) {
+                let up_key = self.entries[up_idx].key();
+                if up_key != cur_key {
+                    self.active = Some(up_key);
+                    self.active_switched_us = now_us;
+                    return self.active;
+                }
+            }
+        }
+
+        // 3. Degraded private LAN (Tier 1) still beats WAN/Tailscale (after hold) unless
+        //    already on Tier 0/1.
+        if cur_tier > 1 && hold_elapsed {
+            if let Some(i1) = best_t1 {
+                let k1 = self.entries[i1].key();
+                if k1 != cur_key {
+                    self.active = Some(k1);
+                    self.active_switched_us = now_us;
+                    return self.active;
+                }
+            }
+        }
+
+        // 4. RTT-aware Tier 2 Direct WAN <-> Tier 3 Tailscale transitions (anti-proxy-STUN hijack!):
+        if cur_tier == 3 && hold_elapsed {
+            if let Some(i2) = best_t2_measured {
+                let e2 = &self.entries[i2];
+                if Self::tier2_can_promote_over_tier3(e2, cur) {
+                    let k2 = e2.key();
+                    self.active = Some(k2);
+                    self.active_switched_us = now_us;
+                    return self.active;
+                }
+            }
+        }
+        if cur_tier == 2 && hold_elapsed {
+            // 4a. First prefer a faster verified Tier 2 candidate (e.g. 34ms domestic ISP
+            //     replacing a 440ms proxy exit) with standard >= 3ms hysteresis.
+            if let Some(i2) = best_t2_measured {
+                let e2 = &self.entries[i2];
+                if e2.key() != cur_key
+                    && (cur.srtt_us <= 0.0 || (cur.score_us() - e2.score_us()) >= PATH_HYSTERESIS_US)
+                {
+                    let k2 = e2.key();
+                    self.active = Some(k2);
+                    self.active_switched_us = now_us;
+                    return self.active;
+                }
+            }
+            // 4b. Actively demote a slow Tier 2 path (e.g. 440ms overseas proxy exit) to a
+            //     verified much-faster Tier 3 Tailscale path (> 2x + 40ms with 500ms hold).
+            if let Some(i3) = best_t3_measured {
+                let e3 = &self.entries[i3];
+                if Self::tier2_should_demote_to_tier3(cur, e3) {
+                    let k3 = e3.key();
+                    self.active = Some(k3);
+                    self.active_switched_us = now_us;
+                    return self.active;
+                }
             }
             return None;
         }
 
-        // Same tier: require >= 500ms hold AND measured RTT strictly better by >= 3ms hysteresis.
-        // An unmeasured late-arriving packet must NEVER overwrite an active path!
-        if best.srtt_us <= 0.0 {
-            return None;
-        }
-        if now_us.saturating_sub(self.active_switched_us) < PATH_HOLD_US {
-            return None;
-        }
-        if cur.srtt_us <= 0.0 || (cur.score_us() - best.score_us()) >= PATH_HYSTERESIS_US {
-            self.active = Some(best_key);
-            self.active_switched_us = now_us;
-            return self.active;
+        // 5. Same-tier optimization (Tier 0, 1, 3, 4): require >= 500ms hold AND measured RTT
+        //    strictly better by >= 3ms hysteresis. Never switch to an unmeasured candidate!
+        let same_tier_best = match cur_tier {
+            0 => best_t0,
+            1 => best_t1,
+            3 => best_t3_measured,
+            4 => best_t4,
+            _ => None,
+        };
+        if let Some(idx) = same_tier_best {
+            let best = &self.entries[idx];
+            if best.key() != cur_key
+                && best.srtt_us > 0.0
+                && hold_elapsed
+                && (cur.srtt_us <= 0.0 || (cur.score_us() - best.score_us()) >= PATH_HYSTERESIS_US)
+            {
+                let k = best.key();
+                self.active = Some(k);
+                self.active_switched_us = now_us;
+                return self.active;
+            }
         }
         None
     }
@@ -2431,17 +2567,21 @@ impl TransportEngine {
                         let mut v6_targets: Vec<SocketAddr> = Vec::new();
                         for server in stun_servers {
                             if let Ok(addrs) = server.to_socket_addrs() {
+                                let mut added_v4_for_server = false;
+                                let mut added_v6_for_server = false;
                                 for raw_addr in addrs {
                                     let norm = normalize_addr(raw_addr);
                                     match norm {
-                                        SocketAddr::V4(_) => {
-                                            if v4_targets.len() < 2 && !v4_targets.contains(&norm) {
+                                        SocketAddr::V4(_) if !added_v4_for_server => {
+                                            if v4_targets.len() < 4 && !v4_targets.contains(&norm) {
                                                 v4_targets.push(norm);
+                                                added_v4_for_server = true;
                                             }
                                         }
-                                        SocketAddr::V6(_) if socket_is_v6 => {
+                                        SocketAddr::V6(_) if socket_is_v6 && !added_v6_for_server => {
                                             if v6_targets.len() < 2 && !v6_targets.contains(&norm) {
                                                 v6_targets.push(norm);
+                                                added_v6_for_server = true;
                                             }
                                         }
                                         _ => {}
@@ -2465,20 +2605,29 @@ impl TransportEngine {
                                 ds.set_expected_probes(v4_targets.len(), v6_targets.len());
                             }
                         }
-                        if let Some(&t0) = v4_targets.first() {
-                            let req0 = stun::build_binding_request(&v4_tx_ids[0]);
-                            let _ = send_udp_to(&stun_sock, socket_is_v6, &req0, t0);
+                        // Wave 1 (t = 0ms): send primary China/custom target (slot 0) + secondary
+                        // global target (slot 2) + IPv6 probes immediately so both China and global
+                        // hosts get low-latency responses without waiting on distant servers.
+                        for idx in [0usize, 2usize] {
+                            if let Some(&target) = v4_targets.get(idx) {
+                                let req = stun::build_binding_request(&v4_tx_ids[idx]);
+                                let _ = send_udp_to(&stun_sock, socket_is_v6, &req, target);
+                            }
                         }
                         for (idx, &t6) in v6_targets.iter().enumerate().take(2) {
                             let req6 = stun::build_binding_request(&v6_tx_ids[idx]);
                             let _ = send_udp_to(&stun_sock, socket_is_v6, &req6, t6);
                         }
-                        if let Some(&t1) = v4_targets.get(1) {
-                            // 12ms spacing ensures NAT allocates mapping #1 strictly before #2
-                            // so linear stride sign (`port2 - port1`) is deterministic.
+                        // Wave 2 (t = +12ms): send companion STUN servers (slot 1, slot 3) so NAT
+                        // allocates wave-1 mappings strictly before wave-2 for deterministic linear stride.
+                        if v4_targets.len() >= 2 {
                             thread::sleep(Duration::from_millis(12));
-                            let req1 = stun::build_binding_request(&v4_tx_ids[1]);
-                            let _ = send_udp_to(&stun_sock, socket_is_v6, &req1, t1);
+                            for idx in [1usize, 3usize] {
+                                if let Some(&target) = v4_targets.get(idx) {
+                                    let req = stun::build_binding_request(&v4_tx_ids[idx]);
+                                    let _ = send_udp_to(&stun_sock, socket_is_v6, &req, target);
+                                }
+                            }
                         }
                     });
             }
@@ -9738,5 +9887,65 @@ mod tests {
         assert!(!sender.stats().unwrap().is_relayed);
         assert!(receiver.stats().unwrap().is_lan);
         assert!(!receiver.stats().unwrap().is_relayed);
+    }
+
+    #[test]
+    fn path_table_rtt_aware_tier2_vs_tier3_blocks_proxy_hijack_and_demotes_slow_proxy() {
+        let lan = PathKey {
+            addr: "192.168.1.9:50000".parse().unwrap(),
+            via_turn: false,
+        };
+        let ts = PathKey {
+            addr: "100.100.10.2:50000".parse().unwrap(),
+            via_turn: false,
+        };
+        let proxy_t2 = PathKey {
+            addr: "34.1.139.127:50000".parse().unwrap(),
+            via_turn: false,
+        };
+        let domestic_t2 = PathKey {
+            addr: "183.221.18.51:50000".parse().unwrap(),
+            via_turn: false,
+        };
+
+        // 1. Active 37ms Tailscale MUST reject unmeasured & 440ms proxy Tier 2,
+        //    and MUST promote 34ms domestic ISP Tier 2 after 500ms hold!
+        let mut pt = PathTable::default();
+        assert_eq!(pt.on_rtt_key(ts, 37_000, 100_000), Some(ts));
+        // Unmeasured Tier 2 packet after hold must NOT hijack verified Tailscale!
+        assert_eq!(pt.on_rx_key(proxy_t2, 700_000), None);
+        assert_eq!(pt.active_key(), Some(ts));
+        // Measured 440ms overseas Clash/Surge proxy exit must NOT hijack 37ms Tailscale!
+        assert_eq!(pt.on_rtt_key(proxy_t2, 440_000, 800_000), None);
+        assert_eq!(pt.active_key(), Some(ts));
+        // Real 34ms China domestic ISP direct Tier 2 promotes cleanly over 37ms Tailscale!
+        assert_eq!(pt.on_rtt_key(domestic_t2, 34_000, 900_000), Some(domestic_t2));
+        assert_eq!(pt.active_key(), Some(domestic_t2));
+
+        // 2. Active 440ms Tier 2 proxy MUST actively demote to verified 37ms Tier 3 Tailscale
+        //    after 500ms hold, and MUST NOT flap back inside the hysteresis dead-band!
+        let mut pt2 = PathTable::default();
+        assert_eq!(pt2.on_rtt_key(proxy_t2, 440_000, 100_000), Some(proxy_t2));
+        // Before 500ms hold: holds steady.
+        assert_eq!(pt2.on_rtt_key(ts, 37_000, 300_000), None);
+        // After 500ms hold (`440ms > 37ms * 2 + 40ms = 114ms`): actively demotes to 37ms Tailscale!
+        assert_eq!(pt2.on_rtt_key(ts, 37_000, 700_000), Some(ts));
+        assert_eq!(pt2.active_key(), Some(ts));
+        // Keepalive sample on proxy (even improving to 95ms, still > 37*1.35+30 = 79.95ms): NO flap!
+        assert_eq!(pt2.on_rtt_key(proxy_t2, 95_000, 1_300_000), None);
+        assert_eq!(pt2.active_key(), Some(ts));
+
+        // 3. Active 440ms Tier 2 proxy switches straight to faster 34ms domestic ISP Tier 2!
+        let mut pt3 = PathTable::default();
+        assert_eq!(pt3.on_rtt_key(proxy_t2, 440_000, 100_000), Some(proxy_t2));
+        assert_eq!(pt3.on_rtt_key(domestic_t2, 34_000, 700_000), Some(domestic_t2));
+        assert_eq!(pt3.active_key(), Some(domestic_t2));
+
+        // 4. Verified LAN Tier 0 anti-hijack stays 100% intact against both Tier 2 & Tier 3!
+        let mut pt4 = PathTable::default();
+        assert_eq!(pt4.on_rtt_key(lan, 8_000, 100_000), Some(lan));
+        assert_eq!(pt4.on_rtt_key(domestic_t2, 5_000, 800_000), None);
+        assert_eq!(pt4.on_rtt_key(ts, 5_000, 900_000), None);
+        assert_eq!(pt4.active_key(), Some(lan));
     }
 }
