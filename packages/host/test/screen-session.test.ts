@@ -89,6 +89,7 @@ class FakeHelper {
     this.statusWatchers.add(watcher);
     return () => { this.statusWatchers.delete(watcher); };
   });
+  currentStatus = vi.fn(() => ({ trusted: this.trusted, app: "LinkShell" }));
   endVideo = vi.fn((id: string) => { this.routes.delete(id); });
   endNativeVideo = vi.fn((id: string) => { this.routes.delete(id); });
   signal = vi.fn();
@@ -776,7 +777,33 @@ describe("direct Rust UDP native screen transport", () => {
       trusted: false,
       app: "LinkShell",
     });
+    helper.trusted = true;
     for (const watcher of helper.statusWatchers) watcher({ trusted: true, app: "LinkShell" });
+    expect(socket.messages.filter((m) => "control" in m).at(-1)?.control).toEqual({
+      available: true,
+      trusted: true,
+      app: "LinkShell",
+    });
+
+    // After screen.configure (stopControl -> startControl), live trusted=true is published (never stale initial false!).
+    socket.receive(configure(1, { display: 1, width: 2560, maxFps: 60 }));
+    await settle();
+    expect(startCalls()).toBe(0);
+    expect(socket.messages.filter((m) => "control" in m).at(-1)?.control).toEqual({
+      available: true,
+      trusted: true,
+      app: "LinkShell",
+    });
+
+    // Even if trust flips while paused (between stopControl and resume), resuming publishes the live status.
+    socket.receive(configure(2, { display: 1, width: 2560, maxFps: 60, paused: true }));
+    await settle();
+    helper.trusted = false;
+    for (const watcher of helper.statusWatchers) watcher({ trusted: false, app: "LinkShell" });
+    helper.trusted = true;
+    for (const watcher of helper.statusWatchers) watcher({ trusted: true, app: "LinkShell" });
+    socket.receive(configure(3, { display: 1, width: 2560, maxFps: 60, paused: false }));
+    await settle();
     expect(socket.messages.filter((m) => "control" in m).at(-1)?.control).toEqual({
       available: true,
       trusted: true,
@@ -789,6 +816,11 @@ describe("direct Rust UDP native screen transport", () => {
     await settle();
     expect(startCalls()).toBe(0);
     expect(socket.messages.filter((m) => "control" in m)).toHaveLength(controlCountBefore + 1);
+    expect(socket.messages.filter((m) => "control" in m).at(-1)?.control).toEqual({
+      available: true,
+      trusted: true,
+      app: "LinkShell",
+    });
 
     // Native UDP wires mic status/install/toggle cleanly instead of hardcoded UNSUPPORTED_MIC_STATUS.
     expect(helper.requestMicStatus).toHaveBeenCalledWith(nativeId);
@@ -807,6 +839,10 @@ describe("direct Rust UDP native screen transport", () => {
       active: true,
       autoSwitch: false,
     });
+
+    // Closing the socket cleans up the helper status watcher with zero leaks.
+    socket.close();
+    expect(helper.statusWatchers.size).toBe(0);
   });
 
   it("proceeds straight to WebRTC when helper does not advertise nativeTransport", async () => {
@@ -928,9 +964,15 @@ describe("mobile WAN TURN timeout, DirectPeer ICE gather grace, and browser mic 
     const startFn = html.slice(startFnIdx, endFnIdx);
 
     const ctxCreateIdx = startFn.indexOf("new Ctor(");
-    const gumIdx = startFn.indexOf("getUserMedia(");
+    const gumIdx = startFn.indexOf("await navigator.mediaDevices.getUserMedia(");
     expect(ctxCreateIdx).toBeGreaterThan(-1);
     expect(gumIdx).toBeGreaterThan(ctxCreateIdx);
+    // Re-entrant starts close any prior in-flight micCtx before creating a new one,
+    // and unconditionally close createdCtx on abort/rejection to prevent AudioContext leaks.
+    const closePriorIdx = startFn.indexOf("if (micCtx) {");
+    expect(closePriorIdx).toBeGreaterThan(-1);
+    expect(closePriorIdx).toBeLessThan(ctxCreateIdx);
+    expect(startFn.match(/try \{ createdCtx\.close\(\); \} catch \{\}/g)?.length).toBeGreaterThanOrEqual(2);
     expect(startFn).not.toContain("micSeq = 0");
     expect(startFn).not.toContain("micTimestampMs = 0");
     expect(startFn).toContain("rms >= 0.005");

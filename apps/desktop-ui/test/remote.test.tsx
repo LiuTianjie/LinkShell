@@ -1842,4 +1842,130 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
       if (origClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientWidth);
     }
   });
+
+  it("narrows ultrawide NativeMetalStage auto width using clientHeight and remote picture aspect once live dimensions arrive", async () => {
+    const remoteMac = makeMockComputer(
+      "wss://gateway.itool.tech#mac-ultrawide",
+      "darwin",
+      "Mac Studio",
+    );
+    screenPreferencesStore.setState({
+      width: "auto",
+      maxFps: "120",
+      codec: "auto",
+      chroma: "auto",
+      pacing: "smooth",
+      control: true,
+      mode: "view",
+      match: false,
+      byComputer: {},
+    });
+    const mockConn = makeMockConnection(remoteMac, async (method) => {
+      if (method === "screen.access") {
+        return { supported: true, recording: true, control: true };
+      }
+      if (method === "screen.start") {
+        return {
+          port: 49325,
+          token: "tok-uw",
+          displays: [{ index: 0, name: "16:9 Display" }],
+        };
+      }
+      return {};
+    });
+    engine.state.setState({ computers: [remoteMac], connection: mockConn });
+    routerStore.getState().openScreen(remoteMac.key);
+    installPreloadBridge("darwin");
+    (window.linkshellDesktop as { displayFps?: number; getDisplayFps?: () => number }).displayFps = 120;
+    (window.linkshellDesktop as { getDisplayFps?: () => number }).getDisplayFps = () => 120;
+
+    const origDpr = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 1 });
+    const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList?.contains("ls-screen-stage-viewport") ? 3440 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList?.contains("ls-screen-stage-viewport") ? 1440 : 0;
+      },
+    });
+
+    const wsSent: Record<string, unknown>[] = [];
+    let wsEvents:
+      | { open: () => void; data: (v: string | ArrayBuffer) => void; close: (r?: string) => void }
+      | undefined;
+    vi.spyOn(transport, "openWebSocket").mockImplementation(async (_streams, _port, _path, events) => {
+      wsEvents = events;
+      queueMicrotask(() => events.open());
+      return {
+        send(value: string | ArrayBuffer) {
+          if (typeof value === "string") wsSent.push(JSON.parse(value) as Record<string, unknown>);
+        },
+        close() {},
+      };
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <DialogProvider>
+            <RemoteScreenWorkspace computerKey={remoteMac.key} />
+          </DialogProvider>,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const startMsg = postedMessages.find((m) => m.action === "screen" && m.type === "start");
+      expect(startMsg).toBeDefined();
+
+      // Host confirms initial 3840 width, then native reports a 16:9 display (1920x1080).
+      // Inside a 3440x1440@1x stage, 1440 * (16/9) = 2560px -> NativeMetalStage reconfigures down to "2560".
+      await act(async () => {
+        wsEvents?.data(
+          JSON.stringify({
+            session: {
+              t: "capabilities",
+              version: 1,
+              configure: true,
+              pause: true,
+              keys: true,
+              generation: 1,
+              display: 0,
+              width: 3840,
+              maxFps: 120,
+              paused: false,
+            },
+          }),
+        );
+        window.dispatchEvent(
+          new CustomEvent(DESKTOP_NATIVE_SCREEN_EVENT, {
+            detail: {
+              id: startMsg!.id,
+              type: "status",
+              status: { live: true, width: 1920, height: 1080, displayFps: 120 },
+            },
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(wsSent.at(-1)).toMatchObject({
+        t: "screen.configure",
+        width: "2560",
+      });
+    } finally {
+      if (origDpr) Object.defineProperty(window, "devicePixelRatio", origDpr);
+      if (origClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientWidth);
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientHeight);
+    }
+  });
 });

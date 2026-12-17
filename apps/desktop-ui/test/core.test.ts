@@ -954,7 +954,33 @@ describe("Slice 2A-4 Core Engine, Fusion, Management, Screen & Unified Router", 
       const reloadedImmediate = createScreenPreferencesStore();
       expect(reloadedImmediate.getState().pacing).toBe("immediate");
 
-      // Uncapped Metal "auto" width matches drawable pixel width up to 3840 (Retina 3024/3456/4K/5K).
+      // One-time reverse heal for v0.10.153 users force-migrated to `"immediate"` (`pacingLowLatencyDefaultV2: true`):
+      // restores `"smooth"` once, omits `pacingLowLatencyDefaultV2`, stamps `pacingSmoothDefaultV3: true`,
+      // and respects subsequent explicit `"immediate"` selection.
+      resetDesktopStorageForTests({
+        [STORAGE_KEYS.screenPreferences]: {
+          width: "auto",
+          maxFps: "120",
+          codec: "auto",
+          pacing: "immediate",
+          pacingLowLatencyDefaultV2: true,
+          match: true,
+          control: true,
+          byComputer: {},
+        },
+      });
+      const restoredFrom153 = createScreenPreferencesStore();
+      expect(restoredFrom153.getState().pacing).toBe("smooth");
+      const persistedAfterRestore = readLocal<Record<string, unknown>>(STORAGE_KEYS.screenPreferences, {});
+      expect(persistedAfterRestore.pacing).toBe("smooth");
+      expect(persistedAfterRestore.pacingSmoothDefaultV3).toBe(true);
+      expect(persistedAfterRestore.pacingLowLatencyDefaultV2).toBeUndefined();
+      restoredFrom153.getState().setPacing("immediate");
+      const explicitImmediateAfterRestore = createScreenPreferencesStore();
+      expect(explicitImmediateAfterRestore.getState().pacing).toBe("immediate");
+
+      // Uncapped Metal "auto" width matches drawable pixel width up to 3840 (Retina 3024/3456/4K/5K)
+      // and clamps letterboxed ultrawide windows by height * aspect so 16:9 content isn't over-requested.
       expect(autoScreenWidth({ width: 1280, ratio: 1 })).toBe("1280");
       expect(autoScreenWidth({ width: 1920, ratio: 1 })).toBe("1920");
       expect(autoScreenWidth({ width: 2560, ratio: 1 })).toBe("2560");
@@ -963,6 +989,7 @@ describe("Slice 2A-4 Core Engine, Fusion, Management, Screen & Unified Router", 
       expect(autoScreenWidth({ width: 1920, ratio: 2 })).toBe("3840");
       expect(autoScreenWidth({ width: 1280, ratio: 3 })).toBe("3840");
       expect(autoScreenWidth({ width: 2560, ratio: 2 })).toBe("3840");
+      expect(autoScreenWidth({ width: 3440, height: 1440, ratio: 1 }, 16 / 9)).toBe("2560");
 
       // Phase 7 Wave 2 (`#73` B.3): Native Metal ScreenClip stays live at snapped stage bounds
       // when HTML popovers/dialogs open (cutout holes mask the overlay instead of collapsing to 0x0):

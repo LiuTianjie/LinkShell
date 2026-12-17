@@ -907,9 +907,32 @@ export class ScreenShare {
     }
     if (viewer.closed()) return "refused";
     const id = `native-${randomBytes(6).toString("hex")}`;
+    let latestControlState: ControlState = {
+      available: true,
+      trusted: status.trusted === true,
+      app: status.app,
+    };
+    let activeControlListener: ((state: ControlState) => void) | undefined;
+    let stopStatusWatch: (() => void) | undefined;
+    const cleanupStatusWatch = () => {
+      activeControlListener = undefined;
+      stopStatusWatch?.();
+      stopStatusWatch = undefined;
+    };
+    if (typeof app.watchStatus === "function") {
+      stopStatusWatch = app.watchStatus((next) => {
+        latestControlState = {
+          available: true,
+          trusted: next.trusted === true,
+          app: next.app,
+        };
+        activeControlListener?.(latestControlState);
+      });
+    }
     const mine = {
       id,
       taken: () => {
+        cleanupStatusWatch();
         if (this.video === mine) this.video = undefined;
         app.endNativeVideo(id);
         viewer.refuse(SCREEN_TAKEN);
@@ -922,6 +945,7 @@ export class ScreenShare {
       if (this.video !== mine) return;
       const kind = String(message.t);
       if (kind === "gone") {
+        cleanupStatusWatch();
         this.log("[screen] macOS native UDP transport ended: LinkShell.app went");
         viewer.lost();
       } else if (kind === "native.state") {
@@ -949,6 +973,7 @@ export class ScreenShare {
       }
     });
     if (viewer.closed() || this.video !== mine) {
+      cleanupStatusWatch();
       app.endNativeVideo(id);
       if (this.video === mine) this.video = undefined;
       return "refused";
@@ -969,15 +994,27 @@ export class ScreenShare {
           }
         : {}),
       watchControl: (listener) => {
-        listener({ available: true, trusted: status.trusted === true, app: status.app });
-        return typeof app.watchStatus === "function"
-          ? app.watchStatus((next) => listener({ available: true, trusted: next.trusted === true, app: next.app }))
-          : () => {};
+        const liveStatus = typeof app.currentStatus === "function" ? app.currentStatus() : undefined;
+        if (liveStatus) {
+          latestControlState = {
+            available: true,
+            trusted: liveStatus.trusted === true,
+            app: liveStatus.app,
+          };
+        }
+        activeControlListener = listener;
+        listener(latestControlState);
+        return () => {
+          if (activeControlListener === listener) activeControlListener = undefined;
+        };
       },
       promptControl: () => {
         void app.ask().catch(() => {});
       },
-      end: () => app.endNativeVideo(id),
+      end: () => {
+        cleanupStatusWatch();
+        app.endNativeVideo(id);
+      },
     };
   }
 

@@ -154,20 +154,32 @@ function readFirstLegacyValue<T>(keys: readonly string[]): T | undefined {
   return undefined;
 }
 
+type StoredScreenPreferences = Partial<UnifiedScreenPreferences> & {
+  pacingLowLatencyDefaultV2?: boolean;
+  pacingSmoothDefaultV3?: boolean;
+};
+
 /** Reads unified v2 preferences, migrating split legacy Web/Mac/RemoteScreen keys once if needed. */
 export function loadUnifiedScreenPreferences(): UnifiedScreenPreferences {
-  const stored = readLocal<Partial<UnifiedScreenPreferences> | null>(
+  const stored = readLocal<StoredScreenPreferences | null>(
     STORAGE_KEYS.screenPreferences,
     null,
   );
   if (stored && typeof stored === "object") {
     const control = typeof stored.control === "boolean" ? stored.control : true;
-    return {
+    // v0.10.153 force-migrated users from `smooth` to `immediate` (stamping `pacingLowLatencyDefaultV2: true`),
+    // disabling CAMetalDisplayLink on ProMotion displays. Restore `smooth` once on upgrade; users who
+    // explicitly switch to `immediate` afterward persist `pacingSmoothDefaultV3: true` and keep it.
+    const needsSmoothRestore =
+      stored.pacingLowLatencyDefaultV2 === true &&
+      stored.pacingSmoothDefaultV3 !== true &&
+      stored.pacing === "immediate";
+    const resolved: UnifiedScreenPreferences = {
       width: sanitizeWidthChoice(stored.width),
       maxFps: sanitizeFpsChoice(stored.maxFps),
       codec: sanitizeCodecChoice(stored.codec),
       chroma: sanitizeChromaChoice(stored.chroma),
-      pacing: sanitizePacingChoice(stored.pacing),
+      pacing: needsSmoothRestore ? "smooth" : sanitizePacingChoice(stored.pacing),
       control,
       mode: sanitizeModeChoice(stored.mode),
       match: typeof stored.match === "boolean" ? stored.match : true,
@@ -176,6 +188,10 @@ export function loadUnifiedScreenPreferences(): UnifiedScreenPreferences {
           ? { ...stored.byComputer }
           : {},
     };
+    if (needsSmoothRestore) {
+      persistUnifiedScreenPreferences(resolved);
+    }
+    return resolved;
   }
 
   const legacyWidth = readFirstLegacyValue<string>([
@@ -229,7 +245,7 @@ export function loadUnifiedScreenPreferences(): UnifiedScreenPreferences {
     legacyControl !== undefined ||
     legacyMode !== undefined
   ) {
-    saveLocal(STORAGE_KEYS.screenPreferences, migrated);
+    persistUnifiedScreenPreferences(migrated);
   }
 
   return migrated;
@@ -242,6 +258,7 @@ function persistUnifiedScreenPreferences(state: UnifiedScreenPreferences): void 
     codec: state.codec,
     chroma: state.chroma,
     pacing: state.pacing,
+    pacingSmoothDefaultV3: true,
     control: state.control,
     mode: state.mode,
     match: state.match,

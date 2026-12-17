@@ -125,6 +125,16 @@ export function NativeMetalStage({
   const [error, setError] = useState<string | undefined>(undefined);
   const [failureCode, setFailureCode] = useState<ScreenFailureCode | undefined>(undefined);
 
+  const pictureAspect =
+    typeof nativeStatus.width === "number" &&
+    nativeStatus.width > 0 &&
+    typeof nativeStatus.height === "number" &&
+    nativeStatus.height > 0
+      ? nativeStatus.width / nativeStatus.height
+      : undefined;
+  const pictureAspectRef = useRef<number | undefined>(pictureAspect);
+  pictureAspectRef.current = pictureAspect;
+
   const effectiveWidth =
     widthChoice === "auto" ? (fittedWidth ?? "1920") : widthChoice;
   const effectiveMaxFps = screenRate(fpsChoice, displayFps);
@@ -280,7 +290,12 @@ export function NativeMetalStage({
       if (node.clientWidth > 0) {
         const dpr =
           typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
-        setFittedWidth(autoScreenWidth({ width: node.clientWidth, ratio: dpr }));
+        setFittedWidth(
+          autoScreenWidth(
+            { width: node.clientWidth, height: node.clientHeight, ratio: dpr },
+            pictureAspect,
+          ),
+        );
       }
     };
     measure();
@@ -294,7 +309,7 @@ export function NativeMetalStage({
       observer.disconnect();
       clearTimeout(timer);
     };
-  }, [widthChoice]);
+  }, [pictureAspect, widthChoice]);
 
   // Main Native Metal Session Lifecycle.
   useEffect(() => {
@@ -324,10 +339,14 @@ export function NativeMetalStage({
     ) {
       const dpr =
         typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
-      startTarget.width = autoScreenWidth({
-        width: stageRef.current.clientWidth,
-        ratio: dpr,
-      });
+      startTarget.width = autoScreenWidth(
+        {
+          width: stageRef.current.clientWidth,
+          height: stageRef.current.clientHeight,
+          ratio: dpr,
+        },
+        pictureAspectRef.current,
+      );
       desiredTargetRef.current = {
         ...desiredTargetRef.current,
         width: startTarget.width,
@@ -717,10 +736,14 @@ export function NativeMetalStage({
       fittedWidth === undefined &&
       stageRef.current &&
       stageRef.current.clientWidth > 0
-        ? autoScreenWidth({
-            width: stageRef.current.clientWidth,
-            ratio: typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
-          })
+        ? autoScreenWidth(
+            {
+              width: stageRef.current.clientWidth,
+              height: stageRef.current.clientHeight,
+              ratio: typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+            },
+            pictureAspect,
+          )
         : effectiveWidth;
     const next: NativeScreenTarget = {
       display,
@@ -734,7 +757,7 @@ export function NativeMetalStage({
     } else if (active && dormant) {
       setDormant(false);
     }
-  }, [active, display, dormant, effectiveMaxFps, effectiveWidth, fittedWidth, widthChoice]);
+  }, [active, display, dormant, effectiveMaxFps, effectiveWidth, fittedWidth, pictureAspect, widthChoice]);
 
   // Report structured status upward to unified RemoteScreenWorkspace chrome.
   useEffect(() => {

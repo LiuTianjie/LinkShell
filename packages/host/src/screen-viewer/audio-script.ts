@@ -410,6 +410,12 @@ async function startBrowserMicCapture() {
   if (!Ctor) {
     return false;
   }
+  // Close any superseded in-flight AudioContext before creating a new one so re-entrant
+  // calls while getUserMedia() is pending never leak an AudioContext.
+  if (micCtx) {
+    try { micCtx.close(); } catch {}
+    micCtx = null;
+  }
   // Construct and resume AudioContext synchronously inside the user gesture BEFORE awaiting
   // getUserMedia so WebKit/Safari never leaves micCtx stuck in "suspended".
   let createdCtx = null;
@@ -434,21 +440,17 @@ async function startBrowserMicCapture() {
       },
     });
   } catch {
-    if (micCtx === createdCtx) {
-      try { createdCtx.close(); } catch {}
-      micCtx = null;
-    }
+    try { createdCtx.close(); } catch {}
+    if (micCtx === createdCtx) micCtx = null;
     hint(L().micDenied, 2500);
     return false;
   }
-  if (!micDockOpen || micCtx !== createdCtx) {
+  if (!micDockOpen || micCtx !== createdCtx || micStream) {
     for (const track of stream.getTracks()) {
       try { track.stop(); } catch {}
     }
-    if (micCtx === createdCtx) {
-      try { createdCtx.close(); } catch {}
-      micCtx = null;
-    }
+    try { createdCtx.close(); } catch {}
+    if (micCtx === createdCtx) micCtx = null;
     return false;
   }
   micStream = stream;

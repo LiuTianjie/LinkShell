@@ -532,6 +532,9 @@ export class HelperApp {
         this.status = statusOf(message);
         this.statusAt = Date.now();
         for (const waiter of this.waiting.splice(0)) waiter.resolve(this.status);
+        if (!before || before.trusted !== this.status.trusted || before.app !== this.status.app) {
+          for (const watcher of this.watchers) watcher(this.status);
+        }
         // Recording was just allowed: the process that was running before it was can't count on the
         // system letting it record. With nobody using it, it is let go; the next use opens it afresh.
         if (before && !before.recording && this.status.recording && this.routes.size === 0) socket.destroy();
@@ -787,6 +790,11 @@ export class HelperApp {
         `${JSON.stringify({ t: "native.mic", v: id, enabled, ...(typeof autoSwitch === "boolean" ? { autoSwitch } : {}) })}\n`,
       );
     }
+  }
+
+  /** Returns the latest helper status observed from LinkShell.app, if connected. */
+  currentStatus(): HelperStatus | undefined {
+    return this.status;
   }
 
   /** Subscribes to live Accessibility/recording helper status updates without opening a second Control session. */
