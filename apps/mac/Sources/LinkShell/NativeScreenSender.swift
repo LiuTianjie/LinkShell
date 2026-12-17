@@ -49,18 +49,48 @@ final class NativeEncodeGate<Frame> {
     return (nil, generation, replaced)
   }
 
-  /// Releases one in-flight slot for `generation`. When `drainCoalesced` is true and a newer frame
-  /// arrived while saturated, atomically transfers the slot to that coalesced frame.
-  func release(generation ticket: Int, drainCoalesced: Bool) -> (next: Frame?, generation: Int) {
+  /// Releases one in-flight slot for `generation`. Returns `valid == false` when `ticket` belongs
+  /// to a superseded/reset stream (caller must discard stale VT output). When `drainCoalesced` is
+  /// true and a newer frame arrived while saturated, atomically transfers the slot to that frame.
+  func release(generation ticket: Int, drainCoalesced: Bool) -> (valid: Bool, next: Frame?, generation: Int) {
     lock.lock()
     defer { lock.unlock() }
-    guard ticket == generation else { return (nil, generation) }
+    guard ticket == generation else { return (false, nil, generation) }
     if drainCoalesced, let latest = coalesced {
       coalesced = nil
-      return (latest, generation)
+      return (true, latest, generation)
     }
     if pending > 0 { pending -= 1 }
-    return (nil, generation)
+    if !drainCoalesced && pending == 0 {
+      coalesced = nil
+    }
+    return (true, nil, generation)
+  }
+
+  /// If another frame is currently in flight (`pending > 1`), places `frame` into the coalesced
+  /// slot (unless a newer frame is already waiting) and releases this slot so `frame` runs once
+  /// the in-flight frame finishes (prevents P-frame N+1 from inheriting a held keyframe/refine QP).
+  func deferWhileBusy(_ frame: Frame, generation ticket: Int) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard ticket == generation, pending > 1 else { return false }
+    if coalesced == nil {
+      coalesced = frame
+    }
+    pending -= 1
+    return true
+  }
+
+  /// Invalidates all prior in-flight callbacks (bumping `generation` and dropping `coalesced`)
+  /// while atomically reserving 1 slot (`pending = 1`) for the caller's already-admitted frame
+  /// during an in-place dynamic chroma switch.
+  func resetAndClaimSlot() -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    generation &+= 1
+    pending = 1
+    coalesced = nil
+    return generation
   }
 
   /// Invalidates all in-flight callbacks (on compressor reset, pause, or close).
@@ -423,6 +453,8 @@ final class NativeScreenSender {
   private var startTries = 0
   private var awake: Awake?
   private var audioEncoder: ScreenAudioEncoder?
+  private let micLock = NSLock()
+  private var _micReceiverLocked: ScreenMicReceiver?
   private var micReceiver: ScreenMicReceiver?
   private var micAutoSwitch = true
 
@@ -516,6 +548,20 @@ final class NativeScreenSender {
     cfg.supportsYuv444 = offer444
     cfg.supportsLtr = true
 
+    // Initialize and lock-publish `micReceiver` BEFORE creating `NativeTransportSession` / wiring
+    // callbacks so the Rust I/O thread never races with main-thread mic setup.
+    let receiver = ScreenMicReceiver(manager: .shared, outputEnabled: !Launch.dryRun, log: { [weak self] msg in
+      self?.link.log(msg)
+    })
+    receiver.onStatusChanged = { [weak self] status in
+      guard let self, !self.closed else { return }
+      self.emitMicStatus(status)
+    }
+    micReceiver = receiver
+    micLock.lock()
+    _micReceiverLocked = receiver
+    micLock.unlock()
+
     guard let session = NativeTransportSession(sender: true, config: cfg),
           let offerJson = session.senderOfferJSON() else {
       link.log("native UDP sender init failed")
@@ -525,15 +571,6 @@ final class NativeScreenSender {
     }
     transport = session
     wireTransportCallbacks(session)
-
-    let receiver = ScreenMicReceiver(manager: .shared, outputEnabled: !Launch.dryRun, log: { [weak self] msg in
-      self?.link.log(msg)
-    })
-    receiver.onStatusChanged = { [weak self] status in
-      guard let self, !self.closed else { return }
-      self.emitMicStatus(status)
-    }
-    micReceiver = receiver
     emitMicStatus(receiver.currentStatus())
 
     link.log("native UDP sender offer: ips=\(advertised.joined(separator: ",")) maxWidth=\(initialMaxWidth) maxFps=\(initialMaxFps) codec=\(initialCodec) chromaPref=\(initialChromaPref) hw444=\(localHardware444)")
@@ -594,6 +631,7 @@ final class NativeScreenSender {
         self.activeChroma = chosenChroma
         if changed {
           self.compressor = nil
+          self.lastKeyBudgetBytes = 0
           self.encodeGate.reset()
           self.recoveryGate.resetForNewStream()
           self.chromaPolicy.reset()
@@ -685,6 +723,10 @@ final class NativeScreenSender {
     cap?.onAudio = nil
     cap?.onStop = nil
     cap?.stop()
+
+    micLock.lock()
+    _micReceiverLocked = nil
+    micLock.unlock()
 
     let tr = transport
     transport = nil
@@ -807,7 +849,10 @@ final class NativeScreenSender {
       guard isMic, let self else { return }
       guard data.count >= ScreenAudioConstants.headerBytes,
             data.count <= ScreenAudioConstants.maxPacketBytes else { return }
-      self.micReceiver?.enqueue(data)
+      self.micLock.lock()
+      let receiver = self._micReceiverLocked
+      self.micLock.unlock()
+      receiver?.enqueue(data)
     }
   }
 
@@ -937,6 +982,7 @@ final class NativeScreenSender {
         if self.activeChroma != nextChroma {
           self.activeChroma = nextChroma
           self.compressor = nil
+          self.lastKeyBudgetBytes = 0
           self.encodeGate.reset()
           self.recoveryGate.resetForNewStream()
           self.chromaPolicy.reset()
@@ -1021,6 +1067,7 @@ final class NativeScreenSender {
         self.activeChroma = chosenChroma
         self.encodeLocalSupports444 = local444
         self.compressor = nil
+        self.lastKeyBudgetBytes = 0
         self.dirtyTracker.reset()
         self.chromaPolicy.reset()
         self.clearLtrTokens()
@@ -1168,15 +1215,23 @@ final class NativeScreenSender {
     }
   }
 
+  private func releaseAndDrain(generation ticket: Int) {
+    let nextWork = encodeGate.release(generation: ticket, drainCoalesced: true)
+    if let coalesced = nextWork.next {
+      dispatchEncode(coalesced, gateGeneration: nextWork.generation)
+    }
+  }
+
   private func encodeAdmittedFrame(_ frame: CapturedFrame, gateGeneration: Int) {
+    var activeGateGen = gateGeneration
     guard !encodePaused, transportConnected, let transport = self.transport else {
-      _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+      _ = encodeGate.release(generation: activeGateGen, drainCoalesced: false)
       return
     }
     let width = CVPixelBufferGetWidth(frame.pixelBuffer)
     let height = CVPixelBufferGetHeight(frame.pixelBuffer)
     guard width > 0, height > 0 else {
-      _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+      _ = encodeGate.release(generation: activeGateGen, drainCoalesced: false)
       return
     }
 
@@ -1187,7 +1242,7 @@ final class NativeScreenSender {
       isRepeat: frame.isRepeat
     )
     guard let advice = transport.queryEncoderAdvice(dirtyPct: decision.dirtyPct) else {
-      _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+      _ = encodeGate.release(generation: activeGateGen, drainCoalesced: false)
       return
     }
 
@@ -1215,9 +1270,13 @@ final class NativeScreenSender {
       let prev = activeChroma
       activeChroma = desiredChroma
       compressor = nil
+      lastKeyBudgetBytes = 0
       clearLtrTokens()
       lastAckedLtrToken = 0
-      recoveryGate.requestInitialKeyframe()
+      // Invalidate any stale in-flight callbacks from the old chroma compressor while retaining
+      // 1 slot for this frame's immediate IDR on the new compressor.
+      activeGateGen = encodeGate.resetAndClaimSlot()
+      recoveryGate.resetForNewStream()
       link.log(String(format: "native UDP dynamic chroma switch: %@ -> %@ (target=%d kbps, encEma=%.1fms, path=%@)",
                       prev.label, desiredChroma.label, targetBps / 1000, chromaPolicy.encodeMsEma, isLan ? "LAN" : "WAN"))
       DispatchQueue.main.async { [weak self] in
@@ -1228,16 +1287,16 @@ final class NativeScreenSender {
     // Fast skip for duplicate idle repeats when no recovery or refinement is due.
     let recoveryWanted = recoveryGate.hasPendingKey || advice.requestKeyframe || advice.requestLtrRefresh
     if decision.shouldSkipDuplicate && !recoveryWanted && !decision.shouldRefineStill {
-      _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+      releaseAndDrain(generation: activeGateGen)
       return
     }
     if !advice.admitFrame && !recoveryWanted && !decision.shouldRefineStill {
-      _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+      releaseAndDrain(generation: activeGateGen)
       return
     }
 
     guard let compressor = ensureCompressor(width: width, height: height, advice: advice) else {
-      _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+      _ = encodeGate.release(generation: activeGateGen, drainCoalesced: false)
       return
     }
 
@@ -1280,11 +1339,16 @@ final class NativeScreenSender {
     // repeat frame or CC-skipped frame should not emit a redundant P-frame).
     if !isRecoveryFrame {
       if decision.shouldSkipDuplicate && !wantRefine {
-        _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+        releaseAndDrain(generation: activeGateGen)
         return
       }
       if !advice.admitFrame && !wantRefine {
-        _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+        releaseAndDrain(generation: activeGateGen)
+        return
+      }
+      // If a held-QP keyframe or refinement frame is currently inside VT, coalesce this P-frame
+      // until the held frame's callback finishes so P-frame N+1 never inherits clamped QP bounds.
+      if compressor.hasActiveQpHold, encodeGate.deferWhileBusy(frame, generation: activeGateGen) {
         return
       }
     }
@@ -1299,6 +1363,7 @@ final class NativeScreenSender {
     let encodeStart = now
     let recoveryGen = recoveryDecision.generation
     let currentKeyBudget = self.lastKeyBudgetBytes
+    let submittedGateGen = activeGateGen
 
     compressor.encode(
       frame.pixelBuffer,
@@ -1312,10 +1377,12 @@ final class NativeScreenSender {
       let finishedAt = CACurrentMediaTime()
       let encodeMs = (finishedAt - encodeStart) * 1000.0
 
-      let nextWork = self.encodeGate.release(generation: gateGeneration, drainCoalesced: true)
+      let nextWork = self.encodeGate.release(generation: submittedGateGen, drainCoalesced: true)
       if let coalesced = nextWork.next {
         self.dispatchEncode(coalesced, gateGeneration: nextWork.generation)
       }
+      // Never inject stale frames from a destroyed/switched compressor into the active stream.
+      guard nextWork.valid else { return }
 
       guard case .success(let encoded?) = result,
             let annexB = encoded.accessUnit(), !annexB.isEmpty else {
@@ -1466,6 +1533,9 @@ final class NativeScreenSender {
       activeChroma = created.actualChroma == .yuv444 ? .yuv444 : .yuv420
       lastBitrateBps = bitrate
       lastRateUpdateAt = CACurrentMediaTime()
+      let budget = Int(advice.keyframeBudgetBytes)
+      lastKeyBudgetBytes = budget > 0 ? budget : 0
+      if budget > 0 { created.keyPlan = VideoCompressor.KeyPlan(budget: budget, finest: nil) }
       link.log("native encoder ready: \(activeCodec.label) \(activeChroma.label) \(width)x\(height)@\(targetFps)fps mode=\(created.mode) ltr=\(created.longTermReferences) srgb=\(created.srgbTransfer)")
       return created
     }
@@ -1481,6 +1551,9 @@ final class NativeScreenSender {
       activeChroma = .yuv420
       lastBitrateBps = bitrate
       lastRateUpdateAt = CACurrentMediaTime()
+      let budget = Int(advice.keyframeBudgetBytes)
+      lastKeyBudgetBytes = budget > 0 ? budget : 0
+      if budget > 0 { fallback.keyPlan = VideoCompressor.KeyPlan(budget: budget, finest: nil) }
       link.log("native encoder fallback: H264 4:2:0 \(width)x\(height)@\(targetFps)fps mode=\(fallback.mode) ltr=\(fallback.longTermReferences)")
       return fallback
     }

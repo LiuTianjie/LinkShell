@@ -160,7 +160,8 @@ final class DirtyRegionTracker {
     switch motionClass {
     case .still:
       consecutiveStill += 1
-      if needsRefinement && !refinedSinceMotion && (nowSeconds - lastMotionAt >= 0.15 || consecutiveStill >= 2) {
+      let elapsed = nowSeconds - lastMotionAt
+      if needsRefinement && !refinedSinceMotion && ((isRepeat && elapsed >= 0.12) || elapsed >= 0.15 || consecutiveStill >= 2) {
         shouldRefine = true
         needsRefinement = false
         refinedSinceMotion = true

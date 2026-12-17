@@ -169,14 +169,19 @@ enum InputSource {
     // Non-blocking hop to main with a bounded wait (never `DispatchQueue.main.sync`, so main-thread
     // contention or shutdown can never deadlock `inputQueue`).
     let done = DispatchSemaphore(value: 0)
-    var didSwitch = false
+    final class SwitchResult {
+      private let lock = NSLock()
+      private var switched = false
+      func set(_ value: Bool) { lock.lock(); switched = value; lock.unlock() }
+      func get() -> Bool { lock.lock(); defer { lock.unlock() }; return switched }
+    }
+    let result = SwitchResult()
     DispatchQueue.main.async {
       warmObserver()
-      didSwitch = switchToPlainOnMain()
+      result.set(switchToPlainOnMain())
       done.signal()
     }
-    _ = done.wait(timeout: .now() + .milliseconds(50))
-    if didSwitch {
+    if done.wait(timeout: .now() + .milliseconds(50)) == .success, result.get() {
       // Give the frontmost app a brief settle window off the main thread (never stall main!).
       usleep(50_000)
     }

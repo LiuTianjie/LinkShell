@@ -92,16 +92,21 @@ final class NativeTransportTests: XCTestCase {
 
     // Completing frame 1 transfers its slot directly to the newest coalesced frame (5).
     let next = gate.release(generation: f1.generation, drainCoalesced: true)
+    XCTAssertTrue(next.valid)
     XCTAssertEqual(next.next, 5)
     XCTAssertEqual(gate.pendingCount, 2)
 
     // Completing frame 2 and frame 5 returns pendingCount to 0.
-    XCTAssertNil(gate.release(generation: f2.generation, drainCoalesced: true).next)
+    let r2 = gate.release(generation: f2.generation, drainCoalesced: true)
+    XCTAssertTrue(r2.valid)
+    XCTAssertNil(r2.next)
     XCTAssertEqual(gate.pendingCount, 1)
-    XCTAssertNil(gate.release(generation: next.generation, drainCoalesced: true).next)
+    let r5 = gate.release(generation: next.generation, drainCoalesced: true)
+    XCTAssertTrue(r5.valid)
+    XCTAssertNil(r5.next)
     XCTAssertEqual(gate.pendingCount, 0)
 
-    // Reset invalidates stale generation callbacks so old callbacks never corrupt new slots.
+    // Reset invalidates stale generation callbacks (`valid == false`) so old callbacks never inject stale frames.
     let stale = gate.submit(10)
     XCTAssertEqual(stale.admitted, 10)
     gate.reset()
@@ -109,8 +114,53 @@ final class NativeTransportTests: XCTestCase {
     let fresh = gate.submit(20)
     XCTAssertEqual(fresh.admitted, 20)
     XCTAssertEqual(gate.pendingCount, 1)
-    _ = gate.release(generation: stale.generation, drainCoalesced: true)
+    let staleRel = gate.release(generation: stale.generation, drainCoalesced: true)
+    XCTAssertFalse(staleRel.valid, "stale generation release must report valid == false")
     XCTAssertEqual(gate.pendingCount, 1, "stale generation release must not decrement active pending count")
+
+    // `resetAndClaimSlot()` (dynamic chroma switch) invalidates prior generation while holding 1 slot.
+    let newGen = gate.resetAndClaimSlot()
+    XCTAssertEqual(gate.pendingCount, 1)
+    XCTAssertFalse(gate.release(generation: fresh.generation, drainCoalesced: true).valid)
+
+    // `deferWhileBusy` defers P-frame N+1 when another frame is in flight (`pending == 2`) and
+    // transfers it cleanly once frame N finishes (prevents leaking held QP without blocking).
+    let second = gate.submit(30)
+    XCTAssertEqual(second.admitted, 30)
+    XCTAssertEqual(gate.pendingCount, 2)
+    XCTAssertTrue(gate.deferWhileBusy(30, generation: newGen))
+    XCTAssertEqual(gate.pendingCount, 1)
+    // When only 1 frame is in flight, deferWhileBusy returns false so caller encodes immediately.
+    XCTAssertFalse(gate.deferWhileBusy(30, generation: newGen))
+    let drained = gate.release(generation: newGen, drainCoalesced: true)
+    XCTAssertTrue(drained.valid)
+    XCTAssertEqual(drained.next, 30)
+    XCTAssertEqual(gate.pendingCount, 1)
+
+    // `release(drainCoalesced: false)` clears any coalesced frame when pending drops to 0 (no stranded buffers).
+    _ = gate.submit(40) // pending = 2
+    _ = gate.submit(50) // coalesced = 50
+    _ = gate.release(generation: newGen, drainCoalesced: false) // pending = 1
+    _ = gate.release(generation: newGen, drainCoalesced: false) // pending = 0, coalesced cleared
+    XCTAssertEqual(gate.pendingCount, 0)
+    let afterClear = gate.submit(60)
+    XCTAssertEqual(afterClear.admitted, 60)
+    XCTAssertNil(gate.release(generation: afterClear.generation, drainCoalesced: true).next)
+  }
+
+  func testDirtyRegionTrackerTriggersOneShotSettleRefinementAt120ms() {
+    let frame = CGSize(width: 1920, height: 1080)
+    let tracker = DirtyRegionTracker()
+    _ = tracker.evaluate(dirtyRects: [CGRect(x: 0, y: 0, width: 1920, height: 1080)], frameSize: frame, nowSeconds: 10.0)
+    // Single settle repeat arriving at +0.15 s triggers refinement immediately (`consecutiveStill == 1`).
+    let settle = tracker.evaluate(dirtyRects: [], frameSize: frame, nowSeconds: 10.15, isRepeat: true)
+    XCTAssertEqual(settle.motionClass, .still)
+    XCTAssertTrue(settle.shouldRefineStill)
+    XCTAssertFalse(settle.shouldSkipDuplicate)
+    // Subsequent repeat is skipped (0 fps idle).
+    let idle = tracker.evaluate(dirtyRects: [], frameSize: frame, nowSeconds: 10.30, isRepeat: true)
+    XCTAssertFalse(idle.shouldRefineStill)
+    XCTAssertTrue(idle.shouldSkipDuplicate)
   }
 
   func testNativeRecoveryGateSingleFlightCooldownAndDroppedKeyRetry() {

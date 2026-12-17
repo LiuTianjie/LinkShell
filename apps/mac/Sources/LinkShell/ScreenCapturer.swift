@@ -643,7 +643,9 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
     if lastSent != 0 { counts.gap = max(counts.gap, Double(now - lastSent) / 1e9) }
     lastSent = now
     if let onDirtyFrame {
-      onDirtyFrame(buffer, stamp, displayed ?? Double(stamp) / 1e9, dirtyRects, isRepeat)
+      // Always pass monotonic `HostClock.nanoseconds()` seconds (never future VSync `displayTime`)
+      // so `DirtyRegionTracker` compares real frames and `singleSettleRepeat` on the exact same clock.
+      onDirtyFrame(buffer, stamp, Double(now) / 1e9, dirtyRects, isRepeat)
     }
     if let delegate {
       let frame = RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: buffer), rotation: ._0, timeStampNs: stamp)

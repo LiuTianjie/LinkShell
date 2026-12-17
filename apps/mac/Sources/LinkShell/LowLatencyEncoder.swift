@@ -7,8 +7,13 @@ import WebRTC
 protocol ScreenCompression: AnyObject {
   var mode: String { get }
   var keyPlan: VideoCompressor.KeyPlan? { get set }
+  var hasActiveQpHold: Bool { get }
   func setRates(bitrate: Int, ceiling: Int?, fps: Int)
   func encode(_ buffer: CVPixelBuffer, at time: CMTime, key: Bool, done: @escaping (Result<VideoCompressor.Frame?, VideoCompressor.Failure>) -> Void)
+}
+
+extension ScreenCompression {
+  var hasActiveQpHold: Bool { false }
 }
 
 extension VideoCompressor: ScreenCompression {}
@@ -199,6 +204,12 @@ final class LowLatencyH264Encoder: NSObject, RTCVideoEncoder {
         FrameTrace.mark("queueSkip")
         return Code.ok
       }
+    }
+    // Do not submit a normal P-frame into VideoToolbox while a held-QP keyframe is still in flight
+    // so P-frame N+1 never inherits the keyframe's clamped `Min/MaxAllowedFrameQP` without blocking.
+    if !key && compressor.hasActiveQpHold {
+      FrameTrace.mark("encodeSkip")
+      return Code.ok
     }
     // A hardware encoder can accept frames faster than it finishes them. Bound raw input
     // instead of queuing old screen contents or discarding compressed reference frames later.

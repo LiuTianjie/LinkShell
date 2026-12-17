@@ -358,6 +358,13 @@ final class VideoCompressor {
     state.withLock { $0.lastKey = (last.quantizer, bytes) }
   }
 
+  /// Whether a keyframe or still-refinement frame is currently inside VideoToolbox with a held
+  /// `MinAllowedFrameQP`/`MaxAllowedFrameQP` range. Callers should avoid submitting a normal
+  /// P-frame until this returns `false` so P-frame N+1 never inherits the held QP range.
+  var hasActiveQpHold: Bool {
+    state.withLock { $0.qpHoldInFlight > 0 }
+  }
+
   /// Whether this session has an acknowledged LTR anchor in its current GOP (either already
   /// recorded or supplied in `acknowledged`) so an LTR-P refresh frame is genuinely possible.
   func canLtrRefresh(with acknowledged: [UInt64] = []) -> Bool {
@@ -507,6 +514,7 @@ final class VideoCompressor {
   private func holdKeyQuantizer() -> Bool {
     let exact = codec != kCMVideoCodecType_H264
     let range: ClosedRange<Int>? = state.withLock { state in
+      guard state.qpHoldInFlight == 0 else { return nil }
       guard let plan = state.keyPlan, plan.budget > 0 else { return nil }
       if exact {
         var quantizer: Int
@@ -550,7 +558,8 @@ final class VideoCompressor {
   /// Holds a crisp bounded QP window for a single still-text refinement P-frame so fine text edges
   /// sharpen noticeably without blowing out a constrained WAN VBV budget.
   private func holdRefineQuantizer() -> Bool {
-    let range: ClosedRange<Int> = state.withLock { state in
+    let range: ClosedRange<Int>? = state.withLock { state in
+      guard state.qpHoldInFlight == 0 else { return nil }
       let tightBudget = (state.keyPlan?.budget ?? 100_000) < 48_000
       let low = tightBudget ? 22 : 18
       let high = tightBudget ? 26 : 22
@@ -559,6 +568,7 @@ final class VideoCompressor {
       state.qpHoldInFlight += 1
       return low...high
     }
+    guard let range else { return false }
     VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: range.lowerBound as CFNumber)
     VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: range.upperBound as CFNumber)
     return true
