@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,17 +12,19 @@ use crate::cc::{CcConfig, DesktopCongestionController, NetworkFeedback};
 use crate::crypto::{
     answer_sign_message, derive_session_keys, hello_sign_message, offer_sign_message,
     verify_ed25519, CryptoError, EphemeralX25519, IdentityKeys, PacketCipher, PacketHeader,
-    MAX_DATAGRAM_BYTES, MAX_PLAINTEXT_BYTES, PACKET_HEADER_LEN,
+    MAX_PLAINTEXT_BYTES, MAX_RX_DATAGRAM_BYTES, MAX_RX_PLAINTEXT_BYTES, PACKET_HEADER_LEN,
 };
 use crate::fec::AdaptiveFecPolicy;
 use crate::protocol::{
-    decode_input_bundle, fragment_video_frame, CompactPointerState, FeedbackWire, FrameReassembler,
-    InputReceiverGate, InputSenderQueue, LtrRecoveryTracker, NackEntry, NativeAnswerTicket,
-    NativeOfferTicket, ReliableInputEvent, VideoFrameMeta, VideoShard, FRAME_FLAG_KEY,
-    FRAME_FLAG_LTR_REFRESH, PKT_AUDIO, PKT_CONTROL, PKT_FEEDBACK, PKT_HELLO, PKT_HELLO_ACK,
-    PKT_INPUT_ACK, PKT_INPUT_BUNDLE, PKT_KEEPALIVE, PKT_RECOVERY_REQ, PKT_VIDEO_SHARD,
-    RECOVERY_DECODE_ERR, RECOVERY_EXPIRED, RECOVERY_KEY_NEEDED,
+    decode_input_bundle, fragment_video_frame_ex, CompactPointerState, FeedbackWire,
+    FrameReassembler, InputReceiverGate, InputSenderQueue, LtrRecoveryTracker, NackEntry,
+    NativeAnswerTicket, NativeOfferTicket, ReliableInputEvent, VideoFrameMeta, VideoShard,
+    FRAME_FLAG_KEY, FRAME_FLAG_LTR_REFRESH, LAN_SHARD_DATA_CHUNK, MAX_FRAME_BYTES, PKT_AUDIO,
+    PKT_CONTROL, PKT_FEEDBACK, PKT_HELLO, PKT_HELLO_ACK, PKT_INPUT_ACK, PKT_INPUT_BUNDLE,
+    PKT_KEEPALIVE, PKT_RECOVERY_REQ, PKT_VIDEO_SHARD, RECOVERY_DECODE_ERR, RECOVERY_EXPIRED,
+    RECOVERY_KEY_NEEDED, WAN_SHARD_DATA_CHUNK,
 };
+use crate::stun;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -45,6 +47,9 @@ pub struct EngineConfig {
     pub role: Role,
     pub bind_addr: String,
     pub advertised_ips: Vec<String>,
+    /// Optional comma-separated STUN servers ("host:port,...").
+    /// `None` uses env/defaults; `Some("")` or `Some("off")` disables STUN discovery.
+    pub stun_servers: Option<String>,
     pub identity: IdentityKeys,
     pub expected_peer_sign_public: Option<[u8; 32]>,
     pub cc: CcConfig,
@@ -114,20 +119,445 @@ struct CachedShard {
 }
 
 struct CachedFrameShards {
+    created_us: u64,
     // Keyed by (stripe_id, shard_in_stripe)
     shards: HashMap<(u8, u8), CachedShard>,
 }
 
-const MAX_URGENT_NACK_SHARDS: usize = 48;
+const MAX_URGENT_NACK_SHARDS: usize = 96;
+const MAX_RETRANSMIT_CACHE_MIN_FRAMES: usize = 128;
+const MAX_RETRANSMIT_CACHE_HARD_FRAMES: usize = 256;
+const RETRANSMIT_CACHE_MIN_WINDOW_US: u64 = 600_000;
+
+const HELLO_FLAG_V2_EXT: u16 = 1 << 3;
+const PKT_FLAG_HANDSHAKE_CONFIRM: u16 = 1 << 14;
+const PKT_FLAG_PROBE: u16 = 1 << 15;
+
+const MAX_PATHS: usize = 8;
+const PATH_PROBE_INTERVAL_US: u64 = 3_000_000;
+const PATH_HOLD_US: u64 = 500_000;
+const PATH_HYSTERESIS_US: f64 = 3_000.0;
+const PATH_STALE_FAILOVER_US: u64 = 2_500_000;
+const PATH_ALIVE_WINDOW_US: u64 = 4_500_000;
+
+#[inline]
+fn normalize_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => {
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                SocketAddr::V4(SocketAddrV4::new(v4, v6.port()))
+            } else {
+                addr
+            }
+        }
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+fn classify_peer_addr(addr: SocketAddr) -> (bool, bool) {
+    let norm = normalize_addr(addr);
+    match norm.ip() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_tailscale = o[0] == 100 && (o[1] & 0xc0) == 64;
+            let is_lan = !is_tailscale && (v4.is_private() || v4.is_loopback() || v4.is_link_local());
+            (is_lan, is_tailscale)
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // Tailscale IPv6 ULA prefix: fd7a:115c:a1e0::/48
+            let is_tailscale = s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0;
+            let is_lan = !is_tailscale
+                && (v6.is_loopback() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80);
+            (is_lan, is_tailscale)
+        }
+    }
+}
 
 fn is_private_lan_peer(addr: SocketAddr) -> bool {
-    match addr.ip() {
-        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
-        std::net::IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+    classify_peer_addr(addr).0
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PathEntry {
+    pub addr: SocketAddr,
+    pub is_private_lan: bool,
+    pub is_tailscale: bool,
+    pub srtt_us: f64,
+    pub min_rtt_us: f64,
+    pub loss_ewma: f32,
+    pub last_rx_us: u64,
+    pub last_probe_tx_us: u64,
+}
+
+impl PathEntry {
+    fn new(addr: SocketAddr) -> Self {
+        let norm = normalize_addr(addr);
+        let (is_private_lan, is_tailscale) = classify_peer_addr(norm);
+        Self {
+            addr: norm,
+            is_private_lan,
+            is_tailscale,
+            srtt_us: 0.0,
+            min_rtt_us: f64::MAX,
+            loss_ewma: 0.0,
+            last_rx_us: 0,
+            last_probe_tx_us: 0,
         }
+    }
+
+    fn is_fresh(&self, now_us: u64) -> bool {
+        self.last_rx_us > 0 && now_us.saturating_sub(self.last_rx_us) < PATH_STALE_FAILOVER_US
+    }
+
+    fn is_alive(&self, now_us: u64) -> bool {
+        self.last_rx_us > 0 && now_us.saturating_sub(self.last_rx_us) < PATH_ALIVE_WINDOW_US
+    }
+
+    /// Priority tier (lower is better):
+    /// 0 = healthy RFC1918/local LAN (<20ms min RTT, <100ms SRTT, <15% loss)
+    /// 1 = degraded private LAN
+    /// 2 = direct WAN (public IPv4/IPv6 via STUN or direct)
+    /// 3 = Tailscale CGNAT (100.64/10 or fd7a:115c:a1e0::/48)
+    fn tier(&self) -> u8 {
+        if self.is_private_lan {
+            let rtt_ok = (!self.min_rtt_us.is_finite() || self.min_rtt_us < 20_000.0)
+                && (self.srtt_us <= 0.0 || self.srtt_us < 100_000.0);
+            if rtt_ok && self.loss_ewma < 0.15 {
+                0
+            } else {
+                1
+            }
+        } else if self.is_tailscale {
+            3
+        } else {
+            2
+        }
+    }
+
+    fn score_us(&self) -> f64 {
+        let rtt = if self.srtt_us > 0.0 {
+            self.srtt_us
+        } else if self.min_rtt_us.is_finite() {
+            self.min_rtt_us
+        } else {
+            50_000.0
+        };
+        let tailscale_penalty = if self.is_tailscale { 2_000.0 } else { 0.0 };
+        rtt + (self.loss_ewma as f64) * 200_000.0 + tailscale_penalty
+    }
+}
+
+/// Scored multi-path peer table (up to 8 candidates) preventing slower Tailscale/WAN hole-punch
+/// packets from hijacking an active RFC1918 LAN path, while supporting seamless LAN roaming and failover.
+#[derive(Debug, Default)]
+pub(crate) struct PathTable {
+    entries: Vec<PathEntry>,
+    active: Option<SocketAddr>,
+    active_switched_us: u64,
+}
+
+impl PathTable {
+    pub fn add_candidate(&mut self, addr: SocketAddr) {
+        let norm = normalize_addr(addr);
+        if self.entries.iter().any(|e| e.addr == norm) {
+            return;
+        }
+        let cand = PathEntry::new(norm);
+        if self.entries.len() < MAX_PATHS {
+            self.entries.push(cand);
+        } else if cand.is_private_lan {
+            // Evict a non-active, non-LAN entry so LAN candidates are never crowded out.
+            if let Some(pos) = self
+                .entries
+                .iter()
+                .position(|e| Some(e.addr) != self.active && !e.is_private_lan)
+            {
+                self.entries[pos] = cand;
+            }
+        }
+        // Keep private LAN candidates first for initial handshake fanout order.
+        self.entries
+            .sort_by_key(|e| (!e.is_private_lan, e.is_tailscale));
+    }
+
+    pub fn candidate_addrs(&self) -> Vec<SocketAddr> {
+        self.entries.iter().map(|e| e.addr).collect()
+    }
+
+    pub fn active_addr(&self) -> Option<SocketAddr> {
+        self.active
+    }
+
+    pub fn active_entry(&self) -> Option<&PathEntry> {
+        let active = self.active?;
+        self.entries.iter().find(|e| e.addr == active)
+    }
+
+    fn upsert_idx(&mut self, addr: SocketAddr, now_us: u64) -> Option<usize> {
+        let norm = normalize_addr(addr);
+        if let Some(idx) = self.entries.iter().position(|e| e.addr == norm) {
+            return Some(idx);
+        }
+        let entry = PathEntry::new(norm);
+        if self.entries.len() < MAX_PATHS {
+            self.entries.push(entry);
+            return Some(self.entries.len() - 1);
+        }
+        // Evict the worst non-active entry (prefer evicting stale or lower-tier entries).
+        let evict_idx = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| Some(e.addr) != self.active)
+            .max_by(|(_, a), (_, b)| {
+                let a_dead = !a.is_alive(now_us);
+                let b_dead = !b.is_alive(now_us);
+                a_dead
+                    .cmp(&b_dead)
+                    .then_with(|| a.tier().cmp(&b.tier()))
+                    .then_with(|| a.score_us().total_cmp(&b.score_us()))
+            })
+            .map(|(i, _)| i)?;
+        self.entries[evict_idx] = entry;
+        Some(evict_idx)
+    }
+
+    /// Records authenticated packet receipt from `addr` and evaluates path selection with
+    /// strict anti-hijack & hysteresis guards. Returns `Some(new_active)` if active path changed.
+    pub fn on_rx(&mut self, addr: SocketAddr, now_us: u64) -> Option<SocketAddr> {
+        let Some(idx) = self.upsert_idx(addr, now_us) else {
+            return None;
+        };
+        self.entries[idx].last_rx_us = now_us.max(1);
+        self.select_best(now_us)
+    }
+
+    /// Records a measured RTT sample on `addr` and evaluates path roaming with hysteresis.
+    pub fn on_rtt(&mut self, addr: SocketAddr, rtt_us: u64, now_us: u64) -> Option<SocketAddr> {
+        let Some(idx) = self.upsert_idx(addr, now_us) else {
+            return None;
+        };
+        let rtt = (rtt_us as f64).clamp(50.0, 5_000_000.0);
+        let e = &mut self.entries[idx];
+        e.last_rx_us = now_us.max(1);
+        e.min_rtt_us = e.min_rtt_us.min(rtt);
+        if e.srtt_us <= 0.0 {
+            e.srtt_us = rtt;
+        } else {
+            e.srtt_us = e.srtt_us * 0.75 + rtt * 0.25;
+        }
+        self.select_best(now_us)
+    }
+
+    pub fn update_active_loss(&mut self, loss: f32) {
+        if let Some(active) = self.active {
+            if let Some(e) = self.entries.iter_mut().find(|e| e.addr == active) {
+                e.loss_ewma = e.loss_ewma * 0.75 + loss.clamp(0.0, 1.0) * 0.25;
+            }
+        }
+    }
+
+    pub fn select_best(&mut self, now_us: u64) -> Option<SocketAddr> {
+        // Prefer freshly-responsive paths (< 2.5s since last RX) so a dead/stale active LAN
+        // immediately fails over to a live Tailscale/WAN path instead of waiting 4.5s.
+        let pick_from = |fresh_only: bool| {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| if fresh_only { e.is_fresh(now_us) } else { e.is_alive(now_us) })
+                .min_by(|(_, a), (_, b)| {
+                    a.tier()
+                        .cmp(&b.tier())
+                        .then_with(|| a.score_us().total_cmp(&b.score_us()))
+                })
+                .map(|(i, _)| i)
+        };
+        let best_idx = pick_from(true).or_else(|| pick_from(false))?;
+
+        let best = &self.entries[best_idx];
+        let Some(cur_addr) = self.active else {
+            self.active = Some(best.addr);
+            self.active_switched_us = now_us;
+            return self.active;
+        };
+        if cur_addr == best.addr {
+            return None;
+        }
+
+        let Some(cur) = self.entries.iter().find(|e| e.addr == cur_addr) else {
+            self.active = Some(best.addr);
+            self.active_switched_us = now_us;
+            return self.active;
+        };
+
+        let cur_stale = cur.last_rx_us == 0
+            || now_us.saturating_sub(cur.last_rx_us) >= PATH_STALE_FAILOVER_US;
+        if cur_stale {
+            self.active = Some(best.addr);
+            self.active_switched_us = now_us;
+            return self.active;
+        }
+
+        let cur_tier = cur.tier();
+        let best_tier = best.tier();
+        // NEVER allow a lower-priority tier (e.g. Tailscale 100.64/10 or WAN) to hijack
+        // a live higher-priority path (e.g. RFC1918 LAN <20ms)!
+        if best_tier > cur_tier {
+            return None;
+        }
+        // Upgrading to a strictly better tier (e.g. roaming from Tailscale/WAN onto confirmed RFC1918 LAN):
+        // allow immediately once the LAN path has proved live (or measured <20ms RTT)!
+        if best_tier < cur_tier {
+            if best_tier == 0 {
+                self.active = Some(best.addr);
+                self.active_switched_us = now_us;
+                return self.active;
+            }
+            if now_us.saturating_sub(self.active_switched_us) >= PATH_HOLD_US {
+                self.active = Some(best.addr);
+                self.active_switched_us = now_us;
+                return self.active;
+            }
+            return None;
+        }
+
+        // Same tier: require >= 500ms hold AND measured RTT strictly better by >= 3ms hysteresis.
+        // An unmeasured late-arriving packet must NEVER overwrite an active path!
+        if best.srtt_us <= 0.0 {
+            return None;
+        }
+        if now_us.saturating_sub(self.active_switched_us) < PATH_HOLD_US {
+            return None;
+        }
+        if cur.srtt_us <= 0.0 || (cur.score_us() - best.score_us()) >= PATH_HYSTERESIS_US {
+            self.active = Some(best.addr);
+            self.active_switched_us = now_us;
+            return self.active;
+        }
+        None
+    }
+
+    /// Returns non-active candidates due for periodic roaming probes (every 3 seconds).
+    pub fn take_due_probes(&mut self, now_us: u64) -> Vec<SocketAddr> {
+        let mut out = Vec::new();
+        for e in &mut self.entries {
+            if Some(e.addr) == self.active {
+                continue;
+            }
+            if e.last_probe_tx_us == 0
+                || now_us.saturating_sub(e.last_probe_tx_us) >= PATH_PROBE_INTERVAL_US
+            {
+                e.last_probe_tx_us = now_us.max(1);
+                out.push(e.addr);
+            }
+        }
+        out
+    }
+}
+
+/// RACK-style RX loss tracker with a 16-packet / 4ms reordering grace buffer so normal 1-2%
+/// WAN out-of-order UDP delivery never triggers phantom congestion or FEC bloat.
+#[derive(Debug, Default)]
+pub(crate) struct RxLossTracker {
+    initialized: bool,
+    committed_seq: u64,
+    highest_seq: u64,
+    missing: BTreeMap<u64, u64>, // missing seq -> first_noticed_us
+    received_since_take: u32,
+    lost_since_take: u32,
+}
+
+impl RxLossTracker {
+    pub fn reset_at(&mut self, base_seq: u64) {
+        self.initialized = base_seq > 0;
+        self.committed_seq = base_seq;
+        self.highest_seq = base_seq;
+        self.missing.clear();
+        self.received_since_take = 0;
+        self.lost_since_take = 0;
+    }
+
+    pub fn has_pending_activity(&self) -> bool {
+        self.received_since_take > 0 || self.lost_since_take > 0 || !self.missing.is_empty()
+    }
+
+    pub fn on_packet(&mut self, seq: u64, now_us: u64) {
+        if seq == 0 || PacketCipher::is_probe_seq(seq) {
+            return;
+        }
+        if !self.initialized {
+            self.initialized = true;
+            self.committed_seq = seq;
+            self.highest_seq = seq;
+            return;
+        }
+        if seq > self.highest_seq {
+            let gap_start = self.highest_seq + 1;
+            let gap_len = seq - gap_start;
+            if gap_len > 512 {
+                // Huge outage jump: account skipped entries cleanly and bound memory.
+                let fast_forward = seq - 512;
+                let existing_old = self
+                    .missing
+                    .keys()
+                    .copied()
+                    .take_while(|&k| k <= fast_forward)
+                    .count() as u32;
+                self.missing.retain(|&k, _| k > fast_forward);
+                let direct_skipped = fast_forward.saturating_sub(self.highest_seq).min(100_000) as u32;
+                self.lost_since_take = self
+                    .lost_since_take
+                    .saturating_add(existing_old)
+                    .saturating_add(direct_skipped);
+                self.committed_seq = self.committed_seq.max(fast_forward);
+                for s in (fast_forward + 1)..seq {
+                    self.missing.insert(s, now_us);
+                }
+            } else {
+                for s in gap_start..seq {
+                    self.missing.insert(s, now_us);
+                }
+            }
+            self.highest_seq = seq;
+            self.received_since_take = self.received_since_take.saturating_add(1);
+        } else if seq > self.committed_seq {
+            // Reordered packet arrived within the grace window: NOT lost!
+            if self.missing.remove(&seq).is_some() {
+                self.received_since_take = self.received_since_take.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn take_window(&mut self, now_us: u64, srtt_us: u32) -> (u32, u32) {
+        if !self.initialized {
+            return (0, 0);
+        }
+        let time_grace_us = ((srtt_us as u64) / 4).clamp(4_000, 15_000);
+        let mut expired = Vec::new();
+        for (&seq, &noticed_us) in &self.missing {
+            let age = now_us.saturating_sub(noticed_us);
+            let pkt_dist = self.highest_seq.saturating_sub(seq);
+            let pkt_and_time_expired = pkt_dist >= 16 && age >= 4_000;
+            let time_expired = age >= time_grace_us;
+            let huge_reorder_expired = pkt_dist >= 64;
+            if pkt_and_time_expired || time_expired || huge_reorder_expired {
+                expired.push(seq);
+            }
+        }
+        for seq in expired {
+            self.missing.remove(&seq);
+            self.lost_since_take = self.lost_since_take.saturating_add(1);
+        }
+        // Advance committed_seq up to just before the oldest still-in-grace missing seq (or highest_seq).
+        if let Some((&oldest_missing, _)) = self.missing.iter().next() {
+            self.committed_seq = self.committed_seq.max(oldest_missing.saturating_sub(1));
+        } else {
+            self.committed_seq = self.highest_seq;
+        }
+        let lost = std::mem::take(&mut self.lost_since_take);
+        let received = std::mem::take(&mut self.received_since_take);
+        (lost, received)
     }
 }
 
@@ -177,16 +607,19 @@ struct SharedState {
     supports_hevc: bool,
     supports_yuv444: bool,
     supports_ltr: bool,
+    peer_supports_v2: bool,
     local_endpoints: Vec<String>,
-    offer_ticket: Option<NativeOfferTicket>,
+    stun_tx_id: Option<[u8; 12]>,
+    stun_done: bool,
     remote_sign_pub: Option<[u8; 32]>,
     remote_box_pub: Option<[u8; 32]>,
     remote_eph_pub: Option<[u8; 32]>,
-    candidate_addrs: Vec<SocketAddr>,
-    peer_addr: Option<SocketAddr>,
+    paths: PathTable,
     cipher: Option<PacketCipher>,
     handshake_started_us: u64,
     handshake_timeout_us: u64,
+    handshake_ack_sent_us: u64,
+    connected_since_us: u64,
     last_hello_tx_us: u64,
     last_punch_tx_us: u64,
     last_hello_client_us: u64,
@@ -201,6 +634,7 @@ struct SharedState {
     ltr: LtrRecoveryTracker,
     next_frame_id: u32,
     last_encoded_frame_id: u32,
+    last_encoded_total_stripes: u8,
     urgent_shards: VecDeque<VideoShard>,
     paced_shards: VecDeque<QueuedShard>,
     paced_bytes: usize,
@@ -221,10 +655,7 @@ struct SharedState {
     has_fresh_shard_sample: bool,
     last_feedback_tx_us: u64,
     recv_acked_bytes: u64,
-    rx_window_initialized: bool,
-    rx_window_base_seq: u64,
-    rx_window_max_seq: u64,
-    rx_window_unique: u32,
+    rx_loss: RxLossTracker,
 
     // Compact binary input state
     input_tx: InputSenderQueue,
@@ -261,6 +692,24 @@ impl SharedState {
         self.origin.elapsed().as_micros() as u64
     }
 
+    fn sync_cc_active_path(&mut self) {
+        if let Some(entry) = self.paths.active_entry() {
+            let priv_lan = entry.is_private_lan;
+            self.cc.set_peer_private_lan(priv_lan);
+        }
+    }
+
+    fn active_shard_data_chunk(&self) -> usize {
+        if self.peer_supports_v2 && self.cc.is_lan() {
+            if let Some(entry) = self.paths.active_entry() {
+                if entry.is_private_lan && !entry.is_tailscale {
+                    return LAN_SHARD_DATA_CHUNK;
+                }
+            }
+        }
+        WAN_SHARD_DATA_CHUNK
+    }
+
     /// Records a state transition and returns the callback payload so callers ALWAYS
     /// invoke `callbacks.on_state_changed(...)` outside `Mutex<SharedState>` (preventing re-entrancy deadlocks).
     fn transition_state(&mut self, next: TransportState) -> Option<(TransportState, u32, bool)> {
@@ -268,6 +717,9 @@ impl SharedState {
             return None;
         }
         self.state = next;
+        if next == TransportState::Connected {
+            self.connected_since_us = self.now_us();
+        }
         Some((next, self.cc.rtt_us(), self.cc.is_lan()))
     }
 
@@ -314,34 +766,6 @@ impl SharedState {
         }
     }
 
-    fn record_authenticated_rx_seq(&mut self, packet_seq: u64) {
-        if !self.rx_window_initialized {
-            self.rx_window_initialized = true;
-            self.rx_window_base_seq = packet_seq;
-            self.rx_window_max_seq = packet_seq;
-            self.rx_window_unique = 0;
-            return;
-        }
-        if packet_seq > self.rx_window_base_seq {
-            self.rx_window_unique = self.rx_window_unique.saturating_add(1);
-            if packet_seq > self.rx_window_max_seq {
-                self.rx_window_max_seq = packet_seq;
-            }
-        }
-    }
-
-    fn take_rx_loss_window(&mut self) -> (u32, u32) {
-        if !self.rx_window_initialized || self.rx_window_max_seq <= self.rx_window_base_seq {
-            return (0, 0);
-        }
-        let expected = (self.rx_window_max_seq - self.rx_window_base_seq).min(100_000) as u32;
-        let received = self.rx_window_unique.min(expected);
-        let lost = expected.saturating_sub(received);
-        self.rx_window_base_seq = self.rx_window_max_seq;
-        self.rx_window_unique = 0;
-        (lost, received)
-    }
-
     fn snapshot_stats(&self) -> TransportStats {
         TransportStats {
             state: self.state as u32,
@@ -370,7 +794,27 @@ impl SharedState {
         }
     }
 
-    fn encoder_advice(&mut self, dirty_pct: u8) -> EncoderAdvice {
+    /// Read-only encoder advice snapshot used by feedback/recovery callbacks inside `io_loop`.
+    /// NEVER mutates `cc.consecutive_skips`!
+    fn peek_encoder_advice(&self, dirty_pct: u8) -> EncoderAdvice {
+        let (req_key, req_ltr, acked_ltr) = self.ltr.advice();
+        let admit = self
+            .cc
+            .peek_admit_frame(dirty_pct, req_key || req_ltr, self.paced_bytes);
+        EncoderAdvice {
+            target_bitrate_bps: self.cc.target_bitrate_bps(),
+            keyframe_budget_bytes: self.cc.keyframe_budget_bytes(),
+            acked_ltr_token: acked_ltr.unwrap_or(0),
+            request_keyframe: req_key,
+            request_ltr_refresh: req_ltr,
+            has_acked_ltr: acked_ltr.is_some(),
+            fec_overhead_pct: self.last_fec_overhead_pct,
+            admit_frame: admit,
+        }
+    }
+
+    /// Mutating frame-admission advice invoked ONLY by `query_encoder_advice` before real frame encode.
+    fn admit_encoder_advice(&mut self, dirty_pct: u8) -> EncoderAdvice {
         self.cc.set_queued_bytes(self.paced_bytes);
         let (req_key, req_ltr, acked_ltr) = self.ltr.advice();
         let admit = self.cc.admit_frame(dirty_pct, req_key || req_ltr);
@@ -390,42 +834,284 @@ impl SharedState {
 pub struct TransportEngine {
     local_port: u16,
     shared: Arc<Mutex<SharedState>>,
+    stun_notify: Arc<(Mutex<bool>, Condvar)>,
+    stun_deadline: Instant,
     callbacks: Arc<dyn EngineCallbacks>,
     running: Arc<AtomicBool>,
-    wake_socket: Option<UdpSocket>,
-    wake_target: SocketAddr,
+    waiter: Arc<IoWaiter>,
     io_thread: Option<JoinHandle<()>>,
 }
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
+struct IoWaiter {
+    kq: i32,
+}
+
+#[cfg(target_vendor = "apple")]
+impl IoWaiter {
+    const EVFILT_READ: i16 = -1;
+    const EVFILT_USER: i16 = -10;
+    const EV_ADD: u16 = 0x0001;
+    const EV_ENABLE: u16 = 0x0004;
+    const EV_CLEAR: u16 = 0x0020;
+    const NOTE_TRIGGER: u32 = 0x0100_0000;
+    const WAKE_IDENT: usize = 1;
+
+    fn new(socket: &UdpSocket, _wake_target: SocketAddr) -> Self {
+        use std::os::unix::io::AsRawFd;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Kevent {
+            ident: usize,
+            filter: i16,
+            flags: u16,
+            fflags: u32,
+            data: isize,
+            udata: *mut core::ffi::c_void,
+        }
+        extern "C" {
+            fn kqueue() -> i32;
+            fn kevent(
+                kq: i32,
+                changelist: *const Kevent,
+                nchanges: i32,
+                eventlist: *mut Kevent,
+                nevents: i32,
+                timeout: *const Timespec,
+            ) -> i32;
+        }
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: isize,
+            tv_nsec: isize,
+        }
+        let kq = unsafe { kqueue() };
+        if kq >= 0 {
+            let changes = [
+                Kevent {
+                    ident: socket.as_raw_fd() as usize,
+                    filter: Self::EVFILT_READ,
+                    flags: Self::EV_ADD | Self::EV_ENABLE,
+                    fflags: 0,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                },
+                Kevent {
+                    ident: Self::WAKE_IDENT,
+                    filter: Self::EVFILT_USER,
+                    flags: Self::EV_ADD | Self::EV_ENABLE | Self::EV_CLEAR,
+                    fflags: 0,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                },
+            ];
+            unsafe {
+                let _ = kevent(kq, changes.as_ptr(), 2, std::ptr::null_mut(), 0, std::ptr::null());
+            }
+        }
+        Self { kq }
+    }
+
+    fn wake(&self) {
+        if self.kq < 0 {
+            return;
+        }
+        #[repr(C)]
+        struct Kevent {
+            ident: usize,
+            filter: i16,
+            flags: u16,
+            fflags: u32,
+            data: isize,
+            udata: *mut core::ffi::c_void,
+        }
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: isize,
+            tv_nsec: isize,
+        }
+        extern "C" {
+            fn kevent(
+                kq: i32,
+                changelist: *const Kevent,
+                nchanges: i32,
+                eventlist: *mut Kevent,
+                nevents: i32,
+                timeout: *const Timespec,
+            ) -> i32;
+        }
+        let trigger = Kevent {
+            ident: Self::WAKE_IDENT,
+            filter: Self::EVFILT_USER,
+            flags: 0,
+            fflags: Self::NOTE_TRIGGER,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        unsafe {
+            let _ = kevent(
+                self.kq,
+                &trigger,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            );
+        }
+    }
+
+    fn wait(&self, _socket: &UdpSocket, timeout_us: u64) {
+        if self.kq < 0 {
+            thread::sleep(Duration::from_micros(timeout_us.clamp(25, 4_000)));
+            return;
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Kevent {
+            ident: usize,
+            filter: i16,
+            flags: u16,
+            fflags: u32,
+            data: isize,
+            udata: *mut core::ffi::c_void,
+        }
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: isize,
+            tv_nsec: isize,
+        }
+        extern "C" {
+            fn kevent(
+                kq: i32,
+                changelist: *const Kevent,
+                nchanges: i32,
+                eventlist: *mut Kevent,
+                nevents: i32,
+                timeout: *const Timespec,
+            ) -> i32;
+        }
+        let clamped_us = timeout_us.clamp(25, 10_000);
+        let ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: (clamped_us * 1_000) as isize,
+        };
+        let mut events = [
+            Kevent {
+                ident: 0,
+                filter: 0,
+                flags: 0,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            2
+        ];
+        unsafe {
+            let _ = kevent(
+                self.kq,
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                2,
+                &ts,
+            );
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+impl Drop for IoWaiter {
+    fn drop(&mut self) {
+        extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        if self.kq >= 0 {
+            unsafe {
+                let _ = close(self.kq);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+struct IoWaiter {
+    wake_socket: Option<UdpSocket>,
+    wake_target: SocketAddr,
+}
+
+#[cfg(not(target_vendor = "apple"))]
+impl IoWaiter {
+    fn new(socket: &UdpSocket, wake_target: SocketAddr) -> Self {
+        Self {
+            wake_socket: socket.try_clone().ok(),
+            wake_target,
+        }
+    }
+
+    fn wake(&self) {
+        if let Some(ref sock) = self.wake_socket {
+            let _ = sock.send_to(&[0u8], self.wake_target);
+        }
+    }
+
+    fn wait(&self, socket: &UdpSocket, timeout_us: u64) {
+        wait_socket_readable(socket, timeout_us);
+    }
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
 fn wait_socket_readable(socket: &UdpSocket, timeout_us: u64) {
     use std::os::unix::io::AsRawFd;
-    if timeout_us < 1_000 {
-        thread::sleep(Duration::from_micros(timeout_us));
-        return;
-    }
     #[repr(C)]
     struct PollFd {
         fd: i32,
         events: i16,
         revents: i16,
     }
-    #[cfg(target_os = "macos")]
-    type Nfds = u32;
-    #[cfg(not(target_os = "macos"))]
-    type Nfds = usize;
     const POLLIN: i16 = 0x0001;
-    extern "C" {
-        fn poll(fds: *mut PollFd, nfds: Nfds, timeout: i32) -> i32;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        extern "C" {
+            fn ppoll(
+                fds: *mut PollFd,
+                nfds: usize,
+                tmo_p: *const Timespec,
+                sigmask: *const core::ffi::c_void,
+            ) -> i32;
+        }
+        let mut pfd = PollFd {
+            fd: socket.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        let clamped_us = timeout_us.clamp(25, 10_000);
+        let ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: (clamped_us * 1_000) as i64,
+        };
+        unsafe {
+            let _ = ppoll(&mut pfd, 1, &ts, std::ptr::null());
+        }
     }
-    let mut pfd = PollFd {
-        fd: socket.as_raw_fd(),
-        events: POLLIN,
-        revents: 0,
-    };
-    let timeout_ms = (timeout_us / 1_000).clamp(1, 10) as i32;
-    unsafe {
-        let _ = poll(&mut pfd, 1 as Nfds, timeout_ms);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        extern "C" {
+            fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+        }
+        let mut pfd = PollFd {
+            fd: socket.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = (timeout_us.div_ceil(1_000)).clamp(1, 10) as i32;
+        unsafe {
+            let _ = poll(&mut pfd, 1, timeout_ms);
+        }
     }
 }
 
@@ -459,7 +1145,7 @@ fn wait_socket_readable(socket: &UdpSocket, timeout_us: u64) {
     readfds.fd_array[0] = socket.as_raw_socket() as usize;
     let tv = TimeVal {
         tv_sec: 0,
-        tv_usec: timeout_us.clamp(50, 10_000) as i32,
+        tv_usec: timeout_us.clamp(25, 10_000) as i32,
     };
     unsafe {
         let _ = select(
@@ -507,8 +1193,230 @@ impl Drop for WinTimerPeriodGuard {
     }
 }
 
+/// Attempts to bind a dual-stack IPv6 UDP socket (`IPV6_V6ONLY = 0`) on `[::]:port`,
+/// enabling transparent IPv4 + IPv6 operation on a single UDP port without external crates.
 #[cfg(unix)]
-fn tune_udp_socket(socket: &UdpSocket) {
+fn try_bind_dual_stack_v6(port: u16) -> Option<UdpSocket> {
+    use std::os::unix::io::FromRawFd;
+    #[cfg(target_vendor = "apple")]
+    const AF_INET6: i32 = 30;
+    #[cfg(not(target_vendor = "apple"))]
+    const AF_INET6: i32 = 10;
+    const SOCK_DGRAM: i32 = 2;
+    const IPPROTO_IPV6: i32 = 41;
+    #[cfg(target_vendor = "apple")]
+    const IPV6_V6ONLY: i32 = 27;
+    #[cfg(not(target_vendor = "apple"))]
+    const IPV6_V6ONLY: i32 = 26;
+
+    #[cfg(target_vendor = "apple")]
+    #[repr(C)]
+    struct SockAddrIn6 {
+        sin6_len: u8,
+        sin6_family: u8,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    #[repr(C)]
+    struct SockAddrIn6 {
+        sin6_family: u16,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
+
+    extern "C" {
+        fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        fn setsockopt(
+            socket: i32,
+            level: i32,
+            name: i32,
+            value: *const core::ffi::c_void,
+            option_len: u32,
+        ) -> i32;
+        fn bind(socket: i32, address: *const core::ffi::c_void, address_len: u32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+
+    unsafe {
+        let fd = socket(AF_INET6, SOCK_DGRAM, 0);
+        if fd < 0 {
+            return None;
+        }
+        let v6_only: i32 = 0;
+        if setsockopt(
+            fd,
+            IPPROTO_IPV6,
+            IPV6_V6ONLY,
+            (&v6_only as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        ) != 0
+        {
+            let _ = close(fd);
+            return None;
+        }
+        #[cfg(target_vendor = "apple")]
+        let addr = SockAddrIn6 {
+            sin6_len: std::mem::size_of::<SockAddrIn6>() as u8,
+            sin6_family: AF_INET6 as u8,
+            sin6_port: port.to_be(),
+            sin6_flowinfo: 0,
+            sin6_addr: [0u8; 16],
+            sin6_scope_id: 0,
+        };
+        #[cfg(not(target_vendor = "apple"))]
+        let addr = SockAddrIn6 {
+            sin6_family: AF_INET6 as u16,
+            sin6_port: port.to_be(),
+            sin6_flowinfo: 0,
+            sin6_addr: [0u8; 16],
+            sin6_scope_id: 0,
+        };
+        if bind(
+            fd,
+            (&addr as *const SockAddrIn6).cast(),
+            std::mem::size_of::<SockAddrIn6>() as u32,
+        ) != 0
+        {
+            let _ = close(fd);
+            return None;
+        }
+        Some(UdpSocket::from_raw_fd(fd))
+    }
+}
+
+#[cfg(windows)]
+fn try_bind_dual_stack_v6(port: u16) -> Option<UdpSocket> {
+    use std::os::windows::io::FromRawSocket;
+    const AF_INET6: i32 = 23;
+    const SOCK_DGRAM: i32 = 2;
+    const IPPROTO_UDP: i32 = 17;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_V6ONLY: i32 = 27;
+    const INVALID_SOCKET: usize = !0usize;
+
+    #[repr(C)]
+    struct SockAddrIn6 {
+        sin6_family: u16,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn socket(af: i32, ty: i32, protocol: i32) -> usize;
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const i8, optlen: i32) -> i32;
+        fn bind(s: usize, name: *const core::ffi::c_void, namelen: i32) -> i32;
+        fn closesocket(s: usize) -> i32;
+    }
+
+    // Ensure Winsock is initialized before raw `socket()` by probing std first.
+    let _init_probe = UdpSocket::bind("127.0.0.1:0").ok();
+    unsafe {
+        let s = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+        if s == INVALID_SOCKET {
+            return None;
+        }
+        let v6_only: i32 = 0;
+        if setsockopt(
+            s,
+            IPPROTO_IPV6,
+            IPV6_V6ONLY,
+            (&v6_only as *const i32).cast(),
+            std::mem::size_of::<i32>() as i32,
+        ) != 0
+        {
+            let _ = closesocket(s);
+            return None;
+        }
+        let addr = SockAddrIn6 {
+            sin6_family: AF_INET6 as u16,
+            sin6_port: port.to_be(),
+            sin6_flowinfo: 0,
+            sin6_addr: [0u8; 16],
+            sin6_scope_id: 0,
+        };
+        if bind(
+            s,
+            (&addr as *const SockAddrIn6).cast(),
+            std::mem::size_of::<SockAddrIn6>() as i32,
+        ) != 0
+        {
+            let _ = closesocket(s);
+            return None;
+        }
+        Some(UdpSocket::from_raw_socket(s as std::os::windows::io::RawSocket))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn try_bind_dual_stack_v6(_port: u16) -> Option<UdpSocket> {
+    None
+}
+
+fn bind_udp_socket(bind_addr: &str) -> Result<(UdpSocket, bool), String> {
+    let target = if bind_addr.is_empty() {
+        "0.0.0.0:0"
+    } else {
+        bind_addr
+    };
+    if let Ok(sa) = target.parse::<SocketAddr>() {
+        if sa.ip().is_unspecified() {
+            if let Some(dual) = try_bind_dual_stack_v6(sa.port()) {
+                return Ok((dual, true));
+            }
+        }
+    }
+    let sock = UdpSocket::bind(target).map_err(|e| format!("udp bind failed: {e}"))?;
+    let is_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    Ok((sock, is_v6))
+}
+
+#[inline]
+fn send_udp_to(
+    socket: &UdpSocket,
+    socket_is_v6: bool,
+    buf: &[u8],
+    dst: SocketAddr,
+) -> std::io::Result<usize> {
+    let target = match (socket_is_v6, dst) {
+        (true, SocketAddr::V4(v4)) => {
+            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+        }
+        (false, SocketAddr::V6(v6)) => {
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                SocketAddr::V4(SocketAddrV4::new(v4, v6.port()))
+            } else {
+                return Err(std::io::Error::new(
+                    ErrorKind::AddrNotAvailable,
+                    "cannot send IPv6 on IPv4-only socket",
+                ));
+            }
+        }
+        _ => dst,
+    };
+    socket.send_to(buf, target)
+}
+
+#[inline]
+fn is_transient_tx_full(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::WouldBlock {
+        return true;
+    }
+    match err.raw_os_error() {
+        // ENOBUFS: macOS/BSD = 55, Linux = 105, Windows WSAENOBUFS = 10055, WSAEWOULDBLOCK = 10035
+        Some(55) | Some(105) | Some(10055) | Some(10035) => true,
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+fn tune_udp_socket(socket: &UdpSocket, is_v6: bool) {
     use std::os::unix::io::AsRawFd;
     extern "C" {
         fn setsockopt(
@@ -519,42 +1427,82 @@ fn tune_udp_socket(socket: &UdpSocket) {
             option_len: u32,
         ) -> i32;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const SOL_SOCKET: i32 = 0xffff;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     const SOL_SOCKET: i32 = 1;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const SO_SNDBUF: i32 = 0x1001;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     const SO_SNDBUF: i32 = 7;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const SO_RCVBUF: i32 = 0x1002;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     const SO_RCVBUF: i32 = 8;
     const IPPROTO_IP: i32 = 0;
-    #[cfg(target_os = "macos")]
+    const IPPROTO_IPV6: i32 = 41;
+    #[cfg(target_vendor = "apple")]
     const IP_TOS: i32 = 3;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     const IP_TOS: i32 = 1;
+    #[cfg(target_vendor = "apple")]
+    const IPV6_TCLASS: i32 = 36;
+    #[cfg(not(target_vendor = "apple"))]
+    const IPV6_TCLASS: i32 = 67;
+    #[cfg(target_vendor = "apple")]
+    const SO_NET_SERVICE_TYPE: i32 = 0x1116;
+    #[cfg(target_vendor = "apple")]
+    const NET_SERVICE_TYPE_VI: i32 = 3; // Interactive Video (WMM AC_VI)
 
     let fd = socket.as_raw_fd();
-    let buf_size: i32 = 4 * 1024 * 1024;
     let dscp_af41: i32 = 0x88; // DSCP AF41 interactive video
+    let sizes: [i32; 4] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
     unsafe {
-        let _ = setsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_SNDBUF,
-            (&buf_size as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
-        let _ = setsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_RCVBUF,
-            (&buf_size as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
+        // Progressive fallback so hosts with lower kern.ipc.maxsockbuf / rmem_max still get max safe buffer.
+        for &sz in &sizes {
+            if setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_SNDBUF,
+                (&sz as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            ) == 0
+            {
+                break;
+            }
+        }
+        for &sz in &sizes {
+            if setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                (&sz as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            ) == 0
+            {
+                break;
+            }
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            let svc_vi = NET_SERVICE_TYPE_VI;
+            let _ = setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                (&svc_vi as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+        if is_v6 {
+            let _ = setsockopt(
+                fd,
+                IPPROTO_IPV6,
+                IPV6_TCLASS,
+                (&dscp_af41 as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
         let _ = setsockopt(
             fd,
             IPPROTO_IP,
@@ -566,7 +1514,7 @@ fn tune_udp_socket(socket: &UdpSocket) {
 }
 
 #[cfg(windows)]
-fn tune_udp_socket(socket: &UdpSocket) {
+fn tune_udp_socket(socket: &UdpSocket, _is_v6: bool) {
     use std::os::windows::io::AsRawSocket;
     #[link(name = "ws2_32")]
     extern "system" {
@@ -577,32 +1525,79 @@ fn tune_udp_socket(socket: &UdpSocket) {
             optval: *const i8,
             optlen: i32,
         ) -> i32;
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const core::ffi::c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut core::ffi::c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+            lp_completion_routine: *mut core::ffi::c_void,
+        ) -> i32;
     }
     const SOL_SOCKET: i32 = 0xffff;
     const SO_SNDBUF: i32 = 0x1001;
     const SO_RCVBUF: i32 = 0x1002;
+    const IPPROTO_IP: i32 = 0;
+    const IP_TOS: i32 = 3;
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+
     let raw = socket.as_raw_socket() as usize;
-    let buf_size: i32 = 4 * 1024 * 1024;
+    let sizes: [i32; 4] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
+    let dscp_af41: i32 = 0x88;
+    let disable_connreset: i32 = 0;
+    let mut bytes_ret: u32 = 0;
     unsafe {
-        let _ = setsockopt(
+        for &sz in &sizes {
+            if setsockopt(
+                raw,
+                SOL_SOCKET,
+                SO_SNDBUF,
+                (&sz as *const i32).cast(),
+                std::mem::size_of::<i32>() as i32,
+            ) == 0
+            {
+                break;
+            }
+        }
+        for &sz in &sizes {
+            if setsockopt(
+                raw,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                (&sz as *const i32).cast(),
+                std::mem::size_of::<i32>() as i32,
+            ) == 0
+            {
+                break;
+            }
+        }
+        // Prevent ICMP Port Unreachable from multi-candidate NAT probes from poisoning `recv_from`.
+        let _ = WSAIoctl(
             raw,
-            SOL_SOCKET,
-            SO_SNDBUF,
-            (&buf_size as *const i32).cast(),
-            std::mem::size_of::<i32>() as i32,
+            SIO_UDP_CONNRESET,
+            (&disable_connreset as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_ret,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         );
         let _ = setsockopt(
             raw,
-            SOL_SOCKET,
-            SO_RCVBUF,
-            (&buf_size as *const i32).cast(),
+            IPPROTO_IP,
+            IP_TOS,
+            (&dscp_af41 as *const i32).cast(),
             std::mem::size_of::<i32>() as i32,
         );
     }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn tune_udp_socket(_socket: &UdpSocket) {}
+fn tune_udp_socket(_socket: &UdpSocket, _is_v6: bool) {}
 
 fn unix_ms() -> u64 {
     SystemTime::now()
@@ -634,7 +1629,8 @@ fn build_hello_datagram(
     let mut hdr = [0u8; PACKET_HEADER_LEN];
     let flags = (supports_hevc as u16)
         | ((supports_yuv444 as u16) << 1)
-        | ((supports_ltr as u16) << 2);
+        | ((supports_ltr as u16) << 2)
+        | HELLO_FLAG_V2_EXT;
     PacketHeader {
         pkt_type: PKT_HELLO,
         flags,
@@ -670,8 +1666,8 @@ impl TransportEngine {
         } else {
             cfg.bind_addr.as_str()
         };
-        let socket = UdpSocket::bind(bind_addr).map_err(|e| format!("udp bind failed: {e}"))?;
-        tune_udp_socket(&socket);
+        let (socket, socket_is_v6) = bind_udp_socket(bind_addr)?;
+        tune_udp_socket(&socket, socket_is_v6);
         socket
             .set_nonblocking(true)
             .map_err(|e| format!("set_nonblocking failed: {e}"))?;
@@ -691,6 +1687,15 @@ impl TransportEngine {
             .iter()
             .filter_map(|ip| format_endpoint(ip, local_port))
             .collect();
+        // Keep private LAN endpoints ahead of Tailscale/WAN in advertised lists.
+        endpoints.sort_by_key(|ep| {
+            ep.parse::<SocketAddr>()
+                .map(|sa| {
+                    let (lan, ts) = classify_peer_addr(sa);
+                    (!lan, ts)
+                })
+                .unwrap_or((true, true))
+        });
         if endpoints.is_empty() {
             let fallback_ip = if local_addr.ip().is_unspecified() {
                 "127.0.0.1".to_string()
@@ -702,32 +1707,31 @@ impl TransportEngine {
             }
         }
 
-        let local_endpoints = endpoints.clone();
-        let offer_ticket = if cfg.role == Role::Sender {
-            let ts = unix_ms();
-            let msg = offer_sign_message(
-                session_id,
-                &cfg.identity.box_public,
-                &local_eph.public,
-                ts,
-            );
-            let signature = cfg.identity.sign(&msg);
-            Some(NativeOfferTicket {
-                version: 1,
-                session_id,
-                endpoints,
-                sign_key: cfg.identity.sign_public,
-                box_key: cfg.identity.box_public,
-                ephemeral_key: local_eph.public,
-                timestamp_ms: ts,
-                signature,
-                supports_hevc: cfg.supports_hevc,
-                supports_yuv444: cfg.supports_yuv444,
-                supports_ltr: cfg.supports_ltr,
-            })
+        let is_loopback_only = local_addr.ip().is_loopback()
+            || (!cfg.advertised_ips.is_empty()
+                && cfg.advertised_ips.iter().all(|ip| {
+                    ip.trim()
+                        .parse::<IpAddr>()
+                        .map(|a| a.is_loopback())
+                        .unwrap_or(false)
+                }));
+        let stun_servers = if is_loopback_only && cfg.stun_servers.is_none() {
+            Vec::new()
+        } else {
+            stun::resolve_stun_server_list(cfg.stun_servers.as_deref())
+        };
+        let stun_tx_id = if !stun_servers.is_empty() {
+            Some(stun::generate_transaction_id())
         } else {
             None
         };
+        let stun_done = stun_tx_id.is_none();
+        let stun_deadline = if stun_done {
+            Instant::now()
+        } else {
+            Instant::now() + Duration::from_millis(220)
+        };
+        let stun_notify = Arc::new((Mutex::new(stun_done), Condvar::new()));
 
         let deadline_ms = if cfg.frame_deadline_ms == 0 {
             150
@@ -751,16 +1755,19 @@ impl TransportEngine {
             supports_hevc: cfg.supports_hevc,
             supports_yuv444: cfg.supports_yuv444,
             supports_ltr: cfg.supports_ltr,
-            local_endpoints,
-            offer_ticket,
+            peer_supports_v2: false,
+            local_endpoints: endpoints,
+            stun_tx_id,
+            stun_done,
             remote_sign_pub: None,
             remote_box_pub: None,
             remote_eph_pub: None,
-            candidate_addrs: Vec::new(),
-            peer_addr: None,
+            paths: PathTable::default(),
             cipher: None,
             handshake_started_us: 0,
             handshake_timeout_us: (handshake_timeout_ms as u64) * 1000,
+            handshake_ack_sent_us: 0,
+            connected_since_us: 0,
             last_hello_tx_us: 0,
             last_punch_tx_us: 0,
             last_hello_client_us: 0,
@@ -774,10 +1781,11 @@ impl TransportEngine {
             ltr: LtrRecoveryTracker::new(cfg.supports_ltr),
             next_frame_id: 0,
             last_encoded_frame_id: 0,
-            urgent_shards: VecDeque::with_capacity(64),
+            last_encoded_total_stripes: 0,
+            urgent_shards: VecDeque::with_capacity(96),
             paced_shards: VecDeque::with_capacity(256),
             paced_bytes: 0,
-            retransmit_cache: VecDeque::with_capacity(24),
+            retransmit_cache: VecDeque::with_capacity(MAX_RETRANSMIT_CACHE_MIN_FRAMES),
             frame_deadline_us: (deadline_ms as u64) * 1000,
             last_fec_overhead_pct: 0,
             pending_cursor: None,
@@ -793,10 +1801,7 @@ impl TransportEngine {
             has_fresh_shard_sample: false,
             last_feedback_tx_us: 0,
             recv_acked_bytes: 0,
-            rx_window_initialized: false,
-            rx_window_base_seq: 0,
-            rx_window_max_seq: 0,
-            rx_window_unique: 0,
+            rx_loss: RxLossTracker::default(),
 
             input_tx: InputSenderQueue::default(),
             input_rx: InputReceiverGate::default(),
@@ -834,45 +1839,117 @@ impl TransportEngine {
             }
             _ => local_addr,
         };
-        let wake_socket = socket.try_clone().ok();
+        let waiter = Arc::new(IoWaiter::new(&socket, wake_target));
+
+        // Fire non-blocking RFC 5389 STUN Binding probe from the exact same bound UDP socket
+        // on a detached helper thread so slow DNS can never stall startup or LAN handshakes.
+        if let Some(tx_id) = stun_tx_id {
+            if let Ok(stun_sock) = socket.try_clone() {
+                let req = stun::build_binding_request(&tx_id);
+                let _ = thread::Builder::new()
+                    .name("linkshell-stun-probe".to_string())
+                    .spawn(move || {
+                        for server in stun_servers {
+                            if let Ok(addrs) = server.to_socket_addrs() {
+                                for addr in addrs.take(2) {
+                                    let _ = send_udp_to(&stun_sock, socket_is_v6, &req, addr);
+                                }
+                            }
+                        }
+                    });
+            }
+        }
 
         let running = Arc::new(AtomicBool::new(true));
         let t_shared = Arc::clone(&shared);
+        let t_stun = Arc::clone(&stun_notify);
         let t_cbs = Arc::clone(&callbacks);
         let t_run = Arc::clone(&running);
+        let t_waiter = Arc::clone(&waiter);
 
         let io_thread = thread::Builder::new()
             .name("linkshell-udp-io".to_string())
-            .spawn(move || io_loop(socket, t_shared, t_cbs, t_run))
+            .spawn(move || io_loop(socket, socket_is_v6, t_shared, t_stun, t_cbs, t_run, t_waiter))
             .map_err(|e| format!("failed to spawn udp io thread: {e}"))?;
 
         Ok(Self {
             local_port,
             shared,
+            stun_notify,
+            stun_deadline,
             callbacks,
             running,
-            wake_socket,
-            wake_target,
+            waiter,
             io_thread: Some(io_thread),
         })
     }
 
-    fn wake_io(&self) {
-        if let Some(ref sock) = self.wake_socket {
-            let _ = sock.send_to(&[0u8], self.wake_target);
+    fn wait_for_stun_briefly(&self, max_extra_ms: u64) {
+        let now = Instant::now();
+        if now >= self.stun_deadline {
+            return;
         }
+        let budget = self
+            .stun_deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(max_extra_ms));
+        if budget.is_zero() {
+            return;
+        }
+        let (lock, cvar) = &*self.stun_notify;
+        if let Ok(done) = lock.lock() {
+            if !*done {
+                let _ = cvar.wait_timeout_while(done, budget, |finished| !*finished);
+            }
+        }
+    }
+
+    fn wake_io(&self) {
+        self.waiter.wake();
     }
 
     pub fn local_port(&self) -> u16 {
         self.local_port
     }
 
+    pub fn active_peer_addr(&self) -> Option<String> {
+        let guard = self.shared.lock().ok()?;
+        let addr = guard.paths.active_addr()?;
+        Some(match addr {
+            SocketAddr::V4(v4) => format!("{}:{}", v4.ip(), v4.port()),
+            SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
+        })
+    }
+
     pub fn sender_local_offer_json(&self) -> Result<String, String> {
-        let guard = self.shared.lock().map_err(|_| "lock poisoned")?;
-        let ticket = guard
-            .offer_ticket
-            .as_ref()
-            .ok_or_else(|| "not a sender".to_string())?;
+        // Wait at most <=220ms from startup for non-blocking STUN reflexive endpoint (returns
+        // immediately in ~15-35ms on internet or 0ms on loopback/disabled).
+        self.wait_for_stun_briefly(220);
+        let s = self.shared.lock().map_err(|_| "lock poisoned")?;
+        if s.role != Role::Sender {
+            return Err("not a sender".to_string());
+        }
+        let ts = unix_ms();
+        let msg = offer_sign_message(
+            s.session_id,
+            &s.identity.box_public,
+            &s.local_eph.public,
+            ts,
+        );
+        let signature = s.identity.sign(&msg);
+        let ticket = NativeOfferTicket {
+            version: 1,
+            session_id: s.session_id,
+            endpoints: s.local_endpoints.clone(),
+            sign_key: s.identity.sign_public,
+            box_key: s.identity.box_public,
+            ephemeral_key: s.local_eph.public,
+            timestamp_ms: ts,
+            signature,
+            supports_hevc: s.supports_hevc,
+            supports_yuv444: s.supports_yuv444,
+            supports_ltr: s.supports_ltr,
+        };
         Ok(ticket.to_json())
     }
 
@@ -907,9 +1984,7 @@ impl TransportEngine {
             s.ltr.supports_ltr = s.supports_ltr && answer.supports_ltr;
             for ep in &answer.endpoints {
                 if let Ok(addr) = ep.parse::<SocketAddr>() {
-                    if !s.candidate_addrs.contains(&addr) {
-                        s.candidate_addrs.push(addr);
-                    }
+                    s.paths.add_candidate(addr);
                 }
             }
             if s.cipher.is_none() {
@@ -954,6 +2029,16 @@ impl TransportEngine {
         verify_ed25519(&offer.sign_key, &sign_msg, &offer.signature)
             .map_err(|_| "invalid offer signature".to_string())?;
 
+        // If sender only advertised non-LAN endpoints, allow up to 220ms for STUN reflexive
+        // discovery; if sender already advertised a private LAN candidate, cap STUN wait at 80ms
+        // so LAN connect-to-first-frame stays blazingly fast.
+        let offer_has_lan = offer.endpoints.iter().any(|e| {
+            e.parse::<SocketAddr>()
+                .map(is_private_lan_peer)
+                .unwrap_or(false)
+        });
+        self.wait_for_stun_briefly(if offer_has_lan { 80 } else { 220 });
+
         let (answer_json, state_event) = {
             let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
             if s.role != Role::Receiver {
@@ -980,12 +2065,13 @@ impl TransportEngine {
             s.remote_box_pub = Some(offer.box_key);
             s.remote_eph_pub = Some(offer.ephemeral_key);
             s.cipher = Some(PacketCipher::new(offer.session_id, &mat));
-            s.candidate_addrs = offer
-                .endpoints
-                .iter()
-                .filter_map(|e| e.parse::<SocketAddr>().ok())
-                .collect();
-            if s.candidate_addrs.is_empty() {
+            s.paths = PathTable::default();
+            for ep in &offer.endpoints {
+                if let Ok(addr) = ep.parse::<SocketAddr>() {
+                    s.paths.add_candidate(addr);
+                }
+            }
+            if s.paths.candidate_addrs().is_empty() {
                 return Err("no parseable sender endpoints".to_string());
             }
 
@@ -1036,7 +2122,7 @@ impl TransportEngine {
 
     pub fn query_encoder_advice(&self, dirty_pct: u8) -> Result<EncoderAdvice, String> {
         let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
-        Ok(s.encoder_advice(dirty_pct))
+        Ok(s.admit_encoder_advice(dirty_pct))
     }
 
     pub fn send_video_frame(
@@ -1044,46 +2130,101 @@ impl TransportEngine {
         mut meta: VideoFrameMeta,
         data: &[u8],
     ) -> Result<u32, String> {
-        let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
-        if s.role != Role::Sender {
-            return Err("not a sender".to_string());
+        if data.is_empty() || data.len() > MAX_FRAME_BYTES {
+            return Err("frame payload out of range".to_string());
         }
-        if s.state != TransportState::Connected {
-            return Err("transport not connected".to_string());
-        }
-        let now_us = s.now_us();
-        s.next_frame_id = s.next_frame_id.wrapping_add(1).max(1);
-        let frame_id = s.next_frame_id;
-        meta.frame_id = frame_id;
-        if meta.is_independent() {
-            meta.ref_frame_id = 0;
-            // Independent frame supersedes any queued stale delta shards.
-            s.paced_shards.clear();
-            s.paced_bytes = 0;
-        } else {
-            meta.ref_frame_id = s.last_encoded_frame_id;
-        }
-        s.last_encoded_frame_id = frame_id;
-        s.ltr.on_frame_encoded(frame_id, &meta);
 
-        let random_loss = s.cc.random_loss_rate();
-        let is_lan = s.cc.is_lan();
-        let is_recovery = (meta.flags & (FRAME_FLAG_KEY | FRAME_FLAG_LTR_REFRESH)) != 0;
-        let fec_policy = s.fec.clone();
+        // Phase 1 (short lock): assign frame_id, snapshot CC/FEC/PMTU parameters, release lock
+        // BEFORE running fragmentation + Cauchy RS-FEC encoding so `io_loop` never stalls!
+        let (
+            frame_id,
+            now_us,
+            random_loss,
+            congestion_loss,
+            is_lan,
+            is_recovery,
+            shard_chunk,
+            prev_total_stripes,
+            fec_policy,
+            deadline_us,
+        ) = {
+            let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
+            if s.role != Role::Sender {
+                return Err("not a sender".to_string());
+            }
+            if s.state != TransportState::Connected {
+                return Err("transport not connected".to_string());
+            }
+            let now_us = s.now_us();
+            s.next_frame_id = s.next_frame_id.wrapping_add(1).max(1);
+            let frame_id = s.next_frame_id;
+            meta.frame_id = frame_id;
+            if meta.is_independent() {
+                meta.ref_frame_id = 0;
+            } else {
+                meta.ref_frame_id = s.last_encoded_frame_id;
+            }
+            s.last_encoded_frame_id = frame_id;
+            s.ltr.on_frame_encoded_at(frame_id, &meta, now_us);
 
-        let shards = fragment_video_frame(meta, data, now_us, |k| {
-            fec_policy.parity_shards_for(k, random_loss, is_recovery, is_lan)
-        })
+            let random_loss = s.cc.random_loss_rate();
+            let congestion_loss = s.cc.congestion_loss_rate();
+            let is_lan = s.cc.is_lan();
+            let is_recovery = (meta.flags & (FRAME_FLAG_KEY | FRAME_FLAG_LTR_REFRESH)) != 0;
+            let shard_chunk = s.active_shard_data_chunk();
+            let prev_total_stripes = s.last_encoded_total_stripes;
+            let fec_policy = s.fec.clone();
+            let srtt_us = s.cc.rtt_us() as u64;
+            // Scale frame deadline safely with SRTT so constrained WAN links (e.g. 5.5 Mbps)
+            // never prematurely expire valid recovery frames inside the pacer.
+            let lifetime_us = if is_recovery {
+                (s.frame_deadline_us * 3)
+                    .max(srtt_us.saturating_mul(3).saturating_add(120_000))
+                    .max(500_000)
+            } else {
+                s.frame_deadline_us
+                    .max(srtt_us.saturating_mul(2).saturating_add(60_000))
+            };
+            let deadline_us = now_us.saturating_add(lifetime_us);
+            (
+                frame_id,
+                now_us,
+                random_loss,
+                congestion_loss,
+                is_lan,
+                is_recovery,
+                shard_chunk,
+                prev_total_stripes,
+                fec_policy,
+                deadline_us,
+            )
+        };
+
+        // Phase 2 (UNLOCKED): fragment Annex-B payload & run SIMD Cauchy RS-FEC encoding!
+        let shards = fragment_video_frame_ex(
+            meta,
+            data,
+            now_us,
+            shard_chunk,
+            prev_total_stripes,
+            |k| {
+                fec_policy.parity_shards_for_network(
+                    k,
+                    random_loss,
+                    congestion_loss,
+                    is_recovery,
+                    is_lan,
+                )
+            },
+        )
         .ok_or_else(|| "frame fragmentation failed".to_string())?;
 
+        let total_stripes = shards.first().map(|sh| sh.total_stripes).unwrap_or(1);
         let mut data_count = 0usize;
         let mut parity_count = 0usize;
         let mut cache_map = HashMap::with_capacity(shards.len());
-        let deadline_us = now_us.saturating_add(if is_recovery {
-            (s.frame_deadline_us * 3).max(400_000)
-        } else {
-            s.frame_deadline_us
-        });
+        let mut new_queued = Vec::with_capacity(shards.len());
+        let mut added_bytes = 0usize;
 
         for shard in shards {
             let is_parity = shard.shard_in_stripe >= shard.stripe_data_shards;
@@ -1100,26 +2241,62 @@ impl TransportEngine {
                     },
                 );
             }
-            s.paced_bytes += shard.payload.len() + 64;
-            s.paced_shards.push_back(QueuedShard {
+            added_bytes += shard.payload.len() + 64;
+            new_queued.push(QueuedShard {
                 shard,
                 deadline_us,
                 is_parity,
             });
         }
-
-        s.last_fec_overhead_pct = if data_count > 0 {
+        let fec_overhead_pct = if data_count > 0 {
             ((parity_count * 100) / data_count).min(100) as u8
         } else {
             0
         };
-        s.retransmit_cache
-            .push_back((frame_id, CachedFrameShards { shards: cache_map }));
-        while s.retransmit_cache.len() > 24 {
-            s.retransmit_cache.pop_front();
+
+        // Phase 3 (short lock): enqueue pre-built shards, preserving any in-flight independent recovery frame!
+        {
+            let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
+            s.last_encoded_total_stripes = total_stripes;
+            if meta.is_independent() {
+                // NEVER wipe an in-flight unexpired independent recovery frame!
+                // Only evict stale delta frames older than this independent frame.
+                let mut retained_bytes = 0usize;
+                s.paced_shards.retain(|item| {
+                    let keep = item.shard.meta.is_independent() && now_us <= item.deadline_us;
+                    if keep {
+                        retained_bytes += item.shard.payload.len() + 64;
+                    }
+                    keep
+                });
+                s.paced_bytes = retained_bytes;
+            }
+            for item in new_queued {
+                s.paced_shards.push_back(item);
+            }
+            s.paced_bytes += added_bytes;
+            let queued_now = s.paced_bytes;
+            s.cc.set_queued_bytes(queued_now);
+            s.last_fec_overhead_pct = fec_overhead_pct;
+            s.retransmit_cache.push_back((
+                frame_id,
+                CachedFrameShards {
+                    created_us: now_us,
+                    shards: cache_map,
+                },
+            ));
+            // Keep max(128 frames, 600ms) for 120fps Wi-Fi/WAN NACK recovery (hard cap 256 frames).
+            while s.retransmit_cache.len() > MAX_RETRANSMIT_CACHE_HARD_FRAMES
+                || (s.retransmit_cache.len() > MAX_RETRANSMIT_CACHE_MIN_FRAMES
+                    && s.retransmit_cache
+                        .front()
+                        .map(|(_, c)| now_us.saturating_sub(c.created_us) > RETRANSMIT_CACHE_MIN_WINDOW_US)
+                        .unwrap_or(false))
+            {
+                s.retransmit_cache.pop_front();
+            }
+            s.frames_sent += 1;
         }
-        s.frames_sent += 1;
-        drop(s);
         self.wake_io();
         Ok(frame_id)
     }
@@ -1290,34 +2467,65 @@ impl Drop for TransportEngine {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendOutcome {
+    Sent,
+    WouldBlock,
+    Failed,
+}
+
 fn send_sealed_to(
     socket: &UdpSocket,
+    socket_is_v6: bool,
     s: &mut SharedState,
     peer: SocketAddr,
     pkt_type: u8,
     flags: u16,
     plaintext: &[u8],
     is_priority: bool,
+    is_probe: bool,
     now_us: u64,
     scratch: &mut Vec<u8>,
-) -> bool {
-    let Some(cipher) = s.cipher.as_mut() else { return false };
-    if cipher.seal_into(pkt_type, flags, plaintext, scratch).is_err() {
-        return false;
-    }
-    match socket.send_to(scratch, peer) {
+) -> SendOutcome {
+    let Some(cipher) = s.cipher.as_mut() else {
+        return SendOutcome::Failed;
+    };
+    let seq = if is_probe {
+        match cipher.seal_probe_preview_into(pkt_type, flags, plaintext, scratch) {
+            Ok(seq) => seq,
+            Err(_) => return SendOutcome::Failed,
+        }
+    } else {
+        match cipher.seal_preview_into(pkt_type, flags, plaintext, scratch) {
+            Ok(seq) => seq,
+            Err(_) => return SendOutcome::Failed,
+        }
+    };
+    match send_udp_to(socket, socket_is_v6, scratch, peer) {
         Ok(written) => {
+            if is_probe {
+                cipher.commit_probe_seq(seq);
+            } else {
+                cipher.commit_seq(seq);
+            }
             s.packets_sent += 1;
             s.bytes_sent += written as u64;
-            s.cc.on_packet_sent(written + 28, now_us, is_priority);
-            true
+            if !is_probe {
+                s.cc.on_packet_sent(written + 28, now_us, is_priority);
+            }
+            SendOutcome::Sent
         }
-        Err(_) => false,
+        Err(ref e) if is_transient_tx_full(e) => {
+            // NEVER burn `cipher.next_seq` on EAGAIN/ENOBUFS — caller will re-queue at front!
+            SendOutcome::WouldBlock
+        }
+        Err(_) => SendOutcome::Failed,
     }
 }
 
 fn send_sealed(
     socket: &UdpSocket,
+    socket_is_v6: bool,
     s: &mut SharedState,
     pkt_type: u8,
     flags: u16,
@@ -1325,13 +2533,28 @@ fn send_sealed(
     is_priority: bool,
     now_us: u64,
     scratch: &mut Vec<u8>,
-) -> bool {
-    let Some(peer) = s.peer_addr else { return false };
-    send_sealed_to(socket, s, peer, pkt_type, flags, plaintext, is_priority, now_us, scratch)
+) -> SendOutcome {
+    let Some(peer) = s.paths.active_addr() else {
+        return SendOutcome::Failed;
+    };
+    send_sealed_to(
+        socket,
+        socket_is_v6,
+        s,
+        peer,
+        pkt_type,
+        flags,
+        plaintext,
+        is_priority,
+        false,
+        now_us,
+        scratch,
+    )
 }
 
 fn handle_incoming_hello(
     socket: &UdpSocket,
+    socket_is_v6: bool,
     s: &mut SharedState,
     raw: &[u8],
     from: SocketAddr,
@@ -1343,7 +2566,7 @@ fn handle_incoming_hello(
         return None;
     }
     // Once connected and authenticated AEAD traffic has flowed, ignore plaintext HELLO packets
-    // completely so an off-path attacker replaying a captured HELLO can never hijack `peer_addr`.
+    // completely so an off-path attacker replaying a captured HELLO can never hijack `paths`.
     if s.state == TransportState::Connected && s.has_seen_aead {
         s.replay_rejects += 1;
         return None;
@@ -1387,16 +2610,15 @@ fn handle_incoming_hello(
         return None;
     }
 
-    // Reject older replayed HELLO timestamps; only allow address update if strictly newer or unset.
+    // Reject strictly older replayed HELLO timestamps; allow simultaneous multi-path fanout
+    // packets carrying the same `client_us` during Connecting so LAN can always beat Tailscale.
     if s.last_hello_client_us > 0 && client_us < s.last_hello_client_us {
         s.replay_rejects += 1;
         return None;
     }
-    if s.peer_addr.is_some() && s.peer_addr != Some(from) && client_us <= s.last_hello_client_us {
-        s.replay_rejects += 1;
-        return None;
-    }
-    s.last_hello_client_us = client_us;
+    s.last_hello_client_us = s.last_hello_client_us.max(client_us);
+    let peer_v2 = (hdr.flags & HELLO_FLAG_V2_EXT) != 0;
+    s.peer_supports_v2 = s.peer_supports_v2 || peer_v2;
 
     if s.cipher.is_none() {
         match derive_session_keys(
@@ -1421,31 +2643,62 @@ fn handle_incoming_hello(
             }
         }
     }
-    s.peer_addr = Some(from);
-    s.cc.set_peer_private_lan(is_private_lan_peer(from));
+    let _ = s.paths.on_rx(from, now_us);
+    s.sync_cc_active_path();
     s.last_rx_us = now_us;
+    if s.handshake_ack_sent_us == 0 {
+        s.handshake_ack_sent_us = now_us;
+    }
 
-    // Reply immediately with encrypted HELLO_ACK echoing client_us + sender now_us.
+    // Reply directly to `from` with encrypted HELLO_ACK echoing client_us + sender now_us.
+    // For v2 peers, wait 0.5 RTT for HELLO_CONFIRM so Sender measures exact handshake RTT
+    // and enables `is_lan` + LAN fast-start BEFORE emitting Connected / frame #1!
     let mut ack_plain = [0u8; 16];
     ack_plain[0..8].copy_from_slice(&client_us.to_be_bytes());
     ack_plain[8..16].copy_from_slice(&now_us.to_be_bytes());
-    let _ = send_sealed(socket, s, PKT_HELLO_ACK, 0, &ack_plain, true, now_us, scratch);
-    s.transition_state(TransportState::Connected)
+    let ack_flags = if s.peer_supports_v2 { HELLO_FLAG_V2_EXT } else { 0 };
+    let _ = send_sealed_to(
+        socket,
+        socket_is_v6,
+        s,
+        from,
+        PKT_HELLO_ACK,
+        ack_flags,
+        &ack_plain,
+        true,
+        false,
+        now_us,
+        scratch,
+    );
+    if peer_v2 {
+        if s.state == TransportState::Idle {
+            s.handshake_started_us = now_us;
+            s.transition_state(TransportState::Connecting)
+        } else {
+            None
+        }
+    } else {
+        // Backwards compatibility with legacy v0.10.153 receiver that does not send HELLO_CONFIRM.
+        s.transition_state(TransportState::Connected)
+    }
 }
 
 fn io_loop(
     socket: UdpSocket,
+    socket_is_v6: bool,
     shared: Arc<Mutex<SharedState>>,
+    stun_notify: Arc<(Mutex<bool>, Condvar)>,
     callbacks: Arc<dyn EngineCallbacks>,
     running: Arc<AtomicBool>,
+    waiter: Arc<IoWaiter>,
 ) {
     #[cfg(windows)]
     let _timer_period = WinTimerPeriodGuard::acquire();
 
-    let mut recv_buf = [0u8; MAX_DATAGRAM_BYTES + 64];
-    let mut plain_buf = Vec::with_capacity(MAX_PLAINTEXT_BYTES);
-    let mut wire_buf = Vec::with_capacity(MAX_DATAGRAM_BYTES);
-    let mut body_buf = Vec::with_capacity(MAX_PLAINTEXT_BYTES);
+    let mut recv_buf = [0u8; MAX_RX_DATAGRAM_BYTES + 64];
+    let mut plain_buf = Vec::with_capacity(MAX_RX_PLAINTEXT_BYTES);
+    let mut wire_buf = Vec::with_capacity(MAX_RX_DATAGRAM_BYTES);
+    let mut body_buf = Vec::with_capacity(MAX_RX_PLAINTEXT_BYTES);
 
     while running.load(Ordering::Relaxed) {
         let mut did_work = false;
@@ -1453,14 +2706,45 @@ fn io_loop(
         // 1. Drain all ready incoming UDP datagrams (up to 64 per cycle for low latency).
         for _ in 0..64 {
             match socket.recv_from(&mut recv_buf) {
-                Ok((len, from)) => {
+                Ok((len, raw_from)) => {
                     // Self-wakeup 1-byte sentinel used to break `poll`/`select` immediately.
                     if len == 1 && recv_buf[0] == 0 {
                         did_work = true;
                         continue;
                     }
                     did_work = true;
+                    let from = normalize_addr(raw_from);
                     let raw = &recv_buf[..len];
+
+                    // Handle lightweight RFC 5389 STUN Binding Responses directly on media socket.
+                    if stun::is_stun_packet(raw) {
+                        let mut signal_stun = false;
+                        if let Ok(mut s) = shared.lock() {
+                            if let Some(tx_id) = s.stun_tx_id {
+                                if let Some(reflexive) = stun::parse_binding_response(raw, &tx_id) {
+                                    let norm = normalize_addr(reflexive);
+                                    let ep = match norm {
+                                        SocketAddr::V4(v4) => format!("{}:{}", v4.ip(), v4.port()),
+                                        SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
+                                    };
+                                    if !s.local_endpoints.contains(&ep) {
+                                        s.local_endpoints.push(ep);
+                                    }
+                                    s.stun_done = true;
+                                    signal_stun = true;
+                                }
+                            }
+                        }
+                        if signal_stun {
+                            let (lock, cvar) = &*stun_notify;
+                            if let Ok(mut done) = lock.lock() {
+                                *done = true;
+                                cvar.notify_all();
+                            }
+                        }
+                        continue;
+                    }
+
                     let mut state_event = None;
                     let mut assembled_videos = Vec::new();
                     let mut delivered_pointer = None;
@@ -1478,20 +2762,45 @@ fn io_loop(
 
                         if raw.len() >= PACKET_HEADER_LEN && raw[5] == PKT_HELLO {
                             state_event = handle_incoming_hello(
-                                &socket, &mut s, raw, from, now_us, &mut wire_buf,
+                                &socket,
+                                socket_is_v6,
+                                &mut s,
+                                raw,
+                                from,
+                                now_us,
+                                &mut wire_buf,
                             );
                         } else if let Some(cipher) = s.cipher.as_mut() {
                             match cipher.open_into(raw, &mut plain_buf) {
                                 Ok(hdr) => {
-                                    // Authenticated peer roaming: update peer address ONLY after Poly1305 succeeds.
-                                    s.peer_addr = Some(from);
-                                    s.cc.set_peer_private_lan(is_private_lan_peer(from));
+                                    // Scored PathTable update: NEVER let a late slower Tailscale/WAN
+                                    // hole-punch hijack an active RFC1918 LAN path!
+                                    let _ = s.paths.on_rx(from, now_us);
+                                    s.sync_cc_active_path();
+                                    s.last_rx_us = now_us;
+
+                                    let is_probe_pkt = PacketCipher::is_probe_seq(hdr.packet_seq);
                                     if s.state == TransportState::Connected {
                                         s.has_seen_aead = true;
-                                    }
-                                    s.last_rx_us = now_us;
-                                    if s.state == TransportState::Connected {
-                                        s.record_authenticated_rx_seq(hdr.packet_seq);
+                                        if !is_probe_pkt {
+                                            s.rx_loss.on_packet(hdr.packet_seq, now_us);
+                                        }
+                                    } else if s.role == Role::Sender
+                                        && s.state == TransportState::Connecting
+                                        && hdr.pkt_type != PKT_KEEPALIVE
+                                    {
+                                        // Fallback completion if HELLO_CONFIRM was dropped or peer is legacy.
+                                        s.has_seen_aead = true;
+                                        if s.handshake_ack_sent_us > 0 {
+                                            let rtt_us = now_us
+                                                .saturating_sub(s.handshake_ack_sent_us)
+                                                .clamp(100, 2_000_000);
+                                            let _ = s.paths.on_rtt(from, rtt_us, now_us);
+                                            s.sync_cc_active_path();
+                                            s.cc.on_handshake_rtt(rtt_us, now_us);
+                                        }
+                                        s.rx_loss.reset_at(hdr.packet_seq);
+                                        state_event = s.transition_state(TransportState::Connected);
                                     }
 
                                     match hdr.pkt_type {
@@ -1499,15 +2808,43 @@ fn io_loop(
                                             let echoed_us = u64::from_be_bytes(
                                                 plain_buf[0..8].try_into().unwrap(),
                                             );
+                                            let sender_now_us = u64::from_be_bytes(
+                                                plain_buf[8..16].try_into().unwrap(),
+                                            );
                                             let rtt_us = now_us.saturating_sub(echoed_us);
-                                            s.cc.on_handshake_rtt(rtt_us, now_us);
-                                            s.hello_packet_bytes = None;
-                                            // Reset loss baseline at Connected so handshake hole-punch probes never look like loss.
-                                            s.rx_window_initialized = true;
-                                            s.rx_window_base_seq = hdr.packet_seq;
-                                            s.rx_window_max_seq = hdr.packet_seq;
-                                            s.rx_window_unique = 0;
-                                            state_event = s.transition_state(TransportState::Connected);
+                                            if (hdr.flags & HELLO_FLAG_V2_EXT) != 0 {
+                                                s.peer_supports_v2 = true;
+                                            }
+                                            let _ = s.paths.on_rtt(from, rtt_us, now_us);
+                                            s.sync_cc_active_path();
+                                            if s.state != TransportState::Connected {
+                                                s.cc.on_handshake_rtt(rtt_us, now_us);
+                                                s.hello_packet_bytes = None;
+                                                // Reset loss baseline at Connected so handshake probes never look like loss.
+                                                s.rx_loss.reset_at(hdr.packet_seq);
+                                                state_event =
+                                                    s.transition_state(TransportState::Connected);
+                                            } else if s.paths.active_addr() == Some(from) {
+                                                s.cc.on_keepalive_rtt(rtt_us);
+                                            }
+                                            // 3-way handshake confirm: immediately echo sender_now_us back to `from`
+                                            // so Sender measures exact RTT and activates `is_lan` on frame #1!
+                                            let mut confirm = [0u8; 9];
+                                            confirm[0] = 1;
+                                            confirm[1..9].copy_from_slice(&sender_now_us.to_be_bytes());
+                                            let _ = send_sealed_to(
+                                                &socket,
+                                                socket_is_v6,
+                                                &mut s,
+                                                from,
+                                                PKT_KEEPALIVE,
+                                                PKT_FLAG_HANDSHAKE_CONFIRM,
+                                                &confirm,
+                                                true,
+                                                false,
+                                                now_us,
+                                                &mut wire_buf,
+                                            );
                                         }
                                         PKT_VIDEO_SHARD => {
                                             if let Some(shard) = VideoShard::decode(&plain_buf) {
@@ -1531,6 +2868,13 @@ fn io_loop(
                                         }
                                         PKT_FEEDBACK => {
                                             if let Some(fb) = FeedbackWire::decode(&plain_buf) {
+                                                let total_pkts =
+                                                    fb.received_packets.saturating_add(fb.lost_packets);
+                                                if total_pkts >= 4 {
+                                                    s.paths.update_active_loss(
+                                                        (fb.lost_packets as f32) / (total_pkts as f32),
+                                                    );
+                                                }
                                                 if fb.echoed_send_us > 0 {
                                                     s.cc.on_feedback(NetworkFeedback {
                                                         now_us,
@@ -1555,7 +2899,8 @@ fn io_loop(
                                                     );
                                                 }
                                                 s.queue_nack_retransmits(&fb.nacks, now_us);
-                                                emit_advice = Some(s.encoder_advice(50));
+                                                // Read-only peek so 15ms feedback never mutates `consecutive_skips`!
+                                                emit_advice = Some(s.peek_encoder_advice(50));
                                             }
                                         }
                                         PKT_RECOVERY_REQ if plain_buf.len() >= 9 => {
@@ -1566,8 +2911,11 @@ fn io_loop(
                                                 plain_buf[4..8].try_into().unwrap(),
                                             );
                                             let reason = plain_buf[8];
-                                            s.ltr.on_recovery_request(last_good, last_ltr, reason);
-                                            emit_advice = Some(s.encoder_advice(100));
+                                            let srtt = s.cc.rtt_us();
+                                            s.ltr.on_recovery_request_at(
+                                                last_good, last_ltr, reason, now_us, srtt,
+                                            );
+                                            emit_advice = Some(s.peek_encoder_advice(100));
                                         }
                                         PKT_INPUT_BUNDLE => {
                                             if let Some(bundle) = decode_input_bundle(&plain_buf) {
@@ -1790,22 +3138,57 @@ fn io_loop(
                                             );
                                             if s.role == Role::Receiver
                                                 && s.state == TransportState::Connecting
-                                                && !s.candidate_addrs.contains(&from)
                                             {
-                                                // Sender hole-punch reached us through NAT: include its reflexive address.
-                                                s.candidate_addrs.push(from);
-                                                s.last_hello_tx_us = 0;
+                                                // Sender hole-punch reached us through NAT: register reflexive path.
+                                                let before = s.paths.candidate_addrs().len();
+                                                s.paths.add_candidate(from);
+                                                if s.paths.candidate_addrs().len() > before {
+                                                    s.last_hello_tx_us = 0;
+                                                }
                                             }
                                             if is_reply {
                                                 let rtt_us = now_us.saturating_sub(ts);
-                                                s.cc.on_keepalive_rtt(rtt_us);
+                                                let switched = s.paths.on_rtt(from, rtt_us, now_us);
+                                                s.sync_cc_active_path();
+                                                let is_hs_confirm =
+                                                    (hdr.flags & PKT_FLAG_HANDSHAKE_CONFIRM) != 0;
+                                                if s.role == Role::Sender
+                                                    && s.state == TransportState::Connecting
+                                                    && (is_hs_confirm || s.handshake_ack_sent_us > 0)
+                                                {
+                                                    s.has_seen_aead = true;
+                                                    s.cc.on_handshake_rtt(rtt_us, now_us);
+                                                    s.rx_loss.reset_at(hdr.packet_seq);
+                                                    state_event =
+                                                        s.transition_state(TransportState::Connected);
+                                                } else if s.paths.active_addr() == Some(from)
+                                                    || switched.is_some()
+                                                {
+                                                    if s.cc.rtt_us() == 0 {
+                                                        s.cc.on_handshake_rtt(rtt_us, now_us);
+                                                    } else {
+                                                        s.cc.on_keepalive_rtt(rtt_us);
+                                                    }
+                                                }
                                             } else {
+                                                // Reply directly to `from` (preserving probe namespace if probed)
+                                                // so peer measures exact per-path RTT without hijacking active path!
                                                 let mut pong = [0u8; 9];
                                                 pong[0] = 1;
                                                 pong[1..9].copy_from_slice(&ts.to_be_bytes());
-                                                let _ = send_sealed(
-                                                    &socket, &mut s, PKT_KEEPALIVE, 0, &pong, true,
-                                                    now_us, &mut wire_buf,
+                                                let reply_flags = hdr.flags & PKT_FLAG_PROBE;
+                                                let _ = send_sealed_to(
+                                                    &socket,
+                                                    socket_is_v6,
+                                                    &mut s,
+                                                    from,
+                                                    PKT_KEEPALIVE,
+                                                    reply_flags,
+                                                    &pong,
+                                                    true,
+                                                    is_probe_pkt,
+                                                    now_us,
+                                                    &mut wire_buf,
                                                 );
                                             }
                                         }
@@ -1849,6 +3232,13 @@ fn io_loop(
                     }
                 }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                // Never abort RX drain loop on transient ICMP ConnectionReset or EINTR.
+                Err(ref e)
+                    if e.kind() == ErrorKind::ConnectionReset
+                        || e.kind() == ErrorKind::Interrupted =>
+                {
+                    continue
+                }
                 Err(_) => break,
             }
         }
@@ -1882,8 +3272,8 @@ fn io_loop(
                                 s.supports_yuv444,
                                 s.supports_ltr,
                             );
-                            for addr in s.candidate_addrs.clone() {
-                                if let Ok(n) = socket.send_to(&hello, addr) {
+                            for addr in s.paths.candidate_addrs() {
+                                if let Ok(n) = send_udp_to(&socket, socket_is_v6, &hello, addr) {
                                     s.packets_sent += 1;
                                     s.bytes_sent += n as u64;
                                 }
@@ -1893,18 +3283,29 @@ fn io_loop(
                         }
                     }
                 } else if s.role == Role::Sender
-                    && s.peer_addr.is_none()
-                    && !s.candidate_addrs.is_empty()
+                    && s.paths.active_addr().is_none()
+                    && !s.paths.candidate_addrs().is_empty()
                     && (s.last_punch_tx_us == 0
                         || now_us.saturating_sub(s.last_punch_tx_us) >= 40_000)
                 {
                     // Authenticated NAT hole-punch toward receiver endpoints advertised in NativeAnswerTicket.
+                    // Uses isolated probe_seq namespace so probes to unreachable candidates NEVER
+                    // leave holes in active-path CC packet sequence!
                     let mut ping = [0u8; 9];
                     ping[0] = 0;
                     ping[1..9].copy_from_slice(&now_us.to_be_bytes());
-                    for addr in s.candidate_addrs.clone() {
+                    for addr in s.paths.candidate_addrs() {
                         let _ = send_sealed_to(
-                            &socket, &mut s, addr, PKT_KEEPALIVE, 0, &ping, true, now_us,
+                            &socket,
+                            socket_is_v6,
+                            &mut s,
+                            addr,
+                            PKT_KEEPALIVE,
+                            PKT_FLAG_PROBE,
+                            &ping,
+                            true,
+                            true,
+                            now_us,
                             &mut wire_buf,
                         );
                     }
@@ -1923,13 +3324,21 @@ fn io_loop(
                 if s.last_rx_us > 0 && now_us.saturating_sub(s.last_rx_us) > 6_000_000 {
                     loop_state_event = s.transition_state(TransportState::Disconnected);
                 } else {
-                    // Keepalive ping every 500 ms.
+                    // Keepalive ping on active path every 500 ms.
                     if now_us.saturating_sub(s.last_keepalive_tx_us) >= 500_000 {
                         let mut ping = [0u8; 9];
                         ping[0] = 0;
                         ping[1..9].copy_from_slice(&now_us.to_be_bytes());
                         let _ = send_sealed(
-                            &socket, &mut s, PKT_KEEPALIVE, 0, &ping, true, now_us, &mut wire_buf,
+                            &socket,
+                            socket_is_v6,
+                            &mut s,
+                            PKT_KEEPALIVE,
+                            0,
+                            &ping,
+                            true,
+                            now_us,
+                            &mut wire_buf,
                         );
                         s.audio_rx_pending.retain(|_, entry| {
                             now_us.saturating_sub(entry.first_arrived_us)
@@ -1938,11 +3347,38 @@ fn io_loop(
                         s.last_keepalive_tx_us = now_us;
                     }
 
+                    // Periodic multi-path roaming probes every 3s (isolated probe_seq namespace)
+                    // so a session that started on Tailscale/WAN seamlessly roams back to LAN!
+                    if s.peer_supports_v2 {
+                        let due_probes = s.paths.take_due_probes(now_us);
+                        if !due_probes.is_empty() {
+                            let mut ping = [0u8; 9];
+                            ping[0] = 0;
+                            ping[1..9].copy_from_slice(&now_us.to_be_bytes());
+                            for addr in due_probes {
+                                let _ = send_sealed_to(
+                                    &socket,
+                                    socket_is_v6,
+                                    &mut s,
+                                    addr,
+                                    PKT_KEEPALIVE,
+                                    PKT_FLAG_PROBE,
+                                    &ping,
+                                    true,
+                                    true,
+                                    now_us,
+                                    &mut wire_buf,
+                                );
+                            }
+                        }
+                    }
+
                     // Priority 0: Compact binary input bundle (Receiver -> Sender).
                     if s.role == Role::Receiver && s.input_tx.should_transmit(now_us) {
                         if s.input_tx.build_bundle(now_us, &mut body_buf) {
                             let _ = send_sealed(
                                 &socket,
+                                socket_is_v6,
                                 &mut s,
                                 PKT_INPUT_BUNDLE,
                                 0,
@@ -1975,6 +3411,7 @@ fn io_loop(
                         }
                         let _ = send_sealed(
                             &socket,
+                            socket_is_v6,
                             &mut s,
                             PKT_INPUT_ACK,
                             0,
@@ -1986,22 +3423,34 @@ fn io_loop(
                         did_work = true;
                     }
 
-                    // Priority 0: Receiver feedback + NACKs + LTR recovery request.
+                    // Priority 0: Receiver feedback + NACKs + immediate & periodic LTR recovery request.
                     if s.role == Role::Receiver {
                         let rtt_us = s.cc.rtt_us();
+                        let connected_since = s.connected_since_us;
                         let (nacks, expired) = s.reassembler.collect_nacks_and_expire(now_us, rtt_us);
-                        if expired {
+                        let periodic_rec = s.reassembler.should_send_recovery_req(
+                            now_us,
+                            rtt_us,
+                            connected_since,
+                        );
+                        if (expired || periodic_rec) && s.pending_recovery_req.is_none() {
                             let last_good = s.last_decoded_frame;
                             let last_ltr = s.last_acked_ltr_token;
-                            s.pending_recovery_req = Some((last_good, last_ltr, RECOVERY_EXPIRED));
+                            let reason = if last_good == 0 {
+                                RECOVERY_KEY_NEEDED
+                            } else {
+                                RECOVERY_EXPIRED
+                            };
+                            s.pending_recovery_req = Some((last_good, last_ltr, reason));
                         }
                         if let Some((last_good, last_ltr, reason)) = s.pending_recovery_req.take() {
                             let mut rec = [0u8; 9];
                             rec[0..4].copy_from_slice(&last_good.to_be_bytes());
                             rec[4..8].copy_from_slice(&last_ltr.to_be_bytes());
                             rec[8] = reason;
-                            let _ = send_sealed(
+                            if send_sealed(
                                 &socket,
+                                socket_is_v6,
                                 &mut s,
                                 PKT_RECOVERY_REQ,
                                 0,
@@ -2009,7 +3458,10 @@ fn io_loop(
                                 true,
                                 now_us,
                                 &mut wire_buf,
-                            );
+                            ) == SendOutcome::WouldBlock
+                            {
+                                s.pending_recovery_req = Some((last_good, last_ltr, reason));
+                            }
                             did_work = true;
                         }
                         let decode_ack_dirty = s.last_decoded_frame != s.last_fb_decoded_frame
@@ -2018,7 +3470,7 @@ fn io_loop(
                             || (decode_ack_dirty && s.last_acked_ltr_token != s.last_fb_ltr_token)
                             || ((s.has_fresh_shard_sample
                                 || decode_ack_dirty
-                                || s.rx_window_unique > 0)
+                                || s.rx_loss.has_pending_activity())
                                 && now_us.saturating_sub(s.last_feedback_tx_us) >= 15_000);
                         if fb_due {
                             let highest_seq = s
@@ -2042,7 +3494,8 @@ fn io_loop(
                             } else {
                                 (0, 0)
                             };
-                            let (lost_packets, received_packets) = s.take_rx_loss_window();
+                            let (lost_packets, received_packets) =
+                                s.rx_loss.take_window(now_us, rtt_us);
                             let fb = FeedbackWire {
                                 echoed_send_us,
                                 recv_now_us,
@@ -2060,6 +3513,7 @@ fn io_loop(
                             fb.encode(&mut body_buf);
                             let _ = send_sealed(
                                 &socket,
+                                socket_is_v6,
                                 &mut s,
                                 PKT_FEEDBACK,
                                 0,
@@ -2077,9 +3531,20 @@ fn io_loop(
                         let mut ack = [0u8; 9];
                         ack[0] = 1;
                         ack[1..5].copy_from_slice(&ack_id.to_be_bytes());
-                        let _ = send_sealed(
-                            &socket, &mut s, PKT_CONTROL, 0, &ack, true, now_us, &mut wire_buf,
-                        );
+                        if send_sealed(
+                            &socket,
+                            socket_is_v6,
+                            &mut s,
+                            PKT_CONTROL,
+                            0,
+                            &ack,
+                            true,
+                            now_us,
+                            &mut wire_buf,
+                        ) == SendOutcome::WouldBlock
+                        {
+                            s.pending_ctrl_ack = Some(ack_id);
+                        }
                         did_work = true;
                     }
                     let mut ctrl_sends: Vec<(u32, u16, u16, Vec<u8>)> = Vec::new();
@@ -2104,6 +3569,7 @@ fn io_loop(
                         body_buf.extend_from_slice(&payload);
                         let _ = send_sealed(
                             &socket,
+                            socket_is_v6,
                             &mut s,
                             PKT_CONTROL,
                             0,
@@ -2116,18 +3582,20 @@ fn io_loop(
                     }
 
                     // Priority 1: Paced NACK retransmitted shards (Sender).
-                    // Runs ahead of fresh video shards while still respecting the microsecond pacer
-                    // so burst retransmissions can never saturate Wi-Fi queues into bufferbloat.
+                    // Runs ahead of fresh video shards while respecting the microsecond pacer
+                    // and zero-drop EAGAIN/ENOBUFS re-queueing.
                     if s.role == Role::Sender {
-                        for _ in 0..8 {
+                        let mut tx_would_block = false;
+                        for _ in 0..16 {
                             if !s.cc.pacer_ready(now_us) {
                                 break;
                             }
                             let Some(mut shard) = s.urgent_shards.pop_front() else { break };
                             shard.send_us = now_us;
                             shard.encode(&mut body_buf);
-                            let _ = send_sealed(
+                            match send_sealed(
                                 &socket,
+                                socket_is_v6,
                                 &mut s,
                                 PKT_VIDEO_SHARD,
                                 1,
@@ -2135,74 +3603,125 @@ fn io_loop(
                                 false,
                                 now_us,
                                 &mut wire_buf,
-                            );
-                            did_work = true;
+                            ) {
+                                SendOutcome::Sent => {
+                                    did_work = true;
+                                }
+                                SendOutcome::WouldBlock => {
+                                    s.urgent_shards.push_front(shard);
+                                    tx_would_block = true;
+                                    break;
+                                }
+                                SendOutcome::Failed => break,
+                            }
                         }
 
-                        // Expire any overdue frames in pacing queue before sending.
-                        let mut expired_frame = false;
+                        // Expire overdue frames in pacing queue cleanly; drop parity silently,
+                        // trigger recovery ONLY if a data shard expired.
+                        let mut expired_data_frame = false;
                         while let Some(front) = s.paced_shards.front() {
                             if now_us > front.deadline_us {
-                                if let Some(drop_item) = s.paced_shards.pop_front() {
-                                    s.paced_bytes = s
-                                        .paced_bytes
-                                        .saturating_sub(drop_item.shard.payload.len() + 64);
-                                    expired_frame = true;
+                                let exp_fid = front.shard.meta.frame_id;
+                                while let Some(next) = s.paced_shards.front() {
+                                    if next.shard.meta.frame_id == exp_fid
+                                        || now_us > next.deadline_us
+                                    {
+                                        if let Some(drop_item) = s.paced_shards.pop_front() {
+                                            s.paced_bytes = s
+                                                .paced_bytes
+                                                .saturating_sub(drop_item.shard.payload.len() + 64);
+                                            if !drop_item.is_parity {
+                                                expired_data_frame = true;
+                                            }
+                                        }
+                                    } else {
+                                        break;
+                                    }
                                 }
                             } else {
                                 break;
                             }
                         }
-                        if expired_frame {
+                        let queued_after_exp = s.paced_bytes;
+                        s.cc.set_queued_bytes(queued_after_exp);
+                        if expired_data_frame {
                             let last_f = s.last_encoded_frame_id;
-                            s.ltr.on_recovery_request(last_f, 0, RECOVERY_EXPIRED);
-                            loop_advice = Some(s.encoder_advice(100));
+                            let srtt = s.cc.rtt_us();
+                            s.ltr.on_recovery_request_at(
+                                last_f,
+                                0,
+                                RECOVERY_EXPIRED,
+                                now_us,
+                                srtt,
+                            );
+                            loop_advice = Some(s.peek_encoder_advice(100));
                         }
 
-                        // Priority 2-3: Microsecond-paced video data & FEC parity shards.
-                        for _ in 0..16 {
-                            if !s.cc.pacer_ready(now_us) {
-                                break;
-                            }
-                            let Some(mut item) = s.paced_shards.pop_front() else { break };
-                            s.paced_bytes =
-                                s.paced_bytes.saturating_sub(item.shard.payload.len() + 64);
-                            item.shard.send_us = now_us;
-                            if !item.is_parity {
-                                if let Some((_, cached)) = s
-                                    .retransmit_cache
-                                    .iter_mut()
-                                    .rev()
-                                    .find(|(fid, _)| *fid == item.shard.meta.frame_id)
-                                {
-                                    if let Some(entry) = cached
-                                        .shards
-                                        .get_mut(&(item.shard.stripe_id, item.shard.shard_in_stripe))
-                                    {
-                                        if entry.first_tx_us == 0 {
-                                            entry.first_tx_us = now_us.max(1);
+                        // Priority 2-3: Microsecond-paced video data & FEC parity shards (up to 48/tick).
+                        if !tx_would_block {
+                            for _ in 0..48 {
+                                if !s.cc.pacer_ready(now_us) {
+                                    break;
+                                }
+                                let Some(mut item) = s.paced_shards.pop_front() else { break };
+                                let item_bytes = item.shard.payload.len() + 64;
+                                item.shard.send_us = now_us;
+                                item.shard.encode(&mut body_buf);
+                                let flags = if item.is_parity { 2 } else { 0 };
+                                match send_sealed(
+                                    &socket,
+                                    socket_is_v6,
+                                    &mut s,
+                                    PKT_VIDEO_SHARD,
+                                    flags,
+                                    &body_buf,
+                                    false,
+                                    now_us,
+                                    &mut wire_buf,
+                                ) {
+                                    SendOutcome::Sent => {
+                                        s.paced_bytes = s.paced_bytes.saturating_sub(item_bytes);
+                                        if !item.is_parity {
+                                            if let Some((_, cached)) = s
+                                                .retransmit_cache
+                                                .iter_mut()
+                                                .rev()
+                                                .find(|(fid, _)| *fid == item.shard.meta.frame_id)
+                                            {
+                                                if let Some(entry) = cached.shards.get_mut(&(
+                                                    item.shard.stripe_id,
+                                                    item.shard.shard_in_stripe,
+                                                )) {
+                                                    if entry.first_tx_us == 0 {
+                                                        entry.first_tx_us = now_us.max(1);
+                                                    }
+                                                }
+                                            }
                                         }
+                                        did_work = true;
+                                    }
+                                    SendOutcome::WouldBlock => {
+                                        // Re-queue at front untouched so next tick retries without dropping!
+                                        s.paced_shards.push_front(item);
+                                        tx_would_block = true;
+                                        break;
+                                    }
+                                    SendOutcome::Failed => {
+                                        s.paced_bytes = s.paced_bytes.saturating_sub(item_bytes);
+                                        break;
                                     }
                                 }
                             }
-                            item.shard.encode(&mut body_buf);
-                            let flags = if item.is_parity { 2 } else { 0 };
-                            let _ = send_sealed(
-                                &socket,
-                                &mut s,
-                                PKT_VIDEO_SHARD,
-                                flags,
-                                &body_buf,
-                                false,
-                                now_us,
-                                &mut wire_buf,
-                            );
-                            did_work = true;
                         }
-                        let has_inflight = !s.paced_shards.is_empty() || !s.urgent_shards.is_empty();
+                        let queued_after_tx = s.paced_bytes;
+                        s.cc.set_queued_bytes(queued_after_tx);
+                        let has_inflight =
+                            !s.paced_shards.is_empty() || !s.urgent_shards.is_empty();
                         s.cc.on_feedback_timeout(now_us, has_inflight);
 
-                        if has_inflight {
+                        if tx_would_block {
+                            sleep_us = 250;
+                        } else if has_inflight {
                             let wait = s.cc.next_pace_us().saturating_sub(now_us);
                             sleep_us = wait.clamp(50, 1_000);
                         }
@@ -2216,8 +3735,9 @@ fn io_loop(
                             body_buf.clear();
                             body_buf.push(is_mic);
                             body_buf.extend_from_slice(&audio);
-                            let _ = send_sealed(
+                            if send_sealed(
                                 &socket,
+                                socket_is_v6,
                                 &mut s,
                                 PKT_AUDIO,
                                 0,
@@ -2225,7 +3745,11 @@ fn io_loop(
                                 true,
                                 now_us,
                                 &mut wire_buf,
-                            );
+                            ) == SendOutcome::WouldBlock
+                            {
+                                s.audio_tx.push_front((is_mic, audio));
+                                break;
+                            }
                         } else {
                             let frag_count = audio.len().div_ceil(AUDIO_FRAG_CHUNK);
                             if frag_count > 0 && frag_count <= MAX_AUDIO_FRAGMENTS {
@@ -2240,6 +3764,7 @@ fn io_loop(
                                     body_buf.extend_from_slice(chunk);
                                     let _ = send_sealed(
                                         &socket,
+                                        socket_is_v6,
                                         &mut s,
                                         PKT_AUDIO,
                                         AUDIO_FLAG_FRAGMENTED,
@@ -2265,7 +3790,7 @@ fn io_loop(
         }
 
         if !did_work {
-            wait_socket_readable(&socket, sleep_us);
+            waiter.wait(&socket, sleep_us);
         }
     }
 }
@@ -2348,6 +3873,7 @@ mod tests {
                 role: Role::Sender,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: sender_id.clone(),
                 expected_peer_sign_public: Some(recv_id.sign_public),
                 cc: CcConfig::default(),
@@ -2366,6 +3892,7 @@ mod tests {
                 role: Role::Receiver,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: recv_id.clone(),
                 expected_peer_sign_public: Some(sender_id.sign_public),
                 cc: CcConfig::default(),
@@ -2501,6 +4028,7 @@ mod tests {
                 role: Role::Sender,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: sender_id.clone(),
                 expected_peer_sign_public: Some(recv_id.sign_public),
                 cc: CcConfig::default(),
@@ -2519,6 +4047,7 @@ mod tests {
                 role: Role::Receiver,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: recv_id.clone(),
                 expected_peer_sign_public: Some(sender_id.sign_public),
                 cc: CcConfig::default(),
@@ -2633,6 +4162,7 @@ mod tests {
                 role: Role::Sender,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: sender_id.clone(),
                 expected_peer_sign_public: Some(recv_id.sign_public),
                 cc: CcConfig::default(),
@@ -2650,6 +4180,7 @@ mod tests {
                 role: Role::Receiver,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: recv_id.clone(),
                 expected_peer_sign_public: Some(sender_id.sign_public),
                 cc: CcConfig::default(),
@@ -2762,6 +4293,7 @@ mod tests {
                 role: Role::Sender,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: sender_id.clone(),
                 expected_peer_sign_public: Some(recv_id.sign_public),
                 cc: CcConfig::default(),
@@ -2779,6 +4311,7 @@ mod tests {
                 role: Role::Receiver,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: recv_id.clone(),
                 expected_peer_sign_public: Some(sender_id.sign_public),
                 cc: CcConfig::default(),
@@ -2928,6 +4461,7 @@ mod tests {
                     role: Role::Sender,
                     bind_addr: "127.0.0.1:0".to_string(),
                     advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                     identity: sender_id.clone(),
                     expected_peer_sign_public: Some(recv_id.sign_public),
                     cc: CcConfig::default(),
@@ -2947,6 +4481,7 @@ mod tests {
                     role: Role::Receiver,
                     bind_addr: "127.0.0.1:0".to_string(),
                     advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                     identity: recv_id.clone(),
                     expected_peer_sign_public: Some(sender_id.sign_public),
                     cc: CcConfig::default(),
@@ -2991,6 +4526,7 @@ mod tests {
                 role: Role::Sender,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: sender_id.clone(),
                 expected_peer_sign_public: Some(recv_id.sign_public),
                 cc: CcConfig::default(),
@@ -3008,6 +4544,7 @@ mod tests {
                 role: Role::Receiver,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: recv_id.clone(),
                 expected_peer_sign_public: Some(sender_id.sign_public),
                 cc: CcConfig::default(),
@@ -3164,6 +4701,7 @@ mod tests {
                 role: Role::Sender,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: sender_id.clone(),
                 expected_peer_sign_public: Some(recv_id.sign_public),
                 cc: CcConfig::default(),
@@ -3181,6 +4719,7 @@ mod tests {
                 role: Role::Receiver,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: recv_id.clone(),
                 expected_peer_sign_public: Some(sender_id.sign_public),
                 cc: CcConfig::default(),
@@ -3341,6 +4880,7 @@ mod tests {
                 role: Role::Sender,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: sender_id.clone(),
                 expected_peer_sign_public: Some(recv_id.sign_public),
                 cc: CcConfig::default(),
@@ -3358,6 +4898,7 @@ mod tests {
                 role: Role::Receiver,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: recv_id.clone(),
                 expected_peer_sign_public: Some(sender_id.sign_public),
                 cc: CcConfig::default(),
@@ -3457,6 +4998,7 @@ mod tests {
                 role: Role::Sender,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: sender_id.clone(),
                 expected_peer_sign_public: Some(recv_id.sign_public),
                 cc: CcConfig::default(),
@@ -3474,6 +5016,7 @@ mod tests {
                 role: Role::Receiver,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: recv_id.clone(),
                 expected_peer_sign_public: Some(sender_id.sign_public),
                 cc: CcConfig::default(),
@@ -3557,6 +5100,7 @@ mod tests {
                 role: Role::Sender,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: sender_id.clone(),
                 expected_peer_sign_public: Some(recv_id.sign_public),
                 cc: CcConfig::default(),
@@ -3574,6 +5118,7 @@ mod tests {
                 role: Role::Receiver,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: recv_id.clone(),
                 expected_peer_sign_public: Some(sender_id.sign_public),
                 cc: CcConfig::default(),
@@ -3708,6 +5253,7 @@ mod tests {
                 role: Role::Sender,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
                 identity: sender_id,
                 expected_peer_sign_public: None,
                 cc: CcConfig::default(),
@@ -3743,6 +5289,7 @@ mod tests {
                 stripe_data_shards: 3,
                 stripe_parity_shards: 0,
                 shard_in_stripe: idx,
+                prev_frame_total_stripes: 0,
                 shard_len: 1000,
                 payload: vec![idx; 1000],
             };
@@ -3771,7 +5318,13 @@ mod tests {
                     last_retransmit_us: 0,
                 },
             );
-            s.retransmit_cache.push_back((1, CachedFrameShards { shards }));
+            s.retransmit_cache.push_back((
+                1,
+                CachedFrameShards {
+                    created_us: 100_000,
+                    shards,
+                },
+            ));
 
             let nacks = [NackEntry {
                 frame_id: 1,
@@ -3789,5 +5342,610 @@ mod tests {
             assert!(s.urgent_shards.is_empty(), "duplicate NACK inside 1 RTT must be suppressed");
             assert_eq!(s.nack_retransmits, 1);
         }
+    }
+
+    #[test]
+    fn path_table_lan_beats_tailscale_and_late_hole_punch_never_hijacks() {
+        let lan: SocketAddr = "192.168.1.16:50000".parse().unwrap();
+        let tailscale: SocketAddr = "100.121.94.123:50000".parse().unwrap();
+        let tailscale_v6: SocketAddr = "[fd7a:115c:a1e0::1]:50000".parse().unwrap();
+        let wan: SocketAddr = "203.0.113.55:50000".parse().unwrap();
+
+        assert!(classify_peer_addr(lan).0 && !classify_peer_addr(lan).1);
+        assert!(!classify_peer_addr(tailscale).0 && classify_peer_addr(tailscale).1);
+        assert!(!classify_peer_addr(tailscale_v6).0 && classify_peer_addr(tailscale_v6).1);
+        assert!(!classify_peer_addr(wan).0 && !classify_peer_addr(wan).1);
+
+        let mut table = PathTable::default();
+        table.add_candidate(tailscale);
+        table.add_candidate(lan);
+        table.add_candidate(wan);
+
+        // LAN arrives first (t=5ms) and becomes active!
+        assert_eq!(table.on_rtt(lan, 6_500, 5_000), Some(lan));
+        assert_eq!(table.active_addr(), Some(lan));
+
+        // Late-arriving Tailscale hole-punch arrives at t=25ms -> MUST NEVER hijack active LAN!
+        assert_eq!(table.on_rx(tailscale, 25_000), None);
+        assert_eq!(table.on_rtt(tailscale, 18_000, 30_000), None);
+        assert_eq!(table.active_addr(), Some(lan), "Tailscale MUST NOT hijack active RFC1918 LAN!");
+
+        // Even a Wi-Fi scan jitter spike on LAN (srtt rises to 30ms while min_rtt=6.5ms) keeps LAN!
+        assert_eq!(table.on_rtt(lan, 55_000, 50_000), None);
+        assert_eq!(table.on_rtt(tailscale, 12_000, 600_000), None);
+        assert_eq!(table.active_addr(), Some(lan));
+
+        // Now test starting on Tailscale (e.g. LAN dropped during handshake), then roaming back to LAN!
+        let mut roam = PathTable::default();
+        roam.add_candidate(tailscale);
+        roam.add_candidate(lan);
+        assert_eq!(roam.on_rtt(tailscale, 30_000, 10_000), Some(tailscale));
+        assert_eq!(roam.active_addr(), Some(tailscale));
+        // 3s probe returns LAN RTT = 7ms -> MUST roam immediately back to LAN!
+        assert_eq!(roam.on_rtt(lan, 7_000, 3_010_000), Some(lan));
+        assert_eq!(roam.active_addr(), Some(lan));
+
+        // Failover: if LAN goes completely silent for >= 2.5s while Tailscale stays alive, fail over cleanly!
+        assert_eq!(roam.on_rtt(tailscale, 25_000, 5_700_000), Some(tailscale));
+        assert_eq!(roam.active_addr(), Some(tailscale));
+
+        // Same-tier hysteresis: two LAN paths (eth 1ms vs wifi 8ms) respect 500ms hold & >=3ms delta.
+        let lan2: SocketAddr = "192.168.1.99:50000".parse().unwrap();
+        let mut same = PathTable::default();
+        assert_eq!(same.on_rtt(lan, 8_000, 100_000), Some(lan));
+        // Unmeasured packet on lan2 must not hijack.
+        assert_eq!(same.on_rx(lan2, 110_000), None);
+        // Faster RTT on lan2 within 500ms hold must wait.
+        assert_eq!(same.on_rtt(lan2, 1_500, 200_000), None);
+        // After 500ms hold with 6.5ms improvement (>= 3ms), switches cleanly!
+        assert_eq!(same.on_rtt(lan2, 1_500, 700_000), Some(lan2));
+        assert_eq!(same.active_addr(), Some(lan2));
+    }
+
+    #[test]
+    fn sender_computes_handshake_rtt_and_sets_is_lan_before_frame_one() {
+        struct LanCheckCb {
+            connected: AtomicBool,
+            connected_is_lan: AtomicBool,
+            connected_rtt: AtomicU32,
+        }
+        impl EngineCallbacks for LanCheckCb {
+            fn on_state_changed(&self, state: TransportState, rtt_us: u32, is_lan: bool) {
+                if state == TransportState::Connected {
+                    self.connected_is_lan.store(is_lan, Ordering::SeqCst);
+                    self.connected_rtt.store(rtt_us, Ordering::SeqCst);
+                    self.connected.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let s_cb = Arc::new(LanCheckCb {
+            connected: AtomicBool::new(false),
+            connected_is_lan: AtomicBool::new(false),
+            connected_rtt: AtomicU32::new(0),
+        });
+        let r_cb = Arc::new(LanCheckCb {
+            connected: AtomicBool::new(false),
+            connected_is_lan: AtomicBool::new(false),
+            connected_rtt: AtomicU32::new(0),
+        });
+
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 150,
+                supports_hevc: true,
+                supports_yuv444: true,
+                supports_ltr: true,
+            },
+            s_cb.clone(),
+        )
+        .unwrap();
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
+                identity: recv_id.clone(),
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 150,
+                supports_hevc: true,
+                supports_yuv444: true,
+                supports_ltr: true,
+            },
+            r_cb.clone(),
+        )
+        .unwrap();
+
+        let offer = sender.sender_local_offer_json().unwrap();
+        let answer = receiver.receiver_connect_offer_json(&offer).unwrap();
+        sender.sender_accept_answer_json(&answer).unwrap();
+
+        let t0 = Instant::now();
+        while !(s_cb.connected.load(Ordering::SeqCst) && r_cb.connected.load(Ordering::SeqCst)) {
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // BEFORE sending frame #1, Sender MUST already report connectedIsLan=true and LAN fast-start bitrate!
+        assert!(
+            s_cb.connected_is_lan.load(Ordering::SeqCst),
+            "Sender MUST report connected_is_lan=true on LAN handshake!"
+        );
+        assert!(r_cb.connected_is_lan.load(Ordering::SeqCst));
+        let st = sender.stats().unwrap();
+        assert!(st.is_lan);
+        assert!(st.rtt_us > 0);
+        assert!(
+            st.target_bitrate_bps >= 16_000_000,
+            "Sender must LAN fast-start BEFORE frame #1, got {}",
+            st.target_bitrate_bps
+        );
+    }
+
+    #[test]
+    fn rx_loss_tracker_ignores_1_5_pct_wan_reordering_and_detects_real_drops() {
+        let mut tracker = RxLossTracker::default();
+        tracker.reset_at(1);
+
+        // Deliver 1000 packets with 1.5% out-of-order (swapped 3 packets ahead / 1.5ms apart)
+        // on a 36ms WAN link -> MUST report ZERO phantom loss!
+        let mut seqs: Vec<u64> = (2..=1001).collect();
+        for i in (10..990).step_by(65) {
+            seqs.swap(i, i + 3);
+        }
+        let mut total_lost = 0u32;
+        let mut total_recv = 0u32;
+        for (idx, seq) in seqs.into_iter().enumerate() {
+            let now_us = 100_000 + (idx as u64) * 400; // 2500 pkt/s (~25 Mbps)
+            tracker.on_packet(seq, now_us);
+            if idx % 37 == 36 {
+                let (l, r) = tracker.take_window(now_us, 36_000);
+                total_lost += l;
+                total_recv += r;
+            }
+        }
+        let (l, r) = tracker.take_window(100_000 + 1000 * 400 + 20_000, 36_000);
+        total_lost += l;
+        total_recv += r;
+        assert_eq!(total_lost, 0, "1.5% WAN OOO must NOT trigger phantom loss!");
+        assert_eq!(total_recv, 1000);
+
+        // Now drop 5 real packets (1010..1015) and advance > 16 packets & > 15ms: MUST detect exact 5 lost!
+        for seq in 1002..=1040u64 {
+            if (1010..1015).contains(&seq) {
+                continue;
+            }
+            let now_us = 1_000_000 + (seq - 1002) * 500;
+            tracker.on_packet(seq, now_us);
+        }
+        let (real_lost, real_recv) = tracker.take_window(1_050_000, 36_000);
+        assert_eq!(real_lost, 5, "real drops must be reported accurately");
+        assert_eq!(real_recv, 34);
+    }
+
+    #[test]
+    fn independent_recovery_frame_in_flight_is_not_cleared_by_subsequent_idr() {
+        let sender_id = IdentityKeys::generate();
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
+                identity: sender_id,
+                expected_peer_sign_public: None,
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 200,
+                supports_hevc: true,
+                supports_yuv444: true,
+                supports_ltr: true,
+            },
+            Arc::new(TestCallbacks::default()),
+        )
+        .unwrap();
+
+        {
+            let mut s = sender.shared.lock().unwrap();
+            s.state = TransportState::Connected;
+            // Peer absent so io_loop does not drain paced_shards during this structural check.
+        }
+        let idr1_meta = VideoFrameMeta {
+            frame_id: 0,
+            ref_frame_id: 0,
+            ltr_token: 1,
+            captured_us: 1_000,
+            width: 1920,
+            height: 1080,
+            codec: 2,
+            chroma: 0,
+            flags: FRAME_FLAG_KEY,
+            dirty_pct: 100,
+        };
+        let delta_meta = VideoFrameMeta {
+            flags: 0,
+            dirty_pct: 10,
+            ..idr1_meta
+        };
+        let fid1 = sender.send_video_frame(idr1_meta, &vec![0x11; 8000]).unwrap();
+        let fid2 = sender.send_video_frame(delta_meta, &vec![0x22; 4000]).unwrap();
+        let fid3 = sender.send_video_frame(idr1_meta, &vec![0x33; 8000]).unwrap();
+
+        let s = sender.shared.lock().unwrap();
+        let has_idr1 = s.paced_shards.iter().any(|q| q.shard.meta.frame_id == fid1);
+        let has_delta = s.paced_shards.iter().any(|q| q.shard.meta.frame_id == fid2);
+        let has_idr3 = s.paced_shards.iter().any(|q| q.shard.meta.frame_id == fid3);
+        assert!(has_idr1, "in-flight independent recovery frame #1 must NOT be cleared!");
+        assert!(!has_delta, "stale delta frame #2 should be dropped before new IDR");
+        assert!(has_idr3, "new IDR frame #3 must be queued");
+    }
+
+    #[test]
+    fn real_udp_stun_binding_discovery_appends_reflexive_endpoint() {
+        // Local mock RFC 5389 STUN server returning synthetic public IPv4 198.51.100.77:49152.
+        let stun_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        stun_srv.set_nonblocking(true).unwrap();
+        let stun_port = stun_srv.local_addr().unwrap().port();
+        let mock_public: SocketAddr = "198.51.100.77:49152".parse().unwrap();
+        let run = Arc::new(AtomicBool::new(true));
+        let run_c = run.clone();
+        let srv_handle = thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while run_c.load(Ordering::Relaxed) {
+                match stun_srv.recv_from(&mut buf) {
+                    Ok((n, src)) if n >= 20 && stun::is_stun_packet(&buf[..n]) => {
+                        let mut tx_id = [0u8; 12];
+                        tx_id.copy_from_slice(&buf[8..20]);
+                        let resp = stun::build_xor_mapped_response(&tx_id, mock_public);
+                        let _ = stun_srv.send_to(&resp, src);
+                    }
+                    _ => thread::sleep(Duration::from_millis(1)),
+                }
+            }
+        });
+
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: Some(format!("127.0.0.1:{stun_port}")),
+                identity: IdentityKeys::generate(),
+                expected_peer_sign_public: None,
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 150,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+            },
+            Arc::new(TestCallbacks::default()),
+        )
+        .unwrap();
+
+        let offer_json = sender.sender_local_offer_json().unwrap();
+        assert!(
+            offer_json.contains("198.51.100.77:49152"),
+            "offer JSON must include STUN-discovered reflexive endpoint, got: {offer_json}"
+        );
+
+        run.store(false, Ordering::SeqCst);
+        let _ = srv_handle.join();
+    }
+
+    #[test]
+    fn dual_stack_socket_handles_ipv4_and_ipv6_traffic() {
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let s_cb = Arc::new(TestCallbacks::default());
+        let r_cb = Arc::new(TestCallbacks::default());
+
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "0.0.0.0:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 150,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+            },
+            s_cb.clone(),
+        )
+        .unwrap();
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "0.0.0.0:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: recv_id.clone(),
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 150,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+            },
+            r_cb.clone(),
+        )
+        .unwrap();
+
+        let offer = sender.sender_local_offer_json().unwrap();
+        let answer = receiver.receiver_connect_offer_json(&offer).unwrap();
+        sender.sender_accept_answer_json(&answer).unwrap();
+
+        let t0 = Instant::now();
+        while !(s_cb.connected.load(Ordering::SeqCst) && r_cb.connected.load(Ordering::SeqCst)) {
+            assert!(t0.elapsed() < Duration::from_secs(2), "dual-stack handshake timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let data = vec![0x99u8; 16_000];
+        sender
+            .send_video_frame(
+                VideoFrameMeta {
+                    frame_id: 0,
+                    ref_frame_id: 0,
+                    ltr_token: 1,
+                    captured_us: 1_000,
+                    width: 1920,
+                    height: 1080,
+                    codec: 2,
+                    chroma: 0,
+                    flags: FRAME_FLAG_KEY,
+                    dirty_pct: 100,
+                },
+                &data,
+            )
+            .unwrap();
+        let w = Instant::now();
+        while r_cb.frames.lock().unwrap().is_empty() {
+            assert!(w.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(r_cb.frames.lock().unwrap()[0].1, data);
+    }
+
+    #[test]
+    fn constrained_5_5_mbps_wan_delivers_over_95_pct_frames_without_death_spiral() {
+        // Reproduces #14 Scenario 08 (5.5 Mbps constrained WAN uplink, 36ms RTT, 1.5% OOO):
+        // Previously collapsed to 2/603 frames (99.7% freeze!).
+        // Now must sustain steady 60fps delivery (>95% of encoded frames) with FEC <= 25% and zero freeze!
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                cc: CcConfig {
+                    initial_bitrate_bps: 6_000_000,
+                    min_bitrate_bps: 350_000,
+                    max_bitrate_bps: 25_000_000,
+                    max_queue_ms: 60.0,
+                },
+                handshake_timeout_ms: 2500,
+                frame_deadline_ms: 150,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
+                identity: recv_id.clone(),
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2500,
+                frame_deadline_ms: 150,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+
+        // Real UDP WAN shaper: 5.5 Mbps token-bucket uplink (sender->receiver), 36ms RTT (18ms one-way),
+        // 1.5% out-of-order jitter (1-2ms swap), 64KB router buffer (tail-drop on overflow).
+        let proxy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let sender_addr: SocketAddr = format!("127.0.0.1:{}", sender.local_port()).parse().unwrap();
+        let recv_addr: SocketAddr = format!("127.0.0.1:{}", receiver.local_port()).parse().unwrap();
+        let proxy_run = Arc::new(AtomicBool::new(true));
+        let pr = proxy_run.clone();
+        let proxy_handle = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut in_flight: Vec<(Instant, SocketAddr, Vec<u8>)> = Vec::new();
+            let mut uplink_busy_until = Instant::now();
+            let mut pkt_idx = 0u64;
+            let rate_bytes_per_sec = 5_500_000.0 / 8.0; // exact 5.5 Mbps
+            let max_router_q = Duration::from_millis(85);
+            while pr.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                for _ in 0..64 {
+                    match proxy.recv_from(&mut buf) {
+                        Ok((n, src)) => {
+                            let dst = if src == sender_addr { recv_addr } else { sender_addr };
+                            if src == sender_addr {
+                                pkt_idx += 1;
+                                let ser_us = ((n as f64) * 1_000_000.0 / rate_bytes_per_sec) as u64;
+                                let start_tx = uplink_busy_until.max(now);
+                                if start_tx.saturating_duration_since(now) > max_router_q {
+                                    // Router buffer overflow tail-drop!
+                                    continue;
+                                }
+                                uplink_busy_until = start_tx + Duration::from_micros(ser_us);
+                                // 18ms one-way propagation + occasional 1.5% 2ms OOO reorder.
+                                let extra_ooo = if pkt_idx % 67 == 0 { 2 } else { 0 };
+                                let deliver_at =
+                                    uplink_busy_until + Duration::from_millis(18 + extra_ooo);
+                                in_flight.push((deliver_at, dst, buf[..n].to_vec()));
+                            } else {
+                                // Return path: 18ms propagation.
+                                in_flight.push((
+                                    now + Duration::from_millis(18),
+                                    dst,
+                                    buf[..n].to_vec(),
+                                ));
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let now2 = Instant::now();
+                let mut i = 0usize;
+                while i < in_flight.len() {
+                    if in_flight[i].0 <= now2 {
+                        let (_, dst, pkt) = in_flight.swap_remove(i);
+                        let _ = proxy.send_to(&pkt, dst);
+                    } else {
+                        i += 1;
+                    }
+                }
+                thread::sleep(Duration::from_micros(300));
+            }
+        });
+
+        let raw_offer = sender.sender_local_offer_json().unwrap();
+        let proxied_offer = raw_offer.replace(
+            &format!("127.0.0.1:{}", sender.local_port()),
+            &format!("127.0.0.1:{proxy_port}"),
+        );
+        let raw_answer = receiver.receiver_connect_offer_json(&proxied_offer).unwrap();
+        let proxied_answer = raw_answer.replace(
+            &format!("127.0.0.1:{}", receiver.local_port()),
+            &format!("127.0.0.1:{proxy_port}"),
+        );
+        sender.sender_accept_answer_json(&proxied_answer).unwrap();
+
+        let t0 = Instant::now();
+        while !(sender_cb.connected.load(Ordering::SeqCst)
+            && recv_cb.connected.load(Ordering::SeqCst))
+        {
+            assert!(t0.elapsed() < Duration::from_secs(3), "WAN handshake timed out");
+            thread::sleep(Duration::from_millis(3));
+        }
+
+        // Simulate 120 frames at 60fps (~2.0s) adapting frame bytes to CC's target_bitrate_bps!
+        let mut sent_frames = 0u32;
+        let mut ltr_seq = 1u32;
+        let mut acked_count = 0usize;
+        for f in 0..120u32 {
+            let adv = sender.query_encoder_advice(40).unwrap();
+            assert!(
+                adv.fec_overhead_pct <= 25,
+                "FEC overhead must stay <= 25% on constrained WAN, got {}%",
+                adv.fec_overhead_pct
+            );
+            // Acknowledge decoded frames on receiver just like real VideoToolbox decode callback.
+            {
+                let frames = recv_cb.frames.lock().unwrap();
+                while acked_count < frames.len() {
+                    let m = frames[acked_count].0;
+                    let _ = receiver.notify_frame_decoded(m.frame_id, m.ltr_token, true);
+                    acked_count += 1;
+                }
+            }
+            if !adv.admit_frame && !adv.request_keyframe && !adv.request_ltr_refresh {
+                thread::sleep(Duration::from_millis(16));
+                continue;
+            }
+            let (flags, size, token) = if adv.request_keyframe || f == 0 {
+                ltr_seq += 1;
+                let sz = (adv.keyframe_budget_bytes as usize).clamp(32_000, 75_000);
+                (
+                    FRAME_FLAG_KEY | crate::protocol::FRAME_FLAG_LTR_MARK,
+                    sz,
+                    ltr_seq,
+                )
+            } else if adv.request_ltr_refresh {
+                let sz = ((adv.target_bitrate_bps as usize) / 8 / 30).clamp(8_000, 28_000);
+                (FRAME_FLAG_LTR_REFRESH, sz, adv.acked_ltr_token)
+            } else {
+                // Realistic 60fps P-frame sized to CC's target_bitrate_bps!
+                let sz = ((adv.target_bitrate_bps as usize) / 8 / 60).clamp(2_000, 14_000);
+                (0, sz, 0)
+            };
+            let payload = vec![(f & 0xff) as u8; size];
+            sender
+                .send_video_frame(
+                    VideoFrameMeta {
+                        frame_id: 0,
+                        ref_frame_id: 0,
+                        ltr_token: token,
+                        captured_us: f as u64 * 16_666,
+                        width: 1920,
+                        height: 1080,
+                        codec: 2,
+                        chroma: 0,
+                        flags,
+                        dirty_pct: 40,
+                    },
+                    &payload,
+                )
+                .unwrap();
+            sent_frames += 1;
+            thread::sleep(Duration::from_millis(16));
+        }
+
+        // Allow tail frames in 36ms WAN pipe to arrive.
+        thread::sleep(Duration::from_millis(250));
+        let delivered = recv_cb.frames.lock().unwrap().len() as u32;
+        let st = sender.stats().unwrap();
+        let ratio = (delivered as f64) / (sent_frames.max(1) as f64);
+
+        proxy_run.store(false, Ordering::SeqCst);
+        let _ = proxy_handle.join();
+
+        assert!(
+            sent_frames >= 90,
+            "5.5 Mbps WAN should admit steady 60fps without lockout: sent={sent_frames}"
+        );
+        assert!(
+            ratio >= 0.95,
+            "5.5 Mbps WAN must deliver >95% of frames without death spiral! delivered={delivered}/{sent_frames} ({:.1}%), target_bps={}, fec={}%",
+            ratio * 100.0,
+            st.target_bitrate_bps,
+            st.fec_overhead_pct
+        );
+        assert!(
+            st.fec_overhead_pct <= 25,
+            "FEC overhead exceeded 25%: {}%",
+            st.fec_overhead_pct
+        );
     }
 }

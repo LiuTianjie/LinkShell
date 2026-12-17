@@ -6,10 +6,12 @@ pub const MAX_FEC_DATA_SHARDS: usize = 64;
 pub const MAX_FEC_PARITY_SHARDS: usize = 16;
 
 /// GF(2^8) tables with primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11D).
+/// Uses compact 4-bit split tables (8 KiB total — L1d-resident & SIMD-friendly for NEON `vqtbl1q_u8` / SSSE3 `pshufb`).
 struct GfTables {
     exp: [u8; 512],
     log: [u8; 256],
-    mul: [[u8; 256]; 256],
+    split_lo: [[u8; 16]; 256],
+    split_hi: [[u8; 16]; 256],
 }
 
 fn gf() -> &'static GfTables {
@@ -30,20 +32,32 @@ fn gf() -> &'static GfTables {
         exp[510] = exp[0];
         exp[511] = exp[1];
 
-        let mut mul = [[0u8; 256]; 256];
+        let mut split_lo = [[0u8; 16]; 256];
+        let mut split_hi = [[0u8; 16]; 256];
         for a in 1..256usize {
-            for b in 1..256usize {
-                let sum = (log[a] as usize) + (log[b] as usize);
-                mul[a][b] = exp[sum];
+            let log_a = log[a] as usize;
+            for nibble in 1..16usize {
+                split_lo[a][nibble] = exp[log_a + (log[nibble] as usize)];
+                let hi_val = nibble << 4;
+                split_hi[a][nibble] = exp[log_a + (log[hi_val] as usize)];
             }
         }
-        GfTables { exp, log, mul }
+        GfTables {
+            exp,
+            log,
+            split_lo,
+            split_hi,
+        }
     })
 }
 
 #[inline]
 fn gf_mul(a: u8, b: u8) -> u8 {
-    gf().mul[a as usize][b as usize]
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let t = gf();
+    t.split_lo[a as usize][(b & 0x0f) as usize] ^ t.split_hi[a as usize][(b >> 4) as usize]
 }
 
 #[inline]
@@ -54,19 +68,135 @@ fn gf_inv(a: u8) -> u8 {
 }
 
 #[inline]
+fn xor_slice(dst: &mut [u8], src: &[u8]) {
+    let len = dst.len().min(src.len());
+    let d_chunks = dst[..len].chunks_exact_mut(8);
+    let s_chunks = src[..len].chunks_exact(8);
+    let d_rem_start = len - (len % 8);
+    for (d, s) in d_chunks.zip(s_chunks) {
+        let dv = u64::from_ne_bytes(d.try_into().unwrap());
+        let sv = u64::from_ne_bytes(s.try_into().unwrap());
+        d.copy_from_slice(&(dv ^ sv).to_ne_bytes());
+    }
+    for i in d_rem_start..len {
+        dst[i] ^= src[i];
+    }
+}
+
+#[inline]
+fn xor_mul_scalar_split(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
+    let len = dst.len().min(src.len());
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let s0 = src[i];
+        let s1 = src[i + 1];
+        let s2 = src[i + 2];
+        let s3 = src[i + 3];
+        let s4 = src[i + 4];
+        let s5 = src[i + 5];
+        let s6 = src[i + 6];
+        let s7 = src[i + 7];
+        dst[i] ^= lo[(s0 & 0x0f) as usize] ^ hi[(s0 >> 4) as usize];
+        dst[i + 1] ^= lo[(s1 & 0x0f) as usize] ^ hi[(s1 >> 4) as usize];
+        dst[i + 2] ^= lo[(s2 & 0x0f) as usize] ^ hi[(s2 >> 4) as usize];
+        dst[i + 3] ^= lo[(s3 & 0x0f) as usize] ^ hi[(s3 >> 4) as usize];
+        dst[i + 4] ^= lo[(s4 & 0x0f) as usize] ^ hi[(s4 >> 4) as usize];
+        dst[i + 5] ^= lo[(s5 & 0x0f) as usize] ^ hi[(s5 >> 4) as usize];
+        dst[i + 6] ^= lo[(s6 & 0x0f) as usize] ^ hi[(s6 >> 4) as usize];
+        dst[i + 7] ^= lo[(s7 & 0x0f) as usize] ^ hi[(s7 >> 4) as usize];
+        i += 8;
+    }
+    while i < len {
+        let s = src[i];
+        dst[i] ^= lo[(s & 0x0f) as usize] ^ hi[(s >> 4) as usize];
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn xor_mul_neon(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
+    use std::arch::aarch64::{
+        vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+    };
+    let len = dst.len().min(src.len());
+    let mut i = 0usize;
+    unsafe {
+        let tbl_lo = vld1q_u8(lo.as_ptr());
+        let tbl_hi = vld1q_u8(hi.as_ptr());
+        let mask_lo = vdupq_n_u8(0x0f);
+        while i + 16 <= len {
+            let s = vld1q_u8(src.as_ptr().add(i));
+            let d = vld1q_u8(dst.as_ptr().add(i));
+            let slo = vandq_u8(s, mask_lo);
+            let shi = vshrq_n_u8::<4>(s);
+            let plo = vqtbl1q_u8(tbl_lo, slo);
+            let phi = vqtbl1q_u8(tbl_hi, shi);
+            let res = veorq_u8(d, veorq_u8(plo, phi));
+            vst1q_u8(dst.as_mut_ptr().add(i), res);
+            i += 16;
+        }
+    }
+    if i < len {
+        xor_mul_scalar_split(&mut dst[i..len], &src[i..len], lo, hi);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn xor_mul_ssse3(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_epi16,
+        _mm_storeu_si128, _mm_xor_si128,
+    };
+    let len = dst.len().min(src.len());
+    let mut i = 0usize;
+    let tbl_lo = _mm_loadu_si128(lo.as_ptr().cast::<__m128i>());
+    let tbl_hi = _mm_loadu_si128(hi.as_ptr().cast::<__m128i>());
+    let mask_lo = _mm_set1_epi8(0x0f);
+    while i + 16 <= len {
+        let s = _mm_loadu_si128(src.as_ptr().add(i).cast::<__m128i>());
+        let d = _mm_loadu_si128(dst.as_ptr().add(i).cast::<__m128i>());
+        let slo = _mm_and_si128(s, mask_lo);
+        let shi = _mm_and_si128(_mm_srli_epi16::<4>(s), mask_lo);
+        let plo = _mm_shuffle_epi8(tbl_lo, slo);
+        let phi = _mm_shuffle_epi8(tbl_hi, shi);
+        let res = _mm_xor_si128(d, _mm_xor_si128(plo, phi));
+        _mm_storeu_si128(dst.as_mut_ptr().add(i).cast::<__m128i>(), res);
+        i += 16;
+    }
+    if i < len {
+        xor_mul_scalar_split(&mut dst[i..len], &src[i..len], lo, hi);
+    }
+}
+
+#[inline]
 fn xor_mul_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
     if coeff == 0 {
         return;
     }
     if coeff == 1 {
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-            *d ^= s;
-        }
+        xor_slice(dst, src);
         return;
     }
-    let row = &gf().mul[coeff as usize];
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d ^= row[s as usize];
+    let t = gf();
+    let lo = &t.split_lo[coeff as usize];
+    let hi = &t.split_hi[coeff as usize];
+    #[cfg(target_arch = "aarch64")]
+    {
+        xor_mul_neon(dst, src, lo, hi);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("ssse3") {
+            unsafe { xor_mul_ssse3(dst, src, lo, hi) };
+            return;
+        }
+        xor_mul_scalar_split(dst, src, lo, hi);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        xor_mul_scalar_split(dst, src, lo, hi);
     }
 }
 
@@ -110,12 +240,10 @@ pub fn rs_encode_parity(
 
     let mut parity = vec![vec![0u8; shard_len]; parity_count];
     if parity_count == 1 {
-        // Ultra-fast single-parity XOR path.
+        // Ultra-fast single-parity XOR path (64-bit word chunked).
         let dst = &mut parity[0];
         for src in data_shards {
-            for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                *d ^= s;
-            }
+            xor_slice(dst, src);
         }
         return Ok(parity);
     }
@@ -181,9 +309,7 @@ pub fn rs_reconstruct_data(
                 continue;
             }
             if let Some(src) = slot {
-                for (d, &s) in recovered.iter_mut().zip(src.iter()) {
-                    *d ^= s;
-                }
+                xor_slice(&mut recovered, src);
             }
         }
         shards[miss] = Some(recovered);
@@ -275,13 +401,14 @@ impl Default for AdaptiveFecPolicy {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_overhead_ratio: 0.30,
+            max_overhead_ratio: 0.25,
         }
     }
 }
 
 impl AdaptiveFecPolicy {
-    /// Returns the number of parity shards `m` (0..=MAX_FEC_PARITY_SHARDS) for a stripe of `k` data shards.
+    /// Returns the number of parity shards `m` (0..=MAX_FEC_PARITY_SHARDS) for a stripe of `k` data shards,
+    /// strictly enforcing `<= 25%` overhead (never 100% self-DDoS on small P-frames!).
     pub fn parity_shards_for(
         &self,
         k: usize,
@@ -289,28 +416,59 @@ impl AdaptiveFecPolicy {
         is_recovery_frame: bool,
         is_lan: bool,
     ) -> usize {
+        self.parity_shards_for_network(k, random_loss_rate, 0.0, is_recovery_frame, is_lan)
+    }
+
+    /// Congestion-aware adaptive FEC: scales smoothly up to `<= 25%` on random wireless loss,
+    /// and throttles back under true congestion loss so constrained links (e.g. 5.5 Mbps WAN)
+    /// spend bandwidth on video pixels rather than FEC self-DDoS.
+    pub fn parity_shards_for_network(
+        &self,
+        k: usize,
+        random_loss_rate: f32,
+        congestion_loss_rate: f32,
+        is_recovery_frame: bool,
+        is_lan: bool,
+    ) -> usize {
         if !self.enabled || k == 0 {
             return 0;
         }
+        let max_ratio = self.max_overhead_ratio.clamp(0.0, 0.25);
+        // Hard ceiling: NEVER exceed 25% parity overhead (e.g. k < 4 => 0 parity; NACK repairs tiny frames in 1 RTT).
+        let hard_cap = ((k as f32) * max_ratio).floor() as usize;
+        if hard_cap == 0 {
+            return 0;
+        }
+
+        // Under true router congestion, stop adding FEC to delta frames (NACK only!) and keep
+        // recovery-frame FEC <= 10% so a constrained WAN uplink never spirals into self-DDoS.
+        if congestion_loss_rate >= 0.02 {
+            if !is_recovery_frame {
+                return 0;
+            }
+            let cong_cap = ((k as f32) * 0.10).floor() as usize;
+            return cong_cap.min(hard_cap).min(MAX_FEC_PARITY_SHARDS);
+        }
+
         let loss = random_loss_rate.clamp(0.0, 0.5);
         // On a zero-loss LAN, keep P-frame overhead at exact 0% and add a single XOR guard
         // on recovery (IDR / LTR-refresh) frames when k >= 4 to immunize recovery against glitches.
         if loss < 0.002 {
             if is_recovery_frame && (!is_lan || k >= 4) {
-                return 1;
+                return 1usize.min(hard_cap);
             }
             return 0;
         }
 
         // Scale parity proportionally to random wireless loss (with burst headroom 2.5x),
-        // giving recovery frames (IDR / LTR-refresh) 1.5x stronger protection.
-        let boost = if is_recovery_frame { 1.5 } else { 1.0 };
-        let desired_ratio = (loss * 2.5 * boost).min(self.max_overhead_ratio);
+        // giving recovery frames (IDR / LTR-refresh) 1.4x stronger protection, strictly <= 25%.
+        let boost = if is_recovery_frame { 1.4 } else { 1.0 };
+        let desired_ratio = (loss * 2.5 * boost).min(max_ratio);
         let raw = ((k as f32) * desired_ratio).ceil() as usize;
-        let min_parity = if is_recovery_frame || loss >= 0.005 { 1 } else { 0 };
+        let min_parity = if is_recovery_frame || loss >= 0.008 { 1 } else { 0 };
         raw.max(min_parity)
+            .min(hard_cap)
             .min(MAX_FEC_PARITY_SHARDS)
-            .min(k.max(1))
     }
 }
 
@@ -428,5 +586,32 @@ mod tests {
             policy.parity_shards_for(20, 0.05, true, false)
                 >= policy.parity_shards_for(20, 0.05, false, false)
         );
+        // Overhead MUST NEVER exceed 25% (no 100% self-DDoS on 1-shard P-frames!).
+        for k in 1..=64usize {
+            let m = policy.parity_shards_for(k, 0.25, true, false);
+            assert!(
+                m * 4 <= k,
+                "FEC overhead exceeded 25% cap: k={k}, m={m}"
+            );
+        }
+        // Under real congestion loss, delta-frame FEC drops to 0% to prevent self-DDoS.
+        assert_eq!(policy.parity_shards_for_network(20, 0.05, 0.05, false, false), 0);
+        assert!(policy.parity_shards_for_network(20, 0.05, 0.05, true, false) <= 2);
+    }
+
+    #[test]
+    fn split_table_simd_matches_reference_gf256_for_all_coefficients() {
+        let mut src = Vec::with_capacity(259);
+        for i in 0..259usize {
+            src.push((i & 0xff) as u8);
+        }
+        for coeff in 0..=255u8 {
+            let mut got = vec![0x5au8; src.len()];
+            xor_mul_slice(&mut got, &src, coeff);
+            for (i, &b) in src.iter().enumerate() {
+                let expected = 0x5au8 ^ gf_mul(coeff, b);
+                assert_eq!(got[i], expected, "coeff={coeff} idx={i}");
+            }
+        }
     }
 }

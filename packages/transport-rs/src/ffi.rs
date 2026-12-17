@@ -37,6 +37,7 @@ pub struct LsTransportConfig {
     pub supports_hevc: u8,
     pub supports_yuv444: u8,
     pub supports_ltr: u8,
+    pub stun_servers: *const c_char,
 }
 
 #[repr(C)]
@@ -251,6 +252,7 @@ unsafe fn parse_config(role: Role, cfg_ptr: *const LsTransportConfig) -> EngineC
             role,
             bind_addr: "0.0.0.0:0".to_string(),
             advertised_ips: Vec::new(),
+            stun_servers: None,
             identity: IdentityKeys::generate(),
             expected_peer_sign_public: None,
             cc: default_cc,
@@ -309,10 +311,21 @@ unsafe fn parse_config(role: Role, cfg_ptr: *const LsTransportConfig) -> EngineC
         },
         max_queue_ms: default_cc.max_queue_ms,
     };
+    let stun_servers = if cfg.stun_servers.is_null() {
+        None
+    } else {
+        Some(
+            CStr::from_ptr(cfg.stun_servers)
+                .to_str()
+                .unwrap_or("")
+                .to_string(),
+        )
+    };
     EngineConfig {
         role,
         bind_addr,
         advertised_ips,
+        stun_servers,
         identity,
         expected_peer_sign_public,
         cc,
@@ -722,6 +735,25 @@ pub unsafe extern "C" fn ls_transport_get_stats(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ls_transport_active_peer_addr(
+    handle: *const LsTransport,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if handle.is_null() || out_buf.is_null() || out_cap == 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| match (*handle).engine.active_peer_addr() {
+        Some(addr) => write_c_string(&addr, out_buf, out_cap),
+        None => {
+            *out_buf = 0;
+            0
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ls_transport_destroy(handle: *mut LsTransport) {
     if handle.is_null() {
         return;
@@ -808,6 +840,7 @@ mod tests {
                 supports_hevc: 1,
                 supports_yuv444: 1,
                 supports_ltr: 1,
+                stun_servers: std::ptr::null(),
             };
             let r_cfg = LsTransportConfig {
                 identity: recv_id,
@@ -927,6 +960,12 @@ mod tests {
             assert_eq!(ls_transport_get_stats(sender, &mut stats), 0);
             assert!(stats.auth_rejects >= 1, "rogue spoofed packet must be rejected");
             assert_eq!(stats.frames_sent, 1);
+
+            let mut peer_buf = [0 as c_char; 128];
+            let peer_len = ls_transport_active_peer_addr(sender, peer_buf.as_mut_ptr(), peer_buf.len());
+            assert!(peer_len > 0);
+            let peer_str = CStr::from_ptr(peer_buf.as_ptr()).to_str().unwrap();
+            assert!(peer_str.starts_with("127.0.0.1:"), "unexpected peer addr: {peer_str}");
 
             ls_transport_destroy(sender);
             ls_transport_destroy(receiver);

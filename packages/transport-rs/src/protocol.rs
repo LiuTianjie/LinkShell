@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::crypto::{b64u_decode_32, b64u_decode_64, b64u_encode, MAX_PLAINTEXT_BYTES};
+use crate::crypto::{
+    b64u_decode_32, b64u_decode_64, b64u_encode, LAN_PLAINTEXT_BYTES, MAX_PLAINTEXT_BYTES,
+};
 use crate::fec::{rs_encode_parity, rs_reconstruct_data, MAX_FEC_DATA_SHARDS, MAX_FEC_PARITY_SHARDS};
 
 pub const PKT_HELLO: u8 = 0x01;
@@ -25,8 +27,12 @@ pub const RECOVERY_KEY_NEEDED: u8 = 3;
 
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const VIDEO_SHARD_HEADER_LEN: usize = 48;
-pub const SHARD_DATA_CHUNK: usize = MAX_PLAINTEXT_BYTES - VIDEO_SHARD_HEADER_LEN; // 1148 bytes
+pub const WAN_SHARD_DATA_CHUNK: usize = MAX_PLAINTEXT_BYTES - VIDEO_SHARD_HEADER_LEN; // 1148 bytes
+pub const LAN_SHARD_DATA_CHUNK: usize = LAN_PLAINTEXT_BYTES - VIDEO_SHARD_HEADER_LEN; // 1316 bytes
+pub const SHARD_DATA_CHUNK: usize = WAN_SHARD_DATA_CHUNK;
 pub const MAX_STRIPES_PER_FRAME: usize = 64;
+pub const MAX_REASM_PENDING_FRAMES: usize = 48;
+pub const MAX_REASM_COMPLETE_FRAMES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoFrameMeta {
@@ -64,6 +70,9 @@ pub struct VideoShard {
     pub stripe_data_shards: u8,
     pub stripe_parity_shards: u8,
     pub shard_in_stripe: u8,
+    /// Total stripes of the immediately preceding frame (`frame_id - 1`), 0 if unknown.
+    /// Packed into header byte 45 (previously reserved 0) for wire-compatible vanished-frame NACKs.
+    pub prev_frame_total_stripes: u8,
     pub shard_len: u16,
     pub payload: Vec<u8>,
 }
@@ -89,7 +98,7 @@ impl VideoShard {
         out.push(self.stripe_data_shards);
         out.push(self.stripe_parity_shards);
         out.push(self.shard_in_stripe);
-        out.push(0); // reserved
+        out.push(self.prev_frame_total_stripes);
         out.extend_from_slice(&self.shard_len.to_be_bytes());
         out.extend_from_slice(&self.payload);
     }
@@ -115,6 +124,7 @@ impl VideoShard {
         let stripe_data_shards = raw[42];
         let stripe_parity_shards = raw[43];
         let shard_in_stripe = raw[44];
+        let prev_frame_total_stripes = raw[45];
         let shard_len = u16::from_be_bytes([raw[46], raw[47]]);
         let payload = raw[48..].to_vec();
         if frame_id == 0
@@ -152,13 +162,15 @@ impl VideoShard {
             stripe_data_shards,
             stripe_parity_shards,
             shard_in_stripe,
+            prev_frame_total_stripes,
             shard_len,
             payload,
         })
     }
 }
 
-/// Splits an encoded Annex-B frame (up to 4 MiB) into 1..=64 RS-FEC-protected stripes.
+/// Splits an encoded Annex-B frame (up to 4 MiB) into 1..=64 RS-FEC-protected stripes
+/// using the default safe WAN/Tailscale shard chunk size (`SHARD_DATA_CHUNK`).
 pub fn fragment_video_frame<F>(
     meta: VideoFrameMeta,
     frame_data: &[u8],
@@ -168,10 +180,27 @@ pub fn fragment_video_frame<F>(
 where
     F: Fn(usize) -> usize,
 {
+    fragment_video_frame_ex(meta, frame_data, send_us, SHARD_DATA_CHUNK, 0, parity_for_stripe)
+}
+
+/// Splits an encoded Annex-B frame (up to 4 MiB) into 1..=64 RS-FEC-protected stripes
+/// with configurable dynamic PMTU chunk size (`WAN_SHARD_DATA_CHUNK` or `LAN_SHARD_DATA_CHUNK`).
+pub fn fragment_video_frame_ex<F>(
+    meta: VideoFrameMeta,
+    frame_data: &[u8],
+    send_us: u64,
+    max_shard_chunk: usize,
+    prev_frame_total_stripes: u8,
+    parity_for_stripe: F,
+) -> Option<Vec<VideoShard>>
+where
+    F: Fn(usize) -> usize,
+{
     if frame_data.is_empty() || frame_data.len() > MAX_FRAME_BYTES {
         return None;
     }
-    let total_data_shards = frame_data.len().div_ceil(SHARD_DATA_CHUNK);
+    let chunk_cap = max_shard_chunk.clamp(512, LAN_SHARD_DATA_CHUNK);
+    let total_data_shards = frame_data.len().div_ceil(chunk_cap);
     let total_stripes = total_data_shards.div_ceil(MAX_FEC_DATA_SHARDS);
     if total_stripes == 0 || total_stripes > MAX_STRIPES_PER_FRAME {
         return None;
@@ -186,12 +215,12 @@ where
         let k = shards_left.div_ceil(stripes_left).min(MAX_FEC_DATA_SHARDS);
         shards_left -= k;
 
-        let stripe_bytes_end = (byte_offset + k * SHARD_DATA_CHUNK).min(frame_data.len());
+        let stripe_bytes_end = (byte_offset + k * chunk_cap).min(frame_data.len());
         let stripe_slice = &frame_data[byte_offset..stripe_bytes_end];
         byte_offset = stripe_bytes_end;
 
         // Uniform shard length within this stripe (required by RS matrix math).
-        let shard_len = stripe_slice.len().div_ceil(k).clamp(1, SHARD_DATA_CHUNK);
+        let shard_len = stripe_slice.len().div_ceil(k).clamp(1, chunk_cap);
         let m = parity_for_stripe(k).min(MAX_FEC_PARITY_SHARDS);
 
         let mut data_bufs: Vec<Vec<u8>> = Vec::with_capacity(k);
@@ -221,6 +250,7 @@ where
                 stripe_data_shards: k as u8,
                 stripe_parity_shards: m as u8,
                 shard_in_stripe: idx as u8,
+                prev_frame_total_stripes,
                 shard_len: shard_len as u16,
                 payload,
             });
@@ -235,6 +265,7 @@ where
                 stripe_data_shards: k as u8,
                 stripe_parity_shards: m as u8,
                 shard_in_stripe: (k + p_idx) as u8,
+                prev_frame_total_stripes,
                 shard_len: shard_len as u16,
                 payload,
             });
@@ -248,6 +279,8 @@ pub struct AssembledFrame {
     pub meta: VideoFrameMeta,
     pub data: Vec<u8>,
     pub fec_recovered_shards: usize,
+    pub total_stripes: u8,
+    pub prev_frame_total_stripes: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,6 +370,7 @@ struct FrameAssembly {
     meta: VideoFrameMeta,
     frame_bytes: usize,
     total_stripes: usize,
+    prev_frame_total_stripes: u8,
     first_arrived_us: u64,
     last_arrived_us: u64,
     stripes: Vec<Option<StripeAssembly>>,
@@ -355,10 +389,9 @@ impl FrameAssembly {
         for stripe_opt in &self.stripes {
             let stripe = stripe_opt.as_ref()?;
             fec_recovered += stripe.fec_recovered;
-            // Exact byte slice of this stripe (all stripes except last are full k * SHARD_DATA_CHUNK
-            // or bounded by frame_bytes; wait: since each stripe's last shard may be zero-padded,
-            // compute exact byte count of this stripe).
-            let stripe_max = stripe.k * SHARD_DATA_CHUNK;
+            // Every non-final stripe carries exact `stripe.k * stripe.shard_len` bytes regardless
+            // of dynamic PMTU chunk size; the final stripe is bounded by `remaining`.
+            let stripe_max = stripe.k * stripe.shard_len;
             let stripe_actual = remaining.min(stripe_max);
             let mut stripe_rem = stripe_actual;
             for d in 0..stripe.k {
@@ -374,6 +407,8 @@ impl FrameAssembly {
             meta: self.meta,
             data,
             fec_recovered_shards: fec_recovered,
+            total_stripes: self.total_stripes as u8,
+            prev_frame_total_stripes: self.prev_frame_total_stripes,
         })
     }
 }
@@ -381,9 +416,11 @@ impl FrameAssembly {
 /// Bounded RS-FEC + NACK video frame reassembler with strict dependency & deadline enforcement.
 pub struct FrameReassembler {
     pending: BTreeMap<u32, FrameAssembly>,
-    complete: BTreeMap<u32, AssembledFrame>,
+    complete: BTreeMap<u32, (u64, AssembledFrame)>, // (completed_at_us, frame)
     last_released_frame: u32,
     needs_recovery: bool,
+    recovery_pending_notify: bool,
+    last_recovery_req_us: u64,
     frame_deadline_us: u64,
     complete_gap_since_us: Option<u64>,
     last_gap_nack_us: u64,
@@ -398,12 +435,53 @@ impl FrameReassembler {
             complete: BTreeMap::new(),
             last_released_frame: 0,
             needs_recovery: true,
+            recovery_pending_notify: false,
+            last_recovery_req_us: 0,
             frame_deadline_us: (frame_deadline_ms.clamp(40, 1000) as u64) * 1000,
             complete_gap_since_us: None,
             last_gap_nack_us: 0,
             total_fec_recovered: 0,
             total_expired: 0,
         }
+    }
+
+    pub fn needs_recovery(&self) -> bool {
+        self.needs_recovery
+    }
+
+    /// Periodic + immediate recovery request gate.
+    /// Guarantees `PKT_RECOVERY_REQ` is emitted immediately whenever `on_shard` or expiry sets
+    /// `needs_recovery`, AND resent every `max(2*srtt, 150ms)` while `needs_recovery == true`
+    /// so a lost recovery request or lost recovery frame can NEVER permanently freeze video.
+    pub fn should_send_recovery_req(
+        &mut self,
+        now_us: u64,
+        srtt_us: u32,
+        connected_since_us: u64,
+    ) -> bool {
+        if !self.needs_recovery {
+            return false;
+        }
+        if self.recovery_pending_notify {
+            self.recovery_pending_notify = false;
+            self.last_recovery_req_us = now_us;
+            return true;
+        }
+        let interval_us = (srtt_us as u64).saturating_mul(2).clamp(150_000, 600_000);
+        if self.last_released_frame == 0 && self.last_recovery_req_us == 0 {
+            if now_us.saturating_sub(connected_since_us) < interval_us.max(200_000) {
+                return false;
+            }
+            self.last_recovery_req_us = now_us;
+            return true;
+        }
+        if self.last_recovery_req_us == 0
+            || now_us.saturating_sub(self.last_recovery_req_us) >= interval_us
+        {
+            self.last_recovery_req_us = now_us;
+            return true;
+        }
+        false
     }
 
     pub fn on_shard(&mut self, shard: VideoShard, now_us: u64) -> Option<AssembledFrame> {
@@ -419,11 +497,16 @@ impl FrameReassembler {
         }
 
         if !self.pending.contains_key(&fid) {
-            // Bound buffered incomplete frames to 12 to prevent memory bloat under burst loss.
-            while self.pending.len() >= 12 {
+            // Bound buffered incomplete frames (48 = 400 ms at 120 fps) to prevent memory bloat
+            // while never evicting frames prematurely ahead of `frame_deadline_us`.
+            while self.pending.len() >= MAX_REASM_PENDING_FRAMES {
                 if let Some((&oldest, _)) = self.pending.iter().next() {
                     self.pending.remove(&oldest);
                     self.total_expired += 1;
+                    if oldest > self.last_released_frame {
+                        self.needs_recovery = true;
+                        self.recovery_pending_notify = true;
+                    }
                 } else {
                     break;
                 }
@@ -434,6 +517,7 @@ impl FrameReassembler {
                     meta: shard.meta,
                     frame_bytes: shard.frame_bytes as usize,
                     total_stripes: shard.total_stripes as usize,
+                    prev_frame_total_stripes: shard.prev_frame_total_stripes,
                     first_arrived_us: now_us,
                     last_arrived_us: now_us,
                     stripes: (0..shard.total_stripes).map(|_| None).collect(),
@@ -448,6 +532,9 @@ impl FrameReassembler {
             || entry.total_stripes != (shard.total_stripes as usize)
         {
             return None;
+        }
+        if entry.prev_frame_total_stripes == 0 && shard.prev_frame_total_stripes > 0 {
+            entry.prev_frame_total_stripes = shard.prev_frame_total_stripes;
         }
         entry.last_arrived_us = now_us;
         let s_idx = shard.stripe_id as usize;
@@ -465,17 +552,19 @@ impl FrameReassembler {
         if let Some(assembled) = entry.assemble_if_complete() {
             self.total_fec_recovered += assembled.fec_recovered_shards as u64;
             self.pending.remove(&fid);
-            // Bound complete buffer to prevent unbounded memory growth if an earlier frame vanished.
-            while self.complete.len() >= 16 {
+            // Bound complete buffer (64 = 533 ms at 120 fps); if an eviction forces recovery,
+            // IMMEDIATELY arm `recovery_pending_notify` so `PKT_RECOVERY_REQ` is never skipped!
+            while self.complete.len() >= MAX_REASM_COMPLETE_FRAMES {
                 if let Some((&oldest, _)) = self.complete.iter().next() {
                     self.complete.remove(&oldest);
                     self.total_expired += 1;
                     self.needs_recovery = true;
+                    self.recovery_pending_notify = true;
                 } else {
                     break;
                 }
             }
-            self.complete.insert(fid, assembled);
+            self.complete.insert(fid, (now_us, assembled));
             let ready = self.take_ready();
             if ready.is_none() && !self.complete.is_empty() && !self.needs_recovery {
                 self.complete_gap_since_us.get_or_insert(now_us);
@@ -492,7 +581,7 @@ impl FrameReassembler {
             .complete
             .iter()
             .rev()
-            .find(|(_, f)| f.meta.is_independent())
+            .find(|(_, (_, f))| f.meta.is_independent())
             .map(|(&id, _)| id);
 
         let chosen_id = if let Some(indep_id) = latest_indep {
@@ -503,13 +592,17 @@ impl FrameReassembler {
             // Look for the next delta frame whose reference matches `last_released_frame`.
             self.complete
                 .iter()
-                .find(|(&id, f)| id > self.last_released_frame && f.meta.ref_frame_id == self.last_released_frame)
+                .find(|(&id, (_, f))| {
+                    id > self.last_released_frame && f.meta.ref_frame_id == self.last_released_frame
+                })
                 .map(|(&id, _)| id)
         }?;
 
-        let frame = self.complete.remove(&chosen_id)?;
+        let (_, frame) = self.complete.remove(&chosen_id)?;
         self.last_released_frame = chosen_id;
         self.needs_recovery = false;
+        self.recovery_pending_notify = false;
+        self.last_recovery_req_us = 0;
         self.pending.retain(|&id, _| id > chosen_id);
         self.complete.retain(|&id, _| id > chosen_id);
         if self.complete.is_empty() {
@@ -524,6 +617,11 @@ impl FrameReassembler {
     pub fn collect_nacks_and_expire(&mut self, now_us: u64, rtt_us: u32) -> (Vec<NackEntry>, bool) {
         let mut nacks = Vec::new();
         let mut expired_any = false;
+        if self.recovery_pending_notify {
+            self.recovery_pending_notify = false;
+            expired_any = true;
+        }
+
         let highest_seen = self
             .pending
             .keys()
@@ -536,17 +634,29 @@ impl FrameReassembler {
         // Wait at least 2*RTT (clamped 8-35 ms) of silence before assuming tail/unseen stripes dropped,
         // so normal Wi-Fi aggregation jitter and multi-stripe pacing never trigger premature u64::MAX NACKs.
         let tail_quiet_us = (rtt_us as u64).saturating_mul(2).clamp(8_000, 35_000);
+        // Scale effective deadlines cleanly with SRTT so constrained WAN links never expire valid recovery frames!
+        let delta_limit = self
+            .frame_deadline_us
+            .max((rtt_us as u64).saturating_mul(2).saturating_add(40_000));
+        let indep_limit = (self.frame_deadline_us * 3)
+            .max((rtt_us as u64).saturating_mul(3).saturating_add(120_000))
+            .max(450_000);
         let mut to_remove = Vec::new();
 
         for (&fid, assembly) in self.pending.iter_mut() {
             let age = now_us.saturating_sub(assembly.first_arrived_us);
             let limit = if assembly.meta.is_independent() {
-                (self.frame_deadline_us * 3).max(400_000)
+                indep_limit
             } else {
-                self.frame_deadline_us
+                delta_limit
             };
             if age > limit {
                 to_remove.push(fid);
+                continue;
+            }
+            // While waiting for recovery, don't waste NACK bandwidth on useless delta frames;
+            // still NACK in-flight independent recovery frames aggressively!
+            if self.needs_recovery && !assembly.meta.is_independent() {
                 continue;
             }
             let newer_frame_started = highest_seen > fid;
@@ -565,13 +675,15 @@ impl FrameReassembler {
             let mut emitted_for_frame = false;
             for (s_idx, stripe_opt) in assembly.stripes.iter().enumerate() {
                 let mask = match stripe_opt {
-                    Some(stripe) => stripe.missing_data_mask(nack_tail || s_idx < highest_arrived_stripe),
+                    Some(stripe) => {
+                        stripe.missing_data_mask(nack_tail || s_idx < highest_arrived_stripe)
+                    }
                     // Entire stripe missing: NACK only when a later stripe already arrived,
                     // a newer frame started, or the quiet tail timeout elapsed.
                     None if s_idx < highest_arrived_stripe || nack_tail => u64::MAX,
                     None => 0,
                 };
-                if mask != 0 && nacks.len() < 12 {
+                if mask != 0 && nacks.len() < 16 {
                     nacks.push(NackEntry {
                         frame_id: fid,
                         stripe_id: s_idx as u8,
@@ -591,31 +703,63 @@ impl FrameReassembler {
             expired_any = true;
         }
 
-        // Detect completely vanished predecessor frames (e.g. a 1-shard P-frame dropped whole on wire):
-        // newer frames sit in `self.complete`, `self.pending` has no entry for `missing_fid`, so without
-        // explicit gap detection we would neither NACK nor trigger LTR recovery.
-        if !self.needs_recovery && !self.complete.is_empty() {
-            if let Some((&_earliest_id, earliest)) = self.complete.iter().next() {
-                if !earliest.meta.is_independent() && earliest.meta.ref_frame_id > self.last_released_frame {
+        // Time-bound `complete` buffer too: drop stale undeliverable non-independent frames past deadline.
+        if !self.complete.is_empty() {
+            let before = self.complete.len();
+            self.complete.retain(|_, (completed_at, frame)| {
+                frame.meta.is_independent()
+                    || now_us.saturating_sub(*completed_at) <= delta_limit.saturating_mul(2)
+            });
+            if self.complete.len() < before {
+                self.total_expired += (before - self.complete.len()) as u64;
+                expired_any = true;
+            }
+        }
+
+        // Detect completely vanished predecessor frames (e.g. a 1-shard or multi-stripe P-frame dropped whole):
+        // newer frames sit in `self.complete`, `self.pending` has no entry for `missing_fid`.
+        if !self.complete.is_empty() {
+            if let Some((&_earliest_id, (_, earliest))) = self.complete.iter().next() {
+                if !earliest.meta.is_independent()
+                    && earliest.meta.ref_frame_id > self.last_released_frame
+                {
                     let missing_fid = self.last_released_frame.saturating_add(1);
                     if !self.pending.contains_key(&missing_fid) {
-                        let gap_since = *self.complete_gap_since_us.get_or_insert(now_us);
-                        if now_us.saturating_sub(gap_since) > self.frame_deadline_us {
-                            self.complete.clear();
+                        if self.needs_recovery {
+                            // Unusable delta frames waiting behind an already-broken chain: clear cleanly.
+                            self.complete.retain(|_, (_, f)| f.meta.is_independent());
                             self.complete_gap_since_us = None;
                             self.last_gap_nack_us = 0;
-                            self.total_expired += 1;
-                            expired_any = true;
-                        } else if now_us.saturating_sub(self.last_gap_nack_us) >= nack_interval_us
-                            && nacks.len() < 12
-                        {
-                            // Request stripe 0 (and stripe 1 if room) for the vanished predecessor.
-                            nacks.push(NackEntry {
-                                frame_id: missing_fid,
-                                stripe_id: 0,
-                                missing_mask: u64::MAX,
-                            });
-                            self.last_gap_nack_us = now_us;
+                        } else {
+                            let gap_since = *self.complete_gap_since_us.get_or_insert(now_us);
+                            if now_us.saturating_sub(gap_since) > delta_limit {
+                                self.complete.clear();
+                                self.complete_gap_since_us = None;
+                                self.last_gap_nack_us = 0;
+                                self.total_expired += 1;
+                                expired_any = true;
+                            } else if now_us.saturating_sub(self.last_gap_nack_us)
+                                >= nack_interval_us
+                                && nacks.len() < 16
+                            {
+                                // NACK stripes 0..min(3, prev_total) cleanly in a single RTT.
+                                let est_stripes = if earliest.prev_frame_total_stripes > 0 {
+                                    (earliest.prev_frame_total_stripes as usize).min(3)
+                                } else {
+                                    (earliest.total_stripes as usize).clamp(1, 3)
+                                };
+                                for stripe_id in 0..est_stripes {
+                                    if nacks.len() >= 16 {
+                                        break;
+                                    }
+                                    nacks.push(NackEntry {
+                                        frame_id: missing_fid,
+                                        stripe_id: stripe_id as u8,
+                                        missing_mask: u64::MAX,
+                                    });
+                                }
+                                self.last_gap_nack_us = now_us;
+                            }
                         }
                     }
                 }
@@ -627,12 +771,14 @@ impl FrameReassembler {
 
         if expired_any {
             self.needs_recovery = true;
+            self.last_recovery_req_us = now_us;
         }
         (nacks, expired_any)
     }
 
     pub fn mark_decode_error(&mut self) {
         self.needs_recovery = true;
+        self.recovery_pending_notify = true;
         self.complete.clear();
         self.complete_gap_since_us = None;
         self.last_gap_nack_us = 0;
@@ -643,6 +789,8 @@ impl FrameReassembler {
         self.complete.clear();
         self.last_released_frame = 0;
         self.needs_recovery = true;
+        self.recovery_pending_notify = false;
+        self.last_recovery_req_us = 0;
         self.complete_gap_since_us = None;
         self.last_gap_nack_us = 0;
     }
@@ -658,6 +806,7 @@ pub struct LtrRecoveryTracker {
     pending_keyframe: bool,
     pending_ltr_refresh: bool,
     last_recovery_sent_frame: u32,
+    last_recovery_sent_us: u64,
     pub ltr_recoveries: u64,
     pub keyframe_recoveries: u64,
 }
@@ -672,6 +821,10 @@ impl LtrRecoveryTracker {
     }
 
     pub fn on_frame_encoded(&mut self, frame_id: u32, meta: &VideoFrameMeta) {
+        self.on_frame_encoded_at(frame_id, meta, 0);
+    }
+
+    pub fn on_frame_encoded_at(&mut self, frame_id: u32, meta: &VideoFrameMeta, now_us: u64) {
         if (meta.flags & FRAME_FLAG_LTR_MARK) != 0 {
             self.pending_tokens.push_back((frame_id, meta.ltr_token));
             while self.pending_tokens.len() > 64 {
@@ -682,10 +835,12 @@ impl LtrRecoveryTracker {
             self.pending_keyframe = false;
             self.pending_ltr_refresh = false;
             self.last_recovery_sent_frame = frame_id;
+            self.last_recovery_sent_us = now_us;
             self.keyframe_recoveries += 1;
         } else if meta.is_ltr_refresh() {
             self.pending_ltr_refresh = false;
             self.last_recovery_sent_frame = frame_id;
+            self.last_recovery_sent_us = now_us;
             self.ltr_recoveries += 1;
         }
     }
@@ -708,16 +863,41 @@ impl LtrRecoveryTracker {
 
     /// Receiver requests recovery due to expired unrecoverable loss or decode error.
     pub fn on_recovery_request(&mut self, last_good_frame: u32, last_good_ltr: u32, reason: u8) {
+        self.on_recovery_request_at(last_good_frame, last_good_ltr, reason, u64::MAX, 0);
+    }
+
+    /// Time-bounded recovery request handler: suppresses duplicate requests ONLY during the
+    /// in-flight cooldown window `max(2*srtt, 120ms)` since the last recovery frame TX, so a
+    /// dropped IDR or LTR-refresh frame ALWAYS recovers cleanly instead of deadlocking forever.
+    pub fn on_recovery_request_at(
+        &mut self,
+        last_good_frame: u32,
+        last_good_ltr: u32,
+        reason: u8,
+        now_us: u64,
+        srtt_us: u32,
+    ) {
+        let cooldown_us = (srtt_us as u64).saturating_mul(2).clamp(120_000, 600_000);
+        let in_flight_cooldown = self.last_recovery_sent_frame > last_good_frame
+            && self.last_recovery_sent_us > 0
+            && now_us < u64::MAX
+            && now_us.saturating_sub(self.last_recovery_sent_us) < cooldown_us;
+
         // Hardware decode error or explicit keyframe request invalidates the receiver DPB
         // (e.g., VideoToolbox/MF decoder reset), so an LTR-P frame cannot be decoded — force a true IDR!
         if reason == RECOVERY_KEY_NEEDED || reason == RECOVERY_DECODE_ERR {
+            if in_flight_cooldown && self.confirmed_ltr_token.is_none() {
+                return;
+            }
             self.confirmed_ltr_token = None;
             self.pending_keyframe = true;
             self.pending_ltr_refresh = false;
             return;
         }
-        // Ignore stale wire-expiry requests that predate a recovery frame already sent.
-        if self.last_recovery_sent_frame > last_good_frame {
+
+        // Suppress duplicate wire-expiry requests ONLY while the previously emitted recovery frame
+        // is still within its in-flight cooldown window; once elapsed, recover even if it was lost!
+        if in_flight_cooldown {
             return;
         }
         if self.supports_ltr && last_good_ltr > 0 {
@@ -736,6 +916,7 @@ impl LtrRecoveryTracker {
         self.pending_tokens.clear();
         self.pending_keyframe = true;
         self.pending_ltr_refresh = false;
+        self.last_recovery_sent_us = 0;
     }
 
     pub fn advice(&self) -> (bool, bool, Option<u32>) {
@@ -1672,5 +1853,186 @@ mod tests {
         assert!(fragment_video_frame(meta, &[], 0, |_| 0).is_none());
         let huge = vec![0u8; MAX_FRAME_BYTES + 1];
         assert!(fragment_video_frame(meta, &huge, 0, |_| 0).is_none());
+    }
+
+    #[test]
+    fn lan_pmtu_dynamic_chunk_roundtrips_all_boundaries() {
+        let sizes = [
+            1usize,
+            LAN_SHARD_DATA_CHUNK - 1,
+            LAN_SHARD_DATA_CHUNK,
+            LAN_SHARD_DATA_CHUNK + 1,
+            64 * LAN_SHARD_DATA_CHUNK - 1,
+            64 * LAN_SHARD_DATA_CHUNK,
+            64 * LAN_SHARD_DATA_CHUNK + 1,
+            350_000,
+        ];
+        for (idx, &size) in sizes.iter().enumerate() {
+            let payload: Vec<u8> = (0..size).map(|i| ((i * 131 + idx) & 0xff) as u8).collect();
+            let meta = VideoFrameMeta {
+                frame_id: (idx + 1) as u32,
+                ref_frame_id: 0,
+                ltr_token: 0,
+                captured_us: 1000,
+                width: 2560,
+                height: 1440,
+                codec: 2,
+                chroma: 1,
+                flags: FRAME_FLAG_KEY,
+                dirty_pct: 100,
+            };
+            let shards =
+                fragment_video_frame_ex(meta, &payload, 2000, LAN_SHARD_DATA_CHUNK, 3, |_| 1)
+                    .unwrap();
+            assert_eq!(shards[0].prev_frame_total_stripes, 3);
+            let mut reassembler = FrameReassembler::new(200);
+            let mut got = None;
+            let mut wire = Vec::new();
+            for sh in shards {
+                sh.encode(&mut wire);
+                let dec = VideoShard::decode(&wire).unwrap();
+                assert_eq!(dec.prev_frame_total_stripes, 3);
+                if let Some(f) = reassembler.on_shard(dec, 2100) {
+                    got = Some(f);
+                }
+            }
+            let frame = got.expect("LAN PMTU frame must reassemble");
+            assert_eq!(frame.data, payload);
+        }
+    }
+
+    #[test]
+    fn deadlock1_120fps_complete_overflow_immediately_requests_recovery_and_retries() {
+        // Reproduces exact 120fps Deadlock #1 from #7 P0-1: frame 2 drops whole while frames 3..80
+        // arrive rapidly (8.3ms apart). Even if complete buffer fills and evicts, recovery MUST
+        // be triggered immediately AND resent periodically until recovered!
+        let mut reassembler = FrameReassembler::new(150);
+        let make_meta = |fid: u32, ref_id: u32, flags: u8| VideoFrameMeta {
+            frame_id: fid,
+            ref_frame_id: ref_id,
+            ltr_token: 0,
+            captured_us: fid as u64 * 8_333,
+            width: 2560,
+            height: 1440,
+            codec: 2,
+            chroma: 1,
+            flags,
+            dirty_pct: 20,
+        };
+
+        // Frame 1 (IDR) released.
+        let s1 = fragment_video_frame(make_meta(1, 0, FRAME_FLAG_KEY), &[1u8; 400], 1_000, |_| 0).unwrap();
+        assert_eq!(reassembler.on_shard(s1[0].clone(), 1_000).unwrap().meta.frame_id, 1);
+
+        // Frame 2 drops whole. Feed 70 consecutive delta frames (exceeds MAX_REASM_COMPLETE_FRAMES=64)
+        // in under 100ms (faster than frame_deadline_us=150ms!).
+        for fid in 3..=72u32 {
+            let t = 1_000 + (fid as u64 - 1) * 1_000;
+            let sh = fragment_video_frame(make_meta(fid, fid - 1, 0), &[fid as u8; 400], t, |_| 0).unwrap();
+            assert!(reassembler.on_shard(sh[0].clone(), t).is_none());
+        }
+        assert!(reassembler.needs_recovery());
+
+        // Previously `collect_nacks_and_expire` returned `expired_any == false` FOREVER!
+        // Now it MUST immediately report `expired_any == true`!
+        let (_, expired_now) = reassembler.collect_nacks_and_expire(75_000, 10_000);
+        assert!(expired_now, "complete-buffer overflow MUST immediately trigger PKT_RECOVERY_REQ");
+
+        // And while still unrecovered, periodic resend fires after max(2*srtt, 150ms).
+        assert!(!reassembler.should_send_recovery_req(100_000, 10_000, 0));
+        assert!(
+            reassembler.should_send_recovery_req(230_000, 10_000, 0),
+            "periodic PKT_RECOVERY_REQ must fire every max(2*srtt, 150ms)"
+        );
+
+        // Fresh IDR clears recovery cleanly.
+        let idr = fragment_video_frame(make_meta(73, 0, FRAME_FLAG_KEY), &[0xaa; 500], 240_000, |_| 0).unwrap();
+        let recovered = reassembler.on_shard(idr[0].clone(), 240_000).unwrap();
+        assert_eq!(recovered.meta.frame_id, 73);
+        assert!(!reassembler.needs_recovery());
+    }
+
+    #[test]
+    fn deadlock2_lost_idr_recovers_after_time_based_cooldown() {
+        // Reproduces exact Deadlock #2 from #7 P0-2: Sender emits recovery frame R=10,
+        // which itself drops on Wi-Fi. Receiver's last_good=5 < 10.
+        let mut ltr = LtrRecoveryTracker::new(true);
+        let idr1 = VideoFrameMeta {
+            frame_id: 1,
+            ref_frame_id: 0,
+            ltr_token: 100,
+            captured_us: 0,
+            width: 1920,
+            height: 1080,
+            codec: 2,
+            chroma: 0,
+            flags: FRAME_FLAG_KEY | FRAME_FLAG_LTR_MARK,
+            dirty_pct: 100,
+        };
+        ltr.on_frame_encoded_at(1, &idr1, 10_000);
+        ltr.on_frame_decoded_ack(5, 100);
+
+        // Sender emits LTR-refresh frame R=10 at t=100ms, which DROPS on Wi-Fi!
+        let ltr_refresh = VideoFrameMeta {
+            frame_id: 10,
+            ref_frame_id: 0,
+            ltr_token: 100,
+            captured_us: 100_000,
+            width: 1920,
+            height: 1080,
+            codec: 2,
+            chroma: 0,
+            flags: FRAME_FLAG_LTR_REFRESH,
+            dirty_pct: 50,
+        };
+        ltr.on_frame_encoded_at(10, &ltr_refresh, 100_000);
+        assert_eq!(ltr.advice(), (false, false, Some(100)));
+
+        // Inside cooldown (srtt=20ms -> cooldown=max(40ms, 120ms)=120ms): t=150ms is suppressed (anti-storm).
+        ltr.on_recovery_request_at(5, 100, RECOVERY_EXPIRED, 150_000, 20_000);
+        assert_eq!(ltr.advice(), (false, false, Some(100)), "must suppress duplicate inside cooldown");
+
+        // After cooldown (t=225ms >= 100ms + 120ms): MUST accept and trigger fresh recovery!
+        ltr.on_recovery_request_at(5, 100, RECOVERY_EXPIRED, 225_000, 20_000);
+        assert_eq!(ltr.advice(), (false, true, Some(100)), "lost recovery frame MUST recover after cooldown");
+
+        // Also test lost initial IDR #1 (last_good=0 < 1, no confirmed LTR)!
+        let mut ltr_init = LtrRecoveryTracker::new(true);
+        ltr_init.on_frame_encoded_at(1, &idr1, 10_000);
+        assert_eq!(ltr_init.advice().0, false);
+        ltr_init.on_recovery_request_at(0, 0, RECOVERY_EXPIRED, 80_000, 10_000);
+        assert_eq!(ltr_init.advice().0, false, "suppressed inside 120ms cooldown");
+        ltr_init.on_recovery_request_at(0, 0, RECOVERY_EXPIRED, 135_000, 10_000);
+        assert_eq!(ltr_init.advice().0, true, "dropped initial IDR #1 MUST recover cleanly!");
+    }
+
+    #[test]
+    fn vanished_multistripe_predecessor_nacks_up_to_three_stripes() {
+        let mut reassembler = FrameReassembler::new(150);
+        let make_meta = |fid: u32, ref_id: u32, flags: u8| VideoFrameMeta {
+            frame_id: fid,
+            ref_frame_id: ref_id,
+            ltr_token: 0,
+            captured_us: fid as u64 * 16_000,
+            width: 2560,
+            height: 1440,
+            codec: 2,
+            chroma: 0,
+            flags,
+            dirty_pct: 50,
+        };
+        let s1 = fragment_video_frame(make_meta(1, 0, FRAME_FLAG_KEY), &[1u8; 400], 1_000, |_| 0).unwrap();
+        assert_eq!(reassembler.on_shard(s1[0].clone(), 1_000).unwrap().meta.frame_id, 1);
+
+        // Frame 2 had 5 stripes and completely vanished; Frame 3 advertises prev_frame_total_stripes = 5.
+        let s3 = fragment_video_frame_ex(make_meta(3, 2, 0), &[3u8; 400], 17_000, SHARD_DATA_CHUNK, 5, |_| 0).unwrap();
+        assert!(reassembler.on_shard(s3[0].clone(), 17_000).is_none());
+
+        let (nacks, expired) = reassembler.collect_nacks_and_expire(25_000, 5_000);
+        assert!(!expired);
+        assert_eq!(nacks.len(), 3, "vanished 5-stripe predecessor should NACK stripes 0..3");
+        assert_eq!(nacks[0].stripe_id, 0);
+        assert_eq!(nacks[1].stripe_id, 1);
+        assert_eq!(nacks[2].stripe_id, 2);
     }
 }

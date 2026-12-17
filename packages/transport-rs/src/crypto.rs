@@ -12,8 +12,18 @@ pub const PACKET_MAGIC: [u8; 4] = *b"LSU2";
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const PACKET_HEADER_LEN: usize = 20;
 pub const AEAD_TAG_LEN: usize = 16;
+/// Safe WAN / Tailscale / IPv6 minimum-MTU datagram budget (1280 - 40 IPv6 - 8 UDP = 1232B).
 pub const MAX_DATAGRAM_BYTES: usize = 1232;
 pub const MAX_PLAINTEXT_BYTES: usize = MAX_DATAGRAM_BYTES - PACKET_HEADER_LEN - AEAD_TAG_LEN;
+/// Extended confirmed-RFC1918-LAN datagram budget (well inside 1500B Ethernet/Wi-Fi MTU).
+pub const LAN_DATAGRAM_BYTES: usize = 1400;
+pub const LAN_PLAINTEXT_BYTES: usize = LAN_DATAGRAM_BYTES - PACKET_HEADER_LEN - AEAD_TAG_LEN;
+/// Maximum datagram size accepted by the AEAD receiver (allows dynamic LAN PMTU up to 1452B).
+pub const MAX_RX_DATAGRAM_BYTES: usize = 1452;
+pub const MAX_RX_PLAINTEXT_BYTES: usize = MAX_RX_DATAGRAM_BYTES - PACKET_HEADER_LEN - AEAD_TAG_LEN;
+/// Disjoint sequence namespace for multi-path hole-punch / roaming probes so probing unreachable
+/// candidates NEVER advances the active-path CC packet sequence or creates phantom loss holes.
+pub const PROBE_SEQ_BASE: u64 = 1u64 << 62;
 
 const TRANSCRIPT_DOMAIN: &[u8] = b"linkshell/v2/media-udp";
 const HKDF_INFO: &[u8] = b"linkshell/v2/media-keys";
@@ -407,7 +417,9 @@ pub struct PacketCipher {
     send_salt: [u8; 16],
     recv_salt: [u8; 16],
     next_seq: u64,
+    next_probe_seq: u64,
     replay: ReplayWindow,
+    probe_replay: ReplayWindow,
 }
 
 impl PacketCipher {
@@ -419,7 +431,9 @@ impl PacketCipher {
             send_salt: mat.send_salt,
             recv_salt: mat.recv_salt,
             next_seq: 0,
+            next_probe_seq: 0,
             replay: ReplayWindow::default(),
+            probe_replay: ReplayWindow::default(),
         }
     }
 
@@ -431,6 +445,15 @@ impl PacketCipher {
         self.replay.highest()
     }
 
+    pub fn current_send_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    #[inline]
+    pub fn is_probe_seq(seq: u64) -> bool {
+        seq >= PROBE_SEQ_BASE
+    }
+
     fn make_nonce(salt: &[u8; 16], seq: u64) -> XNonce {
         let mut nonce = [0u8; 24];
         nonce[0..16].copy_from_slice(salt);
@@ -438,22 +461,17 @@ impl PacketCipher {
         *XNonce::from_slice(&nonce)
     }
 
-    /// Seals plaintext into `out` as `[20-byte AAD header][ciphertext][16-byte Poly1305 tag]`.
-    pub fn seal_into(
-        &mut self,
+    fn seal_with_seq(
+        &self,
+        seq: u64,
         pkt_type: u8,
         flags: u16,
         plaintext: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<u64, CryptoError> {
-        if plaintext.len() > MAX_PLAINTEXT_BYTES {
+        if plaintext.len() > MAX_RX_PLAINTEXT_BYTES {
             return Err(CryptoError::PayloadTooLarge);
         }
-        if self.next_seq == u64::MAX {
-            return Err(CryptoError::SequenceExhausted);
-        }
-        self.next_seq += 1;
-        let seq = self.next_seq;
         let header = PacketHeader {
             pkt_type,
             flags,
@@ -477,6 +495,70 @@ impl PacketCipher {
         Ok(seq)
     }
 
+    /// Seals plaintext with the next active-path sequence WITHOUT committing `next_seq`.
+    /// Call `commit_seq(seq)` ONLY after `socket.send_to` succeeds so `EAGAIN`/`ENOBUFS`
+    /// never burns a sequence number or creates a phantom loss gap.
+    pub fn seal_preview_into(
+        &self,
+        pkt_type: u8,
+        flags: u16,
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<u64, CryptoError> {
+        if self.next_seq >= PROBE_SEQ_BASE - 1 {
+            return Err(CryptoError::SequenceExhausted);
+        }
+        let seq = self.next_seq + 1;
+        self.seal_with_seq(seq, pkt_type, flags, plaintext, out)
+    }
+
+    #[inline]
+    pub fn commit_seq(&mut self, seq: u64) {
+        if seq > self.next_seq && seq < PROBE_SEQ_BASE {
+            self.next_seq = seq;
+        }
+    }
+
+    /// Seals a multi-path probe packet using the disjoint probe sequence namespace (`>= PROBE_SEQ_BASE`),
+    /// leaving active-path `next_seq` completely untouched.
+    pub fn seal_probe_preview_into(
+        &self,
+        pkt_type: u8,
+        flags: u16,
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<u64, CryptoError> {
+        if self.next_probe_seq == (u64::MAX - PROBE_SEQ_BASE) {
+            return Err(CryptoError::SequenceExhausted);
+        }
+        let seq = PROBE_SEQ_BASE + self.next_probe_seq + 1;
+        self.seal_with_seq(seq, pkt_type, flags, plaintext, out)
+    }
+
+    #[inline]
+    pub fn commit_probe_seq(&mut self, seq: u64) {
+        if seq >= PROBE_SEQ_BASE {
+            let rel = seq - PROBE_SEQ_BASE;
+            if rel > self.next_probe_seq {
+                self.next_probe_seq = rel;
+            }
+        }
+    }
+
+    /// Seals plaintext into `out` as `[20-byte AAD header][ciphertext][16-byte Poly1305 tag]`
+    /// and immediately commits `next_seq`.
+    pub fn seal_into(
+        &mut self,
+        pkt_type: u8,
+        flags: u16,
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<u64, CryptoError> {
+        let seq = self.seal_preview_into(pkt_type, flags, plaintext, out)?;
+        self.commit_seq(seq);
+        Ok(seq)
+    }
+
     /// Authenticates and decrypts an incoming datagram into `out_plain`.
     /// Replay window advances ONLY AFTER Poly1305 verification succeeds.
     pub fn open_into(
@@ -484,7 +566,8 @@ impl PacketCipher {
         datagram: &[u8],
         out_plain: &mut Vec<u8>,
     ) -> Result<PacketHeader, CryptoError> {
-        if datagram.len() < PACKET_HEADER_LEN + AEAD_TAG_LEN || datagram.len() > MAX_DATAGRAM_BYTES
+        if datagram.len() < PACKET_HEADER_LEN + AEAD_TAG_LEN
+            || datagram.len() > MAX_RX_DATAGRAM_BYTES
         {
             return Err(CryptoError::MalformedPacket);
         }
@@ -492,7 +575,18 @@ impl PacketCipher {
         if header.session_id != self.session_id {
             return Err(CryptoError::AuthFailed);
         }
-        if !self.replay.is_new(header.packet_seq) {
+        let is_probe = Self::is_probe_seq(header.packet_seq);
+        let check_seq = if is_probe {
+            header.packet_seq - PROBE_SEQ_BASE
+        } else {
+            header.packet_seq
+        };
+        let is_new = if is_probe {
+            self.probe_replay.is_new(check_seq)
+        } else {
+            self.replay.is_new(check_seq)
+        };
+        if !is_new {
             return Err(CryptoError::Replay);
         }
         let aad = &datagram[0..PACKET_HEADER_LEN];
@@ -510,7 +604,11 @@ impl PacketCipher {
                 CryptoError::AuthFailed
             })?;
 
-        self.replay.mark(header.packet_seq);
+        if is_probe {
+            self.probe_replay.mark(check_seq);
+        } else {
+            self.replay.mark(check_seq);
+        }
         Ok(header)
     }
 }
@@ -601,5 +699,57 @@ mod tests {
         let zeros = [0u8; 32];
         let res = derive_session_keys(false, 1, &sender_id, &sender_eph, &zeros, &zeros);
         assert!(matches!(res, Err(CryptoError::WeakSharedSecret)));
+    }
+
+    #[test]
+    fn uncommitted_preview_never_burns_seq_and_probe_namespace_is_isolated() {
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_eph = EphemeralX25519::generate();
+        let recv_eph = EphemeralX25519::generate();
+        let session_id = 0x55aa_1234;
+        let s_mat = derive_session_keys(false, session_id, &sender_id, &sender_eph, &recv_id.box_public, &recv_eph.public).unwrap();
+        let r_mat = derive_session_keys(true, session_id, &recv_id, &recv_eph, &sender_id.box_public, &sender_eph.public).unwrap();
+
+        let mut sender = PacketCipher::new(session_id, &s_mat);
+        let mut recv = PacketCipher::new(session_id, &r_mat);
+
+        // Uncommitted preview (e.g. socket returned EAGAIN/ENOBUFS) must NOT advance next_seq.
+        let mut pkt = Vec::new();
+        let seq1_preview = sender.seal_preview_into(0x03, 0, b"video-1", &mut pkt).unwrap();
+        assert_eq!(seq1_preview, 1);
+        assert_eq!(sender.current_send_seq(), 0);
+
+        // Retrying after EAGAIN reuses seq 1 cleanly and commits on success.
+        let seq1_retry = sender.seal_preview_into(0x03, 0, b"video-1", &mut pkt).unwrap();
+        assert_eq!(seq1_retry, 1);
+        sender.commit_seq(seq1_retry);
+        assert_eq!(sender.current_send_seq(), 1);
+
+        let mut plain = Vec::new();
+        let hdr1 = recv.open_into(&pkt, &mut plain).unwrap();
+        assert_eq!(hdr1.packet_seq, 1);
+
+        // Sending probes to unreachable candidates must NEVER advance active-path next_seq.
+        let mut probe_pkt = Vec::new();
+        for _ in 0..5 {
+            let pseq = sender.seal_probe_preview_into(0x0a, 0x8000, b"probe", &mut probe_pkt).unwrap();
+            assert!(PacketCipher::is_probe_seq(pseq));
+            sender.commit_probe_seq(pseq);
+        }
+        assert_eq!(sender.current_send_seq(), 1);
+        // Probe packet decrypts cleanly without polluting active replay window.
+        let phdr = recv.open_into(&probe_pkt, &mut plain).unwrap();
+        assert!(PacketCipher::is_probe_seq(phdr.packet_seq));
+        assert_eq!(recv.highest_received_seq(), 1);
+
+        // Next active video packet is contiguous seq=2 (zero phantom hole!) and supports LAN PMTU (1364B plaintext).
+        let lan_payload = vec![0x77u8; LAN_PLAINTEXT_BYTES];
+        let seq2 = sender.seal_into(0x03, 0, &lan_payload, &mut pkt).unwrap();
+        assert_eq!(seq2, 2);
+        assert_eq!(pkt.len(), LAN_DATAGRAM_BYTES);
+        let hdr2 = recv.open_into(&pkt, &mut plain).unwrap();
+        assert_eq!(hdr2.packet_seq, 2);
+        assert_eq!(plain, lan_payload);
     }
 }

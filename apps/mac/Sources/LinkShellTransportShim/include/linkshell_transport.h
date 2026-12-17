@@ -101,6 +101,8 @@ typedef struct LsTransportConfig {
   uint8_t supports_hevc;
   uint8_t supports_yuv444;
   uint8_t supports_ltr;
+  /* Optional comma-separated STUN servers ("host:port,..."). NULL uses defaults/env; "" or "off" disables STUN. */
+  const char *stun_servers;
 } LsTransportConfig;
 
 /* Per-frame metadata exchanged across the C ABI */
@@ -301,6 +303,13 @@ int32_t ls_transport_reset_recovery(LsTransport *handle);
 int32_t ls_transport_get_stats(
     const LsTransport *handle,
     LsTransportStats *out_stats);
+
+/* Writes the currently selected active peer endpoint ("ip:port", NUL-terminated) into out_buf.
+ * Returns byte length (>0), 0 if no active peer yet, or <0 on error. */
+int32_t ls_transport_active_peer_addr(
+    const LsTransport *handle,
+    char *out_buf,
+    size_t out_cap);
 
 /* Stop I/O thread, close socket, zeroize keys, and free handle. Safe with NULL. */
 void ls_transport_destroy(LsTransport *handle);

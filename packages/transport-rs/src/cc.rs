@@ -80,6 +80,19 @@ pub struct DesktopCongestionController {
     last_decrease_us: u64,
     last_increase_us: u64,
 
+    // 10s windowed max-delivered-BW filter over network-limited intervals (prevents idle poisoning)
+    bw_samples: VecDeque<(u64, f64)>,
+    recent_net_limited_bw_bps: f64,
+    net_limited_streak: u32,
+    pacer_ever_used: bool,
+    media_bytes_sent_window: usize,
+    peak_queued_bytes_window: usize,
+    last_media_tx_us: u64,
+
+    // Wi-Fi-friendly LAN floor auto-lift tracking
+    sustained_overuse_count: u32,
+    consecutive_owd_spikes: u32,
+
     // Loss classification
     random_loss_ewma: f32,
     congestion_loss_ewma: f32,
@@ -118,6 +131,15 @@ impl DesktopCongestionController {
             last_acked_recv_us: 0,
             last_decrease_us: 0,
             last_increase_us: 0,
+            bw_samples: VecDeque::with_capacity(128),
+            recent_net_limited_bw_bps: 0.0,
+            net_limited_streak: 0,
+            pacer_ever_used: false,
+            media_bytes_sent_window: 0,
+            peak_queued_bytes_window: 0,
+            last_media_tx_us: 0,
+            sustained_overuse_count: 0,
+            consecutive_owd_spikes: 0,
             random_loss_ewma: 0.0,
             congestion_loss_ewma: 0.0,
             last_loss_class: LossClass::None,
@@ -140,15 +162,28 @@ impl DesktopCongestionController {
         if !self.min_rtt_us.is_finite() {
             return;
         }
-        // RFC1918/loopback Wi-Fi 6 LANs routinely sit at 6-15 ms RTT; public/CGNAT paths
-        // still require sub-8 ms RTT to classify as LAN.
+        // RFC1918/loopback Wi-Fi 6 LANs sit at 6-18 ms min RTT with transient 60-100 ms Wi-Fi scan
+        // spikes; keep `is_lan = true` across brief spikes while `min_rtt < 20 ms`. Public/CGNAT/
+        // Tailscale paths still require sub-8 ms RTT to classify as LAN.
         let (min_cap, srtt_cap) = if self.peer_is_private_lan {
-            (20_000.0, 40_000.0)
+            (20_000.0, 120_000.0)
         } else {
             (8_000.0, 25_000.0)
         };
         self.is_lan =
             self.min_rtt_us < min_cap && (self.srtt_us <= 0.0 || self.srtt_us < srtt_cap);
+    }
+
+    fn lan_floor_bps(&self) -> Option<f64> {
+        if self.is_lan
+            && self.min_rtt_us < 20_000.0
+            && self.congestion_loss_ewma < 0.02
+            && self.sustained_overuse_count < 6
+        {
+            Some(14_000_000.0_f64.min(self.cfg.max_bitrate_bps as f64))
+        } else {
+            None
+        }
     }
 
     fn maybe_trigger_lan_fast_start(&mut self) {
@@ -246,40 +281,108 @@ impl DesktopCongestionController {
         self.min_owd_us = Some(min_owd);
         let excess_ms = ((raw_owd_us.saturating_sub(min_owd)) as f64 / 1000.0).max(0.0);
 
-        let dt_s = if self.last_feedback_us > 0 && fb.now_us > self.last_feedback_us {
-            ((fb.now_us - self.last_feedback_us) as f64 / 1_000_000.0).clamp(0.005, 1.0)
+        let fb_gap_us = if self.last_feedback_us > 0 && fb.now_us > self.last_feedback_us {
+            fb.now_us - self.last_feedback_us
         } else {
-            0.02
+            20_000
         };
-        let instant_grad = (excess_ms - self.prev_owd_excess_ms) / dt_s;
-        self.owd_gradient_ms_per_s = self.owd_gradient_ms_per_s * 0.70 + instant_grad * 0.30;
-        self.prev_owd_excess_ms = excess_ms;
-        self.owd_excess_ms = self.owd_excess_ms * 0.4 + excess_ms * 0.6;
+        if fb_gap_us > 250_000 {
+            // Returning from an idle desktop period: don't let stale pre-idle excess distort gradient.
+            self.prev_owd_excess_ms = excess_ms;
+            self.owd_gradient_ms_per_s = 0.0;
+            self.owd_excess_ms = excess_ms * 0.5;
+        } else {
+            let dt_s = (fb_gap_us as f64 / 1_000_000.0).clamp(0.005, 1.0);
+            let instant_grad = (excess_ms - self.prev_owd_excess_ms) / dt_s;
+            self.owd_gradient_ms_per_s = self.owd_gradient_ms_per_s * 0.70 + instant_grad * 0.30;
+            self.prev_owd_excess_ms = excess_ms;
+            self.owd_excess_ms = self.owd_excess_ms * 0.4 + excess_ms * 0.6;
+        }
         self.last_feedback_us = fb.now_us;
 
-        // 2. Delivered throughput measurement (only when meaningful traffic flowed).
+        let min_bps = self.cfg.min_bitrate_bps as f64;
+        let max_bps = self.cfg.max_bitrate_bps as f64;
+
+        // 2. Delivered throughput measurement with idle-gap reset & 10s max-BW filter over
+        //    network-limited intervals only (eliminates desktop stillness poisoning!).
         if self.last_acked_recv_us > 0
             && fb.recv_now_us > self.last_acked_recv_us
             && fb.acked_bytes_total >= self.last_acked_bytes
         {
             let delta_us = fb.recv_now_us - self.last_acked_recv_us;
             let delta_bytes = fb.acked_bytes_total - self.last_acked_bytes;
-            if delta_us >= 50_000 && delta_bytes >= 1_200 {
-                let bps = (delta_bytes as f64) * 8.0 * 1_000_000.0 / (delta_us as f64);
-                // Only pull delivered estimate down if queue is actually building or loss occurred;
-                // idle desktop periods naturally have low send rates and must NOT starve bitrate!
-                if bps > self.delivered_bitrate_bps
-                    || self.owd_excess_ms > 12.0
-                    || fb.lost_packets > 0
-                {
-                    self.delivered_bitrate_bps = self.delivered_bitrate_bps * 0.65 + bps * 0.35;
-                }
+            if delta_us > 250_000 {
+                // Idle desktop gap (>250ms): reset measurement window without lowering delivered BW!
                 self.last_acked_bytes = fb.acked_bytes_total;
                 self.last_acked_recv_us = fb.recv_now_us;
+                self.media_bytes_sent_window = 0;
+                self.peak_queued_bytes_window = self.queued_bytes;
+                self.net_limited_streak = 0;
+            } else if delta_us >= 40_000 && delta_bytes >= 1_200 {
+                let bps = (delta_bytes as f64) * 8.0 * 1_000_000.0 / (delta_us as f64);
+                let is_app_limited = if self.pacer_ever_used {
+                    let expected_bytes =
+                        self.target_bitrate_bps * (delta_us as f64 / 1_000_000.0) / 8.0;
+                    let had_queue =
+                        self.peak_queued_bytes_window >= 3_600 || self.queued_bytes >= 3_600;
+                    let high_util = (self.media_bytes_sent_window as f64) >= expected_bytes * 0.45;
+                    let idle_tx = self.last_media_tx_us > 0
+                        && fb.now_us.saturating_sub(self.last_media_tx_us) > 80_000;
+                    idle_tx || (!had_queue && !high_util)
+                } else {
+                    false
+                };
+
+                while let Some(&(ts, _)) = self.bw_samples.front() {
+                    if fb.now_us.saturating_sub(ts) > 10_000_000 {
+                        self.bw_samples.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+
+                if !is_app_limited {
+                    self.net_limited_streak = self.net_limited_streak.saturating_add(1);
+                    self.bw_samples.push_back((fb.now_us, bps));
+                    if self.recent_net_limited_bw_bps <= 0.0 {
+                        self.recent_net_limited_bw_bps = bps;
+                    } else {
+                        self.recent_net_limited_bw_bps =
+                            self.recent_net_limited_bw_bps * 0.65 + bps * 0.35;
+                    }
+                    let window_max = self
+                        .bw_samples
+                        .iter()
+                        .map(|&(_, v)| v)
+                        .fold(0.0_f64, f64::max);
+                    if self.state == CongestionState::Overusing {
+                        self.delivered_bitrate_bps =
+                            self.recent_net_limited_bw_bps.clamp(min_bps, max_bps);
+                    } else {
+                        self.delivered_bitrate_bps = window_max
+                            .max(self.recent_net_limited_bw_bps)
+                            .clamp(min_bps, max_bps);
+                    }
+                } else {
+                    // App-limited interval: NEVER pull delivered estimate downward,
+                    // only accept upward proof of available capacity!
+                    self.net_limited_streak = 0;
+                    if bps > self.delivered_bitrate_bps {
+                        self.bw_samples.push_back((fb.now_us, bps));
+                        self.delivered_bitrate_bps = bps.min(max_bps);
+                    }
+                }
+
+                self.last_acked_bytes = fb.acked_bytes_total;
+                self.last_acked_recv_us = fb.recv_now_us;
+                self.media_bytes_sent_window = 0;
+                self.peak_queued_bytes_window = self.queued_bytes;
             }
         } else {
             self.last_acked_bytes = fb.acked_bytes_total;
             self.last_acked_recv_us = fb.recv_now_us;
+            self.media_bytes_sent_window = 0;
+            self.peak_queued_bytes_window = self.queued_bytes;
         }
 
         // 3. Loss classification: separate random Wi-Fi packet loss from router bufferbloat.
@@ -297,7 +400,7 @@ impl DesktopCongestionController {
             self.random_loss_ewma *= 0.90;
             self.congestion_loss_ewma *= 0.85;
             LossClass::None
-        } else if !queue_building && self.owd_excess_ms <= 10.0 && self.owd_gradient_ms_per_s <= 8.0
+        } else if !queue_building && self.owd_excess_ms <= 12.0 && self.owd_gradient_ms_per_s <= 10.0
         {
             // Flat OWD + packet loss => random wireless/link corruption, NOT congestion!
             self.random_loss_ewma = self.random_loss_ewma * 0.70 + loss_ratio * 0.30;
@@ -310,39 +413,79 @@ impl DesktopCongestionController {
         };
         self.last_loss_class = loss_class;
 
-        // 4. Bitrate control decisions.
-        let min_bps = self.cfg.min_bitrate_bps as f64;
-        let max_bps = self.cfg.max_bitrate_bps as f64;
+        // 4. Bitrate control decisions: smooth OWD backoff (NO 16x cliff!) + Wi-Fi-friendly LAN floor.
         let rtt_floor_us = self.srtt_us.clamp(25_000.0, 250_000.0) as u64;
 
-        let severe_queue = self.owd_excess_ms > 22.0
+        let raw_owd_overuse = self.owd_excess_ms > 22.0
             || (self.owd_excess_ms > 14.0 && self.owd_gradient_ms_per_s > 18.0);
+        if raw_owd_overuse {
+            self.consecutive_owd_spikes = self.consecutive_owd_spikes.saturating_add(1);
+        } else {
+            self.consecutive_owd_spikes = 0;
+        }
+        // On private Wi-Fi LANs, tolerate single-sample scan/aggregation jitter blips unless
+        // OWD excess is sustained (>=2 feedbacks) or accompanied by real loss.
+        let severe_queue = if self.is_lan && self.peer_is_private_lan {
+            self.owd_excess_ms > 32.0
+                || (raw_owd_overuse && self.consecutive_owd_spikes >= 2)
+        } else {
+            raw_owd_overuse
+        };
         let congestion_event = severe_queue || loss_class == LossClass::Congestion;
 
         if congestion_event {
             self.state = CongestionState::Overusing;
+            if self.owd_excess_ms > 35.0
+                && (self.congestion_loss_ewma >= 0.015 || self.net_limited_streak >= 3)
+            {
+                self.sustained_overuse_count = self.sustained_overuse_count.saturating_add(1);
+            }
             if fb.now_us.saturating_sub(self.last_decrease_us) >= rtt_floor_us {
-                let reduced = (self.target_bitrate_bps * 0.80)
-                    .min((self.delivered_bitrate_bps * 0.92).max(min_bps));
+                // Smooth multiplicative reduction (0.85x on OWD overuse, down to 0.75x on heavy
+                // congestion loss) — NEVER cliff-drop to app-limited `delivered * 0.92`!
+                let factor = if loss_class == LossClass::Congestion {
+                    (0.85 - (loss_ratio as f64 * 0.5).min(0.10)).clamp(0.75, 0.85)
+                } else {
+                    0.85
+                };
+                let mut reduced = self.target_bitrate_bps * factor;
+                if let Some(floor) = self.lan_floor_bps() {
+                    reduced = reduced.max(floor);
+                }
                 self.target_bitrate_bps = reduced.clamp(min_bps, max_bps);
-                self.pacing_ceiling_bps =
-                    Some((self.delivered_bitrate_bps * 1.15).clamp(min_bps, max_bps * 2.5));
-                // Trim burst credit on true congestion so we drain the router queue fast.
-                self.burst_credit_bytes *= 0.35;
+
+                // Keep pacer ceiling strictly above target bitrate (>=1.35x) so frames never
+                // stall in the pacer and trigger expiry death spirals on constrained WAN links.
+                let net_ref = if self.net_limited_streak >= 2 && self.recent_net_limited_bw_bps > 0.0
+                {
+                    self.recent_net_limited_bw_bps * 1.25
+                } else {
+                    self.target_bitrate_bps * 1.45
+                };
+                let ceil = net_ref
+                    .max(self.target_bitrate_bps * 1.35)
+                    .clamp(min_bps * 1.5, max_bps * 2.5);
+                self.pacing_ceiling_bps = Some(ceil);
+                // Trim burst credit moderately on congestion so recovery frames still clear cleanly.
+                self.burst_credit_bytes *= 0.65;
                 self.last_decrease_us = fb.now_us;
             }
-        } else if self.owd_excess_ms < 7.0 && self.owd_gradient_ms_per_s <= 4.0 {
+        } else if self.owd_excess_ms < 8.0 && self.owd_gradient_ms_per_s <= 5.0 {
             self.state = CongestionState::Normal;
+            self.sustained_overuse_count = self.sustained_overuse_count.saturating_sub(1);
             let probe_interval_us = if self.is_lan { 120_000 } else { 250_000 };
             if fb.now_us.saturating_sub(self.last_increase_us) >= probe_interval_us {
                 // Note: RandomWireless loss does NOT prevent bitrate maintenance or gentle growth
                 // (FEC handles it without turning crisp text blurry).
-                let growth = if self.is_lan { 1.12 } else { 1.08 };
+                let growth = if self.is_lan { 1.12 } else { 1.07 };
                 let additive = if self.is_lan { 250_000.0 } else { 80_000.0 };
-                self.target_bitrate_bps =
-                    (self.target_bitrate_bps * growth + additive).min(max_bps);
+                let mut next = (self.target_bitrate_bps * growth + additive).min(max_bps);
+                if let Some(floor) = self.lan_floor_bps() {
+                    next = next.max(floor);
+                }
+                self.target_bitrate_bps = next;
                 if let Some(ceil) = self.pacing_ceiling_bps {
-                    let next_ceil = ceil * 1.15 + 200_000.0;
+                    let next_ceil = (ceil * 1.15 + 200_000.0).max(self.target_bitrate_bps * 1.5);
                     self.pacing_ceiling_bps = if next_ceil >= max_bps * 2.5 {
                         None
                     } else {
@@ -373,9 +516,13 @@ impl DesktopCongestionController {
     }
 
     fn max_burst_credit_bytes(&self) -> f64 {
-        // Allow up to 80 ms of bitrate (minimum 256 KB on LAN, 128 KB on WAN) as instant burst credit.
-        let floor = if self.is_lan { 262_144.0 } else { 131_072.0 };
-        (self.target_bitrate_bps * 0.08 / 8.0).max(floor)
+        // LAN gets generous 256 KB burst credit for instant 4K page flips; WAN stays modest (32 KB)
+        // so ISP uplink buffers (~50-85 ms) never suffer micro-burst tail-drops.
+        if self.is_lan {
+            (self.target_bitrate_bps * 0.08 / 8.0).max(262_144.0)
+        } else {
+            (self.target_bitrate_bps * 0.03 / 8.0).clamp(16_384.0, 48_000.0)
+        }
     }
 
     fn refill_burst_credit(&mut self, now_us: u64) {
@@ -394,6 +541,9 @@ impl DesktopCongestionController {
 
     pub fn set_queued_bytes(&mut self, bytes: usize) {
         self.queued_bytes = bytes;
+        if bytes > self.peak_queued_bytes_window {
+            self.peak_queued_bytes_window = bytes;
+        }
     }
 
     /// True if a paced media packet may be transmitted at `now_us`.
@@ -412,9 +562,16 @@ impl DesktopCongestionController {
         if is_priority {
             return;
         }
+        self.pacer_ever_used = true;
+        self.media_bytes_sent_window = self.media_bytes_sent_window.saturating_add(wire_bytes);
+        self.last_media_tx_us = now_us;
         let bytes = wire_bytes as f64;
-        let pacing_rate = if self.burst_credit_bytes >= bytes && self.state != CongestionState::Overusing
-        {
+        // On WAN links that have seen congestion (`pacing_ceiling_bps.is_some()`), drain smoothly
+        // at nominal pacing rate without micro-burst spikes that overflow ISP router queues.
+        let allow_burst = self.burst_credit_bytes >= bytes
+            && self.state != CongestionState::Overusing
+            && (self.is_lan || self.pacing_ceiling_bps.is_none());
+        let pacing_rate = if allow_burst {
             self.burst_credit_bytes -= bytes;
             self.burst_pacing_bitrate_bps()
         } else {
@@ -426,6 +583,21 @@ impl DesktopCongestionController {
         self.next_pace_us = base.saturating_add(tx_us);
     }
 
+    /// Read-only frame admission preview used by feedback callbacks (NEVER mutates `consecutive_skips`!).
+    pub fn peek_admit_frame(&self, dirty_pct: u8, is_recovery: bool, queued_bytes: usize) -> bool {
+        if is_recovery {
+            return true;
+        }
+        let rate = self.pacing_bitrate_bps().max(300_000.0);
+        let queue_ms = (queued_bytes as f64) * 8.0 * 1000.0 / rate;
+        let effective_limit = if dirty_pct >= 60 && self.burst_credit_bytes >= 65_536.0 {
+            self.cfg.max_queue_ms * 1.25
+        } else {
+            self.cfg.max_queue_ms
+        };
+        !(queue_ms > effective_limit && self.consecutive_skips < 2)
+    }
+
     /// Frame admission decision before encoding a raw captured frame.
     /// Keeps pacing queue strictly under `max_queue_ms` while preventing multi-frame lockout spirals.
     pub fn admit_frame(&mut self, dirty_pct: u8, is_recovery: bool) -> bool {
@@ -433,15 +605,8 @@ impl DesktopCongestionController {
             self.consecutive_skips = 0;
             return true;
         }
-        let rate = self.pacing_bitrate_bps().max(300_000.0);
-        let queue_ms = (self.queued_bytes as f64) * 8.0 * 1000.0 / rate;
-        // Give full-screen changes / dense edits slight extra headroom when burst credit is available.
-        let effective_limit = if dirty_pct >= 60 && self.burst_credit_bytes >= 65_536.0 {
-            self.cfg.max_queue_ms * 1.25
-        } else {
-            self.cfg.max_queue_ms
-        };
-        if queue_ms > effective_limit && self.consecutive_skips < 2 {
+        let admit = self.peek_admit_frame(dirty_pct, false, self.queued_bytes);
+        if !admit {
             self.consecutive_skips += 1;
             false
         } else {
@@ -459,26 +624,30 @@ impl DesktopCongestionController {
     }
 
     pub fn pacing_bitrate_bps(&self) -> f64 {
-        let nominal = self.target_bitrate_bps * 2.0;
+        let gain = if self.is_lan { 2.0 } else { 1.25 };
+        let nominal = self.target_bitrate_bps * gain;
+        let floor = (self.target_bitrate_bps * 1.15).max(self.cfg.min_bitrate_bps as f64);
         match self.pacing_ceiling_bps {
-            Some(c) => nominal.min(c).max(self.cfg.min_bitrate_bps as f64),
-            None => nominal,
+            Some(c) => nominal.min(c).max(floor),
+            None => nominal.max(floor),
         }
     }
 
     pub fn burst_pacing_bitrate_bps(&self) -> f64 {
-        let burst = self.target_bitrate_bps * 3.0;
-        let cap = (self.cfg.max_bitrate_bps as f64) * 3.0;
+        let gain = if self.is_lan { 3.0 } else { 1.5 };
+        let burst = self.target_bitrate_bps * gain;
+        let cap = (self.cfg.max_bitrate_bps as f64) * gain;
+        let floor = self.pacing_bitrate_bps();
         match self.pacing_ceiling_bps {
-            Some(c) => burst.min(c * 1.5).min(cap),
-            None => burst.min(cap),
+            Some(c) => burst.min(c * if self.is_lan { 1.5 } else { 1.15 }).min(cap).max(floor),
+            None => burst.min(cap).max(floor),
         }
     }
 
-    /// Keyframe byte budget (~140 ms at pacing rate, floored at 16 KB) so recovery frames never choke.
+    /// Keyframe byte budget (~160 ms at pacing rate, floored at 32 KB) so recovery frames never choke.
     pub fn keyframe_budget_bytes(&self) -> u32 {
-        let bytes = (self.pacing_bitrate_bps() * 0.14 / 8.0) as u32;
-        bytes.clamp(16 * 1024, 512 * 1024)
+        let bytes = (self.pacing_bitrate_bps() * 0.16 / 8.0) as u32;
+        bytes.clamp(32 * 1024, 512 * 1024)
     }
 
     pub fn is_lan(&self) -> bool {
@@ -654,5 +823,143 @@ mod tests {
         wan_peer.set_peer_private_lan(false);
         wan_peer.on_handshake_rtt(12_000, 100_000);
         assert!(!wan_peer.is_lan(), "12 ms public/CGNAT peer must stay non-LAN");
+    }
+
+    #[test]
+    fn idle_gap_and_app_limited_stillness_never_poison_bitrate_or_cause_cliff() {
+        // Reproduces exact #7 P0-3 & #14 Scenario 06 post-idle bitrate collapse:
+        // 25 Mbps WAN scrolls -> 3s stillness -> sudden post-idle scroll with 25ms Wi-Fi jitter.
+        let mut cc = DesktopCongestionController::new(CcConfig {
+            initial_bitrate_bps: 16_000_000,
+            min_bitrate_bps: 350_000,
+            max_bitrate_bps: 40_000_000,
+            max_queue_ms: 60.0,
+        });
+        cc.set_peer_private_lan(false);
+        cc.on_handshake_rtt(36_000, 1_000_000);
+
+        // Phase A: Active network-limited scroll at ~20 Mbps for 500ms.
+        let mut bytes = 0u64;
+        for step in 1..=10u64 {
+            let now = 1_000_000 + step * 50_000;
+            cc.set_queued_bytes(12_000);
+            for _ in 0..100 {
+                cc.on_packet_sent(1200, now - 10_000, false);
+            }
+            bytes += 125_000; // 20 Mbps over 50ms
+            cc.on_feedback(NetworkFeedback {
+                now_us: now,
+                echoed_send_us: now - 36_000,
+                recv_now_us: now - 18_000,
+                acked_bytes_total: bytes,
+                lost_packets: 0,
+                received_packets: 100,
+            });
+        }
+        let pre_idle_target = cc.target_bitrate_bps();
+        assert!(pre_idle_target >= 16_000_000);
+
+        // Phase C: 3.5 seconds of dead-still desktop!
+        cc.set_queued_bytes(0);
+
+        // Phase D: First scroll burst after 3.5s stillness arrives with a +28ms jitter blip!
+        let wake_now = 5_000_000u64;
+        cc.on_packet_sent(1200, wake_now - 40_000, false);
+        bytes += 12_000; // tiny initial burst
+        cc.on_feedback(NetworkFeedback {
+            now_us: wake_now,
+            echoed_send_us: wake_now - 64_000, // +28ms jitter spike!
+            recv_now_us: wake_now - 18_000,
+            acked_bytes_total: bytes,
+            lost_packets: 0,
+            received_packets: 10,
+        });
+
+        // Previously this cliff-dropped to ~350 kbps (16x drop)!
+        // Now idle gap resets baseline and backoff is smooth (~0.85x max), never a cliff!
+        assert!(
+            cc.delivered_bitrate_bps() >= 15_000_000,
+            "idle gap must NOT poison delivered_bitrate_bps: got {}",
+            cc.delivered_bitrate_bps()
+        );
+        assert!(
+            cc.target_bitrate_bps() >= (pre_idle_target as f64 * 0.80) as u32,
+            "post-idle jitter must NOT cliff-drop bitrate: pre={pre_idle_target} post={}",
+            cc.target_bitrate_bps()
+        );
+    }
+
+    #[test]
+    fn wifi_lan_floor_holds_through_scan_jitter_and_auto_lifts_on_real_congestion() {
+        let mut cc = DesktopCongestionController::new(CcConfig {
+            initial_bitrate_bps: 16_000_000,
+            min_bitrate_bps: 350_000,
+            max_bitrate_bps: 50_000_000,
+            max_queue_ms: 60.0,
+        });
+        cc.set_peer_private_lan(true);
+        cc.on_handshake_rtt(7_000, 1_000_000);
+        assert!(cc.is_lan());
+
+        // Establish clean 3.5ms baseline OWD first.
+        cc.on_feedback(NetworkFeedback {
+            now_us: 1_050_000,
+            echoed_send_us: 1_050_000 - 7_000,
+            recv_now_us: 1_050_000 - 3_500,
+            acked_bytes_total: 100_000,
+            lost_packets: 0,
+            received_packets: 80,
+        });
+
+        // Single Wi-Fi scan jitter spike (+55ms, 0% loss) must NOT collapse LAN bitrate or flip is_lan!
+        cc.on_feedback(NetworkFeedback {
+            now_us: 1_100_000,
+            echoed_send_us: 1_100_000 - 62_000,
+            recv_now_us: 1_100_000 - 3_500,
+            acked_bytes_total: 200_000,
+            lost_packets: 0,
+            received_packets: 150,
+        });
+        assert!(cc.is_lan(), "transient Wi-Fi scan spike must not clear is_lan");
+        assert!(
+            cc.target_bitrate_bps() >= 14_000_000,
+            "LAN floor must protect against transient Wi-Fi scan spike: got {}",
+            cc.target_bitrate_bps()
+        );
+
+        // Real sustained congestion (+60ms OWD + 9% congestion loss over 14 RTTs) MUST auto-lift floor!
+        let mut bytes = 200_000u64;
+        for step in 1..=14u64 {
+            let now = 1_100_000 + step * 80_000;
+            bytes += 30_000;
+            cc.on_feedback(NetworkFeedback {
+                now_us: now,
+                echoed_send_us: now - 70_000,
+                recv_now_us: now - 3_500,
+                acked_bytes_total: bytes,
+                lost_packets: 6,
+                received_packets: 60,
+            });
+        }
+        assert!(
+            cc.target_bitrate_bps() < 12_000_000,
+            "LAN floor must auto-lift under real sustained congestion: got {}",
+            cc.target_bitrate_bps()
+        );
+    }
+
+    #[test]
+    fn peek_admit_frame_does_not_mutate_consecutive_skips() {
+        let mut cc = DesktopCongestionController::new(CcConfig::default());
+        cc.on_handshake_rtt(10_000, 100_000);
+        cc.set_queued_bytes(5_000_000); // Massive queue -> would skip!
+        // Calling peek 20 times (like 15ms PKT_FEEDBACK) must NEVER mutate consecutive_skips!
+        for _ in 0..20 {
+            assert!(!cc.peek_admit_frame(50, false, 5_000_000));
+        }
+        // First two real admit calls skip, third admits to prevent permanent lockout.
+        assert!(!cc.admit_frame(50, false));
+        assert!(!cc.admit_frame(50, false));
+        assert!(cc.admit_frame(50, false));
     }
 }
