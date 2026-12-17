@@ -198,16 +198,15 @@ final class VideoCompressor {
 
   private struct State {
     var keyPlan: KeyPlan?
-    /// The last key frame: what the next one's quantizer is worked out from.
-    var lastKey: (quantizer: Int, bytes: Int)?
+    /// The last key frame (8-bit-equivalent QP): what the next one's quantizer is worked out from.
+    /// `floorBound` is true when VT was actively pinned to our floor on that key frame.
+    var lastKey: (quantizer: Int, bytes: Int, floorBound: Bool)?
     /// A key frame or refinement frame is on its way with its quantizer held: let go before the next
     /// frame once in-flight held frames complete (non-blocking — never stalls on CompleteFrames).
     var holding = false
     var qpHoldActive = false
     var qpHoldInFlight = 0
-    /// The one quantizer it is held to, where that is how its quantizer is known (HEVC).
-    var heldTo: Int?
-    /// The size of the last key frame whose quantizer is not known (HEVC, not held).
+    /// The size of the last key frame whose quantizer could not be read (HEVC, not held).
     var freeKeyBytes: Int?
     /// LTR tokens emitted by THIS compression session in the current GOP, and whether the receiver
     /// has acknowledged at least one of them (required before `ForceLTRRefresh` can emit a valid LTR-P).
@@ -215,6 +214,11 @@ final class VideoCompressor {
     var issuedLtrOrder: [UInt64] = []
     var ackedLtrInCurrentGop = false
     var reader = SliceQuantizer()
+  }
+
+  private struct KeyHold {
+    let quantizer: Int
+    let floorOnly: Bool
   }
 
   private let session: VTCompressionSession
@@ -225,14 +229,32 @@ final class VideoCompressor {
   /// a page of text, 19 from 22 to 28, 16 from 34 to 40 and 10 from 40 to 46. The lowest: a guess
   /// that falls short is corrected by the next key frame, one that overshoots costs sharpness.
   private static let stepsPerFold = 12.0
-  /// No key frame is asked to be coarser than this: keeps code and UI text legible even during recovery.
-  private static let coarsestKey = 36
-  /// HEVC's quantizer isn't read from the stream (`SliceQuantizer` is H.264's), so a planned key
-  /// frame is held to one quantizer exactly, which is then known; none is asked to be finer
-  /// than text needs to be crisp. The session's first key frame is the encoder's own: held to a
-  /// guess (32 was tried) it came out larger than the encoder would have made it, and the rate
-  /// control dropped the next second of frames to pay for it.
-  private static let finestHeldKey = 24
+  /// Maximum 8-bit-equivalent key-frame QP floor by codec/chroma:
+  /// - H.264 keeps 36 for WebRTC/stream backwards compatibility.
+  /// - HEVC 4:2:0 uses 44 so constrained WAN keyframes shrink within budget.
+  /// - 10-bit HEVC 4:4:4 uses 48 (translated by +12 `QpBdOffset` to VT QP 60) so constrained
+  ///   5.5 Mbps WAN keyframes hit ~50–100 KB instead of stalling at 467 KB.
+  private static let coarsestH264Key = 36
+  private static let coarsestHevc420Key = 44
+  private static let coarsestHevc444Key = 48
+  /// Key-frame budget threshold below which a cold HEVC session seeds an initial floor-only QP.
+  private static let initialSeedBudgetBytes = 120_000
+
+  /// 10-bit HEVC (`HEVC_Main44410_AutoLevel`) applies HEVC `QpBdOffset = 6 * (10 - 8) = 12` to
+  /// `Min/MaxAllowedFrameQP` (`1...63`), whereas `EncodedFrameAvgQP` reports 8-bit-equivalent QP
+  /// (`0...51`). Keeping internal math in 8-bit-equivalent QP (`1...51`) and translating at the
+  /// VideoToolbox boundary prevents accidental `-12` QP keyframe bloat and `51 - 12 = 39` ceiling
+  /// clamping on 10-bit 4:4:4.
+  private var vtQpOffset: Int {
+    (codec == kCMVideoCodecType_HEVC && actualChroma == .yuv444) ? 12 : 0
+  }
+
+  private var vtMaxAllowedQp: Int { 51 + vtQpOffset }
+
+  private var coarsestKeyQp: Int {
+    guard codec == kCMVideoCodecType_HEVC else { return VideoCompressor.coarsestH264Key }
+    return actualChroma == .yuv444 ? VideoCompressor.coarsestHevc444Key : VideoCompressor.coarsestHevc420Key
+  }
 
   init(_ setup: Setup) throws {
     var made: (session: VTCompressionSession, lowLatency: Bool, profile: Profile, chroma: ChromaMode)?
@@ -353,9 +375,10 @@ final class VideoCompressor {
   /// What the encoder that follows this one knows from the start: how large this one's key
   /// frames came out, taken in proportion to the pictures' sizes.
   func learn(from earlier: VideoCompressor) {
-    guard let last = earlier.state.withLock({ $0.lastKey }) else { return }
+    guard earlier.codec == codec, earlier.actualChroma == actualChroma,
+          let last = earlier.state.withLock({ $0.lastKey }) else { return }
     let bytes = Int(Double(last.bytes) * Double(width * height) / Double(earlier.width * earlier.height))
-    state.withLock { $0.lastKey = (last.quantizer, bytes) }
+    state.withLock { $0.lastKey = (last.quantizer, bytes, last.floorBound) }
   }
 
   /// Whether a keyframe or still-refinement frame is currently inside VideoToolbox with a held
@@ -392,12 +415,10 @@ final class VideoCompressor {
       guard state.qpHoldActive && state.qpHoldInFlight == 0 else { return false }
       state.qpHoldActive = false
       state.holding = false
-      state.heldTo = nil
       return true
     }
     if shouldReleasePriorQp {
-      VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: 1 as CFNumber)
-      VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: 51 as CFNumber)
+      releaseQpBounds()
     }
 
     // Validate LTR acknowledgements against tokens actually emitted by this session's current GOP.
@@ -429,12 +450,16 @@ final class VideoCompressor {
       return (matched, false, false)
     }
 
+    let keyHold: KeyHold?
     let heldQuantizer: Bool
     if effectiveKey {
-      heldQuantizer = holdKeyQuantizer()
+      keyHold = holdKeyQuantizer()
+      heldQuantizer = keyHold != nil
     } else if refine {
+      keyHold = nil
       heldQuantizer = holdRefineQuantizer()
     } else {
+      keyHold = nil
       heldQuantizer = false
     }
 
@@ -445,9 +470,11 @@ final class VideoCompressor {
       if !validAcked.isEmpty { properties[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens] = validAcked.map { NSNumber(value: $0) } }
     }
     let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: time, duration: .invalid, frameProperties: properties as CFDictionary, infoFlagsOut: nil) { [weak self] status, flags, sample in
-      if heldQuantizer {
-        self?.state.withLock { state in
-          if state.qpHoldInFlight > 0 { state.qpHoldInFlight -= 1 }
+      defer {
+        if heldQuantizer {
+          self?.state.withLock { state in
+            if state.qpHoldInFlight > 0 { state.qpHoldInFlight -= 1 }
+          }
         }
       }
       if status != noErr { return done(.failure(Failure(what: "a frame could not be encoded", status: status))) }
@@ -456,7 +483,7 @@ final class VideoCompressor {
       let attachments = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]])?.first
       let avgQp = (attachments?["EncodedFrameAvgQP" as CFString] as? NSNumber)?.intValue
       let quantizer = (self.codec == kCMVideoCodecType_H264 ? self.state.withLock { $0.reader.quantizer(of: sample) } : nil) ?? avgQp
-      if isKey { self.recordKey(quantizer: quantizer, bytes: CMSampleBufferGetTotalSampleSize(sample)) }
+      if isKey { self.recordKey(quantizer: quantizer, bytes: CMSampleBufferGetTotalSampleSize(sample), hold: keyHold) }
       var referenceToken: UInt64?
       if self.longTermReferences {
         let token = (CMGetAttachment(sample, key: kVTSampleAttachmentKey_RequireLTRAcknowledgementToken, attachmentModeOut: nil)
@@ -492,12 +519,10 @@ final class VideoCompressor {
           guard state.qpHoldInFlight == 0 else { return false }
           state.qpHoldActive = false
           state.holding = false
-          state.heldTo = nil
           return true
         }
         if releaseNow {
-          VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: 1 as CFNumber)
-          VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: 51 as CFNumber)
+          releaseQpBounds()
         }
       }
       done(.failure(Failure(what: "a frame was not taken by the encoder", status: status)))
@@ -511,48 +536,94 @@ final class VideoCompressor {
 
   // MARK: The size of a key frame
 
-  private func holdKeyQuantizer() -> Bool {
-    let exact = codec != kCMVideoCodecType_H264
-    let range: ClosedRange<Int>? = state.withLock { state in
+  private func applyQpBounds(min8: Int, max8: Int) {
+    let offset = vtQpOffset
+    let lo = min(max(min8 + offset, 1), 51 + offset)
+    let hi = min(max(max8 + offset, lo), 51 + offset)
+    // Always lower Min to 1 first so Max never crosses a previous Min (avoiding kVTParameterErr -12902).
+    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: 1 as CFNumber)
+    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: hi as CFNumber)
+    if lo > 1 {
+      VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: lo as CFNumber)
+    }
+  }
+
+  private func releaseQpBounds() {
+    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: 1 as CFNumber)
+    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: vtMaxAllowedQp as CFNumber)
+  }
+
+  private func initialSeedFloor(for budget: Int) -> Int? {
+    guard codec == kCMVideoCodecType_HEVC, budget > 0, budget < VideoCompressor.initialSeedBudgetBytes else {
+      return nil
+    }
+    let pixels = max(1, width * height)
+    let bpp = Double(budget) * 8.0 / Double(pixels)
+    // Reference bpp where unconstrained VT LLRC (~QP 34) lands on typical desktop code/UI.
+    let refBpp = actualChroma == .yuv444 ? 1.2 : 0.65
+    guard bpp < refBpp else { return nil }
+    let seed = 34 + Int((VideoCompressor.stepsPerFold * log(refBpp / max(0.05, bpp))).rounded())
+    return min(max(seed, 36), coarsestKeyQp)
+  }
+
+  private func holdKeyQuantizer() -> KeyHold? {
+    let coarsest = coarsestKeyQp
+    let decision: (range: ClosedRange<Int>, hold: KeyHold)? = state.withLock { state in
       guard state.qpHoldInFlight == 0 else { return nil }
       guard let plan = state.keyPlan, plan.budget > 0 else { return nil }
-      if exact {
+
+      // Mode A: explicit `plan.finest` (still-picture fine-keyframe mode in StreamSession) —
+      // clamps both floor and ceiling to hit the target sharpness within budget.
+      if let finest = plan.finest {
         var quantizer: Int
         if let last = state.lastKey {
           let steps = VideoCompressor.stepsPerFold * log(Double(max(1, last.bytes)) / Double(plan.budget))
           quantizer = last.quantizer + Int(steps.rounded())
-        } else if let free = state.freeKeyBytes, free > plan.budget {
-          // Nothing to work a quantizer out from yet, and the encoder's own key frame was over
-          // the budget: the coarsest, which is no larger than its own and is then known.
-          quantizer = VideoCompressor.coarsestKey
+        } else if codec != kCMVideoCodecType_H264, let free = state.freeKeyBytes, free > plan.budget {
+          quantizer = coarsest
         } else {
           return nil
         }
-        quantizer = min(max(quantizer, plan.finest ?? VideoCompressor.finestHeldKey), VideoCompressor.coarsestKey)
+        quantizer = min(max(quantizer, finest), coarsest)
         state.holding = true
         state.qpHoldActive = true
         state.qpHoldInFlight += 1
-        state.heldTo = quantizer
-        return quantizer...quantizer
+        return (quantizer...quantizer, KeyHold(quantizer: quantizer, floorOnly: false))
       }
-      guard let last = state.lastKey else { return nil }
+
+      // Mode B: budget-ceiling mode (`plan.finest == nil`, live LAN & WAN streaming).
+      // NEVER clamp `MaxAllowedFrameQP < 51` (63 on 10-bit 4:4:4): floor-only `floor...51`
+      // guarantees we never bloat keyframes above VideoToolbox's own rate-control choice.
+      let floor: Int
+      if let last = state.lastKey {
+        if last.bytes <= plan.budget && !last.floorBound {
+          // VT's own unconstrained choice already fits within budget: leave QP completely free.
+          return nil
+        }
+        let steps = VideoCompressor.stepsPerFold * log(Double(max(1, last.bytes)) / Double(plan.budget))
+        let fitting = last.quantizer + Int(steps.rounded())
+        if last.bytes <= plan.budget && fitting <= 24 {
+          return nil
+        }
+        guard fitting > 1 else { return nil }
+        floor = min(fitting, coarsest)
+      } else if let free = state.freeKeyBytes {
+        guard free > plan.budget else { return nil }
+        floor = coarsest
+      } else if let seeded = initialSeedFloor(for: plan.budget) {
+        floor = seeded
+      } else {
+        return nil
+      }
+
       state.holding = true
       state.qpHoldActive = true
       state.qpHoldInFlight += 1
-      let steps = VideoCompressor.stepsPerFold * log(Double(last.bytes) / Double(plan.budget))
-      let fitting = last.quantizer + Int(steps.rounded())
-      // Exactly what fits, where finer than the encoder's choice is allowed; otherwise a floor,
-      // which changes nothing when it is below what the encoder would choose.
-      if let finest = plan.finest {
-        let quantizer = min(max(fitting, finest), VideoCompressor.coarsestKey)
-        return quantizer...quantizer
-      }
-      return min(max(fitting, 1), VideoCompressor.coarsestKey)...51
+      return (floor...51, KeyHold(quantizer: floor, floorOnly: true))
     }
-    guard let range else { return false }
-    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: range.lowerBound as CFNumber)
-    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: range.upperBound as CFNumber)
-    return true
+    guard let decision else { return nil }
+    applyQpBounds(min8: decision.range.lowerBound, max8: decision.range.upperBound)
+    return decision.hold
   }
 
   /// Holds a crisp bounded QP window for a single still-text refinement P-frame so fine text edges
@@ -571,20 +642,25 @@ final class VideoCompressor {
         low = 18; high = 22
       }
       state.holding = true
-      state.heldTo = nil
       state.qpHoldActive = true
       state.qpHoldInFlight += 1
       return low...high
     }
     guard let range else { return false }
-    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: range.lowerBound as CFNumber)
-    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: range.upperBound as CFNumber)
+    applyQpBounds(min8: range.lowerBound, max8: range.upperBound)
     return true
   }
 
-  private func recordKey(quantizer: Int?, bytes: Int) {
+  private func recordKey(quantizer: Int?, bytes: Int, hold: KeyHold?) {
     state.withLock { state in
-      if let quantizer = quantizer ?? state.heldTo { state.lastKey = (quantizer, bytes) } else { state.freeKeyBytes = bytes }
+      if let actual = quantizer {
+        let floorBound = (hold?.floorOnly == true) && (actual <= (hold?.quantizer ?? 0) + 1)
+        state.lastKey = (actual, bytes, floorBound)
+      } else if let hold {
+        state.lastKey = (hold.quantizer, bytes, hold.floorOnly)
+      } else {
+        state.freeKeyBytes = bytes
+      }
     }
   }
 }

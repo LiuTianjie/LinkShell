@@ -45,7 +45,7 @@ final class NativeEncodeGate<Frame> {
     }
     let replaced = coalesced != nil
     coalesced = frame
-    dropped += 1
+    if replaced { dropped += 1 }
     return (nil, generation, replaced)
   }
 
@@ -221,6 +221,9 @@ final class NativeRecoveryGate {
 struct NativeChromaPolicy {
   static let downgradeBitrateBps = 8_000_000
   static let upgradeBitrateBps = 16_000_000
+  static let wanUpgradeDeliveredBps = 14_000_000
+  static let wanUpgradeMaxRttMs = 120.0
+  static let wanUpgradeMaxLossRate: Float = 0.02
   static let initialMinBitrate444Bps = 10_000_000
   static let initialLan2kMinBitrate444Bps = 14_000_000
   static let downgradeHoldSeconds = 1.5
@@ -272,8 +275,11 @@ struct NativeChromaPolicy {
     if preference == "420" { return .yuv420 }
     if preference == "444" { return .yuv444 }
     guard autoSupports444(width: width, height: height, fps: fps) else { return .yuv420 }
+    // Under `auto`, require a confirmed LAN path to start in 4:4:4 (never trust speculative
+    // initialBitrateBps = 20M on WAN); WAN starts in 4:2:0 and promotes only after measured delivery.
+    guard isLan else { return .yuv420 }
     if max(width, height) > 1920 {
-      return (isLan && bitrateBps >= initialLan2kMinBitrate444Bps) ? .yuv444 : .yuv420
+      return bitrateBps >= initialLan2kMinBitrate444Bps ? .yuv444 : .yuv420
     }
     return bitrateBps >= initialMinBitrate444Bps ? .yuv444 : .yuv420
   }
@@ -289,6 +295,9 @@ struct NativeChromaPolicy {
     fps: Int,
     isLan: Bool,
     targetBitrateBps: Int,
+    deliveredBitrateBps: Int = 0,
+    rttMs: Double = 20.0,
+    lossRate: Float = 0.0,
     now: Double
   ) -> NativeChromaMode {
     guard codec == .hevc, localSupports444, peerSupports444 else { return .yuv420 }
@@ -338,7 +347,18 @@ struct NativeChromaPolicy {
          overloaded.width == width && overloaded.height == height && overloaded.fps == fps {
         return .yuv420
       }
-      let bwHealthy = targetBitrateBps >= Self.upgradeBitrateBps && (!is2k || isLan)
+      let linkClean = rttMs.isFinite && rttMs <= Self.wanUpgradeMaxRttMs && lossRate <= Self.wanUpgradeMaxLossRate
+      let bwHealthy: Bool
+      if isLan {
+        bwHealthy = targetBitrateBps >= Self.upgradeBitrateBps && lossRate <= Self.wanUpgradeMaxLossRate
+      } else {
+        // On WAN, require real measured delivery >= 14 Mbps alongside >= 16 Mbps target + healthy RTT/loss
+        // so constrained WAN links never promote prematurely on speculative initial bitrate.
+        bwHealthy = !is2k
+          && targetBitrateBps >= Self.upgradeBitrateBps
+          && deliveredBitrateBps >= Self.wanUpgradeDeliveredBps
+          && linkClean
+      }
       if bwHealthy {
         if highBandwidthSince == nil { highBandwidthSince = now }
       } else {
@@ -482,9 +502,13 @@ final class NativeScreenSender {
   private var encodePeerSupportsLtr = true
   private var encodePeerSupports444 = false
   private var encodeLocalSupports444 = false
+  private var initialChromaResolvedForConnection = false
+  private var lastStatsSampleAt: Double = -.infinity
+  private var cachedDeliveredBitrateBps: Int = 0
+  private var cachedLossRate: Float = 0
   private let telemetryLock = NSLock()
   private var latestRttMs: Double = 20.0
-  private var latestIsLan: Bool = true
+  private var latestIsLan: Bool = false
   private var latestTargetBitrateBps: Int = 20_000_000
   private var vtDroppedFrames: UInt64 = 0
   private var statsLogTick: Int = 0
@@ -781,6 +805,10 @@ final class NativeScreenSender {
         let wasConnected = self.transportConnected
         self.transportConnected = (state == .connected)
         if state == .connected && !wasConnected {
+          self.initialChromaResolvedForConnection = false
+          self.lastStatsSampleAt = -.infinity
+          self.cachedDeliveredBitrateBps = 0
+          self.cachedLossRate = 0
           self.recoveryGate.requestInitialKeyframe()
           self.dirtyTracker.reset()
         }
@@ -1071,6 +1099,7 @@ final class NativeScreenSender {
         self.encodeLocalSupports444 = local444
         self.compressor = nil
         self.lastKeyBudgetBytes = 0
+        self.initialChromaResolvedForConnection = false
         self.dirtyTracker.reset()
         self.chromaPolicy.reset()
         self.clearLtrTokens()
@@ -1256,8 +1285,46 @@ final class NativeScreenSender {
     let now = CACurrentMediaTime()
     let targetBps = max(350_000, min(65_000_000, Int(advice.targetBitrateBps)))
     updateTargetBitrate(targetBps)
+    if !initialChromaResolvedForConnection || (now - lastStatsSampleAt >= 0.25) {
+      lastStatsSampleAt = now
+      if let stats = transport.stats() {
+        let sampledRtt = Double(stats.rttUs) / 1000.0
+        updateTelemetry(rttMs: sampledRtt > 0 ? sampledRtt : currentRttMs(), isLan: stats.isLan)
+        cachedDeliveredBitrateBps = Int(stats.deliveredBitrateBps)
+        cachedLossRate = max(stats.randomLossRate, stats.congestionLossRate)
+      }
+    }
     let isLan = currentIsLan()
     let rttMs = currentRttMs()
+
+    // Resolve initial chroma once the real connected path (`LAN` vs `WAN`) is known — before
+    // frame #1 creates a VideoToolbox session — so `auto` starts WAN in 4:2:0 and LAN in 4:4:4.
+    if !initialChromaResolvedForConnection {
+      initialChromaResolvedForConnection = true
+      let resolvedInitial = NativeChromaPolicy.initialChroma(
+        preference: initialChromaPref,
+        codec: activeCodec,
+        localSupports444: encodeLocalSupports444,
+        peerSupports444: encodePeerSupports444,
+        width: width,
+        height: height,
+        fps: targetFps,
+        isLan: isLan,
+        bitrateBps: targetBps
+      )
+      if resolvedInitial != activeChroma {
+        activeChroma = resolvedInitial
+        compressor = nil
+        lastKeyBudgetBytes = 0
+        chromaPolicy.reset()
+        clearLtrTokens()
+        lastAckedLtrToken = 0
+        let want444 = resolvedInitial == .yuv444
+        DispatchQueue.main.async { [weak self] in
+          self?.capturer?.setChroma444(want444)
+        }
+      }
+    }
 
     // Smooth dynamic 4:4:4 <-> 4:2:0 adaptation when `chroma="auto"`.
     let desiredChroma = chromaPolicy.evaluateDynamic(
@@ -1271,6 +1338,9 @@ final class NativeScreenSender {
       fps: targetFps,
       isLan: isLan,
       targetBitrateBps: targetBps,
+      deliveredBitrateBps: cachedDeliveredBitrateBps,
+      rttMs: rttMs,
+      lossRate: cachedLossRate,
       now: now
     )
     if desiredChroma != activeChroma {
@@ -1285,8 +1355,8 @@ final class NativeScreenSender {
       activeGateGen = encodeGate.resetAndClaimSlot()
       recoveryGate.resetForNewStream()
       transport.resetRecovery()
-      link.log(String(format: "native UDP dynamic chroma switch: %@ -> %@ (target=%d kbps, encEma=%.1fms, path=%@)",
-                      prev.label, desiredChroma.label, targetBps / 1000, chromaPolicy.encodeMsEma, isLan ? "LAN" : "WAN"))
+      link.log(String(format: "native UDP dynamic chroma switch: %@ -> %@ (target=%d kbps, delivered=%d kbps, encEma=%.1fms, path=%@)",
+                      prev.label, desiredChroma.label, targetBps / 1000, cachedDeliveredBitrateBps / 1000, chromaPolicy.encodeMsEma, isLan ? "LAN" : "WAN"))
       DispatchQueue.main.async { [weak self] in
         self?.capturer?.setChroma444(desiredChroma == .yuv444)
       }
@@ -1368,7 +1438,8 @@ final class NativeScreenSender {
     }
 
     // Commit LTR ACK latch only now that this frame is guaranteed to enter `compressor.encode(...)`.
-    if let ack32 = pendingAckToken32, !wantKey {
+    let committedAck32: UInt32? = !wantKey ? pendingAckToken32 : nil
+    if let ack32 = committedAck32 {
       lastAckedLtrToken = ack32
     }
 
@@ -1405,6 +1476,11 @@ final class NativeScreenSender {
 
       guard case .success(let encoded?) = result,
             let annexB = encoded.accessUnit(), !annexB.isEmpty else {
+        if let ack32 = committedAck32 {
+          self.encodeQueue.async { [weak self] in
+            if self?.lastAckedLtrToken == ack32 { self?.lastAckedLtrToken = 0 }
+          }
+        }
         if isRecoveryFrame {
           self.recoveryGate.complete(emitted: false, generation: recoveryGen, now: finishedAt)
         }
@@ -1544,7 +1620,7 @@ final class NativeScreenSender {
       codec: codecType,
       chroma: chromaMode,
       speedFirst: chromaMode == .yuv444,
-      srgbTransfer: true
+      srgbTransfer: chromaMode == .yuv444
     )
     if let created = try? VideoCompressor(setup) {
       if let earlier { created.learn(from: earlier) }
@@ -1562,7 +1638,7 @@ final class NativeScreenSender {
     setup.codec = kCMVideoCodecType_H264
     setup.chroma = .yuv420
     setup.speedFirst = false
-    setup.srgbTransfer = true
+    setup.srgbTransfer = false
     if let fallback = try? VideoCompressor(setup) {
       if let earlier { fallback.learn(from: earlier) }
       compressor = fallback

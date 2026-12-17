@@ -616,6 +616,15 @@ public final class NativeTransportSession {
     _ = ls_transport_notify_frame_decoded(handle, frameId, ltrToken, ok ? 1 : 0)
   }
 
+  /// Reports a soft discontinuity (e.g. receiver queue overflow or `refFrameId` gap) via
+  /// `decode_ok = 2` so transport requests an LTR-preserving `RECOVERY_EXPIRED` instead of wiping
+  /// `confirmed_ltr_token` (`decode_ok = 0` is reserved for actual hardware decoder failures).
+  public func notifyFrameDiscontinuity(frameId: UInt32, ltrToken: UInt32) {
+    lock.lock(); defer { lock.unlock() }
+    guard let handle else { return }
+    _ = ls_transport_notify_frame_decoded(handle, frameId, ltrToken, 2)
+  }
+
   public func sendPointer(
     generation: UInt32,
     x: Double,

@@ -88,7 +88,8 @@ final class NativeTransportTests: XCTestCase {
     XCTAssertNil(f5.admitted)
     XCTAssertTrue(f5.replacedEarlier)
     XCTAssertEqual(gate.pendingCount, 2)
-    XCTAssertEqual(gate.droppedCount, 3)
+    // Only overwritten coalesced slots count as drops (`f3` and `f4` were overwritten; `f5` will drain).
+    XCTAssertEqual(gate.droppedCount, 2)
 
     // Completing frame 1 transfers its slot directly to the newest coalesced frame (5).
     let next = gate.release(generation: f1.generation, drainCoalesced: true)
@@ -240,11 +241,11 @@ final class NativeTransportTests: XCTestCase {
     chroma = policy.evaluateDynamic(preference: "auto", codec: .hevc, localSupports444: true, peerSupports444: true, current: chroma, width: 1920, height: 1080, fps: 60, isLan: false, targetBitrateBps: 5_500_000, now: 11.6)
     XCTAssertEqual(chroma, .yuv420, "sustained < 8 Mbps must switch auto chroma down to 4:2:0")
 
-    // Recovers above 16 Mbps: respects 3 s hold & cooldown before switching back up to 4:4:4.
-    chroma = policy.evaluateDynamic(preference: "auto", codec: .hevc, localSupports444: true, peerSupports444: true, current: chroma, width: 1920, height: 1080, fps: 60, isLan: false, targetBitrateBps: 18_000_000, now: 12.0)
+    // Recovers above 16 Mbps on WAN ONLY with measured delivery >= 14 Mbps + healthy RTT/loss.
+    chroma = policy.evaluateDynamic(preference: "auto", codec: .hevc, localSupports444: true, peerSupports444: true, current: chroma, width: 1920, height: 1080, fps: 60, isLan: false, targetBitrateBps: 18_000_000, deliveredBitrateBps: 15_000_000, rttMs: 35.0, lossRate: 0.005, now: 12.0)
     XCTAssertEqual(chroma, .yuv420)
-    chroma = policy.evaluateDynamic(preference: "auto", codec: .hevc, localSupports444: true, peerSupports444: true, current: chroma, width: 1920, height: 1080, fps: 60, isLan: false, targetBitrateBps: 18_000_000, now: 15.1)
-    XCTAssertEqual(chroma, .yuv444, "sustained >= 16 Mbps must switch auto chroma back up to 4:4:4")
+    chroma = policy.evaluateDynamic(preference: "auto", codec: .hevc, localSupports444: true, peerSupports444: true, current: chroma, width: 1920, height: 1080, fps: 60, isLan: false, targetBitrateBps: 18_000_000, deliveredBitrateBps: 15_000_000, rttMs: 35.0, lossRate: 0.005, now: 15.1)
+    XCTAssertEqual(chroma, .yuv444, "sustained >= 16 Mbps target + >= 14 Mbps delivered must switch auto chroma back up to 4:4:4")
   }
 
   func testNativeSenderInputAccepts3ByteAnd7ByteClicksAndPointerScroll() throws {
@@ -961,6 +962,265 @@ final class NativeTransportTests: XCTestCase {
     let decoded2 = try XCTUnwrap(pic2)
     XCTAssertEqual(decoded2.width, 320)
     XCTAssertEqual(decoded2.height, 180)
+  }
+
+  func testHevcKeyPlanFloorOnlyAvoidsLanBloatShrinksWanAndPreservesLtr() throws {
+    guard VideoCompressor.supportsHardware444() else {
+      throw XCTSkip("Hardware HEVC 4:4:4 not supported on this host")
+    }
+    // Render a crisp 1080p high-contrast grid/text-like test frame (realistic desktop density).
+    let w = 1920, h = 1080
+    let bgra = try makeDesktopTextPixelBuffer(width: w, height: h, bgra: true)
+    let nv12 = try makeDesktopTextPixelBuffer(width: w, height: h, bgra: false)
+
+    func encodeSync(_ comp: VideoCompressor, _ buf: CVPixelBuffer, idx: Int64, key: Bool, acked: [UInt64] = [], label: String) throws -> VideoCompressor.Frame {
+      let exp = expectation(description: "enc-\(label)")
+      var resOut: Result<VideoCompressor.Frame?, VideoCompressor.Failure>?
+      comp.encode(buf, at: CMTime(value: idx, timescale: 60), key: key, refresh: false, acknowledged: acked) { res in
+        resOut = res
+        exp.fulfill()
+      }
+      wait(for: [exp], timeout: 5.0)
+      switch resOut {
+      case .success(let f?):
+        return f
+      case .success(nil):
+        XCTFail("\(label): VT dropped frame")
+        throw XCTSkip("unreachable")
+      case .failure(let err):
+        XCTFail("\(label): VT encode error \(err)")
+        throw err
+      case nil:
+        XCTFail("\(label): callback never fired")
+        throw XCTSkip("unreachable")
+      }
+    }
+
+    // 1. LAN 4:4:4 (`budget = 512 KB`, `finest = nil`): keyframe #2 must NOT bloat above keyframe #1
+    // (previously `finestHeldKey=24` without +12 10-bit offset forced avgQp=12 and +63..219% bloat!).
+    let lan444 = try VideoCompressor(.init(
+      width: w, height: h, fps: 60, bitrate: 20_000_000, ceiling: nil,
+      lowLatency: true, longTermReferences: true,
+      codec: kCMVideoCodecType_HEVC, chroma: .yuv444, speedFirst: true, srgbTransfer: true
+    ))
+    defer { lan444.finish() }
+    lan444.keyPlan = .init(budget: 512_000, finest: nil)
+    let lanK1 = try encodeSync(lan444, bgra, idx: 0, key: true, label: "lan444-K1")
+    let lanK1Bytes = try XCTUnwrap(lanK1.accessUnit()).count
+    let tok1 = try XCTUnwrap(lanK1.referenceToken, "LAN HEVC 4:4:4 IDR must emit LTR token")
+    _ = try encodeSync(lan444, bgra, idx: 10, key: false, acked: [tok1], label: "lan444-P1")
+    let lanK2 = try encodeSync(lan444, bgra, idx: 20, key: true, label: "lan444-K2")
+    let lanK2Bytes = try XCTUnwrap(lanK2.accessUnit()).count
+    XCTAssertNotNil(lanK2.referenceToken, "Subsequent LAN HEVC 4:4:4 IDR after ACK must preserve LTR token")
+    XCTAssertLessThanOrEqual(
+      lanK2Bytes, Int(Double(lanK1Bytes) * 1.15),
+      "Floor-only HEVC KeyPlan(finest: nil) must never bloat LAN keyframes (\(lanK1Bytes) -> \(lanK2Bytes))"
+    )
+
+    // 2. Constrained 5.5M WAN 10-bit HEVC 4:4:4 (`budget = 64 KB`): cold session seeds initial floor
+    // with +12 10-bit QpBdOffset so keyframes genuinely shrink below 120 KB instead of stalling at 467 KB!
+    let wan444 = try VideoCompressor(.init(
+      width: w, height: h, fps: 60, bitrate: 3_000_000, ceiling: nil,
+      lowLatency: true, longTermReferences: true,
+      codec: kCMVideoCodecType_HEVC, chroma: .yuv444, speedFirst: true, srgbTransfer: true
+    ))
+    defer { wan444.finish() }
+    wan444.keyPlan = .init(budget: 64_000, finest: nil)
+    let wanK1 = try encodeSync(wan444, bgra, idx: 0, key: true, label: "wan444-K1")
+    let wanK1Bytes = try XCTUnwrap(wanK1.accessUnit()).count
+    let wanTok1 = try XCTUnwrap(wanK1.referenceToken, "Floor-held WAN HEVC 4:4:4 IDR must preserve LTR token")
+    XCTAssertGreaterThanOrEqual(wanK1.quantizer ?? 0, 42, "10-bit HEVC 4:4:4 WAN keyframe must honor 8-bit-equivalent QP floor (+12 VT offset)")
+    XCTAssertLessThan(wanK1Bytes, 120_000, "Constrained WAN 10-bit 4:4:4 IDR must shrink well below 120 KB (got \(wanK1Bytes))")
+    // At 3 Mbps / 60 fps LLRC may VBV-drop an immediate odd frame; retry just like `NativeRecoveryGate`.
+    func encodeWithVbvRetry(_ comp: VideoCompressor, _ buf: CVPixelBuffer, startIdx: Int64, key: Bool, acked: [UInt64] = [], label: String) throws -> (VideoCompressor.Frame, Int64) {
+      for offset in Int64(0)..<4 {
+        let idx = startIdx + offset
+        let exp = expectation(description: "\(label)-\(idx)")
+        var resOut: Result<VideoCompressor.Frame?, VideoCompressor.Failure>?
+        comp.encode(buf, at: CMTime(value: idx, timescale: 60), key: key, refresh: false, acknowledged: acked) { res in
+          resOut = res
+          exp.fulfill()
+        }
+        wait(for: [exp], timeout: 5.0)
+        switch resOut {
+        case .success(let f?):
+          return (f, idx)
+        case .success(nil):
+          continue
+        case .failure(let err):
+          XCTFail("\(label): VT encode error \(err)")
+          throw err
+        case nil:
+          XCTFail("\(label): callback never fired")
+          throw XCTSkip("unreachable")
+        }
+      }
+      XCTFail("\(label): VT dropped 4 consecutive frames")
+      throw XCTSkip("unreachable")
+    }
+    let (_, ackIdx) = try encodeWithVbvRetry(wan444, bgra, startIdx: 1, key: false, acked: [wanTok1], label: "wan444-P")
+    let (wanK2, _) = try encodeWithVbvRetry(wan444, bgra, startIdx: ackIdx + 1, key: true, label: "wan444-K2")
+    let wanK2Bytes = try XCTUnwrap(wanK2.accessUnit()).count
+    XCTAssertNotNil(wanK2.referenceToken, "Subsequent floor-held WAN HEVC 4:4:4 IDR must preserve LTR token")
+    XCTAssertLessThan(wanK2Bytes, 120_000, "Repeated WAN 10-bit 4:4:4 IDR must stay bounded (got \(wanK2Bytes))")
+
+    // 3. Constrained WAN 8-bit HEVC 4:2:0 (`budget = 64 KB`, `srgbTransfer: false`): shrinks cleanly,
+    // preserves LTR token, and tags ITU_R_709_2 (not IEC_sRGB) to match ScreenCaptureKit 420v!
+    let wan420 = try VideoCompressor(.init(
+      width: w, height: h, fps: 60, bitrate: 3_000_000, ceiling: nil,
+      lowLatency: true, longTermReferences: true,
+      codec: kCMVideoCodecType_HEVC, chroma: .yuv420, speedFirst: false, srgbTransfer: false
+    ))
+    defer { wan420.finish() }
+    XCTAssertFalse(wan420.srgbTransfer)
+    wan420.keyPlan = .init(budget: 64_000, finest: nil)
+    let wan420K1 = try encodeSync(wan420, nv12, idx: 0, key: true, label: "wan420-K1")
+    let wan420Data = try XCTUnwrap(wan420K1.accessUnit())
+    XCTAssertNotNil(wan420K1.referenceToken, "Floor-held WAN HEVC 4:2:0 IDR must preserve LTR token")
+    XCTAssertGreaterThanOrEqual(wan420K1.quantizer ?? 0, 40)
+    XCTAssertLessThan(wan420Data.count, 110_000, "Constrained WAN HEVC 4:2:0 IDR must shrink below 110 KB (got \(wan420Data.count))")
+    let dec = NativeVideoDecoder()
+    let (decoded420, ok420) = dec.decode(annexB: wan420Data, codec: .hevc, chroma: .yuv420)
+    XCTAssertTrue(ok420)
+    let buf420 = try XCTUnwrap(decoded420?.buffer)
+    let tf420 = CVBufferCopyAttachment(buf420, kCVImageBufferTransferFunctionKey, nil) as? String
+    XCTAssertEqual(tf420, kCVImageBufferTransferFunction_ITU_R_709_2 as String)
+  }
+
+  func testNativeChromaPolicyRequiresLanToStart444AndMeasuredDeliveryOnWan() {
+    // Under `auto`, WAN (`isLan: false`) must ALWAYS start in 4:2:0 even with speculative 20 Mbps initial bitrate.
+    XCTAssertEqual(
+      NativeChromaPolicy.initialChroma(
+        preference: "auto", codec: .hevc, localSupports444: true, peerSupports444: true,
+        width: 1920, height: 1080, fps: 60, isLan: false, bitrateBps: 20_000_000
+      ),
+      .yuv420
+    )
+    // Explicit `chroma="444"` on WAN is still honored when peer + hardware support it.
+    XCTAssertEqual(
+      NativeChromaPolicy.initialChroma(
+        preference: "444", codec: .hevc, localSupports444: true, peerSupports444: true,
+        width: 1920, height: 1080, fps: 60, isLan: false, bitrateBps: 20_000_000
+      ),
+      .yuv444
+    )
+
+    // Dynamic WAN upgrade requires real measured delivery >= 14 Mbps + healthy RTT/loss (never speculative target).
+    var policy = NativeChromaPolicy()
+    var chroma: NativeChromaMode = .yuv420
+    chroma = policy.evaluateDynamic(
+      preference: "auto", codec: .hevc, localSupports444: true, peerSupports444: true,
+      current: chroma, width: 1920, height: 1080, fps: 60, isLan: false,
+      targetBitrateBps: 20_000_000, deliveredBitrateBps: 5_500_000, rttMs: 40.0, lossRate: 0.0, now: 1.0
+    )
+    chroma = policy.evaluateDynamic(
+      preference: "auto", codec: .hevc, localSupports444: true, peerSupports444: true,
+      current: chroma, width: 1920, height: 1080, fps: 60, isLan: false,
+      targetBitrateBps: 20_000_000, deliveredBitrateBps: 5_500_000, rttMs: 40.0, lossRate: 0.0, now: 6.0
+    )
+    XCTAssertEqual(chroma, .yuv420, "5.5M delivered WAN must never promote to 4:4:4 even if target is 20M")
+
+    // High loss or high RTT blocks WAN 4:4:4 promotion even with >= 14 Mbps delivered.
+    chroma = policy.evaluateDynamic(
+      preference: "auto", codec: .hevc, localSupports444: true, peerSupports444: true,
+      current: chroma, width: 1920, height: 1080, fps: 60, isLan: false,
+      targetBitrateBps: 20_000_000, deliveredBitrateBps: 16_000_000, rttMs: 40.0, lossRate: 0.05, now: 7.0
+    )
+    chroma = policy.evaluateDynamic(
+      preference: "auto", codec: .hevc, localSupports444: true, peerSupports444: true,
+      current: chroma, width: 1920, height: 1080, fps: 60, isLan: false,
+      targetBitrateBps: 20_000_000, deliveredBitrateBps: 16_000_000, rttMs: 40.0, lossRate: 0.05, now: 11.0
+    )
+    XCTAssertEqual(chroma, .yuv420, "lossy WAN must not promote to 4:4:4")
+
+    // Healthy >= 14 Mbps delivered + >= 16 Mbps target + low RTT/loss for >= 3 s promotes WAN to 4:4:4.
+    chroma = policy.evaluateDynamic(
+      preference: "auto", codec: .hevc, localSupports444: true, peerSupports444: true,
+      current: chroma, width: 1920, height: 1080, fps: 60, isLan: false,
+      targetBitrateBps: 20_000_000, deliveredBitrateBps: 16_000_000, rttMs: 35.0, lossRate: 0.005, now: 12.0
+    )
+    XCTAssertEqual(chroma, .yuv420)
+    chroma = policy.evaluateDynamic(
+      preference: "auto", codec: .hevc, localSupports444: true, peerSupports444: true,
+      current: chroma, width: 1920, height: 1080, fps: 60, isLan: false,
+      targetBitrateBps: 20_000_000, deliveredBitrateBps: 16_000_000, rttMs: 35.0, lossRate: 0.005, now: 15.1
+    )
+    XCTAssertEqual(chroma, .yuv444)
+
+    // Single coalesced frame drained without overwrite records 0 drops.
+    let gate = NativeEncodeGate<Int>(maxPendingFrames: 2)
+    let a = gate.submit(1)
+    _ = gate.submit(2)
+    let c = gate.submit(3)
+    XCTAssertNil(c.admitted)
+    XCTAssertFalse(c.replacedEarlier)
+    XCTAssertEqual(gate.droppedCount, 0)
+    XCTAssertEqual(gate.release(generation: a.generation, drainCoalesced: true).next, 3)
+    XCTAssertEqual(gate.droppedCount, 0)
+  }
+
+  func testNativeTransportNotifyFrameDiscontinuityBridge() throws {
+    var senderCfg = NativeTransportConfig()
+    senderCfg.bindAddr = "127.0.0.1:0"
+    senderCfg.advertisedIPs = ["127.0.0.1"]
+    var receiverCfg = NativeTransportConfig()
+    receiverCfg.bindAddr = "127.0.0.1:0"
+    let sender = try XCTUnwrap(NativeTransportSession(sender: true, config: senderCfg))
+    let receiver = try XCTUnwrap(NativeTransportSession(sender: false, config: receiverCfg))
+    defer { sender.close(); receiver.close() }
+    let offer = try XCTUnwrap(sender.senderOfferJSON())
+    let answer = try XCTUnwrap(receiver.receiverConnectOffer(json: offer))
+    XCTAssertTrue(sender.senderAcceptAnswer(json: answer))
+    // Exercises the Swift -> C FFI bridge for `decode_ok == 2` soft discontinuity.
+    receiver.notifyFrameDiscontinuity(frameId: 5, ltrToken: 0)
+  }
+
+  private func makeDesktopTextPixelBuffer(width: Int, height: Int, bgra: Bool) throws -> CVPixelBuffer {
+    var pb: CVPixelBuffer?
+    let fmt = bgra ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    let status = CVPixelBufferCreate(
+      nil, width, height, fmt,
+      [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary,
+      &pb
+    )
+    XCTAssertEqual(status, kCVReturnSuccess)
+    let buf = try XCTUnwrap(pb)
+    CVPixelBufferLockBaseAddress(buf, [])
+    defer { CVPixelBufferUnlockBaseAddress(buf, []) }
+    if bgra, let base = CVPixelBufferGetBaseAddress(buf) {
+      let ptr = base.assumingMemoryBound(to: UInt8.self)
+      let bpr = CVPixelBufferGetBytesPerRow(buf)
+      for y in 0..<height {
+        let row = ptr + y * bpr
+        let textBand = (y % 22) < 10
+        for x in 0..<width {
+          if textBand && x >= 120 && x < width - 120 && ((x % 12) < 5) && (((x / 12 + y / 22) % 3) != 0) {
+            row[x * 4] = 225; row[x * 4 + 1] = 215; row[x * 4 + 2] = 235; row[x * 4 + 3] = 255
+          } else {
+            row[x * 4] = 28; row[x * 4 + 1] = 28; row[x * 4 + 2] = 32; row[x * 4 + 3] = 255
+          }
+        }
+      }
+    } else if !bgra,
+              let yBase = CVPixelBufferGetBaseAddressOfPlane(buf, 0),
+              let uvBase = CVPixelBufferGetBaseAddressOfPlane(buf, 1) {
+      let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+      let yBpr = CVPixelBufferGetBytesPerRowOfPlane(buf, 0)
+      for y in 0..<height {
+        let row = yPtr + y * yBpr
+        let textBand = (y % 22) < 10
+        for x in 0..<width {
+          row[x] = (textBand && x >= 120 && x < width - 120 && ((x % 12) < 5) && (((x / 12 + y / 22) % 3) != 0)) ? 215 : 32
+        }
+      }
+      let uvPtr = uvBase.assumingMemoryBound(to: UInt8.self)
+      let uvBpr = CVPixelBufferGetBytesPerRowOfPlane(buf, 1)
+      for y in 0..<(height / 2) {
+        let row = uvPtr + y * uvBpr
+        for x in 0..<width { row[x] = 128 }
+      }
+    }
+    return buf
   }
 
   private func makeTestPixelBuffer(width: Int, height: Int, format: OSType) throws -> CVPixelBuffer {
