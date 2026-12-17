@@ -657,7 +657,31 @@ class NativeViewerSession {
     std::lock_guard<std::mutex> lock(turn_cfg_mu_);
     if (native.contains("turnServers") && native["turnServers"].is_array()) {
       const auto& arr = native["turnServers"];
-      turn_servers_json_ = arr.empty() ? std::string{} : arr.dump();
+      std::vector<linkshell::native_core::IceServerSpec> specs;
+      for (const auto& item : arr) {
+        if (!item.is_object()) continue;
+        linkshell::native_core::IceServerSpec spec;
+        if (item.contains("urls")) {
+          if (item["urls"].is_string()) {
+            spec.urls.push_back(item["urls"].get<std::string>());
+          } else if (item["urls"].is_array()) {
+            for (const auto& u : item["urls"]) {
+              if (u.is_string()) spec.urls.push_back(u.get<std::string>());
+            }
+          }
+        }
+        if (item.contains("username") && item["username"].is_string()) {
+          spec.username = item["username"].get<std::string>();
+        }
+        if (item.contains("credential") && item["credential"].is_string()) {
+          spec.credential = item["credential"].get<std::string>();
+        }
+        if (!spec.urls.empty()) specs.push_back(std::move(spec));
+      }
+      auto parsed = linkshell::native_core::InspectIceServers(specs);
+      stun_servers_csv_ = std::move(parsed.stun_servers_csv);
+      has_turn_relay_ = parsed.has_turn_relay;
+      turn_servers_json_ = parsed.has_turn_relay ? arr.dump() : std::string{};
     }
     if (native.contains("relayKbps") && native["relayKbps"].is_number()) {
       turn_max_kbps_ = linkshell::native_core::SanitizeTurnMaxKbps(
@@ -686,23 +710,28 @@ class NativeViewerSession {
       return;
     }
 
+    std::string stun_servers_csv;
     std::string turn_servers_json;
     uint32_t turn_max_kbps = 0;
+    bool has_turn_relay = false;
     {
       std::lock_guard<std::mutex> lock(turn_cfg_mu_);
+      stun_servers_csv = stun_servers_csv_;
       turn_servers_json = turn_servers_json_;
       turn_max_kbps = turn_max_kbps_;
+      has_turn_relay = has_turn_relay_;
     }
 
     std::string local_ips = LocalViewerCandidateIPsCsv();
     LsTransportConfig cfg{};
     cfg.bind_addr = "0.0.0.0:0";
     cfg.advertised_ips = local_ips.empty() ? nullptr : local_ips.c_str();
-    cfg.handshake_timeout_ms = turn_servers_json.empty() ? 1800 : 5000;
+    cfg.handshake_timeout_ms = has_turn_relay ? 6000 : 1800;
     cfg.frame_deadline_ms = 150;
     cfg.supports_hevc = (!prefer_h264_ && D3D11VideoDecoder::SupportsHardwareHevc()) ? 1 : 0;
     cfg.supports_yuv444 = (!prefer_h264_ && D3D11VideoDecoder::SupportsHardware444()) ? 1 : 0;
     cfg.supports_ltr = 1;
+    cfg.stun_servers = stun_servers_csv.empty() ? nullptr : stun_servers_csv.c_str();
     cfg.turn_servers_json = turn_servers_json.empty() ? nullptr : turn_servers_json.c_str();
     cfg.turn_max_kbps = turn_max_kbps;
 
@@ -1308,8 +1337,10 @@ class NativeViewerSession {
   linkshell::native_core::EarlyCandidateQueue pending_remote_candidates_;
 
   std::mutex turn_cfg_mu_;
+  std::string stun_servers_csv_;
   std::string turn_servers_json_;
   uint32_t turn_max_kbps_ = 0;
+  bool has_turn_relay_ = false;
 
   std::mutex local_cand_mu_;
   bool answer_emitted_ = false;

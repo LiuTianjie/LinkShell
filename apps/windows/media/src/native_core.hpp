@@ -1141,4 +1141,63 @@ inline uint32_t SanitizeTurnMaxKbps(int64_t relay_kbps) noexcept {
   return static_cast<uint32_t>(relay_kbps);
 }
 
+struct IceServerSpec {
+  std::vector<std::string> urls;
+  std::string username;
+  std::string credential;
+};
+
+struct ParsedIceServers {
+  std::string stun_servers_csv;
+  bool has_turn_relay = false;
+};
+
+// Extracts ordered, deduplicated UDP `stun:` servers (including China coturn STUN & custom
+// `LINKSHELL_ICE_SERVERS`) and detects whether at least one authenticated UDP `turn:` relay
+// is configured (distinguishing STUN-only `turn=0` lists from real TURN relay sessions).
+inline ParsedIceServers InspectIceServers(const std::vector<IceServerSpec>& servers) {
+  ParsedIceServers out;
+  std::vector<std::string> seen_stun_lower;
+
+  for (const auto& srv : servers) {
+    const bool has_creds = !srv.username.empty() && !srv.credential.empty();
+    for (const auto& raw_url : srv.urls) {
+      std::string url = helper::TrimAscii(raw_url);
+      if (url.empty()) continue;
+      std::string lower = helper::ToLowerAscii(url);
+
+      if (lower.rfind("stun:", 0) == 0) {
+        size_t qpos = url.find('?');
+        if (qpos != std::string::npos) {
+          std::string query_lower = lower.substr(qpos + 1);
+          if (query_lower.find("transport=tcp") != std::string::npos) continue;
+        }
+        std::string hostport = url.substr(5, qpos == std::string::npos ? std::string::npos : (qpos - 5));
+        if (hostport.rfind("//", 0) == 0) hostport.erase(0, 2);
+        hostport = helper::TrimAscii(hostport);
+        if (hostport.empty() || hostport.find(',') != std::string::npos) continue;
+        std::string key = helper::ToLowerAscii(hostport);
+        if (std::find(seen_stun_lower.begin(), seen_stun_lower.end(), key) == seen_stun_lower.end()) {
+          seen_stun_lower.push_back(std::move(key));
+          if (!out.stun_servers_csv.empty()) out.stun_servers_csv.push_back(',');
+          out.stun_servers_csv += hostport;
+        }
+      } else if (lower.rfind("turn:", 0) == 0) {
+        size_t qpos = lower.find('?');
+        if (qpos != std::string::npos) {
+          std::string query_lower = lower.substr(qpos + 1);
+          if (query_lower.find("transport=tcp") != std::string::npos) continue;
+        }
+        std::string hostport = url.substr(5, qpos == std::string::npos ? std::string::npos : (qpos - 5));
+        if (hostport.rfind("//", 0) == 0) hostport.erase(0, 2);
+        hostport = helper::TrimAscii(hostport);
+        if (!hostport.empty() && has_creds) {
+          out.has_turn_relay = true;
+        }
+      }
+    }
+  }
+  return out;
+}
+
 }  // namespace linkshell::native_core

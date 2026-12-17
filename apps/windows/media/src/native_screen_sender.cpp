@@ -739,8 +739,33 @@ bool NativeScreenSender::Open(const json& msg) {
   audio_enabled_ = msg.value("audio", false);
 
   std::string turn_servers_json;
+  linkshell::native_core::ParsedIceServers parsed_ice;
   if (msg.contains("turnServers") && msg["turnServers"].is_array() && !msg["turnServers"].empty()) {
-    turn_servers_json = msg["turnServers"].dump();
+    std::vector<linkshell::native_core::IceServerSpec> specs;
+    for (const auto& item : msg["turnServers"]) {
+      if (!item.is_object()) continue;
+      linkshell::native_core::IceServerSpec spec;
+      if (item.contains("urls")) {
+        if (item["urls"].is_string()) {
+          spec.urls.push_back(item["urls"].get<std::string>());
+        } else if (item["urls"].is_array()) {
+          for (const auto& u : item["urls"]) {
+            if (u.is_string()) spec.urls.push_back(u.get<std::string>());
+          }
+        }
+      }
+      if (item.contains("username") && item["username"].is_string()) {
+        spec.username = item["username"].get<std::string>();
+      }
+      if (item.contains("credential") && item["credential"].is_string()) {
+        spec.credential = item["credential"].get<std::string>();
+      }
+      if (!spec.urls.empty()) specs.push_back(std::move(spec));
+    }
+    parsed_ice = linkshell::native_core::InspectIceServers(specs);
+    if (parsed_ice.has_turn_relay) {
+      turn_servers_json = msg["turnServers"].dump();
+    }
   }
   uint32_t turn_max_kbps = 0;
   if (msg.contains("relayKbps") && msg["relayKbps"].is_number()) {
@@ -767,11 +792,12 @@ bool NativeScreenSender::Open(const json& msg) {
   cfg.initial_bitrate_bps = 20'000'000;
   cfg.min_bitrate_bps = 350'000;
   cfg.max_bitrate_bps = 65'000'000;
-  cfg.handshake_timeout_ms = turn_servers_json.empty() ? 2000 : 5000;
+  cfg.handshake_timeout_ms = parsed_ice.has_turn_relay ? 6000 : 2000;
   cfg.frame_deadline_ms = 150;
   cfg.supports_hevc = want_hevc_ ? 1 : 0;
   cfg.supports_yuv444 = offer_444 ? 1 : 0;
   cfg.supports_ltr = 1;
+  cfg.stun_servers = parsed_ice.stun_servers_csv.empty() ? nullptr : parsed_ice.stun_servers_csv.c_str();
   cfg.turn_servers_json = turn_servers_json.empty() ? nullptr : turn_servers_json.c_str();
   cfg.turn_max_kbps = turn_max_kbps;
 

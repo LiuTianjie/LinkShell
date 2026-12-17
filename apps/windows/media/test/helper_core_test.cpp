@@ -509,6 +509,24 @@ int main() {
     assert(SanitizeTurnMaxKbps(100) == 250u);
     assert(SanitizeTurnMaxKbps(3000) == 3000u);
     assert(SanitizeTurnMaxKbps(999999) == 50'000u);
+
+    // InspectIceServers: STUN-only list (`turn=0`) must NOT flip has_turn_relay, while preserving
+    // ordered deduplicated gateway/custom STUN URLs (incl. China coturn STUN).
+    auto stun_only = InspectIceServers({
+        {{"stun:turn.itool.tech:3478", "STUN:stun.cloudflare.com:3478", "stun:turn.itool.tech:3478", "stuns:ignored:5349"}, "", ""},
+        {{"turn:turn.itool.tech:3478?transport=tcp"}, "u", "p"},
+        {{"turns:turn.itool.tech:5349"}, "u", "p"},
+        {{"turn:turn.itool.tech:3478?transport=udp"}, "", ""},  // missing credentials
+    });
+    assert(!stun_only.has_turn_relay);
+    assert(stun_only.stun_servers_csv == "turn.itool.tech:3478,stun.cloudflare.com:3478");
+
+    auto with_turn = InspectIceServers({
+        {{"stun:turn.itool.tech:3478"}, "", ""},
+        {{"turn:turn.itool.tech:3478?transport=udp", "turn:turn.itool.tech:3478?transport=tcp"}, "1700000:u", "secret"},
+    });
+    assert(with_turn.has_turn_relay);
+    assert(with_turn.stun_servers_csv == "turn.itool.tech:3478");
   }
 
   std::cout << "helper_core_test passed\n";

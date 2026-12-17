@@ -324,7 +324,10 @@ test('Windows native C++20 helpers and WPF setup engine maintain multi-GPU, dyna
   assert.match(viewerMain, /\bSelectCandidateIPs\b/);
   assert.match(viewerMain, /\bAF_UNSPEC\b/);
   assert.match(viewerMain, /\bAF_INET6\b/);
+  assert.match(viewerMain, /cfg\.stun_servers\s*=/);
   assert.match(viewerMain, /cfg\.turn_servers_json\s*=/);
+  assert.match(viewerMain, /\bInspectIceServers\b/);
+  assert.match(viewerMain, /has_turn_relay\s*\?\s*6000\s*:\s*1800/);
   assert.match(viewerMain, /cfg\.turn_max_kbps\s*=/);
   assert.match(viewerMain, /cbs\.on_local_candidate\s*=/);
   assert.match(viewerMain, /\bls_transport_add_remote_candidate_json\b/);
@@ -389,7 +392,10 @@ test('Windows native C++20 helpers and WPF setup engine maintain multi-GPU, dyna
   assert.match(nativeSenderCpp, /\bcapture_wake_seq_\b/);
   assert.match(nativeSenderCpp, /\bAF_UNSPEC\b/);
   assert.match(nativeSenderCpp, /\bAF_INET6\b/);
+  assert.match(nativeSenderCpp, /cfg\.stun_servers\s*=/);
   assert.match(nativeSenderCpp, /cfg\.turn_servers_json\s*=/);
+  assert.match(nativeSenderCpp, /\bInspectIceServers\b/);
+  assert.match(nativeSenderCpp, /parsed_ice\.has_turn_relay\s*\?\s*6000\s*:\s*2000/);
   assert.match(nativeSenderCpp, /cfg\.turn_max_kbps\s*=/);
   assert.match(nativeSenderCpp, /cbs\.on_local_candidate\s*=/);
   assert.match(nativeSenderCpp, /\bls_transport_add_remote_candidate_json\b/);
