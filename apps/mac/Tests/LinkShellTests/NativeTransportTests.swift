@@ -1162,6 +1162,97 @@ final class NativeTransportTests: XCTestCase {
     XCTAssertEqual(gate.droppedCount, 0)
   }
 
+  func testHevcLtrRefreshRespectsFloorOnlyKeyPlanBudgetAndPreservesKeyEstimate() throws {
+    guard VideoCompressor.supportsHardware444() else {
+      throw XCTSkip("Hardware HEVC 4:4:4 not supported on this host")
+    }
+    let w = 1920, h = 1080
+    let sceneA = try makeDesktopTextPixelBuffer(width: w, height: h, bgra: true)
+    // Distinct full-screen Scene B (inverted palette + shifted grid) to trigger intra coding on refresh.
+    let sceneB = try makeDesktopTextPixelBuffer(width: w, height: h, bgra: true, variant: 1)
+
+    let comp = try VideoCompressor(.init(
+      width: w, height: h, fps: 60, bitrate: 14_000_000, ceiling: nil,
+      lowLatency: true, longTermReferences: true,
+      codec: kCMVideoCodecType_HEVC, chroma: .yuv444, speedFirst: true, srgbTransfer: true
+    ))
+    defer { comp.finish() }
+    guard comp.longTermReferences else {
+      throw XCTSkip("Hardware VideoToolbox encoder does not support EnableLTR on this host")
+    }
+
+    let decoder = NativeVideoDecoder()
+    func encodeOne(_ buf: CVPixelBuffer, idx: Int64, key: Bool, refresh: Bool, acked: [UInt64], label: String) throws -> VideoCompressor.Frame {
+      let exp = expectation(description: "ltr-budget-\(label)")
+      var resOut: Result<VideoCompressor.Frame?, VideoCompressor.Failure>?
+      var holdActiveInCallback = true
+      comp.encode(buf, at: CMTime(value: idx, timescale: 60), key: key, refresh: refresh, acknowledged: acked) { res in
+        holdActiveInCallback = comp.hasActiveQpHold
+        resOut = res
+        exp.fulfill()
+      }
+      wait(for: [exp], timeout: 5.0)
+      XCTAssertFalse(holdActiveInCallback, "\(label): hasActiveQpHold must be false before done() runs")
+      switch resOut {
+      case .success(let f?): return f
+      default:
+        XCTFail("\(label): expected encoded frame, got \(String(describing: resOut))")
+        throw XCTSkip("unreachable")
+      }
+    }
+
+    // 1. Encode IDR on Scene A at 14M (`budget = 140 KB`), decode, and ACK LTR token.
+    comp.keyPlan = .init(budget: 140_000, finest: nil)
+    let k0 = try encodeOne(sceneA, idx: 0, key: true, refresh: false, acked: [], label: "k0")
+    let tok0 = try XCTUnwrap(k0.referenceToken, "IDR must emit LTR token")
+    let (_, ok0) = decoder.decode(annexB: try XCTUnwrap(k0.accessUnit()), codec: .hevc, chroma: .yuv444)
+    XCTAssertTrue(ok0)
+
+    // 2. Feed several quiet Scene A P-frames so LLRC's P-frame QP drops low (~16–20),
+    // and run a small incremental LTR refresh on Scene A (must NOT poison `lastKey`!).
+    _ = try encodeOne(sceneA, idx: 1, key: false, refresh: false, acked: [tok0], label: "p1-ack")
+    for i in Int64(2)...6 {
+      _ = try encodeOne(sceneA, idx: i, key: false, refresh: false, acked: [], label: "p-quiet-\(i)")
+    }
+    let smallRefresh = try encodeOne(sceneA, idx: 7, key: false, refresh: true, acked: [], label: "small-refresh")
+    XCTAssertTrue(smallRefresh.ltrRefresh)
+    let smallBytes = try XCTUnwrap(smallRefresh.accessUnit()).count
+    XCTAssertLessThan(smallBytes, 140_000)
+
+    // 3. Tighten budget to constrained WAN (`64 KB`), drop a Scene B delta, then force a full-screen
+    // Scene B LTR refresh:
+    // - Because `smallRefresh` did NOT poison `lastKey`, `burstRefresh1` immediately enforces a
+    //   budget-derived floor (`avgQp >= 35`, never unconstrained QP 16!) AND records the overshoot.
+    // - Because `recordKey(..., isRefresh: true)` learned from `burstRefresh1 > budget`, `burstRefresh2`
+    //   converges straight down to `< 120 KB` (`avgQp >= 44`) while preserving `ltrRefresh` & `referenceToken`!
+    comp.keyPlan = .init(budget: 64_000, finest: nil)
+    _ = try encodeOne(sceneB, idx: 8, key: false, refresh: false, acked: [], label: "dropped-sceneB")
+    let burstRefresh1 = try encodeOne(sceneB, idx: 9, key: false, refresh: true, acked: [], label: "burst-refresh-1")
+    XCTAssertFalse(burstRefresh1.key, "LTR refresh must stay non-IDR P-frame")
+    XCTAssertTrue(burstRefresh1.ltrRefresh, "LTR refresh flag must remain set")
+    let refreshTok1 = try XCTUnwrap(burstRefresh1.referenceToken, "Floor-held LTR refresh must preserve LTR token")
+    XCTAssertGreaterThanOrEqual(burstRefresh1.quantizer ?? 0, 35, "smallRefresh must not poison lastKey; burstRefresh1 must enforce floor QP >= 35 (never QP 16)")
+    let burstAnnex1 = try XCTUnwrap(burstRefresh1.accessUnit())
+    let (decoded1, ok1) = decoder.decode(annexB: burstAnnex1, codec: .hevc, chroma: .yuv444)
+    XCTAssertTrue(ok1, "Hardware decoder must cleanly decode floor-held LTR refresh #1 after dropped delta")
+    XCTAssertEqual(decoded1?.width, w)
+    XCTAssertEqual(decoded1?.height, h)
+
+    // ACK `refreshTok1`, drop another Scene B delta, and verify `burstRefresh2` converges under 120 KB!
+    _ = try encodeOne(sceneA, idx: 10, key: false, refresh: false, acked: [refreshTok1], label: "p10-ack")
+    let burstRefresh2 = try encodeOne(sceneB, idx: 11, key: false, refresh: true, acked: [], label: "burst-refresh-2")
+    XCTAssertFalse(burstRefresh2.key)
+    XCTAssertTrue(burstRefresh2.ltrRefresh)
+    XCTAssertNotNil(burstRefresh2.referenceToken)
+    XCTAssertGreaterThanOrEqual(burstRefresh2.quantizer ?? 0, 44, "Over-budget refresh #1 must steer refresh #2 to floor QP >= 44")
+    let burstAnnex2 = try XCTUnwrap(burstRefresh2.accessUnit())
+    XCTAssertLessThan(burstAnnex2.count, 120_000, "Converged constrained-WAN LTR refresh must stay under 120 KB (got \(burstAnnex2.count) bytes)")
+    let (decoded2, ok2) = decoder.decode(annexB: burstAnnex2, codec: .hevc, chroma: .yuv444)
+    XCTAssertTrue(ok2)
+    XCTAssertEqual(decoded2?.width, w)
+    XCTAssertEqual(decoded2?.height, h)
+  }
+
   func testNativeTransportNotifyFrameDiscontinuityBridge() throws {
     var senderCfg = NativeTransportConfig()
     senderCfg.bindAddr = "127.0.0.1:0"
@@ -1178,7 +1269,7 @@ final class NativeTransportTests: XCTestCase {
     receiver.notifyFrameDiscontinuity(frameId: 5, ltrToken: 0)
   }
 
-  private func makeDesktopTextPixelBuffer(width: Int, height: Int, bgra: Bool) throws -> CVPixelBuffer {
+  private func makeDesktopTextPixelBuffer(width: Int, height: Int, bgra: Bool, variant: Int = 0) throws -> CVPixelBuffer {
     var pb: CVPixelBuffer?
     let fmt = bgra ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     let status = CVPixelBufferCreate(
@@ -1195,12 +1286,21 @@ final class NativeTransportTests: XCTestCase {
       let bpr = CVPixelBufferGetBytesPerRow(buf)
       for y in 0..<height {
         let row = ptr + y * bpr
-        let textBand = (y % 22) < 10
+        let bandPeriod = variant == 0 ? 22 : 18
+        let textBand = ((y + variant * 7) % bandPeriod) < 10
         for x in 0..<width {
-          if textBand && x >= 120 && x < width - 120 && ((x % 12) < 5) && (((x / 12 + y / 22) % 3) != 0) {
-            row[x * 4] = 225; row[x * 4 + 1] = 215; row[x * 4 + 2] = 235; row[x * 4 + 3] = 255
+          if variant == 0 {
+            if textBand && x >= 120 && x < width - 120 && ((x % 12) < 5) && (((x / 12 + y / 22) % 3) != 0) {
+              row[x * 4] = 225; row[x * 4 + 1] = 215; row[x * 4 + 2] = 235; row[x * 4 + 3] = 255
+            } else {
+              row[x * 4] = 28; row[x * 4 + 1] = 28; row[x * 4 + 2] = 32; row[x * 4 + 3] = 255
+            }
           } else {
-            row[x * 4] = 28; row[x * 4 + 1] = 28; row[x * 4 + 2] = 32; row[x * 4 + 3] = 255
+            if textBand && x >= 80 && x < width - 80 && (((x + 5) % 10) < 6) && (((x / 10 + y / 18) % 2) == 0) {
+              row[x * 4] = 36; row[x * 4 + 1] = 52; row[x * 4 + 2] = 190; row[x * 4 + 3] = 255
+            } else {
+              row[x * 4] = 236; row[x * 4 + 1] = 238; row[x * 4 + 2] = 242; row[x * 4 + 3] = 255
+            }
           }
         }
       }

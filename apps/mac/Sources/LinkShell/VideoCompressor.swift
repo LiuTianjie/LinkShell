@@ -239,6 +239,10 @@ final class VideoCompressor {
   private static let coarsestHevc444Key = 48
   /// Key-frame budget threshold below which a cold HEVC session seeds an initial floor-only QP.
   private static let initialSeedBudgetBytes = 120_000
+  /// Minimum 8-bit-equivalent QP floor on LTR refresh frames so VideoToolbox's P-frame rate control
+  /// (which can drift down to QP 16 during quiet scenes) cannot burst 600–1,050 KB intra-coded
+  /// refresh frames on full-screen scene changes (`B_burst`).
+  private static let finestRefreshFloor = 24
 
   /// 10-bit HEVC (`HEVC_Main44410_AutoLevel`) applies HEVC `QpBdOffset = 6 * (10 - 8) = 12` to
   /// `Min/MaxAllowedFrameQP` (`1...63`), whereas `EncodedFrameAvgQP` reports 8-bit-equivalent QP
@@ -452,8 +456,8 @@ final class VideoCompressor {
 
     let keyHold: KeyHold?
     let heldQuantizer: Bool
-    if effectiveKey {
-      keyHold = holdKeyQuantizer()
+    if effectiveKey || effectiveRefresh {
+      keyHold = holdKeyQuantizer(forRefresh: effectiveRefresh && !effectiveKey)
       heldQuantizer = keyHold != nil
     } else if refine {
       keyHold = nil
@@ -488,7 +492,12 @@ final class VideoCompressor {
       let attachments = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]])?.first
       let avgQp = (attachments?["EncodedFrameAvgQP" as CFString] as? NSNumber)?.intValue
       let quantizer = (self.codec == kCMVideoCodecType_H264 ? self.state.withLock { $0.reader.quantizer(of: sample) } : nil) ?? avgQp
-      if isKey { self.recordKey(quantizer: quantizer, bytes: CMSampleBufferGetTotalSampleSize(sample), hold: keyHold) }
+      let sampleBytes = CMSampleBufferGetTotalSampleSize(sample)
+      if isKey {
+        self.recordKey(quantizer: quantizer, bytes: sampleBytes, hold: keyHold, isRefresh: false)
+      } else if effectiveRefresh {
+        self.recordKey(quantizer: quantizer, bytes: sampleBytes, hold: keyHold, isRefresh: true)
+      }
       var referenceToken: UInt64?
       if self.longTermReferences {
         let token = (CMGetAttachment(sample, key: kVTSampleAttachmentKey_RequireLTRAcknowledgementToken, attachmentModeOut: nil)
@@ -575,11 +584,33 @@ final class VideoCompressor {
     return min(max(seed, 36), coarsestKeyQp)
   }
 
-  private func holdKeyQuantizer() -> KeyHold? {
+  private func holdKeyQuantizer(forRefresh: Bool = false) -> KeyHold? {
     let coarsest = coarsestKeyQp
     let decision: (range: ClosedRange<Int>, hold: KeyHold)? = state.withLock { state in
       guard state.qpHoldInFlight == 0 else { return nil }
       guard let plan = state.keyPlan, plan.budget > 0 else { return nil }
+
+      // LTR refreshes are encoded by VT as P-frames whose RC can sit at QP 16 after quiet frames,
+      // turning a full-screen `ForceLTRRefresh` into a 600–1,050 KB intra burst. Always enforce a
+      // floor-only lower bound (`floor...51`, NEVER clamping Max < vtMaxAllowedQp).
+      if forRefresh {
+        let floor: Int
+        if let last = state.lastKey {
+          let steps = VideoCompressor.stepsPerFold * log(Double(max(1, last.bytes)) / Double(plan.budget))
+          let fitting = last.quantizer + Int(steps.rounded())
+          floor = min(max(fitting, VideoCompressor.finestRefreshFloor), coarsest)
+        } else if let free = state.freeKeyBytes, free > plan.budget {
+          floor = coarsest
+        } else if let seeded = initialSeedFloor(for: plan.budget) {
+          floor = seeded
+        } else {
+          floor = VideoCompressor.finestRefreshFloor
+        }
+        state.holding = true
+        state.qpHoldActive = true
+        state.qpHoldInFlight += 1
+        return (floor...51, KeyHold(quantizer: floor, floorOnly: true))
+      }
 
       // Mode A: explicit `plan.finest` (still-picture fine-keyframe mode in StreamSession) —
       // clamps both floor and ceiling to hit the target sharpness within budget.
@@ -660,8 +691,13 @@ final class VideoCompressor {
     return true
   }
 
-  private func recordKey(quantizer: Int?, bytes: Int, hold: KeyHold?) {
+  private func recordKey(quantizer: Int?, bytes: Int, hold: KeyHold?, isRefresh: Bool = false) {
     state.withLock { state in
+      if isRefresh {
+        // Never let a small incremental LTR refresh (e.g. 15 KB on a mostly still screen) erase a
+        // full-screen keyframe's size estimate; only learn when a refresh actually exceeded budget.
+        guard let budget = state.keyPlan?.budget, budget > 0, bytes > budget else { return }
+      }
       if let actual = quantizer {
         let floorBound = (hold?.floorOnly == true) && (actual <= (hold?.quantizer ?? 0) + 1)
         state.lastKey = (actual, bytes, floorBound)
