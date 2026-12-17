@@ -502,6 +502,9 @@ final class ScreenMicReceiver {
   private static let maxReorderWaitPackets = 3
   private static let maxReorderBufferSize = 12
   private static let reorderDrainDelay: TimeInterval = 0.025
+  /// Silence gap after which sequence tracking and Opus decoder state reset so a new PTT burst
+  /// (including older clients that reset `seq = 0`) is never discarded as a late duplicate.
+  private static let silenceGapResetSeconds: TimeInterval = 0.25
 
   private let queue = DispatchQueue(label: "com.bd.linkshell.mic.receiver", qos: .userInteractive)
   private let monoFormat = AVAudioFormat(
@@ -523,6 +526,8 @@ final class ScreenMicReceiver {
 
   private let manager: VirtualMicManager
   private let outputEnabled: Bool
+  private let clock: () -> TimeInterval
+  private let log: ((String) -> Void)?
   let ringBuffer = ScreenMicRingBuffer()
 
   private var feederDeviceID: AudioDeviceID = kAudioObjectUnknown
@@ -532,15 +537,25 @@ final class ScreenMicReceiver {
   private var autoSwitch = true
   private var stopped = false
   private var nextExpectedSeq: UInt16?
+  private var lastPacketAt: TimeInterval = 0
+  private var loggedFirstPacket = false
+  private var opusDecodeErrors = 0
   private var reorderBuffer: [UInt16: ScreenAudioPacket] = [:]
   private var reorderDrainWork: DispatchWorkItem?
   private var lastError: String?
 
   var onStatusChanged: (([String: Any]) -> Void)?
 
-  init(manager: VirtualMicManager = .shared, outputEnabled: Bool = true) {
+  init(
+    manager: VirtualMicManager = .shared,
+    outputEnabled: Bool = true,
+    clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+    log: ((String) -> Void)? = nil
+  ) {
     self.manager = manager
     self.outputEnabled = outputEnabled
+    self.clock = clock
+    self.log = log
     self.monoOpusFormat = Self.makeOpusFormat(channels: 1)
     self.stereoOpusFormat = Self.makeOpusFormat(channels: 2)
   }
@@ -614,6 +629,7 @@ final class ScreenMicReceiver {
     guard let deviceID = manager.feederDeviceID() else {
       enabled = false
       lastError = VirtualMicError.driverNotLoaded.localizedDescription
+      log?("mic: feeder start failed (LinkShellMic.driver not loaded)")
       return
     }
     if !feederRunning {
@@ -639,6 +655,7 @@ final class ScreenMicReceiver {
       guard createStatus == noErr, let procID else {
         enabled = false
         lastError = VirtualMicError.feederStartFailed(createStatus).localizedDescription
+        log?("mic: AudioDeviceCreateIOProcID failed (status=\(createStatus))")
         return
       }
       let startStatus = AudioDeviceStart(deviceID, procID)
@@ -646,11 +663,13 @@ final class ScreenMicReceiver {
         AudioDeviceDestroyIOProcID(deviceID, procID)
         enabled = false
         lastError = VirtualMicError.feederStartFailed(startStatus).localizedDescription
+        log?("mic: AudioDeviceStart failed (status=\(startStatus))")
         return
       }
       feederDeviceID = deviceID
       ioProcID = procID
       feederRunning = true
+      log?("mic: feeder started (device=\(deviceID), autoSwitch=\(autoSwitch))")
     }
     if autoSwitch {
       _ = manager.switchToVirtualMicIfNeeded()
@@ -658,7 +677,11 @@ final class ScreenMicReceiver {
   }
 
   private func stopFeederIfNeeded() {
+    let wasRunning = feederRunning
     enabled = false
+    lastPacketAt = 0
+    loggedFirstPacket = false
+    opusDecodeErrors = 0
     resetJitterBuffer()
     monoOpusDecoder?.reset()
     stereoOpusDecoder?.reset()
@@ -670,6 +693,9 @@ final class ScreenMicReceiver {
     ioProcID = nil
     feederDeviceID = kAudioObjectUnknown
     feederRunning = false
+    if wasRunning {
+      log?("mic: feeder stopped")
+    }
     if outputEnabled {
       manager.restoreDefaultInputIfNeeded()
     }
@@ -704,6 +730,16 @@ final class ScreenMicReceiver {
           packet.payload.count <= ScreenAudioConstants.maxPacketBytes else {
       return
     }
+
+    let now = clock()
+    if lastPacketAt > 0, now - lastPacketAt > Self.silenceGapResetSeconds {
+      // New PTT utterance or pause (>250 ms): reset sequence tracker & Opus decoder state so any
+      // client that restarted `seq = 0` is accepted cleanly instead of dropped as a late duplicate.
+      resetJitterBuffer()
+      monoOpusDecoder?.reset()
+      stereoOpusDecoder?.reset()
+    }
+    lastPacketAt = now
 
     guard let expected = nextExpectedSeq else {
       nextExpectedSeq = packet.seq &+ 1
@@ -792,6 +828,14 @@ final class ScreenMicReceiver {
 
   private func emitOrderedPacket(_ packet: ScreenAudioPacket) {
     guard let samples = decodePacketPayload(packet), !samples.isEmpty else { return }
+    if !loggedFirstPacket {
+      loggedFirstPacket = true
+      var sumSq: Double = 0
+      for s in samples { sumSq += Double(s) * Double(s) }
+      let rms = sqrt(sumSq / Double(samples.count))
+      log?(String(format: "mic: first packet codec=%@ bytes=%d samples=%d rms=%.4f",
+                  "\(packet.codec)", packet.payload.count, samples.count, rms))
+    }
     ringBuffer.write(samples)
   }
 
@@ -906,7 +950,13 @@ final class ScreenMicReceiver {
       outStatus.pointee = .haveData
       return compressed
     }
-    guard err == nil, status == .haveData || status == .inputRanDry, output.frameLength > 0 else { return nil }
+    guard err == nil, status == .haveData || status == .inputRanDry, output.frameLength > 0 else {
+      opusDecodeErrors += 1
+      if opusDecodeErrors == 1 || opusDecodeErrors == 10 || opusDecodeErrors % 100 == 0 {
+        log?("mic: opus decode failed (#\(opusDecodeErrors)) status=\(status.rawValue) err=\(err?.localizedDescription ?? "none") bytes=\(payload.count)")
+      }
+      return nil
+    }
     return output
   }
 }
@@ -966,6 +1016,16 @@ final class ScreenMicEncoder {
     fifo.removeAll(keepingCapacity: true)
     seq = 0
     timestampMs = 0
+    opusEncoder?.reset()
+    lock.unlock()
+  }
+
+  /// Clears buffered audio and Opus encoder history between PTT utterances while keeping `seq`
+  /// monotonic so receivers never mistake a second utterance for late duplicates.
+  func resetStreamState() {
+    lock.lock()
+    fifo.removeAll(keepingCapacity: true)
+    timestampMs &+= UInt32(ScreenAudioConstants.frameMs)
     opusEncoder?.reset()
     lock.unlock()
   }

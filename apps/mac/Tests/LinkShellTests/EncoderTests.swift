@@ -18,31 +18,58 @@ final class EncoderTests: XCTestCase {
     XCTAssertEqual(encoder.release(), 0)
   }
 
-  func testHevcHighResAndHighRefreshEnableSpeedFirst() {
-    let hevcInfo = RTCVideoCodecInfo(name: "H265", parameters: [:])
-    var seenSpeedFirst: [Bool] = []
-    let encoder = LowLatencyH264Encoder(info: hevcInfo, makeCompressor: { setup in
-      seenSpeedFirst.append(setup.speedFirst)
-      return Compression()
-    })
+  func testWebRtcEncoderKeepsSpeedFirstDisabledForCrispText() {
+    for codecInfo in [info, RTCVideoCodecInfo(name: "H265", parameters: [:])] {
+      var seenSpeedFirst: [Bool] = []
+      let encoder = LowLatencyH264Encoder(info: codecInfo, makeCompressor: { setup in
+        seenSpeedFirst.append(setup.speedFirst)
+        return Compression()
+      })
 
-    // 1080p60 HEVC keeps quality-balanced mode.
-    let s1080p60 = settings()
-    s1080p60.width = 1920; s1080p60.height = 1080; s1080p60.maxFramerate = 60
-    XCTAssertEqual(encoder.startEncode(with: s1080p60, numberOfCores: 4), 0)
+      let s1080p60 = settings()
+      s1080p60.width = 1920; s1080p60.height = 1080; s1080p60.maxFramerate = 60
+      XCTAssertEqual(encoder.startEncode(with: s1080p60, numberOfCores: 4), 0)
 
-    // 2560x1440@60 HEVC enables speedFirst.
-    let s2k60 = settings()
-    s2k60.width = 2560; s2k60.height = 1440; s2k60.maxFramerate = 60
-    XCTAssertEqual(encoder.startEncode(with: s2k60, numberOfCores: 4), 0)
+      let s2k60 = settings()
+      s2k60.width = 2560; s2k60.height = 1440; s2k60.maxFramerate = 60
+      XCTAssertEqual(encoder.startEncode(with: s2k60, numberOfCores: 4), 0)
 
-    // 1920x1080@120 HEVC enables speedFirst.
-    let s1080p120 = settings()
-    s1080p120.width = 1920; s1080p120.height = 1080; s1080p120.maxFramerate = 120
-    XCTAssertEqual(encoder.startEncode(with: s1080p120, numberOfCores: 4), 0)
+      let s1080p120 = settings()
+      s1080p120.width = 1920; s1080p120.height = 1080; s1080p120.maxFramerate = 120
+      XCTAssertEqual(encoder.startEncode(with: s1080p120, numberOfCores: 4), 0)
 
-    XCTAssertEqual(seenSpeedFirst, [false, true, true])
-    XCTAssertEqual(encoder.release(), 0)
+      XCTAssertEqual(seenSpeedFirst, [false, false, false], codecInfo.name)
+      XCTAssertEqual(encoder.release(), 0)
+    }
+  }
+
+  func testLanFloorTimeGatingIgnoresSubSecondProbeBursts() {
+    var floor = LanFloor()
+    let local = LanFloor.Endpoint(type: "host", address: "192.168.1.9")
+    let remote = LanFloor.Endpoint(type: "host", address: "192.168.1.16")
+    let quiet = LanFloor.Second(local: local, remote: remote, rttMs: 6.0, fractionLost: 0, sendDelayMs: 1.0)
+
+    // Back-to-back probes within the same second (e.g. connect + candidate-change + early probe)
+    // must count as at most 1 sample, never defeating `Tuning.lanFloorWindow` (4 s).
+    XCTAssertEqual(floor.judge(quiet, ceiling: 24_000_000, at: 10.000), .keep)
+    XCTAssertEqual(floor.judge(quiet, ceiling: 24_000_000, at: 10.001), .keep)
+    XCTAssertEqual(floor.judge(quiet, ceiling: 24_000_000, at: 10.250), .keep)
+    XCTAssertEqual(floor.judge(quiet, ceiling: 24_000_000, at: 10.500), .keep)
+    XCTAssertEqual(floor.judge(quiet, ceiling: 24_000_000, at: 10.800), .keep)
+    XCTAssertNil(floor.floor, "sub-second probe burst must not apply LanFloor prematurely")
+
+    // Genuine 1 Hz samples apply the Wi-Fi-safe 8 Mbps floor on the 4th second.
+    XCTAssertEqual(floor.judge(quiet, ceiling: 24_000_000, at: 11.0), .keep)
+    XCTAssertEqual(floor.judge(quiet, ceiling: 24_000_000, at: 12.0), .keep)
+    XCTAssertEqual(floor.judge(quiet, ceiling: 24_000_000, at: 13.0), .apply(Tuning.lanFloor))
+    XCTAssertEqual(floor.floor, 8_000_000)
+
+    // Rapid sub-second calls while held must not prematurely advance `held` past `lanFloorSettle`.
+    let highRtt = LanFloor.Second(local: local, remote: remote, rttMs: 80.0, fractionLost: 0, sendDelayMs: 0)
+    for step in 1...10 {
+      XCTAssertEqual(floor.judge(highRtt, ceiling: 24_000_000, at: 13.0 + Double(step) * 0.05), .keep)
+    }
+    XCTAssertEqual(floor.floor, 8_000_000)
   }
 
   func testInitializationFailureUsesStockAndKeepsTheCallback() {

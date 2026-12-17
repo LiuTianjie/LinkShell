@@ -104,6 +104,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   private var _audioSendingEnabled = false
   private var _audioChannelLocked: RTCDataChannel?
   private var _audioEncoderLocked: ScreenAudioEncoder?
+  private var _micReceiverLocked: ScreenMicReceiver?
   private var audioEncoder: ScreenAudioEncoder?
   private var audioEnabled: Bool
   private var excludesCurrentProcessAudio: Bool
@@ -147,9 +148,6 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   private var pendingLocalCandidates: [RTCIceCandidate] = []
   private var remoteDescriptionSet = false
   private var pendingRemoteCandidates: [RTCIceCandidate] = []
-  private var lanJumpstarted = false
-  private var lanJumpstartedCeiling = 0
-  private var earlyProbeTimer: DispatchSourceTimer?
   private var cachedBounds: (id: CGDirectDisplayID, rect: CGRect, at: TimeInterval) = (0, .zero, 0)
 
   private var bytes = Rate()
@@ -283,10 +281,8 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     // Link-local interfaces (awdl, llw, 169.254, fe80) reach no phone: not worth a candidate pair.
     configuration.disableLinkLocalNetworks = true
     configuration.shouldPruneTurnPorts = true
-    configuration.shouldPresumeWritableWhenFullyRelayed = true
-    configuration.iceCandidatePoolSize = 2
-    configuration.iceCheckMinInterval = NSNumber(value: 10)
-    configuration.iceCheckIntervalWeakConnectivity = NSNumber(value: 15)
+    configuration.shouldPresumeWritableWhenFullyRelayed = false
+    configuration.iceCandidatePoolSize = 0
     configuration.rtcpVideoReportIntervalMs = 200
     configuration.enableDscp = true
     if let certificate = Engine.certificate {
@@ -321,10 +317,16 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     }
 
     setParameters { $0.degradationPreference = NSNumber(value: Tuning.degradation.rawValue) }
-    // Start at full `Tuning.startBitrate` (6 Mbit/s) even when TURN servers are present in config:
-    // `probeConnectedPath()` runs immediately on `.connected` and clamps to `relayKbps` within
-    // milliseconds if TURN is actually nominated, whereas LAN / direct avoids a blurry 3 Mbit/s start.
-    _ = connection.setBweMinBitrateBps(nil, currentBitrateBps: NSNumber(value: Tuning.startBitrate), maxBitrateBps: nil)
+    let hasTurn = request.iceServers.contains { server in
+      server.urlStrings.contains { url in
+        let lower = url.lowercased()
+        return lower.hasPrefix("turn:") || lower.hasPrefix("turns:")
+      }
+    }
+    let initialBitrate = hasTurn
+      ? min(Tuning.startBitrate, max(1_500_000, (request.relayKbps ?? Tuning.relayKbps) * 1000))
+      : Tuning.startBitrate
+    _ = connection.setBweMinBitrateBps(nil, currentBitrateBps: NSNumber(value: initialBitrate), maxBitrateBps: nil)
 
     // The channels beside it.
     let reliable = RTCDataChannelConfiguration()
@@ -352,12 +354,17 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
         micChannel = channel
       }
     }
-    let receiver = ScreenMicReceiver(manager: .shared, outputEnabled: !options.loopback)
+    let receiver = ScreenMicReceiver(manager: .shared, outputEnabled: !options.loopback, log: { [weak self] msg in
+      self?.link.log(msg)
+    })
     receiver.onStatusChanged = { [weak self] status in
       guard let self, !self.closed else { return }
       self.emitMicStatus(status)
     }
     micReceiver = receiver
+    audioSendLock.lock()
+    _micReceiverLocked = receiver
+    audioSendLock.unlock()
     emitMicStatus(receiver.currentStatus())
 
     if options.loopback {
@@ -389,8 +396,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     }
     setParameters()
     if connection?.connectionState == .connected {
-      // If WebRTC finished connecting while ScreenMatch was arranging the virtual display,
-      // jumpstart LAN BWE (or apply TURN cap) before the very first IDR frame is encoded.
+      // Detect path / TURN relay cap immediately if ICE finished while ScreenMatch was arranging.
       probeConnectedPath()
     }
     // The viewer's hands are on the display it is shown, wherever that display is moved to.
@@ -473,8 +479,6 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     shapeTimer?.cancel()
     restartTimer?.cancel()
     restartTimer = nil
-    earlyProbeTimer?.cancel()
-    earlyProbeTimer = nil
     pendingLocalCandidates.removeAll()
     pendingRemoteCandidates.removeAll()
     offerSent = false
@@ -491,6 +495,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     _audioSendingEnabled = false
     _audioChannelLocked = nil
     _audioEncoderLocked = nil
+    _micReceiverLocked = nil
     audioSendLock.unlock()
     audioEncoder?.onPacket = nil
     audioEncoder = nil
@@ -630,8 +635,6 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
           eased = nil
           capturer?.setRate(frameRate) { _ in }
           setParameters()
-          if ceiling > lanJumpstartedCeiling { lanJumpstarted = false }
-          if connection?.connectionState == .connected { probeConnectedPath() }
         }
       }
       mainInputGate.apply(configuration)
@@ -709,7 +712,6 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     bytes = Rate(); encodeTime = Rate(); quantizers = Rate(); encodedFrames = Rate()
     sendDelay = Rate(); packetsSent = Rate()
     setParameters()
-    if ceiling > lanJumpstartedCeiling { lanJumpstarted = false }
     // Control caches its bounds as well as its display lookup; recreate both together on `inputQueue`.
     let displayID = display.id
     inputQueue.async { [weak self] in
@@ -1015,8 +1017,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   ) {
     DispatchQueue.main.async { [weak self] in
       guard let self, !self.closed else { return }
-      // Re-probe immediately when ICE promotes a pair (e.g. relay/srflx -> LAN host) so TURN caps
-      // lift and LAN BWE jumpstart applies without waiting up to 1 second for the stats timer.
+      // Re-probe path/TURN relay state immediately when ICE promotes a pair (never touches LanFloor).
       self.probeConnectedPath()
     }
   }
@@ -1068,8 +1069,9 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     }
   }
 
-  /// Queries the nominated ICE candidate pair immediately on connect so TURN bitrate caps or LAN
-  /// bandwidth floors apply right away without disturbing the 1-second capture/FPS stats counters.
+  /// Queries the nominated ICE candidate pair immediately on connect strictly for path logging
+  /// and TURN relay capping — NEVER feeds `LanFloor.judge()`, which belongs solely to the 1 Hz
+  /// `reportStats()` timer with real `sendDelayMs` and 1-second RTT deltas.
   private func probeConnectedPath() {
     guard !closed, !matching, !mainInputGate.suspended, let connection else { return }
     let generation = captureGeneration
@@ -1079,8 +1081,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
               self.captureGeneration == generation,
               connection.connectionState == .connected else { return }
         let reader = StatsReader(report: report)
-        let remote = reader.first("remote-inbound-rtp", kind: "video")
-        self.holdFloor(reader: reader, pair: reader.pair, remote: remote, sendDelayMs: nil)
+        self.updateConnectedPath(reader: reader, pair: reader.pair)
       }
     }
   }
@@ -1121,13 +1122,14 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       guard buffer.isBinary,
             buffer.data.count >= ScreenAudioConstants.headerBytes,
             buffer.data.count <= ScreenAudioConstants.maxPacketBytes else { return }
-      let data = buffer.data
-      DispatchQueue.main.async {
-        guard !self.closed else { return }
-        self.recordHeard(label)
-        self.used()
-        self.micReceiver?.enqueue(data)
-      }
+      // Route incoming 50 Hz mic packets directly into `ScreenMicReceiver`'s dedicated queue off main.
+      audioSendLock.lock()
+      let receiver = _micReceiverLocked
+      audioSendLock.unlock()
+      guard let receiver else { return }
+      recordHeard(label)
+      used()
+      receiver.enqueue(buffer.data)
       return
     }
     guard label == "input" || label == "pointer" else { return }
@@ -1352,17 +1354,13 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     }
   }
 
-  /// The estimate's floor on the local network (`LanFloor`), from this second's numbers. The
-  /// round trip is the average of the second's measurements, not libwebrtc's smoothed one.
-  private func holdFloor(reader: StatsReader, pair: RTCStatistics?, remote: RTCStatistics?, sendDelayMs: Double?) {
+  /// Updates nominated ICE path logging and TURN relay bitrate cap without touching `LanFloor`.
+  @discardableResult
+  private func updateConnectedPath(reader: StatsReader, pair: RTCStatistics?) -> (near: LanFloor.Endpoint?, far: LanFloor.Endpoint?) {
     func endpoint(_ key: String) -> LanFloor.Endpoint? {
       guard let candidate = reader.linked(pair, key), let type = StatsReader.text(candidate, "candidateType") else { return nil }
       return LanFloor.Endpoint(type: type, address: StatsReader.text(candidate, "address") ?? StatsReader.text(candidate, "ip") ?? "")
     }
-    let total = roundTrips.step(StatsReader.number(pair, "totalRoundTripTime"))
-    let count = roundTripCount.step(StatsReader.number(pair, "responsesReceived"))
-    let rttMs = total.flatMap { seconds in count.flatMap { $0 > 0 && seconds >= 0 ? seconds / $0 * 1000 : nil } }
-      ?? StatsReader.number(pair, "currentRoundTripTime").map { $0 * 1000 }
     let near = endpoint("localCandidateId"), far = endpoint("remoteCandidateId")
     if let near, let far {
       let path = LanFloor.describe(local: near, remote: far)
@@ -1378,36 +1376,23 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
         setParameters()
       }
     }
-    let lanTarget = min(ceiling, max(Tuning.lanFloor, ceiling * 3 / 4))
-    let isLanPath = !relayed && LanFloor.isLocal(near) && LanFloor.isLocal(far)
-    if isLanPath, !lanJumpstarted, (rttMs == nil || (rttMs ?? 0) < Tuning.lanFloorRttMs) {
-      lanJumpstarted = true
-      lanJumpstartedCeiling = ceiling
-      // Leave `maxBitrateBps` nil so PeerConnection BWE never permanently caps future resolution/fps
-      // upgrades; `encoding.maxBitrateBps` (`setParameters()`) owns the dynamic ceiling.
-      _ = connection?.setBweMinBitrateBps(nil, currentBitrateBps: NSNumber(value: lanTarget), maxBitrateBps: nil)
-      link.log("LAN path detected: jumping initial bitrate estimate to \(lanTarget / 1000) kbit/s")
-      if lanFloor.floor == nil {
-        earlyProbeTimer?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 0.25)
-        timer.setEventHandler { [weak self] in
-          self?.earlyProbeTimer = nil
-          self?.probeConnectedPath()
-        }
-        timer.resume()
-        earlyProbeTimer = timer
-      }
-    }
+    return (near, far)
+  }
+
+  /// The estimate's floor on the local network (`LanFloor`), judged strictly at 1 Hz from
+  /// `reportStats()` with real `sendDelayMs` and real 1-second RTT deltas.
+  private func holdFloor(reader: StatsReader, pair: RTCStatistics?, remote: RTCStatistics?, sendDelayMs: Double?) {
+    let total = roundTrips.step(StatsReader.number(pair, "totalRoundTripTime"))
+    let count = roundTripCount.step(StatsReader.number(pair, "responsesReceived"))
+    let rttMs = total.flatMap { seconds in count.flatMap { $0 > 0 && seconds >= 0 ? seconds / $0 * 1000 : nil } }
+      ?? StatsReader.number(pair, "currentRoundTripTime").map { $0 * 1000 }
+    let (near, far) = updateConnectedPath(reader: reader, pair: pair)
     let second = LanFloor.Second(local: near, remote: far,
                                  rttMs: rttMs, fractionLost: StatsReader.number(remote, "fractionLost"), sendDelayMs: sendDelayMs)
-    switch lanFloor.judge(second, ceiling: ceiling) {
+    switch lanFloor.judge(second, ceiling: ceiling, at: ProcessInfo.processInfo.systemUptime) {
     case .apply(let floor):
-      earlyProbeTimer?.cancel()
-      earlyProbeTimer = nil
-      lanJumpstartedCeiling = max(lanJumpstartedCeiling, ceiling)
       link.log("bandwidth estimate held at \(floor / 1000) kbit/s or more: the video is on the local network")
-      _ = connection?.setBweMinBitrateBps(NSNumber(value: floor), currentBitrateBps: NSNumber(value: lanTarget), maxBitrateBps: nil)
+      _ = connection?.setBweMinBitrateBps(NSNumber(value: floor), currentBitrateBps: nil, maxBitrateBps: nil)
     case .lift(let reason):
       link.log("bandwidth estimate floor lifted: \(reason)")
       _ = connection?.setBweMinBitrateBps(NSNumber(value: 0), currentBitrateBps: nil, maxBitrateBps: nil)

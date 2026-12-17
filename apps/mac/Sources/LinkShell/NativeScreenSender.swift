@@ -5,15 +5,401 @@ import CoreVideo
 import Foundation
 import LinkShellScreen
 
+// MARK: - Testable Native Sender Control Primitives
+
+/// Bounded in-flight encode gate with single-slot latest-frame coalescing (`maxPendingFrames = 2`).
+///
+/// Prevents raw `SCStream` IOSurfaces from building an unbounded FIFO on `encodeQueue` or inside
+/// VideoToolbox when hardware encode momentarily slows down, keeping capture-to-encode latency
+/// under ~1-2 frame intervals without exhausting `SCStream`'s `queueDepth` surface pool.
+final class NativeEncodeGate<Frame> {
+  let maxPendingFrames: Int
+  private let lock = NSLock()
+  private var pending = 0
+  private var generation = 0
+  private var coalesced: Frame?
+  private var dropped = 0
+
+  init(maxPendingFrames: Int = Tuning.encoderPendingFrames) {
+    self.maxPendingFrames = max(1, maxPendingFrames)
+  }
+
+  var pendingCount: Int {
+    lock.lock(); defer { lock.unlock() }
+    return pending
+  }
+
+  var droppedCount: Int {
+    lock.lock(); defer { lock.unlock() }
+    return dropped
+  }
+
+  /// Admits `frame` immediately when `pending < maxPendingFrames`; otherwise overwrites the
+  /// single coalesced slot so only the newest desktop picture waits for the next free VT slot.
+  func submit(_ frame: Frame) -> (admitted: Frame?, generation: Int, replacedEarlier: Bool) {
+    lock.lock()
+    defer { lock.unlock() }
+    if pending < maxPendingFrames {
+      pending += 1
+      return (frame, generation, false)
+    }
+    let replaced = coalesced != nil
+    coalesced = frame
+    dropped += 1
+    return (nil, generation, replaced)
+  }
+
+  /// Releases one in-flight slot for `generation`. When `drainCoalesced` is true and a newer frame
+  /// arrived while saturated, atomically transfers the slot to that coalesced frame.
+  func release(generation ticket: Int, drainCoalesced: Bool) -> (next: Frame?, generation: Int) {
+    lock.lock()
+    defer { lock.unlock() }
+    guard ticket == generation else { return (nil, generation) }
+    if drainCoalesced, let latest = coalesced {
+      coalesced = nil
+      return (latest, generation)
+    }
+    if pending > 0 { pending -= 1 }
+    return (nil, generation)
+  }
+
+  /// Invalidates all in-flight callbacks (on compressor reset, pause, or close).
+  func reset() {
+    lock.lock()
+    generation &+= 1
+    pending = 0
+    coalesced = nil
+    lock.unlock()
+  }
+}
+
+/// Single-flight recovery gate (`IDR` / `LTR refresh`) with cooldown and dropped-keyframe retry.
+///
+/// Eliminates the startup 4-5x consecutive 550 KB IDR bomb (caused by `advice.requestKeyframe`
+/// remaining true while earlier async VT encodes are still in flight) and prevents 30 ms resend
+/// storms from destroying in-flight keyframes inside the transport pacer.
+final class NativeRecoveryGate {
+  enum Action: Equatable {
+    case none
+    case keyframe
+    case ltrRefresh
+  }
+
+  private let lock = NSLock()
+  private var forceKey = true
+  private var inFlight = false
+  private var generation = 0
+  private var lastRecoveryCompletedAt: Double = -.infinity
+  private var lastResendTriggeredAt: Double = -.infinity
+
+  static func cooldown(rttMs: Double) -> Double {
+    let rttSec = max(0, rttMs) / 1000.0
+    return max(0.12, min(0.50, rttSec * 1.25))
+  }
+
+  var isInFlight: Bool {
+    lock.lock(); defer { lock.unlock() }
+    return inFlight
+  }
+
+  var hasPendingKey: Bool {
+    lock.lock(); defer { lock.unlock() }
+    return forceKey
+  }
+
+  func requestInitialKeyframe() {
+    lock.lock()
+    forceKey = true
+    lastRecoveryCompletedAt = -.infinity
+    lastResendTriggeredAt = -.infinity
+    lock.unlock()
+  }
+
+  func resetForNewStream() {
+    lock.lock()
+    generation &+= 1
+    inFlight = false
+    forceKey = true
+    lastRecoveryCompletedAt = -.infinity
+    lastResendTriggeredAt = -.infinity
+    lock.unlock()
+  }
+
+  /// Single-flight admission for recovery frames. When returning `.keyframe` or `.ltrRefresh`,
+  /// caller MUST balance with `complete(emitted:generation:now:)`.
+  func decide(
+    requestKeyframe: Bool,
+    requestLtrRefresh: Bool,
+    canLtrRefresh: Bool,
+    now: Double,
+    rttMs: Double
+  ) -> (action: Action, generation: Int) {
+    lock.lock()
+    defer { lock.unlock() }
+    if inFlight {
+      return (.none, generation)
+    }
+    if forceKey {
+      forceKey = false
+      inFlight = true
+      return (.keyframe, generation)
+    }
+    guard requestKeyframe || requestLtrRefresh else {
+      return (.none, generation)
+    }
+    let cd = Self.cooldown(rttMs: rttMs)
+    guard now - lastRecoveryCompletedAt >= cd else {
+      return (.none, generation)
+    }
+    inFlight = true
+    if requestKeyframe || !canLtrRefresh {
+      return (.keyframe, generation)
+    }
+    return (.ltrRefresh, generation)
+  }
+
+  /// Completes an in-flight recovery frame. If VT dropped or failed the frame (`emitted == false`),
+  /// restores `forceKey = true` without starting a cooldown so the next frame retries immediately.
+  func complete(emitted: Bool, generation ticket: Int, now: Double) {
+    lock.lock()
+    defer { lock.unlock() }
+    guard ticket == generation else { return }
+    inFlight = false
+    if emitted {
+      lastRecoveryCompletedAt = now
+    } else {
+      forceKey = true
+    }
+  }
+
+  /// Throttles `onEncoderAdvice` -> `capturer.resendLatest()` so still desktops recover promptly
+  /// without firing overlapping resend storms while a recovery frame is already encoding or in flight.
+  func shouldTriggerResend(now: Double, rttMs: Double) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard !inFlight else { return false }
+    let cd = Self.cooldown(rttMs: rttMs)
+    guard now - lastRecoveryCompletedAt >= cd, now - lastResendTriggeredAt >= cd else {
+      return false
+    }
+    lastResendTriggeredAt = now
+    return true
+  }
+}
+
+/// Hardware + bandwidth budget policy for `chroma="auto"` with smooth dynamic 4:4:4 <-> 4:2:0 switching.
+struct NativeChromaPolicy {
+  static let downgradeBitrateBps = 8_000_000
+  static let upgradeBitrateBps = 16_000_000
+  static let initialMinBitrate444Bps = 10_000_000
+  static let initialLan2kMinBitrate444Bps = 14_000_000
+  static let downgradeHoldSeconds = 1.5
+  static let upgradeHoldSeconds = 3.0
+  static let switchCooldownSeconds = 3.0
+
+  private var lowBandwidthSince: Double?
+  private var highBandwidthSince: Double?
+  private var highEncodeSince: Double?
+  private var lastSwitchAt: Double = -.infinity
+  private var encodeOverloadedProfile: (width: Int, height: Int, fps: Int)?
+  private(set) var encodeMsEma: Double = 0
+
+  mutating func reset() {
+    lowBandwidthSince = nil
+    highBandwidthSince = nil
+    highEncodeSince = nil
+    lastSwitchAt = -.infinity
+    encodeOverloadedProfile = nil
+    encodeMsEma = 0
+  }
+
+  mutating func recordEncodeDurationMs(_ ms: Double) {
+    guard ms.isFinite, ms > 0 else { return }
+    encodeMsEma = encodeMsEma == 0 ? ms : (encodeMsEma * 0.8 + ms * 0.2)
+  }
+
+  /// Auto mode keeps HEVC Main44410 (4:4:4) within real-time hardware headroom (`<= 2560w @ <= 60fps`)
+  /// and selects ultra-fast NV12 HEVC Main (4:2:0) for `>= 2560w @ > 60fps` (e.g. 1440p120), `> 2560w` (4K60+),
+  /// or `> 60fps` high-refresh streams.
+  static func autoSupports444(width: Int, height: Int, fps: Int) -> Bool {
+    guard width > 0, height > 0, fps > 0 else { return false }
+    let maxDim = max(width, height)
+    return maxDim <= 2560 && fps <= 60
+  }
+
+  static func initialChroma(
+    preference: String,
+    codec: NativeVideoCodec,
+    localSupports444: Bool,
+    peerSupports444: Bool,
+    width: Int,
+    height: Int,
+    fps: Int,
+    isLan: Bool = true,
+    bitrateBps: Int = 20_000_000
+  ) -> NativeChromaMode {
+    guard codec == .hevc, localSupports444, peerSupports444 else { return .yuv420 }
+    if preference == "420" { return .yuv420 }
+    if preference == "444" { return .yuv444 }
+    guard autoSupports444(width: width, height: height, fps: fps) else { return .yuv420 }
+    if max(width, height) > 1920 {
+      return (isLan && bitrateBps >= initialLan2kMinBitrate444Bps) ? .yuv444 : .yuv420
+    }
+    return bitrateBps >= initialMinBitrate444Bps ? .yuv444 : .yuv420
+  }
+
+  mutating func evaluateDynamic(
+    preference: String,
+    codec: NativeVideoCodec,
+    localSupports444: Bool,
+    peerSupports444: Bool,
+    current: NativeChromaMode,
+    width: Int,
+    height: Int,
+    fps: Int,
+    isLan: Bool,
+    targetBitrateBps: Int,
+    now: Double
+  ) -> NativeChromaMode {
+    guard codec == .hevc, localSupports444, peerSupports444 else { return .yuv420 }
+    if preference == "420" { return .yuv420 }
+    if preference == "444" { return .yuv444 }
+    guard Self.autoSupports444(width: width, height: height, fps: fps) else { return .yuv420 }
+
+    let is2k = max(width, height) > 1920
+    let frameBudgetMs = 1000.0 / Double(max(1, fps))
+
+    if current == .yuv444 {
+      highBandwidthSince = nil
+      let bwTooLow = targetBitrateBps < Self.downgradeBitrateBps
+        || (is2k && !isLan && targetBitrateBps < Self.initialLan2kMinBitrate444Bps)
+      if bwTooLow {
+        if lowBandwidthSince == nil { lowBandwidthSince = now }
+      } else {
+        lowBandwidthSince = nil
+      }
+
+      let encTooSlow = encodeMsEma > frameBudgetMs * 1.15
+      if encTooSlow {
+        if highEncodeSince == nil { highEncodeSince = now }
+      } else {
+        highEncodeSince = nil
+      }
+
+      let cooled = now - lastSwitchAt >= Self.switchCooldownSeconds
+      if cooled, let since = highEncodeSince, now - since >= Self.downgradeHoldSeconds {
+        encodeOverloadedProfile = (width, height, fps)
+        highEncodeSince = nil
+        lowBandwidthSince = nil
+        lastSwitchAt = now
+        return .yuv420
+      }
+      if cooled, let since = lowBandwidthSince, now - since >= Self.downgradeHoldSeconds {
+        lowBandwidthSince = nil
+        highEncodeSince = nil
+        lastSwitchAt = now
+        return .yuv420
+      }
+      return .yuv444
+    } else {
+      lowBandwidthSince = nil
+      highEncodeSince = nil
+      if let overloaded = encodeOverloadedProfile,
+         overloaded.width == width && overloaded.height == height && overloaded.fps == fps {
+        return .yuv420
+      }
+      let bwHealthy = targetBitrateBps >= Self.upgradeBitrateBps && (!is2k || isLan)
+      if bwHealthy {
+        if highBandwidthSince == nil { highBandwidthSince = now }
+      } else {
+        highBandwidthSince = nil
+      }
+      if now - lastSwitchAt >= Self.switchCooldownSeconds,
+         let since = highBandwidthSince, now - since >= Self.upgradeHoldSeconds {
+        highBandwidthSince = nil
+        lastSwitchAt = now
+        return .yuv444
+      }
+      return .yuv420
+    }
+  }
+}
+
+/// Decodes extended compact native input payloads without breaking legacy 3-byte receivers/senders.
+enum NativeSenderInput {
+  static let mouseDownKind: UInt8 = 1
+  static let mouseUpKind: UInt8 = 2
+  static let pointerFlagHasScroll: UInt8 = 1 << 1
+
+  struct DecodedReliableEvent {
+    /// Atomic normalized `(x, y)` embedded in 7-byte click payloads; applied BEFORE posting the click.
+    let movePoint: (x: Double, y: Double)?
+    let command: [String: Any]
+  }
+
+  /// Accepts both legacy 3-byte `[button, clicks, mods]` and 7-byte
+  /// `[button, clicks, mods, x_hi, x_lo, y_hi, y_lo]` mouse down/up payloads.
+  static func unpackReliable(_ event: NativeReliableInputEvent) -> DecodedReliableEvent? {
+    let bytes = [UInt8](event.payload)
+    if event.kind == mouseDownKind || event.kind == mouseUpKind {
+      guard bytes.count >= 3, let btn = NativeCompactInput.buttonName(bytes[0]) else { return nil }
+      var cmd: [String: Any] = [
+        "t": event.kind == mouseDownKind ? "down" : "up",
+        "b": btn,
+        "n": Int(max(1, min(3, bytes[1]))),
+        "i": Int(event.seq),
+        "screenGeneration": Int(event.generation),
+      ]
+      let mods = NativeCompactInput.decodeModifiers(bytes[2])
+      if !mods.isEmpty { cmd["m"] = mods }
+      var point: (Double, Double)? = nil
+      if bytes.count >= 7 {
+        let xRaw = (UInt16(bytes[3]) << 8) | UInt16(bytes[4])
+        let yRaw = (UInt16(bytes[5]) << 8) | UInt16(bytes[6])
+        point = (NativeCompactInput.decodeNormalized(xRaw), NativeCompactInput.decodeNormalized(yRaw))
+      }
+      return DecodedReliableEvent(movePoint: point, command: cmd)
+    }
+    guard let cmd = NativeCompactInput.unpack(event: event) else { return nil }
+    return DecodedReliableEvent(movePoint: nil, command: cmd)
+  }
+
+  /// Extracts continuous mid-stream scroll carried in `CompactPointerState` (`0.1 px` fixed-point units).
+  static func pointerScrollCommand(_ event: NativePointerEvent) -> [String: Any]? {
+    let hasScroll = (event.flags & pointerFlagHasScroll) != 0 || event.scrollDx != 0 || event.scrollDy != 0
+    guard hasScroll, event.scrollDx != 0 || event.scrollDy != 0 else { return nil }
+    var cmd: [String: Any] = [
+      "t": "scroll",
+      "dx": Double(event.scrollDx) / 10.0,
+      "dy": Double(event.scrollDy) / 10.0,
+      "c": true,
+    ]
+    let mods = NativeCompactInput.decodeModifiers(event.modsMask)
+    if !mods.isEmpty { cmd["m"] = mods }
+    return cmd
+  }
+}
+
+// MARK: - Native UDP Screen Sender
+
 /// Direct UDP native screen sender backed by the Rust `linkshell_transport` core:
-///   ScreenCaptureKit (BGRA 4:4:4 or NV12 4:2:0 + dirtyRects)
-///   → DirtyRegionTracker
-///   → VideoCompressor (low-latency hardware HEVC Main44410 / HEVC / H.264 + EnableLTR)
-///   → NativeTransportSession (0-RTT XChaCha20-Poly1305 UDP + Cauchy RS-FEC + Desktop CC + LTR ACK)
-///   ← Direct compact binary pointer / piggybacked reliable input → Control (CGEvent on inputQueue)
+///   ScreenCaptureKit (BGRA 4:4:4 or NV12 4:2:0 + dirtyRects, single settle repeat)
+///   -> NativeEncodeGate (`maxPendingFrames = 2` + latest-frame coalescing)
+///   -> DirtyRegionTracker + NativeRecoveryGate + NativeChromaPolicy
+///   -> VideoCompressor (low-latency hardware HEVC Main44410 / HEVC Main / H.264 + EnableLTR + sRGB)
+///   -> NativeTransportSession (0-RTT XChaCha20-Poly1305 UDP + Cauchy RS-FEC + Desktop CC + LTR ACK)
+///   <- Direct compact binary pointer/scroll + 7-byte atomic clicks + virtual mic uplink
 ///
 /// Zero WebRTC involvement on the media/control path; WebRTC remains untouched for fallback.
 final class NativeScreenSender {
+  private struct CapturedFrame {
+    let pixelBuffer: CVPixelBuffer
+    let stampNs: Int64
+    let displayedSec: Double
+    let dirtyRects: [CGRect]?
+    let isRepeat: Bool
+  }
+
   let viewer: String
 
   private let link: Link
@@ -34,20 +420,26 @@ final class NativeScreenSender {
   private var display = Display.main
   private var match: ScreenMatch?
   private var matching = false
+  private var startTries = 0
   private var awake: Awake?
   private var audioEncoder: ScreenAudioEncoder?
+  private var micReceiver: ScreenMicReceiver?
+  private var micAutoSwitch = true
 
   // Encode-queue owned state
   private var compressor: VideoCompressor?
   private let dirtyTracker = DirtyRegionTracker()
+  private let encodeGate = NativeEncodeGate<CapturedFrame>(maxPendingFrames: Tuning.encoderPendingFrames)
+  private let recoveryGate = NativeRecoveryGate()
+  private var chromaPolicy = NativeChromaPolicy()
   private var targetWidth = 0
   private var targetHeight = 0
   private var targetFps = 60
   private var activeCodec: NativeVideoCodec = .hevc
   private var activeChroma: NativeChromaMode = .yuv420
-  private var lastBitrateBps: Int = 16_000_000
+  private var lastBitrateBps: Int = 20_000_000
+  private var lastRateUpdateAt: Double = -.infinity
   private var lastKeyBudgetBytes: Int = 0
-  private var forceNextKey = true
   private var transportConnected = false
   private var encodePaused = false
   private var nextFrameId: UInt32 = 1
@@ -56,7 +448,14 @@ final class NativeScreenSender {
   private var ltrTokenOrder: [UInt32] = []
   private var lastAckedLtrToken: UInt32 = 0
   private var encodePeerSupportsLtr = true
-  private var lastRecoveryTriggerAt: Double = 0
+  private var encodePeerSupports444 = false
+  private var encodeLocalSupports444 = false
+  private let telemetryLock = NSLock()
+  private var latestRttMs: Double = 20.0
+  private var latestIsLan: Bool = true
+  private var latestTargetBitrateBps: Int = 20_000_000
+  private var vtDroppedFrames: UInt64 = 0
+  private var statsLogTick: Int = 0
 
   // Input-queue owned state
   private var control: Control?
@@ -100,7 +499,8 @@ final class NativeScreenSender {
   func start() {
     guard !closed else { return }
     let localHardware444 = VideoCompressor.supportsHardware444()
-    let want444 = initialCodec != "h264" && initialChromaPref != "420" && localHardware444
+    encodeLocalSupports444 = localHardware444
+    let offer444 = initialCodec != "h264" && initialChromaPref != "420" && localHardware444
     let ips = Networks.localCandidateIPs(includeLoopback: Launch.has("--loopback") || Launch.dryRun)
     let advertised = ips.isEmpty ? ["127.0.0.1"] : ips
 
@@ -113,11 +513,12 @@ final class NativeScreenSender {
     cfg.handshakeTimeoutMs = 2000
     cfg.frameDeadlineMs = 150
     cfg.supportsHevc = initialCodec != "h264"
-    cfg.supportsYuv444 = want444
+    cfg.supportsYuv444 = offer444
     cfg.supportsLtr = true
 
     guard let session = NativeTransportSession(sender: true, config: cfg),
           let offerJson = session.senderOfferJSON() else {
+      link.log("native UDP sender init failed")
       emit(["t": "native.state", "state": "failed", "reason": "native_udp_init_failed"])
       close()
       return
@@ -125,12 +526,24 @@ final class NativeScreenSender {
     transport = session
     wireTransportCallbacks(session)
 
+    let receiver = ScreenMicReceiver(manager: .shared, outputEnabled: !Launch.dryRun, log: { [weak self] msg in
+      self?.link.log(msg)
+    })
+    receiver.onStatusChanged = { [weak self] status in
+      guard let self, !self.closed else { return }
+      self.emitMicStatus(status)
+    }
+    micReceiver = receiver
+    emitMicStatus(receiver.currentStatus())
+
+    link.log("native UDP sender offer: ips=\(advertised.joined(separator: ",")) maxWidth=\(initialMaxWidth) maxFps=\(initialMaxFps) codec=\(initialCodec) chromaPref=\(initialChromaPref) hw444=\(localHardware444)")
+
     // Emit offer immediately before ScreenCaptureKit finishes warming up (saves 40-150 ms).
     emit([
       "t": "native.offer",
       "offer": offerJson,
       "codec": cfg.supportsHevc ? "hevc" : "h264",
-      "chroma": want444 ? "444" : "420",
+      "chroma": offer444 ? "444" : "420",
       "ltr": true,
     ])
 
@@ -140,7 +553,6 @@ final class NativeScreenSender {
 
   func acceptAnswer(_ answerJson: String) {
     guard !closed, let transport else { return }
-    // Read peer codec/chroma/LTR capabilities from the JSON answer ticket.
     if let data = answerJson.data(using: .utf8),
        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
       let peerHevc = (obj["hevc"] as? Bool) ?? false
@@ -150,27 +562,49 @@ final class NativeScreenSender {
       self.peerSupportsHevc = peerHevc
       self.peerSupportsYuv444 = peer444
       self.peerSupportsLtr = peerLtr
+
       let local444 = VideoCompressor.supportsHardware444()
       let chosenCodec: NativeVideoCodec = (initialCodec != "h264" && peerHevc) ? .hevc : .h264
-      let chosenChroma: NativeChromaMode = (chosenCodec == .hevc && initialChromaPref != "420" && local444 && peer444) ? .yuv444 : .yuv420
+      let pixels = display.pictureSize(maxWidth: appliedConfiguration?.maxWidth ?? initialMaxWidth)
+      let effectiveFps = Tuning.fullRate(
+        viewer: appliedConfiguration?.maxFps ?? initialMaxFps,
+        display: displayRefreshRate(for: display)
+      )
+      let chosenChroma = NativeChromaPolicy.initialChroma(
+        preference: initialChromaPref,
+        codec: chosenCodec,
+        localSupports444: local444,
+        peerSupports444: peer444,
+        width: pixels.width,
+        height: pixels.height,
+        fps: effectiveFps,
+        isLan: currentIsLan(),
+        bitrateBps: 20_000_000
+      )
+      link.log("native UDP answer accepted: codec=\(chosenCodec.label) chroma=\(chosenChroma.label) (pref=\(initialChromaPref) peer444=\(peer444)) ltr=\(peerLtr) target=\(pixels.width)x\(pixels.height)@\(effectiveFps)fps")
       self.capturer?.setChroma444(chosenChroma == .yuv444)
 
       encodeQueue.async { [weak self] in
         guard let self else { return }
+        self.encodeLocalSupports444 = local444
         self.encodePeerSupportsLtr = peerLtr
+        self.encodePeerSupports444 = peer444
         let changed = self.activeCodec != chosenCodec || self.activeChroma != chosenChroma
         self.activeCodec = chosenCodec
         self.activeChroma = chosenChroma
         if changed {
           self.compressor = nil
+          self.encodeGate.reset()
+          self.recoveryGate.resetForNewStream()
+          self.chromaPolicy.reset()
           self.clearLtrTokens()
           self.lastAckedLtrToken = 0
-          self.forceNextKey = true
         }
       }
     }
 
     if !transport.senderAcceptAnswer(json: answerJson) {
+      link.log("native UDP sender rejected invalid answer")
       emit(["t": "native.state", "state": "failed", "reason": "invalid_native_answer"])
       close()
     }
@@ -182,12 +616,15 @@ final class NativeScreenSender {
       heldConfiguration = message
       return
     }
-    guard let config = ScreenConfiguration(message, defaultMaxFps: initialMaxFps) else { return }
+    guard let config = ScreenConfiguration(message, defaultMaxFps: appliedConfiguration?.maxFps ?? initialMaxFps) else { return }
     // Suspend input immediately before async capture transition completes.
     inputQueue.async { [weak self] in
       guard let self, !self.inputClosed else { return }
       self.inputGate.suspended = true
       self.control?.releaseAll()
+    }
+    if config.paused {
+      micReceiver?.setEnabled(false)
     }
     configurations.enqueue(config)
     drainConfigurationQueue()
@@ -211,6 +648,28 @@ final class NativeScreenSender {
     capturer?.setAudio(enabled, excludesCurrentProcessAudio: excludesCurrentProcessAudio)
   }
 
+  /// Enables or disables virtual microphone passthrough for this native UDP session.
+  func setMic(_ enabled: Bool, autoSwitch: Bool? = nil) {
+    guard !closed else { return }
+    if let autoSwitch { micAutoSwitch = autoSwitch }
+    micReceiver?.setEnabled(enabled, autoSwitch: micAutoSwitch)
+  }
+
+  /// Pushes fresh virtual microphone driver/routing status (e.g. after driver installation completes).
+  func broadcastMicStatus(error: String? = nil) {
+    guard !closed else { return }
+    var status = micReceiver?.currentStatus() ?? VirtualMicManager.shared.statusDictionary(active: false, autoSwitch: micAutoSwitch)
+    if let error, !error.isEmpty { status["error"] = error }
+    emitMicStatus(status)
+  }
+
+  private func emitMicStatus(_ status: [String: Any]) {
+    var payload = status
+    payload["t"] = "mic.status"
+    payload["v"] = viewer
+    link.emit(payload)
+  }
+
   func close() {
     guard !closed else { return }
     closed = true
@@ -231,6 +690,10 @@ final class NativeScreenSender {
     transport = nil
     tr?.close()
 
+    micReceiver?.onStatusChanged = nil
+    micReceiver?.stop()
+    micReceiver = nil
+
     inputQueue.async { [weak self] in
       guard let self else { return }
       self.inputClosed = true
@@ -240,6 +703,8 @@ final class NativeScreenSender {
       self.control = nil
     }
 
+    encodeGate.reset()
+    recoveryGate.resetForNewStream()
     encodeQueue.async { [weak self] in
       self?.compressor = nil
       self?.clearLtrTokens()
@@ -247,6 +712,7 @@ final class NativeScreenSender {
 
     match?.end()
     match = nil
+    if matching { ScreenMatch.current?.end() }
     awake = nil
     audioEncoder = nil
   }
@@ -264,21 +730,26 @@ final class NativeScreenSender {
       case .failed: stateStr = "failed"
       case .idle: stateStr = "idle"
       }
+      let rttMs = Double(rttUs) / 1000.0
+      if state == .connected {
+        self.updateTelemetry(rttMs: rttMs > 0 ? rttMs : 20.0, isLan: isLan)
+      }
       self.encodeQueue.async { [weak self] in
         guard let self else { return }
         let wasConnected = self.transportConnected
         self.transportConnected = (state == .connected)
         if state == .connected && !wasConnected {
-          self.forceNextKey = true
+          self.recoveryGate.requestInitialKeyframe()
           self.dirtyTracker.reset()
         }
       }
       DispatchQueue.main.async { [weak self] in
         guard let self, !self.closed else { return }
+        self.link.log(String(format: "native UDP state=%@ path=%@ rtt=%.1fms", stateStr, isLan ? "LAN" : "WAN", rttMs))
         self.emit([
           "t": "native.state",
           "state": stateStr,
-          "rttMs": Double(rttUs) / 1000.0,
+          "rttMs": rttMs,
           "isLan": isLan,
         ])
         if state == .connected {
@@ -293,13 +764,10 @@ final class NativeScreenSender {
 
     session.onEncoderAdvice = { [weak self] advice in
       guard let self, advice.requestKeyframe || advice.requestLtrRefresh else { return }
+      let now = CACurrentMediaTime()
+      guard self.recoveryGate.shouldTriggerResend(now: now, rttMs: self.currentRttMs()) else { return }
       DispatchQueue.main.async { [weak self] in
         guard let self, !self.closed else { return }
-        let now = CACurrentMediaTime()
-        // Immediately re-feed the last captured IOSurface when a recovery frame is requested
-        // on a still desktop instead of waiting 1-2s for ScreenCapturer's idle repeat timer!
-        guard now - self.lastRecoveryTriggerAt >= 0.03 else { return }
-        self.lastRecoveryTriggerAt = now
         self.capturer?.resendLatest()
       }
     }
@@ -311,6 +779,9 @@ final class NativeScreenSender {
           return
         }
         self.control?.handleMove(x: event.x, y: event.y)
+        if let scrollCmd = NativeSenderInput.pointerScrollCommand(event) {
+          self.control?.handle(scrollCmd)
+        }
       }
     }
 
@@ -320,20 +791,53 @@ final class NativeScreenSender {
         if let expectedGen = self.inputGate.generation, Int(event.generation) != expectedGen {
           return
         }
-        guard let command = NativeCompactInput.unpack(event: event) else { return }
-        if command["t"] as? String == "releaseAll" {
+        guard let decoded = NativeSenderInput.unpackReliable(event) else { return }
+        if decoded.command["t"] as? String == "releaseAll" {
           self.control?.releaseAll()
           return
         }
-        self.control?.handle(command)
+        if let point = decoded.movePoint {
+          self.control?.handleMove(x: point.x, y: point.y)
+        }
+        self.control?.handle(decoded.command)
       }
+    }
+
+    session.onAudioPacket = { [weak self] isMic, data in
+      guard isMic, let self else { return }
+      guard data.count >= ScreenAudioConstants.headerBytes,
+            data.count <= ScreenAudioConstants.maxPacketBytes else { return }
+      self.micReceiver?.enqueue(data)
     }
   }
 
   // MARK: - Display Resolution & Capture Lifecycle
 
+  private func displayRefreshRate(for display: Display) -> Int {
+    let overrideHz = (match?.displayID == display.id) ? (match?.refreshRate ?? 0) : 0
+    return max(display.refreshRate, overrideHz)
+  }
+
   private func resolveInitialDisplay() {
-    let chosen = Display.at(initialScreen) ?? Display.main
+    guard let chosen = Display.at(initialScreen) else {
+      // Headless Mac where the previous session's virtual display is still tearing down:
+      // retry up to 20 times (3 seconds) before falling back to Display.main.
+      if initialScreen == 0, startTries < 20 {
+        startTries += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+          guard let self, !self.closed else { return }
+          self.resolveInitialDisplay()
+        }
+        return
+      }
+      link.log("native UDP sender: display \(initialScreen) unavailable after \(startTries) tries, using Display.main")
+      beginWithDisplay(Display.main)
+      return
+    }
+    beginWithDisplay(chosen)
+  }
+
+  private func beginWithDisplay(_ chosen: Display) {
     display = chosen
     let defaultConfig = ScreenConfiguration(
       requestId: 0,
@@ -347,12 +851,15 @@ final class NativeScreenSender {
     if !Launch.dryRun, let wanted = matchWanted,
        let size = ScreenMatch.size(for: wanted, watching: chosen.bounds.size) {
       matching = true
-      ScreenMatch.begin(watching: chosen.id, size: size, hz: Double(initialMaxFps), log: { _ in }) { [weak self] created in
+      let log = self.link
+      ScreenMatch.begin(watching: chosen.id, size: size, hz: Double(initialMaxFps), log: { log.log($0) }) { [weak self] created in
         guard let self, !self.closed else { created?.end(); return }
         self.matching = false
         if let created {
           self.match = created
           self.display = Display(id: created.displayID)
+        } else if let refreshed = Display.at(self.initialScreen) {
+          self.display = refreshed
         }
         self.setupControlForCurrentDisplay()
         if let held = self.heldConfiguration {
@@ -371,6 +878,7 @@ final class NativeScreenSender {
   private func setupControlForCurrentDisplay() {
     let displayID = display.id
     let fallbackBounds = display.bounds
+    Keys.warmLayout()
     inputQueue.async { [weak self] in
       guard let self, !self.inputClosed else { return }
       self.cachedBounds = (displayID, fallbackBounds, CACurrentMediaTime())
@@ -407,21 +915,36 @@ final class NativeScreenSender {
       return
     }
     if let applied = appliedConfiguration, applied.sameStream(as: config), !config.paused, let capturer {
-      let nextFps = config.maxFps
+      let nextFps = Tuning.fullRate(viewer: config.maxFps, display: displayRefreshRate(for: display))
+      let pixels = display.pictureSize(maxWidth: config.maxWidth)
+      let local444 = VideoCompressor.supportsHardware444()
+      let chosenCodec: NativeVideoCodec = (initialCodec != "h264" && peerSupportsHevc) ? .hevc : .h264
+      let nextChroma = NativeChromaPolicy.initialChroma(
+        preference: initialChromaPref,
+        codec: chosenCodec,
+        localSupports444: local444,
+        peerSupports444: answerReceived ? peerSupportsYuv444 : true,
+        width: pixels.width,
+        height: pixels.height,
+        fps: nextFps,
+        isLan: currentIsLan(),
+        bitrateBps: currentTargetBitrateBps()
+      )
+      capturer.setChroma444(nextChroma == .yuv444)
       encodeQueue.async { [weak self] in
         guard let self else { return }
-        let prevFps = self.targetFps
         self.targetFps = nextFps
-        let prevSpeedFirst = self.activeChroma == .yuv420 && (self.targetWidth * self.targetHeight >= 2560 * 1440 || prevFps > 60)
-        let nextSpeedFirst = self.activeChroma == .yuv420 && (self.targetWidth * self.targetHeight >= 2560 * 1440 || nextFps > 60)
-        if prevSpeedFirst != nextSpeedFirst {
+        if self.activeChroma != nextChroma {
+          self.activeChroma = nextChroma
           self.compressor = nil
+          self.encodeGate.reset()
+          self.recoveryGate.resetForNewStream()
+          self.chromaPolicy.reset()
           self.clearLtrTokens()
           self.lastAckedLtrToken = 0
-          self.forceNextKey = true
         } else if let compressor = self.compressor {
-          let ceiling = Int(Double(self.lastBitrateBps) * 1.45)
-          compressor.setRates(bitrate: self.lastBitrateBps, ceiling: ceiling, fps: nextFps)
+          // Never set DataRateLimits on LLRC (`ceiling: nil`).
+          compressor.setRates(bitrate: self.lastBitrateBps, ceiling: nil, fps: nextFps)
         }
       }
       capturer.setRate(nextFps) { [weak self] err in
@@ -448,6 +971,8 @@ final class NativeScreenSender {
     let proceed = { [weak self] in
       guard let self, !self.closed, self.captureGeneration == gen else { return }
       if config.paused {
+        self.encodeGate.reset()
+        self.recoveryGate.resetForNewStream()
         self.encodeQueue.async { [weak self] in
           self?.encodePaused = true
           self?.compressor = nil
@@ -467,24 +992,39 @@ final class NativeScreenSender {
       }
 
       let pixels = self.display.pictureSize(maxWidth: config.maxWidth)
-      let allow444 = self.initialCodec != "h264" && self.initialChromaPref != "420" && VideoCompressor.supportsHardware444()
+      let displayHz = self.displayRefreshRate(for: self.display)
+      let effectiveFps = Tuning.fullRate(viewer: config.maxFps, display: displayHz)
+      let local444 = VideoCompressor.supportsHardware444()
       let chosenCodec: NativeVideoCodec = (self.initialCodec != "h264" && self.peerSupportsHevc) ? .hevc : .h264
-      let chosenChroma: NativeChromaMode = (chosenCodec == .hevc && allow444 && self.peerSupportsYuv444) ? .yuv444 : .yuv420
-      let want444Capture = self.answerReceived ? (chosenChroma == .yuv444) : allow444
+      let chosenChroma = NativeChromaPolicy.initialChroma(
+        preference: self.initialChromaPref,
+        codec: chosenCodec,
+        localSupports444: local444,
+        peerSupports444: self.answerReceived ? self.peerSupportsYuv444 : true,
+        width: pixels.width,
+        height: pixels.height,
+        fps: effectiveFps,
+        isLan: self.currentIsLan(),
+        bitrateBps: 20_000_000
+      )
+      let want444Capture = chosenChroma == .yuv444
 
+      self.encodeGate.reset()
+      self.recoveryGate.resetForNewStream()
       self.encodeQueue.async { [weak self] in
         guard let self else { return }
         self.encodePaused = false
         self.targetWidth = pixels.width
         self.targetHeight = pixels.height
-        self.targetFps = config.maxFps
+        self.targetFps = effectiveFps
         self.activeCodec = chosenCodec
         self.activeChroma = chosenChroma
+        self.encodeLocalSupports444 = local444
         self.compressor = nil
         self.dirtyTracker.reset()
+        self.chromaPolicy.reset()
         self.clearLtrTokens()
         self.lastAckedLtrToken = 0
-        self.forceNextKey = true
       }
       self.transport?.resetRecovery()
 
@@ -492,6 +1032,7 @@ final class NativeScreenSender {
       newCapturer.onStop = { [weak self] reason in
         DispatchQueue.main.async {
           guard let self, !self.closed, self.capturer === newCapturer else { return }
+          self.link.log("native UDP capture stopped: \(reason)")
           self.emit(["t": "native.state", "state": "failed", "reason": reason])
           self.close()
         }
@@ -506,19 +1047,22 @@ final class NativeScreenSender {
         }
       }
       self.capturer = newCapturer
+      self.link.log("native UDP capturing display \(self.display.id) (\(self.display.pixelWidth)x\(self.display.pixelHeight)@\(displayHz)Hz) as \(pixels.width)x\(pixels.height)@\(effectiveFps)fps \(chosenCodec.label) \(chosenChroma.label)")
       newCapturer.start(
         display: self.display,
         width: pixels.width,
         height: pixels.height,
-        fps: config.maxFps,
+        fps: effectiveFps,
         audio: self.audioEnabled,
         excludesCurrentProcessAudio: self.excludesCurrentProcessAudio,
         allowCachedContent: true,
-        chroma444: want444Capture
+        chroma444: want444Capture,
+        singleSettleRepeat: true
       ) { [weak self] error in
         DispatchQueue.main.async {
           guard let self, !self.closed, self.captureGeneration == gen else { return }
           if let error {
+            self.link.log("native UDP capture start failed: \(error)")
             if let work {
               self.finishConfiguration(work, ok: false, error: error)
             } else {
@@ -567,6 +1111,7 @@ final class NativeScreenSender {
       ])
     } else {
       let pixels = display.pictureSize(maxWidth: config.maxWidth)
+      let effectiveFps = Tuning.fullRate(viewer: config.maxFps, display: displayRefreshRate(for: display))
       var reply: [String: Any] = [
         "t": "native.configured",
         "requestId": config.requestId,
@@ -575,7 +1120,7 @@ final class NativeScreenSender {
         "screen": config.screen,
         "width": pixels.width,
         "height": pixels.height,
-        "maxFps": config.maxFps,
+        "maxFps": effectiveFps,
       ]
       if let gen = config.inputGeneration { reply["generation"] = gen }
       emit(reply)
@@ -593,7 +1138,7 @@ final class NativeScreenSender {
     return created
   }
 
-  // MARK: - Hardware Encode + LTR + Dirty-Region Pipeline
+  // MARK: - Hardware Encode + Bounded Backpressure + Single-Flight Recovery
 
   private func handleCapturedFrame(
     pixelBuffer: CVPixelBuffer,
@@ -602,105 +1147,267 @@ final class NativeScreenSender {
     dirtyRects: [CGRect]?,
     isRepeat: Bool
   ) {
+    let frame = CapturedFrame(
+      pixelBuffer: pixelBuffer,
+      stampNs: stampNs,
+      displayedSec: displayedSec,
+      dirtyRects: dirtyRects,
+      isRepeat: isRepeat
+    )
+    // Enforce strict in-flight backpressure BEFORE queueing onto `encodeQueue` so raw IOSurfaces
+    // never pile up into multi-hundred-millisecond encoder queues.
+    let admitted = encodeGate.submit(frame)
+    guard let toEncode = admitted.admitted else { return }
+    dispatchEncode(toEncode, gateGeneration: admitted.generation)
+  }
+
+  private func dispatchEncode(_ frame: CapturedFrame, gateGeneration: Int) {
     encodeQueue.async { [weak self] in
-      guard let self, !self.encodePaused, self.transportConnected, let transport = self.transport else { return }
-      let width = CVPixelBufferGetWidth(pixelBuffer)
-      let height = CVPixelBufferGetHeight(pixelBuffer)
-      guard width > 0, height > 0 else { return }
+      guard let self else { return }
+      self.encodeAdmittedFrame(frame, gateGeneration: gateGeneration)
+    }
+  }
 
-      let decision = self.dirtyTracker.evaluate(
-        dirtyRects: dirtyRects,
-        frameSize: CGSize(width: width, height: height),
-        nowSeconds: displayedSec,
-        isRepeat: isRepeat
-      )
-      guard let advice = transport.queryEncoderAdvice(dirtyPct: decision.dirtyPct) else { return }
+  private func encodeAdmittedFrame(_ frame: CapturedFrame, gateGeneration: Int) {
+    guard !encodePaused, transportConnected, let transport = self.transport else {
+      _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+      return
+    }
+    let width = CVPixelBufferGetWidth(frame.pixelBuffer)
+    let height = CVPixelBufferGetHeight(frame.pixelBuffer)
+    guard width > 0, height > 0 else {
+      _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+      return
+    }
 
-      let needKey = self.forceNextKey || advice.requestKeyframe
-      let needLtrRefresh = !needKey && advice.requestLtrRefresh && self.encodePeerSupportsLtr
-      if decision.shouldSkipDuplicate && !needKey && !needLtrRefresh && !decision.shouldRefineStill {
-        return
-      }
-      if !advice.admitFrame && !needKey && !needLtrRefresh {
-        return
-      }
+    let decision = dirtyTracker.evaluate(
+      dirtyRects: frame.dirtyRects,
+      frameSize: CGSize(width: width, height: height),
+      nowSeconds: frame.displayedSec,
+      isRepeat: frame.isRepeat
+    )
+    guard let advice = transport.queryEncoderAdvice(dirtyPct: decision.dirtyPct) else {
+      _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+      return
+    }
 
-      guard let compressor = self.ensureCompressor(width: width, height: height, advice: advice) else { return }
+    let now = CACurrentMediaTime()
+    let targetBps = max(350_000, min(65_000_000, Int(advice.targetBitrateBps)))
+    updateTargetBitrate(targetBps)
+    let isLan = currentIsLan()
+    let rttMs = currentRttMs()
 
-      // Track bitrate & keyframe budget smoothly without churning VT properties on every frame.
-      let scaledBitrate = max(350_000, min(65_000_000, Int(Double(advice.targetBitrateBps) * decision.bitrateScale)))
-      if abs(scaledBitrate - self.lastBitrateBps) * 10 >= max(1, self.lastBitrateBps) {
-        self.lastBitrateBps = scaledBitrate
-        let ceiling = Int(Double(scaledBitrate) * 1.45)
-        compressor.setRates(bitrate: scaledBitrate, ceiling: ceiling, fps: self.targetFps)
-      }
-      let keyBudget = Int(advice.keyframeBudgetBytes)
-      if keyBudget > 0 && keyBudget != self.lastKeyBudgetBytes {
-        self.lastKeyBudgetBytes = keyBudget
-        compressor.keyPlan = VideoCompressor.KeyPlan(
-          budget: keyBudget,
-          finest: decision.shouldRefineStill ? 20 : nil
-        )
-      }
-
-      var ackedTokens: [UInt64] = []
-      if compressor.longTermReferences, advice.hasAckedLtr, advice.ackedLtrToken != 0,
-         advice.ackedLtrToken != self.lastAckedLtrToken {
-        self.lastAckedLtrToken = advice.ackedLtrToken
-        let fullToken = self.lookupLtrToken(advice.ackedLtrToken) ?? UInt64(advice.ackedLtrToken)
-        ackedTokens.append(fullToken)
-      }
-
-      let pts = CMTime(value: stampNs, timescale: 1_000_000_000)
-      let wantKey = needKey
-      let wantRefresh = needLtrRefresh && compressor.longTermReferences
-      if wantKey { self.forceNextKey = false }
-
-      let capturedUs = UInt64(max(0, stampNs / 1000))
-      let activeCodec = self.activeCodec
-      let activeChroma = compressor.actualChroma == .yuv444 ? NativeChromaMode.yuv444 : NativeChromaMode.yuv420
-      let dirtyPct = decision.dirtyPct
-      let frameId = self.nextFrameId
-      self.nextFrameId &+= 1
-
-      compressor.encode(
-        pixelBuffer,
-        at: pts,
-        key: wantKey,
-        refresh: wantRefresh,
-        acknowledged: ackedTokens
-      ) { [weak self] result in
-        guard let self, case .success(let frame?) = result else { return }
-        guard let annexB = frame.accessUnit(), !annexB.isEmpty else { return }
-        var flags: UInt8 = 0
-        if frame.key { flags |= NativeFrameFlags.key }
-        if wantRefresh && !frame.key { flags |= NativeFrameFlags.ltrRefresh }
-        if activeChroma == .yuv444 { flags |= NativeFrameFlags.yuv444 }
-
-        var ltrToken32: UInt32 = 0
-        if let token64 = frame.referenceToken {
-          ltrToken32 = UInt32(truncatingIfNeeded: token64)
-          if ltrToken32 == 0 { ltrToken32 = 1 }
-          flags |= NativeFrameFlags.ltrMark
-          // Record synchronously BEFORE sending over UDP so a fast LAN ACK can never race ahead!
-          self.recordLtrToken(token32: ltrToken32, token64: token64)
-        }
-
-        let meta = NativeFrameMeta(
-          frameId: frameId,
-          refFrameId: 0,
-          ltrToken: ltrToken32,
-          capturedUs: capturedUs,
-          width: UInt16(min(width, Int(UInt16.max))),
-          height: UInt16(min(height, Int(UInt16.max))),
-          codec: activeCodec,
-          chroma: activeChroma,
-          flags: flags,
-          dirtyPct: dirtyPct
-        )
-        transport.sendVideoFrame(meta: meta, data: annexB)
+    // Smooth dynamic 4:4:4 <-> 4:2:0 adaptation when `chroma="auto"`.
+    let desiredChroma = chromaPolicy.evaluateDynamic(
+      preference: initialChromaPref,
+      codec: activeCodec,
+      localSupports444: encodeLocalSupports444,
+      peerSupports444: encodePeerSupports444,
+      current: activeChroma,
+      width: width,
+      height: height,
+      fps: targetFps,
+      isLan: isLan,
+      targetBitrateBps: targetBps,
+      now: now
+    )
+    if desiredChroma != activeChroma {
+      let prev = activeChroma
+      activeChroma = desiredChroma
+      compressor = nil
+      clearLtrTokens()
+      lastAckedLtrToken = 0
+      recoveryGate.requestInitialKeyframe()
+      link.log(String(format: "native UDP dynamic chroma switch: %@ -> %@ (target=%d kbps, encEma=%.1fms, path=%@)",
+                      prev.label, desiredChroma.label, targetBps / 1000, chromaPolicy.encodeMsEma, isLan ? "LAN" : "WAN"))
+      DispatchQueue.main.async { [weak self] in
+        self?.capturer?.setChroma444(desiredChroma == .yuv444)
       }
     }
+
+    // Fast skip for duplicate idle repeats when no recovery or refinement is due.
+    let recoveryWanted = recoveryGate.hasPendingKey || advice.requestKeyframe || advice.requestLtrRefresh
+    if decision.shouldSkipDuplicate && !recoveryWanted && !decision.shouldRefineStill {
+      _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+      return
+    }
+    if !advice.admitFrame && !recoveryWanted && !decision.shouldRefineStill {
+      _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+      return
+    }
+
+    guard let compressor = ensureCompressor(width: width, height: height, advice: advice) else {
+      _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+      return
+    }
+
+    // Smooth VT bitrate updates: >= 15% CC change, max 4 Hz, and NEVER DataRateLimits (`ceiling: nil`).
+    let bitrateDeltaPct = abs(targetBps - lastBitrateBps) * 100
+    if bitrateDeltaPct >= max(1, lastBitrateBps) * 15 && (now - lastRateUpdateAt >= 0.25) {
+      lastBitrateBps = targetBps
+      lastRateUpdateAt = now
+      compressor.setRates(bitrate: targetBps, ceiling: nil, fps: targetFps)
+    }
+
+    let keyBudget = Int(advice.keyframeBudgetBytes)
+    if keyBudget > 0 && (lastKeyBudgetBytes == 0 || abs(keyBudget - lastKeyBudgetBytes) * 10 >= lastKeyBudgetBytes) {
+      lastKeyBudgetBytes = keyBudget
+      compressor.keyPlan = VideoCompressor.KeyPlan(budget: keyBudget, finest: nil)
+    }
+
+    var ackedTokens: [UInt64] = []
+    if compressor.longTermReferences, advice.hasAckedLtr, advice.ackedLtrToken != 0,
+       advice.ackedLtrToken != lastAckedLtrToken {
+      lastAckedLtrToken = advice.ackedLtrToken
+      let fullToken = lookupLtrToken(advice.ackedLtrToken) ?? UInt64(advice.ackedLtrToken)
+      ackedTokens.append(fullToken)
+    }
+
+    let canLtr = encodePeerSupportsLtr && compressor.canLtrRefresh(with: ackedTokens)
+    let recoveryDecision = recoveryGate.decide(
+      requestKeyframe: advice.requestKeyframe,
+      requestLtrRefresh: advice.requestLtrRefresh && encodePeerSupportsLtr,
+      canLtrRefresh: canLtr,
+      now: now,
+      rttMs: rttMs
+    )
+    let wantKey = recoveryDecision.action == .keyframe
+    let wantRefresh = recoveryDecision.action == .ltrRefresh
+    let isRecoveryFrame = wantKey || wantRefresh
+    let wantRefine = decision.shouldRefineStill && !isRecoveryFrame
+
+    // Re-check admission after single-flight recovery gate (a suppressed duplicate recovery on a
+    // repeat frame or CC-skipped frame should not emit a redundant P-frame).
+    if !isRecoveryFrame {
+      if decision.shouldSkipDuplicate && !wantRefine {
+        _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+        return
+      }
+      if !advice.admitFrame && !wantRefine {
+        _ = encodeGate.release(generation: gateGeneration, drainCoalesced: false)
+        return
+      }
+    }
+
+    let pts = CMTime(value: frame.stampNs, timescale: 1_000_000_000)
+    let capturedUs = UInt64(max(0, frame.stampNs / 1000))
+    let activeCodec = self.activeCodec
+    let activeChroma = compressor.actualChroma == .yuv444 ? NativeChromaMode.yuv444 : NativeChromaMode.yuv420
+    let dirtyPct: UInt8 = wantKey ? 100 : decision.dirtyPct
+    let frameId = self.nextFrameId
+    self.nextFrameId &+= 1
+    let encodeStart = now
+    let recoveryGen = recoveryDecision.generation
+    let currentKeyBudget = self.lastKeyBudgetBytes
+
+    compressor.encode(
+      frame.pixelBuffer,
+      at: pts,
+      key: wantKey,
+      refresh: wantRefresh,
+      acknowledged: ackedTokens,
+      refine: wantRefine
+    ) { [weak self] result in
+      guard let self else { return }
+      let finishedAt = CACurrentMediaTime()
+      let encodeMs = (finishedAt - encodeStart) * 1000.0
+
+      let nextWork = self.encodeGate.release(generation: gateGeneration, drainCoalesced: true)
+      if let coalesced = nextWork.next {
+        self.dispatchEncode(coalesced, gateGeneration: nextWork.generation)
+      }
+
+      guard case .success(let encoded?) = result,
+            let annexB = encoded.accessUnit(), !annexB.isEmpty else {
+        if isRecoveryFrame {
+          self.recoveryGate.complete(emitted: false, generation: recoveryGen, now: finishedAt)
+        }
+        self.recordVtDrop()
+        return
+      }
+
+      if isRecoveryFrame {
+        self.recoveryGate.complete(emitted: true, generation: recoveryGen, now: finishedAt)
+      }
+
+      self.encodeQueue.async { [weak self] in
+        self?.chromaPolicy.recordEncodeDurationMs(encodeMs)
+      }
+
+      var flags: UInt8 = 0
+      if encoded.key { flags |= NativeFrameFlags.key }
+      if encoded.ltrRefresh && !encoded.key { flags |= NativeFrameFlags.ltrRefresh }
+      if activeChroma == .yuv444 { flags |= NativeFrameFlags.yuv444 }
+
+      var ltrToken32: UInt32 = 0
+      if let token64 = encoded.referenceToken {
+        ltrToken32 = UInt32(truncatingIfNeeded: token64)
+        if ltrToken32 == 0 { ltrToken32 = 1 }
+        flags |= NativeFrameFlags.ltrMark
+        // Record synchronously BEFORE sending over UDP so a fast LAN ACK can never race ahead!
+        self.recordLtrToken(token32: ltrToken32, token64: token64)
+      }
+
+      if encoded.key {
+        let qpStr = encoded.quantizer.map { " qp=\($0)" } ?? ""
+        self.link.log(String(format: "native key frame: %d KB (budget %d KB%@) %@ %@ enc=%.1fms",
+                             annexB.count / 1024, currentKeyBudget / 1024, qpStr,
+                             activeCodec.label, activeChroma.label, encodeMs))
+      }
+
+      let meta = NativeFrameMeta(
+        frameId: frameId,
+        refFrameId: 0,
+        ltrToken: ltrToken32,
+        capturedUs: capturedUs,
+        width: UInt16(min(width, Int(UInt16.max))),
+        height: UInt16(min(height, Int(UInt16.max))),
+        codec: activeCodec,
+        chroma: activeChroma,
+        flags: flags,
+        dirtyPct: dirtyPct
+      )
+      transport.sendVideoFrame(meta: meta, data: annexB)
+    }
+  }
+
+  private func updateTelemetry(rttMs: Double, isLan: Bool) {
+    telemetryLock.lock()
+    if rttMs.isFinite, rttMs >= 0 { latestRttMs = rttMs }
+    latestIsLan = isLan
+    telemetryLock.unlock()
+  }
+
+  private func currentRttMs() -> Double {
+    telemetryLock.lock(); defer { telemetryLock.unlock() }
+    return latestRttMs
+  }
+
+  private func currentIsLan() -> Bool {
+    telemetryLock.lock(); defer { telemetryLock.unlock() }
+    return latestIsLan
+  }
+
+  private func updateTargetBitrate(_ bps: Int) {
+    telemetryLock.lock()
+    latestTargetBitrateBps = bps
+    telemetryLock.unlock()
+  }
+
+  private func currentTargetBitrateBps() -> Int {
+    telemetryLock.lock(); defer { telemetryLock.unlock() }
+    return latestTargetBitrateBps
+  }
+
+  private func recordVtDrop() {
+    telemetryLock.lock()
+    vtDroppedFrames &+= 1
+    telemetryLock.unlock()
+  }
+
+  private func snapshotVtDrops() -> UInt64 {
+    telemetryLock.lock(); defer { telemetryLock.unlock() }
+    return vtDroppedFrames
   }
 
   private func recordLtrToken(token32: UInt32, token64: UInt64) {
@@ -737,37 +1444,44 @@ final class NativeScreenSender {
     let bitrate = max(500_000, Int(advice.targetBitrateBps))
     let codecType: CMVideoCodecType = activeCodec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
     let chromaMode: VideoCompressor.ChromaMode = (activeCodec == .hevc && activeChroma == .yuv444) ? .yuv444 : .yuv420
-    let highResOrHighFps = width * height >= 2560 * 1440 || targetFps > 60
+    // Enable `PrioritizeEncodingSpeedOverQuality` on HEVC 4:4:4 (accepted on Apple Silicon),
+    // keep false on HEVC 4:2:0 (returns -12900) and H.264 (preserves crisp text quality).
     var setup = VideoCompressor.Setup(
       width: width,
       height: height,
       fps: targetFps,
       bitrate: bitrate,
-      ceiling: Int(Double(bitrate) * 1.45),
+      ceiling: nil,
       profile: .high,
       lowLatency: true,
       longTermReferences: encodePeerSupportsLtr,
       codec: codecType,
       chroma: chromaMode,
-      speedFirst: chromaMode == .yuv420 && highResOrHighFps
+      speedFirst: chromaMode == .yuv444,
+      srgbTransfer: true
     )
     if let created = try? VideoCompressor(setup) {
       if let earlier { created.learn(from: earlier) }
       compressor = created
       activeChroma = created.actualChroma == .yuv444 ? .yuv444 : .yuv420
       lastBitrateBps = bitrate
+      lastRateUpdateAt = CACurrentMediaTime()
+      link.log("native encoder ready: \(activeCodec.label) \(activeChroma.label) \(width)x\(height)@\(targetFps)fps mode=\(created.mode) ltr=\(created.longTermReferences) srgb=\(created.srgbTransfer)")
       return created
     }
     // Fallback to H.264 4:2:0 if HEVC initialization failed on this Mac.
     setup.codec = kCMVideoCodecType_H264
     setup.chroma = .yuv420
-    setup.speedFirst = highResOrHighFps
+    setup.speedFirst = false
+    setup.srgbTransfer = true
     if let fallback = try? VideoCompressor(setup) {
       if let earlier { fallback.learn(from: earlier) }
       compressor = fallback
       activeCodec = .h264
       activeChroma = .yuv420
       lastBitrateBps = bitrate
+      lastRateUpdateAt = CACurrentMediaTime()
+      link.log("native encoder fallback: H264 4:2:0 \(width)x\(height)@\(targetFps)fps mode=\(fallback.mode) ltr=\(fallback.longTermReferences)")
       return fallback
     }
     return nil
@@ -790,7 +1504,8 @@ final class NativeScreenSender {
 
     if shapeTimer == nil {
       let timer = DispatchSource.makeTimerSource(queue: .main)
-      timer.schedule(deadline: .now(), repeating: .milliseconds(200), leeway: .milliseconds(40))
+      // 30 Hz change-detected cursor shape polling (backed by ~10 ns cursor seed check in PointerShape).
+      timer.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(8))
       timer.setEventHandler { [weak self] in
         self?.pollCursorShape()
       }
@@ -832,9 +1547,29 @@ final class NativeScreenSender {
     timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
     timer.setEventHandler { [weak self] in
       guard let self, !self.closed, let stats = self.transport?.stats() else { return }
+      let rttMs = Double(stats.rttUs) / 1000.0
+      self.updateTelemetry(rttMs: rttMs, isLan: stats.isLan)
+      self.statsLogTick += 1
+      if self.statsLogTick == 1 || self.statsLogTick % 10 == 0 {
+        self.link.log(String(
+          format: "native stats: path=%@ rtt=%.1fms owd=%.1fms target=%dkbps delivered=%dkbps fec=%d%% frames=%llu bpDrops=%d vtDrops=%llu ltrRec=%llu keyRec=%llu nack=%llu",
+          stats.isLan ? "LAN" : "WAN",
+          rttMs,
+          Double(stats.owdExcessUs) / 1000.0,
+          Int(stats.targetBitrateBps / 1000),
+          Int(stats.deliveredBitrateBps / 1000),
+          Int(stats.fecOverheadPct),
+          stats.framesSent,
+          self.encodeGate.droppedCount,
+          self.snapshotVtDrops(),
+          stats.ltrRecoveries,
+          stats.keyframeRecoveries,
+          stats.nackRetransmits
+        ))
+      }
       self.emit([
         "t": "native.stats",
-        "rttMs": Double(stats.rttUs) / 1000.0,
+        "rttMs": rttMs,
         "owdExcessMs": Double(stats.owdExcessUs) / 1000.0,
         "targetKbps": Int(stats.targetBitrateBps / 1000),
         "deliveredKbps": Int(stats.deliveredBitrateBps / 1000),

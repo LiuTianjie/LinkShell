@@ -131,6 +131,10 @@ final class VideoCompressor {
     var chroma: ChromaMode = .yuv420
     /// Ask the encoder to be quick before it is thorough (`PrioritizeEncodingSpeedOverQuality`).
     var speedFirst = false
+    /// Tag the compressed bitstream with `kCVImageBufferTransferFunction_sRGB` (with BT.709 primaries
+    /// and YCbCr matrix) so sRGB ScreenCaptureKit captures avoid a lossy sRGB→BT.709 transfer warp
+    /// on encode and render 1:1 in Metal sRGB layers. Automatically active for 4:4:4 (`32BGRA`).
+    var srgbTransfer = false
   }
 
   struct Failure: Error, CustomStringConvertible {
@@ -145,6 +149,9 @@ final class VideoCompressor {
     /// 0 the finest, 51 the coarsest; nil when it couldn't be read.
     let quantizer: Int?
     var referenceToken: UInt64? = nil
+    /// True only when VideoToolbox genuinely emitted a non-IDR LTR refresh frame anchored on a
+    /// verified acknowledged LTR token from this compression session's current GOP.
+    var ltrRefresh: Bool = false
     /// The encoder's stream doesn't say that frames come in the order they are shown.
     fileprivate let silentOnOrder: Bool
 
@@ -163,6 +170,7 @@ final class VideoCompressor {
   let hardware: Bool
   let longTermReferences: Bool
   let actualChroma: ChromaMode
+  let srgbTransfer: Bool
   let width: Int
   let height: Int
 
@@ -192,12 +200,20 @@ final class VideoCompressor {
     var keyPlan: KeyPlan?
     /// The last key frame: what the next one's quantizer is worked out from.
     var lastKey: (quantizer: Int, bytes: Int)?
-    /// A key frame is on its way with its quantizer held: let go when it is out.
+    /// A key frame or refinement frame is on its way with its quantizer held: let go before the next
+    /// frame once in-flight held frames complete (non-blocking — never stalls on CompleteFrames).
     var holding = false
+    var qpHoldActive = false
+    var qpHoldInFlight = 0
     /// The one quantizer it is held to, where that is how its quantizer is known (HEVC).
     var heldTo: Int?
     /// The size of the last key frame whose quantizer is not known (HEVC, not held).
     var freeKeyBytes: Int?
+    /// LTR tokens emitted by THIS compression session in the current GOP, and whether the receiver
+    /// has acknowledged at least one of them (required before `ForceLTRRefresh` can emit a valid LTR-P).
+    var issuedLtrTokens: Set<UInt64> = []
+    var issuedLtrOrder: [UInt64] = []
+    var ackedLtrInCurrentGop = false
     var reader = SliceQuantizer()
   }
 
@@ -240,6 +256,7 @@ final class VideoCompressor {
     mode = made.lowLatency ? "low-latency" : "real-time"
     profile = made.profile
     actualChroma = made.chroma
+    srgbTransfer = made.chroma == .yuv444 || setup.srgbTransfer
     width = setup.width
     height = setup.height
     codec = setup.codec
@@ -301,14 +318,17 @@ final class VideoCompressor {
     }
     // What an encoder may not know, and does right by default where it doesn't. (macOS 26's
     // hardware H.264 encoders refuse MaxFrameDelayCount in both modes, and hold nothing back.)
+    // Native sRGB screen capture (and all 4:4:4 BGRA capture) tags `IEC_sRGB` transfer with BT.709
+    // primaries & YCbCr matrix so VideoToolbox skips sRGB→BT.709 gamma warping (~8.4 dB fidelity win).
+    let transferFunction: CFString = (chroma == .yuv444 || setup.srgbTransfer)
+      ? kCVImageBufferTransferFunction_sRGB
+      : kCVImageBufferTransferFunction_ITU_R_709_2
     let wished: [(CFString, Any)] = [
       (kVTCompressionPropertyKey_MaxFrameDelayCount, 0),
       // Key frames are made when they are asked for (`encode(key:)`), never by a count.
       (kVTCompressionPropertyKey_MaxKeyFrameInterval, Int(Int32.max)),
-      // The screen is captured as BT.709, video range; said in the stream so that a decoder
-      // doesn't guess by the size of the picture.
       (kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2),
-      (kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2),
+      (kVTCompressionPropertyKey_TransferFunction, transferFunction),
       (kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
     ]
     for (key, value) in wished { VTSessionSetProperty(session, key: key, value: value as CFTypeRef) }
@@ -338,48 +358,143 @@ final class VideoCompressor {
     state.withLock { $0.lastKey = (last.quantizer, bytes) }
   }
 
+  /// Whether this session has an acknowledged LTR anchor in its current GOP (either already
+  /// recorded or supplied in `acknowledged`) so an LTR-P refresh frame is genuinely possible.
+  func canLtrRefresh(with acknowledged: [UInt64] = []) -> Bool {
+    guard longTermReferences else { return false }
+    return state.withLock { state in
+      state.ackedLtrInCurrentGop || acknowledged.contains { state.issuedLtrTokens.contains($0) }
+    }
+  }
+
   /// Encodes one picture. `done` is called once, on a thread of the encoder's, with the frame
   /// (nil when the encoder dropped it to keep to the rate) or what went wrong. Frames come out
   /// in the order they went in.
   func encode(_ buffer: CVPixelBuffer, at time: CMTime, key: Bool, done: @escaping (Result<Frame?, Failure>) -> Void) {
-    encode(buffer, at: time, key: key, refresh: false, acknowledged: [], done: done)
+    encode(buffer, at: time, key: key, refresh: false, acknowledged: [], refine: false, done: done)
   }
 
   /// Acknowledgements refer to successfully decoded frames of this exact compression session.
   /// A refresh may be a small LTR-P; it is not advertised to ordinary RTP receivers as an IDR.
+  /// `refine`: asks VideoToolbox for a single low-QP sharpening P-frame once desktop motion settles.
   func encode(_ buffer: CVPixelBuffer, at time: CMTime, key: Bool, refresh: Bool,
-              acknowledged: [UInt64], done: @escaping (Result<Frame?, Failure>) -> Void) {
-    let heldQuantizer = key ? holdKeyQuantizer() : false
+              acknowledged: [UInt64], refine: Bool = false, done: @escaping (Result<Frame?, Failure>) -> Void) {
+    // Lazily release any previously held key/refinement QP range once its async VT callback has
+    // finished — never call blocking `VTCompressionSessionCompleteFrames` on the encode thread.
+    let shouldReleasePriorQp = state.withLock { state -> Bool in
+      guard state.qpHoldActive && state.qpHoldInFlight == 0 else { return false }
+      state.qpHoldActive = false
+      state.holding = false
+      state.heldTo = nil
+      return true
+    }
+    if shouldReleasePriorQp {
+      VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: 1 as CFNumber)
+      VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: 51 as CFNumber)
+    }
+
+    // Validate LTR acknowledgements against tokens actually emitted by this session's current GOP.
+    let (validAcked, effectiveKey, effectiveRefresh): ([UInt64], Bool, Bool) = state.withLock { state in
+      if key {
+        state.issuedLtrTokens.removeAll(keepingCapacity: true)
+        state.issuedLtrOrder.removeAll(keepingCapacity: true)
+        state.ackedLtrInCurrentGop = false
+        return ([], true, false)
+      }
+      guard longTermReferences else {
+        return ([], false, false)
+      }
+      let matched = acknowledged.filter { state.issuedLtrTokens.contains($0) }
+      if !matched.isEmpty {
+        state.ackedLtrInCurrentGop = true
+      }
+      if refresh {
+        if state.ackedLtrInCurrentGop {
+          return (matched, false, true)
+        }
+        // No acknowledged LTR anchor exists in this GOP yet: promote to a real IDR instead of
+        // risking an unanchored P-frame falsely tagged with `FRAME_FLAG_LTR_REFRESH`.
+        state.issuedLtrTokens.removeAll(keepingCapacity: true)
+        state.issuedLtrOrder.removeAll(keepingCapacity: true)
+        state.ackedLtrInCurrentGop = false
+        return ([], true, false)
+      }
+      return (matched, false, false)
+    }
+
+    let heldQuantizer: Bool
+    if effectiveKey {
+      heldQuantizer = holdKeyQuantizer()
+    } else if refine {
+      heldQuantizer = holdRefineQuantizer()
+    } else {
+      heldQuantizer = false
+    }
+
     var properties: [CFString: Any] = [:]
-    if key { properties[kVTEncodeFrameOptionKey_ForceKeyFrame] = true }
+    if effectiveKey { properties[kVTEncodeFrameOptionKey_ForceKeyFrame] = true }
     if longTermReferences {
-      if refresh { properties[kVTEncodeFrameOptionKey_ForceLTRRefresh] = true }
-      if !acknowledged.isEmpty { properties[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens] = acknowledged.map { NSNumber(value: $0) } }
+      if effectiveRefresh { properties[kVTEncodeFrameOptionKey_ForceLTRRefresh] = true }
+      if !validAcked.isEmpty { properties[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens] = validAcked.map { NSNumber(value: $0) } }
     }
     let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: time, duration: .invalid, frameProperties: properties as CFDictionary, infoFlagsOut: nil) { [weak self] status, flags, sample in
+      if heldQuantizer {
+        self?.state.withLock { state in
+          if state.qpHoldInFlight > 0 { state.qpHoldInFlight -= 1 }
+        }
+      }
       if status != noErr { return done(.failure(Failure(what: "a frame could not be encoded", status: status))) }
       guard let self, let sample, !flags.contains(.frameDropped) else { return done(.success(nil)) }
-      let key = AnnexB.isKey(sample)
-      let quantizer = self.codec == kCMVideoCodecType_H264 ? self.state.withLock { $0.reader.quantizer(of: sample) } : nil
-      if key { self.recordKey(quantizer: quantizer, bytes: CMSampleBufferGetTotalSampleSize(sample)) }
+      let isKey = AnnexB.isKey(sample)
+      let attachments = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]])?.first
+      let avgQp = (attachments?["EncodedFrameAvgQP" as CFString] as? NSNumber)?.intValue
+      let quantizer = (self.codec == kCMVideoCodecType_H264 ? self.state.withLock { $0.reader.quantizer(of: sample) } : nil) ?? avgQp
+      if isKey { self.recordKey(quantizer: quantizer, bytes: CMSampleBufferGetTotalSampleSize(sample)) }
       var referenceToken: UInt64?
       if self.longTermReferences {
-        let attachments = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]])?.first
         let token = (CMGetAttachment(sample, key: kVTSampleAttachmentKey_RequireLTRAcknowledgementToken, attachmentModeOut: nil)
           ?? attachments?[kVTSampleAttachmentKey_RequireLTRAcknowledgementToken] as CFTypeRef?) as? NSNumber
         referenceToken = token?.uint64Value
+        self.state.withLock { state in
+          if isKey && !effectiveKey {
+            // VT promoted a non-keyframe to an IDR; drop pre-IDR tokens before recording the new one.
+            state.issuedLtrTokens.removeAll(keepingCapacity: true)
+            state.issuedLtrOrder.removeAll(keepingCapacity: true)
+            state.ackedLtrInCurrentGop = false
+          }
+          if let tok = referenceToken {
+            if state.issuedLtrTokens.insert(tok).inserted {
+              state.issuedLtrOrder.append(tok)
+              while state.issuedLtrOrder.count > 64 {
+                let oldest = state.issuedLtrOrder.removeFirst()
+                state.issuedLtrTokens.remove(oldest)
+              }
+            }
+          }
+        }
       }
-      done(.success(Frame(sample: sample, key: key, quantizer: quantizer, referenceToken: referenceToken, silentOnOrder: self.mode != "low-latency")))
+      // Only mark `ltrRefresh` when VT genuinely ran `ForceLTRRefresh` against a verified
+      // acknowledged LTR anchor in this GOP and emitted a non-IDR refresh frame.
+      let isLtrRefresh = effectiveRefresh && !isKey && self.longTermReferences
+      done(.success(Frame(sample: sample, key: isKey, quantizer: quantizer, referenceToken: referenceToken, ltrRefresh: isLtrRefresh, silentOnOrder: self.mode != "low-latency")))
     }
-    if heldQuantizer {
-      // Complete this single keyframe before restoring Min/MaxAllowedFrameQP on the encoder thread so
-      // subsequent P-frames never inherit the held keyframe quantizer and VT callback thread never deadlocks.
-      if status == noErr {
-        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: time)
+    if status != noErr {
+      if heldQuantizer {
+        let releaseNow = state.withLock { state -> Bool in
+          if state.qpHoldInFlight > 0 { state.qpHoldInFlight -= 1 }
+          guard state.qpHoldInFlight == 0 else { return false }
+          state.qpHoldActive = false
+          state.holding = false
+          state.heldTo = nil
+          return true
+        }
+        if releaseNow {
+          VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: 1 as CFNumber)
+          VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: 51 as CFNumber)
+        }
       }
-      releaseKeyQuantizer()
+      done(.failure(Failure(what: "a frame was not taken by the encoder", status: status)))
     }
-    if status != noErr { done(.failure(Failure(what: "a frame was not taken by the encoder", status: status))) }
   }
 
   /// Waits for every frame given so far to come out.
@@ -407,11 +522,15 @@ final class VideoCompressor {
         }
         quantizer = min(max(quantizer, plan.finest ?? VideoCompressor.finestHeldKey), VideoCompressor.coarsestKey)
         state.holding = true
+        state.qpHoldActive = true
+        state.qpHoldInFlight += 1
         state.heldTo = quantizer
         return quantizer...quantizer
       }
       guard let last = state.lastKey else { return nil }
       state.holding = true
+      state.qpHoldActive = true
+      state.qpHoldInFlight += 1
       let steps = VideoCompressor.stepsPerFold * log(Double(last.bytes) / Double(plan.budget))
       let fitting = last.quantizer + Int(steps.rounded())
       // Exactly what fits, where finer than the encoder's choice is allowed; otherwise a floor,
@@ -428,19 +547,27 @@ final class VideoCompressor {
     return true
   }
 
+  /// Holds a crisp bounded QP window for a single still-text refinement P-frame so fine text edges
+  /// sharpen noticeably without blowing out a constrained WAN VBV budget.
+  private func holdRefineQuantizer() -> Bool {
+    let range: ClosedRange<Int> = state.withLock { state in
+      let tightBudget = (state.keyPlan?.budget ?? 100_000) < 48_000
+      let low = tightBudget ? 22 : 18
+      let high = tightBudget ? 26 : 22
+      state.holding = true
+      state.qpHoldActive = true
+      state.qpHoldInFlight += 1
+      return low...high
+    }
+    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: range.lowerBound as CFNumber)
+    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: range.upperBound as CFNumber)
+    return true
+  }
+
   private func recordKey(quantizer: Int?, bytes: Int) {
     state.withLock { state in
       if let quantizer = quantizer ?? state.heldTo { state.lastKey = (quantizer, bytes) } else { state.freeKeyBytes = bytes }
     }
-  }
-
-  private func releaseKeyQuantizer() {
-    state.withLock { state in
-      state.holding = false
-      state.heldTo = nil
-    }
-    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: 1 as CFNumber)
-    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: 51 as CFNumber)
   }
 }
 

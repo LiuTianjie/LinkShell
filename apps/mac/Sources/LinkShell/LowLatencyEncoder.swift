@@ -108,7 +108,7 @@ final class LowLatencyH264Encoder: NSObject, RTCVideoEncoder {
         profile: profile,
         lowLatency: Launch.lowLatency,
         codec: hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
-        speedFirst: Int(settings.width) * Int(settings.height) >= 2560 * 1440 || Int(settings.maxFramerate) > 60
+        speedFirst: false
       ))
       // Without its rate control this encoder has nothing over libwebrtc's.
       guard made.mode == "low-latency" else { return fallBack("no low-latency encoder on this Mac") }

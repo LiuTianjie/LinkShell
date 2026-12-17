@@ -58,6 +58,10 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
   private var lastExcludedPIDs: Set<pid_t> = []
   private var initialRepeatsSent = 0
   private var fusionIdleOverlay = false
+  /// Native UDP mode emits only ONE 150 ms post-motion settle repeat (for the single low-QP
+  /// still-text refinement frame) and then stays silent at 0 fps until the next real dirty frame.
+  private var singleSettleRepeat = false
+  private var settleRepeatSentForCurrentFrame = false
   private var filterTimer: DispatchSourceTimer?
 
   /// Fusion (experimental, `FusionRemote`): which windows go into the picture, re-asked every
@@ -127,11 +131,13 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
     fetchShareableContent(maxAge: 1.5) { _, _ in }
   }
 
-  func start(display: Display, width: Int, height: Int, fps: Int, audio: Bool = false, excludesCurrentProcessAudio: Bool = false, allowCachedContent: Bool = false, chroma444: Bool = false, done: @escaping (String?) -> Void) {
+  func start(display: Display, width: Int, height: Int, fps: Int, audio: Bool = false, excludesCurrentProcessAudio: Bool = false, allowCachedContent: Bool = false, chroma444: Bool = false, singleSettleRepeat: Bool = false, done: @escaping (String?) -> Void) {
     queue.async {
       guard !self.stopped else { return done("the capture was stopped") }
       self.fps = fps
       self.chroma444Enabled = chroma444
+      self.singleSettleRepeat = singleSettleRepeat
+      self.settleRepeatSentForCurrentFrame = false
       self.audioEnabled = audio
       self.excludesCurrentProcessAudio = excludesCurrentProcessAudio
       self.setAudioActive(audio)
@@ -403,7 +409,7 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
         Self.fusionAnnotate?(self.displayID, last, mach_absolute_time())
       }
       self.counts.repeated += 1
-      self.send(last, at: now, now: now, displayed: Double(now) / 1e9, dirtyRects: nil, isRepeat: false)
+      self.send(last, at: now, now: now, displayed: Double(now) / 1e9, dirtyRects: [], isRepeat: true)
     }
   }
 
@@ -554,6 +560,7 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
     }
     last = buffer
     lastNew = now
+    settleRepeatSentForCurrentFrame = false
     counts.captured += 1
     FrameTrace.mark("captured")
     let displayed = (attachments?[.displayTime] as? UInt64).map { HostClock.seconds(mach: $0) } ?? Double(stamp) / 1e9
@@ -671,6 +678,19 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
       guard let self, let last = self.last else { return }
       let now = HostClock.nanoseconds()
       let interval: Double
+      if self.singleSettleRepeat {
+        guard !self.settleRepeatSentForCurrentFrame else { return }
+        guard Double(now - self.lastNew) / 1e9 >= 0.15 else { return }
+        self.settleRepeatSentForCurrentFrame = true
+        self.initialRepeatsSent &+= 1
+        if self.windowID == 0 {
+          let shown = mach_absolute_time()
+          Self.fusionAnnotate?(self.displayID, last, shown)
+        }
+        self.counts.repeated += 1
+        self.send(last, at: now, now: now, displayed: Double(now) / 1e9, dirtyRects: [], isRepeat: true)
+        return
+      }
       if self.fusionIdleOverlay {
         // Send only the first 2 frames so WebRTC `receivedPicture` turns true immediately, then
         // stay completely silent until a popup menu opens so idle overlay streams cost 0% GPU/encoder!

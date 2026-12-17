@@ -112,6 +112,8 @@ final class Service {
     case "mic.status":
       if let id = command["v"] as? String, let watchedSession = watched(by: id) {
         watchedSession.broadcastMicStatus()
+      } else if let id = command["v"] as? String, let watchedNativeSession = watchedNative(by: id) {
+        watchedNativeSession.broadcastMicStatus()
       } else {
         var response = VirtualMicManager.shared.statusDictionary(active: false, autoSwitch: true)
         response["t"] = "mic.status"
@@ -135,6 +137,8 @@ final class Service {
         }
         if let id, let watchedSession = self.watched(by: id) {
           watchedSession.broadcastMicStatus(error: errText)
+        } else if let id, let watchedNativeSession = self.watchedNative(by: id) {
+          watchedNativeSession.broadcastMicStatus(error: errText)
         } else {
           var done = VirtualMicManager.shared.statusDictionary(active: false, autoSwitch: true, error: errText)
           done["t"] = "mic.status"
@@ -216,6 +220,12 @@ final class Service {
           .flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil }
         watchedNative(by: id)?.setAudio(number.boolValue, excludesCurrentProcessAudio: excludes)
       }
+    case "native.mic":
+      if let number = command["enabled"] as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+        let autoSwitch = (command["autoSwitch"] as? NSNumber)
+          .flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil }
+        watchedNative(by: id)?.setMic(number.boolValue, autoSwitch: autoSwitch)
+      }
     case "native.close":
       watchedNative(by: id)?.close()
       if nativeSession?.viewer == id { nativeSession = nil }
@@ -236,7 +246,11 @@ final class Service {
       if let number = command["enabled"] as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
         let autoSwitch = (command["autoSwitch"] as? NSNumber)
           .flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil }
-        watched(by: id)?.setMic(number.boolValue, autoSwitch: autoSwitch)
+        if let watchedSession = watched(by: id) {
+          watchedSession.setMic(number.boolValue, autoSwitch: autoSwitch)
+        } else {
+          watchedNative(by: id)?.setMic(number.boolValue, autoSwitch: autoSwitch)
+        }
       }
     case "rtc.close":
       watched(by: id)?.close()

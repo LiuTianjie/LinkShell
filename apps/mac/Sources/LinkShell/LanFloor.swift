@@ -49,6 +49,22 @@ struct LanFloor {
   private var held = 0
   /// Seconds running, with the floor settled, that packets have queued in the sender.
   private var queued = 0
+  /// Monotonic timestamp of the last time-gated 1 Hz sample (prevents rapid back-to-back probes
+  /// from defeating `lanFloorWindow` or accelerating `held`/`calm` counters).
+  private var lastJudgedAt: TimeInterval?
+
+  /// Minimum interval (seconds) between time-gated 1 Hz floor judgements.
+  static let minimumSampleInterval: TimeInterval = 0.85
+
+  /// Time-gated 1 Hz wrapper around `judge(_:ceiling:)`: ignores duplicate/burst samples arriving
+  /// faster than ~1 Hz so out-of-band ICE probes can never advance `rtts`, `held`, or `calm`.
+  mutating func judge(_ second: Second, ceiling: Int, at now: TimeInterval) -> Action {
+    if let last = lastJudgedAt, now - last < Self.minimumSampleInterval {
+      return .keep
+    }
+    lastJudgedAt = now
+    return judge(second, ceiling: ceiling)
+  }
 
   /// `ceiling`: the most the encoding may send; the floor is never above it.
   mutating func judge(_ second: Second, ceiling: Int) -> Action {

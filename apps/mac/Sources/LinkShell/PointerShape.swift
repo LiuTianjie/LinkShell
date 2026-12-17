@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 
 /// The pointer's picture (arrow, I-beam, hand, …), for a viewer that draws the pointer itself.
 struct PointerShape {
@@ -19,16 +20,49 @@ struct PointerShape {
 
   /// Pictures already made, by id: one is encoded once, however often the pointer wears it.
   private static var made: [String: PointerShape] = [:]
-  /// Reused RGBA scratch buffer so 5 Hz system-cursor polling avoids per-tick heap allocations.
+  /// Reused RGBA scratch buffer so cursor polling avoids per-tick heap allocations.
   private static var scratch: (width: Int, height: Int, bitmap: NSBitmapImageRep)?
+
+  /// Optional WindowServer cursor seed counter (`CGSCurrentCursorSeed`) for ~10 ns change detection
+  /// when polling cursor shape at 30 Hz without redrawing/hashing unchanged cursors on main.
+  private typealias CursorSeedFn = @convention(c) () -> Int32
+  private static let cursorSeedFn: CursorSeedFn? = {
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGSCurrentCursorSeed") else { return nil }
+    return unsafeBitCast(sym, to: CursorSeedFn.self)
+  }()
+  private static var lastSeed: Int32?
+  private static var lastRawKey: (width: CGFloat, height: CGFloat, hotX: CGFloat, hotY: CGFloat, bytes: Data)?
+  private static var lastShape: PointerShape?
 
   /// What the pointer looks like now, whichever program set it; the arrow when the system
   /// won't say.
   static func current() -> PointerShape? {
+    let seed = cursorSeedFn?()
+    if let seed, seed == lastSeed, let cached = lastShape {
+      return cached
+    }
     let cursor = (SystemCursor() as CurrentCursor).current() ?? NSCursor.arrow
     let image = cursor.image
     let size = image.size
     guard size.width >= 1, size.height >= 1, size.width <= 512, size.height <= 512 else { return nil }
+
+    // Secondary fast-path when cursor seed is unavailable or bumped without changing the image:
+    // skip NSGraphicsContext redraw & SHA256 when backing CGImage bytes and hotspot match.
+    if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+       let rawBytes = cg.dataProvider?.data as Data? {
+      if let prev = lastRawKey,
+         prev.width == size.width, prev.height == size.height,
+         prev.hotX == cursor.hotSpot.x, prev.hotY == cursor.hotSpot.y,
+         prev.bytes == rawBytes,
+         let cached = lastShape {
+        lastSeed = seed
+        return cached
+      }
+      lastRawKey = (size.width, size.height, cursor.hotSpot.x, cursor.hotSpot.y, rawBytes)
+    } else {
+      lastRawKey = nil
+    }
+
     let pixelsWide = Int((size.width * renderScale).rounded())
     let pixelsHigh = Int((size.height * renderScale).rounded())
     let bitmap: NSBitmapImageRep
@@ -60,10 +94,16 @@ struct PointerShape {
       withUnsafeBytes(of: Double(value)) { hash.update(bufferPointer: $0) }
     }
     let id = hash.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
-    if let known = made[id] { return known }
+    if let known = made[id] {
+      lastSeed = seed
+      lastShape = known
+      return known
+    }
     guard let png = bitmap.representation(using: .png, properties: [:]) else { return nil }
     let shape = PointerShape(id: id, png: png, width: size.width, height: size.height, hotX: cursor.hotSpot.x, hotY: cursor.hotSpot.y, scale: renderScale)
     made[id] = shape
+    lastSeed = seed
+    lastShape = shape
     return shape
   }
 }

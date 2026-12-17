@@ -37,8 +37,12 @@ enum Keys {
   static func warmLayout() {
     if Thread.isMainThread {
       readLayout()
+      InputSource.warmObserver()
     } else {
-      DispatchQueue.main.async { readLayout() }
+      DispatchQueue.main.async {
+        readLayout()
+        InputSource.warmObserver()
+      }
     }
   }
 
@@ -101,27 +105,106 @@ enum InputSource {
   }
 
   /// The input source the user had, while the plain layout stands in for it.
+  private static let stateLock = NSLock()
+  private static var observerInstalled = false
+  private static var cachedIsPlain = true
+  private static var hasSwitchedToPlain = false
   private static var own: TISInputSource?
   private static var restore: DispatchWorkItem?
+
+  /// Keeps `cachedIsPlain` up to date on the main thread so `plainWhileTyping()` on `inputQueue`
+  /// never needs `DispatchQueue.main.sync` during normal ASCII typing or already-switched bursts.
+  static func warmObserver() {
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { warmObserver() }
+      return
+    }
+    refreshCachedPlainOnMain()
+    stateLock.lock()
+    let install = !observerInstalled
+    if install { observerInstalled = true }
+    stateLock.unlock()
+    guard install else { return }
+    DistributedNotificationCenter.default().addObserver(
+      forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+      object: nil,
+      queue: .main
+    ) { _ in
+      refreshCachedPlainOnMain()
+    }
+  }
+
+  private static func refreshCachedPlainOnMain() {
+    guard Thread.isMainThread,
+          let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return }
+    let plain: Bool = property(current, kTISPropertyInputSourceIsASCIICapable) ?? true
+    stateLock.lock()
+    cachedIsPlain = plain
+    stateLock.unlock()
+  }
 
   /// Text from the phone is already what it should be. An input method on this Mac would take
   /// its letters and compose with them again, so while text is coming the Mac types with its
   /// plain layout; a moment after the last of it, the input source the user had is back.
   static func plainWhileTyping() {
     if Launch.dryRun { return }
-    guard Thread.isMainThread else {
-      DispatchQueue.main.sync { Self.plainWhileTyping() }
+    if Thread.isMainThread {
+      _ = switchToPlainOnMain()
       return
     }
+    stateLock.lock()
+    let observed = observerInstalled
+    let plainNow = cachedIsPlain
+    let switched = hasSwitchedToPlain
+    stateLock.unlock()
+
+    // Fast path: already on an ASCII-capable layout — zero main-thread hop!
+    if observed && plainNow && !switched { return }
+    // Already switched by us: just asynchronously extend the restore timer.
+    if switched {
+      DispatchQueue.main.async { extendRestoreTimerOnMain() }
+      return
+    }
+
+    // Non-blocking hop to main with a bounded wait (never `DispatchQueue.main.sync`, so main-thread
+    // contention or shutdown can never deadlock `inputQueue`).
+    let done = DispatchSemaphore(value: 0)
+    var didSwitch = false
+    DispatchQueue.main.async {
+      warmObserver()
+      didSwitch = switchToPlainOnMain()
+      done.signal()
+    }
+    _ = done.wait(timeout: .now() + .milliseconds(50))
+    if didSwitch {
+      // Give the frontmost app a brief settle window off the main thread (never stall main!).
+      usleep(50_000)
+    }
+  }
+
+  @discardableResult
+  private static func switchToPlainOnMain() -> Bool {
+    var didSwitch = false
     if let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() {
       let plain: Bool = property(current, kTISPropertyInputSourceIsASCIICapable) ?? true
+      stateLock.lock()
+      cachedIsPlain = plain
+      stateLock.unlock()
       if !plain, let layout = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() {
         if own == nil { own = current }
         TISSelectInputSource(layout)
-        // The program in front takes a moment to follow.
-        usleep(150_000)
+        didSwitch = true
+        stateLock.lock()
+        cachedIsPlain = true
+        hasSwitchedToPlain = true
+        stateLock.unlock()
       }
     }
+    extendRestoreTimerOnMain()
+    return didSwitch
+  }
+
+  private static func extendRestoreTimerOnMain() {
     guard own != nil else { return }
     restore?.cancel()
     let work = DispatchWorkItem { restoreNow() }
@@ -132,9 +215,17 @@ enum InputSource {
   /// The input source the user had is back at once: the app is about to go, and would
   /// otherwise leave the Mac typing with the plain layout.
   static func restoreNow() {
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { restoreNow() }
+      return
+    }
     restore?.cancel()
     restore = nil
     if let source = own { TISSelectInputSource(source) }
     own = nil
+    stateLock.lock()
+    hasSwitchedToPlain = false
+    stateLock.unlock()
+    refreshCachedPlainOnMain()
   }
 }

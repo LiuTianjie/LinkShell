@@ -160,22 +160,23 @@ final class DirtyRegionTracker {
     switch motionClass {
     case .still:
       consecutiveStill += 1
-      if needsRefinement && !refinedSinceMotion && (consecutiveStill >= 2 || nowSeconds - lastMotionAt >= 0.18) {
+      if needsRefinement && !refinedSinceMotion && (nowSeconds - lastMotionAt >= 0.15 || consecutiveStill >= 2) {
         shouldRefine = true
         needsRefinement = false
         refinedSinceMotion = true
-        bitrateScale = 1.0
-      } else {
-        shouldSkip = isRepeat && refinedSinceMotion && consecutiveStill > 3
-        bitrateScale = 0.55
+      } else if isRepeat && refinedSinceMotion {
+        // After emitting the single crisp refinement frame, stay at 0 fps until the next real dirty frame.
+        shouldSkip = true
       }
+      // Keep VT AverageBitRate steady instead of slashing to 0.55x on stillness (which starved the
+      // first scrolling frames after idle and thrashed VBV).
+      bitrateScale = 1.0
     case .localizedEdit:
       consecutiveStill = 0
       needsRefinement = true
       refinedSinceMotion = false
       lastMotionAt = nowSeconds
-      // Keep ample headroom for razor-sharp text edges on small typing/cursor updates.
-      bitrateScale = 0.85
+      bitrateScale = 1.0
     case .partialMotion:
       consecutiveStill = 0
       needsRefinement = true
@@ -187,7 +188,7 @@ final class DirtyRegionTracker {
       needsRefinement = true
       refinedSinceMotion = false
       lastMotionAt = nowSeconds
-      bitrateScale = 1.25
+      bitrateScale = 1.0
     }
 
     let dirtyPct = UInt8(min(100, max(0, Int((ratio * 100.0).rounded()))))

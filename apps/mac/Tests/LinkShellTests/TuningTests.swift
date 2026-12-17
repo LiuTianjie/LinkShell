@@ -40,8 +40,10 @@ final class TuningTests: XCTestCase {
 
   func testLowLatencyDefaultsAvoidFlexFECAndStartFast() {
     XCTAssertEqual(Tuning.startBitrate, 6_000_000)
-    XCTAssertEqual(Tuning.lanFloor, 16_000_000)
-    XCTAssertEqual(Tuning.lanFloorWindow, 2)
+    XCTAssertEqual(Tuning.lanFloor, 8_000_000)
+    XCTAssertEqual(Tuning.lanFloorWindow, 4)
+    XCTAssertEqual(Tuning.lanFloorRecalm, 30)
+    XCTAssertEqual(Tuning.lanFloorMaxLifts, 2)
     XCTAssertEqual(Tuning.cursorRate, 120.0)
     XCTAssertEqual(Tuning.idleRepeatInterval, 0.25)
     XCTAssertEqual(Tuning.fieldTrials["WebRTC-ForceSendPlayoutDelay"], "min_ms:0,max_ms:0")

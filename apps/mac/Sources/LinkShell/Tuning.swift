@@ -64,13 +64,13 @@ enum Tuning {
 
   // MARK: The floor under the estimate on the local network (`LanFloor`)
 
-  /// What the estimate is held to while the video stays on the local network: crisp HiDPI text
-  /// at 1080p120 / 2K60 while still a small fraction of any modern Wi-Fi link.
-  static let lanFloor = 16_000_000
+  /// What the estimate is held to while the video stays on the local network: Wi-Fi-safe floor
+  /// that prevents GCC collapses during stillness without triggering bufferbloat on home APs.
+  static let lanFloor = 8_000_000
   /// Seconds of round trips looked at. The floor is set when the lowest of them is under
   /// `lanFloorRttMs` and lifted when even the lowest is over `lanFloorLiftRttMs`: a radio that
   /// holds packets for a moment raises some round trips, a queue that stays raises all of them.
-  static let lanFloorWindow = 2
+  static let lanFloorWindow = 4
   static let lanFloorRttMs = 20.0
   static let lanFloorLiftRttMs = 40.0
   /// Loss the floor is set under, and lifted over.
@@ -94,8 +94,8 @@ enum Tuning {
   /// count as `frameRateDownAfter`: a queue that lasts this long costs the frame rate anyway.
   static let lanFloorLiftSendDelaySeconds = 3
   /// Calm seconds before a lifted floor comes back, and lifts after which it never does.
-  static let lanFloorRecalm = 20
-  static let lanFloorMaxLifts = 6
+  static let lanFloorRecalm = 30
+  static let lanFloorMaxLifts = 2
 
   /// DSCP marking and the pacer's order, where a network honours it.
   static let networkPriority = RTCPriority.high
