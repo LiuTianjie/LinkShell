@@ -48,6 +48,19 @@ public final class NativeVideoDecoder {
     }
   }
 
+  public enum DecodeResult {
+    /// Hardware decode produced an IOSurface-backed `DesktopScreenFrame` (`decode_ok = 1`).
+    case decoded(DesktopScreenFrame)
+    /// Parameter-set-only access unit stored without producing a picture (`decode_ok = 1`).
+    case parameterSetsOnly
+    /// Non-VT continuity gap or awaiting LTR-preserving recovery with an intact DPB
+    /// (`decode_ok = 2` -> `RECOVERY_EXPIRED`, preserving `confirmed_ltr_token`).
+    case discontinuity
+    /// Cold start (`session == nil`), parameter-set mismatch, malformed AU, or actual
+    /// `VTDecompressionSession` decode failure (`decode_ok = 0` -> `RECOVERY_DECODE_ERR`).
+    case error
+  }
+
   private var codec: NativeVideoCodec = .h264
   private var chroma: NativeChromaMode = .yuv420
   private var parameters: [UInt8: Data] = [:]
@@ -55,12 +68,14 @@ public final class NativeVideoDecoder {
   private var format: CMVideoFormatDescription?
   private var session: VTDecompressionSession?
   private var needsKey = true
+  private var recoveryRequiresTrueKey = true
   private var lastDecodedFrameId: UInt32?
   private var consecutiveKeyFailures = 0
   public private(set) var sessionCreateCount = 0
   public private(set) var lastDecodedPixelFormat: OSType = 0
   public private(set) var lastDecodedChroma: NativeChromaMode = .yuv420
   public var isAwaitingRecovery: Bool { needsKey }
+  public var requiresTrueKeyframe: Bool { recoveryRequiresTrueKey }
   internal var makeSessionOverride: ((CMVideoFormatDescription) -> Bool)?
 
   public init() {}
@@ -80,17 +95,17 @@ public final class NativeVideoDecoder {
 
   /// Marks that subsequent regular delta frames must be skipped until an IDR or LTR-refresh frame
   /// arrives, WITHOUT invalidating the active `VTDecompressionSession` (preserving DPB & LTR frames).
+  /// Preserves an existing `recoveryRequiresTrueKey` latch if a prior VT hardware failure demanded an IDR.
   public func markNeedsRecovery() {
     needsKey = true
+    if session == nil {
+      recoveryRequiresTrueKey = true
+    }
   }
 
   /// Decodes a single Annex-B access unit synchronously into an IOSurface-backed `DesktopScreenFrame`.
-  /// Returns `(frame, ok)` — callers immediately pass `ok` to `NativeTransportSession.notifyFrameDecoded`
-  /// to drive the ACK-based LTR recovery loop.
-  ///
-  /// When `isLtrRefresh` is true and an active `VTDecompressionSession` is already alive with its
-  /// DPB intact, the frame is allowed through even while `needsKey == true`, enabling non-IDR LTR
-  /// recovery after dropped or corrupted delta frames.
+  /// Returns `(frame, ok)` for legacy callers; prefer `decodeResult(...)` to distinguish
+  /// LTR-preserving soft discontinuities (`decode_ok = 2`) from hard VT errors (`decode_ok = 0`).
   public func decode(
     annexB data: Data,
     codec nextCodec: NativeVideoCodec,
@@ -99,6 +114,39 @@ public final class NativeVideoDecoder {
     frameId: UInt32? = nil,
     refFrameId: UInt32? = nil
   ) -> (frame: DesktopScreenFrame?, ok: Bool) {
+    switch decodeResult(
+      annexB: data,
+      codec: nextCodec,
+      chroma: nextChroma,
+      isLtrRefresh: isLtrRefresh,
+      frameId: frameId,
+      refFrameId: refFrameId
+    ) {
+    case .decoded(let frame):
+      return (frame, true)
+    case .parameterSetsOnly:
+      return (nil, true)
+    case .discontinuity, .error:
+      return (nil, false)
+    }
+  }
+
+  /// Decodes a single Annex-B access unit synchronously and classifies non-picture outcomes so
+  /// callers can report `decode_ok = 2` (`RECOVERY_EXPIRED`, preserving LTR) for continuity gaps
+  /// while reserving `decode_ok = 0` (`RECOVERY_DECODE_ERR`) strictly for cold-start, parameter-set,
+  /// or actual `VTDecompressionSession` failures.
+  ///
+  /// When `isLtrRefresh` is true and an active `VTDecompressionSession` is already alive with its
+  /// DPB intact, the frame is allowed through even while `needsKey == true`, enabling non-IDR LTR
+  /// recovery after dropped or shed delta frames.
+  public func decodeResult(
+    annexB data: Data,
+    codec nextCodec: NativeVideoCodec,
+    chroma nextChroma: NativeChromaMode,
+    isLtrRefresh: Bool = false,
+    frameId: UInt32? = nil,
+    refFrameId: UInt32? = nil
+  ) -> DecodeResult {
     if nextCodec != codec || nextChroma != chroma {
       reset()
       codec = nextCodec
@@ -129,13 +177,15 @@ public final class NativeVideoDecoder {
     }
 
     pendingParameters.merge(parsedParameters) { _, newest in newest }
-    guard hasPicture else { return (nil, !parsedParameters.isEmpty) }
+    guard hasPicture else { return parsedParameters.isEmpty ? .error : .parameterSetsOnly }
     // Cold start or invalidated session strictly requires a keyframe with parameter sets;
     // when the VT session & DPB are still alive, allow LTR-refresh frames through recovery gating.
     if session == nil {
-      guard hasKey else { return (nil, false) }
+      guard hasKey else { return .error }
     } else if !hasKey && !isLtrRefresh {
-      if needsKey { return (nil, false) }
+      if needsKey {
+        return recoveryRequiresTrueKey ? .error : .discontinuity
+      }
       // Never feed an orphaned delta across a missing predecessor gap into AppleAVD: feeding an
       // orphaned delta causes `-12909` which locks the hardware decoder until an IDR, breaking
       // non-IDR LTR-refresh recovery. Prefer explicit `refFrameId` when supplied so valid
@@ -144,24 +194,26 @@ public final class NativeVideoDecoder {
         if let refFrameId, refFrameId > 0 {
           if refFrameId != lastId {
             needsKey = true
-            return (nil, false)
+            recoveryRequiresTrueKey = false
+            return .discontinuity
           }
         } else if let frameId, frameId > 0, frameId != lastId &+ 1 {
           needsKey = true
-          return (nil, false)
+          recoveryRequiresTrueKey = false
+          return .discontinuity
         }
       }
     }
 
     if hasKey {
       let candidate = parameters.merging(pendingParameters) { _, newest in newest }
-      guard paramKinds.allSatisfy({ candidate[$0] != nil }) else { return (nil, false) }
+      guard paramKinds.allSatisfy({ candidate[$0] != nil }) else { return .error }
       if format == nil || candidate != parameters {
         let sets = paramKinds.compactMap { candidate[$0] }
         guard let made = Self.formatDescription(sets, codec: codec) else {
           consecutiveKeyFailures += 1
           invalidate()
-          return (nil, false)
+          return .error
         }
         invalidate()
         format = made
@@ -171,20 +223,21 @@ public final class NativeVideoDecoder {
     } else if !pendingParameters.isEmpty,
               pendingParameters.contains(where: { parameters[$0.key] != $0.value }) {
       needsKey = true
-      return (nil, false)
+      recoveryRequiresTrueKey = true
+      return .error
     }
 
-    guard let described = format else { return (nil, false) }
+    guard let described = format else { return .error }
     if session == nil, !makeSession(described) {
       if hasKey {
         consecutiveKeyFailures += 1
       }
       invalidate()
-      return (nil, false)
+      return .error
     }
     guard let session,
           let sample = Self.sample(from: data, ranges: payloadRanges, totalLength: payloadLength, format: described) else {
-      return (nil, false)
+      return .error
     }
 
     var decodedBuffer: CVPixelBuffer?
@@ -216,13 +269,16 @@ public final class NativeVideoDecoder {
         // GPU switch or sleep-wake — tear down cleanly so the next IDR rebuilds the session.
         invalidate()
       } else {
-        // Preserve VTDecompressionSession + DPB + acknowledged LTR references across transient delta errors.
+        // Preserve VTDecompressionSession across transient delta errors while demanding a true IDR
+        // because AppleAVD may lock its slice parser after a corrupt bitstream until IDR.
         needsKey = true
+        recoveryRequiresTrueKey = true
       }
-      return (nil, false)
+      return .error
     }
 
     needsKey = false
+    recoveryRequiresTrueKey = false
     consecutiveKeyFailures = 0
     if let frameId, frameId > 0 {
       lastDecodedFrameId = frameId
@@ -238,7 +294,7 @@ public final class NativeVideoDecoder {
       rotation: 0,
       crop: CGRect(x: 0, y: 0, width: w, height: h)
     )
-    return (frame, true)
+    return .decoded(frame)
   }
 
   public var hasTerminalFailure: Bool {
@@ -301,6 +357,7 @@ public final class NativeVideoDecoder {
     if let session { VTDecompressionSessionInvalidate(session) }
     session = nil
     needsKey = true
+    recoveryRequiresTrueKey = true
     lastDecodedFrameId = nil
   }
 

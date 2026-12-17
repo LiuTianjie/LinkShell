@@ -24,14 +24,43 @@ public final class NativeDirectReceiver {
   private var transport: NativeTransportSession?
   private var statsTimer: DispatchSourceTimer?
 
-  // Bounded single-consumer decode mailbox: prevents multi-frame backlog under 120fps/4K spikes
-  // while preserving P-frame chains during brief 1-frame NACK-repair bursts.
-  private static let maxPendingDecodeFrames = 2
+  // Bounded single-consumer decode mailbox: absorbs 3–16 frame Wi-Fi aggregation / `take_ready()`
+  // bursts (hardware VT drains 16 HEVC frames in ~15–25 ms with zero recovery) while shedding
+  // genuinely backed-up delta queues (> 24 frames or > 150 ms old) via LTR-preserving soft recovery.
+  public static let maxPendingDecodeFrames = 24
+  public static let maxPendingDecodeAgeSeconds: Double = 0.150
+
+  public enum DecodeFeedback: Equatable, Sendable {
+    /// Hardware decode succeeded (or stored parameter sets) -> `decode_ok = 1`.
+    case ok
+    /// Non-VT queue shed or continuity gap with intact DPB -> `decode_ok = 2` (`RECOVERY_EXPIRED`).
+    case discontinuity
+    /// Cold start, parameter-set mismatch, or actual VT failure -> `decode_ok = 0` (`RECOVERY_DECODE_ERR`).
+    case error
+  }
+
+  private struct PendingDecodeFrame {
+    let meta: NativeFrameMeta
+    let data: Data
+    let session: NativeTransportSession?
+    let enqueuedAt: Double
+  }
+
   private let decodeMailboxLock = NSLock()
-  private var pendingDecodeFrames: [(meta: NativeFrameMeta, data: Data, session: NativeTransportSession?)] = []
+  private var pendingDecodeFrames: [PendingDecodeFrame] = []
   private var decodeConsumerRunning = false
   private var pendingDecoderRecovery = false
   private var pendingDecoderReset = false
+  private var decodeShedCount: UInt64 = 0
+  internal var nowUptime: () -> Double = { ProcessInfo.processInfo.systemUptime }
+  internal var onDecodeFeedbackForTesting: ((UInt32, UInt32, DecodeFeedback) -> Void)?
+  internal var beforeDecodeFrameForTesting: ((NativeFrameMeta) -> Void)?
+
+  public var shedCount: UInt64 {
+    decodeMailboxLock.lock()
+    defer { decodeMailboxLock.unlock() }
+    return decodeShedCount
+  }
 
   private let smoothLock = NSLock()
   private var smooth: Bool
@@ -348,23 +377,67 @@ public final class NativeDirectReceiver {
     }
   }
 
-  private func enqueueDecodeFrame(meta: NativeFrameMeta, data: Data, session: NativeTransportSession?) {
+  /// Dispatches decode feedback to the Rust transport:
+  /// - `.ok` -> `decode_ok = 1` (acknowledges `ltrToken`)
+  /// - `.discontinuity` -> `decode_ok = 2` (LTR-preserving `RECOVERY_EXPIRED`, keeps `confirmed_ltr_token`)
+  /// - `.error` -> `decode_ok = 0` (`RECOVERY_DECODE_ERR`, reserved for cold-start / actual VT failure)
+  ///
+  /// Integration note (`@integrator`): once `@mac-sender`'s
+  /// `NativeTransportSession.notifyFrameDiscontinuity(frameId:ltrToken:)` is cherry-picked onto
+  /// `NativeTransportBridge.swift`, switch `.discontinuity` below to:
+  /// `session.notifyFrameDiscontinuity(frameId: frameId, ltrToken: 0)`.
+  private func reportDecodeFeedback(
+    session: NativeTransportSession?,
+    frameId: UInt32,
+    ltrToken: UInt32,
+    feedback: DecodeFeedback
+  ) {
+    onDecodeFeedbackForTesting?(frameId, ltrToken, feedback)
+    guard let session else { return }
+    switch feedback {
+    case .ok:
+      session.notifyFrameDecoded(frameId: frameId, ltrToken: ltrToken, ok: true)
+    case .discontinuity:
+      // Pre-integration fallback until `NativeTransportSession.notifyFrameDiscontinuity(frameId:ltrToken:)`
+      // lands from `@mac-sender` on `NativeTransportBridge.swift`.
+      session.notifyFrameDecoded(frameId: frameId, ltrToken: 0, ok: false)
+    case .error:
+      session.notifyFrameDecoded(frameId: frameId, ltrToken: 0, ok: false)
+    }
+  }
+
+  internal func enqueueDecodeFrame(meta: NativeFrameMeta, data: Data, session: NativeTransportSession?) {
+    let now = nowUptime()
     var shedFrameId: UInt32?
     var shouldStartConsumer = false
 
     decodeMailboxLock.lock()
+    let entry = PendingDecodeFrame(meta: meta, data: data, session: session, enqueuedAt: now)
     if meta.isKey || meta.isLtrRefresh {
       // Independent frame supersedes any queued stale backlog immediately.
       pendingDecodeFrames.removeAll(keepingCapacity: true)
-      pendingDecodeFrames.append((meta: meta, data: data, session: session))
-    } else if pendingDecodeFrames.count < Self.maxPendingDecodeFrames {
-      pendingDecodeFrames.append((meta: meta, data: data, session: session))
+      pendingDecodeFrames.append(entry)
     } else {
-      // Queue overflow under spike: shed stale delta backlog cleanly and trigger fast LTR recovery
-      // instead of building multi-frame latency or feeding broken orphaned deltas into VideoToolbox.
-      pendingDecodeFrames.removeAll(keepingCapacity: true)
-      pendingDecoderRecovery = true
-      shedFrameId = meta.frameId
+      let oldestDeltaAge = pendingDecodeFrames.first(where: { !$0.meta.isKey && !$0.meta.isLtrRefresh })
+        .map { now - $0.enqueuedAt } ?? 0
+      let countOverflow = pendingDecodeFrames.count >= Self.maxPendingDecodeFrames
+      let ageOverflow = oldestDeltaAge > Self.maxPendingDecodeAgeSeconds
+      if !countOverflow && !ageOverflow {
+        pendingDecodeFrames.append(entry)
+      } else {
+        // True saturation (> 24 frames or > 150 ms delta backlog): shed stale deltas cleanly via
+        // LTR-preserving soft recovery instead of wiping confirmed LTR and triggering an IDR storm.
+        // Never discard an unread front IDR/LTR anchor when deltas overflow behind it.
+        let frontAnchor = pendingDecodeFrames.first.flatMap { ($0.meta.isKey || $0.meta.isLtrRefresh) ? $0 : nil }
+        pendingDecodeFrames.removeAll(keepingCapacity: true)
+        if let frontAnchor {
+          pendingDecodeFrames.append(frontAnchor)
+        } else {
+          pendingDecoderRecovery = true
+        }
+        decodeShedCount += 1
+        shedFrameId = meta.frameId
+      }
     }
     if !decodeConsumerRunning && (!pendingDecodeFrames.isEmpty || pendingDecoderRecovery) {
       decodeConsumerRunning = true
@@ -373,7 +446,7 @@ public final class NativeDirectReceiver {
     decodeMailboxLock.unlock()
 
     if let shedFrameId {
-      session?.notifyFrameDecoded(frameId: shedFrameId, ltrToken: 0, ok: false)
+      reportDecodeFeedback(session: session, frameId: shedFrameId, ltrToken: 0, feedback: .discontinuity)
     }
     if shouldStartConsumer {
       decodeQueue.async { [weak self] in
@@ -384,14 +457,32 @@ public final class NativeDirectReceiver {
 
   private func drainDecodeQueue() {
     while true {
+      var staleShed: (frameId: UInt32, session: NativeTransportSession?)?
       decodeMailboxLock.lock()
       let shouldReset = pendingDecoderReset
       pendingDecoderReset = false
-      let markRecovery = !shouldReset && pendingDecoderRecovery
+      var markRecovery = !shouldReset && pendingDecoderRecovery
       pendingDecoderRecovery = false
-      let next: (meta: NativeFrameMeta, data: Data, session: NativeTransportSession?)?
+      let next: PendingDecodeFrame?
       if !pendingDecodeFrames.isEmpty {
-        next = pendingDecodeFrames.removeFirst()
+        let head = pendingDecodeFrames.removeFirst()
+        let now = nowUptime()
+        if !shouldReset,
+           !head.meta.isKey && !head.meta.isLtrRefresh,
+           !pendingDecodeFrames.isEmpty,
+           now - head.enqueuedAt > Self.maxPendingDecodeAgeSeconds {
+          // Stale multi-frame delta backlog still backed up past 150 ms at dequeue time:
+          // shed remaining queued deltas via LTR-preserving soft discontinuity.
+          let newestShedId = pendingDecodeFrames.last?.meta.frameId ?? head.meta.frameId
+          let newestSession = pendingDecodeFrames.last?.session ?? head.session
+          pendingDecodeFrames.removeAll(keepingCapacity: true)
+          decodeShedCount += 1
+          markRecovery = true
+          staleShed = (frameId: newestShedId, session: newestSession)
+          next = nil
+        } else {
+          next = head
+        }
       } else {
         decodeConsumerRunning = false
         next = nil
@@ -403,10 +494,15 @@ public final class NativeDirectReceiver {
       } else if markRecovery {
         decoder.markNeedsRecovery()
       }
+      if let staleShed {
+        reportDecodeFeedback(session: staleShed.session, frameId: staleShed.frameId, ltrToken: 0, feedback: .discontinuity)
+        continue
+      }
       guard let item = next else { return }
 
+      beforeDecodeFrameForTesting?(item.meta)
       let meta = item.meta
-      let (frame, ok) = decoder.decode(
+      let result = decoder.decodeResult(
         annexB: item.data,
         codec: meta.codec,
         chroma: meta.chroma,
@@ -414,8 +510,29 @@ public final class NativeDirectReceiver {
         frameId: meta.frameId,
         refFrameId: meta.refFrameId
       )
+      let frame: DesktopScreenFrame?
+      let feedback: DecodeFeedback
+      switch result {
+      case .decoded(let decoded):
+        frame = decoded
+        feedback = .ok
+      case .parameterSetsOnly:
+        frame = nil
+        feedback = .ok
+      case .discontinuity:
+        frame = nil
+        feedback = .discontinuity
+      case .error:
+        frame = nil
+        feedback = .error
+      }
       // Only acknowledge an LTR token when hardware decode actually produced a decoded frame.
-      item.session?.notifyFrameDecoded(frameId: meta.frameId, ltrToken: frame != nil ? meta.ltrToken : 0, ok: ok)
+      reportDecodeFeedback(
+        session: item.session,
+        frameId: meta.frameId,
+        ltrToken: frame != nil ? meta.ltrToken : 0,
+        feedback: feedback
+      )
       if let frame {
         let actualChroma = NativeVideoDecoder.decodedChroma(of: frame.buffer)
         smoothLock.lock()

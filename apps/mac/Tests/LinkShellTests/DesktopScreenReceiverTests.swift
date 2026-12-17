@@ -3,7 +3,7 @@ import CoreFoundation
 import CoreMedia
 import CoreVideo
 import Foundation
-import LinkShellScreen
+@testable import LinkShellScreen
 import LinkShellTransportShim
 import VideoToolbox
 import WebRTC
@@ -926,6 +926,482 @@ final class DesktopScreenReceiverTests: XCTestCase {
     XCTAssertEqual(wanPolicy.decide(packetTimestampMs: 400, arrivalMs: 420, queuedBuffers: 4, frameLength: 960), .play)
     XCTAssertEqual(wanPolicy.decide(packetTimestampMs: 420, arrivalMs: 440, queuedBuffers: 5, frameLength: 960), .compress(948))
     XCTAssertEqual(wanPolicy.decide(packetTimestampMs: 440, arrivalMs: 460, queuedBuffers: 6, frameLength: 960), .drop)
+  }
+
+  func testNativeVideoDecoderDistinguishesSoftDiscontinuityFromHardVtError() throws {
+    let supports444 = NativeVideoDecoder.probeStatic444Decode() && VideoCompressor.supportsHardware444()
+    let codec: CMVideoCodecType = supports444 ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+    let chroma: VideoCompressor.ChromaMode = supports444 ? .yuv444 : .yuv420
+
+    let compressor = try VideoCompressor(.init(
+      width: 256,
+      height: 144,
+      fps: 60,
+      bitrate: 3_000_000,
+      ceiling: nil,
+      lowLatency: true,
+      longTermReferences: true,
+      codec: codec,
+      chroma: chroma
+    ))
+    defer { compressor.finish() }
+    guard compressor.longTermReferences else {
+      throw XCTSkip("Hardware VideoToolbox encoder does not support EnableLTR on this host")
+    }
+
+    var pb: CVPixelBuffer?
+    let fmt: OSType = supports444 ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    XCTAssertEqual(
+      CVPixelBufferCreate(nil, 256, 144, fmt, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pb),
+      kCVReturnSuccess
+    )
+    let buffer = try XCTUnwrap(pb)
+
+    func encodeOne(idx: Int64, key: Bool, refresh: Bool, acked: [UInt64]) throws -> VideoCompressor.Frame {
+      let exp = expectation(description: "enc-res-\(idx)")
+      var out: VideoCompressor.Frame?
+      compressor.encode(buffer, at: CMTime(value: idx, timescale: 60), key: key, refresh: refresh, acknowledged: acked) { res in
+        if case .success(let f?) = res { out = f }
+        exp.fulfill()
+      }
+      wait(for: [exp], timeout: 3.0)
+      return try XCTUnwrap(out)
+    }
+
+    let decCodec: NativeVideoCodec = supports444 ? .hevc : .h264
+    let decChroma: NativeChromaMode = compressor.actualChroma == .yuv444 ? .yuv444 : .yuv420
+    let decoder = NativeVideoDecoder()
+
+    let f0 = try encodeOne(idx: 0, key: true, refresh: false, acked: [])
+    let token0 = try XCTUnwrap(f0.referenceToken)
+    let f1 = try encodeOne(idx: 1, key: false, refresh: false, acked: [token0])
+    let f2 = try encodeOne(idx: 2, key: false, refresh: false, acked: [])
+    let f3 = try encodeOne(idx: 3, key: false, refresh: false, acked: [])
+    let f4 = try encodeOne(idx: 4, key: false, refresh: true, acked: [])
+
+    // 1. Cold start delta (session == nil) -> hard `.error` (`decode_ok = 0`), demands true IDR.
+    if case .error = decoder.decodeResult(annexB: try XCTUnwrap(f1.accessUnit()), codec: decCodec, chroma: decChroma, frameId: 2, refFrameId: 1) {
+      XCTAssertTrue(decoder.requiresTrueKeyframe)
+    } else {
+      XCTFail("Cold-start delta without an active VT session must return .error")
+    }
+
+    // 2. Decode IDR anchor -> `.decoded`.
+    if case .decoded = decoder.decodeResult(annexB: try XCTUnwrap(f0.accessUnit()), codec: decCodec, chroma: decChroma, frameId: 1, refFrameId: 0) {
+      XCTAssertFalse(decoder.isAwaitingRecovery)
+      XCTAssertFalse(decoder.requiresTrueKeyframe)
+    } else {
+      XCTFail("IDR anchor must decode cleanly")
+    }
+
+    // 3. Continuity gap (dropped frameId 2; frameId 3 references 2 != 1) -> soft `.discontinuity` (`decode_ok = 2`).
+    if case .discontinuity = decoder.decodeResult(annexB: try XCTUnwrap(f2.accessUnit()), codec: decCodec, chroma: decChroma, frameId: 3, refFrameId: 2) {
+      XCTAssertTrue(decoder.isAwaitingRecovery)
+      XCTAssertFalse(decoder.requiresTrueKeyframe, "Continuity gap must preserve LTR (not demand true IDR)")
+    } else {
+      XCTFail("refFrameId continuity gap must return .discontinuity so LTR is preserved")
+    }
+
+    // 4. Subsequent regular delta while awaiting soft LTR recovery MUST ALSO return `.discontinuity`
+    //    so it does not wipe `confirmed_ltr_token` before the LTR-refresh arrives.
+    if case .discontinuity = decoder.decodeResult(annexB: try XCTUnwrap(f3.accessUnit()), codec: decCodec, chroma: decChroma, frameId: 4, refFrameId: 3) {
+      XCTAssertFalse(decoder.requiresTrueKeyframe)
+    } else {
+      XCTFail("Regular delta skipped during soft recovery must return .discontinuity")
+    }
+
+    // 5. Non-IDR LTR-refresh recovers cleanly on the preserved VT session.
+    if case .decoded = decoder.decodeResult(
+      annexB: try XCTUnwrap(f4.accessUnit()),
+      codec: decCodec,
+      chroma: decChroma,
+      isLtrRefresh: true,
+      frameId: 5,
+      refFrameId: 1
+    ) {
+      XCTAssertFalse(decoder.isAwaitingRecovery)
+      XCTAssertEqual(decoder.sessionCreateCount, 1)
+    } else {
+      XCTFail("LTR refresh must decode cleanly after soft discontinuity")
+    }
+
+    // 6. Actual VTDecompressionSession failure on corrupt slice -> hard `.error` (`decode_ok = 0`).
+    let corruptDelta: Data = decCodec == .hevc
+      ? Data([0, 0, 0, 1, 0x02, 0x01, 0xFF, 0xEE, 0xDD, 0xCC])
+      : Data([0, 0, 0, 1, 0x41, 0xFF, 0xEE, 0xDD, 0xCC])
+    if case .error = decoder.decodeResult(annexB: corruptDelta, codec: decCodec, chroma: decChroma, frameId: 6, refFrameId: 5) {
+      XCTAssertTrue(decoder.isAwaitingRecovery)
+      XCTAssertTrue(decoder.requiresTrueKeyframe, "Real VT hardware decode failure must latch requiresTrueKeyframe")
+    } else {
+      XCTFail("Actual VTDecompressionSession failure must return .error")
+    }
+
+    // 7. Subsequent regular delta after real VT error stays `.error` until true IDR arrives.
+    if case .error = decoder.decodeResult(annexB: try XCTUnwrap(f3.accessUnit()), codec: decCodec, chroma: decChroma, frameId: 7, refFrameId: 6) {
+      XCTAssertTrue(decoder.requiresTrueKeyframe)
+    } else {
+      XCTFail("Delta skipped after real VT decode error must keep returning .error")
+    }
+  }
+
+  func testNativeDirectReceiverDrains12FrameTakeReadyBurstWithoutShedOrRecovery() throws {
+    final class CountingSink: DesktopScreenFrameSink {
+      private let lock = NSLock()
+      private var count = 0
+      private let onCount: (Int) -> Void
+      init(onCount: @escaping (Int) -> Void) { self.onCount = onCount }
+      func receive(_ picture: DesktopScreenFrame) { bump() }
+      func receiveImmediate(_ picture: DesktopScreenFrame) { bump() }
+      private func bump() {
+        lock.lock()
+        count += 1
+        let next = count
+        lock.unlock()
+        onCount(next)
+      }
+      var total: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+      }
+    }
+
+    let compressor = try VideoCompressor(.init(
+      width: 256,
+      height: 144,
+      fps: 60,
+      bitrate: 2_500_000,
+      ceiling: nil,
+      lowLatency: true,
+      longTermReferences: false,
+      codec: kCMVideoCodecType_H264,
+      chroma: .yuv420
+    ))
+    defer { compressor.finish() }
+
+    var pb: CVPixelBuffer?
+    XCTAssertEqual(
+      CVPixelBufferCreate(nil, 256, 144, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pb),
+      kCVReturnSuccess
+    )
+    let buffer = try XCTUnwrap(pb)
+
+    // Pre-encode 1 IDR + 12 chained delta P-frames (simulating a 12-frame Wi-Fi `take_ready()` flush).
+    var encodedFrames: [(meta: NativeFrameMeta, data: Data)] = []
+    for idx in 0..<13 {
+      let exp = expectation(description: "burst-enc-\(idx)")
+      var out: VideoCompressor.Frame?
+      compressor.encode(buffer, at: CMTime(value: Int64(idx), timescale: 60), key: idx == 0) { res in
+        if case .success(let f?) = res { out = f }
+        exp.fulfill()
+      }
+      wait(for: [exp], timeout: 3.0)
+      let frame = try XCTUnwrap(out)
+      let fid = UInt32(idx + 1)
+      let meta = NativeFrameMeta(
+        frameId: fid,
+        refFrameId: idx == 0 ? 0 : fid - 1,
+        width: 256,
+        height: 144,
+        codec: .h264,
+        chroma: .yuv420,
+        flags: idx == 0 ? NativeFrameFlags.key : 0
+      )
+      encodedFrames.append((meta: meta, data: try XCTUnwrap(frame.accessUnit())))
+    }
+
+    let allDecoded = expectation(description: "all 13 frames (IDR + 12-frame burst) decoded")
+    var decodedDone = false
+    let sink = CountingSink { count in
+      if count == 13 && !decodedDone {
+        decodedDone = true
+        allDecoded.fulfill()
+      }
+    }
+    let receiver = NativeDirectReceiver(frameSink: sink, smooth: true, preferH264: true)
+    defer { receiver.stop() }
+
+    let feedbackLock = NSLock()
+    var feedbacks: [(frameId: UInt32, feedback: NativeDirectReceiver.DecodeFeedback)] = []
+    receiver.onDecodeFeedbackForTesting = { fid, _, fb in
+      feedbackLock.lock()
+      feedbacks.append((frameId: fid, feedback: fb))
+      feedbackLock.unlock()
+    }
+
+    // Hold `decodeQueue` on frame #1 so all 12 delta frames (#2..#13) pile into the mailbox in <0.1 ms,
+    // reproducing `engine.rs` `while let Some(next) = reassembler.take_ready()`.
+    let decodeStarted = DispatchSemaphore(value: 0)
+    let releaseDecode = DispatchSemaphore(value: 0)
+    receiver.beforeDecodeFrameForTesting = { meta in
+      if meta.frameId == 1 {
+        decodeStarted.signal()
+        _ = releaseDecode.wait(timeout: .now() + 2.0)
+      }
+    }
+
+    receiver.enqueueDecodeFrame(meta: encodedFrames[0].meta, data: encodedFrames[0].data, session: nil)
+    XCTAssertEqual(decodeStarted.wait(timeout: .now() + 2.0), .success)
+
+    for i in 1..<encodedFrames.count {
+      receiver.enqueueDecodeFrame(meta: encodedFrames[i].meta, data: encodedFrames[i].data, session: nil)
+    }
+    releaseDecode.signal()
+
+    wait(for: [allDecoded], timeout: 5.0)
+    XCTAssertEqual(sink.total, 13, "All 12 burst deltas plus anchor IDR must decode cleanly")
+    XCTAssertEqual(receiver.shedCount, 0, "12-frame take_ready() burst must NOT overflow 24-slot mailbox")
+
+    feedbackLock.lock()
+    let captured = feedbacks
+    feedbackLock.unlock()
+    XCTAssertEqual(captured.count, 13)
+    XCTAssertTrue(
+      captured.allSatisfy { $0.feedback == .ok },
+      "12-frame burst must produce 0 recovery requests; got \(captured.filter { $0.feedback != .ok })"
+    )
+  }
+
+  func testNativeDirectReceiverOverflowAndStaleAgeGuardUseSoftDiscontinuityAndPreserveFrontAnchor() throws {
+    final class CountingSink: DesktopScreenFrameSink {
+      private let lock = NSLock()
+      private var count = 0
+      private let onCount: (Int) -> Void
+      init(onCount: @escaping (Int) -> Void) { self.onCount = onCount }
+      func receive(_ picture: DesktopScreenFrame) { bump() }
+      func receiveImmediate(_ picture: DesktopScreenFrame) { bump() }
+      private func bump() {
+        lock.lock()
+        count += 1
+        let next = count
+        lock.unlock()
+        onCount(next)
+      }
+      var total: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+      }
+    }
+
+    let compressor = try VideoCompressor(.init(
+      width: 256,
+      height: 144,
+      fps: 60,
+      bitrate: 2_000_000,
+      ceiling: nil,
+      lowLatency: true,
+      longTermReferences: false,
+      codec: kCMVideoCodecType_H264,
+      chroma: .yuv420
+    ))
+    defer { compressor.finish() }
+
+    var pb: CVPixelBuffer?
+    XCTAssertEqual(
+      CVPixelBufferCreate(nil, 256, 144, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pb),
+      kCVReturnSuccess
+    )
+    let buffer = try XCTUnwrap(pb)
+
+    func encodeOne(idx: Int64, key: Bool) throws -> Data {
+      let exp = expectation(description: "ovf-enc-\(idx)")
+      var out: VideoCompressor.Frame?
+      compressor.encode(buffer, at: CMTime(value: idx, timescale: 60), key: key) { res in
+        if case .success(let f?) = res { out = f }
+        exp.fulfill()
+      }
+      wait(for: [exp], timeout: 3.0)
+      return try XCTUnwrap(try XCTUnwrap(out).accessUnit())
+    }
+
+    let idrData = try encodeOne(idx: 0, key: true)
+    let deltaData = try encodeOne(idx: 1, key: false)
+
+    // 1. Overflow (>24 queued deltas) + unread front IDR anchor preservation + soft discontinuity (never .error).
+    let frontIdrDecoded = expectation(description: "preserved front IDR decoded after overflow")
+    var frontIdrFulfilled = false
+    let sink1 = CountingSink { count in
+      if count == 2 && !frontIdrFulfilled {
+        frontIdrFulfilled = true
+        frontIdrDecoded.fulfill()
+      }
+    }
+    let receiver1 = NativeDirectReceiver(frameSink: sink1, smooth: true, preferH264: true)
+    defer { receiver1.stop() }
+
+    let lock1 = NSLock()
+    var feedbacks1: [(frameId: UInt32, feedback: NativeDirectReceiver.DecodeFeedback)] = []
+    receiver1.onDecodeFeedbackForTesting = { fid, _, fb in
+      lock1.lock()
+      feedbacks1.append((frameId: fid, feedback: fb))
+      lock1.unlock()
+    }
+
+    let block1Entered = DispatchSemaphore(value: 0)
+    let block1Release = DispatchSemaphore(value: 0)
+    receiver1.beforeDecodeFrameForTesting = { meta in
+      if meta.frameId == 1 {
+        block1Entered.signal()
+        _ = block1Release.wait(timeout: .now() + 2.0)
+      }
+    }
+
+    let idr1 = NativeFrameMeta(frameId: 1, refFrameId: 0, width: 256, height: 144, codec: .h264, chroma: .yuv420, flags: NativeFrameFlags.key)
+    receiver1.enqueueDecodeFrame(meta: idr1, data: idrData, session: nil)
+    XCTAssertEqual(block1Entered.wait(timeout: .now() + 2.0), .success)
+
+    // Queue a newer IDR (#10) followed by 24 deltas (#11..#34): slot #25 (#34) triggers overflow,
+    // which MUST shed stale deltas via `.discontinuity` while preserving unread front IDR #10!
+    let idr10 = NativeFrameMeta(frameId: 10, refFrameId: 0, width: 256, height: 144, codec: .h264, chroma: .yuv420, flags: NativeFrameFlags.key)
+    receiver1.enqueueDecodeFrame(meta: idr10, data: idrData, session: nil)
+    for fid in UInt32(11)...UInt32(34) {
+      let deltaMeta = NativeFrameMeta(frameId: fid, refFrameId: fid - 1, width: 256, height: 144, codec: .h264, chroma: .yuv420, flags: 0)
+      receiver1.enqueueDecodeFrame(meta: deltaMeta, data: deltaData, session: nil)
+    }
+    block1Release.signal()
+    wait(for: [frontIdrDecoded], timeout: 5.0)
+
+    XCTAssertEqual(receiver1.shedCount, 1)
+    lock1.lock()
+    let fb1 = feedbacks1
+    lock1.unlock()
+    XCTAssertTrue(fb1.contains { $0.frameId == 34 && $0.feedback == .discontinuity }, "Overflow must report soft .discontinuity")
+    XCTAssertTrue(fb1.contains { $0.frameId == 10 && $0.feedback == .ok }, "Unread front IDR anchor must NOT be evicted on overflow")
+    XCTAssertFalse(fb1.contains { $0.feedback == .error }, "Mailbox overflow must NEVER report hard .error (RECOVERY_DECODE_ERR)")
+
+    // 2. Stale-delta age guard (> 150 ms) sheds backed-up deltas via `.discontinuity` (never `.error`)
+    //    and incoming independent frame supersedes stale queued deltas cleanly with 0 recovery requests.
+    let supersedingIdrDecoded = expectation(description: "superseding IDR decoded after age shed")
+    var supFulfilled = false
+    let sink2 = CountingSink { count in
+      if count == 2 && !supFulfilled {
+        supFulfilled = true
+        supersedingIdrDecoded.fulfill()
+      }
+    }
+    let receiver2 = NativeDirectReceiver(frameSink: sink2, smooth: true, preferH264: true)
+    defer { receiver2.stop() }
+
+    let clockLock = NSLock()
+    var fakeTime: Double = 100.0
+    receiver2.nowUptime = {
+      clockLock.lock()
+      defer { clockLock.unlock() }
+      return fakeTime
+    }
+
+    let lock2 = NSLock()
+    var feedbacks2: [(frameId: UInt32, feedback: NativeDirectReceiver.DecodeFeedback)] = []
+    receiver2.onDecodeFeedbackForTesting = { fid, _, fb in
+      lock2.lock()
+      feedbacks2.append((frameId: fid, feedback: fb))
+      lock2.unlock()
+    }
+
+    let block2Entered = DispatchSemaphore(value: 0)
+    let block2Release = DispatchSemaphore(value: 0)
+    receiver2.beforeDecodeFrameForTesting = { meta in
+      if meta.frameId == 1 {
+        block2Entered.signal()
+        _ = block2Release.wait(timeout: .now() + 2.0)
+      }
+    }
+
+    receiver2.enqueueDecodeFrame(meta: idr1, data: idrData, session: nil)
+    XCTAssertEqual(block2Entered.wait(timeout: .now() + 2.0), .success)
+
+    // Enqueue delta #2 at t=100.0, then advance virtual clock past 150 ms (t=100.16) and enqueue delta #3 -> age shed!
+    let d2 = NativeFrameMeta(frameId: 2, refFrameId: 1, width: 256, height: 144, codec: .h264, chroma: .yuv420, flags: 0)
+    let d3 = NativeFrameMeta(frameId: 3, refFrameId: 2, width: 256, height: 144, codec: .h264, chroma: .yuv420, flags: 0)
+    receiver2.enqueueDecodeFrame(meta: d2, data: deltaData, session: nil)
+    clockLock.lock()
+    fakeTime = 100.16
+    clockLock.unlock()
+    receiver2.enqueueDecodeFrame(meta: d3, data: deltaData, session: nil)
+    XCTAssertEqual(receiver2.shedCount, 1, "Delta backlog older than 150 ms must trigger soft age shed")
+
+    // Enqueue two more deltas (#4, #5) and then supersede them immediately with IDR #6 (0 extra sheds).
+    let d4 = NativeFrameMeta(frameId: 4, refFrameId: 3, width: 256, height: 144, codec: .h264, chroma: .yuv420, flags: 0)
+    let d5 = NativeFrameMeta(frameId: 5, refFrameId: 4, width: 256, height: 144, codec: .h264, chroma: .yuv420, flags: 0)
+    let idr6 = NativeFrameMeta(frameId: 6, refFrameId: 0, width: 256, height: 144, codec: .h264, chroma: .yuv420, flags: NativeFrameFlags.key)
+    receiver2.enqueueDecodeFrame(meta: d4, data: deltaData, session: nil)
+    receiver2.enqueueDecodeFrame(meta: d5, data: deltaData, session: nil)
+    receiver2.enqueueDecodeFrame(meta: idr6, data: idrData, session: nil)
+
+    block2Release.signal()
+    wait(for: [supersedingIdrDecoded], timeout: 5.0)
+
+    XCTAssertEqual(receiver2.shedCount, 1, "Superseding IDR must not count as overflow shed")
+    lock2.lock()
+    let fb2 = feedbacks2
+    lock2.unlock()
+    XCTAssertTrue(fb2.contains { $0.frameId == 3 && $0.feedback == .discontinuity }, "Stale age shed must report .discontinuity")
+    XCTAssertTrue(fb2.contains { $0.frameId == 6 && $0.feedback == .ok }, "Superseding IDR must decode immediately")
+    XCTAssertFalse(fb2.contains { $0.frameId == 4 || $0.frameId == 5 }, "Superseded stale deltas must be dropped before decode")
+    XCTAssertFalse(fb2.contains { $0.feedback == .error }, "Stale age shed must NEVER report hard .error")
+
+    // 3. Dequeue-time stale-delta age guard (> 150 ms): deltas enqueued together in <1 ms that age
+    //    past 150 ms while a prior frame stalls decode must shed cleanly via `.discontinuity` on dequeue
+    //    instead of wasting VT decode time on a stale multi-frame backlog.
+    let dequeueShedExp = expectation(description: "dequeue-time stale delta shed reported")
+    var dequeueShedFulfilled = false
+    let sink3 = CountingSink { _ in }
+    let receiver3 = NativeDirectReceiver(frameSink: sink3, smooth: true, preferH264: true)
+    defer { receiver3.stop() }
+
+    let clockLock3 = NSLock()
+    var fakeTime3: Double = 200.0
+    receiver3.nowUptime = {
+      clockLock3.lock()
+      defer { clockLock3.unlock() }
+      return fakeTime3
+    }
+
+    let lock3 = NSLock()
+    var feedbacks3: [(frameId: UInt32, feedback: NativeDirectReceiver.DecodeFeedback)] = []
+    receiver3.onDecodeFeedbackForTesting = { fid, _, fb in
+      lock3.lock()
+      feedbacks3.append((frameId: fid, feedback: fb))
+      let hit = (fid == 4 && fb == .discontinuity)
+      lock3.unlock()
+      if hit && !dequeueShedFulfilled {
+        dequeueShedFulfilled = true
+        dequeueShedExp.fulfill()
+      }
+    }
+
+    let block3Entered = DispatchSemaphore(value: 0)
+    let block3Release = DispatchSemaphore(value: 0)
+    receiver3.beforeDecodeFrameForTesting = { meta in
+      if meta.frameId == 1 {
+        block3Entered.signal()
+        _ = block3Release.wait(timeout: .now() + 2.0)
+      }
+    }
+
+    receiver3.enqueueDecodeFrame(meta: idr1, data: idrData, session: nil)
+    XCTAssertEqual(block3Entered.wait(timeout: .now() + 2.0), .success)
+    // All 3 deltas arrive together at t=200.0 (no enqueue-time overflow or age trigger).
+    receiver3.enqueueDecodeFrame(meta: d2, data: deltaData, session: nil)
+    receiver3.enqueueDecodeFrame(meta: d3, data: deltaData, session: nil)
+    receiver3.enqueueDecodeFrame(meta: d4, data: deltaData, session: nil)
+    XCTAssertEqual(receiver3.shedCount, 0)
+
+    // Advance virtual clock past 150 ms before releasing frame #1 -> dequeue pops d2 with [d3, d4] behind it and sheds.
+    clockLock3.lock()
+    fakeTime3 = 200.18
+    clockLock3.unlock()
+    block3Release.signal()
+
+    wait(for: [dequeueShedExp], timeout: 5.0)
+    XCTAssertEqual(receiver3.shedCount, 1)
+    lock3.lock()
+    let fb3 = feedbacks3
+    lock3.unlock()
+    XCTAssertTrue(fb3.contains { $0.frameId == 1 && $0.feedback == .ok })
+    XCTAssertTrue(fb3.contains { $0.frameId == 4 && $0.feedback == .discontinuity })
+    XCTAssertFalse(fb3.contains { $0.feedback == .error }, "Dequeue-time age shed must NEVER report hard .error")
   }
 
   private var capabilities: [String: Any] { ["t": "capabilities", "version": 1, "configure": true, "pause": true] }
