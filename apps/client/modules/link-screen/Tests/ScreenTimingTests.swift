@@ -45,4 +45,22 @@ final class ScreenTimingTests: XCTestCase {
     XCTAssertEqual(ScreenTiming.percentile([1, 1, 1, 1, 20], 0.95), 20)
     XCTAssertEqual(ScreenTiming.percentile([1, 1, 1, 1, 20], 0.5), 1)
   }
+
+  func testGpuSpikeClampingAndAntiStarvationPrevent120HzLivelock() {
+    // A single 50ms GPU preemption spike is clamped to 12ms before EWMA, keeping a 120Hz frame submittable.
+    let afterSpike = ScreenTiming.smoothedGpuSeconds(current: 0.0005, sample: 0.050)
+    XCTAssertEqual(afterSpike, 0.0028, accuracy: 0.000001)
+    XCTAssertTrue(ScreenTiming.shouldSubmit(now: 10.0, deadline: 10.006, gpuSeconds: afterSpike, consecutiveSkips: 0))
+
+    // Even if repeated heavy frames push gpuSeconds above a 120Hz commit window, decaying on skip
+    // plus the 2-skip anti-starvation cap guarantees the loop cannot permanently freeze.
+    var cost = 0.012
+    XCTAssertFalse(ScreenTiming.shouldSubmit(now: 10.0, deadline: 10.006, gpuSeconds: cost, consecutiveSkips: 0))
+    cost = ScreenTiming.decayedGpuSeconds(cost)
+    XCTAssertEqual(cost, 0.009, accuracy: 0.000001)
+    XCTAssertFalse(ScreenTiming.shouldSubmit(now: 10.0, deadline: 10.006, gpuSeconds: cost, consecutiveSkips: 1))
+    cost = ScreenTiming.decayedGpuSeconds(cost)
+    XCTAssertEqual(cost, 0.00675, accuracy: 0.000001)
+    XCTAssertTrue(ScreenTiming.shouldSubmit(now: 10.0, deadline: 10.006, gpuSeconds: cost, consecutiveSkips: 2))
+  }
 }

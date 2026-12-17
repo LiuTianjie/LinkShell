@@ -58,4 +58,21 @@ enum ScreenTiming {
   static func canSubmit(now: Double, deadline: Double, gpuSeconds: Double) -> Bool {
     deadline > now && deadline - now >= max(0.0005, gpuSeconds * 1.25)
   }
+
+  /// Clamps single-frame GPU preemption outliers before EWMA smoothing so one hiccup cannot latch 120Hz submission.
+  static func smoothedGpuSeconds(current: Double, sample: Double) -> Double {
+    guard sample.isFinite, sample > 0 else { return current }
+    return current * 0.8 + min(0.012, sample) * 0.2
+  }
+
+  /// Decays the GPU cost estimate on a deadline skip so 120Hz submission always recovers from spikes.
+  static func decayedGpuSeconds(_ current: Double) -> Double {
+    max(0.0005, current * 0.75)
+  }
+
+  /// Anti-starvation deadline gate: skips up to 2 consecutive tight VSyncs, then allows submission
+  /// (still bounded by `inFlight`) so stale GPU estimates can never permanently freeze rendering.
+  static func shouldSubmit(now: Double, deadline: Double, gpuSeconds: Double, consecutiveSkips: Int) -> Bool {
+    consecutiveSkips >= 2 || canSubmit(now: now, deadline: deadline, gpuSeconds: gpuSeconds)
+  }
 }

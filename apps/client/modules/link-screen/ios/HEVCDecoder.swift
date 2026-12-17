@@ -123,7 +123,8 @@ final class HEVCDecoder: NSObject, RTCVideoDecoder {
       if hasKeyframeUnit
           || failedStatus == kVTInvalidSessionErr
           || failedStatus == kVTVideoDecoderMalfunctionErr
-          || failedStatus == kVTVideoDecoderNotAvailableNowErr {
+          || failedStatus == kVTVideoDecoderNotAvailableNowErr
+          || failedStatus == kVTFormatDescriptionChangeNotSupportedErr {
         invalidate()
       }
       needsKeyframe = true

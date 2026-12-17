@@ -113,6 +113,7 @@ private final class ScreenMetalRenderer {
   private let inFlight = DispatchSemaphore(value: 2)
   private let timingLock = NSLock()
   private var gpuSeconds = 0.0005
+  private var consecutiveDeadlineSkips = 0
   private var framesSinceCacheFlush = 0
   private var current: ScreenPicture?
   private var submittedTimestamp: UInt32?
@@ -209,6 +210,7 @@ private final class ScreenMetalRenderer {
     // thread. Redraw the retained picture without waiting for another decoded frame.
     reportedFrame = false
     dirty = true
+    consecutiveDeadlineSkips = 0
     applySize(presentation.read())
     let driver = ScreenDisplayDriver(renderer: self)
     self.driver = driver
@@ -232,6 +234,7 @@ private final class ScreenMetalRenderer {
     lifecycle.update { $0.generation &+= 1; $0.active = false }
     worker.perform { [self] in
       stopDisplayLink(); _ = mailbox.take()
+      consecutiveDeadlineSkips = 0
       if let cache { CVMetalTextureCacheFlush(cache, 0) }
     }
   }
@@ -241,6 +244,7 @@ private final class ScreenMetalRenderer {
     worker.perform { [self] in
       stopDisplayLink(); _ = mailbox.take(); current = nil
       submittedTimestamp = nil; reportedFrame = false; presentedRevision = nil; dirty = true
+      consecutiveDeadlineSkips = 0
       if let cache { CVMetalTextureCacheFlush(cache, 0) }
     }
   }
@@ -291,8 +295,21 @@ private final class ScreenMetalRenderer {
     timingLock.lock(); let cost = gpuSeconds; timingLock.unlock()
     // Gate against the GPU commit deadline (targetTimestamp), not display scanout
     // (targetPresentationTimestamp), so late submissions never miss ProMotion 120Hz VSyncs.
-    guard ScreenTiming.canSubmit(now: CACurrentMediaTime(), deadline: deadline, gpuSeconds: cost),
-          inFlight.wait(timeout: .now()) == .success else { metrics.missed(); return }
+    // Cap consecutive skips and decay gpuSeconds on skip so a single GPU spike can never livelock.
+    guard ScreenTiming.shouldSubmit(
+      now: CACurrentMediaTime(),
+      deadline: deadline,
+      gpuSeconds: cost,
+      consecutiveSkips: consecutiveDeadlineSkips
+    ) else {
+      consecutiveDeadlineSkips += 1
+      timingLock.lock()
+      gpuSeconds = ScreenTiming.decayedGpuSeconds(gpuSeconds)
+      timingLock.unlock()
+      metrics.missed()
+      return
+    }
+    guard inFlight.wait(timeout: .now()) == .success else { metrics.missed(); return }
     var committed = false
     defer { if !committed { inFlight.signal() } }
     if let picture = mailbox.take() {
@@ -442,7 +459,10 @@ private final class ScreenMetalRenderer {
       _ = heldTextures; _ = picture
       if let self, self.lifecycle.read() == life, buffer.gpuEndTime > buffer.gpuStartTime {
         self.timingLock.lock()
-        self.gpuSeconds = self.gpuSeconds * 0.8 + (buffer.gpuEndTime - buffer.gpuStartTime) * 0.2
+        self.gpuSeconds = ScreenTiming.smoothedGpuSeconds(
+          current: self.gpuSeconds,
+          sample: buffer.gpuEndTime - buffer.gpuStartTime
+        )
         self.timingLock.unlock()
       }
       inFlight.signal()
@@ -460,6 +480,7 @@ private final class ScreenMetalRenderer {
     }
     metrics.committed()
     committed = true
+    consecutiveDeadlineSkips = 0
     submittedTimestamp = picture.timestamp
     dirty = false
     presentedRevision = view.revision
