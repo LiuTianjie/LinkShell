@@ -125,6 +125,12 @@ export interface VideoOffer {
   audio?: boolean;
 }
 
+/** How the helper is to offer a screen over the native Rust UDP transport. */
+export type NativeVideoOffer = Omit<VideoOffer, "iceServers"> & {
+  /** Optional STUN/TURN servers (same shape as `iceServers`) for WAN hole-punching and RFC 5766 TURN relay. */
+  turnServers?: { urls: string[]; username?: string; credential?: string }[];
+};
+
 export interface ScreenMatch { w: number; h: number; scale: number }
 
 export interface VideoConfiguration {
@@ -158,13 +164,15 @@ const videoConfigured = z.object({
 export type VideoSignal =
   | { t: "rtc.answer"; sdp: string }
   | { t: "rtc.ice"; candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }
-  | { t: "native.answer"; answer: string };
+  | { t: "native.answer"; answer: string }
+  | { t: "native.candidate"; candidate: string };
 
 const line = z.string().max(64_000);
 export const videoSignal = z.discriminatedUnion("t", [
   z.object({ t: z.literal("rtc.answer"), sdp: line }),
   z.object({ t: z.literal("rtc.ice"), candidate: z.string().max(2000), sdpMid: z.string().max(64).nullable(), sdpMLineIndex: z.number().int().min(0).max(64).nullable() }),
   z.object({ t: z.literal("native.answer"), answer: line }),
+  z.object({ t: z.literal("native.candidate"), candidate: z.string().min(2).max(4096) }),
 ]);
 
 const dryRunByDefault = () => process.env.LINKSHELL_INPUT_DRY_RUN === "1";
@@ -747,7 +755,7 @@ export class HelperApp {
     await this.write({ t: "rtc.open", v: id, ...rest, ...(audio !== undefined ? { audio } : {}) });
   }
 
-  async offerNativeVideo(id: string, offer: Omit<VideoOffer, "iceServers">, route: Route): Promise<void> {
+  async offerNativeVideo(id: string, offer: NativeVideoOffer, route: Route): Promise<void> {
     this.routes.set(id, route);
     const { audio, ...rest } = offer;
     await this.write({ t: "native.open", v: id, ...rest, ...(audio !== undefined ? { audio } : {}) });

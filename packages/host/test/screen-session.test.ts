@@ -38,7 +38,7 @@ vi.mock("../src/input.js", async (original) => {
 import { RTCPeerConnection } from "werift";
 import { DirectPeer } from "../src/direct.js";
 import { ScreenShare } from "../src/screen.js";
-import { viewerPage } from "../src/screen-viewer.js";
+import { SCREEN_IDLE, viewerPage } from "../src/screen-viewer.js";
 
 const displays = [
   { index: 0, screen: 0, name: "A", w: 1920, h: 1080 },
@@ -851,6 +851,247 @@ describe("direct Rust UDP native screen transport", () => {
     expect(helper.offerVideo).toHaveBeenCalledTimes(1);
     expect(socket.messages.some((m) => (m.rtc as { t?: string } | undefined)?.t === "offer")).toBe(true);
     expect(socket.messages.some((m) => Boolean(m.native))).toBe(false);
+  });
+
+  it("delivers TURN turnServers and relayKbps to native.open, native.config, and mirrored native.offer when turn=1, and omits TURN when turn=0", async () => {
+    const turnCreds = {
+      servers: [
+        { urls: ["stun:turn.example.com:3478"] },
+        { urls: ["turn:turn.example.com:3478?transport=udp"], username: "1800000000:mac", credential: "tok-secret" },
+      ],
+      ttl: 28800,
+      maxKbps: 3000,
+    };
+    const relaySpy = vi.fn(async () => turnCreds);
+    const helper = new FakeHelper();
+    helper.supportsNativeTransport = true;
+    dependencies.helper = helper;
+    const host = new ScreenShare(() => {}, () => ["stun:stun.cloudflare.com:3478"], relaySpy);
+    hosts.push(host);
+    const internals = host as unknown as {
+      displays: typeof displays;
+      listDisplays(): Promise<typeof displays>;
+      stream(
+        socket: FakeSocket,
+        display: number,
+        relayed: boolean,
+        video: boolean,
+        width: number | undefined,
+        maxFps?: number,
+        diagnostics?: boolean,
+        codec?: "hevc",
+        turn?: boolean,
+        match?: unknown,
+        audio?: boolean,
+        controlInit?: boolean,
+        wantsNative?: boolean,
+        chroma?: "auto" | "444" | "420",
+      ): void;
+    };
+    internals.displays = displays;
+    vi.spyOn(internals, "listDisplays").mockResolvedValue(displays);
+
+    const expectedServers = [...turnCreds.servers, { urls: ["stun:stun.cloudflare.com:3478"] }];
+    const mobileSocket = new FakeSocket();
+    sockets.push(mobileSocket);
+    internals.stream(mobileSocket, 0, false, true, 1920, 60, false, "hevc", true, undefined, true, true, true, "420");
+    await settle();
+
+    expect(relaySpy).toHaveBeenCalledTimes(1);
+    expect(helper.offerNativeVideo).toHaveBeenCalledTimes(1);
+    expect(helper.offerNativeVideo.mock.calls[0]![1]).toMatchObject({
+      codec: "hevc",
+      chroma: "420",
+      audio: true,
+      turnServers: expectedServers,
+      relayKbps: 3000,
+    });
+    const configMsg = mobileSocket.messages.find((m) => (m.native as { t?: string } | undefined)?.t === "config");
+    const offerMsg = mobileSocket.messages.find((m) => (m.native as { t?: string } | undefined)?.t === "offer");
+    expect(configMsg?.native).toEqual({
+      t: "config",
+      turnServers: expectedServers,
+      relayKbps: 3000,
+    });
+    expect(offerMsg?.native).toMatchObject({
+      t: "offer",
+      turnServers: expectedServers,
+      relayKbps: 3000,
+    });
+    expect(mobileSocket.messages.indexOf(configMsg!)).toBeLessThan(mobileSocket.messages.indexOf(offerMsg!));
+
+    // When turn=0, lendRelay() is never called and no TURN credentials or relayKbps are delivered.
+    const noTurnRelay = vi.fn(async () => turnCreds);
+    const noTurnHelper = new FakeHelper();
+    noTurnHelper.supportsNativeTransport = true;
+    dependencies.helper = noTurnHelper;
+    const noTurnHost = new ScreenShare(() => {}, () => ["stun:stun.cloudflare.com:3478"], noTurnRelay);
+    hosts.push(noTurnHost);
+    const noTurnInternals = noTurnHost as unknown as typeof internals;
+    noTurnInternals.displays = displays;
+    vi.spyOn(noTurnInternals, "listDisplays").mockResolvedValue(displays);
+
+    const legacySocket = new FakeSocket();
+    sockets.push(legacySocket);
+    noTurnInternals.stream(legacySocket, 0, false, true, 1920, 60, false, "hevc", false, undefined, false, true, true, "420");
+    await settle();
+
+    expect(noTurnRelay).not.toHaveBeenCalled();
+    expect(noTurnHelper.offerNativeVideo.mock.calls[0]![1]).toMatchObject({
+      turnServers: [{ urls: ["stun:stun.cloudflare.com:3478"] }],
+    });
+    expect(noTurnHelper.offerNativeVideo.mock.calls[0]![1].relayKbps).toBeUndefined();
+    const legacyConfig = legacySocket.messages.find((m) => (m.native as { t?: string } | undefined)?.t === "config");
+    expect(legacyConfig?.native).toEqual({
+      t: "config",
+      turnServers: [{ urls: ["stun:stun.cloudflare.com:3478"] }],
+    });
+  });
+
+  it("relays bidirectional native.candidate trickle messages, queues early candidates, and rejects invalid payloads", async () => {
+    const helper = new FakeHelper();
+    helper.supportsNativeTransport = true;
+    let releaseOffer!: () => void;
+    helper.offerNativeVideo = vi.fn(async (id: string, offer: Record<string, unknown>, route: (message: Record<string, unknown>) => void) => {
+      helper.routes.set(id, route);
+      route({ t: "native.offer", v: id, offer: "{\"port\":44100}", chroma: offer.chroma ?? "444", ltr: true });
+      await new Promise<void>((resolve) => { releaseOffer = resolve; });
+    });
+    dependencies.helper = helper;
+    const host = new ScreenShare(() => {});
+    hosts.push(host);
+    const internals = host as unknown as {
+      displays: typeof displays;
+      listDisplays(): Promise<typeof displays>;
+      stream(
+        socket: FakeSocket,
+        display: number,
+        relayed: boolean,
+        video: boolean,
+        width: number | undefined,
+        maxFps?: number,
+        diagnostics?: boolean,
+        codec?: "hevc",
+        turn?: boolean,
+        match?: unknown,
+        audio?: boolean,
+        controlInit?: boolean,
+        wantsNative?: boolean,
+        chroma?: "auto" | "444" | "420",
+      ): void;
+    };
+    internals.displays = displays;
+    vi.spyOn(internals, "listDisplays").mockResolvedValue(displays);
+
+    const socket = new FakeSocket();
+    sockets.push(socket);
+    internals.stream(socket, 0, false, true, 1920, 60, false, "hevc", true, undefined, false, true, true, "420");
+    await settle();
+
+    const nativeId = helper.offerNativeVideo.mock.calls[0]![0];
+    const earlyCand = "{\"ip\":\"198.51.100.7\",\"port\":51234,\"relayed\":false}";
+    const lateCand = "{\"ip\":\"203.0.113.20\",\"port\":60000,\"relayed\":true}";
+    const hostCand = "{\"ip\":\"203.0.113.10\",\"port\":49152,\"relayed\":true}";
+
+    // Viewer trickles a candidate before offerNativeVideo finishes awaiting: must be queued and flushed in order.
+    socket.receive({ t: "native.candidate", candidate: earlyCand });
+    expect(helper.signal).not.toHaveBeenCalled();
+
+    releaseOffer();
+    await settle();
+    expect(helper.signal).toHaveBeenCalledWith(nativeId, { t: "native.candidate", candidate: earlyCand });
+
+    // Subsequent viewer candidate forwards directly, while malformed payloads are dropped.
+    socket.receive({ t: "native.candidate", candidate: lateCand });
+    socket.receive({ t: "native.candidate", candidate: "" });
+    socket.receive({ t: "native.candidate", candidate: "x".repeat(5000) });
+    socket.receive({ t: "native.candidate", candidate: 12345 });
+    await settle();
+    expect(helper.signal).toHaveBeenCalledTimes(2);
+    expect(helper.signal).toHaveBeenLastCalledWith(nativeId, { t: "native.candidate", candidate: lateCand });
+
+    // Helper IPC native.candidate forwards to viewer as { native: { t: "candidate", candidate } }.
+    helper.routes.get(nativeId)?.({ t: "native.candidate", v: nativeId, candidate: hostCand });
+    expect(socket.messages.filter((m) => (m.native as { t?: string } | undefined)?.t === "candidate")).toEqual([
+      { native: { t: "candidate", candidate: hostCand } },
+    ]);
+  });
+
+  it("enforces TURN idle timeout on native.path(relayed=true) from helper or viewer, resets on activity, and disarms on direct roam-up", async () => {
+    const ended = (s: FakeSocket) => s.messages.some((m) => m.error === SCREEN_IDLE) && s.readyState !== s.OPEN;
+
+    // 1. Helper reports native.path(relayed=true): forwarded to viewer and disconnects after 180s idle.
+    const first = await connectNative(true, "420");
+    const firstId = first.helper.offerNativeVideo.mock.calls[0]![0];
+    first.helper.routes.get(firstId)?.({ t: "native.path", v: firstId, relayed: true });
+    expect(first.socket.messages.at(-1)).toEqual({ native: { t: "path", relayed: true } });
+
+    // Repeated native.candidate / native.path signaling must NOT reset idle timer.
+    await vi.advanceTimersByTimeAsync(170_000);
+    first.socket.receive({ t: "native.candidate", candidate: "{\"ip\":\"203.0.113.5\",\"port\":5000,\"relayed\":true}" });
+    first.socket.receive({ t: "native.path", relayed: true });
+    expect(ended(first.socket)).toBe(false);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(ended(first.socket)).toBe(true);
+    expect(first.helper.endNativeVideo).toHaveBeenCalledWith(firstId);
+
+    // 2. Viewer reports native.path(relayed=true): native.activity and viewer activity keep it alive; relayed=false disarms.
+    const second = await connectNative(true, "420");
+    const secondId = second.helper.offerNativeVideo.mock.calls[0]![0];
+    second.socket.receive({ t: "native.path", relayed: true });
+    for (let minute = 0; minute < 5; minute++) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      if (minute % 2 === 0) second.helper.routes.get(secondId)?.({ t: "native.activity", v: secondId });
+      else second.socket.receive({ t: "activity" });
+    }
+    expect(ended(second.socket)).toBe(false);
+
+    second.socket.receive({ t: "native.path", relayed: false });
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(ended(second.socket)).toBe(false);
+  });
+
+  it("emits native.off on unsupported platforms like Linux so transport=native viewers fall back cleanly", async () => {
+    Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+    const host = new ScreenShare(() => {});
+    hosts.push(host);
+    const internals = host as unknown as {
+      displays: typeof displays;
+      listDisplays(): Promise<typeof displays>;
+      capture(...args: unknown[]): Promise<unknown>;
+      stream(
+        socket: FakeSocket,
+        display: number,
+        relayed: boolean,
+        video: boolean,
+        width: number | undefined,
+        maxFps?: number,
+        diagnostics?: boolean,
+        codec?: "hevc",
+        turn?: boolean,
+        match?: unknown,
+        audio?: boolean,
+        controlInit?: boolean,
+        wantsNative?: boolean,
+        chroma?: "auto" | "444" | "420",
+      ): void;
+    };
+    internals.displays = displays;
+    vi.spyOn(internals, "listDisplays").mockResolvedValue(displays);
+    vi.spyOn(internals, "capture").mockResolvedValue({
+      on: { frame() {}, exit() {} },
+      end: vi.fn(),
+      key: vi.fn(),
+      gone: Promise.resolve(),
+    });
+
+    const socket = new FakeSocket();
+    sockets.push(socket);
+    internals.stream(socket, 0, false, true, 1920, 60, false, "hevc", true, undefined, false, true, true, "420");
+    await settle();
+
+    expect(socket.messages).toContainEqual({ rtc: { t: "off", reason: "rtc_unsupported_fallback" } });
+    expect(socket.messages).toContainEqual({ native: { t: "off", reason: "native_unavailable" } });
   });
 });
 

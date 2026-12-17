@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
-import { inputEvent, type AppDisplay, type VideoConfiguration, type VideoConfigured, type VideoOffer, type VideoSignal } from "./input.js";
+import { inputEvent, type AppDisplay, type NativeVideoOffer, type VideoConfiguration, type VideoConfigured, type VideoOffer, type VideoSignal } from "./input.js";
 import { ScreenInputOrder } from "./screen-h264.js";
 import { fusionInput, type FusionLayout, type FusionMediaEvents } from "./fusion/media.js";
 import { windowsHelper } from "./windows-screen.js";
@@ -247,7 +247,7 @@ export class WindowsMediaEngine {
     this.write({ t: "rtc.open", v: id, ...rest, ...(audio !== undefined ? { audio } : {}) });
   }
 
-  async offerNativeVideo(id: string, offer: Omit<VideoOffer, "iceServers">, route: Route): Promise<void> {
+  async offerNativeVideo(id: string, offer: NativeVideoOffer, route: Route): Promise<void> {
     await this.status();
     this.videoRoutes.set(id, route);
     const { audio, ...rest } = offer;

@@ -200,6 +200,80 @@ describe("WindowsMediaEngine (native C++20 libwebrtc protocol)", () => {
     await expect(pendingStatus).rejects.toThrow("Windows 媒体引擎启动失败");
     expect(logs.some((line) => line.includes("spawn ENOENT"))).toBe(true);
   });
+
+  it("handles native UDP offerNativeVideo with turnServers/relayKbps, trickle native.candidate, and native.path", async () => {
+    const proc = new FakeMediaProcess();
+    const engine = new WindowsMediaEngine(
+      "LinkShell.Media.exe",
+      () => {},
+      vi.fn(() => proc as unknown as ReturnType<typeof import("node:child_process").spawn>),
+    );
+    activeEngines.push(engine);
+
+    const statusPromise = engine.status();
+    proc.reply({
+      t: "status",
+      recording: true,
+      trusted: true,
+      app: "LinkShell",
+      video: true,
+      videoReconfigure: true,
+      nativeTransport: true,
+      chroma444: true,
+      keys: true,
+      hevc: true,
+      hwH264: true,
+    });
+    const status = await statusPromise;
+    expect(status.nativeTransport).toBe(true);
+
+    const turnServers = [
+      { urls: ["stun:turn.example.com:3478"] },
+      { urls: ["turn:turn.example.com:3478?transport=udp"], username: "u", credential: "p" },
+    ];
+    const routed: Record<string, unknown>[] = [];
+    await engine.offerNativeVideo(
+      "win-native-1",
+      {
+        screen: 0,
+        maxWidth: 1920,
+        maxFps: 120,
+        codec: "hevc",
+        chroma: "420",
+        audio: true,
+        turnServers,
+        relayKbps: 3000,
+      },
+      (msg) => routed.push(msg),
+    );
+    expect(proc.sent.at(-1)).toMatchObject({
+      t: "native.open",
+      v: "win-native-1",
+      screen: 0,
+      codec: "hevc",
+      chroma: "420",
+      audio: true,
+      turnServers,
+      relayKbps: 3000,
+    });
+
+    const hostCand = "{\"ip\":\"203.0.113.10\",\"port\":49152,\"relayed\":true}";
+    const peerCand = "{\"ip\":\"198.51.100.7\",\"port\":51234,\"relayed\":false}";
+    proc.reply({ t: "native.offer", v: "win-native-1", offer: "{\"port\":44200}" });
+    proc.reply({ t: "native.candidate", v: "win-native-1", candidate: hostCand });
+    proc.reply({ t: "native.path", v: "win-native-1", relayed: true });
+    expect(routed).toEqual([
+      { t: "native.offer", v: "win-native-1", offer: "{\"port\":44200}" },
+      { t: "native.candidate", v: "win-native-1", candidate: hostCand },
+      { t: "native.path", v: "win-native-1", relayed: true },
+    ]);
+
+    engine.signal("win-native-1", { t: "native.candidate", candidate: peerCand });
+    expect(proc.sent.at(-1)).toEqual({ t: "native.candidate", v: "win-native-1", candidate: peerCand });
+
+    engine.endNativeVideo("win-native-1");
+    expect(proc.sent.at(-1)).toEqual({ t: "native.close", v: "win-native-1" });
+  });
 });
 
 describe("WindowsNativeFusionMedia (native multi-transceiver WGC/DXGI engine)", () => {

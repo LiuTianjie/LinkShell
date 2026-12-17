@@ -124,6 +124,27 @@ test("WindowsNativeScreenManager queues signals until ready, scales rects, and r
   assert.equal(events[0].type, "status");
   assert.equal(events[0].status.renderer, "DXGI");
 
+  // Phase 6B: native.config, native.candidate, and native.path signals relay cleanly in both directions.
+  const turnServers = [{ urls: ["turn:turn.example.com:3478?transport=udp"], username: "u", credential: "p" }];
+  const hostCand = "{\"ip\":\"203.0.113.10\",\"port\":49152,\"relayed\":true}";
+  const peerCand = "{\"ip\":\"198.51.100.7\",\"port\":51234,\"relayed\":false}";
+  mgr.message({ id: "win-1", type: "signal", message: { native: { t: "config", turnServers, relayKbps: 3000 } } }, 1.5);
+  mgr.message({ id: "win-1", type: "signal", message: { native: { t: "candidate", candidate: hostCand } } }, 1.5);
+  mgr.message({ id: "win-1", type: "signal", message: { native: { t: "path", relayed: true } } }, 1.5);
+  assert.deepEqual(spawnedChild.written.slice(-3), [
+    { type: "signal", message: { native: { t: "config", turnServers, relayKbps: 3000 } } },
+    { type: "signal", message: { native: { t: "candidate", candidate: hostCand } } },
+    { type: "signal", message: { native: { t: "path", relayed: true } } },
+  ]);
+
+  spawnedChild.stdout.write(`${JSON.stringify({ type: "signal", message: { t: "native.candidate", candidate: peerCand } })}\n`);
+  spawnedChild.stdout.write(`${JSON.stringify({ type: "signal", message: { t: "native.path", relayed: true } })}\n`);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(events.slice(-2), [
+    { id: "win-1", type: "signal", message: { t: "native.candidate", candidate: peerCand } },
+    { id: "win-1", type: "signal", message: { t: "native.path", relayed: true } },
+  ]);
+
   mgr.stop();
   assert.equal(spawnedChild.killed, true);
 });

@@ -1968,4 +1968,113 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
       if (origClientHeight) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientHeight);
     }
   });
+
+  it("relays native.config, native.candidate, and native.path bidirectionally and reflects TURN relay/direct path telemetry", async () => {
+    const remoteMac = makeMockComputer(
+      "wss://gateway.itool.tech#mac-native-turn",
+      "darwin",
+      "Studio TURN",
+    );
+    const mockConn = makeMockConnection(remoteMac, async (method) => {
+      if (method === "screen.access") {
+        return { supported: true, recording: true, control: true };
+      }
+      if (method === "screen.start") {
+        return {
+          port: 49322,
+          token: "tok-turn",
+          displays: [{ index: 0, name: "Studio Display" }],
+        };
+      }
+      return {};
+    });
+    engine.state.setState({ computers: [remoteMac], connection: mockConn });
+    routerStore.getState().openScreen(remoteMac.key);
+    installPreloadBridge("darwin");
+
+    const wsSent: Record<string, unknown>[] = [];
+    let wsEvents:
+      | { open: () => void; data: (v: string | ArrayBuffer) => void; close: (r?: string) => void }
+      | undefined;
+    vi.spyOn(transport, "openWebSocket").mockImplementation(async (_streams, _port, _path, events) => {
+      wsEvents = events;
+      queueMicrotask(() => events.open());
+      return {
+        send(value: string | ArrayBuffer) {
+          if (typeof value === "string") wsSent.push(JSON.parse(value) as Record<string, unknown>);
+        },
+        close() {},
+      };
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <RemoteScreenWorkspace computerKey={remoteMac.key} />
+        </DialogProvider>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const startMsg = postedMessages.find((m) => m.action === "screen" && m.type === "start");
+    expect(startMsg).toBeDefined();
+
+    const turnServers = [{ urls: ["turn:turn.example.com:3478?transport=udp"], username: "u", credential: "p" }];
+    const hostCand = "{\"ip\":\"203.0.113.10\",\"port\":49152,\"relayed\":true}";
+    const peerCand = "{\"ip\":\"198.51.100.7\",\"port\":51234,\"relayed\":false}";
+
+    await act(async () => {
+      wsEvents?.data(JSON.stringify({ native: { t: "config", turnServers, relayKbps: 3000 } }));
+      wsEvents?.data(JSON.stringify({ native: { t: "candidate", candidate: hostCand } }));
+      wsEvents?.data(JSON.stringify({ native: { t: "path", relayed: true } }));
+      window.dispatchEvent(
+        new CustomEvent(DESKTOP_NATIVE_SCREEN_EVENT, {
+          detail: {
+            id: startMsg!.id,
+            type: "status",
+            status: { live: true, transport: "native-udp", width: 1920, height: 1080, fps: 60 },
+          },
+        }),
+      );
+      window.dispatchEvent(
+        new CustomEvent(DESKTOP_NATIVE_SCREEN_EVENT, {
+          detail: {
+            id: startMsg!.id,
+            type: "signal",
+            message: { t: "native.candidate", candidate: peerCand },
+          },
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const postedSignals = postedMessages
+      .filter((m) => m.action === "screen" && m.type === "signal")
+      .map((m) => m.message);
+    expect(postedSignals).toContainEqual({ native: { t: "config", turnServers, relayKbps: 3000 } });
+    expect(postedSignals).toContainEqual({ native: { t: "candidate", candidate: hostCand } });
+    expect(postedSignals).toContainEqual({ native: { t: "path", relayed: true } });
+    expect(wsSent).toContainEqual({ t: "native.candidate", candidate: peerCand });
+    expect(container.textContent).toContain("中继");
+
+    // Viewer roams up to direct path via outgoing native.path(false): forwards to host and updates badge.
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(DESKTOP_NATIVE_SCREEN_EVENT, {
+          detail: {
+            id: startMsg!.id,
+            type: "signal",
+            message: { t: "native.path", relayed: false },
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(wsSent).toContainEqual({ t: "native.path", relayed: false });
+    expect(container.textContent).toContain("直连");
+  });
 });

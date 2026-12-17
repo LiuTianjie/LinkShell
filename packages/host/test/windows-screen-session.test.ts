@@ -1,9 +1,18 @@
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const state = vi.hoisted(() => ({ sessions: [] as FakeVideo[], controls: [] as FakeControl[] }));
+const state = vi.hoisted(() => ({
+  sessions: [] as FakeVideo[],
+  controls: [] as FakeControl[],
+  nativeEngine: undefined as FakeWindowsMediaEngine | undefined,
+}));
 const displays = [{ screen: 0, name: "Windows", w: 1920, h: 1080, main: true }];
 
+vi.mock("../src/windows-media.js", async original => ({
+  ...await original<typeof import("../src/windows-media.js")>(),
+  windowsMediaEngine: () => state.nativeEngine,
+  closeWindowsMediaEngine: vi.fn(),
+}));
 vi.mock("../src/windows-screen.js", async original => ({
   ...await original<typeof import("../src/windows-screen.js")>(),
   windowsDisplays: async () => [{ screen: 0, name: "Windows", w: 1920, h: 1080, main: true }],
@@ -31,7 +40,18 @@ vi.mock("../src/input.js", async original => ({
 }));
 
 import { ScreenShare } from "../src/screen.js";
+import { SCREEN_IDLE } from "../src/screen-viewer.js";
 
+type FakeWindowsMediaEngine = {
+  routes: Map<string, (message: Record<string, unknown>) => void>;
+  status: ReturnType<typeof vi.fn>;
+  displays: ReturnType<typeof vi.fn>;
+  offerNativeVideo: ReturnType<typeof vi.fn>;
+  configureNativeVideo: ReturnType<typeof vi.fn>;
+  setNativeAudio: ReturnType<typeof vi.fn>;
+  signal: ReturnType<typeof vi.fn>;
+  endNativeVideo: ReturnType<typeof vi.fn>;
+};
 type FakeVideo = { id: string; end: ReturnType<typeof vi.fn>; pause: ReturnType<typeof vi.fn>; events: { input(message: unknown): void } };
 type FakeControl = { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; send: ReturnType<typeof vi.fn> };
 class Socket extends EventEmitter {
@@ -48,19 +68,36 @@ let internals: {
   displays: { screen: number; index: number; name: string; w: number; h: number }[];
   holder?: { gone: Promise<void>; end(): void; on: { exit(): void } };
   video?: { id: string };
-  stream(socket: Socket, display: number, relayed: boolean, video: boolean, width: number, fps: number): void;
+  stream(
+    socket: Socket,
+    display: number,
+    relayed: boolean,
+    video: boolean,
+    width: number,
+    fps: number,
+    diagnostics?: boolean,
+    codec?: "hevc",
+    turn?: boolean,
+    match?: unknown,
+    audio?: boolean,
+    controlInit?: boolean,
+    wantsNative?: boolean,
+    chroma?: "auto" | "444" | "420",
+  ): void;
 };
 beforeEach(() => {
   vi.useFakeTimers();
   vi.stubEnv("LINKSHELL_SCREEN_VIDEO", "");
   Object.defineProperty(process, "platform", { ...platform, value: "win32" });
   state.sessions.length = state.controls.length = 0;
+  state.nativeEngine = undefined;
   host = new ScreenShare(() => {});
   internals = host as unknown as typeof internals;
   internals.displays = displays.map(display => ({ ...display, index: display.screen }));
 });
 afterEach(() => {
   host.stop();
+  state.nativeEngine = undefined;
   vi.clearAllTimers();
   vi.useRealTimers();
   vi.unstubAllEnvs();
@@ -107,5 +144,99 @@ describe("Windows screen session integration", () => {
     expect(state.controls[0]!.send).toHaveBeenCalledWith({ t: "down", b: "left" });
     expect(state.sessions[0]!.end).not.toHaveBeenCalled();
     expect(socket.readyState).toBe(1);
+  });
+
+  it("delivers TURN credentials, bidirectional trickle candidates, and TURN idle timeout on Windows native UDP", async () => {
+    const routes = new Map<string, (message: Record<string, unknown>) => void>();
+    const nativeEngine: FakeWindowsMediaEngine = {
+      routes,
+      status: vi.fn(async () => ({
+        recording: true,
+        trusted: true,
+        app: "LinkShell",
+        video: true,
+        videoReconfigure: true,
+        nativeTransport: true,
+        keys: true,
+        hevc: true,
+        hwH264: true,
+      })),
+      displays: vi.fn(async () => displays),
+      offerNativeVideo: vi.fn(async (id: string, _offer: Record<string, unknown>, route: (msg: Record<string, unknown>) => void) => {
+        routes.set(id, route);
+        route({ t: "native.offer", v: id, offer: "{\"port\":44300}" });
+      }),
+      configureNativeVideo: vi.fn(),
+      setNativeAudio: vi.fn(),
+      signal: vi.fn(),
+      endNativeVideo: vi.fn((id: string) => { routes.delete(id); }),
+    };
+    state.nativeEngine = nativeEngine;
+
+    const turnCreds = {
+      servers: [
+        { urls: ["stun:turn.example.com:3478"] },
+        { urls: ["turn:turn.example.com:3478?transport=udp"], username: "1800000000:win", credential: "win-secret" },
+      ],
+      ttl: 28800,
+      maxKbps: 2800,
+    };
+    const turnHost = new ScreenShare(
+      () => {},
+      () => ["stun:stun.cloudflare.com:3478"],
+      () => Promise.resolve(turnCreds),
+    );
+    const turnInternals = turnHost as unknown as typeof internals;
+    turnInternals.displays = displays.map(display => ({ ...display, index: display.screen }));
+
+    try {
+      const socket = new Socket();
+      turnInternals.stream(socket, 0, false, true, 1920, 60, false, "hevc", true, undefined, true, true, true, "420");
+      await settle();
+
+      const expectedServers = [...turnCreds.servers, { urls: ["stun:stun.cloudflare.com:3478"] }];
+      expect(nativeEngine.offerNativeVideo).toHaveBeenCalledTimes(1);
+      const nativeId = nativeEngine.offerNativeVideo.mock.calls[0]![0] as string;
+      expect(nativeEngine.offerNativeVideo.mock.calls[0]![1]).toMatchObject({
+        codec: "hevc",
+        chroma: "420",
+        audio: true,
+        turnServers: expectedServers,
+        relayKbps: 2800,
+      });
+
+      const sent = socket.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+      expect(sent).toContainEqual({ native: { t: "config", turnServers: expectedServers, relayKbps: 2800 } });
+      expect(sent.find((m) => (m.native as { t?: string } | undefined)?.t === "offer")?.native).toMatchObject({
+        t: "offer",
+        offer: "{\"port\":44300}",
+        turnServers: expectedServers,
+        relayKbps: 2800,
+      });
+
+      // Bidirectional trickle candidates
+      const hostCand = "{\"ip\":\"203.0.113.11\",\"port\":49200,\"relayed\":true}";
+      const peerCand = "{\"ip\":\"198.51.100.8\",\"port\":51300,\"relayed\":false}";
+      routes.get(nativeId)?.({ t: "native.candidate", v: nativeId, candidate: hostCand });
+      socket.receive({ t: "native.candidate", candidate: peerCand });
+      await settle();
+
+      const afterCand = socket.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+      expect(afterCand).toContainEqual({ native: { t: "candidate", candidate: hostCand } });
+      expect(nativeEngine.signal).toHaveBeenCalledWith(nativeId, { t: "native.candidate", candidate: peerCand });
+
+      // Helper native.path(relayed=true) forwards to viewer and enforces 180s idle disconnect
+      routes.get(nativeId)?.({ t: "native.path", v: nativeId, relayed: true });
+      const afterPath = socket.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+      expect(afterPath).toContainEqual({ native: { t: "path", relayed: true } });
+
+      await vi.advanceTimersByTimeAsync(190_000);
+      const finalSent = socket.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+      expect(finalSent).toContainEqual({ error: SCREEN_IDLE });
+      expect(socket.readyState).toBe(3);
+      expect(nativeEngine.endNativeVideo).toHaveBeenCalledWith(nativeId);
+    } finally {
+      turnHost.stop();
+    }
   });
 });

@@ -486,6 +486,21 @@ export function NativeMetalStage({
       const detail = (event as CustomEvent<NativeScreenEvent>).detail;
       if (!alive || detail?.id !== id) return;
       if (detail.type === "signal" && detail.message) {
+        if (
+          detail.message.t === "native.path" &&
+          typeof detail.message.relayed === "boolean"
+        ) {
+          const isRelayed = detail.message.relayed;
+          setNativeStatus((prev) => ({
+            ...prev,
+            relayed: isRelayed,
+            ...(isRelayed
+              ? { path: "relay" }
+              : prev.path === "relay"
+                ? { path: "direct" }
+                : {}),
+          }));
+        }
         sendSignal(detail.message);
       } else if (detail.type === "error") {
         fail(
@@ -510,7 +525,14 @@ export function NativeMetalStage({
           cachedNativeDisplayFps = next.displayFps;
           setDisplayFps(next.displayFps);
         }
-        setNativeStatus((prev) => ({ ...prev, ...next }));
+        setNativeStatus((prev) => {
+          const merged: NativeScreenStatus = { ...prev, ...next };
+          if (next.path === undefined && typeof next.relayed === "boolean") {
+            if (next.relayed) merged.path = "relay";
+            else if (prev.path === "relay") merged.path = "direct";
+          }
+          return merged;
+        });
         if (next.live) {
           clearTimeout(connectTimer);
           setRetrying(false);
@@ -617,6 +639,24 @@ export function NativeMetalStage({
                 try {
                   const message = screenSignal(raw);
                   postNativeScreen(id, "signal", { message });
+                  const nativeSignal = message.native as
+                    | { t?: unknown; relayed?: unknown }
+                    | undefined;
+                  if (
+                    nativeSignal?.t === "path" &&
+                    typeof nativeSignal.relayed === "boolean"
+                  ) {
+                    const isRelayed = nativeSignal.relayed;
+                    setNativeStatus((prev) => ({
+                      ...prev,
+                      relayed: isRelayed,
+                      ...(isRelayed
+                        ? { path: "relay" }
+                        : prev.path === "relay"
+                          ? { path: "direct" }
+                          : {}),
+                    }));
+                  }
                   const sess = message.session as
                     | {
                         t?: string;

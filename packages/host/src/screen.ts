@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { promisify } from "node:util";
 import { WebSocketServer, type WebSocket } from "ws";
 import { RpcError, type RelayIceServer, type ScreenMicStatus, type ScreenPrivacyState, type TurnCredentials } from "@linkshell/wire";
-import { closeInputApp, inputApp, InputControl, macAppSupported, NO_APP, videoSignal, type ControlState, type ScreenMatch, type StreamProfile, type VideoConfigured } from "./input.js";
+import { closeInputApp, inputApp, InputControl, macAppSupported, NO_APP, videoSignal, type ControlState, type NativeVideoOffer, type ScreenMatch, type StreamProfile, type VideoConfigured, type VideoSignal } from "./input.js";
 import { buildLinuxCapturePlan, buildX11CaptureArgs, JpegFrameSplitter, listLinuxDisplays, probeLinuxScreen, spawnLinuxCapture } from "./linux-screen.js";
 import { LADDER, Pacer, RELAY_LEVEL, rung } from "./screen-pacer.js";
 import { SCREEN_IDLE, SCREEN_TAKEN, viewerPage } from "./screen-viewer.js";
@@ -295,6 +295,8 @@ interface VideoViewer {
   path(relayed: boolean): void;
   /** The sender saw someone use the picture (its channels, which bypass this host). */
   activity(): void;
+  /** Records that the viewer was already sent `{ native: { t: "off" } }` so fallback won't duplicate it. */
+  nativeOff?(): void;
 }
 
 const RECENT_TOKENS = 4;
@@ -792,6 +794,7 @@ export class ScreenShare {
     diagnostics: boolean,
     codec: "hevc" | undefined,
     chroma: "auto" | "444" | "420" | undefined,
+    turn: boolean,
     viewer: VideoViewer,
   ): Promise<HostVideoSession | "refused" | undefined> {
     if (process.env.LINKSHELL_SCREEN_VIDEO === "off" || process.env.LINKSHELL_NATIVE_TRANSPORT === "off") return undefined;
@@ -814,6 +817,7 @@ export class ScreenShare {
       const status = await nativeEngine.status().catch(() => undefined);
       if (!status?.video || !status.nativeTransport) return undefined;
       if (viewer.closed()) return "refused";
+      const lending = turn ? this.lendRelay() : undefined;
       viewer.claim();
       this.video?.taken();
       const holder = this.holder;
@@ -834,36 +838,81 @@ export class ScreenShare {
         },
       };
       this.video = mine;
+      const relay = await lending;
+      if (viewer.closed() || this.video !== mine) {
+        if (this.video === mine) this.video = undefined;
+        return "refused";
+      }
+      const turnServers = this.servers(relay);
+      const relayKbps = relay?.maxKbps;
+      viewer.tell({
+        native: {
+          t: "config",
+          turnServers,
+          ...(relayKbps ? { relayKbps } : {}),
+        },
+      });
+      const nativeOfferPayload: NativeVideoOffer = {
+        ...offerPayload,
+        ...(turnServers.length ? { turnServers } : {}),
+        ...(relayKbps ? { relayKbps } : {}),
+      };
       let everConnected = false;
       let lastStats = 0;
-      await nativeEngine.offerNativeVideo(id, offerPayload, (message) => {
-        if (this.video !== mine) return;
-        const kind = String(message.t);
-        if (kind === "gone") {
-          this.log("[screen] Windows native UDP transport ended: LinkShell.Media exited");
-          viewer.lost();
-        } else if (kind === "native.state") {
-          const st = String(message.state ?? "");
-          if (st === "connected") {
-            everConnected = true;
-            this.log("[screen] Windows native Rust UDP screen transport connected");
-          }
-          if (st === "failed" && !everConnected) {
-            viewer.tell({ native: { t: "off", reason: typeof message.reason === "string" ? message.reason : "native_failed" } });
-            return;
-          }
-          if (st === "failed" || st === "disconnected") {
+      try {
+        await nativeEngine.offerNativeVideo(id, nativeOfferPayload, (message) => {
+          if (this.video !== mine) return;
+          const kind = String(message.t);
+          if (kind === "gone") {
+            this.log("[screen] Windows native UDP transport ended: LinkShell.Media exited");
             viewer.lost();
-            return;
+          } else if (kind === "native.state") {
+            const st = String(message.state ?? "");
+            if (st === "connected") {
+              everConnected = true;
+              this.log("[screen] Windows native Rust UDP screen transport connected");
+            }
+            if (st === "failed" && !everConnected) {
+              viewer.nativeOff?.();
+              viewer.tell({ native: { t: "off", reason: typeof message.reason === "string" ? message.reason : "native_failed" } });
+              return;
+            }
+            if (st === "failed" || st === "disconnected") {
+              viewer.lost();
+              return;
+            }
+            const { v: _viewer, t: _kind, ...rest } = message;
+            viewer.tell({ native: { ...rest, t: "state" } });
+          } else if (kind === "native.path") {
+            const isRelayed = message.relayed === true;
+            viewer.path(isRelayed);
+            const { v: _viewer, t: _kind, ...rest } = message;
+            viewer.tell({ native: { ...rest, t: "path", relayed: isRelayed } });
+          } else if (kind === "native.activity") {
+            viewer.activity();
+          } else if (kind === "native.candidate" && typeof message.candidate === "string" && message.candidate.length > 0) {
+            const { v: _viewer, t: _kind, ...rest } = message;
+            viewer.tell({ native: { ...rest, t: "candidate" } });
+          } else if (kind === "native.offer") {
+            const { v: _viewer, t: _kind, ...rest } = message;
+            viewer.tell({
+              native: {
+                ...rest,
+                ...(turnServers.length ? { turnServers } : {}),
+                ...(relayKbps ? { relayKbps } : {}),
+                t: "offer",
+              },
+            });
+          } else if (kind === "native.stats" && diagnostics && Date.now() - lastStats >= 5000) {
+            lastStats = Date.now();
+            const { v: _viewer, t: _kind, ...rest } = message;
+            viewer.tell({ native: { ...rest, t: "stats" } });
           }
-          const { v: _viewer, t: _kind, ...rest } = message;
-          viewer.tell({ native: { ...rest, t: "state" } });
-        } else if (kind === "native.offer" || (kind === "native.stats" && diagnostics && Date.now() - lastStats >= 5000)) {
-          if (kind === "native.stats") lastStats = Date.now();
-          const { v: _viewer, t: _kind, ...rest } = message;
-          viewer.tell({ native: { ...rest, t: kind.slice("native.".length) } });
-        }
-      });
+        });
+      } catch (error) {
+        if (this.video === mine) this.video = undefined;
+        throw error;
+      }
       if (viewer.closed() || this.video !== mine) {
         nativeEngine.endNativeVideo(id);
         if (this.video === mine) this.video = undefined;
@@ -896,6 +945,7 @@ export class ScreenShare {
       return "refused";
     }
     if (viewer.closed()) return "refused";
+    const lending = turn ? this.lendRelay() : undefined;
     viewer.claim();
     this.video?.taken();
     const holder = this.holder;
@@ -939,39 +989,86 @@ export class ScreenShare {
       },
     };
     this.video = mine;
+    const relay = await lending;
+    if (viewer.closed() || this.video !== mine) {
+      cleanupStatusWatch();
+      if (this.video === mine) this.video = undefined;
+      return "refused";
+    }
+    const turnServers = this.servers(relay);
+    const relayKbps = relay?.maxKbps;
+    viewer.tell({
+      native: {
+        t: "config",
+        turnServers,
+        ...(relayKbps ? { relayKbps } : {}),
+      },
+    });
+    const nativeOfferPayload: NativeVideoOffer = {
+      ...offerPayload,
+      ...(turnServers.length ? { turnServers } : {}),
+      ...(relayKbps ? { relayKbps } : {}),
+    };
     let everConnected = false;
     let lastStats = 0;
-    await app.offerNativeVideo(id, offerPayload, (message) => {
-      if (this.video !== mine) return;
-      const kind = String(message.t);
-      if (kind === "gone") {
-        cleanupStatusWatch();
-        this.log("[screen] macOS native UDP transport ended: LinkShell.app went");
-        viewer.lost();
-      } else if (kind === "native.state") {
-        const st = String(message.state ?? "");
-        if (st === "connected") {
-          everConnected = true;
-          this.log("[screen] macOS native Rust UDP screen transport connected");
-        }
-        if (st === "failed" && !everConnected) {
-          viewer.tell({ native: { t: "off", reason: typeof message.reason === "string" ? message.reason : "native_failed" } });
-          return;
-        }
-        if (st === "failed" || st === "disconnected") {
+    try {
+      await app.offerNativeVideo(id, nativeOfferPayload, (message) => {
+        if (this.video !== mine) return;
+        const kind = String(message.t);
+        if (kind === "gone") {
+          cleanupStatusWatch();
+          this.log("[screen] macOS native UDP transport ended: LinkShell.app went");
           viewer.lost();
-          return;
+        } else if (kind === "native.state") {
+          const st = String(message.state ?? "");
+          if (st === "connected") {
+            everConnected = true;
+            this.log("[screen] macOS native Rust UDP screen transport connected");
+          }
+          if (st === "failed" && !everConnected) {
+            viewer.nativeOff?.();
+            viewer.tell({ native: { t: "off", reason: typeof message.reason === "string" ? message.reason : "native_failed" } });
+            return;
+          }
+          if (st === "failed" || st === "disconnected") {
+            viewer.lost();
+            return;
+          }
+          const { v: _viewer, t: _kind, ...rest } = message;
+          viewer.tell({ native: { ...rest, t: "state" } });
+        } else if (kind === "native.path") {
+          const isRelayed = message.relayed === true;
+          viewer.path(isRelayed);
+          const { v: _viewer, t: _kind, ...rest } = message;
+          viewer.tell({ native: { ...rest, t: "path", relayed: isRelayed } });
+        } else if (kind === "native.activity") {
+          viewer.activity();
+        } else if (kind === "native.candidate" && typeof message.candidate === "string" && message.candidate.length > 0) {
+          const { v: _viewer, t: _kind, ...rest } = message;
+          viewer.tell({ native: { ...rest, t: "candidate" } });
+        } else if (kind === "mic.status") {
+          viewer.tell({ mic: normalizeMicStatus(message) });
+        } else if (kind === "native.offer") {
+          const { v: _viewer, t: _kind, ...rest } = message;
+          viewer.tell({
+            native: {
+              ...rest,
+              ...(turnServers.length ? { turnServers } : {}),
+              ...(relayKbps ? { relayKbps } : {}),
+              t: "offer",
+            },
+          });
+        } else if (kind === "native.stats" && diagnostics && Date.now() - lastStats >= 5000) {
+          lastStats = Date.now();
+          const { v: _viewer, t: _kind, ...rest } = message;
+          viewer.tell({ native: { ...rest, t: "stats" } });
         }
-        const { v: _viewer, t: _kind, ...rest } = message;
-        viewer.tell({ native: { ...rest, t: "state" } });
-      } else if (kind === "mic.status") {
-        viewer.tell({ mic: normalizeMicStatus(message) });
-      } else if (kind === "native.offer" || (kind === "native.stats" && diagnostics && Date.now() - lastStats >= 5000)) {
-        if (kind === "native.stats") lastStats = Date.now();
-        const { v: _viewer, t: _kind, ...rest } = message;
-        viewer.tell({ native: { ...rest, t: kind.slice("native.".length) } });
-      }
-    });
+      });
+    } catch (error) {
+      cleanupStatusWatch();
+      if (this.video === mine) this.video = undefined;
+      throw error;
+    }
     if (viewer.closed() || this.video !== mine) {
       cleanupStatusWatch();
       app.endNativeVideo(id);
@@ -1277,6 +1374,10 @@ export class ScreenShare {
     let captureGeneration = 0;
     let video: HostVideoSession | undefined;
     let nativeFallbackRequested = false;
+    let nativeOffSent = false;
+    let nativeOpening = false;
+    const pendingNativeSignals: VideoSignal[] = [];
+    let pendingNativeRelayed: boolean | undefined;
     let signals: Promise<void> = Promise.resolve();
     const windows = process.platform === "win32";
     const best = relayed ? windows ? 1 : RELAY_LEVEL : 0;
@@ -1299,6 +1400,14 @@ export class ScreenShare {
     let usedAt = Date.now();
     let videoRelayed = false;
     const used = () => { usedAt = Date.now(); };
+    const updateVideoPath = (through: boolean, transport: "native" | "rtc" = video?.native ? "native" : "rtc") => {
+      if (through === videoRelayed) return;
+      videoRelayed = through;
+      if (through) used();
+      const limit = idleMs ? `it is ended after ${Math.round(idleMs / 1000)} s unused` : "the idle limit is off";
+      const label = transport === "native" ? "native UDP stream" : "video track";
+      this.log(`[screen] the ${label} ${through ? `goes through a TURN relay: ${limit}` : "no longer goes through a relay"}`);
+    };
     const costsRelay = () => (video ? videoRelayed : initialized && relayed);
     const idleCheck = idleMs ? setInterval(() => {
       if (!live() || desired.paused || !costsRelay() || Date.now() - usedAt < idleMs) return;
@@ -1385,6 +1494,7 @@ export class ScreenShare {
       if (!video) return;
       const ended = video;
       video = undefined;
+      videoRelayed = false;
       if (nativeControlStop) {
         nativeControlStop();
         nativeControlStop = undefined;
@@ -1627,6 +1737,10 @@ export class ScreenShare {
       if (!live()) return;
       claim();
       tell({ rtc: { t: "off", reason } });
+      if (wantsNative && !nativeOffSent) {
+        nativeOffSent = true;
+        tell({ native: { t: "off", reason: "native_unavailable" } });
+      }
       tell({ mic: UNSUPPORTED_MIC_STATUS });
       canConfigure = !!shown?.w && !!shown?.h;
       initialized = true;
@@ -1722,15 +1836,28 @@ export class ScreenShare {
       } else if (kind === "keyframe") {
         const now = Date.now();
         if (!desired.paused && !configuring && running?.key && now - askedForKey >= 500) { askedForKey = now; running.key(); }
-      } else if (kind === "native.answer") {
+      } else if (kind === "native.answer" || kind === "native.candidate") {
         const signal = videoSignal.safeParse(message);
-        if (!signal.success || signal.data.t !== "native.answer") return;
+        if (!signal.success || (signal.data.t !== "native.answer" && signal.data.t !== "native.candidate")) return;
         const data = signal.data;
-        signals = signals.then(() => {
-          const target = video;
-          if (!target || !target.native || !live()) return;
-          target.signal(data);
-        }).catch(() => {});
+        if (nativeOpening && !video) {
+          if (pendingNativeSignals.length < 64) pendingNativeSignals.push(data);
+        } else {
+          signals = signals.then(() => {
+            const target = video;
+            if (!target || !target.native || !live()) return;
+            target.signal(data);
+          }).catch(() => {});
+        }
+      } else if (kind === "native.path") {
+        const relayedNow = (message as { relayed?: unknown }).relayed;
+        if (typeof relayedNow === "boolean") {
+          if (video?.native) {
+            updateVideoPath(relayedNow, "native");
+          } else if (nativeOpening) {
+            pendingNativeRelayed = relayedNow;
+          }
+        }
       } else if (kind === "native.fallback") {
         const reason = typeof (message as { reason?: unknown }).reason === "string" ? (message as { reason: string }).reason.slice(0, 120) : "client_requested";
         this.log(`[screen] native UDP falling back to WebRTC on same socket (${reason})`);
@@ -1814,12 +1941,7 @@ export class ScreenShare {
         match, ...(desiredAudio ? { audio: true } : {}), closed: () => !live(), claim, tell,
         refuse: (message) => { tell({ error: message }); dispose(); ws.close(); },
         lost: () => { if (video) fallBack("transport_disconnected"); else lostWhileOpening = true; },
-        path: (through) => {
-          if (through === videoRelayed) return;
-          videoRelayed = through;
-          const limit = idleMs ? `it is ended after ${Math.round(idleMs / 1000)} s unused` : "the idle limit is off";
-          this.log(`[screen] the video track ${through ? `goes through a TURN relay: ${limit}` : "no longer goes through a relay"}`);
-        },
+        path: (through) => updateVideoPath(through, "rtc"),
         activity: used,
         input: message => {
           used();
@@ -1856,7 +1978,8 @@ export class ScreenShare {
     if (wantsVideo) {
       if (wantsNative) {
         let lostWhileOpening = false;
-        void this.offerNativeVideo(shown?.screen ?? 0, width, maxFps, diagnostics, codec, chroma, {
+        nativeOpening = true;
+        void this.offerNativeVideo(shown?.screen ?? 0, width, maxFps, diagnostics, codec, chroma, turn, {
           match, ...(audio ? { audio: true } : {}), closed: () => !live(), claim, tell,
           refuse: (message) => { tell({ error: message }); dispose(); ws.close(); },
           lost: () => {
@@ -1867,10 +1990,15 @@ export class ScreenShare {
               lostWhileOpening = true;
             }
           },
-          path: () => {},
+          path: (through) => updateVideoPath(through, "native"),
           activity: used,
           input: () => {},
+          nativeOff: () => { nativeOffSent = true; },
         }).then((offered) => {
+          nativeOpening = false;
+          const queuedSignals = pendingNativeSignals.splice(0);
+          const queuedRelayed = pendingNativeRelayed;
+          pendingNativeRelayed = undefined;
           if (offered === "refused") return;
           if (!live()) { offered?.end(); return; }
           if (!offered) { startWebRtcOffer(false); return; }
@@ -1879,6 +2007,14 @@ export class ScreenShare {
             endVideo();
             startWebRtcOffer(true);
             return;
+          }
+          if (queuedRelayed !== undefined) updateVideoPath(queuedRelayed, "native");
+          for (const queued of queuedSignals) {
+            signals = signals.then(() => {
+              const target = video;
+              if (!target || !target.native || !live()) return;
+              target.signal(queued);
+            }).catch(() => {});
           }
           if (!desired.paused && desiredAudio !== audio) video.setAudio?.(desiredAudio);
           if (video.setMic) {
@@ -1897,6 +2033,9 @@ export class ScreenShare {
           if (pending) void drain();
           else { inputEnabled = true; void startControl(); }
         }).catch(() => {
+          nativeOpening = false;
+          pendingNativeSignals.length = 0;
+          pendingNativeRelayed = undefined;
           if (live()) startWebRtcOffer(false);
         });
       } else {
