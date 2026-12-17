@@ -976,11 +976,14 @@ final class NativeTransportTests: XCTestCase {
     func encodeSync(_ comp: VideoCompressor, _ buf: CVPixelBuffer, idx: Int64, key: Bool, acked: [UInt64] = [], label: String) throws -> VideoCompressor.Frame {
       let exp = expectation(description: "enc-\(label)")
       var resOut: Result<VideoCompressor.Frame?, VideoCompressor.Failure>?
+      var holdActiveInCallback = true
       comp.encode(buf, at: CMTime(value: idx, timescale: 60), key: key, refresh: false, acknowledged: acked) { res in
+        holdActiveInCallback = comp.hasActiveQpHold
         resOut = res
         exp.fulfill()
       }
       wait(for: [exp], timeout: 5.0)
+      XCTAssertFalse(holdActiveInCallback, "\(label): hasActiveQpHold must already be false before done() runs")
       switch resOut {
       case .success(let f?):
         return f

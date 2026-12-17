@@ -470,15 +470,20 @@ final class VideoCompressor {
       if !validAcked.isEmpty { properties[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens] = validAcked.map { NSNumber(value: $0) } }
     }
     let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: time, duration: .invalid, frameProperties: properties as CFDictionary, infoFlagsOut: nil) { [weak self] status, flags, sample in
-      defer {
-        if heldQuantizer {
-          self?.state.withLock { state in
-            if state.qpHoldInFlight > 0 { state.qpHoldInFlight -= 1 }
-          }
+      let finishQpHold = {
+        guard heldQuantizer else { return }
+        self?.state.withLock { state in
+          if state.qpHoldInFlight > 0 { state.qpHoldInFlight -= 1 }
         }
       }
-      if status != noErr { return done(.failure(Failure(what: "a frame could not be encoded", status: status))) }
-      guard let self, let sample, !flags.contains(.frameDropped) else { return done(.success(nil)) }
+      if status != noErr {
+        finishQpHold()
+        return done(.failure(Failure(what: "a frame could not be encoded", status: status)))
+      }
+      guard let self, let sample, !flags.contains(.frameDropped) else {
+        finishQpHold()
+        return done(.success(nil))
+      }
       let isKey = AnnexB.isKey(sample)
       let attachments = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]])?.first
       let avgQp = (attachments?["EncodedFrameAvgQP" as CFString] as? NSNumber)?.intValue
@@ -507,6 +512,10 @@ final class VideoCompressor {
           }
         }
       }
+      // Decrement `qpHoldInFlight` strictly BEFORE invoking `done(...)` so a coalesced P-frame
+      // dispatched onto `encodeQueue` inside `done` immediately observes `qpHoldInFlight == 0`
+      // and releases the held QP bounds before entering VideoToolbox.
+      finishQpHold()
       // Only mark `ltrRefresh` when VT genuinely ran `ForceLTRRefresh` against a verified
       // acknowledged LTR anchor in this GOP and emitted a non-IDR refresh frame.
       let isLtrRefresh = effectiveRefresh && !isKey && self.longTermReferences
