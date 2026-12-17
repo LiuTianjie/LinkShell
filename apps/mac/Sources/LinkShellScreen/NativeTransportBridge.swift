@@ -269,6 +269,11 @@ public enum NativeCompactInput {
     return out
   }
 
+  public static func encodeScrollDelta(_ pixels: Double) -> Int16 {
+    guard pixels.isFinite else { return 0 }
+    return Int16(clamping: Int((pixels * 10.0).rounded()))
+  }
+
   /// Packs a reliable input command dictionary into `(kind, compactBinaryPayload)`.
   public static func pack(command: [String: Any]) -> (kind: UInt8, payload: Data)? {
     guard let kind = command["t"] as? String else { return nil }
@@ -280,6 +285,17 @@ public enum NativeCompactInput {
       let clicks = UInt8(clamping: (command["n"] as? NSNumber)?.intValue ?? 1)
       let mods = encodeModifiers(command["m"] as? [String])
       let k = UInt8(kind == "down" ? LS_INPUT_MOUSE_DOWN.rawValue : LS_INPUT_MOUSE_UP.rawValue)
+      if let x = (command["x"] as? NSNumber)?.doubleValue,
+         let y = (command["y"] as? NSNumber)?.doubleValue,
+         x.isFinite, y.isFinite {
+        let xu = encodeNormalized(x)
+        let yu = encodeNormalized(y)
+        return (k, Data([
+          bCode, clicks, mods,
+          UInt8(truncatingIfNeeded: xu >> 8), UInt8(truncatingIfNeeded: xu),
+          UInt8(truncatingIfNeeded: yu >> 8), UInt8(truncatingIfNeeded: yu),
+        ]))
+      }
       return (k, Data([bCode, clicks, mods]))
     case "scroll":
       guard let dx = (command["dx"] as? NSNumber)?.doubleValue,
@@ -342,6 +358,12 @@ public enum NativeCompactInput {
       ]
       let mods = decodeModifiers(bytes[2])
       if !mods.isEmpty { cmd["m"] = mods }
+      if bytes.count >= 7 {
+        let xu = (UInt16(bytes[3]) << 8) | UInt16(bytes[4])
+        let yu = (UInt16(bytes[5]) << 8) | UInt16(bytes[6])
+        cmd["x"] = decodeNormalized(xu)
+        cmd["y"] = decodeNormalized(yu)
+      }
       return cmd
     case Int32(LS_INPUT_SCROLL.rawValue):
       guard bytes.count >= 5 else { return nil }

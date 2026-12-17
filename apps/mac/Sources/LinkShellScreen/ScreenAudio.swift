@@ -86,7 +86,14 @@ private enum ScreenAudioFormats {
     interleaved: false
   )!
 
-  static func makeOpusFormat() -> AVAudioFormat? {
+  static let canonicalMonoPCM: AVAudioFormat = AVAudioFormat(
+    commonFormat: .pcmFormatFloat32,
+    sampleRate: Double(ScreenAudioConstants.sampleRate),
+    channels: AVAudioChannelCount(ScreenAudioConstants.micChannels),
+    interleaved: false
+  )!
+
+  static func makeOpusFormat(channels: Int = ScreenAudioConstants.channels) -> AVAudioFormat? {
     var asbd = AudioStreamBasicDescription(
       mSampleRate: Double(ScreenAudioConstants.sampleRate),
       mFormatID: kAudioFormatOpus,
@@ -94,7 +101,7 @@ private enum ScreenAudioFormats {
       mBytesPerPacket: 0,
       mFramesPerPacket: UInt32(ScreenAudioConstants.frameSamples),
       mBytesPerFrame: 0,
-      mChannelsPerFrame: UInt32(ScreenAudioConstants.channels),
+      mChannelsPerFrame: UInt32(channels),
       mBitsPerChannel: 0,
       mReserved: 0
     )
@@ -336,22 +343,83 @@ public final class ScreenAudioEncoder {
   }
 }
 
-/// Decodes incoming `ScreenAudioPacket` frames (`Opus` or `PCM16`) and plays low-latency stereo
-/// 48kHz audio via `AVAudioEngine` + `AVAudioPlayerNode`.
+/// Adaptive 20-40 ms audio jitter & drift controller: avoids 160 ms queue bloat and hard
+/// `AVAudioPlayerNode.stop()` clicks by gently time-compressing frames on mild drift and
+/// smoothly dropping+fading burst excess.
+public struct ScreenAudioJitterPolicy {
+  public enum Decision: Equatable {
+    case play
+    case compress(Int)
+    case drop
+    case flushAndPlay
+  }
+
+  public private(set) var jitterMs: Double = 0
+  private var lastTransitMs: Double?
+
+  public init() {}
+
+  public var targetBuffers: Int { jitterMs < 6.0 ? 1 : 2 }
+  public var softCeilingBuffers: Int { targetBuffers + 1 }
+  public var hardCeilingBuffers: Int { targetBuffers + 2 }
+  public static let panicFlushBuffers = 6
+
+  public mutating func reset() {
+    jitterMs = 0
+    lastTransitMs = nil
+  }
+
+  public mutating func decide(
+    packetTimestampMs: UInt32,
+    arrivalMs: Double,
+    queuedBuffers: Int,
+    frameLength: Int
+  ) -> Decision {
+    let transit = arrivalMs - Double(packetTimestampMs)
+    if let prev = lastTransitMs {
+      let delta = abs(transit - prev)
+      if delta < 500.0 {
+        jitterMs += (delta - jitterMs) / 16.0
+      }
+    }
+    lastTransitMs = transit
+
+    if queuedBuffers >= Self.panicFlushBuffers {
+      return .flushAndPlay
+    }
+    if queuedBuffers >= hardCeilingBuffers {
+      return .drop
+    }
+    if queuedBuffers >= softCeilingBuffers, frameLength >= 256 {
+      let shave = min(72, max(16, frameLength / 13))
+      return .compress(frameLength - shave)
+    }
+    return .play
+  }
+}
+
+/// Decodes incoming `ScreenAudioPacket` frames (`Opus` or `PCM16`, stereo or mono) and plays
+/// low-latency stereo 48kHz audio via `AVAudioEngine` + `AVAudioPlayerNode` with a 20-40ms
+/// adaptive jitter target and smooth drift/fade transitions.
 public final class ScreenAudioPlayer {
-  private static let maxQueuedBuffers = 8
+  private static let fadeSamples = 144 // 3 ms @ 48 kHz
 
   private let queue = DispatchQueue(label: "com.bd.linkshell.audio.player", qos: .userInteractive)
   private let pendingLock = NSLock()
   private let canonicalFormat = ScreenAudioFormats.canonicalPCM
-  private let opusFormat = ScreenAudioFormats.makeOpusFormat()
+  private let canonicalMonoFormat = ScreenAudioFormats.canonicalMonoPCM
+  private let opusFormat = ScreenAudioFormats.makeOpusFormat(channels: ScreenAudioConstants.channels)
+  private let opusMonoFormat = ScreenAudioFormats.makeOpusFormat(channels: ScreenAudioConstants.micChannels)
   private let outputEnabled: Bool
 
   private var opusDecoder: AVAudioConverter?
+  private var opusMonoDecoder: AVAudioConverter?
   private var engine: AVAudioEngine?
   private var playerNode: AVAudioPlayerNode?
   private var configObserver: NSObjectProtocol?
+  private var jitterPolicy = ScreenAudioJitterPolicy()
   private var pendingBuffers = 0
+  private var fadeInNext = true
   private var playbackGeneration: UInt64 = 0
   private var muted: Bool
   private var stopped = false
@@ -381,8 +449,12 @@ public final class ScreenAudioPlayer {
         self.flushPlayback()
         self.playerNode?.volume = 0
         self.opusDecoder?.reset()
+        self.opusMonoDecoder?.reset()
+        self.jitterPolicy.reset()
+        self.fadeInNext = true
       } else {
         self.playerNode?.volume = 1
+        self.fadeInNext = true
         _ = self.ensureStartedIfNeeded()
       }
     }
@@ -407,27 +479,64 @@ public final class ScreenAudioPlayer {
           packet.payload.count <= ScreenAudioConstants.maxPacketBytes else {
       return nil
     }
+    return decodeParsedPacket(packet)
+  }
+
+  private func decodeParsedPacket(_ packet: ScreenAudioPacket) -> AVAudioPCMBuffer? {
     switch packet.codec {
     case .pcm16:
       return decodePCM16(packet.payload)
     case .opus:
       return decodeOpus(packet.payload)
-    case .opusMono, .pcm16Mono:
-      return nil
+    case .pcm16Mono:
+      return decodePCM16Mono(packet.payload)
+    case .opusMono:
+      return decodeOpusMono(packet.payload)
     }
   }
 
   private func handlePacket(_ data: Data) {
     guard !stopped, !isMuted else { return }
-    guard let pcmBuffer = decodePacket(data), pcmBuffer.frameLength > 0 else { return }
+    guard let packet = ScreenAudioPacket.decode(data),
+          !packet.payload.isEmpty,
+          packet.payload.count <= ScreenAudioConstants.maxPacketBytes,
+          let decoded = decodeParsedPacket(packet),
+          decoded.frameLength > 0 else { return }
     guard outputEnabled else { return }
     guard ensureStartedIfNeeded(), let playerNode else { return }
 
     pendingLock.lock()
     let queued = pendingBuffers
     pendingLock.unlock()
-    if queued >= Self.maxQueuedBuffers {
+
+    let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+    let decision = jitterPolicy.decide(
+      packetTimestampMs: packet.timestampMs,
+      arrivalMs: nowMs,
+      queuedBuffers: queued,
+      frameLength: Int(decoded.frameLength)
+    )
+
+    var bufferToPlay = decoded
+    switch decision {
+    case .drop:
+      // Shed burst excess without stopping `AVAudioPlayerNode` (zero hard-flush click).
+      fadeInNext = true
+      return
+    case .flushAndPlay:
       flushPlayback()
+      fadeInNext = true
+    case .compress(let targetFrames):
+      if let trimmed = Self.resampleTrim(decoded, targetFrames: targetFrames, format: canonicalFormat) {
+        bufferToPlay = trimmed
+      }
+    case .play:
+      break
+    }
+
+    if fadeInNext || queued == 0 {
+      Self.applyFadeIn(bufferToPlay, samples: Self.fadeSamples)
+      fadeInNext = false
     }
 
     pendingLock.lock()
@@ -435,7 +544,7 @@ public final class ScreenAudioPlayer {
     let generation = playbackGeneration
     pendingLock.unlock()
 
-    playerNode.scheduleBuffer(pcmBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+    playerNode.scheduleBuffer(bufferToPlay, completionCallbackType: .dataPlayedBack) { [weak self] _ in
       guard let self else { return }
       self.pendingLock.lock()
       if self.playbackGeneration == generation, self.pendingBuffers > 0 {
@@ -446,6 +555,43 @@ public final class ScreenAudioPlayer {
     if !playerNode.isPlaying {
       playerNode.play()
     }
+  }
+
+  private static func applyFadeIn(_ buffer: AVAudioPCMBuffer, samples: Int) {
+    let count = min(samples, Int(buffer.frameLength))
+    guard count > 1, let channels = buffer.floatChannelData else { return }
+    let channelCount = Int(buffer.format.channelCount)
+    let denom = Float(count - 1)
+    for i in 0..<count {
+      let gain = 0.5 * (1.0 - cos(.pi * Float(i) / denom))
+      for ch in 0..<channelCount {
+        channels[ch][i] *= gain
+      }
+    }
+  }
+
+  private static func resampleTrim(_ input: AVAudioPCMBuffer, targetFrames: Int, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+    let srcCount = Int(input.frameLength)
+    guard srcCount > 2, targetFrames > 1, targetFrames < srcCount,
+          let src = input.floatChannelData,
+          let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(targetFrames)),
+          let dst = output.floatChannelData else {
+      return nil
+    }
+    output.frameLength = AVAudioFrameCount(targetFrames)
+    let channelCount = min(Int(input.format.channelCount), Int(format.channelCount))
+    let step = Float(srcCount - 1) / Float(targetFrames - 1)
+    for i in 0..<targetFrames {
+      let pos = Float(i) * step
+      let idx = min(srcCount - 2, Int(pos))
+      let frac = pos - Float(idx)
+      for ch in 0..<channelCount {
+        let a = src[ch][idx]
+        let b = src[ch][idx + 1]
+        dst[ch][i] = a + (b - a) * frac
+      }
+    }
+    return output
   }
 
   private func decodePCM16(_ payload: Data) -> AVAudioPCMBuffer? {
@@ -464,6 +610,26 @@ public final class ScreenAudioPlayer {
         let right = Int16(littleEndian: samples[i * 2 + 1])
         dst[0][i] = Float(left) / 32768.0
         dst[1][i] = Float(right) / 32768.0
+      }
+    }
+    return buffer
+  }
+
+  private func decodePCM16Mono(_ payload: Data) -> AVAudioPCMBuffer? {
+    let bytesPerFrame = ScreenAudioConstants.micChannels * MemoryLayout<Int16>.size
+    guard payload.count >= bytesPerFrame, payload.count % bytesPerFrame == 0 else { return nil }
+    let frameCount = payload.count / bytesPerFrame
+    guard let buffer = AVAudioPCMBuffer(pcmFormat: canonicalFormat, frameCapacity: AVAudioFrameCount(frameCount)),
+          let dst = buffer.floatChannelData else {
+      return nil
+    }
+    buffer.frameLength = AVAudioFrameCount(frameCount)
+    payload.withUnsafeBytes { raw in
+      let samples = raw.bindMemory(to: Int16.self)
+      for i in 0..<frameCount {
+        let sample = Float(Int16(littleEndian: samples[i])) / 32768.0
+        dst[0][i] = sample
+        dst[1][i] = sample
       }
     }
     return buffer
@@ -509,6 +675,55 @@ public final class ScreenAudioPlayer {
     }
     guard err == nil, status == .haveData || status == .inputRanDry, output.frameLength > 0 else { return nil }
     return output
+  }
+
+  private func decodeOpusMono(_ payload: Data) -> AVAudioPCMBuffer? {
+    guard let opusMonoFormat else { return nil }
+    if opusMonoDecoder == nil {
+      opusMonoDecoder = AVAudioConverter(from: opusMonoFormat, to: canonicalMonoFormat)
+    }
+    guard let opusMonoDecoder else { return nil }
+
+    let compressed = AVAudioCompressedBuffer(
+      format: opusMonoFormat,
+      packetCapacity: 1,
+      maximumPacketSize: max(4096, payload.count)
+    )
+    payload.withUnsafeBytes { raw in
+      if let base = raw.baseAddress {
+        memcpy(compressed.data, base, payload.count)
+      }
+    }
+    compressed.byteLength = UInt32(payload.count)
+    compressed.packetCount = 1
+    compressed.packetDescriptions?[0] = AudioStreamPacketDescription(
+      mStartOffset: 0,
+      mVariableFramesInPacket: 0,
+      mDataByteSize: UInt32(payload.count)
+    )
+
+    guard let monoOut = AVAudioPCMBuffer(pcmFormat: canonicalMonoFormat, frameCapacity: 2880) else { return nil }
+    var err: NSError?
+    var provided = false
+    let status = opusMonoDecoder.convert(to: monoOut, error: &err) { _, outStatus in
+      if provided {
+        outStatus.pointee = .noDataNow
+        return nil
+      }
+      provided = true
+      outStatus.pointee = .haveData
+      return compressed
+    }
+    guard err == nil, status == .haveData || status == .inputRanDry,
+          monoOut.frameLength > 0,
+          let monoSrc = monoOut.floatChannelData,
+          let stereo = AVAudioPCMBuffer(pcmFormat: canonicalFormat, frameCapacity: monoOut.frameLength),
+          let dst = stereo.floatChannelData else { return nil }
+    let n = Int(monoOut.frameLength)
+    stereo.frameLength = monoOut.frameLength
+    dst[0].update(from: monoSrc[0], count: n)
+    dst[1].update(from: monoSrc[0], count: n)
+    return stereo
   }
 
   private func ensureStartedIfNeeded() -> Bool {
@@ -593,5 +808,6 @@ public final class ScreenAudioPlayer {
     playerNode = nil
     engine = nil
     opusDecoder = nil
+    opusMonoDecoder = nil
   }
 }

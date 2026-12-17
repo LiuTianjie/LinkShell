@@ -179,8 +179,8 @@ private final class NativeScreenRelay {
       return
     }
     // Thread-safe mailbox: never schedule frames on the Electron/AppKit main thread.
-    // Immediate mode submits on the dedicated Metal render thread with displaySyncEnabled = false
-    // (0 ms VSync wait, tear-free via WindowServer); smooth mode uses CAMetalDisplayLink VSync pacing.
+    // On macOS 14+, both paths present through `CAMetalDisplayLink` (`preferredFrameLatency = 1`,
+    // triple-buffered) for locked ProMotion 120/144 Hz cadence without WindowServer judder.
     if !smooth {
       sink.receiveImmediate(picture)
     } else {
@@ -408,7 +408,7 @@ final class NativeScreen: NSObject {
     rect: CGRect,
     holes: [DesktopScreenHole] = [],
     overlayOpen: Bool = false,
-    smooth: Bool = false,
+    smooth: Bool = true,
     preferH264: Bool = false,
     fullScreen: Bool = false,
     audioMuted: Bool = false,
@@ -436,7 +436,12 @@ final class NativeScreen: NSObject {
     host.addSubview(clip, positioned: .above, relativeTo: nil)
 
     // Wire in-process native direct receiver & audio player immediately (0 ms startup, zero child process).
-    let receiver = NativeDirectReceiver(frameSink: surface.frameSink, smooth: smooth, preferH264: preferH264)
+    let receiver = NativeDirectReceiver(
+      frameSink: surface.frameSink,
+      smooth: smooth,
+      preferH264: preferH264,
+      audioMuted: audioMuted
+    )
     let player = ScreenAudioPlayer(muted: audioMuted)
     self.directReceiver = receiver
     self.audioPlayer = player
@@ -470,6 +475,11 @@ final class NativeScreen: NSObject {
     }
     receiver.onAudioPacket = { [weak player] packet in
       player?.enqueue(packet)
+    }
+    receiver.onWarmFallbackNeeded = { [helperPath] in
+      DispatchQueue.global(qos: .utility).async {
+        WarmDesktopMedia.warm(helper: helperPath)
+      }
     }
     receiver.onFallbackToWebRTC = { [weak self] reason in
       DispatchQueue.main.async { [weak self] in
@@ -775,6 +785,7 @@ final class NativeScreen: NSObject {
         else if pending.count < 128 { pending.append(value) }
       } else {
         audioPlayer?.setMuted(wantedAudioMuted)
+        directReceiver?.setAudioMuted(wantedAudioMuted)
       }
     case "signal":
       guard let message = value["message"] as? [String: Any], DesktopMediaIPC.data(message) != nil else { return }

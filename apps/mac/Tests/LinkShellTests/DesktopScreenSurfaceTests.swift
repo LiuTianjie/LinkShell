@@ -95,14 +95,16 @@ final class DesktopScreenSurfaceTests: XCTestCase {
     XCTAssertEqual(DesktopScreenInput.textCommands("\n\n").map(commandDescription), ["key:return", "key:return"])
   }
 
-  func testUnicodeTextIsSplitAtTheWireUTF16LimitWithoutLosingScalars() throws {
-    let text = String(repeating: "中", count: 3999) + "😀" + String(repeating: "👩🏽‍💻", count: 550)
+  func testUnicodeTextIsSplitAt768ByteUTF8LimitWithoutLosingScalars() throws {
+    let text = String(repeating: "中", count: 600) + "😀" + String(repeating: "👩🏽‍💻", count: 120)
     let commands = DesktopScreenInput.textCommands(text)
-    XCTAssertGreaterThan(commands.count, 1)
+    XCTAssertGreaterThan(commands.count, 3)
     let pieces = try commands.map { command -> String in
       XCTAssertEqual(command["t"] as? String, "text")
       let piece = try XCTUnwrap(command["s"] as? String)
-      XCTAssertTrue((1...4000).contains(piece.utf16.count))
+      XCTAssertTrue((1...DesktopScreenInput.maxTextChunkUTF8Bytes).contains(piece.utf8.count),
+        "Chunk exceeded 768 UTF-8 bytes: \(piece.utf8.count)")
+      XCTAssertNotNil(NativeCompactInput.pack(command: command), "Every text chunk must fit NativeCompactInput 800B wire cap")
       XCTAssertNotNil(InputEvent(json: try JSONSerialization.data(withJSONObject: command)))
       return piece
     }
@@ -111,17 +113,20 @@ final class DesktopScreenSurfaceTests: XCTestCase {
   }
 
   func testExactTextLimitDoesNotEmitAnEmptyTrailingCommand() {
-    let text = String(repeating: "😀", count: 2000)
+    // 192 four-byte emoji = exact 768 UTF-8 bytes -> single command, no trailing empty command.
+    let text = String(repeating: "😀", count: 192)
+    XCTAssertEqual(text.utf8.count, DesktopScreenInput.maxTextChunkUTF8Bytes)
     XCTAssertEqual(DesktopScreenInput.textCommands(text).map(commandDescription), ["text:" + text])
   }
 
-  func testSingleLargeGraphemeStillRespectsTheTextCommandLimit() throws {
-    let text = "a" + String(repeating: "\u{0301}", count: 8000)
+  func testSingleLargeGraphemeStillRespectsThe768ByteUTF8TextCommandLimit() throws {
+    let text = "a" + String(repeating: "\u{0301}", count: 1200)
     XCTAssertEqual(text.count, 1, "An extended grapheme can exceed the entire wire payload limit")
     let commands = DesktopScreenInput.textCommands(text)
     let pieces = try commands.map { command -> String in
       let piece = try XCTUnwrap(command["s"] as? String)
-      XCTAssertTrue((1...4000).contains(piece.utf16.count))
+      XCTAssertTrue((1...DesktopScreenInput.maxTextChunkUTF8Bytes).contains(piece.utf8.count))
+      XCTAssertNotNil(NativeCompactInput.pack(command: command))
       XCTAssertNotNil(InputEvent(json: try JSONSerialization.data(withJSONObject: command)))
       return piece
     }
@@ -846,7 +851,7 @@ final class DesktopScreenSurfaceTests: XCTestCase {
   }
 
   @MainActor
-  func testImmediateZeroVsyncPresentationModeTogglesCleanlyWithSmoothDisplayLink() throws {
+  func testProMotionMetalDisplayLinkStaysActiveWithTripleBufferingAcrossSmoothToggles() throws {
     var pixelBuffer: CVPixelBuffer?
     let attrs: [String: Any] = [
       kCVPixelBufferIOSurfacePropertiesKey as String: [:],
@@ -879,31 +884,34 @@ final class DesktopScreenSurfaceTests: XCTestCase {
     window.contentView = surface
     surface.layoutSubtreeIfNeeded()
 
-    // Switch to zero-VSync immediate mode before presenting frames.
+    let metalLayer = try XCTUnwrap(surface.subviews.compactMap { $0.layer as? CAMetalLayer }.first)
+    XCTAssertEqual(metalLayer.maximumDrawableCount, 3, "ProMotion presentation requires triple-buffered swapchain")
+    XCTAssertTrue(metalLayer.displaySyncEnabled, "CAMetalDisplayLink presentation must always keep displaySyncEnabled = true")
+
+    // Low-latency pacing toggle must keep CAMetalDisplayLink active (never revert to displaySyncEnabled = false).
     surface.setSmooth(false)
-    let presented = expectation(description: "immediate mode first frame")
+    let presented = expectation(description: "low-latency display-link first frame")
     surface.onFirstFrame = { presented.fulfill() }
     surface.setActive(true)
     surface.receiveImmediate(makeFrame())
     wait(for: [presented], timeout: 3.0)
 
-    let metalLayer = try XCTUnwrap(surface.subviews.compactMap { $0.layer as? CAMetalLayer }.first)
-    XCTAssertFalse(metalLayer.displaySyncEnabled, "Immediate mode must disable VSync gating for minimum latency")
+    XCTAssertTrue(metalLayer.displaySyncEnabled, "macOS 14+ must keep CAMetalDisplayLink and displaySyncEnabled active even when smooth == false")
 
-    // Live toggle immediate -> smooth -> immediate across resize must stay clean with zero failures.
+    // Live toggle false -> true -> false across resize must stay clean with zero failures.
     surface.setSmooth(true)
-    XCTAssertTrue(metalLayer.displaySyncEnabled, "Smooth mode must re-enable VSync gating")
+    XCTAssertTrue(metalLayer.displaySyncEnabled)
     surface.receive(makeFrame())
     RunLoop.main.run(until: Date().addingTimeInterval(0.02))
 
     surface.setSmooth(false)
-    XCTAssertFalse(metalLayer.displaySyncEnabled)
+    XCTAssertTrue(metalLayer.displaySyncEnabled)
     surface.frame = CGRect(x: 0, y: 0, width: 640, height: 360)
     surface.layoutSubtreeIfNeeded()
     surface.receiveImmediate(makeFrame())
     RunLoop.main.run(until: Date().addingTimeInterval(0.02))
 
-    XCTAssertTrue(failures.isEmpty, "Unexpected immediate/smooth toggle failure: \(failures)")
+    XCTAssertTrue(failures.isEmpty, "Unexpected pacing toggle failure: \(failures)")
   }
 
   @MainActor
@@ -974,7 +982,7 @@ final class DesktopScreenSurfaceTests: XCTestCase {
   }
 
   @MainActor
-  func testDirectImmediateInitStartsWithDisplaySyncDisabledWithoutDisplayLinkThrash() throws {
+  func testDirectLowLatencyInitStillUsesCAMetalDisplayLinkWithDisplaySyncEnabled() throws {
     var pixelBuffer: CVPixelBuffer?
     let attrs: [String: Any] = [
       kCVPixelBufferIOSurfacePropertiesKey as String: [:],
@@ -1002,13 +1010,135 @@ final class DesktopScreenSurfaceTests: XCTestCase {
     window.contentView = surface
     surface.layoutSubtreeIfNeeded()
     let metalLayer = try XCTUnwrap(surface.subviews.compactMap { $0.layer as? CAMetalLayer }.first)
-    XCTAssertFalse(metalLayer.displaySyncEnabled, "Direct smooth:false init must configure displaySyncEnabled = false immediately")
+    XCTAssertTrue(metalLayer.displaySyncEnabled, "Direct smooth:false init must still use CAMetalDisplayLink with displaySyncEnabled = true")
+    XCTAssertEqual(metalLayer.maximumDrawableCount, 3)
 
-    let presented = expectation(description: "direct immediate init first frame")
+    let presented = expectation(description: "direct low-latency init first frame")
     surface.onFirstFrame = { presented.fulfill() }
     surface.setActive(true)
     surface.receiveImmediate(DesktopScreenFrame(buffer: buffer, width: 256, height: 144, rotation: 0, crop: CGRect(x: 0, y: 0, width: 256, height: 144)))
     wait(for: [presented], timeout: 3.0)
+  }
+
+  @MainActor
+  func testSetActiveFalseThenTrueRetainsAndImmediatelyRedrawsStaticFrame() throws {
+    var pixelBuffer: CVPixelBuffer?
+    let attrs: [String: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+      kCVPixelBufferMetalCompatibilityKey as String: true,
+    ]
+    XCTAssertEqual(
+      CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange, attrs as CFDictionary, &pixelBuffer),
+      kCVReturnSuccess
+    )
+    let buffer = try XCTUnwrap(pixelBuffer)
+
+    let window = NSWindow(
+      contentRect: CGRect(x: 0, y: 0, width: 320, height: 180),
+      styleMask: [.titled],
+      backing: .buffered,
+      defer: false
+    )
+    window.isReleasedWhenClosed = false
+    let surface = DesktopScreenSurface(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+    defer {
+      surface.stop()
+      window.contentView = nil
+      window.close()
+    }
+    var failures: [String] = []
+    surface.onFailure = { failures.append($0) }
+    window.contentView = surface
+    surface.layoutSubtreeIfNeeded()
+
+    let presented = expectation(description: "initial x444 frame presented")
+    surface.onFirstFrame = { presented.fulfill() }
+    surface.setActive(true)
+    surface.receive(DesktopScreenFrame(buffer: buffer, width: 320, height: 180, rotation: 0, crop: CGRect(x: 0, y: 0, width: 320, height: 180)))
+    wait(for: [presented], timeout: 3.0)
+
+    let countBeforeHide = surface.presentedFrameCount
+    XCTAssertGreaterThanOrEqual(countBeforeHide, 1)
+    XCTAssertTrue(surface.hasRetainedFrame)
+
+    // Simulate `<select>` picker sending zero rect -> `setActive(false)` -> picker closes -> `setActive(true)`
+    // while remote desktop stays completely static (no new frame arrives).
+    surface.setActive(false)
+    XCTAssertTrue(surface.hasRetainedFrame, "Hiding surface must NOT wipe retained current frame")
+    surface.setActive(true)
+
+    let deadline = Date().addingTimeInterval(2.0)
+    while surface.presentedFrameCount <= countBeforeHide && Date() < deadline {
+      RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    XCTAssertGreaterThan(surface.presentedFrameCount, countBeforeHide, "Reactivating surface must immediately redraw the retained frame without waiting for new video")
+    XCTAssertTrue(failures.isEmpty, "Unexpected 10-bit x444 Metal failure: \(failures)")
+
+    // Full presentation reset still clears retained frame cleanly.
+    surface.resetPresentation()
+    XCTAssertFalse(surface.hasRetainedFrame)
+  }
+
+  func testCursorShapeRespectsDpiScaleAndScalesViewOnlyOverlayToStageRatio() throws {
+    // 1) Windows 150% DPI unscaled pixel cursor (`w=48, scale=1.5`, PNG is 48x48 pixels): must divide by 1.5 -> 32x32pt.
+    let winUnscaled = DesktopScreenGeometry.resolveCursorShapeMetrics(
+      reportedSize: CGSize(width: 48, height: 48),
+      reportedHotspot: CGPoint(x: 6, y: 9),
+      pixelSize: CGSize(width: 48, height: 48),
+      scale: 1.5,
+      displayWidth: 2560
+    )
+    XCTAssertEqual(winUnscaled.size.width, 32, accuracy: 0.01)
+    XCTAssertEqual(winUnscaled.size.height, 32, accuracy: 0.01)
+    XCTAssertEqual(winUnscaled.hotspot.x, 4, accuracy: 0.01)
+    XCTAssertEqual(winUnscaled.hotspot.y, 6, accuracy: 0.01)
+    XCTAssertEqual(winUnscaled.displayWidth, 2560 / 1.5, accuracy: 0.1)
+
+    // 2) macOS 2x Retina cursor (`w=24, scale=2.0`, PNG is 48x48 pixels): already logical points -> stays 24x24pt.
+    let macRetina = DesktopScreenGeometry.resolveCursorShapeMetrics(
+      reportedSize: CGSize(width: 24, height: 24),
+      reportedHotspot: CGPoint(x: 4, y: 4),
+      pixelSize: CGSize(width: 48, height: 48),
+      scale: 2.0,
+      displayWidth: 1512
+    )
+    XCTAssertEqual(macRetina.size.width, 24, accuracy: 0.01)
+    XCTAssertEqual(macRetina.hotspot.x, 4, accuracy: 0.01)
+    XCTAssertEqual(macRetina.displayWidth, 1512, accuracy: 0.01)
+
+    // 3) View-only `cursorView` fit ratio: Windows 4K 200% (`w=64, displayW=3840`) on 1512pt Mac stage -> ~25.2pt, not 64pt.
+    let ratio = DesktopScreenGeometry.viewOnlyCursorScale(
+      logicalSize: CGSize(width: 64, height: 64),
+      displayWidth: 3840,
+      pictureWidth: 3840,
+      stageWidth: 1512,
+      shapeScale: 1.0
+    )
+    XCTAssertEqual(64 * ratio, 64 * (1512.0 / 3840.0), accuracy: 0.05)
+
+    // 4) Live DesktopScreenSurface shape update verifies `localCursor` and `cursorView` apply DPI + stage scaling.
+    let bitmap = try XCTUnwrap(NSBitmapImageRep(
+      bitmapDataPlanes: nil, pixelsWide: 48, pixelsHigh: 48, bitsPerSample: 8, samplesPerPixel: 4,
+      hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+    ))
+    let pngData = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+    let surface = DesktopScreenSurface(frame: CGRect(x: 0, y: 0, width: 853.33, height: 480))
+    defer { surface.stop() }
+    surface.fillsBounds = true
+    surface.updateCursor([
+      "t": "shape",
+      "id": "win-150",
+      "png": pngData.base64EncodedString(),
+      "w": 48.0,
+      "h": 48.0,
+      "hotX": 6.0,
+      "hotY": 9.0,
+      "scale": 1.5,
+      "displayW": 2560.0,
+    ])
+    XCTAssertEqual(surface.localHardwareCursorSize.width, 32, accuracy: 0.1)
+    XCTAssertEqual(surface.localHardwareCursorHotSpot.x, 4, accuracy: 0.1)
+    XCTAssertEqual(surface.localHardwareCursorHotSpot.y, 6, accuracy: 0.1)
   }
 
   private func commandDescription(_ command: [String: Any]) -> String {

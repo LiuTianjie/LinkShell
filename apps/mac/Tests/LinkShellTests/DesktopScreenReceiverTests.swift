@@ -1,6 +1,11 @@
+import AVFoundation
 import CoreFoundation
+import CoreMedia
+import CoreVideo
 import Foundation
 import LinkShellScreen
+import LinkShellTransportShim
+import VideoToolbox
 import WebRTC
 import XCTest
 @testable import LinkShell
@@ -474,6 +479,398 @@ final class DesktopScreenReceiverTests: XCTestCase {
 
     wait(for: [gotAnswerAndIce], timeout: 5.0)
     XCTAssertEqual(signalTypes.first, "rtc.answer", "rtc.answer must ALWAYS be emitted before any pooled rtc.ice candidate; got \(signalTypes)")
+  }
+
+  func testNativeVideoDecoderPreservesSessionAndAllowsLtrRefreshWhileAwaitingRecovery() throws {
+    let supports444 = NativeVideoDecoder.probeStatic444Decode() && VideoCompressor.supportsHardware444()
+    let codec: CMVideoCodecType = supports444 ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+    let chroma: VideoCompressor.ChromaMode = supports444 ? .yuv444 : .yuv420
+
+    let compressor = try VideoCompressor(.init(
+      width: 320,
+      height: 180,
+      fps: 60,
+      bitrate: 4_000_000,
+      ceiling: nil,
+      lowLatency: true,
+      longTermReferences: true,
+      codec: codec,
+      chroma: chroma
+    ))
+    defer { compressor.finish() }
+    guard compressor.longTermReferences else {
+      throw XCTSkip("Hardware VideoToolbox encoder does not support EnableLTR on this host")
+    }
+
+    var pb: CVPixelBuffer?
+    let fmt: OSType = supports444 ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    XCTAssertEqual(
+      CVPixelBufferCreate(nil, 320, 180, fmt, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pb),
+      kCVReturnSuccess
+    )
+    let buffer = try XCTUnwrap(pb)
+
+    func encodeOne(idx: Int64, key: Bool, refresh: Bool, acked: [UInt64]) throws -> VideoCompressor.Frame {
+      let exp = expectation(description: "enc-\(idx)")
+      var out: VideoCompressor.Frame?
+      compressor.encode(buffer, at: CMTime(value: idx, timescale: 60), key: key, refresh: refresh, acknowledged: acked) { res in
+        if case .success(let f?) = res { out = f }
+        exp.fulfill()
+      }
+      wait(for: [exp], timeout: 3.0)
+      return try XCTUnwrap(out)
+    }
+
+    let decCodec: NativeVideoCodec = supports444 ? .hevc : .h264
+    let decChroma: NativeChromaMode = compressor.actualChroma == .yuv444 ? .yuv444 : .yuv420
+    let decoder = NativeVideoDecoder()
+
+    // 1. Decode IDR anchor (frameId 1) -> creates VTDecompressionSession #1 and establishes LTR reference in DPB.
+    let f0 = try encodeOne(idx: 0, key: true, refresh: false, acked: [])
+    let token0 = try XCTUnwrap(f0.referenceToken)
+    let (pic0, ok0) = decoder.decode(annexB: try XCTUnwrap(f0.accessUnit()), codec: decCodec, chroma: decChroma, frameId: 1)
+    XCTAssertTrue(ok0)
+    XCTAssertNotNil(pic0)
+    XCTAssertEqual(decoder.sessionCreateCount, 1)
+    XCTAssertFalse(decoder.isAwaitingRecovery)
+    if supports444 {
+      XCTAssertEqual(decoder.lastDecodedChroma, .yuv444)
+      XCTAssertEqual(decoder.lastDecodedPixelFormat, kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
+        "HEVC Main44410 should prefer native 10-bit x444 output")
+    }
+
+    // 2. Drop frameId 2 (`f1`) on the wire and deliver orphaned delta frameId 3 (`f2`):
+    //    decoder must detect the missing reference gap BEFORE poisoning AppleAVD, flip
+    //    `isAwaitingRecovery == true`, and keep the VT session & DPB alive.
+    let f1 = try encodeOne(idx: 1, key: false, refresh: false, acked: [token0])
+    _ = f1 // simulated packet loss on the wire
+    let f2 = try encodeOne(idx: 2, key: false, refresh: false, acked: [])
+    let (orphanPic, orphanOk) = decoder.decode(
+      annexB: try XCTUnwrap(f2.accessUnit()),
+      codec: decCodec,
+      chroma: decChroma,
+      isLtrRefresh: false,
+      frameId: 3
+    )
+    XCTAssertNil(orphanPic)
+    XCTAssertFalse(orphanOk)
+    XCTAssertTrue(decoder.isAwaitingRecovery, "Missing predecessor gap must put decoder into recovery-awaiting state")
+    XCTAssertEqual(decoder.sessionCreateCount, 1)
+
+    // 3. Another regular delta while awaiting recovery MUST be dropped cleanly.
+    let f2Next = try encodeOne(idx: 3, key: false, refresh: false, acked: [])
+    let (droppedPic, droppedOk) = decoder.decode(
+      annexB: try XCTUnwrap(f2Next.accessUnit()),
+      codec: decCodec,
+      chroma: decChroma,
+      isLtrRefresh: false,
+      frameId: 4
+    )
+    XCTAssertNil(droppedPic)
+    XCTAssertFalse(droppedOk)
+    XCTAssertTrue(decoder.isAwaitingRecovery)
+
+    // 4. Non-IDR LTR-refresh frame (`isLtrRefresh: true`) MUST pass through while `needsKey == true`,
+    //    decode cleanly against the preserved DPB WITHOUT recreating the VT session, and clear recovery state!
+    let f3 = try encodeOne(idx: 4, key: false, refresh: true, acked: [])
+    XCTAssertFalse(f3.key, "LTR refresh must be a non-IDR P-frame")
+    let (recoveredPic, recoveredOk) = decoder.decode(
+      annexB: try XCTUnwrap(f3.accessUnit()),
+      codec: decCodec,
+      chroma: decChroma,
+      isLtrRefresh: true,
+      frameId: 5
+    )
+    XCTAssertTrue(recoveredOk, "LTR refresh must decode cleanly while needsKey == true")
+    XCTAssertNotNil(recoveredPic)
+    XCTAssertFalse(decoder.isAwaitingRecovery, "Successful LTR refresh must exit recovery state")
+    XCTAssertEqual(decoder.sessionCreateCount, 1, "VTDecompressionSession must NOT be torn down across dropped delta recovery")
+
+    // 5. Follow-up delta frame after LTR-refresh continues cleanly on the same session.
+    let f4 = try encodeOne(idx: 5, key: false, refresh: false, acked: [])
+    let (postPic, postOk) = decoder.decode(
+      annexB: try XCTUnwrap(f4.accessUnit()),
+      codec: decCodec,
+      chroma: decChroma,
+      frameId: 6
+    )
+    XCTAssertTrue(postOk)
+    XCTAssertNotNil(postPic)
+    XCTAssertEqual(decoder.sessionCreateCount, 1)
+
+    // 6. A genuinely corrupted delta slice MUST NOT call VTDecompressionSessionInvalidate; subsequent
+    //    same-format IDR recovers cleanly on the existing VT session without teardown thrash.
+    let corruptDelta: Data = decCodec == .hevc
+      ? Data([0, 0, 0, 1, 0x02, 0x01, 0xFF, 0xEE, 0xDD, 0xCC])
+      : Data([0, 0, 0, 1, 0x41, 0xFF, 0xEE, 0xDD, 0xCC])
+    let (badPic, badOk) = decoder.decode(annexB: corruptDelta, codec: decCodec, chroma: decChroma, frameId: 7)
+    XCTAssertNil(badPic)
+    XCTAssertFalse(badOk)
+    XCTAssertTrue(decoder.isAwaitingRecovery)
+    XCTAssertEqual(decoder.sessionCreateCount, 1)
+
+    let f5 = try encodeOne(idx: 6, key: true, refresh: false, acked: [])
+    let (idrPic, idrOk) = decoder.decode(annexB: try XCTUnwrap(f5.accessUnit()), codec: decCodec, chroma: decChroma, frameId: 8)
+    XCTAssertTrue(idrOk)
+    XCTAssertNotNil(idrPic)
+    XCTAssertFalse(decoder.isAwaitingRecovery)
+    XCTAssertEqual(decoder.sessionCreateCount, 1, "Same-format IDR after transient delta error must reuse existing VT session")
+  }
+
+  func testStaticBlob444DecodeProbeRunsWithoutEncoderAndReportsActualDecodedChroma() throws {
+    let probeResult = NativeVideoDecoder.probeStatic444Decode()
+    XCTAssertEqual(probeResult, NativeVideoDecoder.supportsHardware444)
+    if VideoCompressor.supportsHardware444() {
+      XCTAssertTrue(probeResult, "Static 16x16 Main44410 IDR blob must probe true on Apple Silicon HW 4:4:4 decoder")
+    }
+
+    // Verify `decodedChroma(of:)` reports true pixel-buffer subsampling (never lies 4:4:4 for 420v).
+    var pb420: CVPixelBuffer?
+    XCTAssertEqual(
+      CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pb420),
+      kCVReturnSuccess
+    )
+    XCTAssertEqual(NativeVideoDecoder.decodedChroma(of: try XCTUnwrap(pb420)), .yuv420)
+
+    var pb444TenBit: CVPixelBuffer?
+    XCTAssertEqual(
+      CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pb444TenBit),
+      kCVReturnSuccess
+    )
+    XCTAssertEqual(NativeVideoDecoder.decodedChroma(of: try XCTUnwrap(pb444TenBit)), .yuv444)
+  }
+
+  func testCompactInput7ByteClickPackingAnd3ByteBackwardsCompatibility() throws {
+    // 7-byte click payload: [button, clicks, mods, x_hi, x_lo, y_hi, y_lo]
+    let packedDown = try XCTUnwrap(NativeCompactInput.pack(command: [
+      "t": "down",
+      "b": "left",
+      "n": 2,
+      "m": ["cmd", "shift"],
+      "x": 0.25,
+      "y": 0.75,
+    ]))
+    XCTAssertEqual(packedDown.kind, UInt8(LS_INPUT_MOUSE_DOWN.rawValue))
+    XCTAssertEqual(packedDown.payload.count, 7)
+    let expectedX = NativeCompactInput.encodeNormalized(0.25)
+    let expectedY = NativeCompactInput.encodeNormalized(0.75)
+    XCTAssertEqual(Array(packedDown.payload), [
+      1, 2, UInt8(LS_MOD_CMD | LS_MOD_SHIFT),
+      UInt8(expectedX >> 8), UInt8(expectedX & 0xFF),
+      UInt8(expectedY >> 8), UInt8(expectedY & 0xFF),
+    ])
+
+    let unpackedDown = try XCTUnwrap(NativeCompactInput.unpack(event: NativeReliableInputEvent(
+      generation: 3, seq: 9, kind: packedDown.kind, payload: packedDown.payload
+    )))
+    XCTAssertEqual(unpackedDown["t"] as? String, "down")
+    XCTAssertEqual(unpackedDown["b"] as? String, "left")
+    XCTAssertEqual(unpackedDown["n"] as? Int, 2)
+    XCTAssertEqual(try XCTUnwrap(unpackedDown["x"] as? Double), 0.25, accuracy: 0.0001)
+    XCTAssertEqual(try XCTUnwrap(unpackedDown["y"] as? Double), 0.75, accuracy: 0.0001)
+
+    // Legacy 3-byte click payload remains accepted for backwards compatibility.
+    let unpackedLegacy = try XCTUnwrap(NativeCompactInput.unpack(event: NativeReliableInputEvent(
+      generation: 3, seq: 10, kind: UInt8(LS_INPUT_MOUSE_UP.rawValue), payload: Data([2, 1, 0])
+    )))
+    XCTAssertEqual(unpackedLegacy["t"] as? String, "up")
+    XCTAssertEqual(unpackedLegacy["b"] as? String, "right")
+    XCTAssertNil(unpackedLegacy["x"])
+  }
+
+  func testNativeDirectReceiverRoutesContinuousScrollViaPointerAndPacks7ByteClicksAndAudioStatus() throws {
+    final class CountingSink: DesktopScreenFrameSink {
+      let onFrame: () -> Void
+      init(onFrame: @escaping () -> Void) { self.onFrame = onFrame }
+      func receive(_ picture: DesktopScreenFrame) { onFrame() }
+      func receiveImmediate(_ picture: DesktopScreenFrame) { onFrame() }
+    }
+
+    var senderCfg = NativeTransportConfig()
+    senderCfg.bindAddr = "127.0.0.1:0"
+    senderCfg.advertisedIPs = ["127.0.0.1"]
+    senderCfg.supportsHevc = false
+    senderCfg.supportsYuv444 = false
+    senderCfg.supportsLtr = true
+    let sender = try XCTUnwrap(NativeTransportSession(sender: true, config: senderCfg))
+    defer { sender.close() }
+
+    let firstFrameExp = expectation(description: "first frame received")
+    var firstFrameOnce = false
+    let sink = CountingSink {
+      if !firstFrameOnce { firstFrameOnce = true; firstFrameExp.fulfill() }
+    }
+    let receiver = NativeDirectReceiver(frameSink: sink, smooth: true, preferH264: true, audioMuted: true)
+    defer { receiver.stop() }
+
+    let senderConnected = expectation(description: "sender connected")
+    var senderConnOnce = false
+    sender.onStateChanged = { st, _, _ in
+      if st == .connected && !senderConnOnce { senderConnOnce = true; senderConnected.fulfill() }
+    }
+
+    let pointerScrollExp = expectation(description: "continuous scroll via CompactPointerState")
+    var pointerScrollEvents: [NativePointerEvent] = []
+    let eventLock = NSLock()
+    var fulfilledScroll = false
+    sender.onPointerEvent = { ev in
+      eventLock.lock()
+      if (ev.flags & UInt8(LS_POINTER_FLAG_HAS_SCROLL)) != 0 {
+        pointerScrollEvents.append(ev)
+        if !fulfilledScroll {
+          fulfilledScroll = true
+          pointerScrollExp.fulfill()
+        }
+      }
+      eventLock.unlock()
+    }
+
+    let reliableEventsExp = expectation(description: "discrete scroll + 7-byte click")
+    var reliableEvents: [NativeReliableInputEvent] = []
+    var fulfilledReliable = false
+    sender.onInputEvent = { ev in
+      eventLock.lock()
+      reliableEvents.append(ev)
+      let hasClick = reliableEvents.contains { $0.kind == UInt8(LS_INPUT_MOUSE_DOWN.rawValue) }
+      let hasDiscreteScroll = reliableEvents.contains { $0.kind == UInt8(LS_INPUT_SCROLL.rawValue) }
+      if !fulfilledReliable && hasClick && hasDiscreteScroll {
+        fulfilledReliable = true
+        reliableEventsExp.fulfill()
+      }
+      eventLock.unlock()
+    }
+
+    var statuses: [[String: Any]] = []
+    let audioStatusExp = expectation(description: "audioAvailable/audioMuted status")
+    var audioFulfilled = false
+    receiver.onStatus = { status in
+      eventLock.lock()
+      statuses.append(status)
+      if !audioFulfilled, status["audioAvailable"] as? Bool == true, status["audioMuted"] as? Bool == false {
+        audioFulfilled = true
+        audioStatusExp.fulfill()
+      }
+      eventLock.unlock()
+    }
+    receiver.onSignal = { msg in
+      if msg["t"] as? String == "native.answer", let answer = msg["answer"] as? String {
+        _ = sender.senderAcceptAnswer(json: answer)
+      }
+    }
+
+    let offer = try XCTUnwrap(sender.senderOfferJSON())
+    receiver.receiveSignal(["session": ["t": "capabilities", "configure": true, "generation": 1, "paused": false, "keys": true]])
+    receiver.receiveSignal(["control": ["available": true, "trusted": true]])
+    receiver.setControl(true)
+    receiver.receiveSignal(["native": ["t": "offer", "offer": offer]])
+    wait(for: [senderConnected], timeout: 3.0)
+
+    // Encode and send 1 H.264 IDR frame so `receivedFirstFrame` flips true and unlocks input.
+    let compressor = try VideoCompressor(.init(
+      width: 256, height: 144, fps: 60, bitrate: 2_000_000, ceiling: nil,
+      lowLatency: true, longTermReferences: false, codec: kCMVideoCodecType_H264, chroma: .yuv420
+    ))
+    defer { compressor.finish() }
+    var pb: CVPixelBuffer?
+    XCTAssertEqual(
+      CVPixelBufferCreate(nil, 256, 144, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pb),
+      kCVReturnSuccess
+    )
+    let encExp = expectation(description: "encode idr")
+    var encoded: VideoCompressor.Frame?
+    compressor.encode(try XCTUnwrap(pb), at: .zero, key: true) { res in
+      if case .success(let f?) = res { encoded = f }
+      encExp.fulfill()
+    }
+    wait(for: [encExp], timeout: 3.0)
+    let annexB = try XCTUnwrap(encoded?.accessUnit())
+    let meta = NativeFrameMeta(frameId: 1, width: 256, height: 144, codec: .h264, chroma: .yuv420, flags: NativeFrameFlags.key)
+    XCTAssertNotNil(sender.sendVideoFrame(meta: meta, data: annexB))
+    wait(for: [firstFrameExp], timeout: 3.0)
+
+    // Verify mute toggle publishes accurate audioAvailable + audioMuted.
+    receiver.setAudioMuted(false)
+    wait(for: [audioStatusExp], timeout: 2.0)
+
+    // Give receiver queue a brief moment to flip `receivedFirstFrame` and `canSendInput`.
+    Thread.sleep(forTimeInterval: 0.03)
+
+    // 1. Move pointer, then send continuous mid-stream scroll (`replaceable: true`) -> MUST go via CompactPointerState.
+    receiver.sendPointerMove(x: 0.4, y: 0.6, replaceable: true)
+    receiver.sendInput(["t": "scroll", "dx": -3.5, "dy": 12.0, "c": true, "p": 2, "mp": 0, "m": ["alt"]], replaceable: true)
+    wait(for: [pointerScrollExp], timeout: 2.0)
+
+    // 2. Send discrete wheel tick (`replaceable: false`) and click -> MUST go via reliable input with 7-byte coords.
+    receiver.sendInput(["t": "scroll", "dx": 0.0, "dy": -36.0, "c": false, "p": 0, "mp": 0, "m": []], replaceable: false)
+    receiver.sendInput(["t": "down", "b": "left", "n": 1, "m": []], replaceable: false)
+    wait(for: [reliableEventsExp], timeout: 2.0)
+
+    eventLock.lock()
+    defer { eventLock.unlock() }
+    let scrollPtr = try XCTUnwrap(pointerScrollEvents.first)
+    XCTAssertEqual(scrollPtr.scrollDx, -35)
+    XCTAssertEqual(scrollPtr.scrollDy, 120)
+    XCTAssertEqual(scrollPtr.modsMask, UInt8(LS_MOD_ALT))
+
+    let reliableScrolls = reliableEvents.filter { $0.kind == UInt8(LS_INPUT_SCROLL.rawValue) }
+    XCTAssertEqual(reliableScrolls.count, 1, "Continuous mid-stream scroll must NOT enter reliable InputSenderQueue")
+
+    let clickEvt = try XCTUnwrap(reliableEvents.first { $0.kind == UInt8(LS_INPUT_MOUSE_DOWN.rawValue) })
+    XCTAssertEqual(clickEvt.payload.count, 7, "Mouse down must carry 7-byte payload with embedded (x_u16, y_u16)")
+    let unpackedClick = try XCTUnwrap(NativeCompactInput.unpack(event: clickEvt))
+    XCTAssertEqual(try XCTUnwrap(unpackedClick["x"] as? Double), 0.4, accuracy: 0.001)
+    XCTAssertEqual(try XCTUnwrap(unpackedClick["y"] as? Double), 0.6, accuracy: 0.001)
+  }
+
+  func testNativeDirectReceiverOfferReachabilityShortensWanUnmatchedTimeout() {
+    let lanOffer = "{\"endpoints\":[\"192.168.1.16:5000\",\"100.121.94.123:5000\"]}"
+    XCTAssertEqual(
+      NativeDirectReceiver.classifyOfferReachability(offerJson: lanOffer, localIPs: ["192.168.1.9"]),
+      .localLan
+    )
+    let wanPrivateOnly = "{\"endpoints\":[\"192.168.50.10:5000\"]}"
+    let unmatched = NativeDirectReceiver.classifyOfferReachability(offerJson: wanPrivateOnly, localIPs: ["192.168.1.9"])
+    XCTAssertEqual(unmatched, .privateUnmatched)
+    XCTAssertLessThanOrEqual(NativeDirectReceiver.handshakeTimeoutMs(for: unmatched), 500)
+
+    let wanStunOffer = "{\"endpoints\":[\"192.168.50.10:5000\",\"203.0.113.42:54321\"]}"
+    XCTAssertEqual(
+      NativeDirectReceiver.classifyOfferReachability(offerJson: wanStunOffer, localIPs: ["192.168.1.9"]),
+      .directWanOrOverlay
+    )
+  }
+
+  func testScreenAudioSupportsMonoPacketsAndAdaptive20To40MsJitterPolicy() throws {
+    let player = ScreenAudioPlayer(muted: false, outputEnabled: false)
+    defer { player.stop() }
+
+    // 1. PCM16 Mono packet decodes cleanly into stereo canonical Float32 buffer (L == R).
+    var monoPayload = Data(count: ScreenAudioConstants.micPCM16FrameBytes)
+    monoPayload.withUnsafeMutableBytes { raw in
+      let samples = raw.bindMemory(to: Int16.self)
+      for i in 0..<ScreenAudioConstants.frameSamples {
+        samples[i] = Int16(8192).littleEndian // +0.25
+      }
+    }
+    let monoPacket = ScreenAudioPacket(codec: .pcm16Mono, seq: 1, timestampMs: 20, payload: monoPayload).encode()
+    let decodedMono = try XCTUnwrap(player.decodePacket(monoPacket))
+    XCTAssertEqual(decodedMono.format.channelCount, 2)
+    XCTAssertEqual(decodedMono.frameLength, AVAudioFrameCount(ScreenAudioConstants.frameSamples))
+    XCTAssertEqual(decodedMono.floatChannelData![0][0], 0.25, accuracy: 0.001)
+    XCTAssertEqual(decodedMono.floatChannelData![1][0], 0.25, accuracy: 0.001)
+
+    // 2. Adaptive 20-40ms jitter policy: clean LAN targets 1 buffer (20ms), smoothly compresses at 2, drops burst at 3+.
+    var policy = ScreenAudioJitterPolicy()
+    XCTAssertEqual(policy.decide(packetTimestampMs: 0, arrivalMs: 100, queuedBuffers: 0, frameLength: 960), .play)
+    XCTAssertEqual(policy.decide(packetTimestampMs: 20, arrivalMs: 120, queuedBuffers: 1, frameLength: 960), .play)
+    XCTAssertEqual(policy.targetBuffers, 1)
+    if case .compress(let trimmed) = policy.decide(packetTimestampMs: 40, arrivalMs: 140, queuedBuffers: 2, frameLength: 960) {
+      XCTAssertLessThan(trimmed, 960)
+      XCTAssertGreaterThanOrEqual(trimmed, 880)
+    } else {
+      XCTFail("Expected gentle frame time-compression on mild 40ms drift instead of hard flush")
+    }
+    XCTAssertEqual(policy.decide(packetTimestampMs: 60, arrivalMs: 160, queuedBuffers: 3, frameLength: 960), .drop)
   }
 
   private var capabilities: [String: Any] { ["t": "capabilities", "version": 1, "configure": true, "pause": true] }

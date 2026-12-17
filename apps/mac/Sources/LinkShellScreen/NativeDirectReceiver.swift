@@ -14,6 +14,7 @@ public final class NativeDirectReceiver {
   public var onControlChanged: ((Bool, Bool) -> Void)?
   public var onAudioPacket: ((Data) -> Void)?
   public var onFallbackToWebRTC: ((String) -> Void)?
+  public var onWarmFallbackNeeded: (() -> Void)?
   public var onTerminalError: (([String: Any]) -> Void)?
 
   private let frameSink: DesktopScreenFrameSink
@@ -23,6 +24,14 @@ public final class NativeDirectReceiver {
   private var transport: NativeTransportSession?
   private var statsTimer: DispatchSourceTimer?
 
+  // Bounded single-consumer decode mailbox: prevents multi-frame backlog under 120fps/4K spikes
+  // while preserving P-frame chains during brief 1-frame NACK-repair bursts.
+  private static let maxPendingDecodeFrames = 2
+  private let decodeMailboxLock = NSLock()
+  private var pendingDecodeFrames: [(meta: NativeFrameMeta, data: Data, session: NativeTransportSession?)] = []
+  private var decodeConsumerRunning = false
+  private var pendingDecoderRecovery = false
+
   private let smoothLock = NSLock()
   private var smooth: Bool
   private var preferH264: Bool
@@ -31,6 +40,8 @@ public final class NativeDirectReceiver {
   private var connected = false
   private var receivedFirstFrame = false
   private var fellBack = false
+  private var audioAvailable = false
+  private var audioMuted: Bool
 
   // Input gating & generation state (mirrors `DesktopScreenInputState`)
   private var capabilitiesKnown = false
@@ -45,6 +56,14 @@ public final class NativeDirectReceiver {
   private var publishedControl: Bool?
   private var lastLocalMoveAt: Double = -10
   private var lastCursorSeq: UInt32 = 0
+  private var lastPointerX: Double = 0.5
+  private var lastPointerY: Double = 0.5
+  private var hasLastPointer = false
+  private var scrollAccumDx: Double = 0
+  private var scrollAccumDy: Double = 0
+  private var scrollAccumMods: UInt8 = 0
+  private var lastScrollPointerSentAt: Double = -10
+  private var scrollFlushTimer: DispatchSourceTimer?
 
   // Live telemetry counters
   private var decodedFramesSincePoll: UInt64 = 0
@@ -57,10 +76,16 @@ public final class NativeDirectReceiver {
   private var lastIsLan = false
   private var lastRttUs: UInt32 = 0
 
-  public init(frameSink: DesktopScreenFrameSink, smooth: Bool = false, preferH264: Bool = false) {
+  public init(
+    frameSink: DesktopScreenFrameSink,
+    smooth: Bool = true,
+    preferH264: Bool = false,
+    audioMuted: Bool = false
+  ) {
     self.frameSink = frameSink
     self.smooth = smooth
     self.preferH264 = preferH264
+    self.audioMuted = audioMuted
     if !preferH264 {
       NativeVideoDecoder.warmCapabilities()
     }
@@ -80,6 +105,17 @@ public final class NativeDirectReceiver {
     }
   }
 
+  public func setAudioMuted(_ muted: Bool) {
+    queue.async { [weak self] in
+      guard let self, !self.closed else { return }
+      self.audioMuted = muted
+      self.onStatus?([
+        "audioAvailable": self.audioAvailable,
+        "audioMuted": self.audioMuted,
+      ])
+    }
+  }
+
   public func setVisible(_ enabled: Bool) {
     queue.async { [weak self] in
       guard let self, !self.closed else { return }
@@ -94,6 +130,7 @@ public final class NativeDirectReceiver {
       self.controlRequested = enabled
       if !enabled {
         self.controlAsked = false
+        self.resetScrollAccumulator()
         self.sendReleaseAll()
       }
       self.requestControlIfReady()
@@ -104,22 +141,56 @@ public final class NativeDirectReceiver {
   public func sendPointerMove(x: Double, y: Double, replaceable: Bool) {
     queue.async { [weak self] in
       guard let self, !self.closed, self.canSendInput, let transport = self.transport else { return }
-      self.lastLocalMoveAt = ProcessInfo.processInfo.systemUptime
-      transport.sendPointer(generation: self.activeGeneration, x: x, y: y, replaceable: replaceable)
+      self.sendPointerWithPendingScroll(transport: transport, x: x, y: y, replaceable: replaceable)
     }
   }
 
   public func sendInput(_ command: [String: Any], replaceable: Bool) {
     queue.async { [weak self] in
       guard let self, !self.closed, self.canSendInput, let transport = self.transport else { return }
-      if command["t"] as? String == "move",
+      guard let kind = command["t"] as? String else { return }
+      if kind == "move",
          let x = (command["x"] as? NSNumber)?.doubleValue,
          let y = (command["y"] as? NSNumber)?.doubleValue {
-        self.lastLocalMoveAt = ProcessInfo.processInfo.systemUptime
-        transport.sendPointer(generation: self.activeGeneration, x: x, y: y, replaceable: replaceable)
+        self.sendPointerWithPendingScroll(transport: transport, x: x, y: y, replaceable: replaceable)
         return
       }
-      guard let packed = NativeCompactInput.pack(command: command) else { return }
+      // Route continuous mid-stream trackpad scroll via lossy `CompactPointerState` (with sub-pixel
+      // accumulation + 4 ms coalescing) so 120 Hz trackpad bursts never HoL-block reliable input.
+      if kind == "scroll", replaceable,
+         let dx = (command["dx"] as? NSNumber)?.doubleValue,
+         let dy = (command["dy"] as? NSNumber)?.doubleValue,
+         dx.isFinite, dy.isFinite {
+        let mods = NativeCompactInput.encodeModifiers(command["m"] as? [String])
+        self.enqueueContinuousScroll(transport: transport, dx: dx, dy: dy, mods: mods)
+        return
+      }
+      // Flush any accumulated continuous scroll before ordering-sensitive reliable events.
+      self.flushAccumulatedScroll(transport: transport)
+      if kind == "scroll" {
+        let phase = (command["p"] as? NSNumber)?.intValue ?? 0
+        let momentum = (command["mp"] as? NSNumber)?.intValue ?? 0
+        if phase == 4 || phase == 8 || momentum == 3 {
+          self.resetScrollAccumulator()
+        }
+      } else if kind == "releaseAll" {
+        self.resetScrollAccumulator()
+      }
+
+      var outgoing = command
+      if kind == "down" || kind == "up" {
+        if let x = (command["x"] as? NSNumber)?.doubleValue,
+           let y = (command["y"] as? NSNumber)?.doubleValue,
+           x.isFinite, y.isFinite {
+          self.lastPointerX = x
+          self.lastPointerY = y
+          self.hasLastPointer = true
+        } else if self.hasLastPointer {
+          outgoing["x"] = self.lastPointerX
+          outgoing["y"] = self.lastPointerY
+        }
+      }
+      guard let packed = NativeCompactInput.pack(command: outgoing) else { return }
       transport.sendInputEvent(generation: self.activeGeneration, kind: packed.kind, payload: packed.payload)
     }
   }
@@ -135,13 +206,231 @@ public final class NativeDirectReceiver {
     queue.sync {
       guard !closed else { return }
       closed = true
+      resetScrollAccumulator()
       statsTimer?.cancel()
       statsTimer = nil
       transport?.close()
       transport = nil
     }
+    clearPendingDecodeFrames()
     decodeQueue.async { [decoder] in
       decoder.reset()
+    }
+  }
+
+  private func sendPointerWithPendingScroll(
+    transport: NativeTransportSession,
+    x: Double,
+    y: Double,
+    replaceable: Bool
+  ) {
+    lastLocalMoveAt = ProcessInfo.processInfo.systemUptime
+    lastPointerX = x
+    lastPointerY = y
+    hasLastPointer = true
+    let dxi = NativeCompactInput.encodeScrollDelta(scrollAccumDx)
+    let dyi = NativeCompactInput.encodeScrollDelta(scrollAccumDy)
+    var mods: UInt8 = 0
+    if dxi != 0 || dyi != 0 {
+      scrollAccumDx -= Double(dxi) / 10.0
+      scrollAccumDy -= Double(dyi) / 10.0
+      mods = scrollAccumMods
+      lastScrollPointerSentAt = lastLocalMoveAt
+      scrollFlushTimer?.cancel()
+      scrollFlushTimer = nil
+    }
+    transport.sendPointer(
+      generation: activeGeneration,
+      x: x,
+      y: y,
+      modsMask: mods,
+      scrollDx: dxi,
+      scrollDy: dyi,
+      replaceable: replaceable
+    )
+  }
+
+  private func enqueueContinuousScroll(
+    transport: NativeTransportSession,
+    dx: Double,
+    dy: Double,
+    mods: UInt8
+  ) {
+    if mods != scrollAccumMods,
+       NativeCompactInput.encodeScrollDelta(scrollAccumDx) != 0 || NativeCompactInput.encodeScrollDelta(scrollAccumDy) != 0 {
+      flushAccumulatedScroll(transport: transport)
+    }
+    scrollAccumMods = mods
+    scrollAccumDx += dx
+    scrollAccumDy += dy
+
+    let now = ProcessInfo.processInfo.systemUptime
+    if now - lastScrollPointerSentAt >= 0.004 {
+      flushAccumulatedScroll(transport: transport)
+      return
+    }
+    guard scrollFlushTimer == nil else { return }
+    let remaining = max(0.0005, 0.004 - (now - lastScrollPointerSentAt))
+    let timer = DispatchSource.makeTimerSource(queue: queue)
+    timer.schedule(deadline: .now() + remaining)
+    timer.setEventHandler { [weak self] in
+      guard let self else { return }
+      self.scrollFlushTimer?.cancel()
+      self.scrollFlushTimer = nil
+      guard !self.closed, self.canSendInput, let transport = self.transport else { return }
+      self.flushAccumulatedScroll(transport: transport)
+    }
+    timer.resume()
+    scrollFlushTimer = timer
+  }
+
+  private func flushAccumulatedScroll(transport: NativeTransportSession) {
+    scrollFlushTimer?.cancel()
+    scrollFlushTimer = nil
+    let dxi = NativeCompactInput.encodeScrollDelta(scrollAccumDx)
+    let dyi = NativeCompactInput.encodeScrollDelta(scrollAccumDy)
+    guard dxi != 0 || dyi != 0 else { return }
+    scrollAccumDx -= Double(dxi) / 10.0
+    scrollAccumDy -= Double(dyi) / 10.0
+    lastScrollPointerSentAt = ProcessInfo.processInfo.systemUptime
+    transport.sendPointer(
+      generation: activeGeneration,
+      x: lastPointerX,
+      y: lastPointerY,
+      modsMask: scrollAccumMods,
+      scrollDx: dxi,
+      scrollDy: dyi,
+      replaceable: true
+    )
+  }
+
+  private func resetScrollAccumulator() {
+    scrollFlushTimer?.cancel()
+    scrollFlushTimer = nil
+    scrollAccumDx = 0
+    scrollAccumDy = 0
+    scrollAccumMods = 0
+  }
+
+  private func clearPendingDecodeFrames() {
+    decodeMailboxLock.lock()
+    pendingDecodeFrames.removeAll()
+    pendingDecoderRecovery = false
+    decodeMailboxLock.unlock()
+  }
+
+  private func enqueueDecodeFrame(meta: NativeFrameMeta, data: Data, session: NativeTransportSession?) {
+    var shedFrameId: UInt32?
+    var shouldStartConsumer = false
+
+    decodeMailboxLock.lock()
+    if meta.isKey || meta.isLtrRefresh {
+      // Independent frame supersedes any queued stale backlog immediately.
+      pendingDecodeFrames.removeAll(keepingCapacity: true)
+      pendingDecodeFrames.append((meta: meta, data: data, session: session))
+    } else if pendingDecodeFrames.count < Self.maxPendingDecodeFrames {
+      pendingDecodeFrames.append((meta: meta, data: data, session: session))
+    } else {
+      // Queue overflow under spike: shed stale delta backlog cleanly and trigger fast LTR recovery
+      // instead of building multi-frame latency or feeding broken orphaned deltas into VideoToolbox.
+      pendingDecodeFrames.removeAll(keepingCapacity: true)
+      pendingDecoderRecovery = true
+      shedFrameId = meta.frameId
+    }
+    if !decodeConsumerRunning && (!pendingDecodeFrames.isEmpty || pendingDecoderRecovery) {
+      decodeConsumerRunning = true
+      shouldStartConsumer = true
+    }
+    decodeMailboxLock.unlock()
+
+    if let shedFrameId {
+      session?.notifyFrameDecoded(frameId: shedFrameId, ltrToken: 0, ok: false)
+    }
+    if shouldStartConsumer {
+      decodeQueue.async { [weak self] in
+        self?.drainDecodeQueue()
+      }
+    }
+  }
+
+  private func drainDecodeQueue() {
+    while true {
+      decodeMailboxLock.lock()
+      let markRecovery = pendingDecoderRecovery
+      pendingDecoderRecovery = false
+      let next: (meta: NativeFrameMeta, data: Data, session: NativeTransportSession?)?
+      if !pendingDecodeFrames.isEmpty {
+        next = pendingDecodeFrames.removeFirst()
+      } else {
+        decodeConsumerRunning = false
+        next = nil
+      }
+      decodeMailboxLock.unlock()
+
+      if markRecovery {
+        decoder.markNeedsRecovery()
+      }
+      guard let item = next else { return }
+
+      let meta = item.meta
+      let (frame, ok) = decoder.decode(
+        annexB: item.data,
+        codec: meta.codec,
+        chroma: meta.chroma,
+        isLtrRefresh: meta.isLtrRefresh,
+        frameId: meta.frameId
+      )
+      // Only acknowledge an LTR token when hardware decode actually produced a decoded frame.
+      item.session?.notifyFrameDecoded(frameId: meta.frameId, ltrToken: frame != nil ? meta.ltrToken : 0, ok: ok)
+      if let frame {
+        let actualChroma = NativeVideoDecoder.decodedChroma(of: frame.buffer)
+        smoothLock.lock()
+        let useSmooth = smooth
+        smoothLock.unlock()
+        if useSmooth {
+          frameSink.receive(frame)
+        } else {
+          frameSink.receiveImmediate(frame)
+        }
+        queue.async { [weak self] in
+          guard let self, !self.closed else { return }
+          self.decodedFramesSincePoll += 1
+          let formatChanged = self.lastWidth != frame.width
+            || self.lastHeight != frame.height
+            || self.lastCodec != meta.codec
+            || self.lastChroma != actualChroma
+          self.lastWidth = frame.width
+          self.lastHeight = frame.height
+          self.lastCodec = meta.codec
+          self.lastChroma = actualChroma
+          if !self.receivedFirstFrame || formatChanged {
+            let wasFirst = !self.receivedFirstFrame
+            self.receivedFirstFrame = true
+            self.onStatus?([
+              "live": true,
+              "hardware": true,
+              "transport": "native-udp",
+              "renderer": "Metal",
+              "codec": actualChroma == .yuv444 ? "\(meta.codec.label) 4:4:4" : meta.codec.label,
+              "chroma": actualChroma.label,
+              "width": frame.width,
+              "height": frame.height,
+              "path": self.lastIsLan ? "lan" : "direct",
+              "relayed": false,
+              "rttMs": Int((Double(self.lastRttUs) / 1000.0).rounded()),
+              "audioAvailable": self.audioAvailable,
+              "audioMuted": self.audioMuted,
+            ])
+            if wasFirst {
+              self.updateControl()
+            }
+          }
+        }
+      } else if decoder.hasTerminalFailure {
+        queue.async { [weak self] in
+          self?.triggerFallback("native_decoder_failure")
+        }
+      }
     }
   }
 
@@ -163,10 +452,12 @@ public final class NativeDirectReceiver {
       if let isPaused = DesktopScreenBridge.boolean(message["paused"]) {
         paused = isPaused
       }
+      resetScrollAccumulator()
       sendReleaseAll()
       controlAsked = false
       controlTrusted = false
       transport?.resetRecovery()
+      clearPendingDecodeFrames()
       decodeQueue.async { [decoder] in decoder.reset() }
       updateControl()
       return
@@ -209,12 +500,14 @@ public final class NativeDirectReceiver {
       controlTrusted = DesktopScreenBridge.boolean(control["available"]) == true
         && DesktopScreenBridge.boolean(control["trusted"]) == true
       if controlRequested && !controlTrusted && (controlAsked || capabilitiesKnown || connected) {
+        resetScrollAccumulator()
         sendReleaseAll()
         controlRequested = false
         controlAsked = false
         let reason = control["reason"] as? String ?? "远程电脑尚未允许控制，请在该电脑授予辅助功能权限后重试"
         onStatus?(["control": false, "controlRequested": false, "controlError": String(reason.prefix(2048))])
       } else if wasTrusted && !controlTrusted {
+        resetScrollAccumulator()
         sendReleaseAll()
       }
       updateControl()
@@ -231,16 +524,107 @@ public final class NativeDirectReceiver {
     }
   }
 
+  public enum OfferReachability: Equatable {
+    case localLan
+    case directWanOrOverlay
+    case privateUnmatched
+  }
+
+  /// Classifies whether an offer's advertised UDP endpoints share our local LAN subnet, include a
+  /// public/overlay NAT-traversal candidate, or contain only unmatched private LAN addresses so
+  /// WAN fallback avoids an unnecessary 1.8 s stall + cold WebRTC spawn.
+  public static func classifyOfferReachability(offerJson: String, localIPs: [String]) -> OfferReachability {
+    guard let data = offerJson.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let endpoints = obj["endpoints"] as? [String],
+          !endpoints.isEmpty else {
+      return .directWanOrOverlay
+    }
+    let offerIPs = endpoints.compactMap(extractHostIP)
+    guard !offerIPs.isEmpty else { return .directWanOrOverlay }
+
+    let localLanSubnets = Set(localIPs.filter(isRFC1918).compactMap(lanSubnetKey))
+    let localHasOverlay = localIPs.contains(where: isCGNATOverlay)
+
+    var sawPublicOrOverlay = false
+    for ip in offerIPs {
+      if ip == "127.0.0.1" || ip == "::1" {
+        return .localLan
+      }
+      if isRFC1918(ip) {
+        if let subnet = lanSubnetKey(ip), localLanSubnets.contains(subnet) {
+          return .localLan
+        }
+      } else if isCGNATOverlay(ip) {
+        if localHasOverlay {
+          sawPublicOrOverlay = true
+        }
+      } else if !ip.hasPrefix("169.254.") && !ip.hasPrefix("fe80:") {
+        sawPublicOrOverlay = true
+      }
+    }
+    return sawPublicOrOverlay ? .directWanOrOverlay : .privateUnmatched
+  }
+
+  public static func handshakeTimeoutMs(for reachability: OfferReachability) -> UInt32 {
+    switch reachability {
+    case .localLan: return 900
+    case .directWanOrOverlay: return 1100
+    case .privateUnmatched: return 400
+    }
+  }
+
+  private static func extractHostIP(_ endpoint: String) -> String? {
+    if endpoint.hasPrefix("["), let end = endpoint.firstIndex(of: "]") {
+      return String(endpoint[endpoint.index(after: endpoint.startIndex)..<end])
+    }
+    guard let colon = endpoint.lastIndex(of: ":") else { return endpoint.isEmpty ? nil : endpoint }
+    let host = String(endpoint[..<colon])
+    return host.isEmpty ? nil : host
+  }
+
+  private static func isRFC1918(_ ip: String) -> Bool {
+    if ip.hasPrefix("10.") || ip.hasPrefix("192.168.") { return true }
+    let parts = ip.split(separator: ".")
+    if parts.count == 4, parts[0] == "172", let second = Int(parts[1]), (16...31).contains(second) {
+      return true
+    }
+    return false
+  }
+
+  private static func isCGNATOverlay(_ ip: String) -> Bool {
+    let parts = ip.split(separator: ".")
+    guard parts.count == 4, parts[0] == "100", let second = Int(parts[1]) else { return false }
+    return (64...127).contains(second)
+  }
+
+  private static func lanSubnetKey(_ ip: String) -> String? {
+    let parts = ip.split(separator: ".")
+    guard parts.count == 4 else { return nil }
+    // `192.168.x.y` networks are almost universally /24 (distinct home/office sites differ in
+    // the third octet), while `10.x` and `172.16-31.x` commonly span /16.
+    if parts[0] == "192" && parts[1] == "168" {
+      return "192.168.\(parts[2])"
+    }
+    return "\(parts[0]).\(parts[1])"
+  }
+
   private func acceptNativeOffer(_ native: [String: Any]) {
     guard transport == nil, !fellBack else { return }
     guard let offerJson = native["offer"] as? String, !offerJson.isEmpty else {
       triggerFallback("invalid_native_offer")
       return
     }
+    let localIPs = Self.localCandidateIPv4s()
+    let reachability = Self.classifyOfferReachability(offerJson: offerJson, localIPs: localIPs)
+    if reachability != .localLan {
+      onWarmFallbackNeeded?()
+    }
+
     var cfg = NativeTransportConfig()
     cfg.bindAddr = "0.0.0.0:0"
-    cfg.advertisedIPs = Self.localCandidateIPv4s()
-    cfg.handshakeTimeoutMs = 1800
+    cfg.advertisedIPs = localIPs
+    cfg.handshakeTimeoutMs = Self.handshakeTimeoutMs(for: reachability)
     cfg.frameDeadlineMs = 150
     cfg.supportsHevc = !preferH264 && NativeVideoDecoder.supportsHardwareHevc
     cfg.supportsYuv444 = !preferH264 && NativeVideoDecoder.supportsHardware444
@@ -259,6 +643,7 @@ public final class NativeDirectReceiver {
         switch state {
         case .connected:
           self.connected = true
+          self.audioAvailable = true
           self.startStatsTimerIfNeeded()
           self.requestControlIfReady()
           self.updateControl()
@@ -268,6 +653,8 @@ public final class NativeDirectReceiver {
             "path": isLan ? "lan" : "direct",
             "relayed": false,
             "rttMs": Int((Double(rttUs) / 1000.0).rounded()),
+            "audioAvailable": true,
+            "audioMuted": self.audioMuted,
           ])
         case .failed:
           if !self.receivedFirstFrame {
@@ -292,59 +679,7 @@ public final class NativeDirectReceiver {
     }
 
     session.onVideoFrame = { [weak self, weak session] meta, data in
-      guard let self else { return }
-      self.decodeQueue.async { [weak self, weak session] in
-        guard let self else { return }
-        let (frame, ok) = self.decoder.decode(annexB: data, codec: meta.codec, chroma: meta.chroma)
-        // Only acknowledge an LTR token when hardware decode actually produced a decoded frame.
-        session?.notifyFrameDecoded(frameId: meta.frameId, ltrToken: frame != nil ? meta.ltrToken : 0, ok: ok)
-        if let frame {
-          self.smoothLock.lock()
-          let useSmooth = self.smooth
-          self.smoothLock.unlock()
-          if useSmooth {
-            self.frameSink.receive(frame)
-          } else {
-            self.frameSink.receiveImmediate(frame)
-          }
-          self.queue.async { [weak self] in
-            guard let self, !self.closed else { return }
-            self.decodedFramesSincePoll += 1
-            let formatChanged = self.lastWidth != frame.width
-              || self.lastHeight != frame.height
-              || self.lastCodec != meta.codec
-              || self.lastChroma != meta.chroma
-            self.lastWidth = frame.width
-            self.lastHeight = frame.height
-            self.lastCodec = meta.codec
-            self.lastChroma = meta.chroma
-            if !self.receivedFirstFrame || formatChanged {
-              let wasFirst = !self.receivedFirstFrame
-              self.receivedFirstFrame = true
-              self.onStatus?([
-                "live": true,
-                "hardware": true,
-                "transport": "native-udp",
-                "renderer": "Metal",
-                "codec": meta.isYuv444 ? "\(meta.codec.label) 4:4:4" : meta.codec.label,
-                "chroma": meta.chroma.label,
-                "width": frame.width,
-                "height": frame.height,
-                "path": self.lastIsLan ? "lan" : "direct",
-                "relayed": false,
-                "rttMs": Int((Double(self.lastRttUs) / 1000.0).rounded()),
-              ])
-              if wasFirst {
-                self.updateControl()
-              }
-            }
-          }
-        } else if self.decoder.hasTerminalFailure {
-          self.queue.async { [weak self] in
-            self?.triggerFallback("native_decoder_failure")
-          }
-        }
-      }
+      self?.enqueueDecodeFrame(meta: meta, data: data, session: session)
     }
 
     session.onCursorEvent = { [weak self] seq, x, y, _ in
@@ -383,10 +718,12 @@ public final class NativeDirectReceiver {
   private func triggerFallback(_ reason: String) {
     guard !fellBack, !closed else { return }
     fellBack = true
+    resetScrollAccumulator()
     statsTimer?.cancel()
     statsTimer = nil
     transport?.close()
     transport = nil
+    clearPendingDecodeFrames()
     onFallbackToWebRTC?(reason)
   }
 
@@ -453,6 +790,8 @@ public final class NativeDirectReceiver {
       "height": lastHeight,
       "codec": lastChroma == .yuv444 ? "\(lastCodec.label) 4:4:4" : lastCodec.label,
       "chroma": lastChroma.label,
+      "audioAvailable": audioAvailable,
+      "audioMuted": audioMuted,
       "fecRecovered": stats.fecRecoveredShards,
       "ltrRecoveries": stats.ltrRecoveries,
     ])

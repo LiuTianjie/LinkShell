@@ -7,7 +7,7 @@ import VideoToolbox
 /// in-process inside `LinkShellNative.node` / Electron and decodes H.264, HEVC 4:2:0, and
 /// HEVC Main44410 (crisp 4:4:4 desktop text) straight into Metal-compatible IOSurface `CVPixelBuffer`s.
 public final class NativeVideoDecoder {
-  private static let cachedHardware444: Bool = probeHardware444Decode()
+  private static let cachedHardware444: Bool = probeStatic444Decode()
   private static let warmOnce: Void = {
     DispatchQueue.global(qos: .userInitiated).async {
       _ = cachedHardware444
@@ -15,7 +15,7 @@ public final class NativeVideoDecoder {
   }()
 
   /// Starts the one-time VideoToolbox HEVC 4:4:4 capability probe asynchronously so
-  /// `NativeDirectReceiver.acceptNativeOffer` never stalls ~500 ms on first connect.
+  /// `NativeDirectReceiver.acceptNativeOffer` never stalls on first connect.
   public static func warmCapabilities() {
     _ = warmOnce
   }
@@ -24,6 +24,30 @@ public final class NativeVideoDecoder {
   public static var supportsHardwareHevc: Bool { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) }
   public static var supportsHardwareH264: Bool { VTIsHardwareDecodeSupported(kCMVideoCodecType_H264) }
 
+  /// Reports the true decoded chroma subsampling directly from VideoToolbox's output `CVPixelBuffer`
+  /// so telemetry never advertises 4:4:4 when hardware decoded to 4:2:0.
+  public static func decodedChroma(of pixelBuffer: CVPixelBuffer) -> NativeChromaMode {
+    let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
+    switch fmt {
+    case kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
+         kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+         kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
+         kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+         kCVPixelFormatType_32BGRA:
+      return .yuv444
+    case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+         kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+      return .yuv420
+    default:
+      if CVPixelBufferGetPlaneCount(pixelBuffer) >= 2,
+         CVPixelBufferGetWidthOfPlane(pixelBuffer, 0) == CVPixelBufferGetWidthOfPlane(pixelBuffer, 1),
+         CVPixelBufferGetHeightOfPlane(pixelBuffer, 0) == CVPixelBufferGetHeightOfPlane(pixelBuffer, 1) {
+        return .yuv444
+      }
+      return .yuv420
+    }
+  }
+
   private var codec: NativeVideoCodec = .h264
   private var chroma: NativeChromaMode = .yuv420
   private var parameters: [UInt8: Data] = [:]
@@ -31,7 +55,12 @@ public final class NativeVideoDecoder {
   private var format: CMVideoFormatDescription?
   private var session: VTDecompressionSession?
   private var needsKey = true
+  private var lastDecodedFrameId: UInt32?
   private var consecutiveKeyFailures = 0
+  public private(set) var sessionCreateCount = 0
+  public private(set) var lastDecodedPixelFormat: OSType = 0
+  public private(set) var lastDecodedChroma: NativeChromaMode = .yuv420
+  public var isAwaitingRecovery: Bool { needsKey }
   internal var makeSessionOverride: ((CMVideoFormatDescription) -> Bool)?
 
   public init() {}
@@ -45,16 +74,29 @@ public final class NativeVideoDecoder {
     format = nil
     parameters.removeAll()
     pendingParameters.removeAll()
+    lastDecodedFrameId = nil
     consecutiveKeyFailures = 0
+  }
+
+  /// Marks that subsequent regular delta frames must be skipped until an IDR or LTR-refresh frame
+  /// arrives, WITHOUT invalidating the active `VTDecompressionSession` (preserving DPB & LTR frames).
+  public func markNeedsRecovery() {
+    needsKey = true
   }
 
   /// Decodes a single Annex-B access unit synchronously into an IOSurface-backed `DesktopScreenFrame`.
   /// Returns `(frame, ok)` — callers immediately pass `ok` to `NativeTransportSession.notifyFrameDecoded`
   /// to drive the ACK-based LTR recovery loop.
+  ///
+  /// When `isLtrRefresh` is true and an active `VTDecompressionSession` is already alive with its
+  /// DPB intact, the frame is allowed through even while `needsKey == true`, enabling non-IDR LTR
+  /// recovery after dropped or corrupted delta frames.
   public func decode(
     annexB data: Data,
     codec nextCodec: NativeVideoCodec,
-    chroma nextChroma: NativeChromaMode
+    chroma nextChroma: NativeChromaMode,
+    isLtrRefresh: Bool = false,
+    frameId: UInt32? = nil
   ) -> (frame: DesktopScreenFrame?, ok: Bool) {
     if nextCodec != codec || nextChroma != chroma {
       reset()
@@ -87,7 +129,20 @@ public final class NativeVideoDecoder {
 
     pendingParameters.merge(parsedParameters) { _, newest in newest }
     guard hasPicture else { return (nil, !parsedParameters.isEmpty) }
-    if needsKey && !hasKey { return (nil, false) }
+    // Cold start or invalidated session strictly requires a keyframe with parameter sets;
+    // when the VT session & DPB are still alive, allow LTR-refresh frames through recovery gating.
+    if session == nil {
+      guard hasKey else { return (nil, false) }
+    } else if !hasKey && !isLtrRefresh {
+      if needsKey { return (nil, false) }
+      // Never feed an orphaned delta across a missing frameId gap into AppleAVD: feeding an
+      // orphaned delta causes `-12909` which locks the hardware decoder until an IDR, breaking
+      // non-IDR LTR-refresh recovery. Gate before VT so DPB & LTR references stay clean!
+      if let frameId, frameId > 0, let lastId = lastDecodedFrameId, frameId != lastId &+ 1 {
+        needsKey = true
+        return (nil, false)
+      }
+    }
 
     if hasKey {
       let candidate = parameters.merging(pendingParameters) { _, newest in newest }
@@ -138,15 +193,29 @@ public final class NativeVideoDecoder {
     }
 
     guard status == noErr, callbackStatus == noErr, let pixelBuffer = decodedBuffer else {
+      let sessionFatal = status == kVTInvalidSessionErr
+        || callbackStatus == kVTInvalidSessionErr
+        || status == kVTVideoDecoderMalfunctionErr
+        || callbackStatus == kVTVideoDecoderMalfunctionErr
       if hasKey {
         consecutiveKeyFailures += 1
+        invalidate()
+      } else if sessionFatal {
+        invalidate()
+      } else {
+        // Preserve VTDecompressionSession + DPB + acknowledged LTR references across transient delta errors.
+        needsKey = true
       }
-      invalidate()
       return (nil, false)
     }
 
     needsKey = false
     consecutiveKeyFailures = 0
+    if let frameId, frameId > 0 {
+      lastDecodedFrameId = frameId
+    }
+    lastDecodedPixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+    lastDecodedChroma = Self.decodedChroma(of: pixelBuffer)
     let w = CVPixelBufferGetWidth(pixelBuffer)
     let h = CVPixelBufferGetHeight(pixelBuffer)
     let frame = DesktopScreenFrame(
@@ -168,12 +237,12 @@ public final class NativeVideoDecoder {
       return override(format)
     }
     let spec: [CFString: Any] = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true]
-    // For 4:4:4 streams, request hardware 4:4:4 biplanar (`444v` 8-bit, proven 2.16ms on Apple Silicon,
-    // falling back cleanly to 10-bit `x444` or `32BGRA`, and finally NV12 if driver declines).
+    // For 10-bit HEVC Main44410 streams, prefer native 10-bit 4:4:4 biplanar (`x444`) first to avoid
+    // 10->8 bit truncation, then 8-bit `444v`, `32BGRA`, and finally NV12 if the driver declines.
     let preferredFormats: [OSType] = chroma == .yuv444
       ? [
-          kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
           kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
+          kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
           kCVPixelFormatType_32BGRA,
           kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
         ]
@@ -206,6 +275,7 @@ public final class NativeVideoDecoder {
           VTSessionSetProperty(made, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
           VTSessionSetProperty(made, key: kVTDecompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
           session = made
+          sessionCreateCount += 1
           return true
         }
         VTDecompressionSessionInvalidate(made)
@@ -218,76 +288,101 @@ public final class NativeVideoDecoder {
     if let session { VTDecompressionSessionInvalidate(session) }
     session = nil
     needsKey = true
+    lastDecodedFrameId = nil
   }
 
-  /// Dynamically probes whether this Mac's hardware VideoToolbox supports true HEVC Main44410
-  /// hardware decode into full-resolution 4:4:4 biplanar IOSurfaces (`444v` / `x444`).
-  private static func probeHardware444Decode() -> Bool {
-    guard VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) else { return false }
-    var enc: VTCompressionSession?
-    let encSpec: [CFString: Any] = [
-      kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
-      kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
-    ]
-    guard VTCompressionSessionCreate(
-      allocator: nil, width: 128, height: 128, codecType: kCMVideoCodecType_HEVC,
-      encoderSpecification: encSpec as CFDictionary, imageBufferAttributes: nil,
-      compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &enc
-    ) == noErr, let enc else { return false }
-    defer { VTCompressionSessionInvalidate(enc) }
-    guard VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue) == noErr,
-          VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_ProfileLevel, value: "HEVC_Main44410_AutoLevel" as CFString) == noErr,
-          VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse) == noErr,
-          VTCompressionSessionPrepareToEncodeFrames(enc) == noErr else { return false }
+  // Pre-baked minimal 16x16 HEVC Main44410 (chroma_format_idc=3, 10-bit) IDR bitstream
+  // so 4:4:4 hardware decode probing tests `VTDecompressionSession` ONLY (zero encoder requirement,
+  // works on Macs with HW 4:4:4 decode but without HW 4:4:4 encode, and completes in milliseconds).
+  private static let static444VPS = Data([
+    0x40, 0x01, 0x0c, 0x03, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0xbe, 0x08, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x04, 0x30, 0x24,
+  ])
+  private static let static444SPS = Data([
+    0x42, 0x01, 0x03, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0xbe, 0x08, 0x00, 0x00, 0x03, 0x00, 0x00,
+    0x3c, 0x00, 0x00, 0x90, 0x02, 0x84, 0x08, 0x38, 0x09, 0x18, 0x31, 0xc4, 0x02, 0x1d, 0xc8, 0xa4,
+    0x10, 0x5c, 0xfc, 0x27, 0xa1, 0x7d, 0x43, 0x7a, 0xa1, 0xfd, 0x54, 0x11, 0xea, 0xa8, 0x27, 0xd5,
+    0x54, 0x15, 0xea, 0xaa, 0x82, 0xfd, 0x55, 0x54, 0x19, 0xea, 0xaa, 0xa8, 0x37, 0xd5, 0x55, 0x54,
+    0x1d, 0xea, 0xaa, 0xaa, 0x83, 0xfd, 0x55, 0x55, 0x54, 0x08, 0x7a, 0xaa, 0xaa, 0xaa, 0x53, 0x70,
+    0x20, 0x20, 0x20, 0x3f, 0x84, 0x02, 0x08,
+  ])
+  private static let static444PPS = Data([
+    0x44, 0x01, 0xc0, 0x72, 0xf0, 0x5b, 0x24,
+  ])
+  private static let static444IDRSliceAVCC = Data([
+    0x00, 0x00, 0x00, 0x1f, 0x28, 0x01, 0xaf, 0x06, 0x56, 0x89, 0xd0, 0xfd, 0xd1, 0x9f, 0xbf, 0x2c,
+    0x8a, 0x53, 0xe0, 0xc6, 0x93, 0x78, 0xf8, 0x47, 0x1e, 0x70, 0xa4, 0xc8, 0x6d, 0x56, 0x04, 0x7e,
+    0x18, 0x01, 0x40,
+  ])
 
-    var pb: CVPixelBuffer?
-    guard CVPixelBufferCreate(
-      nil, 128, 128, kCVPixelFormatType_32BGRA,
-      [kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]] as CFDictionary, &pb
-    ) == kCVReturnSuccess, let pb else { return false }
-
-    var sample: CMSampleBuffer?
-    _ = VTCompressionSessionEncodeFrame(
-      enc, imageBuffer: pb, presentationTimeStamp: CMTime(value: 0, timescale: 60),
-      duration: .invalid, frameProperties: [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary,
-      infoFlagsOut: nil
-    ) { st, _, sb in
-      if st == noErr { sample = sb }
-    }
-    VTCompressionSessionCompleteFrames(enc, untilPresentationTimeStamp: .invalid)
-    guard let sample, let fd = CMSampleBufferGetFormatDescription(sample),
+  /// Probes whether this Mac's hardware VideoToolbox decoder supports true HEVC Main44410 decode
+  /// into full-resolution 4:4:4 biplanar Metal IOSurfaces (`x444` / `444v`) using a static 16x16
+  /// IDR bitstream against `VTDecompressionSession` ONLY (never creates a `VTCompressionSession`).
+  public static func probeStatic444Decode() -> Bool {
+    guard VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC),
+          let fd = formatDescription([static444VPS, static444SPS, static444PPS], codec: .hevc),
           let ext = CMFormatDescriptionGetExtensions(fd) as? [String: Any],
           let atoms = ext["SampleDescriptionExtensionAtoms"] as? [String: Data],
-          let hvcc = atoms["hvcC"], hvcc.count >= 22,
-          (hvcc[16] & 0x03) == 3 else { // Must actually be chroma_format_idc == 3 (4:4:4)!
+          let hvcc = atoms["hvcC"], hvcc.count >= 17,
+          (hvcc[hvcc.startIndex + 16] & 0x03) == 3 else {
       return false
     }
 
-    var dec: VTDecompressionSession?
+    let sliceLen = static444IDRSliceAVCC.count
+    var block: CMBlockBuffer?
+    guard CMBlockBufferCreateWithMemoryBlock(
+      allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: sliceLen,
+      blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+      dataLength: sliceLen, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block
+    ) == noErr, let block else { return false }
+    let replaced = static444IDRSliceAVCC.withUnsafeBytes { raw -> OSStatus in
+      guard let base = raw.baseAddress else { return -1 }
+      return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block, offsetIntoDestination: 0, dataLength: sliceLen)
+    }
+    guard replaced == kCMBlockBufferNoErr else { return false }
+    var sample: CMSampleBuffer?
+    var sampleSize = sliceLen
+    guard CMSampleBufferCreateReady(
+      allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: fd,
+      sampleCount: 1, sampleTimingEntryCount: 0, sampleTimingArray: nil,
+      sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize, sampleBufferOut: &sample
+    ) == noErr, let sample else { return false }
+
     let decSpec: [CFString: Any] = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true]
-    let decAttrs: [CFString: Any] = [
-      kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
-      kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
-      kCVPixelBufferMetalCompatibilityKey: true,
+    let formats: [OSType] = [
+      kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
+      kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
     ]
-    guard VTDecompressionSessionCreate(
-      allocator: nil, formatDescription: fd, decoderSpecification: decSpec as CFDictionary,
-      imageBufferAttributes: decAttrs as CFDictionary, outputCallback: nil, decompressionSessionOut: &dec
-    ) == noErr, let dec else { return false }
-    defer { VTDecompressionSessionInvalidate(dec) }
-    var hwVal: Unmanaged<CFTypeRef>?
-    guard VTSessionCopyProperty(
-      dec, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-      allocator: nil, valueOut: &hwVal
-    ) == noErr, (hwVal?.takeRetainedValue() as? Bool) == true else { return false }
-    var ok = false
-    let st = VTDecompressionSessionDecodeFrame(dec, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { s, _, img, _, _ in
-      if s == noErr, let img, CVPixelBufferGetPlaneCount(img) == 2,
-         CVPixelBufferGetWidthOfPlane(img, 0) == CVPixelBufferGetWidthOfPlane(img, 1) {
-        ok = true
+    for pixFmt in formats {
+      var dec: VTDecompressionSession?
+      let decAttrs: [CFString: Any] = [
+        kCVPixelBufferPixelFormatTypeKey: pixFmt,
+        kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+        kCVPixelBufferMetalCompatibilityKey: true,
+      ]
+      guard VTDecompressionSessionCreate(
+        allocator: nil, formatDescription: fd, decoderSpecification: decSpec as CFDictionary,
+        imageBufferAttributes: decAttrs as CFDictionary, outputCallback: nil, decompressionSessionOut: &dec
+      ) == noErr, let dec else { continue }
+      defer { VTDecompressionSessionInvalidate(dec) }
+
+      var hwVal: Unmanaged<CFTypeRef>?
+      guard VTSessionCopyProperty(
+        dec, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+        allocator: nil, valueOut: &hwVal
+      ) == noErr, (hwVal?.takeRetainedValue() as? Bool) == true else { continue }
+
+      var ok = false
+      let st = VTDecompressionSessionDecodeFrame(dec, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { s, _, img, _, _ in
+        if s == noErr, let img, decodedChroma(of: img) == .yuv444 {
+          ok = true
+        }
+      }
+      if st == noErr && ok {
+        return true
       }
     }
-    return st == noErr && ok
+    return false
   }
 
   private static func nalKind(of bytes: UnsafeRawBufferPointer, range: Range<Int>, codec: NativeVideoCodec) -> UInt8? {
