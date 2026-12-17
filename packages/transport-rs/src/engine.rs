@@ -3288,9 +3288,29 @@ fn io_loop(
                                             );
                                             let reason = plain_buf[8];
                                             let srtt = s.cc.rtt_us();
-                                            s.ltr.on_recovery_request_at(
-                                                last_good, last_ltr, reason, now_us, srtt,
-                                            );
+                                            let (indep_draining, key_draining) =
+                                                s.inflight_independent_state(now_us);
+                                            let needs_true_key = reason == RECOVERY_KEY_NEEDED
+                                                || reason == RECOVERY_DECODE_ERR;
+                                            let is_post_start_reset = reason == RECOVERY_KEY_NEEDED
+                                                && last_good == 0
+                                                && s.ltr.last_recovery_sent_frame() > 1;
+                                            // Ignore duplicate recovery requests while a matching
+                                            // independent recovery frame is actively draining in
+                                            // `paced_shards` (still allow true IDR to supersede an
+                                            // LTR-P and always honor explicit post-start resets, #82).
+                                            let covered_by_draining = if is_post_start_reset {
+                                                false
+                                            } else if needs_true_key {
+                                                key_draining
+                                            } else {
+                                                indep_draining
+                                            };
+                                            if !covered_by_draining {
+                                                s.ltr.on_recovery_request_at(
+                                                    last_good, last_ltr, reason, now_us, srtt,
+                                                );
+                                            }
                                             emit_advice = Some(s.peek_encoder_advice(100));
                                         }
                                         PKT_INPUT_BUNDLE => {
@@ -4159,6 +4179,12 @@ fn io_loop(
                                 ) {
                                     SendOutcome::Sent => {
                                         s.paced_bytes = s.paced_bytes.saturating_sub(item_bytes);
+                                        if item.shard.meta.is_independent() {
+                                            s.ltr.touch_recovery_tx_us(
+                                                item.shard.meta.frame_id,
+                                                now_us,
+                                            );
+                                        }
                                         if !item.is_parity {
                                             if let Some((_, cached)) = s
                                                 .retransmit_cache

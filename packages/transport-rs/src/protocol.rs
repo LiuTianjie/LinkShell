@@ -484,6 +484,20 @@ impl FrameReassembler {
             return true;
         }
         let interval_us = (srtt_us as u64).saturating_mul(2).clamp(150_000, 600_000);
+        // Suppress periodic `PKT_RECOVERY_REQ` while a valid recovery frame is actively arriving
+        // in `self.pending` (e.g. a 300-400ms IDR on 5.5 Mbps WAN) so Receiver lets NACKs finish
+        // assembling it instead of triggering a redundant back-to-back IDR (#82).
+        let active_recovery_arriving = self.pending.values().any(|a| {
+            let valid = if self.needs_keyframe {
+                a.meta.is_key()
+            } else {
+                a.meta.is_independent()
+            };
+            valid && now_us.saturating_sub(a.last_arrived_us) < interval_us
+        });
+        if active_recovery_arriving {
+            return false;
+        }
         if self.last_released_frame == 0 && self.last_recovery_req_us == 0 {
             if now_us.saturating_sub(connected_since_us) < interval_us.max(200_000) {
                 return false;
@@ -1010,6 +1024,19 @@ impl LtrRecoveryTracker {
 
     pub fn confirmed_frame_id(&self) -> u32 {
         self.confirmed_frame_id
+    }
+
+    pub fn last_recovery_sent_frame(&self) -> u32 {
+        self.last_recovery_sent_frame
+    }
+
+    /// Advances `last_recovery_sent_us` as shards of the latest independent recovery frame
+    /// actually leave `paced_shards`, anchoring the `max(2*srtt, 120ms)` cooldown to TX
+    /// completion rather than encode-start so >150ms WAN IDRs never trigger a back-to-back IDR (#82).
+    pub fn touch_recovery_tx_us(&mut self, frame_id: u32, now_us: u64) {
+        if frame_id == self.last_recovery_sent_frame && self.last_recovery_sent_us > 0 {
+            self.last_recovery_sent_us = self.last_recovery_sent_us.max(now_us);
+        }
     }
 
     /// Invoked when an independent recovery frame expired locally inside Sender's own pacing queue
@@ -2304,5 +2331,88 @@ mod tests {
             .expect("soft discontinuity MUST accept LTR-P refresh frame");
         assert_eq!(recovered.meta.frame_id, 2);
         assert!(!reassembler.needs_recovery());
+    }
+
+    #[test]
+    fn slow_300ms_wan_idr_suppresses_premature_recovery_req_and_anchors_tx_tail_cooldown() {
+        // Reproduces #82: a 150 KB IDR taking 300ms over 5.5 Mbps WAN (srtt=40ms).
+        // 1. Receiver `should_send_recovery_req` MUST stay false while IDR shards actively arrive
+        //    at t=160ms..280ms, and resume if shards actually stall for >= interval_us.
+        let mut reassembler = FrameReassembler::new(150);
+        let idr_meta = VideoFrameMeta {
+            frame_id: 1,
+            ref_frame_id: 0,
+            ltr_token: 10,
+            captured_us: 0,
+            width: 1920,
+            height: 1080,
+            codec: 2,
+            chroma: 0,
+            flags: FRAME_FLAG_KEY | FRAME_FLAG_LTR_MARK,
+            dirty_pct: 100,
+        };
+        let shards = fragment_video_frame(idr_meta, &vec![0xaa; 150_000], 0, |_| 0).unwrap();
+        assert!(shards.len() >= 120);
+
+        // Drip shards from t=20ms through t=300ms: should_send_recovery_req must stay false!
+        for (i, sh) in shards[..shards.len() - 1].iter().enumerate() {
+            let t = 20_000 + (i as u64) * 2_000;
+            assert!(reassembler.on_shard(sh.clone(), t).is_none());
+            if t >= 150_000 {
+                assert!(
+                    !reassembler.should_send_recovery_req(t, 40_000, 0),
+                    "must NOT fire premature PKT_RECOVERY_REQ at t={}ms while IDR shards actively arrive",
+                    t / 1_000
+                );
+            }
+        }
+        // If final shard arrives at t=310ms, frame completes cleanly without ever asking for a 2nd IDR.
+        let done = reassembler
+            .on_shard(shards.last().unwrap().clone(), 310_000)
+            .expect("300ms WAN IDR should complete cleanly");
+        assert_eq!(done.meta.frame_id, 1);
+
+        // Also verify stalled partial IDR DOES trigger retry after >= interval_us (150ms) of silence.
+        reassembler.mark_decode_error();
+        let _ = reassembler.should_send_recovery_req(400_000, 40_000, 0); // consume immediate notify
+        let idr2_shards = fragment_video_frame(
+            VideoFrameMeta { frame_id: 2, ..idr_meta },
+            &vec![0xbb; 60_000],
+            420_000,
+            |_| 0,
+        )
+        .unwrap();
+        assert!(reassembler.on_shard(idr2_shards[0].clone(), 420_000).is_none());
+        assert!(!reassembler.should_send_recovery_req(500_000, 40_000, 0));
+        assert!(
+            reassembler.should_send_recovery_req(580_000, 40_000, 0),
+            "stalled partial IDR (>150ms silence) must resume periodic PKT_RECOVERY_REQ"
+        );
+
+        // 2. Sender `touch_recovery_tx_us` anchors cooldown to TX tail (320ms), NOT encode start (0ms):
+        //    a recovery request arriving at t=220ms or t=360ms (40ms after TX tail) must NOT latch
+        //    a redundant back-to-back IDR, whereas t=450ms (>120ms after TX tail) DOES recover!
+        let mut ltr = LtrRecoveryTracker::new(true);
+        ltr.on_frame_encoded_at(1, &idr_meta, 1_000);
+        ltr.touch_recovery_tx_us(1, 200_000);
+        ltr.on_recovery_request_at(0, 0, RECOVERY_KEY_NEEDED, 220_000, 40_000);
+        assert_eq!(
+            ltr.advice().0,
+            false,
+            "touch_recovery_tx_us must prevent latching duplicate IDR while 300ms IDR is draining at t=220ms"
+        );
+        ltr.touch_recovery_tx_us(1, 320_000);
+        ltr.on_recovery_request_at(0, 0, RECOVERY_EXPIRED, 360_000, 40_000);
+        assert_eq!(
+            ltr.advice().0,
+            false,
+            "delayed recovery request 40ms after TX tail must stay inside 120ms cooldown"
+        );
+        ltr.on_recovery_request_at(0, 0, RECOVERY_EXPIRED, 450_000, 40_000);
+        assert_eq!(
+            ltr.advice().0,
+            true,
+            "genuine recovery request >120ms after TX tail must still recover cleanly"
+        );
     }
 }
