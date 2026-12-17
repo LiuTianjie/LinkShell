@@ -26,6 +26,7 @@ export {
   extractBundlePath,
   extractEnvHomeFromText,
   extractHomeArg,
+  extractHostHelperOwnerPid,
   extractMenubarOwnerPid,
   findStaleArtifacts,
   inspectProcessInventory,

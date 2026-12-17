@@ -34,6 +34,8 @@ bool IsAlwaysUselessHostIp(const std::string& lower_ip) {
   if (lower_ip.empty()) return false;
   if (lower_ip == "::1" || lower_ip.rfind("fe80:", 0) == 0) return true;
   if (lower_ip.rfind("127.", 0) == 0 || lower_ip.rfind("169.254.", 0) == 0) return true;
+  // Proxy Fake-IP TUN ranges (198.18.0.0/15, RFC 2544: Clash/Surge/Mihomo) never carry peer media.
+  if (lower_ip.rfind("198.18.", 0) == 0 || lower_ip.rfind("198.19.", 0) == 0) return true;
   return false;
 }
 

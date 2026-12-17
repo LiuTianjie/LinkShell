@@ -281,6 +281,39 @@ test('Windows native C++20 helpers and WPF setup engine maintain multi-GPU, dyna
   assert.match(installerEngine, /catch\s*\(Win32Exception\)/);
   assert.match(installerEngine, /LinkShell\.Media\.exe/);
   assert.match(installerEngine, /LINKSHELL_WINDOWS_MEDIA/);
+  assert.match(installerEngine, /"LinkShell\.Viewer"/);
+  assert.match(installerEngine, /LINKSHELL_WINDOWS_VIEWER/);
+
+  const installerUpdate = readSrc('InstallerUpdate.cs');
+  assert.match(installerUpdate, /"LinkShell\.Viewer"/);
+  assert.match(installerUpdate, /"LinkShell\.Viewer\.exe"/);
+  // DesktopRunning runs BEFORE InstallerEngine's prepare-update stops the Host; waiting on Host-owned
+  // LinkShell.Media.exe / LinkShell.Screen.exe here would deadlock Windows auto-updates for 60s.
+  const desktopRunningBlock = installerUpdate.slice(
+    installerUpdate.indexOf('bool DesktopRunning()'),
+    installerUpdate.indexOf('internal void Launch()'),
+  );
+  assert.doesNotMatch(desktopRunningBlock, /LinkShell\.Media/);
+  assert.doesNotMatch(desktopRunningBlock, /LinkShell\.Screen/);
+
+  const mediaCommon = readMedia('src/common.hpp');
+  assert.match(mediaCommon, /\bParentProcessWatchdog\b/);
+  assert.match(mediaCommon, /\bOpenProcess\s*\(\s*SYNCHRONIZE\b/);
+  assert.match(mediaCommon, /WaitForSingleObject\s*\(\s*parent\s*,\s*0\s*\)/);
+  assert.match(mediaCommon, /ParseParentPidArgs/);
+  const mediaMain = readMedia('src/main.cpp');
+  assert.match(mediaMain, /\bParseParentPidArg\b/);
+  assert.match(mediaMain, /\bParentProcessWatchdog\b/);
+  const mediaEngineBlock = mediaMain.slice(mediaMain.indexOf('Persistent JSON-lines engine mode'));
+  assert.ok(
+    mediaEngineBlock.indexOf('parent_watchdog.Start(parent_pid)') >= 0 &&
+      mediaEngineBlock.indexOf('parent_watchdog.Start(parent_pid)') < mediaEngineBlock.indexOf('D3DContext::Create(-1, &d3d_err)'),
+    'LinkShell.Media.exe --engine mode must start ParentProcessWatchdog before GPU/WebRTC initialization',
+  );
+  const viewerMain = readMedia('src/viewer/viewer_main.cpp');
+  assert.match(viewerMain, /\bParseParentPidArg\b/);
+  assert.match(viewerMain, /\bParentProcessWatchdog\b/);
+  assert.match(viewerMain, /ParentExited\(\)/);
 
   const manifest = readSrc('app.manifest');
   assert.match(manifest, /PerMonitorV2/);

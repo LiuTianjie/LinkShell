@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import { loadAuth } from "../auth.js";
 import { refreshMembership } from "../pro-membership.js";
 import { isHostStarting, linkshellDir, readPid } from "../utils/daemon.js";
-import { executeCleanTakeover } from "../utils/takeover.js";
+import { executeCleanTakeover, type CleanTakeoverDeps } from "../utils/takeover.js";
 import { prepareDesktopUpdate, recoverDesktopUpdate, stopDesktopUpdateHost } from "./desktop-update.js";
 import {
   followAccountGateway,
@@ -36,6 +36,7 @@ export type DesktopSidecarActionResult =
 export interface DesktopActionHooks {
   onAuthorize?: (provider: OAuthProvider, url: string) => void;
   stderr?: (line: string) => void;
+  takeoverDeps?: CleanTakeoverDeps;
 }
 
 /**
@@ -54,13 +55,38 @@ export function gatewayChoice(raw: unknown): string {
   return url.toString().replace(/\/+$/, "");
 }
 
-async function stopHostAndSweepOrphans(stderr: (line: string) => void): Promise<void> {
+async function stopHostAndSweepOrphans(
+  home: string,
+  version: string,
+  stderr: (line: string) => void,
+  takeoverDeps?: CleanTakeoverDeps,
+): Promise<void> {
   await stopHost();
   if (readPid("host") || await withRunningHost(async () => true)) {
     throw new Error("本机服务尚未停止");
   }
-  const { hostPaths, reapOrphans } = await import("@linkshell/host");
-  await reapOrphans(hostPaths().runDir, stderr);
+  const { hostPaths, inspectProcessInventory, reapOrphans } = await import("@linkshell/host");
+  const inventory = takeoverDeps?.inspectInventory
+    ? await takeoverDeps.inspectInventory(home).catch(() => undefined)
+    : await inspectProcessInventory({ home }).catch(() => undefined);
+  const hasKillableHelpers = Boolean(
+    inventory?.processes.some((proc) => !proc.protectedSelfOrAncestor && proc.kind !== "windows-app"),
+  );
+  if (hasKillableHelpers) {
+    await executeCleanTakeover(
+      {
+        home,
+        expectedVersion: version,
+        reason: "manual",
+        skipStart: true,
+        log: stderr,
+      },
+      takeoverDeps,
+    );
+  } else {
+    const reap = takeoverDeps?.reapHostOrphans ?? reapOrphans;
+    await reap(hostPaths(home).runDir, stderr);
+  }
 }
 
 /**
@@ -112,13 +138,13 @@ export async function runDesktopSidecarAction(
       if (modeStatus.hostMode === "service") {
         return { kind: "json", payload: { status: "running", hostMode: "service", keptRunning: true } };
       }
-      await stopHostAndSweepOrphans(stderr);
+      await stopHostAndSweepOrphans(home, version, stderr, hooks.takeoverDeps);
       return { kind: "json", payload: { status: "stopped", hostMode: "app" } };
     }
     case "quit-all": {
       // Explicit tray/menu action ("停止后台服务并退出"): stops Host even in `service` mode via OS supervisor.
       const modeStatus = await resolveHostMode(home);
-      await stopHostAndSweepOrphans(stderr);
+      await stopHostAndSweepOrphans(home, version, stderr, hooks.takeoverDeps);
       return { kind: "json", payload: { status: "stopped", hostMode: modeStatus.hostMode } };
     }
     case "install-service": {

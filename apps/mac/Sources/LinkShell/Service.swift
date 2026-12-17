@@ -17,6 +17,7 @@ final class Service {
   private let options: ScreenSession.Options
   private var controls: [String: Control] = [:]
   private var session: ScreenSession?
+  private var nativeSession: NativeScreenSender?
   private var mediaLab: (id: String, run: MediaLab)?
   private var streams: [String: StreamSession] = [:]
   private var previews: [String: ComputerPreview] = [:]
@@ -30,12 +31,16 @@ final class Service {
   func start() {
     VirtualMicManager.shared.recoverOrphanedDefaultInputOnLaunch()
     link.emit(status())
+    if !Launch.dryRun {
+      Engine.warmSender()
+    }
     watch = Watch(link: link) { [unowned self] in Array(controls.values) }
     link.read(each: { [unowned self] command in handle(command) }, end: { [unowned self] in
       // The host went: nothing stays pressed, the keyboard is the user's own again, and the app
       // goes too. Its captures and encoders end with it.
       for control in controls.values { control.releaseAll() }
       session?.close()
+      nativeSession?.close()
       VirtualMicManager.shared.restoreDefaultInputIfNeeded()
       mediaLab?.run.close()
       for preview in previews.values { preview.close() }
@@ -49,6 +54,7 @@ final class Service {
   private var activeViewers: Int {
     var ids = Set(controls.keys)
     if let viewer = session?.viewer { ids.insert(viewer) }
+    if let viewer = nativeSession?.viewer { ids.insert(viewer) }
     ids.formUnion(streams.keys)
     return ids.count
   }
@@ -57,6 +63,8 @@ final class Service {
     var status = Permissions.status()
     status["preview"] = true
     status["videoReconfigure"] = true
+    status["nativeTransport"] = true
+    status["chroma444"] = VideoCompressor.supportsHardware444()
     status["privacy"] = true
     status["audio"] = true
     status["mic"] = true
@@ -71,7 +79,10 @@ final class Service {
     guard let kind = command["t"] as? String else { return }
     switch kind {
     case "status": return link.emit(status())
-    case "displays": return link.emit(["t": "displays", "list": Display.list()])
+    case "displays":
+      link.emit(["t": "displays", "list": Display.list()])
+      ScreenCapturer.warmShareableContent()
+      return
     case "privacy", "screen.privacy":
       var response = ScreenPrivacy.shared.apply(
         curtain: command["curtain"] as? Bool,
@@ -182,10 +193,33 @@ final class Service {
       ScreenPrivacy.shared.viewerDisconnected(remainingViewers: activeViewers)
     case "rtc.open":
       // One viewer of the video track at a time: the latest wins.
+      nativeSession?.close()
+      nativeSession = nil
       session?.close()
       let opened = ScreenSession(request: ScreenRequest(viewer: id, command), options: options, link: link)
       session = opened
       opened.start()
+    case "native.open":
+      session?.close()
+      session = nil
+      nativeSession?.close()
+      let opened = NativeScreenSender(viewer: id, command: command, link: link)
+      nativeSession = opened
+      opened.start()
+    case "native.answer":
+      if let answer = command["answer"] as? String { watchedNative(by: id)?.acceptAnswer(answer) }
+    case "native.configure":
+      watchedNative(by: id)?.configure(command)
+    case "native.audio":
+      if let number = command["enabled"] as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+        let excludes = (command["excludesCurrentProcessAudio"] as? NSNumber)
+          .flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil }
+        watchedNative(by: id)?.setAudio(number.boolValue, excludesCurrentProcessAudio: excludes)
+      }
+    case "native.close":
+      watchedNative(by: id)?.close()
+      if nativeSession?.viewer == id { nativeSession = nil }
+      ScreenPrivacy.shared.viewerDisconnected(remainingViewers: activeViewers)
     case "rtc.answer":
       if let sdp = command["sdp"] as? String { watched(by: id)?.answer(sdp) }
     case "rtc.ice":
@@ -243,5 +277,9 @@ final class Service {
   /// The session, if it is this viewer's: what is said to one since replaced is dropped.
   private func watched(by id: String) -> ScreenSession? {
     session?.viewer == id ? session : nil
+  }
+
+  private func watchedNative(by id: String) -> NativeScreenSender? {
+    nativeSession?.viewer == id ? nativeSession : nil
   }
 }

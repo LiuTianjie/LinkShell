@@ -35,6 +35,9 @@ jobs:
         with:
           node-version: '22'
           cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch == 'arm64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
       - uses: actions/cache@v4
         with:
           path: apps/windows/build/webrtc-cache

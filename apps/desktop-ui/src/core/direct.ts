@@ -36,6 +36,9 @@ export const browserDirect: DirectConnector = (iceServers) => {
           };
           // Resolve early once host + srflx candidates arrive instead of waiting the full 1.5-2 s
           // for unreachable IPv6 / secondary STUN timeouts before opening HostStreams on LAN/WAN.
+          // When STUN servers are configured, allow 650 ms for WAN srflx replies before falling back
+          // to host-only; when no ICE servers are configured, settle in 50 ms after host arrives.
+          const hostOnlyGraceMs = iceServers.length > 0 ? 650 : 50;
           const onCandidate = (event: RTCPeerConnectionIceEvent) => {
             const line = event.candidate?.candidate;
             if (!line) {
@@ -47,7 +50,7 @@ export const browserDirect: DirectConnector = (iceServers) => {
             if (hasHost && hasSrflx) {
               armSettle(50);
             } else if (hasHost && !settleTimer) {
-              armSettle(250);
+              armSettle(hostOnlyGraceMs);
             }
           };
           const hardTimer = setTimeout(finish, 1500);

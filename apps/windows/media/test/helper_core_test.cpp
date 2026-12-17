@@ -73,7 +73,31 @@ int main() {
   // 5. Fusion self-exclusion & window->app resolution.
   assert(IsOwnLinkShellEntry("com.bd.linkshell", ""));
   assert(IsOwnLinkShellEntry("SomeApp", "C:\\Program Files\\LinkShell\\ScreenService\\LinkShell.Screen.exe"));
+  assert(IsOwnLinkShellEntry("SomeApp", "C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Viewer.exe"));
   assert(!IsOwnLinkShellEntry("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "C:\\Windows\\notepad.exe"));
+
+  // 5b. Strict --parent-pid parsing (rejects negative numbers, whitespace, overflow, zero, and self PID).
+  assert(ParseParentPidValue("1234", 9999) == 1234u);
+  assert(ParseParentPidValue("4294967295", 9999) == 4294967295u);
+  assert(ParseParentPidValue("4294967296", 9999) == 0u);
+  assert(ParseParentPidValue("0", 9999) == 0u);
+  assert(ParseParentPidValue("-1", 9999) == 0u);
+  assert(ParseParentPidValue(" 1234", 9999) == 0u);
+  assert(ParseParentPidValue("+1234", 9999) == 0u);
+  assert(ParseParentPidValue("1234abc", 9999) == 0u);
+  assert(ParseParentPidValue("9999", 9999) == 0u);
+  {
+    const char* argv_split[] = {"LinkShell.Media.exe", "--engine", "--parent-pid", "4321"};
+    assert(ParseParentPidArgs(4, argv_split, 100) == 4321u);
+    const char* argv_eq[] = {"LinkShell.Viewer.exe", "--parent-pid=8765"};
+    assert(ParseParentPidArgs(2, argv_eq, 100) == 8765u);
+    const char* argv_neg[] = {"LinkShell.Viewer.exe", "--parent-pid", "-1"};
+    assert(ParseParentPidArgs(3, argv_neg, 100) == 0u);
+    const char* argv_self[] = {"LinkShell.Viewer.exe", "--parent-pid=100"};
+    assert(ParseParentPidArgs(2, argv_self, 100) == 0u);
+    const char* argv_missing[] = {"LinkShell.Viewer.exe", "--parent-pid"};
+    assert(ParseParentPidArgs(2, argv_missing, 100) == 0u);
+  }
 
   CiStringSet catalog = {"Chrome", "Chrome._crx_abcd", "Notepad", "Code"};
   CiStringSet fused = {"Chrome", "Code"};

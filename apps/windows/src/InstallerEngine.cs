@@ -216,7 +216,7 @@ namespace LinkShell.Windows {
         static void ReleaseTargetHelpers(string root) {
             string normalizedRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
             int selfPid = Process.GetCurrentProcess().Id;
-            string[] names = new[] { "LinkShell.Media", "LinkShell.Screen", "node" };
+            string[] names = new[] { "LinkShell.Media", "LinkShell.Screen", "LinkShell.Viewer", "node" };
             foreach (string name in names) {
                 foreach (var process in Process.GetProcessesByName(name)) {
                     try {
@@ -318,6 +318,7 @@ namespace LinkShell.Windows {
             start.EnvironmentVariables["LINKSHELL_APP_BUNDLE"] = root;
             start.EnvironmentVariables["LINKSHELL_WINDOWS_HELPER"] = Path.Combine(root, "LinkShell.Screen.exe");
             start.EnvironmentVariables["LINKSHELL_WINDOWS_MEDIA"] = Path.Combine(root, "LinkShell.Media.exe");
+            start.EnvironmentVariables["LINKSHELL_WINDOWS_VIEWER"] = Path.Combine(root, "LinkShell.Viewer.exe");
             if (home != null) start.EnvironmentVariables["LINKSHELL_HOME"] = home;
             using (var child = Process.Start(start)) {
                 var output = child.StandardOutput.ReadToEndAsync(); var errors = child.StandardError.ReadToEndAsync();

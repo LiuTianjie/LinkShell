@@ -91,4 +91,18 @@ final class ScreenConfigurationTests: XCTestCase {
     XCTAssertFalse(gate.accepts(try event()), "Generation checking cannot be silently downgraded")
     XCTAssertTrue(gate.accepts(try event(generation: 10)))
   }
+
+  func testSameStreamAllowsInPlaceMaxFpsUpdatesWithoutRestartingCapture() {
+    let base = ScreenConfiguration(requestId: 0, screen: 0, maxWidth: 2560, maxFps: 120, paused: false)
+    let settled60 = ScreenConfiguration(requestId: 1, screen: 0, maxWidth: 2560, maxFps: 60, paused: false, inputGeneration: 1)
+    let changedWidth = ScreenConfiguration(requestId: 2, screen: 0, maxWidth: 1920, maxFps: 120, paused: false)
+    let changedScreen = ScreenConfiguration(requestId: 3, screen: 1, maxWidth: 2560, maxFps: 120, paused: false)
+    let paused = ScreenConfiguration(requestId: 4, screen: 0, maxWidth: 2560, maxFps: 120, paused: true)
+
+    XCTAssertFalse(settled60.sameCapture(as: base))
+    XCTAssertTrue(settled60.sameStream(as: base))
+    XCTAssertFalse(changedWidth.sameStream(as: base))
+    XCTAssertFalse(changedScreen.sameStream(as: base))
+    XCTAssertFalse(paused.sameStream(as: base))
+  }
 }

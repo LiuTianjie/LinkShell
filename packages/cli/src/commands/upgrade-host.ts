@@ -1,9 +1,14 @@
 import type { GatewayStatus, MachineInfo } from "@linkshell/wire";
-import { inspectProcessInventory } from "@linkshell/host";
+import { hostPaths, inspectProcessInventory, reapOrphans } from "@linkshell/host";
 import { ensureHostRunning, resolveGateway, resolveHostMode, withRunningHost } from "./host.js";
 import * as daemon from "../utils/daemon.js";
 import { restartManagedHostService } from "./service.js";
-import { executeCleanTakeover, type CleanTakeoverDeps } from "../utils/takeover.js";
+import {
+  executeCleanTakeover,
+  HELPER_PROCESS_KINDS,
+  isHelperOwnedByHost,
+  type CleanTakeoverDeps,
+} from "../utils/takeover.js";
 
 interface HostSnapshot {
   machine: MachineInfo;
@@ -24,25 +29,70 @@ function checkIdentity(before: HostSnapshot, after: HostSnapshot): void {
   }
 }
 
+async function resolveModeSafe(home: string) {
+  try {
+    if (typeof resolveHostMode === "function") {
+      return await resolveHostMode(home);
+    }
+  } catch {
+    // Fall back to app mode if host mode inspection is unavailable.
+  }
+  return { hostMode: "app" as const, serviceInstalled: false, serviceRunning: false };
+}
+
 /** Runs in the installed CLI, including when a second upgrade repairs an older host or sweeps stale duplicates. */
 export async function upgradeRunningHost(version: string, deps: UpgradeHostDeps = {}): Promise<void> {
+  const home = daemon.linkshellDir();
+  const inspect = () =>
+    deps.takeoverDeps?.inspectInventory
+      ? deps.takeoverDeps.inspectInventory(home)
+      : inspectProcessInventory({ home }).catch(() => undefined);
+
   const before = await withRunningHost(async (client) => ({
     machine: await client.call("machine.info", {}, 3000),
     gateway: await client.call("gateway.status", {}, 3000),
   }));
   if (!before) {
+    // Even when the host is stopped, sweep any leftover stale helpers or legacy bridges for this home.
+    const stoppedInventory = await inspect();
+    const hasStoppedStale = Boolean(
+      stoppedInventory?.processes.some((p) => !p.protectedSelfOrAncestor && p.kind !== "windows-app"),
+    );
+    if (hasStoppedStale) {
+      await executeCleanTakeover(
+        {
+          home,
+          expectedVersion: version,
+          reason: "upgrade",
+          skipStart: true,
+        },
+        {
+          resolveMode: () => resolveModeSafe(home),
+          ...deps.takeoverDeps,
+        },
+      );
+    } else {
+      const reap = deps.takeoverDeps?.reapHostOrphans ?? reapOrphans;
+      await reap(hostPaths(home).runDir, () => {}).catch(() => 0);
+    }
     process.stderr.write(`  Host is stopped; its next start will use ${version}.\n`);
     return;
   }
 
-  const home = daemon.linkshellDir();
-  const inventory = deps.takeoverDeps?.inspectInventory
-    ? await deps.takeoverDeps.inspectInventory(home)
-    : await inspectProcessInventory({ home }).catch(() => undefined);
+  const inventory = await inspect();
   const activeHosts = inventory?.processes.filter((p) => p.kind === "host" && !p.protectedSelfOrAncestor) ?? [];
-  const hasDuplicates = activeHosts.length > 1 || Boolean(inventory?.processes.some((p) => p.kind === "legacy-bridge"));
+  const pid = daemon.readPid("host");
+  const liveHostPid = pid ?? (activeHosts.length === 1 ? activeHosts[0]!.pid : undefined);
+  const nonProtectedHelpers =
+    inventory?.processes.filter((p) => !p.protectedSelfOrAncestor && HELPER_PROCESS_KINDS.has(p.kind)) ?? [];
+  const hasOrphanedHelpers = nonProtectedHelpers.some((p) => !isHelperOwnedByHost(p, liveHostPid));
+  const hasLegacyBridge = Boolean(
+    inventory?.processes.some((p) => p.kind === "legacy-bridge" && !p.protectedSelfOrAncestor),
+  );
+  const hasDuplicatesOrOrphans = activeHosts.length > 1 || hasLegacyBridge || hasOrphanedHelpers;
+  const hasOldVersionHelpers = before.machine.hostVersion !== version && nonProtectedHelpers.length > 0;
 
-  if (before.machine.hostVersion !== version || hasDuplicates) {
+  if (before.machine.hostVersion !== version || hasDuplicatesOrOrphans) {
     const restartManaged =
       deps.restartManagedService ??
       ((targetHome: string) => restartManagedHostService({ linkshellHome: targetHome, waitTimeoutMs: 20_000 }));
@@ -59,8 +109,37 @@ export async function upgradeRunningHost(version: string, deps: UpgradeHostDeps 
 
     if (managedOutcome === "restarted") {
       process.stderr.write(`  Restarted supervised host service ${before.machine.hostVersion} → ${version}.\n`);
+      const postRestartInventory = await inspect();
+      const newHostPid = daemon.readPid("host");
+      const postHosts =
+        postRestartInventory?.processes.filter((p) => !p.protectedSelfOrAncestor && p.kind === "host") ?? [];
+      const leftoverStale =
+        postRestartInventory?.processes.filter((p) => {
+          if (p.protectedSelfOrAncestor || p.kind === "windows-app") return false;
+          if (newHostPid && p.pid === newHostPid) return false;
+          if (newHostPid && !p.isUnpackedBundle && isHelperOwnedByHost(p, newHostPid)) return false;
+          if (!newHostPid && p.kind === "host" && postHosts.length === 1) return false;
+          return true;
+        }) ?? [];
+      if (leftoverStale.length > 0) {
+        await executeCleanTakeover(
+          {
+            home,
+            expectedVersion: version,
+            reason: "upgrade",
+            expectedMachineId: before.machine.machineId,
+            expectedIdentityId: before.machine.relayMachineId ?? before.gateway.machine?.id,
+            expectedDeviceIds: before.gateway.devices.map((d) => d.id),
+          },
+          {
+            resolveMode: () => resolveModeSafe(home),
+            ...deps.takeoverDeps,
+          },
+        );
+      } else {
+        await reapOrphans(hostPaths(home).runDir, () => {}).catch(() => 0);
+      }
     } else {
-      const pid = daemon.readPid("host");
       const env = { ...process.env, ...(pid ? daemon.readHostLaunch(pid) : {}) };
       // Older hosts did not save launch options. Keep even an environment-only
       // gateway choice while continuing to use the same home, keys and login.
@@ -68,12 +147,30 @@ export async function upgradeRunningHost(version: string, deps: UpgradeHostDeps 
         env.LINKSHELL_GATEWAY = before.gateway.url ?? "off";
       }
       process.stderr.write(`  Restarting host ${before.machine.hostVersion} → ${version} (running agent turns will stop)...\n`);
-      if (pid && !hasDuplicates && !deps.takeoverDeps) {
-        // Fast path preserving exact daemon stop semantics, followed by orphan/stale sweep if any remain.
+      if (pid && !hasDuplicatesOrOrphans && !hasOldVersionHelpers && !deps.takeoverDeps) {
+        // Fast path preserving exact daemon stop semantics, followed by stale-helper sweep & orphan reap.
         await daemon.stopDaemonAndWait("host", 30_000, pid);
+        const postStopInventory = await inspect();
+        const remainingHelpers =
+          postStopInventory?.processes.filter((p) => !p.protectedSelfOrAncestor && p.kind !== "windows-app") ?? [];
+        if (remainingHelpers.length > 0) {
+          await executeCleanTakeover(
+            {
+              home,
+              expectedVersion: version,
+              reason: "upgrade",
+              skipStart: true,
+            },
+            {
+              resolveMode: () => resolveModeSafe(home),
+            },
+          );
+        } else {
+          await reapOrphans(hostPaths(home).runDir, () => {}).catch(() => 0);
+        }
         await ensureHostRunning(env);
       } else {
-        // Missing PID file, duplicate processes, or explicit clean-takeover path: run full 4-phase sweeper.
+        // Missing PID file, duplicate/stale helpers, or explicit clean-takeover path: run full 4-phase sweeper.
         await executeCleanTakeover(
           {
             home,
@@ -85,7 +182,7 @@ export async function upgradeRunningHost(version: string, deps: UpgradeHostDeps 
             expectedDeviceIds: before.gateway.devices.map((d) => d.id),
           },
           {
-            resolveMode: async () => resolveHostMode(home).catch(() => ({ hostMode: "app", serviceInstalled: false, serviceRunning: false })),
+            resolveMode: () => resolveModeSafe(home),
             ...deps.takeoverDeps,
           },
         );

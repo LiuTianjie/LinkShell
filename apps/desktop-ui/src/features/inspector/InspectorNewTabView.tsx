@@ -6,7 +6,7 @@ import {
   type FormEvent,
   type JSX,
 } from "react";
-import type { SessionView, TaskRecords } from "@linkshell/client-core";
+import type { SessionView, TaskRecords, TimelineItem } from "@linkshell/client-core";
 import type {
   MachineInfo,
   McpApp,
@@ -268,40 +268,49 @@ export function InspectorNewTabView({
       });
     }
     if (view) {
-      for (const item of view.items) {
-        if (
-          item.kind === "tool" &&
-          (item.detail?.type === "subagent" || item.sub !== undefined)
-        ) {
-          const detail =
-            item.detail?.type === "subagent" ? item.detail : undefined;
-          if (detail && detail.action && detail.action !== "spawn") continue;
-          const existing = map.get(item.id);
-          const st = detail?.workflow?.state ?? detail?.state;
-          const running =
-            existing?.running ??
-            (st === "running" ||
-              (!st &&
-                (item.status === "in_progress" || item.status === "pending")));
-          const failed =
-            existing?.failed ?? (st === "failed" || item.status === "failed");
-          map.set(item.id, {
-            toolCallId: item.id,
-            title:
-              existing?.title ||
-              detail?.name ||
-              detail?.agentType ||
-              item.title ||
-              "Subagent",
-            task: existing?.task ?? detail?.task,
-            running,
-            failed,
-            startedAt: existing?.startedAt ?? item.ts,
-          });
+      const visit = (items: readonly TimelineItem[]) => {
+        for (const item of items) {
+          if (item.kind !== "tool") continue;
+          if (item.detail?.type === "subagent" || item.sub !== undefined) {
+            const detail =
+              item.detail?.type === "subagent" ? item.detail : undefined;
+            if (!detail || !detail.action || detail.action === "spawn") {
+              const existing = map.get(item.id);
+              const st = detail?.workflow?.state ?? detail?.state;
+              const running =
+                existing?.running ??
+                (st === "running" ||
+                  st === "paused" ||
+                  st === "pending" ||
+                  (!st &&
+                    (item.status === "in_progress" ||
+                      item.status === "pending" ||
+                      item.sub?.turnActive === true)));
+              const failed =
+                existing?.failed ?? (st === "failed" || item.status === "failed");
+              map.set(item.id, {
+                toolCallId: item.id,
+                title:
+                  existing?.title ||
+                  detail?.name ||
+                  detail?.agentType ||
+                  item.title ||
+                  "Subagent",
+                task: existing?.task ?? detail?.task,
+                running,
+                failed,
+                startedAt: existing?.startedAt ?? item.ts,
+              });
+            }
+          }
+          if (item.sub?.items.length) visit(item.sub.items);
         }
-      }
+      };
+      visit(view.items);
     }
-    return Array.from(map.values());
+    return Array.from(map.values()).sort(
+      (a, b) => Number(b.running) - Number(a.running) || (b.startedAt ?? 0) - (a.startedAt ?? 0),
+    );
   }, [subagents, view]);
 
   const runningSubagentsCount = useMemo(

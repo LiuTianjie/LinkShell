@@ -18,8 +18,10 @@ jobs:
         with:
           node-version: "22"
           cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
       # Exactly what the lockfile says: a package.json changed without it fails here, not on a user's machine.
       - run: pnpm install --frozen-lockfile
+      - run: cargo test --release --manifest-path packages/transport-rs/Cargo.toml
       - run: pnpm -r --filter "./packages/*" build
       # Everything in TypeScript, the app included (it is checked against the packages just built).
       - run: pnpm typecheck

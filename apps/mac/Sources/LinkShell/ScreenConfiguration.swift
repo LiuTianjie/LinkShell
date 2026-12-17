@@ -36,6 +36,11 @@ struct ScreenConfiguration: Equatable {
     screen == other.screen && maxWidth == other.maxWidth && maxFps == other.maxFps && paused == other.paused
   }
 
+  /// Same underlying capture stream (only `maxFps` may differ, which `ScreenCapturer.setRate` updates in-place).
+  func sameStream(as other: ScreenConfiguration) -> Bool {
+    screen == other.screen && maxWidth == other.maxWidth && paused == other.paused
+  }
+
   private static func integer(_ value: Any?) -> Int? {
     guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
     let value = number.doubleValue

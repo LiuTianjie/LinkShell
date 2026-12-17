@@ -21,6 +21,8 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
   var onStop: ((String) -> Void)?
   /// Each new picture and the host time it was displayed, on the capture queue.
   var onPicture: ((CVPixelBuffer, Double) -> Void)?
+  /// Native transport capture hook: `(pixelBuffer, stampNs, displayedSec, dirtyRects, isRepeat)`.
+  var onDirtyFrame: ((CVPixelBuffer, Int64, Double, [CGRect]?, Bool) -> Void)?
   /// Each captured audio buffer (on `audioQueue`) when audio capture is enabled.
   var onAudio: ((CMSampleBuffer) -> Void)? {
     get { audioLock.lock(); defer { audioLock.unlock() }; return _onAudio }
@@ -35,6 +37,7 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
   private var stream: SCStream?
   private var configuration: SCStreamConfiguration?
   private var fps = 0
+  private var chroma444Enabled = false
   private var audioEnabled = false
   private var excludesCurrentProcessAudio = false
   private var audioOutputAdded = false
@@ -117,16 +120,24 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
     }
   }
 
-  func start(display: Display, width: Int, height: Int, fps: Int, audio: Bool = false, excludesCurrentProcessAudio: Bool = false, done: @escaping (String?) -> Void) {
+  /// Pre-warms `SCShareableContent` during display listing when Screen Recording is already granted
+  /// so the immediately following `rtc.open` skips a 40-120 ms `replayd` XPC round-trip.
+  static func warmShareableContent() {
+    guard !Launch.dryRun, CGPreflightScreenCaptureAccess() else { return }
+    fetchShareableContent(maxAge: 1.5) { _, _ in }
+  }
+
+  func start(display: Display, width: Int, height: Int, fps: Int, audio: Bool = false, excludesCurrentProcessAudio: Bool = false, allowCachedContent: Bool = false, chroma444: Bool = false, done: @escaping (String?) -> Void) {
     queue.async {
       guard !self.stopped else { return done("the capture was stopped") }
       self.fps = fps
+      self.chroma444Enabled = chroma444
       self.audioEnabled = audio
       self.excludesCurrentProcessAudio = excludesCurrentProcessAudio
       self.setAudioActive(audio)
       self.displayID = display.id
       self.starting = true
-      Self.fetchShareableContent(maxAge: 0) { content, error in
+      let handleContent: (SCShareableContent?, Error?) -> Void = { content, error in
         self.queue.async {
           guard !self.stopped else {
             self.starting = false
@@ -141,8 +152,12 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
           configuration.width = width
           configuration.height = height
           configuration.minimumFrameInterval = Self.interval(fps: self.fps)
-          configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-          configuration.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+          // Full-chroma BGRA IOSurface feeds hardware HEVC Main44410 without 4:2:0 subsampling loss;
+          // standard 4:2:0 uses NV12 IOSurface directly.
+          configuration.pixelFormat = self.chroma444Enabled ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+          if !self.chroma444Enabled {
+            configuration.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+          }
           configuration.colorSpaceName = CGColorSpace.sRGB
           configuration.queueDepth = Tuning.captureQueueDepth
           // The pointer goes to the viewer by itself (the `cursor` channel) and is drawn there.
@@ -190,7 +205,11 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
               }
               self.configuration = configuration
               // Settings changed while the stream was starting.
+              let expectedPixelFormat: OSType = self.chroma444Enabled
+                ? kCVPixelFormatType_32BGRA
+                : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
               if configuration.minimumFrameInterval != Self.interval(fps: self.fps)
+                || configuration.pixelFormat != expectedPixelFormat
                 || configuration.capturesAudio != self.audioEnabled
                 || configuration.excludesCurrentProcessAudio != self.excludesCurrentProcessAudio {
                 self.update(done: { _ in })
@@ -201,6 +220,22 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
             }
           }
         }
+      }
+      if allowCachedContent {
+        let curtainIDs = ScreenPrivacy.shared.curtainWindowIDs()
+        Self.fetchShareableContent(maxAge: 2.0) { content, error in
+          let hasDisplay = content?.displays.contains(where: { $0.displayID == display.id }) == true
+          let hasCurtains = curtainIDs.isEmpty || (content.map { snapshot in
+            curtainIDs.isSubset(of: Set(snapshot.windows.map(\.windowID)))
+          } ?? false)
+          if hasDisplay && hasCurtains {
+            handleContent(content, error)
+          } else {
+            Self.fetchShareableContent(maxAge: 0, completion: handleContent)
+          }
+        }
+      } else {
+        Self.fetchShareableContent(maxAge: 0, completion: handleContent)
       }
     }
   }
@@ -368,7 +403,7 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
         Self.fusionAnnotate?(self.displayID, last, mach_absolute_time())
       }
       self.counts.repeated += 1
-      self.send(last, at: now, now: now)
+      self.send(last, at: now, now: now, displayed: Double(now) / 1e9, dirtyRects: nil, isRepeat: false)
     }
   }
 
@@ -395,6 +430,18 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
       guard !self.stopped else { return done("the capture was stopped") }
       self.fps = fps
       // Not started yet: the rate it starts with.
+      guard self.stream != nil, self.configuration != nil else { return done(nil) }
+      self.update(done: done)
+    }
+  }
+
+  /// Dynamically switches capture pixel format between full-chroma `32BGRA` (for HEVC 4:4:4)
+  /// and native `420v` NV12 (for 4:2:0) in-place without recreating `SCStream`.
+  func setChroma444(_ enabled: Bool, done: @escaping (String?) -> Void = { _ in }) {
+    queue.async {
+      guard !self.stopped else { return done("the capture was stopped") }
+      guard self.chroma444Enabled != enabled else { return done(nil) }
+      self.chroma444Enabled = enabled
       guard self.stream != nil, self.configuration != nil else { return done(nil) }
       self.update(done: done)
     }
@@ -509,9 +556,9 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
     lastNew = now
     counts.captured += 1
     FrameTrace.mark("captured")
-    send(buffer, at: stamp, now: now)
+    let displayed = (attachments?[.displayTime] as? UInt64).map { HostClock.seconds(mach: $0) } ?? Double(stamp) / 1e9
+    send(buffer, at: stamp, now: now, displayed: displayed, dirtyRects: onDirtyFrame != nil ? DirtyRegionTracker.extractDirtyRects(from: attachments) : nil, isRepeat: false)
     if let onPicture {
-      let displayed = (attachments?[.displayTime] as? UInt64).map { HostClock.seconds(mach: $0) } ?? Double(stamp) / 1e9
       onPicture(buffer, displayed)
     }
   }
@@ -554,19 +601,47 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
         return done(error.localizedDescription)
       }
     }
+    let prevPixelFormat = configuration.pixelFormat
+    let prevColorMatrix = configuration.colorMatrix
+    let nextPixelFormat: OSType = chroma444Enabled
+      ? kCVPixelFormatType_32BGRA
+      : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     configuration.minimumFrameInterval = Self.interval(fps: fps)
+    configuration.pixelFormat = nextPixelFormat
+    if !chroma444Enabled {
+      configuration.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+    }
     configuration.capturesAudio = audioEnabled
     configuration.sampleRate = ScreenAudioConstants.sampleRate
     configuration.channelCount = ScreenAudioConstants.channels
     configuration.excludesCurrentProcessAudio = excludesCurrentProcessAudio
-    stream.updateConfiguration(configuration) { error in done(error?.localizedDescription) }
+    stream.updateConfiguration(configuration) { [weak self] error in
+      if let error, prevPixelFormat != nextPixelFormat {
+        self?.queue.async {
+          guard let self, self.stream === stream, let cfg = self.configuration else { return }
+          // Keep the stored configuration consistent so later setRate/setAudio calls are not poisoned
+          // if a macOS version refuses in-place pixelFormat changes on a running SCStream.
+          cfg.pixelFormat = prevPixelFormat
+          cfg.colorMatrix = prevColorMatrix
+          self.chroma444Enabled = (prevPixelFormat == kCVPixelFormatType_32BGRA)
+        }
+        done(error.localizedDescription)
+        return
+      }
+      done(error?.localizedDescription)
+    }
   }
 
-  private func send(_ buffer: CVPixelBuffer, at stamp: Int64, now: Int64) {
+  private func send(_ buffer: CVPixelBuffer, at stamp: Int64, now: Int64, displayed: Double? = nil, dirtyRects: [CGRect]? = nil, isRepeat: Bool = false) {
     if lastSent != 0 { counts.gap = max(counts.gap, Double(now - lastSent) / 1e9) }
     lastSent = now
-    let frame = RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: buffer), rotation: ._0, timeStampNs: stamp)
-    delegate?.capturer(self, didCapture: frame)
+    if let onDirtyFrame {
+      onDirtyFrame(buffer, stamp, displayed ?? Double(stamp) / 1e9, dirtyRects, isRepeat)
+    }
+    if let delegate {
+      let frame = RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: buffer), rotation: ._0, timeStampNs: stamp)
+      delegate.capturer(self, didCapture: frame)
+    }
   }
 
   /// Fused apps come and go: the filter follows them without restarting the stream.
@@ -614,7 +689,7 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
         Self.fusionAnnotate?(self.displayID, last, shown)
       }
       self.counts.repeated += 1
-      self.send(last, at: now, now: now)
+      self.send(last, at: now, now: now, displayed: Double(now) / 1e9, dirtyRects: [], isRepeat: true)
     }
     timer.resume()
     self.timer = timer

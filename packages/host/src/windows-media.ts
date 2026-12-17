@@ -15,6 +15,8 @@ export interface WindowsMediaStatus {
   app: string;
   video: boolean;
   videoReconfigure: boolean;
+  nativeTransport?: boolean;
+  chroma444?: boolean;
   keys: boolean;
   hevc: boolean;
   hwH264: boolean;
@@ -82,6 +84,8 @@ function parseStatus(message: Record<string, unknown>): WindowsMediaStatus {
     app: typeof message.app === "string" ? message.app : "LinkShell",
     video: message.video !== false,
     videoReconfigure: message.videoReconfigure === true,
+    ...(message.nativeTransport === true ? { nativeTransport: true } : {}),
+    ...(message.chroma444 === true ? { chroma444: true } : {}),
     keys: message.keys === true,
     hevc: message.hevc === true,
     hwH264: message.hwH264 === true,
@@ -113,7 +117,7 @@ export class WindowsMediaEngine {
     if (this.child && this.child.exitCode === null && this.child.stdin && !this.child.stdin.destroyed) {
       return this.child;
     }
-    const child = this.spawnProcess(this.binary, ["--engine"], {
+    const child = this.spawnProcess(this.binary, ["--engine", "--parent-pid", String(process.pid)], {
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -169,8 +173,14 @@ export class WindowsMediaEngine {
     }
     if (typeof message.v === "string") {
       const waiting = typeof message.requestId === "number" ? this.configuring.get(message.v)?.get(message.requestId) : undefined;
-      if (waiting && (kind === "rtc.configured" || kind === "rtc.configure.error")) {
-        if (kind === "rtc.configure.error") {
+      if (
+        waiting &&
+        (kind === "rtc.configured" ||
+          kind === "rtc.configure.error" ||
+          kind === "native.configured" ||
+          kind === "native.configure.error")
+      ) {
+        if (kind === "rtc.configure.error" || kind === "native.configure.error") {
           waiting.reject(new Error(typeof message.message === "string" ? message.message : "屏幕设置未能应用，请重试"));
         } else {
           const parsed = videoConfiguredSchema.safeParse(message);
@@ -235,6 +245,53 @@ export class WindowsMediaEngine {
     this.videoRoutes.set(id, route);
     const { audio, ...rest } = offer;
     this.write({ t: "rtc.open", v: id, ...rest, ...(audio !== undefined ? { audio } : {}) });
+  }
+
+  async offerNativeVideo(id: string, offer: Omit<VideoOffer, "iceServers">, route: Route): Promise<void> {
+    await this.status();
+    this.videoRoutes.set(id, route);
+    const { audio, ...rest } = offer;
+    this.write({ t: "native.open", v: id, ...rest, ...(audio !== undefined ? { audio } : {}) });
+  }
+
+  configureNativeVideo(id: string, configuration: VideoConfiguration): Promise<VideoConfigured> {
+    if (!this.child || this.child.exitCode !== null || !this.videoRoutes.has(id)) {
+      return Promise.reject(new Error("屏幕连接已断开"));
+    }
+    return new Promise((resolve, reject) => {
+      const requests: Map<number, { resolve(value: VideoConfigured): void; reject(error: Error): void }> = this.configuring.get(id) ?? new Map();
+      this.configuring.set(id, requests);
+      const finish = () => {
+        clearTimeout(timer);
+        requests.delete(configuration.requestId);
+        if (!requests.size) this.configuring.delete(id);
+      };
+      const timer = setTimeout(() => {
+        finish();
+        reject(new Error("应用屏幕设置超时，请重试"));
+      }, 15_000);
+      timer.unref?.();
+      requests.set(configuration.requestId, {
+        resolve: (value: VideoConfigured) => { finish(); resolve(value); },
+        reject: (error: Error) => { finish(); reject(error); },
+      });
+      try {
+        this.write({ t: "native.configure", v: id, ...configuration });
+      } catch (error) {
+        finish();
+        reject(error);
+      }
+    });
+  }
+
+  setNativeAudio(id: string, enabled: boolean): void {
+    if (this.videoRoutes.has(id)) this.write({ t: "native.audio", v: id, enabled });
+  }
+
+  endNativeVideo(id: string): void {
+    this.cancelConfigurations(id);
+    if (!this.videoRoutes.delete(id)) return;
+    if (this.child && this.child.exitCode === null) this.write({ t: "native.close", v: id });
   }
 
   signal(id: string, signal: VideoSignal): void {

@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <functional>
 #include <optional>
 #include <string>
@@ -45,7 +46,11 @@ class VddController {
   //   activates/sizes the virtual monitor to match the viewer's aspect ratio and DPI.
   // - Otherwise, if the watched display natively supports the requested mode, switches cleanly
   //   and restores the original mode on EndMatch().
-  std::optional<DisplayInfo> BeginMatch(int watching_screen, const MatchRequest& wanted, int wanted_hz);
+  std::optional<DisplayInfo> BeginMatch(
+      int watching_screen,
+      const MatchRequest& wanted,
+      int wanted_hz,
+      const std::atomic<bool>* cancel = nullptr);
 
   // Restores exact original display mode / topology and disables on-demand virtual display.
   void EndMatch();

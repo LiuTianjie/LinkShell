@@ -64,12 +64,17 @@ class ScreenSession {
   class StatsCallback;
 
   void CreateOffer(bool ice_restart);
+  bool StartCaptureLocked(const DisplayInfo& chosen, std::string* err_out);
   void ApplySenderParameters();
+  static void ApplySenderParametersTo(
+      const webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>& tx,
+      int ceiling_bps,
+      int fps);
   void OnConnectionState(webrtc::PeerConnectionInterface::PeerConnectionState state);
   void OnIceGatheringState(webrtc::PeerConnectionInterface::IceGatheringState state);
   void OnIceCandidate(const webrtc::IceCandidate* candidate);
   void OnDataChannelMessage(const std::string& label, const webrtc::DataBuffer& buffer);
-  void OnStats(const webrtc::scoped_refptr<const webrtc::RTCStatsReport>& report);
+  void OnStats(const webrtc::scoped_refptr<const webrtc::RTCStatsReport>& report, bool probe_only);
   void MonitorLoop();
   void SendCursor(double x, double y);
   void SendShape(const CursorShapePayload& shape, bool force_full);
@@ -96,6 +101,8 @@ class ScreenSession {
   std::atomic<bool> paused_{false};
   std::atomic<bool> ever_connected_{false};
   std::atomic<bool> connected_{false};
+  std::atomic<bool> matching_{false};
+  std::optional<json> held_configure_;
 
   DisplayInfo requested_display_{};
   CaptureTarget requested_target_{};
@@ -113,6 +120,13 @@ class ScreenSession {
   int frame_rate_ = tuning::kFullFps;
   std::optional<int> eased_bps_;
   bool relayed_ = false;
+  bool lan_jumpstarted_ = false;
+  int lan_jumpstarted_ceiling_ = 0;
+  bool offer_sent_ = false;
+  std::vector<json> pending_local_ice_;
+  bool remote_description_set_ = false;
+  std::vector<std::unique_ptr<webrtc::IceCandidate>> pending_remote_ice_;
+  std::atomic<int64_t> early_probe_at_ms_{0};
   bool audio_enabled_ = false;
   int ice_restarts_ = 0;
   int64_t offer_sent_ms_ = 0;
@@ -147,6 +161,7 @@ class ScreenSession {
   webrtc::scoped_refptr<webrtc::DataChannelInterface> ch_audio_;
   std::vector<webrtc::scoped_refptr<webrtc::DataChannelInterface>> channels_;
 
+  std::thread match_thread_;
   std::thread monitor_;
 };
 

@@ -1,0 +1,4 @@
+module LinkShellTransportShim {
+  header "linkshell_transport.h"
+  export *
+}

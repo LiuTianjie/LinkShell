@@ -14,12 +14,14 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { GatewayStatus, MachineInfo } from "@linkshell/wire";
 import {
+  extractHostHelperOwnerPid,
   hostPaths,
   inspectProcessInventory,
   normalizeHomePath,
   reapOrphans,
   samePhysicalPath,
   type ClassifiedProcess,
+  type LinkShellProcessKind,
   type ProcessInventory,
 } from "@linkshell/host";
 import { ensureHostRunning, resolveHostMode, withRunningHost, type HostMode, type HostModeStatus } from "../commands/host.js";
@@ -266,6 +268,37 @@ export function retireMacUnpackedBundle(
   return unpacked;
 }
 
+export const HELPER_PROCESS_KINDS: ReadonlySet<LinkShellProcessKind> = new Set<LinkShellProcessKind>([
+  "mac-helper",
+  "windows-media",
+  "windows-viewer",
+  "windows-screen",
+  "mac-fusion",
+  "menubar",
+  "sidecar",
+  "node-helper",
+]);
+
+const HOST_OWNED_HELPER_KINDS: ReadonlySet<LinkShellProcessKind> = new Set<LinkShellProcessKind>([
+  "mac-helper",
+  "mac-fusion",
+  "windows-media",
+  "windows-screen",
+  "node-helper",
+]);
+
+/** True only when `proc` is a host-spawned helper directly parented by (or socket-owned by) `hostPid`. */
+export function isHelperOwnedByHost(proc: ClassifiedProcess, hostPid: number | undefined): boolean {
+  if (!hostPid || hostPid <= 0) return false;
+  if (!HOST_OWNED_HELPER_KINDS.has(proc.kind)) return false;
+  if (proc.ppid === hostPid) return true;
+  if (proc.kind === "mac-helper" || proc.kind === "mac-fusion") {
+    const ownerPid = extractHostHelperOwnerPid(proc.commandLine);
+    if (ownerPid !== undefined && ownerPid === hostPid) return true;
+  }
+  return false;
+}
+
 function isKillableTakeoverTarget(proc: ClassifiedProcess): boolean {
   if (proc.protectedSelfOrAncestor) return false;
   // Never kill the active Electron main/renderer shell (`LinkShell.exe`) during an in-app takeover.
@@ -329,7 +362,7 @@ function cleanStaleFiles(
     try {
       const tmp = tmpdir();
       for (const name of readdirSync(tmp)) {
-        const match = /^linkshell-menubar-(\d+)-[0-9a-f]+\.sock$/.exec(name);
+        const match = /^linkshell-(?:menubar|input|fusion)-(\d+)-[0-9a-f]+\.sock$/.exec(name);
         if (!match) continue;
         const ownerPid = Number(match[1]);
         if (ownerPid === process.pid) continue;
@@ -350,6 +383,7 @@ export interface TakeoverTriggerCheck {
   needed: boolean;
   reasons: TakeoverReason[];
   duplicateHostCount: number;
+  staleHelperCount: number;
   unpackedBundleDetected: boolean;
   foreignHostOwner: boolean;
 }
@@ -361,12 +395,17 @@ export function evaluateTakeoverTriggers(input: {
   hasUpdateMarker?: boolean;
   hostOwner?: string;
   standaloneApp?: string;
+  liveHostPid?: number | null;
   inventory: ProcessInventory;
 }): TakeoverTriggerCheck {
   const reasons: TakeoverReason[] = [];
-  if (input.hasUpdateMarker) reasons.push("update-marker");
+  const addReason = (reason: TakeoverReason) => {
+    if (!reasons.includes(reason)) reasons.push(reason);
+  };
+
+  if (input.hasUpdateMarker) addReason("update-marker");
   if (input.liveHostVersion && input.liveHostVersion !== input.expectedVersion) {
-    reasons.push("version-mismatch");
+    addReason("version-mismatch");
   }
 
   // By physical identity: a Windows 8.3 alias (`RUNNER~1` vs `runneradmin`), a case variant or a symlink of this
@@ -377,24 +416,50 @@ export function evaluateTakeoverTriggers(input: {
     input.hostOwner !== "none" &&
     !samePhysicalPath(input.hostOwner, input.standaloneApp, input.inventory.platform),
   );
-  if (foreignHostOwner) reasons.push("foreign-host");
 
   const activeHosts = input.inventory.processes.filter((proc) => proc.kind === "host" && !proc.protectedSelfOrAncestor);
   const legacyBridges = input.inventory.processes.filter((proc) => proc.kind === "legacy-bridge" && !proc.protectedSelfOrAncestor);
   const duplicateHostCount = Math.max(0, activeHosts.length - 1) + legacyBridges.length;
-  if (duplicateHostCount > 0) reasons.push("duplicate-processes");
+
+  const expectedHostPid =
+    input.liveHostPid !== undefined
+      ? (input.liveHostPid ?? undefined)
+      : activeHosts.length === 1
+        ? activeHosts[0]!.pid
+        : undefined;
+
+  let foreignHelperCount = 0;
+  let orphanedHelperCount = 0;
+  let staleHelperCount = 0;
+
+  for (const proc of input.inventory.processes) {
+    if (proc.protectedSelfOrAncestor || !HELPER_PROCESS_KINDS.has(proc.kind)) continue;
+    const isForeignBundle = Boolean(
+      input.standaloneApp &&
+      proc.bundlePath &&
+      !samePhysicalPath(proc.bundlePath, input.standaloneApp, input.inventory.platform),
+    );
+    const isOrphaned = !isHelperOwnedByHost(proc, expectedHostPid);
+    if (isForeignBundle) foreignHelperCount += 1;
+    if (isOrphaned) orphanedHelperCount += 1;
+    if (isForeignBundle || isOrphaned) staleHelperCount += 1;
+  }
+
+  if (foreignHostOwner || foreignHelperCount > 0) addReason("foreign-host");
+  if (duplicateHostCount > 0 || orphanedHelperCount > 0) addReason("duplicate-processes");
 
   const unpackedBundleDetected = Boolean(
     input.inventory.platform === "darwin" &&
     input.standaloneApp &&
     (input.inventory.unpackedBundlePath || input.inventory.processes.some((proc) => proc.isUnpackedBundle)),
   );
-  if (unpackedBundleDetected) reasons.push("dual-bundle");
+  if (unpackedBundleDetected) addReason("dual-bundle");
 
   return {
     needed: reasons.length > 0,
     reasons,
     duplicateHostCount,
+    staleHelperCount,
     unpackedBundleDetected,
     foreignHostOwner,
   };
@@ -482,9 +547,11 @@ export async function executeCleanTakeover(
 
     // Phase 2 — Graceful Shutdown (6s deadline)
     if (modeStatus.hostMode === "service" && modeStatus.serviceInstalled) {
-      await syncUnit(home).catch((error) => {
-        report.warnings.push(`更新系统服务配置失败：${error instanceof Error ? error.message : String(error)}`);
-      });
+      if (!options.skipStart) {
+        await syncUnit(home).catch((error) => {
+          report.warnings.push(`更新系统服务配置失败：${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
       await stopService(home).catch((error) => {
         report.warnings.push(`停止系统服务失败：${error instanceof Error ? error.message : String(error)}`);
       });
@@ -501,35 +568,63 @@ export async function executeCleanTakeover(
 
     const gracefulDeadline = now() + gracefulTimeoutMs;
     const stillAlive = new Set<number>(targetPidSet);
+    const signaledTerm = new Set<number>(initialTargets.map((proc) => proc.pid));
     while (stillAlive.size > 0 && now() < gracefulDeadline) {
       await sleep(pollIntervalMs);
       const current = await inspect(home, options.excludePids);
-      const liveNow = new Set(current.processes.filter(isKillableTakeoverTarget).map((proc) => proc.pid));
+      const liveTargets = current.processes.filter(isKillableTakeoverTarget);
+      const liveNow = new Set(liveTargets.map((proc) => proc.pid));
       for (const pid of [...stillAlive]) {
         if (!liveNow.has(pid)) {
           stillAlive.delete(pid);
           report.gracefullyStoppedPids.push(pid);
         }
       }
+      // Catch any helpers spawned or detached while the old host is shutting down.
+      for (const proc of liveTargets) {
+        if (!signaledTerm.has(proc.pid)) {
+          signaledTerm.add(proc.pid);
+          targetPidSet.add(proc.pid);
+          stillAlive.add(proc.pid);
+          await signalProcess(proc.pid, "SIGTERM");
+        }
+      }
     }
 
     // Phase 3 — Force Sweep, Stale Artifact Cleanup & macOS Dual-Bundle Retirement
-    if (stillAlive.size > 0) {
-      const beforeForce = await inspect(home, options.excludePids);
-      const verifiedAlive = beforeForce.processes.filter((proc) => isKillableTakeoverTarget(proc) && stillAlive.has(proc.pid));
+    // Always re-inspect before force-kill even when initialTargets already exited, so any
+    // helper spawned or left behind as the host exited is guaranteed to be swept.
+    const beforeForce = await inspect(home, options.excludePids);
+    const verifiedAlive = beforeForce.processes.filter(isKillableTakeoverTarget);
+    if (verifiedAlive.length > 0) {
+      const forceRemaining = new Set<number>();
+      const forceSignaled = new Set<number>();
       for (const proc of verifiedAlive) {
+        targetPidSet.add(proc.pid);
+        forceRemaining.add(proc.pid);
+        forceSignaled.add(proc.pid);
         log(`[takeover] force-killing stale ${proc.kind} (pid ${proc.pid})`);
         await signalProcess(proc.pid, "SIGKILL");
         report.forceKilledPids.push(proc.pid);
       }
       const forceDeadline = now() + forceWaitTimeoutMs;
-      const forceRemaining = new Set(verifiedAlive.map((proc) => proc.pid));
       while (forceRemaining.size > 0 && now() < forceDeadline) {
         await sleep(Math.min(100, pollIntervalMs));
         const current = await inspect(home, options.excludePids);
-        const liveNow = new Set(current.processes.filter(isKillableTakeoverTarget).map((proc) => proc.pid));
+        const liveTargets = current.processes.filter(isKillableTakeoverTarget);
+        const liveNow = new Set(liveTargets.map((proc) => proc.pid));
         for (const pid of [...forceRemaining]) {
           if (!liveNow.has(pid)) forceRemaining.delete(pid);
+        }
+        for (const proc of liveTargets) {
+          if (!forceSignaled.has(proc.pid)) {
+            targetPidSet.add(proc.pid);
+            forceRemaining.add(proc.pid);
+            forceSignaled.add(proc.pid);
+            log(`[takeover] force-killing newly discovered stale ${proc.kind} (pid ${proc.pid})`);
+            await signalProcess(proc.pid, "SIGKILL");
+            report.forceKilledPids.push(proc.pid);
+          }
         }
       }
     }
@@ -623,7 +718,16 @@ export async function executeCleanTakeover(
     const postInventory = await inspect(home, options.excludePids);
     const remainingStale = postInventory.processes.filter((proc) => {
       if (!isKillableTakeoverTarget(proc)) return false;
-      if (newHostPid && (proc.pid === newHostPid || proc.ppid === newHostPid)) return false;
+      if (newHostPid && proc.pid === newHostPid) return false;
+      if (
+        newHostPid &&
+        !targetPidSet.has(proc.pid) &&
+        !proc.isUnpackedBundle &&
+        (!standaloneApp || !proc.bundlePath || samePhysicalPath(proc.bundlePath, standaloneApp, platform)) &&
+        isHelperOwnedByHost(proc, newHostPid)
+      ) {
+        return false;
+      }
       // When readHostPid is unavailable in a mocked environment, allow a single freshly started host process
       // only if it was NOT part of the pre-takeover target set.
       if (!newHostPid && proc.kind === "host" && !targetPidSet.has(proc.pid)) return false;

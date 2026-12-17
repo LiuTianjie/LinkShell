@@ -63,3 +63,7 @@ Thumbs.db
 
 # Standalone desktop deliverables
 /artifacts/
+
+# Rust transport build outputs & generated universal archive
+/packages/transport-rs/target/
+/apps/mac/Sources/LinkShellTransportShim/lib/

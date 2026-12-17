@@ -562,21 +562,26 @@ bool InputCursorController::MapW3CCodeToScan(const std::string& code, WORD* out_
 
 WORD InputCursorController::MapNamedKeyToVk(const std::string& name, bool* out_extended) {
   *out_extended = false;
+  std::string lower;
+  lower.reserve(name.size());
+  for (char ch : name) {
+    lower.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
+  }
   static const std::unordered_map<std::string, std::pair<WORD, bool>> kNamed = {
-      {"Return", {VK_RETURN, false}}, {"Enter", {VK_RETURN, false}},
-      {"Escape", {VK_ESCAPE, false}}, {"Backspace", {VK_BACK, false}},
-      {"Tab", {VK_TAB, false}}, {"Space", {VK_SPACE, false}}, {" ", {VK_SPACE, false}},
-      {"Delete", {VK_DELETE, true}}, {"Insert", {VK_INSERT, true}},
-      {"Home", {VK_HOME, true}}, {"End", {VK_END, true}},
-      {"PageUp", {VK_PRIOR, true}}, {"PageDown", {VK_NEXT, true}},
-      {"ArrowUp", {VK_UP, true}}, {"ArrowDown", {VK_DOWN, true}},
-      {"ArrowLeft", {VK_LEFT, true}}, {"ArrowRight", {VK_RIGHT, true}},
-      {"Up", {VK_UP, true}}, {"Down", {VK_DOWN, true}}, {"Left", {VK_LEFT, true}}, {"Right", {VK_RIGHT, true}},
-      {"F1", {VK_F1, false}}, {"F2", {VK_F2, false}}, {"F3", {VK_F3, false}}, {"F4", {VK_F4, false}},
-      {"F5", {VK_F5, false}}, {"F6", {VK_F6, false}}, {"F7", {VK_F7, false}}, {"F8", {VK_F8, false}},
-      {"F9", {VK_F9, false}}, {"F10", {VK_F10, false}}, {"F11", {VK_F11, false}}, {"F12", {VK_F12, false}},
+      {"return", {VK_RETURN, false}}, {"enter", {VK_RETURN, false}},
+      {"escape", {VK_ESCAPE, false}}, {"esc", {VK_ESCAPE, false}}, {"backspace", {VK_BACK, false}},
+      {"tab", {VK_TAB, false}}, {"space", {VK_SPACE, false}}, {" ", {VK_SPACE, false}},
+      {"delete", {VK_DELETE, true}}, {"insert", {VK_INSERT, true}},
+      {"home", {VK_HOME, true}}, {"end", {VK_END, true}},
+      {"pageup", {VK_PRIOR, true}}, {"pagedown", {VK_NEXT, true}},
+      {"arrowup", {VK_UP, true}}, {"arrowdown", {VK_DOWN, true}},
+      {"arrowleft", {VK_LEFT, true}}, {"arrowright", {VK_RIGHT, true}},
+      {"up", {VK_UP, true}}, {"down", {VK_DOWN, true}}, {"left", {VK_LEFT, true}}, {"right", {VK_RIGHT, true}},
+      {"f1", {VK_F1, false}}, {"f2", {VK_F2, false}}, {"f3", {VK_F3, false}}, {"f4", {VK_F4, false}},
+      {"f5", {VK_F5, false}}, {"f6", {VK_F6, false}}, {"f7", {VK_F7, false}}, {"f8", {VK_F8, false}},
+      {"f9", {VK_F9, false}}, {"f10", {VK_F10, false}}, {"f11", {VK_F11, false}}, {"f12", {VK_F12, false}},
   };
-  if (auto it = kNamed.find(name); it != kNamed.end()) {
+  if (auto it = kNamed.find(lower); it != kNamed.end()) {
     *out_extended = it->second.second;
     return it->second.first;
   }

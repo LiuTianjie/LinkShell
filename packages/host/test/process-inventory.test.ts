@@ -8,7 +8,9 @@ import {
   extractBundlePath,
   extractEnvHomeFromText,
   extractHomeArg,
+  extractHostHelperOwnerPid,
   extractMenubarOwnerPid,
+  findStaleArtifacts,
   inspectProcessInventory,
   isProtectedWindowsScreenService,
   normalizeHomePath,
@@ -54,7 +56,21 @@ describe("process-inventory parsing and classification", () => {
     expect(extractEnvHomeFromText("PATH=/usr/bin\0LINKSHELL_HOME=/var/lib/lsh\0HOME=/root\0")).toBe("/var/lib/lsh");
     expect(extractEnvHomeFromText("node script.js USER=me LINKSHELL_HOME=/tmp/custom home/dir TERM=xterm")).toBe("/tmp/custom home/dir");
     expect(extractBundlePath("/Applications/LinkShell.app/Contents/MacOS/LinkShell --menubar /tmp/a")).toBe("/Applications/LinkShell.app");
+    expect(extractBundlePath("/Users/My User/Applications/LinkShell.app/Contents/MacOS/LinkShell --connect /tmp/a")).toBe("/Users/My User/Applications/LinkShell.app");
+    expect(extractBundlePath("/usr/local/bin/node /Applications/LinkShell.app/Contents/Resources/runtime/cli/dist/cli/src/index.js host --_foreground-host")).toBe("/Applications/LinkShell.app");
     expect(extractBundlePath("", "C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Media.exe")).toBe("C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell");
+    expect(extractBundlePath("", "C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Viewer.exe")).toBe("C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell");
+    expect(
+      extractHostHelperOwnerPid(
+        "/Applications/LinkShell.app/Contents/MacOS/LinkShell --connect /tmp/linkshell-input-4410-a1b2c3d4.sock --home /Users/me/.linkshell",
+      ),
+    ).toBe(4410);
+    expect(
+      extractHostHelperOwnerPid(
+        "/Applications/LinkShell.app/Contents/MacOS/LinkShell --fusion-remote --parent-sock /tmp/linkshell-fusion-4411-deadbeef.sock --home /Users/me/.linkshell",
+      ),
+    ).toBe(4411);
+    expect(extractHostHelperOwnerPid("/Applications/LinkShell.app/Contents/MacOS/LinkShell --desktop-media")).toBeUndefined();
   });
 
   it("strictly excludes Windows elevated LocalSystem LinkShellScreenService", () => {
@@ -244,6 +260,109 @@ describe("process-inventory parsing and classification", () => {
     });
     expect(withExcludedOwner.find((p) => p.pid === 77727)).toMatchObject({ kind: "menubar", protectedSelfOrAncestor: true });
     expect(withExcludedOwner.find((p) => p.pid === 77728)).toMatchObject({ kind: "menubar", protectedSelfOrAncestor: false });
+  });
+
+  it("classifies windows-viewer, expanded macOS helper flags, bare screen-index invocations, and sibling vs orphan sidecars", () => {
+    const winHome = "C:\\Users\\me\\.linkshell";
+    const winEntries: RawProcessEntry[] = [
+      {
+        pid: 4100,
+        ppid: 1,
+        executablePath: "C:\\Program Files\\LinkShell\\ScreenService\\LinkShell.Screen.exe",
+        commandLine: "\"C:\\Program Files\\LinkShell\\ScreenService\\LinkShell.Screen.exe\"",
+      },
+      {
+        pid: 4101,
+        ppid: 4000,
+        executablePath: "C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Viewer.exe",
+        commandLine: "\"C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Viewer.exe\" --parent-pid 4000",
+      },
+    ];
+    const winClassified = classifyProcesses(winEntries, {
+      home: winHome,
+      defaultHome: winHome,
+      platform: "win32",
+      currentPid: 9999,
+    });
+    expect(winClassified).toHaveLength(1);
+    expect(winClassified[0]).toMatchObject({
+      pid: 4101,
+      kind: "windows-viewer",
+      bundlePath: "C:\\Users\\me\\AppData\\Local\\Programs\\LinkShell",
+      protectedSelfOrAncestor: false,
+    });
+
+    const macEntries: RawProcessEntry[] = [
+      // Active Electron main (PID 500) -> CLI action fallback (PID 501) + sibling sidecar (PID 502)
+      { pid: 500, ppid: 1, commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell Desktop --fusion-connect abc" },
+      { pid: 501, ppid: 500, commandLine: "/Applications/LinkShell.app/Contents/MacOS/node cli.js desktop --action prepare-update", envHome: "/Users/me/.linkshell" },
+      { pid: 502, ppid: 500, commandLine: "/Applications/LinkShell.app/Contents/MacOS/node cli.js desktop-workspace --assets /app", envHome: "/Users/me/.linkshell" },
+      // Orphaned sidecar (ppid 1) and foreign-Electron sidecar (ppid 888) -> MUST remain killable
+      { pid: 503, ppid: 1, commandLine: "/Applications/Old.app/Contents/MacOS/node cli.js desktop-workspace --assets /old", envHome: "/Users/me/.linkshell" },
+      { pid: 504, ppid: 888, commandLine: "/Applications/Old.app/Contents/MacOS/node cli.js desktop-workspace --assets /old", envHome: "/Users/me/.linkshell" },
+      // Expanded macOS helper invocations
+      { pid: 510, ppid: 1, commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --dashboard-preview", envHome: "/Users/me/.linkshell" },
+      { pid: 511, ppid: 1, commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --fusion-connect machine-1", envHome: "/Users/me/.linkshell" },
+      { pid: 512, ppid: 1, commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --mic-status", envHome: "/Users/me/.linkshell" },
+      { pid: 513, ppid: 1, commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --mic-install", envHome: "/Users/me/.linkshell" },
+      { pid: 514, ppid: 1, commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --mic-uninstall", envHome: "/Users/me/.linkshell" },
+      { pid: 515, ppid: 600, commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell 0", envHome: "/Users/me/.linkshell" },
+      { pid: 516, ppid: 600, commandLine: "\"/Applications/LinkShell.app/Contents/MacOS/LinkShell\" 2 --dry-run", envHome: "/Users/me/.linkshell" },
+      { pid: 517, ppid: 1, commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --fusion-connect=machine-2", envHome: "/Users/me/.linkshell" },
+    ];
+    const macClassified = classifyProcesses(macEntries, {
+      home: "/Users/me/.linkshell",
+      defaultHome: "/Users/me/.linkshell",
+      platform: "darwin",
+      currentPid: 501,
+    });
+    // Electron main `LinkShell Desktop --fusion-connect` must NOT be misclassified as a Swift helper.
+    expect(macClassified.find((p) => p.pid === 500)).toBeUndefined();
+    // Sibling sidecar (ppid 500 is in ancestors of 501) is protected; orphaned & foreign sidecars are killable.
+    expect(macClassified.find((p) => p.pid === 502)).toMatchObject({ kind: "sidecar", protectedSelfOrAncestor: true });
+    expect(macClassified.find((p) => p.pid === 503)).toMatchObject({ kind: "sidecar", protectedSelfOrAncestor: false });
+    expect(macClassified.find((p) => p.pid === 504)).toMatchObject({ kind: "sidecar", protectedSelfOrAncestor: false });
+    // Every expanded macOS helper flag & bare screen-index invocation classifies as mac-helper.
+    for (const helperPid of [510, 511, 512, 513, 514, 515, 516, 517]) {
+      expect(macClassified.find((p) => p.pid === helperPid)).toMatchObject({
+        kind: "mac-helper",
+        protectedSelfOrAncestor: false,
+      });
+    }
+    // Windows forward-slash runtime/node.exe CLI helper also classifies as node-helper.
+    const slashNode = classifyProcesses(
+      [
+        {
+          pid: 4109,
+          ppid: 1,
+          executablePath: "C:\\LinkShell\\runtime\\node.exe",
+          commandLine: "C:/LinkShell/runtime/node.exe C:/LinkShell/runtime/cli/dist/cli/src/index.js desktop --action status",
+        },
+      ],
+      { home: winHome, defaultHome: winHome, platform: "win32", currentPid: 9999 },
+    );
+    expect(slashNode).toHaveLength(1);
+    expect(slashNode[0]).toMatchObject({ pid: 4109, kind: "node-helper" });
+
+    // findStaleArtifacts detects dead macOS linkshell-input/fusion sockets alongside menubar sockets.
+    const deadSock = join(tmpdir(), "linkshell-input-99999999-deadbeef.sock");
+    const fakeHome = mkdtempSync(join(tmpdir(), "linkshell-stale-art-"));
+    try {
+      writeFileSync(deadSock, "");
+      const artifacts = findStaleArtifacts(fakeHome, "darwin");
+      expect(artifacts).toContain(deadSock);
+    } finally {
+      rmSync(deadSock, { force: true });
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+    // Even if currentPid === 1 in a synthetic test, an orphaned sidecar with ppid === 1 must NEVER be protected.
+    const orphanWithPid1 = classifyProcesses(macEntries, {
+      home: "/Users/me/.linkshell",
+      defaultHome: "/Users/me/.linkshell",
+      platform: "darwin",
+      currentPid: 1,
+    });
+    expect(orphanWithPid1.find((p) => p.pid === 503)).toMatchObject({ kind: "sidecar", protectedSelfOrAncestor: false });
   });
 });
 

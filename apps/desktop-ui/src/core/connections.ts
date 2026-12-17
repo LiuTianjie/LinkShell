@@ -23,6 +23,12 @@ export interface Computer {
   machine: MachineEntry;
   /** Public signing identity used by the local Host on a relay gateway, learned over local socket. */
   relayId?: string;
+  /** Optional LAN gateway URL discovered via mDNS or explicitly bound for Happy Eyeballs racing. */
+  lanUrl?: string;
+  /** True when the host is currently visible on the local network via mDNS. */
+  lanReachable?: boolean;
+  /** How this computer matched a discovered mDNS host. */
+  lanMatchedBy?: "machineId" | "fingerprint" | "url";
 }
 
 export interface Connection {
@@ -31,6 +37,8 @@ export interface Connection {
   streams: HostStreams;
   store: ClientStore;
   sessions: SessionSubscriptions;
+  /** Active signaling route selected by Happy Eyeballs ("lan" or "gateway"). */
+  transportMode?: "lan" | "gateway";
 }
 
 export interface SessionSubscriptionsOptions {

@@ -1157,4 +1157,39 @@ describe("AgyDriver registration & protocol parity", () => {
       request.mockRestore();
     }
   });
+
+  it("excludes CLI child/killed conversations recorded in antigravity-cli conversation_summaries.db from AgyDriver.sessionExists", async () => {
+    const dir = makeTempDir("ls-agy-cli-children-");
+    const cliDir = join(dir, ".gemini", "antigravity-cli");
+    mkdirSync(join(cliDir, "conversations"), { recursive: true });
+    const topId = "cli-top-1";
+    const childId = "cli-child-1";
+    const cpChildId = "cli-cp-child-1";
+    writeFileSync(join(cliDir, "conversations", `${topId}.db`), "top");
+    writeFileSync(join(cliDir, "conversations", `${childId}.db`), "child");
+    writeFileSync(join(cliDir, "conversations", `${cpChildId}.db`), "cp-child");
+    const db = new DatabaseSync(join(cliDir, "conversation_summaries.db"));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        parent_conversation_id TEXT,
+        nesting_depth INTEGER,
+        agent_name TEXT,
+        killed INTEGER
+      );
+      CREATE TABLE conversation_parents (
+        conversation_id TEXT PRIMARY KEY,
+        parent_id TEXT NOT NULL
+      ) WITHOUT ROWID;
+    `);
+    db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)`).run(topId, "", 0, "", 0);
+    db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)`).run(childId, topId, 1, "DeepCoder", 0);
+    db.prepare(`INSERT INTO conversation_parents VALUES (?, ?)`).run(cpChildId, topId);
+    db.close();
+
+    const driver = new AgyDriver({ hostVersion: "test", env: { HOME: dir, PATH: "" } });
+    expect(driver.sessionExists(topId, dir)).toBe(true);
+    expect(driver.sessionExists(childId, dir)).toBe(false);
+    expect(driver.sessionExists(cpChildId, dir)).toBe(false);
+  });
 });

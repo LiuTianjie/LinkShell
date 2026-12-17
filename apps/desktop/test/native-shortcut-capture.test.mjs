@@ -18,6 +18,7 @@ test("native bridge wraps setSystemShortcutCapture safely and main resets on exi
   // Main handles mDNS + shortcut capture + audioMuted forwarding + resets shortcut capture safely.
   assert.match(mainSrc, /case "setSystemShortcutCapture":/);
   assert.match(mainSrc, /case "startLanDiscovery":/);
+  assert.match(mainSrc, /params\.refreshOnly\s*!==\s*true[\s\S]*?lanDiscoveryLeases\s*\+=\s*1/);
   assert.match(mainSrc, /case "stopLanDiscovery":/);
   assert.match(mainSrc, /case "getLanHosts":/);
   assert.match(mainSrc, /adjusted\.audioMuted\s*=\s*Boolean\(message\.audioMuted\)/);

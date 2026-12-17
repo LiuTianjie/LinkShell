@@ -164,6 +164,88 @@ final class DesktopScreenReceiverTests: XCTestCase {
     XCTAssertEqual(state.generation, 4)
   }
 
+  func testCapabilitiesWithInitialGenerationUnlocksInputWithoutConfigureRoundTrip() {
+    var state = DesktopScreenInputState()
+    state.receive(["t": "capabilities", "version": 1, "configure": true, "pause": true, "generation": 1, "display": 0, "paused": false])
+    XCTAssertTrue(state.allowsInput)
+    XCTAssertEqual(state.generation, 1)
+    XCTAssertEqual(state.display, 0)
+    // Subsequent display switch still blocks until matching ack arrives.
+    XCTAssertTrue(state.configure(request(1, display: 1)))
+    XCTAssertFalse(state.allowsInput)
+    state.receive(ack(1, display: 1, generation: 2))
+    XCTAssertTrue(state.allowsInput)
+    XCTAssertEqual(state.generation, 2)
+  }
+
+  func testReceiverSkipsRedundantControlSignalWhenPreArmedControlTrustedArrivesWithInitialGeneration() {
+    final class DummyOutput: NSObject, DesktopScreenOutput {
+      var onInput: (([String: Any], Bool) -> Void)?
+      var onFirstFrame: (() -> Void)?
+      var onFailure: ((String) -> Void)?
+      var controlEnabled = false
+      var physicalKeys = false
+      func updateCursor(_ message: [String: Any]) {}
+      func setSize(_ size: CGSize) {}
+      func renderFrame(_ frame: WebRTC.RTCVideoFrame?) {}
+      func stop() {}
+    }
+
+    let output = DummyOutput()
+    var signals: [[String: Any]] = []
+    let receiver = DesktopScreenReceiver(
+      surface: output,
+      smooth: false,
+      onSignal: { signals.append($0) },
+      onStatus: { _ in },
+      onFailure: { XCTFail("Unexpected failure: \($0)") }
+    )
+    defer { receiver.stop() }
+
+    receiver.setControl(true)
+    receiver.receive(["control": ["available": true, "trusted": true]])
+    receiver.receive(["session": ["t": "capabilities", "version": 1, "configure": true, "pause": true, "generation": 1, "display": 0, "paused": false]])
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    XCTAssertFalse(signals.contains { ($0["t"] as? String) == "control" }, "Pre-armed control=1 stream should not send a redundant control signal")
+  }
+
+  func testReceiverReportsUntrustedControlErrorWhenPreArmedWithInitialGeneration() {
+    final class DummyOutput: NSObject, DesktopScreenOutput {
+      var onInput: (([String: Any], Bool) -> Void)?
+      var onFirstFrame: (() -> Void)?
+      var onFailure: ((String) -> Void)?
+      var controlEnabled = false
+      var physicalKeys = false
+      func updateCursor(_ message: [String: Any]) {}
+      func setSize(_ size: CGSize) {}
+      func renderFrame(_ frame: WebRTC.RTCVideoFrame?) {}
+      func stop() {}
+    }
+
+    let output = DummyOutput()
+    let gotError = expectation(description: "untrusted controlError status")
+    var reportedError: String?
+    let receiver = DesktopScreenReceiver(
+      surface: output,
+      smooth: false,
+      onSignal: { _ in },
+      onStatus: { status in
+        if let err = status["controlError"] as? String, !err.isEmpty, reportedError == nil {
+          reportedError = err
+          gotError.fulfill()
+        }
+      },
+      onFailure: { XCTFail("Unexpected failure: \($0)") }
+    )
+    defer { receiver.stop() }
+
+    receiver.setControl(true)
+    receiver.receive(["session": ["t": "capabilities", "version": 1, "configure": true, "pause": true, "generation": 1, "display": 0, "paused": false]])
+    receiver.receive(["control": ["available": true, "trusted": false, "app": "LinkShell.app"]])
+    wait(for: [gotError], timeout: 3.0)
+    XCTAssertNotNil(reportedError)
+  }
+
   func testRapidDisplayChangesRejectOldOrMismatchedAcknowledgments() {
     var state = configuredState()
     XCTAssertTrue(state.configure(request(2, display: 1)))
@@ -257,6 +339,141 @@ final class DesktopScreenReceiverTests: XCTestCase {
     XCTAssertTrue(Networks.isUselessHost("candidate:1 1 udp 2122260223 192.168.3.1 54321 typ host", virtual: virtual))
     XCTAssertFalse(Networks.isUselessHost("candidate:2 1 udp 2122260223 192.168.100.133 54321 typ host", virtual: virtual))
     XCTAssertFalse(Networks.isUselessHost("candidate:3 1 udp 1686052607 192.168.3.1 54321 typ srflx raddr 0.0.0.0 rport 0", virtual: virtual))
+  }
+
+  func testMoveAndCursorJSONAreLocaleIndependentAndRoundTripThroughFastPathInputEvent() throws {
+    let moveWithGen = DesktopScreenReceiver.moveJSON(x: 0.123456, y: 0.75, sequence: 99, generation: 7)
+    XCTAssertEqual(moveWithGen, "{\"t\":\"move\",\"x\":0.12346,\"y\":0.75,\"i\":99,\"screenGeneration\":7}")
+    XCTAssertFalse(moveWithGen.contains(",\"x\":0,"), "Decimal separator must always be '.' regardless of locale")
+
+    let parsed = try XCTUnwrap(InputEvent(json: Data(moveWithGen.utf8)))
+    XCTAssertEqual(parsed.kind, "move")
+    XCTAssertEqual(parsed.number, 99)
+    XCTAssertEqual(parsed.screenGeneration, 7)
+    let coords = try XCTUnwrap(parsed.move)
+    XCTAssertEqual(coords.x, 0.12346, accuracy: 1e-6)
+    XCTAssertEqual(coords.y, 0.75, accuracy: 1e-6)
+    // Lazy dictionary reconstruction remains intact for callers that inspect `event.command`.
+    XCTAssertEqual(parsed.command["t"] as? String, "move")
+    XCTAssertEqual(try XCTUnwrap(parsed.command["x"] as? Double), 0.12346, accuracy: 1e-6)
+
+    let moveNoGen = DesktopScreenReceiver.moveJSON(x: -0.5, y: 1.5, sequence: 1, generation: nil)
+    XCTAssertEqual(moveNoGen, "{\"t\":\"move\",\"x\":0,\"y\":1,\"i\":1}")
+    let parsedClamped = try XCTUnwrap(InputEvent(json: Data(moveNoGen.utf8)))
+    XCTAssertNil(parsedClamped.screenGeneration)
+    XCTAssertEqual(try XCTUnwrap(parsedClamped.move).x, 0, accuracy: 1e-6)
+    XCTAssertEqual(try XCTUnwrap(parsedClamped.move).y, 1, accuracy: 1e-6)
+
+    // Non-canonical move JSON (reversed keys / scientific notation) falls back cleanly to JSONSerialization.
+    let nonCanonical = Data("{\"y\": 1e-3, \"t\": \"move\", \"x\": 0.5, \"i\": 5}".utf8)
+    let fallbackParsed = try XCTUnwrap(InputEvent(json: nonCanonical))
+    XCTAssertEqual(fallbackParsed.kind, "move")
+    XCTAssertEqual(fallbackParsed.number, 5)
+    XCTAssertEqual(try XCTUnwrap(fallbackParsed.move).y, 0.001, accuracy: 1e-6)
+
+    // Out-of-range moves remain rejected on both fast path and fallback.
+    XCTAssertNil(InputEvent(json: Data("{\"t\":\"move\",\"x\":1.2,\"y\":0.5,\"i\":1}".utf8)))
+    XCTAssertNil(InputEvent(json: Data("{\"t\":\"move\",\"x\":-0.1,\"y\":0.5,\"i\":1}".utf8)))
+
+    // Cursor JSON emitted by ScreenSession must also stay strictly valid dot-decimal JSON.
+    let cursor = ScreenSession.cursorJSON(x: 0.333333, y: 0.666666, sequence: 42)
+    XCTAssertEqual(cursor, "{\"t\":\"cursor\",\"x\":0.33333,\"y\":0.66667,\"i\":42}")
+    let cursorObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(cursor.utf8)) as? [String: Any])
+    XCTAssertEqual(cursorObj["t"] as? String, "cursor")
+    XCTAssertEqual(cursorObj["i"] as? Int, 42)
+  }
+
+  func testEnginePreGeneratedCertificateAndCachedHighRateFactory() throws {
+    let cert = try XCTUnwrap(Engine.certificate)
+    XCTAssertFalse(cert.getFingerprints().isEmpty, "Pre-generated ECDSA DTLS certificate must carry fingerprints")
+    XCTAssertTrue(
+      Engine.screenFactory(maximumFrameRate: 120) === Engine.screenFactory(maximumFrameRate: 120),
+      "High-rate sender factory must be cached instead of spawning 3 new WebRTC threads per session"
+    )
+    XCTAssertTrue(
+      Engine.screenFactory(maximumFrameRate: 60) === Engine.factory,
+      "Standard 60 fps factory remains shared"
+    )
+  }
+
+  func testDisplayRefreshRatePreservesHighRefreshVirtualDisplayAndMatchOverride() {
+    XCTAssertEqual(Display.resolveRefreshRate(screenHz: 0, modeHz: 120), 120)
+    XCTAssertEqual(Display.resolveRefreshRate(screenHz: 60, modeHz: 120), 120)
+    XCTAssertEqual(Display.resolveRefreshRate(screenHz: 120, modeHz: 0), 120)
+    XCTAssertEqual(Display.resolveRefreshRate(screenHz: 60, modeHz: 60, overrideHz: 120), 120)
+    XCTAssertEqual(Display.resolveRefreshRate(screenHz: 0, modeHz: 0), 60)
+  }
+
+  func testReceiverEmitsAnswerStrictlyBeforeAnyPooledIceCandidate() throws {
+    final class DummyOutput: NSObject, DesktopScreenOutput {
+      var onInput: (([String: Any], Bool) -> Void)?
+      var onFirstFrame: (() -> Void)?
+      var onFailure: ((String) -> Void)?
+      var controlEnabled = false
+      var physicalKeys = false
+      func updateCursor(_ message: [String: Any]) {}
+      func setSize(_ size: CGSize) {}
+      func renderFrame(_ frame: WebRTC.RTCVideoFrame?) {}
+      func stop() {}
+    }
+
+    // Build a real WebRTC offer with a video transceiver + DataChannel so DesktopScreenReceiver
+    // creates a real PeerConnection with `iceCandidatePoolSize = 2` and answers it.
+    let senderFactory = Engine.screenFactory(maximumFrameRate: 120)
+    let senderConfig = RTCConfiguration()
+    senderConfig.sdpSemantics = .unifiedPlan
+    senderConfig.bundlePolicy = .maxBundle
+    senderConfig.rtcpMuxPolicy = .require
+    let senderPeer = try XCTUnwrap(senderFactory.peerConnection(
+      with: senderConfig,
+      constraints: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil),
+      delegate: nil
+    ))
+    defer { senderPeer.close() }
+    let source = senderFactory.videoSource(forScreenCast: true)
+    let track = senderFactory.videoTrack(with: source, trackId: "screen")
+    let txInit = RTCRtpTransceiverInit()
+    txInit.direction = .sendOnly
+    _ = senderPeer.addTransceiver(with: track, init: txInit)
+    _ = senderPeer.dataChannel(forLabel: "input", configuration: RTCDataChannelConfiguration())
+
+    let offerReady = expectation(description: "sender offer")
+    var offerSdp = ""
+    senderPeer.offer(for: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)) { desc, err in
+      XCTAssertNil(err)
+      offerSdp = desc?.sdp ?? ""
+      offerReady.fulfill()
+    }
+    wait(for: [offerReady], timeout: 5.0)
+    XCTAssertFalse(offerSdp.isEmpty)
+
+    let output = DummyOutput()
+    var signalTypes: [String] = []
+    let gotAnswerAndIce = expectation(description: "answer followed by ice")
+    var fulfilled = false
+    let receiver = DesktopScreenReceiver(
+      surface: output,
+      smooth: false,
+      onSignal: { msg in
+        guard let kind = msg["t"] as? String else { return }
+        signalTypes.append(kind)
+        if !fulfilled, signalTypes.contains("rtc.answer"), signalTypes.contains("rtc.ice") {
+          fulfilled = true
+          gotAnswerAndIce.fulfill()
+        }
+      },
+      onStatus: { _ in },
+      onFailure: { XCTFail("Unexpected receiver failure: \($0)") }
+    )
+    defer { receiver.stop() }
+
+    receiver.receive(["rtc": ["t": "config", "iceServers": []]])
+    // Pause briefly so the candidate pool pre-gathers host candidates before the offer arrives.
+    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    receiver.receive(["rtc": ["t": "offer", "sdp": offerSdp]])
+
+    wait(for: [gotAnswerAndIce], timeout: 5.0)
+    XCTAssertEqual(signalTypes.first, "rtc.answer", "rtc.answer must ALWAYS be emitted before any pooled rtc.ice candidate; got \(signalTypes)")
   }
 
   private var capabilities: [String: Any] { ["t": "capabilities", "version": 1, "configure": true, "pause": true] }

@@ -1,0 +1,935 @@
+use std::ffi::{c_char, c_void, CStr};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::slice;
+use std::sync::Arc;
+
+use crate::cc::CcConfig;
+use crate::crypto::IdentityKeys;
+use crate::engine::{
+    EncoderAdvice, EngineCallbacks, EngineConfig, Role, TransportEngine, TransportState,
+    TransportStats,
+};
+use crate::protocol::{CompactPointerState, ReliableInputEvent, VideoFrameMeta};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LsIdentity {
+    pub sign_secret: [u8; 32],
+    pub sign_public: [u8; 32],
+    pub box_secret: [u8; 32],
+    pub box_public: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LsTransportConfig {
+    pub bind_addr: *const c_char,
+    pub advertised_ips: *const c_char,
+    pub identity: LsIdentity,
+    pub has_identity: u8,
+    pub expected_peer_sign_public: [u8; 32],
+    pub has_expected_peer: u8,
+    pub initial_bitrate_bps: u32,
+    pub min_bitrate_bps: u32,
+    pub max_bitrate_bps: u32,
+    pub handshake_timeout_ms: u32,
+    pub frame_deadline_ms: u32,
+    pub supports_hevc: u8,
+    pub supports_yuv444: u8,
+    pub supports_ltr: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LsVideoFrameMeta {
+    pub frame_id: u32,
+    pub ref_frame_id: u32,
+    pub ltr_token: u32,
+    pub captured_us: u64,
+    pub width: u16,
+    pub height: u16,
+    pub codec: u8,
+    pub chroma: u8,
+    pub flags: u8,
+    pub dirty_pct: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LsEncoderAdvice {
+    pub target_bitrate_bps: u32,
+    pub keyframe_budget_bytes: u32,
+    pub acked_ltr_token: u32,
+    pub request_keyframe: u8,
+    pub request_ltr_refresh: u8,
+    pub has_acked_ltr: u8,
+    pub fec_overhead_pct: u8,
+    pub admit_frame: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LsTransportStats {
+    pub state: u32,
+    pub is_lan: u8,
+    pub rtt_us: u32,
+    pub min_rtt_us: u32,
+    pub owd_excess_us: u32,
+    pub target_bitrate_bps: u32,
+    pub pacing_bitrate_bps: u32,
+    pub delivered_bitrate_bps: u32,
+    pub fec_overhead_pct: u32,
+    pub random_loss_rate: f32,
+    pub congestion_loss_rate: f32,
+    pub packets_sent: u64,
+    pub packets_received: u64,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub frames_sent: u64,
+    pub frames_received: u64,
+    pub fec_recovered_shards: u64,
+    pub nack_retransmits: u64,
+    pub ltr_recoveries: u64,
+    pub keyframe_recoveries: u64,
+    pub replay_rejects: u64,
+    pub auth_rejects: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LsTransportCallbacks {
+    pub on_state_changed: Option<extern "C" fn(u32, u32, u8, *mut c_void)>,
+    pub on_video_frame: Option<extern "C" fn(*const LsVideoFrameMeta, *const u8, usize, *mut c_void)>,
+    pub on_encoder_advice: Option<extern "C" fn(*const LsEncoderAdvice, *mut c_void)>,
+    pub on_pointer_event: Option<
+        extern "C" fn(u32, u32, u16, u16, u8, u8, i16, i16, u8, *mut c_void),
+    >,
+    pub on_input_event: Option<extern "C" fn(u32, u32, u8, *const u8, usize, *mut c_void)>,
+    pub on_cursor_event: Option<extern "C" fn(u32, u16, u16, u8, *mut c_void)>,
+    pub on_audio_packet: Option<extern "C" fn(u8, *const u8, usize, *mut c_void)>,
+    pub on_control_message: Option<extern "C" fn(*const u8, usize, *mut c_void)>,
+}
+
+struct FfiCallbacks {
+    raw: LsTransportCallbacks,
+    user_data: usize,
+}
+
+unsafe impl Send for FfiCallbacks {}
+unsafe impl Sync for FfiCallbacks {}
+
+impl EngineCallbacks for FfiCallbacks {
+    fn on_state_changed(&self, state: TransportState, rtt_us: u32, is_lan: bool) {
+        if let Some(f) = self.raw.on_state_changed {
+            f(state as u32, rtt_us, is_lan as u8, self.user_data as *mut c_void);
+        }
+    }
+
+    fn on_video_frame(&self, meta: VideoFrameMeta, data: &[u8]) {
+        if let Some(f) = self.raw.on_video_frame {
+            let c_meta = LsVideoFrameMeta {
+                frame_id: meta.frame_id,
+                ref_frame_id: meta.ref_frame_id,
+                ltr_token: meta.ltr_token,
+                captured_us: meta.captured_us,
+                width: meta.width,
+                height: meta.height,
+                codec: meta.codec,
+                chroma: meta.chroma,
+                flags: meta.flags,
+                dirty_pct: meta.dirty_pct,
+            };
+            f(&c_meta, data.as_ptr(), data.len(), self.user_data as *mut c_void);
+        }
+    }
+
+    fn on_encoder_advice(&self, advice: EncoderAdvice) {
+        if let Some(f) = self.raw.on_encoder_advice {
+            let c_adv = advice_to_c(advice);
+            f(&c_adv, self.user_data as *mut c_void);
+        }
+    }
+
+    fn on_pointer_event(&self, p: CompactPointerState) {
+        if let Some(f) = self.raw.on_pointer_event {
+            f(
+                p.generation,
+                p.seq,
+                p.x_u16,
+                p.y_u16,
+                p.buttons_mask,
+                p.mods_mask,
+                p.scroll_dx,
+                p.scroll_dy,
+                p.flags,
+                self.user_data as *mut c_void,
+            );
+        }
+    }
+
+    fn on_input_event(&self, ev: &ReliableInputEvent) {
+        if let Some(f) = self.raw.on_input_event {
+            f(
+                ev.generation,
+                ev.seq,
+                ev.kind,
+                ev.payload.as_ptr(),
+                ev.payload.len(),
+                self.user_data as *mut c_void,
+            );
+        }
+    }
+
+    fn on_cursor_event(&self, seq: u32, x_u16: u16, y_u16: u16, flags: u8) {
+        if let Some(f) = self.raw.on_cursor_event {
+            f(seq, x_u16, y_u16, flags, self.user_data as *mut c_void);
+        }
+    }
+
+    fn on_audio_packet(&self, is_mic: bool, data: &[u8]) {
+        if let Some(f) = self.raw.on_audio_packet {
+            f(is_mic as u8, data.as_ptr(), data.len(), self.user_data as *mut c_void);
+        }
+    }
+
+    fn on_control_message(&self, data: &[u8]) {
+        if let Some(f) = self.raw.on_control_message {
+            f(data.as_ptr(), data.len(), self.user_data as *mut c_void);
+        }
+    }
+}
+
+pub struct LsTransport {
+    engine: TransportEngine,
+}
+
+fn advice_to_c(a: EncoderAdvice) -> LsEncoderAdvice {
+    LsEncoderAdvice {
+        target_bitrate_bps: a.target_bitrate_bps,
+        keyframe_budget_bytes: a.keyframe_budget_bytes,
+        acked_ltr_token: a.acked_ltr_token,
+        request_keyframe: a.request_keyframe as u8,
+        request_ltr_refresh: a.request_ltr_refresh as u8,
+        has_acked_ltr: a.has_acked_ltr as u8,
+        fec_overhead_pct: a.fec_overhead_pct,
+        admit_frame: a.admit_frame as u8,
+    }
+}
+
+fn stats_to_c(s: TransportStats) -> LsTransportStats {
+    LsTransportStats {
+        state: s.state,
+        is_lan: s.is_lan as u8,
+        rtt_us: s.rtt_us,
+        min_rtt_us: s.min_rtt_us,
+        owd_excess_us: s.owd_excess_us,
+        target_bitrate_bps: s.target_bitrate_bps,
+        pacing_bitrate_bps: s.pacing_bitrate_bps,
+        delivered_bitrate_bps: s.delivered_bitrate_bps,
+        fec_overhead_pct: s.fec_overhead_pct,
+        random_loss_rate: s.random_loss_rate,
+        congestion_loss_rate: s.congestion_loss_rate,
+        packets_sent: s.packets_sent,
+        packets_received: s.packets_received,
+        bytes_sent: s.bytes_sent,
+        bytes_received: s.bytes_received,
+        frames_sent: s.frames_sent,
+        frames_received: s.frames_received,
+        fec_recovered_shards: s.fec_recovered_shards,
+        nack_retransmits: s.nack_retransmits,
+        ltr_recoveries: s.ltr_recoveries,
+        keyframe_recoveries: s.keyframe_recoveries,
+        replay_rejects: s.replay_rejects,
+        auth_rejects: s.auth_rejects,
+    }
+}
+
+unsafe fn parse_config(role: Role, cfg_ptr: *const LsTransportConfig) -> EngineConfig {
+    let default_cc = CcConfig::default();
+    if cfg_ptr.is_null() {
+        return EngineConfig {
+            role,
+            bind_addr: "0.0.0.0:0".to_string(),
+            advertised_ips: Vec::new(),
+            identity: IdentityKeys::generate(),
+            expected_peer_sign_public: None,
+            cc: default_cc,
+            handshake_timeout_ms: 2500,
+            frame_deadline_ms: 150,
+            supports_hevc: true,
+            supports_yuv444: false,
+            supports_ltr: true,
+        };
+    }
+    let cfg = &*cfg_ptr;
+    let bind_addr = if cfg.bind_addr.is_null() {
+        "0.0.0.0:0".to_string()
+    } else {
+        CStr::from_ptr(cfg.bind_addr)
+            .to_str()
+            .unwrap_or("0.0.0.0:0")
+            .to_string()
+    };
+    let advertised_ips = if cfg.advertised_ips.is_null() {
+        Vec::new()
+    } else {
+        CStr::from_ptr(cfg.advertised_ips)
+            .to_str()
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let identity = if cfg.has_identity != 0 {
+        IdentityKeys::from_secrets(cfg.identity.sign_secret, cfg.identity.box_secret)
+    } else {
+        IdentityKeys::generate()
+    };
+    let expected_peer_sign_public = if cfg.has_expected_peer != 0 {
+        Some(cfg.expected_peer_sign_public)
+    } else {
+        None
+    };
+    let cc = CcConfig {
+        initial_bitrate_bps: if cfg.initial_bitrate_bps > 0 {
+            cfg.initial_bitrate_bps
+        } else {
+            default_cc.initial_bitrate_bps
+        },
+        min_bitrate_bps: if cfg.min_bitrate_bps > 0 {
+            cfg.min_bitrate_bps
+        } else {
+            default_cc.min_bitrate_bps
+        },
+        max_bitrate_bps: if cfg.max_bitrate_bps > 0 {
+            cfg.max_bitrate_bps
+        } else {
+            default_cc.max_bitrate_bps
+        },
+        max_queue_ms: default_cc.max_queue_ms,
+    };
+    EngineConfig {
+        role,
+        bind_addr,
+        advertised_ips,
+        identity,
+        expected_peer_sign_public,
+        cc,
+        handshake_timeout_ms: cfg.handshake_timeout_ms,
+        frame_deadline_ms: cfg.frame_deadline_ms,
+        supports_hevc: cfg.supports_hevc != 0,
+        supports_yuv444: cfg.supports_yuv444 != 0,
+        supports_ltr: cfg.supports_ltr != 0,
+    }
+}
+
+unsafe fn write_c_string(src: &str, out_buf: *mut c_char, out_cap: usize) -> i32 {
+    if out_buf.is_null() || out_cap == 0 {
+        return -1;
+    }
+    let bytes = src.as_bytes();
+    if bytes.len() + 1 > out_cap {
+        return -2;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), bytes.len());
+    *out_buf.add(bytes.len()) = 0;
+    bytes.len() as i32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_generate_identity(out_identity: *mut LsIdentity) -> i32 {
+    if out_identity.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let id = IdentityKeys::generate();
+        *out_identity = LsIdentity {
+            sign_secret: id.sign_secret,
+            sign_public: id.sign_public,
+            box_secret: id.box_secret,
+            box_public: id.box_public,
+        };
+        0
+    }))
+    .unwrap_or(-99)
+}
+
+unsafe fn create_with_role(
+    role: Role,
+    config: *const LsTransportConfig,
+    callbacks: *const LsTransportCallbacks,
+    user_data: *mut c_void,
+) -> *mut LsTransport {
+    catch_unwind(AssertUnwindSafe(|| {
+        let cfg = parse_config(role, config);
+        let cb_raw = if callbacks.is_null() {
+            LsTransportCallbacks {
+                on_state_changed: None,
+                on_video_frame: None,
+                on_encoder_advice: None,
+                on_pointer_event: None,
+                on_input_event: None,
+                on_cursor_event: None,
+                on_audio_packet: None,
+                on_control_message: None,
+            }
+        } else {
+            *callbacks
+        };
+        let cbs = Arc::new(FfiCallbacks {
+            raw: cb_raw,
+            user_data: user_data as usize,
+        });
+        match TransportEngine::start(cfg, cbs) {
+            Ok(engine) => Box::into_raw(Box::new(LsTransport { engine })),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_create_sender(
+    config: *const LsTransportConfig,
+    callbacks: *const LsTransportCallbacks,
+    user_data: *mut c_void,
+) -> *mut LsTransport {
+    create_with_role(Role::Sender, config, callbacks, user_data)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_create_receiver(
+    config: *const LsTransportConfig,
+    callbacks: *const LsTransportCallbacks,
+    user_data: *mut c_void,
+) -> *mut LsTransport {
+    create_with_role(Role::Receiver, config, callbacks, user_data)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_local_port(handle: *const LsTransport) -> u16 {
+    if handle.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| (*handle).engine.local_port())).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_sender_local_offer_json(
+    handle: *const LsTransport,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| match (*handle).engine.sender_local_offer_json() {
+        Ok(json) => write_c_string(&json, out_buf, out_cap),
+        Err(_) => -3,
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_sender_accept_answer_json(
+    handle: *mut LsTransport,
+    json_utf8: *const c_char,
+    json_len: usize,
+) -> i32 {
+    if handle.is_null() || json_utf8.is_null() || json_len == 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let bytes = slice::from_raw_parts(json_utf8.cast::<u8>(), json_len);
+        let Ok(text) = std::str::from_utf8(bytes) else { return -2 };
+        match (*handle).engine.sender_accept_answer_json(text) {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_receiver_connect_offer_json(
+    handle: *mut LsTransport,
+    offer_json_utf8: *const c_char,
+    offer_json_len: usize,
+    out_answer_buf: *mut c_char,
+    out_answer_cap: usize,
+) -> i32 {
+    if handle.is_null() || offer_json_utf8.is_null() || offer_json_len == 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let bytes = slice::from_raw_parts(offer_json_utf8.cast::<u8>(), offer_json_len);
+        let Ok(text) = std::str::from_utf8(bytes) else { return -2 };
+        match (*handle).engine.receiver_connect_offer_json(text) {
+            Ok(answer) => write_c_string(&answer, out_answer_buf, out_answer_cap),
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_query_encoder_advice(
+    handle: *mut LsTransport,
+    dirty_pct: u8,
+    out_advice: *mut LsEncoderAdvice,
+) -> i32 {
+    if handle.is_null() || out_advice.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| match (*handle).engine.query_encoder_advice(dirty_pct) {
+        Ok(adv) => {
+            *out_advice = advice_to_c(adv);
+            0
+        }
+        Err(_) => -3,
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_send_video_frame(
+    handle: *mut LsTransport,
+    meta: *const LsVideoFrameMeta,
+    data: *const u8,
+    len: usize,
+    out_frame_id: *mut u32,
+) -> i32 {
+    if handle.is_null() || meta.is_null() || data.is_null() || len == 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let m = &*meta;
+        let bytes = slice::from_raw_parts(data, len);
+        let rmeta = VideoFrameMeta {
+            frame_id: m.frame_id,
+            ref_frame_id: m.ref_frame_id,
+            ltr_token: m.ltr_token,
+            captured_us: m.captured_us,
+            width: m.width,
+            height: m.height,
+            codec: m.codec,
+            chroma: m.chroma,
+            flags: m.flags,
+            dirty_pct: m.dirty_pct,
+        };
+        match (*handle).engine.send_video_frame(rmeta, bytes) {
+            Ok(fid) => {
+                if !out_frame_id.is_null() {
+                    *out_frame_id = fid;
+                }
+                0
+            }
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_notify_frame_decoded(
+    handle: *mut LsTransport,
+    frame_id: u32,
+    ltr_token: u32,
+    decode_ok: u8,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        match (*handle)
+            .engine
+            .notify_frame_decoded(frame_id, ltr_token, decode_ok != 0)
+        {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_send_pointer(
+    handle: *mut LsTransport,
+    generation: u32,
+    x_u16: u16,
+    y_u16: u16,
+    buttons_mask: u8,
+    mods_mask: u8,
+    scroll_dx: i16,
+    scroll_dy: i16,
+    flags: u8,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        match (*handle).engine.send_pointer(
+            generation,
+            x_u16,
+            y_u16,
+            buttons_mask,
+            mods_mask,
+            scroll_dx,
+            scroll_dy,
+            flags,
+        ) {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_send_input_event(
+    handle: *mut LsTransport,
+    generation: u32,
+    kind: u8,
+    payload: *const u8,
+    len: usize,
+) -> i32 {
+    if handle.is_null() || (len > 0 && payload.is_null()) {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let bytes = if len == 0 {
+            Vec::new()
+        } else {
+            slice::from_raw_parts(payload, len).to_vec()
+        };
+        match (*handle).engine.send_input_event(generation, kind, bytes) {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_send_cursor(
+    handle: *mut LsTransport,
+    seq: u32,
+    x_u16: u16,
+    y_u16: u16,
+    flags: u8,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        match (*handle).engine.send_cursor(seq, x_u16, y_u16, flags) {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_send_audio(
+    handle: *mut LsTransport,
+    is_mic: u8,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    if handle.is_null() || data.is_null() || len == 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let bytes = slice::from_raw_parts(data, len).to_vec();
+        match (*handle).engine.send_audio(is_mic, bytes) {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_send_control(
+    handle: *mut LsTransport,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    if handle.is_null() || data.is_null() || len == 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let bytes = slice::from_raw_parts(data, len);
+        match (*handle).engine.send_control(bytes) {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_set_input_generation(
+    handle: *mut LsTransport,
+    generation: u32,
+    enabled: u8,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        match (*handle)
+            .engine
+            .set_input_generation(generation, enabled != 0)
+        {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_reset_recovery(handle: *mut LsTransport) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| match (*handle).engine.reset_recovery() {
+        Ok(()) => 0,
+        Err(_) => -3,
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_get_stats(
+    handle: *const LsTransport,
+    out_stats: *mut LsTransportStats,
+) -> i32 {
+    if handle.is_null() || out_stats.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| match (*handle).engine.stats() {
+        Ok(st) => {
+            *out_stats = stats_to_c(st);
+            0
+        }
+        Err(_) => -3,
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_destroy(handle: *mut LsTransport) {
+    if handle.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        drop(Box::from_raw(handle));
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::net::UdpSocket;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct FfiCtx {
+        connected: AtomicBool,
+        frames: AtomicUsize,
+        pointers: AtomicUsize,
+    }
+
+    extern "C" fn on_state(state: u32, _rtt: u32, _lan: u8, user: *mut c_void) {
+        if state == TransportState::Connected as u32 {
+            let ctx = unsafe { &*(user as *const FfiCtx) };
+            ctx.connected.store(true, Ordering::SeqCst);
+        }
+    }
+
+    extern "C" fn on_frame(_meta: *const LsVideoFrameMeta, _data: *const u8, len: usize, user: *mut c_void) {
+        if len > 0 {
+            let ctx = unsafe { &*(user as *const FfiCtx) };
+            ctx.frames.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    extern "C" fn on_ptr(
+        _gen: u32,
+        _seq: u32,
+        _x: u16,
+        _y: u16,
+        _btn: u8,
+        _mods: u8,
+        _dx: i16,
+        _dy: i16,
+        _flags: u8,
+        user: *mut c_void,
+    ) {
+        let ctx = unsafe { &*(user as *const FfiCtx) };
+        ctx.pointers.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn c_abi_end_to_end_and_attacker_spoof_rejection() {
+        unsafe {
+            assert_eq!(ls_transport_generate_identity(std::ptr::null_mut()), -1);
+            ls_transport_destroy(std::ptr::null_mut());
+
+            let mut sender_id = LsIdentity {
+                sign_secret: [0; 32],
+                sign_public: [0; 32],
+                box_secret: [0; 32],
+                box_public: [0; 32],
+            };
+            let mut recv_id = sender_id;
+            assert_eq!(ls_transport_generate_identity(&mut sender_id), 0);
+            assert_eq!(ls_transport_generate_identity(&mut recv_id), 0);
+
+            let bind = CString::new("127.0.0.1:0").unwrap();
+            let ips = CString::new("127.0.0.1").unwrap();
+            let s_cfg = LsTransportConfig {
+                bind_addr: bind.as_ptr(),
+                advertised_ips: ips.as_ptr(),
+                identity: sender_id,
+                has_identity: 1,
+                expected_peer_sign_public: recv_id.sign_public,
+                has_expected_peer: 1,
+                initial_bitrate_bps: 16_000_000,
+                min_bitrate_bps: 300_000,
+                max_bitrate_bps: 50_000_000,
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 150,
+                supports_hevc: 1,
+                supports_yuv444: 1,
+                supports_ltr: 1,
+            };
+            let r_cfg = LsTransportConfig {
+                identity: recv_id,
+                expected_peer_sign_public: sender_id.sign_public,
+                ..s_cfg
+            };
+
+            let s_ctx = Box::new(FfiCtx {
+                connected: AtomicBool::new(false),
+                frames: AtomicUsize::new(0),
+                pointers: AtomicUsize::new(0),
+            });
+            let r_ctx = Box::new(FfiCtx {
+                connected: AtomicBool::new(false),
+                frames: AtomicUsize::new(0),
+                pointers: AtomicUsize::new(0),
+            });
+            let cbs = LsTransportCallbacks {
+                on_state_changed: Some(on_state),
+                on_video_frame: Some(on_frame),
+                on_encoder_advice: None,
+                on_pointer_event: Some(on_ptr),
+                on_input_event: None,
+                on_cursor_event: None,
+                on_audio_packet: None,
+                on_control_message: None,
+            };
+
+            let sender = ls_transport_create_sender(
+                &s_cfg,
+                &cbs,
+                (&*s_ctx as *const FfiCtx) as *mut c_void,
+            );
+            let receiver = ls_transport_create_receiver(
+                &r_cfg,
+                &cbs,
+                (&*r_ctx as *const FfiCtx) as *mut c_void,
+            );
+            assert!(!sender.is_null() && !receiver.is_null());
+            let sender_port = ls_transport_local_port(sender);
+            assert!(sender_port > 0);
+
+            let mut offer_buf = [0 as c_char; 2048];
+            let offer_len =
+                ls_transport_sender_local_offer_json(sender, offer_buf.as_mut_ptr(), offer_buf.len());
+            assert!(offer_len > 20);
+
+            let mut ans_buf = [0 as c_char; 2048];
+            let ans_len = ls_transport_receiver_connect_offer_json(
+                receiver,
+                offer_buf.as_ptr(),
+                offer_len as usize,
+                ans_buf.as_mut_ptr(),
+                ans_buf.len(),
+            );
+            assert!(ans_len > 20);
+            assert_eq!(
+                ls_transport_sender_accept_answer_json(sender, ans_buf.as_ptr(), ans_len as usize),
+                0
+            );
+
+            let t0 = Instant::now();
+            while !(s_ctx.connected.load(Ordering::SeqCst)
+                && r_ctx.connected.load(Ordering::SeqCst))
+            {
+                assert!(t0.elapsed() < Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
+            // Attacker sends spoofed datagram from rogue UDP socket: must increment auth_rejects and NOT hijack peer!
+            let rogue = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut bogus = [0u8; 64];
+            bogus[0..4].copy_from_slice(b"LSU2");
+            bogus[4] = 1;
+            bogus[5] = 0x05;
+            let _ = rogue.send_to(&bogus, format!("127.0.0.1:{sender_port}"));
+
+            let meta = LsVideoFrameMeta {
+                frame_id: 0,
+                ref_frame_id: 0,
+                ltr_token: 1,
+                captured_us: 100,
+                width: 1920,
+                height: 1080,
+                codec: 2,
+                chroma: 1,
+                flags: 1,
+                dirty_pct: 100,
+            };
+            let frame_bytes = vec![0xab; 4096];
+            let mut assigned_id = 0u32;
+            assert_eq!(
+                ls_transport_send_video_frame(
+                    sender,
+                    &meta,
+                    frame_bytes.as_ptr(),
+                    frame_bytes.len(),
+                    &mut assigned_id
+                ),
+                0
+            );
+            assert_eq!(assigned_id, 1);
+            assert_eq!(
+                ls_transport_send_pointer(receiver, 1, 1000, 2000, 0, 0, 0, 0, 1),
+                0
+            );
+
+            let wait = Instant::now();
+            while r_ctx.frames.load(Ordering::SeqCst) == 0
+                || s_ctx.pointers.load(Ordering::SeqCst) == 0
+            {
+                assert!(wait.elapsed() < Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(3));
+            }
+
+            let mut stats = std::mem::zeroed::<LsTransportStats>();
+            assert_eq!(ls_transport_get_stats(sender, &mut stats), 0);
+            assert!(stats.auth_rejects >= 1, "rogue spoofed packet must be rejected");
+            assert_eq!(stats.frames_sent, 1);
+
+            ls_transport_destroy(sender);
+            ls_transport_destroy(receiver);
+        }
+    }
+}

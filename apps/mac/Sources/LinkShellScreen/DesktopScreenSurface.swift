@@ -86,6 +86,8 @@ public protocol DesktopScreenFrameSink: AnyObject {
 /// consumed it; incoming frames replace a single mailbox slot instead of building a FIFO.
 public final class DesktopScreenSurface: NSView, NSTextInputClient {
   public var onInput: (([String: Any], Bool) -> Void)?
+  /// Optional zero-allocation fast path for pointer moves (used by `NativeScreen`); falls back to `onInput` when nil.
+  public var onMove: ((Double, Double, Bool) -> Void)?
   public var onFirstFrame: (() -> Void)?
   public var onFailure: ((String) -> Void)?
   public var onExitFullScreen: (() -> Void)?
@@ -170,13 +172,23 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
   private var pointerInside = false
   private var localCursor = NSCursor.arrow
   private var lastScrollMovePoint = CGPoint(x: -1, y: -1)
+  private var lastMoveSentAt: CFTimeInterval = 0
+  private var lastButtonDownAt: CFTimeInterval = -10
+  private var lastMoveWasReplaceable = false
+  private var pendingMove: CGPoint?
+  private var moveCoalesceTimer: DispatchSourceTimer?
+  private var restConfirmTimer: DispatchSourceTimer?
 
   public override var isFlipped: Bool { true }
   public override var isOpaque: Bool { false }
   public override var acceptsFirstResponder: Bool { (controlEnabled || fullScreen) && active && !stopped }
   public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-  public override init(frame: NSRect) {
+  public override convenience init(frame: NSRect) {
+    self.init(frame: frame, smooth: true)
+  }
+
+  public init(frame: NSRect, smooth: Bool) {
     super.init(frame: frame)
     wantsLayer = true
     layer?.backgroundColor = NSColor.clear.cgColor
@@ -184,6 +196,7 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     metalView.frame = bounds
     addSubview(metalView)
     renderer = DesktopScreenMetalRenderer(layer: metalView.metalLayer,
+      smooth: smooth,
       picture: { [weak self] size in self?.pictureSize = size; self?.positionOverlays() },
       firstFrame: { [weak self] in self?.onFirstFrame?() },
       failure: { [weak self] message in self?.onFailure?(message) })
@@ -210,6 +223,8 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
   }
   public required init?(coder: NSCoder) { nil }
   deinit {
+    moveCoalesceTimer?.cancel()
+    restConfirmTimer?.cancel()
     if let dragMonitor { NSEvent.removeMonitor(dragMonitor) }
     dragReleaseTimer?.invalidate()
     if let windowObserver { NotificationCenter.default.removeObserver(windowObserver) }
@@ -295,6 +310,11 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     if !value { releaseInput(); pictureSize = .zero }
     updateCursorVisibility()
     notifyFocusChanged()
+  }
+  /// Switches between zero-VSync immediate Metal presentation (`smooth == false`) and
+  /// `CAMetalDisplayLink` VSync-paced presentation (`smooth == true`) on macOS 14+.
+  public func setSmooth(_ smooth: Bool) {
+    renderer.setSmooth(smooth)
   }
   public func stop() {
     cancelWindowDragReleaseTracking()
@@ -433,20 +453,111 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     if !window.isKeyWindow { window.makeKeyAndOrderFront(nil) }
     if window.firstResponder !== self { window.makeFirstResponder(self) }
   }
+  private func cancelPendingMove() {
+    pendingMove = nil
+    moveCoalesceTimer?.cancel()
+    moveCoalesceTimer = nil
+    restConfirmTimer?.cancel()
+    restConfirmTimer = nil
+  }
+  /// Confirms the final resting pointer/drag coordinate on the reliable `"input"` lane once motion
+  /// pauses for 80 ms so a dropped final lossy `"pointer"` packet never leaves a drag or hover short.
+  private func scheduleRestConfirm(delay: TimeInterval = 0.08) {
+    guard restConfirmTimer == nil else { return }
+    let timer = DispatchSource.makeTimerSource(queue: .main)
+    timer.schedule(deadline: .now() + delay)
+    timer.setEventHandler { [weak self] in
+      guard let self else { return }
+      self.restConfirmTimer?.cancel()
+      self.restConfirmTimer = nil
+      guard self.canControl, self.lastMoveWasReplaceable else { return }
+      let elapsed = CACurrentMediaTime() - self.lastMoveSentAt
+      if elapsed < 0.075 {
+        self.scheduleRestConfirm(delay: max(0.005, 0.08 - elapsed))
+        return
+      }
+      self.lastMoveWasReplaceable = false
+      self.deliverMove(self.cursorPosition, replaceable: false)
+    }
+    timer.resume()
+    restConfirmTimer = timer
+  }
+  private func deliverMove(_ point: CGPoint, replaceable: Bool) {
+    lastMoveWasReplaceable = replaceable
+    if replaceable {
+      scheduleRestConfirm()
+    } else {
+      restConfirmTimer?.cancel()
+      restConfirmTimer = nil
+    }
+    if let onMove {
+      onMove(Double(point.x), Double(point.y), replaceable)
+    } else {
+      onInput?(["t": "move", "x": Double(point.x), "y": Double(point.y)], replaceable)
+    }
+  }
+  private func emitMove(_ point: CGPoint, replaceable: Bool) {
+    cursorPosition = point
+    let now = CACurrentMediaTime()
+    // Initial 40 ms after mouseDown stays on reliable `input` so click placement never races `down`;
+    // sustained drags (>= 40 ms) route intermediate moves to lossy `pointer` to avoid SCTP HoL stalls.
+    let sustainedDrag = !heldButtons.isEmpty && (now - lastButtonDownAt >= 0.04)
+    let laneReplaceable = replaceable && (heldButtons.isEmpty || sustainedDrag)
+    if !replaceable {
+      // Explicit placement move before a button press/release: bypass coalescer to preserve strict ordering.
+      cancelPendingMove()
+      lastMoveSentAt = now
+      deliverMove(point, replaceable: false)
+      return
+    }
+    // Leading-edge immediate send + 4 ms coalescing (~250 Hz cap) for BOTH hover (`pointer`) and
+    // drag (`input`/`pointer`) prevents high-DPI/1000 Hz mice from flooding Electron's main thread,
+    // pipe, or SCTP while maintaining 0 ms first-pixel latency.
+    if now - lastMoveSentAt >= 0.004 {
+      cancelPendingMove()
+      lastMoveSentAt = now
+      deliverMove(point, replaceable: laneReplaceable)
+      return
+    }
+    pendingMove = point
+    if moveCoalesceTimer == nil {
+      let remaining = max(0.0005, 0.004 - (now - lastMoveSentAt))
+      let timer = DispatchSource.makeTimerSource(queue: .main)
+      timer.schedule(deadline: .now() + remaining)
+      timer.setEventHandler { [weak self] in
+        guard let self else { return }
+        self.moveCoalesceTimer?.cancel()
+        self.moveCoalesceTimer = nil
+        guard self.canControl, let latest = self.pendingMove else {
+          self.pendingMove = nil
+          return
+        }
+        self.pendingMove = nil
+        let firedAt = CACurrentMediaTime()
+        self.lastMoveSentAt = firedAt
+        let sustained = !self.heldButtons.isEmpty && (firedAt - self.lastButtonDownAt >= 0.04)
+        self.deliverMove(latest, replaceable: self.heldButtons.isEmpty || sustained)
+      }
+      timer.resume()
+      moveCoalesceTimer = timer
+    }
+  }
   private func move(_ event: NSEvent, clamp: Bool = false, replaceable: Bool = true) -> Bool {
     guard canControl, let point = surfacePoint(convert(event.locationInWindow, from: nil), clamp: clamp) else { return false }
-    cursorPosition = point
-    onInput?(["t": "move", "x": Double(point.x), "y": Double(point.y)], replaceable && heldButtons.isEmpty)
+    emitMove(point, replaceable: replaceable)
     return true
   }
   public override func mouseMoved(with event: NSEvent) {
     let local = convert(event.locationInWindow, from: nil)
-    let inPicture = surfacePoint(local) != nil
+    let exactPoint = surfacePoint(local, clamp: false)
+    let inPicture = exactPoint != nil
     let shouldClamp = bounds.contains(local) || pointerInside
     pointerInside = inPicture
     updateCursorVisibility()
     guard window?.isKeyWindow == true || tracksPointerWhenInactive else { return }
-    _ = move(event, clamp: shouldClamp)
+    guard canControl else { return }
+    guard let point = exactPoint ?? (shouldClamp ? surfacePoint(local, clamp: true) : nil) else { return }
+    emitMove(point, replaceable: true)
   }
   public override func mouseDragged(with event: NSEvent) {
     if pendingWindowDrag, let savedDown = downEvent {
@@ -510,6 +621,7 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
       guard move(event, replaceable: false) else { return }
       window?.makeFirstResponder(self)
       heldButtons.insert(name)
+      lastButtonDownAt = CACurrentMediaTime()
     } else {
       guard heldButtons.remove(name) != nil else { return }
       _ = move(event, clamp: true, replaceable: false)
@@ -585,9 +697,11 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     }()
     let isMidStream = continuous && ((event.phase == .changed && event.momentumPhase.isEmpty) || (event.phase.isEmpty && event.momentumPhase == .changed))
     if hypot(point.x - lastScrollMovePoint.x, point.y - lastScrollMovePoint.y) > 0.0004 || !isMidStream {
+      cancelPendingMove()
       lastScrollMovePoint = point
       cursorPosition = point
-      onInput?(["t": "move", "x": Double(point.x), "y": Double(point.y)], isMidStream && heldButtons.isEmpty)
+      lastMoveSentAt = CACurrentMediaTime()
+      deliverMove(point, replaceable: isMidStream && heldButtons.isEmpty)
     }
     let scale = continuous ? 1.0 : 12.0
     let dx = Double(event.scrollingDeltaX) * scale
@@ -607,6 +721,7 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     releaseInput()
   }
   private func releaseInput() {
+    cancelPendingMove()
     pendingWindowDrag = false
     downEvent = nil
     downPoint = .zero
@@ -822,12 +937,21 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
   private var metalDriverStorage: AnyObject?
   private var renderThreadStorage: AnyObject?
   private var metalLinkStopped = false
+  private var metalLinkPaused = true
+  private var lastMetalDrawAt: CFTimeInterval = 0
+  private static let metalIdlePauseSeconds: CFTimeInterval = 2.0
+  private var metalLinkEnabled = false
+  private var immediateMode = false
+  private var immediateDrawScheduled = false
+  private var immediateRetryItem: DispatchWorkItem?
+  private var lastRefreshRate = 120
   private var queue: MTLCommandQueue?
   private var pipeline: MTLRenderPipelineState?
+  private var pipelineBGRA: MTLRenderPipelineState?
   private var cache: CVMetalTextureCache?
   var receivedFrameCount: UInt64 { lock.lock(); defer { lock.unlock() }; return received }
 
-  init(layer: CAMetalLayer, picture: @escaping (CGSize) -> Void, firstFrame: @escaping () -> Void, failure: @escaping (String) -> Void) {
+  init(layer: CAMetalLayer, smooth: Bool = true, picture: @escaping (CGSize) -> Void, firstFrame: @escaping () -> Void, failure: @escaping (String) -> Void) {
     self.layer = layer; onPicture = picture; onFirstFrame = firstFrame; onFailure = failure
     layer.device = MTLCreateSystemDefaultDevice()
     layer.pixelFormat = .bgra8Unorm
@@ -848,22 +972,40 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
       descriptor.fragmentFunction = library.makeFunction(name: "desktopScreenYUV")
       descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
       pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+      let bgraDesc = MTLRenderPipelineDescriptor()
+      bgraDesc.vertexFunction = library.makeFunction(name: "desktopScreenVertex")
+      bgraDesc.fragmentFunction = library.makeFunction(name: "desktopScreenBGRA")
+      bgraDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+      pipelineBGRA = try device.makeRenderPipelineState(descriptor: bgraDesc)
     } catch { fail("原生屏幕渲染初始化失败") }
+    immediateMode = !smooth
     if #available(macOS 14.0, *) {
-      // Exact parity with iOS ScreenMetalView: CAMetalDisplayLink on a dedicated user-interactive
-      // thread unlocks true 120 Hz ProMotion VSync at 1-frame latency instead of 60 Hz CVDisplayLink.
+      // Dedicated user-interactive render thread serves either immediate zero-VSync presentation
+      // (`displaySyncEnabled = false`) or 120 Hz ProMotion `CAMetalDisplayLink` (`smooth == true`).
       let thread = DesktopRenderThread()
-      let driver = DesktopMetalDisplayLinkDriver(renderer: self)
-      let metalLink = CAMetalDisplayLink(metalLayer: layer)
-      metalLink.delegate = driver
-      metalLink.preferredFrameLatency = 1
-      metalLink.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-      metalLink.isPaused = true
       renderThreadStorage = thread
-      metalDriverStorage = driver
-      metalLinkStorage = metalLink
-      thread.perform { metalLink.add(to: .current, forMode: .common) }
+      if smooth {
+        let driver = DesktopMetalDisplayLinkDriver(renderer: self)
+        let metalLink = CAMetalDisplayLink(metalLayer: layer)
+        metalLink.delegate = driver
+        metalLink.preferredFrameLatency = 1
+        metalLink.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        metalLink.isPaused = true
+        metalDriverStorage = driver
+        metalLinkStorage = metalLink
+        metalLinkEnabled = true
+        thread.perform {
+          layer.displaySyncEnabled = true
+          metalLink.add(to: .current, forMode: .common)
+        }
+      } else {
+        metalLinkEnabled = false
+        thread.perform {
+          layer.displaySyncEnabled = false
+        }
+      }
     } else {
+      layer.displaySyncEnabled = smooth
       var made: CVDisplayLink?
       guard CVDisplayLinkCreateWithActiveCGDisplays(&made) == kCVReturnSuccess, let made else { fail("无法与显示器刷新同步，请重新连接"); return }
       CVDisplayLinkSetOutputHandler(made) { [weak self] _, _, _, _, _ in self?.draw(); return kCVReturnSuccess }
@@ -874,8 +1016,35 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     teardownDisplayLinks()
   }
 
+  private func cancelImmediateRetryLocked() {
+    immediateRetryItem?.cancel()
+    immediateRetryItem = nil
+  }
+
+  private func scheduleImmediateRetry() {
+    guard #available(macOS 14.0, *) else { return }
+    lock.lock()
+    guard !stopped, !frozen, immediateMode, !metalLinkEnabled, !metalLinkStopped,
+          immediateRetryItem == nil,
+          (running || (clearRequested && current == nil)) else {
+      lock.unlock()
+      return
+    }
+    let item = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.lock.lock()
+      self.immediateRetryItem = nil
+      self.lock.unlock()
+      self.scheduleImmediateDraw()
+    }
+    immediateRetryItem = item
+    lock.unlock()
+    DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(4), execute: item)
+  }
+
   private func teardownDisplayLinks() {
     lock.lock()
+    cancelImmediateRetryLocked()
     let legacyLink = legacyLinkStopped ? nil : link
     legacyLinkStopped = true
     link = nil
@@ -885,6 +1054,7 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
       lock.lock()
       let alreadyStopped = metalLinkStopped
       metalLinkStopped = true
+      metalLinkEnabled = false
       let metalLink = metalLinkStorage as? CAMetalDisplayLink
       let thread = renderThreadStorage as? DesktopRenderThread
       metalLinkStorage = nil
@@ -892,52 +1062,141 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
       renderThreadStorage = nil
       lock.unlock()
       guard !alreadyStopped else { return }
-      if let metalLink, let thread {
-        thread.performSync {
-          metalLink.isPaused = true
-          metalLink.invalidate()
+      if let thread {
+        if let metalLink {
+          thread.performSync {
+            metalLink.isPaused = true
+            metalLink.invalidate()
+          }
         }
         thread.shutdown()
       }
     }
   }
 
-  private var usesMetalDisplayLink: Bool {
+  /// Switches macOS 14+ presentation between immediate zero-VSync submission (`smooth == false`,
+  /// detaching `CAMetalDisplayLink` and setting `displaySyncEnabled = false` so decoded IOSurfaces
+  /// hit WindowServer immediately for the very next tear-free scanout) and VSync-paced
+  /// `CAMetalDisplayLink` presentation (`smooth == true`).
+  func setSmooth(_ smooth: Bool) {
+    let desiredImmediate = !smooth
     if #available(macOS 14.0, *) {
-      return metalLinkStorage != nil
+      lock.lock()
+      guard !stopped, !metalLinkStopped else { lock.unlock(); return }
+      if immediateMode == desiredImmediate { lock.unlock(); return }
+      immediateMode = desiredImmediate
+      cancelImmediateRetryLocked()
+      let thread = renderThreadStorage as? DesktopRenderThread
+      if desiredImmediate {
+        let existingLink = metalLinkStorage as? CAMetalDisplayLink
+        metalLinkStorage = nil
+        metalDriverStorage = nil
+        metalLinkEnabled = false
+        metalLinkPaused = true
+        let needsDraw = !frozen && (running || (clearRequested && current == nil))
+        lock.unlock()
+        thread?.performSync {
+          existingLink?.isPaused = true
+          existingLink?.invalidate()
+          self.layer.displaySyncEnabled = false
+        }
+        if needsDraw { scheduleImmediateDraw() }
+      } else {
+        let keepUnpaused = !frozen && (running || (clearRequested && current == nil))
+        let maxHz = Float(max(30, min(240, lastRefreshRate)))
+        let minHz = min(60, maxHz)
+        let range = CAFrameRateRange(minimum: minHz, maximum: maxHz, preferred: maxHz)
+        lock.unlock()
+        thread?.performSync {
+          self.layer.displaySyncEnabled = true
+          let driver = DesktopMetalDisplayLinkDriver(renderer: self)
+          let metalLink = CAMetalDisplayLink(metalLayer: self.layer)
+          metalLink.delegate = driver
+          metalLink.preferredFrameLatency = 1
+          metalLink.preferredFrameRateRange = range
+          metalLink.isPaused = !keepUnpaused
+          metalLink.add(to: .current, forMode: .common)
+          self.lock.lock()
+          let keep = !self.stopped && !self.metalLinkStopped && !self.immediateMode
+          if keep {
+            self.metalDriverStorage = driver
+            self.metalLinkStorage = metalLink
+            self.metalLinkEnabled = true
+            self.metalLinkPaused = !keepUnpaused
+            if keepUnpaused { self.lastMetalDrawAt = CACurrentMediaTime() }
+          }
+          self.lock.unlock()
+          if !keep {
+            metalLink.isPaused = true
+            metalLink.invalidate()
+          }
+        }
+      }
+    } else {
+      lock.lock()
+      immediateMode = desiredImmediate
+      lock.unlock()
+      layer.displaySyncEnabled = smooth
     }
-    return false
   }
 
-  /// Wakes `CAMetalDisplayLink` on its dedicated render thread without ever calling `layer.nextDrawable()`
-  /// directly (which throws `NSInternalInconsistencyException` once `CAMetalDisplayLink` owns the layer).
+  /// Coalesced immediate draw dispatch onto the dedicated `.userInteractive` Metal render thread.
+  private func scheduleImmediateDraw() {
+    guard #available(macOS 14.0, *) else { return }
+    lock.lock()
+    guard !stopped, !frozen, immediateMode, !metalLinkEnabled, !metalLinkStopped, !immediateDrawScheduled,
+          (running || (clearRequested && current == nil)),
+          let thread = renderThreadStorage as? DesktopRenderThread else {
+      lock.unlock()
+      return
+    }
+    immediateDrawScheduled = true
+    lock.unlock()
+    thread.perform { [weak self] in
+      self?.runImmediateDraw()
+    }
+  }
+
+  private func runImmediateDraw() {
+    lock.lock()
+    immediateDrawScheduled = false
+    let run = !stopped && !frozen && immediateMode && !metalLinkEnabled
+    lock.unlock()
+    guard run else { return }
+    draw(waitTimeout: .now())
+  }
+
+  /// Wakes `CAMetalDisplayLink` on its dedicated render thread only when actually paused,
+  /// eliminating 120 Hz CFRunLoopPerformBlock / CFRunLoopWakeUp churn during active video playback.
   private func wakeMetalLinkIfNeeded() {
     guard #available(macOS 14.0, *) else { return }
     lock.lock()
-    let shouldWake = !stopped && !frozen && !metalLinkStopped && (running || (clearRequested && current == nil))
-    let metalLink = shouldWake ? (metalLinkStorage as? CAMetalDisplayLink) : nil
-    let thread = shouldWake ? (renderThreadStorage as? DesktopRenderThread) : nil
+    guard !stopped, !frozen, !metalLinkStopped, metalLinkEnabled, metalLinkPaused,
+          (running || (clearRequested && current == nil)) else {
+      lock.unlock()
+      return
+    }
+    metalLinkPaused = false
+    lastMetalDrawAt = CACurrentMediaTime()
+    let metalLink = metalLinkStorage as? CAMetalDisplayLink
+    let thread = renderThreadStorage as? DesktopRenderThread
     lock.unlock()
     if let metalLink, let thread {
-      thread.perform { metalLink.isPaused = false }
+      thread.perform { [weak self] in
+        guard let self else { return }
+        self.lock.lock()
+        let paused = self.metalLinkStopped || self.metalLinkPaused
+        self.lock.unlock()
+        metalLink.isPaused = paused
+      }
     }
   }
 
   func receive(_ picture: DesktopScreenFrame) {
     var dropped: Picture?
     lock.lock()
-    if accepting && !stopped {
-      dropped = pending
-      pending = picture
-      received &+= 1
-    }
-    lock.unlock()
-    _ = dropped
-    wakeMetalLinkIfNeeded()
-  }
-  func receiveImmediate(_ picture: DesktopScreenFrame) {
-    var dropped: Picture?
-    lock.lock()
+    let useMetalLink = metalLinkEnabled
+    let isImmediate = immediateMode && !useMetalLink
     let ready = accepting && !stopped && running && !frozen
     if accepting && !stopped {
       dropped = pending
@@ -946,8 +1205,31 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     }
     lock.unlock()
     _ = dropped
-    if usesMetalDisplayLink {
+    if useMetalLink {
+      wakeMetalLinkIfNeeded()
+    } else if isImmediate {
+      if ready { scheduleImmediateDraw() }
+    } else {
+      wakeMetalLinkIfNeeded()
+    }
+  }
+  func receiveImmediate(_ picture: DesktopScreenFrame) {
+    var dropped: Picture?
+    lock.lock()
+    let useMetalLink = metalLinkEnabled
+    let isImmediate = immediateMode && !useMetalLink
+    let ready = accepting && !stopped && running && !frozen
+    if accepting && !stopped {
+      dropped = pending
+      pending = picture
+      received &+= 1
+    }
+    lock.unlock()
+    _ = dropped
+    if useMetalLink {
       if ready { wakeMetalLinkIfNeeded() }
+    } else if #available(macOS 14.0, *), isImmediate {
+      if ready { scheduleImmediateDraw() }
     } else if ready {
       draw()
     }
@@ -957,53 +1239,92 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     lock.lock()
     let was = running
     running = value && !stopped
+    lastRefreshRate = refreshRate
     let now = running
     let needsClear = !stopped && !frozen && clearRequested && current == nil
     if now && !was { changes &+= 1 }
-    lock.unlock()
+    let keepUnpaused = now || needsClear
+    if #available(macOS 14.0, *), !metalLinkStopped, immediateMode, !metalLinkEnabled {
+      if !keepUnpaused { cancelImmediateRetryLocked() }
+      lock.unlock()
+      if keepUnpaused { scheduleImmediateDraw() }
+      return
+    }
     if #available(macOS 14.0, *),
+       !metalLinkStopped,
        let metalLink = metalLinkStorage as? CAMetalDisplayLink,
        let thread = renderThreadStorage as? DesktopRenderThread {
+      metalLinkPaused = !keepUnpaused
+      if keepUnpaused { lastMetalDrawAt = CACurrentMediaTime() }
+      lock.unlock()
       let maxHz = Float(max(30, min(240, refreshRate)))
       let minHz = min(60, maxHz)
       let range = CAFrameRateRange(minimum: minHz, maximum: maxHz, preferred: maxHz)
-      let keepUnpaused = now || needsClear
-      thread.perform {
+      thread.perform { [weak self] in
+        guard let self else { return }
+        self.lock.lock()
+        let paused = self.metalLinkStopped || self.metalLinkPaused
+        self.lock.unlock()
         metalLink.preferredFrameRateRange = range
-        metalLink.isPaused = !keepUnpaused
+        metalLink.isPaused = paused
       }
       return
     }
-    guard let link else { return }
-    if let display { CVDisplayLinkSetCurrentCGDisplay(link, display) }
-    if now && !was { CVDisplayLinkStart(link) } else if !now && was { CVDisplayLinkStop(link) }
+    let legacyLink = link
+    lock.unlock()
+    guard let legacyLink else { return }
+    if let display { CVDisplayLinkSetCurrentCGDisplay(legacyLink, display) }
+    if now && !was { CVDisplayLinkStart(legacyLink) } else if !now && was { CVDisplayLinkStop(legacyLink) }
   }
   func setDrawableTarget(size: CGSize, scale: CGFloat) {
     lock.lock()
     targetDrawableSize = size
     targetContentsScale = scale
     changes &+= 1
+    let useMetalLink = metalLinkEnabled
+    let isImmediate = immediateMode && !useMetalLink
     lock.unlock()
-    if usesMetalDisplayLink {
+    if useMetalLink {
       wakeMetalLinkIfNeeded()
+    } else if #available(macOS 14.0, *), isImmediate {
+      scheduleImmediateDraw()
     } else {
       if layer.contentsScale != scale { layer.contentsScale = scale }
       if layer.drawableSize != size { layer.drawableSize = size }
       drawNow()
     }
   }
-  func setFillsBounds(_ value: Bool) { lock.lock(); fillsBounds = value; changes &+= 1; lock.unlock(); wakeMetalLinkIfNeeded() }
+  func setFillsBounds(_ value: Bool) {
+    lock.lock()
+    fillsBounds = value
+    changes &+= 1
+    let isImmediate = immediateMode && !metalLinkEnabled
+    lock.unlock()
+    if isImmediate { scheduleImmediateDraw() } else { wakeMetalLinkIfNeeded() }
+  }
   func setFrozen(_ value: Bool) {
     lock.lock()
     let was = frozen
     frozen = value
+    if value { cancelImmediateRetryLocked() }
     if !value && was { changes &+= 1 }
+    let isImmediate = immediateMode && !metalLinkEnabled
     lock.unlock()
-    if !value && was { wakeMetalLinkIfNeeded() }
+    if !value && was {
+      if isImmediate { scheduleImmediateDraw() } else { wakeMetalLinkIfNeeded() }
+    }
   }
   func drawNow() {
-    if usesMetalDisplayLink {
+    lock.lock()
+    let useMetalLink = metalLinkEnabled
+    let isImmediate = immediateMode && !useMetalLink
+    lock.unlock()
+    if useMetalLink {
       wakeMetalLinkIfNeeded()
+      return
+    }
+    if #available(macOS 14.0, *), isImmediate {
+      scheduleImmediateDraw()
       return
     }
     draw(waitTimeout: .now() + .milliseconds(8))
@@ -1070,17 +1391,20 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
   }
 
   fileprivate func draw(
-    drawable providedDrawable: CAMetalDrawable? = nil,
+    drawableProvider: (() -> CAMetalDrawable?)? = nil,
     waitTimeout: DispatchTime = .now(),
     deadline: Double? = nil,
     expectedPresentation: Double? = nil
   ) {
-    if usesMetalDisplayLink, providedDrawable == nil {
+    var superseded: Picture?
+    lock.lock()
+    let useMetalLink = metalLinkEnabled
+    let isImmediate = immediateMode && !useMetalLink
+    if useMetalLink, drawableProvider == nil {
+      lock.unlock()
       wakeMetalLinkIfNeeded()
       return
     }
-    var superseded: Picture?
-    lock.lock()
     if stopped || frozen { lock.unlock(); return }
     // Allow clearing a stale drawable even after the surface becomes inactive or pauses its display link.
     let clearOnly = clearRequested && current == nil && (!accepting || !running)
@@ -1097,18 +1421,36 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     let clear = clearRequested && picture == nil
     let alreadyPresentedFirst = reportedFirst
     let needed = clear || (accepting && running && picture != nil && mark != drawn)
+    var pauseIdleLink: AnyObject?
+    let nowForIdle = CACurrentMediaTime()
+    if needed {
+      lastMetalDrawAt = nowForIdle
+    } else if useMetalLink && !metalLinkStopped && !metalLinkPaused && pending == nil && !clearRequested {
+      // Keep ProMotion locked at 120 Hz across short interactive pauses (reading, mouse stops);
+      // only pause the display link after 2 seconds of true desktop stillness to save power.
+      if lastMetalDrawAt > 0, nowForIdle - lastMetalDrawAt >= Self.metalIdlePauseSeconds {
+        metalLinkPaused = true
+        pauseIdleLink = metalLinkStorage
+      }
+    }
     lock.unlock()
     // Release any superseded frame outside `lock` so cross-process pipe token release never blocks callers.
     _ = superseded
-    guard needed else { return }
-
-    // Synchronize CAMetalLayer size on the render thread before touching the drawable (parity with iOS ScreenMetalView).
-    if layer.contentsScale != desiredScale { layer.contentsScale = desiredScale }
-    if layer.drawableSize != desiredSize { layer.drawableSize = desiredSize }
-    if !clear, let providedDrawable,
-       (providedDrawable.texture.width != Int(desiredSize.width) || providedDrawable.texture.height != Int(desiredSize.height)) {
+    guard needed else {
+      if #available(macOS 14.0, *), let link = pauseIdleLink as? CAMetalDisplayLink {
+        lock.lock()
+        let stillPaused = metalLinkPaused && !metalLinkStopped && pending == nil && !clearRequested
+        lock.unlock()
+        if stillPaused { link.isPaused = true }
+      }
       return
     }
+
+    // Synchronize CAMetalLayer size on the render thread before acquiring the drawable.
+    // `layer.isOpaque` stays strictly main-thread-owned (`presented()`, `setActive(false)`,
+    // `resetPresentation()`) so early-return draws never flip an undrawn layer opaque or race AppKit.
+    if layer.contentsScale != desiredScale { layer.contentsScale = desiredScale }
+    if layer.drawableSize != desiredSize { layer.drawableSize = desiredSize }
 
     if !clear, alreadyPresentedFirst, let targetDeadline = expectedPresentation ?? deadline {
       timingLock.lock(); let cost = gpuSeconds; timingLock.unlock()
@@ -1121,8 +1463,23 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     guard inFlight.wait(timeout: waitTimeout) == .success else { return }
     var committed = false
     defer { if !committed { inFlight.signal() } }
-    let drawable: CAMetalDrawable? = usesMetalDisplayLink ? providedDrawable : (providedDrawable ?? layer.nextDrawable())
-    guard let queue, let command = queue.makeCommandBuffer(), let drawable else { return }
+    // Lazily acquire CAMetalDisplayLink's drawable only after confirming we actually need to draw.
+    let drawable: CAMetalDrawable? = useMetalLink ? drawableProvider?() : (drawableProvider?() ?? layer.nextDrawable())
+    guard let drawable else {
+      // In immediate mode there is no periodic VSync timer; schedule a short coalesced retry if
+      // WindowServer temporarily holds all drawables so a static final frame is never lost.
+      if isImmediate { scheduleImmediateRetry() }
+      return
+    }
+    if !clear,
+       (drawable.texture.width != Int(desiredSize.width) || drawable.texture.height != Int(desiredSize.height)) {
+      if isImmediate { scheduleImmediateRetry() }
+      return
+    }
+    guard let queue, let command = queue.makeCommandBuffer() else {
+      if isImmediate { scheduleImmediateRetry() }
+      return
+    }
     let pass = MTLRenderPassDescriptor()
     pass.colorAttachments[0].texture = drawable.texture
     pass.colorAttachments[0].loadAction = .clear
@@ -1131,16 +1488,23 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
       pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
       guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
       encoder.endEncoding()
-      command.addCompletedHandler { [inFlight] _ in inFlight.signal() }
+      command.addCompletedHandler { [weak self, inFlight] _ in
+        inFlight.signal()
+        self?.scheduleImmediateFollowUpIfNeeded()
+      }
       command.present(drawable); command.commit(); committed = true
       lock.lock()
       drawn = mark
       clearRequested = false
       let pauseAfterClear = !running || stopped
-      let metalLink = pauseAfterClear ? metalLinkStorage : nil
+      if pauseAfterClear && pending == nil { metalLinkPaused = true }
+      let metalLink = (pauseAfterClear && pending == nil) ? metalLinkStorage : nil
       lock.unlock()
       if #available(macOS 14.0, *), let link = metalLink as? CAMetalDisplayLink {
-        link.isPaused = true
+        lock.lock()
+        let stillPaused = metalLinkPaused && !metalLinkStopped && pending == nil && !clearRequested
+        lock.unlock()
+        if stillPaused { link.isPaused = true }
       }
       return
     }
@@ -1148,37 +1512,66 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     let buffer = picture.buffer
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
     let format = CVPixelBufferGetPixelFormatType(buffer)
-    guard format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange else { return fail("原生屏幕收到不支持的硬件像素格式") }
+    let isBGRA = format == kCVPixelFormatType_32BGRA
+    let is10Bit444 = format == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange || format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+    let is8BitBiPlanar = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+      || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+      || format == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+      || format == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+    guard isBGRA || is10Bit444 || is8BitBiPlanar else { return fail("原生屏幕收到不支持的硬件像素格式") }
     var heldTextures: [CVMetalTexture] = []
-    func texture(_ plane: Int, _ format: MTLPixelFormat) -> MTLTexture? {
+    func texture(_ plane: Int, _ mtlFormat: MTLPixelFormat) -> MTLTexture? {
       var cv: CVMetalTexture?
+      let w = isBGRA ? CVPixelBufferGetWidth(buffer) : CVPixelBufferGetWidthOfPlane(buffer, plane)
+      let h = isBGRA ? CVPixelBufferGetHeight(buffer) : CVPixelBufferGetHeightOfPlane(buffer, plane)
       let status: CVReturn = cacheLock.withLock {
-        CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, format, CVPixelBufferGetWidthOfPlane(buffer, plane), CVPixelBufferGetHeightOfPlane(buffer, plane), plane, &cv)
+        CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, mtlFormat, w, h, plane, &cv)
       }
       guard status == kCVReturnSuccess,
             let cv, let texture = CVMetalTextureGetTexture(cv) else { return nil }
       heldTextures.append(cv); return texture
     }
-    guard let y = texture(0, .r8Unorm), let uv = texture(1, .rg8Unorm), let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return fail("原生屏幕纹理创建失败") }
     let rotation = Int(picture.rotation)
     let turned = rotation == 90 || rotation == 270
     let size = CGSize(width: Int(turned ? picture.height : picture.width), height: Int(turned ? picture.width : picture.height))
     let drawableRect = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
     let rect = stretch ? drawableRect : DesktopScreenGeometry.fittedRect(picture: size, in: drawableRect)
-    encoder.setViewport(MTLViewport(originX: rect.minX, originY: rect.minY, width: rect.width, height: rect.height, znear: 0, zfar: 1))
-    encoder.setRenderPipelineState(pipeline)
-    encoder.setFragmentTexture(y, index: 0); encoder.setFragmentTexture(uv, index: 1)
-    let full = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-    var range = SIMD4<Float>(full ? 1 : 255.0 / 219, full ? 0 : 16.0 / 255, full ? 1 : 255.0 / 224, 0)
-    encoder.setFragmentBytes(&range, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
-    let matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
-    var coefficients: SIMD4<Float>
-    if matrix == kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String { coefficients = SIMD4(1.402, -0.344136, -0.714136, 1.772) }
-    else if matrix == kCVImageBufferYCbCrMatrix_ITU_R_2020 as String { coefficients = SIMD4(1.4746, -0.164553, -0.571353, 1.8814) }
-    else { coefficients = SIMD4(1.5748, -0.187324, -0.468124, 1.8556) }
-    encoder.setFragmentBytes(&coefficients, length: MemoryLayout<SIMD4<Float>>.size, index: 1)
     var crop = SIMD4<Float>(Float(picture.cropX) / Float(CVPixelBufferGetWidth(buffer)), Float(picture.cropY) / Float(CVPixelBufferGetHeight(buffer)), Float(picture.cropWidth) / Float(CVPixelBufferGetWidth(buffer)), Float(picture.cropHeight) / Float(CVPixelBufferGetHeight(buffer)))
     var turn = Int32(rotation / 90)
+    guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return fail("原生屏幕纹理创建失败") }
+    encoder.setViewport(MTLViewport(originX: rect.minX, originY: rect.minY, width: rect.width, height: rect.height, znear: 0, zfar: 1))
+    if isBGRA {
+      guard let bgraPipeline = pipelineBGRA, let bgra = texture(0, .bgra8Unorm) else {
+        encoder.endEncoding()
+        return fail("原生屏幕纹理创建失败")
+      }
+      encoder.setRenderPipelineState(bgraPipeline)
+      encoder.setFragmentTexture(bgra, index: 0)
+    } else {
+      let yFmt: MTLPixelFormat = is10Bit444 ? .r16Unorm : .r8Unorm
+      let uvFmt: MTLPixelFormat = is10Bit444 ? .rg16Unorm : .rg8Unorm
+      guard let y = texture(0, yFmt), let uv = texture(1, uvFmt) else {
+        encoder.endEncoding()
+        return fail("原生屏幕纹理创建失败")
+      }
+      encoder.setRenderPipelineState(pipeline)
+      encoder.setFragmentTexture(y, index: 0); encoder.setFragmentTexture(uv, index: 1)
+      let full = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        || format == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+        || format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+      let yScale: Float = full ? 1 : (is10Bit444 ? 1024.0 / 876.0 : 255.0 / 219.0)
+      let yOffset: Float = full ? 0 : (is10Bit444 ? 64.0 / 1024.0 : 16.0 / 255.0)
+      let uvScale: Float = full ? 1 : (is10Bit444 ? 1024.0 / 896.0 : 255.0 / 224.0)
+      let uvBias: Float = is10Bit444 ? (512.0 / 1024.0) : (128.0 / 255.0)
+      var range = SIMD4<Float>(yScale, yOffset, uvScale, uvBias)
+      encoder.setFragmentBytes(&range, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+      let matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
+      var coefficients: SIMD4<Float>
+      if matrix == kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String { coefficients = SIMD4(1.402, -0.344136, -0.714136, 1.772) }
+      else if matrix == kCVImageBufferYCbCrMatrix_ITU_R_2020 as String { coefficients = SIMD4(1.4746, -0.164553, -0.571353, 1.8814) }
+      else { coefficients = SIMD4(1.5748, -0.187324, -0.468124, 1.8556) }
+      encoder.setFragmentBytes(&coefficients, length: MemoryLayout<SIMD4<Float>>.size, index: 1)
+    }
     encoder.setVertexBytes(&crop, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
     encoder.setVertexBytes(&turn, length: MemoryLayout<Int32>.size, index: 1)
     encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
@@ -1191,10 +1584,12 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
         self.timingLock.unlock()
       }
       inFlight.signal()
+      self?.scheduleImmediateFollowUpIfNeeded()
       self?.presented(ticket: ticket, size: size, failed: buffer.status == .error)
     }
     command.present(drawable); command.commit(); committed = true
     lock.lock()
+    cancelImmediateRetryLocked()
     drawn = mark; clearRequested = false
     framesSinceCacheFlush += 1
     let shouldFlush = framesSinceCacheFlush >= 120
@@ -1206,6 +1601,18 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
       cacheLock.unlock()
     }
   }
+  /// In immediate mode, if a newer frame arrived while the GPU was busy rendering the previous
+  /// frame, chain the next render immediately upon completion so no frame ever sits idle in `pending`.
+  private func scheduleImmediateFollowUpIfNeeded() {
+    guard #available(macOS 14.0, *) else { return }
+    lock.lock()
+    let more = !stopped && !frozen && immediateMode && !metalLinkEnabled &&
+      ((accepting && running && (pending != nil || (current != nil && changes != drawn))) ||
+        (clearRequested && current == nil))
+    lock.unlock()
+    if more { scheduleImmediateDraw() }
+  }
+
   /// Runs on Metal's completion thread; the main thread hears only about a new size or the first frame.
   private func presented(ticket: UInt64, size: CGSize, failed: Bool) {
     lock.lock()
@@ -1256,8 +1663,12 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
   fragment float4 desktopScreenYUV(DesktopVertex v [[stage_in]], texture2d<float> y [[texture(0)]], texture2d<float> uv [[texture(1)]], constant float4& r [[buffer(0)]], constant float4& c [[buffer(1)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float l = (y.sample(s,v.uv).r-r.y)*r.x;
-    float2 chroma = (uv.sample(s,v.uv).rg-float2(128.0/255.0))*r.z;
+    float2 chroma = (uv.sample(s,v.uv).rg-float2(r.w))*r.z;
     return float4(l+c.x*chroma.y,l+c.y*chroma.x+c.z*chroma.y,l+c.w*chroma.x,1);
+  }
+  fragment float4 desktopScreenBGRA(DesktopVertex v [[stage_in]], texture2d<float> tex [[texture(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    return float4(tex.sample(s,v.uv).rgb, 1.0);
   }
   """
 }
@@ -1268,7 +1679,7 @@ private final class DesktopMetalDisplayLinkDriver: NSObject, CAMetalDisplayLinkD
   init(renderer: DesktopScreenMetalRenderer) { self.renderer = renderer }
   func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
     renderer?.draw(
-      drawable: update.drawable,
+      drawableProvider: { update.drawable },
       deadline: update.targetTimestamp,
       expectedPresentation: update.targetPresentationTimestamp
     )

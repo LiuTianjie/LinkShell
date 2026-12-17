@@ -26,7 +26,13 @@ class DxgiDuplicationCapturer {
   bool Open(const DisplayInfo& display, std::string* error = nullptr);
   // Returns S_OK with a GPU texture on d3d_'s device, DXGI_ERROR_WAIT_TIMEOUT if no new desktop frame,
   // or a failure HRESULT (e.g. DXGI_ERROR_ACCESS_LOST on mode switch / UAC).
-  HRESULT Acquire(int timeout_ms, Microsoft::WRL::ComPtr<ID3D11Texture2D>* out_texture, int* out_w, int* out_h);
+  // When `out_dirty_pct` is non-null, fills 0..100 estimated changed surface area from DXGI dirty rects.
+  HRESULT Acquire(
+      int timeout_ms,
+      Microsoft::WRL::ComPtr<ID3D11Texture2D>* out_texture,
+      int* out_w,
+      int* out_h,
+      uint8_t* out_dirty_pct = nullptr);
   void Close();
   bool is_cross_adapter() const { return cross_adapter_; }
 
@@ -41,6 +47,7 @@ class DxgiDuplicationCapturer {
   bool cross_adapter_ = false;
   int width_ = 0;
   int height_ = 0;
+  std::vector<RECT> dirty_rects_buf_;
 };
 
 // GDI capture + LinkShellScreenService Secure Desktop (UAC / Lock Screen) raw BGRA reader.

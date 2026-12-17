@@ -473,6 +473,14 @@ public func linkshellNativeInit(_ env: napi_env?, _ exports: napi_value?) -> nap
     if let channel = string(env, argv[0]) { MainActor.assumeIsolated { NativeUpdater.shared.setChannel(channel) } }
     return undefined(env)
   }
+  define(env, exports, "screenWarm") { env, info in
+    let argv = arguments(env, info, 1)
+    guard let helper = string(env, argv[0]), !helper.isEmpty else { return undefined(env) }
+    DispatchQueue.global(qos: .utility).async {
+      WarmDesktopMedia.warm(helper: helper)
+    }
+    return undefined(env)
+  }
   define(env, exports, "screenStart") { env, info in
     let argv = arguments(env, info, 4)
     var bytes: UnsafeMutableRawPointer?
@@ -529,6 +537,7 @@ public func linkshellNativeInit(_ env: napi_env?, _ exports: napi_value?) -> nap
   }
   define(env, exports, "screenStop") { env, _ in
     NativeScreen.current?.stop(); NativeScreen.current = nil
+    WarmDesktopMedia.shutdown()
     return undefined(env)
   }
   define(env, exports, "setImmersiveFullScreen") { env, info in
@@ -546,5 +555,6 @@ public func linkshellNativeInit(_ env: napi_env?, _ exports: napi_value?) -> nap
     _ = napi_get_boolean(env, active, &result)
     return result
   }
+  NativeVideoDecoder.warmCapabilities()
   return exports
 }

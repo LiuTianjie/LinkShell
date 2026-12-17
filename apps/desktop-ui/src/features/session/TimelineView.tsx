@@ -179,7 +179,7 @@ function subagentStatusOf(item: ToolItem): {
   if (raw === "running" || raw === "pending") {
     return { state: "running", isRunning: true, isFailed: false };
   }
-  if (!raw && (item.status === "in_progress" || item.status === "pending")) {
+  if (!raw && (item.status === "in_progress" || item.status === "pending" || item.sub?.turnActive === true)) {
     return { state: "running", isRunning: true, isFailed: false };
   }
   return { state: "completed", isRunning: false, isFailed: false };
@@ -2528,7 +2528,8 @@ const SubagentSpawnCard = memo(
       prev.item.id !== next.item.id ||
       prev.item.status !== next.item.status ||
       prev.item.title !== next.item.title ||
-      prev.item.detail !== next.item.detail
+      prev.item.detail !== next.item.detail ||
+      prev.item.sub?.turnActive !== next.item.sub?.turnActive
     ) {
       return false;
     }

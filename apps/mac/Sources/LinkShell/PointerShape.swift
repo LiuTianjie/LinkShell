@@ -19,6 +19,8 @@ struct PointerShape {
 
   /// Pictures already made, by id: one is encoded once, however often the pointer wears it.
   private static var made: [String: PointerShape] = [:]
+  /// Reused RGBA scratch buffer so 5 Hz system-cursor polling avoids per-tick heap allocations.
+  private static var scratch: (width: Int, height: Int, bitmap: NSBitmapImageRep)?
 
   /// What the pointer looks like now, whichever program set it; the arrow when the system
   /// won't say.
@@ -29,15 +31,24 @@ struct PointerShape {
     guard size.width >= 1, size.height >= 1, size.width <= 512, size.height <= 512 else { return nil }
     let pixelsWide = Int((size.width * renderScale).rounded())
     let pixelsHigh = Int((size.height * renderScale).rounded())
-    guard let bitmap = NSBitmapImageRep(
-      bitmapDataPlanes: nil, pixelsWide: pixelsWide, pixelsHigh: pixelsHigh, bitsPerSample: 8, samplesPerPixel: 4,
-      hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-    ) else { return nil }
+    let bitmap: NSBitmapImageRep
+    if let existing = scratch, existing.width == pixelsWide, existing.height == pixelsHigh {
+      bitmap = existing.bitmap
+    } else {
+      guard let created = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: pixelsWide, pixelsHigh: pixelsHigh, bitsPerSample: 8, samplesPerPixel: 4,
+        hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+      ) else { return nil }
+      bitmap = created
+      scratch = (pixelsWide, pixelsHigh, created)
+    }
     // Its size in points, said before the context is made: that is what makes a point two pixels in it.
     bitmap.size = size
     guard let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = context
+    NSColor.clear.set()
+    NSRect(origin: .zero, size: size).fill()
     // The image holds the picture at several sizes; drawing it takes the one that fits.
     image.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .copy, fraction: 1)
     NSGraphicsContext.restoreGraphicsState()

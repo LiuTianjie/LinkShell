@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type JSX } from "react";
-import { DESKTOP_NATIVE_SCREEN_EVENT } from "../../bridge/desktop-bridge";
+import { DESKTOP_NATIVE_SCREEN_EVENT, getNativeViewerEngine } from "../../bridge/desktop-bridge";
 import {
   getOpenOverlayRects,
   hasOpenOverlay,
@@ -13,6 +13,7 @@ import {
   RETRIES_EARNED_MS,
   SCREEN_IDLE,
   SCREEN_TAKEN,
+  WIDEST_SCREEN,
   autoScreenWidth,
   effectiveNativeScreenRect,
   evaluateNativeScreenFailure,
@@ -87,6 +88,7 @@ export function NativeMetalStage({
   widthChoice,
   fpsChoice,
   codecChoice,
+  chromaChoice = "auto",
   matchResolution,
   pacingChoice,
   controlWanted,
@@ -519,6 +521,9 @@ export function NativeMetalStage({
         message: "原生屏幕组件不可用",
       });
     } else {
+      if (callbacksRef.current.controlWanted) {
+        postNativeScreen(id, "control", { enabled: true });
+      }
       connectTimer = setTimeout(
         () =>
           fail({
@@ -557,6 +562,8 @@ export function NativeMetalStage({
               codecChoice === "auto",
               matchResolution ? viewerScreenMatch() : undefined,
               audioEnabledRef.current,
+              callbacksRef.current.controlWanted,
+              { nativeTransport: true, chroma: chromaChoice },
             ),
             {
               open: () => {
@@ -576,6 +583,10 @@ export function NativeMetalStage({
                         version?: number;
                         requestId?: number;
                         paused?: boolean;
+                        generation?: number;
+                        display?: number;
+                        width?: number;
+                        maxFps?: number;
                       }
                     | undefined;
                   if (
@@ -588,13 +599,27 @@ export function NativeMetalStage({
                     capabilities.pause = sess.pause === true;
                     clearTimeout(capabilitiesTimer);
                     const desired = desiredTargetRef.current;
-                    if (
+                    const desiredWidthNum =
+                      desired.width === "native" ? WIDEST_SCREEN : Number(desired.width);
+                    const desiredMaxFpsNum = Number(desired.maxFps);
+                    const initialGenerationReady =
+                      capabilities.configure &&
+                      typeof sess.generation === "number" &&
+                      Number.isSafeInteger(sess.generation) &&
+                      sess.generation >= 0 &&
+                      sess.display === desired.display &&
+                      sess.paused === desired.paused &&
+                      typeof sess.width === "number" &&
+                      sess.width === desiredWidthNum &&
+                      (sess.maxFps === undefined || sess.maxFps === desiredMaxFpsNum);
+                    if (initialGenerationReady) {
+                      appliedTarget = { ...desired };
+                    } else if (
                       capabilities.configure &&
                       !(desired.paused && !capabilities.pause)
                     ) {
-                      // Configuration-capable hosts require an initial `screen.configure` ->
-                      // `configured` handshake to establish the input generation before
-                      // `DesktopScreenReceiver` can request or enable remote control.
+                      // Legacy hosts or sessions whose desired target changed while connecting
+                      // require an initial `screen.configure` -> `configured` handshake.
                       sendConfigure(desired);
                     } else {
                       sessionHandle.apply(desired);
@@ -650,6 +675,7 @@ export function NativeMetalStage({
       window.removeEventListener("scroll", onWindowLayout, true);
     };
   }, [
+    chromaChoice,
     codecChoice,
     matchResolution,
     computeStageRect,
@@ -701,7 +727,8 @@ export function NativeMetalStage({
       idle: failureCode === "idle_timeout" || error === SCREEN_IDLE,
       error: error ?? nativeStatus.controlError,
       telemetry: {
-        engine: "metal",
+        engine: nativeStatus.renderer === "DXGI" ? "dxgi" : "metal",
+        transport: nativeStatus.transport,
         path:
           nativeStatus.path ??
           (nativeStatus.relayed === true
@@ -713,10 +740,13 @@ export function NativeMetalStage({
         height: nativeStatus.height,
         fps: nativeStatus.fps,
         codec: nativeStatus.codec || (codecChoice === "auto" ? "HEVC" : "H.264"),
+        chroma: nativeStatus.chroma,
         bitrateMbps: nativeStatus.bitrateMbps,
         rttMs: nativeStatus.rttMs,
         hardware: nativeStatus.hardware ?? true,
         displayFps,
+        fecRecovered: nativeStatus.fecRecovered,
+        ltrRecoveries: nativeStatus.ltrRecoveries,
       },
     });
   }, [
@@ -732,10 +762,15 @@ export function NativeMetalStage({
     retrying,
   ]);
 
+  const resolvedEngine =
+    nativeStatus.renderer === "DXGI" || getNativeViewerEngine() === "dxgi"
+      ? "dxgi"
+      : "metal";
+
   return (
     <div
       ref={stageRef}
-      data-stage-engine="metal"
+      data-stage-engine={resolvedEngine}
       data-overlay-yielded={hasOverlay ? "true" : undefined}
       className="ls-screen-stage-viewport"
     />

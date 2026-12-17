@@ -85,24 +85,33 @@ function computeSubagentPillKey(items: readonly TimelineItem[] | undefined): str
   let latestItemId = "";
   let latestTitle = "";
   let latestAgent = "";
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i]!;
-    if (
-      item.kind === "tool" &&
-      item.detail?.type === "subagent" &&
-      item.detail.action === "spawn"
-    ) {
-      spawnedCount += 1;
-      latestItemId = item.id;
-      latestTitle = item.detail.name || item.detail.agentType || "";
-      latestAgent = item.detail.agentType || "";
-      const st = item.detail.workflow?.state ?? item.detail.state;
-      const active =
-        st === "running" ||
-        (!st && (item.status === "in_progress" || item.status === "pending"));
-      if (active) spawnedRunning += 1;
+  const visit = (list: readonly TimelineItem[]) => {
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i]!;
+      if (item.kind !== "tool") continue;
+      if (
+        item.detail?.type === "subagent" &&
+        (item.detail.action ?? "spawn") === "spawn"
+      ) {
+        spawnedCount += 1;
+        latestItemId = item.id;
+        latestTitle = item.detail.name || item.detail.agentType || "";
+        latestAgent = item.detail.agentType || "";
+        const st = item.detail.workflow?.state ?? item.detail.state;
+        const active =
+          st === "running" ||
+          st === "paused" ||
+          st === "pending" ||
+          (!st &&
+            (item.status === "in_progress" ||
+              item.status === "pending" ||
+              item.sub?.turnActive === true));
+        if (active) spawnedRunning += 1;
+      }
+      if (item.sub?.items.length) visit(item.sub.items);
     }
-  }
+  };
+  visit(items);
   if (spawnedCount === 0) return "";
   return `${spawnedCount}\0${spawnedRunning}\0${latestItemId}\0${latestTitle}\0${latestAgent}`;
 }
@@ -208,15 +217,23 @@ export const SessionComposer = memo(function SessionComposer({
       latestTitle = title || undefined;
       latestAgent = agent || undefined;
     }
-    if (storeSubagents.length > spawnedCount) {
-      const activeStore = storeSubagents.filter((s) => s.state === "running").length;
-      const fallback = storeSubagents[storeSubagents.length - 1];
+    if (storeSubagents.length > 0) {
+      const activeStore = storeSubagents.filter(
+        (s) => s.running || s.state === "running" || s.state === "paused",
+      ).length;
+      const runningEntry = storeSubagents.find((s) => s.running || s.state === "running");
+      const fallback = runningEntry ?? storeSubagents[0];
       return {
-        count: storeSubagents.length,
+        count: Math.max(spawnedCount, storeSubagents.length),
         running: Math.max(spawnedRunning, activeStore),
-        latestItemId: latestItemId ?? fallback?.toolCallId,
-        latestTitle: latestTitle ?? fallback?.name ?? fallback?.agentType,
-        latestAgent: latestAgent ?? fallback?.agentType,
+        latestItemId: runningEntry?.toolCallId ?? latestItemId ?? fallback?.toolCallId,
+        latestTitle:
+          runningEntry?.name ??
+          runningEntry?.agentType ??
+          latestTitle ??
+          fallback?.name ??
+          fallback?.agentType,
+        latestAgent: runningEntry?.agentType ?? latestAgent ?? fallback?.agentType,
       };
     }
     return {

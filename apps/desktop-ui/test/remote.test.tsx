@@ -1531,4 +1531,196 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
     expect(container.textContent).toContain("控制中");
     expect(container.textContent).not.toContain("请求控制中");
   });
+
+  it("opens WebRtcScreenStage at the true measured viewport width (no 1280px thrash) and skips redundant initial screen.configure on zero-RTT capabilities", async () => {
+    const remoteWin = makeMockComputer(
+      "wss://gateway.itool.tech#win-zero-rtt",
+      "win32",
+      "Workstation",
+    );
+    screenPreferencesStore.setState({
+      width: "auto",
+      maxFps: "120",
+      codec: "auto",
+      pacing: "immediate",
+      control: true,
+      mode: "view",
+      byComputer: {},
+    });
+    const mockConn = makeMockConnection(remoteWin, async (method) => {
+      if (method === "screen.access") {
+        return { supported: true, recording: true, control: true };
+      }
+      if (method === "screen.start") {
+        return {
+          port: 49300,
+          token: "tok-win",
+          displays: [{ index: 0, name: "Monitor 1" }],
+        };
+      }
+      return {};
+    });
+    engine.state.setState({ computers: [remoteWin], connection: mockConn });
+    routerStore.getState().openScreen(remoteWin.key);
+    installPreloadBridge("win32");
+
+    const origDpr = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 2 });
+    const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList?.contains("ls-screen-stage-viewport") ? 1600 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList?.contains("ls-screen-stage-viewport") ? 900 : 0;
+      },
+    });
+
+    let openedPath = "";
+    const wsSent: Record<string, unknown>[] = [];
+    let wsEvents:
+      | { open: () => void; data: (v: string | ArrayBuffer) => void; close: (r?: string) => void }
+      | undefined;
+    vi.spyOn(transport, "openWebSocket").mockImplementation(async (_streams, _port, path, events) => {
+      openedPath = path;
+      wsEvents = events;
+      queueMicrotask(() => events.open());
+      return {
+        send(value: string | ArrayBuffer) {
+          if (typeof value === "string") wsSent.push(JSON.parse(value) as Record<string, unknown>);
+        },
+        close() {},
+      };
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <DialogProvider>
+            <RemoteScreenWorkspace computerKey={remoteWin.key} />
+          </DialogProvider>,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // 1600px @ DPR 2 -> fittedScreenWidth picks 3200px on frame 0 (never thrashes from 1280px) and pre-arms control=1.
+      expect(openedPath).toContain("width=3200");
+      expect(openedPath).toContain("control=1");
+
+      // Host sends updated capabilities with initial generation + matching target -> ZERO screen.configure sent!
+      await act(async () => {
+        wsEvents?.data(
+          JSON.stringify({
+            session: {
+              t: "capabilities",
+              version: 1,
+              configure: true,
+              pause: true,
+              keys: true,
+              generation: 1,
+              display: 0,
+              width: 3200,
+              maxFps: 120,
+              paused: false,
+            },
+          }),
+        );
+        await Promise.resolve();
+      });
+      expect(wsSent.some((m) => m.t === "screen.configure")).toBe(false);
+    } finally {
+      if (origDpr) Object.defineProperty(window, "devicePixelRatio", origDpr);
+      if (origClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientWidth);
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientHeight);
+    }
+  });
+
+  it("mounts DXGI native stage on Windows Electron when nativeViewer=dxgi and falls back cleanly on native_unavailable", async () => {
+    const remoteMac = makeMockComputer(
+      "wss://gateway.itool.tech#mac-dxgi-target",
+      "darwin",
+      "Mac Studio",
+    );
+    screenPreferencesStore.setState({
+      width: "1920",
+      maxFps: "120",
+      codec: "auto",
+      chroma: "444",
+      pacing: "immediate",
+      control: true,
+      mode: "view",
+      byComputer: {},
+    });
+    const mockConn = makeMockConnection(remoteMac, async (method) => {
+      if (method === "screen.access") {
+        return { supported: true, recording: true, control: true };
+      }
+      if (method === "screen.start") {
+        return {
+          port: 49310,
+          token: "tok-dxgi",
+          displays: [{ index: 0, name: "Studio Display" }],
+        };
+      }
+      return {};
+    });
+    engine.state.setState({ computers: [remoteMac], connection: mockConn });
+    routerStore.getState().openScreen(remoteMac.key);
+    installPreloadBridge("win32");
+    (window.linkshellDesktop as { nativeViewer?: "metal" | "dxgi" }).nativeViewer = "dxgi";
+
+    let openedPath = "";
+    vi.spyOn(transport, "openWebSocket").mockImplementation(async (_streams, _port, path, events) => {
+      openedPath = path;
+      queueMicrotask(() => events.open());
+      return { send() {}, close() {} };
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <RemoteScreenWorkspace computerKey={remoteMac.key} />
+        </DialogProvider>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const dxgiViewport = container.querySelector('[data-stage-engine="dxgi"]');
+    expect(dxgiViewport).not.toBeNull();
+    expect(openedPath).toContain("transport=native");
+    expect(openedPath).toContain("chroma=444");
+
+    const startMsg = postedMessages.find((m) => m.action === "screen" && m.type === "start");
+    expect(startMsg).toBeDefined();
+
+    // Simulate missing/unavailable DXGI viewer -> immediate fallback to WebRtcScreenStage.
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent("linkshell-native-screen", {
+          detail: {
+            id: startMsg!.id,
+            type: "error",
+            code: "native_unavailable",
+            recoverable: true,
+            fallbackImmediately: true,
+            error: "原生 DXGI 不可用",
+          },
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector('[data-stage-engine="dxgi"]')).toBeNull();
+    expect(container.querySelector('[data-stage-engine="webrtc"]')).not.toBeNull();
+  });
 });

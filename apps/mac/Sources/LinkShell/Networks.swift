@@ -64,10 +64,47 @@ enum Networks {
     return String(fields[4]).lowercased()
   }
 
+  /// Addresses that can never reach another LAN/WAN peer: loopback, link-local, APIPA,
+  /// and RFC 2544 / Fake-IP proxy TUN ranges (`198.18.0.0/15`, used by Clash/Surge/Shadowrocket).
+  static func isUselessAddress(_ address: String) -> Bool {
+    let lower = address.lowercased()
+    if lower == "::1" || lower.hasPrefix("fe80:") { return true }
+    if lower.hasPrefix("127.") || lower.hasPrefix("169.254.") { return true }
+    if lower.hasPrefix("198.18.") || lower.hasPrefix("198.19.") { return true }
+    return false
+  }
+
   /// Whether this candidate should be dropped: a host candidate whose address is on a virtual
-  /// interface. A relayed-through-STUN (`srflx`) or any non-host candidate is always kept.
+  /// interface or an unroutable local/proxy range. Reflexive (`srflx`) and relay candidates stay.
   static func isUselessHost(_ sdp: String, virtual: Set<String>) -> Bool {
     guard sdp.contains(" typ host"), let address = candidateAddress(sdp) else { return false }
-    return virtual.contains(address)
+    return virtual.contains(address) || isUselessAddress(address)
+  }
+
+  /// Prioritized local IPv4 addresses suitable for direct UDP handshakes (LAN Ethernet/Wi-Fi first,
+  /// then Tailscale `100.64.0.0/10` / other routable interfaces, excluding virtual/proxy/loopback).
+  static func localCandidateIPs(includeLoopback: Bool = false) -> [String] {
+    var primary: [String] = []
+    var secondary: [String] = []
+    var seen: Set<String> = []
+    for (address, iface) in addressesToInterfaces() {
+      // Direct UDP currently binds IPv4 `0.0.0.0:0` for fastest LAN/Tailscale delivery.
+      guard !address.contains(":") else { continue }
+      let lower = address.lowercased()
+      if isVirtual(iface) || isUselessAddress(lower) { continue }
+      guard seen.insert(lower).inserted else { continue }
+      if iface.hasPrefix("en") {
+        primary.append(lower)
+      } else {
+        secondary.append(lower)
+      }
+    }
+    primary.sort()
+    secondary.sort()
+    var result = primary + secondary
+    if includeLoopback && !seen.contains("127.0.0.1") {
+      result.append("127.0.0.1")
+    }
+    return result
   }
 }

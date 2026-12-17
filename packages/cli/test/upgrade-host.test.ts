@@ -1,10 +1,26 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ensureHostRunning, resolveGateway, withRunningHost } from "../src/commands/host.js";
 import { readHostLaunch, readPid, stopDaemonAndWait } from "../src/utils/daemon.js";
 import { upgradeRunningHost } from "../src/commands/upgrade-host.js";
 
-vi.mock("../src/commands/host.js", () => ({ ensureHostRunning: vi.fn(), resolveGateway: vi.fn(), withRunningHost: vi.fn() }));
-vi.mock("../src/utils/daemon.js", () => ({ readHostLaunch: vi.fn(), readPid: vi.fn(), stopDaemonAndWait: vi.fn(), linkshellDir: () => "/isolated/home", getLogFile: () => "/isolated/home/host.log" }));
+const mockHome = vi.hoisted(() => ({ dir: "/isolated/home" }));
+vi.mock("../src/commands/host.js", () => ({
+  ensureHostRunning: vi.fn(),
+  resolveGateway: vi.fn(),
+  resolveHostMode: vi.fn(async () => ({ hostMode: "app", serviceInstalled: false, serviceRunning: false })),
+  withRunningHost: vi.fn(),
+}));
+vi.mock("../src/utils/daemon.js", () => ({
+  readHostLaunch: vi.fn(),
+  readPid: vi.fn(),
+  stopDaemonAndWait: vi.fn(),
+  ensurePrivateDir: (dir: string) => mkdirSync(dir, { recursive: true }),
+  linkshellDir: () => mockHome.dir,
+  getLogFile: () => `${mockHome.dir}/host.log`,
+}));
 
 const gateway = () => ({ status: "online", url: "wss://gateway.example", machine: { id: "key-1" }, account: { userId: "u1" }, devices: [{ id: "phone-1" }] });
 const snapshot = (version: string) => ({ machine: { machineId: "m1", hostVersion: version }, gateway: gateway() });
@@ -14,6 +30,7 @@ let started: boolean;
 
 beforeEach(() => {
   vi.resetAllMocks();
+  mockHome.dir = "/isolated/home";
   vi.spyOn(process.stderr, "write").mockReturnValue(true);
   before = snapshot("1.0.0");
   after = snapshot("2.0.0");
@@ -96,5 +113,205 @@ describe("switching to the installed host", () => {
     expect(restartManagedService).toHaveBeenCalledWith("/isolated/home");
     expect(stopDaemonAndWait).not.toHaveBeenCalled();
     expect(ensureHostRunning).not.toHaveBeenCalled();
+  });
+
+  it("sweeps stale helpers via Clean-Takeover during upgradeRunningHost and when host is stopped", async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), "linkshell-upgrade-sweep-"));
+    mockHome.dir = tempHome;
+    try {
+      // 1. Host already stopped, but a stale helper survives -> swept with skipStart (no new host started).
+      before = undefined;
+      let stale = [
+        {
+          pid: 910,
+          ppid: 1,
+          kind: "windows-viewer" as const,
+          commandLine: "C:\\LinkShell\\LinkShell.Viewer.exe",
+          home: tempHome,
+          explicitHome: true,
+          isUnpackedBundle: false,
+          protectedSelfOrAncestor: false,
+        },
+      ];
+      const signals: Array<{ pid: number; signal: string }> = [];
+      let reaped = 0;
+
+      await upgradeRunningHost("2.0.0", {
+        restartManagedService: async () => "not-managed",
+        takeoverDeps: {
+          inspectInventory: async () => ({
+            home: tempHome,
+            platform: "win32",
+            currentPid: process.pid,
+            ancestorPids: [process.pid],
+            processes: stale,
+            legacyArtifacts: [],
+          }),
+          queryLiveHost: async () => undefined,
+          sendShutdownRpc: async () => {},
+          readHostPid: () => null,
+          signalProcess: async (pid, signal) => {
+            signals.push({ pid, signal });
+            stale = stale.filter((p) => p.pid !== pid);
+          },
+          reapHostOrphans: async () => {
+            reaped += 1;
+            return 1;
+          },
+          sleep: async () => {},
+        },
+      });
+      expect(signals).toContainEqual({ pid: 910, signal: "SIGTERM" });
+      expect(reaped).toBe(1);
+      expect(ensureHostRunning).not.toHaveBeenCalled();
+
+      // 2. Host already on target version 2.0.0, but an orphaned `--menubar` helper lingers -> routes through takeover.
+      before = snapshot("2.0.0");
+      after = snapshot("2.0.0");
+      started = false;
+      stale = [
+        {
+          pid: 1234,
+          ppid: 1,
+          kind: "host" as const,
+          commandLine: "node index.js host --_foreground-host",
+          home: tempHome,
+          explicitHome: true,
+          isUnpackedBundle: false,
+          protectedSelfOrAncestor: false,
+        },
+        {
+          pid: 920,
+          ppid: 1,
+          kind: "menubar" as const,
+          commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --menubar /tmp/linkshell-menubar-55-abcd.sock",
+          home: tempHome,
+          explicitHome: true,
+          isUnpackedBundle: false,
+          protectedSelfOrAncestor: false,
+        },
+      ];
+      signals.length = 0;
+
+      await upgradeRunningHost("2.0.0", {
+        restartManagedService: async () => "not-managed",
+        takeoverDeps: {
+          inspectInventory: async () => ({
+            home: tempHome,
+            platform: "darwin",
+            currentPid: process.pid,
+            ancestorPids: [process.pid],
+            processes: stale,
+            legacyArtifacts: [],
+          }),
+          queryLiveHost: async () => (started ? after : before) as never,
+          sendShutdownRpc: async () => {},
+          readHostPid: () => (started ? 2000 : 1234),
+          readHostLaunchEnv: () => ({}),
+          signalProcess: async (pid, signal) => {
+            signals.push({ pid, signal });
+            stale = stale.filter((p) => p.pid !== pid);
+          },
+          startDaemon: async () => {
+            started = true;
+            stale = [
+              {
+                pid: 2000,
+                ppid: 1,
+                kind: "host" as const,
+                commandLine: "node index.js host --_foreground-host",
+                home: tempHome,
+                explicitHome: true,
+                isUnpackedBundle: false,
+                protectedSelfOrAncestor: false,
+              },
+            ];
+            return join(tempHome, "run", "host.sock");
+          },
+          reapHostOrphans: async () => 1,
+          sleep: async () => {},
+        },
+      });
+
+      expect(started).toBe(true);
+      expect(signals).toContainEqual({ pid: 920, signal: "SIGTERM" });
+
+      // 3. Supervised service restart leaves two duplicate hosts with missing host.pid -> routes through takeover.
+      before = snapshot("1.0.0");
+      after = snapshot("2.0.0");
+      started = false;
+      vi.mocked(readPid).mockReturnValue(null);
+      stale = [
+        {
+          pid: 3001,
+          ppid: 1,
+          kind: "host" as const,
+          commandLine: "node index.js host --_foreground-host",
+          home: tempHome,
+          explicitHome: true,
+          isUnpackedBundle: false,
+          protectedSelfOrAncestor: false,
+        },
+        {
+          pid: 3002,
+          ppid: 1,
+          kind: "host" as const,
+          commandLine: "node index.js host --_foreground-host",
+          home: tempHome,
+          explicitHome: true,
+          isUnpackedBundle: false,
+          protectedSelfOrAncestor: false,
+        },
+      ];
+      signals.length = 0;
+
+      await upgradeRunningHost("2.0.0", {
+        restartManagedService: async () => "restarted",
+        takeoverDeps: {
+          inspectInventory: async () => ({
+            home: tempHome,
+            platform: "darwin",
+            currentPid: process.pid,
+            ancestorPids: [process.pid],
+            processes: stale,
+            legacyArtifacts: [],
+          }),
+          queryLiveHost: async () => (started ? after : before) as never,
+          sendShutdownRpc: async () => {},
+          resolveMode: async () => ({ hostMode: "service", serviceInstalled: true, serviceRunning: true }),
+          syncServiceUnit: async () => ({ updated: false, matched: true }),
+          stopManagedService: async () => "stopped",
+          startManagedService: async () => {
+            started = true;
+            stale = [
+              {
+                pid: 3099,
+                ppid: 1,
+                kind: "host" as const,
+                commandLine: "node index.js host --_foreground-host",
+                home: tempHome,
+                explicitHome: true,
+                isUnpackedBundle: false,
+                protectedSelfOrAncestor: false,
+              },
+            ];
+            return "started";
+          },
+          readHostPid: () => (started ? 3099 : null),
+          readHostLaunchEnv: () => ({}),
+          signalProcess: async (pid, signal) => {
+            signals.push({ pid, signal });
+            stale = stale.filter((p) => p.pid !== pid);
+          },
+          reapHostOrphans: async () => 0,
+          sleep: async () => {},
+        },
+      });
+
+      expect(started).toBe(true);
+      expect(signals.map((s) => s.pid).sort()).toEqual([3001, 3002]);
+    } finally {
+      rmSync(tempHome, { recursive: true, force: true });
+    }
   });
 });

@@ -28,6 +28,8 @@ export interface ScreenVideoSession {
   id: string;
   signal(message: VideoSignal): void;
   end(): void;
+  /** True when backed by the Rust direct UDP transport instead of WebRTC. */
+  native?: boolean;
   reconfigure?: boolean;
   /** Input may name physical keys held and released (`keydown` / `keyup`) and the middle button. */
   keys?: boolean;
@@ -374,7 +376,7 @@ export class WindowsVideoSession implements ScreenVideoSession {
           this.events.log("[screen] viewer accepted Baseline H.264 only; restarting Windows capture in baseline profile");
           if (this.started && !this.hidden) this.restartCapture();
         }
-      } else await this.pc.addIceCandidate(message);
+      } else if (message.t === "rtc.ice") await this.pc.addIceCandidate(message);
     }).catch(error => this.fail(String(error)));
   }
 

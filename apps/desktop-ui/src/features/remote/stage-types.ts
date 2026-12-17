@@ -1,5 +1,6 @@
 import type { HostLink, HostStreams } from "@linkshell/client-core";
 import type {
+  ScreenChromaChoice,
   ScreenCodecChoice,
   ScreenFpsChoice,
   ScreenPacingChoice,
@@ -14,16 +15,20 @@ export interface ScreenDisplayInfo {
 }
 
 export interface RemoteTelemetrySnapshot {
-  engine: "metal" | "webrtc" | "compat";
+  engine: "metal" | "dxgi" | "webrtc" | "compat";
+  transport?: "native-udp" | "webrtc";
   path?: "direct" | "lan" | "relay" | "socket";
   width?: number;
   height?: number;
   fps?: number;
   codec?: string;
+  chroma?: string;
   bitrateMbps?: number;
   rttMs?: number;
   hardware?: boolean;
   displayFps?: number;
+  fecRecovered?: number;
+  ltrRecoveries?: number;
 }
 
 export interface RemoteStageStatus {
@@ -51,6 +56,7 @@ export interface SharedStageProps {
   widthChoice: ScreenWidthChoice;
   fpsChoice: ScreenFpsChoice;
   codecChoice: ScreenCodecChoice;
+  chromaChoice?: ScreenChromaChoice;
   /** Ask the computer for its desktop at this screen's resolution. */
   matchResolution: boolean;
   pacingChoice: ScreenPacingChoice;

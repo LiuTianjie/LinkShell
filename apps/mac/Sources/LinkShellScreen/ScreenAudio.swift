@@ -5,40 +5,40 @@ import Foundation
 
 /// Wire constants matching `packages/wire/src/screen-audio.ts`:
 /// `[u8 version=1][u8 codec][u16 seq BE][u32 timestampMs BE][payload]`
-enum ScreenAudioConstants {
-  static let version: UInt8 = 1
-  static let codecOpus: UInt8 = 1
-  static let codecPCM16: UInt8 = 2
-  static let codecOpusMono: UInt8 = 3
-  static let codecPCM16Mono: UInt8 = 4
-  static let sampleRate: Int = 48_000
-  static let channels: Int = 2
-  static let micChannels: Int = 1
-  static let frameMs: Int = 20
-  static let frameSamples: Int = sampleRate * frameMs / 1000 // 960 frames
-  static let headerBytes: Int = 8
-  static let pcm16FrameBytes: Int = frameSamples * channels * MemoryLayout<Int16>.size // 3840 bytes
-  static let micPCM16FrameBytes: Int = frameSamples * micChannels * MemoryLayout<Int16>.size // 1920 bytes
-  static let opusBitrate: Int = 96_000
-  static let micOpusBitrate: Int = 32_000
-  static let maxPacketBytes: Int = 65_536
+public enum ScreenAudioConstants {
+  public static let version: UInt8 = 1
+  public static let codecOpus: UInt8 = 1
+  public static let codecPCM16: UInt8 = 2
+  public static let codecOpusMono: UInt8 = 3
+  public static let codecPCM16Mono: UInt8 = 4
+  public static let sampleRate: Int = 48_000
+  public static let channels: Int = 2
+  public static let micChannels: Int = 1
+  public static let frameMs: Int = 20
+  public static let frameSamples: Int = sampleRate * frameMs / 1000 // 960 frames
+  public static let headerBytes: Int = 8
+  public static let pcm16FrameBytes: Int = frameSamples * channels * MemoryLayout<Int16>.size // 3840 bytes
+  public static let micPCM16FrameBytes: Int = frameSamples * micChannels * MemoryLayout<Int16>.size // 1920 bytes
+  public static let opusBitrate: Int = 96_000
+  public static let micOpusBitrate: Int = 32_000
+  public static let maxPacketBytes: Int = 65_536
 }
 
-enum ScreenAudioCodec: UInt8, Equatable {
+public enum ScreenAudioCodec: UInt8, Equatable {
   case opus = 1
   case pcm16 = 2
   case opusMono = 3
   case pcm16Mono = 4
 }
 
-struct ScreenAudioPacket: Equatable {
-  let version: UInt8
-  let codec: ScreenAudioCodec
-  let seq: UInt16
-  let timestampMs: UInt32
-  let payload: Data
+public struct ScreenAudioPacket: Equatable {
+  public let version: UInt8
+  public let codec: ScreenAudioCodec
+  public let seq: UInt16
+  public let timestampMs: UInt32
+  public let payload: Data
 
-  init(version: UInt8 = ScreenAudioConstants.version, codec: ScreenAudioCodec, seq: UInt16, timestampMs: UInt32, payload: Data) {
+  public init(version: UInt8 = ScreenAudioConstants.version, codec: ScreenAudioCodec, seq: UInt16, timestampMs: UInt32, payload: Data) {
     self.version = version
     self.codec = codec
     self.seq = seq
@@ -46,7 +46,7 @@ struct ScreenAudioPacket: Equatable {
     self.payload = payload
   }
 
-  func encode() -> Data {
+  public func encode() -> Data {
     var out = Data(capacity: ScreenAudioConstants.headerBytes + payload.count)
     out.append(version)
     out.append(codec.rawValue)
@@ -60,7 +60,7 @@ struct ScreenAudioPacket: Equatable {
     return out
   }
 
-  static func decode(_ data: Data) -> ScreenAudioPacket? {
+  public static func decode(_ data: Data) -> ScreenAudioPacket? {
     guard data.count >= ScreenAudioConstants.headerBytes else { return nil }
     let start = data.startIndex
     let version = data[start]
@@ -104,8 +104,8 @@ private enum ScreenAudioFormats {
 
 /// Converts ScreenCaptureKit audio `CMSampleBuffer`s into 20ms stereo 48kHz Opus packets
 /// (falling back to PCM16 when Opus `AVAudioConverter` is unavailable) framed per `screen-audio.ts`.
-final class ScreenAudioEncoder {
-  var onPacket: ((Data) -> Void)?
+public final class ScreenAudioEncoder {
+  public var onPacket: ((Data) -> Void)?
 
   private let lock = NSLock()
   private let preferOpus: Bool
@@ -120,13 +120,13 @@ final class ScreenAudioEncoder {
   private var firstPtsSeconds: Double?
   private var nextTimestampMs: Double?
 
-  var activeCodec: ScreenAudioCodec {
+  public var activeCodec: ScreenAudioCodec {
     lock.lock()
     defer { lock.unlock() }
     return opusEncoder != nil ? .opus : .pcm16
   }
 
-  init(preferOpus: Bool = true, onPacket: ((Data) -> Void)? = nil) {
+  public init(preferOpus: Bool = true, onPacket: ((Data) -> Void)? = nil) {
     self.preferOpus = preferOpus
     self.onPacket = onPacket
     if preferOpus, let opusFormat = ScreenAudioFormats.makeOpusFormat(),
@@ -140,7 +140,7 @@ final class ScreenAudioEncoder {
     }
   }
 
-  func reset() {
+  public func reset() {
     lock.lock()
     leftFIFO.removeAll(keepingCapacity: true)
     rightFIFO.removeAll(keepingCapacity: true)
@@ -153,7 +153,7 @@ final class ScreenAudioEncoder {
     lock.unlock()
   }
 
-  func append(sampleBuffer: CMSampleBuffer) {
+  public func append(sampleBuffer: CMSampleBuffer) {
     guard sampleBuffer.isValid,
           CMSampleBufferDataIsReady(sampleBuffer),
           let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer),
@@ -181,7 +181,7 @@ final class ScreenAudioEncoder {
     append(pcmBuffer: rawBuffer, ptsSeconds: ptsSeconds)
   }
 
-  func append(pcmBuffer: AVAudioPCMBuffer, ptsSeconds: Double? = nil) {
+  public func append(pcmBuffer: AVAudioPCMBuffer, ptsSeconds: Double? = nil) {
     guard pcmBuffer.frameLength > 0 else { return }
 
     var emittedPackets: [Data] = []
@@ -338,7 +338,7 @@ final class ScreenAudioEncoder {
 
 /// Decodes incoming `ScreenAudioPacket` frames (`Opus` or `PCM16`) and plays low-latency stereo
 /// 48kHz audio via `AVAudioEngine` + `AVAudioPlayerNode`.
-final class ScreenAudioPlayer {
+public final class ScreenAudioPlayer {
   private static let maxQueuedBuffers = 8
 
   private let queue = DispatchQueue(label: "com.bd.linkshell.audio.player", qos: .userInteractive)
@@ -356,13 +356,13 @@ final class ScreenAudioPlayer {
   private var muted: Bool
   private var stopped = false
 
-  var isMuted: Bool {
+  public var isMuted: Bool {
     pendingLock.lock()
     defer { pendingLock.unlock() }
     return muted
   }
 
-  init(muted: Bool = false, outputEnabled: Bool = true) {
+  public init(muted: Bool = false, outputEnabled: Bool = true) {
     self.muted = muted
     self.outputEnabled = outputEnabled
   }
@@ -371,7 +371,7 @@ final class ScreenAudioPlayer {
     stopSync()
   }
 
-  func setMuted(_ value: Bool) {
+  public func setMuted(_ value: Bool) {
     pendingLock.lock()
     muted = value
     pendingLock.unlock()
@@ -388,20 +388,20 @@ final class ScreenAudioPlayer {
     }
   }
 
-  func enqueue(_ packetData: Data) {
+  public func enqueue(_ packetData: Data) {
     queue.async { [weak self] in
       self?.handlePacket(packetData)
     }
   }
 
-  func stop() {
+  public func stop() {
     queue.async { [weak self] in
       self?.stopSync()
     }
   }
 
   /// Exposed for unit testing packet decoding independently of hardware audio output.
-  func decodePacket(_ data: Data) -> AVAudioPCMBuffer? {
+  public func decodePacket(_ data: Data) -> AVAudioPCMBuffer? {
     guard let packet = ScreenAudioPacket.decode(data),
           !packet.payload.isEmpty,
           packet.payload.count <= ScreenAudioConstants.maxPacketBytes else {

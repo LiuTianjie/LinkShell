@@ -1,6 +1,7 @@
 import type { Locale } from "@linkshell/client-core";
 import { fileManagerLabel, getDesktopLocale, revealInFilesLabel } from "../../core/i18n";
 import type {
+  ScreenChromaChoice,
   ScreenCodecChoice,
   ScreenFpsChoice,
   ScreenPacingChoice,
@@ -100,6 +101,7 @@ export interface RemoteCopy {
   screenClarityLabel: string;
   screenFpsLabel: string;
   screenCodecLabel: string;
+  screenChromaLabel: string;
   screenPacingLabel: string;
   screenMatchLabel: string;
   screenMatchViewer: string;
@@ -153,6 +155,9 @@ export interface RemoteCopy {
   screenMetricRtt: string;
   screenMetricDecode: string;
   screenEngineMetal: string;
+  screenEngineDxgi: string;
+  screenEngineNativeUdpMetal: string;
+  screenEngineNativeUdpDxgi: string;
   screenEngineWebRtc: string;
   screenEngineCompat: string;
   screenPathDirect: string;
@@ -184,6 +189,7 @@ export interface RemoteCopy {
   clarityChoices: Record<ScreenWidthChoice, string>;
   fpsChoices: Record<ScreenFpsChoice, string>;
   codecChoices: Record<ScreenCodecChoice, string>;
+  chromaChoices: Record<ScreenChromaChoice, string>;
   pacingChoices: Record<ScreenPacingChoice, string>;
 }
 
@@ -283,6 +289,7 @@ const ZH_COPY = (locale: Locale): RemoteCopy => ({
   screenClarityLabel: "画面清晰度",
   screenFpsLabel: "帧率上限",
   screenCodecLabel: "视频编码",
+  screenChromaLabel: "色彩采样",
   screenPacingLabel: "画面节奏",
   screenMatchLabel: "桌面分辨率",
   screenMatchViewer: "跟随本机屏幕 (Mac 远端)",
@@ -336,6 +343,9 @@ const ZH_COPY = (locale: Locale): RemoteCopy => ({
   screenMetricRtt: "往返延迟",
   screenMetricDecode: "解码加速",
   screenEngineMetal: "原生 Metal",
+  screenEngineDxgi: "原生 DXGI",
+  screenEngineNativeUdpMetal: "直连 UDP · Metal",
+  screenEngineNativeUdpDxgi: "直连 UDP · DXGI",
   screenEngineWebRtc: "WebRTC 视频轨",
   screenEngineCompat: "加密字节流",
   screenPathDirect: "P2P 直连",
@@ -381,6 +391,11 @@ const ZH_COPY = (locale: Locale): RemoteCopy => ({
   codecChoices: {
     auto: "自动 (Mac HEVC / Win 低延迟 H.264)",
     h264: "兼容 H.264",
+  },
+  chromaChoices: {
+    auto: "自动 (优先 4:4:4 锐利文字)",
+    "444": "4:4:4 锐利文字 (高清晰)",
+    "420": "4:2:0 标准 (省带宽)",
   },
   pacingChoices: {
     immediate: "零缓冲直出 (最跟手)",
@@ -486,6 +501,7 @@ const EN_COPY = (locale: Locale): RemoteCopy => ({
   screenClarityLabel: "Resolution",
   screenFpsLabel: "Frame Rate Cap",
   screenCodecLabel: "Video Codec",
+  screenChromaLabel: "Color Subsampling",
   screenPacingLabel: "Frame Pacing",
   screenMatchLabel: "Desktop Resolution",
   screenMatchViewer: "Match This Screen (Mac remotes)",
@@ -540,6 +556,9 @@ const EN_COPY = (locale: Locale): RemoteCopy => ({
   screenMetricRtt: "Round-Trip",
   screenMetricDecode: "Decoder",
   screenEngineMetal: "Native Metal",
+  screenEngineDxgi: "Native DXGI",
+  screenEngineNativeUdpMetal: "Direct UDP · Metal",
+  screenEngineNativeUdpDxgi: "Direct UDP · DXGI",
   screenEngineWebRtc: "WebRTC Video",
   screenEngineCompat: "E2E Byte Stream",
   screenPathDirect: "Direct P2P",
@@ -588,6 +607,11 @@ const EN_COPY = (locale: Locale): RemoteCopy => ({
   codecChoices: {
     auto: "Auto (Mac HEVC / Win Low-Latency H.264)",
     h264: "Compatible H.264",
+  },
+  chromaChoices: {
+    auto: "Auto (Prefer 4:4:4 Crisp Text)",
+    "444": "4:4:4 Crisp Text",
+    "420": "4:2:0 Standard (Lower Bandwidth)",
   },
   pacingChoices: {
     immediate: "Zero-Buffer Direct (Lowest Latency)",

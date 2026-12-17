@@ -1,5 +1,7 @@
 #include "dxgi_capturer.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -101,7 +103,12 @@ bool DxgiDuplicationCapturer::Open(const DisplayInfo& display, std::string* erro
   return width_ > 0 && height_ > 0;
 }
 
-HRESULT DxgiDuplicationCapturer::Acquire(int timeout_ms, ComPtr<ID3D11Texture2D>* out_texture, int* out_w, int* out_h) {
+HRESULT DxgiDuplicationCapturer::Acquire(
+    int timeout_ms,
+    ComPtr<ID3D11Texture2D>* out_texture,
+    int* out_w,
+    int* out_h,
+    uint8_t* out_dirty_pct) {
   if (!dup_) return E_FAIL;
   DXGI_OUTDUPL_FRAME_INFO info{};
   ComPtr<IDXGIResource> res;
@@ -113,6 +120,35 @@ HRESULT DxgiDuplicationCapturer::Acquire(int timeout_ms, ComPtr<ID3D11Texture2D>
   if (info.LastPresentTime.QuadPart == 0 && info.AccumulatedFrames == 0) {
     dup_->ReleaseFrame();
     return DXGI_ERROR_WAIT_TIMEOUT;
+  }
+
+  uint8_t computed_dirty_pct = 100;
+  if (out_dirty_pct && info.TotalMetadataBufferSize > 0 && width_ > 0 && height_ > 0) {
+    UINT needed = info.TotalMetadataBufferSize;
+    size_t max_rects = (needed / sizeof(RECT)) + 1;
+    if (dirty_rects_buf_.size() < max_rects) dirty_rects_buf_.resize(max_rects);
+    UINT dirty_bytes = 0;
+    if (SUCCEEDED(dup_->GetFrameDirtyRects(
+            static_cast<UINT>(dirty_rects_buf_.size() * sizeof(RECT)),
+            dirty_rects_buf_.data(),
+            &dirty_bytes))) {
+      size_t count = dirty_bytes / sizeof(RECT);
+      if (count == 0) {
+        computed_dirty_pct = 0;
+      } else {
+        int64_t total_pixels = static_cast<int64_t>(width_) * static_cast<int64_t>(height_);
+        int64_t dirty_pixels = 0;
+        for (size_t i = 0; i < count; ++i) {
+          LONG l = std::clamp<LONG>(dirty_rects_buf_[i].left, 0, width_);
+          LONG t = std::clamp<LONG>(dirty_rects_buf_[i].top, 0, height_);
+          LONG r = std::clamp<LONG>(dirty_rects_buf_[i].right, l, width_);
+          LONG b = std::clamp<LONG>(dirty_rects_buf_[i].bottom, t, height_);
+          dirty_pixels += static_cast<int64_t>(r - l) * static_cast<int64_t>(b - t);
+        }
+        double ratio = std::min(1.0, static_cast<double>(dirty_pixels) / static_cast<double>(std::max<int64_t>(1, total_pixels)));
+        computed_dirty_pct = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(ratio * 100.0)), 0, 100));
+      }
+    }
   }
 
   ComPtr<ID3D11Texture2D> src;
@@ -162,6 +198,7 @@ HRESULT DxgiDuplicationCapturer::Acquire(int timeout_ms, ComPtr<ID3D11Texture2D>
         if (out_texture) *out_texture = copy_tex_;
         if (out_w) *out_w = width_;
         if (out_h) *out_h = height_;
+        if (out_dirty_pct) *out_dirty_pct = computed_dirty_pct;
       }
     } else {
       hr = E_OUTOFMEMORY;

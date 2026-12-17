@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -17,8 +18,10 @@ import {
   cursorCss,
   fittedRect,
   fittedScreenWidth,
+  isPhysicalModifierCode,
   mouseButton,
   namedKey,
+  physicalKeyCode,
   pictureFraction,
   remoteModifiers,
   screenPlatform,
@@ -27,6 +30,7 @@ import {
   textInput,
   viewerScreenMatch,
   wheelPixels,
+  type CursorShape,
   type ReceiverState,
 } from "../../core/screen-client";
 import type { SharedStageProps } from "./stage-types";
@@ -66,38 +70,72 @@ export function WebRtcScreenStage({
   const receiverRef = useRef<ScreenReceiver | null>(null);
   const clicksRef = useRef(new ClickCounter());
   const composingRef = useRef(false);
+  const latestShapeRef = useRef<CursorShape | undefined>(undefined);
+  const canInputRef = useRef(false);
+  const lastRawPointerAtRef = useRef(-Infinity);
+  const lastWheelAtRef = useRef(-Infinity);
+  const captureResizeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const [reconnectNonce, setReconnectNonce] = useState(0);
   const [stageSize, setStageSize] = useState<{
     width: number;
     height: number;
     dpr: number;
-  }>({ width: 1280, height: 720, dpr: 1 });
+  }>(() => {
+    const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+    const fallbackWidth =
+      typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : 1280;
+    const fallbackHeight =
+      typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 720;
+    return { width: fallbackWidth, height: fallbackHeight, dpr };
+  });
+  const [captureSize, setCaptureSize] = useState(stageSize);
   const [receiverState, setReceiverState] = useState<ReceiverState | null>(null);
 
   const localPlat = screenPlatform(rawPlatform);
   const remotePlat = screenPlatform(remotePlatform);
 
-  // Measure viewport dimensions + devicePixelRatio for whole-pixel snapped presentation.
-  useEffect(() => {
+  // Synchronously measure viewport dimensions before paint so frame 0 connects at the real
+  // stage width instead of thrashing from 1280px, while debouncing subsequent capture resizes.
+  useLayoutEffect(() => {
     const node = viewportRef.current;
     if (!node) return undefined;
-    const measure = () => {
+    const readSize = () => {
       const dpr =
         typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
       if (node.clientWidth > 0 && node.clientHeight > 0) {
-        setStageSize({
-          width: node.clientWidth,
-          height: node.clientHeight,
-          dpr,
-        });
+        return { width: node.clientWidth, height: node.clientHeight, dpr };
       }
+      return undefined;
     };
-    measure();
+    const initial = readSize();
+    if (initial) {
+      setStageSize(initial);
+      setCaptureSize(initial);
+    }
     if (typeof ResizeObserver === "undefined") return undefined;
-    const observer = new ResizeObserver(measure);
+    const observer = new ResizeObserver(() => {
+      const next = readSize();
+      if (!next) return;
+      setStageSize((prev) =>
+        prev.width === next.width && prev.height === next.height && prev.dpr === next.dpr
+          ? prev
+          : next,
+      );
+      clearTimeout(captureResizeTimerRef.current);
+      captureResizeTimerRef.current = setTimeout(() => {
+        setCaptureSize((prev) =>
+          prev.width === next.width && prev.height === next.height && prev.dpr === next.dpr
+            ? prev
+            : next,
+        );
+      }, 350);
+    });
     observer.observe(node);
-    return () => observer.disconnect();
+    return () => {
+      clearTimeout(captureResizeTimerRef.current);
+      observer.disconnect();
+    };
   }, []);
 
   const aspect =
@@ -110,11 +148,11 @@ export function WebRtcScreenStage({
   const autoFittedPx = useMemo(
     () =>
       fittedScreenWidth(
-        { width: stageSize.width, height: stageSize.height },
-        stageSize.dpr,
+        { width: captureSize.width, height: captureSize.height },
+        captureSize.dpr,
         aspect,
       ),
-    [aspect, stageSize.dpr, stageSize.height, stageSize.width],
+    [aspect, captureSize.dpr, captureSize.height, captureSize.width],
   );
 
   const targetWidthPx = useMemo(
@@ -126,6 +164,7 @@ export function WebRtcScreenStage({
   const latestTargetRef = useRef({
     display,
     width: targetWidthPx,
+    widthChoice,
     maxFps: targetMaxFps,
     active,
     controlWanted,
@@ -136,6 +175,7 @@ export function WebRtcScreenStage({
   latestTargetRef.current = {
     display,
     width: targetWidthPx,
+    widthChoice,
     maxFps: targetMaxFps,
     active,
     controlWanted,
@@ -151,15 +191,28 @@ export function WebRtcScreenStage({
     if (!video || !canvas) return undefined;
 
     const initial = latestTargetRef.current;
+    // Measure viewport synchronously right before opening ScreenReceiver so initial width
+    // matches the mounted container even if React batched state updates from useLayoutEffect.
+    let initialWidth = initial.width;
+    const viewportNode = viewportRef.current;
+    if (viewportNode && viewportNode.clientWidth > 0 && viewportNode.clientHeight > 0) {
+      const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+      const measuredAuto = fittedScreenWidth(
+        { width: viewportNode.clientWidth, height: viewportNode.clientHeight },
+        dpr,
+      );
+      initialWidth = chosenScreenWidth(initial.widthChoice, measuredAuto);
+    }
     const cursorEchoEl = cursorEchoRef.current;
     let echoClearTimer: ReturnType<typeof setTimeout> | undefined;
+    latestShapeRef.current = undefined;
 
     const receiver = new ScreenReceiver({
       link,
       streams,
       target: {
         display: initial.display,
-        width: initial.width,
+        width: initialWidth,
         maxFps: initial.maxFps,
       },
       active: initial.active,
@@ -168,7 +221,7 @@ export function WebRtcScreenStage({
       hevc: codecChoice === "auto",
       match: matchResolution ? viewerScreenMatch() : undefined,
       pacing: pacingChoice,
-      relayed: streams.path !== "direct",
+      relayed: streams.path === "relay",
       videoTrack: transportMode !== "compat",
       video,
       canvas,
@@ -176,6 +229,13 @@ export function WebRtcScreenStage({
         setReceiverState(next);
         if (next.display !== latestTargetRef.current.display && next.displays.length > 0) {
           latestTargetRef.current.onDisplayChange(next.display);
+        }
+      },
+      onShape: (shape) => {
+        latestShapeRef.current = shape;
+        const frameEl = frameRef.current;
+        if (frameEl) {
+          frameEl.style.cursor = canInputRef.current && shape ? cursorCss(shape) : "";
         }
       },
       onCursor: (x, y) => {
@@ -372,27 +432,67 @@ export function WebRtcScreenStage({
   );
 
   const canInput = Boolean(receiverState?.canInput);
+  canInputRef.current = canInput;
 
-  const customCursorStyle = useMemo(() => {
-    if (!canInput) return undefined;
-    const shape = receiverState?.shape;
-    return shape ? cursorCss(shape) : undefined;
-  }, [canInput, receiverState?.shape]);
+  useEffect(() => {
+    const frameEl = frameRef.current;
+    if (!frameEl) return;
+    frameEl.style.cursor =
+      canInput && latestShapeRef.current ? cursorCss(latestShapeRef.current) : "";
+  }, [canInput]);
+
+  // Listen to native `pointerrawupdate` on Chromium/Electron to bypass VSync mouse coalescing
+  // (eliminating up to 16.7 ms pointer lag on 60 Hz displays).
+  useEffect(() => {
+    const node = frameRef.current;
+    if (!node) return undefined;
+    const onRawMove = (event: Event) => {
+      if (!canInputRef.current) return;
+      const pe = event as globalThis.PointerEvent;
+      lastRawPointerAtRef.current =
+        typeof performance !== "undefined" ? performance.now() : Date.now();
+      const coalesced =
+        typeof pe.getCoalescedEvents === "function" ? pe.getCoalescedEvents() : undefined;
+      const sample = coalesced && coalesced.length > 0 ? coalesced[coalesced.length - 1]! : pe;
+      const pt = resolvePointerFraction(
+        sample.clientX,
+        sample.clientY,
+        sample.buttons > 0,
+      );
+      if (pt) receiverRef.current?.pointer(pt.x, pt.y);
+    };
+    node.addEventListener("pointerrawupdate", onRawMove);
+    return () => {
+      node.removeEventListener("pointerrawupdate", onRawMove);
+    };
+  }, [resolvePointerFraction]);
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!canInput) return;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    // Skip redundant VSync-coalesced pointermove when native `pointerrawupdate` is actively firing.
+    if (now - lastRawPointerAtRef.current < 50) return;
+    const nativeEvent = event.nativeEvent as globalThis.PointerEvent;
+    const coalesced =
+      typeof nativeEvent.getCoalescedEvents === "function"
+        ? nativeEvent.getCoalescedEvents()
+        : undefined;
+    const sample =
+      coalesced && coalesced.length > 0 ? coalesced[coalesced.length - 1]! : nativeEvent;
     const pt = resolvePointerFraction(
-      event.clientX,
-      event.clientY,
-      event.buttons > 0,
+      sample.clientX,
+      sample.clientY,
+      sample.buttons > 0,
     );
     if (pt) receiverRef.current?.pointer(pt.x, pt.y);
   };
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!canInput) return;
-    const btn = mouseButton(event.button);
+    const btn = mouseButton(event.button, receiverRef.current?.supportsPhysicalKeys === true);
     if (!btn) return;
+    // Refresh cached rect on click so animated sidebar/layout transitions never offset click targets.
+    refreshFrameRect();
     const pt = resolvePointerFraction(event.clientX, event.clientY, false);
     if (!pt) return;
     event.preventDefault();
@@ -413,7 +513,7 @@ export function WebRtcScreenStage({
   };
 
   const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const btn = mouseButton(event.button);
+    const btn = mouseButton(event.button, true);
     if (!btn) return;
     const pt =
       resolvePointerFraction(event.clientX, event.clientY, true) ?? {
@@ -442,6 +542,11 @@ export function WebRtcScreenStage({
     const pt = resolvePointerFraction(event.clientX, event.clientY, false);
     if (!pt) return;
     event.preventDefault();
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    // Send mid-stream pixel-delta trackpad/wheel bursts on the lossy `pointer` lane to eliminate
+    // SCTP HoL blocking while keeping the initial gesture tick and discrete wheel clicks reliable.
+    const isMidStream = event.deltaMode === 0 && now - lastWheelAtRef.current < 120;
+    lastWheelAtRef.current = now;
     const { dx, dy } = wheelPixels(event);
     receiverRef.current?.scroll(
       dx,
@@ -449,6 +554,7 @@ export function WebRtcScreenStage({
       pt.x,
       pt.y,
       remoteModifiers(event, localPlat, remotePlat),
+      isMidStream,
     );
   };
 
@@ -462,12 +568,51 @@ export function WebRtcScreenStage({
     // AltGr types a character (Chromium on Windows reports it as Ctrl+Alt): let it arrive as
     // text, not as a ⌘⌥ shortcut on the remote.
     if (isAltGraphCharacter(event, localPlat)) return;
+    const receiver = receiverRef.current;
+    if (receiver?.supportsPhysicalKeys) {
+      const phys = physicalKeyCode(event.code, localPlat, remotePlat);
+      if (phys && isPhysicalModifierCode(event.code)) {
+        if (event.key === "Meta" || event.key === "Alt") event.preventDefault();
+        if (!event.repeat) {
+          receiver.physicalKey(true, phys, false);
+        }
+        return;
+      }
+      const hasCommandMod = event.metaKey || event.ctrlKey || event.altKey;
+      const isNamedOrSpace = Boolean(namedKey(event)) || event.code === "Space";
+      if (phys && (hasCommandMod || isNamedOrSpace)) {
+        event.preventDefault();
+        // macOS Chromium never fires `keyup` for non-modifier keys pressed while `Meta` is held;
+        // release immediately (matching native `DesktopScreenSurface.sendHeldKey(releaseNow: true)`).
+        const releaseNow = localPlat === "mac" && event.metaKey;
+        receiver.physicalKey(true, phys, event.repeat, releaseNow);
+        return;
+      }
+    }
     const mods = remoteModifiers(event, localPlat, remotePlat);
     const hasCommandMod = mods.some((m) => m !== "shift");
     const keyName = hasCommandMod ? shortcutKey(event) : namedKey(event);
     if (keyName) {
       event.preventDefault();
-      receiverRef.current?.key(keyName, mods);
+      receiver?.key(keyName, mods);
+    }
+  };
+
+  const handleKeyUp = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    const receiver = receiverRef.current;
+    if (!receiver?.supportsPhysicalKeys) return;
+    if (
+      localPlat === "mac" &&
+      (event.code === "MetaLeft" ||
+        event.code === "MetaRight" ||
+        event.code === "OSLeft" ||
+        event.code === "OSRight")
+    ) {
+      receiver.releaseNonModifierPhysicalKeys(isPhysicalModifierCode);
+    }
+    const phys = physicalKeyCode(event.code, localPlat, remotePlat);
+    if (phys) {
+      receiver.physicalKey(false, phys);
     }
   };
 
@@ -481,8 +626,11 @@ export function WebRtcScreenStage({
       ref={viewportRef}
       data-stage-engine="webrtc"
       className="ls-screen-stage-viewport"
+      onTransitionEnd={refreshFrameRect}
       onPointerMoveCapture={() => {
-        if (active) receiverRef.current?.used();
+        // When `canInput` is true, `ScreenReceiver.post()` already updates activity; only ping
+        // from capture when watching without input so 1000 Hz mouse moves stay lightweight.
+        if (active && !canInput) receiverRef.current?.used();
       }}
       onPointerDownCapture={() => {
         if (active) {
@@ -506,7 +654,6 @@ export function WebRtcScreenStage({
         style={{
           width: `${snappedStageBox.width}px`,
           height: `${snappedStageBox.height}px`,
-          cursor: customCursorStyle,
         }}
         className="ls-screen-fitted-frame"
         onPointerEnter={refreshFrameRect}
@@ -553,6 +700,7 @@ export function WebRtcScreenStage({
         spellCheck={false}
         className="ls-screen-ime-input"
         onKeyDown={handleKeyDown}
+        onKeyUp={handleKeyUp}
         onCompositionStart={() => {
           composingRef.current = true;
         }}

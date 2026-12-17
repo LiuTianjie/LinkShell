@@ -118,26 +118,32 @@ struct DesktopScreenAccessUnit {
   }
 
   static func unitRanges(in bytes: UnsafeRawBufferPointer) -> [Range<Int>] {
+    guard let base = bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), bytes.count >= 3 else { return [] }
+    let count = bytes.count
     var result: [Range<Int>] = []
+    result.reserveCapacity(4)
     var index = 0
     var start: Int?
     func append(until limit: Int) {
       guard let start else { return }
       var end = limit
       // Annex B trailing_zero_8bits and a four-byte start code's first zero are not payload.
-      while end > start, bytes[end - 1] == 0 { end -= 1 }
+      while end > start, base[end - 1] == 0 { end -= 1 }
       if end > start { result.append(start..<end) }
     }
-    while index + 2 < bytes.count {
-      if bytes[index] == 0, bytes[index + 1] == 0, bytes[index + 2] == 1 {
-        append(until: index)
-        index += 3
+    // Use SIMD-accelerated memchr to jump straight to 0x00 bytes across large 2K/4K keyframes.
+    while index + 2 < count {
+      guard let hit = memchr(base.advanced(by: index), 0, count - index - 2) else { break }
+      let pos = UnsafePointer(hit.assumingMemoryBound(to: UInt8.self)) - base
+      if base[pos + 1] == 0, base[pos + 2] == 1 {
+        append(until: pos)
+        index = pos + 3
         start = index
       } else {
-        index += 1
+        index = pos + 1
       }
     }
-    append(until: bytes.count)
+    append(until: count)
     return result
   }
 
@@ -314,6 +320,7 @@ final class DesktopScreenDecoder: NSObject, RTCVideoDecoder {
       return false
     }
     VTSessionSetProperty(made, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+    VTSessionSetProperty(made, key: kVTDecompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
     session = made
     reportedSession = false
     return true

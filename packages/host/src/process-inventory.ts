@@ -13,6 +13,7 @@ export type LinkShellProcessKind =
   | "mac-helper"
   | "mac-fusion"
   | "windows-media"
+  | "windows-viewer"
   | "windows-screen"
   | "windows-app"
   | "legacy-bridge"
@@ -194,6 +195,19 @@ export function extractMenubarOwnerPid(commandLine: string): number | undefined 
   return Number.isSafeInteger(ownerPid) && ownerPid > 0 ? ownerPid : undefined;
 }
 
+/**
+ * Extracts the owning Host PID embedded in a detached macOS helper socket path:
+ * `.../linkshell-input-<hostPid>-<hex>.sock` (`--connect`) or
+ * `.../linkshell-fusion-<hostPid>-<hex>.sock` (`--fusion-remote`).
+ * Because macOS launches these helpers via `/usr/bin/open -n -g`, their `ppid` becomes `1` (launchd).
+ */
+export function extractHostHelperOwnerPid(commandLine: string): number | undefined {
+  const match = /(?:^|[\s"'\\/])linkshell-(?:input|fusion)-(\d+)-[0-9a-f]+\.sock(?=$|[\s"'])/i.exec(commandLine);
+  if (!match?.[1]) return undefined;
+  const ownerPid = Number(match[1]);
+  return Number.isSafeInteger(ownerPid) && ownerPid > 0 ? ownerPid : undefined;
+}
+
 /** Extracts `LINKSHELL_HOME=<value>` from macOS `ps -Eww` output or NUL-delimited Linux `/proc/<pid>/environ`. */
 export function extractEnvHomeFromText(text: string): string | undefined {
   if (text.includes("\0")) {
@@ -214,11 +228,13 @@ export function extractEnvHomeFromText(text: string): string | undefined {
 export function extractBundlePath(commandLine: string, executablePath?: string): string | undefined {
   for (const source of [executablePath, commandLine]) {
     if (!source) continue;
-    const macMatch = /((?:\/[^/\s"']+)+\/[^/\s"']+\.app)(?:\/Contents\/|$|\s|"|')/.exec(source);
-    if (macMatch?.[1]) return macMatch[1];
     const macQuoted = /"([^"]+\.app)(?:\/Contents\/|")/.exec(source);
     if (macQuoted?.[1]) return macQuoted[1];
-    const winExe = /([A-Za-z]:\\[^"\r\n]+?)\\(?:LinkShell(?:\.(?:Media|Screen))?\.exe|runtime\\node\.exe)\b/i.exec(source);
+    const macAnchored = /^(\/(?:[^\r\n"'\s]| (?!\/|-))+?\.app)(?:\/Contents\/|$|\s)/.exec(source.trimStart());
+    if (macAnchored?.[1]) return macAnchored[1];
+    const macMatch = /(?:^|[\s"'])((?:\/[^/\s"']+)+\/[^/\s"']+\.app)(?:\/Contents\/|$|\s|"|')/.exec(source);
+    if (macMatch?.[1]) return macMatch[1];
+    const winExe = /([A-Za-z]:\\[^"\r\n]+?)\\(?:LinkShell(?:\.(?:Media|Screen|Viewer))?\.exe|runtime\\node\.exe)\b/i.exec(source);
     if (winExe?.[1]) return winExe[1];
   }
   return undefined;
@@ -316,9 +332,14 @@ function classifyKind(
   if (cmd.includes("LinkShell.app/Contents/MacOS/LinkShell")) {
     // Distinguish `LinkShell Desktop` (Electron main/renderer) from the Swift main binary `LinkShell`.
     if (!cmd.includes("LinkShell.app/Contents/MacOS/LinkShell Desktop")) {
-      if (/(?:^|\s)--menubar(?:\s|$)/.test(cmd)) return "menubar";
-      if (/(?:^|\s)--fusion-(?:local|remote)(?:\s|$)/.test(cmd)) return "mac-fusion";
-      if (/(?:^|\s)--(?:connect|desktop-media|setup|guide-permission|dashboard|status|dry-run)(?:\s|$)/.test(cmd)) {
+      if (/(?:^|\s)--menubar(?:\s|=|$)/.test(cmd)) return "menubar";
+      if (/(?:^|\s)--fusion-(?:local|remote)(?:\s|=|$)/.test(cmd)) return "mac-fusion";
+      if (
+        /(?:^|\s)--(?:connect|desktop-media|setup|guide-permission|dashboard|dashboard-preview|fusion-connect|status|mic-status|mic-install|mic-uninstall|dry-run)(?:\s|=|$)/.test(
+          cmd,
+        ) ||
+        /LinkShell\.app\/Contents\/MacOS\/LinkShell["']?\s+\d+(?:\s|$)/.test(cmd)
+      ) {
         return "mac-helper";
       }
     }
@@ -326,8 +347,12 @@ function classifyKind(
 
   // 5. Windows helpers & app binaries.
   if (platform === "win32" || exeLower.endsWith(".exe") || lower.includes(".exe")) {
+    const cmdSlash = lower.replace(/\//g, "\\");
     if (exeLower.endsWith("\\linkshell.media.exe") || /\blinkshell\.media\.exe\b/i.test(cmd)) {
       return "windows-media";
+    }
+    if (exeLower.endsWith("\\linkshell.viewer.exe") || /\blinkshell\.viewer\.exe\b/i.test(cmd)) {
+      return "windows-viewer";
     }
     if (exeLower.endsWith("\\linkshell.screen.exe") || /\blinkshell\.screen\.exe\b/i.test(cmd)) {
       if (isProtectedWindowsScreenService(entry, programFiles)) return undefined;
@@ -342,8 +367,8 @@ function classifyKind(
     }
     // Stray bundled runtime\node.exe running LinkShell CLI scripts (never unrelated user node).
     if (
-      (exeLower.includes("\\runtime\\node.exe") || lower.includes("\\runtime\\node.exe")) &&
-      lower.includes("runtime\\cli\\dist\\cli\\src\\index.js")
+      (exeLower.includes("\\runtime\\node.exe") || cmdSlash.includes("\\runtime\\node.exe")) &&
+      cmdSlash.includes("runtime\\cli\\dist\\cli\\src\\index.js")
     ) {
       return "node-helper";
     }
@@ -451,9 +476,12 @@ export function classifyProcesses(entries: readonly RawProcessEntry[], options: 
     }
 
     const menubarOwnerPid = kind === "menubar" ? extractMenubarOwnerPid(entry.commandLine) : undefined;
+    const isSameInstanceSidecar =
+      kind === "sidecar" && entry.ppid > 1 && (ancestors.has(entry.ppid) || excluded.has(entry.ppid));
     const protectedSelfOrAncestor =
       ancestors.has(entry.pid) ||
       excluded.has(entry.pid) ||
+      isSameInstanceSidecar ||
       (menubarOwnerPid !== undefined && (ancestors.has(menubarOwnerPid) || excluded.has(menubarOwnerPid)));
 
     classified.push({
@@ -493,7 +521,7 @@ export function findStaleArtifacts(home: string, platform: NodeJS.Platform = pro
     try {
       const tmp = tmpdir();
       for (const name of readdirSync(tmp)) {
-        const match = /^linkshell-menubar-(\d+)-[0-9a-f]+\.sock$/.exec(name);
+        const match = /^linkshell-(?:menubar|input|fusion)-(\d+)-[0-9a-f]+\.sock$/.exec(name);
         if (!match) continue;
         const ownerPid = Number(match[1]);
         let alive = false;

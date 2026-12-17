@@ -3,7 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 type Configuration = { requestId: number; screen: number; maxWidth: number; maxFps?: number; paused: boolean; inputGeneration?: number };
 type Applied = { screen: number; width: number; height: number; maxFps: number; paused: boolean; generation?: number };
-type Control = { start: ReturnType<typeof vi.fn>; send: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> };
+type Control = {
+  start: ReturnType<typeof vi.fn>;
+  send: ReturnType<typeof vi.fn>;
+  stop: ReturnType<typeof vi.fn>;
+  listener?: { state?: (s: Record<string, unknown>) => void };
+};
 type Message = Record<string, unknown> & { session?: Record<string, unknown> };
 type CaptureEvents = { frame(unit: Buffer, key: boolean): void; resized?(): void; exit(message?: string): void };
 type FakeCapture = { on: CaptureEvents; end: ReturnType<typeof vi.fn>; key: ReturnType<typeof vi.fn>; gone: Promise<void> };
@@ -21,7 +26,11 @@ vi.mock("../src/input.js", async (original) => {
       start = vi.fn(async (_screen: number) => {});
       send = vi.fn((_event: unknown) => {});
       stop = vi.fn();
-      constructor() { dependencies.controls.push(this); }
+      listener?: { state?: (s: Record<string, unknown>) => void };
+      constructor(listener?: { state?: (s: Record<string, unknown>) => void }) {
+        this.listener = listener;
+        dependencies.controls.push(this);
+      }
     },
   };
 });
@@ -41,15 +50,32 @@ function applied(next: Configuration): Applied {
 
 class FakeHelper {
   supportsConfiguration = true;
+  supportsNativeTransport = false;
   routes = new Map<string, (message: Record<string, unknown>) => void>();
-  access = vi.fn(async () => ({ trusted: true, recording: true, app: "LinkShell", video: true, videoReconfigure: this.supportsConfiguration, preview: false }));
+  access = vi.fn(async () => ({
+    trusted: true,
+    recording: true,
+    app: "LinkShell",
+    video: true,
+    videoReconfigure: this.supportsConfiguration,
+    ...(this.supportsNativeTransport ? { nativeTransport: true, chroma444: true } : {}),
+    keys: true,
+    preview: false,
+  }));
   displays = vi.fn(async () => displays);
   offerVideo = vi.fn(async (id: string, _offer: unknown, route: (message: Record<string, unknown>) => void) => {
     this.routes.set(id, route);
     route({ t: "rtc.offer", v: id, sdp: "fake-screen-offer" });
   });
+  offerNativeVideo = vi.fn(async (id: string, offer: Record<string, unknown>, route: (message: Record<string, unknown>) => void) => {
+    this.routes.set(id, route);
+    route({ t: "native.offer", v: id, offer: "{\"port\":44100}", chroma: offer.chroma ?? "444", ltr: true });
+  });
   configureVideo = vi.fn(async (_id: string, next: Configuration): Promise<Applied> => applied(next));
+  configureNativeVideo = vi.fn(async (_id: string, next: Configuration): Promise<Applied> => applied(next));
+  setNativeAudio = vi.fn();
   endVideo = vi.fn((id: string) => { this.routes.delete(id); });
+  endNativeVideo = vi.fn((id: string) => { this.routes.delete(id); });
   signal = vi.fn();
 }
 
@@ -428,6 +454,93 @@ describe("an authenticated screen socket's retained session", () => {
     expect(helper.endVideo).not.toHaveBeenCalled();
     expect(socket.close).not.toHaveBeenCalled();
   });
+
+  it("establishes initial generation in capabilities and pre-arms control when control=1 is requested", async () => {
+    const helper = new FakeHelper();
+    dependencies.helper = helper;
+    const host = new ScreenShare(() => {});
+    hosts.push(host);
+    const internals = host as unknown as {
+      displays: typeof displays;
+      listDisplays(): Promise<typeof displays>;
+      stream(socket: FakeSocket, display: number, relayed: boolean, video: boolean, width: number, maxFps: number, diagnostics?: boolean, codec?: "hevc", turn?: boolean, match?: unknown, audio?: boolean, controlInit?: boolean): void;
+    };
+    internals.displays = displays;
+    vi.spyOn(internals, "listDisplays").mockResolvedValue(displays);
+
+    const socket = new FakeSocket();
+    sockets.push(socket);
+    internals.stream(socket, 0, false, true, 1920, 60, false, undefined, false, undefined, false, true);
+    await settle();
+
+    // Capabilities advertises initial generation=1 and matching target so updated clients skip screen.configure.
+    expect(socket.sessions("capabilities")[0]).toMatchObject({
+      configure: true,
+      pause: true,
+      generation: 1,
+      display: 0,
+      width: 1920,
+      maxFps: 60,
+      paused: false,
+    });
+    // InputControl started immediately with zero post-capabilities `control` RTT.
+    expect(startCalls()).toBe(1);
+
+    // Input stamped with initial generation=1 is accepted immediately; mismatched generation is dropped.
+    const callsBefore = inputCalls();
+    socket.receive({ t: "down", b: "left", screenGeneration: 99 });
+    expect(inputCalls()).toBe(callsBefore);
+    socket.receive({ t: "down", b: "left", screenGeneration: 1 });
+    expect(inputCalls()).toBe(callsBefore + 1);
+
+    // Subsequent screen.configure bumps generation to 2 and drops stale generation=1.
+    socket.receive(configure(1, { display: 1 }));
+    await settle();
+    expect(socket.sessions("configured").at(-1)?.generation).toBe(2);
+    const afterReconfig = inputCalls();
+    socket.receive({ t: "down", b: "left", screenGeneration: 1 });
+    expect(inputCalls()).toBe(afterReconfig);
+    socket.receive({ t: "down", b: "left", screenGeneration: 2 });
+    expect(inputCalls()).toBe(afterReconfig + 1);
+  });
+
+  it("replays cached control status on explicit control request after control=1 pre-arm and preserves generation across legacy hidden/shown", async () => {
+    const helper = new FakeHelper();
+    dependencies.helper = helper;
+    const host = new ScreenShare(() => {});
+    hosts.push(host);
+    const internals = host as unknown as {
+      displays: typeof displays;
+      listDisplays(): Promise<typeof displays>;
+      stream(socket: FakeSocket, display: number, relayed: boolean, video: boolean, width: number, maxFps: number, diagnostics?: boolean, codec?: "hevc", turn?: boolean, match?: unknown, audio?: boolean, controlInit?: boolean): void;
+    };
+    internals.displays = displays;
+    vi.spyOn(internals, "listDisplays").mockResolvedValue(displays);
+
+    const socket = new FakeSocket();
+    sockets.push(socket);
+    internals.stream(socket, 0, false, true, 1920, 60, false, undefined, false, undefined, false, true);
+    await settle();
+
+    // Simulate pre-armed InputControl reporting untrusted Accessibility, then client sending explicit `{ t: "control" }`.
+    const ctrl = dependencies.controls.at(-1)!;
+    ctrl.listener?.state?.({ available: true, trusted: false, app: "LinkShell.app" });
+    const countBefore = socket.messages.filter((m) => "control" in m).length;
+    socket.receive({ t: "control" });
+    await settle();
+    const controlMessages = socket.messages.filter((m) => "control" in m);
+    expect(controlMessages.length).toBe(countBefore + 1);
+    expect(controlMessages.at(-1)?.control).toMatchObject({ available: true, trusted: false, app: "LinkShell.app" });
+
+    // Legacy hidden -> shown without requestId must NOT clobber appliedGeneration = 1.
+    socket.receive({ t: "hidden" });
+    await settle();
+    socket.receive({ t: "shown" });
+    await settle();
+    const callsBefore = inputCalls();
+    socket.receive({ t: "down", b: "left", screenGeneration: 1 });
+    expect(inputCalls()).toBe(callsBefore + 1);
+  });
 });
 
 describe("a retained byte-stream fallback", () => {
@@ -525,5 +638,83 @@ describe("a retained byte-stream fallback", () => {
     expect(replacement.close).not.toHaveBeenCalled();
     expect(helper.offerVideo).toHaveBeenCalledTimes(1);
     expect(helper.endVideo).not.toHaveBeenCalled();
+  });
+});
+
+describe("direct Rust UDP native screen transport", () => {
+  async function connectNative(supportsNativeTransport: boolean, chroma?: "auto" | "444" | "420") {
+    const helper = new FakeHelper();
+    helper.supportsNativeTransport = supportsNativeTransport;
+    dependencies.helper = helper;
+    const host = new ScreenShare(() => {});
+    hosts.push(host);
+    const internals = host as unknown as {
+      displays: typeof displays;
+      listDisplays(): Promise<typeof displays>;
+      stream(
+        socket: FakeSocket,
+        display: number,
+        relayed: boolean,
+        video: boolean,
+        width: number | undefined,
+        maxFps?: number,
+        diagnostics?: boolean,
+        codec?: "hevc",
+        turn?: boolean,
+        match?: unknown,
+        audio?: boolean,
+        controlInit?: boolean,
+        wantsNative?: boolean,
+        chroma?: "auto" | "444" | "420",
+      ): void;
+    };
+    internals.displays = displays;
+    vi.spyOn(internals, "listDisplays").mockResolvedValue(displays);
+    const socket = new FakeSocket();
+    sockets.push(socket);
+    internals.stream(socket, 0, false, true, 1920, 120, false, "hevc", true, undefined, false, true, true, chroma);
+    await settle();
+    return { host, socket, helper };
+  }
+
+  it("negotiates native UDP with chroma=444, routes native.answer, and reconfigures in-band", async () => {
+    const { socket, helper } = await connectNative(true, "444");
+    expect(helper.offerNativeVideo).toHaveBeenCalledTimes(1);
+    expect(helper.offerVideo).not.toHaveBeenCalled();
+    expect(helper.offerNativeVideo.mock.calls[0]![1]).toMatchObject({ codec: "hevc", chroma: "444", maxFps: 120 });
+    expect(socket.messages.some((m) => (m.native as { t?: string } | undefined)?.t === "offer")).toBe(true);
+
+    const nativeId = helper.offerNativeVideo.mock.calls[0]![0];
+    socket.receive({ t: "native.answer", answer: "{\"port\":55100}" });
+    await settle();
+    expect(helper.signal).toHaveBeenCalledWith(nativeId, { t: "native.answer", answer: "{\"port\":55100}" });
+
+    socket.receive(configure(1, { display: 1, width: 2560, maxFps: 60 }));
+    await settle();
+    expect(helper.configureNativeVideo).toHaveBeenCalledTimes(1);
+    expect(socket.sessions("configured").at(-1)).toMatchObject({ requestId: 1, display: 1, width: 2560, height: 1440, maxFps: 60 });
+  });
+
+  it("falls back seamlessly from native UDP to WebRTC on the same WebSocket on native.fallback", async () => {
+    const { socket, helper } = await connectNative(true, "auto");
+    expect(helper.offerNativeVideo).toHaveBeenCalledTimes(1);
+    expect(helper.offerVideo).not.toHaveBeenCalled();
+    const nativeId = helper.offerNativeVideo.mock.calls[0]![0];
+
+    socket.receive({ t: "native.fallback", reason: "native_udp_handshake_timeout" });
+    await settle();
+
+    expect(helper.endNativeVideo).toHaveBeenCalledWith(nativeId);
+    expect(helper.offerVideo).toHaveBeenCalledTimes(1);
+    expect(socket.messages.some((m) => (m.rtc as { t?: string } | undefined)?.t === "offer")).toBe(true);
+    expect(socket.close).not.toHaveBeenCalled();
+  });
+
+  it("proceeds straight to WebRTC when helper does not advertise nativeTransport", async () => {
+    const { socket, helper } = await connectNative(false, "444");
+    expect(helper.offerNativeVideo).not.toHaveBeenCalled();
+    expect(helper.offerVideo).toHaveBeenCalledTimes(1);
+    expect(socket.messages.some((m) => (m.rtc as { t?: string } | undefined)?.t === "offer")).toBe(true);
+    expect(socket.messages.some((m) => Boolean(m.native))).toBe(false);
   });
 });

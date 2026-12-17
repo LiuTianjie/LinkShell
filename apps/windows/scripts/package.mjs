@@ -182,13 +182,21 @@ async function runPackage() {
     : join(app, 'build/LinkShell.Media.exe');
   if (!existsSync(mediaExe)) throw new Error(`Missing native media engine: ${mediaExe}`);
   cpSync(mediaExe, join(bundle, 'LinkShell.Media.exe'));
+  const viewerExe = arch !== 'x64' && existsSync(join(app, `build/LinkShell.Viewer-${arch}.exe`))
+    ? join(app, `build/LinkShell.Viewer-${arch}.exe`)
+    : join(app, 'build/LinkShell.Viewer.exe');
+  const signedBins = [join(bundle, 'LinkShell.exe'), join(bundle, 'LinkShell.Screen.exe'), join(bundle, 'LinkShell.Media.exe')];
+  if (existsSync(viewerExe)) {
+    cpSync(viewerExe, join(bundle, 'LinkShell.Viewer.exe'));
+    signedBins.push(join(bundle, 'LinkShell.Viewer.exe'));
+  }
   const webrtcLicense = join(app, 'build/WEBRTC-LICENSE.md');
   if (existsSync(webrtcLicense)) cpSync(webrtcLicense, join(bundle, 'WEBRTC-LICENSE.md'));
   // A reused staging directory may still hold the earlier WebView2 loader or legacy FFmpeg media directory.
   for (const file of ['Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.Wpf.dll', 'WebView2Loader.dll', 'WEBVIEW2-LICENSE.txt', 'WEBVIEW2-NOTICE.txt']) rmSync(join(bundle, file), { force: true });
   rmSync(join(bundle, 'media'), { recursive: true, force: true });
   await assembleElectron(bundle, version, arch);
-  signWindowsBinaries([join(bundle, 'LinkShell.exe'), join(bundle, 'LinkShell.Screen.exe'), join(bundle, 'LinkShell.Media.exe')]);
+  signWindowsBinaries(signedBins);
   // Delete only the owned staged assets so an upgrade never carries stale web bundles.
   const workspaceAssets = join(bundle, 'workspace');
   rmSync(workspaceAssets, { recursive: true, force: true });

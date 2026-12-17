@@ -92,6 +92,38 @@ public final class DesktopMediaPipe {
   public func send(_ message: [String: Any]) {
     guard var data = DesktopMediaIPC.data(message) else { return }
     data.append(10)
+    writeRaw(data)
+  }
+  /// Fast-path frame-release ack: writes valid JSON directly without JSONSerialization overhead at 120 Hz.
+  public func sendRelease(_ token: UInt64) {
+    let line = "{\"type\":\"release\",\"token\":\(token)}\n"
+    writeRaw(Data(line.utf8))
+  }
+  /// Fast-path pointer move: writes compact valid JSON directly without ObjC dictionary or JSONSerialization churn at 250 Hz.
+  public func sendMove(x: Double, y: Double, replaceable: Bool) {
+    guard x.isFinite, y.isFinite else { return }
+    let cx = min(max(x, 0), 1)
+    let cy = min(max(y, 0), 1)
+    let line = "{\"type\":\"move\",\"x\":\(Self.formatUnitFraction(cx)),\"y\":\(Self.formatUnitFraction(cy)),\"r\":\(replaceable ? 1 : 0)}\n"
+    writeRaw(Data(line.utf8))
+  }
+  /// Locale-independent decimal formatter for `[0, 1]` coordinates with up to 5 fractional digits.
+  public static func formatUnitFraction(_ value: Double) -> String {
+    guard value.isFinite else { return "0" }
+    let clamped = min(max(value, 0), 1)
+    let scaled = Int((clamped * 100_000).rounded())
+    if scaled <= 0 { return "0" }
+    if scaled >= 100_000 { return "1" }
+    let d1 = scaled / 10_000
+    let d2 = (scaled / 1_000) % 10
+    let d3 = (scaled / 100) % 10
+    let d4 = (scaled / 10) % 10
+    let d5 = scaled % 10
+    var bytes: [UInt8] = [0x30, 0x2E, UInt8(0x30 + d1), UInt8(0x30 + d2), UInt8(0x30 + d3), UInt8(0x30 + d4), UInt8(0x30 + d5)]
+    while bytes.count > 3, bytes.last == 0x30 { bytes.removeLast() }
+    return String(decoding: bytes, as: UTF8.self)
+  }
+  private func writeRaw(_ data: Data) {
     lock.lock(); defer { lock.unlock() }
     guard !closed else { return }
     let fd = output.fileDescriptor
@@ -114,9 +146,101 @@ public final class DesktopMediaPipe {
     guard !closed else { return }; closed = true
     try? output.close()
   }
-  public static func read(_ input: FileHandle, each: @escaping ([String: Any]) -> Void, end: @escaping () -> Void) {
+  private static let releasePrefix = Array("{\"type\":\"release\",\"token\":".utf8)
+  private static let movePrefix = Array("{\"type\":\"move\",\"x\":".utf8)
+  private static let moveYPrefix = Array(",\"y\":".utf8)
+  private static let moveRPrefix = Array(",\"r\":".utf8)
+
+  public static func parseFastRelease(_ line: Data) -> UInt64? {
+    let prefixCount = releasePrefix.count
+    guard line.count > prefixCount + 1, line.count <= prefixCount + 22 else { return nil }
+    return line.withUnsafeBytes { raw -> UInt64? in
+      guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+      if base[line.count - 1] != 0x7D { return nil } // '}'
+      for i in 0..<prefixCount where base[i] != releasePrefix[i] { return nil }
+      var token: UInt64 = 0
+      var digits = 0
+      for i in prefixCount..<(line.count - 1) {
+        let c = base[i]
+        guard c >= 0x30 && c <= 0x39 else { return nil }
+        let (mul, overflow1) = token.multipliedReportingOverflow(by: 10)
+        let (add, overflow2) = mul.addingReportingOverflow(UInt64(c - 0x30))
+        guard !overflow1, !overflow2 else { return nil }
+        token = add
+        digits += 1
+      }
+      return digits > 0 ? token : nil
+    }
+  }
+
+  public static func parseFastMove(_ line: Data) -> (x: Double, y: Double, replaceable: Bool)? {
+    let prefixCount = movePrefix.count
+    guard line.count >= prefixCount + 14, line.count <= 96 else { return nil }
+    return line.withUnsafeBytes { raw -> (Double, Double, Bool)? in
+      guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+      let count = line.count
+      if base[count - 1] != 0x7D { return nil } // '}'
+      for i in 0..<prefixCount where base[i] != movePrefix[i] { return nil }
+      var cursor = prefixCount
+      func parseUnitDecimal() -> Double? {
+        guard cursor < count else { return nil }
+        var whole = 0
+        var wholeDigits = 0
+        while cursor < count {
+          let c = base[cursor]
+          guard c >= 0x30 && c <= 0x39 else { break }
+          whole = whole * 10 + Int(c - 0x30)
+          wholeDigits += 1
+          if wholeDigits > 2 { return nil }
+          cursor += 1
+        }
+        guard wholeDigits > 0 else { return nil }
+        var value = Double(whole)
+        if cursor < count, base[cursor] == 0x2E { // '.'
+          cursor += 1
+          var scale = 0.1
+          var fracDigits = 0
+          while cursor < count {
+            let c = base[cursor]
+            guard c >= 0x30 && c <= 0x39 else { break }
+            value += Double(c - 0x30) * scale
+            scale *= 0.1
+            fracDigits += 1
+            if fracDigits > 12 { return nil }
+            cursor += 1
+          }
+          guard fracDigits > 0 else { return nil }
+        }
+        guard value.isFinite, (0...1).contains(value) else { return nil }
+        return value
+      }
+      func consume(_ expected: [UInt8]) -> Bool {
+        guard cursor + expected.count <= count else { return false }
+        for i in 0..<expected.count where base[cursor + i] != expected[i] { return false }
+        cursor += expected.count
+        return true
+      }
+      guard let x = parseUnitDecimal(),
+            consume(moveYPrefix),
+            let y = parseUnitDecimal(),
+            consume(moveRPrefix),
+            cursor + 2 == count else { return nil }
+      let rByte = base[cursor]
+      guard rByte == 0x30 || rByte == 0x31 else { return nil }
+      return (x, y, rByte == 0x31)
+    }
+  }
+
+  public static func read(
+    _ input: FileHandle,
+    onRelease: ((UInt64) -> Void)? = nil,
+    onMove: ((Double, Double, Bool) -> Void)? = nil,
+    each: @escaping ([String: Any]) -> Void,
+    end: @escaping () -> Void
+  ) {
     let thread = Thread {
       var buffer = Data()
+      var offset = 0
       var chunk = [UInt8](repeating: 0, count: 65_536)
       while true {
         let count = Darwin.read(input.fileDescriptor, &chunk, chunk.count)
@@ -124,16 +248,33 @@ public final class DesktopMediaPipe {
         if count <= 0 { break }
         let malformed = autoreleasepool { () -> Bool in
           buffer.append(chunk, count: count)
-          while let newline = buffer.firstIndex(of: 10) {
-            let line = buffer.subdata(in: buffer.startIndex..<newline)
-            buffer.removeSubrange(buffer.startIndex...newline)
+          while offset < buffer.count {
+            let start = buffer.startIndex + offset
+            guard let newline = buffer[start...].firstIndex(of: 10) else { break }
+            let line = buffer.subdata(in: start..<newline)
+            offset = (newline - buffer.startIndex) + 1
+            if let onRelease, let token = parseFastRelease(line) {
+              onRelease(token)
+              continue
+            }
+            if let onMove, let move = parseFastMove(line) {
+              onMove(move.x, move.y, move.replaceable)
+              continue
+            }
             guard let message = DesktopMediaIPC.message(line) else { return true }
             each(message)
+          }
+          if offset == buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+            offset = 0
+          } else if offset >= 4096 && offset * 2 >= buffer.count {
+            buffer.removeFirst(offset)
+            offset = 0
           }
           return false
         }
         if malformed { end(); return }
-        if buffer.count > 262_144 { break }
+        if buffer.count - offset > 262_144 { break }
       }
       end()
     }

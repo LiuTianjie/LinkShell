@@ -74,6 +74,9 @@ const requireUniversal = (path) => {
   }
 };
 
+console.log(`[build-app] building Rust native transport (universal)`);
+run(process.execPath, [join(root, "scripts/build-transport-rs.mjs"), "--universal"], { stdio: "inherit" });
+
 console.log(`[build-app] swift build (${ARCHES.join(" + ")})`);
 const buildArgs = ["build", "-c", "release", ...ARCHES.flatMap((arch) => ["--arch", arch]), "--package-path", root, "--scratch-path", scratch];
 const built = spawnSync("/usr/bin/swift", buildArgs, { encoding: "utf8", timeout: 900_000, maxBuffer: 64 * 1024 * 1024 });

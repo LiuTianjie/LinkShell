@@ -17,18 +17,39 @@ final class DesktopMedia {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     let service = DesktopMedia()
+    // Pre-initialize WebRTC SSL/field-trials + VideoToolbox capability probe while idle in the
+    // standby pool so opening a remote desktop starts the PeerConnection with zero cold init lag.
+    DispatchQueue.global(qos: .userInitiated).async {
+      DesktopScreenReceiver.warmUp()
+    }
     // Handle high-frequency 120 Hz frame releases and pointer inputs directly on the
     // user-interactive pipe reader thread so AppKit main-thread scheduling never stalls frames.
-    DesktopMediaPipe.read(.standardInput, each: { message in
-      switch message["type"] as? String {
-      case "release":
-        service.handleRelease(message)
-      case "input":
-        service.handleInput(message)
-      default:
-        DispatchQueue.main.async { service.receive(message) }
-      }
-    }, end: { exit(0) })
+    DesktopMediaPipe.read(
+      .standardInput,
+      onRelease: { token in
+        service.currentOutput()?.released(token)
+      },
+      onMove: { x, y, replaceable in
+        service.currentReceiver()?.inputMove(x: x, y: y, replaceable: replaceable)
+      },
+      each: { message in
+        switch message["type"] as? String {
+        case "release":
+          service.handleRelease(message)
+        case "move":
+          if let x = (message["x"] as? NSNumber)?.doubleValue,
+             let y = (message["y"] as? NSNumber)?.doubleValue {
+            let replaceable = (message["r"] as? NSNumber)?.intValue == 1
+            service.currentReceiver()?.inputMove(x: x, y: y, replaceable: replaceable)
+          }
+        case "input":
+          service.handleInput(message)
+        default:
+          DispatchQueue.main.async { service.receive(message) }
+        }
+      },
+      end: { exit(0) }
+    )
     app.run()
     exit(0)
   }
@@ -37,6 +58,12 @@ final class DesktopMedia {
     stateLock.lock()
     defer { stateLock.unlock() }
     return output
+  }
+
+  private func currentReceiver() -> DesktopScreenReceiver? {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return receiver
   }
 
   private func handleRelease(_ message: [String: Any]) {
@@ -59,7 +86,7 @@ final class DesktopMedia {
         ?? (DesktopScreenBridge.boolean(message["audio"]).map { !$0 })
         ?? false
       let preferH264 = DesktopScreenBridge.boolean(message["preferH264"]) == true
-      receiver = DesktopScreenReceiver(
+      let receiver = DesktopScreenReceiver(
         surface: output,
         smooth: message["smooth"] as? Bool == true,
         preferH264: preferH264,
@@ -69,6 +96,7 @@ final class DesktopMedia {
         onScreenFailure: { output.emit($0.ipcEvent) }
       )
       stateLock.lock()
+      self.receiver = receiver
       self.output = output
       stateLock.unlock()
       output.emit(["type": "ready"])

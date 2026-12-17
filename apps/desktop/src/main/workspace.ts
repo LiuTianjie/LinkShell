@@ -524,7 +524,12 @@ export class WorkspaceServer {
           try { child.kill("SIGTERM"); } catch { /* Already gone. */ }
         }
       }, 1500);
-      const giveUpTimer = setTimeout(done, 2500);
+      const giveUpTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill("SIGKILL"); } catch { /* Already gone. */ }
+        }
+        done();
+      }, 2500);
     });
   }
 }

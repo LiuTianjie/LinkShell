@@ -2,18 +2,22 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "helper/helper_core.hpp"
 #include "json.hpp"
 
 namespace linkshell {
@@ -34,8 +38,8 @@ inline constexpr int kStartBitrateBps = 6'000'000;
 inline constexpr int kRelayDefaultKbps = 3000;
 
 inline constexpr int kLanFloorBps = 16'000'000;
-inline constexpr int kLanFloorWindow = 3;
-inline constexpr double kLanFloorRttMs = 25.0;
+inline constexpr int kLanFloorWindow = 2;
+inline constexpr double kLanFloorRttMs = 20.0;
 inline constexpr double kLanFloorLiftRttMs = 65.0;
 inline constexpr double kLanFloorLoss = 0.01;
 inline constexpr double kLanFloorLiftLoss = 0.05;
@@ -179,6 +183,121 @@ class AwakeGuard {
   }
   AwakeGuard(const AwakeGuard&) = delete;
   AwakeGuard& operator=(const AwakeGuard&) = delete;
+};
+
+// Parses optional `--parent-pid <pid>` or `--parent-pid=<pid>` CLI flag (returns 0 if absent/invalid/self).
+inline uint32_t ParseParentPidArg(int argc, char** argv) {
+  return linkshell::helper::ParseParentPidArgs(argc, argv, static_cast<uint32_t>(GetCurrentProcessId()));
+}
+
+// OS-level parent-death watchdog: waits on the parent process handle (SYNCHRONIZE) so that even if
+// LinkShell.exe or node.exe crashes or is force-killed (and stdin stays open due to handle inheritance),
+// this native helper unblocks stdin for clean teardown and enforces a bounded hard exit (`std::_Exit(0)`).
+class ParentProcessWatchdog {
+ public:
+  ParentProcessWatchdog() = default;
+  ~ParentProcessWatchdog() { Stop(); }
+  ParentProcessWatchdog(const ParentProcessWatchdog&) = delete;
+  ParentProcessWatchdog& operator=(const ParentProcessWatchdog&) = delete;
+
+  bool ParentExited() const noexcept { return parent_exited_.load(std::memory_order_acquire); }
+
+  // Returns false ONLY if `parent_pid` was supplied and the parent process has ALREADY exited.
+  bool Start(uint32_t parent_pid, DWORD graceful_timeout_ms = 1500) {
+    if (parent_pid == 0) return true;
+    HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(parent_pid));
+    if (!parent) {
+      // ERROR_INVALID_PARAMETER (87) indicates the parent PID no longer exists.
+      if (GetLastError() == ERROR_INVALID_PARAMETER) {
+        parent_exited_.store(true, std::memory_order_release);
+        return false;
+      }
+      return true;
+    }
+    // A dead parent whose handle is still open elsewhere (e.g. InstallerUpdate) succeeds OpenProcess
+    // with an already-signaled handle; detect that immediately before spawning threads or GPU init.
+    if (WaitForSingleObject(parent, 0) == WAIT_OBJECT_0) {
+      CloseHandle(parent);
+      parent_exited_.store(true, std::memory_order_release);
+      return false;
+    }
+    HANDLE stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!stop_event) {
+      CloseHandle(parent);
+      return true;
+    }
+    HANDLE main_thread = nullptr;
+    DuplicateHandle(
+        GetCurrentProcess(),
+        GetCurrentThread(),
+        GetCurrentProcess(),
+        &main_thread,
+        0,
+        FALSE,
+        DUPLICATE_SAME_ACCESS);
+
+    parent_handle_ = parent;
+    stop_event_ = stop_event;
+    main_thread_ = main_thread;
+    graceful_timeout_ms_ = graceful_timeout_ms;
+
+    thread_ = std::thread([this]() {
+      HANDLE handles[2] = {stop_event_, parent_handle_};
+      DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+      if (wait == WAIT_OBJECT_0 + 1) {
+        parent_exited_.store(true, std::memory_order_release);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(graceful_timeout_ms_);
+        for (;;) {
+          if (main_thread_) {
+            CancelSynchronousIo(main_thread_);
+          }
+          HANDLE stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
+          if (stdin_handle && stdin_handle != INVALID_HANDLE_VALUE) {
+            CancelIoEx(stdin_handle, nullptr);
+          }
+          auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+              deadline - std::chrono::steady_clock::now()).count();
+          if (remaining_ms <= 0) {
+            std::_Exit(0);
+          }
+          DWORD slice = static_cast<DWORD>(std::min<int64_t>(50, remaining_ms));
+          if (WaitForSingleObject(stop_event_, slice) == WAIT_OBJECT_0) {
+            break;
+          }
+        }
+      }
+    });
+    return true;
+  }
+
+  void Stop() {
+    if (stop_event_) {
+      SetEvent(stop_event_);
+    }
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+    if (main_thread_) {
+      CloseHandle(main_thread_);
+      main_thread_ = nullptr;
+    }
+    if (stop_event_) {
+      CloseHandle(stop_event_);
+      stop_event_ = nullptr;
+    }
+    if (parent_handle_) {
+      CloseHandle(parent_handle_);
+      parent_handle_ = nullptr;
+    }
+  }
+
+ private:
+  std::atomic<bool> parent_exited_{false};
+  HANDLE parent_handle_ = nullptr;
+  HANDLE stop_event_ = nullptr;
+  HANDLE main_thread_ = nullptr;
+  DWORD graceful_timeout_ms_ = 1500;
+  std::thread thread_;
 };
 
 }  // namespace linkshell

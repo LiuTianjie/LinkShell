@@ -252,7 +252,11 @@ function isAntigravitySubagentCall(update: Record<string, unknown>): boolean {
     title === "Run start_subagent?" ||
     name === "start_subagent" ||
     name === "invoke_subagent" ||
+    name === "define_subagent" ||
     name === "swarm" ||
+    name === "read_board" ||
+    name === "post_message" ||
+    name === "swarm_wait" ||
     name === "send_message" ||
     name === "manage_subagents" ||
     name === "run_workflow"
@@ -295,6 +299,21 @@ function toolDetail(update: Record<string, unknown>): ToolDetail | undefined {
         ...(brief ? { task: brief.slice(0, 2000) } : {}),
         ...(model ? { model } : {}),
       };
+    }
+    if (name === "read_board") {
+      return { type: "subagent", action: "list", name: "Swarm Board" };
+    }
+    if (name === "post_message") {
+      const msg = str(input?.text);
+      return { type: "subagent", action: "message", name: "Swarm Board", ...(msg ? { task: msg.slice(0, 2000) } : {}) };
+    }
+    if (name === "swarm_wait") {
+      return { type: "subagent", action: "wait", name: "Swarm Board" };
+    }
+    if (name === "define_subagent") {
+      const subName = str(input?.Name);
+      const desc = str(input?.Description);
+      return { type: "subagent", action: "list", ...(subName ? { name: subName } : {}), ...(desc ? { task: desc.slice(0, 2000) } : {}) };
     }
     if (name === "send_message") {
       const recipient = str(input?.Recipient);

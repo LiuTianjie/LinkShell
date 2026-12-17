@@ -1,5 +1,9 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { desktopSnapshot, runDesktop } from "../src/commands/desktop.js";
+import { runDesktopSidecarAction } from "../src/commands/desktop-actions.js";
 import {
   ensureHostRunning,
   followAccountGateway,
@@ -37,8 +41,10 @@ vi.mock("../src/commands/host.js", () => ({
   withRunningHost: vi.fn(),
   silenceSqliteWarning: vi.fn(),
 }));
+const mockHome = vi.hoisted(() => ({ dir: "/isolated" }));
 vi.mock("../src/utils/daemon.js", () => ({
-  linkshellDir: () => "/isolated",
+  linkshellDir: () => mockHome.dir,
+  ensurePrivateDir: (dir: string) => mkdirSync(dir, { recursive: true }),
   readPid: vi.fn(),
   readHostOwner: vi.fn(),
   readHostLaunch: () => ({}),
@@ -46,7 +52,7 @@ vi.mock("../src/utils/daemon.js", () => ({
   isHostStarting: vi.fn(() => false),
 }));
 beforeEach(() => {
-  vi.resetAllMocks(); process.exitCode = 0;
+  vi.resetAllMocks(); process.exitCode = 0; mockHome.dir = "/isolated";
   vi.mocked(cachedMembership).mockReturnValue({ plan: "unknown", planExpiresAt: null });
   vi.mocked(resolveHostMode).mockResolvedValue({ hostMode: "app", serviceInstalled: false, serviceRunning: false });
   vi.mocked(isHostStarting).mockReturnValue(false);
@@ -266,6 +272,69 @@ describe("native desktop snapshots", () => {
     await runDesktop("1.0.0", "quit-host");
     expect(stopHost).toHaveBeenCalledTimes(1);
     expect(JSON.parse(String(out.mock.calls[0]![0]))).toMatchObject({ status: "stopped", hostMode: "app" });
+  });
+  it("sweeps lingering killable helpers during quit-host (app mode) and quit-all", async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), "linkshell-quit-sweep-"));
+    mockHome.dir = tempHome;
+    try {
+      vi.mocked(readPid).mockReturnValue(null);
+      vi.mocked(withRunningHost).mockResolvedValue(undefined);
+      let helpers = [
+        {
+          pid: 7001,
+          ppid: 1,
+          kind: "mac-helper" as const,
+          commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --desktop-media",
+          home: tempHome,
+          explicitHome: true,
+          isUnpackedBundle: false,
+          protectedSelfOrAncestor: false,
+        },
+        {
+          pid: 7002,
+          ppid: 1,
+          kind: "windows-viewer" as const,
+          commandLine: "C:\\LinkShell\\LinkShell.Viewer.exe",
+          home: tempHome,
+          explicitHome: true,
+          isUnpackedBundle: false,
+          protectedSelfOrAncestor: false,
+        },
+      ];
+      const signals: Array<{ pid: number; signal: string }> = [];
+      let reaped = 0;
+
+      const result = await runDesktopSidecarAction("2.0.0", "quit-all", {}, {
+        takeoverDeps: {
+          inspectInventory: async () => ({
+            home: tempHome,
+            platform: "darwin",
+            currentPid: process.pid,
+            ancestorPids: [process.pid],
+            processes: helpers,
+            legacyArtifacts: [],
+          }),
+          queryLiveHost: async () => undefined,
+          sendShutdownRpc: async () => {},
+          resolveMode: async () => ({ hostMode: "app", serviceInstalled: false, serviceRunning: false }),
+          readHostPid: () => null,
+          signalProcess: async (pid, signal) => {
+            signals.push({ pid, signal });
+            helpers = helpers.filter((p) => p.pid !== pid);
+          },
+          reapHostOrphans: async () => {
+            reaped += 1;
+            return 1;
+          },
+          sleep: async () => {},
+        },
+      });
+      expect(result).toEqual({ kind: "json", payload: { status: "stopped", hostMode: "app" } });
+      expect(signals.map((s) => s.pid).sort()).toEqual([7001, 7002]);
+      expect(reaped).toBe(1);
+    } finally {
+      rmSync(tempHome, { recursive: true, force: true });
+    }
   });
   it("reports a failed query as unknown instead of reusing a green snapshot", async () => {
     vi.mocked(withRunningHost).mockRejectedValue(new Error("RPC disconnected"));

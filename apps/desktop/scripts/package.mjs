@@ -54,6 +54,8 @@ rmSync(workspaceOut, { recursive: true, force: true });
 run("pnpm", ["exec", "vite", "build", "--outDir", workspaceOut, "--emptyOutDir"], { cwd: desktopUI });
 console.log("[package] compiling the window");
 run("pnpm", ["exec", "tsc", "-p", "tsconfig.json"], { cwd: here });
+console.log("[package] building Rust native transport (universal)");
+run(process.execPath, [join(mac, "scripts/build-transport-rs.mjs"), "--universal"]);
 console.log("[package] building LinkShellNative (release, universal)");
 const scratch = join(mac, "build/swiftpm");
 const nativeArgs = ["build", "-c", "release", "--arch", "arm64", "--arch", "x86_64", "--product", "LinkShellNative", "--package-path", mac, "--scratch-path", scratch];

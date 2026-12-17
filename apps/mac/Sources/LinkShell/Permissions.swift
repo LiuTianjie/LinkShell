@@ -27,9 +27,32 @@ enum Permissions {
     return (path as NSString).lastPathComponent
   }
 
+  private static let trustLock = NSLock()
+  private static var trustCache: (value: Bool, at: TimeInterval) = (false, -1)
+
   /// Whether the pointer and the keys may be moved. A dry run moves nothing, so it always may.
   static func trusted() -> Bool {
-    Launch.dryRun || AXIsProcessTrusted()
+    if Launch.dryRun { return true }
+    let value = AXIsProcessTrusted()
+    let now = ProcessInfo.processInfo.systemUptime
+    trustLock.lock()
+    trustCache = (value, now)
+    trustLock.unlock()
+    return value
+  }
+
+  /// Fast cached Accessibility trust check for 120-250 Hz pointer/scroll injection, avoiding
+  /// per-event TCC/AX XPC calls while still observing permission revocation within `maxAge`.
+  static func cachedTrusted(maxAge: TimeInterval = 0.25) -> Bool {
+    if Launch.dryRun { return true }
+    let now = ProcessInfo.processInfo.systemUptime
+    trustLock.lock()
+    let cached = trustCache
+    trustLock.unlock()
+    if cached.at >= 0, now - cached.at <= maxAge {
+      return cached.value
+    }
+    return trusted()
   }
 
   /// Whether the screen may be recorded. A process that was refused keeps hearing no after the

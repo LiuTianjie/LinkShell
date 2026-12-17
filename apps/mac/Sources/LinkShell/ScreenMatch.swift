@@ -94,6 +94,7 @@ final class ScreenMatch {
 
   let physical: CGDirectDisplayID
   let size: Size
+  let refreshRate: Int
   private var display: CGVirtualDisplay?
   private let log: (String) -> Void
   private var ended = false
@@ -104,9 +105,10 @@ final class ScreenMatch {
 
   var displayID: CGDirectDisplayID { display?.displayID ?? 0 }
 
-  private init(physical: CGDirectDisplayID, size: Size, display: CGVirtualDisplay, log: @escaping (String) -> Void) {
+  private init(physical: CGDirectDisplayID, size: Size, refreshRate: Int, display: CGVirtualDisplay, log: @escaping (String) -> Void) {
     self.physical = physical
     self.size = size
+    self.refreshRate = refreshRate
     self.display = display
     self.log = log
   }
@@ -135,13 +137,14 @@ final class ScreenMatch {
       return ready(nil)
     }
     let settings = CGVirtualDisplaySettings()
+    let clampedHz = min(max(hz, 60), 120)
     settings.hiDPI = size.scale > 1 ? 1 : 0
-    settings.modes = [CGVirtualDisplayMode(width: UInt32(size.width), height: UInt32(size.height), refreshRate: min(max(hz, 60), 120))]
+    settings.modes = [CGVirtualDisplayMode(width: UInt32(size.width), height: UInt32(size.height), refreshRate: clampedHz)]
     guard display.apply(settings) else {
       log("the viewer's resolution is not matched: the display refused \(size.width)×\(size.height)")
       return ready(nil)
     }
-    let match = ScreenMatch(physical: physical, size: size, display: display, log: log)
+    let match = ScreenMatch(physical: physical, size: size, refreshRate: Int(clampedHz.rounded()), display: display, log: log)
     current = match
     made = true
     // Not answered before the display has left the list: until then the watched display, on a Mac
@@ -151,20 +154,25 @@ final class ScreenMatch {
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { ready(nil) }
     }
     let settled = {
-      // The window server finishes laying the desktop out before the capture looks for it.
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { match.ended ? ready(nil) : ready(match) }
+      // Wait briefly once virtual display bounds are populated so WindowServer completes layout
+      // before ScreenCaptureKit binds, without a blind 120 ms cold stall on every desktop open.
+      match.wait(until: {
+        let b = CGDisplayBounds(display.displayID)
+        return b.width > 1 && b.height > 1
+      }, tries: 20) { _ in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { match.ended ? ready(nil) : ready(match) }
+      }
     }
     let gone = { !online().contains(physical) }
+    let builtin = CGDisplayIsBuiltin(physical) != 0
     // The display comes up a moment after it is made; mirroring one that is not there fails.
-    match.wait(until: { online().contains(display.displayID) }, tries: 30) { up in
+    match.wait(until: { online().contains(display.displayID) }, tries: 300) { up in
       guard up, !match.ended else { return failed() }
-      // With no screen attached, the display being watched was the system's stand-in, and it goes
-      // once there is another: a moment is given for that before mirroring is tried.
-      match.wait(until: gone, tries: 3) { left in
+      let proceed: (Bool) -> Void = { left in
         guard !match.ended else { return failed() }
         if left { return match.standAlone(settled) }
         guard match.mirror() else { return gone() ? match.standAlone(settled) : failed() }
-        match.wait(until: { CGDisplayMirrorsDisplay(physical) == display.displayID || gone() }, tries: 30) { done in
+        match.wait(until: { CGDisplayMirrorsDisplay(physical) == display.displayID || gone() }, tries: 300) { done in
           guard done, !match.ended else {
             if !match.ended { log("the viewer's resolution is not matched: display \(physical) did not start mirroring") }
             return failed()
@@ -173,6 +181,14 @@ final class ScreenMatch {
           log("display \(physical) mirrors a \(size.width)×\(size.height) @\(size.scale)x display for the viewer")
           settled()
         }
+      }
+      // A built-in screen never disappears when a virtual display is added; skip the headless stand-in wait.
+      if builtin {
+        proceed(false)
+      } else {
+        // With no screen attached, the display being watched was the system's stand-in, and it goes
+        // once there is another: a brief window is given for that before mirroring is tried.
+        match.wait(until: gone, tries: 8, then: proceed)
       }
     }
   }
@@ -186,7 +202,7 @@ final class ScreenMatch {
   private func wait(until done: @escaping () -> Bool, tries: Int, then: @escaping (Bool) -> Void) {
     if done() { return then(true) }
     guard tries > 0, !ended else { return then(false) }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) { [weak self] in
       guard let self else { return then(false) }
       self.wait(until: done, tries: tries - 1, then: then)
     }

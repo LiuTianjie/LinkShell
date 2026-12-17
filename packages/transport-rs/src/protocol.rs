@@ -1,0 +1,1676 @@
+use std::collections::{BTreeMap, VecDeque};
+
+use crate::crypto::{b64u_decode_32, b64u_decode_64, b64u_encode, MAX_PLAINTEXT_BYTES};
+use crate::fec::{rs_encode_parity, rs_reconstruct_data, MAX_FEC_DATA_SHARDS, MAX_FEC_PARITY_SHARDS};
+
+pub const PKT_HELLO: u8 = 0x01;
+pub const PKT_HELLO_ACK: u8 = 0x02;
+pub const PKT_VIDEO_SHARD: u8 = 0x03;
+pub const PKT_FEEDBACK: u8 = 0x04;
+pub const PKT_INPUT_BUNDLE: u8 = 0x05;
+pub const PKT_INPUT_ACK: u8 = 0x06;
+pub const PKT_RECOVERY_REQ: u8 = 0x07;
+pub const PKT_AUDIO: u8 = 0x08;
+pub const PKT_CONTROL: u8 = 0x09;
+pub const PKT_KEEPALIVE: u8 = 0x0A;
+
+pub const FRAME_FLAG_KEY: u8 = 1 << 0;
+pub const FRAME_FLAG_LTR_REFRESH: u8 = 1 << 1;
+pub const FRAME_FLAG_LTR_MARK: u8 = 1 << 2;
+pub const FRAME_FLAG_YUV444: u8 = 1 << 3;
+
+pub const RECOVERY_EXPIRED: u8 = 1;
+pub const RECOVERY_DECODE_ERR: u8 = 2;
+pub const RECOVERY_KEY_NEEDED: u8 = 3;
+
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const VIDEO_SHARD_HEADER_LEN: usize = 48;
+pub const SHARD_DATA_CHUNK: usize = MAX_PLAINTEXT_BYTES - VIDEO_SHARD_HEADER_LEN; // 1148 bytes
+pub const MAX_STRIPES_PER_FRAME: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoFrameMeta {
+    pub frame_id: u32,
+    pub ref_frame_id: u32,
+    pub ltr_token: u32,
+    pub captured_us: u64,
+    pub width: u16,
+    pub height: u16,
+    pub codec: u8,
+    pub chroma: u8,
+    pub flags: u8,
+    pub dirty_pct: u8,
+}
+
+impl VideoFrameMeta {
+    pub fn is_key(&self) -> bool {
+        (self.flags & FRAME_FLAG_KEY) != 0
+    }
+    pub fn is_ltr_refresh(&self) -> bool {
+        (self.flags & FRAME_FLAG_LTR_REFRESH) != 0
+    }
+    pub fn is_independent(&self) -> bool {
+        self.is_key() || self.is_ltr_refresh()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoShard {
+    pub meta: VideoFrameMeta,
+    pub send_us: u64,
+    pub frame_bytes: u32,
+    pub stripe_id: u8,
+    pub total_stripes: u8,
+    pub stripe_data_shards: u8,
+    pub stripe_parity_shards: u8,
+    pub shard_in_stripe: u8,
+    pub shard_len: u16,
+    pub payload: Vec<u8>,
+}
+
+impl VideoShard {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(VIDEO_SHARD_HEADER_LEN + self.payload.len());
+        out.extend_from_slice(&self.meta.frame_id.to_be_bytes());
+        out.extend_from_slice(&self.meta.ref_frame_id.to_be_bytes());
+        out.extend_from_slice(&self.meta.ltr_token.to_be_bytes());
+        out.extend_from_slice(&self.meta.captured_us.to_be_bytes());
+        out.extend_from_slice(&self.send_us.to_be_bytes());
+        out.extend_from_slice(&self.frame_bytes.to_be_bytes());
+        out.extend_from_slice(&self.meta.width.to_be_bytes());
+        out.extend_from_slice(&self.meta.height.to_be_bytes());
+        out.push(self.meta.codec);
+        out.push(self.meta.chroma);
+        out.push(self.meta.flags);
+        out.push(self.meta.dirty_pct);
+        out.push(self.stripe_id);
+        out.push(self.total_stripes);
+        out.push(self.stripe_data_shards);
+        out.push(self.stripe_parity_shards);
+        out.push(self.shard_in_stripe);
+        out.push(0); // reserved
+        out.extend_from_slice(&self.shard_len.to_be_bytes());
+        out.extend_from_slice(&self.payload);
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 48 {
+            return None;
+        }
+        let frame_id = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let ref_frame_id = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let ltr_token = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let captured_us = u64::from_be_bytes(raw[12..20].try_into().ok()?);
+        let send_us = u64::from_be_bytes(raw[20..28].try_into().ok()?);
+        let frame_bytes = u32::from_be_bytes([raw[28], raw[29], raw[30], raw[31]]);
+        let width = u16::from_be_bytes([raw[32], raw[33]]);
+        let height = u16::from_be_bytes([raw[34], raw[35]]);
+        let codec = raw[36];
+        let chroma = raw[37];
+        let flags = raw[38];
+        let dirty_pct = raw[39];
+        let stripe_id = raw[40];
+        let total_stripes = raw[41];
+        let stripe_data_shards = raw[42];
+        let stripe_parity_shards = raw[43];
+        let shard_in_stripe = raw[44];
+        let shard_len = u16::from_be_bytes([raw[46], raw[47]]);
+        let payload = raw[48..].to_vec();
+        if frame_id == 0
+            || frame_bytes == 0
+            || (frame_bytes as usize) > MAX_FRAME_BYTES
+            || total_stripes == 0
+            || (total_stripes as usize) > MAX_STRIPES_PER_FRAME
+            || stripe_id >= total_stripes
+            || stripe_data_shards == 0
+            || (stripe_data_shards as usize) > MAX_FEC_DATA_SHARDS
+            || (stripe_parity_shards as usize) > MAX_FEC_PARITY_SHARDS
+            || shard_in_stripe >= stripe_data_shards.saturating_add(stripe_parity_shards)
+            || payload.len() != (shard_len as usize)
+            || payload.is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            meta: VideoFrameMeta {
+                frame_id,
+                ref_frame_id,
+                ltr_token,
+                captured_us,
+                width,
+                height,
+                codec,
+                chroma,
+                flags,
+                dirty_pct,
+            },
+            send_us,
+            frame_bytes,
+            stripe_id,
+            total_stripes,
+            stripe_data_shards,
+            stripe_parity_shards,
+            shard_in_stripe,
+            shard_len,
+            payload,
+        })
+    }
+}
+
+/// Splits an encoded Annex-B frame (up to 4 MiB) into 1..=64 RS-FEC-protected stripes.
+pub fn fragment_video_frame<F>(
+    meta: VideoFrameMeta,
+    frame_data: &[u8],
+    send_us: u64,
+    parity_for_stripe: F,
+) -> Option<Vec<VideoShard>>
+where
+    F: Fn(usize) -> usize,
+{
+    if frame_data.is_empty() || frame_data.len() > MAX_FRAME_BYTES {
+        return None;
+    }
+    let total_data_shards = frame_data.len().div_ceil(SHARD_DATA_CHUNK);
+    let total_stripes = total_data_shards.div_ceil(MAX_FEC_DATA_SHARDS);
+    if total_stripes == 0 || total_stripes > MAX_STRIPES_PER_FRAME {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(total_data_shards + total_stripes * 4);
+    let mut byte_offset = 0usize;
+    let mut shards_left = total_data_shards;
+
+    for stripe_id in 0..total_stripes {
+        let stripes_left = total_stripes - stripe_id;
+        let k = shards_left.div_ceil(stripes_left).min(MAX_FEC_DATA_SHARDS);
+        shards_left -= k;
+
+        let stripe_bytes_end = (byte_offset + k * SHARD_DATA_CHUNK).min(frame_data.len());
+        let stripe_slice = &frame_data[byte_offset..stripe_bytes_end];
+        byte_offset = stripe_bytes_end;
+
+        // Uniform shard length within this stripe (required by RS matrix math).
+        let shard_len = stripe_slice.len().div_ceil(k).clamp(1, SHARD_DATA_CHUNK);
+        let m = parity_for_stripe(k).min(MAX_FEC_PARITY_SHARDS);
+
+        let mut data_bufs: Vec<Vec<u8>> = Vec::with_capacity(k);
+        for d in 0..k {
+            let start = (d * shard_len).min(stripe_slice.len());
+            let end = ((d + 1) * shard_len).min(stripe_slice.len());
+            let mut buf = vec![0u8; shard_len];
+            let chunk = &stripe_slice[start..end];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            data_bufs.push(buf);
+        }
+
+        let parity_bufs = if m > 0 {
+            let refs: Vec<&[u8]> = data_bufs.iter().map(|v| v.as_slice()).collect();
+            rs_encode_parity(&refs, m).ok()?
+        } else {
+            Vec::new()
+        };
+
+        for (idx, payload) in data_bufs.into_iter().enumerate() {
+            out.push(VideoShard {
+                meta,
+                send_us,
+                frame_bytes: frame_data.len() as u32,
+                stripe_id: stripe_id as u8,
+                total_stripes: total_stripes as u8,
+                stripe_data_shards: k as u8,
+                stripe_parity_shards: m as u8,
+                shard_in_stripe: idx as u8,
+                shard_len: shard_len as u16,
+                payload,
+            });
+        }
+        for (p_idx, payload) in parity_bufs.into_iter().enumerate() {
+            out.push(VideoShard {
+                meta,
+                send_us,
+                frame_bytes: frame_data.len() as u32,
+                stripe_id: stripe_id as u8,
+                total_stripes: total_stripes as u8,
+                stripe_data_shards: k as u8,
+                stripe_parity_shards: m as u8,
+                shard_in_stripe: (k + p_idx) as u8,
+                shard_len: shard_len as u16,
+                payload,
+            });
+        }
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct AssembledFrame {
+    pub meta: VideoFrameMeta,
+    pub data: Vec<u8>,
+    pub fec_recovered_shards: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NackEntry {
+    pub frame_id: u32,
+    pub stripe_id: u8,
+    pub missing_mask: u64,
+}
+
+struct StripeAssembly {
+    k: usize,
+    m: usize,
+    shard_len: usize,
+    slots: Vec<Option<Vec<u8>>>,
+    received_total: usize,
+    received_data: usize,
+    highest_idx: usize,
+    completed: bool,
+    fec_recovered: usize,
+}
+
+impl StripeAssembly {
+    fn new(k: usize, m: usize, shard_len: usize) -> Self {
+        Self {
+            k,
+            m,
+            shard_len,
+            slots: vec![None; k + m],
+            received_total: 0,
+            received_data: 0,
+            highest_idx: 0,
+            completed: false,
+            fec_recovered: 0,
+        }
+    }
+
+    fn insert(&mut self, idx: usize, payload: Vec<u8>) -> bool {
+        if self.completed || idx >= self.slots.len() || payload.len() != self.shard_len {
+            return false;
+        }
+        if self.slots[idx].is_some() {
+            return false;
+        }
+        self.slots[idx] = Some(payload);
+        self.received_total += 1;
+        if idx < self.k {
+            self.received_data += 1;
+        }
+        if idx > self.highest_idx {
+            self.highest_idx = idx;
+        }
+        if self.received_data == self.k {
+            self.completed = true;
+            return true;
+        }
+        if self.m > 0 && self.received_total >= self.k {
+            if let Ok(recovered) = rs_reconstruct_data(&mut self.slots, self.k, self.m) {
+                self.fec_recovered += recovered;
+                self.received_data = self.k;
+                self.completed = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn missing_data_mask(&self, nack_all_missing: bool) -> u64 {
+        if self.completed {
+            return 0;
+        }
+        let limit = if nack_all_missing {
+            self.k
+        } else {
+            self.highest_idx.min(self.k)
+        };
+        let mut mask = 0u64;
+        for i in 0..limit {
+            if self.slots[i].is_none() {
+                mask |= 1u64 << i;
+            }
+        }
+        mask
+    }
+}
+
+struct FrameAssembly {
+    meta: VideoFrameMeta,
+    frame_bytes: usize,
+    total_stripes: usize,
+    first_arrived_us: u64,
+    last_arrived_us: u64,
+    stripes: Vec<Option<StripeAssembly>>,
+    completed_stripes: usize,
+    last_nack_us: u64,
+}
+
+impl FrameAssembly {
+    fn assemble_if_complete(&self) -> Option<AssembledFrame> {
+        if self.completed_stripes != self.total_stripes {
+            return None;
+        }
+        let mut data = Vec::with_capacity(self.frame_bytes);
+        let mut fec_recovered = 0usize;
+        let mut remaining = self.frame_bytes;
+        for stripe_opt in &self.stripes {
+            let stripe = stripe_opt.as_ref()?;
+            fec_recovered += stripe.fec_recovered;
+            // Exact byte slice of this stripe (all stripes except last are full k * SHARD_DATA_CHUNK
+            // or bounded by frame_bytes; wait: since each stripe's last shard may be zero-padded,
+            // compute exact byte count of this stripe).
+            let stripe_max = stripe.k * SHARD_DATA_CHUNK;
+            let stripe_actual = remaining.min(stripe_max);
+            let mut stripe_rem = stripe_actual;
+            for d in 0..stripe.k {
+                let buf = stripe.slots[d].as_ref()?;
+                let take = stripe_rem.min(buf.len());
+                data.extend_from_slice(&buf[..take]);
+                stripe_rem -= take;
+            }
+            remaining -= stripe_actual;
+        }
+        data.truncate(self.frame_bytes);
+        Some(AssembledFrame {
+            meta: self.meta,
+            data,
+            fec_recovered_shards: fec_recovered,
+        })
+    }
+}
+
+/// Bounded RS-FEC + NACK video frame reassembler with strict dependency & deadline enforcement.
+pub struct FrameReassembler {
+    pending: BTreeMap<u32, FrameAssembly>,
+    complete: BTreeMap<u32, AssembledFrame>,
+    last_released_frame: u32,
+    needs_recovery: bool,
+    frame_deadline_us: u64,
+    complete_gap_since_us: Option<u64>,
+    last_gap_nack_us: u64,
+    pub total_fec_recovered: u64,
+    pub total_expired: u64,
+}
+
+impl FrameReassembler {
+    pub fn new(frame_deadline_ms: u32) -> Self {
+        Self {
+            pending: BTreeMap::new(),
+            complete: BTreeMap::new(),
+            last_released_frame: 0,
+            needs_recovery: true,
+            frame_deadline_us: (frame_deadline_ms.clamp(40, 1000) as u64) * 1000,
+            complete_gap_since_us: None,
+            last_gap_nack_us: 0,
+            total_fec_recovered: 0,
+            total_expired: 0,
+        }
+    }
+
+    pub fn on_shard(&mut self, shard: VideoShard, now_us: u64) -> Option<AssembledFrame> {
+        let fid = shard.meta.frame_id;
+        if fid <= self.last_released_frame || self.complete.contains_key(&fid) {
+            return None;
+        }
+
+        // An independent recovery frame (IDR / LTR-refresh) clears stale pre-recovery partial frames.
+        if shard.meta.is_independent() {
+            self.pending.retain(|&id, _| id >= fid);
+            self.complete.retain(|&id, _| id >= fid);
+        }
+
+        if !self.pending.contains_key(&fid) {
+            // Bound buffered incomplete frames to 12 to prevent memory bloat under burst loss.
+            while self.pending.len() >= 12 {
+                if let Some((&oldest, _)) = self.pending.iter().next() {
+                    self.pending.remove(&oldest);
+                    self.total_expired += 1;
+                } else {
+                    break;
+                }
+            }
+            self.pending.insert(
+                fid,
+                FrameAssembly {
+                    meta: shard.meta,
+                    frame_bytes: shard.frame_bytes as usize,
+                    total_stripes: shard.total_stripes as usize,
+                    first_arrived_us: now_us,
+                    last_arrived_us: now_us,
+                    stripes: (0..shard.total_stripes).map(|_| None).collect(),
+                    completed_stripes: 0,
+                    last_nack_us: 0,
+                },
+            );
+        }
+
+        let entry = self.pending.get_mut(&fid)?;
+        if entry.frame_bytes != (shard.frame_bytes as usize)
+            || entry.total_stripes != (shard.total_stripes as usize)
+        {
+            return None;
+        }
+        entry.last_arrived_us = now_us;
+        let s_idx = shard.stripe_id as usize;
+        let stripe = entry.stripes[s_idx].get_or_insert_with(|| {
+            StripeAssembly::new(
+                shard.stripe_data_shards as usize,
+                shard.stripe_parity_shards as usize,
+                shard.shard_len as usize,
+            )
+        });
+        if stripe.insert(shard.shard_in_stripe as usize, shard.payload) {
+            entry.completed_stripes += 1;
+        }
+
+        if let Some(assembled) = entry.assemble_if_complete() {
+            self.total_fec_recovered += assembled.fec_recovered_shards as u64;
+            self.pending.remove(&fid);
+            // Bound complete buffer to prevent unbounded memory growth if an earlier frame vanished.
+            while self.complete.len() >= 16 {
+                if let Some((&oldest, _)) = self.complete.iter().next() {
+                    self.complete.remove(&oldest);
+                    self.total_expired += 1;
+                    self.needs_recovery = true;
+                } else {
+                    break;
+                }
+            }
+            self.complete.insert(fid, assembled);
+            let ready = self.take_ready();
+            if ready.is_none() && !self.complete.is_empty() && !self.needs_recovery {
+                self.complete_gap_since_us.get_or_insert(now_us);
+            }
+            return ready;
+        }
+        None
+    }
+
+    /// Releases the next decodable frame in dependency order (or jumps straight to newest IDR/LTR-refresh).
+    pub fn take_ready(&mut self) -> Option<AssembledFrame> {
+        // Prefer the newest complete independent recovery frame (IDR or LTR-refresh) if present.
+        let latest_indep = self
+            .complete
+            .iter()
+            .rev()
+            .find(|(_, f)| f.meta.is_independent())
+            .map(|(&id, _)| id);
+
+        let chosen_id = if let Some(indep_id) = latest_indep {
+            Some(indep_id)
+        } else if self.needs_recovery {
+            None
+        } else {
+            // Look for the next delta frame whose reference matches `last_released_frame`.
+            self.complete
+                .iter()
+                .find(|(&id, f)| id > self.last_released_frame && f.meta.ref_frame_id == self.last_released_frame)
+                .map(|(&id, _)| id)
+        }?;
+
+        let frame = self.complete.remove(&chosen_id)?;
+        self.last_released_frame = chosen_id;
+        self.needs_recovery = false;
+        self.pending.retain(|&id, _| id > chosen_id);
+        self.complete.retain(|&id, _| id > chosen_id);
+        if self.complete.is_empty() {
+            self.complete_gap_since_us = None;
+            self.last_gap_nack_us = 0;
+        }
+        Some(frame)
+    }
+
+    /// Generates fine-grained per-stripe NACK bitmasks and expires overdue unrecoverable frames.
+    /// Returns `(nacks, needs_recovery_now)`.
+    pub fn collect_nacks_and_expire(&mut self, now_us: u64, rtt_us: u32) -> (Vec<NackEntry>, bool) {
+        let mut nacks = Vec::new();
+        let mut expired_any = false;
+        let highest_seen = self
+            .pending
+            .keys()
+            .chain(self.complete.keys())
+            .copied()
+            .max()
+            .unwrap_or(0);
+        // Never NACK faster than 1 full RTT (min 6 ms): sub-RTT NACKs guarantee duplicate storms.
+        let nack_interval_us = (rtt_us as u64).max(6_000).clamp(6_000, 40_000);
+        // Wait at least 2*RTT (clamped 8-35 ms) of silence before assuming tail/unseen stripes dropped,
+        // so normal Wi-Fi aggregation jitter and multi-stripe pacing never trigger premature u64::MAX NACKs.
+        let tail_quiet_us = (rtt_us as u64).saturating_mul(2).clamp(8_000, 35_000);
+        let mut to_remove = Vec::new();
+
+        for (&fid, assembly) in self.pending.iter_mut() {
+            let age = now_us.saturating_sub(assembly.first_arrived_us);
+            let limit = if assembly.meta.is_independent() {
+                (self.frame_deadline_us * 3).max(400_000)
+            } else {
+                self.frame_deadline_us
+            };
+            if age > limit {
+                to_remove.push(fid);
+                continue;
+            }
+            let newer_frame_started = highest_seen > fid;
+            let quiet_us = now_us.saturating_sub(assembly.last_arrived_us);
+            if now_us.saturating_sub(assembly.last_nack_us) < nack_interval_us {
+                continue;
+            }
+            let nack_tail = newer_frame_started || quiet_us >= tail_quiet_us;
+            let highest_arrived_stripe = assembly
+                .stripes
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(idx, s)| s.is_some().then_some(idx))
+                .unwrap_or(0);
+            let mut emitted_for_frame = false;
+            for (s_idx, stripe_opt) in assembly.stripes.iter().enumerate() {
+                let mask = match stripe_opt {
+                    Some(stripe) => stripe.missing_data_mask(nack_tail || s_idx < highest_arrived_stripe),
+                    // Entire stripe missing: NACK only when a later stripe already arrived,
+                    // a newer frame started, or the quiet tail timeout elapsed.
+                    None if s_idx < highest_arrived_stripe || nack_tail => u64::MAX,
+                    None => 0,
+                };
+                if mask != 0 && nacks.len() < 12 {
+                    nacks.push(NackEntry {
+                        frame_id: fid,
+                        stripe_id: s_idx as u8,
+                        missing_mask: mask,
+                    });
+                    emitted_for_frame = true;
+                }
+            }
+            if emitted_for_frame {
+                assembly.last_nack_us = now_us;
+            }
+        }
+
+        for fid in to_remove {
+            self.pending.remove(&fid);
+            self.total_expired += 1;
+            expired_any = true;
+        }
+
+        // Detect completely vanished predecessor frames (e.g. a 1-shard P-frame dropped whole on wire):
+        // newer frames sit in `self.complete`, `self.pending` has no entry for `missing_fid`, so without
+        // explicit gap detection we would neither NACK nor trigger LTR recovery.
+        if !self.needs_recovery && !self.complete.is_empty() {
+            if let Some((&_earliest_id, earliest)) = self.complete.iter().next() {
+                if !earliest.meta.is_independent() && earliest.meta.ref_frame_id > self.last_released_frame {
+                    let missing_fid = self.last_released_frame.saturating_add(1);
+                    if !self.pending.contains_key(&missing_fid) {
+                        let gap_since = *self.complete_gap_since_us.get_or_insert(now_us);
+                        if now_us.saturating_sub(gap_since) > self.frame_deadline_us {
+                            self.complete.clear();
+                            self.complete_gap_since_us = None;
+                            self.last_gap_nack_us = 0;
+                            self.total_expired += 1;
+                            expired_any = true;
+                        } else if now_us.saturating_sub(self.last_gap_nack_us) >= nack_interval_us
+                            && nacks.len() < 12
+                        {
+                            // Request stripe 0 (and stripe 1 if room) for the vanished predecessor.
+                            nacks.push(NackEntry {
+                                frame_id: missing_fid,
+                                stripe_id: 0,
+                                missing_mask: u64::MAX,
+                            });
+                            self.last_gap_nack_us = now_us;
+                        }
+                    }
+                }
+            }
+        } else {
+            self.complete_gap_since_us = None;
+            self.last_gap_nack_us = 0;
+        }
+
+        if expired_any {
+            self.needs_recovery = true;
+        }
+        (nacks, expired_any)
+    }
+
+    pub fn mark_decode_error(&mut self) {
+        self.needs_recovery = true;
+        self.complete.clear();
+        self.complete_gap_since_us = None;
+        self.last_gap_nack_us = 0;
+    }
+
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.complete.clear();
+        self.last_released_frame = 0;
+        self.needs_recovery = true;
+        self.complete_gap_since_us = None;
+        self.last_gap_nack_us = 0;
+    }
+}
+
+/// Sender-side ACK-driven LTR (Long-Term Reference) recovery controller.
+#[derive(Debug, Default)]
+pub struct LtrRecoveryTracker {
+    pub supports_ltr: bool,
+    confirmed_ltr_token: Option<u32>,
+    confirmed_frame_id: u32,
+    pending_tokens: VecDeque<(u32, u32)>, // (frame_id, ltr_token)
+    pending_keyframe: bool,
+    pending_ltr_refresh: bool,
+    last_recovery_sent_frame: u32,
+    pub ltr_recoveries: u64,
+    pub keyframe_recoveries: u64,
+}
+
+impl LtrRecoveryTracker {
+    pub fn new(supports_ltr: bool) -> Self {
+        Self {
+            supports_ltr,
+            pending_keyframe: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn on_frame_encoded(&mut self, frame_id: u32, meta: &VideoFrameMeta) {
+        if (meta.flags & FRAME_FLAG_LTR_MARK) != 0 {
+            self.pending_tokens.push_back((frame_id, meta.ltr_token));
+            while self.pending_tokens.len() > 64 {
+                self.pending_tokens.pop_front();
+            }
+        }
+        if meta.is_key() {
+            self.pending_keyframe = false;
+            self.pending_ltr_refresh = false;
+            self.last_recovery_sent_frame = frame_id;
+            self.keyframe_recoveries += 1;
+        } else if meta.is_ltr_refresh() {
+            self.pending_ltr_refresh = false;
+            self.last_recovery_sent_frame = frame_id;
+            self.ltr_recoveries += 1;
+        }
+    }
+
+    /// Receiver reports that `frame_id` decoded cleanly in hardware, confirming its LTR token.
+    pub fn on_frame_decoded_ack(&mut self, decoded_frame_id: u32, acked_ltr_token: u32) {
+        if decoded_frame_id > self.confirmed_frame_id {
+            self.confirmed_frame_id = decoded_frame_id;
+        }
+        if self.supports_ltr && acked_ltr_token > 0 {
+            if self
+                .pending_tokens
+                .iter()
+                .any(|&(fid, tok)| tok == acked_ltr_token && fid <= decoded_frame_id)
+            {
+                self.confirmed_ltr_token = Some(acked_ltr_token);
+            }
+        }
+    }
+
+    /// Receiver requests recovery due to expired unrecoverable loss or decode error.
+    pub fn on_recovery_request(&mut self, last_good_frame: u32, last_good_ltr: u32, reason: u8) {
+        // Hardware decode error or explicit keyframe request invalidates the receiver DPB
+        // (e.g., VideoToolbox/MF decoder reset), so an LTR-P frame cannot be decoded — force a true IDR!
+        if reason == RECOVERY_KEY_NEEDED || reason == RECOVERY_DECODE_ERR {
+            self.confirmed_ltr_token = None;
+            self.pending_keyframe = true;
+            self.pending_ltr_refresh = false;
+            return;
+        }
+        // Ignore stale wire-expiry requests that predate a recovery frame already sent.
+        if self.last_recovery_sent_frame > last_good_frame {
+            return;
+        }
+        if self.supports_ltr && last_good_ltr > 0 {
+            self.on_frame_decoded_ack(last_good_frame, last_good_ltr);
+        }
+        if self.supports_ltr && self.confirmed_ltr_token.is_some() {
+            self.pending_ltr_refresh = true;
+        } else {
+            self.pending_keyframe = true;
+            self.pending_ltr_refresh = false;
+        }
+    }
+
+    pub fn reset_require_keyframe(&mut self) {
+        self.confirmed_ltr_token = None;
+        self.pending_tokens.clear();
+        self.pending_keyframe = true;
+        self.pending_ltr_refresh = false;
+    }
+
+    pub fn advice(&self) -> (bool, bool, Option<u32>) {
+        (
+            self.pending_keyframe,
+            self.pending_ltr_refresh && self.confirmed_ltr_token.is_some(),
+            self.confirmed_ltr_token,
+        )
+    }
+}
+
+// ── Compact Fixed Binary Input Protocol ──────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactPointerState {
+    pub generation: u32,
+    pub seq: u32,
+    pub x_u16: u16,
+    pub y_u16: u16,
+    pub buttons_mask: u8,
+    pub mods_mask: u8,
+    pub scroll_dx: i16,
+    pub scroll_dy: i16,
+    pub flags: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReliableInputEvent {
+    pub generation: u32,
+    pub seq: u32,
+    pub kind: u8,
+    pub payload: Vec<u8>,
+}
+
+pub const MAX_PIGGYBACK_INPUTS: usize = 8;
+
+/// Sender-side (viewer) compact binary input queue:
+/// - Latest-state overwrite slot for high-rate pointer motion (zero stale move backlog).
+/// - Piggybacked ring buffer of recent unacked reliable events for 0-RTT loss recovery without SCTP HoL.
+pub struct InputSenderQueue {
+    latest_pointer: Option<CompactPointerState>,
+    pointer_dirty: bool,
+    reliable_dirty: bool,
+    next_pointer_seq: u32,
+    next_reliable_seq: u32,
+    acked_reliable_seq: u32,
+    unacked_reliable: VecDeque<ReliableInputEvent>,
+    last_tx_us: u64,
+}
+
+impl Default for InputSenderQueue {
+    fn default() -> Self {
+        Self {
+            latest_pointer: None,
+            pointer_dirty: false,
+            reliable_dirty: false,
+            next_pointer_seq: 0,
+            next_reliable_seq: 0,
+            acked_reliable_seq: 0,
+            unacked_reliable: VecDeque::with_capacity(32),
+            last_tx_us: 0,
+        }
+    }
+}
+
+impl InputSenderQueue {
+    pub fn set_pointer(
+        &mut self,
+        generation: u32,
+        x_u16: u16,
+        y_u16: u16,
+        buttons_mask: u8,
+        mods_mask: u8,
+        scroll_dx: i16,
+        scroll_dy: i16,
+        flags: u8,
+    ) -> u32 {
+        self.next_pointer_seq = self.next_pointer_seq.wrapping_add(1).max(1);
+        self.latest_pointer = Some(CompactPointerState {
+            generation,
+            seq: self.next_pointer_seq,
+            x_u16,
+            y_u16,
+            buttons_mask,
+            mods_mask,
+            scroll_dx,
+            scroll_dy,
+            flags,
+        });
+        self.pointer_dirty = true;
+        self.next_pointer_seq
+    }
+
+    pub fn push_reliable(&mut self, generation: u32, kind: u8, payload: Vec<u8>) -> u32 {
+        self.next_reliable_seq = self.next_reliable_seq.wrapping_add(1).max(1);
+        let seq = self.next_reliable_seq;
+        // Bound queue to 128 events to avoid unbounded growth during total disconnect.
+        while self.unacked_reliable.len() >= 128 {
+            self.unacked_reliable.pop_front();
+        }
+        self.unacked_reliable.push_back(ReliableInputEvent {
+            generation,
+            seq,
+            kind,
+            payload,
+        });
+        self.reliable_dirty = true;
+        seq
+    }
+
+    pub fn on_ack(&mut self, acked_reliable_seq: u32) {
+        if acked_reliable_seq > self.acked_reliable_seq {
+            self.acked_reliable_seq = acked_reliable_seq;
+            while let Some(front) = self.unacked_reliable.front() {
+                if front.seq <= acked_reliable_seq {
+                    self.unacked_reliable.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if self.unacked_reliable.is_empty() {
+                self.reliable_dirty = false;
+            }
+        }
+    }
+
+    pub fn should_transmit(&self, now_us: u64) -> bool {
+        if self.pointer_dirty || self.reliable_dirty {
+            return true;
+        }
+        if !self.unacked_reliable.is_empty() && now_us.saturating_sub(self.last_tx_us) >= 8_000 {
+            return true;
+        }
+        false
+    }
+
+    pub fn has_pending_reliable(&self) -> bool {
+        !self.unacked_reliable.is_empty()
+    }
+
+    /// Encodes a compact binary `PKT_INPUT_BUNDLE` carrying the latest pointer state plus up to 8
+    /// unacked reliable events fitting inside a single UDP datagram.
+    pub fn build_bundle(&mut self, now_us: u64, out: &mut Vec<u8>) -> bool {
+        if !self.pointer_dirty && self.unacked_reliable.is_empty() {
+            return false;
+        }
+        out.clear();
+        let include_pointer = self.latest_pointer.is_some();
+        out.push(if include_pointer { 1 } else { 0 });
+        let count_pos = out.len();
+        out.push(0); // reliable count placeholder
+
+        if let Some(p) = self.latest_pointer {
+            out.extend_from_slice(&p.generation.to_be_bytes());
+            out.extend_from_slice(&p.seq.to_be_bytes());
+            out.extend_from_slice(&p.x_u16.to_be_bytes());
+            out.extend_from_slice(&p.y_u16.to_be_bytes());
+            out.push(p.buttons_mask);
+            out.push(p.mods_mask);
+            out.extend_from_slice(&p.scroll_dx.to_be_bytes());
+            out.extend_from_slice(&p.scroll_dy.to_be_bytes());
+            out.push(p.flags);
+            out.push(0);
+        }
+
+        let mut count = 0u8;
+        for ev in self.unacked_reliable.iter().take(MAX_PIGGYBACK_INPUTS) {
+            let needed = 4 + 4 + 1 + 2 + ev.payload.len();
+            if out.len() + needed > MAX_PLAINTEXT_BYTES {
+                break;
+            }
+            out.extend_from_slice(&ev.generation.to_be_bytes());
+            out.extend_from_slice(&ev.seq.to_be_bytes());
+            out.push(ev.kind);
+            out.extend_from_slice(&(ev.payload.len() as u16).to_be_bytes());
+            out.extend_from_slice(&ev.payload);
+            count += 1;
+        }
+        out[count_pos] = count;
+        self.pointer_dirty = false;
+        self.reliable_dirty = false;
+        self.last_tx_us = now_us;
+        true
+    }
+}
+
+pub struct DecodedInputBundle {
+    pub pointer: Option<CompactPointerState>,
+    pub reliable: Vec<ReliableInputEvent>,
+}
+
+pub fn decode_input_bundle(raw: &[u8]) -> Option<DecodedInputBundle> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let has_pointer = raw[0] != 0;
+    let reliable_count = raw[1] as usize;
+    let mut off = 2usize;
+
+    let pointer = if has_pointer {
+        if off + 20 > raw.len() {
+            return None;
+        }
+        let p = CompactPointerState {
+            generation: u32::from_be_bytes(raw[off..off + 4].try_into().ok()?),
+            seq: u32::from_be_bytes(raw[off + 4..off + 8].try_into().ok()?),
+            x_u16: u16::from_be_bytes(raw[off + 8..off + 10].try_into().ok()?),
+            y_u16: u16::from_be_bytes(raw[off + 10..off + 12].try_into().ok()?),
+            buttons_mask: raw[off + 12],
+            mods_mask: raw[off + 13],
+            scroll_dx: i16::from_be_bytes(raw[off + 14..off + 16].try_into().ok()?),
+            scroll_dy: i16::from_be_bytes(raw[off + 16..off + 18].try_into().ok()?),
+            flags: raw[off + 18],
+        };
+        off += 20;
+        Some(p)
+    } else {
+        None
+    };
+
+    let mut reliable = Vec::with_capacity(reliable_count.min(MAX_PIGGYBACK_INPUTS));
+    for _ in 0..reliable_count {
+        if off + 11 > raw.len() {
+            return None;
+        }
+        let generation = u32::from_be_bytes(raw[off..off + 4].try_into().ok()?);
+        let seq = u32::from_be_bytes(raw[off + 4..off + 8].try_into().ok()?);
+        let kind = raw[off + 8];
+        let len = u16::from_be_bytes(raw[off + 9..off + 11].try_into().ok()?) as usize;
+        off += 11;
+        if off + len > raw.len() {
+            return None;
+        }
+        reliable.push(ReliableInputEvent {
+            generation,
+            seq,
+            kind,
+            payload: raw[off..off + len].to_vec(),
+        });
+        off += len;
+    }
+
+    Some(DecodedInputBundle { pointer, reliable })
+}
+
+/// Receiver-side (host) deduplicator & generation gate for compact binary input bundles.
+#[derive(Default)]
+pub struct InputReceiverGate {
+    active_generation: u32,
+    generation_enforced: bool,
+    highest_pointer_seq: u32,
+    highest_reliable_seq: u32,
+    pending_ooo: BTreeMap<u32, ReliableInputEvent>,
+}
+
+impl InputReceiverGate {
+    pub fn set_generation(&mut self, generation: u32, enforced: bool) {
+        self.active_generation = generation;
+        self.generation_enforced = enforced;
+        self.pending_ooo.clear();
+    }
+
+    fn accepts_generation(&self, gen: u32) -> bool {
+        !self.generation_enforced || gen == self.active_generation
+    }
+
+    pub fn ingest(
+        &mut self,
+        bundle: DecodedInputBundle,
+    ) -> (Option<CompactPointerState>, Vec<ReliableInputEvent>, u32, u32) {
+        let mut out_pointer = None;
+        if let Some(p) = bundle.pointer {
+            if p.seq > self.highest_pointer_seq && self.accepts_generation(p.generation) {
+                self.highest_pointer_seq = p.seq;
+                out_pointer = Some(p);
+            }
+        }
+
+        let mut out_reliable = Vec::new();
+        for ev in bundle.reliable {
+            if ev.seq <= self.highest_reliable_seq {
+                continue;
+            }
+            if ev.seq == self.highest_reliable_seq + 1 {
+                self.highest_reliable_seq = ev.seq;
+                if self.accepts_generation(ev.generation) {
+                    out_reliable.push(ev);
+                }
+                while let Some(next) = self.pending_ooo.remove(&(self.highest_reliable_seq + 1)) {
+                    self.highest_reliable_seq = next.seq;
+                    if self.accepts_generation(next.generation) {
+                        out_reliable.push(next);
+                    }
+                }
+            } else {
+                if self.pending_ooo.len() >= 32 {
+                    // Sender overflowed and dropped an ancient unacked seq; skip across the gap
+                    // to the lowest buffered event rather than permanently stalling all future input.
+                    if let Some((&lowest_seq, _)) = self.pending_ooo.iter().next() {
+                        if let Some(first) = self.pending_ooo.remove(&lowest_seq) {
+                            self.highest_reliable_seq = first.seq;
+                            if self.accepts_generation(first.generation) {
+                                out_reliable.push(first);
+                            }
+                            while let Some(next) =
+                                self.pending_ooo.remove(&(self.highest_reliable_seq + 1))
+                            {
+                                self.highest_reliable_seq = next.seq;
+                                if self.accepts_generation(next.generation) {
+                                    out_reliable.push(next);
+                                }
+                            }
+                        }
+                    }
+                }
+                if ev.seq == self.highest_reliable_seq + 1 {
+                    self.highest_reliable_seq = ev.seq;
+                    if self.accepts_generation(ev.generation) {
+                        out_reliable.push(ev);
+                    }
+                } else if ev.seq > self.highest_reliable_seq + 1 && self.pending_ooo.len() < 32 {
+                    self.pending_ooo.entry(ev.seq).or_insert(ev);
+                }
+            }
+        }
+
+        (
+            out_pointer,
+            out_reliable,
+            self.highest_reliable_seq,
+            self.highest_pointer_seq,
+        )
+    }
+}
+
+// ── Feedback, Recovery & Control Serialization ───────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct FeedbackWire {
+    pub echoed_send_us: u64,
+    pub recv_now_us: u64,
+    pub highest_pkt_seq: u64,
+    pub acked_bytes_total: u64,
+    pub lost_packets: u32,
+    pub received_packets: u32,
+    pub last_decoded_frame: u32,
+    pub last_acked_ltr_token: u32,
+    pub nacks: Vec<NackEntry>,
+}
+
+impl FeedbackWire {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(&self.echoed_send_us.to_be_bytes());
+        out.extend_from_slice(&self.recv_now_us.to_be_bytes());
+        out.extend_from_slice(&self.highest_pkt_seq.to_be_bytes());
+        out.extend_from_slice(&self.acked_bytes_total.to_be_bytes());
+        out.extend_from_slice(&self.lost_packets.to_be_bytes());
+        out.extend_from_slice(&self.received_packets.to_be_bytes());
+        out.extend_from_slice(&self.last_decoded_frame.to_be_bytes());
+        out.extend_from_slice(&self.last_acked_ltr_token.to_be_bytes());
+        let count = self.nacks.len().min(16) as u8;
+        out.push(count);
+        for n in self.nacks.iter().take(count as usize) {
+            out.extend_from_slice(&n.frame_id.to_be_bytes());
+            out.push(n.stripe_id);
+            out.extend_from_slice(&n.missing_mask.to_be_bytes());
+        }
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 49 {
+            return None;
+        }
+        let echoed_send_us = u64::from_be_bytes(raw[0..8].try_into().ok()?);
+        let recv_now_us = u64::from_be_bytes(raw[8..16].try_into().ok()?);
+        let highest_pkt_seq = u64::from_be_bytes(raw[16..24].try_into().ok()?);
+        let acked_bytes_total = u64::from_be_bytes(raw[24..32].try_into().ok()?);
+        let lost_packets = u32::from_be_bytes(raw[32..36].try_into().ok()?);
+        let received_packets = u32::from_be_bytes(raw[36..40].try_into().ok()?);
+        let last_decoded_frame = u32::from_be_bytes(raw[40..44].try_into().ok()?);
+        let last_acked_ltr_token = u32::from_be_bytes(raw[44..48].try_into().ok()?);
+        let count = raw[48] as usize;
+        if raw.len() < 49 + count * 13 {
+            return None;
+        }
+        let mut nacks = Vec::with_capacity(count);
+        let mut off = 49;
+        for _ in 0..count {
+            let frame_id = u32::from_be_bytes(raw[off..off + 4].try_into().ok()?);
+            let stripe_id = raw[off + 4];
+            let missing_mask = u64::from_be_bytes(raw[off + 5..off + 13].try_into().ok()?);
+            nacks.push(NackEntry {
+                frame_id,
+                stripe_id,
+                missing_mask,
+            });
+            off += 13;
+        }
+        Some(Self {
+            echoed_send_us,
+            recv_now_us,
+            highest_pkt_seq,
+            acked_bytes_total,
+            lost_packets,
+            received_packets,
+            last_decoded_frame,
+            last_acked_ltr_token,
+            nacks,
+        })
+    }
+}
+
+// ── Zero-Dependency Offer / Answer Signaling JSON ────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct NativeOfferTicket {
+    pub version: u8,
+    pub session_id: u32,
+    pub endpoints: Vec<String>,
+    pub sign_key: [u8; 32],
+    pub box_key: [u8; 32],
+    pub ephemeral_key: [u8; 32],
+    pub timestamp_ms: u64,
+    pub signature: [u8; 64],
+    pub supports_hevc: bool,
+    pub supports_yuv444: bool,
+    pub supports_ltr: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeAnswerTicket {
+    pub version: u8,
+    pub session_id: u32,
+    pub endpoints: Vec<String>,
+    pub sign_key: [u8; 32],
+    pub box_key: [u8; 32],
+    pub ephemeral_key: [u8; 32],
+    pub signature: [u8; 64],
+    pub supports_hevc: bool,
+    pub supports_yuv444: bool,
+    pub supports_ltr: bool,
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(esc) = chars.next() {
+                out.push(esc);
+            }
+        } else if c == '"' {
+            return Some(out);
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
+fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn extract_json_str_array(json: &str, key: &str) -> Option<Vec<String>> {
+    let needle = format!("\"{key}\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('[')?;
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let bytes = rest.as_bytes();
+    while i < bytes.len() {
+        match bytes[i] {
+            b']' => return Some(out),
+            b'"' => {
+                i += 1;
+                let mut item = String::new();
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        item.push(bytes[i + 1] as char);
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        item.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+                if !item.is_empty() && out.len() < 16 {
+                    out.push(item);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+impl NativeOfferTicket {
+    pub fn to_json(&self) -> String {
+        let eps: Vec<String> = self
+            .endpoints
+            .iter()
+            .map(|e| format!("\"{}\"", json_escape(e)))
+            .collect();
+        format!(
+            "{{\"v\":{},\"sessionId\":{},\"endpoints\":[{}],\"signKey\":\"{}\",\"boxKey\":\"{}\",\"ephemeralKey\":\"{}\",\"timestampMs\":{},\"signature\":\"{}\",\"hevc\":{},\"yuv444\":{},\"ltr\":{}}}",
+            self.version,
+            self.session_id,
+            eps.join(","),
+            b64u_encode(&self.sign_key),
+            b64u_encode(&self.box_key),
+            b64u_encode(&self.ephemeral_key),
+            self.timestamp_ms,
+            b64u_encode(&self.signature),
+            self.supports_hevc,
+            self.supports_yuv444,
+            self.supports_ltr,
+        )
+    }
+
+    pub fn from_json(json: &str) -> Option<Self> {
+        Some(Self {
+            version: extract_json_u64(json, "v")? as u8,
+            session_id: extract_json_u64(json, "sessionId")? as u32,
+            endpoints: extract_json_str_array(json, "endpoints")?,
+            sign_key: b64u_decode_32(&extract_json_str(json, "signKey")?).ok()?,
+            box_key: b64u_decode_32(&extract_json_str(json, "boxKey")?).ok()?,
+            ephemeral_key: b64u_decode_32(&extract_json_str(json, "ephemeralKey")?).ok()?,
+            timestamp_ms: extract_json_u64(json, "timestampMs")?,
+            signature: b64u_decode_64(&extract_json_str(json, "signature")?).ok()?,
+            supports_hevc: extract_json_bool(json, "hevc").unwrap_or(false),
+            supports_yuv444: extract_json_bool(json, "yuv444").unwrap_or(false),
+            supports_ltr: extract_json_bool(json, "ltr").unwrap_or(false),
+        })
+    }
+}
+
+impl NativeAnswerTicket {
+    pub fn to_json(&self) -> String {
+        let eps: Vec<String> = self
+            .endpoints
+            .iter()
+            .map(|e| format!("\"{}\"", json_escape(e)))
+            .collect();
+        format!(
+            "{{\"v\":{},\"sessionId\":{},\"endpoints\":[{}],\"signKey\":\"{}\",\"boxKey\":\"{}\",\"ephemeralKey\":\"{}\",\"signature\":\"{}\",\"hevc\":{},\"yuv444\":{},\"ltr\":{}}}",
+            self.version,
+            self.session_id,
+            eps.join(","),
+            b64u_encode(&self.sign_key),
+            b64u_encode(&self.box_key),
+            b64u_encode(&self.ephemeral_key),
+            b64u_encode(&self.signature),
+            self.supports_hevc,
+            self.supports_yuv444,
+            self.supports_ltr,
+        )
+    }
+
+    pub fn from_json(json: &str) -> Option<Self> {
+        Some(Self {
+            version: extract_json_u64(json, "v")? as u8,
+            session_id: extract_json_u64(json, "sessionId")? as u32,
+            endpoints: extract_json_str_array(json, "endpoints")?,
+            sign_key: b64u_decode_32(&extract_json_str(json, "signKey")?).ok()?,
+            box_key: b64u_decode_32(&extract_json_str(json, "boxKey")?).ok()?,
+            ephemeral_key: b64u_decode_32(&extract_json_str(json, "ephemeralKey")?).ok()?,
+            signature: b64u_decode_64(&extract_json_str(json, "signature")?).ok()?,
+            supports_hevc: extract_json_bool(json, "hevc").unwrap_or(false),
+            supports_yuv444: extract_json_bool(json, "yuv444").unwrap_or(false),
+            supports_ltr: extract_json_bool(json, "ltr").unwrap_or(false),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_350kb_keyframe_fragments_across_multiple_fec_stripes_and_recovers_drops() {
+        // 350 KB realistic dense-text desktop keyframe (exceeds single 64-shard stripe).
+        let payload: Vec<u8> = (0..350_123usize)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        let meta = VideoFrameMeta {
+            frame_id: 1,
+            ref_frame_id: 0,
+            ltr_token: 77,
+            captured_us: 1_000_000,
+            width: 2560,
+            height: 1440,
+            codec: 2,
+            chroma: 1,
+            flags: FRAME_FLAG_KEY | FRAME_FLAG_LTR_MARK | FRAME_FLAG_YUV444,
+            dirty_pct: 100,
+        };
+        let shards = fragment_video_frame(meta, &payload, 1_000_500, |_| 4).unwrap();
+        assert!(shards[0].total_stripes >= 5);
+
+        let mut reassembler = FrameReassembler::new(200);
+        let mut wire = Vec::new();
+        let mut assembled = None;
+        for (idx, shard) in shards.iter().enumerate() {
+            // Drop 3 data shards in every stripe (well within 4 parity shards!).
+            if shard.shard_in_stripe < 3 {
+                continue;
+            }
+            shard.encode(&mut wire);
+            let decoded = VideoShard::decode(&wire).unwrap();
+            if let Some(frame) = reassembler.on_shard(decoded, 1_001_000 + idx as u64) {
+                assembled = Some(frame);
+            }
+        }
+        let frame = assembled.expect("multi-stripe RS-FEC should recover all drops");
+        assert_eq!(frame.data, payload);
+        assert_eq!(frame.meta.ltr_token, 77);
+        assert!(frame.fec_recovered_shards >= 15);
+    }
+
+    #[test]
+    fn compact_binary_input_overwrites_stale_pointer_and_piggybacks_reliable_events() {
+        let mut tx = InputSenderQueue::default();
+        let mut rx = InputReceiverGate::default();
+        rx.set_generation(3, true);
+
+        // High-rate pointer moves overwrite older state in a single slot.
+        tx.set_pointer(3, 100, 200, 0, 0, 0, 0, 1);
+        tx.set_pointer(3, 400, 500, 0, 0, 0, 0, 1);
+        tx.set_pointer(3, 900, 950, 0, 0, 0, 0, 1);
+
+        // Two reliable clicks/keys queued.
+        let s1 = tx.push_reliable(3, 1, vec![1, 1, 0]);
+        let s2 = tx.push_reliable(3, 5, b"KeyA".to_vec());
+        assert_eq!(s1, 1);
+        assert_eq!(s2, 2);
+
+        // First bundle is DROPPED by simulated network!
+        let mut dropped = Vec::new();
+        assert!(tx.build_bundle(10_000, &mut dropped));
+
+        // Next mouse move arrives 4ms later — bundle piggybacks BOTH unacked reliable events!
+        tx.set_pointer(3, 910, 960, 0, 0, 0, 0, 1);
+        let mut second = Vec::new();
+        assert!(tx.build_bundle(14_000, &mut second));
+
+        let parsed = decode_input_bundle(&second).unwrap();
+        let (ptr, rel, ack_rel, ack_ptr) = rx.ingest(parsed);
+        assert_eq!(ptr.unwrap().x_u16, 910);
+        assert_eq!(ack_ptr, 4);
+        assert_eq!(ack_rel, 2);
+        assert_eq!(rel.len(), 2);
+        assert_eq!(rel[0].seq, 1);
+        assert_eq!(rel[1].seq, 2);
+        assert_eq!(rel[1].payload, b"KeyA");
+
+        // Duplicate delivery of the same bundle must NOT re-execute reliable events!
+        let dup = decode_input_bundle(&second).unwrap();
+        let (ptr2, rel2, _, _) = rx.ingest(dup);
+        assert!(ptr2.is_none());
+        assert!(rel2.is_empty());
+
+        // Ack clears sender queue.
+        tx.on_ack(ack_rel);
+        assert!(!tx.has_pending_reliable());
+    }
+
+    #[test]
+    fn ltr_recovery_prefers_small_ltr_refresh_over_idr_when_token_acked() {
+        let mut ltr = LtrRecoveryTracker::new(true);
+        let key_meta = VideoFrameMeta {
+            frame_id: 1,
+            ref_frame_id: 0,
+            ltr_token: 1001,
+            captured_us: 0,
+            width: 1920,
+            height: 1080,
+            codec: 2,
+            chroma: 1,
+            flags: FRAME_FLAG_KEY | FRAME_FLAG_LTR_MARK,
+            dirty_pct: 100,
+        };
+        ltr.on_frame_encoded(1, &key_meta);
+        ltr.on_frame_decoded_ack(1, 1001);
+
+        // Packet loss on frame 5 triggers recovery request!
+        ltr.on_recovery_request(1, 1001, RECOVERY_EXPIRED);
+        let (need_key, need_ltr, token) = ltr.advice();
+        assert!(!need_key, "should NOT force giant IDR when LTR token is acked");
+        assert!(need_ltr);
+        assert_eq!(token, Some(1001));
+
+        // Reset (e.g. display switch) clears LTR and requires full IDR.
+        ltr.reset_require_keyframe();
+        let (need_key2, need_ltr2, token2) = ltr.advice();
+        assert!(need_key2);
+        assert!(!need_ltr2);
+        assert!(token2.is_none());
+    }
+
+    #[test]
+    fn decode_error_forces_full_idr_while_wire_expiry_uses_ltr_refresh() {
+        let mut ltr = LtrRecoveryTracker::new(true);
+        let key_meta = VideoFrameMeta {
+            frame_id: 1,
+            ref_frame_id: 0,
+            ltr_token: 77,
+            captured_us: 0,
+            width: 1920,
+            height: 1080,
+            codec: 2,
+            chroma: 0,
+            flags: FRAME_FLAG_KEY | FRAME_FLAG_LTR_MARK,
+            dirty_pct: 100,
+        };
+        ltr.on_frame_encoded(1, &key_meta);
+        ltr.on_frame_decoded_ack(1, 77);
+
+        // Wire expiry leaves decoder DPB intact -> small LTR-P refresh.
+        ltr.on_recovery_request(1, 77, RECOVERY_EXPIRED);
+        assert_eq!(ltr.advice(), (false, true, Some(77)));
+
+        // Hardware decode error wipes decoder DPB -> MUST force full IDR and clear confirmed LTR!
+        ltr.on_recovery_request(1, 77, RECOVERY_DECODE_ERR);
+        assert_eq!(ltr.advice(), (true, false, None));
+    }
+
+    #[test]
+    fn whole_dropped_small_p_frame_triggers_nack_and_expires_without_freezing() {
+        let mut reassembler = FrameReassembler::new(80);
+        let make_meta = |fid: u32, ref_id: u32, flags: u8| VideoFrameMeta {
+            frame_id: fid,
+            ref_frame_id: ref_id,
+            ltr_token: 0,
+            captured_us: fid as u64 * 16_000,
+            width: 1920,
+            height: 1080,
+            codec: 2,
+            chroma: 0,
+            flags,
+            dirty_pct: 10,
+        };
+
+        // Frame 1 (IDR) arrives and is released.
+        let s1 = fragment_video_frame(make_meta(1, 0, FRAME_FLAG_KEY), &[1u8; 400], 1_000, |_| 0).unwrap();
+        assert_eq!(reassembler.on_shard(s1[0].clone(), 1_000).unwrap().meta.frame_id, 1);
+
+        // Frame 2 (1-shard P-frame) is COMPLETELY DROPPED on the wire!
+        // Frame 3 (ref=2) arrives cleanly and waits in `complete`.
+        let s3 = fragment_video_frame(make_meta(3, 2, 0), &[3u8; 400], 17_000, |_| 0).unwrap();
+        assert!(reassembler.on_shard(s3[0].clone(), 17_000).is_none());
+
+        // Immediately emits NACK for vanished frame 2 stripe 0!
+        let (nacks, expired) = reassembler.collect_nacks_and_expire(25_000, 2_000);
+        assert!(!expired);
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].frame_id, 2);
+        assert_eq!(nacks[0].stripe_id, 0);
+        assert_eq!(nacks[0].missing_mask, u64::MAX);
+
+        // If frame 2 never arrives past deadline, gap expires and triggers LTR recovery instead of wedging forever!
+        let (_nacks2, expired2) = reassembler.collect_nacks_and_expire(120_000, 2_000);
+        assert!(expired2, "vanished predecessor must expire and request recovery");
+        assert!(reassembler.complete.is_empty(), "complete queue must not leak");
+    }
+
+    #[test]
+    fn missing_entire_stripe_in_multistripe_frame_emits_nack() {
+        let mut reassembler = FrameReassembler::new(200);
+        let payload = vec![0x5a; 160_000]; // Spans multiple stripes (> 64 * 1160 bytes)
+        let meta = VideoFrameMeta {
+            frame_id: 1,
+            ref_frame_id: 0,
+            ltr_token: 0,
+            captured_us: 1_000,
+            width: 3840,
+            height: 2160,
+            codec: 2,
+            chroma: 0,
+            flags: FRAME_FLAG_KEY,
+            dirty_pct: 100,
+        };
+        let shards = fragment_video_frame(meta, &payload, 1_000, |_| 0).unwrap();
+        assert!(shards[0].total_stripes >= 2);
+
+        // Feed only stripe 0 shards; drop EVERY shard of stripe 1!
+        for sh in shards {
+            if sh.stripe_id == 0 {
+                assert!(reassembler.on_shard(sh, 1_000).is_none());
+            }
+        }
+        let (nacks, expired) = reassembler.collect_nacks_and_expire(10_000, 2_000);
+        assert!(!expired);
+        assert!(
+            nacks.iter().any(|n| n.frame_id == 1 && n.stripe_id == 1 && n.missing_mask == u64::MAX),
+            "entire missing stripe 1 must be NACKed, got: {nacks:?}"
+        );
+    }
+
+    #[test]
+    fn push_reliable_transmits_immediately_and_receiver_recovers_from_gap_overflow() {
+        let mut tx = InputSenderQueue::default();
+        let mut buf = Vec::new();
+        tx.set_pointer(1, 100, 100, 0, 0, 0, 0, 1);
+        assert!(tx.build_bundle(10_000, &mut buf));
+
+        // Click arrives just 500 us after mouse move: MUST transmit immediately, NOT wait 8ms!
+        tx.push_reliable(1, 1, vec![1, 1, 0]);
+        assert!(tx.should_transmit(10_500), "reliable input must not suffer 8ms stall");
+
+        // Receiver gap overflow recovery: seq 1 is lost forever; seqs 2..36 arrive.
+        let mut rx = InputReceiverGate::default();
+        let mut delivered = 0usize;
+        for seq in 2..=36u32 {
+            let bundle = DecodedInputBundle {
+                pointer: None,
+                reliable: vec![ReliableInputEvent {
+                    generation: 1,
+                    seq,
+                    kind: 5,
+                    payload: vec![b'A'],
+                }],
+            };
+            let (_, rel, _, _) = rx.ingest(bundle);
+            delivered += rel.len();
+        }
+        assert!(delivered > 0, "receiver must skip permanent overflow gap instead of wedging");
+    }
+
+    #[test]
+    fn fragmentation_boundary_sizes_roundtrip_exactly() {
+        let sizes = [
+            1usize,
+            2,
+            SHARD_DATA_CHUNK - 1,
+            SHARD_DATA_CHUNK,
+            SHARD_DATA_CHUNK + 1,
+            64 * SHARD_DATA_CHUNK - 1,
+            64 * SHARD_DATA_CHUNK,
+            64 * SHARD_DATA_CHUNK + 1,
+        ];
+        for (idx, &size) in sizes.iter().enumerate() {
+            let payload: Vec<u8> = (0..size).map(|i| ((i * 251 + idx) & 0xff) as u8).collect();
+            let meta = VideoFrameMeta {
+                frame_id: (idx + 1) as u32,
+                ref_frame_id: 0,
+                ltr_token: 0,
+                captured_us: 1000,
+                width: 1920,
+                height: 1080,
+                codec: 2,
+                chroma: 0,
+                flags: FRAME_FLAG_KEY,
+                dirty_pct: 50,
+            };
+            let shards = fragment_video_frame(meta, &payload, 2000, |_| 2).unwrap();
+            let mut reassembler = FrameReassembler::new(200);
+            let mut got = None;
+            let mut wire = Vec::new();
+            for sh in shards {
+                // Drop shard 0 in every stripe to exercise FEC at every boundary size!
+                if sh.shard_in_stripe == 0 && sh.stripe_parity_shards >= 1 {
+                    continue;
+                }
+                sh.encode(&mut wire);
+                let dec = VideoShard::decode(&wire).unwrap();
+                if let Some(f) = reassembler.on_shard(dec, 2100) {
+                    got = Some(f);
+                }
+            }
+            let frame = got.expect("boundary frame must reassemble");
+            assert_eq!(frame.data.len(), size, "length mismatch for size={size}");
+            assert_eq!(frame.data, payload, "content mismatch for size={size}");
+        }
+
+        // Empty and >MAX_FRAME_BYTES must be rejected cleanly.
+        let meta = VideoFrameMeta {
+            frame_id: 1,
+            ref_frame_id: 0,
+            ltr_token: 0,
+            captured_us: 0,
+            width: 1920,
+            height: 1080,
+            codec: 1,
+            chroma: 0,
+            flags: FRAME_FLAG_KEY,
+            dirty_pct: 0,
+        };
+        assert!(fragment_video_frame(meta, &[], 0, |_| 0).is_none());
+        let huge = vec![0u8; MAX_FRAME_BYTES + 1];
+        assert!(fragment_video_frame(meta, &huge, 0, |_| 0).is_none());
+    }
+}

@@ -199,6 +199,10 @@ export function videoMatch(asked: string | null): ScreenMatch | undefined {
 export function videoMaxFps(asked: string | null): number | undefined {
   return asked === "30" || asked === "60" || asked === "120" ? Number(asked) : undefined;
 }
+/** Chroma subsampling request for direct native UDP sessions. */
+export function videoChroma(asked: string | null): "auto" | "444" | "420" | undefined {
+  return asked === "444" || asked === "420" || asked === "auto" ? asked : undefined;
+}
 // A 5K display's 5120 would be past what the encoder and a phone's decoder carry at 60 frames.
 const VIDEO_WIDEST = 3840;
 
@@ -226,13 +230,27 @@ function withCandidateAddress(sdp: string, address: string): string {
  * Avahi where it is installed), so it does it here, before the candidate reaches the app. An
  * address that doesn't resolve is passed on as it came: the app will do no worse with it.
  */
-export async function resolvedCandidate(sdp: string, resolve: (name: string) => Promise<string> = mdns): Promise<string> {
+export async function resolvedCandidate(
+  sdp: string,
+  resolve: (name: string) => Promise<string> = mdns,
+  timeoutMs = 400,
+): Promise<string> {
   const address = candidateAddress(sdp);
   if (!address?.toLowerCase().endsWith(".local")) return sdp;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return withCandidateAddress(sdp, await resolve(address));
+    const resolved = await Promise.race([
+      resolve(address),
+      new Promise<undefined>((done) => {
+        timer = setTimeout(() => done(undefined), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+    return resolved ? withCandidateAddress(sdp, resolved) : sdp;
   } catch {
     return sdp;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -314,6 +332,7 @@ export class ScreenShare {
   private listening?: Promise<number>;
   private tokens: string[] = [];
   private displays: Capturable[] = [];
+  private displaysListedAt = 0;
   private readonly captures = new Set<ChildProcess>();
   /**
    * The capture that has the screen. The system gives it to one at a time, and
@@ -422,7 +441,8 @@ export class ScreenShare {
     try {
       return await Promise.race([
         Promise.resolve(this.relayServers()),
-        new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), 1500); }),
+        // Cached credentials resolve in 0 ms; cap cold fetches so a sluggish gateway never stalls LAN startup.
+        new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), 350); }),
       ]);
     } catch {
       return undefined;
@@ -438,13 +458,14 @@ export class ScreenShare {
 
 
   async start(): Promise<{ port: number; token: string; displays: Display[] }> {
-    const displays = (this.displays = await this.listDisplays());
+    const [displays, port] = await Promise.all([this.listDisplays(), this.listen()]);
+    this.displays = displays;
+    this.displaysListedAt = displays.length ? Date.now() : 0;
     if (!displays.length) throw RpcError.app("not_supported", "没有找到可以捕获的屏幕");
     // A fresh token per start; only the last few keep working, so devices starting
     // at the same time (the phone and a desktop) don't lock each other out.
     const token = randomBytes(24).toString("base64url");
     this.tokens = [token, ...this.tokens].slice(0, RECENT_TOKENS);
-    const port = await this.listen();
     return { port, token, displays: displays.map(({ index, name }) => ({ index, name })) };
   }
 
@@ -522,7 +543,10 @@ export class ScreenShare {
       const turn = url.searchParams.get("turn") === "1";
       const match = videoMatch(url.searchParams.get("match"));
       const audio = url.searchParams.get("audio") === "1";
-      sockets.handleUpgrade(request, socket, head, (ws) => this.stream(ws, Number(url.searchParams.get("display") ?? NaN), relayed, video, width, maxFps, diagnostics, codec, turn, match, audio));
+      const control = url.searchParams.get("control") === "1";
+      const nativeTransport = url.searchParams.get("transport") === "native";
+      const chroma = videoChroma(url.searchParams.get("chroma"));
+      sockets.handleUpgrade(request, socket, head, (ws) => this.stream(ws, Number(url.searchParams.get("display") ?? NaN), relayed, video, width, maxFps, diagnostics, codec, turn, match, audio, control, nativeTransport, chroma));
     });
     this.server = server;
     return new Promise((resolve, reject) => {
@@ -752,6 +776,185 @@ export class ScreenShare {
   }
 
   /**
+   * Offers a direct Rust UDP screen session (`native.open` / `native.offer` / `native.answer`)
+   * when both viewer (`?transport=native`) and helper (`status.nativeTransport === true`) support it.
+   * Returns `undefined` when unavailable so the caller immediately proceeds with WebRTC `offerVideo`.
+   */
+  private async offerNativeVideo(
+    screen: number,
+    maxWidth: number | undefined,
+    maxFps: number | undefined,
+    diagnostics: boolean,
+    codec: "hevc" | undefined,
+    chroma: "auto" | "444" | "420" | undefined,
+    viewer: VideoViewer,
+  ): Promise<ScreenVideoSession | "refused" | undefined> {
+    if (process.env.LINKSHELL_SCREEN_VIDEO === "off" || process.env.LINKSHELL_NATIVE_TRANSPORT === "off") return undefined;
+
+    const fps = Number(process.env.LINKSHELL_SCREEN_FPS);
+    const offerPayload = {
+      screen,
+      ...(fps >= 1 && fps <= 120 ? { fps } : {}),
+      ...(maxWidth ? { maxWidth } : {}),
+      ...(maxFps ? { maxFps } : {}),
+      ...(codec ? { codec } : {}),
+      ...(chroma ? { chroma } : {}),
+      ...(viewer.match ? { match: viewer.match } : {}),
+      ...(viewer.audio ? { audio: true } : {}),
+    };
+
+    if (process.platform === "win32") {
+      const nativeEngine = windowsMediaEngine(this.log);
+      if (!nativeEngine || typeof nativeEngine.offerNativeVideo !== "function") return undefined;
+      const status = await nativeEngine.status().catch(() => undefined);
+      if (!status?.video || !status.nativeTransport) return undefined;
+      if (viewer.closed()) return "refused";
+      viewer.claim();
+      this.video?.taken();
+      const holder = this.holder;
+      if (holder) {
+        this.holder = undefined;
+        holder.end();
+        holder.on.exit(SCREEN_TAKEN);
+        await captureReleased(holder);
+      }
+      if (viewer.closed()) return "refused";
+      const id = `win-native-${randomBytes(6).toString("hex")}`;
+      const mine = {
+        id,
+        taken: () => {
+          if (this.video === mine) this.video = undefined;
+          nativeEngine.endNativeVideo(id);
+          viewer.refuse(SCREEN_TAKEN);
+        },
+      };
+      this.video = mine;
+      let everConnected = false;
+      let lastStats = 0;
+      await nativeEngine.offerNativeVideo(id, offerPayload, (message) => {
+        if (this.video !== mine) return;
+        const kind = String(message.t);
+        if (kind === "gone") {
+          this.log("[screen] Windows native UDP transport ended: LinkShell.Media exited");
+          viewer.lost();
+        } else if (kind === "native.state") {
+          const st = String(message.state ?? "");
+          if (st === "connected") {
+            everConnected = true;
+            this.log("[screen] Windows native Rust UDP screen transport connected");
+          }
+          if (st === "failed" && !everConnected) {
+            viewer.tell({ native: { t: "off", reason: typeof message.reason === "string" ? message.reason : "native_failed" } });
+            return;
+          }
+          if (st === "failed" || st === "disconnected") {
+            viewer.lost();
+            return;
+          }
+          const { v: _viewer, t: _kind, ...rest } = message;
+          viewer.tell({ native: { ...rest, t: "state" } });
+        } else if (kind === "native.offer" || (kind === "native.stats" && diagnostics && Date.now() - lastStats >= 5000)) {
+          if (kind === "native.stats") lastStats = Date.now();
+          const { v: _viewer, t: _kind, ...rest } = message;
+          viewer.tell({ native: { ...rest, t: kind.slice("native.".length) } });
+        }
+      });
+      if (viewer.closed() || this.video !== mine) {
+        nativeEngine.endNativeVideo(id);
+        if (this.video === mine) this.video = undefined;
+        return "refused";
+      }
+      return {
+        id,
+        native: true,
+        reconfigure: status.videoReconfigure === true,
+        keys: status.keys === true,
+        configure: (configuration) => nativeEngine.configureNativeVideo(id, configuration),
+        signal: (message) => nativeEngine.signal(id, message),
+        setAudio: (enabled) => nativeEngine.setNativeAudio(id, enabled),
+        end: () => nativeEngine.endNativeVideo(id),
+      };
+    }
+
+    if (process.platform !== "darwin") return undefined;
+    const app = inputApp(this.log);
+    if (!app || typeof app.offerNativeVideo !== "function") return undefined;
+    const status = await app.access(8000, { cachedMs: 5000 });
+    if (!status.video || !status.nativeTransport) return undefined;
+    if (!status.recording) {
+      void app.ask().catch(() => {});
+      viewer.refuse(notAllowed(status.app));
+      return "refused";
+    }
+    if (viewer.closed()) return "refused";
+    viewer.claim();
+    this.video?.taken();
+    const holder = this.holder;
+    if (holder) {
+      holder.end();
+      holder.on.exit(SCREEN_TAKEN);
+      await captureReleased(holder);
+      if (this.holder === holder) this.holder = undefined;
+    }
+    if (viewer.closed()) return "refused";
+    const id = `native-${randomBytes(6).toString("hex")}`;
+    const mine = {
+      id,
+      taken: () => {
+        if (this.video === mine) this.video = undefined;
+        app.endNativeVideo(id);
+        viewer.refuse(SCREEN_TAKEN);
+      },
+    };
+    this.video = mine;
+    let everConnected = false;
+    let lastStats = 0;
+    await app.offerNativeVideo(id, offerPayload, (message) => {
+      if (this.video !== mine) return;
+      const kind = String(message.t);
+      if (kind === "gone") {
+        this.log("[screen] macOS native UDP transport ended: LinkShell.app went");
+        viewer.lost();
+      } else if (kind === "native.state") {
+        const st = String(message.state ?? "");
+        if (st === "connected") {
+          everConnected = true;
+          this.log("[screen] macOS native Rust UDP screen transport connected");
+        }
+        if (st === "failed" && !everConnected) {
+          viewer.tell({ native: { t: "off", reason: typeof message.reason === "string" ? message.reason : "native_failed" } });
+          return;
+        }
+        if (st === "failed" || st === "disconnected") {
+          viewer.lost();
+          return;
+        }
+        const { v: _viewer, t: _kind, ...rest } = message;
+        viewer.tell({ native: { ...rest, t: "state" } });
+      } else if (kind === "native.offer" || (kind === "native.stats" && diagnostics && Date.now() - lastStats >= 5000)) {
+        if (kind === "native.stats") lastStats = Date.now();
+        const { v: _viewer, t: _kind, ...rest } = message;
+        viewer.tell({ native: { ...rest, t: kind.slice("native.".length) } });
+      }
+    });
+    if (viewer.closed() || this.video !== mine) {
+      app.endNativeVideo(id);
+      if (this.video === mine) this.video = undefined;
+      return "refused";
+    }
+    return {
+      id,
+      native: true,
+      reconfigure: status.videoReconfigure === true,
+      keys: status.keys === true,
+      configure: (configuration) => app.configureNativeVideo(id, configuration),
+      signal: (message) => app.signal(id, message),
+      setAudio: (enabled) => app.setNativeAudio(id, enabled),
+      end: () => app.endNativeVideo(id),
+    };
+  }
+
+  /**
    * Has the app offer the screen to this viewer as a video track. False when it can't (no app, an
    * app without the media engine): the picture then goes down the socket.
    */
@@ -759,12 +962,12 @@ export class ScreenShare {
     if (process.platform === "win32" && process.env.LINKSHELL_SCREEN_VIDEO !== "off") {
       const nativeEngine = windowsMediaEngine(this.log);
       if (nativeEngine) {
+        const lending = turn ? this.lendRelay() : undefined;
         const status = await nativeEngine.status().catch((error: unknown) => {
           this.log(`[screen] native Windows media engine unavailable: ${String(error)}`);
           return undefined;
         });
         if (status?.video) {
-          const lending = turn ? this.lendRelay() : undefined;
           if (viewer.closed()) return "refused";
           viewer.claim();
           this.video?.taken();
@@ -887,7 +1090,8 @@ export class ScreenShare {
     // LINKSHELL_SCREEN_VIDEO=off: every viewer gets the picture down the socket (to compare the two, or should the track ever misbehave).
     const app = process.platform === "darwin" && process.env.LINKSHELL_SCREEN_VIDEO !== "off" ? inputApp(this.log) : undefined;
     if (!app) return undefined;
-    const status = await app.access();
+    const lending = turn ? this.lendRelay() : undefined;
+    const status = await app.access(8000, { cachedMs: 5000 });
     if (!status.video) return undefined;
     if (!status.recording) {
       // Someone may be at the computer: the system's question, and its settings, come up there.
@@ -896,7 +1100,6 @@ export class ScreenShare {
       return "refused";
     }
     if (viewer.closed()) return "refused";
-    const lending = turn ? this.lendRelay() : undefined;
     // The latest viewer has the screen, whichever way the one before was getting it.
     viewer.claim();
     this.video?.taken();
@@ -977,7 +1180,7 @@ export class ScreenShare {
     };
   }
 
-  private stream(ws: WebSocket, display: number, relayed: boolean, wantsVideo: boolean, width: number | undefined, maxFps?: number, diagnostics = false, codec?: "hevc", turn = false, match?: ScreenMatch, audio = false): void {
+  private stream(ws: WebSocket, display: number, relayed: boolean, wantsVideo: boolean, width: number | undefined, maxFps?: number, diagnostics = false, codec?: "hevc", turn = false, match?: ScreenMatch, audio = false, controlInit = false, wantsNative = false, chroma?: "auto" | "444" | "420"): void {
     let shown = this.displays.find((entry) => entry.index === display) ?? this.displays[0];
     let desired: ScreenConfiguration = { display: shown?.index ?? 0, width: width ?? 1920, maxFps: maxFps === 30 || maxFps === 60 || maxFps === 120 ? maxFps : undefined, paused: false };
     let desiredAudio = audio;
@@ -989,11 +1192,12 @@ export class ScreenShare {
     const live = () => !closed && ws.readyState === ws.OPEN;
     const tell = (message: object) => { if (live()) ws.send(JSON.stringify(message)); };
     let control: InputControl | undefined;
-    let controlRequested = false;
+    let lastControlState: unknown;
+    let controlRequested = controlInit;
     let inputEnabled = false;
     let generationEnabled = false;
-    let inputGeneration = 0;
-    let appliedGeneration: number | undefined;
+    let inputGeneration = 1;
+    let appliedGeneration: number | undefined = 1;
     let revision = 0;
     let lastRequestId = -1;
     let desiredRequestId: number | undefined;
@@ -1007,6 +1211,7 @@ export class ScreenShare {
     let running: Running | undefined;
     let captureGeneration = 0;
     let video: ScreenVideoSession | undefined;
+    let nativeFallbackRequested = false;
     let signals: Promise<void> = Promise.resolve();
     const windows = process.platform === "win32";
     const best = relayed ? windows ? 1 : RELAY_LEVEL : 0;
@@ -1041,18 +1246,30 @@ export class ScreenShare {
 
     const stopControl = () => {
       inputEnabled = false;
+      lastControlState = undefined;
       if (!control) return;
       control.stop();
       this.controls.delete(control);
       control = undefined;
     };
-    const startControl = async (preparing = false) => {
-      if (!live() || (!inputEnabled && !preparing) || desired.paused || !controlRequested || control) return;
+    const startControl = async (preparing = false, replayIfRunning = false) => {
+      if (!live() || (!inputEnabled && !preparing) || desired.paused || !controlRequested) return;
+      if (control) {
+        if (replayIfRunning && lastControlState !== undefined) {
+          tell({ control: lastControlState });
+        }
+        return;
+      }
       const at = revision;
       const created = new InputControl({
         // Readiness may arrive while the applied target is still being acknowledged; it is
         // safe to report permissions then, while the independent input gate stays closed.
-        state: (state) => { if (control === created && revision === at) tell({ control: state }); },
+        state: (state) => {
+          if (control === created && revision === at) {
+            lastControlState = state;
+            tell({ control: state });
+          }
+        },
         cursor: (x, y) => { if (control === created && inputEnabled && !video?.cursor?.(x, y)) tell({ cursor: { x, y } }); },
         posted: (event) => this.log(`[screen] dry run: ${JSON.stringify(event)}`),
       }, this.log);
@@ -1092,7 +1309,27 @@ export class ScreenShare {
       pausedExpiry = undefined;
     };
     // `keys`: the video path's input channels take physical keys and the middle button (Mac helper 0.1.49+).
-    const capabilities = () => tell({ session: { t: "capabilities", version: 1, configure: canConfigure, pause: video ? !!(video.reconfigure || video.pause) : true, retainMs: SCREEN_RETAIN_MS, ...(video?.keys ? { keys: true } : {}) } });
+    // Initial `generation`/`display`/`width`/`maxFps`/`paused` let updated clients adopt the initial
+    // stream configuration in 0 extra RTTs while older clients still run `screen.configure` normally.
+    const capabilities = () => tell({
+      session: {
+        t: "capabilities",
+        version: 1,
+        configure: canConfigure,
+        pause: video ? !!(video.reconfigure || video.pause) : true,
+        retainMs: SCREEN_RETAIN_MS,
+        ...(canConfigure
+          ? {
+              generation: appliedGeneration,
+              display: shown?.index ?? 0,
+              width: desired.width,
+              ...(desired.maxFps === undefined ? {} : { maxFps: desired.maxFps }),
+              paused: desired.paused,
+            }
+          : {}),
+        ...(video?.keys ? { keys: true } : {}),
+      },
+    });
     const failure = (error: unknown) => {
       if (!live()) return;
       this.log(`[screen] the capture did not start: ${String(error)}`);
@@ -1184,10 +1421,17 @@ export class ScreenShare {
           const configuration = change.configuration;
           try {
             if (!canConfigure && change.requestId !== undefined) throw new Error("电脑上的屏幕组件不支持保留连接，请重新连接");
-            // A monitor may have been unplugged since screen.start listed it.
-            const displays = await this.listDisplays();
+            // A monitor may have been unplugged since screen.start listed it, so refresh unless
+            // screen.start just enumerated displays moments ago and still contains this display.
+            const freshDisplays =
+              this.displays.length > 0 &&
+              this.displaysListedAt > 0 &&
+              Date.now() - this.displaysListedAt < 2000 &&
+              this.displays.some((entry) => entry.index === configuration.display);
+            const displays = freshDisplays ? this.displays : await this.listDisplays();
             if (!current(change)) continue;
             this.displays = displays;
+            if (!freshDisplays) this.displaysListedAt = displays.length ? Date.now() : 0;
             const target = displays.find((entry) => entry.index === configuration.display);
             if (!target) throw new Error("所选屏幕已不可用，请选择其他屏幕");
             let applied: VideoConfigured;
@@ -1226,7 +1470,7 @@ export class ScreenShare {
             }
             if (!current(change)) continue;
             shown = target;
-            appliedGeneration = change.generation;
+            if (change.generation !== undefined) appliedGeneration = change.generation;
             if (!configuration.paused) await startControl(true);
             if (!current(change)) continue;
             inputEnabled = !configuration.paused;
@@ -1334,7 +1578,7 @@ export class ScreenShare {
       try { message = JSON.parse(String(data)); } catch { return; }
       const kind = (message as { t?: unknown } | null)?.t;
       // Anything the person watching does. Acknowledgements, clocks, keyframe requests and signalling are the viewer's own doing.
-      if (typeof kind === "string" && !kind.startsWith("rtc.") && !VIEWER_OWN.has(kind)) used();
+      if (typeof kind === "string" && !kind.startsWith("rtc.") && !kind.startsWith("native.") && !VIEWER_OWN.has(kind)) used();
       if (kind === "activity") return;
       if (kind === "screen.configure") {
         const parsed = screenConfiguration.safeParse(message);
@@ -1358,16 +1602,47 @@ export class ScreenShare {
       else if (kind === "rtc.answer" || kind === "rtc.ice") {
         const signal = videoSignal.safeParse(message);
         if (!signal.success) return;
-        signals = signals.then(async () => {
-          const target = video;
-          if (!target || !live()) return;
-          const data = signal.data;
-          const resolved = data.t === "rtc.ice" ? { ...data, candidate: await resolvedCandidate(data.candidate) } : data;
-          if (live() && video === target) target.signal(resolved);
-        }).catch(() => {});
+        const data = signal.data;
+        const needsMdns =
+          data.t === "rtc.ice" &&
+          (candidateAddress(data.candidate)?.toLowerCase().endsWith(".local") ?? false);
+        if (needsMdns && data.t === "rtc.ice") {
+          // Resolve .local mDNS host candidates concurrently so slow/missing mDNS never
+          // head-of-line blocks rtc.answer or direct IP/srflx ICE candidates.
+          const after = signals;
+          const expected = video;
+          const resolving = resolvedCandidate(data.candidate);
+          void Promise.all([after, resolving]).then(([, candidate]) => {
+            if (expected && video === expected && live()) expected.signal({ ...data, candidate });
+          }).catch(() => {});
+        } else {
+          signals = signals.then(() => {
+            const target = video;
+            if (!target || !live()) return;
+            target.signal(data);
+          }).catch(() => {});
+        }
       } else if (kind === "keyframe") {
         const now = Date.now();
         if (!desired.paused && !configuring && running?.key && now - askedForKey >= 500) { askedForKey = now; running.key(); }
+      } else if (kind === "native.answer") {
+        const signal = videoSignal.safeParse(message);
+        if (!signal.success || signal.data.t !== "native.answer") return;
+        const data = signal.data;
+        signals = signals.then(() => {
+          const target = video;
+          if (!target || !target.native || !live()) return;
+          target.signal(data);
+        }).catch(() => {});
+      } else if (kind === "native.fallback") {
+        const reason = typeof (message as { reason?: unknown }).reason === "string" ? (message as { reason: string }).reason.slice(0, 120) : "client_requested";
+        this.log(`[screen] native UDP falling back to WebRTC on same socket (${reason})`);
+        if (video?.native) {
+          endVideo();
+          startWebRtcOffer(true);
+        } else {
+          nativeFallbackRequested = true;
+        }
       } else if (kind === "rtc.diagnosis") {
         const { reason, ice } = message as { reason?: unknown; ice?: unknown };
         this.log(`[screen] the video track was given up (${String(reason ?? "no reason").slice(0, 120)}): ${String(ice || "no ICE statistics").slice(0, 300)}`);
@@ -1420,17 +1695,22 @@ export class ScreenShare {
         // Requesting control only records intent. Input still needs the applied generation,
         // and startup/configuration must finish before the helper can be joined.
         controlRequested = true;
-        void startControl();
+        void startControl(false, true);
       }
-      else if (!desired.paused && inputEnabled && (!generationEnabled || (message as { screenGeneration?: unknown } | null)?.screenGeneration === appliedGeneration)) {
+      else if (
+        !desired.paused &&
+        inputEnabled &&
+        ((!generationEnabled && (message as { screenGeneration?: unknown } | null)?.screenGeneration === undefined) ||
+          (message as { screenGeneration?: unknown } | null)?.screenGeneration === appliedGeneration)
+      ) {
         control?.send(message);
       }
     });
 
-    if (wantsVideo) {
+    const startWebRtcOffer = (fromNativeFallback = false) => {
       let lostWhileOpening = false;
-      void this.offerVideo(shown?.screen ?? 0, width, maxFps, diagnostics, codec, turn, {
-        match, ...(audio ? { audio: true } : {}), closed: () => !live(), claim, tell,
+      void this.offerVideo(shown?.screen ?? 0, fromNativeFallback ? desired.width : width, fromNativeFallback ? desired.maxFps : maxFps, diagnostics, codec, turn, {
+        match, ...(desiredAudio ? { audio: true } : {}), closed: () => !live(), claim, tell,
         refuse: (message) => { tell({ error: message }); dispose(); ws.close(); },
         lost: () => { if (video) fallBack("transport_disconnected"); else lostWhileOpening = true; },
         path: (through) => {
@@ -1466,10 +1746,52 @@ export class ScreenShare {
         }
         initialized = true;
         canConfigure = offered.reconfigure === true;
-        capabilities();
+        if (!fromNativeFallback) capabilities();
         if (pending) void drain();
         else { inputEnabled = true; void startControl(); }
       }).catch(failure);
+    };
+
+    if (wantsVideo) {
+      if (wantsNative) {
+        let lostWhileOpening = false;
+        void this.offerNativeVideo(shown?.screen ?? 0, width, maxFps, diagnostics, codec, chroma, {
+          match, ...(audio ? { audio: true } : {}), closed: () => !live(), claim, tell,
+          refuse: (message) => { tell({ error: message }); dispose(); ws.close(); },
+          lost: () => {
+            if (video?.native) {
+              endVideo();
+              startWebRtcOffer(true);
+            } else {
+              lostWhileOpening = true;
+            }
+          },
+          path: () => {},
+          activity: used,
+          input: () => {},
+        }).then((offered) => {
+          if (offered === "refused") return;
+          if (!live()) { offered?.end(); return; }
+          if (!offered) { startWebRtcOffer(false); return; }
+          video = offered;
+          if (lostWhileOpening || nativeFallbackRequested) {
+            endVideo();
+            startWebRtcOffer(true);
+            return;
+          }
+          if (!desired.paused && desiredAudio !== audio) video.setAudio?.(desiredAudio);
+          tell({ mic: UNSUPPORTED_MIC_STATUS });
+          initialized = true;
+          canConfigure = offered.reconfigure === true;
+          capabilities();
+          if (pending) void drain();
+          else { inputEnabled = true; void startControl(); }
+        }).catch(() => {
+          if (live()) startWebRtcOffer(false);
+        });
+      } else {
+        startWebRtcOffer(false);
+      }
     } else startFallback("rtc_unsupported_fallback");
   }
 

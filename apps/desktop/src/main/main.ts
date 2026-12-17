@@ -14,6 +14,7 @@ import { normalizeMainLocale, translateMain, type MainKey, type MainLocale } fro
 import { Management } from "./management.js";
 import { MdnsLanBrowser } from "./mdns-browser.js";
 import { native, type NativeModule } from "./native.js";
+import { isFatalWindowsNativeScreenError, WindowsNativeScreenManager } from "./windows-native-screen.js";
 import { badgeCount } from "./notify.js";
 import { isOpenPathApp, openPathPlan } from "./open-path.js";
 import { desktopOriginMode, WORKSPACE_SCHEME, WorkspacePolicy } from "./policy.js";
@@ -55,6 +56,7 @@ let resumeTimer: ReturnType<typeof setTimeout> | undefined;
 
 let window: BrowserWindow | undefined;
 let nativeModule: NativeModule | undefined;
+const windowsNativeScreen = new WindowsNativeScreenManager();
 let visible = false;
 let systemShortcutCaptured = false;
 let menuShortcutsIgnored = false;
@@ -115,13 +117,14 @@ const updater = new UpdaterController({
   getLocale: () => locale,
   t,
   getNative: () => nativeModule,
-  runHostAction: (name) => runManagementAction(name),
+  runHostAction: (name, input) => runManagementAction(name, input),
   send,
   noteUpdate: (name, version) => trayMenu.noteUpdate(name, version),
   getUpdateAvailable: () => trayMenu.getUpdateAvailable(),
   flush,
   flushOrConfirm,
   rememberBounds,
+  prepareLocalMediaShutdown,
   quitForUpdate: async () => {
     quitConfirmed = true;
     quitting = true;
@@ -160,6 +163,10 @@ if (desktopOriginMode() === "custom") {
 // Hidden or behind other windows, Chromium throttles timers: heartbeats would then come late, and a dead link look alive.
 app.commandLine.appendSwitch("disable-background-timer-throttling");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
+// Emit real LAN host ICE candidates inside our privileged local workspace origin instead of hiding
+// them behind `.local` mDNS hostnames that frequently time out on Windows and force LAN sessions through srflx/TURN.
+app.commandLine.appendSwitch("disable-features", "WebRtcHideLocalIpsWithMdns");
+app.commandLine.appendSwitch("webrtc-max-cpu-consumption-percentage", "100");
 const forcedLanguage = ({ zh: "zh-CN", en: "en-US", ja: "ja" } as Record<string, string>)[process.env.LINKSHELL_LOCALE ?? ""];
 if (forcedLanguage) app.commandLine.appendSwitch("lang", forcedLanguage);
 
@@ -195,6 +202,19 @@ function applyAppearance() {
 
 let activeNativeScreenId: string | undefined;
 let nativeScreenHideTimer: ReturnType<typeof setTimeout> | undefined;
+let lanBackgroundActive = false;
+let lanDiscoveryLeases = 0;
+
+function stopLanDiscoveryIfUnused(): Promise<void> {
+  if (lanBackgroundActive || lanDiscoveryLeases > 0) return Promise.resolve();
+  return mdnsBrowser.stop();
+}
+
+function stopAllLanDiscovery(): Promise<void> {
+  lanBackgroundActive = false;
+  lanDiscoveryLeases = 0;
+  return mdnsBrowser.stop();
+}
 
 function setNativeScreenShown(value: boolean) {
   if (value) {
@@ -361,6 +381,7 @@ function toggleWindowFullScreen() {
 function setVisible(value: boolean) {
   visible = value;
   nativeModule?.screenVisible(value);
+  if (WINDOWS) windowsNativeScreen.setVisible(value);
   syncImmersivePresentation();
   send("linkshell-desktop-visibility", { visible });
 }
@@ -417,8 +438,10 @@ function createWindow() {
     resetSystemShortcutCapture();
     nativeModule?.setImmersiveFullScreen(false);
     nativeModule?.screenStop();
+    windowsNativeScreen.stop();
+    activeNativeScreenId = undefined;
     nativeScreenShown = false;
-    void mdnsBrowser.stop();
+    void stopAllLanDiscovery();
   });
   const web = window.webContents;
   guard(web);
@@ -505,14 +528,22 @@ function createWindow() {
       menuShortcutsIgnored = false;
       resetSystemShortcutCapture();
       nativeModule?.screenStop();
+      windowsNativeScreen.stop();
+      activeNativeScreenId = undefined;
       setNativeScreenShown(false);
-      void mdnsBrowser.stop();
+      void stopAllLanDiscovery();
     }
   });
   web.on("did-finish-load", () => {
     if (!server.policy?.isTrusted(web.getURL())) return;
     send("linkshell-desktop-visibility", { visible });
     applyAppearance();
+    lanBackgroundActive = true;
+    mdnsBrowser.start();
+    const knownLanHosts = mdnsBrowser.getHosts();
+    if (knownLanHosts.length > 0) {
+      send("linkshell-desktop-lan-hosts", knownLanHosts);
+    }
     if (!pageReady) {
       clearPageReadyTimer();
       pageReadyTimer = setTimeout(() => { markPageReady(); }, 2500);
@@ -526,8 +557,10 @@ function createWindow() {
     resetSystemShortcutCapture();
     nativeModule?.setImmersiveFullScreen(false);
     nativeModule?.screenStop();
+    windowsNativeScreen.stop();
+    activeNativeScreenId = undefined;
     nativeScreenShown = false;
-    void mdnsBrowser.stop();
+    void stopAllLanDiscovery();
     showProblem(t("problem.gone"));
   });
   web.on("unresponsive", () => {
@@ -708,6 +741,10 @@ function onSystemResume() {
   resumeTimer = setTimeout(() => {
     resumeTimer = undefined;
     if (quitting) return;
+    if (lanBackgroundActive || lanDiscoveryLeases > 0) {
+      mdnsBrowser.start();
+      mdnsBrowser.refresh();
+    }
     send("linkshell-desktop-resume", { at: Date.now() });
     updater.maybeAutoCheck();
   }, 500);
@@ -747,7 +784,7 @@ function closeTab() {
 const ACTION_TIMEOUTS: Record<string, number> = {
   startup: 60_000, start: 45_000, stop: 45_000, restart: 45_000, logout: 60_000, "connect-gateway": 60_000,
   "account-refresh": 60_000, "set-gateway": 60_000, "set-password": 45_000, "remove-password": 45_000,
-  "prepare-update": 45_000, "recover-update": 45_000, "stop-update-host": 45_000,
+  "prepare-update": 60_000, "recover-update": 60_000, "stop-update-host": 45_000,
   "install-service": 60_000, "uninstall-service": 60_000, "set-host-mode": 60_000,
   takeover: 75_000, pair: 30_000, "pair-qr": 30_000,
 };
@@ -803,8 +840,19 @@ async function performManagementAction(name: string, input?: unknown): Promise<R
 // ── IPC: Native invoke + fire-and-forget shell messages ──────────────────────────────────
 
 ipcMain.on("linkshell:boot", (event) => {
+  const nativeViewer = MAC
+    ? (nativeModule && runtime.helper ? "metal" : undefined)
+    : WINDOWS
+      ? (runtime.windowsViewer ? "dxgi" : undefined)
+      : undefined;
   event.returnValue = server.policy?.isTrusted(event.senderFrame?.url)
-    ? { appearance: settings.appearance(), visible, platform: process.platform, opaqueWindow: settings.opaqueWindow() }
+    ? {
+        appearance: settings.appearance(),
+        visible,
+        platform: process.platform,
+        opaqueWindow: settings.opaqueWindow(),
+        ...(nativeViewer ? { nativeViewer } : {}),
+      }
     : undefined;
 });
 
@@ -868,11 +916,42 @@ ipcMain.on("linkshell:message", (event, body: unknown) => {
     }
     case "contentFocus": return;
     case "screen": {
-      if (!MAC || typeof message.id !== "string" || !window || window.isDestroyed()) return;
+      if ((!MAC && !WINDOWS) || typeof message.id !== "string" || !window || window.isDestroyed()) return;
       const screenId = message.id;
       try {
-        if (!nativeModule || !runtime.helper) throw new Error("原生屏幕组件不可用，请重新安装 LinkShell");
         const zoom = window.webContents.getZoomFactor();
+        if (WINDOWS) {
+          const displayScale = screen.getDisplayMatching(window.getBounds()).scaleFactor || 1;
+          const pixelFactor = zoom * displayScale;
+          if (message.type === "start") {
+            activeNativeScreenId = screenId;
+            windowsNativeScreen.start(
+              window.getNativeWindowHandle(),
+              runtime.windowsViewer,
+              message,
+              pixelFactor,
+              (detail) => {
+                if (detail.type === "error" && isFatalWindowsNativeScreenError(detail) && activeNativeScreenId === screenId) {
+                  activeNativeScreenId = undefined;
+                  setNativeScreenShown(false);
+                }
+                send("linkshell-native-screen", detail);
+              },
+            );
+            if (activeNativeScreenId === screenId) {
+              windowsNativeScreen.setVisible(visible);
+              setNativeScreenShown(true);
+            }
+          } else {
+            windowsNativeScreen.message(message, pixelFactor);
+            if (message.type === "stop" && activeNativeScreenId === screenId) {
+              activeNativeScreenId = undefined;
+              setNativeScreenShown(false);
+            }
+          }
+          return;
+        }
+        if (!nativeModule || !runtime.helper) throw new Error("原生屏幕组件不可用，请重新安装 LinkShell");
         const isFiniteRect = (raw: unknown): raw is Record<string, number> =>
           !!raw && typeof raw === "object" && ["x", "y", "width", "height"].every((key) => {
             const val = (raw as Record<string, unknown>)[key];
@@ -1118,8 +1197,17 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
     case "openRemotePortExternal": return openRemotePortExternal(params);
     case "remotePortReply": return remotePortProxies.reply(params);
     case "setSystemShortcutCapture": return setSystemShortcutCaptureEnabled(params.enabled === true);
-    case "startLanDiscovery": mdnsBrowser.start(); mdnsBrowser.refresh(); return mdnsBrowser.getHosts();
-    case "stopLanDiscovery": await mdnsBrowser.stop(); return {};
+    case "startLanDiscovery":
+      if (params.refreshOnly !== true) lanDiscoveryLeases += 1;
+      if (lanBackgroundActive || lanDiscoveryLeases > 0) {
+        mdnsBrowser.start();
+        mdnsBrowser.refresh();
+      }
+      return mdnsBrowser.getHosts();
+    case "stopLanDiscovery":
+      lanDiscoveryLeases = Math.max(0, lanDiscoveryLeases - 1);
+      await stopLanDiscoveryIfUnused();
+      return {};
     case "getLanHosts": return mdnsBrowser.getHosts();
     default: throw new Error("不支持的操作");
   }
@@ -1181,6 +1269,19 @@ app.on("before-quit", (event) => {
   });
 });
 
+async function prepareLocalMediaShutdown(): Promise<void> {
+  menuShortcutsIgnored = false;
+  resetSystemShortcutCapture();
+  nativeModule?.setImmersiveFullScreen(false);
+  nativeModule?.screenStop();
+  windowsNativeScreen.stop();
+  activeNativeScreenId = undefined;
+  nativeScreenShown = false;
+  fusion.stopAll();
+  remotePortProxies.stopAll();
+  await stopAllLanDiscovery().catch(() => undefined);
+}
+
 async function shutdownForQuit(): Promise<void> {
   clearTimeout(resumeTimer);
   resumeTimer = undefined;
@@ -1189,15 +1290,8 @@ async function shutdownForQuit(): Promise<void> {
   clearHungTimer();
   clearPageReadyTimer();
   clearBoundsTimer();
-  menuShortcutsIgnored = false;
-  resetSystemShortcutCapture();
-  nativeModule?.setImmersiveFullScreen(false);
-  nativeModule?.screenStop();
-  nativeScreenShown = false;
+  await prepareLocalMediaShutdown();
   updater.stop();
-  void mdnsBrowser.stop();
-  fusion.stopAll();
-  remotePortProxies.stopAll();
   trayMenu.stop();
   keepAwake.set(false);
   rememberBounds();

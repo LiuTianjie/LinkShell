@@ -232,6 +232,34 @@ describe("Clean-Takeover 4-Phase Engine", () => {
     expect(report.ok).toBe(true);
     expect(report.hostMode).toBe("service");
     expect(order).toEqual(["sync", "stop-service", "start-service"]);
+
+    // With skipStart: true (prepare-update / quit-all), stop the service WITHOUT rewriting the unit to the old binary.
+    order.length = 0;
+    processes = [makeProcess({ pid: 601, kind: "host", home })];
+    const stopOnly = await executeCleanTakeover(
+      { home, expectedVersion: "0.11.0", reason: "update-marker", skipStart: true, gracefulTimeoutMs: 40, pollIntervalMs: 10 },
+      {
+        inspectInventory: async () => ({
+          home,
+          platform: "darwin",
+          currentPid: process.pid,
+          ancestorPids: [process.pid],
+          processes,
+          legacyArtifacts: [],
+        }),
+        queryLiveHost: async () => undefined,
+        sendShutdownRpc: async () => {},
+        resolveMode: async () => ({ hostMode: "service", serviceInstalled: true, serviceRunning: true }),
+        syncServiceUnit: async () => { order.push("sync"); return { updated: true, matched: true }; },
+        stopManagedService: async () => { order.push("stop-service"); processes = []; return "stopped"; },
+        readHostPid: () => null,
+        readHostLaunchEnv: () => ({}),
+        signalProcess: async () => {},
+        reapHostOrphans: async () => 0,
+      },
+    );
+    expect(stopOnly.ok).toBe(true);
+    expect(order).toEqual(["stop-service"]);
   });
 
   it("fails loudly if version mismatches or stale LinkShell PIDs survive post-takeover", async () => {
@@ -410,6 +438,204 @@ describe("Clean-Takeover 4-Phase Engine", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("triggers takeover on stale windows-viewer, --desktop-media, orphaned --connect/--menubar/sidecar, and foreign-bundle helpers while ignoring healthy host-owned helpers", () => {
+    const baseInv = (processes: ClassifiedProcess[], platform: NodeJS.Platform = "darwin"): ProcessInventory => ({
+      home,
+      platform,
+      currentPid: 1,
+      ancestorPids: [1],
+      processes,
+      legacyArtifacts: [],
+    });
+
+    // Healthy host + its own macOS detached `--connect` (matching owner PID) + protected menubar/sidecar -> NO takeover.
+    const healthyMac = evaluateTakeoverTriggers({
+      expectedVersion: "0.11.0",
+      liveHostVersion: "0.11.0",
+      hostOwner: "/Applications/LinkShell.app",
+      standaloneApp: "/Applications/LinkShell.app",
+      liveHostPid: 100,
+      inventory: baseInv([
+        makeProcess({ pid: 100, kind: "host", home, bundlePath: "/Applications/LinkShell.app" }),
+        makeProcess({
+          pid: 101,
+          ppid: 1,
+          kind: "mac-helper",
+          home,
+          bundlePath: "/Applications/LinkShell.app",
+          commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --connect /tmp/linkshell-input-100-abcd1234.sock",
+        }),
+        makeProcess({ pid: 102, ppid: 1, kind: "menubar", home, protectedSelfOrAncestor: true }),
+        makeProcess({ pid: 103, ppid: 50, kind: "sidecar", home, protectedSelfOrAncestor: true }),
+      ]),
+    });
+    expect(healthyMac).toMatchObject({ needed: false, staleHelperCount: 0 });
+
+    // Stale `windows-viewer` (orphaned from Electron) -> triggers duplicate-processes
+    const staleViewer = evaluateTakeoverTriggers({
+      expectedVersion: "0.11.0",
+      liveHostVersion: "0.11.0",
+      hostOwner: "C:\\Users\\me\\AppData\\Local\\LinkShell",
+      standaloneApp: "C:\\Users\\me\\AppData\\Local\\LinkShell",
+      liveHostPid: 200,
+      inventory: baseInv(
+        [
+          makeProcess({ pid: 200, kind: "host", home, bundlePath: "C:\\Users\\me\\AppData\\Local\\LinkShell" }),
+          makeProcess({
+            pid: 201,
+            ppid: 999,
+            kind: "windows-viewer",
+            home,
+            bundlePath: "C:\\Users\\me\\AppData\\Local\\LinkShell",
+            commandLine: "C:\\Users\\me\\AppData\\Local\\LinkShell\\LinkShell.Viewer.exe --parent-pid 999",
+          }),
+        ],
+        "win32",
+      ),
+    });
+    expect(staleViewer).toMatchObject({ needed: true, staleHelperCount: 1 });
+    expect(staleViewer.reasons).toContain("duplicate-processes");
+
+    // Stale `--desktop-media`, stale `--connect` (old host PID 88), orphaned `--menubar`, orphaned `sidecar`
+    for (const staleProc of [
+      makeProcess({
+        pid: 301,
+        ppid: 1,
+        kind: "mac-helper",
+        home,
+        bundlePath: "/Applications/LinkShell.app",
+        commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --desktop-media",
+      }),
+      makeProcess({
+        pid: 302,
+        ppid: 1,
+        kind: "mac-helper",
+        home,
+        bundlePath: "/Applications/LinkShell.app",
+        commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --connect /tmp/linkshell-input-88-deadbeef.sock",
+      }),
+      makeProcess({
+        pid: 303,
+        ppid: 1,
+        kind: "menubar",
+        home,
+        bundlePath: "/Applications/LinkShell.app",
+        commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --menubar /tmp/linkshell-menubar-77-abcd.sock",
+      }),
+      makeProcess({
+        pid: 304,
+        ppid: 1,
+        kind: "sidecar",
+        home,
+        bundlePath: "/Applications/LinkShell.app",
+        commandLine: "node cli.js desktop-workspace --assets /app",
+      }),
+    ]) {
+      const check = evaluateTakeoverTriggers({
+        expectedVersion: "0.11.0",
+        liveHostVersion: "0.11.0",
+        hostOwner: "/Applications/LinkShell.app",
+        standaloneApp: "/Applications/LinkShell.app",
+        liveHostPid: 100,
+        inventory: baseInv([makeProcess({ pid: 100, kind: "host", home }), staleProc]),
+      });
+      expect(check.needed).toBe(true);
+      expect(check.reasons).toContain("duplicate-processes");
+      expect(check.staleHelperCount).toBe(1);
+    }
+
+    // Foreign-bundle helper even if parented by the current host -> triggers foreign-host
+    const foreignHelper = evaluateTakeoverTriggers({
+      expectedVersion: "0.11.0",
+      liveHostVersion: "0.11.0",
+      hostOwner: "/Applications/LinkShell.app",
+      standaloneApp: "/Applications/LinkShell.app",
+      liveHostPid: 100,
+      inventory: baseInv([
+        makeProcess({ pid: 100, kind: "host", home, bundlePath: "/Applications/LinkShell.app" }),
+        makeProcess({
+          pid: 105,
+          ppid: 100,
+          kind: "mac-helper",
+          home,
+          bundlePath: "/Old/LinkShell.app",
+          commandLine: "/Old/LinkShell.app/Contents/MacOS/LinkShell 0",
+        }),
+      ]),
+    });
+    expect(foreignHelper).toMatchObject({ needed: true, staleHelperCount: 1 });
+    expect(foreignHelper.reasons).toContain("foreign-host");
+  });
+
+  it("re-inspects before Phase 3 force-kill and sweeps helpers newly discovered as the old host exits", async () => {
+    let inspectCall = 0;
+    let processes: ClassifiedProcess[] = [
+      makeProcess({ pid: 800, kind: "host", home }),
+    ];
+    const signals: Array<{ pid: number; signal: string }> = [];
+
+    const report = await executeCleanTakeover(
+      {
+        home,
+        expectedVersion: "0.11.0",
+        reason: "update-marker",
+        skipStart: true,
+        gracefulTimeoutMs: 40,
+        forceWaitTimeoutMs: 40,
+        pollIntervalMs: 5,
+      },
+      {
+        platform: "win32",
+        inspectInventory: async (): Promise<ProcessInventory> => {
+          inspectCall += 1;
+          // After initial host 800 exits cleanly in Phase 2, a straggler LinkShell.Viewer.exe (801)
+          // appears right before Phase 3 re-inspection!
+          if (inspectCall === 3) {
+            processes = [
+              makeProcess({
+                pid: 801,
+                ppid: 1,
+                kind: "windows-viewer",
+                home,
+                commandLine: "C:\\LinkShell\\LinkShell.Viewer.exe --parent-pid 700",
+              }),
+            ];
+          }
+          return {
+            home,
+            platform: "win32",
+            currentPid: process.pid,
+            ancestorPids: [process.pid],
+            processes,
+            legacyArtifacts: [],
+          };
+        },
+        queryLiveHost: async () => undefined,
+        sendShutdownRpc: async () => {},
+        resolveMode: async () => ({ hostMode: "app", serviceInstalled: false, serviceRunning: false }),
+        readHostPid: () => null,
+        readHostLaunchEnv: () => ({}),
+        signalProcess: async (pid, signal) => {
+          signals.push({ pid, signal });
+          if (signal === "SIGTERM" && pid === 800) {
+            processes = processes.filter((p) => p.pid !== 800);
+          }
+          if (signal === "SIGKILL" && pid === 801) {
+            processes = processes.filter((p) => p.pid !== 801);
+          }
+        },
+        reapHostOrphans: async () => 1,
+      },
+    );
+
+    expect(report.ok).toBe(true);
+    expect(report.gracefullyStoppedPids).toEqual([800]);
+    expect(report.forceKilledPids).toEqual([801]);
+    expect(signals).toContainEqual({ pid: 801, signal: "SIGKILL" });
+    expect(report.remainingStalePids).toEqual([]);
+    expect(report.reapedOrphanCount).toBe(1);
   });
 });
 

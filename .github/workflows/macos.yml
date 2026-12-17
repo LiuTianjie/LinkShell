@@ -6,6 +6,7 @@ on:
     paths:
       - "apps/mac/**"
       - "apps/desktop/**"
+      - "packages/transport-rs/**"
       - "packages/host/src/screen*"
       - "packages/host/src/input*"
       - "packages/host/src/fusion*"
@@ -14,6 +15,7 @@ on:
     paths:
       - "apps/mac/**"
       - "apps/desktop/**"
+      - "packages/transport-rs/**"
       - "packages/host/src/screen*"
       - "packages/host/src/input*"
       - "packages/host/src/fusion*"
@@ -41,6 +43,7 @@ jobs:
         with:
           node-version: "22"
           cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
       - run: pnpm install --frozen-lockfile
       - name: Run SwiftPM unit tests
         run: pnpm --filter @linkshell/mac test

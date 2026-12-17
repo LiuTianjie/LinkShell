@@ -19,21 +19,25 @@ import { useNow } from "@/lib/use-now";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 
-function Row({ sessionId, entry, last, now, onPress }: { sessionId: string; entry: SubagentInfo; last: boolean; now: number; onPress: () => void }) {
+function Row({ sessionId, entry, depth, last, now, onPress }: { sessionId: string; entry: SubagentInfo; depth: number; last: boolean; now: number; onPress: () => void }) {
   const failed = entry.failed === true;
   const outcome = entry.state === "unknown" ? "结果待确认" : entry.state === "stopped" ? "已停止" : entry.state === "paused" ? "已暂停" : failed ? "失败" : "已完成";
   const state = entry.running
     ? entry.state === "paused" ? "已暂停" : `已运行 ${duration(now - entry.startedAt)}`
     : `${outcome} · ${relativeTime(entry.endedAt ?? entry.startedAt, now)}`;
+  const primaryTitle = entry.name || entry.task || entry.agentType || "子 Agent";
+  const secondaryTask = entry.name && entry.task && entry.task !== entry.name ? entry.task : undefined;
+  const roleTag = entry.agentType && entry.agentType !== primaryTitle ? entry.agentType : undefined;
+  const indent = Math.min(depth, 4) * 14;
   return (
     <PressableFeedback
       onPress={onPress}
       accessibilityRole="button"
-      accessibilityLabel={[entry.name ?? entry.agentType ?? "子 Agent", entry.task, entry.running ? "运行中" : outcome].join("，")}
+      accessibilityLabel={[primaryTitle, secondaryTask, entry.running ? "运行中" : outcome].filter(Boolean).join("，")}
       accessibilityHint="查看这个子 Agent 的全部过程"
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 14 }}>
-        <SubagentGlyph sessionId={sessionId} toolCallId={entry.toolCallId} size={32} />
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 14 + indent }}>
+        <SubagentGlyph sessionId={sessionId} toolCallId={entry.toolCallId} size={depth > 0 ? 26 : 32} />
         <View
           style={{
             flex: 1,
@@ -48,15 +52,20 @@ function Row({ sessionId, entry, last, now, onPress }: { sessionId: string; entr
         >
           <View style={{ flex: 1, gap: 2 }}>
             <Text numberOfLines={2} style={[type.subhead, { color: colors.label, fontWeight: "500" }]}>
-              {entry.task || entry.agentType || "子 Agent"}
+              {depth > 0 ? `↳ ${primaryTitle}` : primaryTitle}
             </Text>
+            {secondaryTask ? (
+              <Text numberOfLines={1} style={[type.footnote, { color: colors.secondaryLabel }]}>
+                {secondaryTask}
+              </Text>
+            ) : null}
             <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
               {entry.running ? <StatusDot /> : null}
               <Text
                 numberOfLines={1}
                 style={[type.footnote, { flex: 1, color: entry.running ? colors.running : failed ? colors.danger : colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}
               >
-                {(entry.name ?? entry.agentType) && entry.task ? <Text style={{ color: colors.secondaryLabel }}>{entry.name ?? entry.agentType} · </Text> : null}
+                {roleTag ? <Text style={{ color: colors.secondaryLabel }}>{roleTag} · </Text> : null}
                 {state}
               </Text>
             </View>
@@ -82,11 +91,11 @@ export function SubagentsScreen() {
   const listed = useClient((state) => state.subagents[id]);
   const workflows = useClient((state) => state.workflows[id]);
   const runs = useMemo(() => Object.values(workflows ?? {}).sort((a, b) => b.startedAt - a.startedAt), [workflows]);
-  // The ones still working first, then newest first (as the computer lists them).
+  // Keep parent → child hierarchy visible for Boost / Teamwork / Swarm trees while surfacing running branches first.
   const list = useMemo(() => {
     if (!listed) return undefined;
     const byId = new Map(listed.map((entry) => [entry.toolCallId, entry]));
-    return listed.filter((entry) => {
+    const visible = listed.filter((entry) => {
       const visited = new Set<string>();
       let current: SubagentInfo | undefined = entry;
       while (current && !visited.has(current.toolCallId)) {
@@ -95,12 +104,44 @@ export function SubagentsScreen() {
         current = current.parentToolCallId ? byId.get(current.parentToolCallId) : undefined;
       }
       return true;
-    }).sort((a, b) => Number(b.running) - Number(a.running));
+    });
+    const visibleIds = new Set(visible.map((e) => e.toolCallId));
+    const childrenByParent = new Map<string, SubagentInfo[]>();
+    const roots: SubagentInfo[] = [];
+    for (const entry of visible) {
+      if (entry.parentToolCallId && visibleIds.has(entry.parentToolCallId)) {
+        const siblings = childrenByParent.get(entry.parentToolCallId) ?? [];
+        siblings.push(entry);
+        childrenByParent.set(entry.parentToolCallId, siblings);
+      } else {
+        roots.push(entry);
+      }
+    }
+    const branchRunning = (entry: SubagentInfo, seen = new Set<string>()): boolean => {
+      if (entry.running) return true;
+      if (seen.has(entry.toolCallId)) return false;
+      seen.add(entry.toolCallId);
+      return (childrenByParent.get(entry.toolCallId) ?? []).some((child) => branchRunning(child, seen));
+    };
+    const sortGroup = (group: SubagentInfo[]) =>
+      [...group].sort((a, b) => Number(branchRunning(b)) - Number(branchRunning(a)) || b.startedAt - a.startedAt);
+    const ordered: { entry: SubagentInfo; depth: number }[] = [];
+    const emitted = new Set<string>();
+    const walk = (entry: SubagentInfo, depth: number) => {
+      if (emitted.has(entry.toolCallId)) return;
+      emitted.add(entry.toolCallId);
+      ordered.push({ entry, depth });
+      for (const child of sortGroup(childrenByParent.get(entry.toolCallId) ?? [])) {
+        walk(child, depth + 1);
+      }
+    };
+    for (const root of sortGroup(roots)) walk(root, 0);
+    return ordered;
   }, [listed, workflows]);
   const counts = useClient((state) => state.sessions[id]?.subagents);
   const online = useClient((state) => state.status === "online");
   const [error, setError] = useState<string | null>(null);
-  const running = list?.some((entry) => entry.running) ?? false;
+  const running = list?.some(({ entry }) => entry.running) ?? false;
   const now = useNow(running ? 1000 : 30_000);
 
   // (Again) whenever one starts or finishes.
@@ -138,8 +179,8 @@ export function SubagentsScreen() {
             runs.length || tasks.length ? null : <EmptyState icon={{ sf: "square.stack.3d.up", md: "layers" }} title="这个会话没有子 Agent" message="Agent 把任务分给子 Agent 后，会列在这里。" />
           ) : (
             <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
-              {list.map((entry, index) => (
-                <Row key={entry.toolCallId} sessionId={id} entry={entry} last={index === list.length - 1} now={now} onPress={() => open(entry)} />
+              {list.map(({ entry, depth }, index) => (
+                <Row key={entry.toolCallId} sessionId={id} entry={entry} depth={depth} last={index === list.length - 1} now={now} onPress={() => open(entry)} />
               ))}
             </View>
           )}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ClickCounter, SCREEN_IDLE, SCREEN_TAKEN, cursorCss, fusionInputMessage, nativeScreenQuery, nativeSessionPolicy, viewerScreenMatch } from "../src/core/screen-client";
+import { ClickCounter, SCREEN_IDLE, SCREEN_TAKEN, createScreenPreferencesStore, cursorCss, fusionInputMessage, nativeScreenQuery, nativeSessionPolicy, viewerScreenMatch } from "../src/core/screen-client";
 import { isAltGraphCharacter, isLocalFullscreenKey } from "../src/features/remote/WebRtcScreenStage";
 
 const key = (init: Partial<{ key: string; code: string; ctrlKey: boolean; altKey: boolean; metaKey: boolean; altGraph: boolean }>) => ({
@@ -103,5 +103,33 @@ describe("asking for the desktop at this screen's resolution", () => {
   it("goes in the stream's query only when wanted", () => {
     expect(nativeScreenQuery("t", 0, "1920", "60", false, "1280x853@1.5")).toContain("match=1280x853%401.5");
     expect(nativeScreenQuery("t", 0, "1920", "60")).not.toContain("match=");
+  });
+
+  it("carries native UDP transport and chroma 4:4:4/4:2:0 query parameters", () => {
+    const q444 = nativeScreenQuery("t", 0, "1920", "120", true, undefined, false, true, {
+      nativeTransport: true,
+      chroma: "444",
+    });
+    expect(q444).toContain("transport=native");
+    expect(q444).toContain("codec=hevc");
+    expect(q444).toContain("chroma=444");
+
+    const qLegacy = nativeScreenQuery("t", 0, "1920", "60", false, undefined, false, false, {
+      nativeTransport: false,
+      chroma: "420",
+    });
+    expect(qLegacy).not.toContain("transport=native");
+    expect(qLegacy).toContain("chroma=420");
+  });
+
+  it("persists and sanitizes chroma subsampling preferences", () => {
+    const store = createScreenPreferencesStore();
+    expect(store.getState().chroma).toBe("auto");
+    store.getState().setChroma("444");
+    expect(store.getState().chroma).toBe("444");
+    store.getState().setChroma("420");
+    expect(store.getState().chroma).toBe("420");
+    store.getState().setChroma("invalid" as never);
+    expect(store.getState().chroma).toBe("auto");
   });
 });

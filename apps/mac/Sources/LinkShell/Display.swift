@@ -95,6 +95,19 @@ struct Display {
     NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }
   }
 
+  /// Display refresh rate in Hz. Checks both `NSScreen.maximumFramesPerSecond` (ProMotion) and
+  /// `CGDisplayCopyDisplayMode` (virtual displays before `NSScreen` refreshes), falling back to 60.
+  var refreshRate: Int {
+    let screenHz = screen?.maximumFramesPerSecond ?? 0
+    let modeHz = Int((CGDisplayCopyDisplayMode(id)?.refreshRate ?? 0).rounded())
+    return Self.resolveRefreshRate(screenHz: screenHz, modeHz: modeHz)
+  }
+
+  static func resolveRefreshRate(screenHz: Int, modeHz: Int, overrideHz: Int = 0) -> Int {
+    let best = max(screenHz, max(modeHz, overrideHz))
+    return best > 0 ? best : 60
+  }
+
   /// Pixels to a point.
   var scale: Double {
     bounds.width > 0 ? Double(pixelWidth) / Double(bounds.width) : 1

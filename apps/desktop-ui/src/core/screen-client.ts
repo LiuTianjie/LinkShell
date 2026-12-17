@@ -40,7 +40,7 @@ export {
   type ScreenFailureReason,
 };
 export * from "./screen-input";
-import type { Modifier, ScreenInput } from "./screen-input";
+import type { Modifier, MouseButtonName, ScreenInput } from "./screen-input";
 export const NATIVE_SCREEN_EVENT = DESKTOP_NATIVE_SCREEN_EVENT;
 export const SCREEN_TAKEN = SCREEN_TAKEN_MESSAGE;
 export const SCREEN_IDLE = SCREEN_IDLE_MESSAGE;
@@ -63,12 +63,14 @@ export const SCREEN_WIDTH_CHOICES = [
 ] as const;
 export const SCREEN_FPS_CHOICES = ["30", "60", "120"] as const;
 export const SCREEN_CODEC_CHOICES = ["auto", "h264"] as const;
+export const SCREEN_CHROMA_CHOICES = ["auto", "444", "420"] as const;
 export const SCREEN_PACING_CHOICES = ["immediate", "smooth"] as const;
 export const SCREEN_MODE_CHOICES = ["view", "trackpad", "touch"] as const;
 
 export type ScreenWidthChoice = (typeof SCREEN_WIDTH_CHOICES)[number];
 export type ScreenFpsChoice = (typeof SCREEN_FPS_CHOICES)[number];
 export type ScreenCodecChoice = (typeof SCREEN_CODEC_CHOICES)[number];
+export type ScreenChromaChoice = (typeof SCREEN_CHROMA_CHOICES)[number];
 export type ScreenPacingChoice = (typeof SCREEN_PACING_CHOICES)[number];
 export type ScreenModeChoice = (typeof SCREEN_MODE_CHOICES)[number];
 
@@ -76,6 +78,7 @@ export interface UnifiedScreenPreferences {
   width: ScreenWidthChoice;
   maxFps: ScreenFpsChoice;
   codec: ScreenCodecChoice;
+  chroma: ScreenChromaChoice;
   pacing: ScreenPacingChoice;
   control: boolean;
   mode: ScreenModeChoice;
@@ -88,6 +91,7 @@ export interface ScreenPreferencesStoreState extends UnifiedScreenPreferences {
   setWidth(width: ScreenWidthChoice): void;
   setMaxFps(maxFps: ScreenFpsChoice): void;
   setCodec(codec: ScreenCodecChoice): void;
+  setChroma(chroma: ScreenChromaChoice): void;
   setPacing(pacing: ScreenPacingChoice): void;
   setControl(control: boolean): void;
   setMode(mode: ScreenModeChoice): void;
@@ -100,6 +104,7 @@ const DEFAULT_SCREEN_PREFERENCES: UnifiedScreenPreferences = {
   width: "auto",
   maxFps: "120",
   codec: "auto",
+  chroma: "auto",
   pacing: "immediate",
   control: true,
   mode: "view",
@@ -124,6 +129,10 @@ function sanitizeFpsChoice(raw: unknown): ScreenFpsChoice {
 
 function sanitizeCodecChoice(raw: unknown): ScreenCodecChoice {
   return raw === "h264" ? "h264" : "auto";
+}
+
+function sanitizeChromaChoice(raw: unknown): ScreenChromaChoice {
+  return raw === "444" || raw === "420" ? raw : "auto";
 }
 
 function sanitizePacingChoice(raw: unknown): ScreenPacingChoice {
@@ -163,6 +172,7 @@ export function loadUnifiedScreenPreferences(): UnifiedScreenPreferences {
       width: sanitizeWidthChoice(stored.width),
       maxFps: sanitizeFpsChoice(stored.maxFps),
       codec: sanitizeCodecChoice(stored.codec),
+      chroma: sanitizeChromaChoice(stored.chroma),
       pacing: needsPacingHeal ? "immediate" : sanitizePacingChoice(stored.pacing),
       control,
       mode: sanitizeModeChoice(stored.mode),
@@ -213,6 +223,7 @@ export function loadUnifiedScreenPreferences(): UnifiedScreenPreferences {
     width: sanitizeWidthChoice(legacyWidth),
     maxFps: sanitizeFpsChoice(legacyFps),
     codec: sanitizeCodecChoice(legacyCodec),
+    chroma: "auto",
     pacing: sanitizePacingChoice(legacyPacing),
     control: typeof legacyControl === "boolean" ? legacyControl : DEFAULT_SCREEN_PREFERENCES.control,
     mode: sanitizeModeChoice(legacyMode),
@@ -239,6 +250,7 @@ function persistUnifiedScreenPreferences(state: UnifiedScreenPreferences): void 
     width: state.width,
     maxFps: state.maxFps,
     codec: state.codec,
+    chroma: state.chroma,
     pacing: state.pacing,
     pacingLowLatencyDefaultV2: true,
     control: state.control,
@@ -256,6 +268,7 @@ export function createScreenPreferencesStore() {
         width: patch.width ?? current.width,
         maxFps: patch.maxFps ?? current.maxFps,
         codec: patch.codec ?? current.codec,
+        chroma: patch.chroma ?? current.chroma,
         pacing: patch.pacing ?? current.pacing,
         control: patch.control ?? current.control,
         mode: patch.mode ?? current.mode,
@@ -270,6 +283,7 @@ export function createScreenPreferencesStore() {
       setWidth: (width) => commit({ width: sanitizeWidthChoice(width) }),
       setMaxFps: (maxFps) => commit({ maxFps: sanitizeFpsChoice(maxFps) }),
       setCodec: (codec) => commit({ codec: sanitizeCodecChoice(codec) }),
+      setChroma: (chroma) => commit({ chroma: sanitizeChromaChoice(chroma) }),
       setPacing: (pacing) => commit({ pacing: sanitizePacingChoice(pacing) }),
       setControl: (control) => commit({ control: Boolean(control) }),
       setMode: (mode) => commit({ mode: sanitizeModeChoice(mode) }),
@@ -460,7 +474,10 @@ export function chosenScreenWidth(choice: string, fitted: number): number {
 export interface NativeScreenStatus {
   live?: boolean;
   hardware?: boolean;
+  transport?: "native-udp" | "webrtc";
+  renderer?: "Metal" | "DXGI";
   codec?: string;
+  chroma?: string;
   decoder?: string;
   path?: "direct" | "lan" | "relay" | "socket";
   relayed?: boolean;
@@ -469,6 +486,8 @@ export interface NativeScreenStatus {
   height?: number;
   fps?: number;
   bitrateMbps?: number;
+  fecRecovered?: number;
+  ltrRecoveries?: number;
   control?: boolean;
   controlRequested?: boolean;
   controlError?: string;
@@ -542,6 +561,8 @@ export function nativeScreenQuery(
   hevc = false,
   match?: string,
   audio = false,
+  control = false,
+  options?: { nativeTransport?: boolean; chroma?: ScreenChromaChoice },
 ): string {
   const query = new URLSearchParams({
     token,
@@ -551,9 +572,13 @@ export function nativeScreenQuery(
     video: "1",
     turn: "1",
   });
+  if (options?.nativeTransport !== false) query.set("transport", "native");
   if (hevc) query.set("codec", "hevc");
+  if (options?.chroma && options.chroma !== "auto") query.set("chroma", options.chroma);
+  else if (options?.chroma === "auto") query.set("chroma", "auto");
   if (match) query.set("match", match);
   if (audio) query.set("audio", "1");
+  if (control) query.set("control", "1");
   return `/stream?${query}`;
 }
 
@@ -708,23 +733,52 @@ export class ScreenGate {
   private known = false;
   private configurable = false;
   private pausable = false;
+  private physicalKeys = false;
   private requestId = 0;
   private pending?: { requestId: number; display: number; paused: boolean };
   private last?: { requestId: number; display: number; paused: boolean };
   private applied?: ScreenTarget;
   generation?: number;
 
-  capabilities(message: Record<string, unknown>): boolean {
+  capabilities(message: Record<string, unknown>, desired?: ScreenTarget): boolean {
     if (message.version !== 1) return false;
     this.known = true;
     this.configurable = message.configure === true;
     this.pausable = this.configurable && message.pause === true;
+    this.physicalKeys = message.keys === true;
     this.generation = undefined;
     if (this.configurable && this.last) {
       this.pending = { ...this.last };
       return false;
     }
     this.pending = undefined;
+    if (
+      this.configurable &&
+      typeof message.generation === "number" &&
+      Number.isSafeInteger(message.generation) &&
+      message.generation >= 0 &&
+      typeof message.display === "number" &&
+      Number.isSafeInteger(message.display) &&
+      message.display >= 0 &&
+      typeof message.paused === "boolean"
+    ) {
+      this.generation = message.generation;
+      this.applied = {
+        display: message.display,
+        width: typeof message.width === "number" ? message.width : 0,
+        maxFps: typeof message.maxFps === "number" ? message.maxFps : 0,
+        paused: message.paused,
+      };
+      if (
+        desired &&
+        this.applied.display === desired.display &&
+        this.applied.paused === desired.paused &&
+        this.applied.width === desired.width &&
+        (this.applied.maxFps === 0 || this.applied.maxFps === desired.maxFps)
+      ) {
+        return false;
+      }
+    }
     return this.configurable;
   }
 
@@ -739,6 +793,9 @@ export class ScreenGate {
   }
   get canPause(): boolean {
     return this.pausable;
+  }
+  get supportsPhysicalKeys(): boolean {
+    return this.physicalKeys;
   }
   get capabilitiesKnown(): boolean {
     return this.known;
@@ -881,6 +938,8 @@ export interface ReceiverOptions {
   canvas: HTMLCanvasElement;
   onState(state: ReceiverState): void;
   onCursor(x: number, y: number): void;
+  /** Optional direct DOM cursor-shape callback to avoid React re-renders on cursor transitions. */
+  onShape?: (shape: CursorShape | undefined) => void;
 }
 
 type StreamSocket = Awaited<ReturnType<typeof openWebSocket>>;
@@ -949,6 +1008,10 @@ export class ScreenReceiver {
   private pc?: RTCPeerConnection;
   private channels: Record<string, RTCDataChannel> = {};
   private described: Promise<void> = Promise.resolve();
+  private answerSent = false;
+  private pendingLocalCandidates: Record<string, unknown>[] = [];
+  private remoteDescriptionSet = false;
+  private pendingRemoteCandidates: RTCIceCandidateInit[] = [];
   private connectedOnce = false;
   private gaveUp = false;
   private tried = false;
@@ -961,10 +1024,14 @@ export class ScreenReceiver {
   private controlAsked = false;
   private sent = 0;
   private readonly held = new Map<string, ScreenInput & { t: "down" }>();
+  private readonly pressedKeys = new Set<string>();
+  private lastButtonDownAt = -Infinity;
+  private lastShape?: CursorShape;
   private pendingMove?: { x: number; y: number };
   private moveTimer?: ReturnType<typeof setTimeout>;
   private lastMoveSentAt = -Infinity;
   private lastLane: InputLane = "input";
+  private lastScrollPoint?: { x: number; y: number };
   private rest?: ReturnType<typeof setTimeout>;
   private movedAt = -Infinity;
   private readonly trail: { x: number; y: number; t: number }[] = [];
@@ -1017,6 +1084,12 @@ export class ScreenReceiver {
       const next = () => {
         if (this.closed) return;
         this.videoShown();
+        // Once the live video track has delivered its first frame, stop polling every vsync
+        // (60-120 Hz); `video`'s `resize` event handles all subsequent dimension changes.
+        if (this.state.transport === "video" && this.state.picture) {
+          this.frameCallback = undefined;
+          return;
+        }
         this.frameCallback = video.requestVideoFrameCallback(next);
       };
       this.frameCallback = video.requestVideoFrameCallback(next);
@@ -1089,10 +1162,11 @@ export class ScreenReceiver {
       video: this.options.videoTrack === false ? "0" : "1",
       turn: "1",
     });
-    if (this.options.hevc) query.set("codec", "hevc");
+    if (this.options.hevc && supportsHevcReceive()) query.set("codec", "hevc");
     if (this.options.match) query.set("match", this.options.match);
     if (this.options.relayed) query.set("q", "low");
     if (this.audioEnabled) query.set("audio", "1");
+    if (this.controlWanted) query.set("control", "1");
     try {
       const socket = await openWebSocket(
         this.options.streams,
@@ -1160,6 +1234,10 @@ export class ScreenReceiver {
     if (this.moveTimer !== undefined) {
       clearTimeout(this.moveTimer);
       this.moveTimer = undefined;
+    }
+    if (this.rest !== undefined) {
+      clearTimeout(this.rest);
+      this.rest = undefined;
     }
     this.dropPeer();
     this.socket?.close();
@@ -1239,6 +1317,7 @@ export class ScreenReceiver {
         app: typeof control.app === "string" ? control.app.slice(0, 80) : undefined,
       };
       if (!next.trusted) this.releaseAll();
+      else if (next.available && this.controlWanted) this.controlAsked = true;
       this.set({ control: next });
     }
     const cursor = asRecord(message.cursor);
@@ -1251,7 +1330,9 @@ export class ScreenReceiver {
 
   private sessionMessage(session: Record<string, unknown>) {
     if (session.t === "capabilities") {
-      if (this.gate.capabilities(session)) this.configure();
+      if (this.gate.capabilities(session, { ...this.target, paused: !this.active })) {
+        this.configure();
+      }
       this.set({ configurable: this.gate.canConfigure });
       this.afterGate();
     } else if (session.t === "configured") {
@@ -1333,18 +1414,29 @@ export class ScreenReceiver {
     if (!pc) return;
     if (rtc.t === "offer" && typeof rtc.sdp === "string" && rtc.sdp.length < 128_000) {
       this.tried = true;
+      this.answerSent = false;
       this.patience = this.later(PATIENCE_MS, () => this.patient(pc));
       const offerSdp = this.options.pacing === "smooth" ? stripPlayoutDelayExt(rtc.sdp) : rtc.sdp;
       this.described = pc
         .setRemoteDescription({ type: "offer", sdp: offerSdp })
         .then(() => {
+          if (this.pc !== pc) return undefined;
+          this.remoteDescriptionSet = true;
+          const queuedRemote = this.pendingRemoteCandidates.splice(0);
+          for (const candidate of queuedRemote) {
+            void pc.addIceCandidate(candidate).catch(() => {});
+          }
           this.preferCodecs(pc);
           return pc.createAnswer();
         })
-        .then((answer) => pc.setLocalDescription(answer))
+        .then((answer) => (answer && this.pc === pc ? pc.setLocalDescription(answer) : undefined))
         .then(() => {
           if (this.pc === pc && pc.localDescription) {
             this.sendSocket({ t: "rtc.answer", sdp: pc.localDescription.sdp });
+            this.answerSent = true;
+            for (const candidate of this.pendingLocalCandidates.splice(0)) {
+              this.sendSocket(candidate);
+            }
           }
         });
       this.described.catch((error: unknown) => {
@@ -1362,14 +1454,22 @@ export class ScreenReceiver {
       rtc.candidate.length < 8192
     ) {
       const index = asFinite(rtc.sdpMLineIndex);
-      const candidate = {
+      const candidate: RTCIceCandidateInit = {
         candidate: rtc.candidate,
         sdpMid: typeof rtc.sdpMid === "string" ? rtc.sdpMid.slice(0, 64) : null,
         sdpMLineIndex: index === undefined ? null : index,
       };
-      this.described
-        .then(() => (this.pc === pc ? pc.addIceCandidate(candidate) : undefined))
-        .catch(() => {});
+      // Buffer remote ICE candidates arriving before `setRemoteDescription(offer)` completes
+      // (common when senders use `iceCandidatePoolSize > 0`) so pooled LAN host pairs are never dropped.
+      if (!this.remoteDescriptionSet) {
+        if (this.pendingRemoteCandidates.length < 128) {
+          this.pendingRemoteCandidates.push(candidate);
+        }
+      } else {
+        this.described
+          .then(() => (this.pc === pc ? pc.addIceCandidate(candidate) : undefined))
+          .catch(() => {});
+      }
     }
   }
 
@@ -1413,14 +1513,25 @@ export class ScreenReceiver {
     this.pc = pc;
     this.channels = {};
     this.connectedOnce = false;
+    this.answerSent = false;
+    this.pendingLocalCandidates = [];
+    this.remoteDescriptionSet = false;
+    this.pendingRemoteCandidates = [];
     pc.onicecandidate = ({ candidate }) => {
       if (candidate?.candidate) {
-        this.sendSocket({
+        const payload = {
           t: "rtc.ice",
           candidate: candidate.candidate,
           sdpMid: candidate.sdpMid ?? null,
           sdpMLineIndex: candidate.sdpMLineIndex ?? null,
-        });
+        };
+        // Hold pooled local candidates (`iceCandidatePoolSize = 2`) until `rtc.answer` is sent
+        // so senders never receive and drop LAN host candidates before `setRemoteDescription(answer)`.
+        if (this.answerSent) {
+          this.sendSocket(payload);
+        } else if (this.pendingLocalCandidates.length < 128) {
+          this.pendingLocalCandidates.push(payload);
+        }
       }
     };
     pc.ontrack = ({ receiver, track, streams }) => {
@@ -1606,6 +1717,10 @@ export class ScreenReceiver {
     this.cancel(this.patience);
     this.cancel(this.away);
     this.away = undefined;
+    this.answerSent = false;
+    this.pendingLocalCandidates = [];
+    this.remoteDescriptionSet = false;
+    this.pendingRemoteCandidates = [];
     const pc = this.pc;
     if (!pc) return;
     this.pc = undefined;
@@ -1713,7 +1828,14 @@ export class ScreenReceiver {
       }
     }
     const shape = this.shapes.get(message.id);
-    if (shape && shape !== this.state.shape) this.set({ shape });
+    if (shape && shape !== this.lastShape) {
+      this.lastShape = shape;
+      if (this.options.onShape) {
+        this.options.onShape(shape);
+      } else if (shape !== this.state.shape) {
+        this.set({ shape });
+      }
+    }
   }
 
   private echo(x: number, y: number) {
@@ -1772,6 +1894,10 @@ export class ScreenReceiver {
 
   get canPause(): boolean {
     return this.gate.canPause;
+  }
+
+  get supportsPhysicalKeys(): boolean {
+    return this.gate.supportsPhysicalKeys;
   }
 
   setControl(wanted: boolean): void {
@@ -1872,23 +1998,44 @@ export class ScreenReceiver {
     this.lastMoveSentAt = now;
     this.trail.push({ ...move, t: now });
     while (this.trail.length && now - this.trail[0]!.t > 1000) this.trail.shift();
-    const lane: InputLane = placed || this.held.size ? "input" : "pointer";
+    // Placement moves and the initial 40 ms after mouseDown stay on reliable `input` so click
+    // placement never races `down`; sustained drag moves (> 40 ms) use lossy `pointer` to avoid
+    // SCTP head-of-line stalls on lossy Wi-Fi while final release always flushes reliably on `input`.
+    const sustainedDrag = this.held.size > 0 && now - this.lastButtonDownAt >= 40;
+    const lane: InputLane = placed || (this.held.size > 0 && !sustainedDrag) ? "input" : "pointer";
     this.post({ t: "move", x: move.x, y: move.y }, lane);
     this.lastLane = lane;
-    this.cancel(this.rest);
     if (lane === "pointer") {
-      this.rest = this.later(80, () => {
-        if (this.lastLane !== "pointer" || !this.trail.length) return;
-        const last = this.trail[this.trail.length - 1]!;
-        this.post({ t: "move", x: last.x, y: last.y }, "input");
-        this.lastLane = "input";
-      });
+      this.scheduleRestConfirm(80);
+    } else if (this.rest !== undefined) {
+      clearTimeout(this.rest);
+      this.rest = undefined;
     }
+  }
+
+  /**
+   * Confirms the final resting pointer coordinate on the reliable `"input"` lane once motion pauses
+   * for 80 ms, reusing a single timer instead of clearing/recreating a timeout 250 times per second.
+   */
+  private scheduleRestConfirm(delayMs: number) {
+    if (this.rest !== undefined) return;
+    this.rest = setTimeout(() => {
+      this.rest = undefined;
+      if (this.closed || this.lastLane !== "pointer" || !this.trail.length) return;
+      const elapsed = nowClock() - this.lastMoveSentAt;
+      if (elapsed < 75) {
+        this.scheduleRestConfirm(Math.max(5, Math.ceil(80 - elapsed)));
+        return;
+      }
+      const last = this.trail[this.trail.length - 1]!;
+      this.post({ t: "move", x: last.x, y: last.y }, "input");
+      this.lastLane = "input";
+    }, delayMs);
   }
 
   button(
     down: boolean,
-    button: "left" | "right",
+    button: MouseButtonName,
     x: number,
     y: number,
     clicks: number,
@@ -1914,8 +2061,12 @@ export class ScreenReceiver {
       ...(modifiers.length ? { m: modifiers } : {}),
     } as ScreenInput & { t: "down" };
     this.post(event, "input");
-    if (down) this.held.set(button, event);
-    else this.held.delete(button);
+    if (down) {
+      this.held.set(button, event);
+      this.lastButtonDownAt = nowClock();
+    } else {
+      this.held.delete(button);
+    }
   }
 
   scroll(
@@ -1924,10 +2075,18 @@ export class ScreenReceiver {
     x: number,
     y: number,
     modifiers: Modifier[],
+    replaceable = false,
   ): void {
     if (!this.state.canInput || (!dx && !dy)) return;
-    this.pendingMove = { x, y };
-    this.flushMove(true);
+    const lane: InputLane = replaceable && this.lanesOpen() && this.held.size === 0 ? "pointer" : "input";
+    const movedSinceScroll =
+      !this.lastScrollPoint ||
+      Math.hypot(x - this.lastScrollPoint.x, y - this.lastScrollPoint.y) > 0.0004;
+    if (movedSinceScroll || (lane === "input" && this.lastLane === "pointer") || this.pendingMove) {
+      this.lastScrollPoint = { x, y };
+      this.pendingMove = { x, y };
+      this.flushMove(lane === "input");
+    }
     this.post(
       {
         t: "scroll",
@@ -1935,8 +2094,43 @@ export class ScreenReceiver {
         dy: Math.round(dy),
         ...(modifiers.length ? { m: modifiers } : {}),
       },
-      "input",
+      lane,
     );
+  }
+
+  physicalKey(down: boolean, code: string, repeat = false, releaseNow = false): void {
+    if (!code || code.length > 24) return;
+    if (!down) {
+      if (!this.pressedKeys.delete(code)) return;
+      if (this.state.canInput) {
+        this.post({ t: "keyup", c: code }, "input");
+      } else if (this.lanesOpen()) {
+        this.channels.input!.send(
+          JSON.stringify(this.gate.stamp({ t: "keyup", c: code, i: ++this.sent })),
+        );
+      }
+      return;
+    }
+    if (!this.state.canInput) return;
+    this.flushMove(true);
+    this.post({ t: "keydown", c: code, ...(repeat ? { r: true } : {}) }, "input");
+    if (releaseNow) {
+      this.pressedKeys.delete(code);
+      this.post({ t: "keyup", c: code }, "input");
+    } else {
+      this.pressedKeys.add(code);
+    }
+  }
+
+  /**
+   * Releases any tracked non-modifier physical keys (e.g. when macOS swallows `keyup` for
+   * letter keys pressed while `Meta` is held down).
+   */
+  releaseNonModifierPhysicalKeys(isModifierCode: (code: string) => boolean): void {
+    for (const code of [...this.pressedKeys]) {
+      if (isModifierCode(code)) continue;
+      this.physicalKey(false, code);
+    }
   }
 
   key(name: string, modifiers: Modifier[]): void {
@@ -1956,13 +2150,29 @@ export class ScreenReceiver {
 
   releaseAll(): void {
     this.pendingMove = undefined;
+    this.lastScrollPoint = undefined;
     if (this.moveTimer !== undefined) {
       clearTimeout(this.moveTimer);
       this.moveTimer = undefined;
     }
+    if (this.rest !== undefined) {
+      clearTimeout(this.rest);
+      this.rest = undefined;
+    }
     const held = [...this.held.values()];
     this.held.clear();
     for (const event of held) this.sendRelease(event);
+    const pressed = [...this.pressedKeys];
+    this.pressedKeys.clear();
+    for (const code of pressed) {
+      if (this.state.canInput) {
+        this.post({ t: "keyup", c: code }, "input");
+      } else if (this.lanesOpen()) {
+        this.channels.input!.send(
+          JSON.stringify(this.gate.stamp({ t: "keyup", c: code, i: ++this.sent })),
+        );
+      }
+    }
   }
 
   /** A held button's up, by whatever route is still open. */
@@ -2250,6 +2460,19 @@ export class ScreenReceiver {
             : undefined,
       },
     });
+  }
+}
+
+function supportsHevcReceive(): boolean {
+  if (typeof RTCRtpReceiver === "undefined" || typeof RTCRtpReceiver.getCapabilities !== "function") {
+    return true;
+  }
+  try {
+    const codecs = RTCRtpReceiver.getCapabilities("video")?.codecs;
+    if (!codecs || codecs.length === 0) return true;
+    return codecs.some((codec) => codec.mimeType.toLowerCase() === "video/h265");
+  } catch {
+    return true;
   }
 }
 

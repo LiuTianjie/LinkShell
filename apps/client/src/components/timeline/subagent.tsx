@@ -88,6 +88,7 @@ export function useSubagentProgress(item: ToolItem) {
     unknown,
     workflow: !!workflow,
     name: detail?.name ?? record?.name ?? detail?.agentType ?? "子 Agent",
+    agentType: detail?.agentType ?? record?.agentType,
     model: worker?.model ?? detail?.model,
     task: detail?.task ?? item.title.replace(/^[^:：]*[:：]\s*/, ""),
     summary:
@@ -127,9 +128,9 @@ export const SubagentCard = memo(function SubagentCard({ item }: { item: ToolIte
           <Text numberOfLines={1} style={[type.subhead, { color: colors.label, fontWeight: "600" }]}>
             {progress.name}
           </Text>
-          {progress.model ? (
+          {progress.model || (progress.agentType && progress.agentType !== progress.name) ? (
             <Text numberOfLines={1} style={[type.caption, { color: colors.tertiaryLabel }]}>
-              {progress.model}
+              {[progress.agentType && progress.agentType !== progress.name ? progress.agentType : null, progress.model].filter(Boolean).join(" · ")}
             </Text>
           ) : null}
         </View>

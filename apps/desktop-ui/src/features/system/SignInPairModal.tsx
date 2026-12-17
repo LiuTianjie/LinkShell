@@ -31,10 +31,12 @@ import {
   isElectronRuntime,
   onLanHosts,
   postDesktopMessage,
+  refreshLanDiscovery,
   startLanDiscovery,
   stopLanDiscovery,
   type LanHostEntry,
 } from "../../bridge/desktop-bridge";
+import { lanHostEntryUrl, matchLanHostEntry } from "../../core/lan-socket";
 import { DesktopIcon } from "../../icons";
 import {
   AlertDialog,
@@ -128,12 +130,17 @@ export function SignInPairModal(props: {
   useEffect(() => {
     if (!open || tab !== "pair") return undefined;
     let alive = true;
+    const cached = engine.state.getState().lanHosts;
+    if (cached.length > 0) setLanHosts(cached);
     const unsub = onLanHosts((hosts) => {
       if (alive) setLanHosts(hosts);
     });
     void startLanDiscovery()
       .then((hosts) => {
-        if (alive && hosts.length > 0) setLanHosts(hosts);
+        if (alive && hosts.length > 0) {
+          setLanHosts(hosts);
+          engine.applyLanHosts(hosts);
+        }
       })
       .catch(() => undefined);
     return () => {
@@ -146,10 +153,11 @@ export function SignInPairModal(props: {
   const handleRefreshLan = () => {
     setLanRefreshing(true);
     setPairError((prev) => ({ ...prev, lan: undefined }));
-    void startLanDiscovery()
+    void refreshLanDiscovery()
       .then((hosts) => (hosts.length > 0 ? hosts : getLanHosts()))
       .then((hosts) => {
         setLanHosts(hosts);
+        engine.applyLanHosts(hosts);
       })
       .catch(() => undefined)
       .finally(() => {
@@ -537,13 +545,23 @@ export function SignInPairModal(props: {
                   </div>
                 ) : (
                   lanHosts.map((host) => {
-                    const isLocal =
-                      engineState.localComputer?.machine.id === host.machineId ||
-                      engineState.localComputer?.relayId === host.machineId;
-                    const isCurrentOnline =
+                    const isLocal = Boolean(
+                      engineState.localComputer &&
+                        matchLanHostEntry(host, engineState.localComputer),
+                    );
+                    const hostWsUrl = lanHostEntryUrl(host);
+                    const activeConn = engineState.connection;
+                    const matchesActive = Boolean(
                       !isLocal &&
-                      engineState.connection?.computer.machine.id === host.machineId &&
-                      engineState.connection.computer.machine.online;
+                        activeConn &&
+                        matchLanHostEntry(host, activeConn.computer),
+                    );
+                    const isCurrentLanOnline = Boolean(
+                      matchesActive &&
+                        activeConn?.computer.machine.online &&
+                        (activeConn.transportMode === "lan" ||
+                          (hostWsUrl && activeConn.computer.gateway === hostWsUrl)),
+                    );
                     const addressLabel =
                       host.addresses[0] && host.port > 0
                         ? `${host.addresses[0]}:${host.port}`
@@ -561,7 +579,7 @@ export function SignInPairModal(props: {
                         <div className="ls-system-row__controls">
                           {isLocal ? (
                             <Badge>{ts("pair.lanLocal")}</Badge>
-                          ) : isCurrentOnline ? (
+                          ) : isCurrentLanOnline ? (
                             <Badge tone="ok" dot="ok">
                               {ts("pair.lanConnected")}
                             </Badge>

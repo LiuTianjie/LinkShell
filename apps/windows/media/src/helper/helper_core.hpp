@@ -283,7 +283,8 @@ inline bool IsOwnLinkShellEntry(std::string_view id, std::string_view target_exe
   std::string_view check = !target_exe.empty() ? target_exe : id;
   return EndsWithIgnoreCaseAscii(check, "\\LinkShell.exe") ||
          EndsWithIgnoreCaseAscii(check, "\\LinkShell.Screen.exe") ||
-         EndsWithIgnoreCaseAscii(check, "\\LinkShell.Media.exe");
+         EndsWithIgnoreCaseAscii(check, "\\LinkShell.Media.exe") ||
+         EndsWithIgnoreCaseAscii(check, "\\LinkShell.Viewer.exe");
 }
 
 // Resolves a window's Fusion catalog app ID with exact priority matching Fusion.cs:
@@ -421,6 +422,35 @@ inline uint16_t MapNamedKeyToVk(std::string_view name) {
       fn = fn * 10 + (lower[i] - '0');
     }
     if (fn >= 1 && fn <= 24) return static_cast<uint16_t>(0x6F + fn);
+  }
+  return 0;
+}
+
+// Strictly parses a positive 32-bit decimal PID (ASCII digits only; rejects signs, whitespace, zero, overflow, or self).
+inline uint32_t ParseParentPidValue(std::string_view raw, uint32_t current_pid) noexcept {
+  if (raw.empty() || raw.size() > 10) return 0;
+  uint64_t val = 0;
+  for (char ch : raw) {
+    if (ch < '0' || ch > '9') return 0;
+    val = val * 10ULL + static_cast<uint64_t>(ch - '0');
+    if (val > 0xFFFFFFFFULL) return 0;
+  }
+  if (val == 0) return 0;
+  uint32_t pid = static_cast<uint32_t>(val);
+  return pid == current_pid ? 0 : pid;
+}
+
+inline uint32_t ParseParentPidArgs(int argc, const char* const* argv, uint32_t current_pid) noexcept {
+  for (int i = 1; i < argc; ++i) {
+    if (!argv[i]) continue;
+    std::string_view arg(argv[i]);
+    if (arg == "--parent-pid" && i + 1 < argc && argv[i + 1]) {
+      return ParseParentPidValue(argv[i + 1], current_pid);
+    }
+    constexpr std::string_view kPrefix = "--parent-pid=";
+    if (arg.size() > kPrefix.size() && arg.substr(0, kPrefix.size()) == kPrefix) {
+      return ParseParentPidValue(arg.substr(kPrefix.size()), current_pid);
+    }
   }
   return 0;
 }

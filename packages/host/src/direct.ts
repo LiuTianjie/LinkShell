@@ -14,7 +14,9 @@ const MAX_QUEUE_BYTES = 2 * 1024 * 1024;
 /** Fallback poll interval in case werift misses a `bufferedAmountLow` transition. */
 const DRAIN_POLL_MS = 25;
 /** How long to look for addresses before answering with the ones found. */
-const GATHER_MS = 2500;
+const GATHER_MS = 1500;
+const GATHER_BOTH_GRACE_MS = 50;
+const GATHER_HOST_ONLY_GRACE_MS = 650;
 
 export interface DirectStreamHandler {
   data(bytes: Uint8Array): void;
@@ -68,7 +70,7 @@ export class DirectPeer {
     try {
       await connection.setRemoteDescription({ type: "offer", sdp });
       await connection.setLocalDescription(await connection.createAnswer());
-      await gathered(connection);
+      await gathered(connection, this.iceServers.length > 0);
       if (this.connection !== connection) throw new Error("direct connection superseded");
       const answer = connection.localDescription?.sdp;
       if (!answer) throw new Error("no answer could be made");
@@ -226,25 +228,63 @@ export class DirectPeer {
   }
 }
 
-/** Resolves once the connection has gathered its addresses, or has looked long enough. */
-function gathered(connection: RTCPeerConnection): Promise<void> {
+/**
+ * Resolves once the connection has gathered its addresses, or early once usable host/srflx
+ * candidates have arrived instead of stalling 1.5-2.5 s on unreachable STUN/IPv6 servers.
+ */
+function gathered(connection: RTCPeerConnection, hasIceServers: boolean): Promise<void> {
   if (connection.iceGatheringState === "complete") return Promise.resolve();
   return new Promise((resolve) => {
     let settled = false;
-    let sub: { unSubscribe?: () => void } | undefined;
+    let hasHost = false;
+    let hasSrflx = false;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    let stateSub: { unSubscribe?: () => void } | undefined;
+    let candSub: { unSubscribe?: () => void } | undefined;
     const finish = () => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      sub?.unSubscribe?.();
+      clearTimeout(hardTimer);
+      if (settleTimer) clearTimeout(settleTimer);
+      stateSub?.unSubscribe?.();
+      candSub?.unSubscribe?.();
       resolve();
     };
-    const timer = setTimeout(finish, GATHER_MS);
-    timer.unref();
-    sub = connection.iceGatheringStateChange.subscribe((state) => {
-      if (state !== "complete") return;
-      finish();
+    const armSettle = (delayMs: number) => {
+      if (settleTimer) clearTimeout(settleTimer);
+      settleTimer = setTimeout(finish, delayMs);
+      settleTimer.unref?.();
+    };
+    const hostOnlyGraceMs = hasIceServers ? GATHER_HOST_ONLY_GRACE_MS : GATHER_BOTH_GRACE_MS;
+    const observeLine = (line: string | undefined) => {
+      if (!line) return;
+      if (line.includes(" typ host")) hasHost = true;
+      if (line.includes(" typ srflx")) hasSrflx = true;
+      if (hasHost && hasSrflx) {
+        armSettle(GATHER_BOTH_GRACE_MS);
+      } else if (hasHost && !settleTimer) {
+        armSettle(hostOnlyGraceMs);
+      }
+    };
+    const hardTimer = setTimeout(finish, GATHER_MS);
+    hardTimer.unref?.();
+    stateSub = connection.iceGatheringStateChange.subscribe((state) => {
+      if (state === "complete") finish();
     });
+    candSub = connection.onIceCandidate.subscribe((candidate) => {
+      if (!candidate) {
+        finish();
+        return;
+      }
+      observeLine(candidate.candidate);
+    });
+    // Also inspect candidates already embedded in localDescription during setLocalDescription.
+    const existing = connection.localDescription?.sdp;
+    if (existing) {
+      for (const line of existing.split(/\r?\n/)) {
+        if (line.startsWith("a=candidate:")) observeLine(line);
+      }
+    }
     if (connection.iceGatheringState === "complete") finish();
   });
 }

@@ -1,5 +1,6 @@
 import AppKit
 import CoreVideo
+import Darwin
 import Foundation
 import IOSurface
 import LinkShellScreen
@@ -178,11 +179,9 @@ private final class NativeScreenRelay {
       return
     }
     // Thread-safe mailbox: never schedule frames on the Electron/AppKit main thread.
-    // On macOS 14+, CAMetalDisplayLink drives tear-free 120 Hz ProMotion VSync at 1-frame latency.
-    // On macOS 13 (legacy 60 Hz CVDisplayLink), draw immediately in low-latency mode to avoid 16.7ms stalls.
-    if #available(macOS 14.0, *) {
-      sink.receive(picture)
-    } else if !smooth {
+    // Immediate mode submits on the dedicated Metal render thread with displaySyncEnabled = false
+    // (0 ms VSync wait, tear-free via WindowServer); smooth mode uses CAMetalDisplayLink VSync pacing.
+    if !smooth {
       sink.receiveImmediate(picture)
     } else {
       sink.receive(picture)
@@ -218,23 +217,174 @@ private final class NativeScreenRelay {
   }
 }
 
+/// Keeps a single pre-spawned `--desktop-media` standby child warm with `WebRTC.framework` and
+/// SSL/VideoToolbox already initialized so opening or switching remote screens avoids cold dyld lag.
+final class WarmDesktopMedia {
+  struct Standby {
+    let helper: String
+    let process: Process
+    let input: Pipe
+    let output: Pipe
+  }
+
+  private static let lock = NSLock()
+  private static var standby: Standby?
+  private static var shuttingDown = false
+  private static var terminateObserverInstalled = false
+
+  private static func installTerminateObserverIfNeeded() {
+    guard !terminateObserverInstalled else { return }
+    terminateObserverInstalled = true
+    DispatchQueue.main.async {
+      NotificationCenter.default.addObserver(
+        forName: NSApplication.willTerminateNotification,
+        object: nil,
+        queue: .main
+      ) { _ in
+        WarmDesktopMedia.shutdown()
+      }
+    }
+  }
+
+  static func warm(helper: String) {
+    guard FileManager.default.isExecutableFile(atPath: helper) else { return }
+    lock.lock()
+    if shuttingDown { lock.unlock(); return }
+    if let existing = standby, existing.helper == helper, existing.process.isRunning {
+      lock.unlock()
+      return
+    }
+    let old = standby
+    standby = nil
+    installTerminateObserverIfNeeded()
+    lock.unlock()
+
+    if let old { terminate(old) }
+
+    let process = Process()
+    let input = Pipe()
+    let output = Pipe()
+    process.executableURL = URL(fileURLWithPath: helper)
+    process.arguments = ["--desktop-media"]
+    process.standardInput = input
+    process.standardOutput = output
+    process.standardError = FileHandle.standardError
+    process.terminationHandler = { [weak process] _ in
+      lock.lock()
+      if let current = standby, current.process === process {
+        standby = nil
+      }
+      lock.unlock()
+    }
+    do {
+      try process.run()
+      try? input.fileHandleForReading.close()
+      try? output.fileHandleForWriting.close()
+      let created = Standby(helper: helper, process: process, input: input, output: output)
+      lock.lock()
+      if shuttingDown || standby != nil {
+        lock.unlock()
+        terminate(created)
+      } else {
+        standby = created
+        lock.unlock()
+      }
+    } catch {
+      try? input.fileHandleForReading.close()
+      try? input.fileHandleForWriting.close()
+      try? output.fileHandleForReading.close()
+      try? output.fileHandleForWriting.close()
+    }
+  }
+
+  static func claim(helper: String) -> Standby? {
+    lock.lock()
+    guard let existing = standby, existing.helper == helper, existing.process.isRunning else {
+      lock.unlock()
+      return nil
+    }
+    standby = nil
+    lock.unlock()
+    existing.process.terminationHandler = nil
+    return existing
+  }
+
+  static func shutdown() {
+    lock.lock()
+    shuttingDown = true
+    let old = standby
+    standby = nil
+    lock.unlock()
+    if let old { terminate(old) }
+  }
+
+  private static func terminate(_ item: Standby) {
+    try? item.input.fileHandleForWriting.close()
+    try? item.output.fileHandleForReading.close()
+    terminateProcessWithEscalation(item.process)
+  }
+}
+
+/// Sends SIGTERM to a fallback `--desktop-media` child process and escalates to SIGKILL after
+/// `timeoutMs` on a utility queue if the WebRTC child fails to exit promptly.
+private func terminateProcessWithEscalation(_ proc: Process, timeoutMs: Int = 500) {
+  // Clear once on caller thread; never mutate Foundation's non-thread-safe terminationHandler off-thread.
+  proc.terminationHandler = nil
+  guard proc.isRunning else { return }
+  let pid = proc.processIdentifier
+  proc.terminate()
+  DispatchQueue.global(qos: .utility).async {
+    let deadline = DispatchTime.now() + .milliseconds(timeoutMs)
+    while proc.isRunning && DispatchTime.now() < deadline {
+      Thread.sleep(forTimeInterval: 0.025)
+    }
+    if proc.isRunning, pid > 0 {
+      _ = Darwin.kill(pid, SIGKILL)
+    }
+  }
+}
+
 /// A real NSView in Electron's window, not a floating window or Chromium video surface.
-/// Only signalling/status reaches Node. Mach IPC delivers IOSurfaces directly to the Metal mailbox.
+/// Primary path: single-process in-Electron `NativeDirectReceiver` (Rust UDP + VideoToolbox +
+/// Metal `DesktopScreenFrameSink` + `ScreenAudioPlayer`) with ZERO `--desktop-media` child process
+/// and ZERO Mach IPC. Falls back lazily to `--desktop-media` WebRTC only for legacy hosts or
+/// TURN-only networks.
 final class NativeScreen: NSObject {
+  private enum TransportMode {
+    /// Waiting for the host's first signaling frame (`native.offer` vs legacy `rtc.*`).
+    case probing
+    /// Active single-process Rust UDP + VideoToolbox + Metal path.
+    case nativeDirect
+    /// Lazily spawned `--desktop-media` WebRTC + Mach IOSurface fallback path.
+    case webrtcFallback
+  }
+
   static var current: NativeScreen?
   static var desiredSystemShortcutCapture = false
   let id: String
+  private let helperPath: String
+  private let preferH264: Bool
   private weak var host: NSView?
   private let clip = DesktopScreenClipView(frame: .zero)
-  private let surface = DesktopScreenSurface(frame: .zero)
+  private let surface: DesktopScreenSurface
   private let shortcutCapture = SystemShortcutCapture(physicalKeys: false, forwardsModifiers: false)
-  private let port: DesktopFramePort
-  private let process = Process()
-  private let input = Pipe()
-  private let output = Pipe()
-  private let pipe: DesktopMediaPipe
   private let callback: Callback
-  private var relay: NativeScreenRelay!
+
+  // Single-process native UDP receiver + audio player (active in `.probing` and `.nativeDirect`)
+  private var mode: TransportMode = .probing
+  private var directReceiver: NativeDirectReceiver?
+  private var audioPlayer: ScreenAudioPlayer?
+  /// Non-`native` signals (`session`, `control`, `screen.configure`) cached in case WebRTC fallback activates.
+  private var fallbackSignalLog: [[String: Any]] = []
+
+  // Lazy `--desktop-media` WebRTC fallback resources (nil until `.webrtcFallback`)
+  private var port: DesktopFramePort?
+  private var process: Process?
+  private var input: Pipe?
+  private var output: Pipe?
+  private var pipe: DesktopMediaPipe?
+  private var relay: NativeScreenRelay?
+
   private var closed = false
   private var ready = false
   private var pending: [[String: Any]] = []
@@ -265,11 +415,8 @@ final class NativeScreen: NSObject {
     systemShortcutCapture: Bool = NativeScreen.desiredSystemShortcutCapture,
     callback: Callback
   ) throws {
-    guard let port = DesktopFramePort(receiver: true) else {
-      throw NSError(domain: "LinkShellScreen", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法创建原生画面通道"])
-    }
-    self.port = port
-    pipe = DesktopMediaPipe(output: input.fileHandleForWriting)
+    self.helperPath = helper
+    self.preferH264 = preferH264
     self.host = host
     self.id = id
     self.rect = rect
@@ -280,18 +427,84 @@ final class NativeScreen: NSObject {
     self.fullScreen = fullScreen
     self.systemShortcutCaptureEnabled = systemShortcutCapture
     self.callback = callback
+    self.surface = DesktopScreenSurface(frame: .zero, smooth: smooth)
     super.init()
-    let relay = NativeScreenRelay(screen: self, frameSink: surface.frameSink, smooth: smooth)
-    self.relay = relay
+
     surface.fullScreen = fullScreen
     clip.overlayOpen = overlayOpen
     clip.addSubview(surface)
     host.addSubview(clip, positioned: .above, relativeTo: nil)
-    surface.onInput = { [weak self] message, replaceable in
-      guard let self, self.ready else { return }
-      self.pipe.send(["type": "input", "message": message, "replaceable": replaceable])
+
+    // Wire in-process native direct receiver & audio player immediately (0 ms startup, zero child process).
+    let receiver = NativeDirectReceiver(frameSink: surface.frameSink, smooth: smooth, preferH264: preferH264)
+    let player = ScreenAudioPlayer(muted: audioMuted)
+    self.directReceiver = receiver
+    self.audioPlayer = player
+
+    receiver.onSignal = { [weak self] message in
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.closed, self.mode != .webrtcFallback else { return }
+        self.callback.call(["id": self.id, "type": "signal", "message": message])
+      }
     }
-    surface.onFirstFrame = { [weak self] in self?.pipe.send(["type": "presented"]) }
+    receiver.onStatus = { [weak self] status in
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.closed, self.mode != .webrtcFallback else { return }
+        self.callback.call(["id": self.id, "type": "status", "status": status])
+      }
+    }
+    receiver.onCursor = { [weak self] cursor in
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.closed, self.mode != .webrtcFallback else { return }
+        self.surface.updateCursor(cursor)
+      }
+    }
+    receiver.onControlChanged = { [weak self] enabled, physicalKeys in
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.closed, self.mode != .webrtcFallback else { return }
+        self.surface.controlEnabled = enabled
+        self.surface.physicalKeys = physicalKeys
+        self.shortcutCapture.physicalKeys = physicalKeys
+        self.syncSystemShortcutCapture()
+      }
+    }
+    receiver.onAudioPacket = { [weak player] packet in
+      player?.enqueue(packet)
+    }
+    receiver.onFallbackToWebRTC = { [weak self] reason in
+      DispatchQueue.main.async { [weak self] in
+        self?.activateWebRtcFallback(notifyHost: true, reason: reason, initialSignal: nil)
+      }
+    }
+    receiver.onTerminalError = { [weak self] errPayload in
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.closed else { return }
+        self.fail(DesktopScreenFailure.fromIpcError(errPayload))
+      }
+    }
+
+    surface.onMove = { [weak self] x, y, replaceable in
+      guard let self, !self.closed else { return }
+      if self.mode == .webrtcFallback {
+        guard self.ready else { return }
+        self.pipe?.sendMove(x: x, y: y, replaceable: replaceable)
+      } else {
+        self.directReceiver?.sendPointerMove(x: x, y: y, replaceable: replaceable)
+      }
+    }
+    surface.onInput = { [weak self] message, replaceable in
+      guard let self, !self.closed else { return }
+      if self.mode == .webrtcFallback {
+        guard self.ready else { return }
+        self.pipe?.send(["type": "input", "message": message, "replaceable": replaceable])
+      } else {
+        self.directReceiver?.sendInput(message, replaceable: replaceable)
+      }
+    }
+    surface.onFirstFrame = { [weak self] in
+      guard let self, self.mode == .webrtcFallback else { return }
+      self.pipe?.send(["type": "presented"])
+    }
     surface.onFailure = { [weak self] error in self?.fail(DesktopScreenFailure.fromSurfaceError(error)) }
     surface.onExitFullScreen = { [weak self] in
       guard let self, !self.closed else { return }
@@ -301,54 +514,19 @@ final class NativeScreen: NSObject {
       self?.syncSystemShortcutCapture()
     }
     shortcutCapture.onInput = { [weak self] message in
-      guard let self, self.ready, !self.closed else { return }
-      self.pipe.send(["type": "input", "message": message, "replaceable": false])
+      guard let self, !self.closed else { return }
+      if self.mode == .webrtcFallback {
+        guard self.ready else { return }
+        self.pipe?.send(["type": "input", "message": message, "replaceable": false])
+      } else {
+        self.directReceiver?.sendInput(message, replaceable: false)
+      }
     }
     shortcutCapture.onReleaseAll = { [weak self] in
       guard let self, !self.closed else { return }
       self.surface.releaseHeldInputs()
     }
-    process.executableURL = URL(fileURLWithPath: helper)
-    process.arguments = ["--desktop-media"]
-    process.standardInput = input
-    process.standardOutput = output
-    process.standardError = FileHandle.standardError
-    process.terminationHandler = { [weak relay] _ in
-      relay?.dispatchFailure(DesktopScreenFailure(
-        code: DesktopScreenFailure.Code.transportDisconnected,
-        recoverable: true,
-        fallbackImmediately: false,
-        message: "原生画面进程已退出，请重新连接"
-      ))
-    }
-    do {
-      try process.run()
-      // Close the parent's duplicate child ends so EOF reflects actual child termination.
-      try? input.fileHandleForReading.close()
-      try? output.fileHandleForWriting.close()
-      port.receive(child: process.processIdentifier) { [weak relay, pipe] shared, token, metadata in
-        guard let relay else { pipe.send(["type": "release", "token": token]); return }
-        relay.receiveFrame(shared, token: token, metadata: metadata) { pipe.send(["type": "release", "token": token]) }
-      }
-      DesktopMediaPipe.read(output.fileHandleForReading, each: { [weak relay] in relay?.dispatchEvent($0) }, end: { [weak relay] in
-        relay?.dispatchFailure(DesktopScreenFailure(
-          code: DesktopScreenFailure.Code.transportDisconnected,
-          recoverable: true,
-          fallbackImmediately: false,
-          message: "原生画面连接已关闭，请重新连接"
-        ))
-      })
-      pipe.send(["type": "start", "port": port.name, "smooth": smooth, "preferH264": preferH264, "audioMuted": audioMuted])
-    } catch { stop(); throw error }
-    let timeout = DispatchWorkItem { [weak self] in
-      self?.fail(DesktopScreenFailure(
-        code: DesktopScreenFailure.Code.transportTimeout,
-        recoverable: true,
-        fallbackImmediately: false,
-        message: "原生画面进程未就绪，请重新连接"
-      ))
-    }
-    startup = timeout; DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
+
     layout()
     // The rate this Mac can show, as the phone works out its own: frames beyond it would be
     // encoded and sent only to be dropped here, bits taken from every frame that is shown.
@@ -371,8 +549,121 @@ final class NativeScreen: NSObject {
     syncSystemShortcutCapture()
   }
 
+  /// Transitions seamlessly from single-process native UDP to the `--desktop-media` WebRTC
+  /// child process (reusing the same Metal `DesktopScreenSurface` and `/stream` WebSocket).
+  private func activateWebRtcFallback(notifyHost: Bool, reason: String?, initialSignal: [String: Any]?) {
+    guard !closed, mode != .webrtcFallback else { return }
+    mode = .webrtcFallback
+    directReceiver?.stop()
+    directReceiver = nil
+    audioPlayer?.stop()
+    audioPlayer = nil
+
+    if notifyHost {
+      var msg: [String: Any] = ["t": "native.fallback"]
+      if let reason, !reason.isEmpty { msg["reason"] = reason }
+      callback.call(["id": id, "type": "signal", "message": msg])
+    }
+
+    guard let createdPort = DesktopFramePort(receiver: true) else {
+      fail(DesktopScreenFailure(
+        code: DesktopScreenFailure.Code.nativeUnavailable,
+        recoverable: true,
+        fallbackImmediately: true,
+        message: "无法创建原生画面通道"
+      ))
+      return
+    }
+    self.port = createdPort
+    let rawClaimed = WarmDesktopMedia.claim(helper: helperPath)
+    let claimed = (rawClaimed?.process.isRunning == true) ? rawClaimed : nil
+    let proc = claimed?.process ?? Process()
+    let inPipe = claimed?.input ?? Pipe()
+    let outPipe = claimed?.output ?? Pipe()
+    let mediaPipe = DesktopMediaPipe(output: inPipe.fileHandleForWriting)
+    let frameRelay = NativeScreenRelay(screen: self, frameSink: surface.frameSink, smooth: wantedSmooth)
+
+    self.process = proc
+    self.input = inPipe
+    self.output = outPipe
+    self.pipe = mediaPipe
+    self.relay = frameRelay
+
+    // Queue cached session/control signals plus the triggering `rtc` message for delivery on `ready`.
+    for cached in fallbackSignalLog {
+      if pending.count < 128 { pending.append(["type": "signal", "message": cached]) }
+    }
+    fallbackSignalLog.removeAll()
+    if let initialSignal, pending.count < 128 {
+      pending.append(["type": "signal", "message": initialSignal])
+    }
+
+    proc.terminationHandler = { [weak frameRelay] _ in
+      frameRelay?.dispatchFailure(DesktopScreenFailure(
+        code: DesktopScreenFailure.Code.transportDisconnected,
+        recoverable: true,
+        fallbackImmediately: false,
+        message: "原生画面进程已退出，请重新连接"
+      ))
+    }
+
+    do {
+      if claimed == nil {
+        proc.executableURL = URL(fileURLWithPath: helperPath)
+        proc.arguments = ["--desktop-media"]
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.standardError
+        try proc.run()
+        // Close the parent's duplicate child ends so EOF reflects actual child termination.
+        try? inPipe.fileHandleForReading.close()
+        try? outPipe.fileHandleForWriting.close()
+      }
+      createdPort.receive(child: proc.processIdentifier) { [weak frameRelay, mediaPipe] shared, token, metadata in
+        guard let frameRelay else { mediaPipe.sendRelease(token); return }
+        frameRelay.receiveFrame(shared, token: token, metadata: metadata) { mediaPipe.sendRelease(token) }
+      }
+      DesktopMediaPipe.read(outPipe.fileHandleForReading, each: { [weak frameRelay] in frameRelay?.dispatchEvent($0) }, end: { [weak frameRelay] in
+        frameRelay?.dispatchFailure(DesktopScreenFailure(
+          code: DesktopScreenFailure.Code.transportDisconnected,
+          recoverable: true,
+          fallbackImmediately: false,
+          message: "原生画面连接已关闭，请重新连接"
+        ))
+      })
+      mediaPipe.send([
+        "type": "start",
+        "port": createdPort.name,
+        "smooth": wantedSmooth,
+        "preferH264": preferH264,
+        "audioMuted": wantedAudioMuted,
+      ])
+    } catch {
+      fail(DesktopScreenFailure(
+        code: DesktopScreenFailure.Code.nativeUnavailable,
+        recoverable: true,
+        fallbackImmediately: true,
+        message: error.localizedDescription
+      ))
+      return
+    }
+
+    let timeout = DispatchWorkItem { [weak self] in
+      self?.fail(DesktopScreenFailure(
+        code: DesktopScreenFailure.Code.transportTimeout,
+        recoverable: true,
+        fallbackImmediately: false,
+        message: "原生画面进程未就绪，请重新连接"
+      ))
+    }
+    startup = timeout
+    DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
+  }
+
   deinit {
     relay?.close()
+    directReceiver?.stop()
+    audioPlayer?.stop()
     for observer in observers { NotificationCenter.default.removeObserver(observer) }
     observers.removeAll()
     shortcutCapture.teardown()
@@ -393,16 +684,16 @@ final class NativeScreen: NSObject {
   }
 
   fileprivate func handleMainEvent(_ value: [String: Any]) {
-    guard !closed else { return }
+    guard !closed, mode == .webrtcFallback else { return }
     switch value["type"] as? String {
     case "ready":
       ready = true; startup?.cancel(); startup = nil
       let showing = visible && !clip.isHidden
       lastSentVisible = showing
-      pipe.send(["type": "visible", "enabled": showing])
-      pipe.send(["type": "control", "enabled": wantedControl])
-      pipe.send(["type": "pacing", "smooth": wantedSmooth])
-      for message in pending { pipe.send(message) }
+      pipe?.send(["type": "visible", "enabled": showing])
+      pipe?.send(["type": "control", "enabled": wantedControl])
+      pipe?.send(["type": "pacing", "smooth": wantedSmooth])
+      for message in pending { pipe?.send(message) }
       pending.removeAll()
     case "surfaceControl":
       surface.controlEnabled = value["enabled"] as? Bool == true
@@ -450,13 +741,22 @@ final class NativeScreen: NSObject {
       if let enabled = DesktopScreenBridge.boolean(value["enabled"]) {
         wantedControl = enabled
         MainActor.assumeIsolated { fullScreenOverlay?.updateState(control: wantedControl, audioMuted: wantedAudioMuted) }
-        if ready { pipe.send(["type": "control", "enabled": enabled]) }
+        if mode == .webrtcFallback {
+          if ready { pipe?.send(["type": "control", "enabled": enabled]) }
+        } else {
+          directReceiver?.setControl(enabled)
+        }
       }
     case "pacing":
       if let smooth = DesktopScreenBridge.boolean(value["smooth"]) {
         wantedSmooth = smooth
-        relay.setSmooth(smooth)
-        if ready { pipe.send(["type": "pacing", "smooth": smooth]) }
+        relay?.setSmooth(smooth)
+        surface.setSmooth(smooth)
+        if mode == .webrtcFallback {
+          if ready { pipe?.send(["type": "pacing", "smooth": smooth]) }
+        } else {
+          directReceiver?.setSmooth(smooth)
+        }
       }
     case "systemShortcutCapture":
       if let enabled = DesktopScreenBridge.boolean(value["enabled"]) {
@@ -470,21 +770,39 @@ final class NativeScreen: NSObject {
         wantedAudioMuted = !enabled
       }
       MainActor.assumeIsolated { fullScreenOverlay?.updateState(control: wantedControl, audioMuted: wantedAudioMuted) }
-      if ready { pipe.send(value) }
-      else if pending.count < 128 { pending.append(value) }
+      if mode == .webrtcFallback {
+        if ready { pipe?.send(value) }
+        else if pending.count < 128 { pending.append(value) }
+      } else {
+        audioPlayer?.setMuted(wantedAudioMuted)
+      }
     case "signal":
       guard let message = value["message"] as? [String: Any], DesktopMediaIPC.data(message) != nil else { return }
-      let command: [String: Any] = ["type": "signal", "message": message]
-      if ready { pipe.send(command) }
-      else if pending.count < 128 { pending.append(command) }
-      else {
-        fail(DesktopScreenFailure(
-          code: DesktopScreenFailure.Code.negotiationFailed,
-          recoverable: true,
-          fallbackImmediately: false,
-          message: "原生画面协商队列已满，请重新连接"
-        ))
+      if mode == .webrtcFallback {
+        let command: [String: Any] = ["type": "signal", "message": message]
+        if ready { pipe?.send(command) }
+        else if pending.count < 128 { pending.append(command) }
+        else {
+          fail(DesktopScreenFailure(
+            code: DesktopScreenFailure.Code.negotiationFailed,
+            recoverable: true,
+            fallbackImmediately: false,
+            message: "原生画面协商队列已满，请重新连接"
+          ))
+        }
+        return
       }
+      // Legacy host or WebRTC-only stream sent `rtc.*` directly without `native.offer`: switch cleanly.
+      if message["rtc"] != nil {
+        activateWebRtcFallback(notifyHost: false, reason: nil, initialSignal: message)
+        return
+      }
+      if let native = message["native"] as? [String: Any], (native["t"] as? String) == "offer" {
+        mode = .nativeDirect
+      } else if message["native"] == nil, fallbackSignalLog.count < 32 {
+        fallbackSignalLog.append(message)
+      }
+      directReceiver?.receiveSignal(message)
     default: break
     }
   }
@@ -524,9 +842,14 @@ final class NativeScreen: NSObject {
     let showing = visible && !clipped.isEmpty && !clipped.isNull
     clip.isHidden = !showing
     surface.setActive(showing)
-    if ready, lastSentVisible != showing {
+    if mode == .webrtcFallback {
+      if ready, lastSentVisible != showing {
+        lastSentVisible = showing
+        pipe?.send(["type": "visible", "enabled": showing])
+      }
+    } else if lastSentVisible != showing {
       lastSentVisible = showing
-      pipe.send(["type": "visible", "enabled": showing])
+      directReceiver?.setVisible(showing)
     }
     guard showing else {
       clip.applyCutouts([], in: host)
@@ -576,7 +899,13 @@ final class NativeScreen: NSObject {
   func stop() {
     guard !closed else { return }
     closed = true
-    relay.close()
+    relay?.close()
+    relay = nil
+    directReceiver?.stop()
+    directReceiver = nil
+    audioPlayer?.stop()
+    audioPlayer = nil
+    fallbackSignalLog.removeAll()
     startup?.cancel(); startup = nil
     for observer in observers { NotificationCenter.default.removeObserver(observer) }
     observers.removeAll()
@@ -589,10 +918,18 @@ final class NativeScreen: NSObject {
     }
     surface.stop(); clip.removeFromSuperview()
     pending.removeAll(); ready = false
-    pipe.send(["type": "stop"]); pipe.close()
-    port.stop()
-    process.terminationHandler = nil
-    if process.isRunning { process.terminate() }
+    pipe?.send(["type": "stop"]); pipe?.close()
+    pipe = nil
+    port?.stop()
+    port = nil
+    try? input?.fileHandleForWriting.close()
+    try? output?.fileHandleForReading.close()
+    input = nil
+    output = nil
+    if let proc = process {
+      terminateProcessWithEscalation(proc)
+    }
+    process = nil
     callback.release()
     if NativeScreen.current === self { NativeScreen.current = nil }
   }

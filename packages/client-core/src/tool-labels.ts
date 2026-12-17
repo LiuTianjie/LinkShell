@@ -484,6 +484,13 @@ function readLabel(item: ToolItem): ToolLabel {
     case "workflow":
       if (detail?.type === "subagent") label.subject = firstLine(detail.task ?? detail.name ?? detail.agentType ?? "", 80) || undefined;
       break;
+    case "agent_message":
+    case "agent_wait":
+    case "agent_stop":
+    case "agent_resume":
+    case "agent_list":
+      if (detail?.type === "subagent") label.subject = firstLine(detail.name ?? detail.task ?? detail.agentType ?? "", 80) || undefined;
+      break;
     case "skill":
       if (detail?.type === "skill") label.subject = `/${detail.name.replace(/^\//, "")}`;
       label.style = "code";

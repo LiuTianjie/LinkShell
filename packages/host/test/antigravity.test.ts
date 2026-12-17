@@ -1,6 +1,7 @@
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 import {
   ANTIGRAVITY_ACP_VERSION,
@@ -754,6 +755,209 @@ describe("Antigravity goal and metadata hardening", () => {
       expect(runningWatcher?.goal).toBeNull();
       expect(updates.filter((u) => u.sessionUpdate === "ls_goal").at(-1)).toEqual({ sessionUpdate: "ls_goal", goal: null });
       clearInterval(runningWatcher?.timer);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Antigravity sub-session leak prevention and Swarm / Teamwork / Boost / Workflow support", () => {
+  it("excludes subagents, nesting_depth > 0, agent_name, conversation_parents, CLI source, and hidden workflow trajectories from top-level sessions and sessionExists", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ls-agy-leak-"));
+    try {
+      const dataDir = join(root, ".gemini", "antigravity");
+      const ids = [
+        "10000000-0000-4000-8000-000000000001", // top-level real session
+        "10000000-0000-4000-8000-000000000002", // normal child via parent_conversation_id
+        "10000000-0000-4000-8000-000000000003", // empty parent but nesting_depth = 2
+        "10000000-0000-4000-8000-000000000004", // empty parent but agent_name = 'DeepCoder'
+        "10000000-0000-4000-8000-000000000005", // CLI source row in desktop DB
+        "10000000-0000-4000-8000-000000000006", // missing from conversation_summaries, present in conversation_parents
+        "10000000-0000-4000-8000-000000000007", // hidden run_workflow main-agent reported by live LS annotations.hidden
+        "10000000-0000-4000-8000-000000000008", // side question cascade in parent annotations.sideQuestionCascadeIds
+      ];
+      for (const id of ids) {
+        const logs = join(dataDir, "brain", id, ".system_generated", "logs");
+        mkdirSync(logs, { recursive: true });
+        writeFileSync(join(logs, "transcript.jsonl"), `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: `<USER_REQUEST>\nprompt ${id.slice(-1)}\n</USER_REQUEST>` })}\n`);
+      }
+      mkdirSync(join(dataDir, "daemon"), { recursive: true });
+      writeFileSync(
+        join(dataDir, "daemon", "hub_55499.json"),
+        JSON.stringify({ pid: process.pid, httpPort: 55499, csrfToken: "leak-tok" }),
+        { mode: 0o600 },
+      );
+
+      const db = new DatabaseSync(join(dataDir, "conversation_summaries.db"));
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT,
+          last_modified_time TEXT,
+          workspace_uris TEXT,
+          status TEXT,
+          parent_conversation_id TEXT,
+          killed INTEGER,
+          agent_name TEXT,
+          nesting_depth INTEGER,
+          source TEXT,
+          app_data_dir TEXT
+        );
+        CREATE TABLE conversation_parents (
+          conversation_id TEXT PRIMARY KEY,
+          parent_id TEXT NOT NULL
+        ) WITHOUT ROWID;
+      `);
+      const ins = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      const ws = JSON.stringify([`file://${root}`]);
+      ins.run(ids[0], "Resume Unfinished Codex Task", "2026-12-17T12:00:00Z", ws, "CASCADE_RUN_STATUS_IDLE", "", 0, "", 0, "", "antigravity");
+      ins.run(ids[1], "", "2026-12-17T12:01:00Z", ws, "CASCADE_RUN_STATUS_IDLE", ids[0], 0, "swarm", 1, "", "antigravity");
+      ins.run(ids[2], "", "2026-12-17T12:02:00Z", ws, "CASCADE_RUN_STATUS_IDLE", "", 0, "", 2, "", "antigravity");
+      ins.run(ids[3], "", "2026-12-17T12:03:00Z", ws, "CASCADE_RUN_STATUS_IDLE", "", 0, "DeepCoder", 0, "", "antigravity");
+      ins.run(ids[4], "", "2026-12-17T12:04:00Z", ws, "CASCADE_RUN_STATUS_IDLE", "", 0, "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", "antigravity-cli");
+      ins.run(ids[6], "", "2026-12-17T12:05:00Z", ws, "CASCADE_RUN_STATUS_IDLE", "", 0, "", 0, "", "antigravity");
+      ins.run(ids[7], "", "2026-12-17T12:06:00Z", ws, "CASCADE_RUN_STATUS_IDLE", "", 0, "", 0, "", "antigravity");
+      db.prepare(`INSERT INTO conversation_parents VALUES (?, ?)`).run(ids[5], ids[0]);
+      db.close();
+
+      const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+        if (String(url).endsWith("/GetStatus")) return Response.json({ ok: true });
+        if (String(url).endsWith("/GetAllCascadeTrajectories")) {
+          return Response.json({
+            trajectorySummaries: {
+              [ids[0]]: { annotations: { title: "Resume Unfinished Codex Task", sideQuestionCascadeIds: [ids[7]] } },
+              [ids[6]]: { annotations: { hidden: true }, trajectoryMetadata: { parentConversationId: ids[0], rootConversationId: ids[0] } },
+            },
+          });
+        }
+        return Response.json({});
+      });
+
+      const driver = new AntigravityDriver({
+        hostVersion: "test",
+        env: { PATH: "", HOME: root, ANTIGRAVITY_APP_DATA_DIR: dataDir },
+      });
+      try {
+        const listed = await driver.listSessions(50);
+        expect(listed.map((s) => s.nativeId)).toEqual([ids[0]]);
+        expect(driver.sessionExists(ids[0], root)).toBe(true);
+        for (const leaked of ids.slice(1)) {
+          expect(driver.sessionExists(leaked, root)).toBe(false);
+        }
+      } finally {
+        await driver.stop();
+        request.mockRestore();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("follows depth-5 Teamwork trees with accurate agent names and maps Swarm board tools + update_steps to native plan updates", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ls-agy-teamwork-depth-"));
+    try {
+      const dataDir = join(root, ".gemini", "antigravity");
+      const chain = [
+        { id: "20000000-0000-4000-8000-000000000000", parent: "", agentName: "", depth: 0, title: "Teamwork Root" },
+        { id: "20000000-0000-4000-8000-000000000001", parent: "20000000-0000-4000-8000-000000000000", agentName: "teamwork", depth: 1, title: "" },
+        { id: "20000000-0000-4000-8000-000000000002", parent: "20000000-0000-4000-8000-000000000001", agentName: "teamwork_orchestrator", depth: 2, title: "" },
+        { id: "20000000-0000-4000-8000-000000000003", parent: "20000000-0000-4000-8000-000000000002", agentName: "self", depth: 3, title: "" },
+        { id: "20000000-0000-4000-8000-000000000004", parent: "20000000-0000-4000-8000-000000000003", agentName: "self", depth: 4, title: "" },
+        { id: "20000000-0000-4000-8000-000000000005", parent: "20000000-0000-4000-8000-000000000004", agentName: "teamwork_worker", depth: 5, title: "" },
+      ];
+      for (const node of chain) {
+        const logs = join(dataDir, "brain", node.id, ".system_generated", "logs");
+        mkdirSync(logs, { recursive: true });
+        if (node.depth === 0) {
+          writeFileSync(
+            join(logs, "transcript.jsonl"),
+            [
+              JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n/swarm build feature\n</USER_REQUEST>\n<SWARM>internal</SWARM>" }),
+              JSON.stringify({
+                step_index: 1,
+                type: "PLANNER_RESPONSE",
+                tool_calls: [
+                  { id: "tc-steps", name: "update_steps", args: { steps: [{ title: "Audit", status: "done" }, { title: "Ship", status: "in_progress" }] } },
+                  { id: "tc-board", name: "read_board", args: { since: 1 } },
+                  { id: "tc-post", name: "post_message", args: { text: "@all ready" } },
+                  { id: "tc-wait", name: "swarm_wait", args: { since: 2 } },
+                ],
+              }),
+              JSON.stringify({ step_index: 2, type: "GENERIC", status: "DONE", content: "OK" }),
+              JSON.stringify({ step_index: 3, type: "GENERIC", status: "DONE", content: '{"messages":[]}' }),
+              JSON.stringify({ step_index: 4, type: "GENERIC", status: "DONE", content: '{"status":"posted"}' }),
+              JSON.stringify({ step_index: 5, type: "GENERIC", status: "DONE", content: "Waiting" }),
+            ].join("\n") + "\n",
+          );
+        } else {
+          writeFileSync(
+            join(logs, "transcript.jsonl"),
+            `${JSON.stringify({ step_index: 0, type: "PLANNER_RESPONSE", content: `Depth ${node.depth} (${node.agentName}) done` })}\n`,
+          );
+        }
+      }
+
+      const db = new DatabaseSync(join(dataDir, "conversation_summaries.db"));
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT,
+          last_modified_time TEXT,
+          workspace_uris TEXT,
+          status TEXT,
+          parent_conversation_id TEXT,
+          killed INTEGER,
+          agent_name TEXT,
+          nesting_depth INTEGER
+        );
+      `);
+      const ins = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      for (const node of chain) {
+        ins.run(node.id, node.title, `2026-12-17T12:0${node.depth}:00Z`, JSON.stringify([`file://${root}`]), "CASCADE_RUN_STATUS_IDLE", node.parent, 0, node.agentName, node.depth);
+      }
+      db.close();
+
+      expect(cleanAntigravityUserInput("<USER_REQUEST>\n/swarm build\n</USER_REQUEST>\n<SWARM>meta</SWARM>")).toBe("/swarm build");
+
+      const driver = new AntigravityDriver({
+        hostVersion: "test",
+        env: { PATH: "", HOME: root, ANTIGRAVITY_APP_DATA_DIR: dataDir },
+      });
+      try {
+        const history = await driver.attach(chain[0]!.id, { cwd: root });
+        const flat = history.flatMap((i) => i.updates);
+        // Native plan emitted from update_steps (without raw update_steps tool_call noise).
+        expect(flat.find((u) => u.sessionUpdate === "plan")).toMatchObject({
+          sessionUpdate: "plan",
+          entries: [
+            { content: "Audit", status: "completed" },
+            { content: "Ship", status: "in_progress" },
+          ],
+        });
+        expect(flat.some((u) => u.sessionUpdate === "tool_call" && u.name === "update_steps")).toBe(false);
+        // Swarm board tools mapped to structured subagent detail actions.
+        expect(flat.find((u) => u.sessionUpdate === "tool_call" && u.toolCallId === "tc-board")).toMatchObject({
+          detail: { type: "subagent", action: "list", name: "Swarm Board" },
+        });
+        expect(flat.find((u) => u.sessionUpdate === "tool_call" && u.toolCallId === "tc-post")).toMatchObject({
+          detail: { type: "subagent", action: "message", name: "Swarm Board", task: "@all ready" },
+        });
+        expect(flat.find((u) => u.sessionUpdate === "tool_call" && u.toolCallId === "tc-wait")).toMatchObject({
+          detail: { type: "subagent", action: "wait", name: "Swarm Board" },
+        });
+        // Depth-5 teamwork_worker is reached and preserves its accurate agentType instead of hardcoding "swarm".
+        const depth5Spawn = flat.find(
+          (u) => u.sessionUpdate === "tool_call" && u.detail?.type === "subagent" && u.detail.nativeSessionId === chain[5]!.id,
+        );
+        expect(depth5Spawn).toMatchObject({
+          detail: { type: "subagent", action: "spawn", agentType: "teamwork_worker", name: "teamwork_worker" },
+        });
+        expect(
+          flat.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content.type === "text" && u.content.text.includes("Depth 5 (teamwork_worker) done")),
+        ).toBe(true);
+      } finally {
+        await driver.stop();
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -4,7 +4,7 @@ import { contextBridge, ipcRenderer } from "electron";
 // Request/response RPC uses native Electron `ipcRenderer.invoke("linkshell:invoke")`;
 // one-way UI notifications and main->renderer events remain cleanly separated.
 const boot = ipcRenderer.sendSync("linkshell:boot") as
-  | { appearance: string; visible: boolean; platform: string; opaqueWindow?: boolean; zoom?: number }
+  | { appearance: string; visible: boolean; platform: string; opaqueWindow?: boolean; zoom?: number; nativeViewer?: "metal" | "dxgi" }
   | undefined;
 
 let appearance = boot?.appearance;
@@ -33,6 +33,8 @@ contextBridge.exposeInMainWorld("linkshellDesktop", {
   /** Electron draws the window: the page can leave room for the traffic lights. */
   shell: "electron",
   platform: boot?.platform ?? process.platform,
+  /** Present when the native zero-copy desktop viewer (macOS Metal or Windows DXGI) is available. */
+  nativeViewer: boot?.nativeViewer,
   /** The window's appearance setting now (system, light or dark), for a page that mounts later. */
   appearance: () => appearance,
   /** Whether the window is on screen now. */

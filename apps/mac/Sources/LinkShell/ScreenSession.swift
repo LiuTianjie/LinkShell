@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import CoreMedia
 import Foundation
+import LinkShellScreen
 import WebRTC
 
 /// What the host asks for a viewer (`rtc.open`).
@@ -90,7 +91,9 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   /// object behind it — let go of this one and the frames go nowhere.
   private var source: RTCVideoSource?
   private var capturer: ScreenCapturer?
-  private var cursor: RTCDataChannel?
+  private let inputQueue = DispatchQueue(label: "linkshell.screen.input", qos: .userInteractive)
+  private let statsLock = NSLock()
+  private var cursorChannel: RTCDataChannel?
   private var shape: RTCDataChannel?
   private var audioChannel: RTCDataChannel?
   private var micChannel: RTCDataChannel?
@@ -104,10 +107,13 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   private var audioEncoder: ScreenAudioEncoder?
   private var audioEnabled: Bool
   private var excludesCurrentProcessAudio: Bool
-  /// Messages that came up each channel, for the numbers.
+  /// Messages that came up each channel, for the numbers (protected by `statsLock`).
   private var heard: [String: Int] = [:]
+  /// Input control, gate, bounds cache, and 120 Hz cursor reporting live exclusively on `inputQueue`
+  /// so 250 Hz pointer/drag/key events post `CGEvent` immediately without contending on `main`.
   private var control: Control?
-  /// The highest number ("i") on an event applied so far.
+  private var inputClosed = false
+  /// The highest number ("i") on an event applied so far (owned by `inputQueue`).
   private var newestEvent = -1
   private var cursorCount = 0
   /// The pictures of the pointer this viewer has, and the one it is showing.
@@ -133,8 +139,18 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   private var configurations = ScreenConfigurationQueue()
   private var appliedConfiguration: ScreenConfiguration?
   private var inputGate = ScreenInputGate()
+  private var mainInputGate = ScreenInputGate()
   private var captureGeneration = 0
   private var captureReady = false
+  private var captureStarting = false
+  private var offerSent = false
+  private var pendingLocalCandidates: [RTCIceCandidate] = []
+  private var remoteDescriptionSet = false
+  private var pendingRemoteCandidates: [RTCIceCandidate] = []
+  private var lanJumpstarted = false
+  private var lanJumpstartedCeiling = 0
+  private var earlyProbeTimer: DispatchSourceTimer?
+  private var cachedBounds: (id: CGDirectDisplayID, rect: CGRect, at: TimeInterval) = (0, .zero, 0)
 
   private var bytes = Rate()
   private var encodeTime = Rate()
@@ -199,6 +215,9 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     if let wanted = request.match, let size = ScreenMatch.size(for: wanted, watching: chosen.bounds.size) {
       let link = self.link
       matching = true
+      // Overlap PeerConnection creation, SDP offer and ICE gathering with virtual-display setup
+      // so the WebRTC transport connects while ScreenMatch arranges the desktop.
+      prepareConnection(for: chosen)
       ScreenMatch.begin(watching: chosen.id, size: size, hz: Double(request.maxFps), log: { link.log($0) }) { [weak self] match in
         guard let self, !self.closed else { match?.end(); return }
         self.match = match
@@ -207,12 +226,13 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
         guard let display = match == nil ? Display.at(self.request.screen) : self.shown(chosen) else {
           return self.fail("there is no display \(self.request.screen)")
         }
-        self.begin(display)
+        self.startCapture(on: display)
         if let held = self.heldConfiguration { self.heldConfiguration = nil; self.configure(held) }
       }
       return
     }
-    begin(chosen)
+    prepareConnection(for: chosen)
+    startCapture(on: chosen)
   }
 
   /// The display the picture is of: the one matched to the viewer, for the display that mirrors it.
@@ -221,19 +241,33 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     return Display(id: match.displayID)
   }
 
-  private func begin(_ display: Display) {
-    self.display = display
-    appliedConfiguration = ScreenConfiguration(requestId: 0, screen: request.screen, maxWidth: request.maxWidth, maxFps: request.maxFps, paused: false)
+  /// Refresh rate of `display`, preserving `ScreenMatch`'s requested refresh rate when `NSScreen`
+  /// hasn't caught up with a newly created virtual display yet.
+  private func displayRefreshRate(for display: Display) -> Int {
+    let overrideHz = (match?.displayID == display.id) ? (match?.refreshRate ?? 0) : 0
+    return max(display.refreshRate, overrideHz)
+  }
+
+  private func displayBounds(for id: CGDirectDisplayID) -> CGRect {
+    let now = ProcessInfo.processInfo.systemUptime
+    if cachedBounds.id == id, now - cachedBounds.at < 0.5, cachedBounds.rect.width > 1, cachedBounds.rect.height > 1 {
+      return cachedBounds.rect
+    }
+    let rect = CGDisplayBounds(id)
+    cachedBounds = (id, rect, now)
+    return rect
+  }
+
+  private func prepareConnection(for initialDisplay: Display) {
+    self.display = initialDisplay
     awake = Awake()
-    size = display.pictureSize(maxWidth: request.maxWidth)
+    size = initialDisplay.pictureSize(maxWidth: request.maxWidth)
     if request.fps == nil {
-      frameRate = Tuning.fullRate(viewer: request.maxFps, display: display.screen?.maximumFramesPerSecond ?? 60)
+      frameRate = Tuning.fullRate(viewer: request.maxFps, display: displayRefreshRate(for: initialDisplay))
       if frameRate > 30 {
         steps = FrameRate(full: frameRate, reduced: frameRate > 60 ? 60 : 30, lowest: 30)
       }
     }
-    // The viewer's hands are on the display it is shown, wherever that display is moved to.
-    control = Control(id: viewer, link: link, bounds: { CGDisplayBounds(display.id) }, everyPosition: { [weak self] x, y in self?.sendCursor(x, y) })
 
     // A retained connection may later move to a 120 Hz display or raise its receiver ceiling.
     let factory = Engine.screenFactory(maximumFrameRate: Tuning.fpsRange.upperBound)
@@ -248,7 +282,16 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     configuration.continualGatheringPolicy = .gatherContinually
     // Link-local interfaces (awdl, llw, 169.254, fe80) reach no phone: not worth a candidate pair.
     configuration.disableLinkLocalNetworks = true
+    configuration.shouldPruneTurnPorts = true
+    configuration.shouldPresumeWritableWhenFullyRelayed = true
+    configuration.iceCandidatePoolSize = 2
+    configuration.iceCheckMinInterval = NSNumber(value: 10)
+    configuration.iceCheckIntervalWeakConnectivity = NSNumber(value: 15)
+    configuration.rtcpVideoReportIntervalMs = 200
     configuration.enableDscp = true
+    if let certificate = Engine.certificate {
+      configuration.certificate = certificate
+    }
     let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
     guard let connection = factory.peerConnection(with: configuration, constraints: constraints, delegate: self) else {
       return fail("the peer connection could not be made")
@@ -258,8 +301,6 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     // The picture.
     let source = factory.videoSource(forScreenCast: true)
     self.source = source
-    let capturer = ScreenCapturer(delegate: source)
-    self.capturer = capturer
     let track = factory.videoTrack(with: source, trackId: "screen")
     let encoding = RTCRtpEncodingParameters()
     apply(to: encoding)
@@ -280,16 +321,10 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     }
 
     setParameters { $0.degradationPreference = NSNumber(value: Tuning.degradation.rawValue) }
-    let hasTurn = request.iceServers.contains { server in
-      server.urlStrings.contains { url in
-        let lower = url.lowercased()
-        return lower.hasPrefix("turn:") || lower.hasPrefix("turns:")
-      }
-    }
-    let initialBitrate = hasTurn
-      ? min(Tuning.startBitrate, max(1_500_000, (request.relayKbps ?? Tuning.relayKbps) * 1000))
-      : Tuning.startBitrate
-    _ = connection.setBweMinBitrateBps(nil, currentBitrateBps: NSNumber(value: initialBitrate), maxBitrateBps: nil)
+    // Start at full `Tuning.startBitrate` (6 Mbit/s) even when TURN servers are present in config:
+    // `probeConnectedPath()` runs immediately on `.connected` and clamps to `relayKbps` within
+    // milliseconds if TURN is actually nominated, whereas LAN / direct avoids a blurry 3 Mbit/s start.
+    _ = connection.setBweMinBitrateBps(nil, currentBitrateBps: NSNumber(value: Tuning.startBitrate), maxBitrateBps: nil)
 
     // The channels beside it.
     let reliable = RTCDataChannelConfiguration()
@@ -300,7 +335,12 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       guard let channel = connection.dataChannel(forLabel: label, configuration: delivery) else { continue }
       channel.delegate = self
       channels.append(channel)
-      if label == "cursor" { cursor = channel }
+      if label == "cursor" {
+        inputQueue.async { [weak self] in
+          guard let self, !self.inputClosed else { return }
+          self.cursorChannel = channel
+        }
+      }
       if label == "shape" { shape = channel }
       if label == "audio" {
         audioChannel = channel
@@ -320,6 +360,57 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     micReceiver = receiver
     emitMicStatus(receiver.currentStatus())
 
+    if options.loopback {
+      loopback = Loopback(viewer: viewer, link: link, readClock: options.clock) { [weak self] candidate in
+        guard let self else { return }
+        if Launch.has("--loopback-network") {
+          self.link.emit(["t": "rtc.loopback.ice", "v": self.viewer, "candidate": candidate.sdp, "sdpMid": candidate.sdpMid ?? NSNull(), "sdpMLineIndex": Int(candidate.sdpMLineIndex)])
+        } else {
+          self.connection?.add(candidate) { _ in }
+        }
+      }
+    }
+
+    offer()
+    startTimers()
+  }
+
+  private func startCapture(on display: Display) {
+    guard !closed, let source else { return }
+    self.display = display
+    let initialBounds = CGDisplayBounds(display.id)
+    let initialBoundsAt = ProcessInfo.processInfo.systemUptime
+    Keys.warmLayout()
+    appliedConfiguration = ScreenConfiguration(requestId: 0, screen: request.screen, maxWidth: request.maxWidth, maxFps: request.maxFps, paused: false)
+    size = display.pictureSize(maxWidth: request.maxWidth)
+    if request.fps == nil {
+      frameRate = Tuning.fullRate(viewer: request.maxFps, display: displayRefreshRate(for: display))
+      steps = frameRate > 30 ? FrameRate(full: frameRate, reduced: frameRate > 60 ? 60 : 30, lowest: 30) : nil
+    }
+    setParameters()
+    if connection?.connectionState == .connected {
+      // If WebRTC finished connecting while ScreenMatch was arranging the virtual display,
+      // jumpstart LAN BWE (or apply TURN cap) before the very first IDR frame is encoded.
+      probeConnectedPath()
+    }
+    // The viewer's hands are on the display it is shown, wherever that display is moved to.
+    let displayID = display.id
+    inputQueue.async { [weak self] in
+      guard let self, !self.inputClosed else { return }
+      self.cachedBounds = (displayID, initialBounds, initialBoundsAt)
+      self.control = Control(
+        id: self.viewer,
+        link: self.link,
+        bounds: { [weak self] in self?.displayBounds(for: displayID) ?? CGDisplayBounds(displayID) },
+        everyPosition: { [weak self] x, y in self?.sendCursor(x, y) }
+      )
+    }
+
+    let capturer = ScreenCapturer(delegate: source)
+    self.capturer = capturer
+    captureStarting = true
+    captureReady = false
+
     if options.clock, let screen = display.screen {
       let strip = ClockStrip(screen: screen)
       strip.show()
@@ -331,16 +422,6 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     if options.motion, let screen = display.screen {
       motion = MotionWindow(screen: screen)
       motion?.show()
-    }
-    if options.loopback {
-      loopback = Loopback(viewer: viewer, link: link, readClock: options.clock) { [weak self] candidate in
-        guard let self else { return }
-        if Launch.has("--loopback-network") {
-          self.link.emit(["t": "rtc.loopback.ice", "v": self.viewer, "candidate": candidate.sdp, "sdpMid": candidate.sdpMid ?? NSNull(), "sdpMLineIndex": Int(candidate.sdpMLineIndex)])
-        } else {
-          self.connection?.add(candidate) { _ in }
-        }
-      }
     }
 
     capturer.onStop = { [weak self, weak capturer] reason in
@@ -357,17 +438,23 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       height: size.height,
       fps: frameRate,
       audio: audioEnabled,
-      excludesCurrentProcessAudio: excludesCurrentProcessAudio
+      excludesCurrentProcessAudio: excludesCurrentProcessAudio,
+      allowCachedContent: match == nil
     ) { [weak self] error in
       DispatchQueue.main.async {
         guard let self, !self.closed, self.capturer === capturer, !self.configurations.busy else { return }
+        self.captureStarting = false
         if let error { return self.fail("the screen could not be captured: \(error)") }
         self.captureReady = true
         self.link.log("capturing display \(display.id) (\(display.pixelWidth)×\(display.pixelHeight)) as \(self.size.width)×\(self.size.height) at \(rate)")
+        self.inputQueue.async { [weak self] in self?.control?.reportAfresh() }
+        self.reportShape()
+        if self.connection?.connectionState == .connected {
+          if !self.mainInputGate.suspended { capturer.resendLatest() }
+          self.probeConnectedPath()
+        }
       }
     }
-    offer()
-    startTimers()
   }
 
   func close() {
@@ -379,15 +466,27 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     if matching { ScreenMatch.current?.end() }
     captureGeneration += 1
     configurations.cancel()
-    inputGate.suspended = true
+    mainInputGate.suspended = true
     awake = nil
     statsTimer?.cancel()
     cursorTimer?.cancel()
     shapeTimer?.cancel()
     restartTimer?.cancel()
     restartTimer = nil
+    earlyProbeTimer?.cancel()
+    earlyProbeTimer = nil
+    pendingLocalCandidates.removeAll()
+    pendingRemoteCandidates.removeAll()
+    offerSent = false
+    remoteDescriptionSet = false
     // The viewer left: nothing stays pressed.
-    control?.releaseAll()
+    inputQueue.async {
+      self.inputClosed = true
+      self.inputGate.suspended = true
+      self.control?.releaseAll()
+      self.control = nil
+      self.cursorChannel = nil
+    }
     audioSendLock.lock()
     _audioSendingEnabled = false
     _audioChannelLocked = nil
@@ -408,7 +507,6 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     connection?.close()
     connection = nil
     channels.removeAll()
-    cursor = nil
     shape = nil
     audioChannel = nil
     micChannel = nil
@@ -518,19 +616,41 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       link.emit(["t": "rtc.configure.error", "v": viewer, "requestId": message["requestId"] ?? NSNull(), "message": "屏幕配置无效，或所选显示器已断开"])
       return
     }
-    if !configurations.busy, captureReady, !inputGate.suspended, let appliedConfiguration,
-       configuration.sameCapture(as: appliedConfiguration), let target = Display.at(configuration.screen).map(shown),
+    if !configurations.busy, (captureReady || captureStarting), !mainInputGate.suspended, let appliedConfiguration,
+       configuration.sameStream(as: appliedConfiguration), let target = Display.at(configuration.screen).map(shown),
        target.id == display.id, target.pictureSize(maxWidth: configuration.maxWidth) == size {
-      // Even an unchanged picture may have a new input generation.
-      control?.releaseAll()
-      inputGate.apply(configuration)
+      // Same capture stream (even if `maxFps` settled from initial 120 -> 60 on a 60 Hz display or
+      // the user toggled 30/60/120 fps): update frame rate in-place without tearing down SCStream.
+      if configuration.maxFps != appliedConfiguration.maxFps {
+        let nextRate = request.fps ?? Tuning.fullRate(viewer: configuration.maxFps, display: displayRefreshRate(for: display))
+        // Always refresh `steps` so a lowered maxFps cap cannot probe back above the new limit.
+        steps = request.fps == nil && nextRate > 30 ? FrameRate(full: nextRate, reduced: nextRate > 60 ? 60 : 30, lowest: 30) : nil
+        if nextRate != frameRate {
+          frameRate = nextRate
+          eased = nil
+          capturer?.setRate(frameRate) { _ in }
+          setParameters()
+          if ceiling > lanJumpstartedCeiling { lanJumpstarted = false }
+          if connection?.connectionState == .connected { probeConnectedPath() }
+        }
+      }
+      mainInputGate.apply(configuration)
+      inputQueue.async { [weak self] in
+        guard let self, !self.inputClosed else { return }
+        self.control?.releaseAll()
+        self.inputGate.apply(configuration)
+      }
       self.appliedConfiguration = configuration
       configured(configuration)
       return
     }
     configurations.enqueue(configuration)
-    inputGate.suspended = true
-    control?.releaseAll()
+    mainInputGate.suspended = true
+    inputQueue.async { [weak self] in
+      guard let self, !self.inputClosed else { return }
+      self.inputGate.suspended = true
+      self.control?.releaseAll()
+    }
     if configuration.paused {
       awake = nil
       micReceiver?.setEnabled(false)
@@ -544,6 +664,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     guard !closed, let work = configurations.begin() else { return }
     captureGeneration += 1
     captureReady = false
+    captureStarting = false
     let previous = capturer
     capturer = nil
     previous?.onStop = nil
@@ -577,16 +698,30 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       return finishConfiguration(work, error: "所选显示器已断开")
     }
     self.display = display
+    let nextBounds = CGDisplayBounds(display.id)
+    let nextBoundsAt = ProcessInfo.processInfo.systemUptime
+    Keys.warmLayout()
     size = display.pictureSize(maxWidth: configuration.maxWidth)
-    frameRate = request.fps ?? Tuning.fullRate(viewer: configuration.maxFps, display: display.screen?.maximumFramesPerSecond ?? 60)
+    frameRate = request.fps ?? Tuning.fullRate(viewer: configuration.maxFps, display: displayRefreshRate(for: display))
     steps = request.fps == nil && frameRate > 30 ? FrameRate(full: frameRate, reduced: frameRate > 60 ? 60 : 30, lowest: 30) : nil
     frameRateReason = nil
     eased = nil
     bytes = Rate(); encodeTime = Rate(); quantizers = Rate(); encodedFrames = Rate()
     sendDelay = Rate(); packetsSent = Rate()
     setParameters()
-    // Control caches its bounds as well as its display lookup; recreate both together.
-    control = Control(id: viewer, link: link, bounds: { CGDisplayBounds(display.id) }, everyPosition: { [weak self] x, y in self?.sendCursor(x, y) })
+    if ceiling > lanJumpstartedCeiling { lanJumpstarted = false }
+    // Control caches its bounds as well as its display lookup; recreate both together on `inputQueue`.
+    let displayID = display.id
+    inputQueue.async { [weak self] in
+      guard let self, !self.inputClosed else { return }
+      self.cachedBounds = (displayID, nextBounds, nextBoundsAt)
+      self.control = Control(
+        id: self.viewer,
+        link: self.link,
+        bounds: { [weak self] in self?.displayBounds(for: displayID) ?? CGDisplayBounds(displayID) },
+        everyPosition: { [weak self] x, y in self?.sendCursor(x, y) }
+      )
+    }
     shapesSent.removeAll()
     shapeShown = nil
     if configuration.paused {
@@ -598,6 +733,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     awake = Awake()
     let capturer = ScreenCapturer(delegate: source)
     self.capturer = capturer
+    captureStarting = true
     let generation = captureGeneration
     if options.clock, let screen = display.screen {
       let strip = ClockStrip(screen: screen)
@@ -642,14 +778,20 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
 
   private func finishConfiguration(_ work: ScreenConfigurationQueue.Work, error: String? = nil) {
     if configurations.isCurrent(work) {
+      captureStarting = false
       if let error {
         awake = nil
         link.emit(["t": "rtc.configure.error", "v": viewer, "requestId": work.configuration.requestId, "message": error])
       } else {
         appliedConfiguration = work.configuration
         captureReady = !work.configuration.paused
-        inputGate.apply(work.configuration)
-        control?.reportAfresh()
+        mainInputGate.apply(work.configuration)
+        let applied = work.configuration
+        inputQueue.async { [weak self] in
+          guard let self, !self.inputClosed else { return }
+          self.inputGate.apply(applied)
+          self.control?.reportAfresh()
+        }
         reportShape()
         configured(work.configuration)
       }
@@ -662,7 +804,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     var message: [String: Any] = ["t": "rtc.configured", "v": viewer, "requestId": configuration.requestId,
                                   "screen": configuration.screen, "width": size.width, "height": size.height,
                                   "maxFps": configuration.maxFps, "paused": configuration.paused]
-    if let generation = inputGate.generation { message["generation"] = generation }
+    if let generation = mainInputGate.generation { message["generation"] = generation }
     if options.loopback {
       let bounds = CGDisplayBounds(display.id)
       message["controlBounds"] = ["x": bounds.minX, "y": bounds.minY, "width": bounds.width, "height": bounds.height]
@@ -677,6 +819,16 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       DispatchQueue.main.async {
         guard let self, !self.closed else { return }
         if let error { return self.fail("the answer was not taken: \(error.localizedDescription)") }
+        self.remoteDescriptionSet = true
+        if !self.pendingRemoteCandidates.isEmpty {
+          let queued = self.pendingRemoteCandidates
+          self.pendingRemoteCandidates.removeAll()
+          for candidate in queued {
+            self.connection?.add(candidate) { [weak self] error in
+              if let error { self?.link.log("a candidate was not taken: \(error.localizedDescription)") }
+            }
+          }
+        }
         self.describe()
       }
     }
@@ -685,8 +837,14 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   func candidate(_ message: [String: Any]) {
     guard let sdp = message["candidate"] as? String, !sdp.isEmpty else { return }
     let candidate = RTCIceCandidate(sdp: sdp, sdpMLineIndex: Int32((message["sdpMLineIndex"] as? Int) ?? 0), sdpMid: message["sdpMid"] as? String)
-    connection?.add(candidate) { [weak self] error in
-      if let error { self?.link.log("a candidate was not taken: \(error.localizedDescription)") }
+    // Buffer remote ICE candidates arriving before `setRemoteDescription(answer)` completes (common
+    // with `iceCandidatePoolSize > 0` on receivers) so pooled LAN host pairs are never dropped.
+    if remoteDescriptionSet, let connection {
+      connection.add(candidate) { [weak self] error in
+        if let error { self?.link.log("a candidate was not taken: \(error.localizedDescription)") }
+      }
+    } else if pendingRemoteCandidates.count < 128 {
+      pendingRemoteCandidates.append(candidate)
     }
   }
 
@@ -718,6 +876,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
 
   private func offer() {
     guard let connection else { return }
+    offerSent = false
     scheduleRestart()
     let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
     connection.offer(for: constraints) { [weak self] description, error in
@@ -730,10 +889,21 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
           guard let self, !self.closed else { return }
           if let error { return self.fail("the offer was not set: \(error.localizedDescription)") }
           self.link.emit(["t": "rtc.offer", "v": self.viewer, "sdp": description.sdp])
+          self.offerSent = true
+          if !self.pendingLocalCandidates.isEmpty {
+            let queued = self.pendingLocalCandidates
+            self.pendingLocalCandidates.removeAll()
+            for candidate in queued { self.emitLocalCandidate(candidate) }
+          }
           self.loopback?.answer(description.sdp) { [weak self] sdp in self?.answer(sdp) }
         }
       }
     }
+  }
+
+  private func emitLocalCandidate(_ candidate: RTCIceCandidate) {
+    link.emit(["t": "rtc.ice", "v": viewer, "candidate": candidate.sdp, "sdpMid": candidate.sdpMid ?? NSNull(), "sdpMLineIndex": Int(candidate.sdpMLineIndex)])
+    if !Launch.has("--loopback-network") { loopback?.add(candidate) }
   }
 
   /// What was agreed, for the log: the things that decide latency and can't be seen in the numbers.
@@ -827,8 +997,27 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
         self.droppedCandidates += 1
         return
       }
-      self.link.emit(["t": "rtc.ice", "v": self.viewer, "candidate": candidate.sdp, "sdpMid": candidate.sdpMid ?? NSNull(), "sdpMLineIndex": Int(candidate.sdpMLineIndex)])
-      if !Launch.has("--loopback-network") { self.loopback?.add(candidate) }
+      // Pooled ICE candidates can fire during `setLocalDescription` before `rtc.offer` is emitted.
+      if self.offerSent {
+        self.emitLocalCandidate(candidate)
+      } else if self.pendingLocalCandidates.count < 128 {
+        self.pendingLocalCandidates.append(candidate)
+      }
+    }
+  }
+
+  func peerConnection(
+    _ peerConnection: RTCPeerConnection,
+    didChangeLocalCandidate local: RTCIceCandidate,
+    remoteCandidate remote: RTCIceCandidate,
+    lastReceivedMs lastDataReceivedMs: Int32,
+    changeReason reason: String
+  ) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self, !self.closed else { return }
+      // Re-probe immediately when ICE promotes a pair (e.g. relay/srflx -> LAN host) so TURN caps
+      // lift and LAN BWE jumpstart applies without waiting up to 1 second for the stats timer.
+      self.probeConnectedPath()
     }
   }
 
@@ -870,21 +1059,23 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       everConnected = true
       restartTimer?.cancel()
       restartTimer = nil
-      if !inputGate.suspended { capturer?.resendLatest() }
+      if !mainInputGate.suspended { capturer?.resendLatest() }
       probeConnectedPath()
     }
     // A viewer that can't be heard can't let go of what it holds.
-    if [.disconnected, .failed, .closed].contains(connection) { control?.releaseAll() }
+    if [.disconnected, .failed, .closed].contains(connection) {
+      inputQueue.async { [weak self] in self?.control?.releaseAll() }
+    }
   }
 
   /// Queries the nominated ICE candidate pair immediately on connect so TURN bitrate caps or LAN
   /// bandwidth floors apply right away without disturbing the 1-second capture/FPS stats counters.
   private func probeConnectedPath() {
-    guard !closed, !inputGate.suspended, let connection else { return }
+    guard !closed, !matching, !mainInputGate.suspended, let connection else { return }
     let generation = captureGeneration
     connection.statistics { [weak self] report in
       DispatchQueue.main.async {
-        guard let self, !self.closed, !self.inputGate.suspended,
+        guard let self, !self.closed, !self.matching, !self.mainInputGate.suspended,
               self.captureGeneration == generation,
               connection.connectionState == .connected else { return }
         let reader = StatsReader(report: report)
@@ -901,11 +1092,13 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     let open = dataChannel.readyState == .open
     let closedNow = dataChannel.readyState == .closed
     guard open || closedNow else { return }
-    DispatchQueue.main.async {
-      guard !self.closed else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, !self.closed else { return }
       self.link.log("channel \(label) is \(open ? "open" : "closed")")
       // Where the pointer is and what it looks like, as soon as there is somewhere to say it.
-      if open, label == "cursor" { self.control?.reportAfresh() }
+      if open, label == "cursor" {
+        self.inputQueue.async { [weak self] in self?.control?.reportAfresh() }
+      }
       if open, label == "shape" {
         self.shapeShown = nil
         self.reportShape()
@@ -916,7 +1109,9 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       if closedNow, label == "mic" {
         self.micReceiver?.setEnabled(false)
       }
-      if closedNow, label == "input" { self.control?.releaseAll() }
+      if closedNow, label == "input" {
+        self.inputQueue.async { [weak self] in self?.control?.releaseAll() }
+      }
     }
   }
 
@@ -929,7 +1124,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       let data = buffer.data
       DispatchQueue.main.async {
         guard !self.closed else { return }
-        self.heard[label, default: 0] += 1
+        self.recordHeard(label)
         self.used()
         self.micReceiver?.enqueue(data)
       }
@@ -937,20 +1132,35 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     }
     guard label == "input" || label == "pointer" else { return }
     let event = buffer.isBinary ? nil : InputEvent(json: buffer.data)
-    DispatchQueue.main.async {
-      guard !self.closed else { return }
-      self.heard[label, default: 0] += 1
+    inputQueue.async {
+      guard !self.inputClosed else { return }
+      self.recordHeard(label)
       self.used()
       if let event { self.apply(event, replaceable: label == "pointer") }
     }
   }
 
+  private func recordHeard(_ label: String) {
+    statsLock.lock()
+    heard[label, default: 0] += 1
+    statsLock.unlock()
+  }
+
+  private func snapshotHeard() -> [String: Int] {
+    statsLock.lock()
+    let copy = heard
+    statsLock.unlock()
+    return copy
+  }
+
   /// Someone uses the picture: said to the host at most every 15 s, which is all an idle limit of minutes needs.
   private func used() {
     let now = ProcessInfo.processInfo.systemUptime
-    guard now - activitySaid >= 15 else { return }
-    activitySaid = now
-    link.emit(["t": "rtc.activity", "v": viewer])
+    statsLock.lock()
+    let shouldEmit = now - activitySaid >= 15
+    if shouldEmit { activitySaid = now }
+    statsLock.unlock()
+    if shouldEmit { link.emit(["t": "rtc.activity", "v": viewer]) }
   }
 
   // MARK: The viewer's hands
@@ -969,16 +1179,20 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       if replaceable, event.kind == "move", number < newestEvent { return }
       newestEvent = max(newestEvent, number)
     }
-    control?.handle(event.command)
+    if let move = event.move {
+      control?.handleMove(x: move.x, y: move.y)
+    } else {
+      control?.handle(event.command)
+    }
   }
 
   // MARK: Pointer and numbers
 
   private func startTimers() {
-    let cursorTimer = DispatchSource.makeTimerSource(queue: .main)
+    let cursorTimer = DispatchSource.makeTimerSource(queue: inputQueue)
     cursorTimer.schedule(deadline: .now(), repeating: 1 / Tuning.cursorRate, leeway: .milliseconds(1))
     cursorTimer.setEventHandler { [weak self] in
-      guard let self, !self.inputGate.suspended else { return }
+      guard let self, !self.inputClosed, !self.inputGate.suspended else { return }
       self.control?.report()
     }
     cursorTimer.resume()
@@ -997,19 +1211,24 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     self.statsTimer = statsTimer
   }
 
+  /// Locale-independent cursor echo JSON formatter (`"cursor"` DataChannel at 120 Hz).
+  static func cursorJSON(x: Double, y: Double, sequence: Int) -> String {
+    "{\"t\":\"cursor\",\"x\":\(DesktopMediaPipe.formatUnitFraction(x)),\"y\":\(DesktopMediaPipe.formatUnitFraction(y)),\"i\":\(sequence)}"
+  }
+
   /// Where the pointer is, as fractions of the display. Numbered, because the channel doesn't
-  /// keep order: the viewer drops one older than the last it drew.
+  /// keep order: the viewer drops one older than the last it drew. Runs on `inputQueue`.
   private func sendCursor(_ x: Double, _ y: Double) {
-    guard let cursor, cursor.readyState == .open else { return }
+    guard let cursorChannel, cursorChannel.readyState == .open else { return }
     cursorCount += 1
-    let message = String(format: "{\"t\":\"cursor\",\"x\":%.5f,\"y\":%.5f,\"i\":%d}", x, y, cursorCount)
-    cursor.sendData(RTCDataBuffer(data: Data(message.utf8), isBinary: false))
+    let message = Self.cursorJSON(x: x, y: y, sequence: cursorCount)
+    cursorChannel.sendData(RTCDataBuffer(data: Data(message.utf8), isBinary: false))
   }
 
   /// What the pointer looks like, when that has changed: the picture the first time this viewer
   /// meets it, its id alone after that.
   private func reportShape() {
-    guard !inputGate.suspended else { return }
+    guard !mainInputGate.suspended else { return }
     guard let shape, shape.readyState == .open, let now = PointerShape.current(), now.id != shapeShown else { return }
     shapeShown = now.id
     var message: [String: Any] = ["t": "shape", "id": now.id]
@@ -1042,7 +1261,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   }
 
   private func reportStats() {
-    guard !inputGate.suspended, let connection, let capturer else { return }
+    guard !mainInputGate.suspended, let connection, let capturer else { return }
     let generation = captureGeneration
     let captured = capturer.takeCounts()
     let strip = stripCheck?.take()
@@ -1050,7 +1269,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     connection.statistics { [weak self] report in
       FrameTrace.mark("statsDone")
       DispatchQueue.main.async {
-        guard let self, !self.closed, !self.inputGate.suspended, self.captureGeneration == generation else { return }
+        guard let self, !self.closed, !self.mainInputGate.suspended, self.captureGeneration == generation else { return }
         let reader = StatsReader(report: report)
         let outbound = reader.first("outbound-rtp", kind: "video")
         let remote = reader.first("remote-inbound-rtp", kind: "video")
@@ -1110,7 +1329,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
           // How long a packet waited to be sent, between the encoder and the network.
           "sendDelayMs": json(sendDelayMs),
           "hugeFrames": json(number(outbound, "hugeFramesSent")),
-          "heard": self.heard,
+          "heard": self.snapshotHeard(),
           // With --clock: the strip as captured, against the time the capture says it was displayed.
           "clock": strip ?? NSNull(),
         ])
@@ -1159,12 +1378,36 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
         setParameters()
       }
     }
+    let lanTarget = min(ceiling, max(Tuning.lanFloor, ceiling * 3 / 4))
+    let isLanPath = !relayed && LanFloor.isLocal(near) && LanFloor.isLocal(far)
+    if isLanPath, !lanJumpstarted, (rttMs == nil || (rttMs ?? 0) < Tuning.lanFloorRttMs) {
+      lanJumpstarted = true
+      lanJumpstartedCeiling = ceiling
+      // Leave `maxBitrateBps` nil so PeerConnection BWE never permanently caps future resolution/fps
+      // upgrades; `encoding.maxBitrateBps` (`setParameters()`) owns the dynamic ceiling.
+      _ = connection?.setBweMinBitrateBps(nil, currentBitrateBps: NSNumber(value: lanTarget), maxBitrateBps: nil)
+      link.log("LAN path detected: jumping initial bitrate estimate to \(lanTarget / 1000) kbit/s")
+      if lanFloor.floor == nil {
+        earlyProbeTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.25)
+        timer.setEventHandler { [weak self] in
+          self?.earlyProbeTimer = nil
+          self?.probeConnectedPath()
+        }
+        timer.resume()
+        earlyProbeTimer = timer
+      }
+    }
     let second = LanFloor.Second(local: near, remote: far,
                                  rttMs: rttMs, fractionLost: StatsReader.number(remote, "fractionLost"), sendDelayMs: sendDelayMs)
     switch lanFloor.judge(second, ceiling: ceiling) {
     case .apply(let floor):
+      earlyProbeTimer?.cancel()
+      earlyProbeTimer = nil
+      lanJumpstartedCeiling = max(lanJumpstartedCeiling, ceiling)
       link.log("bandwidth estimate held at \(floor / 1000) kbit/s or more: the video is on the local network")
-      _ = connection?.setBweMinBitrateBps(NSNumber(value: floor), currentBitrateBps: nil, maxBitrateBps: nil)
+      _ = connection?.setBweMinBitrateBps(NSNumber(value: floor), currentBitrateBps: NSNumber(value: lanTarget), maxBitrateBps: nil)
     case .lift(let reason):
       link.log("bandwidth estimate floor lifted: \(reason)")
       _ = connection?.setBweMinBitrateBps(NSNumber(value: 0), currentBitrateBps: nil, maxBitrateBps: nil)

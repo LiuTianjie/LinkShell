@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { inspectProcessInventory } from "@linkshell/host";
+import { hostPaths, inspectProcessInventory, reapOrphans } from "@linkshell/host";
 import {
   resolveHostMode,
   stopHost,
@@ -198,7 +198,9 @@ function compareSemver(a: string, b: string): number | undefined {
 }
 
 /** A failed Windows update must release the new executable before moving the old bundle back. Supports v1 & v2 markers. */
-export async function stopDesktopUpdateHost(): Promise<void> {
+export async function stopDesktopUpdateHost(
+  options: { takeoverDeps?: CleanTakeoverDeps } = {},
+): Promise<void> {
   const home = linkshellDir();
   const file = markerPath(home);
   if (!existsSync(file)) return;
@@ -219,6 +221,33 @@ export async function stopDesktopUpdateHost(): Promise<void> {
       await stopHost();
     } else {
       await stopDaemonAndWait("host", 30_000, pid);
+    }
+  }
+
+  // Sweep any remaining killable helpers (e.g. LinkShell.Viewer.exe / LinkShell.Media.exe /
+  // LinkShell.Screen.exe) so rollback bundle replacement never hits file locks.
+  const foreignRunningHost = Boolean(pid && (!owner || !sameInstallation(owner, app)));
+  if (!foreignRunningHost) {
+    const inventory = options.takeoverDeps?.inspectInventory
+      ? await options.takeoverDeps.inspectInventory(home)
+      : await inspectProcessInventory({ home });
+    const hasKillable = inventory.processes.some(
+      (proc) => !proc.protectedSelfOrAncestor && proc.kind !== "windows-app",
+    );
+    if (hasKillable) {
+      await executeCleanTakeover(
+        {
+          home,
+          expectedVersion: marker.targetVersion ?? marker.fromVersion ?? "0.0.0",
+          reason: "update-marker",
+          standaloneApp: app,
+          skipStart: true,
+        },
+        options.takeoverDeps,
+      );
+    } else {
+      const reap = options.takeoverDeps?.reapHostOrphans ?? reapOrphans;
+      await reap(hostPaths(home).runDir, () => {}).catch(() => 0);
     }
   }
 }
@@ -272,7 +301,36 @@ export async function prepareDesktopUpdate(
     gateway: await client.call("gateway.status", {}, 5_000),
   }));
 
-  if (!pid && !before) return;
+  if (!pid && !before) {
+    // Even when the host is already stopped, sweep any lingering helpers, stale artifacts, or
+    // macOS dual-bundle before Sparkle / Windows Installer replaces the app bundle.
+    const inventory = options.takeoverDeps?.inspectInventory
+      ? await options.takeoverDeps.inspectInventory(home)
+      : await inspectProcessInventory({ home });
+    const hasKillable = inventory.processes.some(
+      (proc) => !proc.protectedSelfOrAncestor && proc.kind !== "windows-app",
+    );
+    const hasDualBundle = Boolean(
+      inventory.platform === "darwin" &&
+      (inventory.unpackedBundlePath || inventory.processes.some((proc) => proc.isUnpackedBundle)),
+    );
+    if (hasKillable || hasDualBundle || inventory.legacyArtifacts.length > 0) {
+      await executeCleanTakeover(
+        {
+          home,
+          expectedVersion: options.targetVersion ?? "0.0.0",
+          reason: "update-marker",
+          standaloneApp: app,
+          skipStart: true,
+        },
+        options.takeoverDeps,
+      );
+    } else {
+      const reap = options.takeoverDeps?.reapHostOrphans ?? reapOrphans;
+      await reap(hostPaths(home).runDir, () => {}).catch(() => 0);
+    }
+    return;
+  }
   if (!before) throw new Error("无法确认正在运行的服务状态，更新已暂停");
 
   const modeStatus = await resolveHostMode(home);
@@ -306,19 +364,21 @@ export async function prepareDesktopUpdate(
     await stopHost();
   } else if (pid) {
     await stopDaemonAndWait("host", 30_000, pid);
-  } else {
-    // Orphan host without PID file: sweep cleanly via Phases 1-3.
-    await executeCleanTakeover(
-      {
-        home,
-        expectedVersion: options.targetVersion ?? before.machine.hostVersion,
-        reason: "update-marker",
-        standaloneApp: app,
-        skipStart: true,
-      },
-      options.takeoverDeps,
-    );
   }
+
+  // Always sweep any remaining helpers (`--connect`, `--desktop-media`, `LinkShell.Media.exe`,
+  // `LinkShell.Viewer.exe`, `LinkShell.Screen.exe`, `mac-fusion`, stale `menubar`/`sidecar`,
+  // orphan agent children via `reapOrphans`, stale files, and macOS dual-bundle) before bundle replacement.
+  await executeCleanTakeover(
+    {
+      home,
+      expectedVersion: options.targetVersion ?? before.machine.hostVersion,
+      reason: "update-marker",
+      standaloneApp: app,
+      skipStart: true,
+    },
+    options.takeoverDeps,
+  );
 }
 
 export interface RecoverDesktopUpdateOptions {
@@ -363,15 +423,14 @@ export async function recoverDesktopUpdate(
       const inventory = options.takeoverDeps?.inspectInventory
         ? await options.takeoverDeps.inspectInventory(home)
         : await inspectProcessInventory({ home });
+      const currentPid = readPid("host");
       const triggers = evaluateTakeoverTriggers({
         expectedVersion: version,
         liveHostVersion: liveNow?.machine.hostVersion,
         hasUpdateMarker: false,
-        hostOwner: (() => {
-          const currentPid = readPid("host");
-          return currentPid ? readHostOwner(currentPid) ?? "external" : "none";
-        })(),
+        hostOwner: currentPid ? readHostOwner(currentPid) ?? "external" : "none",
         standaloneApp: app,
+        liveHostPid: currentPid,
         inventory,
       });
 
@@ -473,6 +532,7 @@ export async function recoverDesktopUpdate(
     hasUpdateMarker: false,
     hostOwner,
     standaloneApp: app,
+    liveHostPid: pid,
     inventory,
   });
 

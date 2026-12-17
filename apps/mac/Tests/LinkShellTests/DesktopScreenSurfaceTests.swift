@@ -572,6 +572,445 @@ final class DesktopScreenSurfaceTests: XCTestCase {
     XCTAssertTrue(failures.isEmpty, "Unexpected Metal surface failure: \(failures)")
   }
 
+  func testMediaPipeFastPathsParseAndRouteReleaseMoveAndGeneralMessages() throws {
+    // Boundary & malformed checks for parseFastRelease
+    XCTAssertEqual(DesktopMediaPipe.parseFastRelease(Data("{\"type\":\"release\",\"token\":0}".utf8)), 0)
+    XCTAssertEqual(DesktopMediaPipe.parseFastRelease(Data("{\"type\":\"release\",\"token\":18446744073709551615}".utf8)), UInt64.max)
+    XCTAssertNil(DesktopMediaPipe.parseFastRelease(Data("{\"type\":\"release\",\"token\":-1}".utf8)))
+    XCTAssertNil(DesktopMediaPipe.parseFastRelease(Data("{\"type\":\"release\",\"token\":99999999999999999999999}".utf8)))
+    XCTAssertNil(DesktopMediaPipe.parseFastRelease(Data("{\"type\":\"release\",\"token\":}".utf8)))
+
+    // Boundary & malformed checks for parseFastMove
+    let m0 = try XCTUnwrap(DesktopMediaPipe.parseFastMove(Data("{\"type\":\"move\",\"x\":0,\"y\":1,\"r\":1}".utf8)))
+    XCTAssertEqual(m0.x, 0, accuracy: 1e-6)
+    XCTAssertEqual(m0.y, 1, accuracy: 1e-6)
+    XCTAssertTrue(m0.replaceable)
+    let m1 = try XCTUnwrap(DesktopMediaPipe.parseFastMove(Data("{\"type\":\"move\",\"x\":0.12345,\"y\":0.6789,\"r\":0}".utf8)))
+    XCTAssertEqual(m1.x, 0.12345, accuracy: 1e-6)
+    XCTAssertEqual(m1.y, 0.6789, accuracy: 1e-6)
+    XCTAssertFalse(m1.replaceable)
+    XCTAssertNil(DesktopMediaPipe.parseFastMove(Data("{\"type\":\"move\",\"x\":1.5,\"y\":0.5,\"r\":1}".utf8)))
+    XCTAssertNil(DesktopMediaPipe.parseFastMove(Data("{\"type\":\"move\",\"x\":0.5,\"y\":0.5,\"r\":2}".utf8)))
+    XCTAssertNil(DesktopMediaPipe.parseFastMove(Data("{\"type\":\"move\",\"x\":0.5,\"y\":0.5,\"r\":1}extra".utf8)))
+
+    // Live Pipe round-trip verifying sendRelease, sendMove (including clamping & NaN drop), and normal JSON messages
+    let pipe = Pipe()
+    let writer = DesktopMediaPipe(output: pipe.fileHandleForWriting)
+    let lock = NSLock()
+    var releases: [UInt64] = []
+    var moves: [(Double, Double, Bool)] = []
+    var general: [[String: Any]] = []
+    let done = expectation(description: "pipe end")
+
+    DesktopMediaPipe.read(
+      pipe.fileHandleForReading,
+      onRelease: { token in lock.lock(); releases.append(token); lock.unlock() },
+      onMove: { x, y, r in lock.lock(); moves.append((x, y, r)); lock.unlock() },
+      each: { msg in lock.lock(); general.append(msg); lock.unlock() },
+      end: { done.fulfill() }
+    )
+
+    writer.sendRelease(42)
+    writer.sendMove(x: 0.25, y: 0.75, replaceable: true)
+    writer.sendMove(x: -0.2, y: 1.4, replaceable: false)
+    writer.sendMove(x: Double.nan, y: 0.5, replaceable: true) // ignored
+    writer.send(["type": "control", "enabled": true])
+    writer.close()
+
+    wait(for: [done], timeout: 3.0)
+    try? pipe.fileHandleForReading.close()
+
+    lock.lock()
+    defer { lock.unlock() }
+    XCTAssertEqual(releases, [42])
+    XCTAssertEqual(moves.count, 2)
+    XCTAssertEqual(moves[0].0, 0.25, accuracy: 1e-5)
+    XCTAssertEqual(moves[0].1, 0.75, accuracy: 1e-5)
+    XCTAssertTrue(moves[0].2)
+    XCTAssertEqual(moves[1].0, 0, accuracy: 1e-5)
+    XCTAssertEqual(moves[1].1, 1, accuracy: 1e-5)
+    XCTAssertFalse(moves[1].2)
+    XCTAssertEqual(general.count, 1)
+    XCTAssertEqual(general[0]["type"] as? String, "control")
+  }
+
+  func testMachFramePortTransfersTrimmedBinaryAndLegacyMetadata() throws {
+    var pixelBuffer: CVPixelBuffer?
+    let attrs: [String: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+      kCVPixelBufferMetalCompatibilityKey as String: true,
+    ]
+    XCTAssertEqual(
+      CVPixelBufferCreate(nil, 128, 72, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs as CFDictionary, &pixelBuffer),
+      kCVReturnSuccess
+    )
+    let buffer = try XCTUnwrap(pixelBuffer)
+    let surface = try XCTUnwrap(CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue())
+
+    let receiver = try XCTUnwrap(DesktopFramePort(receiver: true))
+    let sender = try XCTUnwrap(DesktopFramePort(name: receiver.name, receiver: false))
+    defer { sender.stop(); receiver.stop() }
+
+    let expectedBinary = DesktopScreenFrame(
+      buffer: buffer, width: 128, height: 72, rotation: 90, crop: CGRect(x: 4, y: 8, width: 120, height: 60)
+    ).metadata
+    XCTAssertEqual(expectedBinary.count, 20, "Binary LSF1 metadata must stay compact")
+    let expectedJson = Data("{\"w\":128,\"h\":72,\"r\":0,\"cx\":0,\"cy\":0,\"cw\":128,\"ch\":72}".utf8)
+
+    let gotTwo = expectation(description: "received two Mach frames")
+    gotTwo.expectedFulfillmentCount = 2
+    let lock = NSLock()
+    var received: [(UInt64, Data, Bool)] = []
+    receiver.receive(child: getpid()) { ioSurface, token, metadata in
+      lock.lock()
+      received.append((token, metadata, ioSurface != nil))
+      lock.unlock()
+      gotTwo.fulfill()
+    }
+
+    XCTAssertTrue(sender.send(surface, token: 101, metadata: expectedBinary))
+    XCTAssertTrue(sender.send(surface, token: 102, metadata: expectedJson))
+    wait(for: [gotTwo], timeout: 3.0)
+
+    lock.lock()
+    defer { lock.unlock() }
+    XCTAssertEqual(received.count, 2)
+    XCTAssertEqual(received[0].0, 101)
+    XCTAssertEqual(received[0].1, expectedBinary)
+    XCTAssertTrue(received[0].2)
+    XCTAssertEqual(received[1].0, 102)
+    XCTAssertEqual(received[1].1, expectedJson)
+    XCTAssertTrue(received[1].2)
+  }
+
+  @MainActor
+  func testDragMovesCoalesceAndFlushFinalPositionBeforeMouseUp() throws {
+    var pixelBuffer: CVPixelBuffer?
+    let attrs: [String: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+      kCVPixelBufferMetalCompatibilityKey as String: true,
+    ]
+    XCTAssertEqual(
+      CVPixelBufferCreate(nil, 800, 600, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs as CFDictionary, &pixelBuffer),
+      kCVReturnSuccess
+    )
+    let buffer = try XCTUnwrap(pixelBuffer)
+
+    let window = NSWindow(
+      contentRect: CGRect(x: 0, y: 0, width: 800, height: 600),
+      styleMask: [.titled],
+      backing: .buffered,
+      defer: false
+    )
+    window.isReleasedWhenClosed = false
+    let surface = DesktopScreenSurface(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+    defer {
+      surface.stop()
+      window.contentView = nil
+      window.close()
+    }
+    window.contentView = surface
+    surface.layoutSubtreeIfNeeded()
+    surface.fillsBounds = true
+    let presented = expectation(description: "first frame presented")
+    surface.onFirstFrame = { presented.fulfill() }
+    surface.setActive(true)
+    surface.receive(DesktopScreenFrame(buffer: buffer, width: 800, height: 600, rotation: 0, crop: CGRect(x: 0, y: 0, width: 800, height: 600)))
+    wait(for: [presented], timeout: 3.0)
+    // Drain main queue so `onPicture` updates `pictureSize` before sending mouse events.
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    surface.controlEnabled = true
+
+    var events: [(kind: String, x: Double?, y: Double?, replaceable: Bool)] = []
+    surface.onMove = { x, y, replaceable in
+      events.append(("move", x, y, replaceable))
+    }
+    surface.onInput = { cmd, replaceable in
+      events.append((cmd["t"] as? String ?? "?", nil, nil, replaceable))
+    }
+
+    let makeMouse = { (type: NSEvent.EventType, x: CGFloat, y: CGFloat, n: Int) throws -> NSEvent in
+      try XCTUnwrap(NSEvent.mouseEvent(
+        with: type,
+        location: CGPoint(x: x, y: y),
+        modifierFlags: [],
+        timestamp: 0,
+        windowNumber: window.windowNumber,
+        context: nil,
+        eventNumber: n,
+        clickCount: 1,
+        pressure: type == .leftMouseUp ? 0 : 1
+      ))
+    }
+
+    surface.mouseDown(with: try makeMouse(.leftMouseDown, 100, 300, 1))
+    // Burst of 6 rapid drag events within < 4 ms must coalesce instead of flooding the reliable lane.
+    for step in 1...6 {
+      surface.mouseDragged(with: try makeMouse(.leftMouseDragged, CGFloat(100 + step * 20), 300, 1 + step))
+    }
+    // Release must immediately flush the final drag coordinate on the reliable lane BEFORE "up".
+    surface.mouseUp(with: try makeMouse(.leftMouseUp, 400, 300, 9))
+
+    // Wait briefly so any stray timer would have fired if not cancelled properly.
+    RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+
+    let kinds = events.map(\.kind)
+    XCTAssertGreaterThanOrEqual(events.count, 4, "Expected placement move, down, final move, and up; got \(kinds)")
+    guard events.count >= 4 else { return }
+    XCTAssertEqual(kinds.first, "move")
+    XCTAssertEqual(kinds[1], "down")
+    XCTAssertEqual(kinds.last, "up")
+    XCTAssertEqual(kinds[kinds.count - 2], "move")
+    // Verify coalescing kept total drag moves strictly less than the 6 raw drag events.
+    let dragMoves = events.dropFirst(2).dropLast(2).filter { $0.kind == "move" }
+    XCTAssertLessThan(dragMoves.count, 6, "Rapid mouseDragged burst must coalesce instead of flooding SCTP")
+    // Every event while left button is held or placing clicks must use the reliable lane (replaceable == false).
+    XCTAssertTrue(events.allSatisfy { !$0.replaceable })
+    XCTAssertEqual(try XCTUnwrap(events[events.count - 2].x), 0.5, accuracy: 0.002)
+  }
+
+  func testMediaPipeOffsetCursorCompactsLargeBurstWithoutDroppingMessages() throws {
+    let pipe = Pipe()
+    let writer = DesktopMediaPipe(output: pipe.fileHandleForWriting)
+    let lock = NSLock()
+    var moves = 0
+    var releases = 0
+    let done = expectation(description: "burst drained")
+
+    DesktopMediaPipe.read(
+      pipe.fileHandleForReading,
+      onRelease: { _ in lock.lock(); releases += 1; lock.unlock() },
+      onMove: { _, _, _ in lock.lock(); moves += 1; lock.unlock() },
+      each: { _ in },
+      end: { done.fulfill() }
+    )
+
+    // Write 300 mixed lines (> 10 KB) to exercise offset cursor advancement and compaction.
+    for i in 0..<200 {
+      writer.sendMove(x: Double(i) / 200.0, y: 0.5, replaceable: true)
+    }
+    for i in 0..<100 {
+      writer.sendRelease(UInt64(i + 1))
+    }
+    writer.close()
+
+    wait(for: [done], timeout: 3.0)
+    try? pipe.fileHandleForReading.close()
+
+    lock.lock()
+    defer { lock.unlock() }
+    XCTAssertEqual(moves, 200)
+    XCTAssertEqual(releases, 100)
+  }
+
+  @MainActor
+  func testMetalLayerOpacityTransitionsStrictlyOnMainThreadAfterFirstFrameAndReset() throws {
+    var pixelBuffer: CVPixelBuffer?
+    let attrs: [String: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+      kCVPixelBufferMetalCompatibilityKey as String: true,
+    ]
+    XCTAssertEqual(
+      CVPixelBufferCreate(nil, 256, 144, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs as CFDictionary, &pixelBuffer),
+      kCVReturnSuccess
+    )
+    let buffer = try XCTUnwrap(pixelBuffer)
+
+    let window = NSWindow(
+      contentRect: CGRect(x: 0, y: 0, width: 256, height: 144),
+      styleMask: [.titled],
+      backing: .buffered,
+      defer: false
+    )
+    window.isReleasedWhenClosed = false
+    let surface = DesktopScreenSurface(frame: CGRect(x: 0, y: 0, width: 256, height: 144))
+    defer {
+      surface.stop()
+      window.contentView = nil
+      window.close()
+    }
+    window.contentView = surface
+    surface.layoutSubtreeIfNeeded()
+    let metalLayer = try XCTUnwrap(surface.subviews.compactMap { $0.layer as? CAMetalLayer }.first)
+
+    XCTAssertFalse(metalLayer.isOpaque, "Metal layer must remain transparent until first frame actually completes")
+    let presented = expectation(description: "first frame")
+    surface.onFirstFrame = { presented.fulfill() }
+    surface.setActive(true)
+    surface.receive(DesktopScreenFrame(buffer: buffer, width: 256, height: 144, rotation: 0, crop: CGRect(x: 0, y: 0, width: 256, height: 144)))
+    wait(for: [presented], timeout: 3.0)
+    XCTAssertTrue(metalLayer.isOpaque, "Presented video frame must enable opaque WindowServer scanout")
+
+    surface.resetPresentation()
+    XCTAssertFalse(metalLayer.isOpaque, "Resetting presentation must restore transparent layer")
+  }
+
+  @MainActor
+  func testImmediateZeroVsyncPresentationModeTogglesCleanlyWithSmoothDisplayLink() throws {
+    var pixelBuffer: CVPixelBuffer?
+    let attrs: [String: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+      kCVPixelBufferMetalCompatibilityKey as String: true,
+    ]
+    XCTAssertEqual(
+      CVPixelBufferCreate(nil, 256, 144, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs as CFDictionary, &pixelBuffer),
+      kCVReturnSuccess
+    )
+    let buffer = try XCTUnwrap(pixelBuffer)
+    let makeFrame = {
+      DesktopScreenFrame(buffer: buffer, width: 256, height: 144, rotation: 0, crop: CGRect(x: 0, y: 0, width: 256, height: 144))
+    }
+
+    let window = NSWindow(
+      contentRect: CGRect(x: 0, y: 0, width: 512, height: 288),
+      styleMask: [.titled, .resizable],
+      backing: .buffered,
+      defer: false
+    )
+    window.isReleasedWhenClosed = false
+    let surface = DesktopScreenSurface(frame: CGRect(x: 0, y: 0, width: 512, height: 288))
+    defer {
+      surface.stop()
+      window.contentView = nil
+      window.close()
+    }
+    var failures: [String] = []
+    surface.onFailure = { failures.append($0) }
+    window.contentView = surface
+    surface.layoutSubtreeIfNeeded()
+
+    // Switch to zero-VSync immediate mode before presenting frames.
+    surface.setSmooth(false)
+    let presented = expectation(description: "immediate mode first frame")
+    surface.onFirstFrame = { presented.fulfill() }
+    surface.setActive(true)
+    surface.receiveImmediate(makeFrame())
+    wait(for: [presented], timeout: 3.0)
+
+    let metalLayer = try XCTUnwrap(surface.subviews.compactMap { $0.layer as? CAMetalLayer }.first)
+    XCTAssertFalse(metalLayer.displaySyncEnabled, "Immediate mode must disable VSync gating for minimum latency")
+
+    // Live toggle immediate -> smooth -> immediate across resize must stay clean with zero failures.
+    surface.setSmooth(true)
+    XCTAssertTrue(metalLayer.displaySyncEnabled, "Smooth mode must re-enable VSync gating")
+    surface.receive(makeFrame())
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+
+    surface.setSmooth(false)
+    XCTAssertFalse(metalLayer.displaySyncEnabled)
+    surface.frame = CGRect(x: 0, y: 0, width: 640, height: 360)
+    surface.layoutSubtreeIfNeeded()
+    surface.receiveImmediate(makeFrame())
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+
+    XCTAssertTrue(failures.isEmpty, "Unexpected immediate/smooth toggle failure: \(failures)")
+  }
+
+  @MainActor
+  func testSustainedDragRoutesIntermediateMovesToLossyPointerWhilePreservingReliablePlacement() throws {
+    var pixelBuffer: CVPixelBuffer?
+    let attrs: [String: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+      kCVPixelBufferMetalCompatibilityKey as String: true,
+    ]
+    XCTAssertEqual(
+      CVPixelBufferCreate(nil, 800, 600, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs as CFDictionary, &pixelBuffer),
+      kCVReturnSuccess
+    )
+    let buffer = try XCTUnwrap(pixelBuffer)
+
+    let window = NSWindow(
+      contentRect: CGRect(x: 0, y: 0, width: 800, height: 600),
+      styleMask: [.titled],
+      backing: .buffered,
+      defer: false
+    )
+    window.isReleasedWhenClosed = false
+    let surface = DesktopScreenSurface(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+    defer {
+      surface.stop()
+      window.contentView = nil
+      window.close()
+    }
+    window.contentView = surface
+    surface.layoutSubtreeIfNeeded()
+    surface.fillsBounds = true
+    let presented = expectation(description: "frame presented")
+    surface.onFirstFrame = { presented.fulfill() }
+    surface.setActive(true)
+    surface.receive(DesktopScreenFrame(buffer: buffer, width: 800, height: 600, rotation: 0, crop: CGRect(x: 0, y: 0, width: 800, height: 600)))
+    wait(for: [presented], timeout: 3.0)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    surface.controlEnabled = true
+
+    var events: [(kind: String, replaceable: Bool)] = []
+    surface.onMove = { _, _, replaceable in events.append(("move", replaceable)) }
+    surface.onInput = { cmd, replaceable in events.append((cmd["t"] as? String ?? "?", replaceable)) }
+
+    let makeMouse = { (type: NSEvent.EventType, x: CGFloat, y: CGFloat, n: Int) throws -> NSEvent in
+      try XCTUnwrap(NSEvent.mouseEvent(
+        with: type,
+        location: CGPoint(x: x, y: y),
+        modifierFlags: [],
+        timestamp: 0,
+        windowNumber: window.windowNumber,
+        context: nil,
+        eventNumber: n,
+        clickCount: 1,
+        pressure: type == .leftMouseUp ? 0 : 1
+      ))
+    }
+
+    surface.mouseDown(with: try makeMouse(.leftMouseDown, 100, 300, 1))
+    // Wait past the 40 ms initial click-settle guard so sustained drag switches to lossy pointer.
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    surface.mouseDragged(with: try makeMouse(.leftMouseDragged, 250, 300, 2))
+    // Pausing > 80 ms after a lossy drag move triggers a reliable rest-confirm move before mouseUp.
+    RunLoop.main.run(until: Date().addingTimeInterval(0.11))
+    surface.mouseUp(with: try makeMouse(.leftMouseUp, 400, 300, 3))
+
+    XCTAssertEqual(events.map(\.kind), ["move", "down", "move", "move", "move", "up"])
+    XCTAssertEqual(events.map(\.replaceable), [false, false, true, false, false, false])
+  }
+
+  @MainActor
+  func testDirectImmediateInitStartsWithDisplaySyncDisabledWithoutDisplayLinkThrash() throws {
+    var pixelBuffer: CVPixelBuffer?
+    let attrs: [String: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+      kCVPixelBufferMetalCompatibilityKey as String: true,
+    ]
+    XCTAssertEqual(
+      CVPixelBufferCreate(nil, 256, 144, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs as CFDictionary, &pixelBuffer),
+      kCVReturnSuccess
+    )
+    let buffer = try XCTUnwrap(pixelBuffer)
+
+    let window = NSWindow(
+      contentRect: CGRect(x: 0, y: 0, width: 320, height: 180),
+      styleMask: [.titled],
+      backing: .buffered,
+      defer: false
+    )
+    window.isReleasedWhenClosed = false
+    let surface = DesktopScreenSurface(frame: CGRect(x: 0, y: 0, width: 320, height: 180), smooth: false)
+    defer {
+      surface.stop()
+      window.contentView = nil
+      window.close()
+    }
+    window.contentView = surface
+    surface.layoutSubtreeIfNeeded()
+    let metalLayer = try XCTUnwrap(surface.subviews.compactMap { $0.layer as? CAMetalLayer }.first)
+    XCTAssertFalse(metalLayer.displaySyncEnabled, "Direct smooth:false init must configure displaySyncEnabled = false immediately")
+
+    let presented = expectation(description: "direct immediate init first frame")
+    surface.onFirstFrame = { presented.fulfill() }
+    surface.setActive(true)
+    surface.receiveImmediate(DesktopScreenFrame(buffer: buffer, width: 256, height: 144, rotation: 0, crop: CGRect(x: 0, y: 0, width: 256, height: 144)))
+    wait(for: [presented], timeout: 3.0)
+  }
+
   private func commandDescription(_ command: [String: Any]) -> String {
     guard let kind = command["t"] as? String else { return "missing-kind" }
     return kind + ":" + ((command[kind == "text" ? "s" : "k"] as? String) ?? "missing-value")

@@ -9,6 +9,7 @@ import { join } from "node:path";
  * AppKit/Metal present shared IOSurfaces; a separate helper process owns WebRTC/VideoToolbox.
  */
 interface Raw {
+  screenWarm?(helper: string): void;
   screenStart(handle: Buffer, helper: string, message: string, callback: (json: string) => void): void;
   screenMessage(message: string): void;
   screenVisible(visible: boolean): void;
@@ -27,6 +28,7 @@ interface Raw {
 }
 
 export interface NativeModule {
+  screenWarm(helper: string): void;
   screenStart(handle: Buffer, helper: string, message: Record<string, unknown>, callback: (event: Record<string, unknown>) => void): void;
   screenMessage(message: Record<string, unknown>): void;
   screenVisible(visible: boolean): void;
@@ -50,6 +52,7 @@ const value = (json: string): unknown => (JSON.parse(json) as { v: unknown }).v;
 
 function wrap(raw: Raw): NativeModule {
   return {
+    screenWarm: (helper) => raw.screenWarm?.(helper),
     screenStart: (handle, helper, message, callback) => raw.screenStart(handle, helper, JSON.stringify(message), (json) => callback(value(json) as Record<string, unknown>)),
     screenMessage: (message) => raw.screenMessage(JSON.stringify(message)),
     screenVisible: (visible) => raw.screenVisible(visible),

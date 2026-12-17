@@ -23,11 +23,16 @@ import {
   desktopFetch,
   desktopPlatform,
   gatewayDeployment,
+  getLanHosts,
   hasDesktopSidecar,
   initialBrowserGateway,
   isElectronDesktop,
   isElectronRuntime,
+  onLanHosts,
   openDesktopHostSocket,
+  refreshLanDiscovery,
+  startLanDiscovery,
+  stopLanDiscovery,
   type LanHostEntry,
 } from "../bridge/desktop-bridge";
 import {
@@ -40,6 +45,12 @@ import {
   type Connection,
 } from "./connections";
 import { browserDirect } from "./direct";
+import {
+  HybridLanGatewaySocket,
+  lanHostEntryUrl,
+  matchLanHostEntry,
+  resolveLanEndpointForComputer,
+} from "./lan-socket";
 import { sessionPreferences } from "./session-preferences";
 import {
   startSidecarEvents,
@@ -154,6 +165,7 @@ export interface EngineState {
   source: GatewaySource;
   gateway: string;
   computers: Computer[];
+  lanHosts: LanHostEntry[];
   localComputer?: Computer;
   connection?: Connection;
   relayStatus: Record<string, string>;
@@ -196,6 +208,7 @@ export class DesktopEngine {
       source,
       gateway,
       computers: [],
+      lanHosts: [],
       relayStatus: {},
       locked: false,
       ready: false,
@@ -204,6 +217,14 @@ export class DesktopEngine {
 
   private identity?: Identity;
   private readonly relays = new Map<string, RelayClient>();
+  private readonly lanRelays = new Map<string, RelayClient>();
+  private readonly lanFailedUntil = new Map<string, number>();
+  private readonly lanProbes = new Set<string>();
+  private readonly activeLanDials = new Map<string, number>();
+  private readonly manualLanUrls = new Map<string, string>();
+  private lanHosts: LanHostEntry[] = [];
+  private lanDiscoveryHeld = false;
+  private detachLanHosts?: () => void;
   private readonly relayErrors = new Map<string, string>();
   private paired: Computer[] = readLocal<Computer[]>(STORAGE_KEYS.paired, []);
   private readonly localAliases = new Map<string, Computer>();
@@ -398,6 +419,35 @@ export class DesktopEngine {
         },
       });
       void this.refreshDesktop();
+      this.detachLanHosts?.();
+      this.detachLanHosts = onLanHosts((hosts) => {
+        if (this.active && generation === this.generation) this.applyLanHosts(hosts);
+      });
+      if (!this.lanDiscoveryHeld) {
+        this.lanDiscoveryHeld = true;
+        void startLanDiscovery()
+          .then((hosts) => {
+            if (this.active && generation === this.generation && hosts.length > 0) {
+              this.applyLanHosts(hosts);
+            }
+          })
+          .catch(() => undefined);
+      } else {
+        void refreshLanDiscovery()
+          .then((hosts) => {
+            if (this.active && generation === this.generation && hosts.length > 0) {
+              this.applyLanHosts(hosts);
+            }
+          })
+          .catch(() => undefined);
+      }
+      void getLanHosts()
+        .then((hosts) => {
+          if (this.active && generation === this.generation && hosts.length > 0) {
+            this.applyLanHosts(hosts);
+          }
+        })
+        .catch(() => undefined);
     }
 
     for (const item of this.paired) {
@@ -586,10 +636,221 @@ export class DesktopEngine {
       }
     }
     const byKey = new Map(
-      [...this.localAliases.values(), ...computers].map((computer) => [computer.key, computer]),
+      [...this.localAliases.values(), ...computers].map((computer) => [
+        computer.key,
+        this.annotateLan(computer),
+      ]),
     );
     byKey.delete(DESKTOP_LOCAL);
     return deduplicateLocalComputer([...(local ? [local] : []), ...byKey.values()]);
+  }
+
+  private lanCooldownKey(computerKey: string, lanUrl: string): string {
+    return `${computerKey}|${lanUrl}`;
+  }
+
+  private isLanOnCooldown(computerKey: string, lanUrl: string): boolean {
+    const until = this.lanFailedUntil.get(this.lanCooldownKey(computerKey, lanUrl));
+    if (until === undefined) return false;
+    if (Date.now() >= until) {
+      this.lanFailedUntil.delete(this.lanCooldownKey(computerKey, lanUrl));
+      return false;
+    }
+    return true;
+  }
+
+  private markLanCooldown(computerKey: string, lanUrl: string, durationMs = 30_000): void {
+    this.lanFailedUntil.set(this.lanCooldownKey(computerKey, lanUrl), Date.now() + durationMs);
+  }
+
+  private annotateLan(computer: Computer): Computer {
+    if (computer.key === DESKTOP_LOCAL || computer.gateway === "direct") {
+      return computer;
+    }
+    const resolved = resolveLanEndpointForComputer(computer, this.lanHosts);
+    const candidateUrl = resolved?.url ?? this.manualLanUrls.get(computer.key);
+    const nextLanUrl =
+      candidateUrl && candidateUrl !== computer.gateway ? candidateUrl : undefined;
+    const nextReachable = Boolean(resolved);
+    const nextMatchedBy = resolved?.matchedBy;
+    if (
+      computer.lanUrl === nextLanUrl &&
+      Boolean(computer.lanReachable) === nextReachable &&
+      computer.lanMatchedBy === nextMatchedBy
+    ) {
+      return computer;
+    }
+    return {
+      ...computer,
+      lanUrl: nextLanUrl,
+      lanReachable: nextReachable,
+      lanMatchedBy: nextMatchedBy,
+    };
+  }
+
+  private resolveActiveLanUrl(computer: Computer): string | undefined {
+    if (computer.key === DESKTOP_LOCAL || computer.gateway === "direct") return undefined;
+    const resolved = resolveLanEndpointForComputer(computer, this.lanHosts);
+    const url = resolved?.url ?? this.manualLanUrls.get(computer.key) ?? computer.lanUrl;
+    if (!url || url === computer.gateway) return undefined;
+    if (this.isLanOnCooldown(computer.key, url)) return undefined;
+    return url;
+  }
+
+  private lanRelay(address: string): RelayClient {
+    if (!this.identity || !this.active) {
+      throw new Error("桌面连接引擎尚未就绪");
+    }
+    const gateway = validateGateway(address);
+    const existingPrimary = this.relays.get(gateway);
+    if (existingPrimary) return existingPrimary;
+    const existingLan = this.lanRelays.get(gateway);
+    if (existingLan) return existingLan;
+    const electron = isElectronRuntime();
+    const relay = new RelayClient({
+      url: gateway + RELAY_PATH,
+      identity: this.identity,
+      role: "device",
+      name: electron ? "LinkShell Desktop" : "LinkShell Web",
+      platform: electron ? relayPlatformLabel() : "web",
+      createSocket: (url) => new WebSocket(url) as unknown as RelaySocket,
+    });
+    this.lanRelays.set(gateway, relay);
+    relay.start();
+    return relay;
+  }
+
+  private normalizeLanGateway(gateway: string): string {
+    try {
+      return validateGateway(gateway);
+    } catch {
+      return gateway;
+    }
+  }
+
+  private adjustActiveLanDial(gateway: string, delta: 1 | -1): void {
+    const normalized = this.normalizeLanGateway(gateway);
+    const next = (this.activeLanDials.get(normalized) ?? 0) + delta;
+    if (next <= 0) this.activeLanDials.delete(normalized);
+    else this.activeLanDials.set(normalized, next);
+  }
+
+  private setConnectionTransportMode(connection: Connection | undefined, mode: "lan" | "gateway"): void {
+    if (!connection || connection.transportMode === mode) return;
+    connection.transportMode = mode;
+    this.state.setState((state) => {
+      if (state.connection?.computer.key !== connection.computer.key) return state;
+      if (state.connection.transportMode === mode) return state;
+      return { connection: { ...state.connection, transportMode: mode } };
+    });
+  }
+
+  private releaseUnusedLanRelay(gateway: string): void {
+    const normalized = this.normalizeLanGateway(gateway);
+    const lanRelay = this.lanRelays.get(normalized);
+    if (!lanRelay) return;
+    if ((this.activeLanDials.get(normalized) ?? 0) > 0) return;
+    for (const probeKey of this.lanProbes) {
+      if (probeKey.endsWith(`|${normalized}`)) return;
+    }
+    for (const connection of this.connections.values()) {
+      if (
+        connection.transportMode === "lan" &&
+        connection.computer.lanUrl &&
+        this.normalizeLanGateway(connection.computer.lanUrl) === normalized
+      ) {
+        return;
+      }
+    }
+    lanRelay.stop();
+    this.lanRelays.delete(normalized);
+  }
+
+  /**
+   * Verifies that an already-online cloud computer is authorized and reachable on a newly discovered
+   * LAN gateway before triggering a reconnect, avoiding any offline flash on unpaired LAN hosts.
+   */
+  private probeAndUpgradeLanConnection(connection: Connection, lanUrl: string): void {
+    if (!this.active || !this.identity) return;
+    const normalizedLanUrl = this.normalizeLanGateway(lanUrl);
+    const probeKey = this.lanCooldownKey(connection.computer.key, normalizedLanUrl);
+    if (this.lanProbes.has(probeKey) || this.isLanOnCooldown(connection.computer.key, normalizedLanUrl)) {
+      return;
+    }
+    this.lanProbes.add(probeKey);
+    const generation = this.generation;
+    let relay: RelayClient;
+    try {
+      relay = this.lanRelay(normalizedLanUrl);
+    } catch {
+      this.lanProbes.delete(probeKey);
+      this.markLanCooldown(connection.computer.key, normalizedLanUrl, 60_000);
+      return;
+    }
+    void relay
+      .request("machines.list", {}, 2_000)
+      .then(({ machines }) => {
+        if (!this.active || generation !== this.generation) return;
+        const matched = machines.some(
+          (machine) => machine.id === connection.computer.machine.id && machine.online,
+        );
+        if (matched) {
+          if (connection.transportMode !== "lan") {
+            // `force = true` is required because `HostLink.reconnectNow(false)` is a no-op while online.
+            connection.link.reconnectNow(true);
+          }
+        } else {
+          this.markLanCooldown(connection.computer.key, normalizedLanUrl, 60_000);
+          this.lanProbes.delete(probeKey);
+          this.releaseUnusedLanRelay(normalizedLanUrl);
+        }
+      })
+      .catch(() => {
+        if (!this.active || generation !== this.generation) return;
+        this.markLanCooldown(connection.computer.key, normalizedLanUrl, 60_000);
+        this.lanProbes.delete(probeKey);
+        this.releaseUnusedLanRelay(normalizedLanUrl);
+      })
+      .finally(() => {
+        this.lanProbes.delete(probeKey);
+      });
+  }
+
+  /** Ingests live mDNS LAN host snapshots and upgrades matching connections when reachable on LAN. */
+  applyLanHosts(hosts: LanHostEntry[]): void {
+    this.lanHosts = hosts;
+    this.state.setState((state) => {
+      const nextComputers = state.computers.map((item) => this.annotateLan(item));
+      const active = state.connection;
+      let nextConnection = active;
+      if (active) {
+        const updatedActive = this.annotateLan(active.computer);
+        if (updatedActive !== active.computer) {
+          active.computer = updatedActive;
+          nextConnection = { ...active, computer: updatedActive };
+        }
+      }
+      return {
+        lanHosts: hosts,
+        computers: nextComputers,
+        connection: nextConnection,
+      };
+    });
+
+    if (!this.active || !this.identity) return;
+    for (const connection of this.connections.values()) {
+      const updated = this.annotateLan(connection.computer);
+      if (updated !== connection.computer) {
+        connection.computer = updated;
+      }
+      const lanUrl = this.resolveActiveLanUrl(connection.computer);
+      if (!lanUrl || connection.transportMode === "lan") continue;
+      if (connection.link.status !== "online") {
+        connection.link.reconnectNow();
+      } else {
+        this.probeAndUpgradeLanConnection(connection, lanUrl);
+      }
+    }
   }
 
   refreshLocal(): Promise<void> {
@@ -890,6 +1151,7 @@ export class DesktopEngine {
         : undefined;
     const relay = local || directUrl ? undefined : this.relay(computer.gateway);
     const tokenKey = STORAGE_KEYS.accessToken(computer.key);
+    const connectionRef: { current?: Connection } = {};
     const link = new HostLink({
       url: computer.key,
       createSocket: () => {
@@ -899,7 +1161,53 @@ export class DesktopEngine {
         if (directUrl) {
           return new WebSocket(directUrl) as unknown as SocketLike;
         }
-        return new TunnelSocket(relay!, identity, computer.machine);
+        const latest =
+          this.computerForKey(computer.key) ?? connectionRef.current?.computer ?? computer;
+        const openGateway = () => new TunnelSocket(relay!, identity, latest.machine);
+        const lanUrl = this.resolveActiveLanUrl(latest);
+        if (!lanUrl || lanUrl === latest.gateway) {
+          this.setConnectionTransportMode(connectionRef.current, "gateway");
+          return openGateway();
+        }
+        const normalizedLanUrl = this.normalizeLanGateway(lanUrl);
+        this.adjustActiveLanDial(normalizedLanUrl, 1);
+        let dialSettled = false;
+        const finishDial = () => {
+          if (dialSettled) return;
+          dialSettled = true;
+          this.adjustActiveLanDial(normalizedLanUrl, -1);
+        };
+        const hybrid = new HybridLanGatewaySocket({
+          openLan: () => new TunnelSocket(this.lanRelay(normalizedLanUrl), identity, latest.machine),
+          openGateway,
+          onRouteSelected: (mode) => {
+            finishDial();
+            this.setConnectionTransportMode(connectionRef.current, mode);
+            if (mode === "lan") {
+              this.lanFailedUntil.delete(this.lanCooldownKey(latest.key, normalizedLanUrl));
+            } else {
+              this.releaseUnusedLanRelay(normalizedLanUrl);
+            }
+          },
+          onLanFailed: () => {
+            finishDial();
+            this.markLanCooldown(latest.key, normalizedLanUrl);
+            this.releaseUnusedLanRelay(normalizedLanUrl);
+          },
+        });
+        const origClose = hybrid.close.bind(hybrid);
+        hybrid.close = () => {
+          finishDial();
+          origClose();
+          this.releaseUnusedLanRelay(normalizedLanUrl);
+        };
+        const origTerminate = hybrid.terminate.bind(hybrid);
+        hybrid.terminate = () => {
+          finishDial();
+          origTerminate();
+          this.releaseUnusedLanRelay(normalizedLanUrl);
+        };
+        return hybrid;
       },
       lazyImages: true,
       accessToken: local
@@ -926,7 +1234,14 @@ export class DesktopEngine {
       iceServers: () => store.getState().machine?.direct?.iceServers,
     });
     streams.stop();
-    const connection: Connection = { computer, link, store, streams, sessions };
+    const connection: Connection = {
+      computer: this.annotateLan(computer),
+      link,
+      store,
+      streams,
+      sessions,
+    };
+    connectionRef.current = connection;
     const unsubscribe = store.subscribe((state, previous) => {
       if (directUrl && state.status !== previous.status) {
         const directOnline = state.status === "online";
@@ -1026,30 +1341,54 @@ export class DesktopEngine {
     return computer;
   }
 
-  /** Connects directly in 1 click to an mDNS-discovered LAN machine (or selects an existing online match). */
+  /** Connects directly in 1 click to an mDNS-discovered LAN machine (or upgrades an existing cloud match to LAN). */
   connectLanHost(host: LanHostEntry): Computer {
     const currentState = this.state.getState();
     const local = currentState.localComputer;
-    if (
-      local &&
-      (local.machine.id === host.machineId ||
-        (local.relayId && local.relayId === host.machineId))
-    ) {
+    if (local && matchLanHostEntry(host, local)) {
       this.select(local);
       return local;
     }
 
     const existing = currentState.computers.find(
-      (item) => item.machine.id === host.machineId,
+      (item) => item.key !== DESKTOP_LOCAL && Boolean(matchLanHostEntry(host, item)),
     );
+    const wsUrl = lanHostEntryUrl(host);
+
     if (existing && existing.gateway !== "direct" && existing.machine.online) {
+      if (wsUrl && wsUrl !== existing.gateway && existing.machine.boxKey) {
+        const normalizedLanUrl = this.normalizeLanGateway(wsUrl);
+        this.manualLanUrls.set(existing.key, normalizedLanUrl);
+        this.lanFailedUntil.delete(this.lanCooldownKey(existing.key, normalizedLanUrl));
+        const matchedBy = matchLanHostEntry(host, existing);
+        const upgraded: Computer = {
+          ...existing,
+          lanUrl: normalizedLanUrl,
+          lanReachable: true,
+          lanMatchedBy: matchedBy,
+        };
+        this.state.setState((state) => ({
+          computers: state.computers.map((item) => (item.key === existing.key ? upgraded : item)),
+          connection:
+            state.connection?.computer.key === existing.key
+              ? { ...state.connection, computer: upgraded }
+              : state.connection,
+        }));
+        const openConn = this.connectionForKey(existing.key);
+        if (openConn) {
+          openConn.computer = upgraded;
+          openConn.transportMode = undefined;
+        }
+        this.select(upgraded);
+        // `force = true` drops the active cloud tunnel and immediately races the LAN path.
+        this.connectionForKey(existing.key)?.link.reconnectNow(true);
+        return upgraded;
+      }
       this.select(existing);
       return existing;
     }
 
-    const address = host.addresses[0];
-    const port = host.hostPort ?? (host.port > 0 ? host.port : host.srvPort);
-    if (!address || !port || port <= 0) {
+    if (!wsUrl) {
       if (existing) {
         this.select(existing);
         return existing;
@@ -1057,11 +1396,14 @@ export class DesktopEngine {
       throw new Error("该局域网主机未公布直连端口，请通过 6 位配对码或二维码连接");
     }
 
-    const hostPart = address.includes(":") ? `[${address}]` : address;
-    const wsUrl = `ws://${hostPart}:${port}`;
-    const lanGatewayKey = `${wsUrl}#${host.machineId}`;
+    // Prefer the real Ed25519 peer id (`existing.machine.id`) over the mDNS `machine.json` UUID
+    // so `refresh(wsUrl)` matches the same key instead of creating a duplicate computer entry.
+    const targetMachineId = existing?.machine.id || host.machineId;
+    const lanGatewayKey = `${wsUrl}#${targetMachineId}`;
     const existingOnLan = currentState.computers.find(
-      (item) => item.key === lanGatewayKey || (item.gateway === wsUrl && item.machine.id === host.machineId),
+      (item) =>
+        item.key === lanGatewayKey ||
+        (item.gateway === wsUrl && (item.machine.id === targetMachineId || item.machine.id === host.machineId)),
     );
     if (existingOnLan) {
       this.select(existingOnLan);
@@ -1080,7 +1422,7 @@ export class DesktopEngine {
       gateway: wsUrl,
       machine: {
         ...existing.machine,
-        name: host.name || existing.machine.name || host.host || address,
+        name: host.name || existing.machine.name || host.host || wsUrl,
         namingConfigured: Boolean(host.name) || existing.machine.namingConfigured,
         online: true,
       },
@@ -1089,7 +1431,7 @@ export class DesktopEngine {
       ...this.paired.filter(
         (item) =>
           item.key !== lanGatewayKey &&
-          !(item.gateway === wsUrl && item.machine.id === host.machineId),
+          !(item.gateway === wsUrl && (item.machine.id === targetMachineId || item.machine.id === host.machineId)),
       ),
       computer,
     ];
@@ -1100,7 +1442,7 @@ export class DesktopEngine {
           ...state.computers.filter(
             (item) =>
               item.key !== lanGatewayKey &&
-              !(item.gateway === wsUrl && item.machine.id === host.machineId),
+              !(item.gateway === wsUrl && (item.machine.id === targetMachineId || item.machine.id === host.machineId)),
           ),
           computer,
         ],
@@ -1129,6 +1471,7 @@ export class DesktopEngine {
     }
     this.connections.remove(computer.key);
     this.localAliases.delete(computer.key);
+    this.manualLanUrls.delete(computer.key);
     this.state.setState((state) => ({
       computers: this.mergeComputers(
         state.computers.filter((item) => item.key !== computer.key),
@@ -1151,11 +1494,21 @@ export class DesktopEngine {
 
   reconnect(): void {
     if (!this.active) return;
+    this.lanFailedUntil.clear();
     if (isElectronDesktop) {
       void retryDesktopStorage();
       void this.refreshDesktop();
+      void refreshLanDiscovery()
+        .then((hosts) => {
+          if (this.active && hosts.length > 0) this.applyLanHosts(hosts);
+        })
+        .catch(() => undefined);
     }
     for (const relay of this.relays.values()) {
+      relay.probe?.();
+      relay.reconnectNow();
+    }
+    for (const relay of this.lanRelays.values()) {
       relay.probe?.();
       relay.reconnectNow();
     }
@@ -1186,6 +1539,12 @@ export class DesktopEngine {
     this.desktopRefresh = undefined;
     this.detachSidecarEvents?.();
     this.detachSidecarEvents = undefined;
+    this.detachLanHosts?.();
+    this.detachLanHosts = undefined;
+    if (this.lanDiscoveryHeld) {
+      this.lanDiscoveryHeld = false;
+      void stopLanDiscovery();
+    }
     stopSidecarEvents();
     if (this.accountAuthTimer) clearTimeout(this.accountAuthTimer);
     this.accountAuthTimer = undefined;
@@ -1193,6 +1552,11 @@ export class DesktopEngine {
     this.connections.clear();
     for (const relay of this.relays.values()) relay.stop();
     this.relays.clear();
+    for (const relay of this.lanRelays.values()) relay.stop();
+    this.lanRelays.clear();
+    this.lanFailedUntil.clear();
+    this.lanProbes.clear();
+    this.activeLanDials.clear();
     this.releaseBrowserLock?.();
     this.releaseBrowserLock = undefined;
   }

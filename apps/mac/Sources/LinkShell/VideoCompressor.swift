@@ -25,6 +25,91 @@ final class VideoCompressor {
     case high
   }
 
+  enum ChromaMode: String, Equatable {
+    case yuv420 = "420"
+    case yuv444 = "444"
+  }
+
+  /// Empirically verified Apple Silicon hardware HEVC 4:4:4 profile level string (`hvcC` profile_idc=4,
+  /// chroma_format_idc=3, 10-bit). Note that `"HEVC_Main444_AutoLevel"` silently downgrades to 4:2:0 on macOS.
+  static let hevcMain44410ProfileLevel: CFString = "HEVC_Main44410_AutoLevel" as CFString
+
+  private static let hw444ProbeLock = NSLock()
+  private static var cachedHardware444: Bool?
+
+  /// Probes once per process whether hardware low-latency HEVC 4:4:4 encoding genuinely outputs
+  /// `chroma_format_idc == 3` in the `hvcC` box (never trusts `VTSessionSetProperty == noErr` alone).
+  static func supportsHardware444() -> Bool {
+    hw444ProbeLock.lock()
+    if let cached = cachedHardware444 {
+      hw444ProbeLock.unlock()
+      return cached
+    }
+    hw444ProbeLock.unlock()
+
+    let supported = probeHardware444()
+    hw444ProbeLock.lock()
+    cachedHardware444 = supported
+    hw444ProbeLock.unlock()
+    return supported
+  }
+
+  private static func probeHardware444() -> Bool {
+    let spec: [CFString: Any] = [
+      kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
+      kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
+    ]
+    var created: VTCompressionSession?
+    guard VTCompressionSessionCreate(
+      allocator: nil,
+      width: 64,
+      height: 64,
+      codecType: kCMVideoCodecType_HEVC,
+      encoderSpecification: spec as CFDictionary,
+      imageBufferAttributes: nil,
+      compressedDataAllocator: nil,
+      outputCallback: nil,
+      refcon: nil,
+      compressionSessionOut: &created
+    ) == noErr, let session = created else { return false }
+    defer { VTCompressionSessionInvalidate(session) }
+    guard VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue) == noErr,
+          VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse) == noErr,
+          VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: hevcMain44410ProfileLevel) == noErr else {
+      return false
+    }
+    VTCompressionSessionPrepareToEncodeFrames(session)
+
+    var pb: CVPixelBuffer?
+    let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+    guard CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess,
+          let pixelBuffer = pb else { return false }
+
+    var verified444 = false
+    let pts = CMTime(value: 0, timescale: 60)
+    let status = VTCompressionSessionEncodeFrame(
+      session,
+      imageBuffer: pixelBuffer,
+      presentationTimeStamp: pts,
+      duration: .invalid,
+      frameProperties: [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary,
+      infoFlagsOut: nil
+    ) { encodeStatus, _, sample in
+      guard encodeStatus == noErr, let sample,
+            let fmt = CMSampleBufferGetFormatDescription(sample),
+            let exts = CMFormatDescriptionGetExtensions(fmt) as? [CFString: Any],
+            let atoms = exts[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] as? [String: Any],
+            let hvcc = atoms["hvcC"] as? Data,
+            hvcc.count >= 17 else { return }
+      // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord byte 16 low 2 bits = chromaFormat (3 == 4:4:4).
+      let chromaIdc = hvcc[hvcc.startIndex + 16] & 0x03
+      verified444 = (chromaIdc == 3)
+    }
+    guard status == noErr else { return false }
+    VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: pts)
+    return verified444
+  }
+
   struct Setup {
     var width: Int
     var height: Int
@@ -37,11 +122,13 @@ final class VideoCompressor {
     var profile: Profile?
     /// Ask for the low-latency rate control (off to be as on a Mac without it: `--no-low-latency`).
     var lowLatency = true
-    /// Only the media laboratory currently supplies decoder acknowledgements for this mode.
+    /// Wired to native UDP LTR recovery (`NativeScreenSender`) and the media laboratory.
     var longTermReferences = false
     /// HEVC only in the low-latency mode: the usual one reorders unless told otherwise, and
     /// its parameter sets aren't rewritten to say it doesn't (`SequenceParameters` is H.264's).
     var codec: CMVideoCodecType = kCMVideoCodecType_H264
+    /// Crisp-text 4:4:4 chroma subsampling (HEVC Main44410 hardware path; falls back to 4:2:0 cleanly).
+    var chroma: ChromaMode = .yuv420
     /// Ask the encoder to be quick before it is thorough (`PrioritizeEncodingSpeedOverQuality`).
     var speedFirst = false
   }
@@ -75,6 +162,7 @@ final class VideoCompressor {
   let profile: Profile
   let hardware: Bool
   let longTermReferences: Bool
+  let actualChroma: ChromaMode
   let width: Int
   let height: Int
 
@@ -131,22 +219,27 @@ final class VideoCompressor {
   private static let finestHeldKey = 24
 
   init(_ setup: Setup) throws {
-    var made: (session: VTCompressionSession, lowLatency: Bool, profile: Profile)?
+    var made: (session: VTCompressionSession, lowLatency: Bool, profile: Profile, chroma: ChromaMode)?
     var failure = Failure(what: "no encoder", status: kVTCouldNotFindVideoEncoderErr)
     let modes = setup.codec == kCMVideoCodecType_H264 ? (setup.lowLatency ? [true, false] : [false]) : [setup.lowLatency]
-    for lowLatency in modes {
+    let want444 = setup.codec == kCMVideoCodecType_HEVC && setup.chroma == .yuv444 && VideoCompressor.supportsHardware444()
+    let chromas: [ChromaMode] = want444 ? [.yuv444, .yuv420] : [.yuv420]
+    outer: for lowLatency in modes {
       let profile = setup.profile ?? (lowLatency ? .high : .baseline)
-      do {
-        made = (try VideoCompressor.session(setup, lowLatency: lowLatency, profile: profile), lowLatency, profile)
-        break
-      } catch let error as Failure {
-        failure = error
+      for chroma in chromas {
+        do {
+          made = (try VideoCompressor.session(setup, lowLatency: lowLatency, profile: profile, chroma: chroma), lowLatency, profile, chroma)
+          break outer
+        } catch let error as Failure {
+          failure = error
+        }
       }
     }
     guard let made else { throw failure }
     session = made.session
     mode = made.lowLatency ? "low-latency" : "real-time"
     profile = made.profile
+    actualChroma = made.chroma
     width = setup.width
     height = setup.height
     codec = setup.codec
@@ -162,12 +255,15 @@ final class VideoCompressor {
     VTCompressionSessionInvalidate(session)
   }
 
-  private static func session(_ setup: Setup, lowLatency: Bool, profile: Profile) throws -> VTCompressionSession {
+  private static func session(_ setup: Setup, lowLatency: Bool, profile: Profile, chroma: ChromaMode) throws -> VTCompressionSession {
     // Low-latency rate control is the hardware's. Otherwise the hardware is asked for and the
     // system's own encoder taken where there is none: a picture is worth more than none.
-    let specification: [CFString: Any] = lowLatency
+    var specification: [CFString: Any] = lowLatency
       ? [kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true]
       : [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true]
+    if chroma == .yuv444 {
+      specification[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true
+    }
     var created: VTCompressionSession?
     let status = VTCompressionSessionCreate(
       allocator: nil,
@@ -185,10 +281,15 @@ final class VideoCompressor {
 
     // What the picture can't do without: a session that refuses one is of no use, and the next
     // way of making one is tried.
+    let profileLevel: CFString
+    if setup.codec == kCMVideoCodecType_HEVC {
+      profileLevel = chroma == .yuv444 ? VideoCompressor.hevcMain44410ProfileLevel : kVTProfileLevel_HEVC_Main_AutoLevel
+    } else {
+      profileLevel = profile == .high ? kVTProfileLevel_H264_ConstrainedHigh_AutoLevel : kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel
+    }
     let required: [(CFString, Any)] = [
       (kVTCompressionPropertyKey_RealTime, true),
-      (kVTCompressionPropertyKey_ProfileLevel, setup.codec == kCMVideoCodecType_HEVC ? kVTProfileLevel_HEVC_Main_AutoLevel
-        : profile == .high ? kVTProfileLevel_H264_ConstrainedHigh_AutoLevel : kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel),
+      (kVTCompressionPropertyKey_ProfileLevel, profileLevel),
       (kVTCompressionPropertyKey_AllowFrameReordering, false),
     ]
     for (key, value) in required {

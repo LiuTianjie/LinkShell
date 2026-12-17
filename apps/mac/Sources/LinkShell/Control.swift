@@ -42,6 +42,7 @@ final class Control {
     self.everyPosition = everyPosition
     self.bounds = bounds()
     position = CGEvent(source: nil)?.location ?? CGPoint(x: self.bounds.midX, y: self.bounds.midY)
+    Keys.warmLayout()
   }
 
   /// The display a `screen` number means (see `Display.at`); the main one when there is no such.
@@ -63,8 +64,7 @@ final class Control {
     event?.post(tap: .cghidEventTap)
   }
 
-  private func point(_ command: [String: Any]) -> CGPoint? {
-    guard let x = command["x"] as? Double, let y = command["y"] as? Double else { return nil }
+  private func point(x: Double, y: Double) -> CGPoint? {
     bounds = boundsNow()
     guard bounds.width > 1, bounds.height > 1 else { return nil }
     // Just inside the far edges: a point on the edge itself belongs to the next display.
@@ -72,6 +72,17 @@ final class Control {
       x: bounds.minX + min(max(x, 0), 1) * (bounds.width - 1),
       y: bounds.minY + min(max(y, 0), 1) * (bounds.height - 1)
     )
+  }
+
+  private func point(_ command: [String: Any]) -> CGPoint? {
+    guard let x = command["x"] as? Double, let y = command["y"] as? Double else { return nil }
+    return point(x: x, y: y)
+  }
+
+  /// Zero-dictionary fast path for 120-250 Hz pointer moves from `ScreenSession`.
+  func handleMove(x: Double, y: Double) {
+    guard Permissions.cachedTrusted(), let target = point(x: x, y: y) else { return }
+    move(to: target)
   }
 
   static func mouseDelta(from origin: CGPoint, to target: CGPoint, bounds: CGRect, dragging: Bool) -> (dx: Int64, dy: Int64) {
@@ -209,8 +220,11 @@ final class Control {
   func handle(_ command: [String: Any]) {
     guard let kind = command["t"] as? String else { return }
     // The viewer asked to be allowed to control this Mac: the window where the user allows it.
-    if kind == "prompt" { return Setup.open() }
-    guard Permissions.trusted() else { return }
+    if kind == "prompt" {
+      if Thread.isMainThread { Setup.open() } else { DispatchQueue.main.async { Setup.open() } }
+      return
+    }
+    guard Permissions.cachedTrusted() else { return }
     switch kind {
     case "move":
       if let target = point(command) { move(to: target) }

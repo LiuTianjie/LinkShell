@@ -259,4 +259,221 @@ describe("desktop-update v1 -> v2 compatibility and non-deadlock guarantees (#13
     expect(existsSync(markerFile())).toBe(false);
     expect(existsSync(staleFile())).toBe(true);
   });
+
+  it("sweeps stale helpers and reaps orphans during prepareDesktopUpdate even when pid IS present", async () => {
+    vi.mocked(withRunningHost).mockResolvedValue({
+      machine: { machineId: "same-machine", hostVersion: "1.9.0", relayMachineId: "same-key" },
+      gateway: { status: "online", machine: { id: "same-key" }, devices: [{ id: "phone-1" }] },
+    } as never);
+
+    let helpers = [
+      {
+        pid: 601,
+        ppid: 1,
+        kind: "mac-helper" as const,
+        commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --desktop-media",
+        home: state.home,
+        explicitHome: true,
+        isUnpackedBundle: false,
+        protectedSelfOrAncestor: false,
+      },
+      {
+        pid: 602,
+        ppid: 1,
+        kind: "windows-viewer" as const,
+        commandLine: "C:\\LinkShell\\LinkShell.Viewer.exe",
+        home: state.home,
+        explicitHome: true,
+        isUnpackedBundle: false,
+        protectedSelfOrAncestor: false,
+      },
+    ];
+    const signals: Array<{ pid: number; signal: string }> = [];
+    let reaped = 0;
+
+    await prepareDesktopUpdate({
+      targetVersion: "2.0.0",
+      takeoverDeps: {
+        inspectInventory: async () => ({
+          home: state.home,
+          platform: "darwin",
+          currentPid: process.pid,
+          ancestorPids: [process.pid],
+          processes: helpers,
+          legacyArtifacts: [],
+        }),
+        queryLiveHost: async () => undefined,
+        sendShutdownRpc: async () => {},
+        readHostPid: () => null,
+        signalProcess: async (pid, signal) => {
+          signals.push({ pid, signal });
+          if (signal === "SIGTERM") {
+            helpers = helpers.filter((h) => h.pid !== pid);
+          }
+        },
+        reapHostOrphans: async () => {
+          reaped += 1;
+          return 1;
+        },
+        sleep: async () => {},
+      },
+    });
+
+    expect(stopDaemonAndWait).toHaveBeenCalledWith("host", 30_000, 42);
+    expect(signals.map((s) => s.pid).sort()).toEqual([601, 602]);
+    expect(reaped).toBe(1);
+    expect(existsSync(markerFile())).toBe(true);
+  });
+
+  it("sweeps lingering stale helpers during prepareDesktopUpdate even when host is already stopped (!pid && !before)", async () => {
+    vi.mocked(readPid).mockReturnValue(null);
+    vi.mocked(withRunningHost).mockResolvedValue(undefined);
+
+    let helpers = [
+      {
+        pid: 701,
+        ppid: 1,
+        kind: "mac-helper" as const,
+        commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --connect /tmp/linkshell-input-11-aaaa.sock",
+        home: state.home,
+        explicitHome: true,
+        isUnpackedBundle: false,
+        protectedSelfOrAncestor: false,
+      },
+    ];
+    const signals: Array<{ pid: number; signal: string }> = [];
+
+    await prepareDesktopUpdate({
+      targetVersion: "2.0.0",
+      takeoverDeps: {
+        inspectInventory: async () => ({
+          home: state.home,
+          platform: "darwin",
+          currentPid: process.pid,
+          ancestorPids: [process.pid],
+          processes: helpers,
+          legacyArtifacts: [],
+        }),
+        queryLiveHost: async () => undefined,
+        sendShutdownRpc: async () => {},
+        readHostPid: () => null,
+        signalProcess: async (pid, signal) => {
+          signals.push({ pid, signal });
+          helpers = helpers.filter((h) => h.pid !== pid);
+        },
+        reapHostOrphans: async () => 0,
+        sleep: async () => {},
+      },
+    });
+
+    expect(signals).toContainEqual({ pid: 701, signal: "SIGTERM" });
+  });
+
+  it("sweeps remaining Windows helpers in stopDesktopUpdateHost during rollback", async () => {
+    writeFileSync(
+      markerFile(),
+      JSON.stringify({
+        schema: 2,
+        version: 2,
+        createdAt: new Date().toISOString(),
+        app: state.app,
+        machineId: "same-machine",
+        hostMode: "app",
+        deviceIds: [],
+        attempts: 0,
+        env: {},
+      }),
+    );
+    let helpers = [
+      {
+        pid: 801,
+        ppid: 1,
+        kind: "windows-viewer" as const,
+        commandLine: "C:\\LinkShell\\LinkShell.Viewer.exe",
+        home: state.home,
+        explicitHome: true,
+        isUnpackedBundle: false,
+        protectedSelfOrAncestor: false,
+      },
+    ];
+    const signals: Array<{ pid: number; signal: string }> = [];
+
+    await stopDesktopUpdateHost({
+      takeoverDeps: {
+        inspectInventory: async () => ({
+          home: state.home,
+          platform: "win32",
+          currentPid: process.pid,
+          ancestorPids: [process.pid],
+          processes: helpers,
+          legacyArtifacts: [],
+        }),
+        queryLiveHost: async () => undefined,
+        sendShutdownRpc: async () => {},
+        readHostPid: () => null,
+        signalProcess: async (pid, signal) => {
+          signals.push({ pid, signal });
+          helpers = helpers.filter((h) => h.pid !== pid);
+        },
+        reapHostOrphans: async () => 0,
+        sleep: async () => {},
+      },
+    });
+
+    expect(stopDaemonAndWait).toHaveBeenCalledWith("host", 30_000, 42);
+    expect(signals).toContainEqual({ pid: 801, signal: "SIGTERM" });
+    expect(existsSync(markerFile())).toBe(true);
+
+    // Must NOT sweep when a foreign external host (readHostOwner === undefined) is running during rollback.
+    vi.mocked(readHostOwner).mockReturnValue(undefined);
+    vi.mocked(stopDaemonAndWait).mockClear();
+    signals.length = 0;
+    helpers = [
+      {
+        pid: 802,
+        ppid: 1,
+        kind: "windows-viewer" as const,
+        commandLine: "C:\\LinkShell\\LinkShell.Viewer.exe",
+        home: state.home,
+        explicitHome: true,
+        isUnpackedBundle: false,
+        protectedSelfOrAncestor: false,
+      },
+    ];
+    await stopDesktopUpdateHost({
+      takeoverDeps: {
+        inspectInventory: async () => ({
+          home: state.home,
+          platform: "win32",
+          currentPid: process.pid,
+          ancestorPids: [process.pid],
+          processes: helpers,
+          legacyArtifacts: [],
+        }),
+        signalProcess: async (pid, signal) => { signals.push({ pid, signal }); },
+        sleep: async () => {},
+      },
+    });
+    expect(stopDaemonAndWait).not.toHaveBeenCalled();
+    expect(signals).toEqual([]);
+  });
+
+  it("reaps tracked orphan agent children during prepareDesktopUpdate even when host is stopped and no helpers exist", async () => {
+    vi.mocked(readPid).mockReturnValue(null);
+    vi.mocked(withRunningHost).mockResolvedValue(undefined);
+    let reaped = 0;
+
+    await prepareDesktopUpdate({
+      targetVersion: "2.0.0",
+      takeoverDeps: {
+        inspectInventory: emptyInventory,
+        reapHostOrphans: async () => {
+          reaped += 1;
+          return 1;
+        },
+      },
+    });
+
+    expect(reaped).toBe(1);
+  });
 });

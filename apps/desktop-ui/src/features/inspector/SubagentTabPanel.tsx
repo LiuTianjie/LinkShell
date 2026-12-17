@@ -12,6 +12,7 @@ import { Badge, Button, CollapsibleLog, useDialogs } from "../../primitives";
 import { MarkdownView } from "../session/MarkdownView";
 import { ImageLightboxDialog, type LightboxImage } from "../session/ImageLightboxDialog";
 import { useInspectorI18n } from "./i18n-inspector";
+import { openSubagentInInspector } from "./inspector-tabs-store";
 import type { InspectorSessionActions } from "./use-inspector-connection";
 
 const MAX_SUBAGENT_OUTPUT_LINES = 120;
@@ -39,8 +40,11 @@ function findToolInView(view: SessionView | undefined, toolCallId: string): Tool
     }
   }
   for (const entry of view.items) {
-    if (entry.kind === "tool" && entry.id === toolCallId) {
-      return entry;
+    if (entry.kind !== "tool") continue;
+    if (entry.id === toolCallId) return entry;
+    if (entry.sub) {
+      const nested = findToolInView(entry.sub, toolCallId);
+      if (nested) return nested;
     }
   }
   return undefined;
@@ -165,6 +169,77 @@ const SubagentTimelineRow = memo(function SubagentTimelineRow({
   }
 
   if (item.kind === "tool") {
+    const subDetail = item.detail?.type === "subagent" ? item.detail : undefined;
+    if (subDetail && (subDetail.action ?? "spawn") === "spawn") {
+      const childState = subDetail.workflow?.state ?? subDetail.state;
+      const childRunning =
+        childState === "running" ||
+        childState === "paused" ||
+        childState === "pending" ||
+        (!childState &&
+          (item.status === "in_progress" ||
+            item.status === "pending" ||
+            item.sub?.turnActive === true));
+      const childFailed = childState === "failed" || (!childState && item.status === "failed");
+      const childTitle = subDetail.name || subDetail.agentType || item.title || "Subagent";
+      const childSteps = item.sub?.items.filter((child) => child.kind === "tool").length ?? 0;
+      const childIcon = childFailed
+        ? "alert-circle"
+        : childRunning
+          ? "spinner"
+          : "check-circle";
+      return (
+        <button
+          type="button"
+          className="ls-subagent-tool ls-subagent-tool--nested"
+          data-status={childFailed ? "failed" : childRunning ? "in_progress" : "completed"}
+          disabled={!computerKey || !sessionId}
+          onClick={() => {
+            if (!computerKey || !sessionId) return;
+            openSubagentInInspector(computerKey, sessionId, {
+              toolCallId: item.id,
+              title: childTitle,
+              agent: subDetail.agentType,
+            });
+          }}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            width: "100%",
+            textAlign: "left",
+            background: "transparent",
+            border: "1px solid var(--ls-border-subtle, rgba(127,127,127,0.18))",
+            borderRadius: 8,
+            padding: "8px 10px",
+            cursor: computerKey && sessionId ? "pointer" : "default",
+            color: "inherit",
+          }}
+        >
+          <SubagentGlyph sessionId={sessionId} toolCallId={item.id} size="sm" />
+          <span style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 2 }}>
+            <span className="ls-subagent-tool__title ls-truncate" style={{ fontWeight: 500 }}>
+              {childTitle}
+            </span>
+            {subDetail.task ? (
+              <span
+                className="ls-truncate"
+                style={{ fontSize: 12, opacity: 0.72 }}
+              >
+                {subDetail.task}
+              </span>
+            ) : null}
+          </span>
+          {childSteps > 0 ? (
+            <span style={{ fontSize: 11, opacity: 0.65, fontVariantNumeric: "tabular-nums" }}>
+              {childSteps}
+            </span>
+          ) : null}
+          <DesktopIcon name={childIcon} size="xs" />
+          <DesktopIcon name="chevron-right" size="xs" />
+        </button>
+      );
+    }
     const done = item.status === "completed";
     const failed = item.status === "failed";
     const outputText = item.output.trim();
@@ -266,12 +341,23 @@ export function SubagentTabPanel({
   const isRunning = Boolean(
     info?.running ??
       (subState === "running" ||
+        subState === "paused" ||
+        subState === "pending" ||
         (!subState &&
           (spawnedTool?.status === "in_progress" ||
-            spawnedTool?.status === "pending"))),
+            spawnedTool?.status === "pending" ||
+            spawnedTool?.sub?.turnActive === true ||
+            liveSubView?.turnActive === true))),
   );
   const isFailed = Boolean(
     info?.failed ?? (subState === "failed" || spawnedTool?.status === "failed"),
+  );
+  const parentInfo = useMemo(
+    () =>
+      info?.parentToolCallId
+        ? subagents.find((s) => s.toolCallId === info.parentToolCallId)
+        : undefined,
+    [info?.parentToolCallId, subagents],
   );
 
   const title =
@@ -325,6 +411,21 @@ export function SubagentTabPanel({
     >
       <div className="ls-subagent-panel__head inspector-subbar">
         <div className="ls-subagent-panel__title-wrap">
+          {info?.parentToolCallId && computerKey && sessionId ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => {
+                openSubagentInInspector(computerKey, sessionId, {
+                  toolCallId: info.parentToolCallId!,
+                  title: parentInfo?.name || parentInfo?.agentType || "Parent",
+                  agent: parentInfo?.agentType,
+                });
+              }}
+            >
+              ← {parentInfo?.name || parentInfo?.agentType || "Parent"}
+            </Button>
+          ) : null}
           <SubagentGlyph
             sessionId={sessionId}
             toolCallId={toolCallId}

@@ -214,8 +214,13 @@ bool VddController::SwitchMonitorMode(const std::wstring& device_name, int width
   return true;
 }
 
-std::optional<DisplayInfo> VddController::BeginMatch(int watching_screen, const MatchRequest& wanted, int wanted_hz) {
+std::optional<DisplayInfo> VddController::BeginMatch(
+    int watching_screen,
+    const MatchRequest& wanted,
+    int wanted_hz,
+    const std::atomic<bool>* cancel) {
   EndMatch();
+  if (cancel && cancel->load()) return std::nullopt;
   auto current = FindDisplay(watching_screen);
   if (!current) return std::nullopt;
 
@@ -231,10 +236,11 @@ std::optional<DisplayInfo> VddController::BeginMatch(int watching_screen, const 
   // Path 1: If a virtual display is already active or MttVDD is installed, configure & switch it.
   auto st = QueryStatus();
   if (st.installed) {
+    if (cancel && cancel->load()) return std::nullopt;
     // First try direct mode switch if the watched display is already a virtual monitor and has the mode.
     if (current->is_virtual && SwitchMonitorMode(current->device_name, req_w, req_h, req_hz)) {
       matched_ = true;
-      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
       if (log_) log_("ScreenMatch: virtual display switched to " + std::to_string(req_w) + "x" + std::to_string(req_h) + "@" + std::to_string(req_hz));
       return FindDisplay(watching_screen);
     }
@@ -242,13 +248,15 @@ std::optional<DisplayInfo> VddController::BeginMatch(int watching_screen, const 
     // If LinkShellScreenService is available, inject the exact custom resolution into vdd_settings.xml and wake/reload MttVDD.
     if (CallServiceVdd("vdd-configure", req_w, req_h, req_hz, 1)) {
       bool was_enabled = st.enabled;
-      for (int i = 0; i < 25; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      for (int i = 0; i < 40; ++i) {
+        if (cancel && cancel->load()) return std::nullopt;
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        if (cancel && cancel->load()) return std::nullopt;
         auto all = EnumerateDisplays();
         for (const auto& d : all) {
           if (d.is_virtual) {
             SwitchMonitorMode(d.device_name, req_w, req_h, req_hz);
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
             matched_ = true;
             enabled_vdd_for_session_ = !was_enabled;
             if (log_) log_("ScreenMatch: virtual display ready at " + std::to_string(req_w) + "x" + std::to_string(req_h) + "@" + std::to_string(req_hz));
@@ -263,10 +271,11 @@ std::optional<DisplayInfo> VddController::BeginMatch(int watching_screen, const 
     }
   }
 
+  if (cancel && cancel->load()) return std::nullopt;
   // Path 2: No VDD installed or unavailable — try switching the watched display directly if it supports the mode.
   if (SwitchMonitorMode(current->device_name, req_w, req_h, req_hz)) {
     matched_ = true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     if (log_) log_("ScreenMatch: display switched to native mode " + std::to_string(req_w) + "x" + std::to_string(req_h) + "@" + std::to_string(req_hz));
     return FindDisplay(watching_screen);
   }

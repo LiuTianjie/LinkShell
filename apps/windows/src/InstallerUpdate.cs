@@ -209,8 +209,10 @@ namespace LinkShell.Windows {
                 if (elapsed.ElapsedMilliseconds >= 60000) throw new TimeoutException("LinkShell 尚未退出。请保存内容并从托盘退出，再点击重试更新。");
                 parent.WaitForExit(200);
             }
-            // Chromium's renderer/GPU children and user-session media/screen helpers can outlive the main
-            // process briefly and still hold the bundle. Never touch elevated %ProgramFiles%\LinkShell\ScreenService.
+            // Chromium's renderer/GPU children and Electron's native viewer (`LinkShell.Viewer.exe`) can
+            // outlive the main process briefly and still hold the bundle. Host-owned helpers
+            // (`LinkShell.Media.exe`, `LinkShell.Screen.exe`) intentionally remain alive under `node.exe`
+            // until `InstallerEngine` runs `prepare-update` + `ReleaseTargetHelpers`.
             while (DesktopRunning()) {
                 cancellation.ThrowIfCancellationRequested();
                 if (elapsed.ElapsedMilliseconds >= 60000) throw new TimeoutException("LinkShell 后台窗口进程尚未退出，请稍后点击重试更新。");
@@ -232,8 +234,8 @@ namespace LinkShell.Windows {
         }
 
         bool DesktopRunning() {
-            string[] names = new[] { "LinkShell", "LinkShell.Media", "LinkShell.Screen" };
-            string[] files = new[] { "LinkShell.exe", "LinkShell.Media.exe", "LinkShell.Screen.exe" };
+            string[] names = new[] { "LinkShell", "LinkShell.Viewer" };
+            string[] files = new[] { "LinkShell.exe", "LinkShell.Viewer.exe" };
             for (int i = 0; i < names.Length; i++) {
                 string expectedBinary = Path.Combine(Target, files[i]);
                 if (!File.Exists(expectedBinary)) continue;

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { createConnection, createServer as createNetServer, type AddressInfo, type Server as NetServer, type Socket as NetSocket } from "node:net";
 import { join } from "node:path";
 import { nativeImage, type WebContents } from "electron";
@@ -88,6 +88,21 @@ export class FusionController {
       state.server.close();
     }
     this.tunnels.clear();
+    if (this.deps.mac && !this.electronHubMode) {
+      this.stopMacFusionSockets();
+    }
+  }
+
+  private stopMacFusionSockets(): void {
+    try {
+      for (const entry of readdirSync(this.deps.runtime.home)) {
+        const match = /^fusion-([a-z0-9-]+)\.sock$/.exec(entry);
+        if (!match?.[1] || !isFusionSlug(match[1])) continue;
+        void this.queryFusionSocket(match[1], { t: "stopHub" }, 300).catch(() => undefined);
+      }
+    } catch {
+      // Home directory may not exist yet.
+    }
   }
 
   private async ensureTunnel(computerKey: string): Promise<FusionTunnelState> {

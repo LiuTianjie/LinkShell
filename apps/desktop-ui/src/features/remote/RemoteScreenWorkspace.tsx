@@ -11,6 +11,7 @@ import {
   DESKTOP_FULLSCREEN_EVENT,
   DESKTOP_SHORTCUT_CAPTURE_EVENT,
   DESKTOP_WINDOW_EVENT,
+  getNativeViewerEngine,
   setSystemShortcutCapture,
 } from "../../bridge/desktop-bridge";
 import {
@@ -22,15 +23,18 @@ import { hasOpenOverlay, notifyOverlayLayout } from "../../bridge/top-layer-regi
 import { useI18n } from "../../core/i18n";
 import { routerStore } from "../../core/router-store";
 import {
+  SCREEN_CHROMA_CHOICES,
   SCREEN_CODEC_CHOICES,
   SCREEN_FPS_CHOICES,
   SCREEN_PACING_CHOICES,
   SCREEN_WIDTH_CHOICES,
   leaveScreenFullscreen,
   requestScreenFullScreen,
+  screenPreferencesStore,
   setScreenKeysCaptured,
   useScreenPreferences,
   windowFullscreenChanged,
+  type ScreenChromaChoice,
   type ScreenCodecChoice,
   type ScreenFpsChoice,
   type ScreenFullscreen,
@@ -90,6 +94,55 @@ const INITIAL_STAGE_STATUS: RemoteStageStatus = {
   telemetry: { engine: "webrtc" },
 };
 
+function sameStageStatus(a: RemoteStageStatus, b: RemoteStageStatus): boolean {
+  if (a === b) return true;
+  if (
+    a.phase !== b.phase ||
+    a.live !== b.live ||
+    a.controlling !== b.controlling ||
+    a.controlRequested !== b.controlRequested ||
+    a.canControl !== b.canControl ||
+    a.audioAvailable !== b.audioAvailable ||
+    a.audioMuted !== b.audioMuted ||
+    a.taken !== b.taken ||
+    a.idle !== b.idle ||
+    a.error !== b.error ||
+    a.notice !== b.notice ||
+    a.displays.length !== b.displays.length
+  ) {
+    return false;
+  }
+  const ta = a.telemetry;
+  const tb = b.telemetry;
+  if (
+    ta.engine !== tb.engine ||
+    ta.transport !== tb.transport ||
+    ta.path !== tb.path ||
+    ta.width !== tb.width ||
+    ta.height !== tb.height ||
+    ta.fps !== tb.fps ||
+    ta.codec !== tb.codec ||
+    ta.chroma !== tb.chroma ||
+    ta.bitrateMbps !== tb.bitrateMbps ||
+    ta.rttMs !== tb.rttMs ||
+    ta.hardware !== tb.hardware ||
+    ta.displayFps !== tb.displayFps ||
+    ta.fecRecovered !== tb.fecRecovered ||
+    ta.ltrRecoveries !== tb.ltrRecoveries
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.displays.length; i += 1) {
+    if (
+      a.displays[i]?.index !== b.displays[i]?.index ||
+      a.displays[i]?.name !== b.displays[i]?.name
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function formatPathLabel(
   path: RemoteStageStatus["telemetry"]["path"],
   copy: RemoteCopy,
@@ -102,11 +155,16 @@ function formatPathLabel(
 }
 
 function formatEngineLabel(
-  engine: RemoteStageStatus["telemetry"]["engine"],
+  telemetry: RemoteStageStatus["telemetry"],
   copy: RemoteCopy,
 ): string {
-  if (engine === "metal") return copy.screenEngineMetal;
-  if (engine === "compat") return copy.screenEngineCompat;
+  if (telemetry.engine === "dxgi") {
+    return telemetry.transport === "native-udp" ? copy.screenEngineNativeUdpDxgi : copy.screenEngineDxgi;
+  }
+  if (telemetry.engine === "metal") {
+    return telemetry.transport === "native-udp" ? copy.screenEngineNativeUdpMetal : copy.screenEngineMetal;
+  }
+  if (telemetry.engine === "compat") return copy.screenEngineCompat;
   return copy.screenEngineWebRtc;
 }
 
@@ -158,6 +216,18 @@ export function RemoteScreenWorkspace({
   );
   const [stageStatus, setStageStatus] =
     useState<RemoteStageStatus>(INITIAL_STAGE_STATUS);
+  const handleStageStatusChange = useCallback((next: RemoteStageStatus) => {
+    setStageStatus((prev) => (sameStageStatus(prev, next) ? prev : next));
+  }, []);
+  const handleDisplayChange = useCallback(
+    (nextDisplay: number) => {
+      screenPreferencesStore.getState().setComputerDisplay(computerKey, nextDisplay);
+    },
+    [computerKey],
+  );
+  const handleStageFallback = useCallback((reason: string) => {
+    setFallbackReason(reason);
+  }, []);
 
   const [accessState, setAccessState] = useState<{
     loading: boolean;
@@ -205,9 +275,13 @@ export function RemoteScreenWorkspace({
     : localEnv.localPlatform === "windows" || localEnv.localPlatform === "linux"
       ? "F11"
       : formatShortcut(FULLSCREEN_SHORTCUT);
+  const nativeViewerEngine = getNativeViewerEngine();
   const canUseNativeMetal =
+    localEnv.electron &&
+    (localEnv.localPlatform === "macos" ||
+      (localEnv.localPlatform === "windows" && nativeViewerEngine === "dxgi"));
+  const canUseSystemShortcutCapture =
     localEnv.electron && localEnv.localPlatform === "macos";
-  const canUseSystemShortcutCapture = canUseNativeMetal;
   const useNativeMetal = canUseNativeMetal && !fallbackReason;
 
   const selectedDisplay = prefs.byComputer[computerKey]?.display ?? 0;
@@ -704,6 +778,15 @@ export function RemoteScreenWorkspace({
     [copy],
   );
 
+  const chromaOptions = useMemo(
+    () =>
+      SCREEN_CHROMA_CHOICES.map((value) => ({
+        value,
+        label: copy.chromaChoices[value],
+      })),
+    [copy],
+  );
+
   const pacingOptions = useMemo(
     () =>
       SCREEN_PACING_CHOICES.map((value) => ({
@@ -829,6 +912,17 @@ export function RemoteScreenWorkspace({
             options={codecOptions}
             onValueChange={(val) => prefs.setCodec(val as ScreenCodecChoice)}
           />
+
+          {useNativeMetal ? (
+            <Select
+              size="sm"
+              fullWidth
+              label={copy.screenChromaLabel}
+              value={prefs.chroma}
+              options={chromaOptions}
+              onValueChange={(val) => prefs.setChroma(val as ScreenChromaChoice)}
+            />
+          ) : null}
 
           <Select
             size="sm"
@@ -984,7 +1078,7 @@ export function RemoteScreenWorkspace({
                 {copy.screenMetricEngine}
               </span>
               <span className="ls-remote-telemetry-cell__value">
-                {formatEngineLabel(stageStatus.telemetry.engine, copy)}
+                {formatEngineLabel(stageStatus.telemetry, copy)}
               </span>
             </div>
             <div className="ls-remote-telemetry-cell">
@@ -1184,7 +1278,7 @@ export function RemoteScreenWorkspace({
       ? `${Math.max(1, Math.round(stageStatus.telemetry.rttMs))}ms`
       : undefined;
   const nativeOwnsFullscreenHud =
-    useNativeMetal && canRenderStage && stageStatus.phase !== "error";
+    isMacClient && useNativeMetal && canRenderStage && stageStatus.phase !== "error";
 
   return (
     <section
@@ -1254,7 +1348,7 @@ export function RemoteScreenWorkspace({
             </span>
             {started && stageStatus.live ? (
               <span className="ls-remote-subbar__meta no-drag">
-                <span>{formatEngineLabel(stageStatus.telemetry.engine, copy)}</span>
+                <span>{formatEngineLabel(stageStatus.telemetry, copy)}</span>
                 {livePathLabel ? (
                   <>
                     <span className="ls-remote-subbar__meta-sep" aria-hidden="true">
@@ -1373,6 +1467,7 @@ export function RemoteScreenWorkspace({
               widthChoice={prefs.width}
               fpsChoice={prefs.maxFps}
               codecChoice={effectiveCodecChoice}
+              chromaChoice={prefs.chroma}
               matchResolution={prefs.match}
               pacingChoice={prefs.pacing}
               transportMode={transportMode}
@@ -1380,9 +1475,7 @@ export function RemoteScreenWorkspace({
               audioEnabled={audioEnabled}
               remotePlatform={remotePlatform}
               revision={revision}
-              onDisplayChange={(nextDisplay) =>
-                prefs.setComputerDisplay(computerKey, nextDisplay)
-              }
+              onDisplayChange={handleDisplayChange}
               onExitFullScreen={() => setFullscreenEnabled(false)}
               onHudAction={(action) => {
                 if (action === "toggleControl") prefs.setControl(!prefs.control);
@@ -1390,8 +1483,8 @@ export function RemoteScreenWorkspace({
                 else if (action === "reconnect") handleReconnect();
                 else if (action === "disconnect") handleDisconnect();
               }}
-              onStatusChange={setStageStatus}
-              onFallback={(reason) => setFallbackReason(reason)}
+              onStatusChange={handleStageStatusChange}
+              onFallback={handleStageFallback}
             />
           ) : (
             <WebRtcScreenStage
@@ -1404,6 +1497,7 @@ export function RemoteScreenWorkspace({
               widthChoice={prefs.width}
               fpsChoice={prefs.maxFps}
               codecChoice={effectiveCodecChoice}
+              chromaChoice={prefs.chroma}
               matchResolution={prefs.match}
               pacingChoice={prefs.pacing}
               transportMode={transportMode}
@@ -1411,9 +1505,7 @@ export function RemoteScreenWorkspace({
               audioEnabled={audioEnabled}
               remotePlatform={remotePlatform}
               revision={revision}
-              onDisplayChange={(nextDisplay) =>
-                prefs.setComputerDisplay(computerKey, nextDisplay)
-              }
+              onDisplayChange={handleDisplayChange}
               onExitFullScreen={() => setFullscreenEnabled(false)}
               onHudAction={(action) => {
                 if (action === "toggleControl") prefs.setControl(!prefs.control);
@@ -1421,7 +1513,7 @@ export function RemoteScreenWorkspace({
                 else if (action === "reconnect") handleReconnect();
                 else if (action === "disconnect") handleDisconnect();
               }}
-              onStatusChange={setStageStatus}
+              onStatusChange={handleStageStatusChange}
               onRegisterAudioUnlock={handleRegisterAudioUnlock}
             />
           )

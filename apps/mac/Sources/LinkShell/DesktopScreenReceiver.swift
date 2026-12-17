@@ -1,6 +1,7 @@
 import AppKit
 import CoreFoundation
 import Foundation
+import LinkShellScreen
 import QuartzCore
 import WebRTC
 
@@ -208,6 +209,11 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
   private var track: RTCVideoTrack?
   private var channels: [String: RTCDataChannel] = [:]
   private var candidates: [RTCIceCandidate] = []
+  private var answerSent = false
+  private var pendingLocalCandidates: [[String: Any]] = []
+  private let cursorSuppressLock = NSLock()
+  private var _suppressCursorControl = false
+  private var _suppressCursorMoveAt: Double = -10
   private var inputState = DesktopScreenInputState()
   private var controlRequested = false
   private var controlAsked = false
@@ -363,7 +369,7 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
     }
     if let control = message["control"] as? [String: Any] {
       controlTrusted = DesktopScreenBridge.boolean(control["available"]) == true && DesktopScreenBridge.boolean(control["trusted"]) == true
-      if controlAsked, controlRequested, !controlTrusted {
+      if controlRequested, !controlTrusted, (controlAsked || inputState.allowsInput) {
         releaseButtons()
         controlRequested = false; controlAsked = false
         let reason = control["reason"] as? String ?? "远程电脑尚未允许控制，请在该电脑授予辅助功能权限后重试"
@@ -393,9 +399,19 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
     }
   }
 
+  /// Pre-initializes WebRTC SSL/field-trials, a reusable ECDSA DTLS certificate, and hardware
+  /// decoder capability checks in a warm standby `--desktop-media` child without constructing an
+  /// unused sender `RTCPeerConnectionFactory`.
+  static func warmUp() {
+    Engine.initialize()
+    _ = Engine.certificate
+    _ = VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)
+    _ = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+  }
+
   private func createPeer(_ rtc: [String: Any]) {
     guard peer == nil else { return }
-    _ = Engine.factory // Share the application's one-time SSL and field-trial initialization.
+    Engine.initialize() // Share one-time SSL and field-trial init without creating a sender factory.
     virtualAddresses = Networks.virtualAddresses()
     let configuration = RTCConfiguration()
     configuration.sdpSemantics = .unifiedPlan
@@ -403,7 +419,16 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
     configuration.rtcpMuxPolicy = .require
     configuration.continualGatheringPolicy = .gatherContinually
     configuration.disableLinkLocalNetworks = true
+    configuration.shouldPruneTurnPorts = true
+    configuration.shouldPresumeWritableWhenFullyRelayed = true
+    configuration.enableDscp = true
     configuration.iceCandidatePoolSize = 2
+    configuration.iceCheckMinInterval = NSNumber(value: 10)
+    configuration.iceCheckIntervalWeakConnectivity = NSNumber(value: 15)
+    configuration.rtcpVideoReportIntervalMs = 200
+    if let certificate = Engine.certificate {
+      configuration.certificate = certificate
+    }
     configuration.iceServers = ((rtc["iceServers"] as? [[String: Any]]) ?? []).prefix(16).compactMap { server in
       let urls = (server["urls"] as? [String]) ?? (server["urls"] as? String).map { [$0] } ?? []
       let allowed = urls.prefix(8).filter { value in
@@ -448,6 +473,7 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
       ))
     }
     negotiating = true
+    answerSent = false
     peer.setRemoteDescription(RTCSessionDescription(type: .offer, sdp: DesktopScreenCodec.canonicalNames(inOffer: sdp))) { [weak self, weak peer] error in
       self?.queue.async { [weak self, weak peer] in
         guard let self, let peer, !self.closed, self.peer === peer else { return }
@@ -492,6 +518,12 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
                 self.negotiating = false
                 self.attachTrack(peer)
                 self.signal(["t": "rtc.answer", "sdp": answer.sdp])
+                self.answerSent = true
+                if !self.pendingLocalCandidates.isEmpty {
+                  let queued = self.pendingLocalCandidates
+                  self.pendingLocalCandidates.removeAll()
+                  for candidate in queued { self.signal(candidate) }
+                }
               }
             }
           }
@@ -548,6 +580,11 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
 
   private func requestControlIfReady() {
     guard controlRequested, !controlAsked, inputState.allowsInput else { return }
+    if controlTrusted {
+      // Pre-armed via `/stream?control=1` on updated hosts: control is already granted.
+      controlAsked = true
+      return
+    }
     controlAsked = true
     var message: [String: Any] = ["t": "control"]
     message["screenGeneration"] = inputState.generation
@@ -556,11 +593,68 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
 
   private func updateControl() {
     let enabled = !closed && presentationVisible && receivedPicture && inputState.allowsInput && controlRequested && controlTrusted && channels["input"]?.readyState == .open
+    cursorSuppressLock.lock()
+    _suppressCursorControl = enabled
+    cursorSuppressLock.unlock()
     DispatchQueue.main.async { [weak self] in self?.surface.controlEnabled = enabled }
     if publishedControl != enabled || publishedControlRequested != controlRequested {
       publishedControl = enabled; publishedControlRequested = controlRequested
       status(["control": enabled, "controlRequested": controlRequested])
     }
+  }
+
+  /// Locale-independent fast JSON formatter for DataChannel `"move"` events (never uses `String(format:)`
+  /// which emits `,` decimals on European locales and silently drops all pointer motion).
+  static func moveJSON(x: Double, y: Double, sequence: Int, generation: Int?) -> String {
+    let xs = DesktopMediaPipe.formatUnitFraction(x)
+    let ys = DesktopMediaPipe.formatUnitFraction(y)
+    if let generation {
+      return "{\"t\":\"move\",\"x\":\(xs),\"y\":\(ys),\"i\":\(sequence),\"screenGeneration\":\(generation)}"
+    }
+    return "{\"t\":\"move\",\"x\":\(xs),\"y\":\(ys),\"i\":\(sequence)}"
+  }
+
+  /// Zero-allocation fast path for high-frequency pointer moves coming over `DesktopMediaPipe`.
+  func inputMove(x: Double, y: Double, replaceable: Bool) {
+    guard x.isFinite, y.isFinite, (0...1).contains(x), (0...1).contains(y) else { return }
+    queue.async {
+      guard !self.closed, self.presentationVisible, self.receivedPicture,
+            self.inputState.allowsInput, self.controlRequested, self.controlTrusted else { return }
+      self.sendMove(x: x, y: y, replaceable: replaceable)
+    }
+  }
+
+  private func sendMove(x: Double, y: Double, replaceable: Bool) {
+    guard let channel = channels[replaceable ? "pointer" : "input"], channel.readyState == .open else { return }
+    if channel.bufferedAmount > (replaceable ? 16_384 : 262_144) {
+      if !replaceable {
+        fail(DesktopScreenFailure(
+          code: DesktopScreenFailure.Code.transportDisconnected,
+          recoverable: true,
+          fallbackImmediately: false,
+          message: "控制连接拥堵，请重新连接"
+        ))
+      }
+      return
+    }
+    eventNumber += 1
+    let line = Self.moveJSON(x: x, y: y, sequence: eventNumber, generation: inputState.generation)
+    if !channel.sendData(RTCDataBuffer(data: Data(line.utf8), isBinary: false)) {
+      if !replaceable {
+        fail(DesktopScreenFailure(
+          code: DesktopScreenFailure.Code.transportDisconnected,
+          recoverable: true,
+          fallbackImmediately: false,
+          message: "控制连接已中断，请重新连接"
+        ))
+      }
+      return
+    }
+    let now = CACurrentMediaTime()
+    lastLocalMoveAt = now
+    cursorSuppressLock.lock()
+    _suppressCursorMoveAt = now
+    cursorSuppressLock.unlock()
   }
 
   private func input(_ message: [String: Any], replaceable: Bool) {
@@ -585,10 +679,19 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
       return
     }
     eventNumber += 1
-    var event = message
-    event["screenGeneration"] = inputState.generation
-    event["i"] = eventNumber
-    guard let data = try? JSONSerialization.data(withJSONObject: event), data.count <= 64_000 else { return }
+    let data: Data
+    if message["t"] as? String == "move",
+       let x = (message["x"] as? NSNumber)?.doubleValue, x.isFinite,
+       let y = (message["y"] as? NSNumber)?.doubleValue, y.isFinite {
+      // Fast-path high-frequency pointer moves without ObjC dictionary + JSONSerialization churn.
+      data = Data(Self.moveJSON(x: x, y: y, sequence: eventNumber, generation: inputState.generation).utf8)
+    } else {
+      var event = message
+      event["screenGeneration"] = inputState.generation
+      event["i"] = eventNumber
+      guard let encoded = try? JSONSerialization.data(withJSONObject: event), encoded.count <= 64_000 else { return }
+      data = encoded
+    }
     if !channel.sendData(RTCDataBuffer(data: data, isBinary: false)) {
       if !replaceable {
         fail(DesktopScreenFailure(
@@ -601,7 +704,11 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
       return
     }
     if message["t"] as? String == "move" {
-      lastLocalMoveAt = CACurrentMediaTime()
+      let now = CACurrentMediaTime()
+      lastLocalMoveAt = now
+      cursorSuppressLock.lock()
+      _suppressCursorMoveAt = now
+      cursorSuppressLock.unlock()
     }
     if let button = message["b"] as? String, ["left", "right", "middle"].contains(button) {
       if message["t"] as? String == "down" { heldButtons[button] = message }
@@ -766,7 +873,11 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
     audioPlayer.stop()
     track?.remove(surface); track = nil
     for channel in channels.values { channel.delegate = nil }
-    channels.removeAll(); candidates.removeAll(); heldButtons.removeAll()
+    channels.removeAll(); candidates.removeAll(); pendingLocalCandidates.removeAll(); heldButtons.removeAll()
+    answerSent = false
+    cursorSuppressLock.lock()
+    _suppressCursorControl = false
+    cursorSuppressLock.unlock()
     peer?.delegate = nil
     peer?.close(); peer = nil; factory = nil
     DispatchQueue.main.async { [weak self] in self?.surface.stop() }
@@ -778,7 +889,14 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
       // Drop host candidates on container bridges or virtual interfaces (OrbStack/Docker/etc.)
       // so LAN pairing stays fast and never competes against unreachable private subnets.
       if Networks.isUselessHost(candidate.sdp, virtual: self.virtualAddresses) { return }
-      self.signal(["t": "rtc.ice", "candidate": candidate.sdp, "sdpMid": candidate.sdpMid ?? NSNull(), "sdpMLineIndex": candidate.sdpMLineIndex])
+      let payload: [String: Any] = ["t": "rtc.ice", "candidate": candidate.sdp, "sdpMid": candidate.sdpMid ?? NSNull(), "sdpMLineIndex": candidate.sdpMLineIndex]
+      // Pooled ICE candidates (`iceCandidatePoolSize = 2`) can fire during `setLocalDescription`
+      // before `rtc.answer` is emitted; hold them until `rtc.answer` is sent so senders never drop LAN host pairs.
+      if self.answerSent {
+        self.signal(payload)
+      } else if self.pendingLocalCandidates.count < 128 {
+        self.pendingLocalCandidates.append(payload)
+      }
     }
   }
   func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
@@ -852,6 +970,13 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
       }
       return
     }
+    if dataChannel.label == "cursor" {
+      // Skip 120 Hz JSONSerialization and queue dispatch while local hardware cursor is authoritative.
+      cursorSuppressLock.lock()
+      let suppress = _suppressCursorControl && (CACurrentMediaTime() - _suppressCursorMoveAt < 0.25)
+      cursorSuppressLock.unlock()
+      if suppress { return }
+    }
     guard !buffer.isBinary, buffer.data.count <= 262_144,
           let message = (try? JSONSerialization.jsonObject(with: buffer.data)) as? [String: Any] else { return }
     queue.async {
@@ -897,7 +1022,21 @@ struct DesktopScreenInputState {
       guard let configure = DesktopScreenBridge.boolean(message["configure"]) else { return }
       capabilitiesKnown = true
       supportsConfiguration = configure
-      if supportsConfiguration, generation == nil { awaitingConfiguration = true }
+      if supportsConfiguration {
+        if requestID == nil,
+           let initialGeneration = DesktopScreenBridge.integer(message["generation"]),
+           initialGeneration >= 0,
+           let initialDisplay = DesktopScreenBridge.integer(message["display"]),
+           initialDisplay >= 0,
+           let initialPaused = DesktopScreenBridge.boolean(message["paused"]) {
+          self.generation = initialGeneration
+          self.requestedDisplay = initialDisplay
+          self.requestedPaused = initialPaused
+          self.awaitingConfiguration = initialPaused
+        } else if generation == nil {
+          awaitingConfiguration = true
+        }
+      }
     case "configured":
       guard supportsConfiguration, let request = DesktopScreenBridge.integer(message["requestId"]), request == requestID,
             let display = DesktopScreenBridge.integer(message["display"]), display == requestedDisplay,

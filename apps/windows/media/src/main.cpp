@@ -28,6 +28,9 @@
 #include "rtc_base/ssl_adapter.h"
 #include "rtc_base/thread.h"
 #include "screen_session.hpp"
+#ifdef LINKSHELL_HAS_RUST_TRANSPORT
+#include "native_screen_sender.hpp"
+#endif
 #include "vdd_control.hpp"
 #include "wgc_capturer.hpp"
 
@@ -174,8 +177,19 @@ int main(int argc, char** argv) {
     }
   } scheduler_guard;
 
+  const uint32_t parent_pid = ParseParentPidArg(argc, argv);
   std::string mode = "--engine";
-  if (argc >= 2 && argv[1]) mode = argv[1];
+  for (int i = 1; i < argc; ++i) {
+    if (!argv[i]) continue;
+    std::string arg = argv[i];
+    if (arg == "--parent-pid") {
+      ++i;
+      continue;
+    }
+    if (arg.rfind("--parent-pid=", 0) == 0) continue;
+    mode = arg;
+    break;
+  }
 
   if (mode == "--displays") {
     std::cout << DisplaysJson().dump() << "\n" << std::flush;
@@ -320,11 +334,21 @@ int main(int argc, char** argv) {
   }
 
   // Persistent JSON-lines engine mode (--engine): exact same architecture as LinkShell.app on macOS.
+  // Start the parent-death watchdog BEFORE GPU/MediaFoundation/WebRTC init so a crashed parent never
+  // strands LinkShell.Media.exe during driver enumeration.
+  ParentProcessWatchdog parent_watchdog;
+  if (!parent_watchdog.Start(parent_pid)) {
+    MFShutdown();
+    RoUninitialize();
+    return 0;
+  }
+
   IpcChannel ipc;
   std::string d3d_err;
   auto d3d = D3DContext::Create(-1, &d3d_err);
   if (!d3d) {
     ipc.Emit({{"t", "error"}, {"message", "D3D11 init failed: " + d3d_err}});
+    parent_watchdog.Stop();
     MFShutdown();
     RoUninitialize();
     return 1;
@@ -333,6 +357,7 @@ int main(int argc, char** argv) {
   WebRtcRuntime rtc;
   if (!rtc.Init(d3d, &ipc)) {
     ipc.Emit({{"t", "error"}, {"message", "libwebrtc PeerConnectionFactory init failed"}});
+    parent_watchdog.Stop();
     MFShutdown();
     RoUninitialize();
     return 1;
@@ -349,6 +374,10 @@ int main(int argc, char** argv) {
         {"app", "LinkShell"},
         {"video", true},
         {"videoReconfigure", true},
+#ifdef LINKSHELL_HAS_RUST_TRANSPORT
+        {"nativeTransport", true},
+        {"chroma444", false},
+#endif
         {"keys", true},
         {"hevc", hw_hevc},
         {"hwH264", hw_h264},
@@ -361,117 +390,161 @@ int main(int argc, char** argv) {
   emit_status();
 
   std::map<std::string, std::unique_ptr<ScreenSession>> screen_sessions;
+#ifdef LINKSHELL_HAS_RUST_TRANSPORT
+  std::map<std::string, std::unique_ptr<NativeScreenSender>> native_sessions;
+#endif
   std::map<std::string, std::unique_ptr<FusionSession>> fusion_sessions;
 
   std::string line;
-  while (std::getline(std::cin, line)) {
-    if (line.empty()) continue;
-    auto msg = json::parse(line, nullptr, false);
-    if (msg.is_discarded() || !msg.is_object() || !msg.contains("t") || !msg["t"].is_string()) continue;
-    std::string type = msg["t"].get<std::string>();
+  while (!parent_watchdog.ParentExited() && std::getline(std::cin, line)) {
+      if (line.empty()) continue;
+      auto msg = json::parse(line, nullptr, false);
+      if (msg.is_discarded() || !msg.is_object() || !msg.contains("t") || !msg["t"].is_string()) continue;
+      std::string type = msg["t"].get<std::string>();
 
-    try {
-      if (type == "status") {
-        emit_status();
-      } else if (type == "displays") {
-        // Wake virtual display if headless PC has no active monitor and MttVDD is installed.
-        VddController vdd([&ipc](const std::string& m) { ipc.Log(m); });
-        vdd.EnsureHeadlessDisplay();
-        ipc.Emit({{"t", "displays"}, {"list", DisplaysJson()}});
-      } else if (type == "rtc.open") {
-        std::string v = msg.value("v", std::string{});
-        if (v.empty()) continue;
-        // One viewer owns the screen at a time, matching Mac ScreenSession.
-        for (auto& [_, s] : screen_sessions) s->Close();
-        screen_sessions.clear();
-        auto session = std::make_unique<ScreenSession>(v, rtc.factory, d3d, &ipc);
-        if (session->Open(msg)) screen_sessions[v] = std::move(session);
-      } else if (type == "rtc.answer") {
-        std::string v = msg.value("v", std::string{});
-        if (auto it = screen_sessions.find(v); it != screen_sessions.end()) {
-          it->second->HandleAnswer(msg.value("sdp", std::string{}));
+      try {
+        if (type == "status") {
+          emit_status();
+        } else if (type == "displays") {
+          // Wake virtual display if headless PC has no active monitor and MttVDD is installed.
+          VddController vdd([&ipc](const std::string& m) { ipc.Log(m); });
+          vdd.EnsureHeadlessDisplay();
+          ipc.Emit({{"t", "displays"}, {"list", DisplaysJson()}});
+        } else if (type == "rtc.open") {
+          std::string v = msg.value("v", std::string{});
+          if (v.empty()) continue;
+          // One viewer owns the screen at a time, matching Mac ScreenSession.
+#ifdef LINKSHELL_HAS_RUST_TRANSPORT
+          for (auto& [_, ns] : native_sessions) ns->Close();
+          native_sessions.clear();
+#endif
+          for (auto& [_, s] : screen_sessions) s->Close();
+          screen_sessions.clear();
+          auto session = std::make_unique<ScreenSession>(v, rtc.factory, d3d, &ipc);
+          if (session->Open(msg)) screen_sessions[v] = std::move(session);
+#ifdef LINKSHELL_HAS_RUST_TRANSPORT
+        } else if (type == "native.open") {
+          std::string v = msg.value("v", std::string{});
+          if (v.empty()) continue;
+          for (auto& [_, s] : screen_sessions) s->Close();
+          screen_sessions.clear();
+          for (auto& [_, ns] : native_sessions) ns->Close();
+          native_sessions.clear();
+          auto session = std::make_unique<NativeScreenSender>(v, d3d, &ipc);
+          if (session->Open(msg)) native_sessions[v] = std::move(session);
+        } else if (type == "native.answer") {
+          std::string v = msg.value("v", std::string{});
+          if (auto it = native_sessions.find(v); it != native_sessions.end()) {
+            it->second->HandleAnswer(msg.value("answer", std::string{}));
+          }
+        } else if (type == "native.configure") {
+          std::string v = msg.value("v", std::string{});
+          if (auto it = native_sessions.find(v); it != native_sessions.end()) {
+            it->second->HandleConfigure(msg);
+          }
+        } else if (type == "native.audio") {
+          std::string v = msg.value("v", std::string{});
+          if (auto it = native_sessions.find(v); it != native_sessions.end()) {
+            it->second->SetAudio(msg.value("enabled", false));
+          }
+        } else if (type == "native.close") {
+          std::string v = msg.value("v", std::string{});
+          if (auto it = native_sessions.find(v); it != native_sessions.end()) {
+            it->second->Close();
+            native_sessions.erase(it);
+          }
+#endif
+        } else if (type == "rtc.answer") {
+          std::string v = msg.value("v", std::string{});
+          if (auto it = screen_sessions.find(v); it != screen_sessions.end()) {
+            it->second->HandleAnswer(msg.value("sdp", std::string{}));
+          }
+        } else if (type == "rtc.ice") {
+          std::string v = msg.value("v", std::string{});
+          if (auto it = screen_sessions.find(v); it != screen_sessions.end()) {
+            it->second->HandleIce(msg);
+          }
+        } else if (type == "rtc.configure") {
+          std::string v = msg.value("v", std::string{});
+          if (auto it = screen_sessions.find(v); it != screen_sessions.end()) {
+            it->second->HandleConfigure(msg);
+          }
+        } else if (type == "rtc.audio") {
+          std::string v = msg.value("v", std::string{});
+          if (auto it = screen_sessions.find(v); it != screen_sessions.end()) {
+            it->second->SetAudio(msg.value("enabled", false));
+          }
+        } else if (type == "rtc.close") {
+          std::string v = msg.value("v", std::string{});
+          if (auto it = screen_sessions.find(v); it != screen_sessions.end()) {
+            it->second->Close();
+            screen_sessions.erase(it);
+          }
+        } else if (type == "fusion.open") {
+          std::string id = msg.value("id", std::string{});
+          if (id.empty()) continue;
+          if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) {
+            it->second->Close();
+            fusion_sessions.erase(it);
+          }
+          auto fs = std::make_unique<FusionSession>(id, rtc.factory, d3d, &ipc);
+          if (fs->Open(msg)) fusion_sessions[id] = std::move(fs);
+        } else if (type == "fusion.stream.open") {
+          std::string id = msg.value("id", std::string{});
+          if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) it->second->OpenStream(msg);
+        } else if (type == "fusion.stream.layout") {
+          std::string id = msg.value("id", std::string{});
+          if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) it->second->UpdateLayout(msg);
+        } else if (type == "fusion.stream.close") {
+          std::string id = msg.value("id", std::string{});
+          if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) {
+            it->second->CloseStream(msg.value("key", std::string{}));
+          }
+        } else if (type == "fusion.answer") {
+          std::string id = msg.value("id", std::string{});
+          if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) {
+            it->second->HandleAnswer(msg.value("sdp", std::string{}));
+          }
+        } else if (type == "fusion.ice") {
+          std::string id = msg.value("id", std::string{});
+          if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) it->second->HandleIce(msg);
+        } else if (type == "fusion.shape") {
+          std::string id = msg.value("id", std::string{});
+          if (auto it = fusion_sessions.find(id); it != fusion_sessions.end() && msg.contains("shape")) {
+            it->second->SendShape(msg["shape"]);
+          }
+        } else if (type == "fusion.cursor") {
+          std::string id = msg.value("id", std::string{});
+          if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) {
+            it->second->SendCursor(msg.value("x", 0.0), msg.value("y", 0.0));
+          }
+        } else if (type == "fusion.close") {
+          std::string id = msg.value("id", std::string{});
+          if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) {
+            it->second->Close();
+            fusion_sessions.erase(it);
+          }
+        } else if (type == "quit") {
+          break;
         }
-      } else if (type == "rtc.ice") {
-        std::string v = msg.value("v", std::string{});
-        if (auto it = screen_sessions.find(v); it != screen_sessions.end()) {
-          it->second->HandleIce(msg);
-        }
-      } else if (type == "rtc.configure") {
-        std::string v = msg.value("v", std::string{});
-        if (auto it = screen_sessions.find(v); it != screen_sessions.end()) {
-          it->second->HandleConfigure(msg);
-        }
-      } else if (type == "rtc.audio") {
-        std::string v = msg.value("v", std::string{});
-        if (auto it = screen_sessions.find(v); it != screen_sessions.end()) {
-          it->second->SetAudio(msg.value("enabled", false));
-        }
-      } else if (type == "rtc.close") {
-        std::string v = msg.value("v", std::string{});
-        if (auto it = screen_sessions.find(v); it != screen_sessions.end()) {
-          it->second->Close();
-          screen_sessions.erase(it);
-        }
-      } else if (type == "fusion.open") {
-        std::string id = msg.value("id", std::string{});
-        if (id.empty()) continue;
-        if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) {
-          it->second->Close();
-          fusion_sessions.erase(it);
-        }
-        auto fs = std::make_unique<FusionSession>(id, rtc.factory, d3d, &ipc);
-        if (fs->Open(msg)) fusion_sessions[id] = std::move(fs);
-      } else if (type == "fusion.stream.open") {
-        std::string id = msg.value("id", std::string{});
-        if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) it->second->OpenStream(msg);
-      } else if (type == "fusion.stream.layout") {
-        std::string id = msg.value("id", std::string{});
-        if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) it->second->UpdateLayout(msg);
-      } else if (type == "fusion.stream.close") {
-        std::string id = msg.value("id", std::string{});
-        if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) {
-          it->second->CloseStream(msg.value("key", std::string{}));
-        }
-      } else if (type == "fusion.answer") {
-        std::string id = msg.value("id", std::string{});
-        if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) {
-          it->second->HandleAnswer(msg.value("sdp", std::string{}));
-        }
-      } else if (type == "fusion.ice") {
-        std::string id = msg.value("id", std::string{});
-        if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) it->second->HandleIce(msg);
-      } else if (type == "fusion.shape") {
-        std::string id = msg.value("id", std::string{});
-        if (auto it = fusion_sessions.find(id); it != fusion_sessions.end() && msg.contains("shape")) {
-          it->second->SendShape(msg["shape"]);
-        }
-      } else if (type == "fusion.cursor") {
-        std::string id = msg.value("id", std::string{});
-        if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) {
-          it->second->SendCursor(msg.value("x", 0.0), msg.value("y", 0.0));
-        }
-      } else if (type == "fusion.close") {
-        std::string id = msg.value("id", std::string{});
-        if (auto it = fusion_sessions.find(id); it != fusion_sessions.end()) {
-          it->second->Close();
-          fusion_sessions.erase(it);
-        }
-      } else if (type == "quit") {
-        break;
+      } catch (const std::exception& e) {
+        ipc.Log("IPC message error (" + type + "): " + e.what());
+      } catch (...) {
+        ipc.Log("IPC message error (" + type + "): unknown exception");
       }
-    } catch (const std::exception& e) {
-      ipc.Log("IPC message error (" + type + "): " + e.what());
-    } catch (...) {
-      ipc.Log("IPC message error (" + type + "): unknown exception");
-    }
   }
 
   for (auto& [_, s] : screen_sessions) s->Close();
   screen_sessions.clear();
+#ifdef LINKSHELL_HAS_RUST_TRANSPORT
+  for (auto& [_, ns] : native_sessions) ns->Close();
+  native_sessions.clear();
+#endif
   for (auto& [_, fs] : fusion_sessions) fs->Close();
   fusion_sessions.clear();
 
   rtc.Shutdown();
+  parent_watchdog.Stop();
   MFShutdown();
   RoUninitialize();
   return 0;

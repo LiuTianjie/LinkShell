@@ -44,6 +44,7 @@ export interface UpdaterDeps {
   flush: () => Promise<boolean>;
   flushOrConfirm: (continuing: string) => Promise<boolean>;
   rememberBounds: () => void;
+  prepareLocalMediaShutdown: () => Promise<void>;
   quitForUpdate: () => Promise<void>;
 }
 
@@ -178,6 +179,7 @@ export class UpdaterController {
     const prepare = macUpdatePreparation({
       prepare: async (options) => {
         await this.deps.flush().catch(() => undefined);
+        await this.deps.prepareLocalMediaShutdown().catch(() => undefined);
         this.deps.rememberBounds();
         await settings.save();
         const targetVersion = this.macUpdate.version || this.deps.getUpdateAvailable();
@@ -361,6 +363,7 @@ export class UpdaterController {
           return;
         }
         await verifyInstaller(this.windowsDownloaded);
+        await this.deps.prepareLocalMediaShutdown().catch(() => undefined);
         this.emitWindowsEvent({ name: "message", message: t("win.launching") });
         await this.launchWindowsInstaller(this.windowsDownloaded);
         await this.deps.quitForUpdate();

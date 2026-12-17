@@ -40,6 +40,7 @@ import {
   openInspectorTab,
   resetInspectorTabsForTests,
 } from "../src/features/inspector";
+import { SubagentTabPanel } from "../src/features/inspector/SubagentTabPanel";
 import {
   sessionChangesFromView,
   toRepoRelativePath,
@@ -2346,6 +2347,132 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
       { start: 15, end: 36, url: "http://localhost:5173/" },
       { start: 44, end: 61, url: "https://vitejs.dev" },
     ]);
+  });
+
+  it("finds nested Boost/Teamwork subagents recursively in SubagentTabPanel and drills down via click", async () => {
+    const childId = "deep-1/worker-l0";
+    const childSubView: SessionView = {
+      sessionId: "antigravity:root-1",
+      items: [
+        {
+          kind: "agent",
+          id: "msg-l0",
+          text: "DeepCoderWorkerL0 completed patch",
+          streaming: false,
+          ts: 200,
+        },
+      ],
+      index: {},
+      permissions: [],
+      commands: [],
+      config: [],
+      turnActive: true,
+      turnBreaks: [],
+      turnDurations: {},
+    };
+    const parentSubView: SessionView = {
+      sessionId: "antigravity:root-1",
+      items: [
+        {
+          kind: "tool",
+          id: childId,
+          title: "DeepCoderWorkerL0",
+          toolKind: "other",
+          status: "completed",
+          detail: {
+            type: "subagent",
+            action: "spawn",
+            name: "DeepCoderWorkerL0",
+            agentType: "DeepCoderWorkerL0",
+            task: "Verify nested subagent view",
+            nativeSessionId: "child-native-2",
+          },
+          content: [],
+          output: "",
+          sub: childSubView,
+          ts: 150,
+        },
+      ],
+      index: { [childId]: 0 },
+      permissions: [],
+      commands: [],
+      config: [],
+      turnActive: true,
+      turnBreaks: [],
+      turnDurations: {},
+    };
+    const rootView: SessionView = {
+      sessionId: "antigravity:root-1",
+      items: [
+        {
+          kind: "tool",
+          id: "deep-1",
+          title: "DeepCoder",
+          toolKind: "other",
+          status: "completed",
+          detail: {
+            type: "subagent",
+            action: "spawn",
+            name: "DeepCoder",
+            agentType: "DeepCoder",
+            task: "Orchestrate workers",
+            nativeSessionId: "child-native-1",
+          },
+          content: [],
+          output: "",
+          sub: parentSubView,
+          ts: 100,
+        },
+      ],
+      index: { "deep-1": 0 },
+      permissions: [],
+      commands: [],
+      config: [],
+      turnActive: true,
+      turnBreaks: [],
+      turnDurations: {},
+    };
+
+    // 1. Opening depth-1 DeepCoder renders nested DeepCoderWorkerL0 as a clickable drilldown button.
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <DialogProvider>
+            <SubagentTabPanel
+              computerKey="local"
+              sessionId="antigravity:root-1"
+              toolCallId="deep-1"
+              parentView={rootView}
+              subagentViews={{}}
+              subagents={[]}
+            />
+          </DialogProvider>
+        </I18nProvider>,
+      );
+    });
+    expect(container.textContent).toContain("DeepCoderWorkerL0");
+    expect(container.textContent).toContain("Verify nested subagent view");
+    const nestedBtn = container.querySelector<HTMLButtonElement>(".ls-subagent-tool--nested");
+    expect(nestedBtn).not.toBeNull();
+
+    // 2. Opening depth-2 DeepCoderWorkerL0 recursively locates it inside parentView and shows its output.
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <DialogProvider>
+            <SubagentTabPanel
+              computerKey="local"
+              sessionId="antigravity:root-1"
+              toolCallId={childId}
+              parentView={rootView}
+              subagentViews={{}}
+              subagents={[]}
+            />
+          </DialogProvider>
+        </I18nProvider>,
+      );
+    });
+    expect(container.textContent).toContain("DeepCoderWorkerL0 completed patch");
   });
 
 });

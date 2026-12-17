@@ -91,6 +91,63 @@ describe("DirectPeer lifecycle cleanup", () => {
       closeSpy.mockRestore();
     }
   });
+
+  it("settles ICE gathering early once host + srflx arrive instead of waiting for full gathering timeout", async () => {
+    vi.useFakeTimers();
+    const setRemoteSpy = vi.spyOn(RTCPeerConnection.prototype, "setRemoteDescription").mockResolvedValue();
+    const createAnswerSpy = vi
+      .spyOn(RTCPeerConnection.prototype, "createAnswer")
+      .mockResolvedValue({ type: "answer", sdp: "v=0\r\na=early-answer\r\n" } as never);
+    let candHandler: ((cand: { candidate: string } | undefined) => void) | undefined;
+    let candUnsubscribed = 0;
+    const setLocalSpy = vi
+      .spyOn(RTCPeerConnection.prototype, "setLocalDescription")
+      .mockImplementation(async function (this: RTCPeerConnection, desc) {
+        Object.defineProperty(this, "localDescription", { value: desc, configurable: true });
+        Object.defineProperty(this, "iceGatheringState", { value: "gathering", configurable: true });
+        vi.spyOn(this.iceGatheringStateChange, "subscribe").mockImplementation(() => ({
+          unSubscribe: () => {},
+        }) as never);
+        vi.spyOn(this.onIceCandidate, "subscribe").mockImplementation((cb) => {
+          candHandler = cb as typeof candHandler;
+          return {
+            unSubscribe: () => {
+              candUnsubscribed++;
+            },
+          } as never;
+        });
+      });
+
+    try {
+      const peer = new DirectPeer(["stun:stun.example.com:3478"], () => {});
+      let settled = false;
+      const answering = peer.answer("v=0\r\n").then((sdp) => {
+        settled = true;
+        return sdp;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      candHandler?.({ candidate: "candidate:1 1 udp 2122260223 192.168.1.5 50000 typ host" });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(settled).toBe(false);
+
+      candHandler?.({ candidate: "candidate:2 1 udp 1686052607 203.0.113.5 50001 typ srflx raddr 192.168.1.5 rport 50000" });
+      await vi.advanceTimersByTimeAsync(45);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(settled).toBe(true);
+      await expect(answering).resolves.toContain("a=early-answer");
+      expect(candUnsubscribed).toBe(1);
+      peer.close();
+    } finally {
+      vi.useRealTimers();
+      setRemoteSpy.mockRestore();
+      createAnswerSpy.mockRestore();
+      setLocalSpy.mockRestore();
+    }
+  });
 });
 
 describe("ProxyStreams closeAll() race and 2 MB RPC backpressure", () => {

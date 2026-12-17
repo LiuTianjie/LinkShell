@@ -49,6 +49,30 @@ const buildQa = process.argv.includes('--qa');
 const sdkRoot = buildMedia ? await ensureWebRtcSdk(arch) : '';
 const mediaBuild = join(output, `media-build-${arch}`);
 const cmakeArch = arch === 'arm64' ? 'ARM64' : 'x64';
+
+// Build the cross-platform Rust direct UDP transport staticlib with static CRT (/MT) to match CMake.
+const rustTarget = arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc';
+const transportCrate = resolve(root, '../../packages/transport-rs');
+let transportLib = '';
+if (existsSync(join(transportCrate, 'Cargo.toml'))) {
+  console.log(`Building Rust native transport (${rustTarget}, +crt-static)...`);
+  const rustEnv = {
+    ...process.env,
+    RUSTFLAGS: [process.env.RUSTFLAGS, '-C', 'target-feature=+crt-static'].filter(Boolean).join(' '),
+  };
+  const cargo = spawnSync(
+    'cargo',
+    ['build', '--release', '--manifest-path', join(transportCrate, 'Cargo.toml'), '--target', rustTarget],
+    { stdio: 'inherit', windowsHide: true, env: rustEnv },
+  );
+  if (cargo.error || cargo.status !== 0) {
+    throw new Error(`cargo build failed for ${rustTarget}: ${cargo.error?.message || `exit ${cargo.status}`}`);
+  }
+  const candidate = join(transportCrate, 'target', rustTarget, 'release', 'linkshell_transport.lib');
+  if (!existsSync(candidate)) throw new Error(`Missing built Rust transport library: ${candidate}`);
+  transportLib = candidate;
+}
+
 const cmakeEnv = { ...process.env };
 // Ensure CMake picks its default Visual Studio generator so -A <x64|ARM64> always works.
 delete cmakeEnv.CMAKE_GENERATOR;
@@ -61,9 +85,14 @@ const cmakeArgs = [
   '-A', cmakeArch,
   '-DLINKSHELL_BUILD_SCREEN=ON',
   `-DLINKSHELL_BUILD_MEDIA=${buildMedia ? 'ON' : 'OFF'}`,
+  `-DLINKSHELL_BUILD_VIEWER=${transportLib ? 'ON' : 'OFF'}`,
   `-DLINKSHELL_BUILD_QA=${buildQa ? 'ON' : 'OFF'}`,
 ];
 if (buildMedia) cmakeArgs.push(`-DWEBRTC_ROOT=${sdkRoot}`);
+if (transportLib) {
+  cmakeArgs.push(`-DLINKSHELL_TRANSPORT_LIB=${transportLib}`);
+  cmakeArgs.push(`-DLINKSHELL_TRANSPORT_INCLUDE=${join(transportCrate, 'include')}`);
+}
 
 console.log(`Configuring native C++20 Windows binaries (${arch}, media=${buildMedia}, qa=${buildQa})...`);
 const configure = spawnSync('cmake', cmakeArgs, { stdio: 'inherit', windowsHide: true, env: cmakeEnv });
@@ -92,6 +121,14 @@ if (buildMedia) {
   if (arch !== 'x64') cpSync(builtExe, join(output, 'LinkShell.Media.exe'));
   const webrtcLicense = join(sdkRoot, 'LICENSE.md');
   if (existsSync(webrtcLicense)) cpSync(webrtcLicense, join(output, 'WEBRTC-LICENSE.md'));
+}
+
+if (transportLib) {
+  const builtViewer = join(mediaBuild, 'Release', 'LinkShell.Viewer.exe');
+  if (!existsSync(builtViewer)) throw new Error(`Missing built native viewer binary: ${builtViewer}`);
+  const archOut = arch === 'x64' ? join(output, 'LinkShell.Viewer.exe') : join(output, `LinkShell.Viewer-${arch}.exe`);
+  cpSync(builtViewer, archOut);
+  if (arch !== 'x64') cpSync(builtViewer, join(output, 'LinkShell.Viewer.exe'));
 }
 
 if (buildQa) {

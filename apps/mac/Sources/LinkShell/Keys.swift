@@ -28,17 +28,30 @@ enum Keys {
   ]
 
   // Where each character is on this Mac's own layout: a shortcut's letter is the key that types
-  // it here, not the key it is on an American keyboard.
+  // it here, not the key it is on an American keyboard. Guarded by `lock` so `Control` on the
+  // dedicated `.userInteractive` input queue can read cached key codes without touching Carbon TIS.
+  private static let lock = NSLock()
   private static var layoutID = ""
   private static var layout: [String: CGKeyCode] = [:]
 
+  static func warmLayout() {
+    if Thread.isMainThread {
+      readLayout()
+    } else {
+      DispatchQueue.main.async { readLayout() }
+    }
+  }
+
   private static func readLayout() {
-    guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() else { return }
+    guard Thread.isMainThread,
+          let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() else { return }
     let id: String = InputSource.property(source, kTISPropertyInputSourceID) ?? ""
-    if id == layoutID, !layout.isEmpty { return }
+    lock.lock()
+    let unchanged = id == layoutID && !layout.isEmpty
+    lock.unlock()
+    if unchanged { return }
     guard let data: NSData = InputSource.property(source, kTISPropertyUnicodeKeyLayoutData) else { return }
-    layoutID = id
-    layout = [:]
+    var nextLayout: [String: CGKeyCode] = [:]
     let table = data.bytes.assumingMemoryBound(to: UCKeyboardLayout.self)
     for code in 0..<127 {
       var dead: UInt32 = 0
@@ -48,14 +61,21 @@ enum Keys {
       guard status == noErr, length == 1 else { continue }
       let character = String(utf16CodeUnits: characters, count: 1).lowercased()
       // The main keys come before the number pad's.
-      if layout[character] == nil { layout[character] = CGKeyCode(code) }
+      if nextLayout[character] == nil { nextLayout[character] = CGKeyCode(code) }
     }
+    lock.lock()
+    layoutID = id
+    layout = nextLayout
+    lock.unlock()
   }
 
   static func code(_ name: String) -> CGKeyCode? {
     if let code = fixed[name] { return code }
-    readLayout()
-    return layout[name] ?? american[name]
+    if Thread.isMainThread { readLayout() }
+    lock.lock()
+    let found = layout[name]
+    lock.unlock()
+    return found ?? american[name]
   }
 
   static func flags(_ names: Any?) -> CGEventFlags {
@@ -89,6 +109,10 @@ enum InputSource {
   /// plain layout; a moment after the last of it, the input source the user had is back.
   static func plainWhileTyping() {
     if Launch.dryRun { return }
+    guard Thread.isMainThread else {
+      DispatchQueue.main.sync { Self.plainWhileTyping() }
+      return
+    }
     if let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() {
       let plain: Bool = property(current, kTISPropertyInputSourceIsASCIICapable) ?? true
       if !plain, let layout = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() {

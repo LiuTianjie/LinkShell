@@ -11,7 +11,10 @@ endif()
 
 option(LINKSHELL_BUILD_SCREEN "Build LinkShell.Screen.exe native helper" ON)
 option(LINKSHELL_BUILD_MEDIA "Build LinkShell.Media.exe native libwebrtc media engine" ON)
+option(LINKSHELL_BUILD_VIEWER "Build LinkShell.Viewer.exe zero-copy DXGI/D3D11VA viewer" ON)
 option(LINKSHELL_BUILD_QA "Build LinkShell.InputQA.exe development input probe" OFF)
+set(LINKSHELL_TRANSPORT_LIB "" CACHE FILEPATH "Path to Rust linkshell_transport.lib static library")
+set(LINKSHELL_TRANSPORT_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../../../packages/transport-rs/include" CACHE PATH "Path to linkshell_transport.h")
 
 # Match upstream Chromium/LiveKit static release CRT (/MT) so shipped binaries have zero MSVC redist dependencies.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -129,6 +132,80 @@ if(LINKSHELL_BUILD_QA)
   )
 endif()
 
+if(LINKSHELL_BUILD_VIEWER AND LINKSHELL_TRANSPORT_LIB AND EXISTS "${LINKSHELL_TRANSPORT_LIB}")
+  # Standalone zero-WebRTC native Windows viewer (`LinkShell.Viewer.exe`):
+  # Rust direct UDP transport + D3D11VA/MF hardware decode + DXGI FlipDiscard/WaitableObject + RawInput.
+  add_executable(LinkShell.Viewer
+    src/viewer/viewer_main.cpp
+    src/viewer/d3d11_decoder.cpp
+    src/viewer/dxgi_presenter.cpp
+    src/viewer/raw_input_handler.cpp
+    src/viewer/wasapi_audio_player.cpp
+    LinkShell.Screen.manifest
+  )
+
+  set_target_properties(LinkShell.Viewer PROPERTIES
+    OUTPUT_NAME "LinkShell.Viewer"
+  )
+
+  target_include_directories(LinkShell.Viewer PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+    "${LINKSHELL_TRANSPORT_INCLUDE}"
+  )
+
+  target_compile_definitions(LinkShell.Viewer PRIVATE
+    ${LINKSHELL_COMMON_DEFS}
+    LINKSHELL_HAS_RUST_TRANSPORT=1
+  )
+
+  target_compile_options(LinkShell.Viewer PRIVATE
+    /utf-8
+    /EHsc
+    /W3
+    /wd4100
+    /wd4244
+    /wd4267
+    $<$<CONFIG:Release>:/O2>
+  )
+
+  target_link_options(LinkShell.Viewer PRIVATE
+    /OPT:REF
+    /OPT:ICF
+    /SUBSYSTEM:CONSOLE
+  )
+
+  target_link_libraries(LinkShell.Viewer PRIVATE
+    "${LINKSHELL_TRANSPORT_LIB}"
+    d3d11.lib
+    dxgi.lib
+    dxguid.lib
+    mf.lib
+    mfplat.lib
+    mfuuid.lib
+    strmiids.lib
+    wmcodecdspuuid.lib
+    dmoguids.lib
+    ole32.lib
+    oleaut32.lib
+    uuid.lib
+    propsys.lib
+    gdi32.lib
+    gdiplus.lib
+    user32.lib
+    shcore.lib
+    winmm.lib
+    avrt.lib
+    ws2_32.lib
+    iphlpapi.lib
+    crypt32.lib
+    bcrypt.lib
+    advapi32.lib
+    userenv.lib
+    ntdll.lib
+  )
+endif()
+
 if(LINKSHELL_BUILD_MEDIA)
 set(WEBRTC_ROOT "" CACHE PATH "Path to unpacked LiveKit libwebrtc Windows release directory")
 if(NOT WEBRTC_ROOT OR NOT EXISTS "${WEBRTC_ROOT}/lib/webrtc.lib")
@@ -149,6 +226,7 @@ add_executable(LinkShell.Media
   src/vdd_control.cpp
   src/screen_session.cpp
   src/fusion_session.cpp
+  src/native_screen_sender.cpp
   LinkShell.Media.manifest
 )
 
@@ -272,5 +350,13 @@ target_link_libraries(LinkShell.Media PRIVATE
   bcrypt.lib
   powrprof.lib
   runtimeobject.lib
+  userenv.lib
+  ntdll.lib
 )
+
+if(LINKSHELL_TRANSPORT_LIB AND EXISTS "${LINKSHELL_TRANSPORT_LIB}")
+  target_include_directories(LinkShell.Media PRIVATE "${LINKSHELL_TRANSPORT_INCLUDE}")
+  target_compile_definitions(LinkShell.Media PRIVATE LINKSHELL_HAS_RUST_TRANSPORT=1)
+  target_link_libraries(LinkShell.Media PRIVATE "${LINKSHELL_TRANSPORT_LIB}")
+endif()
 endif()

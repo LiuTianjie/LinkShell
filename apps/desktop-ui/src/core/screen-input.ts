@@ -4,11 +4,13 @@
  */
 export type Modifier = "cmd" | "shift" | "alt" | "ctrl";
 export type ScreenPlatform = "mac" | "windows" | "other";
+export type MouseButtonName = "left" | "right" | "middle";
 export type ScreenInput =
   | { t: "move"; x: number; y: number }
-  | { t: "down" | "up"; b: "left" | "right"; n?: number; m?: Modifier[] }
+  | { t: "down" | "up"; b: MouseButtonName; n?: number; m?: Modifier[] }
   | { t: "scroll"; dx: number; dy: number; m?: Modifier[] }
   | { t: "key"; k: string; m?: Modifier[] }
+  | { t: "keydown" | "keyup"; c: string; r?: boolean }
   | { t: "text"; s: string };
 
 export function screenPlatform(value: string | undefined): ScreenPlatform {
@@ -138,8 +140,57 @@ export function fusionInputMessage(event: ScreenInput, stream: string, number: n
   return { ...event, stream, ...(event.t === "key" ? {} : { k: stream }), i: number };
 }
 
-export function mouseButton(button: number): "left" | "right" | undefined {
-  return button === 0 ? "left" : button === 2 ? "right" : undefined;
+export function mouseButton(
+  button: number,
+  allowMiddle = false,
+): MouseButtonName | undefined {
+  if (button === 0) return "left";
+  if (button === 2) return "right";
+  if (allowMiddle && button === 1) return "middle";
+  return undefined;
+}
+
+const PHYSICAL_MODIFIER_CODES = new Set([
+  "ShiftLeft",
+  "ShiftRight",
+  "ControlLeft",
+  "ControlRight",
+  "AltLeft",
+  "AltRight",
+  "MetaLeft",
+  "MetaRight",
+  "OSLeft",
+  "OSRight",
+]);
+
+export function isPhysicalModifierCode(code: string): boolean {
+  return PHYSICAL_MODIFIER_CODES.has(code);
+}
+
+/**
+ * Translates a browser `KeyboardEvent.code` into the W3C physical key code understood by
+ * macOS `PhysicalKeys` and Windows `InputCursorController`, remapping Cmd/Ctrl across Mac↔Windows
+ * to match `remoteModifiers`.
+ */
+export function physicalKeyCode(
+  code: string | undefined,
+  local: ScreenPlatform,
+  remote: ScreenPlatform,
+): string | undefined {
+  if (!code || code.length > 24 || !/^[A-Za-z0-9]+$/.test(code)) return undefined;
+  const normalized = code === "OSLeft" ? "MetaLeft" : code === "OSRight" ? "MetaRight" : code;
+  const across = local !== remote && local !== "other" && remote !== "other";
+  if (!across) return normalized;
+  if (local === "windows" && remote === "mac") {
+    if (normalized === "ControlLeft") return "MetaLeft";
+    if (normalized === "ControlRight") return "MetaRight";
+    if (normalized === "MetaLeft") return "ControlLeft";
+    if (normalized === "MetaRight") return "ControlRight";
+  } else if (local === "mac" && remote === "windows") {
+    if (normalized === "MetaLeft") return "ControlLeft";
+    if (normalized === "MetaRight") return "ControlRight";
+  }
+  return normalized;
 }
 
 export function wheelPixels(event: {

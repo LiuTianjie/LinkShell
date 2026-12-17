@@ -84,6 +84,22 @@ export class Runtime {
     return existsSync(built) ? built : undefined;
   }
 
+  /** Native zero-WebRTC DXGI/D3D11VA viewer binary on Windows (`LinkShell.Viewer.exe`). */
+  get windowsViewer(): string | undefined {
+    if (process.platform !== "win32" || process.env.LINKSHELL_WINDOWS_VIEWER === "off") return undefined;
+    const explicit = process.env.LINKSHELL_WINDOWS_VIEWER;
+    if (explicit && existsSync(explicit)) return explicit;
+    if (this.folder) {
+      const candidate = join(this.folder, "LinkShell.Viewer.exe");
+      if (existsSync(candidate)) return candidate;
+    }
+    if (this.checkout) {
+      const built = join(this.checkout, "apps/windows/build/LinkShell.Viewer.exe");
+      if (existsSync(built)) return built;
+    }
+    return undefined;
+  }
+
   /** No shell interpolation of paths or user text. A standalone bundle runs only its own Node and CLI. */
   spawnCLI(args: string[]): ChildProcess {
     const env: NodeJS.ProcessEnv = { ...process.env, LINKSHELL_HOME: this.home };

@@ -93,6 +93,10 @@ const conversationSummaryRowSchema = z.looseObject({
   status: z.string().nullable().optional(),
   parent_conversation_id: z.string().nullable().optional(),
   killed: z.union([z.number(), z.boolean()]).nullable().optional(),
+  agent_name: z.string().nullable().optional(),
+  nesting_depth: z.union([z.number(), z.string()]).nullable().optional(),
+  source: z.string().nullable().optional(),
+  app_data_dir: z.string().nullable().optional(),
 });
 
 let antigravityBoundaryLog: ((message: string) => void) | undefined;
@@ -614,7 +618,8 @@ const ANTIGRAVITY_DESKTOP_COMMANDS = [
   { name: "goal", description: "设定持续目标，让 Antigravity 持续推进直到完成", hint: "<目标描述>" },
   { name: "plan", description: "先制定分步执行计划，再动手实现", hint: "<任务描述>" },
   { name: "boost", description: "深度思考、多视角分析与严格验证模式", hint: "<复杂问题或任务>" },
-  { name: "teamwork-preview", description: "启动多 Agent 协作团队共同完成大型项目", hint: "<项目任务>" },
+  { name: "swarm", description: "启动多 Agent Swarm 协作编队，通过共享讨论板并行推进任务", hint: "<任务描述>" },
+  { name: "teamwork", description: "启动多 Agent 协作团队共同完成大型项目", hint: "<项目任务>" },
   { name: "grill-me", description: "通过互动提问对齐方案细节与设计决策", hint: "<主题>" },
   { name: "browser", description: "调用浏览器子 Agent 完成网页任务", hint: "<网页任务>" },
   { name: "compact", description: "压缩并总结当前对话上下文以释放窗口空间" },
@@ -623,7 +628,10 @@ const ANTIGRAVITY_DESKTOP_COMMANDS = [
 ];
 
 /** Chinese descriptions for the language server's system commands; skills keep their own (they are user-authored). */
-const SYSTEM_COMMAND_TEXT = new Map(ANTIGRAVITY_DESKTOP_COMMANDS.map((command) => [command.name, command]));
+const SYSTEM_COMMAND_TEXT = new Map([
+  ...ANTIGRAVITY_DESKTOP_COMMANDS.map((command) => [command.name, command] as const),
+  ["teamwork-preview", { name: "teamwork-preview", description: "启动多 Agent 协作团队共同完成大型项目", hint: "<项目任务>" }],
+]);
 
 function unquoteArg(value: unknown): unknown {
   if (typeof value !== "string") return value;
@@ -667,14 +675,20 @@ function toolOutputText(step: TranscriptStep): string {
   return stripStepHeader(stripTruncationMarkers(raw)).trim();
 }
 
+const ANTIGRAVITY_WRAPPER_TAGS =
+  "ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY|EPILOGUE|GOAL_MODE|PLAN|TEAMWORK|BOOST|GOAL|SWARM|SWARM_BOARD|ORCHESTRATOR|WORKFLOW";
+
 export function cleanAntigravityUserInput(content: string): string {
   const closedMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(content);
   if (closedMatch) return stripTruncationMarkers(closedMatch[1]!).trim();
-  const openMatch = /<USER_REQUEST>\s*([\s\S]*?)(?:<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY|EPILOGUE|GOAL_MODE|PLAN|TEAMWORK|BOOST)>|$)/i.exec(content);
+  const openMatch = new RegExp(
+    `<USER_REQUEST>\\s*([\\s\\S]*?)(?:<(?:${ANTIGRAVITY_WRAPPER_TAGS})>|$)`,
+    "i",
+  ).exec(content);
   if (openMatch) return stripTruncationMarkers(openMatch[1]!).trim();
   return stripTruncationMarkers(
     content.replace(
-      /<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY|EPILOGUE|GOAL_MODE|PLAN|TEAMWORK|BOOST|GOAL)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY|EPILOGUE|GOAL_MODE|PLAN|TEAMWORK|BOOST|GOAL)>/gi,
+      new RegExp(`<(${ANTIGRAVITY_WRAPPER_TAGS})>[\\s\\S]*?<\\/\\1>`, "gi"),
       "",
     ),
   )
@@ -760,7 +774,7 @@ function stripUserAndSystemBlocks(content: string): string {
   stripped = stripTopLevelTagBlock(stripped, "USER_REQUEST");
   // Handle an unclosed <USER_REQUEST> that precedes a trailing metadata tag.
   stripped = stripped.replace(
-    /<USER_REQUEST>[\s\S]*?(?=<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY|EPILOGUE|GOAL_MODE|PLAN|TEAMWORK|BOOST)>|$)/gi,
+    new RegExp(`<USER_REQUEST>[\\s\\S]*?(?=<(?:${ANTIGRAVITY_WRAPPER_TAGS})>|$)`, "gi"),
     "",
   );
   return stripped;
@@ -1255,9 +1269,40 @@ function mapAntigravityToolCall(
       ...(description ? { name: description.slice(0, 80), task: description.slice(0, 2000) } : { name: "Workflow" }),
       ...(nativeSessionId ? { nativeSessionId, canCancel: true } : {}),
     };
+  } else if (name === "read_board") {
+    detail = { type: "subagent", action: "list", name: "Swarm Board" };
+  } else if (name === "post_message") {
+    const text = str(args.text);
+    detail = {
+      type: "subagent",
+      action: "message",
+      name: "Swarm Board",
+      ...(text ? { task: text.slice(0, 2000) } : {}),
+    };
+  } else if (name === "swarm_wait") {
+    detail = { type: "subagent", action: "wait", name: "Swarm Board" };
+  } else if (name === "define_subagent") {
+    const subName = str(args.Name);
+    const desc = str(args.Description);
+    detail = {
+      type: "subagent",
+      action: "list",
+      ...(subName ? { name: subName } : {}),
+      ...(desc ? { task: desc.slice(0, 2000) } : {}),
+    };
+  } else if (name === "update_focus") {
+    kind = "think";
+    const focus = str(args.focus);
+    if (focus) rawInput = { focus };
   } else if (name === "send_message") {
     const recipient = str(args.Recipient);
-    detail = { type: "subagent", action: "message", ...(recipient ? { nativeSessionId: recipient } : {}) };
+    const msg = str(args.Message);
+    detail = {
+      type: "subagent",
+      action: "message",
+      ...(recipient ? { nativeSessionId: recipient } : {}),
+      ...(msg ? { task: msg.slice(0, 2000) } : {}),
+    };
   } else if (name === "manage_subagents") {
     const action = str(args.Action);
     detail = { type: "subagent", action: action === "list" ? "list" : "stop" };
@@ -1273,11 +1318,15 @@ function mapAntigravityToolCall(
   }
 
   const cleanedOutput = output?.text || undefined;
+  const resolvedTitle =
+    name === "update_focus" && str(args.focus)
+      ? str(args.focus)!
+      : summary;
 
   return {
     sessionUpdate: "tool_call",
     toolCallId,
-    title: summary,
+    title: resolvedTitle,
     name,
     kind,
     status: pending ? "in_progress" : output?.failed ? "failed" : "completed",
@@ -1287,6 +1336,33 @@ function mapAntigravityToolCall(
     ...(locations ? { locations } : {}),
     ...(detail ? { detail } : {}),
   };
+}
+
+function planUpdateFromStepsCall(call: TranscriptToolCall): SessionUpdate | undefined {
+  if (call.name !== "update_steps") return undefined;
+  const args = parseToolArgs(call.args);
+  const rawSteps = Array.isArray(args.steps) ? args.steps : [];
+  const entries: { content: string; priority: "medium"; status: "pending" | "in_progress" | "completed" }[] = [];
+  for (const raw of rawSteps) {
+    if (!raw || typeof raw !== "object") continue;
+    const rec = raw as Record<string, unknown>;
+    const title = str(rec.title);
+    if (!title) continue;
+    const rawStatus = str(rec.status)?.toLowerCase() ?? "pending";
+    if (rawStatus === "done" || rawStatus === "completed") {
+      entries.push({ content: title, priority: "medium", status: "completed" });
+    } else if (rawStatus === "skipped") {
+      entries.push({ content: `${title}（已跳过）`, priority: "medium", status: "completed" });
+    } else if (rawStatus === "failed") {
+      entries.push({ content: `${title}（失败）`, priority: "medium", status: "pending" });
+    } else if (rawStatus === "in_progress") {
+      entries.push({ content: title, priority: "medium", status: "in_progress" });
+    } else {
+      entries.push({ content: title, priority: "medium", status: "pending" });
+    }
+  }
+  if (entries.length === 0) return undefined;
+  return { sessionUpdate: "plan", entries };
 }
 
 /** What has to be remembered between reads of a transcript so the next lines are understood the same way. */
@@ -1334,6 +1410,7 @@ export function parseTranscriptSteps(
       if (open.consumed >= open.calls.length) state.openCalls = undefined;
       const text = toolOutputText(step);
       if (call) {
+        if (call.name === "update_steps") continue;
         const toolCallId = call.id || `agy:tc:${open.stepIndex}:${callIdx}`;
         // The output is what names a spawned sub-agent's conversation, so its detail is only complete now.
         const settled = mapAntigravityToolCall(open.stepIndex, callIdx, call, { text, failed: step.status === "ERROR" });
@@ -1436,6 +1513,11 @@ export function parseTranscriptSteps(
         const atTail = lookahead >= parsed.length;
         calls.forEach((call, callIdx) => {
           const output = outputs[callIdx];
+          if (call.name === "update_steps") {
+            const planUpdate = planUpdateFromStepsCall(call);
+            if (planUpdate) updates.push(planUpdate);
+            return;
+          }
           updates.push(mapAntigravityToolCall(stepIndex, callIdx, call, output, !output && atTail));
           updates.push(...extraSpawns(call, call.id || `agy:tc:${stepIndex}:${callIdx}`, output?.text));
           if (call.name === "ask_question" && !output && atTail) {
@@ -1994,8 +2076,8 @@ interface ChildFollow {
   running: boolean;
 }
 
-/** Teamwork orchestrators spawn workers that spawn reviewers; deeper than this is not followed. */
-const MAX_SUBAGENT_DEPTH = 4;
+/** Teamwork orchestrators spawn workers/explorers/reviewers up to depth 5+; cap generously to avoid truncation. */
+const MAX_SUBAGENT_DEPTH = 8;
 
 function namespaced(update: SessionUpdate, prefix: string): SessionUpdate {
   const next = { ...update } as SessionUpdate & { messageId?: string; toolCallId?: string };
@@ -2063,6 +2145,24 @@ interface DesktopRow {
   status: string;
   parent: string;
   killed: boolean;
+  agentName: string;
+  nestingDepth: number;
+  source: string;
+  appDataDir: string;
+}
+
+interface TrajectoryMetaEntry {
+  parent?: string;
+  root?: string;
+  nestingDepth?: number;
+  agentType?: string;
+  role?: string;
+  scriptName?: string;
+  hidden?: boolean;
+  sideQuestion?: boolean;
+  killed?: boolean;
+  source?: string;
+  archived?: boolean;
 }
 
 interface DesktopSlashCommand {
@@ -2119,10 +2219,10 @@ export class AntigravityDriver extends AcpDriver {
   private readonly watchedSessions = new Set<string>();
   private desktopModelsCache?: { at: number; models: { value: string; name: string; description?: string }[] };
   private desktopDefaultModel?: string;
-  private desktopRowsCache?: { at: number; rows: Map<string, DesktopRow> };
+  private desktopRowsCache?: { at: number; rows: Map<string, DesktopRow>; parentById: Map<string, string> };
   private readonly slashCache = new Map<string, { at: number; commands: DesktopSlashCommand[] }>();
   private readonly generatorCache = new Map<string, { at: number; info: Promise<GeneratorInfo> }>();
-  private archivedCache?: { at: number; ids: string[] };
+  private trajectoryMetaCache?: { at: number; archivedIds: string[]; entries: Map<string, TrajectoryMetaEntry> };
   private readonly untitledCache = new Map<string, { mtimeMs: number; title?: string }>();
   private readonly sideRunner: AgySideRunner;
 
@@ -2262,8 +2362,26 @@ export class AntigravityDriver extends AcpDriver {
         this.degradeDesktopIntegration(schemaCheck.reason);
         return undefined;
       }
+      const tableColumns = new Set(
+        (db.prepare(`PRAGMA table_info(conversation_summaries)`).all() as { name?: string }[])
+          .map((col) => col.name)
+          .filter((name): name is string => Boolean(name)),
+      );
+      const selectCols = [
+        "conversation_id",
+        "title",
+        "last_modified_time",
+        "workspace_uris",
+        "status",
+        "parent_conversation_id",
+        "killed",
+        ...(tableColumns.has("agent_name") ? ["agent_name"] : []),
+        ...(tableColumns.has("nesting_depth") ? ["nesting_depth"] : []),
+        ...(tableColumns.has("source") ? ["source"] : []),
+        ...(tableColumns.has("app_data_dir") ? ["app_data_dir"] : []),
+      ];
       const rawRows = db
-        .prepare(`SELECT conversation_id, title, last_modified_time, workspace_uris, status, parent_conversation_id, killed FROM conversation_summaries`)
+        .prepare(`SELECT ${selectCols.join(", ")} FROM conversation_summaries`)
         .all();
       const rows = parseWithBoundary(
         z.array(conversationSummaryRowSchema),
@@ -2271,6 +2389,25 @@ export class AntigravityDriver extends AcpDriver {
         ANTIGRAVITY_DESKTOP_INTEGRATION,
         "conversation_summaries rows",
       );
+      const parentById = new Map<string, string>();
+      try {
+        const hasParentsTable = Boolean(
+          db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_parents'`).get(),
+        );
+        if (hasParentsTable) {
+          const parentRows = db.prepare(`SELECT conversation_id, parent_id FROM conversation_parents`).all() as {
+            conversation_id?: string;
+            parent_id?: string;
+          }[];
+          for (const pr of parentRows) {
+            if (typeof pr.conversation_id === "string" && pr.conversation_id && typeof pr.parent_id === "string" && pr.parent_id) {
+              parentById.set(pr.conversation_id, pr.parent_id);
+            }
+          }
+        }
+      } catch {
+        // Optional auxiliary table on newer Antigravity builds.
+      }
       const map = new Map<string, DesktopRow>();
       for (const row of rows) {
         if (!row.conversation_id) continue;
@@ -2281,17 +2418,32 @@ export class AntigravityDriver extends AcpDriver {
             : typeof lastModifiedRaw === "string"
               ? Date.parse(lastModifiedRaw) || 0
               : 0;
+        const nestingRaw = row.nesting_depth;
+        const nestingDepth =
+          typeof nestingRaw === "number"
+            ? nestingRaw
+            : typeof nestingRaw === "string"
+              ? Number(nestingRaw) || 0
+              : 0;
+        const parent = row.parent_conversation_id?.trim() || parentById.get(row.conversation_id) || "";
+        if (parent && !parentById.has(row.conversation_id)) {
+          parentById.set(row.conversation_id, parent);
+        }
         map.set(row.conversation_id, {
           id: row.conversation_id,
           title: row.title?.trim() ?? "",
           lastModified,
           workspaceUris: row.workspace_uris ?? "",
           status: row.status ?? "",
-          parent: row.parent_conversation_id ?? "",
+          parent,
           killed: Boolean(row.killed),
+          agentName: row.agent_name?.trim() ?? "",
+          nestingDepth,
+          source: row.source?.trim() ?? "",
+          appDataDir: row.app_data_dir?.trim() ?? "",
         });
       }
-      this.desktopRowsCache = { at: Date.now(), rows: map };
+      this.desktopRowsCache = { at: Date.now(), rows: map, parentById };
       antigravityDesktopBreaker.recordSuccess();
       if (this.desktopDegraded) {
         this.desktopDegraded = false;
@@ -2315,12 +2467,62 @@ export class AntigravityDriver extends AcpDriver {
     }
   }
 
+  /**
+   * Returns true when a conversation must NOT appear as a top-level session:
+   * subagents (Boost/Teamwork/Swarm/research/browser), `run_workflow` hidden
+   * workflow agents, side-question cascades (`conversation_parents` /
+   * `sideQuestionCascadeIds`), killed conversations, or `agy` CLI-only rows.
+   */
+  private isNonTopLevelDesktopConversation(nativeId: string, row?: DesktopRow): boolean {
+    if (this.sideRunner.isHiddenSideSession(nativeId)) return true;
+    const resolved = row ?? this.desktopRowsCache?.rows.get(nativeId);
+    if (resolved) {
+      if (resolved.killed) return true;
+      if (resolved.parent) return true;
+      if (resolved.nestingDepth > 0) return true;
+      if (resolved.agentName) return true;
+      if (resolved.source === "CORTEX_TRAJECTORY_SOURCE_CLI") return true;
+      if (resolved.appDataDir && resolved.appDataDir !== "antigravity" && resolved.appDataDir !== "antigravity-ide") {
+        return true;
+      }
+    }
+    if (this.desktopRowsCache?.parentById.has(nativeId)) return true;
+    const meta = this.trajectoryMetaCache?.entries.get(nativeId);
+    if (meta) {
+      if (meta.killed || meta.hidden || meta.sideQuestion) return true;
+      if (meta.parent) return true;
+      if (meta.root && meta.root !== nativeId) return true;
+      if ((meta.nestingDepth ?? 0) > 0) return true;
+      if (meta.agentType || meta.role) return true;
+      if (meta.source === "CORTEX_TRAJECTORY_SOURCE_CLI") return true;
+    }
+    return false;
+  }
+
+  private parentOfDesktopConversation(nativeId: string): string | undefined {
+    const rows = this.desktopRows();
+    return (
+      rows?.get(nativeId)?.parent ||
+      this.desktopRowsCache?.parentById.get(nativeId) ||
+      this.trajectoryMetaCache?.entries.get(nativeId)?.parent ||
+      undefined
+    );
+  }
+
   override sessionExists(nativeId: string, _cwd: string): boolean {
     const desktop = this.desktop();
     if (!desktop) return true;
+    const rows = this.desktopRows();
+    const row = rows?.get(nativeId);
+    if (this.isNonTopLevelDesktopConversation(nativeId, row)) {
+      if (this.desktopWatchers.has(nativeId)) {
+        this.stopWatching(nativeId);
+        this.desktopSessionStates.delete(nativeId);
+      }
+      return false;
+    }
     if (this.desktopWatchers.has(nativeId)) return true;
     const brainDir = join(desktop.dataDir, "brain", nativeId);
-    const row = this.desktopRows()?.get(nativeId);
     if (row) return !row.killed && existsSync(brainDir);
     return existsSync(brainDir);
   }
@@ -2358,8 +2560,22 @@ export class AntigravityDriver extends AcpDriver {
    */
   private syncDesktopSummaries(): void {
     if (antigravityDesktopBreaker.isOpen()) return;
-    // Keeps languageServerSeen() current (cached: a lookup at most every 15 s).
-    void this.languageServer();
+    // Keeps languageServerSeen() and live trajectory parent/hidden metadata current.
+    void this.languageServer().then((conn) => {
+      if (conn) void this.refreshTrajectoryMeta(conn, 15_000);
+    });
+    const rows = this.desktopRows();
+    // Retroactively drop any tracked/watched session that turns out to be a child, hidden workflow agent, or CLI row.
+    if (rows || this.trajectoryMetaCache) {
+      const tracked = new Set([...this.desktopWatchers.keys(), ...this.desktopSessionStates.keys()]);
+      for (const id of tracked) {
+        if (this.isNonTopLevelDesktopConversation(id, rows?.get(id))) {
+          this.stopWatching(id);
+          this.desktopSessionStates.delete(id);
+          this.host?.removed(this.id, id);
+        }
+      }
+    }
     for (const s of this.listDesktopSessions(30)) {
       const watcher = this.desktopWatchers.get(s.nativeId);
       const next: "running" | "waiting" | "idle" = s.state === "running" || s.state === "waiting" ? s.state : "idle";
@@ -2499,9 +2715,9 @@ export class AntigravityDriver extends AcpDriver {
     const rows = this.desktopRows();
 
     if (rows) {
-      // Sub-agent conversations nest under their parent's tool calls rather than listing on their own.
+      // Sub-agent, workflow-agent, side-question and CLI conversations must not list as top-level desktop sessions.
       const top = [...rows.values()]
-        .filter((row) => !row.parent && !row.killed)
+        .filter((row) => !this.isNonTopLevelDesktopConversation(row.id, row))
         .sort((a, b) => b.lastModified - a.lastModified);
       for (const row of top) {
         if (results.length >= limit) break;
@@ -2530,10 +2746,18 @@ export class AntigravityDriver extends AcpDriver {
       return results;
     }
 
+    // Never fall back to an unfiltered brain/ scan when conversation_summaries.db exists on disk
+    // (e.g. during a transient SQLite busy lock while parallel subagents start), as brain/ mixes
+    // top-level sessions with every subagent, workflow agent, and side-question conversation.
+    if (existsSync(join(desktop.dataDir, "conversation_summaries.db"))) {
+      return results;
+    }
+
     if (existsSync(join(desktop.dataDir, "brain"))) {
       try {
         const entries: { id: string; path: string; mtimeMs: number }[] = [];
         for (const id of readdirSync(join(desktop.dataDir, "brain"))) {
+          if (this.isNonTopLevelDesktopConversation(id)) continue;
           const transcriptPath = resolveDesktopTranscriptPath(desktop.dataDir, id);
           if (!existsSync(transcriptPath)) continue;
           entries.push({ id, path: transcriptPath, mtimeMs: statSync(transcriptPath).mtimeMs });
@@ -2559,12 +2783,16 @@ export class AntigravityDriver extends AcpDriver {
   }
 
   override async listSessions(limit: number): Promise<DiscoveredSession[]> {
+    const conn = antigravityDesktopBreaker.isOpen() ? undefined : await this.languageServer();
+    if (conn) await this.refreshTrajectoryMeta(conn, 15_000);
+    // Warm DB rows/parents before ACP super.listSessions calls sessionExists().
+    if (!antigravityDesktopBreaker.isOpen()) this.desktopRows();
     const acpSessions = !this.desktopMode && this.connection?.alive ? await super.listSessions(limit).catch(() => []) : [];
     if (antigravityDesktopBreaker.isOpen()) return acpSessions.slice(0, limit);
-    await this.languageServer();
     const desktopSessions = this.listDesktopSessions(limit);
     const merged = new Map<string, DiscoveredSession>();
     for (const session of [...acpSessions, ...desktopSessions]) {
+      if (this.isNonTopLevelDesktopConversation(session.nativeId)) continue;
       if (!merged.has(session.nativeId)) merged.set(session.nativeId, session);
     }
     const sorted = [...merged.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
@@ -2577,21 +2805,74 @@ export class AntigravityDriver extends AcpDriver {
     return sorted;
   }
 
+  private async refreshTrajectoryMeta(
+    existingConn?: LanguageServerConnection,
+    maxAgeMs = 30_000,
+  ): Promise<{ archivedIds: string[]; entries: Map<string, TrajectoryMetaEntry> } | undefined> {
+    if (this.trajectoryMetaCache && Date.now() - this.trajectoryMetaCache.at < maxAgeMs) {
+      return this.trajectoryMetaCache;
+    }
+    const conn = existingConn ?? (await this.languageServer());
+    if (!conn) return this.trajectoryMetaCache;
+    try {
+      const data = await callLanguageServer<{
+        trajectorySummaries?: Record<
+          string,
+          {
+            killed?: boolean;
+            source?: string;
+            annotations?: {
+              archived?: boolean;
+              hidden?: boolean;
+              sideQuestionCascadeIds?: string[];
+            };
+            trajectoryMetadata?: {
+              parentConversationId?: string;
+              rootConversationId?: string;
+              nestingDepth?: number;
+              subagentSpec?: { typeName?: string; role?: string };
+              agentScript?: { name?: string };
+            };
+          }
+        >;
+      }>(conn, "GetAllCascadeTrajectories", {});
+      const archivedIds: string[] = [];
+      const entries = new Map<string, TrajectoryMetaEntry>();
+      const sideQuestionParents = new Map<string, string>();
+      for (const [id, summary] of Object.entries(data.trajectorySummaries ?? {})) {
+        if (summary.annotations?.archived === true) archivedIds.push(id);
+        for (const sideId of summary.annotations?.sideQuestionCascadeIds ?? []) {
+          if (typeof sideId === "string" && sideId) sideQuestionParents.set(sideId, id);
+        }
+        const meta = summary.trajectoryMetadata;
+        entries.set(id, {
+          ...(meta?.parentConversationId ? { parent: meta.parentConversationId } : {}),
+          ...(meta?.rootConversationId ? { root: meta.rootConversationId } : {}),
+          ...(typeof meta?.nestingDepth === "number" ? { nestingDepth: meta.nestingDepth } : {}),
+          ...(meta?.subagentSpec?.typeName ? { agentType: meta.subagentSpec.typeName } : {}),
+          ...(meta?.subagentSpec?.role ? { role: meta.subagentSpec.role } : {}),
+          ...(meta?.agentScript?.name ? { scriptName: meta.agentScript.name } : {}),
+          ...(summary.annotations?.hidden === true ? { hidden: true } : {}),
+          ...(summary.killed === true ? { killed: true } : {}),
+          ...(summary.source ? { source: summary.source } : {}),
+          ...(summary.annotations?.archived === true ? { archived: true } : {}),
+        });
+      }
+      for (const [sideId, parentId] of sideQuestionParents) {
+        const prev = entries.get(sideId);
+        entries.set(sideId, { ...prev, parent: prev?.parent ?? parentId, sideQuestion: true });
+      }
+      this.trajectoryMetaCache = { at: Date.now(), archivedIds, entries };
+      return this.trajectoryMetaCache;
+    } catch {
+      return this.trajectoryMetaCache;
+    }
+  }
+
   async archivedSessions(): Promise<string[]> {
     if (!this.desktopMode) return [];
-    if (this.archivedCache && Date.now() - this.archivedCache.at < 30_000) return this.archivedCache.ids;
-    const conn = await this.languageServer();
-    if (!conn) return this.archivedCache?.ids ?? [];
-    try {
-      const data = await callLanguageServer<{ trajectorySummaries?: Record<string, { annotations?: { archived?: boolean } }> }>(conn, "GetAllCascadeTrajectories", {});
-      const ids = Object.entries(data.trajectorySummaries ?? {})
-        .filter(([, summary]) => summary.annotations?.archived === true)
-        .map(([id]) => id);
-      this.archivedCache = { at: Date.now(), ids };
-      return ids;
-    } catch {
-      return this.archivedCache?.ids ?? [];
-    }
+    const meta = await this.refreshTrajectoryMeta(undefined, 30_000);
+    return meta?.archivedIds ?? [];
   }
 
   /**
@@ -2772,7 +3053,7 @@ export class AntigravityDriver extends AcpDriver {
     if (!rows) return undefined;
     let latest: DesktopRow | undefined;
     for (const row of rows.values()) {
-      if (row.parent || row.killed || row.id === exclude) continue;
+      if (row.id === exclude || this.isNonTopLevelDesktopConversation(row.id, row)) continue;
       if (!latest || row.lastModified > latest.lastModified) latest = row;
     }
     return latest?.id;
@@ -3203,9 +3484,10 @@ export class AntigravityDriver extends AcpDriver {
   }
 
   /**
-   * Discovers swarm workers and sub-agent conversations linked via
-   * `parent_conversation_id` in `conversation_summaries.db` even when their
-   * spawning tool output didn't echo a JSON `conversationId`.
+   * Discovers swarm workers, Boost/Teamwork sub-agents, and `run_workflow`
+   * agents linked via `parent_conversation_id` / `conversation_parents` /
+   * live trajectory metadata even when their spawning tool output didn't echo
+   * a JSON `conversationId`.
    */
   private followDbChildren(
     watcher: DesktopWatcher,
@@ -3214,46 +3496,107 @@ export class AntigravityDriver extends AcpDriver {
     prefix: string,
     depth: number,
     collect?: HistoryItem[],
+    parentTail?: TranscriptTail,
   ): void {
     if (depth >= MAX_SUBAGENT_DEPTH) return;
     const rows = this.desktopRows();
-    if (!rows) return;
-    const childRows = [...rows.values()]
-      .filter((row) => row.parent === parentId && !row.killed && !watcher.children.has(row.id))
-      .sort((a, b) => a.lastModified - b.lastModified);
-    for (const row of childRows) {
-      const toolCallId = `${prefix}agy:child:${row.id}`;
-      const childTitle = row.title || this.untitledTitle(row.id, this.transcriptPathFor(row.id) ?? "") || "Swarm Worker";
-      const running = this.isConversationRunningInDesktop(row.id);
+    const metaEntries = this.trajectoryMetaCache?.entries;
+    if (!rows && !metaEntries) return;
+
+    // If the parent currently has an in-flight `invoke_subagent` or `swarm(action="add")`
+    // waiting for its GENERIC output, defer DB-synthesizing brand-new children briefly so
+    // `followChildren` attaches them to the real spawning tool call instead of duplicating cards.
+    const open = parentTail?.state.openCalls;
+    let hasPendingDirectSpawn = false;
+    let openWorkflowToolCallId: string | undefined;
+    if (open) {
+      for (let idx = open.consumed; idx < open.calls.length; idx++) {
+        const call = open.calls[idx]!;
+        if (call.name === "invoke_subagent") {
+          hasPendingDirectSpawn = true;
+        } else if (call.name === "swarm") {
+          const action = str(parseToolArgs(call.args).action);
+          if (!action || action === "add") hasPendingDirectSpawn = true;
+        } else if (call.name === "run_workflow") {
+          openWorkflowToolCallId = `${prefix}${call.id || `agy:tc:${open.stepIndex}:${idx}`}`;
+        }
+      }
+    }
+
+    const candidates = new Map<string, { id: string; lastModified: number; row?: DesktopRow; meta?: TrajectoryMetaEntry }>();
+    if (rows) {
+      for (const row of rows.values()) {
+        if (row.parent !== parentId || watcher.children.has(row.id)) continue;
+        const meta = metaEntries?.get(row.id);
+        if (meta?.sideQuestion) continue;
+        const path = this.transcriptPathFor(row.id);
+        if (row.killed && (!path || !existsSync(path))) continue;
+        candidates.set(row.id, { id: row.id, lastModified: row.lastModified, row, meta });
+      }
+    }
+    if (metaEntries) {
+      for (const [id, meta] of metaEntries) {
+        if (meta.parent !== parentId || meta.sideQuestion || watcher.children.has(id) || candidates.has(id)) continue;
+        const path = this.transcriptPathFor(id);
+        if (meta.killed && (!path || !existsSync(path))) continue;
+        candidates.set(id, { id, lastModified: rows?.get(id)?.lastModified ?? 0, row: rows?.get(id), meta });
+      }
+    }
+
+    const now = Date.now();
+    const sorted = [...candidates.values()].sort((a, b) => a.lastModified - b.lastModified);
+    for (const candidate of sorted) {
+      const { id, row, meta } = candidate;
+      if (hasPendingDirectSpawn && candidate.lastModified > 0 && now - candidate.lastModified < 10_000) {
+        continue;
+      }
+      const inWorkflow = Boolean(openWorkflowToolCallId && (!row?.agentName || row.agentName === "self" || meta?.hidden));
+      const effectiveParentToolCallId = inWorkflow ? openWorkflowToolCallId : parentToolCallId;
+      const toolCallId = `${prefix}agy:child:${id}`;
+      const path = this.transcriptPathFor(id);
+      const inferredSwarm =
+        Boolean(meta?.role?.startsWith("Swarm Worker")) ||
+        row?.agentName === "monitor" ||
+        Boolean(meta?.scriptName && !row?.agentName?.startsWith("teamwork") && !row?.agentName?.startsWith("Deep"));
+      const inferredAgentType = inferredSwarm
+        ? "swarm"
+        : row?.agentName || meta?.agentType || (inWorkflow ? "workflow" : "swarm");
+      const childTitle =
+        meta?.role ||
+        row?.title ||
+        row?.agentName ||
+        this.untitledTitle(id, path ?? "") ||
+        (inWorkflow ? "Workflow Agent" : "Swarm Worker");
+      const toolName = inferredAgentType === "workflow" ? "run_workflow" : inferredSwarm ? "swarm" : "invoke_subagent";
+      const running = this.isConversationRunningInDesktop(id);
       const spawnUpdate: SessionUpdate = {
         sessionUpdate: "tool_call",
         toolCallId,
-        ...(parentToolCallId ? { parentToolCallId } : {}),
+        ...(effectiveParentToolCallId ? { parentToolCallId: effectiveParentToolCallId } : {}),
         title: childTitle,
-        name: "swarm",
+        name: toolName,
         kind: "other",
         status: running ? "in_progress" : "completed",
         detail: {
           type: "subagent",
           action: "spawn",
           name: childTitle,
-          agentType: "swarm",
-          nativeSessionId: row.id,
+          agentType: inferredAgentType,
+          nativeSessionId: id,
           canCancel: true,
         },
       };
       const follow: ChildFollow = {
-        id: row.id,
+        id,
         parentToolCallId: toolCallId,
-        prefix: `${row.id.slice(0, 8)}/`,
+        prefix: `${id.slice(0, 8)}/`,
         depth: depth + 1,
         running,
       };
-      watcher.children.set(row.id, follow);
+      watcher.children.set(id, follow);
       if (collect) {
-        collect.push({ itemId: `agy:child-spawn:${row.id}`, updates: [spawnUpdate] });
+        collect.push({ itemId: `agy:child-spawn:${id}`, updates: [spawnUpdate] });
       }
-      const path = this.transcriptPathFor(row.id);
       if (path && existsSync(path)) {
         const parsed = parseAntigravityTranscript(path, 0);
         follow.tail = new TranscriptTail(path, parsed.state, parsed.endOffset);
@@ -3264,14 +3607,14 @@ export class AntigravityDriver extends AcpDriver {
       } else if (collect) {
         collect.push(this.childTurn(follow, follow.running));
       }
-      this.followDbChildren(watcher, row.id, toolCallId, follow.prefix, follow.depth, collect);
+      this.followDbChildren(watcher, id, toolCallId, follow.prefix, follow.depth, collect, follow.tail);
     }
   }
 
   /** New work from every followed sub-agent, and when each starts or stops. */
   private tickChildren(nativeId: string, watcher: DesktopWatcher): void {
     const discovered: HistoryItem[] = [];
-    this.followDbChildren(watcher, nativeId, undefined, "", 0, discovered);
+    this.followDbChildren(watcher, nativeId, undefined, "", 0, discovered, watcher.tail);
     if (discovered.length > 0) this.emitTranscriptItems(nativeId, watcher, discovered);
     for (const follow of [...watcher.children.values()]) {
       const path = this.transcriptPathFor(follow.id);
@@ -3289,7 +3632,7 @@ export class AntigravityDriver extends AcpDriver {
           // ignore unreadable sub-agent transcript
         }
       }
-      this.followDbChildren(watcher, follow.id, follow.parentToolCallId, follow.prefix, follow.depth, out);
+      this.followDbChildren(watcher, follow.id, follow.parentToolCallId, follow.prefix, follow.depth, out, follow.tail);
       const running = this.isConversationRunningInDesktop(follow.id);
       if (running !== follow.running) {
         follow.running = running;
@@ -3734,7 +4077,7 @@ export class AntigravityDriver extends AcpDriver {
     // Archiving still holds in LinkShell when the app is closed; the desktop catches up next time.
     if (!conn) return;
     await callLanguageServer(conn, "UpdateConversationAnnotations", { cascadeId: nativeId, annotations: { archived }, mergeAnnotations: true }).catch(() => {});
-    this.archivedCache = undefined;
+    this.trajectoryMetaCache = undefined;
   }
 
   override async delete(nativeId: string): Promise<void> {
@@ -3963,9 +4306,10 @@ export class AntigravityDriver extends AcpDriver {
   override async cancelSubagent(nativeId: string, childId: string): Promise<void> {
     if (!this.isDesktopSession(nativeId)) return super.cancelSubagent(nativeId, childId);
     // Only a conversation this one spawned (directly or through its sub-agents) may be stopped from here.
-    const rows = this.desktopRows();
-    let parent = rows?.get(childId)?.parent;
-    for (let depth = 0; parent && parent !== nativeId && depth < 8; depth++) parent = rows?.get(parent)?.parent;
+    let parent = this.parentOfDesktopConversation(childId);
+    for (let depth = 0; parent && parent !== nativeId && depth < 10; depth++) {
+      parent = this.parentOfDesktopConversation(parent);
+    }
     if (parent !== nativeId) throw RpcError.app("not_supported", "这个子代理不属于当前会话");
     const conn = await this.requireConnection("停止子代理");
     await callLanguageServer(conn, "CancelCascadeInvocation", { cascadeId: childId, killBackgroundTasks: false });

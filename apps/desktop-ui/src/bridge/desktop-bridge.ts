@@ -37,6 +37,7 @@ export interface LanHostEntry {
 export interface ElectronPreloadBridge {
   readonly shell: "electron";
   readonly platform: string;
+  readonly nativeViewer?: "metal" | "dxgi";
   appearance?(): string | undefined;
   visible?(): boolean;
   opaqueWindow?(): boolean;
@@ -106,6 +107,13 @@ export const DESKTOP_HOST_EVENT = "linkshell-desktop-host";
 export const DESKTOP_RESUME_EVENT = "linkshell-desktop-resume";
 export const DESKTOP_LAN_HOSTS_EVENT = "linkshell-desktop-lan-hosts";
 export const DESKTOP_SHORTCUT_CAPTURE_EVENT = "linkshell-desktop-shortcut-capture";
+
+/** Returns the native zero-copy viewer engine advertised by Electron preload ("metal" | "dxgi"), if available. */
+export function getNativeViewerEngine(): "metal" | "dxgi" | undefined {
+  if (typeof window === "undefined") return undefined;
+  const v = window.linkshellDesktop?.nativeViewer;
+  return v === "metal" || v === "dxgi" ? v : undefined;
+}
 
 function getPreloadBridge(): ElectronPreloadBridge | undefined {
   return typeof window !== "undefined" ? window.linkshellDesktop : undefined;
@@ -967,6 +975,21 @@ export async function startLanDiscovery(): Promise<LanHostEntry[]> {
     return bridge.startLanDiscovery().catch(() => []);
   }
   return desktopInvoke<LanHostEntry[]>("startLanDiscovery", {}, 5_000).catch(() => []);
+}
+
+/** Triggers an mDNS refresh without incrementing the main-process refcount lease. */
+export async function refreshLanDiscovery(): Promise<LanHostEntry[]> {
+  const bridge = getPreloadBridge();
+  if (!bridge) return [];
+  if (typeof bridge.invoke === "function") {
+    return desktopInvoke<LanHostEntry[]>("startLanDiscovery", { refreshOnly: true }, 5_000).catch(
+      () => [],
+    );
+  }
+  if (typeof bridge.getLanHosts === "function") {
+    return bridge.getLanHosts().catch(() => []);
+  }
+  return [];
 }
 
 export async function stopLanDiscovery(): Promise<void> {

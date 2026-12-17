@@ -79,7 +79,11 @@ describe("WindowsMediaEngine (native C++20 libwebrtc protocol)", () => {
       adapter: "NVIDIA GeForce RTX 4060",
       wgc: true,
     });
-    expect(spawnMock).toHaveBeenCalledWith("LinkShell.Media.exe", ["--engine"], expect.objectContaining({ windowsHide: true }));
+    expect(spawnMock).toHaveBeenCalledWith(
+      "LinkShell.Media.exe",
+      ["--engine", "--parent-pid", String(process.pid)],
+      expect.objectContaining({ windowsHide: true }),
+    );
 
     const displaysPromise = engine.displays();
     proc.reply({

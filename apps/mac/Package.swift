@@ -1,7 +1,11 @@
 // swift-tools-version:5.9
 // LinkShell.app: the Mac side of the screen. Built and signed by scripts/build-app.mjs.
 
+import Foundation
 import PackageDescription
+
+let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
+let transportLibDir = "\(packageDir)/Sources/LinkShellTransportShim/lib"
 
 let package = Package(
   name: "LinkShell",
@@ -32,8 +36,16 @@ let package = Package(
     ),
     // Fusion (experimental): declarations of CoreGraphics' virtual display SPI.
     .target(name: "LinkShellFusionShim", path: "Sources/LinkShellFusionShim"),
+    .target(
+      name: "LinkShellTransportShim",
+      path: "Sources/LinkShellTransportShim",
+      linkerSettings: [
+        .unsafeFlags(["-L", transportLibDir]),
+        .linkedLibrary("linkshell_transport"),
+      ]
+    ),
     .target(name: "LinkShellScreenShim", path: "Sources/LinkShellScreenShim", linkerSettings: [.linkedLibrary("bsm")]),
-    .target(name: "LinkShellScreen", dependencies: ["LinkShellScreenShim"], path: "Sources/LinkShellScreen"),
+    .target(name: "LinkShellScreen", dependencies: ["LinkShellScreenShim", "LinkShellTransportShim"], path: "Sources/LinkShellScreen"),
     .target(name: "LinkShellNativeShim", path: "Sources/LinkShellNativeShim"),
     .target(
       name: "LinkShellNative",

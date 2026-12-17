@@ -16,7 +16,9 @@ enum Engine {
   /// Where the engine says what the host should know (its log).
   static var report: (String) -> Void = { _ in }
 
-  static let factory: RTCPeerConnectionFactory = {
+  /// One-time libwebrtc field trials and SSL initialization, safe to call from receiver-only
+  /// processes (`--desktop-media`) without allocating an unused sender `RTCPeerConnectionFactory`.
+  private static let initialized: Void = {
     // M154 has no way to hand field trials to the factory from Objective-C: its environment is
     // made with none, which falls back to this global string (environment_factory.cc). Hence the
     // deprecated call; it has to come before anything else in the library.
@@ -36,15 +38,48 @@ enum Engine {
     }
     initFieldTrials(trials)
     RTCInitializeSSL()
+  }()
+
+  static func initialize() {
+    _ = initialized
+  }
+
+  /// Pre-generated ECDSA DTLS certificate reused across PeerConnections to avoid synchronous
+  /// key generation on the signaling thread during session startup.
+  static let certificate: RTCCertificate? = {
+    initialize()
+    return RTCCertificate.generate(withParams: ["name": "ECDSA"])
+  }()
+
+  static let factory: RTCPeerConnectionFactory = {
+    initialize()
     // VideoToolbox for H.264; the software codecs are there for a viewer without it.
     return RTCPeerConnectionFactory(encoderFactory: ScreenEncoderFactory(), decoderFactory: decoderFactory())
   }()
 
+  private static let highRateFactory: RTCPeerConnectionFactory = {
+    initialize()
+    return RTCPeerConnectionFactory(
+      encoderFactory: ScreenEncoderFactory(maximumFrameRate: Tuning.fpsRange.upperBound),
+      decoderFactory: decoderFactory()
+    )
+  }()
+
   /// Codec level must fit this session's eventual rate, without raising old receivers' level.
   static func screenFactory(maximumFrameRate: Int) -> RTCPeerConnectionFactory {
-    let standard = factory // Initialises SSL and field trials exactly once.
-    guard maximumFrameRate > Tuning.fullFps else { return standard }
+    initialize()
+    guard maximumFrameRate > Tuning.fullFps else { return factory }
+    if maximumFrameRate == Tuning.fpsRange.upperBound { return highRateFactory }
     return RTCPeerConnectionFactory(encoderFactory: ScreenEncoderFactory(maximumFrameRate: maximumFrameRate), decoderFactory: decoderFactory())
+  }
+
+  /// Warms the high-rate sender factory and ECDSA certificate off the main thread so the first
+  /// remote-desktop session skips factory thread creation, VideoToolbox probing, and DTLS keygen.
+  static func warmSender() {
+    DispatchQueue.global(qos: .userInitiated).async {
+      _ = screenFactory(maximumFrameRate: Tuning.fpsRange.upperBound)
+      _ = certificate
+    }
   }
 
   private static func decoderFactory() -> RTCVideoDecoderFactory {

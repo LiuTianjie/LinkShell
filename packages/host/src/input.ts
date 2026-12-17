@@ -59,6 +59,10 @@ export interface HelperStatus {
   video: boolean;
   /** Capture and input can be paused or changed without replacing the video connection. */
   videoReconfigure: boolean;
+  /** The helper supports direct Rust UDP transport (`native.open` / `native.answer`). */
+  nativeTransport?: boolean;
+  /** The helper supports hardware YUV 4:4:4 crisp-text encoding. */
+  chroma444?: boolean;
   /** Its video connection's input channels take held keys (`keydown` / `keyup` by W3C code) and the
    * middle button. Only there: events passed through the host stay the kinds above. */
   keys: boolean;
@@ -113,6 +117,8 @@ export interface VideoOffer {
   maxWidth?: number;
   /** "hevc": offered first, H.264 after, for a receiver that decodes it. Older apps ignore it and send H.264. */
   codec?: "hevc";
+  /** Requested chroma subsampling for native UDP sessions ("auto" | "444" | "420"). */
+  chroma?: "auto" | "444" | "420";
   /** The viewer's screen (its points, and pixels to a point): the app shows the desktop at that resolution. Older apps ignore it. */
   match?: ScreenMatch;
   /** Whether to capture and stream system audio alongside the video track. */
@@ -151,12 +157,14 @@ const videoConfigured = z.object({
 /** What a viewer answers the app's offer with, and the candidates it finds. */
 export type VideoSignal =
   | { t: "rtc.answer"; sdp: string }
-  | { t: "rtc.ice"; candidate: string; sdpMid: string | null; sdpMLineIndex: number | null };
+  | { t: "rtc.ice"; candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }
+  | { t: "native.answer"; answer: string };
 
 const line = z.string().max(64_000);
 export const videoSignal = z.discriminatedUnion("t", [
   z.object({ t: z.literal("rtc.answer"), sdp: line }),
   z.object({ t: z.literal("rtc.ice"), candidate: z.string().max(2000), sdpMid: z.string().max(64).nullable(), sdpMLineIndex: z.number().int().min(0).max(64).nullable() }),
+  z.object({ t: z.literal("native.answer"), answer: line }),
 ]);
 
 const dryRunByDefault = () => process.env.LINKSHELL_INPUT_DRY_RUN === "1";
@@ -403,6 +411,8 @@ function statusOf(message: Record<string, unknown>): HelperStatus {
     app: typeof message.app === "string" ? message.app : "",
     video: message.video === true,
     videoReconfigure: message.videoReconfigure === true,
+    ...(message.nativeTransport === true ? { nativeTransport: true } : {}),
+    ...(message.chroma444 === true ? { chroma444: true } : {}),
     keys: message.keys === true,
     preview: message.preview === true,
     ...(message.mic === true ? { mic: true } : {}),
@@ -446,6 +456,7 @@ export class HelperApp {
   private socket?: Socket;
   private opening?: Promise<Socket>;
   private status?: HelperStatus;
+  private statusAt = 0;
   private readonly routes = new Map<string, Route>();
   private readonly watchers = new Set<(status: HelperStatus) => void>();
   private readonly configuring = new Map<string, Map<number, { resolve(value: VideoConfigured): void; reject(error: Error): void }>>();
@@ -505,6 +516,7 @@ export class HelperApp {
       if (this.socket !== socket) return;
       this.socket = undefined;
       this.status = undefined;
+      this.statusAt = 0;
       for (const id of this.configuring.keys()) this.cancelConfigurations(id);
       // The app went (quit, or crashed): each viewer hears it, and the next one to ask opens it again.
       for (const route of this.routes.values()) route({ t: "gone" });
@@ -518,6 +530,7 @@ export class HelperApp {
       if (message.t === "status") {
         const before = this.status;
         this.status = statusOf(message);
+        this.statusAt = Date.now();
         for (const waiter of this.waiting.splice(0)) waiter.resolve(this.status);
         // Recording was just allowed: the process that was running before it was can't count on the
         // system letting it record. With nobody using it, it is let go; the next use opens it afresh.
@@ -532,9 +545,16 @@ export class HelperApp {
         for (const waiter of this.listing.splice(0)) waiter.resolve(displays);
       } else if (typeof message.v === "string") {
         const waiting = typeof message.requestId === "number" ? this.configuring.get(message.v)?.get(message.requestId) : undefined;
-        if (waiting && (message.t === "rtc.configured" || message.t === "rtc.configure.error")) {
-          if (message.t === "rtc.configure.error") waiting.reject(new Error("屏幕设置未能应用，请重试"));
-          else {
+        if (
+          waiting &&
+          (message.t === "rtc.configured" ||
+            message.t === "rtc.configure.error" ||
+            message.t === "native.configured" ||
+            message.t === "native.configure.error")
+        ) {
+          if (message.t === "rtc.configure.error" || message.t === "native.configure.error") {
+            waiting.reject(new Error("屏幕设置未能应用，请重试"));
+          } else {
             const result = videoConfigured.safeParse(message);
             if (result.success) waiting.resolve(result.data);
             else waiting.reject(new Error("电脑返回的屏幕设置无效，请重试"));
@@ -550,9 +570,19 @@ export class HelperApp {
     socket.write(`${JSON.stringify(message)}\n`);
   }
 
-  /** What the app may do. It says so as it connects; asked again, it looks again. */
-  async access(timeoutMs = 8000): Promise<HelperStatus> {
+  /** What the app may do. It says so as it connects; asked again, it looks again unless a fresh positive cache suffices. */
+  async access(timeoutMs = 8000, options?: { cachedMs?: number }): Promise<HelperStatus> {
     await this.link();
+    const cachedMs = options?.cachedMs ?? 0;
+    if (
+      cachedMs > 0 &&
+      this.status &&
+      this.status.recording &&
+      this.statusAt > 0 &&
+      Date.now() - this.statusAt < cachedMs
+    ) {
+      return this.status;
+    }
     const waitStatus = () =>
       new Promise<HelperStatus>((resolve, reject) => {
         const entry = {
@@ -712,6 +742,48 @@ export class HelperApp {
     this.routes.set(id, route);
     const { audio, ...rest } = offer;
     await this.write({ t: "rtc.open", v: id, ...rest, ...(audio !== undefined ? { audio } : {}) });
+  }
+
+  async offerNativeVideo(id: string, offer: Omit<VideoOffer, "iceServers">, route: Route): Promise<void> {
+    this.routes.set(id, route);
+    const { audio, ...rest } = offer;
+    await this.write({ t: "native.open", v: id, ...rest, ...(audio !== undefined ? { audio } : {}) });
+  }
+
+  configureNativeVideo(id: string, configuration: VideoConfiguration): Promise<VideoConfigured> {
+    if (!this.socket || this.socket.destroyed || !this.routes.has(id)) return Promise.reject(new Error("屏幕连接已断开"));
+    return new Promise((resolve, reject) => {
+      const requests = this.configuring.get(id) ?? new Map();
+      this.configuring.set(id, requests);
+      const finish = () => {
+        clearTimeout(timer);
+        requests.delete(configuration.requestId);
+        if (!requests.size) this.configuring.delete(id);
+      };
+      const timer = setTimeout(() => {
+        finish();
+        reject(new Error("应用屏幕设置超时，请重试"));
+      }, 15_000);
+      timer.unref();
+      requests.set(configuration.requestId, {
+        resolve: (value: VideoConfigured) => { finish(); resolve(value); },
+        reject: (error: Error) => { finish(); reject(error); },
+      });
+      try { this.socket!.write(`${JSON.stringify({ t: "native.configure", v: id, ...configuration })}\n`); }
+      catch (error) { finish(); reject(error); }
+    });
+  }
+
+  setNativeAudio(id: string, enabled: boolean): void {
+    if (this.socket && !this.socket.destroyed && this.routes.has(id)) {
+      this.socket.write(`${JSON.stringify({ t: "native.audio", v: id, enabled })}\n`);
+    }
+  }
+
+  endNativeVideo(id: string): void {
+    this.cancelConfigurations(id);
+    if (!this.routes.delete(id)) return;
+    if (this.socket && !this.socket.destroyed) this.socket.write(`${JSON.stringify({ t: "native.close", v: id })}\n`);
   }
 
   async preview(id: string, target: { bundleId: string; title?: string; app?: boolean }, route: Route): Promise<void> {
