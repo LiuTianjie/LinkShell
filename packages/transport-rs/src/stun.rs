@@ -415,7 +415,7 @@ pub fn predict_symmetric_stride_ports(first: SocketAddr, second: SocketAddr) -> 
 pub struct DualStunResult {
     pub reflexive: SocketAddr,
     pub predicted: Vec<SocketAddr>,
-    pub all_v4_complete: bool,
+    pub all_complete: bool,
 }
 
 /// Tracks up to 2 IPv4 STUN probes (for linear-stride symmetric NAT detection) and
@@ -427,6 +427,7 @@ pub struct DualStunTracker {
     v4_samples: [Option<(SocketAddr, SocketAddr)>; 2],
     v6_samples: [Option<SocketAddr>; 2],
     expected_v4_probes: usize,
+    expected_v6_probes: usize,
     predicted_emitted: bool,
 }
 
@@ -437,18 +438,26 @@ impl DualStunTracker {
             v6_tx_ids: [generate_transaction_id(), generate_transaction_id()],
             v4_samples: [None, None],
             v6_samples: [None, None],
-            expected_v4_probes: expected_v4_probes.clamp(1, 2),
+            expected_v4_probes: expected_v4_probes.min(2),
+            expected_v6_probes: 0,
             predicted_emitted: false,
         }
     }
 
-    pub fn set_expected_v4_probes(&mut self, count: usize) {
-        self.expected_v4_probes = count.clamp(1, 2);
+    pub fn set_expected_probes(&mut self, v4_count: usize, v6_count: usize) {
+        self.expected_v4_probes = v4_count.min(2);
+        self.expected_v6_probes = v6_count.min(2);
     }
 
-    pub fn is_v4_complete(&self) -> bool {
-        let got = self.v4_samples.iter().filter(|s| s.is_some()).count();
-        got >= self.expected_v4_probes
+    pub fn is_complete(&self) -> bool {
+        if self.expected_v4_probes > 0 {
+            let v4_got = self.v4_samples.iter().filter(|s| s.is_some()).count();
+            v4_got >= self.expected_v4_probes
+        } else if self.expected_v6_probes > 0 {
+            self.v6_samples.iter().any(|s| s.is_some())
+        } else {
+            true
+        }
     }
 
     pub fn on_response(&mut self, from_server: SocketAddr, raw: &[u8]) -> Option<DualStunResult> {
@@ -469,7 +478,7 @@ impl DualStunTracker {
                 return Some(DualStunResult {
                     reflexive,
                     predicted,
-                    all_v4_complete: self.is_v4_complete(),
+                    all_complete: self.is_complete(),
                 });
             }
         }
@@ -479,7 +488,7 @@ impl DualStunTracker {
                 return Some(DualStunResult {
                     reflexive,
                     predicted: Vec::new(),
-                    all_v4_complete: self.is_v4_complete(),
+                    all_complete: self.is_complete(),
                 });
             }
         }
@@ -663,7 +672,7 @@ mod tests {
         let res0 = tracker
             .on_response("198.51.100.1:3478".parse().unwrap(), &r0)
             .unwrap();
-        assert!(!res0.all_v4_complete);
+        assert!(!res0.all_complete);
         assert!(res0.predicted.is_empty());
 
         let r1 = build_xor_mapped_response(
@@ -673,8 +682,20 @@ mod tests {
         let res1 = tracker
             .on_response("198.51.100.2:19302".parse().unwrap(), &r1)
             .unwrap();
-        assert!(res1.all_v4_complete);
+        assert!(res1.all_complete);
         assert_eq!(res1.predicted.len(), 12);
         assert_eq!(res1.predicted[0], "203.0.113.55:45004".parse().unwrap());
+
+        // IPv6-only STUN completes on first v6 response without burning full 200ms budget.
+        let mut v6_only = DualStunTracker::new(0);
+        v6_only.set_expected_probes(0, 1);
+        let r6 = build_xor_mapped_response(
+            &v6_only.v6_tx_ids[0],
+            "[2001:4860:4860::8888]:41234".parse().unwrap(),
+        );
+        let res6 = v6_only
+            .on_response("[2001:4860:4860::1]:3478".parse().unwrap(), &r6)
+            .unwrap();
+        assert!(res6.all_complete);
     }
 }

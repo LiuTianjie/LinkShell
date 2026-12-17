@@ -162,6 +162,52 @@ fn format_socket_addr(addr: SocketAddr) -> String {
     }
 }
 
+/// Formats an endpoint entry for `NativeOfferTicket` / `NativeAnswerTicket`:
+/// - Direct LAN / Direct WAN / Global IPv6 / Tailscale: plain `"ip:port"` or `"[ipv6]:port"`
+/// - TURN relayed: `"turn:<addr>"` (legacy v0.10.153 peers safely ignore non-SocketAddr strings;
+///   v2 peers preserve Tier 4 `remote_relayed = true`, 380ms head-start, `turn_max_kbps`, and `1140B` PMTU)
+/// - Dual-STUN predicted port: `"pred:<addr>"` (v2 peers preserve `is_predicted = true` so post-connect
+///   roaming probes skip dead guesses and eviction prefers predicted over real paths).
+#[inline]
+fn format_endpoint_entry(addr: SocketAddr, relayed: bool, predicted: bool) -> String {
+    let base = format_socket_addr(addr);
+    if relayed {
+        format!("turn:{base}")
+    } else if predicted {
+        format!("pred:{base}")
+    } else {
+        base
+    }
+}
+
+/// Parses an endpoint entry from `offer.endpoints` / `answer.endpoints`, returning
+/// `(normalized_addr, remote_relayed, is_predicted)`.
+#[inline]
+fn parse_endpoint_entry(raw: &str) -> Option<(SocketAddr, bool, bool)> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("turn:") {
+        let addr = normalize_addr(rest.parse::<SocketAddr>().ok()?);
+        Some((addr, true, false))
+    } else if let Some(rest) = trimmed.strip_prefix("pred:") {
+        let addr = normalize_addr(rest.parse::<SocketAddr>().ok()?);
+        Some((addr, false, true))
+    } else {
+        let addr = normalize_addr(trimmed.parse::<SocketAddr>().ok()?);
+        Some((addr, false, false))
+    }
+}
+
+fn sort_local_endpoints(endpoints: &mut Vec<String>) {
+    endpoints.sort_by_key(|ep| {
+        parse_endpoint_entry(ep)
+            .map(|(sa, relayed, predicted)| {
+                let (lan, ts) = classify_peer_addr(sa);
+                (relayed, !lan, ts, predicted)
+            })
+            .unwrap_or((true, true, true, true))
+    });
+}
+
 #[inline]
 fn normalize_addr(addr: SocketAddr) -> SocketAddr {
     match addr {
@@ -202,15 +248,17 @@ fn is_private_lan_peer(addr: SocketAddr) -> bool {
 
 fn shares_private_lan_subnet(local_eps: &[String], remote_eps: &[String]) -> bool {
     for le in local_eps {
-        let Ok(la) = le.parse::<SocketAddr>() else { continue };
-        let la = normalize_addr(la);
-        if !is_private_lan_peer(la) {
+        let Some((la, l_rel, l_pred)) = parse_endpoint_entry(le) else {
+            continue;
+        };
+        if l_rel || l_pred || !is_private_lan_peer(la) {
             continue;
         }
         for re in remote_eps {
-            let Ok(ra) = re.parse::<SocketAddr>() else { continue };
-            let ra = normalize_addr(ra);
-            if !is_private_lan_peer(ra) {
+            let Some((ra, r_rel, r_pred)) = parse_endpoint_entry(re) else {
+                continue;
+            };
+            if r_rel || r_pred || !is_private_lan_peer(ra) {
                 continue;
             }
             match (la.ip(), ra.ip()) {
@@ -355,13 +403,14 @@ impl PathTable {
         let _ = self.add_candidate_ex(addr, false, false, false);
     }
 
+    /// Inserts or updates a candidate in `PathTable`, returning `(added_new, upgraded_to_relayed)`.
     pub fn add_candidate_ex(
         &mut self,
         addr: SocketAddr,
         via_turn: bool,
         remote_relayed: bool,
         is_predicted: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         let norm = normalize_addr(addr);
         let key = PathKey {
             addr: norm,
@@ -371,10 +420,12 @@ impl PathTable {
             if !is_predicted {
                 existing.is_predicted = false;
             }
-            if remote_relayed {
+            let mut upgraded_relayed = false;
+            if remote_relayed && !existing.remote_relayed {
                 existing.remote_relayed = true;
+                upgraded_relayed = true;
             }
-            return false;
+            return (false, upgraded_relayed);
         }
         let cand = PathEntry::new(norm, via_turn, remote_relayed, is_predicted);
         if self.entries.len() < MAX_PATHS {
@@ -397,10 +448,10 @@ impl PathTable {
             if let Some(pos) = evict_pos {
                 self.entries[pos] = cand;
             } else {
-                return false;
+                return (false, false);
             }
         } else {
-            return false;
+            return (false, false);
         }
         // Keep highest-priority candidates first for handshake fanout order:
         // LAN -> Direct WAN (IPv4/IPv6/UPnP) -> Predicted -> Tailscale -> TURN Relay.
@@ -412,7 +463,7 @@ impl PathTable {
                 e.is_predicted,
             )
         });
-        true
+        (true, false)
     }
 
     pub fn candidate_keys(&self, include_relayed: bool) -> Vec<PathKey> {
@@ -817,6 +868,10 @@ struct SharedState {
     supports_ltr: bool,
     peer_supports_v2: bool,
     local_endpoints: Vec<String>,
+    /// Set true once `sender_local_offer_json` or `receiver_connect_offer_json` has emitted the
+    /// initial ticket; pre-offer candidates are embedded directly in `local_endpoints` (tagged),
+    /// while post-offer discoveries trickle cleanly via `on_local_candidate` without racing ahead.
+    offer_or_answer_emitted: bool,
     dual_stun: Option<DualStunTracker>,
     stun_done: bool,
     turn: Option<TurnClient>,
@@ -934,19 +989,21 @@ impl SharedState {
         addr: SocketAddr,
         remote_relayed: bool,
         is_predicted: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         let norm = normalize_addr(addr);
-        let mut added = self
+        let (mut added, mut became_relayed) = self
             .paths
             .add_candidate_ex(norm, false, remote_relayed, is_predicted);
         if !is_predicted && turn::is_turn_allowed_peer_ip(norm.ip()) {
             if let Some(turn) = self.turn.as_mut() {
                 if turn.ensure_peer(norm) {
-                    added |= self.paths.add_candidate_ex(norm, true, remote_relayed, false);
+                    let (a2, r2) = self.paths.add_candidate_ex(norm, true, remote_relayed, false);
+                    added |= a2;
+                    became_relayed |= r2;
                 }
             }
         }
-        added
+        (added, became_relayed)
     }
 
     /// Applies an active-path transition (`prev_active -> new_active`), resetting CC's OWD/RTT
@@ -2210,11 +2267,14 @@ impl TransportEngine {
         let mut hostname_turn_specs = Vec::new();
         for spec in turn_specs {
             if let Ok(addr) = spec.host_port.parse::<SocketAddr>() {
-                literal_turn_servers.push(ResolvedTurnServer {
-                    addr: normalize_addr(addr),
-                    username: spec.username,
-                    credential: spec.credential,
-                });
+                let norm = normalize_addr(addr);
+                if norm.is_ipv4() || socket_is_v6 {
+                    literal_turn_servers.push(ResolvedTurnServer {
+                        addr: norm,
+                        username: spec.username,
+                        credential: spec.credential,
+                    });
+                }
             } else {
                 hostname_turn_specs.push(spec);
             }
@@ -2260,6 +2320,7 @@ impl TransportEngine {
             supports_ltr: cfg.supports_ltr,
             peer_supports_v2: false,
             local_endpoints: endpoints,
+            offer_or_answer_emitted: false,
             dual_stun,
             stun_done,
             turn: turn_client,
@@ -2401,7 +2462,7 @@ impl TransportEngine {
                         }
                         if let Ok(mut s) = s_shared.lock() {
                             if let Some(ds) = s.dual_stun.as_mut() {
-                                ds.set_expected_v4_probes(v4_targets.len().max(1));
+                                ds.set_expected_probes(v4_targets.len(), v6_targets.len());
                             }
                         }
                         if let Some(&t0) = v4_targets.first() {
@@ -2504,18 +2565,14 @@ impl TransportEngine {
                         let mut stored = false;
                         if let Ok(mut s) = m_shared.lock() {
                             if m_running.load(Ordering::SeqCst) {
-                                if !s.local_endpoints.contains(&ep) {
+                                let is_new = !s.local_endpoints.contains(&ep);
+                                if is_new {
                                     s.local_endpoints.push(ep);
-                                    s.local_endpoints.sort_by_key(|e| {
-                                        e.parse::<SocketAddr>()
-                                            .map(|sa| {
-                                                let (lan, ts) = classify_peer_addr(sa);
-                                                (!lan, ts)
-                                            })
-                                            .unwrap_or((true, true))
-                                    });
+                                    sort_local_endpoints(&mut s.local_endpoints);
                                 }
-                                s.pending_local_candidates.push_back(cand_json);
+                                if is_new && s.offer_or_answer_emitted {
+                                    s.pending_local_candidates.push_back(cand_json);
+                                }
                                 s.nat_mapping = Some(mapping);
                                 stored = true;
                             }
@@ -2619,9 +2676,9 @@ impl TransportEngine {
     pub fn add_remote_candidate_json(&self, json: &str) -> Result<(), String> {
         let (addr, relayed, predicted) = turn::parse_candidate_json_ex(json)
             .ok_or_else(|| "invalid remote candidate JSON".to_string())?;
-        {
+        let state_event = {
             let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
-            let added = s.add_remote_endpoint(addr, relayed, predicted);
+            let (added, became_relayed) = s.add_remote_endpoint(addr, relayed, predicted);
             if added && s.state == TransportState::Connecting {
                 if s.role == Role::Receiver {
                     s.last_hello_tx_us = 0;
@@ -2629,6 +2686,33 @@ impl TransportEngine {
                     s.last_punch_tx_us = 0;
                 }
             }
+            if became_relayed {
+                // Late `{"relayed":true}` arrived for an already-known/active path:
+                // immediately re-evaluate PathTable (roaming off Tier 4 if a direct/Tailscale
+                // path is already live), or if it remains active enforce `turn_max_kbps`,
+                // `TURN_SHARD_DATA_CHUNK`, and notify callbacks!
+                let now_us = s.now_us();
+                let prev_active = s.paths.active_key();
+                let switched = s.paths.select_best_key(now_us);
+                let mut ev = s.apply_path_switch(prev_active, switched, now_us);
+                if s.paths.active_entry().map(|e| e.is_relayed()).unwrap_or(false) {
+                    s.sync_cc_active_path();
+                    let _ = s.drop_oversized_shards(TURN_SHARD_DATA_CHUNK, now_us);
+                    if s.state == TransportState::Connected && ev.is_none() {
+                        ev = Some((
+                            TransportState::Connected,
+                            s.cc.rtt_us(),
+                            s.cc.is_lan(),
+                        ));
+                    }
+                }
+                ev
+            } else {
+                None
+            }
+        };
+        if let Some((st, rtt, is_lan)) = state_event {
+            self.callbacks.on_state_changed(st, rtt, is_lan);
         }
         self.wake_io();
         Ok(())
@@ -2644,8 +2728,8 @@ impl TransportEngine {
             .ok()
             .map(|s| {
                 s.local_endpoints.iter().any(|e| {
-                    e.parse::<SocketAddr>()
-                        .map(is_private_lan_peer)
+                    parse_endpoint_entry(e)
+                        .map(|(sa, rel, pred)| !rel && !pred && is_private_lan_peer(sa))
                         .unwrap_or(false)
                 })
             })
@@ -2654,10 +2738,12 @@ impl TransportEngine {
         if !has_private_lan {
             self.wait_for_turn_briefly(300);
         }
-        let s = self.shared.lock().map_err(|_| "lock poisoned")?;
+        let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
         if s.role != Role::Sender {
             return Err("not a sender".to_string());
         }
+        s.offer_or_answer_emitted = true;
+        sort_local_endpoints(&mut s.local_endpoints);
         let ts = unix_ms();
         let msg = offer_sign_message(
             s.session_id,
@@ -2712,8 +2798,8 @@ impl TransportEngine {
             s.remote_eph_pub = Some(answer.ephemeral_key);
             s.ltr.supports_ltr = s.supports_ltr && answer.supports_ltr;
             for ep in &answer.endpoints {
-                if let Ok(addr) = ep.parse::<SocketAddr>() {
-                    s.add_remote_endpoint(addr, false, false);
+                if let Some((addr, relayed, predicted)) = parse_endpoint_entry(ep) {
+                    s.add_remote_endpoint(addr, relayed, predicted);
                 }
             }
             if s.cipher.is_none() {
@@ -2762,8 +2848,8 @@ impl TransportEngine {
         // <=35ms when offer advertises any private LAN, <=200ms on pure WAN/Tailscale), and NEVER
         // block on TURN when private-LAN candidates exist!
         let offer_has_lan = offer.endpoints.iter().any(|e| {
-            e.parse::<SocketAddr>()
-                .map(is_private_lan_peer)
+            parse_endpoint_entry(e)
+                .map(|(sa, rel, pred)| !rel && !pred && is_private_lan_peer(sa))
                 .unwrap_or(false)
         });
         let same_lan_subnet = self
@@ -2812,13 +2898,15 @@ impl TransportEngine {
             s.cipher = Some(PacketCipher::new(offer.session_id, &mat));
             s.paths = PathTable::default();
             for ep in &offer.endpoints {
-                if let Ok(addr) = ep.parse::<SocketAddr>() {
-                    s.add_remote_endpoint(addr, false, false);
+                if let Some((addr, relayed, predicted)) = parse_endpoint_entry(ep) {
+                    s.add_remote_endpoint(addr, relayed, predicted);
                 }
             }
             if s.paths.candidate_keys(true).is_empty() {
                 return Err("no parseable sender endpoints".to_string());
             }
+            s.offer_or_answer_emitted = true;
+            sort_local_endpoints(&mut s.local_endpoints);
 
             let now_us = s.now_us();
             let hello = build_hello_datagram(
@@ -3580,12 +3668,16 @@ fn io_loop(
 
                     // 1a. RFC 5766 TURN demux FIRST — strictly gated on `turn.matches_server(from)`
                     // so `LSU2` ('L' = 0x4C, top bits 0b01) from direct peers can NEVER collide with
-                    // `ChannelData` (`0x4000..=0x7FFF`).
-                    let is_from_turn_server = shared
-                        .lock()
-                        .ok()
-                        .and_then(|s| s.turn.as_ref().map(|t| t.matches_server(from)))
-                        .unwrap_or(false);
+                    // `ChannelData` (`0x4000..=0x7FFF`). Let STUN Binding Responses (`0x0101`) fall
+                    // through to step 1b when coturn serves STUN and TURN on the same `ip:3478`!
+                    let is_stun_binding_resp = stun::is_stun_packet(raw)
+                        && u16::from_be_bytes([raw[0], raw[1]]) == stun::STUN_BINDING_RESPONSE;
+                    let is_from_turn_server = !is_stun_binding_resp
+                        && shared
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.turn.as_ref().map(|t| t.matches_server(from)))
+                            .unwrap_or(false);
                     if is_from_turn_server {
                         let mut signal_turn = false;
                         let mut turn_outbound = Vec::new();
@@ -3604,18 +3696,28 @@ fn io_loop(
                                     relayed_addr,
                                     mapped_addr,
                                 }) => {
-                                    let ep = format_socket_addr(relayed_addr);
-                                    if !s.local_endpoints.contains(&ep) {
+                                    let ep = format_endpoint_entry(relayed_addr, true, false);
+                                    let is_new_relay = !s.local_endpoints.contains(&ep);
+                                    if is_new_relay {
                                         s.local_endpoints.push(ep);
+                                        sort_local_endpoints(&mut s.local_endpoints);
                                     }
-                                    turn_local_cands
-                                        .push(turn::format_local_candidate_json(relayed_addr, true));
+                                    if is_new_relay && s.offer_or_answer_emitted {
+                                        turn_local_cands.push(turn::format_local_candidate_json(
+                                            relayed_addr,
+                                            true,
+                                        ));
+                                    }
                                     if let Some(mapped) = mapped_addr {
-                                        let mep = format_socket_addr(mapped);
+                                        let mep = format_endpoint_entry(mapped, false, false);
                                         if !s.local_endpoints.contains(&mep) {
                                             s.local_endpoints.push(mep);
-                                            turn_local_cands
-                                                .push(turn::format_local_candidate_json(mapped, false));
+                                            sort_local_endpoints(&mut s.local_endpoints);
+                                            if s.offer_or_answer_emitted {
+                                                turn_local_cands.push(
+                                                    turn::format_local_candidate_json(mapped, false),
+                                                );
+                                            }
                                         }
                                     }
                                     signal_turn = true;
@@ -3666,23 +3768,31 @@ fn io_loop(
                                 .and_then(|ds| ds.on_response(from, payload_slice))
                             {
                                 let norm = normalize_addr(res.reflexive);
-                                let ep = format_socket_addr(norm);
+                                let ep = format_endpoint_entry(norm, false, false);
                                 if !s.local_endpoints.contains(&ep) {
                                     s.local_endpoints.push(ep);
-                                    stun_local_cands
-                                        .push(turn::format_local_candidate_json(norm, false));
+                                    sort_local_endpoints(&mut s.local_endpoints);
+                                    if s.offer_or_answer_emitted {
+                                        stun_local_cands
+                                            .push(turn::format_local_candidate_json(norm, false));
+                                    }
                                 }
                                 for pred in res.predicted {
                                     let pnorm = normalize_addr(pred);
-                                    let pep = format_socket_addr(pnorm);
+                                    let pep = format_endpoint_entry(pnorm, false, true);
                                     if !s.local_endpoints.contains(&pep) {
                                         s.local_endpoints.push(pep);
-                                        stun_local_cands.push(
-                                            turn::format_local_candidate_json_ex(pnorm, false, true),
-                                        );
+                                        if s.offer_or_answer_emitted {
+                                            stun_local_cands.push(
+                                                turn::format_local_candidate_json_ex(
+                                                    pnorm, false, true,
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
-                                if res.all_v4_complete {
+                                sort_local_endpoints(&mut s.local_endpoints);
+                                if res.all_complete {
                                     s.stun_done = true;
                                     signal_stun = true;
                                 }
@@ -4187,12 +4297,15 @@ fn io_loop(
                                                 && s.state == TransportState::Connecting
                                             {
                                                 // Sender hole-punch reached us through NAT: register reflexive path.
-                                                if s.paths.add_candidate_ex(
-                                                    rx_key.addr,
-                                                    rx_key.via_turn,
-                                                    rx_key.via_turn,
-                                                    false,
-                                                ) {
+                                                if s.paths
+                                                    .add_candidate_ex(
+                                                        rx_key.addr,
+                                                        rx_key.via_turn,
+                                                        rx_key.via_turn,
+                                                        false,
+                                                    )
+                                                    .0
+                                                {
                                                     s.last_hello_tx_us = 0;
                                                 }
                                             }
@@ -8516,6 +8629,16 @@ mod tests {
                     }
 
                     match msg_type {
+                        stun::STUN_BINDING_REQUEST => {
+                            let resp = stun::build_xor_mapped_response(
+                                &tx_id,
+                                SocketAddr::new(
+                                    IpAddr::V4(Ipv4Addr::new(203, 0, 113, 222)),
+                                    from.port(),
+                                ),
+                            );
+                            let _ = sock.send_to(&resp, from);
+                        }
                         turn::TURN_ALLOCATE_REQUEST => {
                             if !turn::verify_message_integrity(pkt, &key)
                                 || attrs.nonce.as_deref() != Some(NONCE_V1)
@@ -8841,30 +8964,36 @@ mod tests {
             )
             .unwrap();
 
+            let t_offer = Instant::now();
             let offer = sender.sender_local_offer_json().unwrap();
             let answer = receiver.receiver_connect_offer_json(&offer).unwrap();
             sender.sender_accept_answer_json(&answer).unwrap();
 
-            // Wait for both sides to emit local relayed candidates via `on_local_candidate`,
-            // then trickle them across via `add_remote_candidate_json` (exact Phase 6 signaling contract!).
-            let wait_cands = Instant::now();
-            while sender_cb.local_candidates.lock().unwrap().is_empty()
-                || recv_cb.local_candidates.lock().unwrap().is_empty()
-            {
-                assert!(
-                    wait_cands.elapsed() < Duration::from_secs(2),
-                    "TURN local candidates did not arrive"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
-            for c in sender_cb.local_candidates.lock().unwrap().iter() {
-                receiver.add_remote_candidate_json(c).unwrap();
-            }
-            for c in recv_cb.local_candidates.lock().unwrap().iter() {
-                sender.add_remote_candidate_json(c).unwrap();
-            }
+            // Pre-offer TURN allocations MUST be embedded as tagged `"turn:<addr>"` entries inside
+            // `offer`/`answer` with ZERO premature `on_local_candidate` callbacks racing ahead!
+            let parsed_offer = NativeOfferTicket::from_json(&offer).unwrap();
+            let parsed_answer = NativeAnswerTicket::from_json(&answer).unwrap();
+            assert!(
+                parsed_offer.endpoints.iter().any(|e| e.starts_with("turn:")),
+                "offer.endpoints must carry tagged turn:<addr> (got {:?})",
+                parsed_offer.endpoints
+            );
+            assert!(
+                parsed_answer.endpoints.iter().any(|e| e.starts_with("turn:")),
+                "answer.endpoints must carry tagged turn:<addr> (got {:?})",
+                parsed_answer.endpoints
+            );
+            assert!(
+                sender_cb.local_candidates.lock().unwrap().is_empty(),
+                "pre-offer candidates must not fire premature on_local_candidate before offer"
+            );
+            assert!(
+                recv_cb.local_candidates.lock().unwrap().is_empty(),
+                "pre-answer candidates must not fire premature on_local_candidate before answer"
+            );
 
-            // Wait for full encrypted 3-way handshake through Mock Coturn.
+            // Wait for full encrypted 3-way handshake through Mock Coturn PURELY from tagged
+            // `offer`/`answer` endpoints (no manual trickle!). Verify 380ms direct head-start!
             let wait_conn = Instant::now();
             while !(sender_cb.connected.load(Ordering::SeqCst)
                 && recv_cb.connected.load(Ordering::SeqCst))
@@ -8875,6 +9004,11 @@ mod tests {
                 );
                 thread::sleep(Duration::from_millis(10));
             }
+            let elapsed_ms = t_offer.elapsed().as_millis();
+            assert!(
+                elapsed_ms >= 340,
+                "tagged turn: endpoint in offer must honor 380ms direct-first head-start (connected in {elapsed_ms}ms)"
+            );
 
             // Verify relay telemetry, TURN MTU chunking, bitrate cap, 401 + 438 + ChannelBind!
             let s_stats = sender.stats().unwrap();
@@ -9048,13 +9182,7 @@ mod tests {
         let answer = receiver.receiver_connect_offer_json(&offer).unwrap();
         sender.sender_accept_answer_json(&answer).unwrap();
 
-        let wait_cands = Instant::now();
-        while sender_cb.local_candidates.lock().unwrap().is_empty()
-            || recv_cb.local_candidates.lock().unwrap().is_empty()
-        {
-            assert!(wait_cands.elapsed() < Duration::from_secs(2));
-            thread::sleep(Duration::from_millis(5));
-        }
+        // Forward any late post-offer trickled candidates if emitted.
         for c in sender_cb.local_candidates.lock().unwrap().iter() {
             receiver.add_remote_candidate_json(c).unwrap();
         }
@@ -9161,23 +9289,24 @@ mod tests {
         assert!(offer.endpoints.contains(&"203.0.113.44:42000".to_string()));
         assert!(offer.endpoints.contains(&"203.0.113.44:42002".to_string()));
         assert!(
-            offer.endpoints.contains(&"203.0.113.44:42004".to_string()),
-            "dual-STUN +2 stride must predict port 42004 in offer: {:?}",
+            offer.endpoints.contains(&"pred:203.0.113.44:42004".to_string()),
+            "dual-STUN +2 stride must embed tagged pred:203.0.113.44:42004 in offer: {:?}",
             offer.endpoints
         );
 
-        let predicted_cands: Vec<String> = sender_cb
-            .local_candidates
-            .lock()
-            .unwrap()
+        let predicted_eps: Vec<&String> = offer
+            .endpoints
             .iter()
-            .filter(|c| c.contains("\"predicted\":true"))
-            .cloned()
+            .filter(|e| e.starts_with("pred:"))
             .collect();
         assert!(
-            (10..=12).contains(&predicted_cands.len()),
-            "predicted candidates must be capped at 10..=12 (got {})",
-            predicted_cands.len()
+            (10..=12).contains(&predicted_eps.len()),
+            "predicted endpoints must be capped at 10..=12 (got {})",
+            predicted_eps.len()
+        );
+        assert!(
+            sender_cb.local_candidates.lock().unwrap().is_empty(),
+            "pre-offer STUN candidates must not fire premature on_local_candidate before offer"
         );
 
         // Verify a Receiver punches directly to a trickled `"predicted":true` candidate!
@@ -9219,6 +9348,310 @@ mod tests {
         }
         assert!(!receiver.stats().unwrap().is_relayed);
         assert!(!sender.stats().unwrap().is_relayed);
+        // Verify Receiver preserved `is_predicted = true` for `"pred:"` entries from `offer.endpoints`
+        // so post-connect `take_due_probes_keys` skips all unresponded predicted ports!
+        {
+            let mut rs = receiver.shared.lock().unwrap();
+            let probes = rs.paths.take_due_probes_keys(10_000_000);
+            assert!(
+                !probes.iter().any(|k| k.addr.ip() == IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44)) && k.addr.port() >= 42004),
+                "post-connect probes must skip unresponded pred: endpoints from offer (got {:?})",
+                probes
+            );
+        }
+    }
+
+    #[test]
+    fn post_offer_late_turn_candidates_trickle_via_callback_and_connect() {
+        // Real-world LAN-host + 5G-phone flow:
+        // Host advertises a private LAN IP (`192.168.254.254` unreachable from remote phone),
+        // so `sender_local_offer_json()` returns immediately (0ms TURN wait) BEFORE TURN allocates!
+        // When TURN finishes allocating AFTER `offer_or_answer_emitted == true`, `on_local_candidate`
+        // fires cleanly and trickling via `add_remote_candidate_json` connects over TURN!
+        let coturn = MockCoturnServer::start("1799999999:late", "late-secret", false);
+        let turn_json = coturn.turn_servers_json("1799999999:late", "late-secret");
+
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        // Start Sender with private LAN IP (triggers 0ms TURN wait in `sender_local_offer_json`),
+        // immediately emit offer BEFORE TURN Allocate finishes, then connect Receiver!
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["192.168.254.254".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 4000,
+                frame_deadline_ms: 250,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: Some(turn_json.clone()),
+                turn_max_kbps: 4_500,
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+        let offer = sender.sender_local_offer_json().unwrap();
+
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["192.168.253.253".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: recv_id,
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 4000,
+                frame_deadline_ms: 250,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: Some(turn_json),
+                turn_max_kbps: 4_500,
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+        let answer = receiver.receiver_connect_offer_json(&offer).unwrap();
+        sender.sender_accept_answer_json(&answer).unwrap();
+
+        // Both sides returned offer/answer in <10ms before TURN finished -> post-offer TURN
+        // allocation MUST fire `on_local_candidate` with `"relayed":true`!
+        let wait_trickle = Instant::now();
+        let mut s_forwarded = 0usize;
+        let mut r_forwarded = 0usize;
+        while !(sender_cb.connected.load(Ordering::SeqCst)
+            && recv_cb.connected.load(Ordering::SeqCst))
+        {
+            assert!(
+                wait_trickle.elapsed() < Duration::from_secs(3),
+                "post-offer trickled TURN handshake timed out (s_cands={s_forwarded}, r_cands={r_forwarded})"
+            );
+            {
+                let sc = sender_cb.local_candidates.lock().unwrap();
+                while s_forwarded < sc.len() {
+                    receiver.add_remote_candidate_json(&sc[s_forwarded]).unwrap();
+                    s_forwarded += 1;
+                }
+            }
+            {
+                let rc = recv_cb.local_candidates.lock().unwrap();
+                while r_forwarded < rc.len() {
+                    sender.add_remote_candidate_json(&rc[r_forwarded]).unwrap();
+                    r_forwarded += 1;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // At least one side emitted a post-offer trickled candidate, and both connected via TURN!
+        let offer_had_turn = NativeOfferTicket::from_json(&offer)
+            .unwrap()
+            .endpoints
+            .iter()
+            .any(|e| e.starts_with("turn:"));
+        let answer_had_turn = NativeAnswerTicket::from_json(&answer)
+            .unwrap()
+            .endpoints
+            .iter()
+            .any(|e| e.starts_with("turn:"));
+        if !offer_had_turn {
+            assert!(
+                s_forwarded > 0,
+                "post-offer TURN allocation on Sender must fire on_local_candidate"
+            );
+        }
+        if !answer_had_turn {
+            assert!(
+                r_forwarded > 0,
+                "post-offer TURN allocation on Receiver must fire on_local_candidate"
+            );
+        }
+        assert!(sender.stats().unwrap().is_relayed);
+        assert!(receiver.stats().unwrap().is_relayed);
+        assert!(sender.active_peer_addr().unwrap().starts_with("turn:"));
+    }
+
+    #[test]
+    fn late_relayed_candidate_on_active_path_enforces_cap_chunk_and_roams_off() {
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: sender_id,
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2500,
+                frame_deadline_ms: 150,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 4_500,
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+
+        let relay_peer: SocketAddr = "198.51.100.55:49160".parse().unwrap();
+        let direct_peer: SocketAddr = "203.0.113.88:50000".parse().unwrap();
+        {
+            let mut s = sender.shared.lock().unwrap();
+            s.state = TransportState::Connected;
+            s.peer_supports_v2 = true;
+            // Suppose a UDP packet arrived from peer's TURN relay BEFORE its `{"relayed":true}` trickle:
+            let _ = s.paths.on_rtt_key(
+                PathKey {
+                    addr: relay_peer,
+                    via_turn: false,
+                },
+                5_000,
+                100_000,
+            );
+            s.sync_cc_active_path();
+            s.cc.on_handshake_rtt(5_000, 100_000);
+            assert!(!s.paths.active_entry().unwrap().is_relayed());
+            assert_eq!(s.active_shard_data_chunk(), WAN_SHARD_DATA_CHUNK);
+            // Queue an oversized 1148B WAN shard that exceeds TURN_SHARD_DATA_CHUNK (1140B).
+            s.paced_shards.push_back(QueuedShard {
+                shard: VideoShard {
+                    meta: VideoFrameMeta {
+                        frame_id: 1,
+                        ref_frame_id: 0,
+                        ltr_token: 0,
+                        captured_us: 100_000,
+                        width: 1920,
+                        height: 1080,
+                        codec: 2,
+                        chroma: 0,
+                        flags: FRAME_FLAG_KEY,
+                        dirty_pct: 100,
+                    },
+                    frame_bytes: WAN_SHARD_DATA_CHUNK as u32,
+                    total_stripes: 1,
+                    stripe_id: 0,
+                    stripe_data_shards: 1,
+                    stripe_parity_shards: 0,
+                    shard_in_stripe: 0,
+                    shard_len: WAN_SHARD_DATA_CHUNK as u16,
+                    send_us: 100_000,
+                    prev_frame_total_stripes: 0,
+                    payload: vec![0xaa; WAN_SHARD_DATA_CHUNK],
+                },
+                deadline_us: 500_000,
+                is_parity: false,
+            });
+            s.paced_bytes = WAN_SHARD_DATA_CHUNK + 64;
+        }
+
+        // 1. Late `{"relayed":true}` trickle arrives -> immediately enforces is_relayed, 4500 kbps cap,
+        //    TURN_SHARD_DATA_CHUNK (1140B), purges oversized 1148B shards, and notifies callbacks!
+        let cand_json = format!(
+            "{{\"ip\":\"{}\",\"port\":{},\"relayed\":true}}",
+            relay_peer.ip(),
+            relay_peer.port()
+        );
+        sender.add_remote_candidate_json(&cand_json).unwrap();
+        let st = sender.stats().unwrap();
+        assert!(st.is_relayed);
+        assert!(!st.is_lan);
+        assert!(st.target_bitrate_bps <= 4_500_000);
+        assert!(sender.active_peer_addr().unwrap().starts_with("turn:"));
+        assert!(sender_cb.connected.load(Ordering::SeqCst));
+        {
+            let s = sender.shared.lock().unwrap();
+            assert_eq!(s.active_shard_data_chunk(), TURN_SHARD_DATA_CHUNK);
+            assert!(
+                s.paced_shards.is_empty(),
+                "oversized 1148B WAN shard must be purged when active path flips to TURN"
+            );
+        }
+
+        // 2. If a live direct path already existed before the late `{"relayed":true}` arrives,
+        //    `add_remote_candidate_json` immediately roams OFF Tier 4 onto the live direct path!
+        {
+            let mut s = sender.shared.lock().unwrap();
+            // Reset relay_peer to non-relayed, add a live direct peer with slightly worse RTT so relay_peer stays active.
+            s.paths = PathTable::default();
+            let now = s.now_us();
+            let _ = s.paths.on_rtt_key(
+                PathKey {
+                    addr: relay_peer,
+                    via_turn: false,
+                },
+                20_000,
+                now,
+            );
+            let _ = s.paths.on_rtt_key(
+                PathKey {
+                    addr: direct_peer,
+                    via_turn: false,
+                },
+                30_000,
+                now,
+            );
+            assert_eq!(s.paths.active_addr(), Some(relay_peer));
+        }
+        sender.add_remote_candidate_json(&cand_json).unwrap();
+        assert!(!sender.stats().unwrap().is_relayed);
+        assert_eq!(
+            sender.active_peer_addr().as_deref(),
+            Some("203.0.113.88:50000")
+        );
+    }
+
+    #[test]
+    fn colocated_stun_and_turn_on_same_port_both_succeed() {
+        let coturn = MockCoturnServer::start("1799999999:coloc", "coloc-secret", false);
+        let turn_json = coturn.turn_servers_json("1799999999:coloc", "coloc-secret");
+        let stun_csv = format!("{}:{}", coturn.addr.ip(), coturn.addr.port());
+
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["198.51.100.250".to_string()],
+                stun_servers: Some(stun_csv),
+                identity: IdentityKeys::generate(),
+                expected_peer_sign_public: None,
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2500,
+                frame_deadline_ms: 150,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: Some(turn_json),
+                turn_max_kbps: 4_500,
+            },
+            Arc::new(TestCallbacks::default()),
+        )
+        .unwrap();
+
+        let offer = NativeOfferTicket::from_json(&sender.sender_local_offer_json().unwrap()).unwrap();
+        let expected_stun = format!("203.0.113.222:{}", sender.local_port());
+        assert!(
+            offer.endpoints.contains(&expected_stun),
+            "co-located STUN 0x0101 Binding Response from TURN server port must not be swallowed (got {:?})",
+            offer.endpoints
+        );
+        assert!(
+            offer.endpoints.iter().any(|e| e.starts_with("turn:")),
+            "co-located TURN allocation must also succeed (got {:?})",
+            offer.endpoints
+        );
     }
 
     #[test]

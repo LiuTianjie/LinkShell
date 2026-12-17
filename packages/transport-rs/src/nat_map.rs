@@ -9,7 +9,7 @@
 //! phones can punch 100% direct with zero TURN cost.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,7 @@ pub struct ActiveNatMapping {
     pub gateway_addr: Option<SocketAddr>,
     pub pcp_nonce: Option<[u8; 12]>,
     pub local_ip: Option<Ipv4Addr>,
+    pub upnp_host: Option<Ipv4Addr>,
     pub upnp_control_url: Option<String>,
     pub upnp_service_type: Option<String>,
 }
@@ -64,11 +65,14 @@ impl ActiveNatMapping {
                 }
             }
             NatMapProtocol::UpnpIgd => {
-                if let (Some(ref url), Some(ref svc)) =
-                    (&self.upnp_control_url, &self.upnp_service_type)
-                {
+                if let (Some(host), Some(ref url), Some(ref svc)) = (
+                    self.upnp_host,
+                    &self.upnp_control_url,
+                    &self.upnp_service_type,
+                ) {
                     let _ = upnp_delete_port_mapping(
                         url,
+                        host,
                         svc,
                         self.external_addr.port(),
                         Duration::from_millis(350),
@@ -89,6 +93,12 @@ impl ActiveNatMapping {
             }
         }
     }
+}
+
+#[inline]
+pub fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
 }
 
 /// Returns true for globally routable IPv4 addresses (excluding private RFC1918, CGNAT `100.64/10`,
@@ -422,6 +432,7 @@ pub fn try_pcp_map(
         gateway_addr: Some(gateway),
         pcp_nonce: Some(nonce),
         local_ip: Some(local_ip),
+        upnp_host: None,
         upnp_control_url: None,
         upnp_service_type: None,
     })
@@ -513,6 +524,7 @@ pub fn try_nat_pmp_map(
         gateway_addr: Some(gateway),
         pcp_nonce: None,
         local_ip: None,
+        upnp_host: None,
         upnp_control_url: None,
         upnp_service_type: None,
     })
@@ -551,53 +563,89 @@ pub fn parse_ssdp_location(resp: &str) -> Option<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedHttpUrl {
-    host: String,
+    host: Ipv4Addr,
     port: u16,
     path: String,
 }
 
+/// Strict SSRF & CRLF-safe URL parser for UPnP IGD endpoints:
+/// - Only `http://<literal-ipv4>[:port]/<path>` (ZERO DNS resolution, rejects userinfo `@`).
+/// - Strictly rejects `\r`, `\n`, control chars (`< 0x20`, `0x7f`), and whitespace.
 fn parse_http_url(url: &str) -> Option<ParsedHttpUrl> {
+    if url.len() > 2048 {
+        return None;
+    }
+    if url
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'#')
+    {
+        return None;
+    }
     let rest = url.strip_prefix("http://")?;
     let (host_port, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let (host, port) = if let Some(colon) = host_port.rfind(':') {
+    if host_port.contains('@') || host_port.is_empty() {
+        return None;
+    }
+    let (host_str, port) = if let Some(colon) = host_port.rfind(':') {
         let p = host_port[colon + 1..].parse::<u16>().ok()?;
+        if p == 0 {
+            return None;
+        }
         (&host_port[..colon], p)
     } else {
         (host_port, 80)
     };
-    if host.is_empty() {
-        return None;
-    }
+    let host: Ipv4Addr = host_str.parse().ok()?;
     Some(ParsedHttpUrl {
-        host: host.to_string(),
+        host,
         port,
         path: path.to_string(),
     })
 }
 
-fn resolve_relative_url(base_url: &str, url_base_tag: Option<&str>, control_url: &str) -> Option<String> {
+fn resolve_relative_url(
+    base_url: &str,
+    url_base_tag: Option<&str>,
+    control_url: &str,
+    expected_host: Ipv4Addr,
+) -> Option<String> {
     let ctrl = control_url.trim();
-    if ctrl.starts_with("http://") {
-        return Some(ctrl.to_string());
+    if ctrl
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'#')
+    {
+        return None;
     }
-    let effective_base = url_base_tag
-        .map(str::trim)
-        .filter(|s| s.starts_with("http://"))
-        .unwrap_or(base_url);
-    let parsed = parse_http_url(effective_base)?;
-    let origin = format!("http://{}:{}", parsed.host, parsed.port);
-    if ctrl.starts_with('/') {
-        Some(format!("{origin}{ctrl}"))
+    let candidate = if ctrl.starts_with("http://") {
+        ctrl.to_string()
     } else {
-        let base_dir = match parsed.path.rfind('/') {
-            Some(idx) => &parsed.path[..=idx],
-            None => "/",
-        };
-        Some(format!("{origin}{base_dir}{ctrl}"))
+        let effective_base = url_base_tag
+            .map(str::trim)
+            .filter(|s| s.starts_with("http://"))
+            .unwrap_or(base_url);
+        let parsed = parse_http_url(effective_base)?;
+        if parsed.host != expected_host {
+            return None;
+        }
+        let origin = format!("http://{}:{}", parsed.host, parsed.port);
+        if ctrl.starts_with('/') {
+            format!("{origin}{ctrl}")
+        } else {
+            let base_dir = match parsed.path.rfind('/') {
+                Some(idx) => &parsed.path[..=idx],
+                None => "/",
+            };
+            format!("{origin}{base_dir}{ctrl}")
+        }
+    };
+    let final_parsed = parse_http_url(&candidate)?;
+    if final_parsed.host != expected_host {
+        return None;
     }
+    Some(candidate)
 }
 
 fn extract_xml_tag_value<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
@@ -623,13 +671,22 @@ fn extract_xml_tag_value<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     None
 }
 
-/// Parses a UPnP IGD root device XML document and returns `(service_type, resolved_control_url)`.
-pub fn parse_igd_control_url(location_url: &str, xml: &str) -> Option<(String, String)> {
+/// Parses a UPnP IGD root device XML document and returns `(service_type, resolved_control_url)`,
+/// strictly pinning both `location_url` and the resolved `controlURL` to `expected_host` (zero SSRF).
+pub fn parse_igd_control_url(
+    location_url: &str,
+    expected_host: Ipv4Addr,
+    xml: &str,
+) -> Option<(String, String)> {
     const WANTED_SERVICES: &[&str] = &[
         "urn:schemas-upnp-org:service:WANIPConnection:2",
         "urn:schemas-upnp-org:service:WANIPConnection:1",
         "urn:schemas-upnp-org:service:WANPPPConnection:1",
     ];
+    let loc_parsed = parse_http_url(location_url)?;
+    if loc_parsed.host != expected_host {
+        return None;
+    }
     let url_base = extract_xml_tag_value(xml, "URLBase");
     let lower = xml.to_ascii_lowercase();
     let mut cursor = 0usize;
@@ -653,7 +710,9 @@ pub fn parse_igd_control_url(location_url: &str, xml: &str) -> Option<(String, S
             .iter()
             .position(|&w| svc_type.eq_ignore_ascii_case(w))
         {
-            if let Some(full_url) = resolve_relative_url(location_url, url_base, ctrl) {
+            if let Some(full_url) =
+                resolve_relative_url(location_url, url_base, ctrl, expected_host)
+            {
                 let replace = best.as_ref().map(|(r, _, _)| rank < *r).unwrap_or(true);
                 if replace {
                     best = Some((rank, svc_type.to_string(), full_url));
@@ -667,16 +726,17 @@ pub fn parse_igd_control_url(location_url: &str, xml: &str) -> Option<(String, S
 
 fn http_request(
     url: &str,
+    expected_host: Ipv4Addr,
     method: &str,
     extra_headers: &[(&str, &str)],
     body: Option<&str>,
     timeout: Duration,
 ) -> Option<(u16, String)> {
     let parsed = parse_http_url(url)?;
-    let addr = (parsed.host.as_str(), parsed.port)
-        .to_socket_addrs()
-        .ok()?
-        .next()?;
+    if parsed.host != expected_host {
+        return None;
+    }
+    let addr = SocketAddr::V4(SocketAddrV4::new(parsed.host, parsed.port));
     let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
@@ -687,6 +747,9 @@ fn http_request(
         parsed.path, parsed.host, parsed.port
     );
     for (k, v) in extra_headers {
+        if v.bytes().any(|b| b == b'\r' || b == b'\n') {
+            return None;
+        }
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     if body.is_some() {
@@ -732,6 +795,7 @@ fn http_request(
 
 fn upnp_soap_call(
     control_url: &str,
+    expected_host: Ipv4Addr,
     service_type: &str,
     action: &str,
     inner_args: &str,
@@ -745,6 +809,7 @@ fn upnp_soap_call(
     let soap_action = format!("\"{service_type}#{action}\"");
     http_request(
         control_url,
+        expected_host,
         "POST",
         &[
             ("Content-Type", "text/xml; charset=\"utf-8\""),
@@ -757,11 +822,13 @@ fn upnp_soap_call(
 
 fn upnp_get_external_ip(
     control_url: &str,
+    expected_host: Ipv4Addr,
     service_type: &str,
     timeout: Duration,
 ) -> Option<Ipv4Addr> {
     let (status, body) = upnp_soap_call(
         control_url,
+        expected_host,
         service_type,
         "GetExternalIPAddress",
         "",
@@ -781,6 +848,7 @@ fn upnp_get_external_ip(
 
 fn upnp_add_port_mapping(
     control_url: &str,
+    expected_host: Ipv4Addr,
     service_type: &str,
     local_ip: Ipv4Addr,
     internal_port: u16,
@@ -800,6 +868,7 @@ fn upnp_add_port_mapping(
     );
     let Some((status, body)) = upnp_soap_call(
         control_url,
+        expected_host,
         service_type,
         "AddPortMapping",
         &args,
@@ -819,6 +888,7 @@ fn upnp_add_port_mapping(
 
 fn upnp_delete_port_mapping(
     control_url: &str,
+    expected_host: Ipv4Addr,
     service_type: &str,
     external_port: u16,
     timeout: Duration,
@@ -830,6 +900,7 @@ fn upnp_delete_port_mapping(
     );
     upnp_soap_call(
         control_url,
+        expected_host,
         service_type,
         "DeletePortMapping",
         &args,
@@ -841,22 +912,24 @@ fn upnp_delete_port_mapping(
 
 fn upnp_complete_from_location(
     location_url: &str,
+    expected_host: Ipv4Addr,
     local_ip: Ipv4Addr,
     internal_port: u16,
     lifetime_s: u32,
     http_timeout: Duration,
 ) -> Option<ActiveNatMapping> {
-    let (status, xml) = http_request(location_url, "GET", &[], None, http_timeout)?;
+    let (status, xml) = http_request(location_url, expected_host, "GET", &[], None, http_timeout)?;
     if status != 200 {
         return None;
     }
-    let (service_type, control_url) = parse_igd_control_url(location_url, &xml)?;
-    let ext_ip = upnp_get_external_ip(&control_url, &service_type, http_timeout)?;
+    let (service_type, control_url) = parse_igd_control_url(location_url, expected_host, &xml)?;
+    let ext_ip = upnp_get_external_ip(&control_url, expected_host, &service_type, http_timeout)?;
 
     let mut chosen_ext_port = internal_port;
     let mut chosen_lease = lifetime_s;
     match upnp_add_port_mapping(
         &control_url,
+        expected_host,
         &service_type,
         local_ip,
         internal_port,
@@ -870,6 +943,7 @@ fn upnp_complete_from_location(
             chosen_lease = 0;
             upnp_add_port_mapping(
                 &control_url,
+                expected_host,
                 &service_type,
                 local_ip,
                 internal_port,
@@ -884,6 +958,7 @@ fn upnp_complete_from_location(
             chosen_ext_port = internal_port.wrapping_add(17).max(1024);
             upnp_add_port_mapping(
                 &control_url,
+                expected_host,
                 &service_type,
                 local_ip,
                 internal_port,
@@ -904,6 +979,7 @@ fn upnp_complete_from_location(
         gateway_addr: None,
         pcp_nonce: None,
         local_ip: Some(local_ip),
+        upnp_host: Some(expected_host),
         upnp_control_url: Some(control_url),
         upnp_service_type: Some(service_type),
     })
@@ -918,6 +994,7 @@ pub fn try_upnp_igd_map(
     lifetime_s: u32,
     timeout: Duration,
 ) -> Option<ActiveNatMapping> {
+    let allow_loopback = ssdp_target.ip().is_loopback();
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     let _ = sock.set_read_timeout(Some(timeout.min(Duration::from_millis(500))));
     let host_hdr = format!("{}:{}", ssdp_target.ip(), ssdp_target.port());
@@ -928,16 +1005,26 @@ pub fn try_upnp_igd_map(
 
     let deadline = Instant::now() + timeout;
     let mut buf = [0u8; 2048];
-    let mut tried_locations: Vec<String> = Vec::new();
+    let mut tried_locations: Vec<(Ipv4Addr, String)> = Vec::new();
     while Instant::now() < deadline {
         match sock.recv_from(&mut buf) {
-            Ok((n, _)) => {
+            Ok((n, from)) => {
+                let IpAddr::V4(src_ip) = from.ip() else {
+                    continue;
+                };
+                let src_allowed = is_rfc1918_ipv4(src_ip) || (allow_loopback && src_ip.is_loopback());
+                if !src_allowed {
+                    continue;
+                }
                 let text = String::from_utf8_lossy(&buf[..n]);
                 if let Some(loc) = parse_ssdp_location(&text) {
-                    if !tried_locations.contains(&loc) {
-                        tried_locations.push(loc.clone());
+                    if parse_http_url(&loc).map(|p| p.host == src_ip).unwrap_or(false)
+                        && !tried_locations.iter().any(|(ip, u)| *ip == src_ip && u == &loc)
+                    {
+                        tried_locations.push((src_ip, loc.clone()));
                         if let Some(mapping) = upnp_complete_from_location(
                             &loc,
+                            src_ip,
                             local_ip,
                             internal_port,
                             lifetime_s,
@@ -1004,7 +1091,7 @@ pub fn discover_and_map_port(internal_port: u16, lifetime_s: u32) -> Option<Acti
     let deadline = started + Duration::from_millis(900);
     let mut nat_pmp_ext_sent = false;
     let mut nat_pmp_ext_ip: Option<Ipv4Addr> = None;
-    let mut ssdp_locations: Vec<String> = Vec::new();
+    let mut ssdp_locations: Vec<(Ipv4Addr, String)> = Vec::new();
     let mut buf = [0u8; 2048];
 
     while Instant::now() < deadline {
@@ -1030,6 +1117,7 @@ pub fn discover_and_map_port(internal_port: u16, lifetime_s: u32) -> Option<Acti
                         gateway_addr: Some(gw),
                         pcp_nonce: Some(pcp_nonce),
                         local_ip: Some(local_ip),
+                        upnp_host: None,
                         upnp_control_url: None,
                         upnp_service_type: None,
                     });
@@ -1057,6 +1145,7 @@ pub fn discover_and_map_port(internal_port: u16, lifetime_s: u32) -> Option<Acti
                         gateway_addr: Some(gw),
                         pcp_nonce: None,
                         local_ip: None,
+                        upnp_host: None,
                         upnp_control_url: None,
                         upnp_service_type: None,
                     });
@@ -1064,22 +1153,32 @@ pub fn discover_and_map_port(internal_port: u16, lifetime_s: u32) -> Option<Acti
             }
         }
 
-        // 2. Collect UPnP IGD SSDP locations concurrently; complete SOAP once PCP/NAT-PMP had 45ms.
+        // 2. Collect UPnP IGD SSDP locations concurrently (strictly RFC1918 responder pinned!);
+        //    complete SOAP once PCP/NAT-PMP had 45ms.
         if let Some(ref sock) = ssdp_sock {
-            while let Ok((n, _)) = sock.recv_from(&mut buf) {
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                let IpAddr::V4(src_ip) = from.ip() else {
+                    continue;
+                };
+                if !is_rfc1918_ipv4(src_ip) {
+                    continue;
+                }
                 let text = String::from_utf8_lossy(&buf[..n]);
                 if let Some(loc) = parse_ssdp_location(&text) {
-                    if !ssdp_locations.contains(&loc) {
-                        ssdp_locations.push(loc);
+                    if parse_http_url(&loc).map(|p| p.host == src_ip).unwrap_or(false)
+                        && !ssdp_locations.iter().any(|(ip, u)| *ip == src_ip && u == &loc)
+                    {
+                        ssdp_locations.push((src_ip, loc));
                     }
                 }
             }
         }
         if !ssdp_locations.is_empty() && started.elapsed() >= Duration::from_millis(45) {
             let locs = std::mem::take(&mut ssdp_locations);
-            for loc in locs {
+            for (src_ip, loc) in locs {
                 if let Some(mapping) = upnp_complete_from_location(
                     &loc,
+                    src_ip,
                     local_ip,
                     internal_port,
                     lifetime_s,
@@ -1333,7 +1432,12 @@ mod tests {
             <service><serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType><controlURL>/ppp</controlURL></service>\
             <service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType><controlURL>ctl/ip2</controlURL></service>\
             </serviceList></device></root>";
-        let (svc, url) = parse_igd_control_url("http://192.168.1.1:5000/desc/root.xml", xml).unwrap();
+        let (svc, url) = parse_igd_control_url(
+            "http://192.168.1.1:5000/desc/root.xml",
+            Ipv4Addr::new(192, 168, 1, 1),
+            xml,
+        )
+        .unwrap();
         assert_eq!(svc, "urn:schemas-upnp-org:service:WANIPConnection:2");
         assert_eq!(url, "http://192.168.1.1:5000/ctl/ip2");
 
@@ -1342,5 +1446,44 @@ mod tests {
         assert!(!is_public_routable_ipv4(Ipv4Addr::new(192, 168, 1, 1)));
         assert!(!is_public_routable_ipv4(Ipv4Addr::new(10, 0, 0, 1)));
         assert!(is_public_routable_ipv4(Ipv4Addr::new(203, 0, 113, 1)));
+    }
+
+    #[test]
+    fn upnp_ssrf_and_crlf_injection_are_strictly_rejected() {
+        let router = Ipv4Addr::new(192, 168, 1, 1);
+
+        // 1. Reject DNS hostnames, loopback, AWS IMDS, userinfo spoofing, and CRLF/whitespace in URLs.
+        assert!(parse_http_url("http://evil.example.com:80/desc.xml").is_none());
+        assert!(parse_http_url("http://192.168.1.1@127.0.0.1:7878/admin").is_none());
+        assert!(parse_http_url("http://192.168.1.1:5000/desc.xml\r\nX-Injected: 1").is_none());
+        assert!(parse_http_url("http://192.168.1.1:5000/desc.xml HTTP/1.1").is_none());
+
+        // 2. Reject LOCATION whose host != SSDP responder IP (e.g. loopback / IMDS / other host).
+        let benign_xml = "<root><device><serviceList><service>\
+            <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>\
+            <controlURL>/ctl/IPConn</controlURL>\
+            </service></serviceList></device></root>";
+        assert!(parse_igd_control_url("http://127.0.0.1:7878/desc.xml", router, benign_xml).is_none());
+        assert!(parse_igd_control_url("http://169.254.169.254/latest/meta-data/", router, benign_xml).is_none());
+        assert!(parse_igd_control_url("http://192.168.1.99:5000/desc.xml", router, benign_xml).is_none());
+
+        // 3. Reject cross-host <URLBase> or cross-host <controlURL> inside XML.
+        let evil_base_xml = "<root><URLBase>http://127.0.0.1:7878</URLBase><device><serviceList><service>\
+            <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>\
+            <controlURL>/ctl/IPConn</controlURL>\
+            </service></serviceList></device></root>";
+        assert!(parse_igd_control_url("http://192.168.1.1:5000/desc.xml", router, evil_base_xml).is_none());
+
+        let evil_ctrl_xml = "<root><device><serviceList><service>\
+            <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>\
+            <controlURL>http://127.0.0.1:7878/shutdown</controlURL>\
+            </service></serviceList></device></root>";
+        assert!(parse_igd_control_url("http://192.168.1.1:5000/desc.xml", router, evil_ctrl_xml).is_none());
+
+        let crlf_ctrl_xml = "<root><device><serviceList><service>\
+            <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>\
+            <controlURL>/ctl/IPConn\r\nHost: 127.0.0.1</controlURL>\
+            </service></serviceList></device></root>";
+        assert!(parse_igd_control_url("http://192.168.1.1:5000/desc.xml", router, crlf_ctrl_xml).is_none());
     }
 }
