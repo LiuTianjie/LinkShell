@@ -3,18 +3,24 @@ import type { ScreenMicMode, ScreenMicStatus } from "@linkshell/wire";
 import { Text } from "@/components/fixed-text";
 import { Icon } from "@/components/icon";
 import { haptics } from "@/lib/haptics";
+import { useScreenMicLevel } from "@/lib/screen-mic-level";
 
 interface ScreenMicDockProps {
   status: ScreenMicStatus | null;
   mode: ScreenMicMode;
   talking: boolean;
-  level: number;
   bottomInset: number;
   onTalkStart: () => void;
   onTalkEnd: () => void;
   onToggleMode: () => void;
   onInstall: () => void;
   onClose: () => void;
+}
+
+/** Leaf meter dot that absorbs ~16 Hz mic level updates without re-rendering the dock or screen. */
+function LiveMicLevelDot() {
+  const level = useScreenMicLevel();
+  return <View style={[styles.dot, styles.dotLive, { transform: [{ scale: 1 + level * 0.75 }] }]} />;
 }
 
 /**
@@ -26,7 +32,6 @@ export function ScreenMicDock({
   status,
   mode,
   talking,
-  level,
   bottomInset,
   onTalkStart,
   onTalkEnd,
@@ -36,9 +41,6 @@ export function ScreenMicDock({
 }: ScreenMicDockProps) {
   const installed = status?.installed === true;
   const installing = status?.installing === true;
-  const live = installed && (mode === "handsfree" || talking);
-  const clampedLevel = Math.max(0, Math.min(1, level));
-  const dotScale = live ? 1 + clampedLevel * 0.75 : 1;
 
   return (
     <View pointerEvents="box-none" style={[styles.wrap, { bottom: Math.max(18, bottomInset + 14) }]}>
@@ -81,13 +83,7 @@ export function ScreenMicDock({
             }}
             style={[styles.mainPill, talking ? styles.livePill : styles.idlePill]}
           >
-            <View
-              style={[
-                styles.dot,
-                talking ? styles.dotLive : styles.dotIdle,
-                { transform: [{ scale: dotScale }] },
-              ]}
-            />
+            {talking ? <LiveMicLevelDot /> : <View style={[styles.dot, styles.dotIdle]} />}
             <Icon
               sf={talking ? "mic.fill" : "mic"}
               md={talking ? "mic" : "mic_none"}
@@ -100,13 +96,7 @@ export function ScreenMicDock({
           </Pressable>
         ) : (
           <View style={[styles.mainPill, styles.livePill]}>
-            <View
-              style={[
-                styles.dot,
-                styles.dotLive,
-                { transform: [{ scale: dotScale }] },
-              ]}
-            />
+            <LiveMicLevelDot />
             <Icon sf="waveform" md="graphic_eq" size={16} color="#052e16" />
             <Text style={[styles.mainText, styles.liveText]} numberOfLines={1}>
               自由麦 · 可直接说话

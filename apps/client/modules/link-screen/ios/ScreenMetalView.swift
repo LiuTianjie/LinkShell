@@ -110,7 +110,7 @@ private final class ScreenMetalRenderer {
   private let worker = ScreenRenderThread()
   private let lifecycle = ScreenShared((generation: UInt64(0), active: true))
   private let mailbox = ScreenMailbox<ScreenPicture>()
-  private let inFlight = DispatchSemaphore(value: 1)
+  private let inFlight = DispatchSemaphore(value: 2)
   private let timingLock = NSLock()
   private var gpuSeconds = 0.0005
   private var framesSinceCacheFlush = 0
@@ -137,6 +137,16 @@ private final class ScreenMetalRenderer {
     var pad2: UInt32 = 0
   }
 
+  private struct FragmentParams {
+    var range: SIMD4<Float>
+    var texSize: SIMD2<Float>
+    var invTexSize: SIMD2<Float>
+    var sharpAmount: Float
+    var sampleMode: UInt32
+    var pad0: Float = 0
+    var pad1: Float = 0
+  }
+
   init(surface: CAMetalLayer, metrics: ScreenMetrics, picture: @escaping (CGSize) -> Void, failure: @escaping (String) -> Void) {
     self.surface = surface; self.metrics = metrics; onPicture = picture; onFailure = failure
     configureMetal()
@@ -147,8 +157,9 @@ private final class ScreenMetalRenderer {
     surface.device = device
     surface.pixelFormat = .bgra8Unorm
     surface.framebufferOnly = true
-    // Double-buffered opaque swapchain enables iOS Direct-to-Display scanout without +1 frame GPU queueing.
-    surface.maximumDrawableCount = 2
+    // Triple-buffered opaque swapchain paired with 2 in-flight GPU submissions prevents
+    // nextDrawable() stalls on 120Hz ProMotion while keeping presentation latency bounded.
+    surface.maximumDrawableCount = 3
     surface.isOpaque = true
     surface.presentsWithTransaction = false
     surface.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
@@ -278,9 +289,9 @@ private final class ScreenMetalRenderer {
       return
     }
     timingLock.lock(); let cost = gpuSeconds; timingLock.unlock()
-    // CAMetalDisplayLink's targetTimestamp is the commit target while targetPresentationTimestamp is
-    // display scanout; a 0.3 ms fullscreen blit must check against expected presentation, not drop frames.
-    guard ScreenTiming.canSubmit(now: CACurrentMediaTime(), deadline: expectedPresentation ?? deadline, gpuSeconds: cost),
+    // Gate against the GPU commit deadline (targetTimestamp), not display scanout
+    // (targetPresentationTimestamp), so late submissions never miss ProMotion 120Hz VSyncs.
+    guard ScreenTiming.canSubmit(now: CACurrentMediaTime(), deadline: deadline, gpuSeconds: cost),
           inFlight.wait(timeout: .now()) == .success else { metrics.missed(); return }
     var committed = false
     defer { if !committed { inFlight.signal() } }
@@ -363,9 +374,37 @@ private final class ScreenMetalRenderer {
       encoder.setVertexBytes(&vertexParams, length: MemoryLayout<VertexParams>.stride, index: 0)
       encoder.setFragmentTexture(first, index: 0)
       encoder.setFragmentTexture(uv, index: 1)
-      let full = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-      var range = SIMD4<Float>(full ? 1 : 255.0 / 219, full ? 0 : 16.0 / 255, full ? 1 : 255.0 / 224, 0)
-      encoder.setFragmentBytes(&range, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+      if planar {
+        let full = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        let destPxW = contentRect.width * view.scale
+        let destPxH = contentRect.height * view.scale
+        let ratioX = pictureSize.width / max(1.0, destPxW)
+        let ratioY = pictureSize.height / max(1.0, destPxH)
+        let maxRatio = max(ratioX, ratioY)
+        let matched = abs(destPxW - pictureSize.width) < 0.75 && abs(destPxH - pictureSize.height) < 0.75
+        let sampleMode: UInt32
+        let sharpAmount: Float
+        if matched {
+          sampleMode = 0
+          sharpAmount = 0
+        } else if maxRatio > 2.0 {
+          sampleMode = 2
+          sharpAmount = 0.12
+        } else {
+          sampleMode = 1
+          sharpAmount = maxRatio > 1.02 ? Float(min(0.12, (maxRatio - 1.02) * 0.24)) : 0
+        }
+        let texW = Float(max(1, first.width))
+        let texH = Float(max(1, first.height))
+        var fragmentParams = FragmentParams(
+          range: SIMD4<Float>(full ? 1 : 255.0 / 219, full ? 0 : 16.0 / 255, full ? 1 : 255.0 / 224, 0),
+          texSize: SIMD2<Float>(texW, texH),
+          invTexSize: SIMD2<Float>(1.0 / texW, 1.0 / texH),
+          sharpAmount: sharpAmount,
+          sampleMode: sampleMode
+        )
+        encoder.setFragmentBytes(&fragmentParams, length: MemoryLayout<FragmentParams>.stride, index: 0)
+      }
       encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     }
     if view.showsPointer, let cursorTexture = view.cursor, let rgbaPipeline {
@@ -462,6 +501,15 @@ private final class ScreenMetalRenderer {
   #include <metal_stdlib>
   using namespace metal;
   struct VertexParams { float4 uvRect; uint rotation; uint pad0; uint pad1; uint pad2; };
+  struct FragmentParams {
+    float4 range;
+    float2 texSize;
+    float2 invTexSize;
+    float sharpAmount;
+    uint sampleMode;
+    float pad0;
+    float pad1;
+  };
   struct V { float4 position [[position]]; float2 uv; };
   vertex V screenVertex(uint i [[vertex_id]], constant VertexParams& params [[buffer(0)]]) {
     const float2 p[4] = {float2(-1,1),float2(-1,-1),float2(1,1),float2(1,-1)};
@@ -484,11 +532,89 @@ private final class ScreenMetalRenderer {
     }
     return {float4(p[i],0,1),uv};
   }
-  fragment float4 screenYUV(V v [[stage_in]], texture2d<float> y [[texture(0)]], texture2d<float> uv [[texture(1)]], constant float4& r [[buffer(0)]]) {
-    constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float l = (y.sample(s,v.uv).r-r.y)*r.x;
-    float2 c = (uv.sample(s,v.uv).rg-float2(128.0/255.0))*r.z;
-    return float4(l+1.5748*c.y,l-0.187324*c.x-0.468124*c.y,l+1.8556*c.x,1);
+  static inline float sampleLumaCatmullRom(texture2d<float> y, sampler s, float2 uv, float2 texSize, float2 invTexSize) {
+    float2 samplePos = uv * texSize;
+    float2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    float2 f = samplePos - texPos1;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+
+    float2 w0 = -0.5 * f + f2 - 0.5 * f3;
+    float2 w1 = 1.0 - 2.5 * f2 + 1.5 * f3;
+    float2 w2 = 0.5 * f + 2.0 * f2 - 1.5 * f3;
+    float2 w3 = -0.5 * f2 + 0.5 * f3;
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / w12;
+
+    float2 texPos0 = (texPos1 - 1.0) * invTexSize;
+    float2 texPos3 = (texPos1 + 2.0) * invTexSize;
+    float2 texPos12 = (texPos1 + offset12) * invTexSize;
+
+    float result = 0.0;
+    result += y.sample(s, float2(texPos0.x, texPos0.y)).r * (w0.x * w0.y);
+    result += y.sample(s, float2(texPos12.x, texPos0.y)).r * (w12.x * w0.y);
+    result += y.sample(s, float2(texPos3.x, texPos0.y)).r * (w3.x * w0.y);
+
+    result += y.sample(s, float2(texPos0.x, texPos12.y)).r * (w0.x * w12.y);
+    result += y.sample(s, float2(texPos12.x, texPos12.y)).r * (w12.x * w12.y);
+    result += y.sample(s, float2(texPos3.x, texPos12.y)).r * (w3.x * w12.y);
+
+    result += y.sample(s, float2(texPos0.x, texPos3.y)).r * (w0.x * w3.y);
+    result += y.sample(s, float2(texPos12.x, texPos3.y)).r * (w12.x * w3.y);
+    result += y.sample(s, float2(texPos3.x, texPos3.y)).r * (w3.x * w3.y);
+    return result;
+  }
+  static inline float sampleLumaLanczosDown(texture2d<float> y, sampler s, float2 uv, float2 duvX, float2 duvY) {
+    // 4-tap separable Lanczos-2 (a=2) in destination-pixel space prevents >2x downscale shimmer.
+    const float offsets[4] = {-0.75, -0.25, 0.25, 0.75};
+    const float weights[4] = {-0.0625, 0.5625, 0.5625, -0.0625};
+    float result = 0.0;
+    for (int iy = 0; iy < 4; ++iy) {
+      float row = 0.0;
+      float2 baseUV = uv + duvY * offsets[iy];
+      for (int ix = 0; ix < 4; ++ix) {
+        row += y.sample(s, baseUV + duvX * offsets[ix]).r * weights[ix];
+      }
+      result += row * weights[iy];
+    }
+    return result;
+  }
+  fragment float4 screenYUV(V v [[stage_in]], texture2d<float> y [[texture(0)]], texture2d<float> uv [[texture(1)]], constant FragmentParams& p [[buffer(0)]]) {
+    constexpr sampler sLinear(filter::linear, address::clamp_to_edge);
+    constexpr sampler sNearest(filter::nearest, address::clamp_to_edge);
+    float2 duvX = dfdx(v.uv);
+    float2 duvY = dfdy(v.uv);
+
+    float rawY;
+    if (p.sampleMode == 0u) {
+      rawY = y.sample(sNearest, v.uv).r;
+    } else if (p.sampleMode == 2u) {
+      rawY = sampleLumaLanczosDown(y, sLinear, v.uv, duvX, duvY);
+    } else {
+      rawY = sampleLumaCatmullRom(y, sLinear, v.uv, p.texSize, p.invTexSize);
+    }
+
+    float l = clamp((rawY - p.range.y) * p.range.x, 0.0, 1.0);
+    if (p.sharpAmount > 0.0) {
+      float lN = clamp((y.sample(sLinear, v.uv - duvY).r - p.range.y) * p.range.x, 0.0, 1.0);
+      float lS = clamp((y.sample(sLinear, v.uv + duvY).r - p.range.y) * p.range.x, 0.0, 1.0);
+      float lW = clamp((y.sample(sLinear, v.uv - duvX).r - p.range.y) * p.range.x, 0.0, 1.0);
+      float lE = clamp((y.sample(sLinear, v.uv + duvX).r - p.range.y) * p.range.x, 0.0, 1.0);
+      float mn = min(l, min(min(lN, lS), min(lW, lE)));
+      float mx = max(l, max(max(lN, lS), max(lW, lE)));
+      float amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
+      float w = amp * (-p.sharpAmount);
+      l = clamp((l + (lN + lS + lW + lE) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+    }
+
+    float2 c = (uv.sample(sLinear, v.uv).rg - float2(128.0 / 255.0)) * p.range.z;
+    return float4(
+      clamp(l + 1.5748 * c.y, 0.0, 1.0),
+      clamp(l - 0.187324 * c.x - 0.468124 * c.y, 0.0, 1.0),
+      clamp(l + 1.8556 * c.x, 0.0, 1.0),
+      1.0
+    );
   }
   fragment float4 screenRGBA(V v [[stage_in]], texture2d<float> t [[texture(0)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);

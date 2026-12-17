@@ -57,6 +57,7 @@ class LinkScreenView(
   private var micInstallToken: Int = 0
   private var micAvailable: Boolean = false
   private var micStatusMap: Map<String, Any>? = null
+  private var lastEmittedMicLevel: Double? = null
   private var applicationActive: Boolean = true
   private var paused: Boolean = false
   private var deferredFailure: String? = null
@@ -115,6 +116,7 @@ class LinkScreenView(
     audioAvailable = false
     micAvailable = false
     micStatusMap = null
+    lastEmittedMicLevel = null
     reloadedForBridge = false
     attachStartMs = SystemClock.elapsedRealtime()
     requestLayout()
@@ -149,6 +151,7 @@ class LinkScreenView(
   fun setMicEnabled(value: Boolean) {
     if (micEnabled == value) return
     micEnabled = value
+    if (!value) lastEmittedMicLevel = null
     syncMicToConnection()
   }
 
@@ -511,7 +514,10 @@ class LinkScreenView(
     conn.onMicLevel = { level ->
       mainHandler.post {
         if (disposed || connection !== conn || !active) return@post
-        emitState(mapOf("micLevel" to level))
+        if (lastEmittedMicLevel == level) return@post
+        lastEmittedMicLevel = level
+        val state = if (reportedPictureWidth > 0 && reportedPictureHeight > 0) "ready" else "receiving"
+        onState(mapOf("state" to state, "micLevel" to level))
       }
     }
 
@@ -602,6 +608,7 @@ class LinkScreenView(
     audioAvailable = false
     micAvailable = false
     micStatusMap = null
+    lastEmittedMicLevel = null
     firstFrameSeen = false
     lastPictureWidth = 0
     lastPictureHeight = 0

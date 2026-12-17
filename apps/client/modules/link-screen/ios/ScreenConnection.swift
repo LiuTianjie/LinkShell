@@ -245,10 +245,19 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
 
   func configure(_ message: [String: Any], maxFps: Int) {
     queue.async {
-      guard !self.closed, let configuration = self.session.configuration(message, maxFps: maxFps) else { return }
-      self.maxFps = configuration["maxFps"] as? Int ?? maxFps
-      self.pendingConfiguration = configuration
-      self.flushConfiguration()
+      guard !self.closed else { return }
+      switch self.session.prepareConfiguration(message, maxFps: maxFps) {
+      case .ignored:
+        return
+      case .alreadyApplied(let applied):
+        self.maxFps = applied["maxFps"] as? Int ?? maxFps
+        self.pendingConfiguration = nil
+        self.onMessage?(["session": applied])
+      case .send(let configuration):
+        self.maxFps = configuration["maxFps"] as? Int ?? maxFps
+        self.pendingConfiguration = configuration
+        self.flushConfiguration()
+      }
     }
   }
 

@@ -47,6 +47,11 @@ final class ScreenAudioPlayer {
   private var engineConfiguredForMic = false
   private var engineVoiceProcessing = false
   private var micTapInstalled = false
+  private var vpioDisabled = false
+  private var vpioConfigChangeTimes: [CFAbsoluteTime] = []
+  private var configuredInputFormat: AVAudioFormat?
+  private var configuredOutputFormat: AVAudioFormat?
+  private var pendingConfigRestart: DispatchWorkItem?
   private var configObserver: NSObjectProtocol?
   private var interruptionObserver: NSObjectProtocol?
   private var pendingBuffers = 0
@@ -129,11 +134,11 @@ final class ScreenAudioPlayer {
       self.playerNode?.volume = self.effectivePlaybackVolume
       if !shouldTransmit {
         self.micVAD.reset()
-        self.micEncoder?.reset()
+        self.micEncoder?.resetStreamState()
         self.onMicLevel?(0)
       }
       if enabled == wasEnabled {
-        if enabled && !self.micTapInstalled {
+        if enabled && (!self.micTapInstalled || self.engine?.isRunning != true) {
           self.requestPermissionAndStartMic()
         }
         return
@@ -142,6 +147,8 @@ final class ScreenAudioPlayer {
       if enabled {
         self.requestPermissionAndStartMic()
       } else {
+        self.vpioDisabled = false
+        self.vpioConfigChangeTimes.removeAll()
         self.teardownEngine()
         if !self.isMuted {
           _ = self.ensureStartedIfNeeded()
@@ -194,7 +201,7 @@ final class ScreenAudioPlayer {
 
   private func startMicEngineIfNeeded() {
     guard !stopped, micEnabled, outputEnabled else { return }
-    if !engineConfiguredForMic || engine == nil || !micTapInstalled {
+    if !engineConfiguredForMic || engine == nil || !micTapInstalled || engine?.isRunning != true {
       teardownEngine()
     }
     _ = ensureStartedIfNeeded()
@@ -468,30 +475,60 @@ final class ScreenAudioPlayer {
 #endif
   }
 
+  private static func sameAudioFormat(_ lhs: AVAudioFormat?, _ rhs: AVAudioFormat?) -> Bool {
+    guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+    return lhs.sampleRate == rhs.sampleRate
+      && lhs.channelCount == rhs.channelCount
+      && lhs.commonFormat == rhs.commonFormat
+      && lhs.isInterleaved == rhs.isInterleaved
+  }
+
   private func ensureStartedIfNeeded() -> Bool {
     guard outputEnabled, !stopped else { return false }
     activateSessionIfNeeded()
-    let wantVPIO = micEnabled
-    if let engine, let playerNode, engineConfiguredForMic == wantVPIO {
+    let wantMic = micEnabled
+    if let engine, let playerNode, engineConfiguredForMic == wantMic, (!wantMic || micTapInstalled) {
       if !engine.isRunning {
         do {
           try engine.start()
           if !isMuted { playerNode.play() }
         } catch {
-          return false
+          teardownEngine()
         }
       }
-      return true
+      if self.engine?.isRunning == true {
+        return true
+      }
     }
 
+    let allowVPIO = wantMic && !vpioDisabled
+    if buildAndStartEngine(wantMic: wantMic, allowVPIO: allowVPIO) {
+      return true
+    }
+    if allowVPIO {
+      // Retry once without VoiceProcessingIO so mic capture still works on devices/routes that reject VPIO.
+      vpioDisabled = true
+      vpioConfigChangeTimes.removeAll()
+      return buildAndStartEngine(wantMic: wantMic, allowVPIO: false)
+    }
+    return false
+  }
+
+  private func buildAndStartEngine(wantMic: Bool, allowVPIO: Bool) -> Bool {
     teardownEngine()
 
     let engine = AVAudioEngine()
     let playerNode = AVAudioPlayerNode()
     engine.attach(playerNode)
 
+    // Connect the playback graph BEFORE enabling VoiceProcessingIO so outputNode is initialized
+    // before VPIO configures the I/O unit — reversing this causes iOS to stop the engine and
+    // fire an infinite `.AVAudioEngineConfigurationChange` loop with zero input taps.
+    engine.connect(playerNode, to: engine.mainMixerNode, format: canonicalFormat)
+    playerNode.volume = effectivePlaybackVolume
+
     var vpioEnabled = false
-    if wantVPIO {
+    if wantMic && allowVPIO {
       do {
         try engine.inputNode.setVoiceProcessingEnabled(true)
         vpioEnabled = true
@@ -500,12 +537,9 @@ final class ScreenAudioPlayer {
       }
     }
 
-    engine.connect(playerNode, to: engine.mainMixerNode, format: canonicalFormat)
-    playerNode.volume = effectivePlaybackVolume
-
-    if wantVPIO {
+    if wantMic {
       let encoder = micEncoder ?? ScreenMicEncoder(preferOpus: true)
-      encoder.reset()
+      encoder.resetStreamState()
       encoder.onPacket = { [weak self] packet in
         self?.onMicPacket?(packet)
       }
@@ -515,7 +549,8 @@ final class ScreenAudioPlayer {
       let inputNode = engine.inputNode
       let inputFormat = inputNode.outputFormat(forBus: 0)
       if inputFormat.sampleRate > 0 && inputFormat.channelCount > 0 {
-        inputNode.installTap(onBus: 0, bufferSize: 960, format: inputFormat) { [weak self] buffer, _ in
+        // Pass `format: nil` so Bluetooth HFP / route switches never throw an NSException on format mismatch.
+        inputNode.installTap(onBus: 0, bufferSize: 960, format: nil) { [weak self] buffer, _ in
           self?.handleMicInputBuffer(buffer)
         }
         micTapInstalled = true
@@ -526,14 +561,37 @@ final class ScreenAudioPlayer {
       forName: .AVAudioEngineConfigurationChange,
       object: engine,
       queue: nil
-    ) { [weak self] _ in
+    ) { [weak self, weak engine] _ in
       self?.queue.async {
-        guard let self, !self.stopped else { return }
-        self.resetJitterBuffer()
-        self.teardownEngine()
-        self.sessionActive = false
-        guard !self.isMuted || self.micEnabled else { return }
-        _ = self.ensureStartedIfNeeded()
+        guard let self, !self.stopped, let observed = engine, self.engine === observed else { return }
+        self.pendingConfigRestart?.cancel()
+        let work = DispatchWorkItem { [weak self, weak observed] in
+          guard let self, !self.stopped, let observed, self.engine === observed else { return }
+          self.pendingConfigRestart = nil
+          let currentOutput = observed.outputNode.outputFormat(forBus: 0)
+          let currentInput = self.engineConfiguredForMic ? observed.inputNode.outputFormat(forBus: 0) : nil
+          let formatsUnchanged = Self.sameAudioFormat(currentOutput, self.configuredOutputFormat)
+            && (!self.engineConfiguredForMic || (self.micTapInstalled && Self.sameAudioFormat(currentInput, self.configuredInputFormat)))
+          if observed.isRunning && formatsUnchanged {
+            return
+          }
+          if self.engineVoiceProcessing {
+            let now = CFAbsoluteTimeGetCurrent()
+            self.vpioConfigChangeTimes = self.vpioConfigChangeTimes.filter { now - $0 <= 2.0 }
+            self.vpioConfigChangeTimes.append(now)
+            if self.vpioConfigChangeTimes.count >= 2 {
+              self.vpioDisabled = true
+              self.vpioConfigChangeTimes.removeAll()
+            }
+          }
+          self.resetJitterBuffer()
+          self.teardownEngine()
+          self.sessionActive = false
+          guard !self.isMuted || self.micEnabled else { return }
+          _ = self.ensureStartedIfNeeded()
+        }
+        self.pendingConfigRestart = work
+        self.queue.asyncAfter(deadline: .now() + 0.15, execute: work)
       }
     }
 
@@ -563,8 +621,10 @@ final class ScreenAudioPlayer {
       if !isMuted { playerNode.play() }
       self.engine = engine
       self.playerNode = playerNode
-      self.engineConfiguredForMic = wantVPIO
-      self.engineVoiceProcessing = wantVPIO && vpioEnabled
+      self.engineConfiguredForMic = wantMic
+      self.engineVoiceProcessing = wantMic && vpioEnabled
+      self.configuredInputFormat = wantMic ? engine.inputNode.outputFormat(forBus: 0) : nil
+      self.configuredOutputFormat = engine.outputNode.outputFormat(forBus: 0)
       return true
     } catch {
       if micTapInstalled {
@@ -584,58 +644,84 @@ final class ScreenAudioPlayer {
     }
   }
 
-  private func handleMicInputBuffer(_ buffer: AVAudioPCMBuffer) {
-    guard buffer.frameLength > 0 else { return }
-    // Copy samples off the real-time audio render callback onto our serial audio queue.
-    let count = Int(buffer.frameLength)
-    guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return }
+  private static func copyPCMBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+    guard buffer.frameLength > 0,
+          let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else {
+      return nil
+    }
     copy.frameLength = buffer.frameLength
-    if let src = buffer.floatChannelData, let dst = copy.floatChannelData {
-      for ch in 0..<Int(buffer.format.channelCount) {
-        dst[ch].update(from: src[ch], count: count)
-      }
-    } else if let src = buffer.int16ChannelData, let dst = copy.int16ChannelData {
-      for ch in 0..<Int(buffer.format.channelCount) {
-        dst[ch].update(from: src[ch], count: count)
+    // Copy via AudioBufferList so both non-interleaved and interleaved Bluetooth/USB formats are safe.
+    let srcList = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+    let dstList = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+    let bufferCount = min(srcList.count, dstList.count)
+    for idx in 0..<bufferCount {
+      guard let srcData = srcList[idx].mData, let dstData = dstList[idx].mData else { continue }
+      let byteCount = min(Int(srcList[idx].mDataByteSize), Int(dstList[idx].mDataByteSize))
+      if byteCount > 0 {
+        memcpy(dstData, srcData, byteCount)
+        dstList[idx].mDataByteSize = UInt32(byteCount)
       }
     }
+    return copy
+  }
+
+  private func evaluateMicVAD(_ copy: AVAudioPCMBuffer, now: Double, bypassVAD: Bool) -> (rms: Float, transmit: Bool) {
+    let frameLen = Int(copy.frameLength)
+    guard frameLen > 0 else { return (0, bypassVAD) }
+    let stride = copy.format.isInterleaved ? max(1, Int(copy.format.channelCount)) : 1
+    if let ch = copy.floatChannelData {
+      if stride == 1 {
+        return micVAD.evaluate(
+          samples: UnsafeBufferPointer(start: ch[0], count: frameLen),
+          nowSeconds: now,
+          bypassGate: bypassVAD
+        )
+      }
+      var floats = [Float](repeating: 0, count: frameLen)
+      for i in 0..<frameLen { floats[i] = ch[0][i * stride] }
+      return floats.withUnsafeBufferPointer {
+        micVAD.evaluate(samples: $0, nowSeconds: now, bypassGate: bypassVAD)
+      }
+    }
+    if let ch = copy.int16ChannelData {
+      var floats = [Float](repeating: 0, count: frameLen)
+      for i in 0..<frameLen { floats[i] = Float(ch[0][i * stride]) / 32768.0 }
+      return floats.withUnsafeBufferPointer {
+        micVAD.evaluate(samples: $0, nowSeconds: now, bypassGate: bypassVAD)
+      }
+    }
+    if let ch = copy.int32ChannelData {
+      var floats = [Float](repeating: 0, count: frameLen)
+      for i in 0..<frameLen { floats[i] = Float(ch[0][i * stride]) / 2147483648.0 }
+      return floats.withUnsafeBufferPointer {
+        micVAD.evaluate(samples: $0, nowSeconds: now, bypassGate: bypassVAD)
+      }
+    }
+    return (0, bypassVAD)
+  }
+
+  private func handleMicInputBuffer(_ buffer: AVAudioPCMBuffer) {
+    guard let copy = Self.copyPCMBuffer(buffer) else { return }
     queue.async { [weak self] in
       guard let self, !self.stopped, self.micEnabled else { return }
       guard self.micTransmitting else { return }
       let now = CFAbsoluteTimeGetCurrent()
       let bypassVAD = self.micMode == "ptt"
-      var shouldSend = bypassVAD
-      var rms: Float = 0
-      if let ch = copy.floatChannelData {
-        let eval = self.micVAD.evaluate(
-          samples: UnsafeBufferPointer(start: ch[0], count: Int(copy.frameLength)),
-          nowSeconds: now,
-          bypassGate: bypassVAD
-        )
-        rms = eval.rms
-        shouldSend = eval.transmit
-      } else if let ch = copy.int16ChannelData {
-        let frameLen = Int(copy.frameLength)
-        var floats = [Float](repeating: 0, count: frameLen)
-        for i in 0..<frameLen { floats[i] = Float(ch[0][i]) / 32768.0 }
-        let eval = floats.withUnsafeBufferPointer {
-          self.micVAD.evaluate(samples: $0, nowSeconds: now, bypassGate: bypassVAD)
-        }
-        rms = eval.rms
-        shouldSend = eval.transmit
-      }
+      let eval = self.evaluateMicVAD(copy, now: now, bypassVAD: bypassVAD)
       if now - self.lastMicLevelAt >= 0.06 {
         self.lastMicLevelAt = now
-        let normalized = min(1.0, Double(rms) * 8.0)
-        self.onMicLevel?(shouldSend ? normalized : 0.0)
+        let normalized = min(1.0, Double(eval.rms) * 8.0)
+        self.onMicLevel?(eval.transmit ? normalized : 0.0)
       }
-      if shouldSend {
+      if eval.transmit {
         self.micEncoder?.append(pcmBuffer: copy)
       }
     }
   }
 
   private func teardownEngine() {
+    pendingConfigRestart?.cancel()
+    pendingConfigRestart = nil
     pendingLock.lock()
     playbackGeneration &+= 1
     pendingBuffers = 0
@@ -661,6 +747,8 @@ final class ScreenAudioPlayer {
     engine = nil
     engineConfiguredForMic = false
     engineVoiceProcessing = false
+    configuredInputFormat = nil
+    configuredOutputFormat = nil
   }
 
   private func flushPlayback() {
@@ -690,6 +778,8 @@ final class ScreenAudioPlayer {
     micEnabled = false
     micTransmitting = false
     downlinkDucked = false
+    vpioDisabled = false
+    vpioConfigChangeTimes.removeAll()
     micEncoder?.onPacket = nil
     micEncoder = nil
     teardownEngine()

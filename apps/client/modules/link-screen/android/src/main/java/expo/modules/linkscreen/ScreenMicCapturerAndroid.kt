@@ -38,8 +38,15 @@ internal class ScreenMicCapturerAndroid(
     private const val FRAME_SAMPLES = ScreenAudioSpec.FRAME_SAMPLES // 960 = 20ms
     private const val FRAME_BYTES = FRAME_SAMPLES * 2 // 1920 bytes mono PCM16
     private const val OPUS_BITRATE = 32_000
-    private const val VAD_THRESHOLD = 0.012
-    private const val VAD_HANGOVER_MS = 320L
+    private const val VAD_THRESHOLD = 0.005
+    private const val VAD_HANGOVER_MS = 400L
+    private const val MAX_CONSECUTIVE_EMPTY_OPUS_OUTPUTS = 10
+  }
+
+  private sealed class OpusEncodeResult {
+    data class Packets(val frames: List<ByteArray>) : OpusEncodeResult()
+    object Priming : OpusEncodeResult()
+    object Failed : OpusEncodeResult()
   }
 
   private val running = AtomicBoolean(false)
@@ -166,8 +173,13 @@ internal class ScreenMicCapturerAndroid(
       val pcmBytes = ByteArray(FRAME_BYTES)
       var vadHangoverUntil = 0L
       var lastLevelAt = 0L
-      seq = 0
-      timestampMs = 0L
+      var consecutiveEmptyOpus = 0
+      var opusInputPtsMs = 0L
+      // Preserve monotonic `seq` and `timestampMs` across capture restarts so the receiver never
+      // drops a subsequent utterance as a late duplicate.
+      if (seq > 0 || timestampMs > 0L) {
+        timestampMs += 20L
+      }
 
       while (running.get()) {
         var offset = 0
@@ -197,15 +209,34 @@ internal class ScreenMicCapturerAndroid(
 
         var sentOpus = false
         if (!opusFailed && opusEncoder != null) {
-          val encoded = encodeOpusFrame(opusEncoder, pcmBytes, timestampMs)
-          if (encoded != null) {
-            emitPacket(ScreenAudioSpec.CODEC_OPUS_MONO, encoded)
-            sentOpus = true
-          } else {
-            opusFailed = true
-            runCatching { opusEncoder?.stop() }
-            runCatching { opusEncoder?.release() }
-            opusEncoder = null
+          val ptsMs = opusInputPtsMs
+          opusInputPtsMs += 20L
+          when (val encoded = encodeOpusFrame(opusEncoder, pcmBytes, ptsMs)) {
+            is OpusEncodeResult.Packets -> {
+              consecutiveEmptyOpus = 0
+              for (frame in encoded.frames) {
+                emitPacket(ScreenAudioSpec.CODEC_OPUS_MONO, frame)
+              }
+              sentOpus = true
+            }
+            OpusEncodeResult.Priming -> {
+              consecutiveEmptyOpus += 1
+              if (consecutiveEmptyOpus > MAX_CONSECUTIVE_EMPTY_OPUS_OUTPUTS) {
+                opusFailed = true
+                runCatching { opusEncoder?.stop() }
+                runCatching { opusEncoder?.release() }
+                opusEncoder = null
+              } else {
+                // Initial MediaCodec lookahead / CODEC_CONFIG priming produces no audio payload yet.
+                sentOpus = true
+              }
+            }
+            OpusEncodeResult.Failed -> {
+              opusFailed = true
+              runCatching { opusEncoder?.stop() }
+              runCatching { opusEncoder?.release() }
+              opusEncoder = null
+            }
           }
         }
         if (!sentOpus) {
@@ -238,19 +269,20 @@ internal class ScreenMicCapturerAndroid(
     }.getOrNull()
   }
 
-  private fun encodeOpusFrame(codec: MediaCodec, pcmBytes: ByteArray, ptsMs: Long): ByteArray? {
-    return runCatching {
+  private fun encodeOpusFrame(codec: MediaCodec, pcmBytes: ByteArray, ptsMs: Long): OpusEncodeResult {
+    return try {
       val inIdx = codec.dequeueInputBuffer(5_000L)
       if (inIdx >= 0) {
-        val inBuf = codec.getInputBuffer(inIdx) ?: return@runCatching null
+        val inBuf = codec.getInputBuffer(inIdx) ?: return OpusEncodeResult.Failed
         inBuf.clear()
         inBuf.put(pcmBytes)
         codec.queueInputBuffer(inIdx, 0, pcmBytes.size, ptsMs * 1000L, 0)
       }
       val info = MediaCodec.BufferInfo()
-      var result: ByteArray? = null
+      val frames = ArrayList<ByteArray>(2)
+      var timeoutUs = 2_000L
       while (true) {
-        val outIdx = codec.dequeueOutputBuffer(info, 2_000L)
+        val outIdx = codec.dequeueOutputBuffer(info, timeoutUs)
         if (outIdx >= 0) {
           try {
             val outBuf = codec.getOutputBuffer(outIdx)
@@ -260,20 +292,22 @@ internal class ScreenMicCapturerAndroid(
               outBuf.limit(info.offset + info.size)
               val out = ByteArray(info.size)
               outBuf.get(out)
-              result = out
+              frames.add(out)
             }
           } finally {
             codec.releaseOutputBuffer(outIdx, false)
           }
-          if (result != null) break
+          timeoutUs = 0L
         } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
           continue
         } else {
           break
         }
       }
-      result
-    }.getOrNull()
+      if (frames.isNotEmpty()) OpusEncodeResult.Packets(frames) else OpusEncodeResult.Priming
+    } catch (_: Throwable) {
+      OpusEncodeResult.Failed
+    }
   }
 
   private fun emitPacket(codec: Int, payload: ByteArray) {

@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import ScreenTiming
 
@@ -88,5 +89,123 @@ final class ScreenAudioPacketTests: XCTestCase {
     XCTAssertEqual(decoded?.seq, 0)
     XCTAssertEqual(decoded?.timestampMs, 0)
     XCTAssertEqual(decoded?.payload, Data())
+  }
+
+  func testMicEncoderResetStreamStatePreservesMonotonicSeqAcrossPTTBursts() {
+    var emitted: [Data] = []
+    let encoder = ScreenMicEncoder(preferOpus: true) { emitted.append($0) }
+    let tone = (0..<(ScreenAudioConstants.frameSamples * 2 + 123)).map { i in
+      Float(sin(2.0 * Double.pi * 440.0 * Double(i) / Double(ScreenAudioConstants.sampleRate))) * 0.4
+    }
+    encoder.append(monoSamples: tone)
+    XCTAssertEqual(emitted.count, 2)
+    let p0 = ScreenAudioPacket.decode(emitted[0])
+    let p1 = ScreenAudioPacket.decode(emitted[1])
+    XCTAssertEqual(p0?.seq, 0)
+    XCTAssertEqual(p1?.seq, 1)
+    let tsBeforeGap = p1?.timestampMs ?? 0
+
+    // PTT release clears partial PCM FIFO and resets Opus state without zeroing `seq`.
+    encoder.resetStreamState()
+
+    let burst2 = (0..<(ScreenAudioConstants.frameSamples * 2)).map { i in
+      Float(sin(2.0 * Double.pi * 660.0 * Double(i) / Double(ScreenAudioConstants.sampleRate))) * 0.4
+    }
+    encoder.append(monoSamples: burst2)
+    XCTAssertEqual(emitted.count, 4)
+    let p2 = ScreenAudioPacket.decode(emitted[2])
+    let p3 = ScreenAudioPacket.decode(emitted[3])
+    XCTAssertEqual(p2?.seq, 2)
+    XCTAssertEqual(p3?.seq, 3)
+    XCTAssertGreaterThan(p2?.timestampMs ?? 0, tsBeforeGap)
+    XCTAssertEqual((p3?.timestampMs ?? 0) - (p2?.timestampMs ?? 0), UInt32(ScreenAudioConstants.frameMs))
+  }
+
+  func testMicVADDefaultsCaptureQuietSpeechWith400msHangover() {
+    XCTAssertEqual(ScreenMicVAD.defaultThreshold, 0.005, accuracy: 0.0001)
+    XCTAssertEqual(ScreenMicVAD.defaultHangoverSeconds, 0.40, accuracy: 0.0001)
+
+    var vad = ScreenMicVAD()
+    let roomNoise = [Float](repeating: 0.001, count: 480)
+    let quietSpeech = [Float](repeating: 0.007, count: 480)
+
+    let r0 = roomNoise.withUnsafeBufferPointer { vad.evaluate(samples: $0, nowSeconds: 1.0, bypassGate: false) }
+    XCTAssertFalse(r0.transmit)
+
+    let r1 = quietSpeech.withUnsafeBufferPointer { vad.evaluate(samples: $0, nowSeconds: 1.1, bypassGate: false) }
+    XCTAssertTrue(r1.transmit)
+
+    // Remains open across a 380ms pause inside the 400ms hangover window.
+    let r2 = roomNoise.withUnsafeBufferPointer { vad.evaluate(samples: $0, nowSeconds: 1.48, bypassGate: false) }
+    XCTAssertTrue(r2.transmit)
+
+    // Closes once 400ms hangover expires.
+    let r3 = roomNoise.withUnsafeBufferPointer { vad.evaluate(samples: $0, nowSeconds: 1.55, bypassGate: false) }
+    XCTAssertFalse(r3.transmit)
+  }
+
+  func testAudioEngineVPIOGraphOrderStartsCleanly() throws {
+    let engine = AVAudioEngine()
+    let playerNode = AVAudioPlayerNode()
+    let canonical = AVAudioFormat(
+      commonFormat: .pcmFormatFloat32,
+      sampleRate: Double(ScreenAudioConstants.sampleRate),
+      channels: AVAudioChannelCount(ScreenAudioConstants.channels),
+      interleaved: false
+    )!
+
+    engine.attach(playerNode)
+    // Connecting playback graph BEFORE setVoiceProcessingEnabled prevents configuration-change loops.
+    engine.connect(playerNode, to: engine.mainMixerNode, format: canonical)
+
+    let inputFormat = engine.inputNode.outputFormat(forBus: 0)
+    try XCTSkipUnless(inputFormat.sampleRate > 0 && inputFormat.channelCount > 0, "Audio input hardware unavailable")
+
+    do {
+      try engine.inputNode.setVoiceProcessingEnabled(true)
+    } catch {
+      throw XCTSkip("VoiceProcessingIO unavailable on this test host: \(error)")
+    }
+
+    var configChanges = 0
+    let observer = NotificationCenter.default.addObserver(
+      forName: .AVAudioEngineConfigurationChange,
+      object: engine,
+      queue: nil
+    ) { _ in
+      configChanges += 1
+    }
+    defer {
+      NotificationCenter.default.removeObserver(observer)
+      engine.inputNode.removeTap(onBus: 0)
+      playerNode.stop()
+      engine.stop()
+    }
+
+    let tapFired = expectation(description: "VPIO input tap delivers buffers")
+    tapFired.assertForOverFulfill = false
+    let encoder = ScreenMicEncoder(preferOpus: true)
+    var encodedPackets = 0
+    encoder.onPacket = { data in
+      if let packet = ScreenAudioPacket.decode(data), !packet.payload.isEmpty {
+        encodedPackets += 1
+      }
+    }
+
+    engine.inputNode.installTap(onBus: 0, bufferSize: 960, format: nil) { buffer, _ in
+      if buffer.frameLength > 0 {
+        encoder.append(pcmBuffer: buffer)
+        tapFired.fulfill()
+      }
+    }
+
+    engine.prepare()
+    try engine.start()
+    playerNode.play()
+
+    wait(for: [tapFired], timeout: 3.0)
+    XCTAssertTrue(engine.isRunning)
+    XCTAssertEqual(configChanges, 0)
+    XCTAssertGreaterThan(encodedPackets, 0)
   }
 }

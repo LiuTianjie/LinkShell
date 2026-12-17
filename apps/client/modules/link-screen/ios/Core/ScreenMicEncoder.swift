@@ -5,8 +5,8 @@ import Foundation
 /// Lightweight energy VAD with hangover used in Hands-Free mode so silent room noise
 /// does not waste bandwidth or trigger false barge-in on OpenAI Skydive.
 struct ScreenMicVAD {
-  static let defaultThreshold: Float = 0.012
-  static let defaultHangoverSeconds: Double = 0.32
+  static let defaultThreshold: Float = 0.005
+  static let defaultHangoverSeconds: Double = 0.40
 
   let threshold: Float
   let hangoverSeconds: Double
@@ -91,6 +91,21 @@ final class ScreenMicEncoder {
       mReserved: 0
     )
     return AVAudioFormat(streamDescription: &asbd)
+  }
+
+  /// Clears buffered PCM, resampler, and Opus encoder state across PTT releases or audio route
+  /// reconfigurations while keeping `seq` monotonic and advancing `timestampMs` so the receiver
+  /// never drops the next utterance as a late duplicate.
+  func resetStreamState() {
+    lock.lock()
+    fifo.removeAll(keepingCapacity: true)
+    resampler = nil
+    resamplerSourceFormat = nil
+    opusEncoder?.reset()
+    if seq > 0 || timestampMs > 0 {
+      timestampMs &+= UInt32(ScreenAudioConstants.frameMs)
+    }
+    lock.unlock()
   }
 
   func reset() {

@@ -12,6 +12,7 @@ import { nativeScreenAvailable, type ScreenState } from "../../modules/link-scre
 import { useAccount } from "./account";
 import { useClient, useConnection, useStreamPath } from "./client";
 import { forwardPort, type Forward } from "./preview";
+import { setScreenMicLevel } from "./screen-mic-level";
 import { ScreenSessionLease, ScreenSessionPauseWatchdog } from "./screen-session-lease";
 import {
   buildScreenViewerQuery,
@@ -115,7 +116,6 @@ interface ScreenSessionContextValue {
   micMode: ScreenMicMode;
   micTalking: boolean;
   micAutoSwitch: boolean;
-  micLevel: number;
   match: boolean;
   canMatch: boolean;
   attach(owner: object): void;
@@ -155,6 +155,21 @@ export function screenAppStateAction(state: AppStateStatus): "resume" | "keep" |
 const MAX_POST_LIVE_AUTO_RECONNECTS = 2;
 const LIVE_STABILITY_RESET_MS = 10_000;
 
+function sameMicStatus(a: ScreenMicStatus | null, b: ScreenMicStatus | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.supported === b.supported &&
+    a.installed === b.installed &&
+    a.installing === b.installing &&
+    a.active === b.active &&
+    a.autoSwitch === b.autoSwitch &&
+    a.deviceName === b.deviceName &&
+    a.inputClients === b.inputClients &&
+    a.error === b.error
+  );
+}
+
 const ScreenSessionContext = createContext<ScreenSessionContextValue | null>(null);
 const initialPlayback = (): ScreenPlaybackMode => nativeScreenAvailable ? "native" : "standard";
 
@@ -187,7 +202,6 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const [micMode, setMicModeState] = useState<ScreenMicMode>(loadScreenMicMode);
   const [micTalking, setMicTalkingState] = useState(false);
   const [micAutoSwitch, setMicAutoSwitchState] = useState(loadScreenMicAutoSwitch);
-  const [micLevel, setMicLevel] = useState(0);
   const [micInstallToken, setMicInstallToken] = useState(0);
   const [nativeMicAvailable, setNativeMicAvailable] = useState<boolean | undefined>(undefined);
   const [micStatus, setMicStatus] = useState<ScreenMicStatus | null>(null);
@@ -240,7 +254,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     setMicStatus(null);
     setMicEnabledState(false);
     setMicTalkingState(false);
-    setMicLevel(0);
+    setScreenMicLevel(0);
     lease.reset();
     setStageState({ generation: lease.getSnapshot().generation, stage: "connecting" });
   }, [lease, pauseWatchdog]);
@@ -269,7 +283,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
         setForeground(false);
         setMicEnabledState(false);
         setMicTalkingState(false);
-        setMicLevel(0);
+        setScreenMicLevel(0);
         sendSession(false);
       } else {
         const wasBackgroundPaused = backgroundPaused.current;
@@ -324,7 +338,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     if (current.reusable && current.resource) pauseWatchdog.wait(current.generation);
     setMicEnabledState(false);
     setMicTalkingState(false);
-    setMicLevel(0);
+    setScreenMicLevel(0);
     sendSession(false);
     owner.current = null;
     lease.deactivate(previousOwner);
@@ -383,7 +397,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       micEnabledRef.current = false;
       setMicEnabledState(false);
       setMicTalkingState(false);
-      setMicLevel(0);
+      setScreenMicLevel(0);
       syncMicToWebView(false, micAutoSwitchRef.current);
       return;
     }
@@ -426,7 +440,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
 
   const setMicTalking = useCallback((talking: boolean) => {
     setMicTalkingState(talking);
-    if (!talking) setMicLevel(0);
+    if (!talking) setScreenMicLevel(0);
   }, []);
 
   const setMicAutoSwitch = useCallback((autoSwitch: boolean) => {
@@ -586,7 +600,8 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       setAudioState(message.enabled);
       saveScreenAudio(message.enabled);
     } else if (message.type === "micStatus" && message.status && typeof message.status === "object") {
-      setMicStatus(message.status);
+      const nextStatus = message.status;
+      setMicStatus((previous) => (sameMicStatus(previous, nextStatus) ? previous : nextStatus));
     } else if (message.type === "micToggle") {
       setMicEnabled(!micEnabledRef.current);
     } else if (message.type === "micAutoSwitch" && typeof message.autoSwitch === "boolean") {
@@ -665,16 +680,17 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       setNativeMicAvailable(state.micAvailable);
     }
     if (state.micStatus && typeof state.micStatus === "object") {
-      setMicStatus(state.micStatus);
+      const nextStatus = state.micStatus;
+      setMicStatus((previous) => (sameMicStatus(previous, nextStatus) ? previous : nextStatus));
     }
     if (typeof state.micLevel === "number") {
-      setMicLevel(state.micLevel);
+      setScreenMicLevel(state.micLevel);
     }
     if (state.micPermission === "denied") {
       micEnabledRef.current = false;
       setMicEnabledState(false);
       setMicTalkingState(false);
-      setMicLevel(0);
+      setScreenMicLevel(0);
       syncMicToWebView(false, micAutoSwitchRef.current);
       promptMicPermissionSettings();
     }
@@ -702,7 +718,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     () => ({
       viewer, failure, preparing, connectStage, pictureReady, generation: snapshot.generation,
       display, mode, playback, audio, audioAvailable,
-      micEnabled, micAvailable, micStatus, micMode, micTalking, micAutoSwitch, micLevel,
+      micEnabled, micAvailable, micStatus, micMode, micTalking, micAutoSwitch,
       match, canMatch,
       attach, detach, present, inject, focus, selectDisplay,
       setAudio, toggleAudio, toggleMic, setMicEnabled, setMicMode, setMicTalking, setMicAutoSwitch, installMic,
@@ -711,7 +727,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     [
       viewer, failure, preparing, connectStage, pictureReady, snapshot.generation,
       display, mode, playback, audio, audioAvailable,
-      micEnabled, micAvailable, micStatus, micMode, micTalking, micAutoSwitch, micLevel,
+      micEnabled, micAvailable, micStatus, micMode, micTalking, micAutoSwitch,
       match, canMatch,
       attach, detach, present, inject, focus, selectDisplay,
       setAudio, toggleAudio, toggleMic, setMicEnabled, setMicMode, setMicTalking, setMicAutoSwitch, installMic,
@@ -737,7 +753,6 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
               status={micStatus}
               mode={micMode}
               talking={micTalking}
-              level={micLevel}
               bottomInset={presentation?.bottomInset ?? 0}
               onTalkStart={() => setMicTalking(true)}
               onTalkEnd={() => setMicTalking(false)}

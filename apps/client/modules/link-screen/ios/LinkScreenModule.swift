@@ -40,6 +40,7 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
   private var micInstallToken = 0
   private var micAvailable = false
   private var micStatus: [String: Any]?
+  private var lastEmittedMicLevel: Double?
   private var lastPictureSize: CGSize?
   private var applicationActive = true
   private var applicationBackgrounded = false
@@ -266,6 +267,7 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     audioAvailable = false
     micAvailable = false
     micStatus = nil
+    lastEmittedMicLevel = nil
     lastPictureSize = nil
     attachmentStarted = CACurrentMediaTime()
     attachControls()
@@ -282,6 +284,7 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
   func setMicEnabled(_ value: Bool) {
     guard micEnabled != value else { return }
     micEnabled = value
+    if !value { lastEmittedMicLevel = nil }
     syncMicToConnection()
   }
 
@@ -538,7 +541,13 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     connection.onMicLevel = { [weak self, weak connection] level in
       DispatchQueue.main.async {
         guard let self, let connection, self.connection === connection, self.active else { return }
-        self.emitReadyState(extra: ["micLevel": level])
+        // Emit only lightweight level deltas (without micStatus dict) and suppress repeated silence.
+        guard self.lastEmittedMicLevel != level else { return }
+        self.lastEmittedMicLevel = level
+        self.onState([
+          "state": self.lastPictureSize != nil ? "ready" : "receiving",
+          "micLevel": level,
+        ])
       }
     }
     connection.onMicPermissionDenied = { [weak self, weak connection] in
@@ -623,7 +632,7 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     deferredFailure = nil
     connection?.stop(); connection = nil
     supportsConfiguration = false; supportsPause = false; supportsPhysicalKeys = false
-    audioAvailable = false; micAvailable = false; micStatus = nil; lastPictureSize = nil
+    audioAvailable = false; micAvailable = false; micStatus = nil; lastEmittedMicLevel = nil; lastPictureSize = nil
     pendingMessages.removeAll(); latestStats = nil
     renderer?.stop(); renderer?.removeFromSuperview(); renderer = nil
   }

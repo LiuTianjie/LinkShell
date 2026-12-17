@@ -104,20 +104,25 @@ final class HEVCDecoder: NSObject, RTCVideoDecoder {
     let rotation = image.rotation
     let captured = image.captureTimeMs * 1_000_000
     var decoded = false
+    var outputStatus: OSStatus = noErr
     // Without the asynchronous flag the picture comes out before this returns: nothing waits
     // in a queue behind a later frame.
-    let status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { status, _, buffer, _, _ in
-      guard status == noErr, let buffer else { return }
+    let status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { blockStatus, flags, buffer, _, _ in
+      outputStatus = blockStatus
+      guard blockStatus == noErr, !flags.contains(.frameDropped), let buffer else { return }
       decoded = true
       let frame = RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: buffer), rotation: rotation, timeStampNs: captured)
       frame.timeStamp = timestamp
       callback?(frame)
     }
-    if status != noErr || !decoded {
-      // The session can be lost (e.g. backgrounding or corrupted bitstream): invalidate and
-      // require the next IDR keyframe so libwebrtc sends a PLI instead of decoding broken P-frames.
-      // Keep the last valid format/parameterSets so a subsequent IDR recovers even if parameter sets match.
-      invalidate()
+    if status != noErr || outputStatus != noErr || !decoded {
+      let failedStatus = status != noErr ? status : outputStatus
+      // Keep the VTDecompressionSession alive across transient corrupted/dropped delta frames so
+      // recovery does not trigger 20-50ms session rebuild + PLI freeze cascades. Only invalidate
+      // when the session itself is dead (e.g. backgrounding or media services reset).
+      if failedStatus == kVTInvalidSessionErr || failedStatus == kVTVideoDecoderMalfunctionErr {
+        invalidate()
+      }
       needsKeyframe = true
       return Code.error
     }
@@ -146,31 +151,34 @@ final class HEVCDecoder: NSObject, RTCVideoDecoder {
     session = nil
   }
 
-  /// Zero-allocation Annex B NAL range scanner.
+  /// Zero-allocation Annex B NAL range scanner using SIMD-accelerated `memchr`.
   static func unitRanges(in bytes: UnsafeRawBufferPointer) -> [Range<Int>] {
-    var ranges: [Range<Int>] = []
+    guard let base = bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), bytes.count >= 3 else { return [] }
     let count = bytes.count
+    var ranges: [Range<Int>] = []
+    ranges.reserveCapacity(4)
     var index = 0
     var start: Int?
-    while index + 2 < count {
-      if bytes[index] == 0, bytes[index + 1] == 0, bytes[index + 2] == 1 {
-        if let start {
-          // A 4-byte start code's leading zero belongs to it, not to the unit before.
-          var end = index
-          while end > start, bytes[end - 1] == 0 { end -= 1 }
-          if end > start { ranges.append(start..<end) }
-        }
-        index += 3
-        start = index
-      } else {
-        index += 1
-      }
-    }
-    if let start, start < count {
-      var end = count
-      while end > start, bytes[end - 1] == 0 { end -= 1 }
+    func append(until limit: Int) {
+      guard let start else { return }
+      var end = limit
+      // A 4-byte start code's leading zero belongs to it, not to the unit before.
+      while end > start, base[end - 1] == 0 { end -= 1 }
       if end > start { ranges.append(start..<end) }
     }
+    // Use SIMD-accelerated memchr to jump straight to 0x00 bytes across large 2K/4K keyframes.
+    while index + 2 < count {
+      guard let hit = memchr(base.advanced(by: index), 0, count - index - 2) else { break }
+      let pos = UnsafePointer(hit.assumingMemoryBound(to: UInt8.self)) - base
+      if base[pos + 1] == 0, base[pos + 2] == 1 {
+        append(until: pos)
+        index = pos + 3
+        start = index
+      } else {
+        index = pos + 1
+      }
+    }
+    append(until: count)
     return ranges
   }
 

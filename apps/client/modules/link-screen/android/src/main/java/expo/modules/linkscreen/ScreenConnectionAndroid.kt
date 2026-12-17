@@ -36,7 +36,20 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal sealed class ScreenConfigurationAction {
+  object Ignored : ScreenConfigurationAction()
+  data class Send(val payload: JSONObject) : ScreenConfigurationAction()
+  data class AlreadyApplied(val configured: JSONObject) : ScreenConfigurationAction()
+}
+
 internal class ScreenSessionStateAndroid {
+  private data class AppliedTarget(
+    val display: Int,
+    val width: Int?,
+    val maxFps: Int?,
+    val paused: Boolean,
+  )
+
   var active: Boolean = true
     private set
   var supportsConfiguration: Boolean = false
@@ -50,6 +63,10 @@ internal class ScreenSessionStateAndroid {
   private var requestedPaused = false
   private var requestedDisplay: Int? = null
   private var generation: Int? = null
+  private var initialApplied: AppliedTarget? = null
+
+  val currentGeneration: Int?
+    get() = generation
 
   val allowsInput: Boolean
     get() = active && !awaitingConfiguration && (!supportsConfiguration || generation != null)
@@ -63,6 +80,7 @@ internal class ScreenSessionStateAndroid {
     active = value
     if (supportsConfiguration) {
       awaitingConfiguration = true
+      initialApplied = null
       if (!value) needsConfiguration = true
     }
   }
@@ -73,6 +91,24 @@ internal class ScreenSessionStateAndroid {
         if (jsonInt(session, "version") != 1) return
         supportsConfiguration = jsonBool(session, "configure") == true
         supportsPause = supportsConfiguration && jsonBool(session, "pause") == true
+        if (!supportsConfiguration) {
+          generation = null
+          initialApplied = null
+          return
+        }
+        // New hosts advertise the initial stream target + input generation in `capabilities` so
+        // Android adopts them immediately and skips the redundant startup `screen.configure` RTT.
+        if (needsConfiguration || awaitingConfiguration || latestRequestId != null) return
+        val gen = jsonInt(session, "generation") ?: return
+        if (gen < 0) return
+        val display = jsonInt(session, "display") ?: return
+        if (display < 0) return
+        val paused = jsonBool(session, "paused") ?: return
+        val width = normalizedWidth(session.opt("width"))
+        val maxFps = jsonInt(session, "maxFps")?.takeIf { it in listOf(30, 60, 120) }
+        generation = gen
+        awaitingConfiguration = paused || !active
+        initialApplied = AppliedTarget(display = display, width = width, maxFps = maxFps, paused = paused)
       }
       "configured" -> {
         if (needsConfiguration) return
@@ -85,58 +121,106 @@ internal class ScreenSessionStateAndroid {
         val paused = jsonBool(session, "paused") ?: return
         if (paused != requestedPaused) return
         generation = gen
+        initialApplied = null
         awaitingConfiguration = paused || !active
       }
     }
   }
 
-  fun configuration(message: JSONObject, maxFps: Int): JSONObject? {
-    if (message.optString("t") != "screen.configure") return null
-    val requestId = jsonInt(message, "requestId") ?: return null
-    if (requestId < 0 || requestId <= (latestRequestId ?: -1)) return null
-    val display = jsonInt(message, "display") ?: return null
-    if (display < 0) return null
-    val paused = jsonBool(message, "paused") ?: return null
+  fun prepareConfiguration(message: JSONObject, maxFps: Int): ScreenConfigurationAction {
+    if (message.optString("t") != "screen.configure") return ScreenConfigurationAction.Ignored
+    val requestId = jsonInt(message, "requestId") ?: return ScreenConfigurationAction.Ignored
+    if (requestId < 0 || requestId <= (latestRequestId ?: -1)) return ScreenConfigurationAction.Ignored
+    val display = jsonInt(message, "display") ?: return ScreenConfigurationAction.Ignored
+    if (display < 0) return ScreenConfigurationAction.Ignored
+    val paused = jsonBool(message, "paused") ?: return ScreenConfigurationAction.Ignored
 
-    val widthValue: Any = when (val raw = message.opt("width")) {
-      "native" -> "native"
-      is Number -> {
-        val v = jsonInt(message, "width") ?: return null
-        if (v !in 640..3840) return null
-        v
-      }
-      is String -> {
-        val v = raw.toIntOrNull() ?: return null
-        if (v !in 640..3840) return null
-        v
-      }
-      else -> return null
-    }
+    val rawWidth = message.opt("width")
+    val normalizedWidth = normalizedWidth(rawWidth) ?: return ScreenConfigurationAction.Ignored
+    val widthValue: Any = if (rawWidth == "native") "native" else normalizedWidth
 
     val requestedFps = if (!message.has("maxFps") || message.isNull("maxFps")) {
       maxFps
     } else {
-      jsonInt(message, "maxFps") ?: return null
+      jsonInt(message, "maxFps") ?: return ScreenConfigurationAction.Ignored
     }
-    if (requestedFps !in listOf(30, 60, 120) || maxFps !in listOf(30, 60, 120)) return null
+    if (requestedFps !in listOf(30, 60, 120) || maxFps !in listOf(30, 60, 120)) return ScreenConfigurationAction.Ignored
+    val effectiveFps = minOf(requestedFps, maxFps)
+
+    val gen = generation
+    val applied = initialApplied
+    if (
+      supportsConfiguration &&
+      latestRequestId == null &&
+      !needsConfiguration &&
+      active &&
+      !paused &&
+      gen != null &&
+      applied != null &&
+      applied.display == display &&
+      applied.paused == paused &&
+      applied.width == normalizedWidth &&
+      (applied.maxFps == null || applied.maxFps == effectiveFps)
+    ) {
+      latestRequestId = requestId
+      requestedPaused = paused
+      requestedDisplay = display
+      awaitingConfiguration = false
+      initialApplied = null
+      return ScreenConfigurationAction.AlreadyApplied(
+        JSONObject().apply {
+          put("t", "configured")
+          put("requestId", requestId)
+          put("display", display)
+          put("width", normalizedWidth)
+          put("maxFps", effectiveFps)
+          put("paused", false)
+          put("generation", gen)
+        },
+      )
+    }
 
     latestRequestId = requestId
     requestedPaused = paused
     requestedDisplay = display
     awaitingConfiguration = true
     needsConfiguration = false
+    initialApplied = null
 
-    return JSONObject().apply {
-      put("t", "screen.configure")
-      put("requestId", requestId)
-      put("display", display)
-      put("width", widthValue)
-      put("maxFps", minOf(requestedFps, maxFps))
-      put("paused", requestedPaused)
-    }
+    return ScreenConfigurationAction.Send(
+      JSONObject().apply {
+        put("t", "screen.configure")
+        put("requestId", requestId)
+        put("display", display)
+        put("width", widthValue)
+        put("maxFps", effectiveFps)
+        put("paused", requestedPaused)
+      },
+    )
+  }
+
+  fun configuration(message: JSONObject, maxFps: Int): JSONObject? {
+    return (prepareConfiguration(message, maxFps) as? ScreenConfigurationAction.Send)?.payload
   }
 
   companion object {
+    private const val NATIVE_WIDTH_PIXELS = 3840
+
+    fun normalizedWidth(raw: Any?): Int? {
+      return when (raw) {
+        "native" -> NATIVE_WIDTH_PIXELS
+        is Boolean -> null
+        is Number -> {
+          val d = raw.toDouble()
+          if (!d.isFinite() || d % 1.0 != 0.0) return null
+          val v = d.toInt()
+          v.takeIf { it in 640..NATIVE_WIDTH_PIXELS }
+        }
+        is String -> raw.toIntOrNull()?.takeIf { it in 640..NATIVE_WIDTH_PIXELS }
+        else -> null
+      }
+    }
+
     fun jsonInt(obj: JSONObject, key: String): Int? {
       if (!obj.has(key) || obj.isNull(key)) return null
       val value = obj.opt(key)
@@ -572,10 +656,19 @@ internal class ScreenConnectionAndroid private constructor(
   fun configure(message: JSONObject, maxFps: Int) {
     post {
       if (closed) return@post
-      val configuration = session.configuration(message, maxFps) ?: return@post
-      this.maxFps = configuration.optInt("maxFps", maxFps)
-      pendingConfiguration = configuration
-      flushConfiguration()
+      when (val action = session.prepareConfiguration(message, maxFps)) {
+        ScreenConfigurationAction.Ignored -> return@post
+        is ScreenConfigurationAction.AlreadyApplied -> {
+          this.maxFps = action.configured.optInt("maxFps", maxFps)
+          pendingConfiguration = null
+          onMessage?.invoke(JSONObject().put("session", action.configured))
+        }
+        is ScreenConfigurationAction.Send -> {
+          this.maxFps = action.payload.optInt("maxFps", maxFps)
+          pendingConfiguration = action.payload
+          flushConfiguration()
+        }
+      }
     }
   }
 
