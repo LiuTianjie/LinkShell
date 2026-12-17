@@ -42,6 +42,7 @@ struct DecodedGpuFrame {
   bool is_hardware = true;
   uint32_t frame_id = 0;
   uint64_t captured_us = 0;
+  uint64_t device_gen = 0;
   std::shared_ptr<void> ring_lease;
 };
 
@@ -85,6 +86,7 @@ class D3D11VideoDecoder {
   ID3D11DeviceContext* context() const { return context_.Get(); }
   ID3D11VideoDevice* video_device() const { return video_device_.Get(); }
   ID3D11VideoContext* video_context() const { return video_context_.Get(); }
+  uint64_t device_gen() const noexcept { return device_gen_.load(); }
   bool has_terminal_failure() const { return terminal_failure_.load(); }
   bool is_hardware() const { return is_hardware_.load(); }
 
@@ -108,6 +110,7 @@ class D3D11VideoDecoder {
 
   std::mutex mu_;
   std::atomic<bool> shutting_down_{false};
+  std::atomic<uint64_t> device_gen_{1};
   ComPtr<ID3D11Device> device_;
   ComPtr<ID3D11DeviceContext> context_;
   ComPtr<ID3D11VideoDevice> video_device_;

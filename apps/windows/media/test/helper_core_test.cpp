@@ -248,11 +248,67 @@ int main() {
     assert(jb.BufferedFrames() <= static_cast<size_t>(AudioJitterBuffer::kHardCapMs) * AudioJitterBuffer::kFramesPerMs);
 
     std::vector<int16_t> out(480 * 2, 0);
-    size_t got = jb.PullStereoFrames(out.data(), 480);
+    size_t got = jb.PullAvailableStereoFrames(out.data(), 480);
     assert(got == 480);
     // First pulled sample after prime must fade in from near-zero rather than full step.
     assert(std::abs(out[0]) < 500);
     assert(out[479 * 2] == 10000);
+
+    // Realistic WASAPI event-driven streaming test: 20 ms incoming packets (960 frames)
+    // paired with 25 ms endpoint ceiling (1200 frames) and 10 ms (480 frames) WASAPI callbacks.
+    // Must stay continuously primed with ZERO underruns, ZERO re-primes, and ZERO silence gaps!
+    AudioJitterBuffer stream_jb;
+    size_t endpoint_padding = 0;
+    const size_t max_endpoint_frames = 1200;  // 25 ms @ 48 kHz
+    int underruns = 0;
+    size_t total_pulled = 0;
+    std::vector<int16_t> scratch(max_endpoint_frames * 2, 0);
+    for (int tick_ms = 0; tick_ms < 200; tick_ms += 10) {
+      // Simulate 10 ms of hardware audio consumption between callbacks.
+      endpoint_padding = (endpoint_padding > 480) ? (endpoint_padding - 480) : 0;
+
+      // Incoming 20 ms Opus/PCM packet arrives at 0, 20, 40, ... ms.
+      if (tick_ms % 20 == 0) {
+        stream_jb.PushStereoFrames(tone.data(), 960, static_cast<int64_t>(tick_ms) * 1000);
+      }
+      assert(stream_jb.primed());
+
+      // Exact PumpFromJitterBuffer logic: never request more than BufferedFrames(); never
+      // unprime while endpoint_padding > 0.
+      if (endpoint_padding < max_endpoint_frames) {
+        const size_t want_out = max_endpoint_frames - endpoint_padding;
+        const size_t buffered = stream_jb.BufferedFrames();
+        if (buffered > 0) {
+          const size_t pull = std::min(want_out, buffered);
+          size_t got_frames = stream_jb.PullAvailableStereoFrames(scratch.data(), pull);
+          assert(got_frames == pull);
+          // Every sample after the initial 2 ms prime fade-in must remain full amplitude (no chop!).
+          if (tick_ms >= 20) {
+            assert(scratch[0] == 10000);
+            assert(scratch[(got_frames - 1) * 2] == 10000);
+          }
+          endpoint_padding += got_frames;
+          total_pulled += got_frames;
+        } else if (endpoint_padding == 0) {
+          ++underruns;
+          stream_jb.EmitUnderrunFadeOut(scratch.data(), std::min<size_t>(want_out, 480));
+        }
+      }
+      assert(stream_jb.primed());
+    }
+    assert(underruns == 0);
+    assert(total_pulled == 10 * 960);
+
+    // True endpoint underrun (`endpoint_padding == 0 && BufferedFrames() == 0`) fades smoothly
+    // to silence and drops `primed_` so the next burst re-primes cleanly without a pop.
+    assert(stream_jb.BufferedFrames() == 0);
+    std::vector<int16_t> fade(240 * 2, 12345);
+    size_t faded = stream_jb.EmitUnderrunFadeOut(fade.data(), 240);
+    assert(faded == 240);
+    assert(!stream_jb.primed());
+    assert(fade[0] > 9000 && fade[0] < 10000);
+    assert(fade[95 * 2] == 0);
+    assert(fade[239 * 2] == 0);
   }
 
   // 12. Precise QPC FrameRateCapper & Async PendingFrameMetaQueue & Combined Move+Dirty Rects.

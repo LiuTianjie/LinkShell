@@ -855,6 +855,10 @@ void NativeScreenSender::HandleConfigure(const json& msg) {
     encoder_reinit_needed_ = true;
     force_next_key_ = true;
   }
+  {
+    std::lock_guard<std::mutex> lock(capture_wake_mu_);
+    ++capture_wake_seq_;
+  }
   capture_wake_cv_.notify_one();
 
   input_.SetDisplay(*found);
@@ -905,8 +909,12 @@ void NativeScreenSender::SetAudio(bool enabled) {
 
 void NativeScreenSender::Close() {
   if (closed_.exchange(true)) return;
-  running_.store(false);
-  connected_.store(false);
+  {
+    std::lock_guard<std::mutex> lock(capture_wake_mu_);
+    running_.store(false);
+    connected_.store(false);
+    ++capture_wake_seq_;
+  }
   capture_wake_cv_.notify_all();
   if (audio_) {
     audio_->Stop();
@@ -954,14 +962,20 @@ void NativeScreenSender::OnTransportState(uint32_t state, uint32_t rtt_us, uint8
   }
 
   if (state == LS_STATE_CONNECTED) {
-    self->connected_.store(true);
     {
       std::lock_guard<std::mutex> lock(self->cfg_mu_);
       self->force_next_key_ = true;
     }
+    {
+      std::lock_guard<std::mutex> lock(self->capture_wake_mu_);
+      self->connected_.store(true);
+      ++self->capture_wake_seq_;
+    }
     self->capture_wake_cv_.notify_one();
   } else if (state == LS_STATE_FAILED || state == LS_STATE_DISCONNECTED) {
+    std::lock_guard<std::mutex> lock(self->capture_wake_mu_);
     self->connected_.store(false);
+    ++self->capture_wake_seq_;
   }
 
   self->Emit({
@@ -976,7 +990,11 @@ void NativeScreenSender::OnEncoderAdvice(const LsEncoderAdvice* advice, void* us
   auto* self = static_cast<NativeScreenSender*>(user_data);
   if (!self || self->closed_.load() || !advice) return;
   if (advice->request_keyframe != 0 || advice->request_ltr_refresh != 0) {
-    self->urgent_recovery_requested_.store(true);
+    {
+      std::lock_guard<std::mutex> lock(self->capture_wake_mu_);
+      self->urgent_recovery_requested_.store(true);
+      ++self->capture_wake_seq_;
+    }
     self->capture_wake_cv_.notify_one();
   }
 }
@@ -1226,6 +1244,11 @@ void NativeScreenSender::CaptureThreadMain() {
   };
 
   while (running_.load()) {
+    uint64_t wake_seq = 0;
+    {
+      std::lock_guard<std::mutex> wlock(capture_wake_mu_);
+      wake_seq = capture_wake_seq_;
+    }
     DisplayInfo disp{};
     int max_w = 1920;
     int req_fps = 60;
@@ -1249,7 +1272,9 @@ void NativeScreenSender::CaptureThreadMain() {
 
     if (paused || !connected_.load()) {
       std::unique_lock<std::mutex> wlock(capture_wake_mu_);
-      capture_wake_cv_.wait_for(wlock, std::chrono::milliseconds(10));
+      capture_wake_cv_.wait_for(wlock, std::chrono::milliseconds(10), [this, wake_seq]() {
+        return !running_.load() || capture_wake_seq_ != wake_seq;
+      });
       continue;
     }
 
@@ -1272,8 +1297,8 @@ void NativeScreenSender::CaptureThreadMain() {
       const int64_t rem_us = fps_capper.RemainingWaitUs(QpcNowMicros(), target_fps);
       if (rem_us > 0) {
         std::unique_lock<std::mutex> wlock(capture_wake_mu_);
-        capture_wake_cv_.wait_for(wlock, std::chrono::microseconds(rem_us), [this]() {
-          return !running_.load() || urgent_recovery_requested_.load();
+        capture_wake_cv_.wait_for(wlock, std::chrono::microseconds(rem_us), [this, wake_seq]() {
+          return !running_.load() || urgent_recovery_requested_.load() || capture_wake_seq_ != wake_seq;
         });
         if (!running_.load()) break;
       }

@@ -316,6 +316,7 @@ class NativeViewerSession {
             decoder_.context(),
             decoder_.video_device(),
             decoder_.video_context(),
+            decoder_.device_gen(),
             rect,
             holes,
             smooth_,
@@ -477,7 +478,8 @@ class NativeViewerSession {
         decoder_.device(),
         decoder_.context(),
         decoder_.video_device(),
-        decoder_.video_context());
+        decoder_.video_context(),
+        decoder_.device_gen());
     {
       std::lock_guard<std::mutex> lock(transport_mu_);
       if (transport_) ls_transport_reset_recovery(transport_);

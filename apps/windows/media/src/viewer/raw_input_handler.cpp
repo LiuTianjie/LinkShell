@@ -106,7 +106,12 @@ bool RawInputHandler::IsRootWindowFullscreen(HWND hwnd) const {
          wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom;
 }
 
-bool RawInputHandler::ClientPointToNormalized(HWND hwnd, POINT pt, uint16_t* out_x, uint16_t* out_y) const {
+bool RawInputHandler::ClientPointToNormalized(
+    HWND hwnd,
+    POINT pt,
+    uint16_t* out_x,
+    uint16_t* out_y,
+    bool clamp_to_content) const {
   ViewerRect content = content_rect_ ? content_rect_() : ViewerRect{};
   if (content.width <= 0 || content.height <= 0) {
     RECT rc{};
@@ -114,6 +119,12 @@ bool RawInputHandler::ClientPointToNormalized(HWND hwnd, POINT pt, uint16_t* out
     content = {0, 0, rc.right - rc.left, rc.bottom - rc.top};
   }
   if (content.width <= 1 || content.height <= 1) return false;
+  if (!clamp_to_content) {
+    if (pt.x < content.x || pt.x >= content.x + content.width ||
+        pt.y < content.y || pt.y >= content.y + content.height) {
+      return false;
+    }
+  }
   double nx = static_cast<double>(pt.x - content.x) / static_cast<double>(content.width - 1);
   double ny = static_cast<double>(pt.y - content.y) / static_cast<double>(content.height - 1);
   if (out_x) *out_x = EncodeNorm(nx);
@@ -248,7 +259,7 @@ bool RawInputHandler::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
               POINT pt = screen_pt;
               if (ScreenToClient(hwnd, &pt)) {
                 uint16_t nx = 0, ny = 0;
-                if (ClientPointToNormalized(hwnd, pt, &nx, &ny) && send_pointer_) {
+                if (ClientPointToNormalized(hwnd, pt, &nx, &ny, dragging) && send_pointer_) {
                   const uint8_t btns = CurrentButtonsMask();
                   const uint8_t mods = CurrentModifiersMask();
                   if (auto sample = pointer_coalescer_.OnMove(NowMicros(), nx, ny, btns, mods)) {
@@ -278,7 +289,8 @@ bool RawInputHandler::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
       }
       POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
       uint16_t nx = 0, ny = 0;
-      if (ClientPointToNormalized(hwnd, pt, &nx, &ny) && send_pointer_) {
+      const bool dragging = buttons_mask_.load() != 0;
+      if (ClientPointToNormalized(hwnd, pt, &nx, &ny, dragging) && send_pointer_) {
         const uint8_t btns = CurrentButtonsMask();
         const uint8_t mods = CurrentModifiersMask();
         if (auto sample = pointer_coalescer_.OnMove(NowMicros(), nx, ny, btns, mods)) {
@@ -297,13 +309,17 @@ bool RawInputHandler::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
     }
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK: {
-      SetFocus(hwnd);
-      SetCapture(hwnd);
       POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
       uint16_t nx = 0, ny = 0;
+      // Ignore clicks landing in letterbox bars so we never warp the remote cursor to (0, 0).
+      if (!ClientPointToNormalized(hwnd, pt, &nx, &ny, false)) {
+        if (out_result) *out_result = 0;
+        return true;
+      }
+      SetFocus(hwnd);
+      SetCapture(hwnd);
       buttons_mask_.fetch_or(LS_BTN_LEFT);
-      const bool has_xy = ClientPointToNormalized(hwnd, pt, &nx, &ny);
-      if (has_xy && send_pointer_) {
+      if (send_pointer_) {
         if (flush_timer_armed_) {
           KillTimer(hwnd, kPointerFlushTimerId);
           flush_timer_armed_ = false;
@@ -328,30 +344,41 @@ bool RawInputHandler::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
     }
     case WM_LBUTTONUP: {
       ReleaseCapture();
+      const bool was_down = (buttons_mask_.fetch_and(static_cast<uint8_t>(~LS_BTN_LEFT)) & LS_BTN_LEFT) != 0;
+      if (!was_down) {
+        if (out_result) *out_result = 0;
+        return true;
+      }
       POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
       uint16_t nx = 0, ny = 0;
-      buttons_mask_.fetch_and(static_cast<uint8_t>(~LS_BTN_LEFT));
-      if (ClientPointToNormalized(hwnd, pt, &nx, &ny) && send_pointer_) {
-        if (flush_timer_armed_) {
-          KillTimer(hwnd, kPointerFlushTimerId);
-          flush_timer_armed_ = false;
+      // Clamp drag releases outside the frame to the nearest edge (matching macOS).
+      if (ClientPointToNormalized(hwnd, pt, &nx, &ny, true)) {
+        if (send_pointer_) {
+          if (flush_timer_armed_) {
+            KillTimer(hwnd, kPointerFlushTimerId);
+            flush_timer_armed_ = false;
+          }
+          const uint8_t btns = CurrentButtonsMask();
+          const uint8_t mods = CurrentModifiersMask();
+          pointer_coalescer_.RecordImmediateSent(NowMicros(), nx, ny, btns, mods);
+          send_pointer_(nx, ny, btns, mods, 0, 0, 0);
         }
-        const uint8_t btns = CurrentButtonsMask();
-        const uint8_t mods = CurrentModifiersMask();
-        pointer_coalescer_.RecordImmediateSent(NowMicros(), nx, ny, btns, mods);
-        send_pointer_(nx, ny, btns, mods, 0, 0, 0);
+        SendMouseButton(false, 1, 1, nx, ny);
       }
-      SendMouseButton(false, 1, 1, nx, ny);
       if (out_result) *out_result = 0;
       return true;
     }
     case WM_RBUTTONDOWN:
     case WM_RBUTTONDBLCLK: {
-      SetFocus(hwnd);
       POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
       uint16_t nx = 0, ny = 0;
+      if (!ClientPointToNormalized(hwnd, pt, &nx, &ny, false)) {
+        if (out_result) *out_result = 0;
+        return true;
+      }
+      SetFocus(hwnd);
       buttons_mask_.fetch_or(LS_BTN_RIGHT);
-      if (ClientPointToNormalized(hwnd, pt, &nx, &ny) && send_pointer_) {
+      if (send_pointer_) {
         if (flush_timer_armed_) {
           KillTimer(hwnd, kPointerFlushTimerId);
           flush_timer_armed_ = false;
@@ -375,30 +402,40 @@ bool RawInputHandler::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
       return true;
     }
     case WM_RBUTTONUP: {
+      const bool was_down = (buttons_mask_.fetch_and(static_cast<uint8_t>(~LS_BTN_RIGHT)) & LS_BTN_RIGHT) != 0;
+      if (!was_down) {
+        if (out_result) *out_result = 0;
+        return true;
+      }
       POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
       uint16_t nx = 0, ny = 0;
-      buttons_mask_.fetch_and(static_cast<uint8_t>(~LS_BTN_RIGHT));
-      if (ClientPointToNormalized(hwnd, pt, &nx, &ny) && send_pointer_) {
-        if (flush_timer_armed_) {
-          KillTimer(hwnd, kPointerFlushTimerId);
-          flush_timer_armed_ = false;
+      if (ClientPointToNormalized(hwnd, pt, &nx, &ny, true)) {
+        if (send_pointer_) {
+          if (flush_timer_armed_) {
+            KillTimer(hwnd, kPointerFlushTimerId);
+            flush_timer_armed_ = false;
+          }
+          const uint8_t btns = CurrentButtonsMask();
+          const uint8_t mods = CurrentModifiersMask();
+          pointer_coalescer_.RecordImmediateSent(NowMicros(), nx, ny, btns, mods);
+          send_pointer_(nx, ny, btns, mods, 0, 0, 0);
         }
-        const uint8_t btns = CurrentButtonsMask();
-        const uint8_t mods = CurrentModifiersMask();
-        pointer_coalescer_.RecordImmediateSent(NowMicros(), nx, ny, btns, mods);
-        send_pointer_(nx, ny, btns, mods, 0, 0, 0);
+        SendMouseButton(false, 2, 1, nx, ny);
       }
-      SendMouseButton(false, 2, 1, nx, ny);
       if (out_result) *out_result = 0;
       return true;
     }
     case WM_MBUTTONDOWN:
     case WM_MBUTTONDBLCLK: {
-      SetFocus(hwnd);
       POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
       uint16_t nx = 0, ny = 0;
+      if (!ClientPointToNormalized(hwnd, pt, &nx, &ny, false)) {
+        if (out_result) *out_result = 0;
+        return true;
+      }
+      SetFocus(hwnd);
       buttons_mask_.fetch_or(LS_BTN_MIDDLE);
-      if (ClientPointToNormalized(hwnd, pt, &nx, &ny) && send_pointer_) {
+      if (send_pointer_) {
         if (flush_timer_armed_) {
           KillTimer(hwnd, kPointerFlushTimerId);
           flush_timer_armed_ = false;
@@ -422,20 +459,26 @@ bool RawInputHandler::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
       return true;
     }
     case WM_MBUTTONUP: {
+      const bool was_down = (buttons_mask_.fetch_and(static_cast<uint8_t>(~LS_BTN_MIDDLE)) & LS_BTN_MIDDLE) != 0;
+      if (!was_down) {
+        if (out_result) *out_result = 0;
+        return true;
+      }
       POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
       uint16_t nx = 0, ny = 0;
-      buttons_mask_.fetch_and(static_cast<uint8_t>(~LS_BTN_MIDDLE));
-      if (ClientPointToNormalized(hwnd, pt, &nx, &ny) && send_pointer_) {
-        if (flush_timer_armed_) {
-          KillTimer(hwnd, kPointerFlushTimerId);
-          flush_timer_armed_ = false;
+      if (ClientPointToNormalized(hwnd, pt, &nx, &ny, true)) {
+        if (send_pointer_) {
+          if (flush_timer_armed_) {
+            KillTimer(hwnd, kPointerFlushTimerId);
+            flush_timer_armed_ = false;
+          }
+          const uint8_t btns = CurrentButtonsMask();
+          const uint8_t mods = CurrentModifiersMask();
+          pointer_coalescer_.RecordImmediateSent(NowMicros(), nx, ny, btns, mods);
+          send_pointer_(nx, ny, btns, mods, 0, 0, 0);
         }
-        const uint8_t btns = CurrentButtonsMask();
-        const uint8_t mods = CurrentModifiersMask();
-        pointer_coalescer_.RecordImmediateSent(NowMicros(), nx, ny, btns, mods);
-        send_pointer_(nx, ny, btns, mods, 0, 0, 0);
+        SendMouseButton(false, 3, 1, nx, ny);
       }
-      SendMouseButton(false, 3, 1, nx, ny);
       if (out_result) *out_result = 0;
       return true;
     }
@@ -576,7 +619,7 @@ bool RawInputHandler::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
       const bool should_forward =
           !shortcut_active &&
           (text.size() > 1 || (ch >= 0x20 && ch != 0x7F)) &&
-          (!physical_keys_.load() || is_non_ascii || recent_ime_commit);
+          (!physical_keys_.load() || ime_composing_ || is_non_ascii || recent_ime_commit);
 
       if (should_forward) {
         SendUtf8Text(WideToUtf8(text));

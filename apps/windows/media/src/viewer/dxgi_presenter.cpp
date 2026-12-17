@@ -16,6 +16,7 @@ namespace {
 constexpr wchar_t kViewerWindowClass[] = L"LinkShellDxgiViewerWindow";
 constexpr UINT kWmApplyLayout = WM_APP + 101;
 constexpr UINT kWmApplyVisible = WM_APP + 102;
+constexpr UINT kWmApplyCursor = WM_APP + 103;
 
 using DCompCreateDeviceFn = HRESULT(WINAPI*)(IDXGIDevice*, REFIID, void**);
 
@@ -115,6 +116,7 @@ bool DxgiPresenter::Start(
     ID3D11DeviceContext* context,
     ID3D11VideoDevice* video_device,
     ID3D11VideoContext* video_context,
+    uint64_t device_gen,
     const ViewerRect& initial_rect,
     const std::vector<ViewerRect>& holes,
     bool smooth,
@@ -131,6 +133,7 @@ bool DxgiPresenter::Start(
   video_device_ = video_device;
   video_context_ = video_context;
   video_context_->QueryInterface(IID_PPV_ARGS(&video_context1_));
+  device_gen_.store(device_gen);
   msg_handler_ = std::move(msg_handler);
   on_device_lost_ = std::move(on_device_lost);
   smooth_.store(smooth);
@@ -167,7 +170,8 @@ void DxgiPresenter::RebindDevice(
     ID3D11Device* device,
     ID3D11DeviceContext* context,
     ID3D11VideoDevice* video_device,
-    ID3D11VideoContext* video_context) {
+    ID3D11VideoContext* video_context,
+    uint64_t device_gen) {
   device_ = device;
   context_ = context;
   video_device_ = video_device;
@@ -176,7 +180,7 @@ void DxgiPresenter::RebindDevice(
   if (video_context_) {
     video_context_->QueryInterface(IID_PPV_ARGS(&video_context1_));
   }
-  device_gen_.fetch_add(1);
+  device_gen_.store(device_gen);
 }
 
 void DxgiPresenter::ReleaseVideoProcessorAndViews() {
@@ -241,6 +245,7 @@ void DxgiPresenter::Stop() {
 
 void DxgiPresenter::SubmitFrame(DecodedGpuFrame frame) {
   if (!running_.load() || !frame.texture) return;
+  if (frame.device_gen != 0 && frame.device_gen != device_gen_.load()) return;
   {
     std::lock_guard<std::mutex> lock(mailbox_mu_);
     pending_frame_ = std::move(frame);
@@ -290,6 +295,10 @@ void DxgiPresenter::SetFullscreen(bool fullscreen) {
 
 void DxgiPresenter::SetCustomCursor(HCURSOR cursor) {
   custom_cursor_.store(cursor);
+  HWND h = hwnd_.load();
+  if (h && IsWindow(h)) {
+    PostMessageW(h, kWmApplyCursor, 0, 0);
+  }
 }
 
 void DxgiPresenter::SetRemoteCursorPosition(double norm_x, double norm_y, bool visible) {
@@ -377,6 +386,14 @@ LRESULT CALLBACK DxgiPresenter::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
   }
   if (msg == kWmApplyVisible) {
     ShowWindow(hwnd, wp != 0 ? SW_SHOWNA : SW_HIDE);
+    return 0;
+  }
+  if (msg == kWmApplyCursor) {
+    POINT pt{};
+    if (GetCursorPos(&pt) && WindowFromPoint(pt) == hwnd) {
+      HCURSOR custom = self->custom_cursor_.load();
+      SetCursor(custom ? custom : LoadCursorW(nullptr, IDC_ARROW));
+    }
     return 0;
   }
   if (msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT) {
@@ -829,6 +846,7 @@ bool DxgiPresenter::HandleDeviceLost() {
 
 bool DxgiPresenter::PresentFrame(const DecodedGpuFrame& frame) {
   if (!swap_chain_ || !frame.texture) return false;
+  if (frame.device_gen != 0 && frame.device_gen != device_gen_.load()) return false;
 
   ViewerRect cur_rect;
   bool need_resize = false;
@@ -929,7 +947,6 @@ void DxgiPresenter::RenderThreadMain() {
   HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Games", &task_idx);
 
   DecodedGpuFrame last_frame{};
-  uint64_t last_frame_dev_gen = device_gen_.load();
   while (running_.load()) {
     DWORD wait = WaitForSingleObject(frame_ready_event_, 20);
     if (!running_.load()) break;
@@ -938,19 +955,23 @@ void DxgiPresenter::RenderThreadMain() {
     {
       std::lock_guard<std::mutex> lock(mailbox_mu_);
       if (has_pending_frame_) {
-        last_frame = std::move(pending_frame_);
+        DecodedGpuFrame candidate = std::move(pending_frame_);
         has_pending_frame_ = false;
-        last_frame_dev_gen = device_gen_.load();
-        got_new = true;
+        const uint64_t cur_gen = device_gen_.load();
+        if (candidate.device_gen == 0 || candidate.device_gen == cur_gen) {
+          last_frame = std::move(candidate);
+          got_new = true;
+        }
       }
     }
 
-    if (last_frame.texture && last_frame_dev_gen != device_gen_.load()) {
+    if (last_frame.texture && last_frame.device_gen != 0 && last_frame.device_gen != device_gen_.load()) {
       last_frame = DecodedGpuFrame{};
     }
 
     if (got_new && last_frame.texture) {
-      if (!PresentFrame(last_frame) && (!swap_chain_ || last_frame_dev_gen != device_gen_.load())) {
+      if (!PresentFrame(last_frame) &&
+          (!swap_chain_ || (last_frame.device_gen != 0 && last_frame.device_gen != device_gen_.load()))) {
         last_frame = DecodedGpuFrame{};
       }
     } else if (wait == WAIT_OBJECT_0 && last_frame.texture) {
@@ -960,7 +981,8 @@ void DxgiPresenter::RenderThreadMain() {
         need_redraw = resize_needed_;
       }
       if (need_redraw) {
-        if (!PresentFrame(last_frame) && (!swap_chain_ || last_frame_dev_gen != device_gen_.load())) {
+        if (!PresentFrame(last_frame) &&
+            (!swap_chain_ || (last_frame.device_gen != 0 && last_frame.device_gen != device_gen_.load()))) {
           last_frame = DecodedGpuFrame{};
         }
       }

@@ -574,51 +574,84 @@ struct WasapiOutput {
 
     const int16_t* write_pcm = nullptr;
     UINT32 write_frames = 0;
+    const size_t buffered = jb->BufferedFrames();
 
     if (autoconvert_pcm16 || rate == kCanonicalRate) {
-      pull_scratch.resize(static_cast<size_t>(want_out) * 2);
-      size_t got = jb->PullStereoFrames(pull_scratch.data(), want_out);
-      if (got == 0) return true;
-      write_pcm = pull_scratch.data();
-      write_frames = static_cast<UINT32>(got);
+      if (buffered == 0) {
+        // If WASAPI still has audio queued in its endpoint ring buffer (`padding > 0`), wait
+        // cleanly for the next incoming packet without emitting silence or unpriming!
+        if (padding > 0) return true;
+        // True endpoint underrun (`padding == 0 && buffered == 0`): emit a short 2 ms fade-out
+        // tail and transition cleanly to re-priming.
+        const UINT32 fade_frames = std::min<UINT32>(want_out, std::max<UINT32>(1, static_cast<UINT32>(rate / 100)));
+        pull_scratch.resize(static_cast<size_t>(fade_frames) * 2);
+        size_t faded = jb->EmitUnderrunFadeOut(pull_scratch.data(), fade_frames);
+        if (faded == 0) return true;
+        write_pcm = pull_scratch.data();
+        write_frames = static_cast<UINT32>(faded);
+      } else {
+        const UINT32 pull_frames = static_cast<UINT32>(std::min<size_t>(want_out, buffered));
+        pull_scratch.resize(static_cast<size_t>(pull_frames) * 2);
+        size_t got = jb->PullAvailableStereoFrames(pull_scratch.data(), pull_frames);
+        if (got == 0) return true;
+        write_pcm = pull_scratch.data();
+        write_frames = static_cast<UINT32>(got);
+      }
     } else {
       // Catmull-Rom cubic resample from 48 kHz canonical jitter buffer to native endpoint rate.
       const double step = static_cast<double>(kCanonicalRate) / static_cast<double>(rate);
-      const size_t needed_in = static_cast<size_t>(std::ceil(resample_phase + static_cast<double>(want_out) * step)) + 2;
-      pull_scratch.resize(needed_in * 2);
-      size_t got_in = jb->PullStereoFrames(pull_scratch.data(), needed_in);
-      if (got_in == 0) return true;
+      const size_t max_out_from_buf =
+          (static_cast<double>(buffered) > resample_phase)
+              ? static_cast<size_t>(std::floor((static_cast<double>(buffered) - resample_phase) / step))
+              : 0;
+      const size_t out_count = std::min<size_t>(want_out, max_out_from_buf);
 
-      resampled_scratch.clear();
-      resampled_scratch.reserve(static_cast<size_t>(want_out) * 2);
-      double pos = resample_phase;
-      const double limit = static_cast<double>(got_in);
-      while (resampled_scratch.size() / 2 < want_out && pos < limit) {
-        size_t idx1 = static_cast<size_t>(pos);
-        size_t idx0 = idx1 > 0 ? idx1 - 1 : 0;
-        size_t idx2 = std::min(idx1 + 1, got_in - 1);
-        size_t idx3 = std::min(idx1 + 2, got_in - 1);
-        float frac = static_cast<float>(pos - static_cast<double>(idx1));
-        float l = CatmullRom(
-            static_cast<float>(pull_scratch[idx0 * 2]),
-            static_cast<float>(pull_scratch[idx1 * 2]),
-            static_cast<float>(pull_scratch[idx2 * 2]),
-            static_cast<float>(pull_scratch[idx3 * 2]),
-            frac);
-        float r = CatmullRom(
-            static_cast<float>(pull_scratch[idx0 * 2 + 1]),
-            static_cast<float>(pull_scratch[idx1 * 2 + 1]),
-            static_cast<float>(pull_scratch[idx2 * 2 + 1]),
-            static_cast<float>(pull_scratch[idx3 * 2 + 1]),
-            frac);
-        resampled_scratch.push_back(static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(l)), -32768, 32767)));
-        resampled_scratch.push_back(static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(r)), -32768, 32767)));
-        pos += step;
+      if (out_count == 0) {
+        if (padding > 0) return true;
+        const UINT32 fade_frames = std::min<UINT32>(want_out, std::max<UINT32>(1, static_cast<UINT32>(rate / 100)));
+        pull_scratch.resize(static_cast<size_t>(fade_frames) * 2);
+        size_t faded = jb->EmitUnderrunFadeOut(pull_scratch.data(), fade_frames);
+        if (faded == 0) return true;
+        resample_phase = 0.0;
+        write_pcm = pull_scratch.data();
+        write_frames = static_cast<UINT32>(faded);
+      } else {
+        const double end_pos = resample_phase + static_cast<double>(out_count) * step;
+        const size_t consume_in = std::min<size_t>(buffered, std::max<size_t>(1, static_cast<size_t>(std::floor(end_pos))));
+        pull_scratch.resize(consume_in * 2);
+        size_t got_in = jb->PullAvailableStereoFrames(pull_scratch.data(), consume_in);
+        if (got_in == 0) return true;
+
+        resampled_scratch.clear();
+        resampled_scratch.reserve(out_count * 2);
+        double pos = resample_phase;
+        for (size_t o = 0; o < out_count; ++o) {
+          size_t idx1 = std::min(static_cast<size_t>(pos), got_in - 1);
+          size_t idx0 = idx1 > 0 ? idx1 - 1 : 0;
+          size_t idx2 = std::min(idx1 + 1, got_in - 1);
+          size_t idx3 = std::min(idx1 + 2, got_in - 1);
+          float frac = static_cast<float>(std::clamp(pos - static_cast<double>(idx1), 0.0, 1.0));
+          float l = CatmullRom(
+              static_cast<float>(pull_scratch[idx0 * 2]),
+              static_cast<float>(pull_scratch[idx1 * 2]),
+              static_cast<float>(pull_scratch[idx2 * 2]),
+              static_cast<float>(pull_scratch[idx3 * 2]),
+              frac);
+          float r = CatmullRom(
+              static_cast<float>(pull_scratch[idx0 * 2 + 1]),
+              static_cast<float>(pull_scratch[idx1 * 2 + 1]),
+              static_cast<float>(pull_scratch[idx2 * 2 + 1]),
+              static_cast<float>(pull_scratch[idx3 * 2 + 1]),
+              frac);
+          resampled_scratch.push_back(static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(l)), -32768, 32767)));
+          resampled_scratch.push_back(static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(r)), -32768, 32767)));
+          pos += step;
+        }
+        resample_phase = std::max(0.0, pos - static_cast<double>(got_in));
+        if (resampled_scratch.empty()) return true;
+        write_pcm = resampled_scratch.data();
+        write_frames = static_cast<UINT32>(resampled_scratch.size() / 2);
       }
-      resample_phase = std::max(0.0, pos - limit);
-      if (resampled_scratch.empty()) return true;
-      write_pcm = resampled_scratch.data();
-      write_frames = static_cast<UINT32>(resampled_scratch.size() / 2);
     }
 
     BYTE* dst = nullptr;

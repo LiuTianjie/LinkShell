@@ -169,6 +169,7 @@ class NativeScreenSender {
 
   std::mutex capture_wake_mu_;
   std::condition_variable capture_wake_cv_;
+  uint64_t capture_wake_seq_ = 0;
   std::atomic<bool> urgent_recovery_requested_{false};
 
   std::mutex input_mu_;

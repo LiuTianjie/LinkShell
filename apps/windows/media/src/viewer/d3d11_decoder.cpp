@@ -230,6 +230,7 @@ bool D3D11VideoDecoder::Reinitialize(std::string* error) {
   terminal_failure_.store(false);
   consecutive_errors_ = 0;
   gate_.OnMftCreated();
+  device_gen_.fetch_add(1);
   shutting_down_.store(false);
   return CreateD3DDeviceLocked(error);
 }
@@ -612,6 +613,7 @@ bool D3D11VideoDecoder::ExtractFrameFromSample(IMFSample* sample, int fallback_w
       out->bt2020 = active_bt2020_;
       out->srgb_transfer = active_srgb_transfer_;
       out->is_hardware = is_hardware_.load();
+      out->device_gen = device_gen_.load();
       return true;
     }
   }

@@ -46,6 +46,7 @@ class DxgiPresenter {
       ID3D11DeviceContext* context,
       ID3D11VideoDevice* video_device,
       ID3D11VideoContext* video_context,
+      uint64_t device_gen,
       const ViewerRect& initial_rect,
       const std::vector<ViewerRect>& holes,
       bool smooth,
@@ -60,7 +61,8 @@ class DxgiPresenter {
       ID3D11Device* device,
       ID3D11DeviceContext* context,
       ID3D11VideoDevice* video_device,
-      ID3D11VideoContext* video_context);
+      ID3D11VideoContext* video_context,
+      uint64_t device_gen);
 
   // Thread-safe single-slot mailbox: newer decoded VRAM frame overwrites any unpresented frame.
   void SubmitFrame(DecodedGpuFrame frame);

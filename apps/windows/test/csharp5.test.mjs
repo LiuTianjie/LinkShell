@@ -333,6 +333,8 @@ test('Windows native C++20 helpers and WPF setup engine maintain multi-GPU, dyna
   assert.match(dxgiPresenter, /\bGetOrCreateInputView\b/);
   assert.match(dxgiPresenter, /\bGetOrCreateOutputView\b/);
   assert.match(dxgiPresenter, /\bSelectInputColorSpace\b/);
+  assert.match(dxgiPresenter, /\bkWmApplyCursor\b/);
+  assert.match(dxgiPresenter, /frame\.device_gen\s*!=\s*device_gen_\.load\(\)/);
 
   const rawInput = readMedia('src/viewer/raw_input_handler.cpp');
   assert.match(rawInput, /\bPackClickPayload\b/);
@@ -342,11 +344,15 @@ test('Windows native C++20 helpers and WPF setup engine maintain multi-GPU, dyna
   assert.match(rawInput, /\bVK_F11\b/);
   assert.match(rawInput, /\bVK_PROCESSKEY\b/);
   assert.match(rawInput, /\bWM_IME_STARTCOMPOSITION\b/);
+  assert.match(rawInput, /ime_composing_\s*\|\|\s*is_non_ascii/);
+  assert.match(rawInput, /clamp_to_content/);
 
   const wasapiPlayer = readMedia('src/viewer/wasapi_audio_player.cpp');
   assert.match(wasapiPlayer, /\bAUDCLNT_STREAMFLAGS_EVENTCALLBACK\b/);
   assert.match(wasapiPlayer, /\bSetEventHandle\b/);
   assert.match(wasapiPlayer, /\bAudioJitterBuffer\b/);
+  assert.match(wasapiPlayer, /\bPullAvailableStereoFrames\b/);
+  assert.match(wasapiPlayer, /\bEmitUnderrunFadeOut\b/);
   assert.doesNotMatch(wasapiPlayer, /\bSleep\s*\(\s*3\s*\)/);
 
   const nativeSenderHpp = readMedia('src/native_screen_sender.hpp');
@@ -364,6 +370,7 @@ test('Windows native C++20 helpers and WPF setup engine maintain multi-GPU, dyna
   assert.match(nativeSenderCpp, /\bOpenSecurePipe\b/);
   assert.match(nativeSenderCpp, /\bCODECAPI_AVEncCommonMaxBitRate\b/);
   assert.match(nativeSenderCpp, /\bCODECAPI_AVEncCommonBufferSize\b/);
+  assert.match(nativeSenderCpp, /\bcapture_wake_seq_\b/);
 
   const dxgiCapturer = readMedia('src/dxgi_capturer.cpp');
   assert.match(dxgiCapturer, /\bGetFrameMoveRects\b/);

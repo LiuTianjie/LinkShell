@@ -512,32 +512,16 @@ class AudioJitterBuffer {
     }
   }
 
-  // Pulls up to `requested_frames` stereo frames into `out_stereo`. Returns actual frames pulled
-  // (0 if still priming). If an underrun occurs mid-stream, applies a 2 ms fade-out tail to zero
-  // and enters re-priming state so there is no pop.
-  size_t PullStereoFrames(int16_t* out_stereo, size_t requested_frames) {
-    if (!out_stereo || requested_frames == 0 || !primed_) return 0;
+  // Non-destructively pulls up to `max_frames` currently buffered stereo frames into `out_stereo`.
+  // Returns actual frames pulled (0 if still priming or temporarily empty while the hardware
+  // endpoint buffer still has queued frames). NEVER zero-pads or drops `primed_` on partial reads.
+  size_t PullAvailableStereoFrames(int16_t* out_stereo, size_t max_frames) {
+    if (!out_stereo || max_frames == 0 || !primed_) return 0;
 
     const size_t avail = BufferedFrames();
-    if (avail == 0) {
-      // Underrun: emit a short fade-out ramp from last sample to silence, then re-prime.
-      primed_ = false;
-      const size_t fade = std::min(kCrossfadeFrames, requested_frames);
-      for (size_t i = 0; i < fade; ++i) {
-        float w = 1.0f - static_cast<float>(i + 1) / static_cast<float>(fade);
-        out_stereo[i * 2] = static_cast<int16_t>(std::lrintf(static_cast<float>(last_l_) * w));
-        out_stereo[i * 2 + 1] = static_cast<int16_t>(std::lrintf(static_cast<float>(last_r_) * w));
-      }
-      for (size_t i = fade; i < requested_frames; ++i) {
-        out_stereo[i * 2] = 0;
-        out_stereo[i * 2 + 1] = 0;
-      }
-      last_l_ = 0;
-      last_r_ = 0;
-      return requested_frames;
-    }
+    if (avail == 0) return 0;
 
-    const size_t take = std::min(avail, requested_frames);
+    const size_t take = std::min(avail, max_frames);
     for (size_t i = 0; i < take * 2; ++i) {
       out_stereo[i] = fifo_[i];
     }
@@ -555,27 +539,38 @@ class AudioJitterBuffer {
 
     last_l_ = out_stereo[(take - 1) * 2];
     last_r_ = out_stereo[(take - 1) * 2 + 1];
-
-    if (take < requested_frames) {
-      // Partial underrun at end of buffer: fade out tail smoothly.
-      primed_ = false;
-      const size_t rem = requested_frames - take;
-      const size_t fade = std::min(kCrossfadeFrames, rem);
-      for (size_t i = 0; i < fade; ++i) {
-        float w = 1.0f - static_cast<float>(i + 1) / static_cast<float>(fade);
-        out_stereo[(take + i) * 2] = static_cast<int16_t>(std::lrintf(static_cast<float>(last_l_) * w));
-        out_stereo[(take + i) * 2 + 1] = static_cast<int16_t>(std::lrintf(static_cast<float>(last_r_) * w));
-      }
-      for (size_t i = take + fade; i < requested_frames; ++i) {
-        out_stereo[i * 2] = 0;
-        out_stereo[i * 2 + 1] = 0;
-      }
-      last_l_ = 0;
-      last_r_ = 0;
-      return requested_frames;
-    }
-
     return take;
+  }
+
+  // Called ONLY on a true hardware endpoint underrun (endpoint padding == 0 && jitter buffer empty).
+  // Writes a smooth 2 ms fade-out tail to zero and leaves `primed_ = false` so the next burst
+  // re-primes cleanly without a pop.
+  size_t EmitUnderrunFadeOut(int16_t* out_stereo, size_t frames) {
+    if (!out_stereo || frames == 0 || !primed_) return 0;
+    primed_ = false;
+    const size_t fade = std::min(kCrossfadeFrames, frames);
+    for (size_t i = 0; i < fade; ++i) {
+      float w = 1.0f - static_cast<float>(i + 1) / static_cast<float>(fade);
+      out_stereo[i * 2] = static_cast<int16_t>(std::lrintf(static_cast<float>(last_l_) * w));
+      out_stereo[i * 2 + 1] = static_cast<int16_t>(std::lrintf(static_cast<float>(last_r_) * w));
+    }
+    for (size_t i = fade; i < frames; ++i) {
+      out_stereo[i * 2] = 0;
+      out_stereo[i * 2 + 1] = 0;
+    }
+    last_l_ = 0;
+    last_r_ = 0;
+    return frames;
+  }
+
+  // Convenience pull when the caller requires an exact fixed-size block and treats any shortfall
+  // as an immediate endpoint underrun.
+  size_t PullStereoFrames(int16_t* out_stereo, size_t requested_frames) {
+    if (!out_stereo || requested_frames == 0 || !primed_) return 0;
+    const size_t take = PullAvailableStereoFrames(out_stereo, requested_frames);
+    if (take == requested_frames) return take;
+    const size_t tail = EmitUnderrunFadeOut(out_stereo + take * 2, requested_frames - take);
+    return take + tail;
   }
 
   size_t BufferedFrames() const noexcept { return fifo_.size() / 2; }

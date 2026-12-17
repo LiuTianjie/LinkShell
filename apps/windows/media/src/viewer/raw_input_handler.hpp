@@ -45,7 +45,12 @@ class RawInputHandler {
   static std::string ScanCodeToW3CCode(WORD scan, bool extended);
 
  private:
-  bool ClientPointToNormalized(HWND hwnd, POINT pt, uint16_t* out_x, uint16_t* out_y) const;
+  bool ClientPointToNormalized(
+      HWND hwnd,
+      POINT pt,
+      uint16_t* out_x,
+      uint16_t* out_y,
+      bool clamp_to_content = false) const;
   uint8_t CurrentModifiersMask() const;
   uint8_t CurrentButtonsMask() const;
   void FlushCoalescedPointer(HWND hwnd);
