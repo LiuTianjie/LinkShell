@@ -5,9 +5,13 @@ import {
   useRef,
   useState,
   type ButtonHTMLAttributes,
-  type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
+import {
+  TransformComponent,
+  TransformWrapper,
+  type ReactZoomPanPinchContentRef,
+} from "react-zoom-pan-pinch";
 import { copyImageToClipboard } from "@/core";
 import { DesktopIcon } from "@/icons";
 import {
@@ -23,11 +27,18 @@ export type CopyImageStatus = "idle" | "copied" | "failed";
 
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 8;
-const ZOOM_STEP = 1.25;
 
 function clampZoom(value: number): number {
   if (!Number.isFinite(value)) return 1;
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, value));
+}
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
 }
 
 function inferImageFilename(src: string, alt?: string): string {
@@ -256,23 +267,14 @@ export function ImageLightboxDialog({
 }: ImageLightboxDialogProps) {
   const labels = usePrimitiveLabels();
   const imgRef = useRef<HTMLImageElement | null>(null);
-  const stageRef = useRef<HTMLDivElement | null>(null);
+  const transformRef = useRef<ReactZoomPanPinchContentRef | null>(null);
 
   const [scale, setScale] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
   const [rotation, setRotation] = useState(0);
   const [checkerboard, setCheckerboard] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
   const [internalIndex, setInternalIndex] = useState<number>(0);
-
-  const dragRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    originX: number;
-    originY: number;
-  } | null>(null);
 
   const items = useMemo<readonly LightboxImage[]>(() => {
     if (!image) return [];
@@ -292,21 +294,14 @@ export function ImageLightboxDialog({
   const activeImage = image ? (items[internalIndex] ?? image) : null;
   const hasGallery = items.length > 1;
   const { status, copy } = useCopyImage(activeImage?.src, imgRef);
+  const animMs = prefersReducedMotion() ? 0 : 160;
 
-  const resetView = useCallback(() => {
-    setScale(1);
-    setPan({ x: 0, y: 0 });
-    setRotation(0);
-  }, []);
-
-  // Reset zoom/pan/rotation whenever switching to a different image.
+  // Reset UI state whenever switching to a different image (TransformWrapper remounts via key).
   useEffect(() => {
     setScale(1);
-    setPan({ x: 0, y: 0 });
     setRotation(0);
     setNaturalSize(null);
     setDragging(false);
-    dragRef.current = null;
   }, [activeImage?.src]);
 
   const computeActualSizeScale = useCallback((): number => {
@@ -318,50 +313,29 @@ export function ImageLightboxDialog({
     return clampZoom(naturalSize.w / baseWidth);
   }, [naturalSize, scale]);
 
-  const zoomAtPoint = useCallback((nextScaleRaw: number, clientX?: number, clientY?: number) => {
-    const nextScale = clampZoom(nextScaleRaw);
-    setScale((prevScale) => {
-      if (nextScale <= 1.001 && nextScale >= 0.999) {
-        setPan({ x: 0, y: 0 });
-        return 1;
-      }
-      if (nextScale <= 1) {
-        setPan({ x: 0, y: 0 });
-        return nextScale;
-      }
-      const stage = stageRef.current;
-      if (stage && clientX !== undefined && clientY !== undefined && prevScale > 0) {
-        const rect = stage.getBoundingClientRect();
-        const cx = clientX - (rect.left + rect.width / 2);
-        const cy = clientY - (rect.top + rect.height / 2);
-        const ratio = nextScale / prevScale;
-        setPan((prevPan) => ({
-          x: cx - (cx - prevPan.x) * ratio,
-          y: cy - (cy - prevPan.y) * ratio,
-        }));
-      }
-      return nextScale;
-    });
-  }, []);
+  const resetView = useCallback(() => {
+    setRotation(0);
+    void transformRef.current?.resetTransform(animMs);
+  }, [animMs]);
 
   const zoomIn = useCallback(() => {
-    zoomAtPoint(scale * ZOOM_STEP);
-  }, [scale, zoomAtPoint]);
+    const step = scale >= 2 ? 0.5 : 0.25;
+    void transformRef.current?.zoomIn(step, animMs);
+  }, [animMs, scale]);
 
   const zoomOut = useCallback(() => {
-    zoomAtPoint(scale / ZOOM_STEP);
-  }, [scale, zoomAtPoint]);
+    const step = scale > 2 ? 0.5 : 0.25;
+    void transformRef.current?.zoomOut(step, animMs);
+  }, [animMs, scale]);
 
   const toggleActualSize = useCallback(() => {
     const target = computeActualSizeScale();
     if (Math.abs(scale - target) < 0.08 && scale > 1.05) {
-      setScale(1);
-      setPan({ x: 0, y: 0 });
+      void transformRef.current?.resetTransform(animMs);
     } else {
-      setScale(target);
-      setPan({ x: 0, y: 0 });
+      void transformRef.current?.centerView(target, animMs);
     }
-  }, [computeActualSizeScale, scale]);
+  }, [animMs, computeActualSizeScale, scale]);
 
   const rotateCw = useCallback(() => {
     setRotation((prev) => (prev + 90) % 360);
@@ -382,21 +356,6 @@ export function ImageLightboxDialog({
     if (!activeImage) return;
     void downloadImageFile(activeImage.src, activeImage.alt, imgRef.current);
   }, [activeImage]);
-
-  // Non-passive wheel zoom so scroll wheel & trackpad pinch zoom smoothly without scrolling behind.
-  useEffect(() => {
-    const stage = stageRef.current;
-    if (!activeImage || !stage) return undefined;
-    const onWheel = (event: WheelEvent) => {
-      event.preventDefault();
-      // Trackpad pinch sets `ctrlKey = true` with small deltas; regular wheel uses larger steps.
-      const sensitivity = event.ctrlKey ? 0.01 : 0.0018;
-      const factor = Math.exp(-event.deltaY * sensitivity);
-      zoomAtPoint(scale * factor, event.clientX, event.clientY);
-    };
-    stage.addEventListener("wheel", onWheel, { passive: false });
-    return () => stage.removeEventListener("wheel", onWheel);
-  }, [activeImage, scale, zoomAtPoint]);
 
   // Cmd/Ctrl+C (or Edit -> Copy) while viewing an image copies the image itself.
   useEffect(() => {
@@ -490,51 +449,6 @@ export function ImageLightboxDialog({
     zoomOut,
   ]);
 
-  const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || scale <= 1.01) return;
-    if ((event.target as HTMLElement | null)?.closest("button")) return;
-    event.preventDefault();
-    event.currentTarget.setPointerCapture?.(event.pointerId);
-    dragRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      originX: pan.x,
-      originY: pan.y,
-    };
-    setDragging(true);
-  };
-
-  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    setPan({
-      x: drag.originX + (event.clientX - drag.startX),
-      y: drag.originY + (event.clientY - drag.startY),
-    });
-  };
-
-  const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
-    dragRef.current = null;
-    setDragging(false);
-  };
-
-  const handleDoubleClick = (event: React.MouseEvent<HTMLImageElement>) => {
-    event.stopPropagation();
-    if (scale > 1.05) {
-      setScale(1);
-      setPan({ x: 0, y: 0 });
-    } else {
-      const target = Math.min(4, Math.max(2, computeActualSizeScale()));
-      zoomAtPoint(target, event.clientX, event.clientY);
-    }
-  };
-
   const zoomPercent = Math.round(scale * 100);
   const canPan = scale > 1.01;
 
@@ -589,15 +503,10 @@ export function ImageLightboxDialog({
       <DialogBody className="ls-lightbox-body">
         {activeImage && (
           <div
-            ref={stageRef}
             className="ls-lightbox-stage"
             data-checkerboard={checkerboard ? "true" : undefined}
             data-pannable={canPan ? "true" : undefined}
             data-dragging={dragging ? "true" : undefined}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerCancel={handlePointerUp}
           >
             {hasGallery ? (
               <button
@@ -611,24 +520,47 @@ export function ImageLightboxDialog({
               </button>
             ) : null}
 
-            <div className="ls-lightbox-frame">
-              <img
-                ref={imgRef}
-                src={activeImage.src}
-                alt={activeImage.alt}
-                draggable={false}
-                style={{
-                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale}) rotate(${rotation}deg)`,
-                }}
-                onDoubleClick={handleDoubleClick}
-                onLoad={(event) => {
-                  const el = event.currentTarget;
-                  if (el.naturalWidth > 0 && el.naturalHeight > 0) {
-                    setNaturalSize({ w: el.naturalWidth, h: el.naturalHeight });
-                  }
-                }}
-              />
-            </div>
+            <TransformWrapper
+              key={activeImage.src}
+              ref={transformRef}
+              initialScale={1}
+              minScale={MIN_ZOOM}
+              maxScale={MAX_ZOOM}
+              centerOnInit
+              centerZoomedOut
+              limitToBounds
+              smooth
+              wheel={{ step: 0.16 }}
+              pinch={{ step: 5 }}
+              doubleClick={{ mode: "toggle", step: 1.5, animationTime: animMs }}
+              panning={{ disabled: !canPan, velocityDisabled: false }}
+              zoomAnimation={{ animationTime: animMs }}
+              onTransform={(_, state) => setScale(state.scale)}
+              onPanningStart={() => setDragging(true)}
+              onPanningStop={() => setDragging(false)}
+            >
+              <TransformComponent
+                disableStyleInjection
+                wrapperClass="ls-lightbox-transform-wrapper"
+                contentClass="ls-lightbox-frame"
+              >
+                <img
+                  ref={imgRef}
+                  src={activeImage.src}
+                  alt={activeImage.alt}
+                  draggable={false}
+                  style={{
+                    transform: `rotate(${rotation}deg)`,
+                  }}
+                  onLoad={(event) => {
+                    const el = event.currentTarget;
+                    if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+                      setNaturalSize({ w: el.naturalWidth, h: el.naturalHeight });
+                    }
+                  }}
+                />
+              </TransformComponent>
+            </TransformWrapper>
 
             {hasGallery ? (
               <button

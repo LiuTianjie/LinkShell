@@ -139,7 +139,7 @@ export function extractTableMarkdown(table: HTMLTableElement): string {
   return [header, sep, ...body].join("\n");
 }
 
-function MarkdownTable({ children }: { children: ReactNode }) {
+export function MarkdownTable({ children }: { children: ReactNode }) {
   const labels = usePrimitiveLabels();
   const tableRef = useRef<HTMLTableElement | null>(null);
   const [copiedMode, setCopiedMode] = useState<"tsv" | "md" | null>(null);

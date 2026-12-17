@@ -87,8 +87,13 @@ import {
   resolveFileHrefTarget,
 } from "../session/session-helpers";
 import { DesktopIcon } from "@/icons";
-import { MarkdownImage } from "../session/MarkdownView";
-import { CopyImageButton, ImageLightboxDialog, downloadImageFile } from "../session/ImageLightboxDialog";
+import { MarkdownImage, MarkdownTable } from "../session/MarkdownView";
+import {
+  CopyImageButton,
+  ImageLightboxDialog,
+  downloadImageFile,
+  type LightboxImage,
+} from "../session/ImageLightboxDialog";
 
 function safeMarkdownUrlTransform(url: string): string {
   const trimmed = url.trim();
@@ -528,7 +533,28 @@ export function FileViewerTabPanel({
   const [reloadTick, setReloadTick] = useState(0);
   const [saveUnsupported, setSaveUnsupported] = useState(false);
 
-  const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
+  const [lightboxState, setLightboxState] = useState<{
+    image: LightboxImage;
+    gallery: LightboxImage[];
+  } | null>(null);
+  const openLightbox = useCallback((src: string, alt: string, collectFromMarkdown = false) => {
+    const gallery: LightboxImage[] = [];
+    if (collectFromMarkdown && markdownBodyRef.current) {
+      const seen = new Set<string>();
+      for (const img of Array.from(
+        markdownBodyRef.current.querySelectorAll<HTMLImageElement>("img.ls-md-image[src]"),
+      )) {
+        const itemSrc = img.getAttribute("src") ?? img.src;
+        if (!itemSrc || seen.has(itemSrc)) continue;
+        seen.add(itemSrc);
+        gallery.push({ src: itemSrc, alt: img.alt || "" });
+      }
+    }
+    if (!gallery.some((item) => item.src === src)) {
+      gallery.unshift({ src, alt });
+    }
+    setLightboxState({ image: { src, alt }, gallery });
+  }, []);
   const [markdownMode, setMarkdownMode] = useState<"preview" | "source">(() =>
     parsedAnchor.startLine
       ? "source"
@@ -2010,7 +2036,7 @@ export function FileViewerTabPanel({
                     alt={loadedFile.path}
                     className="inspector-file-image"
                     data-zoomable="true"
-                    onClick={() => setLightboxImage({ src: imageSrc, alt: loadedFile.path })}
+                    onClick={() => openLightbox(imageSrc, loadedFile.path)}
                   />
                   <span className="ls-image-hover-actions">
                     <button
@@ -2022,7 +2048,7 @@ export function FileViewerTabPanel({
                       title={t("desktop.inspector.preview")}
                       onClick={(event) => {
                         event.stopPropagation();
-                        setLightboxImage({ src: imageSrc, alt: loadedFile.path });
+                        openLightbox(imageSrc, loadedFile.path);
                       }}
                     >
                       <span className="ls-copy-btn__icon" aria-hidden="true">
@@ -2212,11 +2238,7 @@ export function FileViewerTabPanel({
                   );
                 },
                 table({ children }) {
-                  return (
-                    <div className="ls-md-table-wrap" tabIndex={0}>
-                      <table>{children}</table>
-                    </div>
-                  );
+                  return <MarkdownTable>{children}</MarkdownTable>;
                 },
                 img(imgProps) {
                   return (
@@ -2227,7 +2249,7 @@ export function FileViewerTabPanel({
                       connection={connection}
                       sessionId={sessionId}
                       cwd={parentOfPath(loadedFile.path) || cwd}
-                      onOpenImage={(src, alt) => setLightboxImage({ src, alt })}
+                      onOpenImage={(src, alt) => openLightbox(src, alt, true)}
                     />
                   );
                 },
@@ -2249,10 +2271,6 @@ export function FileViewerTabPanel({
             >
               {previewMarkdown ?? ""}
             </ReactMarkdown>
-            <ImageLightboxDialog
-              image={lightboxImage}
-              onClose={() => setLightboxImage(null)}
-            />
           </div>
         ) : (
           <>
@@ -2393,6 +2411,16 @@ export function FileViewerTabPanel({
           </>
         )}
       </div>
+      <ImageLightboxDialog
+        image={lightboxState?.image ?? null}
+        gallery={lightboxState?.gallery}
+        onSelectImage={(next) =>
+          setLightboxState((prev) =>
+            prev ? { ...prev, image: next } : { image: next, gallery: [next] },
+          )
+        }
+        onClose={() => setLightboxState(null)}
+      />
     </div>
   );
 }

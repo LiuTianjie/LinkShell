@@ -3178,6 +3178,16 @@
     cursor: grabbing;
   }
 
+  .ls-lightbox-transform-wrapper {
+    position: relative;
+    inline-size: 100%;
+    block-size: 100%;
+    overflow: clip;
+    touch-action: none;
+    -webkit-touch-callout: none;
+    transform: translate3d(0, 0, 0);
+  }
+
   .ls-lightbox-frame {
     inline-size: 100%;
     block-size: 100%;
@@ -3186,6 +3196,8 @@
     align-items: center;
     justify-content: center;
     box-sizing: border-box;
+    transform-origin: 0% 0%;
+    will-change: transform;
   }
 
   .ls-lightbox-frame > img {
@@ -3194,12 +3206,8 @@
     object-fit: contain;
     border-radius: var(--ls-radius-md);
     transform-origin: center center;
-    will-change: transform;
-    transition: transform 100ms ease-out;
-  }
-
-  .ls-lightbox-stage[data-dragging="true"] .ls-lightbox-frame > img {
-    transition: none;
+    transition: transform 140ms ease-out;
+    pointer-events: none;
   }
 
   .ls-lightbox-toolbar {
