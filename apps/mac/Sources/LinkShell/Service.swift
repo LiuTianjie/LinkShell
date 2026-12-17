@@ -212,6 +212,8 @@ final class Service {
       opened.start()
     case "native.answer":
       if let answer = command["answer"] as? String { watchedNative(by: id)?.acceptAnswer(answer) }
+    case "native.candidate":
+      if let candidate = command["candidate"] as? String { watchedNative(by: id)?.addRemoteCandidate(candidate) }
     case "native.configure":
       watchedNative(by: id)?.configure(command)
     case "native.audio":

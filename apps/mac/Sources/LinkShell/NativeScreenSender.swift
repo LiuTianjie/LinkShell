@@ -430,6 +430,76 @@ enum NativeSenderInput {
   }
 }
 
+/// Parses optional `turnServers` (ICE server dict array or JSON string) and `relayKbps`
+/// (`turn_max_kbps`) from `native.open` IPC payloads.
+enum NativeSenderTurnConfig {
+  static func parse(command: [String: Any]) -> (turnServersJson: String?, turnMaxKbps: UInt32) {
+    var json: String? = nil
+    if let raw = command["turnServers"] as? String {
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmed.isEmpty { json = trimmed }
+    } else if let list = command["turnServers"] as? [[String: Any]], !list.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: list),
+              let str = String(data: data, encoding: .utf8), !str.isEmpty {
+      json = str
+    } else if let list = command["turnServers"] as? [Any], !list.isEmpty,
+              JSONSerialization.isValidJSONObject(list),
+              let data = try? JSONSerialization.data(withJSONObject: list),
+              let str = String(data: data, encoding: .utf8), !str.isEmpty {
+      json = str
+    }
+
+    var maxKbps: UInt32 = 0
+    if let num = command["relayKbps"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+      let v = num.intValue
+      if v > 0 { maxKbps = UInt32(min(v, Int(UInt32.max))) }
+    }
+    return (json, maxKbps)
+  }
+}
+
+/// Bounded FIFO buffer for early trickled remote candidates arriving before `transport` exists.
+struct NativeRemoteCandidateQueue {
+  static let maxEntries = 64
+  private var items: [String] = []
+
+  var count: Int { items.count }
+
+  mutating func enqueue(_ candidateJson: String) {
+    guard !candidateJson.isEmpty else { return }
+    if items.count >= Self.maxEntries {
+      items.removeFirst()
+    }
+    items.append(candidateJson)
+  }
+
+  mutating func drain() -> [String] {
+    guard !items.isEmpty else { return [] }
+    let out = items
+    items.removeAll(keepingCapacity: false)
+    return out
+  }
+
+  mutating func clear() {
+    items.removeAll(keepingCapacity: false)
+  }
+}
+
+/// Deduplicates `native.path` (`relayed: Bool`) emissions across state-change and 1 Hz stats polls.
+struct NativePathRelayTracker {
+  private(set) var lastReported: Bool?
+
+  mutating func update(_ relayed: Bool) -> Bool {
+    guard lastReported != relayed else { return false }
+    lastReported = relayed
+    return true
+  }
+
+  mutating func reset() {
+    lastReported = nil
+  }
+}
+
 // MARK: - Native UDP Screen Sender
 
 /// Direct UDP native screen sender backed by the Rust `linkshell_transport` core:
@@ -458,6 +528,8 @@ final class NativeScreenSender {
   private let initialMaxFps: Int
   private let initialCodec: String
   private let initialChromaPref: String
+  private let initialTurnServersJson: String?
+  private let initialTurnMaxKbps: UInt32
   private let matchWanted: ScreenMatch.Wanted?
   private var audioEnabled: Bool
   private var excludesCurrentProcessAudio: Bool
@@ -520,6 +592,7 @@ final class NativeScreenSender {
   private var cachedBounds: (id: CGDirectDisplayID, rect: CGRect, at: TimeInterval) = (0, .zero, 0)
   private var cursorSeq: UInt32 = 1
   private var cursorTimer: DispatchSourceTimer?
+  private var lastActivityEmitAt: TimeInterval = 0
 
   // Main-queue owned state
   private var closed = false
@@ -527,6 +600,8 @@ final class NativeScreenSender {
   private var peerSupportsHevc = true
   private var peerSupportsYuv444 = false
   private var peerSupportsLtr = true
+  private var pendingRemoteCandidates = NativeRemoteCandidateQueue()
+  private var pathRelayTracker = NativePathRelayTracker()
   private var configurations = ScreenConfigurationQueue()
   private var appliedConfiguration: ScreenConfiguration?
   private var heldConfiguration: [String: Any]?
@@ -546,6 +621,9 @@ final class NativeScreenSender {
     self.initialCodec = (command["codec"] as? String) == "h264" ? "h264" : "hevc"
     let rawChroma = (command["chroma"] as? String)?.lowercased() ?? "auto"
     self.initialChromaPref = ["444", "420", "auto"].contains(rawChroma) ? rawChroma : "auto"
+    let turnCfg = NativeSenderTurnConfig.parse(command: command)
+    self.initialTurnServersJson = turnCfg.turnServersJson
+    self.initialTurnMaxKbps = turnCfg.turnMaxKbps
     self.matchWanted = ScreenMatch.Wanted(command["match"])
     self.audioEnabled = (command["audio"] as? Bool) ?? false
     self.excludesCurrentProcessAudio = (command["excludesCurrentProcessAudio"] as? Bool) ?? false
@@ -571,6 +649,8 @@ final class NativeScreenSender {
     cfg.supportsHevc = initialCodec != "h264"
     cfg.supportsYuv444 = offer444
     cfg.supportsLtr = true
+    cfg.turnServersJson = initialTurnServersJson
+    cfg.turnMaxKbps = initialTurnMaxKbps
 
     // Initialize and lock-publish `micReceiver` BEFORE creating `NativeTransportSession` / wiring
     // callbacks so the Rust I/O thread never races with main-thread mic setup.
@@ -586,18 +666,24 @@ final class NativeScreenSender {
     _micReceiverLocked = receiver
     micLock.unlock()
 
-    guard let session = NativeTransportSession(sender: true, config: cfg),
-          let offerJson = session.senderOfferJSON() else {
+    guard let session = NativeTransportSession(sender: true, config: cfg) else {
       link.log("native UDP sender init failed")
       emit(["t": "native.state", "state": "failed", "reason": "native_udp_init_failed"])
       close()
       return
     }
     transport = session
+    // Wire callbacks BEFORE `senderOfferJSON()` so async post-offer trickle candidates are never missed.
     wireTransportCallbacks(session)
+    guard let offerJson = session.senderOfferJSON() else {
+      link.log("native UDP sender offer generation failed")
+      emit(["t": "native.state", "state": "failed", "reason": "native_udp_init_failed"])
+      close()
+      return
+    }
     emitMicStatus(receiver.currentStatus())
 
-    link.log("native UDP sender offer: ips=\(advertised.joined(separator: ",")) maxWidth=\(initialMaxWidth) maxFps=\(initialMaxFps) codec=\(initialCodec) chromaPref=\(initialChromaPref) hw444=\(localHardware444)")
+    link.log("native UDP sender offer: ips=\(advertised.joined(separator: ",")) maxWidth=\(initialMaxWidth) maxFps=\(initialMaxFps) codec=\(initialCodec) chromaPref=\(initialChromaPref) hw444=\(localHardware444) turn=\(initialTurnServersJson != nil) relayKbps=\(initialTurnMaxKbps)")
 
     // Emit offer immediately before ScreenCaptureKit finishes warming up (saves 40-150 ms).
     emit([
@@ -607,6 +693,11 @@ final class NativeScreenSender {
       "chroma": offer444 ? "444" : "420",
       "ltr": true,
     ])
+
+    // Flush any early remote trickle candidates received before `transport` existed.
+    for candidateJson in pendingRemoteCandidates.drain() {
+      _ = session.addRemoteCandidateJson(candidateJson)
+    }
 
     awake = Awake()
     resolveInitialDisplay()
@@ -669,6 +760,17 @@ final class NativeScreenSender {
       link.log("native UDP sender rejected invalid answer")
       emit(["t": "native.state", "state": "failed", "reason": "invalid_native_answer"])
       close()
+    }
+  }
+
+  /// Forwards a trickled remote candidate (`{"ip":"...","port":...,"relayed":...}`) into the Rust
+  /// transport, buffering FIFO if it arrives before `transport` is created.
+  func addRemoteCandidate(_ candidateJson: String) {
+    guard !closed, !candidateJson.isEmpty else { return }
+    if let transport {
+      _ = transport.addRemoteCandidateJson(candidateJson)
+    } else {
+      pendingRemoteCandidates.enqueue(candidateJson)
     }
   }
 
@@ -735,6 +837,8 @@ final class NativeScreenSender {
   func close() {
     guard !closed else { return }
     closed = true
+    pendingRemoteCandidates.clear()
+    pathRelayTracker.reset()
     configurations.cancel()
     shapeTimer?.cancel()
     shapeTimer = nil
@@ -816,22 +920,34 @@ final class NativeScreenSender {
       DispatchQueue.main.async { [weak self] in
         guard let self, !self.closed else { return }
         let peer = self.transport?.activePeerAddr()
-        self.link.log(String(format: "native UDP state=%@ path=%@ peer=%@ rtt=%.1fms", stateStr, isLan ? "LAN" : "WAN", peer ?? "-", rttMs))
+        let relayed = self.transport?.stats()?.isRelayed ?? false
+        let pathLabel = relayed ? "TURN" : (isLan ? "LAN" : "WAN")
+        self.link.log(String(format: "native UDP state=%@ path=%@ peer=%@ rtt=%.1fms", stateStr, pathLabel, peer ?? "-", rttMs))
         var stateMsg: [String: Any] = [
           "t": "native.state",
           "state": stateStr,
           "rttMs": rttMs,
           "isLan": isLan,
+          "relayed": relayed,
         ]
         if let peer { stateMsg["peer"] = peer }
         self.emit(stateMsg)
         if state == .connected {
+          self.reportPathIfChanged(relayed: relayed)
           self.capturer?.resendLatest()
           self.startCursorAndShapeTimers()
           self.startStatsTimer()
         } else if state == .failed || state == .disconnected {
           self.close()
         }
+      }
+    }
+
+    session.onLocalCandidate = { [weak self] candidateJson in
+      guard !candidateJson.isEmpty else { return }
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.closed else { return }
+        self.emit(["t": "native.candidate", "candidate": candidateJson])
       }
     }
 
@@ -855,6 +971,7 @@ final class NativeScreenSender {
         if let scrollCmd = NativeSenderInput.pointerScrollCommand(event) {
           self.control?.handle(scrollCmd)
         }
+        self.noteInputActivity()
       }
     }
 
@@ -873,6 +990,7 @@ final class NativeScreenSender {
           self.control?.handleMove(x: point.x, y: point.y)
         }
         self.control?.handle(decoded.command)
+        self.noteInputActivity()
       }
     }
 
@@ -1717,12 +1835,14 @@ final class NativeScreenSender {
       guard let self, !self.closed, let stats = self.transport?.stats() else { return }
       let rttMs = Double(stats.rttUs) / 1000.0
       self.updateTelemetry(rttMs: rttMs, isLan: stats.isLan)
+      self.reportPathIfChanged(relayed: stats.isRelayed)
       self.statsLogTick += 1
       let peer = self.transport?.activePeerAddr()
+      let pathLabel = stats.isRelayed ? "TURN" : (stats.isLan ? "LAN" : "WAN")
       if self.statsLogTick == 1 || self.statsLogTick % 10 == 0 {
         self.link.log(String(
           format: "native stats: path=%@ peer=%@ rtt=%.1fms owd=%.1fms target=%dkbps delivered=%dkbps fec=%d%% frames=%llu bpDrops=%d vtDrops=%llu ltrRec=%llu keyRec=%llu nack=%llu",
-          stats.isLan ? "LAN" : "WAN",
+          pathLabel,
           peer ?? "-",
           rttMs,
           Double(stats.owdExcessUs) / 1000.0,
@@ -1752,12 +1872,31 @@ final class NativeScreenSender {
         "fecRecovered": Int(stats.fecRecoveredShards),
         "framesSent": Int(stats.framesSent),
         "isLan": stats.isLan,
+        "relayed": stats.isRelayed,
       ]
       if let peer { statsMsg["peer"] = peer }
       self.emit(statsMsg)
     }
     timer.resume()
     statsTimer = timer
+  }
+
+  /// Main-queue deduplicated relay-path emitter so Host updates the TURN idle timer only on transitions.
+  private func reportPathIfChanged(relayed: Bool) {
+    guard !closed, pathRelayTracker.update(relayed) else { return }
+    emit(["t": "native.path", "relayed": relayed])
+  }
+
+  /// Input-queue throttled activity heartbeat (at most once every 15s) so TURN-relayed sessions
+  /// stay alive while the viewer actively sends pointer/keyboard input over UDP.
+  private func noteInputActivity() {
+    let now = ProcessInfo.processInfo.systemUptime
+    guard now - lastActivityEmitAt >= 15 else { return }
+    lastActivityEmitAt = now
+    DispatchQueue.main.async { [weak self] in
+      guard let self, !self.closed else { return }
+      self.emit(["t": "native.activity"])
+    }
   }
 
   private func emit(_ payload: [String: Any]) {

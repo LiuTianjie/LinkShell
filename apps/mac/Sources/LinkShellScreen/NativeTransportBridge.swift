@@ -172,6 +172,7 @@ public struct NativeTransportStats: Sendable {
   public let keyframeRecoveries: UInt64
   public let replayRejects: UInt64
   public let authRejects: UInt64
+  public let isRelayed: Bool
 
   fileprivate init(c: LsTransportStats) {
     state = NativeTransportState(rawValue: c.state) ?? .idle
@@ -197,6 +198,7 @@ public struct NativeTransportStats: Sendable {
     keyframeRecoveries = c.keyframe_recoveries
     replayRejects = c.replay_rejects
     authRejects = c.auth_rejects
+    isRelayed = c.is_relayed != 0
   }
 }
 
@@ -211,6 +213,9 @@ public struct NativeTransportConfig {
   public var supportsHevc: Bool = true
   public var supportsYuv444: Bool = false
   public var supportsLtr: Bool = true
+  public var stunServers: String? = nil
+  public var turnServersJson: String? = nil
+  public var turnMaxKbps: UInt32 = 0
 
   public init() {}
 }
@@ -428,6 +433,12 @@ public final class NativeTransportSession {
   public var onCursorEvent: ((UInt32, Double, Double, UInt8) -> Void)?
   public var onAudioPacket: ((Bool, Data) -> Void)?
   public var onControlMessage: ((Data) -> Void)?
+  public var onLocalCandidate: ((String) -> Void)?
+
+  private static func withOptionalCString<R>(_ value: String?, _ body: (UnsafePointer<CChar>?) -> R) -> R {
+    guard let value else { return body(nil) }
+    return value.withCString(body)
+  }
 
   private final class CallbackBox {
     weak var owner: NativeTransportSession?
@@ -504,26 +515,42 @@ public final class NativeTransportSession {
       let owner = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().owner
       owner?.onControlMessage?(Data(bytes: dataPtr, count: len))
     }
+    cbs.on_local_candidate = { jsonPtr, len, ctx in
+      guard let ctx, let jsonPtr, len > 0 else { return }
+      let owner = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().owner
+      let data = Data(bytes: jsonPtr, count: len)
+      if let json = String(data: data, encoding: .utf8), !json.isEmpty {
+        owner?.onLocalCandidate?(json)
+      }
+    }
 
     let advertised = config.advertisedIPs.joined(separator: ",")
+    let turnJson: String? = (config.turnServersJson?.isEmpty == false) ? config.turnServersJson : nil
     let created: OpaquePointer? = config.bindAddr.withCString { bindCStr in
       advertised.withCString { advCStr in
-        var cCfg = LsTransportConfig()
-        cCfg.bind_addr = bindCStr
-        cCfg.advertised_ips = advertised.isEmpty ? nil : advCStr
-        cCfg.has_identity = 0
-        cCfg.has_expected_peer = 0
-        cCfg.initial_bitrate_bps = config.initialBitrateBps
-        cCfg.min_bitrate_bps = config.minBitrateBps
-        cCfg.max_bitrate_bps = config.maxBitrateBps
-        cCfg.handshake_timeout_ms = config.handshakeTimeoutMs
-        cCfg.frame_deadline_ms = config.frameDeadlineMs
-        cCfg.supports_hevc = config.supportsHevc ? 1 : 0
-        cCfg.supports_yuv444 = config.supportsYuv444 ? 1 : 0
-        cCfg.supports_ltr = config.supportsLtr ? 1 : 0
-        return sender
-          ? ls_transport_create_sender(&cCfg, &cbs, retained.toOpaque())
-          : ls_transport_create_receiver(&cCfg, &cbs, retained.toOpaque())
+        Self.withOptionalCString(config.stunServers) { stunCStr in
+          Self.withOptionalCString(turnJson) { turnCStr in
+            var cCfg = LsTransportConfig()
+            cCfg.bind_addr = bindCStr
+            cCfg.advertised_ips = advertised.isEmpty ? nil : advCStr
+            cCfg.has_identity = 0
+            cCfg.has_expected_peer = 0
+            cCfg.initial_bitrate_bps = config.initialBitrateBps
+            cCfg.min_bitrate_bps = config.minBitrateBps
+            cCfg.max_bitrate_bps = config.maxBitrateBps
+            cCfg.handshake_timeout_ms = config.handshakeTimeoutMs
+            cCfg.frame_deadline_ms = config.frameDeadlineMs
+            cCfg.supports_hevc = config.supportsHevc ? 1 : 0
+            cCfg.supports_yuv444 = config.supportsYuv444 ? 1 : 0
+            cCfg.supports_ltr = config.supportsLtr ? 1 : 0
+            cCfg.stun_servers = stunCStr
+            cCfg.turn_servers_json = turnCStr
+            cCfg.turn_max_kbps = config.turnMaxKbps
+            return sender
+              ? ls_transport_create_sender(&cCfg, &cbs, retained.toOpaque())
+              : ls_transport_create_receiver(&cCfg, &cbs, retained.toOpaque())
+          }
+        }
       }
     }
     guard let created else {
@@ -722,5 +749,21 @@ public final class NativeTransportSession {
     let len = ls_transport_active_peer_addr(handle, &buf, buf.count)
     guard len > 0 else { return nil }
     return String(cString: buf)
+  }
+
+  @discardableResult
+  public func addRemoteCandidateJson(_ json: String) -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    guard let handle else { return false }
+    let bytes = Array(json.utf8)
+    guard !bytes.isEmpty else { return false }
+    return bytes.withUnsafeBufferPointer { raw in
+      guard let base = raw.baseAddress else { return false }
+      return ls_transport_add_remote_candidate_json(
+        handle,
+        UnsafeRawPointer(base).assumingMemoryBound(to: CChar.self),
+        bytes.count
+      ) == 0
+    }
   }
 }

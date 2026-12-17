@@ -1269,6 +1269,132 @@ final class NativeTransportTests: XCTestCase {
     receiver.notifyFrameDiscontinuity(frameId: 5, ltrToken: 0)
   }
 
+  func testNativeSenderTurnConfigCandidateQueueAndPathRelayTracker() throws {
+    // 1. Parse `turnServers` array of ICE dicts + `relayKbps` from `native.open`.
+    let parsedArray = NativeSenderTurnConfig.parse(command: [
+      "turnServers": [
+        [
+          "urls": ["turn:1.2.3.4:3478?transport=udp", "stun:1.2.3.4:3478"],
+          "username": "1734400000:machine1",
+          "credential": "secret-hmac",
+        ],
+      ],
+      "relayKbps": 4500,
+    ])
+    let jsonStr = try XCTUnwrap(parsedArray.turnServersJson)
+    let jsonObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [[String: Any]])
+    XCTAssertEqual(jsonObj.count, 1)
+    XCTAssertEqual(jsonObj[0]["username"] as? String, "1734400000:machine1")
+    XCTAssertEqual(parsedArray.turnMaxKbps, 4500)
+
+    // Pre-serialized JSON string + invalid/boolean `relayKbps` handled safely.
+    let parsedString = NativeSenderTurnConfig.parse(command: [
+      "turnServers": " [{\"urls\":[\"turn:5.6.7.8:3478\"]}] ",
+      "relayKbps": true,
+    ])
+    XCTAssertEqual(parsedString.turnServersJson, "[{\"urls\":[\"turn:5.6.7.8:3478\"]}]")
+    XCTAssertEqual(parsedString.turnMaxKbps, 0)
+
+    let parsedEmpty = NativeSenderTurnConfig.parse(command: ["turnServers": [], "relayKbps": -100])
+    XCTAssertNil(parsedEmpty.turnServersJson)
+    XCTAssertEqual(parsedEmpty.turnMaxKbps, 0)
+
+    // 2. Bounded FIFO early remote candidate queue.
+    var queue = NativeRemoteCandidateQueue()
+    queue.enqueue("")
+    XCTAssertEqual(queue.count, 0)
+    queue.enqueue("{\"ip\":\"1.1.1.1\",\"port\":1000,\"relayed\":false}")
+    queue.enqueue("{\"ip\":\"2.2.2.2\",\"port\":2000,\"relayed\":true}")
+    XCTAssertEqual(queue.drain(), [
+      "{\"ip\":\"1.1.1.1\",\"port\":1000,\"relayed\":false}",
+      "{\"ip\":\"2.2.2.2\",\"port\":2000,\"relayed\":true}",
+    ])
+    XCTAssertTrue(queue.drain().isEmpty)
+    for i in 0..<(NativeRemoteCandidateQueue.maxEntries + 5) {
+      queue.enqueue("{\"ip\":\"10.0.0.1\",\"port\":\(1000 + i),\"relayed\":false}")
+    }
+    XCTAssertEqual(queue.count, NativeRemoteCandidateQueue.maxEntries)
+    let bounded = queue.drain()
+    XCTAssertEqual(bounded.first, "{\"ip\":\"10.0.0.1\",\"port\":1005,\"relayed\":false}")
+    XCTAssertEqual(bounded.last, "{\"ip\":\"10.0.0.1\",\"port\":\(1000 + NativeRemoteCandidateQueue.maxEntries + 4),\"relayed\":false}")
+    queue.enqueue("{\"ip\":\"3.3.3.3\",\"port\":3000,\"relayed\":false}")
+    queue.clear()
+    XCTAssertEqual(queue.count, 0)
+
+    // 3. Deduplicated `native.path` (`isRelayed`) transition tracker.
+    var tracker = NativePathRelayTracker()
+    XCTAssertTrue(tracker.update(false), "first path observation emits once")
+    XCTAssertFalse(tracker.update(false), "repeated direct path is deduplicated")
+    XCTAssertTrue(tracker.update(true), "direct -> TURN emits once")
+    XCTAssertFalse(tracker.update(true), "repeated TURN path is deduplicated")
+    XCTAssertTrue(tracker.update(false), "TURN -> direct roam-up emits once")
+    tracker.reset()
+    XCTAssertNil(tracker.lastReported)
+    XCTAssertTrue(tracker.update(false), "after close/reset, first state emits again")
+  }
+
+  func testNativeTransportTurnBridgeTrickleCandidateConnectsAndReportsDirectStats() throws {
+    // Advertise an unreachable dummy endpoint in the offer so connection ONLY succeeds via
+    // `addRemoteCandidateJson` trickling the sender's real bound loopback port!
+    var senderCfg = NativeTransportConfig()
+    senderCfg.bindAddr = "127.0.0.1:0"
+    senderCfg.advertisedIPs = ["192.0.2.1"]
+    senderCfg.stunServers = "off"
+    senderCfg.turnServersJson = nil
+    senderCfg.turnMaxKbps = 4500
+
+    var receiverCfg = NativeTransportConfig()
+    receiverCfg.bindAddr = "127.0.0.1:0"
+    receiverCfg.advertisedIPs = ["127.0.0.1"]
+    receiverCfg.stunServers = "off"
+    receiverCfg.turnServersJson = nil
+    receiverCfg.turnMaxKbps = 4500
+
+    let sender = try XCTUnwrap(NativeTransportSession(sender: true, config: senderCfg))
+    let receiver = try XCTUnwrap(NativeTransportSession(sender: false, config: receiverCfg))
+    defer { sender.close(); receiver.close() }
+
+    var localCandidates: [String] = []
+    sender.onLocalCandidate = { localCandidates.append($0) }
+    receiver.onLocalCandidate = { localCandidates.append($0) }
+
+    let connected = expectation(description: "trickle-connected")
+    connected.expectedFulfillmentCount = 2
+    var sOnce = false
+    var rOnce = false
+    sender.onStateChanged = { st, _, _ in
+      if st == .connected && !sOnce { sOnce = true; connected.fulfill() }
+    }
+    receiver.onStateChanged = { st, _, _ in
+      if st == .connected && !rOnce { rOnce = true; connected.fulfill() }
+    }
+
+    let offer = try XCTUnwrap(sender.senderOfferJSON())
+    let answer = try XCTUnwrap(receiver.receiverConnectOffer(json: offer))
+    XCTAssertTrue(sender.senderAcceptAnswer(json: answer))
+
+    // Invalid candidate JSON must return false safely.
+    XCTAssertFalse(receiver.addRemoteCandidateJson("not-json"))
+    XCTAssertFalse(receiver.addRemoteCandidateJson(""))
+
+    // Trickle the sender's actual loopback port into the receiver via C FFI.
+    let senderPort = sender.localPort
+    XCTAssertGreaterThan(senderPort, 0)
+    let trickle = "{\"ip\":\"127.0.0.1\",\"port\":\(senderPort),\"relayed\":false}"
+    XCTAssertTrue(receiver.addRemoteCandidateJson(trickle))
+
+    wait(for: [connected], timeout: 3.0)
+    let sStats = try XCTUnwrap(sender.stats())
+    let rStats = try XCTUnwrap(receiver.stats())
+    XCTAssertEqual(sStats.state, .connected)
+    XCTAssertEqual(rStats.state, .connected)
+    XCTAssertFalse(sStats.isRelayed, "direct loopback connection must report isRelayed == false")
+    XCTAssertFalse(rStats.isRelayed, "direct loopback connection must report isRelayed == false")
+    XCTAssertNotNil(sender.activePeerAddr())
+    XCTAssertNotNil(receiver.activePeerAddr())
+    _ = localCandidates
+  }
+
   private func makeDesktopTextPixelBuffer(width: Int, height: Int, bgra: Bool, variant: Int = 0) throws -> CVPixelBuffer {
     var pb: CVPixelBuffer?
     let fmt = bgra ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
