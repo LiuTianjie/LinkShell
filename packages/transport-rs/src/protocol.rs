@@ -644,6 +644,17 @@ impl FrameReassembler {
     /// Generates fine-grained per-stripe NACK bitmasks and expires overdue unrecoverable frames.
     /// Returns `(nacks, needs_recovery_now)`.
     pub fn collect_nacks_and_expire(&mut self, now_us: u64, rtt_us: u32) -> (Vec<NackEntry>, bool) {
+        self.collect_nacks_and_expire_with_rate(now_us, rtt_us, 0.0)
+    }
+
+    /// Rate-aware variant that scales independent recovery frame deadlines with actual frame size
+    /// and observed receive bitrate so large IDRs on 5.5-25 Mbps WAN links never expire half-sent.
+    pub fn collect_nacks_and_expire_with_rate(
+        &mut self,
+        now_us: u64,
+        rtt_us: u32,
+        rx_rate_bps: f64,
+    ) -> (Vec<NackEntry>, bool) {
         let mut nacks = Vec::new();
         let mut expired_any = false;
         if self.recovery_pending_notify {
@@ -663,19 +674,33 @@ impl FrameReassembler {
         // Wait at least 2*RTT (clamped 8-35 ms) of silence before assuming tail/unseen stripes dropped,
         // so normal Wi-Fi aggregation jitter and multi-stripe pacing never trigger premature u64::MAX NACKs.
         let tail_quiet_us = (rtt_us as u64).saturating_mul(2).clamp(8_000, 35_000);
-        // Scale effective deadlines cleanly with SRTT so constrained WAN links never expire valid recovery frames!
+        // Scale effective deadlines cleanly with SRTT + serialization time so constrained WAN links
+        // never expire valid recovery frames mid-flight (#74 P0-2).
         let delta_limit = self
             .frame_deadline_us
             .max((rtt_us as u64).saturating_mul(2).saturating_add(40_000));
-        let indep_limit = (self.frame_deadline_us * 3)
-            .max((rtt_us as u64).saturating_mul(3).saturating_add(120_000))
-            .max(450_000);
+        let indep_base = (self.frame_deadline_us * 3)
+            .max((rtt_us as u64).saturating_mul(3).saturating_add(150_000))
+            .max(500_000);
+        let serial_bps = if rx_rate_bps > 500_000.0 {
+            rx_rate_bps
+        } else {
+            3_000_000.0
+        };
         let mut to_remove = Vec::new();
 
         for (&fid, assembly) in self.pending.iter_mut() {
             let age = now_us.saturating_sub(assembly.first_arrived_us);
             let limit = if assembly.meta.is_independent() {
-                indep_limit
+                let est_serial_us = ((assembly.frame_bytes as f64) * 1.35 * 8.0 * 1_000_000.0
+                    / serial_bps) as u64;
+                indep_base
+                    .max(
+                        est_serial_us
+                            .saturating_add((rtt_us as u64).saturating_mul(3))
+                            .saturating_add(150_000),
+                    )
+                    .clamp(500_000, 2_000_000)
             } else {
                 delta_limit
             };
@@ -815,6 +840,17 @@ impl FrameReassembler {
     pub fn mark_decode_error(&mut self) {
         self.needs_recovery = true;
         self.needs_keyframe = true;
+        self.recovery_pending_notify = true;
+        self.complete.clear();
+        self.complete_gap_since_us = None;
+        self.last_gap_nack_us = 0;
+    }
+
+    /// Marks an LTR-preserving soft receiver discontinuity (e.g. decode mailbox shed or
+    /// `ref_frame_id` gap without hardware DPB corruption) so Sender can recover via a small
+    /// LTR-P refresh instead of wiping LTR and blasting a huge IDR.
+    pub fn mark_soft_discontinuity(&mut self) {
+        self.needs_recovery = true;
         self.recovery_pending_notify = true;
         self.complete.clear();
         self.complete_gap_since_us = None;
@@ -964,6 +1000,23 @@ impl LtrRecoveryTracker {
         if self.supports_ltr && last_good_ltr > 0 {
             self.on_frame_decoded_ack(last_good_frame, last_good_ltr);
         }
+        if self.supports_ltr && self.confirmed_ltr_token.is_some() {
+            self.pending_ltr_refresh = true;
+        } else {
+            self.pending_keyframe = true;
+            self.pending_ltr_refresh = false;
+        }
+    }
+
+    pub fn confirmed_frame_id(&self) -> u32 {
+        self.confirmed_frame_id
+    }
+
+    /// Invoked when an independent recovery frame expired locally inside Sender's own pacing queue
+    /// before finishing transmission, so Sender immediately re-arms recovery without waiting for
+    /// that aborted frame's in-flight cooldown.
+    pub fn on_local_indep_frame_expired(&mut self) {
+        self.last_recovery_sent_us = 0;
         if self.supports_ltr && self.confirmed_ltr_token.is_some() {
             self.pending_ltr_refresh = true;
         } else {
@@ -2201,5 +2254,55 @@ mod tests {
         let idr5 = fragment_video_frame(make_meta(5, 0, FRAME_FLAG_KEY), &[5u8; 400], 66_000, |_| 0).unwrap();
         assert_eq!(reassembler.on_shard(idr5[0].clone(), 66_000).unwrap().meta.frame_id, 5);
         assert!(!reassembler.needs_keyframe());
+    }
+
+    #[test]
+    fn reassembler_scales_indep_deadline_for_large_wan_idr_and_soft_discontinuity_accepts_ltr_p() {
+        let mut reassembler = FrameReassembler::new(150);
+        let make_meta = |fid: u32, flags: u8| VideoFrameMeta {
+            frame_id: fid,
+            ref_frame_id: 0,
+            ltr_token: 42,
+            captured_us: fid as u64 * 16_000,
+            width: 1920,
+            height: 1080,
+            codec: 2,
+            chroma: 0,
+            flags,
+            dirty_pct: 100,
+        };
+
+        // Large 200 KB IDR on a 3 Mbps constrained WAN link takes ~720ms wire serialization.
+        // Deliver all shards except the last at t=0; at t=600ms (> old 450ms cliff!), it MUST NOT expire!
+        let big_payload = vec![0x55; 200_000];
+        let shards = fragment_video_frame(make_meta(1, FRAME_FLAG_KEY), &big_payload, 10_000, |_| 0).unwrap();
+        assert!(shards.len() > 100);
+        for sh in &shards[..shards.len() - 1] {
+            assert!(reassembler.on_shard(sh.clone(), 10_000).is_none());
+        }
+        let (_nacks, expired_at_600ms) =
+            reassembler.collect_nacks_and_expire_with_rate(610_000, 40_000, 3_000_000.0);
+        assert!(
+            !expired_at_600ms,
+            "200KB WAN IDR must NOT expire at 600ms on 3 Mbps link (serialization-scaled deadline)"
+        );
+        // Delivering the final shard at t=650ms completes the IDR cleanly!
+        let completed = reassembler
+            .on_shard(shards.last().unwrap().clone(), 650_000)
+            .expect("200KB WAN IDR must still be pending and complete at 650ms");
+        assert_eq!(completed.meta.frame_id, 1);
+        assert_eq!(completed.data.len(), big_payload.len());
+
+        // Soft discontinuity (decode_ok == 2) sets needs_recovery without requiring a full IDR,
+        // so an incoming LTR-P refresh frame recovers cleanly!
+        reassembler.mark_soft_discontinuity();
+        assert!(reassembler.needs_recovery());
+        assert!(!reassembler.needs_keyframe());
+        let ltr_p = fragment_video_frame(make_meta(2, FRAME_FLAG_LTR_REFRESH), &[0x77; 400], 700_000, |_| 0).unwrap();
+        let recovered = reassembler
+            .on_shard(ltr_p[0].clone(), 700_000)
+            .expect("soft discontinuity MUST accept LTR-P refresh frame");
+        assert_eq!(recovered.meta.frame_id, 2);
+        assert!(!reassembler.needs_recovery());
     }
 }

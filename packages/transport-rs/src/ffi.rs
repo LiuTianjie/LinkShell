@@ -557,7 +557,7 @@ pub unsafe extern "C" fn ls_transport_notify_frame_decoded(
     catch_unwind(AssertUnwindSafe(|| {
         match (*handle)
             .engine
-            .notify_frame_decoded(frame_id, ltr_token, decode_ok != 0)
+            .notify_frame_decoded_status(frame_id, ltr_token, decode_ok)
         {
             Ok(()) => 0,
             Err(_) => -3,

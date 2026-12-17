@@ -179,6 +179,41 @@ fn is_private_lan_peer(addr: SocketAddr) -> bool {
     classify_peer_addr(addr).0
 }
 
+fn shares_private_lan_subnet(local_eps: &[String], remote_eps: &[String]) -> bool {
+    for le in local_eps {
+        let Ok(la) = le.parse::<SocketAddr>() else { continue };
+        let la = normalize_addr(la);
+        if !is_private_lan_peer(la) {
+            continue;
+        }
+        for re in remote_eps {
+            let Ok(ra) = re.parse::<SocketAddr>() else { continue };
+            let ra = normalize_addr(ra);
+            if !is_private_lan_peer(ra) {
+                continue;
+            }
+            match (la.ip(), ra.ip()) {
+                (IpAddr::V4(a), IpAddr::V4(b)) => {
+                    if (a.is_loopback() && b.is_loopback())
+                        || a.octets()[0..3] == b.octets()[0..3]
+                    {
+                        return true;
+                    }
+                }
+                (IpAddr::V6(a), IpAddr::V6(b)) => {
+                    if (a.is_loopback() && b.is_loopback())
+                        || a.segments()[0..4] == b.segments()[0..4]
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PathEntry {
     pub addr: SocketAddr,
@@ -222,7 +257,7 @@ impl PathEntry {
     /// 3 = Tailscale CGNAT (100.64/10 or fd7a:115c:a1e0::/48)
     fn tier(&self) -> u8 {
         if self.is_private_lan {
-            let rtt_ok = (!self.min_rtt_us.is_finite() || self.min_rtt_us < 20_000.0)
+            let rtt_ok = (!self.min_rtt_us.is_finite() || self.min_rtt_us < 35_000.0)
                 && (self.srtt_us <= 0.0 || self.srtt_us < 100_000.0);
             if rtt_ok && self.loss_ewma < 0.15 {
                 0
@@ -670,6 +705,9 @@ struct SharedState {
     has_fresh_shard_sample: bool,
     last_feedback_tx_us: u64,
     recv_acked_bytes: u64,
+    recv_rate_bps: f64,
+    last_rate_acked_bytes: u64,
+    last_rate_sample_us: u64,
     rx_loss: RxLossTracker,
 
     // Compact binary input state
@@ -813,15 +851,37 @@ impl SharedState {
         if next == TransportState::Connected {
             let now = self.now_us();
             self.connected_since_us = now;
-            if self.cc.rtt_us() > 0 {
+            let private_lan_not_yet_lan = self
+                .paths
+                .active_entry()
+                .map(|e| e.is_private_lan && !self.cc.is_lan())
+                .unwrap_or(false);
+            if self.cc.rtt_us() > 0 && !private_lan_not_yet_lan {
                 self.last_keepalive_tx_us = now.max(1);
             } else {
-                // Force an immediate keepalive ping on the active path so true RTT / `is_lan`
-                // are measured right away even when connected via fallback or legacy peer.
+                // Force an immediate keepalive ping on the active path so true warm RTT / `is_lan`
+                // are measured right away (e.g. fallback, legacy peer, or cold Wi-Fi ARP wakeup).
                 self.last_keepalive_tx_us = 0;
             }
         }
         Some((next, self.cc.rtt_us(), self.cc.is_lan()))
+    }
+
+    /// Returns `(any_indep_draining, any_key_draining)` for unexpired independent recovery frames
+    /// currently sitting in `paced_shards`.
+    fn inflight_independent_state(&self, now_us: u64) -> (bool, bool) {
+        let mut any_indep = false;
+        let mut any_key = false;
+        for item in &self.paced_shards {
+            if now_us <= item.deadline_us && item.shard.meta.is_independent() {
+                any_indep = true;
+                if item.shard.meta.is_key() {
+                    any_key = true;
+                    break;
+                }
+            }
+        }
+        (any_indep, any_key)
     }
 
     /// Queues exact NACKed missing shards at Priority 1 with strict anti-storm guards:
@@ -896,12 +956,25 @@ impl SharedState {
     }
 
     /// Read-only encoder advice snapshot used by feedback/recovery callbacks inside `io_loop`.
-    /// NEVER mutates `cc.consecutive_skips`!
+    /// NEVER mutates `cc.consecutive_skips`! Suppresses duplicate recovery frames and delta
+    /// admission while an independent recovery frame is actively draining in `paced_shards` (#74 P0-2).
     fn peek_encoder_advice(&self, dirty_pct: u8) -> EncoderAdvice {
-        let (req_key, req_ltr, acked_ltr) = self.ltr.advice();
-        let admit = self
-            .cc
-            .peek_admit_frame(dirty_pct, req_key || req_ltr, self.paced_bytes);
+        let now_us = self.now_us();
+        let (indep_draining, key_draining) = self.inflight_independent_state(now_us);
+        let (mut req_key, mut req_ltr, acked_ltr) = self.ltr.advice();
+        if key_draining {
+            req_key = false;
+            req_ltr = false;
+        } else if indep_draining {
+            req_ltr = false;
+        }
+        let is_recovery = req_key || req_ltr;
+        let admit = if indep_draining && !is_recovery {
+            false
+        } else {
+            self.cc
+                .peek_admit_frame(dirty_pct, is_recovery, self.paced_bytes)
+        };
         EncoderAdvice {
             target_bitrate_bps: self.cc.target_bitrate_bps(),
             keyframe_budget_bytes: self.cc.keyframe_budget_bytes(),
@@ -916,9 +989,22 @@ impl SharedState {
 
     /// Mutating frame-admission advice invoked ONLY by `query_encoder_advice` before real frame encode.
     fn admit_encoder_advice(&mut self, dirty_pct: u8) -> EncoderAdvice {
+        let now_us = self.now_us();
         self.cc.set_queued_bytes(self.paced_bytes);
-        let (req_key, req_ltr, acked_ltr) = self.ltr.advice();
-        let admit = self.cc.admit_frame(dirty_pct, req_key || req_ltr);
+        let (indep_draining, key_draining) = self.inflight_independent_state(now_us);
+        let (mut req_key, mut req_ltr, acked_ltr) = self.ltr.advice();
+        if key_draining {
+            req_key = false;
+            req_ltr = false;
+        } else if indep_draining {
+            req_ltr = false;
+        }
+        let is_recovery = req_key || req_ltr;
+        let admit = if indep_draining && !is_recovery {
+            false
+        } else {
+            self.cc.admit_frame(dirty_pct, is_recovery)
+        };
         EncoderAdvice {
             target_bitrate_bps: self.cc.target_bitrate_bps(),
             keyframe_budget_bytes: self.cc.keyframe_budget_bytes(),
@@ -936,6 +1022,7 @@ pub struct TransportEngine {
     local_port: u16,
     shared: Arc<Mutex<SharedState>>,
     stun_notify: Arc<(Mutex<bool>, Condvar)>,
+    stun_started: Instant,
     stun_deadline: Instant,
     callbacks: Arc<dyn EngineCallbacks>,
     running: Arc<AtomicBool>,
@@ -1846,10 +1933,11 @@ impl TransportEngine {
             None
         };
         let stun_done = stun_tx_id.is_none();
+        let stun_started = Instant::now();
         let stun_deadline = if stun_done {
-            Instant::now()
+            stun_started
         } else {
-            Instant::now() + Duration::from_millis(220)
+            stun_started + Duration::from_millis(200)
         };
         let stun_notify = Arc::new((Mutex::new(stun_done), Condvar::new()));
 
@@ -1924,6 +2012,9 @@ impl TransportEngine {
             has_fresh_shard_sample: false,
             last_feedback_tx_us: 0,
             recv_acked_bytes: 0,
+            recv_rate_bps: 0.0,
+            last_rate_acked_bytes: 0,
+            last_rate_sample_us: 0,
             rx_loss: RxLossTracker::default(),
 
             input_tx: InputSenderQueue::default(),
@@ -1999,6 +2090,7 @@ impl TransportEngine {
             local_port,
             shared,
             stun_notify,
+            stun_started,
             stun_deadline,
             callbacks,
             running,
@@ -2007,18 +2099,15 @@ impl TransportEngine {
         })
     }
 
-    fn wait_for_stun_briefly(&self, max_extra_ms: u64) {
-        let now = Instant::now();
-        if now >= self.stun_deadline {
-            return;
-        }
-        let budget = self
+    fn wait_for_stun_briefly(&self, max_total_ms: u64) {
+        let target_deadline = self
             .stun_deadline
-            .saturating_duration_since(now)
-            .min(Duration::from_millis(max_extra_ms));
-        if budget.is_zero() {
+            .min(self.stun_started + Duration::from_millis(max_total_ms));
+        let now = Instant::now();
+        if now >= target_deadline {
             return;
         }
+        let budget = target_deadline.saturating_duration_since(now);
         let (lock, cvar) = &*self.stun_notify;
         if let Ok(done) = lock.lock() {
             if !*done {
@@ -2045,9 +2134,22 @@ impl TransportEngine {
     }
 
     pub fn sender_local_offer_json(&self) -> Result<String, String> {
-        // Wait at most <=220ms from startup for non-blocking STUN reflexive endpoint (returns
-        // immediately in ~15-35ms on internet or 0ms on loopback/disabled).
-        self.wait_for_stun_briefly(220);
+        // When private-LAN candidates already exist, cap STUN wait aggressively (<=35ms from start)
+        // so blocked/slow STUN never adds +220ms to LAN connect-to-first-frame, while still waking
+        // immediately on reachable STUN replies (~10-25ms) or allowing <=200ms on WAN-only hosts.
+        let has_private_lan = self
+            .shared
+            .lock()
+            .ok()
+            .map(|s| {
+                s.local_endpoints.iter().any(|e| {
+                    e.parse::<SocketAddr>()
+                        .map(is_private_lan_peer)
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        self.wait_for_stun_briefly(if has_private_lan { 35 } else { 200 });
         let s = self.shared.lock().map_err(|_| "lock poisoned")?;
         if s.role != Role::Sender {
             return Err("not a sender".to_string());
@@ -2152,15 +2254,27 @@ impl TransportEngine {
         verify_ed25519(&offer.sign_key, &sign_msg, &offer.signature)
             .map_err(|_| "invalid offer signature".to_string())?;
 
-        // If sender only advertised non-LAN endpoints, allow up to 220ms for STUN reflexive
-        // discovery; if sender already advertised a private LAN candidate, cap STUN wait at 80ms
-        // so LAN connect-to-first-frame stays blazingly fast.
+        // Cap Receiver STUN wait aggressively when LAN candidates exist (<=15ms on same subnet,
+        // <=35ms when offer advertises any private LAN, <=200ms on pure WAN/Tailscale).
         let offer_has_lan = offer.endpoints.iter().any(|e| {
             e.parse::<SocketAddr>()
                 .map(is_private_lan_peer)
                 .unwrap_or(false)
         });
-        self.wait_for_stun_briefly(if offer_has_lan { 80 } else { 220 });
+        let same_lan_subnet = self
+            .shared
+            .lock()
+            .ok()
+            .map(|s| shares_private_lan_subnet(&s.local_endpoints, &offer.endpoints))
+            .unwrap_or(false);
+        let stun_budget_ms = if same_lan_subnet {
+            15
+        } else if offer_has_lan {
+            35
+        } else {
+            200
+        };
+        self.wait_for_stun_briefly(stun_budget_ms);
 
         let (answer_json, state_event) = {
             let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
@@ -2298,15 +2412,25 @@ impl TransportEngine {
             let prev_total_stripes = s.last_encoded_total_stripes;
             let fec_policy = s.fec.clone();
             let srtt_us = s.cc.rtt_us() as u64;
-            // Scale frame deadline safely with SRTT so constrained WAN links (e.g. 5.5 Mbps)
-            // never prematurely expire valid recovery frames inside the pacer.
+            let pacing_bps = s.cc.pacing_bitrate_bps().max(300_000.0);
+            // Wire bytes include header/AEAD + up to 25% FEC parity overhead (~1.35x).
+            let est_tx_us = ((data.len() as f64) * 1.35 * 8.0 * 1_000_000.0 / pacing_bps) as u64;
+            // Scale frame deadline safely with actual serialization time + SRTT so constrained
+            // WAN links (e.g. 5.5-25 Mbps) never expire valid recovery frames half-sent (#74 P0-2).
             let lifetime_us = if is_recovery {
+                let serial_limit = est_tx_us
+                    .saturating_add(srtt_us.saturating_mul(3))
+                    .saturating_add(150_000);
                 (s.frame_deadline_us * 3)
-                    .max(srtt_us.saturating_mul(3).saturating_add(120_000))
-                    .max(500_000)
+                    .max(serial_limit)
+                    .clamp(500_000, 2_000_000)
             } else {
+                let queued_tx_us =
+                    ((s.paced_bytes as f64) * 8.0 * 1_000_000.0 / pacing_bps) as u64;
                 s.frame_deadline_us
                     .max(srtt_us.saturating_mul(2).saturating_add(60_000))
+                    .max(queued_tx_us.saturating_add(est_tx_us).saturating_add(100_000))
+                    .min(600_000)
             };
             let deadline_us = now_us.saturating_add(lifetime_us);
             (
@@ -2377,22 +2501,18 @@ impl TransportEngine {
             0
         };
 
-        // Phase 3 (short lock): enqueue pre-built shards, preserving any in-flight independent recovery frame!
+        // Phase 3 (short lock): enqueue pre-built shards. Never stack multiple independent frames
+        // in `paced_shards` (#74 P0-2): a new independent recovery frame supersedes older queued
+        // frames so at most ONE independent recovery frame is ever queued at a time.
         {
             let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
             s.last_encoded_total_stripes = total_stripes;
             if meta.is_independent() {
-                // NEVER wipe an in-flight unexpired independent recovery frame!
-                // Only evict stale delta frames older than this independent frame.
-                let mut retained_bytes = 0usize;
-                s.paced_shards.retain(|item| {
-                    let keep = item.shard.meta.is_independent() && now_us <= item.deadline_us;
-                    if keep {
-                        retained_bytes += item.shard.payload.len() + 64;
-                    }
-                    keep
-                });
-                s.paced_bytes = retained_bytes;
+                s.paced_shards.clear();
+                s.paced_bytes = 0;
+                // Drop stale Priority-1 NACK retransmissions for frames superseded by this
+                // independent recovery frame so they never compete with the new IDR/LTR-P!
+                s.urgent_shards.retain(|sh| sh.meta.frame_id >= frame_id);
             }
             for item in new_queued {
                 s.paced_shards.push_back(item);
@@ -2430,38 +2550,73 @@ impl TransportEngine {
         ltr_token: u32,
         decode_ok: bool,
     ) -> Result<(), String> {
+        self.notify_frame_decoded_status(frame_id, ltr_token, if decode_ok { 1 } else { 0 })
+    }
+
+    /// Reports hardware decode outcome for `frame_id`:
+    /// - `0`: hard hardware decode error (invalidates LTR DPB, demands true IDR).
+    /// - `2`: soft discontinuity (e.g. decode queue shed or `ref_frame_id` gap without DPB
+    ///        corruption: preserves `last_acked_ltr_token` and requests LTR-preserving `RECOVERY_EXPIRED`).
+    /// - `1` (or any other non-zero != 2): decoded cleanly.
+    pub fn notify_frame_decoded_status(
+        &self,
+        frame_id: u32,
+        ltr_token: u32,
+        status: u8,
+    ) -> Result<(), String> {
         let mut wake = false;
         {
             let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
-            if decode_ok {
-                if s.needs_true_keyframe {
-                    // Only clear `needs_true_keyframe` once a real post-request `FRAME_FLAG_KEY`
-                    // has been assembled and confirmed decoded cleanly; ignore stale pre-reset ACKs.
-                    if s.last_post_req_keyframe_id > 0 && frame_id >= s.last_post_req_keyframe_id {
-                        s.needs_true_keyframe = false;
-                        s.last_post_req_keyframe_id = 0;
-                    } else {
-                        return Ok(());
+            match status {
+                0 => {
+                    let already_waiting_pre_key =
+                        s.needs_true_keyframe && s.last_post_req_keyframe_id == 0;
+                    s.reassembler.mark_decode_error();
+                    let last_good = s.last_decoded_frame;
+                    s.last_acked_ltr_token = 0;
+                    s.needs_true_keyframe = true;
+                    s.last_post_req_keyframe_id = 0;
+                    if !already_waiting_pre_key {
+                        s.pending_recovery_req = Some((last_good, 0, RECOVERY_DECODE_ERR));
+                        wake = true;
                     }
                 }
-                if frame_id > s.last_decoded_frame {
-                    s.last_decoded_frame = frame_id;
-                }
-                if ltr_token > 0 && ltr_token != s.last_acked_ltr_token {
-                    s.last_acked_ltr_token = ltr_token;
+                2 => {
+                    // LTR-preserving soft discontinuity (#74 P0-3 / #75): hardware DPB and confirmed
+                    // LTR frame remain intact, so recover via a small LTR-P instead of a huge IDR!
+                    s.reassembler.mark_soft_discontinuity();
+                    let last_good = s.last_decoded_frame;
+                    if ltr_token > 0 && !s.needs_true_keyframe {
+                        s.last_acked_ltr_token = ltr_token;
+                    }
+                    let last_ltr = s.last_acked_ltr_token;
+                    if s.needs_true_keyframe || last_good == 0 {
+                        s.pending_recovery_req = Some((last_good, 0, RECOVERY_KEY_NEEDED));
+                    } else {
+                        s.pending_recovery_req = Some((last_good, last_ltr, RECOVERY_EXPIRED));
+                    }
                     wake = true;
                 }
-            } else {
-                let already_waiting_pre_key =
-                    s.needs_true_keyframe && s.last_post_req_keyframe_id == 0;
-                s.reassembler.mark_decode_error();
-                let last_good = s.last_decoded_frame;
-                s.last_acked_ltr_token = 0;
-                s.needs_true_keyframe = true;
-                s.last_post_req_keyframe_id = 0;
-                if !already_waiting_pre_key {
-                    s.pending_recovery_req = Some((last_good, 0, RECOVERY_DECODE_ERR));
-                    wake = true;
+                _ => {
+                    if s.needs_true_keyframe {
+                        // Only clear `needs_true_keyframe` once a real post-request `FRAME_FLAG_KEY`
+                        // has been assembled and confirmed decoded cleanly; ignore stale pre-reset ACKs.
+                        if s.last_post_req_keyframe_id > 0
+                            && frame_id >= s.last_post_req_keyframe_id
+                        {
+                            s.needs_true_keyframe = false;
+                            s.last_post_req_keyframe_id = 0;
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                    if frame_id > s.last_decoded_frame {
+                        s.last_decoded_frame = frame_id;
+                    }
+                    if ltr_token > 0 && ltr_token != s.last_acked_ltr_token {
+                        s.last_acked_ltr_token = ltr_token;
+                        wake = true;
+                    }
                 }
             }
         }
@@ -3029,7 +3184,8 @@ fn io_loop(
                                                 } else {
                                                     s.cc.on_keepalive_rtt(rtt_us);
                                                 }
-                                                if s.cc.is_lan() != prev_lan && state_event.is_none() {
+                                                if s.cc.is_lan() != prev_lan || state_event.is_some()
+                                                {
                                                     state_event = Some((
                                                         TransportState::Connected,
                                                         s.cc.rtt_us(),
@@ -3415,8 +3571,8 @@ fn io_loop(
                                                         s.cc.on_keepalive_rtt(rtt_us);
                                                     }
                                                     if s.state == TransportState::Connected
-                                                        && s.cc.is_lan() != prev_lan
-                                                        && state_event.is_none()
+                                                        && (s.cc.is_lan() != prev_lan
+                                                            || state_event.is_some())
                                                     {
                                                         state_event = Some((
                                                             TransportState::Connected,
@@ -3685,9 +3841,35 @@ fn io_loop(
 
                     // Priority 0: Receiver feedback + NACKs + immediate & periodic LTR recovery request.
                     if s.role == Role::Receiver {
+                        // Track lightweight EWMA receive bitrate so Receiver scales `indep_limit`
+                        // cleanly for large IDRs on 5.5-25 Mbps WAN links (#74 P0-2).
+                        if s.last_rate_sample_us == 0 {
+                            s.last_rate_sample_us = now_us;
+                            s.last_rate_acked_bytes = s.recv_acked_bytes;
+                        } else {
+                            let dt_us = now_us.saturating_sub(s.last_rate_sample_us);
+                            if dt_us >= 100_000 {
+                                let dbytes = s
+                                    .recv_acked_bytes
+                                    .saturating_sub(s.last_rate_acked_bytes);
+                                if dbytes >= 8_000 {
+                                    let inst_bps = (dbytes as f64) * 8.0 * 1_000_000.0 / (dt_us as f64);
+                                    s.recv_rate_bps = if s.recv_rate_bps <= 0.0 {
+                                        inst_bps
+                                    } else {
+                                        s.recv_rate_bps * 0.75 + inst_bps * 0.25
+                                    };
+                                }
+                                s.last_rate_sample_us = now_us;
+                                s.last_rate_acked_bytes = s.recv_acked_bytes;
+                            }
+                        }
                         let rtt_us = s.cc.rtt_us();
+                        let rx_rate_bps = s.recv_rate_bps;
                         let connected_since = s.connected_since_us;
-                        let (nacks, expired) = s.reassembler.collect_nacks_and_expire(now_us, rtt_us);
+                        let (nacks, expired) = s
+                            .reassembler
+                            .collect_nacks_and_expire_with_rate(now_us, rtt_us, rx_rate_bps);
                         let periodic_rec = s.reassembler.should_send_recovery_req(
                             now_us,
                             rtt_us,
@@ -3901,9 +4083,12 @@ fn io_loop(
                             }
                         }
 
-                        // Expire overdue frames in pacing queue cleanly; drop parity silently,
-                        // trigger recovery ONLY if a data shard expired.
-                        let mut expired_data_frame = false;
+                        // Expire overdue frames in pacing queue cleanly; drop parity silently.
+                        // Never convert a delta-frame expiry behind an in-flight independent frame
+                        // into a duplicate IDR storm, and pass `ltr.confirmed_frame_id()` (NOT
+                        // `last_encoded_frame_id`) so `LtrRecoveryTracker` cooldown is respected (#74 P0-2)!
+                        let mut expired_delta_data = false;
+                        let mut expired_indep_data = false;
                         while let Some(front) = s.paced_shards.front() {
                             if now_us > front.deadline_us {
                                 let exp_fid = front.shard.meta.frame_id;
@@ -3916,7 +4101,11 @@ fn io_loop(
                                                 .paced_bytes
                                                 .saturating_sub(drop_item.shard.payload.len() + 64);
                                             if !drop_item.is_parity {
-                                                expired_data_frame = true;
+                                                if drop_item.shard.meta.is_independent() {
+                                                    expired_indep_data = true;
+                                                } else {
+                                                    expired_delta_data = true;
+                                                }
                                             }
                                         }
                                     } else {
@@ -3929,11 +4118,15 @@ fn io_loop(
                         }
                         let queued_after_exp = s.paced_bytes;
                         s.cc.set_queued_bytes(queued_after_exp);
-                        if expired_data_frame {
-                            let last_f = s.last_encoded_frame_id;
+                        let (indep_still_draining, _) = s.inflight_independent_state(now_us);
+                        if expired_indep_data && !indep_still_draining {
+                            s.ltr.on_local_indep_frame_expired();
+                            loop_advice = Some(s.peek_encoder_advice(100));
+                        } else if expired_delta_data && !indep_still_draining {
+                            let confirmed_f = s.ltr.confirmed_frame_id();
                             let srtt = s.cc.rtt_us();
                             s.ltr.on_recovery_request_at(
-                                last_f,
+                                confirmed_f,
                                 0,
                                 RECOVERY_EXPIRED,
                                 now_us,
@@ -5842,19 +6035,32 @@ mod tests {
     }
 
     #[test]
-    fn independent_recovery_frame_in_flight_is_not_cleared_by_subsequent_idr() {
+    fn inflight_idr_suppresses_stacking_and_delta_admit_and_scales_wan_deadline() {
+        // Reproduces #74 P0-2:
+        // 1. While an independent recovery frame (IDR) is draining in `paced_shards`,
+        //    `query_encoder_advice` suppresses duplicate `request_keyframe`/`request_ltr_refresh`
+        //    AND refuses delta frame admission (`admit_frame == false`, even after 10 calls!).
+        // 2. On a constrained 5 Mbps WAN link, a 200 KB IDR gets a serialization-scaled deadline
+        //    (>500ms) so it never expires half-sent in `paced_shards`.
+        // 3. If a newer superseding IDR IS submitted anyway, `paced_shards` holds AT MOST ONE
+        //    independent frame (evicting both older deltas AND the superseded IDR — zero stacking!).
         let sender_id = IdentityKeys::generate();
         let sender = TransportEngine::start(
             EngineConfig {
                 role: Role::Sender,
                 bind_addr: "127.0.0.1:0".to_string(),
                 advertised_ips: vec!["127.0.0.1".to_string()],
-                stun_servers: None,
+                stun_servers: Some("off".to_string()),
                 identity: sender_id,
                 expected_peer_sign_public: None,
-                cc: CcConfig::default(),
+                cc: CcConfig {
+                    initial_bitrate_bps: 4_000_000,
+                    min_bitrate_bps: 350_000,
+                    max_bitrate_bps: 25_000_000,
+                    max_queue_ms: 60.0,
+                },
                 handshake_timeout_ms: 2000,
-                frame_deadline_ms: 200,
+                frame_deadline_ms: 150,
                 supports_hevc: true,
                 supports_yuv444: true,
                 supports_ltr: true,
@@ -5866,9 +6072,10 @@ mod tests {
         {
             let mut s = sender.shared.lock().unwrap();
             s.state = TransportState::Connected;
+            s.cc.on_handshake_rtt(40_000, 100_000); // 40ms WAN, pacing ~5 Mbps
             // Peer absent so io_loop does not drain paced_shards during this structural check.
         }
-        let idr1_meta = VideoFrameMeta {
+        let idr_meta = VideoFrameMeta {
             frame_id: 0,
             ref_frame_id: 0,
             ltr_token: 1,
@@ -5880,22 +6087,41 @@ mod tests {
             flags: FRAME_FLAG_KEY,
             dirty_pct: 100,
         };
-        let delta_meta = VideoFrameMeta {
-            flags: 0,
-            dirty_pct: 10,
-            ..idr1_meta
-        };
-        let fid1 = sender.send_video_frame(idr1_meta, &vec![0x11; 8000]).unwrap();
-        let fid2 = sender.send_video_frame(delta_meta, &vec![0x22; 4000]).unwrap();
-        let fid3 = sender.send_video_frame(idr1_meta, &vec![0x33; 8000]).unwrap();
+        let fid1 = sender.send_video_frame(idr_meta, &vec![0x11; 200_000]).unwrap();
 
+        // Check serialization-scaled deadline for 200 KB @ 5 Mbps pacing (>500ms, <=2000ms).
+        {
+            let s = sender.shared.lock().unwrap();
+            let now = s.now_us();
+            let front_dl = s.paced_shards.front().unwrap().deadline_us;
+            let remaining = front_dl.saturating_sub(now);
+            assert!(
+                remaining > 550_000 && remaining <= 2_000_000,
+                "200KB WAN IDR deadline must scale with serialization time (>550ms), got {}us",
+                remaining
+            );
+        }
+
+        // While IDR #1 is draining, repeated `query_encoder_advice` MUST refuse delta frames
+        // AND suppress duplicate recovery requests!
+        {
+            let mut s = sender.shared.lock().unwrap();
+            s.ltr.on_recovery_request(0, 0, RECOVERY_EXPIRED);
+        }
+        for _ in 0..10 {
+            let adv = sender.query_encoder_advice(50).unwrap();
+            assert!(!adv.admit_frame, "must NEVER force-admit delta frames while IDR is draining");
+            assert!(!adv.request_keyframe, "must suppress duplicate IDR while IDR is draining");
+            assert!(!adv.request_ltr_refresh, "must suppress LTR-P while IDR is draining");
+        }
+
+        // Sending a superseding IDR #2 must evict IDR #1 so AT MOST ONE independent frame is queued.
+        let fid2 = sender.send_video_frame(idr_meta, &vec![0x33; 12_000]).unwrap();
         let s = sender.shared.lock().unwrap();
         let has_idr1 = s.paced_shards.iter().any(|q| q.shard.meta.frame_id == fid1);
-        let has_delta = s.paced_shards.iter().any(|q| q.shard.meta.frame_id == fid2);
-        let has_idr3 = s.paced_shards.iter().any(|q| q.shard.meta.frame_id == fid3);
-        assert!(has_idr1, "in-flight independent recovery frame #1 must NOT be cleared!");
-        assert!(!has_delta, "stale delta frame #2 should be dropped before new IDR");
-        assert!(has_idr3, "new IDR frame #3 must be queued");
+        let has_idr2 = s.paced_shards.iter().any(|q| q.shard.meta.frame_id == fid2);
+        assert!(!has_idr1, "superseded IDR #1 must be evicted — never stack two IDRs in paced_shards");
+        assert!(has_idr2, "superseding IDR #2 must be the sole queued independent frame");
     }
 
     #[test]
@@ -6967,5 +7193,264 @@ mod tests {
             "periodic retry after dropped reset_recovery() must trigger request_keyframe=true"
         );
         assert_eq!(drop_next_recovery.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn decode_ok_2_soft_discontinuity_preserves_ltr_and_triggers_ltr_refresh() {
+        // Verifies #75 `decode_ok == 2`:
+        // Receiver reporting status=2 (decode queue shed / refFrameId gap without VT/MF DPB corruption)
+        // preserves `confirmed_ltr_token` on Sender, requests a small LTR-P refresh (`request_ltr_refresh=true`,
+        // `request_keyframe=false`), and Receiver accepts the resulting LTR-P frame cleanly!
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                frame_deadline_ms: 150,
+                handshake_timeout_ms: 2500,
+                cc: CcConfig::default(),
+                stun_servers: Some("off".to_string()),
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                identity: recv_id.clone(),
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                frame_deadline_ms: 150,
+                handshake_timeout_ms: 2500,
+                cc: CcConfig::default(),
+                stun_servers: Some("off".to_string()),
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+
+        let offer = sender.sender_local_offer_json().unwrap();
+        let answer = receiver.receiver_connect_offer_json(&offer).unwrap();
+        sender.sender_accept_answer_json(&answer).unwrap();
+
+        let t0 = Instant::now();
+        while !(sender_cb.connected.load(Ordering::SeqCst)
+            && recv_cb.connected.load(Ordering::SeqCst))
+        {
+            assert!(t0.elapsed() < Duration::from_secs(2), "handshake timeout");
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let payload = vec![0x42; 3_000];
+        let f1 = sender
+            .send_video_frame(
+                VideoFrameMeta {
+                    frame_id: 0,
+                    ref_frame_id: 0,
+                    ltr_token: 99,
+                    captured_us: 10_000,
+                    width: 1920,
+                    height: 1080,
+                    codec: 2,
+                    chroma: 0,
+                    flags: FRAME_FLAG_KEY | crate::protocol::FRAME_FLAG_LTR_MARK,
+                    dirty_pct: 100,
+                },
+                &payload,
+            )
+            .unwrap();
+        let f2 = sender
+            .send_video_frame(
+                VideoFrameMeta {
+                    frame_id: 0,
+                    ref_frame_id: f1,
+                    ltr_token: 0,
+                    captured_us: 26_000,
+                    width: 1920,
+                    height: 1080,
+                    codec: 2,
+                    chroma: 0,
+                    flags: 0,
+                    dirty_pct: 20,
+                },
+                &payload,
+            )
+            .unwrap();
+
+        let t1 = Instant::now();
+        while recv_cb.frames.lock().unwrap().len() < 2 {
+            assert!(t1.elapsed() < Duration::from_secs(2), "frames 1..2 not received");
+            thread::sleep(Duration::from_millis(2));
+        }
+        receiver.notify_frame_decoded_status(f1, 99, 1).unwrap();
+        receiver.notify_frame_decoded_status(f2, 0, 1).unwrap();
+
+        let t2 = Instant::now();
+        while sender.query_encoder_advice(20).unwrap().acked_ltr_token != 99 {
+            assert!(t2.elapsed() < Duration::from_secs(2), "Sender did not confirm LTR token 99");
+            thread::sleep(Duration::from_millis(3));
+        }
+
+        // Wait past initial IDR #1's 120ms recovery cooldown so RECOVERY_EXPIRED is accepted immediately.
+        thread::sleep(Duration::from_millis(140));
+
+        // Trigger soft discontinuity (`decode_ok == 2`): MUST preserve LTR and ask for LTR-P!
+        receiver.notify_frame_decoded_status(f2, 99, 2).unwrap();
+        let t3 = Instant::now();
+        let mut got_ltr_req = false;
+        while t3.elapsed() < Duration::from_secs(2) {
+            let adv = sender.query_encoder_advice(30).unwrap();
+            if adv.request_ltr_refresh {
+                assert!(
+                    !adv.request_keyframe,
+                    "decode_ok == 2 must NOT wipe LTR or demand full IDR!"
+                );
+                assert_eq!(adv.acked_ltr_token, 99);
+                got_ltr_req = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got_ltr_req, "decode_ok == 2 must trigger LTR-P refresh on Sender");
+
+        // Sender emits a small LTR-P refresh frame #3 -> Receiver MUST accept and deliver it!
+        let f3 = sender
+            .send_video_frame(
+                VideoFrameMeta {
+                    frame_id: 0,
+                    ref_frame_id: 0,
+                    ltr_token: 99,
+                    captured_us: 200_000,
+                    width: 1920,
+                    height: 1080,
+                    codec: 2,
+                    chroma: 0,
+                    flags: FRAME_FLAG_LTR_REFRESH,
+                    dirty_pct: 40,
+                },
+                &payload,
+            )
+            .unwrap();
+        let t4 = Instant::now();
+        while recv_cb.frames.lock().unwrap().len() < 3 {
+            assert!(t4.elapsed() < Duration::from_secs(2), "Receiver must accept LTR-P after decode_ok == 2");
+            thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(recv_cb.frames.lock().unwrap()[2].0.frame_id, f3);
+
+        // Contrast with hard decode error (`decode_ok == 0`): MUST invalidate LTR and demand true IDR!
+        receiver.notify_frame_decoded_status(f3, 0, 0).unwrap();
+        let t5 = Instant::now();
+        let mut got_hard_idr = false;
+        while t5.elapsed() < Duration::from_secs(2) {
+            let adv = sender.query_encoder_advice(30).unwrap();
+            if adv.request_keyframe {
+                assert!(!adv.request_ltr_refresh);
+                got_hard_idr = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got_hard_idr, "decode_ok == 0 must wipe LTR and demand true IDR");
+    }
+
+    #[test]
+    fn fast_lan_connect_under_60ms_with_dead_stun_and_receiver_is_lan_true() {
+        // Reproduces #74 Secondary #2:
+        // 1. Even with a completely dead/blackholed STUN server (e.g. blocked STUN in China),
+        //    private-LAN offer + answer + handshake completes fast (<60ms STUN wait total,
+        //    vs 300ms before!) instead of adding +220ms per side.
+        // 2. Both Sender AND Receiver report `is_lan == true` on LAN!
+        let dead_stun = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_stun_ep = format!("127.0.0.1:{}", dead_stun.local_addr().unwrap().port());
+
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        let t_start = Instant::now();
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                frame_deadline_ms: 150,
+                handshake_timeout_ms: 2500,
+                cc: CcConfig::default(),
+                stun_servers: Some(dead_stun_ep.clone()),
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                identity: recv_id.clone(),
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                frame_deadline_ms: 150,
+                handshake_timeout_ms: 2500,
+                cc: CcConfig::default(),
+                stun_servers: Some(dead_stun_ep),
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+
+        let offer = sender.sender_local_offer_json().unwrap();
+        let answer = receiver.receiver_connect_offer_json(&offer).unwrap();
+        sender.sender_accept_answer_json(&answer).unwrap();
+        let offer_answer_ms = t_start.elapsed().as_millis();
+
+        while !(sender_cb.connected.load(Ordering::SeqCst)
+            && recv_cb.connected.load(Ordering::SeqCst))
+        {
+            assert!(t_start.elapsed() < Duration::from_secs(2), "LAN handshake timeout");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let connect_ms = t_start.elapsed().as_millis();
+
+        assert!(
+            offer_answer_ms <= 90,
+            "dead STUN must NOT block LAN offer/answer for 220-300ms (took {offer_answer_ms}ms)"
+        );
+        assert!(
+            connect_ms <= 120,
+            "LAN connect with dead STUN must stay fast (<120ms, took {connect_ms}ms)"
+        );
+        assert!(
+            sender_cb.is_lan.load(Ordering::SeqCst),
+            "Sender must report is_lan == true on LAN connect"
+        );
+        assert!(
+            recv_cb.is_lan.load(Ordering::SeqCst),
+            "Receiver must report is_lan == true on LAN connect"
+        );
+        assert!(receiver.stats().unwrap().is_lan);
+        assert!(sender.stats().unwrap().is_lan);
     }
 }

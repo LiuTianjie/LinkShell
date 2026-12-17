@@ -189,11 +189,11 @@ impl DesktopCongestionController {
         if !self.min_rtt_us.is_finite() {
             return;
         }
-        // RFC1918/loopback Wi-Fi 6 LANs sit at 6-18 ms min RTT with transient 60-100 ms Wi-Fi scan
-        // spikes; keep `is_lan = true` across brief spikes while `min_rtt < 20 ms`. Public/CGNAT/
-        // Tailscale paths still require sub-8 ms RTT to classify as LAN.
+        // RFC1918/loopback Wi-Fi 6 LANs sit at 6-25 ms min RTT (up to ~32 ms on cold Wi-Fi ARP/PS-Poll
+        // wake or mesh hops) with transient 60-100 ms scan spikes; keep `is_lan = true` while
+        // `min_rtt < 35 ms`. Public/CGNAT/Tailscale paths still require sub-8 ms RTT to classify as LAN.
         let (min_cap, srtt_cap) = if self.peer_is_private_lan {
-            (20_000.0, 120_000.0)
+            (35_000.0, 120_000.0)
         } else {
             (8_000.0, 25_000.0)
         };
@@ -203,7 +203,7 @@ impl DesktopCongestionController {
 
     fn lan_floor_bps(&self) -> Option<f64> {
         if self.is_lan
-            && self.min_rtt_us < 20_000.0
+            && self.min_rtt_us < 35_000.0
             && self.congestion_loss_ewma < 0.02
             && self.sustained_overuse_count < 6
         {
@@ -610,7 +610,9 @@ impl DesktopCongestionController {
         self.next_pace_us = base.saturating_add(tx_us);
     }
 
-    /// Read-only frame admission preview used by feedback callbacks (NEVER mutates `consecutive_skips`!).
+    /// Read-only frame admission preview used by feedback callbacks (NEVER mutates state).
+    /// Strictly enforces `queue_ms <= max_queue_ms` for delta frames so constrained links never
+    /// force-admit delta frames behind an in-flight IDR or into an already-saturated pacer queue.
     pub fn peek_admit_frame(&self, dirty_pct: u8, is_recovery: bool, queued_bytes: usize) -> bool {
         if is_recovery {
             return true;
@@ -622,11 +624,11 @@ impl DesktopCongestionController {
         } else {
             self.cfg.max_queue_ms
         };
-        !(queue_ms > effective_limit && self.consecutive_skips < 2)
+        queue_ms <= effective_limit
     }
 
     /// Frame admission decision before encoding a raw captured frame.
-    /// Keeps pacing queue strictly under `max_queue_ms` while preventing multi-frame lockout spirals.
+    /// Keeps pacing queue strictly under `max_queue_ms` without force-admitting stale deltas.
     pub fn admit_frame(&mut self, dirty_pct: u8, is_recovery: bool) -> bool {
         if is_recovery {
             self.consecutive_skips = 0;
@@ -634,7 +636,7 @@ impl DesktopCongestionController {
         }
         let admit = self.peek_admit_frame(dirty_pct, false, self.queued_bytes);
         if !admit {
-            self.consecutive_skips += 1;
+            self.consecutive_skips = self.consecutive_skips.saturating_add(1);
             false
         } else {
             self.consecutive_skips = 0;
@@ -979,14 +981,18 @@ mod tests {
     fn peek_admit_frame_does_not_mutate_consecutive_skips() {
         let mut cc = DesktopCongestionController::new(CcConfig::default());
         cc.on_handshake_rtt(10_000, 100_000);
-        cc.set_queued_bytes(5_000_000); // Massive queue -> would skip!
-        // Calling peek 20 times (like 15ms PKT_FEEDBACK) must NEVER mutate consecutive_skips!
+        cc.set_queued_bytes(5_000_000); // Massive queue -> must never force-admit deltas!
+        // Calling peek 20 times (like 15ms PKT_FEEDBACK) must keep rejecting deltas.
         for _ in 0..20 {
             assert!(!cc.peek_admit_frame(50, false, 5_000_000));
         }
-        // First two real admit calls skip, third admits to prevent permanent lockout.
-        assert!(!cc.admit_frame(50, false));
-        assert!(!cc.admit_frame(50, false));
+        // Real admit calls MUST NOT force-admit delta frames while queue_ms > max_queue_ms (#74 P0-2).
+        for _ in 0..10 {
+            assert!(!cc.admit_frame(50, false));
+        }
+        // Recovery frames are still admitted, and delta admission resumes immediately once queue drains.
+        assert!(cc.admit_frame(50, true));
+        cc.set_queued_bytes(0);
         assert!(cc.admit_frame(50, false));
     }
 

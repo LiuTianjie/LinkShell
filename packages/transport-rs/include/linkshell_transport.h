@@ -242,7 +242,10 @@ int32_t ls_transport_send_video_frame(
     uint32_t *out_frame_id);
 
 /* Receiver: report hardware decode result for frame_id (drives ACK-based LTR recovery loop!).
- * decode_ok == 1 acknowledges ltr_token; decode_ok == 0 triggers immediate LTR/IDR recovery request. */
+ * decode_ok == 1 acknowledges frame_id / ltr_token as cleanly decoded;
+ * decode_ok == 0 reports a hard hardware decode error (invalidates LTR DPB and forces a true IDR);
+ * decode_ok == 2 reports a soft discontinuity (e.g. decode queue shed or ref_frame_id gap without
+ *                corrupting hardware DPB: requests LTR-preserving RECOVERY_EXPIRED). */
 int32_t ls_transport_notify_frame_decoded(
     LsTransport *handle,
     uint32_t frame_id,
