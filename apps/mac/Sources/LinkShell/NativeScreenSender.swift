@@ -787,13 +787,16 @@ final class NativeScreenSender {
       }
       DispatchQueue.main.async { [weak self] in
         guard let self, !self.closed else { return }
-        self.link.log(String(format: "native UDP state=%@ path=%@ rtt=%.1fms", stateStr, isLan ? "LAN" : "WAN", rttMs))
-        self.emit([
+        let peer = self.transport?.activePeerAddr()
+        self.link.log(String(format: "native UDP state=%@ path=%@ peer=%@ rtt=%.1fms", stateStr, isLan ? "LAN" : "WAN", peer ?? "-", rttMs))
+        var stateMsg: [String: Any] = [
           "t": "native.state",
           "state": stateStr,
           "rttMs": rttMs,
           "isLan": isLan,
-        ])
+        ]
+        if let peer { stateMsg["peer"] = peer }
+        self.emit(stateMsg)
         if state == .connected {
           self.capturer?.resendLatest()
           self.startCursorAndShapeTimers()
@@ -1639,10 +1642,12 @@ final class NativeScreenSender {
       let rttMs = Double(stats.rttUs) / 1000.0
       self.updateTelemetry(rttMs: rttMs, isLan: stats.isLan)
       self.statsLogTick += 1
+      let peer = self.transport?.activePeerAddr()
       if self.statsLogTick == 1 || self.statsLogTick % 10 == 0 {
         self.link.log(String(
-          format: "native stats: path=%@ rtt=%.1fms owd=%.1fms target=%dkbps delivered=%dkbps fec=%d%% frames=%llu bpDrops=%d vtDrops=%llu ltrRec=%llu keyRec=%llu nack=%llu",
+          format: "native stats: path=%@ peer=%@ rtt=%.1fms owd=%.1fms target=%dkbps delivered=%dkbps fec=%d%% frames=%llu bpDrops=%d vtDrops=%llu ltrRec=%llu keyRec=%llu nack=%llu",
           stats.isLan ? "LAN" : "WAN",
+          peer ?? "-",
           rttMs,
           Double(stats.owdExcessUs) / 1000.0,
           Int(stats.targetBitrateBps / 1000),
@@ -1656,7 +1661,7 @@ final class NativeScreenSender {
           stats.nackRetransmits
         ))
       }
-      self.emit([
+      var statsMsg: [String: Any] = [
         "t": "native.stats",
         "rttMs": rttMs,
         "owdExcessMs": Double(stats.owdExcessUs) / 1000.0,
@@ -1671,7 +1676,9 @@ final class NativeScreenSender {
         "fecRecovered": Int(stats.fecRecoveredShards),
         "framesSent": Int(stats.framesSent),
         "isLan": stats.isLan,
-      ])
+      ]
+      if let peer { statsMsg["peer"] = peer }
+      self.emit(statsMsg)
     }
     timer.resume()
     statsTimer = timer

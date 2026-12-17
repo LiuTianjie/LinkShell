@@ -354,7 +354,24 @@ final class NativeTransportTests: XCTestCase {
     let decTF = CVBufferCopyAttachment(outBuf, kCVImageBufferTransferFunctionKey, nil) as? String
     XCTAssertEqual(decTF, kCVImageBufferTransferFunction_sRGB as String)
     CVPixelBufferLockBaseAddress(outBuf, .readOnly)
-    let yVal = CVPixelBufferGetBaseAddressOfPlane(outBuf, 0)!.assumingMemoryBound(to: UInt8.self)[64 * CVPixelBufferGetBytesPerRowOfPlane(outBuf, 0) + 64]
+    let pixFmt = CVPixelBufferGetPixelFormatType(outBuf)
+    let yVal: UInt8
+    if pixFmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
+      || pixFmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange {
+      let base = CVPixelBufferGetBaseAddressOfPlane(outBuf, 0)!
+      let bpr = CVPixelBufferGetBytesPerRowOfPlane(outBuf, 0)
+      let row = base.advanced(by: 64 * bpr).assumingMemoryBound(to: UInt16.self)
+      // 10-bit biplanar stores MSB-aligned 10-bit luma in 16-bit lanes; top 8 bits match 8-bit Y.
+      yVal = UInt8(row[64] >> 8)
+    } else if pixFmt == kCVPixelFormatType_32BGRA {
+      let base = CVPixelBufferGetBaseAddress(outBuf)!
+      let bpr = CVPixelBufferGetBytesPerRow(outBuf)
+      let px = base.advanced(by: 64 * bpr + 64 * 4).assumingMemoryBound(to: UInt8.self)
+      // Neutral gray BGRA (128,128,128) -> equivalent video-range Y (16 + 219 * rgb / 255).
+      yVal = UInt8((16.0 + 219.0 * Double(px[1]) / 255.0).rounded())
+    } else {
+      yVal = CVPixelBufferGetBaseAddressOfPlane(outBuf, 0)!.assumingMemoryBound(to: UInt8.self)[64 * CVPixelBufferGetBytesPerRowOfPlane(outBuf, 0) + 64]
+    }
     CVPixelBufferUnlockBaseAddress(outBuf, .readOnly)
     // Neutral sRGB 128 maps to video-range Y = 16 + 219 * 128 / 255 = 126 (BT.709 warp gave 116!).
     XCTAssertGreaterThanOrEqual(yVal, 123)

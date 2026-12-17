@@ -705,4 +705,13 @@ public final class NativeTransportSession {
     guard ls_transport_get_stats(handle, &st) == 0 else { return nil }
     return NativeTransportStats(c: st)
   }
+
+  public func activePeerAddr() -> String? {
+    lock.lock(); defer { lock.unlock() }
+    guard let handle else { return nil }
+    var buf = [CChar](repeating: 0, count: 128)
+    let len = ls_transport_active_peer_addr(handle, &buf, buf.count)
+    guard len > 0 else { return nil }
+    return String(cString: buf)
+  }
 }

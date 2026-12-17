@@ -681,7 +681,7 @@ public final class NativeDirectReceiver {
           self.startStatsTimerIfNeeded()
           self.requestControlIfReady()
           self.updateControl()
-          self.onStatus?([
+          var connectedStatus: [String: Any] = [
             "transport": "native-udp",
             "renderer": "Metal",
             "path": isLan ? "lan" : "direct",
@@ -689,7 +689,11 @@ public final class NativeDirectReceiver {
             "rttMs": Int((Double(rttUs) / 1000.0).rounded()),
             "audioAvailable": true,
             "audioMuted": self.audioMuted,
-          ])
+          ]
+          if let peer = self.transport?.activePeerAddr() {
+            connectedStatus["peer"] = peer
+          }
+          self.onStatus?(connectedStatus)
         case .failed:
           if !self.receivedFirstFrame {
             self.triggerFallback("native_udp_handshake_timeout")
@@ -810,7 +814,7 @@ public final class NativeDirectReceiver {
     let deltaBytes = stats.bytesReceived >= lastStatsBytes ? (stats.bytesReceived - lastStatsBytes) : 0
     lastStatsBytes = stats.bytesReceived
     let mbps = (Double(deltaBytes) * 8.0 / dt / 1_000_000.0 * 10.0).rounded() / 10.0
-    onStatus?([
+    var status: [String: Any] = [
       "live": receivedFirstFrame,
       "hardware": true,
       "transport": "native-udp",
@@ -828,7 +832,11 @@ public final class NativeDirectReceiver {
       "audioMuted": audioMuted,
       "fecRecovered": stats.fecRecoveredShards,
       "ltrRecoveries": stats.ltrRecoveries,
-    ])
+    ]
+    if let peer = transport?.activePeerAddr() {
+      status["peer"] = peer
+    }
+    onStatus?(status)
   }
 
   /// Enumerates active local IPv4 addresses (prioritizing `en*`, then Tailscale/VPN `utun*`,
