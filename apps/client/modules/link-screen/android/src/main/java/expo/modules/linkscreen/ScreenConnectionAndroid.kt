@@ -300,11 +300,33 @@ internal class ScreenConnectionAndroid private constructor(
   var onFailure: ((String) -> Unit)? = null
   var onStats: ((JSONObject) -> Unit)? = null
   var onAudioAvailable: ((Boolean) -> Unit)? = null
+  var onMicAvailable: ((Boolean) -> Unit)? = null
+  var onMicStatus: ((JSONObject) -> Unit)? = null
+  var onMicLevel: ((Double) -> Unit)? = null
+  var onMicPermissionDenied: (() -> Unit)? = null
 
   private val executor = Executors.newSingleThreadScheduledExecutor { runnable ->
     Thread(runnable, "LinkShellScreenConn")
   }
   private val audioPlayer = ScreenAudioPlayerAndroid(initialMuted = !initialAudio)
+  private val micCapturer = ScreenMicCapturerAndroid(
+    context = appContext,
+    onPacket = { packet -> sendMicPacket(packet) },
+    onLevel = { level -> onMicLevel?.invoke(level) },
+    onPermissionDenied = {
+      post {
+        if (closed) return@post
+        micEnabled = false
+        micTalking = false
+        audioPlayer.setVoiceCommunicationMode(false)
+        audioPlayer.setDucking(false)
+        if (ready) {
+          signal(JSONObject().put("t", "mic").put("enabled", false).put("autoSwitch", micAutoSwitch))
+        }
+        onMicPermissionDenied?.invoke()
+      }
+    },
+  )
   private val session = ScreenSessionStateAndroid()
 
   private var webSocket: WebSocket? = null
@@ -327,6 +349,13 @@ internal class ScreenConnectionAndroid private constructor(
   private var audioEnabled = initialAudio
   private var audioAvailable = false
   private var audioSyncPending = false
+  private var micEnabled = false
+  private var micMode = "ptt"
+  private var micTalking = false
+  private var micAutoSwitch = true
+  private var micAvailable = false
+  private var micSyncPending = false
+  private var micHostInstalled = false
   private var startedAtMs = 0L
   private var disconnectedAtMs: Long? = null
   private var previousStatsAtMs = 0L
@@ -378,6 +407,10 @@ internal class ScreenConnectionAndroid private constructor(
               if (audioSyncPending) {
                 audioSyncPending = false
                 signal(JSONObject().put("t", "audio").put("enabled", audioEnabled))
+              }
+              if (micSyncPending) {
+                micSyncPending = false
+                signal(JSONObject().put("t", "mic").put("enabled", micEnabled && session.active).put("autoSwitch", micAutoSwitch))
               }
               flushConfiguration()
             }
@@ -454,11 +487,62 @@ internal class ScreenConnectionAndroid private constructor(
     }
   }
 
+  fun setMic(enabled: Boolean, mode: String, talking: Boolean, autoSwitch: Boolean) {
+    post {
+      if (closed) return@post
+      val normalizedMode = if (mode == "handsfree") "handsfree" else "ptt"
+      val hostChanged = micEnabled != enabled || micAutoSwitch != autoSwitch
+      micEnabled = enabled
+      micMode = normalizedMode
+      micTalking = talking
+      micAutoSwitch = autoSwitch
+      val activeLocal = enabled && session.active && micHostInstalled
+      audioPlayer.setVoiceCommunicationMode(activeLocal)
+      audioPlayer.setDucking(activeLocal && normalizedMode == "ptt" && talking)
+      micCapturer.updateState(activeLocal, normalizedMode, talking)
+      if (hostChanged) {
+        if (ready) {
+          micSyncPending = false
+          signal(JSONObject().put("t", "mic").put("enabled", enabled && session.active).put("autoSwitch", autoSwitch))
+        } else {
+          micSyncPending = true
+        }
+      }
+    }
+  }
+
+  fun installMic() {
+    post {
+      if (closed || !ready) return@post
+      signal(JSONObject().put("t", "mic.install"))
+    }
+  }
+
+  private fun sendMicPacket(bytes: ByteArray) {
+    post {
+      if (closed || !session.active || !micEnabled) return@post
+      val channel = channels["mic"] ?: return@post
+      if (channel.state() != DataChannel.State.OPEN) return@post
+      if (channel.bufferedAmount() > 65_536L) return@post
+      channel.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true))
+    }
+  }
+
   fun setActive(active: Boolean) {
     post {
       if (closed || session.active == active) return@post
       session.setActive(active)
       audioPlayer.setMuted(!(active && audioEnabled))
+      if (!active && micEnabled) {
+        micEnabled = false
+        micTalking = false
+        audioPlayer.setVoiceCommunicationMode(false)
+        audioPlayer.setDucking(false)
+        micCapturer.stop()
+        if (ready) {
+          signal(JSONObject().put("t", "mic").put("enabled", false).put("autoSwitch", micAutoSwitch))
+        }
+      }
       if (!active) {
         trusted = false
         controlRequested = false
@@ -590,6 +674,21 @@ internal class ScreenConnectionAndroid private constructor(
     }
     message.optJSONObject("privacy")?.let { priv ->
       onMessage?.invoke(JSONObject().put("privacy", priv))
+    }
+    message.optJSONObject("mic")?.let { mic ->
+      val wasInstalled = micHostInstalled
+      val installed = mic.optBoolean("installed", false)
+      val hostActive = mic.optBoolean("active", false)
+      micHostInstalled = installed
+      val activeLocal = micEnabled && session.active && installed
+      audioPlayer.setVoiceCommunicationMode(activeLocal)
+      audioPlayer.setDucking(activeLocal && micMode == "ptt" && micTalking)
+      micCapturer.updateState(activeLocal, micMode, micTalking)
+      if (!wasInstalled && activeLocal && !hostActive && ready) {
+        signal(JSONObject().put("t", "mic").put("enabled", true).put("autoSwitch", micAutoSwitch))
+      }
+      onMicStatus?.invoke(mic)
+      onMessage?.invoke(JSONObject().put("mic", mic))
     }
     val rtc = message.optJSONObject("rtc") ?: return
     when (rtc.optString("t")) {
@@ -746,6 +845,13 @@ internal class ScreenConnectionAndroid private constructor(
     onAudioAvailable?.invoke(available)
   }
 
+  private fun updateMicAvailabilityIfNeeded() {
+    val available = channels["mic"]?.state() == DataChannel.State.OPEN
+    if (available == micAvailable) return
+    micAvailable = available
+    onMicAvailable?.invoke(available)
+  }
+
   private fun checkHealthAndStats(requested: Boolean) {
     if (closed) return
     val nowMs = SystemClock.elapsedRealtime()
@@ -821,6 +927,10 @@ internal class ScreenConnectionAndroid private constructor(
     if (closed) return
     closed = true
     audioAvailable = false
+    micAvailable = false
+    micEnabled = false
+    micTalking = false
+    micCapturer.stop()
     audioPlayer.stop()
     monitorFuture?.cancel(false)
     monitorFuture = null
@@ -897,10 +1007,11 @@ internal class ScreenConnectionAndroid private constructor(
           override fun onBufferedAmountChange(previousAmount: Long) {}
 
           override fun onStateChange() {
-            if (label != "audio") return
+            if (label != "audio" && label != "mic") return
             post {
               if (closed || channels[label] !== dataChannel) return@post
-              updateAudioAvailabilityIfNeeded()
+              if (label == "audio") updateAudioAvailabilityIfNeeded()
+              else if (label == "mic") updateMicAvailabilityIfNeeded()
             }
           }
 
@@ -932,6 +1043,8 @@ internal class ScreenConnectionAndroid private constructor(
       )
       if (label == "audio") {
         updateAudioAvailabilityIfNeeded()
+      } else if (label == "mic") {
+        updateMicAvailabilityIfNeeded()
       }
     }
   }

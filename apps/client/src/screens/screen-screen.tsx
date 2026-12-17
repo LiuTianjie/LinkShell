@@ -63,6 +63,8 @@ export function ScreenScreen() {
     playback,
     audio,
     audioAvailable,
+    micEnabled,
+    micAvailable,
     match,
     canMatch,
     attach,
@@ -72,6 +74,7 @@ export function ScreenScreen() {
     focus,
     selectDisplay,
     toggleAudio,
+    toggleMic,
     retry,
     cancel,
   } = useScreenSession();
@@ -310,9 +313,27 @@ export function ScreenScreen() {
         }}
       />
       {/* The header's buttons keep the header: they go with it. */}
-      {!fullscreen && viewer && (audioAvailable || viewer.displays.length > 1) ? (
+      {!fullscreen && viewer && (audioAvailable || micAvailable || viewer.displays.length > 1) ? (
         <HeaderActions
           actions={[
+            ...(micAvailable
+              ? [
+                  {
+                    kind: "button" as const,
+                    key: "mic",
+                    icon: {
+                      sf: (micEnabled ? "mic.fill" : "mic.slash") as "mic.fill" | "mic.slash",
+                      md: (micEnabled ? "mic" : "mic_off") as "mic" | "mic_off",
+                    },
+                    label: micEnabled ? "关麦" : "麦克风",
+                    live: micEnabled,
+                    onPress: () => {
+                      haptics.selection();
+                      toggleMic();
+                    },
+                  },
+                ]
+              : []),
             ...(audioAvailable
               ? [
                   {

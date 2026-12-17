@@ -11,11 +11,22 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
   var onFailure: ((String) -> Void)?
   var onStats: (([String: Any]) -> Void)?
   var onAudioAvailable: ((Bool) -> Void)?
+  var onMicAvailable: ((Bool) -> Void)?
+  var onMicStatus: (([String: Any]) -> Void)?
+  var onMicLevel: ((Double) -> Void)?
+  var onMicPermissionDenied: (() -> Void)?
 
   private let audioPlayer: ScreenAudioPlayer
   private var audioEnabled: Bool
   private var audioAvailable = false
   private var audioSyncPending = false
+  private var micEnabled = false
+  private var micMode = "ptt"
+  private var micTalking = false
+  private var micAutoSwitch = true
+  private var micAvailable = false
+  private var micSyncPending = false
+  private var micHostInstalled = false
   private let queue = DispatchQueue(label: "linkshell.screen.connection", qos: .userInteractive)
   private let renderer: ScreenMetalView
   private let metrics: ScreenMetrics
@@ -72,6 +83,21 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     self.audioEnabled = audio
     self.audioPlayer = ScreenAudioPlayer(muted: !audio)
     super.init()
+    self.audioPlayer.onMicPacket = { [weak self] packet in
+      self?.sendMicPacket(packet)
+    }
+    self.audioPlayer.onMicLevel = { [weak self] level in
+      self?.onMicLevel?(level)
+    }
+    self.audioPlayer.onMicPermissionDenied = { [weak self] in
+      self?.queue.async { [weak self] in
+        guard let self, !self.closed else { return }
+        self.micEnabled = false
+        self.micTalking = false
+        if self.ready { self.signal(["t": "mic", "enabled": false, "autoSwitch": self.micAutoSwitch]) }
+        self.onMicPermissionDenied?()
+      }
+    }
   }
 
   func start() {
@@ -95,6 +121,10 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
           if self.audioSyncPending {
             self.audioSyncPending = false
             self.signal(["t": "audio", "enabled": self.audioEnabled])
+          }
+          if self.micSyncPending {
+            self.micSyncPending = false
+            self.signal(["t": "mic", "enabled": self.micEnabled && self.session.active, "autoSwitch": self.micAutoSwitch])
           }
           self.flushConfiguration()
           self.receive()
@@ -139,11 +169,54 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     }
   }
 
+  func setMic(enabled: Bool, mode: String, talking: Bool, autoSwitch: Bool) {
+    queue.async {
+      guard !self.closed else { return }
+      let hostChanged = self.micEnabled != enabled || self.micAutoSwitch != autoSwitch
+      self.micEnabled = enabled
+      self.micMode = mode == "handsfree" ? "handsfree" : "ptt"
+      self.micTalking = talking
+      self.micAutoSwitch = autoSwitch
+      let activeLocal = enabled && self.session.active && self.micHostInstalled
+      self.audioPlayer.setMic(enabled: activeLocal, mode: self.micMode, talking: talking)
+      if hostChanged {
+        if self.ready {
+          self.micSyncPending = false
+          self.signal(["t": "mic", "enabled": enabled && self.session.active, "autoSwitch": autoSwitch])
+        } else {
+          self.micSyncPending = true
+        }
+      }
+    }
+  }
+
+  func installMic() {
+    queue.async {
+      guard !self.closed, self.ready else { return }
+      self.signal(["t": "mic.install"])
+    }
+  }
+
+  private func sendMicPacket(_ data: Data) {
+    queue.async { [weak self] in
+      guard let self, !self.closed, self.session.active, self.micEnabled,
+            let channel = self.channels["mic"], channel.readyState == .open else { return }
+      guard channel.bufferedAmount < 65_536 else { return }
+      _ = channel.sendData(RTCDataBuffer(data: data, isBinary: true))
+    }
+  }
+
   func setActive(_ active: Bool) {
     queue.async {
       guard !self.closed, self.session.active != active else { return }
       self.session.setActive(active)
       self.audioPlayer.setMuted(!(active && self.audioEnabled))
+      if !active && self.micEnabled {
+        self.micEnabled = false
+        self.micTalking = false
+        self.audioPlayer.setMic(enabled: false, mode: self.micMode, talking: false)
+        if self.ready { self.signal(["t": "mic", "enabled": false, "autoSwitch": self.micAutoSwitch]) }
+      }
       if !active {
         self.trusted = false
         self.controlRequested = false
@@ -261,6 +334,9 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     guard !closed else { return }
     closed = true
     audioAvailable = false
+    micAvailable = false
+    micEnabled = false
+    micTalking = false
     audioPlayer.stop()
     timer?.cancel(); timer = nil
     track?.remove(renderer); track = nil
@@ -354,6 +430,19 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     }
     if let privacy = message["privacy"] as? [String: Any] {
       onMessage?(["privacy": privacy])
+    }
+    if let mic = message["mic"] as? [String: Any] {
+      let wasInstalled = micHostInstalled
+      let installed = mic["installed"] as? Bool == true
+      let hostActive = mic["active"] as? Bool == true
+      micHostInstalled = installed
+      let activeLocal = micEnabled && session.active && installed
+      audioPlayer.setMic(enabled: activeLocal, mode: micMode, talking: micTalking)
+      if !wasInstalled && activeLocal && !hostActive && ready {
+        signal(["t": "mic", "enabled": true, "autoSwitch": micAutoSwitch])
+      }
+      onMicStatus?(mic)
+      onMessage?(["mic": mic])
     }
     guard let rtc = message["rtc"] as? [String: Any], let type = rtc["t"] as? String else { return }
     switch type {
@@ -534,6 +623,13 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     onAudioAvailable?(available)
   }
 
+  private func updateMicAvailabilityIfNeeded() {
+    let available = channels["mic"]?.readyState == .open
+    guard available != micAvailable else { return }
+    micAvailable = available
+    onMicAvailable?(available)
+  }
+
   func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
     queue.async {
       guard !self.closed, self.peer === peerConnection else { return }
@@ -541,6 +637,8 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
       dataChannel.delegate = self
       if dataChannel.label == "audio" {
         self.updateAudioAvailabilityIfNeeded()
+      } else if dataChannel.label == "mic" {
+        self.updateMicAvailabilityIfNeeded()
       }
     }
   }
@@ -551,10 +649,14 @@ final class ScreenConnection: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
   func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {}
   func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
   func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
-    guard dataChannel.label == "audio" else { return }
+    guard dataChannel.label == "audio" || dataChannel.label == "mic" else { return }
     queue.async {
       guard !self.closed, self.channels[dataChannel.label] === dataChannel else { return }
-      self.updateAudioAvailabilityIfNeeded()
+      if dataChannel.label == "audio" {
+        self.updateAudioAvailabilityIfNeeded()
+      } else if dataChannel.label == "mic" {
+        self.updateMicAvailabilityIfNeeded()
+      }
     }
   }
   func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {

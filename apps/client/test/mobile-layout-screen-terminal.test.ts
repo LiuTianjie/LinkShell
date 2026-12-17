@@ -5,6 +5,9 @@ import { describe, expect, it, vi } from "vitest";
 import type { LayoutMetrics } from "../modules/link-layout";
 
 vi.mock("react-native", () => ({
+  Alert: { alert: vi.fn() },
+  Linking: { openSettings: vi.fn() },
+  PermissionsAndroid: { PERMISSIONS: { RECORD_AUDIO: "android.permission.RECORD_AUDIO" }, RESULTS: { GRANTED: "granted" }, check: vi.fn(async () => true), request: vi.fn(async () => "granted") },
   Platform: { OS: "ios", Version: "18.2", isPad: true, select: (obj: Record<string, unknown>) => obj.ios ?? obj.default },
   PixelRatio: { getFontScale: () => 1 },
   Dimensions: { get: () => ({ width: 669, height: 951 }) },
@@ -27,6 +30,7 @@ vi.mock("react-native-reanimated", () => ({ default: { View: "Animated.View" } }
 vi.mock("react-native-webview", () => ({ WebView: "WebView" }));
 vi.mock("../src/components/native-screen-pane", () => ({ NativeScreenPane: "NativeScreenPane" }));
 vi.mock("../src/components/screen-connection-loading", () => ({ ScreenConnectionLoading: "ScreenConnectionLoading" }));
+vi.mock("../src/components/screen-mic-dock", () => ({ ScreenMicDock: "ScreenMicDock" }));
 vi.mock("../modules/link-screen", () => ({ nativeScreenAvailable: false }));
 vi.mock("../src/lib/account", () => ({ useAccount: vi.fn() }));
 vi.mock("../src/lib/client", () => ({ useClient: vi.fn(), useConnection: vi.fn(), useStreamPath: vi.fn() }));
@@ -35,10 +39,16 @@ vi.mock("../src/lib/settings", () => ({
   isScreenPacing: vi.fn(),
   isScreenWidth: vi.fn(),
   loadScreenAudio: vi.fn(() => false),
+  loadScreenMatch: vi.fn(() => false),
+  loadScreenMicAutoSwitch: vi.fn(() => true),
+  loadScreenMicMode: vi.fn(() => "ptt"),
   loadScreenMode: vi.fn(() => "trackpad"),
   loadScreenPacing: vi.fn(() => "low"),
   loadScreenWidth: vi.fn(() => "native"),
   saveScreenAudio: vi.fn(),
+  saveScreenMatch: vi.fn(),
+  saveScreenMicAutoSwitch: vi.fn(),
+  saveScreenMicMode: vi.fn(),
   saveScreenMode: vi.fn(),
   saveScreenPacing: vi.fn(),
   saveScreenWidth: vi.fn(),

@@ -22,6 +22,7 @@
 // makes a missing identity fatal.
 
 import "./generate-agent-marks.mjs";
+import { buildMicDriver } from "./build-mic-driver.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -222,6 +223,13 @@ try {
   run("/usr/bin/codesign", [...sign, sparkleRoot]);
   run("/usr/bin/codesign", [...sign, embedded]);
   run("/usr/bin/codesign", [...sign, stubExecutable]);
+  console.log("[build-app] building LinkShellMic.driver (universal CoreAudio HAL)");
+  const micDriver = buildMicDriver({
+    outDir: join(staged, "Contents/Resources"),
+    version,
+    signArgs: sign,
+  });
+  requireUniversal(join(micDriver, "Contents/MacOS/LinkShellMic"));
   run("/usr/bin/codesign", [...sign, "--identifier", BUNDLE_ID, staged]);
 
   rmSync(app, { recursive: true, force: true });

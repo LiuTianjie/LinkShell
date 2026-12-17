@@ -338,6 +338,12 @@ export interface WindowsVirtualDisplayStatus {
   driverBundled: boolean;
 }
 
+export interface MacVirtualMicStatus {
+  installed: boolean;
+  bundled: boolean;
+  deviceName: string;
+}
+
 export interface ManagementState {
   snapshot?: DesktopSnapshot;
   problem?: string;
@@ -360,11 +366,14 @@ export interface ManagementState {
     sharing?: boolean;
     elevatedService?: WindowsElevatedServiceStatus;
     virtualDisplay?: WindowsVirtualDisplayStatus;
+    virtualMic?: MacVirtualMicStatus;
   };
   elevatedServiceBusy: boolean;
   elevatedServiceMessage: ManagementMessage;
   virtualDisplayBusy: boolean;
   virtualDisplayMessage: ManagementMessage;
+  virtualMicBusy: boolean;
+  virtualMicMessage: ManagementMessage;
   loginItem: { enabled: boolean; approval: boolean };
   loginItemMessage: ManagementMessage;
   activity: { at: number; text: ManagementMessage }[];
@@ -419,6 +428,8 @@ const INITIAL_MANAGEMENT_STATE: ManagementState = {
   elevatedServiceMessage: "",
   virtualDisplayBusy: false,
   virtualDisplayMessage: "",
+  virtualMicBusy: false,
+  virtualMicMessage: "",
   loginItem: { enabled: false, approval: false },
   loginItemMessage: "",
   activity: [],
@@ -807,6 +818,7 @@ async function refreshPermissions() {
       sharing?: boolean;
       elevatedService?: WindowsElevatedServiceStatus;
       virtualDisplay?: WindowsVirtualDisplayStatus;
+      virtualMic?: MacVirtualMicStatus;
     }>("permissions", {}, 15_000);
     set({
       permissions: {
@@ -816,6 +828,7 @@ async function refreshPermissions() {
         sharing: value.sharing,
         elevatedService: value.elevatedService,
         virtualDisplay: value.virtualDisplay,
+        virtualMic: value.virtualMic,
       },
     });
   } catch {
@@ -1476,6 +1489,30 @@ export async function setVirtualDisplay(action: "install" | "uninstall" | "enabl
     return true;
   } catch (error) {
     set({ virtualDisplayBusy: false, virtualDisplayMessage: messageOf(error) });
+    await refreshPermissions();
+    return false;
+  }
+}
+
+export async function setVirtualMic(action: "install" | "uninstall"): Promise<boolean> {
+  if (get().virtualMicBusy) return false;
+  set({ virtualMicBusy: true, virtualMicMessage: "" });
+  try {
+    await desktopInvoke<{ virtualMic?: MacVirtualMicStatus }>(
+      "setVirtualMic",
+      { action },
+      95_000,
+    );
+    await refreshPermissions();
+    set({
+      virtualMicBusy: false,
+      virtualMicMessage: {
+        key: action === "install" ? "settings.macMicInstalledMsg" : "settings.macMicRemovedMsg",
+      },
+    });
+    return true;
+  } catch (error) {
+    set({ virtualMicBusy: false, virtualMicMessage: messageOf(error) });
     await refreshPermissions();
     return false;
   }

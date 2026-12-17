@@ -22,6 +22,8 @@ export const ICONS = {
   privacy: icon('<path d="M12 3 5 6v5.5c0 4.6 3 8.5 7 9.5 4-1 7-4.9 7-9.5V6l-7-3Z"/><path d="M9.5 12 11 13.5 14.8 9.8"/>'),
   soundOn: icon('<path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.4 6a8.5 8.5 0 0 1 0 12"/>'),
   soundOff: icon('<path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="m21 9.5-5 5M16 9.5l5 5"/>'),
+  micOn: icon('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7"/>'),
+  micOff: icon('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7M4 4l16 16"/>'),
   info: icon('<circle cx="12" cy="12" r="8.5"/><path d="M12 11v6M12 7.2v.6"/>'),
   close: icon('<path d="m6.5 6.5 11 11M17.5 6.5l-11 11"/>'),
 };

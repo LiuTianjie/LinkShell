@@ -1,5 +1,6 @@
 import { requireNativeView, requireOptionalNativeModule } from "expo";
 import { Platform, type NativeSyntheticEvent, type ViewProps } from "react-native";
+import type { ScreenMicMode, ScreenMicStatus } from "@linkshell/wire";
 
 export interface ScreenState {
   state: "connecting" | "receiving" | "ready" | "failed";
@@ -8,6 +9,10 @@ export interface ScreenState {
   width?: number;
   height?: number;
   audioAvailable?: boolean;
+  micAvailable?: boolean;
+  micStatus?: ScreenMicStatus;
+  micLevel?: number;
+  micPermission?: "denied";
 }
 
 interface Props extends ViewProps {
@@ -15,6 +20,11 @@ interface Props extends ViewProps {
   maxFps: 60 | 120;
   active?: boolean;
   audio?: boolean;
+  mic?: boolean;
+  micMode?: ScreenMicMode;
+  micTalking?: boolean;
+  micAutoSwitch?: boolean;
+  micInstallToken?: number;
   onState: (state: ScreenState) => void;
 }
 
@@ -26,6 +36,28 @@ export const nativeScreenAvailable =
   (Platform.OS === "ios" || Platform.OS === "android") && !!requireOptionalNativeModule("LinkScreen");
 const ScreenView = nativeScreenAvailable ? requireNativeView<NativeProps>("LinkScreen") : null;
 
-export function NativeScreen({ onState, active = true, audio = false, ...props }: Props) {
-  return ScreenView ? <ScreenView {...props} active={active} audio={audio} onState={(event) => onState(event.nativeEvent)} /> : null;
+export function NativeScreen({
+  onState,
+  active = true,
+  audio = false,
+  mic = false,
+  micMode = "ptt",
+  micTalking = false,
+  micAutoSwitch = true,
+  micInstallToken = 0,
+  ...props
+}: Props) {
+  return ScreenView ? (
+    <ScreenView
+      {...props}
+      active={active}
+      audio={audio}
+      mic={mic}
+      micMode={micMode}
+      micTalking={micTalking}
+      micAutoSwitch={micAutoSwitch}
+      micInstallToken={micInstallToken}
+      onState={(event) => onState(event.nativeEvent)}
+    />
+  ) : null;
 }

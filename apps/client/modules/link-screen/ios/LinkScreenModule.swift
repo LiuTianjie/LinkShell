@@ -10,6 +10,11 @@ public class LinkScreenModule: Module {
       Prop("maxFps") { (view: LinkScreenView, value: Int) in view.setMaxFps(value) }
       Prop("active", true) { (view: LinkScreenView, value: Bool) in view.setActive(value) }
       Prop("audio", false) { (view: LinkScreenView, value: Bool) in view.setAudio(value) }
+      Prop("mic", false) { (view: LinkScreenView, value: Bool) in view.setMicEnabled(value) }
+      Prop("micMode", "ptt") { (view: LinkScreenView, value: String) in view.setMicMode(value) }
+      Prop("micTalking", false) { (view: LinkScreenView, value: Bool) in view.setMicTalking(value) }
+      Prop("micAutoSwitch", true) { (view: LinkScreenView, value: Bool) in view.setMicAutoSwitch(value) }
+      Prop("micInstallToken", 0) { (view: LinkScreenView, value: Int) in view.setMicInstallToken(value) }
     }
   }
 }
@@ -28,6 +33,13 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
   private var active = true
   private var audio = false
   private var audioAvailable = false
+  private var micEnabled = false
+  private var micMode = "ptt"
+  private var micTalking = false
+  private var micAutoSwitch = true
+  private var micInstallToken = 0
+  private var micAvailable = false
+  private var micStatus: [String: Any]?
   private var lastPictureSize: CGSize?
   private var applicationActive = true
   private var applicationBackgrounded = false
@@ -252,6 +264,8 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     latestStats = nil
     pictureRect = nil
     audioAvailable = false
+    micAvailable = false
+    micStatus = nil
     lastPictureSize = nil
     attachmentStarted = CACurrentMediaTime()
     attachControls()
@@ -263,6 +277,60 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     guard audio != value else { return }
     audio = value
     connection?.setAudio(value)
+  }
+
+  func setMicEnabled(_ value: Bool) {
+    guard micEnabled != value else { return }
+    micEnabled = value
+    syncMicToConnection()
+  }
+
+  func setMicMode(_ value: String) {
+    let normalized = value == "handsfree" ? "handsfree" : "ptt"
+    guard micMode != normalized else { return }
+    micMode = normalized
+    syncMicToConnection()
+  }
+
+  func setMicTalking(_ value: Bool) {
+    guard micTalking != value else { return }
+    micTalking = value
+    syncMicToConnection()
+  }
+
+  func setMicAutoSwitch(_ value: Bool) {
+    guard micAutoSwitch != value else { return }
+    micAutoSwitch = value
+    syncMicToConnection()
+  }
+
+  func setMicInstallToken(_ value: Int) {
+    guard value > 0, value != micInstallToken else { return }
+    micInstallToken = value
+    connection?.installMic()
+  }
+
+  private func syncMicToConnection() {
+    connection?.setMic(enabled: micEnabled, mode: micMode, talking: micTalking, autoSwitch: micAutoSwitch)
+  }
+
+  private func emitReadyState(extra: [String: Any] = [:]) {
+    guard active else { return }
+    var payload: [String: Any] = [
+      "state": lastPictureSize != nil ? "ready" : "receiving",
+      "maxFps": receiverRate,
+      "audioAvailable": audioAvailable,
+      "micAvailable": micAvailable,
+    ]
+    if let size = lastPictureSize {
+      payload["width"] = size.width
+      payload["height"] = size.height
+    }
+    if let micStatus {
+      payload["micStatus"] = micStatus
+    }
+    for (k, v) in extra { payload[k] = v }
+    onState(payload)
   }
 
   func setMaxFps(_ value: Int) {
@@ -448,15 +516,37 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
       DispatchQueue.main.async {
         guard let self, let connection, self.connection === connection, self.audioAvailable != available else { return }
         self.audioAvailable = available
-        if self.active, let size = self.lastPictureSize {
-          self.onState([
-            "state": "ready",
-            "width": size.width,
-            "height": size.height,
-            "maxFps": self.receiverRate,
-            "audioAvailable": available,
-          ])
+        if self.lastPictureSize != nil {
+          self.emitReadyState()
         }
+      }
+    }
+    connection.onMicAvailable = { [weak self, weak connection] available in
+      DispatchQueue.main.async {
+        guard let self, let connection, self.connection === connection, self.micAvailable != available else { return }
+        self.micAvailable = available
+        self.emitReadyState()
+      }
+    }
+    connection.onMicStatus = { [weak self, weak connection] status in
+      DispatchQueue.main.async {
+        guard let self, let connection, self.connection === connection else { return }
+        self.micStatus = status
+        self.emitReadyState()
+      }
+    }
+    connection.onMicLevel = { [weak self, weak connection] level in
+      DispatchQueue.main.async {
+        guard let self, let connection, self.connection === connection, self.active else { return }
+        self.emitReadyState(extra: ["micLevel": level])
+      }
+    }
+    connection.onMicPermissionDenied = { [weak self, weak connection] in
+      DispatchQueue.main.async {
+        guard let self, let connection, self.connection === connection else { return }
+        self.micEnabled = false
+        self.micTalking = false
+        self.emitReadyState(extra: ["micPermission": "denied"])
       }
     }
     renderer.onPicture = { [weak self, weak connection] size in
@@ -466,15 +556,7 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
       if self.controlsReady {
         self.controls.call("picture", ["width": size.width, "height": size.height])
       }
-      if self.active {
-        self.onState([
-          "state": "ready",
-          "width": size.width,
-          "height": size.height,
-          "maxFps": self.receiverRate,
-          "audioAvailable": self.audioAvailable,
-        ])
-      }
+      self.emitReadyState()
     }
     renderer.onFailure = { [weak self, weak connection] message in
       guard let self, let connection, self.connection === connection else { return }
@@ -524,6 +606,9 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     renderer.start(fps: receiverRate)
     onState(["state": "connecting", "maxFps": receiverRate])
     connection.start()
+    if micEnabled {
+      syncMicToConnection()
+    }
     if controlsReady {
       controls.call("connecting", [:])
       controls.session(["active": active, "maxFps": receiverRate])
@@ -538,7 +623,7 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     deferredFailure = nil
     connection?.stop(); connection = nil
     supportsConfiguration = false; supportsPause = false; supportsPhysicalKeys = false
-    audioAvailable = false; lastPictureSize = nil
+    audioAvailable = false; micAvailable = false; micStatus = nil; lastPictureSize = nil
     pendingMessages.removeAll(); latestStats = nil
     renderer?.stop(); renderer?.removeFromSuperview(); renderer = nil
   }
@@ -728,6 +813,12 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
       switch signal["t"] as? String {
       case "screen.configure": connection?.configure(signal, maxFps: receiverRate)
       case "audio": if let enabled = signal["enabled"] as? Bool { setAudio(enabled) }
+      case "mic":
+        if let enabled = signal["enabled"] as? Bool {
+          if let auto = signal["autoSwitch"] as? Bool { micAutoSwitch = auto }
+          setMicEnabled(enabled)
+        }
+      case "mic.install": connection?.installMic()
       case "control":
         if acceptsInput {
           connection?.requestControl(signal)

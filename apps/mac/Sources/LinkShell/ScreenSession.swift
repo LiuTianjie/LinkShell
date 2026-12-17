@@ -93,6 +93,9 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   private var cursor: RTCDataChannel?
   private var shape: RTCDataChannel?
   private var audioChannel: RTCDataChannel?
+  private var micChannel: RTCDataChannel?
+  private var micReceiver: ScreenMicReceiver?
+  private var micAutoSwitch = true
   private var channels: [RTCDataChannel] = []
   private let audioSendLock = NSLock()
   private var _audioSendingEnabled = false
@@ -293,7 +296,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     let lossy = RTCDataChannelConfiguration()
     lossy.isOrdered = false
     lossy.maxRetransmits = 0
-    for (label, delivery) in [("input", reliable), ("pointer", lossy), ("cursor", lossy), ("shape", reliable), ("audio", lossy)] {
+    for (label, delivery) in [("input", reliable), ("pointer", lossy), ("cursor", lossy), ("shape", reliable), ("audio", lossy), ("mic", lossy)] {
       guard let channel = connection.dataChannel(forLabel: label, configuration: delivery) else { continue }
       channel.delegate = self
       channels.append(channel)
@@ -305,7 +308,17 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
         _audioChannelLocked = channel
         audioSendLock.unlock()
       }
+      if label == "mic" {
+        micChannel = channel
+      }
     }
+    let receiver = ScreenMicReceiver(manager: .shared, outputEnabled: !options.loopback)
+    receiver.onStatusChanged = { [weak self] status in
+      guard let self, !self.closed else { return }
+      self.emitMicStatus(status)
+    }
+    micReceiver = receiver
+    emitMicStatus(receiver.currentStatus())
 
     if options.clock, let screen = display.screen {
       let strip = ClockStrip(screen: screen)
@@ -382,6 +395,9 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     audioSendLock.unlock()
     audioEncoder?.onPacket = nil
     audioEncoder = nil
+    micReceiver?.onStatusChanged = nil
+    micReceiver?.stop()
+    micReceiver = nil
     capturer?.stop()
     source = nil
     strip?.hide()
@@ -395,6 +411,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     cursor = nil
     shape = nil
     audioChannel = nil
+    micChannel = nil
     transceiver = nil
     capturer = nil
     loopback = nil
@@ -428,6 +445,28 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
         }
       }
     }
+  }
+
+  /// Enables or disables virtual microphone passthrough for this viewer without renegotiating WebRTC.
+  func setMic(_ enabled: Bool, autoSwitch: Bool? = nil) {
+    guard !closed else { return }
+    if let autoSwitch { micAutoSwitch = autoSwitch }
+    micReceiver?.setEnabled(enabled, autoSwitch: micAutoSwitch)
+  }
+
+  /// Pushes fresh virtual microphone driver/routing status (e.g. after driver installation completes).
+  func broadcastMicStatus(error: String? = nil) {
+    guard !closed else { return }
+    var status = micReceiver?.currentStatus() ?? VirtualMicManager.shared.statusDictionary(active: false, autoSwitch: micAutoSwitch)
+    if let error, !error.isEmpty { status["error"] = error }
+    emitMicStatus(status)
+  }
+
+  private func emitMicStatus(_ status: [String: Any]) {
+    var payload = status
+    payload["t"] = "mic.status"
+    payload["v"] = viewer
+    link.emit(payload)
   }
 
   private func attachAudio(to capturer: ScreenCapturer) {
@@ -492,7 +531,10 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     configurations.enqueue(configuration)
     inputGate.suspended = true
     control?.releaseAll()
-    if configuration.paused { awake = nil }
+    if configuration.paused {
+      awake = nil
+      micReceiver?.setEnabled(false)
+    }
     // Cancel an in-flight start now; waiting for its callback could begin recording after pause.
     if configurations.busy { capturer?.stop() }
     applyNextConfiguration()
@@ -868,12 +910,31 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
         self.shapeShown = nil
         self.reportShape()
       }
+      if open, label == "mic" {
+        self.broadcastMicStatus()
+      }
+      if closedNow, label == "mic" {
+        self.micReceiver?.setEnabled(false)
+      }
       if closedNow, label == "input" { self.control?.releaseAll() }
     }
   }
 
   func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
     let label = dataChannel.label
+    if label == "mic" {
+      guard buffer.isBinary,
+            buffer.data.count >= ScreenAudioConstants.headerBytes,
+            buffer.data.count <= ScreenAudioConstants.maxPacketBytes else { return }
+      let data = buffer.data
+      DispatchQueue.main.async {
+        guard !self.closed else { return }
+        self.heard[label, default: 0] += 1
+        self.used()
+        self.micReceiver?.enqueue(data)
+      }
+      return
+    }
     guard label == "input" || label == "pointer" else { return }
     let event = buffer.isBinary ? nil : InputEvent(json: buffer.data)
     DispatchQueue.main.async {

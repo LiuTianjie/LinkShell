@@ -58,6 +58,60 @@ if Launch.has("--status") {
   Link.standard.emit(Permissions.status())
   exit(0)
 }
+if Launch.has("--mic-status") {
+  var payload = VirtualMicManager.shared.statusDictionary(active: false, autoSwitch: true)
+  payload["t"] = "mic.status"
+  payload["bundled"] = VirtualMicManager.shared.bundledDriverPath() != nil
+  payload["bundleInstalled"] = VirtualMicManager.shared.isDriverBundleInstalled()
+  Link.standard.emit(payload)
+  exit(0)
+}
+if Launch.has("--mic-install") {
+  let sem = DispatchSemaphore(value: 0)
+  var exitCode: Int32 = 0
+  VirtualMicManager.shared.installDriver { result in
+    switch result {
+    case .success:
+      var payload = VirtualMicManager.shared.statusDictionary(active: false, autoSwitch: true)
+      payload["t"] = "mic.status"
+      Link.standard.emit(payload)
+      exitCode = 0
+    case .failure(let error):
+      var payload = VirtualMicManager.shared.statusDictionary(active: false, autoSwitch: true, error: error.localizedDescription)
+      payload["t"] = "mic.status"
+      Link.standard.emit(payload)
+      exitCode = 1
+    }
+    sem.signal()
+  }
+  while sem.wait(timeout: .now() + 0.05) == .timedOut {
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+  }
+  exit(exitCode)
+}
+if Launch.has("--mic-uninstall") {
+  let sem = DispatchSemaphore(value: 0)
+  var exitCode: Int32 = 0
+  VirtualMicManager.shared.uninstallDriver { result in
+    switch result {
+    case .success:
+      var payload = VirtualMicManager.shared.statusDictionary(active: false, autoSwitch: true)
+      payload["t"] = "mic.status"
+      Link.standard.emit(payload)
+      exitCode = 0
+    case .failure(let error):
+      var payload = VirtualMicManager.shared.statusDictionary(active: false, autoSwitch: true, error: error.localizedDescription)
+      payload["t"] = "mic.status"
+      Link.standard.emit(payload)
+      exitCode = 1
+    }
+    sem.signal()
+  }
+  while sem.wait(timeout: .now() + 0.05) == .timedOut {
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+  }
+  exit(exitCode)
+}
 if Launch.has("--desktop-media") { DesktopMedia.run() }
 // Fusion lab (experimental): see FusionRemote / FusionLocal.
 if Launch.has("--fusion-remote") { FusionRemote.run() }

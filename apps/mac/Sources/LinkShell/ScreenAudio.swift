@@ -9,19 +9,26 @@ enum ScreenAudioConstants {
   static let version: UInt8 = 1
   static let codecOpus: UInt8 = 1
   static let codecPCM16: UInt8 = 2
+  static let codecOpusMono: UInt8 = 3
+  static let codecPCM16Mono: UInt8 = 4
   static let sampleRate: Int = 48_000
   static let channels: Int = 2
+  static let micChannels: Int = 1
   static let frameMs: Int = 20
   static let frameSamples: Int = sampleRate * frameMs / 1000 // 960 frames
   static let headerBytes: Int = 8
   static let pcm16FrameBytes: Int = frameSamples * channels * MemoryLayout<Int16>.size // 3840 bytes
+  static let micPCM16FrameBytes: Int = frameSamples * micChannels * MemoryLayout<Int16>.size // 1920 bytes
   static let opusBitrate: Int = 96_000
+  static let micOpusBitrate: Int = 32_000
   static let maxPacketBytes: Int = 65_536
 }
 
 enum ScreenAudioCodec: UInt8, Equatable {
   case opus = 1
   case pcm16 = 2
+  case opusMono = 3
+  case pcm16Mono = 4
 }
 
 struct ScreenAudioPacket: Equatable {
@@ -405,6 +412,8 @@ final class ScreenAudioPlayer {
       return decodePCM16(packet.payload)
     case .opus:
       return decodeOpus(packet.payload)
+    case .opusMono, .pcm16Mono:
+      return nil
     }
   }
 

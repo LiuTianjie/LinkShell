@@ -85,6 +85,7 @@ vi.mock("@/lib/computers", () => ({
   useComputers: () => ({}),
 }));
 vi.mock("@/lib/haptics", () => ({ haptics: { selection: vi.fn(), success: vi.fn(), error: vi.fn() } }));
+vi.mock("@/lib/image-clipboard", () => ({ copyImageUriToClipboard: vi.fn() }));
 vi.mock("@/lib/links", () => ({ LinkBase: "LinkBase" }));
 vi.mock("@/lib/use-now", () => ({ useNow: () => 0 }));
 vi.mock("@/components/timeline/attachments", () => ({ Attachments: "Attachments", LinkChip: "LinkChip" }));

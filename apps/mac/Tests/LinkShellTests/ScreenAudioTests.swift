@@ -35,7 +35,7 @@ final class ScreenAudioTests: XCTestCase {
     XCTAssertNil(ScreenAudioPacket.decode(Data([1, 1, 0, 0, 0, 0, 0]))) // truncated 7 bytes
     XCTAssertNil(ScreenAudioPacket.decode(Data([2, 1, 0, 0, 0, 0, 0, 0]))) // bad version
     XCTAssertNil(ScreenAudioPacket.decode(Data([1, 0, 0, 0, 0, 0, 0, 0]))) // unknown codec 0
-    XCTAssertNil(ScreenAudioPacket.decode(Data([1, 3, 0, 0, 0, 0, 0, 0]))) // unknown codec 3
+    XCTAssertNil(ScreenAudioPacket.decode(Data([1, 9, 0, 0, 0, 0, 0, 0]))) // unknown codec 9
   }
 
   func testPCM16EncoderFrames20msChunksAndDecodesAccurately() throws {

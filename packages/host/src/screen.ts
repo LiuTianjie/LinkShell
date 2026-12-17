@@ -6,7 +6,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { promisify } from "node:util";
 import { WebSocketServer, type WebSocket } from "ws";
-import { RpcError, type RelayIceServer, type ScreenPrivacyState, type TurnCredentials } from "@linkshell/wire";
+import { RpcError, type RelayIceServer, type ScreenMicStatus, type ScreenPrivacyState, type TurnCredentials } from "@linkshell/wire";
 import { closeInputApp, inputApp, InputControl, macAppSupported, NO_APP, videoSignal, type ScreenMatch, type StreamProfile, type VideoConfigured } from "./input.js";
 import { buildLinuxCapturePlan, buildX11CaptureArgs, JpegFrameSplitter, listLinuxDisplays, probeLinuxScreen, spawnLinuxCapture } from "./linux-screen.js";
 import { LADDER, Pacer, RELAY_LEVEL, rung } from "./screen-pacer.js";
@@ -239,7 +239,27 @@ export async function resolvedCandidate(sdp: string, resolve: (name: string) => 
 const mdns = async (name: string) => (await lookup(name, { family: 4 })).address;
 
 /** What a viewer sends by itself, with no one doing anything. */
-const VIEWER_OWN = new Set(["ack", "ping", "measure", "keyframe", "hidden"]);
+const VIEWER_OWN = new Set(["ack", "ping", "measure", "keyframe", "hidden", "mic.status"]);
+
+const UNSUPPORTED_MIC_STATUS: ScreenMicStatus = {
+  supported: false,
+  installed: false,
+  active: false,
+  autoSwitch: true,
+};
+
+function normalizeMicStatus(message: Record<string, unknown>): ScreenMicStatus {
+  return {
+    supported: message.supported === true,
+    installed: message.installed === true,
+    ...(message.installing === true ? { installing: true } : {}),
+    active: message.active === true,
+    autoSwitch: message.autoSwitch !== false,
+    ...(typeof message.deviceName === "string" ? { deviceName: message.deviceName } : {}),
+    ...(typeof message.inputClients === "number" ? { inputClients: message.inputClients } : {}),
+    ...(typeof message.error === "string" && message.error ? { error: message.error } : {}),
+  };
+}
 
 /** What `offerVideo` needs of the viewer it offers the picture to. */
 interface VideoViewer {
@@ -919,6 +939,8 @@ export class ScreenShare {
         viewer.path(message.relayed === true);
       } else if (kind === "rtc.activity") {
         viewer.activity();
+      } else if (kind === "mic.status") {
+        viewer.tell({ mic: normalizeMicStatus(message) });
       } else if (kind === "posted") {
         // A dry run: what the viewer's events, come to the app directly, would have done.
         this.log(`[screen] dry run: ${JSON.stringify(message)}`);
@@ -944,6 +966,13 @@ export class ScreenShare {
       configure: configuration => app.configureVideo(id, configuration),
       signal: message => app.signal(id, message),
       ...(typeof app.setAudio === "function" ? { setAudio: (enabled: boolean) => app.setAudio(id, enabled) } : {}),
+      ...(status.mic === true && typeof app.setMic === "function"
+        ? {
+            setMic: (enabled: boolean, autoSwitch?: boolean) => app.setMic(id, enabled, autoSwitch),
+            installMic: () => app.installMic(id),
+            requestMicStatus: () => app.requestMicStatus(id),
+          }
+        : {}),
       end: () => app.endVideo(id),
     };
   }
@@ -953,6 +982,9 @@ export class ScreenShare {
     let desired: ScreenConfiguration = { display: shown?.index ?? 0, width: width ?? 1920, maxFps: maxFps === 30 || maxFps === 60 || maxFps === 120 ? maxFps : undefined, paused: false };
     let desiredAudio = audio;
     let audioPendingSync = false;
+    let desiredMic = false;
+    let desiredMicAutoSwitch = true;
+    let micPendingSync = false;
     let closed = false;
     const live = () => !closed && ws.readyState === ws.OPEN;
     const tell = (message: object) => { if (live()) ws.send(JSON.stringify(message)); };
@@ -1205,6 +1237,14 @@ export class ScreenShare {
                 audioPendingSync = false;
                 video?.setAudio?.(desiredAudio);
               }
+              if (micPendingSync) {
+                micPendingSync = false;
+                video?.setMic?.(desiredMic, desiredMicAutoSwitch);
+              }
+            } else {
+              desiredMic = false;
+              micPendingSync = false;
+              video?.setMic?.(false, desiredMicAutoSwitch);
             }
             if (change.requestId !== undefined) tell({ session: {
               t: "configured", requestId: change.requestId, display: target.index, width: applied.width, height: applied.height,
@@ -1246,6 +1286,7 @@ export class ScreenShare {
       if (!live()) return;
       claim();
       tell({ rtc: { t: "off", reason } });
+      tell({ mic: UNSUPPORTED_MIC_STATUS });
       canConfigure = !!shown?.w && !!shown?.h;
       initialized = true;
       capabilities();
@@ -1357,6 +1398,24 @@ export class ScreenShare {
         } else {
           audioPendingSync = true;
         }
+      } else if (kind === "mic") {
+        const raw = message as { enabled?: unknown; autoSwitch?: unknown };
+        const enabled = raw.enabled === true;
+        if (typeof raw.autoSwitch === "boolean") desiredMicAutoSwitch = raw.autoSwitch;
+        desiredMic = enabled;
+        if (!desired.paused && !configuring) {
+          micPendingSync = false;
+          if (video?.setMic) video.setMic(enabled, desiredMicAutoSwitch);
+          else tell({ mic: UNSUPPORTED_MIC_STATUS });
+        } else {
+          micPendingSync = true;
+        }
+      } else if (kind === "mic.install") {
+        if (video?.installMic) video.installMic();
+        else tell({ mic: { ...UNSUPPORTED_MIC_STATUS, error: "当前电脑暂不支持虚拟麦克风驱动" } });
+      } else if (kind === "mic.status") {
+        if (video?.requestMicStatus) video.requestMicStatus();
+        else tell({ mic: UNSUPPORTED_MIC_STATUS });
       } else if (kind === "control" && !desired.paused) {
         // Requesting control only records intent. Input still needs the applied generation,
         // and startup/configuration must finish before the helper can be joined.
@@ -1395,6 +1454,16 @@ export class ScreenShare {
         video = offered;
         if (lostWhileOpening) { startFallback("transport_disconnected"); return; }
         if (!desired.paused && desiredAudio !== audio) video.setAudio?.(desiredAudio);
+        if (video.setMic) {
+          if (!desired.paused && (desiredMic || micPendingSync)) {
+            micPendingSync = false;
+            video.setMic(desiredMic, desiredMicAutoSwitch);
+          } else {
+            video.requestMicStatus?.();
+          }
+        } else {
+          tell({ mic: UNSUPPORTED_MIC_STATUS });
+        }
         initialized = true;
         canConfigure = offered.reconfigure === true;
         capabilities();

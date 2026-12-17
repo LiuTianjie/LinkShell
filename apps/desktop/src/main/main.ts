@@ -1021,7 +1021,11 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
         bundle: runtime.bundle ?? runtime.folder, home: runtime.home, info: await management.standaloneInfo(),
       };
     case "permissions": {
-      if (!WINDOWS) return nativeModule?.permissions() ?? { recording: false, control: false, unavailable: true };
+      if (!WINDOWS) {
+        const base = nativeModule?.permissions() ?? { recording: false, control: false, unavailable: true };
+        const virtualMic = MAC ? await queryMacVirtualMic() : undefined;
+        return virtualMic ? { ...base, virtualMic } : base;
+      }
       const sharing = !existsSync(screenDisabled());
       const elevatedService = await queryWindowsElevatedService();
       const virtualDisplay = await queryWindowsVirtualDisplay();
@@ -1046,6 +1050,15 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
       }
       const virtualDisplay = await setWindowsVirtualDisplay(action);
       return { virtualDisplay };
+    }
+    case "setVirtualMic": {
+      if (!MAC) throw new Error("当前平台暂不支持虚拟麦克风驱动管理");
+      const action = String(params.action ?? "");
+      if (action !== "install" && action !== "uninstall") {
+        throw new Error("未知的虚拟麦克风操作");
+      }
+      const virtualMic = await setMacVirtualMic(action);
+      return { virtualMic };
     }
     case "openSetup": return openSetup(params);
     case "loginItem": return nativeModule?.loginItem() ?? { enabled: windowsLoginItem() ?? app.getLoginItemSettings().openAtLogin, approval: false };
@@ -1291,6 +1304,76 @@ interface WindowsVirtualDisplayStatus {
   active: boolean;
   virtualMonitors: number;
   driverBundled: boolean;
+}
+
+interface MacVirtualMicStatus {
+  installed: boolean;
+  bundled: boolean;
+  deviceName: string;
+}
+
+async function queryMacVirtualMic(): Promise<MacVirtualMicStatus | undefined> {
+  if (!MAC || !runtime.helper || !existsSync(runtime.helper)) return undefined;
+  try {
+    const { stdout } = await execFileAsync(runtime.helper, ["--mic-status"], {
+      timeout: 5_000,
+      encoding: "utf8",
+      env: { ...process.env, LINKSHELL_HOME: runtime.home },
+    });
+    const parsed = JSON.parse(stdout.trim()) as {
+      installed?: boolean;
+      bundled?: boolean;
+      deviceName?: string;
+    };
+    return {
+      installed: parsed.installed === true,
+      bundled: parsed.bundled === true,
+      deviceName: typeof parsed.deviceName === "string" && parsed.deviceName ? parsed.deviceName : "LinkShell Microphone",
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+async function setMacVirtualMic(action: "install" | "uninstall"): Promise<MacVirtualMicStatus> {
+  if (!MAC || !runtime.helper || !existsSync(runtime.helper)) {
+    throw new Error("未找到 LinkShell.app，请重新安装或构建桌面版");
+  }
+  const flag = action === "install" ? "--mic-install" : "--mic-uninstall";
+  try {
+    const { stdout } = await execFileAsync(runtime.helper, [flag], {
+      timeout: 90_000,
+      encoding: "utf8",
+      env: { ...process.env, LINKSHELL_HOME: runtime.home },
+    });
+    const parsed = JSON.parse(stdout.trim()) as {
+      ok?: boolean;
+      installed?: boolean;
+      bundled?: boolean;
+      deviceName?: string;
+      error?: string;
+    };
+    if (parsed.ok === false) {
+      throw new Error(parsed.error || (action === "install" ? "虚拟麦克风安装失败" : "虚拟麦克风卸载失败"));
+    }
+    return {
+      installed: parsed.installed === true,
+      bundled: parsed.bundled !== false,
+      deviceName: typeof parsed.deviceName === "string" && parsed.deviceName ? parsed.deviceName : "LinkShell Microphone",
+    };
+  } catch (error) {
+    const err = error as { stdout?: string; stderr?: string; message?: string };
+    const out = typeof err.stdout === "string" ? err.stdout.trim() : "";
+    if (out.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(out) as { error?: string };
+        if (parsed.error) throw new Error(parsed.error);
+      } catch (inner) {
+        if (inner instanceof Error && inner.message !== out) throw inner;
+      }
+    }
+    throw new Error(err.message || (action === "install" ? "虚拟麦克风安装失败" : "虚拟麦克风卸载失败"));
+  }
 }
 
 function psSingleQuote(value: string): string {

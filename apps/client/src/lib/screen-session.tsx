@@ -1,11 +1,13 @@
 import { createContext, use, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { describeActionError } from "@/lib/locale";
-import { AppState, Dimensions, Platform, View, type AppStateStatus } from "react-native";
+import { Alert, AppState, Dimensions, Linking, PermissionsAndroid, Platform, View, type AppStateStatus } from "react-native";
 import Animated from "react-native-reanimated";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
 import type { HostLink } from "@linkshell/client-core";
+import type { ScreenMicMode, ScreenMicStatus } from "@linkshell/wire";
 import { NativeScreenPane } from "@/components/native-screen-pane";
 import { ScreenConnectionLoading } from "@/components/screen-connection-loading";
+import { ScreenMicDock } from "@/components/screen-mic-dock";
 import { nativeScreenAvailable, type ScreenState } from "../../modules/link-screen";
 import { useAccount } from "./account";
 import { useClient, useConnection, useStreamPath } from "./client";
@@ -26,11 +28,15 @@ import {
   isScreenWidth,
   loadScreenAudio,
   loadScreenMatch,
+  loadScreenMicAutoSwitch,
+  loadScreenMicMode,
   loadScreenMode,
   loadScreenPacing,
   loadScreenWidth,
   saveScreenAudio,
   saveScreenMatch,
+  saveScreenMicAutoSwitch,
+  saveScreenMicMode,
   saveScreenMode,
   saveScreenPacing,
   saveScreenWidth,
@@ -54,6 +60,8 @@ export interface ScreenPageMessage {
   nativeLoading?: boolean;
   curtain?: boolean;
   lockOnDisconnect?: boolean;
+  status?: ScreenMicStatus;
+  autoSwitch?: boolean;
   session?: { t?: string; configure?: boolean; pause?: boolean; paused?: boolean; version?: number };
 }
 
@@ -101,6 +109,13 @@ interface ScreenSessionContextValue {
   playback: ScreenPlaybackMode;
   audio: boolean;
   audioAvailable: boolean;
+  micEnabled: boolean;
+  micAvailable: boolean;
+  micStatus: ScreenMicStatus | null;
+  micMode: ScreenMicMode;
+  micTalking: boolean;
+  micAutoSwitch: boolean;
+  micLevel: number;
   match: boolean;
   canMatch: boolean;
   attach(owner: object): void;
@@ -111,6 +126,12 @@ interface ScreenSessionContextValue {
   selectDisplay(display: number): void;
   setAudio(enabled: boolean): void;
   toggleAudio(): void;
+  toggleMic(): void;
+  setMicEnabled(enabled: boolean): void;
+  setMicMode(mode: ScreenMicMode): void;
+  setMicTalking(talking: boolean): void;
+  setMicAutoSwitch(autoSwitch: boolean): void;
+  installMic(): void;
   retry(): void;
   cancel(): void;
 }
@@ -162,6 +183,18 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const [audio, setAudioState] = useState(loadScreenAudio);
   const [match, setMatch] = useState(loadScreenMatch);
   const [nativeAudioAvailable, setNativeAudioAvailable] = useState<boolean | undefined>(undefined);
+  const [micEnabled, setMicEnabledState] = useState(false);
+  const [micMode, setMicModeState] = useState<ScreenMicMode>(loadScreenMicMode);
+  const [micTalking, setMicTalkingState] = useState(false);
+  const [micAutoSwitch, setMicAutoSwitchState] = useState(loadScreenMicAutoSwitch);
+  const [micLevel, setMicLevel] = useState(0);
+  const [micInstallToken, setMicInstallToken] = useState(0);
+  const [nativeMicAvailable, setNativeMicAvailable] = useState<boolean | undefined>(undefined);
+  const [micStatus, setMicStatus] = useState<ScreenMicStatus | null>(null);
+  const micEnabledRef = useRef(micEnabled);
+  micEnabledRef.current = micEnabled;
+  const micAutoSwitchRef = useRef(micAutoSwitch);
+  micAutoSwitchRef.current = micAutoSwitch;
   // Read when a viewer starts: a new choice is a new negotiation, so it takes a new viewer.
   const pacing = useRef(loadScreenPacing());
   const matchRef = useRef(match);
@@ -203,6 +236,11 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     pauseWatchdog.clear();
     configurable.current = null;
     setNativeAudioAvailable(undefined);
+    setNativeMicAvailable(undefined);
+    setMicStatus(null);
+    setMicEnabledState(false);
+    setMicTalkingState(false);
+    setMicLevel(0);
     lease.reset();
     setStageState({ generation: lease.getSnapshot().generation, stage: "connecting" });
   }, [lease, pauseWatchdog]);
@@ -229,6 +267,9 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       if (action === "pause") {
         backgroundPaused.current = true;
         setForeground(false);
+        setMicEnabledState(false);
+        setMicTalkingState(false);
+        setMicLevel(0);
         sendSession(false);
       } else {
         const wasBackgroundPaused = backgroundPaused.current;
@@ -281,6 +322,9 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     // Pause before the route loses its callback; opacity alone cannot stop input or capture.
     const current = lease.getSnapshot();
     if (current.reusable && current.resource) pauseWatchdog.wait(current.generation);
+    setMicEnabledState(false);
+    setMicTalkingState(false);
+    setMicLevel(0);
     sendSession(false);
     owner.current = null;
     lease.deactivate(previousOwner);
@@ -318,6 +362,88 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const toggleAudio = useCallback(() => {
     setAudio(!audioRef.current);
   }, [setAudio]);
+
+  const syncMicToWebView = useCallback((active: boolean, autoSwitch: boolean) => {
+    web.current?.injectJavaScript(`window.linkshellMicState && window.linkshellMicState(${JSON.stringify({ active, autoSwitch })}); true;`);
+  }, []);
+
+  const promptMicPermissionSettings = useCallback(() => {
+    Alert.alert(
+      "需要麦克风权限",
+      "请在系统设置中允许 LinkShell 使用麦克风，才能将手机麦克风直通到电脑。",
+      [
+        { text: "取消", style: "cancel" },
+        { text: "去设置", onPress: () => { void Linking.openSettings().catch(() => {}); } },
+      ],
+    );
+  }, []);
+
+  const setMicEnabled = useCallback((enabled: boolean) => {
+    if (!enabled) {
+      micEnabledRef.current = false;
+      setMicEnabledState(false);
+      setMicTalkingState(false);
+      setMicLevel(0);
+      syncMicToWebView(false, micAutoSwitchRef.current);
+      return;
+    }
+    const activate = () => {
+      micEnabledRef.current = true;
+      setMicEnabledState(true);
+      syncMicToWebView(true, micAutoSwitchRef.current);
+    };
+    if (Platform.OS === "android") {
+      void PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO)
+        .then((result) => {
+          if (result === PermissionsAndroid.RESULTS.GRANTED) {
+            activate();
+          } else {
+            promptMicPermissionSettings();
+          }
+        })
+        .catch(() => promptMicPermissionSettings());
+      return;
+    }
+    activate();
+  }, [promptMicPermissionSettings, syncMicToWebView]);
+
+  const toggleMic = useCallback(() => {
+    const activeViewer = lease.getSnapshot().resource;
+    if (activeViewer && activeViewer.playback !== "native") {
+      web.current?.injectJavaScript("typeof toggleMicDock === 'function' && void toggleMicDock(); true;");
+      return;
+    }
+    setMicEnabled(!micEnabledRef.current);
+  }, [lease, setMicEnabled]);
+
+  const setMicMode = useCallback((nextMode: ScreenMicMode) => {
+    setMicModeState(nextMode);
+    saveScreenMicMode(nextMode);
+    if (nextMode === "handsfree") {
+      setMicTalkingState(false);
+    }
+  }, []);
+
+  const setMicTalking = useCallback((talking: boolean) => {
+    setMicTalkingState(talking);
+    if (!talking) setMicLevel(0);
+  }, []);
+
+  const setMicAutoSwitch = useCallback((autoSwitch: boolean) => {
+    micAutoSwitchRef.current = autoSwitch;
+    setMicAutoSwitchState(autoSwitch);
+    saveScreenMicAutoSwitch(autoSwitch);
+    syncMicToWebView(micEnabledRef.current, autoSwitch);
+  }, [syncMicToWebView]);
+
+  const installMic = useCallback(() => {
+    const activeViewer = lease.getSnapshot().resource;
+    if (activeViewer && activeViewer.playback === "native") {
+      setMicInstallToken((token) => token + 1);
+    } else {
+      web.current?.injectJavaScript("typeof requestMicInstall === 'function' && requestMicInstall(); true;");
+    }
+  }, [lease]);
   const retry = useCallback(() => {
     autoReconnects.current = 0;
     setFailure(null);
@@ -459,6 +585,14 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       audioRef.current = message.enabled;
       setAudioState(message.enabled);
       saveScreenAudio(message.enabled);
+    } else if (message.type === "micStatus" && message.status && typeof message.status === "object") {
+      setMicStatus(message.status);
+    } else if (message.type === "micToggle") {
+      setMicEnabled(!micEnabledRef.current);
+    } else if (message.type === "micAutoSwitch" && typeof message.autoSwitch === "boolean") {
+      micAutoSwitchRef.current = message.autoSwitch;
+      setMicAutoSwitchState(message.autoSwitch);
+      saveScreenMicAutoSwitch(message.autoSwitch);
     }
     else if (message.type === "screenSession" && message.session?.t === "capabilities") {
       const supported = message.session.version === 1 && message.session.configure === true;
@@ -508,7 +642,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       }
     }
     if (owner.current && lease.getSnapshot().active && AppState.currentState !== "background") route.current?.onMessage(message, current.generation);
-  }, [lease, pauseWatchdog, unavailable, enableLegacy, reset, retry, sendChrome, sendSession, advanceStage, consumeAutoReconnect]);
+  }, [lease, pauseWatchdog, unavailable, enableLegacy, reset, retry, sendChrome, sendSession, advanceStage, consumeAutoReconnect, setMicEnabled]);
 
   const onLoading = useCallback((_current: Viewer) => {}, []);
 
@@ -527,12 +661,29 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     if (typeof state.audioAvailable === "boolean") {
       setNativeAudioAvailable(state.audioAvailable);
     }
+    if (typeof state.micAvailable === "boolean") {
+      setNativeMicAvailable(state.micAvailable);
+    }
+    if (state.micStatus && typeof state.micStatus === "object") {
+      setMicStatus(state.micStatus);
+    }
+    if (typeof state.micLevel === "number") {
+      setMicLevel(state.micLevel);
+    }
+    if (state.micPermission === "denied") {
+      micEnabledRef.current = false;
+      setMicEnabledState(false);
+      setMicTalkingState(false);
+      setMicLevel(0);
+      syncMicToWebView(false, micAutoSwitchRef.current);
+      promptMicPermissionSettings();
+    }
     if (state.state === "receiving") {
       advanceStage(current.generation, "receiving");
     } else if (state.state === "ready") {
       advanceStage(current.generation, "live");
     }
-  }, [lease, advanceStage]);
+  }, [lease, advanceStage, promptMicPermissionSettings, syncMicToWebView]);
 
   const viewport = presentation?.viewport;
   const clipTop = Math.min(viewport?.height ?? 0, Math.max(0, presentation?.clipInsets.top ?? 0));
@@ -545,10 +696,27 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const showOverlay = visible && (viewer !== null || status === "online" || status === "connecting");
   const showLoading = showOverlay && !pictureReady;
   const audioAvailable = isScreenAudioAvailable(playback, nativeAudioAvailable);
+  const micAvailable = playback === "native" ? nativeMicAvailable === true && micStatus?.supported === true : micStatus?.supported === true;
   const canMatch = mobileScreenMatch(Dimensions.get("window"), Dimensions.get("screen")) !== undefined;
   const value = useMemo<ScreenSessionContextValue>(
-    () => ({ viewer, failure, preparing, connectStage, pictureReady, generation: snapshot.generation, display, mode, playback, audio, audioAvailable, match, canMatch, attach, detach, present, inject, focus, selectDisplay, setAudio, toggleAudio, retry, cancel }),
-    [viewer, failure, preparing, connectStage, pictureReady, snapshot.generation, display, mode, playback, audio, audioAvailable, match, canMatch, attach, detach, present, inject, focus, selectDisplay, setAudio, toggleAudio, retry, cancel],
+    () => ({
+      viewer, failure, preparing, connectStage, pictureReady, generation: snapshot.generation,
+      display, mode, playback, audio, audioAvailable,
+      micEnabled, micAvailable, micStatus, micMode, micTalking, micAutoSwitch, micLevel,
+      match, canMatch,
+      attach, detach, present, inject, focus, selectDisplay,
+      setAudio, toggleAudio, toggleMic, setMicEnabled, setMicMode, setMicTalking, setMicAutoSwitch, installMic,
+      retry, cancel,
+    }),
+    [
+      viewer, failure, preparing, connectStage, pictureReady, snapshot.generation,
+      display, mode, playback, audio, audioAvailable,
+      micEnabled, micAvailable, micStatus, micMode, micTalking, micAutoSwitch, micLevel,
+      match, canMatch,
+      attach, detach, present, inject, focus, selectDisplay,
+      setAudio, toggleAudio, toggleMic, setMicEnabled, setMicMode, setMicTalking, setMicAutoSwitch, installMic,
+      retry, cancel,
+    ],
   );
 
   return <ScreenSessionContext value={value}>
@@ -563,7 +731,21 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       >
         {/* Keep the receiver's full frame so clipping never changes video or pointer coordinates. */}
         <Animated.View style={[{ position: "absolute", left: -clipLeft, top: -clipTop, width: viewport?.width ?? 1, height: viewport?.height ?? 1, backgroundColor: "#000000" }, presentation?.keyboardLift]}>
-          {viewer ? <PersistentScreenSurface key={viewer.generation} viewer={viewer} active={active} audio={audio} web={web} onMessage={onMessage} onNativeState={(state) => onNativeState(viewer, state)} onUnavailable={unavailable} onLoaded={onLoaded} onLoading={onLoading} /> : null}
+          {viewer ? <PersistentScreenSurface key={viewer.generation} viewer={viewer} active={active} audio={audio} mic={micEnabled} micMode={micMode} micTalking={micTalking} micAutoSwitch={micAutoSwitch} micInstallToken={micInstallToken} web={web} onMessage={onMessage} onNativeState={(state) => onNativeState(viewer, state)} onUnavailable={unavailable} onLoaded={onLoaded} onLoading={onLoading} /> : null}
+          {viewer && viewer.playback === "native" && showOverlay && !showLoading && micEnabled && micStatus?.supported ? (
+            <ScreenMicDock
+              status={micStatus}
+              mode={micMode}
+              talking={micTalking}
+              level={micLevel}
+              bottomInset={presentation?.bottomInset ?? 0}
+              onTalkStart={() => setMicTalking(true)}
+              onTalkEnd={() => setMicTalking(false)}
+              onToggleMode={() => setMicMode(micMode === "ptt" ? "handsfree" : "ptt")}
+              onInstall={installMic}
+              onClose={() => setMicEnabled(false)}
+            />
+          ) : null}
           {showLoading ? <View style={{ position: "absolute", inset: 0, backgroundColor: "#08090e" }}>
             <ScreenConnectionLoading key={snapshot.generation} stage={connectStage === "connecting" ? "connecting" : "receiving"} onRetry={retry} onCancel={presentation?.onCancel} top={clipTop} bottom={presentation?.bottomInset ?? 0} />
           </View> : null}
@@ -573,10 +755,15 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   </ScreenSessionContext>;
 }
 
-function PersistentScreenSurface({ viewer, active, audio, web, onMessage, onNativeState, onUnavailable, onLoaded, onLoading }: {
+function PersistentScreenSurface({ viewer, active, audio, mic, micMode, micTalking, micAutoSwitch, micInstallToken, web, onMessage, onNativeState, onUnavailable, onLoaded, onLoading }: {
   viewer: Viewer;
   active: boolean;
   audio: boolean;
+  mic: boolean;
+  micMode: ScreenMicMode;
+  micTalking: boolean;
+  micAutoSwitch: boolean;
+  micInstallToken: number;
   web: React.RefObject<WebView | null>;
   onMessage(viewer: Viewer, event: WebViewMessageEvent): void;
   onNativeState(state: ScreenState): void;
@@ -610,7 +797,22 @@ function PersistentScreenSurface({ viewer, active, audio, web, onMessage, onNati
     style={{ flex: 1, backgroundColor: viewer.playback === "native" ? "transparent" : "#000000" }}
     containerStyle={{ backgroundColor: viewer.playback === "native" ? "transparent" : "#000000" }}
   />;
-  return viewer.playback === "native" ? <NativeScreenPane url={viewer.source.uri} active={active} audio={audio} onState={onNativeState} onUnavailable={(message) => onUnavailable(viewer, message)}>{page}</NativeScreenPane> : page;
+  return viewer.playback === "native" ? (
+    <NativeScreenPane
+      url={viewer.source.uri}
+      active={active}
+      audio={audio}
+      mic={mic}
+      micMode={micMode}
+      micTalking={micTalking}
+      micAutoSwitch={micAutoSwitch}
+      micInstallToken={micInstallToken}
+      onState={onNativeState}
+      onUnavailable={(message) => onUnavailable(viewer, message)}
+    >
+      {page}
+    </NativeScreenPane>
+  ) : page;
 }
 
 export function useScreenSession() {

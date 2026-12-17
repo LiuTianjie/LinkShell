@@ -489,6 +489,29 @@ struct DesktopView: View {
       row("屏幕录制", !model.permissionsKnown ? "未知" : model.recording ? "已授权" : "未授权", good: model.permissionsKnown && model.recording)
       row("辅助功能", !model.permissionsKnown ? "未知" : model.control ? "已授权" : "未授权", good: model.permissionsKnown && model.control)
       HStack(spacing: 12) {
+        Text("虚拟麦克风").font(.system(size: 13))
+        Spacer()
+        if model.virtualMicInstalled {
+          DesktopStatus(text: "已安装", tone: DesktopStyle.ok)
+          Button(model.virtualMicBusy ? "处理中…" : "卸载") { model.setVirtualMic(install: false) }
+            .buttonStyle(DesktopButtonStyle(.secondary, compact: true))
+            .disabled(model.virtualMicBusy || model.preview)
+        } else {
+          DesktopStatus(text: "未安装", tone: DesktopStyle.tertiary)
+          Button(model.virtualMicBusy ? "请在弹窗确认…" : "一键安装") { model.setVirtualMic(install: true) }
+            .buttonStyle(DesktopButtonStyle(.primary, compact: true))
+            .disabled(model.virtualMicBusy || !model.virtualMicBundled || model.preview)
+        }
+      }.frame(height: 44)
+      if !model.virtualMicMessage.isEmpty {
+        Text(model.virtualMicMessage)
+          .font(.system(size: 12))
+          .foregroundStyle(model.virtualMicInstalled ? DesktopStyle.secondary : DesktopStyle.danger)
+          .textSelection(.enabled)
+          .padding(.bottom, 10)
+      }
+      rule
+      HStack(spacing: 12) {
         Text("需要修改系统授权时，可打开权限向导或系统设置。").font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary).lineLimit(1)
         Spacer()
         Button("打开权限设置") { model.permissions() }.buttonStyle(DesktopButtonStyle(.secondary, compact: true)).disabled(model.preview)

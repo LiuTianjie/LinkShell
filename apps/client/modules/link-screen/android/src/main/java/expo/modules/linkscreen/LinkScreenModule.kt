@@ -58,6 +58,31 @@ class LinkScreenModule : Module() {
         view.setAudio(value)
       }
 
+      Prop("mic", false) { view: LinkScreenView, value: Boolean ->
+        synchronized(activeViews) { activeViews.add(view) }
+        view.setMicEnabled(value)
+      }
+
+      Prop("micMode", "ptt") { view: LinkScreenView, value: String? ->
+        synchronized(activeViews) { activeViews.add(view) }
+        view.setMicMode(value ?: "ptt")
+      }
+
+      Prop("micTalking", false) { view: LinkScreenView, value: Boolean ->
+        synchronized(activeViews) { activeViews.add(view) }
+        view.setMicTalking(value)
+      }
+
+      Prop("micAutoSwitch", true) { view: LinkScreenView, value: Boolean ->
+        synchronized(activeViews) { activeViews.add(view) }
+        view.setMicAutoSwitch(value)
+      }
+
+      Prop("micInstallToken", 0) { view: LinkScreenView, value: Int ->
+        synchronized(activeViews) { activeViews.add(view) }
+        view.setMicInstallToken(value)
+      }
+
       OnViewDestroys { view: LinkScreenView ->
         synchronized(activeViews) { activeViews.remove(view) }
         view.dispose()

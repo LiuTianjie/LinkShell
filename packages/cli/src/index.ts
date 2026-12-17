@@ -469,6 +469,18 @@ program
     await runScreenSetup({ check: options.check === true });
   });
 
+// ── mic ─────────────────────────────────────────────────────────────
+
+program
+  .command("mic [action]")
+  .description("Check, install, or uninstall the virtual microphone driver for phone mic passthrough (status | install | uninstall)")
+  .option("--json", "Output status as JSON")
+  .action(async (action: string | undefined, options: { json?: boolean }) => {
+    const normalized = action === "install" || action === "uninstall" ? action : "status";
+    const { runMicCommand } = await import("./commands/mic.js");
+    await runMicCommand(normalized, { json: options.json === true });
+  });
+
 // ── stop (the host and the gateway server) ──────────────────────────
 
 program

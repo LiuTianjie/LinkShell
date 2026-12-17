@@ -28,6 +28,7 @@ final class Service {
   }
 
   func start() {
+    VirtualMicManager.shared.recoverOrphanedDefaultInputOnLaunch()
     link.emit(status())
     watch = Watch(link: link) { [unowned self] in Array(controls.values) }
     link.read(each: { [unowned self] command in handle(command) }, end: { [unowned self] in
@@ -35,6 +36,7 @@ final class Service {
       // goes too. Its captures and encoders end with it.
       for control in controls.values { control.releaseAll() }
       session?.close()
+      VirtualMicManager.shared.restoreDefaultInputIfNeeded()
       mediaLab?.run.close()
       for preview in previews.values { preview.close() }
       ScreenPrivacy.shared.viewerDisconnected(remainingViewers: 0)
@@ -57,6 +59,8 @@ final class Service {
     status["videoReconfigure"] = true
     status["privacy"] = true
     status["audio"] = true
+    status["mic"] = true
+    status["micInstalled"] = VirtualMicManager.shared.isDriverLoaded()
     // Input may name physical keys held and let go, and the middle button (`Control.physical`).
     status["keys"] = true
     if options.clock { status["clock"] = ClockStrip.timing }
@@ -94,6 +98,55 @@ final class Service {
       var response: [String: Any] = ["t": "clipboard.written", "ok": true]
       if let id = command["v"] as? String { response["v"] = id }
       return link.emit(response)
+    case "mic.status":
+      if let id = command["v"] as? String, let watchedSession = watched(by: id) {
+        watchedSession.broadcastMicStatus()
+      } else {
+        var response = VirtualMicManager.shared.statusDictionary(active: false, autoSwitch: true)
+        response["t"] = "mic.status"
+        if let id = command["v"] as? String { response["v"] = id }
+        link.emit(response)
+      }
+      return
+    case "mic.install":
+      let id = command["v"] as? String
+      var pending = VirtualMicManager.shared.statusDictionary(active: false, autoSwitch: true)
+      pending["t"] = "mic.status"
+      pending["installing"] = true
+      if let id { pending["v"] = id }
+      link.emit(pending)
+      VirtualMicManager.shared.installDriver { [weak self] result in
+        guard let self else { return }
+        let errText: String?
+        switch result {
+        case .success: errText = nil
+        case .failure(let err): errText = err.localizedDescription
+        }
+        if let id, let watchedSession = self.watched(by: id) {
+          watchedSession.broadcastMicStatus(error: errText)
+        } else {
+          var done = VirtualMicManager.shared.statusDictionary(active: false, autoSwitch: true, error: errText)
+          done["t"] = "mic.status"
+          if let id { done["v"] = id }
+          self.link.emit(done)
+        }
+      }
+      return
+    case "mic.uninstall":
+      let id = command["v"] as? String
+      VirtualMicManager.shared.uninstallDriver { [weak self] result in
+        guard let self else { return }
+        let errText: String?
+        switch result {
+        case .success: errText = nil
+        case .failure(let err): errText = err.localizedDescription
+        }
+        var done = VirtualMicManager.shared.statusDictionary(active: false, autoSwitch: true, error: errText)
+        done["t"] = "mic.status"
+        if let id { done["v"] = id }
+        self.link.emit(done)
+      }
+      return
     default: break
     }
     guard let id = command["v"] as? String else { return }
@@ -144,6 +197,12 @@ final class Service {
         let excludes = (command["excludesCurrentProcessAudio"] as? NSNumber)
           .flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil }
         watched(by: id)?.setAudio(number.boolValue, excludesCurrentProcessAudio: excludes)
+      }
+    case "rtc.mic":
+      if let number = command["enabled"] as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+        let autoSwitch = (command["autoSwitch"] as? NSNumber)
+          .flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil }
+        watched(by: id)?.setMic(number.boolValue, autoSwitch: autoSwitch)
       }
     case "rtc.close":
       watched(by: id)?.close()

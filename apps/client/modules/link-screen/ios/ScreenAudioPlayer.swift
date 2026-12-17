@@ -44,16 +44,35 @@ final class ScreenAudioPlayer {
   private var opusDecoder: AVAudioConverter?
   private var engine: AVAudioEngine?
   private var playerNode: AVAudioPlayerNode?
+  private var engineConfiguredForMic = false
+  private var engineVoiceProcessing = false
+  private var micTapInstalled = false
   private var configObserver: NSObjectProtocol?
   private var interruptionObserver: NSObjectProtocol?
   private var pendingBuffers = 0
   private var playbackGeneration: UInt64 = 0
   private var sessionActive = false
+  private var sessionDuplex = false
   private var muted: Bool
   private var stopped = false
   private var nextExpectedSeq: UInt16?
   private var reorderBuffer: [UInt16: ScreenAudioPacket] = [:]
   private var reorderDrainWorkItem: DispatchWorkItem?
+
+  // Full-duplex microphone uplink state (shares this AVAudioEngine so Apple's VoiceProcessingIO
+  // hardware AEC receives the exact downlink playerNode output as its echo reference).
+  var onMicPacket: ((Data) -> Void)?
+  var onMicLevel: ((Double) -> Void)?
+  var onMicPermissionDenied: (() -> Void)?
+
+  private var micEnabled = false
+  private var micTransmitting = false
+  private var micMode = "ptt"
+  private var downlinkDucked = false
+  private var micEncoder: ScreenMicEncoder?
+  private var micVAD = ScreenMicVAD()
+  private var lastMicLevelAt: CFAbsoluteTime = 0
+  private var micPermissionRequested = false
 
   var isMuted: Bool {
     pendingLock.lock()
@@ -70,6 +89,11 @@ final class ScreenAudioPlayer {
     stopSync()
   }
 
+  private var effectivePlaybackVolume: Float {
+    if isMuted { return 0 }
+    return downlinkDucked ? 0.25 : 1.0
+  }
+
   func setMuted(_ value: Bool) {
     pendingLock.lock()
     muted = value
@@ -80,12 +104,100 @@ final class ScreenAudioPlayer {
         self.flushPlayback()
         self.playerNode?.volume = 0
         self.opusDecoder?.reset()
-        self.deactivateSessionIfNeeded()
+        if !self.micEnabled {
+          self.deactivateSessionIfNeeded()
+        }
       } else {
-        self.playerNode?.volume = 1
+        self.playerNode?.volume = self.effectivePlaybackVolume
         _ = self.ensureStartedIfNeeded()
       }
     }
+  }
+
+  /// Configures full-duplex phone microphone capture with hardware VoiceProcessingIO AEC and
+  /// optional PTT downlink audio ducking.
+  func setMic(enabled: Bool, mode: String, talking: Bool) {
+    queue.async { [weak self] in
+      guard let self, !self.stopped else { return }
+      let modeNormalized = mode == "handsfree" ? "handsfree" : "ptt"
+      let shouldTransmit = enabled && (modeNormalized == "handsfree" || talking)
+      let shouldDuck = enabled && modeNormalized == "ptt" && talking
+      let wasEnabled = self.micEnabled
+      self.micMode = modeNormalized
+      self.micTransmitting = shouldTransmit
+      self.downlinkDucked = shouldDuck
+      self.playerNode?.volume = self.effectivePlaybackVolume
+      if !shouldTransmit {
+        self.micVAD.reset()
+        self.micEncoder?.reset()
+        self.onMicLevel?(0)
+      }
+      if enabled == wasEnabled {
+        if enabled && !self.micTapInstalled {
+          self.requestPermissionAndStartMic()
+        }
+        return
+      }
+      self.micEnabled = enabled
+      if enabled {
+        self.requestPermissionAndStartMic()
+      } else {
+        self.teardownEngine()
+        if !self.isMuted {
+          _ = self.ensureStartedIfNeeded()
+        } else {
+          self.deactivateSessionIfNeeded()
+        }
+      }
+    }
+  }
+
+  private func requestPermissionAndStartMic() {
+    guard !stopped, micEnabled, outputEnabled else { return }
+#if os(iOS) || os(tvOS)
+    let session = AVAudioSession.sharedInstance()
+    switch session.recordPermission {
+    case .granted:
+      startMicEngineIfNeeded()
+    case .denied:
+      micEnabled = false
+      micTransmitting = false
+      downlinkDucked = false
+      playerNode?.volume = effectivePlaybackVolume
+      onMicPermissionDenied?()
+    case .undetermined:
+      guard !micPermissionRequested else { return }
+      micPermissionRequested = true
+      session.requestRecordPermission { [weak self] granted in
+        self?.queue.async { [weak self] in
+          guard let self, !self.stopped else { return }
+          self.micPermissionRequested = false
+          guard self.micEnabled else { return }
+          if granted {
+            self.startMicEngineIfNeeded()
+          } else {
+            self.micEnabled = false
+            self.micTransmitting = false
+            self.downlinkDucked = false
+            self.playerNode?.volume = self.effectivePlaybackVolume
+            self.onMicPermissionDenied?()
+          }
+        }
+      }
+    @unknown default:
+      break
+    }
+#else
+    startMicEngineIfNeeded()
+#endif
+  }
+
+  private func startMicEngineIfNeeded() {
+    guard !stopped, micEnabled, outputEnabled else { return }
+    if !engineConfiguredForMic || engine == nil || !micTapInstalled {
+      teardownEngine()
+    }
+    _ = ensureStartedIfNeeded()
   }
 
   func enqueue(_ packetData: Data) {
@@ -115,6 +227,8 @@ final class ScreenAudioPlayer {
       return decodePCM16(packet.payload)
     case .opus:
       return decodeOpus(packet.payload)
+    case .opusMono, .pcm16Mono:
+      return nil
     }
   }
 
@@ -318,24 +432,37 @@ final class ScreenAudioPlayer {
   }
 
   private func activateSessionIfNeeded() {
-    guard outputEnabled, !sessionActive else { return }
+    guard outputEnabled else { return }
+    let wantDuplex = micEnabled
+    if sessionActive && sessionDuplex == wantDuplex { return }
 #if os(iOS) || os(tvOS)
     let session = AVAudioSession.sharedInstance()
     do {
-      try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+      if wantDuplex {
+        // .voiceChat enables Apple's hardware VoiceProcessingIO AEC + NS + AGC;
+        // .defaultToSpeaker keeps output on the main speaker instead of the earpiece.
+        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
+        try? session.setPreferredSampleRate(Double(ScreenAudioConstants.sampleRate))
+        try? session.setPreferredIOBufferDuration(0.01)
+      } else {
+        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+      }
       try session.setActive(true)
       sessionActive = true
+      sessionDuplex = wantDuplex
     } catch {
       // Allow playback attempt even if simulator or route setup ignores session activation.
     }
 #else
     sessionActive = true
+    sessionDuplex = wantDuplex
 #endif
   }
 
   private func deactivateSessionIfNeeded() {
     guard sessionActive else { return }
     sessionActive = false
+    sessionDuplex = false
 #if os(iOS) || os(tvOS)
     try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
 #endif
@@ -344,7 +471,8 @@ final class ScreenAudioPlayer {
   private func ensureStartedIfNeeded() -> Bool {
     guard outputEnabled, !stopped else { return false }
     activateSessionIfNeeded()
-    if let engine, let playerNode {
+    let wantVPIO = micEnabled
+    if let engine, let playerNode, engineConfiguredForMic == wantVPIO {
       if !engine.isRunning {
         do {
           try engine.start()
@@ -356,11 +484,43 @@ final class ScreenAudioPlayer {
       return true
     }
 
+    teardownEngine()
+
     let engine = AVAudioEngine()
     let playerNode = AVAudioPlayerNode()
     engine.attach(playerNode)
+
+    var vpioEnabled = false
+    if wantVPIO {
+      do {
+        try engine.inputNode.setVoiceProcessingEnabled(true)
+        vpioEnabled = true
+      } catch {
+        // Fall back to standard capture if the simulator/device rejects VPIO.
+      }
+    }
+
     engine.connect(playerNode, to: engine.mainMixerNode, format: canonicalFormat)
-    playerNode.volume = isMuted ? 0 : 1
+    playerNode.volume = effectivePlaybackVolume
+
+    if wantVPIO {
+      let encoder = micEncoder ?? ScreenMicEncoder(preferOpus: true)
+      encoder.reset()
+      encoder.onPacket = { [weak self] packet in
+        self?.onMicPacket?(packet)
+      }
+      micEncoder = encoder
+      micVAD.reset()
+
+      let inputNode = engine.inputNode
+      let inputFormat = inputNode.outputFormat(forBus: 0)
+      if inputFormat.sampleRate > 0 && inputFormat.channelCount > 0 {
+        inputNode.installTap(onBus: 0, bufferSize: 960, format: inputFormat) { [weak self] buffer, _ in
+          self?.handleMicInputBuffer(buffer)
+        }
+        micTapInstalled = true
+      }
+    }
 
     configObserver = NotificationCenter.default.addObserver(
       forName: .AVAudioEngineConfigurationChange,
@@ -368,28 +528,12 @@ final class ScreenAudioPlayer {
       queue: nil
     ) { [weak self] _ in
       self?.queue.async {
-        guard let self, !self.stopped, let engine = self.engine, let playerNode = self.playerNode else { return }
-        // Route/hardware changes discard scheduled buffers without firing completions and invalidate node connections.
+        guard let self, !self.stopped else { return }
         self.resetJitterBuffer()
-        self.pendingLock.lock()
-        self.playbackGeneration &+= 1
-        self.pendingBuffers = 0
-        self.pendingLock.unlock()
-        playerNode.stop()
-        engine.stop()
-        engine.disconnectNodeOutput(playerNode)
-        engine.connect(playerNode, to: engine.mainMixerNode, format: self.canonicalFormat)
-        engine.prepare()
-        guard !self.isMuted else { return }
+        self.teardownEngine()
         self.sessionActive = false
-        self.activateSessionIfNeeded()
-        do {
-          try engine.start()
-          playerNode.volume = 1
-          playerNode.play()
-        } catch {
-          // Next incoming packet will retry ensureStartedIfNeeded().
-        }
+        guard !self.isMuted || self.micEnabled else { return }
+        _ = self.ensureStartedIfNeeded()
       }
     }
 
@@ -406,7 +550,7 @@ final class ScreenAudioPlayer {
         if type == .began {
           self.sessionActive = false
           self.flushPlayback()
-        } else if type == .ended, !self.isMuted {
+        } else if type == .ended, (!self.isMuted || self.micEnabled) {
           _ = self.ensureStartedIfNeeded()
         }
       }
@@ -414,12 +558,19 @@ final class ScreenAudioPlayer {
 #endif
 
     do {
+      engine.prepare()
       try engine.start()
       if !isMuted { playerNode.play() }
       self.engine = engine
       self.playerNode = playerNode
+      self.engineConfiguredForMic = wantVPIO
+      self.engineVoiceProcessing = wantVPIO && vpioEnabled
       return true
     } catch {
+      if micTapInstalled {
+        engine.inputNode.removeTap(onBus: 0)
+        micTapInstalled = false
+      }
       if let observer = configObserver {
         NotificationCenter.default.removeObserver(observer)
         configObserver = nil
@@ -431,6 +582,85 @@ final class ScreenAudioPlayer {
       engine.detach(playerNode)
       return false
     }
+  }
+
+  private func handleMicInputBuffer(_ buffer: AVAudioPCMBuffer) {
+    guard buffer.frameLength > 0 else { return }
+    // Copy samples off the real-time audio render callback onto our serial audio queue.
+    let count = Int(buffer.frameLength)
+    guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return }
+    copy.frameLength = buffer.frameLength
+    if let src = buffer.floatChannelData, let dst = copy.floatChannelData {
+      for ch in 0..<Int(buffer.format.channelCount) {
+        dst[ch].update(from: src[ch], count: count)
+      }
+    } else if let src = buffer.int16ChannelData, let dst = copy.int16ChannelData {
+      for ch in 0..<Int(buffer.format.channelCount) {
+        dst[ch].update(from: src[ch], count: count)
+      }
+    }
+    queue.async { [weak self] in
+      guard let self, !self.stopped, self.micEnabled else { return }
+      guard self.micTransmitting else { return }
+      let now = CFAbsoluteTimeGetCurrent()
+      let bypassVAD = self.micMode == "ptt"
+      var shouldSend = bypassVAD
+      var rms: Float = 0
+      if let ch = copy.floatChannelData {
+        let eval = self.micVAD.evaluate(
+          samples: UnsafeBufferPointer(start: ch[0], count: Int(copy.frameLength)),
+          nowSeconds: now,
+          bypassGate: bypassVAD
+        )
+        rms = eval.rms
+        shouldSend = eval.transmit
+      } else if let ch = copy.int16ChannelData {
+        let frameLen = Int(copy.frameLength)
+        var floats = [Float](repeating: 0, count: frameLen)
+        for i in 0..<frameLen { floats[i] = Float(ch[0][i]) / 32768.0 }
+        let eval = floats.withUnsafeBufferPointer {
+          self.micVAD.evaluate(samples: $0, nowSeconds: now, bypassGate: bypassVAD)
+        }
+        rms = eval.rms
+        shouldSend = eval.transmit
+      }
+      if now - self.lastMicLevelAt >= 0.06 {
+        self.lastMicLevelAt = now
+        let normalized = min(1.0, Double(rms) * 8.0)
+        self.onMicLevel?(shouldSend ? normalized : 0.0)
+      }
+      if shouldSend {
+        self.micEncoder?.append(pcmBuffer: copy)
+      }
+    }
+  }
+
+  private func teardownEngine() {
+    pendingLock.lock()
+    playbackGeneration &+= 1
+    pendingBuffers = 0
+    pendingLock.unlock()
+    if let observer = configObserver {
+      NotificationCenter.default.removeObserver(observer)
+      configObserver = nil
+    }
+    if let observer = interruptionObserver {
+      NotificationCenter.default.removeObserver(observer)
+      interruptionObserver = nil
+    }
+    if micTapInstalled {
+      engine?.inputNode.removeTap(onBus: 0)
+      micTapInstalled = false
+    }
+    playerNode?.stop()
+    engine?.stop()
+    if let engine, let playerNode {
+      engine.detach(playerNode)
+    }
+    playerNode = nil
+    engine = nil
+    engineConfiguredForMic = false
+    engineVoiceProcessing = false
   }
 
   private func flushPlayback() {
@@ -457,21 +687,12 @@ final class ScreenAudioPlayer {
     pendingLock.unlock()
     guard !alreadyStopped else { return }
 
-    if let observer = configObserver {
-      NotificationCenter.default.removeObserver(observer)
-      configObserver = nil
-    }
-    if let observer = interruptionObserver {
-      NotificationCenter.default.removeObserver(observer)
-      interruptionObserver = nil
-    }
-    playerNode?.stop()
-    engine?.stop()
-    if let engine, let playerNode {
-      engine.detach(playerNode)
-    }
-    playerNode = nil
-    engine = nil
+    micEnabled = false
+    micTransmitting = false
+    downlinkDucked = false
+    micEncoder?.onPacket = nil
+    micEncoder = nil
+    teardownEngine()
     opusDecoder = nil
     deactivateSessionIfNeeded()
   }

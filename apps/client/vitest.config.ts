@@ -3,6 +3,7 @@ import { defineConfig } from "vitest/config";
 
 // The app's own logic, tested without a phone: what needs React Native is replaced in each test.
 export default defineConfig({
+  define: { __DEV__: false },
   esbuild: { jsx: "automatic" },
   resolve: {
     alias: {

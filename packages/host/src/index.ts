@@ -11,7 +11,7 @@ export { AcpDriver, type AcpAgentSpec } from "./drivers/acp/driver.js";
 export { ClaudeDriver } from "./drivers/claude/driver.js";
 export { ACP_AGENTS, defaultDrivers } from "./drivers/registry.js";
 
-export { shippedApp, resolveShippedApp, resetShippedAppCache } from "./input.js";
+export { shippedApp, resolveShippedApp, resetShippedAppCache, runMacMicCommand } from "./input.js";
 export { AccessControl, accessPath, writeAccessPassword } from "./access.js";
 export { KeepAwakeManager, readKeepAwakeMode, writeKeepAwakeMode } from "./keep-awake.js";
 export { gitDiff, gitRevertFile } from "./git-diff.js";

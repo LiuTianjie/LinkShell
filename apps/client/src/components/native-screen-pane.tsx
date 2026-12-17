@@ -1,17 +1,51 @@
 import type { ReactNode } from "react";
+import type { ScreenMicMode } from "@linkshell/wire";
 import { NativeScreen, type ScreenState } from "../../modules/link-screen";
 
-/** The host's existing viewer owns every control; only the video surface is native. */
-export function NativeScreenPane({ url, active = true, audio = false, onState, onUnavailable, children }: {
+/** The host's existing viewer owns every control; only the video surface and full-duplex audio are native. */
+export function NativeScreenPane({
+  url,
+  active = true,
+  audio = false,
+  mic = false,
+  micMode = "ptt",
+  micTalking = false,
+  micAutoSwitch = true,
+  micInstallToken = 0,
+  onState,
+  onUnavailable,
+  children,
+}: {
   url: string;
   active?: boolean;
   audio?: boolean;
+  mic?: boolean;
+  micMode?: ScreenMicMode;
+  micTalking?: boolean;
+  micAutoSwitch?: boolean;
+  micInstallToken?: number;
   onState?: (state: ScreenState) => void;
   onUnavailable: (message?: string) => void;
   children: ReactNode;
 }) {
-  return <NativeScreen url={url} active={active} audio={audio} maxFps={120} onState={(state) => {
-    onState?.(state);
-    if (active && state.state === "failed") onUnavailable(state.message);
-  }} style={{ flex: 1 }}>{children}</NativeScreen>;
+  return (
+    <NativeScreen
+      url={url}
+      active={active}
+      audio={audio}
+      mic={mic}
+      micMode={micMode}
+      micTalking={micTalking}
+      micAutoSwitch={micAutoSwitch}
+      micInstallToken={micInstallToken}
+      maxFps={120}
+      onState={(state) => {
+        onState?.(state);
+        if (active && state.state === "failed") onUnavailable(state.message);
+      }}
+      style={{ flex: 1 }}
+    >
+      {children}
+    </NativeScreen>
+  );
 }

@@ -213,6 +213,10 @@ enum DesktopCommand {
   @Published var recording = false
   @Published var control = false
   @Published var permissionsKnown = false
+  @Published var virtualMicInstalled = false
+  @Published var virtualMicBundled = false
+  @Published var virtualMicBusy = false
+  @Published var virtualMicMessage = ""
   @Published var availableAppUpdate = false
   @Published var appearance = UserDefaults.standard.string(forKey: "desktop.appearance") ?? "dark" {
     didSet {
@@ -353,8 +357,9 @@ enum DesktopCommand {
         if let before = snapshot?.gateway?.status, before != next.gateway?.status { event("网关连接状态已变化") }
         if next.status == "running", next.error == nil { startupProblem = nil }
         snapshot = next; problem = next.error ?? recoveryProblem ?? startupProblem
-        let allowed = await Task.detached { (Permissions.recording(), Permissions.trusted()) }.value
+        let allowed = await Task.detached { (Permissions.recording(), Permissions.trusted(), VirtualMicManager.shared.isDriverLoaded(), VirtualMicManager.shared.bundledDriverPath() != nil) }.value
         recording = allowed.0; control = allowed.1; permissionsKnown = true
+        virtualMicInstalled = allowed.2; virtualMicBundled = allowed.3
       } catch {
         if !busy, revision == snapshotRevision {
           snapshot = nil
@@ -566,5 +571,30 @@ enum DesktopCommand {
     let task = Process(); task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     task.arguments = ["-n", "-a", Bundle.main.bundlePath, "--args", "--setup"]
     try? task.run()
+  }
+
+  func setVirtualMic(install: Bool) {
+    guard !preview, !virtualMicBusy else { return }
+    virtualMicBusy = true
+    virtualMicMessage = ""
+    let finish: (Result<Void, Error>) -> Void = { [weak self] result in
+      guard let self else { return }
+      self.virtualMicBusy = false
+      self.virtualMicInstalled = VirtualMicManager.shared.isDriverLoaded()
+      self.virtualMicBundled = VirtualMicManager.shared.bundledDriverPath() != nil
+      switch result {
+      case .success:
+        let msg = install ? "虚拟麦克风驱动已安装就绪，手机通话时可直通到 LinkShell Microphone。" : "已卸载虚拟麦克风驱动。"
+        self.virtualMicMessage = msg
+        self.event(install ? "已安装虚拟麦克风驱动" : "已卸载虚拟麦克风驱动")
+      case .failure(let error):
+        self.virtualMicMessage = error.localizedDescription
+      }
+    }
+    if install {
+      VirtualMicManager.shared.installDriver(completion: finish)
+    } else {
+      VirtualMicManager.shared.uninstallDriver(completion: finish)
+    }
   }
 }

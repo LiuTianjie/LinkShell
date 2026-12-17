@@ -156,6 +156,9 @@ try {
     // The standalone runtime (node, linkshell-cli) keeps the entitlements its own build gave it.
     try { capture("/usr/bin/codesign", ["--verify", path]); } catch { sign(path); }
   }
+  if (existsSync(join(contents, "Resources/LinkShellMic.driver"))) {
+    sign(join(contents, "Resources/LinkShellMic.driver"), ["--identifier", "com.bd.linkshell.mic.driver"]);
+  }
   run("/usr/bin/codesign", ["--force", "--sign", identity, "--timestamp", "--options", "runtime", "--entitlements", entitlements, "--identifier", BUNDLE_ID, staged]);
   run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", staged]);
 

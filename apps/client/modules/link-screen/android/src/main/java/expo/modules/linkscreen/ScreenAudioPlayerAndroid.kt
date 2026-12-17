@@ -17,8 +17,11 @@ internal object ScreenAudioSpec {
   const val VERSION = 1
   const val CODEC_OPUS = 1
   const val CODEC_PCM16 = 2
+  const val CODEC_OPUS_MONO = 3
+  const val CODEC_PCM16_MONO = 4
   const val SAMPLE_RATE = 48_000
   const val CHANNELS = 2
+  const val MIC_CHANNELS = 1
   const val FRAME_SAMPLES = 960
   const val HEADER_BYTES = 8
   const val MAX_PACKET_BYTES = 4096
@@ -62,6 +65,8 @@ internal class ScreenAudioPlayerAndroid(initialMuted: Boolean = true) {
   private val muted = AtomicBoolean(initialMuted)
   private val stopped = AtomicBoolean(false)
   private val pendingCount = AtomicInteger(0)
+  private val voiceMode = AtomicBoolean(false)
+  private val ducked = AtomicBoolean(false)
 
   private val executor = Executors.newSingleThreadExecutor { runnable ->
     Thread({
@@ -76,8 +81,34 @@ internal class ScreenAudioPlayerAndroid(initialMuted: Boolean = true) {
   private var lastSeq = -1
   private var trackSampleRate = ScreenAudioSpec.SAMPLE_RATE
   private var trackChannels = ScreenAudioSpec.CHANNELS
+  private var trackVoiceMode = false
 
   fun isMuted(): Boolean = muted.get()
+
+  /** Switches AudioTrack to USAGE_VOICE_COMMUNICATION while phone mic is active so Android DSP AEC sees it. */
+  fun setVoiceCommunicationMode(enabled: Boolean) {
+    val prev = voiceMode.getAndSet(enabled)
+    if (prev == enabled || stopped.get() || executor.isShutdown) return
+    runCatching {
+      executor.execute {
+        if (stopped.get()) return@execute
+        releaseTrack()
+        if (!muted.get()) ensureTrackStarted(trackSampleRate, trackChannels)
+      }
+    }
+  }
+
+  fun setDucking(duck: Boolean) {
+    val prev = ducked.getAndSet(duck)
+    if (prev == duck || stopped.get() || executor.isShutdown) return
+    runCatching {
+      executor.execute {
+        if (stopped.get()) return@execute
+        val gain = if (duck) 0.25f else 1.0f
+        runCatching { audioTrack?.setVolume(gain) }
+      }
+    }
+  }
 
   fun setMuted(value: Boolean) {
     val previous = muted.getAndSet(value)
@@ -264,9 +295,11 @@ internal class ScreenAudioPlayerAndroid(initialMuted: Boolean = true) {
     channels: Int = ScreenAudioSpec.CHANNELS,
   ): AudioTrack? {
     if (stopped.get() || muted.get()) return null
+    val wantVoice = voiceMode.get()
     val existing = audioTrack
-    if (existing != null && trackSampleRate == sampleRate && trackChannels == channels) {
+    if (existing != null && trackSampleRate == sampleRate && trackChannels == channels && trackVoiceMode == wantVoice) {
       runCatching {
+        existing.setVolume(if (ducked.get()) 0.25f else 1.0f)
         if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) {
           existing.play()
         }
@@ -283,8 +316,8 @@ internal class ScreenAudioPlayerAndroid(initialMuted: Boolean = true) {
       val builder = AudioTrack.Builder()
         .setAudioAttributes(
           AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+            .setUsage(if (wantVoice) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
+            .setContentType(if (wantVoice) AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_MOVIE)
             .build()
         )
         .setAudioFormat(
@@ -300,10 +333,12 @@ internal class ScreenAudioPlayerAndroid(initialMuted: Boolean = true) {
         builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
       }
       val track = builder.build()
+      track.setVolume(if (ducked.get()) 0.25f else 1.0f)
       track.play()
       audioTrack = track
       trackSampleRate = sampleRate
       trackChannels = channels
+      trackVoiceMode = wantVoice
       track
     } catch (_: Throwable) {
       null

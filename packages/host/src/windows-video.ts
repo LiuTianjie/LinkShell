@@ -35,6 +35,9 @@ export interface ScreenVideoSession {
   pause?(hidden: boolean): void;
   cursor?(x: number, y: number): boolean;
   setAudio?(enabled: boolean): void;
+  setMic?(enabled: boolean, autoSwitch?: boolean): void;
+  installMic?(): void;
+  requestMicStatus?(): void;
 }
 
 export function windowsMedia(): string | undefined {

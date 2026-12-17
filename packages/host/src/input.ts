@@ -63,6 +63,10 @@ export interface HelperStatus {
    * middle button. Only there: events passed through the host stay the kinds above. */
   keys: boolean;
   preview: boolean;
+  /** The helper supports virtual microphone passthrough (`LinkShellMic.driver`). */
+  mic?: boolean;
+  /** Whether the macOS virtual microphone HAL driver is currently loaded by CoreAudio. */
+  micInstalled?: boolean;
 }
 
 /** A display as the app sees it. `screen` is its number in everything said to the app. */
@@ -401,6 +405,8 @@ function statusOf(message: Record<string, unknown>): HelperStatus {
     videoReconfigure: message.videoReconfigure === true,
     keys: message.keys === true,
     preview: message.preview === true,
+    ...(message.mic === true ? { mic: true } : {}),
+    ...(typeof message.micInstalled === "boolean" ? { micInstalled: message.micInstalled } : {}),
   };
 }
 
@@ -757,6 +763,31 @@ export class HelperApp {
     }
   }
 
+  /** Toggle virtual microphone passthrough for an open Mac helper video session. */
+  setMic(id: string, enabled: boolean, autoSwitch?: boolean): void {
+    if (this.socket && !this.socket.destroyed && this.routes.has(id)) {
+      this.socket.write(
+        `${JSON.stringify({ t: "rtc.mic", v: id, enabled, ...(typeof autoSwitch === "boolean" ? { autoSwitch } : {}) })}\n`,
+      );
+    }
+  }
+
+  /** Request fresh virtual microphone status from LinkShell.app. */
+  requestMicStatus(id?: string): void {
+    if (this.socket && !this.socket.destroyed) {
+      this.socket.write(`${JSON.stringify({ t: "mic.status", ...(id ? { v: id } : {}) })}\n`);
+    }
+  }
+
+  /** Ask LinkShell.app to install `LinkShellMic.driver` into `/Library/Audio/Plug-Ins/HAL/`. */
+  installMic(id?: string): void {
+    if (this.socket && !this.socket.destroyed) {
+      this.socket.write(`${JSON.stringify({ t: "mic.install", ...(id ? { v: id } : {}) })}\n`);
+    } else {
+      void this.write({ t: "mic.install", ...(id ? { v: id } : {}) }).catch(() => {});
+    }
+  }
+
   /** Applies macOS remote privacy curtain / lock-on-disconnect state on LinkShell.app. */
   setPrivacy(params: { curtain?: boolean; lockOnDisconnect?: boolean }): void {
     if (this.socket && !this.socket.destroyed) {
@@ -828,6 +859,37 @@ export function inputApp(log: (message: string) => void): HelperApp | undefined 
 export function previewApp(log: (message: string) => void): HelperApp | undefined {
   const app = shippedApp();
   return app ? new HelperApp(app, false, log) : undefined;
+}
+
+/** Runs LinkShell.app's `--mic-status` / `--mic-install` / `--mic-uninstall` CLI helpers directly. */
+export async function runMacMicCommand(action: "status" | "install" | "uninstall"): Promise<Record<string, unknown>> {
+  if (process.platform !== "darwin") {
+    return { supported: false, installed: false, active: false, autoSwitch: true, error: "虚拟麦克风驱动当前仅支持 macOS" };
+  }
+  const app = shippedApp();
+  if (!app) {
+    return { supported: false, installed: false, active: false, autoSwitch: true, error: NO_APP };
+  }
+  const flag = action === "install" ? "--mic-install" : action === "uninstall" ? "--mic-uninstall" : "--mic-status";
+  return new Promise((resolve) => {
+    execFile(programOf(app), [flag], { timeout: action === "status" ? 10_000 : 120_000 }, (error, stdout, stderr) => {
+      const lines = stdout.trim().split("\n").filter(Boolean);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const parsed = parse(lines[i]!);
+        if (parsed) {
+          resolve(parsed);
+          return;
+        }
+      }
+      resolve({
+        supported: true,
+        installed: false,
+        active: false,
+        autoSwitch: true,
+        error: stderr.trim() || error?.message || "LinkShell.app 未返回麦克风状态",
+      });
+    });
+  });
 }
 // ── One viewer's control of one display ─────────────────────────────
 

@@ -1419,4 +1419,77 @@ describe("Slice 2B-5: Non-Unmounting SystemHostModal, SignInPairModal & LocalPai
     await flushAsync();
     expect(container.textContent).toContain("重启服务");
   });
+
+  it("renders macOS Virtual Microphone install/uninstall controls in SystemSettingsPage and invokes setVirtualMic", async () => {
+    const { SystemSettingsPage } = await import("../src/features/system/SystemSettingsPage");
+    let installed = false;
+    const prevInvoke = window.linkshellDesktop?.invoke;
+    const invokeCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    window.linkshellDesktop = {
+      ...(window.linkshellDesktop ?? { shell: "electron", platform: "darwin", postMessage: () => {} }),
+      platform: "darwin",
+      invoke: async (method: string, params?: Record<string, unknown>) => {
+        invokeCalls.push({ method, params });
+        if (method === "setVirtualMic") {
+          installed = params?.action === "install";
+          return { virtualMic: { installed, bundled: true, deviceName: "LinkShell Microphone" } };
+        }
+        if (method === "permissions") {
+          return {
+            recording: true,
+            control: true,
+            virtualMic: { installed, bundled: true, deviceName: "LinkShell Microphone" },
+          };
+        }
+        return prevInvoke ? prevInvoke(method, params) : {};
+      },
+    };
+    try {
+      managementStore.setState({
+        permissions: {
+          known: true,
+          recording: true,
+          control: true,
+          virtualMic: { installed: false, bundled: true, deviceName: "LinkShell Microphone" },
+        },
+        virtualMicBusy: false,
+        virtualMicMessage: "",
+      });
+
+      act(() => {
+        root.render(
+          <I18nProvider>
+            <SystemSettingsPage />
+          </I18nProvider>,
+        );
+      });
+      await flushAsync();
+
+      expect(container.textContent).toContain("虚拟麦克风（手机麦直通）");
+      const installBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+        b.textContent?.includes("一键安装"),
+      )!;
+      expect(installBtn).toBeTruthy();
+
+      act(() => installBtn.click());
+      await flushAsync(6);
+
+      expect(invokeCalls.some((c) => c.method === "setVirtualMic" && c.params?.action === "install")).toBe(true);
+      expect(container.textContent).toContain("已安装");
+      const removeBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+        b.textContent?.includes("卸载驱动"),
+      )!;
+      expect(removeBtn).toBeTruthy();
+
+      act(() => removeBtn.click());
+      await flushAsync(6);
+
+      expect(invokeCalls.some((c) => c.method === "setVirtualMic" && c.params?.action === "uninstall")).toBe(true);
+      expect(container.textContent).toContain("未安装");
+    } finally {
+      if (window.linkshellDesktop && prevInvoke) {
+        window.linkshellDesktop = { ...window.linkshellDesktop, invoke: prevInvoke };
+      }
+    }
+  });
 });

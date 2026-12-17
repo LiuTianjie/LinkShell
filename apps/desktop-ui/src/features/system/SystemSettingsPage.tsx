@@ -29,6 +29,7 @@ import {
   setElevatedScreenService,
   setHostMode,
   setVirtualDisplay,
+  setVirtualMic,
   setKeepAwakeMode,
   setLaunchAtLogin,
   setScreenSharing,
@@ -701,9 +702,59 @@ export function SystemSettingsPage() {
                   />
                 </div>
               </div>
+              {permissions.virtualMic ? (
+                <div className="ls-system-row">
+                  <div className="ls-system-row__copy">
+                    <span className="ls-system-row__title">
+                      {ts("settings.macMic")}
+                    </span>
+                    <span className="ls-system-row__detail">
+                      {ts("settings.macMicDesc")}
+                    </span>
+                  </div>
+                  <div className="ls-system-row__controls">
+                    {permissions.virtualMic.installed ? (
+                      <>
+                        <Badge tone="ok" dot="ok">
+                          {ts("settings.macMicInstalled")}
+                        </Badge>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          loading={state.virtualMicBusy}
+                          disabled={state.virtualMicBusy}
+                          onClick={() => void setVirtualMic("uninstall")}
+                        >
+                          {ts("settings.macMicRemoveBtn")}
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <Badge tone="neutral">{ts("settings.macMicOff")}</Badge>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          loading={state.virtualMicBusy}
+                          disabled={state.virtualMicBusy || !permissions.virtualMic.bundled}
+                          onClick={() => void setVirtualMic("install")}
+                        >
+                          {state.virtualMicBusy
+                            ? ts("settings.macMicBusy")
+                            : ts("settings.macMicInstallBtn")}
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              ) : null}
             </>
           )}
         </div>
+        {!isWin && state.virtualMicMessage ? (
+          <p className="ls-system-note" role="status">
+            {tm(state.virtualMicMessage)}
+          </p>
+        ) : null}
         {isWin && state.elevatedServiceMessage ? (
           <p className="ls-system-note" role="status">
             {tm(state.elevatedServiceMessage)}

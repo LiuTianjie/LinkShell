@@ -123,6 +123,7 @@ try {
   sign(node, join(mac, 'config/node-entitlements.plist'));
   sign(join(app, 'Contents/MacOS/linkshell-cli'));
   if (existsSync(join(app, 'Contents/MacOS/LinkShellFusionStub'))) sign(join(app, 'Contents/MacOS/LinkShellFusionStub'));
+  if (existsSync(join(app, 'Contents/Resources/LinkShellMic.driver'))) sign(join(app, 'Contents/Resources/LinkShellMic.driver'));
   sign(app);
   run('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--all-architectures', '--verbose=2', app]);
   // The window: this architecture's Electron goes into the same bundle (one id, one signature, the

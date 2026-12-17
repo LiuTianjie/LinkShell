@@ -52,7 +52,35 @@ final class ScreenAudioPacketTests: XCTestCase {
     XCTAssertNil(ScreenAudioPacket.decode(Data([0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0xFF])))
     XCTAssertNil(ScreenAudioPacket.decode(Data([0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0xFF])))
     XCTAssertNil(ScreenAudioPacket.decode(Data([0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0xFF])))
-    XCTAssertNil(ScreenAudioPacket.decode(Data([0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0xFF])))
+    XCTAssertNil(ScreenAudioPacket.decode(Data([0x01, 0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0xFF])))
+  }
+
+  func testMonoOpusAndPCM16CodecsAndMicEncoderWithVAD() {
+    let monoPacket = ScreenAudioPacket(codec: .opusMono, seq: 9, timestampMs: 180, payload: Data([0xAA, 0xBB]))
+    let decodedMono = ScreenAudioPacket.decode(monoPacket.encode())
+    XCTAssertEqual(decodedMono, monoPacket)
+
+    var emitted: [Data] = []
+    let encoder = ScreenMicEncoder(preferOpus: true) { emitted.append($0) }
+    XCTAssertEqual(encoder.activeCodec, .opusMono)
+    encoder.append(monoSamples: [Float](repeating: 0.2, count: ScreenAudioConstants.frameSamples * 2))
+    XCTAssertEqual(emitted.count, 2)
+    XCTAssertEqual(ScreenAudioPacket.decode(emitted[0])?.codec, .opusMono)
+    XCTAssertEqual(ScreenAudioPacket.decode(emitted[1])?.seq, 1)
+
+    var vad = ScreenMicVAD(threshold: 0.02, hangoverSeconds: 0.3)
+    let quiet = [Float](repeating: 0.001, count: 480)
+    let loud = [Float](repeating: 0.1, count: 480)
+    let r1 = quiet.withUnsafeBufferPointer { vad.evaluate(samples: $0, nowSeconds: 1.0, bypassGate: false) }
+    XCTAssertFalse(r1.transmit)
+    let r2 = loud.withUnsafeBufferPointer { vad.evaluate(samples: $0, nowSeconds: 1.1, bypassGate: false) }
+    XCTAssertTrue(r2.transmit)
+    let r3 = quiet.withUnsafeBufferPointer { vad.evaluate(samples: $0, nowSeconds: 1.25, bypassGate: false) }
+    XCTAssertTrue(r3.transmit) // inside 0.3s hangover
+    let r4 = quiet.withUnsafeBufferPointer { vad.evaluate(samples: $0, nowSeconds: 1.5, bypassGate: false) }
+    XCTAssertFalse(r4.transmit) // hangover expired
+    let r5 = quiet.withUnsafeBufferPointer { vad.evaluate(samples: $0, nowSeconds: 1.5, bypassGate: true) }
+    XCTAssertTrue(r5.transmit) // PTT bypasses VAD
   }
 
   func testHeaderOnlyPacketDecodesWithEmptyPayload() {

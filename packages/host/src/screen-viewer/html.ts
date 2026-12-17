@@ -22,6 +22,11 @@ export function renderViewerHtml(
 <div id="stage"><div id="picture"><canvas id="screen"></canvas><canvas id="gpu" class="gone"></canvas><video id="video" class="gone" autoplay playsinline muted></video><div id="pointer"></div></div></div>
 ${SCREEN_LOADING_HTML}
 <div id="toast" class="glass"></div>
+<div id="mic-dock" class="glass gone" role="region" aria-label="手机麦克风">
+  <div id="mic-ptt" role="button" aria-label="按住说话"><span id="mic-dot"></span><span id="mic-ptt-label">按住说话</span></div>
+  <div id="mic-mode" class="mic-pill" role="button" aria-label="切换语音模式">自由麦</div>
+  <div id="mic-close" class="mic-pill" role="button" aria-label="关闭麦克风">${ICONS.close}</div>
+</div>
 <div id="menu" class="glass gone">
   <div class="choice" role="button" aria-label="只看，不操作电脑" data-mode="view"><i></i><div><b>只看</b><span>不操作电脑</span></div></div>
   <div class="choice" role="button" aria-label="触控板，滑动指针，轻点点击" data-mode="trackpad"><i></i><div><b>触控板</b><span>滑动指针 · 轻点点击</span></div></div>
@@ -67,6 +72,13 @@ ${SCREEN_LOADING_HTML}
       <div class="tile" id="lockdisconnect" role="button" aria-label="断开时自动锁屏" aria-pressed="false"><b>断开时自动锁屏</b><span>离开自动锁定</span></div>
     </div>
   </div>
+  <div id="micpanel" class="gone">
+    <div class="group"><span id="michead">手机麦克风直通</span></div>
+    <div class="tiles two">
+      <div class="tile" id="micautoswitch" role="button" aria-label="自动切为默认麦" aria-pressed="true"><b>自动切为默认麦</b><span>断开自动还原</span></div>
+      <div class="tile" id="micinstall" role="button" aria-label="虚拟麦克风驱动"><b>安装虚拟麦驱动</b><span>未安装</span></div>
+    </div>
+  </div>
   <div id="langs">
     <div class="group"><span id="langhead">界面语言</span></div>
     <div class="tiles three">
@@ -83,6 +95,7 @@ ${SCREEN_LOADING_HTML}
   <div class="tool" id="quick" role="button" aria-label="快捷操作">${ICONS.quick}</div>
   <div class="tool" id="clipbar" role="button" aria-label="剪贴板与隐私"></div>
   <div class="tool" id="audiobar" role="button" aria-label="声音" aria-pressed="false">${ICONS.soundOff}</div>
+  <div class="tool gone" id="micbar" role="button" aria-label="麦克风" aria-pressed="false">${ICONS.micOff}</div>
   <div class="tool" id="fit" role="button" aria-label="还原缩放">${ICONS.fit}</div>
   <div class="tool" id="info" role="button" aria-label="连接信息">${ICONS.info}</div>
   <div class="tool" id="full" role="button" aria-label="全屏"></div>

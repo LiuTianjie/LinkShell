@@ -25,6 +25,31 @@ pressable($("mode"), () => {
 pressable($("clipbar"), toggleConnectionPanel);
 const audiobarButton = $("audiobar");
 if (audiobarButton) pressable(audiobarButton, () => toggleAudio());
+const micbarButton = $("micbar");
+if (micbarButton) pressable(micbarButton, () => { if (typeof toggleMicDock === "function") void toggleMicDock(); });
+const micAutoBtn = $("micautoswitch");
+if (micAutoBtn) pressable(micAutoBtn, () => { if (typeof toggleMicAutoSwitch === "function") toggleMicAutoSwitch(); });
+const micInstallBtn = $("micinstall");
+if (micInstallBtn) pressable(micInstallBtn, () => { if (typeof requestMicInstall === "function") requestMicInstall(); });
+const micModeBtn = $("mic-mode");
+if (micModeBtn) pressable(micModeBtn, () => { if (typeof toggleMicMode === "function") void toggleMicMode(); });
+const micCloseBtn = $("mic-close");
+if (micCloseBtn) pressable(micCloseBtn, () => { if (typeof closeMicDock === "function") closeMicDock(); });
+const micPttBtn = $("mic-ptt");
+if (micPttBtn) {
+  micPttBtn.addEventListener("pointerdown", (ev) => {
+    ev.stopPropagation();
+    try { micPttBtn.setPointerCapture(ev.pointerId); } catch {}
+    if (typeof setMicPttPressed === "function") void setMicPttPressed(true);
+  });
+  const endPtt = (ev) => {
+    ev.stopPropagation();
+    if (typeof setMicPttPressed === "function") void setMicPttPressed(false);
+  };
+  micPttBtn.addEventListener("pointerup", endPtt);
+  micPttBtn.addEventListener("pointercancel", endPtt);
+  micPttBtn.addEventListener("lostpointercapture", endPtt);
+}
 pressable($("info"), toggleConnectionPanel);
 tappable($("closeinfo"), closeMenu);
 // On a phone the button is there only while the key bar is not, which is while the page knows of no keyboard:
@@ -459,6 +484,7 @@ function togglePrivacy(field) {
 function applyLang(force) {
   const copy = L();
   refreshAudioButton();
+  if (typeof refreshMicUI === "function") refreshMicUI();
   for (const tile of $("langs").querySelectorAll(".tile")) {
     const on = tile.dataset.lang === lang;
     tile.classList.toggle("on", on);
@@ -521,6 +547,7 @@ function applyLang(force) {
     $(id).setAttribute("aria-label", label);
   }
   refreshAudioButton();
+  if (typeof refreshMicUI === "function") refreshMicUI();
   const composeEl = $("compose");
   composeEl.innerHTML = ICON.compose;
   const composeText = document.createElement("span");

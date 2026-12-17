@@ -50,6 +50,13 @@ class LinkScreenView(
   private var active: Boolean = true
   private var audio: Boolean = false
   private var audioAvailable: Boolean = false
+  private var micEnabled: Boolean = false
+  private var micMode: String = "ptt"
+  private var micTalking: Boolean = false
+  private var micAutoSwitch: Boolean = true
+  private var micInstallToken: Int = 0
+  private var micAvailable: Boolean = false
+  private var micStatusMap: Map<String, Any?>? = null
   private var applicationActive: Boolean = true
   private var paused: Boolean = false
   private var deferredFailure: String? = null
@@ -106,6 +113,8 @@ class LinkScreenView(
     latestStats = null
     pictureRectCss = null
     audioAvailable = false
+    micAvailable = false
+    micStatusMap = null
     reloadedForBridge = false
     attachStartMs = SystemClock.elapsedRealtime()
     requestLayout()
@@ -135,6 +144,68 @@ class LinkScreenView(
     if (audio == value) return
     audio = value
     connection?.setAudio(value)
+  }
+
+  fun setMicEnabled(value: Boolean) {
+    if (micEnabled == value) return
+    micEnabled = value
+    syncMicToConnection()
+  }
+
+  fun setMicMode(value: String) {
+    val normalized = if (value == "handsfree") "handsfree" else "ptt"
+    if (micMode == normalized) return
+    micMode = normalized
+    syncMicToConnection()
+  }
+
+  fun setMicTalking(value: Boolean) {
+    if (micTalking == value) return
+    micTalking = value
+    syncMicToConnection()
+  }
+
+  fun setMicAutoSwitch(value: Boolean) {
+    if (micAutoSwitch == value) return
+    micAutoSwitch = value
+    syncMicToConnection()
+  }
+
+  fun setMicInstallToken(value: Int) {
+    if (value <= 0 || value == micInstallToken) return
+    micInstallToken = value
+    connection?.installMic()
+  }
+
+  private fun syncMicToConnection() {
+    connection?.setMic(micEnabled, micMode, micTalking, micAutoSwitch)
+  }
+
+  private fun jsonToMap(obj: JSONObject): Map<String, Any?> {
+    val map = HashMap<String, Any?>()
+    val keys = obj.keys()
+    while (keys.hasNext()) {
+      val k = keys.next()
+      val v = obj.opt(k)
+      map[k] = if (v == null || v === JSONObject.NULL) null else v
+    }
+    return map
+  }
+
+  private fun emitState(extra: Map<String, Any?> = emptyMap()) {
+    if (!active) return
+    val payload = HashMap<String, Any?>()
+    payload["state"] = if (reportedPictureWidth > 0 && reportedPictureHeight > 0) "ready" else "receiving"
+    if (reportedPictureWidth > 0 && reportedPictureHeight > 0) {
+      payload["width"] = reportedPictureWidth
+      payload["height"] = reportedPictureHeight
+    }
+    payload["maxFps"] = receiverRate()
+    payload["audioAvailable"] = audioAvailable
+    payload["micAvailable"] = micAvailable
+    micStatusMap?.let { payload["micStatus"] = it }
+    payload.putAll(extra)
+    onState(payload)
   }
 
   fun setApplicationActive(activeState: Boolean) {
@@ -413,17 +484,41 @@ class LinkScreenView(
       mainHandler.post {
         if (disposed || connection !== conn || audioAvailable == available) return@post
         audioAvailable = available
-        if (active && reportedPictureWidth > 0 && reportedPictureHeight > 0) {
-          onState(
-            mapOf(
-              "state" to "ready",
-              "width" to reportedPictureWidth,
-              "height" to reportedPictureHeight,
-              "maxFps" to receiverRate(),
-              "audioAvailable" to available,
-            )
-          )
+        if (reportedPictureWidth > 0 && reportedPictureHeight > 0) {
+          emitState()
         }
+      }
+    }
+
+    conn.onMicAvailable = { available ->
+      mainHandler.post {
+        if (disposed || connection !== conn || micAvailable == available) return@post
+        micAvailable = available
+        emitState()
+      }
+    }
+
+    conn.onMicStatus = { status ->
+      mainHandler.post {
+        if (disposed || connection !== conn) return@post
+        micStatusMap = jsonToMap(status)
+        emitState()
+      }
+    }
+
+    conn.onMicLevel = { level ->
+      mainHandler.post {
+        if (disposed || connection !== conn || !active) return@post
+        emitState(mapOf("micLevel" to level))
+      }
+    }
+
+    conn.onMicPermissionDenied = {
+      mainHandler.post {
+        if (disposed || connection !== conn) return@post
+        micEnabled = false
+        micTalking = false
+        emitState(mapOf("micPermission" to "denied"))
       }
     }
 
@@ -472,6 +567,9 @@ class LinkScreenView(
 
     onState(mapOf("state" to "connecting", "maxFps" to rate))
     conn.start()
+    if (micEnabled) {
+      syncMicToConnection()
+    }
     if (controlsReady) {
       controlsCall("connecting", JSONObject())
       controlsSession(JSONObject().put("active", active).put("maxFps", rate))
@@ -488,15 +586,7 @@ class LinkScreenView(
       controlsCall("picture", JSONObject().put("width", reportedPictureWidth).put("height", reportedPictureHeight))
     }
     if (active) {
-      onState(
-        mapOf(
-          "state" to "ready",
-          "width" to reportedPictureWidth,
-          "height" to reportedPictureHeight,
-          "maxFps" to receiverRate(),
-          "audioAvailable" to audioAvailable,
-        )
-      )
+      emitState()
     }
   }
 
@@ -508,6 +598,8 @@ class LinkScreenView(
     supportsConfiguration = false
     supportsPause = false
     audioAvailable = false
+    micAvailable = false
+    micStatusMap = null
     firstFrameSeen = false
     lastPictureWidth = 0
     lastPictureHeight = 0
@@ -569,6 +661,13 @@ class LinkScreenView(
           "audio" -> if (signal.has("enabled") && !signal.isNull("enabled")) {
             setAudio(signal.optBoolean("enabled", audio))
           }
+          "mic" -> if (signal.has("enabled") && !signal.isNull("enabled")) {
+            if (signal.has("autoSwitch") && !signal.isNull("autoSwitch")) {
+              micAutoSwitch = signal.optBoolean("autoSwitch", micAutoSwitch)
+            }
+            setMicEnabled(signal.optBoolean("enabled", micEnabled))
+          }
+          "mic.install" -> connection?.installMic()
           "control" -> if (active && applicationActive) connection?.requestControl(signal)
           "prompt" -> if (active && applicationActive) connection?.input(signal, replaceable = false)
           "activity" -> if (active && applicationActive) connection?.activity()
