@@ -476,21 +476,20 @@ impl DualStunTracker {
                 self.v4_samples[slot] = Some((from_server, reflexive));
                 let mut predicted = Vec::new();
                 if !self.predicted_emitted {
-                    // Find any ordered pair (earlier < later) from distinct STUN servers that
-                    // observed the SAME external IPv4 (handles split-tunnel proxies cleanly where
-                    // 2 domestic STUNs see the real ISP IP while an overseas STUN sees a proxy IP).
-                    'pair: for i in 0..4 {
-                        let Some((srv_a, ref_a)) = self.v4_samples[i] else {
-                            continue;
-                        };
-                        for j in (i + 1)..4 {
-                            let Some((srv_b, ref_b)) = self.v4_samples[j] else {
-                                continue;
-                            };
+                    // Strictly pair Wave-1 (t=0ms: slots 0, 2) -> Wave-2 (t=+12ms: slots 1, 3),
+                    // prioritizing same-region pairs (0,1)/(2,3) before cross-region (0,3)/(2,1),
+                    // so linear stride sign (`port_wave2 - port_wave1`) is always deterministic
+                    // and never inverted when slot 0 times out or split-tunnel proxies diverge.
+                    const WAVE_ORDERED_PAIRS: [(usize, usize); 4] =
+                        [(0, 1), (2, 3), (0, 3), (2, 1)];
+                    for (i, j) in WAVE_ORDERED_PAIRS {
+                        if let (Some((srv_a, ref_a)), Some((srv_b, ref_b))) =
+                            (self.v4_samples[i], self.v4_samples[j])
+                        {
                             if srv_a != srv_b && ref_a.ip() == ref_b.ip() {
                                 predicted = predict_symmetric_stride_ports(ref_a, ref_b);
                                 self.predicted_emitted = true;
-                                break 'pair;
+                                break;
                             }
                         }
                     }
@@ -756,5 +755,25 @@ mod tests {
             dom_res.predicted[0],
             "183.221.18.51:41004".parse().unwrap()
         );
+
+        // Wave-1 slot 2 (t=0ms) + Wave-2 slot 1 (t=+12ms) must preserve forward +stride (never inverted!).
+        let mut cross_wave = DualStunTracker::new(2);
+        let w1_slot2 = build_xor_mapped_response(
+            &cross_wave.v4_tx_ids[2],
+            "203.0.113.77:43000".parse().unwrap(),
+        );
+        let w2_slot1 = build_xor_mapped_response(
+            &cross_wave.v4_tx_ids[1],
+            "203.0.113.77:43002".parse().unwrap(),
+        );
+        assert!(cross_wave
+            .on_response("198.51.100.3:3478".parse().unwrap(), &w1_slot2)
+            .unwrap()
+            .predicted
+            .is_empty());
+        let cw_res = cross_wave
+            .on_response("198.51.100.2:3478".parse().unwrap(), &w2_slot1)
+            .unwrap();
+        assert_eq!(cw_res.predicted[0], "203.0.113.77:43004".parse().unwrap());
     }
 }
