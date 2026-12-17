@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { promisify } from "node:util";
 import { WebSocketServer, type WebSocket } from "ws";
 import { RpcError, type RelayIceServer, type ScreenMicStatus, type ScreenPrivacyState, type TurnCredentials } from "@linkshell/wire";
-import { closeInputApp, inputApp, InputControl, macAppSupported, NO_APP, videoSignal, type ScreenMatch, type StreamProfile, type VideoConfigured } from "./input.js";
+import { closeInputApp, inputApp, InputControl, macAppSupported, NO_APP, videoSignal, type ControlState, type ScreenMatch, type StreamProfile, type VideoConfigured } from "./input.js";
 import { buildLinuxCapturePlan, buildX11CaptureArgs, JpegFrameSplitter, listLinuxDisplays, probeLinuxScreen, spawnLinuxCapture } from "./linux-screen.js";
 import { LADDER, Pacer, RELAY_LEVEL, rung } from "./screen-pacer.js";
 import { SCREEN_IDLE, SCREEN_TAKEN, viewerPage } from "./screen-viewer.js";
@@ -299,6 +299,11 @@ interface VideoViewer {
 
 const RECENT_TOKENS = 4;
 type ScreenRtcOffReason = "rtc_unsupported_fallback" | "negotiation_failed" | "transport_disconnected";
+type HostVideoSession = ScreenVideoSession & {
+  /** Native UDP transports own input & cursor directly; publish trust state without spawning InputControl. */
+  watchControl?: (listener: (state: ControlState) => void) => () => void;
+  promptControl?: () => void;
+};
 
 /** The loopback viewer server; started on first use, one capture per watching device. */
 export interface ScreenClipboard {
@@ -441,8 +446,8 @@ export class ScreenShare {
     try {
       return await Promise.race([
         Promise.resolve(this.relayServers()),
-        // Cached credentials resolve in 0 ms; cap cold fetches so a sluggish gateway never stalls LAN startup.
-        new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), 350); }),
+        // Cached credentials resolve in 0 ms; allow 1500 ms for cold TURN fetches on cellular/WAN links.
+        new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), 1500); }),
       ]);
     } catch {
       return undefined;
@@ -788,7 +793,7 @@ export class ScreenShare {
     codec: "hevc" | undefined,
     chroma: "auto" | "444" | "420" | undefined,
     viewer: VideoViewer,
-  ): Promise<ScreenVideoSession | "refused" | undefined> {
+  ): Promise<HostVideoSession | "refused" | undefined> {
     if (process.env.LINKSHELL_SCREEN_VIDEO === "off" || process.env.LINKSHELL_NATIVE_TRANSPORT === "off") return undefined;
 
     const fps = Number(process.env.LINKSHELL_SCREEN_FPS);
@@ -872,6 +877,10 @@ export class ScreenShare {
         configure: (configuration) => nativeEngine.configureNativeVideo(id, configuration),
         signal: (message) => nativeEngine.signal(id, message),
         setAudio: (enabled) => nativeEngine.setNativeAudio(id, enabled),
+        watchControl: (listener) => {
+          listener({ available: true, trusted: true, app: "LinkShell" });
+          return () => {};
+        },
         end: () => nativeEngine.endNativeVideo(id),
       };
     }
@@ -931,6 +940,8 @@ export class ScreenShare {
         }
         const { v: _viewer, t: _kind, ...rest } = message;
         viewer.tell({ native: { ...rest, t: "state" } });
+      } else if (kind === "mic.status") {
+        viewer.tell({ mic: normalizeMicStatus(message) });
       } else if (kind === "native.offer" || (kind === "native.stats" && diagnostics && Date.now() - lastStats >= 5000)) {
         if (kind === "native.stats") lastStats = Date.now();
         const { v: _viewer, t: _kind, ...rest } = message;
@@ -950,6 +961,22 @@ export class ScreenShare {
       configure: (configuration) => app.configureNativeVideo(id, configuration),
       signal: (message) => app.signal(id, message),
       setAudio: (enabled) => app.setNativeAudio(id, enabled),
+      ...(status.mic === true && typeof app.setNativeMic === "function"
+        ? {
+            setMic: (enabled: boolean, autoSwitch?: boolean) => app.setNativeMic(id, enabled, autoSwitch),
+            installMic: () => app.installMic(id),
+            requestMicStatus: () => app.requestMicStatus(id),
+          }
+        : {}),
+      watchControl: (listener) => {
+        listener({ available: true, trusted: status.trusted === true, app: status.app });
+        return typeof app.watchStatus === "function"
+          ? app.watchStatus((next) => listener({ available: true, trusted: next.trusted === true, app: next.app }))
+          : () => {};
+      },
+      promptControl: () => {
+        void app.ask().catch(() => {});
+      },
       end: () => app.endNativeVideo(id),
     };
   }
@@ -1192,6 +1219,7 @@ export class ScreenShare {
     const live = () => !closed && ws.readyState === ws.OPEN;
     const tell = (message: object) => { if (live()) ws.send(JSON.stringify(message)); };
     let control: InputControl | undefined;
+    let nativeControlStop: (() => void) | undefined;
     let lastControlState: unknown;
     let controlRequested = controlInit;
     let inputEnabled = false;
@@ -1210,7 +1238,7 @@ export class ScreenShare {
     let pausedExpiry: ReturnType<typeof setTimeout> | undefined;
     let running: Running | undefined;
     let captureGeneration = 0;
-    let video: ScreenVideoSession | undefined;
+    let video: HostVideoSession | undefined;
     let nativeFallbackRequested = false;
     let signals: Promise<void> = Promise.resolve();
     const windows = process.platform === "win32";
@@ -1247,6 +1275,10 @@ export class ScreenShare {
     const stopControl = () => {
       inputEnabled = false;
       lastControlState = undefined;
+      if (nativeControlStop) {
+        nativeControlStop();
+        nativeControlStop = undefined;
+      }
       if (!control) return;
       control.stop();
       this.controls.delete(control);
@@ -1254,6 +1286,29 @@ export class ScreenShare {
     };
     const startControl = async (preparing = false, replayIfRunning = false) => {
       if (!live() || (!inputEnabled && !preparing) || desired.paused || !controlRequested) return;
+      if (video?.native) {
+        if (nativeControlStop) {
+          if (replayIfRunning && lastControlState !== undefined) {
+            tell({ control: lastControlState });
+          }
+          return;
+        }
+        const at = revision;
+        const activeVideo = video;
+        const publish = (state: ControlState) => {
+          if (video === activeVideo && revision === at) {
+            lastControlState = state;
+            tell({ control: state });
+          }
+        };
+        if (activeVideo.watchControl) {
+          nativeControlStop = activeVideo.watchControl(publish);
+        } else {
+          publish({ available: true, trusted: true, app: "LinkShell" });
+          nativeControlStop = () => {};
+        }
+        return;
+      }
       if (control) {
         if (replayIfRunning && lastControlState !== undefined) {
           tell({ control: lastControlState });
@@ -1293,6 +1348,11 @@ export class ScreenShare {
       if (!video) return;
       const ended = video;
       video = undefined;
+      if (nativeControlStop) {
+        nativeControlStop();
+        nativeControlStop = undefined;
+        if (!control) lastControlState = undefined;
+      }
       ended.end();
       if (this.video?.id === ended.id) this.video = undefined;
     };
@@ -1703,7 +1763,11 @@ export class ScreenShare {
         ((!generationEnabled && (message as { screenGeneration?: unknown } | null)?.screenGeneration === undefined) ||
           (message as { screenGeneration?: unknown } | null)?.screenGeneration === appliedGeneration)
       ) {
-        control?.send(message);
+        if (video?.native) {
+          if (kind === "prompt") video.promptControl?.();
+        } else {
+          control?.send(message);
+        }
       }
     });
 
@@ -1780,7 +1844,16 @@ export class ScreenShare {
             return;
           }
           if (!desired.paused && desiredAudio !== audio) video.setAudio?.(desiredAudio);
-          tell({ mic: UNSUPPORTED_MIC_STATUS });
+          if (video.setMic) {
+            if (!desired.paused && (desiredMic || micPendingSync)) {
+              micPendingSync = false;
+              video.setMic(desiredMic, desiredMicAutoSwitch);
+            } else {
+              video.requestMicStatus?.();
+            }
+          } else {
+            tell({ mic: UNSUPPORTED_MIC_STATUS });
+          }
           initialized = true;
           canConfigure = offered.reconfigure === true;
           capabilities();

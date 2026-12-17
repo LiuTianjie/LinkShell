@@ -38,6 +38,8 @@ export interface ElectronPreloadBridge {
   readonly shell: "electron";
   readonly platform: string;
   readonly nativeViewer?: "metal" | "dxgi";
+  readonly displayFps?: number;
+  getDisplayFps?(): number | undefined;
   appearance?(): string | undefined;
   visible?(): boolean;
   opaqueWindow?(): boolean;
@@ -107,12 +109,24 @@ export const DESKTOP_HOST_EVENT = "linkshell-desktop-host";
 export const DESKTOP_RESUME_EVENT = "linkshell-desktop-resume";
 export const DESKTOP_LAN_HOSTS_EVENT = "linkshell-desktop-lan-hosts";
 export const DESKTOP_SHORTCUT_CAPTURE_EVENT = "linkshell-desktop-shortcut-capture";
+export const DESKTOP_DISPLAY_EVENT = "linkshell-desktop-display";
 
 /** Returns the native zero-copy viewer engine advertised by Electron preload ("metal" | "dxgi"), if available. */
 export function getNativeViewerEngine(): "metal" | "dxgi" | undefined {
   if (typeof window === "undefined") return undefined;
   const v = window.linkshellDesktop?.nativeViewer;
   return v === "metal" || v === "dxgi" ? v : undefined;
+}
+
+/** Returns the current display refresh rate (Hz) advertised by Electron preload, if available. */
+export function getDesktopDisplayFps(): number | undefined {
+  if (typeof window === "undefined") return undefined;
+  const bridge = getPreloadBridge();
+  const raw =
+    typeof bridge?.getDisplayFps === "function"
+      ? bridge.getDisplayFps()
+      : bridge?.displayFps;
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.round(raw) : undefined;
 }
 
 function getPreloadBridge(): ElectronPreloadBridge | undefined {

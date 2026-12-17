@@ -35,7 +35,10 @@ vi.mock("../src/input.js", async (original) => {
   };
 });
 
+import { RTCPeerConnection } from "werift";
+import { DirectPeer } from "../src/direct.js";
 import { ScreenShare } from "../src/screen.js";
+import { viewerPage } from "../src/screen-viewer.js";
 
 const displays = [
   { index: 0, screen: 0, name: "A", w: 1920, h: 1080 },
@@ -51,14 +54,18 @@ function applied(next: Configuration): Applied {
 class FakeHelper {
   supportsConfiguration = true;
   supportsNativeTransport = false;
+  supportsMic = false;
+  trusted = true;
   routes = new Map<string, (message: Record<string, unknown>) => void>();
+  statusWatchers = new Set<(status: { trusted: boolean; app: string }) => void>();
   access = vi.fn(async () => ({
-    trusted: true,
+    trusted: this.trusted,
     recording: true,
     app: "LinkShell",
     video: true,
     videoReconfigure: this.supportsConfiguration,
     ...(this.supportsNativeTransport ? { nativeTransport: true, chroma444: true } : {}),
+    ...(this.supportsMic ? { mic: true, micInstalled: true } : {}),
     keys: true,
     preview: false,
   }));
@@ -74,6 +81,14 @@ class FakeHelper {
   configureVideo = vi.fn(async (_id: string, next: Configuration): Promise<Applied> => applied(next));
   configureNativeVideo = vi.fn(async (_id: string, next: Configuration): Promise<Applied> => applied(next));
   setNativeAudio = vi.fn();
+  setNativeMic = vi.fn();
+  installMic = vi.fn();
+  requestMicStatus = vi.fn();
+  ask = vi.fn(async () => {});
+  watchStatus = vi.fn((watcher: (status: { trusted: boolean; app: string }) => void) => {
+    this.statusWatchers.add(watcher);
+    return () => { this.statusWatchers.delete(watcher); };
+  });
   endVideo = vi.fn((id: string) => { this.routes.delete(id); });
   endNativeVideo = vi.fn((id: string) => { this.routes.delete(id); });
   signal = vi.fn();
@@ -699,6 +714,8 @@ describe("direct Rust UDP native screen transport", () => {
     const { socket, helper } = await connectNative(true, "auto");
     expect(helper.offerNativeVideo).toHaveBeenCalledTimes(1);
     expect(helper.offerVideo).not.toHaveBeenCalled();
+    // Native UDP owns input/cursor directly without spawning a redundant InputControl helper.
+    expect(startCalls()).toBe(0);
     const nativeId = helper.offerNativeVideo.mock.calls[0]![0];
 
     socket.receive({ t: "native.fallback", reason: "native_udp_handshake_timeout" });
@@ -706,8 +723,90 @@ describe("direct Rust UDP native screen transport", () => {
 
     expect(helper.endNativeVideo).toHaveBeenCalledWith(nativeId);
     expect(helper.offerVideo).toHaveBeenCalledTimes(1);
+    // WebRTC fallback starts InputControl cleanly after native UDP ends.
+    expect(startCalls()).toBe(1);
     expect(socket.messages.some((m) => (m.rtc as { t?: string } | undefined)?.t === "offer")).toBe(true);
     expect(socket.close).not.toHaveBeenCalled();
+  });
+
+  it("avoids spawning InputControl or emitting /stream cursor JSON on native UDP while publishing control trust and native mic controls", async () => {
+    const helper = new FakeHelper();
+    helper.supportsNativeTransport = true;
+    helper.supportsMic = true;
+    helper.trusted = false;
+    dependencies.helper = helper;
+    const host = new ScreenShare(() => {});
+    hosts.push(host);
+    const internals = host as unknown as {
+      displays: typeof displays;
+      listDisplays(): Promise<typeof displays>;
+      stream(
+        socket: FakeSocket,
+        display: number,
+        relayed: boolean,
+        video: boolean,
+        width: number | undefined,
+        maxFps?: number,
+        diagnostics?: boolean,
+        codec?: "hevc",
+        turn?: boolean,
+        match?: unknown,
+        audio?: boolean,
+        controlInit?: boolean,
+        wantsNative?: boolean,
+        chroma?: "auto" | "444" | "420",
+      ): void;
+    };
+    internals.displays = displays;
+    vi.spyOn(internals, "listDisplays").mockResolvedValue(displays);
+    const socket = new FakeSocket();
+    sockets.push(socket);
+    internals.stream(socket, 0, false, true, 1920, 120, false, "hevc", true, undefined, false, true, true, "444");
+    await settle();
+
+    const nativeId = helper.offerNativeVideo.mock.calls[0]![0];
+    // Zero redundant InputControl helper spawned, zero /stream {cursor} JSON emitted.
+    expect(startCalls()).toBe(0);
+    expect(dependencies.controls).toHaveLength(0);
+    expect(socket.messages.some((m) => "cursor" in m)).toBe(false);
+
+    // Control trust state is published immediately and updated dynamically via watchStatus.
+    expect(socket.messages.filter((m) => "control" in m).at(-1)?.control).toEqual({
+      available: true,
+      trusted: false,
+      app: "LinkShell",
+    });
+    for (const watcher of helper.statusWatchers) watcher({ trusted: true, app: "LinkShell" });
+    expect(socket.messages.filter((m) => "control" in m).at(-1)?.control).toEqual({
+      available: true,
+      trusted: true,
+      app: "LinkShell",
+    });
+
+    // Explicit { t: "control" } replays cached control trust without spawning InputControl.
+    const controlCountBefore = socket.messages.filter((m) => "control" in m).length;
+    socket.receive({ t: "control" });
+    await settle();
+    expect(startCalls()).toBe(0);
+    expect(socket.messages.filter((m) => "control" in m)).toHaveLength(controlCountBefore + 1);
+
+    // Native UDP wires mic status/install/toggle cleanly instead of hardcoded UNSUPPORTED_MIC_STATUS.
+    expect(helper.requestMicStatus).toHaveBeenCalledWith(nativeId);
+    expect(socket.messages.some((m) => "mic" in m && (m.mic as { supported?: boolean }).supported === false)).toBe(false);
+
+    socket.receive({ t: "mic", enabled: true, autoSwitch: false });
+    socket.receive({ t: "mic.install" });
+    await settle();
+    expect(helper.setNativeMic).toHaveBeenCalledWith(nativeId, true, false);
+    expect(helper.installMic).toHaveBeenCalledWith(nativeId);
+
+    helper.routes.get(nativeId)?.({ t: "mic.status", v: nativeId, supported: true, installed: true, active: true, autoSwitch: false });
+    expect(socket.messages.filter((m) => "mic" in m).at(-1)?.mic).toMatchObject({
+      supported: true,
+      installed: true,
+      active: true,
+      autoSwitch: false,
+    });
   });
 
   it("proceeds straight to WebRTC when helper does not advertise nativeTransport", async () => {
@@ -716,5 +815,125 @@ describe("direct Rust UDP native screen transport", () => {
     expect(helper.offerVideo).toHaveBeenCalledTimes(1);
     expect(socket.messages.some((m) => (m.rtc as { t?: string } | undefined)?.t === "offer")).toBe(true);
     expect(socket.messages.some((m) => Boolean(m.native))).toBe(false);
+  });
+});
+
+describe("mobile WAN TURN timeout, DirectPeer ICE gather grace, and browser mic script", () => {
+  it("keeps cold TURN credential fetch alive past 350ms up to 1500ms so cellular/symmetric-NAT users keep TURN", async () => {
+    const helper = new FakeHelper();
+    dependencies.helper = helper;
+    const turnCreds = {
+      servers: [{ urls: ["turn:turn.example.com:3478?transport=udp"], username: "u", credential: "p" }],
+      ttl: 3600,
+      maxKbps: 3000,
+    };
+    let resolveRelay!: (value: typeof turnCreds) => void;
+    const host = new ScreenShare(
+      () => {},
+      () => ["stun:stun.cloudflare.com:3478"],
+      () => new Promise((resolve) => { resolveRelay = resolve; }),
+    );
+    hosts.push(host);
+    const internals = host as unknown as {
+      displays: typeof displays;
+      listDisplays(): Promise<typeof displays>;
+      stream(socket: FakeSocket, display: number, relayed: boolean, video: boolean, width: number, maxFps: number, diagnostics: boolean, codec: undefined, turn: boolean): void;
+    };
+    internals.displays = displays;
+    vi.spyOn(internals, "listDisplays").mockResolvedValue(displays);
+
+    const socket = new FakeSocket();
+    sockets.push(socket);
+    internals.stream(socket, 0, false, true, 1920, 60, false, undefined, true);
+    await settle();
+
+    // At 900ms (well past the regressed 350ms cutoff), offerVideo must still be waiting for TURN.
+    await vi.advanceTimersByTimeAsync(900);
+    await settle();
+    expect(helper.offerVideo).not.toHaveBeenCalled();
+
+    // Resolving TURN at 900ms delivers full TURN servers and relayKbps to offerVideo.
+    resolveRelay(turnCreds);
+    await settle();
+    expect(helper.offerVideo).toHaveBeenCalledTimes(1);
+    expect(helper.offerVideo.mock.calls[0]![1]).toMatchObject({
+      relayKbps: 3000,
+      iceServers: [...turnCreds.servers, { urls: ["stun:stun.cloudflare.com:3478"] }],
+    });
+  });
+
+  it("waits 1200ms after host candidate (2500ms hard cap) when STUN servers are configured so WAN srflx is not truncated", async () => {
+    let candHandler: ((c: { candidate: string } | null) => void) | undefined;
+    const setRemoteSpy = vi.spyOn(RTCPeerConnection.prototype, "setRemoteDescription").mockResolvedValue(undefined);
+    const createAnswerSpy = vi.spyOn(RTCPeerConnection.prototype, "createAnswer").mockResolvedValue({ type: "answer", sdp: "v=0\r\n" } as never);
+    const setLocalSpy = vi.spyOn(RTCPeerConnection.prototype, "setLocalDescription").mockImplementation(async function (this: RTCPeerConnection) {
+      Object.defineProperty(this, "localDescription", { configurable: true, value: { type: "answer", sdp: "v=0\r\na=wan-answer\r\n" } });
+      Object.defineProperty(this, "iceGatheringState", { configurable: true, value: "gathering" });
+      vi.spyOn(this.iceGatheringStateChange, "subscribe").mockReturnValue({ unSubscribe: () => {} } as never);
+      vi.spyOn(this.onIceCandidate, "subscribe").mockImplementation((fn) => {
+        candHandler = fn as (c: { candidate: string } | null) => void;
+        return { unSubscribe: () => {} } as never;
+      });
+    });
+
+    try {
+      const peer = new DirectPeer(["stun:stun.example.com:3478"], () => {});
+      let settled = false;
+      const answering = peer.answer("v=0\r\n").then((sdp) => {
+        settled = true;
+        return sdp;
+      });
+      await settle();
+
+      candHandler?.({ candidate: "candidate:1 1 udp 2122260223 192.168.1.5 50000 typ host" });
+      // Must NOT truncate WAN STUN gathering at 650ms or 1150ms.
+      await vi.advanceTimersByTimeAsync(1150);
+      expect(settled).toBe(false);
+
+      // Late srflx arriving at 1150ms settles cleanly within 50ms.
+      candHandler?.({ candidate: "candidate:2 1 udp 1686052607 203.0.113.5 50001 typ srflx raddr 192.168.1.5 rport 50000" });
+      await vi.advanceTimersByTimeAsync(45);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(settled).toBe(true);
+      await expect(answering).resolves.toContain("a=wan-answer");
+      peer.close();
+
+      // With zero candidates at all, hard timeout stays 2500ms (does not fire at 1500ms).
+      const stalledPeer = new DirectPeer(["stun:unreachable.invalid:3478"], () => {});
+      let stalledSettled = false;
+      const stalledAnswer = stalledPeer.answer("v=0\r\n").then((sdp) => {
+        stalledSettled = true;
+        return sdp;
+      });
+      await settle();
+      await vi.advanceTimersByTimeAsync(2450);
+      expect(stalledSettled).toBe(false);
+      await vi.advanceTimersByTimeAsync(60);
+      expect(stalledSettled).toBe(true);
+      await expect(stalledAnswer).resolves.toContain("a=wan-answer");
+      stalledPeer.close();
+    } finally {
+      setRemoteSpy.mockRestore();
+      createAnswerSpy.mockRestore();
+      setLocalSpy.mockRestore();
+    }
+  });
+
+  it("constructs AudioContext before getUserMedia, keeps micSeq monotonic, and uses 0.005/400ms hands-free VAD in viewer audio-script", () => {
+    const html = viewerPage("darwin", "zh");
+    const startFnIdx = html.indexOf("async function startBrowserMicCapture()");
+    expect(startFnIdx).toBeGreaterThan(-1);
+    const endFnIdx = html.indexOf("function stopBrowserMicCapture()", startFnIdx);
+    const startFn = html.slice(startFnIdx, endFnIdx);
+
+    const ctxCreateIdx = startFn.indexOf("new Ctor(");
+    const gumIdx = startFn.indexOf("getUserMedia(");
+    expect(ctxCreateIdx).toBeGreaterThan(-1);
+    expect(gumIdx).toBeGreaterThan(ctxCreateIdx);
+    expect(startFn).not.toContain("micSeq = 0");
+    expect(startFn).not.toContain("micTimestampMs = 0");
+    expect(startFn).toContain("rms >= 0.005");
+    expect(startFn).toContain("now + 400");
   });
 });

@@ -14,9 +14,9 @@ const MAX_QUEUE_BYTES = 2 * 1024 * 1024;
 /** Fallback poll interval in case werift misses a `bufferedAmountLow` transition. */
 const DRAIN_POLL_MS = 25;
 /** How long to look for addresses before answering with the ones found. */
-const GATHER_MS = 1500;
+const GATHER_MS = 2500;
 const GATHER_BOTH_GRACE_MS = 50;
-const GATHER_HOST_ONLY_GRACE_MS = 650;
+const GATHER_HOST_ONLY_GRACE_MS = 1200;
 
 export interface DirectStreamHandler {
   data(bytes: Uint8Array): void;

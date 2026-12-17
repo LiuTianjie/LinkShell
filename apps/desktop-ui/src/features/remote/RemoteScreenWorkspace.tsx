@@ -20,6 +20,7 @@ import {
   isEditableTarget,
 } from "../../bridge/shortcuts";
 import { hasOpenOverlay, notifyOverlayLayout } from "../../bridge/top-layer-registry";
+import { engine } from "../../core/engine";
 import { useI18n } from "../../core/i18n";
 import { routerStore } from "../../core/router-store";
 import {
@@ -820,6 +821,12 @@ export function RemoteScreenWorkspace({
     !needsPermission &&
     !unsupportedHost;
   const stageActive = canRenderStage && isRouteActive && windowVisible;
+  const heldComputerKey = canRenderStage ? connection?.computer.key : undefined;
+
+  useEffect(() => {
+    if (!heldComputerKey) return undefined;
+    return engine.holdInteractiveSession(heldComputerKey);
+  }, [heldComputerKey]);
 
   const controlDisabled =
     !started ||

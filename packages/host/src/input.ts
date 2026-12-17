@@ -780,6 +780,23 @@ export class HelperApp {
     }
   }
 
+  /** Toggle virtual microphone passthrough for an open Mac helper native UDP session. */
+  setNativeMic(id: string, enabled: boolean, autoSwitch?: boolean): void {
+    if (this.socket && !this.socket.destroyed && this.routes.has(id)) {
+      this.socket.write(
+        `${JSON.stringify({ t: "native.mic", v: id, enabled, ...(typeof autoSwitch === "boolean" ? { autoSwitch } : {}) })}\n`,
+      );
+    }
+  }
+
+  /** Subscribes to live Accessibility/recording helper status updates without opening a second Control session. */
+  watchStatus(watcher: (status: HelperStatus) => void): () => void {
+    this.watchers.add(watcher);
+    return () => {
+      this.watchers.delete(watcher);
+    };
+  }
+
   endNativeVideo(id: string): void {
     this.cancelConfigurations(id);
     if (!this.routes.delete(id)) return;

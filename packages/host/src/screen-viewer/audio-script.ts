@@ -406,8 +406,25 @@ async function startBrowserMicCapture() {
     hint(L().micDenied, 2500);
     return false;
   }
+  const Ctor = window.AudioContext || window.webkitAudioContext;
+  if (!Ctor) {
+    return false;
+  }
+  // Construct and resume AudioContext synchronously inside the user gesture BEFORE awaiting
+  // getUserMedia so WebKit/Safari never leaves micCtx stuck in "suspended".
+  let createdCtx = null;
   try {
-    micStream = await navigator.mediaDevices.getUserMedia({
+    createdCtx = new Ctor({ sampleRate: AUDIO_SAMPLE_RATE });
+  } catch {
+    createdCtx = new Ctor();
+  }
+  micCtx = createdCtx;
+  if (createdCtx.state === "suspended" && typeof createdCtx.resume === "function") {
+    Promise.resolve(createdCtx.resume()).catch(() => {});
+  }
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
         noiseSuppression: true,
@@ -417,26 +434,28 @@ async function startBrowserMicCapture() {
       },
     });
   } catch {
+    if (micCtx === createdCtx) {
+      try { createdCtx.close(); } catch {}
+      micCtx = null;
+    }
     hint(L().micDenied, 2500);
     return false;
   }
-  const Ctor = window.AudioContext || window.webkitAudioContext;
-  if (!Ctor) {
-    stopBrowserMicCapture();
+  if (!micDockOpen || micCtx !== createdCtx) {
+    for (const track of stream.getTracks()) {
+      try { track.stop(); } catch {}
+    }
+    if (micCtx === createdCtx) {
+      try { createdCtx.close(); } catch {}
+      micCtx = null;
+    }
     return false;
   }
-  try {
-    micCtx = new Ctor({ sampleRate: AUDIO_SAMPLE_RATE });
-  } catch {
-    micCtx = new Ctor();
-  }
+  micStream = stream;
   if (micCtx.state === "suspended" && typeof micCtx.resume === "function") {
     Promise.resolve(micCtx.resume()).catch(() => {});
   }
   micFifo = [];
-  micSeq = 0;
-  micTimestampMs = 0;
-  micInputTimestampUs = 0;
   micOpusFailed = false;
   micSourceNode = micCtx.createMediaStreamSource(micStream);
   micProcessorNode = micCtx.createScriptProcessor(1024, 1, 1);
@@ -458,7 +477,7 @@ async function startBrowserMicCapture() {
     }
     const now = performance.now();
     if (micMode === "handsfree") {
-      if (rms >= 0.012) micVadHangoverUntil = now + 320;
+      if (rms >= 0.005) micVadHangoverUntil = now + 400;
       if (now > micVadHangoverUntil) {
         micFifo.length = 0;
         return;
@@ -638,6 +657,9 @@ async function setMicPttPressed(pressed) {
     return;
   }
   if (micMode === "handsfree") return;
+  if (pressed && micCtx && micCtx.state === "suspended" && typeof micCtx.resume === "function") {
+    Promise.resolve(micCtx.resume()).catch(() => {});
+  }
   if (pressed && !micStream) {
     const ok = await startBrowserMicCapture();
     if (!ok) return;
@@ -653,6 +675,9 @@ async function toggleMicMode() {
   micMode = micMode === "ptt" ? "handsfree" : "ptt";
   micPttHeld = false;
   updateDownlinkDuck(false);
+  if (micMode === "handsfree" && micCtx && micCtx.state === "suspended" && typeof micCtx.resume === "function") {
+    Promise.resolve(micCtx.resume()).catch(() => {});
+  }
   if (micMode === "handsfree" && !micStream) {
     const ok = await startBrowserMicCapture();
     if (!ok) { micMode = "ptt"; }

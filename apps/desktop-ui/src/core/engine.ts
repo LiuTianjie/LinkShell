@@ -222,6 +222,9 @@ export class DesktopEngine {
   private readonly lanProbes = new Set<string>();
   private readonly activeLanDials = new Map<string, number>();
   private readonly manualLanUrls = new Map<string, string>();
+  private readonly activeStreams = new Map<string, number>();
+  private readonly activeInteractiveSessions = new Map<string, number>();
+  private readonly deferredLanUpgrades = new Map<string, string>();
   private lanHosts: LanHostEntry[] = [];
   private lanDiscoveryHeld = false;
   private detachLanHosts?: () => void;
@@ -767,14 +770,75 @@ export class DesktopEngine {
   }
 
   /**
+   * Marks an interactive remote screen session active on `computerKey` so mDNS LAN upgrades
+   * defer until all live screens and byte streams on that connection become idle.
+   */
+  holdInteractiveSession(computerKey: string): () => void {
+    const next = (this.activeInteractiveSessions.get(computerKey) ?? 0) + 1;
+    this.activeInteractiveSessions.set(computerKey, next);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = (this.activeInteractiveSessions.get(computerKey) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.activeInteractiveSessions.delete(computerKey);
+        this.maybeRunDeferredLanUpgrade(computerKey);
+      } else {
+        this.activeInteractiveSessions.set(computerKey, remaining);
+      }
+    };
+  }
+
+  /** True when `computerKey` has an open remote screen session or live byte stream. */
+  hasActiveLiveSession(computerKey: string): boolean {
+    return (
+      (this.activeStreams.get(computerKey) ?? 0) > 0 ||
+      (this.activeInteractiveSessions.get(computerKey) ?? 0) > 0
+    );
+  }
+
+  private adjustActiveStreams(computerKey: string, delta: 1 | -1): void {
+    const next = (this.activeStreams.get(computerKey) ?? 0) + delta;
+    if (next <= 0) {
+      this.activeStreams.delete(computerKey);
+      this.maybeRunDeferredLanUpgrade(computerKey);
+    } else {
+      this.activeStreams.set(computerKey, next);
+    }
+  }
+
+  private maybeRunDeferredLanUpgrade(computerKey: string): void {
+    if (!this.active || !this.identity || this.hasActiveLiveSession(computerKey)) return;
+    const deferredLanUrl = this.deferredLanUpgrades.get(computerKey);
+    if (!deferredLanUrl) return;
+    this.deferredLanUpgrades.delete(computerKey);
+    const connection = this.connections.get(computerKey);
+    if (!connection || connection.transportMode === "lan") return;
+    const activeLanUrl = this.resolveActiveLanUrl(connection.computer);
+    if (!activeLanUrl || activeLanUrl === connection.computer.gateway) return;
+    if (connection.link.status !== "online") {
+      connection.link.reconnectNow();
+    } else {
+      this.probeAndUpgradeLanConnection(connection, activeLanUrl);
+    }
+  }
+
+  /**
    * Verifies that an already-online cloud computer is authorized and reachable on a newly discovered
-   * LAN gateway before triggering a reconnect, avoiding any offline flash on unpaired LAN hosts.
+   * LAN gateway before triggering a reconnect, avoiding any offline flash on unpaired LAN hosts
+   * and deferring upgrades while an active remote screen or byte stream is open.
    */
   private probeAndUpgradeLanConnection(connection: Connection, lanUrl: string): void {
     if (!this.active || !this.identity) return;
+    const computerKey = connection.computer.key;
     const normalizedLanUrl = this.normalizeLanGateway(lanUrl);
-    const probeKey = this.lanCooldownKey(connection.computer.key, normalizedLanUrl);
-    if (this.lanProbes.has(probeKey) || this.isLanOnCooldown(connection.computer.key, normalizedLanUrl)) {
+    if (this.hasActiveLiveSession(computerKey)) {
+      this.deferredLanUpgrades.set(computerKey, normalizedLanUrl);
+      return;
+    }
+    const probeKey = this.lanCooldownKey(computerKey, normalizedLanUrl);
+    if (this.lanProbes.has(probeKey) || this.isLanOnCooldown(computerKey, normalizedLanUrl)) {
       return;
     }
     this.lanProbes.add(probeKey);
@@ -784,7 +848,7 @@ export class DesktopEngine {
       relay = this.lanRelay(normalizedLanUrl);
     } catch {
       this.lanProbes.delete(probeKey);
-      this.markLanCooldown(connection.computer.key, normalizedLanUrl, 60_000);
+      this.markLanCooldown(computerKey, normalizedLanUrl, 60_000);
       return;
     }
     void relay
@@ -796,18 +860,24 @@ export class DesktopEngine {
         );
         if (matched) {
           if (connection.transportMode !== "lan") {
+            if (this.hasActiveLiveSession(computerKey)) {
+              this.deferredLanUpgrades.set(computerKey, normalizedLanUrl);
+              this.lanProbes.delete(probeKey);
+              this.releaseUnusedLanRelay(normalizedLanUrl);
+              return;
+            }
             // `force = true` is required because `HostLink.reconnectNow(false)` is a no-op while online.
             connection.link.reconnectNow(true);
           }
         } else {
-          this.markLanCooldown(connection.computer.key, normalizedLanUrl, 60_000);
+          this.markLanCooldown(computerKey, normalizedLanUrl, 60_000);
           this.lanProbes.delete(probeKey);
           this.releaseUnusedLanRelay(normalizedLanUrl);
         }
       })
       .catch(() => {
         if (!this.active || generation !== this.generation) return;
-        this.markLanCooldown(connection.computer.key, normalizedLanUrl, 60_000);
+        this.markLanCooldown(computerKey, normalizedLanUrl, 60_000);
         this.lanProbes.delete(probeKey);
         this.releaseUnusedLanRelay(normalizedLanUrl);
       })
@@ -1185,6 +1255,7 @@ export class DesktopEngine {
             this.setConnectionTransportMode(connectionRef.current, mode);
             if (mode === "lan") {
               this.lanFailedUntil.delete(this.lanCooldownKey(latest.key, normalizedLanUrl));
+              this.deferredLanUpgrades.delete(latest.key);
             } else {
               this.releaseUnusedLanRelay(normalizedLanUrl);
             }
@@ -1233,6 +1304,44 @@ export class DesktopEngine {
       connector: local ? undefined : browserDirect,
       iceServers: () => store.getState().machine?.direct?.iceServers,
     });
+    const rawOpenStream = streams.open.bind(streams);
+    streams.open = async (port, handlers, options) => {
+      const streamKey = computer.key;
+      this.adjustActiveStreams(streamKey, 1);
+      let released = false;
+      const releaseStream = () => {
+        if (released) return;
+        released = true;
+        this.adjustActiveStreams(streamKey, -1);
+      };
+      try {
+        const opened = await rawOpenStream(
+          port,
+          {
+            data: handlers.data,
+            closed: (error) => {
+              releaseStream();
+              handlers.closed(error);
+            },
+          },
+          options,
+        );
+        const rawClose = opened.close.bind(opened);
+        return {
+          get direct() {
+            return opened.direct;
+          },
+          write: (bytes) => opened.write(bytes),
+          close: () => {
+            releaseStream();
+            rawClose();
+          },
+        };
+      } catch (error) {
+        releaseStream();
+        throw error;
+      }
+    };
     streams.stop();
     const connection: Connection = {
       computer: this.annotateLan(computer),
@@ -1308,6 +1417,8 @@ export class DesktopEngine {
     return {
       connection,
       close: () => {
+        this.deferredLanUpgrades.delete(computer.key);
+        this.activeStreams.delete(computer.key);
         sessions.close();
         unsubscribe();
         streams.stop();
@@ -1472,6 +1583,7 @@ export class DesktopEngine {
     this.connections.remove(computer.key);
     this.localAliases.delete(computer.key);
     this.manualLanUrls.delete(computer.key);
+    this.deferredLanUpgrades.delete(computer.key);
     this.state.setState((state) => ({
       computers: this.mergeComputers(
         state.computers.filter((item) => item.key !== computer.key),
@@ -1557,6 +1669,9 @@ export class DesktopEngine {
     this.lanFailedUntil.clear();
     this.lanProbes.clear();
     this.activeLanDials.clear();
+    this.deferredLanUpgrades.clear();
+    this.activeStreams.clear();
+    this.activeInteractiveSessions.clear();
     this.releaseBrowserLock?.();
     this.releaseBrowserLock = undefined;
   }

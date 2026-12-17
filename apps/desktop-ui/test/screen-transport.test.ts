@@ -612,9 +612,10 @@ describe("Round 2 desktop LAN racing, zero-RTT capabilities, physical keys, sust
     expect(selectSpy).toHaveBeenCalledWith(expect.objectContaining({ lanUrl: "ws://192.168.1.77:8787" }));
   });
 
-  it("races HybridLanGatewaySocket (LAN 0ms vs Gateway 250ms) and falls back immediately on LAN failure", async () => {
+  it("races HybridLanGatewaySocket (LAN 0ms vs Gateway 60ms) and falls back immediately on LAN failure", async () => {
     vi.useFakeTimers();
-    const { HybridLanGatewaySocket } = await import("../src/core/lan-socket");
+    const { DEFAULT_HAPPY_EYEBALLS_DELAY_MS, HybridLanGatewaySocket } = await import("../src/core/lan-socket");
+    expect(DEFAULT_HAPPY_EYEBALLS_DELAY_MS).toBe(60);
 
     class FakeSock {
       readyState = 0;
@@ -641,7 +642,7 @@ describe("Round 2 desktop LAN racing, zero-RTT capabilities, physical keys, sust
       }
     }
 
-    // 1. Fast LAN wins before 250ms stagger -> gateway is never even opened.
+    // 1. Fast LAN wins before 60ms stagger -> gateway is never even opened.
     const lan1 = new FakeSock();
     let gw1Opened = false;
     let route1: string | undefined;
@@ -689,7 +690,7 @@ describe("Round 2 desktop LAN racing, zero-RTT capabilities, physical keys, sust
     expect(route2).toBe("gateway");
     hybrid2.close();
 
-    // 3. Slow LAN -> gateway staggers at 250ms, wins, and aborts pending LAN socket.
+    // 3. Slow LAN -> gateway staggers at 60ms, wins, and aborts pending LAN socket.
     const lan3 = new FakeSock();
     const gw3 = new FakeSock();
     let gw3Opened = false;
@@ -704,7 +705,7 @@ describe("Round 2 desktop LAN racing, zero-RTT capabilities, physical keys, sust
         route3 = m;
       },
     });
-    await vi.advanceTimersByTimeAsync(249);
+    await vi.advanceTimersByTimeAsync(59);
     expect(gw3Opened).toBe(false);
     await vi.advanceTimersByTimeAsync(2);
     expect(gw3Opened).toBe(true);
@@ -712,6 +713,201 @@ describe("Round 2 desktop LAN racing, zero-RTT capabilities, physical keys, sust
     expect(route3).toBe("gateway");
     expect(lan3.closed).toBe(true);
     hybrid3.close();
+  });
+
+  it("defers mDNS LAN reconnectNow(true) while an active remote screen session is open and upgrades once idle", async () => {
+    const { DesktopEngine } = await import("../src/core/engine");
+    const { lanHostFingerprint } = await import("../src/core/lan-socket");
+    const testEngine = new DesktopEngine({ attachWindowListeners: false });
+    const relayId = "relay-id-active-screen";
+    const key = `wss://gateway.itool.tech#${relayId}`;
+    const computer = {
+      key,
+      gateway: "wss://gateway.itool.tech",
+      machine: {
+        id: relayId,
+        name: "M4 Mini",
+        signKey: "sign-1",
+        boxKey: "box-1",
+        online: true,
+        via: "account" as const,
+      },
+    };
+    const reconnectNow = vi.fn();
+    const mockConnection = {
+      computer,
+      transportMode: "gateway" as const,
+      link: { status: "online", reconnectNow } as never,
+      streams: { start: vi.fn(), stop: vi.fn(), connect: vi.fn() } as never,
+      store: { getState: () => ({}) } as never,
+      sessions: { close: vi.fn() } as never,
+    };
+
+    const internals = testEngine as unknown as {
+      active: boolean;
+      identity: Record<string, unknown>;
+      connections: {
+        entries: Map<string, { connection: typeof mockConnection; close: () => void; users: number; streamUsers: number }>;
+      };
+      lanRelay(address: string): { request: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> };
+    };
+    internals.active = true;
+    internals.identity = { id: "dev-1" };
+    internals.connections.entries.set(key, {
+      connection: mockConnection,
+      close: () => {},
+      users: 1,
+      streamUsers: 1,
+    });
+    testEngine.state.setState({ computers: [computer], connection: mockConnection });
+
+    let resolveProbe!: (value: { machines: { id: string; online: boolean }[] }) => void;
+    const lanRelayRequest = vi.fn(
+      () =>
+        new Promise<{ machines: { id: string; online: boolean }[] }>((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+    vi.spyOn(internals, "lanRelay").mockReturnValue({
+      request: lanRelayRequest,
+      stop: vi.fn(),
+    });
+
+    const hostEntry = {
+      instanceName: "m4._linkshell._tcp.local",
+      machineId: "local-uuid",
+      fingerprint: lanHostFingerprint(relayId),
+      name: "M4 Mini",
+      addresses: ["192.168.1.16"],
+      port: 8787,
+      lastSeen: Date.now(),
+      ttl: 120,
+    };
+
+    // 1. Active remote screen hold prevents mDNS discovery from killing the session via reconnectNow(true).
+    const releaseScreen = testEngine.holdInteractiveSession(key);
+    expect(testEngine.hasActiveLiveSession(key)).toBe(true);
+    testEngine.applyLanHosts([hostEntry]);
+    expect(lanRelayRequest).not.toHaveBeenCalled();
+    expect(reconnectNow).not.toHaveBeenCalled();
+    expect(testEngine.state.getState().connection?.computer.lanUrl).toBe("ws://192.168.1.16:8787");
+
+    // 2. Releasing the active screen session triggers the deferred LAN probe; if another screen opens
+    //    while the probe is in flight, reconnectNow(true) is deferred again until idle!
+    releaseScreen();
+    expect(testEngine.hasActiveLiveSession(key)).toBe(false);
+    expect(lanRelayRequest).toHaveBeenCalledTimes(1);
+
+    const releaseSecondScreen = testEngine.holdInteractiveSession(key);
+    resolveProbe({ machines: [{ id: relayId, online: true }] });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    expect(reconnectNow).not.toHaveBeenCalled();
+
+    // 3. Closing the second screen session executes the deferred upgrade cleanly while idle.
+    releaseSecondScreen();
+    expect(lanRelayRequest).toHaveBeenCalledTimes(2);
+    resolveProbe({ machines: [{ id: relayId, online: true }] });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    expect(reconnectNow).toHaveBeenCalledTimes(1);
+    expect(reconnectNow).toHaveBeenCalledWith(true);
+  });
+
+  it("tracks live byte streams opened via connection.streams.open and defers mDNS LAN upgrade until stream close", async () => {
+    const { HostStreams } = await import("@linkshell/client-core");
+    const { DesktopEngine } = await import("../src/core/engine");
+    const { lanHostFingerprint } = await import("../src/core/lan-socket");
+
+    const openSpy = vi.spyOn(HostStreams.prototype, "open").mockImplementation(async () => ({
+      direct: false,
+      write: vi.fn(),
+      close: vi.fn(),
+    }));
+    const startSpy = vi.spyOn(HostStreams.prototype, "start").mockImplementation(() => {});
+    const stopSpy = vi.spyOn(HostStreams.prototype, "stop").mockImplementation(() => {});
+
+    try {
+      const testEngine = new DesktopEngine({ attachWindowListeners: false });
+      const relayId = "relay-id-live-stream";
+      const key = `wss://gateway.itool.tech#${relayId}`;
+      const computer = {
+        key,
+        gateway: "wss://gateway.itool.tech",
+        machine: {
+          id: relayId,
+          name: "Stream Host",
+          signKey: "sign-s",
+          boxKey: "box-s",
+          online: true,
+          via: "account" as const,
+        },
+      };
+      const internals = testEngine as unknown as {
+        active: boolean;
+        identity: Record<string, unknown>;
+        relay(address: string): Record<string, unknown>;
+        lanRelay(address: string): { request: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> };
+      };
+      internals.active = true;
+      internals.identity = {
+        id: "dev-stream",
+        signKey: { publicKey: new Uint8Array(32), secretKey: new Uint8Array(64) },
+        boxKey: { publicKey: new Uint8Array(32), secretKey: new Uint8Array(32) },
+      };
+      vi.spyOn(internals, "relay").mockReturnValue({
+        status: "online",
+        onStatus: () => () => {},
+        on: () => () => {},
+        request: vi.fn(async () => ({ machines: [] })),
+        start: vi.fn(),
+        stop: vi.fn(),
+        openTunnel: vi.fn(),
+      });
+      const lanRelayRequest = vi.fn(async () => ({ machines: [{ id: relayId, online: true }] }));
+      vi.spyOn(internals, "lanRelay").mockReturnValue({
+        request: lanRelayRequest,
+        stop: vi.fn(),
+      });
+
+      testEngine.state.setState({ computers: [computer] });
+      const retained = testEngine.retainComputer(computer);
+      Object.defineProperty(retained.connection.link, "status", { configurable: true, get: () => "online" });
+      const reconnectSpy = vi.spyOn(retained.connection.link, "reconnectNow").mockImplementation(() => {});
+
+      const hostEntry = {
+        instanceName: "stream._linkshell._tcp.local",
+        machineId: "stream-uuid",
+        fingerprint: lanHostFingerprint(relayId),
+        name: "Stream Host",
+        addresses: ["192.168.1.44"],
+        port: 8787,
+        lastSeen: Date.now(),
+        ttl: 120,
+      };
+
+      const stream = await retained.connection.streams.open(49100, {
+        data: () => {},
+        closed: () => {},
+      });
+      expect(testEngine.hasActiveLiveSession(key)).toBe(true);
+
+      testEngine.applyLanHosts([hostEntry]);
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      expect(reconnectSpy).not.toHaveBeenCalled();
+
+      stream.close();
+      expect(testEngine.hasActiveLiveSession(key)).toBe(false);
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      expect(lanRelayRequest).toHaveBeenCalledTimes(1);
+      expect(reconnectSpy).toHaveBeenCalledTimes(1);
+      expect(reconnectSpy).toHaveBeenCalledWith(true);
+
+      retained.release();
+      testEngine.stop();
+    } finally {
+      openSpy.mockRestore();
+      startSpy.mockRestore();
+      stopSpy.mockRestore();
+    }
   });
 
   it("keeps answerSent and remoteDescriptionSet intact across periodic measure() calls", async () => {

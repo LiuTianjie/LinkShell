@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type JSX } from "react";
-import { DESKTOP_NATIVE_SCREEN_EVENT, getNativeViewerEngine } from "../../bridge/desktop-bridge";
+import {
+  DESKTOP_DISPLAY_EVENT,
+  DESKTOP_NATIVE_SCREEN_EVENT,
+  getDesktopDisplayFps,
+  getNativeViewerEngine,
+} from "../../bridge/desktop-bridge";
 import {
   getOpenOverlayRects,
   hasOpenOverlay,
@@ -113,7 +118,7 @@ export function NativeMetalStage({
   const [dormant, setDormant] = useState(false);
   const [fittedWidth, setFittedWidth] = useState<string | undefined>(undefined);
   const [displayFps, setDisplayFps] = useState<number | undefined>(
-    () => cachedNativeDisplayFps,
+    () => getDesktopDisplayFps() ?? cachedNativeDisplayFps,
   );
   const [displays, setDisplays] = useState<ScreenDisplayInfo[]>([]);
   const [nativeStatus, setNativeStatus] = useState<NativeScreenStatus>({});
@@ -207,6 +212,20 @@ export function NativeMetalStage({
       pushLayout(hasOpenOverlay());
     });
   }, [pushLayout]);
+
+  // Keep displayFps synchronized when the Electron window moves across displays or refresh rate changes.
+  useEffect(() => {
+    const onDisplayChanged = (event: Event) => {
+      const next = (event as CustomEvent<{ displayFps?: unknown }>).detail?.displayFps;
+      if (typeof next === "number" && Number.isFinite(next) && next > 0) {
+        const rounded = Math.round(next);
+        cachedNativeDisplayFps = rounded;
+        setDisplayFps(rounded);
+      }
+    };
+    window.addEventListener(DESKTOP_DISPLAY_EVENT, onDisplayChanged);
+    return () => window.removeEventListener(DESKTOP_DISPLAY_EVENT, onDisplayChanged);
+  }, []);
 
   // Forward pacing toggle in-band without restarting the WebRTC / Metal session.
   useEffect(() => {
@@ -309,6 +328,10 @@ export function NativeMetalStage({
         width: stageRef.current.clientWidth,
         ratio: dpr,
       });
+      desiredTargetRef.current = {
+        ...desiredTargetRef.current,
+        width: startTarget.width,
+      };
     }
     let appliedTarget: NativeScreenTarget = { ...startTarget, paused: false };
 
@@ -689,9 +712,19 @@ export function NativeMetalStage({
 
   // Apply in-band display / width / fps / pause changes to the running session.
   useEffect(() => {
+    const resolvedWidth =
+      widthChoice === "auto" &&
+      fittedWidth === undefined &&
+      stageRef.current &&
+      stageRef.current.clientWidth > 0
+        ? autoScreenWidth({
+            width: stageRef.current.clientWidth,
+            ratio: typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+          })
+        : effectiveWidth;
     const next: NativeScreenTarget = {
       display,
-      width: effectiveWidth,
+      width: resolvedWidth,
       maxFps: effectiveMaxFps,
       paused: !active,
     };
@@ -701,7 +734,7 @@ export function NativeMetalStage({
     } else if (active && dormant) {
       setDormant(false);
     }
-  }, [active, display, dormant, effectiveMaxFps, effectiveWidth]);
+  }, [active, display, dormant, effectiveMaxFps, effectiveWidth, fittedWidth, widthChoice]);
 
   // Report structured status upward to unified RemoteScreenWorkspace chrome.
   useEffect(() => {

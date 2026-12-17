@@ -4,11 +4,23 @@ import { contextBridge, ipcRenderer } from "electron";
 // Request/response RPC uses native Electron `ipcRenderer.invoke("linkshell:invoke")`;
 // one-way UI notifications and main->renderer events remain cleanly separated.
 const boot = ipcRenderer.sendSync("linkshell:boot") as
-  | { appearance: string; visible: boolean; platform: string; opaqueWindow?: boolean; zoom?: number; nativeViewer?: "metal" | "dxgi" }
+  | {
+      appearance: string;
+      visible: boolean;
+      platform: string;
+      opaqueWindow?: boolean;
+      zoom?: number;
+      nativeViewer?: "metal" | "dxgi";
+      displayFps?: number;
+    }
   | undefined;
 
 let appearance = boot?.appearance;
 let visible = boot?.visible !== false;
+let displayFps =
+  typeof boot?.displayFps === "number" && Number.isFinite(boot.displayFps) && boot.displayFps > 0
+    ? Math.round(boot.displayFps)
+    : undefined;
 const initialOpaqueWindow = boot?.opaqueWindow === true;
 type Flush = () => Promise<{ saved: boolean; pending: number }>;
 let flush: Flush | undefined;
@@ -35,6 +47,10 @@ contextBridge.exposeInMainWorld("linkshellDesktop", {
   platform: boot?.platform ?? process.platform,
   /** Present when the native zero-copy desktop viewer (macOS Metal or Windows DXGI) is available. */
   nativeViewer: boot?.nativeViewer,
+  /** Initial refresh rate (Hz) of the display hosting the window, known before first paint. */
+  displayFps,
+  /** Live refresh rate (Hz) of the display currently hosting the window. */
+  getDisplayFps: () => displayFps,
   /** The window's appearance setting now (system, light or dark), for a page that mounts later. */
   appearance: () => appearance,
   /** Whether the window is on screen now. */
@@ -66,6 +82,12 @@ ipcRenderer.on("linkshell:event", (_event, name: unknown, detail: unknown) => {
   if (typeof name !== "string" || !name.startsWith("linkshell-")) return;
   if (name === "linkshell-desktop-visibility") visible = (detail as { visible?: boolean })?.visible !== false;
   if (name === "linkshell-desktop-appearance") appearance = (detail as { appearance?: string })?.appearance ?? appearance;
+  if (name === "linkshell-desktop-display") {
+    const nextFps = (detail as { displayFps?: unknown })?.displayFps;
+    if (typeof nextFps === "number" && Number.isFinite(nextFps) && nextFps > 0) {
+      displayFps = Math.round(nextFps);
+    }
+  }
   window.dispatchEvent(new CustomEvent(name, { detail }));
 });
 

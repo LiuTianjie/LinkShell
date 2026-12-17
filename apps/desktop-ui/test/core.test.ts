@@ -3,7 +3,7 @@ import type { HostStream, HostStreamEvents } from "@linkshell/client-core";
 import type { ProjectSummary, SessionSummary } from "@linkshell/wire";
 import { DESKTOP_FUSION_TUNNEL_EVENT, DESKTOP_LOCAL } from "../src/bridge/desktop-bridge";
 import { getOpenOverlayRects, registerOverlayOpen } from "../src/bridge/top-layer-registry";
-import { SCREEN_PACING_CHOICES } from "../src/core/screen-client";
+import { SCREEN_PACING_CHOICES, autoScreenWidth } from "../src/core/screen-client";
 import {
   DESKTOP_DICTIONARIES,
   FUSION_ICON_BATCH_SIZE,
@@ -928,10 +928,14 @@ describe("Slice 2A-4 Core Engine, Fusion, Management, Screen & Unified Router", 
         maxFps: "120",
         pacing: "immediate",
       });
-      expect(SCREEN_PACING_CHOICES[0]).toBe("immediate");
+      expect(SCREEN_PACING_CHOICES[0]).toBe("smooth");
 
-      // One-time heal: interactive (`control: true`) configs saved with legacy `"smooth"` (+50ms buffer)
-      // reset once to zero-buffer `"immediate"`, while subsequent explicit `"smooth"` selection sticks.
+      // Default pacing for fresh installs is `"smooth"` (CAMetalDisplayLink preferredFrameLatency=1),
+      // and existing users' `"smooth"` preference is NEVER auto-migrated/overwritten to `"immediate"`.
+      resetDesktopStorageForTests({});
+      const freshPrefs = createScreenPreferencesStore();
+      expect(freshPrefs.getState().pacing).toBe("smooth");
+
       resetDesktopStorageForTests({
         [STORAGE_KEYS.screenPreferences]: {
           width: "auto",
@@ -940,15 +944,25 @@ describe("Slice 2A-4 Core Engine, Fusion, Management, Screen & Unified Router", 
           pacing: "smooth",
           match: true,
           control: true,
-          displayByComputer: {},
+          byComputer: {},
         },
       });
-      const healedPrefs = createScreenPreferencesStore();
-      expect(healedPrefs.getState().pacing).toBe("immediate");
-      healedPrefs.getState().setPacing("smooth");
-      expect(healedPrefs.getState().pacing).toBe("smooth");
-      const reloadedPrefs = createScreenPreferencesStore();
-      expect(reloadedPrefs.getState().pacing).toBe("smooth");
+      const preservedSmooth = createScreenPreferencesStore();
+      expect(preservedSmooth.getState().pacing).toBe("smooth");
+      preservedSmooth.getState().setPacing("immediate");
+      expect(preservedSmooth.getState().pacing).toBe("immediate");
+      const reloadedImmediate = createScreenPreferencesStore();
+      expect(reloadedImmediate.getState().pacing).toBe("immediate");
+
+      // Uncapped Metal "auto" width matches drawable pixel width up to 3840 (Retina 3024/3456/4K/5K).
+      expect(autoScreenWidth({ width: 1280, ratio: 1 })).toBe("1280");
+      expect(autoScreenWidth({ width: 1920, ratio: 1 })).toBe("1920");
+      expect(autoScreenWidth({ width: 2560, ratio: 1 })).toBe("2560");
+      expect(autoScreenWidth({ width: 1512, ratio: 2 })).toBe("3200");
+      expect(autoScreenWidth({ width: 1728, ratio: 2 })).toBe("3840");
+      expect(autoScreenWidth({ width: 1920, ratio: 2 })).toBe("3840");
+      expect(autoScreenWidth({ width: 1280, ratio: 3 })).toBe("3840");
+      expect(autoScreenWidth({ width: 2560, ratio: 2 })).toBe("3840");
 
       // Phase 7 Wave 2 (`#73` B.3): Native Metal ScreenClip stays live at snapped stage bounds
       // when HTML popovers/dialogs open (cutout holes mask the overlay instead of collapsing to 0x0):

@@ -1723,4 +1723,123 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
     expect(container.querySelector('[data-stage-engine="dxgi"]')).toBeNull();
     expect(container.querySelector('[data-stage-engine="webrtc"]')).not.toBeNull();
   });
+
+  it("syncs initial boot displayFps and uncapped Retina auto width before screen.start without triggering startup screen.configure", async () => {
+    const remoteMac = makeMockComputer(
+      "wss://gateway.itool.tech#mac-startup-sync",
+      "darwin",
+      "M4 Mini",
+    );
+    screenPreferencesStore.setState({
+      width: "auto",
+      maxFps: "120",
+      codec: "auto",
+      chroma: "auto",
+      pacing: "smooth",
+      control: true,
+      mode: "view",
+      match: true,
+      byComputer: {},
+    });
+    const mockConn = makeMockConnection(remoteMac, async (method) => {
+      if (method === "screen.access") {
+        return { supported: true, recording: true, control: true };
+      }
+      if (method === "screen.start") {
+        return {
+          port: 49320,
+          token: "tok-sync",
+          displays: [{ index: 0, name: "Built-in" }],
+        };
+      }
+      return {};
+    });
+    engine.state.setState({ computers: [remoteMac], connection: mockConn });
+    routerStore.getState().openScreen(remoteMac.key);
+    installPreloadBridge("darwin");
+    (window.linkshellDesktop as { displayFps?: number; getDisplayFps?: () => number }).displayFps = 60;
+    (window.linkshellDesktop as { getDisplayFps?: () => number }).getDisplayFps = () => 60;
+
+    const origDpr = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 2 });
+    const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList?.contains("ls-screen-stage-viewport") ? 1512 : 0;
+      },
+    });
+
+    let openedPath = "";
+    const wsSent: Record<string, unknown>[] = [];
+    let wsEvents:
+      | { open: () => void; data: (v: string | ArrayBuffer) => void; close: (r?: string) => void }
+      | undefined;
+    vi.spyOn(transport, "openWebSocket").mockImplementation(async (_streams, _port, path, events) => {
+      openedPath = path;
+      wsEvents = events;
+      queueMicrotask(() => events.open());
+      return {
+        send(value: string | ArrayBuffer) {
+          if (typeof value === "string") wsSent.push(JSON.parse(value) as Record<string, unknown>);
+        },
+        close() {},
+      };
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <DialogProvider>
+            <RemoteScreenWorkspace computerKey={remoteMac.key} />
+          </DialogProvider>,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const startMsg = postedMessages.find((m) => m.action === "screen" && m.type === "start");
+      expect(startMsg).toBeDefined();
+      expect(startMsg?.smooth).toBe(true);
+      // 1512px @ 2x = 3024px -> uncapped autoScreenWidth picks 3200; boot displayFps=60 clamps maxFps to 60 on frame 0.
+      expect(openedPath).toContain("width=3200");
+      expect(openedPath).toContain("maxFps=60");
+
+      // Host confirms matching capabilities & native reports displayFps=60 -> ZERO redundant screen.configure!
+      await act(async () => {
+        wsEvents?.data(
+          JSON.stringify({
+            session: {
+              t: "capabilities",
+              version: 1,
+              configure: true,
+              pause: true,
+              keys: true,
+              generation: 1,
+              display: 0,
+              width: 3200,
+              maxFps: 60,
+              paused: false,
+            },
+          }),
+        );
+        window.dispatchEvent(
+          new CustomEvent(DESKTOP_NATIVE_SCREEN_EVENT, {
+            detail: {
+              id: startMsg!.id,
+              type: "status",
+              status: { live: true, displayFps: 60 },
+            },
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      expect(wsSent.some((m) => m.t === "screen.configure")).toBe(false);
+    } finally {
+      if (origDpr) Object.defineProperty(window, "devicePixelRatio", origDpr);
+      if (origClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientWidth);
+    }
+  });
 });

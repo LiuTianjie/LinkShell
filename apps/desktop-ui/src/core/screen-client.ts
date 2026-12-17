@@ -64,7 +64,7 @@ export const SCREEN_WIDTH_CHOICES = [
 export const SCREEN_FPS_CHOICES = ["30", "60", "120"] as const;
 export const SCREEN_CODEC_CHOICES = ["auto", "h264"] as const;
 export const SCREEN_CHROMA_CHOICES = ["auto", "444", "420"] as const;
-export const SCREEN_PACING_CHOICES = ["immediate", "smooth"] as const;
+export const SCREEN_PACING_CHOICES = ["smooth", "immediate"] as const;
 export const SCREEN_MODE_CHOICES = ["view", "trackpad", "touch"] as const;
 
 export type ScreenWidthChoice = (typeof SCREEN_WIDTH_CHOICES)[number];
@@ -105,7 +105,7 @@ const DEFAULT_SCREEN_PREFERENCES: UnifiedScreenPreferences = {
   maxFps: "120",
   codec: "auto",
   chroma: "auto",
-  pacing: "immediate",
+  pacing: "smooth",
   control: true,
   mode: "view",
   match: true,
@@ -136,7 +136,7 @@ function sanitizeChromaChoice(raw: unknown): ScreenChromaChoice {
 }
 
 function sanitizePacingChoice(raw: unknown): ScreenPacingChoice {
-  return raw === "smooth" ? "smooth" : "immediate";
+  return raw === "immediate" ? "immediate" : "smooth";
 }
 
 function sanitizeModeChoice(raw: unknown): ScreenModeChoice {
@@ -156,24 +156,18 @@ function readFirstLegacyValue<T>(keys: readonly string[]): T | undefined {
 
 /** Reads unified v2 preferences, migrating split legacy Web/Mac/RemoteScreen keys once if needed. */
 export function loadUnifiedScreenPreferences(): UnifiedScreenPreferences {
-  const stored = readLocal<(Partial<UnifiedScreenPreferences> & { pacingLowLatencyDefaultV2?: boolean }) | null>(
+  const stored = readLocal<Partial<UnifiedScreenPreferences> | null>(
     STORAGE_KEYS.screenPreferences,
     null,
   );
   if (stored && typeof stored === "object") {
     const control = typeof stored.control === "boolean" ? stored.control : true;
-    // Earlier builds listed `smooth` (+50ms WebRTC jitter buffer) as the first dropdown item,
-    // silently adding 50-75ms lag during interactive control; reset once to 0ms `immediate`.
-    const needsPacingHeal =
-      stored.pacingLowLatencyDefaultV2 !== true &&
-      control &&
-      stored.pacing === "smooth";
-    const resolved: UnifiedScreenPreferences = {
+    return {
       width: sanitizeWidthChoice(stored.width),
       maxFps: sanitizeFpsChoice(stored.maxFps),
       codec: sanitizeCodecChoice(stored.codec),
       chroma: sanitizeChromaChoice(stored.chroma),
-      pacing: needsPacingHeal ? "immediate" : sanitizePacingChoice(stored.pacing),
+      pacing: sanitizePacingChoice(stored.pacing),
       control,
       mode: sanitizeModeChoice(stored.mode),
       match: typeof stored.match === "boolean" ? stored.match : true,
@@ -182,10 +176,6 @@ export function loadUnifiedScreenPreferences(): UnifiedScreenPreferences {
           ? { ...stored.byComputer }
           : {},
     };
-    if (needsPacingHeal) {
-      persistUnifiedScreenPreferences(resolved);
-    }
-    return resolved;
   }
 
   const legacyWidth = readFirstLegacyValue<string>([
@@ -252,7 +242,6 @@ function persistUnifiedScreenPreferences(state: UnifiedScreenPreferences): void 
     codec: state.codec,
     chroma: state.chroma,
     pacing: state.pacing,
-    pacingLowLatencyDefaultV2: true,
     control: state.control,
     mode: state.mode,
     match: state.match,
@@ -309,12 +298,21 @@ export function useScreenPreferences(): ScreenPreferencesStoreState {
   return useStore(screenPreferencesStore);
 }
 
-const FITTED_STAGE_WIDTHS = ["1280", "1920", "2560"] as const;
+export const SCREEN_WIDTHS = [1280, 1600, 1920, 2560, 3200, 3840] as const;
+export const WIDEST_SCREEN = 3840;
 
-export function autoScreenWidth(stage: { width: number; ratio: number }): string {
-  const ratio = Math.min(Math.max(stage.ratio || 1, 1), 2);
-  const target = Math.max(stage.width, 0) * ratio;
-  return FITTED_STAGE_WIDTHS.find((width) => Number(width) >= target) ?? "2560";
+export function autoScreenWidth(
+  stage: { width: number; height?: number; ratio: number },
+  aspect?: number,
+): string {
+  const shown =
+    aspect && aspect > 0 && typeof stage.height === "number" && stage.height > 0
+      ? Math.min(stage.width, stage.height * aspect)
+      : stage.width;
+  const ratio = Math.min(Math.max(stage.ratio || 1, 1), 4);
+  const target = Math.max(shown, 0) * ratio;
+  const chosen = SCREEN_WIDTHS.find((width) => width >= target * 0.97) ?? WIDEST_SCREEN;
+  return String(chosen);
 }
 
 /**
@@ -449,9 +447,6 @@ export function pictureFraction(
   return { x: +bound(u).toFixed(5), y: +bound(v).toFixed(5) };
 }
 
-export const SCREEN_WIDTHS = [1280, 1600, 1920, 2560, 3200, 3840] as const;
-export const WIDEST_SCREEN = 3840;
-
 export function fittedScreenWidth(
   stage: { width: number; height: number },
   ratio: number,
@@ -459,7 +454,7 @@ export function fittedScreenWidth(
 ): number {
   const shown =
     aspect && aspect > 0 ? Math.min(stage.width, stage.height * aspect) : stage.width;
-  const target = Math.max(0, shown) * Math.min(Math.max(ratio || 1, 1), 2);
+  const target = Math.max(0, shown) * Math.min(Math.max(ratio || 1, 1), 4);
   return SCREEN_WIDTHS.find((width) => width >= target * 0.97) ?? WIDEST_SCREEN;
 }
 

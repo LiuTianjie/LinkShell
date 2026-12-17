@@ -202,8 +202,43 @@ function applyAppearance() {
 
 let activeNativeScreenId: string | undefined;
 let nativeScreenHideTimer: ReturnType<typeof setTimeout> | undefined;
+let lastReportedDisplayFps: number | undefined;
 let lanBackgroundActive = false;
 let lanDiscoveryLeases = 0;
+
+function currentWindowDisplayFps(): number | undefined {
+  try {
+    const display = window && !window.isDestroyed()
+      ? screen.getDisplayMatching(window.getBounds())
+      : screen.getPrimaryDisplay();
+    const freq = display?.displayFrequency;
+    if (typeof freq === "number" && Number.isFinite(freq) && freq > 0) {
+      return Math.round(freq);
+    }
+  } catch {
+    // Display refresh rate unavailable on headless or early-boot environments.
+  }
+  return undefined;
+}
+
+function syncWindowDisplayFps(force = false): void {
+  const next = currentWindowDisplayFps();
+  if (next === undefined) return;
+  if (!force && next === lastReportedDisplayFps) return;
+  lastReportedDisplayFps = next;
+  send("linkshell-desktop-display", { displayFps: next });
+}
+
+function syncWindowsNativeScreenScale(): void {
+  if (!WINDOWS || !window || window.isDestroyed() || !windowsNativeScreen.currentId) return;
+  try {
+    const zoom = window.webContents.getZoomFactor();
+    const displayScale = screen.getDisplayMatching(window.getBounds()).scaleFactor || 1;
+    windowsNativeScreen.updateScaleFactor(zoom * displayScale);
+  } catch {
+    // Ignore transient display lookup errors during monitor hot-plug.
+  }
+}
 
 function stopLanDiscoveryIfUnused(): Promise<void> {
   if (lanBackgroundActive || lanDiscoveryLeases > 0) return Promise.resolve();
@@ -459,8 +494,9 @@ function createWindow() {
     if (!created.isDestroyed()) created.webContents.setIgnoreMenuShortcuts(false);
     resetSystemShortcutCapture();
   });
-  window.on("resize", () => { updateWindowSurface(); scheduleRememberBounds(); });
-  window.on("moved", () => { updateWindowSurface(); scheduleRememberBounds(); });
+  window.on("resize", () => { updateWindowSurface(); syncWindowDisplayFps(); syncWindowsNativeScreenScale(); scheduleRememberBounds(); });
+  window.on("resized", () => { updateWindowSurface(); syncWindowDisplayFps(); syncWindowsNativeScreenScale(); });
+  window.on("moved", () => { updateWindowSurface(); syncWindowDisplayFps(); syncWindowsNativeScreenScale(); scheduleRememberBounds(); });
   window.on("ready-to-show", () => {
     if (!quitting && (userRequestedShow || (!launch.hidden && !(launch.fusionConnect && launch.fusionLaunch)))) showWindow();
   });
@@ -646,16 +682,19 @@ function guard(web: WebContents) {
       if (ctrlOnly && !input.shift) {
         if (input.key === "=" || input.key === "+" || input.code === "Equal" || input.code === "NumpadAdd") {
           web.setZoomLevel(Math.min(5, web.getZoomLevel() + 0.5));
+          syncWindowsNativeScreenScale();
           event.preventDefault();
           return;
         }
         if (input.key === "-" || input.key === "_" || input.code === "Minus" || input.code === "NumpadSubtract") {
           web.setZoomLevel(Math.max(-3, web.getZoomLevel() - 0.5));
+          syncWindowsNativeScreenScale();
           event.preventDefault();
           return;
         }
         if (input.key === "0" || input.code === "Digit0" || input.code === "Numpad0") {
           web.setZoomLevel(0);
+          syncWindowsNativeScreenScale();
           event.preventDefault();
           return;
         }
@@ -845,6 +884,8 @@ ipcMain.on("linkshell:boot", (event) => {
     : WINDOWS
       ? (runtime.windowsViewer ? "dxgi" : undefined)
       : undefined;
+  const displayFps = currentWindowDisplayFps();
+  if (displayFps !== undefined) lastReportedDisplayFps = displayFps;
   event.returnValue = server.policy?.isTrusted(event.senderFrame?.url)
     ? {
         appearance: settings.appearance(),
@@ -852,6 +893,7 @@ ipcMain.on("linkshell:boot", (event) => {
         platform: process.platform,
         opaqueWindow: settings.opaqueWindow(),
         ...(nativeViewer ? { nativeViewer } : {}),
+        ...(displayFps !== undefined ? { displayFps } : {}),
       }
     : undefined;
 });
@@ -1668,6 +1710,11 @@ async function ready() {
   }
   trayMenu.start();
   createWindow();
+  screen.on("display-metrics-changed", () => {
+    updateWindowSurface();
+    syncWindowDisplayFps();
+    syncWindowsNativeScreenScale();
+  });
   nativeTheme.on("updated", updateWindowSurface);
   powerMonitor.on("resume", onSystemResume);
   powerMonitor.on("unlock-screen", onSystemResume);

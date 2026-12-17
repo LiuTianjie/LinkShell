@@ -7,7 +7,7 @@ const OPEN = 1;
 const CLOSED = 3;
 
 export const DEFAULT_LAN_TIMEOUT_MS = 1800;
-export const DEFAULT_HAPPY_EYEBALLS_DELAY_MS = 250;
+export const DEFAULT_HAPPY_EYEBALLS_DELAY_MS = 60;
 
 export type ActiveTransportMode = "lan" | "gateway";
 export type LanMatchReason = "machineId" | "fingerprint" | "url";
@@ -215,7 +215,7 @@ export function resolveLanEndpointForComputer(
 
 /**
  * RFC 8305 staggered Happy Eyeballs transport: dials the direct LAN E2EE tunnel at t = 0 ms
- * and starts the cloud Gateway E2EE tunnel after `happyEyeballsDelayMs` (250 ms default) if LAN
+ * and starts the cloud Gateway E2EE tunnel after `happyEyeballsDelayMs` (60 ms default) if LAN
  * has not yet opened. First path to OPEN wins and immediately closes the loser.
  */
 export class HybridLanGatewaySocket implements SocketLike {
