@@ -2,12 +2,16 @@ package expo.modules.linkscreen
 
 import android.app.Activity
 import android.content.Context
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.view.Gravity
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
@@ -20,15 +24,13 @@ import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.viewevent.EventDispatcher
 import expo.modules.kotlin.views.ExpoView
 import org.json.JSONObject
-import org.webrtc.EglBase
-import org.webrtc.RendererCommon
-import org.webrtc.SurfaceViewRenderer
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Hosts Android hardware WebRTC video (`SurfaceViewRenderer`) underneath the transparent React
- * Native viewer `WebView`, bridging viewer pointer/keyboard controls directly to `ScreenConnectionAndroid`.
+ * Hosts zero-copy native Android hardware video (`SurfaceView` + `MediaCodec`) underneath the
+ * transparent React Native viewer `WebView`, bridging viewer pointer/keyboard controls directly
+ * to `ScreenConnectionAndroid` over the Rust encrypted UDP transport (zero WebRTC).
  */
 class LinkScreenView(
   context: Context,
@@ -38,10 +40,12 @@ class LinkScreenView(
   val onState by EventDispatcher()
 
   private val mainHandler = Handler(Looper.getMainLooper())
-  private val rendererContainer = FrameLayout(context)
+  private val rendererContainer = FrameLayout(context).apply {
+    setBackgroundColor(Color.BLACK)
+  }
 
-  private var eglBase: EglBase? = null
-  private var renderer: SurfaceViewRenderer? = null
+  private var surfaceView: SurfaceView? = null
+  private var surfaceCallback: SurfaceHolder.Callback? = null
   private var connection: ScreenConnectionAndroid? = null
 
   private var url: String = ""
@@ -121,7 +125,7 @@ class LinkScreenView(
     attachStartMs = SystemClock.elapsedRealtime()
     requestLayout()
     attachControls()
-    // Start native WebRTC signaling & ICE immediately in parallel with WebView HTML/JS load.
+    // Start native UDP signaling & handshake immediately in parallel with WebView HTML/JS load.
     connect()
   }
 
@@ -229,14 +233,13 @@ class LinkScreenView(
       return
     }
     if (hideSurface) {
-      // Hide SurfaceViewRenderer so its hardware Surface never punches a frozen hole through other screens during the 120s reuse window.
-      renderer?.visibility = View.GONE
+      // Hide SurfaceView so its hardware Surface never punches a frozen hole through other screens during the 120s reuse window.
+      surfaceView?.visibility = View.GONE
       rendererContainer.visibility = View.GONE
     }
     if (paused) return
     paused = true
     connection?.setActive(false)
-    renderer?.pauseVideo()
     if (supportsPause) {
       controlsSession(JSONObject().put("active", false).put("maxFps", receiverRate()))
     }
@@ -253,11 +256,14 @@ class LinkScreenView(
     val existing = connection
     if (existing != null) {
       rendererContainer.visibility = View.VISIBLE
-      renderer?.visibility = View.VISIBLE
+      surfaceView?.visibility = View.VISIBLE
+      val currentSurface = surfaceView?.holder?.surface
+      if (currentSurface != null && currentSurface.isValid) {
+        existing.attachSurface(currentSurface)
+      }
       if (!paused) return
       paused = false
       existing.setActive(true)
-      renderer?.disableFpsReduction()
       if (supportsPause) {
         controlsSession(JSONObject().put("active", true).put("maxFps", receiverRate()))
       }
@@ -274,8 +280,6 @@ class LinkScreenView(
     disposed = true
     disconnect()
     detachControls()
-    runCatching { eglBase?.release() }
-    eglBase = null
   }
 
   // GroupView child bridging around index-0 rendererContainer
@@ -322,8 +326,8 @@ class LinkScreenView(
     cancelAttachPolling()
     detachControls()
     if (!applicationActive || (!active && supportsPause)) {
-      renderer?.pauseVideo()
-      renderer?.visibility = View.GONE
+      connection?.detachSurface()
+      surfaceView?.visibility = View.GONE
       rendererContainer.visibility = View.GONE
     } else {
       disconnect()
@@ -335,9 +339,13 @@ class LinkScreenView(
     val width = MeasureSpec.getSize(widthMeasureSpec)
     val height = MeasureSpec.getSize(heightMeasureSpec)
     val rect = resolveRendererPixels(width, height)
-    val rW = MeasureSpec.makeMeasureSpec((rect.right - rect.left).coerceAtLeast(0), MeasureSpec.EXACTLY)
-    val rH = MeasureSpec.makeMeasureSpec((rect.bottom - rect.top).coerceAtLeast(0), MeasureSpec.EXACTLY)
-    rendererContainer.measure(rW, rH)
+    val rW = (rect.right - rect.left).coerceAtLeast(0)
+    val rH = (rect.bottom - rect.top).coerceAtLeast(0)
+    updateSurfaceAspectLayoutParams(rW, rH)
+    rendererContainer.measure(
+      MeasureSpec.makeMeasureSpec(rW, MeasureSpec.EXACTLY),
+      MeasureSpec.makeMeasureSpec(rH, MeasureSpec.EXACTLY),
+    )
 
     val fullW = MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY)
     val fullH = MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY)
@@ -368,14 +376,45 @@ class LinkScreenView(
     return android.graphics.Rect(l, t, r, b)
   }
 
+  /**
+   * Computes aspect-fit sizing for the native `SurfaceView` inside `rendererContainer` so the
+   * hardware video picture is never distorted even before the WebView reports its CSS `frame` rect.
+   */
+  private fun updateSurfaceAspectLayoutParams(containerW: Int, containerH: Int) {
+    val sv = surfaceView ?: return
+    val lp = (sv.layoutParams as? FrameLayout.LayoutParams)
+      ?: FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER)
+    val picW = lastPictureWidth
+    val picH = lastPictureHeight
+    val targetW: Int
+    val targetH: Int
+    if (containerW > 0 && containerH > 0 && picW > 0 && picH > 0) {
+      val containerAspect = containerW.toDouble() / containerH.toDouble()
+      val pictureAspect = picW.toDouble() / picH.toDouble()
+      if (pictureAspect > containerAspect) {
+        targetW = containerW
+        targetH = (containerW.toDouble() / pictureAspect).roundToInt().coerceIn(1, containerH)
+      } else {
+        targetH = containerH
+        targetW = (containerH.toDouble() * pictureAspect).roundToInt().coerceIn(1, containerW)
+      }
+    } else {
+      targetW = LayoutParams.MATCH_PARENT
+      targetH = LayoutParams.MATCH_PARENT
+    }
+    if (lp.width != targetW || lp.height != targetH || lp.gravity != Gravity.CENTER) {
+      lp.width = targetW
+      lp.height = targetH
+      lp.gravity = Gravity.CENTER
+      sv.layoutParams = lp
+    }
+  }
+
   private fun updateReceiverRate() {
     if (connection == null || !supportsConfiguration) {
       disconnect()
       connect()
       return
-    }
-    if (active && applicationActive) {
-      renderer?.disableFpsReduction()
     }
     controlsSession(JSONObject().put("maxFps", receiverRate()))
   }
@@ -413,70 +452,79 @@ class LinkScreenView(
     }
     paused = false
     deferredFailure = null
-    val sharedEgl = eglBase ?: EglBase.create().also { eglBase = it }
-    val surfaceRenderer = SurfaceViewRenderer(context)
-    renderer = surfaceRenderer
     firstFrameSeen = false
     lastPictureWidth = 0
     lastPictureHeight = 0
     reportedPictureWidth = 0
     reportedPictureHeight = 0
 
-    surfaceRenderer.setZOrderMediaOverlay(false)
-    surfaceRenderer.setZOrderOnTop(false)
-    surfaceRenderer.setEnableHardwareScaler(true)
-    surfaceRenderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-
     val rate = receiverRate()
     val conn = ScreenConnectionAndroid.create(
       context = context,
       url = url,
       maxFps = rate,
-      eglContext = sharedEgl.eglBaseContext,
-      renderer = surfaceRenderer,
       audio = audio,
     )
     if (conn == null) {
-      renderer = null
       onState(mapOf("state" to "failed", "message" to "屏幕地址无效，请重新连接"))
       return
     }
     connection = conn
 
-    surfaceRenderer.init(
-      sharedEgl.eglBaseContext,
-      object : RendererCommon.RendererEvents {
-        override fun onFirstFrameRendered() {
-          mainHandler.post {
-            if (disposed || connection !== conn) return@post
-            firstFrameSeen = true
-            conn.pictureArrived()
-            maybeNotifyPicture(conn)
-          }
-        }
+    val sv = SurfaceView(context)
+    sv.setZOrderMediaOverlay(false)
+    sv.setZOrderOnTop(false)
+    surfaceView = sv
 
-        override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) {
-          val rotated = rotation == 90 || rotation == 270
-          val w = if (rotated) videoHeight else videoWidth
-          val h = if (rotated) videoWidth else videoHeight
-          mainHandler.post {
-            if (disposed || connection !== conn || w <= 0 || h <= 0) return@post
-            lastPictureWidth = w
-            lastPictureHeight = h
-            maybeNotifyPicture(conn)
-          }
+    val cb = object : SurfaceHolder.Callback {
+      override fun surfaceCreated(holder: SurfaceHolder) {
+        if (!disposed && connection === conn) {
+          conn.attachSurface(holder.surface)
         }
-      },
-    )
+      }
+
+      override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (!disposed && connection === conn) {
+          conn.attachSurface(holder.surface)
+        }
+      }
+
+      override fun surfaceDestroyed(holder: SurfaceHolder) {
+        // Synchronously detach Surface before returning so MediaCodec never writes to a dead BufferQueue.
+        conn.detachSurface()
+      }
+    }
+    surfaceCallback = cb
+    sv.holder.addCallback(cb)
 
     val surfaceVisibility = if (active) View.VISIBLE else View.GONE
     rendererContainer.visibility = surfaceVisibility
-    surfaceRenderer.visibility = surfaceVisibility
+    sv.visibility = surfaceVisibility
     rendererContainer.removeAllViews()
     rendererContainer.addView(
-      surfaceRenderer,
-      FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
+      sv,
+      FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER),
     )
+
+    val existingSurface = sv.holder.surface
+    if (existingSurface != null && existingSurface.isValid) {
+      conn.attachSurface(existingSurface)
+    }
+
+    conn.onPictureRendered = { w, h ->
+      mainHandler.post {
+        if (disposed || connection !== conn || w <= 0 || h <= 0) return@post
+        val sizeChanged = lastPictureWidth != w || lastPictureHeight != h
+        firstFrameSeen = true
+        lastPictureWidth = w
+        lastPictureHeight = h
+        conn.pictureArrived()
+        if (sizeChanged) {
+          requestLayout()
+        }
+        maybeNotifyPicture(conn)
+      }
+    }
 
     conn.onReceiving = {
       mainHandler.post {
@@ -601,6 +649,14 @@ class LinkScreenView(
   private fun disconnect() {
     paused = false
     deferredFailure = null
+    val sv = surfaceView
+    val cb = surfaceCallback
+    if (sv != null && cb != null) {
+      runCatching { sv.holder.removeCallback(cb) }
+    }
+    surfaceCallback = null
+    // Detach Surface synchronously before removing SurfaceView or stopping the connection.
+    connection?.detachSurface()
     connection?.stop()
     connection = null
     supportsConfiguration = false
@@ -617,9 +673,7 @@ class LinkScreenView(
     pendingMessages.clear()
     latestStats = null
     rendererContainer.removeAllViews()
-    runCatching { renderer?.clearImage() }
-    runCatching { renderer?.release() }
-    renderer = null
+    surfaceView = null
   }
 
   private fun handleControlMessage(message: JSONObject) {
@@ -659,8 +713,8 @@ class LinkScreenView(
         if (!active || !applicationActive) return
         val input = message.optJSONObject("message") ?: return
         val kind = input.optString("t")
-        if (kind !in listOf("move", "scroll", "down", "up", "key", "text", "prompt")) return
-        val replaceable = message.optBoolean("replaceable", false) && kind in listOf("move", "scroll")
+        if (kind !in ALLOWED_INPUT_KINDS) return
+        val replaceable = message.optBoolean("replaceable", false) && (kind == "move" || kind == "scroll")
         connection?.input(input, replaceable)
       }
       "signal" -> {
@@ -681,6 +735,7 @@ class LinkScreenView(
           "prompt" -> if (active && applicationActive) connection?.input(signal, replaceable = false)
           "activity" -> if (active && applicationActive) connection?.activity()
           "clipboard.read", "clipboard.write" -> if (active && applicationActive) connection?.clipboard(signal)
+          "screen.privacy" -> if (active && applicationActive) connection?.privacy(signal)
         }
       }
       "stats" -> connection?.requestStats()
@@ -806,6 +861,18 @@ class LinkScreenView(
     private const val BRIDGE_NAME = "linkshellAndroidScreen"
     private const val SCREEN_TAKEN_MESSAGE = "屏幕画面被另一台设备接手了"
     private const val SCREEN_IDLE_MESSAGE = "长时间没有操作，画面已断开"
+    private val ALLOWED_INPUT_KINDS = setOf(
+      "move",
+      "scroll",
+      "down",
+      "up",
+      "key",
+      "keydown",
+      "keyup",
+      "text",
+      "prompt",
+      "releaseAll",
+    )
 
     private const val SHIM_SCRIPT = """
       (function() {

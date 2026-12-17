@@ -11,22 +11,14 @@ android {
   defaultConfig {
     versionCode 1
     versionName "1.0.0"
-  }
-}
-
-repositories {
-  maven {
-    url "https://github.com/jitsi/jitsi-maven-repository/raw/master/releases"
+    consumerProguardFiles "consumer-rules.pro"
   }
 }
 
 dependencies {
-  if (rootProject.findProject(':react-native-webrtc') != null) {
-    implementation project(':react-native-webrtc')
-  } else {
-    implementation 'org.jitsi:webrtc:124.+'
-  }
   implementation 'com.squareup.okhttp3:okhttp:4.9.2'
   def webkitVersion = rootProject.ext.has('webkitVersion') ? rootProject.ext.get('webkitVersion') : '1.12.1'
   implementation "androidx.webkit:webkit:${webkitVersion}"
+  testImplementation 'junit:junit:4.13.2'
+  testImplementation 'org.json:json:20180813'
 }

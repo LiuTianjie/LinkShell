@@ -1,11 +1,9 @@
 package expo.modules.linkscreen
 
 import android.content.Context
-import android.media.MediaCodecInfo
-import android.media.MediaCodecList
 import android.net.Uri
-import android.os.Build
 import android.os.SystemClock
+import android.view.Surface
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -14,27 +12,13 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
-import org.webrtc.DataChannel
-import org.webrtc.DefaultVideoDecoderFactory
-import org.webrtc.EglBase
-import org.webrtc.IceCandidate
-import org.webrtc.MediaConstraints
-import org.webrtc.MediaStream
-import org.webrtc.MediaStreamTrack
-import org.webrtc.PeerConnection
-import org.webrtc.PeerConnectionFactory
-import org.webrtc.RtpReceiver
-import org.webrtc.RtpTransceiver
-import org.webrtc.SdpObserver
-import org.webrtc.SessionDescription
-import org.webrtc.SurfaceViewRenderer
-import org.webrtc.VideoTrack
-import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.round
 
 internal sealed class ScreenConfigurationAction {
   object Ignored : ScreenConfigurationAction()
@@ -226,7 +210,7 @@ internal class ScreenSessionStateAndroid {
       val value = obj.opt(key)
       if (value is Boolean || value !is Number) return null
       val d = value.toDouble()
-      if (!d.isFinite() || d % 1.0 != 0.0 || kotlin.math.abs(d) > 9_007_199_254_740_991.0) return null
+      if (!d.isFinite() || d % 1.0 != 0.0 || abs(d) > 9_007_199_254_740_991.0) return null
       return d.toInt()
     }
 
@@ -238,27 +222,40 @@ internal class ScreenSessionStateAndroid {
 }
 
 /**
- * Owns WebSocket signaling, WebRTC PeerConnection decode into `SurfaceViewRenderer`, reliable/pointer
- * DataChannels, and the binary `"audio"` DataChannel feeding `ScreenAudioPlayerAndroid`.
+ * Owns WebSocket signaling (`?video=1&transport=native&turn=1&...`), Rust encrypted UDP transport
+ * (`NativeTransportAndroid` with Dual-STUN/Global-IPv6/RFC5766-TURN + trickle `native.candidate`
+ * + `native.path`), zero-copy `MediaCodec` video decoding (`NativeVideoDecoderAndroid`), compact
+ * binary input, and full-duplex audio/mic streaming (`ScreenAudioPlayerAndroid` +
+ * `ScreenMicCapturerAndroid`) with zero WebRTC dependencies.
  */
 internal class ScreenConnectionAndroid private constructor(
   private val appContext: Context,
   private val wsUrl: String,
   private var maxFps: Int,
   private val diagnosticsEnabled: Boolean,
-  private val smooth: Boolean,
-  private val eglContext: EglBase.Context,
-  private val renderer: SurfaceViewRenderer,
   initialAudio: Boolean,
-) : PeerConnection.Observer {
+) : NativeTransportListener {
 
   companion object {
     private const val PATIENCE_SECONDS = 25L
-    private const val MAX_ICE_CANDIDATES = 256
-    private const val PLAYOUT_DELAY_URI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
-    private val STRIPPED_QUERY_KEYS = setOf("video", "maxFps", "diagnostics", "codec", "turn", "audio")
+    private const val MAX_QUEUED_CANDIDATES = 64
+    private const val MAX_CANDIDATE_JSON_BYTES = 8_192
+    private const val MAX_CONTROL_JSON_BYTES = 256_000
+    private const val SCROLL_COALESCE_MS = 4L
+    private const val CURSOR_ECHO_SUPPRESS_MS = 250L
+    private const val HANDSHAKE_TIMEOUT_DIRECT_MS = 2_500
+    private const val HANDSHAKE_TIMEOUT_TURN_MS = 6_000
+    private val STRIPPED_QUERY_KEYS = setOf(
+      "video",
+      "transport",
+      "maxFps",
+      "diagnostics",
+      "codec",
+      "chroma",
+      "turn",
+      "audio",
+    )
 
-    private val webrtcInitialized = AtomicBoolean(false)
     private val sharedHttpClient: OkHttpClient by lazy {
       OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -266,86 +263,16 @@ internal class ScreenConnectionAndroid private constructor(
         .build()
     }
 
-    private fun ensureWebRtcInitialized(context: Context) {
-      if (webrtcInitialized.compareAndSet(false, true)) {
-        PeerConnectionFactory.initialize(
-          PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
-            .createInitializationOptions()
-        )
-      }
-    }
-
-    private fun hasHardwareHevcDecoder(context: Context, eglContext: EglBase.Context): Boolean {
-      return runCatching {
-        ensureWebRtcInitialized(context)
-        val webrtcSupportsHevc = DefaultVideoDecoderFactory(eglContext).supportedCodecs.any {
-          it.name.equals("H265", ignoreCase = true) || it.name.equals("HEVC", ignoreCase = true)
-        }
-        if (!webrtcSupportsHevc) return@runCatching false
-        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-        list.codecInfos.any { info ->
-          if (info.isEncoder) return@any false
-          if (!info.supportedTypes.any { it.equals("video/hevc", ignoreCase = true) }) return@any false
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            info.isHardwareAccelerated
-          } else {
-            !info.name.startsWith("OMX.google.", ignoreCase = true) &&
-              !info.name.startsWith("c2.android.", ignoreCase = true)
-          }
-        }
-      }.getOrDefault(false)
-    }
-
-    /** Strips FlexFEC-03 (and playout-delay when smooth pacing is selected) from remote video offers. */
-    private fun filterOfferSdp(sdp: String, stripPlayoutDelay: Boolean): String {
-      val lines = sdp.split("\r\n")
-      val flexFecPts = HashSet<String>()
-      val rtpmapRegex = Regex("^a=rtpmap:(\\d+)\\s+flexfec-03/", RegexOption.IGNORE_CASE)
-      for (line in lines) {
-        rtpmapRegex.find(line)?.groupValues?.getOrNull(1)?.let { flexFecPts.add(it) }
-      }
-      val out = ArrayList<String>(lines.size)
-      var inVideo = false
-      for (line in lines) {
-        if (line.startsWith("m=")) {
-          inVideo = line.startsWith("m=video ")
-          if (inVideo && flexFecPts.isNotEmpty()) {
-            val parts = line.split(" ")
-            if (parts.size > 3) {
-              val kept = parts.subList(0, 3) + parts.subList(3, parts.size).filter { it !in flexFecPts }
-              out.add(kept.joinToString(" "))
-              continue
-            }
-          }
-        }
-        if (inVideo) {
-          if (stripPlayoutDelay && line.contains(PLAYOUT_DELAY_URI)) continue
-          if (flexFecPts.isNotEmpty()) {
-            if (line.startsWith("a=ssrc-group:FEC-FR ")) continue
-            val isFlexLine = flexFecPts.any { pt ->
-              line.startsWith("a=rtpmap:$pt ") || line.startsWith("a=fmtp:$pt ") || line.startsWith("a=rtcp-fb:$pt ")
-            }
-            if (isFlexLine) continue
-          }
-        }
-        out.add(line)
-      }
-      return out.joinToString("\r\n")
-    }
-
     fun create(
       context: Context,
       url: String,
       maxFps: Int,
-      eglContext: EglBase.Context,
-      renderer: SurfaceViewRenderer,
       audio: Boolean = false,
     ): ScreenConnectionAndroid? {
       val parsed = runCatching { Uri.parse(url) }.getOrNull() ?: return null
       if (parsed.scheme != "http" || parsed.host != "127.0.0.1" || parsed.port <= 0) return null
 
       val diagnostics = parsed.getQueryParameter("diagnostics") == "1"
-      val smooth = parsed.getQueryParameter("pacing") == "smooth"
       val builder = Uri.Builder()
         .scheme("ws")
         .encodedAuthority("127.0.0.1:${parsed.port}")
@@ -358,11 +285,13 @@ internal class ScreenConnectionAndroid private constructor(
         }
       }
       builder.appendQueryParameter("video", "1")
+      builder.appendQueryParameter("transport", "native")
+      builder.appendQueryParameter("turn", "1")
       builder.appendQueryParameter("maxFps", maxFps.toString())
       builder.appendQueryParameter("diagnostics", if (diagnostics) "1" else "0")
       builder.appendQueryParameter("audio", if (audio) "1" else "0")
-      builder.appendQueryParameter("turn", "1")
-      if (hasHardwareHevcDecoder(context.applicationContext, eglContext)) {
+      builder.appendQueryParameter("chroma", "auto")
+      if (NativeVideoDecoderAndroid.hasHardwareHevcDecoder()) {
         builder.appendQueryParameter("codec", "hevc")
       }
 
@@ -371,9 +300,6 @@ internal class ScreenConnectionAndroid private constructor(
         wsUrl = builder.build().toString(),
         maxFps = maxFps,
         diagnosticsEnabled = diagnostics,
-        smooth = smooth,
-        eglContext = eglContext,
-        renderer = renderer,
         initialAudio = audio,
       )
     }
@@ -383,6 +309,7 @@ internal class ScreenConnectionAndroid private constructor(
   var onReceiving: (() -> Unit)? = null
   var onFailure: ((String) -> Unit)? = null
   var onStats: ((JSONObject) -> Unit)? = null
+  var onPictureRendered: ((Int, Int) -> Unit)? = null
   var onAudioAvailable: ((Boolean) -> Unit)? = null
   var onMicAvailable: ((Boolean) -> Unit)? = null
   var onMicStatus: ((JSONObject) -> Unit)? = null
@@ -413,18 +340,51 @@ internal class ScreenConnectionAndroid private constructor(
   )
   private val session = ScreenSessionStateAndroid()
 
+  @Volatile private var activeTransport: NativeTransportAndroid? = null
+  @Volatile private var sessionActiveVolatile: Boolean = true
+  @Volatile private var audioEnabledVolatile: Boolean = initialAudio
+
+  private val videoDecoder = NativeVideoDecoderAndroid(
+    maxFps = maxFps,
+    onDecodeFeedback = { frameId, ltrToken, decodeOk ->
+      activeTransport?.notifyFrameDecodedStatus(frameId, ltrToken, decodeOk)
+    },
+    onFrameRendered = { w, h, codec ->
+      lastDecodedWidth = w
+      lastDecodedHeight = h
+      lastDecodedCodec = codec
+      onPictureRendered?.invoke(w, h)
+    },
+    onTerminalFailure = { reason ->
+      post {
+        if (!closed) {
+          fail(reason)
+        }
+      }
+    },
+  )
+
   private var webSocket: WebSocket? = null
-  private var factory: PeerConnectionFactory? = null
-  private var peer: PeerConnection? = null
-  private var videoTrack: VideoTrack? = null
+  private var transport: NativeTransportAndroid? = null
   private var monitorFuture: ScheduledFuture<*>? = null
+  private var scrollFlushFuture: ScheduledFuture<*>? = null
 
-  private val channels = HashMap<String, DataChannel>()
-  private val pendingCandidates = ArrayList<IceCandidate>()
+  private val pendingRemoteCandidates = ArrayList<String>()
+  private val pendingLocalCandidates = ArrayList<String>()
+  private var configuredTurnServersJson: String? = null
+  private var configuredHasTurnRelay: Boolean = false
+  private var configuredStunServersCsv: String? = null
+  private var configuredRelayKbps: Int = 0
+  private var answerSent = false
+  private var transportConnected = false
+  private var lastTransportState = NativeTransportState.IDLE
+  private var lastReportedLocalRelayed: Boolean? = null
+  private var remoteRelayed = false
+  private var lastIsLan = false
+  private var lastRttUs = 0L
 
-  private var closed = false
+  @Volatile private var closed = false
   private var ready = false
-  private var diagnosing = false
   private var trusted = false
   private var controlRequested = false
   private var controlMessage = JSONObject().put("t", "control")
@@ -440,12 +400,29 @@ internal class ScreenConnectionAndroid private constructor(
   private var micAvailable = false
   private var micSyncPending = false
   private var micHostInstalled = false
+
+  // Pointer & continuous scroll state (mirrors macOS NativeDirectReceiver)
+  private var lastPointerX = 0.5
+  private var lastPointerY = 0.5
+  private var hasLastPointer = false
+  private var lastLocalMoveAtMs = -10_000L
+  private var lastCursorSeq = 0L
+  private var scrollAccumDx = 0.0
+  private var scrollAccumDy = 0.0
+  private var scrollAccumMods = 0
+  private var scrollAccumGen = 0
+  private var lastScrollSentAtMs = -10_000L
+
+  // Telemetry counters
   private var startedAtMs = 0L
   private var disconnectedAtMs: Long? = null
   private var previousStatsAtMs = 0L
-  private var statsPending = false
+  private var previousStatsBytes = 0L
+  private var previousDecodedFrames = 0L
+  @Volatile private var lastDecodedWidth = 0
+  @Volatile private var lastDecodedHeight = 0
+  @Volatile private var lastDecodedCodec = NativeVideoCodec.H264
   private var senderStats: JSONObject? = null
-  private var eventNumber = 0L
 
   private fun post(block: () -> Unit) {
     if (executor.isShutdown) return
@@ -464,10 +441,24 @@ internal class ScreenConnectionAndroid private constructor(
     }
   }
 
+  fun attachSurface(surface: Surface?) {
+    if (closed) return
+    videoDecoder.attachSurface(surface)
+    post {
+      if (!closed && transportConnected && surface != null && surface.isValid) {
+        transport?.resetRecovery()
+      }
+    }
+  }
+
+  fun detachSurface() {
+    // Synchronous teardown guarantees MediaCodec releases the Surface before surfaceDestroyed returns.
+    videoDecoder.detachSurface()
+  }
+
   fun start() {
     post {
       if (closed || webSocket != null) return@post
-      ensureWebRtcInitialized(appContext)
       startedAtMs = SystemClock.elapsedRealtime()
       previousStatsAtMs = startedAtMs
       monitorFuture = runCatching {
@@ -559,6 +550,7 @@ internal class ScreenConnectionAndroid private constructor(
       if (closed) return@post
       val changed = audioEnabled != enabled
       audioEnabled = enabled
+      audioEnabledVolatile = enabled
       audioPlayer.setMuted(!(enabled && session.active))
       if (ready) {
         if (changed || audioSyncPending) {
@@ -604,11 +596,8 @@ internal class ScreenConnectionAndroid private constructor(
 
   private fun sendMicPacket(bytes: ByteArray) {
     post {
-      if (closed || !session.active || !micEnabled) return@post
-      val channel = channels["mic"] ?: return@post
-      if (channel.state() != DataChannel.State.OPEN) return@post
-      if (channel.bufferedAmount() > 65_536L) return@post
-      channel.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true))
+      if (closed || !session.active || !micEnabled || !transportConnected) return@post
+      transport?.sendAudio(isMic = true, data = bytes)
     }
   }
 
@@ -616,6 +605,8 @@ internal class ScreenConnectionAndroid private constructor(
     post {
       if (closed || session.active == active) return@post
       session.setActive(active)
+      sessionActiveVolatile = active
+      videoDecoder.setPaused(!active)
       audioPlayer.setMuted(!(active && audioEnabled))
       if (!active && micEnabled) {
         micEnabled = false
@@ -628,6 +619,8 @@ internal class ScreenConnectionAndroid private constructor(
         }
       }
       if (!active) {
+        resetScrollAccumulator()
+        sendReleaseAll()
         trusted = false
         controlRequested = false
         if (session.supportsPause) {
@@ -635,19 +628,20 @@ internal class ScreenConnectionAndroid private constructor(
         }
       } else {
         startedAtMs = SystemClock.elapsedRealtime()
-        when (peer?.iceConnectionState()) {
-          PeerConnection.IceConnectionState.FAILED,
-          PeerConnection.IceConnectionState.CLOSED -> {
+        when (lastTransportState) {
+          NativeTransportState.FAILED -> {
             fail("视频直连已中断，请重新连接")
             return@post
           }
-          PeerConnection.IceConnectionState.DISCONNECTED -> {
+          NativeTransportState.DISCONNECTED -> {
             disconnectedAtMs = SystemClock.elapsedRealtime()
           }
           else -> {
             disconnectedAtMs = null
           }
         }
+        transport?.resetRecovery()
+        videoDecoder.markNeedsRecovery()
         flushConfiguration()
       }
     }
@@ -665,6 +659,11 @@ internal class ScreenConnectionAndroid private constructor(
         }
         is ScreenConfigurationAction.Send -> {
           this.maxFps = action.payload.optInt("maxFps", maxFps)
+          resetScrollAccumulator()
+          hasLastPointer = false
+          sendReleaseAll()
+          transport?.resetRecovery()
+          videoDecoder.requestReset()
           pendingConfiguration = action.payload
           flushConfiguration()
         }
@@ -689,6 +688,15 @@ internal class ScreenConnectionAndroid private constructor(
     }
   }
 
+  fun privacy(message: JSONObject) {
+    post {
+      if (closed || !ready || !session.active) return@post
+      if (message.optString("t") == "screen.privacy") {
+        signal(message)
+      }
+    }
+  }
+
   fun requestControl(message: JSONObject) {
     post {
       if (closed || !session.active || message.optString("t") != "control") return@post
@@ -708,24 +716,186 @@ internal class ScreenConnectionAndroid private constructor(
   fun input(message: JSONObject, replaceable: Boolean) {
     post {
       if (closed || !session.acceptsInput(message)) return@post
-      if (!trusted && message.optString("t") != "prompt") return@post
-      val channel = channels[if (replaceable) "pointer" else "input"] ?: return@post
-      if (channel.state() != DataChannel.State.OPEN) return@post
-      val limit = if (replaceable) 16_384L else 262_144L
-      if (channel.bufferedAmount() > limit) {
-        if (!replaceable) fail("控制连接拥堵，请重新连接")
+      val kind = message.optString("t")
+      // Host handles Accessibility permission prompts over signaling WS even before `trusted == true`.
+      if (kind == "prompt") {
+        if (ready) signal(message)
         return@post
       }
-      eventNumber += 1L
-      val event = JSONObject(message.toString())
-      event.put("i", eventNumber)
-      val payload = event.toString().toByteArray(Charsets.UTF_8)
-      if (payload.size > 64_000) return@post
-      val buffer = DataChannel.Buffer(ByteBuffer.wrap(payload), false)
-      if (!channel.send(buffer) && !replaceable) {
-        fail("控制连接已中断，请重新连接")
+      if (!trusted || !transportConnected) return@post
+      val tr = transport ?: return@post
+      val generation = session.currentGeneration
+        ?: ScreenSessionStateAndroid.jsonInt(message, "screenGeneration")
+        ?: 0
+
+      if (kind == "move") {
+        val x = message.optDouble("x", Double.NaN)
+        val y = message.optDouble("y", Double.NaN)
+        if (!x.isFinite() || !y.isFinite()) return@post
+        sendPointerWithPendingScroll(tr, generation, x, y, replaceable)
+        return@post
+      }
+
+      if (kind == "scroll" && replaceable) {
+        val dx = message.optDouble("dx", Double.NaN)
+        val dy = message.optDouble("dy", Double.NaN)
+        if (dx.isFinite() && dy.isFinite()) {
+          val x = message.optDouble("x", Double.NaN)
+          val y = message.optDouble("y", Double.NaN)
+          if (x.isFinite() && y.isFinite()) {
+            lastPointerX = x
+            lastPointerY = y
+            hasLastPointer = true
+          }
+          if (hasLastPointer) {
+            val mods = NativeCompactInputAndroid.encodeModifiers(message.optJSONArray("m"))
+            enqueueContinuousScroll(tr, generation, dx, dy, mods)
+            return@post
+          }
+          // Fall through to reliable LS_INPUT_SCROLL if no pointer coordinate is known yet.
+        }
+      }
+
+      // Preserve strict ordering: flush any buffered continuous scroll before reliable input.
+      flushAccumulatedScroll(tr)
+      if (kind == "scroll") {
+        val phase = ScreenSessionStateAndroid.jsonInt(message, "p") ?: 0
+        val momentum = ScreenSessionStateAndroid.jsonInt(message, "mp") ?: 0
+        if (phase == 4 || phase == 8 || momentum == 3) {
+          resetScrollAccumulator()
+        }
+      } else if (kind == "releaseAll") {
+        resetScrollAccumulator()
+      }
+
+      var outgoing = message
+      if (kind == "down" || kind == "up") {
+        val x = message.optDouble("x", Double.NaN)
+        val y = message.optDouble("y", Double.NaN)
+        if (x.isFinite() && y.isFinite()) {
+          lastPointerX = x
+          lastPointerY = y
+          hasLastPointer = true
+        } else if (hasLastPointer) {
+          outgoing = JSONObject(message.toString()).apply {
+            put("x", lastPointerX)
+            put("y", lastPointerY)
+          }
+        }
+      }
+
+      val frames = NativeCompactInputAndroid.packReliable(outgoing)
+      for ((inputKind, payload) in frames) {
+        tr.sendInput(generation, inputKind, payload)
       }
     }
+  }
+
+  private fun sendPointerWithPendingScroll(
+    tr: NativeTransportAndroid,
+    generation: Int,
+    x: Double,
+    y: Double,
+    replaceable: Boolean,
+  ) {
+    val nowMs = SystemClock.elapsedRealtime()
+    lastLocalMoveAtMs = nowMs
+    lastPointerX = x
+    lastPointerY = y
+    hasLastPointer = true
+
+    val dxi = NativeCompactInputAndroid.encodeScrollDelta(scrollAccumDx)
+    val dyi = NativeCompactInputAndroid.encodeScrollDelta(scrollAccumDy)
+    var mods = 0
+    if (dxi.toInt() != 0 || dyi.toInt() != 0) {
+      scrollAccumDx -= dxi.toDouble() / 10.0
+      scrollAccumDy -= dyi.toDouble() / 10.0
+      mods = scrollAccumMods
+      lastScrollSentAtMs = nowMs
+      scrollFlushFuture?.cancel(false)
+      scrollFlushFuture = null
+    }
+
+    tr.sendPointer(
+      generation = generation,
+      xNorm = x,
+      yNorm = y,
+      buttonsMask = 0,
+      modsMask = mods,
+      scrollDx = dxi,
+      scrollDy = dyi,
+      replaceable = replaceable,
+    )
+  }
+
+  private fun enqueueContinuousScroll(
+    tr: NativeTransportAndroid,
+    generation: Int,
+    dx: Double,
+    dy: Double,
+    mods: Int,
+  ) {
+    if (
+      (mods != scrollAccumMods || generation != scrollAccumGen) &&
+      (NativeCompactInputAndroid.encodeScrollDelta(scrollAccumDx).toInt() != 0 ||
+        NativeCompactInputAndroid.encodeScrollDelta(scrollAccumDy).toInt() != 0)
+    ) {
+      flushAccumulatedScroll(tr)
+    }
+    scrollAccumMods = mods
+    scrollAccumGen = generation
+    scrollAccumDx += dx
+    scrollAccumDy += dy
+
+    val nowMs = SystemClock.elapsedRealtime()
+    if (nowMs - lastScrollSentAtMs >= SCROLL_COALESCE_MS) {
+      flushAccumulatedScroll(tr)
+      return
+    }
+    if (scrollFlushFuture != null) return
+    val delayMs = max(1L, SCROLL_COALESCE_MS - (nowMs - lastScrollSentAtMs))
+    scrollFlushFuture = postDelayed(delayMs) {
+      scrollFlushFuture = null
+      if (closed || !trusted || !transportConnected) return@postDelayed
+      val current = transport ?: return@postDelayed
+      flushAccumulatedScroll(current)
+    }
+  }
+
+  private fun flushAccumulatedScroll(tr: NativeTransportAndroid) {
+    scrollFlushFuture?.cancel(false)
+    scrollFlushFuture = null
+    val dxi = NativeCompactInputAndroid.encodeScrollDelta(scrollAccumDx)
+    val dyi = NativeCompactInputAndroid.encodeScrollDelta(scrollAccumDy)
+    if (dxi.toInt() == 0 && dyi.toInt() == 0) return
+    scrollAccumDx -= dxi.toDouble() / 10.0
+    scrollAccumDy -= dyi.toDouble() / 10.0
+    lastScrollSentAtMs = SystemClock.elapsedRealtime()
+    tr.sendPointer(
+      generation = scrollAccumGen,
+      xNorm = lastPointerX,
+      yNorm = lastPointerY,
+      buttonsMask = 0,
+      modsMask = scrollAccumMods,
+      scrollDx = dxi,
+      scrollDy = dyi,
+      replaceable = true,
+    )
+  }
+
+  private fun resetScrollAccumulator() {
+    scrollFlushFuture?.cancel(false)
+    scrollFlushFuture = null
+    scrollAccumDx = 0.0
+    scrollAccumDy = 0.0
+    scrollAccumMods = 0
+  }
+
+  private fun sendReleaseAll() {
+    val tr = transport ?: return
+    if (!transportConnected) return
+    val gen = session.currentGeneration ?: 0
+    tr.sendInput(gen, NativeInputKind.RELEASE_ALL, null)
   }
 
   private fun flushConfiguration() {
@@ -756,7 +926,12 @@ internal class ScreenConnectionAndroid private constructor(
       onMessage?.invoke(JSONObject().put("session", state))
     }
     message.optJSONObject("control")?.let { state ->
+      val wasTrusted = trusted
       trusted = state.optBoolean("available", false) && state.optBoolean("trusted", false)
+      if (wasTrusted && !trusted) {
+        resetScrollAccumulator()
+        sendReleaseAll()
+      }
       onMessage?.invoke(JSONObject().put("control", state))
     }
     message.optJSONObject("clipboard")?.let { clip ->
@@ -783,173 +958,159 @@ internal class ScreenConnectionAndroid private constructor(
       onMicStatus?.invoke(mic)
       onMessage?.invoke(JSONObject().put("mic", mic))
     }
-    val rtc = message.optJSONObject("rtc") ?: return
-    when (rtc.optString("t")) {
+
+    // Legacy non-native hosts ignore `transport=native` and emit `{ rtc: { t: "offer" } }` (or `off`).
+    // Fail cleanly so NativeScreenPane immediately falls back to WebView (`standard` -> `relay`).
+    val rtc = message.optJSONObject("rtc")
+    if (rtc != null) {
+      val rtcType = rtc.optString("t")
+      if (rtcType == "offer" || rtcType == "off") {
+        fail("当前电脑暂不支持原生视频")
+        return
+      }
+    }
+
+    val native = message.optJSONObject("native") ?: return
+    when (native.optString("t")) {
       "config" -> {
-        if (peer != null) return
-        val iceServers = parseIceServers(rtc.optJSONArray("iceServers"))
-        val configuration = PeerConnection.RTCConfiguration(iceServers).apply {
-          sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-          bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
-          rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
-          continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-          enableImplicitRollback = true
-        }
-        val pcFactory = PeerConnectionFactory.builder()
-          .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglContext))
-          .createPeerConnectionFactory()
-        factory = pcFactory
-        val created = pcFactory.createPeerConnection(configuration, this)
-        if (created == null) {
-          fail("原生视频连接无法启动")
-          return
-        }
-        peer = created
+        parseTurnConfig(native)
       }
       "offer" -> {
-        val currentPeer = peer ?: return
-        val sdp = rtc.optString("sdp")
-        if (sdp.isEmpty() || sdp.toByteArray(Charsets.UTF_8).size >= 128_000) {
-          fail("电脑返回了无效的视频协商信息")
-          return
-        }
-        val filteredSdp = filterOfferSdp(sdp, stripPlayoutDelay = smooth)
-        currentPeer.setRemoteDescription(
-          object : SdpObserverAdapter() {
-            override fun onSetSuccess() {
-              post {
-                if (closed || peer !== currentPeer) return@post
-                for (candidate in pendingCandidates) {
-                  currentPeer.addIceCandidate(candidate)
-                }
-                pendingCandidates.clear()
-                attachVideoTrack(currentPeer)
-                currentPeer.createAnswer(
-                  object : SdpObserverAdapter() {
-                    override fun onCreateSuccess(answer: SessionDescription) {
-                      post {
-                        if (closed || peer !== currentPeer) return@post
-                        currentPeer.setLocalDescription(
-                          object : SdpObserverAdapter() {
-                            override fun onSetSuccess() {
-                              post {
-                                if (closed || peer !== currentPeer) return@post
-                                attachVideoTrack(currentPeer)
-                                signal(JSONObject().put("t", "rtc.answer").put("sdp", answer.description))
-                              }
-                            }
-
-                            override fun onSetFailure(msg: String?) {
-                              post {
-                                if (closed || peer !== currentPeer) return@post
-                                fail("视频连接应答失败")
-                              }
-                            }
-                          },
-                          answer,
-                        )
-                      }
-                    }
-
-                    override fun onCreateFailure(msg: String?) {
-                      post {
-                        if (closed || peer !== currentPeer) return@post
-                        fail("无法应答电脑的视频连接")
-                      }
-                    }
-                  },
-                  MediaConstraints(),
-                )
-              }
-            }
-
-            override fun onSetFailure(msg: String?) {
-              post {
-                if (closed || peer !== currentPeer) return@post
-                fail("视频格式协商失败")
-              }
-            }
-          },
-          SessionDescription(SessionDescription.Type.OFFER, filteredSdp),
-        )
+        parseTurnConfig(native)
+        acceptNativeOffer(native)
       }
-      "ice" -> {
-        val line = rtc.optString("candidate")
-        if (line.isEmpty() || line.toByteArray(Charsets.UTF_8).size >= 8192) return
-        val sdpMid = rtc.optString("sdpMid").takeIf { rtc.has("sdpMid") && !rtc.isNull("sdpMid") }
-        val sdpMLineIndex = rtc.optInt("sdpMLineIndex", 0)
-        val candidate = IceCandidate(sdpMid, sdpMLineIndex, line)
-        val currentPeer = peer
-        if (currentPeer != null && currentPeer.remoteDescription != null) {
-          currentPeer.addIceCandidate(candidate)
-        } else if (pendingCandidates.size < MAX_ICE_CANDIDATES) {
-          pendingCandidates.add(candidate)
+      "candidate" -> {
+        val candidate = native.optString("candidate")
+        if (candidate.isEmpty() || candidate.toByteArray(Charsets.UTF_8).size > MAX_CANDIDATE_JSON_BYTES) return
+        val current = transport
+        if (current != null) {
+          current.addRemoteCandidateJson(candidate)
+        } else if (pendingRemoteCandidates.size < MAX_QUEUED_CANDIDATES) {
+          pendingRemoteCandidates.add(candidate)
         }
       }
-      "stats" -> senderStats = rtc
-      "off" -> fail("当前网络无法建立视频直连")
+      "path" -> {
+        remoteRelayed = native.optBoolean("relayed", false)
+      }
+      "stats" -> {
+        senderStats = native
+      }
+      "off" -> {
+        fail("当前电脑暂不支持原生视频")
+      }
     }
   }
 
-  private fun parseIceServers(array: JSONArray?): List<PeerConnection.IceServer> {
-    if (array == null) return emptyList()
-    val servers = ArrayList<PeerConnection.IceServer>()
-    for (i in 0 until array.length()) {
-      val server = array.optJSONObject(i) ?: continue
-      val urls = ArrayList<String>()
-      val urlsArr = server.optJSONArray("urls")
-      if (urlsArr != null) {
-        for (j in 0 until urlsArr.length()) {
-          urlsArr.optString(j).takeIf { it.isNotEmpty() }?.let { urls.add(it) }
-        }
+  private fun parseTurnConfig(obj: JSONObject) {
+    val serversArr: JSONArray? = obj.optJSONArray("turnServers")
+      ?: if (obj.has("turnServers") && !obj.isNull("turnServers")) {
+        val rawStr = obj.optString("turnServers").trim()
+        if (rawStr.startsWith("[")) runCatching { JSONArray(rawStr) }.getOrNull() else null
       } else {
-        server.optString("urls").takeIf { it.isNotEmpty() }?.let { urls.add(it) }
-        server.optString("url").takeIf { it.isNotEmpty() }?.let { urls.add(it) }
+        null
       }
-      if (urls.isEmpty()) continue
-      val builder = PeerConnection.IceServer.builder(urls)
-      server.optString("username").takeIf { server.has("username") && !server.isNull("username") && it.isNotEmpty() }?.let {
-        builder.setUsername(it)
+    if (serversArr != null && serversArr.length() > 0) {
+      val inspected = NativeTransportAndroid.inspectIceServers(serversArr)
+      configuredTurnServersJson = inspected.turnServersJson
+      configuredHasTurnRelay = inspected.hasTurnRelay
+      if (inspected.stunServersCsv != null) {
+        configuredStunServersCsv = inspected.stunServersCsv
       }
-      server.optString("credential").takeIf { server.has("credential") && !server.isNull("credential") && it.isNotEmpty() }?.let {
-        builder.setPassword(it)
-      }
-      servers.add(builder.createIceServer())
     }
-    return servers
+    val kbps = ScreenSessionStateAndroid.jsonInt(obj, "relayKbps")
+    if (kbps != null && kbps > 0) {
+      configuredRelayKbps = kbps
+    }
   }
 
-  private fun attachVideoTrack(currentPeer: PeerConnection) {
-    val incoming = currentPeer.transceivers
-      .firstOrNull { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO }
-      ?.receiver
-      ?.track() as? VideoTrack
-      ?: return
-    if (incoming === videoTrack) return
-    videoTrack?.removeSink(renderer)
-    videoTrack = incoming
-    incoming.addSink(renderer)
+  private fun acceptNativeOffer(native: JSONObject) {
+    if (transport != null || closed) return
+    val offerJson = native.optString("offer")
+    if (offerJson.isEmpty() || offerJson.toByteArray(Charsets.UTF_8).size >= 128_000) {
+      fail("电脑返回了无效的视频协商信息")
+      return
+    }
+    if (!NativeTransportAndroid.isAvailable()) {
+      fail("当前设备缺少原生传输组件")
+      return
+    }
+
+    val localIps = NativeTransportAndroid.localCandidateIPs()
+    val hasTurn = configuredHasTurnRelay && !configuredTurnServersJson.isNullOrEmpty()
+    val cfg = NativeTransportConfig(
+      bindAddr = "0.0.0.0:0",
+      advertisedIps = localIps,
+      stunServers = configuredStunServersCsv,
+      turnServersJson = if (hasTurn) configuredTurnServersJson else null,
+      turnMaxKbps = if (hasTurn) configuredRelayKbps else 0,
+      handshakeTimeoutMs = if (hasTurn) HANDSHAKE_TIMEOUT_TURN_MS else HANDSHAKE_TIMEOUT_DIRECT_MS,
+      frameDeadlineMs = 150,
+      supportsHevc = NativeVideoDecoderAndroid.hasHardwareHevcDecoder(),
+      // Android hardware MediaCodec decoders are 4:2:0; advertise false so sender selects crisp hardware 4:2:0.
+      supportsYuv444 = false,
+      supportsLtr = true,
+    )
+
+    val created = NativeTransportAndroid.createReceiver(cfg, this)
+    if (created == null) {
+      fail("原生视频连接无法启动")
+      return
+    }
+
+    val answerJson = created.connectOfferJson(offerJson)
+    if (answerJson.isNullOrEmpty()) {
+      created.close()
+      fail("视频连接应答失败")
+      return
+    }
+
+    transport = created
+    activeTransport = created
+
+    // Emit native.answer strictly BEFORE any trickled local candidates so the host routes them cleanly.
+    signal(JSONObject().put("t", "native.answer").put("answer", answerJson))
+    answerSent = true
+
+    if (pendingLocalCandidates.isNotEmpty()) {
+      val localBuffered = ArrayList(pendingLocalCandidates)
+      pendingLocalCandidates.clear()
+      for (candidate in localBuffered) {
+        signal(JSONObject().put("t", "native.candidate").put("candidate", candidate))
+      }
+    }
+
+    if (pendingRemoteCandidates.isNotEmpty()) {
+      val remoteBuffered = ArrayList(pendingRemoteCandidates)
+      pendingRemoteCandidates.clear()
+      for (candidate in remoteBuffered) {
+        created.addRemoteCandidateJson(candidate)
+      }
+    }
   }
 
-  private fun updateAudioAvailabilityIfNeeded() {
-    val available = channels["audio"]?.state() == DataChannel.State.OPEN
-    if (available == audioAvailable) return
-    audioAvailable = available
-    onAudioAvailable?.invoke(available)
+  private fun maybeReportLocalRelayedPath(localRelayed: Boolean) {
+    if (closed || !ready) return
+    if (lastReportedLocalRelayed == localRelayed) return
+    lastReportedLocalRelayed = localRelayed
+    signal(JSONObject().put("t", "native.path").put("relayed", localRelayed))
   }
 
-  private fun updateMicAvailabilityIfNeeded() {
-    val available = channels["mic"]?.state() == DataChannel.State.OPEN
-    if (available == micAvailable) return
-    micAvailable = available
-    onMicAvailable?.invoke(available)
+  private fun updateMediaAvailability(available: Boolean) {
+    if (audioAvailable != available) {
+      audioAvailable = available
+      onAudioAvailable?.invoke(available)
+    }
+    if (micAvailable != available) {
+      micAvailable = available
+      onMicAvailable?.invoke(available)
+    }
   }
 
   private fun checkHealthAndStats(requested: Boolean) {
     if (closed) return
     val nowMs = SystemClock.elapsedRealtime()
     if (session.active && !receivedPicture && nowMs - startedAtMs > PATIENCE_SECONDS * 1000L) {
-      diagnoseThenFail("视频直连超时", "no picture within $PATIENCE_SECONDS s")
+      fail("视频直连超时")
       return
     }
     val disconnected = disconnectedAtMs
@@ -957,57 +1118,57 @@ internal class ScreenConnectionAndroid private constructor(
       fail("视频直连已中断，请重新连接")
       return
     }
-    val currentPeer = peer ?: return
-    if (!session.active || (!diagnosticsEnabled && !requested) || statsPending) return
+    val current = transport ?: return
+    val stats = current.getStats() ?: return
+
+    if (transportConnected) {
+      maybeReportLocalRelayedPath(stats.isRelayed)
+    }
+
+    if (!session.active || (!diagnosticsEnabled && !requested)) return
     val minIntervalMs = if (requested) 1_000L else 5_000L
     if (nowMs - previousStatsAtMs < minIntervalMs) return
-    statsPending = true
-    currentPeer.getStats { report ->
-      post {
-        if (closed || peer !== currentPeer) return@post
-        statsPending = false
-        previousStatsAtMs = nowMs
-        val stats = JSONObject().put("requestedFps", maxFps)
-        senderStats?.let { stats.put("sender", it) }
-        for (record in report.statsMap.values) {
-          if (record.type == "inbound-rtp") {
-            val kind = (record.members["kind"] ?: record.members["mediaType"]) as? String
-            if (kind == "video") {
-              (record.members["frameWidth"] as? Number)?.let { stats.put("width", it.toInt()) }
-              (record.members["frameHeight"] as? Number)?.let { stats.put("height", it.toInt()) }
-              (record.members["framesPerSecond"] as? Number)?.let { stats.put("decodedFps", it.toDouble()) }
-              (record.members["framesDropped"] as? Number)?.let { stats.put("framesDropped", it.toLong()) }
-              (record.members["packetsLost"] as? Number)?.let { stats.put("packetsLost", it.toLong()) }
-            }
-          } else if (record.type == "candidate-pair" && record.members["state"] == "succeeded") {
-            (record.members["currentRoundTripTime"] as? Number)?.let { stats.put("rttMs", it.toDouble() * 1000.0) }
-          }
-        }
-        onStats?.invoke(stats)
-      }
-    }
-  }
 
-  private fun diagnoseThenFail(message: String, reason: String) {
-    if (closed || diagnosing) return
-    val currentPeer = peer ?: run {
-      fail(message)
-      return
+    val dtSec = max(0.1, (nowMs - previousStatsAtMs).toDouble() / 1000.0)
+    previousStatsAtMs = nowMs
+
+    val deltaBytes = if (stats.bytesReceived >= previousStatsBytes) stats.bytesReceived - previousStatsBytes else 0L
+    previousStatsBytes = stats.bytesReceived
+    val bitrateMbps = round((deltaBytes.toDouble() * 8.0 / dtSec / 1_000_000.0) * 10.0) / 10.0
+
+    val totalDecoded = videoDecoder.decodedFramesTotal
+    val deltaFrames = if (totalDecoded >= previousDecodedFrames) totalDecoded - previousDecodedFrames else 0L
+    previousDecodedFrames = totalDecoded
+    val decodedFps = deltaFrames.toDouble() / dtSec
+
+    val effectiveRelayed = stats.isRelayed || remoteRelayed
+    val path = when {
+      effectiveRelayed -> "relay"
+      stats.isLan -> "lan"
+      else -> "direct"
     }
-    diagnosing = true
-    postDelayed(1_000L) { fail(message) }
-    currentPeer.getStats { report ->
-      post {
-        if (closed) return@post
-        signal(
-          JSONObject()
-            .put("t", "rtc.diagnosis")
-            .put("reason", reason)
-            .put("ice", "ice ${currentPeer.iceConnectionState()}/${currentPeer.iceGatheringState()} (${report.statsMap.size} records, android)")
-        )
-        postDelayed(300L) { fail(message) }
+
+    val payload = JSONObject().apply {
+      put("transport", "native-udp")
+      put("requestedFps", maxFps)
+      put("path", path)
+      put("relayed", effectiveRelayed)
+      put("rttMs", stats.rttUs.toDouble() / 1000.0)
+      put("decodedFps", decodedFps)
+      put("bitrateMbps", bitrateMbps)
+      put("codec", lastDecodedCodec.label)
+      put("fecRecovered", stats.fecRecoveredShards)
+      put("ltrRecoveries", stats.ltrRecoveries)
+      put("framesDropped", videoDecoder.decodeShedCount)
+      put("packetsLost", stats.nackRetransmits)
+      if (lastDecodedWidth > 0 && lastDecodedHeight > 0) {
+        put("width", lastDecodedWidth)
+        put("height", lastDecodedHeight)
       }
+      current.activePeerAddr()?.let { put("peer", it) }
+      senderStats?.let { put("sender", it) }
     }
+    onStats?.invoke(payload)
   }
 
   private fun fail(message: String) {
@@ -1019,147 +1180,113 @@ internal class ScreenConnectionAndroid private constructor(
   private fun close() {
     if (closed) return
     closed = true
+    transportConnected = false
+    answerSent = false
+    lastReportedLocalRelayed = null
+    remoteRelayed = false
     audioAvailable = false
     micAvailable = false
     micEnabled = false
     micTalking = false
-    micCapturer.stop()
-    audioPlayer.stop()
+    resetScrollAccumulator()
     monitorFuture?.cancel(false)
     monitorFuture = null
-    runCatching { videoTrack?.removeSink(renderer) }
-    videoTrack = null
-    for (channel in channels.values) {
-      runCatching { channel.unregisterObserver() }
-    }
-    channels.clear()
-    runCatching { peer?.close() }
-    runCatching { peer?.dispose() }
-    peer = null
-    runCatching { factory?.dispose() }
-    factory = null
-    pendingCandidates.clear()
+    micCapturer.stop()
+    audioPlayer.stop()
+
+    // Stop Rust UDP I/O thread strictly BEFORE stopping videoDecoder so no further callbacks enter.
+    val tr = transport
+    transport = null
+    activeTransport = null
+    tr?.close()
+
+    videoDecoder.stop()
+
+    pendingRemoteCandidates.clear()
+    pendingLocalCandidates.clear()
     runCatching { webSocket?.close(1000, null) }
     webSocket = null
   }
 
-  // PeerConnection.Observer
-  override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
+  /* ── NativeTransportListener (called from Rust LinkShellTransportIO thread) ─ */
 
-  override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
+  override fun onStateChanged(state: NativeTransportState, rttUs: Long, isLan: Boolean) {
     post {
       if (closed) return@post
-      when (newState) {
-        PeerConnection.IceConnectionState.CONNECTED,
-        PeerConnection.IceConnectionState.COMPLETED -> {
+      lastTransportState = state
+      lastRttUs = rttUs
+      lastIsLan = isLan
+      when (state) {
+        NativeTransportState.CONNECTED -> {
+          transportConnected = true
           disconnectedAtMs = null
-          peer?.let { attachVideoTrack(it) }
+          updateMediaAvailability(true)
+          transport?.getStats()?.let { maybeReportLocalRelayedPath(it.isRelayed) }
           if (!receivedPicture) onReceiving?.invoke()
         }
-        PeerConnection.IceConnectionState.DISCONNECTED -> {
+        NativeTransportState.DISCONNECTED -> {
+          transportConnected = false
           if (disconnectedAtMs == null) disconnectedAtMs = SystemClock.elapsedRealtime()
         }
-        PeerConnection.IceConnectionState.FAILED -> {
-          diagnoseThenFail("当前网络无法建立视频直连", "ICE failed")
+        NativeTransportState.FAILED -> {
+          transportConnected = false
+          if (!receivedPicture) {
+            fail("当前网络无法建立视频直连")
+          } else {
+            fail("视频直连已中断，请重新连接")
+          }
         }
         else -> {}
       }
     }
   }
 
-  override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+  override fun onVideoFrame(meta: NativeFrameMeta, data: ByteArray) {
+    if (closed) return
+    videoDecoder.enqueueFrame(meta, data)
+  }
 
-  override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {}
-
-  override fun onIceCandidate(candidate: IceCandidate) {
+  override fun onCursorEvent(seq: Long, xNorm: Double, yNorm: Double, flags: Int) {
     post {
-      if (closed) return@post
-      signal(
+      if (closed || seq <= lastCursorSeq) return@post
+      lastCursorSeq = seq
+      if (trusted && SystemClock.elapsedRealtime() - lastLocalMoveAtMs < CURSOR_ECHO_SUPPRESS_MS) {
+        return@post
+      }
+      onMessage?.invoke(
         JSONObject()
-          .put("t", "rtc.ice")
-          .put("candidate", candidate.sdp)
-          .put("sdpMid", candidate.sdpMid ?: JSONObject.NULL)
-          .put("sdpMLineIndex", candidate.sdpMLineIndex)
+          .put("t", "cursor")
+          .put("x", xNorm)
+          .put("y", yNorm)
+          .put("i", seq),
       )
     }
   }
 
-  override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+  override fun onAudioPacket(isMic: Boolean, data: ByteArray) {
+    if (closed || isMic || !sessionActiveVolatile || !audioEnabledVolatile) return
+    if (data.size <= ScreenAudioSpec.HEADER_BYTES || data.size > ScreenAudioSpec.MAX_PACKET_BYTES) return
+    audioPlayer.enqueue(data)
+  }
 
-  override fun onAddStream(stream: MediaStream?) {}
-
-  override fun onRemoveStream(stream: MediaStream?) {}
-
-  override fun onDataChannel(dataChannel: DataChannel) {
+  override fun onControlMessage(data: ByteArray) {
+    if (closed || data.isEmpty() || data.size > MAX_CONTROL_JSON_BYTES) return
     post {
       if (closed) return@post
-      val label = dataChannel.label()
-      channels[label] = dataChannel
-      dataChannel.registerObserver(
-        object : DataChannel.Observer {
-          override fun onBufferedAmountChange(previousAmount: Long) {}
+      val msg = runCatching { JSONObject(String(data, Charsets.UTF_8)) }.getOrNull() ?: return@post
+      onMessage?.invoke(msg)
+    }
+  }
 
-          override fun onStateChange() {
-            if (label != "audio" && label != "mic") return
-            post {
-              if (closed || channels[label] !== dataChannel) return@post
-              if (label == "audio") updateAudioAvailabilityIfNeeded()
-              else if (label == "mic") updateMicAvailabilityIfNeeded()
-            }
-          }
-
-          override fun onMessage(buffer: DataChannel.Buffer) {
-            val remaining = buffer.data.remaining()
-            if (label == "audio") {
-              if (!buffer.binary || remaining < ScreenAudioSpec.HEADER_BYTES || remaining > ScreenAudioSpec.MAX_PACKET_BYTES) {
-                return
-              }
-              // WebRTC native memory backing buffer.data is invalidated once onMessage returns.
-              val packetBytes = ByteArray(remaining)
-              buffer.data.get(packetBytes)
-              post {
-                if (closed || !session.active || !audioEnabled || channels["audio"] !== dataChannel) return@post
-                audioPlayer.enqueue(packetBytes)
-              }
-              return
-            }
-            if (buffer.binary || remaining > 256_000) return
-            val jsonBytes = ByteArray(remaining)
-            buffer.data.get(jsonBytes)
-            post {
-              if (closed || channels[label] !== dataChannel) return@post
-              val message = runCatching { JSONObject(String(jsonBytes, Charsets.UTF_8)) }.getOrNull() ?: return@post
-              onMessage?.invoke(message)
-            }
-          }
-        },
-      )
-      if (label == "audio") {
-        updateAudioAvailabilityIfNeeded()
-      } else if (label == "mic") {
-        updateMicAvailabilityIfNeeded()
+  override fun onLocalCandidate(candidateJson: String) {
+    if (closed || candidateJson.isEmpty()) return
+    post {
+      if (closed) return@post
+      if (answerSent && ready) {
+        signal(JSONObject().put("t", "native.candidate").put("candidate", candidateJson))
+      } else if (pendingLocalCandidates.size < MAX_QUEUED_CANDIDATES) {
+        pendingLocalCandidates.add(candidateJson)
       }
     }
-  }
-
-  override fun onRenegotiationNeeded() {}
-
-  override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
-    post {
-      if (!closed) peer?.let { attachVideoTrack(it) }
-    }
-  }
-
-  override fun onTrack(transceiver: RtpTransceiver?) {
-    post {
-      if (!closed) peer?.let { attachVideoTrack(it) }
-    }
-  }
-
-  private open class SdpObserverAdapter : SdpObserver {
-    override fun onCreateSuccess(sdp: SessionDescription) {}
-    override fun onSetSuccess() {}
-    override fun onCreateFailure(msg: String?) {}
-    override fun onSetFailure(msg: String?) {}
   }
 }

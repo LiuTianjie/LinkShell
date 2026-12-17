@@ -1,0 +1,139 @@
+package expo.modules.linkscreen
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.InetAddress
+
+class NativeTransportAndroidTest {
+
+  @Test
+  fun packReliableEncodesSevenByteAtomicClick() {
+    val cmd = JSONObject()
+      .put("t", "down")
+      .put("b", "right")
+      .put("n", 2)
+      .put("m", JSONArray().put("cmd").put("shift"))
+      .put("x", 0.5)
+      .put("y", 1.0)
+    val packed = NativeCompactInputAndroid.packReliable(cmd)
+    assertEquals(1, packed.size)
+    assertEquals(NativeInputKind.MOUSE_DOWN, packed[0].first)
+    val bytes = packed[0].second
+    assertEquals(7, bytes.size)
+    assertEquals(2, bytes[0].toInt() and 0xFF) // right button
+    assertEquals(2, bytes[1].toInt() and 0xFF) // double click
+    assertEquals(NativeModFlags.CMD or NativeModFlags.SHIFT, bytes[2].toInt() and 0xFF)
+    val xU16 = ((bytes[3].toInt() and 0xFF) shl 8) or (bytes[4].toInt() and 0xFF)
+    val yU16 = ((bytes[5].toInt() and 0xFF) shl 8) or (bytes[6].toInt() and 0xFF)
+    assertEquals(32768, xU16)
+    assertEquals(65535, yU16)
+  }
+
+  @Test
+  fun packReliableEncodesScrollPhysicalKeysAndUtf8TextChunks() {
+    val scroll = JSONObject()
+      .put("t", "scroll")
+      .put("dx", -12.3)
+      .put("dy", 45.6)
+      .put("m", JSONArray().put("ctrl"))
+      .put("c", true)
+      .put("p", 2)
+      .put("mp", 1)
+    val sPacked = NativeCompactInputAndroid.packReliable(scroll)
+    assertEquals(1, sPacked.size)
+    assertEquals(NativeInputKind.SCROLL, sPacked[0].first)
+    val sb = sPacked[0].second
+    assertEquals(8, sb.size)
+    val dxi = ((sb[0].toInt() shl 8) or (sb[1].toInt() and 0xFF)).toShort()
+    val dyi = ((sb[2].toInt() shl 8) or (sb[3].toInt() and 0xFF)).toShort()
+    assertEquals((-123).toShort(), dxi)
+    assertEquals(456.toShort(), dyi)
+    assertEquals(NativeModFlags.CTRL, sb[4].toInt() and 0xFF)
+    assertEquals(1, sb[5].toInt() and 0xFF)
+    assertEquals(2, sb[6].toInt() and 0xFF)
+    assertEquals(1, sb[7].toInt() and 0xFF)
+
+    val kd = NativeCompactInputAndroid.packReliable(JSONObject().put("t", "keydown").put("c", "KeyA").put("r", true))
+    assertEquals(1, kd.size)
+    assertEquals(NativeInputKind.KEY_DOWN, kd[0].first)
+    assertArrayEquals(byteArrayOf(1, 'K'.code.toByte(), 'e'.code.toByte(), 'y'.code.toByte(), 'A'.code.toByte()), kd[0].second)
+
+    // Multi-byte UTF-8 text (3-byte CJK + 4-byte emoji) > 768 bytes must split cleanly on codepoint boundaries.
+    val longText = "你好世界🚀".repeat(120)
+    val textFrames = NativeCompactInputAndroid.packReliable(JSONObject().put("t", "text").put("s", longText))
+    assertTrue(textFrames.size >= 2)
+    val reassembled = StringBuilder()
+    for ((kind, chunk) in textFrames) {
+      assertEquals(NativeInputKind.TEXT, kind)
+      assertTrue(chunk.size in 1..768)
+      reassembled.append(String(chunk, Charsets.UTF_8))
+    }
+    assertEquals(longText, reassembled.toString())
+  }
+
+  @Test
+  fun inspectIceServersDistinguishesTurnAndExtractsChinaStun() {
+    // Mixed Gateway TURN + STUN list
+    val mixed = JSONArray()
+      .put(JSONObject().put("urls", JSONArray().put("stun:turn-cn.itool.tech:3478").put("stun:stun.cloudflare.com")))
+      .put(
+        JSONObject()
+          .put("urls", JSONArray().put("turn:turn-cn.itool.tech:3478?transport=udp").put("turn:turn-cn.itool.tech:3478?transport=tcp"))
+          .put("username", "u1")
+          .put("credential", "p1"),
+      )
+      .put(JSONObject().put("urls", "stun:TURN-CN.ITOOL.TECH:3478"))
+    val res1 = NativeTransportAndroid.inspectIceServers(mixed)
+    assertTrue(res1.hasTurnRelay)
+    assertTrue(!res1.turnServersJson.isNullOrEmpty())
+    assertEquals("turn-cn.itool.tech:3478,stun.cloudflare.com:3478", res1.stunServersCsv)
+
+    // STUN-only (turn=0) + TCP-only / credential-less TURN must NOT trigger hasTurnRelay
+    val stunOnly = JSONArray()
+      .put(JSONObject().put("urls", JSONArray().put("stun:stun.cloudflare.com:3478")))
+      .put(JSONObject().put("urls", "turn:example.com:3478?transport=tcp").put("username", "u").put("credential", "p"))
+      .put(JSONObject().put("urls", "turns:example.com:5349").put("username", "u").put("credential", "p"))
+      .put(JSONObject().put("urls", "turn:example.com:3478"))
+    val res2 = NativeTransportAndroid.inspectIceServers(stunOnly)
+    assertFalse(res2.hasTurnRelay)
+    assertNull(res2.turnServersJson)
+    assertEquals("stun.cloudflare.com:3478", res2.stunServersCsv)
+  }
+
+  @Test
+  fun globalUnicastIpv6FilterAcceptsOnlyRoutable2000Slash3() {
+    assertTrue(NativeTransportAndroid.isGlobalUnicastIpv6(InetAddress.getByName("240e:3b7:1234::1").address))
+    assertTrue(NativeTransportAndroid.isGlobalUnicastIpv6(InetAddress.getByName("2606:4700:4700::1111").address))
+    assertFalse(NativeTransportAndroid.isGlobalUnicastIpv6(InetAddress.getByName("::1").address))
+    assertFalse(NativeTransportAndroid.isGlobalUnicastIpv6(InetAddress.getByName("fe80::1").address))
+    assertFalse(NativeTransportAndroid.isGlobalUnicastIpv6(InetAddress.getByName("fc00::1").address))
+    assertFalse(NativeTransportAndroid.isGlobalUnicastIpv6(InetAddress.getByName("fd7a:115c:a1e0::ab12").address))
+    assertFalse(NativeTransportAndroid.isGlobalUnicastIpv6(InetAddress.getByName("2001:db8::1").address))
+    assertFalse(NativeTransportAndroid.isGlobalUnicastIpv6(InetAddress.getByName("2001:0::1").address))
+    assertFalse(NativeTransportAndroid.isGlobalUnicastIpv6(InetAddress.getByName("2002:c000:0201::1").address))
+  }
+
+  @Test
+  fun annexBParserExtractsHevcVpsSpsPpsAndIdr() {
+    val hevcAu = byteArrayOf(
+      0, 0, 0, 1, 0x40, 0x01, 0x0C, // VPS (type 32)
+      0, 0, 1, 0x42, 0x01, 0x03, // SPS (type 33, 3-byte start code)
+      0, 0, 0, 1, 0x44, 0x01, 0xC0.toByte(), // PPS (type 34)
+      0, 0, 0, 1, 0x26, 0x01, 0xAF.toByte(), 0x06, // IDR_W_RADL (type 19)
+    )
+    val nals = NativeVideoDecoderAndroid.parseAnnexBNals(hevcAu, NativeVideoCodec.HEVC)
+    assertEquals(4, nals.size)
+    assertEquals(32, nals[0].kind)
+    assertEquals(33, nals[1].kind)
+    assertEquals(34, nals[2].kind)
+    assertEquals(19, nals[3].kind)
+    assertTrue(NativeVideoDecoderAndroid.isKey(nals[3].kind, NativeVideoCodec.HEVC))
+    assertTrue(NativeVideoDecoderAndroid.isPicture(nals[3].kind, NativeVideoCodec.HEVC))
+  }
+}
