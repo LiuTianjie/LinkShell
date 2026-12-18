@@ -40,4 +40,38 @@ describe("the existing viewer over a native picture", () => {
       { kind: "input", message: { t: "key", k: "c", m: ["cmd"] }, replaceable: false },
     ]);
   });
+
+  it("enables nativePicture and appManagedLoading from ?transport=native even when chrome arrives late on Android", () => {
+    const page = viewerPage();
+    const snippet = page.slice(page.indexOf("const nativePicture ="), page.indexOf("document.documentElement.classList.toggle(\"native-picture\""));
+    const result = new Script(`${snippet}\n({ nativePicture, appManagedLoading });`).runInNewContext({
+      chrome: {},
+      app: { postMessage() {} },
+      query: new URLSearchParams({ video: "1", transport: "native" }),
+    });
+    expect(result).toEqual({ nativePicture: true, appManagedLoading: true });
+  });
+
+  it("maps WebRTC ICE candidate path types and publishes deduplicated videoPath events to the app", () => {
+    const page = viewerPage();
+    const snippet = page.slice(page.indexOf("let reportedVideoPath ="), page.indexOf("async function syncVideoPath("));
+    const sent: unknown[] = [];
+    const api = new Script(`${snippet}\n({ normalizeRtcPath, publishVideoPath });`).runInNewContext({
+      tellApp: (message: unknown) => sent.push(message),
+    }) as { normalizeRtcPath: (p: string | null) => string | null; publishVideoPath: (p: string | null) => void };
+    expect(api.normalizeRtcPath("host")).toBe("lan");
+    expect(api.normalizeRtcPath("srflx")).toBe("direct");
+    expect(api.normalizeRtcPath("prflx")).toBe("direct");
+    expect(api.normalizeRtcPath("relay")).toBe("relay");
+    expect(api.normalizeRtcPath(null)).toBeNull();
+    api.publishVideoPath("lan");
+    api.publishVideoPath("lan");
+    api.publishVideoPath("relay");
+    api.publishVideoPath(null);
+    expect(sent).toEqual([
+      { type: "videoPath", path: "lan" },
+      { type: "videoPath", path: "relay" },
+      { type: "videoPath", path: null },
+    ]);
+  });
 });

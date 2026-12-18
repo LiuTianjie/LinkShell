@@ -58,6 +58,7 @@ export interface ScreenPageMessage {
   reason?: string;
   text?: unknown;
   phase?: string;
+  path?: string | null;
   nativeLoading?: boolean;
   curtain?: boolean;
   lockOnDisconnect?: boolean;
@@ -109,6 +110,7 @@ interface ScreenSessionContextValue {
   mode: ScreenMode;
   playback: ScreenPlaybackMode;
   nativePath: NativeScreenPath | null;
+  videoPath: NativeScreenPath | null;
   audio: boolean;
   audioAvailable: boolean;
   micEnabled: boolean;
@@ -200,6 +202,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const [match, setMatch] = useState(loadScreenMatch);
   const [nativeAudioAvailable, setNativeAudioAvailable] = useState<boolean | undefined>(undefined);
   const [nativePath, setNativePath] = useState<NativeScreenPath | null>(null);
+  const [videoPath, setVideoPath] = useState<NativeScreenPath | null>(null);
   const [micEnabled, setMicEnabledState] = useState(false);
   const [micMode, setMicModeState] = useState<ScreenMicMode>(loadScreenMicMode);
   const [micTalking, setMicTalkingState] = useState(false);
@@ -253,6 +256,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     configurable.current = null;
     setNativeAudioAvailable(undefined);
     setNativePath(null);
+    setVideoPath(null);
     setNativeMicAvailable(undefined);
     setMicStatus(null);
     setMicEnabledState(false);
@@ -508,7 +512,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       const viewer: Viewer = {
         link, accountId, generation, forward, displays, playback, via, initialTarget: { display: targetDisplay, width: target.width },
         source: { uri: `${forward.url}?${query.toString()}` },
-        bootstrap: `window.__linkshellChrome = ${initialChrome}; window.__linkshellSession = ${JSON.stringify(target)}; true;`,
+        bootstrap: `window.__linkshellChrome = Object.assign({}, window.__linkshellChrome || {}, ${initialChrome}, ${JSON.stringify({ nativePicture: playback === "native", nativeLoading: true })}); window.__linkshellSession = ${JSON.stringify(target)}; true;`,
       };
       if (lease.install(generation, viewer)) {
         desired.current.display = targetDisplay;
@@ -640,6 +644,9 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       }
     } else if (message.type === "pictureReady") {
       advanceStage(current.generation, "live");
+    } else if (message.type === "videoPath") {
+      const nextPath = message.path === "lan" || message.path === "direct" || message.path === "relay" ? message.path : null;
+      setVideoPath((previous) => (previous === nextPath ? previous : nextPath));
     } else if (message.type === "screenLoading") {
       if (message.phase === "ready" || message.phase === "blocked" || message.phase === "error") {
         advanceStage(current.generation, "live");
@@ -669,7 +676,14 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     const audioBridge = screenAudioBridgeInstallScript();
     const audioSync = audioRef.current ? screenAudioInjectScript(true) : "";
     const nativePointerBridge = Platform.OS === "ios" && current.playback === "native" ? screenNativePointerBridgeScript() : "";
-    web.current?.injectJavaScript(`${current.playback === "native" ? 'if (!window.linkshellNative) window.ReactNativeWebView.postMessage(JSON.stringify({type:"nativeUnavailable"}));' : ""} if (typeof window.linkshellSession !== "function") window.ReactNativeWebView.postMessage(JSON.stringify({type:"screenLegacy"})); ${audioBridge} ${audioSync} ${nativePointerBridge} true;`);
+    // On Android, LinkScreenView may reload the initial page once to attach its document-start native bridge;
+    // wait until that bridge has run before deciding the host lacks `window.linkshellNative`.
+    const nativeMissingCheck = current.playback === "native"
+      ? Platform.OS === "android"
+        ? 'if (window.__linkshellScreenAndroidReady === true && !window.linkshellNative) window.ReactNativeWebView.postMessage(JSON.stringify({type:"nativeUnavailable"}));'
+        : 'if (!window.linkshellNative) window.ReactNativeWebView.postMessage(JSON.stringify({type:"nativeUnavailable"}));'
+      : "";
+    web.current?.injectJavaScript(`${nativeMissingCheck} if (typeof window.linkshellSession !== "function") window.ReactNativeWebView.postMessage(JSON.stringify({type:"screenLegacy"})); ${audioBridge} ${audioSync} ${nativePointerBridge} true;`);
     sendChrome();
     sendSession(lease.getSnapshot().active && AppState.currentState !== "background");
   }, [lease, sendChrome, sendSession]);
@@ -724,7 +738,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const value = useMemo<ScreenSessionContextValue>(
     () => ({
       viewer, failure, preparing, connectStage, pictureReady, generation: snapshot.generation,
-      display, mode, playback, nativePath, audio, audioAvailable,
+      display, mode, playback, nativePath, videoPath, audio, audioAvailable,
       micEnabled, micAvailable, micStatus, micMode, micTalking, micAutoSwitch,
       match, canMatch,
       attach, detach, present, inject, focus, selectDisplay,
@@ -733,7 +747,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     }),
     [
       viewer, failure, preparing, connectStage, pictureReady, snapshot.generation,
-      display, mode, playback, nativePath, audio, audioAvailable,
+      display, mode, playback, nativePath, videoPath, audio, audioAvailable,
       micEnabled, micAvailable, micStatus, micMode, micTalking, micAutoSwitch,
       match, canMatch,
       attach, detach, present, inject, focus, selectDisplay,

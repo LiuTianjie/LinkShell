@@ -63,6 +63,7 @@ export function ScreenScreen() {
     mode,
     playback,
     nativePath,
+    videoPath,
     audio,
     audioAvailable,
     micEnabled,
@@ -296,7 +297,7 @@ export function ScreenScreen() {
                 <Text numberOfLines={1} style={[type.caption, { color: "rgba(255,255,255,0.6)" }]}>
                   {[
                     current && viewer.displays.length > 1 ? current.name : null,
-                    formatScreenConnectionPath({ playback, nativePath, streamVia, isDirectComputer: computer.kind === "direct" }),
+                    formatScreenConnectionPath({ playback, nativePath, videoPath, streamVia, isDirectComputer: computer.kind === "direct" }),
                   ].filter(Boolean).join(" · ")}
                 </Text>
               ) : null}

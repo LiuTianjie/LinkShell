@@ -131,14 +131,18 @@ export function buildScreenViewerQuery(params: {
 export function formatScreenConnectionPath(params: {
   playback: ScreenPlaybackMode;
   nativePath?: "lan" | "direct" | "relay" | null;
+  videoPath?: "lan" | "direct" | "relay" | null;
   streamVia?: "direct" | "relay";
   isDirectComputer: boolean;
 }): string {
-  if (params.playback === "native" && params.nativePath) {
-    if (params.nativePath === "lan") return "局域网直连";
-    if (params.nativePath === "direct") return "直连";
-    return "经中转服务器";
-  }
+  const mediaPath = params.playback === "native"
+    ? params.nativePath
+    : params.playback === "standard"
+      ? params.videoPath
+      : null;
+  if (mediaPath === "lan") return "局域网直连";
+  if (mediaPath === "direct") return "直连";
+  if (mediaPath === "relay") return "经中转服务器";
   return params.streamVia === "direct" || params.isDirectComputer ? "直连" : "经网关中转";
 }
 

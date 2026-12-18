@@ -4,7 +4,16 @@ import { Platform, StyleSheet, Text as NativeText, TextInput as NativeTextInput,
 // Keep typography at the app's chosen point sizes while the surrounding layout resizes.
 export type Text = NativeText;
 export const Text = forwardRef<NativeText, TextProps>(function Text(props, ref) {
-  return <NativeText {...props} ref={ref} allowFontScaling={false} maxFontSizeMultiplier={1} />;
+  return (
+    <NativeText
+      {...props}
+      ref={ref}
+      allowFontScaling={false}
+      maxFontSizeMultiplier={1}
+      // Prevent Android's balanced highQuality breaker from splitting or clipping short CJK labels on OEM fonts.
+      textBreakStrategy={props.textBreakStrategy ?? (Platform.OS === "android" ? "simple" : undefined)}
+    />
+  );
 });
 
 export type TextInput = NativeTextInput;

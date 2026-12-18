@@ -136,6 +136,7 @@ function watch(mine) {
     // Clear any offer/ICE-restart patience timer even when reconnecting an already-up peer.
     clearTimeout(patience);
     patience = 0;
+    if (typeof syncVideoPath === "function") void syncVideoPath(mine.pc);
     if (mine.up) return;
     mine.up = true;
     if (loading.phase !== "ready") patience = setTimeout(frameless, 4000);
@@ -450,6 +451,9 @@ function show(track) {
     video.srcObject = null;
     content.w = content.h = 0;
     pointer.classList.remove("on");
+    if (typeof publishVideoPath === "function") publishVideoPath(null);
+  } else if (rtc && typeof syncVideoPath === "function") {
+    void syncVideoPath(rtc.pc);
   }
   refresh();
 }

@@ -1,4 +1,4 @@
-import { ActivityIndicator, View, type ColorValue, type StyleProp, type ViewStyle } from "react-native";
+import { ActivityIndicator, Platform, View, type ColorValue, type StyleProp, type ViewStyle } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { colors } from "@/theme/colors";
 import { type } from "@/theme/type";
@@ -85,7 +85,19 @@ export function Button({
         ) : icon ? (
           <Icon {...icon} size={metrics.icon} color={fill.foreground} weight="semibold" />
         ) : null}
-        <Text style={[metrics.font, { flexShrink: 1, color: fill.foreground, fontWeight: "600", textAlign: "center" }]}>
+        <Text
+          style={[
+            metrics.font,
+            {
+              flexShrink: 1,
+              color: fill.foreground,
+              fontWeight: "600",
+              textAlign: "center",
+              ...(Platform.OS === "android" ? { paddingHorizontal: 2 } : null),
+              ...(wide && !icon && !busy ? { width: "100%" } : null),
+            },
+          ]}
+        >
           {title}
         </Text>
       </View>

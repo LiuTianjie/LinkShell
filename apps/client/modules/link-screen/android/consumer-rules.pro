@@ -8,3 +8,6 @@
   void onNativeControlMessage(byte[]);
   void onNativeLocalCandidate(byte[]);
 }
+-keepclassmembers class expo.modules.linkscreen.LinkScreenView$AndroidScreenBridge {
+  @android.webkit.JavascriptInterface <methods>;
+}

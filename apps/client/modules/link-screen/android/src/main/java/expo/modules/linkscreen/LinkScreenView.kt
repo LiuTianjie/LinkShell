@@ -76,6 +76,8 @@ class LinkScreenView(
 
   private var lastPictureWidth: Int = 0
   private var lastPictureHeight: Int = 0
+  private var lastLayoutWidth: Int = 0
+  private var lastLayoutHeight: Int = 0
   private var firstFrameSeen: Boolean = false
   private var reportedPictureWidth: Int = 0
   private var reportedPictureHeight: Int = 0
@@ -87,7 +89,14 @@ class LinkScreenView(
   private var attachStartMs: Long = 0L
   private var attachRunnable: Runnable? = null
 
-  private data class PictureRect(val x: Double, val y: Double, val w: Double, val h: Double)
+  private data class PictureRect(
+    val x: Double,
+    val y: Double,
+    val w: Double,
+    val h: Double,
+    val viewportW: Double? = null,
+    val viewportH: Double? = null,
+  )
 
   private inner class AndroidScreenBridge {
     @JavascriptInterface
@@ -127,7 +136,7 @@ class LinkScreenView(
     connectionRelayed = null
     reloadedForBridge = false
     attachStartMs = SystemClock.elapsedRealtime()
-    requestLayout()
+    layoutRendererNow()
     attachControls()
     // Start native UDP signaling & handshake immediately in parallel with WebView HTML/JS load.
     connect()
@@ -263,6 +272,7 @@ class LinkScreenView(
     if (existing != null) {
       rendererContainer.visibility = View.VISIBLE
       surfaceView?.visibility = View.VISIBLE
+      layoutRendererNow()
       val currentSurface = surfaceView?.holder?.surface
       if (currentSurface != null && currentSurface.isValid) {
         existing.attachSurface(currentSurface)
@@ -293,7 +303,10 @@ class LinkScreenView(
     val targetIndex = (index + 1).coerceIn(1, childCount)
     addView(child, targetIndex)
     attachStartMs = SystemClock.elapsedRealtime()
-    post { attachControls() }
+    attachControls()
+    if (attachedWebView == null) {
+      post { attachControls() }
+    }
   }
 
   fun getRnChildCount(): Int = (childCount - 1).coerceAtLeast(0)
@@ -345,8 +358,8 @@ class LinkScreenView(
     val width = MeasureSpec.getSize(widthMeasureSpec)
     val height = MeasureSpec.getSize(heightMeasureSpec)
     val rect = resolveRendererPixels(width, height)
-    val rW = (rect.right - rect.left).coerceAtLeast(0)
-    val rH = (rect.bottom - rect.top).coerceAtLeast(0)
+    val rW = (rect.right - rect.left).coerceAtLeast(1)
+    val rH = (rect.bottom - rect.top).coerceAtLeast(1)
     updateSurfaceAspectLayoutParams(rW, rH)
     rendererContainer.measure(
       MeasureSpec.makeMeasureSpec(rW, MeasureSpec.EXACTLY),
@@ -364,22 +377,88 @@ class LinkScreenView(
   override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
     val width = right - left
     val height = bottom - top
-    val rect = resolveRendererPixels(width, height)
-    rendererContainer.layout(rect.left, rect.top, rect.right, rect.bottom)
+    val sizeChanged = width != lastLayoutWidth || height != lastLayoutHeight
+    if (sizeChanged) {
+      // Discard any CSS frame rect computed for the previous viewport size/orientation so
+      // rotation never applies portrait coordinates inside a landscape bounds (or vice versa).
+      if (lastLayoutWidth > 0 && lastLayoutHeight > 0) {
+        pictureRectCss = null
+      }
+      lastLayoutWidth = width
+      lastLayoutHeight = height
+    }
+    layoutRendererNow(width, height)
+    val fullW = MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY)
+    val fullH = MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY)
     for (i in 1 until childCount) {
-      getChildAt(i).layout(0, 0, width, height)
+      val child = getChildAt(i)
+      child.measure(fullW, fullH)
+      child.layout(0, 0, width, height)
     }
     attachControls()
+    if (sizeChanged && controlsReady) {
+      attachedWebView?.let { wv ->
+        if (isExpectedOrigin(wv.url)) {
+          wv.evaluateJavascript("(function(){try{window.dispatchEvent(new Event('resize'));}catch(e){}})();", null)
+        }
+      }
+    }
+  }
+
+  /**
+   * Synchronously measures and lays out `rendererContainer` and its `SurfaceView`.
+   * React Native's root layout suppresses Android `requestLayout()` from child `ViewGroup`s, so
+   * dynamic updates (first decoded frame resolution, WebView CSS `frame` rect, pinch-zoom, and
+   * orientation changes) MUST measure and lay out the native video surface directly here.
+   */
+  private fun layoutRendererNow(viewW: Int = width, viewH: Int = height) {
+    if (disposed || viewW <= 0 || viewH <= 0) return
+    val rect = resolveRendererPixels(viewW, viewH)
+    val rW = (rect.right - rect.left).coerceAtLeast(1)
+    val rH = (rect.bottom - rect.top).coerceAtLeast(1)
+    updateSurfaceAspectLayoutParams(rW, rH)
+    rendererContainer.measure(
+      MeasureSpec.makeMeasureSpec(rW, MeasureSpec.EXACTLY),
+      MeasureSpec.makeMeasureSpec(rH, MeasureSpec.EXACTLY),
+    )
+    rendererContainer.layout(rect.left, rect.top, rect.right, rect.bottom)
+    val sv = surfaceView
+    if (sv != null) {
+      val lp = sv.layoutParams
+      val svW = if (lp != null && lp.width > 0) lp.width else rW
+      val svH = if (lp != null && lp.height > 0) lp.height else rH
+      val svL = ((rW - svW) / 2).coerceAtLeast(0)
+      val svT = ((rH - svH) / 2).coerceAtLeast(0)
+      sv.measure(
+        MeasureSpec.makeMeasureSpec(svW, MeasureSpec.EXACTLY),
+        MeasureSpec.makeMeasureSpec(svH, MeasureSpec.EXACTLY),
+      )
+      sv.layout(svL, svT, svL + svW, svT + svH)
+    }
   }
 
   private fun resolveRendererPixels(width: Int, height: Int): android.graphics.Rect {
     val rect = pictureRectCss ?: return android.graphics.Rect(0, 0, width, height)
-    val density = resources.displayMetrics.density
-    val l = (rect.x * density).roundToInt().coerceIn(0, width)
-    val t = (rect.y * density).roundToInt().coerceIn(0, height)
-    val r = ((rect.x + rect.w) * density).roundToInt().coerceIn(l, width)
-    val b = ((rect.y + rect.h) * density).roundToInt().coerceIn(t, height)
-    return android.graphics.Rect(l, t, r, b)
+    val density = resources.displayMetrics.density.toDouble().coerceAtLeast(0.5)
+    val scaleX = if (rect.viewportW != null && rect.viewportW > 0.0) width.toDouble() / rect.viewportW else density
+    val scaleY = if (rect.viewportH != null && rect.viewportH > 0.0) height.toDouble() / rect.viewportH else density
+    // Allow zoomed/panned rectangles to extend past [0, width] x [0, height]; LinkScreenView clips them.
+    val maxSpan = maxOf(width, height) * 10
+    val l = (rect.x * scaleX).roundToInt().coerceIn(-maxSpan, maxSpan)
+    val t = (rect.y * scaleY).roundToInt().coerceIn(-maxSpan, maxSpan)
+    val w = (rect.w * scaleX).roundToInt().coerceIn(1, maxSpan)
+    val h = (rect.h * scaleY).roundToInt().coerceIn(1, maxSpan)
+    return android.graphics.Rect(l, t, l + w, t + h)
+  }
+
+  private fun isViewportCompatible(vw: Double, vh: Double): Boolean {
+    if (width <= 0 || height <= 0 || vw <= 0.0 || vh <= 0.0) return true
+    val viewIsLandscape = width >= height
+    val cssIsLandscape = vw >= vh
+    if (viewIsLandscape != cssIsLandscape) return false
+    val viewAspect = width.toDouble() / height.toDouble()
+    val cssAspect = vw / vh
+    return abs(viewAspect - cssAspect) / maxOf(viewAspect, cssAspect) <= 0.25
   }
 
   /**
@@ -511,6 +590,7 @@ class LinkScreenView(
       sv,
       FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER),
     )
+    layoutRendererNow()
 
     val existingSurface = sv.holder.surface
     if (existingSurface != null && existingSurface.isValid) {
@@ -521,12 +601,13 @@ class LinkScreenView(
       mainHandler.post {
         if (disposed || connection !== conn || w <= 0 || h <= 0) return@post
         val sizeChanged = lastPictureWidth != w || lastPictureHeight != h
+        val wasFirst = !firstFrameSeen
         firstFrameSeen = true
         lastPictureWidth = w
         lastPictureHeight = h
         conn.pictureArrived()
-        if (sizeChanged) {
-          requestLayout()
+        if (sizeChanged || wasFirst) {
+          layoutRendererNow()
         }
         maybeNotifyPicture(conn)
       }
@@ -724,8 +805,12 @@ class LinkScreenView(
         val h = rect.optDouble("h", Double.NaN)
         if (!x.isFinite() || !y.isFinite() || !w.isFinite() || !h.isFinite()) return
         if (abs(x) >= 100_000 || abs(y) >= 100_000 || w <= 0 || h <= 0 || w >= 100_000 || h >= 100_000) return
-        pictureRectCss = PictureRect(x, y, w, h)
-        requestLayout()
+        val vp = message.optJSONObject("viewport")
+        val vw = vp?.optDouble("w", Double.NaN)?.takeIf { it.isFinite() && it > 0.0 }
+        val vh = vp?.optDouble("h", Double.NaN)?.takeIf { it.isFinite() && it > 0.0 }
+        if (vw != null && vh != null && !isViewportCompatible(vw, vh)) return
+        pictureRectCss = PictureRect(x, y, w, h, vw, vh)
+        layoutRendererNow()
       }
       "input" -> {
         if (!active || !applicationActive) return
@@ -761,12 +846,13 @@ class LinkScreenView(
   }
 
   private fun attachControls() {
-    if (disposed || !isAttachedToWindow || url.isEmpty()) return
+    if (disposed) return
     val webView = findWebView(this)
     if (webView != null) {
       if (attachedWebView !== webView) {
         detachControls()
         attachedWebView = webView
+        webView.setBackgroundColor(Color.TRANSPARENT)
         webView.settings.javaScriptEnabled = true
         webView.addJavascriptInterface(AndroidScreenBridge(), BRIDGE_NAME)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -775,13 +861,16 @@ class LinkScreenView(
           }
         }
       }
-      ensureBridgeActiveInPage(webView)
+      if (isAttachedToWindow && url.isNotEmpty()) {
+        ensureBridgeActiveInPage(webView)
+      }
       if (controlsReady) {
         cancelAttachPolling()
         return
       }
     }
 
+    if (!isAttachedToWindow || url.isEmpty()) return
     if (attachRunnable != null) return
     if (SystemClock.elapsedRealtime() - attachStartMs > 5_000L) {
       if (active && !controlsReady) {
@@ -896,6 +985,11 @@ class LinkScreenView(
       (function() {
         try {
           if (!window.linkshellAndroidScreen) return;
+          if (!window.__linkshellChrome || typeof window.__linkshellChrome !== 'object') {
+            window.__linkshellChrome = {};
+          }
+          window.__linkshellChrome.nativePicture = true;
+          window.__linkshellChrome.nativeLoading = true;
           if (!window.webkit) window.webkit = {};
           if (!window.webkit.messageHandlers) window.webkit.messageHandlers = {};
           if (!window.webkit.messageHandlers.linkshellScreen) {
@@ -914,9 +1008,20 @@ class LinkScreenView(
       (function() {
         try {
           if (!window.linkshellAndroidScreen) return 'need-reload';
-          if (window.__linkshellScreenAndroidReady && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.linkshellScreen) {
+          if (
+            window.__linkshellScreenAndroidReady &&
+            window.webkit &&
+            window.webkit.messageHandlers &&
+            window.webkit.messageHandlers.linkshellScreen &&
+            window.linkshellNative
+          ) {
             return 'ready';
           }
+          if (!window.__linkshellChrome || typeof window.__linkshellChrome !== 'object') {
+            window.__linkshellChrome = {};
+          }
+          window.__linkshellChrome.nativePicture = true;
+          window.__linkshellChrome.nativeLoading = true;
           if (!window.webkit) window.webkit = {};
           if (!window.webkit.messageHandlers) window.webkit.messageHandlers = {};
           if (!window.webkit.messageHandlers.linkshellScreen) {
@@ -926,7 +1031,7 @@ class LinkScreenView(
               }
             };
           }
-          return window.__linkshellScreenAndroidReady ? 'ready' : 'need-reload';
+          return (window.__linkshellScreenAndroidReady && window.linkshellNative) ? 'ready' : 'need-reload';
         } catch (e) {
           return 'error';
         }

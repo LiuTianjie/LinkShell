@@ -884,6 +884,7 @@ internal class NativeVideoDecoderAndroid(
         applyLowLatencyHints(format, maxFps)
       }
       codec.configure(format, surface, null, 0)
+      runCatching { codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT) }
       codec.start()
       mediaCodec = codec
       true

@@ -96,14 +96,18 @@ describe("automatic screen playback", () => {
     expect(standardQuery.get("audio")).toBe("1");
   });
 
-  it("formats native LAN, direct WAN, TURN relay, and gateway fallback path labels accurately", () => {
+  it("formats native LAN, direct WAN, TURN relay, WebRTC videoPath, and gateway fallback path labels accurately", () => {
     expect(formatScreenConnectionPath({ playback: "native", nativePath: "lan", streamVia: "relay", isDirectComputer: false })).toBe("局域网直连");
     expect(formatScreenConnectionPath({ playback: "native", nativePath: "direct", streamVia: "relay", isDirectComputer: false })).toBe("直连");
     expect(formatScreenConnectionPath({ playback: "native", nativePath: "relay", streamVia: "direct", isDirectComputer: false })).toBe("经中转服务器");
     expect(formatScreenConnectionPath({ playback: "native", nativePath: null, streamVia: "relay", isDirectComputer: false })).toBe("经网关中转");
-    expect(formatScreenConnectionPath({ playback: "standard", nativePath: "lan", streamVia: "relay", isDirectComputer: false })).toBe("经网关中转");
+    expect(formatScreenConnectionPath({ playback: "standard", nativePath: "lan", videoPath: null, streamVia: "relay", isDirectComputer: false })).toBe("经网关中转");
+    expect(formatScreenConnectionPath({ playback: "standard", nativePath: null, videoPath: "lan", streamVia: "relay", isDirectComputer: false })).toBe("局域网直连");
+    expect(formatScreenConnectionPath({ playback: "standard", nativePath: null, videoPath: "direct", streamVia: "relay", isDirectComputer: false })).toBe("直连");
+    expect(formatScreenConnectionPath({ playback: "standard", nativePath: null, videoPath: "relay", streamVia: "direct", isDirectComputer: false })).toBe("经中转服务器");
     expect(formatScreenConnectionPath({ playback: "standard", nativePath: null, streamVia: "direct", isDirectComputer: false })).toBe("直连");
-    expect(formatScreenConnectionPath({ playback: "relay", nativePath: null, streamVia: "relay", isDirectComputer: true })).toBe("直连");
+    expect(formatScreenConnectionPath({ playback: "relay", nativePath: null, videoPath: "lan", streamVia: "relay", isDirectComputer: true })).toBe("直连");
+    expect(formatScreenConnectionPath({ playback: "relay", nativePath: null, videoPath: "lan", streamVia: "relay", isDirectComputer: false })).toBe("经网关中转");
   });
 
   it("generates an executable iOS native pointer bridge that blocks stray typing focus on older hosts", () => {

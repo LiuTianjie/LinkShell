@@ -1,4 +1,5 @@
 import { router, Stack } from "expo-router";
+import { useHeaderHeight } from "expo-router/react-navigation";
 import { Image } from "expo-image";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Linking, Platform, Pressable, StyleSheet, useColorScheme, View } from "react-native";
@@ -190,7 +191,20 @@ function ProviderButton({ provider, busy, disabled, onPress }: { provider: OAuth
       })}
     >
       {busy ? <ActivityIndicator color={foreground} /> : <ProviderMark provider={provider} color={foreground} />}
-      <Text style={[type.callout, { color: foreground, fontWeight: "600", flexShrink: 1, textAlign: "center" }]}>{title}</Text>
+      <Text
+        style={[
+          type.callout,
+          {
+            color: foreground,
+            fontWeight: "600",
+            flexShrink: 1,
+            textAlign: "center",
+            ...(Platform.OS === "android" ? { paddingHorizontal: 2 } : null),
+          },
+        ]}
+      >
+        {title}
+      </Text>
     </Pressable>
   );
 }
@@ -320,13 +334,12 @@ function PreferencesSection() {
   );
 }
 
-function SignInForm({ width }: { width: number }) {
+function SignInForm({ width, emailOpen, onEmailOpenChange }: { width: number; emailOpen: boolean; onEmailOpenChange: (open: boolean) => void }) {
   const { locale, pick } = useLocale();
   const { fontScale } = useWindowDimensions();
   const providersInline = width >= 320 * fontScale;
   const signIn = useAccount((state) => state.signIn);
   const signInWith = useAccount((state) => state.signInWith);
-  const [emailOpen, setEmailOpen] = useState(false);
   const [email, setEmail] = useState("");
   const emailRef = useRef<TextInput>(null);
   useEffect(() => {
@@ -423,7 +436,7 @@ function SignInForm({ width }: { width: number }) {
         </View>
         {error ? <Text style={[type.footnote, { color: colors.danger, paddingHorizontal: 4 }]}>{error}</Text> : null}
         <Pressable
-          onPress={() => (emailOpen ? void submit() : setEmailOpen(true))}
+          onPress={() => (emailOpen ? void submit() : onEmailOpenChange(true))}
           disabled={loginDisabled}
           accessibilityRole="button"
           accessibilityLabel={
@@ -447,7 +460,18 @@ function SignInForm({ width }: { width: number }) {
           {busy ? (
             <ActivityIndicator color={colors.onAccent} />
           ) : (
-            <Text style={[type.headline, { color: loginDisabled ? colors.secondaryLabel : colors.onAccent }]}>
+            <Text
+              key={emailOpen ? "submit" : "open"}
+              numberOfLines={1}
+              style={[
+                type.headline,
+                {
+                  width: "100%",
+                  textAlign: "center",
+                  color: loginDisabled ? colors.secondaryLabel : colors.onAccent,
+                },
+              ]}
+            >
               {emailOpen
                 ? pick({ zh: "登录", en: "Sign in", ja: "サインイン" })
                 : pick({ zh: "登录 LinkShell", en: "Sign in to LinkShell", ja: "LinkShell にサインイン" })}
@@ -542,7 +566,7 @@ function SignOutSection() {
           backgroundColor: pressed ? colors.fill : undefined,
         })}
       >
-        <Text style={[type.callout, { color: colors.danger, fontWeight: "500" }]}>{t("common.signOut")}</Text>
+        <Text style={[type.callout, { width: "100%", textAlign: "center", color: colors.danger, fontWeight: "500" }]}>{t("common.signOut")}</Text>
       </Pressable>
     </Section>
   );
@@ -597,12 +621,14 @@ function ComputerRow({ computer, current }: { computer: Computer; current: boole
 
 export function AccountScreen() {
   const { t, pick } = useLocale();
+  const headerHeight = useHeaderHeight();
   const insets = usePageInsets();
   const parentWidth = useContentWidth();
   const [measuredWidth, setMeasuredWidth] = useState<number | null>(null);
   const width = measuredWidth ?? parentWidth;
   const { fontScale } = useWindowDimensions();
   const account = useAccount((state) => state.session);
+  const [emailOpen, setEmailOpen] = useState(false);
   const saved = useComputers((state) => state.saved);
   const live = useComputers((state) => state.live);
   const computers = useMemo(() => listComputers({ saved, live }), [saved, live]);
@@ -627,10 +653,12 @@ export function AccountScreen() {
       style={{ flex: 1, backgroundColor: colors.sheet }}
       contentContainerStyle={{
         flexGrow: 1,
-        justifyContent: showManagement ? "flex-start" : "center",
+        justifyContent: showManagement || emailOpen || computers.length > 0 ? "flex-start" : "center",
         paddingHorizontal: 16,
-        paddingTop: (Platform.OS === "android" && account ? 0 : insets.top) + 12,
-        paddingBottom: insets.bottom + 28,
+        paddingTop: showManagement
+          ? (Platform.OS === "android" ? 0 : insets.top) + 12
+          : Math.max(headerHeight, insets.top + 56) + 8,
+        paddingBottom: Math.max(insets.bottom, 24) + 32,
       }}
     >
       <Stack.Screen
@@ -643,7 +671,7 @@ export function AccountScreen() {
       />
       <View style={{ flexDirection: columns ? "row" : "column", alignItems: columns ? "flex-start" : "center", justifyContent: "center", gap: columns ? 28 : 20 }}>
         <View style={{ width: columnWidth, minWidth: 0, gap: 20 }}>
-          {account ? <AccountCard userId={account.userId} email={account.email} /> : <SignInForm width={columnWidth} />}
+          {account ? <AccountCard userId={account.userId} email={account.email} /> : <SignInForm width={columnWidth} emailOpen={emailOpen} onEmailOpenChange={setEmailOpen} />}
           <PreferencesSection />
           {!showManagement && computers.length > 0 ? (
             <Section title={`${t("nav.computers")} (${computers.length})`}>

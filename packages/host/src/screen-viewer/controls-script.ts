@@ -95,7 +95,10 @@ function finishPresentation() {
   presentation.time = null;
   presentation.active = false;
   stage.classList.remove("presenting");
-  if (nativePicture && content.w) nativePost({ kind: "frame", rect: shown });
+  if (nativePicture && content.w) {
+    const v = viewport();
+    nativePost({ kind: "frame", rect: shown, viewport: { w: v.w, h: v.h } });
+  }
   armControlsIdle();
 }
 function drawPresentation() {
@@ -109,7 +112,10 @@ function drawPresentation() {
   const flip = presentationFlip(presentation.current, shown, reducedMotion.matches);
   if (!flip) return finishPresentation();
   picture.style.transform = "translate(" + flip.x + "px," + flip.y + "px) scale(" + flip.sx + "," + flip.sy + ")";
-  if (nativePicture) nativePost({ kind: "frame", rect: visiblePicture() });
+  if (nativePicture) {
+    const v = viewport();
+    nativePost({ kind: "frame", rect: visiblePicture(), viewport: { w: v.w, h: v.h } });
+  }
 }
 function stepPresentation(time) {
   presentation.frame = 0;
@@ -537,7 +543,7 @@ function layout() {
   toast.style.top = area.y + 14 + "px";
   place();
   animatePresentation();
-  if (nativePicture && content.w && !presentation.active) nativePost({ kind: "frame", rect: shown });
+  if (nativePicture && content.w && !presentation.active) nativePost({ kind: "frame", rect: shown, viewport: { w: v.w, h: v.h } });
 }
 
 function place() {
@@ -1479,6 +1485,33 @@ if (typeof window.__linkshellReport === "function") {
   addEventListener("pagehide", () => clearInterval(reportTimer), { once: true });
 }
 
+let reportedVideoPath = null;
+function normalizeRtcPath(path) {
+  if (path === "host") return "lan";
+  if (path === "prflx" || path === "srflx") return "direct";
+  if (path === "relay") return "relay";
+  return null;
+}
+function publishVideoPath(next) {
+  const value = next === "lan" || next === "direct" || next === "relay" ? next : null;
+  if (reportedVideoPath === value) return;
+  reportedVideoPath = value;
+  tellApp({ type: "videoPath", path: value });
+}
+async function syncVideoPath(pc) {
+  if (!app || nativePicture || !pc || !rtc || rtc.pc !== pc) return;
+  const now = await vitals(pc, null).catch(() => null);
+  if (!now || !rtc || rtc.pc !== pc) return;
+  const mapped = normalizeRtcPath(now.path);
+  if (mapped) publishVideoPath(mapped);
+}
+if (app && !nativePicture) {
+  const pathTimer = setInterval(() => {
+    if (!document.hidden && live && rtc && rtc.pc) void syncVideoPath(rtc.pc);
+  }, 3000);
+  addEventListener("pagehide", () => clearInterval(pathTimer), { once: true });
+}
+
 /** Connection details are requested separately from the control mode. */
 let statusTimer = 0, statusWas = null;
 async function status() {
@@ -1514,10 +1547,15 @@ async function status() {
   }
   if (nativePicture) {
     nativePost({ kind: "stats" });
+    const nativeWay = !content.w ? copy.connecting
+      : (nativeStats?.relayed === true || nativeStats?.path === "relay") ? copy.relayVideo
+      : nativeStats?.path === "lan" ? copy.lanVideo
+      : copy.directVideo;
     const detail = [content.w ? content.w + "×" + content.h : null,
       nativeStats?.decodedFps == null ? null : Math.round(nativeStats.decodedFps) + copy.fpsUnit,
       nativeStats?.rttMs == null ? null : copy.rttPrefix + Math.round(nativeStats.rttMs) + copy.msUnit].filter(Boolean).join(" · ");
-    put(way + (detail ? "\n" + detail : ""));
+    const format = [nativeStats?.codec, nativeStats?.bitrateMbps == null ? null : nativeStats.bitrateMbps + " Mbps"].filter(Boolean).join(" · ");
+    put(nativeWay + (detail ? "\n" + detail : "") + (format ? "\n" + format : ""));
     return;
   }
   const pc = live && rtc && rtc.pc;
@@ -1525,7 +1563,10 @@ async function status() {
   const now = pc && (await vitals(pc, statusWas).catch(() => null));
   if (!now || rtc === null || rtc.pc !== pc) return;
   statusWas = now.raw;
+  const mappedPath = normalizeRtcPath(now.path);
+  if (mappedPath) publishVideoPath(mappedPath);
+  const liveWay = mappedPath === "lan" ? copy.lanVideo : mappedPath === "relay" ? copy.relayVideo : copy.directVideo;
   const format = [now.codec, now.bitrateMbps === null ? null : now.bitrateMbps + " Mbps"].filter(Boolean).join(" · ");
-  put(way + "\n" + [now.width + "×" + now.height, now.fps === null ? "" : Math.round(now.fps) + copy.fpsUnit, now.rttMs === null ? "" : copy.rttPrefix + Math.round(now.rttMs) + copy.msUnit].filter(Boolean).join(" · ") + (format ? "\n" + format : ""));
+  put(liveWay + "\n" + [now.width + "×" + now.height, now.fps === null ? "" : Math.round(now.fps) + copy.fpsUnit, now.rttMs === null ? "" : copy.rttPrefix + Math.round(now.rttMs) + copy.msUnit].filter(Boolean).join(" · ") + (format ? "\n" + format : ""));
 }
 `;

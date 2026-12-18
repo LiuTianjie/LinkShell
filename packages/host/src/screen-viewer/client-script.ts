@@ -57,7 +57,7 @@ const LANGS = {
     micInstallBtn: "在电脑安装驱动", micDenied: "未允许使用麦克风权限", micUnavailable: "当前电脑暂不支持虚拟麦克风",
     micReadyHint: "已连接虚拟麦克风", micOffHint: "麦克风已关闭",
     composePrompt: "发送文字…", wordsHint: "在这里写好，再发到电脑上", pasteClip: "粘贴剪贴板", sendReturn: "发送并回车", sendWords: "发送",
-    connecting: "正在连接…", directVideo: "直连 · 视频", relayCompat: "中继 · 兼容", directCompat: "直连 · 兼容", fpsUnit: " 帧/秒", rttPrefix: "往返 ", msUnit: " 毫秒",
+    connecting: "正在连接…", lanVideo: "局域网直连 · 视频", directVideo: "直连 · 视频", relayVideo: "中转 · 视频", relayCompat: "中继 · 兼容", directCompat: "直连 · 兼容", fpsUnit: " 帧/秒", rttPrefix: "往返 ", msUnit: " 毫秒",
     adjusting: "正在调整屏幕…", preparingControl: "正在准备控制电脑…", controlUnavailable: "这台电脑暂时不能被控制",
     disconnected: "屏幕连接已断开，请确认电脑在线后重新连接。", reconnectSuffix: "，重新连接即可继续。",
     slowerHint: "网络较慢：已降低画质，优先保证跟得上",
@@ -99,7 +99,7 @@ const LANGS = {
     micInstallBtn: "Install Mac Driver", micDenied: "Microphone permission denied", micUnavailable: "Virtual mic is unsupported on this computer",
     micReadyHint: "Virtual microphone ready", micOffHint: "Microphone off",
     composePrompt: "Type text…", wordsHint: "Compose here, then send to computer", pasteClip: "Paste Clipboard", sendReturn: "Send + Return", sendWords: "Send",
-    connecting: "Connecting…", directVideo: "Direct · Video", relayCompat: "Relay · Stream", directCompat: "Direct · Stream", fpsUnit: " fps", rttPrefix: "RTT ", msUnit: " ms",
+    connecting: "Connecting…", lanVideo: "LAN Direct · Video", directVideo: "Direct · Video", relayVideo: "Relayed · Video", relayCompat: "Relay · Stream", directCompat: "Direct · Stream", fpsUnit: " fps", rttPrefix: "RTT ", msUnit: " ms",
     adjusting: "Adjusting display…", preparingControl: "Preparing remote input…", controlUnavailable: "Remote input is unavailable on this computer",
     disconnected: "Screen disconnected. Check that the computer is online and reconnect.", reconnectSuffix: " — reconnect to continue.",
     slowerHint: "Slow network: lowered video quality to stay live",
@@ -141,7 +141,7 @@ const LANGS = {
     micInstallBtn: "Macドライバをインストール", micDenied: "マイク権限がありません", micUnavailable: "このPCは仮想マイク未対応です",
     micReadyHint: "仮想マイク準備完了", micOffHint: "マイクをオフにしました",
     composePrompt: "テキスト送信…", wordsHint: "ここに入力して PC へまとめて送信", pasteClip: "貼り付け", sendReturn: "送信して改行", sendWords: "送信",
-    connecting: "接続中…", directVideo: "直接接続 · ビデオ", relayCompat: "リレー · 互換", directCompat: "直接接続 · 互換", fpsUnit: " fps", rttPrefix: "往復 ", msUnit: " ms",
+    connecting: "接続中…", lanVideo: "LAN直接接続 · ビデオ", directVideo: "直接接続 · ビデオ", relayVideo: "リレー · ビデオ", relayCompat: "リレー · 互換", directCompat: "直接接続 · 互換", fpsUnit: " fps", rttPrefix: "往復 ", msUnit: " ms",
     adjusting: "画面を調整中…", preparingControl: "リモート操作を準備中…", controlUnavailable: "この PC は現在リモート操作できません",
     disconnected: "画面接続が切断されました。PC がオンラインか確認して再接続してください。", reconnectSuffix: "。再接続すると再開できます。",
     slowerHint: "回線が混雑しているため、遅延を防ぐよう画質を調整しました",
@@ -165,10 +165,12 @@ let mode = MODES.includes(query.get("mode")) ? query.get("mode") : MODES.include
 // What the app around the page has done to the phone's screen. A page in a plain browser has none of it.
 // "clear" is the side of a phone lying down that has no camera in it.
 const chrome = Object.assign({ fullscreen: false, landscape: false, canRotate: false, clear: null, insets: { top: 0, right: 0, bottom: 0, left: 0 } }, window.__linkshellChrome || {});
-// The same controls and gestures sit over the iOS Metal surface. Only small input and
-// layout messages cross WebKit's native bridge; video frames never enter this page.
-const nativePicture = chrome.nativePicture === true;
-const appManagedLoading = !!app && chrome.nativeLoading === true;
+// The same controls and gestures sit over the native video surface. Only small input and
+// layout messages cross the native bridge; video frames never enter this page.
+// Also accept ?transport=native because on Android injectedJavaScriptBeforeContentLoaded
+// can arrive after this inline script starts.
+const nativePicture = chrome.nativePicture === true || query.get("transport") === "native";
+const appManagedLoading = !!app && (chrome.nativeLoading === true || nativePicture);
 document.documentElement.classList.toggle("native-picture", nativePicture);
 document.documentElement.classList.toggle("app-managed-loading", appManagedLoading);
 const nativePost = (message) => window.webkit?.messageHandlers?.linkshellScreen?.postMessage(message);
