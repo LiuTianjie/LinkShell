@@ -1173,42 +1173,32 @@ final class DesktopScreenSurfaceTests: XCTestCase {
     }
     XCTAssertEqual(queue.droppedCount, 0)
 
-    // 2. Low-latency `.latest` mode (smooth == false) enforces strict depth 1 latest-frame-wins.
+    // 2. Low-latency `.latest` and `.interactive` modes enforce strict depth 1 newest-frame-wins
+    //    so mouse drags, typing, and scrolling never sit behind queued FIFO frames.
     XCTAssertTrue(queue.enqueue(50, at: 15.000, mode: .latest).isEmpty)
     XCTAssertEqual(queue.enqueue(51, at: 15.004, mode: .latest), [50])
     XCTAssertEqual(queue.count, 1)
     XCTAssertEqual(queue.dequeueNext(at: 15.008).frame, 51)
 
-    // 3. Smooth interactive mode clock-drift double arrival before VSync: depth 2 preserves BOTH frames.
-    let dropsBeforeDrift = queue.droppedCount
     XCTAssertTrue(queue.enqueue(100, at: 20.000, mode: .interactive).isEmpty)
-    XCTAssertTrue(queue.enqueue(101, at: 20.007, mode: .interactive).isEmpty)
-    XCTAssertEqual(queue.count, 2)
-    XCTAssertEqual(queue.droppedCount, dropsBeforeDrift)
-    XCTAssertEqual(queue.dequeueNext(at: 20.008).frame, 100)
-    XCTAssertEqual(queue.dequeueNext(at: 20.016).frame, 101)
-    XCTAssertEqual(queue.droppedCount, dropsBeforeDrift)
+    XCTAssertEqual(queue.enqueue(101, at: 20.004, mode: .interactive), [100])
+    XCTAssertEqual(queue.count, 1)
+    XCTAssertEqual(queue.dequeueNext(at: 20.008).frame, 101)
 
-    // 4. Interactive mode caps at 2 frames, passive mode caps at 3 frames.
-    _ = queue.enqueue(200, at: 30.000, mode: .interactive)
-    _ = queue.enqueue(201, at: 30.002, mode: .interactive)
-    let evictedInteractive = queue.enqueue(202, at: 30.004, mode: .interactive)
-    XCTAssertEqual(evictedInteractive, [200])
+    // 3. Passive `smooth` mode caps at 2 frames and absorbs clock-drift double arrivals cleanly.
+    let dropsBeforePassive = queue.droppedCount
+    XCTAssertTrue(queue.enqueue(300, at: 40.000, mode: .passive).isEmpty)
+    XCTAssertTrue(queue.enqueue(301, at: 40.002, mode: .passive).isEmpty)
     XCTAssertEqual(queue.count, 2)
-    _ = queue.drainAll()
-
-    _ = queue.enqueue(300, at: 40.000, mode: .passive)
-    _ = queue.enqueue(301, at: 40.002, mode: .passive)
-    _ = queue.enqueue(302, at: 40.004, mode: .passive)
-    XCTAssertEqual(queue.count, 3)
-    let evictedPassive = queue.enqueue(303, at: 40.006, mode: .passive)
+    XCTAssertEqual(queue.droppedCount, dropsBeforePassive)
+    let evictedPassive = queue.enqueue(302, at: 40.004, mode: .passive)
     XCTAssertEqual(evictedPassive, [300])
-    XCTAssertEqual(queue.count, 3)
+    XCTAssertEqual(queue.count, 2)
 
-    // 5. Stale frames (>36ms) evict on dequeue while always preserving the sole newest frame.
-    let stalePop = queue.dequeueNext(at: 40.050)
-    XCTAssertEqual(stalePop.evicted, [301, 302])
-    XCTAssertEqual(stalePop.frame, 303)
+    // 4. Stale frames (>24ms) evict on dequeue while always preserving the sole newest frame.
+    let stalePop = queue.dequeueNext(at: 40.035)
+    XCTAssertEqual(stalePop.evicted, [301])
+    XCTAssertEqual(stalePop.frame, 302)
     XCTAssertTrue(queue.isEmpty)
   }
 

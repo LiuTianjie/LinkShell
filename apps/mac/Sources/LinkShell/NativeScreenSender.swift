@@ -386,13 +386,27 @@ struct NativeChromaPolicy {
 ///    `60 fps` immediately doubles the per-frame LLRC bit budget via `ExpectedFrameRate`.
 /// Steps back up only after sustained clean headroom (`>= 5 s`) so frame rate never oscillates.
 struct NativeFpsPolicy {
-  static let overloadHoldSeconds: Double = 1.2
+  static let overloadHoldSeconds: Double = 0.7
   static let lowBitrateHoldSeconds: Double = 1.5
   static let vtDropWindowSeconds: Double = 1.5
   static let vtDropTriggerCount: UInt64 = 2
   static let downshiftCooldownSeconds: Double = 1.5
   static let upshiftHoldSeconds: Double = 5.0
   static let referencePixels1440p: Double = 2560.0 * 1440.0
+
+  /// Chooses a drop-free starting frame rate within `ceilingFps`.
+  /// At `>= 2560x1440`, base Apple silicon HEVC encoders average 9.4–10.5 ms/frame (> 8.33 ms
+  /// 120 fps budget), so starting at `90 fps` (11.1 ms budget) eliminates cold-start `bpDrops`;
+  /// faster Max/Ultra chips automatically step up `90 -> 120 fps` once sustained `<= 6.25 ms`
+  /// headroom is observed.
+  static func initialFps(ceilingFps: Int, width: Int, height: Int) -> Int {
+    let clamped = max(1, ceilingFps)
+    let pixels = max(1, width) * max(1, height)
+    if clamped > 90 && pixels >= Int(referencePixels1440p) {
+      return 90
+    }
+    return clamped
+  }
 
   private(set) var ceilingFps: Int = 60
   private(set) var currentFps: Int = 60
@@ -428,10 +442,10 @@ struct NativeFpsPolicy {
     return Int((base1440p * scale).rounded())
   }
 
-  mutating func configure(ceilingFps: Int, bpDrops: Int = 0, vtDrops: UInt64 = 0) {
+  mutating func configure(ceilingFps: Int, initialFps: Int? = nil, bpDrops: Int = 0, vtDrops: UInt64 = 0) {
     let clamped = max(1, ceilingFps)
     self.ceilingFps = clamped
-    self.currentFps = clamped
+    self.currentFps = min(clamped, max(1, initialFps ?? clamped))
     self.encodeMsEma = 0
     self.encodeSamples = 0
     self.lastBpDrops = bpDrops
@@ -1409,8 +1423,9 @@ final class NativeScreenSender {
       return
     }
     if let applied = appliedConfiguration, applied.sameStream(as: config), !config.paused, let capturer {
-      let nextFps = Tuning.fullRate(viewer: config.maxFps, display: displayRefreshRate(for: display))
+      let ceilingFps = Tuning.fullRate(viewer: config.maxFps, display: displayRefreshRate(for: display))
       let pixels = display.pictureSize(maxWidth: config.maxWidth)
+      let nextFps = NativeFpsPolicy.initialFps(ceilingFps: ceilingFps, width: pixels.width, height: pixels.height)
       let local444 = VideoCompressor.supportsHardware444()
       let chosenCodec: NativeVideoCodec = (initialCodec != "h264" && peerSupportsHevc) ? .hevc : .h264
       let nextChroma = NativeChromaPolicy.initialChroma(
@@ -1432,7 +1447,8 @@ final class NativeScreenSender {
         self.encodeCaptureGeneration = gen
         self.targetFps = nextFps
         self.fpsPolicy.configure(
-          ceilingFps: nextFps,
+          ceilingFps: ceilingFps,
+          initialFps: nextFps,
           bpDrops: self.encodeGate.droppedCount,
           vtDrops: self.snapshotVtDrops()
         )
@@ -1498,7 +1514,8 @@ final class NativeScreenSender {
 
       let pixels = self.display.pictureSize(maxWidth: config.maxWidth)
       let displayHz = self.displayRefreshRate(for: self.display)
-      let effectiveFps = Tuning.fullRate(viewer: config.maxFps, display: displayHz)
+      let ceilingFps = Tuning.fullRate(viewer: config.maxFps, display: displayHz)
+      let effectiveFps = NativeFpsPolicy.initialFps(ceilingFps: ceilingFps, width: pixels.width, height: pixels.height)
       let local444 = VideoCompressor.supportsHardware444()
       let chosenCodec: NativeVideoCodec = (self.initialCodec != "h264" && self.peerSupportsHevc) ? .hevc : .h264
       let chosenChroma = NativeChromaPolicy.initialChroma(
@@ -1522,7 +1539,8 @@ final class NativeScreenSender {
         self.targetHeight = pixels.height
         self.targetFps = effectiveFps
         self.fpsPolicy.configure(
-          ceilingFps: effectiveFps,
+          ceilingFps: ceilingFps,
+          initialFps: effectiveFps,
           bpDrops: self.encodeGate.droppedCount,
           vtDrops: self.snapshotVtDrops()
         )

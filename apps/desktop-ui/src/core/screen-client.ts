@@ -105,7 +105,7 @@ const DEFAULT_SCREEN_PREFERENCES: UnifiedScreenPreferences = {
   maxFps: "120",
   codec: "auto",
   chroma: "auto",
-  pacing: "smooth",
+  pacing: "immediate",
   control: true,
   mode: "view",
   match: true,
@@ -136,7 +136,7 @@ function sanitizeChromaChoice(raw: unknown): ScreenChromaChoice {
 }
 
 function sanitizePacingChoice(raw: unknown): ScreenPacingChoice {
-  return raw === "immediate" ? "immediate" : "smooth";
+  return raw === "smooth" ? "smooth" : "immediate";
 }
 
 function sanitizeModeChoice(raw: unknown): ScreenModeChoice {
@@ -157,6 +157,7 @@ function readFirstLegacyValue<T>(keys: readonly string[]): T | undefined {
 type StoredScreenPreferences = Partial<UnifiedScreenPreferences> & {
   pacingLowLatencyDefaultV2?: boolean;
   pacingSmoothDefaultV3?: boolean;
+  pacingImmediateDefaultV4?: boolean;
 };
 
 /** Reads unified v2 preferences, migrating split legacy Web/Mac/RemoteScreen keys once if needed. */
@@ -167,19 +168,19 @@ export function loadUnifiedScreenPreferences(): UnifiedScreenPreferences {
   );
   if (stored && typeof stored === "object") {
     const control = typeof stored.control === "boolean" ? stored.control : true;
-    // v0.10.153 force-migrated users from `smooth` to `immediate` (stamping `pacingLowLatencyDefaultV2: true`),
-    // disabling CAMetalDisplayLink on ProMotion displays. Restore `smooth` once on upgrade; users who
-    // explicitly switch to `immediate` afterward persist `pacingSmoothDefaultV3: true` and keep it.
-    const needsSmoothRestore =
-      stored.pacingLowLatencyDefaultV2 === true &&
-      stored.pacingSmoothDefaultV3 !== true &&
-      stored.pacing === "immediate";
+    // Now that macOS 14+ always drives presentation via `CAMetalDisplayLink` (`preferredFrameLatency = 1`)
+    // even in `"immediate"` mode, single-slot newest-frame mailbox delivers zero-judder ProMotion
+    // WITHOUT the 16–36 ms FIFO lag of `"smooth"`. Migrate pre-V4 `"smooth"` users once; users who
+    // explicitly switch back to `"smooth"` afterward persist `pacingImmediateDefaultV4: true` and keep it.
+    const needsImmediateUpgrade =
+      stored.pacingImmediateDefaultV4 !== true &&
+      stored.pacing === "smooth";
     const resolved: UnifiedScreenPreferences = {
       width: sanitizeWidthChoice(stored.width),
       maxFps: sanitizeFpsChoice(stored.maxFps),
       codec: sanitizeCodecChoice(stored.codec),
       chroma: sanitizeChromaChoice(stored.chroma),
-      pacing: needsSmoothRestore ? "smooth" : sanitizePacingChoice(stored.pacing),
+      pacing: needsImmediateUpgrade ? "immediate" : sanitizePacingChoice(stored.pacing),
       control,
       mode: sanitizeModeChoice(stored.mode),
       match: typeof stored.match === "boolean" ? stored.match : true,
@@ -188,7 +189,7 @@ export function loadUnifiedScreenPreferences(): UnifiedScreenPreferences {
           ? { ...stored.byComputer }
           : {},
     };
-    if (needsSmoothRestore) {
+    if (needsImmediateUpgrade) {
       persistUnifiedScreenPreferences(resolved);
     }
     return resolved;
@@ -258,7 +259,7 @@ function persistUnifiedScreenPreferences(state: UnifiedScreenPreferences): void 
     codec: state.codec,
     chroma: state.chroma,
     pacing: state.pacing,
-    pacingSmoothDefaultV3: true,
+    pacingImmediateDefaultV4: true,
     control: state.control,
     mode: state.mode,
     match: state.match,

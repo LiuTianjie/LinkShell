@@ -1520,24 +1520,31 @@ final class NativeTransportTests: XCTestCase {
   }
 
   func testNativeFpsPolicyStepsDownOnEncodeSaturationVtDropsAndRecoversWithHeadroom() {
+    // 0. 1440p+ starts cleanly at 90 fps to eliminate cold-start M4 backpressure drops, while
+    //    <= 1080p/1200p starts directly at 120 fps.
+    XCTAssertEqual(NativeFpsPolicy.initialFps(ceilingFps: 120, width: 2560, height: 1440), 90)
+    XCTAssertEqual(NativeFpsPolicy.initialFps(ceilingFps: 120, width: 3200, height: 1800), 90)
+    XCTAssertEqual(NativeFpsPolicy.initialFps(ceilingFps: 120, width: 1920, height: 1200), 120)
+    XCTAssertEqual(NativeFpsPolicy.initialFps(ceilingFps: 60, width: 2560, height: 1440), 60)
+
     var policy = NativeFpsPolicy()
     policy.configure(ceilingFps: 120)
 
-    // 1. 1440p@120fps on M4 hardware (~9.5 ms > 8.33 ms budget) with bpDrops -> steps 120 -> 90 after 1.2s
-    //    (encodeSamples reaches 6 at i=5 / t=10.5, so 1.2s hold completes at t >= 11.7).
+    // 1. 1440p@120fps (~9.5 ms > 8.33 ms budget) with bpDrops -> steps 120 -> 90 after 0.7s
+    //    (encodeSamples reaches 6 at i=5 / t=10.5, so 0.7s hold completes at t >= 11.2).
     var bp = 0
-    for i in 0..<17 {
+    for i in 0..<12 {
       policy.recordEncodeDurationMs(9.5)
       bp += 2
       let step = policy.evaluate(
         width: 2560, height: 1440, targetBitrateBps: 30_000_000,
         bpDrops: bp, vtDrops: 0, now: 10.0 + Double(i) * 0.1
       )
-      XCTAssertNil(step, "Must hold overload for 1.2s before stepping down (t=\(10.0 + Double(i) * 0.1))")
+      XCTAssertNil(step, "Must hold overload for 0.7s before stepping down (t=\(10.0 + Double(i) * 0.1))")
     }
     let to90 = policy.evaluate(
       width: 2560, height: 1440, targetBitrateBps: 30_000_000,
-      bpDrops: bp + 2, vtDrops: 0, now: 11.8
+      bpDrops: bp + 2, vtDrops: 0, now: 11.3
     )
     XCTAssertEqual(to90, 90)
     XCTAssertEqual(policy.currentFps, 90)

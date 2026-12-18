@@ -662,10 +662,10 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
       deliverMove(point, replaceable: false)
       return
     }
-    // Leading-edge immediate send + 4 ms coalescing (~250 Hz cap) for BOTH hover (`pointer`) and
-    // drag (`input`/`pointer`) prevents high-DPI/1000 Hz mice from flooding Electron's main thread,
-    // pipe, or SCTP while maintaining 0 ms first-pixel latency.
-    if now - lastMoveSentAt >= 0.004 {
+    // Leading-edge immediate send + 2 ms coalescing (~500 Hz cap) for BOTH hover (`pointer`) and
+    // drag (`input`/`pointer`) prevents high-DPI/1000 Hz mice from flooding Electron's main thread
+    // while cutting sustained drag/hover midpoint latency in half with 0 ms first-pixel latency.
+    if now - lastMoveSentAt >= 0.002 {
       cancelPendingMove()
       lastMoveSentAt = now
       deliverMove(point, replaceable: laneReplaceable)
@@ -673,7 +673,7 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     }
     pendingMove = point
     if moveCoalesceTimer == nil {
-      let remaining = max(0.0005, 0.004 - (now - lastMoveSentAt))
+      let remaining = max(0.0005, 0.002 - (now - lastMoveSentAt))
       let timer = DispatchSource.makeTimerSource(queue: .main)
       timer.schedule(deadline: .now() + remaining)
       timer.setEventHandler { [weak self] in
@@ -1030,7 +1030,7 @@ private final class DesktopScreenMetalView: NSView {
   override init(frame: NSRect) { super.init(frame: frame); wantsLayer = true }
   required init?(coder: NSCoder) { nil }
   override func makeBackingLayer() -> CALayer { metalLayer }
-  override var isOpaque: Bool { false }
+  override var isOpaque: Bool { metalLayer.isOpaque }
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
   override func layout() { super.layout(); _ = updateDrawableSize() }
   override func setFrameSize(_ newSize: NSSize) { super.setFrameSize(newSize); _ = updateDrawableSize() }
@@ -1059,17 +1059,16 @@ private final class DesktopScreenTextLabel: NSTextField {
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-/// Bounded micro-jitter FIFO playout queue that replaces a 1-slot overwrite mailbox.
+/// Bounded micro-jitter playout queue.
 ///
-/// On zero-jitter links depth stays 0–1 (0 ms added latency). Under 1–2 Hz clock-drift phase-slip
-/// it preserves back-to-back arrivals for the next VSync instead of overwriting frame N, and under
-/// Wi-Fi post-blackout bursts it smooths catch-up while bounding latency (2 frames interactive,
-/// 3 frames passive, <= 36 ms max age).
+/// Interactive and low-latency modes use strict depth 1 (newest-frame mailbox, identical to iOS
+/// `ScreenMetalView`) so mouse drags, scrolling, and typing never sit behind stale queued frames.
+/// Passive `smooth` mode caps at 2 frames (`<= 24 ms`) to absorb minor VSync drift without lag.
 internal struct DesktopPlayoutQueue<Frame> {
   static var latestMaxDepth: Int { 1 }
-  static var interactiveMaxDepth: Int { 2 }
-  static var passiveMaxDepth: Int { 3 }
-  static var maxFrameAgeSeconds: Double { 0.036 }
+  static var interactiveMaxDepth: Int { 1 }
+  static var passiveMaxDepth: Int { 2 }
+  static var maxFrameAgeSeconds: Double { 0.024 }
 
   enum DepthMode {
     case latest
@@ -1245,9 +1244,9 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
   private var skippedDeadlines = 0
   private let timingLock = NSLock()
   private var gpuSeconds = 0.0005
-  // Triple-buffered swapchain (`maximumDrawableCount = 3`) paired with 3 in-flight GPU slots
-  // prevents transient GPU/WindowServer jitter from dropping a VSync tick.
-  private let inFlight = DispatchSemaphore(value: 3)
+  // Triple-buffered swapchain (`maximumDrawableCount = 3`) paired with 2 in-flight GPU slots
+  // (matching iOS `ScreenMetalView`) prevents drawable starvation while capping GPU pipeline depth.
+  private let inFlight = DispatchSemaphore(value: 2)
   private var link: CVDisplayLink?
   private var legacyLinkStopped = false
   private var metalLinkStorage: AnyObject?
@@ -1256,9 +1255,9 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
   private var metalLinkStopped = false
   private var metalLinkPaused = true
   private var lastMetalDrawAt: CFTimeInterval = 0
-  private static let metalIdlePauseSeconds: CFTimeInterval = 2.0
+  private static let metalIdlePauseSeconds: CFTimeInterval = 4.0
   private var metalLinkEnabled = false
-  private var smoothMode = true
+  private var smoothMode = false
   private var lastRefreshRate = 120
   private var queue: MTLCommandQueue?
   private var pipeline: MTLRenderPipelineState?
@@ -1476,7 +1475,7 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
       let depthMode: DesktopPlayoutQueue<Picture>.DepthMode
       if immediate || !smoothMode {
         depthMode = .latest
-      } else if (now - lastInteractionAt) < 0.45 {
+      } else if (now - lastInteractionAt) < 1.0 {
         depthMode = .interactive
       } else {
         depthMode = .passive

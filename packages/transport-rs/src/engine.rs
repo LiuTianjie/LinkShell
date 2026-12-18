@@ -797,9 +797,13 @@ impl PathTable {
                         && (!measured_only || e.measured_rtt_us().is_some())
                 })
                 .min_by(|(_, a), (_, b)| {
-                    a.measured_rtt_us()
-                        .is_none()
-                        .cmp(&b.measured_rtt_us().is_none())
+                    (tier_want == 0 && a.is_same_lan_v6)
+                        .cmp(&(tier_want == 0 && b.is_same_lan_v6))
+                        .then_with(|| {
+                            a.measured_rtt_us()
+                                .is_none()
+                                .cmp(&b.measured_rtt_us().is_none())
+                        })
                         .then_with(|| a.score_us().total_cmp(&b.score_us()))
                 })
                 .map(|(i, _)| i)
@@ -955,8 +959,10 @@ impl PathTable {
             return None;
         }
 
-        // 5. Same-tier optimization (Tier 0, 1, 3, 4): require >= 3s escalating hold AND measured RTT
-        //    strictly better by >= 5ms hysteresis. Never switch to an unmeasured candidate!
+        // 5. Same-tier optimization (Tier 0, 1, 3, 4): require >= 3s escalating hold AND measured RTT.
+        //    For Tier 0 LAN: NEVER let an idle same-/64 Global IPv6 probe hijack a healthy RFC1918
+        //    IPv4 LAN path carrying live video; conversely promote same-/64 IPv6 -> RFC1918 IPv4 when
+        //    healthy, while preserving Ethernet-over-Wi-Fi upgrades between RFC1918 NICs (>= 5ms).
         let same_tier_best = match cur_tier {
             0 => best_t0,
             1 => best_t1,
@@ -966,23 +972,33 @@ impl PathTable {
         };
         if let Some(idx) = same_tier_best {
             let best = &self.entries[idx];
-            if best.key() != cur_key
-                && best.srtt_us > 0.0
-                && hold_elapsed
-                && (cur.srtt_us <= 0.0 || (cur.score_us() - best.score_us()) >= PATH_HYSTERESIS_US)
-            {
-                let k = best.key();
-                self.active = Some(k);
-                self.active_switched_us = now_us;
-                self.switch_backoff_level = self.switch_backoff_level.saturating_add(1).min(3);
-                return self.active;
+            if best.key() != cur_key && best.srtt_us > 0.0 && hold_elapsed {
+                let should_switch = if cur_tier == 0 {
+                    if !cur.is_same_lan_v6 && best.is_same_lan_v6 {
+                        false
+                    } else if cur.is_same_lan_v6 && !best.is_same_lan_v6 {
+                        cur.srtt_us <= 0.0 || best.srtt_us <= cur.srtt_us + 10_000.0
+                    } else {
+                        cur.srtt_us <= 0.0
+                            || (cur.score_us() - best.score_us()) >= PATH_HYSTERESIS_US
+                    }
+                } else {
+                    cur.srtt_us <= 0.0 || (cur.score_us() - best.score_us()) >= PATH_HYSTERESIS_US
+                };
+                if should_switch {
+                    let k = best.key();
+                    self.active = Some(k);
+                    self.active_switched_us = now_us;
+                    self.switch_backoff_level = self.switch_backoff_level.saturating_add(1).min(3);
+                    return self.active;
+                }
             }
         }
         None
     }
 
     /// Returns non-active candidates due for periodic roaming probes (every 3s; relaxed to 10s
-    /// for lower-tier backup paths when already on a fresh Tier 0 LAN path).
+    /// for lower-tier backup paths or same-/64 IPv6 when already on a fresh Tier 0 RFC1918 LAN).
     /// Skips unresponded symmetric-NAT predicted guesses once connected, and skips probing
     /// Tier 4 TURN paths while a direct/LAN path is fresh (avoiding idle TURN bandwidth).
     pub fn take_due_probes_keys(&mut self, now_us: u64) -> Vec<PathKey> {
@@ -992,6 +1008,9 @@ impl PathTable {
             .unwrap_or(false);
         let active_tier0_fresh = active_entry
             .map(|e| e.tier() == 0 && e.is_fresh(now_us))
+            .unwrap_or(false);
+        let active_rfc1918_tier0_fresh = active_entry
+            .map(|e| e.tier() == 0 && !e.is_same_lan_v6 && e.is_fresh(now_us))
             .unwrap_or(false);
         let mut out = Vec::new();
         for e in &mut self.entries {
@@ -1004,7 +1023,9 @@ impl PathTable {
             if active_non_relayed_fresh && e.is_relayed() {
                 continue;
             }
-            let interval = if active_tier0_fresh && e.tier() > 0 {
+            let interval = if (active_tier0_fresh && e.tier() > 0)
+                || (active_rfc1918_tier0_fresh && e.is_same_lan_v6)
+            {
                 PATH_PROBE_BACKUP_ON_LAN_INTERVAL_US
             } else {
                 PATH_PROBE_INTERVAL_US
@@ -10300,6 +10321,72 @@ mod tests {
         }
         assert_eq!(t2_switches, 0, "Tier 2 direct IPv6 (14ms baseline) must NOT ping-pong with Tailscale on 250ms Wi-Fi pauses");
         assert_eq!(pt2.active_key(), Some(remote_wan_v6));
+    }
+
+    #[test]
+    fn rfc1918_ipv4_lan_pinned_against_same_64_global_ipv6_flapping() {
+        let lan_v4 = PathKey {
+            addr: "192.168.1.9:55403".parse().unwrap(),
+            via_turn: false,
+        };
+        let same_lan_v6 = PathKey {
+            addr: "[2409:8a62:e42:e4f0:4850:26a3:cecb:72ad]:55403"
+                .parse()
+                .unwrap(),
+            via_turn: false,
+        };
+
+        // 1. Live RFC1918 IPv4 LAN carrying 65 Mbps video (16-24ms RTT) must NEVER be hijacked by
+        //    an idle same-/64 global IPv6 probe measuring 8ms RTT!
+        let mut pt = PathTable::default();
+        pt.set_local_v6_lan_prefixes(vec![[0x2409, 0x8a62, 0x0e42, 0xe4f0]]);
+        pt.add_candidate_ex(lan_v4.addr, false, false, false);
+        pt.add_candidate_ex(same_lan_v6.addr, false, false, false);
+        assert_eq!(pt.on_rtt_key(lan_v4, 16_000, 100_000), Some(lan_v4));
+        assert_eq!(pt.active_key(), Some(lan_v4));
+        assert!(!pt.active_entry().unwrap().is_same_lan_v6);
+
+        let mut switches = 0u32;
+        for step in 1..=20u64 {
+            let t = 100_000 + step * 1_000_000;
+            if pt.on_rtt_key(lan_v4, 18_000 + (step % 3) * 3_000, t).is_some() {
+                switches += 1;
+            }
+            if pt.on_rtt_key(same_lan_v6, 7_500, t + 50_000).is_some() {
+                switches += 1;
+            }
+        }
+        assert_eq!(
+            switches, 0,
+            "idle same-/64 Global IPv6 probes must NEVER hijack active RFC1918 IPv4 LAN"
+        );
+        assert_eq!(pt.active_key(), Some(lan_v4));
+
+        // 2. Probing same-/64 IPv6 relaxes to 10s while RFC1918 IPv4 LAN stays fresh.
+        let t_base = 25_000_000;
+        pt.on_rx_key(lan_v4, t_base);
+        let first_probe = pt.take_due_probes_keys(t_base);
+        assert_eq!(first_probe, vec![same_lan_v6]);
+        pt.on_rx_key(lan_v4, t_base + 4_000_000);
+        assert!(
+            pt.take_due_probes_keys(t_base + 4_000_000).is_empty(),
+            "same-/64 IPv6 must not be probed every 3s while RFC1918 IPv4 LAN is fresh"
+        );
+        pt.on_rx_key(lan_v4, t_base + 10_100_000);
+        assert_eq!(
+            pt.take_due_probes_keys(t_base + 10_100_000),
+            vec![same_lan_v6]
+        );
+
+        // 3. If RFC1918 IPv4 genuinely goes stale (>2.5s), instant failover to warm same-/64 IPv6 works.
+        let t_failover = t_base + 13_000_000;
+        assert_eq!(pt.on_rtt_key(same_lan_v6, 10_000, t_failover), Some(same_lan_v6));
+        assert_eq!(pt.active_key(), Some(same_lan_v6));
+
+        // 4. When RFC1918 IPv4 recovers cleanly after hold, it promotes back to RFC1918 IPv4 and stays pinned.
+        let t_recover = t_failover + 4_000_000;
+        assert_eq!(pt.on_rtt_key(lan_v4, 14_000, t_recover), Some(lan_v4));
+        assert_eq!(pt.active_key(), Some(lan_v4));
     }
 
     #[test]

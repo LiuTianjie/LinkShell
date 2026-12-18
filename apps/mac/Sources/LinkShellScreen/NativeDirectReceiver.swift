@@ -121,7 +121,7 @@ public final class NativeDirectReceiver {
 
   public init(
     frameSink: DesktopScreenFrameSink,
-    smooth: Bool = true,
+    smooth: Bool = false,
     preferH264: Bool = false,
     audioMuted: Bool = false
   ) {
@@ -321,12 +321,12 @@ public final class NativeDirectReceiver {
     scrollAccumDy += dy
 
     let now = ProcessInfo.processInfo.systemUptime
-    if now - lastScrollPointerSentAt >= 0.004 {
+    if now - lastScrollPointerSentAt >= 0.002 {
       flushAccumulatedScroll(transport: transport)
       return
     }
     guard scrollFlushTimer == nil else { return }
-    let remaining = max(0.0005, 0.004 - (now - lastScrollPointerSentAt))
+    let remaining = max(0.0005, 0.002 - (now - lastScrollPointerSentAt))
     let timer = DispatchSource.makeTimerSource(queue: queue)
     timer.schedule(deadline: .now() + remaining)
     timer.setEventHandler { [weak self] in
