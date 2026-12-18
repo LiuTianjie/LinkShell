@@ -71,17 +71,18 @@ export function PageHeader({ title, actions = [], children, compact = false, nat
 }
 
 /** A search field in the page's own style (tab pages have no native search bar). */
-export function PageSearch({ value, onChangeText, placeholder, action }: { value: string; onChangeText: (text: string) => void; placeholder: string; action?: PageAction }) {
+export function PageSearch({ value, onChangeText, placeholder, action, compact = false }: { value: string; onChangeText: (text: string) => void; placeholder: string; action?: PageAction; compact?: boolean }) {
   const { fontScale } = useWindowDimensions();
+  const minHeight = compact ? Math.max(36, Math.ceil(18 * fontScale) + 12) : Math.max(44, Math.ceil(20 * fontScale) + 14);
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 10, marginTop: 4 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 10, marginTop: compact ? 0 : 4 }}>
     <View
       style={{
         flex: 1,
         flexDirection: "row",
         alignItems: "center",
         gap: 8,
-        minHeight: Math.max(44, Math.ceil(20 * fontScale) + 14),
+        minHeight,
         paddingHorizontal: 11,
         borderRadius: radius.control,
         borderCurve: "continuous",

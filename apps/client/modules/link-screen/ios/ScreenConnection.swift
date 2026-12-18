@@ -23,7 +23,7 @@ final class ScreenConnection {
   private var audioAvailable = false
   private var audioSyncPending = false
   private var micEnabled = false
-  private var micMode = "ptt"
+  private var micMode = "handsfree"
   private var micTalking = false
   private var micAutoSwitch = true
   private var micAvailable = false
@@ -212,7 +212,7 @@ final class ScreenConnection {
       guard !self.closed else { return }
       let hostChanged = self.micEnabled != enabled || self.micAutoSwitch != autoSwitch
       self.micEnabled = enabled
-      self.micMode = mode == "handsfree" ? "handsfree" : "ptt"
+      self.micMode = mode == "ptt" ? "ptt" : "handsfree"
       self.micTalking = talking
       self.micAutoSwitch = autoSwitch
       let activeLocal = enabled && self.session.active && self.micHostInstalled

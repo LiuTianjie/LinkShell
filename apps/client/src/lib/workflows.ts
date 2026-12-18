@@ -1,14 +1,63 @@
 import { type TimelineItem, type WorkflowRecord, type WorkflowRecords } from "@linkshell/client-core";
 import type { SubagentInfo, Workflow, WorkflowAgent, WorkflowAgentState } from "@linkshell/wire";
 
+type ToolItem = Extract<TimelineItem, { kind: "tool" }>;
+type SubagentDetail = Extract<NonNullable<ToolItem["detail"]>, { type: "subagent" }>;
+
+interface EnrichedToolCache {
+  task: string | undefined;
+  state: SubagentDetail["state"];
+  workflow: Workflow | undefined;
+  result: ToolItem;
+}
+
+const enrichedToolCache = new WeakMap<ToolItem, EnrichedToolCache>();
+
+function enrichWorkflowTool(
+  item: ToolItem,
+  workflow: Workflow | undefined,
+  record: WorkflowRecord | undefined,
+  entry: SubagentInfo | undefined,
+): ToolItem {
+  const detail = item.detail?.type === "subagent" ? item.detail : undefined;
+  const task = detail?.task ?? record?.task ?? entry?.task;
+  const state = detail?.state ?? entry?.state ?? (entry?.running ? "running" : entry?.failed ? "failed" : undefined);
+  if (
+    detail &&
+    detail.action === "spawn" &&
+    detail.task === task &&
+    detail.state === state &&
+    detail.workflow === workflow
+  ) {
+    return item;
+  }
+  const cached = enrichedToolCache.get(item);
+  if (cached && cached.task === task && cached.state === state && cached.workflow === workflow) {
+    return cached.result;
+  }
+  const result: ToolItem = {
+    ...item,
+    detail: {
+      ...detail,
+      type: "subagent",
+      action: "spawn",
+      task,
+      state,
+      workflow,
+    },
+  };
+  enrichedToolCache.set(item, { task, state, workflow, result });
+  return result;
+}
+
 /** Keep paginated child placeholders out of the main conversation, without discarding their transcripts. */
 export function sessionTimelineItems(items: TimelineItem[], records: WorkflowRecords | undefined, listed: SubagentInfo[] | undefined): TimelineItem[] {
   const workflows = new Map<string, Workflow>();
   const parents = new Map<string, string>();
   const children = new Set<string>();
   const entries = new Map(listed?.map((entry) => [entry.toolCallId, entry]));
-  const visit = (items: TimelineItem[], parent?: string) => {
-    for (const item of items) {
+  const visit = (list: TimelineItem[], parent?: string) => {
+    for (const item of list) {
       if (item.kind !== "tool") continue;
       if (parent) parents.set(item.id, parent);
       if (item.detail?.type === "subagent" && item.detail.workflow) workflows.set(item.id, item.detail.workflow);
@@ -36,19 +85,29 @@ export function sessionTimelineItems(items: TimelineItem[], records: WorkflowRec
       parent = parents.get(parent);
     }
   }
-  return items.flatMap<TimelineItem>((item) => {
-    if (item.kind !== "tool") return [item];
-    if (children.has(item.id)) return [];
-    const workflow = workflows.get(item.id);
-    const entry = entries.get(item.id);
-    if (!workflow && !entry) return [item];
-    const detail = item.detail?.type === "subagent" ? item.detail : undefined;
-    return [{ ...item, detail: { ...detail, type: "subagent", action: "spawn",
-      task: detail?.task ?? records?.[item.id]?.task ?? entry?.task,
-      state: detail?.state ?? entry?.state ?? (entry?.running ? "running" : entry?.failed ? "failed" : undefined),
-      workflow,
-    } }];
-  });
+  let out: TimelineItem[] | undefined;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    let next: TimelineItem | undefined = item;
+    if (item.kind === "tool") {
+      if (children.has(item.id)) {
+        next = undefined;
+      } else {
+        const workflow = workflows.get(item.id);
+        const entry = entries.get(item.id);
+        if (workflow || entry) {
+          next = enrichWorkflowTool(item, workflow, records?.[item.id], entry);
+        }
+      }
+    }
+    if (next !== item) {
+      out ??= items.slice(0, i);
+    }
+    if (out && next !== undefined) {
+      out.push(next);
+    }
+  }
+  return out ?? items;
 }
 
 export const workflowStateText = {

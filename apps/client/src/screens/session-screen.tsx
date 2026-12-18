@@ -1,4 +1,4 @@
-import type { AsyncQuestion } from "@linkshell/wire";
+import type { AsyncQuestion, ContentBlock, QuestionAnswer, SessionConfigOption } from "@linkshell/wire";
 import { ComputerPreviewVisible, setComputerPreviewMode, useComputerPreview } from "@/lib/use-computer-preview";
 import { answeredQuestions, cardsAtTurnEnd, openWrapUp, shownQueue, workflowIsLive, type TimelineItem } from "@linkshell/client-core";
 import * as Clipboard from "expo-clipboard";
@@ -13,6 +13,7 @@ import { useHeaderHeight, useIsFocused } from "expo-router/react-navigation";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { speakNativeText, stopNativeSpeaking } from "../../modules/link-layout";
 import { AgentTile } from "@/components/agent-tile";
+import { PadSessionHeader, type SessionPaneHeaderConfig } from "@/components/pad";
 import { AsyncQuestionCard } from "@/components/async-question-card";
 import { Composer } from "@/components/composer";
 import { ConnectionBanner } from "@/components/connection-banner";
@@ -37,7 +38,7 @@ import { LinkBase } from "@/lib/links";
 import { describeActionError, useLocale } from "@/lib/locale";
 import { isMcpAppsCapable } from "@/lib/mcp-app";
 import { useActions, useClient, useConnection, useConnectionSettling, useConnectionStatus, useSessionSubscription } from "@/lib/client";
-import { sessionTitle } from "@/lib/describe";
+import { needsAttention, sessionTitle } from "@/lib/describe";
 import { baseName } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { BranchTag } from "@/components/branch-tag";
@@ -45,7 +46,7 @@ import { branchOf, useGitInfo } from "@/lib/worktree";
 import { agentLook, tierCopy } from "@/theme/agents";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
-import { HeaderActions, useHeaderTitleWidth, type HeaderAction } from "@/components/header-actions";
+import { HeaderActions, useHeaderTitleWidth, type HeaderAction, type HeaderMenuItem } from "@/components/header-actions";
 import { LiveWorkflowsBar } from "@/components/workflow";
 import { sessionTimelineItems } from "@/lib/workflows";
 import { SessionWorkspace, useSessionWorkspace, type Panel } from "@/components/session-workspace";
@@ -59,6 +60,9 @@ import { GoalCard } from "@/components/goal-card";
 import { turnActivity } from "@/lib/turn-activity";
 
 const NO_ITEMS: TimelineItem[] = [];
+const EMPTY_CONFIG: SessionConfigOption[] = [];
+const EMPTY_SET = new Set<string>();
+const EMPTY_MENU_ITEMS: HeaderMenuItem[] = [];
 
 function ComputerPreviewProbe({
   sessionId,
@@ -152,6 +156,7 @@ export function SessionContent({
   navigation = !embedded,
   toolbarActions = [],
   suppressChangesAction = false,
+  paneHeader,
   onOpenPanel,
   onDismiss,
   panelsBeside = false,
@@ -166,6 +171,7 @@ export function SessionContent({
   consumedBottomInset?: number;
   toolbarActions?: HeaderAction[];
   suppressChangesAction?: boolean;
+  paneHeader?: SessionPaneHeaderConfig;
   onOpenPanel?: (panel: Panel) => void;
   onDismiss?: () => void;
   panelsBeside?: boolean;
@@ -204,15 +210,38 @@ export function SessionContent({
   const sideCount = useClient((state) => state.sides[id]?.length ?? 0);
   const actions = useActions();
   const sideBeside = onOpenPanel ? panelsBeside : workspace?.split === true;
-  const openSide = (sideId?: string) => {
-    if (sideBeside && onOpenPanel) onOpenPanel("side");
-    else if (sideBeside) workspace?.show("side");
-    else router.push({ pathname: "/session/[id]/side", params: sideId ? { id, side: sideId } : { id } });
-  };
+  const sideContextRef = useRef({ sideBeside, onOpenPanel, workspace });
+  sideContextRef.current = { sideBeside, onOpenPanel, workspace };
+  const openSide = useCallback(
+    (sideId?: string) => {
+      const { sideBeside: beside, onOpenPanel: openPanel, workspace: ws } = sideContextRef.current;
+      if (beside && openPanel) openPanel("side");
+      else if (beside) ws?.show("side");
+      else router.push({ pathname: "/session/[id]/side", params: sideId ? { id, side: sideId } : { id } });
+    },
+    [id],
+  );
   const permissions = view?.permissions;
-  const waitingCalls = useMemo(() => new Set((permissions ?? []).flatMap((request) => (request.toolCallId ? [request.toolCallId] : []))), [permissions]);
-  const askAboutQuote = agentInfo?.capabilities.side && online ? (quote: string) => { quoteForSide(id, quote); openSide(); } : undefined;
+  const waitingCallsKey = (permissions ?? [])
+    .map((request) => request.toolCallId ?? "")
+    .filter(Boolean)
+    .join("\0");
+  const waitingCalls = useMemo(
+    () => (waitingCallsKey ? new Set(waitingCallsKey.split("\0")) : EMPTY_SET),
+    [waitingCallsKey],
+  );
+  const canAskQuote = Boolean(agentInfo?.capabilities.side && online);
+  const askAboutQuoteImpl = useCallback(
+    (quote: string) => {
+      quoteForSide(id, quote);
+      openSide();
+    },
+    [id, openSide],
+  );
+  const askAboutQuote = canAskQuote ? askAboutQuoteImpl : undefined;
   const commandControls = useSessionCommands(id, openSide);
+  const commandSendRef = useRef(commandControls.send);
+  commandSendRef.current = commandControls.send;
   const hasDraft = useHasComposerDraft(id);
   const { computer, link } = useConnection();
   const hasComputerPreviewRef = useRef(false);
@@ -256,14 +285,50 @@ export function SessionContent({
   const items = view?.items ?? NO_ITEMS;
   const turnBreaks = view?.turnBreaks;
   const timelineItems = useMemo(() => sessionTimelineItems(cardsAtTurnEnd(items, turnBreaks), workflows, subagents), [items, turnBreaks, workflows, subagents]);
-  const questions = useMemo(() => {
-    const answered = new Map(items.flatMap((item) => (item.kind === "user" && !item.failed && !item.pending ? item.blocks.flatMap((block) => (block.type === "text" ? answeredQuestions(block.text) : [])) : [])));
-    return {
-      answered,
-      pending: summary?.asyncQuestions ? new Set(summary.asyncQuestions.map((question) => question.id)) : undefined,
-      answer: (question: AsyncQuestion, answer: string) => actions.answerAsync(id, question, answer),
-    };
-  }, [items, actions, id, summary?.asyncQuestions]);
+  const timelineItemsRef = useRef(timelineItems);
+  timelineItemsRef.current = timelineItems;
+  // Decouple answered-question map from streaming agent/thought chunks so `TimelineQuestions` stays stable.
+  const answeredUserSig = useMemo(() => {
+    let sig = "";
+    for (const item of items) {
+      if (item.kind === "user" && !item.failed && !item.pending) {
+        sig += `${item.id}:${item.blocks.length};`;
+      }
+    }
+    return sig;
+  }, [items]);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const answeredMap = useMemo(() => {
+    void answeredUserSig;
+    return new Map(
+      itemsRef.current.flatMap((item) =>
+        item.kind === "user" && !item.failed && !item.pending
+          ? item.blocks.flatMap((block) => (block.type === "text" ? answeredQuestions(block.text) : []))
+          : [],
+      ),
+    );
+  }, [answeredUserSig]);
+  const pendingQuestionsKey = useMemo(
+    () => summary?.asyncQuestions?.map((question) => question.id).join("\0") ?? "",
+    [summary?.asyncQuestions],
+  );
+  const pendingQuestionIds = useMemo(
+    () => (pendingQuestionsKey ? new Set(pendingQuestionsKey.split("\0")) : undefined),
+    [pendingQuestionsKey],
+  );
+  const answerAsync = useCallback(
+    (question: AsyncQuestion, answer: string) => actions.answerAsync(id, question, answer),
+    [actions, id],
+  );
+  const questions = useMemo(
+    () => ({
+      answered: answeredMap,
+      pending: pendingQuestionIds,
+      answer: answerAsync,
+    }),
+    [answeredMap, pendingQuestionIds, answerAsync],
+  );
   const openBox = useMemo(() => openWrapUp(items), [items]);
   const wrapUp = useMemo(() => ({
     open: openBox,
@@ -378,66 +443,465 @@ export function SessionContent({
   const showMcpEntry = online && (mcpAppsCount > 0 || agentInfo?.capabilities.mcpApps === true);
   const hasMcpToolbar = mcpAppsCount > 0 && !toolbarActions.some((action) => action.key === "mcp");
   const [forking, setForking] = useState(false);
-  const fork = (itemId: string | undefined, worktree: boolean) => {
-    if (forking) return;
-    setForking(true);
-    actions
-      .forkSession(id, { itemId, worktree })
-      .then((session) => {
-        haptics.success();
-        router.push({ pathname: "/session/[id]", params: { id: session.id } });
-      })
-      .catch((reason: unknown) => {
-        haptics.error();
-        Alert.alert(
-          pick({ zh: "分叉失败", en: "Fork failed", ja: "フォークに失敗しました" }),
-          describeActionError(reason),
-        );
-      })
-      .finally(() => setForking(false));
-  };
-  const askFork = (itemId?: string) => {
-    Alert.alert(
-      itemId
-        ? pick({ zh: "从这里分叉", en: "Fork from here", ja: "ここからフォーク" })
-        : pick({ zh: "分叉会话", en: "Fork Session", ja: "セッションをフォーク" }),
-      itemId
-        ? pick({
-            zh: "新会话带着到这条回复为止的对话，这个会话不受影响。",
-            en: "Starts a new session with history up to this turn; the current session stays untouched.",
-            ja: "この返信までの履歴を引き継ぐ新しいセッションを作成します。",
-          })
-        : pick({
-            zh: "新会话带着到现在为止的对话，这个会话不受影响。",
-            en: "Starts a new session with the conversation so far; the current session stays untouched.",
-            ja: "ここまでの履歴を引き継ぐ新しいセッションを作成します。",
-          }),
-      [
-        { text: t("common.cancel"), style: "cancel" },
-        {
-          text: pick({ zh: "在当前目录继续", en: "Continue in current directory", ja: "現在のディレクトリで続行" }),
-          onPress: () => fork(itemId, false),
-        },
-        ...(git
-          ? [
-              {
-                text: pick({ zh: "在新的 worktree 里继续", en: "Continue in new Git worktree", ja: "新しい Worktree で続行" }),
-                onPress: () => fork(itemId, true),
-              },
-            ]
-          : []),
-      ],
-    );
-  };
+  const forkStateRef = useRef({ forking, git });
+  forkStateRef.current = { forking, git };
+  const fork = useCallback(
+    (itemId: string | undefined, worktree: boolean) => {
+      if (forkStateRef.current.forking) return;
+      setForking(true);
+      actions
+        .forkSession(id, { itemId, worktree })
+        .then((session) => {
+          haptics.success();
+          router.push({ pathname: "/session/[id]", params: { id: session.id } });
+        })
+        .catch((reason: unknown) => {
+          haptics.error();
+          Alert.alert(
+            pick({ zh: "分叉失败", en: "Fork failed", ja: "フォークに失敗しました" }),
+            describeActionError(reason),
+          );
+        })
+        .finally(() => setForking(false));
+    },
+    [actions, id, pick],
+  );
+  const askFork = useCallback(
+    (itemId?: string) => {
+      Alert.alert(
+        itemId
+          ? pick({ zh: "从这里分叉", en: "Fork from here", ja: "ここからフォーク" })
+          : pick({ zh: "分叉会话", en: "Fork Session", ja: "セッションをフォーク" }),
+        itemId
+          ? pick({
+              zh: "新会话带着到这条回复为止的对话，这个会话不受影响。",
+              en: "Starts a new session with history up to this turn; the current session stays untouched.",
+              ja: "この返信までの履歴を引き継ぐ新しいセッションを作成します。",
+            })
+          : pick({
+              zh: "新会话带着到现在为止的对话，这个会话不受影响。",
+              en: "Starts a new session with the conversation so far; the current session stays untouched.",
+              ja: "ここまでの履歴を引き継ぐ新しいセッションを作成します。",
+            }),
+        [
+          { text: t("common.cancel"), style: "cancel" },
+          {
+            text: pick({ zh: "在当前目录继续", en: "Continue in current directory", ja: "現在のディレクトリで続行" }),
+            onPress: () => fork(itemId, false),
+          },
+          ...(forkStateRef.current.git
+            ? [
+                {
+                  text: pick({ zh: "在新的 worktree 里继续", en: "Continue in new Git worktree", ja: "新しい Worktree で続行" }),
+                  onPress: () => fork(itemId, true),
+                },
+              ]
+            : []),
+        ],
+      );
+    },
+    [fork, pick, t],
+  );
 
-  const guard = async (work: () => Promise<unknown>, failure: string) => {
+  const guard = useCallback(async (work: () => Promise<unknown>, failure: string) => {
     try {
       await work();
     } catch (error) {
       haptics.error();
       Alert.alert(failure, describeActionError(error));
     }
-  };
+  }, []);
+
+  const openOutline = useCallback(() => setOutlineOpen(true), []);
+  const closeOutline = useCallback(() => setOutlineOpen(false), []);
+  const onSelectOutlineIndex = useCallback((timelineIndex: number) => {
+    const targetId = timelineItemsRef.current[timelineIndex]?.id;
+    if (targetId) listRef.current?.scrollToItemId(targetId, true);
+  }, []);
+  const handlePreviewProbeState = useCallback((active: boolean, mode: "shown" | "collapsed" | "hidden") => {
+    hasComputerPreviewRef.current = active;
+    previewModeRef.current = mode;
+  }, []);
+  const openScreen = useCallback(() => {
+    if (hasComputerPreviewRef.current && previewModeRef.current !== "shown") {
+      setComputerPreviewMode(JSON.stringify([computer.key, id]), "shown");
+    } else {
+      router.push("/screen");
+    }
+  }, [computer.key, id]);
+  const openChanges = useCallback(() => {
+    haptics.selection();
+    const { onOpenPanel: openPanel, workspace: ws } = sideContextRef.current;
+    if (openPanel) openPanel("changes");
+    else if (ws) ws.show("changes");
+    else router.push({ pathname: "/session/[id]/changes", params: { id } });
+  }, [id]);
+
+  const tier = agentInfo?.tier;
+  const canFork = tier !== "terminal" && online;
+  const subagentsLabel = taskCount
+    ? pick({ zh: `后台任务（${tasksRunning}）`, en: `Tasks (${tasksRunning})`, ja: `タスク (${tasksRunning})` })
+    : hasWorkflows
+      ? pick({ zh: "Agent 与工作流", en: "Agents & Workflows", ja: "Agent とワークフロー" })
+      : subagentsRunning
+        ? pick({ zh: `子 Agent（${subagentsRunning}）`, en: `Subagents (${subagentsRunning})`, ja: `サブエージェント (${subagentsRunning})` })
+        : pick({ zh: "子 Agent", en: "Subagents", ja: "サブエージェント" });
+
+  const hasGoalAction = commandControls.commands.some((command) => command.name === "goal") || Boolean(view?.goal);
+  const canRelease = tier === "handoff" && driver === "remote";
+  const summaryRef = useRef(summary);
+  summaryRef.current = summary;
+  const summaryArchived = summary?.archived ?? false;
+  const summaryCwd = summary?.cwd;
+  const summaryNativeId = summary?.nativeId;
+  const paneOpenTerminal = paneHeader?.onOpenTerminal;
+  const paneOpenFiles = paneHeader?.onOpenFiles;
+
+  const moreMenuItems = useMemo<HeaderMenuItem[]>(() => {
+    if (!summaryCwd || summaryNativeId === undefined) return EMPTY_MENU_ITEMS;
+    return [
+      ...(canAskQuote
+        ? [
+            {
+              section: "ask",
+              title: sideCount
+                ? pick({ zh: `旁支对话（${sideCount}）`, en: `Side Chat (${sideCount})`, ja: `サイド会話 (${sideCount})` })
+                : pick({ zh: "旁支对话", en: "Side Chat", ja: "サイド会話" }),
+              subtitle: pick({ zh: "问一句，不打断这一轮", en: "Ask without interrupting", ja: "現在のターンを止めずに質問" }),
+              icon: { sf: "bubble.left.and.text.bubble.right", md: "forum" } as const,
+              onPress: () => openSide(),
+            },
+          ]
+        : []),
+      ...(hasGoalAction
+        ? [
+            {
+              section: "ask",
+              title: pick({ zh: "持续目标", en: "Session Goal", ja: "継続ゴール" }),
+              icon: { sf: "target", md: "flag" } as const,
+              onPress: () => router.push({ pathname: "/session/[id]/goal", params: { id } }),
+            },
+          ]
+        : []),
+      {
+        section: "steer",
+        title: t("session.ttsReadAloud"),
+        subtitle: ttsEnabled ? t("session.ttsEnabled") : t("session.ttsDisabled"),
+        icon: ttsEnabled
+          ? ({ sf: "speaker.wave.2.fill", md: "volume_up" } as const)
+          : ({ sf: "speaker.slash", md: "volume_off" } as const),
+        onPress: toggleCommuterTts,
+      },
+      {
+        section: "steer",
+        title: t("nav.settings"),
+        icon: { sf: "slider.horizontal.3", md: "tune" },
+        onPress: () => router.push({ pathname: "/session/[id]/settings", params: { id } }),
+      },
+      ...(canFork
+        ? [
+            {
+              section: "steer",
+              title: pick({ zh: "分叉会话", en: "Fork Session", ja: "セッションをフォーク" }),
+              icon: { sf: "arrow.triangle.branch", md: "fork_right" } as const,
+              onPress: () => askFork(),
+            },
+          ]
+        : []),
+      ...(canRelease
+        ? [
+            {
+              section: "steer",
+              title: pick({ zh: "交还电脑", en: "Hand back to computer", ja: "PC へ操作を戻す" }),
+              icon: { sf: "laptopcomputer", md: "laptop_mac" } as const,
+              onPress: () =>
+                void guard(
+                  () => actions.release(id),
+                  pick({ zh: "交还失败", en: "Release failed", ja: "切り替えに失敗しました" }),
+                ),
+            },
+          ]
+        : []),
+      {
+        section: "look",
+        title: t("session.outline"),
+        icon: { sf: "magnifyingglass", md: "search" },
+        onPress: openOutline,
+      },
+      ...(hasSubagents
+        ? [
+            {
+              section: "look",
+              title: subagentsLabel,
+              icon: { sf: "square.stack.3d.up", md: "layers" } as const,
+              onPress: () => router.push({ pathname: "/session/[id]/agents", params: { id } }),
+            },
+          ]
+        : []),
+      {
+        section: "look",
+        title: t("nav.changes"),
+        icon: { sf: "plus.forwardslash.minus", md: "difference" },
+        onPress: openChanges,
+      },
+      {
+        section: "look",
+        title: t("nav.screen"),
+        icon: { sf: "desktopcomputer", md: "desktop_windows" },
+        onPress: openScreen,
+      },
+      {
+        section: "look",
+        title: pick({ zh: "打开终端", en: "Open Terminal", ja: "ターミナルを開く" }),
+        icon: { sf: "terminal", md: "terminal" },
+        onPress: () => {
+          if (paneOpenTerminal) {
+            paneOpenTerminal();
+            return;
+          }
+          void link
+            .call("terminals.create", { cwd: summaryCwd })
+            .then(({ terminal: created }) => {
+              router.push({ pathname: "/terminal/[id]", params: { id: created.id } });
+            })
+            .catch((error: unknown) => {
+              Alert.alert(
+                pick({ zh: "打开终端失败", en: "Failed to open terminal", ja: "ターミナルを開けませんでした" }),
+                describeActionError(error),
+              );
+            });
+        },
+      },
+      {
+        section: "look",
+        title: t("nav.ports"),
+        icon: { sf: "globe", md: "language" },
+        onPress: () => {
+          const { onOpenPanel: openPanel, workspace: ws } = sideContextRef.current;
+          if (openPanel) openPanel("preview");
+          else if (ws) ws.show("preview");
+          else router.push({ pathname: "/ports", params: { cwd: summaryCwd } });
+        },
+      },
+      {
+        section: "look",
+        title: t("nav.files"),
+        icon: { sf: "folder", md: "folder_open" },
+        onPress: () =>
+          paneOpenFiles
+            ? paneOpenFiles()
+            : router.push({ pathname: "/files", params: { path: summaryCwd } }),
+      },
+      ...(showMcpEntry
+        ? [
+            {
+              section: "look",
+              title: mcpAppsCount > 0
+                ? pick({ zh: `MCP 应用（${mcpAppsCount}）`, en: `MCP Apps (${mcpAppsCount})`, ja: `MCP アプリ (${mcpAppsCount})` })
+                : pick({ zh: "MCP 应用", en: "MCP Apps", ja: "MCP アプリ" }),
+              icon: { sf: "puzzlepiece.extension", md: "extension" } as const,
+              onPress: () => router.push({ pathname: "/session/[id]/mcp", params: { id } }),
+            },
+          ]
+        : []),
+      {
+        section: "keep",
+        title: t("session.rename"),
+        icon: { sf: "pencil", md: "edit" },
+        onPress: () => {
+          if (summaryRef.current) renameSession(summaryRef.current);
+        },
+      },
+      {
+        section: "keep",
+        title: summaryArchived ? t("session.restore") : t("session.archive"),
+        icon: summaryArchived
+          ? { sf: "tray.and.arrow.up", md: "unarchive" }
+          : { sf: "archivebox", md: "archive" },
+        onPress: () => {
+          const current = summaryRef.current;
+          if (!current) return;
+          void toggleArchived(current, actions).then((done) => {
+            if (done && !current.archived) leaveSession();
+          });
+        },
+      },
+      {
+        section: "keep",
+        title: t("common.copy"),
+        icon: { sf: "doc.on.doc", md: "content_copy" },
+        children: [
+          {
+            title: "Session ID",
+            icon: { sf: "number", md: "tag" },
+            onPress: () => {
+              void Clipboard.setStringAsync(summaryNativeId);
+              haptics.success();
+            },
+          },
+          {
+            title: pick({ zh: "项目路径", en: "Project Path", ja: "プロジェクトパス" }),
+            icon: { sf: "folder", md: "folder" },
+            onPress: () => {
+              void Clipboard.setStringAsync(summaryCwd);
+              haptics.success();
+            },
+          },
+        ],
+      },
+      {
+        section: "keep",
+        title: t("session.delete"),
+        icon: { sf: "trash", md: "delete" },
+        destructive: true,
+        onPress: () => {
+          if (summaryRef.current) confirmDelete(summaryRef.current, actions, leaveSession);
+        },
+      },
+    ];
+  }, [
+    summaryCwd,
+    summaryNativeId,
+    summaryArchived,
+    canAskQuote,
+    sideCount,
+    pick,
+    openSide,
+    hasGoalAction,
+    id,
+    t,
+    ttsEnabled,
+    toggleCommuterTts,
+    canFork,
+    askFork,
+    canRelease,
+    guard,
+    actions,
+    openOutline,
+    hasSubagents,
+    subagentsLabel,
+    openChanges,
+    openScreen,
+    paneOpenTerminal,
+    link,
+    paneOpenFiles,
+    showMcpEntry,
+    mcpAppsCount,
+    leaveSession,
+  ]);
+
+  const queue = useMemo(() => shownQueue(summary?.queue, queueing), [summary?.queue, queueing]);
+
+  const rawActivity = summary
+    ? turnActivity({
+        session: summary,
+        progress: promptProgress,
+        online,
+        connecting,
+        settling: settling && (cachedAtOpen || wasReady.current || items.length > 0),
+        locked: linkStatus === "locked",
+        ready,
+        hasPermission: !!view?.permissions.length,
+        queued: queue.length,
+        view,
+      })
+    : undefined;
+  const actLabel = rawActivity?.label;
+  const actTone = rawActivity?.tone;
+  const actAnimated = rawActivity?.animated;
+  const actStartedAt = rawActivity?.startedAt;
+  const activity = useMemo(
+    () =>
+      actLabel !== undefined && actTone !== undefined && actAnimated !== undefined
+        ? { label: actLabel, tone: actTone, animated: actAnimated, startedAt: actStartedAt }
+        : undefined,
+    [actLabel, actTone, actAnimated, actStartedAt],
+  );
+
+  const onAutoStartVoiceConsumed = useCallback(() => setQuickVoicePending(false), []);
+  const handleSend = useCallback((content: ContentBlock[], steer?: boolean) => {
+    // Sent while reading back: what was just said is the thing to look at.
+    listRef.current?.followNow();
+    return commandSendRef.current(content, steer);
+  }, []);
+  const handleStop = useCallback(
+    () => guard(() => actions.cancel(id), pick({ zh: "停止失败", en: "Stop failed", ja: "停止に失敗しました" })),
+    [actions, guard, id, pick],
+  );
+  const handleUnqueue = useCallback(
+    (clientMessageId: string) =>
+      void guard(
+        () => actions.unqueue(id, clientMessageId).then(() => {}),
+        pick({ zh: "取消失败", en: "Unqueue failed", ja: "取り消しに失敗しました" }),
+      ),
+    [actions, guard, id, pick],
+  );
+  const handleTakeQueued = useCallback(
+    (clientMessageId: string) => actions.takeQueued(id, clientMessageId),
+    [actions, id],
+  );
+  const handleSendQueuedNow = useCallback(
+    (clientMessageId: string) =>
+      guard(
+        () => actions.sendQueuedNow(id, clientMessageId),
+        pick({ zh: "发送失败", en: "Send failed", ja: "送信失敗" }),
+      ),
+    [actions, guard, id, pick],
+  );
+  const handleReorderQueue = useCallback(
+    (clientMessageIds: string[]) =>
+      void guard(
+        () => actions.reorderQueue(id, clientMessageIds),
+        pick({ zh: "调整顺序失败", en: "Reorder failed", ja: "並び替えに失敗しました" }),
+      ),
+    [actions, guard, id, pick],
+  );
+  const handleCommands = useCallback(
+    () => router.push({ pathname: "/session/[id]/commands", params: { id } }),
+    [id],
+  );
+  const handleRespond = useCallback(
+    (requestId: string, optionId: string) => actions.respond(id, requestId, optionId),
+    [actions, id],
+  );
+  const handleAnswer = useCallback(
+    (requestId: string, answers: QuestionAnswer[]) => actions.answer(id, requestId, answers),
+    [actions, id],
+  );
+  const handleTakeover = useCallback(() => actions.takeover(id), [actions, id]);
+  const handleForkQuick = useCallback(async () => {
+    const session = await actions.forkSession(id, { worktree: false });
+    router.push({ pathname: "/session/[id]", params: { id: session.id } });
+  }, [actions, id]);
+  const handleSettings = useCallback(
+    () => router.push({ pathname: "/session/[id]/settings", params: { id } }),
+    [id],
+  );
+
+  const hasLiveWorkflow = useMemo(
+    () => Object.values(workflows ?? {}).some((record) => workflowIsLive(record.workflow)),
+    [workflows],
+  );
+  const viewGoal = view?.goal;
+  const summaryAgent = summary?.agent;
+  const summaryAsyncQuestions = summary?.asyncQuestions;
+  const composerLeadingContent = useMemo(
+    () =>
+      summaryAgent ? (
+        <>
+          <SessionNotices sessionId={id} />
+          <AgentInteractions agent={summaryAgent} />
+          {summaryAsyncQuestions?.length ? (
+            <AsyncQuestionCard sessionId={id} questions={summaryAsyncQuestions} agentName={look.name} disabled={!online} />
+          ) : null}
+          {viewGoal ? <GoalCard sessionId={id} goal={viewGoal} /> : null}
+          {tasksRunning > 0 || subagentsRunning > 0 || hasLiveWorkflow ? (
+            <LiveWorkflowsBar sessionId={id} subagentsRunning={subagentsRunning} />
+          ) : null}
+        </>
+      ) : null,
+    [summaryAgent, id, summaryAsyncQuestions, look.name, online, viewGoal, tasksRunning, subagentsRunning, hasLiveWorkflow],
+  );
 
   if (!summary) {
     return (
@@ -473,12 +937,10 @@ export function SessionContent({
     );
   }
 
-  const tier = agentInfo?.tier;
   const branch = branchOf(git) ?? summary.worktree?.branch;
   const subtitle = branch
     ? baseName(summary.worktree?.source ?? summary.cwd)
     : [baseName(summary.cwd), look.short, tier ? tierCopy[tier].label : null].filter(Boolean).join(" · ");
-  const canFork = tier !== "terminal" && online;
 
   const hasHistory = summary.lastSeq > 0 || !!summary.preview || !!summary.title;
   // History exists and none of it is here yet. Only a reachable computer can be waited on with a
@@ -498,19 +960,6 @@ export function SessionContent({
         item.kind === "turn-end" ||
         item.kind === "permission-result",
     );
-  const openChanges = () => {
-    haptics.selection();
-    if (onOpenPanel) onOpenPanel("changes");
-    else if (workspace) workspace.show("changes");
-    else router.push({ pathname: "/session/[id]/changes", params: { id } });
-  };
-  const subagentsLabel = taskCount
-    ? pick({ zh: `后台任务（${tasksRunning}）`, en: `Tasks (${tasksRunning})`, ja: `タスク (${tasksRunning})` })
-    : hasWorkflows
-      ? pick({ zh: "Agent 与工作流", en: "Agents & Workflows", ja: "Agent とワークフロー" })
-      : subagentsRunning
-        ? pick({ zh: `子 Agent（${subagentsRunning}）`, en: `Subagents (${subagentsRunning})`, ja: `サブエージェント (${subagentsRunning})` })
-        : pick({ zh: "子 Agent", en: "Subagents", ja: "サブエージェント" });
   const starterPrompts = [
     { label: t("composer.quickSummarize"), prompt: t("composer.quickSummarizePrompt") },
     { label: t("composer.quickRunTests"), prompt: t("composer.quickRunTestsPrompt") },
@@ -567,17 +1016,38 @@ export function SessionContent({
       </View>
     );
 
+  const sessionWaiting = needsAttention(summary);
+  const sessionRunning = summary.state === "running";
+
   return (
-    <View ref={ipadKeyboard.ref} onLayout={ipadKeyboard.measure} style={{ flex: 1, paddingBottom: ipadKeyboard.overlap }}>
+    <View ref={ipadKeyboard.ref} onLayout={ipadKeyboard.measure} style={{ flex: 1, paddingBottom: ipadKeyboard.overlap, backgroundColor: colors.plain }}>
+      {paneHeader ? (
+        <PadSessionHeader
+          config={paneHeader}
+          summary={summary}
+          title={sessionTitle(view?.title ? { title: view.title } : summary)}
+          cwdName={baseName(summary.cwd)}
+          branch={branch}
+          waiting={sessionWaiting}
+          running={sessionRunning}
+          online={online}
+          started={started}
+          hasSubagents={hasSubagents}
+          subagentsLive={subagentsRunning > 0 || tasksRunning > 0}
+          subagentsLabel={subagentsLabel}
+          hasMcpToolbar={hasMcpToolbar}
+          mcpAppsCount={mcpAppsCount}
+          moreMenuItems={moreMenuItems}
+          onOpenOutline={openOutline}
+          onOpenScreen={openScreen}
+        />
+      ) : null}
       <ContentHeight value={contentHeight}>
-        <View onLayout={(event) => setContentHeight(event.nativeEvent.layout.height)} style={{ flex: 1, backgroundColor: colors.plain }}>
+        <View onLayout={(event) => { const next = Math.round(event.nativeEvent.layout.height); if (next > 0) setContentHeight((prev) => (prev === next ? prev : next)); }} style={{ flex: 1, backgroundColor: colors.plain }}>
           <ComputerPreviewVisible value={false}>
             <ComputerPreviewProbe
               sessionId={id}
-              onState={(active, mode) => {
-                hasComputerPreviewRef.current = active;
-                previewModeRef.current = mode;
-              }}
+              onState={handlePreviewProbeState}
             />
           </ComputerPreviewVisible>
           {!navigation ? null : (
@@ -661,199 +1131,7 @@ export function SessionContent({
                     key: "more",
                     icon: { sf: "ellipsis", md: "more_vert" },
                     label: pick({ zh: "更多", en: "More", ja: "その他" }),
-                    items: [
-                      ...(agentInfo?.capabilities.side && online
-                        ? [
-                            {
-                              section: "ask",
-                              title: sideCount
-                                ? pick({ zh: `旁支对话（${sideCount}）`, en: `Side Chat (${sideCount})`, ja: `サイド会話 (${sideCount})` })
-                                : pick({ zh: "旁支对话", en: "Side Chat", ja: "サイド会話" }),
-                              subtitle: pick({ zh: "问一句，不打断这一轮", en: "Ask without interrupting", ja: "現在のターンを止めずに質問" }),
-                              icon: { sf: "bubble.left.and.text.bubble.right", md: "forum" } as const,
-                              onPress: () => openSide(),
-                            },
-                          ]
-                        : []),
-                      ...(commandControls.commands.some((command) => command.name === "goal") || view?.goal
-                        ? [
-                            {
-                              section: "ask",
-                              title: pick({ zh: "持续目标", en: "Session Goal", ja: "継続ゴール" }),
-                              icon: { sf: "target", md: "flag" } as const,
-                              onPress: () => router.push({ pathname: "/session/[id]/goal", params: { id } }),
-                            },
-                          ]
-                        : []),
-                      {
-                        section: "steer",
-                        title: t("session.ttsReadAloud"),
-                        subtitle: ttsEnabled ? t("session.ttsEnabled") : t("session.ttsDisabled"),
-                        icon: ttsEnabled
-                          ? ({ sf: "speaker.wave.2.fill", md: "volume_up" } as const)
-                          : ({ sf: "speaker.slash", md: "volume_off" } as const),
-                        onPress: toggleCommuterTts,
-                      },
-                      {
-                        section: "steer",
-                        title: t("nav.settings"),
-                        icon: { sf: "slider.horizontal.3", md: "tune" },
-                        onPress: () => router.push({ pathname: "/session/[id]/settings", params: { id } }),
-                      },
-                      ...(canFork
-                        ? [
-                            {
-                              section: "steer",
-                              title: pick({ zh: "分叉会话", en: "Fork Session", ja: "セッションをフォーク" }),
-                              icon: { sf: "arrow.triangle.branch", md: "fork_right" } as const,
-                              onPress: () => askFork(),
-                            },
-                          ]
-                        : []),
-                      ...(tier === "handoff" && driver === "remote"
-                        ? [
-                            {
-                              section: "steer",
-                              title: pick({ zh: "交还电脑", en: "Hand back to computer", ja: "PC へ操作を戻す" }),
-                              icon: { sf: "laptopcomputer", md: "laptop_mac" } as const,
-                              onPress: () =>
-                                void guard(
-                                  () => actions.release(id),
-                                  pick({ zh: "交还失败", en: "Release failed", ja: "切り替えに失敗しました" }),
-                                ),
-                            },
-                          ]
-                        : []),
-                      {
-                        section: "look",
-                        title: t("session.outline"),
-                        icon: { sf: "magnifyingglass", md: "search" },
-                        onPress: () => setOutlineOpen(true),
-                      },
-                      ...(hasSubagents
-                        ? [
-                            {
-                              section: "look",
-                              title: subagentsLabel,
-                              icon: { sf: "square.stack.3d.up", md: "layers" } as const,
-                              onPress: () => router.push({ pathname: "/session/[id]/agents", params: { id } }),
-                            },
-                          ]
-                        : []),
-                      {
-                        section: "look",
-                        title: t("nav.changes"),
-                        icon: { sf: "plus.forwardslash.minus", md: "difference" },
-                        onPress: openChanges,
-                      },
-                      {
-                        section: "look",
-                        title: t("nav.screen"),
-                        icon: { sf: "desktopcomputer", md: "desktop_windows" },
-                        onPress: () => {
-                          if (hasComputerPreviewRef.current && previewModeRef.current !== "shown") {
-                            setComputerPreviewMode(JSON.stringify([computer.key, id]), "shown");
-                          } else {
-                            router.push("/screen");
-                          }
-                        },
-                      },
-                      {
-                        section: "look",
-                        title: pick({ zh: "打开终端", en: "Open Terminal", ja: "ターミナルを開く" }),
-                        icon: { sf: "terminal", md: "terminal" },
-                        onPress: () => {
-                          void link
-                            .call("terminals.create", { cwd: summary.cwd })
-                            .then(({ terminal: created }) => {
-                              router.push({ pathname: "/terminal/[id]", params: { id: created.id } });
-                            })
-                            .catch((error: unknown) => {
-                              Alert.alert(
-                                pick({ zh: "打开终端失败", en: "Failed to open terminal", ja: "ターミナルを開けませんでした" }),
-                                describeActionError(error),
-                              );
-                            });
-                        },
-                      },
-                      {
-                        section: "look",
-                        title: t("nav.ports"),
-                        icon: { sf: "globe", md: "language" },
-                        onPress: () =>
-                          onOpenPanel
-                            ? onOpenPanel("preview")
-                            : workspace
-                              ? workspace.show("preview")
-                              : router.push({ pathname: "/ports", params: { cwd: summary.cwd } }),
-                      },
-                      {
-                        section: "look",
-                        title: t("nav.files"),
-                        icon: { sf: "folder", md: "folder_open" },
-                        onPress: () => router.push({ pathname: "/files", params: { path: summary.cwd } }),
-                      },
-                      ...(showMcpEntry
-                        ? [
-                            {
-                              section: "look",
-                              title: mcpAppsCount > 0
-                                ? pick({ zh: `MCP 应用（${mcpAppsCount}）`, en: `MCP Apps (${mcpAppsCount})`, ja: `MCP アプリ (${mcpAppsCount})` })
-                                : pick({ zh: "MCP 应用", en: "MCP Apps", ja: "MCP アプリ" }),
-                              icon: { sf: "puzzlepiece.extension", md: "extension" } as const,
-                              onPress: () => router.push({ pathname: "/session/[id]/mcp", params: { id } }),
-                            },
-                          ]
-                        : []),
-                      {
-                        section: "keep",
-                        title: t("session.rename"),
-                        icon: { sf: "pencil", md: "edit" },
-                        onPress: () => renameSession(summary),
-                      },
-                      {
-                        section: "keep",
-                        title: summary.archived ? t("session.restore") : t("session.archive"),
-                        icon: summary.archived
-                          ? { sf: "tray.and.arrow.up", md: "unarchive" }
-                          : { sf: "archivebox", md: "archive" },
-                        onPress: () => {
-                          void toggleArchived(summary, actions).then((done) => {
-                            if (done && !summary.archived) leaveSession();
-                          });
-                        },
-                      },
-                      {
-                        section: "keep",
-                        title: t("common.copy"),
-                        icon: { sf: "doc.on.doc", md: "content_copy" },
-                        children: [
-                          {
-                            title: "Session ID",
-                            icon: { sf: "number", md: "tag" },
-                            onPress: () => {
-                              void Clipboard.setStringAsync(summary.nativeId);
-                              haptics.success();
-                            },
-                          },
-                          {
-                            title: pick({ zh: "项目路径", en: "Project Path", ja: "プロジェクトパス" }),
-                            icon: { sf: "folder", md: "folder" },
-                            onPress: () => {
-                              void Clipboard.setStringAsync(summary.cwd);
-                              haptics.success();
-                            },
-                          },
-                        ],
-                      },
-                      {
-                        section: "keep",
-                        title: t("session.delete"),
-                        icon: { sf: "trash", md: "delete" },
-                        destructive: true,
-                        onPress: () => confirmDelete(summary, actions, leaveSession),
-                      },
-                    ],
+                    items: moreMenuItems,
                   },
                 ]}
               />
@@ -878,18 +1156,7 @@ export function SessionContent({
                             turnDurations={view?.turnDurations}
                             planId={view?.planId}
                             turnActive={turnActive}
-                            activity={turnActivity({
-                              session: summary,
-                              progress: promptProgress,
-                              online,
-                              connecting,
-                              settling: settling && (cachedAtOpen || wasReady.current || items.length > 0),
-                              locked: linkStatus === "locked",
-                              ready,
-                              hasPermission: !!view?.permissions.length,
-                              queued: shownQueue(summary.queue, queueing).length,
-                              view,
-                            })}
+                            activity={activity}
                             composerInset={composerInset}
                             keyboardOffset={keyboardOffset}
                             onFailedMessage={onFailedMessage}
@@ -960,7 +1227,7 @@ export function SessionContent({
                 permission={view?.permissions[0]}
                 permissions={view?.permissions}
                 permissionCount={view?.permissions.length ?? 0}
-                config={view?.config ?? []}
+                config={view?.config ?? EMPTY_CONFIG}
                 sessionModel={summary.model}
                 commands={commandControls.commands}
                 usage={view?.usage}
@@ -968,56 +1235,22 @@ export function SessionContent({
                 keyboardOffset={keyboardOffset}
                 autoFocusOnPoseEntry={folded !== null}
                 autoStartVoice={quickVoicePending}
-                onAutoStartVoiceConsumed={() => setQuickVoicePending(false)}
+                onAutoStartVoiceConsumed={onAutoStartVoiceConsumed}
                 accessoryHeight={(!atEnd && items.length > 0 ? 42 : 0) + (embedded ? 0 : insets.top)}
-                leadingContent={
-                  <>
-                    <SessionNotices sessionId={id} />
-                    <AgentInteractions agent={summary.agent} />
-                    {summary.asyncQuestions?.length ? (
-                      <AsyncQuestionCard sessionId={id} questions={summary.asyncQuestions} agentName={look.name} disabled={!online} />
-                    ) : null}
-                    {view?.goal ? <GoalCard sessionId={id} goal={view.goal} /> : null}
-                    {tasksRunning > 0 || subagentsRunning > 0 || Object.values(workflows ?? {}).some((record) => workflowIsLive(record.workflow)) ? (
-                      <LiveWorkflowsBar sessionId={id} subagentsRunning={subagentsRunning} />
-                    ) : null}
-                  </>
-                }
-                onSend={(content, steer) => {
-                  // Sent while reading back: what was just said is the thing to look at.
-                  listRef.current?.followNow();
-                  return commandControls.send(content, steer);
-                }}
-                onStop={() => guard(() => actions.cancel(id), pick({ zh: "停止失败", en: "Stop failed", ja: "停止に失敗しました" }))}
-                queue={shownQueue(summary.queue, queueing)}
-                onUnqueue={(clientMessageId) =>
-                  void guard(
-                    () => actions.unqueue(id, clientMessageId).then(() => {}),
-                    pick({ zh: "取消失败", en: "Unqueue failed", ja: "取り消しに失敗しました" }),
-                  )
-                }
-                onTakeQueued={(clientMessageId) => actions.takeQueued(id, clientMessageId)}
-                onSendQueuedNow={(clientMessageId) =>
-                  guard(
-                    () => actions.sendQueuedNow(id, clientMessageId),
-                    pick({ zh: "发送失败", en: "Send failed", ja: "送信失敗" }),
-                  )
-                }
-                onReorderQueue={(clientMessageIds) =>
-                  void guard(
-                    () => actions.reorderQueue(id, clientMessageIds),
-                    pick({ zh: "调整顺序失败", en: "Reorder failed", ja: "並び替えに失敗しました" }),
-                  )
-                }
-                onCommands={() => router.push({ pathname: "/session/[id]/commands", params: { id } })}
-                onRespond={(requestId, optionId) => actions.respond(id, requestId, optionId)}
-                onAnswer={(requestId, answers) => actions.answer(id, requestId, answers)}
-                onTakeover={() => actions.takeover(id)}
-                onFork={async () => {
-                  const session = await actions.forkSession(id, { worktree: false });
-                  router.push({ pathname: "/session/[id]", params: { id: session.id } });
-                }}
-                onSettings={() => router.push({ pathname: "/session/[id]/settings", params: { id } })}
+                leadingContent={composerLeadingContent}
+                onSend={handleSend}
+                onStop={handleStop}
+                queue={queue}
+                onUnqueue={handleUnqueue}
+                onTakeQueued={handleTakeQueued}
+                onSendQueuedNow={handleSendQueuedNow}
+                onReorderQueue={handleReorderQueue}
+                onCommands={handleCommands}
+                onRespond={handleRespond}
+                onAnswer={handleAnswer}
+                onTakeover={handleTakeover}
+                onFork={handleForkQuick}
+                onSettings={handleSettings}
               />
             </View>
           </Animated.View>
@@ -1025,11 +1258,8 @@ export function SessionContent({
           <SessionOutlineSheet
             visible={outlineOpen}
             items={timelineItems}
-            onClose={() => setOutlineOpen(false)}
-            onSelectIndex={(timelineIndex) => {
-              const targetId = timelineItems[timelineIndex]?.id;
-              if (targetId) listRef.current?.scrollToItemId(targetId, true);
-            }}
+            onClose={closeOutline}
+            onSelectIndex={onSelectOutlineIndex}
           />
         </View>
       </ContentHeight>

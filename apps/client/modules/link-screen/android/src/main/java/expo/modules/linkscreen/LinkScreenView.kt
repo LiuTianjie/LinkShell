@@ -55,7 +55,7 @@ class LinkScreenView(
   private var audio: Boolean = false
   private var audioAvailable: Boolean = false
   private var micEnabled: Boolean = false
-  private var micMode: String = "ptt"
+  private var micMode: String = "handsfree"
   private var micTalking: Boolean = false
   private var micAutoSwitch: Boolean = true
   private var micInstallToken: Int = 0
@@ -173,7 +173,7 @@ class LinkScreenView(
   }
 
   fun setMicMode(value: String) {
-    val normalized = if (value == "handsfree") "handsfree" else "ptt"
+    val normalized = if (value == "ptt") "ptt" else "handsfree"
     if (micMode == normalized) return
     micMode = normalized
     syncMicToConnection()
@@ -828,10 +828,21 @@ class LinkScreenView(
             setAudio(signal.optBoolean("enabled", audio))
           }
           "mic" -> if (signal.has("enabled") && !signal.isNull("enabled")) {
+            var changed = false
             if (signal.has("autoSwitch") && !signal.isNull("autoSwitch")) {
-              micAutoSwitch = signal.optBoolean("autoSwitch", micAutoSwitch)
+              val nextAuto = signal.optBoolean("autoSwitch", micAutoSwitch)
+              if (micAutoSwitch != nextAuto) {
+                micAutoSwitch = nextAuto
+                changed = true
+              }
             }
-            setMicEnabled(signal.optBoolean("enabled", micEnabled))
+            val nextEnabled = signal.optBoolean("enabled", micEnabled)
+            if (micEnabled != nextEnabled) {
+              micEnabled = nextEnabled
+              if (!nextEnabled) lastEmittedMicLevel = null
+              changed = true
+            }
+            if (changed) syncMicToConnection()
           }
           "mic.install" -> connection?.installMic()
           "control" -> if (active && applicationActive) connection?.requestControl(signal)

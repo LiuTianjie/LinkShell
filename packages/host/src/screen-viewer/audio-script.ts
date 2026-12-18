@@ -262,9 +262,7 @@ try {
   const savedAuto = localStorage.getItem("linkshell.screen.micAutoSwitch");
   if (savedAuto === "0") micAutoSwitch = false;
 } catch {}
-let micDockOpen = false;
-let micMode = "ptt"; // "ptt" | "handsfree"
-let micPttHeld = false;
+let micActive = false;
 let micNativeActive = false;
 let micStream = null;
 let micCtx = null;
@@ -278,19 +276,10 @@ let micSeq = 0;
 let micTimestampMs = 0;
 let micInputTimestampUs = 0;
 let micVadHangoverUntil = 0;
-let micDucked = false;
-
-function updateDownlinkDuck(duck) {
-  micDucked = !!duck;
-  if (audioGainNode) {
-    audioGainNode.gain.value = audioEnabled ? (micDucked ? 0.25 : 1) : 0;
-  }
-}
 
 function isMicTransmitting() {
   if (nativePicture) return micNativeActive;
-  if (!micDockOpen || !micStatus.installed) return false;
-  return micMode === "handsfree" || micPttHeld;
+  return micActive && !!micStatus.installed;
 }
 
 function encodeMicPacket(codec, seq, timestampMs, payload) {
@@ -445,7 +434,7 @@ async function startBrowserMicCapture() {
     hint(L().micDenied, 2500);
     return false;
   }
-  if (!micDockOpen || micCtx !== createdCtx || micStream) {
+  if (!micActive || micCtx !== createdCtx || micStream) {
     for (const track of stream.getTracks()) {
       try { track.stop(); } catch {}
     }
@@ -472,18 +461,11 @@ async function startBrowserMicCapture() {
     let sumSq = 0;
     for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
     const rms = Math.sqrt(sumSq / Math.max(1, input.length));
-    const pttEl = $("mic-ptt");
-    if (pttEl) {
-      const scale = (1 + Math.min(0.9, rms * 9)).toFixed(2);
-      pttEl.style.setProperty("--mic-scale", scale);
-    }
     const now = performance.now();
-    if (micMode === "handsfree") {
-      if (rms >= 0.005) micVadHangoverUntil = now + 400;
-      if (now > micVadHangoverUntil) {
-        micFifo.length = 0;
-        return;
-      }
+    if (rms >= 0.005) micVadHangoverUntil = now + 400;
+    if (now > micVadHangoverUntil) {
+      micFifo.length = 0;
+      return;
     }
     const samples = resampleMonoLinear(input, micCtx.sampleRate || AUDIO_SAMPLE_RATE, AUDIO_SAMPLE_RATE);
     for (let i = 0; i < samples.length; i++) micFifo.push(samples[i]);
@@ -501,9 +483,8 @@ async function startBrowserMicCapture() {
 }
 
 function stopBrowserMicCapture() {
-  micPttHeld = false;
-  updateDownlinkDuck(false);
   micFifo = [];
+  micVadHangoverUntil = 0;
   if (micOpusEncoder) {
     try { micOpusEncoder.close(); } catch {}
     micOpusEncoder = null;
@@ -533,38 +514,41 @@ function stopBrowserMicCapture() {
   }
 }
 
-function closeMicDock() {
-  const wasOpen = micDockOpen || !!micStream;
-  micDockOpen = false;
-  micPttHeld = false;
+function closeMic(silent) {
+  const wasOpen = micActive || !!micStream;
+  micActive = false;
   stopBrowserMicCapture();
   if (wasOpen && !nativePicture) {
     send({ t: "mic", enabled: false, autoSwitch: micAutoSwitch });
+    tellApp({ type: "micState", enabled: false });
   }
   refreshMicUI();
+  if (wasOpen && !silent && !nativePicture) {
+    hint(L().micOffHint, 1600);
+  }
 }
+const closeMicDock = closeMic;
 
 function refreshMicUI() {
   const copy = L();
   const barBtn = $("micbar");
   const panel = $("micpanel");
-  const dock = $("mic-dock");
-  const ptt = $("mic-ptt");
-  const pttLabel = $("mic-ptt-label");
-  const modeBtn = $("mic-mode");
   const autoTile = $("micautoswitch");
   const installTile = $("micinstall");
   const micSupported = !!micStatus.supported;
-  const activeVisual = nativePicture ? micNativeActive : (micDockOpen && (micMode === "handsfree" || micPttHeld));
+  const activeVisual = nativePicture ? micNativeActive : micActive;
 
   if (barBtn) {
     barBtn.classList.toggle("gone", !micSupported);
-    barBtn.classList.toggle("on", nativePicture ? micNativeActive : micDockOpen);
-    barBtn.setAttribute("aria-pressed", String(nativePicture ? micNativeActive : micDockOpen));
+    barBtn.classList.toggle("on", activeVisual);
+    barBtn.setAttribute("aria-pressed", String(activeVisual));
     barBtn.setAttribute("aria-label", activeVisual ? copy.barMicOn : copy.barMicOff);
     if (typeof ICON === "object" && ICON) {
-      barBtn.innerHTML = (nativePicture ? micNativeActive : micDockOpen) ? ICON.micOn : ICON.micOff;
+      barBtn.innerHTML = activeVisual ? ICON.micOn : ICON.micOff;
     }
+  }
+  if (typeof orb !== "undefined" && orb) {
+    orb.classList.toggle("mic-live", micSupported && activeVisual);
   }
   if (panel) {
     panel.classList.toggle("gone", !micSupported);
@@ -583,25 +567,6 @@ function refreshMicUI() {
     if (b) b.textContent = copy.micInstallTitle;
     if (s) s.textContent = micStatus.installing ? copy.micInstallingSub : micStatus.installed ? copy.micInstalledSub : copy.micNotInstalledSub;
   }
-  if (dock) {
-    dock.classList.toggle("gone", nativePicture || !micSupported || !micDockOpen);
-  }
-  if (ptt && pttLabel) {
-    if (!micStatus.installed) {
-      ptt.classList.remove("live");
-      ptt.classList.add("install");
-      pttLabel.textContent = micStatus.installing ? copy.micInstallingSub : copy.micInstallBtn;
-    } else {
-      ptt.classList.remove("install");
-      ptt.classList.toggle("live", activeVisual);
-      pttLabel.textContent = micMode === "handsfree" ? copy.micHandsfreeLive : micPttHeld ? copy.micSpeaking : copy.micHold;
-    }
-  }
-  if (modeBtn) {
-    modeBtn.classList.toggle("gone", !micStatus.installed);
-    modeBtn.classList.toggle("on", micMode === "handsfree");
-    modeBtn.textContent = micMode === "handsfree" ? copy.micModePtt : copy.micModeHandsfree;
-  }
   if (typeof layout === "function") layout();
 }
 
@@ -609,8 +574,8 @@ function receiveMicStatus(next) {
   if (!next || typeof next !== "object") return;
   const prevError = micStatus.error;
   micStatus = Object.assign({}, micStatus, next);
-  if (typeof next.autoSwitch === "boolean" && !next.installing) {
-    // Keep user preference aligned with host state when host confirms active routing.
+  if (!micStatus.installed && micActive && !nativePicture) {
+    closeMic(true);
   }
   if (next.error && next.error !== prevError) {
     hint(next.error, 3200);
@@ -619,7 +584,7 @@ function receiveMicStatus(next) {
   tellApp({ type: "micStatus", status: micStatus });
 }
 
-async function toggleMicDock() {
+async function toggleMic() {
   if (!micStatus.supported) {
     hint(L().micUnavailable, 2200);
     return;
@@ -628,70 +593,47 @@ async function toggleMicDock() {
     tellApp({ type: "micToggle" });
     return;
   }
-  if (micDockOpen) {
-    closeMicDock();
-    hint(L().micOffHint, 1600);
+  if (micActive) {
+    closeMic(false);
     return;
   }
-  micDockOpen = true;
   if (!micStatus.installed) {
-    refreshMicUI();
+    if (micStatus.installing) {
+      hint(L().micInstallingSub, 2600);
+      return;
+    }
+    if (app) {
+      tellApp({ type: "micNeedInstall" });
+      return;
+    }
+    if (typeof popoverOpen === "function" && typeof toggleConnectionPanel === "function" && !popoverOpen(connection)) {
+      toggleConnectionPanel();
+    }
+    const panel = $("micpanel");
+    if (panel && typeof panel.scrollIntoView === "function") {
+      try { panel.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch {}
+    }
+    hint(L().micNeedInstallHint, 2600);
     return;
   }
+  micActive = true;
   const ok = await startBrowserMicCapture();
   if (!ok) {
-    micDockOpen = false;
+    micActive = false;
     refreshMicUI();
     return;
   }
   send({ t: "mic", enabled: true, autoSwitch: micAutoSwitch });
+  tellApp({ type: "micState", enabled: true });
   hint(L().micReadyHint, 1600);
   refreshMicUI();
 }
-
-async function setMicPttPressed(pressed) {
-  if (nativePicture || !micDockOpen) return;
-  if (!micStatus.installed) {
-    if (pressed && !micStatus.installing) {
-      send({ t: "mic.install" });
-      hint(L().micInstallingSub, 2600);
-    }
-    return;
-  }
-  if (micMode === "handsfree") return;
-  if (pressed && micCtx && micCtx.state === "suspended" && typeof micCtx.resume === "function") {
-    Promise.resolve(micCtx.resume()).catch(() => {});
-  }
-  if (pressed && !micStream) {
-    const ok = await startBrowserMicCapture();
-    if (!ok) return;
-    send({ t: "mic", enabled: true, autoSwitch: micAutoSwitch });
-  }
-  micPttHeld = !!pressed;
-  updateDownlinkDuck(micPttHeld);
-  refreshMicUI();
-}
-
-async function toggleMicMode() {
-  if (nativePicture || !micStatus.installed) return;
-  micMode = micMode === "ptt" ? "handsfree" : "ptt";
-  micPttHeld = false;
-  updateDownlinkDuck(false);
-  if (micMode === "handsfree" && micCtx && micCtx.state === "suspended" && typeof micCtx.resume === "function") {
-    Promise.resolve(micCtx.resume()).catch(() => {});
-  }
-  if (micMode === "handsfree" && !micStream) {
-    const ok = await startBrowserMicCapture();
-    if (!ok) { micMode = "ptt"; }
-    else send({ t: "mic", enabled: true, autoSwitch: micAutoSwitch });
-  }
-  refreshMicUI();
-}
+const toggleMicDock = toggleMic;
 
 function toggleMicAutoSwitch() {
   micAutoSwitch = !micAutoSwitch;
   try { localStorage.setItem("linkshell.screen.micAutoSwitch", micAutoSwitch ? "1" : "0"); } catch {}
-  if (micDockOpen || micStatus.active) {
+  if (micActive || micStatus.active) {
     send({ t: "mic", enabled: true, autoSwitch: micAutoSwitch });
   }
   tellApp({ type: "micAutoSwitch", autoSwitch: micAutoSwitch });
@@ -706,9 +648,13 @@ function requestMicInstall() {
 
 window.linkshellMicState = (state) => {
   if (state && typeof state === "object") {
+    const prevActive = micNativeActive;
     if (typeof state.active === "boolean") micNativeActive = state.active;
     if (typeof state.autoSwitch === "boolean") micAutoSwitch = state.autoSwitch;
     refreshMicUI();
+    if (state.notify === true && typeof state.active === "boolean" && state.active !== prevActive) {
+      hint(state.active ? L().micReadyHint : L().micOffHint, 1600);
+    }
   }
 };
 `;

@@ -45,7 +45,7 @@ export function NativeScreen({
   active = true,
   audio = false,
   mic = false,
-  micMode = "ptt",
+  micMode = "handsfree",
   micTalking = false,
   micAutoSwitch = true,
   micInstallToken = 0,

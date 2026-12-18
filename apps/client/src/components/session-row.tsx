@@ -3,7 +3,6 @@ import { router } from "expo-router";
 import { memo, useRef } from "react";
 import { StyleSheet, View, type ColorValue } from "react-native";
 import { Text } from "@/components/fixed-text";
-import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dimensions";
 import { activityText, plainPreview, sessionTitle, needsUserInput } from "@/lib/describe";
 import { baseName, relativeTime } from "@/lib/format";
 import { BranchTag } from "./branch-tag";
@@ -132,8 +131,6 @@ export function ListRow({
   menu?: RowMenuItem[];
   selected?: boolean;
 }) {
-  const { fontScale } = useWindowDimensions();
-  const largeText = fontScale >= 1.3;
   const floating = useRef<FloatingMenuHandle>(null);
   // The app's own long-press menu everywhere. The system context menu on a
   // Link took the whole row out of the accessibility tree: VoiceOver skipped it.
@@ -162,7 +159,7 @@ export function ListRow({
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             {leading}
             <Text
-              numberOfLines={largeText ? 2 : 1}
+              numberOfLines={1}
               style={[
                 titleMono ? { fontFamily: mono, fontSize: 14.5, lineHeight: 21 } : type.callout,
                 { flex: 1, minWidth: 0, fontWeight: titleMono ? "400" : "600", color: colors.label },
@@ -170,11 +167,10 @@ export function ListRow({
             >
               {title}
             </Text>
-            {titleTag && !largeText ? <View style={{ flexShrink: 1, flexDirection: "row", minWidth: 0, maxWidth: "35%" }}>{titleTag}</View> : null}
+            {titleTag ? <View style={{ flexShrink: 1, flexDirection: "row", minWidth: 0, maxWidth: "35%" }}>{titleTag}</View> : null}
             {accessory}
-            {!largeText && time ? <Text numberOfLines={1} style={[type.footnote, { maxWidth: "30%", color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>{time}</Text> : null}
+            {time ? <Text numberOfLines={1} style={[type.footnote, { maxWidth: "30%", color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>{time}</Text> : null}
           </View>
-          {titleTag && largeText ? <View style={{ flexDirection: "row", paddingLeft: ICON + 8 }}>{titleTag}</View> : null}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingLeft: ICON + 8 }}>
             {warn ? <Icon sf="exclamationmark.triangle.fill" md="warning" size={12} color={colors.danger} /> : null}
             {branch ? (
@@ -195,7 +191,6 @@ export function ListRow({
               </Text>
             )}
           </View>
-          {largeText && time ? <Text style={[type.footnote, { paddingLeft: ICON + 8, color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>{time}</Text> : null}
         </View>
         {bottom ? null : (
           // Rows rarely end on a whole pixel; the card runs a pixel under the next row so
@@ -238,6 +233,8 @@ export const SessionRow = memo(function SessionRow({
   now,
   onPress,
   selected = false,
+  pinned: pinnedProp,
+  snoozed: snoozedProp,
 }: {
   session: SessionSummary;
   position?: RowPosition;
@@ -245,14 +242,16 @@ export const SessionRow = memo(function SessionRow({
   now: number;
   onPress?: () => void;
   selected?: boolean;
+  pinned?: boolean;
+  snoozed?: boolean;
 }) {
   const look = agentLook(session.agent);
   const running = session.state === "running";
   const failed = session.state === "error";
-  const pinnedIds = usePinnedSessionIds();
-  const snoozedMap = useSnoozedSessions();
-  const pinned = pinnedIds.includes(session.id);
-  const snoozed = isSessionSnoozed(session, now, snoozedMap);
+  const pinnedIds = usePinnedSessionIds(pinnedProp === undefined);
+  const snoozedMap = useSnoozedSessions(snoozedProp === undefined);
+  const pinned = pinnedProp ?? pinnedIds.includes(session.id);
+  const snoozed = snoozedProp ?? isSessionSnoozed(session, now, snoozedMap);
   // A session in a worktree belongs to the project the worktree was made from.
   const project = showProject ? baseName(session.worktree?.source ?? session.cwd) : undefined;
   const branch = session.worktree?.branch;

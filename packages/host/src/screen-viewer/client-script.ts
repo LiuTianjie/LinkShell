@@ -49,13 +49,12 @@ const LANGS = {
     lockDisconnect: "断开时自动锁屏", lockDisconnectSub: "离开自动锁定",
     lockOn: "已开启断开时自动锁屏", lockOff: "已关闭断开时自动锁屏",
     langHead: "界面语言",
-    barMode: "控制方式", barKeyboard: "键盘", barQuick: "快捷操作", barClip: "剪贴板与隐私", barAudioOn: "声音", barAudioMuted: "静音", barMicOn: "麦克风已开启", barMicOff: "麦克风", barFit: "还原缩放", barInfo: "连接信息", barFull: "全屏", orbExpand: "展开屏幕控制",
+    barMode: "控制方式", barKeyboard: "键盘", barQuick: "快捷操作", barClip: "剪贴板与隐私", barAudioOn: "声音", barAudioMuted: "静音", barMicOn: "关闭麦克风", barMicOff: "麦克风", barFit: "还原缩放", barInfo: "连接信息", barFull: "全屏", orbExpand: "展开屏幕控制",
     audioOnHint: "桌面声音已开启", audioMutedHint: "桌面声音已静音",
     micHead: "手机麦克风直通", micAutoSwitch: "自动切为默认麦", micAutoSwitchSub: "断开自动还原",
     micInstallTitle: "安装虚拟麦驱动", micInstalledSub: "已就绪 · LinkShell Microphone", micNotInstalledSub: "需在电脑授权一次", micInstallingSub: "请在电脑输入密码授权…",
-    micHold: "按住说话", micSpeaking: "正在说话…", micHandsfreeLive: "自由麦 · 可直接说话", micModeHandsfree: "自由麦", micModePtt: "按住说",
-    micInstallBtn: "在电脑安装驱动", micDenied: "未允许使用麦克风权限", micUnavailable: "当前电脑暂不支持虚拟麦克风",
-    micReadyHint: "已连接虚拟麦克风", micOffHint: "麦克风已关闭",
+    micNeedInstallHint: "请先在电脑安装虚拟麦克风驱动", micDenied: "未允许使用麦克风权限", micUnavailable: "当前电脑暂不支持虚拟麦克风",
+    micReadyHint: "麦克风已开启", micOffHint: "麦克风已关闭",
     composePrompt: "发送文字…", wordsHint: "在这里写好，再发到电脑上", pasteClip: "粘贴剪贴板", sendReturn: "发送并回车", sendWords: "发送",
     connecting: "正在连接…", lanVideo: "局域网直连 · 视频", directVideo: "直连 · 视频", relayVideo: "中转 · 视频", relayCompat: "中继 · 兼容", directCompat: "直连 · 兼容", fpsUnit: " 帧/秒", rttPrefix: "往返 ", msUnit: " 毫秒",
     adjusting: "正在调整屏幕…", preparingControl: "正在准备控制电脑…", controlUnavailable: "这台电脑暂时不能被控制",
@@ -91,13 +90,12 @@ const LANGS = {
     lockDisconnect: "Lock on Disconnect", lockDisconnectSub: "Auto-lock host",
     lockOn: "Auto-lock on disconnect enabled", lockOff: "Auto-lock on disconnect disabled",
     langHead: "Language",
-    barMode: "Control mode", barKeyboard: "Keyboard", barQuick: "Shortcuts", barClip: "Clipboard & privacy", barAudioOn: "Audio", barAudioMuted: "Mute", barMicOn: "Microphone on", barMicOff: "Microphone", barFit: "Reset zoom", barInfo: "Connection info", barFull: "Fullscreen", orbExpand: "Expand screen controls",
+    barMode: "Control mode", barKeyboard: "Keyboard", barQuick: "Shortcuts", barClip: "Clipboard & privacy", barAudioOn: "Audio", barAudioMuted: "Mute", barMicOn: "Mute microphone", barMicOff: "Microphone", barFit: "Reset zoom", barInfo: "Connection info", barFull: "Fullscreen", orbExpand: "Expand screen controls",
     audioOnHint: "Desktop audio on", audioMutedHint: "Desktop audio muted",
     micHead: "Remote Microphone", micAutoSwitch: "Auto-switch Default", micAutoSwitchSub: "Restore on stop",
     micInstallTitle: "Virtual Mic Driver", micInstalledSub: "Ready · LinkShell Microphone", micNotInstalledSub: "One-time Mac setup", micInstallingSub: "Approve on Mac…",
-    micHold: "Hold to Talk", micSpeaking: "Speaking…", micHandsfreeLive: "Hands-Free · Live", micModeHandsfree: "Hands-Free", micModePtt: "PTT",
-    micInstallBtn: "Install Mac Driver", micDenied: "Microphone permission denied", micUnavailable: "Virtual mic is unsupported on this computer",
-    micReadyHint: "Virtual microphone ready", micOffHint: "Microphone off",
+    micNeedInstallHint: "Install the virtual mic driver on your Mac first", micDenied: "Microphone permission denied", micUnavailable: "Virtual mic is unsupported on this computer",
+    micReadyHint: "Microphone on", micOffHint: "Microphone off",
     composePrompt: "Type text…", wordsHint: "Compose here, then send to computer", pasteClip: "Paste Clipboard", sendReturn: "Send + Return", sendWords: "Send",
     connecting: "Connecting…", lanVideo: "LAN Direct · Video", directVideo: "Direct · Video", relayVideo: "Relayed · Video", relayCompat: "Relay · Stream", directCompat: "Direct · Stream", fpsUnit: " fps", rttPrefix: "RTT ", msUnit: " ms",
     adjusting: "Adjusting display…", preparingControl: "Preparing remote input…", controlUnavailable: "Remote input is unavailable on this computer",
@@ -133,13 +131,12 @@ const LANGS = {
     lockDisconnect: "切断時に自動ロック", lockDisconnectSub: "終了時にロック",
     lockOn: "切断時の自動ロックを有効化しました", lockOff: "切断時の自動ロックを解除しました",
     langHead: "表示言語",
-    barMode: "操作モード", barKeyboard: "キーボード", barQuick: "ショートカット", barClip: "クリップボードと保護", barAudioOn: "音声", barAudioMuted: "ミュート", barMicOn: "マイクオン", barMicOff: "マイク", barFit: "ズーム解除", barInfo: "接続情報", barFull: "全画面", orbExpand: "コントロールを展開",
+    barMode: "操作モード", barKeyboard: "キーボード", barQuick: "ショートカット", barClip: "クリップボードと保護", barAudioOn: "音声", barAudioMuted: "ミュート", barMicOn: "マイクをオフ", barMicOff: "マイク", barFit: "ズーム解除", barInfo: "接続情報", barFull: "全画面", orbExpand: "コントロールを展開",
     audioOnHint: "デスクトップ音声オン", audioMutedHint: "デスクトップ音声ミュート",
     micHead: "リモートマイク", micAutoSwitch: "自動で既定マイクに切替", micAutoSwitchSub: "終了時に復元",
     micInstallTitle: "仮想マイクドライバ", micInstalledSub: "準備完了 · LinkShell Microphone", micNotInstalledSub: "Macで一度だけ許可", micInstallingSub: "Macで承認してください…",
-    micHold: "押して話す", micSpeaking: "通話中…", micHandsfreeLive: "ハンズフリー通話中", micModeHandsfree: "連続通話", micModePtt: "押して話す",
-    micInstallBtn: "Macドライバをインストール", micDenied: "マイク権限がありません", micUnavailable: "このPCは仮想マイク未対応です",
-    micReadyHint: "仮想マイク準備完了", micOffHint: "マイクをオフにしました",
+    micNeedInstallHint: "先に Mac で仮想マイクドライバをインストールしてください", micDenied: "マイク権限がありません", micUnavailable: "このPCは仮想マイク未対応です",
+    micReadyHint: "マイクをオンにしました", micOffHint: "マイクをオフにしました",
     composePrompt: "テキスト送信…", wordsHint: "ここに入力して PC へまとめて送信", pasteClip: "貼り付け", sendReturn: "送信して改行", sendWords: "送信",
     connecting: "接続中…", lanVideo: "LAN直接接続 · ビデオ", directVideo: "直接接続 · ビデオ", relayVideo: "リレー · ビデオ", relayCompat: "リレー · 互換", directCompat: "直接接続 · 互換", fpsUnit: " fps", rttPrefix: "往復 ", msUnit: " ms",
     adjusting: "画面を調整中…", preparingControl: "リモート操作を準備中…", controlUnavailable: "この PC は現在リモート操作できません",
@@ -320,7 +317,11 @@ const session = createScreenSession({ active: true, display: Number(query.get("d
     else if (sessionPhase) loading.set(sessionPhase);
     // Configuration acknowledgement enables input; only received media proves the first picture exists.
     else if (previousError || previousPhase) loading.set(hasPicture ? "ready" : "receiving");
-    if (state.inputReady && mode !== "view") askControl();
+    if (state.paused) clearHint();
+    else if (state.inputReady) {
+      clearHint("adjusting");
+      if (mode !== "view") askControl();
+    }
     refreshWidths();
     refresh();
   },

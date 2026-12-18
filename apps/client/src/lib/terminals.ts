@@ -1,48 +1,129 @@
+import type { HostLink } from "@linkshell/client-core";
 import { terminalState as wireTerminalState, type TerminalInfo } from "@linkshell/wire";
-import { useEffect, useState } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import { useConnection } from "./client";
 import { baseName } from "./format";
 
-/** The host's terminals, live: listed on connect and updated as they change. */
-export function useTerminals(): { terminals: TerminalInfo[]; loaded: boolean; error: string; retry: () => void } {
-  const { link } = useConnection();
-  const [terminals, setTerminals] = useState<TerminalInfo[]>([]);
-  const [loaded, setLoaded] = useState(false);
-  const [error, setError] = useState("");
-  const [attempt, setAttempt] = useState(0);
+interface TerminalsSnapshot {
+  terminals: TerminalInfo[];
+  loaded: boolean;
+  error: string;
+}
 
-  useEffect(() => {
-    let cancelled = false;
-    setTerminals([]);
-    setLoaded(false);
-    setError("");
-    const load = () => {
-      setError("");
-      return link
+interface TerminalLinkStore {
+  snapshot: TerminalsSnapshot;
+  listeners: Set<() => void>;
+  generation: number;
+  offOnline?: () => void;
+  offChanged?: () => void;
+  load: () => void;
+}
+
+const EMPTY_SNAPSHOT: TerminalsSnapshot = {
+  terminals: [],
+  loaded: false,
+  error: "",
+};
+
+const getEmptySnapshot = () => EMPTY_SNAPSHOT;
+const noopUnsubscribe = () => {};
+const noopSubscribe = () => noopUnsubscribe;
+
+// Shared per-HostLink store so multiple callers (attention sync, HomeList, Pad tabs, etc.)
+// share one `terminals.list` RPC and one `terminal.changed` listener instead of duplicating them.
+const terminalStores = new Map<HostLink, TerminalLinkStore>();
+
+function notify(entry: TerminalLinkStore) {
+  for (const listener of entry.listeners) listener();
+}
+
+function getOrCreateTerminalStore(link: HostLink): TerminalLinkStore {
+  let entry = terminalStores.get(link);
+  if (entry) return entry;
+  entry = {
+    snapshot: EMPTY_SNAPSHOT,
+    listeners: new Set(),
+    generation: 0,
+    load: () => {
+      const store = entry!;
+      const requestGen = ++store.generation;
+      if (store.snapshot.error !== "") {
+        store.snapshot = { ...store.snapshot, error: "" };
+        notify(store);
+      }
+      void link
         .call("terminals.list", {})
         .then((result) => {
-          if (cancelled) return;
-          setTerminals(result.terminals);
-          setLoaded(true);
+          if (store.generation !== requestGen || store.listeners.size === 0) return;
+          store.snapshot = { terminals: result.terminals, loaded: true, error: "" };
+          notify(store);
         })
-        .catch(() => { if (!cancelled) setError("未能同步终端，请重试。"); });
-    };
-    void load();
-    const offOnline = link.onOnline(() => void load());
-    const offChanged = link.on("terminal.changed", ({ terminal, closed }) => {
-      setTerminals((current) => {
-        const rest = current.filter((entry) => entry.id !== terminal.id);
-        return closed ? rest : [terminal, ...rest].sort((a, b) => b.createdAt - a.createdAt);
-      });
-    });
-    return () => {
-      cancelled = true;
-      offOnline();
-      offChanged();
-    };
-  }, [link, attempt]);
+        .catch(() => {
+          if (store.generation !== requestGen || store.listeners.size === 0) return;
+          store.snapshot = { ...store.snapshot, error: "未能同步终端，请重试。" };
+          notify(store);
+        });
+    },
+  };
+  terminalStores.set(link, entry);
+  return entry;
+}
 
-  return { terminals, loaded, error, retry: () => setAttempt((value) => value + 1) };
+function subscribeLinkTerminals(link: HostLink, listener: () => void): () => void {
+  const entry = getOrCreateTerminalStore(link);
+  const firstSubscriber = entry.listeners.size === 0;
+  entry.listeners.add(listener);
+  if (firstSubscriber) {
+    entry.snapshot = EMPTY_SNAPSHOT;
+    entry.offOnline = typeof link.onOnline === "function" ? link.onOnline(() => entry.load()) : undefined;
+    entry.offChanged =
+      typeof link.on === "function"
+        ? link.on("terminal.changed", ({ terminal, closed }) => {
+            const rest = entry.snapshot.terminals.filter((item) => item.id !== terminal.id);
+            const next = closed ? rest : [terminal, ...rest].sort((a, b) => b.createdAt - a.createdAt);
+            entry.snapshot = { ...entry.snapshot, terminals: next };
+            notify(entry);
+          })
+        : undefined;
+    entry.load();
+  }
+  return () => {
+    entry.listeners.delete(listener);
+    if (entry.listeners.size === 0) {
+      entry.generation += 1;
+      entry.offOnline?.();
+      entry.offChanged?.();
+      entry.offOnline = undefined;
+      entry.offChanged = undefined;
+      terminalStores.delete(link);
+    }
+  };
+}
+
+/** The host's terminals, live: listed on connect and updated as they change. */
+export function useTerminals(enabled = true): { terminals: TerminalInfo[]; loaded: boolean; error: string; retry: () => void } {
+  const { link } = useConnection();
+  const activeLink = enabled && link ? link : undefined;
+
+  const subscribe = useCallback(
+    (listener: () => void) => (activeLink ? subscribeLinkTerminals(activeLink, listener) : noopSubscribe()),
+    [activeLink],
+  );
+
+  const getSnapshot = useCallback(
+    () => (activeLink ? terminalStores.get(activeLink)?.snapshot ?? EMPTY_SNAPSHOT : EMPTY_SNAPSHOT),
+    [activeLink],
+  );
+
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getEmptySnapshot);
+
+  const retry = useCallback(() => {
+    if (!activeLink) return;
+    const entry = terminalStores.get(activeLink);
+    entry?.load();
+  }, [activeLink]);
+
+  return { terminals: snapshot.terminals, loaded: snapshot.loaded, error: snapshot.error, retry };
 }
 
 /**

@@ -13,13 +13,13 @@ import * as Clipboard from "expo-clipboard";
 import { Image } from "expo-image";
 import { Stack, router, useLocalSearchParams } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Alert, FlatList, Platform, Pressable, ScrollView, View } from "react-native";
+import { ActivityIndicator, Alert, FlatList, Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { usePageInsets } from "@/components/adaptive-page";
 import { AppMenu } from "@/components/app-menu";
 import { AcpFileEditor } from "@/components/acp-file-editor";
 import { useFileSave } from "@/components/file-save-actions";
-import { Icon } from "@/components/icon";
+import { Icon, type IconProps } from "@/components/icon";
 import { TextPromptModal } from "@/components/text-prompt-modal";
 import { ContentWidth, useContentWidth } from "@/lib/content-width";
 import { HeaderActions, useHeaderTitleWidth, type HeaderMenuItem } from "@/components/header-actions";
@@ -35,7 +35,7 @@ import { haptics } from "@/lib/haptics";
 import { copyImageUriToClipboard } from "@/lib/image-clipboard";
 import { LinkBase } from "@/lib/links";
 import { colors } from "@/theme/colors";
-import { mono, type } from "@/theme/type";
+import { mono, radius, type } from "@/theme/type";
 
 type Loaded = FileReadResult;
 
@@ -252,7 +252,10 @@ export function FileContent({
   line,
   endLine,
   embedded = false,
+  compact = false,
   onBack,
+  hideBack = false,
+  backIcon,
   backLabel = "返回文件列表",
   onRenamed,
   onDeleted,
@@ -261,7 +264,10 @@ export function FileContent({
   line?: string;
   endLine?: string;
   embedded?: boolean;
+  compact?: boolean;
   onBack?: () => void;
+  hideBack?: boolean;
+  backIcon?: Pick<IconProps, "sf" | "md">;
   backLabel?: string;
   onRenamed?: (fromPath: string, toPath: string) => void;
   onDeleted?: (deletedPath: string) => void;
@@ -581,13 +587,53 @@ export function FileContent({
   ];
 
   return (
-    <View onLayout={(event) => setPaneWidth(event.nativeEvent.layout.width)} style={{ flex: 1, minWidth: 0, backgroundColor: markdown ? colors.plain : colors.code }}>
+    <View
+      onLayout={(event) => {
+        const next = Math.round(event.nativeEvent.layout.width);
+        if (next > 0) setPaneWidth((prev) => (prev === next ? prev : next));
+      }}
+      style={{ flex: 1, minWidth: 0, backgroundColor: markdown ? colors.plain : colors.code }}
+    >
       <ContentWidth value={paneWidth}>
       {embedded ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 12, minHeight: 58, borderBottomWidth: 0.5, borderBottomColor: colors.separator }}>
-          <Pressable onPress={onBack} accessibilityRole="button" accessibilityLabel={backLabel} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
-            <Icon sf="sidebar.left" md="menu_open" size={20} color={colors.accent} />
-          </Pressable>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingHorizontal: compact ? 10 : 12,
+            minHeight: compact ? 46 : 58,
+            borderBottomWidth: StyleSheet.hairlineWidth,
+            borderBottomColor: colors.separator,
+          }}
+        >
+          {hideBack ? null : (
+            <Pressable
+              onPress={onBack}
+              hitSlop={compact ? 7 : 0}
+              accessibilityRole="button"
+              accessibilityLabel={backLabel}
+              style={({ pressed }) => ({
+                width: compact ? 30 : 44,
+                height: compact ? 30 : 44,
+                borderRadius: radius.control,
+                borderCurve: "continuous",
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: compact
+                  ? pressed
+                    ? colors.fillStrong
+                    : backIcon
+                      ? "transparent"
+                      : colors.accentSoft
+                  : pressed
+                    ? colors.fill
+                    : "transparent",
+              })}
+            >
+              <Icon {...(backIcon ?? { sf: "sidebar.left", md: "menu_open" })} size={compact ? 16 : 20} color={colors.accent} />
+            </Pressable>
+          )}
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text numberOfLines={1} style={[type.headline, { color: colors.label }]}>{name}</Text>
             <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel }]}>{file ? `${fileSize(file.size)} · ${relativeTime(file.modifiedAt)}` : shortPath(directory)}</Text>

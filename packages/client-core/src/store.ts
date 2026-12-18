@@ -266,6 +266,8 @@ export interface ClientStoreOptions {
   imageCacheChars?: number;
   /** Maximum number of closed session views to keep cached in memory (default 12). */
   maxClosedViews?: number;
+  /** Coalescing window in ms for rapid live streaming chunks (default 16). */
+  streamCoalesceMs?: number;
 }
 
 function defaultId(): string {
@@ -300,6 +302,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
   const outboxKey = options.outboxKey ?? (link as { url?: string }).url ?? "default";
   const snapshotKey = options.snapshotKey ?? outboxKey;
   const snapshotDebounceMs = Math.max(50, options.snapshotDebounceMs ?? 1500);
+  const streamCoalesceMs = Math.max(0, options.streamCoalesceMs ?? 16);
   const outboxCreatedAt = new Map<string, number>();
   const dismissedOutbox = new Set<string>();
   let suppressOutboxSave = false;
@@ -1564,7 +1567,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         event.update.sessionUpdate === "user_message_chunk",
     );
     const now = Date.now();
-    if (!flushTimer && pending.length === 0 && (hasBoundary || now - lastFlushAt >= 16)) {
+    if (!flushTimer && pending.length === 0 && (hasBoundary || streamCoalesceMs === 0 || now - lastFlushAt >= streamCoalesceMs)) {
       lastFlushAt = hasStreamingChunk && !hasBoundary ? now : 0;
       store.setState((current) => applyBatch(current, liveBatch!));
       return;
@@ -1575,7 +1578,8 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
       lastFlushAt = 0;
       return;
     }
-    flushTimer ??= setTimeout(flushEvents, 16);
+    const remaining = streamCoalesceMs - (now - lastFlushAt);
+    flushTimer ??= setTimeout(flushEvents, remaining > 0 ? remaining : streamCoalesceMs);
   };
   link.onEvent((event) => ingestIncomingEvents([event]));
   link.on("session.events", ({ events }) => {

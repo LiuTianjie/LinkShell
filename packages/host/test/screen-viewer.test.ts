@@ -1453,4 +1453,11 @@ describe("mobile remote-desktop touch gestures", () => {
     expect(page).toContain("if (nativePicture && controlling() && !event.ctrlKey) return;");
     expect(page).toContain('g.kind === "three" && mode !== "view" && Math.min(screen.width, screen.height) < 700');
   });
+
+  it("clears the sticky adjusting toast when inputReady recovers or session pauses", () => {
+    const page = viewerPage();
+    expect(page).toContain('if (!session.canInput()) return hint(L().adjusting, 0, "adjusting");');
+    expect(page).toContain('clearHint("adjusting");');
+    expect(page).toContain("if (state.paused) clearHint();");
+  });
 });

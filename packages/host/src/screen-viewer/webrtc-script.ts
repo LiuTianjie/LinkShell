@@ -115,7 +115,7 @@ function connect(iceServers) {
     } else if (channel.label === "mic") {
       channel.binaryType = "arraybuffer";
       channel.onopen = () => { if (rtc === mine && typeof refreshMicUI === "function") refreshMicUI(); };
-      channel.onclose = () => { if (rtc === mine && typeof closeMicDock === "function") closeMicDock(); };
+      channel.onclose = () => { if (rtc === mine && typeof closeMic === "function") closeMic(true); };
     }
   };
   pc.oniceconnectionstatechange = pc.onconnectionstatechange = () => { if (rtc === mine) watch(mine); };
@@ -200,7 +200,7 @@ function drop() {
   patience = 0;
   stopPresenting();
   if (typeof resetAudioPlayback === "function") resetAudioPlayback();
-  if (typeof closeMicDock === "function") closeMicDock();
+  if (typeof closeMic === "function") closeMic(true);
   if (!rtc) return;
   clearTimeout(rtc.away);
   const pc = rtc.pc;

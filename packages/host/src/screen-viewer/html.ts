@@ -22,11 +22,6 @@ export function renderViewerHtml(
 <div id="stage"><div id="picture"><canvas id="screen"></canvas><canvas id="gpu" class="gone"></canvas><video id="video" class="gone" autoplay playsinline muted></video><div id="pointer"></div></div></div>
 ${SCREEN_LOADING_HTML}
 <div id="toast" class="glass"></div>
-<div id="mic-dock" class="glass gone" role="region" aria-label="手机麦克风">
-  <div id="mic-ptt" role="button" aria-label="按住说话"><span id="mic-dot"></span><span id="mic-ptt-label">按住说话</span></div>
-  <div id="mic-mode" class="mic-pill" role="button" aria-label="切换语音模式">自由麦</div>
-  <div id="mic-close" class="mic-pill" role="button" aria-label="关闭麦克风">${ICONS.close}</div>
-</div>
 <div id="menu" class="glass gone">
   <div class="choice" role="button" aria-label="只看，不操作电脑" data-mode="view"><i></i><div><b>只看</b><span>不操作电脑</span></div></div>
   <div class="choice" role="button" aria-label="触控板，滑动指针，轻点点击" data-mode="trackpad"><i></i><div><b>触控板</b><span>滑动指针 · 轻点点击</span></div></div>

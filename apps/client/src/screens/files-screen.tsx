@@ -1,3 +1,6 @@
+import {
+  parentDirectory,
+} from "@linkshell/client-core";
 import { LegendList } from "@legendapp/list/react-native";
 import type { DirectoryEntry } from "@linkshell/wire";
 import { router, Stack, useLocalSearchParams } from "expo-router";
@@ -6,11 +9,13 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Platform, StyleSheet, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dimensions";
-import { OwnedFloatingMenu, type FloatingMenuHandle } from "@/components/app-menu";
+import { usePageInsets } from "@/components/adaptive-page";
+import { AppMenu, OwnedFloatingMenu, type FloatingMenuHandle } from "@/components/app-menu";
 import { ScrollableState } from "@/components/scrollable-state";
 import { BranchTag } from "@/components/branch-tag";
 import { HeaderActions, useHeaderTitleWidth } from "@/components/header-actions";
 import { Icon, type IconProps } from "@/components/icon";
+import { PadPaneGlide, PadSpringPressable } from "@/components/pad/pad-motion";
 import { PressableFeedback } from "@/components/pressable-feedback";
 import { positionOf, type RowPosition } from "@/components/session-row";
 import { EmptyState, LoadingState, LockedComputer, unreachable, WaitingForComputer } from "@/components/state-views";
@@ -171,17 +176,44 @@ function HeaderTitle({ name, path, maxWidth }: { name: string; path: string; max
  * when it is opened.
  */
 export function FilesScreen() {
+  const params = useLocalSearchParams<{ path?: string }>();
+  return <FilesContent initialPath={params.path} />;
+}
+
+/**
+ * Reusable directory browser. Standalone routes push folders and files normally;
+ * embedded mode (iPad right-side tab) navigates folders and previews files in place.
+ */
+export function FilesContent({
+  initialPath,
+  embedded = false,
+  compact = false,
+  onPathChange,
+}: {
+  initialPath?: string;
+  embedded?: boolean;
+  compact?: boolean;
+  onPathChange?: (path: string) => void;
+}) {
+  const insets = usePageInsets();
   const parentWidth = useContentWidth();
   const [measuredWidth, setMeasuredWidth] = useState<number | null>(null);
   const width = measuredWidth ?? parentWidth;
   const { fontScale } = useWindowDimensions();
-  const wide = width >= Math.max(760, 720 * fontScale);
+  const wide = width >= (embedded ? Math.max(680, 660 * fontScale) : Math.max(760, 720 * fontScale));
   const [selected, setSelected] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const headerTitleWidth = useHeaderTitleWidth(selected ? 2 : 1);
   const showList = !selected || (wide && !collapsed);
   const listWidth = wide ? Math.min(340, Math.round(width * 0.36)) : width;
-  const params = useLocalSearchParams<{ path?: string }>();
+  const [dirPath, setDirPath] = useState<string | undefined>(initialPath);
+  const navigatedRef = useRef(false);
+  useEffect(() => {
+    if (!navigatedRef.current && initialPath !== undefined) {
+      setDirPath((prev) => (prev === initialPath ? prev : initialPath));
+    }
+  }, [initialPath]);
+  const activePath = embedded ? dirPath : initialPath;
   const { link } = useConnection();
   const online = useClient((state) => state.status === "online");
   const offline = useClient((state) => unreachable(state.status));
@@ -197,6 +229,7 @@ export function FilesScreen() {
 
   // Refresh cleanly when navigating back from a child file screen (e.g. after rename/delete).
   useEffect(() => {
+    if (embedded) return;
     if (!focused) {
       leftFocusRef.current = true;
       return;
@@ -205,7 +238,7 @@ export function FilesScreen() {
       leftFocusRef.current = false;
       setRound((value) => value + 1);
     }
-  }, [focused]);
+  }, [embedded, focused]);
 
   // (Again) whenever the computer comes back, and on "刷新".
   useEffect(() => {
@@ -213,25 +246,40 @@ export function FilesScreen() {
     let cancelled = false;
     setError(null);
     link
-      .call("fs.list", { path: params.path || undefined, hidden, files: true })
+      .call("fs.list", { path: activePath || undefined, hidden, files: true })
       .then((result) => !cancelled && setListing(result))
       .catch((reason: unknown) => !cancelled && setError(describeActionError(reason)));
     return () => {
       cancelled = true;
     };
-  }, [link, online, params.path, hidden, round]);
+  }, [link, online, activePath, hidden, round]);
 
-  const path = listing?.path ?? params.path ?? "";
+  const path = listing?.path ?? activePath ?? "";
+  const parentPath = path ? parentDirectory(path) : "";
+  const canGoUp = Boolean(path && parentPath && parentPath !== path);
+  useEffect(() => {
+    if (embedded && path) onPathChange?.(path);
+  }, [embedded, onPathChange, path]);
   const branch = branchOf(useGitInfo(path || undefined));
   const entries = listing?.entries ?? [];
+
+  const goToDirectory = (nextPath: string) => {
+    navigatedRef.current = true;
+    setListing(null);
+    if (!wide) setSelected(null);
+    setDirPath(nextPath);
+  };
 
   const open = (entry: DirectoryEntry) => {
     haptics.selection();
     if (entry.file) {
-      if (wide) setSelected(entry.path);
+      if (wide || embedded) setSelected(entry.path);
       else openFile({ path: entry.path });
+    } else if (embedded) {
+      goToDirectory(entry.path);
+    } else {
+      router.push({ pathname: "/files", params: { path: entry.path } });
     }
-    else router.push({ pathname: "/files", params: { path: entry.path } });
   };
 
   const handleRenameSubmit = useCallback(
@@ -292,33 +340,150 @@ export function FilesScreen() {
 
   return (
     <>
-      <Stack.Screen
-        options={{
-          title: path ? baseName(path) : "文件",
-          headerTitle: () => <HeaderTitle name={path ? baseName(path) : "文件"} path={path ? shortPath(path) : ""} maxWidth={headerTitleWidth} />,
-        }}
-      />
-      <HeaderActions
-        actions={[
-          ...(selected ? [{ kind: "button" as const, key: "files", icon: { sf: "sidebar.left" as const, md: "menu_open" as const }, label: showList ? "收起文件列表" : "显示文件列表", onPress: () => wide ? setCollapsed((value) => !value) : setSelected(null) }] : []),
-          {
-            kind: "menu",
-            key: "more",
-            icon: { sf: "ellipsis", md: "more_vert" },
-            label: "更多",
-            items: [
+      {embedded ? null : (
+        <>
+          <Stack.Screen
+            options={{
+              title: path ? baseName(path) : "文件",
+              headerTitle: () => <HeaderTitle name={path ? baseName(path) : "文件"} path={path ? shortPath(path) : ""} maxWidth={headerTitleWidth} />,
+            }}
+          />
+          <HeaderActions
+            actions={[
+              ...(selected ? [{ kind: "button" as const, key: "files", icon: { sf: "sidebar.left" as const, md: "menu_open" as const }, label: showList ? "收起文件列表" : "显示文件列表", onPress: () => wide ? setCollapsed((value) => !value) : setSelected(null) }] : []),
               {
-                title: hidden ? "不显示隐藏文件" : "显示隐藏文件",
-                icon: hidden ? { sf: "eye.slash", md: "visibility_off" } : { sf: "eye", md: "visibility" },
-                onPress: () => setHidden(!hidden),
+                kind: "menu",
+                key: "more",
+                icon: { sf: "ellipsis", md: "more_vert" },
+                label: "更多",
+                items: [
+                  {
+                    title: hidden ? "不显示隐藏文件" : "显示隐藏文件",
+                    icon: hidden ? { sf: "eye.slash", md: "visibility_off" } : { sf: "eye", md: "visibility" },
+                    onPress: () => setHidden(!hidden),
+                  },
+                  { title: "刷新", icon: { sf: "arrow.clockwise", md: "refresh" }, onPress: () => setRound((value) => value + 1) },
+                ],
               },
-              { title: "刷新", icon: { sf: "arrow.clockwise", md: "refresh" }, onPress: () => setRound((value) => value + 1) },
-            ],
-          },
-        ]}
-      />
-      <View onLayout={(event) => setMeasuredWidth(event.nativeEvent.layout.width)} style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
+            ]}
+          />
+        </>
+      )}
+      <View
+        onLayout={(event) => {
+          const next = Math.round(event.nativeEvent.layout.width);
+          if (next > 0) setMeasuredWidth((prev) => (prev === next ? prev : next));
+        }}
+        style={{ flex: 1, flexDirection: "row", minHeight: 0 }}
+      >
       <ContentPane style={{ width: wide ? listWidth : "100%", display: showList ? "flex" : "none", borderRightWidth: wide ? StyleSheet.hairlineWidth : 0, borderRightColor: colors.separator }}>
+      {embedded ? (
+        <View
+          style={{
+            minHeight: 46,
+            paddingHorizontal: 10,
+            paddingVertical: 4,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            backgroundColor: colors.plain,
+            borderBottomWidth: StyleSheet.hairlineWidth,
+            borderBottomColor: colors.separator,
+          }}
+        >
+          <PadSpringPressable
+            disabled={!canGoUp}
+            onPress={() => {
+              haptics.selection();
+              goToDirectory(parentPath);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="返回上一级目录"
+            accessibilityState={{ disabled: !canGoUp }}
+            hitSlop={4}
+            style={{
+              width: 28,
+              height: 28,
+              borderRadius: radius.control,
+              borderCurve: "continuous",
+              alignItems: "center",
+              justifyContent: "center",
+              opacity: canGoUp ? 1 : 0.35,
+            }}
+          >
+            <Icon sf="chevron.left" md="arrow_back" size={14} color={colors.label} weight="semibold" />
+          </PadSpringPressable>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text numberOfLines={1} ellipsizeMode="middle" style={[type.footnote, { color: colors.label, fontWeight: "600" }]}>
+              {path ? baseName(path) : "文件"}
+            </Text>
+            {path ? (
+              <Text numberOfLines={1} ellipsizeMode="head" style={[type.caption, { color: colors.tertiaryLabel }]}>
+                {shortPath(path)}
+              </Text>
+            ) : null}
+          </View>
+          <AppMenu
+            actions={[
+              {
+                id: "hidden",
+                title: hidden ? "不显示隐藏文件" : "显示隐藏文件",
+                ...(Platform.OS === "ios" ? { image: hidden ? "eye.slash" : "eye" } : {}),
+                ...(hidden ? { state: "on" as const } : {}),
+              },
+              {
+                id: "refresh",
+                title: "刷新",
+                ...(Platform.OS === "ios" ? { image: "arrow.clockwise" } : {}),
+              },
+            ]}
+            shouldOpenOnLongPress={false}
+            onOpenMenu={() => haptics.selection()}
+            onPressAction={({ nativeEvent }) => {
+              if (nativeEvent.event === "hidden") setHidden(!hidden);
+              else if (nativeEvent.event === "refresh") setRound((value) => value + 1);
+            }}
+          >
+            <View
+              accessibilityRole="button"
+              accessibilityLabel="目录选项"
+              hitSlop={4}
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: radius.control,
+                borderCurve: "continuous",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Icon sf="ellipsis" md="more_vert" size={15} color={colors.secondaryLabel} />
+            </View>
+          </AppMenu>
+          {wide && selected ? (
+            <PadSpringPressable
+              onPress={() => {
+                haptics.selection();
+                setCollapsed(true);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="收起文件列表"
+              hitSlop={4}
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: radius.control,
+                borderCurve: "continuous",
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: colors.fill,
+              }}
+            >
+              <Icon sf="sidebar.left" md="menu_open" size={14} color={colors.secondaryLabel} />
+            </PadSpringPressable>
+          ) : null}
+        </View>
+      ) : null}
       <LegendList<DirectoryEntry>
         data={error ? [] : entries}
         keyExtractor={(entry) => entry.path}
@@ -342,8 +507,11 @@ export function FilesScreen() {
             <BranchTag branch={branch} max={28} />
           </View>
         ) : null}
-        contentInsetAdjustmentBehavior="automatic"
-        contentContainerStyle={{ padding: 16 }}
+        contentInsetAdjustmentBehavior={embedded ? "never" : "automatic"}
+        contentContainerStyle={{
+          padding: embedded ? 12 : 16,
+          paddingBottom: !embedded && Platform.OS === "android" ? 16 + insets.bottom : embedded ? 12 : 16,
+        }}
         style={{ flex: 1, backgroundColor: colors.background }}
         ListEmptyComponent={
           error ? (
@@ -359,7 +527,7 @@ export function FilesScreen() {
             <EmptyState
               icon={{ sf: "folder", md: "folder_open" }}
               title="这个文件夹是空的"
-              message={hidden ? undefined : "隐藏文件没有显示，可以在右上角打开。"}
+              message={hidden ? undefined : embedded ? "隐藏文件没有显示，可在目录栏 ··· 中打开。" : "隐藏文件没有显示，可以在右上角打开。"}
             />
           )
         }
@@ -372,21 +540,45 @@ export function FilesScreen() {
       </ContentPane>
       <View style={{ flex: 1, minWidth: 0, display: wide || selected ? "flex" : "none", backgroundColor: colors.plain }}>
         {selected ? (
-          <FileContent
-            key={selected}
-            path={selected}
-            embedded
-            backLabel={wide && showList ? "收起文件列表" : "显示文件列表"}
-            onBack={() => (wide ? setCollapsed((value) => !value) : setSelected(null))}
-            onRenamed={(fromPath, toPath) => {
-              setSelected((current) => (current ? rewritePathPrefix(current, fromPath, toPath) : current));
-              setRound((value) => value + 1);
-            }}
-            onDeleted={(deletedPath) => {
-              setSelected((current) => (isSameOrChildPath(current, deletedPath) ? null : current));
-              setRound((value) => value + 1);
-            }}
-          />
+          embedded ? (
+            <PadPaneGlide triggerKey={showList ? 1 : 0} active={Boolean(selected)} offsetX={showList ? 12 : -12}>
+              <FileContent
+                key={selected}
+                path={selected}
+                embedded
+                compact={compact}
+                hideBack={wide && showList}
+                backIcon={!wide ? { sf: "chevron.left", md: "arrow_back" } : undefined}
+                backLabel={wide ? (showList ? "收起文件列表" : "显示文件列表") : "返回文件列表"}
+                onBack={() => (wide ? setCollapsed((value) => !value) : setSelected(null))}
+                onRenamed={(fromPath, toPath) => {
+                  setSelected((current) => (current ? rewritePathPrefix(current, fromPath, toPath) : current));
+                  setRound((value) => value + 1);
+                }}
+                onDeleted={(deletedPath) => {
+                  setSelected((current) => (isSameOrChildPath(current, deletedPath) ? null : current));
+                  setRound((value) => value + 1);
+                }}
+              />
+            </PadPaneGlide>
+          ) : (
+            <FileContent
+              key={selected}
+              path={selected}
+              embedded
+              compact={compact}
+              backLabel={wide ? (showList ? "收起文件列表" : "显示文件列表") : "返回文件列表"}
+              onBack={() => (wide ? setCollapsed((value) => !value) : setSelected(null))}
+              onRenamed={(fromPath, toPath) => {
+                setSelected((current) => (current ? rewritePathPrefix(current, fromPath, toPath) : current));
+                setRound((value) => value + 1);
+              }}
+              onDeleted={(deletedPath) => {
+                setSelected((current) => (isSameOrChildPath(current, deletedPath) ? null : current));
+                setRound((value) => value + 1);
+              }}
+            />
+          )
         ) : (
           <ScrollableState><EmptyState icon={{ sf: "doc.text.magnifyingglass", md: "find_in_page" }} title="选择文件以预览" message="在左侧浏览目录，在这里查看代码、文档和图片。" /></ScrollableState>
         )}

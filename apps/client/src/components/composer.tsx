@@ -26,10 +26,10 @@ import {
   restoreComposerDraft,
   type DraftAttachment,
 } from "@/lib/composer-drafts";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, View, type LayoutChangeEvent } from "react-native";
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ActivityIndicator, Alert, Pressable, ScrollView, View, type LayoutChangeEvent } from "react-native";
 import { Text, TextInput } from "@/components/fixed-text";
-import { KeyboardAvoidingView, KeyboardAwareScrollView, useKeyboardState, type KeyboardAwareScrollViewRef } from "react-native-keyboard-controller";
+import { KeyboardAwareScrollView, useKeyboardState, type KeyboardAwareScrollViewRef } from "react-native-keyboard-controller";
 import { useContentHeight } from "@/lib/content-height";
 import { composerCardsHeight, composerCardsKeyboardOffset, composerViewport } from "@/lib/composer-layout";
 import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
@@ -37,14 +37,7 @@ import { useComposerDraft } from "@/lib/use-composer-draft";
 import { useIsFocused } from "expo-router/react-navigation";
 import type { MenuAction } from "@react-native-menu/menu";
 import { useActions, useClient, useConnection } from "@/lib/client";
-import {
-  applyAtMention,
-  defaultQuickPrompts,
-  extractAtMention,
-  loadCustomQuickPrompts,
-  saveCustomQuickPrompts,
-  type QuickPromptItem,
-} from "@/lib/coding-ux";
+import { applyAtMention, extractAtMention } from "@/lib/coding-ux";
 import { commandDetail, commandQuery, matchCommands, normalizeCommandText, type Command } from "@/lib/commands";
 import { haptics } from "@/lib/haptics";
 import { imageMimeType } from "@/lib/image-type";
@@ -160,7 +153,7 @@ export function blockedReason(
   return null;
 }
 
-export function Composer(props: ComposerProps) {
+export const Composer = memo(function Composer(props: ComposerProps) {
   const { agent, turnActive, driver, permission: firstPermission, permissions: permissionList, permissionCount, config, bottomInset } = props;
   const { locale, t, pick, speechLocale } = useLocale();
   const { link } = useConnection();
@@ -257,33 +250,6 @@ export function Composer(props: ComposerProps) {
       clearTimeout(timer);
     };
   }, [atMentionQuery, cwd, hasAtMention, link, online]);
-
-  // Customizable Quick Prompt chips
-  const [customChips, setCustomChips] = useState<QuickPromptItem[]>(() => loadCustomQuickPrompts());
-  const [customModalOpen, setCustomModalOpen] = useState(false);
-  const [draftChipLabel, setDraftChipLabel] = useState("");
-  const [draftChipPrompt, setDraftChipPrompt] = useState("");
-  const quickPrompts = useMemo(() => [...defaultQuickPrompts(locale), ...customChips], [customChips, locale]);
-
-  const addCustomQuickPrompt = () => {
-    const label = draftChipLabel.trim();
-    const prompt = draftChipPrompt.trim();
-    if (!label || !prompt) return;
-    const next = [...customChips, { id: `custom-${Date.now()}`, label, prompt, custom: true }];
-    setCustomChips(next);
-    saveCustomQuickPrompts(next);
-    setDraftChipLabel("");
-    setDraftChipPrompt("");
-    setCustomModalOpen(false);
-    haptics.success();
-  };
-
-  const removeCustomQuickPrompt = (id: string) => {
-    const next = customChips.filter((item) => item.id !== id);
-    setCustomChips(next);
-    saveCustomQuickPrompts(next);
-    haptics.selection();
-  };
 
   const commandPicked = /^\s*\/[\S]+ $/.test(text);
   useEffect(() => {
@@ -575,12 +541,11 @@ export function Composer(props: ComposerProps) {
     .slice(0, 4);
 
   const showAtAutocomplete = Boolean(atMention && props.cwd && props.online);
-  const showQuickPrompts = !hasContent && !voice.recording && !inputDisabled && !permission && slashQuery === undefined && !showAtAutocomplete;
   const hasInputExtras = !!(flash || attachments.length || blocked?.detail || (compact && configShown.length));
   const hasCards = !!(slashQuery !== undefined || showAtAutocomplete || props.leadingContent || permission || props.queue?.length || hasInputExtras);
 
   return (
-    <View onLayout={props.onLayout} style={{ paddingHorizontal: 10, paddingBottom: bottomInset + 8, paddingTop: 6, gap: (hasCards && cardsHeight > 0) || showQuickPrompts ? 8 : 0 }}>
+    <View onLayout={props.onLayout} style={{ paddingHorizontal: 10, paddingBottom: bottomInset + 8, paddingTop: 6, gap: hasCards && cardsHeight > 0 ? 8 : 0 }}>
       {hasCards ? (
         <KeyboardAwareScrollView
           ref={cardsScroll}
@@ -860,92 +825,6 @@ export function Composer(props: ComposerProps) {
         </KeyboardAwareScrollView>
       ) : null}
 
-      {showQuickPrompts ? (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          keyboardShouldPersistTaps="handled"
-          contentContainerStyle={{ gap: 6, paddingHorizontal: 2 }}
-        >
-          {quickPrompts.map((chip) => (
-            <Pressable
-              key={chip.id}
-              accessibilityRole="button"
-              accessibilityLabel={chip.label}
-              onPress={() => {
-                haptics.selection();
-                setText(chip.prompt);
-                input.current?.focus();
-              }}
-              onLongPress={() => {
-                haptics.selection();
-                if (chip.custom) {
-                  Alert.alert(
-                    chip.label,
-                    chip.prompt,
-                    [
-                      { text: t("common.cancel"), style: "cancel" },
-                      {
-                        text: pick({ zh: "填入输入框", en: "Insert into input", ja: "入力欄に挿入" }),
-                        onPress: () => {
-                          setText(chip.prompt);
-                          input.current?.focus();
-                        },
-                      },
-                      {
-                        text: pick({ zh: "删除", en: "Delete", ja: "削除" }),
-                        style: "destructive",
-                        onPress: () => removeCustomQuickPrompt(chip.id),
-                      },
-                    ],
-                  );
-                } else {
-                  setText(chip.prompt);
-                  input.current?.focus();
-                }
-              }}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                paddingHorizontal: 11,
-                paddingVertical: 6,
-                borderRadius: 999,
-                borderCurve: "continuous",
-                backgroundColor: colors.card,
-                opacity: pressed ? 0.6 : 1,
-              })}
-            >
-              <Icon sf="bolt.fill" md="bolt" size={11} color={colors.accent} />
-              <Text numberOfLines={1} style={[type.caption, { color: colors.label, fontWeight: "500" }]}>
-                {chip.label}
-              </Text>
-            </Pressable>
-          ))}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("composer.quickPrompts")}
-            onPress={() => {
-              haptics.selection();
-              setCustomModalOpen(true);
-            }}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "center",
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 999,
-              borderCurve: "continuous",
-              backgroundColor: colors.fill,
-              opacity: pressed ? 0.6 : 1,
-            })}
-          >
-            <Icon sf="plus" md="add" size={12} color={colors.secondaryLabel} />
-          </Pressable>
-        </ScrollView>
-      ) : null}
-
       <View onLayout={(event) => setInputHeight(event.nativeEvent.layout.height)}>
         {desktopDriving && !blocked ? (
           <View>
@@ -1087,51 +966,9 @@ export function Composer(props: ComposerProps) {
           </Glass>
         )}
       </View>
-
-      <Modal
-        visible={customModalOpen}
-        transparent
-        statusBarTranslucent
-        navigationBarTranslucent
-        supportedOrientations={["portrait", "portrait-upside-down", "landscape", "landscape-left", "landscape-right"]}
-        animationType="fade"
-        onRequestClose={() => setCustomModalOpen(false)}
-      >
-        <KeyboardAvoidingView
-          behavior="padding"
-          style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.45)", alignItems: "center", justifyContent: "center", padding: 20 }}
-        >
-          <Pressable style={StyleSheet.absoluteFill} onPress={() => setCustomModalOpen(false)} />
-          <Pressable
-            onPress={() => {}}
-            style={{ width: "100%", maxWidth: 380, backgroundColor: colors.card, borderRadius: radius.panel, padding: 18, gap: 12 }}
-          >
-            <Text style={[type.headline, { color: colors.label }]}>{t("composer.quickPrompts")}</Text>
-            <TextInput
-              value={draftChipLabel}
-              onChangeText={setDraftChipLabel}
-              placeholder={pick({ zh: "快捷指令名称（如：代码审查）", en: "Chip label (e.g. Code Review)", ja: "ボタン名（例: コードレビュー）" })}
-              placeholderTextColor={colors.placeholder as string}
-              style={{ fontSize: 15, color: colors.label, backgroundColor: colors.fill, borderRadius: radius.control, paddingHorizontal: 12, paddingVertical: 10 }}
-            />
-            <TextInput
-              value={draftChipPrompt}
-              onChangeText={setDraftChipPrompt}
-              placeholder={pick({ zh: "点击后发送给 Agent 的完整指令…", en: "Full prompt sent to Agent when tapped…", ja: "タップ時に送信するプロンプト…" })}
-              placeholderTextColor={colors.placeholder as string}
-              multiline
-              style={{ fontSize: 15, color: colors.label, backgroundColor: colors.fill, borderRadius: radius.control, paddingHorizontal: 12, paddingVertical: 10, minHeight: 72 }}
-            />
-            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-              <Button title={t("common.cancel")} variant="tonal" size="small" onPress={() => setCustomModalOpen(false)} />
-              <Button title={t("common.save")} variant="primary" size="small" onPress={addCustomQuickPrompt} />
-            </View>
-          </Pressable>
-        </KeyboardAvoidingView>
-      </Modal>
     </View>
   );
-}
+});
 
 export function RoundButton({
   label,

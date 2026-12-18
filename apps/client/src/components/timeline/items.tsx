@@ -8,10 +8,9 @@ import {
 } from "@linkshell/client-core";
 import type { UserContext } from "@linkshell/wire";
 import * as Clipboard from "expo-clipboard";
-import { memo, useMemo, useState, type ComponentProps } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, View } from "react-native";
 import { Text } from "@/components/fixed-text";
-import Animated, { cubicBezier } from "react-native-reanimated";
 import { duration } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { colors } from "@/theme/colors";
@@ -26,9 +25,8 @@ import { automationMessage, cleanAgentHeartbeatText, questionReplies, userEventL
 
 type Of<K extends TimelineItem["kind"]> = Extract<TimelineItem, { kind: K }>;
 
-const EASE_OUT = cubicBezier(0.23, 1, 0.32, 1);
-
 const LONG_MESSAGE_LINES = 8;
+const EMPTY_PICKED: Record<string, string> = {};
 
 /** What a client attached to a message, by kind (the same kinds the web shows). */
 const CONTEXT_GLYPHS: Record<UserContext["kind"], Pick<ComponentProps<typeof Icon>, "sf" | "md">> = {
@@ -54,7 +52,10 @@ export const UserMessage = memo(function UserMessage({
   item: Of<"user">;
   onFailedPress?: (item: Of<"user">) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  // Key expansion by `item.id` so LegendList view recycling never leaks state across rows.
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const expanded = expandedId === item.id;
+  const toggleExpanded = () => setExpandedId((current) => (current === item.id ? null : item.id));
   const automation = automationMessage(item.blocks);
   // The words, not the envelope around them; what came with them shows as chips above the bubble.
   const view = userMessageView(item.blocks);
@@ -84,7 +85,7 @@ export const UserMessage = memo(function UserMessage({
         ) : null}
         {output ? (
           <View style={{ maxWidth: "86%", backgroundColor: colors.inset, borderRadius: radius.control, borderCurve: "continuous", paddingHorizontal: 12, paddingVertical: 8 }}>
-            <Text selectable numberOfLines={expanded ? undefined : LONG_MESSAGE_LINES} onPress={() => setExpanded((value) => !value)} style={{ fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.secondaryLabel }}>{output}</Text>
+            <Text selectable numberOfLines={expanded ? undefined : LONG_MESSAGE_LINES} onPress={toggleExpanded} style={{ fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.secondaryLabel }}>{output}</Text>
           </View>
         ) : null}
       </View>
@@ -110,7 +111,7 @@ export const UserMessage = memo(function UserMessage({
             if (item.failed) onFailedPress?.(item);
             else {
               haptics.selection();
-              setExpanded((value) => !value);
+              toggleExpanded();
             }
           }}
           style={{ flexDirection: "row", alignItems: "center", gap: 8, maxWidth: "86%" }}
@@ -178,8 +179,8 @@ export const AgentMessage = memo(function AgentMessage({ item, last = false }: {
       {item.senderSessionId || item.recipientSessionId ? <Text selectable style={[type.caption, { color: colors.secondaryLabel }]}>{item.senderSessionId ?? "Agent"} → {item.recipientSessionId ?? "当前会话"}</Text> : null}
       {hasText ? <Markdown text={displayText} streaming={item.streaming} menu={menu} /> : null}
       {item.attachments?.length ? <Attachments blocks={item.attachments} /> : null}
-      {item.questions?.length && !item.streaming ? <AsyncQuestions questions={item.questions} /> : null}
-      {last && hasText && !item.streaming ? <ReplyActions item={{ ...item, text: displayText }} /> : null}
+      {item.questions?.length && !item.streaming ? <AsyncQuestions itemId={item.id} questions={item.questions} /> : null}
+      {last && hasText && !item.streaming ? <ReplyActions itemId={item.id} text={displayText} /> : null}
     </View>
   );
 });
@@ -188,11 +189,18 @@ export const AgentMessage = memo(function AgentMessage({ item, last = false }: {
  * The questions a message asks without stopping its turn (Codex Desktop): each option sends the answer as a
  * message, as Desktop does. Answered ones (here or on the computer) show what was picked.
  */
-function AsyncQuestions({ questions }: { questions: NonNullable<Of<"agent">["questions"]> }) {
+function AsyncQuestions({ itemId, questions }: { itemId: string; questions: NonNullable<Of<"agent">["questions"]> }) {
   const context = useTimelineQuestions();
-  const [picked, setPicked] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // Scope local answer state to `itemId` so LegendList view recycling never carries state to another message.
+  const [state, setState] = useState<{
+    itemId: string;
+    picked: Record<string, string>;
+    busy: string | null;
+    error: string | null;
+  }>(() => ({ itemId, picked: {}, busy: null, error: null }));
+  const picked = state.itemId === itemId ? state.picked : EMPTY_PICKED;
+  const busy = state.itemId === itemId ? state.busy : null;
+  const error = state.itemId === itemId ? state.error : null;
   if (!context) return null;
   return (
     <View style={{ gap: 12 }}>
@@ -212,12 +220,33 @@ function AsyncQuestions({ questions }: { questions: NonNullable<Of<"agent">["que
                     key={option}
                     disabled={done || busy !== null}
                     onPress={() => {
+                      const targetId = itemId;
                       haptics.selection();
-                      setBusy(question.id);
-                      setError(null);
+                      setState((current) => ({
+                        itemId: targetId,
+                        picked: current.itemId === targetId ? current.picked : {},
+                        busy: question.id,
+                        error: null,
+                      }));
                       void context.answer(question, option).then(() => {
-                        setPicked((current) => ({ ...current, [question.id]: option }));
-                      }).catch(() => setError("回答未送达，请重试")).finally(() => setBusy(null));
+                        setState((current) =>
+                          current.itemId === targetId
+                            ? { ...current, picked: { ...current.picked, [question.id]: option } }
+                            : current,
+                        );
+                      }).catch(() => {
+                        setState((current) =>
+                          current.itemId === targetId
+                            ? { ...current, error: "回答未送达，请重试" }
+                            : current,
+                        );
+                      }).finally(() => {
+                        setState((current) =>
+                          current.itemId === targetId && current.busy === question.id
+                            ? { ...current, busy: null }
+                            : current,
+                        );
+                      });
                     }}
                     accessibilityRole="button"
                     accessibilityLabel={`回答：${option}`}
@@ -245,17 +274,25 @@ function AsyncQuestions({ questions }: { questions: NonNullable<Of<"agent">["que
 }
 
 /** Under the reply that ends a turn: copy it, or fork the session from here. */
-function ReplyActions({ item }: { item: Of<"agent"> }) {
+const ReplyActions = memo(function ReplyActions({ itemId, text }: { itemId: string; text: string }) {
   const fork = useTimelineFork();
-  const [copied, setCopied] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => {
+    if (timerRef.current) clearTimeout(timerRef.current);
+  }, []);
+  const copied = copiedId === itemId;
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 2, marginLeft: -7, marginTop: -4 }}>
       <Pressable
         onPress={() => {
-          void Clipboard.setStringAsync(item.text.trim());
+          void Clipboard.setStringAsync(text.trim());
           haptics.success();
-          setCopied(true);
-          setTimeout(() => setCopied(false), 1600);
+          setCopiedId(itemId);
+          if (timerRef.current) clearTimeout(timerRef.current);
+          timerRef.current = setTimeout(() => {
+            setCopiedId((current) => (current === itemId ? null : current));
+          }, 1600);
         }}
         accessibilityRole="button"
         accessibilityLabel="复制这条回复"
@@ -268,7 +305,7 @@ function ReplyActions({ item }: { item: Of<"agent"> }) {
         <Pressable
           onPress={() => {
             haptics.selection();
-            fork(item.id);
+            fork(itemId);
           }}
           accessibilityRole="button"
           accessibilityLabel="从这里分叉"
@@ -280,10 +317,12 @@ function ReplyActions({ item }: { item: Of<"agent"> }) {
       ) : null}
     </View>
   );
-}
+});
 
 export const Thought = memo(function Thought({ item }: { item: Of<"thought"> }) {
-  const [open, setOpen] = useState(false);
+  // Key expansion by `item.id` so LegendList view recycling resets immediately with zero stale frame.
+  const [openId, setOpenId] = useState<string | null>(null);
+  const open = openId === item.id;
   const label = item.streaming
     ? "思考中…"
     : item.endedTs
@@ -294,7 +333,7 @@ export const Thought = memo(function Thought({ item }: { item: Of<"thought"> }) 
       <Pressable
         onPress={() => {
           haptics.selection();
-          setOpen((value) => !value);
+          setOpenId((current) => (current === item.id ? null : item.id));
         }}
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
@@ -312,16 +351,9 @@ export const Thought = memo(function Thought({ item }: { item: Of<"thought"> }) 
         </View>
         <Text style={[type.subhead, { flexShrink: 1, color: colors.secondaryLabel }]}>{label}</Text>
         {item.streaming ? null : (
-          <Animated.View
-            style={{
-              transform: [{ rotate: open ? "90deg" : "0deg" }],
-              transitionProperty: "transform",
-              transitionDuration: "180ms",
-              transitionTimingFunction: EASE_OUT,
-            }}
-          >
+          <View style={{ transform: [{ rotate: open ? "90deg" : "0deg" }] }}>
             <Icon sf="chevron.right" md="chevron_right" size={10} color={colors.tertiaryLabel} weight="semibold" />
-          </Animated.View>
+          </View>
         )}
       </Pressable>
       {open ? (
@@ -451,8 +483,14 @@ export const Notice = memo(function Notice({ item, live = false }: { item: Of<"n
 });
 
 export const ErrorCard = memo(function ErrorCard({ item }: { item: Of<"error"> }) {
-  const [copied, setCopied] = useState(false);
-  const [details, setDetails] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [detailsId, setDetailsId] = useState<string | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => {
+    if (timerRef.current) clearTimeout(timerRef.current);
+  }, []);
+  const copied = copiedId === item.id;
+  const details = detailsId === item.id;
   // What kind of failure it was, what to do, and the agent's words one tap away.
   const shown = presentError(item);
   return (
@@ -474,8 +512,11 @@ export const ErrorCard = memo(function ErrorCard({ item }: { item: Of<"error"> }
           onPress={() => {
             void Clipboard.setStringAsync(shown.detail ?? item.message);
             haptics.selection();
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1500);
+            setCopiedId(item.id);
+            if (timerRef.current) clearTimeout(timerRef.current);
+            timerRef.current = setTimeout(() => {
+              setCopiedId((current) => (current === item.id ? null : current));
+            }, 1500);
           }}
           hitSlop={8}
           accessibilityRole="button"
@@ -492,7 +533,7 @@ export const ErrorCard = memo(function ErrorCard({ item }: { item: Of<"error"> }
           <Pressable
             onPress={() => {
               haptics.selection();
-              setDetails((value) => !value);
+              setDetailsId((current) => (current === item.id ? null : item.id));
             }}
             accessibilityRole="button"
             accessibilityState={{ expanded: details }}

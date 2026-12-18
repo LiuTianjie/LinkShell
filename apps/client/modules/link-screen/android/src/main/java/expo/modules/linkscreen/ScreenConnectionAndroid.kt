@@ -399,7 +399,7 @@ internal class ScreenConnectionAndroid private constructor(
   private var audioAvailable = false
   private var audioSyncPending = false
   private var micEnabled = false
-  private var micMode = "ptt"
+  private var micMode = "handsfree"
   private var micTalking = false
   private var micAutoSwitch = true
   private var micAvailable = false
@@ -574,7 +574,7 @@ internal class ScreenConnectionAndroid private constructor(
   fun setMic(enabled: Boolean, mode: String, talking: Boolean, autoSwitch: Boolean) {
     post {
       if (closed) return@post
-      val normalizedMode = if (mode == "handsfree") "handsfree" else "ptt"
+      val normalizedMode = if (mode == "ptt") "ptt" else "handsfree"
       val hostChanged = micEnabled != enabled || micAutoSwitch != autoSwitch
       micEnabled = enabled
       micMode = normalizedMode

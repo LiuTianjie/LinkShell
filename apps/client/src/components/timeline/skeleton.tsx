@@ -16,7 +16,7 @@ export function TimelineSkeleton({ label, top = 16 }: { label: string; top?: num
       pointerEvents="none"
       style={{ position: "absolute", left: 0, right: 0, top, paddingHorizontal: 16, gap: 22 }}
     >
-      <View style={{ gap: 22 }}>
+      <View style={{ width: "100%", maxWidth: 820, alignSelf: "center", gap: 22 }}>
         <Bar width="62%" height={40} align="flex-end" corner={radius.card} />
         <View style={{ gap: 9 }}>
           <Bar width="92%" />

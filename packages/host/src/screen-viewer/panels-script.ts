@@ -26,30 +26,11 @@ pressable($("clipbar"), toggleConnectionPanel);
 const audiobarButton = $("audiobar");
 if (audiobarButton) pressable(audiobarButton, () => toggleAudio());
 const micbarButton = $("micbar");
-if (micbarButton) pressable(micbarButton, () => { if (typeof toggleMicDock === "function") void toggleMicDock(); });
+if (micbarButton) pressable(micbarButton, () => { if (typeof toggleMic === "function") void toggleMic(); });
 const micAutoBtn = $("micautoswitch");
 if (micAutoBtn) pressable(micAutoBtn, () => { if (typeof toggleMicAutoSwitch === "function") toggleMicAutoSwitch(); });
 const micInstallBtn = $("micinstall");
 if (micInstallBtn) pressable(micInstallBtn, () => { if (typeof requestMicInstall === "function") requestMicInstall(); });
-const micModeBtn = $("mic-mode");
-if (micModeBtn) pressable(micModeBtn, () => { if (typeof toggleMicMode === "function") void toggleMicMode(); });
-const micCloseBtn = $("mic-close");
-if (micCloseBtn) pressable(micCloseBtn, () => { if (typeof closeMicDock === "function") closeMicDock(); });
-const micPttBtn = $("mic-ptt");
-if (micPttBtn) {
-  micPttBtn.addEventListener("pointerdown", (ev) => {
-    ev.stopPropagation();
-    try { micPttBtn.setPointerCapture(ev.pointerId); } catch {}
-    if (typeof setMicPttPressed === "function") void setMicPttPressed(true);
-  });
-  const endPtt = (ev) => {
-    ev.stopPropagation();
-    if (typeof setMicPttPressed === "function") void setMicPttPressed(false);
-  };
-  micPttBtn.addEventListener("pointerup", endPtt);
-  micPttBtn.addEventListener("pointercancel", endPtt);
-  micPttBtn.addEventListener("lostpointercapture", endPtt);
-}
 pressable($("info"), toggleConnectionPanel);
 tappable($("closeinfo"), closeMenu);
 // On a phone the button is there only while the key bar is not, which is while the page knows of no keyboard:

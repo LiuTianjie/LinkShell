@@ -26,6 +26,7 @@ export const VIEWER_STYLE = String.raw`
   #bar { position: absolute; z-index: 2; width: max-content; height: max-content; display: flex; gap: 2px; padding: 4px; border-radius: 26px; overflow: auto; scrollbar-width: none; touch-action: pan-x pan-y; }
   #bar.side { flex-direction: column; }
   #orb { position: absolute; width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; opacity: 0; pointer-events: none; touch-action: none; z-index: 3; }
+  #orb.mic-live::after { content: ""; position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%; background: #4cc38a; box-shadow: 0 0 0 1.5px rgba(0,0,0,0.55); }
   .orb-core { width: 32px; height: 32px; border-radius: 50%; display: flex; align-items: center; justify-content: center; color: #fff; }
   .orb-core svg { width: 18px; height: 18px; }
   .gone { display: none !important; }
@@ -33,6 +34,8 @@ export const VIEWER_STYLE = String.raw`
   .tool.on { background: #fff; color: #111; }
   .tool:active { background: rgba(255,255,255,0.18); }
   .tool.on:active { background: rgba(255,255,255,0.82); }
+  #micbar.on { background: #4cc38a; color: #052e16; }
+  #micbar.on:active { background: #3fb27c; }
   #menu, #connection { position: absolute; z-index: 6; width: 248px; padding: 6px; border-radius: 20px; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; }
   #menu.horizontal { display: flex; gap: 4px; width: 468px; }
   #menu.horizontal .choice { flex: 1; min-width: 0; gap: 8px; padding: 9px 8px; }
@@ -55,20 +58,6 @@ export const VIEWER_STYLE = String.raw`
   #toast { position: absolute; left: 50%; max-width: min(86vw, 420px); width: max-content; transform: translateX(-50%); padding: 10px 16px; border-radius: 18px;
     font-size: calc(13px * var(--text-scale, 1)); text-align: center; color: rgba(255,255,255,0.94); pointer-events: none; opacity: 0; transition: opacity 0.3s; }
   #toast.on { opacity: 1; }
-  #mic-dock { position: absolute; z-index: 5; left: 50%; bottom: max(18px, env(safe-area-inset-bottom, 0px) + 12px); transform: translateX(-50%);
-    display: flex; align-items: center; gap: 6px; padding: 5px 6px; border-radius: 28px; max-width: min(92vw, 380px); }
-  #mic-ptt { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 16px; border-radius: 22px;
-    background: rgba(255,255,255,0.14); color: #fff; font-size: calc(14px * var(--text-scale, 1)); font-weight: 600; white-space: nowrap; touch-action: none; }
-  #mic-ptt.live { background: #22c55e; color: #052e16; box-shadow: 0 0 0 4px rgba(34,197,94,0.28); }
-  #mic-ptt.install { background: #3b82f6; color: #fff; }
-  #mic-dot { width: 8px; height: 8px; border-radius: 50%; background: rgba(255,255,255,0.55); transition: transform 100ms ease, background-color 120ms ease; }
-  #mic-ptt.live #mic-dot { background: #052e16; transform: scale(var(--mic-scale, 1.25)); }
-  .mic-pill { display: flex; align-items: center; justify-content: center; min-height: 40px; min-width: 40px; padding: 0 12px; border-radius: 20px;
-    background: rgba(255,255,255,0.1); color: rgba(255,255,255,0.9); font-size: calc(13px * var(--text-scale, 1)); white-space: nowrap; }
-  .mic-pill.on { background: #fff; color: #111; font-weight: 600; }
-  .mic-pill:active { background: rgba(255,255,255,0.24); }
-  #mic-close { padding: 0; }
-  #mic-close svg { width: 17px; height: 17px; }
   #keys { position: absolute; z-index: 4; left: 0; right: 0; height: 56px; display: flex; align-items: center; gap: 4px; padding: 0 5px; overflow-x: auto; overscroll-behavior: contain; touch-action: pan-x;
     background: rgba(28,28,30,0.96); border-top: 0.5px solid rgba(255,255,255,0.14); }
   .key { flex: 1 0 44px; min-width: 44px; height: calc(44px * var(--text-scale, 1)); border-radius: 8px; display: flex; align-items: center; justify-content: center;

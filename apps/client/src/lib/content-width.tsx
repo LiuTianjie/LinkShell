@@ -14,5 +14,5 @@ export function useContentWidth() {
 /** Measure after margins and safe areas, rather than predicting a child's width. */
 export function ContentPane({ children, onLayout, ...props }: ViewProps) {
   const [width, setWidth] = useState<number | null>(null);
-  return <View {...props} onLayout={(event) => { setWidth(event.nativeEvent.layout.width); onLayout?.(event); }}><ContentWidth value={width}>{children}</ContentWidth></View>;
+  return <View {...props} onLayout={(event) => { const next = Math.round(event.nativeEvent.layout.width); if (next > 0) setWidth((prev) => (prev === next ? prev : next)); onLayout?.(event); }}><ContentWidth value={width}>{children}</ContentWidth></View>;
 }

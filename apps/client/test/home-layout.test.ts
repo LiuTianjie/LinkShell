@@ -1,6 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { homeNavigationLayout, homeUsesInlineControls, usesCustomLiveToolbarItem } from "../src/lib/home-layout";
-import { workspaceLayout } from "../src/lib/workspace-layout";
+import { homeSplitMetrics, workspaceLayout } from "../src/lib/workspace-layout";
+
+vi.mock("react-native", () => ({ Platform: { OS: "ios" } }));
+vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }) }));
+vi.mock("@/components/adaptive-page", () => ({ usePageInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }) }));
+vi.mock("@/components/floating-tabs", () => ({ IOS_TAB_BAR_HEIGHT: 49, useFloatingTabInset: () => 0 }));
+vi.mock("@/components/pad/pad-rail-tabs", () => ({ useHasPadTabs: () => false, usePadRail: () => false }));
+
+const { resolveNavChrome } = await import("../src/lib/use-nav-chrome");
 
 describe("Home native header geometry", () => {
   it("keeps list controls inline until a detail or native side toolbar needs the header", () => {
@@ -54,5 +62,155 @@ describe("Home native header geometry", () => {
     expect(usesCustomLiveToolbarItem("ios", duoRight, false)).toBe(false);
     expect(usesCustomLiveToolbarItem("ios", duoLeft, true)).toBe(false);
     expect(usesCustomLiveToolbarItem("android", portrait, true)).toBe(false);
+  });
+});
+
+describe("resolveNavChrome cross-device bottom & top insets", () => {
+  it("reserves 49pt native tab bar + safe area on regular iPhones (SE, Face ID, landscape)", () => {
+    const se = resolveNavChrome({
+      platformOS: "ios",
+      insets: { top: 20, right: 0, bottom: 0, left: 0 },
+      systemInsets: { top: 20, right: 0, bottom: 0, left: 0 },
+      floatingTabInset: 0,
+      padRail: false,
+      padTabs: false,
+    });
+    expect(se).toMatchObject({ inlineControls: true, bottomInset: 49, inlineTopPadding: 28 });
+
+    const faceId = resolveNavChrome({
+      platformOS: "ios",
+      insets: { top: 59, right: 0, bottom: 34, left: 0 },
+      systemInsets: { top: 59, right: 0, bottom: 34, left: 0 },
+      floatingTabInset: 0,
+      padRail: false,
+      padTabs: false,
+    });
+    expect(faceId).toMatchObject({ inlineControls: true, bottomInset: 83, inlineTopPadding: 67 });
+
+    const landscape = resolveNavChrome({
+      platformOS: "ios",
+      insets: { top: 0, right: 0, bottom: 21, left: 0 },
+      systemInsets: { top: 0, right: 59, bottom: 21, left: 59 },
+      floatingTabInset: 0,
+      padRail: false,
+      padTabs: false,
+    });
+    expect(landscape).toMatchObject({ inlineControls: true, bottomInset: 70 });
+  });
+
+  it("omits 49pt bottom tab bar on iPhone Duo with a vertical side toolbar", () => {
+    const duoRight = resolveNavChrome({
+      platformOS: "ios",
+      insets: { top: 0, right: 0, bottom: 21, left: 0 },
+      systemInsets: { top: 0, right: 84, bottom: 21, left: 0 },
+      floatingTabInset: 0,
+      padRail: false,
+      padTabs: false,
+    });
+    expect(duoRight).toMatchObject({ inlineControls: false, bottomInset: 21 });
+
+    const duoLeft = resolveNavChrome({
+      platformOS: "ios",
+      insets: { top: 0, right: 0, bottom: 0, left: 0 },
+      systemInsets: { top: 0, right: 0, bottom: 0, left: 84 },
+      floatingTabInset: 0,
+      padRail: false,
+      padTabs: false,
+    });
+    expect(duoLeft).toMatchObject({ inlineControls: false, bottomInset: 0 });
+  });
+
+  it("reserves home-indicator bottom inset in iPad rail mode and 0 in narrow in-flow bottom-bar mode", () => {
+    const padFull = resolveNavChrome({
+      platformOS: "ios",
+      insets: { top: 24, right: 0, bottom: 20, left: 0 },
+      systemInsets: { top: 24, right: 0, bottom: 20, left: 0 },
+      floatingTabInset: 0,
+      padRail: true,
+      padTabs: true,
+    });
+    expect(padFull).toMatchObject({ padRail: true, padTabs: true, inlineControls: true, bottomInset: 20, inlineTopPadding: 30 });
+
+    const padNarrow = resolveNavChrome({
+      platformOS: "ios",
+      insets: { top: 24, right: 0, bottom: 20, left: 0 },
+      systemInsets: { top: 24, right: 0, bottom: 20, left: 0 },
+      floatingTabInset: 0,
+      padRail: false,
+      padTabs: true,
+    });
+    expect(padNarrow).toMatchObject({ padRail: false, padTabs: true, inlineControls: true, bottomInset: 0, inlineTopPadding: 32 });
+  });
+
+  it("passes through floatingTabInset on Android (visible and hidden)", () => {
+    const visible = resolveNavChrome({
+      platformOS: "android",
+      insets: { top: 32, right: 0, bottom: 24, left: 0 },
+      systemInsets: { top: 32, right: 0, bottom: 24, left: 0 },
+      floatingTabInset: 106,
+      padRail: false,
+      padTabs: false,
+    });
+    expect(visible).toMatchObject({ inlineControls: true, bottomInset: 106, inlineTopPadding: 40 });
+
+    const hidden = resolveNavChrome({
+      platformOS: "android",
+      insets: { top: 32, right: 0, bottom: 24, left: 0 },
+      systemInsets: { top: 32, right: 0, bottom: 24, left: 0 },
+      floatingTabInset: 0,
+      padRail: false,
+      padTabs: false,
+    });
+    expect(hidden).toMatchObject({ inlineControls: true, bottomInset: 0 });
+  });
+});
+
+describe("iPad threePane preservation and mini 6 rotation layout", () => {
+  it("keeps sidebar + chat + tools all visible in threePane mode on 11\" and 13\" iPad landscape", () => {
+    for (const contentWidth of [1138, 1310]) {
+      const layout = workspaceLayout(contentWidth, 1, [], 834);
+      expect(layout.split).toBe(true);
+      const metrics = homeSplitMetrics({
+        width: contentWidth,
+        fontScale: 1,
+        split: layout.split,
+        folded: layout.folded,
+        axis: layout.axis,
+        before: layout.before,
+        after: layout.after,
+        sidebarCollapsed: false,
+        showTools: true,
+        showDetail: true,
+        hasSelection: true,
+        laptopListOpen: false,
+      });
+      expect(metrics.threePane).toBe(true);
+      expect(metrics.showSidebar).toBe(true);
+      expect(contentWidth - metrics.sidebarWidth - metrics.toolWidth).toBeGreaterThan(400);
+    }
+  });
+
+  it("drops out of split on iPad mini 6 portrait (688pt) so embedded tools close cleanly without hiding chat", () => {
+    const landscape = workspaceLayout(1077, 1, [], 744);
+    expect(landscape.split).toBe(true);
+
+    const portrait = workspaceLayout(688, 1, [], 1133);
+    expect(portrait.split).toBe(false);
+    const metrics = homeSplitMetrics({
+      width: 688,
+      fontScale: 1,
+      split: portrait.split,
+      folded: portrait.folded,
+      axis: portrait.axis,
+      before: portrait.before,
+      after: portrait.after,
+      sidebarCollapsed: false,
+      showTools: false,
+      showDetail: true,
+      hasSelection: true,
+      laptopListOpen: false,
+    });
+    expect(metrics.threePane).toBe(false);
+    expect(metrics.showSidebar).toBe(false);
   });
 });

@@ -32,7 +32,7 @@ export function AdaptivePage({ children, maxWidth, surface = "background" }: Opt
     <View onLayout={geometry.onLayout} style={{ flex: 1, backgroundColor: colors[surface] }}>
       <LayoutProbe onMetrics={geometry.onMetrics} revision={geometry.revision} />
       <View style={{ flex: 1, paddingLeft: insets.left, paddingRight: insets.right }}>
-      <View onLayout={(event) => setWidth(event.nativeEvent.layout.width)} style={{ flex: 1, width: "100%", maxWidth, alignSelf: "center" }}>
+      <View onLayout={(event) => { const next = Math.round(event.nativeEvent.layout.width); if (next > 0) setWidth((prev) => (prev === next ? prev : next)); }} style={{ flex: 1, width: "100%", maxWidth, alignSelf: "center" }}>
         <PageInsets value={{ ...insets, left: 0, right: 0 }}><ContentWidth value={width}>{children}</ContentWidth></PageInsets>
       </View>
       </View>
@@ -50,15 +50,36 @@ export function adaptiveGridColumns(width: number, minimum = 340, gap = 16, maxC
 }
 
 export function AdaptiveGrid({ children, minimum = 340, maxColumns = 3 }: { children: ReactNode; minimum?: number; maxColumns?: number }) {
-  const width = useContentWidth() - 32;
-  const gap = 16;
+  const fallbackWidth = useContentWidth() - 32;
+  const [measured, setMeasured] = useState<number | null>(null);
+  const width = measured ?? fallbackWidth;
+  const gap = 14;
   const columns = adaptiveGridColumns(width, minimum, gap, maxColumns);
-  const itemWidth = columns > 1 ? (width - gap * (columns - 1)) / columns : "100%";
+  const items = Children.toArray(children);
+  const rows: ReactNode[][] = [];
+  for (let i = 0; i < items.length; i += columns) {
+    rows.push(items.slice(i, i + columns));
+  }
   return (
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap, alignItems: "stretch" }}>
-      {Children.toArray(children).map((child, index) => (
-        <View key={index} style={{ width: itemWidth, minWidth: 0 }}>
-          {child}
+    <View
+      onLayout={(event) => {
+        const next = Math.round(event.nativeEvent.layout.width);
+        if (next > 0) setMeasured((prev) => (prev === next ? prev : next));
+      }}
+      style={{ gap }}
+    >
+      {rows.map((row, rowIndex) => (
+        <View key={rowIndex} style={{ flexDirection: "row", gap, alignItems: "stretch" }}>
+          {row.map((child, colIndex) => (
+            <View key={colIndex} style={{ flex: 1, minWidth: 0 }}>
+              {child}
+            </View>
+          ))}
+          {row.length < columns
+            ? Array.from({ length: columns - row.length }, (_, spacerIndex) => (
+                <View key={`spacer-${spacerIndex}`} style={{ flex: 1 }} />
+              ))
+            : null}
         </View>
       ))}
     </View>

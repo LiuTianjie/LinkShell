@@ -76,7 +76,7 @@ export function useLayoutGeometry() {
     const { width, height } = event.nativeEvent.layout;
     if (width <= 0 || height <= 0) return;
     setFrame((current) =>
-      current.width === width && current.height === height
+      Math.abs(current.width - width) < 0.5 && Math.abs(current.height - height) < 0.5
         ? current
         : { width, height, generation: current.generation + 1 },
     );

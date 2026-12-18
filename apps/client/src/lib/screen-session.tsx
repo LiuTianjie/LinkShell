@@ -4,15 +4,13 @@ import { Alert, AppState, Dimensions, Linking, PermissionsAndroid, Platform, Vie
 import Animated from "react-native-reanimated";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
 import type { HostLink } from "@linkshell/client-core";
-import type { ScreenMicMode, ScreenMicStatus } from "@linkshell/wire";
+import type { ScreenMicStatus } from "@linkshell/wire";
 import { NativeScreenPane } from "@/components/native-screen-pane";
 import { ScreenConnectionLoading } from "@/components/screen-connection-loading";
-import { ScreenMicDock } from "@/components/screen-mic-dock";
 import { nativeScreenAvailable, type NativeScreenPath, type ScreenState } from "../../modules/link-screen";
 import { useAccount } from "./account";
 import { useClient, useConnection, useStreamPath } from "./client";
 import { forwardPort, type Forward } from "./preview";
-import { setScreenMicLevel } from "./screen-mic-level";
 import { ScreenSessionLease, ScreenSessionPauseWatchdog } from "./screen-session-lease";
 import {
   buildScreenViewerQuery,
@@ -30,14 +28,12 @@ import {
   loadScreenAudio,
   loadScreenMatch,
   loadScreenMicAutoSwitch,
-  loadScreenMicMode,
   loadScreenMode,
   loadScreenPacing,
   loadScreenWidth,
   saveScreenAudio,
   saveScreenMatch,
   saveScreenMicAutoSwitch,
-  saveScreenMicMode,
   saveScreenMode,
   saveScreenPacing,
   saveScreenWidth,
@@ -116,8 +112,6 @@ interface ScreenSessionContextValue {
   micEnabled: boolean;
   micAvailable: boolean;
   micStatus: ScreenMicStatus | null;
-  micMode: ScreenMicMode;
-  micTalking: boolean;
   micAutoSwitch: boolean;
   match: boolean;
   canMatch: boolean;
@@ -131,8 +125,6 @@ interface ScreenSessionContextValue {
   toggleAudio(): void;
   toggleMic(): void;
   setMicEnabled(enabled: boolean): void;
-  setMicMode(mode: ScreenMicMode): void;
-  setMicTalking(talking: boolean): void;
   setMicAutoSwitch(autoSwitch: boolean): void;
   installMic(): void;
   retry(): void;
@@ -204,16 +196,17 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const [nativePath, setNativePath] = useState<NativeScreenPath | null>(null);
   const [videoPath, setVideoPath] = useState<NativeScreenPath | null>(null);
   const [micEnabled, setMicEnabledState] = useState(false);
-  const [micMode, setMicModeState] = useState<ScreenMicMode>(loadScreenMicMode);
-  const [micTalking, setMicTalkingState] = useState(false);
   const [micAutoSwitch, setMicAutoSwitchState] = useState(loadScreenMicAutoSwitch);
   const [micInstallToken, setMicInstallToken] = useState(0);
   const [nativeMicAvailable, setNativeMicAvailable] = useState<boolean | undefined>(undefined);
   const [micStatus, setMicStatus] = useState<ScreenMicStatus | null>(null);
   const micEnabledRef = useRef(micEnabled);
   micEnabledRef.current = micEnabled;
+  const micStatusRef = useRef<ScreenMicStatus | null>(micStatus);
+  micStatusRef.current = micStatus;
   const micAutoSwitchRef = useRef(micAutoSwitch);
   micAutoSwitchRef.current = micAutoSwitch;
+  const micAutoEnableAfterInstallRef = useRef(false);
   // Read when a viewer starts: a new choice is a new negotiation, so it takes a new viewer.
   const pacing = useRef(loadScreenPacing());
   const matchRef = useRef(match);
@@ -251,6 +244,24 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const syncMicToWebView = useCallback((active: boolean, autoSwitch: boolean, notify = false) => {
+    web.current?.injectJavaScript(`window.linkshellMicState && window.linkshellMicState(${JSON.stringify({ active, autoSwitch, notify })}); true;`);
+  }, []);
+
+  const stopMicSilently = useCallback(() => {
+    micAutoEnableAfterInstallRef.current = false;
+    const wasEnabled = micEnabledRef.current;
+    micEnabledRef.current = false;
+    if (wasEnabled) {
+      setMicEnabledState(false);
+      syncMicToWebView(false, micAutoSwitchRef.current, false);
+    }
+    const activeViewer = lease.getSnapshot().resource;
+    if (activeViewer && activeViewer.playback !== "native") {
+      web.current?.injectJavaScript("typeof closeMic === 'function' ? closeMic(true) : typeof closeMicDock === 'function' && closeMicDock(); true;");
+    }
+  }, [lease, syncMicToWebView]);
+
   const reset = useCallback(() => {
     pauseWatchdog.clear();
     configurable.current = null;
@@ -258,10 +269,11 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     setNativePath(null);
     setVideoPath(null);
     setNativeMicAvailable(undefined);
+    micStatusRef.current = null;
+    micAutoEnableAfterInstallRef.current = false;
+    micEnabledRef.current = false;
     setMicStatus(null);
     setMicEnabledState(false);
-    setMicTalkingState(false);
-    setScreenMicLevel(0);
     lease.reset();
     setStageState({ generation: lease.getSnapshot().generation, stage: "connecting" });
   }, [lease, pauseWatchdog]);
@@ -288,9 +300,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       if (action === "pause") {
         backgroundPaused.current = true;
         setForeground(false);
-        setMicEnabledState(false);
-        setMicTalkingState(false);
-        setScreenMicLevel(0);
+        stopMicSilently();
         sendSession(false);
       } else {
         const wasBackgroundPaused = backgroundPaused.current;
@@ -302,7 +312,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       }
     });
     return () => subscription.remove();
-  }, [lease, pauseWatchdog, sendSession]);
+  }, [lease, pauseWatchdog, sendSession, stopMicSilently]);
   useEffect(() => () => { pauseWatchdog.clear(); lease.dispose(); }, [lease, pauseWatchdog]);
 
   useEffect(() => {
@@ -343,13 +353,11 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     // Pause before the route loses its callback; opacity alone cannot stop input or capture.
     const current = lease.getSnapshot();
     if (current.reusable && current.resource) pauseWatchdog.wait(current.generation);
-    setMicEnabledState(false);
-    setMicTalkingState(false);
-    setScreenMicLevel(0);
+    stopMicSilently();
     sendSession(false);
     owner.current = null;
     lease.deactivate(previousOwner);
-  }, [lease, pauseWatchdog, sendSession]);
+  }, [lease, pauseWatchdog, sendSession, stopMicSilently]);
   const present = useCallback((routeOwner: object, next: ScreenPresentation) => {
     if (owner.current !== routeOwner) return;
     route.current = next;
@@ -384,9 +392,14 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     setAudio(!audioRef.current);
   }, [setAudio]);
 
-  const syncMicToWebView = useCallback((active: boolean, autoSwitch: boolean) => {
-    web.current?.injectJavaScript(`window.linkshellMicState && window.linkshellMicState(${JSON.stringify({ active, autoSwitch })}); true;`);
-  }, []);
+  const installMic = useCallback(() => {
+    const activeViewer = lease.getSnapshot().resource;
+    if (activeViewer && activeViewer.playback === "native") {
+      setMicInstallToken((token) => token + 1);
+    } else {
+      web.current?.injectJavaScript("typeof requestMicInstall === 'function' && requestMicInstall(); true;");
+    }
+  }, [lease]);
 
   const promptMicPermissionSettings = useCallback(() => {
     Alert.alert(
@@ -399,19 +412,51 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     );
   }, []);
 
-  const setMicEnabled = useCallback((enabled: boolean) => {
-    if (!enabled) {
-      micEnabledRef.current = false;
-      setMicEnabledState(false);
-      setMicTalkingState(false);
-      setScreenMicLevel(0);
-      syncMicToWebView(false, micAutoSwitchRef.current);
+  const promptInstallMic = useCallback(() => {
+    if (micStatusRef.current?.installing) {
+      micAutoEnableAfterInstallRef.current = true;
+      Alert.alert(
+        "正在安装虚拟麦克风驱动",
+        "请在电脑上输入密码完成授权，安装完成后会自动开启麦克风。",
+        [{ text: "知道了" }],
+      );
       return;
     }
+    Alert.alert(
+      "需要安装虚拟麦克风驱动",
+      "首次开启远程麦克风需要在电脑上安装 LinkShell Microphone 驱动，只需授权一次。",
+      [
+        { text: "取消", style: "cancel" },
+        {
+          text: "在电脑安装",
+          onPress: () => {
+            micAutoEnableAfterInstallRef.current = true;
+            installMic();
+          },
+        },
+      ],
+    );
+  }, [installMic]);
+
+  const setMicEnabled = useCallback((enabled: boolean) => {
+    if (!enabled) {
+      micAutoEnableAfterInstallRef.current = false;
+      const wasEnabled = micEnabledRef.current;
+      micEnabledRef.current = false;
+      setMicEnabledState(false);
+      syncMicToWebView(false, micAutoSwitchRef.current, wasEnabled);
+      return;
+    }
+    if (micStatusRef.current && !micStatusRef.current.installed) {
+      promptInstallMic();
+      return;
+    }
+    micAutoEnableAfterInstallRef.current = false;
     const activate = () => {
+      if (!lease.getSnapshot().active || AppState.currentState === "background") return;
       micEnabledRef.current = true;
       setMicEnabledState(true);
-      syncMicToWebView(true, micAutoSwitchRef.current);
+      syncMicToWebView(true, micAutoSwitchRef.current, true);
     };
     if (Platform.OS === "android") {
       void PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO)
@@ -426,45 +471,53 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       return;
     }
     activate();
-  }, [promptMicPermissionSettings, syncMicToWebView]);
+  }, [lease, promptInstallMic, promptMicPermissionSettings, syncMicToWebView]);
 
   const toggleMic = useCallback(() => {
     const activeViewer = lease.getSnapshot().resource;
     if (activeViewer && activeViewer.playback !== "native") {
-      web.current?.injectJavaScript("typeof toggleMicDock === 'function' && void toggleMicDock(); true;");
+      if (!micEnabledRef.current && micStatusRef.current && !micStatusRef.current.installed) {
+        promptInstallMic();
+        return;
+      }
+      web.current?.injectJavaScript("typeof toggleMic === 'function' ? void toggleMic() : typeof toggleMicDock === 'function' && void toggleMicDock(); true;");
       return;
     }
     setMicEnabled(!micEnabledRef.current);
-  }, [lease, setMicEnabled]);
-
-  const setMicMode = useCallback((nextMode: ScreenMicMode) => {
-    setMicModeState(nextMode);
-    saveScreenMicMode(nextMode);
-    if (nextMode === "handsfree") {
-      setMicTalkingState(false);
-    }
-  }, []);
-
-  const setMicTalking = useCallback((talking: boolean) => {
-    setMicTalkingState(talking);
-    if (!talking) setScreenMicLevel(0);
-  }, []);
+  }, [lease, promptInstallMic, setMicEnabled]);
 
   const setMicAutoSwitch = useCallback((autoSwitch: boolean) => {
     micAutoSwitchRef.current = autoSwitch;
     setMicAutoSwitchState(autoSwitch);
     saveScreenMicAutoSwitch(autoSwitch);
-    syncMicToWebView(micEnabledRef.current, autoSwitch);
+    syncMicToWebView(micEnabledRef.current, autoSwitch, false);
   }, [syncMicToWebView]);
 
-  const installMic = useCallback(() => {
-    const activeViewer = lease.getSnapshot().resource;
-    if (activeViewer && activeViewer.playback === "native") {
-      setMicInstallToken((token) => token + 1);
-    } else {
-      web.current?.injectJavaScript("typeof requestMicInstall === 'function' && requestMicInstall(); true;");
+  const applyMicStatus = useCallback((nextStatus: ScreenMicStatus) => {
+    const prevStatus = micStatusRef.current;
+    micStatusRef.current = nextStatus;
+    setMicStatus((previous) => (sameMicStatus(previous, nextStatus) ? previous : nextStatus));
+    if (!nextStatus.installed && micEnabledRef.current) {
+      micEnabledRef.current = false;
+      setMicEnabledState(false);
+      syncMicToWebView(false, micAutoSwitchRef.current, false);
     }
-  }, [lease]);
+    if (micAutoEnableAfterInstallRef.current) {
+      if (nextStatus.installed && !prevStatus?.installed) {
+        micAutoEnableAfterInstallRef.current = false;
+        const activeViewer = lease.getSnapshot().resource;
+        if (lease.getSnapshot().active && AppState.currentState !== "background") {
+          if (activeViewer && activeViewer.playback !== "native") {
+            web.current?.injectJavaScript("typeof toggleMic === 'function' ? void toggleMic() : typeof toggleMicDock === 'function' && void toggleMicDock(); true;");
+          } else {
+            setMicEnabled(true);
+          }
+        }
+      } else if (!nextStatus.installing && !nextStatus.installed && (prevStatus?.installing || nextStatus.error)) {
+        micAutoEnableAfterInstallRef.current = false;
+      }
+    }
+  }, [lease, setMicEnabled, syncMicToWebView]);
   const retry = useCallback(() => {
     autoReconnects.current = 0;
     setFailure(null);
@@ -607,10 +660,14 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       setAudioState(message.enabled);
       saveScreenAudio(message.enabled);
     } else if (message.type === "micStatus" && message.status && typeof message.status === "object") {
-      const nextStatus = message.status;
-      setMicStatus((previous) => (sameMicStatus(previous, nextStatus) ? previous : nextStatus));
+      applyMicStatus(message.status);
     } else if (message.type === "micToggle") {
       setMicEnabled(!micEnabledRef.current);
+    } else if (message.type === "micNeedInstall") {
+      promptInstallMic();
+    } else if (message.type === "micState" && typeof message.enabled === "boolean") {
+      micEnabledRef.current = message.enabled;
+      setMicEnabledState(message.enabled);
     } else if (message.type === "micAutoSwitch" && typeof message.autoSwitch === "boolean") {
       micAutoSwitchRef.current = message.autoSwitch;
       setMicAutoSwitchState(message.autoSwitch);
@@ -667,7 +724,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       }
     }
     if (owner.current && lease.getSnapshot().active && AppState.currentState !== "background") route.current?.onMessage(message, current.generation);
-  }, [lease, pauseWatchdog, unavailable, enableLegacy, reset, retry, sendChrome, sendSession, advanceStage, consumeAutoReconnect, setMicEnabled]);
+  }, [lease, pauseWatchdog, unavailable, enableLegacy, reset, retry, sendChrome, sendSession, advanceStage, consumeAutoReconnect, applyMicStatus, setMicEnabled, promptInstallMic]);
 
   const onLoading = useCallback((_current: Viewer) => {}, []);
 
@@ -686,7 +743,8 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     web.current?.injectJavaScript(`${nativeMissingCheck} if (typeof window.linkshellSession !== "function") window.ReactNativeWebView.postMessage(JSON.stringify({type:"screenLegacy"})); ${audioBridge} ${audioSync} ${nativePointerBridge} true;`);
     sendChrome();
     sendSession(lease.getSnapshot().active && AppState.currentState !== "background");
-  }, [lease, sendChrome, sendSession]);
+    syncMicToWebView(micEnabledRef.current, micAutoSwitchRef.current, false);
+  }, [lease, sendChrome, sendSession, syncMicToWebView]);
 
   const onNativeState = useCallback((current: Viewer, state: ScreenState) => {
     if (lease.getSnapshot().resource !== current) return;
@@ -701,18 +759,13 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       setNativeMicAvailable(state.micAvailable);
     }
     if (state.micStatus && typeof state.micStatus === "object") {
-      const nextStatus = state.micStatus;
-      setMicStatus((previous) => (sameMicStatus(previous, nextStatus) ? previous : nextStatus));
-    }
-    if (typeof state.micLevel === "number") {
-      setScreenMicLevel(state.micLevel);
+      applyMicStatus(state.micStatus);
     }
     if (state.micPermission === "denied") {
+      micAutoEnableAfterInstallRef.current = false;
       micEnabledRef.current = false;
       setMicEnabledState(false);
-      setMicTalkingState(false);
-      setScreenMicLevel(0);
-      syncMicToWebView(false, micAutoSwitchRef.current);
+      syncMicToWebView(false, micAutoSwitchRef.current, false);
       promptMicPermissionSettings();
     }
     if (state.state === "receiving") {
@@ -720,7 +773,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     } else if (state.state === "ready") {
       advanceStage(current.generation, "live");
     }
-  }, [lease, advanceStage, promptMicPermissionSettings, syncMicToWebView]);
+  }, [lease, advanceStage, applyMicStatus, promptMicPermissionSettings, syncMicToWebView]);
 
   const viewport = presentation?.viewport;
   const clipTop = Math.min(viewport?.height ?? 0, Math.max(0, presentation?.clipInsets.top ?? 0));
@@ -739,19 +792,19 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     () => ({
       viewer, failure, preparing, connectStage, pictureReady, generation: snapshot.generation,
       display, mode, playback, nativePath, videoPath, audio, audioAvailable,
-      micEnabled, micAvailable, micStatus, micMode, micTalking, micAutoSwitch,
+      micEnabled, micAvailable, micStatus, micAutoSwitch,
       match, canMatch,
       attach, detach, present, inject, focus, selectDisplay,
-      setAudio, toggleAudio, toggleMic, setMicEnabled, setMicMode, setMicTalking, setMicAutoSwitch, installMic,
+      setAudio, toggleAudio, toggleMic, setMicEnabled, setMicAutoSwitch, installMic,
       retry, cancel,
     }),
     [
       viewer, failure, preparing, connectStage, pictureReady, snapshot.generation,
       display, mode, playback, nativePath, videoPath, audio, audioAvailable,
-      micEnabled, micAvailable, micStatus, micMode, micTalking, micAutoSwitch,
+      micEnabled, micAvailable, micStatus, micAutoSwitch,
       match, canMatch,
       attach, detach, present, inject, focus, selectDisplay,
-      setAudio, toggleAudio, toggleMic, setMicEnabled, setMicMode, setMicTalking, setMicAutoSwitch, installMic,
+      setAudio, toggleAudio, toggleMic, setMicEnabled, setMicAutoSwitch, installMic,
       retry, cancel,
     ],
   );
@@ -768,20 +821,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       >
         {/* Keep the receiver's full frame so clipping never changes video or pointer coordinates. */}
         <Animated.View style={[{ position: "absolute", left: -clipLeft, top: -clipTop, width: viewport?.width ?? 1, height: viewport?.height ?? 1, backgroundColor: "#000000" }, presentation?.keyboardLift]}>
-          {viewer ? <PersistentScreenSurface key={viewer.generation} viewer={viewer} active={active} audio={audio} mic={micEnabled} micMode={micMode} micTalking={micTalking} micAutoSwitch={micAutoSwitch} micInstallToken={micInstallToken} web={web} onMessage={onMessage} onNativeState={(state) => onNativeState(viewer, state)} onUnavailable={unavailable} onLoaded={onLoaded} onLoading={onLoading} /> : null}
-          {viewer && viewer.playback === "native" && showOverlay && !showLoading && micEnabled && micStatus?.supported ? (
-            <ScreenMicDock
-              status={micStatus}
-              mode={micMode}
-              talking={micTalking}
-              bottomInset={presentation?.bottomInset ?? 0}
-              onTalkStart={() => setMicTalking(true)}
-              onTalkEnd={() => setMicTalking(false)}
-              onToggleMode={() => setMicMode(micMode === "ptt" ? "handsfree" : "ptt")}
-              onInstall={installMic}
-              onClose={() => setMicEnabled(false)}
-            />
-          ) : null}
+          {viewer ? <PersistentScreenSurface key={viewer.generation} viewer={viewer} active={active} audio={audio} mic={micEnabled} micAutoSwitch={micAutoSwitch} micInstallToken={micInstallToken} web={web} onMessage={onMessage} onNativeState={(state) => onNativeState(viewer, state)} onUnavailable={unavailable} onLoaded={onLoaded} onLoading={onLoading} /> : null}
           {showLoading ? <View style={{ position: "absolute", inset: 0, backgroundColor: "#08090e" }}>
             <ScreenConnectionLoading key={snapshot.generation} stage={connectStage === "connecting" ? "connecting" : "receiving"} onRetry={retry} onCancel={presentation?.onCancel} top={clipTop} bottom={presentation?.bottomInset ?? 0} />
           </View> : null}
@@ -791,13 +831,11 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   </ScreenSessionContext>;
 }
 
-function PersistentScreenSurface({ viewer, active, audio, mic, micMode, micTalking, micAutoSwitch, micInstallToken, web, onMessage, onNativeState, onUnavailable, onLoaded, onLoading }: {
+function PersistentScreenSurface({ viewer, active, audio, mic, micAutoSwitch, micInstallToken, web, onMessage, onNativeState, onUnavailable, onLoaded, onLoading }: {
   viewer: Viewer;
   active: boolean;
   audio: boolean;
   mic: boolean;
-  micMode: ScreenMicMode;
-  micTalking: boolean;
   micAutoSwitch: boolean;
   micInstallToken: number;
   web: React.RefObject<WebView | null>;
@@ -839,8 +877,8 @@ function PersistentScreenSurface({ viewer, active, audio, mic, micMode, micTalki
       active={active}
       audio={audio}
       mic={mic}
-      micMode={micMode}
-      micTalking={micTalking}
+      micMode="handsfree"
+      micTalking={false}
       micAutoSwitch={micAutoSwitch}
       micInstallToken={micInstallToken}
       onState={onNativeState}

@@ -1,3 +1,5 @@
+import type { SessionView } from "@linkshell/client-core";
+import type { SessionSummary } from "@linkshell/wire";
 import { useMemo } from "react";
 import { useActions, useClient, useConnection, useSessionSubscriber } from "@/lib/client";
 import { listComputers, reconnectRelays, useComputers } from "@/lib/computers";
@@ -14,6 +16,41 @@ export function IOSAttentionSync() {
   return <ComputerAttentionSync />;
 }
 
+/**
+ * Structural signature over `state.views` (1–12 entries) excluding streaming text content so
+ * plain agent/thought token chunks never re-render `ComputerAttentionSync` or re-run Live
+ * Activity / Watch transition checks at 60Hz.
+ */
+export function attentionViewsSignature(
+  sessions: Record<string, SessionSummary>,
+  views: Record<string, SessionView>,
+): string {
+  const keys = Object.keys(views);
+  if (keys.length === 0) return "";
+  const parts: string[] = [];
+  for (const id of keys) {
+    const view = views[id];
+    if (!view) continue;
+    const sessionSeq = sessions[id]?.lastSeq ?? 0;
+    const fresh = view.lastSeq >= sessionSeq ? (view.lastSeq > sessionSeq ? 2 : 1) : 0;
+    const items = view.items;
+    const tail = items.length > 0 ? items[items.length - 1] : undefined;
+    const tailKey = !tail
+      ? ""
+      : tail.kind === "tool"
+        ? `t:${tail.id}:${tail.title}:${tail.toolKind ?? ""}:${tail.status}`
+        : tail.kind === "agent" || tail.kind === "thought"
+          ? `${tail.kind[0]}:${tail.id}:${tail.streaming ? 1 : 0}`
+          : `${tail.kind}:${tail.id}`;
+    const permId = view.permissions?.[0]?.requestId ?? "";
+    const goal = view.goal ? `${view.goal.status}:${view.goal.objective}` : "";
+    parts.push(
+      `${id}|${fresh}|${view.title ?? ""}|${view.state}|${view.turnActive ? 1 : 0}|${view.permissions?.length ?? 0}:${permId}|${items.length}|${tailKey}|${goal}|${view.config?.length ?? 0}`,
+    );
+  }
+  return parts.join("\n");
+}
+
 function ComputerAttentionSync() {
   const { computer, link } = useConnection();
   const actions = useActions();
@@ -23,7 +60,19 @@ function ComputerAttentionSync() {
   const loaded = useClient((state) => state.sessionsLoaded);
   const names = useComputerNames((state) => state.names);
   const online = useClient((state) => state.status === "online");
-  const views = useClient((state) => state.views);
+  const computerKey = computer.key;
+  const selectCoarseViews = useMemo(() => {
+    let lastSig: string | undefined;
+    let lastViews: Record<string, SessionView> | undefined;
+    return (state: { sessions: Record<string, SessionSummary>; views: Record<string, SessionView> }) => {
+      const sig = `${computerKey}\n${attentionViewsSignature(state.sessions, state.views)}`;
+      if (lastViews !== undefined && sig === lastSig) return lastViews;
+      lastSig = sig;
+      lastViews = state.views;
+      return lastViews;
+    };
+  }, [computerKey]);
+  const views = useClient(selectCoarseViews);
   const progress = useClient((state) => state.promptProgress);
   const machine = useClient((state) => state.machine);
   const projects = useClient((state) => state.projects);

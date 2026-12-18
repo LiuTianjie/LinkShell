@@ -131,4 +131,89 @@ describe("ClientStore & HostLink R2/R4 batching + backward compatibility + leadi
 
     link.stop();
   });
+
+  it("coalesces rapid streaming chunks to streamCoalesceMs while preserving 0ms TTFT and immediate boundary flushes", async () => {
+    const pair = makeMockPair({ supportBatchEvents: true });
+    const link = new HostLink({ url: "ws://mock-coalesce", createSocket: () => pair.socket, heartbeatMs: 0 });
+    const store = createClientStore(link, { streamCoalesceMs: 50 });
+
+    link.start();
+    pair.socket.onopen?.({});
+    await new Promise<void>((resolve) => {
+      if (link.status === "online") return resolve();
+      const unsub = link.onStatus((s) => { if (s === "online") { unsub(); resolve(); } });
+    });
+
+    store.getState().openSession("s1");
+    await new Promise<void>((resolve) => {
+      if (store.getState().ready["s1"]) return resolve();
+      const unsub = store.subscribe((s) => { if (s.ready["s1"]) { unsub(); resolve(); } });
+    });
+
+    let viewCommits = 0;
+    let prevViews = store.getState().views;
+    const unsub = store.subscribe((state) => {
+      if (state.views !== prevViews) {
+        prevViews = state.views;
+        viewCommits += 1;
+      }
+    });
+
+    // Leading-edge streaming chunk flushes synchronously (0ms TTFT)
+    pair.pushNotification("session.event", {
+      sessionId: "s1",
+      seq: 3,
+      ts: 2000,
+      update: { sessionUpdate: "agent_message_chunk", messageId: "m2", content: { type: "text", text: "A" } },
+    });
+    expect(viewCommits).toBe(1);
+    expect(store.getState().views["s1"]?.lastSeq).toBe(3);
+
+    // Subsequent burst within the 50ms window coalesces into zero immediate commits
+    for (let i = 0; i < 5; i += 1) {
+      pair.pushNotification("session.event", {
+        sessionId: "s1",
+        seq: 4 + i,
+        ts: 2001 + i,
+        update: { sessionUpdate: "agent_message_chunk", messageId: "m2", content: { type: "text", text: String(i) } },
+      });
+    }
+    expect(viewCommits).toBe(1);
+    expect(store.getState().views["s1"]?.lastSeq).toBe(3);
+
+    // Still buffered at 20ms (< 50ms), then flushes as ONE single commit after 50ms
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(viewCommits).toBe(1);
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    expect(viewCommits).toBe(2);
+    expect(store.getState().views["s1"]?.lastSeq).toBe(8);
+    expect(store.getState().views["s1"]?.items.at(-1)).toMatchObject({ kind: "agent", text: "A01234" });
+
+    // Start another burst, then send a boundary event (ls_turn) -> flushes immediately
+    pair.pushNotification("session.event", {
+      sessionId: "s1",
+      seq: 9,
+      ts: 2100,
+      update: { sessionUpdate: "agent_message_chunk", messageId: "m2", content: { type: "text", text: "!" } },
+    });
+    pair.pushNotification("session.event", {
+      sessionId: "s1",
+      seq: 10,
+      ts: 2101,
+      update: { sessionUpdate: "agent_message_chunk", messageId: "m2", content: { type: "text", text: "?" } },
+    });
+    const commitsBeforeBoundary = viewCommits;
+    pair.pushNotification("session.event", {
+      sessionId: "s1",
+      seq: 11,
+      ts: 2102,
+      update: { sessionUpdate: "ls_turn", state: "ended" },
+    });
+    expect(viewCommits).toBe(commitsBeforeBoundary + 1);
+    expect(store.getState().views["s1"]?.lastSeq).toBe(11);
+    expect(store.getState().views["s1"]?.items.at(-1)).toMatchObject({ kind: "agent", text: "A01234!?", streaming: false });
+
+    unsub();
+    link.stop();
+  });
 });

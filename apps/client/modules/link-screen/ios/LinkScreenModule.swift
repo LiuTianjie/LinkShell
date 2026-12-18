@@ -11,7 +11,7 @@ public class LinkScreenModule: Module {
       Prop("active", true) { (view: LinkScreenView, value: Bool) in view.setActive(value) }
       Prop("audio", false) { (view: LinkScreenView, value: Bool) in view.setAudio(value) }
       Prop("mic", false) { (view: LinkScreenView, value: Bool) in view.setMicEnabled(value) }
-      Prop("micMode", "ptt") { (view: LinkScreenView, value: String) in view.setMicMode(value) }
+      Prop("micMode", "handsfree") { (view: LinkScreenView, value: String) in view.setMicMode(value) }
       Prop("micTalking", false) { (view: LinkScreenView, value: Bool) in view.setMicTalking(value) }
       Prop("micAutoSwitch", true) { (view: LinkScreenView, value: Bool) in view.setMicAutoSwitch(value) }
       Prop("micInstallToken", 0) { (view: LinkScreenView, value: Int) in view.setMicInstallToken(value) }
@@ -34,7 +34,7 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
   private var audio = false
   private var audioAvailable = false
   private var micEnabled = false
-  private var micMode = "ptt"
+  private var micMode = "handsfree"
   private var micTalking = false
   private var micAutoSwitch = true
   private var micInstallToken = 0
@@ -293,7 +293,7 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
   }
 
   func setMicMode(_ value: String) {
-    let normalized = value == "handsfree" ? "handsfree" : "ptt"
+    let normalized = value == "ptt" ? "ptt" : "handsfree"
     guard micMode != normalized else { return }
     micMode = normalized
     syncMicToConnection()
@@ -844,8 +844,17 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
       case "audio": if let enabled = signal["enabled"] as? Bool { setAudio(enabled) }
       case "mic":
         if let enabled = signal["enabled"] as? Bool {
-          if let auto = signal["autoSwitch"] as? Bool { micAutoSwitch = auto }
-          setMicEnabled(enabled)
+          var changed = false
+          if let auto = signal["autoSwitch"] as? Bool, micAutoSwitch != auto {
+            micAutoSwitch = auto
+            changed = true
+          }
+          if micEnabled != enabled {
+            micEnabled = enabled
+            if !enabled { lastEmittedMicLevel = nil }
+            changed = true
+          }
+          if changed { syncMicToConnection() }
         }
       case "mic.install": connection?.installMic()
       case "control":

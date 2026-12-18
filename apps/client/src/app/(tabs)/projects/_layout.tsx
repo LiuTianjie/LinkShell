@@ -8,7 +8,7 @@ export default function ProjectsStack() {
   const screenOptions = useMemo(() => largeTitleHeader(scheme), [scheme]);
   return (
     <Stack screenOptions={screenOptions}>
-      <Stack.Screen name="index" options={{ title: "", headerLargeTitleEnabled: false, headerShown: Platform.OS === "ios" }} />
+      <Stack.Screen name="index" options={{ title: "", headerLargeTitleEnabled: false, headerShown: Platform.OS === "ios" && !Platform.isPad }} />
       {/* The list draws its own heading, so its title is empty: name the way back, or VoiceOver says "Back". */}
       <Stack.Screen name="detail" options={{ title: "", headerLargeTitleEnabled: false, headerBackTitle: "项目" }} />
     </Stack>

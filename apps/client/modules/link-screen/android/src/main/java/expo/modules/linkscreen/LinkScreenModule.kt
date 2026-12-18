@@ -63,9 +63,9 @@ class LinkScreenModule : Module() {
         view.setMicEnabled(value)
       }
 
-      Prop("micMode", "ptt") { view: LinkScreenView, value: String? ->
+      Prop("micMode", "handsfree") { view: LinkScreenView, value: String? ->
         synchronized(activeViews) { activeViews.add(view) }
-        view.setMicMode(value ?: "ptt")
+        view.setMicMode(value ?: "handsfree")
       }
 
       Prop("micTalking", false) { view: LinkScreenView, value: Boolean ->

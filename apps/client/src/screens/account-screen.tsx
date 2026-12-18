@@ -45,7 +45,7 @@ function Section({ title, footer, children }: { title?: string; footer?: string;
           {title}
         </Text>
       ) : null}
-      <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
+      <View style={{ backgroundColor: colors.card, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
         {children}
       </View>
       {footer ? (
@@ -66,9 +66,11 @@ function Row({
   iconTint = colors.secondaryLabel,
   iconBackground = colors.fill,
   title,
+  badge,
   detail,
   detailLines = 1,
   tint = colors.label,
+  compact = false,
   accessory,
   onPress,
   onRemove,
@@ -78,9 +80,11 @@ function Row({
   iconTint?: IconProps["color"];
   iconBackground?: IconProps["color"];
   title: string;
+  badge?: string;
   detail?: string;
   detailLines?: number;
   tint?: IconProps["color"];
+  compact?: boolean;
   accessory?: React.ReactNode;
   onPress?: () => void;
   /** Offered to VoiceOver as an action; sighted people swipe the row. */
@@ -104,9 +108,9 @@ function Row({
         flexDirection: "row",
         alignItems: "center",
         gap: 12,
-        minHeight: 50,
+        minHeight: compact ? 46 : 50,
         paddingHorizontal: 16,
-        paddingVertical: 10,
+        paddingVertical: compact ? 8 : 10,
         backgroundColor: pressed ? colors.fill : undefined,
       })}
     >
@@ -126,9 +130,24 @@ function Row({
         </View>
       ) : null}
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <Text numberOfLines={1} style={[type.callout, { color: tint }]}>
-          {title}
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <Text numberOfLines={1} style={[type.callout, { flexShrink: 1, color: tint, fontWeight: badge ? "600" : "400" }]}>
+            {title}
+          </Text>
+          {badge ? (
+            <View
+              style={{
+                paddingHorizontal: 7,
+                paddingVertical: 2,
+                borderRadius: radius.chip,
+                borderCurve: "continuous",
+                backgroundColor: colors.accentSoft,
+              }}
+            >
+              <Text style={[type.caption2, { color: colors.accent, fontWeight: "600" }]}>{badge}</Text>
+            </View>
+          ) : null}
+        </View>
         {detail ? (
           <Text numberOfLines={detailLines} style={[type.footnote, { color: colors.secondaryLabel }]}>
             {detail}
@@ -164,7 +183,7 @@ function ProviderMark({ provider, color }: { provider: OAuthProvider; color: str
 function ProviderButton({ provider, busy, disabled, onPress }: { provider: OAuthProvider; busy: boolean; disabled: boolean; onPress: () => void }) {
   const dark = useColorScheme() === "dark";
   const github = provider === "github";
-  const background = colors.sheetCard;
+  const background = colors.card;
   const foreground = dark ? "#f3f3f6" : "#18181b";
   const title = github ? "GitHub" : "Google";
   return (
@@ -401,7 +420,7 @@ function SignInForm({ width, emailOpen, onEmailOpenChange }: { width: number; em
         </View>
       </View>
       <View style={{ gap: 12 }}>
-        <View style={{ display: emailOpen ? "flex" : "none", backgroundColor: colors.sheetCard, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
+        <View style={{ display: emailOpen ? "flex" : "none", backgroundColor: colors.card, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
           <TextInput
             ref={emailRef}
             value={email}
@@ -510,14 +529,59 @@ function SignInForm({ width, emailOpen, onEmailOpenChange }: { width: number; em
   );
 }
 
-function AccountCard({ userId, email }: { userId: string; email?: string }) {
+function AccountStats({ onlineCount, offlineCount, directCount, totalCount }: { onlineCount: number; offlineCount: number; directCount: number; totalCount: number }) {
+  const { pick } = useLocale();
+  const thirdValue = directCount > 0 ? directCount : totalCount;
+  const thirdLabel =
+    directCount > 0
+      ? pick({ zh: "直连", en: "Direct", ja: "直接接続" })
+      : pick({ zh: "总计", en: "Total", ja: "合計" });
+  const stats = [
+    { label: pick({ zh: "在线", en: "Online", ja: "オンライン" }), value: onlineCount, dot: onlineCount > 0 ? colors.ok : undefined },
+    { label: pick({ zh: "离线", en: "Offline", ja: "オフライン" }), value: offlineCount, dot: undefined },
+    { label: thirdLabel, value: thirdValue, dot: undefined },
+  ];
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 11 }}>
+      {stats.map((stat, index) => (
+        <View
+          key={stat.label}
+          style={{
+            flex: 1,
+            alignItems: "center",
+            gap: 2,
+            ...(index > 0 ? { borderLeftWidth: StyleSheet.hairlineWidth, borderLeftColor: colors.separator } : null),
+          }}
+        >
+          <Text style={[type.headline, { color: colors.label, fontVariant: ["tabular-nums"] }]}>
+            {stat.value}
+          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            {stat.dot ? <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: stat.dot }} /> : null}
+            <Text style={[type.caption, { color: colors.secondaryLabel }]}>{stat.label}</Text>
+          </View>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+function AccountCard({
+  userId,
+  email,
+  stats,
+}: {
+  userId: string;
+  email?: string;
+  stats?: { online: number; offline: number; direct: number; total: number };
+}) {
   const { t, pick } = useLocale();
   const initial = (email ?? "?").slice(0, 1).toUpperCase();
   return (
     <Section>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, paddingVertical: 14 }}>
-        <View style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: colors.accentFill, alignItems: "center", justifyContent: "center" }}>
-          <Text style={[type.headline, { fontWeight: "600", color: colors.onAccent }]}>{initial}</Text>
+        <View style={{ width: 46, height: 46, borderRadius: 23, backgroundColor: colors.accentFill, alignItems: "center", justifyContent: "center" }}>
+          <Text style={[type.title3, { fontWeight: "600", color: colors.onAccent }]}>{initial}</Text>
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <Text numberOfLines={1} style={[type.headline, { color: colors.label }]}>
@@ -525,15 +589,21 @@ function AccountCard({ userId, email }: { userId: string; email?: string }) {
           </Text>
           <Text numberOfLines={1} style={[type.footnote, { color: colors.secondaryLabel }]}>
             {pick({
-              zh: "iTool 账号 · 同账号电脑自动同步",
-              en: "iTool account · Syncs computers automatically",
-              ja: "iTool アカウント · 同一アカウントの PC を自動同期",
+              zh: "iTool 账号 · 自动同步电脑",
+              en: "iTool Account · Auto-sync",
+              ja: "iTool アカウント · 自動同期",
             })}
           </Text>
         </View>
       </View>
       <Separator inset={16} />
       <AccountMembership key={userId} userId={userId} embedded />
+      {stats ? (
+        <>
+          <Separator inset={16} />
+          <AccountStats onlineCount={stats.online} offlineCount={stats.offline} directCount={stats.direct} totalCount={stats.total} />
+        </>
+      ) : null}
     </Section>
   );
 }
@@ -542,8 +612,13 @@ function SignOutSection() {
   const { t, pick } = useLocale();
   return (
     <Section>
-      <Pressable
-        accessibilityRole="button"
+      <Row
+        icon={{ sf: "rectangle.portrait.and.arrow.right", md: "logout" }}
+        iconTint={colors.danger}
+        iconBackground={colors.dangerSoft}
+        title={t("common.signOut")}
+        tint={colors.danger}
+        compact
         onPress={() =>
           Alert.alert(
             pick({ zh: "退出登录？", en: "Sign out?", ja: "サインアウトしますか？" }),
@@ -558,54 +633,89 @@ function SignOutSection() {
             ],
           )
         }
-        style={({ pressed }) => ({
-          minHeight: 48,
-          paddingHorizontal: 16,
-          alignItems: "center",
-          justifyContent: "center",
-          backgroundColor: pressed ? colors.fill : undefined,
-        })}
-      >
-        <Text style={[type.callout, { width: "100%", textAlign: "center", color: colors.danger, fontWeight: "500" }]}>{t("common.signOut")}</Text>
-      </Pressable>
+      />
     </Section>
   );
 }
 
-function ComputerRow({ computer, current }: { computer: Computer; current: boolean }) {
+function AddComputerActions() {
+  const { t } = useLocale();
+  const actions: { key: string; icon: Pick<IconProps, "sf" | "md">; label: string; onPress: () => void }[] = [
+    { key: "pair", icon: { sf: "qrcode.viewfinder", md: "qr_code_scanner" }, label: t("welcome.scanQrToAdd"), onPress: () => router.push("/pair") },
+    { key: "direct", icon: { sf: "wifi", md: "wifi" }, label: t("connection.lanDirect"), onPress: () => router.push("/connect") },
+  ];
+  return (
+    <View style={{ flexDirection: "row", gap: 10 }}>
+      {actions.map((action) => (
+        <Pressable
+          key={action.key}
+          accessibilityRole="button"
+          accessibilityLabel={action.label}
+          onPress={() => {
+            haptics.selection();
+            action.onPress();
+          }}
+          style={({ pressed }) => ({
+            flex: 1,
+            minHeight: 42,
+            paddingHorizontal: 12,
+            borderRadius: radius.card,
+            borderCurve: "continuous",
+            backgroundColor: pressed ? colors.fill : colors.card,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 8,
+          })}
+        >
+          <Icon {...action.icon} size={15} color={colors.accent} weight="medium" />
+          <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: colors.label, fontWeight: "600" }]}>
+            {action.label}
+          </Text>
+        </Pressable>
+      ))}
+    </View>
+  );
+}
+
+function ComputerRow({ computer, current, grouped = false }: { computer: Computer; current: boolean; grouped?: boolean }) {
   const { t, pick } = useLocale();
   const relayStatus = useComputers((state) => (computer.kind === "relay" ? state.relayStatus[computer.gateway] : undefined));
   const name = computer.kind === "relay" ? computer.machine.name : computer.name;
   const online = computer.kind === "relay" ? computer.machine.online && relayStatus === "online" : undefined;
+  const connecting = computer.kind === "relay" && !online && relayStatus === "connecting";
   const viaLabel =
     computer.kind === "relay"
       ? computer.machine.via === "account"
         ? pick({ zh: "同一账号", en: "Same account", ja: "同一アカウント" })
         : pick({ zh: "已配对", en: "Paired", ja: "ペアリング済み" })
       : "";
-  const stateLabel = online ? t("connection.online") : relayStatus === "connecting" ? t("connection.connecting") : t("connection.offline");
+  const stateLabel = online ? t("connection.online") : connecting ? t("connection.connecting") : t("connection.offline");
   const gatewayHost = computer.kind === "relay" ? hostOf(computer.gateway) : "";
   const customGateway = gatewayHost && gatewayHost !== "gateway.itool.tech" ? ` · ${gatewayHost}` : "";
   const lanBadge = computer.kind === "relay" && computer.lanUrl ? " · LAN" : "";
   const detail =
     computer.kind === "relay"
-      ? `${stateLabel} · ${viaLabel}${lanBadge}${customGateway}`
-      : `${t("connection.lanDirect")} · ${computer.url.replace(/^wss?:\/\//, "")}`;
+      ? grouped
+        ? `${connecting ? `${t("connection.connecting")} · ` : ""}${viaLabel}${lanBadge}${customGateway}`
+        : `${stateLabel} · ${viaLabel}${lanBadge}${customGateway}`
+      : grouped
+        ? computer.url.replace(/^wss?:\/\//, "")
+        : `${t("connection.lanDirect")} · ${computer.url.replace(/^wss?:\/\//, "")}`;
 
   return (
-    <ComputerSwipe computer={computer} name={name} enabled={computerRemovable(computer, online)} background={colors.sheetCard}>
+    <ComputerSwipe computer={computer} name={name} enabled={computerRemovable(computer, online)} background={colors.card}>
       {(remove) => (
         <Row
           icon={computer.kind === "relay" ? { sf: "laptopcomputer", md: "laptop_mac" } : { sf: "wifi", md: "wifi" }}
-          iconTint={current ? colors.accent : colors.secondaryLabel}
+          iconTint={current ? colors.accent : online === false && !connecting ? colors.tertiaryLabel : colors.secondaryLabel}
           title={name}
+          badge={current ? pick({ zh: "当前", en: "Current", ja: "選択中" }) : undefined}
           detail={detail}
+          compact={grouped}
           removeLabel={pick({ zh: "移除", en: "Remove", ja: "削除" })}
           accessory={
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-              {online !== undefined ? <LinkDot health={online ? "online" : relayStatus === "connecting" ? "connecting" : "offline"} /> : null}
-              {current ? <Icon sf="checkmark" md="check" size={14} color={colors.accent} weight="bold" /> : null}
-            </View>
+            online !== undefined ? <LinkDot health={online ? "online" : connecting ? "connecting" : "offline"} /> : undefined
           }
           onPress={() => {
             haptics.selection();
@@ -629,13 +739,41 @@ export function AccountScreen() {
   const { fontScale } = useWindowDimensions();
   const account = useAccount((state) => state.session);
   const [emailOpen, setEmailOpen] = useState(false);
+  const [offlineExpanded, setOfflineExpanded] = useState<boolean | null>(null);
   const saved = useComputers((state) => state.saved);
   const live = useComputers((state) => state.live);
+  const relayStatuses = useComputers((state) => state.relayStatus);
   const computers = useMemo(() => listComputers({ saved, live }), [saved, live]);
   const { computer: current } = useConnection();
+
+  const grouped = useMemo(() => {
+    const online: Computer[] = [];
+    const connecting: Computer[] = [];
+    const offline: Computer[] = [];
+    const direct: Computer[] = [];
+    for (const item of computers) {
+      if (item.kind !== "relay") {
+        direct.push(item);
+      } else {
+        const status = relayStatuses[item.gateway];
+        if (item.machine.online && status === "online") online.push(item);
+        else if (status === "connecting") connecting.push(item);
+        else offline.push(item);
+      }
+    }
+    const byCurrent = (a: Computer, b: Computer) => Number(b.key === current.key) - Number(a.key === current.key);
+    online.sort(byCurrent);
+    connecting.sort(byCurrent);
+    offline.sort(byCurrent);
+    direct.sort(byCurrent);
+    return { online, connecting, offline, direct };
+  }, [computers, relayStatuses, current.key]);
+
+  const currentIsOffline = grouped.offline.some((item) => item.key === current.key);
+  const showOffline = offlineExpanded ?? (currentIsOffline || (grouped.online.length === 0 && grouped.connecting.length === 0 && grouped.direct.length === 0));
   const showManagement = Boolean(account);
   const columns = showManagement && width >= Math.max(760, 720 * fontScale);
-  const columnWidth = columns ? Math.min(440, (width - 64) / 2) : Math.min(account ? 440 : 420, width - 32);
+  const leftColumnWidth = columns ? Math.min(352, Math.max(300, Math.round((width - 72) * 0.36))) : Math.min(account ? 460 : 420, width - 32);
 
   const computersFooter = pick({
     zh: `${computers.length ? "向左滑动可移除电脑 · " : ""}所有账号、配对与局域网隧道通信均端到端加密。`,
@@ -645,19 +783,20 @@ export function AccountScreen() {
 
   return (
     <KeyboardAwareScrollView
-      onLayout={(event) => setMeasuredWidth(event.nativeEvent.layout.width)}
+      onLayout={(event) => {
+        const next = Math.round(event.nativeEvent.layout.width);
+        if (next > 0) setMeasuredWidth((prev) => (prev === next ? prev : next));
+      }}
       bottomOffset={24}
       keyboardShouldPersistTaps="handled"
       keyboardDismissMode="on-drag"
       contentInsetAdjustmentBehavior="never"
-      style={{ flex: 1, backgroundColor: colors.sheet }}
+      style={{ flex: 1, backgroundColor: colors.background }}
       contentContainerStyle={{
         flexGrow: 1,
         justifyContent: showManagement || emailOpen || computers.length > 0 ? "flex-start" : "center",
-        paddingHorizontal: 16,
-        paddingTop: showManagement
-          ? (Platform.OS === "android" ? 0 : insets.top) + 12
-          : Math.max(headerHeight, insets.top + 56) + 8,
+        paddingHorizontal: columns ? 24 : 16,
+        paddingTop: showManagement ? 12 : Math.max(headerHeight, insets.top + 56) + 8,
         paddingBottom: Math.max(insets.bottom, 24) + 32,
       }}
     >
@@ -669,10 +808,27 @@ export function AccountScreen() {
           headerShadowVisible: false,
         }}
       />
-      <View style={{ flexDirection: columns ? "row" : "column", alignItems: columns ? "flex-start" : "center", justifyContent: "center", gap: columns ? 28 : 20 }}>
-        <View style={{ width: columnWidth, minWidth: 0, gap: 20 }}>
-          {account ? <AccountCard userId={account.userId} email={account.email} /> : <SignInForm width={columnWidth} emailOpen={emailOpen} onEmailOpenChange={setEmailOpen} />}
-          <PreferencesSection />
+      <View
+        style={{
+          flexDirection: columns ? "row" : "column",
+          alignItems: columns ? "flex-start" : "center",
+          justifyContent: "center",
+          gap: columns ? 24 : 20,
+          width: "100%",
+          ...(columns ? { maxWidth: 980, alignSelf: "center" } : null),
+        }}
+      >
+        <View style={{ width: leftColumnWidth, minWidth: 0, gap: 16 }}>
+          {account ? (
+            <AccountCard
+              userId={account.userId}
+              email={account.email}
+              stats={showManagement && computers.length > 0 ? { online: grouped.online.length, offline: grouped.offline.length, direct: grouped.direct.length, total: computers.length } : undefined}
+            />
+          ) : (
+            <SignInForm width={leftColumnWidth} emailOpen={emailOpen} onEmailOpenChange={setEmailOpen} />
+          )}
+          {columns || !showManagement ? <PreferencesSection /> : null}
           {!showManagement && computers.length > 0 ? (
             <Section title={`${t("nav.computers")} (${computers.length})`}>
               {computers.map((computer, index) => (
@@ -705,49 +861,101 @@ export function AccountScreen() {
         </View>
 
         {showManagement ? (
-          <View style={{ width: columnWidth, minWidth: 0, gap: 20 }}>
-            <Section
-              title={`${t("nav.computers")}${computers.length > 0 ? ` (${computers.length})` : ""}`}
-              footer={computersFooter}
-            >
-              {computers.length === 0 ? (
-                <View style={{ paddingHorizontal: 16, paddingVertical: 16, gap: 4 }}>
+          <View style={columns ? { flex: 1, minWidth: 0, gap: 16 } : { width: leftColumnWidth, minWidth: 0, gap: 16 }}>
+            <AddComputerActions />
+            {computers.length === 0 ? (
+              <Section title={t("nav.computers")} footer={computersFooter}>
+                <View style={{ paddingHorizontal: 16, paddingVertical: 18, gap: 4 }}>
                   <Text style={[type.callout, { color: colors.label, fontWeight: "500" }]}>
                     {pick({ zh: "暂无已连接的电脑", en: "No computers yet", ja: "PC がまだありません" })}
                   </Text>
                   <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
                     {pick({
-                      zh: "在电脑端登录同一账号即可自动出现，也可通过下方方式添加。",
-                      en: "Sign in to the same account on your computer, or add one below.",
-                      ja: "PC で同じアカウントにサインインするか、下から追加できます。",
+                      zh: "在电脑端登录同一账号即可自动出现，也可通过上方方式添加。",
+                      en: "Sign in to the same account on your computer, or add one above.",
+                      ja: "PC で同じアカウントにサインインするか、上から追加できます。",
                     })}
                   </Text>
                 </View>
-              ) : (
-                computers.map((computer, index) => (
-                  <View key={computer.key}>
-                    {index > 0 ? <Separator inset={58} /> : null}
-                    <ComputerRow computer={computer} current={computer.key === current.key} />
-                  </View>
-                ))
-              )}
-              <Separator inset={16} />
-              <Row
-                icon={{ sf: "qrcode.viewfinder", md: "qr_code_scanner" }}
-                iconTint={colors.accent}
-                title={t("welcome.scanQrToAdd")}
-                accessory={<Icon sf="chevron.right" md="chevron_right" size={12} color={colors.tertiaryLabel} weight="semibold" />}
-                onPress={() => router.push("/pair")}
-              />
-              <Separator inset={58} />
-              <Row
-                icon={{ sf: "wifi", md: "wifi" }}
-                iconTint={colors.accent}
-                title={t("connection.lanDirect")}
-                accessory={<Icon sf="chevron.right" md="chevron_right" size={12} color={colors.tertiaryLabel} weight="semibold" />}
-                onPress={() => router.push("/connect")}
-              />
-            </Section>
+              </Section>
+            ) : (
+              <>
+                {grouped.online.length > 0 ? (
+                  <Section title={`${pick({ zh: "在线", en: "Online", ja: "オンライン" })} (${grouped.online.length})`}>
+                    {grouped.online.map((computer, index) => (
+                      <View key={computer.key}>
+                        {index > 0 ? <Separator inset={58} /> : null}
+                        <ComputerRow computer={computer} current={computer.key === current.key} grouped />
+                      </View>
+                    ))}
+                  </Section>
+                ) : null}
+                {grouped.connecting.length > 0 ? (
+                  <Section title={`${t("connection.connecting")} (${grouped.connecting.length})`}>
+                    {grouped.connecting.map((computer, index) => (
+                      <View key={computer.key}>
+                        {index > 0 ? <Separator inset={58} /> : null}
+                        <ComputerRow computer={computer} current={computer.key === current.key} grouped />
+                      </View>
+                    ))}
+                  </Section>
+                ) : null}
+                {grouped.direct.length > 0 ? (
+                  <Section title={`${t("connection.lanDirect")} (${grouped.direct.length})`}>
+                    {grouped.direct.map((computer, index) => (
+                      <View key={computer.key}>
+                        {index > 0 ? <Separator inset={58} /> : null}
+                        <ComputerRow computer={computer} current={computer.key === current.key} grouped />
+                      </View>
+                    ))}
+                  </Section>
+                ) : null}
+                {grouped.offline.length > 0 ? (
+                  <Section footer={computersFooter}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: showOffline }}
+                      onPress={() => {
+                        haptics.selection();
+                        setOfflineExpanded(!showOffline);
+                      }}
+                      style={({ pressed }) => ({
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        minHeight: 44,
+                        paddingHorizontal: 16,
+                        backgroundColor: pressed ? colors.fill : undefined,
+                      })}
+                    >
+                      <Text style={[type.subhead, { color: colors.secondaryLabel, fontWeight: "600" }]}>
+                        {`${pick({ zh: "离线", en: "Offline", ja: "オフライン" })} (${grouped.offline.length})`}
+                      </Text>
+                      <Icon
+                        sf={showOffline ? "chevron.up" : "chevron.down"}
+                        md={showOffline ? "expand_less" : "expand_more"}
+                        size={12}
+                        color={colors.tertiaryLabel}
+                        weight="semibold"
+                      />
+                    </Pressable>
+                    {showOffline
+                      ? grouped.offline.map((computer) => (
+                          <View key={computer.key}>
+                            <Separator inset={16} />
+                            <ComputerRow computer={computer} current={computer.key === current.key} grouped />
+                          </View>
+                        ))
+                      : null}
+                  </Section>
+                ) : (
+                  <Text style={[type.footnote, { color: colors.tertiaryLabel, paddingHorizontal: 14 }]}>
+                    {computersFooter}
+                  </Text>
+                )}
+              </>
+            )}
+            {!columns ? <PreferencesSection /> : null}
             {!columns && account ? <SignOutSection /> : null}
           </View>
         ) : null}

@@ -4,8 +4,7 @@ import { memo, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { router } from "expo-router";
 import { Text } from "@/components/fixed-text";
-import Animated, { cubicBezier } from "react-native-reanimated";
-import { describeTool, type FileChange } from "@/lib/describe";
+import { describeToolSummary, fileChanges, type FileChange } from "@/lib/describe";
 import { baseName, duration } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { useClient } from "@/lib/client";
@@ -22,6 +21,7 @@ import { WorkflowCard } from "../workflow";
 type ToolItem = Extract<TimelineItem, { kind: "tool" }>;
 
 const MAX_OUTPUT_LINES = 80;
+const EMPTY_CHANGES: FileChange[] = [];
 
 function mediaOf(item: ToolItem): ContentBlock[] {
   return item.content.flatMap((entry) =>
@@ -229,21 +229,24 @@ function WrapUpCard({ item }: { item: ToolItem }) {
   const wrapUp = useTimelineWrapUp();
   const online = useClient((state) => state.status === "online");
   const open = !!wrapUp && wrapUp.open === item.id;
-  const [sending, setSending] = useState<number>();
-  const [sent, setSent] = useState<number>();
-  const [error, setError] = useState<string>();
+  // Scope local state to `item.id` so LegendList view recycling never leaks send status across rows.
+  const [cardState, setCardState] = useState<{ itemId: string; sending?: number; sent?: number; error?: string }>(() => ({
+    itemId: item.id,
+  }));
+  const sending = cardState.itemId === item.id ? cardState.sending : undefined;
+  const sent = cardState.itemId === item.id ? cardState.sent : undefined;
+  const error = cardState.itemId === item.id ? cardState.error : undefined;
   const send = async (index: number, message: string) => {
     if (!wrapUp || sending !== undefined || sent !== undefined) return;
+    const targetId = item.id;
     haptics.selection();
-    setSending(index);
-    setError(undefined);
+    setCardState({ itemId: targetId, sending: index, sent: undefined, error: undefined });
     try {
       await wrapUp.reply(message);
-      setSent(index);
+      setCardState((current) => (current.itemId === targetId ? { itemId: targetId, sent: index } : current));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setSending(undefined);
+      const messageText = reason instanceof Error ? reason.message : String(reason);
+      setCardState((current) => (current.itemId === targetId ? { itemId: targetId, error: messageText } : current));
     }
   };
   return (
@@ -321,8 +324,11 @@ function SessionCard({ item }: { item: ToolItem }) {
 }
 
 function ToolRow({ item }: { item: ToolItem }) {
-  const [open, setOpen] = useState(false);
-  const described = describeTool(item);
+  // Key expansion by `item.id` so LegendList view recycling resets immediately with zero stale frame.
+  const [openId, setOpenId] = useState<string | null>(null);
+  const open = openId === item.id;
+  const described = describeToolSummary(item);
+  const { added, removed, hasDiff } = described.changeSummary;
   const output = toolOutput(item);
   const held = useTimelineWaiting().has(item.id);
   const running = item.status === "in_progress" || item.status === "pending";
@@ -344,9 +350,8 @@ function ToolRow({ item }: { item: ToolItem }) {
     ? false
     : EXPLORING.has(action)
       ? !!output
-      : (collapsedImages && images.length > 0) || described.changes.length > 0 || !!output || !!command || !!plan || links.length > 0 || params.length > 0 || (terminal && !output);
-  const added = described.changes.reduce((sum, c) => sum + c.added, 0);
-  const removed = described.changes.reduce((sum, c) => sum + c.removed, 0);
+      : (collapsedImages && images.length > 0) || hasDiff || !!output || !!command || !!plan || links.length > 0 || params.length > 0 || (terminal && !output);
+  const changes = open && hasDiff ? fileChanges(item.content) : EMPTY_CHANGES;
   const tone = waiting ? colors.waiting : running ? colors.running : colors.secondaryLabel;
 
   return (
@@ -355,7 +360,7 @@ function ToolRow({ item }: { item: ToolItem }) {
         disabled={!hasBody}
         onPress={() => {
           haptics.selection();
-          setOpen((value) => !value);
+          setOpenId((current) => (current === item.id ? null : item.id));
         }}
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
@@ -392,16 +397,9 @@ function ToolRow({ item }: { item: ToolItem }) {
         ) : null}
         {exitCode === undefined ? <StatusGlyph outcome={outcome} waiting={waiting} /> : null}
         {hasBody && !running ? (
-          <Animated.View
-            style={{
-              transform: [{ rotate: open ? "90deg" : "0deg" }],
-              transitionProperty: "transform",
-              transitionDuration: "180ms",
-              transitionTimingFunction: cubicBezier(0.23, 1, 0.32, 1),
-            }}
-          >
+          <View style={{ transform: [{ rotate: open ? "90deg" : "0deg" }] }}>
             <Icon sf="chevron.right" md="chevron_right" size={11} color={colors.tertiaryLabel} weight="semibold" />
-          </Animated.View>
+          </View>
         ) : null}
       </Pressable>
 
@@ -415,9 +413,9 @@ function ToolRow({ item }: { item: ToolItem }) {
         // Room under an opened body, so the next step doesn't sit on it.
         <View style={{ marginLeft: GLYPH + 8, gap: 8, paddingBottom: 6 }}>
           {params.length ? <ParamsBlock entries={params} prose={item.detail?.type === "question"} /> : null}
-          {described.changes.map((change) => (
+          {changes.map((change) => (
             <View key={change.path} style={{ gap: 4 }}>
-              {described.changes.length > 1 ? (
+              {changes.length > 1 ? (
                 <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>{baseName(change.path)}</Text>
               ) : null}
               <DiffView change={change} maxLines={60} />
@@ -425,7 +423,7 @@ function ToolRow({ item }: { item: ToolItem }) {
           ))}
           {command ? <CommandBlock item={item} command={command} output={output} /> : null}
           {plan ? <Markdown text={plan} /> : null}
-          {output && !command && !plan && described.changes.length === 0 ? <OutputBlock text={output} /> : null}
+          {output && !command && !plan && !hasDiff ? <OutputBlock text={output} /> : null}
           {terminal && !output ? (
             <Text style={[type.footnote, { color: colors.tertiaryLabel }]}>输出在电脑的终端里</Text>
           ) : null}

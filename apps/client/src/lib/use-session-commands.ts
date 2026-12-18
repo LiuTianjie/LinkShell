@@ -21,10 +21,10 @@ const NO_CONFIG: SessionConfigOption[] = [];
 export function useSessionCommands(id: string, openSide?: (sideId?: string) => void) {
   const { locale, pick } = useLocale();
   const session = useClient((state) => state.sessions[id]);
-  const view = useClient((state) => state.views[id]);
+  const native = useClient((state) => state.views[id]?.commands) ?? NO_COMMANDS;
+  const config = useClient((state) => state.views[id]?.config) ?? NO_CONFIG;
+  const usage = useClient((state) => state.views[id]?.usage);
   const actions = useActions();
-  const native = view?.commands ?? NO_COMMANDS;
-  const config = view?.config ?? NO_CONFIG;
   const side = useClient((state) => !!state.machine?.agents.find((agent) => agent.id === session?.agent)?.capabilities.side);
   const commands = useMemo(
     () => sessionCommands(session?.agent ?? "", native, config, side, locale),
@@ -141,7 +141,6 @@ export function useSessionCommands(id: string, openSide?: (sideId?: string) => v
         await actions.cancel(id);
         break;
       case "context": {
-        const usage = view?.usage;
         Alert.alert(
           pick({ zh: "上下文占用", en: "Context Usage", ja: "コンテキスト使用量" }),
           usage?.contextWindow
@@ -156,7 +155,6 @@ export function useSessionCommands(id: string, openSide?: (sideId?: string) => v
       }
       case "status": {
         const modelOption = config.find((entry) => entry.category === "model");
-        const usage = view?.usage;
         const lines = [
           `${pick({ zh: "目录", en: "Folder", ja: "フォルダ" })}：${session.cwd}`,
           ...(modelOption

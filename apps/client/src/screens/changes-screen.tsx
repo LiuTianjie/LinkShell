@@ -3,7 +3,7 @@ import { errorCode } from "@/lib/action-error";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
-import type { Locale } from "@linkshell/client-core";
+import type { Locale, TimelineItem } from "@linkshell/client-core";
 import type { GitDiffFileStatus } from "@linkshell/wire";
 import { usePageInsets } from "@/components/adaptive-page";
 import { Button } from "@/components/button";
@@ -61,7 +61,10 @@ interface FileEntry {
   edits: FileChange[];
 }
 
-function collectSessionEdits(items: ReturnType<typeof useItems>): FileEntry[] {
+const EMPTY_ITEMS: TimelineItem[] = [];
+const EMPTY_FILE_ENTRIES: FileEntry[] = [];
+
+function collectSessionEdits(items: readonly TimelineItem[]): FileEntry[] {
   const byPath = new Map<string, FileEntry>();
   for (const item of items) {
     if (item.kind !== "tool" || item.status === "failed") continue;
@@ -77,8 +80,8 @@ function collectSessionEdits(items: ReturnType<typeof useItems>): FileEntry[] {
   return [...byPath.values()];
 }
 
-function useItems(id: string) {
-  return useClient((state) => state.views[id]?.items) ?? [];
+function useItems(id: string, enabled: boolean) {
+  return useClient((state) => (enabled ? state.views[id]?.items : undefined)) ?? EMPTY_ITEMS;
 }
 
 function relativePath(path: string, cwd?: string): string {
@@ -239,13 +242,20 @@ export function ChangesScreen() {
   return <ChangesContent sessionId={id} />;
 }
 
-export function ChangesContent({ sessionId, embedded = false }: { sessionId: string; embedded?: boolean }) {
+export function ChangesContent({
+  sessionId,
+  embedded = false,
+  active = true,
+}: {
+  sessionId: string;
+  embedded?: boolean;
+  active?: boolean;
+}) {
   const { locale, t, pick } = useLocale();
   const insets = usePageInsets();
   const { link } = useConnection();
   const status = useConnectionStatus();
   const online = status === "online";
-  const items = useItems(sessionId);
   const cwd = useClient((state) => state.sessions[sessionId]?.cwd);
   const base = useClient(
     (state) => (state.sessions[sessionId]?.worktree as { branch: string; source: string; base?: string } | undefined)?.base,
@@ -261,7 +271,12 @@ export function ChangesContent({ sessionId, embedded = false }: { sessionId: str
   const [revertingPath, setRevertingPath] = useState<string | null>(null);
   const [wrapUpBusy, setWrapUpBusy] = useState<"commit" | "tests" | null>(null);
 
-  const sessionFiles = useMemo(() => collectSessionEdits(items), [items]);
+  const needsSessionEdits = active && (mode === "session" || !gitSupported);
+  const items = useItems(sessionId, needsSessionEdits);
+  const sessionFiles = useMemo(
+    () => (needsSessionEdits ? collectSessionEdits(items) : EMPTY_FILE_ENTRIES),
+    [needsSessionEdits, items],
+  );
 
   const loadGitDiff = useCallback(async () => {
     if (!cwd || !online) return;
@@ -295,8 +310,8 @@ export function ChangesContent({ sessionId, embedded = false }: { sessionId: str
   }, [base, cwd, link, online]);
 
   useEffect(() => {
-    if (mode === "git") void loadGitDiff();
-  }, [loadGitDiff, mode]);
+    if (active && mode === "git") void loadGitDiff();
+  }, [active, loadGitDiff, mode]);
 
   const files = mode === "git" && gitSupported ? gitFiles : sessionFiles;
   const added = files.reduce((sum, file) => sum + file.added, 0);
@@ -447,13 +462,13 @@ export function ChangesContent({ sessionId, embedded = false }: { sessionId: str
               { key: "git" as const, label: t("changes.gitWorkingTree"), disabled: !gitSupported },
               { key: "session" as const, label: t("changes.sessionEdits"), disabled: false },
             ]).map((tab) => {
-              const active = mode === tab.key;
+              const tabActive = mode === tab.key;
               return (
                 <Pressable
                   key={tab.key}
                   disabled={tab.disabled}
                   accessibilityRole="button"
-                  accessibilityState={{ selected: active, disabled: tab.disabled }}
+                  accessibilityState={{ selected: tabActive, disabled: tab.disabled }}
                   onPress={() => {
                     haptics.selection();
                     setMode(tab.key);
@@ -462,11 +477,11 @@ export function ChangesContent({ sessionId, embedded = false }: { sessionId: str
                     paddingHorizontal: 12,
                     paddingVertical: 6,
                     borderRadius: 999,
-                    backgroundColor: active ? colors.card : "transparent",
+                    backgroundColor: tabActive ? colors.card : "transparent",
                     opacity: tab.disabled ? 0.45 : 1,
                   }}
                 >
-                  <Text style={[type.footnote, { color: active ? colors.label : colors.secondaryLabel, fontWeight: active ? "600" : "500" }]}>
+                  <Text style={[type.footnote, { color: tabActive ? colors.label : colors.secondaryLabel, fontWeight: tabActive ? "600" : "500" }]}>
                     {tab.label}
                   </Text>
                 </Pressable>

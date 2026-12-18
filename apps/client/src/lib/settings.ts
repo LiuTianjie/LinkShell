@@ -164,20 +164,7 @@ export function saveScreenAudio(enabled: boolean): void {
   }
 }
 
-const SCREEN_MIC_MODE_KEY = "screen.mic.mode";
 const SCREEN_MIC_AUTO_SWITCH_KEY = "screen.mic.autoSwitch";
-
-export function loadScreenMicMode(): "ptt" | "handsfree" {
-  return read(SCREEN_MIC_MODE_KEY) === "handsfree" ? "handsfree" : "ptt";
-}
-
-export function saveScreenMicMode(mode: "ptt" | "handsfree"): void {
-  try {
-    Storage.setItemSync(SCREEN_MIC_MODE_KEY, mode);
-  } catch {
-    // Ignore storage write failure.
-  }
-}
 
 export function loadScreenMicAutoSwitch(): boolean {
   return read(SCREEN_MIC_AUTO_SWITCH_KEY) !== "0";

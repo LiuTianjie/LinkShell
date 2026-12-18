@@ -3,7 +3,6 @@ import type { Step } from "@/lib/timeline-rows";
 import { memo } from "react";
 import { Pressable, View } from "react-native";
 import { Text } from "@/components/fixed-text";
-import Animated, { cubicBezier } from "react-native-reanimated";
 import { duration } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { DiffStat } from "@/components/diff-stat";
@@ -49,16 +48,9 @@ export const StepsSummary = memo(function StepsSummary({ steps, open, onToggle }
       ) : elapsed >= 2000 ? (
         <Text style={[type.footnote, { color: colors.tertiaryLabel }]}>{duration(elapsed)}</Text>
       ) : null}
-      <Animated.View
-        style={{
-          transform: [{ rotate: open ? "90deg" : "0deg" }],
-          transitionProperty: "transform",
-          transitionDuration: "180ms",
-          transitionTimingFunction: cubicBezier(0.23, 1, 0.32, 1),
-        }}
-      >
+      <View style={{ transform: [{ rotate: open ? "90deg" : "0deg" }] }}>
         <Icon sf="chevron.right" md="chevron_right" size={11} color={colors.tertiaryLabel} weight="semibold" />
-      </Animated.View>
+      </View>
     </Pressable>
   );
 }, (before, after) =>
@@ -104,16 +96,9 @@ export const TurnWorkSummary = memo(function TurnWorkSummary({
           <DiffStat added={tally.added} removed={tally.removed} />
         </Text>
       ) : null}
-      <Animated.View
-        style={{
-          transform: [{ rotate: open ? "90deg" : "0deg" }],
-          transitionProperty: "transform",
-          transitionDuration: "180ms",
-          transitionTimingFunction: cubicBezier(0.23, 1, 0.32, 1),
-        }}
-      >
+      <View style={{ transform: [{ rotate: open ? "90deg" : "0deg" }] }}>
         <Icon sf="chevron.right" md="chevron_right" size={11} color={colors.tertiaryLabel} weight="semibold" />
-      </Animated.View>
+      </View>
     </Pressable>
   );
 }, (before, after) =>

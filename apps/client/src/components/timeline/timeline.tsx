@@ -2,7 +2,7 @@ import type { TimelineItem } from "@linkshell/client-core";
 import type { LegendListRef } from "@legendapp/list/react-native";
 import { KeyboardAwareLegendList } from "@legendapp/list/keyboard";
 import { useHeaderHeight } from "expo-router/react-navigation";
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Platform, Pressable, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text } from "@/components/fixed-text";
 import type { SharedValue } from "react-native-reanimated";
@@ -19,6 +19,22 @@ import { FloatingComputerUse } from "../computer-use-preview";
 import { computerUseTopInset } from "@/lib/computer-use";
 import type { TurnActivityState } from "@/lib/turn-activity";
 import { TurnActivity } from "./turn-activity";
+
+const MemoTurnActivity = memo(
+  function MemoTurnActivity({ activity, onLayout }: { activity: TurnActivityState; onLayout: () => void }) {
+    return (
+      <View style={{ width: "100%", maxWidth: 820, alignSelf: "center" }}>
+        <TurnActivity activity={activity} onLayout={onLayout} />
+      </View>
+    );
+  },
+  (prev, next) =>
+    prev.onLayout === next.onLayout &&
+    prev.activity.label === next.activity.label &&
+    prev.activity.tone === next.activity.tone &&
+    prev.activity.animated === next.activity.animated &&
+    prev.activity.startedAt === next.activity.startedAt,
+);
 
 /** How near the top (in screens) the page of history before it is asked for. */
 const EARLIER_SCREENS = 2;
@@ -362,7 +378,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       }
       if (row.type === "work") {
         return (
-          <View style={{ paddingHorizontal: 16, paddingTop: row.gap }}>
+          <View style={{ paddingHorizontal: 16, paddingTop: row.gap, width: "100%", maxWidth: 820, alignSelf: "center" }}>
             <TurnWorkSummary steps={row.steps} durationMs={row.durationMs} open={row.open} onToggle={() => toggle(row.key)} />
           </View>
         );
@@ -371,13 +387,13 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
         const summary = <StepsSummary steps={row.steps} open={row.open} onToggle={() => toggle(row.key)} />;
         if (row.nested) {
           return (
-            <View style={{ paddingHorizontal: 16 }}>
+            <View style={{ paddingHorizontal: 16, width: "100%", maxWidth: 820, alignSelf: "center" }}>
               <View style={{ marginLeft: GLYPH / 2, paddingLeft: GLYPH / 2 + 4, paddingTop: row.gap, borderLeftWidth: 1.5, borderLeftColor: colors.separator }}>{summary}</View>
             </View>
           );
         }
         return (
-          <View style={{ paddingHorizontal: 16, paddingTop: row.gap }}>
+          <View style={{ paddingHorizontal: 16, paddingTop: row.gap, width: "100%", maxWidth: 820, alignSelf: "center" }}>
             {summary}
           </View>
         );
@@ -429,6 +445,26 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
     [onFailedMessage, planId, turnActive, toggle, lastId],
   );
 
+  const activityLabel = activity?.label;
+  const activityTone = activity?.tone;
+  const activityAnimated = activity?.animated;
+  const activityStartedAt = activity?.startedAt;
+  const listFooter = useMemo(
+    () =>
+      activityLabel !== undefined && activityTone !== undefined && activityAnimated !== undefined ? (
+        <MemoTurnActivity
+          activity={{
+            label: activityLabel,
+            tone: activityTone,
+            animated: activityAnimated,
+            ...(activityStartedAt !== undefined ? { startedAt: activityStartedAt } : {}),
+          }}
+          onLayout={toEnd}
+        />
+      ) : null,
+    [activityLabel, activityTone, activityAnimated, activityStartedAt, toEnd],
+  );
+
   return (
     <View style={{ flex: 1 }}>
     <KeyboardAwareLegendList
@@ -439,6 +475,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       renderItem={renderItem}
       extraData={turnActive}
       estimatedItemSize={56}
+      recycleItems
       alignItemsAtEnd={alignEnd}
       initialScrollAtEnd={anchorEnd}
       maintainScrollAtEnd={anchorEnd}
@@ -450,8 +487,8 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       contentInsetAdjustmentBehavior="automatic"
       keyboardDismissMode="interactive"
       keyboardShouldPersistTaps="handled"
-      contentContainerStyle={{ paddingBottom: 12 }}
-      ListFooterComponent={activity ? <View style={{ width: "100%", maxWidth: 820, alignSelf: "center" }}><TurnActivity activity={activity} onLayout={toEnd} /></View> : null}
+      contentContainerStyle={{ paddingTop: previewHeaderConsumed ? 8 : 0, paddingBottom: 12 }}
+      ListFooterComponent={listFooter}
       ListHeaderComponent={
         earlier ? (
           <>

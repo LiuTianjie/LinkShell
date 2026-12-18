@@ -51,7 +51,7 @@ internal class ScreenMicCapturerAndroid(
 
   private val running = AtomicBoolean(false)
   private val transmitting = AtomicBoolean(false)
-  @Volatile private var handsfree = false
+  @Volatile private var handsfree = true
 
   private var thread: Thread? = null
   private var previousAudioMode: Int? = null
@@ -59,7 +59,7 @@ internal class ScreenMicCapturerAndroid(
   @Volatile private var timestampMs = 0L
 
   fun updateState(enabled: Boolean, mode: String, talking: Boolean) {
-    val isHandsfree = mode == "handsfree"
+    val isHandsfree = mode != "ptt"
     handsfree = isHandsfree
     val shouldTransmit = enabled && (isHandsfree || talking)
     transmitting.set(shouldTransmit)

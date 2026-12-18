@@ -73,7 +73,7 @@ final class ScreenAudioPlayer {
 
   private var micEnabled = false
   private var micTransmitting = false
-  private var micMode = "ptt"
+  private var micMode = "handsfree"
   private var downlinkDucked = false
   private var micEncoder: ScreenMicEncoder?
   private var micVAD = ScreenMicVAD()
@@ -125,7 +125,7 @@ final class ScreenAudioPlayer {
   func setMic(enabled: Bool, mode: String, talking: Bool) {
     queue.async { [weak self] in
       guard let self, !self.stopped else { return }
-      let modeNormalized = mode == "handsfree" ? "handsfree" : "ptt"
+      let modeNormalized = mode == "ptt" ? "ptt" : "handsfree"
       let shouldTransmit = enabled && (modeNormalized == "handsfree" || talking)
       let shouldDuck = enabled && modeNormalized == "ptt" && talking
       let wasEnabled = self.micEnabled

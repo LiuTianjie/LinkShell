@@ -4,7 +4,7 @@ import type { ClientState, Locale } from "@linkshell/client-core";
 import type { SessionSummary, TerminalInfo } from "@linkshell/wire";
 import { router, Stack } from "expo-router";
 import { useHeaderHeight, useIsFocused } from "expo-router/react-navigation";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BackHandler, Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import ReanimatedSwipeable, { type SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
 import Animated from "react-native-reanimated";
@@ -35,6 +35,7 @@ import { useMachineMetrics } from "@/lib/machine-metrics";
 import { toggleArchived } from "@/lib/session-actions";
 import {
   buildLiveActivityPayload,
+  homeListLiveSignature,
   isSessionSnoozed,
   mergeLiveViewsIntoSessions,
   toggleSessionPinned,
@@ -45,14 +46,16 @@ import {
 import { useNow } from "@/lib/use-now";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
-import { IOS_TAB_BAR_HEIGHT, useFloatingTabInset, useHideFloatingTabs } from "@/components/floating-tabs";
+import { useFloatingTabInset, useHideFloatingTabs } from "@/components/floating-tabs";
+import { PadPaneGlide, PadPaneResizer, PadSidebarHeader, usePadTerminalTabs, usePadToolWidth } from "@/components/pad";
 import { NEW_SESSION } from "@/components/new-session-action";
 import { PageSearch } from "@/components/page-header";
 import { SessionContent } from "./session-screen";
 import { MountedMotionPane, type PaneFrame } from "@/components/mounted-motion-pane";
 import { useLayoutGeometry } from "@/lib/use-layout-geometry";
 import { homeSplitMetrics, workspaceLayout } from "@/lib/workspace-layout";
-import { homeNavigationLayout, homeUsesInlineControls } from "@/lib/home-layout";
+import { hasSideToolbar, homeNavigationLayout, homeUsesInlineControls } from "@/lib/home-layout";
+import { useNavChrome } from "@/lib/use-nav-chrome";
 import { SessionFoldLayoutContext } from "@/lib/session-fold-layout";
 import { baseName } from "@/lib/format";
 import { Glass } from "@/components/glass";
@@ -90,12 +93,15 @@ const newest = (a: SessionSummary, b: SessionSummary) => b.updatedAt - a.updated
 
 const DAY = 86_400_000;
 
-function dayBucket(ts: number, now: number, locale: Locale): string {
+function startOfDay(now: number): number {
   const today = new Date(now);
-  const start = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
-  if (ts >= start) return locale === "zh" ? "今天" : locale === "ja" ? "今日" : "Today";
-  if (ts >= start - DAY) return locale === "zh" ? "昨天" : locale === "ja" ? "昨日" : "Yesterday";
-  if (ts >= start - 6 * DAY) return locale === "zh" ? "近 7 天" : locale === "ja" ? "直近 7 日間" : "Last 7 Days";
+  return new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+}
+
+function dayBucket(ts: number, todayStart: number, locale: Locale): string {
+  if (ts >= todayStart) return locale === "zh" ? "今天" : locale === "ja" ? "今日" : "Today";
+  if (ts >= todayStart - DAY) return locale === "zh" ? "昨天" : locale === "ja" ? "昨日" : "Yesterday";
+  if (ts >= todayStart - 6 * DAY) return locale === "zh" ? "近 7 天" : locale === "ja" ? "直近 7 日間" : "Last 7 Days";
   return locale === "zh" ? "更早" : locale === "ja" ? "それ以前" : "Earlier";
 }
 
@@ -166,6 +172,7 @@ function buildItems(
   const waiting = live.filter((s) => needsAttention(s)).sort(newest);
   const failed = live.filter((s) => !needsAttention(s) && s.state === "error").sort(newest);
   const busyTerminals = terminals.filter((t) => terminalState(t).busy);
+  const busyTerminalIds = new Set(busyTerminals.map((t) => t.id));
   const running: Entry[] = [
     ...live
       .filter((s) => s.state === "running" && !needsAttention(s))
@@ -181,7 +188,7 @@ function buildItems(
     ...live
       .filter((s) => !needsAttention(s) && s.state !== "running" && s.state !== "error" && !pinnedSet.has(s.id))
       .map((session): Entry => ({ kind: "session", session, at: session.updatedAt })),
-    ...terminals.filter((t) => !busyTerminals.includes(t)).map((terminal): Entry => ({ kind: "terminal", terminal, at: terminal.activeAt })),
+    ...terminals.filter((t) => !busyTerminalIds.has(t.id)).map((terminal): Entry => ({ kind: "terminal", terminal, at: terminal.activeAt })),
   ].sort((a, b) => b.at - a.at);
 
   const items: Item[] = [];
@@ -242,10 +249,16 @@ function buildItems(
         items.push({ type: "row", key: `pin-${session.id}`, session, position: positionOf(index, pinned.length) }),
       );
     }
+    const todayStart = startOfDay(now);
     const buckets = new Map<string, Entry[]>();
     for (const entry of recent) {
-      const bucket = dayBucket(entry.at, now, locale);
-      buckets.set(bucket, [...(buckets.get(bucket) ?? []), entry]);
+      const bucket = dayBucket(entry.at, todayStart, locale);
+      let list = buckets.get(bucket);
+      if (!list) {
+        list = [];
+        buckets.set(bucket, list);
+      }
+      list.push(entry);
     }
     for (const [title, group] of buckets) {
       items.push({ type: "header", key: `h-${title}`, title });
@@ -344,6 +357,9 @@ function HomeWorkspace() {
   const headerHeight = useHeaderHeight();
   const homeFocused = useIsFocused();
   const tabInset = useFloatingTabInset();
+  const chrome = useNavChrome();
+  const padRail = chrome.padRail;
+  const padTabs = chrome.padTabs;
   const window = useWindowDimensions();
   const geometry = useLayoutGeometry();
   const { t } = useLocale();
@@ -362,7 +378,6 @@ function HomeWorkspace() {
     // Wait until transient same-orientation metrics settle before clearing tabletop overlay state.
     if (!laptop && !geometry.pending) setLaptopListOpen(false);
   }, [laptop, geometry.pending]);
-  const [motionAction, setMotionAction] = useState(0);
   const [detailVisited, setDetailVisited] = useState(false);
   const [tool, setTool] = useState<Panel | null>(null);
   const first = useMemo(
@@ -379,7 +394,6 @@ function HomeWorkspace() {
         router.push({ pathname: "/session/[id]", params: { id } });
         return;
       }
-      setMotionAction((value) => value + 1);
       setSelectedId(id);
       setDetailOpened(true);
       setLaptopListOpen(false);
@@ -396,15 +410,27 @@ function HomeWorkspace() {
     }
   }, [split, selected]);
   const showDetail = !!selected && (split || detailOpened);
-  // Hide Android floating tabs when a mid-session fold leaves the detail pane covering the whole tab.
-  useHideFloatingTabs(Platform.OS !== "ios" && homeFocused && !split && showDetail);
+  const sideToolbar = Platform.OS === "ios" && !padTabs && hasSideToolbar(systemInsets);
+  const compactLandscapeSplit = Platform.OS === "ios" && !padTabs && !sideToolbar && split && !folded && height > 0 && height < 500;
+  const hideAndroidTabsForCompactSplit = Platform.OS !== "ios" && split && !folded && height > 0 && height < 500;
+  // Hide Android floating tabs when a full-screen detail pane or short phone-landscape split covers the tab.
+  useHideFloatingTabs(Platform.OS !== "ios" && homeFocused && showDetail && (!split || hideAndroidTabsForCompactSplit));
   const inlineControls = homeUsesInlineControls(systemInsets, showDetail);
-  const navigationLayout = homeNavigationLayout(insets, systemInsets, headerHeight, !inlineControls);
+  const effectiveInlineControls = inlineControls || compactLandscapeSplit;
+  const navigationLayout = homeNavigationLayout(insets, systemInsets, headerHeight, !effectiveInlineControls);
   useEffect(() => {
     if (showDetail) setDetailVisited(true);
   }, [showDetail]);
   const online = useClient((state) => state.status === "online");
-  const showTools = !!selected && tool !== null;
+  const allowEmbeddedTerminal = padRail && split && axis === "row";
+  const activeTool: Panel | null =
+    tool === null ? null : !allowEmbeddedTerminal && (tool === "terminal" || tool === "files") ? null : tool;
+  useEffect(() => {
+    if (!allowEmbeddedTerminal && (tool === "terminal" || tool === "files")) {
+      setTool(null);
+    }
+  }, [allowEmbeddedTerminal, tool]);
+  const showTools = !!selected && activeTool !== null;
   const splitMetrics = homeSplitMetrics({
     width,
     fontScale: window.fontScale,
@@ -419,10 +445,15 @@ function HomeWorkspace() {
     hasSelection: !!selected,
     laptopListOpen,
   });
-  const { threePane, showSidebar, sidebarWidth, toolWidth } = splitMetrics;
+  const { threePane, showSidebar, sidebarWidth, toolWidth: defaultToolWidth } = splitMetrics;
   const gap = split ? (folded ? layout.gap : 12) : 0;
-  const navigationTop = Platform.OS === "ios" ? navigationLayout.contentTop : 0;
-  const paneTop = split ? Math.max(8, navigationTop, insets.top) : navigationTop;
+  const allowToolResize = padRail && split && axis === "row" && !folded;
+  const padToolWidth = usePadToolWidth(allowToolResize);
+  const availableForSplit = Math.max(0, width - (showSidebar ? sidebarWidth + gap : 0) - gap - 12);
+  const resolvedTool = padToolWidth.resolve(defaultToolWidth, width, availableForSplit);
+  const toolWidth = resolvedTool.width;
+  const navigationTop = Platform.OS === "ios" ? (padTabs ? insets.top : navigationLayout.contentTop) : 0;
+  const paneTop = split ? (padTabs ? Math.max(8, insets.top + 6) : Math.max(8, navigationTop, insets.top)) : navigationTop;
   const bottom =
     Platform.OS !== "ios"
       ? split
@@ -430,27 +461,15 @@ function HomeWorkspace() {
         : 0
       : laptop
         ? Math.max(12, insets.bottom)
-        : split
-          ? 12
-          : 0;
+        : padTabs
+          ? split
+            ? Math.max(10, insets.bottom)
+            : 0
+          : split
+            ? Math.max(12, chrome.bottomInset)
+            : 0;
   const foldLayout = useMemo(() => (laptop ? { bottomReserved: bottom } : null), [laptop, bottom]);
-  const motionGeometry = [
-    geometry.revision,
-    width,
-    height,
-    split,
-    axis,
-    folded,
-    layout.before,
-    layout.after,
-    layout.gap,
-    insets.top,
-    insets.bottom,
-    navigationTop,
-    bottom,
-    window.fontScale,
-  ].join(":");
-  const sidebarTop = Platform.OS === "ios" ? navigationTop : split ? insets.top : 0;
+  const sidebarTop = Platform.OS === "ios" ? (padTabs ? paneTop : navigationTop) : split ? insets.top : 0;
   const padEmpty = Platform.OS === "ios" && Platform.isPad && split && !folded && !showDetail;
   const activeSidebarWidth = padEmpty ? width : sidebarWidth;
   const sidebar: PaneFrame =
@@ -485,7 +504,6 @@ function HomeWorkspace() {
           height: Math.max(0, height - (split ? paneTop : Math.max(navigationTop, insets.top)) - bottom),
         };
   const toggleSidebar = useCallback(() => {
-    setMotionAction((value) => value + 1);
     if (laptop) {
       setLaptopListOpen((value) => !value);
       setTool(null);
@@ -497,22 +515,44 @@ function HomeWorkspace() {
       setSidebarCollapsed(false);
     } else setSidebarCollapsed((value) => !value);
   }, [laptop, split, threePane, showTools]);
-  const openTool = useCallback((panel: Panel) => {
-    setMotionAction((value) => value + 1);
+  const collapseSidebar = useCallback(() => {
+    if (!threePane) setSidebarCollapsed(true);
+  }, [threePane]);
+  const showPanel = useCallback((panel: Panel) => {
     setLaptopListOpen(false);
     setTool(panel);
   }, []);
-  const toggleTool = useCallback((panel: Panel) => {
-    setMotionAction((value) => value + 1);
-    setLaptopListOpen(false);
-    setTool((current) => (current === panel ? null : panel));
-  }, []);
+  const padTerminals = usePadTerminalTabs({
+    enabled: allowEmbeddedTerminal,
+    threePane,
+    selected,
+    onShowPanel: showPanel,
+    onCollapseSidebar: collapseSidebar,
+  });
+  const openTool = useCallback(
+    (panel: Panel) => {
+      if (allowEmbeddedTerminal && !threePane && !showTools) setSidebarCollapsed(true);
+      showPanel(panel);
+    },
+    [allowEmbeddedTerminal, threePane, showTools, showPanel],
+  );
+  const openFiles = useCallback(() => openTool("files"), [openTool]);
+  const toggleTool = useCallback(
+    (panel: Panel) => {
+      setLaptopListOpen(false);
+      if (activeTool === panel) {
+        setTool(null);
+      } else {
+        if (allowEmbeddedTerminal && !threePane && !showTools) setSidebarCollapsed(true);
+        setTool(panel);
+      }
+    },
+    [allowEmbeddedTerminal, threePane, showTools, activeTool],
+  );
   const closeTool = useCallback(() => {
-    setMotionAction((value) => value + 1);
     setTool(null);
   }, []);
   const dismissDetail = useCallback(() => {
-    setMotionAction((value) => value + 1);
     setTool(null);
     setSelectedId(null);
     if (!split) setDetailOpened(false);
@@ -526,12 +566,10 @@ function HomeWorkspace() {
         return true;
       }
       if (laptop && laptopListOpen) {
-        setMotionAction((value) => value + 1);
         setLaptopListOpen(false);
         return true;
       }
       if (!split && showDetail) {
-        setMotionAction((value) => value + 1);
         setDetailOpened(false);
         setTool(null);
         return true;
@@ -541,7 +579,9 @@ function HomeWorkspace() {
     return () => subscription.remove();
   }, [homeFocused, showTools, split, showDetail, laptop, laptopListOpen, closeTool]);
   const detailTopInset = Math.max(0, insets.top - detail.top);
-  const showPaneHeader = Platform.OS === "ios" && split && (!folded || axis === "row");
+  const safeTool: Panel = activeTool ?? "changes";
+  const showUnifiedPaneHeader = (padTabs || compactLandscapeSplit) && (!folded || axis === "row");
+  const showPaneHeader = Platform.OS === "ios" && !showUnifiedPaneHeader && split && (!folded || axis === "row");
   const sessionTools: HeaderAction[] = showPaneHeader
     ? [{ ...NEW_SESSION, kind: "button" }]
     : [
@@ -556,6 +596,20 @@ function HomeWorkspace() {
           }),
         ),
       ];
+  const paneHeader = useMemo(
+    () =>
+      showUnifiedPaneHeader
+        ? {
+            sidebarVisible: showSidebar,
+            showBack: !split,
+            onToggleSidebar: toggleSidebar,
+            tool: activeTool,
+            onToggleTool: toggleTool,
+            ...(allowEmbeddedTerminal ? { onOpenTerminal: padTerminals.openTerminal, onOpenFiles: openFiles } : {}),
+          }
+        : undefined,
+    [showUnifiedPaneHeader, showSidebar, split, toggleSidebar, activeTool, toggleTool, allowEmbeddedTerminal, padTerminals.openTerminal, openFiles],
+  );
   return (
     <View style={{ flex: 1, backgroundColor: colors.background }}>
       {Platform.OS === "ios" ? (
@@ -564,21 +618,21 @@ function HomeWorkspace() {
             options={{
               title: "",
               headerTitle: undefined,
-              headerShown: !inlineControls,
+              headerShown: !padTabs && !effectiveInlineControls,
               headerLargeTitleEnabled: false,
               headerTransparent: navigationLayout.headerTransparent,
               headerShadowVisible: false,
               headerStyle: { backgroundColor: colors.background as string },
             }}
           />
-          {showDetail ? (
+          {!padTabs && !compactLandscapeSplit && showDetail ? (
             <Stack.Toolbar placement="left">
               <Stack.Toolbar.Button icon={split ? "sidebar.left" : "chevron.left"} accessibilityLabel={t("nav.sessions")} onPress={toggleSidebar}>
                 {t("nav.sessions")}
               </Stack.Toolbar.Button>
             </Stack.Toolbar>
           ) : null}
-          {!showDetail && !inlineControls ? <HeaderActions actions={[{ ...NEW_SESSION, kind: "button" }]} /> : null}
+          {!padTabs && !showDetail && !effectiveInlineControls ? <HeaderActions actions={[{ ...NEW_SESSION, kind: "button" }]} /> : null}
         </>
       ) : null}
       <View onLayout={geometry.onLayout} style={{ flex: 1, overflow: "hidden" }}>
@@ -586,20 +640,35 @@ function HomeWorkspace() {
         <MountedMotionPane
           frame={sidebar}
           visible={showSidebar}
-          action={motionAction}
-          geometry={motionGeometry}
           fixedWidth={split && axis === "row" ? activeSidebarWidth : width}
           style={{ zIndex: laptop ? 1 : 0 }}
         >
           <ConsumedTopInset height={sidebar.top}>
-            <HomeList onSelect={select} selectedId={showDetail ? selected?.id : undefined} compact={split} inlineControls={inlineControls} />
+            {padTabs ? (
+              <PadPaneGlide enabled={padRail} triggerKey={showSidebar ? 1 : 0} active={showSidebar} offsetX={-18}>
+                <HomeList
+                  onSelect={select}
+                  selectedId={showDetail ? selected?.id : undefined}
+                  compact={split}
+                  inlineControls={effectiveInlineControls}
+                  allowEmbeddedTerminal={allowEmbeddedTerminal}
+                />
+              </PadPaneGlide>
+            ) : (
+              <HomeList
+                onSelect={select}
+                selectedId={showDetail ? selected?.id : undefined}
+                compact={split}
+                inlineControls={effectiveInlineControls}
+                allowEmbeddedTerminal={allowEmbeddedTerminal}
+              />
+            )}
           </ConsumedTopInset>
         </MountedMotionPane>
         <MountedMotionPane
           frame={detail}
           visible={detailVisible}
-          action={motionAction}
-          geometry={motionGeometry}
+          fixedWidth={detail.width > 0 ? detail.width : undefined}
           style={{
             borderRadius: split ? radius.panel : 0,
             borderCurve: "continuous",
@@ -616,15 +685,19 @@ function HomeWorkspace() {
                   <WorkspacePaneHeader
                     session={selected}
                     online={online}
-                    tool={tool}
+                    tool={activeTool}
                     onToggleTool={toggleTool}
                   />
                 ) : null}
                 {Platform.OS !== "ios" ? (
                   <View
                     style={{
-                      paddingTop: split ? Math.max(14, detailTopInset + 4) : detailTopInset + 12,
-                      paddingBottom: 14,
+                      paddingTop: hideAndroidTabsForCompactSplit
+                        ? Math.max(6, detailTopInset + 2)
+                        : split
+                          ? Math.max(14, detailTopInset + 4)
+                          : detailTopInset + 12,
+                      paddingBottom: hideAndroidTabsForCompactSplit ? 6 : 14,
                       paddingHorizontal: 18,
                       flexDirection: "row",
                       alignItems: "center",
@@ -670,7 +743,7 @@ function HomeWorkspace() {
                         key={panel}
                         onPress={() => toggleTool(panel)}
                         accessibilityRole="button"
-                        accessibilityState={{ selected: tool === panel }}
+                        accessibilityState={{ selected: activeTool === panel }}
                         accessibilityLabel={panel === "changes" ? t("nav.changes") : t("nav.ports")}
                         hitSlop={4}
                       >
@@ -687,11 +760,12 @@ function HomeWorkspace() {
                   key={selected.id}
                   sessionId={selected.id}
                   embedded
-                  consumedBottomInset={bottom}
-                  navigation={Platform.OS === "ios" && showDetail}
+                  consumedBottomInset={padTabs && !padRail ? Math.max(bottom, insets.bottom, systemInsets.bottom) : bottom}
+                  navigation={Platform.OS === "ios" && showDetail && !showUnifiedPaneHeader && !compactLandscapeSplit}
                   navigationTitle={split ? "" : undefined}
                   toolbarActions={split ? sessionTools : []}
                   suppressChangesAction={showPaneHeader}
+                  paneHeader={paneHeader}
                   onOpenPanel={openTool}
                   onDismiss={dismissDetail}
                   panelsBeside={split}
@@ -701,11 +775,22 @@ function HomeWorkspace() {
           </SessionFoldLayoutContext>
           </ConsumedTopInset>
         </MountedMotionPane>
+        {allowToolResize && showTools && detailVisible ? (
+          <PadPaneResizer
+            left={tools.left - gap / 2 - 12}
+            top={tools.top}
+            height={tools.height}
+            toolWidth={toolWidth}
+            minToolWidth={resolvedTool.min}
+            maxToolWidth={resolvedTool.max}
+            workspaceWidth={width}
+            onCommit={padToolWidth.commit}
+            onReset={padToolWidth.reset}
+          />
+        ) : null}
         <MountedMotionPane
           frame={tools}
           visible={showTools}
-          action={motionAction}
-          geometry={motionGeometry}
           fixedWidth={split && axis === "column" ? width : toolWidth}
           style={{
             zIndex: laptop ? 2 : 0,
@@ -718,16 +803,43 @@ function HomeWorkspace() {
         >
           <ConsumedTopInset height={tools.top}>
             {selected ? (
-              <SessionTools
-                key={selected.id}
-                sessionId={selected.id}
-                panel={tool ?? "changes"}
-                onPanel={openTool}
-                onClose={closeTool}
-                active={showTools}
-                motionAction={motionAction}
-                motionGeometry={motionGeometry}
-              />
+              padTabs ? (
+                <PadPaneGlide enabled={padRail} triggerKey={showTools ? 1 : 0} active={showTools} offsetX={28}>
+                  <SessionTools
+                    key={selected.id}
+                    sessionId={selected.id}
+                    panel={safeTool}
+                    onPanel={showPanel}
+                    onClose={closeTool}
+                    active={showTools}
+                    allowTerminal={allowEmbeddedTerminal}
+                    allowFiles={allowEmbeddedTerminal}
+                    terminalId={padTerminals.terminalIdFor(selected.id)}
+                    availableTerminals={padTerminals.availableTerminals}
+                    onTerminalChange={(nextId) => padTerminals.setTerminalForSession(selected.id, nextId)}
+                    onSelectTerminal={padTerminals.selectTerminal}
+                    onCloseTerminal={padTerminals.closeTerminal}
+                    onCreateTerminal={() => padTerminals.createTerminal(selected.id, selected.cwd)}
+                  />
+                </PadPaneGlide>
+              ) : (
+                <SessionTools
+                  key={selected.id}
+                  sessionId={selected.id}
+                  panel={safeTool}
+                  onPanel={showPanel}
+                  onClose={closeTool}
+                  active={showTools}
+                  allowTerminal={allowEmbeddedTerminal}
+                  allowFiles={allowEmbeddedTerminal}
+                  terminalId={padTerminals.terminalIdFor(selected.id)}
+                  availableTerminals={padTerminals.availableTerminals}
+                  onTerminalChange={(nextId) => padTerminals.setTerminalForSession(selected.id, nextId)}
+                  onSelectTerminal={padTerminals.selectTerminal}
+                  onCloseTerminal={padTerminals.closeTerminal}
+                  onCreateTerminal={() => padTerminals.createTerminal(selected.id, selected.cwd)}
+                />
+              )
             ) : null}
           </ConsumedTopInset>
         </MountedMotionPane>
@@ -842,27 +954,33 @@ function WorkspacePaneHeader({
   );
 }
 
-function SwipeableSessionRow({
+const SwipeableSessionRow = memo(function SwipeableSessionRow({
   session,
   position,
   now,
-  onPress,
+  onSelect,
   selected,
+  pinned,
+  snoozed,
 }: {
   session: SessionSummary;
   position: RowPosition;
   now: number;
-  onPress: () => void;
+  onSelect: (id: string) => void;
   selected: boolean;
+  pinned: boolean;
+  snoozed: boolean;
 }) {
   const swipeRef = useRef<SwipeableMethods>(null);
   const actions = useActions();
-  const pinnedIds = usePinnedSessionIds();
-  const pinned = pinnedIds.includes(session.id);
 
   useEffect(() => {
     swipeRef.current?.close();
   }, [session.id]);
+
+  const handlePress = useCallback(() => {
+    onSelect(session.id);
+  }, [onSelect, session.id]);
 
   const top = position === "first" || position === "only";
   const bottom = position === "last" || position === "only";
@@ -929,33 +1047,36 @@ function SwipeableSessionRow({
         session={session}
         position={position}
         now={now}
-        onPress={onPress}
+        onPress={handlePress}
         selected={selected}
+        pinned={pinned}
+        snoozed={snoozed}
       />
     </ReanimatedSwipeable>
   );
-}
+});
 
 function HomeList({
   onSelect,
   selectedId,
   compact,
   inlineControls,
+  allowEmbeddedTerminal,
 }: {
   onSelect: (id: string) => void;
   selectedId?: string;
   compact: boolean;
   inlineControls: boolean;
+  allowEmbeddedTerminal: boolean;
 }) {
   const focused = useIsFocused();
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
   const insets = usePageInsets();
-  const tabInset = useFloatingTabInset();
+  const chrome = useNavChrome();
+  const padRail = chrome.padRail;
   const { locale, t, pick } = useLocale();
   const frozenSessionsRef = useRef<ClientState["sessions"] | null>(null);
-  const frozenViewsRef = useRef<ClientState["views"] | null>(null);
-  const frozenProgressRef = useRef<ClientState["promptProgress"] | null>(null);
   const sessionsById = useClient((state) => {
     if (focusedRef.current || frozenSessionsRef.current === null) {
       frozenSessionsRef.current = state.sessions;
@@ -985,22 +1106,27 @@ function HomeList({
   const searching = words.length > 0;
 
   const pinnedIds = usePinnedSessionIds();
+  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const snoozedMap = useSnoozedSessions();
 
   const day = new Date(now).toDateString();
-  const views = useClient((state) => {
-    if (focusedRef.current || frozenViewsRef.current === null) {
-      frozenViewsRef.current = state.views;
-    }
-    return frozenViewsRef.current;
-  });
-  const promptProgress = useClient((state) => {
-    if (focusedRef.current || frozenProgressRef.current === null) {
-      frozenProgressRef.current = state.promptProgress;
-    }
-    return frozenProgressRef.current;
+  const liveSigRef = useRef<string | null>(null);
+  const frozenLiveRef = useRef<{ views: ClientState["views"]; promptProgress: ClientState["promptProgress"] } | null>(null);
+  const { views, promptProgress } = useClient((state) => {
+    if (!focusedRef.current && frozenLiveRef.current !== null) return frozenLiveRef.current;
+    const sig = homeListLiveSignature(state.sessions, state.views, state.promptProgress);
+    if (sig === liveSigRef.current && frozenLiveRef.current !== null) return frozenLiveRef.current;
+    liveSigRef.current = sig;
+    frozenLiveRef.current = { views: state.views, promptProgress: state.promptProgress };
+    return frozenLiveRef.current;
   });
   const { terminals } = useTerminals();
+  // Match desktop-ui on iPad split: session-scoped terminals stay inside their session's tab pane,
+  // while standalone terminals (and all terminals when embedded panes are inactive) remain in the sidebar.
+  const sidebarTerminals = useMemo(
+    () => (allowEmbeddedTerminal ? terminals.filter((entry) => !entry.sessionId) : terminals),
+    [allowEmbeddedTerminal, terminals],
+  );
 
   const frozenAllSessionsRef = useRef<SessionSummary[] | null>(null);
   const allSessions = useMemo(() => {
@@ -1024,7 +1150,7 @@ function HomeList({
   const snoozeNow = Object.keys(snoozedMap).length > 0 ? now : 0;
   const { items, waiting, running, failed, pinnedCount, snoozedCount } = useMemo(() => {
     if (!focused && frozenBuiltRef.current !== null) return frozenBuiltRef.current;
-    const next = buildItems(allSessions, terminals, snoozeNow || Date.now(), locale, {
+    const next = buildItems(allSessions, sidebarTerminals, snoozeNow || Date.now(), locale, {
       pinnedIds,
       snoozedMap,
       filter,
@@ -1032,15 +1158,15 @@ function HomeList({
     frozenBuiltRef.current = next;
     return next;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `day` invalidates date buckets on midnight rollover.
-  }, [focused, allSessions, terminals, day, locale, pinnedIds, snoozedMap, filter, snoozeNow]);
-  const empty = loaded && Object.keys(sessionsById).length === 0 && terminals.length === 0;
+  }, [focused, allSessions, sidebarTerminals, day, locale, pinnedIds, snoozedMap, filter, snoozeNow]);
+  const empty = loaded && Object.keys(sessionsById).length === 0 && sidebarTerminals.length === 0;
   const frozenResultsRef = useRef<Item[] | null>(null);
   const results = useMemo(() => {
     if (!focused && frozenResultsRef.current !== null) return frozenResultsRef.current;
-    const next = searching ? searchItems(allSessions, terminals, words, locale) : [];
+    const next = searching ? searchItems(allSessions, sidebarTerminals, words, locale) : [];
     frozenResultsRef.current = next;
     return next;
-  }, [focused, searching, allSessions, terminals, words, locale]);
+  }, [focused, searching, allSessions, sidebarTerminals, words, locale]);
 
   const filterChips = useMemo(() => {
     const copy = sectionWords(locale);
@@ -1050,10 +1176,10 @@ function HomeList({
     if (waiting + failed > 0) chips.push({ key: "attention", label: copy.need, count: waiting + failed });
     if (running > 0) chips.push({ key: "running", label: copy.run, count: running });
     if (pinnedCount > 0) chips.push({ key: "pinned", label: copy.pin, count: pinnedCount });
-    if (terminals.length > 0) chips.push({ key: "terminals", label: copy.term, count: terminals.length });
+    if (sidebarTerminals.length > 0) chips.push({ key: "terminals", label: copy.term, count: sidebarTerminals.length });
     if (snoozedCount > 0) chips.push({ key: "snoozed", label: copy.snooze, count: snoozedCount });
     return chips;
-  }, [locale, t, waiting, failed, running, pinnedCount, terminals.length, snoozedCount]);
+  }, [locale, t, waiting, failed, running, pinnedCount, sidebarTerminals.length, snoozedCount]);
 
   useEffect(() => {
     if (filter !== "all" && !filterChips.some((c) => c.key === filter)) {
@@ -1100,8 +1226,10 @@ function HomeList({
                 session={item.session}
                 position={compact ? "only" : item.position}
                 now={now}
-                onPress={() => onSelect(item.session.id)}
+                onSelect={onSelect}
                 selected={selectedId === item.session.id}
+                pinned={pinnedSet.has(item.session.id)}
+                snoozed={isSessionSnoozed(item.session, now, snoozedMap)}
               />
             </View>
           );
@@ -1113,7 +1241,7 @@ function HomeList({
           );
       }
     },
-    [now, compact, onSelect, selectedId],
+    [now, compact, onSelect, selectedId, pinnedSet, snoozedMap],
   );
 
   const openHeroFromIsland = useCallback(() => {
@@ -1130,6 +1258,26 @@ function HomeList({
   }, [liveActivityPayload.deepLink, onSelect]);
 
   const padCenteredEmpty = Platform.OS === "ios" && Platform.isPad && compact && (!loaded || empty);
+  const lowBatteryBanner =
+    lowBattery && power?.percent !== null && power?.percent !== undefined ? (
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          paddingHorizontal: 12,
+          paddingVertical: 8,
+          borderRadius: radius.control,
+          borderCurve: "continuous",
+          backgroundColor: colors.dangerSoft,
+        }}
+      >
+        <Icon sf="battery.25" md="battery_alert" size={15} color={colors.danger} />
+        <Text style={[type.caption, { flex: 1, color: colors.danger, fontWeight: "600" }]}>
+          {t("power.lowBatteryWarning", { percent: Math.round(power.percent) })}
+        </Text>
+      </View>
+    ) : null;
 
   return (
     <>
@@ -1138,7 +1286,7 @@ function HomeList({
         keyExtractor={(item) => item.key}
         getItemType={(item) => item.type}
         renderItem={renderItem}
-        extraData={`${selectedId ?? ""}:${now}:${filter}:${locale}:${pinnedIds.join(",")}`}
+        extraData={`${selectedId ?? ""}:${now}:${filter}:${locale}:${pinnedIds.join(",")}:${Object.keys(snoozedMap).join(",")}`}
         estimatedItemSize={64}
         recycleItems
         contentInsetAdjustmentBehavior="never"
@@ -1146,7 +1294,7 @@ function HomeList({
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{
           paddingHorizontal: compact ? 12 : 16,
-          paddingBottom: 32 + (Platform.OS === "ios" ? insets.bottom + IOS_TAB_BAR_HEIGHT : tabInset),
+          paddingBottom: 24 + chrome.bottomInset,
           ...(padCenteredEmpty ? { maxWidth: 480, width: "100%", alignSelf: "center" } : {}),
         }}
         style={{ flex: 1, backgroundColor: colors.background }}
@@ -1156,9 +1304,27 @@ function HomeList({
         onEndReachedThreshold={0.4}
         ListHeaderComponent={
           <View>
-            <View style={{ paddingTop: (inlineControls ? 8 : 16) + (Platform.OS === "ios" ? 0 : insets.top), paddingBottom: 8, gap: inlineControls ? 8 : 12 }}>
+            {padRail ? (
+              <PadSidebarHeader
+                summary={<Summary small batteryPercent={power?.onBattery ? power.percent : null} lowBattery={lowBattery} />}
+                lowBatteryBanner={lowBatteryBanner}
+                query={query}
+                onChangeQuery={setQuery}
+                searching={searching}
+                filter={filter}
+                onChangeFilter={setFilter}
+                filterChips={filterChips}
+              />
+            ) : (
+            <View
+              style={{
+                paddingTop: (inlineControls ? 8 : 16) + (Platform.OS === "ios" ? 0 : insets.top),
+                paddingBottom: 8,
+                gap: inlineControls ? 8 : 12,
+              }}
+            >
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <View style={{ flex: 1 }}>
+                <View style={{ flex: 1, minWidth: 0 }}>
                   <Summary small={inlineControls} batteryPercent={power?.onBattery ? power.percent : null} lowBattery={lowBattery} />
                 </View>
                 {Platform.OS !== "ios" && !inlineControls ? (
@@ -1172,25 +1338,7 @@ function HomeList({
                   </Pressable>
                 ) : null}
               </View>
-              {lowBattery && power?.percent !== null && power?.percent !== undefined ? (
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 8,
-                    paddingHorizontal: 12,
-                    paddingVertical: 8,
-                    borderRadius: radius.control,
-                    borderCurve: "continuous",
-                    backgroundColor: colors.dangerSoft,
-                  }}
-                >
-                  <Icon sf="battery.25" md="battery_alert" size={15} color={colors.danger} />
-                  <Text style={[type.caption, { flex: 1, color: colors.danger, fontWeight: "600" }]}>
-                    {t("power.lowBatteryWarning", { percent: Math.round(power.percent) })}
-                  </Text>
-                </View>
-              ) : null}
+              {lowBatteryBanner}
               {inlineControls || (loaded && !empty) ? (
                 <PageSearch value={query} onChangeText={setQuery} placeholder={`${t("common.search")}…`} action={inlineControls ? NEW_SESSION : undefined} />
               ) : null}
@@ -1251,6 +1399,7 @@ function HomeList({
                 </ScrollView>
               ) : null}
             </View>
+            )}
             {!searching &&
             liveActivityPayload.active &&
             ((liveActivityPayload.phase === "stale" && !settling) ||

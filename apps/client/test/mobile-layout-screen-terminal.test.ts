@@ -26,11 +26,24 @@ vi.mock("expo-sqlite/kv-store", () => ({
 vi.mock("expo-router", () => ({
   Color: { ios: new Proxy({}, { get: (_, prop) => String(prop) }) },
 }));
-vi.mock("react-native-reanimated", () => ({ default: { View: "Animated.View" } }));
+vi.mock("react-native-reanimated", () => ({
+  default: { View: "Animated.View" },
+  Easing: { out: () => () => 0, cubic: () => 0 },
+  ReduceMotion: { System: "system" },
+  useAnimatedStyle: () => ({}),
+  useSharedValue: () => ({ value: 0 }),
+  withTiming: (v: unknown) => v,
+}));
+vi.mock("expo-blur", () => ({ BlurTargetView: "BlurTargetView", BlurView: "BlurView" }));
+vi.mock("expo-router/ui", () => ({ TabList: "TabList", TabSlot: "TabSlot", Tabs: "Tabs", TabTrigger: "TabTrigger" }));
+vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }) }));
+vi.mock("@/components/fixed-text", () => ({ Text: "Text" }));
+vi.mock("@/components/icon", () => ({ Icon: "Icon" }));
+vi.mock("@/lib/haptics", () => ({ haptics: { selection: vi.fn() } }));
+vi.mock("@/lib/window-dimensions", () => ({ useAppWindowDimensions: () => ({ width: 412, height: 915, fontScale: 1 }) }));
 vi.mock("react-native-webview", () => ({ WebView: "WebView" }));
 vi.mock("../src/components/native-screen-pane", () => ({ NativeScreenPane: "NativeScreenPane" }));
 vi.mock("../src/components/screen-connection-loading", () => ({ ScreenConnectionLoading: "ScreenConnectionLoading" }));
-vi.mock("../src/components/screen-mic-dock", () => ({ ScreenMicDock: "ScreenMicDock" }));
 vi.mock("../modules/link-screen", () => ({ nativeScreenAvailable: false }));
 vi.mock("../src/lib/account", () => ({ useAccount: vi.fn() }));
 vi.mock("../src/lib/client", () => ({ useClient: vi.fn(), useConnection: vi.fn(), useStreamPath: vi.fn() }));
@@ -41,14 +54,12 @@ vi.mock("../src/lib/settings", () => ({
   loadScreenAudio: vi.fn(() => false),
   loadScreenMatch: vi.fn(() => false),
   loadScreenMicAutoSwitch: vi.fn(() => true),
-  loadScreenMicMode: vi.fn(() => "ptt"),
   loadScreenMode: vi.fn(() => "trackpad"),
   loadScreenPacing: vi.fn(() => "low"),
   loadScreenWidth: vi.fn(() => "native"),
   saveScreenAudio: vi.fn(),
   saveScreenMatch: vi.fn(),
   saveScreenMicAutoSwitch: vi.fn(),
-  saveScreenMicMode: vi.fn(),
   saveScreenMode: vi.fn(),
   saveScreenPacing: vi.fn(),
   saveScreenWidth: vi.fn(),
@@ -64,6 +75,7 @@ const {
   encodeTerminalKeySequence,
   terminalKeyNameFromInput,
 } = await import("../src/lib/terminal-paste");
+const { floatingTabsHorizontalInsets, FLOATING_TABS_MAX_WIDTH } = await import("../src/components/floating-tabs");
 const { WEBRTC_SCRIPT } = await import("../../../packages/host/src/screen-viewer/webrtc-script");
 
 const CLIENT_ROOT = resolve(__dirname, "..");
@@ -362,7 +374,6 @@ describe("Mobile layout & navigation invariants", () => {
     const modalFiles = [
       "src/components/app-menu.tsx",
       "src/components/session-outline-sheet.tsx",
-      "src/components/composer.tsx",
       "src/components/terminal/snippet-bar.tsx",
       "src/components/text-prompt-modal.tsx",
       "src/screens/changes-screen.tsx",
@@ -389,5 +400,62 @@ describe("Mobile layout & navigation invariants", () => {
         'experimental_userInterfaceStyle: "dark"',
       );
     }
+  });
+
+  it("caps Android FloatingTabs capsule width on wide phone landscape and tablets", () => {
+    // Narrow portrait phones keep 24dp side margins.
+    expect(floatingTabsHorizontalInsets(360, 0, 0)).toEqual({ left: 24, right: 24 });
+    expect(floatingTabsHorizontalInsets(412, 0, 0)).toEqual({ left: 24, right: 24 });
+
+    // Android phone landscape (800dp with 36dp cutout on left) centers a 420dp capsule inside safe bounds.
+    const phoneLandscape = floatingTabsHorizontalInsets(800, 36, 0);
+    expect(800 - phoneLandscape.left - phoneLandscape.right).toBe(FLOATING_TABS_MAX_WIDTH);
+    expect(phoneLandscape.left).toBeGreaterThanOrEqual(48);
+    expect(phoneLandscape.right).toBeGreaterThanOrEqual(24);
+
+    // Android tablet (1280dp) centers a 420dp capsule.
+    const tablet = floatingTabsHorizontalInsets(1280, 0, 0);
+    expect(tablet).toEqual({ left: 430, right: 430 });
+    expect(1280 - tablet.left - tablet.right).toBe(FLOATING_TABS_MAX_WIDTH);
+  });
+
+  it("preserves HomeWorkspace iPad threePane, narrow <680pt stability, compact landscape, and promptProgress reactivity", () => {
+    const homeSource = readFileSync(resolve(CLIENT_ROOT, "src/screens/home-screen.tsx"), "utf8");
+    // Prompt progress updates must return a new tuple reference when signature changes.
+    expect(homeSource).toContain("frozenLiveRef.current = { views: state.views, promptProgress: state.promptProgress };");
+    // SessionContent must not be wrapped in PadPaneGlide.
+    expect(homeSource).not.toMatch(/<PadPaneGlide[^>]*>\s*<SessionContent/);
+    // HomeWorkspace uses padTabs (plus compactLandscapeSplit for single-row More/Outline/Subagents/MCP header) so <680pt never flashes double headers.
+    expect(homeSource).toContain("const showUnifiedPaneHeader = (padTabs || compactLandscapeSplit) &&");
+    expect(homeSource).toContain("headerShown: !padTabs && !effectiveInlineControls");
+    // iPad threePane passed into usePadTerminalTabs and guarded before collapsing sidebar.
+    expect(homeSource).toContain("threePane,");
+    expect(homeSource).toContain("if (allowEmbeddedTerminal && !threePane && !showTools) setSidebarCollapsed(true);");
+    // iPad mini 6 rotation closes embedded terminal/files panels cleanly and gates sidebarTerminals on allowEmbeddedTerminal.
+    expect(homeSource).toContain('if (!allowEmbeddedTerminal && (tool === "terminal" || tool === "files"))');
+    expect(homeSource).toContain("allowEmbeddedTerminal ? terminals.filter((entry) => !entry.sessionId) : terminals");
+    // Android short landscape split hides FloatingTabs when a session is open.
+    expect(homeSource).toContain("hideAndroidTabsForCompactSplit");
+  });
+
+  it("keeps AccountScreen surface unified, never counts connecting relays as online, and deduplicates native mic sync", () => {
+    const accountSource = readFileSync(resolve(CLIENT_ROOT, "src/screens/account-screen.tsx"), "utf8");
+    expect(accountSource).not.toContain('|| status === "connecting"');
+    expect(accountSource).toContain("const currentIsOffline = grouped.offline.some((item) => item.key === current.key);");
+    expect(accountSource).toContain("backgroundColor: colors.background");
+
+    const projectsSource = readFileSync(resolve(CLIENT_ROOT, "src/screens/projects-screen.tsx"), "utf8");
+    expect(projectsSource).toContain('t("nav.projects")');
+    expect(projectsSource).toContain("Math.max(1, fontScale)");
+    expect(projectsSource).toContain("paddingBottom: 32 + (autoInset ? 0 : chrome.bottomInset)");
+
+    const iosScreen = readFileSync(resolve(CLIENT_ROOT, "modules/link-screen/ios/LinkScreenModule.swift"), "utf8");
+    expect(iosScreen).toMatch(/case "mic":[\s\S]{0,420}if changed \{ syncMicToConnection\(\) \}/);
+
+    const androidScreen = readFileSync(
+      resolve(CLIENT_ROOT, "modules/link-screen/android/src/main/java/expo/modules/linkscreen/LinkScreenView.kt"),
+      "utf8",
+    );
+    expect(androidScreen).toMatch(/"mic" ->[\s\S]{0,700}if \(changed\) syncMicToConnection\(\)/);
   });
 });

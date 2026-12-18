@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { Pressable, StyleSheet, View, type PressableProps, type StyleProp, type ViewStyle } from "react-native";
-import Animated from "react-native-reanimated";
 import { colors } from "@/theme/colors";
 
 const CORNERS = [
@@ -20,7 +19,7 @@ const CORNERS = [
  */
 export function PressedWash({ pressed, style }: { pressed: boolean; style?: StyleProp<ViewStyle> }) {
   return (
-    <Animated.View
+    <View
       pointerEvents="none"
       style={[
         StyleSheet.absoluteFill,
@@ -28,9 +27,6 @@ export function PressedWash({ pressed, style }: { pressed: boolean; style?: Styl
         {
           backgroundColor: colors.fill,
           opacity: pressed ? 1 : 0,
-          transitionProperty: "opacity",
-          transitionDuration: pressed ? "0ms" : "150ms",
-          transitionTimingFunction: "ease-out",
         },
       ]}
     />
@@ -58,8 +54,16 @@ export function PressableFeedback({
 }) {
   const [pressed, setPressed] = useState(false);
   const custom = typeof children === "function";
-  const flat = StyleSheet.flatten(style) ?? {};
-  const corners = Object.fromEntries(CORNERS.filter((key) => flat[key] !== undefined).map((key) => [key, flat[key]])) as ViewStyle;
+  const flat = !custom && style ? StyleSheet.flatten(style) : undefined;
+  let corners: ViewStyle | undefined;
+  if (!custom && feedback !== "button" && flat) {
+    for (const key of CORNERS) {
+      if (flat[key] !== undefined) {
+        corners ??= {};
+        (corners as Record<string, unknown>)[key] = flat[key];
+      }
+    }
+  }
   return (
     <Pressable
       {...props}
@@ -75,19 +79,16 @@ export function PressableFeedback({
       style={outerStyle}
     >
       {feedback === "button" && !custom ? (
-        <Animated.View
+        <View
           style={[
             style,
             {
-              opacity: (typeof flat.opacity === "number" ? flat.opacity : 1) * (pressed ? 0.6 : 1),
-              transitionProperty: "opacity",
-              transitionDuration: pressed ? "0ms" : "150ms",
-              transitionTimingFunction: "ease-out",
+              opacity: (typeof flat?.opacity === "number" ? flat.opacity : 1) * (pressed ? 0.6 : 1),
             },
           ]}
         >
           {children}
-        </Animated.View>
+        </View>
       ) : (
         <View style={style}>
           {custom ? null : <PressedWash pressed={pressed} style={corners} />}

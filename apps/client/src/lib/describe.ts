@@ -84,7 +84,38 @@ function trimContext(lines: string[]): string[] {
   return out;
 }
 
+export interface FileChangeSummary {
+  added: number;
+  removed: number;
+  hasDiff: boolean;
+}
+
+const fileChangesCache = new WeakMap<ToolCallContent[], FileChange[]>();
+const fileChangeSummaryCache = new WeakMap<ToolCallContent[], FileChangeSummary>();
+
+/** O(1) WeakMap-cached diff counts without running the 2D LCS diff; safe for collapsed rows. */
+export function fileChangeSummary(content: ToolCallContent[]): FileChangeSummary {
+  const cached = fileChangeSummaryCache.get(content);
+  if (cached) return cached;
+  let added = 0;
+  let removed = 0;
+  let hasDiff = false;
+  for (const entry of content) {
+    if (entry.type === "diff" || entry.type === "patch") {
+      hasDiff = true;
+      const stat = changeStat(entry);
+      added += stat.added;
+      removed += stat.removed;
+    }
+  }
+  const summary: FileChangeSummary = { added, removed, hasDiff };
+  fileChangeSummaryCache.set(content, summary);
+  return summary;
+}
+
 export function fileChanges(content: ToolCallContent[]): FileChange[] {
+  const cached = fileChangesCache.get(content);
+  if (cached) return cached;
   const changes: FileChange[] = [];
   for (const entry of content) {
     if (entry.type === "diff") {
@@ -107,10 +138,11 @@ export function fileChanges(content: ToolCallContent[]): FileChange[] {
       });
     }
   }
+  fileChangesCache.set(content, changes);
   return changes;
 }
 
-export interface ToolDescription {
+export interface ToolSummaryDescription {
   /** The verb with what follows it ("已读取 ", "已搜索网页："), as the computer words it. */
   verb: string;
   /** The object of the verb: a file name, command or query. */
@@ -120,9 +152,14 @@ export interface ToolDescription {
   /** Show `subject` in the monospace face. */
   code: boolean;
   glyph: Glyph;
-  changes: FileChange[];
+  /** Lightweight diff counts computed without running the 2D LCS line diff. */
+  changeSummary: FileChangeSummary;
   /** Said after the row: "12 处匹配", "用时 3 秒". */
   note?: string;
+}
+
+export interface ToolDescription extends ToolSummaryDescription {
+  changes: FileChange[];
 }
 
 const actionGlyph: Partial<Record<ToolAction, Glyph>> = {
@@ -151,8 +188,8 @@ const actionGlyph: Partial<Record<ToolAction, Glyph>> = {
   compaction: { sf: "arrow.down.right.and.arrow.up.left", md: "compress" },
 };
 
-/** A call's row as the computer words it (`toolLabel`, shared by every client). */
-export function describeTool(item: ToolItem): ToolDescription {
+/** Lightweight tool description for collapsed rows: avoids running 2D LCS line diffs. */
+export function describeToolSummary(item: ToolItem): ToolSummaryDescription {
   const label = toolLabel(item);
   const parts = toolLabelParts(label);
   const automation = item.detail?.type === "mcp" && (item.detail.server === "codex_app" || item.detail.server === "codex_apps") && item.detail.tool === "automation_update";
@@ -162,7 +199,19 @@ export function describeTool(item: ToolItem): ToolDescription {
     suffix: parts.suffix,
     code: label.style === "code",
     glyph: automation ? { sf: "clock.arrow.circlepath", md: "schedule" } : actionGlyph[label.action] ?? toolGlyph[item.toolKind],
-    changes: fileChanges(item.content),
+    changeSummary: fileChangeSummary(item.content),
     note: label.note,
+  };
+}
+
+/** A call's row as the computer words it (`toolLabel`, shared by every client). */
+export function describeTool(item: ToolItem): ToolDescription {
+  const summary = describeToolSummary(item);
+  return {
+    ...summary,
+    // Compute 2D LCS diff lines lazily so callers that only read verb/subject/counts pay O(1).
+    get changes() {
+      return fileChanges(item.content);
+    },
   };
 }

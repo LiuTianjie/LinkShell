@@ -5,7 +5,7 @@ import { File } from "expo-file-system";
 import { restoreTerminalRecording, restoreTerminalState } from "@/lib/terminal-replay";
 import { router, Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Alert, Platform, Pressable, StyleSheet, useColorScheme, View } from "react-native";
+import { ActivityIndicator, Alert, Keyboard, Platform, Pressable, StyleSheet, useColorScheme, View } from "react-native";
 import { Text, TextInput } from "@/components/fixed-text";
 import { useKeyboardState, useReanimatedKeyboardAnimation } from "react-native-keyboard-controller";
 import Animated, { useAnimatedStyle } from "react-native-reanimated";
@@ -21,6 +21,7 @@ import { SnippetBar } from "@/components/terminal/snippet-bar";
 import { darkTerminal, lightTerminal } from "@/components/terminal/themes";
 import { VoiceInputBar } from "@/components/voice-input-bar";
 import { NativeTerminal, type NativeTerminalHandle, type TerminalKeyModifiers } from "../../modules/link-terminal/src";
+import { useIPadKeyboard } from "@/lib/use-ipad-keyboard";
 import { useContentWidth } from "@/lib/content-width";
 import { useActions, useClient, useConnection } from "@/lib/client";
 import { sessionTitle } from "@/lib/describe";
@@ -51,6 +52,28 @@ const MAX_RECENT_OUTPUT_CHARS = 65_536;
  */
 export function TerminalScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
+  if (!id) return null;
+  return <TerminalContent terminalId={id} />;
+}
+
+/**
+ * One host terminal, standalone or embedded inside iPad's right tool pane. Output
+ * streams in by seq; after a reconnect the host sends only what was missed, or a
+ * full redraw if it no longer can.
+ */
+export function TerminalContent({
+  terminalId: id,
+  embedded = false,
+  active = true,
+  onReplaceTerminal,
+  onClosed,
+}: {
+  terminalId: string;
+  embedded?: boolean;
+  active?: boolean;
+  onReplaceTerminal?: (terminalId: string) => void;
+  onClosed?: () => void;
+}) {
   const { link } = useConnection();
   const { send: sendSessionPrompt } = useActions();
   const sessions = useClient((state) => state.sessions);
@@ -63,10 +86,24 @@ export function TerminalScreen() {
   const contentWidth = useContentWidth();
   const terminalSize = useRef<{ id: string; cols: number; rows: number } | null>(null);
   const keyboardOpen = useKeyboardState((state) => state.isVisible);
-  // Follow the keyboard frame by frame: the terminal shrinks with it, so the
-  // prompt and the key bar stay just above the keys.
+  const [embeddedFocused, setEmbeddedFocused] = useState(false);
+  useEffect(() => {
+    if (!embedded) return;
+    if (!active) setEmbeddedFocused(false);
+  }, [embedded, active]);
+  useEffect(() => {
+    if (!embedded) return;
+    const sub = Keyboard.addListener("keyboardDidHide", () => setEmbeddedFocused(false));
+    return () => sub.remove();
+  }, [embedded]);
+  const ipadKeyboard = useIPadKeyboard(embedded && active && embeddedFocused);
+  // Follow the keyboard frame by frame on standalone mobile screens; embedded iPad
+  // panes use `useIPadKeyboard` so floating keyboards work and Yoga doesn't trigger
+  // per-frame `terminals.resize` RPC storms.
   const { height: keyboardHeight } = useReanimatedKeyboardAnimation();
-  const lift = useAnimatedStyle(() => ({ paddingBottom: Math.max(-keyboardHeight.value, 0) }));
+  const lift = useAnimatedStyle(() => ({
+    paddingBottom: embedded ? 0 : Math.max(-keyboardHeight.value, 0),
+  }), [embedded]);
   const theme = useColorScheme() === "dark" ? darkTerminal : lightTerminal;
   const view = useRef<NativeTerminalHandle>(null);
   const fontSize = useTerminalFontSize();
@@ -439,7 +476,8 @@ export function TerminalScreen() {
         onPress: async () => {
           try {
             await link.call("terminals.close", { terminalId: id });
-            router.dismissTo("/");
+            if (embedded && onClosed) onClosed();
+            else router.dismissTo("/");
           } catch (reason) {
             Alert.alert(ended ? "删除失败" : "关闭失败", reason instanceof Error ? reason.message : String(reason));
           }
@@ -503,8 +541,17 @@ export function TerminalScreen() {
   const rerun = () => {
     if (!info) return;
     haptics.medium();
-    void link.call("terminals.create", { cwd: info.cwd, command: info.command, cols: info.cols, rows: info.rows }).then(({ terminal }) => {
-      router.replace({ pathname: "/terminal/[id]", params: { id: terminal.id } });
+    void link
+      .call("terminals.create", {
+        cwd: info.cwd,
+        ...(info.sessionId ? { sessionId: info.sessionId } : {}),
+        command: info.command,
+        cols: info.cols,
+        rows: info.rows,
+      })
+      .then(({ terminal }) => {
+      if (embedded && onReplaceTerminal) onReplaceTerminal(terminal.id);
+      else router.replace({ pathname: "/terminal/[id]", params: { id: terminal.id } });
     }).catch((reason: unknown) => {
       // The computer's limit on terminals, a folder that is gone: say it, or the tap did nothing.
       haptics.error();
@@ -514,9 +561,172 @@ export function TerminalScreen() {
 
   const showCmd = !hostPlatform || hostPlatform === "darwin";
 
+  const bodyContent = (
+    <>
+        <View style={{ flex: 1 }}>
+          <NativeTerminal
+            ref={view}
+            theme={theme}
+            fontSize={fontSize}
+            onInput={(data) => {
+              if (embedded) setEmbeddedFocused(true);
+              send(data);
+            }}
+            onFile={(file) => sendPickedFile(file, true)}
+            onError={(message) => Alert.alert("终端", message)}
+            onFontSize={handleDebouncedFontSize}
+            onModifiers={({ ctrl: activeMod }) => setCtrl(activeMod)}
+            onResize={(cols, rows) => {
+              if (cols < 2 || rows < 1 || (terminalSize.current?.id === id && terminalSize.current?.cols === cols && terminalSize.current?.rows === rows)) return;
+              terminalSize.current = { id, cols: Math.max(10, cols), rows: Math.max(4, rows) };
+              if (attaching.current) return;
+              void link.call("terminals.resize", { terminalId: id, cols: Math.max(10, cols), rows: Math.max(4, rows) }).catch(() => {
+                terminalSize.current = null;
+              });
+            }}
+            style={{ flex: 1, backgroundColor: theme.background }}
+          />
+          {restoring || restoreError ? (
+            <View style={{ position: "absolute", inset: 0, alignItems: "center", justifyContent: "center", gap: 12, backgroundColor: theme.background }}>
+              {restoring ? <ActivityIndicator color={colors.secondaryLabel} /> : null}
+              <Text style={[type.subhead, { color: colors.secondaryLabel }]}>{restoreError || "正在恢复终端…"}</Text>
+              {restoreError ? <Button title="重试" onPress={() => setRetry((value) => value + 1)} /> : null}
+            </View>
+          ) : null}
+          {uploading ? (
+            <View pointerEvents="none" style={{ position: "absolute", top: 10, left: 0, right: 0, alignItems: "center" }}>
+              <Glass style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18 }}>
+                <ActivityIndicator size="small" color={colors.secondaryLabel} />
+                <Text numberOfLines={1} style={[type.footnote, { color: colors.label, maxWidth: 220 }]}>
+                  正在上传 {uploading}
+                </Text>
+              </Glass>
+            </View>
+          ) : null}
+          {gone ? (
+            <View style={{ position: "absolute", inset: 0, alignItems: "center", justifyContent: "center", backgroundColor: theme.background }}>
+              <Text style={[type.subhead, { color: colors.secondaryLabel }]}>这个终端已经删除</Text>
+            </View>
+          ) : null}
+        </View>
+        <View style={{ paddingHorizontal: 10, paddingTop: 4, paddingBottom: embedded ? (ipadKeyboard.overlap > 0 ? 6 : 8) : keyboardOpen ? 6 : insets.bottom + 8, width: "100%", maxWidth: 820, alignSelf: "center" }}>
+          <Glass style={{ borderRadius: radius.panel, overflow: "hidden" }}>
+            {ended ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 14, paddingVertical: 10 }}>
+                <Icon
+                  sf={state?.failed ? "exclamationmark.triangle.fill" : info?.interrupted ? "bolt.horizontal.circle.fill" : "checkmark.circle.fill"}
+                  md={state?.failed ? "warning" : info?.interrupted ? "power_off" : "check_circle"}
+                  size={16}
+                  color={state?.failed ? colors.danger : colors.secondaryLabel}
+                />
+                <Text numberOfLines={1} style={[type.subhead, { flex: 1, color: colors.secondaryLabel }]}>
+                  {state?.detail}
+                </Text>
+                <Button title="发给 AI" variant="tonal" size="small" onPress={() => void captureOutputToAgent()} />
+                <Button title="重新运行" variant="primary" size="small" onPress={rerun} />
+              </View>
+            ) : (
+              <>
+                {terminalVoice.recording ? (
+                  <View style={{ paddingHorizontal: 8, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator }}>
+                    {voiceDraft ? (
+                      <Text numberOfLines={2} style={{ fontFamily: mono, fontSize: 13, color: colors.label, paddingHorizontal: 8, paddingBottom: 4 }}>
+                        {voiceDraft}
+                      </Text>
+                    ) : null}
+                    <VoiceInputBar
+                      elapsedSeconds={terminalVoice.elapsedSeconds}
+                      levels={terminalVoice.levels}
+                      canceling={terminalVoice.canceling}
+                      processing={terminalVoice.processing}
+                      hasText={voiceDraft.trim().length > 0}
+                      onCancel={() => {
+                        void terminalVoice.cancel();
+                      }}
+                      onFinish={() => void terminalVoice.stop(false)}
+                      onSendNow={() => void terminalVoice.stop(true)}
+                      onInjectPhrase={(phrase) => setVoiceDraft(phrase)}
+                    />
+                  </View>
+                ) : null}
+                {!terminalVoice.recording && voiceDraft ? (
+                  <View style={{ padding: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator }}>
+                    <TextInput
+                      accessibilityLabel="语音识别草稿"
+                      value={voiceDraft}
+                      onChangeText={setVoiceDraft}
+                      multiline
+                      autoCorrect={false}
+                      style={[type.callout, { color: colors.label, maxHeight: 100, minHeight: 44 }]}
+                    />
+                    <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+                      <Button title="清除" variant="tonal" size="small" onPress={() => setVoiceDraft("")} />
+                      <Button title="插入终端" variant="primary" size="small" onPress={() => {
+                        if (attaching.current) return;
+                        void pasteSafeChunked(voiceDraft.trim()).then(() => setVoiceDraft("")).catch(() => {});
+                      }} />
+                    </View>
+                  </View>
+                ) : null}
+                {snippetsOpen ? (
+                  <SnippetBar
+                    onSendInput={send}
+                    onPaste={(text) => {
+                      if (!attaching.current) void pasteSafeChunked(text).catch(() => {});
+                    }}
+                    onKey={handleKey}
+                    onCaptureOutput={() => void captureOutputToAgent()}
+                  />
+                ) : null}
+                <KeyBar
+                  ctrl={ctrl}
+                  alt={alt}
+                  cmd={cmd}
+                  showCmd={showCmd}
+                  keyboardOpen={keyboardOpen}
+                  snippetsOpen={snippetsOpen}
+                  onToggleSnippets={toggleTerminalSnippetsOpen}
+                  onVoice={() => {
+                    void terminalVoice.start();
+                  }}
+                  onToggleCtrl={() => {
+                    if (!attaching.current) void view.current?.toggleCtrl().catch(() => {});
+                  }}
+                  onToggleAlt={() => setAltArmed(!altRef.current)}
+                  onToggleCmd={() => setCmdArmed(!cmdRef.current)}
+                  onKey={handleKey}
+                  onImage={() => {
+                    if (!attaching.current) void sendFile(pickPhoto);
+                  }}
+                  onPaste={() => void handlePasteClipboard()}
+                  onHideKeyboard={() => {
+                    haptics.selection();
+                    if (embedded) setEmbeddedFocused(false);
+                    void view.current?.blur().catch(() => {});
+                  }}
+                />
+              </>
+            )}
+          </Glass>
+        </View>
+    </>
+  );
+
   return (
-    <View style={{ flex: 1, backgroundColor: theme.background, paddingTop: Platform.OS === "android" ? 0 : insets.top }}>
-      <Stack.Screen
+    <View
+      ref={embedded ? ipadKeyboard.ref : undefined}
+      onLayout={embedded ? ipadKeyboard.measure : undefined}
+      onTouchStart={embedded ? () => setEmbeddedFocused(true) : undefined}
+      style={{
+        flex: 1,
+        backgroundColor: theme.background,
+        paddingTop: embedded || Platform.OS === "android" ? 0 : insets.top,
+        paddingBottom: embedded ? ipadKeyboard.overlap : 0,
+      }}
+    >
+      {embedded ? null : (
+        <>
+          <Stack.Screen
         options={{
           title: state?.title ?? "终端",
           headerTitle: Platform.OS === "ios" ? undefined : () => (
@@ -643,150 +853,13 @@ export function TerminalScreen() {
       <View style={{ paddingHorizontal: 14 }}>
         <ConnectionBanner />
       </View>
-      <Animated.View style={[{ flex: 1 }, lift]}>
-        <View style={{ flex: 1 }}>
-          <NativeTerminal
-            ref={view}
-            theme={theme}
-            fontSize={fontSize}
-            onInput={send}
-            onFile={(file) => sendPickedFile(file, true)}
-            onError={(message) => Alert.alert("终端", message)}
-            onFontSize={handleDebouncedFontSize}
-            onModifiers={({ ctrl: active }) => setCtrl(active)}
-            onResize={(cols, rows) => {
-              if (cols < 2 || rows < 1 || (terminalSize.current?.id === id && terminalSize.current?.cols === cols && terminalSize.current?.rows === rows)) return;
-              terminalSize.current = { id, cols: Math.max(10, cols), rows: Math.max(4, rows) };
-              if (attaching.current) return;
-              void link.call("terminals.resize", { terminalId: id, cols: Math.max(10, cols), rows: Math.max(4, rows) }).catch(() => {
-                terminalSize.current = null;
-              });
-            }}
-            style={{ flex: 1, backgroundColor: theme.background }}
-          />
-          {restoring || restoreError ? (
-            <View style={{ position: "absolute", inset: 0, alignItems: "center", justifyContent: "center", gap: 12, backgroundColor: theme.background }}>
-              {restoring ? <ActivityIndicator color={colors.secondaryLabel} /> : null}
-              <Text style={[type.subhead, { color: colors.secondaryLabel }]}>{restoreError || "正在恢复终端…"}</Text>
-              {restoreError ? <Button title="重试" onPress={() => setRetry((value) => value + 1)} /> : null}
-            </View>
-          ) : null}
-          {uploading ? (
-            <View pointerEvents="none" style={{ position: "absolute", top: 10, left: 0, right: 0, alignItems: "center" }}>
-              <Glass style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18 }}>
-                <ActivityIndicator size="small" color={colors.secondaryLabel} />
-                <Text numberOfLines={1} style={[type.footnote, { color: colors.label, maxWidth: 220 }]}>
-                  正在上传 {uploading}
-                </Text>
-              </Glass>
-            </View>
-          ) : null}
-          {gone ? (
-            <View style={{ position: "absolute", inset: 0, alignItems: "center", justifyContent: "center", backgroundColor: theme.background }}>
-              <Text style={[type.subhead, { color: colors.secondaryLabel }]}>这个终端已经删除</Text>
-            </View>
-          ) : null}
-        </View>
-        <View style={{ paddingHorizontal: 10, paddingTop: 4, paddingBottom: keyboardOpen ? 6 : insets.bottom + 8, width: "100%", maxWidth: 820, alignSelf: "center" }}>
-          <Glass style={{ borderRadius: radius.panel, overflow: "hidden" }}>
-            {ended ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 14, paddingVertical: 10 }}>
-                <Icon
-                  sf={state?.failed ? "exclamationmark.triangle.fill" : info?.interrupted ? "bolt.horizontal.circle.fill" : "checkmark.circle.fill"}
-                  md={state?.failed ? "warning" : info?.interrupted ? "power_off" : "check_circle"}
-                  size={16}
-                  color={state?.failed ? colors.danger : colors.secondaryLabel}
-                />
-                <Text numberOfLines={1} style={[type.subhead, { flex: 1, color: colors.secondaryLabel }]}>
-                  {state?.detail}
-                </Text>
-                <Button title="发给 AI" variant="tonal" size="small" onPress={() => void captureOutputToAgent()} />
-                <Button title="重新运行" variant="primary" size="small" onPress={rerun} />
-              </View>
-            ) : (
-              <>
-                {terminalVoice.recording ? (
-                  <View style={{ paddingHorizontal: 8, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator }}>
-                    {voiceDraft ? (
-                      <Text numberOfLines={2} style={{ fontFamily: mono, fontSize: 13, color: colors.label, paddingHorizontal: 8, paddingBottom: 4 }}>
-                        {voiceDraft}
-                      </Text>
-                    ) : null}
-                    <VoiceInputBar
-                      elapsedSeconds={terminalVoice.elapsedSeconds}
-                      levels={terminalVoice.levels}
-                      canceling={terminalVoice.canceling}
-                      processing={terminalVoice.processing}
-                      hasText={voiceDraft.trim().length > 0}
-                      onCancel={() => {
-                        void terminalVoice.cancel();
-                      }}
-                      onFinish={() => void terminalVoice.stop(false)}
-                      onSendNow={() => void terminalVoice.stop(true)}
-                      onInjectPhrase={(phrase) => setVoiceDraft(phrase)}
-                    />
-                  </View>
-                ) : null}
-                {!terminalVoice.recording && voiceDraft ? (
-                  <View style={{ padding: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator }}>
-                    <TextInput
-                      accessibilityLabel="语音识别草稿"
-                      value={voiceDraft}
-                      onChangeText={setVoiceDraft}
-                      multiline
-                      autoCorrect={false}
-                      style={[type.callout, { color: colors.label, maxHeight: 100, minHeight: 44 }]}
-                    />
-                    <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-                      <Button title="清除" variant="tonal" size="small" onPress={() => setVoiceDraft("")} />
-                      <Button title="插入终端" variant="primary" size="small" onPress={() => {
-                        if (attaching.current) return;
-                        void pasteSafeChunked(voiceDraft.trim()).then(() => setVoiceDraft("")).catch(() => {});
-                      }} />
-                    </View>
-                  </View>
-                ) : null}
-                {snippetsOpen ? (
-                  <SnippetBar
-                    onSendInput={send}
-                    onPaste={(text) => {
-                      if (!attaching.current) void pasteSafeChunked(text).catch(() => {});
-                    }}
-                    onKey={handleKey}
-                    onCaptureOutput={() => void captureOutputToAgent()}
-                  />
-                ) : null}
-                <KeyBar
-                  ctrl={ctrl}
-                  alt={alt}
-                  cmd={cmd}
-                  showCmd={showCmd}
-                  keyboardOpen={keyboardOpen}
-                  snippetsOpen={snippetsOpen}
-                  onToggleSnippets={toggleTerminalSnippetsOpen}
-                  onVoice={() => {
-                    void terminalVoice.start();
-                  }}
-                  onToggleCtrl={() => {
-                    if (!attaching.current) void view.current?.toggleCtrl().catch(() => {});
-                  }}
-                  onToggleAlt={() => setAltArmed(!altRef.current)}
-                  onToggleCmd={() => setCmdArmed(!cmdRef.current)}
-                  onKey={handleKey}
-                  onImage={() => {
-                    if (!attaching.current) void sendFile(pickPhoto);
-                  }}
-                  onPaste={() => void handlePasteClipboard()}
-                  onHideKeyboard={() => {
-                    haptics.selection();
-                    void view.current?.blur().catch(() => {});
-                  }}
-                />
-              </>
-            )}
-          </Glass>
-        </View>
-      </Animated.View>
+        </>
+      )}
+      {embedded ? (
+        <View style={{ flex: 1 }}>{bodyContent}</View>
+      ) : (
+        <Animated.View style={[{ flex: 1 }, lift]}>{bodyContent}</Animated.View>
+      )}
     </View>
   );
 }

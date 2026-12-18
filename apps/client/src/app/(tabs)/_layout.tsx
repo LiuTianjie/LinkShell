@@ -1,6 +1,7 @@
 import { NativeTabs } from "expo-router/unstable-native-tabs";
 import { Platform } from "react-native";
-import { FloatingTabs } from "@/components/floating-tabs";
+import { FloatingTabs, type FloatingTab } from "@/components/floating-tabs";
+import { PadTabs } from "@/components/pad";
 import { useClient } from "@/lib/client";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
@@ -19,17 +20,18 @@ export default function TabsLayout() {
   const sessionsLabel = t("nav.sessions");
   const projectsLabel = t("nav.projects");
   const computerLabel = t("nav.computers");
-  // iOS gets the system's liquid glass tab bar; elsewhere a matching floating capsule.
+  const customTabs: FloatingTab[] = [
+    { name: "(home)", href: "/", label: sessionsLabel, icon: { sf: "tray", md: "inbox" }, selectedIcon: { sf: "tray.fill", md: "inbox" }, badge: waiting },
+    { name: "projects", href: "/projects", label: projectsLabel, icon: { sf: "square.stack.3d.up", md: "stacks" }, selectedIcon: { sf: "square.stack.3d.up.fill", md: "stacks" } },
+    { name: "computer", href: "/computer", label: computerLabel, icon: { sf: "laptopcomputer", md: "laptop_mac" } },
+  ];
+  // iPad moves top-level navigation to a slim left rail so landscape keeps full vertical room.
+  if (Platform.OS === "ios" && Platform.isPad) {
+    return <PadTabs tabs={customTabs} />;
+  }
+  // iPhone gets the system's liquid glass tab bar; Android gets a matching floating capsule.
   if (Platform.OS !== "ios") {
-    return (
-      <FloatingTabs
-        tabs={[
-          { name: "(home)", href: "/", label: sessionsLabel, icon: { sf: "tray", md: "inbox" }, badge: waiting },
-          { name: "projects", href: "/projects", label: projectsLabel, icon: { sf: "square.stack.3d.up", md: "stacks" } },
-          { name: "computer", href: "/computer", label: computerLabel, icon: { sf: "laptopcomputer", md: "laptop_mac" } },
-        ]}
-      />
-    );
+    return <FloatingTabs tabs={customTabs} />;
   }
   return (
     // The badge counts sessions waiting on the user, so it is their amber, not the system red.

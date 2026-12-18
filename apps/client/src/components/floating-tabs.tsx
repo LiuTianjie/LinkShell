@@ -6,6 +6,7 @@ import { Text } from "@/components/fixed-text";
 import Animated, { Easing, ReduceMotion, useAnimatedStyle, useSharedValue, withTiming } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { haptics } from "@/lib/haptics";
+import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dimensions";
 import { colors } from "@/theme/colors";
 import { type } from "@/theme/type";
 import { Icon, type IconProps } from "./icon";
@@ -15,8 +16,21 @@ import { Icon, type IconProps } from "./icon";
 // tab, so it reads like the iOS 26 bar rather than a Material bottom nav.
 
 export const TAB_BAR_HEIGHT = 64;
+export const FLOATING_TABS_MAX_WIDTH = 420;
 const SIDE_MARGIN = 24;
 const GAP_BELOW = 10;
+
+export function floatingTabsHorizontalInsets(windowWidth: number, insetLeft: number, insetRight: number) {
+  const minSideLeft = Math.max(SIDE_MARGIN, insetLeft + 12);
+  const minSideRight = Math.max(SIDE_MARGIN, insetRight + 12);
+  const availableWidth = Math.max(0, windowWidth - minSideLeft - minSideRight);
+  const capsuleWidth = Math.min(availableWidth, FLOATING_TABS_MAX_WIDTH);
+  const extraInset = Math.max(0, (availableWidth - capsuleWidth) / 2);
+  return {
+    left: minSideLeft + extraInset,
+    right: minSideRight + extraInset,
+  };
+}
 
 interface FloatingTabsVisibility {
   hidden: boolean;
@@ -200,8 +214,8 @@ export function FloatingTabs({ tabs }: { tabs: FloatingTab[] }) {
   }, []);
 
   const visibility = useMemo<FloatingTabsVisibility>(() => ({ hidden, setHidden }), [hidden, setHidden]);
-  const sideLeft = Math.max(SIDE_MARGIN, insets.left + 12);
-  const sideRight = Math.max(SIDE_MARGIN, insets.right + 12);
+  const { width: windowWidth } = useWindowDimensions();
+  const { left: sideLeft, right: sideRight } = floatingTabsHorizontalInsets(windowWidth, insets.left, insets.right);
 
   return (
     <FloatingTabsVisibilityContext value={visibility}>

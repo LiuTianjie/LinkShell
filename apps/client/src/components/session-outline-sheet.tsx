@@ -1,5 +1,5 @@
 import type { TimelineItem } from "@linkshell/client-core";
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { FlatList, Modal, Platform, Pressable, StyleSheet, View } from "react-native";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -25,13 +25,19 @@ const CATEGORY_META: Record<SessionOutlineEntry["category"], { icon: Pick<IconPr
   errors: { icon: { sf: "exclamationmark.triangle.fill", md: "error" }, tint: "danger" },
 };
 
-export function SessionOutlineSheet({ visible, items, onClose, onSelectIndex }: SessionOutlineSheetProps) {
-  const { t } = useLocale();
-  const insets = useSafeAreaInsets();
-  const [filter, setFilter] = useState<OutlineCategory>("all");
-  const [query, setQuery] = useState("");
+const EMPTY_OUTLINE: SessionOutlineEntry[] = [];
 
-  const entries = useMemo(() => extractSessionOutline(items, filter, query), [items, filter, query]);
+export const SessionOutlineSheet = memo(
+  function SessionOutlineSheet({ visible, items, onClose, onSelectIndex }: SessionOutlineSheetProps) {
+    const { t } = useLocale();
+    const insets = useSafeAreaInsets();
+    const [filter, setFilter] = useState<OutlineCategory>("all");
+    const [query, setQuery] = useState("");
+
+    const entries = useMemo(
+      () => (visible ? extractSessionOutline(items, filter, query) : EMPTY_OUTLINE),
+      [visible, items, filter, query],
+    );
 
   const filters: { key: OutlineCategory; label: string }[] = [
     { key: "all", label: t("session.outlineAll") },
@@ -188,4 +194,10 @@ export function SessionOutlineSheet({ visible, items, onClose, onSelectIndex }: 
       </KeyboardAvoidingView>
     </Modal>
   );
-}
+},
+  // While hidden, ignore streaming `items` updates completely so `extractSessionOutline` never runs in the background.
+  (prev, next) =>
+    prev.visible === next.visible &&
+    (!next.visible ||
+      (prev.items === next.items && prev.onClose === next.onClose && prev.onSelectIndex === next.onSelectIndex)),
+);

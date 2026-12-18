@@ -8,7 +8,7 @@ export default function ComputerStack() {
   const screenOptions = useMemo(() => largeTitleHeader(scheme), [scheme]);
   return (
     <Stack screenOptions={screenOptions}>
-      <Stack.Screen name="index" options={{ title: "", headerLargeTitleEnabled: false, headerShown: Platform.OS === "ios" }} />
+      <Stack.Screen name="index" options={{ title: "", headerLargeTitleEnabled: false, headerShown: Platform.OS === "ios" && !Platform.isPad }} />
     </Stack>
   );
 }

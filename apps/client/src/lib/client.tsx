@@ -167,6 +167,7 @@ function createConnection(computer: Computer): Connection {
   const store = createClientStore(link, {
     newId: randomUUID,
     lazyImages: true,
+    streamCoalesceMs: 50,
     sessionPreferences,
     ...(computer.key !== NO_COMPUTER_KEY
       ? { outboxStorage, outboxKey: computer.key, snapshotStorage, snapshotKey: computer.key }

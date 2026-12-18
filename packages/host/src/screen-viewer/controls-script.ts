@@ -1343,28 +1343,44 @@ function wake() {
   armControlsIdle();
 }
 
-let toastTimer = 0;
-function hint(text, ms) {
+var toastTimer = 0;
+var stickyHintKind = "";
+function clearHint(kind) {
+  if (kind && stickyHintKind !== kind) return;
+  stickyHintKind = "";
+  clearTimeout(toastTimer);
+  toast.classList.remove("on");
+}
+function hint(text, ms, kind = "") {
   toast.textContent = text;
   toast.classList.add("on");
+  stickyHintKind = ms === 0 ? kind : "";
   clearTimeout(toastTimer);
-  if (ms !== 0) toastTimer = setTimeout(() => toast.classList.remove("on"), ms || 4200);
+  if (ms !== 0) {
+    toastTimer = setTimeout(() => {
+      stickyHintKind = "";
+      toast.classList.remove("on");
+    }, ms || 4200);
+  }
 }
 
 /** Says why a controlling mode is not controlling, or how it works once it is. */
 function explain(was) {
-  if (!session.active()) return;
-  if (!session.canInput()) return hint(L().adjusting, 0);
-  if (!control.known) return hint(L().preparingControl, 0);
+  if (!session.active()) return clearHint();
+  if (!session.canInput()) return hint(L().adjusting, 0, "adjusting");
+  clearHint("adjusting");
+  if (!control.known) return hint(L().preparingControl, 0, "control");
+  clearHint("control");
   if (!control.available) return hint(control.reason || L().controlUnavailable);
   if (!control.trusted) {
     // The system's own dialog, on the computer, once.
     if (!control.prompted) { control.prompted = true; send({ t: "prompt" }); }
     const who = control.app ? "「" + control.app + "」" : "LinkShell";
-    if (lang === "en") return hint("Remote control is not yet allowed on the computer. Open System Settings › Privacy & Security › Accessibility and enable " + (control.app || "LinkShell") + ", or run linkshell screen on the Mac.", 0);
-    if (lang === "ja") return hint("PC でリモート操作がまだ許可されていません。「システム設定 › プライバシーとセキュリティ › アクセシビリティ」で " + (control.app || "LinkShell") + " をオンにするか、PC で linkshell screen を実行してください。", 0);
-    return hint("电脑还没有允许被控制。电脑上已经打开「系统设置 › 隐私与安全性 › 辅助功能」，把" + who + "的开关打开，这里会自动继续；人不在电脑旁，回去后运行 linkshell screen 即可。", 0);
+    if (lang === "en") return hint("Remote control is not yet allowed on the computer. Open System Settings › Privacy & Security › Accessibility and enable " + (control.app || "LinkShell") + ", or run linkshell screen on the Mac.", 0, "permission");
+    if (lang === "ja") return hint("PC でリモート操作がまだ許可されていません。「システム設定 › プライバシーとセキュリティ › アクセシビリティ」で " + (control.app || "LinkShell") + " をオンにするか、PC で linkshell screen を実行してください。", 0, "permission");
+    return hint("电脑还没有允许被控制。电脑上已经打开「系统设置 › 隐私与安全性 › 辅助功能」，把" + who + "的开关打开，这里会自动继续；人不在电脑旁，回去后运行 linkshell screen 即可。", 0, "permission");
   }
+  clearHint("permission");
   if (!was) hint(HINTS[mode]);
 }
 
