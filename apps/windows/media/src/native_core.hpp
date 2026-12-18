@@ -992,14 +992,14 @@ inline constexpr uint8_t kDecodeOk = 1;
 inline constexpr uint8_t kDecodeSoftDiscontinuity = 2;
 
 // Bounded FIFO queue between the Rust UDP I/O thread and the dedicated D3D11VA decode thread.
-// Absorbs 3-16 frame Wi-Fi `take_ready()` bursts cleanly (capacity = 24, age cap = 150 ms) with
+// Absorbs 3-16 frame Wi-Fi `take_ready()` bursts cleanly (capacity = 24, age cap = 400 ms) with
 // zero shed-induced IDR loops, while letting incoming independent KEY/LTR-refresh frames supersede
 // stale backlog immediately and never evicting an unread front KEY/LTR frame.
 template <typename T>
 class VideoDecodeQueue {
  public:
   static constexpr size_t kMaxPendingFrames = 24;
-  static constexpr int64_t kMaxQueueAgeUs = 150'000;  // 150 ms
+  static constexpr int64_t kMaxQueueAgeUs = 400'000;  // 400 ms
 
   struct Entry {
     T value{};
@@ -1013,7 +1013,7 @@ class VideoDecodeQueue {
   size_t Size() const noexcept { return queue_.size(); }
 
   // Enqueues a frame on the UDP I/O thread. Returns true when stale delta frames were shed due
-  // to overflow (>24 frames) or age (>150 ms), signaling a soft discontinuity.
+  // to overflow (>24 frames) or age (>400 ms), signaling a soft discontinuity.
   bool Enqueue(T value, bool independent, int64_t now_us) {
     Entry entry{std::move(value), independent, now_us, false};
     if (independent) {
@@ -1027,7 +1027,7 @@ class VideoDecodeQueue {
     if (!queue_.empty() && !front_independent &&
         now_us >= queue_.front().enqueued_us &&
         (now_us - queue_.front().enqueued_us) > kMaxQueueAgeUs) {
-      // Queue stalled past 150 ms on deltas: shed stale backlog and request LTR-preserving recovery.
+      // Queue stalled past 400 ms on deltas: shed stale backlog and request LTR-preserving recovery.
       queue_.clear();
       entry.dropped_prior_delta = true;
       queue_.push_back(std::move(entry));

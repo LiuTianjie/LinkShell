@@ -203,6 +203,11 @@ try {
   <key>LSMinimumSystemVersion</key><string>${MINIMUM_SYSTEM}</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>LinkShell 需要访问本地网络，以发现局域网内的电脑并建立超低延迟的直连远程桌面与终端通道。</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_linkshell._tcp</string>
+  </array>
   <key>NSAppTransportSecurity</key>
   <dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict>

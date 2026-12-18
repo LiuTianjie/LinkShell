@@ -1061,7 +1061,7 @@ internal class ScreenConnectionAndroid private constructor(
       turnServersJson = if (hasTurn) configuredTurnServersJson else null,
       turnMaxKbps = if (hasTurn) configuredRelayKbps else 0,
       handshakeTimeoutMs = if (hasTurn) HANDSHAKE_TIMEOUT_TURN_MS else HANDSHAKE_TIMEOUT_DIRECT_MS,
-      frameDeadlineMs = 150,
+      frameDeadlineMs = 400,
       supportsHevc = NativeVideoDecoderAndroid.hasHardwareHevcDecoder(),
       // Android hardware MediaCodec decoders are 4:2:0; advertise false so sender selects crisp hardware 4:2:0.
       supportsYuv444 = false,

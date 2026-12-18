@@ -37,7 +37,71 @@ import {
   type ScreenFailureReason,
 } from "../../core/screen-client";
 import { openWebSocket } from "../../core/transport";
-import type { ScreenDisplayInfo, SharedStageProps } from "./stage-types";
+import type { RemoteTelemetrySnapshot, ScreenDisplayInfo, SharedStageProps } from "./stage-types";
+
+function sameStructuralNativeStatus(
+  a: NativeScreenStatus,
+  b: NativeScreenStatus,
+): boolean {
+  return (
+    a.live === b.live &&
+    a.control === b.control &&
+    a.controlRequested === b.controlRequested &&
+    a.controlError === b.controlError &&
+    a.audioAvailable === b.audioAvailable &&
+    a.audioMuted === b.audioMuted &&
+    a.renderer === b.renderer &&
+    a.transport === b.transport &&
+    a.hardware === b.hardware &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.codec === b.codec &&
+    a.chroma === b.chroma &&
+    a.path === b.path &&
+    a.relayed === b.relayed &&
+    a.displayFps === b.displayFps &&
+    a.pacing === b.pacing
+  );
+}
+
+function stripFastTelemetry(status: NativeScreenStatus): NativeScreenStatus {
+  const {
+    fps: _fps,
+    bitrateMbps: _bitrateMbps,
+    rttMs: _rttMs,
+    fecRecovered: _fecRecovered,
+    ltrRecoveries: _ltrRecoveries,
+    ...structural
+  } = status;
+  return structural;
+}
+
+function buildNativeTelemetrySnapshot(
+  status: NativeScreenStatus,
+  codecChoice: SharedStageProps["codecChoice"],
+  displayFps: number | undefined,
+): RemoteTelemetrySnapshot {
+  return {
+    engine: status.renderer === "DXGI" ? "dxgi" : "metal",
+    transport: status.transport,
+    path:
+      status.relayed === true && status.path !== "socket"
+        ? "relay"
+        : (status.path ??
+          (status.relayed === false ? "direct" : undefined)),
+    width: status.width,
+    height: status.height,
+    fps: status.fps,
+    codec: status.codec || (codecChoice === "auto" ? "HEVC" : "H.264"),
+    chroma: status.chroma,
+    bitrateMbps: status.bitrateMbps,
+    rttMs: status.rttMs,
+    hardware: status.hardware ?? true,
+    displayFps,
+    fecRecovered: status.fecRecovered,
+    ltrRecoveries: status.ltrRecoveries,
+  };
+}
 
 interface LiveNativeSession {
   apply(next: NativeScreenTarget): void;
@@ -103,6 +167,7 @@ export function NativeMetalStage({
   onExitFullScreen,
   onHudAction,
   onStatusChange,
+  onTelemetryChange,
   onFallback,
 }: SharedStageProps): JSX.Element {
   const hasOverlay = useHasOpenOverlay();
@@ -122,6 +187,9 @@ export function NativeMetalStage({
   );
   const [displays, setDisplays] = useState<ScreenDisplayInfo[]>([]);
   const [nativeStatus, setNativeStatus] = useState<NativeScreenStatus>({});
+  const latestTelemetryRef = useRef<RemoteTelemetrySnapshot>(
+    buildNativeTelemetrySnapshot({}, codecChoice, displayFps),
+  );
   const [error, setError] = useState<string | undefined>(undefined);
   const [failureCode, setFailureCode] = useState<ScreenFailureCode | undefined>(undefined);
 
@@ -161,7 +229,10 @@ export function NativeMetalStage({
     onDisplayChange,
     onExitFullScreen,
     onHudAction,
+    onTelemetryChange,
     onFallback,
+    codecChoice,
+    displayFps,
     autoWidth: widthChoice === "auto",
     hasOverlay,
     fullscreen,
@@ -171,7 +242,10 @@ export function NativeMetalStage({
     onDisplayChange,
     onExitFullScreen,
     onHudAction,
+    onTelemetryChange,
     onFallback,
+    codecChoice,
+    displayFps,
     autoWidth: widthChoice === "auto",
     hasOverlay,
     fullscreen,
@@ -320,6 +394,8 @@ export function NativeMetalStage({
     lastLayoutJsonRef.current = "";
 
     let alive = true;
+    let wasLive = false;
+    let liveStatus: NativeScreenStatus = {};
     let socket: Awaited<ReturnType<typeof openWebSocket>> | undefined;
     let socketOpen = false;
     const outgoing: string[] = [];
@@ -355,12 +431,20 @@ export function NativeMetalStage({
     let appliedTarget: NativeScreenTarget = { ...startTarget, paused: false };
 
     setNativeStatus({});
+    const initialTelemetry = buildNativeTelemetrySnapshot(
+      {},
+      callbacksRef.current.codecChoice,
+      callbacksRef.current.displayFps,
+    );
+    latestTelemetryRef.current = initialTelemetry;
+    callbacksRef.current.onTelemetryChange?.(initialTelemetry);
     setError(undefined);
     setFailureCode(undefined);
 
     const teardown = () => {
       if (!alive) return;
       alive = false;
+      wasLive = false;
       clearTimeout(connectTimer);
       clearTimeout(earnedTimer);
       clearTimeout(capabilitiesTimer);
@@ -383,7 +467,15 @@ export function NativeMetalStage({
       const failure = toScreenFailureReason(reason);
       const message = failure.message;
       teardown();
+      liveStatus = {};
       setNativeStatus({});
+      const clearedTelemetry = buildNativeTelemetrySnapshot(
+        {},
+        callbacksRef.current.codecChoice,
+        callbacksRef.current.displayFps,
+      );
+      latestTelemetryRef.current = clearedTelemetry;
+      callbacksRef.current.onTelemetryChange?.(clearedTelemetry);
       const policy = evaluateNativeScreenFailure(failure, {
         paused: desiredTargetRef.current.paused,
         retries: retriesRef.current,
@@ -486,11 +578,16 @@ export function NativeMetalStage({
     let remoteRelayed = false;
     let lastLocalPath: NativeScreenStatus["path"];
 
-    const applyCombinedPath = (nextPatch?: Partial<NativeScreenStatus>) => {
-      // Asymmetric TURN: keep "relay" active whenever either peer reports relaying through coturn.
-      const effectiveRelayed = localRelayed || remoteRelayed;
-      setNativeStatus((prev) => {
-        const merged: NativeScreenStatus = nextPatch ? { ...prev, ...nextPatch } : { ...prev };
+    const commitStatusUpdate = (
+      nextPatch?: Partial<NativeScreenStatus>,
+      recomputeRelay = false,
+    ) => {
+      const merged: NativeScreenStatus = nextPatch
+        ? { ...liveStatus, ...nextPatch }
+        : { ...liveStatus };
+      if (recomputeRelay) {
+        // Asymmetric TURN: keep "relay" active whenever either peer reports relaying through coturn.
+        const effectiveRelayed = localRelayed || remoteRelayed;
         merged.relayed = effectiveRelayed;
         if (effectiveRelayed) {
           merged.path = "relay";
@@ -500,8 +597,27 @@ export function NativeMetalStage({
           merged.path =
             lastLocalPath && lastLocalPath !== "relay" ? lastLocalPath : "direct";
         }
-        return merged;
-      });
+      }
+      liveStatus = merged;
+      // Push 1 Hz numeric telemetry directly without forcing React to re-render NativeMetalStage
+      // or RemoteScreenWorkspace on every stats tick.
+      const snapshot = buildNativeTelemetrySnapshot(
+        merged,
+        callbacksRef.current.codecChoice,
+        typeof merged.displayFps === "number" && merged.displayFps > 0
+          ? merged.displayFps
+          : callbacksRef.current.displayFps,
+      );
+      latestTelemetryRef.current = snapshot;
+      callbacksRef.current.onTelemetryChange?.(snapshot);
+      const structural = stripFastTelemetry(merged);
+      setNativeStatus((prev) =>
+        sameStructuralNativeStatus(prev, structural) ? prev : structural,
+      );
+    };
+
+    const applyCombinedPath = (nextPatch?: Partial<NativeScreenStatus>) => {
+      commitStatusUpdate(nextPatch, true);
     };
 
     const onNativeEvent = (event: Event) => {
@@ -557,18 +673,26 @@ export function NativeMetalStage({
         ) {
           applyCombinedPath(next);
         } else {
-          setNativeStatus((prev) => ({ ...prev, ...next }));
+          commitStatusUpdate(next, false);
         }
-        if (next.live) {
-          clearTimeout(connectTimer);
-          setRetrying(false);
-          clearTimeout(earnedTimer);
-          earnedTimer = setTimeout(() => {
-            retriesRef.current = 0;
-          }, RETRIES_EARNED_MS);
-          if (callbacksRef.current.controlWanted) {
-            postNativeScreen(id, "control", { enabled: true });
+        // Edge-trigger `live`: NativeDirectReceiver emits `live: true` on every 1 Hz stats tick.
+        // Re-running this block at 1 Hz would prevent `earnedTimer` from ever firing and spam
+        // AppKit `"control"` IPC (forcing fullscreen NSVisualEffectView relayouts every 1.000s).
+        if (next.live === true) {
+          if (!wasLive) {
+            wasLive = true;
+            clearTimeout(connectTimer);
+            setRetrying(false);
+            clearTimeout(earnedTimer);
+            earnedTimer = setTimeout(() => {
+              retriesRef.current = 0;
+            }, RETRIES_EARNED_MS);
+            if (callbacksRef.current.controlWanted) {
+              postNativeScreen(id, "control", { enabled: true });
+            }
           }
+        } else if (next.live === false) {
+          wasLive = false;
         }
       }
     };
@@ -841,24 +965,13 @@ export function NativeMetalStage({
       idle: failureCode === "idle_timeout" || error === SCREEN_IDLE,
       error: error ?? nativeStatus.controlError,
       telemetry: {
-        engine: nativeStatus.renderer === "DXGI" ? "dxgi" : "metal",
-        transport: nativeStatus.transport,
-        path:
-          nativeStatus.relayed === true && nativeStatus.path !== "socket"
-            ? "relay"
-            : (nativeStatus.path ??
-              (nativeStatus.relayed === false ? "direct" : undefined)),
-        width: nativeStatus.width,
-        height: nativeStatus.height,
-        fps: nativeStatus.fps,
-        codec: nativeStatus.codec || (codecChoice === "auto" ? "HEVC" : "H.264"),
-        chroma: nativeStatus.chroma,
-        bitrateMbps: nativeStatus.bitrateMbps,
-        rttMs: nativeStatus.rttMs,
-        hardware: nativeStatus.hardware ?? true,
-        displayFps,
-        fecRecovered: nativeStatus.fecRecovered,
-        ltrRecoveries: nativeStatus.ltrRecoveries,
+        ...latestTelemetryRef.current,
+        ...buildNativeTelemetrySnapshot(nativeStatus, codecChoice, displayFps),
+        fps: latestTelemetryRef.current.fps,
+        bitrateMbps: latestTelemetryRef.current.bitrateMbps,
+        rttMs: latestTelemetryRef.current.rttMs,
+        fecRecovered: latestTelemetryRef.current.fecRecovered,
+        ltrRecoveries: latestTelemetryRef.current.ltrRecoveries,
       },
     });
   }, [

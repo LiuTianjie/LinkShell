@@ -587,12 +587,12 @@ struct NativePathRelayTracker {
 }
 
 /// Bounded single-consumer decode mailbox matching macOS `NativeDirectReceiver`: absorbs Wi-Fi
-/// aggregation / `take_ready()` bursts (up to 24 frames / 150 ms) with zero recovery while shedding
+/// aggregation / `take_ready()` bursts (up to 24 frames / 400 ms) with zero recovery while shedding
 /// genuinely backed-up delta queues via LTR-preserving soft discontinuity (`decode_ok = 2`), and
 /// never discards an unread front KEY/LTR anchor when deltas overflow behind it.
 struct NativeDecodeMailbox<Payload> {
   static var maxPendingFrames: Int { 24 }
-  static var maxPendingAgeSeconds: Double { 0.150 }
+  static var maxPendingAgeSeconds: Double { 0.400 }
 
   struct Entry {
     let meta: NativeFrameMeta

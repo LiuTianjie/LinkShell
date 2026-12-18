@@ -717,7 +717,7 @@ final class ScreenConnection {
     cfg.bindAddr = "0.0.0.0:0"
     cfg.advertisedIPs = localIPs
     cfg.handshakeTimeoutMs = iceConfig.recommendedHandshakeTimeoutMs
-    cfg.frameDeadlineMs = 150
+    cfg.frameDeadlineMs = 400
     cfg.supportsHevc = NativeVideoDecoderIOS.supportsHardwareHevc
     cfg.supportsYuv444 = NativeVideoDecoderIOS.supportsHardware444
     cfg.supportsLtr = true

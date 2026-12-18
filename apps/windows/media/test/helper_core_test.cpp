@@ -375,7 +375,7 @@ int main() {
     assert(!lf.current_floor().has_value());
   }
 
-  // 14. Receiver VideoDecodeQueue (24-slot Wi-Fi burst drain, KEY/LTR superseding, 150ms age cap, soft status codes).
+  // 14. Receiver VideoDecodeQueue (24-slot Wi-Fi burst drain, KEY/LTR superseding, 400ms age cap, soft status codes).
   {
     static_assert(VideoDecodeQueue<uint32_t>::kMaxPendingFrames == 24);
     static_assert(kDecodeError == 0 && kDecodeOk == 1 && kDecodeSoftDiscontinuity == 2);
@@ -422,12 +422,15 @@ int main() {
     assert(q.Pop(3'026'000, &tail_delta));
     assert(tail_delta.value == 324 && !tail_delta.independent && tail_delta.dropped_prior_delta);
 
-    // Delta-only queue stalled beyond 150 ms sheds cleanly to latest with soft discontinuity.
+    // 300 ms Wi-Fi pause must NOT trip the 400 ms age guard; > 400 ms sheds cleanly to latest with soft discontinuity.
     assert(!q.Enqueue(400, false, 4'000'000));
     assert(!q.Enqueue(401, false, 4'016'000));
     assert(!q.Enqueue(402, false, 4'032'000));
+    VideoDecodeQueue<uint32_t>::Entry within_pause{};
+    assert(q.Pop(4'300'000, &within_pause));  // 300 ms <= 400 ms age guard
+    assert(within_pause.value == 400 && !within_pause.dropped_prior_delta);
     VideoDecodeQueue<uint32_t>::Entry aged{};
-    assert(q.Pop(4'200'000, &aged));  // 200 ms > 150 ms age guard
+    assert(q.Pop(4'460'000, &aged));  // 444 ms > 400 ms age guard
     assert(aged.value == 402 && aged.dropped_prior_delta);
     assert(q.Empty());
   }

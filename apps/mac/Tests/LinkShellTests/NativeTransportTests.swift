@@ -1518,4 +1518,78 @@ final class NativeTransportTests: XCTestCase {
     }
     return buffer
   }
+
+  func testNativeFpsPolicyStepsDownOnEncodeSaturationVtDropsAndRecoversWithHeadroom() {
+    var policy = NativeFpsPolicy()
+    policy.configure(ceilingFps: 120)
+
+    // 1. 1440p@120fps on M4 hardware (~9.5 ms > 8.33 ms budget) with bpDrops -> steps 120 -> 90 after 1.2s
+    //    (encodeSamples reaches 6 at i=5 / t=10.5, so 1.2s hold completes at t >= 11.7).
+    var bp = 0
+    for i in 0..<17 {
+      policy.recordEncodeDurationMs(9.5)
+      bp += 2
+      let step = policy.evaluate(
+        width: 2560, height: 1440, targetBitrateBps: 30_000_000,
+        bpDrops: bp, vtDrops: 0, now: 10.0 + Double(i) * 0.1
+      )
+      XCTAssertNil(step, "Must hold overload for 1.2s before stepping down (t=\(10.0 + Double(i) * 0.1))")
+    }
+    let to90 = policy.evaluate(
+      width: 2560, height: 1440, targetBitrateBps: 30_000_000,
+      bpDrops: bp + 2, vtDrops: 0, now: 11.8
+    )
+    XCTAssertEqual(to90, 90)
+    XCTAssertEqual(policy.currentFps, 90)
+
+    // 2. Sudden VT LLRC drops + low bitrate (< 10 Mbps at 1440p) -> steps immediately to 60 fps.
+    let to60 = policy.evaluate(
+      width: 2560, height: 1440, targetBitrateBps: 5_000_000,
+      bpDrops: bp + 2, vtDrops: 3, now: 13.5
+    )
+    XCTAssertEqual(to60, 60)
+    XCTAssertEqual(policy.currentFps, 60)
+
+    // 3. M4-class 1440p encode (~9.3 ms, within 0.85 * 11.11 ms = 9.44 ms) recovers 60 -> 90 fps
+    //    after >=5s clean headroom WITHOUT flapping up to 120 fps (needs <= 6.25 ms).
+    for _ in 0..<20 { policy.recordEncodeDurationMs(9.3) }
+    XCTAssertNil(policy.evaluate(
+      width: 2560, height: 1440, targetBitrateBps: 25_000_000,
+      bpDrops: bp + 2, vtDrops: 3, now: 15.0
+    ))
+    XCTAssertNil(policy.evaluate(
+      width: 2560, height: 1440, targetBitrateBps: 25_000_000,
+      bpDrops: bp + 2, vtDrops: 3, now: 19.5
+    ), "Must wait full 5s clean headroom before stepping back up")
+    XCTAssertEqual(policy.evaluate(
+      width: 2560, height: 1440, targetBitrateBps: 25_000_000,
+      bpDrops: bp + 2, vtDrops: 3, now: 20.1
+    ), 90)
+    // Staying at 9.3 ms must NOT flap up to 120 fps even after 10s!
+    XCTAssertNil(policy.evaluate(
+      width: 2560, height: 1440, targetBitrateBps: 25_000_000,
+      bpDrops: bp + 2, vtDrops: 3, now: 30.5
+    ))
+
+    // 4. Faster 5.0 ms encode recovers all the way to 120 fps after >=5s clean headroom.
+    for _ in 0..<20 { policy.recordEncodeDurationMs(5.0) }
+    XCTAssertNil(policy.evaluate(
+      width: 2560, height: 1440, targetBitrateBps: 25_000_000,
+      bpDrops: bp + 2, vtDrops: 3, now: 31.0
+    ))
+    XCTAssertEqual(policy.evaluate(
+      width: 2560, height: 1440, targetBitrateBps: 25_000_000,
+      bpDrops: bp + 2, vtDrops: 3, now: 36.2
+    ), 120)
+
+    // 5. 60 fps ceiling stays pinned at 60 fps (never drops below 60).
+    var policy60 = NativeFpsPolicy()
+    policy60.configure(ceilingFps: 60)
+    for _ in 0..<10 { policy60.recordEncodeDurationMs(18.0) }
+    XCTAssertNil(policy60.evaluate(
+      width: 2560, height: 1440, targetBitrateBps: 2_000_000,
+      bpDrops: 50, vtDrops: 10, now: 30.0
+    ))
+    XCTAssertEqual(policy60.currentFps, 60)
+  }
 }

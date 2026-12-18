@@ -274,7 +274,7 @@ unsafe fn parse_config(role: Role, cfg_ptr: *const LsTransportConfig) -> EngineC
             expected_peer_sign_public: None,
             cc: default_cc,
             handshake_timeout_ms: 2500,
-            frame_deadline_ms: 150,
+            frame_deadline_ms: 400,
             supports_hevc: true,
             supports_yuv444: false,
             supports_ltr: true,

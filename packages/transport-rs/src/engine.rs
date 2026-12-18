@@ -136,7 +136,7 @@ struct CachedFrameShards {
 const MAX_URGENT_NACK_SHARDS: usize = 96;
 const MAX_RETRANSMIT_CACHE_MIN_FRAMES: usize = 128;
 const MAX_RETRANSMIT_CACHE_HARD_FRAMES: usize = 256;
-const RETRANSMIT_CACHE_MIN_WINDOW_US: u64 = 600_000;
+const RETRANSMIT_CACHE_MIN_WINDOW_US: u64 = 900_000;
 
 const HELLO_FLAG_V2_EXT: u16 = 1 << 3;
 const PKT_FLAG_HANDSHAKE_CONFIRM: u16 = 1 << 14;
@@ -148,8 +148,13 @@ const DEFAULT_TURN_MAX_KBPS: u32 = 6_000;
 /// a 380ms head start before punching Tier 4 TURN relay so direct paths always win first.
 const TURN_PUNCH_HEADSTART_US: u64 = 380_000;
 const PATH_PROBE_INTERVAL_US: u64 = 3_000_000;
-const PATH_HOLD_US: u64 = 500_000;
-const PATH_HYSTERESIS_US: f64 = 3_000.0;
+const PATH_PROBE_BACKUP_ON_LAN_INTERVAL_US: u64 = 10_000_000;
+const PATH_HOLD_US: u64 = 3_000_000;
+const PATH_HOLD_MAX_US: u64 = 30_000_000;
+const PATH_HYSTERESIS_US: f64 = 5_000.0;
+const PATH_RTT_WINDOW_US: u64 = 15_000_000;
+const PATH_STANDBY_FRESH_RTT_US: u64 = 5_000_000;
+const PATH_SUSTAINED_SLOW_US: u64 = 3_000_000;
 const PATH_STALE_FAILOVER_US: u64 = 2_500_000;
 const PATH_ALIVE_WINDOW_US: u64 = 4_500_000;
 
@@ -296,30 +301,89 @@ pub(crate) struct PathEntry {
     pub remote_relayed: bool,
     pub is_predicted: bool,
     pub is_private_lan: bool,
+    pub is_same_lan_v6: bool,
     pub is_tailscale: bool,
     pub srtt_us: f64,
     pub min_rtt_us: f64,
+    pub rtt_window: VecDeque<(u64, f64)>,
+    pub last_rtt_us: u64,
+    pub slow_since_us: u64,
+    pub consecutive_high_rtt: u8,
     pub loss_ewma: f32,
     pub last_rx_us: u64,
     pub last_probe_tx_us: u64,
 }
 
 impl PathEntry {
-    fn new(addr: SocketAddr, via_turn: bool, remote_relayed: bool, is_predicted: bool) -> Self {
+    fn new(
+        addr: SocketAddr,
+        via_turn: bool,
+        remote_relayed: bool,
+        is_predicted: bool,
+        same_lan_v6: bool,
+    ) -> Self {
         let norm = normalize_addr(addr);
-        let (is_private_lan, is_tailscale) = classify_peer_addr(norm);
+        let (base_private_lan, is_tailscale) = classify_peer_addr(norm);
+        let is_same_lan_v6 = same_lan_v6 && !is_tailscale && !via_turn && !remote_relayed;
+        let is_private_lan = base_private_lan || is_same_lan_v6;
         Self {
             addr: norm,
             via_turn,
             remote_relayed,
             is_predicted,
             is_private_lan,
+            is_same_lan_v6,
             is_tailscale,
             srtt_us: 0.0,
             min_rtt_us: f64::MAX,
+            rtt_window: VecDeque::with_capacity(32),
+            last_rtt_us: 0,
+            slow_since_us: 0,
+            consecutive_high_rtt: 0,
             loss_ewma: 0.0,
             last_rx_us: 0,
             last_probe_tx_us: 0,
+        }
+    }
+
+    fn record_rtt(&mut self, rtt_us: u64, now_us: u64) {
+        let rtt = (rtt_us as f64).clamp(50.0, 5_000_000.0);
+        self.last_rx_us = now_us.max(1);
+        self.last_rtt_us = now_us.max(1);
+        self.is_predicted = false;
+        self.rtt_window.push_back((now_us, rtt));
+        while self.rtt_window.len() > 1 {
+            if let Some(&(ts, _)) = self.rtt_window.front() {
+                if now_us.saturating_sub(ts) > PATH_RTT_WINDOW_US {
+                    self.rtt_window.pop_front();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        self.min_rtt_us = self
+            .rtt_window
+            .iter()
+            .map(|&(_, v)| v)
+            .fold(f64::MAX, f64::min);
+        if self.srtt_us <= 0.0 {
+            self.srtt_us = rtt;
+        } else {
+            self.srtt_us = self.srtt_us * 0.875 + rtt * 0.125;
+        }
+        let slow_thresh = self.min_rtt_us * 2.0 + 40_000.0;
+        // Require the actual sample `rtt` itself to exceed `slow_thresh` so clean 14ms samples
+        // between 512-TU Wi-Fi radio pauses always reset `consecutive_high_rtt` immediately!
+        if rtt > slow_thresh {
+            self.consecutive_high_rtt = self.consecutive_high_rtt.saturating_add(1);
+            if self.slow_since_us == 0 {
+                self.slow_since_us = now_us.max(1);
+            }
+        } else {
+            self.consecutive_high_rtt = 0;
+            self.slow_since_us = 0;
         }
     }
 
@@ -345,9 +409,9 @@ impl PathEntry {
     }
 
     /// Priority tier (lower is better):
-    /// 0 = healthy RFC1918/local LAN (<35ms min RTT, <100ms SRTT, <15% loss)
-    /// 1 = degraded private LAN
-    /// 2 = direct WAN (public IPv4, UPnP/PCP mapped, Dual-STUN predicted, Global IPv6 2000::/3)
+    /// 0 = healthy RFC1918/local/same-/64 IPv6 LAN (<35ms min RTT, <250ms SRTT, <15% loss)
+    /// 1 = degraded private/on-link LAN (never demoted to Tier 3 Tailscale while alive)
+    /// 2 = direct WAN (public IPv4, UPnP/PCP mapped, Dual-STUN predicted, cross-subnet Global IPv6)
     /// 3 = Tailscale CGNAT (100.64/10 or fd7a:115c:a1e0::/48)
     /// 4 = TURN Relay (local `via_turn` or remote relayed candidate)
     fn tier(&self) -> u8 {
@@ -355,7 +419,7 @@ impl PathEntry {
             4
         } else if self.is_private_lan {
             let rtt_ok = (!self.min_rtt_us.is_finite() || self.min_rtt_us < 35_000.0)
-                && (self.srtt_us <= 0.0 || self.srtt_us < 100_000.0);
+                && (self.srtt_us <= 0.0 || self.srtt_us < 250_000.0);
             if rtt_ok && self.loss_ewma < 0.15 {
                 0
             } else {
@@ -391,6 +455,9 @@ impl PathEntry {
             5_000.0
         } else if self.is_tailscale {
             2_000.0
+        } else if self.is_same_lan_v6 {
+            // Slight tiebreak preference for RFC1918 IPv4 over same-/64 IPv6 when both are Tier 0.
+            1_500.0
         } else {
             0.0
         };
@@ -406,9 +473,53 @@ pub(crate) struct PathTable {
     entries: Vec<PathEntry>,
     active: Option<PathKey>,
     active_switched_us: u64,
+    switch_backoff_level: u8,
+    local_v6_lan_prefixes: Vec<[u16; 4]>,
 }
 
 impl PathTable {
+    pub fn set_local_v6_lan_prefixes(&mut self, prefixes: Vec<[u16; 4]>) {
+        self.local_v6_lan_prefixes = prefixes;
+        let prefixes = &self.local_v6_lan_prefixes;
+        for e in &mut self.entries {
+            let same_lan_v6 = if !e.is_relayed() && !e.is_tailscale {
+                match normalize_addr(e.addr).ip() {
+                    IpAddr::V6(v6) if stun::is_global_unicast_ipv6(v6) => {
+                        let s = v6.segments();
+                        prefixes.contains(&[s[0], s[1], s[2], s[3]])
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            e.is_same_lan_v6 = same_lan_v6;
+            e.is_private_lan = classify_peer_addr(e.addr).0 || same_lan_v6;
+        }
+    }
+
+    pub fn clear_keeping_prefixes(&mut self) {
+        self.entries.clear();
+        self.active = None;
+        self.active_switched_us = 0;
+        self.switch_backoff_level = 0;
+    }
+
+    #[inline]
+    fn matches_local_v6_lan(&self, addr: SocketAddr) -> bool {
+        if self.local_v6_lan_prefixes.is_empty() {
+            return false;
+        }
+        match normalize_addr(addr).ip() {
+            IpAddr::V6(v6) if stun::is_global_unicast_ipv6(v6) => {
+                let s = v6.segments();
+                self.local_v6_lan_prefixes
+                    .contains(&[s[0], s[1], s[2], s[3]])
+            }
+            _ => false,
+        }
+    }
+
     #[cfg(test)]
     pub fn add_candidate(&mut self, addr: SocketAddr) {
         let _ = self.add_candidate_ex(addr, false, false, false);
@@ -434,11 +545,16 @@ impl PathTable {
             let mut upgraded_relayed = false;
             if remote_relayed && !existing.remote_relayed {
                 existing.remote_relayed = true;
+                existing.is_same_lan_v6 = false;
+                if !classify_peer_addr(existing.addr).0 {
+                    existing.is_private_lan = false;
+                }
                 upgraded_relayed = true;
             }
             return (false, upgraded_relayed);
         }
-        let cand = PathEntry::new(norm, via_turn, remote_relayed, is_predicted);
+        let same_lan_v6 = !via_turn && !remote_relayed && self.matches_local_v6_lan(norm);
+        let cand = PathEntry::new(norm, via_turn, remote_relayed, is_predicted, same_lan_v6);
         if self.entries.len() < MAX_PATHS {
             self.entries.push(cand);
         } else if !is_predicted {
@@ -465,11 +581,12 @@ impl PathTable {
             return (false, false);
         }
         // Keep highest-priority candidates first for handshake fanout order:
-        // LAN -> Direct WAN (IPv4/IPv6/UPnP) -> Predicted -> Tailscale -> TURN Relay.
+        // LAN (RFC1918 then same-/64 IPv6) -> Direct WAN (IPv4/IPv6/UPnP) -> Predicted -> Tailscale -> TURN Relay.
         self.entries.sort_by_key(|e| {
             (
                 e.is_relayed(),
                 !e.is_private_lan,
+                e.is_same_lan_v6,
                 e.is_tailscale,
                 e.is_predicted,
             )
@@ -511,7 +628,8 @@ impl PathTable {
         if let Some(idx) = self.entries.iter().position(|e| e.key() == norm_key) {
             return Some(idx);
         }
-        let entry = PathEntry::new(norm_key.addr, norm_key.via_turn, false, false);
+        let same_lan_v6 = !norm_key.via_turn && self.matches_local_v6_lan(norm_key.addr);
+        let entry = PathEntry::new(norm_key.addr, norm_key.via_turn, false, false, same_lan_v6);
         if self.entries.len() < MAX_PATHS {
             self.entries.push(entry);
             return Some(self.entries.len() - 1);
@@ -581,17 +699,18 @@ impl PathTable {
         let Some(idx) = self.upsert_idx(key, now_us) else {
             return None;
         };
-        let rtt = (rtt_us as f64).clamp(50.0, 5_000_000.0);
-        let e = &mut self.entries[idx];
-        e.last_rx_us = now_us.max(1);
-        e.is_predicted = false;
-        e.min_rtt_us = e.min_rtt_us.min(rtt);
-        if e.srtt_us <= 0.0 {
-            e.srtt_us = rtt;
-        } else {
-            e.srtt_us = e.srtt_us * 0.75 + rtt * 0.25;
-        }
+        self.entries[idx].record_rtt(rtt_us, now_us);
         self.select_best_key(now_us)
+    }
+
+    /// Updates active path RTT continuously from 15ms `PKT_FEEDBACK` samples so `PathTable`
+    /// never phase-locks onto 500ms `PKT_KEEPALIVE` samples landing on 512-TU Wi-Fi pauses.
+    pub fn update_active_rtt(&mut self, rtt_us: u64, now_us: u64) {
+        if let Some(active) = self.active {
+            if let Some(e) = self.entries.iter_mut().find(|e| e.key() == active) {
+                e.record_rtt(rtt_us, now_us);
+            }
+        }
     }
 
     pub fn update_active_loss(&mut self, loss: f32) {
@@ -602,31 +721,62 @@ impl PathTable {
         }
     }
 
-    /// Returns true if Tier 2 Direct WAN candidate `t2` is healthy enough to promote over
-    /// an already-verified Tier 3 Tailscale path `t3` (blocks overseas Clash/Surge proxy-STUN
-    /// exits like 440ms from hijacking a 37ms Tailscale path while letting 34ms domestic ISP
-    /// direct promote cleanly!).
+    /// Returns true if Tier 2 Direct WAN candidate `t2` is freshly measured and healthy enough
+    /// to promote over an already-verified Tier 3 Tailscale path `t3` (blocks overseas Clash/Surge
+    /// proxy-STUN exits like 440ms from hijacking a 37ms Tailscale path while letting 34ms domestic
+    /// ISP direct promote cleanly, and ignores transient jitter spikes on `t3`).
     #[inline]
-    fn tier2_can_promote_over_tier3(t2: &PathEntry, t3: &PathEntry) -> bool {
+    fn tier2_can_promote_over_tier3(t2: &PathEntry, t3: &PathEntry, now_us: u64) -> bool {
         let Some(cand_rtt) = t2.measured_rtt_us() else {
             // NEVER promote an unmeasured Tier 2 path over an active verified Tier 3 path!
             return false;
         };
+        if t2.last_rtt_us == 0
+            || now_us.saturating_sub(t2.last_rtt_us) >= PATH_STANDBY_FRESH_RTT_US
+        {
+            return false;
+        }
         match t3.measured_rtt_us() {
-            Some(active_rtt) => cand_rtt <= active_rtt * 1.35 + 30_000.0,
+            Some(active_rtt) => {
+                // Anchor against `t3`'s stable baseline so a 1-sample Wi-Fi blip on `t3`
+                // cannot pull a genuinely slower `t2` path into active state.
+                let t3_ref = if t3.min_rtt_us.is_finite() {
+                    active_rtt.min(t3.min_rtt_us * 1.5 + 10_000.0)
+                } else {
+                    active_rtt
+                };
+                cand_rtt <= t3_ref * 1.35 + 30_000.0
+            }
             None => true,
         }
     }
 
     /// Returns true if an active slow Tier 2 path (e.g. 440ms proxy exit) should be actively
-    /// demoted to a verified much-faster Tier 3 Tailscale path (`> 2x + 40ms` — leaves a wide
-    /// anti-flap dead-band vs the `1.35x + 30ms` promotion guard).
+    /// demoted to a freshly-probed much-faster Tier 3 Tailscale path.
+    /// NEVER demotes on a transient Wi-Fi radio pause: requires fresh standby `t3` RTT (<5s)
+    /// AND EITHER a structural baseline gap (`min_rtt > t3.min_rtt * 2 + 40ms`) OR sustained
+    /// multi-sample degradation over >= 3 seconds (`consecutive_high_rtt >= 6`).
     #[inline]
-    fn tier2_should_demote_to_tier3(t2: &PathEntry, t3: &PathEntry) -> bool {
+    fn tier2_should_demote_to_tier3(t2: &PathEntry, t3: &PathEntry, now_us: u64) -> bool {
+        if t3.last_rtt_us == 0
+            || now_us.saturating_sub(t3.last_rtt_us) >= PATH_STANDBY_FRESH_RTT_US
+        {
+            return false;
+        }
         let (Some(active_rtt), Some(t3_rtt)) = (t2.measured_rtt_us(), t3.measured_rtt_us()) else {
             return false;
         };
-        active_rtt > t3_rtt * 2.0 + 40_000.0
+        if active_rtt <= t3_rtt * 2.0 + 40_000.0 {
+            return false;
+        }
+        let structural_proxy = t2.min_rtt_us.is_finite()
+            && t3.min_rtt_us.is_finite()
+            && t2.min_rtt_us > t3.min_rtt_us * 2.0 + 40_000.0;
+        let sustained_degraded = t2.consecutive_high_rtt >= 6
+            && t2.slow_since_us > 0
+            && now_us.saturating_sub(t2.slow_since_us) >= PATH_SUSTAINED_SLOW_US;
+        let severe_loss_gap = t2.loss_ewma >= 0.15 && t3.loss_ewma < 0.05;
+        structural_proxy || sustained_degraded || severe_loss_gap
     }
 
     pub fn select_best_key(&mut self, now_us: u64) -> Option<PathKey> {
@@ -671,7 +821,9 @@ impl PathTable {
             (Some(i2), Some(i3)) => {
                 let e2 = &self.entries[i2];
                 let e3 = &self.entries[i3];
-                if e3.measured_rtt_us().is_some() && !Self::tier2_can_promote_over_tier3(e2, e3) {
+                if e3.measured_rtt_us().is_some()
+                    && !Self::tier2_can_promote_over_tier3(e2, e3, now_us)
+                {
                     Some(i3)
                 } else {
                     Some(i2)
@@ -687,6 +839,7 @@ impl PathTable {
             let chosen = self.entries[overall_best_idx].key();
             self.active = Some(chosen);
             self.active_switched_us = now_us;
+            self.switch_backoff_level = 0;
             return self.active;
         };
 
@@ -694,6 +847,7 @@ impl PathTable {
             let chosen = self.entries[overall_best_idx].key();
             self.active = Some(chosen);
             self.active_switched_us = now_us;
+            self.switch_backoff_level = 0;
             return self.active;
         };
 
@@ -711,9 +865,15 @@ impl PathTable {
         }
 
         let cur_tier = cur.tier();
-        let hold_elapsed = now_us.saturating_sub(self.active_switched_us) >= PATH_HOLD_US;
+        let since_switch_us = now_us.saturating_sub(self.active_switched_us);
+        if since_switch_us >= 15_000_000 {
+            self.switch_backoff_level = 0;
+        }
+        let effective_hold_us =
+            (PATH_HOLD_US << (self.switch_backoff_level.min(3) as u32)).min(PATH_HOLD_MAX_US);
+        let hold_elapsed = since_switch_us >= effective_hold_us;
 
-        // 1. Healthy RFC1918/local LAN (Tier 0) ALWAYS beats any non-Tier-0 path immediately!
+        // 1. Healthy RFC1918/local/same-/64 IPv6 LAN (Tier 0) ALWAYS beats any non-Tier-0 path immediately!
         if cur_tier > 0 {
             if let Some(i0) = best_t0 {
                 let k0 = self.entries[i0].key();
@@ -737,34 +897,37 @@ impl PathTable {
             }
         }
 
-        // 3. Degraded private LAN (Tier 1) still beats WAN/Tailscale (after hold) unless
-        //    already on Tier 0/1.
+        // 3. Degraded private/on-link LAN (Tier 1) still beats WAN/Tailscale (after hold) unless
+        //    already on Tier 0/1; Tier 0/1 LAN paths NEVER demote to Tier 3 Tailscale while alive!
         if cur_tier > 1 && hold_elapsed {
             if let Some(i1) = best_t1 {
                 let k1 = self.entries[i1].key();
                 if k1 != cur_key {
                     self.active = Some(k1);
                     self.active_switched_us = now_us;
+                    self.switch_backoff_level = self.switch_backoff_level.saturating_add(1).min(3);
                     return self.active;
                 }
             }
         }
 
-        // 4. RTT-aware Tier 2 Direct WAN <-> Tier 3 Tailscale transitions (anti-proxy-STUN hijack!):
+        // 4. RTT-aware Tier 2 Direct WAN <-> Tier 3 Tailscale transitions (anti-proxy-STUN hijack,
+        //    immune to 512-TU Wi-Fi pauses via 3s+ escalating hold & min_rtt/sustained guards):
         if cur_tier == 3 && hold_elapsed {
             if let Some(i2) = best_t2_measured {
                 let e2 = &self.entries[i2];
-                if Self::tier2_can_promote_over_tier3(e2, cur) {
+                if Self::tier2_can_promote_over_tier3(e2, cur, now_us) {
                     let k2 = e2.key();
                     self.active = Some(k2);
                     self.active_switched_us = now_us;
+                    self.switch_backoff_level = self.switch_backoff_level.saturating_add(1).min(3);
                     return self.active;
                 }
             }
         }
         if cur_tier == 2 && hold_elapsed {
             // 4a. First prefer a faster verified Tier 2 candidate (e.g. 34ms domestic ISP
-            //     replacing a 440ms proxy exit) with standard >= 3ms hysteresis.
+            //     replacing a 440ms proxy exit) with >= 5ms hysteresis.
             if let Some(i2) = best_t2_measured {
                 let e2 = &self.entries[i2];
                 if e2.key() != cur_key
@@ -773,25 +936,27 @@ impl PathTable {
                     let k2 = e2.key();
                     self.active = Some(k2);
                     self.active_switched_us = now_us;
+                    self.switch_backoff_level = self.switch_backoff_level.saturating_add(1).min(3);
                     return self.active;
                 }
             }
-            // 4b. Actively demote a slow Tier 2 path (e.g. 440ms overseas proxy exit) to a
-            //     verified much-faster Tier 3 Tailscale path (> 2x + 40ms with 500ms hold).
+            // 4b. Actively demote a structurally slow Tier 2 path (e.g. 440ms overseas proxy exit)
+            //     or >=3s sustained-degraded Tier 2 path to a freshly-probed Tier 3 Tailscale path.
             if let Some(i3) = best_t3_measured {
                 let e3 = &self.entries[i3];
-                if Self::tier2_should_demote_to_tier3(cur, e3) {
+                if Self::tier2_should_demote_to_tier3(cur, e3, now_us) {
                     let k3 = e3.key();
                     self.active = Some(k3);
                     self.active_switched_us = now_us;
+                    self.switch_backoff_level = self.switch_backoff_level.saturating_add(1).min(3);
                     return self.active;
                 }
             }
             return None;
         }
 
-        // 5. Same-tier optimization (Tier 0, 1, 3, 4): require >= 500ms hold AND measured RTT
-        //    strictly better by >= 3ms hysteresis. Never switch to an unmeasured candidate!
+        // 5. Same-tier optimization (Tier 0, 1, 3, 4): require >= 3s escalating hold AND measured RTT
+        //    strictly better by >= 5ms hysteresis. Never switch to an unmeasured candidate!
         let same_tier_best = match cur_tier {
             0 => best_t0,
             1 => best_t1,
@@ -809,19 +974,24 @@ impl PathTable {
                 let k = best.key();
                 self.active = Some(k);
                 self.active_switched_us = now_us;
+                self.switch_backoff_level = self.switch_backoff_level.saturating_add(1).min(3);
                 return self.active;
             }
         }
         None
     }
 
-    /// Returns non-active candidates due for periodic roaming probes (every 3 seconds).
+    /// Returns non-active candidates due for periodic roaming probes (every 3s; relaxed to 10s
+    /// for lower-tier backup paths when already on a fresh Tier 0 LAN path).
     /// Skips unresponded symmetric-NAT predicted guesses once connected, and skips probing
     /// Tier 4 TURN paths while a direct/LAN path is fresh (avoiding idle TURN bandwidth).
     pub fn take_due_probes_keys(&mut self, now_us: u64) -> Vec<PathKey> {
-        let active_non_relayed_fresh = self
-            .active_entry()
+        let active_entry = self.active_entry();
+        let active_non_relayed_fresh = active_entry
             .map(|e| !e.is_relayed() && e.is_fresh(now_us))
+            .unwrap_or(false);
+        let active_tier0_fresh = active_entry
+            .map(|e| e.tier() == 0 && e.is_fresh(now_us))
             .unwrap_or(false);
         let mut out = Vec::new();
         for e in &mut self.entries {
@@ -834,9 +1004,12 @@ impl PathTable {
             if active_non_relayed_fresh && e.is_relayed() {
                 continue;
             }
-            if e.last_probe_tx_us == 0
-                || now_us.saturating_sub(e.last_probe_tx_us) >= PATH_PROBE_INTERVAL_US
-            {
+            let interval = if active_tier0_fresh && e.tier() > 0 {
+                PATH_PROBE_BACKUP_ON_LAN_INTERVAL_US
+            } else {
+                PATH_PROBE_INTERVAL_US
+            };
+            if e.last_probe_tx_us == 0 || now_us.saturating_sub(e.last_probe_tx_us) >= interval {
                 e.last_probe_tx_us = now_us.max(1);
                 out.push(e.key());
             }
@@ -1018,6 +1191,9 @@ struct SharedState {
     remote_box_pub: Option<[u8; 32]>,
     remote_eph_pub: Option<[u8; 32]>,
     paths: PathTable,
+    /// Last `(active_key, is_lan, is_relayed)` delivered via `on_state_changed(Connected, ...)`.
+    /// Prevents duplicate `Connected` callbacks on unchanged peer/path state.
+    last_notified_connected: Option<(Option<PathKey>, bool, bool)>,
     cipher: Option<PacketCipher>,
     handshake_started_us: u64,
     handshake_timeout_us: u64,
@@ -1069,6 +1245,7 @@ struct SharedState {
     recv_rate_bps: f64,
     last_rate_acked_bytes: u64,
     last_rate_sample_us: u64,
+    rx_jitter_samples: VecDeque<(u64, u64)>,
     rx_loss: RxLossTracker,
 
     // Compact binary input state
@@ -1104,6 +1281,60 @@ struct SharedState {
 impl SharedState {
     fn now_us(&self) -> u64 {
         self.origin.elapsed().as_micros() as u64
+    }
+
+    fn is_active_relayed(&self) -> bool {
+        self.paths
+            .active_entry()
+            .map(|e| e.is_relayed())
+            .unwrap_or(false)
+    }
+
+    /// Emits `Some((Connected, rtt_us, is_lan))` ONLY when `(active_key, is_lan, is_relayed)`
+    /// differs from the last delivered `Connected` notification — guaranteeing zero duplicate
+    /// callbacks on the same peer across `PKT_FEEDBACK`, `PKT_KEEPALIVE`, and `PKT_HELLO_ACK`.
+    fn emit_connected_if_changed(&mut self) -> Option<(TransportState, u32, bool)> {
+        if self.state != TransportState::Connected {
+            return None;
+        }
+        let sig = (
+            self.paths.active_key(),
+            self.cc.is_lan(),
+            self.is_active_relayed(),
+        );
+        if self.last_notified_connected == Some(sig) {
+            return None;
+        }
+        self.last_notified_connected = Some(sig);
+        Some((TransportState::Connected, self.cc.rtt_us(), self.cc.is_lan()))
+    }
+
+    fn record_rx_jitter(&mut self, now_us: u64, jitter_us: u64) {
+        if jitter_us >= 50_000 && jitter_us <= 420_000 {
+            self.rx_jitter_samples.push_back((now_us, jitter_us));
+        }
+        while let Some(&(ts, _)) = self.rx_jitter_samples.front() {
+            if now_us.saturating_sub(ts) > 15_000_000 {
+                self.rx_jitter_samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn recent_rx_jitter_us(&mut self, now_us: u64) -> u64 {
+        while let Some(&(ts, _)) = self.rx_jitter_samples.front() {
+            if now_us.saturating_sub(ts) > 15_000_000 {
+                self.rx_jitter_samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.rx_jitter_samples
+            .iter()
+            .map(|&(_, v)| v)
+            .max()
+            .unwrap_or(0)
     }
 
     fn sync_cc_active_path(&mut self) {
@@ -1179,13 +1410,7 @@ impl SharedState {
                     if max_chunk <= WAN_SHARD_DATA_CHUNK {
                         let _ = self.drop_oversized_shards(max_chunk, now_us);
                     }
-                    if self.state == TransportState::Connected {
-                        return Some((
-                            TransportState::Connected,
-                            self.cc.rtt_us(),
-                            self.cc.is_lan(),
-                        ));
-                    }
+                    return self.emit_connected_if_changed();
                 }
                 return None;
             }
@@ -1242,6 +1467,7 @@ impl SharedState {
                 && self.cc.is_lan()
                 && entry.is_private_lan
                 && !entry.is_tailscale
+                && entry.addr.is_ipv4()
             {
                 return LAN_SHARD_DATA_CHUNK;
             }
@@ -1256,7 +1482,9 @@ impl SharedState {
             return None;
         }
         self.state = next;
-        if next == TransportState::Connected {
+        if next != TransportState::Connected {
+            self.last_notified_connected = None;
+        } else {
             let now = self.now_us();
             self.connected_since_us = now;
             let active_is_private_lan = self
@@ -1277,6 +1505,11 @@ impl SharedState {
                 // are measured right away (e.g. fallback, legacy peer, or cold Wi-Fi ARP wakeup).
                 self.last_keepalive_tx_us = 0;
             }
+            self.last_notified_connected = Some((
+                self.paths.active_key(),
+                self.cc.is_lan(),
+                self.is_active_relayed(),
+            ));
         }
         Some((next, self.cc.rtt_us(), self.cc.is_lan()))
     }
@@ -2341,13 +2574,30 @@ impl TransportEngine {
             .iter()
             .filter_map(|ip| format_endpoint(ip, local_port))
             .collect();
-        // Discover local Global Unicast IPv6 (2000::/3, CGNAT bypass) and advertise immediately
-        // as Tier 2 Direct WAN alongside IPv4 candidates.
+        let mut local_v6_lan_prefixes: Vec<[u16; 4]> = Vec::new();
+        for ip_str in &cfg.advertised_ips {
+            if let Ok(IpAddr::V6(v6)) = ip_str.trim().parse::<IpAddr>() {
+                if stun::is_global_unicast_ipv6(v6) {
+                    let s = v6.segments();
+                    let p = [s[0], s[1], s[2], s[3]];
+                    if !local_v6_lan_prefixes.contains(&p) {
+                        local_v6_lan_prefixes.push(p);
+                    }
+                }
+            }
+        }
+        // Discover active non-deprecated local Global Unicast IPv6 (2000::/3, CGNAT bypass)
+        // and record their /64 LAN prefixes so same-/64 peers classify as Tier 0 on-link LAN.
         if !is_offline_test && socket_is_v6 {
             for v6 in stun::discover_local_global_ipv6_addrs() {
                 let ep = format!("[{v6}]:{local_port}");
                 if !endpoints.contains(&ep) {
                     endpoints.push(ep);
+                }
+            }
+            for p in stun::discover_local_ipv6_lan_prefixes() {
+                if !local_v6_lan_prefixes.contains(&p) {
+                    local_v6_lan_prefixes.push(p);
                 }
             }
         }
@@ -2433,7 +2683,7 @@ impl TransportEngine {
         };
 
         let deadline_ms = if cfg.frame_deadline_ms == 0 {
-            150
+            400
         } else {
             cfg.frame_deadline_ms
         };
@@ -2442,6 +2692,9 @@ impl TransportEngine {
         } else {
             cfg.handshake_timeout_ms
         };
+
+        let mut initial_paths = PathTable::default();
+        initial_paths.set_local_v6_lan_prefixes(local_v6_lan_prefixes);
 
         let shared = Arc::new(Mutex::new(SharedState {
             role: cfg.role,
@@ -2466,7 +2719,8 @@ impl TransportEngine {
             remote_sign_pub: None,
             remote_box_pub: None,
             remote_eph_pub: None,
-            paths: PathTable::default(),
+            paths: initial_paths,
+            last_notified_connected: None,
             cipher: None,
             handshake_started_us: 0,
             handshake_timeout_us: (handshake_timeout_ms as u64) * 1000,
@@ -2511,6 +2765,7 @@ impl TransportEngine {
             recv_rate_bps: 0.0,
             last_rate_acked_bytes: 0,
             last_rate_sample_us: 0,
+            rx_jitter_samples: VecDeque::with_capacity(32),
             rx_loss: RxLossTracker::default(),
 
             input_tx: InputSenderQueue::default(),
@@ -2847,12 +3102,8 @@ impl TransportEngine {
                 if s.paths.active_entry().map(|e| e.is_relayed()).unwrap_or(false) {
                     s.sync_cc_active_path();
                     let _ = s.drop_oversized_shards(TURN_SHARD_DATA_CHUNK, now_us);
-                    if s.state == TransportState::Connected && ev.is_none() {
-                        ev = Some((
-                            TransportState::Connected,
-                            s.cc.rtt_us(),
-                            s.cc.is_lan(),
-                        ));
+                    if ev.is_none() {
+                        ev = s.emit_connected_if_changed();
                     }
                 }
                 ev
@@ -3045,7 +3296,7 @@ impl TransportEngine {
             s.remote_box_pub = Some(offer.box_key);
             s.remote_eph_pub = Some(offer.ephemeral_key);
             s.cipher = Some(PacketCipher::new(offer.session_id, &mat));
-            s.paths = PathTable::default();
+            s.paths.clear_keeping_prefixes();
             for ep in &offer.endpoints {
                 if let Some((addr, relayed, predicted)) = parse_endpoint_entry(ep) {
                     s.add_remote_endpoint(addr, relayed, predicted);
@@ -3172,10 +3423,17 @@ impl TransportEngine {
             } else {
                 let queued_tx_us =
                     ((s.paced_bytes as f64) * 8.0 * 1_000_000.0 / pacing_bps) as u64;
+                let recent_owd_us = s.cc.max_recent_owd_excess_us(now_us);
+                let jitter_guard_us = if recent_owd_us > 0 {
+                    recent_owd_us.min(360_000).saturating_add(80_000)
+                } else {
+                    0
+                };
                 s.frame_deadline_us
                     .max(srtt_us.saturating_mul(2).saturating_add(60_000))
                     .max(queued_tx_us.saturating_add(est_tx_us).saturating_add(100_000))
-                    .min(600_000)
+                    .max(jitter_guard_us)
+                    .min(700_000)
             };
             let deadline_us = now_us.saturating_add(lifetime_us);
             (
@@ -4087,19 +4345,13 @@ fn io_loop(
                                                 state_event =
                                                     s.transition_state(TransportState::Connected);
                                             } else if s.paths.active_key() == Some(rx_key) {
-                                                let prev_lan = s.cc.is_lan();
                                                 if s.cc.rtt_us() == 0 {
                                                     s.cc.on_handshake_rtt(rtt_us, now_us);
                                                 } else {
                                                     s.cc.on_keepalive_rtt(rtt_us);
                                                 }
-                                                if s.cc.is_lan() != prev_lan || state_event.is_some()
-                                                {
-                                                    state_event = Some((
-                                                        TransportState::Connected,
-                                                        s.cc.rtt_us(),
-                                                        s.cc.is_lan(),
-                                                    ));
+                                                if let Some(ev) = s.emit_connected_if_changed() {
+                                                    state_event = Some(ev);
                                                 }
                                             }
                                             // 3-way handshake confirm: immediately echo sender_now_us back to `rx_key`
@@ -4124,6 +4376,15 @@ fn io_loop(
                                         }
                                         PKT_VIDEO_SHARD => {
                                             if let Some(shard) = VideoShard::decode(&plain_buf) {
+                                                if s.last_shard_recv_us > 0
+                                                    && !s.reassembler.needs_recovery()
+                                                {
+                                                    let gap =
+                                                        now_us.saturating_sub(s.last_shard_recv_us);
+                                                    if (60_000..=420_000).contains(&gap) {
+                                                        s.record_rx_jitter(now_us, gap);
+                                                    }
+                                                }
                                                 s.last_shard_send_us = shard.send_us;
                                                 s.last_shard_recv_us = now_us;
                                                 s.has_fresh_shard_sample = true;
@@ -4162,6 +4423,13 @@ fn io_loop(
                                                     );
                                                 }
                                                 if fb.echoed_send_us > 0 {
+                                                    if now_us > fb.echoed_send_us {
+                                                        let fb_rtt = now_us - fb.echoed_send_us;
+                                                        if fb_rtt <= 5_000_000 {
+                                                            s.paths
+                                                                .update_active_rtt(fb_rtt, now_us);
+                                                        }
+                                                    }
                                                     s.cc.on_feedback(NetworkFeedback {
                                                         now_us,
                                                         echoed_send_us: fb.echoed_send_us,
@@ -4170,6 +4438,10 @@ fn io_loop(
                                                         lost_packets: fb.lost_packets,
                                                         received_packets: fb.received_packets,
                                                     });
+                                                    if let Some(ev) = s.emit_connected_if_changed()
+                                                    {
+                                                        state_event = Some(ev);
+                                                    }
                                                 } else if fb.received_packets > 0
                                                     || fb.lost_packets > 0
                                                 {
@@ -4501,21 +4773,21 @@ fn io_loop(
                                                     state_event =
                                                         s.transition_state(TransportState::Connected);
                                                 } else if s.paths.active_key() == Some(rx_key) {
-                                                    let prev_lan = s.cc.is_lan();
                                                     if s.cc.rtt_us() == 0 {
                                                         s.cc.on_handshake_rtt(rtt_us, now_us);
                                                     } else {
+                                                        let min_r = s.cc.min_rtt_us() as u64;
+                                                        if min_r > 0 && rtt_us > min_r {
+                                                            let spike = rtt_us - min_r;
+                                                            if (50_000..=420_000).contains(&spike) {
+                                                                s.record_rx_jitter(now_us, spike);
+                                                            }
+                                                        }
                                                         s.cc.on_keepalive_rtt(rtt_us);
                                                     }
-                                                    if s.state == TransportState::Connected
-                                                        && (s.cc.is_lan() != prev_lan
-                                                            || state_event.is_some())
+                                                    if let Some(ev) = s.emit_connected_if_changed()
                                                     {
-                                                        state_event = Some((
-                                                            TransportState::Connected,
-                                                            s.cc.rtt_us(),
-                                                            s.cc.is_lan(),
-                                                        ));
+                                                        state_event = Some(ev);
                                                     }
                                                 }
                                             } else {
@@ -4837,9 +5109,15 @@ fn io_loop(
                         let rtt_us = s.cc.rtt_us();
                         let rx_rate_bps = s.recv_rate_bps;
                         let connected_since = s.connected_since_us;
+                        let recent_jitter_us = s.recent_rx_jitter_us(now_us);
                         let (nacks, expired) = s
                             .reassembler
-                            .collect_nacks_and_expire_with_rate(now_us, rtt_us, rx_rate_bps);
+                            .collect_nacks_and_expire_with_jitter(
+                                now_us,
+                                rtt_us,
+                                rx_rate_bps,
+                                recent_jitter_us,
+                            );
                         let periodic_rec = s.reassembler.should_send_recovery_req(
                             now_us,
                             rtt_us,
@@ -6951,16 +7229,17 @@ mod tests {
         assert_eq!(roam.on_rtt(tailscale, 25_000, 5_700_000), Some(tailscale));
         assert_eq!(roam.active_addr(), Some(tailscale));
 
-        // Same-tier hysteresis: two LAN paths (eth 1ms vs wifi 8ms) respect 500ms hold & >=3ms delta.
+        // Same-tier hysteresis: two LAN paths (eth 1.5ms vs wifi 8ms) respect 3.0s hold & >=5ms delta.
         let lan2: SocketAddr = "192.168.1.99:50000".parse().unwrap();
         let mut same = PathTable::default();
         assert_eq!(same.on_rtt(lan, 8_000, 100_000), Some(lan));
         // Unmeasured packet on lan2 must not hijack.
         assert_eq!(same.on_rx(lan2, 110_000), None);
-        // Faster RTT on lan2 within 500ms hold must wait.
-        assert_eq!(same.on_rtt(lan2, 1_500, 200_000), None);
-        // After 500ms hold with 6.5ms improvement (>= 3ms), switches cleanly!
-        assert_eq!(same.on_rtt(lan2, 1_500, 700_000), Some(lan2));
+        // Faster RTT on lan2 within 3.0s hold must wait (keep `lan` fresh so this tests hold, not failover).
+        assert_eq!(same.on_rtt(lan2, 1_500, 700_000), None);
+        assert_eq!(same.on_rtt(lan, 8_000, 2_000_000), None);
+        // After 3.0s hold with 6.5ms improvement (>= 5ms), switches cleanly!
+        assert_eq!(same.on_rtt(lan2, 1_500, 3_200_000), Some(lan2));
         assert_eq!(same.active_addr(), Some(lan2));
     }
 
@@ -9029,16 +9308,18 @@ mod tests {
         assert!(!pt.active_entry().unwrap().is_relayed());
         assert_eq!(pt.active_entry().unwrap().tier(), 3);
 
-        // Global IPv6 Direct (Tier 2) beats Tailscale (Tier 3) after 500ms hold!
+        // Global IPv6 Direct (Tier 2) holds during 3.0s hold, then beats Tailscale (Tier 3) cleanly!
         let v6_key = PathKey {
             addr: v6_direct,
             via_turn: false,
         };
-        assert_eq!(pt.on_rtt_key(v6_key, 32_000, 700_000), Some(v6_key));
+        assert_eq!(pt.on_rtt_key(v6_key, 32_000, 700_000), None);
+        assert_eq!(pt.on_rtt_key(ts_key, 30_000, 2_000_000), None);
+        assert_eq!(pt.on_rtt_key(v6_key, 32_000, 3_200_000), Some(v6_key));
         assert_eq!(pt.active_entry().unwrap().tier(), 2);
 
         // Late TURN packet can NEVER hijack active Global IPv6 Direct!
-        assert_eq!(pt.on_rtt_key(relay_key, 10_000, 750_000), None);
+        assert_eq!(pt.on_rtt_key(relay_key, 10_000, 3_250_000), None);
         assert_eq!(pt.active_key(), Some(v6_key));
 
         // Healthy LAN (Tier 0) beats Global IPv6 Direct immediately!
@@ -9046,11 +9327,11 @@ mod tests {
             addr: lan,
             via_turn: false,
         };
-        assert_eq!(pt.on_rtt_key(lan_key, 4_000, 760_000), Some(lan_key));
+        assert_eq!(pt.on_rtt_key(lan_key, 4_000, 3_260_000), Some(lan_key));
         assert_eq!(pt.active_entry().unwrap().tier(), 0);
 
         // While LAN is fresh, `take_due_probes_keys` skips Tier 4 TURN AND unresponded predicted guesses!
-        let probes = pt.take_due_probes_keys(800_000);
+        let probes = pt.take_due_probes_keys(3_300_000);
         assert!(!probes.contains(&relay_key), "must not probe TURN while LAN is fresh");
         assert!(
             !probes.iter().any(|k| k.addr == predicted),
@@ -9909,43 +10190,185 @@ mod tests {
         };
 
         // 1. Active 37ms Tailscale MUST reject unmeasured & 440ms proxy Tier 2,
-        //    and MUST promote 34ms domestic ISP Tier 2 after 500ms hold!
+        //    hold within 3.0s, and MUST promote 34ms domestic ISP Tier 2 after 3.0s hold!
         let mut pt = PathTable::default();
         assert_eq!(pt.on_rtt_key(ts, 37_000, 100_000), Some(ts));
+        // Keep `ts` fresh while testing non-failover Tier 2 transitions.
+        assert_eq!(pt.on_rtt_key(ts, 37_000, 2_000_000), None);
         // Unmeasured Tier 2 packet after hold must NOT hijack verified Tailscale!
-        assert_eq!(pt.on_rx_key(proxy_t2, 700_000), None);
+        assert_eq!(pt.on_rx_key(proxy_t2, 3_200_000), None);
         assert_eq!(pt.active_key(), Some(ts));
         // Measured 440ms overseas Clash/Surge proxy exit must NOT hijack 37ms Tailscale!
-        assert_eq!(pt.on_rtt_key(proxy_t2, 440_000, 800_000), None);
+        assert_eq!(pt.on_rtt_key(proxy_t2, 440_000, 3_300_000), None);
         assert_eq!(pt.active_key(), Some(ts));
         // Real 34ms China domestic ISP direct Tier 2 promotes cleanly over 37ms Tailscale!
-        assert_eq!(pt.on_rtt_key(domestic_t2, 34_000, 900_000), Some(domestic_t2));
+        assert_eq!(pt.on_rtt_key(domestic_t2, 34_000, 3_400_000), Some(domestic_t2));
         assert_eq!(pt.active_key(), Some(domestic_t2));
 
         // 2. Active 440ms Tier 2 proxy MUST actively demote to verified 37ms Tier 3 Tailscale
-        //    after 500ms hold, and MUST NOT flap back inside the hysteresis dead-band!
+        //    after 3.0s hold, and MUST NOT flap back inside the hysteresis dead-band!
         let mut pt2 = PathTable::default();
         assert_eq!(pt2.on_rtt_key(proxy_t2, 440_000, 100_000), Some(proxy_t2));
-        // Before 500ms hold: holds steady.
-        assert_eq!(pt2.on_rtt_key(ts, 37_000, 300_000), None);
-        // After 500ms hold (`440ms > 37ms * 2 + 40ms = 114ms`): actively demotes to 37ms Tailscale!
-        assert_eq!(pt2.on_rtt_key(ts, 37_000, 700_000), Some(ts));
+        // Before 3.0s hold: holds steady (even at 700ms).
+        assert_eq!(pt2.on_rtt_key(ts, 37_000, 700_000), None);
+        assert_eq!(pt2.on_rtt_key(proxy_t2, 440_000, 2_000_000), None);
+        // After 3.0s hold (`440ms > 37ms * 2 + 40ms = 114ms`, structural min_rtt proxy gap): demotes!
+        assert_eq!(pt2.on_rtt_key(ts, 37_000, 3_200_000), Some(ts));
         assert_eq!(pt2.active_key(), Some(ts));
         // Keepalive sample on proxy (even improving to 95ms, still > 37*1.35+30 = 79.95ms): NO flap!
-        assert_eq!(pt2.on_rtt_key(proxy_t2, 95_000, 1_300_000), None);
+        // Keep `ts` fresh (<2.5s) so this tests anti-flap dead-band rather than stale failover.
+        assert_eq!(pt2.on_rtt_key(ts, 37_000, 9_000_000), None);
+        assert_eq!(pt2.on_rtt_key(proxy_t2, 95_000, 9_500_000), None);
         assert_eq!(pt2.active_key(), Some(ts));
 
-        // 3. Active 440ms Tier 2 proxy switches straight to faster 34ms domestic ISP Tier 2!
+        // 3. Active 440ms Tier 2 proxy switches straight to faster 34ms domestic ISP Tier 2 after 3.0s hold!
         let mut pt3 = PathTable::default();
         assert_eq!(pt3.on_rtt_key(proxy_t2, 440_000, 100_000), Some(proxy_t2));
-        assert_eq!(pt3.on_rtt_key(domestic_t2, 34_000, 700_000), Some(domestic_t2));
+        assert_eq!(pt3.on_rtt_key(proxy_t2, 440_000, 2_000_000), None);
+        assert_eq!(pt3.on_rtt_key(domestic_t2, 34_000, 3_200_000), Some(domestic_t2));
         assert_eq!(pt3.active_key(), Some(domestic_t2));
 
         // 4. Verified LAN Tier 0 anti-hijack stays 100% intact against both Tier 2 & Tier 3!
         let mut pt4 = PathTable::default();
         assert_eq!(pt4.on_rtt_key(lan, 8_000, 100_000), Some(lan));
-        assert_eq!(pt4.on_rtt_key(domestic_t2, 5_000, 800_000), None);
-        assert_eq!(pt4.on_rtt_key(ts, 5_000, 900_000), None);
+        assert_eq!(pt4.on_rtt_key(lan, 8_000, 2_000_000), None);
+        assert_eq!(pt4.on_rtt_key(domestic_t2, 5_000, 3_300_000), None);
+        assert_eq!(pt4.on_rtt_key(ts, 5_000, 3_400_000), None);
         assert_eq!(pt4.active_key(), Some(lan));
+    }
+
+    #[test]
+    fn same_64_global_ipv6_tier0_and_wifi_pause_storm_zero_switches() {
+        let same_lan_v6 = PathKey {
+            addr: "[2409:8a62:e42:e4f0:4850:26a3:cecb:72ad]:54719".parse().unwrap(),
+            via_turn: false,
+        };
+        let remote_wan_v6 = PathKey {
+            addr: "[2409:8a62:e42:dead::1]:54719".parse().unwrap(),
+            via_turn: false,
+        };
+        let ts = PathKey {
+            addr: "100.116.180.12:54719".parse().unwrap(),
+            via_turn: false,
+        };
+
+        // 1. Same-/64 Global IPv6 classifies as Tier 0 on-link LAN and NEVER demotes to Tailscale!
+        let mut pt = PathTable::default();
+        pt.set_local_v6_lan_prefixes(vec![[0x2409, 0x8a62, 0x0e42, 0xe4f0]]);
+        pt.add_candidate_ex(same_lan_v6.addr, false, false, false);
+        pt.add_candidate_ex(remote_wan_v6.addr, false, false, false);
+        pt.add_candidate_ex(ts.addr, false, false, false);
+        assert_eq!(pt.on_rtt_key(same_lan_v6, 14_000, 100_000), Some(same_lan_v6));
+        assert_eq!(pt.active_entry().unwrap().tier(), 0);
+        assert!(pt.active_entry().unwrap().is_private_lan);
+        assert!(pt.active_entry().unwrap().is_same_lan_v6);
+
+        // Simulate 10s of 524ms-period 250ms Wi-Fi pauses + 500ms keepalives + 3s idle Tailscale 14ms probes!
+        let mut switches = 0u32;
+        for step in 1..=20u64 {
+            let t = 100_000 + step * 500_000;
+            // Every 500ms keepalive lands on a 250ms Wi-Fi spike while 15ms feedbacks measure 14ms in between.
+            pt.update_active_rtt(14_000, t - 200_000);
+            pt.update_active_rtt(14_000, t - 100_000);
+            if pt.on_rtt_key(same_lan_v6, 250_000, t).is_some() {
+                switches += 1;
+            }
+            if step % 6 == 0 && pt.on_rtt_key(ts, 14_000, t + 10_000).is_some() {
+                switches += 1;
+            }
+        }
+        assert_eq!(switches, 0, "same-/64 Global IPv6 LAN must suffer ZERO switches under 500ms Wi-Fi pauses");
+        assert_eq!(pt.active_key(), Some(same_lan_v6));
+
+        // 2. Even cross-subnet Tier 2 IPv6 (14ms baseline) vs idle 14ms Tailscale must NOT ping-pong
+        //    on 500ms 250ms Wi-Fi radio pauses!
+        let mut pt2 = PathTable::default();
+        pt2.set_local_v6_lan_prefixes(vec![[0x2409, 0x8a62, 0x0e42, 0xe4f0]]);
+        assert_eq!(pt2.on_rtt_key(remote_wan_v6, 14_000, 100_000), Some(remote_wan_v6));
+        assert_eq!(pt2.active_entry().unwrap().tier(), 2);
+        let mut t2_switches = 0u32;
+        for step in 1..=20u64 {
+            let t = 100_000 + step * 500_000;
+            pt2.update_active_rtt(14_000, t - 200_000);
+            pt2.update_active_rtt(14_000, t - 100_000);
+            if pt2.on_rtt_key(remote_wan_v6, 250_000, t).is_some() {
+                t2_switches += 1;
+            }
+            if step % 6 == 0 && pt2.on_rtt_key(ts, 14_000, t + 10_000).is_some() {
+                t2_switches += 1;
+            }
+        }
+        assert_eq!(t2_switches, 0, "Tier 2 direct IPv6 (14ms baseline) must NOT ping-pong with Tailscale on 250ms Wi-Fi pauses");
+        assert_eq!(pt2.active_key(), Some(remote_wan_v6));
+    }
+
+    #[test]
+    fn connected_state_callback_deduplicates_unchanged_peer_and_defaults_400ms_deadline() {
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: IdentityKeys::generate(),
+                expected_peer_sign_public: None,
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2500,
+                frame_deadline_ms: 0, // Must default to 400ms!
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
+            },
+            sender_cb,
+        )
+        .unwrap();
+
+        let mut s = sender.shared.lock().unwrap();
+        assert_eq!(
+            s.frame_deadline_us, 400_000,
+            "default frame_deadline_ms must be 400ms to survive 150-332ms Wi-Fi pauses"
+        );
+        let peer_v6 = PathKey {
+            addr: "[2409:8a62:e42:e4f0:4850:26a3:cecb:72ad]:54719".parse().unwrap(),
+            via_turn: false,
+        };
+        s.paths.set_local_v6_lan_prefixes(vec![[0x2409, 0x8a62, 0x0e42, 0xe4f0]]);
+        let _ = s.paths.on_rtt_key(peer_v6, 14_000, 100_000);
+        s.sync_cc_active_path();
+        s.cc.on_handshake_rtt(14_000, 100_000);
+
+        // Initial Connected transition fires exactly once.
+        let ev0 = s.transition_state(TransportState::Connected);
+        assert!(ev0.is_some());
+        assert!(ev0.unwrap().2, "same-/64 IPv6 peer must report is_lan == true");
+
+        // Repeated keepalives/feedbacks with 25ms..180ms Wi-Fi spikes on the SAME peer emit ZERO duplicates!
+        for step in 1..=20u64 {
+            let rtt = if step % 2 == 0 { 180_000 } else { 24_600 };
+            s.cc.on_keepalive_rtt(rtt);
+            assert!(
+                s.emit_connected_if_changed().is_none(),
+                "must NEVER emit duplicate Connected callback for unchanged (peer, is_lan, is_relayed)"
+            );
+        }
+
+        // Switching to a genuinely different path (e.g. Tailscale WAN) emits exactly once, then deduplicates.
+        let ts_peer = PathKey {
+            addr: "100.116.180.12:54719".parse().unwrap(),
+            via_turn: false,
+        };
+        let prev = s.paths.active_key();
+        // Force failover after >2.5s silence on peer_v6.
+        let sw = s.paths.on_rtt_key(ts_peer, 38_000, 4_000_000);
+        let ev1 = s.apply_path_switch(prev, sw, 4_000_000);
+        assert!(ev1.is_some(), "genuine path switch must notify Connected once");
+        assert!(!ev1.unwrap().2, "38ms Tailscale failover must report is_lan == false");
+        assert!(
+            s.emit_connected_if_changed().is_none(),
+            "subsequent check on same Tailscale peer must deduplicate"
+        );
     }
 }

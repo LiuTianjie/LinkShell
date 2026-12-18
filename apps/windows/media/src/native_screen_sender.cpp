@@ -793,7 +793,7 @@ bool NativeScreenSender::Open(const json& msg) {
   cfg.min_bitrate_bps = 350'000;
   cfg.max_bitrate_bps = 65'000'000;
   cfg.handshake_timeout_ms = parsed_ice.has_turn_relay ? 6000 : 2000;
-  cfg.frame_deadline_ms = 150;
+  cfg.frame_deadline_ms = 400;
   cfg.supports_hevc = want_hevc_ ? 1 : 0;
   cfg.supports_yuv444 = offer_444 ? 1 : 0;
   cfg.supports_ltr = 1;

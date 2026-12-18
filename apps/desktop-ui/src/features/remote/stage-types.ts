@@ -69,6 +69,8 @@ export interface SharedStageProps {
   onExitFullScreen: () => void;
   onHudAction?: (action: "toggleControl" | "toggleAudio" | "reconnect" | "disconnect") => void;
   onStatusChange: (status: RemoteStageStatus) => void;
+  /** High-frequency 1 Hz numeric telemetry updates decoupled from structural status re-renders. */
+  onTelemetryChange?: (telemetry: RemoteTelemetrySnapshot) => void;
   onFallback?: (reason: string) => void;
   onRegisterAudioUnlock?: (unlock: (() => void) | undefined) => void;
 }

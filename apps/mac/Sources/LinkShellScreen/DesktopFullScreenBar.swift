@@ -120,6 +120,7 @@ public final class DesktopFullScreenBar: NSVisualEffectView {
   private let divider = NSBox()
   private let button = NSButton(title: "退出全屏", target: nil, action: nil)
   private let hint = NSTextField(labelWithString: "⌃⌘F")
+  private var appliedState: (control: Bool, audioMuted: Bool)?
 
   public override init(frame frameRect: NSRect) {
     super.init(frame: frameRect.isEmpty ? NSRect(x: 0, y: 0, width: 160, height: 36) : frameRect)
@@ -185,7 +186,14 @@ public final class DesktopFullScreenBar: NSVisualEffectView {
   }
   public required init?(coder: NSCoder) { nil }
 
-  public func updateState(control: Bool, audioMuted: Bool) {
+  /// Applies control/audio HUD button state only when changed so repeated idempotent updates
+  /// never allocate SF Symbol images or dirty the `.hudWindow` `NSVisualEffectView` layout over Metal.
+  @discardableResult
+  public func updateState(control: Bool, audioMuted: Bool) -> Bool {
+    if let applied = appliedState, applied.control == control && applied.audioMuted == audioMuted {
+      return false
+    }
+    appliedState = (control, audioMuted)
     controlButton.title = control ? "控制中" : "仅观看"
     controlButton.image = NSImage(
       systemSymbolName: control ? "cursorarrow.click" : "eye",
@@ -200,6 +208,7 @@ public final class DesktopFullScreenBar: NSVisualEffectView {
     )
     audioButton.contentTintColor = audioMuted ? nil : NSColor(calibratedRed: 0.55, green: 0.61, blue: 1.0, alpha: 1.0)
     needsLayout = true
+    return true
   }
 
   private func syncActionButtonsVisibility() {
@@ -341,7 +350,7 @@ public final class DesktopFullScreenBar: NSVisualEffectView {
   }
 
   public func updateState(control: Bool, audioMuted: Bool) {
-    bar.updateState(control: control, audioMuted: audioMuted)
+    guard bar.updateState(control: control, audioMuted: audioMuted) else { return }
     layout()
   }
 

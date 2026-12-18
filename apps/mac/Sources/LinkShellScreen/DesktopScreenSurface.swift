@@ -634,6 +634,7 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     restConfirmTimer = timer
   }
   private func deliverMove(_ point: CGPoint, replaceable: Bool) {
+    renderer.noteInteraction()
     lastMoveWasReplaceable = replaceable
     if replaceable {
       scheduleRestConfirm()
@@ -765,6 +766,7 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
   }
   public override func rightMouseDragged(with event: NSEvent) { if heldButtons.contains("right") { _ = move(event, clamp: true) } }
   private func button(_ name: String, down: Bool, event: NSEvent) {
+    renderer.noteInteraction()
     if down {
       activateWindowIfNeeded()
       // Placement must share the reliable lane with the click. Separate data channels have
@@ -865,6 +867,7 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     let dx = Double(event.scrollingDeltaX) * scale
     let dy = Double(event.scrollingDeltaY) * scale
     if abs(dx) < 0.0001 && abs(dy) < 0.0001 && phase == 0 && momentum == 0 { return }
+    renderer.noteInteraction()
     onInput?([
       "t": "scroll",
       "dx": dx,
@@ -904,6 +907,7 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
       && (event.keyCode == 3 || event.charactersIgnoringModifiers?.lowercased() == "f")
   }
   private func sendKey(_ event: NSEvent) -> Bool {
+    renderer.noteInteraction()
     if physicalKeys { return sendHeldKey(event, releaseNow: false) }
     guard canControl, let key = DesktopScreenInput.key(code: event.keyCode, characters: event.charactersIgnoringModifiers) else { return false }
     onInput?(["t": "key", "k": key, "m": DesktopScreenInput.modifiers(event.modifierFlags)], false)
@@ -1055,9 +1059,156 @@ private final class DesktopScreenTextLabel: NSTextField {
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+/// Bounded micro-jitter FIFO playout queue that replaces a 1-slot overwrite mailbox.
+///
+/// On zero-jitter links depth stays 0–1 (0 ms added latency). Under 1–2 Hz clock-drift phase-slip
+/// it preserves back-to-back arrivals for the next VSync instead of overwriting frame N, and under
+/// Wi-Fi post-blackout bursts it smooths catch-up while bounding latency (2 frames interactive,
+/// 3 frames passive, <= 36 ms max age).
+internal struct DesktopPlayoutQueue<Frame> {
+  static var latestMaxDepth: Int { 1 }
+  static var interactiveMaxDepth: Int { 2 }
+  static var passiveMaxDepth: Int { 3 }
+  static var maxFrameAgeSeconds: Double { 0.036 }
+
+  enum DepthMode {
+    case latest
+    case interactive
+    case passive
+
+    var limit: Int {
+      switch self {
+      case .latest: return DesktopPlayoutQueue.latestMaxDepth
+      case .interactive: return DesktopPlayoutQueue.interactiveMaxDepth
+      case .passive: return DesktopPlayoutQueue.passiveMaxDepth
+      }
+    }
+  }
+
+  private var items: [(frame: Frame, enqueuedAt: Double)] = []
+  private(set) var droppedCount: UInt64 = 0
+
+  var count: Int { items.count }
+  var isEmpty: Bool { items.isEmpty }
+
+  /// Appends `frame`, pruning expired queued entries and evicting oldest frames past the active
+  /// depth cap (`latest = 1` when low-latency/immediate, `interactive = 2`, `passive = 3`).
+  /// Returns evicted frames so the caller can release buffers outside any lock.
+  mutating func enqueue(_ frame: Frame, at now: Double, mode: DepthMode) -> [Frame] {
+    var evicted: [Frame] = []
+    let limit = mode.limit
+    while let first = items.first, now - first.enqueuedAt > Self.maxFrameAgeSeconds {
+      evicted.append(items.removeFirst().frame)
+      droppedCount &+= 1
+    }
+    items.append((frame: frame, enqueuedAt: now))
+    while items.count > limit {
+      evicted.append(items.removeFirst().frame)
+      droppedCount &+= 1
+    }
+    return evicted
+  }
+
+  /// Pops the oldest non-expired frame (always preserving the sole newest frame even if aged).
+  /// Returns evicted expired frames for lock-free release.
+  mutating func dequeueNext(at now: Double) -> (frame: Frame?, evicted: [Frame]) {
+    var evicted: [Frame] = []
+    while items.count > 1, let first = items.first, now - first.enqueuedAt > Self.maxFrameAgeSeconds {
+      evicted.append(items.removeFirst().frame)
+      droppedCount &+= 1
+    }
+    guard !items.isEmpty else { return (nil, evicted) }
+    return (items.removeFirst().frame, evicted)
+  }
+
+  mutating func drainAll() -> [Frame] {
+    guard !items.isEmpty else { return [] }
+    let all = items.map(\.frame)
+    items.removeAll(keepingCapacity: true)
+    return all
+  }
+}
+
+/// Tracks smoothed incoming video cadence and maps it onto a stable `CAMetalDisplayLink`
+/// preferred refresh rate so a 144 Hz VRR display locks cleanly to `120 Hz` (eliminating the
+/// 144:120 6:5 polling beat while remaining an exact 2:1 integer multiple of 60 fps).
+///
+/// Never down-locks `>= 120 Hz` displays to `60 Hz` based on event-driven VFR ScreenCaptureKit
+/// arrival intervals (typing, cursor blinks, or slow UI updates would otherwise trap ProMotion
+/// at 60 Hz when fast 120 fps scrolling resumes). Only unlocks `> 120 Hz` (e.g. 144 Hz) when
+/// sustained `> 125 fps` arrivals are observed for `dwellSeconds`.
+internal struct DesktopDisplayCadenceTracker {
+  static let dwellSeconds: Double = 1.5
+  private var lastArrivalAt: Double = 0
+  private var ewmaInterval: Double = 0
+  private var sampleCount: Int = 0
+  private var candidateHz: Float = 0
+  private var candidateSince: Double = 0
+  private(set) var lockedHz: Float = 0
+
+  static func initialPreferredHz(forDisplayRefreshRate refreshRate: Int) -> Float {
+    let maxHz = Float(max(30, min(240, refreshRate)))
+    // Remote streams cap at 120 fps unless >125 fps is observed; start at <=120 Hz so 144 Hz VRR
+    // displays lock cleanly to 120 Hz from frame 1 (exact 2:1 for 60 fps, 1:1 for 120 fps).
+    return min(120, maxHz)
+  }
+
+  static func targetPreferredHz(forSourceFps fps: Double, displayRefreshRate: Int) -> Float {
+    let maxHz = Float(max(30, min(240, displayRefreshRate)))
+    if fps > 125 {
+      return maxHz
+    }
+    return min(120, maxHz)
+  }
+
+  mutating func reset() {
+    lastArrivalAt = 0
+    ewmaInterval = 0
+    sampleCount = 0
+    candidateHz = 0
+    candidateSince = 0
+    lockedHz = 0
+  }
+
+  /// Records a decoded frame arrival timestamp and returns a new preferred Hz only when the
+  /// measured cadence tier has remained stable for `dwellSeconds` and differs from `lockedHz`.
+  mutating func recordArrival(at now: Double, displayRefreshRate: Int) -> Float? {
+    defer { lastArrivalAt = now }
+    guard lastArrivalAt > 0 else { return nil }
+    let dt = now - lastArrivalAt
+    // Ignore sub-millisecond burst back-to-backs and >50 ms still-desktop gaps so EWMA tracks true stream cadence.
+    guard dt >= 0.004 && dt <= 0.050 else { return nil }
+    if ewmaInterval == 0 {
+      ewmaInterval = dt
+    } else {
+      ewmaInterval = ewmaInterval * 0.90 + dt * 0.10
+    }
+    sampleCount += 1
+    guard sampleCount >= 12, ewmaInterval > 0 else { return nil }
+    let desired = Self.targetPreferredHz(forSourceFps: 1.0 / ewmaInterval, displayRefreshRate: displayRefreshRate)
+    let active = lockedHz > 0 ? lockedHz : Self.initialPreferredHz(forDisplayRefreshRate: displayRefreshRate)
+    if desired == active {
+      candidateHz = 0
+      candidateSince = 0
+      if lockedHz == 0 { lockedHz = active }
+      return nil
+    }
+    if candidateHz != desired {
+      candidateHz = desired
+      candidateSince = now
+      return nil
+    }
+    guard now - candidateSince >= Self.dwellSeconds else { return nil }
+    lockedHz = desired
+    candidateHz = 0
+    candidateSince = 0
+    return desired
+  }
+}
+
 /// Draws on the display link's own thread, as the phone does: a busy main thread (the page,
-/// cursor and status updates) can no longer hold back the next frame. Incoming frames replace a
-/// single mailbox slot; the pixel buffer is retained until the GPU has finished with it.
+/// cursor and status updates) can no longer hold back the next frame. Incoming frames flow through
+/// a bounded adaptive micro-jitter FIFO; the pixel buffer is retained until the GPU has finished with it.
 private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
   private typealias Picture = DesktopScreenFrame
   private let layer: CAMetalLayer
@@ -1069,7 +1220,10 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
   private let lock = NSLock()
   /// Serializes `CVMetalTextureCache` creation and flush between `draw()` and `stop()`.
   private let cacheLock = NSLock()
-  private var pending: Picture?
+  private var playoutQueue = DesktopPlayoutQueue<Picture>()
+  private var cadenceTracker = DesktopDisplayCadenceTracker()
+  private var appliedPreferredHz: Float = 0
+  private var lastInteractionAt: CFTimeInterval = -10
   private var current: Picture?
   private var surfaceActive = true
   private var stopped = false
@@ -1091,9 +1245,9 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
   private var skippedDeadlines = 0
   private let timingLock = NSLock()
   private var gpuSeconds = 0.0005
-  // Triple-buffered swapchain (`maximumDrawableCount = 3`) paired with 2 in-flight GPU submissions
-  // keeps ProMotion 120/144 Hz pipelines fed without blocking `CAMetalDisplayLink` callbacks.
-  private let inFlight = DispatchSemaphore(value: 2)
+  // Triple-buffered swapchain (`maximumDrawableCount = 3`) paired with 3 in-flight GPU slots
+  // prevents transient GPU/WindowServer jitter from dropping a VSync tick.
+  private let inFlight = DispatchSemaphore(value: 3)
   private var link: CVDisplayLink?
   private var legacyLinkStopped = false
   private var metalLinkStorage: AnyObject?
@@ -1112,7 +1266,7 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
   private var cache: CVMetalTextureCache?
   var receivedFrameCount: UInt64 { lock.lock(); defer { lock.unlock() }; return received }
   var presentedFrameCount: UInt64 { lock.lock(); defer { lock.unlock() }; return presentedCount }
-  var hasRetainedFrame: Bool { lock.lock(); defer { lock.unlock() }; return current != nil || pending != nil }
+  var hasRetainedFrame: Bool { lock.lock(); defer { lock.unlock() }; return current != nil || !playoutQueue.isEmpty }
 
   init(layer: CAMetalLayer, smooth: Bool = true, picture: @escaping (CGSize) -> Void, firstFrame: @escaping () -> Void, failure: @escaping (String) -> Void) {
     self.layer = layer; onPicture = picture; onFirstFrame = firstFrame; onFailure = failure
@@ -1155,9 +1309,11 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
       let metalLink = CAMetalDisplayLink(metalLayer: layer)
       let maxHz = Float(initialHz)
       let minHz = min(60, maxHz)
+      let preferredHz = DesktopDisplayCadenceTracker.initialPreferredHz(forDisplayRefreshRate: initialHz)
+      appliedPreferredHz = preferredHz
       metalLink.delegate = driver
       metalLink.preferredFrameLatency = 1
-      metalLink.preferredFrameRateRange = CAFrameRateRange(minimum: minHz, maximum: maxHz, preferred: maxHz)
+      metalLink.preferredFrameRateRange = CAFrameRateRange(minimum: minHz, maximum: maxHz, preferred: preferredHz)
       metalLink.isPaused = true
       metalDriverStorage = driver
       metalLinkStorage = metalLink
@@ -1248,35 +1404,99 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     }
   }
 
-  func receive(_ picture: DesktopScreenFrame) {
-    var dropped: Picture?
+  func noteInteraction() {
     lock.lock()
-    let shouldWake = !stopped && surfaceActive && running && !frozen
-    if !stopped {
-      dropped = pending
-      pending = picture
-      received &+= 1
+    lastInteractionAt = CACurrentMediaTime()
+    lock.unlock()
+  }
+
+  private func syncMetalLinkFrameRateRangeOnRenderThread(updatePaused: Bool = false) {
+    guard #available(macOS 14.0, *) else { return }
+    lock.lock()
+    guard !metalLinkStopped,
+          let metalLink = metalLinkStorage as? CAMetalDisplayLink,
+          let thread = renderThreadStorage as? DesktopRenderThread else {
+      lock.unlock()
+      return
     }
     lock.unlock()
-    _ = dropped
-    if shouldWake { wakeMetalLinkIfNeeded() }
+    thread.perform { [weak self] in
+      guard let self else { return }
+      self.lock.lock()
+      let stopped = self.metalLinkStopped
+      let paused = self.metalLinkStopped || self.metalLinkPaused
+      let maxHz = Float(max(30, min(240, self.lastRefreshRate)))
+      let minHz = min(60, maxHz)
+      let preferred = self.appliedPreferredHz > 0
+        ? min(max(self.appliedPreferredHz, minHz), maxHz)
+        : DesktopDisplayCadenceTracker.initialPreferredHz(forDisplayRefreshRate: self.lastRefreshRate)
+      self.lock.unlock()
+      guard !stopped else { return }
+      metalLink.preferredFrameRateRange = CAFrameRateRange(
+        minimum: minHz,
+        maximum: maxHz,
+        preferred: preferred
+      )
+      if updatePaused {
+        metalLink.isPaused = paused
+      }
+    }
+  }
+
+  private func applyPreferredFrameRateRangeIfNeeded(preferredHz: Float, maxRefreshRate: Int) {
+    guard #available(macOS 14.0, *) else { return }
+    let maxHz = Float(max(30, min(240, maxRefreshRate)))
+    let minHz = min(60, maxHz)
+    let clampedPreferred = min(max(preferredHz, minHz), maxHz)
+    lock.lock()
+    guard !metalLinkStopped, appliedPreferredHz != clampedPreferred else {
+      lock.unlock()
+      return
+    }
+    appliedPreferredHz = clampedPreferred
+    lock.unlock()
+    syncMetalLinkFrameRateRangeOnRenderThread()
+  }
+
+  func receive(_ picture: DesktopScreenFrame) {
+    enqueueIncoming(picture, immediate: false)
   }
   func receiveImmediate(_ picture: DesktopScreenFrame) {
-    var dropped: Picture?
+    enqueueIncoming(picture, immediate: true)
+  }
+  private func enqueueIncoming(_ picture: DesktopScreenFrame, immediate: Bool) {
+    var dropped: [Picture] = []
+    let now = CACurrentMediaTime()
+    var nextPreferredHz: Float?
+    var refreshHz = 120
     lock.lock()
     let useMetalLink = metalLinkEnabled
     let shouldWake = !stopped && surfaceActive && running && !frozen
     if !stopped {
-      dropped = pending
-      pending = picture
+      let depthMode: DesktopPlayoutQueue<Picture>.DepthMode
+      if immediate || !smoothMode {
+        depthMode = .latest
+      } else if (now - lastInteractionAt) < 0.45 {
+        depthMode = .interactive
+      } else {
+        depthMode = .passive
+      }
+      dropped = playoutQueue.enqueue(picture, at: now, mode: depthMode)
       received &+= 1
+      refreshHz = lastRefreshRate
+      if useMetalLink {
+        nextPreferredHz = cadenceTracker.recordArrival(at: now, displayRefreshRate: refreshHz)
+      }
     }
     lock.unlock()
     _ = dropped
+    if let nextPreferredHz {
+      applyPreferredFrameRateRangeIfNeeded(preferredHz: nextPreferredHz, maxRefreshRate: refreshHz)
+    }
     guard shouldWake else { return }
     if useMetalLink {
       wakeMetalLinkIfNeeded()
-    } else {
+    } else if immediate {
       draw()
     }
   }
@@ -1290,24 +1510,17 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     let needsClear = !stopped && !frozen && clearRequested && current == nil
     if now && !was { changes &+= 1 }
     let keepUnpaused = (now && surfaceActive) || needsClear
-    if #available(macOS 14.0, *),
-       !metalLinkStopped,
-       let metalLink = metalLinkStorage as? CAMetalDisplayLink,
-       let thread = renderThreadStorage as? DesktopRenderThread {
+    if #available(macOS 14.0, *), !metalLinkStopped, metalLinkStorage is CAMetalDisplayLink {
       metalLinkPaused = !keepUnpaused
       if keepUnpaused { lastMetalDrawAt = CACurrentMediaTime() }
-      lock.unlock()
       let maxHz = Float(max(30, min(240, refreshRate)))
       let minHz = min(60, maxHz)
-      let range = CAFrameRateRange(minimum: minHz, maximum: maxHz, preferred: maxHz)
-      thread.perform { [weak self] in
-        guard let self else { return }
-        self.lock.lock()
-        let paused = self.metalLinkStopped || self.metalLinkPaused
-        self.lock.unlock()
-        metalLink.preferredFrameRateRange = range
-        metalLink.isPaused = paused
-      }
+      let desiredPreferred = cadenceTracker.lockedHz > 0
+        ? min(max(cadenceTracker.lockedHz, minHz), maxHz)
+        : DesktopDisplayCadenceTracker.initialPreferredHz(forDisplayRefreshRate: refreshRate)
+      appliedPreferredHz = desiredPreferred
+      lock.unlock()
+      syncMetalLinkFrameRateRangeOnRenderThread(updatePaused: true)
       return
     }
     let legacyLink = link
@@ -1362,7 +1575,7 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     lock.lock()
     let wasActive = surfaceActive
     surfaceActive = value && !stopped
-    let hasRetained = current != nil || pending != nil
+    let hasRetained = current != nil || !playoutQueue.isEmpty
     if surfaceActive && !wasActive && hasRetained {
       // Force an immediate redraw of the retained frame once visible again (static desktop fix).
       changes &+= 1
@@ -1374,10 +1587,14 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     }
   }
   func resetPresentation() {
-    var droppedPending: Picture?
+    var droppedPending: [Picture] = []
     var droppedCurrent: Picture?
     lock.lock()
-    droppedPending = pending; pending = nil
+    droppedPending = playoutQueue.drainAll()
+    cadenceTracker.reset()
+    let resetPreferred = DesktopDisplayCadenceTracker.initialPreferredHz(forDisplayRefreshRate: lastRefreshRate)
+    let preferredChanged = appliedPreferredHz != resetPreferred
+    appliedPreferredHz = resetPreferred
     droppedCurrent = current; current = nil
     generation &+= 1; clearRequested = true; changes &+= 1
     reportedSize = .zero; reportedFirst = false
@@ -1386,15 +1603,17 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     _ = droppedPending
     _ = droppedCurrent
     layer.isOpaque = false
+    if preferredChanged { syncMetalLinkFrameRateRangeOnRenderThread() }
     if hasDrawableTarget { drawNow() }
   }
   func stop() {
-    var droppedPending: Picture?
+    var droppedPending: [Picture] = []
     var droppedCurrent: Picture?
     lock.lock()
     stopped = true
     surfaceActive = false
-    droppedPending = pending; pending = nil
+    droppedPending = playoutQueue.drainAll()
+    cadenceTracker.reset()
     droppedCurrent = current; current = nil
     generation &+= 1
     onPicture = nil
@@ -1416,6 +1635,8 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     deadline: Double? = nil
   ) {
     var superseded: Picture?
+    var evicted: [Picture] = []
+    let nowForDraw = CACurrentMediaTime()
     lock.lock()
     let useMetalLink = metalLinkEnabled
     if useMetalLink, drawableProvider == nil {
@@ -1429,11 +1650,14 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     guard clearOnly || (surfaceActive && running) else { lock.unlock(); return }
     let desiredSize = targetDrawableSize
     let desiredScale = targetContentsScale
-    if surfaceActive, let next = pending {
-      superseded = current
-      current = next
-      pending = nil
-      changes &+= 1
+    if surfaceActive {
+      let popped = playoutQueue.dequeueNext(at: nowForDraw)
+      evicted = popped.evicted
+      if let next = popped.frame {
+        superseded = current
+        current = next
+        changes &+= 1
+      }
     }
     let picture = current, mark = changes, ticket = generation, stretch = fillsBounds
     let clear = clearRequested && picture == nil
@@ -1441,24 +1665,24 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
     let needed = clear || (surfaceActive && running && picture != nil && mark != drawn)
     let canSkipLate = skippedDeadlines < 2
     var pauseIdleLink: AnyObject?
-    let nowForIdle = CACurrentMediaTime()
     if needed {
-      lastMetalDrawAt = nowForIdle
-    } else if useMetalLink && !metalLinkStopped && !metalLinkPaused && pending == nil && !clearRequested {
+      lastMetalDrawAt = nowForDraw
+    } else if useMetalLink && !metalLinkStopped && !metalLinkPaused && playoutQueue.isEmpty && !clearRequested {
       // Keep ProMotion locked at 120/144 Hz across short interactive pauses (reading, mouse stops);
       // only pause the display link after 2 seconds of true desktop stillness to save power.
-      if lastMetalDrawAt > 0, nowForIdle - lastMetalDrawAt >= Self.metalIdlePauseSeconds {
+      if lastMetalDrawAt > 0, nowForDraw - lastMetalDrawAt >= Self.metalIdlePauseSeconds {
         metalLinkPaused = true
         pauseIdleLink = metalLinkStorage
       }
     }
     lock.unlock()
-    // Release any superseded frame outside `lock` so cross-process pipe token release never blocks callers.
+    // Release any superseded/evicted frames outside `lock` so cross-process pipe token release never blocks callers.
     _ = superseded
+    _ = evicted
     guard needed else {
       if #available(macOS 14.0, *), let link = pauseIdleLink as? CAMetalDisplayLink {
         lock.lock()
-        let stillPaused = metalLinkPaused && !metalLinkStopped && pending == nil && !clearRequested
+        let stillPaused = metalLinkPaused && !metalLinkStopped && playoutQueue.isEmpty && !clearRequested
         lock.unlock()
         if stillPaused { link.isPaused = true }
       }
@@ -1515,12 +1739,12 @@ private final class DesktopScreenMetalRenderer: DesktopScreenFrameSink {
       skippedDeadlines = 0
       clearRequested = false
       let pauseAfterClear = !running || !surfaceActive || stopped
-      if pauseAfterClear && pending == nil { metalLinkPaused = true }
-      let metalLink = (pauseAfterClear && pending == nil) ? metalLinkStorage : nil
+      if pauseAfterClear && playoutQueue.isEmpty { metalLinkPaused = true }
+      let metalLink = (pauseAfterClear && playoutQueue.isEmpty) ? metalLinkStorage : nil
       lock.unlock()
       if #available(macOS 14.0, *), let link = metalLink as? CAMetalDisplayLink {
         lock.lock()
-        let stillPaused = metalLinkPaused && !metalLinkStopped && pending == nil && !clearRequested
+        let stillPaused = metalLinkPaused && !metalLinkStopped && playoutQueue.isEmpty && !clearRequested
         lock.unlock()
         if stillPaused { link.isPaused = true }
       }
@@ -1818,10 +2042,13 @@ private final class DesktopMetalDisplayLinkDriver: NSObject, CAMetalDisplayLinkD
   weak var renderer: DesktopScreenMetalRenderer?
   init(renderer: DesktopScreenMetalRenderer) { self.renderer = renderer }
   func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
-    renderer?.draw(
-      drawableProvider: { update.drawable },
-      deadline: update.targetTimestamp
-    )
+    autoreleasepool {
+      renderer?.draw(
+        drawableProvider: { update.drawable },
+        waitTimeout: .now() + .microseconds(1500),
+        deadline: update.targetTimestamp
+      )
+    }
   }
 }
 

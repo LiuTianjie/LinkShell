@@ -36,7 +36,7 @@ internal class NativeVideoDecoderAndroid(
 ) {
   companion object {
     const val MAX_PENDING_DECODE_FRAMES = 24
-    const val MAX_PENDING_DECODE_AGE_MS = 150L
+    const val MAX_PENDING_DECODE_AGE_MS = 400L
     private const val MAX_CONSECUTIVE_KEY_FAILURES = 3
     private const val INPUT_DEQUEUE_TIMEOUT_US = 8_000L
     private const val OUTPUT_FIRST_POLL_KEY_US = 45_000L

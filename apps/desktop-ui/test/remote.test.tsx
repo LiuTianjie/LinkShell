@@ -2123,4 +2123,117 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
     });
     expect(container.textContent).toContain("直连");
   });
+
+  it("edge-triggers live control IPC once and updates 1 Hz telemetry without spamming control messages", async () => {
+    const remoteMac = makeMockComputer(
+      "wss://gateway.itool.tech:machine-edge-live",
+      "darwin",
+      "Mac Studio LAN",
+    );
+    const mockConn = makeMockConnection(remoteMac, async (method) => {
+      if (method === "screen.access") {
+        return { supported: true, recording: true, control: true };
+      }
+      if (method === "screen.start") {
+        return {
+          port: 49325,
+          token: "tok-edge",
+          displays: [{ index: 0, name: "Studio Display" }],
+        };
+      }
+      return {};
+    });
+    engine.state.setState({ computers: [remoteMac], connection: mockConn });
+    routerStore.getState().openScreen(remoteMac.key);
+    screenPreferencesStore.getState().setControl(true);
+    installPreloadBridge("darwin");
+
+    vi.spyOn(transport, "openWebSocket").mockImplementation(async (_streams, _port, _path, events) => {
+      queueMicrotask(() => events.open());
+      return { send() {}, close() {} };
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <RemoteScreenWorkspace computerKey={remoteMac.key} />
+        </DialogProvider>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const startMsg = postedMessages.find((m) => m.action === "screen" && m.type === "start");
+    expect(startMsg).toBeDefined();
+
+    const countControlPosts = () =>
+      postedMessages.filter((m) => m.action === "screen" && m.type === "control").length;
+    const beforeLiveControls = countControlPosts();
+
+    // First live: true status transitions !live -> live and emits control ONCE.
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(DESKTOP_NATIVE_SCREEN_EVENT, {
+          detail: {
+            id: startMsg!.id,
+            type: "status",
+            status: {
+              live: true,
+              transport: "native-udp",
+              renderer: "Metal",
+              path: "lan",
+              relayed: false,
+              width: 2560,
+              height: 1440,
+              fps: 118,
+              bitrateMbps: 24.5,
+              rttMs: 7,
+            },
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(countControlPosts()).toBe(beforeLiveControls + 1);
+    expect(container.textContent).toContain("7ms");
+
+    // Five subsequent 1 Hz stats ticks with live: true & changing fps/bitrate/rtt must emit ZERO
+    // additional "control" IPC posts while still updating the isolated RTT pill in the subbar.
+    for (const [fps, bitrateMbps, rttMs] of [
+      [119, 25.1, 8],
+      [120, 26.2, 6],
+      [117, 23.4, 9],
+      [120, 24.0, 5],
+      [118, 22.8, 11],
+    ] as const) {
+      await act(async () => {
+        window.dispatchEvent(
+          new CustomEvent(DESKTOP_NATIVE_SCREEN_EVENT, {
+            detail: {
+              id: startMsg!.id,
+              type: "status",
+              status: {
+                live: true,
+                transport: "native-udp",
+                renderer: "Metal",
+                path: "lan",
+                relayed: false,
+                width: 2560,
+                height: 1440,
+                fps,
+                bitrateMbps,
+                rttMs,
+              },
+            },
+          }),
+        );
+        await Promise.resolve();
+      });
+    }
+
+    expect(countControlPosts()).toBe(beforeLiveControls + 1);
+    expect(container.textContent).toContain("11ms");
+  });
 });

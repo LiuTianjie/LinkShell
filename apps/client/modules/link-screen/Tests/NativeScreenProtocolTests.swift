@@ -188,14 +188,20 @@ final class NativeScreenProtocolTests: XCTestCase {
       XCTFail("Expected front KEY anchor")
     }
 
-    // Stale > 150 ms multi-frame delta queue sheds at dequeue time.
+    // 300 ms Wi-Fi pause does NOT shed under 400 ms age guard; > 400 ms backlog sheds cleanly.
     _ = mailbox.enqueue(meta: meta(id: 30), payload: 30, now: 20.0)
     _ = mailbox.enqueue(meta: meta(id: 31), payload: 31, now: 20.01)
-    if case .staleShed(let frameId, _, let markRecovery) = mailbox.dequeueNext(now: 20.25) {
-      XCTAssertEqual(frameId, 31)
+    if case .frame(let entry, _, _) = mailbox.dequeueNext(now: 20.30) {
+      XCTAssertEqual(entry.meta.frameId, 30)
+    } else {
+      XCTFail("300 ms Wi-Fi pause must NOT trip the 400 ms stale-delta age guard")
+    }
+    _ = mailbox.enqueue(meta: meta(id: 32), payload: 32, now: 20.02)
+    if case .staleShed(let frameId, _, let markRecovery) = mailbox.dequeueNext(now: 20.45) {
+      XCTAssertEqual(frameId, 32)
       XCTAssertTrue(markRecovery)
     } else {
-      XCTFail("Expected staleShed for >150ms delta backlog")
+      XCTFail("Expected staleShed for >400ms delta backlog")
     }
 
     // New LTR refresh supersedes any queued stale frames immediately.

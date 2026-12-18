@@ -26,9 +26,10 @@ public final class NativeDirectReceiver {
 
   // Bounded single-consumer decode mailbox: absorbs 3–16 frame Wi-Fi aggregation / `take_ready()`
   // bursts (hardware VT drains 16 HEVC frames in ~15–25 ms with zero recovery) while shedding
-  // genuinely backed-up delta queues (> 24 frames or > 150 ms old) via LTR-preserving soft recovery.
+  // genuinely backed-up delta queues (> 24 frames or > 400 ms old, aligned with 400 ms transport
+  // frame deadline so 150–332 ms Wi-Fi radio pauses never trigger false discontinuity storms).
   public static let maxPendingDecodeFrames = 24
-  public static let maxPendingDecodeAgeSeconds: Double = 0.150
+  public static let maxPendingDecodeAgeSeconds: Double = 0.400
 
   public enum DecodeFeedback: Equatable, Sendable {
     /// Hardware decode succeeded (or stored parameter sets) -> `decode_ok = 1`.
@@ -95,8 +96,11 @@ public final class NativeDirectReceiver {
   private var lastScrollPointerSentAt: Double = -10
   private var scrollFlushTimer: DispatchSourceTimer?
 
-  // Live telemetry counters
+  // Live telemetry counters (updated lock-only on `decodeQueue` hot path so steady-state 120 Hz
+  // decoded frames never dispatch closures onto the shared control/stats `queue`).
+  private let frameTelemetryLock = NSLock()
   private var decodedFramesSincePoll: UInt64 = 0
+  private var hotReceivedFirstFrame = false
   private var lastStatsBytes: UInt64 = 0
   private var lastStatsAt: Double = 0
   private var lastWidth = 0
@@ -432,7 +436,7 @@ public final class NativeDirectReceiver {
       if !countOverflow && !ageOverflow {
         pendingDecodeFrames.append(entry)
       } else {
-        // True saturation (> 24 frames or > 150 ms delta backlog): shed stale deltas cleanly via
+        // True saturation (> 24 frames or > 400 ms delta backlog): shed stale deltas cleanly via
         // LTR-preserving soft recovery instead of wiping confirmed LTR and triggering an IDR storm.
         // Never discard an unread front IDR/LTR anchor when deltas overflow behind it.
         let frontAnchor = pendingDecodeFrames.first.flatMap { ($0.meta.isKey || $0.meta.isLtrRefresh) ? $0 : nil }
@@ -478,7 +482,7 @@ public final class NativeDirectReceiver {
            !head.meta.isKey && !head.meta.isLtrRefresh,
            !pendingDecodeFrames.isEmpty,
            now - head.enqueuedAt > Self.maxPendingDecodeAgeSeconds {
-          // Stale multi-frame delta backlog still backed up past 150 ms at dequeue time:
+          // Stale multi-frame delta backlog still backed up past 400 ms at dequeue time:
           // shed remaining queued deltas via LTR-preserving soft discontinuity.
           let newestShedId = pendingDecodeFrames.last?.meta.frameId ?? head.meta.frameId
           let newestSession = pendingDecodeFrames.last?.session ?? head.session
@@ -550,18 +554,28 @@ public final class NativeDirectReceiver {
         } else {
           frameSink.receiveImmediate(frame)
         }
-        queue.async { [weak self] in
-          guard let self, !self.closed else { return }
-          self.decodedFramesSincePoll += 1
-          let formatChanged = self.lastWidth != frame.width
-            || self.lastHeight != frame.height
-            || self.lastCodec != meta.codec
-            || self.lastChroma != actualChroma
-          self.lastWidth = frame.width
-          self.lastHeight = frame.height
-          self.lastCodec = meta.codec
-          self.lastChroma = actualChroma
-          if !self.receivedFirstFrame || formatChanged {
+        frameTelemetryLock.lock()
+        decodedFramesSincePoll &+= 1
+        let wasFirstHot = !hotReceivedFirstFrame
+        let formatChanged = lastWidth != frame.width
+          || lastHeight != frame.height
+          || lastCodec != meta.codec
+          || lastChroma != actualChroma
+        if wasFirstHot || formatChanged {
+          hotReceivedFirstFrame = true
+          lastWidth = frame.width
+          lastHeight = frame.height
+          lastCodec = meta.codec
+          lastChroma = actualChroma
+        }
+        frameTelemetryLock.unlock()
+
+        if wasFirstHot || formatChanged {
+          let frameWidth = frame.width
+          let frameHeight = frame.height
+          let frameCodec = meta.codec
+          queue.async { [weak self] in
+            guard let self, !self.closed else { return }
             let wasFirst = !self.receivedFirstFrame
             self.receivedFirstFrame = true
             let isRelayed = self.transport?.stats()?.isRelayed ?? self.lastIsRelayed
@@ -571,10 +585,10 @@ public final class NativeDirectReceiver {
               "hardware": true,
               "transport": "native-udp",
               "renderer": "Metal",
-              "codec": actualChroma == .yuv444 ? "\(meta.codec.label) 4:4:4" : meta.codec.label,
+              "codec": actualChroma == .yuv444 ? "\(frameCodec.label) 4:4:4" : frameCodec.label,
               "chroma": actualChroma.label,
-              "width": frame.width,
-              "height": frame.height,
+              "width": frameWidth,
+              "height": frameHeight,
               "path": self.currentPathLabel(isLan: self.lastIsLan, relayed: isRelayed),
               "relayed": isRelayed,
               "rttMs": Int((Double(self.lastRttUs) / 1000.0).rounded()),
@@ -939,7 +953,7 @@ public final class NativeDirectReceiver {
     cfg.bindAddr = "0.0.0.0:0"
     cfg.advertisedIPs = localIPs
     cfg.handshakeTimeoutMs = Self.handshakeTimeoutMs(for: reachability, hasTurn: hasTurn)
-    cfg.frameDeadlineMs = 150
+    cfg.frameDeadlineMs = 400
     cfg.supportsHevc = !preferH264 && NativeVideoDecoder.supportsHardwareHevc
     cfg.supportsYuv444 = !preferH264 && NativeVideoDecoder.supportsHardware444
     cfg.supportsLtr = true
@@ -1120,8 +1134,15 @@ public final class NativeDirectReceiver {
     let now = ProcessInfo.processInfo.systemUptime
     let dt = max(0.1, now - lastStatsAt)
     lastStatsAt = now
-    let fps = Int((Double(decodedFramesSincePoll) / dt).rounded())
+    frameTelemetryLock.lock()
+    let frames = decodedFramesSincePoll
     decodedFramesSincePoll = 0
+    let liveWidth = lastWidth
+    let liveHeight = lastHeight
+    let liveCodec = lastCodec
+    let liveChroma = lastChroma
+    frameTelemetryLock.unlock()
+    let fps = Int((Double(frames) / dt).rounded())
     let deltaBytes = stats.bytesReceived >= lastStatsBytes ? (stats.bytesReceived - lastStatsBytes) : 0
     lastStatsBytes = stats.bytesReceived
     let mbps = (Double(deltaBytes) * 8.0 / dt / 1_000_000.0 * 10.0).rounded() / 10.0
@@ -1135,10 +1156,10 @@ public final class NativeDirectReceiver {
       "rttMs": Int((Double(stats.rttUs) / 1000.0).rounded()),
       "fps": fps,
       "bitrateMbps": mbps,
-      "width": lastWidth,
-      "height": lastHeight,
-      "codec": lastChroma == .yuv444 ? "\(lastCodec.label) 4:4:4" : lastCodec.label,
-      "chroma": lastChroma.label,
+      "width": liveWidth,
+      "height": liveHeight,
+      "codec": liveChroma == .yuv444 ? "\(liveCodec.label) 4:4:4" : liveCodec.label,
+      "chroma": liveChroma.label,
       "audioAvailable": audioAvailable,
       "audioMuted": audioMuted,
       "fecRecovered": stats.fecRecoveredShards,

@@ -106,7 +106,7 @@ internal data class NativeTransportConfig(
   val minBitrateBps: Int = 300_000,
   val maxBitrateBps: Int = 45_000_000,
   val handshakeTimeoutMs: Int = 2500,
-  val frameDeadlineMs: Int = 150,
+  val frameDeadlineMs: Int = 400,
   val supportsHevc: Boolean = true,
   val supportsYuv444: Boolean = false,
   val supportsLtr: Boolean = true,

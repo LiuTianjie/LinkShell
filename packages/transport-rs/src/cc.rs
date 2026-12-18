@@ -66,6 +66,7 @@ pub struct DesktopCongestionController {
     min_rtt_us: f64,
     peer_is_private_lan: bool,
     is_lan: bool,
+    is_lan_exit_streak: u8,
     lan_fast_started: bool,
     /// Active on initial non-LAN connections so Frame #1 starts at a disciplined <=6 Mbps /
     /// <=96 KB keyframe budget (preventing 5.5 Mbps WAN cold-start NACK storms) and ramps
@@ -97,9 +98,12 @@ pub struct DesktopCongestionController {
     peak_queued_bytes_window: usize,
     last_media_tx_us: u64,
 
-    // Wi-Fi-friendly LAN floor auto-lift tracking
+    // Wi-Fi-friendly LAN floor auto-lift & sustained overuse tracking
     sustained_overuse_count: u32,
     consecutive_owd_spikes: u32,
+    overuse_since_us: u64,
+    inflight_since_us: u64,
+    owd_spike_samples: VecDeque<(u64, u64)>, // (now_us, excess_us) rolling 15s window
 
     // Loss classification
     random_loss_ewma: f32,
@@ -128,6 +132,7 @@ impl DesktopCongestionController {
             min_rtt_us: f64::MAX,
             peer_is_private_lan: false,
             is_lan: false,
+            is_lan_exit_streak: 0,
             lan_fast_started: false,
             wan_startup: true,
             wan_startup_capped: false,
@@ -152,6 +157,9 @@ impl DesktopCongestionController {
             last_media_tx_us: 0,
             sustained_overuse_count: 0,
             consecutive_owd_spikes: 0,
+            overuse_since_us: 0,
+            inflight_since_us: 0,
+            owd_spike_samples: VecDeque::with_capacity(64),
             random_loss_ewma: 0.0,
             congestion_loss_ewma: 0.0,
             last_loss_class: LossClass::None,
@@ -175,12 +183,21 @@ impl DesktopCongestionController {
     /// stale baseline from the old path can never cause permanent false `Overusing` or stale `is_lan`.
     pub fn on_path_switched(&mut self, private_lan: bool, path_rtt_us: Option<u64>) {
         self.peer_is_private_lan = private_lan;
+        self.is_lan = false;
+        self.is_lan_exit_streak = 0;
         self.owd_samples.clear();
+        self.owd_spike_samples.clear();
+        self.bw_samples.clear();
+        self.recent_net_limited_bw_bps = 0.0;
+        self.delivered_bitrate_bps = 0.0;
+        self.net_limited_streak = 0;
         self.min_owd_us = None;
         self.owd_excess_ms = 0.0;
         self.prev_owd_excess_ms = 0.0;
         self.owd_gradient_ms_per_s = 0.0;
         self.consecutive_owd_spikes = 0;
+        self.overuse_since_us = 0;
+        self.inflight_since_us = 0;
         self.sustained_overuse_count = 0;
         self.state = CongestionState::Normal;
         if let Some(rtt_us) = path_rtt_us {
@@ -220,6 +237,7 @@ impl DesktopCongestionController {
                 self.delivered_bitrate_bps = cap;
             }
             self.is_lan = false;
+            self.is_lan_exit_streak = 0;
             self.burst_credit_bytes = self.burst_credit_bytes.min(self.max_burst_credit_bytes());
         }
     }
@@ -257,21 +275,51 @@ impl DesktopCongestionController {
             // A TURN-relayed connection must NEVER classify as LAN even if the relay POP
             // sits in the same city at <8ms RTT.
             self.is_lan = false;
+            self.is_lan_exit_streak = 0;
             return;
         }
         if !self.min_rtt_us.is_finite() {
             return;
         }
-        // RFC1918/loopback Wi-Fi 6 LANs sit at 6-25 ms min RTT (up to ~32 ms on cold Wi-Fi ARP/PS-Poll
-        // wake or mesh hops) with transient 60-100 ms scan spikes; keep `is_lan = true` while
-        // `min_rtt < 35 ms`. Public/CGNAT/Tailscale paths still require sub-8 ms RTT to classify as LAN.
-        let (min_cap, srtt_cap) = if self.peer_is_private_lan {
-            (35_000.0, 120_000.0)
+        // Asymmetric Schmitt-trigger hysteresis + 3-sample sticky exit guard so Wi-Fi 512-TU
+        // radio pauses (92-332ms) never chatter `is_lan` between LAN and WAN at a knife-edge.
+        if self.peer_is_private_lan {
+            // RFC1918 / loopback / ULA / link-local / same-/64 on-link Global IPv6.
+            if !self.is_lan {
+                if self.min_rtt_us < 35_000.0
+                    && (self.srtt_us <= 0.0 || self.srtt_us < 100_000.0)
+                {
+                    self.is_lan = true;
+                    self.is_lan_exit_streak = 0;
+                }
+            } else if self.min_rtt_us >= 150_000.0 || self.srtt_us >= 250_000.0 {
+                self.is_lan_exit_streak = self.is_lan_exit_streak.saturating_add(1);
+                if self.is_lan_exit_streak >= 3 {
+                    self.is_lan = false;
+                    self.is_lan_exit_streak = 0;
+                }
+            } else {
+                self.is_lan_exit_streak = 0;
+            }
         } else {
-            (8_000.0, 25_000.0)
-        };
-        self.is_lan =
-            self.min_rtt_us < min_cap && (self.srtt_us <= 0.0 || self.srtt_us < srtt_cap);
+            // Public IPv4 / cross-subnet Global IPv6 / Tailscale CGNAT.
+            if !self.is_lan {
+                if self.min_rtt_us < 8_000.0
+                    && (self.srtt_us <= 0.0 || self.srtt_us < 18_000.0)
+                {
+                    self.is_lan = true;
+                    self.is_lan_exit_streak = 0;
+                }
+            } else if self.srtt_us >= 60_000.0 {
+                self.is_lan_exit_streak = self.is_lan_exit_streak.saturating_add(1);
+                if self.is_lan_exit_streak >= 3 {
+                    self.is_lan = false;
+                    self.is_lan_exit_streak = 0;
+                }
+            } else {
+                self.is_lan_exit_streak = 0;
+            }
+        }
     }
 
     fn lan_floor_bps(&self) -> Option<f64> {
@@ -389,7 +437,18 @@ impl DesktopCongestionController {
             .min()
             .unwrap_or(raw_owd_us);
         self.min_owd_us = Some(min_owd);
-        let excess_ms = ((raw_owd_us.saturating_sub(min_owd)) as f64 / 1000.0).max(0.0);
+        let excess_us = raw_owd_us.saturating_sub(min_owd).max(0) as u64;
+        let excess_ms = excess_us as f64 / 1000.0;
+        if excess_us >= 25_000 {
+            self.owd_spike_samples.push_back((fb.now_us, excess_us.min(400_000)));
+        }
+        while let Some(&(ts, _)) = self.owd_spike_samples.front() {
+            if fb.now_us.saturating_sub(ts) > 15_000_000 {
+                self.owd_spike_samples.pop_front();
+            } else {
+                break;
+            }
+        }
 
         let fb_gap_us = if self.last_feedback_us > 0 && fb.now_us > self.last_feedback_us {
             fb.now_us - self.last_feedback_us
@@ -406,7 +465,13 @@ impl DesktopCongestionController {
             let instant_grad = (excess_ms - self.prev_owd_excess_ms) / dt_s;
             self.owd_gradient_ms_per_s = self.owd_gradient_ms_per_s * 0.70 + instant_grad * 0.30;
             self.prev_owd_excess_ms = excess_ms;
-            self.owd_excess_ms = self.owd_excess_ms * 0.4 + excess_ms * 0.6;
+            if excess_ms < self.owd_excess_ms {
+                // Queue is actively draining: snap EWMA down rapidly so a single Wi-Fi radio pause
+                // never leaves a phantom >22ms EWMA tail across subsequent 0ms clean feedbacks.
+                self.owd_excess_ms = self.owd_excess_ms * 0.20 + excess_ms * 0.80;
+            } else {
+                self.owd_excess_ms = self.owd_excess_ms * 0.4 + excess_ms * 0.6;
+            }
         }
         self.last_feedback_us = fb.now_us;
 
@@ -456,9 +521,20 @@ impl DesktopCongestionController {
                 if !is_app_limited {
                     self.net_limited_streak = self.net_limited_streak.saturating_add(1);
                     self.bw_samples.push_back((fb.now_us, bps));
+                    // Never let a 120-250ms Wi-Fi radio blackout interval pull `recent_net_limited_bw_bps`
+                    // artificially downward; only accept downward samples on continuous <=120ms intervals,
+                    // UNLESS continuous deep-buffer overuse has already lasted >=500ms.
+                    let current_overuse_dur_us = if self.overuse_since_us > 0 {
+                        fb.now_us.saturating_sub(self.overuse_since_us)
+                    } else {
+                        0
+                    };
+                    let is_pause_gap = delta_us > 120_000
+                        && bps < self.recent_net_limited_bw_bps
+                        && current_overuse_dur_us < 500_000;
                     if self.recent_net_limited_bw_bps <= 0.0 {
                         self.recent_net_limited_bw_bps = bps;
-                    } else {
+                    } else if !is_pause_gap {
                         self.recent_net_limited_bw_bps =
                             self.recent_net_limited_bw_bps * 0.65 + bps * 0.35;
                     }
@@ -525,23 +601,42 @@ impl DesktopCongestionController {
         };
         self.last_loss_class = loss_class;
 
-        // 4. Bitrate control decisions: smooth OWD backoff (NO 16x cliff!) + Wi-Fi-friendly LAN floor.
-        let rtt_floor_us = self.srtt_us.clamp(25_000.0, 250_000.0) as u64;
+        // 4. Bitrate control decisions: sustained OWD confirmation + zero-loss delivered floor
+        //    + symmetric recovery so 512-TU Wi-Fi radio pauses never ratchet 20+ Mbps links down to 1-2 Mbps.
+        let backoff_cooldown_us = if loss_class == LossClass::Congestion {
+            self.srtt_us.clamp(45_000.0, 200_000.0) as u64
+        } else {
+            // Delay-only backoff: at most once per max(2*SRTT, 150ms) so a single Wi-Fi pause drain
+            // never stacks 3-5 consecutive multiplicative cuts inside one burst.
+            (self.srtt_us * 2.0).clamp(150_000.0, 350_000.0) as u64
+        };
 
-        let raw_owd_overuse = self.owd_excess_ms > 22.0
-            || (self.owd_excess_ms > 14.0 && self.owd_gradient_ms_per_s > 18.0);
+        // Require raw `excess_ms > 18.0` so clean 0ms draining feedbacks never extend an EWMA spike!
+        let raw_owd_overuse = excess_ms > 18.0
+            && (self.owd_excess_ms > 22.0
+                || (self.owd_excess_ms > 14.0 && self.owd_gradient_ms_per_s > 18.0));
         if raw_owd_overuse {
             self.consecutive_owd_spikes = self.consecutive_owd_spikes.saturating_add(1);
+            if self.overuse_since_us == 0 {
+                self.overuse_since_us = fb.now_us.max(1);
+            }
         } else {
             self.consecutive_owd_spikes = 0;
+            self.overuse_since_us = 0;
         }
-        // On private Wi-Fi LANs, tolerate single-sample scan/aggregation jitter blips unless
-        // OWD excess is sustained (>=2 feedbacks) or accompanied by real loss.
-        let severe_queue = if self.is_lan && self.peer_is_private_lan {
-            self.owd_excess_ms > 32.0
-                || (raw_owd_overuse && self.consecutive_owd_spikes >= 2)
+        let overuse_dur_us = if self.overuse_since_us > 0 {
+            fb.now_us.saturating_sub(self.overuse_since_us)
         } else {
-            raw_owd_overuse
+            0
+        };
+        // Require sustained multi-sample queueing across ALL paths before delay-only backoff
+        // (real congestion loss bypasses this immediately via `loss_class == LossClass::Congestion`).
+        let severe_queue = if self.is_lan && self.peer_is_private_lan {
+            (self.consecutive_owd_spikes >= 3 && overuse_dur_us >= 100_000)
+                || self.consecutive_owd_spikes >= 4
+        } else {
+            self.consecutive_owd_spikes >= 3
+                || (self.consecutive_owd_spikes >= 2 && overuse_dur_us >= 120_000)
         };
         let congestion_event = severe_queue || loss_class == LossClass::Congestion;
 
@@ -553,22 +648,44 @@ impl DesktopCongestionController {
             if self.consecutive_owd_spikes >= 2 || loss_class == LossClass::Congestion {
                 self.wan_startup = false;
             }
+            // Only auto-lift `lan_floor_bps` under genuine congestion loss OR sustained throughput
+            // starvation below the 14 Mbps LAN floor (NEVER on zero-loss 25 Mbps Wi-Fi pauses!).
             if self.owd_excess_ms > 35.0
-                && (self.congestion_loss_ewma >= 0.015 || self.net_limited_streak >= 3)
+                && (self.congestion_loss_ewma >= 0.015
+                    || (self.net_limited_streak >= 3
+                        && self.recent_net_limited_bw_bps > 0.0
+                        && self.recent_net_limited_bw_bps < 14_000_000.0))
             {
                 self.sustained_overuse_count = self.sustained_overuse_count.saturating_add(1);
             }
-            if fb.now_us.saturating_sub(self.last_decrease_us) >= rtt_floor_us {
-                // Smooth multiplicative reduction (0.85x on OWD overuse, down to 0.75x on heavy
-                // congestion loss) — NEVER cliff-drop to app-limited `delivered * 0.92`!
+            if fb.now_us.saturating_sub(self.last_decrease_us) >= backoff_cooldown_us {
+                let is_zero_loss_delay =
+                    loss_class != LossClass::Congestion && self.congestion_loss_ewma < 0.005;
+                let deep_bufferbloat = overuse_dur_us >= 1_000_000
+                    || (self.owd_excess_ms > 150.0 && overuse_dur_us >= 500_000);
                 let factor = if loss_class == LossClass::Congestion {
                     (0.85 - (loss_ratio as f64 * 0.5).min(0.10)).clamp(0.75, 0.85)
-                } else {
+                } else if deep_bufferbloat {
                     0.85
+                } else {
+                    0.90
                 };
                 let mut reduced = self.target_bitrate_bps * factor;
                 if let Some(floor) = self.lan_floor_bps() {
                     reduced = reduced.max(floor);
+                }
+                if is_zero_loss_delay && self.recent_net_limited_bw_bps > 0.0 && !deep_bufferbloat {
+                    // Zero-loss delay-only floor: a link delivering 15-27 Mbps with <0.5% congestion
+                    // loss must NEVER crash to 1.2-2.0 Mbps from wireless/cellular radio pauses, while
+                    // continuous deep bufferbloat (>=500ms at >150ms OWD or >=1s overuse) lifts the floor
+                    // so zero-loss 4-5 Mbps deep-buffer ISP/4G links drain cleanly to bottleneck rate.
+                    let proven_bw = self
+                        .recent_net_limited_bw_bps
+                        .max(self.delivered_bitrate_bps * 0.85);
+                    let delay_floor = (proven_bw * 0.70)
+                        .min(max_bps)
+                        .min(self.target_bitrate_bps);
+                    reduced = reduced.max(delay_floor);
                 }
                 self.target_bitrate_bps = reduced.clamp(min_bps, max_bps);
 
@@ -584,17 +701,21 @@ impl DesktopCongestionController {
                     .max(self.target_bitrate_bps * 1.35)
                     .clamp(min_bps * 1.5, max_bps * 2.5);
                 self.pacing_ceiling_bps = Some(ceil);
-                // Trim burst credit moderately on congestion so recovery frames still clear cleanly.
-                self.burst_credit_bytes *= 0.65;
+                // Trim burst credit moderately without collapsing below a full frame burst on zero-loss delay.
+                let credit_scale = if is_zero_loss_delay { 0.80 } else { 0.65 };
+                let credit_floor = if is_zero_loss_delay { 32_768.0 } else { 16_384.0 };
+                self.burst_credit_bytes = (self.burst_credit_bytes * credit_scale)
+                    .max(credit_floor)
+                    .min(self.max_burst_credit_bytes());
                 self.last_decrease_us = fb.now_us;
             }
         } else if (self.owd_excess_ms < 8.0 && self.owd_gradient_ms_per_s <= 5.0)
             || (!self.is_lan
                 && !self.wan_startup
-                && self.delivered_bitrate_bps > self.target_bitrate_bps * 1.5
+                && self.delivered_bitrate_bps > self.target_bitrate_bps * 1.4
                 && self.congestion_loss_ewma < 0.005
-                && self.owd_excess_ms < 10.0
-                && self.owd_gradient_ms_per_s <= 5.0)
+                && self.owd_excess_ms < 12.0
+                && self.owd_gradient_ms_per_s <= 8.0)
         {
             self.state = CongestionState::Normal;
             self.sustained_overuse_count = self.sustained_overuse_count.saturating_sub(1);
@@ -604,15 +725,15 @@ impl DesktopCongestionController {
                 && self.last_measured_bps >= self.target_bitrate_bps * 0.35;
             let wan_clean_headroom = !self.is_lan
                 && !startup_active
-                && self.delivered_bitrate_bps > self.target_bitrate_bps * 1.5
+                && self.delivered_bitrate_bps > self.target_bitrate_bps * 1.4
                 && self.congestion_loss_ewma < 0.005
-                && self.owd_excess_ms < 10.0;
+                && self.owd_excess_ms < 12.0;
             let probe_interval_us = if startup_active {
                 (self.srtt_us as u64).clamp(75_000, 120_000)
             } else if self.is_lan {
                 120_000
             } else if wan_clean_headroom {
-                180_000
+                120_000
             } else {
                 250_000
             };
@@ -624,7 +745,7 @@ impl DesktopCongestionController {
                 } else if self.is_lan {
                     (1.12, 250_000.0)
                 } else if wan_clean_headroom {
-                    (1.15, 150_000.0)
+                    (1.18, 250_000.0)
                 } else {
                     (1.07, 80_000.0)
                 };
@@ -656,20 +777,53 @@ impl DesktopCongestionController {
     }
 
     pub fn on_feedback_timeout(&mut self, now_us: u64, has_inflight: bool) {
-        if !has_inflight || self.last_feedback_us == 0 {
+        let active_tx = has_inflight
+            || (self.last_media_tx_us > 0
+                && now_us.saturating_sub(self.last_media_tx_us) <= 150_000);
+        if !active_tx {
+            // Only clear `inflight_since_us` after true desktop stillness (>150ms since last media TX),
+            // never during 3-12ms empty-pacer gaps between active small delta frames!
+            self.inflight_since_us = 0;
             return;
         }
-        let timeout_us = (self.srtt_us * 4.0).clamp(150_000.0, 1_000_000.0) as u64;
-        if now_us.saturating_sub(self.last_feedback_us) > timeout_us
+        if self.inflight_since_us == 0 {
+            // Anchor timeout to when traffic actually became active so waking from a >450ms
+            // still desktop NEVER triggers an immediate bogus timeout slash before packets fly!
+            self.inflight_since_us = now_us.max(1);
+            return;
+        }
+        if self.last_feedback_us == 0 {
+            return;
+        }
+        let ref_us = self.last_feedback_us.max(self.inflight_since_us);
+        // Floor at 450ms so real 512-TU Wi-Fi radio pauses (92-332ms) never fire feedback timeout!
+        let timeout_us = (self.srtt_us * 4.0).clamp(450_000.0, 1_200_000.0) as u64;
+        if now_us.saturating_sub(ref_us) > timeout_us
             && now_us.saturating_sub(self.last_decrease_us) > timeout_us
         {
-            self.target_bitrate_bps =
-                (self.target_bitrate_bps * 0.75).max(self.cfg.min_bitrate_bps as f64);
-            self.burst_credit_bytes *= 0.25;
+            let mut reduced = self.target_bitrate_bps * 0.85;
+            if let Some(floor) = self.lan_floor_bps() {
+                reduced = reduced.max(floor);
+            }
+            self.target_bitrate_bps = reduced.max(self.cfg.min_bitrate_bps as f64);
+            self.burst_credit_bytes = (self.burst_credit_bytes * 0.50)
+                .max(32_768.0)
+                .min(self.max_burst_credit_bytes());
             self.last_decrease_us = now_us;
             self.wan_startup = false;
             self.state = CongestionState::Overusing;
         }
+    }
+
+    /// Maximum raw OWD spike observed in the last 15 seconds (microseconds), used to adapt
+    /// Sender pacing-queue delta deadlines safely across real Wi-Fi radio pauses.
+    pub fn max_recent_owd_excess_us(&self, now_us: u64) -> u64 {
+        self.owd_spike_samples
+            .iter()
+            .filter(|&&(ts, _)| now_us.saturating_sub(ts) <= 15_000_000)
+            .map(|&(_, v)| v)
+            .max()
+            .unwrap_or(0)
     }
 
     fn max_burst_credit_bytes(&self) -> f64 {
@@ -1380,6 +1534,335 @@ mod tests {
         assert!(
             cc.target_bitrate_bps() >= 15_000_000,
             "clean steady-state WAN headroom must reclaim >=15M rapidly after relay lift (got {})",
+            cc.target_bitrate_bps()
+        );
+    }
+
+    #[test]
+    fn wifi_512tu_250ms_pause_storm_preserves_lan_and_high_bitrate() {
+        // Reproduces exact real-world m4/air1 512-TU (524ms) Wi-Fi radio blackout storm:
+        // 10 seconds of steady 25 Mbps delivery interrupted every 524ms by a 250ms radio pause
+        // (0% packet loss, 14ms baseline RTT).
+        for &is_private_lan in &[true, false] {
+            let mut cc = DesktopCongestionController::new(CcConfig {
+                initial_bitrate_bps: 25_000_000,
+                min_bitrate_bps: 350_000,
+                max_bitrate_bps: 50_000_000,
+                max_queue_ms: 60.0,
+            });
+            cc.set_peer_private_lan(is_private_lan);
+            let base_rtt = if is_private_lan { 14_000 } else { 36_000 };
+            cc.on_handshake_rtt(base_rtt, 1_000_000);
+
+            // Warm up 1.5s of clean 25 Mbps delivery (WAN ramps out of startup cleanly).
+            let mut now = 1_000_000u64;
+            let mut acked = 0u64;
+            for _ in 0..30 {
+                now += 50_000;
+                cc.set_queued_bytes(10_000);
+                cc.on_packet_sent(156_250, now - 10_000, false);
+                acked += 156_250; // 25 Mbps
+                cc.on_feedback(NetworkFeedback {
+                    now_us: now,
+                    echoed_send_us: now - base_rtt,
+                    recv_now_us: now - base_rtt / 2,
+                    acked_bytes_total: acked,
+                    lost_packets: 0,
+                    received_packets: 120,
+                });
+            }
+            let initial_is_lan = cc.is_lan();
+            assert_eq!(initial_is_lan, is_private_lan);
+            assert!(
+                cc.target_bitrate_bps() >= 20_000_000,
+                "pre-storm target should be >=20 Mbps (is_private_lan={is_private_lan}, got {})",
+                cc.target_bitrate_bps()
+            );
+
+            // Now run 10 seconds (~19 cycles) of 524ms-period, 250ms Wi-Fi radio pauses with 0% loss!
+            let mut lan_flips = 0u32;
+            let mut min_target = u32::MAX;
+            for _cycle in 0..19 {
+                // 250ms radio blackout: pacer stays inflight, no feedback arrives.
+                for step in 1..=5u64 {
+                    now += 50_000;
+                    cc.on_feedback_timeout(now, true);
+                    if cc.is_lan() != initial_is_lan {
+                        lan_flips += 1;
+                    }
+                    let _ = step;
+                }
+                // Radio wakes: queued packets drain in a 30ms burst with +250ms then +80ms then 0ms OWD.
+                for &(dt, extra_owd, bytes) in &[
+                    (15_000u64, 250_000u64, 200_000u64),
+                    (15_000, 80_000, 180_000),
+                    (20_000, 0, 62_500),
+                    (50_000, 0, 156_250),
+                    (50_000, 0, 156_250),
+                    (50_000, 0, 156_250),
+                    (50_000, 0, 156_250),
+                    (24_000, 0, 75_000),
+                ] {
+                    now += dt;
+                    cc.set_queued_bytes(12_000);
+                    cc.on_packet_sent(bytes as usize, now - 5_000, false);
+                    acked += bytes;
+                    cc.on_feedback(NetworkFeedback {
+                        now_us: now,
+                        echoed_send_us: now - (base_rtt + extra_owd),
+                        recv_now_us: now - base_rtt / 2,
+                        acked_bytes_total: acked,
+                        lost_packets: 0,
+                        received_packets: 100,
+                    });
+                    if cc.is_lan() != initial_is_lan {
+                        lan_flips += 1;
+                    }
+                    min_target = min_target.min(cc.target_bitrate_bps());
+                }
+            }
+
+            assert_eq!(
+                lan_flips, 0,
+                "524ms Wi-Fi pause storm must cause ZERO is_lan flips (is_private_lan={is_private_lan})"
+            );
+            assert!(
+                min_target >= 15_000_000,
+                "zero-loss 25 Mbps link under 524ms Wi-Fi pauses must NEVER collapse to 1.9 Mbps (is_private_lan={is_private_lan}, min_target={min_target})"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_to_active_after_long_still_desktop_never_triggers_feedback_timeout_slash() {
+        let mut cc = DesktopCongestionController::new(CcConfig {
+            initial_bitrate_bps: 20_000_000,
+            min_bitrate_bps: 350_000,
+            max_bitrate_bps: 40_000_000,
+            max_queue_ms: 60.0,
+        });
+        cc.set_peer_private_lan(false);
+        cc.on_handshake_rtt(30_000, 1_000_000);
+        // Ramp WAN up to ~20 Mbps.
+        let mut now = 1_000_000u64;
+        let mut acked = 0u64;
+        for _ in 0..20 {
+            now += 50_000;
+            acked += 140_000;
+            cc.set_queued_bytes(8_000);
+            cc.on_packet_sent(140_000, now - 10_000, false);
+            cc.on_feedback(NetworkFeedback {
+                now_us: now,
+                echoed_send_us: now - 30_000,
+                recv_now_us: now - 15_000,
+                acked_bytes_total: acked,
+                lost_packets: 0,
+                received_packets: 100,
+            });
+        }
+        let pre_idle = cc.target_bitrate_bps();
+        assert!(pre_idle >= 18_000_000);
+
+        // Desktop goes dead-still for 2.0 seconds (has_inflight == false).
+        cc.on_feedback_timeout(now + 100_000, false);
+        cc.on_feedback_timeout(now + 2_000_000, false);
+
+        // Sudden frame enters pacing queue at t = +2.0s! Previously microsecond 0 slashed 0.75x!
+        let wake = now + 2_000_000;
+        cc.on_feedback_timeout(wake, true);
+        cc.on_feedback_timeout(wake + 160_000, true); // +160ms (> old 150ms!)
+        cc.on_feedback_timeout(wake + 350_000, true); // +350ms (real Wi-Fi pause!)
+        assert_eq!(
+            cc.target_bitrate_bps(),
+            pre_idle,
+            "idle-to-active transition & <=350ms pause must NEVER trigger bogus feedback timeout slash"
+        );
+
+        // Genuine >450ms blackout AFTER traffic actually became inflight DOES back off smoothly.
+        cc.on_feedback_timeout(wake + 500_000, true);
+        assert!(
+            cc.target_bitrate_bps() < pre_idle,
+            "genuine >450ms inflight blackout must back off smoothly"
+        );
+    }
+
+    #[test]
+    fn schmitt_trigger_is_lan_prevents_25ms_and_120ms_knife_edge_chatter() {
+        // 1. Private/on-link LAN (min_rtt=12ms) oscillating around old 120ms cliff (117ms <-> 147.5ms).
+        let mut priv_cc = DesktopCongestionController::new(CcConfig::default());
+        priv_cc.set_peer_private_lan(true);
+        priv_cc.on_handshake_rtt(12_000, 100_000);
+        assert!(priv_cc.is_lan());
+        for _ in 0..20 {
+            priv_cc.on_keepalive_rtt(180_000);
+            assert!(priv_cc.is_lan(), "180ms Wi-Fi spikes on private LAN must never flip to WAN");
+            priv_cc.on_keepalive_rtt(115_000);
+            assert!(priv_cc.is_lan());
+        }
+
+        // 2. Non-private low-RTT peer (min_rtt=6ms) oscillating around old 25ms cliff (23.9ms <-> 25.0ms).
+        let mut pub_cc = DesktopCongestionController::new(CcConfig::default());
+        pub_cc.set_peer_private_lan(false);
+        pub_cc.on_handshake_rtt(6_000, 100_000);
+        assert!(pub_cc.is_lan());
+        for _ in 0..20 {
+            pub_cc.on_keepalive_rtt(35_000);
+            assert!(pub_cc.is_lan(), "25-35ms jitter must never chatter non-private is_lan");
+            pub_cc.on_keepalive_rtt(23_900);
+            assert!(pub_cc.is_lan());
+        }
+        // Sustained >=60ms SRTT across >=3 samples DOES cleanly exit is_lan.
+        for _ in 0..30 {
+            pub_cc.on_keepalive_rtt(90_000);
+        }
+        assert!(!pub_cc.is_lan(), "sustained >=60ms SRTT must exit non-private is_lan");
+    }
+
+    #[test]
+    fn deep_buffer_zero_loss_wan_drains_below_stale_pre_congestion_bw_and_after_lan_failover() {
+        // 1. Established 20 Mbps WAN suddenly narrows to a 4.5 Mbps deep-buffer zero-loss link
+        //    (persistent ~200ms OWD excess, 0% loss, even with >120ms feedback gaps).
+        let mut cc = DesktopCongestionController::new(CcConfig {
+            initial_bitrate_bps: 20_000_000,
+            min_bitrate_bps: 350_000,
+            max_bitrate_bps: 40_000_000,
+            max_queue_ms: 60.0,
+        });
+        cc.set_peer_private_lan(false);
+        cc.on_handshake_rtt(30_000, 1_000_000);
+        let mut now = 1_000_000u64;
+        let mut acked = 0u64;
+        // Establish 20 Mbps proven delivery first.
+        for _ in 0..25 {
+            now += 50_000;
+            acked += 125_000; // 20 Mbps
+            cc.set_queued_bytes(10_000);
+            cc.on_packet_sent(125_000, now - 5_000, false);
+            cc.on_feedback(NetworkFeedback {
+                now_us: now,
+                echoed_send_us: now - 30_000,
+                recv_now_us: now - 15_000,
+                acked_bytes_total: acked,
+                lost_packets: 0,
+                received_packets: 100,
+            });
+        }
+        assert!(cc.target_bitrate_bps() >= 18_000_000);
+
+        // Bottleneck shrinks to 4.5 Mbps with a deep zero-loss router buffer (+200ms OWD) and
+        // 150ms feedback spacing (> 120ms pause-gap threshold).
+        for _ in 0..30 {
+            now += 150_000;
+            let bytes = 84_375u64; // 4.5 Mbps over 150ms
+            acked += bytes;
+            cc.set_queued_bytes(16_000);
+            cc.on_packet_sent(bytes as usize, now - 10_000, false);
+            cc.on_feedback(NetworkFeedback {
+                now_us: now,
+                echoed_send_us: now - 230_000, // 30ms base + 200ms queue
+                recv_now_us: now - 15_000,
+                acked_bytes_total: acked,
+                lost_packets: 0,
+                received_packets: 60,
+            });
+        }
+        assert!(
+            cc.target_bitrate_bps() < 8_000_000,
+            "deep-buffer zero-loss 4.5 Mbps WAN must drain cleanly instead of pinning at 0.70*20Mbps=14Mbps (got {})",
+            cc.target_bitrate_bps()
+        );
+
+        // 2. LAN (25 Mbps) -> WAN failover clears stale LAN bandwidth floor immediately.
+        let mut failover_cc = DesktopCongestionController::new(CcConfig {
+            initial_bitrate_bps: 25_000_000,
+            min_bitrate_bps: 350_000,
+            max_bitrate_bps: 40_000_000,
+            max_queue_ms: 60.0,
+        });
+        failover_cc.set_peer_private_lan(true);
+        failover_cc.on_handshake_rtt(5_000, 1_000_000);
+        let mut t = 1_000_000u64;
+        let mut a = 0u64;
+        for _ in 0..10 {
+            t += 50_000;
+            a += 156_250; // 25 Mbps LAN
+            failover_cc.set_queued_bytes(10_000);
+            failover_cc.on_packet_sent(156_250, t - 2_000, false);
+            failover_cc.on_feedback(NetworkFeedback {
+                now_us: t,
+                echoed_send_us: t - 5_000,
+                recv_now_us: t - 2_500,
+                acked_bytes_total: a,
+                lost_packets: 0,
+                received_packets: 100,
+            });
+        }
+        failover_cc.on_path_switched(false, Some(40_000));
+        // Even app-limited / initial feedbacks on the new WAN with persistent queueing must drain
+        // cleanly below the old 0.70 * 25 Mbps = 17.5 Mbps LAN floor.
+        for i in 0..60 {
+            t += 60_000;
+            let extra = if i < 2 { 0 } else { 180_000 };
+            a += 30_000; // 4 Mbps
+            failover_cc.set_queued_bytes(0);
+            failover_cc.on_packet_sent(30_000, t - 5_000, false);
+            failover_cc.on_feedback(NetworkFeedback {
+                now_us: t,
+                echoed_send_us: t - (40_000 + extra),
+                recv_now_us: t - 20_000,
+                acked_bytes_total: a,
+                lost_packets: 0,
+                received_packets: 30,
+            });
+        }
+        assert!(
+            failover_cc.target_bitrate_bps() < 10_000_000,
+            "LAN->WAN failover must not pin target to stale 0.70*25Mbps LAN floor (got {})",
+            failover_cc.target_bitrate_bps()
+        );
+    }
+
+    #[test]
+    fn small_frame_blackout_triggers_feedback_timeout_despite_4ms_empty_pacer_gaps() {
+        let mut cc = DesktopCongestionController::new(CcConfig {
+            initial_bitrate_bps: 20_000_000,
+            min_bitrate_bps: 350_000,
+            max_bitrate_bps: 40_000_000,
+            max_queue_ms: 60.0,
+        });
+        cc.set_peer_private_lan(false);
+        cc.on_handshake_rtt(30_000, 1_000_000);
+        let mut now = 1_000_000u64;
+        let mut acked = 0u64;
+        for _ in 0..20 {
+            now += 50_000;
+            acked += 125_000;
+            cc.set_queued_bytes(8_000);
+            cc.on_packet_sent(125_000, now - 5_000, false);
+            cc.on_feedback(NetworkFeedback {
+                now_us: now,
+                echoed_send_us: now - 30_000,
+                recv_now_us: now - 15_000,
+                acked_bytes_total: acked,
+                lost_packets: 0,
+                received_packets: 100,
+            });
+        }
+        let pre_blackout = cc.target_bitrate_bps();
+        assert!(pre_blackout >= 18_000_000);
+
+        // Total 600ms peer blackout while small 10 KB delta frames fire every 8ms and each drains
+        // `paced_shards` in 4ms (toggling `has_inflight` true -> false every 4ms!).
+        let blackout_start = now;
+        for step in 0..75 {
+            let t_send = blackout_start + step * 8_000;
+            cc.on_packet_sent(10_000, t_send, false);
+            cc.on_feedback_timeout(t_send, true);
+            cc.on_feedback_timeout(t_send + 4_000, false);
+        }
+        assert!(
+            cc.target_bitrate_bps() < pre_blackout,
+            "600ms small-frame blackout with 4ms empty-pacer gaps must trigger feedback timeout (pre={pre_blackout}, post={})",
             cc.target_bitrate_bps()
         );
     }

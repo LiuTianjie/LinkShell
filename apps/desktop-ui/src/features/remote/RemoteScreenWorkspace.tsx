@@ -1,9 +1,11 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type JSX,
 } from "react";
 import { useStore } from "zustand";
@@ -64,7 +66,11 @@ import {
 import { NativeMetalStage } from "./NativeMetalStage";
 import { getRemoteCopy, localizeRemoteMessage, type RemoteCopy } from "./remote-copy";
 import { uploadDroppedFilesToScreen } from "./screen-upload";
-import type { RemoteStageStatus, ScreenTransportMode } from "./stage-types";
+import type {
+  RemoteStageStatus,
+  RemoteTelemetrySnapshot,
+  ScreenTransportMode,
+} from "./stage-types";
 import {
   resolveLocalDesktopEnv,
   useRemoteComputer,
@@ -95,6 +101,57 @@ const INITIAL_STAGE_STATUS: RemoteStageStatus = {
   telemetry: { engine: "webrtc" },
 };
 
+function sameTelemetrySnapshot(
+  a: RemoteTelemetrySnapshot,
+  b: RemoteTelemetrySnapshot,
+): boolean {
+  return (
+    a.engine === b.engine &&
+    a.transport === b.transport &&
+    a.path === b.path &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.fps === b.fps &&
+    a.codec === b.codec &&
+    a.chroma === b.chroma &&
+    a.bitrateMbps === b.bitrateMbps &&
+    a.rttMs === b.rttMs &&
+    a.hardware === b.hardware &&
+    a.displayFps === b.displayFps &&
+    a.fecRecovered === b.fecRecovered &&
+    a.ltrRecoveries === b.ltrRecoveries
+  );
+}
+
+interface TelemetryStore {
+  getSnapshot: () => RemoteTelemetrySnapshot;
+  subscribe: (listener: () => void) => () => void;
+  set: (next: RemoteTelemetrySnapshot) => void;
+}
+
+function createTelemetryStore(initial: RemoteTelemetrySnapshot): TelemetryStore {
+  let current = initial;
+  const listeners = new Set<() => void>();
+  return {
+    getSnapshot: () => current,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    set: (next) => {
+      if (sameTelemetrySnapshot(current, next)) return;
+      current = next;
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
+/**
+ * Compares structural stage status only — high-frequency 1 Hz telemetry (`fps`, `bitrateMbps`,
+ * `rttMs`) flows through `TelemetryStore` so `RemoteScreenWorkspace` never re-renders every second.
+ */
 function sameStageStatus(a: RemoteStageStatus, b: RemoteStageStatus): boolean {
   if (a === b) return true;
   if (
@@ -110,26 +167,6 @@ function sameStageStatus(a: RemoteStageStatus, b: RemoteStageStatus): boolean {
     a.error !== b.error ||
     a.notice !== b.notice ||
     a.displays.length !== b.displays.length
-  ) {
-    return false;
-  }
-  const ta = a.telemetry;
-  const tb = b.telemetry;
-  if (
-    ta.engine !== tb.engine ||
-    ta.transport !== tb.transport ||
-    ta.path !== tb.path ||
-    ta.width !== tb.width ||
-    ta.height !== tb.height ||
-    ta.fps !== tb.fps ||
-    ta.codec !== tb.codec ||
-    ta.chroma !== tb.chroma ||
-    ta.bitrateMbps !== tb.bitrateMbps ||
-    ta.rttMs !== tb.rttMs ||
-    ta.hardware !== tb.hardware ||
-    ta.displayFps !== tb.displayFps ||
-    ta.fecRecovered !== tb.fecRecovered ||
-    ta.ltrRecoveries !== tb.ltrRecoveries
   ) {
     return false;
   }
@@ -177,6 +214,158 @@ function hasFilesInTransfer(dt: DataTransfer | null | undefined): boolean {
 }
 
 /**
+ * Isolated subbar telemetry pill: subscribes only to engine/path/rounded-RTT so 1 Hz FPS/bitrate
+ * changes never repaint the workspace header (and unmounts completely in fullscreen).
+ */
+const RemoteSubbarMeta = memo(function RemoteSubbarMeta({
+  store,
+  copy,
+}: {
+  store: TelemetryStore;
+  copy: RemoteCopy;
+}): JSX.Element {
+  const summaryKey = useSyncExternalStore(
+    store.subscribe,
+    () => {
+      const t = store.getSnapshot();
+      const rtt = t.rttMs !== undefined ? Math.max(1, Math.round(t.rttMs)) : "";
+      return `${t.engine}|${t.transport ?? ""}|${t.path ?? ""}|${rtt}`;
+    },
+  );
+  const [engine, transport, path, rtt] = summaryKey.split("|");
+  const engineLabel = formatEngineLabel(
+    {
+      engine: engine as RemoteTelemetrySnapshot["engine"],
+      transport: (transport || undefined) as RemoteTelemetrySnapshot["transport"],
+    },
+    copy,
+  );
+  const pathLabel = path
+    ? formatPathLabel(path as RemoteTelemetrySnapshot["path"], copy)
+    : undefined;
+  const rttLabel = rtt ? `${rtt}ms` : undefined;
+
+  return (
+    <span className="ls-remote-subbar__meta no-drag">
+      <span>{engineLabel}</span>
+      {pathLabel ? (
+        <>
+          <span className="ls-remote-subbar__meta-sep" aria-hidden="true">
+            ·
+          </span>
+          <span>{pathLabel}</span>
+        </>
+      ) : null}
+      {rttLabel ? (
+        <>
+          <span className="ls-remote-subbar__meta-sep" aria-hidden="true">
+            ·
+          </span>
+          <span>{rttLabel}</span>
+        </>
+      ) : null}
+    </span>
+  );
+});
+
+/** Isolated telemetry popover body: subscribes only while the Popover is mounted/open. */
+const RemoteTelemetryGrid = memo(function RemoteTelemetryGrid({
+  store,
+  copy,
+  fallbackMaxFps,
+  codecShortBadge,
+}: {
+  store: TelemetryStore;
+  copy: RemoteCopy;
+  fallbackMaxFps: ScreenFpsChoice | undefined;
+  codecShortBadge: string;
+}): JSX.Element {
+  const telemetry = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  return (
+    <div className="ls-remote-telemetry-grid">
+      <div className="ls-remote-telemetry-cell">
+        <span className="ls-remote-telemetry-cell__label">
+          {copy.screenMetricEngine}
+        </span>
+        <span className="ls-remote-telemetry-cell__value">
+          {formatEngineLabel(telemetry, copy)}
+        </span>
+      </div>
+      <div className="ls-remote-telemetry-cell">
+        <span className="ls-remote-telemetry-cell__label">
+          {copy.screenMetricPath}
+        </span>
+        <span className="ls-remote-telemetry-cell__value">
+          {formatPathLabel(telemetry.path, copy)}
+        </span>
+      </div>
+      <div className="ls-remote-telemetry-cell">
+        <span className="ls-remote-telemetry-cell__label">
+          {copy.screenMetricResolution}
+        </span>
+        <span className="ls-remote-telemetry-cell__value">
+          {telemetry.width && telemetry.height
+            ? `${telemetry.width}×${telemetry.height}`
+            : "—"}
+        </span>
+      </div>
+      <div className="ls-remote-telemetry-cell">
+        <span className="ls-remote-telemetry-cell__label">
+          {copy.screenMetricFps}
+        </span>
+        <span className="ls-remote-telemetry-cell__value">
+          {telemetry.fps !== undefined
+            ? `${telemetry.fps} FPS`
+            : fallbackMaxFps
+              ? `≤ ${fallbackMaxFps} FPS`
+              : "—"}
+        </span>
+      </div>
+      <div className="ls-remote-telemetry-cell">
+        <span className="ls-remote-telemetry-cell__label">
+          {copy.screenMetricCodec}
+        </span>
+        <span className="ls-remote-telemetry-cell__value">
+          {telemetry.codec ?? codecShortBadge}
+        </span>
+      </div>
+      <div className="ls-remote-telemetry-cell">
+        <span className="ls-remote-telemetry-cell__label">
+          {copy.screenMetricBitrate}
+        </span>
+        <span className="ls-remote-telemetry-cell__value">
+          {telemetry.bitrateMbps !== undefined
+            ? `${telemetry.bitrateMbps} Mbps`
+            : "—"}
+        </span>
+      </div>
+      <div className="ls-remote-telemetry-cell">
+        <span className="ls-remote-telemetry-cell__label">
+          {copy.screenMetricRtt}
+        </span>
+        <span className="ls-remote-telemetry-cell__value">
+          {telemetry.rttMs !== undefined
+            ? `${Math.round(telemetry.rttMs)} ms`
+            : "—"}
+        </span>
+      </div>
+      <div className="ls-remote-telemetry-cell">
+        <span className="ls-remote-telemetry-cell__label">
+          {copy.screenMetricDecode}
+        </span>
+        <span className="ls-remote-telemetry-cell__value">
+          {telemetry.hardware === undefined
+            ? "—"
+            : telemetry.hardware
+              ? copy.screenDecodeHardware
+              : copy.screenDecodeSoftware}
+        </span>
+      </div>
+    </div>
+  );
+});
+
+/**
  * Unified Remote Screen Workspace (`#7` §3.4, `#10` §2.1, `#18`, `#30`).
  * Single-header contextual HUD strip (`.ls-remote-subbar`), codec selector (including HEVC / H.264 on macOS!),
  * clipboard/privacy tools, and `tabular-nums` telemetry across macOS Native Metal
@@ -215,11 +404,25 @@ export function RemoteScreenWorkspace({
   const [fallbackReason, setFallbackReason] = useState<string | undefined>(
     undefined,
   );
+  const telemetryStore = useMemo(
+    () => createTelemetryStore(INITIAL_STAGE_STATUS.telemetry),
+    [],
+  );
   const [stageStatus, setStageStatus] =
     useState<RemoteStageStatus>(INITIAL_STAGE_STATUS);
-  const handleStageStatusChange = useCallback((next: RemoteStageStatus) => {
-    setStageStatus((prev) => (sameStageStatus(prev, next) ? prev : next));
-  }, []);
+  const handleTelemetryChange = useCallback(
+    (next: RemoteTelemetrySnapshot) => {
+      telemetryStore.set(next);
+    },
+    [telemetryStore],
+  );
+  const handleStageStatusChange = useCallback(
+    (next: RemoteStageStatus) => {
+      telemetryStore.set(next.telemetry);
+      setStageStatus((prev) => (sameStageStatus(prev, next) ? prev : next));
+    },
+    [telemetryStore],
+  );
   const handleDisplayChange = useCallback(
     (nextDisplay: number) => {
       screenPreferencesStore.getState().setComputerDisplay(computerKey, nextDisplay);
@@ -298,6 +501,7 @@ export function RemoteScreenWorkspace({
   useEffect(() => {
     setFallbackReason(undefined);
     setStageStatus(INITIAL_STAGE_STATUS);
+    telemetryStore.set(INITIAL_STAGE_STATUS.telemetry);
     setStarted(true);
     setAudioEnabled(false);
     setDragOverUpload(false);
@@ -307,7 +511,7 @@ export function RemoteScreenWorkspace({
       setSystemShortcutsCaptured(false);
       void setSystemShortcutCapture(false);
     }
-  }, [canUseSystemShortcutCapture, computerKey]);
+  }, [canUseSystemShortcutCapture, computerKey, telemetryStore]);
 
   // The host keeps the curtain and lock-on-disconnect between viewers: show what it has, per
   // computer, so the first click changes what it says it changes.
@@ -1079,86 +1283,12 @@ export function RemoteScreenWorkspace({
           <h3 className="ls-remote-popover-panel__title">
             {copy.screenTelemetryTitle}
           </h3>
-          <div className="ls-remote-telemetry-grid">
-            <div className="ls-remote-telemetry-cell">
-              <span className="ls-remote-telemetry-cell__label">
-                {copy.screenMetricEngine}
-              </span>
-              <span className="ls-remote-telemetry-cell__value">
-                {formatEngineLabel(stageStatus.telemetry, copy)}
-              </span>
-            </div>
-            <div className="ls-remote-telemetry-cell">
-              <span className="ls-remote-telemetry-cell__label">
-                {copy.screenMetricPath}
-              </span>
-              <span className="ls-remote-telemetry-cell__value">
-                {formatPathLabel(stageStatus.telemetry.path, copy)}
-              </span>
-            </div>
-            <div className="ls-remote-telemetry-cell">
-              <span className="ls-remote-telemetry-cell__label">
-                {copy.screenMetricResolution}
-              </span>
-              <span className="ls-remote-telemetry-cell__value">
-                {stageStatus.telemetry.width && stageStatus.telemetry.height
-                  ? `${stageStatus.telemetry.width}×${stageStatus.telemetry.height}`
-                  : "—"}
-              </span>
-            </div>
-            <div className="ls-remote-telemetry-cell">
-              <span className="ls-remote-telemetry-cell__label">
-                {copy.screenMetricFps}
-              </span>
-              <span className="ls-remote-telemetry-cell__value">
-                {stageStatus.telemetry.fps !== undefined
-                  ? `${stageStatus.telemetry.fps} FPS`
-                  : prefs.maxFps
-                    ? `≤ ${prefs.maxFps} FPS`
-                    : "—"}
-              </span>
-            </div>
-            <div className="ls-remote-telemetry-cell">
-              <span className="ls-remote-telemetry-cell__label">
-                {copy.screenMetricCodec}
-              </span>
-              <span className="ls-remote-telemetry-cell__value">
-                {stageStatus.telemetry.codec ?? codecShortBadge}
-              </span>
-            </div>
-            <div className="ls-remote-telemetry-cell">
-              <span className="ls-remote-telemetry-cell__label">
-                {copy.screenMetricBitrate}
-              </span>
-              <span className="ls-remote-telemetry-cell__value">
-                {stageStatus.telemetry.bitrateMbps !== undefined
-                  ? `${stageStatus.telemetry.bitrateMbps} Mbps`
-                  : "—"}
-              </span>
-            </div>
-            <div className="ls-remote-telemetry-cell">
-              <span className="ls-remote-telemetry-cell__label">
-                {copy.screenMetricRtt}
-              </span>
-              <span className="ls-remote-telemetry-cell__value">
-                {stageStatus.telemetry.rttMs !== undefined
-                  ? `${Math.round(stageStatus.telemetry.rttMs)} ms`
-                  : "—"}
-              </span>
-            </div>
-            <div className="ls-remote-telemetry-cell">
-              <span className="ls-remote-telemetry-cell__label">
-                {copy.screenMetricDecode}
-              </span>
-              <span className="ls-remote-telemetry-cell__value">
-                {stageStatus.telemetry.hardware === undefined
-                  ? "—"
-                  : stageStatus.telemetry.hardware
-                    ? copy.screenDecodeHardware
-                    : copy.screenDecodeSoftware}
-              </span>
-            </div>
-          </div>
+          <RemoteTelemetryGrid
+            store={telemetryStore}
+            copy={copy}
+            fallbackMaxFps={prefs.maxFps}
+            codecShortBadge={codecShortBadge}
+          />
         </PopoverContent>
       </Popover>
 
@@ -1277,13 +1407,6 @@ export function RemoteScreenWorkspace({
     if (useNativeMetal) notifyOverlayLayout();
   }, [dragOverUpload, stageNotice, useNativeMetal]);
 
-  const livePathLabel = stageStatus.telemetry.path
-    ? formatPathLabel(stageStatus.telemetry.path, copy)
-    : undefined;
-  const liveRttLabel =
-    stageStatus.telemetry.rttMs !== undefined
-      ? `${Math.max(1, Math.round(stageStatus.telemetry.rttMs))}ms`
-      : undefined;
   const nativeOwnsFullscreenHud =
     isMacClient && useNativeMetal && canRenderStage && stageStatus.phase !== "error";
 
@@ -1354,25 +1477,7 @@ export function RemoteScreenWorkspace({
               </span>
             </span>
             {started && stageStatus.live ? (
-              <span className="ls-remote-subbar__meta no-drag">
-                <span>{formatEngineLabel(stageStatus.telemetry, copy)}</span>
-                {livePathLabel ? (
-                  <>
-                    <span className="ls-remote-subbar__meta-sep" aria-hidden="true">
-                      ·
-                    </span>
-                    <span>{livePathLabel}</span>
-                  </>
-                ) : null}
-                {liveRttLabel ? (
-                  <>
-                    <span className="ls-remote-subbar__meta-sep" aria-hidden="true">
-                      ·
-                    </span>
-                    <span>{liveRttLabel}</span>
-                  </>
-                ) : null}
-              </span>
+              <RemoteSubbarMeta store={telemetryStore} copy={copy} />
             ) : null}
           </div>
 
@@ -1491,6 +1596,7 @@ export function RemoteScreenWorkspace({
                 else if (action === "disconnect") handleDisconnect();
               }}
               onStatusChange={handleStageStatusChange}
+              onTelemetryChange={handleTelemetryChange}
               onFallback={handleStageFallback}
             />
           ) : (

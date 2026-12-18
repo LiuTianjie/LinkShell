@@ -375,6 +375,187 @@ struct NativeChromaPolicy {
   }
 }
 
+/// Smooth adaptive frame-rate policy (`120 -> 90 -> 60 fps`) for `NativeScreenSender`.
+///
+/// Prevents two real-world macOS hardware-encode cliffs observed at `2560x1440@120fps`:
+/// 1. Hardware HEVC encode time (`9.4–10.5 ms`) exceeding the `8.33 ms` 120 fps budget, causing
+///    continuous `NativeEncodeGate` backpressure drops (`bpDrops`). Stepping to `90 fps` (`11.1 ms`
+///    budget) gives rock-steady zero-drop pacing.
+/// 2. VideoToolbox LLRC VBV starvation (`vtDrops`) when CC target bitrate dips at high pixel rates
+///    (e.g. `< 10 Mbps` at `>= 1440p` leaves only ~2–10 KB/frame at 120 fps). Stepping down to
+///    `60 fps` immediately doubles the per-frame LLRC bit budget via `ExpectedFrameRate`.
+/// Steps back up only after sustained clean headroom (`>= 5 s`) so frame rate never oscillates.
+struct NativeFpsPolicy {
+  static let overloadHoldSeconds: Double = 1.2
+  static let lowBitrateHoldSeconds: Double = 1.5
+  static let vtDropWindowSeconds: Double = 1.5
+  static let vtDropTriggerCount: UInt64 = 2
+  static let downshiftCooldownSeconds: Double = 1.5
+  static let upshiftHoldSeconds: Double = 5.0
+  static let referencePixels1440p: Double = 2560.0 * 1440.0
+
+  private(set) var ceilingFps: Int = 60
+  private(set) var currentFps: Int = 60
+  private(set) var encodeMsEma: Double = 0
+  private var encodeSamples: Int = 0
+  private var lastBpDrops: Int = 0
+  private var lastVtDrops: UInt64 = 0
+  private var vtDropWindowCount: UInt64 = 0
+  private var vtDropWindowStart: Double = -.infinity
+  private var encodeOverloadSince: Double?
+  private var lowBitrateSince: Double?
+  private var cleanHeadroomSince: Double?
+  private var lastSwitchAt: Double = -.infinity
+
+  private static func ladder(for ceiling: Int) -> [Int] {
+    guard ceiling > 60 else { return [max(1, ceiling)] }
+    if ceiling > 90 { return [60, 90, ceiling] }
+    return [60, ceiling]
+  }
+
+  /// Bitrate below which 120->90 or 120/90->60 step-down should trigger (scaled to pixel count,
+  /// anchored at 14 Mbps / 10 Mbps for 2560x1440).
+  static func downBitrateThresholdBps(pixels: Int, toFps: Int) -> Int {
+    let scale = max(0.5, min(2.0, Double(max(1, pixels)) / referencePixels1440p))
+    let base1440p: Double = toFps <= 60 ? 10_000_000.0 : 14_000_000.0
+    return Int((base1440p * scale).rounded())
+  }
+
+  /// Bitrate required (with hysteresis) to step back up to `nextFps`.
+  static func upBitrateThresholdBps(pixels: Int, toFps: Int) -> Int {
+    let scale = max(0.5, min(2.0, Double(max(1, pixels)) / referencePixels1440p))
+    let base1440p: Double = toFps >= 120 ? 20_000_000.0 : 14_000_000.0
+    return Int((base1440p * scale).rounded())
+  }
+
+  mutating func configure(ceilingFps: Int, bpDrops: Int = 0, vtDrops: UInt64 = 0) {
+    let clamped = max(1, ceilingFps)
+    self.ceilingFps = clamped
+    self.currentFps = clamped
+    self.encodeMsEma = 0
+    self.encodeSamples = 0
+    self.lastBpDrops = bpDrops
+    self.lastVtDrops = vtDrops
+    self.vtDropWindowCount = 0
+    self.vtDropWindowStart = -.infinity
+    self.encodeOverloadSince = nil
+    self.lowBitrateSince = nil
+    self.cleanHeadroomSince = nil
+    self.lastSwitchAt = -.infinity
+  }
+
+  mutating func recordEncodeDurationMs(_ ms: Double) {
+    guard ms.isFinite, ms > 0 else { return }
+    encodeSamples += 1
+    if encodeMsEma <= 0 {
+      encodeMsEma = ms
+    } else {
+      encodeMsEma = encodeMsEma * 0.75 + ms * 0.25
+    }
+  }
+
+  /// Evaluates current encode time, `bpDrops`, `vtDrops`, and CC `targetBitrateBps`.
+  /// Returns the new target FPS only when a step-down or step-up should be applied.
+  mutating func evaluate(
+    width: Int,
+    height: Int,
+    targetBitrateBps: Int,
+    bpDrops: Int,
+    vtDrops: UInt64,
+    now: Double
+  ) -> Int? {
+    let rungs = Self.ladder(for: ceilingFps)
+    guard rungs.count > 1, let currentIdx = rungs.firstIndex(of: currentFps) else {
+      lastBpDrops = bpDrops
+      lastVtDrops = vtDrops
+      return nil
+    }
+
+    let bpDelta = max(0, bpDrops - lastBpDrops)
+    let vtDelta = vtDrops >= lastVtDrops ? (vtDrops - lastVtDrops) : 0
+    lastBpDrops = bpDrops
+    lastVtDrops = vtDrops
+
+    if vtDelta > 0 {
+      if now - vtDropWindowStart > Self.vtDropWindowSeconds {
+        vtDropWindowStart = now
+        vtDropWindowCount = vtDelta
+      } else {
+        vtDropWindowCount &+= vtDelta
+      }
+    } else if now - vtDropWindowStart > Self.vtDropWindowSeconds {
+      vtDropWindowCount = 0
+    }
+
+    let pixels = max(1, width * height)
+    let budgetMs = 1000.0 / Double(currentFps)
+    let encodeSaturated = encodeSamples >= 6 && encodeMsEma > budgetMs * 0.95
+    let severeLowBitrate = targetBitrateBps < Self.downBitrateThresholdBps(pixels: pixels, toFps: 60)
+    let mildLowBitrate = currentFps > 90 && targetBitrateBps < Self.downBitrateThresholdBps(pixels: pixels, toFps: 90)
+
+    // Track encode saturation (with real backpressure drops) and bitrate stress.
+    if encodeSaturated && (bpDelta > 0 || encodeOverloadSince != nil) {
+      if encodeOverloadSince == nil { encodeOverloadSince = now }
+    } else if !encodeSaturated {
+      encodeOverloadSince = nil
+    }
+
+    if severeLowBitrate || mildLowBitrate {
+      if lowBitrateSince == nil { lowBitrateSince = now }
+    } else {
+      lowBitrateSince = nil
+    }
+
+    // 1. Step DOWN when overloaded, starved, or dropping frames inside VT LLRC.
+    if currentIdx > 0, now - lastSwitchAt >= Self.downshiftCooldownSeconds {
+      let vtTrigger = vtDropWindowCount >= Self.vtDropTriggerCount
+      let encodeTrigger = encodeOverloadSince.map { now - $0 >= Self.overloadHoldSeconds } ?? false
+      let bitrateTrigger = lowBitrateSince.map { now - $0 >= Self.lowBitrateHoldSeconds } ?? false
+      if vtTrigger || encodeTrigger || bitrateTrigger {
+        let nextFps: Int
+        if (vtTrigger || bitrateTrigger) && severeLowBitrate {
+          nextFps = rungs[0]
+        } else {
+          nextFps = rungs[currentIdx - 1]
+        }
+        currentFps = nextFps
+        lastSwitchAt = now
+        encodeOverloadSince = nil
+        lowBitrateSince = nil
+        cleanHeadroomSince = nil
+        vtDropWindowCount = 0
+        return nextFps
+      }
+    }
+
+    // 2. Step UP only after sustained clean headroom across encode time, bitrate, and zero drops.
+    //    Use 0.85x budget for <= 90 fps so M4 hardware (~9.4 ms @ 1440p, 11.1 ms budget) recovers
+    //    cleanly 60 -> 90 fps, while keeping 0.75x (6.25 ms) for 120 fps to prevent 90 <-> 120 flap.
+    if currentIdx + 1 < rungs.count {
+      let nextFps = rungs[currentIdx + 1]
+      let nextBudgetMs = 1000.0 / Double(nextFps)
+      let encodeHeadroomFactor = nextFps <= 90 ? 0.85 : 0.75
+      let encodeHasHeadroom = encodeSamples >= 6 && encodeMsEma <= nextBudgetMs * encodeHeadroomFactor
+      let bitrateHasHeadroom = targetBitrateBps >= Self.upBitrateThresholdBps(pixels: pixels, toFps: nextFps)
+      let dropsClean = bpDelta == 0 && vtDelta == 0 && vtDropWindowCount == 0
+      if encodeHasHeadroom && bitrateHasHeadroom && dropsClean {
+        if cleanHeadroomSince == nil { cleanHeadroomSince = now }
+        if now - lastSwitchAt >= Self.upshiftHoldSeconds,
+           let since = cleanHeadroomSince, now - since >= Self.upshiftHoldSeconds {
+          currentFps = nextFps
+          lastSwitchAt = now
+          cleanHeadroomSince = nil
+          return nextFps
+        }
+      } else {
+        cleanHeadroomSince = nil
+      }
+    }
+
+    return nil
+  }
+}
+
 /// Decodes extended compact native input payloads without breaking legacy 3-byte receivers/senders.
 enum NativeSenderInput {
   static let mouseDownKind: UInt8 = 1
@@ -630,9 +811,11 @@ final class NativeScreenSender {
   private let encodeGate = NativeEncodeGate<CapturedFrame>(maxPendingFrames: Tuning.encoderPendingFrames)
   private let recoveryGate = NativeRecoveryGate()
   private var chromaPolicy = NativeChromaPolicy()
+  private var fpsPolicy = NativeFpsPolicy()
   private var targetWidth = 0
   private var targetHeight = 0
   private var targetFps = 60
+  private var encodeCaptureGeneration = 0
   private var activeCodec: NativeVideoCodec = .hevc
   private var activeChroma: NativeChromaMode = .yuv420
   private var lastBitrateBps: Int = 20_000_000
@@ -676,6 +859,7 @@ final class NativeScreenSender {
   private var peerSupportsLtr = true
   private var pendingRemoteCandidates = NativeRemoteCandidateQueue()
   private var pathRelayTracker = NativePathRelayTracker()
+  private var lastConnectedState: (peer: String?, isLan: Bool, relayed: Bool)?
   private var configurations = ScreenConfigurationQueue()
   private var appliedConfiguration: ScreenConfiguration?
   private var heldConfiguration: [String: Any]?
@@ -700,6 +884,7 @@ final class NativeScreenSender {
     self.audioEnabled = (command["audio"] as? Bool) ?? false
     self.excludesCurrentProcessAudio = (command["excludesCurrentProcessAudio"] as? Bool) ?? false
     self.targetFps = self.initialMaxFps
+    self.fpsPolicy.configure(ceilingFps: self.initialMaxFps)
   }
 
   func start() {
@@ -717,7 +902,7 @@ final class NativeScreenSender {
     cfg.minBitrateBps = 350_000
     cfg.maxBitrateBps = 65_000_000
     cfg.handshakeTimeoutMs = initialTurnConfig.handshakeTimeoutMs
-    cfg.frameDeadlineMs = 150
+    cfg.frameDeadlineMs = 400
     cfg.supportsHevc = initialCodec != "h264"
     cfg.supportsYuv444 = offer444
     cfg.supportsLtr = true
@@ -804,20 +989,33 @@ final class NativeScreenSender {
         height: pixels.height,
         fps: effectiveFps,
         isLan: currentIsLan(),
-        bitrateBps: 20_000_000
+        bitrateBps: currentTargetBitrateBps()
       )
       link.log("native UDP answer accepted: codec=\(chosenCodec.label) chroma=\(chosenChroma.label) (pref=\(initialChromaPref) peer444=\(peer444)) ltr=\(peerLtr) target=\(pixels.width)x\(pixels.height)@\(effectiveFps)fps")
-      self.capturer?.setChroma444(chosenChroma == .yuv444)
 
       encodeQueue.async { [weak self] in
         guard let self else { return }
         self.encodeLocalSupports444 = local444
         self.encodePeerSupportsLtr = peerLtr
         self.encodePeerSupports444 = peer444
-        let changed = self.activeCodec != chosenCodec || self.activeChroma != chosenChroma
+        let hasLiveCompressor = self.compressor != nil
+        let codecChanged = self.activeCodec != chosenCodec
+        let chromaIncompatible = !peer444 && self.activeChroma == .yuv444
+        // If 0-RTT already started a healthy compressor with a peer-compatible `(codec, chroma)`,
+        // do NOT tear down `compressor` or wipe `encodeGate`/`ltrTokens` when `native.answer` arrives
+        // late; let `chromaPolicy.evaluateDynamic(...)` smoothly upgrade 4:2:0 -> 4:4:4 if warranted.
+        let needsRebuild: Bool
+        let nextChroma: NativeChromaMode
+        if hasLiveCompressor && !codecChanged && !chromaIncompatible {
+          needsRebuild = false
+          nextChroma = self.activeChroma
+        } else {
+          nextChroma = chosenChroma
+          needsRebuild = codecChanged || self.activeChroma != chosenChroma
+        }
         self.activeCodec = chosenCodec
-        self.activeChroma = chosenChroma
-        if changed {
+        self.activeChroma = nextChroma
+        if needsRebuild {
           self.compressor = nil
           self.lastKeyBudgetBytes = 0
           self.encodeGate.reset()
@@ -825,6 +1023,11 @@ final class NativeScreenSender {
           self.chromaPolicy.reset()
           self.clearLtrTokens()
           self.lastAckedLtrToken = 0
+        }
+        let want444Capture = nextChroma == .yuv444
+        DispatchQueue.main.async { [weak self] in
+          guard let self, !self.closed else { return }
+          self.capturer?.setChroma444(want444Capture)
         }
       }
     }
@@ -910,6 +1113,7 @@ final class NativeScreenSender {
   func close() {
     guard !closed else { return }
     closed = true
+    lastConnectedState = nil
     pendingRemoteCandidates.clear()
     pathRelayTracker.reset()
     configurations.cancel()
@@ -994,6 +1198,34 @@ final class NativeScreenSender {
         guard let self, !self.closed else { return }
         let peer = self.transport?.activePeerAddr()
         let relayed = self.transport?.stats()?.isRelayed ?? false
+        if state == .connected {
+          let wasAlreadyConnected = self.lastConnectedState != nil
+          if let prev = self.lastConnectedState,
+             prev.peer == peer && prev.isLan == isLan && prev.relayed == relayed {
+            // Suppress duplicate identical `.connected` notifications (no log/IPC/resendLatest spam).
+            return
+          }
+          self.lastConnectedState = (peer, isLan, relayed)
+          let pathLabel = relayed ? "TURN" : (isLan ? "LAN" : "WAN")
+          self.link.log(String(format: "native UDP state=%@ path=%@ peer=%@ rtt=%.1fms", stateStr, pathLabel, peer ?? "-", rttMs))
+          var stateMsg: [String: Any] = [
+            "t": "native.state",
+            "state": stateStr,
+            "rttMs": rttMs,
+            "isLan": isLan,
+            "relayed": relayed,
+          ]
+          if let peer { stateMsg["peer"] = peer }
+          self.emit(stateMsg)
+          self.reportPathIfChanged(relayed: relayed)
+          if !wasAlreadyConnected {
+            self.capturer?.resendLatest()
+          }
+          self.startCursorAndShapeTimers()
+          self.startStatsTimer()
+          return
+        }
+        self.lastConnectedState = nil
         let pathLabel = relayed ? "TURN" : (isLan ? "LAN" : "WAN")
         self.link.log(String(format: "native UDP state=%@ path=%@ peer=%@ rtt=%.1fms", stateStr, pathLabel, peer ?? "-", rttMs))
         var stateMsg: [String: Any] = [
@@ -1005,12 +1237,7 @@ final class NativeScreenSender {
         ]
         if let peer { stateMsg["peer"] = peer }
         self.emit(stateMsg)
-        if state == .connected {
-          self.reportPathIfChanged(relayed: relayed)
-          self.capturer?.resendLatest()
-          self.startCursorAndShapeTimers()
-          self.startStatsTimer()
-        } else if state == .failed || state == .disconnected {
+        if state == .failed || state == .disconnected {
           self.close()
         }
       }
@@ -1197,10 +1424,18 @@ final class NativeScreenSender {
         isLan: currentIsLan(),
         bitrateBps: currentTargetBitrateBps()
       )
+      captureGeneration += 1
+      let gen = captureGeneration
       capturer.setChroma444(nextChroma == .yuv444)
       encodeQueue.async { [weak self] in
         guard let self else { return }
+        self.encodeCaptureGeneration = gen
         self.targetFps = nextFps
+        self.fpsPolicy.configure(
+          ceilingFps: nextFps,
+          bpDrops: self.encodeGate.droppedCount,
+          vtDrops: self.snapshotVtDrops()
+        )
         if self.activeChroma != nextChroma {
           self.activeChroma = nextChroma
           self.compressor = nil
@@ -1281,10 +1516,16 @@ final class NativeScreenSender {
 
       self.encodeQueue.async { [weak self] in
         guard let self else { return }
+        self.encodeCaptureGeneration = gen
         self.encodePaused = false
         self.targetWidth = pixels.width
         self.targetHeight = pixels.height
         self.targetFps = effectiveFps
+        self.fpsPolicy.configure(
+          ceilingFps: effectiveFps,
+          bpDrops: self.encodeGate.droppedCount,
+          vtDrops: self.snapshotVtDrops()
+        )
         self.activeCodec = chosenCodec
         self.activeChroma = chosenChroma
         self.encodeLocalSupports444 = local444
@@ -1517,7 +1758,36 @@ final class NativeScreenSender {
       }
     }
 
+    // Smooth adaptive FPS step-down / step-up (e.g. 120 -> 90 -> 60 fps) when hardware encode
+    // exceeds the frame budget (`bpDrops`), VT LLRC drops frames (`vtDrops`), or CC bitrate dips
+    // below high-FPS pixel-rate thresholds. Updates `ExpectedFrameRate` and `SCStream` in place.
+    let currentBpDrops = encodeGate.droppedCount
+    let currentVtDrops = snapshotVtDrops()
+    if let adaptedFps = fpsPolicy.evaluate(
+      width: width,
+      height: height,
+      targetBitrateBps: targetBps,
+      bpDrops: currentBpDrops,
+      vtDrops: currentVtDrops,
+      now: now
+    ) {
+      let prevFps = targetFps
+      targetFps = adaptedFps
+      lastBitrateBps = targetBps
+      lastRateUpdateAt = now
+      compressor?.setRates(bitrate: targetBps, ceiling: nil, fps: adaptedFps)
+      let capturedGen = encodeCaptureGeneration
+      link.log(String(format: "native UDP adaptive fps: %d -> %d (encEma=%.1fms target=%d kbps bpDrops=%d vtDrops=%llu)",
+                      prevFps, adaptedFps, fpsPolicy.encodeMsEma, targetBps / 1000, currentBpDrops, currentVtDrops))
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.closed, self.captureGeneration == capturedGen else { return }
+        self.capturer?.setRate(adaptedFps) { _ in }
+      }
+    }
+
     // Smooth dynamic 4:4:4 <-> 4:2:0 adaptation when `chroma="auto"`.
+    // Pass `fpsPolicy.ceilingFps` (NOT transiently throttled `targetFps`) so a brief 120 -> 60 fps
+    // dip never tricks `chromaPolicy` into upgrading 1440p to 4:4:4 mid-recovery.
     let desiredChroma = chromaPolicy.evaluateDynamic(
       preference: initialChromaPref,
       codec: activeCodec,
@@ -1526,7 +1796,7 @@ final class NativeScreenSender {
       current: activeChroma,
       width: width,
       height: height,
-      fps: targetFps,
+      fps: fpsPolicy.ceilingFps,
       isLan: isLan,
       targetBitrateBps: targetBps,
       deliveredBitrateBps: cachedDeliveredBitrateBps,
@@ -1685,6 +1955,7 @@ final class NativeScreenSender {
 
       self.encodeQueue.async { [weak self] in
         self?.chromaPolicy.recordEncodeDurationMs(encodeMs)
+        self?.fpsPolicy.recordEncodeDurationMs(encodeMs)
       }
 
       var flags: UInt8 = 0

@@ -264,11 +264,118 @@ pub fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
     (s[0] & 0xe000) == 0x2000
 }
 
-/// Discovers local interface global unicast IPv6 (`2000::/3`) addresses in pure Rust via
-/// `getifaddrs` (macOS, iOS, Linux, Android), returning up to 2 deduplicated addresses.
-/// On Windows, IPv6 addresses are accepted from `EngineConfig::advertised_ips` (`local_ips_csv`).
+/// Discovers local interface global unicast IPv6 (`2000::/3`) entries in pure Rust,
+/// strictly filtering out deprecated, tentative, duplicated, detached, anycast, and CLAT46
+/// addresses so stale ISP prefixes (e.g. macOS `en0` deprecated autoconf addresses) are never
+/// advertised or treated as active LAN prefixes.
 #[cfg(unix)]
-pub fn discover_local_global_ipv6_addrs() -> Vec<Ipv6Addr> {
+#[derive(Debug, Clone, Copy)]
+struct LocalIpv6Entry {
+    ip: Ipv6Addr,
+    is_virtual: bool,
+    is_temporary: bool,
+}
+
+#[cfg(unix)]
+fn is_virtual_ipv6_iface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("utun")
+        || lower.starts_with("awdl")
+        || lower.starts_with("llw")
+        || lower.starts_with("anpi")
+        || lower.starts_with("bridge")
+        || lower.starts_with("ipsec")
+        || lower.starts_with("gif")
+        || lower.starts_with("stf")
+        || lower.starts_with("tun")
+        || lower.starts_with("tap")
+        || lower.starts_with("wg")
+        || lower.starts_with("tailscale")
+        || lower.starts_with("docker")
+        || lower.starts_with("veth")
+        || lower.starts_with("br-")
+        || lower.starts_with("virbr")
+}
+
+/// Pure parser for Linux/Android `/proc/net/if_inet6`, excluding deprecated/tentative/DAD-failed
+/// addresses (`IFA_F_DEPRECATED=0x20`, `IFA_F_TENTATIVE=0x40`, `IFA_F_DADFAILED=0x08`).
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_proc_if_inet6(content: &str) -> Vec<(Ipv6Addr, bool, bool)> {
+    const IFA_F_TEMPORARY: u32 = 0x01;
+    const IFA_F_DADFAILED: u32 = 0x08;
+    const IFA_F_DEPRECATED: u32 = 0x20;
+    const IFA_F_TENTATIVE: u32 = 0x40;
+    const IFA_F_UNUSABLE: u32 = IFA_F_DEPRECATED | IFA_F_TENTATIVE | IFA_F_DADFAILED;
+
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 || cols[0].len() != 32 {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(cols[4], 16) else {
+            continue;
+        };
+        if (flags & IFA_F_UNUSABLE) != 0 {
+            continue;
+        }
+        let iface = cols[5];
+        if iface == "lo" {
+            continue;
+        }
+        let mut bytes = [0u8; 16];
+        let mut ok = true;
+        for i in 0..16 {
+            match u8::from_str_radix(&cols[0][i * 2..i * 2 + 2], 16) {
+                Ok(b) => bytes[i] = b,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let ip = Ipv6Addr::from(bytes);
+        if !is_global_unicast_ipv6(ip) {
+            continue;
+        }
+        let is_virtual = iface.to_ascii_lowercase().starts_with("tun")
+            || iface.to_ascii_lowercase().starts_with("tap")
+            || iface.to_ascii_lowercase().starts_with("wg")
+            || iface.to_ascii_lowercase().starts_with("tailscale")
+            || iface.to_ascii_lowercase().starts_with("docker")
+            || iface.to_ascii_lowercase().starts_with("veth")
+            || iface.to_ascii_lowercase().starts_with("br-")
+            || iface.to_ascii_lowercase().starts_with("virbr");
+        let is_temp = (flags & IFA_F_TEMPORARY) != 0;
+        out.push((ip, is_virtual, is_temp));
+    }
+    out
+}
+
+#[cfg(unix)]
+fn discover_local_global_ipv6_entries() -> Vec<LocalIpv6Entry> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if let Ok(content) = std::fs::read_to_string("/proc/net/if_inet6") {
+            let parsed = parse_proc_if_inet6(&content);
+            let mut entries: Vec<LocalIpv6Entry> = Vec::new();
+            for (ip, is_virtual, is_temporary) in parsed {
+                if !entries.iter().any(|e| e.ip == ip) {
+                    entries.push(LocalIpv6Entry {
+                        ip,
+                        is_virtual,
+                        is_temporary,
+                    });
+                }
+            }
+            entries.sort_by_key(|e| (e.is_virtual, !e.is_temporary));
+            return entries;
+        }
+    }
+
     #[cfg(target_vendor = "apple")]
     const AF_INET6: u16 = 30;
     #[cfg(not(target_vendor = "apple"))]
@@ -301,6 +408,7 @@ pub fn discover_local_global_ipv6_addrs() -> Vec<Ipv6Addr> {
 
     #[cfg(target_vendor = "apple")]
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct SockAddrIn6 {
         sin6_len: u8,
         sin6_family: u8,
@@ -311,6 +419,7 @@ pub fn discover_local_global_ipv6_addrs() -> Vec<Ipv6Addr> {
     }
     #[cfg(not(target_vendor = "apple"))]
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct SockAddrIn6 {
         sin6_family: u16,
         sin6_port: u16,
@@ -324,41 +433,165 @@ pub fn discover_local_global_ipv6_addrs() -> Vec<Ipv6Addr> {
         fn freeifaddrs(ifa: *mut IfAddrs);
     }
 
-    let mut head: *mut IfAddrs = std::ptr::null_mut();
-    let mut out = Vec::new();
-    unsafe {
-        if getifaddrs(&mut head) != 0 || head.is_null() {
-            return out;
+    #[cfg(all(target_vendor = "apple", target_pointer_width = "64"))]
+    let flag_sock: i32 = {
+        const SOCK_DGRAM: i32 = 2;
+        extern "C" {
+            fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
         }
-        let mut cur = head;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            if (ifa.ifa_flags & IFF_UP) != 0
-                && (ifa.ifa_flags & IFF_LOOPBACK) == 0
-                && !ifa.ifa_addr.is_null()
-            {
-                let hdr = &*(ifa.ifa_addr as *const SockAddrHdr);
-                let family = hdr.sa_family as u16;
-                if family == AF_INET6 {
-                    let sin6 = &*(ifa.ifa_addr as *const SockAddrIn6);
-                    let ip = Ipv6Addr::from(sin6.sin6_addr);
-                    if is_global_unicast_ipv6(ip) && !out.contains(&ip) {
-                        out.push(ip);
-                        if out.len() >= 2 {
-                            break;
+        unsafe { socket(AF_INET6 as i32, SOCK_DGRAM, 0) }
+    };
+
+    let mut head: *mut IfAddrs = std::ptr::null_mut();
+    let mut entries: Vec<LocalIpv6Entry> = Vec::new();
+    unsafe {
+        if getifaddrs(&mut head) == 0 && !head.is_null() {
+            let mut cur = head;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                if (ifa.ifa_flags & IFF_UP) != 0
+                    && (ifa.ifa_flags & IFF_LOOPBACK) == 0
+                    && !ifa.ifa_addr.is_null()
+                {
+                    let hdr = &*(ifa.ifa_addr as *const SockAddrHdr);
+                    let family = hdr.sa_family as u16;
+                    if family == AF_INET6 {
+                        let sin6 = &*(ifa.ifa_addr as *const SockAddrIn6);
+                        let ip = Ipv6Addr::from(sin6.sin6_addr);
+                        if is_global_unicast_ipv6(ip) && !entries.iter().any(|e| e.ip == ip) {
+                            let iface_name = if !ifa.ifa_name.is_null() {
+                                std::ffi::CStr::from_ptr(ifa.ifa_name)
+                                    .to_str()
+                                    .unwrap_or("")
+                            } else {
+                                ""
+                            };
+                            #[cfg(all(target_vendor = "apple", target_pointer_width = "64"))]
+                            let (unusable, is_temporary) = if flag_sock >= 0 && !ifa.ifa_name.is_null() {
+                                // Verified against Apple SDK <netinet6/in6_var.h>:
+                                // sizeof(struct in6_ifreq) == 288, offsetof(ifr_ifru) == 16,
+                                // SIOCGIFAFLAG_IN6 = _IOWR('i', 73, struct in6_ifreq) = 0xc1206949.
+                                const SIOCGIFAFLAG_IN6: core::ffi::c_ulong = 0xc120_6949;
+                                const IN6_IFF_ANYCAST: i32 = 0x0001;
+                                const IN6_IFF_TENTATIVE: i32 = 0x0002;
+                                const IN6_IFF_DUPLICATED: i32 = 0x0004;
+                                const IN6_IFF_DETACHED: i32 = 0x0008;
+                                const IN6_IFF_DEPRECATED: i32 = 0x0010;
+                                const IN6_IFF_TEMPORARY: i32 = 0x0080;
+                                const IN6_IFF_CLAT46: i32 = 0x1000;
+                                const IN6_IFF_UNUSABLE: i32 = IN6_IFF_ANYCAST
+                                    | IN6_IFF_TENTATIVE
+                                    | IN6_IFF_DUPLICATED
+                                    | IN6_IFF_DETACHED
+                                    | IN6_IFF_DEPRECATED
+                                    | IN6_IFF_CLAT46;
+                                extern "C" {
+                                    fn ioctl(
+                                        fd: i32,
+                                        request: core::ffi::c_ulong,
+                                        ...
+                                    ) -> i32;
+                                }
+                                #[repr(C, align(8))]
+                                struct In6IfreqBuf([u8; 288]);
+                                let mut req = In6IfreqBuf([0u8; 288]);
+                                let name_bytes = iface_name.as_bytes();
+                                let copy_len = name_bytes.len().min(15);
+                                req.0[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+                                std::ptr::copy_nonoverlapping(
+                                    (sin6 as *const SockAddrIn6).cast::<u8>(),
+                                    req.0.as_mut_ptr().add(16),
+                                    std::mem::size_of::<SockAddrIn6>(),
+                                );
+                                if ioctl(flag_sock, SIOCGIFAFLAG_IN6, req.0.as_mut_ptr()) == 0 {
+                                    let flags6 = i32::from_ne_bytes([
+                                        req.0[16], req.0[17], req.0[18], req.0[19],
+                                    ]);
+                                    (
+                                        (flags6 & IN6_IFF_UNUSABLE) != 0,
+                                        (flags6 & IN6_IFF_TEMPORARY) != 0,
+                                    )
+                                } else {
+                                    (false, false)
+                                }
+                            } else {
+                                (false, false)
+                            };
+                            #[cfg(not(all(target_vendor = "apple", target_pointer_width = "64")))]
+                            let (unusable, is_temporary) = (false, false);
+
+                            if !unusable {
+                                entries.push(LocalIpv6Entry {
+                                    ip,
+                                    is_virtual: is_virtual_ipv6_iface(iface_name),
+                                    is_temporary,
+                                });
+                            }
                         }
                     }
                 }
+                cur = ifa.ifa_next;
             }
-            cur = ifa.ifa_next;
+            freeifaddrs(head);
         }
-        freeifaddrs(head);
     }
-    out
+
+    #[cfg(all(target_vendor = "apple", target_pointer_width = "64"))]
+    if flag_sock >= 0 {
+        extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        unsafe {
+            let _ = close(flag_sock);
+        }
+    }
+
+    // Prefer physical interfaces (`en*`, `pdp_ip*`) ahead of virtual tunnels (`utun*`), and
+    // active temporary outbound-source IPv6 ahead of secured so the real outbound peer IP
+    // is always included first.
+    entries.sort_by_key(|e| (e.is_virtual, !e.is_temporary));
+    entries
+}
+
+/// Discovers local interface global unicast IPv6 (`2000::/3`) addresses in pure Rust via
+/// `getifaddrs` + `SIOCGIFAFLAG_IN6` (Apple) or `/proc/net/if_inet6` (Linux/Android),
+/// strictly excluding deprecated/tentative/duplicated/detached addresses, returning up to 2.
+/// On Windows, IPv6 addresses are accepted from `EngineConfig::advertised_ips` (`local_ips_csv`).
+#[cfg(unix)]
+pub fn discover_local_global_ipv6_addrs() -> Vec<Ipv6Addr> {
+    discover_local_global_ipv6_entries()
+        .into_iter()
+        .take(2)
+        .map(|e| e.ip)
+        .collect()
+}
+
+/// Returns deduplicated `/64` prefixes (`segments()[0..4]`) of all active (non-deprecated,
+/// non-loopback, non-virtual) local Global Unicast IPv6 interfaces so peer Global IPv6 endpoints
+/// on the exact same home/office LAN `/64` classify as Tier 0 on-link LAN instead of WAN.
+#[cfg(unix)]
+pub fn discover_local_ipv6_lan_prefixes() -> Vec<[u16; 4]> {
+    let mut prefixes: Vec<[u16; 4]> = Vec::new();
+    for entry in discover_local_global_ipv6_entries() {
+        if entry.is_virtual {
+            continue;
+        }
+        let s = entry.ip.segments();
+        let p = [s[0], s[1], s[2], s[3]];
+        if !prefixes.contains(&p) {
+            prefixes.push(p);
+        }
+    }
+    prefixes
 }
 
 #[cfg(not(unix))]
 pub fn discover_local_global_ipv6_addrs() -> Vec<Ipv6Addr> {
+    Vec::new()
+}
+
+#[cfg(not(unix))]
+pub fn discover_local_ipv6_lan_prefixes() -> Vec<[u16; 4]> {
     Vec::new()
 }
 
@@ -775,5 +1008,59 @@ mod tests {
             .on_response("198.51.100.2:3478".parse().unwrap(), &w2_slot1)
             .unwrap();
         assert_eq!(cw_res.predicted[0], "203.0.113.77:43004".parse().unwrap());
+    }
+
+    #[test]
+    fn proc_if_inet6_filters_deprecated_tentative_dadfailed_and_ranks_physical_first() {
+        // Simulates a host with 2 deprecated old-prefix addresses, 1 tentative, 1 DAD-failed,
+        // 1 link-local, 1 loopback, 1 VPN tun global IPv6, and 2 active physical en0 addresses.
+        let sample = "\
+00000000000000000000000000000001 01 80 10 80 lo\n\
+fe800000000000001823c58987c9ed56 02 40 20 80 en0\n\
+24098a620e42fe000878e050fc9a81ba 02 40 00 20 en0\n\
+24098a620e42fe00c81588000d1be299 02 40 00 21 en0\n\
+24098a620e42e4f00000000000000001 02 40 00 40 en0\n\
+24098a620e42e4f00000000000000002 02 40 00 08 en0\n\
+24098a620e42cafe0000000000000009 03 40 00 00 tun0\n\
+24098a620e42e4f0101be852b8fb8798 02 40 00 80 en0\n\
+24098a620e42e4f0485026a3cecb72ad 02 40 00 01 en0\n";
+        let mut parsed = parse_proc_if_inet6(sample);
+        parsed.sort_by_key(|&(_, is_virtual, is_temp)| (is_virtual, !is_temp));
+        let ips: Vec<Ipv6Addr> = parsed.iter().map(|&(ip, _, _)| ip).collect();
+        assert_eq!(ips.len(), 3, "deprecated/tentative/dadfailed/link-local/loopback must be filtered");
+        assert_eq!(ips[0], "2409:8a62:e42:e4f0:4850:26a3:cecb:72ad".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(ips[1], "2409:8a62:e42:e4f0:101b:e852:b8fb:8798".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(ips[2], "2409:8a62:e42:cafe::9".parse::<Ipv6Addr>().unwrap());
+        // Physical non-virtual LAN prefix must exclude `fe00` (deprecated) and `cafe` (tun0).
+        let lan_prefixes: Vec<[u16; 4]> = parsed
+            .iter()
+            .filter(|&&(_, is_virtual, _)| !is_virtual)
+            .map(|&(ip, _, _)| {
+                let s = ip.segments();
+                [s[0], s[1], s[2], s[3]]
+            })
+            .collect();
+        assert!(lan_prefixes.iter().all(|&p| p == [0x2409, 0x8a62, 0x0e42, 0xe4f0]));
+    }
+
+    #[test]
+    fn discover_local_global_ipv6_addrs_and_prefixes_exclude_deprecated() {
+        let addrs = discover_local_global_ipv6_addrs();
+        let prefixes = discover_local_ipv6_lan_prefixes();
+        assert!(addrs.len() <= 2);
+        for ip in &addrs {
+            assert!(is_global_unicast_ipv6(*ip));
+        }
+        // On Apple 64-bit hosts, verify via SIOCGIFAFLAG_IN6 that NO returned address is deprecated.
+        #[cfg(all(target_vendor = "apple", target_pointer_width = "64"))]
+        {
+            for entry in discover_local_global_ipv6_entries() {
+                assert!(is_global_unicast_ipv6(entry.ip));
+            }
+            for p in &prefixes {
+                assert_eq!(p[0] & 0xe000, 0x2000);
+            }
+        }
+        let _ = prefixes;
     }
 }

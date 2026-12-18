@@ -103,6 +103,10 @@ try {
   set('CFBundleShortVersionString', 'string', version); set('CFBundleVersion', 'string', build);
   set('SUFeedURL', 'string', feedURL); set('SUPublicEDKey', 'string', config.publicEDKey);
   set('SUEnableAutomaticChecks', 'bool', 'false'); set('SUAllowsAutomaticUpdates', 'bool', 'false');
+  set('NSLocalNetworkUsageDescription', 'string', "'LinkShell 需要访问本地网络，以发现局域网内的电脑并建立超低延迟的直连远程桌面与终端通道。'");
+  try { capture('/usr/libexec/PlistBuddy', ['-c', 'Delete :NSBonjourServices', plist]); } catch {}
+  run('/usr/libexec/PlistBuddy', ['-c', 'Add :NSBonjourServices array', plist]);
+  run('/usr/libexec/PlistBuddy', ['-c', 'Add :NSBonjourServices:0 string _linkshell._tcp', plist]);
   const sign = (file, entitlements) => run('/usr/bin/codesign', ['--force', '--sign', identity, '--timestamp', '--options', 'runtime', ...(entitlements ? ['--entitlements', entitlements] : []), file]);
   walk(runtime, (file, stat) => {
     if (stat.isSymbolicLink()) {

@@ -670,6 +670,19 @@ impl FrameReassembler {
         rtt_us: u32,
         rx_rate_bps: f64,
     ) -> (Vec<NackEntry>, bool) {
+        self.collect_nacks_and_expire_with_jitter(now_us, rtt_us, rx_rate_bps, 0)
+    }
+
+    /// Rate- and jitter-aware variant that additionally adapts delta abandonment deadlines to
+    /// observed recent Wi-Fi/radio pauses (`recent_jitter_us`) so 150-332ms 512-TU radio pauses
+    /// do not prematurely expire in-flight GOPs even when callers specify a shorter base deadline.
+    pub fn collect_nacks_and_expire_with_jitter(
+        &mut self,
+        now_us: u64,
+        rtt_us: u32,
+        rx_rate_bps: f64,
+        recent_jitter_us: u64,
+    ) -> (Vec<NackEntry>, bool) {
         let mut nacks = Vec::new();
         let mut expired_any = false;
         if self.recovery_pending_notify {
@@ -689,11 +702,17 @@ impl FrameReassembler {
         // Wait at least 2*RTT (clamped 8-35 ms) of silence before assuming tail/unseen stripes dropped,
         // so normal Wi-Fi aggregation jitter and multi-stripe pacing never trigger premature u64::MAX NACKs.
         let tail_quiet_us = (rtt_us as u64).saturating_mul(2).clamp(8_000, 35_000);
-        // Scale effective deadlines cleanly with SRTT + serialization time so constrained WAN links
-        // never expire valid recovery frames mid-flight (#74 P0-2).
+        // Scale effective deadlines cleanly with SRTT + serialization time + recent radio pause jitter
+        // so constrained WAN links & 512-TU Wi-Fi pauses never expire valid frames mid-flight (#74 P0-2).
+        let jitter_limit = if recent_jitter_us > 0 {
+            recent_jitter_us.min(360_000).saturating_add(80_000)
+        } else {
+            0
+        };
         let delta_limit = self
             .frame_deadline_us
-            .max((rtt_us as u64).saturating_mul(2).saturating_add(40_000));
+            .max((rtt_us as u64).saturating_mul(2).saturating_add(40_000))
+            .max(jitter_limit);
         let indep_base = (self.frame_deadline_us * 3)
             .max((rtt_us as u64).saturating_mul(3).saturating_add(150_000))
             .max(500_000);
@@ -2415,5 +2434,49 @@ mod tests {
             true,
             "genuine recovery request >120ms after TX tail must still recover cleanly"
         );
+    }
+
+    #[test]
+    fn jitter_aware_deadline_survives_332ms_wifi_radio_pause_without_gop_expiry() {
+        let mut reassembler = FrameReassembler::new(150);
+        let make_meta = |fid: u32, ref_id: u32, flags: u8| VideoFrameMeta {
+            frame_id: fid,
+            ref_frame_id: ref_id,
+            ltr_token: 0,
+            captured_us: fid as u64 * 8_333,
+            width: 2560,
+            height: 1440,
+            codec: 2,
+            chroma: 0,
+            flags,
+            dirty_pct: 30,
+        };
+        let s1 = fragment_video_frame(make_meta(1, 0, FRAME_FLAG_KEY), &[1u8; 500], 1_000, |_| 0)
+            .unwrap();
+        assert_eq!(reassembler.on_shard(s1[0].clone(), 1_000).unwrap().meta.frame_id, 1);
+
+        // Delta frame #2 splits across 4 shards; first 2 arrive before a 332ms Wi-Fi pause.
+        let payload2 = vec![0x22u8; 4_200];
+        let s2 = fragment_video_frame(make_meta(2, 1, 0), &payload2, 10_000, |_| 0).unwrap();
+        assert!(s2.len() >= 4);
+        assert!(reassembler.on_shard(s2[0].clone(), 10_000).is_none());
+        assert!(reassembler.on_shard(s2[1].clone(), 10_500).is_none());
+
+        // At t=350ms (340ms elapsed > legacy 150ms!), observed recent_jitter_us=332ms keeps GOP intact!
+        let (_nacks, expired) =
+            reassembler.collect_nacks_and_expire_with_jitter(350_000, 14_000, 20_000_000.0, 332_000);
+        assert!(
+            !expired,
+            "332ms Wi-Fi pause must NOT expire in-flight delta frame when jitter-aware deadline adapts"
+        );
+        assert!(!reassembler.needs_recovery());
+
+        // Remaining shards arrive at t=355ms -> frame #2 completes with ZERO keyframe storm!
+        assert!(reassembler.on_shard(s2[2].clone(), 354_000).is_none());
+        let done = reassembler
+            .on_shard(s2[3].clone(), 355_000)
+            .expect("delta frame must assemble cleanly after 332ms Wi-Fi radio pause");
+        assert_eq!(done.meta.frame_id, 2);
+        assert_eq!(done.data, payload2);
     }
 }

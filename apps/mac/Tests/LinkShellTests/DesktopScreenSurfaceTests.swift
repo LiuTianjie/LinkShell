@@ -1,5 +1,5 @@
 import AppKit
-import LinkShellScreen
+@preconcurrency @testable import LinkShellScreen
 import Metal
 import QuartzCore
 import XCTest
@@ -1139,6 +1139,114 @@ final class DesktopScreenSurfaceTests: XCTestCase {
     XCTAssertEqual(surface.localHardwareCursorSize.width, 32, accuracy: 0.1)
     XCTAssertEqual(surface.localHardwareCursorHotSpot.x, 4, accuracy: 0.1)
     XCTAssertEqual(surface.localHardwareCursorHotSpot.y, 6, accuracy: 0.1)
+  }
+
+  @MainActor
+  func testFullScreenBarUpdateStateIsIdempotentAndSkipsNoOpRelayout() {
+    let bar = DesktopFullScreenBar(frame: CGRect(x: 0, y: 0, width: 320, height: 36))
+    XCTAssertTrue(bar.updateState(control: true, audioMuted: true), "First update must apply state")
+    bar.layoutSubtreeIfNeeded()
+    XCTAssertFalse(bar.needsLayout)
+    XCTAssertFalse(bar.updateState(control: true, audioMuted: true), "Repeated identical state must be a no-op")
+    XCTAssertFalse(bar.needsLayout, "No-op state update must not dirty NSVisualEffectView layout")
+
+    XCTAssertTrue(bar.updateState(control: true, audioMuted: false), "Changing audioMuted must re-apply")
+    XCTAssertTrue(bar.needsLayout)
+    bar.layoutSubtreeIfNeeded()
+    XCTAssertFalse(bar.needsLayout)
+    XCTAssertFalse(bar.updateState(control: true, audioMuted: false))
+    XCTAssertFalse(bar.needsLayout)
+  }
+
+  func testPlayoutQueueAbsorbsClockDriftAndCapsLatestInteractivePassiveDepth() {
+    var queue = DesktopPlayoutQueue<Int>()
+
+    // 1. Steady zero-jitter 120 Hz: depth stays 0..1 with 0 drops.
+    var t = 10.0
+    for f in 1...10 {
+      XCTAssertTrue(queue.enqueue(f, at: t, mode: .interactive).isEmpty)
+      XCTAssertEqual(queue.count, 1)
+      let popped = queue.dequeueNext(at: t + 0.004)
+      XCTAssertEqual(popped.frame, f)
+      XCTAssertTrue(popped.evicted.isEmpty)
+      t += 0.00833
+    }
+    XCTAssertEqual(queue.droppedCount, 0)
+
+    // 2. Low-latency `.latest` mode (smooth == false) enforces strict depth 1 latest-frame-wins.
+    XCTAssertTrue(queue.enqueue(50, at: 15.000, mode: .latest).isEmpty)
+    XCTAssertEqual(queue.enqueue(51, at: 15.004, mode: .latest), [50])
+    XCTAssertEqual(queue.count, 1)
+    XCTAssertEqual(queue.dequeueNext(at: 15.008).frame, 51)
+
+    // 3. Smooth interactive mode clock-drift double arrival before VSync: depth 2 preserves BOTH frames.
+    let dropsBeforeDrift = queue.droppedCount
+    XCTAssertTrue(queue.enqueue(100, at: 20.000, mode: .interactive).isEmpty)
+    XCTAssertTrue(queue.enqueue(101, at: 20.007, mode: .interactive).isEmpty)
+    XCTAssertEqual(queue.count, 2)
+    XCTAssertEqual(queue.droppedCount, dropsBeforeDrift)
+    XCTAssertEqual(queue.dequeueNext(at: 20.008).frame, 100)
+    XCTAssertEqual(queue.dequeueNext(at: 20.016).frame, 101)
+    XCTAssertEqual(queue.droppedCount, dropsBeforeDrift)
+
+    // 4. Interactive mode caps at 2 frames, passive mode caps at 3 frames.
+    _ = queue.enqueue(200, at: 30.000, mode: .interactive)
+    _ = queue.enqueue(201, at: 30.002, mode: .interactive)
+    let evictedInteractive = queue.enqueue(202, at: 30.004, mode: .interactive)
+    XCTAssertEqual(evictedInteractive, [200])
+    XCTAssertEqual(queue.count, 2)
+    _ = queue.drainAll()
+
+    _ = queue.enqueue(300, at: 40.000, mode: .passive)
+    _ = queue.enqueue(301, at: 40.002, mode: .passive)
+    _ = queue.enqueue(302, at: 40.004, mode: .passive)
+    XCTAssertEqual(queue.count, 3)
+    let evictedPassive = queue.enqueue(303, at: 40.006, mode: .passive)
+    XCTAssertEqual(evictedPassive, [300])
+    XCTAssertEqual(queue.count, 3)
+
+    // 5. Stale frames (>36ms) evict on dequeue while always preserving the sole newest frame.
+    let stalePop = queue.dequeueNext(at: 40.050)
+    XCTAssertEqual(stalePop.evicted, [301, 302])
+    XCTAssertEqual(stalePop.frame, 303)
+    XCTAssertTrue(queue.isEmpty)
+  }
+
+  func testDisplayCadenceTrackerNeverDownlocks120HzOnVfrAndUnlocks144HzAbove125Fps() {
+    XCTAssertEqual(DesktopDisplayCadenceTracker.initialPreferredHz(forDisplayRefreshRate: 144), 120)
+    XCTAssertEqual(DesktopDisplayCadenceTracker.initialPreferredHz(forDisplayRefreshRate: 120), 120)
+    XCTAssertEqual(DesktopDisplayCadenceTracker.initialPreferredHz(forDisplayRefreshRate: 60), 60)
+
+    var tracker = DesktopDisplayCadenceTracker()
+    var now = 1.0
+    // VFR 30..60 fps typing/spinner activity on a 144 Hz display must NEVER down-lock to 60 Hz!
+    for _ in 0..<180 {
+      now += 1.0 / 60.0
+      XCTAssertNil(tracker.recordArrival(at: now, displayRefreshRate: 144))
+    }
+    XCTAssertEqual(tracker.lockedHz, 120, "120 Hz is an exact 2:1 multiple of 60 fps and avoids VFR 60 Hz traps")
+
+    // Sustained >125 fps stream (144 fps) on a 144 Hz display unlocks 144 Hz after >=1.5s dwell.
+    var switched: Float?
+    for _ in 0..<280 {
+      now += 1.0 / 144.0
+      if let next = tracker.recordArrival(at: now, displayRefreshRate: 144) {
+        switched = next
+      }
+    }
+    XCTAssertEqual(switched, 144)
+    XCTAssertEqual(tracker.lockedHz, 144)
+
+    // Dropping back to 120 fps locks back to 120 Hz cleanly.
+    switched = nil
+    for _ in 0..<240 {
+      now += 1.0 / 120.0
+      if let next = tracker.recordArrival(at: now, displayRefreshRate: 144) {
+        switched = next
+      }
+    }
+    XCTAssertEqual(switched, 120)
+    XCTAssertEqual(tracker.lockedHz, 120)
   }
 
   private func commandDescription(_ command: [String: Any]) -> String {

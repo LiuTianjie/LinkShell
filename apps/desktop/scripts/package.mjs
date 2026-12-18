@@ -20,6 +20,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, re
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { rewriteMachOUuid } from "./rewrite-macho-uuid.mjs";
 
 const here = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const mac = resolve(here, "../mac");
@@ -29,12 +30,21 @@ const out = resolve(option("--out", join(here, "build")));
 const app = join(out, "LinkShell.app");
 const BUNDLE_ID = "com.bd.linkshell.host";
 const NAME = "LinkShell";
+const LOCAL_NETWORK_USAGE = "LinkShell 需要访问本地网络，以发现局域网内的电脑并建立超低延迟的直连远程桌面与终端通道。";
+const BONJOUR_SERVICES = ["_linkshell._tcp"];
 const run = (command, args, options = {}) => execFileSync(command, args, { stdio: "inherit", ...options });
 const capture = (command, args) => execFileSync(command, args, { encoding: "utf8" }).trim();
 const plist = (file) => ({
   set(key, type, value) {
     try { capture("/usr/libexec/PlistBuddy", ["-c", `Delete :${key}`, file]); } catch { /* absent */ }
     run("/usr/libexec/PlistBuddy", ["-c", `Add :${key} ${type} ${value}`, file]);
+  },
+  setStringArray(key, values) {
+    try { capture("/usr/libexec/PlistBuddy", ["-c", `Delete :${key}`, file]); } catch { /* absent */ }
+    run("/usr/libexec/PlistBuddy", ["-c", `Add :${key} array`, file]);
+    values.forEach((value, idx) => {
+      run("/usr/libexec/PlistBuddy", ["-c", `Add :${key}:${idx} string ${value}`, file]);
+    });
   },
   remove(key) { try { capture("/usr/libexec/PlistBuddy", ["-c", `Delete :${key}`, file]); } catch { /* absent */ } },
 });
@@ -72,7 +82,12 @@ try {
   cpSync(workspaceOut, join(contents, "Resources/Workspace"), { recursive: true });
 
   // Electron's main executable beside the Swift one, its framework and helpers under our name.
-  run("/usr/bin/ditto", [join(electron, "Contents/MacOS/Electron"), join(contents, "MacOS/LinkShell Desktop")]);
+  // Rewrite LC_UUID on stock Electron binaries BEFORE signing so macOS Sequoia/Tahoe nehelper
+  // never attributes LinkShell's LAN UDP sockets to `com.github.Electron` via uuidcache.plist.
+  const desktopExec = join(contents, "MacOS/LinkShell Desktop");
+  run("/usr/bin/ditto", [join(electron, "Contents/MacOS/Electron"), desktopExec]);
+  const desktopUuids = rewriteMachOUuid(desktopExec, { namespace: BUNDLE_ID, label: "Contents/MacOS/LinkShell Desktop" });
+  console.log(`[package] LC_UUID LinkShell Desktop: ${desktopUuids.map((u) => `${u.from} -> ${u.to}`).join(", ")}`);
   for (const name of ["Electron Framework.framework", "Mantle.framework", "ReactiveObjC.framework", "Squirrel.framework"]) {
     run("/usr/bin/ditto", [join(electron, "Contents/Frameworks", name), join(contents, "Frameworks", name)]);
   }
@@ -80,12 +95,16 @@ try {
     const from = join(electron, "Contents/Frameworks", `Electron Helper${suffix}.app`);
     const to = join(contents, "Frameworks", `${NAME} Helper${suffix}.app`);
     run("/usr/bin/ditto", [from, to]);
-    renameSync(join(to, "Contents/MacOS", `Electron Helper${suffix}`), join(to, "Contents/MacOS", `${NAME} Helper${suffix}`));
+    const helperExec = join(to, "Contents/MacOS", `${NAME} Helper${suffix}`);
+    renameSync(join(to, "Contents/MacOS", `Electron Helper${suffix}`), helperExec);
+    rewriteMachOUuid(helperExec, { namespace: BUNDLE_ID, label: `Contents/Frameworks/${NAME} Helper${suffix}.app/Contents/MacOS/${NAME} Helper${suffix}` });
     const info = plist(join(to, "Contents/Info.plist"));
     info.set("CFBundleExecutable", "string", `'${NAME} Helper${suffix}'`);
     info.set("CFBundleName", "string", `'${NAME} Helper${suffix}'`);
     info.set("CFBundleDisplayName", "string", `'${NAME} Helper${suffix}'`);
     info.set("CFBundleIdentifier", "string", `${BUNDLE_ID}.helper${suffix ? "." + suffix.slice(2, -1).toLowerCase() : ""}`);
+    info.set("NSLocalNetworkUsageDescription", "string", `'${LOCAL_NETWORK_USAGE}'`);
+    info.setStringArray("NSBonjourServices", BONJOUR_SERVICES);
   }
   // Electron's resources it reads by name; its default app is not ours.
   for (const entry of readdirSync(join(electron, "Contents/Resources"))) {
@@ -124,6 +143,8 @@ try {
   // only the Electron instance that owns the window calls app.dock.show(). A duplicate launch
   // exits at its single-instance lock without briefly adding another Dock icon.
   info.set("LSUIElement", "bool", "true");
+  info.set("NSLocalNetworkUsageDescription", "string", `'${LOCAL_NETWORK_USAGE}'`);
+  info.setStringArray("NSBonjourServices", BONJOUR_SERVICES);
 
   // Signing: inside out, every Mach-O with the app's identity and hardened runtime.
   let identity = process.env.LINKSHELL_SIGN_IDENTITY;

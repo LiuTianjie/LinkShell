@@ -1457,8 +1457,9 @@ final class DesktopScreenReceiverTests: XCTestCase {
     XCTAssertTrue(fb1.contains { $0.frameId == 10 && $0.feedback == .ok }, "Unread front IDR anchor must NOT be evicted on overflow")
     XCTAssertFalse(fb1.contains { $0.feedback == .error }, "Mailbox overflow must NEVER report hard .error (RECOVERY_DECODE_ERR)")
 
-    // 2. Stale-delta age guard (> 150 ms) sheds backed-up deltas via `.discontinuity` (never `.error`)
-    //    and incoming independent frame supersedes stale queued deltas cleanly with 0 recovery requests.
+    // 2. Stale-delta age guard (> 400 ms) tolerates 300 ms Wi-Fi pauses without shedding, sheds
+    //    backed-up deltas past 400 ms via `.discontinuity` (never `.error`), and incoming
+    //    independent frame supersedes stale queued deltas cleanly with 0 recovery requests.
     let supersedingIdrDecoded = expectation(description: "superseding IDR decoded after age shed")
     var supFulfilled = false
     let sink2 = CountingSink { count in
@@ -1498,15 +1499,23 @@ final class DesktopScreenReceiverTests: XCTestCase {
     receiver2.enqueueDecodeFrame(meta: idr1, data: idrData, session: nil)
     XCTAssertEqual(block2Entered.wait(timeout: .now() + 2.0), .success)
 
-    // Enqueue delta #2 at t=100.0, then advance virtual clock past 150 ms (t=100.16) and enqueue delta #3 -> age shed!
+    // Enqueue delta #2 at t=100.0; a 300 ms Wi-Fi pause (t=100.30) must NOT shed under 400 ms guard.
     let d2 = NativeFrameMeta(frameId: 2, refFrameId: 1, width: 256, height: 144, codec: .h264, chroma: .yuv420, flags: 0)
-    let d3 = NativeFrameMeta(frameId: 3, refFrameId: 2, width: 256, height: 144, codec: .h264, chroma: .yuv420, flags: 0)
+    let d2b = NativeFrameMeta(frameId: 20, refFrameId: 2, width: 256, height: 144, codec: .h264, chroma: .yuv420, flags: 0)
+    let d3 = NativeFrameMeta(frameId: 3, refFrameId: 20, width: 256, height: 144, codec: .h264, chroma: .yuv420, flags: 0)
     receiver2.enqueueDecodeFrame(meta: d2, data: deltaData, session: nil)
     clockLock.lock()
-    fakeTime = 100.16
+    fakeTime = 100.30
+    clockLock.unlock()
+    receiver2.enqueueDecodeFrame(meta: d2b, data: deltaData, session: nil)
+    XCTAssertEqual(receiver2.shedCount, 0, "300 ms Wi-Fi pause must NOT trip the 400 ms stale-delta age guard")
+
+    // Now advance virtual clock past 400 ms (t=100.42) and enqueue delta #3 -> age shed!
+    clockLock.lock()
+    fakeTime = 100.42
     clockLock.unlock()
     receiver2.enqueueDecodeFrame(meta: d3, data: deltaData, session: nil)
-    XCTAssertEqual(receiver2.shedCount, 1, "Delta backlog older than 150 ms must trigger soft age shed")
+    XCTAssertEqual(receiver2.shedCount, 1, "Delta backlog older than 400 ms must trigger soft age shed")
 
     // Enqueue two more deltas (#4, #5) and then supersede them immediately with IDR #6 (0 extra sheds).
     let d4 = NativeFrameMeta(frameId: 4, refFrameId: 3, width: 256, height: 144, codec: .h264, chroma: .yuv420, flags: 0)
@@ -1528,8 +1537,8 @@ final class DesktopScreenReceiverTests: XCTestCase {
     XCTAssertFalse(fb2.contains { $0.frameId == 4 || $0.frameId == 5 }, "Superseded stale deltas must be dropped before decode")
     XCTAssertFalse(fb2.contains { $0.feedback == .error }, "Stale age shed must NEVER report hard .error")
 
-    // 3. Dequeue-time stale-delta age guard (> 150 ms): deltas enqueued together in <1 ms that age
-    //    past 150 ms while a prior frame stalls decode must shed cleanly via `.discontinuity` on dequeue
+    // 3. Dequeue-time stale-delta age guard (> 400 ms): deltas enqueued together in <1 ms that age
+    //    past 400 ms while a prior frame stalls decode must shed cleanly via `.discontinuity` on dequeue
     //    instead of wasting VT decode time on a stale multi-frame backlog.
     let dequeueShedExp = expectation(description: "dequeue-time stale delta shed reported")
     var dequeueShedFulfilled = false
@@ -1575,9 +1584,9 @@ final class DesktopScreenReceiverTests: XCTestCase {
     receiver3.enqueueDecodeFrame(meta: d4, data: deltaData, session: nil)
     XCTAssertEqual(receiver3.shedCount, 0)
 
-    // Advance virtual clock past 150 ms before releasing frame #1 -> dequeue pops d2 with [d3, d4] behind it and sheds.
+    // Advance virtual clock past 400 ms before releasing frame #1 -> dequeue pops d2 with [d3, d4] behind it and sheds.
     clockLock3.lock()
-    fakeTime3 = 200.18
+    fakeTime3 = 200.45
     clockLock3.unlock()
     block3Release.signal()
 

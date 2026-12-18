@@ -727,7 +727,7 @@ class NativeViewerSession {
     cfg.bind_addr = "0.0.0.0:0";
     cfg.advertised_ips = local_ips.empty() ? nullptr : local_ips.c_str();
     cfg.handshake_timeout_ms = has_turn_relay ? 6000 : 1800;
-    cfg.frame_deadline_ms = 150;
+    cfg.frame_deadline_ms = 400;
     cfg.supports_hevc = (!prefer_h264_ && D3D11VideoDecoder::SupportsHardwareHevc()) ? 1 : 0;
     cfg.supports_yuv444 = (!prefer_h264_ && D3D11VideoDecoder::SupportsHardware444()) ? 1 : 0;
     cfg.supports_ltr = 1;

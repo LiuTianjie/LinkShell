@@ -8,7 +8,7 @@ struct NativeTransportConfigIOS {
   var minBitrateBps: UInt32 = 300_000
   var maxBitrateBps: UInt32 = 55_000_000
   var handshakeTimeoutMs: UInt32 = 6000
-  var frameDeadlineMs: UInt32 = 150
+  var frameDeadlineMs: UInt32 = 400
   var supportsHevc: Bool = true
   var supportsYuv444: Bool = false
   var supportsLtr: Bool = true
