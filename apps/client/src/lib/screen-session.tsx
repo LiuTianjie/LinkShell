@@ -1,22 +1,32 @@
 import { createContext, use, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { describeActionError } from "@/lib/locale";
-import { Alert, AppState, Dimensions, Linking, PermissionsAndroid, Platform, View, type AppStateStatus } from "react-native";
+import { Alert, AppState, Dimensions, Linking, PermissionsAndroid, Platform, View, type AppStateStatus, type LayoutChangeEvent } from "react-native";
 import Animated from "react-native-reanimated";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
 import type { HostLink } from "@linkshell/client-core";
 import type { ScreenMicStatus } from "@linkshell/wire";
 import { NativeScreenPane } from "@/components/native-screen-pane";
-import { ScreenConnectionLoading } from "@/components/screen-connection-loading";
+import { ScreenConnectionLoadingOverlay } from "@/components/screen-connection-loading";
 import { nativeScreenAvailable, type NativeScreenPath, type ScreenState } from "../../modules/link-screen";
 import { useAccount } from "./account";
 import { useClient, useConnection, useStreamPath } from "./client";
 import { forwardPort, type Forward } from "./preview";
+import {
+  advanceScreenConnectStage,
+  advanceScreenConnectState,
+  createScreenConnectState,
+  resetScreenConnectState,
+  resolveScreenOverlayVisibility,
+  type ScreenConnectStage,
+  type ScreenConnectState,
+} from "./screen-connect-state";
 import { ScreenSessionLease, ScreenSessionPauseWatchdog } from "./screen-session-lease";
 import {
   buildScreenViewerQuery,
   isScreenAudioAvailable,
   mobileScreenMatch,
   resolveScreenPlaybackFailure,
+  screenAppLoadingGuardScript,
   screenAudioBridgeInstallScript,
   screenAudioInjectScript,
   screenNativePointerBridgeScript,
@@ -73,14 +83,7 @@ export interface ScreenPresentation {
   onCancel?: () => void;
 }
 
-export type ScreenConnectStage = "connecting" | "receiving" | "live";
-
-const STAGE_RANK: Record<ScreenConnectStage, number> = { connecting: 0, receiving: 1, live: 2 };
-
-/** Connection feedback only advances forward within one attempt so users never see backwards jumps. */
-export function advanceScreenConnectStage(current: ScreenConnectStage, next: ScreenConnectStage): ScreenConnectStage {
-  return STAGE_RANK[next] > STAGE_RANK[current] ? next : current;
-}
+export { advanceScreenConnectStage, type ScreenConnectStage };
 
 interface Viewer {
   link: HostLink;
@@ -177,13 +180,17 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const [, redraw] = useReducer((value: number) => value + 1, 0);
   const [lease] = useState(() => new ScreenSessionLease<Viewer>((viewer) => viewer.forward.stop(), redraw));
   const [pauseWatchdog] = useState(() => new ScreenSessionPauseWatchdog((generation) => {
-    if (lease.isCurrent(generation) && !lease.getSnapshot().active) lease.reset();
+    if (lease.isCurrent(generation) && !lease.getSnapshot().active) {
+      lease.reset();
+      const nextGen = lease.getSnapshot().generation;
+      setStageState((previous) => resetScreenConnectState(previous, nextGen));
+    }
   }));
   const snapshot = lease.getSnapshot();
   const [foreground, setForeground] = useState(AppState.currentState !== "background");
   const backgroundPaused = useRef(AppState.currentState === "background");
   const [failure, setFailure] = useState<string | null>(null);
-  const [stageState, setStageState] = useState<{ generation: number; stage: ScreenConnectStage }>({ generation: snapshot.generation, stage: "connecting" });
+  const [stageState, setStageState] = useState<ScreenConnectState>(() => createScreenConnectState(snapshot.generation));
   const stageStateRef = useRef(stageState);
   stageStateRef.current = stageState;
   const autoReconnects = useRef(0);
@@ -216,6 +223,10 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const [playback, setPlayback] = useState(initialPlayback);
   const [presentation, setPresentation] = useState<ScreenPresentation | null>(null);
   const [origin, setOrigin] = useState({ x: 0, y: 0 });
+  const [rootSize, setRootSize] = useState(() => {
+    const win = Dimensions.get("window");
+    return { width: win.width, height: win.height };
+  });
   const root = useRef<View>(null);
   const web = useRef<WebView>(null);
   const owner = useRef<object | null>(null);
@@ -236,12 +247,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     if (route.current) web.current?.injectJavaScript(`window.linkshellChrome && window.linkshellChrome(${route.current.chrome}); true;`);
   }, []);
   const advanceStage = useCallback((generation: number, next: ScreenConnectStage) => {
-    setStageState((previous) => {
-      const current = previous.generation === generation ? previous.stage : "connecting";
-      const updated = advanceScreenConnectStage(current, next);
-      if (previous.generation === generation && previous.stage === updated) return previous;
-      return { generation, stage: updated };
-    });
+    setStageState((previous) => advanceScreenConnectState(previous, generation, next));
   }, []);
 
   const syncMicToWebView = useCallback((active: boolean, autoSwitch: boolean, notify = false) => {
@@ -262,7 +268,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     }
   }, [lease, syncMicToWebView]);
 
-  const reset = useCallback(() => {
+  const reset = useCallback((options?: { preserveLoading?: boolean }) => {
     pauseWatchdog.clear();
     configurable.current = null;
     setNativeAudioAvailable(undefined);
@@ -275,7 +281,8 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     setMicStatus(null);
     setMicEnabledState(false);
     lease.reset();
-    setStageState({ generation: lease.getSnapshot().generation, stage: "connecting" });
+    const nextGen = lease.getSnapshot().generation;
+    setStageState((previous) => resetScreenConnectState(previous, nextGen, options));
   }, [lease, pauseWatchdog]);
 
   useLayoutEffect(() => {
@@ -290,8 +297,10 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   }, [link, accountId, reset]);
 
   useEffect(() => link.onStatus((next) => {
-    if (context.current.link === link && next !== "online") reset();
-  }), [link, reset]);
+    if (context.current.link !== link || next === "online") return;
+    const wasLive = stageStateRef.current.generation === lease.getSnapshot().generation && stageStateRef.current.stage === "live";
+    reset({ preserveLoading: next === "connecting" && !wasLive });
+  }), [lease, link, reset]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (next) => {
@@ -326,6 +335,13 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const measureRoot = useCallback(() => root.current?.measureInWindow((x, y) => {
     setOrigin((previous) => previous.x === x && previous.y === y ? previous : { x, y });
   }), []);
+  const onRootLayout = useCallback((event: LayoutChangeEvent) => {
+    const { width: w, height: h } = event.nativeEvent.layout;
+    if (w > 0 && h > 0) {
+      setRootSize((previous) => previous.width === w && previous.height === h ? previous : { width: w, height: h });
+    }
+    measureRoot();
+  }, [measureRoot]);
 
   const failedAt = useRef(0);
   useEffect(() => {
@@ -336,6 +352,10 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     autoReconnects.current = 0;
     owner.current = nextOwner;
     lease.activate(nextOwner);
+    const nextGen = lease.getSnapshot().generation;
+    if (nextGen !== stageStateRef.current.generation) {
+      setStageState((previous) => resetScreenConnectState(previous, nextGen));
+    }
     measureRoot();
     // Opening the screen again asks for it again: what failed on an earlier visit (taken over,
     // idle, offline at the time) must not answer for this one. A session kept from a moment ago
@@ -357,6 +377,10 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     sendSession(false);
     owner.current = null;
     lease.deactivate(previousOwner);
+    const nextGen = lease.getSnapshot().generation;
+    if (nextGen !== stageStateRef.current.generation) {
+      setStageState((previous) => resetScreenConnectState(previous, nextGen));
+    }
   }, [lease, pauseWatchdog, sendSession, stopMicSilently]);
   const present = useCallback((routeOwner: object, next: ScreenPresentation) => {
     if (owner.current !== routeOwner) return;
@@ -605,7 +629,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     });
     if (resolution.failure) setFailure(resolution.failure);
     else if (resolution.nextPlayback && resolution.nextPlayback !== failed.playback) setPlayback(resolution.nextPlayback);
-    reset();
+    reset({ preserveLoading: !resolution.failure && !wasLive });
   }, [lease, reset, consumeAutoReconnect]);
 
   const enableLegacy = useCallback((current: Viewer) => {
@@ -614,7 +638,10 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     lease.setReusable(current.generation, false);
     // A target chosen before capability discovery was queued in the page. An older native
     // receiver needs that queued target in a fresh URL; its initial target already works.
-    if (current.initialTarget.display !== desired.current.display || current.initialTarget.width !== desired.current.width) reset();
+    if (current.initialTarget.display !== desired.current.display || current.initialTarget.width !== desired.current.width) {
+      const wasLive = stageStateRef.current.generation === current.generation && stageStateRef.current.stage === "live";
+      reset({ preserveLoading: !wasLive });
+    }
   }, [lease, reset]);
 
   const onMessage = useCallback((current: Viewer, event: WebViewMessageEvent) => {
@@ -640,9 +667,12 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
         (wasLive || backgroundPaused.current) &&
         consumeAutoReconnect()
       ) {
-        setStageState({ generation: lease.getSnapshot().generation, stage: "connecting" });
+        const nextGen = lease.getSnapshot().generation;
+        setStageState((previous) => resetScreenConnectState(previous, nextGen));
         return;
       }
+      const nextGen = lease.getSnapshot().generation;
+      setStageState((previous) => resetScreenConnectState(previous, nextGen));
       setFailure(wasActive ? (message.reason === "taken" ? SCREEN_TAKEN : message.reason === "idle" ? SCREEN_IDLE : "屏幕连接已断开，请重新连接") : null);
       return;
     }
@@ -717,8 +747,10 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       }
       if (message.type === "ready") {
         // Older hosts without nativeLoading support render their own loading screen inside WebView;
-        // newer hosts hand loading ownership to RN until pictureReady / native onState("ready").
-        advanceStage(current.generation, message.nativeLoading ? "receiving" : "live");
+        // newer hosts (and native playback on any host) keep RN loading active until first frame.
+        const rnManagedLoading = message.nativeLoading === true || current.playback === "native";
+        advanceStage(current.generation, rnManagedLoading ? "receiving" : "live");
+        web.current?.injectJavaScript(screenAppLoadingGuardScript(rnManagedLoading));
         sendChrome();
         sendSession(lease.getSnapshot().active && AppState.currentState !== "background");
       }
@@ -740,7 +772,8 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
         ? 'if (window.__linkshellScreenAndroidReady === true && !window.linkshellNative) window.ReactNativeWebView.postMessage(JSON.stringify({type:"nativeUnavailable"}));'
         : 'if (!window.linkshellNative) window.ReactNativeWebView.postMessage(JSON.stringify({type:"nativeUnavailable"}));'
       : "";
-    web.current?.injectJavaScript(`${nativeMissingCheck} if (typeof window.linkshellSession !== "function") window.ReactNativeWebView.postMessage(JSON.stringify({type:"screenLegacy"})); ${audioBridge} ${audioSync} ${nativePointerBridge} true;`);
+    const loadingGuard = screenAppLoadingGuardScript(current.playback === "native");
+    web.current?.injectJavaScript(`${nativeMissingCheck} if (typeof window.linkshellSession !== "function") window.ReactNativeWebView.postMessage(JSON.stringify({type:"screenLegacy"})); ${loadingGuard} ${audioBridge} ${audioSync} ${nativePointerBridge} true;`);
     sendChrome();
     sendSession(lease.getSnapshot().active && AppState.currentState !== "background");
     syncMicToWebView(micEnabledRef.current, micAutoSwitchRef.current, false);
@@ -775,16 +808,25 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     }
   }, [lease, advanceStage, applyMicStatus, promptMicPermissionSettings, syncMicToWebView]);
 
-  const viewport = presentation?.viewport;
+  const viewport = presentation?.viewport ?? (presentation ? { x: origin.x, y: origin.y, width: rootSize.width, height: rootSize.height } : null);
   const clipTop = Math.min(viewport?.height ?? 0, Math.max(0, presentation?.clipInsets.top ?? 0));
   const clipLeft = Math.min(viewport?.width ?? 0, Math.max(0, presentation?.clipInsets.left ?? 0));
   const clipRight = Math.min((viewport?.width ?? 0) - clipLeft, Math.max(0, presentation?.clipInsets.right ?? 0));
-  const visible = active && viewport !== null && viewport !== undefined && !failure;
   const connectStage: ScreenConnectStage = stageState.generation === snapshot.generation ? stageState.stage : "connecting";
+  const connectAttempt = stageState.attempt;
   const pictureReady = viewer !== null && connectStage === "live";
   const preparing = connectStage !== "connecting";
-  const showOverlay = visible && (viewer !== null || status === "online" || status === "connecting");
-  const showLoading = showOverlay && !pictureReady;
+  const overlay = resolveScreenOverlayVisibility({
+    routeActive: snapshot.active,
+    foreground,
+    hasViewport: viewport !== null,
+    hasViewer: viewer !== null,
+    failure,
+    status,
+    pictureReady,
+  });
+  const showOverlay = overlay.showOverlay;
+  const showLoading = overlay.loadingActive;
   const audioAvailable = isScreenAudioAvailable(playback, nativeAudioAvailable);
   const micAvailable = playback === "native" ? nativeMicAvailable === true && micStatus?.supported === true : micStatus?.supported === true;
   const canMatch = mobileScreenMatch(Dimensions.get("window"), Dimensions.get("screen")) !== undefined;
@@ -810,7 +852,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   );
 
   return <ScreenSessionContext value={value}>
-    <View ref={root} collapsable={false} onLayout={measureRoot} style={{ flex: 1 }}>
+    <View ref={root} collapsable={false} onLayout={onRootLayout} style={{ flex: 1 }}>
       {children}
       {/* Duo can place navigation controls at either side; keep the navigation header above clipTop uncovered. */}
       {viewer || showLoading ? <View
@@ -822,9 +864,16 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
         {/* Keep the receiver's full frame so clipping never changes video or pointer coordinates. */}
         <Animated.View style={[{ position: "absolute", left: -clipLeft, top: -clipTop, width: viewport?.width ?? 1, height: viewport?.height ?? 1, backgroundColor: "#000000" }, presentation?.keyboardLift]}>
           {viewer ? <PersistentScreenSurface key={viewer.generation} viewer={viewer} active={active} audio={audio} mic={micEnabled} micAutoSwitch={micAutoSwitch} micInstallToken={micInstallToken} web={web} onMessage={onMessage} onNativeState={(state) => onNativeState(viewer, state)} onUnavailable={unavailable} onLoaded={onLoaded} onLoading={onLoading} /> : null}
-          {showLoading ? <View style={{ position: "absolute", inset: 0, backgroundColor: "#08090e" }}>
-            <ScreenConnectionLoading key={snapshot.generation} stage={connectStage === "connecting" ? "connecting" : "receiving"} onRetry={retry} onCancel={presentation?.onCancel} top={clipTop} bottom={presentation?.bottomInset ?? 0} />
-          </View> : null}
+          <ScreenConnectionLoadingOverlay
+            active={showLoading}
+            fadeOut={overlay.fadeOutOnHide}
+            attempt={connectAttempt}
+            stage={connectStage === "connecting" ? "connecting" : "receiving"}
+            onRetry={retry}
+            onCancel={presentation?.onCancel}
+            top={clipTop}
+            bottom={presentation?.bottomInset ?? 0}
+          />
         </Animated.View>
       </View> : null}
     </View>

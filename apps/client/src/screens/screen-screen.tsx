@@ -16,7 +16,6 @@ import { useLayoutGeometry } from "@/lib/use-layout-geometry";
 import { safeContentInsets } from "@/lib/adaptive-insets";
 import { Button } from "@/components/button";
 import { HeaderActions } from "@/components/header-actions";
-import { ScreenConnectionLoading } from "@/components/screen-connection-loading";
 import { Icon } from "@/components/icon";
 import { useConnection, useConnectionStatus } from "@/lib/client";
 import { SCREEN_IDLE, useScreenSession, type ScreenPageMessage, type ScreenPresentation, type ScreenViewport } from "@/lib/screen-session";
@@ -56,9 +55,7 @@ export function ScreenScreen() {
   const {
     viewer,
     failure,
-    connectStage,
     pictureReady,
-    generation,
     display,
     mode,
     playback,
@@ -84,6 +81,7 @@ export function ScreenScreen() {
   const owner = useRef({}).current;
   const focusGeneration = useRef(0);
   const routeActive = useRef(false);
+  const transitioning = useRef(false);
   const anchor = useRef<View>(null);
   const navigation = useNavigation<NativeStackNavigationProp<ParamListBase>>();
   const focused = useIsFocused();
@@ -96,11 +94,11 @@ export function ScreenScreen() {
   const [shortcuts, setShortcuts] = useState(loadScreenShortcuts);
   const relayOnly = playback === "relay";
   const measureAnchor = useCallback(() => {
-    if (!routeActive.current) return;
+    if (!routeActive.current || transitioning.current) return;
     const generationAtMeasure = focusGeneration.current;
     anchor.current?.measureInWindow((x, y, width, height) => {
-      if (!routeActive.current || focusGeneration.current !== generationAtMeasure) return;
-      if (width <= 0 || height <= 0) return;
+      if (!routeActive.current || transitioning.current || focusGeneration.current !== generationAtMeasure) return;
+      if (width <= 0 || height <= 0 || Math.abs(x) >= width) return;
       setViewport((previous) => previous?.x === x && previous.y === y && previous.width === width && previous.height === height ? previous : { x, y, width, height });
     });
   }, []);
@@ -261,10 +259,24 @@ export function ScreenScreen() {
     // The retained receiver is outside the native stack and cannot follow its pop animation.
     // Hide it before a JS pop, or as a native swipe starts, instead of waiting for blur.
     const remove = navigation.addListener("beforeRemove", leave);
-    const start = navigation.addListener("transitionStart", ({ data }) => { if (data.closing) leave(); });
-    const end = navigation.addListener("transitionEnd", ({ data }) => { if (!data.closing) resume(); });
-    const cancelGesture = navigation.addListener("gestureCancel", resume);
+    const start = navigation.addListener("transitionStart", ({ data }) => {
+      if (data.closing) {
+        transitioning.current = false;
+        leave();
+      } else {
+        transitioning.current = true;
+      }
+    });
+    const end = navigation.addListener("transitionEnd", ({ data }) => {
+      transitioning.current = false;
+      if (!data.closing) resume();
+    });
+    const cancelGesture = navigation.addListener("gestureCancel", () => {
+      transitioning.current = false;
+      resume();
+    });
     return () => {
+      transitioning.current = false;
       remove();
       start();
       end();
@@ -281,8 +293,10 @@ export function ScreenScreen() {
   const current = viewer?.displays.find((entry) => entry.index === display);
   const streamVia = viewer?.via;
 
+  const connectingBackdrop = !pictureReady && !failure && (linkStatus === "online" || linkStatus === "connecting");
+
   return (
-    <View ref={anchor} collapsable={false} onLayout={(event) => { geometry.onLayout(event); measureAnchor(); }} style={{ flex: 1, backgroundColor: "#000000" }}>
+    <View ref={anchor} collapsable={false} onLayout={(event) => { geometry.onLayout(event); measureAnchor(); }} style={{ flex: 1, backgroundColor: connectingBackdrop ? "#08090e" : "#000000" }}>
       {focused ? <ScreenKeepAwake /> : null}
       <LayoutProbe onMetrics={geometry.onMetrics} revision={geometry.revision} />
       {!nativeStatusBar ? <StatusBar style="light" hidden={fullscreen} animated /> : null}
@@ -396,8 +410,6 @@ export function ScreenScreen() {
           </Text>
           {linkStatus === "locked" ? <Button title="输入访问密码" variant="tonal" size="small" onPress={() => router.push("/unlock")} /> : null}
         </ScrollView>
-      ) : !viewer && !viewport ? (
-        <ScreenConnectionLoading key={generation} stage={connectStage === "connecting" ? "connecting" : "receiving"} onRetry={retry} onCancel={exitScreen} top={topInset} bottom={insets.bottom} />
       ) : null}
     </View>
   );

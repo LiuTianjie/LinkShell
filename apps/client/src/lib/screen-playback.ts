@@ -123,6 +123,7 @@ export function buildScreenViewerQuery(params: {
   if (params.pacing === "smooth") query.set("pacing", "smooth");
   if (params.audio && params.playback !== "native") query.set("audio", "1");
   if (params.match) query.set("match", params.match);
+  query.set("nativeLoading", "1");
   query.set("turn", "1");
   return query;
 }
@@ -177,4 +178,17 @@ export function screenNativePointerBridgeScript(): string {
 
 export function isScreenAudioAvailable(playback: ScreenPlaybackMode, nativeAudioAvailable?: boolean): boolean {
   return playback === "native" ? nativeAudioAvailable !== false : true;
+}
+
+/**
+ * Defensive CSS injected into the mobile app's WebView so even older hosts never flash
+ * `#note[data-state="adjusting"]` or `#note[data-state="paused"]` over the live screen,
+ * and never re-show non-error WebView loading screens once RN owns loading.
+ */
+export function screenAppLoadingGuardScript(suppressAllNonError: boolean): string {
+  const css = suppressAllNonError
+    ? '#note:not([data-state="error"]):not([data-state="blocked"]){display:none!important;}'
+    : '#note[data-state="adjusting"],#note[data-state="paused"]{display:none!important;}';
+  const strict = suppressAllNonError ? "true" : "false";
+  return `(function(){if(typeof document==="undefined")return;var id="__ls_app_loading_guard";var strict=${strict};var el=document.getElementById(id);if(!el){el=document.createElement("style");el.id=id;(document.head||document.documentElement).appendChild(el);}if(!strict&&el.getAttribute("data-strict")==="1")return;if(strict)el.setAttribute("data-strict","1");el.textContent=${JSON.stringify(css)};})();true;`;
 }

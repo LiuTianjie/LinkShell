@@ -101,4 +101,10 @@ describe("screen connection feedback", () => {
     callbacks.get("playing")!();
     expect(say).toHaveBeenCalledWith("");
   });
+
+  it("contains zero adjusting-screen copy in the shared screen-loading module", () => {
+    expect(SCREEN_LOADING_SCRIPT).not.toContain("正在调整屏幕");
+    expect(SCREEN_LOADING_SCRIPT).not.toContain("正在应用屏幕设置");
+    expect(SCREEN_LOADING_SCRIPT).not.toContain("'adjusting'");
+  });
 });

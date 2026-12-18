@@ -590,6 +590,10 @@ window.linkshellChrome = (next) => {
   if (typeof next.fullscreen === "boolean" && next.fullscreen !== chrome.fullscreen) beginPresentation(next.fullscreen);
   const was = chrome.keyboard;
   Object.assign(chrome, next);
+  if (app && next.nativeLoading === true && !appManagedLoading) {
+    appManagedLoading = true;
+    document.documentElement.classList.add("app-managed-loading");
+  }
   if (typeof next.match === "boolean") {
     matchOn = next.match;
     refreshMatchTiles();

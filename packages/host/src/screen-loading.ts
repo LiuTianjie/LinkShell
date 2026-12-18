@@ -59,10 +59,9 @@ function createScreenLoading(root, retry, report) {
   const connectStep = root.querySelector('#screen-step-connect');
   const pictureStep = root.querySelector('#screen-step-picture');
   let phase = '', timer = 0, slow = false, disposed = false;
-  const pending = () => phase === 'connecting' || phase === 'receiving' || phase === 'recovering' || phase === 'adjusting';
+  const pending = () => phase === 'connecting' || phase === 'receiving' || phase === 'recovering';
   const description = () => slow ? '这次连接耗时较长。可以继续等待，或重新连接。' :
     phase === 'receiving' ? '电脑已响应，画面准备好后会自动显示。' :
-    phase === 'adjusting' ? '正在应用屏幕设置，请稍候。' :
     phase === 'recovering' ? '正在尝试恢复画面，请稍候。' : '正在建立屏幕连接，画面会自动显示。';
   function set(next, message) {
     if (disposed || (phase === next && !message)) return;
@@ -80,7 +79,7 @@ function createScreenLoading(root, retry, report) {
       }, 12000);
     }
     title.textContent = phase === 'connecting' ? '正在连接电脑' : phase === 'receiving' ? '正在接收画面' :
-      phase === 'recovering' ? '正在恢复画面' : phase === 'adjusting' ? '正在调整屏幕' : phase === 'paused' ? '屏幕已暂停' : phase === 'blocked' ? '画面已就绪，轻点开始' : phase === 'error' ? '暂时无法显示屏幕' : '画面已连接';
+      phase === 'recovering' ? '正在恢复画面' : phase === 'paused' ? '屏幕已暂停' : phase === 'blocked' ? '画面已就绪，轻点开始' : phase === 'error' ? '暂时无法显示屏幕' : '画面已连接';
     detail.textContent = message || (pending() ? description() : phase === 'paused' ? '返回屏幕后会自动继续。' : '');
     button.classList.toggle('gone', phase !== 'error' && !slow);
     connectStep.className = phase === 'connecting' ? 'current' : 'complete';

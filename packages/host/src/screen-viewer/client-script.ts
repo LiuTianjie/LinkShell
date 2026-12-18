@@ -57,7 +57,7 @@ const LANGS = {
     micReadyHint: "麦克风已开启", micOffHint: "麦克风已关闭",
     composePrompt: "发送文字…", wordsHint: "在这里写好，再发到电脑上", pasteClip: "粘贴剪贴板", sendReturn: "发送并回车", sendWords: "发送",
     connecting: "正在连接…", lanVideo: "局域网直连 · 视频", directVideo: "直连 · 视频", relayVideo: "中转 · 视频", relayCompat: "中继 · 兼容", directCompat: "直连 · 兼容", fpsUnit: " 帧/秒", rttPrefix: "往返 ", msUnit: " 毫秒",
-    adjusting: "正在调整屏幕…", preparingControl: "正在准备控制电脑…", controlUnavailable: "这台电脑暂时不能被控制",
+    preparingControl: "正在准备控制电脑…", controlUnavailable: "这台电脑暂时不能被控制",
     disconnected: "屏幕连接已断开，请确认电脑在线后重新连接。", reconnectSuffix: "，重新连接即可继续。",
     slowerHint: "网络较慢：已降低画质，优先保证跟得上",
     sentWords: "已发送 ", sentWordsSuffix: " 个字", sentAndReturn: "，并回车", sentReturnOnly: "已回车",
@@ -98,7 +98,7 @@ const LANGS = {
     micReadyHint: "Microphone on", micOffHint: "Microphone off",
     composePrompt: "Type text…", wordsHint: "Compose here, then send to computer", pasteClip: "Paste Clipboard", sendReturn: "Send + Return", sendWords: "Send",
     connecting: "Connecting…", lanVideo: "LAN Direct · Video", directVideo: "Direct · Video", relayVideo: "Relayed · Video", relayCompat: "Relay · Stream", directCompat: "Direct · Stream", fpsUnit: " fps", rttPrefix: "RTT ", msUnit: " ms",
-    adjusting: "Adjusting display…", preparingControl: "Preparing remote input…", controlUnavailable: "Remote input is unavailable on this computer",
+    preparingControl: "Preparing remote input…", controlUnavailable: "Remote input is unavailable on this computer",
     disconnected: "Screen disconnected. Check that the computer is online and reconnect.", reconnectSuffix: " — reconnect to continue.",
     slowerHint: "Slow network: lowered video quality to stay live",
     sentWords: "Sent ", sentWordsSuffix: " chars", sentAndReturn: " + Return", sentReturnOnly: "Sent Return",
@@ -139,7 +139,7 @@ const LANGS = {
     micReadyHint: "マイクをオンにしました", micOffHint: "マイクをオフにしました",
     composePrompt: "テキスト送信…", wordsHint: "ここに入力して PC へまとめて送信", pasteClip: "貼り付け", sendReturn: "送信して改行", sendWords: "送信",
     connecting: "接続中…", lanVideo: "LAN直接接続 · ビデオ", directVideo: "直接接続 · ビデオ", relayVideo: "リレー · ビデオ", relayCompat: "リレー · 互換", directCompat: "直接接続 · 互換", fpsUnit: " fps", rttPrefix: "往復 ", msUnit: " ms",
-    adjusting: "画面を調整中…", preparingControl: "リモート操作を準備中…", controlUnavailable: "この PC は現在リモート操作できません",
+    preparingControl: "リモート操作を準備中…", controlUnavailable: "この PC は現在リモート操作できません",
     disconnected: "画面接続が切断されました。PC がオンラインか確認して再接続してください。", reconnectSuffix: "。再接続すると再開できます。",
     slowerHint: "回線が混雑しているため、遅延を防ぐよう画質を調整しました",
     sentWords: "", sentWordsSuffix: " 文字を送信", sentAndReturn: "（Enter 送信）", sentReturnOnly: "Enter を送信しました",
@@ -167,7 +167,7 @@ const chrome = Object.assign({ fullscreen: false, landscape: false, canRotate: f
 // Also accept ?transport=native because on Android injectedJavaScriptBeforeContentLoaded
 // can arrive after this inline script starts.
 const nativePicture = chrome.nativePicture === true || query.get("transport") === "native";
-const appManagedLoading = !!app && (chrome.nativeLoading === true || nativePicture);
+let appManagedLoading = !!app && (chrome.nativeLoading === true || query.get("nativeLoading") === "1" || nativePicture);
 document.documentElement.classList.toggle("native-picture", nativePicture);
 document.documentElement.classList.toggle("app-managed-loading", appManagedLoading);
 const nativePost = (message) => window.webkit?.messageHandlers?.linkshellScreen?.postMessage(message);
@@ -198,7 +198,6 @@ addEventListener("pagehide", () => loading.dispose(), { once: true });
 const say = (text) => {
   if (!text) {
     hasPicture = true;
-    document.documentElement.classList.remove("app-managed-loading");
     if (!pictureReported) {
       pictureReported = true;
       tellApp({ type: "pictureReady" });
@@ -312,16 +311,13 @@ const session = createScreenSession({ active: true, display: Number(query.get("d
     const previousError = sessionError;
     const previousPhase = sessionPhase;
     sessionError = state.error;
-    sessionPhase = state.paused ? "paused" : !state.inputReady ? "adjusting" : "";
+    sessionPhase = state.paused ? "paused" : "";
     if (sessionError) say(sessionError);
     else if (sessionPhase) loading.set(sessionPhase);
     // Configuration acknowledgement enables input; only received media proves the first picture exists.
     else if (previousError || previousPhase) loading.set(hasPicture ? "ready" : "receiving");
     if (state.paused) clearHint();
-    else if (state.inputReady) {
-      clearHint("adjusting");
-      if (mode !== "view") askControl();
-    }
+    else if (state.inputReady && mode !== "view") askControl();
     refreshWidths();
     refresh();
   },

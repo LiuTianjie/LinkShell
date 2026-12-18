@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildScreenViewerQuery, formatScreenConnectionPath, initialScreenPlayback, mobileScreenMatch, resolveScreenPlaybackFailure, screenNativePointerBridgeScript, screenPlayback } from "../src/lib/screen-playback";
+import { buildScreenViewerQuery, formatScreenConnectionPath, initialScreenPlayback, mobileScreenMatch, resolveScreenPlaybackFailure, screenAppLoadingGuardScript, screenNativePointerBridgeScript, screenPlayback } from "../src/lib/screen-playback";
 
 describe("automatic screen playback", () => {
   it("starts with the native receiver where available, otherwise the standard receiver", () => {
@@ -79,6 +79,7 @@ describe("automatic screen playback", () => {
     });
     expect(query.get("match")).toBe("1366x1024@2");
     expect(query.get("transport")).toBe("native");
+    expect(query.get("nativeLoading")).toBe("1");
     expect(query.get("turn")).toBe("1");
 
     const standardQuery = buildScreenViewerQuery({
@@ -93,7 +94,54 @@ describe("automatic screen playback", () => {
       audio: true,
     });
     expect(standardQuery.get("transport")).toBeNull();
+    expect(standardQuery.get("nativeLoading")).toBe("1");
     expect(standardQuery.get("audio")).toBe("1");
+  });
+
+  it("injects an idempotent monotonic mobile WebView CSS guard suppressing duplicate adjusting/loading splashes", () => {
+    type FakeStyle = {
+      id: string;
+      textContent: string;
+      attrs: Record<string, string>;
+      getAttribute(name: string): string | null;
+      setAttribute(name: string, value: string): void;
+    };
+    const styles = new Map<string, FakeStyle>();
+    const fakeDocument = {
+      head: { appendChild: (el: FakeStyle) => { styles.set(el.id, el); } },
+      documentElement: { appendChild: (el: FakeStyle) => { styles.set(el.id, el); } },
+      createElement: (): FakeStyle => {
+        const attrs: Record<string, string> = {};
+        return {
+          id: "",
+          textContent: "",
+          attrs,
+          getAttribute: (name: string) => attrs[name] ?? null,
+          setAttribute: (name: string, value: string) => { attrs[name] = value; },
+        };
+      },
+      getElementById: (id: string) => styles.get(id) ?? null,
+    };
+
+    new Function("document", screenAppLoadingGuardScript(false))(fakeDocument);
+    expect(styles.size).toBe(1);
+    expect(styles.get("__ls_app_loading_guard")?.textContent).toBe(
+      '#note[data-state="adjusting"],#note[data-state="paused"]{display:none!important;}',
+    );
+
+    // Calling with strict=true upgrades the same style node in place without duplicating tags.
+    new Function("document", screenAppLoadingGuardScript(true))(fakeDocument);
+    expect(styles.size).toBe(1);
+    expect(styles.get("__ls_app_loading_guard")?.textContent).toBe(
+      '#note:not([data-state="error"]):not([data-state="blocked"]){display:none!important;}',
+    );
+
+    // Subsequent onLoadEnd calling strict=false in standard/relay mode never downgrades the strict guard.
+    new Function("document", screenAppLoadingGuardScript(false))(fakeDocument);
+    expect(styles.size).toBe(1);
+    expect(styles.get("__ls_app_loading_guard")?.textContent).toBe(
+      '#note:not([data-state="error"]):not([data-state="blocked"]){display:none!important;}',
+    );
   });
 
   it("formats native LAN, direct WAN, TURN relay, WebRTC videoPath, and gateway fallback path labels accurately", () => {

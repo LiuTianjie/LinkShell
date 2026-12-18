@@ -1454,10 +1454,15 @@ describe("mobile remote-desktop touch gestures", () => {
     expect(page).toContain('g.kind === "three" && mode !== "view" && Math.min(screen.width, screen.height) < 700');
   });
 
-  it("clears the sticky adjusting toast when inputReady recovers or session pauses", () => {
+  it("never renders or emits any adjusting-screen toast or loading phase", () => {
     const page = viewerPage();
-    expect(page).toContain('if (!session.canInput()) return hint(L().adjusting, 0, "adjusting");');
-    expect(page).toContain('clearHint("adjusting");');
+    expect(page).not.toContain("正在调整屏幕");
+    expect(page).not.toContain("正在应用屏幕设置");
+    expect(page).not.toContain("Adjusting display");
+    expect(page).not.toContain("Adjusting screen");
+    expect(page).not.toContain("画面を調整中");
+    expect(page).not.toContain('hint(L().adjusting');
+    expect(page).toContain("if (!session.canInput()) return;");
     expect(page).toContain("if (state.paused) clearHint();");
   });
 });

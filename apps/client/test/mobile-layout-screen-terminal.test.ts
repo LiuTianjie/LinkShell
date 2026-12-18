@@ -43,7 +43,10 @@ vi.mock("@/lib/haptics", () => ({ haptics: { selection: vi.fn() } }));
 vi.mock("@/lib/window-dimensions", () => ({ useAppWindowDimensions: () => ({ width: 412, height: 915, fontScale: 1 }) }));
 vi.mock("react-native-webview", () => ({ WebView: "WebView" }));
 vi.mock("../src/components/native-screen-pane", () => ({ NativeScreenPane: "NativeScreenPane" }));
-vi.mock("../src/components/screen-connection-loading", () => ({ ScreenConnectionLoading: "ScreenConnectionLoading" }));
+vi.mock("../src/components/screen-connection-loading", () => ({
+  ScreenConnectionLoading: "ScreenConnectionLoading",
+  ScreenConnectionLoadingOverlay: "ScreenConnectionLoadingOverlay",
+}));
 vi.mock("../modules/link-screen", () => ({ nativeScreenAvailable: false }));
 vi.mock("../src/lib/account", () => ({ useAccount: vi.fn() }));
 vi.mock("../src/lib/client", () => ({ useClient: vi.fn(), useConnection: vi.fn(), useStreamPath: vi.fn() }));
@@ -201,7 +204,11 @@ describe("ScreenSessionProvider AppState lifecycle & connecting UX invariants", 
     expect(screenSource).toContain("resolveScreenHeaderInset");
     expect(screenSource).toContain("screenGestureEnabled");
     expect(screenSource).toContain("nativeLoading: true");
+    expect(screenSource).not.toContain("ScreenConnectionLoading");
+    expect(sessionSource).toContain("ScreenConnectionLoadingOverlay");
+    expect(sessionSource).not.toContain("<ScreenConnectionLoading key={snapshot.generation}");
     expect(loadingSource).toContain("onCancel");
+    expect(loadingSource).not.toContain("transitionProperty");
   });
 });
 

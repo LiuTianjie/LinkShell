@@ -312,12 +312,53 @@ describe("the running viewer screen session", () => {
     const ui = viewer();
     ui.sockets[0]!.open();
     ui.capabilities(); await ui.settle();
-    expect(ui.elements.get("note")!.dataset.state).toBe("adjusting");
+    expect(ui.elements.get("note")!.dataset.state).toBe("receiving");
     ui.sockets[0]!.close();
     await ui.advance(15000);
     expect(ui.elements.get("note")!.dataset.state).toBe("error");
     expect(ui.elements.get("screen-loading-detail")!.textContent).toContain("屏幕连接已断开");
     expect(ui.elements.get("screen-loading-retry")!.classList.contains("gone")).toBe(false);
+  });
+
+  it("never shows an adjusting overlay or toast across capabilities, reconfigure, or native picture arrival", async () => {
+    const ui = viewer({ native: true, search: "?transport=native&nativeLoading=1&mode=touch" });
+    ui.capabilities(); await ui.settle();
+    expect(ui.elements.get("note")!.dataset.state).not.toBe("adjusting");
+    expect(ui.elements.get("toast")!.textContent).not.toContain("调整屏幕");
+    expect(ui.document.documentElement.classList.contains("app-managed-loading")).toBe(true);
+
+    // Even if picture arrives while screen.configure is still pending (inputReady === false),
+    // app-managed-loading remains active and #note never flashes "adjusting".
+    ui.window.linkshellNative.picture({ width: 1920, height: 1080 });
+    await ui.settle();
+    expect(ui.document.documentElement.classList.contains("app-managed-loading")).toBe(true);
+    expect(ui.elements.get("note")!.dataset.state).toBe("ready");
+    expect(ui.elements.get("note")!.classList.contains("gone")).toBe(true);
+
+    // Tapping before configure ack never shows a sticky "正在调整屏幕" toast.
+    ui.pointer("pointerdown", { clientX: 500, clientY: 350, pointerType: "touch" });
+    ui.pointer("pointerup", { clientX: 500, clientY: 350, pointerType: "touch" });
+    expect(ui.elements.get("toast")!.classList.contains("on")).toBe(false);
+    expect(ui.elements.get("toast")!.textContent).toBe("");
+
+    // Switching displays after live never pops up an adjusting loading screen.
+    ui.ack(ui.configure().at(-1)!);
+    ui.session({ display: 1 }); await ui.settle();
+    expect(ui.elements.get("note")!.dataset.state).toBe("ready");
+    expect(ui.elements.get("note")!.classList.contains("gone")).toBe(true);
+  });
+
+  it("honors ?nativeLoading=1 in standard/relay mode even if injected chrome arrives late", async () => {
+    const ui = viewer({ native: false, search: "?video=1&nativeLoading=1&mode=view", chrome: {} });
+    expect(ui.document.documentElement.classList.contains("app-managed-loading")).toBe(true);
+    expect(ui.reports).toContainEqual(expect.objectContaining({ type: "ready", nativeLoading: true }));
+
+    await ui.ready();
+    // Stays suppressed in the mobile app after first frame and across pause/resume.
+    expect(ui.document.documentElement.classList.contains("app-managed-loading")).toBe(true);
+    ui.session({ active: false }); await ui.settle();
+    ui.ack(ui.configure().at(-1)!);
+    expect(ui.document.documentElement.classList.contains("app-managed-loading")).toBe(true);
   });
 
   it("asks the embedding client to retry a screen without changing its preferences", async () => {

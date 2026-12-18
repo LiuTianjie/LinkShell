@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { ActivityIndicator, ScrollView, View } from "react-native";
+import Animated, { Easing, ReduceMotion, useAnimatedStyle, useReducedMotion, useSharedValue, withTiming } from "react-native-reanimated";
 import { Text } from "./fixed-text";
 import { Button } from "./button";
 import brandColors from "@/theme/brand-colors.json";
@@ -9,6 +10,8 @@ import { radius, type } from "@/theme/type";
 const ACCENT = brandColors.accent[1];
 const SECONDARY = brandColors.secondaryLabel[1];
 const TERTIARY = brandColors.tertiaryLabel[1];
+const LOADING_BG = "#08090e";
+const FADE_OUT_MS = 220;
 
 export function ScreenConnectionLoading({ preparing = false, stage, onRetry, onCancel, top, bottom }: {
   preparing?: boolean;
@@ -54,5 +57,80 @@ export function ScreenConnectionLoading({ preparing = false, stage, onRetry, onC
         </View>
       </View>
     </ScrollView>
+  );
+}
+
+/**
+ * Single unified connecting overlay that mounts once per user connection attempt, stays steady
+ * across internal transport fallbacks, and fades out once when actual video frames are ready.
+ */
+export function ScreenConnectionLoadingOverlay({
+  active,
+  fadeOut,
+  attempt,
+  stage,
+  onRetry,
+  onCancel,
+  top,
+  bottom,
+}: {
+  active: boolean;
+  fadeOut: boolean;
+  attempt: number;
+  stage: "connecting" | "receiving";
+  onRetry: () => void;
+  onCancel?: () => void;
+  top: number;
+  bottom: number;
+}) {
+  const reducedMotion = useReducedMotion();
+  const [rendered, setRendered] = useState(active);
+  const opacity = useSharedValue(1);
+
+  useLayoutEffect(() => {
+    if (active) {
+      opacity.value = 1;
+      setRendered(true);
+      return;
+    }
+    if (!rendered) return;
+    if (!fadeOut || reducedMotion) {
+      opacity.value = 0;
+      setRendered(false);
+      return;
+    }
+    opacity.value = withTiming(0, {
+      duration: FADE_OUT_MS,
+      easing: Easing.out(Easing.cubic),
+      reduceMotion: ReduceMotion.System,
+    });
+    const timer = setTimeout(() => {
+      setRendered(false);
+    }, FADE_OUT_MS + 30);
+    return () => clearTimeout(timer);
+  }, [active, fadeOut, opacity, reducedMotion, rendered]);
+
+  const animatedStyle = useAnimatedStyle(() => ({
+    opacity: opacity.value,
+  }));
+
+  if (!active && !rendered) return null;
+
+  return (
+    <Animated.View
+      pointerEvents={active ? "auto" : "none"}
+      accessibilityElementsHidden={!active}
+      importantForAccessibility={active ? "auto" : "no-hide-descendants"}
+      style={[{ position: "absolute", inset: 0, backgroundColor: LOADING_BG }, animatedStyle]}
+    >
+      <ScreenConnectionLoading
+        key={attempt}
+        stage={stage}
+        onRetry={onRetry}
+        onCancel={onCancel}
+        top={top}
+        bottom={bottom}
+      />
+    </Animated.View>
   );
 }

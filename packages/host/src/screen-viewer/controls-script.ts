@@ -1367,8 +1367,7 @@ function hint(text, ms, kind = "") {
 /** Says why a controlling mode is not controlling, or how it works once it is. */
 function explain(was) {
   if (!session.active()) return clearHint();
-  if (!session.canInput()) return hint(L().adjusting, 0, "adjusting");
-  clearHint("adjusting");
+  if (!session.canInput()) return;
   if (!control.known) return hint(L().preparingControl, 0, "control");
   clearHint("control");
   if (!control.available) return hint(control.reason || L().controlUnavailable);
