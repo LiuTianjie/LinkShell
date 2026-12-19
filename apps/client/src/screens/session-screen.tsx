@@ -379,9 +379,11 @@ export function SessionContent({
     haptics.selection();
   }, [ttsEnabled]);
 
+  const forkActionRef = useRef<(() => void) | null>(null);
   const onFailedMessage = useCallback(
     (item: Extract<TimelineItem, { kind: "user" }>) => {
       const clientMessageId = item.id.replace(/^local-/, "");
+      const canForkContinue = Boolean(item.failureReason && /分叉并继续|独占打开|Fork & Continue/i.test(item.failureReason));
       Alert.alert(
         pick({ zh: "消息没发出去", en: "Message not sent", ja: "メッセージを送信できませんでした" }),
         item.failureReason || pick({ zh: "要重新发送吗？", en: "Would you like to retry?", ja: "再送信しますか？" }),
@@ -389,6 +391,9 @@ export function SessionContent({
           { text: t("common.cancel"), style: "cancel" },
           // Only this unsent message goes, not the session.
           { text: pick({ zh: "删除这条消息", en: "Delete Message", ja: "このメッセージを削除" }), style: "destructive", onPress: () => actions.discard(clientMessageId) },
+          ...(canForkContinue
+            ? [{ text: pick({ zh: "分叉并继续", en: "Fork & Continue", ja: "フォークして続行" }), onPress: () => forkActionRef.current?.() }]
+            : []),
           { text: t("common.retry"), onPress: () => void actions.retry(clientMessageId) },
         ],
       );
@@ -466,6 +471,7 @@ export function SessionContent({
     },
     [actions, id, pick],
   );
+  forkActionRef.current = () => fork(undefined, false);
   const askFork = useCallback(
     (itemId?: string) => {
       Alert.alert(

@@ -382,6 +382,32 @@ describe("startGateway", () => {
     expect(new Set(checked)).toEqual(new Set(["lapsed", "active", "unknown"]));
   });
 
+  it("logs admission refusals and reports membershipActive on ready for signed-in devices", async () => {
+    const logs: string[] = [];
+    const admit = requirePro(
+      async (userId) => ({ status: userId === "active" ? "active" : "inactive" }),
+      () => {},
+    );
+    const { ws } = await gateway({
+      log: (message) => logs.push(message),
+      admit,
+      checkMembership: async (userId) => (await admit({ role: "machine", userId })) === undefined,
+    });
+
+    const lapsedMachine = peer(ws, "machine", "token-lapsed");
+    await until(() => lapsedMachine.errors.some((error) => error.code === "not_admitted"));
+    lapsedMachine.relay.stop();
+    expect(logs.some((line) => line.includes("refused (not_admitted)"))).toBe(true);
+
+    const lapsedDevice = peer(ws, "device", "token-lapsed");
+    expect(await lapsedDevice.relay.waitOnline(5000)).toBe(true);
+    expect(lapsedDevice.relay.account?.membershipActive).toBe(false);
+
+    const activeDevice = peer(ws, "device", "token-active");
+    expect(await activeDevice.relay.waitOnline(5000)).toBe(true);
+    expect(activeDevice.relay.account?.membershipActive).toBe(true);
+  });
+
   it("fails to start on a port already taken, and leaves the database free", async () => {
     const first = await gateway();
     const dir = mkdtempSync(join(tmpdir(), "lsh-serve-"));

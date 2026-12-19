@@ -95,7 +95,7 @@ export class RelayClient {
   private readonly eventListeners = new Map<string, Set<(data: unknown) => void>>();
   private readonly waiters = new Set<() => void>();
   /** Account the gateway recognised on the last connection. */
-  account?: { userId: string; email?: string };
+  account?: { userId: string; email?: string; membershipActive?: boolean };
   lastError?: { code: string; message: string };
 
   constructor(private readonly options: RelayClientOptions) {}
@@ -424,7 +424,13 @@ export class RelayClient {
           this.clearHandshakeTimer();
           this.attempt = 0;
           this.onlineAt = Date.now();
-          this.account = frame.userId ? { userId: frame.userId, email: frame.email } : undefined;
+          this.account = frame.userId
+            ? {
+                userId: frame.userId,
+                email: frame.email,
+                ...(frame.membershipActive !== undefined ? { membershipActive: frame.membershipActive } : {}),
+              }
+            : undefined;
           this.setStatus("online");
           this.startPinging(socket);
           this.clearStableTimer();

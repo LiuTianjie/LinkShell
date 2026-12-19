@@ -57,6 +57,11 @@ if (rawExpectedMinLinks) {
 const webDirectory = parseWebClientDir(process.env.WEB_CLIENT_DIR);
 const webObservability = parseObservabilityFromEnv(process.env);
 
+const admit =
+  process.env.AUTH_REQUIRED === "true"
+    ? requirePro(accountSubscriptions(account), (message) => log("warn", `[relay] ${message}`), { enforceGrace: revalidateMembership, graceMs: membershipGraceMs })
+    : undefined;
+
 const gateway = await startGateway({
   port,
   databasePath,
@@ -71,10 +76,8 @@ const gateway = await startGateway({
   },
   log: (message) => log("info", `[relay] ${message}`),
   verifyToken: account.url && account.anonKey ? accountVerifier(account.url, account.anonKey) : undefined,
-  admit:
-    process.env.AUTH_REQUIRED === "true"
-      ? requirePro(accountSubscriptions(account), (message) => log("warn", `[relay] ${message}`), { enforceGrace: revalidateMembership, graceMs: membershipGraceMs })
-      : undefined,
+  admit,
+  checkMembership: admit ? async (userId) => (await admit({ role: "machine", userId })) === undefined : undefined,
   admissionCheckMs: revalidateMembership ? 5 * 60_000 : undefined,
   turn,
   trustedProxies: (process.env.TRUSTED_PROXIES ?? "").split(","),

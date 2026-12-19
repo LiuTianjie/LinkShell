@@ -37,6 +37,11 @@ export interface GatewayOptions {
    * require a subscription for computers.
    */
   admit?: (peer: { role: PeerRole; userId?: string }) => Promise<string | undefined>;
+  /**
+   * Optional membership check for signed-in devices, reported on `ready` so the phone/desktop
+   * can explain why account computers are offline when membership has lapsed.
+   */
+  checkMembership?: (userId: string) => Promise<boolean | undefined>;
   /** The TURN server peers may use for video that finds no direct path (`turn.credentials`). */
   turn?: TurnOptions;
   /**
@@ -146,6 +151,8 @@ export class Gateway {
   private readonly pendingTerminations = new Map<GatewaySocket, ReturnType<typeof setTimeout>>();
   private readonly claimTimes = new Map<string, number[]>();
   private readonly turnTimes = new Map<string, number[]>();
+  /** Rate-limits repeated auth/admission refusal logs per peer+code. */
+  private readonly refusalLogs = new Map<string, number>();
   private heartbeat?: ReturnType<typeof setInterval>;
   private lastCheckpointAt = 0;
   private rateLimitedCount = 0;
@@ -245,6 +252,7 @@ export class Gateway {
     const now = Date.now();
     for (const [code, offer] of this.offers) if (offer.expiresAt < now) this.offers.delete(code);
     for (const [deviceId, times] of this.claimTimes) if (times.every((t) => now - t >= 60_000)) this.claimTimes.delete(deviceId);
+    for (const [key, loggedAt] of this.refusalLogs) if (now - loggedAt >= 60_000) this.refusalLogs.delete(key);
     this.pruneTurnTimes(now);
     for (const peer of this.peers.values()) {
       if (this.options.admit && this.options.admissionCheckMs !== undefined && peer.record.role === "machine" && now - peer.admissionCheckedAt >= this.options.admissionCheckMs) {
@@ -463,14 +471,33 @@ export class Gateway {
           peer = await this.authenticate(frame, nonce, socket);
         } catch (error) {
           const code = error instanceof RelayError ? error.code : "auth_failed";
-          send({ t: "error", code, message: error instanceof Error ? error.message : String(error) });
+          const message = error instanceof Error ? error.message : String(error);
+          this.logRefusal(
+            `${frame.identity.id}:${code}`,
+            `${frame.role} ${frame.identity.id.slice(0, 8)} "${frame.name}" refused (${code}): ${message}`,
+          );
+          send({ t: "error", code, message });
           socket.close(4001, code);
           return;
         }
         clearTimeout(timer);
         this.authTimers.delete(socket);
         socket.authenticated?.();
-        send({ t: "ready", userId: peer.record.userId, email: peer.email });
+        let membershipActive: boolean | undefined;
+        if (peer.record.role === "device" && peer.record.userId && this.options.checkMembership) {
+          try {
+            membershipActive = await this.options.checkMembership(peer.record.userId);
+          } catch {
+            // Best-effort hint: never block device sign-in on a membership lookup failure.
+          }
+        }
+        if (socket.readyState !== WebSocket.OPEN) return;
+        send({
+          t: "ready",
+          userId: peer.record.userId,
+          email: peer.email,
+          ...(membershipActive !== undefined ? { membershipActive } : {}),
+        });
         this.announce(peer.record, true);
         return;
       }
@@ -582,6 +609,17 @@ export class Gateway {
     return peer;
   }
 
+  private logRefusal(key: string, message: string): void {
+    const now = Date.now();
+    const last = this.refusalLogs.get(key);
+    if (last !== undefined && now - last < 60_000) return;
+    if (this.refusalLogs.size >= 1024) {
+      for (const [k, loggedAt] of this.refusalLogs) if (now - loggedAt >= 60_000) this.refusalLogs.delete(k);
+    }
+    if (this.refusalLogs.size < 1024) this.refusalLogs.set(key, now);
+    this.log(message);
+  }
+
   private checkAdmission(peer: Peer): Promise<string | undefined> {
     if (!this.options.admit || this.options.admissionCheckMs === undefined || peer.record.role !== "machine") return Promise.resolve(undefined);
     if (peer.admissionRefusal) return Promise.resolve(peer.admissionRefusal);
@@ -592,6 +630,10 @@ export class Gateway {
       peer.admissionCheckedAt = Date.now();
       if (refusal) {
         peer.admissionRefusal = refusal;
+        this.logRefusal(
+          `${peer.record.id}:not_admitted`,
+          `machine ${peer.record.id.slice(0, 8)} "${peer.record.name}" kicked (not_admitted): ${refusal}`,
+        );
         peer.socket.send(JSON.stringify({ t: "error", code: "not_admitted", message: refusal } satisfies ServerFrame));
         peer.socket.close(4003, "not_admitted");
       }

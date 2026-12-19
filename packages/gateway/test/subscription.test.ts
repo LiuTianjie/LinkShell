@@ -174,4 +174,31 @@ describe("membership revalidation during outages", () => {
     expect(jaMessage).toContain("iTool メンバーシップが必要");
     expect(jaMessage).not.toMatch(/7\s*日間|トライアル|trial/i);
   });
+
+  it("re-checks inactive accounts sooner than active accounts so renewals take effect quickly", async () => {
+    let now = 0;
+    let active = false;
+    const check = vi.fn(async () => ({ status: active ? ("active" as const) : ("inactive" as const) }));
+    const admit = requirePro(check, () => {}, { cacheMs: 60_000, inactiveCacheMs: 10_000, now: () => now });
+
+    expect(await admit({ role: "machine", userId: "u1" })).toContain("需要 iTool 会员");
+    expect(check).toHaveBeenCalledTimes(1);
+
+    // Within inactiveCacheMs: served from cache.
+    now = 5_000;
+    expect(await admit({ role: "machine", userId: "u1" })).toContain("需要 iTool 会员");
+    expect(check).toHaveBeenCalledTimes(1);
+
+    // After inactiveCacheMs (10s): re-checked immediately and admits the renewed user.
+    active = true;
+    now = 10_000;
+    expect(await admit({ role: "machine", userId: "u1" })).toBeUndefined();
+    expect(check).toHaveBeenCalledTimes(2);
+
+    // Active results stay cached for the full cacheMs (60s).
+    active = false;
+    now = 40_000;
+    expect(await admit({ role: "machine", userId: "u1" })).toBeUndefined();
+    expect(check).toHaveBeenCalledTimes(2);
+  });
 });

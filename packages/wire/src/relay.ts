@@ -73,7 +73,13 @@ export type ClientFrame = z.infer<typeof clientFrameSchema>;
 
 export const serverFrameSchema = z.discriminatedUnion("t", [
   z.object({ t: z.literal("challenge"), nonce: z.string() }),
-  z.object({ t: z.literal("ready"), userId: z.string().optional(), email: z.string().optional() }),
+  z.object({
+    t: z.literal("ready"),
+    userId: z.string().optional(),
+    email: z.string().optional(),
+    /** Present on official gateways for signed-in devices so clients can explain offline machines when membership lapses. */
+    membershipActive: z.boolean().optional(),
+  }),
   z.object({
     t: z.literal("res"),
     id: z.number().int(),

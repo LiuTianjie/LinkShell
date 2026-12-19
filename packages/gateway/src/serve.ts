@@ -23,6 +23,7 @@ export interface StartGatewayOptions {
   /** Validates account tokens; without it, accounts are off and only pairing works. */
   verifyToken?: VerifyToken;
   admit?: GatewayOptions["admit"];
+  checkMembership?: GatewayOptions["checkMembership"];
   admissionCheckMs?: GatewayOptions["admissionCheckMs"];
   /** The TURN server lent to computers whose video finds no direct path. */
   turn?: GatewayOptions["turn"];
@@ -82,6 +83,7 @@ export async function startGateway(options: StartGatewayOptions): Promise<Runnin
     databasePath: options.databasePath,
     verifyToken: options.verifyToken,
     admit: options.admit,
+    checkMembership: options.checkMembership,
     admissionCheckMs: options.admissionCheckMs,
     turn: options.turn,
     log: options.log,

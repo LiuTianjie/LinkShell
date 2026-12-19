@@ -84,10 +84,12 @@ export function accountSubscriptions(account: { url: string; anonKey: string; bi
 export function requirePro(
   check: CheckSubscription,
   warn: (message: string) => void,
-  options: { enforceGrace?: boolean; cacheMs?: number; graceMs?: number; now?: () => number; locale?: GatewayLocale } = {},
+  options: { enforceGrace?: boolean; cacheMs?: number; inactiveCacheMs?: number; graceMs?: number; now?: () => number; locale?: GatewayLocale } = {},
 ): NonNullable<GatewayOptions["admit"]> {
   const now = options.now ?? Date.now;
   const cacheMs = options.cacheMs ?? 60_000;
+  // Re-check inactive accounts sooner so a fresh purchase or manual grant takes effect within seconds.
+  const inactiveCacheMs = Math.min(cacheMs, options.inactiveCacheMs ?? 10_000);
   const graceMs = options.graceMs ?? 60 * 60_000;
   const startedAt = now();
   let pruneAt = startedAt + (options.enforceGrace ? graceMs : Math.max(cacheMs, 60_000));
@@ -98,6 +100,7 @@ export function requirePro(
     graceFrom?: number;
     pending?: Promise<SubscriptionCheck>;
   }>();
+  const ttlFor = (result?: SubscriptionCheck) => (result?.status === "inactive" ? inactiveCacheMs : cacheMs);
   return async ({ role, userId }) => {
     if (role !== "machine") return undefined;
     if (!userId) return admissionDenialMessage(LOGIN_REQUIRED_CODE, options.locale);
@@ -109,7 +112,7 @@ export function requirePro(
         pruneAt = now() + Math.max(1, Math.min(graceMs, 60_000));
       } else {
         for (const [id, entry] of accounts) {
-          if (!entry.pending && now() - entry.checkedAt >= cacheMs) accounts.delete(id);
+          if (!entry.pending && now() - entry.checkedAt >= ttlFor(entry.result)) accounts.delete(id);
         }
         pruneAt = now() + Math.max(cacheMs, 60_000);
       }
@@ -119,7 +122,7 @@ export function requirePro(
       account = { checkedAt: -Infinity };
       accounts.set(userId, account);
     }
-    if (!account.result || now() - account.checkedAt >= cacheMs) {
+    if (!account.result || now() - account.checkedAt >= ttlFor(account.result)) {
       const entry = account;
       // A computer's connection, periodic check and TURN request can arrive together.
       entry.pending ??= check(userId).catch((): SubscriptionCheck => ({ status: "unknown", reason: "entitlement_lookup_failed" }))

@@ -188,12 +188,20 @@ export function relayFor(gateway: string): RelayClient {
   const refresh = () => { if (current()) void useComputers.getState().refresh(url); };
   relay.onStatus((status, error) => {
     if (!current()) return;
-    useComputers.setState((state) => ({
-      relayStatus: { ...state.relayStatus, [url]: status },
-      ...(status === "offline" || status === "stopped"
-        ? { discovery: { ...state.discovery, [url]: discoveryFailure(error?.code) } }
-        : {}),
-    }));
+    useComputers.setState((state) => {
+      const nextMembership = { ...state.relayMembershipActive };
+      if (status === "online") {
+        if (relay.account?.membershipActive !== undefined) nextMembership[url] = relay.account.membershipActive;
+        else delete nextMembership[url];
+      }
+      return {
+        relayStatus: { ...state.relayStatus, [url]: status },
+        relayMembershipActive: nextMembership,
+        ...(status === "offline" || status === "stopped"
+          ? { discovery: { ...state.discovery, [url]: discoveryFailure(error?.code) } }
+          : {}),
+      };
+    });
     if (status === "online") refresh();
   });
   relay.on("presence", ({ id, online }) => {
@@ -228,9 +236,10 @@ export function dropRelayIfUnused(gateway: string): void {
   relay.stop();
   useComputers.setState((state) => {
     const { [url]: _status, ...relayStatus } = state.relayStatus;
+    const { [url]: _membership, ...relayMembershipActive } = state.relayMembershipActive;
     const { [url]: _discovery, ...discovery } = state.discovery;
     const { [url]: _live, ...live } = state.live;
-    return { relayStatus, discovery, live };
+    return { relayStatus, relayMembershipActive, discovery, live };
   });
 }
 
@@ -252,6 +261,8 @@ interface ComputersState {
   /** Live computers discovered on the local Wi-Fi network via native mDNS. */
   lanHosts: DiscoveredLanHost[];
   relayStatus: Record<string, RelayStatus>;
+  /** Gateway-reported membership status per gateway URL (true/false when reported on `ready`). */
+  relayMembershipActive: Record<string, boolean>;
   discovery: Record<string, DiscoveryStatus>;
   select(key: string): void;
   addPaired(gateway: string, machine: MachineEntry): string;
@@ -281,6 +292,7 @@ export const useComputers = create<ComputersState>((set, get) => ({
   live: {},
   lanHosts: [],
   relayStatus: {},
+  relayMembershipActive: {},
   discovery: {},
   select(key) {
     const saved = { ...get().saved, selected: key };

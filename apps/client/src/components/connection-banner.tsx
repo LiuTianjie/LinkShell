@@ -3,7 +3,7 @@ import { router } from "expo-router";
 import { ActivityIndicator, Pressable, StyleSheet, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { useClient, useConnection, useConnectionSettling, useConnectionStatus } from "@/lib/client";
-import { reconnectRelays } from "@/lib/computers";
+import { reconnectRelays, useComputers } from "@/lib/computers";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 import { Icon } from "./icon";
@@ -73,7 +73,10 @@ export function ConnectionBanner() {
   const loaded = useClient((state) => state.sessionsLoaded);
   const detail = useClient((state) => state.statusDetail);
   const formattedDetail = formatConnectionDetail(detail);
-  const { link } = useConnection();
+  const { computer, link } = useConnection();
+  const membershipExpired = useComputers((state) =>
+    computer.kind === "relay" && state.relayMembershipActive[computer.gateway] === false,
+  );
   // Non-blocking upgrade notice whenever an unlocked host lags behind `HOST_PROTOCOL` (v5).
   const outdated = useClient((state) => isHostOutdated(state.machine));
   const hairline = StyleSheet.hairlineWidth ?? 0.5;
@@ -87,6 +90,54 @@ export function ConnectionBanner() {
           <Text numberOfLines={3} style={[type.footnote, { color: colors.secondaryLabel }]}>部分新功能暂时用不了：桌面版会自动更新，命令行版在电脑上运行 linkshell upgrade</Text>
         </View>
       </View>
+    );
+  }
+  if (status !== "online" && status !== "idle" && membershipExpired) {
+    return (
+      <PressableFeedback
+        onPress={() => router.push("/connect")}
+        accessibilityRole="button"
+        accessibilityHint="打开连接设置"
+        outerStyle={{ marginTop: 8 }}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 12,
+          padding: 14,
+          borderRadius: radius.card,
+          borderCurve: "continuous",
+          backgroundColor: colors.card,
+          ...cardBorder,
+          overflow: "hidden",
+        }}
+      >
+        <Icon sf="exclamationmark.triangle.fill" md="warning" size={20} color={colors.danger} />
+        <View style={{ flex: 1, gap: 2 }}>
+          <Text style={[type.subhead, { color: colors.label, fontWeight: "600" }]}>iTool 会员已到期</Text>
+          <Text numberOfLines={2} style={[type.footnote, { color: colors.secondaryLabel }]}>
+            电脑端无法接入官方网关，请在电脑端或官网续费后重连
+          </Text>
+        </View>
+        <Pressable
+          onPress={(event) => {
+            event.stopPropagation?.();
+            reconnectRelays({ force: true });
+            link.reconnectNow(true);
+          }}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel="刷新会员状态并重连"
+          style={({ pressed }) => ({
+            paddingHorizontal: 10,
+            paddingVertical: 5,
+            borderRadius: radius.control ?? 6,
+            borderCurve: "continuous",
+            backgroundColor: pressed ? colors.fillStrong : colors.fill,
+          })}
+        >
+          <Text style={[type.caption, { color: colors.label, fontWeight: "600" }]}>重试</Text>
+        </Pressable>
+      </PressableFeedback>
     );
   }
   if (shouldHideConnectionBanner({ status, formattedDetail, settling, loaded })) return null;
