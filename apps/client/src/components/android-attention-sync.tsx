@@ -7,6 +7,7 @@ import {
   syncNativeAndroidStatusNotification,
   type AndroidNotificationActionInput,
 } from "../../modules/link-layout";
+import { setBackgroundTokenRefreshAllowed } from "@/lib/account";
 import { useClient, useConnection, useConnectionStatus } from "@/lib/client";
 import { useComputers } from "@/lib/computers";
 import { useLocale } from "@/lib/locale";
@@ -62,7 +63,15 @@ export function AndroidAttentionSync() {
 
   useEffect(() => {
     if (Platform.OS !== "android") return;
+    return () => {
+      setBackgroundTokenRefreshAllowed(false);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
     if (!hasAnyComputer || computer.key === "none") {
+      setBackgroundTokenRefreshAllowed(false);
       if (lastSignatureRef.current !== "off") {
         lastSignatureRef.current = "off";
         void cancelNativeAndroidStatusNotification();
@@ -87,6 +96,7 @@ export function AndroidAttentionSync() {
       // Wait for initial sessions & terminals hydration before cancelling an existing FGS/status
       // notification so reconnects or cold starts never drop an active approval prematurely.
       if (!sessionsLoaded || !terminalsLoaded) return;
+      setBackgroundTokenRefreshAllowed(false);
       if (lastSignatureRef.current !== "off") {
         lastSignatureRef.current = "off";
         void cancelNativeAndroidStatusNotification();
@@ -94,6 +104,7 @@ export function AndroidAttentionSync() {
       return;
     }
 
+    setBackgroundTokenRefreshAllowed(Boolean(payload.foregroundService));
     const signature = JSON.stringify(payload);
     if (signature === lastSignatureRef.current) return;
     lastSignatureRef.current = signature;

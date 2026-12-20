@@ -145,8 +145,8 @@ export async function startGateway(options: StartGatewayOptions): Promise<Runnin
     }
     const requestPath = pathOf(request);
     if (requestPath === POLL_PATH || requestPath?.startsWith(POLL_PATH + "/")) {
+      const ip = clientIp(request, trustedProxies);
       if (requestPath === POLL_PATH) {
-        const ip = clientIp(request, trustedProxies);
         noteUntrustedProxy(request);
         if (!isLoopback(ip) && !connectLimiter.allow(ip)) {
           relay.recordRateLimit();
@@ -154,12 +154,17 @@ export async function startGateway(options: StartGatewayOptions): Promise<Runnin
           return;
         }
       }
-      void poll.handle(request, response, requestPath);
+      void poll.handle(request, response, requestPath, ip);
       return;
     }
     if (serveWeb(request, response, pathOf(request))) return;
     json(response, 404, { error: "not_found" });
   });
+  // Guard against Slowloris headers and stalled request bodies while staying well above
+  // the 20s max long-poll waitMs in PollRelay (and above common 60s reverse-proxy keep-alive).
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 60_000;
+  server.keepAliveTimeout = 65_000;
 
   server.on("upgrade", (request, socket, head) => {
     if (pathOf(request) !== RELAY_PATH) {
@@ -174,7 +179,7 @@ export async function startGateway(options: StartGatewayOptions): Promise<Runnin
       socket.destroy();
       return;
     }
-    relay.handleUpgrade(request, socket, head);
+    relay.handleUpgrade(request, socket, head, ip);
   });
 
   try {

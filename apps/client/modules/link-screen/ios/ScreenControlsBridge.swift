@@ -54,4 +54,10 @@ final class ScreenControlsBridge: NSObject, WKScriptMessageHandler {
           let json = String(data: data, encoding: .utf8) else { return }
     webView?.evaluateJavaScript("window.linkshellSession && window.linkshellSession(\(json)); true;", completionHandler: nil)
   }
+
+  func syncMicDisabled(autoSwitch: Bool) {
+    let autoLiteral = autoSwitch ? "true" : "false"
+    let script = "if (typeof window.linkshellMicState === 'function') window.linkshellMicState({active:false,autoSwitch:\(autoLiteral),notify:false}); if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') window.ReactNativeWebView.postMessage(JSON.stringify({type:'micState',enabled:false})); true;"
+    webView?.evaluateJavaScript(script, completionHandler: nil)
+  }
 }

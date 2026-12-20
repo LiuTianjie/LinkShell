@@ -51,7 +51,10 @@ const TX_RTO_INITIAL_US: u64 = 250_000;
 const TX_MAX_ATTEMPTS: u8 = 4;
 const MAX_STALE_RETRIES: u8 = 2;
 const CHANNEL_BIND_REFRESH_US: u64 = 240_000_000; // < 300s perm & < 600s channel lifetime
+const CHANNEL_BIND_EXPIRY_US: u64 = 570_000_000; // 30s safety margin before 600s RFC 5766 expiry
 const PERM_REFRESH_US: u64 = 240_000_000;
+const PERM_EXPIRY_US: u64 = 285_000_000; // 15s safety margin before 300s RFC 5766 expiry
+const MAX_TURN_PEERS: usize = 32;
 
 // ---------------------------------------------------------------------------
 // Inline zero-dep RFC 1321 MD5, FIPS 180-4 SHA-1, RFC 2104 HMAC-SHA1, CRC-32
@@ -273,6 +276,7 @@ fn is_turn_allowed_v4(v4: Ipv4Addr) -> bool {
         || (o[0] == 169 && o[1] == 254)
         || (o[0] == 172 && (o[1] & 0xf0) == 16)
         || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
         || v4.is_multicast()
         || v4.is_broadcast()
     {
@@ -1043,6 +1047,7 @@ struct PeerBinding {
     next_bind_retry_us: u64,
     perm_backoff_shift: u8,
     bind_backoff_shift: u8,
+    last_used_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1096,6 +1101,8 @@ pub struct TurnClient {
     refresh_backoff_shift: u8,
 
     next_channel: u16,
+    last_now_us: u64,
+    peer_use_seq: u64,
     peers_by_addr: HashMap<SocketAddr, PeerBinding>,
     peers_by_channel: HashMap<u16, SocketAddr>,
     perm_ips: HashMap<IpAddr, u64>,
@@ -1126,6 +1133,8 @@ impl TurnClient {
             next_refresh_retry_us: 0,
             refresh_backoff_shift: 0,
             next_channel: 0x4000,
+            last_now_us: 0,
+            peer_use_seq: 0,
             peers_by_addr: HashMap::new(),
             peers_by_channel: HashMap::new(),
             perm_ips: HashMap::new(),
@@ -1194,9 +1203,37 @@ impl TurnClient {
             .or_else(|| self.server_addr().map(|a| a.is_ipv4()))
     }
 
+    fn alloc_channel(&mut self) -> Option<u16> {
+        const MIN_CH: u16 = 0x4000;
+        const MAX_CH: u16 = 0x7ffe;
+        let span = (MAX_CH - MIN_CH) as usize + 1;
+        for _ in 0..span {
+            let ch = self.next_channel;
+            self.next_channel = if self.next_channel >= MAX_CH {
+                MIN_CH
+            } else {
+                self.next_channel + 1
+            };
+            if !self.peers_by_channel.contains_key(&ch) {
+                return Some(ch);
+            }
+        }
+        None
+    }
+
+    fn is_allocation_expired(&self, now_us: u64) -> bool {
+        if self.phase != AllocPhase::Allocated || self.last_refresh_us == 0 {
+            return false;
+        }
+        let expiry_us = (self.lifetime_s.saturating_sub(15).max(30) as u64) * 1_000_000;
+        now_us.saturating_sub(self.last_refresh_us) >= expiry_us
+    }
+
     /// Registers a remote peer endpoint so `CreatePermission` + `ChannelBind` are installed
     /// automatically once allocated. Rejects coturn `--denied-peer-ip` ranges AND IPv4/IPv6
     /// address-family mismatches (e.g. Global IPv6 peer on IPv4-only coturn -> avoids 443).
+    /// When the 32-peer table is full, evicts the worst/least-recently-used entry (failed first,
+    /// then unbound, then oldest LRU) so long sessions with NAT rebinds never exhaust slots.
     pub fn ensure_peer(&mut self, peer: SocketAddr) -> bool {
         let norm = normalize_addr(peer);
         if !is_turn_allowed_peer_ip(norm.ip()) {
@@ -1207,19 +1244,42 @@ impl TurnClient {
                 return false;
             }
         }
-        if self.peers_by_addr.contains_key(&norm) {
+        if let Some(existing) = self.peers_by_addr.get_mut(&norm) {
+            self.peer_use_seq = self.peer_use_seq.saturating_add(1);
+            existing.last_used_seq = self.peer_use_seq;
             return true;
         }
-        if self.peers_by_addr.len() >= 32 {
-            return false;
+        if self.peers_by_addr.len() >= MAX_TURN_PEERS {
+            let victim = self
+                .peers_by_addr
+                .values()
+                .min_by_key(|b| {
+                    (
+                        !(b.perm_failed || b.bind_failed),
+                        b.channel_bound || b.perm_installed,
+                        b.last_used_seq,
+                    )
+                })
+                .map(|b| (b.peer_addr, b.channel));
+            let Some((victim_addr, victim_ch)) = victim else {
+                return false;
+            };
+            self.peers_by_addr.remove(&victim_addr);
+            self.peers_by_channel.remove(&victim_ch);
+            self.pending_txs.retain(|t| {
+                !matches!(t.kind, PendingTxKind::ChannelBind { peer_addr, .. } if peer_addr == victim_addr)
+            });
         }
-        let ch = self.next_channel;
-        self.next_channel = if self.next_channel >= 0x7ffe {
-            0x4000
-        } else {
-            self.next_channel + 1
+        let Some(ch) = self.alloc_channel() else {
+            return false;
         };
-        let existing_perm_us = self.perm_ips.get(&norm.ip()).copied().unwrap_or(0);
+        let existing_perm_us = self
+            .perm_ips
+            .get(&norm.ip())
+            .copied()
+            .filter(|&ts| ts > 0 && self.last_now_us.saturating_sub(ts) < PERM_EXPIRY_US)
+            .unwrap_or(0);
+        self.peer_use_seq = self.peer_use_seq.saturating_add(1);
         self.peers_by_addr.insert(
             norm,
             PeerBinding {
@@ -1235,6 +1295,7 @@ impl TurnClient {
                 next_bind_retry_us: 0,
                 perm_backoff_shift: 0,
                 bind_backoff_shift: 0,
+                last_used_seq: self.peer_use_seq,
             },
         );
         self.peers_by_channel.insert(ch, norm);
@@ -1242,8 +1303,8 @@ impl TurnClient {
     }
 
     /// Wraps an outbound encrypted LinkShell datagram toward `peer` via our TURN server:
-    /// uses 4-byte `ChannelData` when `ChannelBind` is confirmed, else `Send Indication` (`0x0016`).
-    /// Returns `Some(turn_server_addr)` on success.
+    /// uses 4-byte `ChannelData` when `ChannelBind` is confirmed and unexpired, else
+    /// `Send Indication` (`0x0016`). Returns `Some(turn_server_addr)` on success.
     pub fn wrap_outgoing(
         &mut self,
         peer: SocketAddr,
@@ -1266,9 +1327,17 @@ impl TurnClient {
         if !self.ensure_peer(norm) {
             return None;
         }
-        if let Some(binding) = self.peers_by_addr.get(&norm) {
+        let now_us = self.last_now_us;
+        if let Some(binding) = self.peers_by_addr.get_mut(&norm) {
             if binding.perm_failed {
                 return None;
+            }
+            if binding.channel_bound
+                && now_us > 0
+                && binding.last_bind_us > 0
+                && now_us.saturating_sub(binding.last_bind_us) >= CHANNEL_BIND_EXPIRY_US
+            {
+                binding.channel_bound = false;
             }
             if binding.channel_bound {
                 wrap_channel_data(binding.channel, payload, out);
@@ -1296,6 +1365,7 @@ impl TurnClient {
         if !self.matches_server(from) || raw.len() < 4 {
             return (None, Vec::new());
         }
+        self.last_now_us = self.last_now_us.max(now_us);
 
         // Fast path: 4-byte RFC 5766 ChannelData (top two bits == 0b01, channel in 0x4000..=0x7FFF).
         if (raw[0] & 0xc0) == 0x40 {
@@ -1303,6 +1373,10 @@ impl TurnClient {
             let plen = u16::from_be_bytes([raw[2], raw[3]]) as usize;
             if ch >= 0x4000 && ch <= 0x7fff && 4 + plen <= raw.len() {
                 if let Some(&peer_addr) = self.peers_by_channel.get(&ch) {
+                    if let Some(b) = self.peers_by_addr.get_mut(&peer_addr) {
+                        self.peer_use_seq = self.peer_use_seq.saturating_add(1);
+                        b.last_used_seq = self.peer_use_seq;
+                    }
                     return (
                         Some(TurnEvent::InboundData {
                             peer_addr,
@@ -1390,6 +1464,8 @@ impl TurnClient {
                     if lt > 0 {
                         self.lifetime_s = lt.clamp(60, 3600);
                         self.last_refresh_us = now_us.max(1);
+                    } else {
+                        self.reset_and_reallocate(now_us, &mut outbound);
                     }
                 } else {
                     self.last_refresh_us = now_us.max(1);
@@ -1406,12 +1482,14 @@ impl TurnClient {
                                 outbound.push((srv, pkt));
                             }
                         }
+                    } else if self.is_allocation_expired(now_us) {
+                        self.reset_and_reallocate(now_us, &mut outbound);
                     } else {
                         let backoff = 5_000_000u64 << (self.refresh_backoff_shift.min(4) as u32);
                         self.refresh_backoff_shift = self.refresh_backoff_shift.saturating_add(1);
                         self.next_refresh_retry_us = now_us.saturating_add(backoff);
                     }
-                } else if code == 437 {
+                } else if code == 437 || self.is_allocation_expired(now_us) {
                     self.reset_and_reallocate(now_us, &mut outbound);
                 } else {
                     // Exponential backoff (5s -> 80s) so a Refresh 4xx never causes a 250 Hz flood.
@@ -1435,7 +1513,7 @@ impl TurnClient {
             }
             TURN_CREATE_PERM_ERROR => {
                 let code = attrs.error_code.unwrap_or(0);
-                if code == 438 && tx.stale_retries < MAX_STALE_RETRIES {
+                if (code == 438 || code == 401) && tx.stale_retries < MAX_STALE_RETRIES {
                     if self.update_credentials(attrs.realm, attrs.nonce) {
                         if let PendingTxKind::CreatePermission { peer_ip } = tx.kind {
                             if let Some((srv, pkt)) =
@@ -1444,20 +1522,41 @@ impl TurnClient {
                                 outbound.push((srv, pkt));
                             }
                         }
+                    } else if let PendingTxKind::CreatePermission { peer_ip } = tx.kind {
+                        for b in self.peers_by_addr.values_mut() {
+                            if b.peer_addr.ip() == peer_ip {
+                                if b.perm_installed
+                                    && b.last_perm_us > 0
+                                    && now_us.saturating_sub(b.last_perm_us) >= PERM_EXPIRY_US
+                                {
+                                    b.perm_installed = false;
+                                }
+                                let backoff = 2_000_000u64 << (b.perm_backoff_shift.min(4) as u32);
+                                b.perm_backoff_shift = b.perm_backoff_shift.saturating_add(1);
+                                b.next_perm_retry_us = now_us.saturating_add(backoff);
+                            }
+                        }
                     }
                 } else if code == 437 {
                     self.reset_and_reallocate(now_us, &mut outbound);
                 } else if let PendingTxKind::CreatePermission { peer_ip } = tx.kind {
-                    let is_permanent = matches!(code, 400 | 403 | 443 | 508)
-                        || (code == 438 && tx.stale_retries >= MAX_STALE_RETRIES);
+                    let is_permanent = matches!(code, 400 | 403 | 443 | 508);
                     for b in self.peers_by_addr.values_mut() {
                         if b.peer_addr.ip() == peer_ip {
                             if is_permanent {
+                                b.perm_installed = false;
                                 b.perm_failed = true;
                                 if matches!(code, 403 | 443) {
+                                    b.channel_bound = false;
                                     b.bind_failed = true;
                                 }
                             } else {
+                                if b.perm_installed
+                                    && b.last_perm_us > 0
+                                    && now_us.saturating_sub(b.last_perm_us) >= PERM_EXPIRY_US
+                                {
+                                    b.perm_installed = false;
+                                }
                                 let backoff = 2_000_000u64 << (b.perm_backoff_shift.min(4) as u32);
                                 b.perm_backoff_shift = b.perm_backoff_shift.saturating_add(1);
                                 b.next_perm_retry_us = now_us.saturating_add(backoff);
@@ -1483,7 +1582,7 @@ impl TurnClient {
             }
             TURN_CHANNEL_BIND_ERROR => {
                 let code = attrs.error_code.unwrap_or(0);
-                if code == 438 && tx.stale_retries < MAX_STALE_RETRIES {
+                if (code == 438 || code == 401) && tx.stale_retries < MAX_STALE_RETRIES {
                     if self.update_credentials(attrs.realm, attrs.nonce) {
                         if let PendingTxKind::ChannelBind { peer_addr, channel } = tx.kind {
                             if let Some((srv, pkt)) = self.queue_channel_bind(
@@ -1495,19 +1594,38 @@ impl TurnClient {
                                 outbound.push((srv, pkt));
                             }
                         }
+                    } else if let PendingTxKind::ChannelBind { peer_addr, .. } = tx.kind {
+                        if let Some(b) = self.peers_by_addr.get_mut(&peer_addr) {
+                            if b.channel_bound
+                                && b.last_bind_us > 0
+                                && now_us.saturating_sub(b.last_bind_us) >= CHANNEL_BIND_EXPIRY_US
+                            {
+                                b.channel_bound = false;
+                            }
+                            let backoff = 2_000_000u64 << (b.bind_backoff_shift.min(4) as u32);
+                            b.bind_backoff_shift = b.bind_backoff_shift.saturating_add(1);
+                            b.next_bind_retry_us = now_us.saturating_add(backoff);
+                        }
                     }
                 } else if code == 437 {
                     self.reset_and_reallocate(now_us, &mut outbound);
                 } else if let PendingTxKind::ChannelBind { peer_addr, .. } = tx.kind {
-                    let is_permanent = matches!(code, 400 | 403 | 443 | 508)
-                        || (code == 438 && tx.stale_retries >= MAX_STALE_RETRIES);
+                    let is_permanent = matches!(code, 400 | 403 | 443 | 508);
                     if let Some(b) = self.peers_by_addr.get_mut(&peer_addr) {
                         if is_permanent {
+                            b.channel_bound = false;
                             b.bind_failed = true;
                             if matches!(code, 403 | 443) {
+                                b.perm_installed = false;
                                 b.perm_failed = true;
                             }
                         } else {
+                            if b.channel_bound
+                                && b.last_bind_us > 0
+                                && now_us.saturating_sub(b.last_bind_us) >= CHANNEL_BIND_EXPIRY_US
+                            {
+                                b.channel_bound = false;
+                            }
                             let backoff = 2_000_000u64 << (b.bind_backoff_shift.min(4) as u32);
                             b.bind_backoff_shift = b.bind_backoff_shift.saturating_add(1);
                             b.next_bind_retry_us = now_us.saturating_add(backoff);
@@ -1522,8 +1640,10 @@ impl TurnClient {
     }
 
     /// Periodic tick called from `io_loop`: starts Allocate, retransmits unanswered TURN requests,
-    /// installs/refreshes per-peer permissions & channel bindings, and refreshes the allocation.
+    /// expires stale channels/allocations cleanly, installs/refreshes per-peer permissions &
+    /// channel bindings, and refreshes the allocation.
     pub fn poll(&mut self, now_us: u64) -> (Option<TurnEvent>, Vec<(SocketAddr, Vec<u8>)>) {
+        self.last_now_us = self.last_now_us.max(now_us);
         let mut outbound = Vec::new();
         let mut event = None;
 
@@ -1550,6 +1670,12 @@ impl TurnClient {
                         PendingTxKind::CreatePermission { peer_ip } => {
                             for b in self.peers_by_addr.values_mut() {
                                 if b.peer_addr.ip() == peer_ip {
+                                    if b.perm_installed
+                                        && b.last_perm_us > 0
+                                        && now_us.saturating_sub(b.last_perm_us) >= PERM_EXPIRY_US
+                                    {
+                                        b.perm_installed = false;
+                                    }
                                     let backoff =
                                         2_000_000u64 << (b.perm_backoff_shift.min(4) as u32);
                                     b.perm_backoff_shift = b.perm_backoff_shift.saturating_add(1);
@@ -1559,6 +1685,13 @@ impl TurnClient {
                         }
                         PendingTxKind::ChannelBind { peer_addr, .. } => {
                             if let Some(b) = self.peers_by_addr.get_mut(&peer_addr) {
+                                if b.channel_bound
+                                    && b.last_bind_us > 0
+                                    && now_us.saturating_sub(b.last_bind_us)
+                                        >= CHANNEL_BIND_EXPIRY_US
+                                {
+                                    b.channel_bound = false;
+                                }
                                 let backoff =
                                     2_000_000u64 << (b.bind_backoff_shift.min(4) as u32);
                                 b.bind_backoff_shift = b.bind_backoff_shift.saturating_add(1);
@@ -1588,6 +1721,32 @@ impl TurnClient {
         }
 
         if self.phase == AllocPhase::Allocated {
+            if self.is_allocation_expired(now_us) {
+                // Allocation lifetime elapsed without a successful Refresh: exit `Allocated`
+                // and trigger a clean re-Allocate so we never lie `is_allocated() == true`.
+                self.reset_and_reallocate(now_us, &mut outbound);
+                return (event, outbound);
+            }
+
+            // Expire any server-side 10-min ChannelBind / 5-min Permission whose refresh failed
+            // or timed out so `wrap_outgoing` falls back to `Send Indication` instead of blackholing.
+            self.perm_ips
+                .retain(|_, ts| *ts > 0 && now_us.saturating_sub(*ts) < PERM_EXPIRY_US);
+            for b in self.peers_by_addr.values_mut() {
+                if b.channel_bound
+                    && b.last_bind_us > 0
+                    && now_us.saturating_sub(b.last_bind_us) >= CHANNEL_BIND_EXPIRY_US
+                {
+                    b.channel_bound = false;
+                }
+                if b.perm_installed
+                    && b.last_perm_us > 0
+                    && now_us.saturating_sub(b.last_perm_us) >= PERM_EXPIRY_US
+                {
+                    b.perm_installed = false;
+                }
+            }
+
             // Periodic Allocation Refresh (`lifetime / 2`, capped at 240s, respecting backoff).
             let refresh_interval_us = ((self.lifetime_s as u64) / 2).clamp(30, 240) * 1_000_000;
             let refresh_pending = self
@@ -1815,10 +1974,12 @@ impl TurnClient {
             let perm_needed = !perm_failed
                 && now_us >= next_perm_retry_us
                 && (!perm_installed || now_us.saturating_sub(last_perm_us) >= PERM_REFRESH_US);
+            let perm_expired =
+                !perm_installed || now_us.saturating_sub(last_perm_us) >= PERM_EXPIRY_US;
             let perm_pending = self.pending_txs.iter().any(|t| {
                 matches!(t.kind, PendingTxKind::CreatePermission { peer_ip } if peer_ip == peer_addr.ip())
             });
-            if perm_needed && !perm_pending && !channel_bound {
+            if perm_needed && !perm_pending && (!channel_bound || bind_failed || perm_expired) {
                 if let Some(pkt) = self.queue_create_perm(peer_addr.ip(), now_us, 0) {
                     out.push(pkt);
                 }
@@ -1842,6 +2003,7 @@ impl TurnClient {
     fn reset_and_reallocate(&mut self, now_us: u64, outbound: &mut Vec<(SocketAddr, Vec<u8>)>) {
         self.pending_txs.clear();
         self.relayed_addr = None;
+        self.last_refresh_us = 0;
         self.perm_ips.clear();
         self.next_refresh_retry_us = 0;
         self.refresh_backoff_shift = 0;
@@ -1850,12 +2012,18 @@ impl TurnClient {
             b.channel_bound = false;
             b.last_perm_us = 0;
             b.last_bind_us = 0;
+            b.next_perm_retry_us = 0;
+            b.next_bind_retry_us = 0;
+            b.perm_backoff_shift = 0;
+            b.bind_backoff_shift = 0;
         }
         if let Some(pkt) = self
             .queue_auth_allocate(now_us, 0)
             .or_else(|| self.start_unauth_allocate(now_us))
         {
             outbound.push(pkt);
+        } else {
+            self.phase = AllocPhase::Failed;
         }
     }
 
@@ -2145,6 +2313,257 @@ mod tests {
                 !has_refresh,
                 "Refresh error must back off >=5s and never cause 250Hz flood (tick {i})"
             );
+        }
+    }
+
+    fn complete_test_alloc(client: &mut TurnClient, srv_addr: SocketAddr, lifetime_s: u32, t0: u64) {
+        let (_, out0) = client.poll(t0);
+        assert_eq!(out0.len(), 1);
+        let (_, tx0, _) = parse_stun_message(&out0[0].1).unwrap();
+        let mut err401 = start_stun_message(TURN_ALLOCATE_ERROR, &tx0);
+        append_attr(&mut err401, ATTR_ERROR_CODE, &[0, 0, 4, 1]);
+        append_attr(&mut err401, ATTR_REALM, b"linkshell");
+        append_attr(&mut err401, ATTR_NONCE, b"n1");
+        finalize_stun_message(&mut err401, None);
+        let (_, out1) = client.on_datagram(srv_addr, &err401, t0 + 10_000);
+        assert_eq!(out1.len(), 1);
+        let (_, tx1, _) = parse_stun_message(&out1[0].1).unwrap();
+        let mut ok_alloc = start_stun_message(TURN_ALLOCATE_SUCCESS, &tx1);
+        let xr = encode_xor_address("198.51.100.20:49160".parse().unwrap(), &tx1);
+        append_attr(&mut ok_alloc, ATTR_XOR_RELAYED_ADDRESS, &xr);
+        append_attr(&mut ok_alloc, ATTR_LIFETIME, &lifetime_s.to_be_bytes());
+        finalize_stun_message(&mut ok_alloc, None);
+        let (ev, _) = client.on_datagram(srv_addr, &ok_alloc, t0 + 20_000);
+        assert!(matches!(ev, Some(TurnEvent::Allocated { .. })));
+    }
+
+    #[test]
+    fn turn_rejects_clash_fake_ip_peers() {
+        for fake in [
+            "198.18.0.1",
+            "198.18.255.254",
+            "198.19.0.1",
+            "198.19.255.254",
+            "::ffff:198.18.0.1",
+            "::ffff:198.19.12.34",
+        ] {
+            let ip: IpAddr = fake.parse().unwrap();
+            assert!(!is_turn_allowed_peer_ip(ip), "{fake} must be rejected by TURN");
+        }
+        assert!(is_turn_allowed_peer_ip("198.17.255.254".parse().unwrap()));
+        assert!(is_turn_allowed_peer_ip("198.20.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn turn_channel_bind_401_retry_and_10min_expiry_fallback_to_send_indication() {
+        let srv_addr: SocketAddr = "198.51.100.10:3478".parse().unwrap();
+        let mut client = TurnClient::new(
+            vec![ResolvedTurnServer {
+                addr: srv_addr,
+                username: "u".to_string(),
+                credential: "p".to_string(),
+            }],
+            false,
+        );
+        complete_test_alloc(&mut client, srv_addr, 3600, 100_000);
+
+        let peer: SocketAddr = "203.0.113.70:50000".parse().unwrap();
+        assert!(client.ensure_peer(peer));
+        let (_, reqs) = client.poll(130_000);
+        assert_eq!(reqs.len(), 2);
+
+        // Both CreatePermission and ChannelBind must retry cleanly on 401 with refreshed nonce!
+        let mut retried = Vec::new();
+        for (_, pkt) in &reqs {
+            let (mt, tx_id, _) = parse_stun_message(pkt).unwrap();
+            let err_mt = if mt == TURN_CREATE_PERM_REQUEST {
+                TURN_CREATE_PERM_ERROR
+            } else {
+                TURN_CHANNEL_BIND_ERROR
+            };
+            let mut err401 = start_stun_message(err_mt, &tx_id);
+            append_attr(&mut err401, ATTR_ERROR_CODE, &[0, 0, 4, 1]);
+            append_attr(&mut err401, ATTR_REALM, b"linkshell");
+            append_attr(&mut err401, ATTR_NONCE, b"n2");
+            finalize_stun_message(&mut err401, None);
+            let (_, follow) = client.on_datagram(srv_addr, &err401, 140_000);
+            assert_eq!(follow.len(), 1, "401 on {mt:#x} must trigger authenticated retry");
+            retried.push(follow[0].1.clone());
+        }
+
+        // Complete the retried CreatePermission & ChannelBind at t=150_000.
+        for pkt in &retried {
+            let (mt, tx_id, _) = parse_stun_message(pkt).unwrap();
+            let ok_mt = if mt == TURN_CREATE_PERM_REQUEST {
+                TURN_CREATE_PERM_SUCCESS
+            } else {
+                TURN_CHANNEL_BIND_SUCCESS
+            };
+            let mut ok = start_stun_message(ok_mt, &tx_id);
+            finalize_stun_message(&mut ok, None);
+            let _ = client.on_datagram(srv_addr, &ok, 150_000);
+        }
+
+        // Bound peer uses 4-byte ChannelData (top two bits == 0b01).
+        let mut wire = Vec::new();
+        assert_eq!(client.wrap_outgoing(peer, b"hello", &mut wire), Some(srv_addr));
+        assert_eq!(wire[0] & 0xc0, 0x40, "bound peer must use ChannelData");
+
+        // Advance past 570s without any successful ChannelBind refresh (simulating lost/failed refresh).
+        // ChannelBind MUST expire -> wrap_outgoing falls back to Send Indication (0x0016) and
+        // poll() drives CreatePermission + ChannelBind instead of blackholing dead ChannelData!
+        let t_expired = 150_000 + CHANNEL_BIND_EXPIRY_US + 1_000_000;
+        let (_, expired_out) = client.poll(t_expired);
+        assert!(
+            expired_out
+                .iter()
+                .any(|(_, p)| parse_stun_message(p).map(|(m, _, _)| m) == Some(TURN_CREATE_PERM_REQUEST)),
+            "expired permission must trigger CreatePermission refresh"
+        );
+        assert!(
+            expired_out
+                .iter()
+                .any(|(_, p)| parse_stun_message(p).map(|(m, _, _)| m) == Some(TURN_CHANNEL_BIND_REQUEST)),
+            "expired channel must trigger ChannelBind retry"
+        );
+        assert_eq!(client.wrap_outgoing(peer, b"fallback", &mut wire), Some(srv_addr));
+        assert_eq!(
+            u16::from_be_bytes([wire[0], wire[1]]),
+            TURN_SEND_INDICATION,
+            "expired ChannelBind must fall back to Send Indication instead of blackholing ChannelData"
+        );
+
+        // Re-bind channel, then verify permanent 400 error on ChannelBind immediately clears channel_bound.
+        let bind_pkt = expired_out
+            .iter()
+            .find(|(_, p)| parse_stun_message(p).map(|(m, _, _)| m) == Some(TURN_CHANNEL_BIND_REQUEST))
+            .unwrap();
+        let (_, bind_tx, _) = parse_stun_message(&bind_pkt.1).unwrap();
+        let mut ok_bind = start_stun_message(TURN_CHANNEL_BIND_SUCCESS, &bind_tx);
+        finalize_stun_message(&mut ok_bind, None);
+        let _ = client.on_datagram(srv_addr, &ok_bind, t_expired + 10_000);
+        assert_eq!(client.wrap_outgoing(peer, b"rebound", &mut wire), Some(srv_addr));
+        assert_eq!(wire[0] & 0xc0, 0x40);
+
+        let t_refresh = t_expired + 10_000 + CHANNEL_BIND_REFRESH_US + 1_000_000;
+        let (_, refresh_out) = client.poll(t_refresh);
+        let bind_pkt2 = refresh_out
+            .iter()
+            .find(|(_, p)| parse_stun_message(p).map(|(m, _, _)| m) == Some(TURN_CHANNEL_BIND_REQUEST))
+            .expect("expected ChannelBind refresh at 240s");
+        let (_, bind_tx2, _) = parse_stun_message(&bind_pkt2.1).unwrap();
+        let mut err400 = start_stun_message(TURN_CHANNEL_BIND_ERROR, &bind_tx2);
+        append_attr(&mut err400, ATTR_ERROR_CODE, &[0, 0, 4, 0]);
+        finalize_stun_message(&mut err400, None);
+        let _ = client.on_datagram(srv_addr, &err400, t_refresh + 10_000);
+        assert_eq!(client.wrap_outgoing(peer, b"after400", &mut wire), Some(srv_addr));
+        assert_eq!(
+            u16::from_be_bytes([wire[0], wire[1]]),
+            TURN_SEND_INDICATION,
+            "permanent ChannelBind 400 must clear channel_bound immediately"
+        );
+    }
+
+    #[test]
+    fn turn_allocation_refresh_expiry_exits_allocated_and_reallocates() {
+        let srv_addr: SocketAddr = "198.51.100.10:3478".parse().unwrap();
+        let mut client = TurnClient::new(
+            vec![ResolvedTurnServer {
+                addr: srv_addr,
+                username: "u".to_string(),
+                credential: "p".to_string(),
+            }],
+            false,
+        );
+        complete_test_alloc(&mut client, srv_addr, 120, 100_000);
+        assert!(client.is_allocated());
+
+        // Trigger Refresh at t = 61s and let all 4 attempts time out (no server response).
+        let t_ref = 120_000 + 61_000_000;
+        let (_, out_ref) = client.poll(t_ref);
+        assert!(out_ref
+            .iter()
+            .any(|(_, p)| parse_stun_message(p).map(|(m, _, _)| m) == Some(TURN_REFRESH_REQUEST)));
+        for step in 1..=5u64 {
+            let _ = client.poll(t_ref + step * 3_000_000);
+        }
+        // Still within lifetime before 105s -> remains allocated while backing off.
+        assert!(client.is_allocated());
+
+        // Advance past allocation expiry (120 - 15 = 105s) without successful Refresh:
+        // poll() MUST exit Allocated (`!is_allocated()`) and emit a fresh TURN_ALLOCATE_REQUEST!
+        let t_exp = 120_000 + 106_000_000;
+        let (_, realloc_out) = client.poll(t_exp);
+        assert!(
+            !client.is_allocated(),
+            "expired TURN allocation must exit Allocated instead of lying is_allocated() == true"
+        );
+        let alloc_pkt = realloc_out
+            .iter()
+            .find(|(_, p)| parse_stun_message(p).map(|(m, _, _)| m) == Some(TURN_ALLOCATE_REQUEST))
+            .expect("expired TURN allocation must trigger clean re-Allocate");
+        let (_, tx_re, _) = parse_stun_message(&alloc_pkt.1).unwrap();
+        let mut ok_re = start_stun_message(TURN_ALLOCATE_SUCCESS, &tx_re);
+        let xr2 = encode_xor_address("198.51.100.25:49200".parse().unwrap(), &tx_re);
+        append_attr(&mut ok_re, ATTR_XOR_RELAYED_ADDRESS, &xr2);
+        append_attr(&mut ok_re, ATTR_LIFETIME, &600u32.to_be_bytes());
+        finalize_stun_message(&mut ok_re, None);
+        let (ev, _) = client.on_datagram(srv_addr, &ok_re, t_exp + 20_000);
+        assert!(matches!(ev, Some(TurnEvent::Allocated { .. })));
+        assert!(client.is_allocated());
+        assert_eq!(
+            client.relayed_addr(),
+            Some("198.51.100.25:49200".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn turn_peer_table_evicts_failed_and_lru_peers_past_32_slots() {
+        let srv_addr: SocketAddr = "198.51.100.10:3478".parse().unwrap();
+        let mut client = TurnClient::new(
+            vec![ResolvedTurnServer {
+                addr: srv_addr,
+                username: "u".to_string(),
+                credential: "p".to_string(),
+            }],
+            false,
+        );
+        complete_test_alloc(&mut client, srv_addr, 600, 100_000);
+
+        let peers: Vec<SocketAddr> = (0..34u16)
+            .map(|i| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, (i + 1) as u8)), 50000 + i))
+            .collect();
+        for p in &peers[..32] {
+            assert!(client.ensure_peer(*p));
+        }
+        assert_eq!(client.peers_by_addr.len(), 32);
+        assert_eq!(client.peers_by_channel.len(), 32);
+
+        // Mark peer[1] as permanently failed and touch peer[0] via wrap_outgoing so peer[0] is hottest.
+        client.peers_by_addr.get_mut(&peers[1]).unwrap().perm_failed = true;
+        let mut scratch = Vec::new();
+        assert_eq!(client.wrap_outgoing(peers[0], b"hot", &mut scratch), Some(srv_addr));
+
+        // 33rd peer MUST succeed and evict failed peer[1] first (keeping hot peer[0] intact!).
+        assert!(client.ensure_peer(peers[32]));
+        assert_eq!(client.peers_by_addr.len(), 32);
+        assert_eq!(client.peers_by_channel.len(), 32);
+        assert!(!client.peers_by_addr.contains_key(&peers[1]), "failed peer must be evicted first");
+        assert!(client.peers_by_addr.contains_key(&peers[0]), "recently active peer must stay");
+        assert!(client.peers_by_addr.contains_key(&peers[32]));
+
+        // 34th peer MUST succeed and evict oldest LRU peer[2] (NOT hot peer[0] or new peer[32])!
+        assert!(client.ensure_peer(peers[33]));
+        assert_eq!(client.peers_by_addr.len(), 32);
+        assert_eq!(client.peers_by_channel.len(), 32);
+        assert!(!client.peers_by_addr.contains_key(&peers[2]), "oldest LRU peer must be evicted next");
+        assert!(client.peers_by_addr.contains_key(&peers[0]), "active hot peer must remain");
+        assert!(client.peers_by_addr.contains_key(&peers[32]));
+        assert!(client.peers_by_addr.contains_key(&peers[33]));
+
+        // Verify channel table stays 1:1 with peer table with zero channel collisions.
+        for (addr, b) in &client.peers_by_addr {
+            assert_eq!(client.peers_by_channel.get(&b.channel), Some(addr));
         }
     }
 }

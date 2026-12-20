@@ -173,16 +173,40 @@ class IpcChannel {
 };
 
 // Keep the Windows display awake while a viewer is actively watching (RAII).
+// Uses kernel Power Requests instead of thread-local SetThreadExecutionState so creating and
+// destroying AwakeGuard across different threads (e.g. Open() vs match_thread_ vs Close())
+// never leaks or drops sleep inhibition, and the kernel cleans up automatically on hard exit.
 class AwakeGuard {
  public:
   AwakeGuard() {
-    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    REASON_CONTEXT ctx{};
+    ctx.Version = POWER_REQUEST_CONTEXT_VERSION;
+    ctx.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+    wchar_t reason[] = L"LinkShell remote screen active";
+    ctx.Reason.SimpleReasonString = reason;
+    handle_ = PowerCreateRequest(&ctx);
+    if (handle_ && handle_ != INVALID_HANDLE_VALUE) {
+      display_set_ = (PowerSetRequest(handle_, PowerRequestDisplayRequired) != FALSE);
+      system_set_ = (PowerSetRequest(handle_, PowerRequestSystemRequired) != FALSE);
+    } else {
+      handle_ = nullptr;
+    }
   }
   ~AwakeGuard() {
-    SetThreadExecutionState(ES_CONTINUOUS);
+    if (handle_) {
+      if (display_set_) PowerClearRequest(handle_, PowerRequestDisplayRequired);
+      if (system_set_) PowerClearRequest(handle_, PowerRequestSystemRequired);
+      CloseHandle(handle_);
+      handle_ = nullptr;
+    }
   }
   AwakeGuard(const AwakeGuard&) = delete;
   AwakeGuard& operator=(const AwakeGuard&) = delete;
+
+ private:
+  HANDLE handle_ = nullptr;
+  bool display_set_ = false;
+  bool system_set_ = false;
 };
 
 // Parses optional `--parent-pid <pid>` or `--parent-pid=<pid>` CLI flag (returns 0 if absent/invalid/self).

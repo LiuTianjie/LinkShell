@@ -251,9 +251,14 @@ export async function bootstrapDesktopStorage(): Promise<DesktopBootstrapPayload
 
   bootstrapPromise = (async () => {
     const payload = await desktopFetch<DesktopBootstrapPayload>("/desktop/bootstrap");
+    // Overlay any writes made before hydration finished so early saveLocal() calls are never lost.
+    const mergedStorage: Record<string, unknown> = { ...(payload.storage ?? {}) };
+    for (const [key, write] of unsaved.entries()) {
+      mergedStorage[key] = write.value;
+    }
     bootstrapState = {
       identity: payload.identity,
-      storage: { ...(payload.storage ?? {}) },
+      storage: mergedStorage,
       localComputer: payload.localComputer,
     };
     if (typeof document !== "undefined") {
@@ -264,6 +269,9 @@ export async function bootstrapDesktopStorage(): Promise<DesktopBootstrapPayload
         flushDesktopStorage;
     }
     registerDesktopFlush(flushDesktopStorage);
+    for (const key of unsaved.keys()) {
+      queueStorageWrite(key);
+    }
     notifyStorageListeners();
     return bootstrapState;
   })().finally(() => {
@@ -329,11 +337,17 @@ export function readLocal<T>(key: string, fallback: T): T {
 export function saveLocal(key: string, value: unknown): void {
   const snapshot = value === undefined ? null : cloneJsonValue(value);
 
-  if (bootstrapState && hasSidecarCapability()) {
-    bootstrapState.storage[key] = snapshot;
+  if (hasSidecarCapability()) {
     const write: StorageWrite = { value: snapshot };
     unsaved.set(key, write);
-    queueStorageWrite(key);
+    if (bootstrapState) {
+      bootstrapState.storage[key] = snapshot;
+      queueStorageWrite(key);
+      return;
+    }
+    // Pre-hydration write: hold in memory and `unsaved` until bootstrapDesktopStorage() drains it.
+    if (value === undefined) fallbackMemory.delete(key);
+    else fallbackMemory.set(key, snapshot);
     return;
   }
 
@@ -560,7 +574,10 @@ export async function fetchDesktopLocalComputer(
 }
 
 /** Test-only helper to reset in-memory bootstrap and storage state between cases. */
-export function resetDesktopStorageForTests(initialStorage: Record<string, unknown> = {}): void {
+export function resetDesktopStorageForTests(
+  initialStorage: Record<string, unknown> = {},
+  options: { bootstrapped?: boolean } = {},
+): void {
   if (typeof localStorage !== "undefined") {
     for (let i = localStorage.length - 1; i >= 0; i--) {
       const k = localStorage.key(i);
@@ -574,10 +591,13 @@ export function resetDesktopStorageForTests(initialStorage: Record<string, unkno
   browserIdentityPromise = undefined;
   subscribedWebClient = undefined;
   resetWebAccountClientForTests();
-  bootstrapState = {
-    identity: fallbackIdentity ?? (fallbackIdentity = createIdentity()),
-    storage: cloneJsonValue(initialStorage),
-  };
+  bootstrapState =
+    options.bootstrapped === false
+      ? undefined
+      : {
+          identity: fallbackIdentity ?? (fallbackIdentity = createIdentity()),
+          storage: cloneJsonValue(initialStorage),
+        };
   bootstrapPromise = undefined;
   fallbackMemory.clear();
   for (const [k, v] of Object.entries(initialStorage)) fallbackMemory.set(k, cloneJsonValue(v));

@@ -88,4 +88,21 @@ describe("accountVerifier", () => {
     await verify("tok-b");
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
+
+  it("normalizes trailing slashes, forbids redirects, and rejects anonymous accounts", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ id: "anon-user", is_anonymous: true }))
+      .mockResolvedValueOnce(Response.json({ id: "real-user", email: "real@example.com", is_anonymous: false }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const verify = accountVerifier("https://auth.example///", "anon-key");
+    await expect(verify("tok-anon")).resolves.toBeUndefined();
+    await expect(verify("tok-real")).resolves.toEqual({ userId: "real-user", email: "real@example.com" });
+
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "https://auth.example/auth/v1/user",
+      expect.objectContaining({ redirect: "error" }),
+    );
+  });
 });

@@ -18,6 +18,7 @@ export function accountVerifier(
   anonKey: string,
   options: { now?: () => number; ttlMs?: number; maxEntries?: number } = {},
 ): VerifyToken {
+  const baseUrl = url.trim().replace(/\/+$/, "");
   const now = options.now ?? Date.now;
   const ttlMs = options.ttlMs ?? DEFAULT_CACHE_TTL_MS;
   const maxEntries = options.maxEntries ?? DEFAULT_MAX_CACHE_ENTRIES;
@@ -43,13 +44,14 @@ export function accountVerifier(
 
     const request = (async (): Promise<Account | undefined> => {
       try {
-        const response = await fetch(`${url}/auth/v1/user`, {
+        const response = await fetch(`${baseUrl}/auth/v1/user`, {
           headers: { Authorization: `Bearer ${token}`, apikey: anonKey },
           signal: AbortSignal.timeout(5000),
+          redirect: "error",
         });
         if (!response.ok) return undefined;
-        const user = (await response.json()) as { id?: string; email?: string };
-        if (!user.id) return undefined;
+        const user = (await response.json()) as { id?: string; email?: string; is_anonymous?: boolean };
+        if (!user.id || user.is_anonymous) return undefined;
         const account = { userId: user.id, email: user.email };
         const settledAt = now();
         cache.delete(key);

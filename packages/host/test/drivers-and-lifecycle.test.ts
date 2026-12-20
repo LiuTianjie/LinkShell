@@ -226,7 +226,15 @@ describe("host drivers, hub lifecycle, screen pacer & direct peer reliability", 
       expect(drained).toBe(true);
       cancelDrain();
 
-      // Overflowing the 2 MB queue cap returns false cleanly instead of unbounded OOM.
+      // Overflowing the 2 MB queue cap tears down the direct channel and notifies attached streams
+      // instead of silently dropping ordered frames mid-stream.
+      let streamLost: boolean | undefined;
+      peer.attach({
+        data: () => {},
+        close: (lost) => {
+          streamLost = lost;
+        },
+      });
       buffered = 1500 * 1024;
       const big = new Uint8Array(512 * 1024);
       let rejected = false;
@@ -237,6 +245,8 @@ describe("host drivers, hub lifecycle, screen pacer & direct peer reliability", 
         }
       }
       expect(rejected).toBe(true);
+      expect(peer.open).toBe(false);
+      expect(streamLost).toBe(true);
     } finally {
       peer.close();
     }

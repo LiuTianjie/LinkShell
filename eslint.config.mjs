@@ -44,7 +44,7 @@ export default tseslint.config(
   {
     // The rules that need types: the ones that find real bugs in asynchronous code.
     // Sources only: tests and scripts are outside the packages' tsconfig projects.
-    files: ["packages/*/src/**/*.ts", "apps/client/src/**/*.{ts,tsx}", "apps/desktop-ui/src/**/*.{ts,tsx}"],
+    files: ["packages/*/src/**/*.ts", "apps/client/src/**/*.{ts,tsx}", "apps/desktop/src/**/*.ts", "apps/desktop-ui/src/**/*.{ts,tsx}"],
     languageOptions: { parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname } },
     rules: {
       "@typescript-eslint/no-floating-promises": "error",

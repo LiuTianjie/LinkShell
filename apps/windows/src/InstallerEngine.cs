@@ -76,8 +76,15 @@ namespace LinkShell.Windows {
                     try {
                         if (Directory.Exists(backup)) {
                             if (Directory.Exists(Destination)) {
-                                runCli(Destination, "stop-update-host");
-                                ReleaseTargetHelpers(Destination);
+                                // Prefer the known-good backup CLI so a broken new node.exe or AV block
+                                // never aborts restoring the backup bundle. ReleaseTargetHelpers sweeps
+                                // any lingering processes locked inside Destination regardless.
+                                try {
+                                    runCli(backup, "stop-update-host");
+                                } catch (Exception) {
+                                    try { runCli(Destination, "stop-update-host"); } catch (Exception) { }
+                                }
+                                try { ReleaseTargetHelpers(Destination); } catch (Exception) { }
                                 MoveBundle(Destination, Destination + ".failed-" + Guid.NewGuid().ToString("N"));
                             }
                             MoveBundle(backup, Destination);
@@ -95,7 +102,10 @@ namespace LinkShell.Windows {
                 catch (Exception error) { throw new IOException("应用文件已安装，但无法创建开始菜单入口。可从安装目录运行 LinkShell.exe，或重试安装。\n" + error.Message, error); }
                 Report(progress, 100, "安装完成", "已创建开始菜单快捷方式");
             } finally {
-                if (Directory.Exists(IOPath(scratch))) RetryFileOperation(() => Directory.Delete(IOPath(scratch), true));
+                if (Directory.Exists(IOPath(scratch))) {
+                    try { RetryFileOperation(() => Directory.Delete(IOPath(scratch), true)); }
+                    catch (Exception) { /* Best-effort scratch cleanup must never mask the install error. */ }
+                }
             }
         }
 

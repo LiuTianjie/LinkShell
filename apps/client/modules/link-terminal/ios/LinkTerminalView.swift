@@ -15,6 +15,9 @@ final class LinkTerminalView: ExpoView {
   private var session: InMemoryTerminalSession!
   private let replayLock = NSLock()
   private let replayQueue = DispatchQueue(label: "com.bd.linkshell.terminal.replay", qos: .userInitiated)
+  private var replayOps: [(@escaping () -> Void) -> Void] = []
+  private var replayOpActive = false
+  private var pendingEndReplayFinalize = false
   private var restoring = false
   private var applyingReplayGrid = false
   private var pendingResize: (UInt32, UInt32)?
@@ -74,9 +77,17 @@ final class LinkTerminalView: ExpoView {
     applyTheme()
   }
 
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    if window != nil {
+      finalizeDeferredEndReplayIfNeeded()
+    }
+  }
+
   override func layoutSubviews() {
     super.layoutSubviews()
     terminal.frame = bounds.insetBy(dx: 8, dy: 0)
+    finalizeDeferredEndReplayIfNeeded()
   }
 
   func write(_ data: String) { session.receive(data) }
@@ -141,28 +152,120 @@ final class LinkTerminalView: ExpoView {
     }
   }
 
+  private func enqueueReplayOp(_ op: @escaping (@escaping () -> Void) -> Void) {
+    replayOps.append(op)
+    if !replayOpActive {
+      drainNextReplayOp()
+    }
+  }
+
+  private func drainNextReplayOp() {
+    guard !replayOps.isEmpty else {
+      replayOpActive = false
+      return
+    }
+    replayOpActive = true
+    let next = replayOps.removeFirst()
+    next { [weak self] in
+      DispatchQueue.main.async { [weak self] in
+        self?.drainNextReplayOp()
+      }
+    }
+  }
+
+  /// Waits for Ghostty to parse queued output. When no surface is attached yet (`waitForPendingOutput`
+  /// returns `false`), retries briefly up to `timeoutSeconds` so mount-time replay waits for attach
+  /// instead of racing ahead and leaking writebacks at the wrong grid size.
+  private func waitForPendingOutputBounded(_ session: InMemoryTerminalSession, timeoutSeconds: TimeInterval = 2.0) -> Bool {
+    if session.waitForPendingOutput() {
+      return true
+    }
+    let deadline = ProcessInfo.processInfo.systemUptime + timeoutSeconds
+    while ProcessInfo.processInfo.systemUptime < deadline {
+      Thread.sleep(forTimeInterval: 0.02)
+      if session.waitForPendingOutput() {
+        return true
+      }
+    }
+    return session.waitForPendingOutput()
+  }
+
+  private func finalizeEndReplayOnMain() {
+    pendingEndReplayFinalize = false
+    controller.suppressesExternalEffects = false
+    replayLock.lock()
+    restoring = false
+    let deferred = pendingResize
+    pendingResize = nil
+    replayLock.unlock()
+    if let (cols, rows) = deferred {
+      liveSize = (cols, rows)
+      onResize(["cols": Int(cols), "rows": Int(rows)])
+    }
+  }
+
+  private func finalizeDeferredEndReplayIfNeeded() {
+    guard pendingEndReplayFinalize, terminal.surface != nil, !replayOpActive else { return }
+    pendingEndReplayFinalize = false
+    let session = self.session!
+    enqueueReplayOp { [weak self] done in
+      guard let self else { done(); return }
+      self.replayQueue.async { [weak self] in
+        guard let self else { done(); return }
+        let drained = self.waitForPendingOutputBounded(session, timeoutSeconds: 1.0)
+        DispatchQueue.main.async { [weak self] in
+          guard let self else { done(); return }
+          if drained {
+            self.finalizeEndReplayOnMain()
+          } else {
+            self.pendingEndReplayFinalize = true
+          }
+          done()
+        }
+      }
+    }
+  }
+
   func beginReplay(_ reset: Bool) {
+    pendingEndReplayFinalize = false
     controller.suppressesExternalEffects = true
     replayLock.lock()
     restoring = true
     replayLock.unlock()
-    if reset { session.receive("\u{1b}c\u{1b}[3J") }
+    let session = self.session!
+    enqueueReplayOp { done in
+      if reset { session.receive("\u{1b}c\u{1b}[3J") }
+      done()
+    }
   }
 
   func replay(_ data: String, _ cols: Int, _ rows: Int, promise: Promise) {
     let session = self.session!
-    replayQueue.async { [weak self] in
-      // Drain prior writes off the main thread so UI responsiveness and Ghostty's main-thread tick never stall.
-      session.waitForPendingOutput()
-      DispatchQueue.main.async {
-        guard let self else { promise.resolve(nil); return }
-        self.replayLock.lock(); self.applyingReplayGrid = true; self.replayLock.unlock()
-        session.applyGridSize(columns: UInt32(cols), rows: UInt32(rows))
-        self.replayLock.lock(); self.applyingReplayGrid = false; self.replayLock.unlock()
-        session.receive(data)
-        self.replayQueue.async {
-          session.waitForPendingOutput()
+    let safeCols = UInt32(min(max(cols, 1), 4096))
+    let safeRows = UInt32(min(max(rows, 1), 4096))
+    enqueueReplayOp { [weak self] done in
+      guard let self else { promise.resolve(nil); done(); return }
+      self.replayQueue.async { [weak self] in
+        guard let self else {
           DispatchQueue.main.async { promise.resolve(nil) }
+          done()
+          return
+        }
+        // Drain prior writes off the main thread so UI responsiveness and Ghostty's main-thread tick never stall.
+        _ = self.waitForPendingOutputBounded(session)
+        DispatchQueue.main.async { [weak self] in
+          guard let self else { promise.resolve(nil); done(); return }
+          self.replayLock.lock(); self.applyingReplayGrid = true; self.replayLock.unlock()
+          session.applyGridSize(columns: safeCols, rows: safeRows)
+          self.replayLock.lock(); self.applyingReplayGrid = false; self.replayLock.unlock()
+          session.receive(data)
+          self.replayQueue.async { [weak self] in
+            _ = self?.waitForPendingOutputBounded(session)
+            DispatchQueue.main.async {
+              promise.resolve(nil)
+              done()
+            }
+          }
         }
       }
     }
@@ -170,33 +273,44 @@ final class LinkTerminalView: ExpoView {
 
   func endReplay(promise: Promise) {
     let session = self.session!
-    replayQueue.async { [weak self] in
-      session.waitForPendingOutput()
-      DispatchQueue.main.async {
-        guard let self else { promise.resolve(nil); return }
-        self.replayLock.lock()
-        let target = self.pendingResize ?? self.liveSize
-        self.applyingReplayGrid = true
-        self.replayLock.unlock()
-        if let (cols, rows) = target {
-          session.applyGridSize(columns: cols, rows: rows)
+    enqueueReplayOp { [weak self] done in
+      guard let self else { promise.resolve(nil); done(); return }
+      self.replayQueue.async { [weak self] in
+        guard let self else {
+          DispatchQueue.main.async { promise.resolve(nil) }
+          done()
+          return
         }
-        self.replayLock.lock(); self.applyingReplayGrid = false; self.replayLock.unlock()
-        self.replayQueue.async { [weak self] in
-          session.waitForPendingOutput()
-          DispatchQueue.main.async {
-            guard let self else { promise.resolve(nil); return }
-            self.controller.suppressesExternalEffects = false
-            self.replayLock.lock()
-            self.restoring = false
-            let deferred = self.pendingResize
-            self.pendingResize = nil
-            self.replayLock.unlock()
-            if let (cols, rows) = deferred {
-              self.liveSize = (cols, rows)
-              self.onResize(["cols": Int(cols), "rows": Int(rows)])
+        _ = self.waitForPendingOutputBounded(session)
+        DispatchQueue.main.async { [weak self] in
+          guard let self else { promise.resolve(nil); done(); return }
+          self.replayLock.lock()
+          let target = self.pendingResize ?? self.liveSize
+          self.applyingReplayGrid = true
+          self.replayLock.unlock()
+          if let (cols, rows) = target {
+            session.applyGridSize(columns: cols, rows: rows)
+          }
+          self.replayLock.lock(); self.applyingReplayGrid = false; self.replayLock.unlock()
+          self.replayQueue.async { [weak self] in
+            guard let self else {
+              DispatchQueue.main.async { promise.resolve(nil) }
+              done()
+              return
             }
-            promise.resolve(nil)
+            let drained = self.waitForPendingOutputBounded(session)
+            DispatchQueue.main.async { [weak self] in
+              guard let self else { promise.resolve(nil); done(); return }
+              if drained {
+                self.finalizeEndReplayOnMain()
+              } else {
+                // Surface is still unattached: keep replay writebacks muted until the surface
+                // attaches and drains, while resolving JS so callers never deadlock.
+                self.pendingEndReplayFinalize = true
+              }
+              promise.resolve(nil)
+              done()
+            }
           }
         }
       }

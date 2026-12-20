@@ -349,4 +349,112 @@ describe("HostLink reliability", () => {
     link.reconnectNow(true);
     expect(sockets).toHaveLength(2);
   });
+
+  it("emits updated actionable errors under the same reconnecting status and ignores duplicate start() in reconnecting/locked", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const sockets: MockSocket[] = [];
+    const link = new HostLink({
+      url: "ws://host-errors",
+      heartbeatMs: 0,
+      minBackoffMs: 1_000,
+      maxBackoffMs: 1_000,
+      createSocket: () => {
+        const socket = new MockSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    links.push(link);
+
+    const events: Array<{ status: string; error?: string }> = [];
+    link.onStatus((status, error) => events.push({ status, error }));
+
+    link.start();
+    expect(sockets).toHaveLength(1);
+    sockets[0]!.fail("connect ECONNREFUSED 192.168.1.5:7878");
+    expect(link.status).toBe("reconnecting");
+
+    // Calling start() while already reconnecting must NOT leak another socket or timer.
+    link.start();
+    expect(sockets).toHaveLength(1);
+
+    // Next attempt fails with a different error while status stays "reconnecting" -> listeners must be notified.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sockets).toHaveLength(2);
+    sockets[1]!.fail("connect ETIMEDOUT 192.168.1.5:7878");
+    expect(events.at(-1)).toEqual({
+      status: "reconnecting",
+      error: "连接电脑超时，请检查网络连接",
+    });
+
+    // While locked, start() must not dial a duplicate socket.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sockets).toHaveLength(3);
+    sockets[2]!.autoMachineInfo = false;
+    sockets[2]!.open();
+    const infoReq = sockets[2]!.sent.find((f) => f.method === "machine.info")!;
+    sockets[2]!.resolve(infoReq.id, { machineId: "host", hostname: "Mac", platform: "darwin", hostVersion: "test", agents: [], locked: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(link.status).toBe("locked");
+    link.start();
+    expect(sockets).toHaveLength(3);
+  });
+
+  it("surfaces terminal refusals (not_paired) at once, fails waiting calls fast, then self-heals via slow retry or reconnectNow", async () => {
+    vi.useFakeTimers();
+    const sockets: MockSocket[] = [];
+    const link = new HostLink({
+      url: "ws://host-terminal",
+      heartbeatMs: 0,
+      minBackoffMs: 500,
+      maxBackoffMs: 500,
+      createSocket: () => {
+        const socket = new MockSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    links.push(link);
+
+    const statuses: Array<{ status: string; error?: string }> = [];
+    link.onStatus((status, error) => statuses.push({ status, error }));
+
+    const refuse = (socket: MockSocket) => {
+      socket.onerror?.({ message: "未配对或已被取消配对", code: "not_paired" });
+      socket.readyState = 3;
+      socket.onclose?.({ code: 1006, reason: "未配对或已被取消配对" });
+    };
+
+    link.start();
+    const pendingCall = link.call("projects.list", { limit: 10 }, 30_000);
+    refuse(sockets[0]!);
+
+    // Actionable error shown immediately; never permanently "stopped".
+    expect(link.status).toBe("reconnecting");
+    expect(statuses.at(-1)).toEqual({ status: "reconnecting", error: "未配对或已被取消配对" });
+    await expect(pendingCall).rejects.toThrow("未配对或已被取消配对");
+    // New calls fail fast with the same reason instead of hanging for their full timeout.
+    await expect(link.call("projects.list", { limit: 10 }, 30_000)).rejects.toThrow("未配对或已被取消配对");
+
+    // No fast hammering: nothing within the normal 500ms backoff.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(sockets).toHaveLength(1);
+    // Slow retry after 30s heals once the device is accepted again.
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(sockets).toHaveLength(2);
+    refuse(sockets[1]!);
+    // Second refusal backs off to 60s (capped).
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(sockets).toHaveLength(2);
+
+    // Returning to the foreground (reconnectNow) retries immediately instead of being ignored.
+    link.reconnectNow();
+    expect(sockets).toHaveLength(3);
+    sockets[2]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(link.status).toBe("online");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sockets).toHaveLength(3);
+  });
 });

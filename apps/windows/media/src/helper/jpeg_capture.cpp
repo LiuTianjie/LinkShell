@@ -310,16 +310,25 @@ void RunCaptureJpegMode(int screen, int width, int fps, int quality) {
   }
   NudgeDesktopForCapture();
 
-  std::mutex state_mu;
-  CaptureProfile current_profile(width, fps, quality);
-  std::atomic<bool> paused{false};
-  std::atomic<bool> ended{false};
-  std::atomic<int> force_frame{1};
-  HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  struct JpegStdinState {
+    std::mutex mu;
+    CaptureProfile current_profile;
+    std::atomic<bool> paused{false};
+    std::atomic<bool> ended{false};
+    std::atomic<int> force_frame{1};
+    HANDLE wake = nullptr;
+    JpegStdinState(int w, int f, int q) : current_profile(w, f, q) {}
+    ~JpegStdinState() {
+      if (wake) CloseHandle(wake);
+    }
+  };
+  auto st = std::make_shared<JpegStdinState>(width, fps, quality);
+  st->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
-  std::thread eof_thread([&]() {
+  std::thread eof_thread([st]() {
     std::string line;
     while (std::getline(std::cin, line)) {
+      if (st->ended.load()) return;
       if (!line.empty() && line.back() == '\r') line.pop_back();
       if (line.size() > 1024) continue;
       auto msg = json::parse(line, nullptr, false);
@@ -329,20 +338,27 @@ void RunCaptureJpegMode(int screen, int width, int fps, int quality) {
         int pw = msg.value("width", 1920);
         int pfps = msg.value("fps", 30);
         int pq = msg.value("quality", 85);
-        std::lock_guard<std::mutex> lock(state_mu);
-        current_profile = CaptureProfile(pw, pfps, pq);
+        std::lock_guard<std::mutex> lock(st->mu);
+        st->current_profile = CaptureProfile(pw, pfps, pq);
       } else if (type == "pause") {
-        paused.store(msg.value("value", 0) != 0);
+        st->paused.store(msg.value("value", 0) != 0);
       } else if (type != "keyframe") {
         continue;
       }
-      force_frame.store(1);
-      if (wake) SetEvent(wake);
+      st->force_frame.store(1);
+      if (st->wake) SetEvent(st->wake);
     }
-    ended.store(true);
-    if (wake) SetEvent(wake);
+    st->ended.store(true);
+    if (st->wake) SetEvent(st->wake);
   });
   eof_thread.detach();
+
+  auto& state_mu = st->mu;
+  auto& current_profile = st->current_profile;
+  auto& paused = st->paused;
+  auto& ended = st->ended;
+  auto& force_frame = st->force_frame;
+  HANDLE wake = st->wake;
 
   bool diagnostics = GetEnvWide(L"LINKSHELL_SCREEN_DIAGNOSTICS") == L"1";
   int64_t metric_at = 0, copy_ms = 0, compare_ms = 0, encode_ms = 0, write_ms = 0;
@@ -351,7 +367,7 @@ void RunCaptureJpegMode(int screen, int width, int fps, int quality) {
 
   HDC screen_dc = GetDC(nullptr);
   if (!screen_dc) {
-    if (wake) CloseHandle(wake);
+    ended.store(true);
     throw std::runtime_error("无法读取 Windows 桌面");
   }
 
@@ -512,63 +528,79 @@ void RunCaptureJpegMode(int screen, int width, int fps, int quality) {
       jpeg_frame.clear();
     }
   } catch (...) {
+    ended.store(true);
     ReleaseDC(nullptr, screen_dc);
-    if (wake) CloseHandle(wake);
     throw;
   }
 
+  ended.store(true);
   ReleaseDC(nullptr, screen_dc);
-  if (wake) CloseHandle(wake);
 }
 
 void RunWatchShapeMode(int screen) {
   RECT bounds = DisplayBounds(screen, false);
-  std::atomic<bool> paused{false};
-  std::atomic<bool> ended{false};
-  HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  struct WatchShapeStdinState {
+    std::atomic<bool> paused{false};
+    std::atomic<bool> ended{false};
+    HANDLE wake = nullptr;
+    ~WatchShapeStdinState() {
+      if (wake) CloseHandle(wake);
+    }
+  };
+  auto st = std::make_shared<WatchShapeStdinState>();
+  st->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
-  std::thread eof_thread([&]() {
+  std::thread eof_thread([st]() {
     std::string line;
     while (std::getline(std::cin, line)) {
+      if (st->ended.load()) return;
       if (!line.empty() && line.back() == '\r') line.pop_back();
       if (line.size() > 1024) continue;
       auto msg = json::parse(line, nullptr, false);
       if (msg.is_object() && msg.value("t", "") == "pause") {
-        paused.store(msg.value("value", 0) != 0);
-        if (wake) SetEvent(wake);
+        st->paused.store(msg.value("value", 0) != 0);
+        if (st->wake) SetEvent(st->wake);
       }
     }
-    ended.store(true);
-    if (wake) SetEvent(wake);
+    st->ended.store(true);
+    if (st->wake) SetEvent(st->wake);
   });
   eof_thread.detach();
 
   std::string last_id;
   CiStringSet sent;
-  while (!ended.load()) {
-    EnsureSharingEnabled(false);
-    if (!paused.load() && IsDefaultDesktopActive(false)) {
-      POINT mid{(bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2};
-      double scale = std::clamp(MonitorScale(mid), 1.0, 4.0);
-      auto shape = CaptureCursorShape(scale);
-      if (shape && shape->id != last_id) {
-        last_id = shape->id;
-        bool first_time = sent.insert(shape->id).second;
-        WriteStdoutJson(ShapeMessage(*shape, bounds, scale, first_time));
+  try {
+    while (!st->ended.load()) {
+      EnsureSharingEnabled(false);
+      if (!st->paused.load() && IsDefaultDesktopActive(false)) {
+        POINT mid{(bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2};
+        double scale = std::clamp(MonitorScale(mid), 1.0, 4.0);
+        auto shape = CaptureCursorShape(scale);
+        if (shape && shape->id != last_id) {
+          last_id = shape->id;
+          bool first_time = sent.insert(shape->id).second;
+          WriteStdoutJson(ShapeMessage(*shape, bounds, scale, first_time));
+        }
       }
+      if (st->wake) WaitForSingleObject(st->wake, 200);
     }
-    if (wake) WaitForSingleObject(wake, 200);
+  } catch (...) {
+    st->ended.store(true);
+    throw;
   }
-  if (wake) CloseHandle(wake);
+  st->ended.store(true);
 }
 
 void RunCaptureAudioMode() {
   _setmode(_fileno(stdout), _O_BINARY);
-  std::atomic<bool> ended{false};
-  std::thread input_thread([&]() {
+  auto ended_ptr = std::make_shared<std::atomic<bool>>(false);
+  std::atomic<bool>& ended = *ended_ptr;
+  std::thread input_thread([ended_ptr]() {
     std::string line;
-    while (std::getline(std::cin, line)) {}
-    ended.store(true);
+    while (std::getline(std::cin, line)) {
+      if (ended_ptr->load()) return;
+    }
+    ended_ptr->store(true);
   });
   input_thread.detach();
 
@@ -888,15 +920,17 @@ void RunExternalVideoCommon(
     encoders.push_back(selected);
   }
 
-  std::atomic<bool> ended{false};
-  std::thread input_thread([&]() {
+  auto ended_ptr = std::make_shared<std::atomic<bool>>(false);
+  std::atomic<bool>& ended = *ended_ptr;
+  std::thread input_thread([ended_ptr]() {
     std::string line;
     while (std::getline(std::cin, line)) {
+      if (ended_ptr->load()) return;
       if (line.find("\"nudge\"") != std::string::npos || line.find("\"keyframe\"") != std::string::npos) {
         NudgeDesktopForCapture();
       }
     }
-    ended.store(true);
+    ended_ptr->store(true);
   });
   input_thread.detach();
 

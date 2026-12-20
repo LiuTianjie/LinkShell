@@ -44,6 +44,18 @@ export interface FusionVideoSource {
 /** What was copied: text, a picture as PNG, or local file paths. */
 export interface FusionClip { text?: string; png?: Buffer; files?: string[] }
 
+export interface FusionCursorShape {
+  id: string;
+  png?: string;
+  w?: number;
+  h?: number;
+  hotX?: number;
+  hotY?: number;
+  scale?: number;
+  displayW?: number;
+  displayH?: number;
+}
+
 export type InputTarget = { window: number } | { monitor: number };
 
 export interface FusionPlatform {
@@ -68,6 +80,9 @@ export interface FusionPlatform {
   /** What a fused app copies, as it is copied. Absent where the clipboard is not synchronised. */
   watchClipboard?(onClip: (clip: FusionClip) => void): void;
   setClipboard?(clip: FusionClip): void;
+  /** Cursor shape updates from the OS helper (`{ id, png, w, h, ... }` then `{ id }`). */
+  watchShape?(onShape: (shape: FusionCursorShape) => void): void;
+  shape?(id: string): FusionCursorShape | undefined;
   stop(): void;
 }
 

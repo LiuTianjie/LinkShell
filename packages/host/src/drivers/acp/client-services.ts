@@ -327,10 +327,12 @@ export class AcpClientServices {
     clearTimeout(giveUpTimer);
   }
   async close(sessionId?: string): Promise<void> {
+    const closing: Array<[string, Terminal]> = [];
     for (const [id, terminal] of this.terminals) {
       if (sessionId && terminal.sessionId !== sessionId) continue;
-      await this.kill(terminal);
-      this.terminals.delete(id);
+      closing.push([id, terminal]);
     }
+    for (const [id] of closing) this.terminals.delete(id);
+    await Promise.allSettled(closing.map(([, terminal]) => this.kill(terminal)));
   }
 }

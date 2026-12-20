@@ -116,7 +116,7 @@ export interface ComposerProps {
   onCommands: () => void;
 }
 
-type Blocked = { title: string; detail?: string } | null;
+type Blocked = { title: string; detail?: string; allowOutbox?: boolean } | null;
 
 export function blockedReason(
   props: Pick<ComposerProps, "agent" | "online" | "connecting" | "agentInfo">,
@@ -143,11 +143,12 @@ export function blockedReason(
     };
   }
   if (!props.online) {
-    // Prompts sent while connecting persist to SQLite outbox and transmit automatically on `waitOnline`.
+    // Prompts sent while connecting or offline persist to SQLite outbox and transmit automatically on reconnect.
     if (props.connecting) return null;
     return {
-      title: pick({ zh: "电脑离线", en: "Computer offline", ja: "PC がオフライン" }),
-      detail: pick({ zh: "内容还能查看，电脑连上后才能继续", en: "History stays readable; reconnect to continue", ja: "履歴は閲覧可能です。再接続後に続行できます" }),
+      title: pick({ zh: "电脑离线，消息将暂存待重连发送", en: "Offline — messages queue until reconnected", ja: "オフライン — 再接続後に自動送信されます" }),
+      detail: pick({ zh: "发出的消息会先保存在本地发件箱，电脑重连后自动发送", en: "Messages save to your local outbox and send automatically once reconnected", ja: "送信したメッセージは端末に保存され、再接続後に送信されます" }),
+      allowOutbox: true,
     };
   }
   return null;
@@ -194,6 +195,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const [stopping, setStopping] = useState(false);
   const name = agentLook(agent).short;
   const blocked = blockedReason(props, pick);
+  const hardBlocked = Boolean(blocked && !blocked.allowOutbox);
   const tier = props.agentInfo?.tier;
   const handoffDriving = (tier === "handoff" && driver === "desktop") || (!tier && agent === "claude" && driver === "desktop");
   const multiClientDesktop = (tier === "multi_client" || (!tier && agent === "codex")) && driver === "desktop";
@@ -334,7 +336,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       Alert.alert(pick({ zh: "没能添加图片", en: "Could not add image", ja: "画像を追加できませんでした" }), describeActionError(error));
     }
   };
-  const inputDisabled = !!blocked || desktopDriving;
+  const inputDisabled = hardBlocked || desktopDriving;
   const addDocument = async (audio: boolean) => {
     const maxBytes = canUploadFiles ? MAX_ATTACHMENT_BYTES : MAX_INLINE_BYTES;
     try {
@@ -445,6 +447,9 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       setText("");
       setAttachments([]);
       clearedInput = true;
+      if (!props.online) {
+        showFlash(pick({ zh: "已暂存到离线发件箱，重连后自动发送", en: "Saved to outbox; will send when reconnected", ja: "オフライン送信トレイに保存しました。再接続後に送信されます" }));
+      }
       const delivery = await props.onSend(content, false, submission.clientMessageId);
       if (delivery !== "failed") {
         pendingSubmissionRef.current = undefined;
@@ -465,19 +470,42 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   };
 
   const send = () => sendWithText();
+  const [holdingVoice, setHoldingVoice] = useState(false);
   const holdModeRef = useRef(false);
+  const holdStartYRef = useRef<number | null>(null);
+  const holdCancelingRef = useRef(false);
   const voice = useVoiceInput({
     currentText: text,
     localeId: speechLocale,
     onChangeText: setText,
     onSendAfterStop: (finalText) => void sendWithText(finalText),
-    onError: (message) => showFlash(message),
+    onError: (message) => {
+      holdModeRef.current = false;
+      holdStartYRef.current = null;
+      holdCancelingRef.current = false;
+      setHoldingVoice(false);
+      showFlash(message);
+    },
   });
   const cancelVoice = voice.cancel;
   const startVoice = voice.start;
   useEffect(() => {
-    if (!focused) void cancelVoice();
+    if (!focused) {
+      holdModeRef.current = false;
+      holdStartYRef.current = null;
+      holdCancelingRef.current = false;
+      setHoldingVoice(false);
+      void cancelVoice();
+    }
   }, [cancelVoice, focused]);
+  useEffect(() => {
+    if (!voice.recording && holdingVoice) {
+      holdModeRef.current = false;
+      holdStartYRef.current = null;
+      holdCancelingRef.current = false;
+      setHoldingVoice(false);
+    }
+  }, [voice.recording, holdingVoice]);
 
   // Siri / Action Button `linkshell:///quick-voice` trigger
   const { autoStartVoice, onAutoStartVoiceConsumed } = props;
@@ -849,8 +877,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                 value={text}
                 onChangeText={setText}
                 onSelectionChange={(e) => setSelectionEnd(e.nativeEvent.selection.end)}
-                // Typing goes on through a reconnect: only sending waits for the computer.
-                editable={!desktopDriving && !(blocked && props.online)}
+                // Typing goes on through a reconnect or offline outbox; hard blocks disable input.
+                editable={!desktopDriving && !hardBlocked}
                 multiline
                 placeholder={
                   blocked
@@ -865,23 +893,18 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                 accessibilityLabel={t("composer.send")}
                 submitBehavior="newline"
               />
-              {voice.recording ? (
-                <VoiceInputBar
-                  elapsedSeconds={voice.elapsedSeconds}
-                  levels={voice.levels}
-                  canceling={voice.canceling}
-                  processing={voice.processing}
-                  hasText={hasContent}
-                  onCancel={() => void voice.cancel()}
-                  onFinish={() => void voice.stop(false)}
-                  onSendNow={() => void voice.stop(true)}
-                  onInjectPhrase={(phrase) => {
-                    haptics.selection();
-                    setText((current) => mergeVoiceTranscript(current, phrase));
-                  }}
-                />
-              ) : (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 4 : 6, minHeight: 44, paddingLeft: 2 }}>
+              {/* Keep the toolbar mounted while recording so a hold-to-talk Pressable keeps its touch responder for slide-up-to-cancel and release. */}
+              <View style={{ position: "relative" }}>
+                <View
+                  pointerEvents={voice.recording && !holdingVoice ? "none" : "auto"}
+                  accessibilityElementsHidden={voice.recording}
+                  importantForAccessibility={voice.recording ? "no-hide-descendants" : "auto"}
+                  style={
+                    voice.recording
+                      ? { position: "absolute", left: 0, right: 0, bottom: 0, opacity: 0, flexDirection: "row", alignItems: "center", gap: compact ? 4 : 6, minHeight: 44, paddingLeft: 2 }
+                      : { flexDirection: "row", alignItems: "center", gap: compact ? 4 : 6, minHeight: 44, paddingLeft: 2 }
+                  }
+                >
                   <PlusMenu
                     canAttachImages={canAttachImages}
                     canAttachAudio={canAttachAudio}
@@ -918,23 +941,46 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                     accessibilityRole="button"
                     accessibilityLabel={pick({ zh: "语音输入", en: "Voice input", ja: "音声入力" })}
                     hitSlop={6}
+                    onPressIn={(event) => {
+                      holdStartYRef.current = event.nativeEvent.pageY;
+                    }}
                     onPress={() => {
                       holdModeRef.current = false;
+                      holdCancelingRef.current = false;
+                      setHoldingVoice(false);
                       void voice.start();
                     }}
                     onLongPress={() => {
                       holdModeRef.current = true;
-                      void voice.start();
+                      holdCancelingRef.current = false;
+                      setHoldingVoice(true);
+                      void voice.start().then((started) => {
+                        if (!started) {
+                          holdModeRef.current = false;
+                          holdStartYRef.current = null;
+                          holdCancelingRef.current = false;
+                          setHoldingVoice(false);
+                        }
+                      });
                     }}
                     onTouchMove={(event) => {
-                      if (!holdModeRef.current || !voice.recording) return;
-                      const y = event.nativeEvent.locationY;
-                      voice.setCanceling(y < -30);
+                      if (!holdModeRef.current) return;
+                      const startY = holdStartYRef.current;
+                      const deltaY = startY !== null ? event.nativeEvent.pageY - startY : event.nativeEvent.locationY;
+                      const shouldCancel = deltaY < -30;
+                      if (shouldCancel !== holdCancelingRef.current) {
+                        holdCancelingRef.current = shouldCancel;
+                        voice.setCanceling(shouldCancel);
+                      }
                     }}
                     onPressOut={() => {
-                      if (!holdModeRef.current || !voice.recording) return;
+                      if (!holdModeRef.current) return;
                       holdModeRef.current = false;
-                      if (voice.canceling) void voice.cancel();
+                      holdStartYRef.current = null;
+                      const canceled = holdCancelingRef.current;
+                      holdCancelingRef.current = false;
+                      setHoldingVoice(false);
+                      if (canceled) void voice.cancel();
                       else void voice.stop(false);
                     }}
                     style={({ pressed }) => ({
@@ -961,7 +1007,25 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                     />
                   )}
                 </View>
-              )}
+                {voice.recording ? (
+                  <View pointerEvents={holdingVoice ? "none" : "auto"}>
+                    <VoiceInputBar
+                      elapsedSeconds={voice.elapsedSeconds}
+                      levels={voice.levels}
+                      canceling={voice.canceling}
+                      processing={voice.processing}
+                      hasText={hasContent}
+                      onCancel={() => void voice.cancel()}
+                      onFinish={() => void voice.stop(false)}
+                      onSendNow={() => void voice.stop(true)}
+                      onInjectPhrase={(phrase) => {
+                        haptics.selection();
+                        setText((current) => mergeVoiceTranscript(current, phrase, speechLocale));
+                      }}
+                    />
+                  </View>
+                ) : null}
+              </View>
             </View>
           </Glass>
         )}

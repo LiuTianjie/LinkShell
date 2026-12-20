@@ -3,7 +3,15 @@ import { router, useGlobalSearchParams, useRootNavigationState } from "expo-rout
 import { useEffect, useRef, useState } from "react";
 import { Alert } from "react-native";
 import { useActions, useOptionalConnection } from "@/lib/client";
-import { parseShortcutUrl, type ShortcutActionKind } from "@/lib/coding-ux";
+import {
+  parseShortcutUrl,
+  SHORTCUT_DEDUP_WINDOW_MS,
+  shouldHandleShortcutAction,
+  type ShortcutActionKind,
+  type ShortcutDedupState,
+} from "@/lib/coding-ux";
+
+export { SHORTCUT_DEDUP_WINDOW_MS, shouldHandleShortcutAction, type ShortcutDedupState };
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { mergeLiveViewsIntoSessions } from "@/lib/session-attention";
@@ -21,38 +29,30 @@ export function ShortcutUrlHandler() {
   const { pick } = useLocale();
 
   const [pendingAction, setPendingAction] = useState<ShortcutActionKind | null>(null);
-  const lastHandledToken = useRef<string | null>(null);
+  const lastHandledRef = useRef<ShortcutDedupState | null>(null);
+
+  const enqueueAction = (action: ShortcutActionKind | null) => {
+    if (!action) return;
+    const now = Date.now();
+    if (!shouldHandleShortcutAction(lastHandledRef.current, action, now)) return;
+    lastHandledRef.current = { action, at: now };
+    setPendingAction(action);
+  };
 
   useEffect(() => {
     const fromParam = parseShortcutUrl(params.shortcut ? `/?shortcut=${params.shortcut}` : null);
-    if (fromParam) {
-      const token = `param:${fromParam}`;
-      if (lastHandledToken.current !== token) {
-        lastHandledToken.current = token;
-        setPendingAction(fromParam);
-      }
-    }
+    enqueueAction(fromParam);
   }, [params.shortcut]);
 
   useEffect(() => {
     void Linking.getInitialURL()
       .then((initial) => {
-        const parsed = parseShortcutUrl(initial);
-        if (parsed) {
-          const token = `init:${initial}`;
-          if (lastHandledToken.current !== token) {
-            lastHandledToken.current = token;
-            setPendingAction(parsed);
-          }
-        }
+        enqueueAction(parseShortcutUrl(initial));
       })
       .catch(() => {});
 
     const sub = Linking.addEventListener("url", ({ url }) => {
-      const parsed = parseShortcutUrl(url);
-      if (parsed) {
-        setPendingAction(parsed);
-      }
+      enqueueAction(parseShortcutUrl(url));
     });
     return () => sub.remove();
   }, []);
@@ -76,7 +76,7 @@ export function ShortcutUrlHandler() {
 
     const tryExecute = () => {
       if (handled) return;
-      const { sessions, views, sessionsLoaded, status } = connection.store.getState();
+      const { sessions, views, sessionsLoaded, sessionsSynced, status } = connection.store.getState();
       const online = status === "online";
       const allSessions = mergeLiveViewsIntoSessions(Object.values(sessions), views).filter((s) => !s.archived);
 
@@ -97,7 +97,7 @@ export function ShortcutUrlHandler() {
       }
 
       if (pendingAction === "approve-latest") {
-        if (!online || !sessionsLoaded) return;
+        if (!online || !sessionsSynced) return;
         handled = true;
         unsubscribe?.();
         unsubscribe = undefined;

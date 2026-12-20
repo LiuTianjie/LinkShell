@@ -368,7 +368,7 @@ async function batchCheckBlobs(realRoot: string, specs: string[]): Promise<Map<s
  * tracked old-side blobs stream over one pipe instead of spawning two git
  * processes per changed file.
  */
-class GitCatFileBatch {
+export class GitCatFileBatch {
   private child?: ReturnType<typeof spawn>;
   private chunks: Buffer[] = [];
   private buffered = 0;
@@ -475,10 +475,16 @@ class GitCatFileBatch {
       this.child.stdin.write(`${oid}\n`);
       const header = await this.readLine();
       const match = /^([0-9a-f]{40,64}) (\S+) (\d+)$/.exec(header);
-      if (!match || match[2] !== "blob") {
+      if (!match) {
         return EMPTY_SIDE;
       }
       const blobSize = Number(match[3]);
+      if (match[2] !== "blob") {
+        // Non-blob objects (tree, commit/submodule, tag) still emit `<size>` payload bytes + LF;
+        // drain them so the persistent `git cat-file --batch` stdout stream stays aligned.
+        await this.readExact(blobSize + 1, 0);
+        return EMPTY_SIDE;
+      }
       if (blobSize === 0) {
         await this.readExact(1, 0);
         return { exists: true, binary: false, text: "", bytes: 0, truncated: false };

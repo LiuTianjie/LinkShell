@@ -300,6 +300,58 @@ export function summarizeTurnForSpeech(items: readonly TimelineItem[], locale: L
 
 export type ShortcutActionKind = "quick-voice" | "approve-latest";
 
+export const SHORTCUT_DEDUP_WINDOW_MS = 2_000;
+
+export interface ShortcutDedupState {
+  action: ShortcutActionKind;
+  at: number;
+}
+
+/**
+ * Deduplicates cold-start shortcut launches arriving through both Expo Router's
+ * rewritten `/?shortcut=...` search param and `Linking.getInitialURL()` (or a
+ * closely timed `url` event) by normalizing on canonical action kind + time window.
+ */
+export function shouldHandleShortcutAction(
+  last: ShortcutDedupState | null,
+  action: ShortcutActionKind,
+  now: number,
+  windowMs = SHORTCUT_DEDUP_WINDOW_MS,
+): boolean {
+  if (!last) return true;
+  if (last.action !== action) return true;
+  return now - last.at >= windowMs;
+}
+
+export interface DiffReviewCommentItem {
+  key: string;
+  filePath: string;
+  editIndex: number;
+  lineIndex: number;
+  lineCode: string;
+  comment: string;
+}
+
+export type DiffReviewCommentTarget = Omit<DiffReviewCommentItem, "comment">;
+
+export function applyLineCommentEdit<T extends DiffReviewCommentItem>(
+  prev: Record<string, T>,
+  target: Omit<T, "comment">,
+  commentText: string,
+): Record<string, T> {
+  const trimmed = commentText.trim();
+  const next = { ...prev };
+  if (!trimmed) {
+    delete next[target.key];
+  } else {
+    next[target.key] = {
+      ...target,
+      comment: trimmed,
+    } as T;
+  }
+  return next;
+}
+
 export function parseShortcutUrl(rawUrl: string | null | undefined): ShortcutActionKind | null {
   if (!rawUrl) return null;
   const trimmed = rawUrl.trim();

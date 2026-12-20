@@ -102,7 +102,10 @@ export class DirectPeer {
     const encoded = Buffer.from(encodeDirectFrame(frame));
     if (this.pending.length > 0 || (this.channel.bufferedAmount ?? 0) > HIGH_WATER) {
       if (this.pendingBytes + encoded.byteLength > MAX_QUEUE_BYTES) {
-        this.log(`[direct] send queue full (${this.pendingBytes} bytes); dropping frame`);
+        // Ordered multiplexed streams cannot tolerate silently dropped mid-stream frames; tear down
+        // the direct channel so clients cleanly fall back to relay instead of hanging on corrupt framing.
+        this.log(`[direct] send queue full (${this.pendingBytes} bytes); closing direct channel`);
+        this.failChannel();
         return false;
       }
       this.pending.push(encoded);
@@ -148,7 +151,7 @@ export class DirectPeer {
       return true;
     } catch (error) {
       this.log(`[direct] send failed: ${error instanceof Error ? error.message : String(error)}`);
-      if (this.connection && channel.readyState !== "open") this.lose(this.connection);
+      this.failChannel();
       return false;
     }
   }
@@ -160,7 +163,7 @@ export class DirectPeer {
       if (!this.writeNow(next)) {
         // Ordered multiplexed streams cannot tolerate silently dropped mid-stream frames; tear down
         // the direct channel so clients cleanly fall back to relay instead of hanging on corrupt framing.
-        if (this.connection) this.lose(this.connection);
+        this.failChannel();
         break;
       }
     }
@@ -209,6 +212,27 @@ export class DirectPeer {
     this.waiting.clear();
     this.maybeStopDrainPoll();
     for (const resume of waiting) resume();
+  }
+
+  private failChannel(): void {
+    if (this.connection) {
+      this.lose(this.connection);
+      return;
+    }
+    this.stopDrainPoll();
+    const channel = this.channel;
+    this.channel = undefined;
+    this.pending.length = 0;
+    this.pendingBytes = 0;
+    const streams = [...this.streams.values()];
+    this.streams.clear();
+    this.waiting.clear();
+    for (const handler of streams) handler.close(true);
+    try {
+      channel?.close();
+    } catch {
+      // Channel already closed.
+    }
   }
 
   /** The connection is gone: so is every stream on it. */

@@ -72,6 +72,9 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   }
 
   let viewer: String
+  var onClose: ((ScreenSession) -> Void)?
+
+  private static let inputQueueKey = DispatchSpecificKey<UInt8>()
 
   private let request: ScreenRequest
   private let options: Options
@@ -190,6 +193,8 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     frameRate = request.fps ?? Tuning.fullFps
     audioEnabled = request.audio
     excludesCurrentProcessAudio = request.excludesCurrentProcessAudio
+    super.init()
+    inputQueue.setSpecific(key: Self.inputQueueKey, value: 1)
   }
 
   // MARK: Life
@@ -463,9 +468,11 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     }
   }
 
-  func close() {
+  func close(drainInput: Bool = false) {
     guard !closed else { return }
     closed = true
+    let closeCallback = onClose
+    onClose = nil
     match?.end()
     match = nil
     // Still being made for this viewer: it must not come up after the viewer has gone.
@@ -475,21 +482,43 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     mainInputGate.suspended = true
     awake = nil
     statsTimer?.cancel()
-    cursorTimer?.cancel()
+    statsTimer = nil
     shapeTimer?.cancel()
+    shapeTimer = nil
     restartTimer?.cancel()
     restartTimer = nil
     pendingLocalCandidates.removeAll()
     pendingRemoteCandidates.removeAll()
     offerSent = false
     remoteDescriptionSet = false
-    // The viewer left: nothing stays pressed.
-    inputQueue.async {
+    // The viewer left: nothing stays pressed. When the host disconnects (`drainInput: true`),
+    // drain synchronously on `inputQueue` before `exit(0)` so held keys/buttons are always released.
+    let cleanupInput = { [self] in
       self.inputClosed = true
       self.inputGate.suspended = true
+      self.cursorTimer?.cancel()
+      self.cursorTimer = nil
       self.control?.releaseAll()
       self.control = nil
       self.cursorChannel = nil
+    }
+    if drainInput {
+      if DispatchQueue.getSpecific(key: Self.inputQueueKey) != nil {
+        cleanupInput()
+      } else {
+        inputQueue.sync(execute: cleanupInput)
+      }
+    } else {
+      inputQueue.async { [weak self] in
+        guard let self else { return }
+        self.inputClosed = true
+        self.inputGate.suspended = true
+        self.cursorTimer?.cancel()
+        self.cursorTimer = nil
+        self.control?.releaseAll()
+        self.control = nil
+        self.cursorChannel = nil
+      }
     }
     audioSendLock.lock()
     _audioSendingEnabled = false
@@ -519,6 +548,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     capturer = nil
     loopback = nil
     peerFactory = nil
+    closeCallback?(self)
   }
 
   /// Dynamically toggles system audio capture and `"audio"` DataChannel transmission without recreating the PeerConnection.
@@ -716,6 +746,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     let displayID = display.id
     inputQueue.async { [weak self] in
       guard let self, !self.inputClosed else { return }
+      self.newestEvent = -1
       self.cachedBounds = (displayID, nextBounds, nextBoundsAt)
       self.control = Control(
         id: self.viewer,
@@ -868,6 +899,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     timer.setEventHandler { [weak self] in
       guard let self, !self.closed, !self.everConnected, let connection = self.connection else { return }
       self.iceRestarts += 1
+      self.remoteDescriptionSet = false
       self.link.log("no path yet after \(Int(Tuning.iceRestartAfter)) s: restarting ICE (attempt \(self.iceRestarts))")
       connection.restartIce()
       self.offer()
@@ -1191,14 +1223,17 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   // MARK: Pointer and numbers
 
   private func startTimers() {
-    let cursorTimer = DispatchSource.makeTimerSource(queue: inputQueue)
-    cursorTimer.schedule(deadline: .now(), repeating: 1 / Tuning.cursorRate, leeway: .milliseconds(1))
-    cursorTimer.setEventHandler { [weak self] in
-      guard let self, !self.inputClosed, !self.inputGate.suspended else { return }
-      self.control?.report()
+    inputQueue.async { [weak self] in
+      guard let self, !self.inputClosed, self.cursorTimer == nil else { return }
+      let cursorTimer = DispatchSource.makeTimerSource(queue: self.inputQueue)
+      cursorTimer.schedule(deadline: .now(), repeating: 1 / Tuning.cursorRate, leeway: .milliseconds(1))
+      cursorTimer.setEventHandler { [weak self] in
+        guard let self, !self.inputClosed, !self.inputGate.suspended else { return }
+        self.control?.report()
+      }
+      cursorTimer.resume()
+      self.cursorTimer = cursorTimer
     }
-    cursorTimer.resume()
-    self.cursorTimer = cursorTimer
 
     let shapeTimer = DispatchSource.makeTimerSource(queue: .main)
     shapeTimer.schedule(deadline: .now(), repeating: 1 / Tuning.shapeRate, leeway: .milliseconds(20))

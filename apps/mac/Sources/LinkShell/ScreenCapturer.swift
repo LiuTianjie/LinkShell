@@ -63,6 +63,15 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
   private var singleSettleRepeat = false
   private var settleRepeatSentForCurrentFrame = false
   private var filterTimer: DispatchSourceTimer?
+  private var privacyObserver: NSObjectProtocol?
+  private var privacyRefreshGeneration = 0
+  private var updateGeneration = 0
+
+  deinit {
+    if let observer = privacyObserver {
+      NotificationCenter.default.removeObserver(observer)
+    }
+  }
 
   /// Fusion (experimental, `FusionRemote`): which windows go into the picture, re-asked every
   /// two seconds, and a note on each new picture (where the fused windows were in it). Both nil
@@ -193,11 +202,15 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
           self.stream = stream
           stream.startCapture { error in
             self.queue.async {
-              self.starting = false
               guard self.stream === stream else {
+                // Stop superseded stream if it finished starting after being replaced.
+                if error == nil {
+                  stream.stopCapture { _ in }
+                }
                 self.finishStopping()
                 return done(error?.localizedDescription ?? "the capture stopped while starting")
               }
+              self.starting = false
               if let error {
                 self.stream = nil
                 self.audioOutputAdded = false
@@ -221,7 +234,18 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
                 self.update(done: { _ in })
               }
               self.startRepeating()
-              if Self.fusionFilter != nil { self.startFilterRefresh(display: target) }
+              if Self.fusionFilter != nil {
+                self.startFilterRefresh(display: target)
+              } else {
+                self.installPrivacyObserverIfNeeded()
+                // If privacy curtain windows changed while starting or haven't surfaced in replayd yet,
+                // hot-update the running SCContentFilter right away.
+                let latestCurtains = ScreenPrivacy.shared.curtainWindowIDs()
+                let excludedIDs = Set(excluded.map(\.windowID))
+                if latestCurtains != excludedIDs {
+                  self.refreshPrivacyFilter(attempt: 0)
+                }
+              }
               done(nil)
             }
           }
@@ -295,8 +319,15 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
         self.stream = stream
         stream.startCapture { error in
           self.queue.async {
+            guard self.stream === stream else {
+              // Prevent leaking a superseded Fusion SCStream whose start callback arrived late.
+              if error == nil {
+                stream.stopCapture { _ in }
+              }
+              self.finishStopping()
+              return done(error?.localizedDescription ?? "the capture stopped while starting")
+            }
             self.starting = false
-            guard self.stream === stream else { self.finishStopping(); return done(error?.localizedDescription ?? "the capture stopped while starting") }
             if let error { self.stream = nil; self.finishStopping(); return done(error.localizedDescription) }
             guard !self.stopped else { self.stopStream(); return done("the capture was stopped") }
             self.configuration = configuration
@@ -478,6 +509,11 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
       self.timer = nil
       self.filterTimer?.cancel()
       self.filterTimer = nil
+      if let observer = self.privacyObserver {
+        NotificationCenter.default.removeObserver(observer)
+        self.privacyObserver = nil
+      }
+      self.privacyRefreshGeneration &+= 1
       self.last = nil
       // A new display must wait for an in-flight start and its subsequent stop to finish.
       guard !self.starting else { return }
@@ -488,8 +524,11 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
   private func stopStream() {
     guard !stopping else { return }
     guard let stream else { return finishStopping() }
+    if audioOutputAdded {
+      try? stream.removeStreamOutput(self, type: .audio)
+      audioOutputAdded = false
+    }
     self.stream = nil
-    self.audioOutputAdded = false
     stopping = true
     stoppingStream = stream
     stream.stopCapture { error in
@@ -598,44 +637,127 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
     CMTime(value: 1000, timescale: CMTimeScale(Double(fps) * 1000 * Tuning.captureRateSlack))
   }
 
+  private func installPrivacyObserverIfNeeded() {
+    guard privacyObserver == nil else { return }
+    privacyObserver = NotificationCenter.default.addObserver(
+      forName: ScreenPrivacy.curtainDidChangeNotification,
+      object: ScreenPrivacy.shared,
+      queue: nil
+    ) { [weak self] _ in
+      self?.queue.async { [weak self] in
+        self?.refreshPrivacyFilter(attempt: 0)
+      }
+    }
+  }
+
+  /// Hot-updates the active `SCStream`'s `SCContentFilter` whenever local privacy curtain windows
+  /// are shown, hidden, or recreated across display parameter changes so remote viewers never see
+  /// a black curtain frame. Retries briefly if `replayd` hasn't published a brand-new `CGWindowID` yet.
+  private func refreshPrivacyFilter(attempt: Int) {
+    guard !stopped, windowID == 0, Self.fusionFilter == nil, stream != nil, displayID != 0 else { return }
+    if attempt == 0 {
+      privacyRefreshGeneration &+= 1
+    }
+    let gen = privacyRefreshGeneration
+    let targetDisplayID = displayID
+    Self.fetchShareableContent(maxAge: 0) { [weak self] content, _ in
+      self?.queue.async { [weak self] in
+        guard let self, !self.stopped, self.privacyRefreshGeneration == gen,
+              self.windowID == 0, Self.fusionFilter == nil,
+              let stream = self.stream, let content,
+              let target = content.displays.first(where: { $0.displayID == targetDisplayID }) else { return }
+        let curtainIDs = ScreenPrivacy.shared.curtainWindowIDs()
+        let excluded = curtainIDs.isEmpty ? [] : content.windows.filter { curtainIDs.contains($0.windowID) }
+        let filter = SCContentFilter(display: target, excludingWindows: excluded)
+        stream.updateContentFilter(filter) { _ in }
+
+        let foundIDs = Set(excluded.map(\.windowID))
+        let delays: [Double] = [0.06, 0.15, 0.35]
+        if !curtainIDs.isEmpty, !curtainIDs.isSubset(of: foundIDs), attempt < delays.count {
+          self.queue.asyncAfter(deadline: .now() + delays[attempt]) { [weak self] in
+            guard let self, !self.stopped, self.privacyRefreshGeneration == gen else { return }
+            self.refreshPrivacyFilter(attempt: attempt + 1)
+          }
+        }
+      }
+    }
+  }
+
+  private func makeUpdatedConfiguration(from base: SCStreamConfiguration) -> SCStreamConfiguration {
+    let next = SCStreamConfiguration()
+    next.width = base.width
+    next.height = base.height
+    next.minimumFrameInterval = Self.interval(fps: fps)
+    let nextPixelFormat: OSType = chroma444Enabled
+      ? kCVPixelFormatType_32BGRA
+      : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    next.pixelFormat = nextPixelFormat
+    if !chroma444Enabled {
+      next.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+    }
+    next.colorSpaceName = base.colorSpaceName
+    next.queueDepth = base.queueDepth
+    next.showsCursor = base.showsCursor
+    next.scalesToFit = base.scalesToFit
+    if #available(macOS 14.0, *) { next.ignoreShadowsDisplay = base.ignoreShadowsDisplay }
+    if #available(macOS 14.2, *) { next.includeChildWindows = base.includeChildWindows }
+    next.capturesAudio = audioEnabled
+    next.sampleRate = ScreenAudioConstants.sampleRate
+    next.channelCount = ScreenAudioConstants.channels
+    next.excludesCurrentProcessAudio = excludesCurrentProcessAudio
+    return next
+  }
+
   private func update(done: @escaping (String?) -> Void) {
-    guard let stream, let configuration else { return }
+    guard let stream, let currentConfig = configuration else { return done(nil) }
+    var addedAudioNow = false
     if audioEnabled, !audioOutputAdded {
       do {
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         audioOutputAdded = true
+        addedAudioNow = true
       } catch {
         return done(error.localizedDescription)
       }
     }
-    let prevPixelFormat = configuration.pixelFormat
-    let prevColorMatrix = configuration.colorMatrix
-    let nextPixelFormat: OSType = chroma444Enabled
-      ? kCVPixelFormatType_32BGRA
-      : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-    configuration.minimumFrameInterval = Self.interval(fps: fps)
-    configuration.pixelFormat = nextPixelFormat
-    if !chroma444Enabled {
-      configuration.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
-    }
-    configuration.capturesAudio = audioEnabled
-    configuration.sampleRate = ScreenAudioConstants.sampleRate
-    configuration.channelCount = ScreenAudioConstants.channels
-    configuration.excludesCurrentProcessAudio = excludesCurrentProcessAudio
-    stream.updateConfiguration(configuration) { [weak self] error in
-      if let error, prevPixelFormat != nextPixelFormat {
-        self?.queue.async {
-          guard let self, self.stream === stream, let cfg = self.configuration else { return }
-          // Keep the stored configuration consistent so later setRate/setAudio calls are not poisoned
-          // if a macOS version refuses in-place pixelFormat changes on a running SCStream.
-          cfg.pixelFormat = prevPixelFormat
-          cfg.colorMatrix = prevColorMatrix
-          self.chroma444Enabled = (prevPixelFormat == kCVPixelFormatType_32BGRA)
-        }
-        done(error.localizedDescription)
+    // Build a fresh SCStreamConfiguration snapshot instead of mutating `self.configuration`
+    // in place so concurrent calls never race and failed updates never leave poisoned state.
+    let nextConfig = makeUpdatedConfiguration(from: currentConfig)
+    updateGeneration &+= 1
+    let gen = updateGeneration
+    stream.updateConfiguration(nextConfig) { [weak self] error in
+      guard let self else {
+        done(error?.localizedDescription)
         return
       }
-      done(error?.localizedDescription)
+      self.queue.async {
+        guard self.stream === stream else {
+          done(error?.localizedDescription)
+          return
+        }
+        if let error {
+          if self.updateGeneration == gen, let stable = self.configuration {
+            self.chroma444Enabled = (stable.pixelFormat == kCVPixelFormatType_32BGRA)
+            self.audioEnabled = stable.capturesAudio
+            self.excludesCurrentProcessAudio = stable.excludesCurrentProcessAudio
+            self.setAudioActive(stable.capturesAudio)
+            if addedAudioNow && !stable.capturesAudio && self.audioOutputAdded {
+              try? stream.removeStreamOutput(self, type: .audio)
+              self.audioOutputAdded = false
+            }
+          }
+          done(error.localizedDescription)
+          return
+        }
+        if self.updateGeneration == gen {
+          self.configuration = nextConfig
+          if !self.audioEnabled && self.audioOutputAdded {
+            try? stream.removeStreamOutput(self, type: .audio)
+            self.audioOutputAdded = false
+          }
+        }
+        done(nil)
+      }
     }
   }
 

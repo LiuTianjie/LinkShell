@@ -49,6 +49,8 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
   private var paused = false
   private var deferredFailure: String?
   private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
+  private var capabilitiesReceived = false
+  private var connectedRate = 0
   private var supportsConfiguration = false
   private var supportsPause = false
   private var supportsPhysicalKeys = false
@@ -66,6 +68,8 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
   private var secondaryClickRecognizer: UITapGestureRecognizer?
   private var controlsReady = false
   private var pendingMessages: [[String: Any]] = []
+  private var pendingCursorMessage: [String: Any]?
+  private var pendingMicOffSync = false
   private var latestStats: [String: Any]?
   private var pictureRect: CGRect?
   private var attachment: DispatchWorkItem?
@@ -264,6 +268,8 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     scrollRemainderX = 0
     scrollRemainderY = 0
     pendingMessages.removeAll()
+    pendingCursorMessage = nil
+    pendingMicOffSync = false
     latestStats = nil
     pictureRect = nil
     audioAvailable = false
@@ -288,7 +294,11 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
   func setMicEnabled(_ value: Bool) {
     guard micEnabled != value else { return }
     micEnabled = value
-    if !value { lastEmittedMicLevel = nil }
+    if value {
+      pendingMicOffSync = false
+    } else {
+      lastEmittedMicLevel = nil
+    }
     syncMicToConnection()
   }
 
@@ -319,6 +329,29 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
 
   private func syncMicToConnection() {
     connection?.setMic(enabled: micEnabled, mode: micMode, talking: micTalking, autoSwitch: micAutoSwitch)
+  }
+
+  private func handleNativeMicDisabled() {
+    let wasEnabled = micEnabled || micTalking || lastEmittedMicLevel != nil
+    micEnabled = false
+    micTalking = false
+    lastEmittedMicLevel = nil
+    guard wasEnabled else { return }
+    if controlsReady {
+      pendingMicOffSync = false
+      controls.syncMicDisabled(autoSwitch: micAutoSwitch)
+    } else {
+      pendingMicOffSync = true
+    }
+    var payload: [String: Any] = [
+      "state": lastPictureSize != nil ? "ready" : "receiving",
+      "micEnabled": false,
+      "micLevel": 0.0,
+    ]
+    if let micStatus {
+      payload["micStatus"] = micStatus
+    }
+    onState(payload)
   }
 
   private func emitReadyState(extra: [String: Any] = [:]) {
@@ -392,6 +425,9 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
   private func pauseSession(disconnectIfUnsupported: Bool) {
     releaseHardwareKeys()
     if isFirstResponder { _ = resignFirstResponder() }
+    if micEnabled || micTalking {
+      handleNativeMicDisabled()
+    }
     if disconnectIfUnsupported && !supportsPause {
       disconnect()
       return
@@ -416,6 +452,9 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
       guard paused else { return }
       paused = false
       connection.setActive(true)
+      if micEnabled {
+        syncMicToConnection()
+      }
       renderer?.start(fps: receiverRate)
       if supportsPause {
         controls.session(["active": true, "maxFps": receiverRate])
@@ -443,9 +482,20 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
   }
 
   private func updateReceiverRate() {
-    guard connection != nil, supportsConfiguration else { disconnect(); connect(); return }
-    if active && !isBackgrounded && !paused { renderer?.start(fps: receiverRate) }
-    controls.session(["maxFps": receiverRate])
+    guard connection != nil else { return }
+    let desiredRate = receiverRate
+    if active && !isBackgrounded && !paused { renderer?.start(fps: desiredRate) }
+    // Wait for host capability negotiation before deciding whether rate changes need a reconnect.
+    guard capabilitiesReceived else { return }
+    guard supportsConfiguration else {
+      if desiredRate != connectedRate {
+        disconnect()
+        connect()
+      }
+      return
+    }
+    connectedRate = desiredRate
+    controls.session(["maxFps": desiredRate])
   }
 
   override func didMoveToWindow() {
@@ -513,7 +563,10 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     renderer.externalContentRect = pictureRect
     renderer.showsPointer = false
     insertSubview(renderer, at: 0)
-    guard let connection = ScreenConnection(url: url, maxFps: receiverRate, renderer: renderer, metrics: metrics, audio: audio) else {
+    let initialRate = receiverRate
+    connectedRate = initialRate
+    capabilitiesReceived = false
+    guard let connection = ScreenConnection(url: url, maxFps: initialRate, renderer: renderer, metrics: metrics, audio: audio) else {
       renderer.removeFromSuperview(); self.renderer = nil
       onState(["state": "failed", "message": "屏幕地址无效，请重新连接"])
       return
@@ -568,6 +621,12 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
         self.emitReadyState(extra: ["micPermission": "denied"])
       }
     }
+    connection.onMicDisabled = { [weak self, weak connection] in
+      DispatchQueue.main.async {
+        guard let self, let connection, self.connection === connection else { return }
+        self.handleNativeMicDisabled()
+      }
+    }
     connection.onPathChanged = { [weak self, weak connection] path, relayed in
       DispatchQueue.main.async {
         guard let self, let connection, self.connection === connection else { return }
@@ -612,14 +671,41 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
       DispatchQueue.main.async {
         guard let self, let connection, self.connection === connection else { return }
         if let session = message["session"] as? [String: Any], session["t"] as? String == "capabilities", session["version"] as? Int == 1 {
+          self.capabilitiesReceived = true
           self.supportsConfiguration = session["configure"] as? Bool == true
           self.supportsPause = self.supportsConfiguration && session["pause"] as? Bool == true
           self.supportsPhysicalKeys = session["keys"] as? Bool == true
+          let desiredRate = self.receiverRate
+          if desiredRate != self.connectedRate {
+            if self.supportsConfiguration {
+              self.connectedRate = desiredRate
+              if self.active && !self.isBackgrounded && !self.paused { self.renderer?.start(fps: desiredRate) }
+              if self.controlsReady {
+                self.controls.session(["maxFps": desiredRate])
+              }
+            } else {
+              self.disconnect()
+              self.connect()
+              return
+            }
+          }
         }
         if self.controlsReady {
           self.controls.call("message", message)
-        } else if self.pendingMessages.count < 128 {
-          self.pendingMessages.append(message)
+        } else if message["t"] as? String == "cursor" {
+          // Keep only the latest cursor sample so 120Hz cursor updates never evict critical
+          // session/control/mic/privacy messages before WebView readiness.
+          self.pendingCursorMessage = message
+        } else {
+          if self.pendingMessages.count >= 128,
+             let dropIdx = self.pendingMessages.firstIndex(where: {
+               $0["session"] == nil && $0["control"] == nil && $0["mic"] == nil && $0["privacy"] == nil
+             }) {
+            self.pendingMessages.remove(at: dropIdx)
+          }
+          if self.pendingMessages.count < 128 {
+            self.pendingMessages.append(message)
+          }
         }
       }
     }
@@ -651,9 +737,10 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     paused = false
     deferredFailure = nil
     connection?.stop(); connection = nil
+    capabilitiesReceived = false; connectedRate = 0
     supportsConfiguration = false; supportsPause = false; supportsPhysicalKeys = false
     audioAvailable = false; micAvailable = false; micStatus = nil; lastEmittedMicLevel = nil; nativePath = nil; nativeRelayed = nil; lastPictureSize = nil
-    pendingMessages.removeAll(); latestStats = nil
+    pendingMessages.removeAll(); pendingCursorMessage = nil; pendingMicOffSync = false; latestStats = nil
     renderer?.stop(); renderer?.removeFromSuperview(); renderer = nil
   }
 
@@ -807,6 +894,14 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
         let buffered = pendingMessages
         pendingMessages.removeAll()
         for item in buffered { controls.call("message", item) }
+        if let cursorMsg = pendingCursorMessage {
+          pendingCursorMessage = nil
+          controls.call("message", cursorMsg)
+        }
+        if pendingMicOffSync {
+          pendingMicOffSync = false
+          controls.syncMicDisabled(autoSwitch: micAutoSwitch)
+        }
         if let size = lastPictureSize {
           controls.call("picture", ["width": size.width, "height": size.height])
         }
@@ -868,6 +963,7 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
       case "prompt": if acceptsInput { connection?.input(signal) }
       case "activity": if acceptsInput { connection?.activity() }
       case "clipboard.read", "clipboard.write": if acceptsInput { connection?.clipboard(signal) }
+      case "screen.privacy": if acceptsInput { connection?.privacy(signal) }
       default: break
       }
     case "stats": connection?.requestStats()

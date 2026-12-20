@@ -15,6 +15,7 @@ import {
   type ServerFrame,
 } from "@linkshell/wire";
 import type { VerifyToken } from "./accounts.js";
+import { isLoopback, normalizeIp, RateLimiter } from "./rate-limit.js";
 import { GatewayStore, type PeerRecord } from "./store.js";
 import { turnCredentials, type TurnOptions } from "./turn.js";
 
@@ -59,6 +60,8 @@ export interface GatewayOptions {
    * that do not complete the WebSocket close handshake (default 500 ms).
    */
   shutdownGraceMs?: number;
+  /** Per-IP `pair.claim` cap for non-loopback clients (default 60 per minute). */
+  pairClaimIpLimit?: { max: number; windowMs: number };
   /** @deprecated No longer used since slow receivers are closed rather than pausing senders. */
   stalledPeerMs?: number;
   /** @deprecated No longer used since slow receivers are closed rather than pausing senders. */
@@ -150,6 +153,8 @@ export class Gateway {
   private readonly decisions = new Map<string, { machineId: string; resolve: (accept: boolean) => void; reject: (error: Error) => void }>();
   private readonly pendingTerminations = new Map<GatewaySocket, ReturnType<typeof setTimeout>>();
   private readonly claimTimes = new Map<string, number[]>();
+  private readonly claimIpLimiter: RateLimiter;
+  private readonly socketIps = new WeakMap<GatewaySocket, string>();
   private readonly turnTimes = new Map<string, number[]>();
   /** Rate-limits repeated auth/admission refusal logs per peer+code. */
   private readonly refusalLogs = new Map<string, number>();
@@ -164,6 +169,8 @@ export class Gateway {
 
   constructor(private readonly options: GatewayOptions) {
     this.store = new GatewayStore(options.databasePath);
+    const claimLimit = options.pairClaimIpLimit ?? { max: 60, windowMs: 60_000 };
+    this.claimIpLimiter = new RateLimiter(claimLimit.max, claimLimit.windowMs);
     this.log = options.log ?? ((message) => process.stderr.write(`${new Date().toISOString()} [gateway] ${message}\n`));
     this.wss.on("error", (error) => {
       this.log(`websocket server error: ${error instanceof Error ? error.message : String(error)}`);
@@ -210,8 +217,8 @@ export class Gateway {
     this.heartbeat.unref();
   }
 
-  handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
-    this.wss.handleUpgrade(request, socket, head, (ws) => this.acceptTransport(ws));
+  handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer, remoteIp?: string): void {
+    this.wss.handleUpgrade(request, socket, head, (ws) => this.acceptTransport(ws, remoteIp));
   }
 
   get connected(): number {
@@ -343,6 +350,9 @@ export class Gateway {
     this.peers.clear();
     this.sockets.clear();
     this.pollSockets.clear();
+    this.locked.clear();
+    this.namingConfigured.clear();
+    this.claimIpLimiter.destroy();
     await new Promise<void>((resolveClose) => {
       if (!this.server) return resolveClose();
       this.server.close(() => resolveClose());
@@ -353,7 +363,7 @@ export class Gateway {
 
   // ── connection ────────────────────────────────────────────────────
 
-  acceptTransport(socket: GatewaySocket): void {
+  acceptTransport(socket: GatewaySocket, remoteIp?: string): void {
     if (this.stopped) {
       try {
         socket.close(1001, "going away");
@@ -362,6 +372,7 @@ export class Gateway {
       }
       return;
     }
+    if (remoteIp) this.socketIps.set(socket, normalizeIp(remoteIp));
     this.sockets.add(socket);
     if (typeof socket.authenticated === "function") this.pollSockets.add(socket);
     this.alive.add(socket);
@@ -467,8 +478,9 @@ export class Gateway {
           return;
         }
         authenticating = true;
+        let authenticated: { peer: Peer; membershipActive?: boolean };
         try {
-          peer = await this.authenticate(frame, nonce, socket);
+          authenticated = await this.authenticate(frame, nonce, socket);
         } catch (error) {
           const code = error instanceof RelayError ? error.code : "auth_failed";
           const message = error instanceof Error ? error.message : String(error);
@@ -480,24 +492,18 @@ export class Gateway {
           socket.close(4001, code);
           return;
         }
+        peer = authenticated.peer;
         clearTimeout(timer);
         this.authTimers.delete(socket);
-        socket.authenticated?.();
-        let membershipActive: boolean | undefined;
-        if (peer.record.role === "device" && peer.record.userId && this.options.checkMembership) {
-          try {
-            membershipActive = await this.options.checkMembership(peer.record.userId);
-          } catch {
-            // Best-effort hint: never block device sign-in on a membership lookup failure.
-          }
-        }
         if (socket.readyState !== WebSocket.OPEN) return;
         send({
           t: "ready",
           userId: peer.record.userId,
           email: peer.email,
-          ...(membershipActive !== undefined ? { membershipActive } : {}),
+          ...(authenticated.membershipActive !== undefined ? { membershipActive: authenticated.membershipActive } : {}),
         });
+        if (socket.readyState !== WebSocket.OPEN) return;
+        socket.authenticated?.();
         this.announce(peer.record, true);
         return;
       }
@@ -558,6 +564,16 @@ export class Gateway {
     }
     const refusal = await this.options.admit?.({ role: role as PeerRole, userId });
     if (refusal) throw new RelayError("not_admitted", refusal);
+    // Run the optional device membership hint BEFORE registering in `this.peers` so concurrent peers
+    // cannot route frames to this socket prior to `ready`, and a disconnect during lookup never kicks `previous`.
+    let membershipActive: boolean | undefined;
+    if (role === "device" && userId && this.options.checkMembership) {
+      try {
+        membershipActive = await this.options.checkMembership(userId);
+      } catch {
+        // Best-effort hint: never block device sign-in on a membership lookup failure.
+      }
+    }
     // An explicit logout may have revoked the saved binding during either lookup.
     // Only a freshly verified token may establish it again, never this old snapshot.
     if (inheritedAccount && this.store.peer(identity.id)?.userId !== userId) {
@@ -606,7 +622,7 @@ export class Gateway {
     // waiting for ping timeouts.
     if (previous) this.announce(record, false);
     this.log(`${role} ${record.id.slice(0, 8)} "${record.name}" online${userId ? " (account)" : ""}`);
-    return peer;
+    return { peer, membershipActive };
   }
 
   private logRefusal(key: string, message: string): void {
@@ -720,8 +736,8 @@ export class Gateway {
   private dropPeer(peer: Peer): void {
     if (this.peers.get(peer.record.id) !== peer) return;
     this.peers.delete(peer.record.id);
-    this.locked.delete(peer.record.id);
-    this.namingConfigured.delete(peer.record.id);
+    // Keep `locked` and `namingConfigured` across offline periods so offline entries retain
+    // their lock indicator and don't revert to legacy aliases.
     this.pruneTurnTimes(Date.now(), peer.record.id);
     for (const pending of [...this.decisions.values()]) {
       if (pending.machineId === peer.record.id) {
@@ -903,6 +919,12 @@ export class Gateway {
   }
 
   private async claim(device: Peer, params: Record<string, unknown>): Promise<{ machine: MachineEntry }> {
+    // Generous per-IP cap stops rotating-key brute force without affecting legitimate humans.
+    const ip = this.socketIps.get(device.socket);
+    if (ip && !isLoopback(ip) && !this.claimIpLimiter.allow(ip)) {
+      this.rateLimitedCount += 1;
+      throw new RelayError("rate_limited", "尝试配对太频繁了，请稍等一分钟");
+    }
     // Throttle guessing: a handful of claims per device per minute.
     const now = Date.now();
     const recent = (this.claimTimes.get(device.record.id) ?? []).filter((t) => now - t < 60_000);
@@ -914,14 +936,23 @@ export class Gateway {
 
     const code = typeof params.code === "string" ? params.code.replace(/\D/g, "") : undefined;
     const machineId = typeof params.machineId === "string" ? params.machineId : undefined;
+    const proof = typeof params.proof === "string" ? params.proof : "";
+    // MachineId-only (QR) claims must carry a plausible base64url HMAC proof before touching any offer.
+    if (!code && !/^[A-Za-z0-9_-]{32,128}$/.test(proof)) {
+      throw new RelayError("pairing_refused", "配对校验信息无效");
+    }
     const offer = code
       ? this.offers.get(code)
-      : [...this.offers.values()].find((candidate) => candidate.machineId === machineId);
+      : machineId
+        ? [...this.offers.values()].find((candidate) => candidate.machineId === machineId)
+        : undefined;
     if (!offer || offer.expiresAt < now) {
       if (offer) this.offers.delete(offer.code);
       throw new RelayError("pairing_expired", "配对码不对或已过期");
     }
-    if (++offer.attempts > MAX_CLAIM_ATTEMPTS) {
+    // Only 6-digit code claims count against MAX_CLAIM_ATTEMPTS so bogus machineId guesses
+    // cannot DoS-delete an active pairing offer.
+    if (code && ++offer.attempts > MAX_CLAIM_ATTEMPTS) {
       this.offers.delete(offer.code);
       throw new RelayError("pairing_expired", "这个配对码尝试次数过多，请在电脑上重新开始配对");
     }

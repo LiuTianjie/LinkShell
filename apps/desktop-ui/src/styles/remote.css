@@ -328,8 +328,8 @@
     inline-size: 6px;
     block-size: 6px;
     border-radius: 999px;
-    background-color: light-dark(#1a7f37, #3fb950);
-    box-shadow: 0 0 0 2px light-dark(rgb(26 127 55 / 0.16), rgb(63 185 80 / 0.2));
+    background-color: var(--ls-ok);
+    box-shadow: 0 0 0 2px color-mix(in oklab, var(--ls-ok) 20%, transparent);
     flex-shrink: 0;
   }
 
@@ -402,8 +402,8 @@
     inline-size: 6px;
     block-size: 6px;
     border-radius: 999px;
-    background-color: light-dark(#1a7f37, #3fb950);
-    box-shadow: 0 0 0 2px light-dark(rgb(26 127 55 / 0.15), rgb(63 185 80 / 0.2));
+    background-color: var(--ls-ok);
+    box-shadow: 0 0 0 2px color-mix(in oklab, var(--ls-ok) 20%, transparent);
     flex-shrink: 0;
   }
 
@@ -883,9 +883,9 @@
     gap: 5px;
     padding: 2px 7px;
     border-radius: 999px;
-    background-color: light-dark(rgb(26 127 55 / 0.1), rgb(63 185 80 / 0.13));
-    border: var(--ls-hairline, 1px) solid light-dark(rgb(26 127 55 / 0.2), rgb(63 185 80 / 0.22));
-    color: light-dark(#1a7f37, #3fb950);
+    background-color: var(--ls-ok-soft);
+    border: var(--ls-hairline, 1px) solid color-mix(in oklab, var(--ls-ok) 24%, transparent);
+    color: var(--ls-ok);
     font-size: 10.5px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;

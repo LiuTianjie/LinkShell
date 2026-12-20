@@ -373,7 +373,7 @@ inline bool TryMapW3cCodeToScan(std::string_view code, uint16_t* out_scan, bool*
       {"CapsLock", {0x3A, false}}, {"F1", {0x3B, false}}, {"F2", {0x3C, false}}, {"F3", {0x3D, false}},
       {"F4", {0x3E, false}}, {"F5", {0x3F, false}}, {"F6", {0x40, false}}, {"F7", {0x41, false}},
       {"F8", {0x42, false}}, {"F9", {0x43, false}}, {"F10", {0x44, false}}, {"F11", {0x57, false}}, {"F12", {0x58, false}},
-      {"ScrollLock", {0x46, false}},
+      {"Pause", {0x45, false}}, {"ScrollLock", {0x46, false}}, {"IntlBackslash", {0x56, false}},
       {"Numpad7", {0x47, false}}, {"Numpad8", {0x48, false}}, {"Numpad9", {0x49, false}}, {"NumpadSubtract", {0x4A, false}},
       {"Numpad4", {0x4B, false}}, {"Numpad5", {0x4C, false}}, {"Numpad6", {0x4D, false}}, {"NumpadAdd", {0x4E, false}},
       {"Numpad1", {0x4F, false}}, {"Numpad2", {0x50, false}}, {"Numpad3", {0x51, false}}, {"Numpad0", {0x52, false}},

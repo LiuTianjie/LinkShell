@@ -4,6 +4,7 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -46,6 +47,13 @@ namespace LinkShell.Windows {
         bool working, committing, installed, updateStarted;
         public int ExitCode { get; private set; }
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr handle, int attribute, ref int value, int size);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        static extern IntPtr OpenSCManagerW(string machineName, string databaseName, uint desiredAccess);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        static extern IntPtr OpenServiceW(IntPtr scManager, string serviceName, uint desiredAccess);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool CloseServiceHandle(IntPtr scObject);
 
         public InstallerWindow(InstallerEngine installEngine, InstallerUpdate automaticUpdate = null) {
             engine = installEngine;
@@ -167,9 +175,96 @@ namespace LinkShell.Windows {
             Close();
         }
         void Finish() {
-            if (update == null && elevatedService.IsChecked == true) InstallElevatedScreenServiceBestEffort();
+            if ((update == null && elevatedService.IsChecked == true) || (update != null && NeedsElevatedScreenServiceUpgrade())) {
+                InstallElevatedScreenServiceBestEffort();
+            }
             if (launch.IsChecked == true && !(update == null ? Open(Path.Combine(engine.Destination, "LinkShell.exe")) : LaunchUpdated())) return;
             Close();
+        }
+        static bool IsElevatedScreenServiceInstalled() {
+            const uint ScManagerConnect = 0x0001;
+            const uint ServiceQueryStatus = 0x0004;
+            const int ErrorAccessDenied = 5;
+            IntPtr scm = IntPtr.Zero;
+            IntPtr svc = IntPtr.Zero;
+            try {
+                scm = OpenSCManagerW(null, null, ScManagerConnect);
+                if (scm == IntPtr.Zero) return false;
+                svc = OpenServiceW(scm, "LinkShellScreenService", ServiceQueryStatus);
+                if (svc != IntPtr.Zero) return true;
+                return Marshal.GetLastWin32Error() == ErrorAccessDenied;
+            } catch {
+                return false;
+            } finally {
+                if (svc != IntPtr.Zero) CloseServiceHandle(svc);
+                if (scm != IntPtr.Zero) CloseServiceHandle(scm);
+            }
+        }
+        static bool FilesIdentical(string first, string second) {
+            try {
+                var aInfo = new FileInfo(first);
+                var bInfo = new FileInfo(second);
+                if (!aInfo.Exists || !bInfo.Exists || aInfo.Length != bInfo.Length) return false;
+                var bufA = new byte[65536];
+                var bufB = new byte[65536];
+                using (var sa = new FileStream(first, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var sb = new FileStream(second, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                    for (;;) {
+                        int readA = sa.Read(bufA, 0, bufA.Length);
+                        int readB = sb.Read(bufB, 0, bufB.Length);
+                        if (readA != readB) return false;
+                        if (readA == 0) return true;
+                        for (int i = 0; i < readA; i++) {
+                            if (bufA[i] != bufB[i]) return false;
+                        }
+                    }
+                }
+            } catch {
+                return false;
+            }
+        }
+        bool NeedsElevatedScreenServiceUpgrade() {
+            if (!IsElevatedScreenServiceInstalled()) return false;
+            string helper = Path.Combine(engine.Destination, "LinkShell.Screen.exe");
+            if (!File.Exists(helper)) return false;
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            if (!String.IsNullOrEmpty(programFiles)) {
+                string installedBinary = Path.Combine(programFiles, "LinkShell", "ScreenService", "LinkShell.Screen.exe");
+                if (File.Exists(installedBinary) && FilesIdentical(helper, installedBinary)) return false;
+            }
+            return true;
+        }
+        static bool IsValidSidString(string value) {
+            if (String.IsNullOrEmpty(value) || value.Length > 128 || !value.StartsWith("S-", StringComparison.Ordinal)) return false;
+            for (int i = 2; i < value.Length; i++) {
+                char c = value[i];
+                if ((c < '0' || c > '9') && c != '-') return false;
+            }
+            return true;
+        }
+        static string QuoteCommandLineArg(string value) {
+            var sb = new StringBuilder();
+            sb.Append('"');
+            int backslashes = 0;
+            for (int i = 0; i < value.Length; i++) {
+                char c = value[i];
+                if (c == '\\') {
+                    backslashes++;
+                } else if (c == '"') {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                } else {
+                    if (backslashes > 0) {
+                        sb.Append('\\', backslashes);
+                        backslashes = 0;
+                    }
+                    sb.Append(c);
+                }
+            }
+            if (backslashes > 0) sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
         }
         void InstallElevatedScreenServiceBestEffort() {
             try {
@@ -177,9 +272,16 @@ namespace LinkShell.Windows {
                 if (!File.Exists(helper)) return;
                 string sid;
                 using (var identity = WindowsIdentity.GetCurrent()) sid = identity.User != null ? identity.User.Value : "";
-                if (String.IsNullOrEmpty(sid)) return;
-                string home = Environment.GetEnvironmentVariable("LINKSHELL_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".linkshell");
-                var psi = new ProcessStartInfo(helper, "--install-service \"" + sid + "\" \"" + home.TrimEnd('\\') + "\"") {
+                if (!IsValidSidString(sid)) return;
+                string home = (update != null && !String.IsNullOrEmpty(update.Home))
+                    ? update.Home
+                    : (Environment.GetEnvironmentVariable("LINKSHELL_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".linkshell"));
+                if (String.IsNullOrWhiteSpace(home) || home.IndexOf('"') >= 0 || home.IndexOf('\0') >= 0 || home.IndexOf('\r') >= 0 || home.IndexOf('\n') >= 0) return;
+                string trimmedHome = home.TrimEnd('\\');
+                string normalizedHome = (trimmedHome.Length == 2 && trimmedHome[1] == ':')
+                    ? (trimmedHome + "\\")
+                    : (String.Equals(home, Path.GetPathRoot(home), StringComparison.OrdinalIgnoreCase) ? home : trimmedHome);
+                var psi = new ProcessStartInfo(helper, "--install-service " + QuoteCommandLineArg(sid) + " " + QuoteCommandLineArg(normalizedHome)) {
                     UseShellExecute = true,
                     Verb = "runas",
                     WindowStyle = ProcessWindowStyle.Hidden,

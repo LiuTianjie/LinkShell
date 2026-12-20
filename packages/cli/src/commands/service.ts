@@ -168,7 +168,7 @@ export function normalizeGatewayOption(raw: string | undefined): string | undefi
   const lower = trimmed.toLowerCase();
   if (lower === "default") return undefined;
   if (lower === "off") return "off";
-  if (/[\r\n\0]/.test(trimmed)) {
+  if (/[\r\n\0"<>|`^!]/.test(trimmed)) {
     throw new Error(`Invalid --gateway value "${raw}".`);
   }
   let parsed: URL;
@@ -183,7 +183,7 @@ export function normalizeGatewayOption(raw: string | undefined): string | undefi
   if (parsed.username || parsed.password) {
     throw new Error("Gateway URL cannot embed credentials.");
   }
-  return trimmed.replace(/\/+$/, "");
+  return parsed.href.replace(/\/+$/, "");
 }
 
 export function resolveServiceContext(options: ServiceContextOptions = {}): ServiceContext {
@@ -350,13 +350,25 @@ function formatSystemdEnvAssignment(key: string, value: string): string {
   return `Environment="${key}=${escaped}"`;
 }
 
+function assertSafeBatchValue(value: string, label: string): void {
+  if (/[\r\n\0"]/.test(value)) {
+    throw new Error(`Unsafe character in Windows service ${label}: double quotes and control characters are not allowed in batch scripts.`);
+  }
+}
+
 function escapeBatchValue(value: string): string {
-  return sanitizeControlChars(value).replace(/%/g, "%%");
+  assertSafeBatchValue(value, "value");
+  return value.replace(/%/g, "%%");
 }
 
 function formatBatchArg(arg: string): string {
-  const escaped = escapeBatchValue(arg).replace(/"/g, '\\"');
-  return arg === "" || /[\s"&^|<>()%!]/.test(arg) ? `"${escaped}"` : escaped;
+  assertSafeBatchValue(arg, "argument");
+  const escaped = arg.replace(/%/g, "%%");
+  if (arg === "" || /[\s&^|<>()%!]/.test(arg)) {
+    // Double trailing backslashes before the closing quote so CommandLineToArgvW never treats `\"` as an escaped quote.
+    return `"${escaped.replace(/\\+$/, (slashes) => slashes + slashes)}"`;
+  }
+  return escaped;
 }
 
 export function buildLaunchdPlist(ctx: ServiceContext, options?: { label?: string; args?: string[]; logName?: string; includeGateway?: boolean }): string {
@@ -448,12 +460,39 @@ export function buildWindowsWrapperCmd(ctx: ServiceContext): string {
   const lines: string[] = [
     "@echo off",
     "setlocal",
-    ...envEntries.map(([key, value]) => `set "${key}=${escapeBatchValue(value)}"`),
+    "setlocal DisableDelayedExpansion",
+    ...envEntries.map(([key, value]) => {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+        throw new Error(`Invalid Windows service environment variable name "${key}".`);
+      }
+      return `set "${key}=${escapeBatchValue(value)}"`;
+    }),
     `${commandParts.join(" ")} >> "${escapeBatchValue(logPath)}" 2>&1`,
     "",
   ];
 
   return lines.join("\r\n");
+}
+
+/** Extracts an existing LINKSHELL_HOME value from a previously installed unit/plist/wrapper. */
+export function extractHomeFromServiceFile(platform: ServicePlatform, content: string): string | undefined {
+  if (platform === "linux") {
+    const match = /^\s*Environment="LINKSHELL_HOME=((?:\\.|[^"\\])*)"$/m.exec(content);
+    if (!match?.[1]) return undefined;
+    return match[1].replace(/%%/g, "%").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+  }
+  if (platform === "darwin") {
+    const match = /<key>LINKSHELL_HOME<\/key>\s*<string>([^<]*)<\/string>/m.exec(content);
+    if (!match?.[1]) return undefined;
+    return match[1]
+      .replace(/&apos;/g, "'")
+      .replace(/&quot;/g, '"')
+      .replace(/&gt;/g, ">")
+      .replace(/&lt;/g, "<")
+      .replace(/&amp;/g, "&");
+  }
+  const match = /^set "LINKSHELL_HOME=([^"]*)"$/im.exec(content);
+  return match?.[1]?.replace(/%%/g, "%");
 }
 
 /** Extracts an existing LINKSHELL_GATEWAY value from a previously installed unit/plist/wrapper. */
@@ -803,10 +842,10 @@ async function defaultWaitForGatewayReady(host: string | undefined, port: number
   return false;
 }
 
-async function stopHostByPidFile(
+export async function stopHostByPidFile(
   linkshellHome: string,
   platform: ServicePlatform,
-  fsImpl: ServiceFs,
+  fsImpl: ServiceFs = DEFAULT_FS,
 ): Promise<boolean> {
   const pidFile = platformPath(platform).join(linkshellHome, "host.pid");
   if (!fsImpl.existsSync(pidFile)) return false;
@@ -825,11 +864,27 @@ async function stopHostByPidFile(
     return daemon.stopDaemonAndWait("host", 15_000, pid);
   }
 
-  try {
-    process.kill(pid, "SIGTERM");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-    throw error;
+  // Verify process identity even for a custom LINKSHELL_HOME so a recycled PID is never signaled.
+  if (!daemon.verifyDaemonIdentity("host", pid, { platform, home: linkshellHome })) {
+    try { fsImpl.rmSync(pidFile, { force: true }); } catch {}
+    return false;
+  }
+
+  if (platform === "win32") {
+    const { connectHost, hostPaths } = await import("@linkshell/host");
+    const client = await connectHost(hostPaths(linkshellHome).hostSocket);
+    try { await client.call("desktop.shutdown", { pid }, 5000); }
+    finally { client.close(); }
+  } else {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+        fsImpl.rmSync(pidFile, { force: true });
+        return false;
+      }
+      throw error;
+    }
   }
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
@@ -1543,11 +1598,16 @@ export async function getGatewayServiceStatus(
   return parseLinuxSystemdShowStatus(installed, showResult, filePath, linger, LINUX_GATEWAY_SERVICE_UNIT);
 }
 
-function unitMatchesHome(platform: ServicePlatform, fileContent: string, ctx: ServiceContext): boolean {
+export function unitMatchesHome(platform: ServicePlatform, fileContent: string, ctx: ServiceContext): boolean {
+  const configuredHome = extractHomeFromServiceFile(platform, fileContent);
   if (!ctx.isCustomLinkshellHome) {
-    return !fileContent.includes("LINKSHELL_HOME=");
+    return (
+      configuredHome === undefined ||
+      normalizePathForCompare(platform, configuredHome) === normalizePathForCompare(platform, ctx.linkshellHome)
+    );
   }
-  return fileContent.includes(ctx.linkshellHome);
+  if (configuredHome === undefined) return false;
+  return normalizePathForCompare(platform, configuredHome) === normalizePathForCompare(platform, ctx.linkshellHome);
 }
 
 /**

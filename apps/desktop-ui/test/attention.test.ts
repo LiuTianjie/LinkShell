@@ -157,4 +157,141 @@ describe("startSessionAttention", () => {
     expect(posted.at(-1)).toEqual({ action: "badge", count: 0 });
     stop();
   });
+
+  it("monitors all online computers simultaneously, aggregates badges, and notifies for non-selected machines", () => {
+    const posted: Record<string, unknown>[] = [];
+    const storeA = createStore(() => ({
+      status: "online" as string,
+      sessions: byId(session("a1", { state: "running" })),
+    }));
+    const storeB = createStore(() => ({
+      status: "online" as string,
+      sessions: byId(session("b1", { state: "running" })),
+    }));
+    const connA = {
+      computer: { key: "desktop:local", machine: { id: "m1", name: "Mac Studio" } },
+      store: storeA,
+    } as unknown as Connection;
+    const connB = {
+      computer: { key: "wss://gw#linux-1", machine: { id: "m2", name: "Linux Box" } },
+      store: storeB,
+    } as unknown as Connection;
+
+    let emitConnections: (list: Connection[]) => void = () => {};
+    const stop = startSessionAttention({
+      post: (message) => {
+        posted.push(message);
+        return true;
+      },
+      subscribeConnections: (listener) => {
+        emitConnections = listener;
+        listener([connA, connB]);
+        return () => {};
+      },
+    });
+
+    // Background machine B starts waiting while A is still running.
+    storeB.setState({ sessions: byId(session("b1", { state: "waiting" })) });
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        action: "notify",
+        id: "wss://gw#linux-1:b1",
+        computerKey: "wss://gw#linux-1",
+        sessionId: "b1",
+        body: expect.stringContaining("Linux Box"),
+      }),
+    );
+    expect(posted.at(-1)).toEqual({ action: "badge", count: 1 });
+
+    // Machine A also starts waiting -> total badge aggregates across both machines.
+    storeA.setState({ sessions: byId(session("a1", { state: "waiting" })) });
+    expect(posted.at(-1)).toEqual({ action: "badge", count: 2 });
+
+    // Removing machine B decrements badge to 1 while preserving machine A's phase history.
+    emitConnections([connA]);
+    expect(posted.at(-1)).toEqual({ action: "badge", count: 1 });
+
+    stop();
+    expect(posted.at(-1)).toEqual({ action: "badge", count: 0 });
+  });
+
+  it("enables Web Notification API and document tab title badges in browser mode", () => {
+    const store = createStore(() => ({
+      status: "online" as string,
+      sessions: byId(session("web-1", { state: "running" })),
+    }));
+    const connection = { computer: { key: "wss://gw#m1" }, store } as unknown as Connection;
+    const fakeDoc = {
+      title: "LinkShell",
+      visibilityState: "hidden" as DocumentVisibilityState,
+      hasFocus: () => false,
+    };
+    const created: Array<{ title: string; options?: NotificationOptions; closed: boolean; onclick: (() => void) | null }> = [];
+    class FakeNotification {
+      static permission: NotificationPermission = "granted";
+      onclick: ((this: unknown, ev: Event) => unknown) | null = null;
+      onclose: ((this: unknown, ev: Event) => unknown) | null = null;
+      private readonly rec: (typeof created)[number];
+      constructor(title: string, options?: NotificationOptions) {
+        this.rec = { title, options, closed: false, onclick: null };
+        created.push(this.rec);
+      }
+      close() {
+        this.rec.closed = true;
+      }
+    }
+
+    const selected: Array<[string, string]> = [];
+    let focused = 0;
+    const stop = startSessionAttention({
+      subscribeConnections: (listener) => {
+        listener([connection]);
+        return () => {};
+      },
+      browser: {
+        document: fakeDoc,
+        Notification: FakeNotification,
+        focusWindow: () => {
+          focused += 1;
+        },
+        onSelectSession: (computerKey, sessionId) => {
+          selected.push([computerKey, sessionId]);
+        },
+      },
+    });
+
+    expect(fakeDoc.title).toBe("LinkShell");
+    store.setState({ sessions: byId(session("web-1", { state: "waiting" })) });
+    expect(fakeDoc.title).toBe("(1) LinkShell");
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({
+      title: "会话 web-1",
+      options: { tag: "wss://gw#m1:web-1", body: expect.stringContaining("portal") },
+    });
+
+    // When the user is actively viewing the focused visible tab, title updates but no redundant OS toast fires.
+    fakeDoc.visibilityState = "visible";
+    fakeDoc.hasFocus = () => true;
+    store.setState({
+      sessions: byId(
+        session("web-1", { state: "waiting" }),
+        session("web-2", { state: "running" }),
+      ),
+    });
+    store.setState({
+      sessions: byId(
+        session("web-1", { state: "waiting" }),
+        session("web-2", { state: "waiting" }),
+      ),
+    });
+    expect(fakeDoc.title).toBe("(2) LinkShell");
+    expect(created).toHaveLength(1);
+
+    // Stopping restores the original tab title and closes open notifications.
+    stop();
+    expect(fakeDoc.title).toBe("LinkShell");
+    expect(created[0]?.closed).toBe(true);
+    expect(focused).toBe(0);
+    expect(selected).toEqual([]);
+  });
 });

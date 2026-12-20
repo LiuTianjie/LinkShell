@@ -1296,4 +1296,58 @@ describe("SessionHub discovery refresh", () => {
       tsStore.close();
     }
   });
+
+  it("does not pin LiveSession memory or block idle eviction for persisted queued_messages across restarts", async () => {
+    const dbPath = join(dir, "queued-eviction.db");
+    const firstStore = new HostStore(dbPath);
+    const firstDriver = new FakeDriver("evict");
+    firstDriver.detachWhenIdle = true;
+    const firstHub = new SessionHub(firstStore, [firstDriver], () => {});
+    try {
+      await firstHub.start({ discoveryIntervalMs: 0 });
+      const sub = { event: () => {} };
+      await firstHub.subscribe("evict:s1", 0, sub);
+      firstDriver.emit({ sessionUpdate: "ls_turn", state: "started" });
+      expect(await firstHub.prompt("evict:s1", "q-evict-1", [text("wait after restart")], "queue")).toBe("queued");
+      firstHub.unsubscribe("evict:s1", sub);
+    } finally {
+      await firstHub.stop();
+      firstStore.close();
+    }
+
+    // Restart: persisted queued_messages must NOT eagerly allocate a LiveSession, yet summary.queue still reflects it.
+    const secondStore = new HostStore(dbPath);
+    const secondDriver = new FakeDriver("evict");
+    secondDriver.detachWhenIdle = true;
+    const detachedIds: string[] = [];
+    secondDriver.detach = async (nativeId: string) => {
+      detachedIds.push(nativeId);
+    };
+    const secondHub = new SessionHub(secondStore, [secondDriver], () => {});
+    try {
+      await secondHub.start({ discoveryIntervalMs: 0 });
+      const liveMap = (secondHub as unknown as { live: Map<string, unknown> }).live;
+      expect(liveMap.size).toBe(0);
+      expect(secondHub.getSession("evict:s1").queue).toEqual([
+        { clientMessageId: "q-evict-1", text: "wait after restart", images: 0 },
+      ]);
+
+      // Opening and closing an archived/idle session with persisted queued messages must still detach & evict cleanly.
+      const sub = { event: () => {} };
+      await secondHub.subscribe("evict:s1", 0, sub);
+      expect(liveMap.has("evict:s1")).toBe(true);
+      await secondHub.archive("evict:s1", true);
+      secondHub.unsubscribe("evict:s1", sub);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(detachedIds).toContain("s1");
+      expect(liveMap.has("evict:s1")).toBe(false);
+      // Durable queue remains intact in SQLite and visible in summary.
+      expect(secondHub.getSession("evict:s1").queue).toEqual([
+        { clientMessageId: "q-evict-1", text: "wait after restart", images: 0 },
+      ]);
+    } finally {
+      await secondHub.stop();
+      secondStore.close();
+    }
+  });
 });

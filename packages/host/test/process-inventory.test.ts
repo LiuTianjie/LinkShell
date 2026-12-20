@@ -555,4 +555,58 @@ describe("resolveShippedApp (#13 #4 version & dev-checkout guard)", () => {
       }),
     ).toBe("/fallback/unpacked.app");
   });
+
+  it("protects same-instance Windows LinkShell.Viewer.exe via ppid or --parent-pid while flagging orphan viewers", () => {
+    const home = "C:\\Users\\alice\\.linkshell";
+    const entries = [
+      {
+        pid: 1000,
+        ppid: 10,
+        executablePath: "C:\\Users\\alice\\AppData\\Local\\Programs\\LinkShell\\LinkShell.exe",
+        commandLine: `"C:\\Users\\alice\\AppData\\Local\\Programs\\LinkShell\\LinkShell.exe"`,
+      },
+      {
+        // CLI/sidecar running Clean-Takeover as child of Electron (1000)
+        pid: 1050,
+        ppid: 1000,
+        executablePath: "C:\\Users\\alice\\AppData\\Local\\Programs\\LinkShell\\runtime\\node.exe",
+        commandLine: `"C:\\Users\\alice\\AppData\\Local\\Programs\\LinkShell\\runtime\\node.exe" desktop-workspace --assets dist`,
+      },
+      {
+        // Active remote screen viewer spawned directly by Electron (1000)
+        pid: 2001,
+        ppid: 1000,
+        executablePath: "C:\\Users\\alice\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Viewer.exe",
+        commandLine: `"C:\\Users\\alice\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Viewer.exe" --parent-pid 1000`,
+      },
+      {
+        // Viewer reparented (ppid=9999) whose --parent-pid still points to excluded Electron PID (1000)
+        pid: 2002,
+        ppid: 9999,
+        executablePath: "C:\\Users\\alice\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Viewer.exe",
+        commandLine: `"C:\\Users\\alice\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Viewer.exe" --parent-pid=1000`,
+      },
+      {
+        // Orphan viewer from a dead Electron instance (ppid and --parent-pid are unrelated)
+        pid: 2003,
+        ppid: 7777,
+        executablePath: "C:\\Users\\alice\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Viewer.exe",
+        commandLine: `"C:\\Users\\alice\\AppData\\Local\\Programs\\LinkShell\\LinkShell.Viewer.exe" --parent-pid 7777`,
+      },
+    ];
+
+    const classified = classifyProcesses(entries, {
+      home,
+      defaultHome: home,
+      platform: "win32",
+      currentPid: 1050,
+    });
+    const byPid = new Map(classified.map((p) => [p.pid, p]));
+    expect(byPid.get(2001)?.kind).toBe("windows-viewer");
+    expect(byPid.get(2001)?.protectedSelfOrAncestor).toBe(true);
+    expect(byPid.get(2002)?.kind).toBe("windows-viewer");
+    expect(byPid.get(2002)?.protectedSelfOrAncestor).toBe(true);
+    expect(byPid.get(2003)?.kind).toBe("windows-viewer");
+    expect(byPid.get(2003)?.protectedSelfOrAncestor).toBe(false);
+  });
 });

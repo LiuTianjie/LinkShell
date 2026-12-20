@@ -623,8 +623,17 @@ struct NativeDecodeMailbox<Payload> {
     let entry = Entry(meta: meta, payload: payload, enqueuedAt: now)
     var shedFrameId: UInt32?
 
-    if meta.isKey || meta.isLtrRefresh {
+    if meta.isKey {
       entries.removeAll(keepingCapacity: true)
+      entries.append(entry)
+    } else if meta.isLtrRefresh {
+      // Preserve an unread front true IDR so a non-IDR LTR refresh cannot evict it while
+      // `recoveryRequiresTrueKey` requires a true IDR.
+      let frontKey = entries.first.flatMap { $0.meta.isKey ? $0 : nil }
+      entries.removeAll(keepingCapacity: true)
+      if let frontKey {
+        entries.append(frontKey)
+      }
       entries.append(entry)
     } else {
       let oldestDeltaAge = entries.first(where: { !$0.meta.isKey && !$0.meta.isLtrRefresh })

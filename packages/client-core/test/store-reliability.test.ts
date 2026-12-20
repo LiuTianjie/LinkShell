@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ContentBlock, MachineInfo, SessionEvent, SessionSummary } from "@linkshell/wire";
 import { HostLink, type LinkStatus } from "../src/host-link.js";
 import { createClientStore, type ClientSnapshot, type OutboxItem } from "../src/store.js";
+import { emptyView } from "../src/timeline.js";
 
 const text = (value: string): ContentBlock[] => [{ type: "text", text: value }];
 
@@ -399,8 +400,10 @@ describe("client store reliability", () => {
       outboxStorage,
     });
 
-    // Frame 0 (before connect): sessionsLoaded, machine, projects, cached messages AND failed outbox bubble are all present!
+    // Frame 0 (before connect): sessionsLoaded, machine, projects, cached messages AND failed outbox bubble are all present,
+    // while sessionsSynced remains false until remote sessions.list completes!
     expect(store2.getState().sessionsLoaded).toBe(true);
+    expect(store2.getState().sessionsSynced).toBe(false);
     expect(store2.getState().machine?.home).toBe("/Users/dev");
     expect(store2.getState().projects).toHaveLength(1);
     expect(store2.getState().views[baseSession.id]?.items.map((it) => it.id)).toEqual(["u1", "a1", "local-unsent-1"]);
@@ -411,6 +414,7 @@ describe("client store reliability", () => {
     store2.getState().openSession(baseSession.id);
     await Promise.resolve();
     await Promise.resolve();
+    expect(store2.getState().sessionsSynced).toBe(true);
     expect(subscribedCursor).toBe(2);
     // `onOnline(machine)` skipped redundant `machine.info` RPC!
     expect(callSpy2.mock.calls.some(([method]) => method === "machine.info")).toBe(false);
@@ -420,14 +424,144 @@ describe("client store reliability", () => {
       { kind: "user", id: "local-unsent-1", failed: true },
     ]);
 
-    // 3. Computer becomes locked -> wipes cached state in memory and clears persisted snapshot!
+    // 3. Computer becomes locked -> wipes cached state, outbox, and synced flag in memory and clears persisted snapshot!
     statusListener2("locked", "这台电脑设置了访问密码");
     expect(store2.getState().sessionsLoaded).toBe(false);
+    expect(store2.getState().sessionsSynced).toBe(false);
     expect(store2.getState().sessions).toEqual({});
     expect(store2.getState().projects).toEqual([]);
     expect(store2.getState().views).toEqual({});
+    expect(store2.getState().outbox).toEqual({});
     expect(store2.getState().machine).toBeUndefined();
     expect(snapshotStorage.clear).toHaveBeenCalledWith("comp-snap");
     expect(snapshots.has("comp-snap")).toBe(false);
+  });
+
+  it("delivers nested subagent events that arrive in the same coalesced batch as their spawning tool_call", async () => {
+    vi.useFakeTimers();
+    let eventListener!: (event: SessionEvent) => void;
+    const link = new HostLink({ url: "ws://host-subagent-batch" });
+    vi.spyOn(link, "onEvent").mockImplementation((fn) => {
+      eventListener = fn;
+      return () => {};
+    });
+
+    const store = createClientStore(link);
+    const subKey = `${baseSession.id}\nspawn-1`;
+    store.setState({
+      status: "online",
+      sessions: { [baseSession.id]: baseSession },
+      views: { [baseSession.id]: emptyView(baseSession.id) },
+      subagentViews: { [subKey]: emptyView(baseSession.id) },
+      open: { [baseSession.id]: true },
+      ready: { [baseSession.id]: true },
+    });
+
+    // Root spawn, nested child spawn inside `spawn-1`, and grandchild event arrive in the SAME 50ms flush window.
+    eventListener({
+      sessionId: baseSession.id,
+      seq: 1,
+      ts: 90,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "spawn-1",
+        title: "Root explorer",
+        kind: "other",
+        status: "in_progress",
+        detail: { type: "subagent", action: "spawn", task: "Inspect repo" },
+      },
+    });
+    eventListener({
+      sessionId: baseSession.id,
+      seq: 2,
+      ts: 100,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "nested-1",
+        parentToolCallId: "spawn-1",
+        title: "Nested explorer",
+        kind: "other",
+        status: "in_progress",
+        detail: { type: "subagent", action: "spawn", task: "Inspect store" },
+      },
+    });
+    eventListener({
+      sessionId: baseSession.id,
+      seq: 3,
+      ts: 105,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "grandchild-msg-1",
+        parentToolCallId: "nested-1",
+        content: { type: "text", text: "Found nested event!" },
+      },
+    });
+
+    await vi.advanceTimersByTimeAsync(60);
+    vi.useRealTimers();
+
+    const subView = store.getState().subagentViews[subKey];
+    const rootTool = subView?.items.find((it) => it.kind === "tool" && it.id === "spawn-1");
+    expect(rootTool?.kind).toBe("tool");
+    const nestedTool =
+      rootTool?.kind === "tool" ? rootTool.sub?.items.find((it) => it.kind === "tool" && it.id === "nested-1") : undefined;
+    expect(nestedTool?.kind).toBe("tool");
+    if (nestedTool?.kind === "tool") {
+      expect(nestedTool.sub?.items).toMatchObject([
+        { kind: "agent", id: "grandchild-msg-1", text: "Found nested event!" },
+      ]);
+    }
+  });
+
+  it("evicts session images on forget (deleteSession) and wipes images + outboxStorage on locked status", async () => {
+    let statusListener!: (status: LinkStatus, detail?: string) => void;
+    const link = new HostLink({ url: "ws://host-images-lock" });
+    vi.spyOn(link, "onStatus").mockImplementation((fn) => {
+      statusListener = fn;
+      return () => {};
+    });
+    const call = vi.spyOn(link, "call").mockImplementation(async (method) => {
+      if (method === "sessions.image") return { mimeType: "image/png", data: "QUJD" } as never;
+      if (method === "sessions.delete") return { ok: true } as never;
+      throw new Error("offline");
+    });
+
+    const outboxClear = vi.fn();
+    const outboxSave = vi.fn();
+    const store = createClientStore(link, {
+      outboxKey: "comp-img",
+      outboxStorage: { load: () => [], save: outboxSave, clear: outboxClear },
+      newId: () => "img-outbox-1",
+    });
+    store.setState({ status: "online", sessions: { s1: { ...baseSession, id: "s1" }, s2: { ...baseSession, id: "s2" } } });
+
+    await expect(store.getState().loadImage("s1", "linkshell-event:1")).resolves.toBe("data:image/png;base64,QUJD");
+    await expect(store.getState().loadImage("s2", "linkshell-event:2")).resolves.toBe("data:image/png;base64,QUJD");
+    expect(call).toHaveBeenCalledTimes(2);
+
+    // Cached hit avoids RPC before deleteSession/forget().
+    await store.getState().loadImage("s1", "linkshell-event:1");
+    expect(call).toHaveBeenCalledTimes(2);
+
+    // deleteSession("s1") calls forget("s1"), evicting only s1's cached images.
+    await store.getState().deleteSession("s1");
+    expect(call).toHaveBeenCalledTimes(3); // sessions.delete
+    await store.getState().loadImage("s1", "linkshell-event:1");
+    expect(call).toHaveBeenCalledTimes(4);
+    await store.getState().loadImage("s2", "linkshell-event:2");
+    expect(call).toHaveBeenCalledTimes(4);
+
+    // Put an unsent message in outbox, then lock the host -> clears images and calls outboxStorage.clear().
+    await store.getState().send("s2", text("secret"));
+    expect(Object.keys(store.getState().outbox)).toEqual(["img-outbox-1"]);
+    statusListener("locked", "已锁定");
+    expect(store.getState().outbox).toEqual({});
+    expect(store.getState().queueing).toEqual({});
+    expect(store.getState().promptProgress).toEqual({});
+    expect(outboxClear).toHaveBeenCalledWith("comp-img");
+
+    // s2 image must have been evicted too, requiring a fresh RPC if ever unlocked again.
+    await store.getState().loadImage("s2", "linkshell-event:2");
+    expect(call).toHaveBeenCalledTimes(6); // 4 prior + 1 send attempt + 1 reloaded image
   });
 });

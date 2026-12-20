@@ -12,7 +12,10 @@
 #include <wrl/wrappers/corewrappers.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
+#include <vector>
 
 #include "common.hpp"
 
@@ -63,6 +66,9 @@ HRESULT ActivateFactory(const wchar_t* class_name, ComPtr<T>& out) {
 
 struct WgcCapturer::Impl {
   std::mutex mu;
+  std::condition_variable done_cv;
+  int inflight = 0;
+  std::vector<std::thread::id> active_tids;
   std::atomic<bool> alive{true};
   FrameCallback on_frame;
   ClosedCallback on_closed;
@@ -209,44 +215,73 @@ bool WgcCapturer::StartWithItem(void* raw_item_unknown, std::string* error) {
       [weak_impl](WGC::IDirect3D11CaptureFramePool* sender, IInspectable*) -> HRESULT {
         auto state = weak_impl.lock();
         if (!state || !state->alive.load(std::memory_order_acquire)) return S_OK;
-        std::lock_guard<std::mutex> lock(state->mu);
-        if (!state->alive.load(std::memory_order_acquire) || !state->frame_pool) return S_OK;
 
         ComPtr<WGC::IDirect3D11CaptureFrame> frame;
-        if (FAILED(sender->TryGetNextFrame(&frame)) || !frame) return S_OK;
-
+        ComPtr<ID3D11Texture2D> texture;
         WG::SizeInt32 content_size{0, 0};
-        frame->get_ContentSize(&content_size);
+        int cw = 0;
+        int ch = 0;
+        FrameCallback frame_cb;
+        bool counted = false;
+        const auto self_tid = std::this_thread::get_id();
 
-        ComPtr<WGD3D::IDirect3DSurface> surface;
-        if (SUCCEEDED(frame->get_Surface(&surface)) && surface) {
-          ComPtr<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess> access;
-          if (SUCCEEDED(surface.As(&access)) && access) {
-            ComPtr<ID3D11Texture2D> texture;
-            if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&texture))) && texture) {
-              D3D11_TEXTURE2D_DESC desc{};
-              texture->GetDesc(&desc);
-              int cw = content_size.Width > 0 ? std::min<int>(content_size.Width, static_cast<int>(desc.Width))
-                                              : static_cast<int>(desc.Width);
-              int ch = content_size.Height > 0 ? std::min<int>(content_size.Height, static_cast<int>(desc.Height))
-                                               : static_cast<int>(desc.Height);
-              if (cw > 0 && ch > 0 && state->on_frame) {
-                state->on_frame(texture.Get(), cw, ch);
+        {
+          std::lock_guard<std::mutex> lock(state->mu);
+          if (!state->alive.load(std::memory_order_acquire) || !state->frame_pool) return S_OK;
+          if (FAILED(sender->TryGetNextFrame(&frame)) || !frame) return S_OK;
+
+          frame->get_ContentSize(&content_size);
+
+          ComPtr<WGD3D::IDirect3DSurface> surface;
+          if (SUCCEEDED(frame->get_Surface(&surface)) && surface) {
+            ComPtr<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess> access;
+            if (SUCCEEDED(surface.As(&access)) && access) {
+              if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&texture))) && texture) {
+                D3D11_TEXTURE2D_DESC desc{};
+                texture->GetDesc(&desc);
+                cw = content_size.Width > 0 ? std::min<int>(content_size.Width, static_cast<int>(desc.Width))
+                                            : static_cast<int>(desc.Width);
+                ch = content_size.Height > 0 ? std::min<int>(content_size.Height, static_cast<int>(desc.Height))
+                                             : static_cast<int>(desc.Height);
+                if (cw > 0 && ch > 0 && state->on_frame) {
+                  frame_cb = state->on_frame;
+                  state->inflight += 1;
+                  state->active_tids.push_back(self_tid);
+                  counted = true;
+                }
               }
             }
           }
         }
 
-        // Recreate pool if monitor/window resized.
-        if (content_size.Width > 0 && content_size.Height > 0 &&
-            state->alive.load(std::memory_order_acquire) && state->frame_pool && state->winrt_device &&
-            (content_size.Width != state->pool_size.Width || content_size.Height != state->pool_size.Height)) {
-          state->pool_size = content_size;
-          state->frame_pool->Recreate(
-              state->winrt_device.Get(),
-              WGD::DirectXPixelFormat_B8G8R8A8UIntNormalized,
-              2,
-              content_size);
+        // Invoke user callback strictly outside state->mu so re-entrant Stop() cannot deadlock.
+        if (frame_cb && texture && state->alive.load(std::memory_order_acquire)) {
+          frame_cb(texture.Get(), cw, ch);
+        }
+        // Release frame surface before potentially recreating the frame pool.
+        texture.Reset();
+        frame.Reset();
+
+        {
+          std::lock_guard<std::mutex> lock(state->mu);
+          if (counted) {
+            state->inflight -= 1;
+            auto it = std::find(state->active_tids.begin(), state->active_tids.end(), self_tid);
+            if (it != state->active_tids.end()) state->active_tids.erase(it);
+            if (state->inflight == 0) state->done_cv.notify_all();
+          }
+
+          // Recreate pool if monitor/window resized.
+          if (content_size.Width > 0 && content_size.Height > 0 &&
+              state->alive.load(std::memory_order_acquire) && state->frame_pool && state->winrt_device &&
+              (content_size.Width != state->pool_size.Width || content_size.Height != state->pool_size.Height)) {
+            state->pool_size = content_size;
+            state->frame_pool->Recreate(
+                state->winrt_device.Get(),
+                WGD::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+                2,
+                content_size);
+          }
         }
         return S_OK;
       });
@@ -267,9 +302,24 @@ bool WgcCapturer::StartWithItem(void* raw_item_unknown, std::string* error) {
       [weak_impl](WGC::IGraphicsCaptureItem*, IInspectable*) -> HRESULT {
         auto state = weak_impl.lock();
         if (!state || !state->alive.exchange(false, std::memory_order_acq_rel)) return S_OK;
-        std::lock_guard<std::mutex> lock(state->mu);
-        if (state->on_closed) {
-          state->on_closed("capture target closed");
+        ClosedCallback cb;
+        const auto self_tid = std::this_thread::get_id();
+        {
+          std::lock_guard<std::mutex> lock(state->mu);
+          cb = std::move(state->on_closed);
+          state->on_frame = nullptr;
+          if (cb) {
+            state->inflight += 1;
+            state->active_tids.push_back(self_tid);
+          }
+        }
+        if (cb) {
+          cb("capture target closed");
+          std::lock_guard<std::mutex> lock(state->mu);
+          state->inflight -= 1;
+          auto it = std::find(state->active_tids.begin(), state->active_tids.end(), self_tid);
+          if (it != state->active_tids.end()) state->active_tids.erase(it);
+          if (state->inflight == 0) state->done_cv.notify_all();
         }
         return S_OK;
       });
@@ -301,9 +351,9 @@ void WgcCapturer::Stop() {
   bool has_frame_token = false;
   bool has_closed_token = false;
   {
-    // Wait for any in-flight callback to finish and detach all COM/callback state before
-    // making WinRT remove/Close calls outside the lock (avoids WinRT lock inversion).
-    std::lock_guard<std::mutex> lock(impl->mu);
+    // Detach all COM/callback state and wait for any non-reentrant in-flight callback to finish
+    // before making WinRT remove/Close calls outside the lock (avoids WinRT lock inversion & UAF).
+    std::unique_lock<std::mutex> lock(impl->mu);
     impl->on_frame = nullptr;
     impl->on_closed = nullptr;
     frame_pool = std::move(impl->frame_pool);
@@ -316,6 +366,12 @@ void WgcCapturer::Stop() {
     has_closed_token = impl->has_closed_token;
     impl->has_frame_token = false;
     impl->has_closed_token = false;
+    const auto self_tid = std::this_thread::get_id();
+    const bool reentrant =
+        std::find(impl->active_tids.begin(), impl->active_tids.end(), self_tid) != impl->active_tids.end();
+    if (!reentrant) {
+      impl->done_cv.wait(lock, [&]() { return impl->inflight == 0; });
+    }
   }
 
   if (frame_pool && has_frame_token) {

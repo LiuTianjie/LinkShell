@@ -15,6 +15,38 @@ export function isFusionSlug(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{12}$/.test(value);
 }
 
+function stripControlChars(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) out += value[i];
+  }
+  return out;
+}
+
+/**
+ * Sanitizes a remote machine or app name for use as a single local directory or `.lnk` segment.
+ * Preserves normal display names while neutralizing path separators, control characters,
+ * Windows-illegal characters, trailing dots/spaces, and `.` / `..` traversal.
+ */
+export function sanitizeFusionPathSegment(raw: string, fallback = "Remote"): string {
+  const cleaned = stripControlChars(raw)
+    .replace(/[\\/:*?"<>|]/g, "_")
+    .trim()
+    .replace(/[. ]+$/, "");
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return fallback;
+  }
+  return cleaned;
+}
+
+/** Formats one argument for Win32 CommandLineToArgvW (used by `.lnk` args and taskbar `relaunchCommand`). */
+export function quoteWindowsCommandArg(value: string, alwaysQuote = false): string {
+  const safe = value.split("\0").join("");
+  if (!alwaysQuote && safe.length > 0 && !/[\s"]/.test(safe)) return safe;
+  return `"${safe.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
 
 /**
  * A TLS 1.2 ClientHello offering Fusion's pre-shared-key suites (FusionWire.suites).

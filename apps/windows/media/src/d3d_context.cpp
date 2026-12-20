@@ -140,26 +140,40 @@ std::shared_ptr<D3DContext> D3DContext::Create(int adapter_index, std::string* e
 
 D3DContext::~D3DContext() = default;
 
-bool D3DContext::InitVideoProcessor(int src_w, int src_h, int dst_w, int dst_h) {
+D3DContext::VpEntry* D3DContext::GetOrCreateVideoProcessor(int src_w, int src_h, int dst_w, int dst_h) {
   if (!video_device_ || !video_context_) {
     SetError("ID3D11VideoDevice unavailable");
-    return false;
+    return nullptr;
   }
-  if (vp_ && vp_enum_ && vp_src_w_ == src_w && vp_src_h_ == src_h && vp_dst_w_ == dst_w && vp_dst_h_ == dst_h) {
-    return true;
+  const VpKey key{src_w, src_h, dst_w, dst_h};
+  for (auto& entry : vp_cache_) {
+    if (entry.key == key && entry.vp && entry.vp_enum) {
+      entry.last_used = ++vp_use_tick_;
+      return &entry;
+    }
   }
-  vp_.Reset();
-  vp_enum_.Reset();
-  vp_input_view_.Reset();
-  cpu_upload_view_.Reset();
-  vp_color_mode_ = VpColorMode::kNone;
-  vp_gen_ += 1;
-  {
-    std::lock_guard<std::mutex> plock(pool_mu_);
-    nv12_pool_.clear();
-    nv12_pool_gen_ = vp_gen_;
-    nv12_pool_w_ = dst_w;
-    nv12_pool_h_ = dst_h;
+
+  // Evict LRU entry when cache is full (bounded at 8 entries so multi-window Fusion never thrashes).
+  if (vp_cache_.size() >= kMaxVpCacheEntries) {
+    auto victim = std::min_element(vp_cache_.begin(), vp_cache_.end(),
+                                   [](const VpEntry& a, const VpEntry& b) { return a.last_used < b.last_used; });
+    if (victim != vp_cache_.end()) {
+      const uint64_t evicted_gen = victim->gen;
+      if (vp_input_view_gen_ == evicted_gen) {
+        vp_input_view_.Reset();
+        vp_input_view_gen_ = 0;
+      }
+      if (cpu_upload_view_gen_ == evicted_gen) {
+        cpu_upload_view_.Reset();
+        cpu_upload_view_gen_ = 0;
+      }
+      {
+        std::lock_guard<std::mutex> plock(pool_mu_);
+        active_vp_gens_.erase(evicted_gen);
+        nv12_pools_.erase(evicted_gen);
+      }
+      vp_cache_.erase(victim);
+    }
   }
 
   D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
@@ -172,39 +186,45 @@ bool D3DContext::InitVideoProcessor(int src_w, int src_h, int dst_w, int dst_h) 
   desc.OutputHeight = static_cast<UINT>(dst_h);
   desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
 
-  HRESULT hr = video_device_->CreateVideoProcessorEnumerator(&desc, &vp_enum_);
+  VpEntry entry{};
+  entry.key = key;
+  entry.gen = ++vp_gen_seq_;
+  entry.last_used = ++vp_use_tick_;
+
+  HRESULT hr = video_device_->CreateVideoProcessorEnumerator(&desc, &entry.vp_enum);
   if (FAILED(hr)) {
     SetError("CreateVideoProcessorEnumerator failed: " + HexHr(hr));
-    return false;
+    return nullptr;
   }
-  hr = video_device_->CreateVideoProcessor(vp_enum_.Get(), 0, &vp_);
+  hr = video_device_->CreateVideoProcessor(entry.vp_enum.Get(), 0, &entry.vp);
   if (FAILED(hr)) {
     SetError("CreateVideoProcessor failed: " + HexHr(hr));
-    return false;
+    return nullptr;
   }
 
-  video_context_->VideoProcessorSetStreamAutoProcessingMode(vp_.Get(), 0, FALSE);
+  video_context_->VideoProcessorSetStreamAutoProcessingMode(entry.vp.Get(), 0, FALSE);
 
   D3D11_VIDEO_COLOR bg{};
   bg.YCbCr = {0.0625f, 0.5f, 0.5f, 1.0f};
-  video_context_->VideoProcessorSetOutputBackgroundColor(vp_.Get(), TRUE, &bg);
+  video_context_->VideoProcessorSetOutputBackgroundColor(entry.vp.Get(), TRUE, &bg);
 
-  vp_src_w_ = src_w;
-  vp_src_h_ = src_h;
-  vp_dst_w_ = dst_w;
-  vp_dst_h_ = dst_h;
-  return true;
+  {
+    std::lock_guard<std::mutex> plock(pool_mu_);
+    active_vp_gens_.insert(entry.gen);
+  }
+  vp_cache_.push_back(std::move(entry));
+  return &vp_cache_.back();
 }
 
-void D3DContext::EnsureVpColorMode(VpColorMode mode) {
-  if (vp_color_mode_ == mode || !vp_ || !video_context_) return;
+void D3DContext::EnsureVpColorMode(VpEntry& entry, VpColorMode mode) {
+  if (entry.color_mode == mode || !entry.vp || !video_context_) return;
   if (video_context1_) {
     if (mode == VpColorMode::kBgraToNv12) {
-      video_context1_->VideoProcessorSetStreamColorSpace1(vp_.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-      video_context1_->VideoProcessorSetOutputColorSpace1(vp_.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+      video_context1_->VideoProcessorSetStreamColorSpace1(entry.vp.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+      video_context1_->VideoProcessorSetOutputColorSpace1(entry.vp.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
     } else if (mode == VpColorMode::kNv12ToNv12) {
-      video_context1_->VideoProcessorSetStreamColorSpace1(vp_.Get(), 0, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
-      video_context1_->VideoProcessorSetOutputColorSpace1(vp_.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+      video_context1_->VideoProcessorSetStreamColorSpace1(entry.vp.Get(), 0, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+      video_context1_->VideoProcessorSetOutputColorSpace1(entry.vp.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
     }
   } else {
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
@@ -212,26 +232,27 @@ void D3DContext::EnsureVpColorMode(VpColorMode mode) {
     in_cs.RGB_Range = 0;
     in_cs.Nominal_Range = (mode == VpColorMode::kNv12ToNv12) ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235 : 0;
     in_cs.YCbCr_Matrix = 1;
-    video_context_->VideoProcessorSetStreamColorSpace(vp_.Get(), 0, &in_cs);
+    video_context_->VideoProcessorSetStreamColorSpace(entry.vp.Get(), 0, &in_cs);
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
     out_cs.Usage = 0;
     out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
     out_cs.YCbCr_Matrix = 1;
-    video_context_->VideoProcessorSetOutputColorSpace(vp_.Get(), &out_cs);
+    video_context_->VideoProcessorSetOutputColorSpace(entry.vp.Get(), &out_cs);
   }
-  vp_color_mode_ = mode;
+  entry.color_mode = mode;
 }
 
 void D3DContext::ReleaseNv12(PooledNv12 slot) {
   if (!slot.texture || !slot.out_view) return;
   std::lock_guard<std::mutex> plock(pool_mu_);
-  if (slot.vp_gen != nv12_pool_gen_ || slot.width != nv12_pool_w_ || slot.height != nv12_pool_h_) return;
-  constexpr size_t kMaxPoolSize = 8;
-  if (nv12_pool_.size() >= kMaxPoolSize) return;
-  nv12_pool_.push_back(std::move(slot));
+  if (active_vp_gens_.count(slot.vp_gen) == 0) return;
+  auto& pool = nv12_pools_[slot.vp_gen];
+  constexpr size_t kMaxPoolSizePerVp = 8;
+  if (pool.size() >= kMaxPoolSizePerVp) return;
+  pool.push_back(std::move(slot));
 }
 
-bool D3DContext::AcquireNv12Locked(int width, int height, PooledNv12* out) {
+bool D3DContext::AcquireNv12Locked(const VpEntry& entry, int width, int height, PooledNv12* out) {
   if (!out) return false;
   width = Even(width);
   height = Even(height);
@@ -239,10 +260,15 @@ bool D3DContext::AcquireNv12Locked(int width, int height, PooledNv12* out) {
     std::lock_guard<std::mutex> plock(pool_mu_);
     // Wait until at least 3 completed frames sit in the FIFO before recycling the oldest slot,
     // guaranteeing any async hardware MFT holding 1-2 primed input surfaces has finished reading it.
-    if (nv12_pool_gen_ == vp_gen_ && nv12_pool_w_ == width && nv12_pool_h_ == height && nv12_pool_.size() >= 3) {
-      *out = std::move(nv12_pool_.front());
-      nv12_pool_.pop_front();
-      return true;
+    auto it = nv12_pools_.find(entry.gen);
+    if (it != nv12_pools_.end() && it->second.size() >= 3) {
+      auto& pool = it->second;
+      if (pool.front().width == width && pool.front().height == height) {
+        *out = std::move(pool.front());
+        pool.pop_front();
+        return true;
+      }
+      pool.clear();
     }
   }
   ComPtr<ID3D11Texture2D> dst = CreateNv12Texture(width, height);
@@ -251,7 +277,7 @@ bool D3DContext::AcquireNv12Locked(int width, int height, PooledNv12* out) {
   out_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
   out_desc.Texture2D.MipSlice = 0;
   ComPtr<ID3D11VideoProcessorOutputView> out_view;
-  HRESULT hr = video_device_->CreateVideoProcessorOutputView(dst.Get(), vp_enum_.Get(), &out_desc, &out_view);
+  HRESULT hr = video_device_->CreateVideoProcessorOutputView(dst.Get(), entry.vp_enum.Get(), &out_desc, &out_view);
   if (FAILED(hr)) {
     SetError("CreateVideoProcessorOutputView failed: " + HexHr(hr));
     return false;
@@ -260,7 +286,7 @@ bool D3DContext::AcquireNv12Locked(int width, int height, PooledNv12* out) {
   out->out_view = std::move(out_view);
   out->width = width;
   out->height = height;
-  out->vp_gen = vp_gen_;
+  out->vp_gen = entry.gen;
   return true;
 }
 
@@ -323,10 +349,11 @@ bool D3DContext::ConvertBgraToNv12SlotLocked(
   int tex_h = static_cast<int>(src_desc.Height);
   if (tex_w <= 0 || tex_h <= 0) return false;
 
-  if (!InitVideoProcessor(tex_w, tex_h, dst_w, dst_h)) return false;
+  VpEntry* vp_entry = GetOrCreateVideoProcessor(tex_w, tex_h, dst_w, dst_h);
+  if (!vp_entry) return false;
 
   PooledNv12 slot;
-  if (!AcquireNv12Locked(dst_w, dst_h, &slot)) return false;
+  if (!AcquireNv12Locked(*vp_entry, dst_w, dst_h, &slot)) return false;
 
   D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in_desc{};
   in_desc.FourCC = 0;
@@ -335,19 +362,20 @@ bool D3DContext::ConvertBgraToNv12SlotLocked(
   in_desc.Texture2D.ArraySlice = 0;
 
   ComPtr<ID3D11VideoProcessorInputView> in_view;
-  if (src_bgra == cpu_upload_bgra_.Get() && cpu_upload_view_ && cpu_upload_view_gen_ == vp_gen_) {
+  if (src_bgra == cpu_upload_bgra_.Get() && cpu_upload_view_ && cpu_upload_view_gen_ == vp_entry->gen) {
     in_view = cpu_upload_view_;
   } else {
-    HRESULT hr = video_device_->CreateVideoProcessorInputView(src_bgra, vp_enum_.Get(), &in_desc, &in_view);
+    HRESULT hr = video_device_->CreateVideoProcessorInputView(src_bgra, vp_entry->vp_enum.Get(), &in_desc, &in_view);
     if (SUCCEEDED(hr) && src_bgra == cpu_upload_bgra_.Get()) {
       cpu_upload_view_ = in_view;
-      cpu_upload_view_gen_ = vp_gen_;
+      cpu_upload_view_gen_ = vp_entry->gen;
     } else if (FAILED(hr)) {
       // WGC / DXGI shared textures can be rejected by CreateVideoProcessorInputView on NVIDIA;
-      // GPU-copy into a cached local non-shared BGRA texture + cached input view (<0.05 ms VRAM blit).
-      if (!vp_input_bgra_ || vp_input_w_ != tex_w || vp_input_h_ != tex_h) {
+      // GPU-copy into a cached local non-shared texture matching dimensions AND DXGI_FORMAT.
+      if (!vp_input_bgra_ || vp_input_w_ != tex_w || vp_input_h_ != tex_h || vp_input_format_ != src_desc.Format) {
         vp_input_bgra_.Reset();
         vp_input_view_.Reset();
+        vp_input_view_gen_ = 0;
         D3D11_TEXTURE2D_DESC local_desc{};
         local_desc.Width = src_desc.Width;
         local_desc.Height = src_desc.Height;
@@ -368,22 +396,23 @@ bool D3DContext::ConvertBgraToNv12SlotLocked(
         }
         vp_input_w_ = tex_w;
         vp_input_h_ = tex_h;
+        vp_input_format_ = src_desc.Format;
       }
       context_->CopyResource(vp_input_bgra_.Get(), src_bgra);
-      if (!vp_input_view_ || vp_input_view_gen_ != vp_gen_) {
+      if (!vp_input_view_ || vp_input_view_gen_ != vp_entry->gen) {
         vp_input_view_.Reset();
-        hr = video_device_->CreateVideoProcessorInputView(vp_input_bgra_.Get(), vp_enum_.Get(), &in_desc, &vp_input_view_);
+        hr = video_device_->CreateVideoProcessorInputView(vp_input_bgra_.Get(), vp_entry->vp_enum.Get(), &in_desc, &vp_input_view_);
         if (FAILED(hr)) {
           SetError("CreateVideoProcessorInputView failed (direct+local): " + HexHr(hr));
           return false;
         }
-        vp_input_view_gen_ = vp_gen_;
+        vp_input_view_gen_ = vp_entry->gen;
       }
       in_view = vp_input_view_;
     }
   }
 
-  EnsureVpColorMode(VpColorMode::kBgraToNv12);
+  EnsureVpColorMode(*vp_entry, VpColorMode::kBgraToNv12);
 
   int eff_w = std::min(src_w, tex_w);
   int eff_h = std::min(src_h, tex_h);
@@ -396,15 +425,15 @@ bool D3DContext::ConvertBgraToNv12SlotLocked(
     dst_rect = {0, 0, pw, ph};
   }
   RECT target_rect = {0, 0, dst_w, dst_h};
-  video_context_->VideoProcessorSetStreamSourceRect(vp_.Get(), 0, TRUE, &src_rect);
-  video_context_->VideoProcessorSetStreamDestRect(vp_.Get(), 0, TRUE, &dst_rect);
-  video_context_->VideoProcessorSetOutputTargetRect(vp_.Get(), TRUE, &target_rect);
+  video_context_->VideoProcessorSetStreamSourceRect(vp_entry->vp.Get(), 0, TRUE, &src_rect);
+  video_context_->VideoProcessorSetStreamDestRect(vp_entry->vp.Get(), 0, TRUE, &dst_rect);
+  video_context_->VideoProcessorSetOutputTargetRect(vp_entry->vp.Get(), TRUE, &target_rect);
 
   D3D11_VIDEO_PROCESSOR_STREAM stream{};
   stream.Enable = TRUE;
   stream.pInputSurface = in_view.Get();
 
-  HRESULT hr = video_context_->VideoProcessorBlt(vp_.Get(), slot.out_view.Get(), 0, 1, &stream);
+  HRESULT hr = video_context_->VideoProcessorBlt(vp_entry->vp.Get(), slot.out_view.Get(), 0, 1, &stream);
   if (FAILED(hr)) {
     SetError("VideoProcessorBlt failed: " + HexHr(hr));
     return false;
@@ -504,8 +533,13 @@ webrtc::scoped_refptr<webrtc::I420BufferInterface> D3DContext::ConvertBgraCpuFal
   int th = static_cast<int>(src_desc.Height);
   if (tw <= 0 || th <= 0) return nullptr;
 
+  if (src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+      src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+    return nullptr;
+  }
+
   std::lock_guard<std::mutex> lock(gpu_mu_);
-  if (!staging_bgra_ || staging_bgra_w_ != tw || staging_bgra_h_ != th) {
+  if (!staging_bgra_ || staging_bgra_w_ != tw || staging_bgra_h_ != th || staging_bgra_format_ != src_desc.Format) {
     staging_bgra_.Reset();
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = src_desc.Width;
@@ -519,6 +553,7 @@ webrtc::scoped_refptr<webrtc::I420BufferInterface> D3DContext::ConvertBgraCpuFal
     if (FAILED(device_->CreateTexture2D(&desc, nullptr, &staging_bgra_))) return nullptr;
     staging_bgra_w_ = tw;
     staging_bgra_h_ = th;
+    staging_bgra_format_ = src_desc.Format;
   }
   context_->CopyResource(staging_bgra_.Get(), src_bgra);
   D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -690,33 +725,40 @@ bool D3DContext::ScaleNv12Slot(
   dst_w = Even(dst_w);
   dst_h = Even(dst_h);
 
+  const int src_w = static_cast<int>(src_desc.Width);
+  const int src_h = static_cast<int>(src_desc.Height);
+  if (src_w < 2 || src_h < 2) return false;
+  crop_x = std::clamp(crop_x, 0, src_w - 2);
+  crop_y = std::clamp(crop_y, 0, src_h - 2);
+  crop_w = std::clamp(crop_w, 2, src_w - crop_x);
+  crop_h = std::clamp(crop_h, 2, src_h - crop_y);
+
   std::lock_guard<std::mutex> lock(gpu_mu_);
-  if (!InitVideoProcessor(static_cast<int>(src_desc.Width), static_cast<int>(src_desc.Height), dst_w, dst_h)) {
-    return false;
-  }
+  VpEntry* vp_entry = GetOrCreateVideoProcessor(src_w, src_h, dst_w, dst_h);
+  if (!vp_entry) return false;
 
   PooledNv12 slot;
-  if (!AcquireNv12Locked(dst_w, dst_h, &slot)) return false;
+  if (!AcquireNv12Locked(*vp_entry, dst_w, dst_h, &slot)) return false;
 
   D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in_desc{};
   in_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
   ComPtr<ID3D11VideoProcessorInputView> in_view;
-  if (FAILED(video_device_->CreateVideoProcessorInputView(src_nv12, vp_enum_.Get(), &in_desc, &in_view))) {
+  if (FAILED(video_device_->CreateVideoProcessorInputView(src_nv12, vp_entry->vp_enum.Get(), &in_desc, &in_view))) {
     return false;
   }
 
-  EnsureVpColorMode(VpColorMode::kNv12ToNv12);
+  EnsureVpColorMode(*vp_entry, VpColorMode::kNv12ToNv12);
 
   RECT src_rect = {crop_x, crop_y, crop_x + crop_w, crop_y + crop_h};
   RECT dst_rect = {0, 0, dst_w, dst_h};
-  video_context_->VideoProcessorSetStreamSourceRect(vp_.Get(), 0, TRUE, &src_rect);
-  video_context_->VideoProcessorSetStreamDestRect(vp_.Get(), 0, TRUE, &dst_rect);
-  video_context_->VideoProcessorSetOutputTargetRect(vp_.Get(), TRUE, &dst_rect);
+  video_context_->VideoProcessorSetStreamSourceRect(vp_entry->vp.Get(), 0, TRUE, &src_rect);
+  video_context_->VideoProcessorSetStreamDestRect(vp_entry->vp.Get(), 0, TRUE, &dst_rect);
+  video_context_->VideoProcessorSetOutputTargetRect(vp_entry->vp.Get(), TRUE, &dst_rect);
 
   D3D11_VIDEO_PROCESSOR_STREAM stream{};
   stream.Enable = TRUE;
   stream.pInputSurface = in_view.Get();
-  if (FAILED(video_context_->VideoProcessorBlt(vp_.Get(), slot.out_view.Get(), 0, 1, &stream))) {
+  if (FAILED(video_context_->VideoProcessorBlt(vp_entry->vp.Get(), slot.out_view.Get(), 0, 1, &stream))) {
     return false;
   }
   context_->Flush();
@@ -744,8 +786,12 @@ webrtc::scoped_refptr<webrtc::I420BufferInterface> D3DContext::CopyNv12ToI420(
   if (!nv12_tex || width <= 0 || height <= 0) return nullptr;
   D3D11_TEXTURE2D_DESC src_desc{};
   nv12_tex->GetDesc(&src_desc);
+  if (src_desc.Format != DXGI_FORMAT_NV12) return nullptr;
   int w = static_cast<int>(src_desc.Width);
   int h = static_cast<int>(src_desc.Height);
+  int copy_w = std::min(width, w);
+  int copy_h = std::min(height, h);
+  if (copy_w < 2 || copy_h < 2) return nullptr;
 
   std::lock_guard<std::mutex> lock(gpu_mu_);
   if (!staging_nv12_ || staging_w_ != w || staging_h_ != h) {
@@ -768,7 +814,7 @@ webrtc::scoped_refptr<webrtc::I420BufferInterface> D3DContext::CopyNv12ToI420(
   D3D11_MAPPED_SUBRESOURCE mapped{};
   if (FAILED(context_->Map(staging_nv12_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return nullptr;
 
-  auto i420 = webrtc::I420Buffer::Create(width, height);
+  auto i420 = webrtc::I420Buffer::Create(copy_w, copy_h);
   const uint8_t* y_plane = static_cast<const uint8_t*>(mapped.pData);
   const uint8_t* uv_plane = y_plane + static_cast<size_t>(mapped.RowPitch) * static_cast<size_t>(h);
   libyuv::NV12ToI420(
@@ -777,7 +823,7 @@ webrtc::scoped_refptr<webrtc::I420BufferInterface> D3DContext::CopyNv12ToI420(
       i420->MutableDataY(), i420->StrideY(),
       i420->MutableDataU(), i420->StrideU(),
       i420->MutableDataV(), i420->StrideV(),
-      width, height);
+      copy_w, copy_h);
 
   context_->Unmap(staging_nv12_.Get(), 0);
   return i420;

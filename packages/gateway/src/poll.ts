@@ -59,6 +59,7 @@ class PollSocket extends EventEmitter implements GatewaySocket {
   private seq = 0;
   private ack = 0;
   private paused = false;
+  private isAuthenticated = false;
   private closedReason?: string;
   private frames: QueuedFrame[] = [];
   // Strictly ordered request numbers prevent retransmitted POSTs from repeating actions.
@@ -90,7 +91,28 @@ class PollSocket extends EventEmitter implements GatewaySocket {
   ping(): void { if (Date.now() - this.touched < this.limits.idleMs) this.emit("pong"); }
   pause(): void { this.paused = true; }
   resume(): void { this.paused = false; }
-  authenticated(): void { this.emit("authenticated"); }
+  authenticated(): void {
+    this.isAuthenticated = true;
+    this.emit("authenticated");
+  }
+
+  private waitForAuthOrClose(disconnected: AbortSignal): Promise<void> {
+    if (this.isAuthenticated || this.readyState !== 1 || disconnected.aborted) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.off("authenticated", finish);
+        this.off("close", finish);
+        disconnected.removeEventListener("abort", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, 11_000);
+      timer.unref();
+      this.once("authenticated", finish);
+      this.once("close", finish);
+      disconnected.addEventListener("abort", finish, { once: true });
+    });
+  }
   /** Lets go of everything queued; the transport stays closed. */
   discard(): void {
     this.frames = [];
@@ -116,9 +138,31 @@ class PollSocket extends EventEmitter implements GatewaySocket {
     if (body.request > this.lastRequest) {
       this.lastRequest = body.request;
       this.lastBody = serialized;
-      for (const frame of body.frames) {
+      let dispatchedAfterAuth = false;
+      for (let i = 0; i < body.frames.length; i++) {
         if (this.readyState !== 1) break;
+        const frame = body.frames[i]!;
+        const wasAuthenticated = this.isAuthenticated;
+        const seqBefore = this.seq;
         this.emit("message", Buffer.from(frame));
+        if (wasAuthenticated && i > 0) dispatchedAfterAuth = true;
+        if (
+          !wasAuthenticated &&
+          isAuthFrame(frame) &&
+          this.readyState === 1 &&
+          !this.isAuthenticated &&
+          this.seq === seqBefore &&
+          i + 1 < body.frames.length &&
+          !isAuthFrame(body.frames[i + 1]!)
+        ) {
+          // Await async auth (`verifyToken` / `admit` / `checkMembership`) before dispatching
+          // subsequent post-auth frames in the same HTTP batch so they don't race into `4001 auth first`.
+          await this.waitForAuthOrClose(disconnected);
+        }
+      }
+      // Give fast handlers dispatched right after auth in the same batch a turn to enqueue their response.
+      if (dispatchedAfterAuth && this.readyState === 1) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
       }
     }
     if (!this.frames.length && this.readyState === 1 && body.waitMs > 0 && !disconnected.aborted) {
@@ -179,7 +223,7 @@ export class PollRelay {
     return { open: this.sessions.size, pending: this.pending.size, lingering: this.lingering.size, queuedBytes: this.budget.queued };
   }
 
-  async handle(request: IncomingMessage, response: ServerResponse, path: string): Promise<void> {
+  async handle(request: IncomingMessage, response: ServerResponse, path: string, remoteIp?: string): Promise<void> {
     const controller = new AbortController();
     response.once("close", () => controller.abort());
     let socket: PollSocket | undefined;
@@ -189,7 +233,7 @@ export class PollRelay {
       if (path === POLL_PATH) {
         // Read and bound even the opening body, so slow/oversized uploads can't accumulate unchecked.
         await readBody(request);
-        json(response, 200, this.open());
+        json(response, 200, this.open(remoteIp));
         return;
       }
       const id = path.slice(POLL_PATH.length + 1);
@@ -225,7 +269,7 @@ export class PollRelay {
     for (const [id, socket] of this.lingering) this.forget(id, socket);
   }
 
-  private open(): { id: string; token: string } {
+  private open(remoteIp?: string): { id: string; token: string } {
     if (this.sessions.size - this.pending.size >= this.limits.maxSessions) throw new PollError(503, "gateway_busy");
     if (this.pending.size >= this.limits.maxPending) {
       // Opening is cheap and authenticating isn't required to hold a slot, so refusing here would let
@@ -249,13 +293,22 @@ export class PollRelay {
         this.forget(oldestId, oldest);
       }
     });
-    this.gateway.acceptTransport(socket);
+    this.gateway.acceptTransport(socket, remoteIp);
     return { id, token: socket.token };
   }
 
   private forget(id: string, socket: PollSocket): void {
     this.lingering.delete(id);
     socket.discard();
+  }
+}
+
+function isAuthFrame(raw: string): boolean {
+  try {
+    const parsed = JSON.parse(raw) as { t?: unknown };
+    return parsed?.t === "auth";
+  } catch {
+    return false;
   }
 }
 

@@ -72,4 +72,18 @@ describe("ACP client file and terminal services", () => {
       expect(alive()).toBe(false);
     } finally { if (alive()) process.kill(pid, "SIGKILL"); }
   });
+
+  it("closes multiple terminals in parallel instead of serially blocking on each kill()", async () => {
+    const f = await setup();
+    // Spawn 4 processes that ignore SIGTERM for 250ms before exiting; serial would take >= 1000ms, parallel ~250ms.
+    const script = "process.on('SIGTERM', () => setTimeout(() => process.exit(0), 250)); setInterval(() => {}, 1000);";
+    await Promise.all(
+      Array.from({ length: 4 }, () => f.call("terminal/create", { command: process.execPath, args: ["-e", script] })),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const started = Date.now();
+    await f.service.close("one");
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeLessThan(850);
+  });
 });

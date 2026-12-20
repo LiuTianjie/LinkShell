@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -101,7 +102,7 @@ class DxgiPresenter {
   static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   void WindowThreadMain(HWND parent_hwnd, ViewerRect initial_rect, std::vector<ViewerRect> initial_holes);
   void RenderThreadMain();
-  bool CreateSwapChain(HWND hwnd, int width, int height);
+  bool CreateSwapChain(HWND hwnd, int width, int height, std::string* out_error = nullptr);
   void ReleaseSwapChainAndDComp();
   void ReleaseVideoProcessorAndViews();
   bool ResizeSwapChainIfNeeded(int width, int height);
@@ -133,7 +134,8 @@ class DxgiPresenter {
   bool is_child_window_ = true;
 
   std::mutex init_mu_;
-  HANDLE init_done_event_ = nullptr;
+  std::condition_variable init_cv_;
+  bool init_done_ = false;
   bool init_ok_ = false;
   std::string init_error_;
 
@@ -176,6 +178,7 @@ class DxgiPresenter {
 
   ComPtr<IDXGISwapChain3> swap_chain_;
   HANDLE waitable_object_ = nullptr;
+  bool waitable_consumed_ = false;
   int swap_w_ = 0;
   int swap_h_ = 0;
 

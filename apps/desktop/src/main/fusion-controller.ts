@@ -4,7 +4,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { createConnection, createServer as createNetServer, type AddressInfo, type Server as NetServer, type Socket as NetSocket } from "node:net";
 import { join } from "node:path";
 import { nativeImage, type WebContents } from "electron";
-import { fusionSlug, isFusionSlug, pickDirectFusionHost } from "./fusion-probe.js";
+import { fusionSlug, isFusionSlug, pickDirectFusionHost, sanitizeFusionPathSegment } from "./fusion-probe.js";
 import { FusionElectronHub, fusionIconFile } from "./fusion/electron-hub.js";
 import type { Runtime } from "./runtime.js";
 
@@ -163,7 +163,7 @@ export class FusionController {
       preload: this.deps.preload,
       relaunch: { executable: process.execPath, args: (bundle) => ["--fusion-connect", computerKey, "--fusion-launch", bundle] },
       ...(this.deps.windows
-        ? { shortcutDir: join(this.deps.appDataPath(), "Microsoft/Windows/Start Menu/Programs/LinkShell", name.replace(/[\\/:*?"<>|]/g, "_")) }
+        ? { shortcutDir: join(this.deps.appDataPath(), "Microsoft/Windows/Start Menu/Programs/LinkShell", sanitizeFusionPathSegment(name, slug)) }
         : {}),
       isTrusted: this.deps.isTrusted,
       log: (line) => console.log(line),
@@ -203,12 +203,13 @@ export class FusionController {
     const helper = this.deps.runtime.helper;
     if (!helper) throw new Error("融合模式需要 macOS 或 Windows 桌面版 LinkShell");
     const extra = launchBundle ? ["--launch", launchBundle] : [];
+    const safeName = sanitizeFusionPathSegment(name, "Remote");
     if (directHost) {
-      this.spawnFusionLocal(helper, ["--fusion-local", "--host", directHost, "--port", String(port), "--name", name, "--computer-key", computerKey, ...extra], token);
+      this.spawnFusionLocal(helper, ["--fusion-local", "--host", directHost, "--port", String(port), "--name", safeName, "--computer-key", computerKey, ...extra], token);
       return { mode: "direct" as const, host: directHost, port };
     }
     const tunnel = await this.ensureTunnel(computerKey);
-    this.spawnFusionLocal(helper, ["--fusion-local", "--host", "127.0.0.1", "--port", String(tunnel.localPort), "--name", name, "--computer-key", computerKey, ...extra], token);
+    this.spawnFusionLocal(helper, ["--fusion-local", "--host", "127.0.0.1", "--port", String(tunnel.localPort), "--name", safeName, "--computer-key", computerKey, ...extra], token);
     return { mode: "tunnel" as const, tunnelId: tunnel.tunnelId, port: tunnel.localPort };
   }
 
@@ -245,7 +246,7 @@ export class FusionController {
   private async readCachedState(name: string, hostSlug: string) {
     const { readdir, readFile } = await import("node:fs/promises");
     const iconDir = join(this.deps.runtime.home, "fusion-icons", hostSlug);
-    const appsDir = join(this.deps.homePath(), "Applications/LinkShell", name);
+    const appsDir = join(this.deps.homePath(), "Applications/LinkShell", sanitizeFusionPathSegment(name, hostSlug));
     const iconBundles: string[] = [];
     try {
       for (const file of await readdir(iconDir)) {
@@ -319,7 +320,7 @@ export class FusionController {
       rttMs: typeof live?.rttMs === "number" ? live.rttMs : undefined,
       hostLabel: typeof live?.hostLabel === "string" ? live.hostLabel : name,
       hostSlug,
-      appsDir: typeof live?.appsDir === "string" ? live.appsDir : (cached?.appsDir ?? join(this.deps.homePath(), "Applications/LinkShell", name)),
+      appsDir: typeof live?.appsDir === "string" ? live.appsDir : (cached?.appsDir ?? join(this.deps.homePath(), "Applications/LinkShell", sanitizeFusionPathSegment(name, hostSlug))),
       statusText: typeof live?.statusText === "string" ? live.statusText : undefined,
       activeBundles: Array.isArray(live?.activeBundles) ? live.activeBundles : [],
       windowCounts: live?.windowCounts && typeof live.windowCounts === "object" ? live.windowCounts : {},

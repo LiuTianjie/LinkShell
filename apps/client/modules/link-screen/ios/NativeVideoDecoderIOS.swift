@@ -141,23 +141,31 @@ final class NativeVideoDecoderIOS {
 
     if session == nil {
       guard hasKey else { return .error }
-    } else if !hasKey && !isLtrRefresh {
+    } else if !hasKey {
       if needsKey {
-        return recoveryRequiresTrueKey ? .error : .discontinuity
-      }
-      // Avoid feeding orphaned deltas across missing predecessors into AppleAVD, which would
-      // lock the slice parser until an IDR and break non-IDR LTR-refresh recovery.
-      if let lastId = lastDecodedFrameId {
-        if let refFrameId, refFrameId > 0 {
-          if refFrameId != lastId {
+        // When a previous decode error or parameter-set mismatch demands a true IDR, reject even
+        // non-IDR LTR refresh frames so damaged DPB state cannot cascade.
+        if recoveryRequiresTrueKey {
+          return .error
+        }
+        if !isLtrRefresh {
+          return .discontinuity
+        }
+      } else if !isLtrRefresh {
+        // Avoid feeding orphaned deltas across missing predecessors into AppleAVD, which would
+        // lock the slice parser until an IDR and break non-IDR LTR-refresh recovery.
+        if let lastId = lastDecodedFrameId {
+          if let refFrameId, refFrameId > 0 {
+            if refFrameId != lastId {
+              needsKey = true
+              recoveryRequiresTrueKey = false
+              return .discontinuity
+            }
+          } else if let frameId, frameId > 0, frameId != lastId &+ 1 {
             needsKey = true
             recoveryRequiresTrueKey = false
             return .discontinuity
           }
-        } else if let frameId, frameId > 0, frameId != lastId &+ 1 {
-          needsKey = true
-          recoveryRequiresTrueKey = false
-          return .discontinuity
         }
       }
     }

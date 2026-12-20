@@ -16,6 +16,7 @@ final class ScreenConnection {
   var onMicStatus: (([String: Any]) -> Void)?
   var onMicLevel: ((Double) -> Void)?
   var onMicPermissionDenied: (() -> Void)?
+  var onMicDisabled: (() -> Void)?
   var onPathChanged: ((NativeScreenPath, Bool) -> Void)?
 
   private let audioPlayer: ScreenAudioPlayer
@@ -254,6 +255,7 @@ final class ScreenConnection {
         self.micTalking = false
         self.audioPlayer.setMic(enabled: false, mode: self.micMode, talking: false)
         if self.ready { self.signal(["t": "mic", "enabled": false, "autoSwitch": self.micAutoSwitch]) }
+        self.onMicDisabled?()
       }
       if !active {
         self.trusted = false
@@ -335,6 +337,14 @@ final class ScreenConnection {
     queue.async {
       guard !self.closed, self.ready, self.session.active else { return }
       guard let kind = message["t"] as? String, kind == "clipboard.read" || kind == "clipboard.write" else { return }
+      self.signal(message)
+    }
+  }
+
+  func privacy(_ message: [String: Any]) {
+    queue.async {
+      guard !self.closed, self.ready, self.session.active else { return }
+      guard message["t"] as? String == "screen.privacy" else { return }
       self.signal(message)
     }
   }

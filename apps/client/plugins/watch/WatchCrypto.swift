@@ -3,7 +3,11 @@ import CryptoKit
 
 struct WatchLinkError: LocalizedError {
   let message: String
-  init(_ message: String) { self.message = message }
+  let code: String?
+  init(_ message: String, code: String? = nil) {
+    self.message = message
+    self.code = code
+  }
   var errorDescription: String? { message }
 }
 

@@ -131,7 +131,14 @@ final class ScreenMatch {
     descriptor.vendorID = FusionProtocol.virtualDisplayVendor
     descriptor.productID = product
     descriptor.serialNum = 200 + serial
-    descriptor.terminationHandler = { _, _ in log("the matched display was ended by the system") }
+    final class MatchRef { weak var value: ScreenMatch? }
+    let matchRef = MatchRef()
+    descriptor.terminationHandler = { _, _ in
+      log("the matched display was ended by the system")
+      DispatchQueue.main.async {
+        matchRef.value?.end()
+      }
+    }
     guard let display = CGVirtualDisplay(descriptor: descriptor) else {
       log("the viewer's resolution is not matched: no virtual display could be made")
       return ready(nil)
@@ -145,13 +152,20 @@ final class ScreenMatch {
       return ready(nil)
     }
     let match = ScreenMatch(physical: physical, size: size, refreshRate: Int(clampedHz.rounded()), display: display, log: log)
+    matchRef.value = match
     current = match
     made = true
+    var answered = false
+    let answer: (ScreenMatch?) -> Void = { result in
+      guard !answered else { return }
+      answered = true
+      ready(result)
+    }
     // Not answered before the display has left the list: until then the watched display, on a Mac
     // with no screen, has not come back, and a capture of the one that was there finds nothing.
     let failed = {
       match.end()
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { ready(nil) }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { answer(nil) }
     }
     let settled = {
       // Wait briefly once virtual display bounds are populated so WindowServer completes layout
@@ -160,7 +174,7 @@ final class ScreenMatch {
         let b = CGDisplayBounds(display.displayID)
         return b.width > 1 && b.height > 1
       }, tries: 20) { _ in
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { match.ended ? ready(nil) : ready(match) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { match.ended ? answer(nil) : answer(match) }
       }
     }
     let gone = { !online().contains(physical) }
@@ -182,8 +196,10 @@ final class ScreenMatch {
           settled()
         }
       }
-      // A built-in screen never disappears when a virtual display is added; skip the headless stand-in wait.
-      if builtin {
+      // Check `gone()` first even on built-in panels (e.g. clamshell close) before fast-pathing.
+      if gone() {
+        proceed(true)
+      } else if builtin {
         proceed(false)
       } else {
         // With no screen attached, the display being watched was the system's stand-in, and it goes

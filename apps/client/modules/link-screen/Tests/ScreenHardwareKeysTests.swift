@@ -12,6 +12,7 @@ final class ScreenHardwareKeysTests: XCTestCase {
     XCTAssertEqual(ScreenHardwareKeys.w3cCode(forUsage: 0x2A), "Backspace")
     XCTAssertEqual(ScreenHardwareKeys.w3cCode(forUsage: 0x2B), "Tab")
     XCTAssertEqual(ScreenHardwareKeys.w3cCode(forUsage: 0x2C), "Space")
+    XCTAssertEqual(ScreenHardwareKeys.w3cCode(forUsage: 0x39), "CapsLock")
     XCTAssertEqual(ScreenHardwareKeys.w3cCode(forUsage: 0x50), "ArrowLeft")
     XCTAssertEqual(ScreenHardwareKeys.w3cCode(forUsage: 0x52), "ArrowUp")
     XCTAssertEqual(ScreenHardwareKeys.w3cCode(forUsage: 0xE3), "MetaLeft")

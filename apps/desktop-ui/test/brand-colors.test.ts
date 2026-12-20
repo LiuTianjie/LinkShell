@@ -135,3 +135,42 @@ describe("apps/client with-live-activity.js ActivityPalette", () => {
     expect(`${channel("red")}${channel("green")}${channel("blue")}`).toBe(dark(token));
   });
 });
+
+describe("apps/desktop-ui CSS tokens and system/remote parity", () => {
+  const tokensCss = read("apps/desktop-ui/src/styles/tokens.css");
+  const systemCss = read("apps/desktop-ui/src/styles/system.css");
+  const remoteCss = read("apps/desktop-ui/src/styles/remote.css");
+  const shellCss = read("apps/desktop-ui/src/styles/shell.css");
+
+  const tokenVars: [string, Token][] = [
+    ["--ls-accent", "accent"],
+    ["--ls-accent-fill", "accentFill"],
+    ["--ls-accent-hover", "accentHover"],
+    ["--ls-waiting", "waiting"],
+    ["--ls-waiting-fill", "waitingFill"],
+    ["--ls-ok", "ok"],
+    ["--ls-danger", "danger"],
+  ];
+
+  it.each(tokenVars)("tokens.css %s matches brand-colors.json %s", (cssVar, token) => {
+    const line = declaration(tokensCss, new RegExp(`${cssVar}:\\s*light-dark\\(`), cssVar);
+    const values = [...line.matchAll(/#([0-9a-f]{6})\b/gi)].map((match) =>
+      match[1]!.toLowerCase(),
+    );
+    expect(values).toEqual([light(token), dark(token)]);
+  });
+
+  it("system.css and remote.css use canonical --ls-ok / --ls-danger instead of hardcoded Primer hexes", () => {
+    const primerHexes = /#(?:1a7f37|3fb950|cf222e|f85149)\b/i;
+    expect(systemCss).not.toMatch(primerHexes);
+    expect(remoteCss).not.toMatch(primerHexes);
+    expect(systemCss).toContain("var(--ls-ok)");
+    expect(systemCss).toContain("var(--ls-danger)");
+    expect(remoteCss).toContain("var(--ls-ok)");
+  });
+
+  it("shell.css targets active sidebar section via semantic data-section instead of English aria-label", () => {
+    expect(shellCss).not.toContain('[aria-label="Active"]');
+    expect(shellCss).toContain('.sidebar-section[data-section="active"]');
+  });
+});

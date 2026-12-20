@@ -183,6 +183,17 @@ export function extractHomeArg(commandLine: string): string | undefined {
 }
 
 /**
+ * Extracts `--parent-pid <pid>` or `--parent-pid=<pid>` from a helper command line
+ * (used by Windows `LinkShell.Viewer.exe` spawned by the Electron main process).
+ */
+export function extractParentPidArg(commandLine: string): number | undefined {
+  const match = /(?:^|\s)--parent-pid(?:=|\s+)["']?(\d+)["']?(?=$|\s)/.exec(commandLine);
+  if (!match?.[1]) return undefined;
+  const parentPid = Number(match[1]);
+  return Number.isSafeInteger(parentPid) && parentPid > 0 ? parentPid : undefined;
+}
+
+/**
  * Extracts the owning desktop app PID embedded in a macOS menubar helper socket path:
  * `.../linkshell-menubar-<ownerPid>-<hex>.sock`.
  * Because macOS launches the menubar helper via `/usr/bin/open -n`, its `ppid` becomes `1` (launchd)
@@ -478,10 +489,16 @@ export function classifyProcesses(entries: readonly RawProcessEntry[], options: 
     const menubarOwnerPid = kind === "menubar" ? extractMenubarOwnerPid(entry.commandLine) : undefined;
     const isSameInstanceSidecar =
       kind === "sidecar" && entry.ppid > 1 && (ancestors.has(entry.ppid) || excluded.has(entry.ppid));
+    const viewerOwnerPid = kind === "windows-viewer" ? extractParentPidArg(entry.commandLine) : undefined;
+    const isSameInstanceWindowsViewer =
+      kind === "windows-viewer" &&
+      ((entry.ppid > 1 && (ancestors.has(entry.ppid) || excluded.has(entry.ppid))) ||
+        (viewerOwnerPid !== undefined && (ancestors.has(viewerOwnerPid) || excluded.has(viewerOwnerPid))));
     const protectedSelfOrAncestor =
       ancestors.has(entry.pid) ||
       excluded.has(entry.pid) ||
       isSameInstanceSidecar ||
+      isSameInstanceWindowsViewer ||
       (menubarOwnerPid !== undefined && (ancestors.has(menubarOwnerPid) || excluded.has(menubarOwnerPid)));
 
     classified.push({

@@ -37,13 +37,22 @@ final class Service {
     watch = Watch(link: link) { [unowned self] in Array(controls.values) }
     link.read(each: { [unowned self] command in handle(command) }, end: { [unowned self] in
       // The host went: nothing stays pressed, the keyboard is the user's own again, and the app
-      // goes too. Its captures and encoders end with it.
+      // goes too. Synchronously drain session input queues and close active streams before exit(0)
+      // so held keys/buttons and ScreenMatch/SCStream resources are always torn down cleanly.
       for control in controls.values { control.releaseAll() }
-      session?.close()
-      nativeSession?.close()
+      controls.removeAll()
+      session?.onClose = nil
+      session?.close(drainInput: true)
+      session = nil
+      nativeSession?.onClose = nil
+      nativeSession?.close(drainInput: true)
+      nativeSession = nil
+      for stream in streams.values { stream.close() }
+      streams.removeAll()
       VirtualMicManager.shared.restoreDefaultInputIfNeeded()
       mediaLab?.run.close()
       for preview in previews.values { preview.close() }
+      previews.removeAll()
       ScreenPrivacy.shared.viewerDisconnected(remainingViewers: 0)
       InputSource.restoreNow()
       watch?.cancel()
@@ -197,17 +206,32 @@ final class Service {
       ScreenPrivacy.shared.viewerDisconnected(remainingViewers: activeViewers)
     case "rtc.open":
       // One viewer of the video track at a time: the latest wins.
+      // Clear `onClose` on replaced sessions so switching/fallback doesn't trip `viewerDisconnected(0)`.
+      nativeSession?.onClose = nil
       nativeSession?.close()
       nativeSession = nil
+      session?.onClose = nil
       session?.close()
       let opened = ScreenSession(request: ScreenRequest(viewer: id, command), options: options, link: link)
+      opened.onClose = { [weak self] ended in
+        guard let self, self.session === ended else { return }
+        self.session = nil
+        ScreenPrivacy.shared.viewerDisconnected(remainingViewers: self.activeViewers)
+      }
       session = opened
       opened.start()
     case "native.open":
+      session?.onClose = nil
       session?.close()
       session = nil
+      nativeSession?.onClose = nil
       nativeSession?.close()
       let opened = NativeScreenSender(viewer: id, command: command, link: link)
+      opened.onClose = { [weak self] ended in
+        guard let self, self.nativeSession === ended else { return }
+        self.nativeSession = nil
+        ScreenPrivacy.shared.viewerDisconnected(remainingViewers: self.activeViewers)
+      }
       nativeSession = opened
       opened.start()
     case "native.answer":
@@ -229,8 +253,11 @@ final class Service {
         watchedNative(by: id)?.setMic(number.boolValue, autoSwitch: autoSwitch)
       }
     case "native.close":
-      watchedNative(by: id)?.close()
-      if nativeSession?.viewer == id { nativeSession = nil }
+      if let current = watchedNative(by: id) {
+        current.onClose = nil
+        nativeSession = nil
+        current.close()
+      }
       ScreenPrivacy.shared.viewerDisconnected(remainingViewers: activeViewers)
     case "rtc.answer":
       if let sdp = command["sdp"] as? String { watched(by: id)?.answer(sdp) }
@@ -255,8 +282,11 @@ final class Service {
         }
       }
     case "rtc.close":
-      watched(by: id)?.close()
-      if session?.viewer == id { session = nil }
+      if let current = watched(by: id) {
+        current.onClose = nil
+        session = nil
+        current.close()
+      }
       ScreenPrivacy.shared.viewerDisconnected(remainingViewers: activeViewers)
     case "rtc.loopback.send":
       guard let events = command["events"] as? [Any], let channel = command["channel"] as? String else { return }

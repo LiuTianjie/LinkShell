@@ -44,7 +44,7 @@ export class LanE2eeSocket implements SocketLike {
     timeoutMs = 3500,
   ) {
     if (idOf(machine.signKey) !== machine.id) {
-      queueMicrotask(() => this.fail("bad_identity"));
+      queueMicrotask(() => this.fail("bad_identity", "bad_identity"));
       return;
     }
     const opening = openTunnel(device, machine, this.ch);
@@ -104,7 +104,7 @@ export class LanE2eeSocket implements SocketLike {
           this.fail("lan_decrypt_failed");
         }
       } else if (frame.k === "refuse") {
-        this.fail(frame.message || frame.code);
+        this.fail(frame.message || frame.code, frame.code);
       } else if (frame.k === "close") {
         this.finish(1000, frame.reason ?? "closed");
       }
@@ -143,9 +143,9 @@ export class LanE2eeSocket implements SocketLike {
     this.finish(1000, "closed");
   }
 
-  private fail(message: string): void {
+  private fail(message: string, code?: string): void {
     if (this.readyState === CLOSED) return;
-    this.onerror?.({ message });
+    this.onerror?.(code ? { message, code } : { message });
     this.finish(4000, message);
   }
 
@@ -185,7 +185,8 @@ export class HybridLanGatewaySocket implements SocketLike {
   private lanDone = false;
   private gatewayDone = false;
   private gatewayStarted = false;
-  private lastError?: unknown;
+  private gatewayError?: unknown;
+  private lanError?: unknown;
 
   constructor(options: {
     openLan: () => SocketLike;
@@ -224,15 +225,40 @@ export class HybridLanGatewaySocket implements SocketLike {
       }
     };
 
+    const protocolRefusalCode = (err: unknown): boolean => {
+      if (!err || typeof err !== "object") return false;
+      const code = (err as { code?: unknown }).code;
+      return (
+        typeof code === "string" &&
+        ["not_paired", "bad_identity", "not_allowed", "accounts_disabled", "not_admitted"].includes(code)
+      );
+    };
+
+    const preferredError = (): unknown => {
+      // Gateway protocol errors (e.g. not_paired, not_allowed, offline) always take priority over
+      // LAN transport errors (e.g. ECONNREFUSED, lan_timeout) unless LAN itself reported a protocol refusal.
+      if (this.gatewayError !== undefined) {
+        if (protocolRefusalCode(this.gatewayError) || !protocolRefusalCode(this.lanError)) {
+          return this.gatewayError;
+        }
+      }
+      return this.lanError ?? this.gatewayError;
+    };
+
     const failIfAllExhausted = (fallbackReason: string) => {
       if (this.winner || this.readyState === CLOSED) return;
       if (!this.lanDone || !this.gatewayDone) return;
       clearTimers();
       this.readyState = CLOSED;
-      if (this.lastError !== undefined) {
-        this.onerror?.(this.lastError);
+      const chosen = preferredError();
+      if (chosen !== undefined) {
+        this.onerror?.(chosen);
       }
-      this.onclose?.({ code: 4000, reason: fallbackReason });
+      const chosenMessage =
+        chosen && typeof chosen === "object" && "message" in chosen && typeof (chosen as { message?: unknown }).message === "string"
+          ? (chosen as { message: string }).message
+          : fallbackReason;
+      this.onclose?.({ code: 4000, reason: chosenMessage });
     };
 
     const electWinner = (mode: ActiveTransportMode, sock: SocketLike, ev: unknown) => {
@@ -265,7 +291,7 @@ export class HybridLanGatewaySocket implements SocketLike {
         gw = options.openGateway();
       } catch (error) {
         this.gatewayDone = true;
-        this.lastError = error;
+        this.gatewayError = error;
         failIfAllExhausted("gateway_fallback_failed");
         return;
       }
@@ -283,7 +309,7 @@ export class HybridLanGatewaySocket implements SocketLike {
           return;
         }
         if (this.winner || this.readyState === CLOSED) return;
-        this.lastError = ev;
+        this.gatewayError = ev;
         if (!this.gatewayDone) {
           this.gatewayDone = true;
           this.gatewaySocket = undefined;
@@ -329,7 +355,7 @@ export class HybridLanGatewaySocket implements SocketLike {
       lan = options.openLan();
     } catch (error) {
       this.lanDone = true;
-      this.lastError = error;
+      this.lanError = error;
       startGateway();
       return;
     }
@@ -359,7 +385,7 @@ export class HybridLanGatewaySocket implements SocketLike {
         return;
       }
       if (this.winner || this.readyState === CLOSED) return;
-      this.lastError = ev;
+      this.lanError = ev;
       if (!this.lanDone) {
         abortPendingLan();
       }

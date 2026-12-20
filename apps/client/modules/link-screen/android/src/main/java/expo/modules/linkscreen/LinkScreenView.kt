@@ -24,6 +24,7 @@ import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.viewevent.EventDispatcher
 import expo.modules.kotlin.views.ExpoView
 import org.json.JSONObject
+import java.security.SecureRandom
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -67,10 +68,14 @@ class LinkScreenView(
   private var applicationActive: Boolean = true
   private var paused: Boolean = false
   private var deferredFailure: String? = null
+  private var capabilitiesReceived: Boolean = false
+  private var connectedRate: Int = 0
   private var supportsConfiguration: Boolean = false
   private var supportsPause: Boolean = false
   private var controlsReady: Boolean = false
   private val pendingMessages = ArrayList<JSONObject>()
+  private var pendingCursorMessage: JSONObject? = null
+  private var pendingMicOffSync: Boolean = false
   private var latestStats: JSONObject? = null
   private var disposed: Boolean = false
 
@@ -85,6 +90,8 @@ class LinkScreenView(
 
   private var attachedWebView: WebView? = null
   private var documentStartScript: ScriptHandler? = null
+  private var usedWebMessageListener: Boolean = false
+  private var fallbackBridgeToken: String? = null
   private var reloadedForBridge: Boolean = false
   private var attachStartMs: Long = 0L
   private var attachRunnable: Runnable? = null
@@ -98,11 +105,12 @@ class LinkScreenView(
     val viewportH: Double? = null,
   )
 
-  private inner class AndroidScreenBridge {
+  private inner class AndroidScreenBridge(private val expectedToken: String) {
     @JavascriptInterface
-    fun postMessage(rawJson: String) {
+    fun postMessage(token: String?, rawJson: String?) {
+      if (token != expectedToken || rawJson.isNullOrEmpty()) return
       mainHandler.post {
-        if (disposed) return@post
+        if (disposed || fallbackBridgeToken != expectedToken) return@post
         val webView = attachedWebView ?: return@post
         if (!isExpectedOrigin(webView.url)) return@post
         val message = runCatching { JSONObject(rawJson) }.getOrNull() ?: return@post
@@ -126,6 +134,8 @@ class LinkScreenView(
     expectedPort = parseExpectedLoopbackPort(value)
     controlsReady = false
     pendingMessages.clear()
+    pendingCursorMessage = null
+    pendingMicOffSync = false
     latestStats = null
     pictureRectCss = null
     audioAvailable = false
@@ -168,7 +178,11 @@ class LinkScreenView(
   fun setMicEnabled(value: Boolean) {
     if (micEnabled == value) return
     micEnabled = value
-    if (!value) lastEmittedMicLevel = null
+    if (value) {
+      pendingMicOffSync = false
+    } else {
+      lastEmittedMicLevel = null
+    }
     syncMicToConnection()
   }
 
@@ -199,6 +213,35 @@ class LinkScreenView(
 
   private fun syncMicToConnection() {
     connection?.setMic(micEnabled, micMode, micTalking, micAutoSwitch)
+  }
+
+  private fun handleNativeMicDisabled() {
+    val wasEnabled = micEnabled || micTalking || lastEmittedMicLevel != null
+    micEnabled = false
+    micTalking = false
+    lastEmittedMicLevel = null
+    if (!wasEnabled) return
+    if (controlsReady) {
+      pendingMicOffSync = false
+      syncMicDisabledToControls()
+    } else {
+      pendingMicOffSync = true
+    }
+    val payload = HashMap<String, Any>()
+    payload["state"] = if (reportedPictureWidth > 0 && reportedPictureHeight > 0) "ready" else "receiving"
+    payload["micEnabled"] = false
+    payload["micLevel"] = 0.0
+    micStatusMap?.let { payload["micStatus"] = it }
+    onState(payload)
+  }
+
+  private fun syncMicDisabledToControls() {
+    val webView = attachedWebView ?: return
+    if (!isExpectedOrigin(webView.url)) return
+    val autoLiteral = if (micAutoSwitch) "true" else "false"
+    val script =
+      "(function(){try{if(typeof window.linkshellMicState==='function'){window.linkshellMicState({active:false,autoSwitch:$autoLiteral,notify:false});}if(window.ReactNativeWebView&&typeof window.ReactNativeWebView.postMessage==='function'){window.ReactNativeWebView.postMessage(JSON.stringify({type:'micState',enabled:false}));}}catch(e){}})();"
+    webView.evaluateJavascript(script, null)
   }
 
   private fun jsonToMap(obj: JSONObject): Map<String, Any> {
@@ -243,6 +286,9 @@ class LinkScreenView(
   }
 
   private fun pauseSession(disconnectIfUnsupported: Boolean, hideSurface: Boolean) {
+    if (micEnabled || micTalking) {
+      handleNativeMicDisabled()
+    }
     if (disconnectIfUnsupported && !supportsPause) {
       disconnect()
       return
@@ -280,6 +326,9 @@ class LinkScreenView(
       if (!paused) return
       paused = false
       existing.setActive(true)
+      if (micEnabled) {
+        syncMicToConnection()
+      }
       if (supportsPause) {
         controlsSession(JSONObject().put("active", true).put("maxFps", receiverRate()))
       }
@@ -496,12 +545,19 @@ class LinkScreenView(
   }
 
   private fun updateReceiverRate() {
-    if (connection == null || !supportsConfiguration) {
-      disconnect()
-      connect()
+    if (connection == null) return
+    // Wait for capability negotiation before deciding whether rate changes need a reconnect.
+    if (!capabilitiesReceived) return
+    val desiredRate = receiverRate()
+    if (!supportsConfiguration) {
+      if (desiredRate != connectedRate) {
+        disconnect()
+        connect()
+      }
       return
     }
-    controlsSession(JSONObject().put("maxFps", receiverRate()))
+    connectedRate = desiredRate
+    controlsSession(JSONObject().put("maxFps", desiredRate))
   }
 
   private fun receiverRate(): Int {
@@ -544,6 +600,8 @@ class LinkScreenView(
     reportedPictureHeight = 0
 
     val rate = receiverRate()
+    connectedRate = rate
+    capabilitiesReceived = false
     val conn = ScreenConnectionAndroid.create(
       context = context,
       url = url,
@@ -675,6 +733,13 @@ class LinkScreenView(
       }
     }
 
+    conn.onMicDisabled = {
+      mainHandler.post {
+        if (disposed || connection !== conn) return@post
+        handleNativeMicDisabled()
+      }
+    }
+
     conn.onFailure = { message ->
       mainHandler.post {
         if (disposed || connection !== conn) return@post
@@ -697,13 +762,39 @@ class LinkScreenView(
         if (disposed || connection !== conn) return@post
         val sess = message.optJSONObject("session")
         if (sess != null && sess.optString("t") == "capabilities" && sess.optInt("version", -1) == 1) {
+          capabilitiesReceived = true
           supportsConfiguration = sess.optBoolean("configure", false)
           supportsPause = supportsConfiguration && sess.optBoolean("pause", false)
+          val desiredRate = receiverRate()
+          if (desiredRate != connectedRate) {
+            if (supportsConfiguration) {
+              connectedRate = desiredRate
+              if (controlsReady) {
+                controlsSession(JSONObject().put("maxFps", desiredRate))
+              }
+            } else {
+              disconnect()
+              connect()
+              return@post
+            }
+          }
         }
         if (controlsReady) {
           controlsCall("message", message)
-        } else if (pendingMessages.size < 128) {
-          pendingMessages.add(message)
+        } else if (message.optString("t") == "cursor") {
+          // Keep only the latest cursor sample so 120Hz cursor updates never evict critical
+          // session/control/mic/privacy messages before WebView readiness.
+          pendingCursorMessage = message
+        } else {
+          if (pendingMessages.size >= 128) {
+            val dropIdx = pendingMessages.indexOfFirst {
+              !it.has("session") && !it.has("control") && !it.has("mic") && !it.has("privacy")
+            }
+            if (dropIdx >= 0) pendingMessages.removeAt(dropIdx)
+          }
+          if (pendingMessages.size < 128) {
+            pendingMessages.add(message)
+          }
         }
       }
     }
@@ -756,6 +847,8 @@ class LinkScreenView(
     connection?.detachSurface()
     connection?.stop()
     connection = null
+    capabilitiesReceived = false
+    connectedRate = 0
     supportsConfiguration = false
     supportsPause = false
     audioAvailable = false
@@ -770,6 +863,8 @@ class LinkScreenView(
     reportedPictureWidth = 0
     reportedPictureHeight = 0
     pendingMessages.clear()
+    pendingCursorMessage = null
+    pendingMicOffSync = false
     latestStats = null
     rendererContainer.removeAllViews()
     surfaceView = null
@@ -791,6 +886,14 @@ class LinkScreenView(
           val buffered = ArrayList(pendingMessages)
           pendingMessages.clear()
           for (item in buffered) controlsCall("message", item)
+          pendingCursorMessage?.let { cursorMsg ->
+            pendingCursorMessage = null
+            controlsCall("message", cursorMsg)
+          }
+          if (pendingMicOffSync) {
+            pendingMicOffSync = false
+            syncMicDisabledToControls()
+          }
           if (reportedPictureWidth > 0 && reportedPictureHeight > 0) {
             controlsCall("picture", JSONObject().put("width", reportedPictureWidth).put("height", reportedPictureHeight))
           }
@@ -858,17 +961,43 @@ class LinkScreenView(
 
   private fun attachControls() {
     if (disposed) return
+    val expectedOrigin = expectedOriginString()
     val webView = findWebView(this)
-    if (webView != null) {
+    if (webView != null && expectedOrigin != null) {
       if (attachedWebView !== webView) {
         detachControls()
         attachedWebView = webView
         webView.setBackgroundColor(Color.TRANSPARENT)
         webView.settings.javaScriptEnabled = true
-        webView.addJavascriptInterface(AndroidScreenBridge(), BRIDGE_NAME)
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+        val allowedOrigins = setOf(expectedOrigin)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
           runCatching {
-            documentStartScript = WebViewCompat.addDocumentStartJavaScript(webView, SHIM_SCRIPT, setOf("*"))
+            WebViewCompat.addWebMessageListener(
+              webView,
+              BRIDGE_NAME,
+              allowedOrigins,
+            ) { view, message, sourceOrigin, isMainFrame, _ ->
+              if (disposed || attachedWebView !== view || !isMainFrame) return@addWebMessageListener
+              if (!isExpectedOriginUri(sourceOrigin)) return@addWebMessageListener
+              val rawJson = message.data ?: return@addWebMessageListener
+              val parsed = runCatching { JSONObject(rawJson) }.getOrNull() ?: return@addWebMessageListener
+              handleControlMessage(parsed)
+            }
+            usedWebMessageListener = true
+          }
+        }
+        if (!usedWebMessageListener) {
+          val token = generateBridgeToken()
+          fallbackBridgeToken = token
+          webView.addJavascriptInterface(AndroidScreenBridge(token), BRIDGE_NAME)
+        }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+          val shim = buildShimScript(
+            token = if (usedWebMessageListener) null else fallbackBridgeToken,
+            expectedOrigin = expectedOrigin,
+          )
+          runCatching {
+            documentStartScript = WebViewCompat.addDocumentStartJavaScript(webView, shim, allowedOrigins)
           }
         }
       }
@@ -898,8 +1027,13 @@ class LinkScreenView(
   }
 
   private fun ensureBridgeActiveInPage(webView: WebView) {
+    val expectedOrigin = expectedOriginString() ?: return
     if (!isExpectedOrigin(webView.url)) return
-    webView.evaluateJavascript(ENSURE_SHIM_SCRIPT) { result ->
+    val ensureScript = buildEnsureShimScript(
+      token = if (usedWebMessageListener) null else fallbackBridgeToken,
+      expectedOrigin = expectedOrigin,
+    )
+    webView.evaluateJavascript(ensureScript) { result ->
       if (disposed || attachedWebView !== webView) return@evaluateJavascript
       val status = result?.trim('"')
       if (status == "need-reload" && !reloadedForBridge && isExpectedOrigin(webView.url)) {
@@ -913,8 +1047,17 @@ class LinkScreenView(
     cancelAttachPolling()
     runCatching { documentStartScript?.remove() }
     documentStartScript = null
+    val hadWebMessageListener = usedWebMessageListener
+    val hadFallbackBridge = fallbackBridgeToken != null
+    usedWebMessageListener = false
+    fallbackBridgeToken = null
     attachedWebView?.let { wv ->
-      runCatching { wv.removeJavascriptInterface(BRIDGE_NAME) }
+      if (hadWebMessageListener && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+        runCatching { WebViewCompat.removeWebMessageListener(wv, BRIDGE_NAME) }
+      }
+      if (hadFallbackBridge) {
+        runCatching { wv.removeJavascriptInterface(BRIDGE_NAME) }
+      }
     }
     attachedWebView = null
   }
@@ -941,10 +1084,18 @@ class LinkScreenView(
     webView.evaluateJavascript(script, null)
   }
 
+  private fun expectedOriginString(): String? =
+    if (expectedPort > 0) "http://127.0.0.1:$expectedPort" else null
+
+  private fun isExpectedOriginUri(uri: Uri?): Boolean {
+    if (expectedPort <= 0 || uri == null) return false
+    return uri.scheme == "http" && uri.host == "127.0.0.1" && uri.port == expectedPort
+  }
+
   private fun isExpectedOrigin(candidateUrl: String?): Boolean {
     if (expectedPort <= 0 || candidateUrl.isNullOrEmpty()) return false
     val uri = runCatching { Uri.parse(candidateUrl) }.getOrNull() ?: return false
-    return uri.scheme == "http" && uri.host == "127.0.0.1" && uri.port == expectedPort
+    return isExpectedOriginUri(uri)
   }
 
   private fun parseExpectedLoopbackPort(value: String): Int {
@@ -992,61 +1143,97 @@ class LinkScreenView(
       "releaseAll",
     )
 
-    private const val SHIM_SCRIPT = """
-      (function() {
-        try {
-          if (!window.linkshellAndroidScreen) return;
-          if (!window.__linkshellChrome || typeof window.__linkshellChrome !== 'object') {
-            window.__linkshellChrome = {};
-          }
-          window.__linkshellChrome.nativePicture = true;
-          window.__linkshellChrome.nativeLoading = true;
-          if (!window.webkit) window.webkit = {};
-          if (!window.webkit.messageHandlers) window.webkit.messageHandlers = {};
-          if (!window.webkit.messageHandlers.linkshellScreen) {
-            window.webkit.messageHandlers.linkshellScreen = {
-              postMessage: function(msg) {
-                window.linkshellAndroidScreen.postMessage(JSON.stringify(msg));
-              }
-            };
-          }
-          window.__linkshellScreenAndroidReady = true;
-        } catch (e) {}
-      })();
-    """
+    private val bridgeRandom = SecureRandom()
 
-    private const val ENSURE_SHIM_SCRIPT = """
-      (function() {
-        try {
-          if (!window.linkshellAndroidScreen) return 'need-reload';
-          if (
-            window.__linkshellScreenAndroidReady &&
-            window.webkit &&
-            window.webkit.messageHandlers &&
-            window.webkit.messageHandlers.linkshellScreen &&
-            window.linkshellNative
-          ) {
-            return 'ready';
+    private fun generateBridgeToken(): String {
+      val bytes = ByteArray(16)
+      bridgeRandom.nextBytes(bytes)
+      val sb = StringBuilder(32)
+      for (b in bytes) {
+        val v = b.toInt() and 0xFF
+        sb.append("0123456789abcdef"[v ushr 4])
+        sb.append("0123456789abcdef"[v and 0x0F])
+      }
+      return sb.toString()
+    }
+
+    private fun buildShimScript(token: String?, expectedOrigin: String): String {
+      val originLiteral = JSONObject.quote(expectedOrigin)
+      val postExpr = if (token != null) {
+        val tokenLiteral = JSONObject.quote(token)
+        "window.linkshellAndroidScreen.postMessage($tokenLiteral, JSON.stringify(msg));"
+      } else {
+        "window.linkshellAndroidScreen.postMessage(JSON.stringify(msg));"
+      }
+      return """
+        (function() {
+          try {
+            if (window !== window.top) return;
+            if (window.location && window.location.origin !== $originLiteral) return;
+            if (!window.linkshellAndroidScreen) return;
+            if (!window.__linkshellChrome || typeof window.__linkshellChrome !== 'object') {
+              window.__linkshellChrome = {};
+            }
+            window.__linkshellChrome.nativePicture = true;
+            window.__linkshellChrome.nativeLoading = true;
+            if (!window.webkit) window.webkit = {};
+            if (!window.webkit.messageHandlers) window.webkit.messageHandlers = {};
+            if (!window.webkit.messageHandlers.linkshellScreen) {
+              window.webkit.messageHandlers.linkshellScreen = {
+                postMessage: function(msg) {
+                  $postExpr
+                }
+              };
+            }
+            window.__linkshellScreenAndroidReady = true;
+          } catch (e) {}
+        })();
+      """.trimIndent()
+    }
+
+    private fun buildEnsureShimScript(token: String?, expectedOrigin: String): String {
+      val originLiteral = JSONObject.quote(expectedOrigin)
+      val postExpr = if (token != null) {
+        val tokenLiteral = JSONObject.quote(token)
+        "window.linkshellAndroidScreen.postMessage($tokenLiteral, JSON.stringify(msg));"
+      } else {
+        "window.linkshellAndroidScreen.postMessage(JSON.stringify(msg));"
+      }
+      return """
+        (function() {
+          try {
+            if (window !== window.top) return 'ignored';
+            if (window.location && window.location.origin !== $originLiteral) return 'ignored';
+            if (!window.linkshellAndroidScreen) return 'need-reload';
+            if (
+              window.__linkshellScreenAndroidReady &&
+              window.webkit &&
+              window.webkit.messageHandlers &&
+              window.webkit.messageHandlers.linkshellScreen &&
+              window.linkshellNative
+            ) {
+              return 'ready';
+            }
+            if (!window.__linkshellChrome || typeof window.__linkshellChrome !== 'object') {
+              window.__linkshellChrome = {};
+            }
+            window.__linkshellChrome.nativePicture = true;
+            window.__linkshellChrome.nativeLoading = true;
+            if (!window.webkit) window.webkit = {};
+            if (!window.webkit.messageHandlers) window.webkit.messageHandlers = {};
+            if (!window.webkit.messageHandlers.linkshellScreen) {
+              window.webkit.messageHandlers.linkshellScreen = {
+                postMessage: function(msg) {
+                  $postExpr
+                }
+              };
+            }
+            return (window.__linkshellScreenAndroidReady && window.linkshellNative) ? 'ready' : 'need-reload';
+          } catch (e) {
+            return 'error';
           }
-          if (!window.__linkshellChrome || typeof window.__linkshellChrome !== 'object') {
-            window.__linkshellChrome = {};
-          }
-          window.__linkshellChrome.nativePicture = true;
-          window.__linkshellChrome.nativeLoading = true;
-          if (!window.webkit) window.webkit = {};
-          if (!window.webkit.messageHandlers) window.webkit.messageHandlers = {};
-          if (!window.webkit.messageHandlers.linkshellScreen) {
-            window.webkit.messageHandlers.linkshellScreen = {
-              postMessage: function(msg) {
-                window.linkshellAndroidScreen.postMessage(JSON.stringify(msg));
-              }
-            };
-          }
-          return (window.__linkshellScreenAndroidReady && window.linkshellNative) ? 'ready' : 'need-reload';
-        } catch (e) {
-          return 'error';
-        }
-      })();
-    """
+        })();
+      """.trimIndent()
+    }
   }
 }

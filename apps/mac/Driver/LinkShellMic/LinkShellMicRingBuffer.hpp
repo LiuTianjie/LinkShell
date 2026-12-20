@@ -42,17 +42,28 @@ class LinkShellMicRingBuffer {
   }
 
   /// Producer side (called from hidden feeder output WriteMix).
+  /// Strict SPSC invariant: never overwrites unread slots `[read_pos_, write_pos_)` that `Read()`
+  /// may concurrently consume on coreaudiod's input IO thread.
   void Write(const float* samples, uint32_t count) noexcept {
     if (!samples || count == 0) return;
-    uint64_t w = write_pos_.load(std::memory_order_relaxed);
-    for (uint32_t i = 0; i < count; ++i) {
-      float s = samples[i];
+    const uint64_t w = write_pos_.load(std::memory_order_relaxed);
+    const uint64_t r = read_pos_.load(std::memory_order_acquire);
+    const uint64_t used = (w >= r) ? (w - r) : kCapacity;
+    if (used >= kCapacity) return;
+    const uint32_t free_slots = static_cast<uint32_t>(kCapacity - used);
+    const uint32_t to_write = std::min(count, free_slots);
+    if (to_write == 0) return;
+    // When a single burst exceeds free space, retain the freshest tail samples without touching
+    // any slot currently owned by the consumer.
+    const float* src = samples + (count - to_write);
+    for (uint32_t i = 0; i < to_write; ++i) {
+      float s = src[i];
       if (!std::isfinite(s)) s = 0.0f;
       else if (s > 1.0f) s = 1.0f;
       else if (s < -1.0f) s = -1.0f;
       buffer_[static_cast<size_t>((w + i) & kMask)] = s;
     }
-    write_pos_.store(w + count, std::memory_order_release);
+    write_pos_.store(w + to_write, std::memory_order_release);
   }
 
   /// Consumer side (called from public virtual microphone ReadInput).
@@ -62,16 +73,20 @@ class LinkShellMicRingBuffer {
 
     const uint64_t w = write_pos_.load(std::memory_order_acquire);
     uint64_t r = read_pos_.load(std::memory_order_relaxed);
+    bool snapped = false;
 
-    // If producer overwrote past our consumer cursor (e.g. input started late or stalled),
-    // snap consumer forward to fresh audio.
+    // Trim excessive backlog cleanly to `kTargetLeadFrames` (publishing the new `read_pos_` ONLY
+    // after reading from `buffer_` so `Write()` never overwrites slots we are actively reading).
     if (w < r || (w - r) > kMaxLagFrames) {
       r = (w > kTargetLeadFrames) ? (w - kTargetLeadFrames) : w;
-      read_pos_.store(r, std::memory_order_release);
+      snapped = true;
     }
 
     const uint64_t avail = (w >= r) ? (w - r) : 0;
     if (!feeder_running && avail == 0) {
+      if (snapped) {
+        read_pos_.store(r, std::memory_order_release);
+      }
       WriteFadeOutSilence(out, count);
       return;
     }
@@ -90,6 +105,8 @@ class LinkShellMicRingBuffer {
       fading_ = false;
       last_sample_ = out[to_read - 1];
       read_pos_.store(r + to_read, std::memory_order_release);
+    } else if (snapped) {
+      read_pos_.store(r, std::memory_order_release);
     }
 
     if (to_read < count) {

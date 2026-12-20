@@ -178,10 +178,15 @@ internal class NativeVideoDecoderAndroid(
     NO_SURFACE,
   }
 
+  private data class DrainResult(
+    val renderedCount: Int = 0,
+    val ackedLtrs: List<Pair<Int, Int>> = emptyList(),
+  )
+
   private data class FrameDecodeStep(
     val outcome: SingleFrameOutcome,
     val renderedCount: Int = 0,
-    val ackCurrentLtr: Boolean = false,
+    val ackedLtrs: List<Pair<Int, Int>> = emptyList(),
   )
 
   private val mailboxLock = ReentrantLock()
@@ -211,8 +216,7 @@ internal class NativeVideoDecoderAndroid(
   private var framePtsStepIndex = 0L
   @Volatile private var pendingOutputs = 0
   @Volatile private var idleDrainPolls = 0
-  private var pendingLtrAckFrameId = 0
-  private var pendingLtrAckToken = 0
+  private val inFlightLtr = InFlightLtrTracker()
   private var lastQueuedCodec = NativeVideoCodec.H264
 
   private val paused = AtomicBoolean(false)
@@ -347,9 +351,19 @@ internal class NativeVideoDecoderAndroid(
     try {
       if (stopped.get()) return
       val entry = PendingFrame(meta = meta, data = data, enqueuedAtMs = nowMs)
-      if (meta.isKey || meta.isLtrRefresh) {
-        // Independent frame immediately supersedes any queued stale backlog.
+      if (meta.isKey) {
+        // True IDR immediately supersedes any queued stale backlog.
         pendingFrames.clear()
+        pendingFrames.addLast(entry)
+      } else if (meta.isLtrRefresh) {
+        // Preserve an unread front true IDR so a subsequent non-IDR LTR refresh cannot evict it
+        // while `recoveryRequiresTrueKey` is waiting on that IDR.
+        val front = pendingFrames.peekFirst()
+        val frontKey = if (front != null && front.meta.isKey) front else null
+        pendingFrames.clear()
+        if (frontKey != null) {
+          pendingFrames.addLast(frontKey)
+        }
         pendingFrames.addLast(entry)
       } else {
         var oldestDeltaAgeMs = 0L
@@ -465,26 +479,21 @@ internal class NativeVideoDecoderAndroid(
         var drainedW = 0
         var drainedH = 0
         var drainedCodec = NativeVideoCodec.H264
-        var deferredAckFrameId = 0
-        var deferredAckLtr = 0
+        var deferredLtrAcks: List<Pair<Int, Int>> = emptyList()
         codecLock.lock()
         try {
           val codec = mediaCodec
           if (codec != null && !paused.get() && !stopped.get() && pendingOutputs > 0) {
             idleDrainPolls += 1
-            drained = runCatching { drainOutputBuffersLocked(codec, 0L) }.getOrDefault(0)
+            val drainResult = runCatching { drainOutputBuffersLocked(codec, 0L) }.getOrDefault(DrainResult())
+            drained = drainResult.renderedCount
+            deferredLtrAcks = drainResult.ackedLtrs
             if (drained > 0) {
               pendingOutputs = maxOf(0, pendingOutputs - drained)
               idleDrainPolls = 0
               drainedW = outputWidth
               drainedH = outputHeight
               drainedCodec = lastQueuedCodec
-              if (pendingLtrAckToken != 0) {
-                deferredAckFrameId = pendingLtrAckFrameId
-                deferredAckLtr = pendingLtrAckToken
-                pendingLtrAckFrameId = 0
-                pendingLtrAckToken = 0
-              }
             }
           } else {
             pendingOutputs = 0
@@ -493,8 +502,8 @@ internal class NativeVideoDecoderAndroid(
         } finally {
           codecLock.unlock()
         }
-        if (deferredAckLtr != 0) {
-          onDecodeFeedback(deferredAckFrameId, deferredAckLtr, NativeDecodeStatus.OK)
+        for ((ackFrameId, ackToken) in deferredLtrAcks) {
+          onDecodeFeedback(ackFrameId, ackToken, NativeDecodeStatus.OK)
         }
         if (drained > 0 && drainedW > 0 && drainedH > 0) {
           renderedFramesCount.addAndGet(drained.toLong())
@@ -550,9 +559,17 @@ internal class NativeVideoDecoderAndroid(
 
       when (step.outcome) {
         SingleFrameOutcome.DECODED -> {
-          // Only acknowledge an LTR token once MediaCodec actually outputs a frame after queuing this AU.
-          val ackedLtrToken = if (step.ackCurrentLtr) item.meta.ltrToken else 0
-          onDecodeFeedback(item.meta.frameId, ackedLtrToken, NativeDecodeStatus.OK)
+          // Acknowledge LTR tokens strictly by rendered output PTS so 1-2 frame MediaCodec
+          // pipeline latency neither starves earlier LTR frames nor prematurely confirms newer ones.
+          var currentFrameAckToken = 0
+          for ((ackFrameId, ackToken) in step.ackedLtrs) {
+            if (ackFrameId == item.meta.frameId) {
+              currentFrameAckToken = ackToken
+            } else {
+              onDecodeFeedback(ackFrameId, ackToken, NativeDecodeStatus.OK)
+            }
+          }
+          onDecodeFeedback(item.meta.frameId, currentFrameAckToken, NativeDecodeStatus.OK)
           if (step.renderedCount > 0 && renderedW > 0 && renderedH > 0) {
             renderedFramesCount.addAndGet(step.renderedCount.toLong())
             onFrameRendered(renderedW, renderedH, item.meta.codec)
@@ -562,6 +579,9 @@ internal class NativeVideoDecoderAndroid(
           onDecodeFeedback(item.meta.frameId, 0, NativeDecodeStatus.OK)
         }
         SingleFrameOutcome.DISCONTINUITY -> {
+          for ((ackFrameId, ackToken) in step.ackedLtrs) {
+            onDecodeFeedback(ackFrameId, ackToken, NativeDecodeStatus.OK)
+          }
           onDecodeFeedback(item.meta.frameId, 0, NativeDecodeStatus.DISCONTINUITY)
         }
         SingleFrameOutcome.ERROR -> {
@@ -623,23 +643,29 @@ internal class NativeVideoDecoderAndroid(
     // Continuity & recovery gating BEFORE feeding MediaCodec so missing predecessors never corrupt DPB.
     if (mediaCodec == null) {
       if (!hasKey) return FrameDecodeStep(SingleFrameOutcome.ERROR)
-    } else if (!hasKey && !meta.isLtrRefresh) {
+    } else if (!hasKey) {
       if (needsKey) {
-        val outcome = if (recoveryRequiresTrueKey) SingleFrameOutcome.ERROR else SingleFrameOutcome.DISCONTINUITY
-        return FrameDecodeStep(outcome)
-      }
-      val lastId = lastDecodedFrameId
-      if (lastId != null) {
-        if (meta.refFrameId != 0) {
-          if (meta.refFrameId != lastId) {
+        // When DPB corruption or parameter-set mismatch demands a true IDR, reject even non-IDR LTR refreshes.
+        if (recoveryRequiresTrueKey) {
+          return FrameDecodeStep(SingleFrameOutcome.ERROR)
+        }
+        if (!meta.isLtrRefresh) {
+          return FrameDecodeStep(SingleFrameOutcome.DISCONTINUITY)
+        }
+      } else if (!meta.isLtrRefresh) {
+        val lastId = lastDecodedFrameId
+        if (lastId != null) {
+          if (meta.refFrameId != 0) {
+            if (meta.refFrameId != lastId) {
+              needsKey = true
+              recoveryRequiresTrueKey = false
+              return FrameDecodeStep(SingleFrameOutcome.DISCONTINUITY)
+            }
+          } else if (meta.frameId != 0 && meta.frameId != (lastId + 1)) {
             needsKey = true
             recoveryRequiresTrueKey = false
             return FrameDecodeStep(SingleFrameOutcome.DISCONTINUITY)
           }
-        } else if (meta.frameId != 0 && meta.frameId != (lastId + 1)) {
-          needsKey = true
-          recoveryRequiresTrueKey = false
-          return FrameDecodeStep(SingleFrameOutcome.DISCONTINUITY)
         }
       }
     }
@@ -694,12 +720,14 @@ internal class NativeVideoDecoderAndroid(
     val ptsUs = nextPresentationTimeUs(meta.capturedUs)
     return try {
       var rendered = 0
+      val ackedLtrs = ArrayList<Pair<Int, Int>>(2)
       var inputIndex = codec.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
       if (inputIndex < 0) {
         // Drain pending outputs once to free pipeline slots before retrying input dequeue.
-        val preDrained = drainOutputBuffersLocked(codec, 0L)
-        rendered += preDrained
-        pendingOutputs = maxOf(0, pendingOutputs - preDrained)
+        val preDrain = drainOutputBuffersLocked(codec, 0L)
+        rendered += preDrain.renderedCount
+        ackedLtrs.addAll(preDrain.ackedLtrs)
+        pendingOutputs = maxOf(0, pendingOutputs - preDrain.renderedCount)
         inputIndex = codec.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
       }
       if (inputIndex < 0) {
@@ -711,7 +739,7 @@ internal class NativeVideoDecoderAndroid(
         }
         needsKey = true
         recoveryRequiresTrueKey = false
-        return FrameDecodeStep(SingleFrameOutcome.DISCONTINUITY, renderedCount = rendered)
+        return FrameDecodeStep(SingleFrameOutcome.DISCONTINUITY, renderedCount = rendered, ackedLtrs = ackedLtrs)
       }
 
       val inputBuffer = codec.getInputBuffer(inputIndex) ?: run {
@@ -741,6 +769,7 @@ internal class NativeVideoDecoderAndroid(
 
       val bufferFlags = if (hasKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
       codec.queueInputBuffer(inputIndex, 0, totalBytes, ptsUs, bufferFlags)
+      inFlightLtr.recordInput(ptsUs = ptsUs, frameId = meta.frameId, ltrToken = meta.ltrToken)
       pendingOutputs += 1
       idleDrainPolls = 0
       lastQueuedCodec = meta.codec
@@ -750,16 +779,10 @@ internal class NativeVideoDecoderAndroid(
       } else {
         OUTPUT_FIRST_POLL_DELTA_US
       }
-      val postDrained = drainOutputBuffersLocked(codec, firstPollUs)
-      rendered += postDrained
-      pendingOutputs = maxOf(0, pendingOutputs - postDrained)
-      if (postDrained == 0 && meta.ltrToken != 0) {
-        pendingLtrAckFrameId = meta.frameId
-        pendingLtrAckToken = meta.ltrToken
-      } else if (postDrained > 0) {
-        pendingLtrAckFrameId = 0
-        pendingLtrAckToken = 0
-      }
+      val postDrain = drainOutputBuffersLocked(codec, firstPollUs)
+      rendered += postDrain.renderedCount
+      ackedLtrs.addAll(postDrain.ackedLtrs)
+      pendingOutputs = maxOf(0, pendingOutputs - postDrain.renderedCount)
 
       if (hasKey) {
         deferredKeyframe = null
@@ -770,7 +793,7 @@ internal class NativeVideoDecoderAndroid(
       if (meta.frameId != 0) {
         lastDecodedFrameId = meta.frameId
       }
-      FrameDecodeStep(SingleFrameOutcome.DECODED, renderedCount = rendered, ackCurrentLtr = postDrained > 0)
+      FrameDecodeStep(SingleFrameOutcome.DECODED, renderedCount = rendered, ackedLtrs = ackedLtrs)
     } catch (_: Throwable) {
       if (hasKey) {
         consecutiveKeyFailures += 1
@@ -785,12 +808,13 @@ internal class NativeVideoDecoderAndroid(
     }
   }
 
-  private fun drainOutputBuffersLocked(codec: MediaCodec, initialTimeoutUs: Long): Int {
+  private fun drainOutputBuffersLocked(codec: MediaCodec, initialTimeoutUs: Long): DrainResult {
     val info = MediaCodec.BufferInfo()
     val deadlineNs = System.nanoTime() + initialTimeoutUs * 1_000L
     var timeoutUs = initialTimeoutUs
     var iterations = 0
     var rendered = 0
+    var ackedLtrs: MutableList<Pair<Int, Int>>? = null
     while (iterations < 8) {
       iterations += 1
       val outIndex = codec.dequeueOutputBuffer(info, timeoutUs)
@@ -806,14 +830,22 @@ internal class NativeVideoDecoderAndroid(
             bufferSize = info.size,
             surfaceValid = activeSurface?.isValid == true,
           )
+          val outputPtsUs = info.presentationTimeUs
           codec.releaseOutputBuffer(outIndex, shouldRender)
-          if (shouldRender) rendered += 1
+          if (shouldRender) {
+            rendered += 1
+            val matched = inFlightLtr.onOutputRendered(outputPtsUs)
+            if (matched != null) {
+              if (ackedLtrs == null) ackedLtrs = ArrayList(2)
+              ackedLtrs.add(matched)
+            }
+          }
           timeoutUs = 0L
         }
         else -> break
       }
     }
-    return rendered
+    return DrainResult(renderedCount = rendered, ackedLtrs = ackedLtrs ?: emptyList())
   }
 
   private fun updateOutputResolutionFromFormat(format: MediaFormat) {
@@ -961,8 +993,7 @@ internal class NativeVideoDecoderAndroid(
     lastDecodedFrameId = null
     pendingOutputs = 0
     idleDrainPolls = 0
-    pendingLtrAckFrameId = 0
-    pendingLtrAckToken = 0
+    inFlightLtr.clear()
   }
 
   private fun resetStateLocked() {
@@ -985,5 +1016,70 @@ internal class NativeVideoDecoderAndroid(
       if (!v.contentEquals(other)) return false
     }
     return true
+  }
+}
+
+/**
+ * Tracks queued MediaCodec input frames by presentation timestamp (`ptsUs`) so 1–2 frame hardware
+ * pipeline latency confirms each frame's `ltrToken` strictly when that exact frame renders.
+ */
+internal class InFlightLtrTracker(private val maxEntries: Int = 32) {
+  private data class Entry(val ptsUs: Long, val frameId: Int, val ltrToken: Int)
+
+  private val queue = ArrayDeque<Entry>(maxEntries + 2)
+
+  fun clear() = queue.clear()
+
+  fun recordInput(ptsUs: Long, frameId: Int, ltrToken: Int) {
+    while (queue.size >= maxEntries) {
+      queue.removeFirst()
+    }
+    queue.addLast(Entry(ptsUs = ptsUs, frameId = frameId, ltrToken = ltrToken))
+  }
+
+  fun onOutputRendered(outputPtsUs: Long): Pair<Int, Int>? {
+    if (queue.isEmpty()) return null
+    if (outputPtsUs <= 0L) {
+      val head = queue.removeFirst()
+      return if (head.ltrToken != 0) head.frameId to head.ltrToken else null
+    }
+    var hasExact = false
+    for (entry in queue) {
+      if (entry.ptsUs == outputPtsUs) {
+        hasExact = true
+        break
+      }
+    }
+    if (hasExact) {
+      while (queue.isNotEmpty()) {
+        val head = queue.removeFirst()
+        if (head.ptsUs == outputPtsUs) {
+          return if (head.ltrToken != 0) head.frameId to head.ltrToken else null
+        }
+      }
+      return null
+    }
+    val oldest = queue.peekFirst() ?: return null
+    if (outputPtsUs < oldest.ptsUs - 500L) return null
+    var bestIdx = -1
+    var bestDist = Long.MAX_VALUE
+    var idx = 0
+    for (entry in queue) {
+      val dist = kotlin.math.abs(entry.ptsUs - outputPtsUs)
+      if (dist <= 500L && dist < bestDist) {
+        bestDist = dist
+        bestIdx = idx
+      }
+      idx += 1
+    }
+    if (bestIdx >= 0) {
+      var matched: Entry? = null
+      repeat(bestIdx + 1) {
+        matched = queue.removeFirst()
+      }
+      val m = matched
+      return if (m != null && m.ltrToken != 0) m.frameId to m.ltrToken else null
+    }
+    return null
   }
 }

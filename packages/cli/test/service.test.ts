@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -13,8 +13,11 @@ import {
   WINDOWS_WRAPPER_NAME,
   checkLinuxLinger,
   extractGatewayFromServiceFile,
+  extractHomeFromServiceFile,
   formatCommandFailure,
+  getHomeServiceStatus,
   getServiceStatus,
+  normalizeGatewayOption,
   parseLinuxServiceStatus,
   parseLinuxSystemdShowStatus,
   parseMacServiceStatus,
@@ -23,11 +26,14 @@ import {
   planInstallGatewayService,
   planInstallService,
   planUninstallGatewayService,
+  resolveServiceContext,
   restartManagedHostService,
   runInstallService,
   runServiceStatus,
   runUninstallService,
+  stopHostByPidFile,
   stopManagedHostService,
+  unitMatchesHome,
   type CommandResult,
   type ServiceFs,
 } from "../src/commands/service.js";
@@ -908,5 +914,181 @@ describe("service-status parsing and output", () => {
       env: { HOME: "/home/alice" },
     });
     expect(gwUninstall.serviceName).toBe(LINUX_GATEWAY_SERVICE_UNIT);
+  });
+
+  it("matches LINKSHELL_HOME accurately in macOS XML plists, Linux systemd units, and Windows .cmd wrappers", async () => {
+    const macCustomPlan = planInstallService({
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      uid: 501,
+      nodePath: "/opt/homebrew/bin/node",
+      execArgv: [],
+      entryScript: "/opt/linkshell/index.js",
+      env: { HOME: "/Users/alice", PATH: "/usr/bin", LINKSHELL_HOME: "/tmp/ls-profile-a" },
+    });
+    expect(extractHomeFromServiceFile("darwin", macCustomPlan.fileContent)).toBe("/tmp/ls-profile-a");
+
+    // Default macOS profile must NOT match a plist installed for a custom LINKSHELL_HOME!
+    const defaultMacCtx = resolveServiceContext({
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      uid: 501,
+      entryScript: "/opt/linkshell/index.js",
+      env: { HOME: "/Users/alice" },
+    });
+    expect(unitMatchesHome("darwin", macCustomPlan.fileContent, defaultMacCtx)).toBe(false);
+
+    // Prefix custom home `/tmp/ls-profile` must NOT match `/tmp/ls-profile-a`.
+    const prefixMacCtx = resolveServiceContext({
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      uid: 501,
+      entryScript: "/opt/linkshell/index.js",
+      env: { HOME: "/Users/alice", LINKSHELL_HOME: "/tmp/ls-profile" },
+    });
+    expect(unitMatchesHome("darwin", macCustomPlan.fileContent, prefixMacCtx)).toBe(false);
+
+    // Exact custom home matches.
+    const exactMacCtx = resolveServiceContext({
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      uid: 501,
+      entryScript: "/opt/linkshell/index.js",
+      env: { HOME: "/Users/alice", LINKSHELL_HOME: "/tmp/ls-profile-a" },
+    });
+    expect(unitMatchesHome("darwin", macCustomPlan.fileContent, exactMacCtx)).toBe(true);
+
+    // XML-escaped `&` in custom LINKSHELL_HOME round-trips cleanly.
+    const xmlEscapedPlan = planInstallService({
+      platform: "darwin",
+      homeDir: "/Users/al&ice",
+      uid: 501,
+      entryScript: "/opt/linkshell/index.js",
+      env: { HOME: "/Users/al&ice", LINKSHELL_HOME: "/Users/al&ice/.linkshell-dev" },
+    });
+    const xmlEscapedCtx = resolveServiceContext({
+      platform: "darwin",
+      homeDir: "/Users/al&ice",
+      uid: 501,
+      entryScript: "/opt/linkshell/index.js",
+      env: { HOME: "/Users/al&ice", LINKSHELL_HOME: "/Users/al&ice/.linkshell-dev" },
+    });
+    expect(unitMatchesHome("darwin", xmlEscapedPlan.fileContent, xmlEscapedCtx)).toBe(true);
+    expect(unitMatchesHome("darwin", xmlEscapedPlan.fileContent, defaultMacCtx)).toBe(false);
+
+    // getHomeServiceStatus reports not-installed for default profile when plist targets custom home.
+    const files = new Map<string, string>([[macCustomPlan.filePath, macCustomPlan.fileContent]]);
+    const fsMock: ServiceFs = {
+      existsSync: (p) => files.has(p),
+      mkdirSync: () => {},
+      readFileSync: (p) => files.get(p) ?? "",
+      writeFileSync: () => {},
+      rmSync: () => {},
+    };
+    const runner = vi.fn(async (): Promise<CommandResult> => ({
+      exitCode: 0,
+      stdout: "gui/501/com.bd.linkshell.cli-host = {\n\tstate = running\n\tpid = 4321\n}\n",
+      stderr: "",
+    }));
+    const defaultStatus = await getHomeServiceStatus(
+      { platform: "darwin", homeDir: "/Users/alice", uid: 501, entryScript: "/opt/linkshell/index.js", env: { HOME: "/Users/alice" } },
+      { fs: fsMock, runner },
+    );
+    expect(defaultStatus.installed).toBe(false);
+    expect(defaultStatus.state).toBe("not-installed");
+
+    // Linux & Windows exact home matching (no prefix collisions).
+    const linuxCustomPlan = planInstallService({
+      platform: "linux",
+      homeDir: "/home/alice",
+      entryScript: "/opt/linkshell/index.js",
+      env: { HOME: "/home/alice", LINKSHELL_HOME: "/tmp/ab" },
+    });
+    const linuxPrefixCtx = resolveServiceContext({
+      platform: "linux",
+      homeDir: "/home/alice",
+      entryScript: "/opt/linkshell/index.js",
+      env: { HOME: "/home/alice", LINKSHELL_HOME: "/tmp/a" },
+    });
+    expect(unitMatchesHome("linux", linuxCustomPlan.fileContent, linuxPrefixCtx)).toBe(false);
+
+    const winCustomPlan = planInstallService({
+      platform: "win32",
+      homeDir: "C:\\Users\\Alice",
+      nodePath: "C:\\Program Files\\nodejs\\node.exe",
+      execArgv: [],
+      entryScript: "C:\\linkshell\\index.js",
+      env: { USERPROFILE: "C:\\Users\\Alice", LINKSHELL_HOME: "D:\\LinkShellData\\100%dev" },
+    });
+    expect(extractHomeFromServiceFile("win32", winCustomPlan.fileContent)).toBe("D:\\LinkShellData\\100%dev");
+    const winPrefixCtx = resolveServiceContext({
+      platform: "win32",
+      homeDir: "C:\\Users\\Alice",
+      entryScript: "C:\\linkshell\\index.js",
+      env: { USERPROFILE: "C:\\Users\\Alice", LINKSHELL_HOME: "D:\\LinkShellData\\100%" },
+    });
+    expect(unitMatchesHome("win32", winCustomPlan.fileContent, winPrefixCtx)).toBe(false);
+  });
+
+  it("rejects batch quote/metacharacter injection in Windows host-service.cmd and normalizes gateway URLs", () => {
+    expect(normalizeGatewayOption("wss://gw.example.com/")).toBe("wss://gw.example.com");
+    expect(() => normalizeGatewayOption('wss://gw.example.com/"&calc.exe')).toThrow(/Invalid --gateway/);
+    expect(() => normalizeGatewayOption("wss://gw.example.com/a|calc")).toThrow(/Invalid --gateway/);
+    expect(() => normalizeGatewayOption("wss://gw.example.com/a!b")).toThrow(/Invalid --gateway/);
+
+    // Double quotes in paths or execArgv are rejected rather than brokenly escaped with `\"`.
+    expect(() =>
+      planInstallService({
+        platform: "win32",
+        homeDir: "C:\\Users\\Alice",
+        nodePath: "C:\\Program Files\\nodejs\\node.exe",
+        execArgv: ['--foo="&calc'],
+        entryScript: "C:\\linkshell\\index.js",
+        env: { USERPROFILE: "C:\\Users\\Alice" },
+      }),
+    ).toThrow(/Unsafe character in Windows service/);
+
+    expect(() =>
+      planInstallService({
+        platform: "win32",
+        homeDir: "C:\\Users\\Alice",
+        nodePath: "C:\\Program Files\\nodejs\\node.exe",
+        execArgv: [],
+        entryScript: "C:\\linkshell\\index.js",
+        env: { USERPROFILE: "C:\\Users\\Alice", LINKSHELL_HOME: 'D:\\bad"&calc' },
+      }),
+    ).toThrow(/Unsafe character in Windows service/);
+
+    const safePlan = planInstallService({
+      platform: "win32",
+      homeDir: "C:\\Users\\Alice",
+      nodePath: "C:\\Program Files\\nodejs\\node.exe",
+      execArgv: [],
+      entryScript: "C:\\linkshell\\index.js",
+      env: { USERPROFILE: "C:\\Users\\Alice" },
+    });
+    expect(safePlan.fileContent).toContain("setlocal DisableDelayedExpansion\r\n");
+  });
+
+  it.skipIf(process.platform === "win32")("verifies daemon identity in stopHostByPidFile() even for a custom LINKSHELL_HOME", async () => {
+    const customHome = makeTempDir("lsh-custom-pid-");
+    const pidFile = join(customHome, "host.pid");
+    // Spawn an unrelated node process (no linkshell / --_foreground-host argv).
+    const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000); process.stdout.write('up');"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const exited = new Promise<void>((resolve) => unrelated.once("exit", () => resolve()));
+    try {
+      await new Promise<void>((resolve) => unrelated.stdout!.once("data", () => resolve()));
+      writeFileSync(pidFile, `${unrelated.pid}\n`);
+      const stopped = await stopHostByPidFile(customHome, process.platform === "darwin" ? "darwin" : "linux");
+      expect(stopped).toBe(false);
+      // Stale PID file was removed and the unrelated process is still alive!
+      expect(existsSync(pidFile)).toBe(false);
+      expect(() => process.kill(unrelated.pid!, 0)).not.toThrow();
+    } finally {
+      unrelated.kill("SIGKILL");
+      await exited;
+    }
   });
 });

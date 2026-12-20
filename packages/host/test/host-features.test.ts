@@ -140,6 +140,60 @@ describe("Clipboard, Screen Privacy & Push-to-Start Zero-Plaintext Wakeup", () =
     await expect(writeClipboard("win-clip", { platform: "win32", runCommand: run })).resolves.toEqual({ ok: true });
   });
 
+  it("never advertises privacy curtain: true on Windows or Linux where only lockOnDisconnect is supported", async () => {
+    const { ScreenShare } = await import("../src/screen.js");
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    try {
+      for (const platform of ["win32", "linux"] as const) {
+        Object.defineProperty(process, "platform", { ...originalPlatform, value: platform });
+        const share = new ScreenShare(() => {});
+        try {
+          expect(share.privacy({ curtain: true, lockOnDisconnect: true })).toEqual({
+            curtain: false,
+            lockOnDisconnect: true,
+            supported: true,
+          });
+        } finally {
+          share.stop();
+        }
+      }
+      Object.defineProperty(process, "platform", { ...originalPlatform, value: "darwin" });
+      const macShare = new ScreenShare(() => {});
+      try {
+        expect(macShare.privacy({ curtain: true, lockOnDisconnect: true })).toEqual({
+          curtain: true,
+          lockOnDisconnect: true,
+          supported: true,
+        });
+      } finally {
+        macShare.stop();
+      }
+    } finally {
+      Object.defineProperty(process, "platform", originalPlatform);
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("resolves daemonizing xclip writes promptly without waiting for inherited stdio close", async () => {
+    const { chmodSync } = await import("node:fs");
+    const binDir = tempDir("ls-fake-xclip-");
+    const fakeXclip = join(binDir, "xclip");
+    // Simulate xclip: drain stdin, spawn a background selection holder inheriting stdio, and exit 0 immediately.
+    writeFileSync(
+      fakeXclip,
+      `#!${process.execPath}\nconst { spawn } = require("node:child_process");\nprocess.stdin.resume();\nprocess.stdin.on("end", () => {\n  const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { stdio: ["ignore", 1, 2], detached: true });\n  holder.unref();\n  process.exit(0);\n});\n`,
+    );
+    chmodSync(fakeXclip, 0o755);
+    const origPath = process.env.PATH ?? "";
+    process.env.PATH = `${binDir}:${origPath}`;
+    try {
+      const started = Date.now();
+      await expect(writeClipboard("hello-xclip", { platform: "linux", env: { DISPLAY: ":0" } })).resolves.toEqual({ ok: true });
+      expect(Date.now() - started).toBeLessThan(2000);
+    } finally {
+      process.env.PATH = origPath;
+    }
+  });
+
   it("wires screen.privacy and fs.projectFiles through HostRpcServer", async () => {
     const home = tempDir("ls-rpc-all-");
     writeFileSync(join(home, "hello.ts"), "export const x = 1;\n");
@@ -150,7 +204,11 @@ describe("Clipboard, Screen Privacy & Push-to-Start Zero-Plaintext Wakeup", () =
       expect(privacy0).toEqual({ curtain: false, lockOnDisconnect: false, supported: true });
 
       const privacy1 = await client.call("screen.privacy", { curtain: true, lockOnDisconnect: true });
-      expect(privacy1).toEqual({ curtain: true, lockOnDisconnect: true, supported: true });
+      expect(privacy1).toEqual({
+        curtain: process.platform === "darwin",
+        lockOnDisconnect: true,
+        supported: true,
+      });
 
       const proj = await client.call("fs.projectFiles", { cwd: home, query: "hello" });
       expect(proj.files.some((f) => f.relativePath === "hello.ts")).toBe(true);

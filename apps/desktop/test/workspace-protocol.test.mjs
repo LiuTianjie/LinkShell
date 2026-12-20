@@ -168,4 +168,8 @@ test("main.ts wires privileged linkshell-app scheme, hostMode quit actions, and 
   assert.match(mainSource, /recordRendererCrash\(runtime\.home,\s*details/);
   assert.match(mainSource, /recordChildProcessCrash\(runtime\.home,\s*details/);
   assert.match(mainSource, /server\.policy\.sidecarOrigin\.port/);
+  assert.doesNotMatch(mainSource, /settings\.set\("home"/);
+  assert.match(mainSource, /updater\.relaunching[\s\S]*Promise\.resolve\(true\)/);
+  assert.match(mainSource, /case "hostMode":/);
+  assert.match(mainSource, /allowsRedirect\(details\.url,\s*details\.isMainFrame\)/);
 });

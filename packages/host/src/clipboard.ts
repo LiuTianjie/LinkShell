@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { basename } from "node:path";
 import { promisify } from "node:util";
 import { RpcError } from "@linkshell/wire";
 
@@ -6,6 +7,8 @@ const execFileAsync = promisify(execFile);
 
 const MAX_CLIPBOARD_BYTES = 4 * 1024 * 1024;
 const CLIPBOARD_TIMEOUT_MS = 4000;
+/** Linux clipboard writers fork a background selection owner that inherits open stdio pipes. */
+const SELECTION_DAEMON_COMMANDS = new Set(["xclip", "xsel", "wl-copy"]);
 
 export interface ClipboardRunner {
   platform: NodeJS.Platform;
@@ -55,9 +58,12 @@ const defaultRunner: ClipboardRunner = {
     return stdout;
   },
   async writeCommand(command, args, input) {
+    const detachesSelectionDaemon = SELECTION_DAEMON_COMMANDS.has(basename(command));
     await new Promise<void>((resolve, reject) => {
       const child = spawn(command, args, {
-        stdio: ["pipe", "ignore", "pipe"],
+        // Detach stdout & stderr for xclip/xsel/wl-copy so the forked selection-holder daemon
+        // does not keep our pipes open until timeout (and destroy the clipboard on SIGKILL).
+        stdio: detachesSelectionDaemon ? ["pipe", "ignore", "ignore"] : ["pipe", "ignore", "pipe"],
         windowsHide: true,
         env: { ...process.env, LANG: process.env.LANG || "en_US.UTF-8" },
       });
@@ -81,15 +87,16 @@ const defaultRunner: ClipboardRunner = {
           reject(error);
         }
       });
-      child.once("close", (code) => {
+      const doneEvent = detachesSelectionDaemon ? "exit" : "close";
+      child.once(doneEvent, (code) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         if (code === 0) resolve();
         else reject(new Error(stderr.trim() || `${command} exited with code ${code ?? "null"}`));
       });
-      child.stdin.on("error", () => {});
-      child.stdin.end(input, "utf8");
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(input, "utf8");
     });
   },
 };

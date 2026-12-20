@@ -15,15 +15,25 @@ final class StreamCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
   private let queue: DispatchQueue
   private var stream: SCStream?
+  private var displayID: CGDirectDisplayID = 0
   private var stopped = false
   private var delivered = false
+  private var privacyObserver: NSObjectProtocol?
+  private var privacyRefreshGeneration = 0
 
   /// Everything is called, and calls back, on `queue`.
   init(queue: DispatchQueue) {
     self.queue = queue
   }
 
+  deinit {
+    if let observer = privacyObserver {
+      NotificationCenter.default.removeObserver(observer)
+    }
+  }
+
   func start(display: Display, width: Int, height: Int, fps: Int, done: @escaping (String?) -> Void) {
+    self.displayID = display.id
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, error in
       self?.queue.async {
         guard let self, !self.stopped else { return }
@@ -46,6 +56,11 @@ final class StreamCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             // Stopped while it was starting: it must not be left running.
             guard !self.stopped else { return stream.stopCapture { _ in } }
             self.stream = stream
+            self.installPrivacyObserverIfNeeded()
+            let latestCurtains = ScreenPrivacy.shared.curtainWindowIDs()
+            if latestCurtains != Set(excluded.map(\.windowID)) {
+              self.refreshPrivacyFilter(attempt: 0)
+            }
             done(nil)
           }
         }
@@ -64,9 +79,55 @@ final class StreamCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   /// For good: a capture is started once.
   func stop() {
     stopped = true
+    if let observer = privacyObserver {
+      NotificationCenter.default.removeObserver(observer)
+      privacyObserver = nil
+    }
+    privacyRefreshGeneration &+= 1
     guard let stream else { return }
     self.stream = nil
     stream.stopCapture { _ in }
+  }
+
+  private func installPrivacyObserverIfNeeded() {
+    guard privacyObserver == nil else { return }
+    privacyObserver = NotificationCenter.default.addObserver(
+      forName: ScreenPrivacy.curtainDidChangeNotification,
+      object: ScreenPrivacy.shared,
+      queue: nil
+    ) { [weak self] _ in
+      self?.queue.async { [weak self] in
+        self?.refreshPrivacyFilter(attempt: 0)
+      }
+    }
+  }
+
+  private func refreshPrivacyFilter(attempt: Int) {
+    guard !stopped, stream != nil, displayID != 0 else { return }
+    if attempt == 0 {
+      privacyRefreshGeneration &+= 1
+    }
+    let gen = privacyRefreshGeneration
+    let targetDisplayID = displayID
+    SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, _ in
+      self?.queue.async { [weak self] in
+        guard let self, !self.stopped, self.privacyRefreshGeneration == gen,
+              let stream = self.stream, let content,
+              let target = content.displays.first(where: { $0.displayID == targetDisplayID }) else { return }
+        let curtainIDs = ScreenPrivacy.shared.curtainWindowIDs()
+        let excluded = curtainIDs.isEmpty ? [] : content.windows.filter { curtainIDs.contains($0.windowID) }
+        stream.updateContentFilter(SCContentFilter(display: target, excludingWindows: excluded)) { _ in }
+
+        let foundIDs = Set(excluded.map(\.windowID))
+        let delays: [Double] = [0.06, 0.15, 0.35]
+        if !curtainIDs.isEmpty, !curtainIDs.isSubset(of: foundIDs), attempt < delays.count {
+          self.queue.asyncAfter(deadline: .now() + delays[attempt]) { [weak self] in
+            guard let self, !self.stopped, self.privacyRefreshGeneration == gen else { return }
+            self.refreshPrivacyFilter(attempt: attempt + 1)
+          }
+        }
+      }
+    }
   }
 
   private static func configuration(width: Int, height: Int, fps: Int) -> SCStreamConfiguration {

@@ -56,12 +56,16 @@ final class ScreenMetalView: UIView {
   }
 
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+  override func didMoveToWindow() { super.didMoveToWindow(); updatePresentation() }
   override func layoutSubviews() { super.layoutSubviews(); updatePresentation() }
 
   private func updatePresentation() {
+    let scale = window?.screen.scale ?? UIScreen.main.scale
+    // Mutate CAMetalLayer.contentsScale strictly on the main thread (never on ScreenRenderThread).
+    if layer.contentsScale != scale { layer.contentsScale = scale }
     guard renderer != nil else { return }
     renderer.presentation.update { state in
-      state.bounds = bounds.size; state.scale = window?.screen.scale ?? UIScreen.main.scale
+      state.bounds = bounds.size; state.scale = scale
       state.pointer = pointer; state.showsPointer = showsPointer
       state.zoom = zoom; state.pan = pan; state.externalRect = externalContentRect
       state.revision &+= 1
@@ -152,9 +156,7 @@ private final class ScreenMetalRenderer {
   private var bgraPipeline: MTLRenderPipelineState?
   private var cursorPipeline: MTLRenderPipelineState?
   private var cache: CVMetalTextureCache?
-  private var driver: ScreenDisplayDriver?
-  private var metalLink: AnyObject?
-  private var legacyLink: CADisplayLink?
+  private let linkState = ScreenShared<(metal: AnyObject?, legacy: CADisplayLink?, driver: ScreenDisplayDriver?)>((nil, nil, nil))
 
   private struct VertexParams {
     var uvRect: SIMD4<Float>
@@ -243,7 +245,6 @@ private final class ScreenMetalRenderer {
     consecutiveDeadlineSkips = 0
     applySize(presentation.read())
     let driver = ScreenDisplayDriver(renderer: self)
-    self.driver = driver
     let range = CAFrameRateRange(minimum: Float(min(60, fps)), maximum: Float(fps), preferred: Float(fps))
     if #available(iOS 17.0, *) {
       let link = CAMetalDisplayLink(metalLayer: surface)
@@ -251,12 +252,12 @@ private final class ScreenMetalRenderer {
       link.preferredFrameRateRange = range
       link.delegate = driver
       link.add(to: .current, forMode: .common)
-      metalLink = link
+      linkState.update { $0 = (metal: link, legacy: nil, driver: driver) }
     } else {
       let link = CADisplayLink(target: driver, selector: #selector(ScreenDisplayDriver.tick(_:)))
       link.preferredFrameRateRange = range
       link.add(to: .current, forMode: .common)
-      legacyLink = link
+      linkState.update { $0 = (metal: nil, legacy: link, driver: driver) }
     }
   }
 
@@ -280,16 +281,26 @@ private final class ScreenMetalRenderer {
   }
 
   private func stopDisplayLink() {
-    if #available(iOS 17.0, *) { (metalLink as? CAMetalDisplayLink)?.invalidate() }
-    metalLink = nil
-    legacyLink?.invalidate(); legacyLink = nil; driver = nil
+    let links = linkState.update { state -> (metal: AnyObject?, legacy: CADisplayLink?) in
+      let current = (state.metal, state.legacy)
+      state = (nil, nil, nil)
+      return current
+    }
+    if #available(iOS 17.0, *) { (links.metal as? CAMetalDisplayLink)?.invalidate() }
+    links.legacy?.invalidate()
   }
 
   deinit {
-    let metal = metalLink, legacy = legacyLink
+    lifecycle.update { $0.generation &+= 1; $0.active = false }
+    let sharedLinks = linkState
     worker.stop {
-      if #available(iOS 17.0, *) { (metal as? CAMetalDisplayLink)?.invalidate() }
-      legacy?.invalidate()
+      let links = sharedLinks.update { state -> (metal: AnyObject?, legacy: CADisplayLink?) in
+        let current = (state.metal, state.legacy)
+        state = (nil, nil, nil)
+        return current
+      }
+      if #available(iOS 17.0, *) { (links.metal as? CAMetalDisplayLink)?.invalidate() }
+      links.legacy?.invalidate()
     }
   }
 
@@ -355,13 +366,15 @@ private final class ScreenMetalRenderer {
     let contentRect = view.contentRect(picture: pictureSize)
     let format = CVPixelBufferGetPixelFormatType(picture.buffer)
     let isBGRA = format == kCVPixelFormatType_32BGRA
-    let is10Bit444 = format == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
+    let is10BitBiPlanar = format == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
       || format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+      || format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+      || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
     let is8BitBiPlanar = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
       || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
       || format == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
       || format == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
-    guard isBGRA || is10Bit444 || is8BitBiPlanar else {
+    guard isBGRA || is10BitBiPlanar || is8BitBiPlanar else {
       return fail("原生屏幕收到不支持的像素格式", generation: life.generation)
     }
 
@@ -377,12 +390,12 @@ private final class ScreenMetalRenderer {
     }
 
     let planar = !isBGRA
-    let firstFormat: MTLPixelFormat = isBGRA ? .bgra8Unorm : (is10Bit444 ? .r16Unorm : .r8Unorm)
+    let firstFormat: MTLPixelFormat = isBGRA ? .bgra8Unorm : (is10BitBiPlanar ? .r16Unorm : .r8Unorm)
     guard let first = texture(0, firstFormat, planar: planar),
           let pipeline = planar ? yuvPipeline : bgraPipeline else {
       return fail("屏幕纹理创建失败", generation: life.generation)
     }
-    let uv: MTLTexture? = planar ? texture(1, is10Bit444 ? .rg16Unorm : .rg8Unorm, planar: true) : nil
+    let uv: MTLTexture? = planar ? texture(1, is10BitBiPlanar ? .rg16Unorm : .rg8Unorm, planar: true) : nil
     if planar, uv == nil {
       return fail("屏幕色彩纹理创建失败", generation: life.generation)
     }
@@ -457,10 +470,11 @@ private final class ScreenMetalRenderer {
       let uvH = Float(max(1, uv?.height ?? first.height))
 
       let full = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
         || format == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
         || format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
       let range: SIMD4<Float>
-      if is10Bit444 {
+      if is10BitBiPlanar {
         // CoreVideo 10-bit biplanar (`x444`/`xf44`) stores 10-bit samples MSB-aligned in 16-bit
         // (`val10 << 6`, low 6 bits zero); Metal `.r16Unorm`/`.rg16Unorm` normalizes by 65535.0.
         range = SIMD4<Float>(
@@ -595,7 +609,6 @@ private final class ScreenMetalRenderer {
       height: max(1, (view.bounds.height * view.scale).rounded())
     )
     if surface.drawableSize != size { surface.drawableSize = size }
-    if surface.contentsScale != view.scale { surface.contentsScale = view.scale }
     return size
   }
 

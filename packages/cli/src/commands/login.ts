@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as http from "node:http";
 import * as readline from "node:readline";
 import { spawn } from "node:child_process";
@@ -191,7 +192,19 @@ const CALLBACK_PAGE = `<!DOCTYPE html>
   // Drop the tokens from the address bar and history before leaving the page.
   history.replaceState(null, '', '/callback');
   if (data) {
-    fetch('/token?' + data, { method: 'POST' })
+    var params = new URLSearchParams(data);
+    fetch('/token', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-LinkShell-Login-Nonce': '__LINKSHELL_LOGIN_NONCE__'
+      },
+      body: JSON.stringify({
+        access_token: params.get('access_token'),
+        refresh_token: params.get('refresh_token'),
+        expires_in: params.get('expires_in')
+      })
+    })
       .then(function (response) { if (!response.ok) throw new Error('failed'); finish('done'); })
       .catch(function () { finish('error'); });
   } else {
@@ -200,6 +213,28 @@ const CALLBACK_PAGE = `<!DOCTYPE html>
 </script>
 </body>
 </html>`;
+
+function renderCallbackPage(nonce: string): string {
+  return CALLBACK_PAGE.replace("__LINKSHELL_LOGIN_NONCE__", nonce);
+}
+
+function matchesLoginNonce(provided: string | undefined, expected: string): boolean {
+  if (!provided) return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+async function readLoginBody(req: http.IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of req) {
+    bytes += chunk.length;
+    if (bytes > 32 * 1024) throw new Error("body too large");
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
 
 async function runPasswordLogin(options: RunLoginOptions): Promise<LoginResult | null> {
   const env = options.env ?? process.env;
@@ -327,29 +362,73 @@ export async function runLogin(options: RunLoginOptions = {}): Promise<LoginResu
       stderr.write(`  ${style.green("✓")} Logged in as ${result.email || result.userId} (${planLabel})\n\n`);
     };
 
+    const localNonce = randomBytes(24).toString("base64url");
+    let listenPort = 0;
+
     const server = http.createServer(async (req, res) => {
       if (finished) { res.destroy(); return; }
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const noStore = { "Cache-Control": "no-store" };
 
       if (url.pathname === "/callback") {
-        // Serve a page that extracts the hash fragment and sends it back
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(CALLBACK_PAGE);
+        // Serve a page that extracts the hash fragment and sends it back with the per-session local nonce.
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(renderCallbackPage(localNonce));
         return;
       }
 
       if (url.pathname === "/token" && req.method === "POST") {
-        const accessToken = url.searchParams.get("access_token");
-        const refreshToken = url.searchParams.get("refresh_token");
-        const expiresIn = Number(url.searchParams.get("expires_in") ?? "3600");
+        const origin = req.headers.origin;
+        const allowedOrigins = listenPort > 0 ? new Set([`http://127.0.0.1:${listenPort}`, `http://localhost:${listenPort}`]) : undefined;
+        if (origin !== undefined && allowedOrigins && !allowedOrigins.has(origin)) {
+          res.writeHead(403, noStore);
+          res.end("Forbidden");
+          return;
+        }
+        const headerNonce = Array.isArray(req.headers["x-linkshell-login-nonce"])
+          ? req.headers["x-linkshell-login-nonce"][0]
+          : req.headers["x-linkshell-login-nonce"];
+        if (!matchesLoginNonce(headerNonce, localNonce)) {
+          res.writeHead(403, noStore);
+          res.end("Forbidden");
+          return;
+        }
+
+        let accessToken = url.searchParams.get("access_token");
+        let refreshToken = url.searchParams.get("refresh_token");
+        let rawExpiresIn = url.searchParams.get("expires_in");
+        try {
+          const rawBody = await readLoginBody(req);
+          if (rawBody.trim()) {
+            const parsed = JSON.parse(rawBody) as {
+              access_token?: unknown;
+              refresh_token?: unknown;
+              expires_in?: unknown;
+            };
+            if (typeof parsed.access_token === "string") accessToken = parsed.access_token;
+            if (typeof parsed.refresh_token === "string") refreshToken = parsed.refresh_token;
+            if (parsed.expires_in !== undefined && parsed.expires_in !== null) rawExpiresIn = String(parsed.expires_in);
+          }
+        } catch {
+          res.writeHead(400, noStore);
+          res.end("Invalid token payload");
+          return;
+        }
+        const parsedExp = Number(rawExpiresIn ?? "3600");
+        const expiresIn = Number.isFinite(parsedExp) && parsedExp > 0 ? parsedExp : 3600;
 
         if (!accessToken || !refreshToken) {
-          res.writeHead(400);
+          res.writeHead(400, noStore);
           res.end("Missing tokens");
           return;
         }
         if (completing) {
-          res.writeHead(409);
+          res.writeHead(409, noStore);
           res.end("Login already in progress");
           return;
         }
@@ -361,12 +440,12 @@ export async function runLogin(options: RunLoginOptions = {}): Promise<LoginResu
         } catch {
           completing = false;
           if (finished || options.signal?.aborted) { res.destroy(); return; }
-          res.writeHead(401);
+          res.writeHead(401, noStore);
           res.end("无法验证账号，请重新登录。");
           return;
         }
 
-        res.writeHead(200);
+        res.writeHead(200, noStore);
         res.end("ok");
         announceSuccess(result);
 
@@ -376,7 +455,7 @@ export async function runLogin(options: RunLoginOptions = {}): Promise<LoginResu
         return;
       }
 
-      res.writeHead(404);
+      res.writeHead(404, noStore);
       res.end("Not found");
     });
 
@@ -393,6 +472,7 @@ export async function runLogin(options: RunLoginOptions = {}): Promise<LoginResu
       }
 
       const port = addr.port;
+      listenPort = port;
       // RFC 8252 §7.3: use IPv4 literal 127.0.0.1 so Linux IPv6 localhost (::1) never mismatches.
       const callbackUrl = `http://127.0.0.1:${port}/callback`;
       const authUrl = `${ITOOL_AUTH_URL}?callback=${encodeURIComponent(callbackUrl)}`;

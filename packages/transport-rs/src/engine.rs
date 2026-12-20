@@ -142,13 +142,15 @@ const HELLO_FLAG_V2_EXT: u16 = 1 << 3;
 const PKT_FLAG_HANDSHAKE_CONFIRM: u16 = 1 << 14;
 const PKT_FLAG_PROBE: u16 = 1 << 15;
 
-const MAX_PATHS: usize = 24;
+const MAX_PATHS: usize = 32;
 const DEFAULT_TURN_MAX_KBPS: u32 = 6_000;
 /// Give direct candidates (LAN, IPv4 Direct, Global IPv6, UPnP/PCP, Dual-STUN predicted)
 /// a 380ms head start before punching Tier 4 TURN relay so direct paths always win first.
 const TURN_PUNCH_HEADSTART_US: u64 = 380_000;
 const PATH_PROBE_INTERVAL_US: u64 = 3_000_000;
 const PATH_PROBE_BACKUP_ON_LAN_INTERVAL_US: u64 = 10_000_000;
+const PATH_SILENCE_EMERGENCY_PROBE_US: u64 = 1_200_000;
+const PATH_EMERGENCY_PROBE_INTERVAL_US: u64 = 500_000;
 const PATH_HOLD_US: u64 = 3_000_000;
 const PATH_HOLD_MAX_US: u64 = 30_000_000;
 const PATH_HYSTERESIS_US: f64 = 5_000.0;
@@ -203,11 +205,15 @@ fn parse_endpoint_entry(raw: &str) -> Option<(SocketAddr, bool, bool)> {
 }
 
 fn sort_local_endpoints(endpoints: &mut Vec<String>) {
+    // Place all confirmed candidates (LAN -> Direct WAN/IPv6/STUN/UPnP -> Tailscale -> TURN relay)
+    // strictly AHEAD of speculative Dual-STUN `pred:` port guesses so symmetric-NAT `turn:`
+    // fallbacks are never crowded out past legacy 16-entry caps or `PathTable` limits.
+    // (`PathTable` still sorts relayed paths into Tier 4 and enforces the 380ms direct head-start.)
     endpoints.sort_by_key(|ep| {
         parse_endpoint_entry(ep)
             .map(|(sa, relayed, predicted)| {
                 let (lan, ts) = classify_peer_addr(sa);
-                (relayed, !lan, ts, predicted)
+                (predicted, relayed, !lan, ts)
             })
             .unwrap_or((true, true, true, true))
     });
@@ -559,7 +565,10 @@ impl PathTable {
             self.entries.push(cand);
         } else if !is_predicted {
             // Never let predicted guesses crowd out real candidates; evict an unresponded predicted
-            // entry first, or else a non-active lower-tier entry.
+            // entry first, then a non-active lower-tier entry, or (if this is our first TURN relay
+            // fallback) an unresponded non-active candidate so TURN fallback is never silently lost.
+            let need_relay_slot =
+                cand.is_relayed() && !self.entries.iter().any(|e| e.is_relayed());
             let evict_pos = self
                 .entries
                 .iter()
@@ -571,6 +580,18 @@ impl PathTable {
                         .filter(|(_, e)| Some(e.key()) != self.active && e.tier() > cand.tier())
                         .max_by_key(|(_, e)| e.tier())
                         .map(|(i, _)| i)
+                })
+                .or_else(|| {
+                    if need_relay_slot {
+                        self.entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, e)| Some(e.key()) != self.active && e.last_rx_us == 0)
+                            .max_by_key(|(_, e)| e.tier())
+                            .map(|(i, _)| i)
+                    } else {
+                        None
+                    }
                 });
             if let Some(pos) = evict_pos {
                 self.entries[pos] = cand;
@@ -1003,6 +1024,12 @@ impl PathTable {
     /// Tier 4 TURN paths while a direct/LAN path is fresh (avoiding idle TURN bandwidth).
     pub fn take_due_probes_keys(&mut self, now_us: u64) -> Vec<PathKey> {
         let active_entry = self.active_entry();
+        let active_silent = active_entry
+            .map(|e| {
+                e.last_rx_us > 0
+                    && now_us.saturating_sub(e.last_rx_us) >= PATH_SILENCE_EMERGENCY_PROBE_US
+            })
+            .unwrap_or(false);
         let active_non_relayed_fresh = active_entry
             .map(|e| !e.is_relayed() && e.is_fresh(now_us))
             .unwrap_or(false);
@@ -1020,10 +1047,12 @@ impl PathTable {
             if e.is_predicted && e.last_rx_us == 0 {
                 continue;
             }
-            if active_non_relayed_fresh && e.is_relayed() {
+            if !active_silent && active_non_relayed_fresh && e.is_relayed() {
                 continue;
             }
-            let interval = if (active_tier0_fresh && e.tier() > 0)
+            let interval = if active_silent {
+                PATH_EMERGENCY_PROBE_INTERVAL_US
+            } else if (active_tier0_fresh && e.tier() > 0)
                 || (active_rfc1918_tier0_fresh && e.is_same_lan_v6)
             {
                 PATH_PROBE_BACKUP_ON_LAN_INTERVAL_US
@@ -1156,12 +1185,47 @@ struct QueuedShard {
     is_parity: bool,
 }
 
+/// Safe payload cap per `PKT_CONTROL` chunk: 1120B payload + 9B control hdr + 20B LSU2 hdr
+/// + 16B AEAD + 48B TURN Send Indication + 48B IPv6/UDP = 1261B <= 1280B IPv6 minimum MTU,
+/// and 65536B / 1120 = 59 chunks <= 128 receiver cap.
+const CTRL_CHUNK_PAYLOAD_CAP: usize = 1120;
+const CTRL_TX_MAX_INFLIGHT_MSGS: u32 = 4;
+const CTRL_TX_BURST_DIRECT: usize = 8;
+const CTRL_TX_BURST_RELAYED: usize = 4;
+
 struct ReliableControlChunk {
     msg_id: u32,
     chunk_idx: u16,
     total_chunks: u16,
     payload: Vec<u8>,
     last_tx_us: u64,
+    tx_attempts: u16,
+}
+
+struct PreparedVideoFrame {
+    epoch: u64,
+    meta: VideoFrameMeta,
+    now_us: u64,
+    random_loss: f32,
+    congestion_loss: f32,
+    is_lan: bool,
+    is_recovery: bool,
+    shard_chunk: usize,
+    prev_total_stripes: u8,
+    fec_policy: AdaptiveFecPolicy,
+    deadline_us: u64,
+}
+
+struct EncodedVideoFrameShards {
+    epoch: u64,
+    meta: VideoFrameMeta,
+    now_us: u64,
+    total_stripes: u8,
+    fec_overhead_pct: u8,
+    added_bytes: usize,
+    max_shard_payload_len: usize,
+    cache_map: HashMap<(u8, u8), CachedShard>,
+    new_queued: Vec<QueuedShard>,
 }
 
 const AUDIO_FLAG_FRAGMENTED: u16 = 1;
@@ -1212,6 +1276,11 @@ struct SharedState {
     remote_box_pub: Option<[u8; 32]>,
     remote_eph_pub: Option<[u8; 32]>,
     paths: PathTable,
+    /// Monotonic timestamp of the most recent active path switch (`0` before any switch).
+    last_path_switch_us: u64,
+    /// First `PKT_VIDEO_SHARD.send_us` transmitted after `last_path_switch_us` (`0` until sent).
+    /// Prevents pre-switch stale-path feedback timestamps from poisoning new-path CC/RTT.
+    first_post_switch_shard_send_us: u64,
     /// Last `(active_key, is_lan, is_relayed)` delivered via `on_state_changed(Connected, ...)`.
     /// Prevents duplicate `Connected` callbacks on unchanged peer/path state.
     last_notified_connected: Option<(Option<PathKey>, bool, bool)>,
@@ -1232,6 +1301,9 @@ struct SharedState {
     cc: DesktopCongestionController,
     fec: AdaptiveFecPolicy,
     ltr: LtrRecoveryTracker,
+    /// Monotonic counter bumped by `reset_recovery()` so a concurrent unlocked RS-FEC encode in
+    /// `send_video_frame()` never commits stale pre-reset shards into the reset queues.
+    recovery_epoch: u64,
     next_frame_id: u32,
     last_encoded_frame_id: u32,
     last_encoded_total_stripes: u8,
@@ -1281,6 +1353,7 @@ struct SharedState {
     audio_rx_pending: HashMap<(bool, u32), AudioReassembly>,
     next_ctrl_msg_id: u32,
     ctrl_tx: VecDeque<ReliableControlChunk>,
+    last_ctrl_burst_us: u64,
     ctrl_acked_id: u32,
     ctrl_rx_highest_delivered: u32,
     ctrl_rx_pending: HashMap<u32, ControlReassembly>,
@@ -1379,6 +1452,9 @@ impl SharedState {
         is_predicted: bool,
     ) -> (bool, bool) {
         let norm = normalize_addr(addr);
+        if nat_map::is_fake_ip(norm.ip()) {
+            return (false, false);
+        }
         let (mut added, mut became_relayed) = self
             .paths
             .add_candidate_ex(norm, false, remote_relayed, is_predicted);
@@ -1407,6 +1483,11 @@ impl SharedState {
     ) -> Option<(TransportState, u32, bool)> {
         if let (Some(old_key), Some(new_key)) = (prev_active, switched) {
             if old_key != new_key {
+                self.last_path_switch_us = now_us.max(1);
+                self.first_post_switch_shard_send_us = 0;
+                self.has_fresh_shard_sample = false;
+                self.last_shard_send_us = 0;
+                self.last_shard_recv_us = 0;
                 if let Some(entry) = self.paths.active_entry().cloned() {
                     let relayed = entry.is_relayed();
                     let priv_lan = entry.is_private_lan && !relayed;
@@ -1438,6 +1519,200 @@ impl SharedState {
         }
         self.sync_cc_active_path();
         None
+    }
+
+    /// Ingests an incoming `PKT_FEEDBACK`, strictly gating RTT/OWD/loss updates on the current
+    /// active path (`rx_key == active_key`) and post-switch shard timestamps so late in-flight
+    /// feedbacks from an old path (e.g. 120ms TURN after switching to 2ms LAN) never poison CC
+    /// or `PathTable`, while still honoring end-to-end LTR decode ACKs and NACK retransmissions.
+    fn ingest_feedback(
+        &mut self,
+        rx_key: PathKey,
+        fb: &FeedbackWire,
+        now_us: u64,
+    ) -> Option<(TransportState, u32, bool)> {
+        let mut state_event = None;
+        let is_active_path = self.paths.active_key() == Some(rx_key);
+        let timing_matches_active = is_active_path
+            && fb.echoed_send_us > 0
+            && (self.last_path_switch_us == 0
+                || (self.first_post_switch_shard_send_us > 0
+                    && fb.echoed_send_us >= self.first_post_switch_shard_send_us));
+        let loss_matches_active = is_active_path
+            && (self.last_path_switch_us == 0
+                || (fb.echoed_send_us > 0 && timing_matches_active)
+                || (fb.echoed_send_us == 0
+                    && now_us.saturating_sub(self.last_path_switch_us) >= 250_000));
+
+        let total_pkts = fb.received_packets.saturating_add(fb.lost_packets);
+        if loss_matches_active && total_pkts >= 4 {
+            self.paths
+                .update_active_loss((fb.lost_packets as f32) / (total_pkts as f32));
+        }
+        if timing_matches_active {
+            if now_us > fb.echoed_send_us {
+                let fb_rtt = now_us - fb.echoed_send_us;
+                if fb_rtt <= 5_000_000 {
+                    self.paths.update_active_rtt(fb_rtt, now_us);
+                }
+            }
+            self.cc.on_feedback(NetworkFeedback {
+                now_us,
+                echoed_send_us: fb.echoed_send_us,
+                recv_now_us: fb.recv_now_us,
+                acked_bytes_total: fb.acked_bytes_total,
+                lost_packets: fb.lost_packets,
+                received_packets: fb.received_packets,
+            });
+            if let Some(ev) = self.emit_connected_if_changed() {
+                state_event = Some(ev);
+            }
+        } else if fb.echoed_send_us == 0
+            && loss_matches_active
+            && (fb.received_packets > 0 || fb.lost_packets > 0)
+        {
+            self.cc.on_loss_only(fb.lost_packets, fb.received_packets);
+        }
+        if fb.last_decoded_frame > 0 {
+            self.ltr
+                .on_frame_decoded_ack(fb.last_decoded_frame, fb.last_acked_ltr_token);
+        }
+        self.queue_nack_retransmits(&fb.nacks, now_us);
+        state_event
+    }
+
+    fn prepare_video_frame(
+        &mut self,
+        mut meta: VideoFrameMeta,
+        data_len: usize,
+    ) -> Result<PreparedVideoFrame, String> {
+        if self.role != Role::Sender {
+            return Err("not a sender".to_string());
+        }
+        if self.state != TransportState::Connected {
+            return Err("transport not connected".to_string());
+        }
+        let epoch = self.recovery_epoch;
+        let now_us = self.now_us();
+        self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
+        let frame_id = self.next_frame_id;
+        meta.frame_id = frame_id;
+        if meta.is_independent() {
+            meta.ref_frame_id = 0;
+        } else {
+            meta.ref_frame_id = self.last_encoded_frame_id;
+        }
+        self.last_encoded_frame_id = frame_id;
+        self.ltr.on_frame_encoded_at(frame_id, &meta, now_us);
+
+        let random_loss = self.cc.random_loss_rate();
+        let congestion_loss = self.cc.congestion_loss_rate();
+        let is_lan = self.cc.is_lan();
+        let is_recovery = (meta.flags & (FRAME_FLAG_KEY | FRAME_FLAG_LTR_REFRESH)) != 0;
+        let shard_chunk = self.active_shard_data_chunk();
+        let prev_total_stripes = self.last_encoded_total_stripes;
+        let fec_policy = self.fec.clone();
+        let srtt_us = self.cc.rtt_us() as u64;
+        let pacing_bps = self.cc.pacing_bitrate_bps().max(300_000.0);
+        // Wire bytes include header/AEAD + up to 25% FEC parity overhead (~1.35x).
+        let est_tx_us = ((data_len as f64) * 1.35 * 8.0 * 1_000_000.0 / pacing_bps) as u64;
+        // Scale frame deadline safely with actual serialization time + SRTT so constrained
+        // WAN links (e.g. 5.5-25 Mbps) never expire valid recovery frames half-sent (#74 P0-2).
+        let lifetime_us = if is_recovery {
+            let serial_limit = est_tx_us
+                .saturating_add(srtt_us.saturating_mul(3))
+                .saturating_add(150_000);
+            (self.frame_deadline_us * 3)
+                .max(serial_limit)
+                .clamp(500_000, 2_000_000)
+        } else {
+            let queued_tx_us = ((self.paced_bytes as f64) * 8.0 * 1_000_000.0 / pacing_bps) as u64;
+            let recent_owd_us = self.cc.max_recent_owd_excess_us(now_us);
+            let jitter_guard_us = if recent_owd_us > 0 {
+                recent_owd_us.min(360_000).saturating_add(80_000)
+            } else {
+                0
+            };
+            self.frame_deadline_us
+                .max(srtt_us.saturating_mul(2).saturating_add(60_000))
+                .max(queued_tx_us.saturating_add(est_tx_us).saturating_add(100_000))
+                .max(jitter_guard_us)
+                .min(700_000)
+        };
+        let deadline_us = now_us.saturating_add(lifetime_us);
+        Ok(PreparedVideoFrame {
+            epoch,
+            meta,
+            now_us,
+            random_loss,
+            congestion_loss,
+            is_lan,
+            is_recovery,
+            shard_chunk,
+            prev_total_stripes,
+            fec_policy,
+            deadline_us,
+        })
+    }
+
+    fn commit_video_frame_shards(
+        &mut self,
+        encoded: EncodedVideoFrameShards,
+    ) -> Result<u32, String> {
+        if self.recovery_epoch != encoded.epoch || self.state != TransportState::Connected {
+            return Err("frame superseded by recovery reset".to_string());
+        }
+        let current_max_chunk = self.active_shard_data_chunk();
+        if encoded.max_shard_payload_len > current_max_chunk {
+            let srtt = self.cc.rtt_us();
+            let now_us = self.now_us();
+            self.ltr.on_recovery_request_at(
+                self.last_encoded_frame_id,
+                0,
+                RECOVERY_EXPIRED,
+                now_us,
+                srtt,
+            );
+            return Err("frame shards exceed active path PMTU".to_string());
+        }
+        let frame_id = encoded.meta.frame_id;
+        self.last_encoded_total_stripes = encoded.total_stripes;
+        if encoded.meta.is_independent() {
+            self.paced_shards.clear();
+            self.paced_bytes = 0;
+            // Drop stale Priority-1 NACK retransmissions for frames superseded by this
+            // independent recovery frame so they never compete with the new IDR/LTR-P!
+            self.urgent_shards.retain(|sh| sh.meta.frame_id >= frame_id);
+        }
+        for item in encoded.new_queued {
+            self.paced_shards.push_back(item);
+        }
+        self.paced_bytes += encoded.added_bytes;
+        let queued_now = self.paced_bytes;
+        self.cc.set_queued_bytes(queued_now);
+        self.last_fec_overhead_pct = encoded.fec_overhead_pct;
+        self.retransmit_cache.push_back((
+            frame_id,
+            CachedFrameShards {
+                created_us: encoded.now_us,
+                shards: encoded.cache_map,
+            },
+        ));
+        // Keep max(128 frames, 600ms) for 120fps Wi-Fi/WAN NACK recovery (hard cap 256 frames).
+        while self.retransmit_cache.len() > MAX_RETRANSMIT_CACHE_HARD_FRAMES
+            || (self.retransmit_cache.len() > MAX_RETRANSMIT_CACHE_MIN_FRAMES
+                && self
+                    .retransmit_cache
+                    .front()
+                    .map(|(_, c)| {
+                        encoded.now_us.saturating_sub(c.created_us) > RETRANSMIT_CACHE_MIN_WINDOW_US
+                    })
+                    .unwrap_or(false))
+        {
+            self.retransmit_cache.pop_front();
+        }
+        self.frames_sent += 1;
+        Ok(frame_id)
     }
 
     /// Drops queued/cached video shards exceeding `max_chunk` after an `EMSGSIZE` error
@@ -2490,9 +2765,84 @@ fn unix_ms() -> u64 {
 
 fn format_endpoint(ip: &str, port: u16) -> Option<String> {
     let parsed: IpAddr = ip.trim().parse().ok()?;
+    if parsed.is_unspecified() || nat_map::is_fake_ip(parsed) {
+        return None;
+    }
     Some(match parsed {
         IpAddr::V4(v4) => format!("{v4}:{port}"),
         IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    })
+}
+
+fn encode_video_frame_shards(
+    prepared: PreparedVideoFrame,
+    data: &[u8],
+) -> Result<EncodedVideoFrameShards, String> {
+    let shards = fragment_video_frame_ex(
+        prepared.meta,
+        data,
+        prepared.now_us,
+        prepared.shard_chunk,
+        prepared.prev_total_stripes,
+        |k| {
+            prepared.fec_policy.parity_shards_for_network(
+                k,
+                prepared.random_loss,
+                prepared.congestion_loss,
+                prepared.is_recovery,
+                prepared.is_lan,
+            )
+        },
+    )
+    .ok_or_else(|| "frame fragmentation failed".to_string())?;
+
+    let total_stripes = shards.first().map(|sh| sh.total_stripes).unwrap_or(1);
+    let mut data_count = 0usize;
+    let mut parity_count = 0usize;
+    let mut cache_map = HashMap::with_capacity(shards.len());
+    let mut new_queued = Vec::with_capacity(shards.len());
+    let mut added_bytes = 0usize;
+    let mut max_shard_payload_len = 0usize;
+
+    for shard in shards {
+        let is_parity = shard.shard_in_stripe >= shard.stripe_data_shards;
+        max_shard_payload_len = max_shard_payload_len.max(shard.payload.len());
+        if is_parity {
+            parity_count += 1;
+        } else {
+            data_count += 1;
+            cache_map.insert(
+                (shard.stripe_id, shard.shard_in_stripe),
+                CachedShard {
+                    shard: shard.clone(),
+                    first_tx_us: 0,
+                    last_retransmit_us: 0,
+                },
+            );
+        }
+        added_bytes += shard.payload.len() + 64;
+        new_queued.push(QueuedShard {
+            shard,
+            deadline_us: prepared.deadline_us,
+            is_parity,
+        });
+    }
+    let fec_overhead_pct = if data_count > 0 {
+        ((parity_count * 100) / data_count).min(100) as u8
+    } else {
+        0
+    };
+
+    Ok(EncodedVideoFrameShards {
+        epoch: prepared.epoch,
+        meta: prepared.meta,
+        now_us: prepared.now_us,
+        total_stripes,
+        fec_overhead_pct,
+        added_bytes,
+        max_shard_payload_len,
+        cache_map,
+        new_queued,
     })
 }
 
@@ -2623,14 +2973,7 @@ impl TransportEngine {
             }
         }
         // Keep private LAN endpoints first, then Direct WAN (IPv4 + Global IPv6), then Tailscale.
-        endpoints.sort_by_key(|ep| {
-            ep.parse::<SocketAddr>()
-                .map(|sa| {
-                    let (lan, ts) = classify_peer_addr(sa);
-                    (!lan, ts)
-                })
-                .unwrap_or((true, true))
-        });
+        sort_local_endpoints(&mut endpoints);
         if endpoints.is_empty() {
             let fallback_ip = if local_addr.ip().is_unspecified() {
                 "127.0.0.1".to_string()
@@ -2741,6 +3084,8 @@ impl TransportEngine {
             remote_box_pub: None,
             remote_eph_pub: None,
             paths: initial_paths,
+            last_path_switch_us: 0,
+            first_post_switch_shard_send_us: 0,
             last_notified_connected: None,
             cipher: None,
             handshake_started_us: 0,
@@ -2758,6 +3103,7 @@ impl TransportEngine {
             cc: DesktopCongestionController::new(cfg.cc),
             fec: AdaptiveFecPolicy::default(),
             ltr: LtrRecoveryTracker::new(cfg.supports_ltr),
+            recovery_epoch: 0,
             next_frame_id: 0,
             last_encoded_frame_id: 0,
             last_encoded_total_stripes: 0,
@@ -2799,6 +3145,7 @@ impl TransportEngine {
             audio_rx_pending: HashMap::new(),
             next_ctrl_msg_id: 0,
             ctrl_tx: VecDeque::with_capacity(32),
+            last_ctrl_burst_us: 0,
             ctrl_acked_id: 0,
             ctrl_rx_highest_delivered: 0,
             ctrl_rx_pending: HashMap::new(),
@@ -2971,15 +3318,27 @@ impl TransportEngine {
 
         // Asynchronous PCP / NAT-PMP / UPnP IGD proactive router port mapping (never blocks LAN!).
         if !is_offline_test {
+            let local_v4_hint = cfg.advertised_ips.iter().find_map(|raw| {
+                match raw.trim().parse::<IpAddr>().ok()? {
+                    IpAddr::V4(v4)
+                        if nat_map::is_rfc1918_ipv4(v4) && !nat_map::is_fake_ip_ipv4(v4) =>
+                    {
+                        Some(v4)
+                    }
+                    _ => None,
+                }
+            });
             let m_shared = Arc::clone(&shared);
             let m_running = Arc::clone(&running);
             let m_waiter = Arc::clone(&waiter);
             let _ = thread::Builder::new()
                 .name("linkshell-nat-map".to_string())
                 .spawn(move || {
-                    if let Some(mapping) =
-                        nat_map::discover_and_map_port(local_port, nat_map::DEFAULT_LEASE_SECS)
-                    {
+                    if let Some(mapping) = nat_map::discover_and_map_port_with_hint(
+                        local_port,
+                        nat_map::DEFAULT_LEASE_SECS,
+                        local_v4_hint,
+                    ) {
                         if !m_running.load(Ordering::SeqCst) {
                             mapping.release_nonblocking();
                             return;
@@ -3381,189 +3740,30 @@ impl TransportEngine {
 
     pub fn send_video_frame(
         &self,
-        mut meta: VideoFrameMeta,
+        meta: VideoFrameMeta,
         data: &[u8],
     ) -> Result<u32, String> {
         if data.is_empty() || data.len() > MAX_FRAME_BYTES {
             return Err("frame payload out of range".to_string());
         }
 
-        // Phase 1 (short lock): assign frame_id, snapshot CC/FEC/PMTU parameters, release lock
-        // BEFORE running fragmentation + Cauchy RS-FEC encoding so `io_loop` never stalls!
-        let (
-            frame_id,
-            now_us,
-            random_loss,
-            congestion_loss,
-            is_lan,
-            is_recovery,
-            shard_chunk,
-            prev_total_stripes,
-            fec_policy,
-            deadline_us,
-        ) = {
+        // Phase 1 (short lock): assign frame_id, snapshot recovery_epoch + CC/FEC/PMTU parameters,
+        // and release lock BEFORE running fragmentation + Cauchy RS-FEC encoding so `io_loop` never stalls!
+        let prepared = {
             let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
-            if s.role != Role::Sender {
-                return Err("not a sender".to_string());
-            }
-            if s.state != TransportState::Connected {
-                return Err("transport not connected".to_string());
-            }
-            let now_us = s.now_us();
-            s.next_frame_id = s.next_frame_id.wrapping_add(1).max(1);
-            let frame_id = s.next_frame_id;
-            meta.frame_id = frame_id;
-            if meta.is_independent() {
-                meta.ref_frame_id = 0;
-            } else {
-                meta.ref_frame_id = s.last_encoded_frame_id;
-            }
-            s.last_encoded_frame_id = frame_id;
-            s.ltr.on_frame_encoded_at(frame_id, &meta, now_us);
-
-            let random_loss = s.cc.random_loss_rate();
-            let congestion_loss = s.cc.congestion_loss_rate();
-            let is_lan = s.cc.is_lan();
-            let is_recovery = (meta.flags & (FRAME_FLAG_KEY | FRAME_FLAG_LTR_REFRESH)) != 0;
-            let shard_chunk = s.active_shard_data_chunk();
-            let prev_total_stripes = s.last_encoded_total_stripes;
-            let fec_policy = s.fec.clone();
-            let srtt_us = s.cc.rtt_us() as u64;
-            let pacing_bps = s.cc.pacing_bitrate_bps().max(300_000.0);
-            // Wire bytes include header/AEAD + up to 25% FEC parity overhead (~1.35x).
-            let est_tx_us = ((data.len() as f64) * 1.35 * 8.0 * 1_000_000.0 / pacing_bps) as u64;
-            // Scale frame deadline safely with actual serialization time + SRTT so constrained
-            // WAN links (e.g. 5.5-25 Mbps) never expire valid recovery frames half-sent (#74 P0-2).
-            let lifetime_us = if is_recovery {
-                let serial_limit = est_tx_us
-                    .saturating_add(srtt_us.saturating_mul(3))
-                    .saturating_add(150_000);
-                (s.frame_deadline_us * 3)
-                    .max(serial_limit)
-                    .clamp(500_000, 2_000_000)
-            } else {
-                let queued_tx_us =
-                    ((s.paced_bytes as f64) * 8.0 * 1_000_000.0 / pacing_bps) as u64;
-                let recent_owd_us = s.cc.max_recent_owd_excess_us(now_us);
-                let jitter_guard_us = if recent_owd_us > 0 {
-                    recent_owd_us.min(360_000).saturating_add(80_000)
-                } else {
-                    0
-                };
-                s.frame_deadline_us
-                    .max(srtt_us.saturating_mul(2).saturating_add(60_000))
-                    .max(queued_tx_us.saturating_add(est_tx_us).saturating_add(100_000))
-                    .max(jitter_guard_us)
-                    .min(700_000)
-            };
-            let deadline_us = now_us.saturating_add(lifetime_us);
-            (
-                frame_id,
-                now_us,
-                random_loss,
-                congestion_loss,
-                is_lan,
-                is_recovery,
-                shard_chunk,
-                prev_total_stripes,
-                fec_policy,
-                deadline_us,
-            )
+            s.prepare_video_frame(meta, data.len())?
         };
 
         // Phase 2 (UNLOCKED): fragment Annex-B payload & run SIMD Cauchy RS-FEC encoding!
-        let shards = fragment_video_frame_ex(
-            meta,
-            data,
-            now_us,
-            shard_chunk,
-            prev_total_stripes,
-            |k| {
-                fec_policy.parity_shards_for_network(
-                    k,
-                    random_loss,
-                    congestion_loss,
-                    is_recovery,
-                    is_lan,
-                )
-            },
-        )
-        .ok_or_else(|| "frame fragmentation failed".to_string())?;
+        let encoded = encode_video_frame_shards(prepared, data)?;
 
-        let total_stripes = shards.first().map(|sh| sh.total_stripes).unwrap_or(1);
-        let mut data_count = 0usize;
-        let mut parity_count = 0usize;
-        let mut cache_map = HashMap::with_capacity(shards.len());
-        let mut new_queued = Vec::with_capacity(shards.len());
-        let mut added_bytes = 0usize;
-
-        for shard in shards {
-            let is_parity = shard.shard_in_stripe >= shard.stripe_data_shards;
-            if is_parity {
-                parity_count += 1;
-            } else {
-                data_count += 1;
-                cache_map.insert(
-                    (shard.stripe_id, shard.shard_in_stripe),
-                    CachedShard {
-                        shard: shard.clone(),
-                        first_tx_us: 0,
-                        last_retransmit_us: 0,
-                    },
-                );
-            }
-            added_bytes += shard.payload.len() + 64;
-            new_queued.push(QueuedShard {
-                shard,
-                deadline_us,
-                is_parity,
-            });
-        }
-        let fec_overhead_pct = if data_count > 0 {
-            ((parity_count * 100) / data_count).min(100) as u8
-        } else {
-            0
-        };
-
-        // Phase 3 (short lock): enqueue pre-built shards. Never stack multiple independent frames
-        // in `paced_shards` (#74 P0-2): a new independent recovery frame supersedes older queued
-        // frames so at most ONE independent recovery frame is ever queued at a time.
-        {
+        // Phase 3 (short lock): validate `recovery_epoch` (aborting cleanly if `reset_recovery()`
+        // ran during Phase 2!) and enqueue pre-built shards. Never stack multiple independent frames
+        // in `paced_shards` (#74 P0-2): a new independent recovery frame supersedes older queued frames.
+        let frame_id = {
             let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
-            s.last_encoded_total_stripes = total_stripes;
-            if meta.is_independent() {
-                s.paced_shards.clear();
-                s.paced_bytes = 0;
-                // Drop stale Priority-1 NACK retransmissions for frames superseded by this
-                // independent recovery frame so they never compete with the new IDR/LTR-P!
-                s.urgent_shards.retain(|sh| sh.meta.frame_id >= frame_id);
-            }
-            for item in new_queued {
-                s.paced_shards.push_back(item);
-            }
-            s.paced_bytes += added_bytes;
-            let queued_now = s.paced_bytes;
-            s.cc.set_queued_bytes(queued_now);
-            s.last_fec_overhead_pct = fec_overhead_pct;
-            s.retransmit_cache.push_back((
-                frame_id,
-                CachedFrameShards {
-                    created_us: now_us,
-                    shards: cache_map,
-                },
-            ));
-            // Keep max(128 frames, 600ms) for 120fps Wi-Fi/WAN NACK recovery (hard cap 256 frames).
-            while s.retransmit_cache.len() > MAX_RETRANSMIT_CACHE_HARD_FRAMES
-                || (s.retransmit_cache.len() > MAX_RETRANSMIT_CACHE_MIN_FRAMES
-                    && s.retransmit_cache
-                        .front()
-                        .map(|(_, c)| now_us.saturating_sub(c.created_us) > RETRANSMIT_CACHE_MIN_WINDOW_US)
-                        .unwrap_or(false))
-            {
-                s.retransmit_cache.pop_front();
-            }
-            s.frames_sent += 1;
-        }
+            s.commit_video_frame_shards(encoded)?
+        };
         self.wake_io();
         Ok(frame_id)
     }
@@ -3727,7 +3927,7 @@ impl TransportEngine {
             let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
             s.next_ctrl_msg_id = s.next_ctrl_msg_id.wrapping_add(1).max(1);
             let msg_id = s.next_ctrl_msg_id;
-            let chunk_cap = MAX_PLAINTEXT_BYTES - 12;
+            let chunk_cap = CTRL_CHUNK_PAYLOAD_CAP;
             let total = data.len().div_ceil(chunk_cap);
             for (idx, slice) in data.chunks(chunk_cap).enumerate() {
                 s.ctrl_tx.push_back(ReliableControlChunk {
@@ -3736,6 +3936,7 @@ impl TransportEngine {
                     total_chunks: total as u16,
                     payload: slice.to_vec(),
                     last_tx_us: 0,
+                    tx_attempts: 0,
                 });
             }
         }
@@ -3752,11 +3953,15 @@ impl TransportEngine {
     pub fn reset_recovery(&self) -> Result<(), String> {
         {
             let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
+            s.recovery_epoch = s.recovery_epoch.wrapping_add(1);
             s.ltr.reset_require_keyframe();
             s.paced_shards.clear();
             s.paced_bytes = 0;
             s.cc.set_queued_bytes(0);
             s.urgent_shards.clear();
+            s.retransmit_cache.clear();
+            s.last_encoded_frame_id = 0;
+            s.last_encoded_total_stripes = 0;
             s.reassembler.reset();
             s.audio_rx_pending.clear();
             s.last_decoded_frame = 0;
@@ -4137,14 +4342,16 @@ fn io_loop(
                                         ));
                                     }
                                     if let Some(mapped) = mapped_addr {
-                                        let mep = format_endpoint_entry(mapped, false, false);
-                                        if !s.local_endpoints.contains(&mep) {
-                                            s.local_endpoints.push(mep);
-                                            sort_local_endpoints(&mut s.local_endpoints);
-                                            if s.offer_or_answer_emitted {
-                                                turn_local_cands.push(
-                                                    turn::format_local_candidate_json(mapped, false),
-                                                );
+                                        if !nat_map::is_fake_ip(mapped.ip()) {
+                                            let mep = format_endpoint_entry(mapped, false, false);
+                                            if !s.local_endpoints.contains(&mep) {
+                                                s.local_endpoints.push(mep);
+                                                sort_local_endpoints(&mut s.local_endpoints);
+                                                if s.offer_or_answer_emitted {
+                                                    turn_local_cands.push(
+                                                        turn::format_local_candidate_json(mapped, false),
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -4196,17 +4403,22 @@ fn io_loop(
                                 .and_then(|ds| ds.on_response(from, payload_slice))
                             {
                                 let norm = normalize_addr(res.reflexive);
-                                let ep = format_endpoint_entry(norm, false, false);
-                                if !s.local_endpoints.contains(&ep) {
-                                    s.local_endpoints.push(ep);
-                                    sort_local_endpoints(&mut s.local_endpoints);
-                                    if s.offer_or_answer_emitted {
-                                        stun_local_cands
-                                            .push(turn::format_local_candidate_json(norm, false));
+                                if !nat_map::is_fake_ip(norm.ip()) {
+                                    let ep = format_endpoint_entry(norm, false, false);
+                                    if !s.local_endpoints.contains(&ep) {
+                                        s.local_endpoints.push(ep);
+                                        sort_local_endpoints(&mut s.local_endpoints);
+                                        if s.offer_or_answer_emitted {
+                                            stun_local_cands
+                                                .push(turn::format_local_candidate_json(norm, false));
+                                        }
                                     }
                                 }
                                 for pred in res.predicted {
                                     let pnorm = normalize_addr(pred);
+                                    if nat_map::is_fake_ip(pnorm.ip()) {
+                                        continue;
+                                    }
                                     let pep = format_endpoint_entry(pnorm, false, true);
                                     if !s.local_endpoints.contains(&pep) {
                                         s.local_endpoints.push(pep);
@@ -4397,18 +4609,22 @@ fn io_loop(
                                         }
                                         PKT_VIDEO_SHARD => {
                                             if let Some(shard) = VideoShard::decode(&plain_buf) {
-                                                if s.last_shard_recv_us > 0
-                                                    && !s.reassembler.needs_recovery()
+                                                if s.paths.active_key() == Some(rx_key)
+                                                    && shard.send_us >= s.last_shard_send_us
                                                 {
-                                                    let gap =
-                                                        now_us.saturating_sub(s.last_shard_recv_us);
-                                                    if (60_000..=420_000).contains(&gap) {
-                                                        s.record_rx_jitter(now_us, gap);
+                                                    if s.last_shard_recv_us > 0
+                                                        && !s.reassembler.needs_recovery()
+                                                    {
+                                                        let gap =
+                                                            now_us.saturating_sub(s.last_shard_recv_us);
+                                                        if (60_000..=420_000).contains(&gap) {
+                                                            s.record_rx_jitter(now_us, gap);
+                                                        }
                                                     }
+                                                    s.last_shard_send_us = shard.send_us;
+                                                    s.last_shard_recv_us = now_us;
+                                                    s.has_fresh_shard_sample = true;
                                                 }
-                                                s.last_shard_send_us = shard.send_us;
-                                                s.last_shard_recv_us = now_us;
-                                                s.has_fresh_shard_sample = true;
                                                 s.recv_acked_bytes += payload_slice.len() as u64;
                                                 if let Some(frame) =
                                                     s.reassembler.on_shard(shard, now_us)
@@ -4436,48 +4652,11 @@ fn io_loop(
                                         }
                                         PKT_FEEDBACK => {
                                             if let Some(fb) = FeedbackWire::decode(&plain_buf) {
-                                                let total_pkts =
-                                                    fb.received_packets.saturating_add(fb.lost_packets);
-                                                if total_pkts >= 4 {
-                                                    s.paths.update_active_loss(
-                                                        (fb.lost_packets as f32) / (total_pkts as f32),
-                                                    );
-                                                }
-                                                if fb.echoed_send_us > 0 {
-                                                    if now_us > fb.echoed_send_us {
-                                                        let fb_rtt = now_us - fb.echoed_send_us;
-                                                        if fb_rtt <= 5_000_000 {
-                                                            s.paths
-                                                                .update_active_rtt(fb_rtt, now_us);
-                                                        }
-                                                    }
-                                                    s.cc.on_feedback(NetworkFeedback {
-                                                        now_us,
-                                                        echoed_send_us: fb.echoed_send_us,
-                                                        recv_now_us: fb.recv_now_us,
-                                                        acked_bytes_total: fb.acked_bytes_total,
-                                                        lost_packets: fb.lost_packets,
-                                                        received_packets: fb.received_packets,
-                                                    });
-                                                    if let Some(ev) = s.emit_connected_if_changed()
-                                                    {
-                                                        state_event = Some(ev);
-                                                    }
-                                                } else if fb.received_packets > 0
-                                                    || fb.lost_packets > 0
+                                                if let Some(ev) =
+                                                    s.ingest_feedback(rx_key, &fb, now_us)
                                                 {
-                                                    s.cc.on_loss_only(
-                                                        fb.lost_packets,
-                                                        fb.received_packets,
-                                                    );
+                                                    state_event = Some(ev);
                                                 }
-                                                if fb.last_decoded_frame > 0 {
-                                                    s.ltr.on_frame_decoded_ack(
-                                                        fb.last_decoded_frame,
-                                                        fb.last_acked_ltr_token,
-                                                    );
-                                                }
-                                                s.queue_nack_retransmits(&fb.nacks, now_us);
                                                 // Read-only peek so 15ms feedback never mutates `consecutive_skips`!
                                                 emit_advice = Some(s.peek_encoder_advice(50));
                                             }
@@ -4669,6 +4848,9 @@ fn io_loop(
                                                     let acked = s.ctrl_acked_id;
                                                     s.ctrl_tx
                                                         .retain(|c| c.msg_id > acked);
+                                                    if s.ctrl_tx.is_empty() {
+                                                        s.last_ctrl_burst_us = 0;
+                                                    }
                                                 }
                                             } else {
                                                 let chunk_idx = u16::from_be_bytes([
@@ -5272,39 +5454,109 @@ fn io_loop(
                         }
                         did_work = true;
                     }
-                    let mut ctrl_sends: Vec<(u32, u16, u16, Vec<u8>)> = Vec::new();
-                    for chunk in s.ctrl_tx.iter_mut().take(4) {
-                        if chunk.last_tx_us == 0 || now_us.saturating_sub(chunk.last_tx_us) >= 25_000
-                        {
-                            chunk.last_tx_us = now_us;
-                            ctrl_sends.push((
-                                chunk.msg_id,
-                                chunk.chunk_idx,
-                                chunk.total_chunks,
-                                chunk.payload.clone(),
-                            ));
+                    if let Some(head_msg_id) = s.ctrl_tx.front().map(|c| c.msg_id) {
+                        let max_msg_id =
+                            head_msg_id.saturating_add(CTRL_TX_MAX_INFLIGHT_MSGS - 1);
+                        let is_relayed = s.is_active_relayed();
+                        let burst_cap = if is_relayed {
+                            CTRL_TX_BURST_RELAYED
+                        } else {
+                            CTRL_TX_BURST_DIRECT
+                        };
+                        let burst_gap_us = if is_relayed {
+                            4_000
+                        } else if s.cc.is_lan() {
+                            500
+                        } else {
+                            1_500
+                        };
+                        let rtt_us = s.cc.rtt_us() as u64;
+                        let base_rto_us = if rtt_us > 0 {
+                            rtt_us.saturating_mul(2).clamp(35_000, 400_000)
+                        } else {
+                            50_000
+                        };
+
+                        let mut unsent_due: Vec<usize> = Vec::new();
+                        let mut retransmit_due: Vec<usize> = Vec::new();
+                        for (idx, chunk) in s.ctrl_tx.iter().enumerate() {
+                            if chunk.msg_id > max_msg_id {
+                                break;
+                            }
+                            if chunk.last_tx_us == 0 {
+                                unsent_due.push(idx);
+                            } else {
+                                let shift = chunk.tx_attempts.saturating_sub(1).min(5) as u32;
+                                let rto_us = (base_rto_us << shift).min(1_000_000);
+                                if now_us.saturating_sub(chunk.last_tx_us) >= rto_us {
+                                    retransmit_due.push(idx);
+                                }
+                            }
                         }
-                    }
-                    for (msg_id, idx, total, payload) in ctrl_sends {
-                        body_buf.clear();
-                        body_buf.push(0);
-                        body_buf.extend_from_slice(&msg_id.to_be_bytes());
-                        body_buf.extend_from_slice(&idx.to_be_bytes());
-                        body_buf.extend_from_slice(&total.to_be_bytes());
-                        body_buf.extend_from_slice(&payload);
-                        let _ = send_sealed(
-                            &socket,
-                            socket_is_v6,
-                            &mut s,
-                            PKT_CONTROL,
-                            0,
-                            &body_buf,
-                            true,
-                            now_us,
-                            &mut wire_buf,
-                            &mut turn_scratch,
-                        );
-                        did_work = true;
+
+                        let total_due = unsent_due.len() + retransmit_due.len();
+                        if total_due > 0 {
+                            let since_burst = now_us.saturating_sub(s.last_ctrl_burst_us);
+                            if s.last_ctrl_burst_us > 0 && since_burst < burst_gap_us {
+                                let rem = burst_gap_us.saturating_sub(since_burst).max(200);
+                                sleep_us = sleep_us.min(rem);
+                            } else {
+                                let selected: Vec<usize> = unsent_due
+                                    .into_iter()
+                                    .chain(retransmit_due)
+                                    .take(burst_cap)
+                                    .collect();
+                                let mut sent_count = 0usize;
+                                let mut hit_would_block = false;
+                                for idx in selected {
+                                    let Some((msg_id, chunk_idx, total_chunks, payload)) =
+                                        s.ctrl_tx.get(idx).map(|c| {
+                                            (c.msg_id, c.chunk_idx, c.total_chunks, c.payload.clone())
+                                        })
+                                    else {
+                                        continue;
+                                    };
+                                    body_buf.clear();
+                                    body_buf.push(0);
+                                    body_buf.extend_from_slice(&msg_id.to_be_bytes());
+                                    body_buf.extend_from_slice(&chunk_idx.to_be_bytes());
+                                    body_buf.extend_from_slice(&total_chunks.to_be_bytes());
+                                    body_buf.extend_from_slice(&payload);
+                                    match send_sealed(
+                                        &socket,
+                                        socket_is_v6,
+                                        &mut s,
+                                        PKT_CONTROL,
+                                        0,
+                                        &body_buf,
+                                        true,
+                                        now_us,
+                                        &mut wire_buf,
+                                        &mut turn_scratch,
+                                    ) {
+                                        SendOutcome::Sent => {
+                                            if let Some(c) = s.ctrl_tx.get_mut(idx) {
+                                                c.last_tx_us = now_us.max(1);
+                                                c.tx_attempts = c.tx_attempts.saturating_add(1);
+                                            }
+                                            sent_count += 1;
+                                            did_work = true;
+                                        }
+                                        SendOutcome::WouldBlock => {
+                                            hit_would_block = true;
+                                            sleep_us = sleep_us.min(250);
+                                            break;
+                                        }
+                                        SendOutcome::MsgTooLong | SendOutcome::Failed => break,
+                                    }
+                                }
+                                if !hit_would_block && sent_count >= burst_cap && total_due > sent_count
+                                {
+                                    s.last_ctrl_burst_us = now_us.max(1);
+                                    sleep_us = sleep_us.min(burst_gap_us);
+                                }
+                            }
+                        }
                     }
 
                     // Priority 1: Paced NACK retransmitted shards (Sender).
@@ -5332,6 +5584,11 @@ fn io_loop(
                                 &mut turn_scratch,
                             ) {
                                 SendOutcome::Sent => {
+                                    if s.last_path_switch_us > 0
+                                        && s.first_post_switch_shard_send_us == 0
+                                    {
+                                        s.first_post_switch_shard_send_us = shard.send_us.max(1);
+                                    }
                                     did_work = true;
                                 }
                                 SendOutcome::WouldBlock => {
@@ -5434,6 +5691,12 @@ fn io_loop(
                                     &mut turn_scratch,
                                 ) {
                                     SendOutcome::Sent => {
+                                        if s.last_path_switch_us > 0
+                                            && s.first_post_switch_shard_send_us == 0
+                                        {
+                                            s.first_post_switch_shard_send_us =
+                                                item.shard.send_us.max(1);
+                                        }
                                         s.paced_bytes = s.paced_bytes.saturating_sub(item_bytes);
                                         if item.shard.meta.is_independent() {
                                             s.ltr.touch_recovery_tx_us(
@@ -10457,5 +10720,617 @@ mod tests {
             s.emit_connected_if_changed().is_none(),
             "subsequent check on same Tailscale peer must deduplicate"
         );
+    }
+
+    #[test]
+    fn multichunk_control_above_4736_bytes_reassembles_and_backs_off_without_flood() {
+        use std::sync::atomic::AtomicUsize;
+
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 200,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: recv_id.clone(),
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 200,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+
+        let proxy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let sender_addr: SocketAddr = format!("127.0.0.1:{}", sender.local_port()).parse().unwrap();
+        let recv_addr: SocketAddr = format!("127.0.0.1:{}", receiver.local_port()).parse().unwrap();
+
+        let drop_sender_ctrl_indices = Arc::new(Mutex::new(vec![0usize, 11usize, 30usize]));
+        let blackhole_ctrl_acks = Arc::new(AtomicBool::new(false));
+        let sender_ctrl_tx_count = Arc::new(AtomicUsize::new(0));
+        let proxy_run = Arc::new(AtomicBool::new(true));
+
+        let drops_t = Arc::clone(&drop_sender_ctrl_indices);
+        let bh_t = Arc::clone(&blackhole_ctrl_acks);
+        let cnt_t = Arc::clone(&sender_ctrl_tx_count);
+        let pr_t = Arc::clone(&proxy_run);
+        let proxy_handle = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut seen_sender_ctrl = 0usize;
+            while pr_t.load(Ordering::Relaxed) {
+                match proxy.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        let dst = if src == sender_addr { recv_addr } else { sender_addr };
+                        if n >= 20 && buf[5] == PKT_CONTROL {
+                            if src == sender_addr {
+                                let seq_idx = seen_sender_ctrl;
+                                seen_sender_ctrl += 1;
+                                cnt_t.fetch_add(1, Ordering::SeqCst);
+                                if drops_t.lock().unwrap().contains(&seq_idx) {
+                                    continue;
+                                }
+                            } else if bh_t.load(Ordering::SeqCst) {
+                                // Drop receiver's PKT_CONTROL ACKs during anti-flood test phase.
+                                continue;
+                            }
+                        }
+                        let _ = proxy.send_to(&buf[..n], dst);
+                    }
+                    Err(_) => thread::sleep(Duration::from_micros(200)),
+                }
+            }
+        });
+
+        let raw_offer = sender.sender_local_offer_json().unwrap();
+        let proxied_offer = raw_offer.replace(
+            &format!("127.0.0.1:{}", sender.local_port()),
+            &format!("127.0.0.1:{proxy_port}"),
+        );
+        let raw_answer = receiver.receiver_connect_offer_json(&proxied_offer).unwrap();
+        let proxied_answer = raw_answer.replace(
+            &format!("127.0.0.1:{}", receiver.local_port()),
+            &format!("127.0.0.1:{proxy_port}"),
+        );
+        sender.sender_accept_answer_json(&proxied_answer).unwrap();
+
+        let t0 = Instant::now();
+        while !(sender_cb.connected.load(Ordering::SeqCst)
+            && recv_cb.connected.load(Ordering::SeqCst))
+        {
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // 1. Send >=5-chunk (6,500B Retina cursor PNG JSON), 15-chunk (16,000B), and max 65,536B (59-chunk)
+        //    messages with packet drops across chunks; ALL must reassemble cleanly with ZERO deadlock!
+        let msg_6k: Vec<u8> = (0..6_500usize).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        let msg_16k: Vec<u8> = (0..16_000usize).map(|i| ((i * 31 + 11) & 0xff) as u8).collect();
+        let msg_64k: Vec<u8> = (0..65_536usize).map(|i| ((i * 7 + 29) & 0xff) as u8).collect();
+        sender.send_control(&msg_6k).unwrap();
+        sender.send_control(&msg_16k).unwrap();
+        sender.send_control(&msg_64k).unwrap();
+
+        let w = Instant::now();
+        while recv_cb.controls.lock().unwrap().len() < 3
+            || !sender.shared.lock().unwrap().ctrl_tx.is_empty()
+        {
+            assert!(
+                w.elapsed() < Duration::from_secs(3),
+                "large multi-chunk PKT_CONTROL deadlocked! delivered={} ctrl_tx_rem={}",
+                recv_cb.controls.lock().unwrap().len(),
+                sender.shared.lock().unwrap().ctrl_tx.len()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let delivered = recv_cb.controls.lock().unwrap();
+            assert_eq!(delivered[0], msg_6k);
+            assert_eq!(delivered[1], msg_16k);
+            assert_eq!(delivered[2], msg_64k);
+        }
+
+        // 2. Anti-flood check: with ACKs blackholed, a 6-chunk message (~6,500B) must back off
+        //    exponentially (35ms -> 70ms -> 140ms -> 280ms) instead of flooding every 25ms!
+        blackhole_ctrl_acks.store(true, Ordering::SeqCst);
+        sender_ctrl_tx_count.store(0, Ordering::SeqCst);
+        sender.send_control(&msg_6k).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        let sent_400ms = sender_ctrl_tx_count.load(Ordering::SeqCst);
+        // 6 chunks * (initial + ~4 backed-off retransmits) <= 36 pkts (vs ~96 pkts under fixed 25ms flood).
+        assert!(
+            sent_400ms >= 6 && sent_400ms <= 42,
+            "6-chunk unacked control must back off cleanly without flooding (sent {sent_400ms} pkts in 400ms)"
+        );
+
+        // Re-enable ACKs -> receiver re-ACKs duplicate msg_id and drains sender's ctrl_tx cleanly!
+        blackhole_ctrl_acks.store(false, Ordering::SeqCst);
+        let w2 = Instant::now();
+        while !sender.shared.lock().unwrap().ctrl_tx.is_empty() {
+            assert!(w2.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        proxy_run.store(false, Ordering::SeqCst);
+        let _ = proxy_handle.join();
+    }
+
+    #[test]
+    fn symmetric_nat_preserves_turn_candidate_ahead_of_12_pred_candidates_and_connects() {
+        let coturn = MockCoturnServer::start("1799999999:symturn", "sym-secret", false);
+        let turn_json = coturn.turn_servers_json("1799999999:symturn", "sym-secret");
+
+        // 2 mock STUN servers creating a +2 linear-stride symmetric NAT (generates 12 `pred:` entries).
+        let stun1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stun2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stun1_addr = stun1.local_addr().unwrap();
+        let stun2_addr = stun2.local_addr().unwrap();
+        let spawn_stun = |sock: UdpSocket, port: u16| {
+            thread::spawn(move || {
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 512];
+                if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                    if stun::is_stun_packet(&buf[..n]) {
+                        let mut tx_id = [0u8; 12];
+                        tx_id.copy_from_slice(&buf[8..20]);
+                        let resp = stun::build_xor_mapped_response(
+                            &tx_id,
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44)), port),
+                        );
+                        let _ = sock.send_to(&resp, from);
+                    }
+                }
+            })
+        };
+        let h1 = spawn_stun(stun1, 42000);
+        let h2 = spawn_stun(stun2, 42002);
+
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        // Multi-homed symmetric-NAT host: 4 unreachable non-LAN/Tailscale/IPv6 IPs + 2 STUN reflexive
+        // + 12 `pred:` + 1 `turn:` = 19 total endpoints (> legacy 16-entry truncation limit!).
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec![
+                    "198.51.100.250".to_string(),
+                    "198.51.100.251".to_string(),
+                    "198.51.100.252".to_string(),
+                    "100.64.10.20".to_string(),
+                ],
+                stun_servers: Some(format!("{stun1_addr},{stun2_addr}")),
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 4000,
+                frame_deadline_ms: 250,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: Some(turn_json.clone()),
+                turn_max_kbps: 4_500,
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+
+        let offer_json = sender.sender_local_offer_json().unwrap();
+        let _ = h1.join();
+        let _ = h2.join();
+
+        let offer = NativeOfferTicket::from_json(&offer_json).unwrap();
+        assert!(
+            offer.endpoints.len() >= 19,
+            "expected >=19 endpoints preserved without 16-cap truncation (got {}: {:?})",
+            offer.endpoints.len(),
+            offer.endpoints
+        );
+        let turn_pos = offer
+            .endpoints
+            .iter()
+            .position(|e| e.starts_with("turn:"))
+            .expect("symmetric-NAT offer MUST preserve turn: relay candidate");
+        let first_pred_pos = offer
+            .endpoints
+            .iter()
+            .position(|e| e.starts_with("pred:"))
+            .expect("symmetric-NAT offer must include pred: candidates");
+        let pred_count = offer
+            .endpoints
+            .iter()
+            .filter(|e| e.starts_with("pred:"))
+            .count();
+        assert!(pred_count >= 10, "expected >=10 pred: entries, got {pred_count}");
+        assert!(
+            turn_pos < first_pred_pos && turn_pos < 16,
+            "turn: candidate (idx {turn_pos}) must be ordered BEFORE pred: (idx {first_pred_pos}) and <16 for legacy peers: {:?}",
+            offer.endpoints
+        );
+
+        // Receiver connects end-to-end purely from the offer/answer tickets over TURN!
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["198.51.100.253".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: recv_id,
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 4000,
+                frame_deadline_ms: 250,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: Some(turn_json),
+                turn_max_kbps: 4_500,
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+
+        let answer_json = receiver.receiver_connect_offer_json(&offer_json).unwrap();
+        sender.sender_accept_answer_json(&answer_json).unwrap();
+
+        let wait = Instant::now();
+        while !(sender_cb.connected.load(Ordering::SeqCst)
+            && recv_cb.connected.load(Ordering::SeqCst))
+        {
+            assert!(
+                wait.elapsed() < Duration::from_secs(3),
+                "symmetric-NAT TURN fallback handshake timed out"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(sender.stats().unwrap().is_relayed);
+        assert!(receiver.stats().unwrap().is_relayed);
+    }
+
+    #[test]
+    fn clash_fake_ip_filtered_from_advertised_and_remote_candidates() {
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec![
+                    "198.18.0.1".to_string(),
+                    "198.19.255.254".to_string(),
+                    "::ffff:198.18.1.2".to_string(),
+                    "127.0.0.1".to_string(),
+                ],
+                stun_servers: Some("off".to_string()),
+                identity: IdentityKeys::generate(),
+                expected_peer_sign_public: None,
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2500,
+                frame_deadline_ms: 200,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
+            },
+            Arc::new(TestCallbacks::default()),
+        )
+        .unwrap();
+
+        let offer = NativeOfferTicket::from_json(&sender.sender_local_offer_json().unwrap()).unwrap();
+        assert!(
+            offer
+                .endpoints
+                .iter()
+                .all(|e| !e.contains("198.18.") && !e.contains("198.19.")),
+            "Clash Fake-IP must never appear in offer.endpoints: {:?}",
+            offer.endpoints
+        );
+
+        sender
+            .add_remote_candidate_json(r#"{"ip":"198.18.0.5","port":50000,"relayed":false}"#)
+            .unwrap();
+        sender
+            .add_remote_candidate_json(r#"{"ip":"198.19.12.34","port":50001,"relayed":false}"#)
+            .unwrap();
+        let s = sender.shared.lock().unwrap();
+        assert!(
+            s.paths.candidate_keys(true).is_empty(),
+            "Fake-IP remote candidates must not enter PathTable"
+        );
+    }
+
+    #[test]
+    fn send_video_frame_reset_recovery_race_discards_stale_encoded_shards() {
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: IdentityKeys::generate(),
+                expected_peer_sign_public: None,
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2500,
+                frame_deadline_ms: 200,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
+            },
+            Arc::new(TestCallbacks::default()),
+        )
+        .unwrap();
+
+        {
+            let mut s = sender.shared.lock().unwrap();
+            s.state = TransportState::Connected;
+        }
+
+        let old_idr = VideoFrameMeta {
+            frame_id: 0,
+            ref_frame_id: 0,
+            ltr_token: 10,
+            captured_us: 100_000,
+            width: 1920,
+            height: 1080,
+            codec: 2,
+            chroma: 0,
+            flags: FRAME_FLAG_KEY,
+            dirty_pct: 100,
+        };
+        let old_payload = vec![0xaa; 24_000];
+
+        // Phase 1 (locked) + Phase 2 (unlocked RS-FEC encode) for pre-reset stream.
+        let prepared = sender
+            .shared
+            .lock()
+            .unwrap()
+            .prepare_video_frame(old_idr, old_payload.len())
+            .unwrap();
+        let encoded = encode_video_frame_shards(prepared, &old_payload).unwrap();
+
+        // Concurrently during Phase 2, display/codec change invokes `reset_recovery()`.
+        sender.reset_recovery().unwrap();
+
+        // Phase 3 MUST reject committing the stale pre-reset shards and preserve clean reset state!
+        let res = sender
+            .shared
+            .lock()
+            .unwrap()
+            .commit_video_frame_shards(encoded);
+        assert!(
+            res.is_err(),
+            "stale pre-reset shards must be rejected after reset_recovery()"
+        );
+        {
+            let s = sender.shared.lock().unwrap();
+            assert!(s.paced_shards.is_empty(), "paced_shards must stay empty after rejected stale commit");
+            assert_eq!(s.paced_bytes, 0);
+            assert!(s.retransmit_cache.is_empty());
+            assert_eq!(s.frames_sent, 0);
+            assert!(
+                s.ltr.advice().0,
+                "LTR must still require a fresh keyframe after reset_recovery()"
+            );
+        }
+
+        // A new-epoch IDR after reset_recovery() commits cleanly!
+        let new_idr = VideoFrameMeta {
+            frame_id: 0,
+            ref_frame_id: 0,
+            ltr_token: 20,
+            captured_us: 200_000,
+            width: 2560,
+            height: 1440,
+            codec: 2,
+            chroma: 0,
+            flags: FRAME_FLAG_KEY,
+            dirty_pct: 100,
+        };
+        let fid = sender.send_video_frame(new_idr, &vec![0xbb; 16_000]).unwrap();
+        assert!(fid > 0);
+        let s = sender.shared.lock().unwrap();
+        assert_eq!(s.frames_sent, 1);
+        assert!(!s.paced_shards.is_empty());
+        assert_eq!(s.retransmit_cache.len(), 1);
+        assert_eq!(s.retransmit_cache.front().unwrap().0, fid);
+    }
+
+    #[test]
+    fn pkt_feedback_rejects_inactive_path_and_pre_switch_samples_from_cc() {
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: IdentityKeys::generate(),
+                expected_peer_sign_public: None,
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2500,
+                frame_deadline_ms: 200,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 4_500,
+            },
+            Arc::new(TestCallbacks::default()),
+        )
+        .unwrap();
+
+        let turn_key = PathKey {
+            addr: "198.51.100.20:49160".parse().unwrap(),
+            via_turn: true,
+        };
+        let lan_key = PathKey {
+            addr: "192.168.1.50:50000".parse().unwrap(),
+            via_turn: false,
+        };
+
+        let mut s = sender.shared.lock().unwrap();
+        s.state = TransportState::Connected;
+        s.paths.add_candidate_ex(turn_key.addr, true, true, false);
+        s.paths.add_candidate_ex(lan_key.addr, false, false, false);
+        s.ltr.on_frame_encoded_at(
+            12,
+            &VideoFrameMeta {
+                frame_id: 12,
+                ref_frame_id: 0,
+                ltr_token: 99,
+                captured_us: 1_000_000,
+                width: 1920,
+                height: 1080,
+                codec: 2,
+                chroma: 0,
+                flags: FRAME_FLAG_KEY | crate::protocol::FRAME_FLAG_LTR_MARK,
+                dirty_pct: 100,
+            },
+            1_000_000,
+        );
+
+        // Start on 120ms TURN relay, then roam UP to 2ms LAN at t = 5_000_000.
+        let _ = s.paths.on_rtt_key(turn_key, 120_000, 1_000_000);
+        s.sync_cc_active_path();
+        s.cc.on_handshake_rtt(120_000, 1_000_000);
+
+        let prev = s.paths.active_key();
+        let sw = s.paths.on_rtt_key(lan_key, 2_000, 5_000_000);
+        assert_eq!(sw, Some(lan_key));
+        let _ = s.apply_path_switch(prev, sw, 5_000_000);
+        assert!(s.cc.is_lan());
+        let rtt_after_switch = s.cc.rtt_us();
+        let bps_after_switch = s.cc.target_bitrate_bps();
+        assert!(rtt_after_switch <= 5_000, "LAN RTT should be ~2ms, got {rtt_after_switch}");
+
+        // 1. Late PKT_FEEDBACK arriving on old TURN path (120ms RTT + 25% loss + LTR ACK 99):
+        //    MUST NOT poison LAN RTT, loss, or CC bitrate, while STILL honoring LTR ACK!
+        let stale_turn_fb = FeedbackWire {
+            echoed_send_us: 4_920_000,
+            recv_now_us: 4_980_000,
+            highest_pkt_seq: 100,
+            acked_bytes_total: 50_000,
+            lost_packets: 10,
+            received_packets: 30,
+            last_decoded_frame: 12,
+            last_acked_ltr_token: 99,
+            nacks: Vec::new(),
+        };
+        let _ = s.ingest_feedback(turn_key, &stale_turn_fb, 5_040_000);
+        assert_eq!(s.cc.rtt_us(), rtt_after_switch, "inactive TURN feedback must not poison CC RTT");
+        assert_eq!(s.cc.target_bitrate_bps(), bps_after_switch);
+        assert!(s.cc.is_lan());
+        assert_eq!(s.paths.active_entry().unwrap().loss_ewma, 0.0);
+        assert_eq!(
+            s.ltr.advice().2,
+            Some(99),
+            "end-to-end LTR decode ACK must still be honored regardless of feedback path"
+        );
+
+        // 2. PKT_FEEDBACK arriving on the new LAN path carrying a pre-switch shard timestamp
+        //    (before any post-switch shard has been sent) MUST ALSO NOT poison LAN RTT/CC!
+        let pre_switch_lan_fb = FeedbackWire {
+            echoed_send_us: 4_940_000,
+            recv_now_us: 5_040_000,
+            highest_pkt_seq: 101,
+            acked_bytes_total: 52_000,
+            lost_packets: 8,
+            received_packets: 24,
+            last_decoded_frame: 12,
+            last_acked_ltr_token: 99,
+            nacks: Vec::new(),
+        };
+        let _ = s.ingest_feedback(lan_key, &pre_switch_lan_fb, 5_060_000);
+        assert_eq!(s.cc.rtt_us(), rtt_after_switch, "pre-switch shard timestamp must not poison new LAN path");
+        assert_eq!(s.paths.active_entry().unwrap().loss_ewma, 0.0);
+
+        // 3. Once a post-switch video shard is transmitted at t = 5_070_000, fresh LAN feedback
+        //    with echoed_send_us >= 5_070_000 updates RTT & CC cleanly!
+        s.first_post_switch_shard_send_us = 5_070_000;
+        let fresh_lan_fb = FeedbackWire {
+            echoed_send_us: 5_070_000,
+            recv_now_us: 5_072_000,
+            highest_pkt_seq: 110,
+            acked_bytes_total: 64_000,
+            lost_packets: 0,
+            received_packets: 20,
+            last_decoded_frame: 13,
+            last_acked_ltr_token: 99,
+            nacks: Vec::new(),
+        };
+        let _ = s.ingest_feedback(lan_key, &fresh_lan_fb, 5_074_000);
+        assert!(s.cc.is_lan());
+        assert!(
+            s.cc.rtt_us() > 0 && s.cc.rtt_us() <= 5_000,
+            "fresh LAN feedback must update active RTT cleanly (got {})",
+            s.cc.rtt_us()
+        );
+    }
+
+    #[test]
+    fn silent_active_path_triggers_emergency_failover_probes_including_turn() {
+        let mut pt = PathTable::default();
+        let lan = PathKey {
+            addr: "192.168.1.10:50000".parse().unwrap(),
+            via_turn: false,
+        };
+        let wan = PathKey {
+            addr: "203.0.113.10:50000".parse().unwrap(),
+            via_turn: false,
+        };
+        let relay = PathKey {
+            addr: "198.51.100.20:49160".parse().unwrap(),
+            via_turn: true,
+        };
+        pt.add_candidate_ex(lan.addr, false, false, false);
+        pt.add_candidate_ex(wan.addr, false, false, false);
+        pt.add_candidate_ex(relay.addr, true, true, false);
+
+        assert_eq!(pt.on_rtt_key(lan, 4_000, 1_000_000), Some(lan));
+        // While LAN is fresh (t = 1.5s, 0.5s since rx), TURN is NOT probed.
+        let p_fresh = pt.take_due_probes_keys(1_500_000);
+        assert!(p_fresh.contains(&wan));
+        assert!(!p_fresh.contains(&relay), "fresh LAN must skip TURN probes");
+
+        // Once LAN goes silent >=1.2s (e.g. Wi-Fi -> 5G drop at t = 2.3s), emergency failover probes
+        // MUST immediately include TURN and re-probe WAN every 500ms!
+        let p_emerg = pt.take_due_probes_keys(2_300_000);
+        assert!(p_emerg.contains(&wan), "silent LAN must rapidly re-probe WAN standby");
+        assert!(p_emerg.contains(&relay), "silent LAN must wake TURN standby before 6s disconnect");
     }
 }

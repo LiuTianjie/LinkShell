@@ -309,6 +309,16 @@ final class WarmDesktopMedia {
     return existing
   }
 
+  /// Releases any idle standby process when stopping a screen view WITHOUT permanently latching
+  /// `shuttingDown = true`, so later `screenWarm` / `screenStart` calls still warm cleanly.
+  static func clearStandby() {
+    lock.lock()
+    let old = standby
+    standby = nil
+    lock.unlock()
+    if let old { terminate(old) }
+  }
+
   static func shutdown() {
     lock.lock()
     shuttingDown = true
@@ -535,6 +545,12 @@ final class NativeScreen: NSObject {
     shortcutCapture.onReleaseAll = { [weak self] in
       guard let self, !self.closed else { return }
       self.surface.releaseHeldInputs()
+    }
+    shortcutCapture.isComposingText = { [weak surface] in
+      surface?.hasMarkedText() == true
+    }
+    shortcutCapture.syncModifierFlags = { [weak surface] flags in
+      surface?.syncPhysicalModifiers(flags)
     }
 
     layout()
@@ -810,7 +826,11 @@ final class NativeScreen: NSObject {
       }
       if let native = message["native"] as? [String: Any], (native["t"] as? String) == "offer" {
         mode = .nativeDirect
-      } else if message["native"] == nil, fallbackSignalLog.count < 32 {
+      } else if message["native"] == nil,
+                message["session"] != nil || message["control"] != nil || message["audio"] != nil || (message["t"] as? String) == "screen.configure" {
+        if fallbackSignalLog.count >= 64 {
+          fallbackSignalLog.removeFirst()
+        }
         fallbackSignalLog.append(message)
       }
       directReceiver?.receiveSignal(message)
@@ -923,6 +943,8 @@ final class NativeScreen: NSObject {
     shortcutCapture.teardown()
     shortcutCapture.onInput = nil
     shortcutCapture.onReleaseAll = nil
+    shortcutCapture.isComposingText = nil
+    shortcutCapture.syncModifierFlags = nil
     MainActor.assumeIsolated {
       fullScreenOverlay?.detach()
       fullScreenOverlay = nil

@@ -10,6 +10,7 @@ import { parseObservabilityFromEnv, parseWebClientDir } from "./web.js";
 //   REQUIRE_NON_EMPTY_DB=true     fail fast at startup if relay.db is missing or has 0 rows (opt-in unmounted-volume guard)
 //   EXPECTED_MIN_LINKS=<n>        optional minimum paired links required in relay.db at startup
 //   WEB_CLIENT_DIR                optional web client override: `off`/`false` disables `/` (404); `/abs/path` serves an external bundle
+//   WEB_PREVIEW_ORIGIN            optional separate HTTP(S) origin routed to this gateway for isolated browser port previews (`/preview/*`)
 //   LUMA_EYE_URL + LUMA_EYE_KEY   optional public write-only Luma Eye config emitted in `/config.js` (off unless both are valid)
 //   LUMA_EYE_PROJECT              optional Luma Eye project slug for the web client (default `linkshell-desktop`)
 //   ITOOL_CORE_URL                self-hosted iTool Core account backend (e.g. https://api.itool.tech)

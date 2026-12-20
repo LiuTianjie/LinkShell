@@ -6,7 +6,7 @@ import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo,
 import { ActivityIndicator, Platform, Pressable, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text } from "@/components/fixed-text";
 import type { SharedValue } from "react-native-reanimated";
-import { buildRows, visible, type Row } from "@/lib/timeline-rows";
+import { buildRowsCached, visible, type Row, type RowBuildCache } from "@/lib/timeline-rows";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
@@ -165,10 +165,16 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
     return () => clearTimeout(timer);
   }, [waiting]);
   const visibleItems = shown.current;
-  const rows = useMemo(
-    () => buildRows(visibleItems, Date.now(), open, seams.current, turnActive, { agent, turnBreaks, turnDurations }),
-    [visibleItems, open, turnActive, agent, turnBreaks, turnDurations],
-  );
+  const rowsCacheRef = useRef<RowBuildCache | null>(null);
+  const rows = useMemo(() => {
+    const next = buildRowsCached(rowsCacheRef.current, visibleItems, Date.now(), open, seams.current, turnActive, {
+      agent,
+      turnBreaks,
+      turnDurations,
+    });
+    rowsCacheRef.current = next;
+    return next.rows;
+  }, [visibleItems, open, turnActive, agent, turnBreaks, turnDurations]);
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
   const pendingScrollItemRef = useRef<{ id: string; animated: boolean } | null>(null);
@@ -261,7 +267,8 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   // Only auto-scroll to end when the tail item changes or a turn starts — never
   // when toggling a StepsSummary ("运行 X 条命令") or prepending earlier history.
   const tailItem = visibleItems[visibleItems.length - 1];
-  const lastId = tailItem?.id;
+  const activePlanId = turnActive ? planId : undefined;
+  const liveNoticeId = turnActive && tailItem?.kind === "notice" ? tailItem.id : undefined;
   const tailSignature = useMemo(() => {
     if (!tailItem) return "";
     if (tailItem.kind === "agent" || tailItem.kind === "thought") {
@@ -290,6 +297,19 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   const earlierRef = useRef(earlier);
   earlierRef.current = earlier;
   const fetching = useRef(false);
+  const mountedRef = useRef(true);
+  const loadEarlierTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (loadEarlierTimerRef.current) {
+        clearTimeout(loadEarlierTimerRef.current);
+        loadEarlierTimerRef.current = null;
+      }
+      fetching.current = false;
+    };
+  }, []);
   // A page that didn't come: leave it to the row (or to scrolling away and back), not to a retry loop.
   const stalled = useRef(false);
   const nearStart = useCallback((screens: number) => {
@@ -299,21 +319,34 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   const loadEarlier = useCallback(
     (asked = false) => {
       const current = earlierRef.current;
-      if (!current || current.loading || fetching.current || !settled.current || (stalled.current && !asked)) return;
+      if (!mountedRef.current || !current || current.loading || fetching.current || !settled.current || (stalled.current && !asked)) return;
       fetching.current = true;
-      void current.load().then((landed) => {
-        stalled.current = !landed;
-        const after = () => {
-          // Still waiting out a bounce: look again once it's in.
-          if (waitingRef.current) {
-            setTimeout(after, 300);
-            return;
-          }
-          fetching.current = false;
-          if (landed && nearStart(EARLIER_SCREENS)) loadEarlier();
-        };
-        setTimeout(after, 400);
-      });
+      void current
+        .load()
+        .then(
+          (landed) => {
+            if (!mountedRef.current) return;
+            stalled.current = !landed;
+            const after = () => {
+              if (!mountedRef.current) return;
+              loadEarlierTimerRef.current = null;
+              // Still waiting out a bounce: look again once it's in.
+              if (waitingRef.current) {
+                loadEarlierTimerRef.current = setTimeout(after, 300);
+                return;
+              }
+              fetching.current = false;
+              if (landed && nearStart(EARLIER_SCREENS)) loadEarlier();
+            };
+            if (loadEarlierTimerRef.current) clearTimeout(loadEarlierTimerRef.current);
+            loadEarlierTimerRef.current = setTimeout(after, 400);
+          },
+          () => {
+            if (!mountedRef.current) return;
+            stalled.current = true;
+            fetching.current = false;
+          },
+        );
     },
     [nearStart],
   );
@@ -414,10 +447,10 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
           content = <ToolCall item={item} />;
           break;
         case "plan":
-          content = <PlanCard item={item} active={turnActive && item.id === planId} />;
+          content = <PlanCard item={item} active={item.id === activePlanId} />;
           break;
         case "notice":
-          content = <Notice item={item} live={turnActive && item.id === lastId} />;
+          content = <Notice item={item} live={item.id === liveNoticeId} />;
           break;
         case "error":
           content = <ErrorCard item={item} />;
@@ -442,7 +475,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       }
       return <View style={{ paddingHorizontal: 16, paddingTop: row.gap, width: "100%", maxWidth: 820, alignSelf: "center" }}>{content}</View>;
     },
-    [onFailedMessage, planId, turnActive, toggle, lastId],
+    [onFailedMessage, activePlanId, toggle, liveNoticeId],
   );
 
   const activityLabel = activity?.label;

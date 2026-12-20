@@ -19,6 +19,7 @@ using std::min;
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -243,18 +244,64 @@ std::string ResolveAppPathRegistry(std::string_view id) {
   return {};
 }
 
+size_t ExactPngLength(const uint8_t* data, size_t capacity) {
+  static constexpr uint8_t kSig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+  if (!data || capacity < 8 || std::memcmp(data, kSig, 8) != 0) return capacity;
+  size_t pos = 8;
+  while (pos + 12 <= capacity) {
+    uint32_t len = (static_cast<uint32_t>(data[pos]) << 24) |
+                   (static_cast<uint32_t>(data[pos + 1]) << 16) |
+                   (static_cast<uint32_t>(data[pos + 2]) << 8) |
+                   static_cast<uint32_t>(data[pos + 3]);
+    if (static_cast<size_t>(len) > capacity - pos - 12) break;
+    bool is_iend = (data[pos + 4] == 'I' && data[pos + 5] == 'E' &&
+                    data[pos + 6] == 'N' && data[pos + 7] == 'D');
+    pos += 12 + static_cast<size_t>(len);
+    if (is_iend) return pos;
+  }
+  return capacity;
+}
+
 class FusionController {
+  struct SharedState {
+    std::atomic<bool> ended{false};
+    std::mutex cmd_mu;
+    std::deque<json> commands;
+    HANDLE cmd_wake = nullptr;
+    HANDLE shell_wake = nullptr;
+    ~SharedState() {
+      if (cmd_wake) CloseHandle(cmd_wake);
+      if (shell_wake) CloseHandle(shell_wake);
+    }
+  };
+
  public:
   void Run() {
     EnsureDesktop(false);
     clip_seen_ = GetClipboardSequenceNumber();
 
-    shell_wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    cmd_wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    state_ = std::make_shared<SharedState>();
+    state_->shell_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    state_->cmd_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
     std::thread shell_thread([this]() { ShellWorker(); });
-    std::thread stdin_thread([this]() { StdinReader(); });
+    // Detach stdin reader holding only shared_ptr<SharedState> so unwinding Run() on
+    // exception (e.g. EnsureSharingEnabled) never causes stack UAF on `this` or handles.
+    auto shared = state_;
+    std::thread stdin_thread([shared]() { StdinReaderLoop(shared); });
     stdin_thread.detach();
+
+    struct ShellThreadGuard {
+      std::shared_ptr<SharedState>& state;
+      std::thread& thread;
+      InputState& input;
+      ~ShellThreadGuard() {
+        state->ended.store(true);
+        if (state->shell_wake) SetEvent(state->shell_wake);
+        if (thread.joinable()) thread.join();
+        input.Release(false);
+      }
+    } guard{state_, shell_thread, input_};
 
     WriteMonitorsIfChanged();
 
@@ -266,14 +313,14 @@ class FusionController {
     int64_t shape_at = MonotonicMs();
     bool scanned = false;
 
-    while (!ended_.load()) {
+    while (!state_->ended.load()) {
       for (;;) {
         json cmd;
         {
-          std::lock_guard<std::mutex> lock(cmd_mu_);
-          if (commands_.empty()) break;
-          cmd = std::move(commands_.front());
-          commands_.pop_front();
+          std::lock_guard<std::mutex> lock(state_->cmd_mu);
+          if (state_->commands.empty()) break;
+          cmd = std::move(state_->commands.front());
+          state_->commands.pop_front();
         }
         try {
           HandleCommand(cmd);
@@ -292,7 +339,7 @@ class FusionController {
       int every = idle ? 500 : 33;
       int64_t since_scan = MonotonicMs() - scanned_at;
       if (scanned && since_scan < every) {
-        if (cmd_wake_) WaitForSingleObject(cmd_wake_, static_cast<DWORD>(std::max<int64_t>(1, every - since_scan)));
+        if (state_->cmd_wake) WaitForSingleObject(state_->cmd_wake, static_cast<DWORD>(std::max<int64_t>(1, every - since_scan)));
         continue;
       }
       scanned = true;
@@ -350,33 +397,28 @@ class FusionController {
         monitors_at = MonotonicMs();
       }
     }
-
-    ended_.store(true);
-    if (shell_wake_) SetEvent(shell_wake_);
-    if (shell_thread.joinable()) shell_thread.join();
-    input_.Release(false);
-    if (shell_wake_) CloseHandle(shell_wake_);
-    if (cmd_wake_) CloseHandle(cmd_wake_);
   }
 
  private:
-  void StdinReader() {
+  static void StdinReaderLoop(const std::shared_ptr<SharedState>& state) {
     std::string line;
     while (std::getline(std::cin, line)) {
+      if (state->ended.load()) return;
       if (!line.empty() && line.back() == '\r') line.pop_back();
       if (line.size() > 64000 && !(line.rfind("{\"t\":\"clip\"", 0) == 0 && line.size() < (24 << 20))) {
         continue;
       }
       auto parsed = json::parse(line, nullptr, false);
       if (parsed.is_object()) {
-        std::lock_guard<std::mutex> lock(cmd_mu_);
-        commands_.push_back(std::move(parsed));
-        if (cmd_wake_) SetEvent(cmd_wake_);
+        std::lock_guard<std::mutex> lock(state->cmd_mu);
+        if (state->ended.load()) return;
+        state->commands.push_back(std::move(parsed));
+        if (state->cmd_wake) SetEvent(state->cmd_wake);
       }
     }
-    ended_.store(true);
-    if (cmd_wake_) SetEvent(cmd_wake_);
-    if (shell_wake_) SetEvent(shell_wake_);
+    state->ended.store(true);
+    if (state->cmd_wake) SetEvent(state->cmd_wake);
+    if (state->shell_wake) SetEvent(state->shell_wake);
   }
 
   void ShellWorker() {
@@ -390,7 +432,7 @@ class FusionController {
       WriteStdoutJson({{"t", "log"}, {"message", std::string("catalog: ") + err.what()}});
     }
 
-    while (!ended_.load()) {
+    while (!state_->ended.load()) {
       json req;
       bool has_req = false;
       {
@@ -403,7 +445,7 @@ class FusionController {
       }
       if (!has_req) {
         ClipboardTick();
-        if (shell_wake_) WaitForSingleObject(shell_wake_, 500);
+        if (state_->shell_wake) WaitForSingleObject(state_->shell_wake, 500);
         continue;
       }
 
@@ -688,10 +730,13 @@ class FusionController {
     if (fmt_png && IsClipboardFormatAvailable(fmt_png)) {
       HANDLE h_png = GetClipboardData(fmt_png);
       if (h_png) {
-        SIZE_T sz = GlobalSize(h_png);
+        SIZE_T alloc_sz = GlobalSize(h_png);
         const auto* ptr = static_cast<const uint8_t*>(GlobalLock(h_png));
-        if (ptr && sz > 0 && text.size() + sz <= static_cast<size_t>(kMaxClipboardBytes)) {
-          png_b64 = Base64EncodeBytes(ptr, sz);
+        if (ptr && alloc_sz > 0) {
+          size_t exact_sz = ExactPngLength(ptr, static_cast<size_t>(alloc_sz));
+          if (exact_sz > 0 && text.size() + exact_sz <= static_cast<size_t>(kMaxClipboardBytes)) {
+            png_b64 = Base64EncodeBytes(ptr, exact_sz);
+          }
         }
         if (ptr) GlobalUnlock(h_png);
       }
@@ -897,7 +942,7 @@ class FusionController {
     if (type == "apps" || type == "icon" || type == "clip") {
       std::lock_guard<std::mutex> lock(shell_mu_);
       shell_requests_.push_back(c);
-      if (shell_wake_) SetEvent(shell_wake_);
+      if (state_ && state_->shell_wake) SetEvent(state_->shell_wake);
       return;
     }
 
@@ -909,17 +954,42 @@ class FusionController {
 
     if (type == "launch") {
       std::string app = c.value("app", "");
+      // Strip quotes and reject control chars / trailing backslash so CreateProcessW cannot
+      // be injected with extra arguments.
+      app.erase(std::remove(app.begin(), app.end(), '"'), app.end());
+      bool invalid = app.empty() || app.back() == '\\' ||
+                     app.find('\0') != std::string::npos ||
+                     app.find('\r') != std::string::npos ||
+                     app.find('\n') != std::string::npos;
+      if (!invalid && !catalog_ready_.load()) {
+        int64_t wait_start = MonotonicMs();
+        while (!catalog_ready_.load() && !state_->ended.load() && (MonotonicMs() - wait_start) < 3000) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+      }
+      std::string canonical_app;
+      if (!invalid) {
+        std::lock_guard<std::mutex> lock(catalog_mu_);
+        auto it = catalog_ids_.find(app);
+        if (it != catalog_ids_.end()) {
+          canonical_app = *it;
+        }
+      }
+      if (canonical_app.empty() || canonical_app.find('"') != std::string::npos || canonical_app.back() == '\\') {
+        WriteStdoutJson({{"rid", rid}, {"ok", false}, {"error", "无效或未在应用目录中的程序标识"}});
+        return;
+      }
       {
         std::lock_guard<std::mutex> lock(fused_mu_);
-        fused_.insert(app);
-        launches_[app] = PendingLaunch{MonotonicMs(), std::nullopt, seen_windows_, GetForegroundWindow()};
+        fused_.insert(canonical_app);
+        launches_[canonical_app] = PendingLaunch{MonotonicMs(), std::nullopt, seen_windows_, GetForegroundWindow()};
       }
       app_by_window_.clear();
 
       wchar_t win_dir[MAX_PATH] = {};
       GetWindowsDirectoryW(win_dir, ARRAYSIZE(win_dir));
       std::wstring explorer = std::wstring(win_dir) + L"\\explorer.exe";
-      std::wstring cmd = L"\"" + explorer + L"\" \"shell:AppsFolder\\" + Utf8ToWide(app) + L"\"";
+      std::wstring cmd = L"\"" + explorer + L"\" \"shell:AppsFolder\\" + Utf8ToWide(canonical_app) + L"\"";
       STARTUPINFOW si{};
       si.cb = sizeof(si);
       PROCESS_INFORMATION pi{};
@@ -1350,16 +1420,10 @@ class FusionController {
     return out;
   }
 
-  std::atomic<bool> ended_{false};
+  std::shared_ptr<SharedState> state_;
   std::atomic<bool> fused_in_front_{false};
   std::atomic<bool> catalog_ready_{false};
   std::atomic<int> catalog_version_{0};
-
-  HANDLE shell_wake_ = nullptr;
-  HANDLE cmd_wake_ = nullptr;
-
-  std::mutex cmd_mu_;
-  std::deque<json> commands_;
 
   std::mutex shell_mu_;
   std::deque<json> shell_requests_;

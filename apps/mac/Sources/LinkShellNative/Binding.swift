@@ -537,7 +537,7 @@ public func linkshellNativeInit(_ env: napi_env?, _ exports: napi_value?) -> nap
   }
   define(env, exports, "screenStop") { env, _ in
     NativeScreen.current?.stop(); NativeScreen.current = nil
-    WarmDesktopMedia.shutdown()
+    WarmDesktopMedia.clearStandby()
     return undefined(env)
   }
   define(env, exports, "setImmersiveFullScreen") { env, info in

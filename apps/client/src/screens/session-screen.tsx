@@ -1,6 +1,6 @@
 import type { AsyncQuestion, ContentBlock, QuestionAnswer, SessionConfigOption } from "@linkshell/wire";
 import { ComputerPreviewVisible, setComputerPreviewMode, useComputerPreview } from "@/lib/use-computer-preview";
-import { answeredQuestions, cardsAtTurnEnd, openWrapUp, shownQueue, workflowIsLive, type TimelineItem } from "@linkshell/client-core";
+import { answeredQuestions, shownQueue, workflowIsLive, type TimelineItem } from "@linkshell/client-core";
 import * as Clipboard from "expo-clipboard";
 import { router, Stack, useLocalSearchParams } from "expo-router";
 import { confirmDelete, renameSession, toggleArchived } from "@/lib/session-actions";
@@ -48,7 +48,7 @@ import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 import { HeaderActions, useHeaderTitleWidth, type HeaderAction, type HeaderMenuItem } from "@/components/header-actions";
 import { LiveWorkflowsBar } from "@/components/workflow";
-import { sessionTimelineItems } from "@/lib/workflows";
+import { deriveSessionItemsCached, type SessionDerivedCache } from "@/lib/timeline-rows";
 import { SessionWorkspace, useSessionWorkspace, type Panel } from "@/components/session-workspace";
 import { AdaptivePage, usePageInsets } from "@/components/adaptive-page";
 import { useSessionFoldLayout } from "@/lib/session-fold-layout";
@@ -122,19 +122,6 @@ function HeaderTitle({
   return <Glass style={{ borderRadius: 22, paddingLeft: 6, paddingRight: 14, paddingVertical: 5, maxWidth }}>{content}</Glass>;
 }
 
-function countChanges(items: TimelineItem[]): number {
-  const paths = new Set<string>();
-  for (const item of items) {
-    if (item.kind !== "tool" || item.status === "failed") continue;
-    // Only which files, never the line diff: this runs again on every streamed chunk.
-    for (const entry of item.content) {
-      if (entry.type === "diff") paths.add(entry.path);
-      else if (entry.type === "patch") paths.add(entry.movePath ?? entry.path);
-    }
-  }
-  return paths.size;
-}
-
 export function SessionScreen() {
   const { id, panel, quickVoice } = useLocalSearchParams<{ id: string; panel?: string; quickVoice?: string }>();
   const initialPanel: Panel | undefined =
@@ -194,7 +181,7 @@ export function SessionContent({
   const { locale, speechLocale, t, pick } = useLocale();
   const summary = useClient((state) => state.sessions[id]);
   const view = useClient((state) => state.views[id]);
-  const loaded = useClient((state) => state.sessionsLoaded);
+  const sessionsSynced = useClient((state) => state.sessionsSynced);
   const ready = useClient((state) => !!state.ready[id]);
   const online = useClient((state) => state.status === "online");
   const linkStatus = useClient((state) => state.status);
@@ -292,19 +279,15 @@ export function SessionContent({
 
   const items = view?.items ?? NO_ITEMS;
   const turnBreaks = view?.turnBreaks;
-  const timelineItems = useMemo(() => sessionTimelineItems(cardsAtTurnEnd(items, turnBreaks), workflows, subagents), [items, turnBreaks, workflows, subagents]);
+  const derivedCacheRef = useRef<SessionDerivedCache | null>(null);
+  const derived = useMemo(() => {
+    const next = deriveSessionItemsCached(derivedCacheRef.current, items, turnBreaks, workflows, subagents);
+    derivedCacheRef.current = next;
+    return next;
+  }, [items, turnBreaks, workflows, subagents]);
+  const { timelineItems, answeredUserSig, openBox, changeCount, started: hasStarted } = derived;
   const timelineItemsRef = useRef(timelineItems);
   timelineItemsRef.current = timelineItems;
-  // Decouple answered-question map from streaming agent/thought chunks so `TimelineQuestions` stays stable.
-  const answeredUserSig = useMemo(() => {
-    let sig = "";
-    for (const item of items) {
-      if (item.kind === "user" && !item.failed && !item.pending) {
-        sig += `${item.id}:${item.blocks.length};`;
-      }
-    }
-    return sig;
-  }, [items]);
   const itemsRef = useRef(items);
   itemsRef.current = items;
   const answeredMap = useMemo(() => {
@@ -337,7 +320,6 @@ export function SessionContent({
     }),
     [answeredMap, pendingQuestionIds, answerAsync],
   );
-  const openBox = useMemo(() => openWrapUp(items), [items]);
   const wrapUp = useMemo(() => ({
     open: openBox,
     reply: async (message: string) => {
@@ -356,28 +338,73 @@ export function SessionContent({
   const wasReady = useRef(ready);
   if (ready) wasReady.current = true;
 
-  const changeCount = useMemo(() => countChanges(items), [items]);
   const turnActive = summary ? summary.state === "running" || summary.state === "waiting" : false;
   const driver = view?.driver ?? summary?.driver;
   const look = agentLook(summary?.agent ?? "", agentInfo?.label);
 
-  // Commuter Audio Summary: speak a concise summary when an active turn completes.
+  // Commuter Audio Summary: speak a concise summary when an active turn completes,
+  // only while this screen is focused in the foreground, after buffered stream chunks flush.
   const prevTurnActive = useRef<boolean | null>(null);
+  const ttsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const ttsSpokeRef = useRef(false);
+  const focusedRef = useRef(focused);
+  focusedRef.current = focused;
+  const summaryRef = useRef(summary);
+  summaryRef.current = summary;
+  const viewTitleRef = useRef(view?.title);
+  viewTitleRef.current = view?.title;
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
+  const speechLocaleRef = useRef(speechLocale);
+  speechLocaleRef.current = speechLocale;
+
+  const stopCommuterSpeech = useCallback(() => {
+    if (ttsTimerRef.current) {
+      clearTimeout(ttsTimerRef.current);
+      ttsTimerRef.current = null;
+    }
+    if (ttsSpokeRef.current) {
+      ttsSpokeRef.current = false;
+      void stopNativeSpeaking();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!focused || !ttsEnabled) stopCommuterSpeech();
+  }, [focused, ttsEnabled, stopCommuterSpeech]);
+
+  useEffect(() => () => stopCommuterSpeech(), [stopCommuterSpeech]);
+
+  const summaryState = summary?.state;
   useEffect(() => {
     const wasActive = prevTurnActive.current;
     prevTurnActive.current = turnActive;
+    if (turnActive) {
+      stopCommuterSpeech();
+      return;
+    }
     if (
       wasActive === true &&
       !turnActive &&
       ttsEnabled &&
-      summary &&
-      (summary.state === "idle" || summary.state === "error")
+      focused &&
+      AppState.currentState === "active" &&
+      (summaryState === "idle" || summaryState === "error")
     ) {
-      const currentTitle = sessionTitle(view?.title ? { title: view.title } : summary);
-      const summarySpeech = summarizeTurnForSpeech(timelineItems, locale, currentTitle);
-      void speakNativeText(summarySpeech, speechLocale);
+      if (ttsTimerRef.current) clearTimeout(ttsTimerRef.current);
+      // Wait past the 50ms stream coalesce batch window so final agent text chunks are committed.
+      ttsTimerRef.current = setTimeout(() => {
+        ttsTimerRef.current = null;
+        if (!focusedRef.current || AppState.currentState !== "active") return;
+        const latestSummary = summaryRef.current;
+        if (!latestSummary) return;
+        const currentTitle = sessionTitle(viewTitleRef.current ? { title: viewTitleRef.current } : latestSummary);
+        const summarySpeech = summarizeTurnForSpeech(timelineItemsRef.current, localeRef.current, currentTitle);
+        ttsSpokeRef.current = true;
+        void speakNativeText(summarySpeech, speechLocaleRef.current);
+      }, 80);
     }
-  }, [turnActive, ttsEnabled, summary, view?.title, timelineItems, locale, speechLocale]);
+  }, [turnActive, ttsEnabled, focused, summaryState, stopCommuterSpeech]);
 
   const toggleCommuterTts = useCallback(() => {
     const next = !ttsEnabled;
@@ -563,8 +590,6 @@ export function SessionContent({
 
   const hasGoalAction = commandControls.commands.some((command) => command.name === "goal") || Boolean(view?.goal);
   const canRelease = tier === "handoff" && driver === "remote";
-  const summaryRef = useRef(summary);
-  summaryRef.current = summary;
   const summaryArchived = summary?.archived ?? false;
   const summaryCwd = summary?.cwd;
   const summaryNativeId = summary?.nativeId;
@@ -833,10 +858,10 @@ export function SessionContent({
   );
 
   const onAutoStartVoiceConsumed = useCallback(() => setQuickVoicePending(false), []);
-  const handleSend = useCallback((content: ContentBlock[], steer?: boolean) => {
+  const handleSend = useCallback((content: ContentBlock[], steer?: boolean, clientMessageId?: string) => {
     // Sent while reading back: what was just said is the thing to look at.
     listRef.current?.followNow();
-    return commandSendRef.current(content, steer);
+    return commandSendRef.current(content, steer, clientMessageId);
   }, []);
   const handleStop = useCallback(
     () => guard(() => actions.cancel(id), pick({ zh: "停止失败", en: "Stop failed", ja: "停止に失敗しました" })),
@@ -932,7 +957,7 @@ export function SessionContent({
             <LoadingState label={t("common.loading")} />
           ) : !online && !connecting ? (
             <WaitingForComputer what={pick({ zh: "这段对话", en: "this conversation", ja: "この会話" })} />
-          ) : loaded && online ? (
+          ) : sessionsSynced && online ? (
             <EmptyState
               icon={{ sf: "questionmark.bubble", md: "help" }}
               title={pick({ zh: "找不到这个会话", en: "Session not found", ja: "セッションが見つかりません" })}
@@ -961,19 +986,7 @@ export function SessionContent({
   // skeleton; out of reach, say so instead of offering to "start" a conversation that has one.
   const awaiting = !ready && !wasReady.current && !cachedAtOpen && hasHistory;
   const loading = awaiting && (online || connecting);
-  const started =
-    hasEarlier ||
-    items.some(
-      (item) =>
-        item.kind === "user" ||
-        item.kind === "agent" ||
-        item.kind === "tool" ||
-        item.kind === "thought" ||
-        item.kind === "plan" ||
-        item.kind === "error" ||
-        item.kind === "turn-end" ||
-        item.kind === "permission-result",
-    );
+  const started = hasEarlier || hasStarted;
   const starterPrompts = [
     { label: t("composer.quickSummarize"), prompt: t("composer.quickSummarizePrompt") },
     { label: t("composer.quickRunTests"), prompt: t("composer.quickRunTestsPrompt") },

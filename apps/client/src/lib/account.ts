@@ -1,5 +1,6 @@
 import accountConfig from "../../config/account.json";
 import { CryptoDigestAlgorithm, CryptoEncoding, digestStringAsync, getRandomBytes } from "expo-crypto";
+import * as Linking from "expo-linking";
 import * as WebBrowser from "expo-web-browser";
 import { create } from "zustand";
 import { accountErrorMessage, oauthErrorCode, tokenErrorCode } from "@linkshell/client-core";
@@ -14,15 +15,46 @@ const KEY = "linkshell.account.v2";
 const AUTH_TIMEOUT_MS = 15_000;
 
 let appBackgrounded = false;
+let backgroundRefreshAllowed = false;
 /** Called by AppState listeners so background wakes never rotate a single-use refresh token mid-suspension. */
 export function setAppBackgrounded(backgrounded: boolean): void {
   appBackgrounded = backgrounded;
 }
+/**
+ * Enabled while Android's Foreground Service keeps the process alive in the background so
+ * long-running FGS reconnects (>1h) can refresh an expired JWT safely.
+ */
+export function setBackgroundTokenRefreshAllowed(allowed: boolean): void {
+  backgroundRefreshAllowed = allowed;
+}
 
 export const SIGN_UP_URL = "https://itool.tech/zh/register";
 
+/**
+ * Resolves the variant-aware OAuth callback URL (`linkshell://auth-callback` in release,
+ * `linkshell-dev://auth-callback` in development builds) while stripping any Metro dev hostUri.
+ */
+export function oauthRedirectUrl(): string {
+  try {
+    const raw = Linking.createURL("auth-callback");
+    if (typeof raw === "string" && raw) {
+      const match = /^([a-z][a-z0-9+.-]*):\/\//i.exec(raw);
+      if (match?.[1]) {
+        const scheme = match[1].toLowerCase();
+        if (scheme !== "http" && scheme !== "https" && scheme !== "exp" && scheme !== "exps") {
+          return `${scheme}://auth-callback`;
+        }
+        return raw;
+      }
+    }
+  } catch {
+    // Fall back to the production scheme when Expo Linking is unavailable (e.g. Node tests).
+  }
+  return "linkshell://auth-callback";
+}
+
 /** Must be in iTool Core's Redirect URLs allowlist, or the provider sends the browser to itool.tech instead. */
-export const OAUTH_REDIRECT = "linkshell://auth-callback";
+export const OAUTH_REDIRECT = oauthRedirectUrl();
 
 export type OAuthProvider = "github" | "google";
 
@@ -125,14 +157,15 @@ function oauthError(params: URLSearchParams, fallback: string): string {
 async function oauth(provider: OAuthProvider): Promise<AccountSession | undefined> {
   const verifier = bytesToBase64url(getRandomBytes(32));
   const challenge = base64url(await digestStringAsync(CryptoDigestAlgorithm.SHA256, verifier, { encoding: CryptoEncoding.BASE64 }));
+  const redirectUrl = oauthRedirectUrl();
   const query = new URLSearchParams({
     provider,
-    redirect_to: OAUTH_REDIRECT,
+    redirect_to: redirectUrl,
     code_challenge: challenge,
     code_challenge_method: "s256",
     ...(provider === "github" ? { scopes: "read:user user:email" } : {}),
   });
-  const result = await WebBrowser.openAuthSessionAsync(`${ACCOUNT_URL}/auth/v1/authorize?${query}`, OAUTH_REDIRECT);
+  const result = await WebBrowser.openAuthSessionAsync(`${ACCOUNT_URL}/auth/v1/authorize?${query}`, redirectUrl);
   if (result.type !== "success") return undefined;
   const params = redirectParams(result.url);
   const failure = params.get("error_description") ?? params.get("error");
@@ -166,9 +199,9 @@ export const useAccount = create<AccountState>((set, get) => ({
     const session = get().session;
     if (!session) return undefined;
     if (session.expiresAt - Date.now() > 120_000) return session.accessToken;
-    // Never rotate a single-use refresh token while backgrounded: iOS/Android can freeze the app
-    // after the server commits and before Keychain saves the rotated token.
-    if (appBackgrounded) return session.accessToken;
+    // Never rotate a single-use refresh token while suspended in the background, EXCEPT when
+    // Android's Foreground Service explicitly keeps the process alive across >1h reconnects.
+    if (appBackgrounded && !backgroundRefreshAllowed) return session.accessToken;
     refreshing ??= auth("token?grant_type=refresh_token", { refresh_token: session.refreshToken })
       .then((next) => {
         // A refresh that outlived sign-out or another login must not restore its old account.

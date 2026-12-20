@@ -585,14 +585,43 @@ pub fn discover_local_ipv6_lan_prefixes() -> Vec<[u16; 4]> {
     prefixes
 }
 
+/// Discovers the OS-preferred outbound Global Unicast IPv6 (`2000::/3`) source addresses
+/// via zero-packet UDP route probes (RFC 6724 source selection automatically avoids
+/// deprecated/tentative addresses on Windows and other non-Unix platforms).
+#[cfg(any(not(unix), test))]
+fn discover_routed_global_ipv6_addrs() -> Vec<Ipv6Addr> {
+    let mut out = Vec::new();
+    for target in ["[2606:4700:4700::1111]:80", "[2001:4860:4860::8888]:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("[::]:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(SocketAddr::V6(v6)) = sock.local_addr() {
+                    let ip = *v6.ip();
+                    if is_global_unicast_ipv6(ip) && !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(not(unix))]
 pub fn discover_local_global_ipv6_addrs() -> Vec<Ipv6Addr> {
-    Vec::new()
+    discover_routed_global_ipv6_addrs()
 }
 
 #[cfg(not(unix))]
 pub fn discover_local_ipv6_lan_prefixes() -> Vec<[u16; 4]> {
-    Vec::new()
+    let mut prefixes = Vec::new();
+    for ip in discover_local_global_ipv6_addrs() {
+        let s = ip.segments();
+        let p = [s[0], s[1], s[2], s[3]];
+        if !prefixes.contains(&p) {
+            prefixes.push(p);
+        }
+    }
+    prefixes
 }
 
 // ---------------------------------------------------------------------------
@@ -1062,5 +1091,15 @@ fe800000000000001823c58987c9ed56 02 40 20 80 en0\n\
             }
         }
         let _ = prefixes;
+    }
+
+    #[test]
+    fn routed_global_ipv6_discovery_returns_only_global_unicast() {
+        for ip in discover_routed_global_ipv6_addrs() {
+            assert!(
+                is_global_unicast_ipv6(ip),
+                "routed IPv6 discovery must only emit 2000::/3 global unicast (got {ip})"
+            );
+        }
     }
 }

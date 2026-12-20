@@ -13,6 +13,8 @@ export interface OutboxSQLiteDatabase {
 export interface OutboxStorage {
   load(key: string): OutboxItem[];
   save(key: string, items: OutboxItem[]): void;
+  clear(key: string): void;
+  clearAll(): void;
 }
 
 function cloneItems(items: OutboxItem[]): OutboxItem[] {
@@ -158,6 +160,29 @@ export function createOutboxStorage(openDb: () => OutboxSQLiteDatabase | null = 
             throw error;
           }
         }
+      } catch {
+        db = undefined;
+      }
+    },
+
+    clear(key: string): void {
+      if (!key || key === "none") return;
+      memory.delete(key);
+      const database = getDb();
+      if (!database) return;
+      try {
+        database.runSync("DELETE FROM outbox_items WHERE computer_key = ?", key);
+      } catch {
+        db = undefined;
+      }
+    },
+
+    clearAll(): void {
+      memory.clear();
+      const database = getDb();
+      if (!database) return;
+      try {
+        database.runSync("DELETE FROM outbox_items");
       } catch {
         db = undefined;
       }

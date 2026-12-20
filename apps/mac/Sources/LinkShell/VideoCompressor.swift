@@ -206,8 +206,13 @@ final class VideoCompressor {
     var holding = false
     var qpHoldActive = false
     var qpHoldInFlight = 0
+    var qpHoldIsRefine = false
+    var qpHoldGeneration: UInt64 = 0
     /// The size of the last key frame whose quantizer could not be read (HEVC, not held).
     var freeKeyBytes: Int?
+    /// Monotonic GOP generation bumped on every IDR so callbacks from pre-IDR in-flight P-frames
+    /// never pollute the new GOP's `issuedLtrTokens` set.
+    var gopGeneration: UInt64 = 0
     /// LTR tokens emitted by THIS compression session in the current GOP, and whether the receiver
     /// has acknowledged at least one of them (required before `ForceLTRRefresh` can emit a valid LTR-P).
     var issuedLtrTokens: Set<UInt64> = []
@@ -413,28 +418,18 @@ final class VideoCompressor {
   /// `refine`: asks VideoToolbox for a single low-QP sharpening P-frame once desktop motion settles.
   func encode(_ buffer: CVPixelBuffer, at time: CMTime, key: Bool, refresh: Bool,
               acknowledged: [UInt64], refine: Bool = false, done: @escaping (Result<Frame?, Failure>) -> Void) {
-    // Lazily release any previously held key/refinement QP range once its async VT callback has
-    // finished — never call blocking `VTCompressionSessionCompleteFrames` on the encode thread.
-    let shouldReleasePriorQp = state.withLock { state -> Bool in
-      guard state.qpHoldActive && state.qpHoldInFlight == 0 else { return false }
-      state.qpHoldActive = false
-      state.holding = false
-      return true
-    }
-    if shouldReleasePriorQp {
-      releaseQpBounds()
-    }
-
-    // Validate LTR acknowledgements against tokens actually emitted by this session's current GOP.
-    let (validAcked, effectiveKey, effectiveRefresh): ([UInt64], Bool, Bool) = state.withLock { state in
+    // Validate LTR acknowledgements against tokens actually emitted by this session's current GOP
+    // and advance `gopGeneration` whenever an IDR begins a new GOP.
+    let (validAcked, effectiveKey, effectiveRefresh, submittedGopGen): ([UInt64], Bool, Bool, UInt64) = state.withLock { state in
       if key {
+        state.gopGeneration &+= 1
         state.issuedLtrTokens.removeAll(keepingCapacity: true)
         state.issuedLtrOrder.removeAll(keepingCapacity: true)
         state.ackedLtrInCurrentGop = false
-        return ([], true, false)
+        return ([], true, false, state.gopGeneration)
       }
       guard longTermReferences else {
-        return ([], false, false)
+        return ([], false, false, state.gopGeneration)
       }
       let matched = acknowledged.filter { state.issuedLtrTokens.contains($0) }
       if !matched.isEmpty {
@@ -442,29 +437,61 @@ final class VideoCompressor {
       }
       if refresh {
         if state.ackedLtrInCurrentGop {
-          return (matched, false, true)
+          return (matched, false, true, state.gopGeneration)
         }
         // No acknowledged LTR anchor exists in this GOP yet: promote to a real IDR instead of
         // risking an unanchored P-frame falsely tagged with `FRAME_FLAG_LTR_REFRESH`.
+        state.gopGeneration &+= 1
         state.issuedLtrTokens.removeAll(keepingCapacity: true)
         state.issuedLtrOrder.removeAll(keepingCapacity: true)
         state.ackedLtrInCurrentGop = false
-        return ([], true, false)
+        return ([], true, false, state.gopGeneration)
       }
-      return (matched, false, false)
+      return (matched, false, false, state.gopGeneration)
+    }
+
+    // Lazily release any previously held key/refinement QP range once its async VT callback has
+    // finished. Critically, if a low-QP refinement frame (`MaxAllowedFrameQP = 22..28`) is still
+    // in flight when an IDR or LTR refresh arrives, ALWAYS supersede and release the refine ceiling
+    // immediately so the refinement ceiling never bleeds into an IDR keyframe!
+    let shouldReleasePriorQp = state.withLock { state -> Bool in
+      guard state.qpHoldActive else { return false }
+      let supersedeRefine = (effectiveKey || effectiveRefresh) && state.qpHoldIsRefine
+      guard state.qpHoldInFlight == 0 || supersedeRefine else { return false }
+      if supersedeRefine {
+        state.qpHoldGeneration &+= 1
+        state.qpHoldInFlight = 0
+      }
+      state.qpHoldActive = false
+      state.qpHoldIsRefine = false
+      state.holding = false
+      return true
+    }
+    if shouldReleasePriorQp {
+      releaseQpBounds()
     }
 
     let keyHold: KeyHold?
     let heldQuantizer: Bool
+    let myHoldGen: UInt64
     if effectiveKey || effectiveRefresh {
-      keyHold = holdKeyQuantizer(forRefresh: effectiveRefresh && !effectiveKey)
-      heldQuantizer = keyHold != nil
+      let result = holdKeyQuantizer(forRefresh: effectiveRefresh && !effectiveKey)
+      keyHold = result?.hold
+      heldQuantizer = result != nil
+      myHoldGen = result?.generation ?? 0
     } else if refine {
       keyHold = nil
-      heldQuantizer = holdRefineQuantizer()
+      if let gen = holdRefineQuantizer() {
+        heldQuantizer = true
+        myHoldGen = gen
+      } else {
+        heldQuantizer = false
+        myHoldGen = 0
+      }
     } else {
       keyHold = nil
       heldQuantizer = false
+      myHoldGen = 0
     }
 
     var properties: [CFString: Any] = [:]
@@ -477,6 +504,7 @@ final class VideoCompressor {
       let finishQpHold = {
         guard heldQuantizer else { return }
         self?.state.withLock { state in
+          guard state.qpHoldGeneration == myHoldGen else { return }
           if state.qpHoldInFlight > 0 { state.qpHoldInFlight -= 1 }
         }
       }
@@ -505,12 +533,25 @@ final class VideoCompressor {
         referenceToken = token?.uint64Value
         self.state.withLock { state in
           if isKey && !effectiveKey {
-            // VT promoted a non-keyframe to an IDR; drop pre-IDR tokens before recording the new one.
-            state.issuedLtrTokens.removeAll(keepingCapacity: true)
-            state.issuedLtrOrder.removeAll(keepingCapacity: true)
-            state.ackedLtrInCurrentGop = false
-          }
-          if let tok = referenceToken {
+            // VT promoted a non-keyframe to an IDR; drop pre-IDR tokens only if no newer IDR superseded it.
+            if state.gopGeneration == submittedGopGen {
+              state.gopGeneration &+= 1
+              state.issuedLtrTokens.removeAll(keepingCapacity: true)
+              state.issuedLtrOrder.removeAll(keepingCapacity: true)
+              state.ackedLtrInCurrentGop = false
+              if let tok = referenceToken {
+                if state.issuedLtrTokens.insert(tok).inserted {
+                  state.issuedLtrOrder.append(tok)
+                }
+              }
+            } else {
+              // A newer explicit IDR already started a newer GOP; drop this stale token.
+              referenceToken = nil
+            }
+          } else if state.gopGeneration != submittedGopGen {
+            // Pre-IDR in-flight frame finished AFTER a newer IDR began a new GOP: drop stale token!
+            referenceToken = nil
+          } else if let tok = referenceToken {
             if state.issuedLtrTokens.insert(tok).inserted {
               state.issuedLtrOrder.append(tok)
               while state.issuedLtrOrder.count > 64 {
@@ -533,9 +574,11 @@ final class VideoCompressor {
     if status != noErr {
       if heldQuantizer {
         let releaseNow = state.withLock { state -> Bool in
+          guard state.qpHoldGeneration == myHoldGen else { return false }
           if state.qpHoldInFlight > 0 { state.qpHoldInFlight -= 1 }
           guard state.qpHoldInFlight == 0 else { return false }
           state.qpHoldActive = false
+          state.qpHoldIsRefine = false
           state.holding = false
           return true
         }
@@ -584,9 +627,9 @@ final class VideoCompressor {
     return min(max(seed, 36), coarsestKeyQp)
   }
 
-  private func holdKeyQuantizer(forRefresh: Bool = false) -> KeyHold? {
+  private func holdKeyQuantizer(forRefresh: Bool = false) -> (hold: KeyHold, generation: UInt64)? {
     let coarsest = coarsestKeyQp
-    let decision: (range: ClosedRange<Int>, hold: KeyHold)? = state.withLock { state in
+    let decision: (range: ClosedRange<Int>, hold: KeyHold, generation: UInt64)? = state.withLock { state in
       guard state.qpHoldInFlight == 0 else { return nil }
       guard let plan = state.keyPlan, plan.budget > 0 else { return nil }
 
@@ -608,8 +651,10 @@ final class VideoCompressor {
         }
         state.holding = true
         state.qpHoldActive = true
+        state.qpHoldIsRefine = false
         state.qpHoldInFlight += 1
-        return (floor...51, KeyHold(quantizer: floor, floorOnly: true))
+        state.qpHoldGeneration &+= 1
+        return (floor...51, KeyHold(quantizer: floor, floorOnly: true), state.qpHoldGeneration)
       }
 
       // Mode A: explicit `plan.finest` (still-picture fine-keyframe mode in StreamSession) —
@@ -627,8 +672,10 @@ final class VideoCompressor {
         quantizer = min(max(quantizer, finest), coarsest)
         state.holding = true
         state.qpHoldActive = true
+        state.qpHoldIsRefine = false
         state.qpHoldInFlight += 1
-        return (quantizer...quantizer, KeyHold(quantizer: quantizer, floorOnly: false))
+        state.qpHoldGeneration &+= 1
+        return (quantizer...quantizer, KeyHold(quantizer: quantizer, floorOnly: false), state.qpHoldGeneration)
       }
 
       // Mode B: budget-ceiling mode (`plan.finest == nil`, live LAN & WAN streaming).
@@ -658,18 +705,20 @@ final class VideoCompressor {
 
       state.holding = true
       state.qpHoldActive = true
+      state.qpHoldIsRefine = false
       state.qpHoldInFlight += 1
-      return (floor...51, KeyHold(quantizer: floor, floorOnly: true))
+      state.qpHoldGeneration &+= 1
+      return (floor...51, KeyHold(quantizer: floor, floorOnly: true), state.qpHoldGeneration)
     }
     guard let decision else { return nil }
     applyQpBounds(min8: decision.range.lowerBound, max8: decision.range.upperBound)
-    return decision.hold
+    return (decision.hold, decision.generation)
   }
 
   /// Holds a crisp bounded QP window for a single still-text refinement P-frame so fine text edges
   /// sharpen noticeably without blowing out a constrained WAN VBV budget.
-  private func holdRefineQuantizer() -> Bool {
-    let range: ClosedRange<Int>? = state.withLock { state in
+  private func holdRefineQuantizer() -> UInt64? {
+    let result: (range: ClosedRange<Int>, generation: UInt64)? = state.withLock { state in
       guard state.qpHoldInFlight == 0 else { return nil }
       let budget = state.keyPlan?.budget ?? 120_000
       let low: Int
@@ -683,12 +732,14 @@ final class VideoCompressor {
       }
       state.holding = true
       state.qpHoldActive = true
+      state.qpHoldIsRefine = true
       state.qpHoldInFlight += 1
-      return low...high
+      state.qpHoldGeneration &+= 1
+      return (low...high, state.qpHoldGeneration)
     }
-    guard let range else { return false }
-    applyQpBounds(min8: range.lowerBound, max8: range.upperBound)
-    return true
+    guard let result else { return nil }
+    applyQpBounds(min8: result.range.lowerBound, max8: result.range.upperBound)
+    return result.generation
   }
 
   private func recordKey(quantizer: Int?, bytes: Int, hold: KeyHold?, isRefresh: Bool = false) {

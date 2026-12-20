@@ -7,11 +7,13 @@ vi.mock("../src/auth.js", () => ({ isLoggedIn: vi.fn(() => false), getValidToken
 const auth = await import("../src/auth.js");
 const {
   OFFICIAL_GATEWAY,
+  configureLanGateway,
   describeGateway,
   describePowerAndKeepAwake,
   findLanIpv4,
   parseKeepAwakeOption,
   parseLanOption,
+  readHostConfig,
   resolveGateway,
   sameGateway,
   writeHostConfig,
@@ -109,5 +111,42 @@ describe("host gateway choice", () => {
     expect(describeGateway({ status: "off", devices: [] })).toContain("linkshell login for official gateway");
     expect(describeGateway({ status: "off", devices: [] })).not.toMatch(/7-day|trial/i);
     expect(describeGateway({ status: "off", devices: [] })).toContain("--lan");
+  });
+
+  it("stops the running local LAN gateway daemon on --lan off without stopping unrelated self-hosted gateways", () => {
+    // Enable LAN mode on port 8787 (mocking daemon spawn).
+    const spawnGatewayDaemon = vi.fn(() => 4321);
+    const stopGatewayDaemon = vi.fn(() => true);
+    const enabled = configureLanGateway(home, 8787, {
+      readGatewayPid: () => null,
+      spawnGatewayDaemon,
+      stopGatewayDaemon,
+    });
+    expect(enabled.startedLocalGateway).toBe(true);
+    expect(enabled.port).toBe(8787);
+    expect(spawnGatewayDaemon).toHaveBeenCalledWith(8787);
+    expect(readHostConfig(home).lanPort).toBe(8787);
+
+    // Turning LAN mode off stops the matching local LAN gateway daemon and clears config.
+    const disabled = configureLanGateway(home, "off", {
+      readGatewayPid: () => 4321,
+      readGatewayLaunch: () => ({ pid: 4321, port: 8787 }),
+      stopGatewayDaemon,
+    });
+    expect(disabled).toEqual({ startedLocalGateway: false, stoppedLocalGateway: true });
+    expect(stopGatewayDaemon).toHaveBeenCalledTimes(1);
+    expect(readHostConfig(home).lanPort).toBeUndefined();
+    expect(readHostConfig(home).gateway).toBeUndefined();
+
+    // Turning LAN mode off when a separate standalone gateway runs on another port does NOT stop it.
+    stopGatewayDaemon.mockClear();
+    writeHostConfig(home, { gateway: "wss://custom.example" });
+    const untouched = configureLanGateway(home, "off", {
+      readGatewayPid: () => 9999,
+      readGatewayLaunch: () => ({ pid: 9999, port: 9999 }),
+      stopGatewayDaemon,
+    });
+    expect(untouched).toEqual({ startedLocalGateway: false, stoppedLocalGateway: false });
+    expect(stopGatewayDaemon).not.toHaveBeenCalled();
   });
 });

@@ -34,6 +34,9 @@ final class ScreenAudioPlayer {
   private static let maxReorderWaitPackets = 3
   private static let maxReorderBufferSize = 12
   private static let reorderDrainDelay: TimeInterval = 0.030
+  private static let queueSpecificKey = DispatchSpecificKey<UInt8>()
+  private static let screenAudioSessionChangedNotification = Notification.Name("com.bd.linkshell.screenAudioSessionChanged")
+  private static let audioSessionReleasedNotification = Notification.Name("com.bd.linkshell.audioSessionReleased")
 
   private let queue = DispatchQueue(label: "com.bd.linkshell.screen.audio.player", qos: .userInteractive)
   private let pendingLock = NSLock()
@@ -54,7 +57,9 @@ final class ScreenAudioPlayer {
   private var pendingConfigRestart: DispatchWorkItem?
   private var configObserver: NSObjectProtocol?
   private var interruptionObserver: NSObjectProtocol?
+  private var sessionReleaseObserver: NSObjectProtocol?
   private var pendingBuffers = 0
+  private var consecutiveBacklogDrops = 0
   private var playbackGeneration: UInt64 = 0
   private var sessionActive = false
   private var sessionDuplex = false
@@ -89,10 +94,21 @@ final class ScreenAudioPlayer {
   init(muted: Bool = false, outputEnabled: Bool = true) {
     self.muted = muted
     self.outputEnabled = outputEnabled
+    self.queue.setSpecific(key: Self.queueSpecificKey, value: 1)
   }
 
   deinit {
-    stopSync()
+    let alreadyStopped: Bool = {
+      pendingLock.lock()
+      defer { pendingLock.unlock() }
+      return stopped
+    }()
+    guard !alreadyStopped else { return }
+    if DispatchQueue.getSpecific(key: Self.queueSpecificKey) != nil {
+      stopSync()
+    } else {
+      queue.sync { self.stopSync() }
+    }
   }
 
   private var effectivePlaybackVolume: Float {
@@ -348,12 +364,22 @@ final class ScreenAudioPlayer {
     let queued = pendingBuffers
     pendingLock.unlock()
 
-    // Soft-drop a single packet on mild jitter instead of bulk-flushing 160ms of audio;
-    // only flush the entire playout queue if backlog truly runs away.
+    // Soft-drop packets on mild jitter instead of bulk-flushing 160ms of audio,
+    // but force a flush if pendingBuffers stays pinned at the cap (e.g. missed CoreAudio
+    // playback callbacks after a route change) so playback can never permanently stall.
     if queued >= Self.hardFlushBuffers {
+      consecutiveBacklogDrops = 0
       flushPlayback()
     } else if queued >= Self.maxQueuedBuffers {
-      return
+      consecutiveBacklogDrops += 1
+      if consecutiveBacklogDrops >= Self.hardFlushBuffers {
+        consecutiveBacklogDrops = 0
+        flushPlayback()
+      } else {
+        return
+      }
+    } else {
+      consecutiveBacklogDrops = 0
     }
 
     guard let pcmBuffer = decodePacketPayload(packet), pcmBuffer.frameLength > 0 else { return }
@@ -464,6 +490,8 @@ final class ScreenAudioPlayer {
       sessionActive = true
       sessionDuplex = wantDuplex
       sessionVoiceProcessing = wantVPIO
+      installSessionReleaseObserverIfNeeded()
+      postAudioSessionState()
     } catch {
       // Allow playback attempt even if simulator or route setup ignores session activation.
     }
@@ -471,14 +499,43 @@ final class ScreenAudioPlayer {
     sessionActive = true
     sessionDuplex = wantDuplex
     sessionVoiceProcessing = wantVPIO
+    postAudioSessionState()
 #endif
   }
 
+  private func installSessionReleaseObserverIfNeeded() {
+    guard sessionReleaseObserver == nil else { return }
+    sessionReleaseObserver = NotificationCenter.default.addObserver(
+      forName: Self.audioSessionReleasedNotification,
+      object: nil,
+      queue: nil
+    ) { [weak self] _ in
+      self?.queue.async { [weak self] in
+        guard let self, !self.stopped, (!self.isMuted || self.micEnabled) else { return }
+        self.sessionActive = false
+        _ = self.ensureStartedIfNeeded()
+      }
+    }
+  }
+
+  private func postAudioSessionState() {
+    NotificationCenter.default.post(
+      name: Self.screenAudioSessionChangedNotification,
+      object: nil,
+      userInfo: ["active": sessionActive, "duplex": sessionDuplex]
+    )
+  }
+
   private func deactivateSessionIfNeeded() {
+    if let observer = sessionReleaseObserver {
+      NotificationCenter.default.removeObserver(observer)
+      sessionReleaseObserver = nil
+    }
     guard sessionActive else { return }
     sessionActive = false
     sessionDuplex = false
     sessionVoiceProcessing = false
+    postAudioSessionState()
 #if os(iOS) || os(tvOS)
     try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
 #endif
@@ -565,8 +622,12 @@ final class ScreenAudioPlayer {
           self?.handleMicInputBuffer(buffer)
         }
         micTapInstalled = true
-      } else if allowVPIO {
-        // VPIO left the input node at an invalid 0 Hz / 0 ch format: fail so the caller retries without VPIO.
+      } else {
+        // Invalid 0 Hz / 0 ch input node format: clean up and return false so caller retries without VPIO
+        // or on the next route/config event instead of running a deaf mic engine.
+        if vpioEnabled {
+          try? inputNode.setVoiceProcessingEnabled(false)
+        }
         engine.detach(playerNode)
         return false
       }
@@ -737,6 +798,7 @@ final class ScreenAudioPlayer {
   private func teardownEngine() {
     pendingConfigRestart?.cancel()
     pendingConfigRestart = nil
+    consecutiveBacklogDrops = 0
     pendingLock.lock()
     playbackGeneration &+= 1
     pendingBuffers = 0
@@ -768,6 +830,7 @@ final class ScreenAudioPlayer {
 
   private func flushPlayback() {
     resetJitterBuffer()
+    consecutiveBacklogDrops = 0
     pendingLock.lock()
     playbackGeneration &+= 1
     pendingBuffers = 0

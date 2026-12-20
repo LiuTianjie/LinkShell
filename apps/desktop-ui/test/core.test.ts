@@ -1321,4 +1321,89 @@ describe("Slice 2A-4 Core Engine, Fusion, Management, Screen & Unified Router", 
       vi.resetModules();
     }
   });
+
+  it("compares SemVer pre-release versions accurately in newerVersion", async () => {
+    const { newerVersion } = await import("../src/core/management-store");
+    expect(newerVersion("0.10.158-beta.1", "0.10.158")).toBe(false);
+    expect(newerVersion("0.10.158", "0.10.158-beta.1")).toBe(true);
+    expect(newerVersion("0.10.158-beta.2", "0.10.158-beta.1")).toBe(true);
+    expect(newerVersion("0.10.158-beta.10", "0.10.158-beta.2")).toBe(true);
+    expect(newerVersion("0.10.158-rc.1", "0.10.158-beta.9")).toBe(true);
+    expect(newerVersion("0.10.159-beta.1", "0.10.158")).toBe(true);
+    expect(newerVersion("0.10.158", "0.10.158")).toBe(false);
+    expect(newerVersion("0.10.158-alpha.1", "0.10.158-alpha")).toBe(true);
+  });
+
+  it("preserves and persists pre-hydration saveLocal writes when bootstrapDesktopStorage resolves", async () => {
+    vi.resetModules();
+    vi.stubGlobal("window", new EventTarget());
+    vi.stubGlobal("location", { protocol: "linkshell-app:", hostname: "workspace", port: "", hash: "", pathname: "/", search: "" });
+
+    const savedPuts: Array<{ key: string; value: unknown }> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/desktop/bootstrap") {
+        return new Response(
+          JSON.stringify({
+            identity: { id: "dev-1", signPublic: "s", signSecret: "k", boxPublic: "b", boxSecret: "p" },
+            storage: { appearance: "light", kept: "from-server" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url === "/desktop/storage" && init?.method === "PUT") {
+        savedPuts.push(JSON.parse(String(init.body)) as { key: string; value: unknown });
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    try {
+      const storage = await import("../src/core/storage");
+      storage.resetDesktopStorageForTests({}, { bootstrapped: false });
+
+      // Write before bootstrap resolves (e.g., user toggles theme immediately on cold boot).
+      storage.saveLocal("appearance", "dark");
+      expect(storage.readLocal("appearance", "system")).toBe("dark");
+
+      await storage.bootstrapDesktopStorage();
+      expect(storage.readLocal("appearance", "system")).toBe("dark");
+      expect(storage.readLocal("kept", "")).toBe("from-server");
+
+      const flushed = await storage.flushDesktopStorage();
+      expect(flushed).toEqual({ saved: true, pending: 0 });
+      expect(savedPuts).toContainEqual({ key: "appearance", value: "dark" });
+    } finally {
+      fetchSpy.mockRestore();
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
+  it("only synthesizes localhost:<port> preview origin when page itself is served on loopback IP", async () => {
+    vi.resetModules();
+    try {
+      vi.stubGlobal("window", {});
+      vi.stubGlobal("location", { protocol: "http:", hostname: "192.168.1.50", port: "8787" });
+      let bridge = await import("../src/bridge/desktop-bridge");
+      expect(bridge.previewOriginUrl()).toBeUndefined();
+
+      vi.stubGlobal("location", { protocol: "https:", hostname: "gateway.itool.tech", port: "" });
+      expect(bridge.previewOriginUrl()).toBeUndefined();
+
+      vi.stubGlobal("location", { protocol: "http:", hostname: "127.0.0.1", port: "54321" });
+      expect(bridge.previewOriginUrl()).toBe("http://localhost:54321");
+
+      vi.stubGlobal("location", { protocol: "http:", hostname: "[::1]", port: "54321" });
+      expect(bridge.previewOriginUrl()).toBe("http://localhost:54321");
+
+      vi.stubGlobal("window", { __LINKSHELL_CONFIG__: { previewOrigin: "https://preview-gateway.itool.tech" } });
+      vi.stubGlobal("location", { protocol: "https:", hostname: "gateway.itool.tech", port: "" });
+      bridge = await import("../src/bridge/desktop-bridge");
+      expect(bridge.previewOriginUrl()).toBe("https://preview-gateway.itool.tech");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
 });

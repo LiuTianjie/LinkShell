@@ -20,6 +20,7 @@ import {
   hasSidecarTransport,
   isElectronDesktop,
   openExternalUrl,
+  postDesktopMessage,
 } from "../bridge/desktop-bridge";
 // The system pages' dictionary also words the labels and messages this store produces, so one
 // table holds every string of the management surface. Only functions are used from it, so the
@@ -254,13 +255,38 @@ export function sourceLabel(
       : translateSystem(locale, "status.unknown");
 }
 
+function parseSemver(value: string): { numbers: number[]; prerelease: string[] } | undefined {
+  const cleaned = value.trim().replace(/^v/i, "").split("+", 1)[0] ?? "";
+  const match = /^(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?$/.exec(cleaned);
+  if (!match) return undefined;
+  return {
+    numbers: match[1]!.split(".").map((part) => Number.parseInt(part, 10)),
+    prerelease: match[2] ? match[2].split(".") : [],
+  };
+}
+
 export function newerVersion(latest: string, current: string): boolean {
-  const parts = (value: string) =>
-    value.split(/[.-]/).map((part) => Number.parseInt(part, 10) || 0);
-  const a = parts(latest);
-  const b = parts(current);
-  for (let index = 0; index < Math.max(a.length, b.length); index++) {
-    if ((a[index] ?? 0) !== (b[index] ?? 0)) return (a[index] ?? 0) > (b[index] ?? 0);
+  const a = parseSemver(latest);
+  const b = parseSemver(current);
+  if (!a || !b) return false;
+  for (let index = 0; index < Math.max(a.numbers.length, b.numbers.length); index++) {
+    const delta = (a.numbers[index] ?? 0) - (b.numbers[index] ?? 0);
+    if (delta !== 0) return delta > 0;
+  }
+  // SemVer 2.0.0: a stable release always has higher precedence than a pre-release of the same version.
+  if (a.prerelease.length === 0 || b.prerelease.length === 0) {
+    return a.prerelease.length === 0 && b.prerelease.length > 0;
+  }
+  for (let index = 0; index < Math.max(a.prerelease.length, b.prerelease.length); index++) {
+    const x = a.prerelease[index];
+    const y = b.prerelease[index];
+    if (x === undefined || y === undefined) return x !== undefined;
+    if (x === y) continue;
+    const nx = /^\d+$/.test(x);
+    const ny = /^\d+$/.test(y);
+    if (nx && ny) return Number(x) > Number(y);
+    if (nx !== ny) return !nx;
+    return x > y;
   }
   return false;
 }
@@ -507,6 +533,12 @@ function applySnapshot(next: DesktopSnapshot): boolean {
   if (before?.account?.userId !== next.account?.userId) {
     lastAccountRefresh = 0;
     set({ accountMessage: "" });
+  }
+  if (
+    (next.hostMode === "app" || next.hostMode === "service") &&
+    before?.hostMode !== next.hostMode
+  ) {
+    postDesktopMessage({ action: "hostMode", value: next.hostMode });
   }
   set({ snapshot: next });
   if (next.status !== "running" && get().keepAwake) {

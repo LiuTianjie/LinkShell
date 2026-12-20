@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import type { ClientSnapshot } from "@linkshell/client-core";
 import { emptyView } from "@linkshell/client-core";
 import { describe, expect, it, vi } from "vitest";
@@ -54,13 +55,25 @@ function createFakeSqliteDb(): SnapshotSQLiteDatabase & { failNext: boolean } {
           projects_json,
           saved_at,
         });
+      } else if (sql.startsWith("DELETE FROM computer_view_snapshots WHERE computer_key = ? AND session_id = ?")) {
+        const [computer_key, session_id] = params as [string, string];
+        const list = (views.get(computer_key) ?? []).filter((row) => row.session_id !== session_id);
+        views.set(computer_key, list);
       } else if (sql.startsWith("DELETE FROM computer_view_snapshots WHERE computer_key = ?")) {
         views.delete(String(params[0]));
       } else if (sql.startsWith("DELETE FROM computer_snapshots WHERE computer_key = ?")) {
         heads.delete(String(params[0]));
-      } else if (sql.startsWith("INSERT INTO computer_view_snapshots")) {
-        const [computer_key, session_id, ord, view_json] = params as [string, string, number, string];
+      } else if (sql.startsWith("UPDATE computer_view_snapshots SET ord = ?")) {
+        const [ord, computer_key, session_id] = params as [number, string, string];
         const list = views.get(computer_key) ?? [];
+        const entry = list.find((row) => row.session_id === session_id);
+        if (entry) entry.ord = ord;
+      } else if (
+        sql.startsWith("INSERT INTO computer_view_snapshots") ||
+        sql.startsWith("INSERT OR REPLACE INTO computer_view_snapshots")
+      ) {
+        const [computer_key, session_id, ord, view_json] = params as [string, string, number, string];
+        const list = (views.get(computer_key) ?? []).filter((row) => row.session_id !== session_id);
         list.push({ computer_key, session_id, ord, view_json });
         views.set(computer_key, list);
       }
@@ -174,5 +187,68 @@ describe("snapshot-db synchronous SQLite cache", () => {
 
     storage.clear("mac-10");
     expect(storage.load("mac-10")).toBeUndefined();
+  });
+
+  it("performs incremental SQLite view updates without double JSON serialization or resident memory clones", () => {
+    const rawDb = new DatabaseSync(":memory:");
+    try {
+      const wrapped: SnapshotSQLiteDatabase = {
+        execSync: (sql) => { rawDb.exec(sql); },
+        runSync: (sql, ...params) => { rawDb.prepare(sql).run(...params); },
+        getAllSync: <T>(sql: string, ...params: Array<string | number | null>) =>
+          rawDb.prepare(sql).all(...params) as T[],
+        withTransactionSync(task) {
+          rawDb.exec("BEGIN IMMEDIATE");
+          try {
+            task();
+            rawDb.exec("COMMIT");
+          } catch (error) {
+            rawDb.exec("ROLLBACK");
+            throw error;
+          }
+        },
+      };
+      const storage = createSnapshotStorage(() => wrapped);
+      const viewA = {
+        ...emptyView("s-a"),
+        lastSeq: 1,
+        items: [{ kind: "agent" as const, id: "a1", text: "Alpha", streaming: false, ts: 10 }],
+        index: { a1: 0 },
+      };
+      const viewB = {
+        ...emptyView("s-b"),
+        lastSeq: 2,
+        items: [{ kind: "agent" as const, id: "b1", text: "Beta", streaming: false, ts: 20 }],
+        index: { b1: 0 },
+      };
+      const base = sampleSnapshot(1000);
+
+      const stringifySpy = vi.spyOn(JSON, "stringify");
+      storage.save("mac-inc", { ...base, views: [viewA, viewB] });
+      // First save serializes machine, sessions, projects, viewA, viewB ONCE each (no cloneSnapshot double pass!).
+      expect(stringifySpy).toHaveBeenCalledTimes(5);
+      stringifySpy.mockClear();
+
+      // Second save: viewA unchanged (same immutable ref), viewB updated, order swapped -> only viewB stringified!
+      const viewB2 = {
+        ...viewB,
+        lastSeq: 3,
+        items: [{ kind: "agent" as const, id: "b1", text: "Beta updated", streaming: false, ts: 25 }],
+      };
+      storage.save("mac-inc", { ...base, savedAt: 2000, views: [viewB2, viewA] });
+      // machine + sessions + projects + viewB2 = 4 calls (viewA skipped completely!).
+      expect(stringifySpy).toHaveBeenCalledTimes(4);
+      stringifySpy.mockRestore();
+
+      const reloaded = storage.load("mac-inc");
+      expect(reloaded?.views.map((v) => v.sessionId)).toEqual(["s-b", "s-a"]);
+      expect(reloaded?.views[0]?.items[0]).toMatchObject({ text: "Beta updated" });
+
+      // Prove no duplicate in-memory snapshot clone is kept when SQLite succeeds: wiping SQLite makes load() return undefined.
+      rawDb.exec("DELETE FROM computer_snapshots; DELETE FROM computer_view_snapshots;");
+      expect(storage.load("mac-inc")).toBeUndefined();
+    } finally {
+      rawDb.close();
+    }
   });
 });

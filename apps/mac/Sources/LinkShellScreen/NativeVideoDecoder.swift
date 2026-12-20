@@ -197,10 +197,13 @@ public final class NativeVideoDecoder {
             recoveryRequiresTrueKey = false
             return .discontinuity
           }
-        } else if let frameId, frameId > 0, frameId != lastId &+ 1 {
-          needsKey = true
-          recoveryRequiresTrueKey = false
-          return .discontinuity
+        } else if let frameId, frameId > 0 {
+          let expectedNext: UInt32 = lastId == UInt32.max ? 1 : (lastId &+ 1)
+          if frameId != expectedNext {
+            needsKey = true
+            recoveryRequiresTrueKey = false
+            return .discontinuity
+          }
         }
       }
     }

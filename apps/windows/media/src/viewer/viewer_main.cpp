@@ -477,6 +477,8 @@ class NativeViewerSession {
         if (kv.second.hcursor) DestroyIcon(reinterpret_cast<HICON>(kv.second.hcursor));
       }
       cursor_cache_.clear();
+      cursor_cache_order_.clear();
+      active_cursor_id_.clear();
     }
   }
 
@@ -495,6 +497,7 @@ class NativeViewerSession {
     }
     std::string err;
     if (!decoder_.Reinitialize(&err)) {
+      presenter_.RebindDevice(nullptr, nullptr, nullptr, nullptr, decoder_.device_gen());
       EmitError("decoder_unsupported", true, true, "显卡设备重置后无法恢复硬件解码，切换到兼容模式：" + err);
       return false;
     }
@@ -1080,6 +1083,7 @@ class NativeViewerSession {
     int overlay_h = 0;
     int overlay_hx = 0;
     int overlay_hy = 0;
+    std::vector<HCURSOR> evicted_hcursors;
     {
       std::lock_guard<std::mutex> lock(self->cursor_mu_);
       auto it = self->cursor_cache_.find(id);
@@ -1090,7 +1094,13 @@ class NativeViewerSession {
         overlay_h = it->second.height;
         overlay_hx = it->second.hot_x;
         overlay_hy = it->second.hot_y;
-      } else if (self->cursor_cache_.size() < 64 && msg.contains("png") && msg["png"].is_string()) {
+        auto ord_it = std::find(self->cursor_cache_order_.begin(), self->cursor_cache_order_.end(), id);
+        if (ord_it != self->cursor_cache_order_.end()) {
+          self->cursor_cache_order_.erase(ord_it);
+        }
+        self->cursor_cache_order_.push_back(id);
+        self->active_cursor_id_ = id;
+      } else if (msg.contains("png") && msg["png"].is_string()) {
         double hot_x = msg.contains("hotX") && msg["hotX"].is_number()
                            ? msg["hotX"].get<double>()
                            : JsonDouble(msg, "hx", 0.0);
@@ -1110,6 +1120,22 @@ class NativeViewerSession {
           overlay_hx = decoded.hot_x;
           overlay_hy = decoded.hot_y;
           self->cursor_cache_[id] = std::move(decoded);
+          self->cursor_cache_order_.push_back(id);
+          self->active_cursor_id_ = id;
+          while (self->cursor_cache_.size() > 64) {
+            auto victim_ord = self->cursor_cache_order_.begin();
+            while (victim_ord != self->cursor_cache_order_.end() && *victim_ord == self->active_cursor_id_) {
+              ++victim_ord;
+            }
+            if (victim_ord == self->cursor_cache_order_.end()) break;
+            std::string victim_id = std::move(*victim_ord);
+            self->cursor_cache_order_.erase(victim_ord);
+            auto vit = self->cursor_cache_.find(victim_id);
+            if (vit != self->cursor_cache_.end()) {
+              if (vit->second.hcursor) evicted_hcursors.push_back(vit->second.hcursor);
+              self->cursor_cache_.erase(vit);
+            }
+          }
         }
       }
     }
@@ -1118,6 +1144,9 @@ class NativeViewerSession {
     }
     if (!overlay_bgra.empty() && overlay_w > 0 && overlay_h > 0) {
       self->presenter_.SetRemoteCursorBitmap(std::move(overlay_bgra), overlay_w, overlay_h, overlay_hx, overlay_hy);
+    }
+    for (HCURSOR old_cur : evicted_hcursors) {
+      if (old_cur) DestroyIcon(reinterpret_cast<HICON>(old_cur));
     }
   }
 
@@ -1369,6 +1398,8 @@ class NativeViewerSession {
 
   std::mutex cursor_mu_;
   std::unordered_map<std::string, CachedCursorShape> cursor_cache_;
+  std::deque<std::string> cursor_cache_order_;
+  std::string active_cursor_id_;
 
   std::mutex cursor_pos_mu_;
   double last_remote_cursor_x_ = 0.5;

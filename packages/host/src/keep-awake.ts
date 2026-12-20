@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { trackChild } from "./children.js";
 
@@ -70,14 +71,25 @@ export function writeKeepAwakeMode(home: string, mode: KeepAwakeMode): void {
     // Start a fresh config object when none exists yet.
   }
   const next = { ...existing, keepAwake: mode };
-  const temporary = `${target}.${process.pid}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  const temporary = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    chmodSync(temporary, 0o600);
-  } catch {
-    // Windows ignores POSIX mode bits.
+    writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    if (process.platform !== "win32") {
+      try {
+        chmodSync(temporary, 0o600);
+      } catch {
+        // Ignore chmod failure on exotic filesystems.
+      }
+    }
+    renameSync(temporary, target);
+  } catch (error) {
+    try {
+      rmSync(temporary, { force: true });
+    } catch {
+      // Ignore temp cleanup failure.
+    }
+    throw error;
   }
-  renameSync(temporary, target);
 }
 
 export function keepAwakeCommand(platform: NodeJS.Platform, pid = process.pid): {
@@ -213,6 +225,7 @@ export interface KeepAwakeManagerOptions {
   platform?: NodeJS.Platform;
   pid?: number;
   spawnAssertion?: SpawnAssertion;
+  writeMode?: (home: string, mode: KeepAwakeMode) => void;
   onChange?: (status: KeepAwakeStatus) => void;
   log?: (message: string) => void;
 }
@@ -231,6 +244,7 @@ export class KeepAwakeManager {
   private readonly platform: NodeJS.Platform;
   private readonly pid: number;
   private readonly spawnAssertion: SpawnAssertion;
+  private readonly writeMode: (home: string, mode: KeepAwakeMode) => void;
   private readonly log: (message: string) => void;
 
   constructor(private readonly options: KeepAwakeManagerOptions) {
@@ -238,6 +252,7 @@ export class KeepAwakeManager {
     this.platform = options.platform ?? process.platform;
     this.pid = options.pid ?? process.pid;
     this.spawnAssertion = options.spawnAssertion ?? defaultSpawnAssertion;
+    this.writeMode = options.writeMode ?? writeKeepAwakeMode;
     this.log = options.log ?? (() => {});
   }
 
@@ -251,13 +266,10 @@ export class KeepAwakeManager {
   }
 
   setMode(mode?: KeepAwakeMode): KeepAwakeStatus {
-    if (mode !== undefined && mode !== this.mode) {
-      this.mode = mode;
-      writeKeepAwakeMode(this.options.home, mode);
-    }
     if (mode !== undefined) {
+      this.mode = mode;
       // Persist explicit choice even when matching the default so config.json reflects it.
-      writeKeepAwakeMode(this.options.home, this.mode);
+      this.writeMode(this.options.home, this.mode);
     }
     this.reconcile();
     return this.status();

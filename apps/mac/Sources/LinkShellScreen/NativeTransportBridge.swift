@@ -279,6 +279,45 @@ public enum NativeCompactInput {
     return Int16(clamping: Int((pixels * 10.0).rounded()))
   }
 
+  /// Safe UTF-8 chunk limit matching iOS/Android/Windows chunking and staying strictly below the
+  /// 800-byte reliable text payload cap so long CJK/emoji pastes are never silently dropped.
+  public static let maxTextChunkUTF8Bytes = 768
+
+  /// Splits `text` on Unicode scalar boundaries so each piece fits within `maxBytes` UTF-8 bytes.
+  public static func splitTextChunks(_ text: String, maxBytes: Int = maxTextChunkUTF8Bytes) -> [String] {
+    guard !text.isEmpty else { return [] }
+    let limit = max(4, maxBytes)
+    if text.utf8.count <= limit { return [text] }
+    var chunks: [String] = []
+    var current = ""
+    var currentBytes = 0
+    for scalar in text.unicodeScalars {
+      let byteLen = scalar.utf8.count
+      if currentBytes + byteLen > limit, !current.isEmpty {
+        chunks.append(current)
+        current = ""
+        currentBytes = 0
+      }
+      current.unicodeScalars.append(scalar)
+      currentBytes += byteLen
+    }
+    if !current.isEmpty {
+      chunks.append(current)
+    }
+    return chunks
+  }
+
+  /// Packs a reliable input command into one or more `(kind, compactBinaryPayload)` packets,
+  /// automatically chunking `"text"` payloads larger than `maxTextChunkUTF8Bytes` UTF-8 bytes.
+  public static func packAll(command: [String: Any]) -> [(kind: UInt8, payload: Data)] {
+    if command["t"] as? String == "text", let text = command["s"] as? String, !text.isEmpty {
+      let kind = UInt8(LS_INPUT_TEXT.rawValue)
+      return splitTextChunks(text).map { (kind, Data($0.utf8)) }
+    }
+    guard let single = pack(command: command) else { return [] }
+    return [single]
+  }
+
   /// Packs a reliable input command dictionary into `(kind, compactBinaryPayload)`.
   public static func pack(command: [String: Any]) -> (kind: UInt8, payload: Data)? {
     guard let kind = command["t"] as? String else { return nil }
@@ -425,23 +464,91 @@ public enum NativeCompactInput {
 
 /// Safe Swift owner of a Rust `LsTransport` instance (sender or receiver).
 public final class NativeTransportSession {
-  public var onStateChanged: ((NativeTransportState, UInt32, Bool) -> Void)?
-  public var onVideoFrame: ((NativeFrameMeta, Data) -> Void)?
-  public var onEncoderAdvice: ((NativeEncoderAdvice) -> Void)?
-  public var onPointerEvent: ((NativePointerEvent) -> Void)?
-  public var onInputEvent: ((NativeReliableInputEvent) -> Void)?
-  public var onCursorEvent: ((UInt32, Double, Double, UInt8) -> Void)?
-  public var onAudioPacket: ((Bool, Data) -> Void)?
-  public var onControlMessage: ((Data) -> Void)?
-  public var onLocalCandidate: ((String) -> Void)?
+  public var onStateChanged: ((NativeTransportState, UInt32, Bool) -> Void)? {
+    get { box.withLock { $0.onStateChanged } }
+    set { box.withLock { $0.onStateChanged = newValue } }
+  }
+  public var onVideoFrame: ((NativeFrameMeta, Data) -> Void)? {
+    get { box.withLock { $0.onVideoFrame } }
+    set { box.withLock { $0.onVideoFrame = newValue } }
+  }
+  public var onEncoderAdvice: ((NativeEncoderAdvice) -> Void)? {
+    get { box.withLock { $0.onEncoderAdvice } }
+    set { box.withLock { $0.onEncoderAdvice = newValue } }
+  }
+  public var onPointerEvent: ((NativePointerEvent) -> Void)? {
+    get { box.withLock { $0.onPointerEvent } }
+    set { box.withLock { $0.onPointerEvent = newValue } }
+  }
+  public var onInputEvent: ((NativeReliableInputEvent) -> Void)? {
+    get { box.withLock { $0.onInputEvent } }
+    set { box.withLock { $0.onInputEvent = newValue } }
+  }
+  public var onCursorEvent: ((UInt32, Double, Double, UInt8) -> Void)? {
+    get { box.withLock { $0.onCursorEvent } }
+    set { box.withLock { $0.onCursorEvent = newValue } }
+  }
+  public var onAudioPacket: ((Bool, Data) -> Void)? {
+    get { box.withLock { $0.onAudioPacket } }
+    set { box.withLock { $0.onAudioPacket = newValue } }
+  }
+  public var onControlMessage: ((Data) -> Void)? {
+    get { box.withLock { $0.onControlMessage } }
+    set { box.withLock { $0.onControlMessage = newValue } }
+  }
+  public var onLocalCandidate: ((String) -> Void)? {
+    get { box.withLock { $0.onLocalCandidate } }
+    set { box.withLock { $0.onLocalCandidate = newValue } }
+  }
 
   private static func withOptionalCString<R>(_ value: String?, _ body: (UnsafePointer<CChar>?) -> R) -> R {
     guard let value else { return body(nil) }
     return value.withCString(body)
   }
 
+  /// Lock-synchronized callback registry passed as the Rust FFI `user_data` context.
+  /// All callback slots are populated BEFORE the Rust I/O thread starts and cleared strictly AFTER
+  /// `ls_transport_destroy` has joined the Rust thread, preventing closure tearing and ARC/weak UB.
   private final class CallbackBox {
-    weak var owner: NativeTransportSession?
+    private let lock = NSLock()
+    var active = true
+    var onStateChanged: ((NativeTransportState, UInt32, Bool) -> Void)?
+    var onVideoFrame: ((NativeFrameMeta, Data) -> Void)?
+    var onEncoderAdvice: ((NativeEncoderAdvice) -> Void)?
+    var onPointerEvent: ((NativePointerEvent) -> Void)?
+    var onInputEvent: ((NativeReliableInputEvent) -> Void)?
+    var onCursorEvent: ((UInt32, Double, Double, UInt8) -> Void)?
+    var onAudioPacket: ((Bool, Data) -> Void)?
+    var onControlMessage: ((Data) -> Void)?
+    var onLocalCandidate: ((String) -> Void)?
+
+    func withLock<R>(_ body: (CallbackBox) -> R) -> R {
+      lock.lock()
+      defer { lock.unlock() }
+      return body(self)
+    }
+
+    func snapshot<T>(_ keyPath: KeyPath<CallbackBox, T?>) -> T? {
+      lock.lock()
+      defer { lock.unlock() }
+      guard active else { return nil }
+      return self[keyPath: keyPath]
+    }
+
+    func clear() {
+      lock.lock()
+      active = false
+      onStateChanged = nil
+      onVideoFrame = nil
+      onEncoderAdvice = nil
+      onPointerEvent = nil
+      onInputEvent = nil
+      onCursorEvent = nil
+      onAudioPacket = nil
+      onControlMessage = nil
+      onLocalCandidate = nil
+      lock.unlock()
+    }
   }
 
   private let lock = NSLock()
@@ -455,34 +562,44 @@ public final class NativeTransportSession {
     return ls_transport_local_port(handle)
   }
 
-  public init?(sender: Bool, config: NativeTransportConfig = NativeTransportConfig()) {
+  /// Creates a native Rust UDP transport session. Pass `configure` to register all callbacks
+  /// synchronously BEFORE the Rust engine thread is spawned so early callbacks never race.
+  public init?(
+    sender: Bool,
+    config: NativeTransportConfig = NativeTransportConfig(),
+    configure: ((NativeTransportSession) -> Void)? = nil
+  ) {
     let box = CallbackBox()
     self.box = box
     let retained = Unmanaged.passRetained(box)
     self.retainedBox = retained
 
+    // Register caller callbacks strictly BEFORE starting the Rust I/O thread.
+    configure?(self)
+
     var cbs = LsTransportCallbacks()
     cbs.on_state_changed = { stateRaw, rttUs, isLan, ctx in
       guard let ctx else { return }
-      let owner = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().owner
-      owner?.onStateChanged?(NativeTransportState(rawValue: stateRaw) ?? .idle, rttUs, isLan != 0)
+      let cb = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().snapshot(\.onStateChanged)
+      cb?(NativeTransportState(rawValue: stateRaw) ?? .idle, rttUs, isLan != 0)
     }
     cbs.on_video_frame = { metaPtr, dataPtr, len, ctx in
       guard let ctx, let metaPtr, let dataPtr, len > 0 else { return }
-      let owner = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().owner
+      let cb = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().snapshot(\.onVideoFrame)
+      guard let cb else { return }
       let meta = NativeFrameMeta(c: metaPtr.pointee)
       let data = Data(bytes: dataPtr, count: len)
-      owner?.onVideoFrame?(meta, data)
+      cb(meta, data)
     }
     cbs.on_encoder_advice = { advPtr, ctx in
       guard let ctx, let advPtr else { return }
-      let owner = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().owner
-      owner?.onEncoderAdvice?(NativeEncoderAdvice(c: advPtr.pointee))
+      let cb = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().snapshot(\.onEncoderAdvice)
+      cb?(NativeEncoderAdvice(c: advPtr.pointee))
     }
     cbs.on_pointer_event = { gen, seq, x, y, btn, mods, dx, dy, flags, ctx in
       guard let ctx else { return }
-      let owner = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().owner
-      owner?.onPointerEvent?(NativePointerEvent(
+      let cb = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().snapshot(\.onPointerEvent)
+      cb?(NativePointerEvent(
         generation: gen,
         seq: seq,
         x: NativeCompactInput.decodeNormalized(x),
@@ -496,31 +613,33 @@ public final class NativeTransportSession {
     }
     cbs.on_input_event = { gen, seq, kind, payloadPtr, len, ctx in
       guard let ctx else { return }
-      let owner = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().owner
+      let cb = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().snapshot(\.onInputEvent)
+      guard let cb else { return }
       let data = (payloadPtr != nil && len > 0) ? Data(bytes: payloadPtr!, count: len) : Data()
-      owner?.onInputEvent?(NativeReliableInputEvent(generation: gen, seq: seq, kind: kind, payload: data))
+      cb(NativeReliableInputEvent(generation: gen, seq: seq, kind: kind, payload: data))
     }
     cbs.on_cursor_event = { seq, x, y, flags, ctx in
       guard let ctx else { return }
-      let owner = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().owner
-      owner?.onCursorEvent?(seq, NativeCompactInput.decodeNormalized(x), NativeCompactInput.decodeNormalized(y), flags)
+      let cb = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().snapshot(\.onCursorEvent)
+      cb?(seq, NativeCompactInput.decodeNormalized(x), NativeCompactInput.decodeNormalized(y), flags)
     }
     cbs.on_audio_packet = { isMic, dataPtr, len, ctx in
       guard let ctx, let dataPtr, len > 0 else { return }
-      let owner = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().owner
-      owner?.onAudioPacket?(isMic != 0, Data(bytes: dataPtr, count: len))
+      let cb = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().snapshot(\.onAudioPacket)
+      cb?(isMic != 0, Data(bytes: dataPtr, count: len))
     }
     cbs.on_control_message = { dataPtr, len, ctx in
       guard let ctx, let dataPtr, len > 0 else { return }
-      let owner = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().owner
-      owner?.onControlMessage?(Data(bytes: dataPtr, count: len))
+      let cb = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().snapshot(\.onControlMessage)
+      cb?(Data(bytes: dataPtr, count: len))
     }
     cbs.on_local_candidate = { jsonPtr, len, ctx in
       guard let ctx, let jsonPtr, len > 0 else { return }
-      let owner = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().owner
+      let cb = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().snapshot(\.onLocalCandidate)
+      guard let cb else { return }
       let data = Data(bytes: jsonPtr, count: len)
       if let json = String(data: data, encoding: .utf8), !json.isEmpty {
-        owner?.onLocalCandidate?(json)
+        cb(json)
       }
     }
 
@@ -554,11 +673,13 @@ public final class NativeTransportSession {
       }
     }
     guard let created else {
+      box.clear()
       retained.release()
       return nil
     }
+    lock.lock()
     self.handle = created
-    box.owner = self
+    lock.unlock()
   }
 
   deinit {
@@ -572,10 +693,12 @@ public final class NativeTransportSession {
     raw = handle
     handle = nil
     lock.unlock()
-    box.owner = nil
+    // Stop and join the Rust engine thread strictly BEFORE clearing callbacks/box state
+    // so in-flight FFI callbacks never race teardown.
     if let raw {
       ls_transport_destroy(raw)
     }
+    box.clear()
   }
 
   public func senderOfferJSON() -> String? {

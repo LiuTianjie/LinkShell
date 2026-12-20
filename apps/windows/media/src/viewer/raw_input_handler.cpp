@@ -317,7 +317,7 @@ bool RawInputHandler::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
         return true;
       }
       SetFocus(hwnd);
-      SetCapture(hwnd);
+      if (GetCapture() != hwnd) SetCapture(hwnd);
       buttons_mask_.fetch_or(LS_BTN_LEFT);
       if (send_pointer_) {
         if (flush_timer_armed_) {
@@ -343,8 +343,11 @@ bool RawInputHandler::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
       return true;
     }
     case WM_LBUTTONUP: {
-      ReleaseCapture();
-      const bool was_down = (buttons_mask_.fetch_and(static_cast<uint8_t>(~LS_BTN_LEFT)) & LS_BTN_LEFT) != 0;
+      const uint8_t prev = buttons_mask_.fetch_and(static_cast<uint8_t>(~LS_BTN_LEFT));
+      const bool was_down = (prev & LS_BTN_LEFT) != 0;
+      if ((prev & static_cast<uint8_t>(~LS_BTN_LEFT)) == 0 && GetCapture() == hwnd) {
+        ReleaseCapture();
+      }
       if (!was_down) {
         if (out_result) *out_result = 0;
         return true;
@@ -377,6 +380,7 @@ bool RawInputHandler::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
         return true;
       }
       SetFocus(hwnd);
+      if (GetCapture() != hwnd) SetCapture(hwnd);
       buttons_mask_.fetch_or(LS_BTN_RIGHT);
       if (send_pointer_) {
         if (flush_timer_armed_) {
@@ -402,7 +406,11 @@ bool RawInputHandler::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
       return true;
     }
     case WM_RBUTTONUP: {
-      const bool was_down = (buttons_mask_.fetch_and(static_cast<uint8_t>(~LS_BTN_RIGHT)) & LS_BTN_RIGHT) != 0;
+      const uint8_t prev = buttons_mask_.fetch_and(static_cast<uint8_t>(~LS_BTN_RIGHT));
+      const bool was_down = (prev & LS_BTN_RIGHT) != 0;
+      if ((prev & static_cast<uint8_t>(~LS_BTN_RIGHT)) == 0 && GetCapture() == hwnd) {
+        ReleaseCapture();
+      }
       if (!was_down) {
         if (out_result) *out_result = 0;
         return true;
@@ -434,6 +442,7 @@ bool RawInputHandler::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
         return true;
       }
       SetFocus(hwnd);
+      if (GetCapture() != hwnd) SetCapture(hwnd);
       buttons_mask_.fetch_or(LS_BTN_MIDDLE);
       if (send_pointer_) {
         if (flush_timer_armed_) {
@@ -459,7 +468,11 @@ bool RawInputHandler::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
       return true;
     }
     case WM_MBUTTONUP: {
-      const bool was_down = (buttons_mask_.fetch_and(static_cast<uint8_t>(~LS_BTN_MIDDLE)) & LS_BTN_MIDDLE) != 0;
+      const uint8_t prev = buttons_mask_.fetch_and(static_cast<uint8_t>(~LS_BTN_MIDDLE));
+      const bool was_down = (prev & LS_BTN_MIDDLE) != 0;
+      if ((prev & static_cast<uint8_t>(~LS_BTN_MIDDLE)) == 0 && GetCapture() == hwnd) {
+        ReleaseCapture();
+      }
       if (!was_down) {
         if (out_result) *out_result = 0;
         return true;
@@ -638,8 +651,19 @@ bool RawInputHandler::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
       ime_composing_ = false;
       pending_high_surrogate_ = 0;
       buttons_mask_.store(0);
+      if (GetCapture() == hwnd) {
+        ReleaseCapture();
+      }
       if (send_input_) {
         send_input_(static_cast<uint8_t>(LS_INPUT_RELEASE_ALL), nullptr, 0);
+      }
+      return false;
+    }
+    case WM_CAPTURECHANGED: {
+      if (reinterpret_cast<HWND>(lp) != hwnd && buttons_mask_.exchange(0) != 0) {
+        if (send_input_) {
+          send_input_(static_cast<uint8_t>(LS_INPUT_RELEASE_ALL), nullptr, 0);
+        }
       }
       return false;
     }
@@ -656,6 +680,7 @@ std::string RawInputHandler::ScanCodeToW3CCode(WORD scan, bool extended) {
       case 0x35: return "NumpadDivide";
       case 0x37: return "PrintScreen";
       case 0x38: return "AltRight";
+      case 0x45: return "NumLock";
       case 0x47: return "Home";
       case 0x48: return "ArrowUp";
       case 0x49: return "PageUp";
@@ -741,7 +766,7 @@ std::string RawInputHandler::ScanCodeToW3CCode(WORD scan, bool extended) {
     case 0x42: return "F8";
     case 0x43: return "F9";
     case 0x44: return "F10";
-    case 0x45: return "NumLock";
+    case 0x45: return "Pause";
     case 0x46: return "ScrollLock";
     case 0x47: return "Numpad7";
     case 0x48: return "Numpad8";

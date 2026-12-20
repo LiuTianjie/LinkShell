@@ -66,19 +66,31 @@ bool IsProcessElevatedHandle(HANDLE proc) {
   return elevated;
 }
 
-bool IsForegroundWindowElevated() {
-  static bool self_elevated = IsProcessElevatedHandle(GetCurrentProcess());
-  if (self_elevated) return false;
-  HWND fg = GetForegroundWindow();
-  if (!fg) return false;
+bool IsWindowElevated(HWND hwnd) {
+  if (!hwnd) return false;
+  HWND root = GetAncestor(hwnd, GA_ROOT);
+  if (root) hwnd = root;
   DWORD pid = 0;
-  GetWindowThreadProcessId(fg, &pid);
+  GetWindowThreadProcessId(hwnd, &pid);
   if (pid == 0 || pid == GetCurrentProcessId()) return false;
   HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
   if (!proc) return GetLastError() == ERROR_ACCESS_DENIED;
   bool elevated = IsProcessElevatedHandle(proc);
   CloseHandle(proc);
   return elevated;
+}
+
+bool IsTargetOrForegroundElevated(std::optional<POINT> target_pt) {
+  static bool self_elevated = IsProcessElevatedHandle(GetCurrentProcess());
+  if (self_elevated) return false;
+  if (IsWindowElevated(GetForegroundWindow())) return true;
+  POINT pt{};
+  if (target_pt.has_value()) {
+    pt = *target_pt;
+  } else if (!GetCursorPos(&pt)) {
+    return false;
+  }
+  return IsWindowElevated(WindowFromPoint(pt));
 }
 
 }  // namespace
@@ -96,6 +108,7 @@ void InputCursorController::SetDisplay(const DisplayInfo& display) {
   std::lock_guard<std::mutex> lock(mu_);
   display_ = display;
   if (svc_screen_ != display.screen) CloseServicePipe();
+  newest_event_ = -1;
   last_cursor_x_ = -1.0;
   last_cursor_y_ = -1.0;
   last_hcursor_ = nullptr;
@@ -104,7 +117,10 @@ void InputCursorController::SetDisplay(const DisplayInfo& display) {
 
 void InputCursorController::SetGeneration(std::optional<int64_t> generation) {
   std::lock_guard<std::mutex> lock(mu_);
-  active_generation_ = generation;
+  if (active_generation_ != generation) {
+    active_generation_ = generation;
+    newest_event_ = -1;
+  }
 }
 
 void InputCursorController::SetSuspended(bool suspended) {
@@ -113,7 +129,7 @@ void InputCursorController::SetSuspended(bool suspended) {
   suspended_ = suspended;
 }
 
-bool InputCursorController::ShouldForwardElevated(bool force_refresh) {
+bool InputCursorController::ShouldForwardElevated(bool force_refresh, std::optional<POINT> target_pt) {
   int64_t now = NowMillis();
   // Refresh the per-install service token at most once every 5s instead of opening a file on
   // every 120 Hz mouse move!
@@ -123,7 +139,11 @@ bool InputCursorController::ShouldForwardElevated(bool force_refresh) {
   }
   if (cached_svc_token_.empty()) return false;
   if (force_refresh || (now - cached_elevated_ms_ >= 150)) {
-    cached_elevated_ = !IsDefaultDesktopActive() || IsForegroundWindowElevated();
+    bool next_elevated = !IsDefaultDesktopActive() || IsTargetOrForegroundElevated(target_pt);
+    if (cached_elevated_ && !next_elevated && svc_pipe_ != INVALID_HANDLE_VALUE) {
+      ForwardToService(json{{"t", "releaseAll"}});
+    }
+    cached_elevated_ = next_elevated;
     cached_elevated_ms_ = now;
   }
   return cached_elevated_;
@@ -251,6 +271,9 @@ void InputCursorController::ReleaseAll() {
     SendScanCode(scan, true, ext);
   }
   held_scans_.clear();
+  if (svc_pipe_ != INVALID_HANDLE_VALUE) {
+    ForwardToService(json{{"t", "releaseAll"}});
+  }
 }
 
 bool InputCursorController::HandleEvent(const json& event, bool lossy) {
@@ -276,9 +299,21 @@ bool InputCursorController::HandleEvent(const json& event, bool lossy) {
   std::string type = event["t"].get<std::string>();
 
   // Forward to LinkShellScreenService when targeting UAC / Lock Screen / elevated Admin window
-  // (including physical keydown/keyup scan codes now handled by LinkShell.Screen.exe).
+  // (including clicks aimed at background elevated windows and physical keydown/keyup scan codes).
   bool force_elev_check = (type != "move" && type != "scroll");
-  if (ShouldForwardElevated(force_elev_check)) {
+  std::optional<POINT> target_pt;
+  if ((type == "down" || type == "up" || type == "scroll") &&
+      event.contains("x") && event.contains("y") &&
+      event["x"].is_number() && event["y"].is_number() &&
+      display_.width > 0 && display_.height > 0) {
+    double cx = std::clamp(event["x"].get<double>(), 0.0, 1.0);
+    double cy = std::clamp(event["y"].get<double>(), 0.0, 1.0);
+    POINT pt{};
+    pt.x = display_.bounds.left + static_cast<int>(std::llround(cx * std::max(1, display_.width - 1)));
+    pt.y = display_.bounds.top + static_cast<int>(std::llround(cy * std::max(1, display_.height - 1)));
+    target_pt = pt;
+  }
+  if (ShouldForwardElevated(force_elev_check, target_pt)) {
     // If a 7-byte click/scroll carries pinned coordinates, ensure the elevated worker moves
     // the cursor to (x, y) before applying the button/scroll event.
     if ((type == "down" || type == "up" || type == "scroll") &&
@@ -324,8 +359,46 @@ bool InputCursorController::HandleEvent(const json& event, bool lossy) {
     return true;
   }
 
+  if (type == "text") {
+    if (event.contains("s") && event["s"].is_string()) {
+      SendUnicodeText(event["s"].get<std::string>());
+      return true;
+    }
+    return false;
+  }
+
+  // Validate action BEFORE pressing any modifier keys (especially VK_LWIN) so unknown types
+  // or unmapped key names never trigger stray modifier taps (e.g. popping open the Start menu).
+  WORD key_vk = 0;
+  bool key_ext = false;
+  uint8_t key_shift_state = 0;
+  bool key_unicode_fallback = false;
+  std::string key_str;
+  if (type == "key") {
+    if (!event.contains("k") || !event["k"].is_string()) return false;
+    key_str = event["k"].get<std::string>();
+    key_vk = MapNamedKeyToVk(key_str, &key_ext, &key_shift_state);
+    if (key_vk == 0) {
+      bool has_mods = event.contains("m") && event["m"].is_array() && !event["m"].empty();
+      std::wstring wide = Utf8ToWide(key_str);
+      if (!has_mods && wide.size() == 1) {
+        key_unicode_fallback = true;
+      } else {
+        return false;
+      }
+    }
+  } else if (type != "down" && type != "up" && type != "scroll") {
+    return false;
+  }
+
   // Optional modifier wrapping for down/up/scroll/key.
   std::vector<WORD> pressed_mods;
+  auto push_mod = [&](WORD vk) {
+    if (vk == 0) return;
+    if (std::find(pressed_mods.begin(), pressed_mods.end(), vk) != pressed_mods.end()) return;
+    SendVirtualKey(vk, false, vk == VK_LWIN);
+    pressed_mods.push_back(vk);
+  };
   if (event.contains("m") && event["m"].is_array()) {
     for (const auto& m : event["m"]) {
       if (!m.is_string()) continue;
@@ -335,14 +408,15 @@ bool InputCursorController::HandleEvent(const json& event, bool lossy) {
       else if (ms == "ctrl") vk = VK_CONTROL;
       else if (ms == "alt") vk = VK_MENU;
       else if (ms == "shift") vk = VK_SHIFT;
-      if (vk != 0) {
-        SendVirtualKey(vk, false, vk == VK_LWIN);
-        pressed_mods.push_back(vk);
-      }
+      push_mod(vk);
     }
   }
+  if (type == "key" && key_vk != 0) {
+    if ((key_shift_state & 1) != 0) push_mod(VK_SHIFT);
+    if ((key_shift_state & 2) != 0) push_mod(VK_CONTROL);
+    if ((key_shift_state & 4) != 0) push_mod(VK_MENU);
+  }
 
-  bool ok = true;
   if (type == "down" || type == "up") {
     // Apply pinned (x, y) from 7-byte click payloads atomically before button state changes.
     if (event.contains("x") && event.contains("y") && event["x"].is_number() && event["y"].is_number()) {
@@ -370,33 +444,19 @@ bool InputCursorController::HandleEvent(const json& event, bool lossy) {
     int idx = std::clamp(static_cast<int>(std::llround(dx)), -12000, 12000);
     if (idy != 0) SendMouse(MOUSEEVENTF_WHEEL, 0, 0, static_cast<DWORD>(idy));
     if (idx != 0) SendMouse(MOUSEEVENTF_HWHEEL, 0, 0, static_cast<DWORD>(-idx));
-  } else if (type == "text") {
-    if (event.contains("s") && event["s"].is_string()) {
-      SendUnicodeText(event["s"].get<std::string>());
-    } else {
-      ok = false;
-    }
   } else if (type == "key") {
-    if (event.contains("k") && event["k"].is_string()) {
-      bool ext = false;
-      WORD vk = MapNamedKeyToVk(event["k"].get<std::string>(), &ext);
-      if (vk != 0) {
-        SendVirtualKey(vk, false, ext);
-        SendVirtualKey(vk, true, ext);
-      } else {
-        ok = false;
-      }
+    if (key_unicode_fallback) {
+      SendUnicodeText(key_str);
     } else {
-      ok = false;
+      SendVirtualKey(key_vk, false, key_ext);
+      SendVirtualKey(key_vk, true, key_ext);
     }
-  } else {
-    ok = false;
   }
 
   for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
     SendVirtualKey(*it, true, *it == VK_LWIN);
   }
-  return ok;
+  return true;
 }
 
 std::optional<std::pair<double, double>> InputCursorController::PollCursor(bool force) {
@@ -500,25 +560,33 @@ std::optional<CursorShapePayload> InputCursorController::PollShape(bool force) {
         IStream* stream = nullptr;
         if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) && stream) {
           if (bmp.Save(stream, &png_clsid, nullptr) == Gdiplus::Ok) {
+            STATSTG st{};
+            SIZE_T sz = 0;
+            if (SUCCEEDED(stream->Stat(&st, STATFLAG_NONAME))) {
+              sz = static_cast<SIZE_T>(st.cbSize.QuadPart);
+            }
             HGLOBAL hmem = nullptr;
-            if (SUCCEEDED(GetHGlobalFromStream(stream, &hmem)) && hmem) {
-              SIZE_T sz = GlobalSize(hmem);
+            if (sz > 0 && SUCCEEDED(GetHGlobalFromStream(stream, &hmem)) && hmem) {
+              SIZE_T alloc_sz = GlobalSize(hmem);
+              if (sz > alloc_sz) sz = alloc_sz;
               void* mem_ptr = GlobalLock(hmem);
-              if (mem_ptr && sz > 0) {
-                CursorShapePayload payload;
-                payload.id = id;
-                payload.png_base64 = Base64Encode(static_cast<const uint8_t*>(mem_ptr), sz);
-                payload.w = w;
-                payload.h = h;
-                payload.hot_x = static_cast<int>(ii.xHotspot);
-                payload.hot_y = static_cast<int>(ii.yHotspot);
-                payload.scale = 1;
-                payload.display_w = display_.width;
-                payload.display_h = display_.height;
-                if (shape_cache_.size() >= 64) shape_cache_.clear();
-                shape_cache_[id] = payload;
-                last_shape_id_ = id;
-                result = std::move(payload);
+              if (mem_ptr) {
+                if (sz > 0) {
+                  CursorShapePayload payload;
+                  payload.id = id;
+                  payload.png_base64 = Base64Encode(static_cast<const uint8_t*>(mem_ptr), sz);
+                  payload.w = w;
+                  payload.h = h;
+                  payload.hot_x = static_cast<int>(ii.xHotspot);
+                  payload.hot_y = static_cast<int>(ii.yHotspot);
+                  payload.scale = 1;
+                  payload.display_w = display_.width;
+                  payload.display_h = display_.height;
+                  if (shape_cache_.size() >= 64) shape_cache_.clear();
+                  shape_cache_[id] = payload;
+                  last_shape_id_ = id;
+                  result = std::move(payload);
+                }
                 GlobalUnlock(hmem);
               }
             }
@@ -559,7 +627,8 @@ bool InputCursorController::MapW3CCodeToScan(const std::string& code, WORD* out_
       {"CapsLock", {0x3A, false}}, {"F1", {0x3B, false}}, {"F2", {0x3C, false}}, {"F3", {0x3D, false}},
       {"F4", {0x3E, false}}, {"F5", {0x3F, false}}, {"F6", {0x40, false}}, {"F7", {0x41, false}},
       {"F8", {0x42, false}}, {"F9", {0x43, false}}, {"F10", {0x44, false}}, {"F11", {0x57, false}}, {"F12", {0x58, false}},
-      {"NumLock", {0x45, true}}, {"ScrollLock", {0x46, false}},
+      {"Pause", {0x45, false}}, {"NumLock", {0x45, true}}, {"ScrollLock", {0x46, false}},
+      {"IntlBackslash", {0x56, false}},
       {"Numpad7", {0x47, false}}, {"Numpad8", {0x48, false}}, {"Numpad9", {0x49, false}}, {"NumpadSubtract", {0x4A, false}},
       {"Numpad4", {0x4B, false}}, {"Numpad5", {0x4C, false}}, {"Numpad6", {0x4D, false}}, {"NumpadAdd", {0x4E, false}},
       {"Numpad1", {0x4F, false}}, {"Numpad2", {0x50, false}}, {"Numpad3", {0x51, false}}, {"Numpad0", {0x52, false}},
@@ -579,8 +648,10 @@ bool InputCursorController::MapW3CCodeToScan(const std::string& code, WORD* out_
   return true;
 }
 
-WORD InputCursorController::MapNamedKeyToVk(const std::string& name, bool* out_extended) {
+WORD InputCursorController::MapNamedKeyToVk(
+    const std::string& name, bool* out_extended, uint8_t* out_shift_state) {
   *out_extended = false;
+  if (out_shift_state) *out_shift_state = 0;
   std::string lower;
   lower.reserve(name.size());
   for (char ch : name) {
@@ -604,9 +675,13 @@ WORD InputCursorController::MapNamedKeyToVk(const std::string& name, bool* out_e
     *out_extended = it->second.second;
     return it->second.first;
   }
-  if (name.size() == 1) {
-    SHORT vk = VkKeyScanA(name[0]);
-    if (vk != -1) return static_cast<WORD>(vk & 0xFF);
+  std::wstring wide = Utf8ToWide(name);
+  if (wide.size() == 1) {
+    SHORT vk = VkKeyScanW(wide[0]);
+    if (vk != -1) {
+      if (out_shift_state) *out_shift_state = static_cast<uint8_t>((vk >> 8) & 0xFF);
+      return static_cast<WORD>(vk & 0xFF);
+    }
   }
   return 0;
 }

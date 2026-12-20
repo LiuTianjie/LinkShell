@@ -70,11 +70,25 @@ export class Runtime {
 
   get home(): string { return this.launch.home ?? process.env.LINKSHELL_HOME ?? join(homedir(), ".linkshell"); }
 
+  /** True when launched against a non-default state directory (`--home` or `LINKSHELL_HOME`). */
+  get isCustomHome(): boolean {
+    const defaultHome = resolve(join(homedir(), ".linkshell"));
+    const resolved = resolve(this.home);
+    return process.platform === "win32"
+      ? resolved.toLowerCase() !== defaultHome.toLowerCase()
+      : resolved !== defaultHome;
+  }
+
   /** Stable `linkshell-app://workspace` by default; `LINKSHELL_DESKTOP_ORIGIN=loopback` restores legacy mode. */
   get originMode(): DesktopOriginMode { return desktopOriginMode(); }
 
   /** One window per state directory: an app using another home gets its own. */
-  get scope(): string { return createHash("sha256").update(this.home).digest("hex"); }
+  get scope(): string {
+    const normalized = resolve(this.home);
+    return createHash("sha256")
+      .update(process.platform === "win32" ? normalized.toLowerCase() : normalized)
+      .digest("hex");
+  }
 
   /** The Swift executable of LinkShell.app (the screen's permissions, the setup window), or Windows' screen helper. */
   get helper(): string | undefined {
@@ -123,4 +137,50 @@ export class Runtime {
     if (process.platform === "win32") throw new Error("请使用 LinkShell 安装包，或从源码目录启动");
     return spawn("/bin/zsh", ["-lc", 'exec linkshell "$@"', "linkshell-desktop", ...args], { env, stdio });
   }
+}
+
+/**
+ * Isolates Electron `userData` (and therefore Chromium's OS single-instance lock + `desktop.json`)
+ * when launched with a custom `--home` / `LINKSHELL_HOME`, unless the caller already pinned
+ * `--user-data-dir` or `LINKSHELL_QA_PROFILE`.
+ */
+export function resolveScopedUserData(
+  defaultUserData: string,
+  target: { isCustomHome: boolean; scope: string },
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const explicitUserData =
+    Boolean(env.LINKSHELL_QA_PROFILE) ||
+    argv.some((arg) => arg === "--user-data-dir" || arg.startsWith("--user-data-dir="));
+  if (!target.isCustomHome || explicitUserData) return defaultUserData;
+  return join(defaultUserData, "homes", target.scope.slice(0, 16));
+}
+
+/**
+ * Installs `~/.local/bin/linkshell` pointing at the bundled CLI binary.
+ * Replaces dangling symlinks (for example after moving `LinkShell.app` to `/Applications`)
+ * while refusing to overwrite live files or symlinks owned by npm / Homebrew.
+ */
+export async function installCliSymlink(link: string, target: string): Promise<string> {
+  const { mkdir, readlink, symlink, lstat, stat, unlink } = await import("node:fs/promises");
+  await mkdir(dirname(link), { recursive: true });
+  const existing = await readlink(link).catch(() => undefined);
+  if (existing === target) return link;
+  if (existing !== undefined) {
+    const dangling = await stat(link).then(
+      () => false,
+      (error: NodeJS.ErrnoException) =>
+        error.code === "ENOENT" || error.code === "ENOTDIR" || error.code === "ELOOP",
+    );
+    if (dangling) {
+      await unlink(link);
+    } else {
+      throw new Error("~/.local/bin/linkshell 已存在，未覆盖。可直接使用 App 内 Contents/MacOS/linkshell-cli。");
+    }
+  } else if (await lstat(link).then(() => true, () => false)) {
+    throw new Error("~/.local/bin/linkshell 已存在，未覆盖。可直接使用 App 内 Contents/MacOS/linkshell-cli。");
+  }
+  await symlink(target, link);
+  return link;
 }

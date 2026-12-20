@@ -107,6 +107,61 @@ describe("HTTPS transport for the v2 relay", () => {
     expect(retry).toEqual(first);
   });
 
+  it("awaits async auth before dispatching remaining frames in the same HTTP poll batch", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "linkshell-poll-batch-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const gateway = await startGateway({
+      port: 0,
+      host: "127.0.0.1",
+      databasePath: join(dir, "relay.db"),
+      log: () => {},
+      verifyToken: async (token) => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return token === "account" ? { userId: "owner" } : undefined;
+      },
+      checkMembership: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return true;
+      },
+    });
+    cleanup.push(() => gateway.close());
+
+    const base = `http://127.0.0.1:${gateway.port}`;
+    const post = (path: string, body: unknown, token?: string) => fetch(base + path, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify(body),
+    });
+    const opened = await (await post("/v2/poll", {})).json() as { id: string; token: string };
+    const challengeRes = await (await post(`/v2/poll/${opened.id}`, { request: 1, ack: 0, frames: [], waitMs: 100 }, opened.token)).json() as {
+      frames: { seq: number; frame: string }[];
+    };
+    const challenge = JSON.parse(challengeRes.frames[0]!.frame) as { nonce: string };
+    const identity = createIdentity();
+    const authFrame = {
+      t: "auth",
+      identity: publicIdentity(identity),
+      role: "device",
+      name: "Watch",
+      signature: sign(identity, gatewayChallengeMessage(challenge.nonce)),
+      token: "account",
+    };
+    const listFrame = { t: "req", id: 42, method: "machines.list", params: {} };
+
+    const batchRes = await post(`/v2/poll/${opened.id}`, {
+      request: 2,
+      ack: challengeRes.frames[0]!.seq,
+      frames: [JSON.stringify(authFrame), JSON.stringify(listFrame)],
+      waitMs: 200,
+    }, opened.token);
+    expect(batchRes.status).toBe(200);
+    const body = await batchRes.json() as { frames: { seq: number; frame: string }[]; closed?: string };
+    expect(body.closed).toBeUndefined();
+    const decoded = body.frames.map((entry) => JSON.parse(entry.frame));
+    expect(decoded).toContainEqual({ t: "ready", userId: "owner", membershipActive: true });
+    expect(decoded).toContainEqual({ t: "res", id: 42, result: { machines: [] } });
+  });
+
   it("closes concurrent authentication without retaining an authenticated peer", async () => {
     const { exchange, gateway } = await setup();
     const challenge = (await exchange()).decoded[0];

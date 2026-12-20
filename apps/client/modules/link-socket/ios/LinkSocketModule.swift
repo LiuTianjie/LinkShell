@@ -31,8 +31,9 @@ public class LinkSocketModule: Module {
       }
       let connection = LinkSocketConnection(id: id, url: target, direct: direct, module: self)
       self.lock.lock()
-      self.connections[id] = connection
+      let replaced = self.connections.updateValue(connection, forKey: id)
       self.lock.unlock()
+      replaced?.abortReplaced()
       connection.start()
     }
 
@@ -138,9 +139,11 @@ public class LinkSocketModule: Module {
     return connections[id]
   }
 
-  fileprivate func remove(_ id: String) {
+  fileprivate func remove(_ id: String, connection: LinkSocketConnection) {
     lock.lock()
-    connections.removeValue(forKey: id)
+    if connections[id] === connection {
+      connections.removeValue(forKey: id)
+    }
     lock.unlock()
   }
 
@@ -158,6 +161,9 @@ final class LinkSocketConnection {
   private var finished = false
   private var isReady = false
   private var cancelled = false
+  private var waitingTimer: DispatchWorkItem?
+
+  private static let waitingGraceSeconds: TimeInterval = 8.0
 
   init(id: String, url: URL, direct: Bool, module: LinkSocketModule) {
     self.id = id
@@ -179,6 +185,7 @@ final class LinkSocketConnection {
       guard let self else { return }
       switch state {
       case .ready:
+        self.cancelWaitingTimer()
         let shouldOpen: Bool = {
           self.stateLock.lock()
           defer { self.stateLock.unlock() }
@@ -192,9 +199,26 @@ final class LinkSocketConnection {
         } else {
           self.cancelConnectionOnce()
         }
-      case .waiting(let error), .failed(let error):
+      case .waiting(let error):
+        // Fail fast on terminal refusal/TLS errors, but allow transient network handoffs
+        // (Wi-Fi <-> 5G, DNS resolution, brief path unsatisfied) a grace window to recover.
+        let isTerminal: Bool
+        switch error {
+        case .posix(.ECONNREFUSED), .tls:
+          isTerminal = true
+        default:
+          isTerminal = false
+        }
+        if isTerminal {
+          self.fail(error.localizedDescription)
+        } else {
+          self.scheduleWaitingTimeout(message: error.localizedDescription)
+        }
+      case .failed(let error):
+        self.cancelWaitingTimer()
         self.fail(error.localizedDescription)
       case .cancelled:
+        self.cancelWaitingTimer()
         self.finish(code: 1000, reason: "")
       default:
         break
@@ -286,17 +310,63 @@ final class LinkSocketConnection {
     return true
   }
 
+  /// Silently cancels a connection superseded by a duplicate `connect(id:)` without emitting
+  /// stale `onClose`/`onError` events against the replacement socket sharing the same `id`.
+  func abortReplaced() {
+    let shouldAbort = markFinished()
+    cancelWaitingTimer()
+    if shouldAbort {
+      cancelConnectionOnce()
+    }
+  }
+
+  private func scheduleWaitingTimeout(message: String) {
+    let work: DispatchWorkItem? = {
+      stateLock.lock()
+      defer { stateLock.unlock() }
+      if finished || isReady || waitingTimer != nil { return nil }
+      let item = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        self.stateLock.lock()
+        self.waitingTimer = nil
+        let stillWaiting = !self.finished && !self.isReady
+        self.stateLock.unlock()
+        if stillWaiting {
+          self.fail(message)
+        }
+      }
+      waitingTimer = item
+      return item
+    }()
+    if let work {
+      queue.asyncAfter(deadline: .now() + Self.waitingGraceSeconds, execute: work)
+    }
+  }
+
+  private func cancelWaitingTimer() {
+    let work: DispatchWorkItem? = {
+      stateLock.lock()
+      defer { stateLock.unlock() }
+      let existing = waitingTimer
+      waitingTimer = nil
+      return existing
+    }()
+    work?.cancel()
+  }
+
   private func fail(_ message: String) {
+    cancelWaitingTimer()
     guard markFinished() else { return }
     module?.emit("onError", ["id": id, "message": message])
     module?.emit("onClose", ["id": id, "code": 1006, "reason": message])
     cancelConnectionOnce()
-    module?.remove(id)
+    module?.remove(id, connection: self)
   }
 
   private func finish(code: Int, reason: String) {
+    cancelWaitingTimer()
     guard markFinished() else { return }
     module?.emit("onClose", ["id": id, "code": code, "reason": reason])
-    module?.remove(id)
+    module?.remove(id, connection: self)
   }
 }

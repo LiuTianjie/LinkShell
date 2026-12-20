@@ -12,6 +12,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "api/scoped_refptr.h"
@@ -38,6 +40,7 @@ class D3DContext : public std::enable_shared_from_this<D3DContext> {
   uint32_t vendor_id() const { return vendor_id_; }
   std::string adapter_name() const { return adapter_name_; }
   bool is_warp() const { return is_warp_; }
+  bool IsDeviceRemoved() const { return !device_ || FAILED(device_->GetDeviceRemovedReason()); }
 
   std::string last_error() const {
     std::lock_guard<std::mutex> lock(err_mu_);
@@ -149,12 +152,29 @@ class D3DContext : public std::enable_shared_from_this<D3DContext> {
  private:
   enum class VpColorMode { kNone, kBgraToNv12, kNv12ToNv12 };
 
+  struct VpKey {
+    int src_w = 0;
+    int src_h = 0;
+    int dst_w = 0;
+    int dst_h = 0;
+    bool operator==(const VpKey&) const = default;
+  };
+
+  struct VpEntry {
+    VpKey key{};
+    uint64_t gen = 0;
+    uint64_t last_used = 0;
+    ComPtr<ID3D11VideoProcessorEnumerator> vp_enum;
+    ComPtr<ID3D11VideoProcessor> vp;
+    VpColorMode color_mode = VpColorMode::kNone;
+  };
+
   D3DContext() = default;
   void SetError(const std::string& msg);
-  bool InitVideoProcessor(int src_w, int src_h, int dst_w, int dst_h);
-  void EnsureVpColorMode(VpColorMode mode);
+  VpEntry* GetOrCreateVideoProcessor(int src_w, int src_h, int dst_w, int dst_h);
+  void EnsureVpColorMode(VpEntry& entry, VpColorMode mode);
   ComPtr<ID3D11Texture2D> CreateNv12Texture(int width, int height);
-  bool AcquireNv12Locked(int width, int height, PooledNv12* out);
+  bool AcquireNv12Locked(const VpEntry& entry, int width, int height, PooledNv12* out);
   bool ConvertBgraToNv12SlotLocked(
       ID3D11Texture2D* src_bgra,
       int src_w,
@@ -203,20 +223,17 @@ class D3DContext : public std::enable_shared_from_this<D3DContext> {
   ComPtr<ID3D11VideoDevice> video_device_;
   ComPtr<ID3D11VideoContext> video_context_;
   ComPtr<ID3D11VideoContext1> video_context1_;
-  ComPtr<ID3D11VideoProcessorEnumerator> vp_enum_;
-  ComPtr<ID3D11VideoProcessor> vp_;
-  uint64_t vp_gen_ = 0;
-  VpColorMode vp_color_mode_ = VpColorMode::kNone;
-  int vp_src_w_ = 0;
-  int vp_src_h_ = 0;
-  int vp_dst_w_ = 0;
-  int vp_dst_h_ = 0;
+  static constexpr size_t kMaxVpCacheEntries = 8;
+  std::vector<VpEntry> vp_cache_;
+  uint64_t vp_gen_seq_ = 0;
+  uint64_t vp_use_tick_ = 0;
 
   ComPtr<ID3D11Texture2D> vp_input_bgra_;
   ComPtr<ID3D11VideoProcessorInputView> vp_input_view_;
   uint64_t vp_input_view_gen_ = 0;
   int vp_input_w_ = 0;
   int vp_input_h_ = 0;
+  DXGI_FORMAT vp_input_format_ = DXGI_FORMAT_UNKNOWN;
 
   ComPtr<ID3D11Texture2D> cpu_upload_bgra_;
   ComPtr<ID3D11VideoProcessorInputView> cpu_upload_view_;
@@ -225,14 +242,13 @@ class D3DContext : public std::enable_shared_from_this<D3DContext> {
   int cpu_upload_h_ = 0;
 
   std::mutex pool_mu_;
-  std::deque<PooledNv12> nv12_pool_;
-  int nv12_pool_w_ = 0;
-  int nv12_pool_h_ = 0;
-  uint64_t nv12_pool_gen_ = 0;
+  std::unordered_set<uint64_t> active_vp_gens_;
+  std::unordered_map<uint64_t, std::deque<PooledNv12>> nv12_pools_;
 
   ComPtr<ID3D11Texture2D> staging_bgra_;
   int staging_bgra_w_ = 0;
   int staging_bgra_h_ = 0;
+  DXGI_FORMAT staging_bgra_format_ = DXGI_FORMAT_UNKNOWN;
 
   ComPtr<ID3D11Texture2D> staging_nv12_;
   int staging_w_ = 0;

@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gitCommit, gitDiff, gitRevertFile } from "../src/git-diff.js";
+import { GitCatFileBatch, gitCommit, gitDiff, gitRevertFile } from "../src/git-diff.js";
 import { startHost } from "../src/host.js";
 import { connectHost } from "../src/rpc/client.js";
 
@@ -203,6 +203,34 @@ describe("Real git.diff and git.revertFile", { timeout: 15_000 }, () => {
     } finally {
       client.close();
       await host.stop();
+    }
+  });
+
+  it("keeps GitCatFileBatch aligned after reading a non-blob OID (commit/tree)", async () => {
+    const repo = tempRepo();
+    writeFileSync(join(repo, "hello.txt"), "hello world\n");
+    commitAll(repo, "init");
+    const commitOid = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    const treeOid = execFileSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: repo, encoding: "utf8" }).trim();
+    const blobOid = execFileSync("git", ["rev-parse", "HEAD:hello.txt"], { cwd: repo, encoding: "utf8" }).trim();
+
+    const batch = new GitCatFileBatch(repo);
+    try {
+      // Non-blob objects must drain `<size>\n` cleanly so the subsequent blob read stays aligned.
+      const commitSide = await batch.readBlob(commitOid, 4096);
+      expect(commitSide.exists).toBe(false);
+      const treeSide = await batch.readBlob(treeOid, 4096);
+      expect(treeSide.exists).toBe(false);
+      const blobSide = await batch.readBlob(blobOid, 4096);
+      expect(blobSide).toEqual({
+        exists: true,
+        binary: false,
+        text: "hello world\n",
+        bytes: 12,
+        truncated: false,
+      });
+    } finally {
+      batch.close();
     }
   });
 });

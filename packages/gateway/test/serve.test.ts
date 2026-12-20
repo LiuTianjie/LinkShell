@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { connect as connectTcp } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -174,6 +175,68 @@ describe("startGateway", () => {
     expect(config).not.toContain('"observability"');
     expect(config).not.toContain("secret");
     expect(config).not.toContain("serviceRoleKey");
+  });
+
+  it("allows /preview/* to load in iframes while keeping strict framing headers on workspace routes and isolating previewOrigin host", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lsh-web-preview-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(join(dir, "preview"));
+    writeFileSync(join(dir, "index.html"), "<html>Workspace</html>");
+    writeFileSync(join(dir, "preview", "bridge.html"), "<html>Preview Bridge</html>");
+    writeFileSync(join(dir, "preview", "worker.js"), "// sw");
+
+    const { http } = await gateway({
+      web: { directory: dir, previewOrigin: "https://preview.example/" },
+    });
+
+    // Main workspace routes keep strict framing denial headers.
+    const indexRes = await fetch(http + "/");
+    expect(indexRes.status).toBe(200);
+    expect(indexRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(indexRes.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
+
+    const configRes = await fetch(http + "/config.js");
+    expect(configRes.status).toBe(200);
+    expect(configRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(configRes.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
+    expect(await configRes.text()).toContain('"previewOrigin":"https://preview.example"');
+
+    // `/preview/*` responses omit X-Frame-Options and frame-ancestors so the cross-origin iframe loads.
+    const previewRes = await fetch(http + "/preview/bridge.html");
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.headers.get("x-frame-options")).toBeNull();
+    expect(previewRes.headers.get("content-security-policy")).toBeNull();
+    expect(previewRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(previewRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(await previewRes.text()).toBe("<html>Preview Bridge</html>");
+
+    // Requests arriving for the dedicated previewOrigin host can ONLY access `/preview/*`, never workspace routes.
+    // Use node:http because undici fetch strips forbidden `Host` headers.
+    const rawGet = (path: string, hostHeader: string) =>
+      new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
+        const req = httpRequest(http + path, { method: "GET", headers: { host: hostHeader } }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          }));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+
+    const previewHostBridge = await rawGet("/preview/bridge.html", "preview.example");
+    expect(previewHostBridge.status).toBe(200);
+    expect(previewHostBridge.headers["x-frame-options"]).toBeUndefined();
+    expect(previewHostBridge.headers["content-security-policy"]).toBeUndefined();
+
+    const previewHostIndex = await rawGet("/", "preview.example");
+    expect(previewHostIndex.status).toBe(404);
+
+    const previewHostConfig = await rawGet("/config.js", "preview.example");
+    expect(previewHostConfig.status).toBe(404);
   });
 
   it("emits public observability config in /config.js only when configured with a valid HTTP(S) endpoint and key", async () => {

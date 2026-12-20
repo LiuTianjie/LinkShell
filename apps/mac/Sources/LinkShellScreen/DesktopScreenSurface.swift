@@ -928,8 +928,10 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
       onExitFullScreen()
       return true
     }
-    if window?.firstResponder === self, canControl, !hasMarkedText(), event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
-      return physicalKeys ? sendHeldKey(event, releaseNow: true) : sendKey(event)
+    if window?.firstResponder === self, canControl, !hasMarkedText(),
+       event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) || (physicalKeys && event.modifierFlags.contains(.option)) {
+      let releaseNow = event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control)
+      return physicalKeys ? sendHeldKey(event, releaseNow: releaseNow) : sendKey(event)
     }
     return super.performKeyEquivalent(with: event)
   }
@@ -946,7 +948,11 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
       return
     }
     guard canControl else { return }
-    if !hasMarkedText(), DesktopScreenInput.isNamedKey(event.keyCode) || event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) || (physicalKeys && event.keyCode == 49) {
+    if !hasMarkedText(),
+       DesktopScreenInput.isNamedKey(event.keyCode)
+        || event.modifierFlags.contains(.command)
+        || event.modifierFlags.contains(.control)
+        || (physicalKeys && (event.modifierFlags.contains(.option) || event.keyCode == 49)) {
       if sendKey(event) { return }
     }
     interpretKeyEvents([event])
@@ -958,11 +964,43 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     }
     super.cancelOperation(sender)
   }
+  /// Ensures any active OS modifier flags (e.g. Command held before focus or ahead of AppKit's
+  /// queued `flagsChanged` during a `CGEventTap` shortcut) are pressed on the remote host BEFORE
+  /// the chorded key goes down.
+  public func syncPhysicalModifiers(_ flags: CGEventFlags) {
+    guard physicalKeys, canControl else { return }
+    let current = PhysicalKeys.flags(of: pressedModifiers)
+    let pairs: [(CGEventFlags, UInt16)] = [
+      (.maskCommand, 55),
+      (.maskControl, 59),
+      (.maskAlternate, 58),
+      (.maskShift, 56),
+    ]
+    for (flag, defaultKeyCode) in pairs where flags.contains(flag) && !current.contains(flag) {
+      guard let code = PhysicalKeys.codes[defaultKeyCode] else { continue }
+      pressedModifiers.insert(defaultKeyCode)
+      onInput?(["t": "keydown", "c": code], false)
+    }
+  }
+  private static func companionModifierKey(_ keyCode: UInt16) -> UInt16? {
+    switch keyCode {
+    case 55: return 54
+    case 54: return 55
+    case 56: return 60
+    case 60: return 56
+    case 58: return 61
+    case 61: return 58
+    case 59: return 62
+    case 62: return 59
+    default: return nil
+    }
+  }
   /// A key held down on the remote computer by its position (W3C code), until its keyUp here.
   /// `releaseNow`: AppKit may send no keyUp for a ⌘ or ⌃ shortcut, so that key goes down and up at
   /// once; the modifier itself stays held as a modifier key (`flagsChanged`).
   private func sendHeldKey(_ event: NSEvent, releaseNow: Bool) -> Bool {
     guard canControl, let code = PhysicalKeys.codes[event.keyCode], PhysicalKeys.modifier(event.keyCode) == nil else { return false }
+    syncPhysicalModifiers(CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)))
     onInput?(["t": "keydown", "c": code, "r": event.isARepeat], false)
     if releaseNow { onInput?(["t": "keyup", "c": code], false) } else { pressedKeys.insert(event.keyCode) }
     return true
@@ -971,11 +1009,30 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     guard physicalKeys, canControl, let code = PhysicalKeys.codes[event.keyCode], let flag = PhysicalKeys.modifier(event.keyCode) else {
       return super.flagsChanged(with: event)
     }
-    // Which side changed is told by the key; whether it went down, by whether this view had it down.
     let stillSet = CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)).contains(flag)
-    let down = stillSet && !pressedModifiers.contains(event.keyCode)
-    if down { pressedModifiers.insert(event.keyCode) } else if pressedModifiers.remove(event.keyCode) == nil { return }
-    onInput?(["t": down ? "keydown" : "keyup", "c": code], false)
+    if !stillSet {
+      // Flag is fully cleared by OS: release both left/right keys matching this flag if tracked.
+      let matching = pressedModifiers.filter { PhysicalKeys.modifier($0) == flag }.sorted()
+      guard !matching.isEmpty else { return }
+      for modKey in matching {
+        pressedModifiers.remove(modKey)
+        if let modCode = PhysicalKeys.codes[modKey] {
+          onInput?(["t": "keyup", "c": modCode], false)
+        }
+      }
+      return
+    }
+    if !pressedModifiers.contains(event.keyCode) {
+      pressedModifiers.insert(event.keyCode)
+      onInput?(["t": "keydown", "c": code], false)
+      return
+    }
+    // Flag is still set while `event.keyCode` is already tracked: it is a keyup ONLY if the
+    // opposite-side modifier key is holding the flag; otherwise it's a duplicate/pre-synced down.
+    if let other = Self.companionModifierKey(event.keyCode), pressedModifiers.contains(other) {
+      pressedModifiers.remove(event.keyCode)
+      onInput?(["t": "keyup", "c": code], false)
+    }
   }
   public override func keyUp(with event: NSEvent) {
     guard pressedKeys.remove(event.keyCode) != nil, let code = PhysicalKeys.codes[event.keyCode] else { return }

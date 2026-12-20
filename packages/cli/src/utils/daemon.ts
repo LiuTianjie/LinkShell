@@ -6,6 +6,7 @@ import {
   fchmodSync,
   mkdirSync,
   openSync,
+  promises as fsp,
   readFileSync,
   renameSync,
   statSync,
@@ -250,19 +251,91 @@ function defaultReadProcFile(path: string): Buffer {
   return readFileSync(path);
 }
 
+/** Parses PowerShell `Get-CimInstance Win32_Process | ConvertTo-Json` or `wmic` `/VALUE` output. */
+export function parseWindowsProcessQuery(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed) as
+        | { CommandLine?: unknown; ExecutablePath?: unknown; Name?: unknown }
+        | Array<{ CommandLine?: unknown; ExecutablePath?: unknown; Name?: unknown }>;
+      const row = Array.isArray(parsed) ? parsed[0] : parsed;
+      if (!row || typeof row !== "object") return undefined;
+      const commandLine = typeof row.CommandLine === "string" ? row.CommandLine.trim() : "";
+      if (commandLine) return commandLine;
+      const executablePath = typeof row.ExecutablePath === "string" ? row.ExecutablePath.trim() : "";
+      if (executablePath) return executablePath;
+      const name = typeof row.Name === "string" ? row.Name.trim() : "";
+      return name || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  for (const line of trimmed.split(/\r?\n/)) {
+    if (line.startsWith("CommandLine=")) {
+      const value = line.slice("CommandLine=".length).trim();
+      if (value) return value;
+    }
+  }
+  return undefined;
+}
+
+function readWindowsProcessCommandLine(pid: number): string | undefined {
+  try {
+    const stdout = execFileSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" | Select-Object Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress`,
+      ],
+      {
+        encoding: "utf8",
+        timeout: 5000,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+    return parseWindowsProcessQuery(stdout);
+  } catch {
+    // Fall back to wmic on restricted or older Windows setups.
+  }
+  try {
+    const stdout = execFileSync(
+      "wmic",
+      ["process", "where", `ProcessId=${pid}`, "get", "CommandLine", "/VALUE"],
+      {
+        encoding: "utf8",
+        timeout: 5000,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+    return parseWindowsProcessQuery(stdout);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Reads a process's full command line without spawning a subprocess on Linux (immune to BusyBox/Alpine `ps`
- * differences and column truncation); falls back to `ps` on macOS/BSD.
+ * differences and column truncation); uses PowerShell/CIM on Windows and `ps` on macOS/BSD.
  */
 export function readProcessCommandLine(
   pid: number,
   options: {
     platform?: NodeJS.Platform;
     readProcFile?: (path: string) => Buffer | string;
+    readWindowsProcess?: (pid: number) => string | undefined;
   } = {},
 ): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
   const platform = options.platform ?? process.platform;
-  if (platform === "win32") return undefined;
+  if (platform === "win32") {
+    return options.readWindowsProcess ? options.readWindowsProcess(pid) : readWindowsProcessCommandLine(pid);
+  }
 
   if (platform === "linux") {
     const readProc = options.readProcFile ?? defaultReadProcFile;
@@ -309,12 +382,13 @@ export function matchesServiceProcess(service: ServiceName, commandLine: string,
   if (service === "gateway") {
     return cmd.includes("--_foreground-gw") || (lower.includes("linkshell") && /\bgateway\b/.test(lower));
   }
-  return lower.includes("linkshell") || /\bbridge\b/.test(lower);
+  // Require `linkshell` for legacy 1.x bridge daemons so unrelated processes (e.g. homebridge, adb-bridge) are never matched.
+  return cmd.includes("--_foreground-bridge") || (lower.includes("linkshell") && /\bbridge\b/.test(lower));
 }
 
-function readSavedHostEntry(pid: number): string | undefined {
+function readSavedHostEntry(pid: number, home = LINKSHELL_DIR): string | undefined {
   try {
-    const saved = JSON.parse(readFileSync(hostLaunchFile, "utf8")) as { pid?: unknown; entry?: unknown };
+    const saved = JSON.parse(readFileSync(join(home, "host-launch.json"), "utf8")) as { pid?: unknown; entry?: unknown };
     return saved.pid === pid && typeof saved.entry === "string" && saved.entry ? saved.entry : undefined;
   } catch {
     return undefined;
@@ -327,14 +401,14 @@ export function verifyDaemonIdentity(
   options: {
     platform?: NodeJS.Platform;
     readProcFile?: (path: string) => Buffer | string;
+    readWindowsProcess?: (pid: number) => string | undefined;
     savedEntry?: string;
+    home?: string;
   } = {},
 ): boolean {
-  const platform = options.platform ?? process.platform;
-  if (platform === "win32") return true;
   const cmdline = readProcessCommandLine(pid, options);
   if (!cmdline) return false;
-  const savedEntry = options.savedEntry ?? (service === "host" ? readSavedHostEntry(pid) : undefined);
+  const savedEntry = options.savedEntry ?? (service === "host" ? readSavedHostEntry(pid, options.home) : undefined);
   return matchesServiceProcess(service, cmdline, savedEntry);
 }
 
@@ -484,7 +558,62 @@ export function copyTruncateLog(log: string, maxBytes = MAX_LOG_BYTES, maxFiles 
   }
 }
 
-/** Periodically caps log growth for 24/7 foreground and systemd-supervised daemons. */
+async function shiftRotatedLogsAsync(log: string, maxFiles: number): Promise<void> {
+  const keep = Math.max(1, Math.floor(maxFiles));
+  for (let i = keep - 1; i >= 1; i -= 1) {
+    const src = `${log}.${i}`;
+    const dst = `${log}.${i + 1}`;
+    try {
+      await fsp.rename(src, dst);
+    } catch {
+      // Missing generation or race; best effort.
+    }
+  }
+}
+
+/**
+ * Non-blocking copy-and-truncate rotation safe for long-running foreground/systemd daemons whose
+ * stdout/stderr already hold an O_APPEND descriptor. Runs file I/O on the libuv threadpool so large
+ * logs never stall the event loop, and bounds runaway logs to the trailing `maxBytes` window.
+ */
+export async function copyTruncateLogAsync(
+  log: string,
+  maxBytes = MAX_LOG_BYTES,
+  maxFiles = MAX_LOG_FILES,
+): Promise<boolean> {
+  const tempArchive = `${log}.1.${process.pid}.tmp`;
+  try {
+    const info = await fsp.stat(log);
+    if (info.size <= maxBytes) return false;
+    const boundedMax = Math.max(1, maxBytes);
+    if (info.size > boundedMax * 4) {
+      // Bound runaway log copies to the trailing `maxBytes` slice instead of duplicating huge files.
+      const handle = await fsp.open(log, "r");
+      try {
+        const buf = Buffer.allocUnsafe(boundedMax);
+        const startOffset = Math.max(0, info.size - boundedMax);
+        const { bytesRead } = await handle.read(buf, 0, boundedMax, startOffset);
+        await fsp.writeFile(tempArchive, buf.subarray(0, bytesRead), { mode: 0o600 });
+      } finally {
+        await handle.close();
+      }
+    } else {
+      await fsp.copyFile(log, tempArchive);
+    }
+    if (process.platform !== "win32") {
+      try { await fsp.chmod(tempArchive, 0o600); } catch {}
+    }
+    await shiftRotatedLogsAsync(log, maxFiles);
+    await fsp.rename(tempArchive, `${log}.1`);
+    await fsp.truncate(log, 0);
+    return true;
+  } catch {
+    try { await fsp.unlink(tempArchive); } catch {}
+    return false;
+  }
+}
+
+/** Periodically caps log growth for 24/7 foreground and systemd-supervised daemons without blocking the event loop. */
 export function startPeriodicLogRotation(
   log: string,
   options: { maxBytes?: number; maxFiles?: number; intervalMs?: number } = {},
@@ -492,12 +621,22 @@ export function startPeriodicLogRotation(
   const maxBytes = options.maxBytes ?? MAX_LOG_BYTES;
   const maxFiles = options.maxFiles ?? MAX_LOG_FILES;
   const intervalMs = options.intervalMs ?? 5 * 60_000;
-  copyTruncateLog(log, maxBytes, maxFiles);
-  const timer = setInterval(() => {
-    copyTruncateLog(log, maxBytes, maxFiles);
-  }, intervalMs);
+  let stopped = false;
+  let rotating = false;
+  const run = () => {
+    if (stopped || rotating) return;
+    rotating = true;
+    void copyTruncateLogAsync(log, maxBytes, maxFiles).finally(() => {
+      rotating = false;
+    });
+  };
+  run();
+  const timer = setInterval(run, intervalMs);
   timer.unref();
-  return () => clearInterval(timer);
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
 }
 
 export function spawnDaemon(

@@ -4,19 +4,9 @@ import { createInterface } from "node:readline";
 import { FUSION_MAX_FILE_CLIPBOARD, type FusionFeature } from "@linkshell/wire";
 import { noteWindowsVideo, windowsHelper, windowsVideoEnv } from "../windows-screen.js";
 import { windowsMedia } from "../windows-video.js";
-import { processSource, type FusionAppInfo, type FusionClip, type FusionMonitor, type FusionPlatform, type FusionVideoSource, type FusionWindowInfo, type InputTarget } from "./platform.js";
+import { processSource, type FusionAppInfo, type FusionClip, type FusionCursorShape, type FusionMonitor, type FusionPlatform, type FusionVideoSource, type FusionWindowInfo, type InputTarget } from "./platform.js";
 
-export interface FusionCursorShape {
-  id: string;
-  png?: string;
-  w?: number;
-  h?: number;
-  hotX?: number;
-  hotY?: number;
-  scale?: number;
-  displayW?: number;
-  displayH?: number;
-}
+export type { FusionCursorShape };
 
 const MAX_CLIPBOARD_FILES = 256;
 

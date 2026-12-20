@@ -274,6 +274,8 @@ export interface LiveSession {
   /** Messages a client asked to hold while a turn runs: sent one per turn end, in this order. */
   held: { clientMessageId: string; content: ContentBlock[] }[];
   sendingHeld?: boolean;
+  /** Brief timer active after a no-turn slash command while waiting to drain remaining held messages. */
+  recheckingHeld?: boolean;
   /** Keeps a permission-change continuation ahead of queued and concurrently sent messages. */
   settingsChange?: Promise<void>;
   /** Stop invalidates setting changes queued before it, as well as the current continuation. */
@@ -445,6 +447,17 @@ export function computeStandingBefore(
   return events.sort((a, b) => a.seq - b.seq);
 }
 
+export function toQueuedSummary(clientMessageId: string, content: ContentBlock[]): QueuedMessage {
+  const images = content.filter((block) => block.type === "image").length;
+  const attachments = content.filter((block) => block.type !== "text").length;
+  return {
+    clientMessageId,
+    text: textOf(content),
+    images,
+    ...(attachments > 0 ? { attachments } : {}),
+  };
+}
+
 /** Merges live session indicators (tasks, subagents, queue, activity, permission) onto a summary. */
 export function applyLiveSummaryDecorations(
   summary: SessionSummary,
@@ -465,16 +478,7 @@ export function applyLiveSummaryDecorations(
   if (live.queue || live.held.length > 0) {
     decorated.queue = [
       ...(live.queue ?? []),
-      ...live.held.map((entry) => {
-        const images = entry.content.filter((block) => block.type === "image").length;
-        const attachments = entry.content.filter((block) => block.type !== "text").length;
-        return {
-          clientMessageId: entry.clientMessageId,
-          text: textOf(entry.content),
-          images,
-          ...(attachments > 0 ? { attachments } : {}),
-        };
-      }),
+      ...live.held.map((entry) => toQueuedSummary(entry.clientMessageId, entry.content)),
     ];
   }
   if (activity) decorated.activity = activity;

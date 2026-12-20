@@ -204,10 +204,15 @@ final class NativeScreenProtocolTests: XCTestCase {
       XCTFail("Expected staleShed for >400ms delta backlog")
     }
 
-    // New LTR refresh supersedes any queued stale frames immediately.
+    // New LTR refresh supersedes queued delta backlog, while preserving an unread front true IDR.
     _ = mailbox.enqueue(meta: meta(id: 40), payload: 40, now: 30.0)
     _ = mailbox.enqueue(meta: meta(id: 41, flags: NativeFrameFlags.ltrRefresh), payload: 41, now: 30.01)
     XCTAssertEqual(mailbox.entries.map(\.meta.frameId), [41])
+
+    _ = mailbox.enqueue(meta: meta(id: 42, flags: NativeFrameFlags.key), payload: 42, now: 30.02)
+    _ = mailbox.enqueue(meta: meta(id: 43), payload: 43, now: 30.03)
+    _ = mailbox.enqueue(meta: meta(id: 44, flags: NativeFrameFlags.ltrRefresh), payload: 44, now: 30.04)
+    XCTAssertEqual(mailbox.entries.map(\.meta.frameId), [42, 44])
   }
 
   func testDecodeMailboxDeltaOnlyOverflowEmitsMarkRecoveryInsteadOfDroppingIt() {

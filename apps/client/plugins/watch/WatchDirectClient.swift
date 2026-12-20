@@ -4,6 +4,7 @@ import Combine
 @MainActor
 final class WatchDirectClient: ObservableObject {
   @Published private(set) var online = false
+  @Published private(set) var locked = false
   @Published private(set) var gatewayReady = false
   @Published private(set) var status = "尚未连接"
   @Published private(set) var machines: [WatchMachine] = []
@@ -100,6 +101,7 @@ final class WatchDirectClient: ObservableObject {
     connectionTask?.cancel(); connectionTask = nil
     cancelRetry()
     closeTunnel(notifyHost: true)
+    locked = false
     if let old = relay {
       relay = nil
       let previous = retiring
@@ -228,7 +230,17 @@ final class WatchDirectClient: ObservableObject {
       }
     }
   }
-  func reconnect() { attempt = 0; tunnelFailures = 0; active = true; connect() }
+  private func handleLocked() {
+    attempt = 0
+    tunnelFailures = 0
+    cancelRetry()
+    clearData()
+    closeTunnel(notifyHost: true)
+    locked = true
+    status = "电脑已设置访问密码，请在 iPhone 上解锁"
+    publish()
+  }
+  func reconnect() { attempt = 0; tunnelFailures = 0; locked = false; active = true; connect() }
   func signIn(email: String, password: String) async throws {
     guard let account else { throw WatchLinkError("账号服务配置不可用") }
     working = true; defer { working = false }
@@ -246,7 +258,7 @@ final class WatchDirectClient: ObservableObject {
     start()
   }
   private func clearComputer() {
-    machine = nil; machines = []
+    machine = nil; machines = []; locked = false
     clearData()
     publish()
   }
@@ -279,8 +291,8 @@ final class WatchDirectClient: ObservableObject {
     if let machine, let replacement = found.first(where: { $0.id == machine.id }) {
       guard replacement.identity == machine.identity else { closeTunnel(); throw WatchLinkError("电脑密钥发生变化，请重新配对") }
       self.machine = replacement
-      if !replacement.online { closeTunnel(); status = "电脑离线" }
-      else if !online && opening == nil { try select(replacement) }
+      if !replacement.online { closeTunnel(); locked = false; status = "电脑离线" }
+      else if !online && opening == nil && !locked { try select(replacement) }
     } else if machine != nil {
       // Without a token the gateway may not have counted this watch's account in: wait for one.
       if tokenless { status = "暂时无法验证账号，正在重试"; publish(); scheduleReconnect(); return }
@@ -295,6 +307,7 @@ final class WatchDirectClient: ObservableObject {
   func select(_ value: WatchMachine) throws {
     guard let relay, gatewayReady, let gateway, let identity else { throw WatchLinkError("网关尚未连接") }
     closeTunnel(notifyHost: true)
+    locked = false
     // The same computer again (a reconnect) keeps what it showed; the new tunnel catches up.
     if machine?.id != value.id { clearData() }
     machine = value
@@ -329,6 +342,12 @@ final class WatchDirectClient: ObservableObject {
           do {
             let details = try await self.rpc("machine.info")
             guard self.opening?.channel == expected else { return }
+            // Stop before sessions.list when the host requires a password: the watch has no
+            // unlock UI, so continuing would loop on `locked` errors and drain battery.
+            if details["locked"] as? Bool == true {
+              self.handleLocked()
+              return
+            }
             self.info = details
             let projectList = try? await self.rpc("projects.list", ["limit": 30])
             guard self.opening?.channel == expected else { return }
@@ -347,7 +366,13 @@ final class WatchDirectClient: ObservableObject {
               try await Task.sleep(nanoseconds: interval)
             }
           } catch {
-            if !Task.isCancelled && self.opening?.channel == expected { self.tunnelFailed(error.localizedDescription, notifyHost: true) }
+            if !Task.isCancelled && self.opening?.channel == expected {
+              if (error as? WatchLinkError)?.code == "locked" {
+                self.handleLocked()
+              } else {
+                self.tunnelFailed(error.localizedDescription, notifyHost: true)
+              }
+            }
           }
         }
       case "data":
@@ -389,7 +414,11 @@ final class WatchDirectClient: ObservableObject {
     if let id = message["id"] as? String, message["method"] == nil {
       rpcTimeouts.removeValue(forKey: id)?.cancel()
       let pending = rpcPending.removeValue(forKey: id)
-      if let error = message["error"] as? [String: Any] { pending?.resume(throwing: WatchLinkError(error["message"] as? String ?? "电脑未能完成操作")) }
+      if let error = message["error"] as? [String: Any] {
+        let errorData = error["data"] as? [String: Any]
+        let appCode = (errorData?["code"] as? String) ?? (errorData?["appCode"] as? String)
+        pending?.resume(throwing: WatchLinkError(error["message"] as? String ?? "电脑未能完成操作", code: appCode))
+      }
       else { pending?.resume(returning: message["result"] as? [String: Any] ?? [:]) }
       return
     }
@@ -456,7 +485,8 @@ final class WatchDirectClient: ObservableObject {
   private func publish() {
     guard let gateway else { return }
     do { onSnapshot?(try WatchSnapshotBuilder.snapshot(gateway: gateway, machine: machine, machines: machines, online: online,
-      sessions: sessions, terminals: terminals, histories: histories, outputs: outputs, info: info, projects: projects)) }
+      sessions: sessions, terminals: terminals, histories: histories, outputs: outputs, info: info, projects: projects,
+      statusLabel: locked ? "请在 iPhone 上解锁" : nil)) }
     catch { status = "无法显示电脑数据：\(error.localizedDescription)" }
   }
 
@@ -469,6 +499,7 @@ final class WatchDirectClient: ObservableObject {
       return "正在连接 \(target.name)"
     }
     if kind == "refresh" {
+      if locked { locked = false }
       if online { try await refresh() }
       else if gatewayReady { try await reloadMachines() }
       else { reconnect() }
@@ -491,6 +522,7 @@ final class WatchDirectClient: ObservableObject {
         return ""
       }
     }
+    if locked { throw WatchLinkError("电脑已设置访问密码，请在 iPhone 上解锁", code: "locked") }
     guard online, !key.isEmpty, key == selectedKey else { throw WatchLinkError("电脑已切换或离线，请同步状态后重试") }
     func call(_ method: String, _ params: [String: Any] = [:]) async throws -> [String: Any] {
       guard self.opening?.channel == expected, self.selectedKey == key else { throw WatchLinkError("连接已变化，操作未发送") }

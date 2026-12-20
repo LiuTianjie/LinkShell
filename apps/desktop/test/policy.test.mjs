@@ -1,7 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync, symlinkSync, readlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { desktopOriginMode, WORKSPACE_APP_ORIGIN, WorkspacePolicy } from "../dist/main/policy.js";
-import { launchOptions } from "../dist/main/runtime.js";
+import { installCliSymlink, launchOptions, resolveScopedUserData } from "../dist/main/runtime.js";
 
 const ready = (url) => JSON.stringify({ url });
 const token = "a".repeat(43);
@@ -103,4 +106,66 @@ test("reads what the Swift launcher and `linkshell app` pass on", () => {
     launchOptions(["LinkShell Desktop", "--dashboard", "--fusion-connect", "m4-key", "--fusion-launch", "com.anthropic.claudefordesktop"]),
     { home: undefined, cliNode: undefined, cliScript: undefined, cliArgs: [], cliPath: undefined, checkUpdates: false, hidden: false, fusionConnect: "m4-key", fusionLaunch: "com.anthropic.claudefordesktop" },
   );
+});
+
+test("allowsRedirect aligns subframe redirects with allowsSubframe while locking main frame to trusted origin", () => {
+  const sidecarUrl = WorkspacePolicy.readyURL(ready(`http://127.0.0.1:52455/#desktop=${token}`));
+  const policy = WorkspacePolicy.forSidecar(sidecarUrl, "custom");
+  assert.ok(policy.allowsRedirect("linkshell-app://workspace/", true));
+  assert.ok(!policy.allowsRedirect("http://localhost:52455/preview/bridge.html", true));
+  assert.ok(!policy.allowsRedirect("https://accounts.example.com/oauth", true));
+  assert.ok(policy.allowsRedirect("http://localhost:52455/preview/bridge.html", false));
+  assert.ok(policy.allowsRedirect("https://accounts.example.com/oauth", false));
+  assert.ok(!policy.allowsRedirect("http://127.0.0.1:8080/internal", false));
+  assert.ok(!policy.allowsRedirect("file:///etc/passwd", false));
+});
+
+test("resolveScopedUserData isolates custom --home without overriding explicit userData or default home", () => {
+  const base = "/Users/me/Library/Application Support/LinkShell";
+  assert.equal(resolveScopedUserData(base, { isCustomHome: false, scope: "0123456789abcdef9999" }, ["LinkShell"], {}), base);
+  assert.equal(
+    resolveScopedUserData(base, { isCustomHome: true, scope: "0123456789abcdef9999" }, ["LinkShell", "--home", "/tmp/h"], {}),
+    join(base, "homes", "0123456789abcdef"),
+  );
+  assert.equal(
+    resolveScopedUserData(base, { isCustomHome: true, scope: "0123456789abcdef9999" }, ["LinkShell", "--user-data-dir=/tmp/p", "--home", "/tmp/h"], {}),
+    base,
+  );
+  assert.equal(
+    resolveScopedUserData(base, { isCustomHome: true, scope: "0123456789abcdef9999" }, ["LinkShell", "--home", "/tmp/h"], { LINKSHELL_QA_PROFILE: "/tmp/qa" }),
+    base,
+  );
+});
+
+test("installCliSymlink replaces dangling symlinks while preserving live files and symlinks", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "linkshell-cli-link-"));
+  try {
+    const link = join(dir, "bin", "linkshell");
+    const realTarget = join(dir, "Applications", "LinkShell.app", "linkshell-cli");
+    const otherLiveTarget = join(dir, "homebrew-linkshell");
+    const missingOldTarget = join(dir, "Downloads", "LinkShell.app", "linkshell-cli");
+    await installCliSymlink(link, realTarget);
+    assert.equal(readlinkSync(link), realTarget);
+    // Idempotent when already matching.
+    assert.equal(await installCliSymlink(link, realTarget), link);
+
+    // Dangling symlink (app moved from Downloads to /Applications) is replaced cleanly.
+    rmSync(link);
+    symlinkSync(missingOldTarget, link);
+    assert.equal(await installCliSymlink(link, realTarget), link);
+    assert.equal(readlinkSync(link), realTarget);
+
+    // Live symlink owned by another install is never overwritten.
+    rmSync(link);
+    writeFileSync(otherLiveTarget, "#!/bin/sh\n");
+    symlinkSync(otherLiveTarget, link);
+    await assert.rejects(() => installCliSymlink(link, realTarget), /已存在/);
+
+    // Regular file is never overwritten.
+    rmSync(link);
+    writeFileSync(link, "#!/bin/sh\n");
+    await assert.rejects(() => installCliSymlink(link, realTarget), /已存在/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

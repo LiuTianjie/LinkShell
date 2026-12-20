@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <memory>
 
 #include "common.hpp"
 #include "native_core.hpp"
@@ -383,6 +384,57 @@ class MfOpusDecoder {
   bool unsupported_for_channels_[3] = {false, false, false};
 };
 
+struct EndpointWatcherState {
+  std::mutex mu;
+  HANDLE wake_event = nullptr;
+  std::atomic<bool> device_changed{false};
+};
+
+class RenderEndpointWatcher final : public IMMNotificationClient {
+ public:
+  explicit RenderEndpointWatcher(std::shared_ptr<EndpointWatcherState> state)
+      : state_(std::move(state)) {}
+
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return static_cast<ULONG>(refs_.fetch_add(1, std::memory_order_relaxed) + 1);
+  }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG n = static_cast<ULONG>(refs_.fetch_sub(1, std::memory_order_acq_rel) - 1);
+    if (n == 0) delete this;
+    return n;
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(IMMNotificationClient)) {
+      *ppv = static_cast<IMMNotificationClient*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+    if (flow == eRender && role == eConsole) {
+      state_->device_changed.store(true, std::memory_order_release);
+      std::lock_guard<std::mutex> lock(state_->mu);
+      if (state_->wake_event) {
+        SetEvent(state_->wake_event);
+      }
+    }
+    return S_OK;
+  }
+
+ private:
+  ~RenderEndpointWatcher() = default;
+  std::atomic<uint32_t> refs_{1};
+  std::shared_ptr<EndpointWatcherState> state_;
+};
+
 struct WasapiOutput {
   ComPtr<IAudioClient> client;
   ComPtr<IAudioRenderClient> render;
@@ -427,12 +479,16 @@ struct WasapiOutput {
     resample_phase = 0.0;
   }
 
-  bool Open() {
+  bool Open(IMMDeviceEnumerator* shared_enumerator = nullptr) {
     Close();
-    ComPtr<IMMDeviceEnumerator> enumerator;
-    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) ||
-        !enumerator) {
-      return false;
+    ComPtr<IMMDeviceEnumerator> owned_enumerator;
+    IMMDeviceEnumerator* enumerator = shared_enumerator;
+    if (!enumerator) {
+      if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&owned_enumerator))) ||
+          !owned_enumerator) {
+        return false;
+      }
+      enumerator = owned_enumerator.Get();
     }
     ComPtr<IMMDevice> device;
     if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !device) {
@@ -537,10 +593,14 @@ struct WasapiOutput {
     return true;
   }
 
-  bool EnsureStarted() {
+  bool EnsureStarted(bool* out_device_invalidated = nullptr) {
     if (!client || !render) return false;
     if (!started) {
-      if (FAILED(client->Start())) {
+      HRESULT hr = client->Start();
+      if (FAILED(hr)) {
+        if (hr == AUDCLNT_E_DEVICE_INVALIDATED && out_device_invalidated) {
+          *out_device_invalidated = true;
+        }
         Close();
         return false;
       }
@@ -551,13 +611,20 @@ struct WasapiOutput {
 
   // Pulls exactly the available frames WASAPI is ready for right now from the adaptive jitter
   // buffer and writes them with zero Sleep() calls.
-  bool PumpFromJitterBuffer(linkshell::native_core::AudioJitterBuffer* jb, bool* out_wrote_any) {
+  bool PumpFromJitterBuffer(
+      linkshell::native_core::AudioJitterBuffer* jb,
+      bool* out_wrote_any,
+      bool* out_device_invalidated = nullptr) {
     if (out_wrote_any) *out_wrote_any = false;
+    if (out_device_invalidated) *out_device_invalidated = false;
     if (!client || !render || !jb || !jb->primed()) return true;
 
     UINT32 padding = 0;
     HRESULT hr = client->GetCurrentPadding(&padding);
     if (FAILED(hr)) {
+      if (hr == AUDCLNT_E_DEVICE_INVALIDATED && out_device_invalidated) {
+        *out_device_invalidated = true;
+      }
       Close();
       return false;
     }
@@ -657,6 +724,9 @@ struct WasapiOutput {
     BYTE* dst = nullptr;
     hr = render->GetBuffer(write_frames, &dst);
     if (FAILED(hr) || !dst) {
+      if (hr == AUDCLNT_E_DEVICE_INVALIDATED && out_device_invalidated) {
+        *out_device_invalidated = true;
+      }
       Close();
       return false;
     }
@@ -695,11 +765,14 @@ struct WasapiOutput {
 
     hr = render->ReleaseBuffer(write_frames, 0);
     if (FAILED(hr)) {
+      if (hr == AUDCLNT_E_DEVICE_INVALIDATED && out_device_invalidated) {
+        *out_device_invalidated = true;
+      }
       Close();
       return false;
     }
     if (out_wrote_any) *out_wrote_any = true;
-    return EnsureStarted();
+    return EnsureStarted(out_device_invalidated);
   }
 };
 
@@ -781,7 +854,22 @@ void WasapiAudioPlayer::RunLoop() {
   int64_t last_open_fail_ms = -10'000;
   int64_t last_audio_ms = 0;
 
+  auto watcher_state = std::make_shared<EndpointWatcherState>();
+  watcher_state->wake_event = static_cast<HANDLE>(wake_event_);
+  ComPtr<IMMDeviceEnumerator> enumerator;
+  ComPtr<RenderEndpointWatcher> watcher;
+  bool watcher_registered = false;
+  if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) &&
+      enumerator) {
+    watcher.Attach(new RenderEndpointWatcher(watcher_state));
+    watcher_registered = SUCCEEDED(enumerator->RegisterEndpointNotificationCallback(watcher.Get()));
+  }
+
   while (running_.load()) {
+    if (watcher_state->device_changed.exchange(false, std::memory_order_acq_rel)) {
+      output.Close();
+      last_open_fail_ms = -10'000;
+    }
     if (flush_requested_.exchange(false) || (muted_.load() && (output.started || jitter_buf.BufferedFrames() > 0))) {
       output.ResetStream();
       opus.Flush();
@@ -840,15 +928,23 @@ void WasapiAudioPlayer::RunLoop() {
       if (!output.client) {
         int64_t now_ms = NowMillis();
         if (now_ms - last_open_fail_ms >= 500) {
-          if (!output.Open()) {
+          if (!output.Open(enumerator.Get())) {
             last_open_fail_ms = now_ms;
           }
         }
       }
       if (output.client) {
         bool wrote = false;
-        if (!output.PumpFromJitterBuffer(&jitter_buf, &wrote)) {
-          last_open_fail_ms = NowMillis();
+        bool device_invalidated = false;
+        if (!output.PumpFromJitterBuffer(&jitter_buf, &wrote, &device_invalidated)) {
+          if (device_invalidated) {
+            // Re-open immediately on the newly active default playback endpoint.
+            if (!output.Open(enumerator.Get()) || !output.PumpFromJitterBuffer(&jitter_buf, &wrote)) {
+              last_open_fail_ms = NowMillis();
+            }
+          } else {
+            last_open_fail_ms = NowMillis();
+          }
         }
       }
     } else if (output.started && last_audio_ms > 0 && (NowMillis() - last_audio_ms) >= 180) {
@@ -879,6 +975,15 @@ void WasapiAudioPlayer::RunLoop() {
     }
   }
 
+  if (enumerator && watcher && watcher_registered) {
+    enumerator->UnregisterEndpointNotificationCallback(watcher.Get());
+  }
+  {
+    std::lock_guard<std::mutex> lock(watcher_state->mu);
+    watcher_state->wake_event = nullptr;
+  }
+  watcher.Reset();
+  enumerator.Reset();
   output.Close();
   opus.Reset();
   if (mmcss) AvRevertMmThreadCharacteristics(mmcss);

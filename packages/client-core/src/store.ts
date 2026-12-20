@@ -47,6 +47,11 @@ export interface ClientState {
   sessions: Record<string, SessionSummary>;
   /** True once the first session list has arrived (distinguishes "loading" from "empty"). */
   sessionsLoaded: boolean;
+  /**
+   * True ONLY after a remote `sessions.list` completed on the current online connection.
+   * Stays `false` after local snapshot hydration and resets to `false` on disconnect/lock.
+   */
+  sessionsSynced: boolean;
   sessionsError?: string;
   sessionsNextBefore?: number;
   sessionsNextBeforeId?: string;
@@ -212,10 +217,22 @@ export function subagentKey(sessionId: string, toolCallId: string): string {
 }
 
 /** An independently opened agent is the root of its own view, even inside a workflow. */
-function eventForSubagent(view: SessionView, call: string, event: SessionEvent): SessionEvent | undefined {
+function eventForSubagent(
+  view: SessionView,
+  call: string,
+  event: SessionEvent,
+  knownBatchTools?: ReadonlySet<string>,
+): SessionEvent | undefined {
   const update = event.update as { parentToolCallId?: string; toolCallId?: string };
   if (update.toolCallId === call) return { ...event, update: { ...event.update, parentToolCallId: undefined } as SessionEvent["update"] };
-  if (update.parentToolCallId && (update.parentToolCallId === call || findTool(view, update.parentToolCallId))) return event;
+  if (
+    update.parentToolCallId &&
+    (update.parentToolCallId === call ||
+      knownBatchTools?.has(update.parentToolCallId) ||
+      findTool(view, update.parentToolCallId))
+  ) {
+    return event;
+  }
   return undefined;
 }
 
@@ -249,6 +266,7 @@ export interface ClientStoreOptions {
   outboxStorage?: {
     load(key: string): OutboxItem[] | Promise<OutboxItem[]>;
     save(key: string, items: OutboxItem[]): void;
+    clear?(key: string): void;
   };
   /** Storage key passed to `outboxStorage` (defaults to `link.url` or `"default"`). */
   outboxKey?: string;
@@ -343,6 +361,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
     const hasSubagentViews = Object.keys(subagentViews).length > 0;
     const subagentEntries = hasSubagentViews ? Object.entries(subagentViews) : undefined;
     const bySubagent = hasSubagentViews ? new Map<string, SessionEvent[]>() : undefined;
+    const batchSubagentTools = hasSubagentViews ? new Map<string, Set<string>>() : undefined;
     for (const event of batch) {
       const confirmedId =
         event.update.sessionUpdate === "user_message_chunk" && event.update.messageId?.startsWith("local-")
@@ -376,8 +395,14 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         if (subagentEntries) {
           for (const [key, current] of subagentEntries) {
             if (!key.startsWith(prefix)) continue;
-            const own = eventForSubagent(current, key.slice(prefix.length), event);
+            const own = eventForSubagent(current, key.slice(prefix.length), event, batchSubagentTools?.get(key));
             if (!own) continue;
+            const toolCallId = (event.update as { toolCallId?: string }).toolCallId;
+            if (toolCallId) {
+              let known = batchSubagentTools!.get(key);
+              if (!known) batchSubagentTools!.set(key, (known = new Set()));
+              known.add(toolCallId);
+            }
             let subList = bySubagent!.get(key);
             if (!subList) bySubagent!.set(key, (subList = []));
             subList.push(own);
@@ -512,12 +537,24 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
     imageChars -= imageSizes.get(key) ?? 0;
     imageSizes.delete(key);
   };
+  const clearAllImages = () => {
+    images.clear();
+    imageSizes.clear();
+    imageChars = 0;
+  };
+  const forgetSessionImages = (sessionId: string) => {
+    const prefix = `${sessionId} `;
+    for (const key of [...images.keys()]) {
+      if (key.startsWith(prefix)) forgetImage(key);
+    }
+  };
 
   /** A deleted session: gone from every list and view. */
   function forget(sessionId: string): void {
     replaying.delete(sessionId);
     closedViews.delete(sessionId);
     earlierRequests.delete(sessionId);
+    forgetSessionImages(sessionId);
     store.setState((state) => {
       const without = <T,>(record: Record<string, T>) => {
         if (!(sessionId in record)) return record;
@@ -647,6 +684,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
       notices: {},
       interactions: {},
       sessionsLoaded: false,
+      sessionsSynced: false,
       projects: [],
       views: {},
       open: {},
@@ -1161,7 +1199,9 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
     };
   });
 
+  let syncEpoch = 0;
   refreshInternal = async (skipMachineInfo = false) => {
+    const epochAtStart = syncEpoch;
     const machineAtStart = store.getState().machine;
     void link.call("agents.pending", {}).then(({ interactions }) => {
       store.setState((state) => {
@@ -1187,7 +1227,9 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         link.call("sessions.list", { limit: 200 }),
         link.call("projects.list", { limit: 100 }),
       ]);
+      if (syncEpoch !== epochAtStart) return;
       store.setState((state) => {
+        if (state.status === "locked") return state;
         const sessions = { ...state.sessions };
         // A complete list: anything live it doesn't mention was deleted meanwhile.
         if (list.sessions.length < 200) {
@@ -1201,11 +1243,12 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
           sessionsNextBeforeId: list.nextBeforeId,
           projects: projects.projects,
           sessionsLoaded: true,
+          sessionsSynced: true,
           sessionsError: undefined,
         };
       });
     } catch (error) {
-      store.setState({ sessionsError: describeError(error) });
+      if (syncEpoch === epochAtStart) store.setState({ sessionsError: describeError(error) });
     }
   };
 
@@ -1421,6 +1464,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
 
   link.onStatus((status, detail) => {
     if (status !== "online") {
+      syncEpoch += 1;
       flushEvents();
       replaying.clear();
       earlierRequests.clear();
@@ -1433,37 +1477,60 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
       }
       snapshotDirty = false;
       closedViews.clear();
+      clearAllImages();
+      queuedContent.clear();
+      outboxCreatedAt.clear();
+      dismissedOutbox.clear();
       try {
         options.snapshotStorage?.clear?.(snapshotKey);
       } catch {
         // Ignore storage errors while enforcing locked state.
       }
-      store.setState({
-        status,
-        statusDetail: detail || undefined,
-        machine: undefined,
-        sessions: {},
-        sessionsLoaded: false,
-        sessionsError: undefined,
-        sessionsNextBefore: undefined,
-        sessionsNextBeforeId: undefined,
-        archivedNextBefore: undefined,
-        archivedNextBeforeId: undefined,
-        projects: [],
-        views: {},
-        notices: {},
-        interactions: {},
-        ready: {},
-        loadingEarlier: {},
-        subagents: {},
-        workflows: {},
-        tasks: {},
-        subagentViews: {},
-        sides: {},
-      });
+      try {
+        if (options.outboxStorage?.clear) options.outboxStorage.clear(outboxKey);
+        else options.outboxStorage?.save(outboxKey, []);
+      } catch {
+        // Ignore storage errors while enforcing locked state.
+      }
+      suppressOutboxSave = true;
+      try {
+        store.setState({
+          status,
+          statusDetail: detail || undefined,
+          machine: undefined,
+          sessions: {},
+          sessionsLoaded: false,
+          sessionsSynced: false,
+          sessionsError: undefined,
+          sessionsNextBefore: undefined,
+          sessionsNextBeforeId: undefined,
+          archivedNextBefore: undefined,
+          archivedNextBeforeId: undefined,
+          projects: [],
+          views: {},
+          notices: {},
+          interactions: {},
+          ready: {},
+          loadingEarlier: {},
+          subagents: {},
+          workflows: {},
+          tasks: {},
+          subagentViews: {},
+          outbox: {},
+          queueing: {},
+          promptProgress: {},
+          sides: {},
+        });
+      } finally {
+        suppressOutboxSave = false;
+      }
       return;
     }
-    store.setState({ status, statusDetail: detail || undefined, ...(status !== "online" ? { notices: {}, interactions: {}, ready: {}, loadingEarlier: {} } : {}) });
+    store.setState({
+      status,
+      statusDetail: detail || undefined,
+      ...(status !== "online" ? { sessionsSynced: false, notices: {}, interactions: {}, ready: {}, loadingEarlier: {} } : {}),
+    });
   });
   link.on("agent.interaction", ({ agent, request }) => {
     const key = `${agent}\n${request.requestId}`;

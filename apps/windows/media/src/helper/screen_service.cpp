@@ -14,6 +14,7 @@
 #include <ctime>
 #include <deque>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -142,8 +143,17 @@ struct ScopedSddlSecurity {
 
 // Overlapped full-duplex Named Pipe I/O helpers (required so concurrent reader/writer threads on the
 // same duplex pipe handle never serialize or deadlock).
-bool PipeReadSome(HANDLE pipe, void* buf, DWORD max_len, DWORD* out_got, HANDLE cancel_event = nullptr, DWORD timeout_ms = INFINITE) {
+bool PipeReadSome(
+    HANDLE pipe,
+    void* buf,
+    DWORD max_len,
+    DWORD* out_got,
+    HANDLE cancel_event = nullptr,
+    DWORD timeout_ms = INFINITE,
+    HANDLE cancel_event2 = nullptr,
+    bool* out_timed_out = nullptr) {
   if (out_got) *out_got = 0;
+  if (out_timed_out) *out_timed_out = false;
   if (!pipe || pipe == INVALID_HANDLE_VALUE) return false;
   HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (!ev) return false;
@@ -158,13 +168,20 @@ bool PipeReadSome(HANDLE pipe, void* buf, DWORD max_len, DWORD* out_got, HANDLE 
       CloseHandle(ev);
       return false;
     }
-    HANDLE waits[2] = {ev, cancel_event};
-    DWORD count = cancel_event ? 2 : 1;
+    HANDLE waits[3] = {ev, nullptr, nullptr};
+    DWORD count = 1;
+    if (cancel_event) waits[count++] = cancel_event;
+    if (cancel_event2) waits[count++] = cancel_event2;
     DWORD w = WaitForMultipleObjects(count, waits, FALSE, timeout_ms);
     if (w != WAIT_OBJECT_0) {
       CancelIoEx(pipe, &ov);
-      GetOverlappedResult(pipe, &ov, &got, TRUE);
+      BOOL completed = GetOverlappedResult(pipe, &ov, &got, TRUE);
       CloseHandle(ev);
+      if (completed && got > 0) {
+        if (out_got) *out_got = got;
+        return true;
+      }
+      if (w == WAIT_TIMEOUT && out_timed_out) *out_timed_out = true;
       return false;
     }
     if (!GetOverlappedResult(pipe, &ov, &got, FALSE)) {
@@ -205,7 +222,13 @@ bool PipeReadLine(HANDLE pipe, std::string* out_line, size_t max_bytes = 32768, 
   return true;
 }
 
-bool PipeWriteAll(HANDLE pipe, const void* buf, size_t len, HANDLE cancel_event = nullptr, DWORD timeout_ms = 10000) {
+bool PipeWriteAll(
+    HANDLE pipe,
+    const void* buf,
+    size_t len,
+    HANDLE cancel_event = nullptr,
+    DWORD timeout_ms = 10000,
+    HANDLE cancel_event2 = nullptr) {
   if (!pipe || pipe == INVALID_HANDLE_VALUE) return false;
   const auto* src = static_cast<const uint8_t*>(buf);
   size_t off = 0;
@@ -223,8 +246,10 @@ bool PipeWriteAll(HANDLE pipe, const void* buf, size_t len, HANDLE cancel_event 
         CloseHandle(ev);
         return false;
       }
-      HANDLE waits[2] = {ev, cancel_event};
-      DWORD count = cancel_event ? 2 : 1;
+      HANDLE waits[3] = {ev, nullptr, nullptr};
+      DWORD count = 1;
+      if (cancel_event) waits[count++] = cancel_event;
+      if (cancel_event2) waits[count++] = cancel_event2;
       DWORD w = WaitForMultipleObjects(count, waits, FALSE, timeout_ms);
       if (w != WAIT_OBJECT_0 || !GetOverlappedResult(pipe, &ov, &written, FALSE)) {
         CancelIoEx(pipe, &ov);
@@ -381,10 +406,10 @@ void BridgePipes(HANDLE a, HANDLE b, HANDLE stop_event) {
     for (;;) {
       if (stop_event && WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0) break;
       DWORD got = 0;
-      if (!PipeReadSome(src, buf.data(), static_cast<DWORD>(buf.size()), &got, bridge_done, INFINITE) || got == 0) {
+      if (!PipeReadSome(src, buf.data(), static_cast<DWORD>(buf.size()), &got, bridge_done, INFINITE, stop_event) || got == 0) {
         break;
       }
-      if (!PipeWriteAll(dst, buf.data(), got, bridge_done, 10000)) {
+      if (!PipeWriteAll(dst, buf.data(), got, bridge_done, 10000, stop_event)) {
         break;
       }
     }
@@ -498,7 +523,11 @@ void HandleElevatedServiceClient(HANDLE client_pipe, HANDLE stop_event) {
 
   HANDLE proc = LaunchSessionSystemProcess(self_exe, wargs.str(), session_id);
   if (!proc) {
-    CancelIoEx(worker_pipe, &ov);
+    if (!connected_now && conn_err == ERROR_IO_PENDING) {
+      DWORD ignored = 0;
+      CancelIoEx(worker_pipe, &ov);
+      GetOverlappedResult(worker_pipe, &ov, &ignored, TRUE);
+    }
     if (connect_ev) CloseHandle(connect_ev);
     CloseHandle(worker_pipe);
     CloseHandle(job);
@@ -515,11 +544,19 @@ void HandleElevatedServiceClient(HANDLE client_pipe, HANDLE stop_event) {
         ready = true;
       } else {
         CancelIoEx(worker_pipe, &ov);
+        GetOverlappedResult(worker_pipe, &ov, &ignored, TRUE);
       }
     }
     if (ready) {
       BridgePipes(client_pipe, worker_pipe, stop_event);
     }
+  } else {
+    if (!connected_now && conn_err == ERROR_IO_PENDING) {
+      DWORD ignored = 0;
+      CancelIoEx(worker_pipe, &ov);
+      GetOverlappedResult(worker_pipe, &ov, &ignored, TRUE);
+    }
+    TerminateProcess(proc, 1);
   }
 
   if (connect_ev) CloseHandle(connect_ev);
@@ -649,13 +686,15 @@ void WINAPI ServiceMainEntry(DWORD, LPWSTR*) {
   WaitForSingleObject(g_svc_stop_event, INFINITE);
   if (accept_thread.joinable()) accept_thread.join();
 
-  // Briefly allow in-flight client handlers to unwind.
-  for (int i = 0; i < 20 && g_active_clients.load() > 0; ++i) {
+  // Allow in-flight client handlers to unwind cleanly before closing g_svc_stop_event.
+  for (int i = 0; i < 60 && g_active_clients.load() > 0; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
 
-  CloseHandle(g_svc_stop_event);
-  g_svc_stop_event = nullptr;
+  if (g_active_clients.load() == 0) {
+    CloseHandle(g_svc_stop_event);
+    g_svc_stop_event = nullptr;
+  }
   ReportServiceState(SERVICE_STOPPED);
 }
 
@@ -1263,49 +1302,109 @@ bool TryRunElevatedControl(int screen, bool dry_run) {
   }
   WriteStdoutLine(first_line);
 
-  std::atomic<bool> stdin_done{false};
-  HANDLE stop_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  struct ElevatedControlState {
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    HANDLE stop_ev = nullptr;
+    std::atomic<bool> stdin_done{false};
+    std::atomic<bool> writer_exited{false};
+    ~ElevatedControlState() {
+      if (stop_ev) CloseHandle(stop_ev);
+      if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+    }
+  };
+  auto st = std::make_shared<ElevatedControlState>();
+  st->pipe = pipe;
+  st->stop_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
-  std::thread writer([&]() {
+  std::thread writer([st]() {
     std::string line;
+    bool got_eof = true;
     while (std::getline(std::cin, line)) {
+      if (st->stop_ev && WaitForSingleObject(st->stop_ev, 0) == WAIT_OBJECT_0) {
+        got_eof = false;
+        break;
+      }
       try {
         EnsureSharingEnabled(false);
       } catch (...) {
+        got_eof = false;
         break;
       }
       if (!line.empty() && line.back() == '\r') line.pop_back();
       if (line.size() > 32000) continue;
       line.push_back('\n');
-      if (!PipeWriteAll(pipe, line.data(), line.size(), stop_ev, 5000)) break;
+      if (!PipeWriteAll(st->pipe, line.data(), line.size(), st->stop_ev, 5000)) {
+        got_eof = false;
+        break;
+      }
     }
-    stdin_done.store(true);
-    if (stop_ev) SetEvent(stop_ev);
-    CancelIoEx(pipe, nullptr);
+    bool stopped_by_main = (st->stop_ev && WaitForSingleObject(st->stop_ev, 0) == WAIT_OBJECT_0);
+    // On normal stdin EOF (or abort), ask the elevated worker to release any held keys/buttons
+    // before tearing down the pipe.
+    static constexpr char kReleaseAll[] = "{\"t\":\"releaseAll\"}\n";
+    PipeWriteAll(st->pipe, kReleaseAll, sizeof(kReleaseAll) - 1, nullptr, 250);
+    if (got_eof && !stopped_by_main) {
+      st->stdin_done.store(true);
+    }
+    if (st->stop_ev) SetEvent(st->stop_ev);
+    CancelIoEx(st->pipe, nullptr);
+    st->writer_exited.store(true);
   });
 
-  std::string out_line;
+  std::string pending;
+  char chunk[4096];
   bool sharing_aborted = false;
-  while (PipeReadLine(pipe, &out_line, 8192, stop_ev, 250)) {
+  for (;;) {
     try {
       EnsureSharingEnabled(false);
     } catch (...) {
       sharing_aborted = true;
       break;
     }
-    WriteStdoutLine(out_line);
+    DWORD got = 0;
+    bool timed_out = false;
+    if (!PipeReadSome(st->pipe, chunk, sizeof(chunk), &got, st->stop_ev, 250, nullptr, &timed_out)) {
+      if (timed_out) {
+        // Mouse idle: keep the elevated control session open and re-check sharing policy.
+        continue;
+      }
+      break;
+    }
+    pending.append(chunk, got);
+    size_t nl = 0;
+    while ((nl = pending.find('\n')) != std::string::npos) {
+      std::string out_line = pending.substr(0, nl);
+      if (!out_line.empty() && out_line.back() == '\r') out_line.pop_back();
+      pending.erase(0, nl + 1);
+      if (!out_line.empty()) WriteStdoutLine(out_line);
+    }
+    if (pending.size() > 16384) pending.clear();
   }
 
-  if (stop_ev) SetEvent(stop_ev);
-  CancelIoEx(pipe, nullptr);
-  if (writer.joinable()) writer.join();
-  if (stop_ev) CloseHandle(stop_ev);
-  CloseHandle(pipe);
+  if (st->stop_ev) SetEvent(st->stop_ev);
+  CancelIoEx(st->pipe, nullptr);
+  // Unblock a stdin-blocked writer thread so sharing abort / service stop never deadlocks on join().
+  if (!st->writer_exited.load()) {
+    CancelSynchronousIo(static_cast<HANDLE>(writer.native_handle()));
+    HANDLE stdin_h = GetStdHandle(STD_INPUT_HANDLE);
+    if (stdin_h && stdin_h != INVALID_HANDLE_VALUE) {
+      CancelIoEx(stdin_h, nullptr);
+    }
+    for (int i = 0; i < 20 && !st->writer_exited.load(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+  if (st->writer_exited.load()) {
+    if (writer.joinable()) writer.join();
+  } else {
+    // Shared state keeps pipe/event handles alive until writer unwinds safely (no UAF/deadlock).
+    writer.detach();
+  }
 
   if (sharing_aborted) {
     EnsureSharingEnabled(false);
   }
-  return stdin_done.load();
+  return st->stdin_done.load();
 }
 
 bool TryStreamSecureDesktopJpeg(int screen, int width, int fps, int quality, HANDLE stdout_handle, const std::atomic<bool>& ended) {

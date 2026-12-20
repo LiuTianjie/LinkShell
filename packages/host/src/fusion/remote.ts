@@ -13,7 +13,7 @@ import {
 } from "@linkshell/wire";
 import { FusionNodeMedia, type FusionLayout } from "./media.js";
 import { WindowsNativeFusionMedia, windowsMediaEngine } from "../windows-media.js";
-import type { FusionClip, FusionPlatform, FusionWindowInfo } from "./platform.js";
+import type { FusionClip, FusionCursorShape, FusionPlatform, FusionWindowInfo } from "./platform.js";
 import { listenFusion, type FusionConnection, type FusionMessage } from "./wire.js";
 
 /**
@@ -239,6 +239,9 @@ export class FusionNodeSession {
   private cascade = 0;
   private resumeKnown?: Set<number>;
   private readonly capped = new Set<number>();
+  private lastInputKey?: string;
+  private latestShape?: FusionCursorShape;
+  private readonly shapesSentByKey = new Map<string, Set<string>>();
 
   constructor(private connection: FusionConnection, private readonly platform: FusionPlatform, private readonly log: (line: string) => void, private readonly ice: unknown[]) {}
 
@@ -325,6 +328,43 @@ export class FusionNodeSession {
     this.ready();
     this.platform.watch((windows) => this.track(windows));
     this.platform.watchClipboard?.((clip) => this.copied(clip));
+    this.platform.watchShape?.((shape) => this.handleShape(shape));
+  }
+
+  private handleShape(shape: FusionCursorShape): void {
+    const resolved = shape.png ? shape : this.platform.shape?.(shape.id) ?? shape;
+    if (resolved.png) this.latestShape = resolved;
+    if (this.ended || this.paused || !this.media || !this.lastInputKey) return;
+    this.emitShape(this.lastInputKey, shape);
+  }
+
+  private emitShape(key: string, shape: FusionCursorShape): void {
+    if (!this.media || this.ended || this.paused) return;
+    let sent = this.shapesSentByKey.get(key);
+    if (!sent) {
+      sent = new Set();
+      this.shapesSentByKey.set(key, sent);
+    }
+    if (!sent.has(shape.id)) {
+      const full = shape.png ? shape : this.platform.shape?.(shape.id) ?? (this.latestShape?.id === shape.id ? this.latestShape : undefined);
+      if (!full?.png) return;
+      sent.add(full.id);
+      this.media.sendShape({
+        t: "shape",
+        k: key,
+        id: full.id,
+        png: full.png,
+        w: full.w,
+        h: full.h,
+        hotX: full.hotX,
+        hotY: full.hotY,
+        scale: full.scale,
+        displayW: full.displayW,
+        displayH: full.displayH,
+      });
+      return;
+    }
+    this.media.sendShape({ t: "shape", k: key, id: shape.id });
   }
 
   /** The local computer copied something: it is this computer's clipboard too. */
@@ -605,6 +645,7 @@ export class FusionNodeSession {
 
   private startMedia(): void {
     this.media?.end();
+    this.shapesSentByKey.clear();
     const events = {
       signal: (payload: Record<string, unknown>) => { this.trace("→", payload); this.send({ t: "rtc", m: payload }); },
       input: (key: string, event: Record<string, unknown>) => this.input(key, event),
@@ -617,8 +658,11 @@ export class FusionNodeSession {
       this.media = nativeMedia;
       nativeMedia.start(this.ice);
       for (const mon of this.platform.monitors()) {
-        const width = Math.min(1920, mon.rect.w || 1920);
-        nativeMedia.openMonitor(`d${mon.index}`, mon.index, width, 30, 1_500_000, () => this.popupLayout(mon.index));
+        const rawW = mon.rect.w > 0 ? mon.rect.w : 1920;
+        const rawH = mon.rect.h > 0 ? mon.rect.h : 1080;
+        const width = Math.max(2, Math.min(1920, rawW) & ~1);
+        const height = Math.max(2, Math.round((width * rawH) / rawW) & ~1);
+        nativeMedia.openMonitor(`d${mon.index}`, mon.index, width, 30, 1_500_000, () => this.popupLayout(mon.index), height);
       }
       for (const state of this.windows.values()) if (state.streamed) this.openStream(state);
       return;
@@ -698,6 +742,7 @@ export class FusionNodeSession {
       this.capped.delete(id);
       if (state.streamed) {
         this.media?.close(`w${id}`);
+        this.shapesSentByKey.delete(`w${id}`);
         this.send({ t: "wclose", id });
       }
       const app = state.info.app;
@@ -845,6 +890,9 @@ export class FusionNodeSession {
   }
 
   private input(key: string, raw: Record<string, unknown>): void {
+    const keyChanged = this.lastInputKey !== key;
+    this.lastInputKey = key;
+    if (keyChanged && this.latestShape) this.emitShape(key, this.latestShape);
     // ⌘C on the Mac is Ctrl+C here (docs/v2/fusion.md §8.3); the Mac's own Control stays Ctrl.
     const event = this.localPlatform === "macos" ? macShortcuts(raw) : raw;
     if (key.startsWith("w")) {

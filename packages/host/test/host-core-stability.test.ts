@@ -524,4 +524,117 @@ describe("Terminal micro-batched SQLite frame writes", () => {
     expect(replayed.frames.map((f) => f.data).join("")).toContain("line-9");
     expect(spy).toHaveBeenCalled();
   });
+
+  it("holds output only for a backed-up subscriber, never stalling the PTY or other viewers, and catches it up in order", async () => {
+    const dir = tempDir("lsh-term-bp-");
+    const store = new HostStore(join(dir, "state.db"));
+    cleanups.push(() => store.close());
+    const manager = new TerminalManager(process.env, store);
+    cleanups.push(() => manager.stop());
+
+    let slowBuffered = 2 * 1024 * 1024; // above the 1 MB high-water mark
+    const slow: Array<{ seq: number; data: string }> = [];
+    const fast: Array<{ seq: number; data: string }> = [];
+    const term = manager.create({
+      launch: {
+        command: process.execPath,
+        args: ["-e", "setTimeout(() => { process.stdout.write('BP_CHUNK_1\\n'); setTimeout(() => process.stdout.write('BP_CHUNK_2\\n'), 40); }, 120); setTimeout(() => {}, 1500);"],
+      },
+      cols: 80,
+      rows: 24,
+    });
+    const slowListener = (seq: number, data: string) => slow.push({ seq, data });
+    const fastListener = (seq: number, data: string) => fast.push({ seq, data });
+    manager.attach(term.id, slowListener, undefined, undefined, undefined, false, { bufferedAmount: () => slowBuffered });
+    manager.attach(term.id, fastListener, undefined, undefined, undefined, false, { bufferedAmount: () => 0 });
+
+    // The PTY keeps running and the healthy viewer keeps receiving while the slow one is held.
+    await vi.waitFor(() => expect(fast.map((c) => c.data).join("")).toContain("BP_CHUNK_2"), { timeout: 3000 });
+    expect(slow.map((c) => c.data).join("")).not.toContain("BP_CHUNK_1");
+
+    // Once the slow transport drains it gets exactly what it missed, from history, in seq order.
+    slowBuffered = 0;
+    await vi.waitFor(() => expect(slow.map((c) => c.data).join("")).toContain("BP_CHUNK_2"), { timeout: 3000 });
+    const slowText = slow.map((c) => c.data).join("");
+    expect(slowText.indexOf("BP_CHUNK_1")).toBeLessThan(slowText.indexOf("BP_CHUNK_2"));
+    expect(slowText).not.toContain("\x1bc");
+    const seqs = slow.map((c) => c.seq);
+    expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
+    expect(new Set(seqs).size).toBe(seqs.length);
+  });
+
+  it("resyncs a lagging subscriber with a reset snapshot when it missed a resize", async () => {
+    const dir = tempDir("lsh-term-resync-");
+    const store = new HostStore(join(dir, "state.db"));
+    cleanups.push(() => store.close());
+    const manager = new TerminalManager(process.env, store);
+    cleanups.push(() => manager.stop());
+
+    let buffered = 2 * 1024 * 1024;
+    const received: Array<{ seq: number; data: string }> = [];
+    const term = manager.create({
+      launch: {
+        command: process.execPath,
+        args: ["-e", "process.stdin.on('data', (d) => process.stdout.write('ECHO:' + d)); setTimeout(() => {}, 3000);"],
+      },
+      cols: 80,
+      rows: 24,
+    });
+    manager.attach(term.id, (seq, data) => received.push({ seq, data }), undefined, undefined, undefined, false, {
+      bufferedAmount: () => buffered,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    manager.input(term.id, "before\n");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    manager.resize(term.id, 100, 30);
+    manager.input(term.id, "after\n");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(received).toHaveLength(0);
+
+    buffered = 0;
+    await vi.waitFor(() => expect(received.length).toBeGreaterThan(0), { timeout: 3000 });
+    expect(received[0]!.data.startsWith("\x1bc")).toBe(true);
+    await vi.waitFor(() => expect(received.map((c) => c.data).join("")).toContain("after"), { timeout: 3000 });
+  });
+
+  it("enforces ProxyStreams local socket write buffer ceiling on both RPC and direct paths", async () => {
+    const fakeSocket = new PassThrough() as unknown as net.Socket;
+    Object.defineProperty(fakeSocket, "writableLength", { value: 60_000, configurable: true });
+    let destroyed = false;
+    fakeSocket.setNoDelay = (() => fakeSocket) as typeof fakeSocket.setNoDelay;
+    const origDestroy = fakeSocket.destroy.bind(fakeSocket);
+    fakeSocket.destroy = ((err?: Error) => {
+      destroyed = true;
+      return origDestroy(err);
+    }) as typeof fakeSocket.destroy;
+
+    const proxy = new ProxyStreams(
+      { data: () => {}, closed: () => {} },
+      undefined,
+      async () => fakeSocket,
+      64 * 1024,
+    );
+    cleanups.push(() => proxy.closeAll());
+
+    const { streamId } = await proxy.open(9999, false);
+    // 60_000 queued + 8_192 chunk > 65_536 cap -> destroys slow local socket and rejects with busy.
+    expect(() => proxy.write(streamId, Buffer.alloc(8192, 0x78).toString("base64"))).toThrow(/接收过慢/);
+    expect(destroyed).toBe(true);
+  });
+
+  it("writes identity.json atomically with 0600 permissions and backs up corrupt files", async () => {
+    const { ensureIdentity } = await import("../src/gateway.js");
+    const { readdirSync, statSync } = await import("node:fs");
+    const home = tempDir("lsh-atomic-id-");
+    writeFileSync(join(home, "identity.json"), "{truncated", { mode: 0o600 });
+
+    const created = ensureIdentity(home);
+    expect(created.id).toBeTruthy();
+    const files = readdirSync(home);
+    expect(files.some((f) => f.endsWith(".tmp"))).toBe(false);
+    expect(files.some((f) => f.startsWith("identity.json.corrupt."))).toBe(true);
+    if (process.platform !== "win32") {
+      expect(statSync(join(home, "identity.json")).mode & 0o777).toBe(0o600);
+    }
+  });
 });

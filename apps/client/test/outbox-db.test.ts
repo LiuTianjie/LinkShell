@@ -260,4 +260,24 @@ describe("SQLite durable outbox persistence (outbox-db)", () => {
       rawDb.close();
     }
   });
+
+  it("supports clear(key) and clearAll() on SQLite and in-memory fallback", () => {
+    const rawDb = new DatabaseSync(":memory:");
+    try {
+      const storage = createOutboxStorage(() => wrapNodeSQLite(rawDb));
+      const itemA: OutboxItem = { clientMessageId: "a", sessionId: "s1", content: [{ type: "text", text: "A" }], createdAt: 1 };
+      const itemB: OutboxItem = { clientMessageId: "b", sessionId: "s2", content: [{ type: "text", text: "B" }], createdAt: 2 };
+      storage.save("comp-a", [itemA]);
+      storage.save("comp-b", [itemB]);
+
+      storage.clear("comp-a");
+      expect(storage.load("comp-a")).toEqual([]);
+      expect(storage.load("comp-b")).toEqual([itemB]);
+
+      storage.clearAll();
+      expect(storage.load("comp-b")).toEqual([]);
+    } finally {
+      rawDb.close();
+    }
+  });
 });

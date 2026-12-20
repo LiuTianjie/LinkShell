@@ -17,6 +17,7 @@ public final class NativeDirectReceiver {
   public var onWarmFallbackNeeded: (() -> Void)?
   public var onTerminalError: (([String: Any]) -> Void)?
 
+  private static let queueKey = DispatchSpecificKey<UInt8>()
   private let frameSink: DesktopScreenFrameSink
   private let queue = DispatchQueue(label: "linkshell.native.direct.receiver", qos: .userInteractive)
   private let decodeQueue = DispatchQueue(label: "linkshell.native.direct.decode", qos: .userInteractive)
@@ -80,6 +81,7 @@ public final class NativeDirectReceiver {
   private var activeGeneration: UInt32 = 0
   private var pendingConfigRequestId: Int?
   private var paused = false
+  private var lastConfirmedPaused = false
   private var controlRequested = false
   private var controlAsked = false
   private var controlTrusted = false
@@ -129,13 +131,29 @@ public final class NativeDirectReceiver {
     self.smooth = smooth
     self.preferH264 = preferH264
     self.audioMuted = audioMuted
+    queue.setSpecific(key: Self.queueKey, value: 1)
     if !preferH264 {
       NativeVideoDecoder.warmCapabilities()
     }
   }
 
   deinit {
-    stop()
+    // Never call `queue.sync` from `deinit`: if a closure on `queue` held the last strong reference
+    // to `self`, `deinit` executes on `queue` and `queue.sync` triggers a GCD self-deadlock crash.
+    // Once `deinit` begins, no `[weak self]` closure can be running concurrently on `queue` or `decodeQueue`.
+    closed = true
+    resetScrollAccumulator()
+    statsTimer?.cancel()
+    statsTimer = nil
+    transport?.close()
+    transport = nil
+    pendingRemoteCandidates.removeAll(keepingCapacity: false)
+    configuredTurnServersJson = nil
+    configuredTurnMaxKbps = nil
+    lastIsRelayed = false
+    lastReportedRelayed = nil
+    clearPendingDecodeFrames()
+    decoder.reset()
   }
 
   public func setSmooth(_ enabled: Bool) {
@@ -244,8 +262,11 @@ public final class NativeDirectReceiver {
           outgoing["y"] = self.lastPointerY
         }
       }
-      guard let packed = NativeCompactInput.pack(command: outgoing) else { return }
-      transport.sendInputEvent(generation: self.activeGeneration, kind: packed.kind, payload: packed.payload)
+      let packets = NativeCompactInput.packAll(command: outgoing)
+      guard !packets.isEmpty else { return }
+      for packed in packets {
+        transport.sendInputEvent(generation: self.activeGeneration, kind: packed.kind, payload: packed.payload)
+      }
     }
   }
 
@@ -257,19 +278,24 @@ public final class NativeDirectReceiver {
   }
 
   public func stop() {
-    queue.sync {
-      guard !closed else { return }
-      closed = true
-      resetScrollAccumulator()
-      statsTimer?.cancel()
-      statsTimer = nil
-      transport?.close()
-      transport = nil
-      pendingRemoteCandidates.removeAll(keepingCapacity: false)
-      configuredTurnServersJson = nil
-      configuredTurnMaxKbps = nil
-      lastIsRelayed = false
-      lastReportedRelayed = nil
+    let performStop = {
+      guard !self.closed else { return }
+      self.closed = true
+      self.resetScrollAccumulator()
+      self.statsTimer?.cancel()
+      self.statsTimer = nil
+      self.transport?.close()
+      self.transport = nil
+      self.pendingRemoteCandidates.removeAll(keepingCapacity: false)
+      self.configuredTurnServersJson = nil
+      self.configuredTurnMaxKbps = nil
+      self.lastIsRelayed = false
+      self.lastReportedRelayed = nil
+    }
+    if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
+      performStop()
+    } else {
+      queue.sync(execute: performStop)
     }
     requestDecoderReset()
   }
@@ -457,7 +483,15 @@ public final class NativeDirectReceiver {
     decodeMailboxLock.unlock()
 
     if let shedFrameId {
-      reportDecodeFeedback(session: session, frameId: shedFrameId, ltrToken: 0, feedback: .discontinuity)
+      onDecodeFeedbackForTesting?(shedFrameId, 0, .discontinuity)
+      if let session {
+        // Dispatch off the Rust FFI callback thread so `onVideoFrame` never re-enters
+        // `NativeTransportSession.lock` or Rust FFI synchronously.
+        queue.async { [weak self, weak session] in
+          guard let self, let session, !self.closed, self.transport === session else { return }
+          session.notifyFrameDiscontinuity(frameId: shedFrameId, ltrToken: 0)
+        }
+      }
     }
     if shouldStartConsumer {
       decodeQueue.async { [weak self] in
@@ -654,6 +688,7 @@ public final class NativeDirectReceiver {
         }
         if let isPaused = DesktopScreenBridge.boolean(session["paused"]) {
           paused = isPaused
+          lastConfirmedPaused = isPaused
         }
         if DesktopScreenBridge.boolean(session["keys"]) == true {
           physicalKeys = true
@@ -667,7 +702,14 @@ public final class NativeDirectReceiver {
           }
           if let isPaused = DesktopScreenBridge.boolean(session["paused"]) {
             paused = isPaused
+            lastConfirmedPaused = isPaused
           }
+        }
+      } else if kind == "configure.error" {
+        let reqId = DesktopScreenBridge.integer(session["requestId"])
+        if reqId == nil || pendingConfigRequestId == reqId {
+          pendingConfigRequestId = nil
+          paused = DesktopScreenBridge.boolean(session["paused"]) ?? lastConfirmedPaused
         }
       }
       requestControlIfReady()
@@ -713,6 +755,14 @@ public final class NativeDirectReceiver {
             pendingRemoteCandidates.removeFirst()
           }
           pendingRemoteCandidates.append(candidate)
+        }
+      case "configure.error":
+        let reqId = DesktopScreenBridge.integer(native["requestId"])
+        if reqId == nil || pendingConfigRequestId == reqId {
+          pendingConfigRequestId = nil
+          paused = DesktopScreenBridge.boolean(native["paused"]) ?? lastConfirmedPaused
+          requestControlIfReady()
+          updateControl()
         }
       case "off":
         triggerFallback(native["reason"] as? String ?? "native_unsupported")
@@ -961,97 +1011,97 @@ public final class NativeDirectReceiver {
     cfg.turnServersJson = hasTurn ? turnServersJson : nil
     cfg.turnMaxKbps = turnMaxKbps
 
-    guard let session = NativeTransportSession(sender: false, config: cfg) else {
-      triggerFallback("udp_socket_create_failed")
-      return
-    }
-
-    // Wire `onLocalCandidate` strictly BEFORE `receiverConnectOffer(json:)` so async post-answer
-    // trickle candidates are never missed and always emit strictly after `native.answer` on `queue`.
-    session.onLocalCandidate = { [weak self, weak session] candJson in
-      self?.queue.async { [weak self, weak session] in
-        guard let self, let session, !self.closed, !self.fellBack, self.transport === session, !candJson.isEmpty else {
-          return
-        }
-        self.onSignal?(["t": "native.candidate", "candidate": candJson])
-      }
-    }
-
-    session.onStateChanged = { [weak self, weak session] state, rttUs, isLan in
-      self?.queue.async { [weak self, weak session] in
-        guard let self, let session, !self.closed, self.transport === session else { return }
-        self.lastRttUs = rttUs
-        self.lastIsLan = isLan
-        switch state {
-        case .connected:
-          self.connected = true
-          self.audioAvailable = true
-          let isRelayed = session.stats()?.isRelayed ?? false
-          self.syncLocalRelayPath(isRelayed)
-          self.startStatsTimerIfNeeded()
-          self.requestControlIfReady()
-          self.updateControl()
-          var connectedStatus: [String: Any] = [
-            "transport": "native-udp",
-            "renderer": "Metal",
-            "path": self.currentPathLabel(isLan: isLan, relayed: isRelayed),
-            "relayed": isRelayed,
-            "rttMs": Int((Double(rttUs) / 1000.0).rounded()),
-            "audioAvailable": true,
-            "audioMuted": self.audioMuted,
-          ]
-          if let peer = session.activePeerAddr() {
-            connectedStatus["peer"] = peer
+    guard let session = NativeTransportSession(sender: false, config: cfg, configure: { [weak self] session in
+      // Register ALL Rust FFI callbacks strictly BEFORE the Rust I/O thread starts.
+      session.onLocalCandidate = { [weak self, weak session] candJson in
+        self?.queue.async { [weak self, weak session] in
+          guard let self, let session, !self.closed, !self.fellBack, self.transport === session, !candJson.isEmpty else {
+            return
           }
-          self.onStatus?(connectedStatus)
-        case .failed:
-          if !self.receivedFirstFrame {
-            self.triggerFallback("native_udp_handshake_timeout")
-          } else {
+          self.onSignal?(["t": "native.candidate", "candidate": candJson])
+        }
+      }
+
+      session.onStateChanged = { [weak self, weak session] state, rttUs, isLan in
+        self?.queue.async { [weak self, weak session] in
+          guard let self, let session, !self.closed, self.transport === session else { return }
+          self.lastRttUs = rttUs
+          self.lastIsLan = isLan
+          switch state {
+          case .connected:
+            self.connected = true
+            self.audioAvailable = true
+            let isRelayed = session.stats()?.isRelayed ?? false
+            self.syncLocalRelayPath(isRelayed)
+            self.startStatsTimerIfNeeded()
+            self.requestControlIfReady()
+            self.updateControl()
+            var connectedStatus: [String: Any] = [
+              "transport": "native-udp",
+              "renderer": "Metal",
+              "path": self.currentPathLabel(isLan: isLan, relayed: isRelayed),
+              "relayed": isRelayed,
+              "rttMs": Int((Double(rttUs) / 1000.0).rounded()),
+              "audioAvailable": true,
+              "audioMuted": self.audioMuted,
+            ]
+            if let peer = session.activePeerAddr() {
+              connectedStatus["peer"] = peer
+            }
+            self.onStatus?(connectedStatus)
+          case .failed:
+            if !self.receivedFirstFrame {
+              self.triggerFallback("native_udp_handshake_timeout")
+            } else {
+              self.onTerminalError?([
+                "error": "原生 UDP 直连中断，请重新连接",
+                "code": "transport_disconnected",
+                "recoverable": true,
+              ])
+            }
+          case .disconnected:
             self.onTerminalError?([
-              "error": "原生 UDP 直连中断，请重新连接",
+              "error": "原生 UDP 直连已断开，请重新连接",
               "code": "transport_disconnected",
               "recoverable": true,
             ])
+          default:
+            break
           }
-        case .disconnected:
-          self.onTerminalError?([
-            "error": "原生 UDP 直连已断开，请重新连接",
-            "code": "transport_disconnected",
-            "recoverable": true,
-          ])
-        default:
-          break
         }
       }
-    }
 
-    session.onVideoFrame = { [weak self, weak session] meta, data in
-      self?.enqueueDecodeFrame(meta: meta, data: data, session: session)
-    }
+      session.onVideoFrame = { [weak self, weak session] meta, data in
+        self?.enqueueDecodeFrame(meta: meta, data: data, session: session)
+      }
 
-    session.onCursorEvent = { [weak self] seq, x, y, _ in
-      self?.queue.async { [weak self] in
-        guard let self, !self.closed, seq > self.lastCursorSeq else { return }
-        self.lastCursorSeq = seq
-        if self.publishedControl == true,
-           ProcessInfo.processInfo.systemUptime - self.lastLocalMoveAt < 0.25 {
-          return
+      session.onCursorEvent = { [weak self] seq, x, y, _ in
+        self?.queue.async { [weak self] in
+          guard let self, !self.closed, seq > self.lastCursorSeq else { return }
+          self.lastCursorSeq = seq
+          if self.publishedControl == true,
+             ProcessInfo.processInfo.systemUptime - self.lastLocalMoveAt < 0.25 {
+            return
+          }
+          self.onCursor?(["t": "cursor", "x": x, "y": y, "i": Int(seq)])
         }
-        self.onCursor?(["t": "cursor", "x": x, "y": y, "i": Int(seq)])
       }
-    }
 
-    session.onControlMessage = { [weak self] data in
-      guard let self, let msg = DesktopMediaIPC.message(data) else { return }
-      if msg["t"] as? String == "shape" {
-        self.onCursor?(msg)
+      session.onControlMessage = { [weak self, weak session] data in
+        guard let msg = DesktopMediaIPC.message(data), msg["t"] as? String == "shape" else { return }
+        self?.queue.async { [weak self, weak session] in
+          guard let self, let session, !self.closed, self.transport === session else { return }
+          self.onCursor?(msg)
+        }
       }
-    }
 
-    session.onAudioPacket = { [weak self] isMic, data in
-      guard let self, !isMic else { return }
-      self.onAudioPacket?(data)
+      session.onAudioPacket = { [weak self] isMic, data in
+        guard let self, !isMic else { return }
+        self.onAudioPacket?(data)
+      }
+    }) else {
+      triggerFallback("udp_socket_create_failed")
+      return
     }
 
     guard let answerJson = session.receiverConnectOffer(json: offerJson) else {

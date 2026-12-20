@@ -15,6 +15,46 @@ namespace linkshell {
 
 namespace {
 
+std::string UpperAscii(std::string s) {
+  for (char& c : s) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+  return s;
+}
+
+std::vector<webrtc::RtpCodecCapability> OrderFusionCodecs(
+    const std::string& wanted,
+    const std::vector<webrtc::RtpCodecCapability>& caps,
+    bool* out_found) {
+  std::string target = (wanted == "hevc") ? "H265" : "H264";
+  bool found = false;
+  auto rank = [&](const webrtc::RtpCodecCapability& c) -> int {
+    std::string u = UpperAscii(c.name);
+    if (u == "RTX" || u == "RED" || u == "ULPFEC" || u == "FLEXFEC-03") return 9;
+    if (u == target) {
+      found = true;
+      auto it = c.parameters.find("profile-level-id");
+      if (it != c.parameters.end() && it->second.rfind("64", 0) == 0) return 0;
+      if (it != c.parameters.end() && it->second.rfind("4d", 0) == 0) return 1;
+      return 2;
+    }
+    if (u == "H264") {
+      auto it = c.parameters.find("profile-level-id");
+      if (it != c.parameters.end() && it->second.rfind("64", 0) == 0) return 3;
+      if (it != c.parameters.end() && it->second.rfind("4d", 0) == 0) return 4;
+      return 5;
+    }
+    return 6;
+  };
+  std::vector<std::pair<int, size_t>> indices;
+  indices.reserve(caps.size());
+  for (size_t i = 0; i < caps.size(); ++i) indices.push_back({rank(caps[i]), i});
+  std::stable_sort(indices.begin(), indices.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  std::vector<webrtc::RtpCodecCapability> out;
+  out.reserve(caps.size());
+  for (const auto& [r, i] : indices) out.push_back(caps[i]);
+  if (out_found) *out_found = found;
+  return out;
+}
+
 std::string PcStateName(webrtc::PeerConnectionInterface::PeerConnectionState s) {
   switch (s) {
     case webrtc::PeerConnectionInterface::PeerConnectionState::kNew: return "new";
@@ -59,25 +99,39 @@ class FusionSetRemoteAdapter : public webrtc::SetRemoteDescriptionObserverInterf
 
 class FusionSession::PcObserver : public webrtc::PeerConnectionObserver {
  public:
-  explicit PcObserver(FusionSession* owner) : owner_(owner) {}
+  PcObserver(FusionSession* owner, std::shared_ptr<FusionSession::Lifetime> life)
+      : owner_(owner), life_(std::move(life)) {}
   void OnSignalingChange(webrtc::PeerConnectionInterface::SignalingState) override {}
   void OnDataChannel(webrtc::scoped_refptr<webrtc::DataChannelInterface>) override {}
   void OnIceGatheringChange(webrtc::PeerConnectionInterface::IceGatheringState) override {}
-  void OnIceCandidate(const webrtc::IceCandidate* c) override { owner_->OnIceCandidate(c); }
+  void OnIceCandidate(const webrtc::IceCandidate* c) override {
+    std::lock_guard<std::mutex> lk(life_->mu);
+    if (!life_->alive) return;
+    owner_->OnIceCandidate(c);
+  }
   void OnConnectionChange(webrtc::PeerConnectionInterface::PeerConnectionState s) override {
+    std::lock_guard<std::mutex> lk(life_->mu);
+    if (!life_->alive) return;
     owner_->OnConnectionState(s);
   }
  private:
   FusionSession* owner_;
+  std::shared_ptr<FusionSession::Lifetime> life_;
 };
 
 class FusionSession::DcObserver : public webrtc::DataChannelObserver {
  public:
-  DcObserver(FusionSession* owner, std::string label) : owner_(owner), label_(std::move(label)) {}
+  DcObserver(FusionSession* owner, std::shared_ptr<FusionSession::Lifetime> life, std::string label)
+      : owner_(owner), life_(std::move(life)), label_(std::move(label)) {}
   void OnStateChange() override {}
-  void OnMessage(const webrtc::DataBuffer& buf) override { owner_->OnDataChannelMessage(label_, buf); }
+  void OnMessage(const webrtc::DataBuffer& buf) override {
+    std::lock_guard<std::mutex> lk(life_->mu);
+    if (!life_->alive) return;
+    owner_->OnDataChannelMessage(label_, buf);
+  }
  private:
   FusionSession* owner_;
+  std::shared_ptr<FusionSession::Lifetime> life_;
   std::string label_;
 };
 
@@ -128,7 +182,7 @@ bool FusionSession::Open(const json& request) {
     }
   }
 
-  pc_observer_ = std::make_unique<PcObserver>(this);
+  pc_observer_ = std::make_shared<PcObserver>(this, life_);
   webrtc::PeerConnectionDependencies deps(pc_observer_.get());
   auto pc_or = factory_->CreatePeerConnectionOrError(config, std::move(deps));
   if (!pc_or.ok()) {
@@ -150,7 +204,7 @@ bool FusionSession::Open(const json& request) {
     auto dc_or = pc_->CreateDataChannelOrError(sp.label, &dci);
     if (!dc_or.ok()) continue;
     auto dc = dc_or.MoveValue();
-    auto obs = std::make_unique<DcObserver>(this, sp.label);
+    auto obs = std::make_shared<DcObserver>(this, life_, sp.label);
     dc->RegisterObserver(obs.get());
     if (std::string(sp.label) == "cursor") ch_cursor_ = dc;
     else if (std::string(sp.label) == "shape") ch_shape_ = dc;
@@ -164,10 +218,30 @@ bool FusionSession::Open(const json& request) {
 }
 
 void FusionSession::OpenStream(const json& msg) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (closed_.load() || !pc_) return;
   std::string key = msg.value("key", std::string{});
-  if (key.empty() || streams_.count(key)) return;
+  if (key.empty()) return;
+
+  std::shared_ptr<PcObserver> keep_obs;
+  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;
+  webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> reused_tx;
+  std::string wanted_codec;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (closed_.load() || !pc_ || streams_.count(key)) return;
+    keep_obs = pc_observer_;
+    pc = pc_;
+    wanted_codec = wanted_codec_;
+    if (!spare_.empty()) {
+      reused_tx = spare_.back();
+      spare_.pop_back();
+    }
+  }
+
+  auto return_spare = [&]() {
+    if (!reused_tx) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!closed_.load()) spare_.push_back(reused_tx);
+  };
 
   std::string kind = msg.value("kind", std::string("window"));
   int width = std::clamp(msg.value("width", 1920), 64, 3840);
@@ -204,15 +278,15 @@ void FusionSession::OpenStream(const json& msg) {
     started = source->StartWindow(hwnd, width, height, fps, &err);
   }
   if (!started) {
+    return_spare();
     ipc_->Emit({{"t", "fusion.error"}, {"id", session_id_}, {"key", key}, {"message", err.empty() ? "capture failed" : err}});
     return;
   }
 
   auto track = factory_->CreateVideoTrack(source, "fusion-" + key);
   webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> tx;
-  if (!spare_.empty()) {
-    tx = spare_.back();
-    spare_.pop_back();
+  if (reused_tx) {
+    tx = reused_tx;
     tx->sender()->SetTrack(track.get());
     tx->SetDirectionWithError(webrtc::RtpTransceiverDirection::kSendOnly);
   } else {
@@ -224,7 +298,7 @@ void FusionSession::OpenStream(const json& msg) {
     enc.max_framerate = static_cast<double>(fps);
     enc.network_priority = webrtc::Priority::kHigh;
     init.send_encodings.push_back(enc);
-    auto tx_or = pc_->AddTransceiver(track, init);
+    auto tx_or = pc->AddTransceiver(track, init);
     if (!tx_or.ok()) {
       source->Stop();
       ipc_->Emit({{"t", "fusion.error"}, {"id", session_id_}, {"key", key}, {"message", tx_or.error().message()}});
@@ -232,6 +306,13 @@ void FusionSession::OpenStream(const json& msg) {
     }
     tx = tx_or.MoveValue();
   }
+
+  // Honor session codec preference (HEVC when requested and available, else H.264 High -> Main -> Baseline).
+  auto caps = factory_->GetRtpSenderCapabilities(webrtc::MediaType::VIDEO).codecs;
+  bool codec_found = false;
+  auto ordered = OrderFusionCodecs(wanted_codec, caps, &codec_found);
+  if (!codec_found) ipc_->Log("[fusion] " + wanted_codec + " unavailable; offering H264");
+  tx->SetCodecPreferences(ordered);
 
   auto params = tx->sender()->GetParameters();
   params.degradation_preference = webrtc::DegradationPreference::MAINTAIN_FRAMERATE;
@@ -241,32 +322,64 @@ void FusionSession::OpenStream(const json& msg) {
   }
   tx->sender()->SetParameters(params);
 
-  streams_[key] = StreamEntry{key, tx, source, bitrate, fps};
-  WantOffer();
+  bool abort_stream = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (closed_.load() || !pc_ || streams_.count(key)) {
+      abort_stream = true;
+    } else {
+      streams_[key] = StreamEntry{key, tx, source, bitrate, fps};
+      WantOffer();
+    }
+  }
+  if (abort_stream) {
+    source->Stop();
+    tx->sender()->SetTrack(nullptr);
+    tx->SetDirectionWithError(webrtc::RtpTransceiverDirection::kInactive);
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!closed_.load()) spare_.push_back(tx);
+  }
 }
 
 void FusionSession::UpdateLayout(const json& msg) {
-  std::lock_guard<std::mutex> lock(mu_);
-  std::string key = msg.value("key", std::string{});
-  auto it = streams_.find(key);
-  if (it == streams_.end() || !it->second.source) return;
+  webrtc::scoped_refptr<ScreenVideoTrackSource> src;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::string key = msg.value("key", std::string{});
+    auto it = streams_.find(key);
+    if (it == streams_.end() || !it->second.source) return;
+    src = it->second.source;
+  }
   if (msg.contains("layout") && !msg["layout"].is_null()) {
-    it->second.source->SetFusionLayout(msg["layout"].dump());
+    src->SetFusionLayout(msg["layout"].dump());
   }
 }
 
 void FusionSession::CloseStream(const std::string& key) {
-  std::lock_guard<std::mutex> lock(mu_);
-  auto it = streams_.find(key);
-  if (it == streams_.end()) return;
-  if (it->second.source) it->second.source->Stop();
-  if (it->second.transceiver) {
-    it->second.transceiver->sender()->SetTrack(nullptr);
-    it->second.transceiver->SetDirectionWithError(webrtc::RtpTransceiverDirection::kInactive);
-    spare_.push_back(it->second.transceiver);
+  std::shared_ptr<PcObserver> keep_obs;
+  webrtc::scoped_refptr<ScreenVideoTrackSource> src;
+  webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> tx;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = streams_.find(key);
+    if (it == streams_.end()) return;
+    keep_obs = pc_observer_;
+    src = std::move(it->second.source);
+    tx = std::move(it->second.transceiver);
+    streams_.erase(it);
   }
-  streams_.erase(it);
-  WantOffer();
+  if (src) src->Stop();
+  if (tx) {
+    tx->sender()->SetTrack(nullptr);
+    tx->SetDirectionWithError(webrtc::RtpTransceiverDirection::kInactive);
+  }
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!closed_.load()) {
+      if (tx) spare_.push_back(std::move(tx));
+      WantOffer();
+    }
+  }
 }
 
 void FusionSession::WantOffer() {
@@ -300,43 +413,56 @@ void FusionSession::NegotiateLoop() {
 }
 
 void FusionSession::DoOffer() {
+  std::shared_ptr<PcObserver> keep_obs;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (closed_.load() || !pc_) return;
+    keep_obs = pc_observer_;
     pc = pc_;
   }
   webrtc::PeerConnectionInterface::RTCOfferAnswerOptions opts;
   auto life = life_;
   auto obs = webrtc::make_ref_counted<FusionOfferAdapter>(
-      [this, life](webrtc::SessionDescriptionInterface* desc) {
+      [this, life, keep_obs](webrtc::SessionDescriptionInterface* desc) {
+        std::shared_ptr<PcObserver> local_obs = keep_obs;
         webrtc::scoped_refptr<webrtc::PeerConnectionInterface> local_pc;
         {
           std::lock_guard<std::mutex> lk(life->mu);
           if (!life->alive || closed_.load() || !desc) { delete desc; return; }
           std::lock_guard<std::mutex> lock(mu_);
+          if (pc_observer_) local_obs = pc_observer_;
           local_pc = pc_;
         }
         if (!local_pc) { delete desc; return; }
         std::string sdp;
         desc->ToString(&sdp);
-        auto set_obs = webrtc::make_ref_counted<FusionSetLocalAdapter>([this, life, sdp](webrtc::RTCError err) {
+        auto set_obs = webrtc::make_ref_counted<FusionSetLocalAdapter>([this, life, local_obs, sdp](webrtc::RTCError err) {
           std::lock_guard<std::mutex> lk2(life->mu);
           if (!life->alive || closed_.load()) return;
           if (!err.ok()) {
-            std::lock_guard<std::mutex> lock(mu_);
-            negotiating_ = false;
+            {
+              std::lock_guard<std::mutex> lock(mu_);
+              negotiating_ = false;
+            }
             ipc_->Log(std::string("[fusion] SetLocalDescription failed: ") + err.message());
             return;
           }
           // Emit mid mapping strictly before offer so the receiver maps incoming tracks immediately.
-          json stream_map = json::array();
+          // Copy transceiver refs under mu_ and query mid() outside mu_ to avoid signaling lock inversion.
+          std::vector<std::pair<std::string, webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>>> snapshot;
           {
             std::lock_guard<std::mutex> lock(mu_);
+            snapshot.reserve(streams_.size());
             for (const auto& [k, entry] : streams_) {
-              if (entry.transceiver && entry.transceiver->mid().has_value()) {
-                stream_map.push_back({{"k", k}, {"mid", *entry.transceiver->mid()}});
-              }
+              if (entry.transceiver) snapshot.emplace_back(k, entry.transceiver);
+            }
+          }
+          json stream_map = json::array();
+          for (const auto& [k, tx] : snapshot) {
+            auto mid = tx->mid();
+            if (mid.has_value()) {
+              stream_map.push_back({{"k", k}, {"mid", *mid}});
             }
           }
           ipc_->Emit({{"t", "fusion.streams"}, {"id", session_id_}, {"streams", stream_map}});
@@ -344,43 +470,51 @@ void FusionSession::DoOffer() {
         });
         local_pc->SetLocalDescription(std::unique_ptr<webrtc::SessionDescriptionInterface>(desc), set_obs);
       },
-      [this, life](const std::string& err) {
+      [this, life, keep_obs](const std::string& err) {
         std::lock_guard<std::mutex> lk(life->mu);
         if (!life->alive || closed_.load()) return;
-        std::lock_guard<std::mutex> lock(mu_);
-        negotiating_ = false;
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          negotiating_ = false;
+        }
         ipc_->Log("[fusion] CreateOffer failed: " + err);
       });
   pc->CreateOffer(obs.get(), opts);
 }
 
 void FusionSession::HandleAnswer(const std::string& sdp) {
+  std::shared_ptr<PcObserver> keep_obs;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (closed_.load() || !pc_) return;
+    keep_obs = pc_observer_;
     pc = pc_;
   }
   webrtc::SdpParseError err;
   auto desc = webrtc::CreateSessionDescription(webrtc::SdpType::kAnswer, sdp, &err);
   if (!desc) return;
   auto life = life_;
-  auto obs = webrtc::make_ref_counted<FusionSetRemoteAdapter>([this, life](webrtc::RTCError e) {
+  auto obs = webrtc::make_ref_counted<FusionSetRemoteAdapter>([this, life, keep_obs](webrtc::RTCError e) {
     std::lock_guard<std::mutex> lk(life->mu);
     if (!life->alive || closed_.load()) return;
-    std::lock_guard<std::mutex> lock(mu_);
-    negotiating_ = false;
-    offer_deadline_ms_ = 0;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      negotiating_ = false;
+      offer_deadline_ms_ = 0;
+    }
     if (!e.ok()) ipc_->Log(std::string("[fusion] SetRemoteDescription failed: ") + e.message());
   });
   pc->SetRemoteDescription(std::move(desc), obs);
 }
 
 void FusionSession::HandleIce(const json& msg) {
+  std::shared_ptr<PcObserver> keep_obs;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (closed_.load() || !pc_) return;
+    keep_obs = pc_observer_;
     pc = pc_;
   }
   std::string cand = msg.value("candidate", std::string{});
@@ -389,22 +523,36 @@ void FusionSession::HandleIce(const json& msg) {
   int mline = msg.contains("sdpMLineIndex") && msg["sdpMLineIndex"].is_number_integer() ? msg["sdpMLineIndex"].get<int>() : 0;
   webrtc::SdpParseError err;
   auto ice = webrtc::IceCandidate::Create(mid, mline, cand, &err);
-  if (ice) pc->AddIceCandidate(std::move(ice), [](webrtc::RTCError) {});
+  if (ice) pc->AddIceCandidate(std::move(ice), [keep_obs](webrtc::RTCError) {});
 }
 
 void FusionSession::SendShape(const json& shape) {
-  if (closed_.load() || !ch_shape_ || ch_shape_->state() != webrtc::DataChannelInterface::kOpen) return;
-  if (ch_shape_->buffered_amount() > 262'144) return;
+  webrtc::scoped_refptr<webrtc::DataChannelInterface> ch;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (closed_.load()) return;
+    ch = ch_shape_;
+  }
+  if (!ch || ch->state() != webrtc::DataChannelInterface::kOpen) return;
+  if (ch->buffered_amount() > 262'144) return;
   json msg = shape;
   msg["t"] = "shape";
-  ch_shape_->Send(webrtc::DataBuffer(msg.dump()));
+  ch->Send(webrtc::DataBuffer(msg.dump()));
 }
 
 void FusionSession::SendCursor(double x, double y) {
-  if (closed_.load() || !ch_cursor_ || ch_cursor_->state() != webrtc::DataChannelInterface::kOpen) return;
-  if (ch_cursor_->buffered_amount() > 16384) return;
-  json msg = {{"t", "cursor"}, {"x", x}, {"y", y}, {"i", ++cursor_seq_}};
-  ch_cursor_->Send(webrtc::DataBuffer(msg.dump()));
+  webrtc::scoped_refptr<webrtc::DataChannelInterface> ch;
+  int seq = 0;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (closed_.load()) return;
+    ch = ch_cursor_;
+    seq = ++cursor_seq_;
+  }
+  if (!ch || ch->state() != webrtc::DataChannelInterface::kOpen) return;
+  if (ch->buffered_amount() > 16384) return;
+  json msg = {{"t", "cursor"}, {"x", x}, {"y", y}, {"i", seq}};
+  ch->Send(webrtc::DataBuffer(msg.dump()));
 }
 
 void FusionSession::OnIceCandidate(const webrtc::IceCandidate* c) {
@@ -425,9 +573,16 @@ void FusionSession::OnConnectionState(webrtc::PeerConnectionInterface::PeerConne
   bool is_conn = (state == webrtc::PeerConnectionInterface::PeerConnectionState::kConnected);
   connected_.store(is_conn);
   if (is_conn) {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (auto& [k, entry] : streams_) {
-      if (entry.source) entry.source->ResendLatest();
+    std::vector<webrtc::scoped_refptr<ScreenVideoTrackSource>> sources;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      sources.reserve(streams_.size());
+      for (auto& [k, entry] : streams_) {
+        if (entry.source) sources.push_back(entry.source);
+      }
+    }
+    for (auto& src : sources) {
+      src->ResendLatest();
     }
   }
   ipc_->Emit({{"t", "fusion.state"}, {"id", session_id_}, {"connection", PcStateName(state)}});
@@ -454,11 +609,13 @@ void FusionSession::Close() {
   cleaned_up_ = true;
 
   if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) worker_.join();
+  std::shared_ptr<PcObserver> keep_obs;
   std::vector<webrtc::scoped_refptr<ScreenVideoTrackSource>> sources;
   std::vector<webrtc::scoped_refptr<webrtc::DataChannelInterface>> channels;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;
   {
     std::lock_guard<std::mutex> lock(mu_);
+    keep_obs = pc_observer_;
     for (auto& [k, entry] : streams_) {
       if (entry.source) sources.push_back(entry.source);
     }
@@ -492,6 +649,7 @@ void FusionSession::Close() {
   }
   dc_observers_.clear();
   pc_observer_.reset();
+  keep_obs.reset();
 }
 
 }  // namespace linkshell

@@ -35,7 +35,8 @@ export type SystemConfirmAction =
   | { kind: "logout" }
   | { kind: "remove-password" }
   | { kind: "upgrade" }
-  | { kind: "revoke-device"; deviceId: string; deviceName: string };
+  | { kind: "revoke-device"; deviceId: string; deviceName: string }
+  | { kind: "set-host-mode"; mode: "app" | "service" };
 
 function isSameGateway(a: string, b: string): boolean {
   const normalize = (url: string) =>

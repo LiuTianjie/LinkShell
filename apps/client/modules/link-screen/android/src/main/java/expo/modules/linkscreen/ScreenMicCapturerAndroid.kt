@@ -3,6 +3,9 @@ package expo.modules.linkscreen
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -18,7 +21,10 @@ import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 import kotlin.math.sqrt
 
@@ -32,6 +38,7 @@ internal class ScreenMicCapturerAndroid(
   private val onPacket: (ByteArray) -> Unit,
   private val onLevel: (Double) -> Unit,
   private val onPermissionDenied: () -> Unit,
+  private val onCaptureError: () -> Unit = {},
 ) {
   companion object {
     private const val SAMPLE_RATE = ScreenAudioSpec.SAMPLE_RATE
@@ -41,6 +48,8 @@ internal class ScreenMicCapturerAndroid(
     private const val VAD_THRESHOLD = 0.005
     private const val VAD_HANGOVER_MS = 400L
     private const val MAX_CONSECUTIVE_EMPTY_OPUS_OUTPUTS = 10
+    private const val MAX_CONSECUTIVE_READ_ERRORS = 25
+    private const val MAX_OPUS_RECREATIONS = 2
   }
 
   private sealed class OpusEncodeResult {
@@ -51,10 +60,34 @@ internal class ScreenMicCapturerAndroid(
 
   private val running = AtomicBoolean(false)
   private val transmitting = AtomicBoolean(false)
+  private val generation = AtomicLong(0L)
   @Volatile private var handsfree = true
+  @Volatile private var workerThread: Thread? = null
 
-  private var thread: Thread? = null
+  private val recordLock = Any()
+  private var activeRecord: AudioRecord? = null
+
+  private val audioStateLock = Any()
+  private var audioModeConfigured = false
   private var previousAudioMode: Int? = null
+  private var previousSpeakerphoneOn: Boolean? = null
+  private var startedBluetoothSco = false
+  private var setCommunicationDevice = false
+  private var audioFocusRequest: Any? = null
+  private var legacyAudioFocusGranted = false
+
+  // Single-threaded capture executor serializes AudioRecord stop/release and start so `stop()`
+  // never blocks the signaling/input thread with Thread.join().
+  private val captureExecutor = Executors.newSingleThreadExecutor { runnable ->
+    Thread({
+      workerThread = Thread.currentThread()
+      runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+      runnable.run()
+    }, "LinkShellMicCapture").apply {
+      isDaemon = true
+    }
+  }
+
   @Volatile private var seq = 0
   @Volatile private var timestampMs = 0L
 
@@ -74,7 +107,7 @@ internal class ScreenMicCapturerAndroid(
   }
 
   private fun startIfNeeded() {
-    if (running.get()) return
+    if (running.get() || captureExecutor.isShutdown) return
     val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
       PackageManager.PERMISSION_GRANTED
     if (!granted) {
@@ -83,79 +116,260 @@ internal class ScreenMicCapturerAndroid(
       return
     }
     if (!running.compareAndSet(false, true)) return
-
-    val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    if (audioManager != null) {
-      runCatching {
-        if (previousAudioMode == null) previousAudioMode = audioManager.mode
-        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+    val myGen = generation.incrementAndGet()
+    try {
+      captureExecutor.execute {
+        captureLoop(myGen)
       }
+    } catch (_: RejectedExecutionException) {
+      running.compareAndSet(true, false)
     }
-
-    val worker = Thread({
-      runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
-      captureLoop()
-    }, "LinkShellMicCapture")
-    thread = worker
-    worker.start()
   }
 
+  /** Non-blocking stop: signals the capture loop and unblocks AudioRecord.read() immediately. */
   fun stop() {
     transmitting.set(false)
-    if (!running.compareAndSet(true, false)) {
-      restoreAudioMode()
-      return
+    generation.incrementAndGet()
+    val wasRunning = running.getAndSet(false)
+    synchronized(recordLock) {
+      runCatching { activeRecord?.stop() }
     }
-    val worker = thread
-    thread = null
+    val worker = workerThread
     if (worker != null && worker !== Thread.currentThread()) {
-      runCatching { worker.join(500L) }
+      runCatching { worker.interrupt() }
     }
-    restoreAudioMode()
+    if (!wasRunning && !captureExecutor.isShutdown) {
+      runCatching {
+        captureExecutor.execute {
+          if (!running.get()) {
+            restoreCommunicationAudio()
+          }
+        }
+      }
+    }
     onLevel(0.0)
   }
 
-  private fun restoreAudioMode() {
-    val prev = previousAudioMode ?: return
-    previousAudioMode = null
-    val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-    runCatching { audioManager.mode = prev }
+  /** Stops capture and tears down the background worker executor when the connection closes. */
+  fun release() {
+    stop()
+    runCatching {
+      captureExecutor.execute {
+        restoreCommunicationAudio()
+      }
+    }
+    runCatching { captureExecutor.shutdown() }
   }
 
-  private fun captureLoop() {
-    val minBuf = AudioRecord.getMinBufferSize(
-      SAMPLE_RATE,
-      AudioFormat.CHANNEL_IN_MONO,
-      AudioFormat.ENCODING_PCM_16BIT,
-    )
-    if (minBuf <= 0) {
-      running.set(false)
-      return
+  private fun configureCommunicationAudio() {
+    synchronized(audioStateLock) {
+      val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+      if (!audioModeConfigured) {
+        runCatching {
+          previousAudioMode = audioManager.mode
+          audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+          audioModeConfigured = true
+        }
+      }
+      requestCommunicationAudioFocusLocked(audioManager)
+      routeCommunicationOutputLocked(audioManager)
     }
-    val bufferSize = maxOf(minBuf, FRAME_BYTES * 4)
-    val record = runCatching {
-      AudioRecord(
-        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-        SAMPLE_RATE,
-        AudioFormat.CHANNEL_IN_MONO,
-        AudioFormat.ENCODING_PCM_16BIT,
-        bufferSize,
-      )
-    }.getOrNull()
-    if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
-      runCatching { record?.release() }
-      running.set(false)
+  }
+
+  private fun requestCommunicationAudioFocusLocked(audioManager: AudioManager) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      if (audioFocusRequest != null) return
+      runCatching {
+        val attrs = AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+          .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+          .build()
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+          .setAudioAttributes(attrs)
+          .setWillPauseWhenDucked(false)
+          .build()
+        audioManager.requestAudioFocus(req)
+        audioFocusRequest = req
+      }
+    } else if (!legacyAudioFocusGranted) {
+      runCatching {
+        @Suppress("DEPRECATION")
+        val granted = audioManager.requestAudioFocus(
+          null,
+          AudioManager.STREAM_VOICE_CALL,
+          AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+        ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        legacyAudioFocusGranted = granted
+      }
+    }
+  }
+
+  private fun routeCommunicationOutputLocked(audioManager: AudioManager) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      runCatching {
+        val devices = audioManager.availableCommunicationDevices
+        // Prefer external headset / Bluetooth over speaker, and speaker over earpiece so remote
+        // screen audio never collapses into the tiny phone earpiece when mic turns on.
+        val preferredOrder = intArrayOf(
+          AudioDeviceInfo.TYPE_BLE_HEADSET,
+          AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+          AudioDeviceInfo.TYPE_WIRED_HEADSET,
+          AudioDeviceInfo.TYPE_USB_HEADSET,
+          AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+          AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+        )
+        var chosen: AudioDeviceInfo? = null
+        for (targetType in preferredOrder) {
+          val match = devices.firstOrNull { it.type == targetType }
+          if (match != null) {
+            chosen = match
+            break
+          }
+        }
+        if (chosen != null) {
+          audioManager.setCommunicationDevice(chosen)
+          setCommunicationDevice = true
+        }
+      }
       return
     }
 
+    runCatching {
+      if (previousSpeakerphoneOn == null) {
+        @Suppress("DEPRECATION")
+        previousSpeakerphoneOn = audioManager.isSpeakerphoneOn
+      }
+      val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+      val hasBtSco = outputs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+      val hasExternalHeadset = outputs.any { dev ->
+        dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+          dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+          dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+          dev.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+          (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && dev.type == AudioDeviceInfo.TYPE_USB_HEADSET) ||
+          (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dev.type == AudioDeviceInfo.TYPE_HEARING_AID)
+      }
+      @Suppress("DEPRECATION")
+      if (hasBtSco) {
+        audioManager.startBluetoothSco()
+        audioManager.isBluetoothScoOn = true
+        audioManager.isSpeakerphoneOn = false
+        startedBluetoothSco = true
+      } else if (hasExternalHeadset) {
+        audioManager.isSpeakerphoneOn = false
+      } else {
+        audioManager.isSpeakerphoneOn = true
+      }
+    }
+  }
+
+  private fun restoreCommunicationAudio() {
+    synchronized(audioStateLock) {
+      val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+      if (audioManager != null) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && setCommunicationDevice) {
+          runCatching { audioManager.clearCommunicationDevice() }
+        }
+        setCommunicationDevice = false
+
+        if (startedBluetoothSco) {
+          @Suppress("DEPRECATION")
+          runCatching {
+            audioManager.isBluetoothScoOn = false
+            audioManager.stopBluetoothSco()
+          }
+          startedBluetoothSco = false
+        }
+        previousSpeakerphoneOn?.let { prevSpeaker ->
+          @Suppress("DEPRECATION")
+          runCatching { audioManager.isSpeakerphoneOn = prevSpeaker }
+          previousSpeakerphoneOn = null
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          (audioFocusRequest as? AudioFocusRequest)?.let { req ->
+            runCatching { audioManager.abandonAudioFocusRequest(req) }
+          }
+          audioFocusRequest = null
+        } else if (legacyAudioFocusGranted) {
+          @Suppress("DEPRECATION")
+          runCatching { audioManager.abandonAudioFocus(null) }
+          legacyAudioFocusGranted = false
+        }
+        if (audioModeConfigured) {
+          val prev = previousAudioMode
+          previousAudioMode = null
+          audioModeConfigured = false
+          if (prev != null) {
+            runCatching { audioManager.mode = prev }
+          }
+        }
+      } else {
+        setCommunicationDevice = false
+        startedBluetoothSco = false
+        previousSpeakerphoneOn = null
+        audioFocusRequest = null
+        legacyAudioFocusGranted = false
+        previousAudioMode = null
+        audioModeConfigured = false
+      }
+    }
+  }
+
+  private fun isCurrentSession(myGen: Long): Boolean =
+    running.get() && generation.get() == myGen
+
+  private fun captureLoop(myGen: Long) {
+    // Clear any stale interrupt flag left by a previous stop().
+    Thread.interrupted()
+    if (!isCurrentSession(myGen)) {
+      if (!running.get()) restoreCommunicationAudio()
+      return
+    }
+
+    var record: AudioRecord? = null
     var aec: AcousticEchoCanceler? = null
     var ns: NoiseSuppressor? = null
     var agc: AutomaticGainControl? = null
     var opusEncoder: MediaCodec? = null
     var opusFailed = false
+    var opusRecreations = 0
+    var fatalCaptureError = false
 
     try {
-      val sessionId = record.audioSessionId
+      configureCommunicationAudio()
+      if (!isCurrentSession(myGen)) return
+
+      val minBuf = AudioRecord.getMinBufferSize(
+        SAMPLE_RATE,
+        AudioFormat.CHANNEL_IN_MONO,
+        AudioFormat.ENCODING_PCM_16BIT,
+      )
+      if (minBuf <= 0) {
+        fatalCaptureError = true
+        return
+      }
+      val bufferSize = maxOf(minBuf, FRAME_BYTES * 4)
+      val created = runCatching {
+        AudioRecord(
+          MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+          SAMPLE_RATE,
+          AudioFormat.CHANNEL_IN_MONO,
+          AudioFormat.ENCODING_PCM_16BIT,
+          bufferSize,
+        )
+      }.getOrNull()
+      if (created == null || created.state != AudioRecord.STATE_INITIALIZED) {
+        runCatching { created?.release() }
+        fatalCaptureError = true
+        return
+      }
+      record = created
+      synchronized(recordLock) {
+        if (!isCurrentSession(myGen)) return
+        activeRecord = created
+      }
+
+      val sessionId = created.audioSessionId
       if (AcousticEchoCanceler.isAvailable()) {
         aec = runCatching { AcousticEchoCanceler.create(sessionId)?.apply { enabled = true } }.getOrNull()
       }
@@ -169,11 +383,20 @@ internal class ScreenMicCapturerAndroid(
       opusEncoder = createOpusEncoder()
       if (opusEncoder == null) opusFailed = true
 
-      record.startRecording()
+      val started = runCatching {
+        created.startRecording()
+        created.recordingState == AudioRecord.RECORDSTATE_RECORDING
+      }.getOrDefault(false)
+      if (!started) {
+        fatalCaptureError = true
+        return
+      }
+
       val pcmBytes = ByteArray(FRAME_BYTES)
       var vadHangoverUntil = 0L
       var lastLevelAt = 0L
       var consecutiveEmptyOpus = 0
+      var consecutiveReadErrors = 0
       var opusInputPtsMs = 0L
       // Preserve monotonic `seq` and `timestampMs` across capture restarts so the receiver never
       // drops a subsequent utterance as a late duplicate.
@@ -181,14 +404,37 @@ internal class ScreenMicCapturerAndroid(
         timestampMs += 20L
       }
 
-      while (running.get()) {
+      while (isCurrentSession(myGen)) {
         var offset = 0
-        while (offset < FRAME_BYTES && running.get()) {
-          val read = record.read(pcmBytes, offset, FRAME_BYTES - offset)
-          if (read <= 0) break
+        var readResult = 0
+        while (offset < FRAME_BYTES && isCurrentSession(myGen)) {
+          val read = created.read(pcmBytes, offset, FRAME_BYTES - offset)
+          if (read <= 0) {
+            readResult = read
+            break
+          }
           offset += read
+          consecutiveReadErrors = 0
         }
-        if (offset < FRAME_BYTES || !running.get()) continue
+        if (!isCurrentSession(myGen)) break
+        if (offset < FRAME_BYTES) {
+          val isHardError = readResult == AudioRecord.ERROR_DEAD_OBJECT ||
+            readResult == AudioRecord.ERROR_INVALID_OPERATION ||
+            readResult == AudioRecord.ERROR_BAD_VALUE
+          consecutiveReadErrors += 1
+          if (isHardError || consecutiveReadErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
+            fatalCaptureError = true
+            break
+          }
+          // Back off on transient zero/error reads so URGENT_AUDIO never busy-loops a CPU core.
+          val sleepMs = minOf(50L, 10L * consecutiveReadErrors)
+          try {
+            Thread.sleep(sleepMs)
+          } catch (_: InterruptedException) {
+            break
+          }
+          continue
+        }
         if (!transmitting.get()) continue
 
         val rms = computePcm16Rms(pcmBytes)
@@ -222,20 +468,34 @@ internal class ScreenMicCapturerAndroid(
             OpusEncodeResult.Priming -> {
               consecutiveEmptyOpus += 1
               if (consecutiveEmptyOpus > MAX_CONSECUTIVE_EMPTY_OPUS_OUTPUTS) {
-                opusFailed = true
                 runCatching { opusEncoder?.stop() }
                 runCatching { opusEncoder?.release() }
                 opusEncoder = null
+                if (opusRecreations < MAX_OPUS_RECREATIONS) {
+                  opusRecreations += 1
+                  consecutiveEmptyOpus = 0
+                  opusEncoder = createOpusEncoder()
+                  if (opusEncoder == null) opusFailed = true
+                } else {
+                  opusFailed = true
+                }
               } else {
                 // Initial MediaCodec lookahead / CODEC_CONFIG priming produces no audio payload yet.
                 sentOpus = true
               }
             }
             OpusEncodeResult.Failed -> {
-              opusFailed = true
               runCatching { opusEncoder?.stop() }
               runCatching { opusEncoder?.release() }
               opusEncoder = null
+              if (opusRecreations < MAX_OPUS_RECREATIONS) {
+                opusRecreations += 1
+                consecutiveEmptyOpus = 0
+                opusEncoder = createOpusEncoder()
+                if (opusEncoder == null) opusFailed = true
+              } else {
+                opusFailed = true
+              }
             }
           }
         }
@@ -243,22 +503,44 @@ internal class ScreenMicCapturerAndroid(
           emitPacket(ScreenAudioSpec.CODEC_PCM16_MONO, pcmBytes.copyOf())
         }
       }
+    } catch (_: Throwable) {
+      if (isCurrentSession(myGen)) {
+        fatalCaptureError = true
+      }
     } finally {
-      runCatching { record.stop() }
-      runCatching { record.release() }
+      synchronized(recordLock) {
+        if (activeRecord === record) {
+          activeRecord = null
+        }
+        runCatching { record?.stop() }
+      }
+      runCatching { record?.release() }
       runCatching { aec?.release() }
       runCatching { ns?.release() }
       runCatching { agc?.release() }
       runCatching { opusEncoder?.stop() }
       runCatching { opusEncoder?.release() }
-      running.set(false)
+
+      val stillActiveForThisGen = generation.get() == myGen
+      if (stillActiveForThisGen) {
+        running.set(false)
+        transmitting.set(false)
+      }
+      if (!running.get()) {
+        restoreCommunicationAudio()
+      }
+      onLevel(0.0)
+      if (fatalCaptureError && stillActiveForThisGen) {
+        onCaptureError()
+      }
     }
   }
 
   private fun createOpusEncoder(): MediaCodec? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-    return runCatching {
-      val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+    var codec: MediaCodec? = null
+    return try {
+      codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
       val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, SAMPLE_RATE, 1).apply {
         setInteger(MediaFormat.KEY_BIT_RATE, OPUS_BITRATE)
         setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, FRAME_BYTES * 2)
@@ -266,7 +548,10 @@ internal class ScreenMicCapturerAndroid(
       codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
       codec.start()
       codec
-    }.getOrNull()
+    } catch (_: Throwable) {
+      runCatching { codec?.release() }
+      null
+    }
   }
 
   private fun encodeOpusFrame(codec: MediaCodec, pcmBytes: ByteArray, ptsMs: Long): OpusEncodeResult {
@@ -274,6 +559,7 @@ internal class ScreenMicCapturerAndroid(
       val inIdx = codec.dequeueInputBuffer(5_000L)
       if (inIdx >= 0) {
         val inBuf = codec.getInputBuffer(inIdx) ?: return OpusEncodeResult.Failed
+        if (inBuf.capacity() < pcmBytes.size) return OpusEncodeResult.Failed
         inBuf.clear()
         inBuf.put(pcmBytes)
         codec.queueInputBuffer(inIdx, 0, pcmBytes.size, ptsMs * 1000L, 0)

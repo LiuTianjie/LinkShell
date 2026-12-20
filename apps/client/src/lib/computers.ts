@@ -7,6 +7,8 @@ import { RELAY_PATH, RelayClient, type MachineEntry, type MachineInfo, type Publ
 import { useAccount } from "./account";
 import { deviceIdentity } from "./identity";
 import { DEFAULT_HOST_URL } from "./settings";
+import { clearAttachmentImageCaches } from "./image-cache";
+import { outboxStorage } from "./outbox-db";
 import { snapshotStorage } from "./snapshot-db";
 import { createSocket } from "./socket";
 import {
@@ -147,6 +149,19 @@ export function relayKey(gateway: string, machineId: string): string {
   return `${gateway}#${machineId}`;
 }
 
+/** Keychain storage key for a computer's access-password unlock token. */
+export function accessTokenSecretKey(computerKey: string): string {
+  return `linkshell.access.${computerKey.replace(/[^A-Za-z0-9._-]/g, "_")}`;
+}
+
+/** Best-effort removal of a computer's cached access-password unlock token from Keychain. */
+export function clearComputerAccessToken(computerKey: string): void {
+  if (!computerKey || computerKey === "none") return;
+  void import("./secure")
+    .then(({ deleteSecret }) => deleteSecret(accessTokenSecretKey(computerKey)))
+    .catch(() => {});
+}
+
 function normalizeGateway(url: string): string {
   return url.trim().replace(/\/+$/, "").replace(/^http/, "ws");
 }
@@ -227,6 +242,7 @@ export function dropRelayIfUnused(gateway: string): void {
   const used =
     saved.relay.some((entry) => entry.gateway === url) ||
     saved.direct.some((entry) => entry.fallbackGateway === url || (entry.machine && normalizeGateway(entry.url) === url)) ||
+    // A LAN fast-path still saved keeps its relay (the intended fast path); a cleared or replaced one doesn't.
     Object.values(saved.lanUrls ?? {}).some((entry) => normalizeGateway(typeof entry === "string" ? entry : entry.url) === url) ||
     (url === normalizeGateway(DEFAULT_GATEWAY) && !!useAccount.getState().session);
   if (used) return;
@@ -268,6 +284,7 @@ interface ComputersState {
   addPaired(gateway: string, machine: MachineEntry): string;
   addDirect(url: string, name: string, options?: { machine?: PublicIdentity; fallbackGateway?: string }): string;
   setLanUrl(keyOrMachineId: string, lanUrl: string | undefined, options?: { e2ee?: boolean }): void;
+  clearLanUrl(keyOrMachineId: string): void;
   setLanHosts(hosts: DiscoveredLanHost[]): void;
   discoverLanHost(host: {
     url: string;
@@ -336,12 +353,16 @@ export const useComputers = create<ComputersState>((set, get) => ({
   },
   setLanUrl(keyOrMachineId, rawLanUrl, options) {
     const current = get().saved;
+    const prevEntry = current.lanUrls?.[keyOrMachineId];
+    const prevUrl = typeof prevEntry === "string" ? prevEntry : prevEntry?.url;
     const nextMap = { ...(current.lanUrls ?? {}) };
+    let nextUrl: string | undefined;
     if (!rawLanUrl || !rawLanUrl.trim()) {
       delete nextMap[keyOrMachineId];
     } else {
       const normalized = normalizeLanUrl(rawLanUrl);
       if (!normalized) return;
+      nextUrl = normalized;
       nextMap[keyOrMachineId] = options?.e2ee ? { url: normalized, e2ee: true } : normalized;
     }
     const saved: Saved = {
@@ -350,6 +371,12 @@ export const useComputers = create<ComputersState>((set, get) => ({
     };
     persist(saved);
     set({ saved });
+    if (prevUrl && prevUrl !== nextUrl) {
+      dropRelayIfUnused(prevUrl);
+    }
+  },
+  clearLanUrl(keyOrMachineId) {
+    get().setLanUrl(keyOrMachineId, undefined);
   },
   setLanHosts(hosts) {
     const normalized = normalizeDiscoveredLanHosts(hosts);
@@ -415,11 +442,18 @@ export const useComputers = create<ComputersState>((set, get) => ({
     const gatewayOf = relayEntry?.gateway ?? Object.entries(get().live).find(([gateway, machines]) => machines.some((entry) => relayKey(gateway, entry.id) === key))?.[0];
     // (`localOnly` is the way out for a gateway that is gone for good.)
     if (gatewayOf && !options?.localOnly && relayFor(gatewayOf).status !== "online") throw new GatewayUnreachable();
-    if (relayEntry) await relayFor(relayEntry.gateway).request("machines.forget", { machineId: relayEntry.machine.id }).catch(() => {});
+    if (relayEntry && !options?.localOnly) await relayFor(relayEntry.gateway).request("machines.forget", { machineId: relayEntry.machine.id }).catch(() => {});
     const nextLanUrls = current.lanUrls ? { ...current.lanUrls } : undefined;
+    const removedLanUrls: string[] = [];
     if (nextLanUrls) {
+      const byKey = nextLanUrls[key];
+      if (byKey) removedLanUrls.push(typeof byKey === "string" ? byKey : byKey.url);
       delete nextLanUrls[key];
-      if (relayEntry) delete nextLanUrls[relayEntry.machine.id];
+      if (relayEntry) {
+        const byId = nextLanUrls[relayEntry.machine.id];
+        if (byId) removedLanUrls.push(typeof byId === "string" ? byId : byId.url);
+        delete nextLanUrls[relayEntry.machine.id];
+      }
     }
     const nextAccountMachines = current.accountMachines
       ? {
@@ -439,6 +473,10 @@ export const useComputers = create<ComputersState>((set, get) => ({
     };
     persist(saved);
     snapshotStorage.clear(key);
+    outboxStorage.clear(key);
+    clearAttachmentImageCaches(key);
+    clearComputerAccessToken(key);
+    for (const oldLan of removedLanUrls) dropRelayIfUnused(oldLan);
     set((state) => ({
       saved,
       ...(relayEntry
@@ -554,13 +592,30 @@ useAccount.subscribe((state, previous) => {
   // Account-only computers must disappear immediately, before account.leave can wait on the
   // network. Saved pairings still come from their trusted keys and remain available.
   discoveryRequests.set(url, (discoveryRequests.get(url) ?? 0) + 1);
-  const currentSaved = useComputers.getState().saved;
+  const currentState = useComputers.getState();
+  const currentSaved = currentState.saved;
+  const pairedKeys = new Set(currentSaved.relay.map((entry) => relayKey(entry.gateway, entry.machine.id)));
+  const accountComputerKeys = new Set<string>();
   if (currentSaved.accountMachines) {
-    const pairedKeys = new Set(currentSaved.relay.map((entry) => relayKey(entry.gateway, entry.machine.id)));
     for (const machine of currentSaved.accountMachines.machines) {
       const key = relayKey(currentSaved.accountMachines.gateway, machine.id);
-      if (!pairedKeys.has(key)) snapshotStorage.clear(key);
+      if (!pairedKeys.has(key)) accountComputerKeys.add(key);
     }
+  }
+  for (const machine of currentState.live[url] ?? []) {
+    if (machine.via === "account") {
+      const key = relayKey(url, machine.id);
+      if (!pairedKeys.has(key)) accountComputerKeys.add(key);
+    }
+  }
+  for (const key of accountComputerKeys) {
+    snapshotStorage.clear(key);
+    outboxStorage.clear(key);
+    clearAttachmentImageCaches(key);
+    clearComputerAccessToken(key);
+  }
+  clearAttachmentImageCaches();
+  if (currentSaved.accountMachines) {
     const { accountMachines: _removed, ...cleanedSaved } = currentSaved;
     persist(cleanedSaved);
     useComputers.setState((current) => ({

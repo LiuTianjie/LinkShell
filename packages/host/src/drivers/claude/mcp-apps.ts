@@ -190,8 +190,7 @@ export class ClaudeMcpApps implements McpAppsSupport {
   async resource(nativeId: string, request: Omit<MethodParams<"mcp.resource">, "sessionId">): Promise<MethodResult<"mcp.resource">> {
     if (!isPageUri(request.uri)) throw RpcError.app("invalid_params", "只能读取插件页面（ui:// 开头的地址）");
     const connection = this.server(nativeId, request.server);
-    const client = await this.client(connection);
-    const result = await this.attempt(connection, "读取插件页面", () => client.readResource({ uri: request.uri }, { timeout: CALL_TIMEOUT_MS }));
+    const result = await this.attempt(connection, "读取插件页面", (client) => client.readResource({ uri: request.uri }, { timeout: CALL_TIMEOUT_MS }));
     const first = obj(arr(result.contents)[0]);
     if (!first) throw RpcError.app("not_found", "插件没有给出这个页面");
     const text = str(first.text);
@@ -223,8 +222,9 @@ export class ClaudeMcpApps implements McpAppsSupport {
     if (meta?.["openai/fileParams"] !== undefined) throw RpcError.app("forbidden", "这个工具要读写电脑上的文件，插件页面不能直接调用");
     const visibility = obj(meta?.ui)?.visibility;
     if (Array.isArray(visibility) && !visibility.includes("app")) throw RpcError.app("forbidden", "这个工具只给 Claude 自己调用，插件页面不能调用");
-    const client = await this.client(connection);
-    const result = await this.attempt(connection, "调用插件工具", () => client.callTool({ name: tool.name, arguments: request.arguments ?? {} }, undefined, { timeout: CALL_TIMEOUT_MS }));
+    const result = await this.attempt(connection, "调用插件工具", (client) =>
+      client.callTool({ name: tool.name, arguments: request.arguments ?? {} }, undefined, { timeout: CALL_TIMEOUT_MS }),
+    );
     return {
       content: arr(result.content),
       ...(result.structuredContent != null ? { structuredContent: result.structuredContent } : {}),
@@ -299,11 +299,10 @@ export class ClaudeMcpApps implements McpAppsSupport {
     if (connection.tools && connection.toolsAt && Date.now() - connection.toolsAt < TOOLS_MAX_AGE_MS) return connection.tools;
     if (connection.failedAt && Date.now() - connection.failedAt < FAILED_RETRY_MS) throw RpcError.app("agent_error", connection.failure ?? `连不上 MCP 服务 ${connection.name}`);
     connection.listing ??= (async () => {
-      const client = await this.client(connection);
       const tools = new Map<string, Tool>();
       let cursor: string | undefined;
       for (let page = 0; page < 20; page++) {
-        const result = await this.attempt(connection, "列出 MCP 工具", () => client.listTools(cursor ? { cursor } : {}, { timeout: CONNECT_TIMEOUT_MS }));
+        const result = await this.attempt(connection, "列出 MCP 工具", (client) => client.listTools(cursor ? { cursor } : {}, { timeout: CONNECT_TIMEOUT_MS }));
         for (const raw of result.tools) {
           const required = arr(obj(raw.inputSchema)?.required);
           tools.set(raw.name, {
@@ -389,11 +388,24 @@ export class ClaudeMcpApps implements McpAppsSupport {
   }
 
   /** A request to the server, its failures said in the user's words; a dropped connection is opened again once. */
-  private async attempt<T>(connection: Connection, what: string, run: () => Promise<T>): Promise<T> {
+  private async attempt<T>(connection: Connection, what: string, run: (client: Client) => Promise<T>): Promise<T> {
+    const firstClient = await this.client(connection);
     try {
-      return await run();
+      return await run(firstClient);
     } catch (error) {
       if (error instanceof RpcError) throw error;
+      if (!connection.client || isDroppedConnectionError(error)) {
+        await this.close(connection);
+        connection.failedAt = undefined;
+        connection.failure = undefined;
+        try {
+          const retryClient = await this.client(connection);
+          return await run(retryClient);
+        } catch (retryError) {
+          if (retryError instanceof RpcError) throw retryError;
+          throw RpcError.app("agent_error", `MCP 服务 ${connection.name} 没能${what}：${describe(retryError)}`);
+        }
+      }
       throw RpcError.app("agent_error", `MCP 服务 ${connection.name} 没能${what}：${describe(error)}`);
     }
   }
@@ -401,8 +413,15 @@ export class ClaudeMcpApps implements McpAppsSupport {
   private startSweep(): void {
     if (this.sweep) return;
     this.sweep = setInterval(() => {
-      for (const connection of this.connections.values()) {
-        if (connection.client && Date.now() - connection.usedAt > IDLE_MS) void this.close(connection);
+      const now = Date.now();
+      for (const [key, connection] of this.connections) {
+        if (now - connection.usedAt <= IDLE_MS || connection.listing) continue;
+        this.connections.delete(key);
+        if (connection.client || connection.transport) void this.close(connection);
+      }
+      if (this.connections.size === 0 && this.sweep) {
+        clearInterval(this.sweep);
+        this.sweep = undefined;
       }
     }, 60_000);
     this.sweep.unref?.();
@@ -424,6 +443,13 @@ function definedOnly(env: NodeJS.ProcessEnv): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) if (typeof value === "string") out[key] = value;
   return out;
+}
+
+function isDroppedConnectionError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === -32000) return true;
+  if (typeof code === "number") return false;
+  return /connection closed|not connected|epipe|econnreset|socket hang up|broken pipe|eof/i.test(describe(error));
 }
 
 function describe(error: unknown): string {

@@ -52,3 +52,21 @@ test("recovery failure remains visible and cannot release the waiting installer"
   assert.match(message, /prepare timeout/);
   assert.match(message, /服务恢复需要处理：recovery timeout/);
 });
+
+test("cancelled pre-flush confirmation aborts cleanly before prepare/recover and permits later retry", async () => {
+  const events = [];
+  let allow = false;
+  const prepare = macUpdatePreparation({
+    confirm: async () => { events.push("confirm"); return allow; },
+    prepare: async () => { events.push("prepare"); },
+    recover: async () => { events.push("recover"); },
+    resume: () => { events.push("resume"); },
+    cancelled: () => { events.push("cancelled"); },
+    failed: (value) => { events.push(`failed:${value}`); },
+  });
+  await prepare({ force: true });
+  assert.deepEqual(events, ["confirm", "cancelled"]);
+  allow = true;
+  await prepare({ force: true });
+  assert.deepEqual(events, ["confirm", "cancelled", "confirm", "prepare", "resume"]);
+});

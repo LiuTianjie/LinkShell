@@ -730,5 +730,40 @@ describe("Codex automation & heartbeat message formatting", () => {
     ]);
     expect(legacy.items[0]).toMatchObject({ kind: "agent", id: "m-orphan", streaming: false, incomplete: true });
   });
+
+  it("preserves replace/append/orphan-retract pagination metadata across JSON snapshot round-trips", () => {
+    seq = 0;
+    const c1 = { type: "content" as const, content: text("part 1") };
+    const c2 = { type: "content" as const, content: text("part 2") };
+    const e1 = ev({ sessionUpdate: "agent_message_chunk", messageId: "m-rep", content: text("old prefix ") }, 1000);
+    const e2 = ev({ sessionUpdate: "tool_call", toolCallId: "t-out", title: "Run", kind: "execute", status: "in_progress", content: [c1] }, 1005);
+    const e3 = ev({ sessionUpdate: "tool_call_update", toolCallId: "t-out", appendOutput: "stale-line\n" }, 1006);
+    const e4 = ev({ sessionUpdate: "agent_message_chunk", messageId: "m-retract", content: text("ghost draft") }, 1008);
+    // Page boundary here (seq 4): later page replaces text, replaces output, appends content, and retracts m-retract.
+    const e5 = ev({ sessionUpdate: "agent_message_chunk", messageId: "m-rep", content: text("final text"), replace: true }, 1010);
+    const e6 = ev({ sessionUpdate: "tool_call_update", toolCallId: "t-out", replaceOutput: "fresh-only\n", content: [c2], appendContent: true, status: "completed" }, 1015);
+    const e7 = ev({ sessionUpdate: "agent_message_chunk", messageId: "m-retract", content: text(""), replace: true }, 1020);
+    const e8 = ev({ sessionUpdate: "ls_message_done", messageId: "m-retract", role: "agent" }, 1021);
+
+    const later = applyEvents(startWindow(emptyView("s"), 4), [e5, e6, e7, e8]);
+    // Simulate cold restart by round-tripping through JSON (which previously wiped WeakSet/WeakMap metadata!).
+    const hydrated = JSON.parse(JSON.stringify(later)) as typeof later;
+    const joined = prependEvents(hydrated, [e1, e2, e3, e4], 0);
+
+    // Replaced message must not prepend "old prefix "; retracted draft must not resurrect;
+    // replaced tool output must not prepend "stale-line\n"; appended content must combine [c1, c2].
+    expect(joined.items.map((it) => it.id)).toEqual(["m-rep", "t-out"]);
+    expect(joined.items[0]).toMatchObject({ kind: "agent", id: "m-rep", text: "final text" });
+    expect(findTool(joined, "t-out")).toMatchObject({
+      output: "fresh-only\n",
+      content: [c1, c2],
+      status: "completed",
+    });
+
+    // Legacy snapshot without `pageMeta` still prepends cleanly without crashing.
+    const legacySnapshot = JSON.parse(JSON.stringify(later)) as typeof later;
+    delete legacySnapshot.pageMeta;
+    expect(() => prependEvents(legacySnapshot, [e1, e2], 0)).not.toThrow();
+  });
 });
 

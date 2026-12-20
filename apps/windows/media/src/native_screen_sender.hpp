@@ -75,7 +75,9 @@ class NativeScreenSender {
     int fps = 60;
     int bitrate_bps = 16'000'000;
     DWORD out_buf_size = 0;
-    int64_t next_pts_100ns = 0;
+    bool has_first_pts = false;
+    int64_t last_cap_us = 0;
+    int64_t last_pts_100ns = 0;
     std::vector<uint8_t> cached_vps;
     std::vector<uint8_t> cached_sps;
     std::vector<uint8_t> cached_pps;
@@ -99,7 +101,8 @@ class NativeScreenSender {
         ID3D11Texture2D* tex,
         const linkshell::native_core::PendingFrameMeta& input_meta,
         uint32_t use_ltr_slot,
-        std::vector<EncodedFrameOutput>* out_frames);
+        std::vector<EncodedFrameOutput>* out_frames,
+        bool* out_input_accepted = nullptr);
     void Reset();
   };
 
@@ -147,6 +150,7 @@ class NativeScreenSender {
 
   std::unique_ptr<AwakeGuard> awake_;
   InputCursorController input_;
+  std::mutex audio_mu_;
   std::unique_ptr<AudioCapturer> audio_;
 
   std::mutex transport_mu_;
@@ -174,6 +178,7 @@ class NativeScreenSender {
   bool peer_444_ = false;
   bool peer_ltr_ = true;
   bool paused_ = false;
+  std::atomic<bool> paused_atomic_{false};
   bool audio_enabled_ = false;
   bool encoder_reinit_needed_ = true;
   bool force_next_key_ = true;

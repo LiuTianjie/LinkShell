@@ -88,6 +88,8 @@ std::string FriendlyMftName(IMFActivate* act) {
   return "MFEncoder";
 }
 
+}  // namespace
+
 // Event-driven async MFT completion waiter: wakes immediately on GPU encode completion (<50 us)
 // instead of polling GetEvent(MF_EVENT_FLAG_NO_WAIT) + sleep_for(1ms). COM refcounted so a
 // timed-out driver callback can still complete and Release() safely without use-after-free.
@@ -141,8 +143,6 @@ class AsyncEventWaiter final : public IMFAsyncCallback {
   std::mutex mu_;
   ComPtr<IMFAsyncResult> result_;
 };
-
-}  // namespace
 
 std::vector<uint8_t> MediaFoundationVideoEncoder::BuildFusionSeiNal(const std::string& layout_json, bool hevc) {
   // Exact byte-for-byte parity with apps/mac/Sources/LinkShell/Fusion/FusionMetadata.swift.
@@ -358,8 +358,8 @@ bool MediaFoundationVideoEncoder::ConfigureMft(int width, int height, int fps, i
     UINT32 max_bps = static_cast<UINT32>(std::min<int64_t>(50'000'000, static_cast<int64_t>(bitrate_bps) * 5 / 4));
     SetCodecU32(codec_api_.Get(), CODECAPI_AVEncCommonMeanBitRate, static_cast<UINT32>(bitrate_bps));
     SetCodecU32(codec_api_.Get(), CODECAPI_AVEncCommonMaxBitRate, max_bps);
-    // ~125 ms VBV keeps keyframes crisp while preventing oversized IDR bursts from tail-dropping on Wi-Fi / TURN.
-    SetCodecU32(codec_api_.Get(), CODECAPI_AVEncCommonBufferSize, static_cast<UINT32>(std::max(65536, bitrate_bps / 8)));
+    // ~125 ms VBV (bytes = bps / 8 / 8 = bps / 64) keeps keyframes crisp while preventing oversized IDR bursts on Wi-Fi / TURN.
+    SetCodecU32(codec_api_.Get(), CODECAPI_AVEncCommonBufferSize, static_cast<UINT32>(std::max(65536, bitrate_bps / 64)));
     SetCodecU32(codec_api_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
     SetCodecU32(codec_api_.Get(), CODECAPI_AVEncVideoMaxNumRefFrame, 2);
     // Infinite GOP (PLI-driven IDR only, matching Mac VideoToolbox & Parsec/Sunshine) eliminates periodic 10s IDR hitches.
@@ -440,7 +440,7 @@ bool MediaFoundationVideoEncoder::ConfigureMft(int width, int height, int fps, i
     SetCodecU32(codec_api_.Get(), CODECAPI_AVEncCommonQualityVsSpeed, 0);
     SetCodecU32(codec_api_.Get(), CODECAPI_AVEncCommonMeanBitRate, static_cast<UINT32>(bitrate_bps));
     SetCodecU32(codec_api_.Get(), CODECAPI_AVEncCommonMaxBitRate, max_bps);
-    SetCodecU32(codec_api_.Get(), CODECAPI_AVEncCommonBufferSize, static_cast<UINT32>(std::max(65536, bitrate_bps / 8)));
+    SetCodecU32(codec_api_.Get(), CODECAPI_AVEncCommonBufferSize, static_cast<UINT32>(std::max(65536, bitrate_bps / 64)));
     SetCodecU32(codec_api_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
     SetCodecU32(codec_api_.Get(), CODECAPI_AVEncVideoMaxNumRefFrame, 2);
   }
@@ -463,6 +463,7 @@ int32_t MediaFoundationVideoEncoder::Release() {
 }
 
 void MediaFoundationVideoEncoder::DestroyMft() {
+  pending_waiter_.Reset();
   if (mft_) {
     mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -480,6 +481,9 @@ void MediaFoundationVideoEncoder::DestroyMft() {
   is_hardware_ = false;
   pending_need_input_ = 0;
   pending_meta_.clear();
+  cached_vps_.clear();
+  cached_sps_.clear();
+  cached_pps_.clear();
 }
 
 void MediaFoundationVideoEncoder::SetRates(const RateControlParameters& parameters) {
@@ -497,7 +501,7 @@ void MediaFoundationVideoEncoder::SetRates(const RateControlParameters& paramete
     UINT32 max_bps = static_cast<UINT32>(std::min<int64_t>(50'000'000, static_cast<int64_t>(next_bps) * 5 / 4));
     SetCodecU32(codec_api_.Get(), CODECAPI_AVEncCommonMeanBitRate, static_cast<UINT32>(next_bps));
     SetCodecU32(codec_api_.Get(), CODECAPI_AVEncCommonMaxBitRate, max_bps);
-    SetCodecU32(codec_api_.Get(), CODECAPI_AVEncCommonBufferSize, static_cast<UINT32>(std::max(65536, next_bps / 8)));
+    SetCodecU32(codec_api_.Get(), CODECAPI_AVEncCommonBufferSize, static_cast<UINT32>(std::max(65536, next_bps / 64)));
   }
 }
 
@@ -544,24 +548,23 @@ int32_t MediaFoundationVideoEncoder::Encode(
   if (frame.width() < 2 || frame.height() < 2) {
     return WEBRTC_VIDEO_CODEC_OK;
   }
-  // Handle dynamic resolution change cleanly (e.g. libwebrtc VideoStreamAdapter scale-down).
-  if (frame.width() != width_ || frame.height() != height_) {
-    int new_w = (frame.width() / 2) * 2;
-    int new_h = (frame.height() / 2) * 2;
-    if (new_w > 0 && new_h > 0) {
-      DestroyMft();
-      width_ = new_w;
-      height_ = new_h;
-      bool ok = (d3d_ && !d3d_->is_warp()) ? CreateMft(width_, height_, fps_, bitrate_bps_, true) : false;
-      if (!ok && !hevc_) ok = CreateMft(width_, height_, fps_, bitrate_bps_, false);
-      if (!ok) return WEBRTC_VIDEO_CODEC_ERROR;
-      requested_key = true;
-    }
+  // Handle dynamic resolution change cleanly (compare even-aligned dimensions so odd-sized
+  // frames never trigger per-frame MFT teardown/recreation).
+  const int new_w = (frame.width() / 2) * 2;
+  const int new_h = (frame.height() / 2) * 2;
+  if (new_w > 0 && new_h > 0 && (new_w != width_ || new_h != height_)) {
+    DestroyMft();
+    width_ = new_w;
+    height_ = new_h;
+    bool ok = (d3d_ && !d3d_->is_warp()) ? CreateMft(width_, height_, fps_, bitrate_bps_, true) : false;
+    if (!ok && !hevc_) ok = CreateMft(width_, height_, fps_, bitrate_bps_, false);
+    if (!ok) return WEBRTC_VIDEO_CODEC_ERROR;
+    requested_key = true;
   }
 
   // Build input IMFSample (GPU zero-copy DXGI surface buffer when hardware MFT + D3D11TextureBuffer).
   ComPtr<IMFSample> in_sample;
-  if (FAILED(MFCreateSample(&in_sample))) return WEBRTC_VIDEO_CODEC_ERROR;
+  if (FAILED(MFCreateSample(&in_sample)) || !in_sample) return WEBRTC_VIDEO_CODEC_ERROR;
 
   std::string fusion_layout;
   auto fb = frame.video_frame_buffer();
@@ -593,9 +596,11 @@ int32_t MediaFoundationVideoEncoder::Encode(
     size_t y_bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_);
     size_t uv_bytes = y_bytes / 2;
     ComPtr<IMFMediaBuffer> mem_buf;
-    if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(y_bytes + uv_bytes), &mem_buf))) return WEBRTC_VIDEO_CODEC_ERROR;
+    if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(y_bytes + uv_bytes), &mem_buf)) || !mem_buf) {
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    }
     BYTE* dst = nullptr;
-    if (FAILED(mem_buf->Lock(&dst, nullptr, nullptr))) return WEBRTC_VIDEO_CODEC_ERROR;
+    if (FAILED(mem_buf->Lock(&dst, nullptr, nullptr)) || !dst) return WEBRTC_VIDEO_CODEC_ERROR;
     // Copy Y plane
     for (int row = 0; row < height_; ++row) {
       std::memcpy(dst + static_cast<size_t>(row) * width_, i420->DataY() + row * i420->StrideY(), width_);
@@ -655,6 +660,7 @@ int32_t MediaFoundationVideoEncoder::Encode(
       fusion_layout,
       requested_key,
       NowMillis(),
+      pts_100ns,
   };
 
   if (is_async_) {
@@ -726,9 +732,9 @@ int32_t MediaFoundationVideoEncoder::Encode(
     MFT_OUTPUT_DATA_BUFFER out_buf{};
     ComPtr<IMFSample> alloc_sample;
     if (!output_provides_samples_) {
-      MFCreateSample(&alloc_sample);
+      if (FAILED(MFCreateSample(&alloc_sample)) || !alloc_sample) break;
       ComPtr<IMFMediaBuffer> mb;
-      MFCreateMemoryBuffer(output_buffer_size_, &mb);
+      if (FAILED(MFCreateMemoryBuffer(output_buffer_size_, &mb)) || !mb) break;
       alloc_sample->AddBuffer(mb.Get());
       out_buf.pSample = alloc_sample.Get();
     }
@@ -746,9 +752,23 @@ int32_t MediaFoundationVideoEncoder::Encode(
     if (FAILED(ohr)) break;
     if (out_buf.pSample) {
       FrameMeta out_meta{};
+      LONGLONG out_pts = 0;
+      bool has_pts = SUCCEEDED(out_buf.pSample->GetSampleTime(&out_pts));
       if (!pending_meta_.empty()) {
-        out_meta = std::move(pending_meta_.front());
-        pending_meta_.pop_front();
+        if (has_pts) {
+          auto it = std::find_if(pending_meta_.begin(), pending_meta_.end(),
+                                 [out_pts](const FrameMeta& m) { return m.sample_time_100ns == out_pts; });
+          if (it != pending_meta_.end()) {
+            out_meta = std::move(*it);
+            pending_meta_.erase(pending_meta_.begin(), std::next(it));
+          } else {
+            out_meta = std::move(pending_meta_.front());
+            pending_meta_.pop_front();
+          }
+        } else {
+          out_meta = std::move(pending_meta_.front());
+          pending_meta_.pop_front();
+        }
       }
       EmitSample(out_buf.pSample, out_meta);
       if (output_provides_samples_) out_buf.pSample->Release();
@@ -762,6 +782,20 @@ HRESULT MediaFoundationVideoEncoder::GetAsyncEventWithTimeout(
     ComPtr<IMFMediaEvent>* out_ev) {
   if (!event_gen_ || !out_ev) return E_POINTER;
   out_ev->Reset();
+
+  // Keep any timed-out BeginGetEvent subscription alive so subsequent calls never fail
+  // permanently with MF_E_MULTIPLE_SUBSCRIBERS / MF_E_MULTIPLE_BEGIN.
+  if (pending_waiter_) {
+    DWORD wait_rc = WaitForSingleObject(pending_waiter_->event(), static_cast<DWORD>(std::max(1, timeout_ms)));
+    if (wait_rc != WAIT_OBJECT_0) {
+      return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+    auto result = pending_waiter_->TakeResult();
+    pending_waiter_.Reset();
+    if (!result) return E_FAIL;
+    return event_gen_->EndGetEvent(result.Get(), out_ev->GetAddressOf());
+  }
+
   HRESULT hr = event_gen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, out_ev->GetAddressOf());
   if (hr != MF_E_NO_EVENTS_AVAILABLE) return hr;
 
@@ -772,6 +806,7 @@ HRESULT MediaFoundationVideoEncoder::GetAsyncEventWithTimeout(
     if (SUCCEEDED(hr)) {
       DWORD wait_rc = WaitForSingleObject(waiter->event(), static_cast<DWORD>(std::max(1, timeout_ms)));
       if (wait_rc != WAIT_OBJECT_0) {
+        pending_waiter_ = waiter;
         return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
       }
       auto result = waiter->TakeResult();
@@ -802,9 +837,9 @@ bool MediaFoundationVideoEncoder::DrainAsyncOutput() {
     MFT_OUTPUT_DATA_BUFFER out_buf{};
     ComPtr<IMFSample> alloc_sample;
     if (!output_provides_samples_) {
-      MFCreateSample(&alloc_sample);
+      if (FAILED(MFCreateSample(&alloc_sample)) || !alloc_sample) return false;
       ComPtr<IMFMediaBuffer> mb;
-      MFCreateMemoryBuffer(output_buffer_size_, &mb);
+      if (FAILED(MFCreateMemoryBuffer(output_buffer_size_, &mb)) || !mb) return false;
       alloc_sample->AddBuffer(mb.Get());
       out_buf.pSample = alloc_sample.Get();
     }
@@ -824,11 +859,28 @@ bool MediaFoundationVideoEncoder::DrainAsyncOutput() {
       }
       continue;
     }
-    if (FAILED(hr) || !out_buf.pSample) return false;
+    if (FAILED(hr) || !out_buf.pSample) {
+      if (output_provides_samples_ && out_buf.pSample) out_buf.pSample->Release();
+      return false;
+    }
     FrameMeta out_meta{};
+    LONGLONG out_pts = 0;
+    bool has_pts = SUCCEEDED(out_buf.pSample->GetSampleTime(&out_pts));
     if (!pending_meta_.empty()) {
-      out_meta = std::move(pending_meta_.front());
-      pending_meta_.pop_front();
+      if (has_pts) {
+        auto it = std::find_if(pending_meta_.begin(), pending_meta_.end(),
+                               [out_pts](const FrameMeta& m) { return m.sample_time_100ns == out_pts; });
+        if (it != pending_meta_.end()) {
+          out_meta = std::move(*it);
+          pending_meta_.erase(pending_meta_.begin(), std::next(it));
+        } else {
+          out_meta = std::move(pending_meta_.front());
+          pending_meta_.pop_front();
+        }
+      } else {
+        out_meta = std::move(pending_meta_.front());
+        pending_meta_.pop_front();
+      }
     }
     bool emitted = EmitSample(out_buf.pSample, out_meta);
     if (output_provides_samples_) out_buf.pSample->Release();
@@ -887,20 +939,48 @@ bool MediaFoundationVideoEncoder::EmitSample(IMFSample* sample, const FrameMeta&
   std::vector<uint8_t> out;
   out.reserve(len + 256);
 
-  // Prefix Fusion layout SEI ahead of the access unit when present.
+  // Maintain strict Annex-B access-unit order: [AUD] -> [VPS/SPS/PPS] -> [Fusion SEI] -> [VCL slices].
   if (!meta.fusion_layout.empty()) {
     auto sei = BuildFusionSeiNal(meta.fusion_layout, hevc_);
+    auto spans = SplitAnnexB(ptr, len);
+    size_t insert_at = 0;
+    size_t aud_end = 0;
+    for (const auto& s : spans) {
+      if (s.nal_offset >= s.end) break;
+      uint8_t ntype = hevc_ ? ((ptr[s.nal_offset] >> 1) & 0x3F) : (ptr[s.nal_offset] & 0x1F);
+      bool is_aud = hevc_ ? (ntype == 35) : (ntype == 9);
+      bool is_ps = hevc_ ? (ntype == 32 || ntype == 33 || ntype == 34) : (ntype == 7 || ntype == 8);
+      if (is_aud && insert_at == 0) {
+        aud_end = s.end;
+        insert_at = s.end;
+      } else if (is_ps) {
+        insert_at = s.end;
+      } else {
+        break;
+      }
+    }
+    if (aud_end > 0) {
+      out.insert(out.end(), ptr, ptr + aud_end);
+    }
+    if (is_key && !has_ps) {
+      if (hevc_) AppendWithStartCode(out, cached_vps_);
+      AppendWithStartCode(out, cached_sps_);
+      AppendWithStartCode(out, cached_pps_);
+    }
+    if (insert_at > aud_end) {
+      out.insert(out.end(), ptr + aud_end, ptr + insert_at);
+    }
     out.insert(out.end(), sei.begin(), sei.end());
+    out.insert(out.end(), ptr + insert_at, ptr + len);
+  } else {
+    // Guarantee parameter sets precede every IDR so decoders never stall after packet loss.
+    if (is_key && !has_ps) {
+      if (hevc_) AppendWithStartCode(out, cached_vps_);
+      AppendWithStartCode(out, cached_sps_);
+      AppendWithStartCode(out, cached_pps_);
+    }
+    out.insert(out.end(), ptr, ptr + len);
   }
-
-  // Guarantee parameter sets precede every IDR so decoders never stall after packet loss.
-  if (is_key && !has_ps) {
-    if (hevc_) AppendWithStartCode(out, cached_vps_);
-    AppendWithStartCode(out, cached_sps_);
-    AppendWithStartCode(out, cached_pps_);
-  }
-
-  out.insert(out.end(), ptr, ptr + len);
   buf->Unlock();
 
   int64_t encode_finish_ms = NowMillis();

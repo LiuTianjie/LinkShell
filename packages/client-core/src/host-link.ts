@@ -61,6 +61,12 @@ export interface HostLinkOptions {
 const OPEN = 1;
 const STUCK_SOCKET_MS = 5_000;
 const MIN_CALL_EXECUTION_MS = 15_000;
+/**
+ * Refusals that hammering the same connection won't get past: usually the user has to pair again,
+ * but a transient gateway/account blip can produce them too, so retry slowly instead of giving up.
+ */
+const TERMINAL_SOCKET_ERROR_CODES = new Set(["not_paired", "bad_identity"]);
+const REJECTED_RETRY_MS = [30_000, 60_000] as const;
 
 /** Maps raw OS and WebSocket transport errors to user-facing Chinese messages. */
 export function translateSocketError(message: string): string {
@@ -124,6 +130,9 @@ export class HostLink {
   private probeReconnectOnFail = false;
   /** Used when no `accessToken` store is given: lasts as long as this link. */
   private heldToken?: string;
+  /** Why the gateway/computer last refused this device (`not_paired` / `bad_identity`), until a connection succeeds. */
+  private rejected?: string;
+  private rejectedRetries = 0;
 
   constructor(private readonly options: HostLinkOptions) {}
 
@@ -172,21 +181,37 @@ export class HostLink {
   }
 
   start(): void {
-    if (this.statusValue === "connecting" || this.statusValue === "online") return;
+    if (
+      this.statusValue === "connecting" ||
+      this.statusValue === "online" ||
+      this.statusValue === "locked" ||
+      this.statusValue === "reconnecting"
+    ) {
+      return;
+    }
+    this.attempt = 0;
     this.open();
   }
 
   stop(): void {
+    this.rejected = undefined;
+    this.rejectedRetries = 0;
     this.setStatus("stopped");
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
     this.probePromise = undefined;
     this.probeReconnectOnFail = false;
     this.peer?.close("连接已停止");
     const socket = this.socket;
     this.socket = undefined;
     if (socket) dropSocket(socket);
-    for (const wake of this.waiters) wake();
+    for (const wake of [...this.waiters]) wake();
   }
 
   /** Reconnects now (e.g. the app came back to the foreground, or a liveness probe failed). */
@@ -266,7 +291,7 @@ export class HostLink {
     await this.waitOnline(limit > 0 ? limit : this.options.requestTimeoutMs || 30_000);
     if (this.statusValue === "locked") throw RpcError.app("locked", "请先输入这台电脑的访问密码");
     if (!this.peer || this.statusValue !== "online") {
-      throw RpcError.app("offline", "没有连上电脑");
+      throw RpcError.app("offline", this.rejected ?? "没有连上电脑");
     }
     // Even if reconnecting consumed most of `waitOnline`, leave enough budget for the RPC itself.
     const requestTimeout = limit === 0 ? 0 : Math.max(Math.min(limit, MIN_CALL_EXECUTION_MS), deadline - Date.now());
@@ -309,14 +334,16 @@ export class HostLink {
   // ── internals ──────────────────────────────────────────────────────
 
   private setStatus(status: LinkStatus, error?: string): void {
+    const prevError = this.lastError;
     if (error !== undefined) this.lastError = error;
-    if (this.statusValue === status) return;
+    if (this.statusValue === status && (error === undefined || prevError === error)) return;
     this.statusValue = status;
     for (const listener of this.statusListeners) listener(status, error);
   }
 
   private waitOnline(timeoutMs: number): Promise<void> {
-    if (this.statusValue === "online" || this.statusValue === "locked" || this.statusValue === "stopped") return Promise.resolve();
+    // A refused device fails calls at once with the actionable reason instead of holding them for the whole timeout.
+    if (this.statusValue === "online" || this.statusValue === "locked" || this.statusValue === "stopped" || this.rejected) return Promise.resolve();
     return new Promise((resolve) => {
       const done = () => {
         clearTimeout(timer);
@@ -329,6 +356,10 @@ export class HostLink {
   }
 
   private open(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
     this.setStatus(this.attempt === 0 ? "connecting" : "reconnecting");
     let socket: SocketLike;
     try {
@@ -352,19 +383,29 @@ export class HostLink {
       peer.receive(typeof data === "string" ? data : String(data));
     };
     let socketError: string | undefined;
+    let socketErrorCode: string | undefined;
     socket.onopen = () => void this.onOpen(socket);
     socket.onerror = (event) => {
       // Browsers hide the reason; React Native and `ws` put it on `message`.
-      const message = (event as { message?: unknown } | null)?.message;
-      if (typeof message === "string" && message) socketError = translateSocketError(message);
+      const detail = event as { message?: unknown; code?: unknown } | null;
+      if (typeof detail?.message === "string" && detail.message) socketError = translateSocketError(detail.message);
+      if (typeof detail?.code === "string" && detail.code) socketErrorCode = detail.code;
     };
     socket.onclose = () => {
       if (this.socket !== socket) return;
-      peer.close("连接已断开");
+      peer.close(socketError ?? "连接已断开");
       this.socket = undefined;
       this.probePromise = undefined;
-      if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
-      if (this.statusValue !== "stopped") this.scheduleReconnect(socketError ?? "连接已断开");
+      if (this.heartbeatTimer) {
+        clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = undefined;
+      }
+      if (this.statusValue === "stopped") return;
+      if (socketErrorCode && TERMINAL_SOCKET_ERROR_CODES.has(socketErrorCode)) {
+        this.scheduleRejectedRetry(socketError ?? "这台电脑不再信任这台设备，请重新配对");
+        return;
+      }
+      this.scheduleReconnect(socketError ?? "连接已断开");
     };
   }
 
@@ -418,6 +459,8 @@ export class HostLink {
     if (this.socket !== socket) return;
     // Reset backoff only once `machine.info` proves the end-to-end RPC channel works.
     this.attempt = 0;
+    this.rejected = undefined;
+    this.rejectedRetries = 0;
     if (info?.locked) {
       const token = this.loadToken();
       const unlocked = token ? await this.peer?.request<{ token: string }>("access.unlock", { token }, 10_000).then((result) => result, () => undefined) : undefined;
@@ -538,8 +581,28 @@ export class HostLink {
       });
   }
 
+  /**
+   * The gateway or computer refused this device. Say why right away and fail waiting calls with that
+   * reason, but keep a slow capped retry (and let `reconnectNow()` / a return to the foreground try
+   * at once) so a transient refusal heals without the user re-selecting the computer.
+   */
+  private scheduleRejectedRetry(reason: string): void {
+    this.rejected = reason;
+    this.setStatus("reconnecting", reason);
+    for (const wake of [...this.waiters]) wake();
+    const delay = REJECTED_RETRY_MS[Math.min(this.rejectedRetries, REJECTED_RETRY_MS.length - 1)]!;
+    this.rejectedRetries += 1;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      this.open();
+    }, delay);
+  }
+
   private scheduleReconnect(reason: string): void {
     if (this.statusValue === "stopped") return;
+    // An ordinary transport failure supersedes an earlier refusal: calls go back to waiting.
+    this.rejected = undefined;
     this.setStatus("reconnecting", reason);
     const min = this.options.minBackoffMs ?? 500;
     const max = this.options.maxBackoffMs ?? 15_000;

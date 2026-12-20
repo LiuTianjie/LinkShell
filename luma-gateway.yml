@@ -34,6 +34,9 @@ env:
   LUMA_EYE_URL: https://eye.itool.tech
   LUMA_EYE_KEY: pk_linkshell-deskto_112ba9fef0e259d2
   LUMA_EYE_PROJECT: linkshell-desktop
+  # Optional isolated browser port-preview origin. Uncomment once a separate preview domain
+  # (different origin from gateway.itool.tech) is provisioned and routed to this container:
+  # WEB_PREVIEW_ORIGIN: https://preview.gateway.itool.tech
   # The coturn on tecent (deploy/turn/): its shared secret and its stun:/turn: addresses, lent to computers for
   # screen video that finds no direct path. 6000 kbps (6 Mbps) keeps 1080p/1440p desktop text & motion smooth.
   TURN_SECRET: ${TURN_SECRET}

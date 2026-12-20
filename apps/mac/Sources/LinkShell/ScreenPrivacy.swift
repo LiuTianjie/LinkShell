@@ -1,14 +1,18 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 
 /// Remote screen privacy controls on macOS:
 /// - `curtain`: blanks physical displays locally with click-through, non-shared black windows so
 ///   bystanders see a dark screen while ScreenCaptureKit continues streaming the real desktop.
-/// - `lockOnDisconnect`: locks the session (`⌃⌘Q`) and sleeps displays (`pmset displaysleepnow`)
-///   as soon as the last remote viewer disconnects.
+/// - `lockOnDisconnect`: locks the session (`SACLockScreenImmediate` / `⌃⌘Q`) and sleeps displays
+///   (`pmset displaysleepnow`) as soon as the last remote viewer disconnects.
 final class ScreenPrivacy {
   static let shared = ScreenPrivacy()
+  /// Posted whenever privacy curtain windows are shown, hidden, or recreated (e.g. display change)
+  /// so running `SCStream`s immediately hot-update their `SCContentFilter` exclusion list.
+  static let curtainDidChangeNotification = Notification.Name("com.bd.linkshell.privacy.curtainDidChange")
 
   private let lock = NSLock()
   private(set) var curtain = false
@@ -17,23 +21,38 @@ final class ScreenPrivacy {
   private var windows: [NSWindow] = []
   private var screenObserver: NSObjectProtocol?
 
-  private let applyCurtainHandler: (Bool) -> Set<CGWindowID>
-  private let lockHostHandler: () -> Void
+  private let customApplyCurtain: ((Bool) -> Set<CGWindowID>)?
+  private let customLockHost: (() -> Void)?
 
   init(
     applyCurtain: ((Bool) -> Set<CGWindowID>)? = nil,
     lockHost: (() -> Void)? = nil
   ) {
-    var ownedSelf: ScreenPrivacy?
-    self.applyCurtainHandler = applyCurtain ?? { enabled in
-      guard !Launch.dryRun else { return [] }
-      return ownedSelf?.syncCurtainWindows(enabled: enabled) ?? []
+    self.customApplyCurtain = applyCurtain
+    self.customLockHost = lockHost
+  }
+
+  deinit {
+    let observer = screenObserver
+    let windowsToClose = windows
+    screenObserver = nil
+    windows.removeAll()
+    if let observer {
+      NotificationCenter.default.removeObserver(observer)
     }
-    self.lockHostHandler = lockHost ?? {
-      guard !Launch.dryRun else { return }
-      Self.performSystemLockAndDisplaySleep()
+    if !windowsToClose.isEmpty {
+      let closeWindows = {
+        for window in windowsToClose {
+          window.orderOut(nil)
+          window.close()
+        }
+      }
+      if Thread.isMainThread {
+        closeWindows()
+      } else {
+        DispatchQueue.main.async(execute: closeWindows)
+      }
     }
-    ownedSelf = self
   }
 
   func currentState() -> [String: Any] {
@@ -71,10 +90,11 @@ final class ScreenPrivacy {
     lock.unlock()
 
     if let enabled = shouldUpdateCurtain {
-      let ids = applyCurtainHandler(enabled)
+      let ids = performApplyCurtain(enabled: enabled)
       lock.lock()
       windowIDs = ids
       lock.unlock()
+      notifyCurtainChanged()
     }
     return snapshot
   }
@@ -95,16 +115,38 @@ final class ScreenPrivacy {
     lock.unlock()
 
     if hadCurtain {
-      _ = applyCurtainHandler(false)
+      _ = performApplyCurtain(enabled: false)
+      notifyCurtainChanged()
     }
     if shouldLock {
-      lockHostHandler()
+      performLockHost()
     }
     return shouldLock
   }
 
   func lockNow() {
-    lockHostHandler()
+    performLockHost()
+  }
+
+  private func performApplyCurtain(enabled: Bool) -> Set<CGWindowID> {
+    if let customApplyCurtain {
+      return customApplyCurtain(enabled)
+    }
+    guard !Launch.dryRun else { return [] }
+    return syncCurtainWindows(enabled: enabled)
+  }
+
+  private func performLockHost() {
+    if let customLockHost {
+      customLockHost()
+      return
+    }
+    guard !Launch.dryRun else { return }
+    Self.performSystemLockAndDisplaySleep()
+  }
+
+  private func notifyCurtainChanged() {
+    NotificationCenter.default.post(name: Self.curtainDidChangeNotification, object: self)
   }
 
   private func syncCurtainWindows(enabled: Bool) -> Set<CGWindowID> {
@@ -157,6 +199,7 @@ final class ScreenPrivacy {
         self.lock.lock()
         self.windowIDs = refreshed
         self.lock.unlock()
+        self.notifyCurtainChanged()
       }
       return ids
     }
@@ -164,12 +207,28 @@ final class ScreenPrivacy {
     return DispatchQueue.main.sync(execute: work)
   }
 
+  private static let loginFramework = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/A/login", RTLD_LAZY)
+
+  @discardableResult
+  private static func lockScreenImmediate() -> Bool {
+    typealias LockFn = @convention(c) () -> Void
+    guard let handle = loginFramework,
+          let symbol = dlsym(handle, "SACLockScreenImmediate") else {
+      return false
+    }
+    unsafeBitCast(symbol, to: LockFn.self)()
+    return true
+  }
+
   private static func performSystemLockAndDisplaySleep() {
-    // Post ⌃⌘Q (kVK_ANSI_Q = 0x0C) to trigger macOS immediate screen lock when Accessibility is granted.
-    if let source = CGEventSource(stateID: .hidSystemState) {
+    // Prefer `SACLockScreenImmediate()` (works regardless of Accessibility grant and keyboard
+    // layout like AZERTY/Dvorak), falling back to layout-resolved ⌃⌘Q only if unavailable.
+    if !lockScreenImmediate(), Permissions.trusted(),
+       let source = CGEventSource(stateID: .hidSystemState) {
       let flags: CGEventFlags = [.maskControl, .maskCommand]
-      if let down = CGEvent(keyboardEventSource: source, virtualKey: 0x0C, keyDown: true),
-         let up = CGEvent(keyboardEventSource: source, virtualKey: 0x0C, keyDown: false) {
+      let keyCode = Keys.code("q") ?? 0x0C
+      if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+         let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
         down.flags = flags
         up.flags = flags
         down.post(tap: .cghidEventTap)

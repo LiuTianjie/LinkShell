@@ -51,13 +51,19 @@ final class ScreenMicEncoder {
     channels: 1,
     interleaved: false
   )!
+  private let preferOpus: Bool
   private let opusFormat: AVAudioFormat?
   private var opusEncoder: AVAudioConverter?
+  private var consecutiveOpusFailures = 0
+  private var opusRecreations = 0
   private var resampler: AVAudioConverter?
   private var resamplerSourceFormat: AVAudioFormat?
   private var fifo: [Float] = []
   private var seq: UInt16 = 0
   private var timestampMs: UInt32 = 0
+
+  private static let maxConsecutiveOpusFailures = 5
+  private static let maxOpusRecreations = 2
 
   var activeCodec: ScreenAudioCodec {
     lock.lock()
@@ -66,16 +72,22 @@ final class ScreenMicEncoder {
   }
 
   init(preferOpus: Bool = true, onPacket: ((Data) -> Void)? = nil) {
+    self.preferOpus = preferOpus
     self.onPacket = onPacket
     if preferOpus, let fmt = Self.makeOpusFormat(),
-       let converter = AVAudioConverter(from: monoFormat, to: fmt) {
-      converter.bitRate = ScreenAudioConstants.micOpusBitrate
+       let converter = Self.makeOpusConverter(from: monoFormat, to: fmt) {
       self.opusFormat = fmt
       self.opusEncoder = converter
     } else {
       self.opusFormat = nil
       self.opusEncoder = nil
     }
+  }
+
+  private static func makeOpusConverter(from source: AVAudioFormat, to target: AVAudioFormat) -> AVAudioConverter? {
+    guard let converter = AVAudioConverter(from: source, to: target) else { return nil }
+    converter.bitRate = ScreenAudioConstants.micOpusBitrate
+    return converter
   }
 
   private static func makeOpusFormat() -> AVAudioFormat? {
@@ -101,7 +113,13 @@ final class ScreenMicEncoder {
     fifo.removeAll(keepingCapacity: true)
     resampler = nil
     resamplerSourceFormat = nil
-    opusEncoder?.reset()
+    consecutiveOpusFailures = 0
+    opusRecreations = 0
+    if let opusEncoder {
+      opusEncoder.reset()
+    } else if preferOpus, let opusFormat {
+      self.opusEncoder = Self.makeOpusConverter(from: monoFormat, to: opusFormat)
+    }
     if seq > 0 || timestampMs > 0 {
       timestampMs &+= UInt32(ScreenAudioConstants.frameMs)
     }
@@ -115,7 +133,13 @@ final class ScreenMicEncoder {
     timestampMs = 0
     resampler = nil
     resamplerSourceFormat = nil
-    opusEncoder?.reset()
+    consecutiveOpusFailures = 0
+    opusRecreations = 0
+    if let opusEncoder {
+      opusEncoder.reset()
+    } else if preferOpus, let opusFormat {
+      self.opusEncoder = Self.makeOpusConverter(from: monoFormat, to: opusFormat)
+    }
     lock.unlock()
   }
 
@@ -234,11 +258,24 @@ final class ScreenMicEncoder {
         let offset = max(0, min(totalBytes, Int(desc?.mStartOffset ?? 0)))
         let length = max(0, min(totalBytes - offset, Int(desc?.mDataByteSize ?? outBuffer.byteLength)))
         if length > 0 {
+          consecutiveOpusFailures = 0
           let payload = Data(bytes: outBuffer.data.advanced(by: offset), count: length)
           return ScreenAudioPacket(codec: .opusMono, seq: seq, timestampMs: timestampMs, payload: payload).encode()
         }
       }
-      self.opusEncoder = nil
+      // Do not permanently abandon Opus on a single transient AudioConverter glitch or priming miss;
+      // fall back to PCM16 for this frame, reset/recreate on repeated errors, and allow recovery on resetStreamState().
+      opusEncoder.reset()
+      consecutiveOpusFailures += 1
+      if consecutiveOpusFailures >= Self.maxConsecutiveOpusFailures {
+        consecutiveOpusFailures = 0
+        if opusRecreations < Self.maxOpusRecreations {
+          opusRecreations += 1
+          self.opusEncoder = Self.makeOpusConverter(from: monoFormat, to: opusFormat)
+        } else {
+          self.opusEncoder = nil
+        }
+      }
     }
 
     var pcmPayload = Data(count: ScreenAudioConstants.micPCM16FrameBytes)

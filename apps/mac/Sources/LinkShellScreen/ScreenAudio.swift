@@ -112,13 +112,28 @@ private enum ScreenAudioFormats {
 /// Converts ScreenCaptureKit audio `CMSampleBuffer`s into 20ms stereo 48kHz Opus packets
 /// (falling back to PCM16 when Opus `AVAudioConverter` is unavailable) framed per `screen-audio.ts`.
 public final class ScreenAudioEncoder {
-  public var onPacket: ((Data) -> Void)?
+  private static let maxConsecutiveOpusErrors = 5
 
   private let lock = NSLock()
+  private var _onPacket: ((Data) -> Void)?
+  public var onPacket: ((Data) -> Void)? {
+    get {
+      lock.lock()
+      defer { lock.unlock() }
+      return _onPacket
+    }
+    set {
+      lock.lock()
+      _onPacket = newValue
+      lock.unlock()
+    }
+  }
+
   private let preferOpus: Bool
   private let canonicalFormat = ScreenAudioFormats.canonicalPCM
   private let opusFormat: AVAudioFormat?
   private var opusEncoder: AVAudioConverter?
+  private var consecutiveOpusErrors = 0
   private var resampler: AVAudioConverter?
   private var resamplerSourceFormat: AVAudioFormat?
   private var leftFIFO: [Float] = []
@@ -135,7 +150,7 @@ public final class ScreenAudioEncoder {
 
   public init(preferOpus: Bool = true, onPacket: ((Data) -> Void)? = nil) {
     self.preferOpus = preferOpus
-    self.onPacket = onPacket
+    self._onPacket = onPacket
     if preferOpus, let opusFormat = ScreenAudioFormats.makeOpusFormat(),
        let converter = AVAudioConverter(from: ScreenAudioFormats.canonicalPCM, to: opusFormat) {
       converter.bitRate = ScreenAudioConstants.opusBitrate
@@ -156,7 +171,14 @@ public final class ScreenAudioEncoder {
     nextTimestampMs = nil
     resampler = nil
     resamplerSourceFormat = nil
-    opusEncoder?.reset()
+    consecutiveOpusErrors = 0
+    if let opusEncoder {
+      opusEncoder.reset()
+    } else if preferOpus, let opusFormat,
+              let converter = AVAudioConverter(from: canonicalFormat, to: opusFormat) {
+      converter.bitRate = ScreenAudioConstants.opusBitrate
+      self.opusEncoder = converter
+    }
     lock.unlock()
   }
 
@@ -195,7 +217,7 @@ public final class ScreenAudioEncoder {
     let handler: ((Data) -> Void)?
 
     lock.lock()
-    handler = onPacket
+    handler = _onPacket
 
     guard let canonical = convertToCanonical(pcmBuffer),
           let channels = canonical.floatChannelData,
@@ -315,12 +337,23 @@ public final class ScreenAudioEncoder {
         let offset = max(0, min(totalBytes, Int(desc?.mStartOffset ?? 0)))
         let length = max(0, min(totalBytes - offset, Int(desc?.mDataByteSize ?? outBuffer.byteLength)))
         if length > 0 {
+          consecutiveOpusErrors = 0
           let payload = Data(bytes: outBuffer.data.advanced(by: offset), count: length)
           return ScreenAudioPacket(codec: .opus, seq: seq, timestampMs: timestampMs, payload: payload).encode()
         }
       }
-      // Fall back to PCM16 if Opus conversion fails at runtime.
-      self.opusEncoder = nil
+      // Recover from transient Opus converter glitches instead of permanently jumping to 1.5 Mbps PCM16
+      // after a single error; only disable Opus after sustained consecutive failures.
+      consecutiveOpusErrors += 1
+      if consecutiveOpusErrors >= Self.maxConsecutiveOpusErrors {
+        self.opusEncoder = nil
+      } else if consecutiveOpusErrors >= 2,
+                let rebuilt = AVAudioConverter(from: canonicalFormat, to: opusFormat) {
+        rebuilt.bitRate = ScreenAudioConstants.opusBitrate
+        self.opusEncoder = rebuilt
+      } else {
+        opusEncoder.reset()
+      }
     }
 
     var pcmPayload = Data(count: ScreenAudioConstants.pcm16FrameBytes)
@@ -765,7 +798,13 @@ public final class ScreenAudioPlayer {
       queue: nil
     ) { [weak self] _ in
       self?.queue.async {
-        guard let self, !self.stopped, !self.isMuted, let engine = self.engine else { return }
+        guard let self, !self.stopped, let engine = self.engine else { return }
+        // Route/hardware changes discard scheduled buffers whose completion blocks may never fire;
+        // reset `pendingBuffers` & `playbackGeneration` so the jitter policy never leaks/stalls.
+        self.flushPlayback()
+        self.jitterPolicy.reset()
+        self.fadeInNext = true
+        guard !self.isMuted else { return }
         if !engine.isRunning {
           try? engine.start()
           self.playerNode?.play()

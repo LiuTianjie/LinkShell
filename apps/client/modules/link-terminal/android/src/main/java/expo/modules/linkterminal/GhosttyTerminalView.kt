@@ -336,8 +336,19 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
     contentDescription = "Terminal"
   }
 
-  private fun terminalTypeface(style: String) =
-    Typeface.createFromAsset(context.assets, "fonts/JetBrainsMonoNL-$style.ttf")
+  private fun terminalTypeface(style: String): Typeface {
+    return try {
+      Typeface.createFromAsset(context.assets, "fonts/JetBrainsMonoNL-$style.ttf")
+    } catch (_: RuntimeException) {
+      val fallbackStyle = when (style) {
+        "Bold" -> Typeface.BOLD
+        "Italic" -> Typeface.ITALIC
+        "BoldItalic" -> Typeface.BOLD_ITALIC
+        else -> Typeface.NORMAL
+      }
+      Typeface.create(Typeface.MONOSPACE, fallbackStyle)
+    }
+  }
 
   private fun newTextPaint(typeface: Typeface) = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
     this.typeface = typeface
@@ -510,8 +521,11 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
   fun paste(text: String) { sendPaste(text.toByteArray(Charsets.UTF_8)) }
   fun beginReplay(reset: Boolean) { restoring = true; if (reset) { graphics.clear(); write("\u001bc\u001b[3J".toByteArray()) } }
   fun replay(data: String, columns: Int, lines: Int) {
-    replaySize = columns to lines
-    GhosttyVt.nativeResize(handle, columns, lines, cellWidth.roundToInt(), cellHeight)
+    if (handle == 0L) return
+    val safeCols = columns.coerceIn(1, 4096)
+    val safeRows = lines.coerceIn(1, 4096)
+    replaySize = safeCols to safeRows
+    GhosttyVt.nativeResize(handle, safeCols, safeRows, max(1, cellWidth.roundToInt()), max(1, cellHeight))
     write(data.toByteArray(Charsets.UTF_8))
   }
   fun endReplay() { replaySize = null; restoring = false; updateGridGeometry(true) }
@@ -598,7 +612,16 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
     if (restoring || backgroundRows.isEmpty()) return
     if (handle == 0L) return
 
-    val rowCount = GhosttyVt.nativeSnapshot(handle, buf)
+    var activeBuf = buf
+    var rowCount = GhosttyVt.nativeSnapshot(handle, activeBuf)
+    if (rowCount == -3) {
+      val nextCap = minOf(activeBuf.capacity() * 2, MAX_SNAPSHOT_BUF_BYTES)
+      if (nextCap > activeBuf.capacity()) {
+        activeBuf = ByteBuffer.allocateDirect(nextCap).order(ByteOrder.LITTLE_ENDIAN)
+        snapshotBuf = activeBuf
+        rowCount = GhosttyVt.nativeSnapshot(handle, activeBuf)
+      }
+    }
     if (rowCount == -2) { removeCallbacks(synchronizedFrame); postDelayed(synchronizedFrame, 16); return }
     removeCallbacks(synchronizedFrame)
     if (rowCount < 0) return
@@ -615,8 +638,8 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
       }
     }
 
-    buf.position(0)
-    val header = SnapshotHeader.read(buf)
+    activeBuf.position(0)
+    val header = SnapshotHeader.read(activeBuf)
     defaultBg = header.background
     defaultFg = header.foreground
     cursorX = header.cursorX
@@ -628,19 +651,19 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
     syncBlinkTimer()
 
     repeat(rowCount) {
-      val start = buf.position()
-      val row = buf.getInt(start)
+      val start = activeBuf.position()
+      val row = activeBuf.getInt(start)
       if (row + 1 !in backgroundRows.indices) return@repeat
       backgroundRows[row + 1].record { canvas ->
-        buf.position(start)
+        activeBuf.position(start)
         canvas.translate(0f, -row * cellHeight.toFloat())
-        drawRowRecord(buf, canvas, header.cols, true)
+        drawRowRecord(activeBuf, canvas, header.cols, true)
       }
-      buf.position(start)
+      activeBuf.position(start)
       textRows[row + 1].record { canvas ->
-        buf.position(start)
+        activeBuf.position(start)
         canvas.translate(0f, -row * cellHeight.toFloat())
-        drawRowRecord(buf, canvas, header.cols, false)
+        drawRowRecord(activeBuf, canvas, header.cols, false)
       }
     }
     graphics.update(handle)
@@ -1236,11 +1259,12 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
       KeyEvent.ACTION_UP -> 0
       else -> return false
     }
-    // Sticky accessory-bar modifiers apply to hardware keys too.
-    val stickyMeta = if (action == 1 && ctrlArmed) KeyEvent.META_CTRL_ON else pressedSticky[event.keyCode] ?: 0
-    if (action == 1) pressedSticky[event.keyCode] = stickyMeta
+    // Sticky accessory-bar modifiers apply to hardware keys too (don't consume ctrlArmed on bare modifier presses).
+    val isModifierOnly = KeyEvent.isModifierKey(event.keyCode)
+    val stickyMeta = if (action == 1 && ctrlArmed && !isModifierOnly) KeyEvent.META_CTRL_ON else pressedSticky[event.keyCode] ?: 0
+    if (action == 1 && !isModifierOnly) pressedSticky[event.keyCode] = stickyMeta
     if (action == 0) pressedSticky.remove(event.keyCode)
-    if (action == 1 && ctrlArmed) { ctrlArmed = false; onCtrlChanged?.invoke(false) }
+    if (action == 1 && ctrlArmed && !isModifierOnly) { ctrlArmed = false; onCtrlChanged?.invoke(false) }
     val metaState = event.metaState or stickyMeta
     val unicode = event.getUnicodeChar(
       metaState and (KeyEvent.META_CTRL_MASK or KeyEvent.META_META_MASK).inv()
@@ -1289,11 +1313,13 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
     }
 
     private fun forwardDeletes(beforeCount: Int, afterCount: Int) {
-      repeat(beforeCount) {
+      val safeBefore = beforeCount.coerceIn(0, MAX_IME_DELETE_COUNT)
+      val safeAfter = afterCount.coerceIn(0, MAX_IME_DELETE_COUNT)
+      repeat(safeBefore) {
         sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
         sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
       }
-      repeat(afterCount) {
+      repeat(safeAfter) {
         sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_FORWARD_DEL))
         sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_FORWARD_DEL))
       }
@@ -1355,6 +1381,8 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
     const val INITIAL_COLS = 80
     const val INITIAL_ROWS = 24
     const val MAX_SCROLLBACK = 10_000L
+    const val MAX_SNAPSHOT_BUF_BYTES = 16 * 1024 * 1024
+    const val MAX_IME_DELETE_COUNT = 64
     const val BLINK_INTERVAL_MS = 600L
     const val SYMBOLS_FONT_ASSET = "fonts/LinkShellSymbols.ttf"
 

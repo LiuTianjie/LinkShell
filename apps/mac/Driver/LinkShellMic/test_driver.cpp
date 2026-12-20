@@ -6,9 +6,11 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <thread>
 #include <vector>
 
 extern "C" void* LinkShellMicPlugInFactory(CFAllocatorRef, CFUUIDRef inRequestedTypeUUID);
@@ -53,6 +55,34 @@ static void TestRingBufferBehavior() {
   ring.Read(clean, 3, 1.0f, true);
   assert(clean[0] == 0.0f && clean[1] == 0.0f && clean[2] == -1.0f);
 
+  // 5. SPSC free-space guard: Write() must never overwrite unread samples past kCapacity.
+  ring.Reset();
+  std::vector<float> full(linkshell::LinkShellMicRingBuffer::kCapacity, 0.25f);
+  ring.Write(full.data(), static_cast<uint32_t>(full.size()));
+  assert(ring.AvailableFrames() == linkshell::LinkShellMicRingBuffer::kCapacity);
+  std::vector<float> extra(512, 0.9f);
+  ring.Write(extra.data(), static_cast<uint32_t>(extra.size()));
+  assert(ring.AvailableFrames() == linkshell::LinkShellMicRingBuffer::kCapacity);
+
+  // 6. Concurrent SPSC stress test (single writer thread + single reader thread).
+  ring.Reset();
+  std::atomic<bool> writerDone{false};
+  std::thread writer([&]() {
+    std::vector<float> block(480, 0.42f);
+    for (int i = 0; i < 2000; ++i) {
+      ring.Write(block.data(), static_cast<uint32_t>(block.size()));
+    }
+    writerDone.store(true, std::memory_order_release);
+  });
+  std::vector<float> sink(480, 0.0f);
+  while (!writerDone.load(std::memory_order_acquire) || ring.AvailableFrames() > 0) {
+    ring.Read(sink.data(), static_cast<uint32_t>(sink.size()), 1.0f, true);
+    for (float s : sink) {
+      assert(std::isfinite(s) && s >= -1.0f && s <= 1.0f);
+    }
+  }
+  writer.join();
+
   std::printf("[ok] LinkShellMicRingBuffer tests passed\n");
 }
 
@@ -96,6 +126,29 @@ static void TestAudioServerPlugInContract() {
   const AudioObjectID feederId = translate("com.bd.linkshell.mic.feeder");
   assert(inputId == 3);
   assert(feederId == 5);
+
+  // Non-CFString qualifier passed to TranslateUIDToDevice / TranslateUIDToBox must not crash
+  // and must resolve cleanly to kAudioObjectUnknown.
+  {
+    int64_t bogus = 12345;
+    CFNumberRef cfNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &bogus);
+    AudioObjectID outId = 999;
+    UInt32 outSize = sizeof(outId);
+    AudioObjectPropertyAddress devAddr = {
+        kAudioPlugInPropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    assert(iface->GetPropertyData(
+               driver, kAudioObjectPlugInObject, 0, &devAddr, sizeof(CFTypeRef), &cfNum, sizeof(outId), &outSize,
+               &outId) == kAudioHardwareNoError);
+    assert(outId == kAudioObjectUnknown);
+    outId = 999;
+    AudioObjectPropertyAddress boxAddr = {
+        kAudioPlugInPropertyTranslateUIDToBox, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    assert(iface->GetPropertyData(
+               driver, kAudioObjectPlugInObject, 0, &boxAddr, sizeof(CFTypeRef), &cfNum, sizeof(outId), &outSize,
+               &outId) == kAudioHardwareNoError);
+    assert(outId == kAudioObjectUnknown);
+    CFRelease(cfNum);
+  }
 
   // Verify public input IsHidden == 0 and private feeder IsHidden == 1.
   auto getUInt32 = [&](AudioObjectID obj, AudioObjectPropertySelector sel, AudioObjectPropertyScope scope) -> UInt32 {

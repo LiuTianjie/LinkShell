@@ -28,6 +28,7 @@ export {
   extractHomeArg,
   extractHostHelperOwnerPid,
   extractMenubarOwnerPid,
+  extractParentPidArg,
   findStaleArtifacts,
   inspectProcessInventory,
   isProtectedWindowsScreenService,

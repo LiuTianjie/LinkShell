@@ -48,7 +48,12 @@ internal class TerminalGraphics {
       if (cache[p[1]] != null) continue
       val pixels = GhosttyVt.nativeImagePixels(handle, p[0]) ?: continue
       if (pixels.size < 2) continue
-      val bitmap = Bitmap.createBitmap(pixels, 2, pixels[0], pixels[0], pixels[1], Bitmap.Config.ARGB_8888)
+      val imgW = pixels[0]
+      val imgH = pixels[1]
+      if (imgW <= 0 || imgH <= 0 || imgW.toLong() * imgH.toLong() + 2L != pixels.size.toLong()) continue
+      val bitmap = runCatching {
+        Bitmap.createBitmap(pixels, 2, imgW, imgW, imgH, Bitmap.Config.ARGB_8888)
+      }.getOrNull() ?: continue
       cache.put(p[1], bitmap)
     }
   }
@@ -58,6 +63,7 @@ internal class TerminalGraphics {
       val z = p[12]
       val imageLayer = if (z < Int.MIN_VALUE / 2) 0 else if (z < 0) 1 else 2
       if (imageLayer != layer) continue
+      if (p[6] <= 0L || p[7] <= 0L) continue
       val bitmap = cache[p[1]] ?: continue
       val x = p[2] * cellWidth + p[4]; val y = (p[3] * cellHeight + p[5]).toFloat()
       val source = Rect(p[8].toInt(), p[9].toInt(), (p[8]+p[10]).toInt(), (p[9]+p[11]).toInt())

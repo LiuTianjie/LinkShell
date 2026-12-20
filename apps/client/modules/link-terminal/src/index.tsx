@@ -101,7 +101,7 @@ function encodeFallbackKey(name: string, modifiers: TerminalKeyModifiers = {}): 
 }
 
 export const NativeTerminal = forwardRef<NativeTerminalHandle, NativeTerminalProps>(function NativeTerminal(
-  { onInput, onResize, onFile, onError, onModifiers, onFontSize, ...props }, ref,
+  { onInput, onResize, onFile, onError, onModifiers, onFontSize, onLayout, ...props }, ref,
 ) {
   const view = useRef<NativeViewRef>(null);
   const mounted = useRef(true);
@@ -110,14 +110,43 @@ export const NativeTerminal = forwardRef<NativeTerminalHandle, NativeTerminalPro
   const onModifiersRef = useRef(onModifiers);
   onInputRef.current = onInput;
   onModifiersRef.current = onModifiers;
-  const ready = useRef<{ promise: Promise<void>; resolve: () => void } | null>(null);
+  const ready = useRef<{ promise: Promise<void>; resolve: () => void; resolved: boolean } | null>(null);
+  const readyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   if (!ready.current) {
-    let resolve!: () => void;
-    ready.current = { promise: new Promise<void>((done) => { resolve = done; }), resolve: () => resolve() };
+    let resolveFn!: () => void;
+    const state = {
+      promise: new Promise<void>((done) => { resolveFn = done; }),
+      resolved: false,
+      resolve: () => {
+        if (state.resolved) return;
+        state.resolved = true;
+        if (readyTimer.current !== null) {
+          clearTimeout(readyTimer.current);
+          readyTimer.current = null;
+        }
+        resolveFn();
+      },
+    };
+    ready.current = state;
   }
+  const scheduleReadyFallback = (delayMs: number) => {
+    if (ready.current?.resolved) return;
+    if (readyTimer.current !== null) clearTimeout(readyTimer.current);
+    readyTimer.current = setTimeout(() => {
+      readyTimer.current = null;
+      if (mounted.current && view.current) {
+        ready.current?.resolve();
+      }
+    }, delayMs);
+  };
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; ready.current?.resolve(); };
+    // Safety fallback so imperative calls never deadlock if onResize does not fire (e.g. offscreen/0x0 mount).
+    scheduleReadyFallback(1500);
+    return () => {
+      mounted.current = false;
+      ready.current?.resolve();
+    };
   }, []);
   useImperativeHandle(ref, () => {
     const call = async (run: (native: NativeViewRef) => Promise<void>) => {
@@ -192,6 +221,14 @@ export const NativeTerminal = forwardRef<NativeTerminalHandle, NativeTerminalPro
     };
   }, []);
   return <NativeView {...props} ref={view}
+    onLayout={(event) => {
+      const { width, height } = event.nativeEvent.layout;
+      if (width > 0 && height > 0 && !ready.current?.resolved) {
+        // Give native onResize first priority; resolve shortly after if initial grid size matched defaults.
+        scheduleReadyFallback(250);
+      }
+      onLayout?.(event);
+    }}
     onInput={(event) => {
       const raw = event.nativeEvent.data;
       if (fallbackCtrl.current && raw.length === 1) {

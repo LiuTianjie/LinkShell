@@ -14,6 +14,7 @@ export interface ScreenState {
   relayed?: boolean;
   audioAvailable?: boolean;
   micAvailable?: boolean;
+  micEnabled?: boolean;
   micStatus?: ScreenMicStatus;
   micLevel?: number;
   micPermission?: "denied";

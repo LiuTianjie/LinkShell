@@ -34,6 +34,8 @@ internal object NotificationActionQueue {
   @Volatile
   var onActionEnqueued: ((id: String) -> Unit)? = null
 
+  fun hasActiveListener(): Boolean = onActionEnqueued != null
+
   fun enqueue(
     context: Context,
     actionId: String,
@@ -43,6 +45,7 @@ internal object NotificationActionQueue {
     requestId: String? = null,
     optionId: String? = null,
     deepLink: String? = null,
+    sync: Boolean = false,
   ): String {
     val appContext = context.applicationContext
     val id = UUID.randomUUID().toString()
@@ -67,7 +70,7 @@ internal object NotificationActionQueue {
         existing.optJSONObject(i)?.let { next.put(it) }
       }
       next.put(item)
-      writeArray(appContext, next)
+      writeArray(appContext, next, sync = sync)
     }
 
     mainHandler.post {
@@ -164,11 +167,15 @@ internal object NotificationActionQueue {
     return runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
   }
 
-  private fun writeArray(context: Context, array: JSONArray) {
-    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+  private fun writeArray(context: Context, array: JSONArray, sync: Boolean = false) {
+    val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putString(KEY_QUEUE, array.toString())
-      .apply()
+    if (sync) {
+      editor.commit()
+    } else {
+      editor.apply()
+    }
   }
 
   private fun toMap(obj: JSONObject): Map<String, Any?> {

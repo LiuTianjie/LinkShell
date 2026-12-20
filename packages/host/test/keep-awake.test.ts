@@ -265,4 +265,30 @@ describe("Smart On-Demand Keep-Awake & Battery Telemetry", () => {
       await host.stop();
     }
   });
+
+  it("writes config.json only once per setMode() call without redundant double read/write", async () => {
+    const { readdirSync } = await import("node:fs");
+    const home = tempHome();
+    let writes = 0;
+    const manager = new KeepAwakeManager({
+      home,
+      signals: () => ({}),
+      platform: "darwin",
+      spawnAssertion: () => ({ alive: true, release() {} }),
+      writeMode: (targetHome, mode) => {
+        writes += 1;
+        writeKeepAwakeMode(targetHome, mode);
+      },
+    });
+    try {
+      manager.setMode("always");
+      expect(writes).toBe(1);
+      expect(readKeepAwakeMode(home)).toBe("always");
+      manager.setMode("always");
+      expect(writes).toBe(2);
+      expect(readdirSync(home).some((name) => name.endsWith(".tmp"))).toBe(false);
+    } finally {
+      manager.stop();
+    }
+  });
 });

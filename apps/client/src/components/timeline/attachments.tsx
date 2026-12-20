@@ -1,4 +1,4 @@
-import { HostImageCache, isImageResource } from "@linkshell/client-core";
+import { isImageResource } from "@linkshell/client-core";
 import type { ContentBlock } from "@linkshell/wire";
 import { Image } from "expo-image";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -20,6 +20,14 @@ import { baseName } from "@/lib/format";
 import { fileTarget, openFile, openLink, useLinkBase } from "@/lib/links";
 import { haptics } from "@/lib/haptics";
 import { copyImageUriToClipboard, saveImageUriToPhotos, shareImageUri } from "@/lib/image-clipboard";
+import {
+  hostImages,
+  imageRatios,
+  imageRequested,
+  markImageRequested,
+  rememberImageRatio,
+  resolvedUris,
+} from "@/lib/image-cache";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 import { OwnedFloatingMenu, type FloatingMenuHandle } from "../app-menu";
@@ -41,14 +49,6 @@ const DIRECT_URI = /^(?:data:|https?:\/\/)/i;
 
 /** A row flung past unmounts before this long, and never asks the computer for its picture. */
 const FETCH_DELAY = 180;
-
-/** Pictures already asked for: a row that comes back shows its picture without that wait. */
-const requested = new Set<string>();
-const resolvedUris = new Map<string, string>();
-const hostImages = new HostImageCache();
-
-/** Width ÷ height of pictures seen, so a row keeps its height when it comes back. */
-const ratios = new Map<string, number>();
 
 export interface LoadedImage {
   /** Ready to draw; undefined while loading or after a failure. */
@@ -75,11 +75,12 @@ export function useImage(block: ImageBlock | AudioBlock): LoadedImage {
     () => (!block.data && block.uri && !reference && !DIRECT_URI.test(block.uri) ? fileTarget(block.uri, base) : undefined),
     [block.data, block.uri, reference, base],
   );
-  const key = reference
-    ? `event:${sessionId} ${reference}`
-    : hostFile && connection
-      ? `file:${connection.key}\0${hostFile.path}`
-      : undefined;
+  const key =
+    reference && connection
+      ? `event:${connection.key}\0${sessionId} ${reference}`
+      : hostFile && connection
+        ? `file:${connection.key}\0${hostFile.path}`
+        : undefined;
   const cachedUri = key ? (reference ? resolvedUris.get(key) : hostImages.peek(key)) : undefined;
   const [loaded, setLoaded] = useState<{ key: string; uri: string } | null>(() => (key && cachedUri ? { key, uri: cachedUri } : null));
   const [failed, setFailed] = useState<{ key: string; message?: string } | null>(null);
@@ -94,7 +95,7 @@ export function useImage(block: ImageBlock | AudioBlock): LoadedImage {
     }
     let cancelled = false;
     const load = () => {
-      requested.add(key);
+      markImageRequested(key);
       const task = reference && sessionId && connection
         ? connection.store.getState().loadImage(sessionId, reference).then((uri) => {
             resolvedUris.set(key, uri);
@@ -108,13 +109,13 @@ export function useImage(block: ImageBlock | AudioBlock): LoadedImage {
           if (!cancelled) setLoaded({ key, uri });
         },
         (reason: unknown) => {
-          requested.delete(key);
+          imageRequested.delete(key);
           const message = reason instanceof Error && reason.message ? reason.message : undefined;
           if (!cancelled) setFailed({ key, message });
         },
       );
     };
-    if (requested.has(key)) {
+    if (imageRequested.has(key)) {
       load();
       return () => {
         cancelled = true;
@@ -834,11 +835,14 @@ function SingleImage({
   onError?: (message?: string) => void;
 }) {
   const sessionId = useTimelineSession();
-  const known = !block.data && block.uri ? `${sessionId ?? ""} ${block.uri}` : undefined;
-  const [ratio, setRatio] = useState(() => (known ? ratios.get(known) : undefined) ?? 4 / 3);
+  const connection = useOptionalConnection();
+  const known = !block.data && block.uri
+    ? `${connection ? `event:${connection.key}\0` : ""}${sessionId ?? ""} ${block.uri}`
+    : undefined;
+  const [ratio, setRatio] = useState(() => (known ? imageRatios.get(known) : undefined) ?? 4 / 3);
   const onRatio = useCallback(
     (value: number) => {
-      if (known) ratios.set(known, value);
+      if (known) rememberImageRatio(known, value);
       setRatio((current) => (Math.abs(current - value) > 0.02 ? value : current));
     },
     [known],

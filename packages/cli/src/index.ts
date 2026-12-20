@@ -106,7 +106,11 @@ const hostCmd = program
           process.stderr.write(`  LAN gateway: ${lanResult.gatewayUrl}${lanResult.startedLocalGateway ? " (started local gateway)" : ""}\n`);
           process.stderr.write("  Pair your phone on the same Wi-Fi with: linkshell pair\n");
         } else {
-          process.stderr.write("  LAN mode disabled.\n");
+          process.stderr.write(
+            lanResult.stoppedLocalGateway
+              ? "  LAN mode disabled (stopped local gateway).\n"
+              : "  LAN mode disabled.\n",
+          );
         }
       }
       if (options.gateway) {

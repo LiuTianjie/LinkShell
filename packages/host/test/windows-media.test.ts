@@ -349,9 +349,20 @@ describe("WindowsNativeFusionMedia (native multi-transceiver WGC/DXGI engine)", 
     expect(errors).toEqual([{ key: "w:42", message: "窗口已关闭" }]);
 
     media.close("w:42");
+    // Non-16:9 monitor (e.g., 16:10 2560x1600 scaled to 1920x1200) honors explicit height instead of 16:9 hardcode.
+    media.openMonitor("d0", 0, 1920, 30, 1_500_000, () => [], 1200);
+    expect(proc.sent.at(-1)).toMatchObject({
+      t: "fusion.stream.open",
+      id: media.id,
+      key: "d0",
+      kind: "monitor",
+      width: 1920,
+      height: 1200,
+    });
+    media.close("d0");
     media.end();
     expect(proc.sent.slice(-2)).toEqual([
-      { t: "fusion.stream.close", id: media.id, key: "w:42" },
+      { t: "fusion.stream.close", id: media.id, key: "d0" },
       { t: "fusion.close", id: media.id },
     ]);
     engine.close();

@@ -780,7 +780,15 @@ export class HostRpcServer {
         if (previous) terminals.detach(params.terminalId, previous);
         const listener: OutputListener = (seq, data, geometry) =>
           context.peer.notify("terminal.output", { terminalId: params.terminalId, seq, data, ...geometry });
-        const attached = terminals.attach(params.terminalId, listener, params.fromSeq, params.replayFormat, params.fromFrame, params.snapshot);
+        const attached = terminals.attach(
+          params.terminalId,
+          listener,
+          params.fromSeq,
+          params.replayFormat,
+          params.fromFrame,
+          params.snapshot,
+          context.bufferedAmount ? { bufferedAmount: context.bufferedAmount } : undefined,
+        );
         context.terminals.set(params.terminalId, listener);
         return attached;
       },

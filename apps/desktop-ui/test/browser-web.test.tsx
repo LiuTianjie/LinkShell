@@ -32,6 +32,7 @@ import {
   type WebAccountAuth,
 } from "../src/core";
 import { DesktopAppShell } from "../src/features/shell";
+import { PreviewPanel } from "../src/features/inspector/PreviewPanel";
 import { SignInPairModal, SystemHostModal } from "../src/features/system";
 import { DialogProvider, Popover, PopoverContent, PopoverTrigger } from "../src/primitives";
 
@@ -447,5 +448,49 @@ describe("Unified Browser Workspace (@linkshell/desktop-ui in data-shell='browse
     expect(content.style.position).toBe("fixed");
     expect(content.style.left).toMatch(/^\d+px$/);
     expect(content.style.top).toMatch(/^\d+px$/);
+  });
+
+  it("hides broken local 127.0.0.1 external-open CTA and shows WEB_PREVIEW_ORIGIN hint in browser mode", async () => {
+    window.__LINKSHELL_CONFIG__ = { deployment: "official" };
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    const mockConn = {
+      computer: {
+        key: "wss://gateway.itool.tech#remote-1",
+        gateway: "wss://gateway.itool.tech",
+        machine: { id: "remote-1", name: "Remote Mac", signKey: "s", boxKey: "b", online: true, via: "account" },
+      },
+      link: {
+        call: vi.fn(async (method: string) => {
+          if (method === "ports.list") {
+            return { ports: [{ port: 3000, process: "vite", http: true, title: "Dev App" }] };
+          }
+          return {};
+        }),
+      },
+      store: {
+        getState: () => ({ status: "online", sessions: {} }),
+        subscribe: () => () => {},
+      },
+    } as unknown as import("../src/core").Connection;
+
+    mount(
+      <PreviewPanel
+        computerKey="wss://gateway.itool.tech#remote-1"
+        connection={mockConn}
+        online
+        requestedPort={3000}
+        requestNonce={1}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // No broken external-open button targeting viewer's own 127.0.0.1 in browser mode.
+    expect(host.querySelector(".ls-preview-external-btn")).toBeNull();
+    expect(host.querySelector(".ls-preview-row-external-btn")).toBeNull();
+    expect(host.textContent).toContain("WEB_PREVIEW_ORIGIN");
+    expect(host.textContent).not.toContain("在系统浏览器中打开");
+    expect(openSpy).not.toHaveBeenCalled();
   });
 });

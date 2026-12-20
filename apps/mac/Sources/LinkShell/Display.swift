@@ -91,14 +91,98 @@ struct Display {
     return screen >= 0 && screen < displays.count ? displays[screen] : nil
   }
 
-  var screen: NSScreen? {
-    NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }
+  /// Thread-safe snapshot of AppKit `NSScreen` metadata (`maximumFramesPerSecond`, `localizedName`)
+  /// updated strictly on the main thread so background callers never touch `NSScreen.screens` off main.
+  private final class ScreenInfoCache {
+    static let shared = ScreenInfoCache()
+
+    private let lock = NSLock()
+    private var info: [CGDirectDisplayID: (hz: Int, name: String)] = [:]
+    private var initialized = false
+    private var observerInstalled = false
+    private var refreshScheduled = false
+
+    func refreshOnMain() {
+      guard Thread.isMainThread else {
+        scheduleRefresh()
+        return
+      }
+      var shouldInstallObserver = false
+      lock.lock()
+      if !observerInstalled {
+        observerInstalled = true
+        shouldInstallObserver = true
+      }
+      refreshScheduled = false
+      lock.unlock()
+
+      if shouldInstallObserver {
+        NotificationCenter.default.addObserver(
+          forName: NSApplication.didChangeScreenParametersNotification,
+          object: nil,
+          queue: .main
+        ) { [weak self] _ in
+          self?.refreshOnMain()
+        }
+      }
+
+      var snapshot: [CGDirectDisplayID: (hz: Int, name: String)] = [:]
+      for s in NSScreen.screens {
+        if let num = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+          snapshot[num.uint32Value] = (s.maximumFramesPerSecond, s.localizedName)
+        }
+      }
+      lock.lock()
+      info = snapshot
+      initialized = true
+      lock.unlock()
+    }
+
+    func lookup(_ id: CGDirectDisplayID) -> (hz: Int, name: String)? {
+      if Thread.isMainThread {
+        refreshOnMain()
+        lock.lock()
+        defer { lock.unlock() }
+        return info[id]
+      }
+      lock.lock()
+      let result = info[id]
+      let needsRefresh = !initialized && !refreshScheduled
+      if needsRefresh { refreshScheduled = true }
+      lock.unlock()
+      if needsRefresh {
+        DispatchQueue.main.async { [weak self] in
+          self?.refreshOnMain()
+        }
+      }
+      return result
+    }
+
+    private func scheduleRefresh() {
+      lock.lock()
+      let shouldSchedule = !refreshScheduled
+      if shouldSchedule { refreshScheduled = true }
+      lock.unlock()
+      if shouldSchedule {
+        DispatchQueue.main.async { [weak self] in
+          self?.refreshOnMain()
+        }
+      }
+    }
   }
 
-  /// Display refresh rate in Hz. Checks both `NSScreen.maximumFramesPerSecond` (ProMotion) and
-  /// `CGDisplayCopyDisplayMode` (virtual displays before `NSScreen` refreshes), falling back to 60.
+  /// Main-thread-only `NSScreen` lookup (returns `nil` off-main to avoid AppKit thread violations).
+  var screen: NSScreen? {
+    guard Thread.isMainThread else { return nil }
+    ScreenInfoCache.shared.refreshOnMain()
+    return NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }
+  }
+
+  /// Display refresh rate in Hz. Safe on any thread: combines cached main-thread `NSScreen`
+  /// ProMotion metadata with `CGDisplayCopyDisplayMode` (virtual displays before `NSScreen` refreshes),
+  /// falling back to 60.
   var refreshRate: Int {
-    let screenHz = screen?.maximumFramesPerSecond ?? 0
+    let screenHz = ScreenInfoCache.shared.lookup(id)?.hz ?? 0
     let modeHz = Int((CGDisplayCopyDisplayMode(id)?.refreshRate ?? 0).rounded())
     return Self.resolveRefreshRate(screenHz: screenHz, modeHz: modeHz)
   }
@@ -125,11 +209,14 @@ struct Display {
   /// The answer to `displays`: `w` and `h` in pixels, `name` as System Settings shows it.
   static func list() -> [[String: Any]] {
     let main = CGMainDisplayID()
+    if Thread.isMainThread {
+      ScreenInfoCache.shared.refreshOnMain()
+    }
     return all.enumerated().map { screen, display in
       [
         "screen": screen,
         "id": Int(display.id),
-        "name": display.screen?.localizedName ?? "",
+        "name": ScreenInfoCache.shared.lookup(display.id)?.name ?? "",
         "w": display.pixelWidth,
         "h": display.pixelHeight,
         "scale": display.scale,

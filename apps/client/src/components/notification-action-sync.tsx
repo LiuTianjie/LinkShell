@@ -55,7 +55,7 @@ export function NotificationActionSync() {
   const status = useConnectionStatus();
   const actions = useActions();
   const sessions = useClient((s) => s.sessions);
-  const sessionsLoaded = useClient((s) => s.sessionsLoaded);
+  const sessionsSynced = useClient((s) => s.sessionsSynced);
   const views = useClient((s) => s.views);
   const [queue, setQueue] = useState<QueuedNotificationAction[]>([]);
 
@@ -76,7 +76,7 @@ export function NotificationActionSync() {
   const stateRef = useRef({
     computerKey: computer.key,
     online: status === "online",
-    sessionsLoaded,
+    sessionsSynced,
     link,
     actions,
     sessions,
@@ -85,7 +85,7 @@ export function NotificationActionSync() {
   stateRef.current = {
     computerKey: computer.key,
     online: status === "online",
-    sessionsLoaded,
+    sessionsSynced,
     link,
     actions,
     sessions,
@@ -152,7 +152,9 @@ export function NotificationActionSync() {
       setQueue((prev) => [...prev]);
     }, Math.max(50, soonestExpiry - now));
 
-    if (status === "online" && sessionsLoaded) {
+    // Wait until `sessions.list` has actually synced on this online connection before validating
+    // approval actions, so a stale cold-start snapshot can never drop a fresh lock-screen approval.
+    if (status === "online" && sessionsSynced) {
       const ready: QueuedNotificationAction[] = [];
       const waiting: QueuedNotificationAction[] = [];
       for (const entry of queue) {
@@ -174,7 +176,7 @@ export function NotificationActionSync() {
     }
 
     return () => clearTimeout(timer);
-  }, [queue, status, sessionsLoaded, computer.key, link]);
+  }, [queue, status, sessionsSynced, computer.key, link]);
 
   return null;
 }

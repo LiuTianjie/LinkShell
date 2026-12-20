@@ -29,6 +29,7 @@ const harness = vi.hoisted(() => {
     lanHosts: [] as Array<{ name: string; host: string; port: number; machineId?: string; displayName?: string }>,
     status: "online",
     sessionsLoaded: false,
+    sessionsSynced: false,
     sessions: {} as Record<string, SessionSummary>,
     ready: {} as Record<string, true>,
     views: {} as Record<string, { permissions?: SessionSummary["permission"][] }>,
@@ -174,12 +175,14 @@ vi.mock("@/lib/client", () => ({
   useClient: (select: (state: {
     status: string;
     sessionsLoaded: boolean;
+    sessionsSynced: boolean;
     ready: Record<string, true>;
     sessions: Record<string, SessionSummary>;
     views: Record<string, { permissions?: SessionSummary["permission"][] }>;
   }) => unknown) => select({
     status: harness.status,
     sessionsLoaded: harness.sessionsLoaded,
+    sessionsSynced: harness.sessionsSynced,
     ready: harness.ready,
     sessions: harness.sessions,
     views: harness.views,
@@ -252,6 +255,7 @@ describe("ActivityActionScreen fixes", () => {
     harness.lanHosts = [];
     harness.status = "online";
     harness.sessionsLoaded = false;
+    harness.sessionsSynced = false;
     harness.sessions = {};
     harness.ready = {};
     harness.views = {};
@@ -299,8 +303,34 @@ describe("ActivityActionScreen fixes", () => {
     expect(harness.selectComputer).toHaveBeenCalledWith("direct:ws://192.168.1.42:7878");
   });
 
-  it("fails fast with Chinese error when sessionsLoaded is true and the session no longer exists", async () => {
+  it("waits for remote sessionsSynced during cold-start snapshot hydration instead of falsely failing with session-not-found", async () => {
+    // Cold start: snapshot hydrated (`sessionsLoaded: true`), but remote `sessions.list` has not completed yet (`sessionsSynced: false`).
     harness.sessionsLoaded = true;
+    harness.sessionsSynced = false;
+    harness.sessions = {};
+    harness.ready = {};
+
+    renderScreen();
+    await vi.advanceTimersByTimeAsync(0);
+    renderScreen();
+    renderScreen();
+
+    // Must stay in loading/syncing state instead of rejecting as missing!
+    expect(harness.lastEmptyMessage).toBe("");
+    expect(harness.respond).not.toHaveBeenCalled();
+
+    // Once remote sessions.list finishes and populates the session, approval dispatches cleanly.
+    harness.sessionsSynced = true;
+    harness.sessions = { "sess-1": sampleSession };
+    harness.ready = { "sess-1": true };
+    renderScreen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(harness.respond).toHaveBeenCalledWith("sess-1", "perm-1", "accept");
+  });
+
+  it("fails fast with Chinese error when sessionsSynced is true and the session no longer exists", async () => {
+    harness.sessionsLoaded = true;
+    harness.sessionsSynced = true;
     harness.sessions = {};
     harness.ready = {};
 
@@ -316,6 +346,7 @@ describe("ActivityActionScreen fixes", () => {
 
   it("preserves a queued Lock Screen action B in the native queue instead of wiping it with CommonActions.reset", async () => {
     harness.sessionsLoaded = true;
+    harness.sessionsSynced = true;
     harness.sessions = { "sess-1": sampleSession };
     harness.ready = { "sess-1": true };
     harness.pendingActionId.mockResolvedValue("act-b");
@@ -332,6 +363,7 @@ describe("ActivityActionScreen fixes", () => {
 
   it("does not wipe a stacked action B via CommonActions.reset when action A completes in the background", async () => {
     harness.sessionsLoaded = true;
+    harness.sessionsSynced = true;
     harness.sessions = { "sess-1": sampleSession };
     harness.ready = { "sess-1": true };
     let finishRespond!: () => void;

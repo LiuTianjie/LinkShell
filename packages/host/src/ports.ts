@@ -263,6 +263,8 @@ export async function listPorts(options: { exclude?: number[] } = {}): Promise<P
 }
 
 const MAX_STREAMS = 96;
+/** Per-stream cap on queued outbound bytes to a slow local server so uploads cannot OOM the host. */
+const MAX_LOCAL_WRITE_BYTES = 16 * 1024 * 1024;
 
 /** One device connection's open streams; all end when the connection does. */
 export class ProxyStreams {
@@ -281,6 +283,7 @@ export class ProxyStreams {
     /** The connection's direct channel, when it can have one: streams asked onto it skip the RPC channel. */
     private readonly direct?: DirectPeer,
     private readonly connectSocket: (port: number) => Promise<Socket> = (port) => connectLoopback(port),
+    private readonly maxLocalWriteBytes = MAX_LOCAL_WRITE_BYTES,
   ) {}
 
   private pauseForRpcDrain(socket: Socket): void {
@@ -359,7 +362,15 @@ export class ProxyStreams {
       direct.detach(channel);
     };
     const channel = direct.attach({
-      data: (bytes) => socket.write(bytes),
+      data: (bytes) => {
+        if (socket.destroyed) return;
+        if (socket.writableLength + bytes.byteLength > this.maxLocalWriteBytes) {
+          failure = "本地服务接收过慢，预览连接已关闭";
+          socket.destroy(new Error(failure));
+          return;
+        }
+        socket.write(bytes);
+      },
       close: (lost) => {
         detachDirect();
         this.cleanups.delete(streamId);
@@ -401,8 +412,13 @@ export class ProxyStreams {
 
   write(streamId: string, data: string): void {
     const socket = this.streams.get(streamId);
-    if (!socket) throw RpcError.app("not_found", "这个预览连接已关闭");
-    socket.write(Buffer.from(data, "base64"));
+    if (!socket || socket.destroyed) throw RpcError.app("not_found", "这个预览连接已关闭");
+    const chunk = Buffer.from(data, "base64");
+    if (socket.writableLength + chunk.byteLength > this.maxLocalWriteBytes) {
+      socket.destroy(new Error("本地服务接收过慢，预览连接已关闭"));
+      throw RpcError.app("busy", "本地服务接收过慢，预览连接已关闭");
+    }
+    socket.write(chunk);
   }
 
   /** The device hung up: finish sending, then close. */

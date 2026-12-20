@@ -54,7 +54,7 @@ class InputCursorController {
   std::optional<CursorShapePayload> PollShape(bool force = false);
 
  private:
-  bool ShouldForwardElevated(bool force_refresh);
+  bool ShouldForwardElevated(bool force_refresh, std::optional<POINT> target_pt = std::nullopt);
   bool ForwardToService(const json& event);
   void DrainServicePipe();
   void CloseServicePipe();
@@ -65,7 +65,7 @@ class InputCursorController {
   void SendUnicodeText(const std::string& utf8);
 
   static bool MapW3CCodeToScan(const std::string& code, WORD* out_scan, bool* out_extended);
-  static WORD MapNamedKeyToVk(const std::string& name, bool* out_extended);
+  static WORD MapNamedKeyToVk(const std::string& name, bool* out_extended, uint8_t* out_shift_state = nullptr);
 
   LogFn log_;
   mutable std::mutex mu_;

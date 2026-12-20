@@ -16,7 +16,8 @@ import {
   type ClientState,
   type ClientStore,
 } from "@linkshell/client-core";
-import { rememberComputerProfile, probeRelays, relayFor, reconnectRelays, selectedComputer, startRelays, useComputers, type Computer } from "./computers";
+import { accessTokenSecretKey, rememberComputerProfile, probeRelays, relayFor, reconnectRelays, selectedComputer, startRelays, useComputers, type Computer } from "./computers";
+import { clearAttachmentImageCaches } from "./image-cache";
 import { deviceIdentity } from "./identity";
 import { HybridLanGatewaySocket } from "./lan-socket";
 import { DEFAULT_HOST_URL } from "./settings";
@@ -75,7 +76,7 @@ function fallbackComputer(): Computer {
 
 /** The token an access-password unlock returned, per computer: reconnects don't ask again. */
 export function accessToken(computer: Computer) {
-  const key = `linkshell.access.${computer.key.replace(/[^A-Za-z0-9._-]/g, "_")}`;
+  const key = accessTokenSecretKey(computer.key);
   return {
     load: () => readSecret<string>(key),
     save: (token: string | undefined) => {
@@ -151,6 +152,9 @@ function createConnection(computer: Computer): Connection {
             if (!active.lanUrl) return openGateway();
             const lanUrl = active.lanUrl;
             const lanE2ee = Boolean(active.lanE2ee);
+            // The LAN URL is the computer's `--lan` gateway (`/v2/connect`), so it goes through a
+            // tunnel like the public one. Its relay lives while the URL is saved; replacing or
+            // clearing the URL drops it (`dropRelayIfUnused` in `setLanUrl`).
             return new HybridLanGatewaySocket({
               openLan: () =>
                 lanE2ee
@@ -278,6 +282,9 @@ export function ClientProvider({ children }: { children: ReactNode }) {
       clearRecovering();
     }
     const unwatchStatus = link.onStatus((status, error) => {
+      if (status === "locked") {
+        clearAttachmentImageCaches(connection.key);
+      }
       if (status === "online" || status === "locked" || status === "stopped" || (status === "reconnecting" && error && !temporaryDisconnect(error))) {
         clearRecovering();
       }
@@ -349,6 +356,8 @@ export function ClientProvider({ children }: { children: ReactNode }) {
               reconnectRelays({ force: true });
               link.reconnectNow(true);
             } else {
+              clearTimeout(latestTimer);
+              link.resumeLatest(false);
               clearRecovering();
               // Reconcile any session summary updates (such as answered desktop questions) missed while suspended.
               void (store.getState() as { refresh?: () => Promise<void> | void }).refresh?.();

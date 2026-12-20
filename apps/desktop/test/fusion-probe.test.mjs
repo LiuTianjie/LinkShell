@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createServer } from "node:net";
 import test from "node:test";
-import { fusionSlug, isFusionSlug, pickDirectFusionHost } from "../dist/main/fusion-probe.js";
+import { fusionSlug, isFusionSlug, pickDirectFusionHost, quoteWindowsCommandArg, sanitizeFusionPathSegment } from "../dist/main/fusion-probe.js";
 
 function fakeSocket(behavior) {
   const emitter = new EventEmitter();
@@ -80,4 +80,27 @@ test("pickDirectFusionHost rejects an address that accepts TCP but never answers
     fake.close();
     real.close();
   }
+});
+
+test("sanitizeFusionPathSegment blocks traversal while preserving normal computer and app names", () => {
+  assert.equal(sanitizeFusionPathSegment("MacBook Pro"), "MacBook Pro");
+  assert.equal(sanitizeFusionPathSegment("开发机 01 (Studio)"), "开发机 01 (Studio)");
+  assert.equal(sanitizeFusionPathSegment("work.mac"), "work.mac");
+  assert.equal(sanitizeFusionPathSegment("..", "fallback"), "fallback");
+  assert.equal(sanitizeFusionPathSegment(".", "fallback"), "fallback");
+  assert.equal(sanitizeFusionPathSegment("...", "fallback"), "fallback");
+  assert.equal(sanitizeFusionPathSegment("   ", "fallback"), "fallback");
+  assert.equal(sanitizeFusionPathSegment("../etc/passwd"), ".._etc_passwd");
+  assert.equal(sanitizeFusionPathSegment("..\\..\\Startup"), ".._.._Startup");
+  assert.equal(sanitizeFusionPathSegment("bad\x00name\x1f."), "badname");
+});
+
+test("quoteWindowsCommandArg escapes embedded quotes and trailing backslashes for CommandLineToArgvW", () => {
+  assert.equal(quoteWindowsCommandArg("com.apple.Safari"), "com.apple.Safari");
+  assert.equal(quoteWindowsCommandArg("com.apple.Safari", true), '"com.apple.Safari"');
+  assert.equal(quoteWindowsCommandArg(""), '""');
+  assert.equal(quoteWindowsCommandArg("C:\\Program Files\\LinkShell\\"), '"C:\\Program Files\\LinkShell\\\\"');
+  assert.equal(quoteWindowsCommandArg('x" --gpu-launcher="calc.exe'), '"x\\" --gpu-launcher=\\"calc.exe"');
+  assert.equal(quoteWindowsCommandArg('foo\\"'), '"foo\\\\\\""');
+  assert.equal(quoteWindowsCommandArg('a\\b\\', true), '"a\\b\\\\"');
 });

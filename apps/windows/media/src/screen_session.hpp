@@ -31,8 +31,11 @@ struct CaptureTarget {
   int screen = 0;
   int pic_w = 0;
   int pic_h = 0;
+  int disp_x = 0;
+  int disp_y = 0;
   int disp_w = 0;
   int disp_h = 0;
+  uintptr_t hmonitor = 0;
   bool has_active_monitor = false;
 
   bool operator==(const CaptureTarget&) const = default;
@@ -89,6 +92,7 @@ class ScreenSession {
   IpcChannel* ipc_;
 
   std::mutex mu_;
+  std::mutex audio_mu_;
   std::mutex close_mu_;
   bool cleaned_up_ = false;
   struct Lifetime {
@@ -148,8 +152,8 @@ class ScreenSession {
   std::unique_ptr<InputCursorController> input_;
   std::unique_ptr<AudioCapturer> audio_;
 
-  std::unique_ptr<PcObserver> pc_observer_;
-  std::vector<std::unique_ptr<DcObserver>> dc_observers_;
+  std::shared_ptr<PcObserver> pc_observer_;
+  std::vector<std::shared_ptr<DcObserver>> dc_observers_;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc_;
   webrtc::scoped_refptr<ScreenVideoTrackSource> source_;
   webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> transceiver_;

@@ -16,6 +16,8 @@ final class Control {
   private let link: Link
   private let boundsNow: () -> CGRect
   private let everyPosition: ((Double, Double) -> Void)?
+  private let dryRun: Bool
+  private let trustedOverride: Bool?
   private var bounds: CGRect
   private var position: CGPoint
   private var held: [String: Bool] = [:]
@@ -26,6 +28,7 @@ final class Control {
   private var keysDown: Set<CGKeyCode> = []
   private var modifiersDown: Set<CGKeyCode> = []
   private var heldFlags: CGEventFlags { PhysicalKeys.flags(of: modifiersDown) }
+  private var allHeldFlags: CGEventFlags { heldFlags.union(Keys.flags(Array(holding.values.joined()))) }
   private var lastMove = Date.distantPast
   private var lastReported = CGPoint(x: -1, y: -1)
 
@@ -35,14 +38,28 @@ final class Control {
   /// `everyPosition`: for a viewer that draws the pointer itself (a video track has none in its
   /// picture) — it is given every place the pointer is. Without it the viewer's picture shows
   /// the pointer, and the host is told (`cursor`) only where someone else moved it to.
-  init(id: String?, link: Link, bounds: @escaping () -> CGRect, everyPosition: ((Double, Double) -> Void)? = nil) {
+  init(
+    id: String?,
+    link: Link,
+    bounds: @escaping () -> CGRect,
+    everyPosition: ((Double, Double) -> Void)? = nil,
+    dryRun: Bool = Launch.dryRun,
+    trustedOverride: Bool? = nil
+  ) {
     self.id = id
     self.link = link
     boundsNow = bounds
     self.everyPosition = everyPosition
+    self.dryRun = dryRun
+    self.trustedOverride = trustedOverride
     self.bounds = bounds()
     position = CGEvent(source: nil)?.location ?? CGPoint(x: self.bounds.midX, y: self.bounds.midY)
     Keys.warmLayout()
+  }
+
+  private func isTrusted(cached: Bool) -> Bool {
+    if let trustedOverride { return trustedOverride }
+    return cached ? Permissions.cachedTrusted() : Permissions.trusted()
   }
 
   /// The display a `screen` number means (see `Display.at`); the main one when there is no such.
@@ -57,7 +74,7 @@ final class Control {
   }
 
   private func post(_ event: CGEvent?, _ what: [String: Any]) {
-    if Launch.dryRun {
+    if dryRun {
       tell(what.merging(["t": "posted"]) { current, _ in current })
       return
     }
@@ -81,7 +98,7 @@ final class Control {
 
   /// Zero-dictionary fast path for 120-250 Hz pointer moves from `ScreenSession`.
   func handleMove(x: Double, y: Double) {
-    guard Permissions.cachedTrusted(), let target = point(x: x, y: y) else { return }
+    guard isTrusted(cached: true), let target = point(x: x, y: y) else { return }
     move(to: target)
   }
 
@@ -103,7 +120,7 @@ final class Control {
     let delta = Control.mouseDelta(from: position, to: target, bounds: bounds, dragging: kind != .mouseMoved)
     event?.setIntegerValueField(.mouseEventDeltaX, value: delta.dx)
     event?.setIntegerValueField(.mouseEventDeltaY, value: delta.dy)
-    event?.flags = heldFlags
+    event?.flags = allHeldFlags
     position = target
     lastMove = Date()
     post(event, ["kind": kind == .mouseMoved ? "move" : "drag", "x": Double(target.x), "y": Double(target.y)])
@@ -154,7 +171,10 @@ final class Control {
     if !down {
       let own = holding.removeValue(forKey: name) ?? []
       let others = Set(holding.values.joined())
-      _ = modifiers(own.filter { !others.contains($0) }, down: false, over: flags)
+      let toRelease = own.filter { mod in
+        !others.contains(mod) && !heldFlags.contains(Keys.flags([mod]))
+      }
+      _ = modifiers(toRelease, down: false, over: flags)
     }
   }
 
@@ -165,26 +185,30 @@ final class Control {
     guard let key = PhysicalKeys.macKeys[code] else { return }
     if PhysicalKeys.modifier(key) != nil {
       guard down ? modifiersDown.insert(key).inserted : modifiersDown.remove(key) != nil else { return }
+      let flags = allHeldFlags
       let event = CGEvent(keyboardEventSource: Control.source, virtualKey: key, keyDown: down)
       event?.type = .flagsChanged
-      event?.flags = heldFlags
-      return post(event, ["kind": down ? "moddown" : "modup", "c": code, "flags": heldFlags.rawValue])
+      event?.flags = flags
+      return post(event, ["kind": down ? "moddown" : "modup", "c": code, "flags": flags.rawValue])
     }
     if down { keysDown.insert(key) } else if keysDown.remove(key) == nil { return }
+    let flags = allHeldFlags
     let event = CGEvent(keyboardEventSource: Control.source, virtualKey: key, keyDown: down)
-    event?.flags = heldFlags
+    event?.flags = flags
     if down, again { event?.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
-    post(event, ["kind": down ? "keydown" : "keyup", "c": code, "code": Int(key), "repeat": down && again, "flags": heldFlags.rawValue])
+    post(event, ["kind": down ? "keydown" : "keyup", "c": code, "code": Int(key), "repeat": down && again, "flags": flags.rawValue])
   }
 
   private func key(_ code: CGKeyCode, with names: [String], name: String) {
-    let modifiers = self.modifiers(names, down: true)
+    let existingFlags = allHeldFlags
+    let extraNames = names.filter { !existingFlags.contains(Keys.flags([$0])) }
+    let modifiers = self.modifiers(extraNames, down: true, over: existingFlags)
     for down in [true, false] {
       let event = CGEvent(keyboardEventSource: Control.source, virtualKey: code, keyDown: down)
       event?.flags = modifiers
       post(event, ["kind": down ? "keydown" : "keyup", "k": name, "code": Int(code), "flags": modifiers.rawValue])
     }
-    _ = self.modifiers(names, down: false, over: modifiers)
+    _ = self.modifiers(extraNames, down: false, over: modifiers)
   }
 
   private func type(_ text: String) {
@@ -211,7 +235,13 @@ final class Control {
   func releaseAll() {
     // What was pressed was pressed with the permission. Should it have been taken away since,
     // nothing is posted: an event posted without it has the system ask for it.
-    guard Permissions.trusted() else { return }
+    guard isTrusted(cached: false) else {
+      held.removeAll()
+      holding.removeAll()
+      keysDown.removeAll()
+      modifiersDown.removeAll()
+      return
+    }
     for (name, down) in held where down { button(name, down: false, clicks: 1, with: []) }
     for key in keysDown { if let code = PhysicalKeys.codes[key] { physical(code, down: false, again: false) } }
     for key in modifiersDown { if let code = PhysicalKeys.codes[key] { physical(code, down: false, again: false) } }
@@ -224,7 +254,7 @@ final class Control {
       if Thread.isMainThread { Setup.open() } else { DispatchQueue.main.async { Setup.open() } }
       return
     }
-    guard Permissions.cachedTrusted() else { return }
+    guard isTrusted(cached: true) else { return }
     switch kind {
     case "move":
       if let target = point(command) { move(to: target) }

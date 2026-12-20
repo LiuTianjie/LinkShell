@@ -57,6 +57,7 @@ import {
   LOCAL_ARCHIVE,
   PREVIEW_LENGTH,
   RENAMED,
+  toQueuedSummary,
   TITLE_LENGTH,
   applyLiveSummaryDecorations,
   buildSubagentsList,
@@ -123,6 +124,8 @@ export class SessionHub {
   private readonly permissionsInFlight = new Map<string, Promise<void>>();
   private readonly claimedPermissions = new Set<string>();
   private readonly activeGoals = new Set<string>();
+  /** Sessions with durable `queued_messages` rows in SQLite that don't need to pin a LiveSession while idle. */
+  private readonly persistedQueueIds = new Set<string>();
   /**
    * Time window of an idle read-only `driver.attach()` per session. If an agent's own
    * `session/load` or `thread/resume` touched its metadata timestamp during that exact
@@ -261,9 +264,10 @@ export class SessionHub {
     }
     for (const id of this.store.resetLiveSessions()) this.pendingQuestions.delete(id);
     const recovered = this.store.recoverQueuesOnStartup();
-    for (const [sessionId, rows] of recovered.queued) {
-      const live = this.liveFor(sessionId);
-      live.held = rows.map((row) => ({ clientMessageId: row.clientMessageId, content: row.content }));
+    for (const sessionId of recovered.queued.keys()) {
+      // Keep recovered queued messages in SQLite until the session is touched instead of
+      // pinning LiveSession memory for every idle session across Host restarts.
+      this.persistedQueueIds.add(sessionId);
     }
     for (const row of recovered.indeterminate) {
       const preview = compact(textOf(row.content), 80);
@@ -372,7 +376,7 @@ export class SessionHub {
   private reconcileNativeSession(driver: AgentDriver, session: SessionSummary): void {
     if (!driver.nativeSessionAvailability) return;
     const live = this.live.get(session.id);
-    if (live?.turnActive || live?.held.length || this.desktops.has(session.id)) return;
+    if (live?.turnActive || live?.held.length || this.persistedQueueIds.has(session.id) || this.desktops.has(session.id)) return;
     const availability = driver.nativeSessionAvailability(session.nativeId, session.cwd);
     if (availability === "missing") this.hideMissingSession(session);
     else if (availability === "available" && this.store.isNativeMissing(session.id)) {
@@ -839,7 +843,16 @@ export class SessionHub {
   private decorate(summary: SessionSummary): SessionSummary {
     summary = this.withLineage({ ...summary, asyncQuestions: this.questionsOf(summary.id) });
     const live = this.live.get(summary.id);
-    if (!live) return this.withWorktree(summary);
+    if (!live) {
+      const base = this.withWorktree(summary);
+      if (!this.persistedQueueIds.has(summary.id)) return base;
+      const rows = this.store.listQueuedMessages(summary.id);
+      if (rows.length === 0) {
+        this.persistedQueueIds.delete(summary.id);
+        return base;
+      }
+      return { ...base, queue: rows.map((row) => toQueuedSummary(row.clientMessageId, row.content)) };
+    }
     const tasks = this.tasksOf(summary.id, live);
     const subagents = live.attached ? this.subagentsOf(summary.id, live) : undefined;
     return applyLiveSummaryDecorations(this.withWorktree(summary), live, tasks, subagents);
@@ -1391,8 +1404,8 @@ export class SessionHub {
       const live = this.live.get(sessionId);
       if (!live || live.subscribers.size > 0 || live.attaching || live.detaching || live.importing || live.buffer) return;
       const tasks = this.tasksOf(sessionId, live);
-      const working = live.turnActive || live.permissions.size > 0 || !!live.queue?.length || live.held.length > 0
-        || !!live.sendingHeld || !!live.settingsChange
+      const working = live.turnActive || live.permissions.size > 0 || !!live.queue?.length
+        || !!live.sendingHeld || !!live.recheckingHeld || !!live.settingsChange
         || [...tasks.values()].some((task) => task.state === "running")
         || [...(live.subagents?.values() ?? [])].some((state) => subagentRunning(state));
       // Something is under way: looked at again later.
@@ -1424,11 +1437,18 @@ export class SessionHub {
     if (this.live.get(sessionId) !== live) return;
     if (live.attached || live.driverAttached || live.attaching || live.detaching || live.importing || live.buffer) return;
     if (live.subscribers.size > 0 || live.turnActive || live.permissions.size > 0) return;
-    if (live.queue?.length || live.held.length > 0 || live.sendingHeld || live.settingsChange) return;
+    if (live.queue?.length || live.sendingHeld || live.recheckingHeld || live.settingsChange) return;
     const tasks = this.tasksOf(sessionId, live);
     if ([...tasks.values()].some((task) => task.state === "running")) return;
     if ([...(live.subagents?.values() ?? [])].some((state) => subagentRunning(state))) return;
     if (live.pendingCompaction) this.compactSessionChunks(sessionId);
+    if (live.held.length > 0) {
+      // Queued entries remain durably stored in SQLite; remember to re-hydrate lazily when needed.
+      this.persistedQueueIds.add(sessionId);
+      live.held.length = 0;
+    } else {
+      this.persistedQueueIds.delete(sessionId);
+    }
     live.messageText.clear();
     this.pendingQuestions.delete(sessionId);
     for (const key of this.claimedPermissions) {
@@ -1469,6 +1489,7 @@ export class SessionHub {
     if (whenBusy === "queue" && !answersQuestion && (live.turnActive || live.held.length > 0)) {
       const outcome = this.store.enqueueClientMessage(sessionId, clientMessageId, content);
       if (outcome === "duplicate") return "duplicate";
+      this.persistedQueueIds.add(sessionId);
       if (!live.held.some((entry) => entry.clientMessageId === clientMessageId)) {
         live.held.push({ clientMessageId, content });
         this.announce(sessionId);
@@ -1526,6 +1547,7 @@ export class SessionHub {
     const persisted = this.store.unqueueClientMessage(sessionId, clientMessageId);
     if (heldIndex >= 0) {
       live.held.splice(heldIndex, 1);
+      if (live.held.length === 0) this.persistedQueueIds.delete(sessionId);
       this.announce(sessionId);
     }
     if (heldEntry || persisted.removed) {
@@ -1575,6 +1597,7 @@ export class SessionHub {
       return;
     }
     this.store.markQueuedDispatching(sessionId, item.clientMessageId);
+    if (live.held.length === 0) this.persistedQueueIds.delete(sessionId);
     this.announce(sessionId);
     try {
       try {
@@ -1587,6 +1610,7 @@ export class SessionHub {
       if (delivery === "queued") await driver.sendQueuedNow?.(summary.nativeId, item.clientMessageId);
     } catch (error) {
       this.store.revertQueuedToPending(sessionId, item.clientMessageId);
+      this.persistedQueueIds.add(sessionId);
       live.held.unshift(item);
       this.store.reorderQueuedMessages(sessionId, live.held.map((entry) => entry.clientMessageId));
       this.announce(sessionId);
@@ -1647,11 +1671,14 @@ export class SessionHub {
       }
     } finally {
       live.sendingHeld = false;
+      if (live.held.length === 0) this.persistedQueueIds.delete(sessionId);
     }
     if (recheckTurnSeq !== undefined) {
       const expected = recheckTurnSeq;
+      live.recheckingHeld = true;
       const timer = setTimeout(() => {
         const current = this.live.get(sessionId);
+        if (current) current.recheckingHeld = false;
         if (!current || current.turnActive || (current.turnSeq ?? 0) !== expected || current.held.length === 0) return;
         void this.sendHeld(sessionId);
       }, 100);
@@ -1772,6 +1799,7 @@ export class SessionHub {
     const live = this.live.get(sessionId);
     live?.messageText.clear();
     this.live.delete(sessionId);
+    this.persistedQueueIds.delete(sessionId);
     this.pendingQuestions.delete(sessionId);
     for (const [key, entry] of this.recentCreates) {
       if (entry.sessionId === sessionId) this.recentCreates.delete(key);
@@ -1813,6 +1841,7 @@ export class SessionHub {
     if (live.held.length > 0) {
       for (const entry of live.held) this.store.releaseClientMessage(sessionId, entry.clientMessageId);
       live.held = [];
+      this.persistedQueueIds.delete(sessionId);
       this.announce(sessionId);
     }
     await this.requireDriver(summary.agent).cancel(summary.nativeId);
@@ -1997,13 +2026,17 @@ export class SessionHub {
   private liveFor(sessionId: string): LiveSession {
     let live = this.live.get(sessionId);
     if (!live) {
+      const held = this.persistedQueueIds.has(sessionId)
+        ? this.store.listQueuedMessages(sessionId).map((row) => ({ clientMessageId: row.clientMessageId, content: row.content }))
+        : [];
+      if (held.length === 0) this.persistedQueueIds.delete(sessionId);
       live = {
         attached: false,
         subscribers: new Set(),
         messageText: new Map(),
         permissions: new Map(),
         turnActive: false,
-        held: [],
+        held,
       };
       this.live.set(sessionId, live);
     }

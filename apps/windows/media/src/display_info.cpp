@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
 
 #include "common.hpp"
 
@@ -114,7 +115,8 @@ std::vector<DisplayInfo> EnumerateDisplays() {
   std::sort(collect.list.begin(), collect.list.end(), [](const DisplayInfo& a, const DisplayInfo& b) {
     if (a.main != b.main) return a.main > b.main;
     if (a.bounds.left != b.bounds.left) return a.bounds.left < b.bounds.left;
-    return a.bounds.top < b.bounds.top;
+    if (a.bounds.top != b.bounds.top) return a.bounds.top < b.bounds.top;
+    return _wcsicmp(a.device_name.c_str(), b.device_name.c_str()) < 0;
   });
 
   MatchDxgiOutputs(collect.list);
@@ -145,9 +147,14 @@ std::optional<DisplayInfo> FindDisplay(int screen) {
 std::pair<int, int> ComputePictureSize(int src_w, int src_h, int max_width) {
   if (src_w <= 0 || src_h <= 0) return {1920, 1080};
   int clamped_max_w = std::clamp(max_width, tuning::kNarrowestPicture, tuning::kWidestPicture);
-  double max_h = clamped_max_w > 2560 ? 2160.0 : (clamped_max_w > 1920 ? 1440.0 : 1080.0);
-  // Preserve ultrawide/portrait displays cleanly without upscaling.
-  double scale = std::min(1.0, std::min(static_cast<double>(clamped_max_w) / src_w, max_h / src_h));
+  double max_short = clamped_max_w > 2560 ? 2160.0 : (clamped_max_w > 1920 ? 1440.0 : 1080.0);
+  // Treat max_width as the long-edge budget so portrait/rotated displays (e.g. 1080x1920)
+  // keep full crisp resolution instead of squashing to 608x1080, while capping vertical
+  // height to 2160 so 4K portrait panels stay within hardware encoder limits.
+  const bool portrait = src_h > src_w;
+  const double limit_w = portrait ? max_short : static_cast<double>(clamped_max_w);
+  const double limit_h = portrait ? std::min<double>(static_cast<double>(clamped_max_w), 2160.0) : max_short;
+  double scale = std::min(1.0, std::min(limit_w / src_w, limit_h / src_h));
   int w = std::max(2, (static_cast<int>(std::round(src_w * scale)) / 2) * 2);
   int h = std::max(2, (static_cast<int>(std::round(src_h * scale)) / 2) * 2);
   return {w, h};

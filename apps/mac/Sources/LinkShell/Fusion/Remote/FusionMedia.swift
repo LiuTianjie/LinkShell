@@ -392,8 +392,7 @@ final class FusionMedia: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDele
   }
 
   static func refreshRate(_ display: Display) -> Int {
-    let cgHz = Int((CGDisplayCopyDisplayMode(display.id)?.refreshRate ?? 0).rounded())
-    return max(cgHz, display.screen?.maximumFramesPerSecond ?? 60, 60)
+    max(display.refreshRate, 60)
   }
 
   // MARK: Signalling (§5.2)

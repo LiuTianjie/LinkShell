@@ -107,4 +107,64 @@ describe("Claude MCP Apps", () => {
     expect(await apps.apps("s1")).toEqual([]);
     await expect(apps.resource("s1", { server: "broken", uri: "ui://x" })).rejects.toMatchObject({ appCode: "agent_error", message: expect.stringContaining("连不上 MCP 服务 broken") });
   });
+
+  it("reconnects once on dropped connection and deletes swept idle connections from the map", async () => {
+    const { configDir } = setup({ mcpServers: { flaky: { type: "http", url: "https://example.com/mcp" } } });
+    let connects = 0;
+    const apps = new ClaudeMcpApps({
+      env: () => ({ ...process.env, HOME: join(configDir, "..") }),
+      configDir,
+      cwdOf: () => "/nowhere",
+      lateDetail: () => {},
+      log: () => {},
+      connect: async () => {
+        const attempt = ++connects;
+        return {
+          readResource: async () => {
+            if (attempt === 1) throw new Error("Connection closed");
+            return { contents: [{ mimeType: "text/html;profile=mcp-app", text: "<html>recovered</html>" }] };
+          },
+          close: async () => {},
+        } as unknown as import("@modelcontextprotocol/sdk/client/index.js").Client;
+      },
+    });
+    open.push(apps);
+
+    // First call hits a dropped connection error, reconnects once, and succeeds.
+    const res = await apps.resource("s1", { server: "flaky", uri: "ui://flaky/view.html" });
+    expect(res.text).toBe("<html>recovered</html>");
+    expect(connects).toBe(2);
+
+    // Sweeping an idle connection deletes the entry from the internal connections map.
+    const internal = apps as unknown as {
+      connections: Map<string, { usedAt: number }>;
+      sweep?: ReturnType<typeof setInterval>;
+    };
+    expect(internal.connections.size).toBe(1);
+    for (const conn of internal.connections.values()) conn.usedAt = Date.now() - 20 * 60_000;
+    // Trigger sweep callback directly via fake-like manual invocation? Re-verify with vi.useFakeTimers on a dedicated instance.
+    const { vi } = await import("vitest");
+    vi.useFakeTimers();
+    try {
+      const sweptApps = new ClaudeMcpApps({
+        env: () => ({ ...process.env, HOME: join(configDir, "..") }),
+        configDir,
+        cwdOf: () => "/nowhere",
+        lateDetail: () => {},
+        log: () => {},
+        connect: async () => ({
+          readResource: async () => ({ contents: [{ mimeType: "text/html;profile=mcp-app", text: "<html>ok</html>" }] }),
+          close: async () => {},
+        }) as unknown as import("@modelcontextprotocol/sdk/client/index.js").Client,
+      });
+      open.push(sweptApps);
+      await sweptApps.resource("s1", { server: "flaky", uri: "ui://flaky/view.html" });
+      const sweptMap = (sweptApps as unknown as { connections: Map<string, unknown> }).connections;
+      expect(sweptMap.size).toBe(1);
+      await vi.advanceTimersByTimeAsync(11 * 60_000);
+      expect(sweptMap.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

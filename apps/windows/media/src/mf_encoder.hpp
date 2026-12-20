@@ -24,6 +24,8 @@
 
 namespace linkshell {
 
+class AsyncEventWaiter;
+
 // Native Windows Media Foundation Hardware MFT encoder (NVENC / AMF / QSV / Qualcomm ARM64)
 // with D3D11 zero-copy GPU texture input, live zero-restart SetRates, instant PLI IDR,
 // H.264 + HEVC (H.265) support, Mac-parity SendQueue admission, and Fusion SEI injection.
@@ -56,6 +58,7 @@ class MediaFoundationVideoEncoder : public webrtc::VideoEncoder {
     std::string fusion_layout;
     bool requested_key = false;
     int64_t encode_start_ms = 0;
+    int64_t sample_time_100ns = 0;
   };
 
   bool CreateMft(int width, int height, int fps, int bitrate_bps, bool try_hardware);
@@ -78,6 +81,7 @@ class MediaFoundationVideoEncoder : public webrtc::VideoEncoder {
   Microsoft::WRL::ComPtr<IMFTransform> mft_;
   Microsoft::WRL::ComPtr<ICodecAPI> codec_api_;
   Microsoft::WRL::ComPtr<IMFMediaEventGenerator> event_gen_;
+  Microsoft::WRL::ComPtr<AsyncEventWaiter> pending_waiter_;
   bool is_async_ = false;
   bool is_hardware_ = false;
   bool output_provides_samples_ = false;

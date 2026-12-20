@@ -545,6 +545,60 @@ describe("Wave 2C R3: linkshell-app://workspace origin, SidecarStateCoordinator,
       await flushAsync();
       expect(container.textContent).toContain("正在启动");
       expect(container.textContent).toContain("24h 常驻");
+
+      // 4. Switching hostMode from SystemSettingsPage requires explicit confirmation before invoking set-host-mode.
+      const prevCount = invoked.length;
+      const postedMessages: Record<string, unknown>[] = [];
+      window.linkshellDesktop = {
+        ...window.linkshellDesktop!,
+        postMessage: (msg: Record<string, unknown>) => {
+          postedMessages.push(msg);
+        },
+      };
+      routerStore.setState({ systemModal: { open: true, page: "settings" } });
+      managementStore.setState({
+        busy: false,
+        snapshot: {
+          revision: 10,
+          status: "running",
+          hostMode: "app",
+          serviceInstalled: false,
+          serviceRunning: false,
+          machine: { hostname: "Studio.local", hostVersion: "0.10.158" },
+          gateway: { status: "online", devices: [] },
+        },
+      });
+      act(() => {
+        root.render(
+          <I18nProvider>
+            <SystemHostModal />
+          </I18nProvider>,
+        );
+      });
+      await flushAsync();
+      const serviceTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((el) =>
+        el.textContent?.includes("24 小时后台常驻服务"),
+      );
+      expect(serviceTab).toBeTruthy();
+      act(() => {
+        serviceTab!.click();
+      });
+      await flushAsync();
+      // Must NOT invoke set-host-mode immediately; confirmation dialog must appear first.
+      expect(invoked.length).toBe(prevCount);
+      expect(document.body.textContent).toContain("切换为 24 小时后台常驻服务？");
+
+      // 5. External SSE snapshot updating hostMode notifies Electron main process so tray menu stays in sync.
+      applyPushedSnapshot({
+        revision: 100,
+        status: "running",
+        hostMode: "service",
+        serviceInstalled: true,
+        serviceRunning: true,
+        machine: { hostname: "Studio.local", hostVersion: "0.10.158" },
+        gateway: { status: "online", devices: [] },
+      });
+      expect(postedMessages).toContainEqual({ action: "hostMode", value: "service" });
     } finally {
       routerStore.getState().closeSystemModal();
       act(() => {

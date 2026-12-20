@@ -26,8 +26,59 @@ function defaultOpenDatabase(): SnapshotSQLiteDatabase | null {
   }
 }
 
-function cloneSnapshot(snapshot: ClientSnapshot): ClientSnapshot {
-  return JSON.parse(JSON.stringify(snapshot)) as ClientSnapshot;
+interface SerializedSnapshotRecord {
+  machineJson: string | null;
+  sessionsJson: string;
+  nextBefore: number | null;
+  nextBeforeId: string | null;
+  projectsJson: string;
+  views: { sessionId: string; json: string }[];
+  savedAt: number;
+}
+
+interface WrittenViewMeta {
+  ref: ClientSnapshot["views"][number];
+  ord: number;
+  skipped: boolean;
+}
+
+function parseSnapshotRecord(record: SerializedSnapshotRecord): ClientSnapshot | undefined {
+  try {
+    const sessions = JSON.parse(record.sessionsJson) as ClientSnapshot["sessions"];
+    const projects = JSON.parse(record.projectsJson) as ClientSnapshot["projects"];
+    if (!Array.isArray(sessions) || !Array.isArray(projects)) return undefined;
+    let machine: ClientSnapshot["machine"];
+    if (record.machineJson) {
+      try {
+        const parsed = JSON.parse(record.machineJson) as ClientSnapshot["machine"];
+        if (parsed && typeof parsed === "object" && !parsed.locked) machine = parsed;
+      } catch {
+        // Ignore corrupt machine metadata without losing cached sessions.
+      }
+    }
+    const views: ClientSnapshot["views"] = [];
+    for (const entry of record.views) {
+      try {
+        const parsed = JSON.parse(entry.json) as ClientSnapshot["views"][number];
+        if (parsed && typeof parsed.sessionId === "string" && Array.isArray(parsed.items)) {
+          views.push(parsed);
+        }
+      } catch {
+        // Skip one corrupt view entry cleanly.
+      }
+    }
+    return {
+      ...(machine ? { machine } : {}),
+      sessions,
+      ...(typeof record.nextBefore === "number" && Number.isFinite(record.nextBefore) ? { sessionsNextBefore: record.nextBefore } : {}),
+      ...(typeof record.nextBeforeId === "string" && record.nextBeforeId ? { sessionsNextBeforeId: record.nextBeforeId } : {}),
+      projects,
+      views,
+      savedAt: record.savedAt,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 export interface SyncSnapshotStorage extends SnapshotStorage {
@@ -39,11 +90,15 @@ export interface SyncSnapshotStorage extends SnapshotStorage {
 /**
  * Synchronous local SQLite snapshot cache for instant 0ms cold-start hydration of sessions,
  * projects, machine capabilities, and recent conversation timelines, falling back cleanly to
- * memory in tests or environments without native ExpoSQLite.
+ * memory ONLY when native SQLite is unavailable.
  */
 export function createSnapshotStorage(openDb: () => SnapshotSQLiteDatabase | null = defaultOpenDatabase): SyncSnapshotStorage {
   let db: SnapshotSQLiteDatabase | undefined;
-  const memory = new Map<string, ClientSnapshot>();
+  // Used ONLY when SQLite is unavailable so normal runs never pin ~48 MB of cloned snapshots in RAM.
+  const memory = new Map<string, SerializedSnapshotRecord>();
+  // Tracks immutable `SessionView` refs already committed to SQLite per computer so trailing-debounce
+  // saves only serialize and upsert views that actually changed.
+  const writtenViews = new Map<string, Map<string, WrittenViewMeta>>();
 
   const getDb = (): SnapshotSQLiteDatabase | null => {
     if (db !== undefined) return db;
@@ -95,6 +150,25 @@ export function createSnapshotStorage(openDb: () => SnapshotSQLiteDatabase | nul
     }
   };
 
+  const storeInMemoryFallback = (
+    key: string,
+    machineJson: string | null,
+    sessionsJson: string,
+    nextBefore: number | null,
+    nextBeforeId: string | null,
+    projectsJson: string,
+    views: { sessionId: string; json: string }[],
+    savedAt: number,
+  ) => {
+    memory.delete(key);
+    memory.set(key, { machineJson, sessionsJson, nextBefore, nextBeforeId, projectsJson, views, savedAt });
+    while (memory.size > MAX_CACHED_COMPUTERS) {
+      const oldest = memory.keys().next().value as string | undefined;
+      if (!oldest || oldest === key) break;
+      memory.delete(oldest);
+    }
+  };
+
   return {
     load(key: string): ClientSnapshot | undefined {
       if (!key || key === "none") return undefined;
@@ -142,7 +216,8 @@ export function createSnapshotStorage(openDb: () => SnapshotSQLiteDatabase | nul
               // Skip one corrupt view row cleanly.
             }
           }
-          const snapshot: ClientSnapshot = {
+          memory.delete(key);
+          return {
             ...(machine ? { machine } : {}),
             sessions,
             ...(typeof head.next_before === "number" && Number.isFinite(head.next_before) ? { sessionsNextBefore: head.next_before } : {}),
@@ -151,58 +226,90 @@ export function createSnapshotStorage(openDb: () => SnapshotSQLiteDatabase | nul
             views,
             savedAt: typeof head.saved_at === "number" && Number.isFinite(head.saved_at) ? head.saved_at : Date.now(),
           };
-          memory.set(key, cloneSnapshot(snapshot));
-          return snapshot;
         } catch {
           db = undefined;
+          writtenViews.clear();
         }
       }
       const cached = memory.get(key);
-      return cached ? cloneSnapshot(cached) : undefined;
+      return cached ? parseSnapshotRecord(cached) : undefined;
     },
 
     save(key: string, snapshot: ClientSnapshot): void {
       if (!key || key === "none") return;
       if (snapshot.machine?.locked) return;
-      const boundedViews: ClientSnapshot["views"] = [];
-      const serializedViews: { sessionId: string; json: string }[] = [];
-      for (const view of snapshot.views ?? []) {
+      const savedAt = typeof snapshot.savedAt === "number" && Number.isFinite(snapshot.savedAt) ? Math.trunc(snapshot.savedAt) : Date.now();
+      const machine = snapshot.machine && !snapshot.machine.locked ? snapshot.machine : undefined;
+      const sessions = Array.isArray(snapshot.sessions) ? snapshot.sessions : [];
+      const projects = Array.isArray(snapshot.projects) ? snapshot.projects : [];
+      const nextBefore = snapshot.sessionsNextBefore ?? null;
+      const nextBeforeId = snapshot.sessionsNextBeforeId ?? null;
+      const rawViews = Array.isArray(snapshot.views) ? snapshot.views : [];
+
+      const machineJson = machine ? JSON.stringify(machine) : null;
+      const sessionsJson = JSON.stringify(sessions);
+      const projectsJson = JSON.stringify(projects);
+
+      const database = getDb();
+      if (!database) {
+        const serializedViews: { sessionId: string; json: string }[] = [];
+        for (const view of rawViews) {
+          if (!view?.sessionId || !Array.isArray(view.items)) continue;
+          try {
+            const json = JSON.stringify(view);
+            if (json.length <= MAX_VIEW_JSON_CHARS) {
+              serializedViews.push({ sessionId: view.sessionId, json });
+            }
+          } catch {
+            // Skip unserializable view.
+          }
+        }
+        storeInMemoryFallback(key, machineJson, sessionsJson, nextBefore, nextBeforeId, projectsJson, serializedViews, savedAt);
+        return;
+      }
+
+      const prevViews = writtenViews.get(key);
+      const nextMeta = new Map<string, WrittenViewMeta>();
+      const upserts: { sessionId: string; ord: number; json: string }[] = [];
+      const ordOnlyUpdates: { sessionId: string; ord: number }[] = [];
+      const deletes: string[] = [];
+
+      let ord = 0;
+      for (const view of rawViews) {
         if (!view?.sessionId || !Array.isArray(view.items)) continue;
+        const prev = prevViews?.get(view.sessionId);
+        if (prev && prev.ref === view) {
+          if (prev.skipped) {
+            nextMeta.set(view.sessionId, prev);
+          } else {
+            if (prev.ord !== ord) ordOnlyUpdates.push({ sessionId: view.sessionId, ord });
+            nextMeta.set(view.sessionId, { ref: view, ord, skipped: false });
+            ord += 1;
+          }
+          continue;
+        }
         try {
           const json = JSON.stringify(view);
           if (json.length <= MAX_VIEW_JSON_CHARS) {
-            boundedViews.push(view);
-            serializedViews.push({ sessionId: view.sessionId, json });
+            upserts.push({ sessionId: view.sessionId, ord, json });
+            nextMeta.set(view.sessionId, { ref: view, ord, skipped: false });
+            ord += 1;
+          } else {
+            nextMeta.set(view.sessionId, { ref: view, ord: -1, skipped: true });
+            if (prev && !prev.skipped) deletes.push(view.sessionId);
           }
         } catch {
           // Skip unserializable view.
         }
       }
-      const normalized: ClientSnapshot = {
-        ...(snapshot.machine && !snapshot.machine.locked ? { machine: snapshot.machine } : {}),
-        sessions: Array.isArray(snapshot.sessions) ? snapshot.sessions : [],
-        ...(snapshot.sessionsNextBefore !== undefined ? { sessionsNextBefore: snapshot.sessionsNextBefore } : {}),
-        ...(snapshot.sessionsNextBeforeId !== undefined ? { sessionsNextBeforeId: snapshot.sessionsNextBeforeId } : {}),
-        projects: Array.isArray(snapshot.projects) ? snapshot.projects : [],
-        views: boundedViews,
-        savedAt: typeof snapshot.savedAt === "number" && Number.isFinite(snapshot.savedAt) ? Math.trunc(snapshot.savedAt) : Date.now(),
-      };
 
-      memory.delete(key);
-      memory.set(key, cloneSnapshot(normalized));
-      while (memory.size > MAX_CACHED_COMPUTERS) {
-        const oldest = memory.keys().next().value as string | undefined;
-        if (!oldest || oldest === key) break;
-        memory.delete(oldest);
+      if (prevViews) {
+        for (const [sessionId, prev] of prevViews) {
+          if (!nextMeta.has(sessionId) && !prev.skipped) deletes.push(sessionId);
+        }
       }
 
-      const database = getDb();
-      if (!database) return;
-
       try {
-        const machineJson = normalized.machine ? JSON.stringify(normalized.machine) : null;
-        const sessionsJson = JSON.stringify(normalized.sessions);
-        const projectsJson = JSON.stringify(normalized.projects);
         runTx(database, () => {
           database.runSync(
             `INSERT OR REPLACE INTO computer_snapshots
@@ -211,21 +318,47 @@ export function createSnapshotStorage(openDb: () => SnapshotSQLiteDatabase | nul
             key,
             machineJson,
             sessionsJson,
-            normalized.sessionsNextBefore ?? null,
-            normalized.sessionsNextBeforeId ?? null,
+            nextBefore,
+            nextBeforeId,
             projectsJson,
-            normalized.savedAt,
+            savedAt,
           );
-          database.runSync("DELETE FROM computer_view_snapshots WHERE computer_key = ?", key);
-          for (let i = 0; i < serializedViews.length; i += 1) {
-            const entry = serializedViews[i]!;
-            database.runSync(
-              "INSERT INTO computer_view_snapshots (computer_key, session_id, ord, view_json) VALUES (?, ?, ?, ?)",
-              key,
-              entry.sessionId,
-              i,
-              entry.json,
-            );
+          if (!prevViews) {
+            database.runSync("DELETE FROM computer_view_snapshots WHERE computer_key = ?", key);
+            for (const entry of upserts) {
+              database.runSync(
+                "INSERT INTO computer_view_snapshots (computer_key, session_id, ord, view_json) VALUES (?, ?, ?, ?)",
+                key,
+                entry.sessionId,
+                entry.ord,
+                entry.json,
+              );
+            }
+          } else {
+            for (const sessionId of deletes) {
+              database.runSync(
+                "DELETE FROM computer_view_snapshots WHERE computer_key = ? AND session_id = ?",
+                key,
+                sessionId,
+              );
+            }
+            for (const entry of ordOnlyUpdates) {
+              database.runSync(
+                "UPDATE computer_view_snapshots SET ord = ? WHERE computer_key = ? AND session_id = ?",
+                entry.ord,
+                key,
+                entry.sessionId,
+              );
+            }
+            for (const entry of upserts) {
+              database.runSync(
+                "INSERT OR REPLACE INTO computer_view_snapshots (computer_key, session_id, ord, view_json) VALUES (?, ?, ?, ?)",
+                key,
+                entry.sessionId,
+                entry.ord,
+                entry.json,
+              );
+            }
           }
           const allKeys = database.getAllSync<{ computer_key: string }>(
             "SELECT computer_key FROM computer_snapshots ORDER BY saved_at DESC",
@@ -235,16 +368,30 @@ export function createSnapshotStorage(openDb: () => SnapshotSQLiteDatabase | nul
             if (!evictKey || evictKey === key) continue;
             database.runSync("DELETE FROM computer_snapshots WHERE computer_key = ?", evictKey);
             database.runSync("DELETE FROM computer_view_snapshots WHERE computer_key = ?", evictKey);
+            writtenViews.delete(evictKey);
           }
         });
+        writtenViews.set(key, nextMeta);
+        memory.delete(key);
       } catch {
         db = undefined;
+        writtenViews.clear();
+        const serializedViews: { sessionId: string; json: string }[] = [];
+        for (const view of rawViews) {
+          if (!view?.sessionId || !Array.isArray(view.items)) continue;
+          try {
+            const json = JSON.stringify(view);
+            if (json.length <= MAX_VIEW_JSON_CHARS) serializedViews.push({ sessionId: view.sessionId, json });
+          } catch {}
+        }
+        storeInMemoryFallback(key, machineJson, sessionsJson, nextBefore, nextBeforeId, projectsJson, serializedViews, savedAt);
       }
     },
 
     clear(key: string): void {
       if (!key || key === "none") return;
       memory.delete(key);
+      writtenViews.delete(key);
       const database = getDb();
       if (!database) return;
       try {
@@ -254,6 +401,7 @@ export function createSnapshotStorage(openDb: () => SnapshotSQLiteDatabase | nul
         });
       } catch {
         db = undefined;
+        writtenViews.clear();
       }
     },
   };

@@ -304,7 +304,27 @@ describe("linux-screen detection, probing, and capture builders", () => {
     expect(buildX11MjpegCaptureArgs(0, profile, ":0", { w: 1920, h: 1080, x: 0, y: 0 })).toContain("mjpeg");
     expect(buildWaylandWfRecorderArgs(profile, { mode: "nut", output: "DP-1" })).toContain("nut");
     expect(buildWaylandGstArgs("x264", profile)).toContain("x264enc");
+    const vaapiArgs = buildWaylandGstArgs("vaapi", profile, 0, { pipewireNode: "42" });
+    expect(vaapiArgs).toContain("vaapih264enc");
+    expect(vaapiArgs).toContain("aud=true");
+    expect(vaapiArgs).toContain("max-bframes=0");
+    expect(vaapiArgs).toContain("h264parse");
+    expect(vaapiArgs).toContain("path=42");
+    expect(vaapiArgs.some((arg) => arg.includes(`width=[16,${profile.width}]`))).toBe(true);
     expect(buildWaylandFfmpegMjpegArgs(profile)).toContain("mjpeg");
+
+    // On GNOME/KDE Wayland without wlr-randr, listLinuxDisplays falls back to XWayland xrandr when DISPLAY is set.
+    const waylandXrandr = await listLinuxDisplays({
+      env: { XDG_SESSION_TYPE: "wayland", WAYLAND_DISPLAY: "wayland-0", DISPLAY: ":0" },
+      runCommand: mockRunner(new Set(["xrandr"]), {
+        stdout: {
+          xrandr: "Monitors: 1\n 0: +*XWAYLAND0 2560/600x1440/340+0+0  XWAYLAND0\n",
+        },
+      }),
+    });
+    expect(waylandXrandr).toEqual([
+      { index: 0, screen: 0, name: "XWAYLAND0", output: "XWAYLAND0", w: 2560, h: 1440, x: 0, y: 0 },
+    ]);
   });
 
   it("renders Linux Alt and Super modifier labels in the screen viewer HTML instead of macOS glyphs", () => {

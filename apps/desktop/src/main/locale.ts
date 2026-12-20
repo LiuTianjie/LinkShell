@@ -94,6 +94,7 @@ const zh = {
   "mac.manualDownload": "此版本需要在浏览器中手动下载安装",
   "mac.installing": "正在安装，LinkShell 将重新打开…",
   "mac.paused": "更新已暂停：{message}。",
+  "mac.postponed": "更新已暂停，保存后可点击更新并重启继续安装。",
   "mac.recover": "服务恢复需要处理：{message}",
   "mac.recoverSentence": "服务恢复需要处理：{message}。",
   "mac.retry": "可点击更新并重启重试。",
@@ -187,6 +188,7 @@ const en: Dictionary = {
   "mac.manualDownload": "This version requires manual download in your browser.",
   "mac.installing": "Installing. LinkShell will reopen…",
   "mac.paused": "Update paused: {message}. ",
+  "mac.postponed": "Update postponed. Save your work and click Update & Restart to continue.",
   "mac.recover": "The service needs recovery: {message}",
   "mac.recoverSentence": "The service needs recovery: {message}. ",
   "mac.retry": "Click Update & Restart to retry.",
@@ -253,6 +255,7 @@ const ja: Dictionary = {
   "mac.current": "このチャンネルの最新バージョンです",
   "mac.available": "LinkShell {version} を利用できます",
   "mac.installing": "インストール中です。LinkShell は再度開きます…",
+  "mac.postponed": "アップデートを一時停止しました。保存後に「アップデートして再起動」から続行できます。",
   "win.current": "最新バージョンです",
   "win.checking": "Windows 版を確認しています…",
 };

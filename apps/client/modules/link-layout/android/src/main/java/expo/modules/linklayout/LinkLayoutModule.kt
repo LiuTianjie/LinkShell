@@ -56,6 +56,8 @@ class LinkLayoutModule : Module() {
   private var fullscreenActivity: WeakReference<Activity>? = null
   private var fullscreenOrientation: Int? = null
   private var lanDiscovery: LanDiscoveryAndroid? = null
+  private var lanDiscoveryRequested = false
+  private var lanDiscoveryPausedForBackground = false
 
   private var connectivityManager: ConnectivityManager? = null
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -104,8 +106,14 @@ class LinkLayoutModule : Module() {
       }
     }
     OnActivityEntersForeground {
-      appContext.currentActivity?.let { activity ->
-        onMain { ensureWindowInfoCollector(activity) }
+      onMain {
+        appContext.currentActivity?.let { activity ->
+          ensureWindowInfoCollector(activity)
+        }
+        if (lanDiscoveryPausedForBackground && lanDiscoveryRequested) {
+          lanDiscoveryPausedForBackground = false
+          lanDiscovery?.start()
+        }
       }
     }
     OnNewIntent { intent ->
@@ -153,6 +161,8 @@ class LinkLayoutModule : Module() {
       startLanDiscovery()
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("stopLanDiscovery") {
+      lanDiscoveryRequested = false
+      lanDiscoveryPausedForBackground = false
       lanDiscovery?.stop()
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("getLanHosts") {
@@ -169,6 +179,11 @@ class LinkLayoutModule : Module() {
         fullscreenActivity = null
         clearRequest()
         speech?.cancel()
+        // Release MulticastLock and stop mDNS discovery in background to avoid battery drain.
+        if (lanDiscovery?.isActive() == true) {
+          lanDiscoveryPausedForBackground = true
+          lanDiscovery?.stop()
+        }
       }
     }
     OnActivityDestroys {
@@ -179,6 +194,8 @@ class LinkLayoutModule : Module() {
     OnDestroy {
       NotificationActionQueue.onActionEnqueued = null
       unregisterNetworkPathMonitor()
+      lanDiscoveryRequested = false
+      lanDiscoveryPausedForBackground = false
       lanDiscovery?.destroy()
       lanDiscovery = null
       moduleScope.cancel()
@@ -232,6 +249,8 @@ class LinkLayoutModule : Module() {
 
   private fun startLanDiscovery(): Boolean {
     val context = appContext.reactContext ?: return false
+    lanDiscoveryRequested = true
+    lanDiscoveryPausedForBackground = false
     val discovery = lanDiscovery ?: LanDiscoveryAndroid(context) { hosts ->
       sendEvent("onLanHosts", mapOf("hosts" to hosts))
     }.also { lanDiscovery = it }

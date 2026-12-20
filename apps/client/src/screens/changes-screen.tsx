@@ -1,6 +1,6 @@
 import { router, useLocalSearchParams } from "expo-router";
 import { errorCode } from "@/lib/action-error";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import type { Locale, TimelineItem } from "@linkshell/client-core";
@@ -14,7 +14,7 @@ import { Icon } from "@/components/icon";
 import { EmptyState } from "@/components/state-views";
 import { DiffView } from "@/components/timeline/tool-call";
 import { useActions, useClient, useConnection, useConnectionStatus } from "@/lib/client";
-import { gitDiffFileToChange } from "@/lib/coding-ux";
+import { applyLineCommentEdit, gitDiffFileToChange } from "@/lib/coding-ux";
 import { fileChanges, type FileChange } from "@/lib/describe";
 import { baseName, shortPath } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
@@ -31,6 +31,8 @@ export interface DiffReviewComment {
   lineCode: string;
   comment: string;
 }
+
+export { applyLineCommentEdit };
 
 export function formatDiffReviewPrompt(comments: DiffReviewComment[], cwd?: string, locale: Locale = "zh"): string {
   if (comments.length === 0) return "";
@@ -257,6 +259,8 @@ export function ChangesContent({
   const status = useConnectionStatus();
   const online = status === "online";
   const cwd = useClient((state) => state.sessions[sessionId]?.cwd);
+  const sessionState = useClient((state) => state.sessions[sessionId]?.state);
+  const turnActive = sessionState === "running" || sessionState === "waiting";
   const base = useClient(
     (state) => (state.sessions[sessionId]?.worktree as { branch: string; source: string; base?: string } | undefined)?.base,
   );
@@ -278,11 +282,23 @@ export function ChangesContent({
     [needsSessionEdits, items],
   );
 
+  const diffRequestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      diffRequestSeqRef.current += 1;
+    };
+  }, []);
+
   const loadGitDiff = useCallback(async () => {
     if (!cwd || !online) return;
+    const seq = ++diffRequestSeqRef.current;
     setGitLoading(true);
     try {
       const res = await link.call("git.diff", { cwd, ...(base ? { base } : {}), includeUntracked: true });
+      if (!mountedRef.current || diffRequestSeqRef.current !== seq) return;
       const converted: FileEntry[] = res.files.map((file) => {
         const change = gitDiffFileToChange(file);
         return {
@@ -300,18 +316,43 @@ export function ChangesContent({
       setGitTruncated(res.truncated);
       setGitSupported(true);
     } catch (reason) {
+      if (!mountedRef.current || diffRequestSeqRef.current !== seq) return;
       // Only a computer that cannot do this at all loses the tab. A timeout or a dropped link
       // falls back to the session's own changes and leaves the tab there to try again.
       if (errorCode(reason) === "host_outdated") setGitSupported(false);
       setMode("session");
     } finally {
-      setGitLoading(false);
+      if (mountedRef.current && diffRequestSeqRef.current === seq) {
+        setGitLoading(false);
+      }
     }
   }, [base, cwd, link, online]);
 
   useEffect(() => {
-    if (active && mode === "git") void loadGitDiff();
+    if (active && mode === "git") {
+      void loadGitDiff();
+    } else {
+      diffRequestSeqRef.current += 1;
+      setGitLoading(false);
+    }
+    return () => {
+      diffRequestSeqRef.current += 1;
+    };
   }, [active, loadGitDiff, mode]);
+
+  // Auto-refresh git diff in persistent sidebars (e.g., iPad split view) when a turn completes.
+  const prevTurnRef = useRef<{ sessionId: string; active: boolean } | null>(null);
+  useEffect(() => {
+    const prev = prevTurnRef.current;
+    prevTurnRef.current = { sessionId, active: turnActive };
+    if (prev && prev.sessionId === sessionId && prev.active && !turnActive && active && mode === "git" && online && cwd) {
+      const timer = setTimeout(() => {
+        void loadGitDiff();
+      }, 250);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [sessionId, turnActive, active, mode, online, cwd, loadGitDiff]);
 
   const files = mode === "git" && gitSupported ? gitFiles : sessionFiles;
   const added = files.reduce((sum, file) => sum + file.added, 0);
@@ -337,21 +378,10 @@ export function ChangesContent({
     setDraftComment(existing);
   };
 
-  const saveLineComment = () => {
+  const saveLineComment = (overrideText?: string) => {
     if (!editingTarget) return;
-    const trimmed = draftComment.trim();
-    setCommentsByKey((prev) => {
-      const next = { ...prev };
-      if (!trimmed) {
-        delete next[editingTarget.key];
-      } else {
-        next[editingTarget.key] = {
-          ...editingTarget,
-          comment: trimmed,
-        };
-      }
-      return next;
-    });
+    const text = typeof overrideText === "string" ? overrideText : draftComment;
+    setCommentsByKey((prev) => applyLineCommentEdit(prev, editingTarget, text));
     haptics.success();
     setEditingTarget(null);
     setDraftComment("");
@@ -676,14 +706,11 @@ export function ChangesContent({
                   title={pick({ zh: "删除批注", en: "Delete", ja: "削除" })}
                   variant="tonal"
                   size="small"
-                  onPress={() => {
-                    setDraftComment("");
-                    saveLineComment();
-                  }}
+                  onPress={() => saveLineComment("")}
                 />
               ) : null}
               <Button title={t("changes.cancelComment")} variant="tonal" size="small" onPress={() => setEditingTarget(null)} />
-              <Button title={t("changes.saveComment")} variant="primary" size="small" onPress={saveLineComment} />
+              <Button title={t("changes.saveComment")} variant="primary" size="small" onPress={() => saveLineComment()} />
             </View>
           </Pressable>
         </KeyboardAvoidingView>

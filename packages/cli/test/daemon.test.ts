@@ -282,4 +282,69 @@ describe("a daemon's log", () => {
   it("need not exist yet", () => {
     expect(() => daemon.rotateLog(join(home, "never-written.log"), 100)).not.toThrow();
   });
+
+  it("rotates open logs asynchronously without blocking the event loop and bounds runaway files", async () => {
+    const asyncLog = join(home, "async-live.log");
+    writeFileSync(asyncLog, "y".repeat(250));
+    expect(await daemon.copyTruncateLogAsync(asyncLog, 100, 2)).toBe(true);
+    expect(statSync(asyncLog).size).toBe(0);
+    expect(readFileSync(`${asyncLog}.1`, "utf8")).toBe("y".repeat(250));
+    expect(await daemon.copyTruncateLogAsync(asyncLog, 100, 2)).toBe(false);
+
+    // Runaway log (> 4 * maxBytes) keeps only the trailing maxBytes slice in `.1` and truncates the live log.
+    writeFileSync(asyncLog, "A".repeat(450) + "B".repeat(100));
+    expect(await daemon.copyTruncateLogAsync(asyncLog, 100, 2)).toBe(true);
+    expect(statSync(asyncLog).size).toBe(0);
+    expect(readFileSync(`${asyncLog}.1`, "utf8")).toBe("B".repeat(100));
+    expect(readFileSync(`${asyncLog}.2`, "utf8")).toBe("y".repeat(250));
+  });
+});
+
+describe("Windows identity verification and tightened legacy bridge matching", () => {
+  it("parses PowerShell JSON and WMIC output and rejects unrelated or unreadable Windows PIDs", () => {
+    expect(
+      daemon.parseWindowsProcessQuery(
+        JSON.stringify({
+          Name: "node.exe",
+          ExecutablePath: "C:\\Program Files\\nodejs\\node.exe",
+          CommandLine: '"C:\\Program Files\\nodejs\\node.exe" "C:\\linkshell\\index.js" host --_foreground-host',
+        }),
+      ),
+    ).toBe('"C:\\Program Files\\nodejs\\node.exe" "C:\\linkshell\\index.js" host --_foreground-host');
+
+    expect(
+      daemon.parseWindowsProcessQuery("\r\nCommandLine=node.exe C:\\linkshell\\index.js gateway --_foreground-gw\r\n"),
+    ).toBe("node.exe C:\\linkshell\\index.js gateway --_foreground-gw");
+
+    expect(
+      daemon.verifyDaemonIdentity("host", 7777, {
+        platform: "win32",
+        readWindowsProcess: () => '"C:\\Program Files\\nodejs\\node.exe" "C:\\linkshell\\index.js" host --_foreground-host',
+      }),
+    ).toBe(true);
+
+    // Unrelated Windows process or missing query output must return false (never kill recycled PIDs).
+    expect(
+      daemon.verifyDaemonIdentity("host", 7777, {
+        platform: "win32",
+        readWindowsProcess: () => "C:\\Windows\\System32\\notepad.exe",
+      }),
+    ).toBe(false);
+
+    expect(
+      daemon.verifyDaemonIdentity("gateway", 7777, {
+        platform: "win32",
+        readWindowsProcess: () => undefined,
+      }),
+    ).toBe(false);
+  });
+
+  it("requires linkshell in legacy bridge process matching so unrelated bridge processes are never killed", () => {
+    expect(daemon.matchesServiceProcess("bridge", "node /opt/linkshell/index.js bridge")).toBe(true);
+    expect(daemon.matchesServiceProcess("bridge", "node /opt/app.js --_foreground-bridge")).toBe(true);
+    expect(daemon.matchesServiceProcess("bridge", "/usr/bin/homebridge -U /var/lib/homebridge")).toBe(false);
+    expect(daemon.matchesServiceProcess("bridge", "/usr/local/bin/adb-bridge --daemon")).toBe(false);
+    expect(daemon.matchesServiceProcess("bridge", "/usr/bin/bridge monitor")).toBe(false);
+    expect(daemon.matchesServiceProcess("bridge", "node /opt/linkshell/index.js host --_foreground-host")).toBe(false);
+  });
 });

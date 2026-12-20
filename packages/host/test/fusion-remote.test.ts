@@ -424,4 +424,65 @@ describe("Fusion remote in the host (simulated platform)", () => {
     local.connection.send({ t: "bye", reason: "done" });
     await vi.waitFor(() => expect(existsSync(stageRoot)).toBe(false));
   }, 30_000);
+
+  it("wires platform.watchShape to the Fusion media shape channel with stream key and PNG caching", async () => {
+    const platform = new SimulatedFusionPlatform();
+    let shapeCallback: ((shape: { id: string; png?: string; w?: number; h?: number; hotX?: number; hotY?: number; scale?: number; displayW?: number; displayH?: number }) => void) | undefined;
+    const shapeCache = new Map<string, { id: string; png?: string; w?: number; h?: number; hotX?: number; hotY?: number; scale?: number; displayW?: number; displayH?: number }>();
+    const extendedPlatform = Object.assign(platform, {
+      watchShape: (cb: typeof shapeCallback) => {
+        shapeCallback = cb;
+      },
+      shape: (id: string) => shapeCache.get(id),
+    });
+
+    const remote = new FusionNodeRemote(extendedPlatform, { log: () => {}, port: 0 });
+    cleanups.push(() => remote.stop());
+    const port = await remote.issue("tok-shape", []);
+    const local = new Local(port, "tok-shape");
+    cleanups.push(() => local.close());
+
+    await local.next((m) => m.t === "ready");
+    expect(shapeCallback).toBeDefined();
+
+    // Capture outgoing shape messages directly from the active session's media object.
+    const currentSession = (remote as unknown as {
+      current?: {
+        media?: { sendShape: (shape: Record<string, unknown>) => void };
+        input: (key: string, raw: Record<string, unknown>) => void;
+      };
+    }).current!;
+    const sentShapes: Record<string, unknown>[] = [];
+    vi.spyOn(currentSession.media!, "sendShape").mockImplementation((shape) => {
+      sentShapes.push(shape);
+    });
+
+    const fullShape = {
+      id: "ibeam-1",
+      png: Buffer.from("fake-png").toString("base64"),
+      w: 16,
+      h: 24,
+      hotX: 8,
+      hotY: 12,
+      scale: 2,
+      displayW: 1920,
+      displayH: 1080,
+    };
+    shapeCache.set("ibeam-1", fullShape);
+
+    // Shape arriving before any input is cached, then emitted with full PNG when input hits a stream key.
+    shapeCallback!(fullShape);
+    expect(sentShapes).toHaveLength(0);
+
+    currentSession.input("d0", { t: "move", x: 0.5, y: 0.5 });
+    expect(sentShapes).toEqual([{ t: "shape", k: "d0", ...fullShape }]);
+
+    // Repeated shape ID on the same stream key sends compact id-only reference.
+    shapeCallback!({ id: "ibeam-1" });
+    expect(sentShapes[1]).toEqual({ t: "shape", k: "d0", id: "ibeam-1" });
+
+    // Moving to a different stream key sends full PNG once for that key's receiver cache.
+    currentSession.input("d1", { t: "move", x: 0.2, y: 0.2 });
+    expect(sentShapes[2]).toEqual({ t: "shape", k: "d1", ...fullShape });
+  });
 });

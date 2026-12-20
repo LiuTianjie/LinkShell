@@ -133,6 +133,24 @@ export interface PendingPermission {
   ts: number;
 }
 
+export interface OrphanMessageEnd {
+  retracted?: boolean;
+  phase?: "commentary" | "partial_answer" | "final_answer";
+  questions?: AsyncQuestion[];
+  endedTs?: number;
+}
+
+/**
+ * Serializable pagination metadata persisted in snapshots so `prependEvents` / `loadEarlier()`
+ * keeps exact replacement, append-only content, and retraction semantics across cold restarts.
+ */
+export interface SessionPageMeta {
+  replacedText?: Record<string, true>;
+  replacedOutput?: Record<string, true>;
+  appendedContent?: Record<string, true>;
+  orphanMessageEnds?: Record<string, OrphanMessageEnd>;
+}
+
 export interface SessionView {
   sessionId: string;
   lastSeq: number;
@@ -167,6 +185,8 @@ export interface SessionView {
   title?: string;
   /** The plan card the current turn updates (in place; see the `plan` update). */
   planId?: string;
+  /** Serializable cross-page join metadata (omitted when empty for compact snapshots). */
+  pageMeta?: SessionPageMeta;
 }
 
 export function emptyView(sessionId: string): SessionView {
@@ -215,6 +235,8 @@ interface BatchState {
   indexes: WeakSet<Record<string, number>>;
   turnBreaks: WeakSet<string[]>;
   turnDurations: WeakSet<Record<string, number>>;
+  pageMetas: WeakSet<SessionPageMeta>;
+  metaRecords: WeakSet<object>;
   streaming: WeakMap<TimelineItem[], Set<number>>;
   subs: WeakMap<TimelineItem[], Set<number>>;
 }
@@ -226,6 +248,8 @@ function createBatch(): BatchState {
     indexes: new WeakSet(),
     turnBreaks: new WeakSet(),
     turnDurations: new WeakSet(),
+    pageMetas: new WeakSet(),
+    metaRecords: new WeakSet(),
     streaming: new WeakMap(),
     subs: new WeakMap(),
   };
@@ -276,10 +300,11 @@ function mutableIndex(view: SessionView, batch?: BatchState): Record<string, num
 function patchView(view: SessionView, patch: Partial<SessionView>, batch?: BatchState): SessionView {
   if (batch && batch.views.has(view)) {
     Object.assign(view, patch);
+    if ("pageMeta" in patch && patch.pageMeta === undefined) delete view.pageMeta;
     return view;
   }
   const next: SessionView = { ...view, ...patch };
-  copyViewMeta(view, next);
+  if ("pageMeta" in patch && patch.pageMeta === undefined) delete next.pageMeta;
   batch?.views.add(next);
   return next;
 }
@@ -356,64 +381,83 @@ function appendText(existing: string, block: ContentBlock): string {
   return block.type === "text" ? existing + block.text : existing;
 }
 
-/** Tracks items whose text was replaced (`replace: true`) so prepending earlier history doesn't re-prepend superseded chunks. */
-const replacedText = new WeakSet<TimelineItem>();
+type PageMetaFlag = "replacedText" | "replacedOutput" | "appendedContent";
 
-function withReplacedText<T extends TimelineItem>(item: T, replaced: boolean): T {
-  if (replaced) replacedText.add(item);
-  return item;
+function hasMetaFlag(meta: SessionPageMeta | undefined, flag: PageMetaFlag, id: string): boolean {
+  return Boolean(meta?.[flag]?.[id]);
 }
 
-/** Tracks tool items whose output was replaced (`replaceOutput`) so joining across history pages doesn't duplicate superseded deltas. */
-const replacedOutput = new WeakSet<TimelineItem>();
-
-function withReplacedOutput<T extends TimelineItem>(item: T, replaced: boolean): T {
-  if (replaced) replacedOutput.add(item);
-  return item;
+function isEmptyRecord(record: Record<string, unknown> | undefined): boolean {
+  if (!record) return true;
+  for (const _ in record) return false;
+  return true;
 }
 
-/** Tracks tool items whose content arrived via `appendContent` chunks (never full replace) so joining pages concatenates instead of overwriting. */
-const appendedContent = new WeakSet<TimelineItem>();
-
-function withAppendedContent<T extends TimelineItem>(item: T, appended: boolean): T {
-  if (appended) appendedContent.add(item);
-  return item;
+function compactPageMeta(meta: SessionPageMeta): SessionPageMeta | undefined {
+  if (isEmptyRecord(meta.replacedText)) delete meta.replacedText;
+  if (isEmptyRecord(meta.replacedOutput)) delete meta.replacedOutput;
+  if (isEmptyRecord(meta.appendedContent)) delete meta.appendedContent;
+  if (isEmptyRecord(meta.orphanMessageEnds)) delete meta.orphanMessageEnds;
+  return meta.replacedText || meta.replacedOutput || meta.appendedContent || meta.orphanMessageEnds ? meta : undefined;
 }
 
-function preserveToolMeta<T extends TimelineItem>(next: T, prev?: TimelineItem): T {
-  if (!prev) return next;
-  return withAppendedContent(
-    withReplacedOutput(next, replacedOutput.has(prev)),
-    appendedContent.has(prev),
-  );
+function mutablePageMeta(view: SessionView, batch?: BatchState): SessionPageMeta {
+  const existing = view.pageMeta;
+  if (existing && batch?.pageMetas.has(existing)) return existing;
+  const copy: SessionPageMeta = existing ? { ...existing } : {};
+  batch?.pageMetas.add(copy);
+  return copy;
 }
 
-interface OrphanMessageEnd {
-  retracted?: boolean;
-  phase?: "commentary" | "partial_answer" | "final_answer";
-  questions?: AsyncQuestion[];
-  endedTs?: number;
+function withMetaFlag(view: SessionView, flag: PageMetaFlag, id: string, value: boolean, batch?: BatchState): SessionView {
+  if (hasMetaFlag(view.pageMeta, flag, id) === value) return view;
+  const meta = mutablePageMeta(view, batch);
+  const existing = meta[flag];
+  let record: Record<string, true>;
+  if (existing && batch?.metaRecords.has(existing)) {
+    record = existing;
+  } else {
+    record = existing ? { ...existing } : {};
+    batch?.metaRecords.add(record);
+    meta[flag] = record;
+  }
+  if (value) record[id] = true;
+  else delete record[id];
+  return patchView(view, { pageMeta: compactPageMeta(meta) }, batch);
 }
 
-/**
- * Tracks `ls_message_done` updates whose opening chunks live in an earlier unloaded history page,
- * or items retracted to empty within this page so prepending earlier chunks does not resurrect them.
- */
-const orphanMessageEnds = new WeakMap<SessionView, Map<string, OrphanMessageEnd>>();
-
-function copyViewMeta(from: SessionView, to: SessionView): SessionView {
-  if (from === to) return to;
-  const ends = orphanMessageEnds.get(from);
-  if (ends) orphanMessageEnds.set(to, ends);
-  return to;
+function clearItemMetaFlags(view: SessionView, id: string, batch?: BatchState): SessionView {
+  let next = view;
+  if (hasMetaFlag(next.pageMeta, "replacedText", id)) next = withMetaFlag(next, "replacedText", id, false, batch);
+  if (hasMetaFlag(next.pageMeta, "replacedOutput", id)) next = withMetaFlag(next, "replacedOutput", id, false, batch);
+  if (hasMetaFlag(next.pageMeta, "appendedContent", id)) next = withMetaFlag(next, "appendedContent", id, false, batch);
+  return next;
 }
 
 function recordOrphanMessageEnd(view: SessionView, id: string, entry: OrphanMessageEnd, batch?: BatchState): SessionView {
-  const nextMap = new Map(orphanMessageEnds.get(view));
-  nextMap.set(id, entry);
-  const target = patchView(view, {}, batch);
-  orphanMessageEnds.set(target, nextMap);
-  return target;
+  const meta = mutablePageMeta(view, batch);
+  const existing = meta.orphanMessageEnds;
+  let record: Record<string, OrphanMessageEnd>;
+  if (existing && batch?.metaRecords.has(existing)) {
+    record = existing;
+  } else {
+    record = existing ? { ...existing } : {};
+    batch?.metaRecords.add(record);
+    meta.orphanMessageEnds = record;
+  }
+  record[id] = entry;
+  return patchView(view, { pageMeta: meta }, batch);
+}
+
+function setOutMetaFlag(out: SessionPageMeta, flag: PageMetaFlag, id: string): void {
+  (out[flag] ??= {})[id] = true;
+}
+
+function copyItemFlags(from: SessionPageMeta | undefined, to: SessionPageMeta, id: string): void {
+  if (!from) return;
+  if (from.replacedText?.[id]) setOutMetaFlag(to, "replacedText", id);
+  if (from.replacedOutput?.[id]) setOutMetaFlag(to, "replacedOutput", id);
+  if (from.appendedContent?.[id]) setOutMetaFlag(to, "appendedContent", id);
 }
 
 /** Stops every streaming message (turn ended, or a message boundary). */
@@ -424,12 +468,10 @@ function settleStreaming(view: SessionView, ts: number, batch?: BatchState): Ses
     for (const i of active) {
       const item = view.items[i]!;
       if ((item.kind === "agent" || item.kind === "thought") && item.streaming) {
-        view.items[i] = withReplacedText(
+        view.items[i] =
           item.kind === "thought"
             ? { ...item, streaming: false, endedTs: item.endedTs ?? ts }
-            : { ...item, streaming: false, incomplete: true },
-          replacedText.has(item),
-        );
+            : { ...item, streaming: false, incomplete: true };
       }
     }
     active.clear();
@@ -440,12 +482,10 @@ function settleStreaming(view: SessionView, ts: number, batch?: BatchState): Ses
     const item = view.items[i]!;
     if ((item.kind === "agent" || item.kind === "thought") && item.streaming) {
       items ??= mutableItems(view, batch);
-      items[i] = withReplacedText(
+      items[i] =
         item.kind === "thought"
           ? { ...item, streaming: false, endedTs: item.endedTs ?? ts }
-          : { ...item, streaming: false, incomplete: true },
-        replacedText.has(item),
-      );
+          : { ...item, streaming: false, incomplete: true };
       batch?.streaming.get(items)?.delete(i);
     }
   }
@@ -463,7 +503,7 @@ function settleAll(view: SessionView, ts: number, batch?: BatchState): SessionVi
       if (item.kind !== "tool" || !item.sub) continue;
       const sub = settleAll(item.sub, ts, batch);
       if (sub !== item.sub) {
-        settled.items[i] = preserveToolMeta({ ...item, sub }, item);
+        settled.items[i] = { ...item, sub };
       }
     }
     return settled;
@@ -475,7 +515,7 @@ function settleAll(view: SessionView, ts: number, batch?: BatchState): SessionVi
     const sub = settleAll(item.sub, ts, batch);
     if (sub !== item.sub) {
       items ??= mutableItems(settled, batch);
-      items[i] = preserveToolMeta({ ...item, sub }, item);
+      items[i] = { ...item, sub };
     }
   }
   return items ? patchView(settled, { items }, batch) : settled;
@@ -519,7 +559,7 @@ function applyToChild(view: SessionView, parentId: string, update: SessionUpdate
     for (const item of view.items) {
       if (item.kind !== "tool" || !item.sub || !findTool(item.sub, parentId)) continue;
       const nextSub = applyToChild(item.sub, parentId, update, ts, key, batch);
-      return nextSub === item.sub ? view : upsert(view, preserveToolMeta({ ...item, sub: nextSub }, item), batch);
+      return nextSub === item.sub ? view : upsert(view, { ...item, sub: nextSub }, batch);
     }
   }
   const parent: Extract<TimelineItem, { kind: "tool" }> = get(view, parentId, "tool") ?? {
@@ -537,7 +577,7 @@ function applyToChild(view: SessionView, parentId: string, update: SessionUpdate
   const baseSub = parent.sub ?? emptyView(view.sessionId);
   if (!parent.sub && batch) batch.views.add(baseSub);
   const sub = applyUpdateInternal(baseSub, inner, ts, key, batch);
-  return sub === parent.sub ? view : upsert(view, preserveToolMeta({ ...parent, sub }, parent), batch);
+  return sub === parent.sub ? view : upsert(view, { ...parent, sub }, batch);
 }
 
 /** The Claude app's end-of-turn box (its `wrap_up` tool): the recap, and what it asks. */
@@ -684,36 +724,32 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
       const existing = get(view, update.messageId, "agent");
       const attachments =
         update.content.type === "text" ? existing?.attachments : [...(existing?.attachments ?? []), update.content];
-      const next = withReplacedText(
-        {
-          kind: "agent" as const,
-          phase: update.phase ?? existing?.phase,
-          id: update.messageId,
-          text: appendText(update.replace ? "" : (existing?.text ?? ""), update.content),
-          ...(existing?.senderSessionId ? { senderSessionId: existing.senderSessionId } : {}),
-          ...(existing?.recipientSessionId ? { recipientSessionId: existing.recipientSessionId } : {}),
-          attachments,
-          streaming: true,
-          ts: existing?.ts ?? ts,
-        },
-        Boolean(update.replace || (existing && replacedText.has(existing))),
-      );
-      return upsert(view, next, batch);
+      const next: TimelineItem = {
+        kind: "agent" as const,
+        phase: update.phase ?? existing?.phase,
+        id: update.messageId,
+        text: appendText(update.replace ? "" : (existing?.text ?? ""), update.content),
+        ...(existing?.senderSessionId ? { senderSessionId: existing.senderSessionId } : {}),
+        ...(existing?.recipientSessionId ? { recipientSessionId: existing.recipientSessionId } : {}),
+        attachments,
+        streaming: true,
+        ts: existing?.ts ?? ts,
+      };
+      const upserted = upsert(view, next, batch);
+      return update.replace ? withMetaFlag(upserted, "replacedText", update.messageId, true, batch) : upserted;
     }
     case "agent_thought_chunk": {
       const id = `thought:${update.messageId}`;
       const existing = get(view, id, "thought");
-      const next = withReplacedText(
-        {
-          kind: "thought" as const,
-          id,
-          text: appendText(update.replace ? "" : (existing?.text ?? ""), update.content),
-          streaming: true,
-          ts: existing?.ts ?? ts,
-        },
-        Boolean(update.replace || (existing && replacedText.has(existing))),
-      );
-      return upsert(view, next, batch);
+      const next: TimelineItem = {
+        kind: "thought" as const,
+        id,
+        text: appendText(update.replace ? "" : (existing?.text ?? ""), update.content),
+        streaming: true,
+        ts: existing?.ts ?? ts,
+      };
+      const upserted = upsert(view, next, batch);
+      return update.replace ? withMetaFlag(upserted, "replacedText", id, true, batch) : upserted;
     }
     case "ls_message_done": {
       const id = update.role === "thought" ? `thought:${update.messageId}` : update.messageId;
@@ -721,33 +757,32 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
       if (agent) {
         const questions = update.questions?.length ? update.questions : agent.questions;
         if (!agent.text && !agent.attachments?.length && !questions?.length) {
+          const wasReplaced = hasMetaFlag(view.pageMeta, "replacedText", id);
           const removed = removeItemInternal(view, id, batch);
-          return replacedText.has(agent) ? recordOrphanMessageEnd(removed, id, { retracted: true }, batch) : removed;
+          return wasReplaced ? recordOrphanMessageEnd(removed, id, { retracted: true }, batch) : removed;
         }
         const { incomplete: _incomplete, ...rest } = agent;
         return upsert(
           view,
-          withReplacedText(
-            {
-              ...rest,
-              phase: update.phase ?? agent.phase,
-              streaming: false,
-              ...(questions?.length ? { questions } : {}),
-            },
-            replacedText.has(agent),
-          ),
+          {
+            ...rest,
+            phase: update.phase ?? agent.phase,
+            streaming: false,
+            ...(questions?.length ? { questions } : {}),
+          },
           batch,
         );
       }
       const thought = get(view, id, "thought");
       if (thought) {
         if (!thought.text) {
+          const wasReplaced = hasMetaFlag(view.pageMeta, "replacedText", id);
           const removed = removeItemInternal(view, id, batch);
-          return replacedText.has(thought) ? recordOrphanMessageEnd(removed, id, { retracted: true }, batch) : removed;
+          return wasReplaced ? recordOrphanMessageEnd(removed, id, { retracted: true }, batch) : removed;
         }
         return upsert(
           view,
-          withReplacedText({ ...thought, streaming: false, endedTs: thought.endedTs ?? ts }, replacedText.has(thought)),
+          { ...thought, streaming: false, endedTs: thought.endedTs ?? ts },
           batch,
         );
       }
@@ -765,33 +800,30 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
     case "tool_call": {
       const existing = get(view, update.toolCallId, "tool");
       const done = update.status === "completed" || update.status === "failed";
-      return upsert(
+      const upserted = upsert(
         settleStreaming(view, ts, batch),
-        withAppendedContent(
-          withReplacedOutput(
-            {
-              kind: "tool",
-              id: update.toolCallId,
-              title: update.title,
-              name: update.name ?? existing?.name,
-              toolKind: update.kind,
-              status: update.status,
-              rawInput: update.rawInput ?? existing?.rawInput,
-              rawOutput: update.rawOutput ?? existing?.rawOutput,
-              locations: update.locations ?? existing?.locations,
-              detail: update.detail ?? existing?.detail,
-              sub: existing?.sub,
-              content: update.content ?? existing?.content ?? [],
-              output: existing?.output ?? "",
-              ts: existing?.ts ?? ts,
-              endedTs: done ? ts : existing?.endedTs,
-            },
-            Boolean(existing && replacedOutput.has(existing)),
-          ),
-          Boolean(update.content === undefined && existing && appendedContent.has(existing)),
-        ),
+        {
+          kind: "tool",
+          id: update.toolCallId,
+          title: update.title,
+          name: update.name ?? existing?.name,
+          toolKind: update.kind,
+          status: update.status,
+          rawInput: update.rawInput ?? existing?.rawInput,
+          rawOutput: update.rawOutput ?? existing?.rawOutput,
+          locations: update.locations ?? existing?.locations,
+          detail: update.detail ?? existing?.detail,
+          sub: existing?.sub,
+          content: update.content ?? existing?.content ?? [],
+          output: existing?.output ?? "",
+          ts: existing?.ts ?? ts,
+          endedTs: done ? ts : existing?.endedTs,
+        },
         batch,
       );
+      return update.content !== undefined
+        ? withMetaFlag(upserted, "appendedContent", update.toolCallId, false, batch)
+        : upserted;
     }
     case "tool_call_update": {
       const existing = get(view, update.toolCallId, "tool");
@@ -815,33 +847,34 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
             : keepDiffs(base.content, update.content)
         : base.content;
       const isAppendedOnly = update.content
-        ? Boolean(update.appendContent && (!existing || appendedContent.has(existing)))
-        : Boolean(existing && appendedContent.has(existing));
-      return upsert(
+        ? Boolean(update.appendContent && (!existing || hasMetaFlag(view.pageMeta, "appendedContent", update.toolCallId)))
+        : Boolean(existing && hasMetaFlag(view.pageMeta, "appendedContent", update.toolCallId));
+      let next = upsert(
         view,
-        withAppendedContent(
-          withReplacedOutput(
-            {
-              ...base,
-              title: update.title ?? base.title,
-              name: update.name ?? base.name,
-              toolKind: update.kind ?? base.toolKind,
-              rawInput: update.rawInput === undefined ? base.rawInput : update.rawInput,
-              locations: update.locations ?? base.locations,
-              detail: update.detail ?? base.detail,
-              status,
-              content: nextContent,
-              output: update.replaceOutput ?? (update.appendOutput ? base.output + update.appendOutput : base.output),
-              rawOutput: update.rawOutput === undefined ? base.rawOutput : update.rawOutput,
-              endedTs: done ? (base.endedTs ?? ts) : update.status ? undefined : base.endedTs,
-              sub: done && base.sub ? settleAll(base.sub, ts, batch) : base.sub,
-            },
-            update.replaceOutput !== undefined || Boolean(existing && replacedOutput.has(existing)),
-          ),
-          isAppendedOnly,
-        ),
+        {
+          ...base,
+          title: update.title ?? base.title,
+          name: update.name ?? base.name,
+          toolKind: update.kind ?? base.toolKind,
+          rawInput: update.rawInput === undefined ? base.rawInput : update.rawInput,
+          locations: update.locations ?? base.locations,
+          detail: update.detail ?? base.detail,
+          status,
+          content: nextContent,
+          output: update.replaceOutput ?? (update.appendOutput ? base.output + update.appendOutput : base.output),
+          rawOutput: update.rawOutput === undefined ? base.rawOutput : update.rawOutput,
+          endedTs: done ? (base.endedTs ?? ts) : update.status ? undefined : base.endedTs,
+          sub: done && base.sub ? settleAll(base.sub, ts, batch) : base.sub,
+        },
         batch,
       );
+      if (update.replaceOutput !== undefined) {
+        next = withMetaFlag(next, "replacedOutput", update.toolCallId, true, batch);
+      }
+      if (update.content !== undefined) {
+        next = withMetaFlag(next, "appendedContent", update.toolCallId, isAppendedOnly, batch);
+      }
+      return next;
     }
     case "plan": {
       // One card per plan, updated in place. Without an id that is one per turn; a plan the agent
@@ -1085,7 +1118,7 @@ function mergeText(blocks: ContentBlock[]): ContentBlock[] {
 export function applyEvent(view: SessionView, event: SessionEvent): SessionView {
   if (event.seq <= view.lastSeq) return view;
   const next = applyUpdate(view, event.update, event.ts, String(event.seq));
-  return copyViewMeta(next, next === view ? { ...view, lastSeq: event.seq } : { ...next, lastSeq: event.seq });
+  return next === view ? { ...view, lastSeq: event.seq } : { ...next, lastSeq: event.seq };
 }
 
 export function applyEvents(view: SessionView, events: SessionEvent[]): SessionView {
@@ -1140,53 +1173,67 @@ function upsertUser(view: SessionView, existing: TimelineItem | undefined, item:
 }
 
 /** One item seen in two pages: `earlier` has how it began, `later` how it went on. */
-function joinItem(earlier: TimelineItem, later: TimelineItem): TimelineItem {
+function joinItem(
+  earlier: TimelineItem,
+  later: TimelineItem,
+  earlierMeta: SessionPageMeta | undefined,
+  laterMeta: SessionPageMeta | undefined,
+  outMeta: SessionPageMeta,
+): TimelineItem {
   if (earlier.kind === "agent" && later.kind === "agent") {
     const attachments = [...(earlier.attachments ?? []), ...(later.attachments ?? [])];
-    const replaced = replacedText.has(later);
-    return withReplacedText(
-      { ...later, phase: later.phase ?? earlier.phase, text: replaced ? later.text : earlier.text + later.text, attachments: attachments.length ? attachments : undefined, ts: earlier.ts },
-      replaced || replacedText.has(earlier),
-    );
+    const replaced = hasMetaFlag(laterMeta, "replacedText", later.id);
+    if (replaced || hasMetaFlag(earlierMeta, "replacedText", earlier.id)) {
+      setOutMetaFlag(outMeta, "replacedText", later.id);
+    }
+    return {
+      ...later,
+      phase: later.phase ?? earlier.phase,
+      text: replaced ? later.text : earlier.text + later.text,
+      attachments: attachments.length ? attachments : undefined,
+      ts: earlier.ts,
+    };
   }
   if (earlier.kind === "thought" && later.kind === "thought") {
-    const replaced = replacedText.has(later);
-    return withReplacedText(
-      { ...later, text: replaced ? later.text : earlier.text + later.text, ts: earlier.ts },
-      replaced || replacedText.has(earlier),
-    );
+    const replaced = hasMetaFlag(laterMeta, "replacedText", later.id);
+    if (replaced || hasMetaFlag(earlierMeta, "replacedText", earlier.id)) {
+      setOutMetaFlag(outMeta, "replacedText", later.id);
+    }
+    return { ...later, text: replaced ? later.text : earlier.text + later.text, ts: earlier.ts };
   }
   if (earlier.kind === "user" && later.kind === "user") {
     const blocks = mergeText([...earlier.blocks, ...later.blocks]);
     return { ...later, blocks, agentMessages: agentInboxMessages(blocks), ts: earlier.ts };
   }
   if (earlier.kind === "tool" && later.kind === "tool") {
-    const outputReplaced = replacedOutput.has(later);
+    const outputReplaced = hasMetaFlag(laterMeta, "replacedOutput", later.id);
+    const laterAppended = hasMetaFlag(laterMeta, "appendedContent", later.id);
+    const earlierAppended = hasMetaFlag(earlierMeta, "appendedContent", earlier.id);
     const content = later.content.length
-      ? appendedContent.has(later)
+      ? laterAppended
         ? [...earlier.content, ...later.content]
         : keepDiffs(earlier.content, later.content)
       : earlier.content;
-    return withAppendedContent(
-      withReplacedOutput(
-        {
-          ...later,
-          title: STUB_TITLES.has(later.title) ? earlier.title : later.title,
-          toolKind: earlier.toolKind,
-          rawInput: later.rawInput ?? earlier.rawInput,
-          rawOutput: later.rawOutput ?? earlier.rawOutput,
-          locations: later.locations ?? earlier.locations,
-          detail: later.detail ?? earlier.detail,
-          content,
-          output: outputReplaced ? later.output : earlier.output + later.output,
-          sub: earlier.sub && later.sub ? joinViews(earlier.sub, later.sub) : (later.sub ?? earlier.sub),
-          ts: earlier.ts,
-          endedTs: later.endedTs ?? earlier.endedTs,
-        },
-        outputReplaced || replacedOutput.has(earlier),
-      ),
-      appendedContent.has(later) && appendedContent.has(earlier),
-    );
+    if (outputReplaced || hasMetaFlag(earlierMeta, "replacedOutput", earlier.id)) {
+      setOutMetaFlag(outMeta, "replacedOutput", later.id);
+    }
+    if (laterAppended && earlierAppended) {
+      setOutMetaFlag(outMeta, "appendedContent", later.id);
+    }
+    return {
+      ...later,
+      title: STUB_TITLES.has(later.title) ? earlier.title : later.title,
+      toolKind: earlier.toolKind,
+      rawInput: later.rawInput ?? earlier.rawInput,
+      rawOutput: later.rawOutput ?? earlier.rawOutput,
+      locations: later.locations ?? earlier.locations,
+      detail: later.detail ?? earlier.detail,
+      content,
+      output: outputReplaced ? later.output : earlier.output + later.output,
+      sub: earlier.sub && later.sub ? joinViews(earlier.sub, later.sub) : (later.sub ?? earlier.sub),
+      ts: earlier.ts,
+      endedTs: later.endedTs ?? earlier.endedTs,
+    };
   }
   return later;
 }
@@ -1195,14 +1242,17 @@ function joinItem(earlier: TimelineItem, later: TimelineItem): TimelineItem {
 function joinViews(earlier: SessionView, later: SessionView): SessionView {
   const items: TimelineItem[] = [];
   const joined = new Set<string>();
-  const laterEnds = orphanMessageEnds.get(later);
+  const earlierMeta = earlier.pageMeta;
+  const laterMeta = later.pageMeta;
+  const laterEnds = laterMeta?.orphanMessageEnds;
+  const outMeta: SessionPageMeta = {};
   const consumedEnds = new Set<string>();
   // A turn that ended with a plan the later page took down now ends with what came before it.
   const moved = new Map<string, string | undefined>();
   for (const item of earlier.items) {
     const at = later.index[item.id];
     if (at === undefined) {
-      const orphan = laterEnds?.get(item.id);
+      const orphan = laterEnds?.[item.id];
       if (orphan) {
         consumedEnds.add(item.id);
         if (orphan.retracted) continue;
@@ -1210,40 +1260,38 @@ function joinViews(earlier: SessionView, later: SessionView): SessionView {
           const questions = orphan.questions?.length ? orphan.questions : item.questions;
           if (!item.text && !item.attachments?.length && !questions?.length) continue;
           const { incomplete: _incomplete, ...rest } = item;
-          items.push(
-            withReplacedText(
-              {
-                ...rest,
-                phase: orphan.phase ?? item.phase,
-                streaming: false,
-                ...(questions?.length ? { questions } : {}),
-              },
-              replacedText.has(item),
-            ),
-          );
+          if (hasMetaFlag(earlierMeta, "replacedText", item.id)) setOutMetaFlag(outMeta, "replacedText", item.id);
+          items.push({
+            ...rest,
+            phase: orphan.phase ?? item.phase,
+            streaming: false,
+            ...(questions?.length ? { questions } : {}),
+          });
           continue;
         }
         if (item.kind === "thought") {
           if (!item.text) continue;
-          items.push(
-            withReplacedText(
-              { ...item, streaming: false, endedTs: item.endedTs ?? orphan.endedTs },
-              replacedText.has(item),
-            ),
-          );
+          if (hasMetaFlag(earlierMeta, "replacedText", item.id)) setOutMetaFlag(outMeta, "replacedText", item.id);
+          items.push({ ...item, streaming: false, endedTs: item.endedTs ?? orphan.endedTs });
           continue;
         }
       }
+      copyItemFlags(earlierMeta, outMeta, item.id);
       items.push(item);
     }
     // A plan updated in a later turn was taken down there: the later place is its place.
     else if (item.kind === "plan") moved.set(item.id, items.at(-1)?.id);
     else {
-      items.push(joinItem(item, later.items[at]!));
+      items.push(joinItem(item, later.items[at]!, earlierMeta, laterMeta, outMeta));
       joined.add(item.id);
     }
   }
-  for (const item of later.items) if (!joined.has(item.id)) items.push(item);
+  for (const item of later.items) {
+    if (!joined.has(item.id)) {
+      copyItemFlags(laterMeta, outMeta, item.id);
+      items.push(item);
+    }
+  }
   const index: Record<string, number> = {};
   items.forEach((item, i) => {
     index[item.id] = i;
@@ -1264,24 +1312,26 @@ function joinViews(earlier: SessionView, later: SessionView): SessionView {
     }
   }
   const hasDurations = Object.keys(durations).length > 0;
-  const merged: SessionView = {
-    ...later,
+  const earlierEnds = earlierMeta?.orphanMessageEnds;
+  if (earlierEnds || laterEnds) {
+    const remaining: Record<string, OrphanMessageEnd> = earlierEnds ? { ...earlierEnds } : {};
+    if (laterEnds) {
+      for (const [id, entry] of Object.entries(laterEnds)) {
+        if (!consumedEnds.has(id)) remaining[id] = entry;
+      }
+    }
+    if (!isEmptyRecord(remaining)) outMeta.orphanMessageEnds = remaining;
+  }
+  const pageMeta = compactPageMeta(outMeta);
+  const { pageMeta: _oldMeta, ...laterRest } = later;
+  return {
+    ...laterRest,
     items,
     index,
     ...(breaks.length ? { turnBreaks: breaks } : {}),
     ...(hasDurations ? { turnDurations: durations } : {}),
+    ...(pageMeta ? { pageMeta } : {}),
   };
-  const earlierEnds = orphanMessageEnds.get(earlier);
-  if (earlierEnds || laterEnds) {
-    const remaining = new Map(earlierEnds);
-    if (laterEnds) {
-      for (const [id, entry] of laterEnds) {
-        if (!consumedEnds.has(id)) remaining.set(id, entry);
-      }
-    }
-    if (remaining.size > 0) orphanMessageEnds.set(merged, remaining);
-  }
-  return merged;
 }
 
 /**
@@ -1303,7 +1353,7 @@ export function prependEvents(view: SessionView, events: SessionEvent[], startSe
   // when native IDs prove it belongs to the same turn, not just another active one.
   const sameTurn = view.turnId !== undefined && view.turnId === earlier.turnId;
   const turnStartedAt = view.turnStartedAt ?? (view.turnActive && earlier.turnActive && sameTurn ? earlier.turnStartedAt : undefined);
-  return copyViewMeta(joined, { ...joined, startSeq, ...(turnStartedAt !== undefined ? { turnStartedAt } : {}) });
+  return { ...joined, startSeq, ...(turnStartedAt !== undefined ? { turnStartedAt } : {}) };
 }
 
 /**
@@ -1373,7 +1423,7 @@ function removeItemInternal(view: SessionView, id: string, batch?: BatchState): 
     batch.indexes.add(index);
     rebuildBatchSets(batch, items);
   }
-  return patchView(view, { items, index }, batch);
+  return clearItemMetaFlags(patchView(view, { items, index }, batch), id, batch);
 }
 
 export function removeItem(view: SessionView, id: string): SessionView {

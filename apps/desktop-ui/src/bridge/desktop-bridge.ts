@@ -828,6 +828,11 @@ export function openDesktopHostSocket(): SocketLike {
   return new TicketedDesktopHostSocket(() => requestDesktopHostWsUrl());
 }
 
+function isLoopbackIpHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "127.0.0.1" || lower === "::1" || lower === "[::1]";
+}
+
 export function previewOriginUrl(): string | undefined {
   if (typeof window !== "undefined") {
     const configured = window.__LINKSHELL_CONFIG__?.previewOrigin;
@@ -835,7 +840,13 @@ export function previewOriginUrl(): string | undefined {
       return configured;
     }
   }
-  if (typeof location !== "undefined" && location.port) {
+  // Only synthesize `localhost:<port>` when the current page itself is served on loopback IP
+  // (`127.0.0.1` / `::1`); a remote LAN or gateway host must configure `WEB_PREVIEW_ORIGIN`.
+  if (
+    typeof location !== "undefined" &&
+    location.port &&
+    isLoopbackIpHostname(location.hostname)
+  ) {
     const proto = location.protocol === "https:" ? "https:" : "http:";
     return `${proto}//localhost:${location.port}`;
   }

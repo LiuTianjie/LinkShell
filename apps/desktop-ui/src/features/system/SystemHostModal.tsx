@@ -26,6 +26,7 @@ import {
   saveLocal,
   serviceAction,
   setAccessPassword,
+  setHostMode,
   upgradeInstall,
   useI18n,
   useManagement,
@@ -101,6 +102,9 @@ function BrowserPreferencesDialog({
   const accountUserId = useStore(engine.state, (s) => s.accountUserId);
   const gatewayUrl = useStore(engine.state, (s) => s.gateway);
   const [themeMode, setThemeMode] = useState<ThemeMode>(readBrowserAppearanceMode);
+  const [notifPermission, setNotifPermission] = useState<NotificationPermission | "unsupported">(
+    () => (typeof Notification === "undefined" ? "unsupported" : Notification.permission),
+  );
 
   useEffect(() => {
     const syncAppearance = () => setThemeMode(readBrowserAppearanceMode());
@@ -211,6 +215,41 @@ function BrowserPreferencesDialog({
               </Tabs>
             </div>
           </div>
+
+          {notifPermission !== "unsupported" ? (
+            <div className="ls-system-row">
+              <div className="ls-system-row__copy">
+                <span className="ls-system-row__title">
+                  <DesktopIcon name="approval-pending" size="sm" />
+                  {ts("settings.notifications")}
+                </span>
+                <span className="ls-system-row__detail">
+                  {ts("settings.notificationsDesc")}
+                </span>
+              </div>
+              <div className="ls-system-row__controls">
+                {notifPermission === "granted" ? (
+                  <span className="ls-system-value">{ts("settings.browserNotifEnabled")}</span>
+                ) : notifPermission === "denied" ? (
+                  <span className="ls-system-value">{ts("settings.browserNotifBlocked")}</span>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      if (typeof Notification?.requestPermission === "function") {
+                        void Notification.requestPermission().then((next) => {
+                          setNotifPermission(next);
+                        });
+                      }
+                    }}
+                  >
+                    {ts("settings.browserNotifEnable")}
+                  </Button>
+                )}
+              </div>
+            </div>
+          ) : null}
 
           <div className="ls-system-row">
             <div className="ls-system-row__copy">
@@ -353,6 +392,18 @@ export function SystemHostModal(): ReactElement {
           desc: ts("confirm.revokeDeviceDesc"),
           action: ts("confirm.revokeDeviceAction"),
         },
+        "set-host-mode":
+          confirmAction.kind === "set-host-mode" && confirmAction.mode === "service"
+            ? {
+                title: ts("confirm.hostModeServiceTitle"),
+                desc: ts("confirm.hostModeServiceDesc"),
+                action: ts("confirm.hostModeServiceAction"),
+              }
+            : {
+                title: ts("confirm.hostModeAppTitle"),
+                desc: ts("confirm.hostModeAppDesc"),
+                action: ts("confirm.hostModeAppAction"),
+              },
       }[confirmAction.kind]
     : null;
 
@@ -381,6 +432,9 @@ export function SystemHostModal(): ReactElement {
           break;
         case "revoke-device":
           ok = await revokePairedDevice(confirmAction.deviceId);
+          break;
+        case "set-host-mode":
+          ok = await setHostMode(confirmAction.mode);
           break;
       }
       const next = managementStore.getState();
@@ -621,7 +675,9 @@ export function SystemHostModal(): ReactElement {
               {page === "updates" ? (
                 <SystemUpdatesPage onRequestConfirm={setConfirmAction} />
               ) : null}
-              {page === "settings" ? <SystemSettingsPage /> : null}
+              {page === "settings" ? (
+                <SystemSettingsPage onRequestConfirm={setConfirmAction} />
+              ) : null}
             </div>
           </div>
         </div>

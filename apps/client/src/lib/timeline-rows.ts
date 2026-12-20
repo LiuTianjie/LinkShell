@@ -1,5 +1,16 @@
-import { foldTurnTimeline, isHiddenItem, isMarker, type Step, type TimelineItem } from "@linkshell/client-core";
+import {
+  cardsAtTurnEnd,
+  foldTurnTimeline,
+  isHiddenItem,
+  isMarker,
+  openWrapUp,
+  type Step,
+  type TimelineItem,
+  type WorkflowRecords,
+} from "@linkshell/client-core";
+import type { SubagentInfo } from "@linkshell/wire";
 import { clockTime } from "./format";
+import { sessionTimelineItems } from "./workflows";
 
 export type { Step };
 
@@ -126,4 +137,215 @@ export function buildRows(
   }
   if (!turnActive) endTurn();
   return rows;
+}
+
+export interface RowBuildCache {
+  items: TimelineItem[];
+  open: ReadonlySet<string>;
+  seamsSize: number;
+  turnActive: boolean;
+  agent?: string;
+  turnBreaks?: readonly string[];
+  turnDurations?: Readonly<Record<string, number>>;
+  rows: Row[];
+}
+
+/**
+ * Streaming fast path for `buildRows`: when a 50ms streaming chunk only updates
+ * the tail `agent` or hidden `thought` item without changing folding inputs,
+ * skip full `foldTurnTimeline` recomputation and keep all earlier Row refs identical.
+ */
+export function buildRowsCached(
+  prev: RowBuildCache | null,
+  all: TimelineItem[],
+  now: number,
+  open: ReadonlySet<string>,
+  seams: ReadonlySet<string>,
+  turnActive: boolean,
+  options?: BuildRowsOptions,
+): RowBuildCache {
+  if (
+    prev &&
+    prev.open === open &&
+    prev.seamsSize === seams.size &&
+    prev.turnActive === turnActive &&
+    prev.agent === options?.agent &&
+    prev.turnBreaks === options?.turnBreaks &&
+    prev.turnDurations === options?.turnDurations
+  ) {
+    if (prev.items === all) return prev;
+    const len = all.length;
+    if (len > 0 && len === prev.items.length) {
+      const prevTail = prev.items[len - 1]!;
+      const nextTail = all[len - 1]!;
+      const isThoughtChunk =
+        prevTail.kind === "thought" &&
+        nextTail.kind === "thought" &&
+        prevTail.id === nextTail.id &&
+        prevTail.ts === nextTail.ts &&
+        isHiddenItem(prevTail) &&
+        isHiddenItem(nextTail);
+      const prevLastRow = prev.rows[prev.rows.length - 1];
+      const isAgentChunk =
+        prevTail.kind === "agent" &&
+        nextTail.kind === "agent" &&
+        prevTail.id === nextTail.id &&
+        prevTail.ts === nextTail.ts &&
+        prevTail.streaming === nextTail.streaming &&
+        prevTail.phase === nextTail.phase &&
+        visible(prevTail) &&
+        visible(nextTail) &&
+        prevLastRow?.type === "item" &&
+        !prevLastRow.nested &&
+        prevLastRow.item === prevTail;
+
+      if (isThoughtChunk || isAgentChunk) {
+        let prefixSame = true;
+        for (let i = len - 2; i >= 0; i -= 1) {
+          if (prev.items[i] !== all[i]) {
+            prefixSame = false;
+            break;
+          }
+        }
+        if (prefixSame) {
+          if (isThoughtChunk) {
+            return { ...prev, items: all };
+          }
+          if (isAgentChunk && prevLastRow?.type === "item") {
+            const nextRows = prev.rows.slice();
+            nextRows[nextRows.length - 1] = { ...prevLastRow, item: nextTail };
+            return { ...prev, items: all, rows: nextRows };
+          }
+        }
+      }
+    }
+  }
+  const rows = buildRows(all, now, open, seams, turnActive, options);
+  return {
+    items: all,
+    open,
+    seamsSize: seams.size,
+    turnActive,
+    agent: options?.agent,
+    turnBreaks: options?.turnBreaks,
+    turnDurations: options?.turnDurations,
+    rows,
+  };
+}
+
+export interface SessionDerivedCache {
+  items: TimelineItem[];
+  turnBreaks?: readonly string[];
+  workflows?: WorkflowRecords;
+  subagents?: SubagentInfo[];
+  timelineItems: TimelineItem[];
+  answeredUserSig: string;
+  openBox: string | undefined;
+  changeCount: number;
+  started: boolean;
+}
+
+function countDiffChanges(items: readonly TimelineItem[]): number {
+  const paths = new Set<string>();
+  for (const item of items) {
+    if (item.kind !== "tool" || item.status === "failed") continue;
+    for (const entry of item.content) {
+      if (entry.type === "diff") paths.add(entry.path);
+      else if (entry.type === "patch") paths.add(entry.movePath ?? entry.path);
+    }
+  }
+  return paths.size;
+}
+
+function computeAnsweredUserSig(items: readonly TimelineItem[]): string {
+  let sig = "";
+  for (const item of items) {
+    if (item.kind === "user" && !item.failed && !item.pending) {
+      sig += `${item.id}:${item.blocks.length};`;
+    }
+  }
+  return sig;
+}
+
+function hasStartedItems(items: readonly TimelineItem[]): boolean {
+  return items.some(
+    (item) =>
+      item.kind === "user" ||
+      item.kind === "agent" ||
+      item.kind === "tool" ||
+      item.kind === "thought" ||
+      item.kind === "plan" ||
+      item.kind === "error" ||
+      item.kind === "turn-end" ||
+      item.kind === "permission-result",
+  );
+}
+
+/**
+ * Derives `SessionContent`'s timeline projections with an O(1) tail-swap fast path
+ * for streaming `agent`/`thought` chunks so long sessions avoid 5+ full-history O(N)
+ * scans on every 50ms streaming tick.
+ */
+export function deriveSessionItemsCached(
+  prev: SessionDerivedCache | null,
+  items: TimelineItem[],
+  turnBreaks: readonly string[] | undefined,
+  workflows: WorkflowRecords | undefined,
+  subagents: SubagentInfo[] | undefined,
+): SessionDerivedCache {
+  if (
+    prev &&
+    prev.turnBreaks === turnBreaks &&
+    prev.workflows === workflows &&
+    prev.subagents === subagents
+  ) {
+    if (prev.items === items) return prev;
+    const len = items.length;
+    if (len > 0 && len === prev.items.length) {
+      const prevTail = prev.items[len - 1]!;
+      const nextTail = items[len - 1]!;
+      if (
+        (prevTail.kind === "agent" || prevTail.kind === "thought") &&
+        nextTail.kind === prevTail.kind &&
+        nextTail.id === prevTail.id
+      ) {
+        let prefixSame = true;
+        for (let i = len - 2; i >= 0; i -= 1) {
+          if (prev.items[i] !== items[i]) {
+            prefixSame = false;
+            break;
+          }
+        }
+        if (prefixSame) {
+          let tailOutIdx = -1;
+          for (let i = prev.timelineItems.length - 1; i >= 0; i -= 1) {
+            if (prev.timelineItems[i] === prevTail) {
+              tailOutIdx = i;
+              break;
+            }
+          }
+          if (tailOutIdx >= 0) {
+            const nextTimelineItems = prev.timelineItems.slice();
+            nextTimelineItems[tailOutIdx] = nextTail;
+            return {
+              ...prev,
+              items,
+              timelineItems: nextTimelineItems,
+            };
+          }
+        }
+      }
+    }
+  }
+  return {
+    items,
+    turnBreaks,
+    workflows,
+    subagents,
+    timelineItems: sessionTimelineItems(cardsAtTurnEnd(items, turnBreaks), workflows, subagents),
+    answeredUserSig: computeAnsweredUserSig(items),
+    openBox: openWrapUp(items),
+    changeCount: countDiffChanges(items),
+    started: hasStartedItems(items),
+  };
 }

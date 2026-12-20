@@ -101,8 +101,26 @@ pub fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
     o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
 }
 
+/// Returns true for RFC 2544 benchmarking / Clash, Surge, Mihomo TUN Fake-IP (`198.18.0.0/15`).
+/// Proxy TUN interfaces assign `198.18.x.x` locally on every host, so it is NEVER a real
+/// public IPv4 address or valid remote peer candidate.
+#[inline]
+pub fn is_fake_ip_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 198 && (o[1] & 0xfe) == 18
+}
+
+/// Returns true for IPv4 or IPv4-mapped IPv6 addresses in `198.18.0.0/15`.
+#[inline]
+pub fn is_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_fake_ip_ipv4(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(is_fake_ip_ipv4).unwrap_or(false),
+    }
+}
+
 /// Returns true for globally routable IPv4 addresses (excluding private RFC1918, CGNAT `100.64/10`,
-/// loopback, link-local, unspecified, and multicast/reserved ranges).
+/// Clash/Surge/Mihomo Fake-IP `198.18/15`, loopback, link-local, unspecified, and multicast/reserved).
 #[inline]
 pub fn is_public_routable_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
@@ -113,6 +131,7 @@ pub fn is_public_routable_ipv4(ip: Ipv4Addr) -> bool {
         || (o[0] == 169 && o[1] == 254)
         || (o[0] == 172 && (16..=31).contains(&o[1]))
         || (o[0] == 192 && o[1] == 168)
+        || is_fake_ip_ipv4(ip)
         || o[0] >= 224
     {
         return false;
@@ -120,20 +139,163 @@ pub fn is_public_routable_ipv4(ip: Ipv4Addr) -> bool {
     true
 }
 
-/// Discovers the primary outbound local IPv4 address using the OS routing table (sends zero packets).
-pub fn discover_local_ipv4() -> Option<Ipv4Addr> {
+#[cfg(unix)]
+fn is_virtual_ipv4_iface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("utun")
+        || lower.starts_with("awdl")
+        || lower.starts_with("llw")
+        || lower.starts_with("anpi")
+        || lower.starts_with("bridge")
+        || lower.starts_with("ipsec")
+        || lower.starts_with("gif")
+        || lower.starts_with("stf")
+        || lower.starts_with("tun")
+        || lower.starts_with("tap")
+        || lower.starts_with("wg")
+        || lower.starts_with("tailscale")
+        || lower.starts_with("docker")
+        || lower.starts_with("veth")
+        || lower.starts_with("br-")
+        || lower.starts_with("virbr")
+}
+
+/// Fallback physical RFC1918 IPv4 discovery via `getifaddrs` when Clash/Surge/Mihomo TUN
+/// intercepts default-route probes with a `198.18.0.0/15` Fake-IP interface.
+#[cfg(unix)]
+fn discover_rfc1918_interface_ipv4() -> Option<Ipv4Addr> {
+    const AF_INET: u16 = 2;
+    const IFF_UP: u32 = 0x1;
+    const IFF_LOOPBACK: u32 = 0x8;
+
+    #[repr(C)]
+    struct IfAddrs {
+        ifa_next: *mut IfAddrs,
+        ifa_name: *mut core::ffi::c_char,
+        ifa_flags: u32,
+        ifa_addr: *mut core::ffi::c_void,
+        ifa_netmask: *mut core::ffi::c_void,
+        ifa_dstaddr: *mut core::ffi::c_void,
+        ifa_data: *mut core::ffi::c_void,
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[repr(C)]
+    struct SockAddrHdr {
+        sa_len: u8,
+        sa_family: u8,
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    #[repr(C)]
+    struct SockAddrHdr {
+        sa_family: u16,
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SockAddrIn {
+        sin_len: u8,
+        sin_family: u8,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+    }
+
+    extern "C" {
+        fn getifaddrs(ifap: *mut *mut IfAddrs) -> i32;
+        fn freeifaddrs(ifa: *mut IfAddrs);
+    }
+
+    let mut head: *mut IfAddrs = std::ptr::null_mut();
+    let mut best_physical: Option<Ipv4Addr> = None;
+    let mut best_any: Option<Ipv4Addr> = None;
+    unsafe {
+        if getifaddrs(&mut head) == 0 && !head.is_null() {
+            let mut cur = head;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                if (ifa.ifa_flags & IFF_UP) != 0
+                    && (ifa.ifa_flags & IFF_LOOPBACK) == 0
+                    && !ifa.ifa_addr.is_null()
+                {
+                    let hdr = &*(ifa.ifa_addr as *const SockAddrHdr);
+                    if hdr.sa_family as u16 == AF_INET {
+                        let sin = &*(ifa.ifa_addr as *const SockAddrIn);
+                        let ip = Ipv4Addr::from(sin.sin_addr);
+                        if is_rfc1918_ipv4(ip) && !is_fake_ip_ipv4(ip) {
+                            let iface_name = if !ifa.ifa_name.is_null() {
+                                std::ffi::CStr::from_ptr(ifa.ifa_name)
+                                    .to_str()
+                                    .unwrap_or("")
+                            } else {
+                                ""
+                            };
+                            if !is_virtual_ipv4_iface(iface_name) {
+                                best_physical = Some(ip);
+                                break;
+                            } else if best_any.is_none() {
+                                best_any = Some(ip);
+                            }
+                        }
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            freeifaddrs(head);
+        }
+    }
+    best_physical.or(best_any)
+}
+
+#[cfg(not(unix))]
+fn discover_rfc1918_interface_ipv4() -> Option<Ipv4Addr> {
+    None
+}
+
+fn probe_local_ipv4_for_target(target: SocketAddr) -> Option<Ipv4Addr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("1.1.1.1:80").ok()?;
+    sock.connect(target).ok()?;
     match sock.local_addr().ok()?.ip() {
-        IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() => Some(v4),
+        IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() && !is_fake_ip_ipv4(v4) => {
+            Some(v4)
+        }
         _ => None,
     }
 }
 
+/// Discovers the primary outbound local IPv4 address using the OS routing table (sends zero packets).
+/// Strictly skips Clash/Surge/Mihomo TUN Fake-IP (`198.18.0.0/15`), falling back to the OS
+/// physical default gateway route or active RFC1918 interface so router port mapping still works
+/// when a TUN proxy intercepts `1.1.1.1`.
+pub fn discover_local_ipv4() -> Option<Ipv4Addr> {
+    if let Some(v4) =
+        probe_local_ipv4_for_target(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 80))
+    {
+        return Some(v4);
+    }
+    if let Some(gw) = os_default_gateway_ipv4() {
+        if let Some(v4) = probe_local_ipv4_for_target(SocketAddr::new(IpAddr::V4(gw), PCP_NATPMP_PORT)) {
+            return Some(v4);
+        }
+    }
+    discover_rfc1918_interface_ipv4()
+}
+
 /// Discovers the default IPv4 gateway address for PCP / NAT-PMP probes.
 pub fn discover_default_gateway_ipv4(local_ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    if is_fake_ip_ipv4(local_ip) {
+        return None;
+    }
     if let Some(gw) = os_default_gateway_ipv4() {
-        if !gw.is_unspecified() && !gw.is_loopback() {
+        if !gw.is_unspecified() && !gw.is_loopback() && !is_fake_ip_ipv4(gw) {
             return Some(gw);
         }
     }
@@ -166,7 +328,7 @@ fn os_default_gateway_ipv4() -> Option<Ipv4Addr> {
         }
         if let Ok(gw_le) = u32::from_str_radix(cols[2], 16) {
             let ip = Ipv4Addr::from(gw_le.to_ne_bytes());
-            if !ip.is_unspecified() {
+            if !ip.is_unspecified() && !ip.is_loopback() && !is_fake_ip_ipv4(ip) {
                 return Some(ip);
             }
         }
@@ -290,7 +452,7 @@ fn os_default_gateway_ipv4() -> Option<Ipv4Addr> {
                                 buf[sa_off + 6],
                                 buf[sa_off + 7],
                             );
-                            if !ip.is_unspecified() && !ip.is_loopback() {
+                            if !ip.is_unspecified() && !ip.is_loopback() && !is_fake_ip_ipv4(ip) {
                                 return Some(ip);
                             }
                         }
@@ -331,7 +493,7 @@ fn os_default_gateway_ipv4() -> Option<Ipv4Addr> {
     let rc = unsafe { GetBestRoute(0x0101_0101, 0, &mut row) };
     if rc == 0 && row.dw_forward_next_hop != 0 {
         let ip = Ipv4Addr::from(row.dw_forward_next_hop.to_ne_bytes());
-        if !ip.is_unspecified() && !ip.is_loopback() {
+        if !ip.is_unspecified() && !ip.is_loopback() && !is_fake_ip_ipv4(ip) {
             return Some(ip);
         }
     }
@@ -1046,15 +1208,27 @@ pub fn try_upnp_igd_map(
 /// **UPnP IGD SSDP** (`239.255.255.250:1900`) simultaneously, returning the first mapping that
 /// succeeds (<15ms on PCP/NAT-PMP routers; ~100-300ms on UPnP IGD routers).
 pub fn discover_and_map_port(internal_port: u16, lifetime_s: u32) -> Option<ActiveNatMapping> {
+    discover_and_map_port_with_hint(internal_port, lifetime_s, None)
+}
+
+/// Same as `discover_and_map_port`, accepting an optional RFC1918 local IPv4 hint (from
+/// `advertised_ips`) as a fallback when a TUN proxy (Clash/Surge/Mihomo) intercepts OS routes.
+pub fn discover_and_map_port_with_hint(
+    internal_port: u16,
+    lifetime_s: u32,
+    local_ip_hint: Option<Ipv4Addr>,
+) -> Option<ActiveNatMapping> {
     if let Ok(v) = std::env::var("LINKSHELL_NAT_MAP") {
         let t = v.trim();
         if t.eq_ignore_ascii_case("off") || t == "0" || t.eq_ignore_ascii_case("false") {
             return None;
         }
     }
-    let local_ip = discover_local_ipv4()?;
-    if is_public_routable_ipv4(local_ip) || local_ip.is_loopback() {
-        // Host already has a public IPv4 or loopback-only interface — no NAT mapping needed.
+    let local_ip = discover_local_ipv4()
+        .filter(|ip| !is_fake_ip_ipv4(*ip))
+        .or_else(|| local_ip_hint.filter(|ip| is_rfc1918_ipv4(*ip) && !is_fake_ip_ipv4(*ip)))?;
+    if is_public_routable_ipv4(local_ip) || local_ip.is_loopback() || is_fake_ip_ipv4(local_ip) {
+        // Host already has a public IPv4, loopback-only, or Fake-IP interface — skip NAT mapping.
         return None;
     }
 
@@ -1485,5 +1659,58 @@ mod tests {
             <controlURL>/ctl/IPConn\r\nHost: 127.0.0.1</controlURL>\
             </service></serviceList></device></root>";
         assert!(parse_igd_control_url("http://192.168.1.1:5000/desc.xml", router, crlf_ctrl_xml).is_none());
+    }
+
+    #[test]
+    fn clash_fake_ip_range_is_filtered_from_public_routable_gateway_and_nat_responses() {
+        for fake in [
+            Ipv4Addr::new(198, 18, 0, 0),
+            Ipv4Addr::new(198, 18, 0, 1),
+            Ipv4Addr::new(198, 18, 255, 255),
+            Ipv4Addr::new(198, 19, 0, 1),
+            Ipv4Addr::new(198, 19, 255, 254),
+        ] {
+            assert!(is_fake_ip_ipv4(fake), "{fake} must be detected as Fake-IP");
+            assert!(is_fake_ip(IpAddr::V4(fake)));
+            assert!(is_fake_ip(IpAddr::V6(fake.to_ipv6_mapped())));
+            assert!(
+                !is_public_routable_ipv4(fake),
+                "{fake} must NOT be classified as public routable IPv4"
+            );
+            assert!(
+                discover_default_gateway_ipv4(fake).is_none(),
+                "Fake-IP local interface {fake} must not synthesize a gateway"
+            );
+        }
+
+        // Adjacent ranges outside 198.18.0.0/15 remain public routable.
+        for public in [
+            Ipv4Addr::new(198, 17, 255, 254),
+            Ipv4Addr::new(198, 20, 0, 1),
+            Ipv4Addr::new(198, 51, 100, 1),
+        ] {
+            assert!(!is_fake_ip_ipv4(public));
+            assert!(is_public_routable_ipv4(public));
+        }
+
+        // PCP and NAT-PMP responses advertising a Fake-IP external address must be rejected.
+        let nonce = [0x42u8; 12];
+        let mut pcp_resp = [0u8; 60];
+        pcp_resp[0] = 2;
+        pcp_resp[1] = 0x81;
+        pcp_resp[3] = 0;
+        pcp_resp[4..8].copy_from_slice(&1800u32.to_be_bytes());
+        pcp_resp[24..36].copy_from_slice(&nonce);
+        pcp_resp[36] = 17;
+        pcp_resp[40..42].copy_from_slice(&44123u16.to_be_bytes());
+        pcp_resp[42..44].copy_from_slice(&51820u16.to_be_bytes());
+        pcp_resp[44..60].copy_from_slice(&Ipv4Addr::new(198, 18, 0, 1).to_ipv6_mapped().octets());
+        assert!(parse_pcp_map_response(&pcp_resp, &nonce, 44123).is_none());
+
+        let mut pmp_resp = [0u8; 12];
+        pmp_resp[0] = 0;
+        pmp_resp[1] = 128;
+        pmp_resp[8..12].copy_from_slice(&[198, 19, 1, 2]);
+        assert!(parse_nat_pmp_ext_addr_response(&pmp_resp).is_none());
     }
 }

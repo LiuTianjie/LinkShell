@@ -90,6 +90,9 @@ public class LinkLayoutModule: Module {
   private var localNotificationObserver: NSObjectProtocol?
   private var watchCommandObserver: NSObjectProtocol?
   private var watchStatusObserver: NSObjectProtocol?
+  private var screenAudioObserver: NSObjectProtocol?
+  private var screenAudioActive = false
+  private var screenAudioDuplex = false
   private var lanDiscovery: LanDiscoveryIOS?
   private lazy var speechSynthesizer = AVSpeechSynthesizer()
 
@@ -113,6 +116,15 @@ public class LinkLayoutModule: Module {
       }
       self?.watchStatusObserver = NotificationCenter.default.addObserver(forName: WatchCommandQueue.statusNotification, object: nil, queue: .main) { [weak self] _ in
         self?.sendEvent("onWatchStatus", WatchSessionBridge.shared.status())
+      }
+      self?.screenAudioObserver = NotificationCenter.default.addObserver(
+        forName: Notification.Name("com.bd.linkshell.screenAudioSessionChanged"),
+        object: nil,
+        queue: .main
+      ) { [weak self] notification in
+        guard let self else { return }
+        self.screenAudioActive = (notification.userInfo?["active"] as? Bool) ?? false
+        self.screenAudioDuplex = (notification.userInfo?["duplex"] as? Bool) ?? false
       }
     }
     OnDestroy { [weak self] in
@@ -138,6 +150,7 @@ public class LinkLayoutModule: Module {
       if let observer = self?.localNotificationObserver { NotificationCenter.default.removeObserver(observer) }
       if let observer = self?.watchCommandObserver { NotificationCenter.default.removeObserver(observer) }
       if let observer = self?.watchStatusObserver { NotificationCenter.default.removeObserver(observer) }
+      if let observer = self?.screenAudioObserver { NotificationCenter.default.removeObserver(observer) }
     }
     Constants([
       "liveActivityPushURL": Self.pushServiceURL,
@@ -193,13 +206,18 @@ public class LinkLayoutModule: Module {
       if self.speechSynthesizer.isSpeaking {
         self.speechSynthesizer.stopSpeaking(at: .immediate)
       }
-      if self.audioEngine?.isRunning != true {
-        try? AVAudioSession.sharedInstance().setCategory(
+      let audioSession = AVAudioSession.sharedInstance()
+      // Never clobber an active link-screen VPIO duplex session or active screen audio playback.
+      let duplexActive = self.audioEngine?.isRunning == true
+        || self.screenAudioDuplex
+        || audioSession.category == .playAndRecord
+      if !duplexActive && !self.screenAudioActive {
+        try? audioSession.setCategory(
           .playback,
           mode: .spokenAudio,
           options: [.duckOthers, .mixWithOthers]
         )
-        try? AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
+        try? audioSession.setActive(true, options: .notifyOthersOnDeactivation)
       }
       let utterance = AVSpeechUtterance(string: trimmed)
       let lang = localeId ?? Locale.preferredLanguages.first ?? "zh-CN"
@@ -479,14 +497,17 @@ public class LinkLayoutModule: Module {
     let format = inputNode.outputFormat(forBus: 0)
     if format.channelCount > 0 && format.sampleRate > 0 {
       inputNode.removeTap(onBus: 0)
+      var lastTapLevelAt: TimeInterval = 0
       inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-        guard let self else { return }
-        self.recognitionRequest?.append(buffer)
+        request.append(buffer)
         let now = CACurrentMediaTime()
-        guard now - self.lastLevelSentAt >= 0.075 else { return }
-        self.lastLevelSentAt = now
+        guard now - lastTapLevelAt >= 0.075 else { return }
+        lastTapLevelAt = now
         let (db, normalized) = Self.measureLevel(buffer: buffer)
-        self.sendEvent("onSpeechLevel", ["db": db, "level": normalized])
+        DispatchQueue.main.async { [weak self] in
+          guard let self, self.speechGeneration == generation else { return }
+          self.sendEvent("onSpeechLevel", ["db": db, "level": normalized])
+        }
       }
       do {
         engine.prepare()
@@ -540,8 +561,13 @@ public class LinkLayoutModule: Module {
     }
     recognitionTask = nil
 
-    // Recording has ended; let background music and podcasts resume.
-    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    if self.screenAudioActive || self.screenAudioDuplex {
+      // Let link-screen restore its VPIO / playback AVAudioSession without deactivating global audio.
+      NotificationCenter.default.post(name: Notification.Name("com.bd.linkshell.audioSessionReleased"), object: nil)
+    } else {
+      // Recording has ended; let background music and podcasts resume.
+      try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
   }
 
   private static var pushServiceURL: String {

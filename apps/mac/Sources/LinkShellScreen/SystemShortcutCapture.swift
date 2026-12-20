@@ -38,27 +38,46 @@ public protocol SystemShortcutTapHandle: AnyObject {
 }
 
 private final class SystemShortcutTapWeakBox {
-  weak var capture: SystemShortcutCapture?
-  weak var handle: SystemShortcutCGEventTap?
+  private let lock = NSLock()
+  private weak var _capture: SystemShortcutCapture?
 
   init(capture: SystemShortcutCapture) {
-    self.capture = capture
+    self._capture = capture
+  }
+
+  var capture: SystemShortcutCapture? {
+    get {
+      lock.lock()
+      defer { lock.unlock() }
+      return _capture
+    }
+    set {
+      lock.lock()
+      _capture = newValue
+      lock.unlock()
+    }
   }
 }
 
 public final class SystemShortcutCGEventTap: SystemShortcutTapHandle {
+  private let lock = NSLock()
   private let port: CFMachPort
   private let source: CFRunLoopSource
   private let box: SystemShortcutTapWeakBox
+  private let retainedBox: Unmanaged<SystemShortcutTapWeakBox>
   private var invalidated = false
 
   fileprivate init?(capture: SystemShortcutCapture) {
     let box = SystemShortcutTapWeakBox(capture: capture)
     self.box = box
+    // Retain `box` for the lifetime of the CFRunLoop source so off-main `deinit`/`invalidate`
+    // can never free `refcon` while the main-thread CGEventTap callback is executing.
+    let retained = Unmanaged.passRetained(box)
+    self.retainedBox = retained
     let mask = (1 << CGEventType.keyDown.rawValue)
       | (1 << CGEventType.keyUp.rawValue)
       | (1 << CGEventType.flagsChanged.rawValue)
-    let refcon = Unmanaged.passUnretained(box).toOpaque()
+    let refcon = retained.toOpaque()
     guard let port = CGEvent.tapCreate(
       tap: .cgSessionEventTap,
       place: .headInsertEventTap,
@@ -93,15 +112,16 @@ public final class SystemShortcutCGEventTap: SystemShortcutTapHandle {
       },
       userInfo: refcon
     ) else {
+      retained.release()
       return nil
     }
     guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
       CFMachPortInvalidate(port)
+      retained.release()
       return nil
     }
     self.port = port
     self.source = source
-    box.handle = self
     CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
     CGEvent.tapEnable(tap: port, enable: true)
   }
@@ -111,17 +131,37 @@ public final class SystemShortcutCGEventTap: SystemShortcutTapHandle {
   }
 
   public func setEnabled(_ enabled: Bool) {
-    guard !invalidated else { return }
+    lock.lock()
+    let isInvalidated = invalidated
+    lock.unlock()
+    guard !isInvalidated else { return }
     CGEvent.tapEnable(tap: port, enable: enabled)
   }
 
   public func invalidate() {
-    guard !invalidated else { return }
+    lock.lock()
+    guard !invalidated else {
+      lock.unlock()
+      return
+    }
     invalidated = true
+    lock.unlock()
+
     box.capture = nil
     CGEvent.tapEnable(tap: port, enable: false)
-    CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-    CFMachPortInvalidate(port)
+    let port = self.port
+    let source = self.source
+    let retained = self.retainedBox
+    let teardownOnMain = {
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+      CFMachPortInvalidate(port)
+      retained.release()
+    }
+    if Thread.isMainThread {
+      teardownOnMain()
+    } else {
+      DispatchQueue.main.async(execute: teardownOnMain)
+    }
   }
 }
 
@@ -141,6 +181,12 @@ public final class SystemShortcutCapture {
 
   public var onInput: (([String: Any]) -> Void)?
   public var onReleaseAll: (() -> Void)?
+  /// Returns `true` while the local surface has active CJK IME marked text so Ctrl/Fn candidate
+  /// navigation keys pass through to the local IME instead of being stolen as remote shortcuts.
+  public var isComposingText: (() -> Bool)?
+  /// Synchronizes missing preceding OS modifiers (e.g. Command held ahead of AppKit's `flagsChanged`
+  /// queue) on the owning surface BEFORE sending a captured physical shortcut keydown.
+  public var syncModifierFlags: ((CGEventFlags) -> Void)?
   public var physicalKeys = false
   public var forwardsModifiers = false
 
@@ -287,13 +333,22 @@ public final class SystemShortcutCapture {
 
     case .flagsChanged:
       if let flag = PhysicalKeys.modifier(event.keyCode) {
-        let down = event.flags.contains(flag) && !trackedModifiers.contains(event.keyCode)
-        if down {
+        let stillSet = event.flags.contains(flag)
+        if !stillSet {
+          let matching = trackedModifiers.filter { PhysicalKeys.modifier($0) == flag }.sorted()
+          for modKey in matching {
+            trackedModifiers.remove(modKey)
+            if forwardsModifiers, physicalKeys, let code = PhysicalKeys.codes[modKey] {
+              onInput?(["t": "keyup", "c": code])
+            }
+          }
+        } else if !trackedModifiers.contains(event.keyCode) {
           trackedModifiers.insert(event.keyCode)
           if forwardsModifiers, physicalKeys, let code = PhysicalKeys.codes[event.keyCode] {
             onInput?(["t": "keydown", "c": code])
           }
-        } else if trackedModifiers.remove(event.keyCode) != nil {
+        } else if let other = Self.companionModifierKey(event.keyCode), trackedModifiers.contains(other) {
+          trackedModifiers.remove(event.keyCode)
           if forwardsModifiers, physicalKeys, let code = PhysicalKeys.codes[event.keyCode] {
             onInput?(["t": "keyup", "c": code])
           }
@@ -310,6 +365,10 @@ public final class SystemShortcutCapture {
       return true
 
     case .keyDown:
+      // Never steal CJK IME candidate navigation / conversion keys while composing marked text.
+      if isComposingText?() == true {
+        return false
+      }
       guard Self.shouldCaptureShortcut(keyCode: event.keyCode, flags: event.flags) else {
         return false
       }
@@ -317,6 +376,9 @@ public final class SystemShortcutCapture {
         guard PhysicalKeys.modifier(event.keyCode) == nil, let code = PhysicalKeys.codes[event.keyCode] else {
           return false
         }
+        // Sync active modifier flags with the owning surface before forwarding the shortcut keydown
+        // so rapid Cmd+Tab / Cmd+Space / Cmd+Q presses never outrun AppKit's flagsChanged delivery.
+        syncModifierFlags?(event.flags)
         onInput?(["t": "keydown", "c": code, "r": event.isRepeat])
         capturedKeys.insert(event.keyCode)
         return true
@@ -329,6 +391,20 @@ public final class SystemShortcutCapture {
         capturedKeys.insert(event.keyCode)
         return true
       }
+    }
+  }
+
+  private static func companionModifierKey(_ keyCode: UInt16) -> UInt16? {
+    switch keyCode {
+    case 55: return 54
+    case 54: return 55
+    case 56: return 60
+    case 60: return 56
+    case 58: return 61
+    case 61: return 58
+    case 59: return 62
+    case 62: return 59
+    default: return nil
     }
   }
 

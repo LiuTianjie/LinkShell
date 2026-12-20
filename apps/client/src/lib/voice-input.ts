@@ -76,6 +76,7 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       callbacks.current.onError?.(message);
     },
     send: (text) => { if (mounted.current) callbacks.current.onSendAfterStop?.(text); },
+    localeId: () => callbacks.current.localeId,
   }));
 
   useEffect(() => {

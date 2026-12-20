@@ -126,7 +126,10 @@ int main() {
   assert(TryMapW3cCodeToScan("NumpadEnter", &scan, &ext) && scan == 0x1C && ext);
   assert(TryMapW3cCodeToScan("Enter", &scan, &ext) && scan == 0x1C && !ext);
   assert(TryMapW3cCodeToScan("MetaLeft", &scan, &ext) && scan == 0x5B && ext);
-  assert(!TryMapW3cCodeToScan("Pause", &scan, &ext));
+  assert(TryMapW3cCodeToScan("Pause", &scan, &ext) && scan == 0x45 && !ext);
+  assert(TryMapW3cCodeToScan("NumLock", &scan, &ext) && scan == 0x45 && ext);
+  assert(TryMapW3cCodeToScan("IntlBackslash", &scan, &ext) && scan == 0x56 && !ext);
+  assert(!TryMapW3cCodeToScan("UnknownCode", &scan, &ext));
 
   assert(MapNamedKeyToVk("Enter") == 0x0D);
   assert(MapNamedKeyToVk("ArrowUp") == 0x26);

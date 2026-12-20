@@ -65,7 +65,12 @@ static bool decodePng(void*, const GhosttyAllocator* allocator, const uint8_t* d
   auto* rgba = ghostty_alloc(allocator, n * 4);
   if (!rgba) { env->DeleteLocalRef(pixels); return false; }
   jint* argb = env->GetIntArrayElements(pixels, nullptr);
-  if (!argb) { ghostty_free(allocator, rgba, n * 4); env->DeleteLocalRef(pixels); return false; }
+  if (!argb) {
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    ghostty_free(allocator, rgba, n * 4);
+    env->DeleteLocalRef(pixels);
+    return false;
+  }
   for (size_t i = 0; i < n; ++i) {
     uint32_t p = argb[i + 2];
     rgba[i * 4] = (p >> 16) & 255; rgba[i * 4 + 1] = (p >> 8) & 255;
@@ -161,6 +166,7 @@ Session* fromHandle(jlong handle) {
 }
 
 bool viewportGridRef(Session* session, jint col, jint row, GhosttyGridRef* out) {
+  if (col < 0 || row < 0 || col > UINT16_MAX) return false;
   GhosttyPoint point{};
   point.tag = GHOSTTY_POINT_TAG_VIEWPORT;
   point.value.coordinate.x = static_cast<uint16_t>(col);
@@ -346,9 +352,13 @@ bool appendOverscanRow(Session* session, uint8_t* base, size_t cap, size_t& offs
     if (wide == GHOSTTY_CELL_WIDE_WIDE) flags |= kFlagWide;
     if (wide == GHOSTTY_CELL_WIDE_SPACER_HEAD || wide == GHOSTTY_CELL_WIDE_SPACER_TAIL) flags |= kFlagSpacer;
     uint32_t codepoints[32]; size_t count = 0; uint32_t units = 0;
+    const uint32_t maxUnits = static_cast<uint32_t>((cap - textOffset) / 2);
     if (exists && !(flags & kFlagSpacer) && ghostty_grid_ref_graphemes(&ref, codepoints, 32, &count) == GHOSTTY_SUCCESS) {
-      for (size_t i = 0; i < count && units < kMaxCellTextUnits; ++i) {
-        auto wrote = appendUtf16(codepoints[i], blob, used + units, (cap - textOffset) / 2);
+      for (size_t i = 0; i < count; ++i) {
+        const uint32_t needed = codepoints[i] < 0x10000 ? 1u : 2u;
+        if (units + needed > kMaxCellTextUnits) break;
+        if (used + units + needed > 0xFFFFu) break;
+        auto wrote = appendUtf16(codepoints[i], blob, used + units, maxUnits);
         if (!wrote) return false;
         units += wrote;
       }
@@ -377,9 +387,9 @@ Java_expo_modules_linkterminal_GhosttyVt_nativeCreate(
     JNIEnv*, jobject, jint cols, jint rows, jlong maxScrollback) {
   auto* session = new Session();
   GhosttyTerminalOptions opts{};
-  opts.cols = static_cast<uint16_t>(cols);
-  opts.rows = static_cast<uint16_t>(rows);
-  opts.max_scrollback = static_cast<size_t>(maxScrollback);
+  opts.cols = static_cast<uint16_t>(std::clamp<jint>(cols, 1, 4096));
+  opts.rows = static_cast<uint16_t>(std::clamp<jint>(rows, 1, 4096));
+  opts.max_scrollback = static_cast<size_t>(std::max<jlong>(0, maxScrollback));
 
   if (ghostty_terminal_new(nullptr, &session->term, opts) != GHOSTTY_SUCCESS ||
       ghostty_render_state_new(nullptr, &session->renderState) != GHOSTTY_SUCCESS ||
@@ -436,19 +446,33 @@ Java_expo_modules_linkterminal_GhosttyVt_nativeWrite(
   const jsize len = env->GetArrayLength(data);
   if (len > 0) {
     jbyte* bytes = env->GetByteArrayElements(data, nullptr);
+    if (bytes == nullptr) {
+      if (env->ExceptionCheck()) env->ExceptionClear();
+      return nullptr;
+    }
     pngEnv = env;
     pngClass = env->FindClass("expo/modules/linkterminal/GhosttyVt");
+    if (pngClass == nullptr && env->ExceptionCheck()) {
+      env->ExceptionClear();
+    }
     ghostty_terminal_vt_write(session->term, reinterpret_cast<const uint8_t*>(bytes),
                               static_cast<size_t>(len));
-    env->DeleteLocalRef(pngClass);
-    pngClass = nullptr; pngEnv = nullptr;
+    if (pngClass != nullptr) {
+      env->DeleteLocalRef(pngClass);
+      pngClass = nullptr;
+    }
+    pngEnv = nullptr;
     env->ReleaseByteArrayElements(data, bytes, JNI_ABORT);
+    if (env->ExceptionCheck()) env->ExceptionClear();
   }
 
   if (session->ptyOut.empty()) return nullptr;
   const auto outLen = static_cast<jsize>(session->ptyOut.size());
   jbyteArray out = env->NewByteArray(outLen);
-  if (out == nullptr) return nullptr;
+  if (out == nullptr) {
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    return nullptr;
+  }
   env->SetByteArrayRegion(out, 0, outLen,
                           reinterpret_cast<const jbyte*>(session->ptyOut.data()));
   return out;
@@ -485,10 +509,15 @@ Java_expo_modules_linkterminal_GhosttyVt_nativeResize(
     JNIEnv*, jobject, jlong handle, jint cols, jint rows, jint cellWidthPx, jint cellHeightPx) {
   auto* session = fromHandle(handle);
   if (session == nullptr) return;
-  session->cellWidth = cellWidthPx; session->cellHeight = cellHeightPx;
-  ghostty_terminal_resize(session->term, static_cast<uint16_t>(cols),
-                          static_cast<uint16_t>(rows), static_cast<uint32_t>(cellWidthPx),
-                          static_cast<uint32_t>(cellHeightPx));
+  const jint safeCols = std::clamp<jint>(cols, 1, 4096);
+  const jint safeRows = std::clamp<jint>(rows, 1, 4096);
+  const jint safeCellW = std::max<jint>(1, cellWidthPx);
+  const jint safeCellH = std::max<jint>(1, cellHeightPx);
+  session->cellWidth = safeCellW;
+  session->cellHeight = safeCellH;
+  ghostty_terminal_resize(session->term, static_cast<uint16_t>(safeCols),
+                          static_cast<uint16_t>(safeRows), static_cast<uint32_t>(safeCellW),
+                          static_cast<uint32_t>(safeCellH));
   // The renderer discards its bitmap on every resize; a same-grid resize
   // (font-size change landing on identical cols/rows) would otherwise leave
   // no dirty rows to repaint it with.
@@ -720,6 +749,11 @@ Java_expo_modules_linkterminal_GhosttyVt_nativeSnapshot(
   int32_t rowCount = 0;
   int32_t rowIndex = -1;
   const bool kFalse = false;
+  auto overflowReturn = [session]() -> jint {
+    // Preserve full dirty state so the caller can grow the snapshot buffer and retry cleanly.
+    markRenderDirtyFull(session);
+    return -3;
+  };
 
   while (ghostty_render_state_row_iterator_next(session->rowIter)) {
     rowIndex++;
@@ -727,15 +761,11 @@ Java_expo_modules_linkterminal_GhosttyVt_nativeSnapshot(
     bool rowDirty = false;
     ghostty_render_state_row_get(session->rowIter, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
                                  &rowDirty);
-    if (rowDirty) {
-      ghostty_render_state_row_set(session->rowIter, GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY,
-                                   &kFalse);
-    }
     if (dirty != GHOSTTY_RENDER_STATE_DIRTY_FULL && !rowDirty) continue;
 
     const size_t cellsOffset = offset + kRowHeaderBytes;
     const size_t textOffset = cellsOffset + static_cast<size_t>(cols) * kCellRecordBytes;
-    if (textOffset > cap) return -1;
+    if (textOffset > cap) return overflowReturn();
 
     auto* rowHeader = reinterpret_cast<int32_t*>(base + offset);
     rowHeader[0] = rowIndex;
@@ -826,10 +856,14 @@ Java_expo_modules_linkterminal_GhosttyVt_nativeSnapshot(
         ghostty_render_state_row_cells_get(session->cells,
                                            GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
                                            codepoints);
-        for (uint32_t i = 0; i < graphemeLen && cellUnits < kMaxCellTextUnits; i++) {
+        for (uint32_t i = 0; i < graphemeLen; i++) {
+          const uint32_t needed = codepoints[i] < 0x10000 ? 1u : 2u;
+          if (cellUnits + needed > kMaxCellTextUnits) break;
+          if (textUnits + cellUnits + needed > 0xFFFFu) break;
+          if (textUnits + cellUnits + needed > textCapUnits) return overflowReturn();
           const uint32_t written =
               appendUtf16(codepoints[i], textBlob, textUnits + cellUnits, textCapUnits);
-          if (written == 0) break;
+          if (written == 0) return overflowReturn();
           cellUnits += written;
         }
       }
@@ -854,22 +888,38 @@ Java_expo_modules_linkterminal_GhosttyVt_nativeSnapshot(
     rowHeader[3] = static_cast<int32_t>(textUnits);
     offset = textOffset + static_cast<size_t>(textUnits) * 2;
     if (offset % 4 != 0) {
-      if (offset + 2 > cap) return -1;
+      if (offset + 2 > cap) return overflowReturn();
       *reinterpret_cast<uint16_t*>(base + offset) = 0;
       offset += 2;
     }
     rowCount++;
   }
 
-  GhosttyRenderStateDirty clean = GHOSTTY_RENDER_STATE_DIRTY_FALSE;
-  ghostty_render_state_set(session->renderState, GHOSTTY_RENDER_STATE_OPTION_DIRTY, &clean);
-
   GhosttyTerminalScrollbar scrollbar{};
   ghostty_terminal_get(session->term, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &scrollbar);
   if (!appendOverscanRow(session, base, cap, offset, -1, int64_t(scrollbar.offset) - 1, cols, colors) ||
-      !appendOverscanRow(session, base, cap, offset, rows, int64_t(scrollbar.offset) + rows, cols, colors)) return -1;
+      !appendOverscanRow(session, base, cap, offset, rows, int64_t(scrollbar.offset) + rows, cols, colors)) {
+    return overflowReturn();
+  }
   rowCount += 2;
   header[10] = rowCount;
+
+  // Clear per-row and render-state dirty flags ONLY after the entire snapshot (including overscan
+  // rows) succeeded so buffer overflow can never discard dirty rows.
+  if (ghostty_render_state_get(session->renderState, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                               &session->rowIter) == GHOSTTY_SUCCESS) {
+    while (ghostty_render_state_row_iterator_next(session->rowIter)) {
+      bool rowDirty = false;
+      ghostty_render_state_row_get(session->rowIter, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
+                                   &rowDirty);
+      if (rowDirty) {
+        ghostty_render_state_row_set(session->rowIter, GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY,
+                                     &kFalse);
+      }
+    }
+  }
+  GhosttyRenderStateDirty clean = GHOSTTY_RENDER_STATE_DIRTY_FALSE;
+  ghostty_render_state_set(session->renderState, GHOSTTY_RENDER_STATE_OPTION_DIRTY, &clean);
   return rowCount;
 }
 
@@ -973,6 +1023,10 @@ Java_expo_modules_linkterminal_GhosttyVt_nativeIsPasteSafe(
   const jsize len = env->GetArrayLength(data);
   if (len == 0) return JNI_TRUE;
   jbyte* bytes = env->GetByteArrayElements(data, nullptr);
+  if (bytes == nullptr) {
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    return JNI_FALSE;
+  }
   const bool safe = ghostty_paste_is_safe(reinterpret_cast<const char*>(bytes),
                                           static_cast<size_t>(len));
   env->ReleaseByteArrayElements(data, bytes, JNI_ABORT);
@@ -1040,7 +1094,10 @@ Java_expo_modules_linkterminal_GhosttyVt_nativeEncodeKey(
   jsize utf8Len = 0;
   if (utf8 != nullptr) {
     utf8Len = env->GetArrayLength(utf8);
-    if (utf8Len > 0) utf8Bytes = env->GetByteArrayElements(utf8, nullptr);
+    if (utf8Len > 0) {
+      utf8Bytes = env->GetByteArrayElements(utf8, nullptr);
+      if (utf8Bytes == nullptr && env->ExceptionCheck()) env->ExceptionClear();
+    }
   }
   ghostty_key_event_set_utf8(session->keyEvent,
                              reinterpret_cast<const char*>(utf8Bytes),
@@ -1175,15 +1232,19 @@ Java_expo_modules_linkterminal_GhosttyVt_nativeImagePixels(JNIEnv* env, jobject,
   ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_IMAGE_DATA_DATA_LEN, &len);
   uint64_t count = uint64_t(width) * height;
   int stride = format == GHOSTTY_KITTY_IMAGE_FORMAT_RGBA ? 4 : format == GHOSTTY_KITTY_IMAGE_FORMAT_RGB ? 3 : format == GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA ? 2 : 1;
-  if (!bytes || count > 8 * 1024 * 1024 || count * stride != len) return nullptr;
+  if (!bytes || width == 0 || height == 0 || width > 16384 || height > 16384 || count == 0 || count > 8 * 1024 * 1024 || count * stride != len) return nullptr;
   std::vector<jint> pixels(count + 2); pixels[0] = width; pixels[1] = height;
   for (size_t i = 0; i < count; ++i) {
     const uint8_t* p = bytes + i * stride;
     uint32_t r=p[0], g=stride >= 3 ? p[1] : p[0], b=stride >= 3 ? p[2] : p[0], a=stride == 4 ? p[3] : stride == 2 ? p[1] : 255;
     pixels[i+2] = (a << 24) | (r << 16) | (g << 8) | b;
   }
-  auto result = env->NewIntArray(pixels.size());
-  if (result) env->SetIntArrayRegion(result, 0, pixels.size(), pixels.data());
+  auto result = env->NewIntArray(static_cast<jsize>(pixels.size()));
+  if (!result) {
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    return nullptr;
+  }
+  env->SetIntArrayRegion(result, 0, static_cast<jsize>(pixels.size()), pixels.data());
   return result;
 }
 }  // extern "C"

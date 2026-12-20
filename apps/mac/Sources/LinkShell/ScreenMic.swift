@@ -52,6 +52,7 @@ final class VirtualMicManager {
 
   private let stateLock = NSLock()
   private var installing = false
+  private var installCompletions: [(Result<Void, Error>) -> Void] = []
   private var savedDefaultInputUID: String?
 
   private init() {}
@@ -270,10 +271,12 @@ final class VirtualMicManager {
     }
     stateLock.lock()
     if installing {
+      installCompletions.append(completion)
       stateLock.unlock()
       return
     }
     installing = true
+    installCompletions.append(completion)
     stateLock.unlock()
 
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -311,10 +314,14 @@ final class VirtualMicManager {
 
       self.stateLock.lock()
       self.installing = false
+      let callbacks = self.installCompletions
+      self.installCompletions.removeAll()
       self.stateLock.unlock()
 
       DispatchQueue.main.async {
-        completion(finalResult)
+        for cb in callbacks {
+          cb(finalResult)
+        }
       }
     }
   }
@@ -353,9 +360,9 @@ final class VirtualMicManager {
 
   private static func runWithAdminPrivileges(_ shellCommand: String, prompt: String) -> Result<Void, Error> {
     let script = "do shell script \"\(appleScriptEscape(shellCommand))\" with administrator privileges with prompt \"\(appleScriptEscape(prompt))\""
-    // Prefer in-process NSAppleScript inside LinkShell.app so macOS SecurityAgent displays
-    // LinkShell's own app name & icon instead of "osascript" in the Touch ID / password prompt.
-    if Bundle.main.bundleURL.pathExtension == "app", let appleScript = NSAppleScript(source: script) {
+    // Only invoke NSAppleScript on the main thread (OSA/AppleScript is not thread-safe off main);
+    // background installs use `/usr/bin/osascript` safely without blocking the UI thread.
+    if Thread.isMainThread, Bundle.main.bundleURL.pathExtension == "app", let appleScript = NSAppleScript(source: script) {
       var errInfo: NSDictionary?
       _ = appleScript.executeAndReturnError(&errInfo)
       if errInfo == nil {
@@ -408,31 +415,44 @@ final class ScreenMicRingBuffer {
   static let maxLagFrames = 3_840 // 80 ms ceiling
   private static let fadeFrames = 64
 
-  private var lock = os_unfair_lock_s()
+  // Heap-allocate `os_unfair_lock_s` at a stable address (passing `&storedProperty` in Swift
+  // violates address-stability requirements for `os_unfair_lock`).
+  private let lock: UnsafeMutablePointer<os_unfair_lock_s>
   private var buffer = [Float](repeating: 0, count: capacity)
   private var writePos: UInt64 = 0
   private var readPos: UInt64 = 0
   private var lastSample: Float = 0
   private var fading = false
 
+  init() {
+    let ptr = UnsafeMutablePointer<os_unfair_lock_s>.allocate(capacity: 1)
+    ptr.initialize(to: os_unfair_lock_s())
+    self.lock = ptr
+  }
+
+  deinit {
+    lock.deinitialize(count: 1)
+    lock.deallocate()
+  }
+
   var availableFrames: Int {
-    os_unfair_lock_lock(&lock)
-    defer { os_unfair_lock_unlock(&lock) }
+    os_unfair_lock_lock(lock)
+    defer { os_unfair_lock_unlock(lock) }
     return writePos >= readPos ? Int(min(writePos - readPos, UInt64(Self.capacity))) : 0
   }
 
   func reset() {
-    os_unfair_lock_lock(&lock)
+    os_unfair_lock_lock(lock)
     writePos = 0
     readPos = 0
     lastSample = 0
     fading = false
-    os_unfair_lock_unlock(&lock)
+    os_unfair_lock_unlock(lock)
   }
 
   func write(_ samples: [Float]) {
     guard !samples.isEmpty else { return }
-    os_unfair_lock_lock(&lock)
+    os_unfair_lock_lock(lock)
     for sample in samples {
       let clean: Float = sample.isFinite ? max(-1.0, min(1.0, sample)) : 0.0
       buffer[Int(writePos & UInt64(Self.mask))] = clean
@@ -441,17 +461,17 @@ final class ScreenMicRingBuffer {
     if writePos > readPos && (writePos - readPos) > UInt64(Self.maxLagFrames) {
       readPos = writePos &- UInt64(Self.targetLeadFrames)
     }
-    os_unfair_lock_unlock(&lock)
+    os_unfair_lock_unlock(lock)
   }
 
   /// Called on CoreAudio's real-time IO thread: uses `trylock` so it never priority-inverts.
   func readInto(_ dst: UnsafeMutablePointer<Float>, count: Int) {
     guard count > 0 else { return }
-    guard os_unfair_lock_trylock(&lock) else {
+    guard os_unfair_lock_trylock(lock) else {
       dst.initialize(repeating: 0, count: count)
       return
     }
-    defer { os_unfair_lock_unlock(&lock) }
+    defer { os_unfair_lock_unlock(lock) }
 
     if writePos < readPos || (writePos - readPos) > UInt64(Self.maxLagFrames) {
       readPos = writePos > UInt64(Self.targetLeadFrames) ? (writePos &- UInt64(Self.targetLeadFrames)) : writePos
@@ -506,6 +526,7 @@ final class ScreenMicReceiver {
   /// (including older clients that reset `seq = 0`) is never discarded as a late duplicate.
   private static let silenceGapResetSeconds: TimeInterval = 0.25
 
+  private static let queueKey = DispatchSpecificKey<UInt8>()
   private let queue = DispatchQueue(label: "com.bd.linkshell.mic.receiver", qos: .userInteractive)
   private let monoFormat = AVAudioFormat(
     commonFormat: .pcmFormatFloat32,
@@ -544,7 +565,20 @@ final class ScreenMicReceiver {
   private var reorderDrainWork: DispatchWorkItem?
   private var lastError: String?
 
-  var onStatusChanged: (([String: Any]) -> Void)?
+  private let statusCallbackLock = NSLock()
+  private var _onStatusChanged: (([String: Any]) -> Void)?
+  var onStatusChanged: (([String: Any]) -> Void)? {
+    get {
+      statusCallbackLock.lock()
+      defer { statusCallbackLock.unlock() }
+      return _onStatusChanged
+    }
+    set {
+      statusCallbackLock.lock()
+      _onStatusChanged = newValue
+      statusCallbackLock.unlock()
+    }
+  }
 
   init(
     manager: VirtualMicManager = .shared,
@@ -558,6 +592,7 @@ final class ScreenMicReceiver {
     self.log = log
     self.monoOpusFormat = Self.makeOpusFormat(channels: 1)
     self.stereoOpusFormat = Self.makeOpusFormat(channels: 2)
+    self.queue.setSpecific(key: Self.queueKey, value: 1)
   }
 
   deinit {
@@ -580,9 +615,17 @@ final class ScreenMicReceiver {
   }
 
   func currentStatus() -> [String: Any] {
-    queue.sync {
-      manager.statusDictionary(active: enabled && (feederRunning || !outputEnabled), autoSwitch: autoSwitch, error: lastError)
+    let read = {
+      self.manager.statusDictionary(
+        active: self.enabled && (self.feederRunning || !self.outputEnabled),
+        autoSwitch: self.autoSwitch,
+        error: self.lastError
+      )
     }
+    if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
+      return read()
+    }
+    return queue.sync(execute: read)
   }
 
   func setEnabled(_ wantEnabled: Bool, autoSwitch wantAutoSwitch: Bool? = nil) {
@@ -608,8 +651,12 @@ final class ScreenMicReceiver {
   }
 
   func stop() {
-    queue.sync {
+    if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
       self.stopSync()
+    } else {
+      queue.sync {
+        self.stopSync()
+      }
     }
   }
 
@@ -964,9 +1011,20 @@ final class ScreenMicReceiver {
 /// Mono 48 kHz voice encoder (Opus Mono codec 3, fallback PCM16 Mono codec 4) used for tests
 /// and macOS desktop viewers sending microphone audio upstream.
 final class ScreenMicEncoder {
-  var onPacket: ((Data) -> Void)?
-
   private let lock = NSLock()
+  private var _onPacket: ((Data) -> Void)?
+  var onPacket: ((Data) -> Void)? {
+    get {
+      lock.lock()
+      defer { lock.unlock() }
+      return _onPacket
+    }
+    set {
+      lock.lock()
+      _onPacket = newValue
+      lock.unlock()
+    }
+  }
   private let monoFormat = AVAudioFormat(
     commonFormat: .pcmFormatFloat32,
     sampleRate: Double(ScreenAudioConstants.sampleRate),
@@ -986,7 +1044,7 @@ final class ScreenMicEncoder {
   }
 
   init(preferOpus: Bool = true, onPacket: ((Data) -> Void)? = nil) {
-    self.onPacket = onPacket
+    self._onPacket = onPacket
     if preferOpus {
       var asbd = AudioStreamBasicDescription(
         mSampleRate: Double(ScreenAudioConstants.sampleRate),
@@ -1036,7 +1094,7 @@ final class ScreenMicEncoder {
     let handler: ((Data) -> Void)?
 
     lock.lock()
-    handler = onPacket
+    handler = _onPacket
     fifo.append(contentsOf: samples)
     let frameSamples = ScreenAudioConstants.frameSamples
     while fifo.count >= frameSamples {

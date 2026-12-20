@@ -153,23 +153,52 @@ export function findLanIpv4(interfaces = networkInterfaces()): string | undefine
 export function configureLanGateway(
   home: string,
   option: "off" | number,
-): { gatewayUrl?: string; startedLocalGateway: boolean; port?: number } {
+  deps: {
+    readGatewayPid?: () => number | null;
+    readGatewayLaunch?: (pid?: number) => { pid?: number; port?: number; host?: string } | undefined;
+    stopGatewayDaemon?: () => boolean;
+    spawnGatewayDaemon?: (port: number) => number;
+  } = {},
+): { gatewayUrl?: string; startedLocalGateway: boolean; stoppedLocalGateway?: boolean; port?: number } {
+  const readGatewayPid = deps.readGatewayPid ?? (() => daemon.readPid("gateway"));
+  const readGatewayLaunch = deps.readGatewayLaunch ?? ((pid?: number) => daemon.readGatewayLaunch(pid));
+  const stopGatewayDaemon = deps.stopGatewayDaemon ?? (() => daemon.stopDaemon("gateway"));
+  const spawnGatewayDaemon =
+    deps.spawnGatewayDaemon ??
+    ((port: number) => daemon.spawnDaemon("gateway", ["gateway", "--_foreground-gw", "--port", String(port)]));
+
   const current = readHostConfig(home);
   if (option === "off") {
     const next: HostConfig = { ...current };
-    if (next.lanPort !== undefined && next.gateway?.startsWith("ws://") && next.gateway.endsWith(`:${next.lanPort}`)) {
+    const previousLanPort = next.lanPort;
+    if (previousLanPort !== undefined && next.gateway?.startsWith("ws://") && next.gateway.endsWith(`:${previousLanPort}`)) {
       delete next.gateway;
     }
     delete next.lanPort;
     writeHostConfig(home, next);
     delete process.env.LINKSHELL_LAN_PORT;
-    return { startedLocalGateway: false };
+    let stoppedLocalGateway = false;
+    const gwPid = readGatewayPid();
+    if (gwPid) {
+      const launch = readGatewayLaunch(gwPid);
+      // Stop the local gateway daemon if it was started for LAN mode (avoid stopping an unrelated self-hosted gateway).
+      const matchesLanPort = previousLanPort !== undefined && (launch?.port === undefined || launch.port === previousLanPort);
+      const matchesLanUrl =
+        previousLanPort === undefined &&
+        current.gateway?.startsWith("ws://") &&
+        launch?.port !== undefined &&
+        current.gateway.endsWith(`:${launch.port}`);
+      if (matchesLanPort || matchesLanUrl) {
+        stoppedLocalGateway = stopGatewayDaemon();
+      }
+    }
+    return { startedLocalGateway: false, stoppedLocalGateway };
   }
   const lanIp = findLanIpv4() ?? "127.0.0.1";
   const gatewayUrl = `ws://${lanIp}:${option}`;
   let startedLocalGateway = false;
-  if (!daemon.readPid("gateway")) {
-    daemon.spawnDaemon("gateway", ["gateway", "--_foreground-gw", "--port", String(option)]);
+  if (!readGatewayPid()) {
+    spawnGatewayDaemon(option);
     startedLocalGateway = true;
   }
   writeHostConfig(home, { ...current, gateway: gatewayUrl, lanPort: option });

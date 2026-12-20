@@ -843,7 +843,8 @@ enum WatchSnapshotBuilder {
 
   static func snapshot(gateway: URL, machine: WatchMachine?, machines: [WatchMachine], online: Bool,
                        sessions: [String: [String: Any]], terminals: [String: [String: Any]],
-                       histories: [String: WatchHistory], outputs: [String: String], info: [String: Any], projects: [[String: Any]]) throws -> String {
+                       histories: [String: WatchHistory], outputs: [String: String], info: [String: Any], projects: [[String: Any]],
+                       statusLabel: String? = nil) throws -> String {
     let key = machine.map { computerKey(gateway: gateway, machine: $0) } ?? ""
     let rank = ["waiting_for_approval": 0, "waiting_for_input": 0, "failed": 1, "running": 2, "starting": 3, "completed": 4, "stale": 5]
     let active = sessions.values.filter { $0["archived"] as? Bool != true }.sorted {
@@ -949,7 +950,7 @@ enum WatchSnapshotBuilder {
     }
     let payload: [String: Any] = ["version": 1, "generatedAt": Date().timeIntervalSince1970 * 1000,
       "computerKey": key, "computerName": machine?.name ?? "选择电脑", "online": online,
-      "statusLabel": online ? "已独立连接" : "连接中断", "computers": machines.map {
+      "statusLabel": statusLabel ?? (online ? "已独立连接" : "连接中断"), "computers": machines.map {
         ["key": computerKey(gateway: gateway, machine: $0), "name": $0.name, "online": $0.online, "selected": $0.id == machine?.id, "platform": $0.platform ?? "unknown"]
       },
       "waitingCount": waitingCount,

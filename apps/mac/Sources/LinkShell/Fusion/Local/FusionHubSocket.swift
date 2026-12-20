@@ -20,8 +20,14 @@ extension FusionLocal {
     var addr = sockaddr_un()
     addr.sun_family = sa_family_t(AF_UNIX)
     let bytes = Array(socketPath.utf8CString)
+    let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path)
+    guard bytes.count <= maxPathLen else {
+      Fusion.log("unix socket path too long (\(bytes.count) > \(maxPathLen)): \(socketPath)")
+      Darwin.close(fd)
+      return
+    }
     withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-      ptr.withMemoryRebound(to: CChar.self, capacity: bytes.count) { dst in
+      ptr.withMemoryRebound(to: CChar.self, capacity: maxPathLen) { dst in
         for i in 0..<bytes.count { dst[i] = bytes[i] }
       }
     }
@@ -71,7 +77,7 @@ extension FusionLocal {
     }
     client.bundle = bundle
     client.pid = pid
-    client.port = port
+    client.setPort(port)
     let wasExplicitLaunch = launchingStubs.remove(bundle) != nil
     launchingStubAt.removeValue(forKey: bundle)
     exitingStubPids.removeValue(forKey: bundle)
@@ -299,16 +305,106 @@ extension FusionLocal {
 
 /// Connected per-app Stub `.app` process receiving zero-copy `IOSurface` frames via `DesktopFramePort`.
 final class StubClient {
+  static let maxLineBufferBytes = 4 * 1024 * 1024
+
+  /// Owns the Unix socket descriptor lifecycle so `close()` wakes a blocked `Darwin.read` via
+  /// `shutdown(SHUT_RDWR)` and defers `Darwin.close(fd)` until the reader exits, preventing
+  /// concurrent FD-reuse races with `read()`/`write()`.
+  private final class SocketGuard {
+    let fd: Int32
+    let lock = NSLock()
+    var closed = false
+    var reading = false
+    var fdClosed = false
+
+    init(fd: Int32) {
+      self.fd = fd
+      var noSigPipe: Int32 = 1
+      _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    deinit {
+      closeOrShutdown()
+    }
+
+    var isClosed: Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return closed
+    }
+
+    func beginReading() -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      guard !closed, !fdClosed, !reading else { return false }
+      reading = true
+      return true
+    }
+
+    func finishReading() {
+      lock.lock()
+      reading = false
+      closed = true
+      let shouldClose = !fdClosed
+      if shouldClose { fdClosed = true }
+      lock.unlock()
+      if shouldClose {
+        Darwin.close(fd)
+      }
+    }
+
+    func write(_ data: Data) {
+      lock.lock()
+      defer { lock.unlock() }
+      guard !closed, !fdClosed else { return }
+      data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var offset = 0
+        while offset < raw.count {
+          let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+          if n < 0 && errno == EINTR { continue }
+          if n <= 0 { break }
+          offset += n
+        }
+      }
+    }
+
+    @discardableResult
+    func closeOrShutdown() -> Bool {
+      lock.lock()
+      let firstClose = !closed
+      closed = true
+      var shouldCloseNow = false
+      var shouldShutdown = false
+      if !fdClosed {
+        if reading {
+          shouldShutdown = true
+        } else {
+          fdClosed = true
+          shouldCloseNow = true
+        }
+      }
+      lock.unlock()
+      if shouldShutdown {
+        _ = Darwin.shutdown(fd, SHUT_RDWR)
+      } else if shouldCloseNow {
+        Darwin.close(fd)
+      }
+      return firstClose
+    }
+  }
+
   let fd: Int32
   weak var owner: FusionLocal?
   var bundle = ""
   var pid: pid_t = 0
-  var port: DesktopFramePort?
   var closedByQuit = false
   var closedByHub = false
-  let writeLock = NSLock()
+  private let socket: SocketGuard
   let frameLock = NSLock()
-  var closed = false
+  private var _port: DesktopFramePort?
+  private var frameClosed = false
+  var closed: Bool { socket.isClosed }
   var serial: UInt64 = 0
   var outstanding: [UInt64: CVPixelBuffer] = [:]
   var outstandingWindow: [UInt64: CGWindowID] = [:]
@@ -316,24 +412,53 @@ final class StubClient {
   var pendingOrder: [CGWindowID] = []
   var pendingFrames: [CGWindowID: (CVPixelBuffer, IOSurface, Data)] = [:]
 
-  init(fd: Int32, owner: FusionLocal) {
+  init(fd: Int32, owner: FusionLocal?) {
     self.fd = fd
     self.owner = owner
+    self.socket = SocketGuard(fd: fd)
+  }
+
+  deinit {
+    close()
+  }
+
+  func setPort(_ port: DesktopFramePort?) {
+    frameLock.lock()
+    _port = frameClosed ? nil : port
+    frameLock.unlock()
   }
 
   func startReading() {
-    let sock = fd
+    let sock = socket
+    guard sock.beginReading() else { return }
     Thread.detachNewThread { [weak self] in
+      defer {
+        sock.finishReading()
+      }
       var buffer = Data()
       var chunk = [UInt8](repeating: 0, count: 65536)
       while true {
-        let n = Darwin.read(sock, &chunk, chunk.count)
+        let n = Darwin.read(sock.fd, &chunk, chunk.count)
         if n < 0 && errno == EINTR { continue }
         if n <= 0 { break }
+        let prevLen = buffer.count
+        let chunkHasNewline = chunk.withUnsafeBytes { raw -> Bool in
+          guard let base = raw.baseAddress else { return false }
+          return Darwin.memchr(base, 10, n) != nil
+        }
         buffer.append(chunk, count: n)
-        while let nl = buffer.firstIndex(of: 10) {
+        if !chunkHasNewline {
+          if buffer.count > Self.maxLineBufferBytes {
+            Fusion.log("stub IPC line exceeded \(Self.maxLineBufferBytes) bytes; disconnecting")
+            break
+          }
+          continue
+        }
+        var searchStart = buffer.startIndex + prevLen
+        while let nl = buffer[searchStart...].firstIndex(of: 10) {
           let line = buffer.subdata(in: buffer.startIndex..<nl)
           buffer.removeSubrange(buffer.startIndex...nl)
+          searchStart = buffer.startIndex
           guard let msg = DesktopMediaIPC.message(line) else { continue }
           let type = msg["t"] as? String
           // Zero-main-thread fast path for 120fps IOSurface releases & pointer/scroll/key input!
@@ -363,6 +488,10 @@ final class StubClient {
             }
           }
         }
+        if buffer.count > Self.maxLineBufferBytes {
+          Fusion.log("stub IPC line exceeded \(Self.maxLineBufferBytes) bytes; disconnecting")
+          break
+        }
       }
       DispatchQueue.main.async {
         guard let self else { return }
@@ -375,24 +504,12 @@ final class StubClient {
   func send(_ message: [String: Any]) {
     guard var data = DesktopMediaIPC.data(message) else { return }
     data.append(10)
-    writeLock.lock()
-    defer { writeLock.unlock() }
-    guard !closed else { return }
-    data.withUnsafeBytes { raw in
-      guard let base = raw.baseAddress else { return }
-      var offset = 0
-      while offset < raw.count {
-        let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
-        if n < 0 && errno == EINTR { continue }
-        if n <= 0 { break }
-        offset += n
-      }
-    }
+    socket.write(data)
   }
 
   func deliver(windowKey: CGWindowID, buffer: CVPixelBuffer, surface: IOSurface, metadata: Data) {
     frameLock.lock()
-    guard !closed, let port else { frameLock.unlock(); return }
+    guard !frameClosed, let port = _port else { frameLock.unlock(); return }
     // Allow at most 3 surfaces per window (1 displayed in `renderer.current` + 1 finishing GPU draw + 1 in Mach transit)
     // so frames never build a multi-frame FIFO inside the kernel Mach port queue; 4th+ frames overwrite a single-slot latest-wins mailbox!
     let inFlightForWin = inFlightByWindow[windowKey] ?? 0
@@ -421,7 +538,7 @@ final class StubClient {
       let remaining = (inFlightByWindow[winKey] ?? 1) - 1
       if remaining <= 0 { inFlightByWindow.removeValue(forKey: winKey) } else { inFlightByWindow[winKey] = remaining }
     }
-    if !closed, let port, outstanding.count < 12,
+    if !frameClosed, let port = _port, outstanding.count < 12,
        let idx = pendingOrder.firstIndex(where: { (inFlightByWindow[$0] ?? 0) < 3 }) {
       let key = pendingOrder.remove(at: idx)
       if let (buf, surf, meta) = pendingFrames.removeValue(forKey: key) {
@@ -442,19 +559,18 @@ final class StubClient {
   }
 
   func close() {
-    writeLock.lock()
-    let wasClosed = closed
-    closed = true
-    writeLock.unlock()
-    guard !wasClosed else { return }
+    let firstClose = socket.closeOrShutdown()
     frameLock.lock()
+    let portToStop = _port
+    _port = nil
+    frameClosed = true
     outstanding.removeAll()
     outstandingWindow.removeAll()
     inFlightByWindow.removeAll()
     pendingFrames.removeAll()
     pendingOrder.removeAll()
     frameLock.unlock()
-    port?.stop()
-    Darwin.close(fd)
+    guard firstClose else { return }
+    portToStop?.stop()
   }
 }

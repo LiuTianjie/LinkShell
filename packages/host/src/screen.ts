@@ -95,13 +95,21 @@ export function captureArgs(level = 0, profile = fallbackProfile(level)): string
 }
 
 /** Splits an Annex-B stream at access-unit delimiters (NAL type 9) into whole frames. */
+const MAX_SPLITTER_BUFFER_BYTES = 8 * 1024 * 1024;
+
 export class AccessUnitSplitter {
   private buffer: Buffer = Buffer.alloc(0);
 
   push(chunk: Buffer, emit: (unit: Buffer, key: boolean) => void): void {
     this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
     let start = this.nextDelimiter(0);
-    if (start < 0) return;
+    if (start < 0) {
+      // Guard against an encoder omitting AUD NALs: never grow unboundedly while waiting for 00 00 01 09.
+      if (this.buffer.length > MAX_SPLITTER_BUFFER_BYTES) {
+        this.buffer = this.buffer.subarray(this.buffer.length - 4);
+      }
+      return;
+    }
     for (;;) {
       const next = this.nextDelimiter(start + 4);
       if (next < 0) break;
@@ -384,19 +392,21 @@ export class ScreenShare {
   }
 
   privacy(params: { curtain?: boolean; lockOnDisconnect?: boolean } = {}): ScreenPrivacyState {
-    if (params.curtain !== undefined) this.privacyState.curtain = params.curtain;
-    if (params.lockOnDisconnect !== undefined) this.privacyState.lockOnDisconnect = params.lockOnDisconnect;
-    if (process.platform === "darwin" && !process.env.VITEST && (params.curtain !== undefined || params.lockOnDisconnect !== undefined)) {
+    // Only macOS LinkShell.app implements the local privacy curtain; never falsely advertise it on Windows/Linux.
+    const curtainSupported = process.platform === "darwin";
+    const lockSupported = process.platform === "darwin" || process.platform === "win32" || process.platform === "linux";
+    if (params.curtain !== undefined) this.privacyState.curtain = curtainSupported && params.curtain;
+    if (params.lockOnDisconnect !== undefined) this.privacyState.lockOnDisconnect = lockSupported && params.lockOnDisconnect;
+    if (curtainSupported && !process.env.VITEST && (params.curtain !== undefined || params.lockOnDisconnect !== undefined)) {
       inputApp(this.log)?.setPrivacy({
         curtain: this.privacyState.curtain,
         lockOnDisconnect: this.privacyState.lockOnDisconnect,
       });
     }
-    const supported = process.platform === "darwin" || process.platform === "win32" || process.platform === "linux";
     return {
-      curtain: this.privacyState.curtain,
-      lockOnDisconnect: this.privacyState.lockOnDisconnect,
-      supported,
+      curtain: curtainSupported ? this.privacyState.curtain : false,
+      lockOnDisconnect: lockSupported ? this.privacyState.lockOnDisconnect : false,
+      supported: lockSupported,
     };
   }
 
@@ -1981,7 +1991,7 @@ export class ScreenShare {
         }
         initialized = true;
         canConfigure = offered.reconfigure === true;
-        if (!fromNativeFallback) capabilities();
+        capabilities();
         if (pending) void drain();
         else { inputEnabled = true; void startControl(); }
       }).catch(failure);

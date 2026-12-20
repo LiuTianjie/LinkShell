@@ -219,6 +219,7 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
   private var controlAsked = false
   private var controlTrusted = false
   private var heldButtons: [String: [String: Any]] = [:]
+  private var heldKeys: Set<String> = []
   private var eventNumber = 0
   private var cursorNumber = 0
   private var lastLocalMoveAt: Double = -10
@@ -284,7 +285,7 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
   func setControl(_ enabled: Bool) {
     queue.async {
       guard !self.closed else { return }
-      if !enabled { self.releaseButtons() }
+      if !enabled { self.releaseHeldInputs() }
       self.controlRequested = enabled
       if !enabled { self.controlAsked = false }
       self.requestControlIfReady()
@@ -309,7 +310,7 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
   func setPresentationVisible(_ visible: Bool) {
     queue.async {
       guard !self.closed, self.presentationVisible != visible else { return }
-      if !visible { self.releaseButtons() }
+      if !visible { self.releaseHeldInputs() }
       self.presentationVisible = visible
       // Once a picture has arrived on an active peer, transient visibility toggles must never
       // reset `receivedPicture` or flash `live: false` ("正在建立远程画面连接").
@@ -352,7 +353,7 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
       // meant for the old display can't land on the new one; the few frames from the old display
       // still in flight are only shown.
       guard inputState.configure(message) else { return }
-      releaseButtons()
+      releaseHeldInputs()
       controlAsked = false; controlTrusted = false
       updateControl()
       return
@@ -370,7 +371,7 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
     if let control = message["control"] as? [String: Any] {
       controlTrusted = DesktopScreenBridge.boolean(control["available"]) == true && DesktopScreenBridge.boolean(control["trusted"]) == true
       if controlRequested, !controlTrusted, (controlAsked || inputState.allowsInput) {
-        releaseButtons()
+        releaseHeldInputs()
         controlRequested = false; controlAsked = false
         let reason = control["reason"] as? String ?? "远程电脑尚未允许控制，请在该电脑授予辅助功能权限后重试"
         status(["control": false, "controlRequested": false, "controlError": String(reason.prefix(2048))])
@@ -659,16 +660,25 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
 
   private func input(_ message: [String: Any], replaceable: Bool) {
     queue.async {
-      guard !self.closed, self.presentationVisible, self.receivedPicture, self.inputState.allowsInput, self.controlRequested, self.controlTrusted,
-            let type = message["t"] as? String, ["move", "down", "up", "scroll", "key", "text", "keydown", "keyup"].contains(type) else { return }
+      guard !self.closed,
+            let type = message["t"] as? String,
+            ["move", "down", "up", "scroll", "key", "text", "keydown", "keyup"].contains(type) else { return }
+      let gateOpen = self.presentationVisible && self.receivedPicture && self.inputState.allowsInput && self.controlRequested && self.controlTrusted
+      if !gateOpen {
+        // Always let releases for currently held keys/buttons pass so closing the input gate
+        // right before a physical key-up/button-up never leaves stuck input on the remote host.
+        let isHeldKeyUp = type == "keyup" && (message["c"] as? String).map { self.heldKeys.contains($0) } == true
+        let isHeldMouseUp = type == "up" && (message["b"] as? String).map { self.heldButtons[$0] != nil } == true
+        guard isHeldKeyUp || isHeldMouseUp else { return }
+      }
       self.sendInput(message, replaceable: replaceable)
     }
   }
 
-  private func sendInput(_ message: [String: Any], replaceable: Bool) {
+  private func sendInput(_ message: [String: Any], replaceable: Bool, failOnError: Bool = true) {
     guard let channel = channels[replaceable ? "pointer" : "input"], channel.readyState == .open else { return }
     if channel.bufferedAmount > (replaceable ? 16_384 : 262_144) {
-      if !replaceable {
+      if !replaceable, failOnError {
         fail(DesktopScreenFailure(
           code: DesktopScreenFailure.Code.transportDisconnected,
           recoverable: true,
@@ -693,7 +703,7 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
       data = encoded
     }
     if !channel.sendData(RTCDataBuffer(data: data, isBinary: false)) {
-      if !replaceable {
+      if !replaceable, failOnError {
         fail(DesktopScreenFailure(
           code: DesktopScreenFailure.Code.transportDisconnected,
           recoverable: true,
@@ -714,12 +724,36 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
       if message["t"] as? String == "down" { heldButtons[button] = message }
       if message["t"] as? String == "up" { heldButtons.removeValue(forKey: button) }
     }
+    if let code = message["c"] as? String {
+      if message["t"] as? String == "keydown" { heldKeys.insert(code) }
+      if message["t"] as? String == "keyup" { heldKeys.remove(code) }
+    }
   }
 
-  private func releaseButtons() {
+  private static let modifierKeyCodes: Set<String> = [
+    "ShiftLeft", "ShiftRight",
+    "ControlLeft", "ControlRight",
+    "AltLeft", "AltRight",
+    "MetaLeft", "MetaRight",
+    "CapsLock",
+  ]
+
+  private func releaseHeldInputs(failOnError: Bool = true) {
     let buttons = Array(heldButtons.values)
     heldButtons.removeAll()
-    for var message in buttons { message["t"] = "up"; sendInput(message, replaceable: false) }
+    for var message in buttons {
+      message["t"] = "up"
+      sendInput(message, replaceable: false, failOnError: failOnError)
+    }
+    let keys = heldKeys
+    heldKeys.removeAll()
+    // Release regular keys before modifier keys so the remote host never sees bare characters
+    // after modifiers lift or leaves modifiers stuck after closing the input gate.
+    let regular = keys.filter { !Self.modifierKeyCodes.contains($0) }.sorted()
+    let modifiers = keys.filter { Self.modifierKeyCodes.contains($0) }.sorted()
+    for code in regular + modifiers {
+      sendInput(["t": "keyup", "c": code], replaceable: false, failOnError: failOnError)
+    }
   }
 
   private func cursorMessage(_ message: [String: Any]) {
@@ -868,12 +902,14 @@ final class DesktopScreenReceiver: NSObject, RTCPeerConnectionDelegate, RTCDataC
 
   private func close() {
     guard !closed else { return }
+    // Release any held mouse buttons and physical keys BEFORE tearing down DataChannels/PeerConnection.
+    releaseHeldInputs(failOnError: false)
     closed = true
     timer?.cancel(); timer = nil
     audioPlayer.stop()
     track?.remove(surface); track = nil
     for channel in channels.values { channel.delegate = nil }
-    channels.removeAll(); candidates.removeAll(); pendingLocalCandidates.removeAll(); heldButtons.removeAll()
+    channels.removeAll(); candidates.removeAll(); pendingLocalCandidates.removeAll(); heldButtons.removeAll(); heldKeys.removeAll()
     answerSent = false
     cursorSuppressLock.lock()
     _suppressCursorControl = false

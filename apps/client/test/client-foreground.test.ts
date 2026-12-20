@@ -148,6 +148,7 @@ vi.mock("../src/lib/account", () => ({
   useAccount: { subscribe: () => () => {}, getState: () => ({ session: undefined }) },
 }));
 vi.mock("../src/lib/computers", () => ({
+  accessTokenSecretKey: (key: string) => `linkshell.access.${key}`,
   startRelays: harness.startRelays,
   reconnectRelays: harness.reconnectRelays,
   probeRelays: harness.probeRelays,
@@ -160,6 +161,11 @@ vi.mock("../src/lib/computers", () => ({
   ),
 }));
 vi.mock("@linkshell/client-core", () => ({
+  HostImageCache: class {
+    peek = () => undefined;
+    load = vi.fn();
+    clear = vi.fn();
+  },
   HostLink: class {
     get status() {
       return harness.linkStatus;
@@ -264,6 +270,8 @@ describe("ClientProvider foreground reconnect & outboxStorage wiring", () => {
     mountProvider();
     harness.recoveringHistory.length = 0;
 
+    harness.appStateListener?.("background");
+    harness.recoveringHistory.length = 0;
     harness.appStateListener?.("active");
     await Promise.resolve();
 
@@ -273,8 +281,11 @@ describe("ClientProvider foreground reconnect & outboxStorage wiring", () => {
     expect(harness.reconnectRelays).not.toHaveBeenCalled();
     expect(harness.streamsConnect).toHaveBeenCalledTimes(1);
     // Probe succeeded -> recovering was set true on resume then cleared immediately to false (not stuck 12s),
+    // resumeLatest(false) is reset so future reconnects do not stay stuck in latest-only mode,
     // and sessions are refreshed silently to pick up any desktop state changes missed while suspended.
     expect(harness.recoveringHistory).toEqual([true, false]);
+    expect(harness.linkResumeLatest).toHaveBeenCalledTimes(2);
+    expect(harness.linkResumeLatest).toHaveBeenLastCalledWith(false);
     expect(harness.storeRefresh).toHaveBeenCalledTimes(1);
   });
 

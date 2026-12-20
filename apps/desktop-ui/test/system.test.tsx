@@ -1032,7 +1032,9 @@ describe("Slice 2B-5: Non-Unmounting SystemHostModal, SignInPairModal & LocalPai
     expect(css).toContain("#0b0c0f");
     expect(css).toContain("#111216");
     expect(css).toContain("--ls-primary-bg");
-    expect(css).toContain("#3fb950");
+    expect(css).toContain("var(--ls-ok)");
+    expect(css).toContain("var(--ls-danger)");
+    expect(css).not.toMatch(/#(?:1a7f37|3fb950|cf222e|f85149)\b/i);
     expect(css).toContain(".ls-system-modal-shell");
     expect(css).toContain(".ls-qr-chip");
     expect(css).toContain(".ls-signin-pair-panel-frame");

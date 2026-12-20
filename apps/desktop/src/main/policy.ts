@@ -73,6 +73,10 @@ export class WorkspacePolicy {
     return this.allowsBlob(value, true);
   }
 
+  allowsRedirect(value: string, mainFrame: boolean): boolean {
+    return mainFrame ? this.isTrusted(value) : this.allowsSubframe(value);
+  }
+
   allowsBlob(value: string, opaque = false): boolean {
     if (!value.startsWith("blob:")) return false;
     const content = value.slice(5);

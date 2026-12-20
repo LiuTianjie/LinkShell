@@ -6,10 +6,12 @@ import {
   closeSync,
   constants as fsConstants,
   existsSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -18,7 +20,7 @@ import {
 import type { ChildProcess } from "node:child_process";
 import { homedir, hostname, platform } from "node:os";
 import { join } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { DEFAULT_ICE_SERVERS, HOST_PROTOCOL, type GatewayStatus, type HostFeatureCapabilities, type MachineInfo } from "@linkshell/wire";
 import { defaultDrivers, remoteDriver } from "./drivers/registry.js";
 import { AcpSettingsStore } from "./acp-settings.js";
@@ -121,7 +123,41 @@ function loadMachineId(home: string): string {
     // Missing or unreadable: mint a new identity below.
   }
   const machineId = randomUUID();
-  writeFileSync(path, `${JSON.stringify({ machineId, createdAt: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 });
+  const temp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  let fd: number | undefined;
+  try {
+    fd = openSync(temp, "wx", 0o600);
+    writeFileSync(fd, `${JSON.stringify({ machineId, createdAt: new Date().toISOString() }, null, 2)}\n`, "utf8");
+    try {
+      fsyncSync(fd);
+    } catch {
+      // Ignore fsync failure on exotic filesystems.
+    }
+    closeSync(fd);
+    fd = undefined;
+    if (process.platform !== "win32") {
+      try {
+        chmodSync(temp, 0o600);
+      } catch {
+        // Ignore chmod failure on exotic filesystems.
+      }
+    }
+    renameSync(temp, path);
+  } catch (error) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error on cleanup path.
+      }
+    }
+    try {
+      rmSync(temp, { force: true });
+    } catch {
+      // Ignore temp cleanup error.
+    }
+    throw error;
+  }
   return machineId;
 }
 

@@ -50,15 +50,77 @@ function accountService(plan: { plan: string; plan_expires_at: string | null } |
   });
 }
 
+/** Fetches `/callback`, verifies no-store headers, and extracts the per-session local nonce. */
+async function fetchLoginNonce(base: string): Promise<string> {
+  const res = await realFetch(`${base}/callback`);
+  expect(res.status).toBe(200);
+  expect(res.headers.get("cache-control")).toBe("no-store");
+  expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+  expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+  const html = await res.text();
+  const match = /'X-LinkShell-Login-Nonce':\s*'([^']+)'/.exec(html);
+  expect(match?.[1]).toBeTruthy();
+  return match![1]!;
+}
+
+/** Posts tokens to `/token` the same way the local `/callback` page does (JSON body + local nonce). */
+function postTokens(
+  base: string,
+  nonce: string,
+  payload: Record<string, string | number | undefined>,
+  headers: Record<string, string> = {},
+) {
+  return realFetch(`${base}/token`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-LinkShell-Login-Nonce": nonce,
+      ...headers,
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
 describe("linkshell login", () => {
   it("closes its callback listener and timeout when the owning desktop app exits", async () => {
     const controller = new AbortController();
     const login = startLogin(controller.signal);
     const base = await login.callback;
-    expect((await realFetch(`${base}/callback`)).status).toBe(200);
+    expect(await fetchLoginNonce(base)).toBeTruthy();
     controller.abort();
     expect(await login.result).toBeNull();
     await expect(realFetch(`${base}/callback`)).rejects.toThrow();
+  });
+
+  it("rejects nonce-less or cross-origin POST /token requests without replacing credentials", async () => {
+    auth.saveAuth({ accessToken: "existing", refreshToken: "existing-refresh", userId: "existing-user", expiresAt: Date.now() + 3600000 });
+    accountService({ plan: "pro", plan_expires_at: new Date(Date.now() + 86_400_000).toISOString() });
+    const controller = new AbortController();
+    const login = startLogin(controller.signal);
+    const base = await login.callback;
+    const nonce = await fetchLoginNonce(base);
+
+    // Missing nonce (e.g., cross-site Simple Request / local CSRF attempt) is rejected with 403.
+    const missingNonce = await realFetch(`${base}/token?access_token=evil&refresh_token=evil`, { method: "POST" });
+    expect(missingNonce.status).toBe(403);
+    expect(missingNonce.headers.get("cache-control")).toBe("no-store");
+
+    // Wrong nonce is rejected with 403.
+    const wrongNonce = await postTokens(base, "wrong-nonce", { access_token: "evil", refresh_token: "evil" });
+    expect(wrongNonce.status).toBe(403);
+
+    // Cross-origin request is rejected even if a nonce were somehow guessed.
+    const crossOrigin = await postTokens(
+      base,
+      nonce,
+      { access_token: "evil", refresh_token: "evil" },
+      { Origin: "https://evil.example" },
+    );
+    expect(crossOrigin.status).toBe(403);
+
+    expect(auth.loadAuth()?.userId).toBe("existing-user");
+    controller.abort();
+    expect(await login.result).toBeNull();
   });
 
   it("aborts account verification without replacing credentials after the owner cancels", async () => {
@@ -79,7 +141,8 @@ describe("linkshell login", () => {
     const controller = new AbortController();
     const login = startLogin(controller.signal);
     const base = await login.callback;
-    const callback = realFetch(`${base}/token?access_token=new-access&refresh_token=new-refresh`, { method: "POST" }).catch(() => undefined);
+    const nonce = await fetchLoginNonce(base);
+    const callback = postTokens(base, nonce, { access_token: "new-access", refresh_token: "new-refresh" }).catch(() => undefined);
     await verificationStarted;
     controller.abort();
     expect(await login.result).toBeNull();
@@ -94,10 +157,10 @@ describe("linkshell login", () => {
     const cleared = vi.spyOn(globalThis, "clearTimeout");
     const login = startLogin();
     const base = await login.callback;
+    const nonce = await fetchLoginNonce(base);
 
-    expect((await realFetch(`${base}/token?access_token=only-one`, { method: "POST" })).status).toBe(400);
-    expect((await realFetch(`${base}/callback`)).status).toBe(200);
-    expect((await realFetch(`${base}/token?access_token=a1&refresh_token=r1&expires_in=3600`, { method: "POST" })).status).toBe(200);
+    expect((await postTokens(base, nonce, { access_token: "only-one" })).status).toBe(400);
+    expect((await postTokens(base, nonce, { access_token: "a1", refresh_token: "r1", expires_in: 3600 })).status).toBe(200);
 
     expect(await login.result).toMatchObject({ success: true, plan: "pro", email: "me@example.com", userId: "u1", accessToken: "a1" });
     expect(auth.loadAuth()).toMatchObject({ accessToken: "a1", refreshToken: "r1", userId: "u1" });
@@ -114,10 +177,11 @@ describe("linkshell login", () => {
     vi.stubGlobal("fetch", () => Promise.resolve(new Response("Unauthorized", { status: 401 })));
     const login = startLogin();
     const base = await login.callback;
-    expect((await realFetch(`${base}/token?access_token=bad&refresh_token=bad`, { method: "POST" })).status).toBe(401);
+    const nonce = await fetchLoginNonce(base);
+    expect((await postTokens(base, nonce, { access_token: "bad", refresh_token: "bad" })).status).toBe(401);
     expect(auth.loadAuth()?.userId).toBe("existing-user");
     accountService(undefined);
-    await realFetch(`${base}/token?access_token=good&refresh_token=good`, { method: "POST" });
+    await postTokens(base, nonce, { access_token: "good", refresh_token: "good" });
     expect(await login.result).toMatchObject({ success: true });
   });
 
@@ -125,7 +189,8 @@ describe("linkshell login", () => {
     accountService({ plan: "pro", plan_expires_at: new Date(Date.now() - 86_400_000).toISOString() });
     const login = startLogin();
     const base = await login.callback;
-    await realFetch(`${base}/token?access_token=a2&refresh_token=r2`, { method: "POST" });
+    const nonce = await fetchLoginNonce(base);
+    await postTokens(base, nonce, { access_token: "a2", refresh_token: "r2" });
     expect(await login.result).toMatchObject({ plan: "free" });
   });
 
@@ -152,7 +217,8 @@ describe("linkshell login", () => {
     });
     const login = startLogin();
     const base = await login.callback;
-    await realFetch(`${base}/token?access_token=at&refresh_token=rt`, { method: "POST" });
+    const nonce = await fetchLoginNonce(base);
+    await postTokens(base, nonce, { access_token: "at", refresh_token: "rt" });
     expect(await login.result).toMatchObject({
       success: true,
       plan: "pro",

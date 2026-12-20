@@ -93,15 +93,29 @@ final class FusionSampler {
     sample()
   }
 
-  func start() {
-    let timer = DispatchSource.makeTimerSource(queue: queue)
-    timer.schedule(deadline: .now(), repeating: .milliseconds(4), leeway: .milliseconds(1))
-    timer.setEventHandler { [weak self] in self?.sample() }
-    timer.resume()
-    self.timer = timer
+  deinit {
+    stop()
   }
 
-  func stop() { timer?.cancel(); timer = nil }
+  func start() {
+    let next = DispatchSource.makeTimerSource(queue: queue)
+    next.schedule(deadline: .now(), repeating: .milliseconds(4), leeway: .milliseconds(1))
+    next.setEventHandler { [weak self] in self?.sample() }
+    lock.lock()
+    let previous = timer
+    timer = next
+    lock.unlock()
+    previous?.cancel()
+    next.resume()
+  }
+
+  func stop() {
+    lock.lock()
+    let existing = timer
+    timer = nil
+    lock.unlock()
+    existing?.cancel()
+  }
 
   func sample() {
     let pids = fused
@@ -258,13 +272,27 @@ extension FusionRemoteSession {
       py = minY
     }
     let remoteTarget = CGRect(origin: CGPoint(x: px, y: py), size: size)
-    let candidatePids = (streams[id].map { [$0.pid] } ?? []) + Array(fused)
+    var seenPids: Set<pid_t> = []
+    var candidatePids: [pid_t] = []
+    if let streamPid = streams[id]?.pid, seenPids.insert(streamPid).inserted {
+      candidatePids.append(streamPid)
+    }
+    for pid in fused where seenPids.insert(pid).inserted {
+      candidatePids.append(pid)
+    }
 
     placeLock.lock()
-    let prevSeq = pendingPlaces[id]?.seq ?? 0
-    let prevResize = pendingPlaces[id]?.resize ?? false
+    let prev = pendingPlaces[id]
+    let prevSeq = prev?.seq ?? 0
+    let prevResize = prev?.resize ?? false
     if seq == 0 || seq >= prevSeq {
-      pendingPlaces[id] = PendingPlace(seq: max(seq, prevSeq), local: remoteTarget, resize: resize || prevResize, mirrorIndex: mirror.index)
+      pendingPlaces[id] = PendingPlace(
+        seq: max(seq, prevSeq),
+        local: remoteTarget,
+        resize: resize || prevResize,
+        mirrorIndex: mirror.index,
+        candidatePids: candidatePids
+      )
     }
     let shouldStart = !placeWorkerRunning
     if shouldStart { placeWorkerRunning = true }
@@ -272,11 +300,11 @@ extension FusionRemoteSession {
 
     guard shouldStart else { return }
     placeQueue.async { [weak self] in
-      self?.drainPlacements(defaultPids: candidatePids)
+      self?.drainPlacements()
     }
   }
 
-  func drainPlacements(defaultPids: [pid_t]) {
+  func drainPlacements() {
     while true {
       placeLock.lock()
       guard let (id, job) = pendingPlaces.first else {
@@ -293,7 +321,7 @@ extension FusionRemoteSession {
       var matchedPid: pid_t = 0
       var targetPoint = job.local.origin
       var targetSize = job.local.size
-      for pid in defaultPids {
+      for pid in job.candidatePids {
         guard let w = axWindow(pid: pid, id: id) else { continue }
         matchedPid = pid
         if job.resize {

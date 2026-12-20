@@ -430,15 +430,18 @@ window.linkshellClipboardResult = (result) => {
   hint(L().clipSynced, 1800);
 };
 
+const hostPlatform = document.body.dataset.platform || "";
+const curtainSupported = hostPlatform === "darwin" || hostPlatform === "";
 const privacyState = { curtain: false, lockOnDisconnect: false, supported: !windowsHost };
 function drawPrivacy() {
   $("privacy").classList.toggle("gone", privacyState.supported === false);
-  for (const [id, on] of [["privacycurtain", privacyState.curtain], ["lockdisconnect", privacyState.lockOnDisconnect]]) {
+  $("privacycurtain").classList.toggle("gone", !curtainSupported);
+  for (const [id, on] of [["privacycurtain", curtainSupported && privacyState.curtain], ["lockdisconnect", privacyState.lockOnDisconnect]]) {
     const el = $(id);
     el.classList.toggle("on", !!on);
     el.setAttribute("aria-pressed", String(!!on));
   }
-  $("clipbar").classList.toggle("on", !!(privacyState.curtain || privacyState.lockOnDisconnect));
+  $("clipbar").classList.toggle("on", !!((curtainSupported && privacyState.curtain) || privacyState.lockOnDisconnect));
 }
 function receivePrivacyState(next) {
   if (!next || typeof next !== "object") return;

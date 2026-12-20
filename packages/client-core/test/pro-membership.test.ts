@@ -231,6 +231,23 @@ describe("fetchProMembership", () => {
     await result;
     expect(fetchMock.mock.calls[0]![1]?.signal?.aborted).toBe(true);
   });
+
+  it("forwards caller AbortSignal without requiring AbortSignal.any (Hermes/RN safe)", async () => {
+    const originalAny = (AbortSignal as { any?: unknown }).any;
+    Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true, writable: true });
+    try {
+      fetchMock.mockImplementation((_url, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      }));
+      const caller = new AbortController();
+      const pending = fetchProMembership({ ...options, signal: caller.signal });
+      caller.abort();
+      await expect(pending).rejects.toThrow("网络连接失败");
+      expect(fetchMock.mock.calls[0]![1]?.signal?.aborted).toBe(true);
+    } finally {
+      Object.defineProperty(AbortSignal, "any", { value: originalAny, configurable: true, writable: true });
+    }
+  });
 });
 
 describe("fetchReferralSummary & referralFromResponse", () => {

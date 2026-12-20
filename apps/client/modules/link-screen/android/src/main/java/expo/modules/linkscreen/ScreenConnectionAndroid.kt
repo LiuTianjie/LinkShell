@@ -317,6 +317,7 @@ internal class ScreenConnectionAndroid private constructor(
   var onMicStatus: ((JSONObject) -> Unit)? = null
   var onMicLevel: ((Double) -> Unit)? = null
   var onMicPermissionDenied: (() -> Unit)? = null
+  var onMicDisabled: (() -> Unit)? = null
 
   private val executor = Executors.newSingleThreadScheduledExecutor { runnable ->
     Thread(runnable, "LinkShellScreenConn")
@@ -337,6 +338,22 @@ internal class ScreenConnectionAndroid private constructor(
           signal(JSONObject().put("t", "mic").put("enabled", false).put("autoSwitch", micAutoSwitch))
         }
         onMicPermissionDenied?.invoke()
+      }
+    },
+    onCaptureError = {
+      post {
+        if (closed) return@post
+        val wasEnabled = micEnabled || micTalking
+        micEnabled = false
+        micTalking = false
+        audioPlayer.setVoiceCommunicationMode(false)
+        audioPlayer.setDucking(false)
+        if (wasEnabled) {
+          if (ready) {
+            signal(JSONObject().put("t", "mic").put("enabled", false).put("autoSwitch", micAutoSwitch))
+          }
+          onMicDisabled?.invoke()
+        }
       }
     },
   )
@@ -631,6 +648,7 @@ internal class ScreenConnectionAndroid private constructor(
         if (ready) {
           signal(JSONObject().put("t", "mic").put("enabled", false).put("autoSwitch", micAutoSwitch))
         }
+        onMicDisabled?.invoke()
       }
       if (!active) {
         resetScrollAccumulator()
@@ -729,13 +747,15 @@ internal class ScreenConnectionAndroid private constructor(
 
   fun input(message: JSONObject, replaceable: Boolean) {
     post {
-      if (closed || !session.acceptsInput(message)) return@post
+      if (closed) return@post
       val kind = message.optString("t")
-      // Host handles Accessibility permission prompts over signaling WS even before `trusted == true`.
+      // Host handles Accessibility permission prompts over signaling WS even before `trusted == true`
+      // or initial `screen.configure` generation completes (matching iOS `ScreenConnection.input`).
       if (kind == "prompt") {
-        if (ready) signal(message)
+        if (ready && session.active) signal(message)
         return@post
       }
+      if (!session.acceptsInput(message)) return@post
       if (!trusted || !transportConnected) return@post
       val tr = transport ?: return@post
       val generation = session.currentGeneration
@@ -1228,7 +1248,7 @@ internal class ScreenConnectionAndroid private constructor(
     resetScrollAccumulator()
     monitorFuture?.cancel(false)
     monitorFuture = null
-    micCapturer.stop()
+    micCapturer.release()
     audioPlayer.stop()
 
     // Stop Rust UDP I/O thread strictly BEFORE stopping videoDecoder so no further callbacks enter.

@@ -152,3 +152,30 @@ it("stays locked when the password file is damaged", async () => {
   expect(access.enabled).toBe(true);
   expect(await access.unlock("a", { password: "" })).toEqual({ ok: false, reason: "wrong" });
 });
+
+it("prevents concurrent password guesses from bypassing the per-device 5-attempt throttle", async () => {
+  const dir = join(tmpdir(), `ls-access-race-${process.pid}-${Date.now()}`);
+  cleanups.push(async () => rm(dir, { recursive: true, force: true }));
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(dir, { recursive: true });
+  const access = new AccessControl(dir, { maxConcurrentScrypt: 4, maxQueuedScrypt: 16 });
+  access.set("super-secret");
+  const now = 2_000_000;
+
+  // Fire 12 concurrent wrong attempts for the SAME deviceId in a single batch.
+  const results = await Promise.all(
+    Array.from({ length: 12 }, (_, idx) => access.unlock("same-device", { password: `wrong-${idx}` }, now)),
+  );
+  const wrongCount = results.filter((r) => !r.ok && r.reason === "wrong").length;
+  const throttledCount = results.filter((r) => !r.ok && r.reason === "throttled").length;
+  expect(wrongCount).toBe(5);
+  expect(throttledCount).toBe(7);
+
+  // Even the right password is now throttled until the window expires.
+  expect(await access.unlock("same-device", { password: "super-secret" }, now + 1000)).toEqual({
+    ok: false,
+    reason: "throttled",
+  });
+  // Another device is unaffected.
+  expect(await access.unlock("other-device", { password: "super-secret" }, now + 1000)).toMatchObject({ ok: true });
+});

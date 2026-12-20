@@ -14,6 +14,7 @@ import {
   parseWindowsFileNameW,
   type ClipboardPort,
 } from "./clipboard.js";
+import { quoteWindowsCommandArg, sanitizeFusionPathSegment } from "../fusion-probe.js";
 import { fusionAppId, fusionIconFile, pngToIco } from "./naming.js";
 
 export { fusionAppId, fusionIconFile, pngToIco };
@@ -572,11 +573,12 @@ export class FusionElectronHub {
     const entry = this.apps.find((a) => a.app === app);
     if (!entry) return;
     mkdirSync(this.options.shortcutDir, { recursive: true });
-    const name = entry.name.replace(/[\\/:*?"<>|]/g, "_") || "App";
+    const name = sanitizeFusionPathSegment(entry.name, "App");
+    const lnkPath = join(this.options.shortcutDir, `${name}.lnk`);
     const icon = this.iconPath(app);
-    shell.writeShortcutLink(join(this.options.shortcutDir, `${name}.lnk`), existsSync(join(this.options.shortcutDir, `${name}.lnk`)) ? "replace" : "create", {
+    shell.writeShortcutLink(lnkPath, existsSync(lnkPath) ? "replace" : "create", {
       target: this.options.relaunch.executable,
-      args: this.options.relaunch.args(app).map((arg) => (/\s/.test(arg) ? `"${arg}"` : arg)).join(" "),
+      args: this.options.relaunch.args(app).map((arg) => quoteWindowsCommandArg(arg)).join(" "),
       description: `${entry.name}（${this.options.name}）`,
       appUserModelId: fusionAppId(this.options.slug, app),
       ...(icon ? { icon, iconIndex: 0 } : {}),
@@ -590,7 +592,7 @@ export class FusionElectronHub {
     win.setAppDetails({
       appId: fusionAppId(this.options.slug, app),
       ...(icon ? { appIconPath: icon, appIconIndex: 0 } : {}),
-      relaunchCommand: [this.options.relaunch.executable, ...this.options.relaunch.args(app)].map((arg) => `"${arg}"`).join(" "),
+      relaunchCommand: [this.options.relaunch.executable, ...this.options.relaunch.args(app)].map((arg) => quoteWindowsCommandArg(arg, true)).join(" "),
       relaunchDisplayName: entry?.name ?? app,
     });
     if (icon) win.setIcon(nativeImage.createFromPath(icon));

@@ -1,21 +1,26 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const secrets = vi.hoisted(() => ({ write: vi.fn(), remove: vi.fn() }));
+const linking = vi.hoisted(() => ({ createURL: vi.fn((path: string) => `linkshell://${path}`) }));
 vi.mock("expo-crypto", () => ({ CryptoDigestAlgorithm: {}, CryptoEncoding: {}, digestStringAsync: vi.fn(), getRandomBytes: vi.fn() }));
+vi.mock("expo-linking", () => ({ createURL: linking.createURL }));
 vi.mock("expo-web-browser", () => ({ openAuthSessionAsync: vi.fn() }));
 vi.mock("../src/lib/secure", () => ({ readSecret: () => undefined, writeSecret: secrets.write, deleteSecret: secrets.remove }));
 
-import { setAppBackgrounded, useAccount, type AccountSession } from "../src/lib/account";
+import { oauthRedirectUrl, setAppBackgrounded, setBackgroundTokenRefreshAllowed, useAccount, type AccountSession } from "../src/lib/account";
 
 const expired: AccountSession = { userId: "account-a", accessToken: "old-access", refreshToken: "old-refresh", expiresAt: 0 };
 
 beforeEach(() => {
   vi.clearAllMocks();
+  linking.createURL.mockImplementation((path: string) => `linkshell://${path}`);
   setAppBackgrounded(false);
+  setBackgroundTokenRefreshAllowed(false);
   useAccount.setState({ session: { ...expired } });
 });
 afterEach(() => {
   setAppBackgrounded(false);
+  setBackgroundTokenRefreshAllowed(false);
   vi.unstubAllGlobals();
 });
 
@@ -90,11 +95,30 @@ it("signs out on nested itool-core invalid_refresh_token errors", async () => {
   expect(secrets.remove).toHaveBeenCalledOnce();
 });
 
-it("does not rotate a refresh token while the app is backgrounded", async () => {
-  const fetch = vi.fn();
+it("does not rotate a refresh token while the app is backgrounded unless an Android foreground service permits it", async () => {
+  const fetch = vi.fn(async () =>
+    Response.json({ access_token: "fgs-fresh", refresh_token: "fgs-rotated", user: { id: expired.userId } }),
+  );
   vi.stubGlobal("fetch", fetch);
   setAppBackgrounded(true);
   await expect(useAccount.getState().token()).resolves.toBe("old-access");
   expect(fetch).not.toHaveBeenCalled();
   expect(useAccount.getState().session).toEqual(expired);
+
+  // Android ActiveSessionForegroundService enables protected background JWT refresh past 1h expiry.
+  setBackgroundTokenRefreshAllowed(true);
+  await expect(useAccount.getState().token()).resolves.toBe("fgs-fresh");
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(useAccount.getState().session?.refreshToken).toBe("fgs-rotated");
+});
+
+it("builds dynamic variant-aware OAuth redirect URLs and strips Metro dev-client hostUri", () => {
+  linking.createURL.mockReturnValueOnce("linkshell://auth-callback");
+  expect(oauthRedirectUrl()).toBe("linkshell://auth-callback");
+
+  linking.createURL.mockReturnValueOnce("linkshell-dev://auth-callback");
+  expect(oauthRedirectUrl()).toBe("linkshell-dev://auth-callback");
+
+  linking.createURL.mockReturnValueOnce("linkshell-dev://192.168.1.5:8081/--/auth-callback");
+  expect(oauthRedirectUrl()).toBe("linkshell-dev://auth-callback");
 });

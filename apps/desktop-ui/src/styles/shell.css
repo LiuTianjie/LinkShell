@@ -515,18 +515,18 @@
     margin-block-end: 12px;
   }
 
-  .sidebar-section[aria-label="Active"] {
+  .sidebar-section[data-section="active"] {
     gap: 2px;
     margin-block-end: 10px;
     padding-block-end: 8px;
     border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
   }
 
-  .sidebar-section[aria-label="Active"] .sidebar-section__cards {
+  .sidebar-section[data-section="active"] .sidebar-section__cards {
     gap: 2px;
   }
 
-  .sidebar-section[aria-label="Active"] .tree-session {
+  .sidebar-section[data-section="active"] .tree-session {
     padding: 5px 8px;
     gap: 2px;
   }

@@ -366,6 +366,17 @@ export class FusionNodeMedia {
     return true;
   }
 
+  sendShape(shape: Record<string, unknown>): void {
+    if (this.closed) return;
+    const channel = this.channels.get("shape");
+    if (!channel || channel.readyState !== "open") return;
+    try {
+      channel.send(JSON.stringify({ ...shape, t: "shape" }));
+    } catch {
+      // Channel closed concurrently.
+    }
+  }
+
   end(): void {
     if (this.closed) return;
     this.closed = true;

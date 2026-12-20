@@ -71,6 +71,7 @@ const gateway = await startGateway({ port: 8787, databasePath: "./relay.db" });
 | `REQUIRE_NON_EMPTY_DB` | `false` | 设为 `true` / `1` 时，启动前若 `relay.db` 不存在或 `peers` 与 `links` 均为空则快速失败退出（防止误挂空卷导致全员解绑） |
 | `EXPECTED_MIN_LINKS` | - | 可选非负整数；设置后启动前校验 `relay.db` 的 `links` 记录数不低于该值，否则快速失败退出 |
 | `WEB_CLIENT_DIR` | 内置目录 | 覆盖 `/` 静态网页工作台目录：`off` / `false` 关闭 `/`（返回 404）；传入绝对路径则托管外部构建产物 |
+| `WEB_PREVIEW_ORIGIN` | - | 可选：浏览器工作台端口预览使用的独立来源（例如 `https://preview.example.net`），需路由到同一网关容器且与主工作台不同源；该域名仅提供 `/preview/*` 并允许被主工作台 iframe 嵌入 |
 | `LUMA_EYE_URL`、`LUMA_EYE_KEY` | - | 可选：向 `/config.js` 注入公开只写的 Luma Eye 采集配置；两项均合法时启用，否则关闭 |
 | `LUMA_EYE_PROJECT` | `linkshell-desktop` | 可选：网页端上报使用的 Luma Eye 项目标识 |
 | `TRUSTED_PROXIES` | 空 | 反向代理的 IP（网关看到的来源地址），逗号分隔；IPv4 可以写成网段，如 `172.16.0.0/12`。只有连接来自这些地址时才采信 `X-Forwarded-For`；留空则一律按直接连接的地址计算限流 |

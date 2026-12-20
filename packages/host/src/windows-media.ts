@@ -495,13 +495,18 @@ export class WindowsNativeFusionMedia {
     fps: number,
     bitrate: number,
     layout: () => FusionLayout | undefined,
+    height?: number,
   ): void {
     if (this.closed || this.streamLayouts.has(key)) return;
     this.streamLayouts.set(key, layout);
     const current = layout();
     if (current) this.lastLayoutText.set(key, JSON.stringify(current));
+    const resolvedHeight =
+      height !== undefined && Number.isFinite(height) && height > 0
+        ? Math.max(2, Math.round(height) & ~1)
+        : Math.max(2, Math.round((width * 9) / 16) & ~1);
     this.engine.openFusionStream(this.id, {
-      key, kind: "monitor", screen, width, height: Math.round(width * 9 / 16), fps, bitrate,
+      key, kind: "monitor", screen, width, height: resolvedHeight, fps, bitrate,
       ...(current ? { layout: current } : {}),
     });
   }

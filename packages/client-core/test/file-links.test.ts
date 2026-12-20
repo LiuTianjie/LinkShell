@@ -270,4 +270,26 @@ describe("HostImageCache", () => {
     expect(cache.peek("k2")).toBeUndefined();
     await expect(cache.load("k2", reader, "D:/DEV/retry.gif")).resolves.toBe("data:image/gif;base64,R0lGODlh");
   });
+
+  it("refreshes LRU eviction order in entries when peek() hits an older image", async () => {
+    // Each resolved URI is ~30 chars ("data:image/gif;base64,AAAAAAAA"). Budget 65 fits 2 entries, not 3.
+    const cache = new HostImageCache(65);
+    const call = vi.fn().mockImplementation(async (_method: string, params: { path: string }) => ({
+      kind: "image" as const,
+      mimeType: "image/gif",
+      data: params.path.slice(-8),
+    }));
+    const reader = { call };
+
+    await cache.load("a", reader, "/AAAAAAAA");
+    await cache.load("b", reader, "/BBBBBBBB");
+    // Touch "a" via peek() so "b" becomes least recently used.
+    expect(cache.peek("a")).toBe("data:image/gif;base64,AAAAAAAA");
+
+    // Loading "c" must evict "b", NOT "a"!
+    await cache.load("c", reader, "/CCCCCCCC");
+    expect(cache.peek("a")).toBe("data:image/gif;base64,AAAAAAAA");
+    expect(cache.peek("b")).toBeUndefined();
+    expect(cache.peek("c")).toBe("data:image/gif;base64,CCCCCCCC");
+  });
 });

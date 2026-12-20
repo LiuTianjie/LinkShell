@@ -127,34 +127,54 @@ class SetRemoteAdapter : public webrtc::SetRemoteDescriptionObserverInterface {
 
 class ScreenSession::PcObserver : public webrtc::PeerConnectionObserver {
  public:
-  explicit PcObserver(ScreenSession* owner) : owner_(owner) {}
+  PcObserver(ScreenSession* owner, std::shared_ptr<ScreenSession::Lifetime> life)
+      : owner_(owner), life_(std::move(life)) {}
   void OnSignalingChange(webrtc::PeerConnectionInterface::SignalingState) override {}
   void OnDataChannel(webrtc::scoped_refptr<webrtc::DataChannelInterface>) override {}
   void OnIceGatheringChange(webrtc::PeerConnectionInterface::IceGatheringState state) override {
+    std::lock_guard<std::mutex> lk(life_->mu);
+    if (!life_->alive) return;
     owner_->OnIceGatheringState(state);
   }
-  void OnIceCandidate(const webrtc::IceCandidate* candidate) override { owner_->OnIceCandidate(candidate); }
+  void OnIceCandidate(const webrtc::IceCandidate* candidate) override {
+    std::lock_guard<std::mutex> lk(life_->mu);
+    if (!life_->alive) return;
+    owner_->OnIceCandidate(candidate);
+  }
   void OnConnectionChange(webrtc::PeerConnectionInterface::PeerConnectionState state) override {
+    std::lock_guard<std::mutex> lk(life_->mu);
+    if (!life_->alive) return;
     owner_->OnConnectionState(state);
   }
  private:
   ScreenSession* owner_;
+  std::shared_ptr<ScreenSession::Lifetime> life_;
 };
 
 class ScreenSession::DcObserver : public webrtc::DataChannelObserver {
  public:
-  DcObserver(ScreenSession* owner, std::string label) : owner_(owner), label_(std::move(label)) {}
+  DcObserver(ScreenSession* owner, std::shared_ptr<ScreenSession::Lifetime> life, std::string label)
+      : owner_(owner), life_(std::move(life)), label_(std::move(label)) {}
   void OnStateChange() override {}
-  void OnMessage(const webrtc::DataBuffer& buffer) override { owner_->OnDataChannelMessage(label_, buffer); }
+  void OnMessage(const webrtc::DataBuffer& buffer) override {
+    std::lock_guard<std::mutex> lk(life_->mu);
+    if (!life_->alive) return;
+    owner_->OnDataChannelMessage(label_, buffer);
+  }
  private:
   ScreenSession* owner_;
+  std::shared_ptr<ScreenSession::Lifetime> life_;
   std::string label_;
 };
 
 class ScreenSession::StatsCallback : public webrtc::RTCStatsCollectorCallback {
  public:
-  StatsCallback(ScreenSession* owner, std::shared_ptr<ScreenSession::Lifetime> life, bool probe_only = false)
-      : owner_(owner), life_(std::move(life)), probe_only_(probe_only) {}
+  StatsCallback(
+      ScreenSession* owner,
+      std::shared_ptr<ScreenSession::Lifetime> life,
+      std::shared_ptr<ScreenSession::PcObserver> keep_obs,
+      bool probe_only = false)
+      : owner_(owner), life_(std::move(life)), keep_obs_(std::move(keep_obs)), probe_only_(probe_only) {}
   void OnStatsDelivered(const webrtc::scoped_refptr<const webrtc::RTCStatsReport>& report) override {
     std::lock_guard<std::mutex> lk(life_->mu);
     if (!life_->alive) return;
@@ -163,6 +183,7 @@ class ScreenSession::StatsCallback : public webrtc::RTCStatsCollectorCallback {
  private:
   ScreenSession* owner_;
   std::shared_ptr<ScreenSession::Lifetime> life_;
+  std::shared_ptr<ScreenSession::PcObserver> keep_obs_;
   bool probe_only_;
 };
 
@@ -246,7 +267,7 @@ bool ScreenSession::Open(const json& request) {
   config.ice_candidate_pool_size = 0;
   config.set_dscp(true);
 
-  pc_observer_ = std::make_unique<PcObserver>(this);
+  pc_observer_ = std::make_shared<PcObserver>(this, life_);
   webrtc::PeerConnectionDependencies deps(pc_observer_.get());
   auto pc_or = factory_->CreatePeerConnectionOrError(config, std::move(deps));
   if (!pc_or.ok()) {
@@ -322,7 +343,7 @@ bool ScreenSession::Open(const json& request) {
     auto dc_or = pc_->CreateDataChannelOrError(sp.label, &dci);
     if (!dc_or.ok()) continue;
     auto dc = dc_or.MoveValue();
-    auto obs = std::make_unique<DcObserver>(this, sp.label);
+    auto obs = std::make_shared<DcObserver>(this, life_, sp.label);
     dc->RegisterObserver(obs.get());
     if (std::string(sp.label) == "cursor") ch_cursor_ = dc;
     else if (std::string(sp.label) == "shape") ch_shape_ = dc;
@@ -366,7 +387,18 @@ bool ScreenSession::Open(const json& request) {
     }
     auto final_display = matched ? matched : FindDisplay(initial_screen);
     if (!final_display) {
-      matching_.store(false);
+      std::optional<int> held_req_id;
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        matching_.store(false);
+        if (held_configure_) {
+          held_req_id = held_configure_->value("requestId", 0);
+          held_configure_.reset();
+        }
+      }
+      if (held_req_id && !closed_.load()) {
+        ipc_->Emit({{"t", "rtc.configure.error"}, {"v", viewer_id_}, {"requestId", *held_req_id}, {"message", "没有找到可以捕获的显示器"}});
+      }
       Fail("没有找到可以捕获的显示器");
       return;
     }
@@ -374,6 +406,9 @@ bool ScreenSession::Open(const json& request) {
     std::string cap_err;
     bool start_ok = true;
     webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> tx;
+    webrtc::scoped_refptr<ScreenVideoTrackSource> src;
+    DisplayInfo chosen_disp{};
+    CaptureTarget chosen_target{};
     int next_ceiling = 0;
     int next_fps = 0;
     {
@@ -393,14 +428,42 @@ bool ScreenSession::Open(const json& request) {
         fps_ctrl_ = (!fixed_fps_ && frame_rate_ > 30)
                         ? std::make_unique<FrameRateController>(frame_rate_, frame_rate_ > 60 ? 60 : 30, 30)
                         : nullptr;
-        start_ok = StartCaptureLocked(requested_display_, &cap_err);
-        if (start_ok) {
-          tx = transceiver_;
-          next_ceiling = CurrentCeilingBps();
-          next_fps = frame_rate_;
-          if (connected_.load()) {
-            source_->ResendLatest();
+        src = source_;
+        chosen_disp = requested_display_;
+        chosen_target = requested_target_;
+        next_fps = frame_rate_;
+      }
+    }
+    if (!held && src) {
+      // Start capture outside mu_ so worker thread setup never contends with signaling callbacks.
+      start_ok = src->StartDisplay(chosen_disp, chosen_target.pic_w, chosen_target.pic_h, next_fps, &cap_err);
+      if (start_ok) {
+        bool was_closed = false;
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          was_closed = closed_.load();
+          if (!was_closed) {
+            active_display_ = chosen_disp;
+            active_capture_target_ = chosen_target;
+            capture_active_ = true;
+            tx = transceiver_;
+            next_ceiling = CurrentCeilingBps();
+            next_fps = frame_rate_;
           }
+        }
+        if (was_closed) {
+          src->Stop();
+          return;
+        }
+        input_->SetDisplay(chosen_disp);
+        input_->SetSuspended(false);
+        ipc_->Log("capturing display " + std::to_string(chosen_disp.screen) + " (" +
+                  std::to_string(chosen_disp.width) + "x" + std::to_string(chosen_disp.height) + "@" +
+                  std::to_string(chosen_disp.refresh_hz) + "Hz) as " +
+                  std::to_string(chosen_target.pic_w) + "x" + std::to_string(chosen_target.pic_h) + " at " +
+                  std::to_string(next_fps) + " fps (codec=" + wanted_codec_ + ")");
+        if (connected_.load()) {
+          src->ResendLatest();
         }
       }
     }
@@ -449,8 +512,11 @@ CaptureTarget ScreenSession::MakeCaptureTarget(const DisplayInfo& display, int p
       display.screen,
       pic_w,
       pic_h,
+      display.bounds.left,
+      display.bounds.top,
       display.width,
       display.height,
+      reinterpret_cast<uintptr_t>(display.hmonitor),
       display.has_active_monitor,
   };
 }
@@ -484,12 +550,16 @@ void ScreenSession::ApplySenderParameters() {
 }
 
 void ScreenSession::CreateOffer(bool ice_restart) {
+  // Keep PcObserver alive strictly longer than local_pc (reverse destruction order) so libwebrtc
+  // never dereferences a freed observer on an in-flight async SDP operation during Close().
+  std::shared_ptr<PcObserver> keep_obs;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (closed_.load() || !pc_) return;
     offer_sent_ = false;
     offer_sent_ms_ = NowMillis();
+    keep_obs = pc_observer_;
     pc = pc_;
   }
   webrtc::PeerConnectionInterface::RTCOfferAnswerOptions opts;
@@ -497,7 +567,8 @@ void ScreenSession::CreateOffer(bool ice_restart) {
 
   auto life = life_;
   auto obs = webrtc::make_ref_counted<CreateOfferAdapter>(
-      [this, life](webrtc::SessionDescriptionInterface* desc) {
+      [this, life, keep_obs](webrtc::SessionDescriptionInterface* desc) {
+        std::shared_ptr<PcObserver> local_obs = keep_obs;
         webrtc::scoped_refptr<webrtc::PeerConnectionInterface> local_pc;
         {
           std::lock_guard<std::mutex> lk(life->mu);
@@ -506,6 +577,7 @@ void ScreenSession::CreateOffer(bool ice_restart) {
             return;
           }
           std::lock_guard<std::mutex> lock(mu_);
+          if (pc_observer_) local_obs = pc_observer_;
           local_pc = pc_;
         }
         if (!local_pc) {
@@ -514,7 +586,7 @@ void ScreenSession::CreateOffer(bool ice_restart) {
         }
         std::string sdp;
         desc->ToString(&sdp);
-        auto set_obs = webrtc::make_ref_counted<SetLocalAdapter>([this, life, sdp](webrtc::RTCError err) {
+        auto set_obs = webrtc::make_ref_counted<SetLocalAdapter>([this, life, local_obs, sdp](webrtc::RTCError err) {
           std::lock_guard<std::mutex> lk2(life->mu);
           if (!life->alive || closed_.load()) return;
           if (!err.ok()) {
@@ -535,7 +607,7 @@ void ScreenSession::CreateOffer(bool ice_restart) {
         });
         local_pc->SetLocalDescription(std::unique_ptr<webrtc::SessionDescriptionInterface>(desc), set_obs);
       },
-      [this, life](const std::string& err) {
+      [this, life, keep_obs](const std::string& err) {
         std::lock_guard<std::mutex> lk(life->mu);
         if (life->alive && !closed_.load()) Fail("CreateOffer failed: " + err);
       });
@@ -543,10 +615,12 @@ void ScreenSession::CreateOffer(bool ice_restart) {
 }
 
 void ScreenSession::HandleAnswer(const std::string& sdp) {
+  std::shared_ptr<PcObserver> keep_obs;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (closed_.load() || !pc_) return;
+    keep_obs = pc_observer_;
     pc = pc_;
   }
   webrtc::SdpParseError parse_err;
@@ -556,25 +630,27 @@ void ScreenSession::HandleAnswer(const std::string& sdp) {
     return;
   }
   auto life = life_;
-  auto obs = webrtc::make_ref_counted<SetRemoteAdapter>([this, life](webrtc::RTCError err) {
-    std::lock_guard<std::mutex> lk(life->mu);
-    if (!life->alive || closed_.load()) return;
-    if (!err.ok()) {
-      Fail(std::string("SetRemoteDescription failed: ") + err.message());
-      return;
-    }
+  auto obs = webrtc::make_ref_counted<SetRemoteAdapter>([this, life, keep_obs](webrtc::RTCError err) {
+    std::shared_ptr<PcObserver> local_obs = keep_obs;
     webrtc::scoped_refptr<webrtc::PeerConnectionInterface> local_pc;
     std::vector<std::unique_ptr<webrtc::IceCandidate>> queued_remote;
     {
+      std::lock_guard<std::mutex> lk(life->mu);
+      if (!life->alive || closed_.load()) return;
+      if (!err.ok()) {
+        Fail(std::string("SetRemoteDescription failed: ") + err.message());
+        return;
+      }
       std::lock_guard<std::mutex> lock(mu_);
       remote_description_set_ = true;
+      if (pc_observer_) local_obs = pc_observer_;
       local_pc = pc_;
       queued_remote = std::move(pending_remote_ice_);
       pending_remote_ice_.clear();
     }
     if (local_pc) {
       for (auto& ice : queued_remote) {
-        if (ice) local_pc->AddIceCandidate(std::move(ice), [](webrtc::RTCError) {});
+        if (ice) local_pc->AddIceCandidate(std::move(ice), [local_obs](webrtc::RTCError) {});
       }
     }
   });
@@ -589,6 +665,7 @@ void ScreenSession::HandleIce(const json& msg) {
   webrtc::SdpParseError err;
   auto ice = webrtc::IceCandidate::Create(mid, mline, cand, &err);
   if (!ice) return;
+  std::shared_ptr<PcObserver> keep_obs;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -599,26 +676,41 @@ void ScreenSession::HandleIce(const json& msg) {
       }
       return;
     }
+    keep_obs = pc_observer_;
     pc = pc_;
   }
-  pc->AddIceCandidate(std::move(ice), [](webrtc::RTCError) {});
+  pc->AddIceCandidate(std::move(ice), [keep_obs](webrtc::RTCError) {});
 }
 
 void ScreenSession::HandleConfigure(const json& msg) {
   int fallback_screen = 0;
   int fallback_max_w = tuning::kDefaultMaxWidth;
   int fallback_max_fps = tuning::kFullFps;
+  std::optional<int> superseded_req_id;
+  bool was_held = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (closed_.load()) return;
     if (matching_.load()) {
+      if (held_configure_) {
+        int prev_id = held_configure_->value("requestId", 0);
+        int next_id = msg.value("requestId", 0);
+        if (prev_id != 0 && prev_id != next_id) {
+          superseded_req_id = prev_id;
+        }
+      }
       held_configure_ = msg;
-      return;
+      was_held = true;
+    } else {
+      fallback_screen = requested_screen_;
+      fallback_max_w = max_width_;
+      fallback_max_fps = max_fps_;
     }
-    fallback_screen = requested_screen_;
-    fallback_max_w = max_width_;
-    fallback_max_fps = max_fps_;
   }
+  if (superseded_req_id && !closed_.load()) {
+    ipc_->Emit({{"t", "rtc.configure.error"}, {"v", viewer_id_}, {"requestId", *superseded_req_id}, {"message", "屏幕设置已被新请求覆盖"}});
+  }
+  if (was_held) return;
 
   int req_id = msg.value("requestId", 0);
   int next_screen = msg.value("screen", fallback_screen);
@@ -637,20 +729,26 @@ void ScreenSession::HandleConfigure(const json& msg) {
     return;
   }
 
+  // Suspend and release input outside mu_ before changing display/pause state.
+  input_->SetSuspended(true);
+  input_->ReleaseAll();
+
+  webrtc::scoped_refptr<ScreenVideoTrackSource> src;
   webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> tx;
   int next_ceiling = 0;
   int applied_fps = 0;
+  bool needs_restart = false;
   bool should_apply_params = false;
+  CaptureTarget next_target{};
+  DisplayInfo active_disp{};
   json ack;
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (closed_.load() || !source_) return;
-
-    input_->SetSuspended(true);
-    input_->ReleaseAll();
+    src = source_;
 
     const auto [next_pic_w, next_pic_h] = ComputePictureSize(chosen->width, chosen->height, next_max_w);
-    const CaptureTarget next_target = MakeCaptureTarget(*chosen, next_pic_w, next_pic_h);
+    next_target = MakeCaptureTarget(*chosen, next_pic_w, next_pic_h);
     const int next_frame_rate = fixed_fps_.value_or(tuning::FullRate(next_max_fps, chosen->refresh_hz));
 
     requested_screen_ = next_screen;
@@ -666,43 +764,26 @@ void ScreenSession::HandleConfigure(const json& msg) {
                     : nullptr;
     eased_bps_.reset();
     has_prev_stats_ = false;
+    applied_fps = frame_rate_;
 
     if (next_paused) {
       // Do NOT mutate active_capture_target_, active_display_, or input target while paused:
       // the underlying capture worker still belongs to the previously active display until resume.
       paused_.store(true);
-      source_->SetPaused(true);
       awake_.reset();
     } else {
-      const bool needs_restart = !capture_active_ || active_capture_target_ != requested_target_;
+      needs_restart = !capture_active_ || active_capture_target_ != requested_target_;
       if (needs_restart) {
-        // Mark capture paused/inactive before restarting so async callbacks cannot resend
-        // frames or poll cursor coordinates against a stale display while switching.
         paused_.store(true);
         capture_active_ = false;
-        std::string cap_err;
-        if (!source_->StartDisplay(requested_display_, requested_target_.pic_w, requested_target_.pic_h, frame_rate_, &cap_err)) {
-          awake_.reset();
-          ipc_->Emit({{"t", "rtc.configure.error"}, {"v", viewer_id_}, {"requestId", req_id}, {"message", "屏幕捕获失败：" + cap_err}});
-          return;
-        }
-        active_display_ = requested_display_;
-        active_capture_target_ = requested_target_;
-        capture_active_ = true;
       } else {
-        source_->SetTargetFps(frame_rate_);
-        source_->SetPaused(false);
-        source_->ResendLatest();
+        active_disp = active_display_;
+        paused_.store(false);
+        if (!awake_) awake_ = std::make_unique<AwakeGuard>();
+        tx = transceiver_;
+        next_ceiling = CurrentCeilingBps();
+        should_apply_params = true;
       }
-      paused_.store(false);
-      awake_ = std::make_unique<AwakeGuard>();
-      input_->SetDisplay(active_display_);
-      input_->SetGeneration(next_gen);
-      tx = transceiver_;
-      next_ceiling = CurrentCeilingBps();
-      applied_fps = frame_rate_;
-      should_apply_params = true;
-      input_->SetSuspended(false);
     }
 
     ack = {
@@ -718,6 +799,56 @@ void ScreenSession::HandleConfigure(const json& msg) {
     if (next_gen) ack["generation"] = *next_gen;
   }
 
+  if (next_paused) {
+    src->SetPaused(true);
+    if (!closed_.load()) ipc_->Emit(ack);
+    return;
+  }
+
+  if (needs_restart) {
+    // Restart capture outside mu_ so WorkerLoop::join() never deadlocks against callbacks taking mu_.
+    std::string cap_err;
+    if (!src->StartDisplay(*chosen, next_target.pic_w, next_target.pic_h, applied_fps, &cap_err)) {
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        awake_.reset();
+      }
+      if (!closed_.load()) {
+        ipc_->Emit({{"t", "rtc.configure.error"}, {"v", viewer_id_}, {"requestId", req_id}, {"message", "屏幕捕获失败：" + cap_err}});
+      }
+      return;
+    }
+    bool was_closed = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      was_closed = closed_.load();
+      if (!was_closed) {
+        active_display_ = *chosen;
+        active_capture_target_ = next_target;
+        capture_active_ = true;
+        paused_.store(false);
+        if (!awake_) awake_ = std::make_unique<AwakeGuard>();
+        active_disp = active_display_;
+        tx = transceiver_;
+        next_ceiling = CurrentCeilingBps();
+        applied_fps = frame_rate_;
+        should_apply_params = true;
+      }
+    }
+    if (was_closed) {
+      src->Stop();
+      return;
+    }
+  } else {
+    src->SetTargetFps(applied_fps);
+    src->SetPaused(false);
+    src->ResendLatest();
+  }
+
+  input_->SetDisplay(active_disp);
+  input_->SetGeneration(next_gen);
+  input_->SetSuspended(false);
+
   // Apply RTP sender parameters outside `mu_` to prevent ABBA deadlock with libwebrtc signaling
   // callbacks (`OnStats`) that acquire `mu_` on the signaling thread.
   if (should_apply_params && tx && !closed_.load()) {
@@ -729,9 +860,12 @@ void ScreenSession::HandleConfigure(const json& msg) {
 }
 
 void ScreenSession::SetAudio(bool enabled) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> alock(audio_mu_);
   if (closed_.load()) return;
-  audio_enabled_ = enabled;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    audio_enabled_ = enabled;
+  }
   if (enabled) {
     if (!audio_) {
       audio_ = std::make_unique<AudioCapturer>(
@@ -790,18 +924,22 @@ void ScreenSession::OnConnectionState(webrtc::PeerConnectionInterface::PeerConne
   connected_.store(is_conn);
   if (is_conn) {
     ever_connected_.store(true);
+    std::shared_ptr<PcObserver> keep_obs;
     webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;
+    webrtc::scoped_refptr<ScreenVideoTrackSource> src;
     {
       std::lock_guard<std::mutex> lock(mu_);
+      keep_obs = pc_observer_;
       pc = pc_;
+      src = source_;
     }
     // Immediately inspect the nominated candidate pair for path logging and relayed_ ceiling
     // ONLY (probe_only = true NEVER feeds LanFloor::Judge!).
     if (pc) {
-      auto cb = webrtc::make_ref_counted<StatsCallback>(this, life_, /*probe_only=*/true);
+      auto cb = webrtc::make_ref_counted<StatsCallback>(this, life_, keep_obs, /*probe_only=*/true);
       pc->GetStats(cb.get());
     }
-    if (source_ && !paused_.load() && !matching_.load()) source_->ResendLatest();
+    if (src && !paused_.load() && !matching_.load()) src->ResendLatest();
   }
   ipc_->Emit({{"t", "rtc.state"}, {"v", viewer_id_}, {"connection", ConnectionStateString(state)}});
 }
@@ -928,37 +1066,55 @@ void ScreenSession::OnStats(const webrtc::scoped_refptr<const webrtc::RTCStatsRe
     break;
   }
 
-  std::lock_guard<std::mutex> lock(mu_);
-  if (closed_.load() || !pc_) return;
+  std::string path_log;
+  std::optional<bool> emit_relayed;
+  bool apply_path_params = false;
+  webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> path_tx;
+  int path_ceiling = 0;
+  int path_fps = 0;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (closed_.load() || !pc_) return;
 
-  if (!probe_only && has_video_out) {
-    if (has_prev_stats_) {
-      bitrate_kbps = static_cast<double>(bytes - prev_bytes_sent_) * 8.0 / 1000.0;
-      encoded_fps = static_cast<double>(frames - prev_frames_encoded_);
-      uint64_t dp = pkts > prev_packets_sent_ ? (pkts - prev_packets_sent_) : 0;
-      if (dp > 0) send_delay_ms = ((delay - prev_send_delay_) / static_cast<double>(dp)) * 1000.0;
-      (void)enc_time;
+    if (!probe_only && has_video_out) {
+      if (has_prev_stats_) {
+        bitrate_kbps = static_cast<double>(bytes - prev_bytes_sent_) * 8.0 / 1000.0;
+        encoded_fps = static_cast<double>(frames - prev_frames_encoded_);
+        uint64_t dp = pkts > prev_packets_sent_ ? (pkts - prev_packets_sent_) : 0;
+        if (dp > 0) send_delay_ms = ((delay - prev_send_delay_) / static_cast<double>(dp)) * 1000.0;
+        (void)enc_time;
+      }
+      prev_bytes_sent_ = bytes;
+      prev_frames_encoded_ = frames;
+      prev_encode_time_ = enc_time;
+      prev_send_delay_ = delay;
+      prev_packets_sent_ = pkts;
+      has_prev_stats_ = true;
     }
-    prev_bytes_sent_ = bytes;
-    prev_frames_encoded_ = frames;
-    prev_encode_time_ = enc_time;
-    prev_send_delay_ = delay;
-    prev_packets_sent_ = pkts;
-    has_prev_stats_ = true;
+
+    // Report path change (LAN / direct / TURN relay).
+    if (local_ep && remote_ep) {
+      std::string desc = LanFloor::Describe(*local_ep, *remote_ep);
+      if (desc != last_path_desc_) {
+        last_path_desc_ = desc;
+        path_log = "video path: " + desc;
+      }
+      if (is_relayed != relayed_) {
+        relayed_ = is_relayed;
+        emit_relayed = relayed_;
+        apply_path_params = true;
+        path_tx = transceiver_;
+        path_ceiling = CurrentCeilingBps();
+        path_fps = frame_rate_;
+      }
+    }
   }
-
-  // Report path change (LAN / direct / TURN relay).
-  if (local_ep && remote_ep) {
-    std::string desc = LanFloor::Describe(*local_ep, *remote_ep);
-    if (desc != last_path_desc_) {
-      last_path_desc_ = desc;
-      ipc_->Log("video path: " + desc);
-    }
-    if (is_relayed != relayed_) {
-      relayed_ = is_relayed;
-      ipc_->Emit({{"t", "rtc.path"}, {"v", viewer_id_}, {"relayed", relayed_}});
-      ApplySenderParameters();
-    }
+  if (!path_log.empty()) ipc_->Log(path_log);
+  if (emit_relayed.has_value()) {
+    ipc_->Emit({{"t", "rtc.path"}, {"v", viewer_id_}, {"relayed", *emit_relayed}});
+  }
+  if (apply_path_params && path_tx && !closed_.load()) {
+    ApplySenderParametersTo(path_tx, path_ceiling, path_fps);
   }
 
   // Probe-only stats (from OnConnectionState) MUST stop after path/relayed detection:
@@ -966,70 +1122,107 @@ void ScreenSession::OnStats(const webrtc::scoped_refptr<const webrtc::RTCStatsRe
   // by sub-second probes.
   if (probe_only) return;
 
-  // Clear one-second ease cap after frame-rate ramp-up.
-  if (eased_bps_.has_value()) {
-    eased_bps_.reset();
-    ApplySenderParameters();
-  }
+  std::shared_ptr<PcObserver> keep_obs;
+  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;
+  webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> tx;
+  webrtc::scoped_refptr<ScreenVideoTrackSource> src;
+  std::optional<int> new_min_bitrate_bps;
+  std::optional<int> new_source_fps;
+  bool should_apply_params = false;
+  int applied_ceiling = 0;
+  int applied_fps = 0;
+  std::vector<std::string> logs;
+  json stats;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (closed_.load() || !pc_ || !source_) return;
+    keep_obs = pc_observer_;
+    pc = pc_;
+    tx = transceiver_;
+    src = source_;
 
-  // Judge Wi-Fi-safe LAN floor (8 Mbps floor, 4s window, 30s recalm, max 2 lifts; never slam
-  // start_bitrate_bps so GCC ramps cleanly up to ceiling without blowing up home Wi-Fi AP buffers).
-  if (connected_.load() && !paused_.load()) {
-    const int ceiling = CurrentCeilingBps();
-    LanFloor::Second lf_sec{local_ep, remote_ep, rtt_ms, fraction_lost, send_delay_ms};
-    auto action = lan_floor_.Judge(lf_sec, ceiling);
-    if (action.kind == LanFloor::ActionKind::kApply) {
-      webrtc::BitrateSettings bwe;
-      bwe.min_bitrate_bps = action.floor_bps;
-      pc_->SetBitrate(bwe);
-      ipc_->Log("LAN bitrate floor applied: " + std::to_string(action.floor_bps / 1000) + " kbps");
-    } else if (action.kind == LanFloor::ActionKind::kLift) {
-      webrtc::BitrateSettings bwe;
-      bwe.min_bitrate_bps = 0;
-      pc_->SetBitrate(bwe);
-      ipc_->Log("LAN bitrate floor lifted: " + action.reason);
+    // Clear one-second ease cap after frame-rate ramp-up.
+    if (eased_bps_.has_value()) {
+      eased_bps_.reset();
+      should_apply_params = true;
     }
 
-    // Judge adaptive frame rate (120 -> 60 -> 30 fps without tearing down encoder).
-    if (fps_ctrl_) {
-      double captured = static_cast<double>(source_->ConsumeCapturedFrames());
-      const int active_w = capture_active_ ? active_capture_target_.pic_w : pic_w_;
-      const int active_h = capture_active_ ? active_capture_target_.pic_h : pic_h_;
-      if (sent_w > 0 && sent_h > 0 && active_w > 0 && active_h > 0) {
-        sent_share = static_cast<double>(sent_w * sent_h) / static_cast<double>(active_w * active_h);
+    // Judge Wi-Fi-safe LAN floor (8 Mbps floor, 4s window, 30s recalm, max 2 lifts; never slam
+    // start_bitrate_bps so GCC ramps cleanly up to ceiling without blowing up home Wi-Fi AP buffers).
+    if (connected_.load() && !paused_.load()) {
+      const int ceiling = CurrentCeilingBps();
+      LanFloor::Second lf_sec{local_ep, remote_ep, rtt_ms, fraction_lost, send_delay_ms};
+      auto action = lan_floor_.Judge(lf_sec, ceiling);
+      if (action.kind == LanFloor::ActionKind::kApply) {
+        new_min_bitrate_bps = action.floor_bps;
+        logs.push_back("LAN bitrate floor applied: " + std::to_string(action.floor_bps / 1000) + " kbps");
+      } else if (action.kind == LanFloor::ActionKind::kLift) {
+        new_min_bitrate_bps = 0;
+        logs.push_back("LAN bitrate floor lifted: " + action.reason);
       }
-      FrameRateController::Second fr_sec{captured, encoded_fps, sent_share, limitation, avail_bps, send_delay_ms};
-      auto verdict = fps_ctrl_->Judge(fr_sec);
-      if (verdict.kind == FrameRateController::VerdictKind::kDown ||
-          verdict.kind == FrameRateController::VerdictKind::kUp) {
-        ipc_->Log("frame rate " + std::to_string(frame_rate_) + " -> " +
-                  std::to_string(verdict.next_rate) + ": " + verdict.reason);
-        if (verdict.kind == FrameRateController::VerdictKind::kUp) {
-          eased_bps_ = std::max(static_cast<int>(bitrate_kbps * 1000.0 * tuning::kFrameRateEase),
-                                tuning::kFrameRateEaseFloorBps);
-        } else {
-          eased_bps_.reset();
+
+      // Judge adaptive frame rate (120 -> 60 -> 30 fps without tearing down encoder).
+      if (fps_ctrl_) {
+        double captured = static_cast<double>(src->ConsumeCapturedFrames());
+        const int active_w = capture_active_ ? active_capture_target_.pic_w : pic_w_;
+        const int active_h = capture_active_ ? active_capture_target_.pic_h : pic_h_;
+        if (sent_w > 0 && sent_h > 0 && active_w > 0 && active_h > 0) {
+          sent_share = static_cast<double>(sent_w * sent_h) / static_cast<double>(active_w * active_h);
         }
-        frame_rate_ = verdict.next_rate;
-        source_->SetTargetFps(frame_rate_);
-        ApplySenderParameters();
+        FrameRateController::Second fr_sec{captured, encoded_fps, sent_share, limitation, avail_bps, send_delay_ms};
+        auto verdict = fps_ctrl_->Judge(fr_sec);
+        if (verdict.kind == FrameRateController::VerdictKind::kDown ||
+            verdict.kind == FrameRateController::VerdictKind::kUp) {
+          logs.push_back("frame rate " + std::to_string(frame_rate_) + " -> " +
+                         std::to_string(verdict.next_rate) + ": " + verdict.reason);
+          if (verdict.kind == FrameRateController::VerdictKind::kUp) {
+            eased_bps_ = std::max(static_cast<int>(bitrate_kbps * 1000.0 * tuning::kFrameRateEase),
+                                  tuning::kFrameRateEaseFloorBps);
+          } else {
+            eased_bps_.reset();
+          }
+          frame_rate_ = verdict.next_rate;
+          new_source_fps = frame_rate_;
+          should_apply_params = true;
+        }
       }
     }
+
+    applied_ceiling = CurrentCeilingBps();
+    applied_fps = frame_rate_;
+
+    stats = {
+        {"t", "rtc.stats"},
+        {"v", viewer_id_},
+        {"width", sent_w > 0 ? sent_w : (capture_active_ ? active_capture_target_.pic_w : pic_w_)},
+        {"height", sent_h > 0 ? sent_h : (capture_active_ ? active_capture_target_.pic_h : pic_h_)},
+        {"fps", encoded_fps.value_or(0.0)},
+        {"bitrateKbps", bitrate_kbps},
+        {"encoder", encoder_impl},
+        {"backend", src->active_backend()},
+    };
+    if (rtt_ms) stats["rttMs"] = *rtt_ms;
+    if (send_delay_ms) stats["sendDelayMs"] = *send_delay_ms;
   }
 
-  json stats = {
-      {"t", "rtc.stats"},
-      {"v", viewer_id_},
-      {"width", sent_w > 0 ? sent_w : (capture_active_ ? active_capture_target_.pic_w : pic_w_)},
-      {"height", sent_h > 0 ? sent_h : (capture_active_ ? active_capture_target_.pic_h : pic_h_)},
-      {"fps", encoded_fps.value_or(0.0)},
-      {"bitrateKbps", bitrate_kbps},
-      {"encoder", encoder_impl},
-      {"backend", source_->active_backend()},
-  };
-  if (rtt_ms) stats["rttMs"] = *rtt_ms;
-  if (send_delay_ms) stats["sendDelayMs"] = *send_delay_ms;
-  ipc_->Emit(stats);
+  // Execute blocking WebRTC/source operations strictly outside mu_.
+  if (new_min_bitrate_bps.has_value() && pc && !closed_.load()) {
+    webrtc::BitrateSettings bwe;
+    bwe.min_bitrate_bps = *new_min_bitrate_bps;
+    pc->SetBitrate(bwe);
+  }
+  if (new_source_fps.has_value() && src && !closed_.load()) {
+    src->SetTargetFps(*new_source_fps);
+  }
+  if (should_apply_params && tx && !closed_.load()) {
+    ApplySenderParametersTo(tx, applied_ceiling, applied_fps);
+  }
+  for (const auto& m : logs) {
+    ipc_->Log(m);
+  }
+  if (!closed_.load()) {
+    ipc_->Emit(stats);
+  }
 }
 
 void ScreenSession::MonitorLoop() {
@@ -1053,15 +1246,17 @@ void ScreenSession::MonitorLoop() {
 
     if (now - last_stats_ms >= 1000) {
       last_stats_ms = now;
+      std::shared_ptr<PcObserver> keep_obs;
       webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;
       int64_t sent_ms = 0;
       {
         std::lock_guard<std::mutex> lock(mu_);
+        keep_obs = pc_observer_;
         pc = pc_;
         sent_ms = offer_sent_ms_;
       }
       if (pc && connected_.load()) {
-        auto cb = webrtc::make_ref_counted<StatsCallback>(this, life_);
+        auto cb = webrtc::make_ref_counted<StatsCallback>(this, life_, keep_obs);
         pc->GetStats(cb.get());
       } else if (pc && !ever_connected_.load() && sent_ms > 0 &&
                  (now - sent_ms) >= tuning::kIceRestartAfterSeconds * 1000 &&
@@ -1098,26 +1293,26 @@ void ScreenSession::Close() {
   if (monitor_.joinable() && monitor_.get_id() != std::this_thread::get_id()) {
     monitor_.join();
   }
-  std::unique_ptr<AudioCapturer> audio;
   {
-    std::lock_guard<std::mutex> lock(mu_);
-    audio = std::move(audio_);
-  }
-  if (audio) {
-    audio->Stop();
-    audio.reset();
+    std::lock_guard<std::mutex> alock(audio_mu_);
+    if (audio_) {
+      audio_->Stop();
+      audio_.reset();
+    }
   }
   if (input_) {
     input_->ReleaseAll();
   }
-  if (source_) {
-    source_->Stop();
-  }
 
+  std::shared_ptr<PcObserver> keep_obs;
   std::vector<webrtc::scoped_refptr<webrtc::DataChannelInterface>> channels;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;
+  webrtc::scoped_refptr<ScreenVideoTrackSource> src;
   {
     std::lock_guard<std::mutex> lock(mu_);
+    keep_obs = pc_observer_;
+    src = std::move(source_);
+    source_ = nullptr;
     channels = std::move(channels_);
     channels_.clear();
     ch_cursor_ = nullptr;
@@ -1131,6 +1326,10 @@ void ScreenSession::Close() {
     remote_description_set_ = false;
     pending_local_ice_.clear();
     pending_remote_ice_.clear();
+  }
+  if (src) {
+    src->Stop();
+    src = nullptr;
   }
   for (auto& ch : channels) {
     if (ch) {
@@ -1150,7 +1349,7 @@ void ScreenSession::Close() {
   }
   dc_observers_.clear();
   pc_observer_.reset();
-  source_ = nullptr;
+  keep_obs.reset();
   awake_.reset();
   if (vdd_) {
     vdd_->EndMatch();

@@ -6,7 +6,8 @@ import { dirname, join, sep } from 'node:path';
 import { resolveElectronTarget } from '../scripts/electron.mjs';
 import { resolveWebRtcSdk } from '../scripts/webrtc-sdk.mjs';
 import { resolveVddRelease } from '../scripts/vdd-runtime.mjs';
-import { parseShasums, resolveNodeBinarySpec, resolveWindowsArch, windowsArtifactNames } from '../scripts/package.mjs';
+import { parseShasums, resolveNativeBinaryPath, resolveNodeBinarySpec, resolveWindowsArch, windowsArtifactNames } from '../scripts/package.mjs';
+import { resolveInstallerTarget } from '../scripts/installer.mjs';
 import { pruneRuntime } from '../scripts/prune-runtime.mjs';
 
 test('resolveWindowsArch defaults cleanly to x64 and supports x64/arm64 overrides', () => {
@@ -100,4 +101,38 @@ test('pruneRuntime for arm64 retains win32-arm64 node-pty and sharp modules whil
     assert.ok(realpathSync(root).startsWith(scratch + sep + 'linkshell-arm64-runtime-test-'));
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('resolveNativeBinaryPath and resolveInstallerTarget select arch-matched binaries and compiler platform', () => {
+  const existing = new Set([
+    join('/build', 'LinkShell.Screen.exe'),
+    join('/build', 'LinkShell.Screen-arm64.exe'),
+    join('/build', 'LinkShell.Media.exe'),
+    join('/build', 'LinkShell.Media-arm64.exe'),
+  ]);
+  const exists = (p) => existing.has(p);
+
+  assert.equal(resolveNativeBinaryPath('/build', 'LinkShell.Screen', 'x64', exists), join('/build', 'LinkShell.Screen.exe'));
+  assert.equal(resolveNativeBinaryPath('/build', 'LinkShell.Screen', 'arm64', exists), join('/build', 'LinkShell.Screen-arm64.exe'));
+  assert.equal(resolveNativeBinaryPath('/build', 'LinkShell.Media', 'arm64', exists), join('/build', 'LinkShell.Media-arm64.exe'));
+  assert.equal(resolveNativeBinaryPath('/build', 'LinkShell.Viewer', 'arm64', exists), join('/build', 'LinkShell.Viewer.exe'));
+
+  const x64Target = resolveInstallerTarget({ arch: 'x64', winDir: 'C:\\Windows', pathExists: () => false });
+  assert.equal(x64Target.platform, 'x64');
+  assert.equal(x64Target.fallbackPlatform, null);
+  assert.match(x64Target.frameworkDir, /Framework64[\\/]v4\.0\.30319$/);
+
+  const arm64Native = resolveInstallerTarget({
+    arch: 'arm64',
+    winDir: 'C:\\Windows',
+    pathExists: (p) => /FrameworkArm64[\\/]v4\.0\.30319[\\/]csc\.exe$/.test(p),
+  });
+  assert.equal(arm64Native.platform, 'arm64');
+  assert.equal(arm64Native.fallbackPlatform, 'anycpu');
+  assert.match(arm64Native.frameworkDir, /FrameworkArm64[\\/]v4\.0\.30319$/);
+
+  const arm64Cross = resolveInstallerTarget({ arch: 'arm64', winDir: 'C:\\Windows', pathExists: () => false });
+  assert.equal(arm64Cross.platform, 'arm64');
+  assert.equal(arm64Cross.fallbackPlatform, 'anycpu');
+  assert.match(arm64Cross.frameworkDir, /Framework64[\\/]v4\.0\.30319$/);
 });

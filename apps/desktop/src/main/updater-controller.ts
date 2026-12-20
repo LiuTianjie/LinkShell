@@ -177,8 +177,8 @@ export class UpdaterController {
     const native = this.deps.getNative();
     if (!native || !runtime.standalone) return;
     const prepare = macUpdatePreparation({
+      confirm: () => this.deps.flushOrConfirm(t("flush.install")),
       prepare: async (options) => {
-        await this.deps.flush().catch(() => undefined);
         await this.deps.prepareLocalMediaShutdown().catch(() => undefined);
         this.deps.rememberBounds();
         await settings.save();
@@ -190,6 +190,13 @@ export class UpdaterController {
       },
       recover: () => this.deps.runHostAction("recover-update"),
       resume: () => { this.relaunching = true; this.deps.getNative()?.updaterPrepared(); },
+      cancelled: () => {
+        const message = t("mac.postponed");
+        this.recordMacEvent("message", {}, message);
+        this.recordMacEvent("finished", {}, undefined);
+        this.deps.send("linkshell-desktop-update", { name: "message", message });
+        this.deps.send("linkshell-desktop-update", { name: "finished" });
+      },
       text: {
         paused: (why) => t("mac.paused", { message: why }),
         recover: (why) => t("mac.recoverSentence", { message: why }),

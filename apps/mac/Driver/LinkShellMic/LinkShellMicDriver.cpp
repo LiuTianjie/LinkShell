@@ -168,7 +168,9 @@ OSStatus WriteArray(UInt32 inDataSize, UInt32* outDataSize, void* outData, const
 
 OSStatus WriteCFString(UInt32 inDataSize, UInt32* outDataSize, void* outData, const char* utf8) {
   if (inDataSize < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
-  *reinterpret_cast<CFStringRef*>(outData) = MakeCFString(utf8);
+  CFStringRef str = MakeCFString(utf8);
+  if (!str) return kAudioHardwareUnspecifiedError;
+  std::memcpy(outData, &str, sizeof(CFStringRef));
   *outDataSize = sizeof(CFStringRef);
   return kAudioHardwareNoError;
 }
@@ -690,11 +692,15 @@ OSStatus LinkShell_GetPropertyData(
       case kAudioPlugInPropertyTranslateUIDToBox: {
         AudioObjectID found = kAudioObjectUnknown;
         if (inQualifierDataSize >= sizeof(CFStringRef) && inQualifierData) {
-          CFStringRef uid = *reinterpret_cast<const CFStringRef*>(inQualifierData);
-          if (uid) {
+          CFTypeRef rawUid = nullptr;
+          std::memcpy(&rawUid, inQualifierData, sizeof(CFTypeRef));
+          if (rawUid && CFGetTypeID(rawUid) == CFStringGetTypeID()) {
+            CFStringRef uid = static_cast<CFStringRef>(rawUid);
             CFStringRef boxUid = MakeCFString(kBoxUID);
-            if (CFStringCompare(uid, boxUid, 0) == kCFCompareEqualTo) found = kObjectID_Box;
-            CFRelease(boxUid);
+            if (boxUid) {
+              if (CFStringCompare(uid, boxUid, 0) == kCFCompareEqualTo) found = kObjectID_Box;
+              CFRelease(boxUid);
+            }
           }
         }
         return WriteValue<AudioObjectID>(inDataSize, outDataSize, outData, found);
@@ -702,17 +708,19 @@ OSStatus LinkShell_GetPropertyData(
       case kAudioPlugInPropertyTranslateUIDToDevice: {
         AudioObjectID found = kAudioObjectUnknown;
         if (inQualifierDataSize >= sizeof(CFStringRef) && inQualifierData) {
-          CFStringRef uid = *reinterpret_cast<const CFStringRef*>(inQualifierData);
-          if (uid) {
+          CFTypeRef rawUid = nullptr;
+          std::memcpy(&rawUid, inQualifierData, sizeof(CFTypeRef));
+          if (rawUid && CFGetTypeID(rawUid) == CFStringGetTypeID()) {
+            CFStringRef uid = static_cast<CFStringRef>(rawUid);
             CFStringRef inUid = MakeCFString(kInputDeviceUID);
             CFStringRef fdUid = MakeCFString(kFeederDeviceUID);
-            if (CFStringCompare(uid, inUid, 0) == kCFCompareEqualTo) {
+            if (inUid && CFStringCompare(uid, inUid, 0) == kCFCompareEqualTo) {
               found = kObjectID_InputDevice;
-            } else if (CFStringCompare(uid, fdUid, 0) == kCFCompareEqualTo) {
+            } else if (fdUid && CFStringCompare(uid, fdUid, 0) == kCFCompareEqualTo) {
               found = kObjectID_FeederDevice;
             }
-            CFRelease(inUid);
-            CFRelease(fdUid);
+            if (inUid) CFRelease(inUid);
+            if (fdUid) CFRelease(fdUid);
           }
         }
         return WriteValue<AudioObjectID>(inDataSize, outDataSize, outData, found);
@@ -726,7 +734,9 @@ OSStatus LinkShell_GetPropertyData(
       }
       case kLinkShellMicPropTelemetry: {
         if (inDataSize < sizeof(CFDictionaryRef)) return kAudioHardwareBadPropertySizeError;
-        *reinterpret_cast<CFDictionaryRef*>(outData) = CreateTelemetryDictionary();
+        CFDictionaryRef dict = CreateTelemetryDictionary();
+        if (!dict) return kAudioHardwareUnspecifiedError;
+        std::memcpy(outData, &dict, sizeof(CFDictionaryRef));
         *outDataSize = sizeof(CFDictionaryRef);
         return kAudioHardwareNoError;
       }
@@ -917,7 +927,9 @@ OSStatus LinkShell_GetPropertyData(
       case kLinkShellMicPropTelemetry: {
         if (!isInput) return kAudioHardwareUnknownPropertyError;
         if (inDataSize < sizeof(CFDictionaryRef)) return kAudioHardwareBadPropertySizeError;
-        *reinterpret_cast<CFDictionaryRef*>(outData) = CreateTelemetryDictionary();
+        CFDictionaryRef dict = CreateTelemetryDictionary();
+        if (!dict) return kAudioHardwareUnspecifiedError;
+        std::memcpy(outData, &dict, sizeof(CFDictionaryRef));
         *outDataSize = sizeof(CFDictionaryRef);
         return kAudioHardwareNoError;
       }
@@ -1206,7 +1218,9 @@ OSStatus LinkShell_DoIOOperation(
 
   if (inDeviceObjectID == kObjectID_FeederDevice &&
       inOperationID == kAudioServerPlugInIOOperationWriteMix) {
-    gState.ring.Write(reinterpret_cast<const float*>(ioMainBuffer), inIOBufferFrameSize);
+    if (gState.input_io_count.load(std::memory_order_acquire) > 0) {
+      gState.ring.Write(reinterpret_cast<const float*>(ioMainBuffer), inIOBufferFrameSize);
+    }
     return kAudioHardwareNoError;
   }
 

@@ -137,7 +137,8 @@ bool ScreenVideoTrackSource::StartWindow(
 void ScreenVideoTrackSource::Stop() {
   running_.store(false);
   // Join worker before tearing down WGC so WorkerLoop never races on wgc_.
-  if (worker_.joinable()) worker_.join();
+  // Guard against self-join if a stop callback runs on the worker thread.
+  if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) worker_.join();
   if (wgc_) {
     wgc_->Stop();
     wgc_.reset();
@@ -340,7 +341,22 @@ void ScreenVideoTrackSource::WorkerLoop() {
         auto buf = d3d_->UploadBgraToFrame(cpu_bgra.data(), sw, sh, sw * 4, dst_w, dst_h, layout);
         if (buf) EmitFrame(std::move(buf), true);
       } else {
+        gdi_secure.CloseSecurePipe();
         using_secure = false;
+        // Pipe EOF normally happens right as UAC/Lock Screen returns to the Default desktop;
+        // reset capture retry state here so DXGI/WGC re-initialize cleanly instead of staying exhausted.
+        dxgi_exhausted = false;
+        dxgi_consecutive_losses = 0;
+        wgc_attempted = false;
+        wgc_gdi_assist = false;
+        dxgi_bootstrapped_static = false;
+        if (IsDefaultDesktopActive()) {
+          if (auto refreshed = FindDisplay(display.screen)) {
+            display = *refreshed;
+            std::lock_guard<std::mutex> lock(state_mu_);
+            display_ = display;
+          }
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
       }
       continue;
@@ -524,23 +540,39 @@ void ScreenVideoTrackSource::WorkerLoop() {
       } else {
         dxgi.Close();
         using_dxgi = false;
-        dxgi_consecutive_losses += 1;
-        // Mode switches, ScreenMatch, display wake, or DWM resets cause transient DXGI_ERROR_ACCESS_LOST;
-        // re-open DXGI DD instead of permanently degrading to slow CPU GDI!
-        if (dxgi_consecutive_losses <= 4) {
+        const bool device_lost = (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+                                  (d3d_ && d3d_->IsDeviceRemoved()));
+        if (device_lost) {
+          dxgi_exhausted = true;
+          wgc_attempted = true;
           if (log_) {
-            log_("DXGI duplication interrupted (" + std::to_string(hr) + "); re-acquiring GPU duplication (" +
-                 std::to_string(dxgi_consecutive_losses) + "/4)");
+            log_("DXGI device lost/TDR (" + std::to_string(hr) + "); falling back to GDI capture");
           }
-          std::this_thread::sleep_for(std::chrono::milliseconds(80));
+          std::this_thread::sleep_for(std::chrono::milliseconds(200));
           if (auto refreshed = FindDisplay(display.screen)) {
             display = *refreshed;
             std::lock_guard<std::mutex> lock(state_mu_);
             display_ = display;
           }
         } else {
-          dxgi_exhausted = true;
-          if (log_) log_("DXGI duplication failed repeatedly (" + std::to_string(hr) + "); trying WGC/GDI fallback");
+          dxgi_consecutive_losses += 1;
+          // Mode switches, ScreenMatch, display wake, or DWM resets cause transient DXGI_ERROR_ACCESS_LOST;
+          // re-open DXGI DD instead of permanently degrading to slow CPU GDI!
+          if (dxgi_consecutive_losses <= 4) {
+            if (log_) {
+              log_("DXGI duplication interrupted (" + std::to_string(hr) + "); re-acquiring GPU duplication (" +
+                   std::to_string(dxgi_consecutive_losses) + "/4)");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            if (auto refreshed = FindDisplay(display.screen)) {
+              display = *refreshed;
+              std::lock_guard<std::mutex> lock(state_mu_);
+              display_ = display;
+            }
+          } else {
+            dxgi_exhausted = true;
+            if (log_) log_("DXGI duplication failed repeatedly (" + std::to_string(hr) + "); trying WGC/GDI fallback");
+          }
         }
       }
     } else if (using_gdi) {

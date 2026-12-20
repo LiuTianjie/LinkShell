@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.annotation.RequiresApi
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.concurrent.Executors
 
@@ -138,6 +139,8 @@ internal class LanDiscoveryAndroid(
       return hosts.values.toList()
     }
   }
+
+  fun isActive(): Boolean = isRunning()
 
   private fun isRunning(): Boolean = synchronized(lock) { running }
 
@@ -321,11 +324,40 @@ internal class LanDiscoveryAndroid(
     }
   }
 
+  private fun isFakeIpV4(addr: Inet4Address): Boolean {
+    val b = addr.address
+    if (b.size != 4) return false
+    val b0 = b[0].toInt() and 0xFF
+    val b1 = b[1].toInt() and 0xFF
+    // RFC 2544 benchmark / Clash / Surge / Mihomo TUN Fake-IP range: 198.18.0.0/15
+    return b0 == 198 && (b1 == 18 || b1 == 19)
+  }
+
+  private fun isUsableIpv4(addr: InetAddress): Boolean {
+    if (addr !is Inet4Address) return false
+    if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isAnyLocalAddress || addr.isMulticastAddress) {
+      return false
+    }
+    return !isFakeIpV4(addr)
+  }
+
+  private fun isUsableIpv6(addr: InetAddress): Boolean {
+    if (addr !is Inet6Address) return false
+    if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isAnyLocalAddress || addr.isMulticastAddress) {
+      return false
+    }
+    val b = addr.address
+    if (b.size != 16) return false
+    val b0 = b[0].toInt() and 0xFF
+    // Reject IPv6 ULA (fc00::/7, e.g. virtual TUN / Tailscale / container networks).
+    if ((b0 and 0xFE) == 0xFC) return false
+    return true
+  }
+
   private fun selectHostAddress(addresses: List<InetAddress>): String? {
     if (addresses.isEmpty()) return null
-    val ipv4 = addresses.firstOrNull { it is Inet4Address && !it.isLoopbackAddress && !it.isLinkLocalAddress }
-      ?: addresses.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
-    val chosen = ipv4 ?: addresses.firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress } ?: addresses.firstOrNull()
+    val chosen = addresses.firstOrNull { isUsableIpv4(it) }
+      ?: addresses.firstOrNull { isUsableIpv6(it) }
     return chosen?.hostAddress?.substringBefore('%')?.takeIf { it.isNotEmpty() }
   }
 

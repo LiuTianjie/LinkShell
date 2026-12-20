@@ -46,6 +46,7 @@ final class FusionRemoteSession: @unchecked Sendable {
     let local: CGRect
     let resize: Bool
     let mirrorIndex: Int
+    let candidatePids: [pid_t]
   }
 
   struct WindowStream {

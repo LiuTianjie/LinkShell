@@ -19,7 +19,7 @@ import { badgeCount } from "./notify.js";
 import { isOpenPathApp, openPathPlan } from "./open-path.js";
 import { desktopOriginMode, WORKSPACE_SCHEME, WorkspacePolicy } from "./policy.js";
 import { normalizePreviewSubPath, RemotePortProxyManager, validatePreviewPort } from "./remote-port-proxy.js";
-import { launchOptions, Runtime } from "./runtime.js";
+import { installCliSymlink, launchOptions, resolveScopedUserData, Runtime } from "./runtime.js";
 import { SettingsStore } from "./settings-store.js";
 import { TrayMenuController } from "./tray-menu.js";
 import { UpdaterController } from "./updater-controller.js";
@@ -169,6 +169,11 @@ app.commandLine.appendSwitch("disable-features", "WebRtcHideLocalIpsWithMdns");
 app.commandLine.appendSwitch("webrtc-max-cpu-consumption-percentage", "100");
 const forcedLanguage = ({ zh: "zh-CN", en: "en-US", ja: "ja" } as Record<string, string>)[process.env.LINKSHELL_LOCALE ?? ""];
 if (forcedLanguage) app.commandLine.appendSwitch("lang", forcedLanguage);
+
+const scopedUserData = resolveScopedUserData(app.getPath("userData"), runtime, process.argv, process.env);
+if (scopedUserData !== app.getPath("userData")) {
+  app.setPath("userData", scopedUserData);
+}
 
 if (!app.requestSingleInstanceLock({ scope: runtime.scope })) {
   app.exit(0); // A losing launcher must never run the primary's service shutdown.
@@ -659,8 +664,8 @@ function guard(web: WebContents) {
   web.on("will-frame-navigate", (details) => {
     if (!details.isMainFrame && !server.policy?.allowsSubframe(details.url)) details.preventDefault();
   });
-  web.on("will-redirect", (event, url) => {
-    if (!server.policy?.isTrusted(url) && !server.policy?.isPreview(url)) event.preventDefault();
+  web.on("will-redirect", (details) => {
+    if (!server.policy?.allowsRedirect(details.url, details.isMainFrame)) details.preventDefault();
   });
   web.session.setPermissionRequestHandler((_contents, permission, callback, details) => {
     const trusted = server.policy?.isTrusted(details.requestingUrl) ?? false;
@@ -948,6 +953,9 @@ ipcMain.on("linkshell:message", (event, body: unknown) => {
       trayMenu.updateTray();
       return;
     }
+    case "hostMode":
+      syncHostModeFromSnapshot({ hostMode: message.value });
+      return;
     case "closeWindow": window.close(); return;
     case "focusWindow": cameBack(undefined); return;
     case "notify": trayMenu.notify(message); return;
@@ -1195,7 +1203,7 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
     case "copyCommandPath": {
       if (!runtime.folder) throw new Error("当前不是 Windows 安装");
       const path = join(runtime.folder, "linkshell.cmd");
-      clipboard.writeText(path);
+      await clipboard.writeText(path);
       return { path };
     }
     case "copyImage": return copyImageToClipboard(params);
@@ -1293,7 +1301,11 @@ app.on("before-quit", (event) => {
   quitting = true;
   const stopAll = quitStopAll;
   quitStopAll = false;
-  void flushOrConfirm(t("flush.quit")).then(async (confirmed) => {
+  // Sparkle relaunch already flushed and confirmed before prepare-update tore down media and Host.
+  const confirmQuit = updater.relaunching
+    ? Promise.resolve(true)
+    : flushOrConfirm(t("flush.quit"));
+  void confirmQuit.then(async (confirmed) => {
     if (!confirmed) { quitting = false; return; }
     if (!updater.relaunching) {
       management.cancelSignIn();
@@ -1665,18 +1677,9 @@ async function setWindowsVirtualDisplay(action: "install" | "uninstall" | "enabl
 async function installCommand(): Promise<string> {
   if (runtime.folder) throw new Error(`可直接使用安装目录中的 ${join(runtime.folder, "linkshell.cmd")}`);
   if (!runtime.standalone || !runtime.bundle) throw new Error("当前不是独立 App 安装");
-  const { mkdir, readlink, symlink, lstat } = await import("node:fs/promises");
-  const directory = join(app.getPath("home"), ".local/bin");
-  const link = join(directory, "linkshell");
+  const link = join(app.getPath("home"), ".local/bin", "linkshell");
   const target = join(runtime.bundle, "Contents/MacOS/linkshell-cli");
-  await mkdir(directory, { recursive: true });
-  const existing = await readlink(link).catch(() => undefined);
-  if (existing === target) return link;
-  if (existing !== undefined || await lstat(link).then(() => true, () => false)) {
-    throw new Error("~/.local/bin/linkshell 已存在，未覆盖。可直接使用 App 内 Contents/MacOS/linkshell-cli。");
-  }
-  await symlink(target, link);
-  return link;
+  return installCliSymlink(link, target);
 }
 
 function windowsLoginItem(): boolean | undefined {
@@ -1689,8 +1692,6 @@ async function ready() {
   await settings.load();
   locale = normalizeMainLocale(process.env.LINKSHELL_LOCALE) ?? normalizeMainLocale(settings.get("locale")) ?? (/^ja/i.test(app.getLocale()) ? "ja" : /^zh/i.test(app.getLocale()) ? "zh" : app.getLocale() ? "en" : "zh");
   keepAwake.set("off");
-  if (launch.home) { settings.set("home", launch.home); void settings.save(); }
-  else if (typeof settings.get("home") === "string" && runtime.standalone) process.env.LINKSHELL_HOME = settings.get("home") as string;
   if (WINDOWS && runtime.standalone && !launch.home && !process.env.LINKSHELL_HOME && settings.get("windowsAutoLaunchInitialized") !== true) {
     try {
       app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: ["--hidden"], name: "LinkShell" });

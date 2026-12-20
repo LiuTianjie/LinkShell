@@ -49,11 +49,6 @@
     --sys-keycap-bg: var(--ls-primary-bg, light-dark(#141518, #ededf0));
     --sys-keycap-fg: var(--ls-primary-fg, light-dark(#ffffff, #0b0c0e));
     --sys-keycap-hover: var(--ls-primary-hover, light-dark(#24262c, #ffffff));
-
-    --sys-emerald: light-dark(#1a7f37, #3fb950);
-    --sys-emerald-soft: light-dark(rgba(26, 127, 55, 0.10), rgba(63, 185, 80, 0.14));
-    --sys-coral: light-dark(#cf222e, #f85149);
-    --sys-coral-soft: light-dark(rgba(207, 34, 46, 0.09), rgba(248, 81, 73, 0.14));
   }
 
   dialog.ls-dialog.ls-system-dialog > .ls-dialog__surface,
@@ -139,9 +134,9 @@
 
   dialog.ls-dialog.ls-system-dialog .ls-badge[data-tone="ok"],
   dialog.ls-dialog.ls-signin-pair-dialog .ls-badge[data-tone="ok"] {
-    background-color: var(--sys-emerald-soft);
-    color: var(--sys-emerald);
-    border: 1px solid color-mix(in oklab, var(--sys-emerald) 28%, transparent);
+    background-color: var(--ls-ok-soft);
+    color: var(--ls-ok);
+    border: 1px solid color-mix(in oklab, var(--ls-ok) 28%, transparent);
   }
 
   dialog.ls-dialog.ls-system-dialog .ls-badge[data-tone="neutral"],
@@ -153,8 +148,8 @@
 
   dialog.ls-dialog.ls-system-dialog .ls-status-dot[data-tone="ok"],
   dialog.ls-dialog.ls-signin-pair-dialog .ls-status-dot[data-tone="ok"] {
-    background-color: var(--sys-emerald);
-    box-shadow: 0 0 0 3px color-mix(in oklab, var(--sys-emerald) 18%, transparent);
+    background-color: var(--ls-ok);
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--ls-ok) 18%, transparent);
   }
 
   /* =========================================================================
@@ -301,13 +296,13 @@
     white-space: nowrap;
   }
 
-  /* Purely visual emerald update dot so `.management-nav-item` textContent stays exact `"更新"` for E2E */
+  /* Purely visual update dot so `.management-nav-item` textContent stays exact `"更新"` for E2E */
   .ls-system-nav-dot {
     inline-size: 7px;
     block-size: 7px;
     border-radius: 999px;
-    background-color: var(--sys-emerald);
-    box-shadow: 0 0 0 3px var(--sys-emerald-soft);
+    background-color: var(--ls-ok);
+    box-shadow: 0 0 0 3px var(--ls-ok-soft);
     flex-shrink: 0;
   }
 
@@ -414,8 +409,8 @@
   }
 
   .ls-system-banner[data-tone="danger"] {
-    border-color: color-mix(in oklab, var(--sys-coral) 38%, var(--sys-border));
-    background-color: var(--sys-coral-soft);
+    border-color: color-mix(in oklab, var(--ls-danger) 38%, var(--sys-border));
+    background-color: var(--ls-danger-soft);
   }
 
   .ls-system-banner__copy {
@@ -563,11 +558,11 @@
   }
 
   .ls-system-note[data-tone="danger"] {
-    color: var(--sys-coral);
+    color: var(--ls-danger);
   }
 
   .ls-system-note[data-tone="ok"] {
-    color: var(--sys-emerald);
+    color: var(--ls-ok);
   }
 
   .ls-system-path {
@@ -958,7 +953,7 @@
 
   .ls-usage-bar[data-active="true"],
   .ls-usage-bar:hover {
-    fill: var(--sys-emerald);
+    fill: var(--ls-ok);
   }
 
   .ls-usage-axis-label {
@@ -1044,7 +1039,7 @@
   }
 
   .ls-log-tag {
-    color: var(--sys-emerald);
+    color: var(--ls-ok);
     font-weight: 500;
     flex-shrink: 0;
   }
@@ -1278,20 +1273,20 @@
 
   .ls-qr-dropwell[data-dragging="true"] {
     border-style: solid;
-    border-color: var(--sys-emerald);
-    background-color: var(--sys-emerald-soft);
+    border-color: var(--ls-ok);
+    background-color: var(--ls-ok-soft);
   }
 
   .ls-qr-dropwell[data-tone="ok"] {
     border-style: solid;
-    border-color: color-mix(in oklab, var(--sys-emerald) 45%, var(--sys-border));
-    background-color: var(--sys-emerald-soft);
+    border-color: color-mix(in oklab, var(--ls-ok) 45%, var(--sys-border));
+    background-color: var(--ls-ok-soft);
   }
 
   .ls-qr-dropwell[data-tone="danger"] {
     border-style: solid;
-    border-color: color-mix(in oklab, var(--sys-coral) 45%, var(--sys-border));
-    background-color: var(--sys-coral-soft);
+    border-color: color-mix(in oklab, var(--ls-danger) 45%, var(--sys-border));
+    background-color: var(--ls-danger-soft);
   }
 
   .ls-qr-dropwell__main {

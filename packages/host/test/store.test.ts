@@ -265,4 +265,30 @@ describe("terminal recording storage", () => {
     expect(store.terminalSnapshot("terminal")).toEqual(snapshot);
     store.deleteTerminal("terminal"); expect(store.terminalSnapshot("terminal")).toBeUndefined();
   });
+
+  it("resetLiveSessions only scans active/pending sessions and close() checkpoints the WAL", async () => {
+    const { existsSync, statSync } = await import("node:fs");
+    const dbPath = join(dir, "state.db");
+    // Historical idle session with resolved permission must not be touched by resetLiveSessions().
+    store.upsertSession({ ...base, id: "codex:hist", nativeId: "hist", state: "idle", pendingPermissions: 0 });
+    store.appendEvent("codex:hist", {
+      sessionUpdate: "ls_permission",
+      requestId: "hist-req",
+      title: "Old permission",
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+    }, 1000);
+    store.appendEvent("codex:hist", { sessionUpdate: "ls_permission_resolved", requestId: "hist-req", optionId: "allow" }, 1001);
+
+    // Active running session must be reset to offline.
+    store.upsertSession({ ...base, id: "codex:live", nativeId: "live", state: "running", pendingPermissions: 0 });
+    const affected = store.resetLiveSessions();
+    expect(affected).toEqual(["codex:live"]);
+    expect(store.getSession("codex:live")?.state).toBe("offline");
+    expect(store.getSession("codex:hist")?.state).toBe("idle");
+
+    // Closing truncates the WAL file cleanly.
+    store.close();
+    const walPath = `${dbPath}-wal`;
+    expect(!existsSync(walPath) || statSync(walPath).size === 0).toBe(true);
+  });
 });

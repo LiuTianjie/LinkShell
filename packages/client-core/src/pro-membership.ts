@@ -205,10 +205,19 @@ export function referralFromResponse(value: unknown, locale?: Locale): ReferralS
 
 async function request(url: string, init: RequestInit): Promise<{ response: Response; body: unknown }> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, REQUEST_TIMEOUT_MS);
+  const callerSignal = init.signal;
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort();
+    else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  }
   try {
-    const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
-    const response = await fetch(url, { ...init, credentials: "omit", signal });
+    const response = await fetch(url, { ...init, credentials: "omit", signal: controller.signal });
     let body: unknown;
     try {
       body = await response.json();
@@ -217,9 +226,10 @@ async function request(url: string, init: RequestInit): Promise<{ response: Resp
     }
     return { response, body };
   } catch {
-    throw new MembershipError(controller.signal.aborted ? "请求超时，请稍后重试" : "网络连接失败，请检查网络后重试", "network");
+    throw new MembershipError(timedOut ? "请求超时，请稍后重试" : "网络连接失败，请检查网络后重试", "network");
   } finally {
     clearTimeout(timer);
+    callerSignal?.removeEventListener("abort", onCallerAbort);
   }
 }
 

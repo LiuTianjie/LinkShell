@@ -618,10 +618,8 @@ export class HostStore {
     const now = Date.now();
     const candidates = this.db
       .prepare(
-        `SELECT id, state, pending_permissions FROM sessions s
-         WHERE s.state IN ('running', 'waiting')
-            OR s.pending_permissions > 0
-            OR EXISTS (SELECT 1 FROM event_meta m WHERE m.session_id = s.id AND m.kind = 'ls_permission')`,
+        `SELECT id, state, pending_permissions FROM sessions
+         WHERE state IN ('running', 'waiting') OR pending_permissions > 0`,
       )
       .all() as { id: string; state: string; pending_permissions: number }[];
     if (candidates.length === 0) return [];
@@ -634,35 +632,34 @@ export class HostStore {
        ORDER BY m.seq ASC`,
     );
 
-    const affected = new Set<string>();
-    for (const candidate of candidates) {
-      if (candidate.state === "running" || candidate.state === "waiting" || candidate.pending_permissions > 0) {
-        affected.add(candidate.id);
-      }
-      const permRows = permEventsStmt.all(candidate.id) as { kind: string; request_id: string | null }[];
-      const unresolved = new Set<string>();
-      for (const row of permRows) {
-        if (!row.request_id) continue;
-        if (row.kind === "ls_permission") unresolved.add(row.request_id);
-        else if (row.kind === "ls_permission_resolved") unresolved.delete(row.request_id);
-      }
-      if (unresolved.size > 0) {
-        affected.add(candidate.id);
-        // Close orphaned approval cards from a crashed/stopped host without bumping session activity.
-        for (const requestId of unresolved) {
-          this.appendEvent(candidate.id, { sessionUpdate: "ls_permission_resolved", requestId, reason: "host_restarted" }, now, false);
+    const affected: string[] = [];
+    this.transaction(() => {
+      for (const candidate of candidates) {
+        affected.push(candidate.id);
+        const permRows = permEventsStmt.all(candidate.id) as { kind: string; request_id: string | null }[];
+        const unresolved = new Set<string>();
+        for (const row of permRows) {
+          if (!row.request_id) continue;
+          if (row.kind === "ls_permission") unresolved.add(row.request_id);
+          else if (row.kind === "ls_permission_resolved") unresolved.delete(row.request_id);
+        }
+        if (unresolved.size > 0) {
+          // Close orphaned approval cards from a crashed/stopped host without bumping session activity.
+          for (const requestId of unresolved) {
+            this.appendEvent(candidate.id, { sessionUpdate: "ls_permission_resolved", requestId, reason: "host_restarted" }, now, false);
+          }
         }
       }
-    }
 
-    this.db
-      .prepare("UPDATE sessions SET state = 'offline', pending_permissions = 0 WHERE state IN ('running', 'waiting') OR pending_permissions > 0")
-      .run();
-    this.sessionsCache.clear();
-    for (const id of affected) {
-      this.stmts.deleteDriverState.run(id, "asyncQuestions");
-    }
-    return [...affected];
+      this.db
+        .prepare("UPDATE sessions SET state = 'offline', pending_permissions = 0 WHERE state IN ('running', 'waiting') OR pending_permissions > 0")
+        .run();
+      this.sessionsCache.clear();
+      for (const id of affected) {
+        this.stmts.deleteDriverState.run(id, "asyncQuestions");
+      }
+    });
+    return affected;
   }
 
   /** Deleted by the user: forgotten, and kept out of rediscovery. */
@@ -770,6 +767,11 @@ export class HostStore {
     this.closed = true;
     this.sessionsCache.clear();
     this.nativeMissingCache.clear();
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {
+      // Ignore checkpoint failure on in-memory, read-only, or busy databases.
+    }
     this.db.close();
     enforcePrivateDbPermissions(this.path);
   }

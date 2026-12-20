@@ -39,6 +39,15 @@ export function resolveNodeBinarySpec(nodeVersion, arch = 'x64') {
   };
 }
 
+export function resolveNativeBinaryPath(buildDir, baseName, arch = 'x64', pathExists = existsSync) {
+  const targetArch = normalizeWindowsArch(arch);
+  if (targetArch !== 'x64') {
+    const archExe = join(buildDir, `${baseName}-${targetArch}.exe`);
+    if (pathExists(archExe)) return archExe;
+  }
+  return join(buildDir, `${baseName}.exe`);
+}
+
 export function parseShasums(text, entryName) {
   for (const line of String(text).split(/\r?\n/)) {
     const match = /^([0-9a-f]{64})\s+\*?(.+)$/i.exec(line.trim());
@@ -176,15 +185,14 @@ async function runPackage() {
     writeFileSync(nodeLicense, license);
   }
   cpSync(nodeLicense, join(runtime, 'NODE-LICENSE.txt'));
-  cpSync(join(app, 'build/LinkShell.Screen.exe'), join(bundle, 'LinkShell.Screen.exe'));
-  const mediaExe = arch !== 'x64' && existsSync(join(app, `build/LinkShell.Media-${arch}.exe`))
-    ? join(app, `build/LinkShell.Media-${arch}.exe`)
-    : join(app, 'build/LinkShell.Media.exe');
+  const buildDir = join(app, 'build');
+  const screenExe = resolveNativeBinaryPath(buildDir, 'LinkShell.Screen', arch);
+  if (!existsSync(screenExe)) throw new Error(`Missing native screen helper: ${screenExe}`);
+  cpSync(screenExe, join(bundle, 'LinkShell.Screen.exe'));
+  const mediaExe = resolveNativeBinaryPath(buildDir, 'LinkShell.Media', arch);
   if (!existsSync(mediaExe)) throw new Error(`Missing native media engine: ${mediaExe}`);
   cpSync(mediaExe, join(bundle, 'LinkShell.Media.exe'));
-  const viewerExe = arch !== 'x64' && existsSync(join(app, `build/LinkShell.Viewer-${arch}.exe`))
-    ? join(app, `build/LinkShell.Viewer-${arch}.exe`)
-    : join(app, 'build/LinkShell.Viewer.exe');
+  const viewerExe = resolveNativeBinaryPath(buildDir, 'LinkShell.Viewer', arch);
   const signedBins = [join(bundle, 'LinkShell.exe'), join(bundle, 'LinkShell.Screen.exe'), join(bundle, 'LinkShell.Media.exe')];
   if (existsSync(viewerExe)) {
     cpSync(viewerExe, join(bundle, 'LinkShell.Viewer.exe'));
@@ -217,7 +225,7 @@ async function runPackage() {
   if (existsSync(archive)) rmSync(archive);
   run('tar.exe', ['-a', '-cf', archive, '-C', bundle, '.']);
   const installer = join(artifacts, installerName);
-  buildInstaller(archive, installer);
+  buildInstaller(archive, installer, { arch, version });
   for (const file of [archive, installer]) writeFileSync(`${file}.sha256`, `${createHash('sha256').update(readFileSync(file)).digest('hex')}  ${relative(artifacts, file)}\n`);
   console.log(`Windows (${arch}) package: ${installer}\nPortable: ${archive}\nStaging: ${bundle}`);
 }

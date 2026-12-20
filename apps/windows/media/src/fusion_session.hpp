@@ -83,8 +83,8 @@ class FusionSession {
   int cursor_seq_ = 0;
   std::unordered_set<std::string> useless_host_ips_;
 
-  std::unique_ptr<PcObserver> pc_observer_;
-  std::vector<std::unique_ptr<DcObserver>> dc_observers_;
+  std::shared_ptr<PcObserver> pc_observer_;
+  std::vector<std::shared_ptr<DcObserver>> dc_observers_;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc_;
   std::map<std::string, StreamEntry> streams_;
   std::vector<webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>> spare_;

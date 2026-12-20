@@ -619,6 +619,11 @@ export class HostImageCache {
     if (hit !== undefined) {
       this.resolved.delete(key);
       this.resolved.set(key, hit);
+      const entry = this.entries.get(key);
+      if (entry !== undefined) {
+        this.entries.delete(key);
+        this.entries.set(key, entry);
+      }
     }
     return hit;
   }
@@ -628,6 +633,11 @@ export class HostImageCache {
     if (existing) {
       this.entries.delete(key);
       this.entries.set(key, existing);
+      const resolved = this.resolved.get(key);
+      if (resolved !== undefined) {
+        this.resolved.delete(key);
+        this.resolved.set(key, resolved);
+      }
       return existing;
     }
     const promise = reader

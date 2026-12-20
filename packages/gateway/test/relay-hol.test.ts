@@ -162,7 +162,7 @@ describe("Gateway HoL avoidance, machine replacement presence, and cleanup", () 
     ]);
   });
 
-  it("cleans up locked and namingConfigured on disconnect and prunes expired turnTimes in sweep()", async () => {
+  it("preserves locked and namingConfigured across disconnect and prunes expired turnTimes in sweep()", async () => {
     const dir = mkdtempSync(join(tmpdir(), "lsh-cleanup-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -198,16 +198,32 @@ describe("Gateway HoL avoidance, machine replacement presence, and cleanup", () 
     const turnTimes = (gateway as unknown as { turnTimes: Map<string, number[]> }).turnTimes;
     expect(turnTimes.has(machineId.id)).toBe(true);
 
-    // Disconnect clears locked & namingConfigured.
+    // Disconnect preserves locked & namingConfigured while machine is offline.
     machineSocket.close(1000, "bye");
     deviceSocket.receive({ t: "req", id: 3, method: "machines.list", params: {} });
     await vi.waitFor(() => {
       const res = deviceSocket.frames<{ t: string; id?: number; result?: { machines: Record<string, unknown>[] } }>().find((f) => f.t === "res" && f.id === 3);
       const entry = res?.result?.machines[0];
       expect(entry?.online).toBe(false);
-      expect(entry).not.toHaveProperty("locked");
-      expect(entry).not.toHaveProperty("namingConfigured");
+      expect(entry?.locked).toBe(true);
+      expect(entry?.namingConfigured).toBe(true);
     });
+
+    // Reconnecting with locked: false updates locked cleanly while keeping namingConfigured.
+    const reconnected = await connectPeer(gateway, machineId, "machine", {
+      token: "tok",
+      locked: false,
+      namingConfigured: true,
+    });
+    deviceSocket.receive({ t: "req", id: 4, method: "machines.list", params: {} });
+    await vi.waitFor(() => {
+      const res = deviceSocket.frames<{ t: string; id?: number; result?: { machines: Record<string, unknown>[] } }>().find((f) => f.t === "res" && f.id === 4);
+      const entry = res?.result?.machines[0];
+      expect(entry?.online).toBe(true);
+      expect(entry).not.toHaveProperty("locked");
+      expect(entry?.namingConfigured).toBe(true);
+    });
+    reconnected.close(1000, "bye");
 
     // Expired turnTimes entries are pruned in sweep().
     turnTimes.set(machineId.id, [Date.now() - 61_000]);
@@ -478,5 +494,125 @@ describe("Gateway HoL avoidance, machine replacement presence, and cleanup", () 
     pollSocket.close(1000, "bye");
     expect(gateway.getStats().pollSessions).toBe(0);
     expect(gateway.getStats().peers).toEqual({ total: 1, machines: 1, devices: 0 });
+  });
+
+  it("registers a peer in this.peers only after checkMembership() settles", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lsh-membership-order-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    let resolveMembership!: (active: boolean) => void;
+    const checkMembership = vi.fn(
+      () => new Promise<boolean>((resolve) => { resolveMembership = resolve; }),
+    );
+    const gateway = new Gateway({
+      port: 0,
+      databasePath: join(dir, "relay.db"),
+      verifyToken: async () => ({ userId: "alice" }),
+      checkMembership,
+      log: () => {},
+    });
+    cleanups.push(() => gateway.stop());
+
+    const machineId = createIdentity();
+    const deviceId = createIdentity();
+    const machineSocket = await connectPeer(gateway, machineId, "machine", { token: "tok" });
+
+    // Start device auth while checkMembership() is still pending.
+    const deviceSocket = new MockSocket();
+    gateway.acceptTransport(deviceSocket);
+    const challenge = deviceSocket.frames<{ t: string; nonce: string }>().find((f) => f.t === "challenge")!;
+    deviceSocket.receive({
+      t: "auth",
+      role: "device",
+      identity: publicIdentity(deviceId),
+      signature: sign(deviceId, gatewayChallengeMessage(challenge.nonce)),
+      name: "iPhone",
+      token: "tok",
+    });
+    await vi.waitFor(() => expect(checkMembership).toHaveBeenCalledTimes(1));
+
+    // Device must NOT be registered in peers yet before checkMembership() resolves.
+    expect(gateway.connected).toBe(1);
+    machineSocket.receive({ t: "to", to: deviceId.id, d: "too-early" });
+    expect(deviceSocket.frames<{ t: string }>().some((f) => f.t === "from")).toBe(false);
+
+    // Resolve checkMembership() -> device registers and receives ready.
+    resolveMembership(true);
+    await vi.waitFor(() => {
+      expect(deviceSocket.frames<{ t: string; membershipActive?: boolean }>().some((f) => f.t === "ready" && f.membershipActive === true)).toBe(true);
+    });
+    expect(gateway.connected).toBe(2);
+  });
+
+  it("prevents bogus machineId guesses from burning an offer and enforces per-IP pair.claim cap", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lsh-pair-antidos-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    const gateway = new Gateway({
+      port: 0,
+      databasePath: join(dir, "relay.db"),
+      pairClaimIpLimit: { max: 3, windowMs: 60_000 },
+      log: () => {},
+    });
+    cleanups.push(() => gateway.stop());
+
+    const machineId = createIdentity();
+    const machineSocket = await connectPeer(gateway, machineId, "machine");
+    machineSocket.receive({ t: "req", id: 1, method: "pair.offer", params: {} });
+    let code = "";
+    await vi.waitFor(() => {
+      const res = machineSocket.frames<{ t: string; id?: number; result?: { code: string } }>().find((f) => f.t === "res" && f.id === 1);
+      expect(res?.result?.code).toBeTruthy();
+      code = res!.result!.code;
+    });
+
+    // Bogus machineId claims without a valid proof fail immediately and never burn the offer's 8 attempts.
+    for (let i = 0; i < 10; i++) {
+      const attacker = await connectPeer(gateway, createIdentity(), "device");
+      attacker.receive({ t: "req", id: 1, method: "pair.claim", params: { machineId: machineId.id, proof: "" } });
+      await vi.waitFor(() => {
+        const res = attacker.frames<{ t: string; id?: number; error?: { code: string } }>().find((f) => f.t === "res" && f.id === 1);
+        expect(res?.error?.code).toBe("pairing_refused");
+      });
+    }
+    // Machine never even received bogus pair.request events.
+    expect(machineSocket.frames<{ t: string; name?: string }>().some((f) => f.t === "event" && f.name === "pair.request")).toBe(false);
+
+    // Legitimate 6-digit code claim still succeeds on the untouched offer!
+    const legit = await connectPeer(gateway, createIdentity(), "device");
+    legit.receive({ t: "req", id: 2, method: "pair.claim", params: { code, proof: "valid-code-proof" } });
+    await vi.waitFor(() => {
+      const req = machineSocket.frames<{ t: string; name?: string; data?: { requestId: string } }>().find((f) => f.t === "event" && f.name === "pair.request");
+      expect(req?.data?.requestId).toBeTruthy();
+      machineSocket.receive({ t: "req", id: 9, method: "pair.decide", params: { requestId: req!.data!.requestId, accept: true } });
+    });
+    await vi.waitFor(() => {
+      const res = legit.frames<{ t: string; id?: number; result?: { machine: { id: string } } }>().find((f) => f.t === "res" && f.id === 2);
+      expect(res?.result?.machine.id).toBe(machineId.id);
+    });
+
+    // Per-IP pair.claim cap stops rotating ephemeral identities from the same non-loopback IP.
+    const responses: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const rotatingId = createIdentity();
+      const sock = new MockSocket();
+      gateway.acceptTransport(sock, "198.51.100.77");
+      const ch = sock.frames<{ t: string; nonce: string }>().find((f) => f.t === "challenge")!;
+      sock.receive({
+        t: "auth",
+        role: "device",
+        identity: publicIdentity(rotatingId),
+        signature: sign(rotatingId, gatewayChallengeMessage(ch.nonce)),
+        name: `Bot-${i}`,
+      });
+      await vi.waitFor(() => expect(sock.frames<{ t: string }>().some((f) => f.t === "ready")).toBe(true));
+      sock.receive({ t: "req", id: 1, method: "pair.claim", params: { code: "000000", proof: "p" } });
+      await vi.waitFor(() => {
+        const res = sock.frames<{ t: string; id?: number; error?: { code: string } }>().find((f) => f.t === "res" && f.id === 1);
+        expect(res?.error?.code).toBeTruthy();
+        responses.push(res!.error!.code);
+      });
+    }
+    expect(responses).toEqual(["pairing_expired", "pairing_expired", "pairing_expired", "rate_limited"]);
   });
 });

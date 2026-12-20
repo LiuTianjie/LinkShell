@@ -1611,7 +1611,7 @@ fn extract_json_str_array(json: &str, key: &str) -> Option<Vec<String>> {
                         i += 1;
                     }
                 }
-                if !item.is_empty() && out.len() < 16 {
+                if !item.is_empty() && out.len() < 64 {
                     out.push(item);
                 }
             }
@@ -2478,5 +2478,59 @@ mod tests {
             .expect("delta frame must assemble cleanly after 332ms Wi-Fi radio pause");
         assert_eq!(done.meta.frame_id, 2);
         assert_eq!(done.data, payload2);
+    }
+
+    #[test]
+    fn offer_and_answer_json_preserve_more_than_16_endpoints_including_pred_and_turn() {
+        let mut endpoints = vec![
+            "192.168.1.10:50000".to_string(),
+            "192.168.2.10:50000".to_string(),
+            "[2409:8a62:e42:e4f0::10]:50000".to_string(),
+            "203.0.113.44:42000".to_string(),
+            "203.0.113.44:42002".to_string(),
+            "100.64.0.10:50000".to_string(),
+        ];
+        for k in 1..=12u16 {
+            endpoints.push(format!("pred:203.0.113.44:{}", 42002 + k * 2));
+        }
+        endpoints.push("turn:198.51.100.20:49160".to_string());
+        assert_eq!(endpoints.len(), 19);
+
+        let offer = NativeOfferTicket {
+            version: 1,
+            session_id: 42,
+            endpoints: endpoints.clone(),
+            sign_key: [1u8; 32],
+            box_key: [2u8; 32],
+            ephemeral_key: [3u8; 32],
+            timestamp_ms: 1_700_000_000_000,
+            signature: [4u8; 64],
+            supports_hevc: true,
+            supports_yuv444: true,
+            supports_ltr: true,
+        };
+        let parsed_offer = NativeOfferTicket::from_json(&offer.to_json()).unwrap();
+        assert_eq!(parsed_offer.endpoints, endpoints);
+        assert!(parsed_offer
+            .endpoints
+            .contains(&"turn:198.51.100.20:49160".to_string()));
+
+        let answer = NativeAnswerTicket {
+            version: 1,
+            session_id: 42,
+            endpoints: endpoints.clone(),
+            sign_key: [5u8; 32],
+            box_key: [6u8; 32],
+            ephemeral_key: [7u8; 32],
+            signature: [8u8; 64],
+            supports_hevc: true,
+            supports_yuv444: false,
+            supports_ltr: true,
+        };
+        let parsed_answer = NativeAnswerTicket::from_json(&answer.to_json()).unwrap();
+        assert_eq!(parsed_answer.endpoints, endpoints);
+        assert!(parsed_answer
+            .endpoints
+            .contains(&"turn:198.51.100.20:49160".to_string()));
     }
 }

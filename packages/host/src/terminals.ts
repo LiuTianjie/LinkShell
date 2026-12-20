@@ -56,10 +56,22 @@ const FRAME_FLUSH_MS = 80;
 const FRAME_FLUSH_MAX = 128;
 const FRAME_FLUSH_BYTES = 256 * 1024;
 const MAX_TERMINALS = 24;
+/**
+ * Per-subscriber backpressure: a connection whose transport has queued this much stops receiving live
+ * output (well below the gateway's 4 MB 1013 limit) and is caught up from history once it drains. The
+ * PTY itself is never paused, so one slow viewer can't stall the command for everyone else.
+ */
+const SUBSCRIBER_HIGH_WATER = 1024 * 1024;
+const SUBSCRIBER_LOW_WATER = 256 * 1024;
+const SUBSCRIBER_DRAIN_POLL_MS = 25;
+/** Full terminal reset, written before a snapshot when a lagging subscriber fell out of the history. */
+const RESYNC_PREFIX = "\x1bc";
 
 interface Chunk {
   seq: number;
   data: string;
+  /** The recording frame this chunk was written as. */
+  frame: number;
 }
 
 interface PendingFrame {
@@ -70,6 +82,18 @@ interface PendingFrame {
 }
 
 export type OutputListener = (seq: number, data: string, geometry?: { frame: number; cols: number; rows: number }) => void;
+
+export interface TerminalAttachOptions {
+  /** Bytes the subscriber's transport has queued; above the high-water mark it is caught up later instead. */
+  bufferedAmount?: () => number;
+}
+
+interface Subscriber {
+  bufferedAmount?: () => number;
+  /** The last seq this subscriber has been given (live, replayed or by resync). */
+  deliveredSeq: number;
+  lagging: boolean;
+}
 
 class Terminal {
   readonly id = randomUUID();
@@ -89,7 +113,8 @@ class Terminal {
   private readonly pendingFrames: PendingFrame[] = [];
   private pendingFrameBytes = 0;
   private frameFlushTimer?: ReturnType<typeof setTimeout>;
-  private readonly listeners = new Set<OutputListener>();
+  private readonly listeners = new Map<OutputListener, Subscriber>();
+  private drainTimer?: ReturnType<typeof setInterval>;
   private readonly mirror: InstanceType<typeof ScreenMirror>;
   private readonly serializer = new SerializeAddon();
   /** The last chunk the mirror has parsed (it parses asynchronously). */
@@ -204,10 +229,10 @@ class Terminal {
     return true;
   }
 
-  attach(listener: OutputListener, fromSeq?: number): { replay: string; reset: boolean; seq: number } {
+  attach(listener: OutputListener, fromSeq?: number, options?: TerminalAttachOptions): { replay: string; reset: boolean; seq: number } {
     this.flush();
     this.flushFrames();
-    this.listeners.add(listener);
+    this.listeners.set(listener, { bufferedAmount: options?.bufferedAmount, deliveredSeq: this.seq, lagging: false });
     const first = this.chunks[0]?.seq ?? this.seq + 1;
     // Everything after fromSeq is still here and no resize happened in between: send just that.
     if (fromSeq !== undefined && fromSeq <= this.seq && fromSeq >= first - 1 && fromSeq >= this.resizeSeq) {
@@ -257,6 +282,7 @@ class Terminal {
   }
 
   close(discardFrames = false): void {
+    this.stopDrainTimer();
     if (!this.closed && !discardFrames) {
       this.flush();
       this.flushFrames();
@@ -305,10 +331,11 @@ class Terminal {
       let end = Math.min(FLUSH_BYTES, pending.length);
       // Splitting a surrogate pair would corrupt a character at the native boundary.
       if (end < pending.length && /[\uD800-\uDBFF]/.test(pending[end - 1]!)) end--;
-      const chunk = { seq: ++this.seq, data: pending.slice(0, end) };
+      const data = pending.slice(0, end);
       pending = pending.slice(end);
+      this.recordFrame(data);
+      const chunk: Chunk = { seq: ++this.seq, data, frame: this.frame };
       this.chunks.push(chunk);
-      this.recordFrame(chunk.data);
       try { this.state?.write(chunk.data); }
       catch (error) {
         console.warn("Terminal snapshot mirror unavailable:", error instanceof Error ? error.message : error);
@@ -320,8 +347,84 @@ class Terminal {
       });
       this.bytes += chunk.data.length;
       this.trimChunks();
-      for (const listener of this.listeners) listener(chunk.seq, chunk.data, { frame: this.frame, cols: this.cols, rows: this.rows });
+      for (const [listener, sub] of this.listeners) this.deliverLive(listener, sub, chunk);
     }
+  }
+
+  private backedUp(sub: Subscriber, limit: number): boolean {
+    try {
+      return (sub.bufferedAmount?.() ?? 0) > limit;
+    } catch {
+      return false;
+    }
+  }
+
+  /** One chunk to one subscriber; a backed-up one is left to catch up from history instead. */
+  private deliverLive(listener: OutputListener, sub: Subscriber, chunk: Chunk): void {
+    if (sub.lagging) return;
+    if (this.backedUp(sub, SUBSCRIBER_HIGH_WATER)) {
+      sub.lagging = true;
+      this.startDrainTimer();
+      return;
+    }
+    sub.deliveredSeq = chunk.seq;
+    listener(chunk.seq, chunk.data, { frame: chunk.frame, cols: this.cols, rows: this.rows });
+  }
+
+  /** Sends a drained subscriber what it missed: from history when it is all there, else a reset snapshot. */
+  private catchUp(listener: OutputListener, sub: Subscriber): void {
+    if (sub.deliveredSeq >= this.seq) {
+      sub.lagging = false;
+      return;
+    }
+    const first = this.chunks[0]?.seq;
+    // Replaying bytes produced for another width garbles the screen; so does a hole in them.
+    const contiguous = first !== undefined && first <= sub.deliveredSeq + 1 && sub.deliveredSeq >= this.resizeSeq;
+    if (!contiguous) {
+      sub.deliveredSeq = this.seq;
+      sub.lagging = false;
+      listener(this.seq, RESYNC_PREFIX + this.snapshot(), { frame: this.frame, cols: this.cols, rows: this.rows });
+      return;
+    }
+    for (const chunk of this.chunks) {
+      if (chunk.seq <= sub.deliveredSeq) continue;
+      sub.deliveredSeq = chunk.seq;
+      listener(chunk.seq, chunk.data, { frame: chunk.frame, cols: this.cols, rows: this.rows });
+      // Still a slow link: keep the rest for the next drain.
+      if (sub.deliveredSeq < this.seq && this.backedUp(sub, SUBSCRIBER_HIGH_WATER)) return;
+    }
+    sub.lagging = false;
+  }
+
+  private startDrainTimer(): void {
+    if (this.drainTimer || this.closed) return;
+    this.drainTimer = setInterval(() => {
+      if (this.closed) {
+        this.stopDrainTimer();
+        return;
+      }
+      let waiting = false;
+      for (const [listener, sub] of this.listeners) {
+        if (!sub.lagging) continue;
+        if (!this.backedUp(sub, SUBSCRIBER_LOW_WATER)) {
+          try {
+            this.catchUp(listener, sub);
+          } catch {
+            // A failing listener must not stop the others from catching up.
+            sub.lagging = false;
+          }
+        }
+        if (sub.lagging) waiting = true;
+      }
+      if (!waiting) this.stopDrainTimer();
+    }, SUBSCRIBER_DRAIN_POLL_MS);
+    this.drainTimer.unref?.();
+  }
+
+  private stopDrainTimer(): void {
+    if (!this.drainTimer) return;
+    clearInterval(this.drainTimer);
+    this.drainTimer = undefined;
   }
 
   /** Never evict chunks the async mirror hasn't parsed yet (up to a hard ceiling) so snapshot() has no gap. */
@@ -535,8 +638,16 @@ export class TerminalManager {
     return terminal.info();
   }
 
-  attach(id: string, listener: OutputListener, fromSeq?: number, replayFormat?: "frames-v1", fromFrame?: number, snapshot = false) {
-    const attached = this.attachScreen(id, listener, fromSeq);
+  attach(
+    id: string,
+    listener: OutputListener,
+    fromSeq?: number,
+    replayFormat?: "frames-v1",
+    fromFrame?: number,
+    snapshot = false,
+    options?: TerminalAttachOptions,
+  ) {
+    const attached = this.attachScreen(id, listener, fromSeq, options);
     if (snapshot && attached.reset) {
       const state = this.terminals.has(id) ? this.terminals.get(id)!.captureState() : this.savedState(id);
       if (state) {
@@ -609,9 +720,9 @@ export class TerminalManager {
     return { frames, nextFrame, done: nextFrame >= throughFrame };
   }
 
-  private attachScreen(id: string, listener: OutputListener, fromSeq?: number) {
+  private attachScreen(id: string, listener: OutputListener, fromSeq?: number, options?: TerminalAttachOptions) {
     const live = this.terminals.get(id);
-    if (live) return { terminal: live.info(), ...live.attach(listener, fromSeq) };
+    if (live) return { terminal: live.info(), ...live.attach(listener, fromSeq, options) };
     const ended = this.history.get(id);
     if (!ended) throw RpcError.app("not_found", "找不到这个终端");
     return { terminal: recordInfo(ended.record, ended.interrupted), replay: ended.record.buffer, reset: true, seq: 0 };

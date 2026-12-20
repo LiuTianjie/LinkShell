@@ -16,9 +16,11 @@ using std::min;
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <deque>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -440,8 +442,13 @@ std::vector<HelperDisplay> EnumerateHelperDisplays(bool probe_monitors) {
       ctx.list.push_back(std::move(fallback));
     }
   }
-  std::stable_sort(ctx.list.begin(), ctx.list.end(), [](const HelperDisplay& a, const HelperDisplay& b) {
-    return a.primary > b.primary;
+  // Keep identical sort order with DisplayInfo::EnumerateDisplays() so multi-monitor
+  // indices match across LinkShell.Media.exe and LinkShell.Screen.exe (UAC / elevated control).
+  std::sort(ctx.list.begin(), ctx.list.end(), [](const HelperDisplay& a, const HelperDisplay& b) {
+    if (a.primary != b.primary) return a.primary > b.primary;
+    if (a.bounds.left != b.bounds.left) return a.bounds.left < b.bounds.left;
+    if (a.bounds.top != b.bounds.top) return a.bounds.top < b.bounds.top;
+    return _wcsicmp(a.device_name.c_str(), b.device_name.c_str()) < 0;
   });
   return ctx.list;
 }
@@ -512,12 +519,15 @@ bool EncodeRgbaToPng(const uint8_t* bgra, int width, int height, int stride, std
   if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || !stream) return false;
   bool ok = false;
   if (bmp.Save(stream, &png_clsid, nullptr) == Gdiplus::Ok) {
+    STATSTG st{};
     HGLOBAL hmem = nullptr;
-    if (SUCCEEDED(GetHGlobalFromStream(stream, &hmem)) && hmem) {
-      SIZE_T sz = GlobalSize(hmem);
+    if (SUCCEEDED(stream->Stat(&st, STATFLAG_NONAME)) &&
+        SUCCEEDED(GetHGlobalFromStream(stream, &hmem)) && hmem) {
+      SIZE_T alloc_sz = GlobalSize(hmem);
+      SIZE_T exact_sz = static_cast<SIZE_T>(std::min<ULONGLONG>(st.cbSize.QuadPart, alloc_sz));
       const void* ptr = GlobalLock(hmem);
-      if (ptr && sz > 0) {
-        out_png->assign(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + sz);
+      if (ptr && exact_sz > 0) {
+        out_png->assign(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + exact_sz);
         ok = true;
       }
       if (ptr) GlobalUnlock(hmem);
@@ -560,12 +570,15 @@ bool EncodeBgr24ToJpeg(const uint8_t* bgr, int width, int height, int stride, in
   if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || !stream) return false;
   bool ok = false;
   if (bmp.Save(stream, &jpeg_clsid, &params) == Gdiplus::Ok) {
+    STATSTG st{};
     HGLOBAL hmem = nullptr;
-    if (SUCCEEDED(GetHGlobalFromStream(stream, &hmem)) && hmem) {
-      SIZE_T sz = GlobalSize(hmem);
+    if (SUCCEEDED(stream->Stat(&st, STATFLAG_NONAME)) &&
+        SUCCEEDED(GetHGlobalFromStream(stream, &hmem)) && hmem) {
+      SIZE_T alloc_sz = GlobalSize(hmem);
+      SIZE_T exact_sz = static_cast<SIZE_T>(std::min<ULONGLONG>(st.cbSize.QuadPart, alloc_sz));
       const void* ptr = GlobalLock(hmem);
-      if (ptr && sz > 0) {
-        out_jpeg->assign(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + sz);
+      if (ptr && exact_sz > 0) {
+        out_jpeg->assign(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + exact_sz);
         ok = true;
       }
       if (ptr) GlobalUnlock(hmem);
@@ -778,6 +791,11 @@ void InputState::Handle(const json& e, const RECT& target_bounds) {
   int bw = target_bounds.right - target_bounds.left;
   int bh = target_bounds.bottom - target_bounds.top;
 
+  if (type == "releaseAll") {
+    Release(false);
+    return;
+  }
+
   if (type == "move") {
     RECT all = VirtualScreenBounds();
     int aw = std::max(1, static_cast<int>(all.right - all.left) - 1);
@@ -806,8 +824,12 @@ void InputState::Handle(const json& e, const RECT& target_bounds) {
     for (const auto& m : *it) {
       if (!m.is_string()) continue;
       std::string ms = m.get<std::string>();
-      WORD vk = (ms == "cmd") ? VK_LWIN : (ms == "ctrl") ? VK_CONTROL : (ms == "alt") ? VK_MENU : VK_SHIFT;
-      if (held_keys_.count(vk) == 0) {
+      WORD vk = (ms == "cmd") ? VK_LWIN
+              : (ms == "ctrl") ? VK_CONTROL
+              : (ms == "alt") ? VK_MENU
+              : (ms == "shift") ? VK_SHIFT
+              : 0;
+      if (vk != 0 && held_keys_.count(vk) == 0) {
         Key(vk, false);
         modifiers.push_back(vk);
       }
@@ -886,26 +908,35 @@ void RunControlMode(int screen_index, bool dry_run) {
   RECT bounds = DisplayBounds(screen_index, dry_run);
   WriteStdoutJson({{"t", "ready"}, {"trusted", true}, {"app", "LinkShell"}});
 
-  std::mutex q_mu;
-  std::deque<std::string> lines;
-  bool eof = false;
-  HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  struct ControlStdinState {
+    std::mutex mu;
+    std::deque<std::string> lines;
+    bool eof = false;
+    bool closed = false;
+    HANDLE wake = nullptr;
+    ~ControlStdinState() {
+      if (wake) CloseHandle(wake);
+    }
+  };
+  auto state = std::make_shared<ControlStdinState>();
+  state->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
-  std::thread reader([&]() {
+  std::thread reader([state]() {
     std::string line;
     while (std::getline(std::cin, line)) {
       if (!line.empty() && line.back() == '\r') line.pop_back();
       {
-        std::lock_guard<std::mutex> lock(q_mu);
-        lines.push_back(std::move(line));
+        std::lock_guard<std::mutex> lock(state->mu);
+        if (state->closed) return;
+        state->lines.push_back(std::move(line));
       }
-      if (wake) SetEvent(wake);
+      if (state->wake) SetEvent(state->wake);
     }
     {
-      std::lock_guard<std::mutex> lock(q_mu);
-      eof = true;
+      std::lock_guard<std::mutex> lock(state->mu);
+      state->eof = true;
     }
-    if (wake) SetEvent(wake);
+    if (state->wake) SetEvent(state->wake);
   });
   reader.detach();
 
@@ -921,10 +952,10 @@ void RunControlMode(int screen_index, bool dry_run) {
           input.Release(dry_run);
           in_secure_desktop = true;
         }
-        if (wake) WaitForSingleObject(wake, 150);
-        std::lock_guard<std::mutex> lock(q_mu);
-        lines.clear();
-        if (eof) break;
+        if (state->wake) WaitForSingleObject(state->wake, 150);
+        std::lock_guard<std::mutex> lock(state->mu);
+        state->lines.clear();
+        if (state->eof) break;
         continue;
       }
       in_secure_desktop = false;
@@ -942,17 +973,17 @@ void RunControlMode(int screen_index, bool dry_run) {
       std::string line;
       bool has_line = false;
       {
-        std::lock_guard<std::mutex> lock(q_mu);
-        if (!lines.empty()) {
-          line = std::move(lines.front());
-          lines.pop_front();
+        std::lock_guard<std::mutex> lock(state->mu);
+        if (!state->lines.empty()) {
+          line = std::move(state->lines.front());
+          state->lines.pop_front();
           has_line = true;
-        } else if (eof) {
+        } else if (state->eof) {
           break;
         }
       }
       if (!has_line) {
-        if (wake) WaitForSingleObject(wake, 16);
+        if (state->wake) WaitForSingleObject(state->wake, 16);
         continue;
       }
       if (line.size() > 32000) continue;
@@ -972,11 +1003,17 @@ void RunControlMode(int screen_index, bool dry_run) {
     }
   } catch (...) {
     input.Release(dry_run);
-    if (wake) CloseHandle(wake);
+    {
+      std::lock_guard<std::mutex> lock(state->mu);
+      state->closed = true;
+    }
     throw;
   }
   input.Release(dry_run);
-  if (wake) CloseHandle(wake);
+  {
+    std::lock_guard<std::mutex> lock(state->mu);
+    state->closed = true;
+  }
 }
 
 }  // namespace linkshell::helper

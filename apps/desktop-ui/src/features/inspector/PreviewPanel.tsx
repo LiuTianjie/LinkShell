@@ -9,6 +9,7 @@ import {
 import type { PortInfo } from "@linkshell/wire";
 import {
   desktopInvoke,
+  hasDesktopSidecar,
   isElectronDesktop,
   openExternalUrl,
   previewOriginUrl,
@@ -464,6 +465,7 @@ interface SandboxedPortFrameProps {
   subPath: string;
   cookies: PreviewCookieJar;
   connection?: Connection;
+  canOpenExternally: boolean;
   onOpenExternal: () => void;
   onRuntimeError: (
     incoming: Omit<PreviewRuntimeError, "id" | "timestamp">,
@@ -476,6 +478,7 @@ function SandboxedPortFrame({
   subPath,
   cookies,
   connection,
+  canOpenExternally,
   onOpenExternal,
   onRuntimeError,
 }: SandboxedPortFrameProps) {
@@ -754,17 +757,27 @@ function SandboxedPortFrame({
     return (
       <EmptyState
         icon="port-preview"
-        title={ti("isolationUnavailableTitle")}
-        description={ti("isolationUnavailableDesc")}
+        title={
+          canOpenExternally
+            ? ti("isolationUnavailableTitle")
+            : ti("isolationUnavailableBrowserTitle")
+        }
+        description={
+          canOpenExternally
+            ? ti("isolationUnavailableDesc")
+            : ti("isolationUnavailableBrowserDesc")
+        }
         actions={
-          <Button
-            size="sm"
-            variant="primary"
-            leadingIcon="external-link"
-            onClick={onOpenExternal}
-          >
-            {ti("openInBrowser")}
-          </Button>
+          canOpenExternally ? (
+            <Button
+              size="sm"
+              variant="primary"
+              leadingIcon="external-link"
+              onClick={onOpenExternal}
+            >
+              {ti("openInBrowser")}
+            </Button>
+          ) : undefined
         }
       />
     );
@@ -940,14 +953,18 @@ export function PreviewPanel({
     if (requestedPort !== undefined) handleOpenPort(requestedPort, requestedPath);
   }, [handleOpenPort, requestNonce, requestedPath, requestedPort]);
 
+  const hasDesktopBridge =
+    isElectronDesktop ||
+    (typeof window !== "undefined" &&
+      typeof window.linkshellDesktop?.postMessage === "function");
+  const canOpenExternally =
+    hasDesktopBridge ||
+    (hasDesktopSidecar() && effectiveComputerKey === DESKTOP_LOCAL);
+
   const openPortExternally = useCallback(
     async (portNum: number, subPath = "/") => {
       if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return;
       const safePath = subPath.startsWith("/") ? subPath : `/${subPath}`;
-      const hasDesktopBridge =
-        isElectronDesktop ||
-        (typeof window !== "undefined" &&
-          typeof window.linkshellDesktop?.postMessage === "function");
       if (hasDesktopBridge) {
         try {
           const res = await desktopInvoke<{ url?: string; localPort?: number }>(
@@ -965,10 +982,14 @@ export function PreviewPanel({
           await dialogs.alert(err instanceof Error ? err.message : String(err));
           return;
         }
+        return;
       }
-      openExternalUrl(`http://127.0.0.1:${portNum}${safePath}`);
+      // Browser mode has no local tunnel proxy; never open the viewer's own 127.0.0.1 for a remote host.
+      if (hasDesktopSidecar() && effectiveComputerKey === DESKTOP_LOCAL) {
+        openExternalUrl(`http://127.0.0.1:${portNum}${safePath}`);
+      }
     },
-    [effectiveComputerKey, dialogs],
+    [effectiveComputerKey, dialogs, hasDesktopBridge],
   );
 
   const parsedCustom = useMemo(
@@ -1054,15 +1075,17 @@ export function PreviewPanel({
                   >
                     {ti("openInternalPreview")}
                   </Button>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    leadingIcon="external-link"
-                    disabled={!parsedCustom}
-                    onClick={handleCustomExternalSubmit}
-                  >
-                    {ti("openExternalShort")}
-                  </Button>
+                  {canOpenExternally ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      leadingIcon="external-link"
+                      disabled={!parsedCustom}
+                      onClick={handleCustomExternalSubmit}
+                    >
+                      {ti("openExternalShort")}
+                    </Button>
+                  ) : null}
                 </div>
 
                 {sortedPorts.length > 0 ? (
@@ -1100,20 +1123,22 @@ export function PreviewPanel({
                             >
                               {ti("openInternalPreview")}
                             </Button>
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              leadingIcon="external-link"
-                              onClick={() => {
-                                void openPortExternally(
-                                  info.port,
-                                  pathByPort[info.port] ?? "/",
-                                );
-                                setSwitcherOpen(false);
-                              }}
-                            >
-                              {ti("openExternalShort")}
-                            </Button>
+                            {canOpenExternally ? (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                leadingIcon="external-link"
+                                onClick={() => {
+                                  void openPortExternally(
+                                    info.port,
+                                    pathByPort[info.port] ?? "/",
+                                  );
+                                  setSwitcherOpen(false);
+                                }}
+                              >
+                                {ti("openExternalShort")}
+                              </Button>
+                            ) : null}
                           </div>
                         </div>
                       );
@@ -1181,17 +1206,19 @@ export function PreviewPanel({
               />
             </div>
 
-            <Button
-              size="xs"
-              variant="secondary"
-              leadingIcon="external-link"
-              className="ls-preview-external-btn"
-              onClick={() => {
-                void openPortExternally(activePort, activeAddress);
-              }}
-            >
-              {ti("openExternalShort")}
-            </Button>
+            {canOpenExternally ? (
+              <Button
+                size="xs"
+                variant="secondary"
+                leadingIcon="external-link"
+                className="ls-preview-external-btn"
+                onClick={() => {
+                  void openPortExternally(activePort, activeAddress);
+                }}
+              >
+                {ti("openExternalShort")}
+              </Button>
+            ) : null}
           </div>
 
           {activeErrors.length > 0 ? (
@@ -1263,6 +1290,7 @@ export function PreviewPanel({
                     subPath={tabPath}
                     cookies={cookieJarFor(tab.port)}
                     connection={connection}
+                    canOpenExternally={canOpenExternally}
                     onOpenExternal={() => {
                       void openPortExternally(tab.port, tabPath);
                     }}
@@ -1302,15 +1330,17 @@ export function PreviewPanel({
             >
               {ti("openInternalPreview")}
             </Button>
-            <Button
-              size="xs"
-              variant="secondary"
-              leadingIcon="external-link"
-              disabled={!parsedCustom}
-              onClick={handleCustomExternalSubmit}
-            >
-              {ti("openExternalShort")}
-            </Button>
+            {canOpenExternally ? (
+              <Button
+                size="xs"
+                variant="secondary"
+                leadingIcon="external-link"
+                disabled={!parsedCustom}
+                onClick={handleCustomExternalSubmit}
+              >
+                {ti("openExternalShort")}
+              </Button>
+            ) : null}
             <IconButton
               icon="refresh"
               size="icon-sm"
@@ -1354,20 +1384,22 @@ export function PreviewPanel({
                     >
                       {ti("openInternalPreview")}
                     </Button>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      leadingIcon="external-link"
-                      className="ls-preview-row-external-btn"
-                      onClick={() => {
-                        void openPortExternally(
-                          info.port,
-                          pathByPort[info.port] ?? "/",
-                        );
-                      }}
-                    >
-                      {ti("openExternalShort")}
-                    </Button>
+                    {canOpenExternally ? (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        leadingIcon="external-link"
+                        className="ls-preview-row-external-btn"
+                        onClick={() => {
+                          void openPortExternally(
+                            info.port,
+                            pathByPort[info.port] ?? "/",
+                          );
+                        }}
+                      >
+                        {ti("openExternalShort")}
+                      </Button>
+                    ) : null}
                   </div>
                 </div>
               ))

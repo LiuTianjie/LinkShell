@@ -109,15 +109,24 @@ final class LanDiscoveryIOS: NSObject, NetServiceDelegate {
   private func handleBrowseChanges(results: Set<NWBrowser.Result>, changes: Set<NWBrowser.Result.Change>) {
     guard running else { return }
     var removedNames: [String] = []
+    var changedNames = Set<String>()
     for change in changes {
-      if case .removed(let old) = change,
-         case .service(let name, _, _, _) = old.endpoint {
-        if !results.contains(where: {
-          if case .service(let rName, _, _, _) = $0.endpoint { return rName == name }
-          return false
-        }) {
-          removedNames.append(name)
+      switch change {
+      case .removed(let old):
+        if case .service(let name, _, _, _) = old.endpoint {
+          if !results.contains(where: {
+            if case .service(let rName, _, _, _) = $0.endpoint { return rName == name }
+            return false
+          }) {
+            removedNames.append(name)
+          }
         }
+      case .changed(old: _, new: let updated, flags: _):
+        if case .service(let name, _, _, _) = updated.endpoint {
+          changedNames.insert(name)
+        }
+      default:
+        break
       }
     }
 
@@ -153,9 +162,9 @@ final class LanDiscoveryIOS: NSObject, NetServiceDelegate {
         changed = true
       }
 
-      // Only resolve hosts that do not yet have a resolved IP and port; re-resolving every known
-      // host on each browse tick causes redundant mDNS traffic and churn.
-      if !record.isResolved && resolversByName[name] == nil {
+      // Resolve unresolved hosts and re-resolve services whose mDNS record/interface changed
+      // (e.g. DHCP lease renewal) without re-resolving unchanged hosts on every browse tick.
+      if (!record.isResolved || changedNames.contains(name)) && resolversByName[name] == nil {
         let resolver = NetService(domain: domain, type: type, name: name)
         resolver.delegate = self
         resolversByName[name] = resolver
@@ -258,21 +267,40 @@ final class LanDiscoveryIOS: NSObject, NetServiceDelegate {
         let family = Int32(sockaddrPtr.pointee.sa_family)
         if family == AF_INET, rawBuffer.count >= MemoryLayout<sockaddr_in>.size {
           var addr4 = base.assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr
+          let hostOrder = UInt32(bigEndian: addr4.s_addr)
+          let b0 = UInt8((hostOrder >> 24) & 0xFF)
+          let b1 = UInt8((hostOrder >> 16) & 0xFF)
+          // Reject unspecified (0/8), loopback (127/8), link-local (169.254/16),
+          // Clash/Surge/Mihomo TUN Fake-IP (198.18.0.0/15), and multicast/reserved (>=224).
+          let excludedV4 = b0 == 0
+            || b0 == 127
+            || (b0 == 169 && b1 == 254)
+            || (b0 == 198 && (b1 == 18 || b1 == 19))
+            || b0 >= 224
+          guard !excludedV4 else { return }
           var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
           if inet_ntop(AF_INET, &addr4, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil {
             let ip = String(cString: buffer)
-            if !ip.hasPrefix("127.") && !ip.hasPrefix("169.254.") {
-              ipv4Candidate = ipv4Candidate ?? ip
-            }
+            ipv4Candidate = ipv4Candidate ?? ip
           }
         } else if family == AF_INET6, rawBuffer.count >= MemoryLayout<sockaddr_in6>.size {
           var addr6 = base.assumingMemoryBound(to: sockaddr_in6.self).pointee.sin6_addr
+          let excludedV6: Bool = withUnsafeBytes(of: addr6.__u6_addr.__u6_addr8) { bytes in
+            guard bytes.count == 16 else { return true }
+            let b0 = bytes[0]
+            let b1 = bytes[1]
+            let allZeroPrefix = (0..<15).allSatisfy { bytes[$0] == 0 }
+            if allZeroPrefix && (bytes[15] == 0 || bytes[15] == 1) { return true } // :: or ::1
+            if b0 == 0xFF { return true } // multicast
+            if b0 == 0xFE && (b1 & 0xC0) == 0x80 { return true } // link-local fe80::/10
+            if (b0 & 0xFE) == 0xFC { return true } // ULA fc00::/7
+            return false
+          }
+          guard !excludedV6 else { return }
           var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
           if inet_ntop(AF_INET6, &addr6, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil {
             let ip = String(cString: buffer)
-            if ip != "::1" && !ip.lowercased().hasPrefix("fe80:") {
-              ipv6Candidate = ipv6Candidate ?? ip
-            }
+            ipv6Candidate = ipv6Candidate ?? ip
           }
         }
       }

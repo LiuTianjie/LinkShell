@@ -160,7 +160,8 @@ void ApplyCodecRateProperties(ICodecAPI* api, int bps) {
   const uint32_t bps_u32 = static_cast<uint32_t>(std::clamp(bps, 300'000, 65'000'000));
   const uint32_t max_u32 = static_cast<uint32_t>(
       std::min<int64_t>(65'000'000LL, (static_cast<int64_t>(bps_u32) * 5LL) / 4LL));
-  const uint32_t vbv_u32 = std::max<uint32_t>(65536u, bps_u32 / 8u);
+  // ~125 ms VBV in bytes (bps / 8 / 8 = bps / 64) prevents oversized IDR spikes on Wi-Fi / TURN.
+  const uint32_t vbv_u32 = std::max<uint32_t>(65536u, bps_u32 / 64u);
   SetCodecU32(api, CODECAPI_AVEncCommonMeanBitRate, bps_u32);
   SetCodecU32(api, CODECAPI_AVEncCommonMaxBitRate, max_u32);
   SetCodecU32(api, CODECAPI_AVEncCommonBufferSize, vbv_u32);
@@ -218,6 +219,9 @@ void NativeScreenSender::RawMfEncoder::Reset() {
   width = 0;
   height = 0;
   out_buf_size = 0;
+  has_first_pts = false;
+  last_cap_us = 0;
+  last_pts_100ns = 0;
   cached_vps.clear();
   cached_sps.clear();
   cached_pps.clear();
@@ -562,7 +566,9 @@ bool NativeScreenSender::RawMfEncoder::EncodeTexture(
     ID3D11Texture2D* tex,
     const linkshell::native_core::PendingFrameMeta& input_meta,
     uint32_t use_ltr_slot,
-    std::vector<EncodedFrameOutput>* out_frames) {
+    std::vector<EncodedFrameOutput>* out_frames,
+    bool* out_input_accepted) {
+  if (out_input_accepted) *out_input_accepted = false;
   if (!mft || !tex || !out_frames) return false;
 
   if (codec_api) {
@@ -624,10 +630,26 @@ bool NativeScreenSender::RawMfEncoder::EncodeTexture(
     mem_buf->SetCurrentLength(static_cast<DWORD>(y_bytes + uv_bytes));
     sample->AddBuffer(mem_buf.Get());
   }
-  int64_t dur = 10'000'000 / std::max(1, fps);
-  sample->SetSampleTime(next_pts_100ns);
+  // Strictly monotonic wall-clock capture PTS (100ns units) so variable-rate desktop capture
+  // never starves low-fps frames under MF VBV rate control (parity with MediaFoundationVideoEncoder).
+  int64_t cap_us = input_meta.captured_us > 0 ? static_cast<int64_t>(input_meta.captured_us) : NowMicros();
+  int64_t default_dur = 10'000'000 / std::max(1, fps);
+  int64_t dur = default_dur;
+  int64_t pts_100ns = 0;
+  if (!has_first_pts) {
+    has_first_pts = true;
+    last_cap_us = cap_us;
+    last_pts_100ns = 0;
+    pts_100ns = 0;
+  } else {
+    int64_t delta_100ns = std::clamp<int64_t>((cap_us - last_cap_us) * 10, 10'000, 2'500'000);
+    last_cap_us = cap_us;
+    last_pts_100ns += delta_100ns;
+    pts_100ns = last_pts_100ns;
+    dur = delta_100ns;
+  }
+  sample->SetSampleTime(pts_100ns);
   sample->SetSampleDuration(dur);
-  next_pts_100ns += dur;
 
   if (is_async) {
     for (int tries = 0; tries < 32 && pending_need_input <= 0; ++tries) {
@@ -647,6 +669,7 @@ bool NativeScreenSender::RawMfEncoder::EncodeTexture(
     if (pending_need_input <= 0) return !out_frames->empty();
     pending_need_input -= 1;
     if (FAILED(mft->ProcessInput(0, sample.Get(), 0))) return !out_frames->empty();
+    if (out_input_accepted) *out_input_accepted = true;
     pending_meta.Push(input_meta);
 
     for (int tries = 0; tries < 16; ++tries) {
@@ -670,6 +693,7 @@ bool NativeScreenSender::RawMfEncoder::EncodeTexture(
   }
 
   if (FAILED(mft->ProcessInput(0, sample.Get(), 0))) return false;
+  if (out_input_accepted) *out_input_accepted = true;
   pending_meta.Push(input_meta);
   return DrainOutputSample(out_frames);
 }
@@ -948,21 +972,24 @@ void NativeScreenSender::HandleConfigure(const json& msg) {
   }
 
   auto found = FindDisplay(req_screen);
-  if (!found) {
+  if (!found || found->screen != req_screen) {
     Emit({{"t", "native.configure.error"}, {"requestId", req_id}, {"message", "所选屏幕不可用"}});
     return;
   }
 
-  int out_w = std::min(req_width, std::max(2, found->width)) & ~1;
-  int out_h = std::max(2, static_cast<int>(std::lround(static_cast<double>(out_w) * found->height / std::max(1, found->width)))) & ~1;
-
+  auto [out_w, out_h] = ComputePictureSize(found->width, found->height, req_width);
+  int applied_fps = max_fps_;
+  bool want_audio = false;
   {
     std::lock_guard<std::mutex> lock(cfg_mu_);
     screen_index_ = req_screen;
     display_ = *found;
     max_width_ = req_width;
     max_fps_ = (req_fps == 30 || req_fps == 60 || req_fps == 120) ? req_fps : max_fps_;
+    applied_fps = max_fps_;
     paused_ = req_paused;
+    paused_atomic_.store(req_paused);
+    want_audio = audio_enabled_;
     encoder_reinit_needed_ = true;
     force_next_key_ = true;
   }
@@ -971,6 +998,16 @@ void NativeScreenSender::HandleConfigure(const json& msg) {
     ++capture_wake_seq_;
   }
   capture_wake_cv_.notify_one();
+
+  // Stop audio, sleep inhibition, and input while paused; restore them cleanly on resume.
+  if (req_paused) {
+    awake_.reset();
+    std::lock_guard<std::mutex> alock(audio_mu_);
+    if (audio_) audio_->Stop();
+  } else {
+    if (!awake_) awake_ = std::make_unique<AwakeGuard>();
+    if (want_audio) SetAudio(true);
+  }
 
   input_.SetDisplay(*found);
   input_.SetSuspended(req_paused);
@@ -992,7 +1029,7 @@ void NativeScreenSender::HandleConfigure(const json& msg) {
       {"screen", req_screen},
       {"width", out_w},
       {"height", out_h},
-      {"maxFps", max_fps_},
+      {"maxFps", applied_fps},
       {"paused", req_paused},
   };
   if (req_gen.has_value()) reply["generation"] = *req_gen;
@@ -1000,11 +1037,17 @@ void NativeScreenSender::HandleConfigure(const json& msg) {
 }
 
 void NativeScreenSender::SetAudio(bool enabled) {
-  audio_enabled_ = enabled;
-  if (enabled) {
+  {
+    std::lock_guard<std::mutex> lock(cfg_mu_);
+    audio_enabled_ = enabled;
+  }
+  std::lock_guard<std::mutex> alock(audio_mu_);
+  if (closed_.load()) return;
+  if (enabled && !paused_atomic_.load()) {
     if (!audio_) {
       audio_ = std::make_unique<AudioCapturer>(
           [this](const uint8_t* data, size_t size) {
+            if (paused_atomic_.load() || closed_.load()) return;
             std::lock_guard<std::mutex> lock(transport_mu_);
             if (transport_ && connected_.load()) {
               ls_transport_send_audio(transport_, 0, data, size);
@@ -1027,9 +1070,12 @@ void NativeScreenSender::Close() {
     ++capture_wake_seq_;
   }
   capture_wake_cv_.notify_all();
-  if (audio_) {
-    audio_->Stop();
-    audio_.reset();
+  {
+    std::lock_guard<std::mutex> alock(audio_mu_);
+    if (audio_) {
+      audio_->Stop();
+      audio_.reset();
+    }
   }
   if (capture_thread_.joinable()) capture_thread_.join();
   if (aux_thread_.joinable()) aux_thread_.join();
@@ -1331,8 +1377,7 @@ void NativeScreenSender::InputThreadMain() {
     }
     if (item.is_release_all) {
       input_.ReleaseAll();
-    } else {
-      input_.HandleEvent(item.event, item.is_lossy_pointer);
+    } else if (input_.HandleEvent(item.event, item.is_lossy_pointer)) {
       const int64_t now_ms = NowMillis();
       int64_t prev_act = last_activity_emit_ms_.load();
       if (now_ms - prev_act >= 5000 && last_activity_emit_ms_.compare_exchange_strong(prev_act, now_ms)) {
@@ -1346,13 +1391,18 @@ void NativeScreenSender::CaptureThreadMain() {
   DWORD task_idx = 0;
   HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
 
-  DxgiDuplicationCapturer dxgi(d3d_);
+  std::shared_ptr<D3DContext> active_d3d = d3d_;
+  auto dxgi = std::make_unique<DxgiDuplicationCapturer>(active_d3d);
   GdiAndSecureCapturer gdi;
   RawMfEncoder encoder;
   linkshell::native_core::FrameRateCapper fps_capper;
   int opened_screen = -1;
   bool dxgi_open = false;
   bool using_secure = false;
+  int dxgi_fail_streak = 0;
+  int64_t next_dxgi_retry_ms = 0;
+  int enc_fail_count = 0;
+  int64_t next_enc_retry_ms = 0;
   std::vector<uint8_t> secure_bgra;
   std::vector<EncodedFrameOutput> encoded_outputs;
   D3DContext::PooledNv12 last_nv12_slot{};
@@ -1364,12 +1414,36 @@ void NativeScreenSender::CaptureThreadMain() {
   int64_t last_recovery_tx_us = 0;
 
   auto release_last_slot = [&]() {
-    if (last_nv12_slot.texture && d3d_) {
-      d3d_->ReleaseNv12(std::move(last_nv12_slot));
+    if (last_nv12_slot.texture && active_d3d) {
+      active_d3d->ReleaseNv12(std::move(last_nv12_slot));
     }
     last_nv12_slot = {};
     last_out_w = 0;
     last_out_h = 0;
+  };
+
+  auto recover_d3d_device = [&](const char* reason) {
+    if (ipc_) ipc_->Log(std::string("native sender recovering D3D11 device after ") + reason);
+    release_last_slot();
+    encoder.Reset();
+    dxgi->Close();
+    dxgi_open = false;
+    opened_screen = -1;
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    std::string d3d_err;
+    auto fresh = D3DContext::Create(-1, &d3d_err);
+    if (fresh) {
+      active_d3d = std::move(fresh);
+      dxgi = std::make_unique<DxgiDuplicationCapturer>(active_d3d);
+    } else if (ipc_) {
+      ipc_->Log("native sender D3D11 recreate failed: " + d3d_err);
+    }
+    has_confirmed_ltr = false;
+    ltr_slot_tokens[0] = 0;
+    ltr_slot_tokens[1] = 0;
+    std::lock_guard<std::mutex> lock(cfg_mu_);
+    encoder_reinit_needed_ = true;
+    force_next_key_ = true;
   };
 
   while (running_.load()) {
@@ -1414,9 +1488,7 @@ void NativeScreenSender::CaptureThreadMain() {
         1,
         tuning::kMaxFps);
 
-    const int out_w = std::min(max_w, std::max(2, disp.width)) & ~1;
-    const int out_h =
-        std::max(2, static_cast<int>(std::lround(static_cast<double>(out_w) * disp.height / std::max(1, disp.width)))) & ~1;
+    const auto [out_w, out_h] = ComputePictureSize(disp.width, disp.height, max_w);
 
     // Precise QPC frame-rate pacing: wait until next frame slot BEFORE acquiring DXGI so high-Hz
     // monitors (144/240Hz) coalesce intermediate frames in the OS without burning GPU/encoder work,
@@ -1436,7 +1508,7 @@ void NativeScreenSender::CaptureThreadMain() {
     // Handle UAC / Lock Screen Secure Desktop transitions via LinkShellScreenService pipe.
     const bool default_desk = IsDefaultDesktopActive();
     if (!default_desk && !using_secure) {
-      dxgi.Close();
+      dxgi->Close();
       dxgi_open = false;
       if (gdi.OpenSecurePipe(disp.screen, out_w, out_h, std::min(30, target_fps))) {
         using_secure = true;
@@ -1451,8 +1523,11 @@ void NativeScreenSender::CaptureThreadMain() {
       using_secure = false;
       dxgi_open = false;
       opened_screen = -1;
+      dxgi_fail_streak = 0;
+      next_dxgi_retry_ms = 0;
       if (auto refreshed = FindDisplay(disp.screen)) {
         disp = *refreshed;
+        input_.SetDisplay(disp);
         std::lock_guard<std::mutex> lock(cfg_mu_);
         display_ = disp;
       }
@@ -1476,25 +1551,69 @@ void NativeScreenSender::CaptureThreadMain() {
       } else {
         using_secure = false;
         gdi.CloseSecurePipe();
+        // Reset DXGI/display state on secure pipe EOF so returning to the Default desktop
+        // immediately re-opens DXGI on refreshed monitor geometry.
+        dxgi_open = false;
+        opened_screen = -1;
+        dxgi_fail_streak = 0;
+        next_dxgi_retry_ms = 0;
+        if (IsDefaultDesktopActive()) {
+          if (auto refreshed = FindDisplay(disp.screen)) {
+            disp = *refreshed;
+            input_.SetDisplay(disp);
+            std::lock_guard<std::mutex> lock(cfg_mu_);
+            display_ = disp;
+          }
+        }
         std::unique_lock<std::mutex> wlock(capture_wake_mu_);
         capture_wake_cv_.wait_for(wlock, std::chrono::milliseconds(100));
         continue;
       }
     } else {
-      if (opened_screen != disp.screen || !dxgi_open) {
-        dxgi.Close();
-        dxgi_open = dxgi.Open(disp, nullptr);
+      const int64_t now_ms = NowMillis();
+      if ((opened_screen != disp.screen || !dxgi_open) && now_ms >= next_dxgi_retry_ms) {
+        dxgi->Close();
+        dxgi_open = dxgi->Open(disp, nullptr);
         opened_screen = disp.screen;
         release_last_slot();
         fps_capper.Reset();
+        if (!dxgi_open) {
+          dxgi_fail_streak += 1;
+          next_dxgi_retry_ms = now_ms + std::min(1500, 100 * dxgi_fail_streak);
+        } else {
+          dxgi_fail_streak = 0;
+        }
       }
       if (dxgi_open) {
-        HRESULT hr = dxgi.Acquire(wait_ms, &gpu_frame, &cap_w, &cap_h, &dirty_pct);
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        HRESULT hr = dxgi->Acquire(wait_ms, &gpu_frame, &cap_w, &cap_h, &dirty_pct);
+        if (SUCCEEDED(hr)) {
+          dxgi_fail_streak = 0;
+        } else if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
           timed_out = true;
           dirty_pct = 0;
-        } else if (FAILED(hr)) {
+        } else {
+          dxgi->Close();
           dxgi_open = false;
+          if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+              (active_d3d && active_d3d->IsDeviceRemoved())) {
+            recover_d3d_device("DXGI Acquire device removed/reset");
+            if (auto refreshed = FindDisplay(disp.screen)) {
+              disp = *refreshed;
+              input_.SetDisplay(disp);
+              std::lock_guard<std::mutex> lock(cfg_mu_);
+              display_ = disp;
+            }
+            continue;
+          }
+          // Mode switch / display change (DXGI_ERROR_ACCESS_LOST): re-enumerate displays cleanly.
+          dxgi_fail_streak += 1;
+          next_dxgi_retry_ms = NowMillis() + std::min(500, 50 * dxgi_fail_streak);
+          if (auto refreshed = FindDisplay(disp.screen)) {
+            disp = *refreshed;
+            input_.SetDisplay(disp);
+            std::lock_guard<std::mutex> lock(cfg_mu_);
+            display_ = disp;
+          }
         }
       }
     }
@@ -1529,14 +1648,14 @@ void NativeScreenSender::CaptureThreadMain() {
     bool using_fresh_slot = false;
 
     if (got_secure_frame) {
-      if (d3d_->UploadBgraToNv12Slot(
+      if (active_d3d && active_d3d->UploadBgraToNv12Slot(
               secure_bgra.data(), cap_w, cap_h, cap_w * 4, out_w, out_h, false, 0, 0, &current_slot) &&
           current_slot.texture) {
         encode_tex = current_slot.texture.Get();
         using_fresh_slot = true;
       }
     } else if (gpu_frame) {
-      if (d3d_->ConvertBgraToNv12Slot(
+      if (active_d3d && active_d3d->ConvertBgraToNv12Slot(
               gpu_frame.Get(), cap_w, cap_h, out_w, out_h, false, 0, 0, &current_slot) &&
           current_slot.texture) {
         encode_tex = current_slot.texture.Get();
@@ -1548,7 +1667,7 @@ void NativeScreenSender::CaptureThreadMain() {
       const uint8_t* ptr = nullptr;
       int gw = 0, gh = 0;
       if (gdi.CaptureGdiDirect(disp.bounds, &ptr, &gw, &gh) && ptr) {
-        if (d3d_->UploadBgraToNv12Slot(ptr, gw, gh, gw * 4, out_w, out_h, false, 0, 0, &current_slot) &&
+        if (active_d3d && active_d3d->UploadBgraToNv12Slot(ptr, gw, gh, gw * 4, out_w, out_h, false, 0, 0, &current_slot) &&
             current_slot.texture) {
           encode_tex = current_slot.texture.Get();
           using_fresh_slot = true;
@@ -1562,7 +1681,13 @@ void NativeScreenSender::CaptureThreadMain() {
     }
 
     if (!encode_tex) {
-      if (using_fresh_slot) d3d_->ReleaseNv12(std::move(current_slot));
+      if (using_fresh_slot && active_d3d) active_d3d->ReleaseNv12(std::move(current_slot));
+      if (active_d3d && active_d3d->IsDeviceRemoved()) {
+        recover_d3d_device("NV12 conversion device removed");
+      } else {
+        std::unique_lock<std::mutex> wlock(capture_wake_mu_);
+        capture_wake_cv_.wait_for(wlock, std::chrono::milliseconds(50));
+      }
       continue;
     }
 
@@ -1578,7 +1703,31 @@ void NativeScreenSender::CaptureThreadMain() {
     }
 
     if (reinit_enc || !encoder.mft || encoder.width != out_w || encoder.height != out_h || encoder.fps != target_fps) {
-      encoder.Init(d3d_.get(), out_w, out_h, target_fps, static_cast<int>(advice.target_bitrate_bps), use_hevc, false, use_ltr);
+      const int64_t now_ms = NowMillis();
+      if (!reinit_enc && !encoder.mft && now_ms < next_enc_retry_ms) {
+        if (using_fresh_slot && active_d3d) active_d3d->ReleaseNv12(std::move(current_slot));
+        std::unique_lock<std::mutex> wlock(capture_wake_mu_);
+        capture_wake_cv_.wait_for(wlock, std::chrono::milliseconds(std::min<int64_t>(100, next_enc_retry_ms - now_ms)),
+                                  [this, wake_seq]() { return !running_.load() || capture_wake_seq_ != wake_seq; });
+        continue;
+      }
+      if (encoder.Init(active_d3d.get(), out_w, out_h, target_fps, static_cast<int>(advice.target_bitrate_bps), use_hevc, false, use_ltr)) {
+        enc_fail_count = 0;
+        next_enc_retry_ms = 0;
+      } else {
+        enc_fail_count += 1;
+        const int backoff_ms = std::min(2000, 100 << std::min(enc_fail_count - 1, 4));
+        next_enc_retry_ms = NowMillis() + backoff_ms;
+        if (ipc_ && (enc_fail_count == 1 || (enc_fail_count % 10) == 0)) {
+          ipc_->Log("native sender MF encoder init failed (attempt " + std::to_string(enc_fail_count) +
+                    ", backoff=" + std::to_string(backoff_ms) + "ms)");
+        }
+        if (active_d3d && active_d3d->IsDeviceRemoved()) {
+          if (using_fresh_slot) active_d3d->ReleaseNv12(std::move(current_slot));
+          recover_d3d_device("encoder init device removed");
+          continue;
+        }
+      }
       has_confirmed_ltr = false;
       ltr_slot_tokens[0] = 0;
       ltr_slot_tokens[1] = 0;
@@ -1586,7 +1735,10 @@ void NativeScreenSender::CaptureThreadMain() {
       need_ltr_refresh = false;
     }
     if (!encoder.mft) {
-      if (using_fresh_slot) d3d_->ReleaseNv12(std::move(current_slot));
+      if (using_fresh_slot && active_d3d) active_d3d->ReleaseNv12(std::move(current_slot));
+      std::unique_lock<std::mutex> wlock(capture_wake_mu_);
+      capture_wake_cv_.wait_for(wlock, std::chrono::milliseconds(100),
+                                [this, wake_seq]() { return !running_.load() || capture_wake_seq_ != wake_seq; });
       continue;
     }
 
@@ -1624,7 +1776,9 @@ void NativeScreenSender::CaptureThreadMain() {
     in_meta.dirty_pct = dirty_pct;
 
     encoded_outputs.clear();
-    const bool produced = encoder.EncodeTexture(d3d_.get(), encode_tex, in_meta, confirmed_ltr_slot, &encoded_outputs);
+    bool input_accepted = false;
+    const bool produced = encoder.EncodeTexture(
+        active_d3d.get(), encode_tex, in_meta, confirmed_ltr_slot, &encoded_outputs, &input_accepted);
 
     // Recycle the previous pooled NV12 texture and retain current_slot for idle recovery resend.
     if (using_fresh_slot) {
@@ -1633,6 +1787,31 @@ void NativeScreenSender::CaptureThreadMain() {
       last_out_w = out_w;
       last_out_h = out_h;
     }
+
+    if (input_accepted && in_meta.force_key) {
+      // Clear force_next_key_ as soon as the IDR input is accepted (including 1-frame async
+      // pipeline prime) so Frame #2 does not request a redundant second back-to-back IDR!
+      last_recovery_tx_us = now_qpc_us;
+      std::lock_guard<std::mutex> lock(cfg_mu_);
+      force_next_key_ = false;
+    }
+
+    if (!input_accepted && !produced) {
+      enc_fail_count += 1;
+      if (active_d3d && active_d3d->IsDeviceRemoved()) {
+        recover_d3d_device("EncodeTexture device removed");
+      } else if (enc_fail_count >= 5) {
+        if (ipc_) ipc_->Log("native sender MF encoder stalled repeatedly; re-initializing encoder");
+        encoder.Reset();
+        enc_fail_count = 0;
+        next_enc_retry_ms = NowMillis() + 200;
+      } else {
+        std::unique_lock<std::mutex> wlock(capture_wake_mu_);
+        capture_wake_cv_.wait_for(wlock, std::chrono::milliseconds(50));
+      }
+      continue;
+    }
+    enc_fail_count = 0;
 
     if (!produced || encoded_outputs.empty()) {
       continue;
@@ -1680,7 +1859,7 @@ void NativeScreenSender::CaptureThreadMain() {
   release_last_slot();
   gdi.CloseSecurePipe();
   encoder.Reset();
-  dxgi.Close();
+  dxgi->Close();
   if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
 }
 
@@ -1692,31 +1871,33 @@ void NativeScreenSender::CursorAndStatsThreadMain() {
     if (!connected_.load() || !running_.load()) continue;
     int64_t now = NowMillis();
 
-    if (auto pos = input_.PollCursor(false); pos.has_value()) {
-      uint16_t x_u16 = static_cast<uint16_t>(std::lround(std::clamp(pos->first, 0.0, 1.0) * 65535.0));
-      uint16_t y_u16 = static_cast<uint16_t>(std::lround(std::clamp(pos->second, 0.0, 1.0) * 65535.0));
-      std::lock_guard<std::mutex> lock(transport_mu_);
-      if (transport_) ls_transport_send_cursor(transport_, cursor_seq_++, x_u16, y_u16, 0);
-    }
-
-    if (now - last_shape_ms >= tuning::kShapeIntervalMs) {
-      last_shape_ms = now;
-      if (auto shape = input_.PollShape(false); shape.has_value()) {
-        json payload = {{"t", "shape"}, {"id", shape->id}};
-        if (!shape->png_base64.empty()) {
-          payload["png"] = shape->png_base64;
-          payload["w"] = shape->w;
-          payload["h"] = shape->h;
-          payload["hotX"] = shape->hot_x;
-          payload["hotY"] = shape->hot_y;
-          payload["scale"] = shape->scale;
-          payload["displayW"] = shape->display_w;
-          payload["displayH"] = shape->display_h;
-        }
-        std::string s = payload.dump();
+    if (!paused_atomic_.load()) {
+      if (auto pos = input_.PollCursor(false); pos.has_value()) {
+        uint16_t x_u16 = static_cast<uint16_t>(std::lround(std::clamp(pos->first, 0.0, 1.0) * 65535.0));
+        uint16_t y_u16 = static_cast<uint16_t>(std::lround(std::clamp(pos->second, 0.0, 1.0) * 65535.0));
         std::lock_guard<std::mutex> lock(transport_mu_);
-        if (transport_) {
-          ls_transport_send_control(transport_, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+        if (transport_) ls_transport_send_cursor(transport_, cursor_seq_++, x_u16, y_u16, 0);
+      }
+
+      if (now - last_shape_ms >= tuning::kShapeIntervalMs) {
+        last_shape_ms = now;
+        if (auto shape = input_.PollShape(false); shape.has_value()) {
+          json payload = {{"t", "shape"}, {"id", shape->id}};
+          if (!shape->png_base64.empty()) {
+            payload["png"] = shape->png_base64;
+            payload["w"] = shape->w;
+            payload["h"] = shape->h;
+            payload["hotX"] = shape->hot_x;
+            payload["hotY"] = shape->hot_y;
+            payload["scale"] = shape->scale;
+            payload["displayW"] = shape->display_w;
+            payload["displayH"] = shape->display_h;
+          }
+          std::string s = payload.dump();
+          std::lock_guard<std::mutex> lock(transport_mu_);
+          if (transport_) {
+            ls_transport_send_control(transport_, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+          }
         }
       }
     }

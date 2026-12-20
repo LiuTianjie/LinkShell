@@ -4,6 +4,7 @@
 #include <objbase.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -147,17 +148,31 @@ bool DxgiPresenter::Start(
     content_rect_ = {0, 0, std::max(1, initial_rect.width), std::max(1, initial_rect.height)};
   }
 
-  init_done_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  {
+    std::lock_guard<std::mutex> lock(init_mu_);
+    init_done_ = false;
+    init_ok_ = false;
+    init_error_.clear();
+  }
   frame_ready_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   running_.store(true);
 
   window_thread_ = std::thread(&DxgiPresenter::WindowThreadMain, this, parent_hwnd, initial_rect, holes);
-  WaitForSingleObject(init_done_event_, 5000);
-  CloseHandle(init_done_event_);
-  init_done_event_ = nullptr;
+  bool ok = false;
+  std::string err_copy;
+  {
+    std::unique_lock<std::mutex> lock(init_mu_);
+    bool completed = init_cv_.wait_for(lock, std::chrono::seconds(5), [this]() { return init_done_; });
+    ok = completed && init_ok_;
+    if (!ok) {
+      err_copy = completed && !init_error_.empty()
+                     ? init_error_
+                     : (completed ? "failed to create DXGI viewer window" : "timed out creating DXGI viewer window");
+    }
+  }
 
-  if (!init_ok_) {
-    if (error) *error = init_error_.empty() ? "failed to create DXGI viewer window" : init_error_;
+  if (!ok) {
+    if (error) *error = err_copy;
     Stop();
     return false;
   }
@@ -202,6 +217,7 @@ void DxgiPresenter::ReleaseSwapChainAndDComp() {
     CloseHandle(waitable_object_);
     waitable_object_ = nullptr;
   }
+  waitable_consumed_ = false;
   dcomp_cursor_attached_ = false;
   dcomp_cursor_surface_.Reset();
   dcomp_cursor_visual_.Reset();
@@ -478,9 +494,13 @@ void DxgiPresenter::WindowThreadMain(HWND parent_hwnd, ViewerRect initial_rect, 
       this);
 
   if (!child) {
-    init_error_ = "CreateWindowExW failed: " + std::to_string(GetLastError());
-    init_ok_ = false;
-    if (init_done_event_) SetEvent(init_done_event_);
+    {
+      std::lock_guard<std::mutex> lock(init_mu_);
+      init_error_ = "CreateWindowExW failed: " + std::to_string(GetLastError());
+      init_ok_ = false;
+      init_done_ = true;
+    }
+    init_cv_.notify_all();
     return;
   }
 
@@ -488,16 +508,32 @@ void DxgiPresenter::WindowThreadMain(HWND parent_hwnd, ViewerRect initial_rect, 
   hwnd_.store(child);
   ApplyCutoutRegion(child, initial_rect, initial_holes);
 
-  if (!CreateSwapChain(child, w, h)) {
+  std::string sc_err;
+  if (!CreateSwapChain(child, w, h, &sc_err)) {
     DestroyWindow(child);
     hwnd_.store(nullptr);
-    init_ok_ = false;
-    if (init_done_event_) SetEvent(init_done_event_);
+    {
+      std::lock_guard<std::mutex> lock(init_mu_);
+      init_error_ = std::move(sc_err);
+      init_ok_ = false;
+      init_done_ = true;
+    }
+    init_cv_.notify_all();
     return;
   }
 
-  init_ok_ = true;
-  if (init_done_event_) SetEvent(init_done_event_);
+  {
+    std::lock_guard<std::mutex> lock(init_mu_);
+    init_ok_ = true;
+    init_done_ = true;
+  }
+  init_cv_.notify_all();
+
+  if (!running_.load()) {
+    DestroyWindow(child);
+    hwnd_.store(nullptr);
+    return;
+  }
 
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -507,10 +543,10 @@ void DxgiPresenter::WindowThreadMain(HWND parent_hwnd, ViewerRect initial_rect, 
   hwnd_.store(nullptr);
 }
 
-bool DxgiPresenter::CreateSwapChain(HWND hwnd, int width, int height) {
+bool DxgiPresenter::CreateSwapChain(HWND hwnd, int width, int height, std::string* out_error) {
   ReleaseSwapChainAndDComp();
   if (!device_) {
-    init_error_ = "missing D3D11 device";
+    if (out_error) *out_error = "missing D3D11 device";
     return false;
   }
 
@@ -520,7 +556,7 @@ bool DxgiPresenter::CreateSwapChain(HWND hwnd, int width, int height) {
   if (FAILED(device_->QueryInterface(IID_PPV_ARGS(&dxgi_dev))) ||
       FAILED(dxgi_dev->GetAdapter(&adapter)) ||
       FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) {
-    init_error_ = "failed to query IDXGIFactory4";
+    if (out_error) *out_error = "failed to query IDXGIFactory4";
     return false;
   }
 
@@ -584,20 +620,21 @@ bool DxgiPresenter::CreateSwapChain(HWND hwnd, int width, int height) {
       hr = factory->CreateSwapChainForHwnd(device_, hwnd, &desc, nullptr, nullptr, &sc1);
     }
     if (FAILED(hr) || !sc1) {
-      init_error_ = "CreateSwapChainForHwnd failed: " + std::to_string(hr);
+      if (out_error) *out_error = "CreateSwapChainForHwnd failed: " + std::to_string(hr);
       return false;
     }
     factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
   }
 
   if (FAILED(sc1.As(&swap_chain_)) || !swap_chain_) {
-    init_error_ = "QueryInterface(IDXGISwapChain3) failed";
+    if (out_error) *out_error = "QueryInterface(IDXGISwapChain3) failed";
     ReleaseSwapChainAndDComp();
     return false;
   }
 
   swap_chain_->SetMaximumFrameLatency(1);
   waitable_object_ = swap_chain_->GetFrameLatencyWaitableObject();
+  waitable_consumed_ = false;
   swap_w_ = static_cast<int>(desc.Width);
   swap_h_ = static_cast<int>(desc.Height);
   {
@@ -863,8 +900,11 @@ bool DxgiPresenter::PresentFrame(const DecodedGpuFrame& frame) {
     }
   }
 
-  if (waitable_object_) {
-    WaitForSingleObjectEx(waitable_object_, 16, FALSE);
+  if (waitable_object_ && !waitable_consumed_) {
+    DWORD wait_rc = WaitForSingleObjectEx(waitable_object_, 16, FALSE);
+    if (wait_rc == WAIT_OBJECT_0) {
+      waitable_consumed_ = true;
+    }
   }
 
   ComPtr<ID3D11Texture2D> backbuffer;
@@ -932,6 +972,9 @@ bool DxgiPresenter::PresentFrame(const DecodedGpuFrame& frame) {
     // Driver rejected tearing on this HWND; disable tearing permanently and retry cleanly.
     allow_tearing_.store(false);
     phr = swap_chain_->Present(sync_interval, 0);
+  }
+  if (SUCCEEDED(phr)) {
+    waitable_consumed_ = false;
   }
   if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
     HandleDeviceLost();

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { VoiceSession, type SpeechTransport } from "../src/lib/voice-session";
+import { mergeVoiceTranscript, VoiceSession, type SpeechTransport } from "../src/lib/voice-session";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -172,5 +172,13 @@ describe("native voice input sessions", () => {
     expect(ui.events.send).not.toHaveBeenCalled();
     expect(ui.events.error).toHaveBeenCalledWith("识别超时");
     expect(ui.events.text).toHaveBeenLastCalledWith("尚未确认的文字", "尚未确认的文字");
+  });
+
+  it("merges voice transcripts with locale-aware separators for en, ja, and zh", () => {
+    expect(mergeVoiceTranscript("check the logs", "and fix the bug", "en-US")).toBe("check the logs and fix the bug");
+    expect(mergeVoiceTranscript("hello!", "world", "en-US")).toBe("hello! world");
+    expect(mergeVoiceTranscript("ログを確認", "バグを修正", "ja-JP")).toBe("ログを確認、バグを修正");
+    expect(mergeVoiceTranscript("先检查", "再提交", "zh-CN")).toBe("先检查，再提交");
+    expect(mergeVoiceTranscript("check", "结果", "zh-CN")).toBe("check 结果");
   });
 });

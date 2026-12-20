@@ -58,6 +58,18 @@ function isValidHttpUrl(value: string): boolean {
   }
 }
 
+function sanitizePreviewOrigin(raw: string | undefined): { origin: string; host: string } | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+    return { origin: parsed.origin, host: parsed.host.toLowerCase() };
+  } catch {
+    return undefined;
+  }
+}
+
 function sanitizeObservability(
   value: WebObservabilityOptions | undefined,
 ): WebObservabilityOptions | undefined {
@@ -126,15 +138,23 @@ export function webHandler(options: WebOptions = {}): WebRequestHandler {
   }
   if (directory) load(directory);
 
+  const preview = sanitizePreviewOrigin(options.previewOrigin);
+
   const handler = (request: IncomingMessage, response: ServerResponse, path: string | undefined): boolean => {
     if (!assets.has("/index.html") || !path || !["GET", "HEAD"].includes(request.method ?? "")) return false;
+    const requestHost = (request.headers.host ?? "").trim().toLowerCase();
+    const isPreviewHost = Boolean(preview && requestHost === preview.host);
+    const isPreviewPath = path.startsWith("/preview/");
+    // Match desktop-workspace.ts: a dedicated preview origin only ever serves `/preview/*`, never workspace UI or config.
+    if (isPreviewHost && !isPreviewPath) return false;
+
     let body: Buffer | string | undefined;
     if (path === "/config.js") {
       const observability = sanitizeObservability(options.observability);
       const config = {
         deployment: options.account ? "official" : "self-hosted",
         ...(options.account ? { account: { url: options.account.url, anonKey: options.account.anonKey } } : {}),
-        ...(options.previewOrigin ? { previewOrigin: options.previewOrigin } : {}),
+        ...(preview ? { previewOrigin: preview.origin } : {}),
         ...(observability ? { observability } : {}),
       };
       body = `window.__LINKSHELL_CONFIG__ = ${JSON.stringify(config).replaceAll("<", "\\u003c")};\n`;
@@ -149,9 +169,14 @@ export function webHandler(options: WebOptions = {}): WebRequestHandler {
       "content-length": Buffer.byteLength(body),
       "cache-control": path.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-store",
       "x-content-type-options": "nosniff",
-      "x-frame-options": "DENY",
-      "content-security-policy": "frame-ancestors 'none'",
       "referrer-policy": "no-referrer",
+      // Main workspace routes forbid framing; `/preview/*` must load inside the workspace's cross-origin preview iframe.
+      ...(!isPreviewPath
+        ? {
+            "x-frame-options": "DENY",
+            "content-security-policy": "frame-ancestors 'none'",
+          }
+        : {}),
     });
     response.end(request.method === "HEAD" ? undefined : body);
     return true;

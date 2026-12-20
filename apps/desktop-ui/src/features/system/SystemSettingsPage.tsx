@@ -42,6 +42,7 @@ import {
 } from "../../core";
 import { DesktopIcon } from "../../icons";
 import {
+  AlertDialog,
   Badge,
   Button,
   IconButton,
@@ -53,6 +54,7 @@ import {
   Tabs,
 } from "../../primitives";
 import { applyDesktopAppearance, type ThemeMode } from "../../theme";
+import type { SystemConfirmAction } from "./SystemOverviewPage";
 import { useSystemI18n } from "./system-i18n";
 
 function readAppearanceMode(): ThemeMode {
@@ -74,7 +76,11 @@ function MiddleTruncatedPath({ path }: { path: string }) {
   );
 }
 
-export function SystemSettingsPage() {
+export function SystemSettingsPage({
+  onRequestConfirm,
+}: {
+  onRequestConfirm?: (action: SystemConfirmAction) => void;
+} = {}) {
   const { preference, setPreference, tCore, ts, tm, revealInFiles } = useSystemI18n();
   const activePlatform = useActiveDesktopPlatform();
   const isWin = activePlatform === "windows";
@@ -85,6 +91,8 @@ export function SystemSettingsPage() {
   const revealable = /^(?:\/|[A-Za-z]:[\\/])/.test(homePath);
 
   const [themeMode, setThemeMode] = useState<ThemeMode>(readAppearanceMode);
+  const [pendingHostMode, setPendingHostMode] = useState<"app" | "service" | null>(null);
+  const [confirmingHostMode, setConfirmingHostMode] = useState(false);
   const codeFont = useCodeFontPreferences();
   const hostRunning = isHealthy(state);
 
@@ -410,7 +418,11 @@ export function SystemSettingsPage() {
                     (next === "app" || next === "service") &&
                     next !== hostMode
                   ) {
-                    void setHostMode(next);
+                    if (onRequestConfirm) {
+                      onRequestConfirm({ kind: "set-host-mode", mode: next });
+                    } else {
+                      setPendingHostMode(next);
+                    }
                   }
                 }}
               >
@@ -863,6 +875,43 @@ export function SystemSettingsPage() {
           </p>
         ) : null}
       </section>
+
+      {!onRequestConfirm ? (
+        <AlertDialog
+          open={pendingHostMode !== null}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen && !confirmingHostMode) setPendingHostMode(null);
+          }}
+          title={
+            pendingHostMode === "service"
+              ? ts("confirm.hostModeServiceTitle")
+              : ts("confirm.hostModeAppTitle")
+          }
+          description={
+            pendingHostMode === "service"
+              ? ts("confirm.hostModeServiceDesc")
+              : ts("confirm.hostModeAppDesc")
+          }
+          cancelLabel={ts("modal.cancel")}
+          confirmLabel={
+            pendingHostMode === "service"
+              ? ts("confirm.hostModeServiceAction")
+              : ts("confirm.hostModeAppAction")
+          }
+          destructive
+          loading={confirmingHostMode}
+          onCancel={() => setPendingHostMode(null)}
+          onConfirm={() => {
+            if (!pendingHostMode || confirmingHostMode) return;
+            const targetMode = pendingHostMode;
+            setConfirmingHostMode(true);
+            void setHostMode(targetMode).finally(() => {
+              setConfirmingHostMode(false);
+              setPendingHostMode(null);
+            });
+          }}
+        />
+      ) : null}
     </div>
   );
 }

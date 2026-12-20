@@ -69,9 +69,9 @@ export function writeAccessPassword(home: string, password: string | undefined):
     hash: scryptSync(password, salt, SCRYPT.keylen, SCRYPT).toString("base64"),
     secret: randomBytes(32).toString("base64"),
   };
-  const temp = `${path}.${process.pid}.tmp`;
+  const temp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   writeFileSync(temp, `${JSON.stringify(file)}\n`, { mode: 0o600 });
-  chmodSync(temp, 0o600);
+  if (process.platform !== "win32") chmodSync(temp, 0o600);
   renameSync(temp, path);
 }
 
@@ -96,7 +96,7 @@ export interface AccessControlOptions {
 /** The computer's optional access password. Remote connections must unlock before anything else. */
 export class AccessControl {
   private file: AccessFile | undefined;
-  private readonly failures = new Map<string, { since: number; count: number }>();
+  private readonly failures = new Map<string, { since: number; count: number; inFlight: number }>();
   private readonly maxConcurrentScrypt: number;
   private readonly maxQueuedScrypt: number;
 
@@ -122,25 +122,63 @@ export class AccessControl {
     if (input.token !== undefined && input.password === undefined) {
       return this.verifyToken(file, deviceId, input.token, now) ? { ok: true, ...this.issue(deviceId, now) } : { ok: false, reason: "invalid_token" };
     }
-    const failure = this.failures.get(deviceId);
-    if (failure && now - failure.since < FAILURE_WINDOW_MS && failure.count >= MAX_FAILURES) return { ok: false, reason: "throttled" };
+    let entry = this.failures.get(deviceId);
+    if (entry && now - entry.since >= FAILURE_WINDOW_MS) {
+      if (entry.inFlight === 0) {
+        this.failures.delete(deviceId);
+        entry = undefined;
+      } else {
+        entry.since = now;
+        entry.count = 0;
+      }
+    }
+    if (entry && entry.count + entry.inFlight >= MAX_FAILURES) return { ok: false, reason: "throttled" };
+    if (!entry) {
+      entry = { since: now, count: 0, inFlight: 0 };
+      this.failures.set(deviceId, entry);
+    }
+    // Reserve one slot in this device's failure budget before yielding to async scrypt so
+    // concurrent batch attempts cannot exceed MAX_FAILURES in a single window.
+    entry.inFlight++;
+    const releaseInFlight = () => {
+      entry!.inFlight = Math.max(0, entry!.inFlight - 1);
+      if (entry!.count === 0 && entry!.inFlight === 0 && this.failures.get(deviceId) === entry) {
+        this.failures.delete(deviceId);
+      }
+    };
     const release = await acquireScryptSlot(this.maxConcurrentScrypt, this.maxQueuedScrypt);
-    if (!release) return { ok: false, reason: "throttled" };
+    if (!release) {
+      releaseInFlight();
+      return { ok: false, reason: "throttled" };
+    }
     let matched: boolean;
     try {
       matched = await this.matches(file, input.password ?? "");
+    } catch (error) {
+      releaseInFlight();
+      throw error;
     } finally {
       release();
     }
     // Re-check in case the password was changed or removed while scrypt ran.
-    if (this.file !== file) return { ok: false, reason: "wrong" };
+    if (this.file !== file) {
+      releaseInFlight();
+      return { ok: false, reason: "wrong" };
+    }
     if (matched) {
-      this.failures.delete(deviceId);
+      entry.inFlight = Math.max(0, entry.inFlight - 1);
+      if (this.failures.get(deviceId) === entry) this.failures.delete(deviceId);
       return { ok: true, ...this.issue(deviceId, now) };
     }
-    const currentFailure = this.failures.get(deviceId);
-    if (!currentFailure || now - currentFailure.since >= FAILURE_WINDOW_MS) this.failures.set(deviceId, { since: now, count: 1 });
-    else currentFailure.count++;
+    entry.inFlight = Math.max(0, entry.inFlight - 1);
+    if (this.failures.get(deviceId) === entry) {
+      if (now - entry.since >= FAILURE_WINDOW_MS) {
+        entry.since = now;
+        entry.count = 1;
+      } else {
+        entry.count++;
+      }
+    }
     return { ok: false, reason: "wrong" };
   }
 

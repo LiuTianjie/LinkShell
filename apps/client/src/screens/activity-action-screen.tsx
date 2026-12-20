@@ -76,7 +76,7 @@ function ActivitySelection(params: ActivityRoute) {
   const live = useComputers((state) => state.live);
   const lanHosts = useComputers((state) => state.lanHosts);
   const online = useClient((state) => state.status === "online");
-  const sessionsLoaded = useClient((state) => state.sessionsLoaded);
+  const sessionsSynced = useClient((state) => state.sessionsSynced);
   const ready = useClient((state) => Boolean(state.ready[sessionId]));
   const session = useClient((state) => state.sessions[sessionId]);
   const detail = useCallback((kind: "session" | "terminal", id: string) => {
@@ -98,7 +98,7 @@ function ActivitySelection(params: ActivityRoute) {
   const actions = useActions();
   const connected = computer.key === computerKey;
   const list = !params.action && !params.session && !params.terminal;
-  useSessionSubscription(sessionId, Boolean(selection && connected && online && focused && (!sessionsLoaded || session)));
+  useSessionSubscription(sessionId, Boolean(selection && connected && online && focused && (!sessionsSynced || session)));
 
   useEffect(() => {
     if (!params.action) return;
@@ -156,9 +156,9 @@ function ActivitySelection(params: ActivityRoute) {
       return;
     }
     if (!selection || !online) return;
-    // Fail fast once the host has loaded its session list and this session is gone,
-    // instead of hanging for 20s waiting on ready[sessionId].
-    if (sessionsLoaded && !session && !ready) {
+    // Fail fast ONLY once the current online connection has synced `sessions.list` from the host
+    // (never against a cold-start local SQLite snapshot where a brand-new desktop session is absent).
+    if (sessionsSynced && !session && !ready) {
       started.current = true;
       setError("该会话已不存在，无法提交操作。");
       return;
@@ -183,7 +183,7 @@ function ActivitySelection(params: ActivityRoute) {
     };
     // An uncertain response is never automatically replayed as another approval.
     void submit().catch(() => setError("未能确认操作结果，请打开任务详情查看；不会自动重复提交。"));
-  }, [connected, focused, error, params.action, params.session, params.terminal, selection, online, sessionsLoaded, ready,
+  }, [connected, focused, error, params.action, params.session, params.terminal, selection, online, sessionsSynced, ready,
     computer.key, session, permissions, actions, sessionId, detail, completeAction]);
 
   if (list && connected && online && !error) return <ActivityTaskList initialFilter={params.filter} />;

@@ -724,10 +724,35 @@ describe("direct Rust UDP native screen transport", () => {
 
     expect(helper.endNativeVideo).toHaveBeenCalledWith(nativeId);
     expect(helper.offerVideo).toHaveBeenCalledTimes(1);
-    // WebRTC fallback starts InputControl cleanly after native UDP ends.
+    // WebRTC fallback starts InputControl cleanly after native UDP ends and republishes capabilities.
     expect(startCalls()).toBe(1);
+    expect(socket.sessions("capabilities").length).toBeGreaterThanOrEqual(2);
     expect(socket.messages.some((m) => (m.rtc as { t?: string } | undefined)?.t === "offer")).toBe(true);
     expect(socket.close).not.toHaveBeenCalled();
+  });
+
+  it("publishes WebRTC capabilities when native.fallback arrives before native offer settles", async () => {
+    const helper = new FakeHelper();
+    helper.supportsNativeTransport = true;
+    dependencies.helper = helper;
+    const host = new ScreenShare(() => {});
+    hosts.push(host);
+    const internals = host as unknown as {
+      displays: typeof displays;
+      listDisplays(): Promise<typeof displays>;
+      stream: (...args: unknown[]) => void;
+    };
+    internals.displays = displays;
+    vi.spyOn(internals, "listDisplays").mockResolvedValue(displays);
+    const socket = new FakeSocket();
+    sockets.push(socket);
+    internals.stream(socket, 0, false, true, 1920, 60, false, undefined, true, undefined, false, true, true, "auto");
+    // Request fallback immediately while nativeOpening is still in flight (before initial capabilities()).
+    socket.receive({ t: "native.fallback", reason: "early_fallback" });
+    await settle();
+    expect(helper.offerVideo).toHaveBeenCalledTimes(1);
+    expect(socket.sessions("capabilities")).toHaveLength(1);
+    expect(socket.sessions("capabilities")[0]).toMatchObject({ configure: true, pause: true });
   });
 
   it("avoids spawning InputControl or emitting /stream cursor JSON on native UDP while publishing control trust and native mic controls", async () => {

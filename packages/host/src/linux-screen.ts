@@ -430,6 +430,13 @@ export async function listLinuxDisplays(deps: LinuxProbeDeps = {}): Promise<Linu
   if (displayServer === "wayland") {
     const wlr = await exec("wlr-randr", ["--json"], { timeout: 3000 }).then(({ stdout }) => parseWlrRandrJson(stdout), () => []);
     if (wlr.length > 0) return wlr;
+    if (env.DISPLAY?.trim()) {
+      const xrandr = await exec("xrandr", ["--listactivemonitors"], { timeout: 3000 }).then(
+        ({ stdout }) => parseXrandrActiveMonitors(stdout),
+        () => [],
+      );
+      if (xrandr.length > 0) return xrandr;
+    }
     return [{ index: 0, screen: 0, name: "屏幕" }];
   }
   const monitors = await exec("xrandr", ["--listactivemonitors"], { timeout: 3000 }).then(
@@ -549,14 +556,32 @@ export function buildWaylandFfmpegTranscodeArgs(profile: StreamProfile): string[
 }
 
 /** Builds `gst-launch-1.0` PipeWire capture pipeline args for Wayland (`vaapi`, `x264`, or `mjpeg`). */
-export function buildWaylandGstArgs(encoder: "vaapi" | "x264" | "mjpeg", profile: StreamProfile, level = 0): string[] {
+export function buildWaylandGstArgs(
+  encoder: "vaapi" | "x264" | "mjpeg",
+  profile: StreamProfile,
+  level = 0,
+  options: { pipewireNode?: string } = {},
+): string[] {
   const kbps = Math.max(200, Math.round(profile.bitrate / 1000));
-  const common = ["-q", "pipewiresrc", "do-timestamp=true", "!", "videoconvert", "!", "videoscale", "!"];
+  const widthCap = Math.max(16, profile.width);
+  const node = options.pipewireNode?.trim();
+  const common = [
+    "-q",
+    "pipewiresrc",
+    ...(node ? [`path=${node}`] : []),
+    "do-timestamp=true",
+    "!",
+    "videoconvert",
+    "!",
+    "videoscale",
+    "!",
+  ];
   if (encoder === "vaapi") {
     return [
       ...common,
-      `video/x-raw,format=NV12,framerate=${profile.fps}/1`,
-      "!", "vaapih264enc", "rate-control=cbr", `bitrate=${kbps}`, `keyframe-period=${profile.fps}`,
+      `video/x-raw,format=NV12,width=[16,${widthCap}],framerate=${profile.fps}/1`,
+      // Emit Annex-B Access Unit Delimiters (NAL type 9) for AccessUnitSplitter and disable B-frames for low latency.
+      "!", "vaapih264enc", "rate-control=cbr", `bitrate=${kbps}`, `keyframe-period=${profile.fps}`, "max-bframes=0", "aud=true",
       "!", "h264parse", "config-interval=1",
       "!", "video/x-h264,stream-format=byte-stream,alignment=au",
       "!", "fdsink", "fd=1",
@@ -565,7 +590,7 @@ export function buildWaylandGstArgs(encoder: "vaapi" | "x264" | "mjpeg", profile
   if (encoder === "x264") {
     return [
       ...common,
-      `video/x-raw,format=I420,framerate=${profile.fps}/1`,
+      `video/x-raw,format=I420,width=[16,${widthCap}],framerate=${profile.fps}/1`,
       "!", "x264enc", "tune=zerolatency", "speed-preset=ultrafast", `bitrate=${kbps}`, `key-int-max=${profile.fps}`, "bframes=0", "aud=true",
       "!", "video/x-h264,stream-format=byte-stream,alignment=au",
       "!", "fdsink", "fd=1",
@@ -574,7 +599,7 @@ export function buildWaylandGstArgs(encoder: "vaapi" | "x264" | "mjpeg", profile
   const quality = Math.max(40, Math.min(85, 80 - level * 8));
   return [
     ...common,
-    "videorate", "!", `video/x-raw,framerate=${profile.fps}/1`,
+    "videorate", "!", `video/x-raw,width=[16,${widthCap}],framerate=${profile.fps}/1`,
     "!", "jpegenc", `quality=${quality}`,
     "!", "fdsink", "fd=1",
   ];
@@ -664,23 +689,51 @@ export function buildLinuxCapturePlan(
         command: "wf-recorder",
         args: buildWaylandWfRecorderArgs(profile, { mode: "h264", output: display?.output }),
       };
-    case "wayland-gst-vaapi":
-      return { backend: "wayland-gst-vaapi", format: "h264", command: "gst-launch-1.0", args: buildWaylandGstArgs("vaapi", profile, level) };
-    case "wayland-gst-x264":
-      return { backend: "wayland-gst-x264", format: "h264", command: "gst-launch-1.0", args: buildWaylandGstArgs("x264", profile, level) };
-    case "wayland-gst-mjpeg":
-      return { backend: "wayland-gst-mjpeg", format: "jpeg", command: "gst-launch-1.0", args: buildWaylandGstArgs("mjpeg", profile, level) };
-    case "wayland-ffmpeg-mjpeg":
+    case "wayland-gst-vaapi": {
+      const pipewireNode = env.LINKSHELL_PIPEWIRE_NODE?.trim() || undefined;
+      return { backend: "wayland-gst-vaapi", format: "h264", command: "gst-launch-1.0", args: buildWaylandGstArgs("vaapi", profile, level, { pipewireNode }) };
+    }
+    case "wayland-gst-x264": {
+      const pipewireNode = env.LINKSHELL_PIPEWIRE_NODE?.trim() || undefined;
+      return { backend: "wayland-gst-x264", format: "h264", command: "gst-launch-1.0", args: buildWaylandGstArgs("x264", profile, level, { pipewireNode }) };
+    }
+    case "wayland-gst-mjpeg": {
+      const pipewireNode = env.LINKSHELL_PIPEWIRE_NODE?.trim() || undefined;
+      return { backend: "wayland-gst-mjpeg", format: "jpeg", command: "gst-launch-1.0", args: buildWaylandGstArgs("mjpeg", profile, level, { pipewireNode }) };
+    }
+    case "wayland-ffmpeg-mjpeg": {
+      const pipewireNode = env.LINKSHELL_PIPEWIRE_NODE?.trim() || undefined;
+      const widthCap = Math.max(16, profile.width);
       return {
         backend: "wayland-ffmpeg-mjpeg",
         format: "jpeg",
         command: "gst-launch-1.0",
-        args: ["-q", "pipewiresrc", "do-timestamp=true", "!", "videoconvert", "!", "videoscale", "!", "videorate", "!", `video/x-raw,format=I420,framerate=${profile.fps}/1`, "!", "y4menc", "!", "fdsink", "fd=1"],
+        args: [
+          "-q", "pipewiresrc", ...(pipewireNode ? [`path=${pipewireNode}`] : []), "do-timestamp=true",
+          "!", "videoconvert", "!", "videoscale", "!", "videorate",
+          "!", `video/x-raw,format=I420,width=[16,${widthCap}],framerate=${profile.fps}/1`,
+          "!", "y4menc", "!", "fdsink", "fd=1",
+        ],
         pipeTo: { command: "ffmpeg", args: buildWaylandFfmpegMjpegArgs(profile, "pipe:0", "yuv4mpegpipe") },
       };
+    }
     default:
       return null;
   }
+}
+
+function terminateCaptureChild(child: ChildProcess, force?: boolean): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (force) {
+    try { child.kill("SIGKILL"); } catch {}
+    return;
+  }
+  try { child.kill("SIGTERM"); } catch {}
+  setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill("SIGKILL"); } catch {}
+    }
+  }, 800).unref();
 }
 
 /** Spawns a Wayland/X11 capture pipeline and streams H.264 or JPEG bytes via stdout/stderr. */
@@ -698,9 +751,7 @@ export function spawnLinuxCapture(plan: LinuxCapturePlan): {
       output: primary.stdout!,
       stderrSources: [primary.stderr!],
       children: [primary],
-      stop: (force) => {
-        if (primary.exitCode === null) primary.kill(force ? "SIGKILL" : "SIGTERM");
-      },
+      stop: (force) => terminateCaptureChild(primary, force),
     };
   }
   const source = spawn(plan.command, plan.args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -714,9 +765,8 @@ export function spawnLinuxCapture(plan: LinuxCapturePlan): {
     stderrSources: [source.stderr!, transcoder.stderr!],
     children: [source, transcoder],
     stop: (force) => {
-      const sig = force ? "SIGKILL" : "SIGTERM";
-      if (source.exitCode === null) source.kill(sig);
-      if (transcoder.exitCode === null) transcoder.kill(sig);
+      terminateCaptureChild(source, force);
+      terminateCaptureChild(transcoder, force);
     },
   };
 }
