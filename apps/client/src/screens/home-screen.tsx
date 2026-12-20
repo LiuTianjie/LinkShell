@@ -48,6 +48,7 @@ import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 import { useFloatingTabInset, useHideFloatingTabs } from "@/components/floating-tabs";
 import { PadPaneGlide, PadPaneResizer, PadSidebarHeader, usePadTerminalTabs, usePadToolWidth } from "@/components/pad";
+import { useContentWidth } from "@/lib/content-width";
 import { NEW_SESSION } from "@/components/new-session-action";
 import { PageSearch } from "@/components/page-header";
 import { SessionContent } from "./session-screen";
@@ -422,7 +423,8 @@ function HomeWorkspace() {
     if (showDetail) setDetailVisited(true);
   }, [showDetail]);
   const online = useClient((state) => state.status === "online");
-  const allowEmbeddedTerminal = padRail && split && axis === "row";
+  const duoLandscapeSplit = sideToolbar && split && axis === "row" && !folded;
+  const allowEmbeddedTerminal = (padRail || duoLandscapeSplit) && split && axis === "row";
   const activeTool: Panel | null =
     tool === null ? null : !allowEmbeddedTerminal && (tool === "terminal" || tool === "files") ? null : tool;
   useEffect(() => {
@@ -447,9 +449,10 @@ function HomeWorkspace() {
   });
   const { threePane, showSidebar, sidebarWidth, toolWidth: defaultToolWidth } = splitMetrics;
   const gap = split ? (folded ? layout.gap : 12) : 0;
-  const allowToolResize = padRail && split && axis === "row" && !folded;
+  const allowToolResize = (padRail || duoLandscapeSplit) && split && axis === "row" && !folded;
   const padToolWidth = usePadToolWidth(allowToolResize);
-  const availableForSplit = Math.max(0, width - (showSidebar ? sidebarWidth + gap : 0) - gap - 12);
+  const leftMargin = duoLandscapeSplit && !showSidebar ? 12 : 0;
+  const availableForSplit = Math.max(0, width - (showSidebar ? sidebarWidth + gap : leftMargin) - gap - 12);
   const resolvedTool = padToolWidth.resolve(defaultToolWidth, width, availableForSplit);
   const toolWidth = resolvedTool.width;
   const navigationTop = Platform.OS === "ios" ? (padTabs ? insets.top : navigationLayout.contentTop) : 0;
@@ -482,7 +485,7 @@ function HomeWorkspace() {
       ? layout.before + layout.gap
       : showSidebar && split && axis === "row"
         ? sidebarWidth + gap
-        : 0;
+        : leftMargin;
   // In tabletop/laptop mode, keep the detail pane cleanly below the horizontal hinge
   // so chat messages and the composer never straddle the crease or sit under top overlays.
   const laptopDetailTop = Math.max(paneTop, layout.before + layout.gap);
@@ -687,6 +690,7 @@ function HomeWorkspace() {
                     online={online}
                     tool={activeTool}
                     onToggleTool={toggleTool}
+                    onOpenTerminal={allowEmbeddedTerminal ? padTerminals.openTerminal : undefined}
                   />
                 ) : null}
                 {Platform.OS !== "ios" ? (
@@ -767,6 +771,8 @@ function HomeWorkspace() {
                   suppressChangesAction={showPaneHeader}
                   paneHeader={paneHeader}
                   onOpenPanel={openTool}
+                  onOpenTerminal={allowEmbeddedTerminal ? padTerminals.openTerminal : undefined}
+                  onOpenFiles={allowEmbeddedTerminal ? openFiles : undefined}
                   onDismiss={dismissDetail}
                   panelsBeside={split}
                 />
@@ -853,31 +859,42 @@ function WorkspacePaneHeader({
   online,
   tool,
   onToggleTool,
+  onOpenTerminal,
 }: {
   session: SessionSummary;
   online: boolean;
   tool: Panel | null;
   onToggleTool: (panel: Panel) => void;
+  onOpenTerminal?: () => void;
 }) {
   const { t, pick } = useLocale();
+  const contentWidth = useContentWidth();
+  const [measuredWidth, setMeasuredWidth] = useState<number | null>(null);
+  const headerWidth = measuredWidth ?? (contentWidth > 0 ? contentWidth : null);
+  const compactScreenAction = headerWidth !== null && headerWidth < 500;
+  const showBranch = headerWidth === null || headerWidth >= 360;
   const git = useGitInfo(session.cwd);
   const branch = branchOf(git) ?? session.worktree?.branch;
   const waiting = needsAttention(session);
   const running = session.state === "running";
   return (
     <View
+      onLayout={(event) => {
+        const next = Math.round(event.nativeEvent.layout.width);
+        if (next > 0) setMeasuredWidth((prev) => (prev === next ? prev : next));
+      }}
       style={{
-        minHeight: 52,
-        paddingHorizontal: 14,
-        paddingVertical: 8,
+        minHeight: onOpenTerminal ? 46 : 52,
+        paddingHorizontal: onOpenTerminal ? 12 : 14,
+        paddingVertical: onOpenTerminal ? 5 : 8,
         flexDirection: "row",
         alignItems: "center",
-        gap: 10,
+        gap: onOpenTerminal ? 8 : 10,
         borderBottomWidth: StyleSheet.hairlineWidth,
         borderBottomColor: colors.separator,
       }}
     >
-      <SessionAvatar session={session} size={28} />
+      <SessionAvatar session={session} size={onOpenTerminal ? 26 : 28} />
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
         <Text numberOfLines={1} style={[type.subhead, { color: colors.label, fontWeight: "600" }]}>
           {sessionTitle(session)}
@@ -889,33 +906,56 @@ function WorkspacePaneHeader({
           <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, flexShrink: 1 }]}>
             {baseName(session.cwd)}
           </Text>
-          {branch ? <BranchTag branch={branch} max={18} own={!!session.worktree} /> : null}
+          {branch && showBranch ? <BranchTag branch={branch} max={18} own={!!session.worktree} /> : null}
         </View>
       </View>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
         {online ? (
-          <Pressable
-            onPress={() => {
-              haptics.selection();
-              router.push("/screen");
-            }}
-            accessibilityRole="button"
-            accessibilityLabel={pick({ zh: "打开远程屏幕", en: "Remote screen", ja: "リモート画面" })}
-            hitSlop={4}
-            style={({ pressed }) => ({
-              minHeight: 34,
-              paddingHorizontal: 10,
-              borderRadius: radius.control,
-              borderCurve: "continuous",
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 5,
-              backgroundColor: pressed ? colors.fillStrong : colors.fill,
-            })}
-          >
-            <Icon sf="display" md="desktop_windows" size={14} color={colors.label} />
-            <Text style={[type.caption, { color: colors.label, fontWeight: "600" }]}>{t("nav.screen")}</Text>
-          </Pressable>
+          compactScreenAction ? (
+            <Pressable
+              onPress={() => {
+                haptics.selection();
+                router.push("/screen");
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={pick({ zh: "打开远程屏幕", en: "Remote screen", ja: "リモート画面" })}
+              hitSlop={4}
+              style={({ pressed }) => ({
+                width: 34,
+                height: 34,
+                borderRadius: radius.control,
+                borderCurve: "continuous",
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? colors.fill : "transparent",
+              })}
+            >
+              <Icon sf="display" md="desktop_windows" size={15} color={colors.secondaryLabel} />
+            </Pressable>
+          ) : (
+            <Pressable
+              onPress={() => {
+                haptics.selection();
+                router.push("/screen");
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={pick({ zh: "打开远程屏幕", en: "Remote screen", ja: "リモート画面" })}
+              hitSlop={4}
+              style={({ pressed }) => ({
+                minHeight: 34,
+                paddingHorizontal: 10,
+                borderRadius: radius.control,
+                borderCurve: "continuous",
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                backgroundColor: pressed ? colors.fillStrong : colors.fill,
+              })}
+            >
+              <Icon sf="display" md="desktop_windows" size={14} color={colors.label} />
+              <Text style={[type.caption, { color: colors.label, fontWeight: "600" }]}>{t("nav.screen")}</Text>
+            </Pressable>
+          )
         ) : null}
         {(["changes", "preview"] as const).map((panel) => {
           const active = tool === panel;
@@ -949,6 +989,35 @@ function WorkspacePaneHeader({
             </Pressable>
           );
         })}
+        {onOpenTerminal ? (
+          <Pressable
+            onPress={() => {
+              haptics.selection();
+              if (tool === "terminal") onToggleTool("terminal");
+              else onOpenTerminal();
+            }}
+            accessibilityRole="button"
+            accessibilityState={{ selected: tool === "terminal" }}
+            accessibilityLabel={t("nav.terminals")}
+            hitSlop={4}
+            style={({ pressed }) => ({
+              width: 34,
+              height: 34,
+              borderRadius: radius.control,
+              borderCurve: "continuous",
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: tool === "terminal" ? colors.accentSoft : pressed ? colors.fill : "transparent",
+            })}
+          >
+            <Icon
+              sf="terminal"
+              md="terminal"
+              size={15}
+              color={tool === "terminal" ? colors.accent : colors.secondaryLabel}
+            />
+          </Pressable>
+        ) : null}
       </View>
     </View>
   );

@@ -137,12 +137,16 @@ function countChanges(items: TimelineItem[]): number {
 
 export function SessionScreen() {
   const { id, panel, quickVoice } = useLocalSearchParams<{ id: string; panel?: string; quickVoice?: string }>();
+  const initialPanel: Panel | undefined =
+    panel === "preview" || panel === "changes" || panel === "side" || panel === "terminal" || panel === "files"
+      ? panel
+      : undefined;
   return (
     <AdaptivePage surface="plain">
       <SessionWorkspace
         key={id}
         sessionId={id}
-        initialPanel={panel === "preview" || panel === "changes" || panel === "side" ? panel : undefined}
+        initialPanel={initialPanel}
       >
         <SessionContent sessionId={id} initialQuickVoice={quickVoice === "1"} />
       </SessionWorkspace>
@@ -158,6 +162,8 @@ export function SessionContent({
   suppressChangesAction = false,
   paneHeader,
   onOpenPanel,
+  onOpenTerminal,
+  onOpenFiles,
   onDismiss,
   panelsBeside = false,
   navigationTitle,
@@ -173,6 +179,8 @@ export function SessionContent({
   suppressChangesAction?: boolean;
   paneHeader?: SessionPaneHeaderConfig;
   onOpenPanel?: (panel: Panel) => void;
+  onOpenTerminal?: () => void;
+  onOpenFiles?: () => void;
   onDismiss?: () => void;
   panelsBeside?: boolean;
   initialQuickVoice?: boolean;
@@ -560,8 +568,8 @@ export function SessionContent({
   const summaryArchived = summary?.archived ?? false;
   const summaryCwd = summary?.cwd;
   const summaryNativeId = summary?.nativeId;
-  const paneOpenTerminal = paneHeader?.onOpenTerminal;
-  const paneOpenFiles = paneHeader?.onOpenFiles;
+  const paneOpenTerminal = onOpenTerminal ?? paneHeader?.onOpenTerminal ?? workspace?.openTerminal;
+  const paneOpenFiles = onOpenFiles ?? paneHeader?.onOpenFiles ?? workspace?.openFiles;
 
   const moreMenuItems = useMemo<HeaderMenuItem[]>(() => {
     if (!summaryCwd || summaryNativeId === undefined) return EMPTY_MENU_ITEMS;

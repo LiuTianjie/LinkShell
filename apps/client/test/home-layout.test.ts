@@ -213,4 +213,31 @@ describe("iPad threePane preservation and mini 6 rotation layout", () => {
     expect(metrics.threePane).toBe(false);
     expect(metrics.showSidebar).toBe(false);
   });
+
+  it("collapses sidebar cleanly on unfolded iPhone Duo landscape (~867pt) when right tool pane opens", () => {
+    const contentWidth = 867;
+    const layout = workspaceLayout(contentWidth, 1, [], 669);
+    expect(layout.split).toBe(true);
+    expect(layout.folded).toBe(false);
+    expect(layout.axis).toBe("row");
+
+    const metrics = homeSplitMetrics({
+      width: contentWidth,
+      fontScale: 1,
+      split: layout.split,
+      folded: layout.folded,
+      axis: layout.axis,
+      before: layout.before,
+      after: layout.after,
+      sidebarCollapsed: false,
+      showTools: true,
+      showDetail: true,
+      hasSelection: true,
+      laptopListOpen: false,
+    });
+    expect(metrics.threePane).toBe(false);
+    expect(metrics.showSidebar).toBe(false);
+    expect(metrics.toolWidth).toBeGreaterThanOrEqual(340);
+    expect(contentWidth - 12 - 12 - 12 - metrics.toolWidth).toBeGreaterThanOrEqual(300);
+  });
 });

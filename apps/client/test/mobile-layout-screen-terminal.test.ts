@@ -443,6 +443,21 @@ describe("Mobile layout & navigation invariants", () => {
     expect(homeSource).toContain("allowEmbeddedTerminal ? terminals.filter((entry) => !entry.sessionId) : terminals");
     // Android short landscape split hides FloatingTabs when a session is open.
     expect(homeSource).toContain("hideAndroidTabsForCompactSplit");
+    // Unfolded iPhone Duo landscape shares iPad's resizable right-side tool pane and embedded terminal/files tabs.
+    expect(homeSource).toContain('const duoLandscapeSplit = sideToolbar && split && axis === "row" && !folded;');
+    expect(homeSource).toContain('const allowEmbeddedTerminal = (padRail || duoLandscapeSplit) && split && axis === "row";');
+    expect(homeSource).toContain('const allowToolResize = (padRail || duoLandscapeSplit) && split && axis === "row" && !folded;');
+    expect(homeSource).toContain("onOpenTerminal={allowEmbeddedTerminal ? padTerminals.openTerminal : undefined}");
+    expect(homeSource).toContain("onOpenFiles={allowEmbeddedTerminal ? openFiles : undefined}");
+
+    const workspaceSource = readFileSync(resolve(CLIENT_ROOT, "src/components/session-workspace.tsx"), "utf8");
+    expect(workspaceSource).toContain('const allowEmbeddedTools = (padRail || sideToolbar) && split && axis === "row" && !folded;');
+    expect(workspaceSource).toContain("<PadPaneResizer");
+    expect(workspaceSource).toContain("allowTerminal={allowEmbeddedTools}");
+    expect(workspaceSource).toContain("allowFiles={allowEmbeddedTools}");
+
+    const terminalSource = readFileSync(resolve(CLIENT_ROOT, "src/screens/terminal-screen.tsx"), "utf8");
+    expect(terminalSource).toContain("useIPadKeyboard(embedded && active && embeddedFocused, embedded)");
   });
 
   it("keeps AccountScreen surface unified, never counts connecting relays as online, and deduplicates native mic sync", () => {

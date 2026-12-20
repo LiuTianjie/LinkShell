@@ -96,7 +96,7 @@ export function TerminalContent({
     const sub = Keyboard.addListener("keyboardDidHide", () => setEmbeddedFocused(false));
     return () => sub.remove();
   }, [embedded]);
-  const ipadKeyboard = useIPadKeyboard(embedded && active && embeddedFocused);
+  const ipadKeyboard = useIPadKeyboard(embedded && active && embeddedFocused, embedded);
   // Follow the keyboard frame by frame on standalone mobile screens; embedded iPad
   // panes use `useIPadKeyboard` so floating keyboards work and Yoga doesn't trigger
   // per-frame `terminals.resize` RPC storms.

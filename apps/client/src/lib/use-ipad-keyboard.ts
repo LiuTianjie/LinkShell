@@ -2,10 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Keyboard, Platform, View, useWindowDimensions, type KeyboardEvent, type KeyboardMetrics } from "react-native";
 import { keyboardOverlap } from "./composer-layout";
 
-/** iPad keyboards can move independently of the pane in portrait, landscape, Split View, and Slide Over. */
-export function useIPadKeyboard(focused: boolean) {
+/** iPad and embedded side-pane keyboards can move independently of the pane across orientations and splits. */
+export function useIPadKeyboard(focused: boolean, force = false) {
   const window = useWindowDimensions();
-  const enabled = Platform.OS === "ios" && Platform.isPad;
+  const enabled = Platform.OS === "ios" && (Platform.isPad || force);
   const ref = useRef<View>(null);
   const frame = useRef<KeyboardMetrics | undefined>(undefined);
   const revision = useRef(0);

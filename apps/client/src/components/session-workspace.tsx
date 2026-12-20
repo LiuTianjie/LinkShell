@@ -14,7 +14,10 @@ import { PreviewContent } from "@/screens/preview-screen";
 import type { TerminalInfo } from "@linkshell/wire";
 import { PadFilesPane } from "@/components/pad/pad-files-pane";
 import { PAD_EASE_OUT, PAD_SPRING_SNAPPY, PadSpringPressable } from "@/components/pad/pad-motion";
+import { PadPaneResizer, usePadToolWidth } from "@/components/pad/pad-pane-resizer";
+import { useHasPadTabs, usePadRail } from "@/components/pad/pad-rail-tabs";
 import { PadTerminalPane } from "@/components/pad/pad-terminal-pane";
+import { usePadTerminalTabs } from "@/components/pad/use-pad-terminal-tabs";
 import { useLocale } from "@/lib/locale";
 import { terminalState } from "@/lib/terminals";
 import { ConsumedTopInset, usePageInsets } from "./adaptive-page";
@@ -23,7 +26,7 @@ import { usePorts } from "@/lib/ports";
 import { useClient } from "@/lib/client";
 import { useLayoutGeometry } from "@/lib/use-layout-geometry";
 import { workspaceLayout } from "@/lib/workspace-layout";
-import { homeNavigationLayout } from "@/lib/home-layout";
+import { hasSideToolbar, homeNavigationLayout } from "@/lib/home-layout";
 import { SessionFoldLayoutContext } from "@/lib/session-fold-layout";
 import { colors } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
@@ -42,8 +45,16 @@ const PANEL_ICON: Record<Panel, Pick<IconProps, "sf" | "md">> = {
   terminal: { sf: "terminal", md: "terminal" },
   files: { sf: "folder", md: "folder_open" },
 };
-const Workspace = createContext<{ split: boolean; headerConsumed: boolean; show: (panel: Panel, port?: number) => void } | null>(null);
+const Workspace = createContext<{
+  split: boolean;
+  headerConsumed: boolean;
+  show: (panel: Panel, port?: number) => void;
+  openTerminal?: () => void;
+  openFiles?: () => void;
+} | null>(null);
 export const useSessionWorkspace = () => use(Workspace);
+
+const NOOP = () => {};
 
 /** The conversation and browser stay mounted while the window folds or resizes. */
 export function SessionWorkspace({ sessionId, initialPanel, children }: { sessionId: string; initialPanel?: Panel; children: ReactNode }) {
@@ -51,7 +62,7 @@ export function SessionWorkspace({ sessionId, initialPanel, children }: { sessio
   const geometry = useLayoutGeometry();
   const { width, height } = geometry.frame;
   const regions = geometry.metrics?.divisions ?? [];
-  const { split, folded, gap, axis, before, after } = workspaceLayout(width, window.fontScale, regions, height);
+  const { split, folded, gap: baseGap, axis, before, after } = workspaceLayout(width, window.fontScale, regions, height);
   const [panel, setPanel] = useState<Panel>(initialPanel ?? "changes");
   const [requestedPort, setRequestedPort] = useState<number | null>(null);
   const [toolsOpen, setToolsOpen] = useState(!!initialPanel);
@@ -59,6 +70,11 @@ export function SessionWorkspace({ sessionId, initialPanel, children }: { sessio
   const systemInsets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
   const focused = useIsFocused();
+  const padRail = usePadRail();
+  const padTabs = useHasPadTabs();
+  const sideToolbar = Platform.OS === "ios" && !padTabs && hasSideToolbar(systemInsets);
+  const allowEmbeddedTools = (padRail || sideToolbar) && split && axis === "row" && !folded;
+  const session = useClient((state) => state.sessions[sessionId]);
   const laptop = folded && axis === "column";
   const showPanel = useCallback((next: Panel, nextPort?: number) => {
     if (next === "preview" && typeof nextPort === "number") setRequestedPort(nextPort);
@@ -68,6 +84,21 @@ export function SessionWorkspace({ sessionId, initialPanel, children }: { sessio
   const closeTools = useCallback(() => {
     setToolsOpen(false);
   }, []);
+  useEffect(() => {
+    if (!allowEmbeddedTools && (panel === "terminal" || panel === "files")) {
+      setToolsOpen(false);
+      setPanel("changes");
+    }
+  }, [allowEmbeddedTools, panel]);
+  const padTerminals = usePadTerminalTabs({
+    enabled: allowEmbeddedTools,
+    threePane: false,
+    selected: session,
+    onShowPanel: showPanel,
+    onCollapseSidebar: NOOP,
+  });
+  const openFiles = useCallback(() => showPanel("files"), [showPanel]);
+  const padToolWidth = usePadToolWidth(allowEmbeddedTools);
   useEffect(() => {
     if (Platform.OS !== "android" || !focused || !toolsOpen) return;
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
@@ -84,22 +115,55 @@ export function SessionWorkspace({ sessionId, initialPanel, children }: { sessio
   // Folded panes keep their explicit bounds so content cannot cross the hinge.
   const chatTop = Platform.OS === "ios" && !folded ? 0 : safeTop;
   const headerConsumed = Platform.OS === "android" || chatTop > 0;
-  const context = useMemo(() => ({ split, headerConsumed, show: showPanel }), [split, headerConsumed, showPanel]);
+  const context = useMemo(
+    () => ({
+      split,
+      headerConsumed,
+      show: showPanel,
+      ...(allowEmbeddedTools ? { openTerminal: padTerminals.openTerminal, openFiles } : {}),
+    }),
+    [split, headerConsumed, showPanel, allowEmbeddedTools, padTerminals.openTerminal, openFiles],
+  );
   const bottom = laptop ? insets.bottom : 0;
   const foldLayout = useMemo(() => laptop ? { bottomReserved: bottom } : null, [laptop, bottom]);
-  const chatVisible = split || !toolsOpen;
+  const activeToolsOpen = toolsOpen && (allowEmbeddedTools || (panel !== "terminal" && panel !== "files"));
+  const chatVisible = split || !activeToolsOpen;
+  const gap = allowEmbeddedTools ? 12 : baseGap;
+  const leftMargin = allowEmbeddedTools && sideToolbar ? 12 : 0;
+  const rightMargin = 12;
+  const defaultToolWidth = Math.min(440, Math.max(340, Math.round(width * 0.44)));
+  const availableForSplit = Math.max(0, width - leftMargin - gap - rightMargin);
+  const resolvedTool = padToolWidth.resolve(defaultToolWidth, width, availableForSplit);
+  const toolWidth = resolvedTool.width;
   // In tabletop/laptop mode, keep chat strictly below the horizontal hinge so messages/composer never straddle the crease.
-  const laptopChatTop = Math.max(chatTop, before + gap);
+  const laptopChatTop = Math.max(chatTop, before + baseGap);
   const chat: PaneFrame = laptop
     ? { left: 0, top: laptopChatTop, width, height: Math.max(0, height - laptopChatTop - bottom) }
-    : folded && !toolsOpen
-      ? { left: before + gap, top: chatTop, width: after, height: Math.max(0, height - chatTop) }
-      : { left: 0, top: chatTop, width: chatVisible ? toolsOpen && split ? before : width : 0, height: Math.max(0, height - chatTop) };
+    : folded && !activeToolsOpen
+      ? { left: before + baseGap, top: chatTop, width: after, height: Math.max(0, height - chatTop) }
+      : allowEmbeddedTools
+        ? {
+            left: leftMargin,
+            top: chatTop,
+            width: chatVisible
+              ? Math.max(0, width - leftMargin - (activeToolsOpen ? toolWidth + gap + rightMargin : rightMargin))
+              : 0,
+            height: Math.max(0, height - chatTop),
+          }
+        : { left: 0, top: chatTop, width: chatVisible ? activeToolsOpen && split ? before : width : 0, height: Math.max(0, height - chatTop) };
   const tools: PaneFrame = split && axis === "column"
-    ? { left: 0, top: safeTop, width, height: toolsOpen ? Math.max(0, before - safeTop) : 0 }
-    : { left: toolsOpen ? split ? before + gap : 0 : width, top: safeTop, width: toolsOpen ? Math.max(0, split ? after - 12 : width) : 0, height: Math.max(0, height - safeTop - 12) };
+    ? { left: 0, top: safeTop, width, height: activeToolsOpen ? Math.max(0, before - safeTop) : 0 }
+    : allowEmbeddedTools
+      ? {
+          left: activeToolsOpen ? width - toolWidth - rightMargin : width,
+          top: safeTop,
+          width: activeToolsOpen ? toolWidth : 0,
+          height: Math.max(0, height - safeTop - 12),
+        }
+      : { left: activeToolsOpen ? split ? before + baseGap : 0 : width, top: safeTop, width: activeToolsOpen ? Math.max(0, split ? after - 12 : width) : 0, height: Math.max(0, height - safeTop - 12) };
   const consumedChatTop = Platform.OS === "android" ? insets.top : chat.top;
   const consumedToolsTop = Platform.OS === "android" ? insets.top : tools.top;
+  const safePanel: Panel = !allowEmbeddedTools && (panel === "terminal" || panel === "files") ? "changes" : panel;
   return (
     <Workspace value={context}>
       <View style={{ flex: 1, backgroundColor: colors.plain }}>
@@ -108,9 +172,42 @@ export function SessionWorkspace({ sessionId, initialPanel, children }: { sessio
           <MountedMotionPane fixedWidth={chat.width > 0 ? chat.width : undefined} frame={chat} visible={chatVisible}>
             <ConsumedTopInset height={consumedChatTop}><SessionFoldLayoutContext value={foldLayout}><ComputerPreviewVisible value={chatVisible}>{children}</ComputerPreviewVisible></SessionFoldLayoutContext></ConsumedTopInset>
           </MountedMotionPane>
-          <MountedMotionPane fixedWidth={Math.max(0, split && axis === "row" ? after - 12 : width)} frame={tools} visible={toolsOpen} style={{ borderRadius: radius.panel, borderCurve: "continuous", backgroundColor: colors.background, borderWidth: split ? StyleSheet.hairlineWidth : 0, borderColor: colors.separator }}>
+          {allowEmbeddedTools && activeToolsOpen && chatVisible ? (
+            <PadPaneResizer
+              left={tools.left - gap / 2 - 12}
+              top={tools.top}
+              height={tools.height}
+              toolWidth={toolWidth}
+              minToolWidth={resolvedTool.min}
+              maxToolWidth={resolvedTool.max}
+              workspaceWidth={width}
+              onCommit={padToolWidth.commit}
+              onReset={padToolWidth.reset}
+            />
+          ) : null}
+          <MountedMotionPane
+            fixedWidth={allowEmbeddedTools ? toolWidth : Math.max(0, split && axis === "row" ? after - 12 : width)}
+            frame={tools}
+            visible={activeToolsOpen}
+            style={{ borderRadius: radius.panel, borderCurve: "continuous", backgroundColor: colors.background, borderWidth: split ? StyleSheet.hairlineWidth : 0, borderColor: colors.separator }}
+          >
             <ConsumedTopInset height={consumedToolsTop}>
-              <SessionTools sessionId={sessionId} panel={panel} requestedPort={requestedPort} onPanel={showPanel} onClose={closeTools} active={toolsOpen} />
+              <SessionTools
+                sessionId={sessionId}
+                panel={safePanel}
+                requestedPort={requestedPort}
+                onPanel={showPanel}
+                onClose={closeTools}
+                active={activeToolsOpen}
+                allowTerminal={allowEmbeddedTools}
+                allowFiles={allowEmbeddedTools}
+                terminalId={padTerminals.terminalIdFor(sessionId)}
+                availableTerminals={padTerminals.availableTerminals}
+                onTerminalChange={(nextId) => padTerminals.setTerminalForSession(sessionId, nextId)}
+                onSelectTerminal={padTerminals.selectTerminal}
+                onCloseTerminal={padTerminals.closeTerminal}
+                onCreateTerminal={session ? () => padTerminals.createTerminal(session.id, session.cwd) : undefined}
+              />
             </ConsumedTopInset>
           </MountedMotionPane>
         </View>
