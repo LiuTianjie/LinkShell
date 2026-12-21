@@ -30,6 +30,7 @@ const rpcEvents = [], requests = new Map();
 let connection, forbiddenRPC = false, clipboardNeedsRestore = false, clipboardRestored;
 // Do not inherit account tokens, API keys, proxies, NODE_OPTIONS or a runner's agent configuration.
 const env = {
+  ...Object.fromEntries(['SystemDrive', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'CommonProgramFiles', 'CommonProgramFiles(x86)', 'CommonProgramW6432', 'PROCESSOR_ARCHITECTURE', 'COMPUTERNAME', 'OS'].filter(k => process.env[k]).map(k => [k, process.env[k]])),
   SystemRoot: windows, WINDIR: windows, COMSPEC: join(windows, 'System32/cmd.exe'),
   PATH: [dirname(codexExe), join(target, 'runtime'), join(windows, 'System32'), windows,
     join(windows, 'System32/Wbem'), join(windows, 'System32/WindowsPowerShell/v1.0')].join(';'),
@@ -275,6 +276,9 @@ try {
   }
   assert.ok(inside(artifacts, bundle)); assert.match(relative(artifacts, bundle), /^windows-stage-[^\\/]+[\\/]LinkShell$/);
   for (const name of ['LinkShell.exe', 'runtime/node.exe', 'standalone.json']) assert.ok(await exists(join(bundle, name)), `Missing ${name}`);
+  const ps = join(windows, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const own = await exec(ps, ['-NoProfile','-NonInteractive','-Command',`$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); (Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ProcessId`]);
+  assert.ok(Number(own.stdout.trim()) > 0, 'Isolated environment cannot query its own Windows process');
   let catalog;
   await check('official pinned Codex in an empty account environment', async () => {
     const response = await fetch(codexArchive, { signal: AbortSignal.timeout(120_000) }); assert.equal(response.status, 200);
@@ -296,7 +300,7 @@ try {
       await writeFile(file, (await readFile(file, 'utf8')).replace(/^(#![^\n]*\n)?/, prefix => prefix + `import './${fixture}';\n`));
     }
     await cli('start');
-    const status = await until('bundled Host running with published owner', async () => { const value = await cli('snapshot'); return value.status === 'running' && value.hostOwner !== 'none' && value; });
+    const status = await until('bundled Host running with published owner', async () => { const value = await cli('snapshot'); const pid = await readFile(join(home, 'host.pid'), 'utf8').catch(() => 'missing'); const saved = JSON.parse(await readFile(join(home, 'host-launch.json'), 'utf8').catch(() => '{}')); log(JSON.stringify({snapshot:value.status,owner:value.hostOwner==='none'?'none':value.hostOwner==='external'?'external':'bundle',pid,launchPID:saved.pid,hasBundle:!!saved.appBundle})); return value.status === 'running' && value.hostOwner !== 'none' && value; });
     assert.equal(status.home, home); assert.equal(await physical(status.hostOwner), await physical(target));
     hostPID = Number((await readFile(join(home, 'host.pid'), 'utf8')).trim());
     const child = spawn(join(target, 'LinkShell.exe'), ['--home', home], { env, cwd: user, stdio: 'ignore' }); child.on('error', error => log(safeError(error)));
