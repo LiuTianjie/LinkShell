@@ -330,7 +330,7 @@ describe("TimelineView scrollback & virtualization stability", () => {
     sim.disconnect();
   });
 
-  it("does not re-engage bottom-following on gentle upward scrolls (<72px) or undo concurrent upward scrolls during ResizeObserver", async () => {
+  it("stays detached through a small scroll reversal and resumes only at the actual end", async () => {
     const sessionId = "codex:s-gentle-up";
     const items = makeConversationItems(16);
     const { session, store, connection } = createHarness(sessionId, makeView(sessionId, items));
@@ -358,7 +358,7 @@ describe("TimelineView scrollback & virtualization stability", () => {
     const bottomTop = scroller.scrollTop;
     expect(bottomTop).toBeGreaterThan(1000);
 
-    // 1. Gentle upward scroll of only 24px (still well inside FOLLOW_DISTANCE_PX = 72).
+    // A gentle upward scroll followed by a small trackpad rebound, short of the end.
     await act(async () => {
       scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -24, bubbles: true }));
       scroller.scrollTop = bottomTop - 24;
@@ -368,12 +368,16 @@ describe("TimelineView scrollback & virtualization stability", () => {
       await flushAsync();
     });
 
+    await act(async () => {
+      scroller.scrollTop += 4;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
     // Tail grows (streaming chunk arrives below); scroller must NOT snap back down to bottom.
     tailExtraHeight = 300;
     await act(async () => {
       fireResizeOn(track);
     });
-    expect(scroller.scrollTop).toBe(bottomTop - 24);
+    expect(scroller.scrollTop).toBe(bottomTop - 20);
 
     // 2. Concurrent upward scroll (-180px) happens BEFORE its scroll event, while ResizeObserver
     // fires for a resize below the viewport. `settle()` must preserve the user's -180px scroll.
@@ -385,9 +389,9 @@ describe("TimelineView scrollback & virtualization stability", () => {
     });
     expect(scroller.scrollTop).toBe(scrolledUpTop);
 
-    // 3. Scrolling explicitly DOWN into the bottom zone re-engages follow mode.
+    // 3. Scrolling explicitly DOWN to the end re-engages follow mode.
     await act(async () => {
-      scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight - 10;
+      scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
       scroller.dispatchEvent(new Event("scroll"));
     });
     const nextItems = [
@@ -405,6 +409,34 @@ describe("TimelineView scrollback & virtualization stability", () => {
     expect(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight).toBe(0);
 
     sim.disconnect();
+  });
+
+  it("does not move the reader when a regroup replaces the anchor and the tail expands or contracts", async () => {
+    const sid = "regroup";
+    let items = makeConversationItems(24);
+    const { session, connection, store } = createHarness(sid, makeView(sid, items));
+    await act(async () => root.render(<TimelineView connection={connection} session={session} />));
+    const scroller = container.querySelector<HTMLDivElement>(".ls-timeline-scroller")!;
+    const track = container.querySelector<HTMLDivElement>(".ls-timeline-track")!;
+    let tailHeight = 180;
+    const sim = attachLayoutSimulator(scroller, track, el => el.dataset.entryKey === "a-23" ? tailHeight : 180);
+    try {
+      await act(async () => fireResizeOn(scroller));
+      // Native scrolling has started, but ResizeObserver runs before the first scroll event.
+      const readingTop = scroller.scrollTop - 1400;
+      scroller.scrollTop = readingTop;
+      await act(async () => fireResizeOn(track));
+      expect(scroller.scrollTop).toBe(readingTop);
+      await act(async () => { scroller.dispatchEvent(new Event("scroll")); });
+      for (const h of [1200, 180]) {
+        const anchor = sim.getVisibleEntryIds()[0];
+        expect(anchor).toBeTruthy();
+        items = items.map(item => item.id === anchor ? { ...item, id: `${item.id}-regroup` } : item);
+        tailHeight = h;
+        await act(async () => { store.setState({ views: { [sid]: makeView(sid, items) } }); });
+        expect(scroller.scrollTop).toBe(readingTop);
+      }
+    } finally { sim.disconnect(); }
   });
 
   it("keeps the anchored row mounted and frozen on screen when loadEarlier prepends history in a virtualized session", async () => {
