@@ -903,11 +903,16 @@ describe("Dive Strict Benchmark — D6: In-App Execution, Input Targeting & Exac
     const execActions = vi.fn(async (actions: Array<{ kind: string }>) =>
       actions[0]!.kind === "wait" ? { ok: true, epoch: 0, completed: 1, postAx: finder } : { ok: true, epoch: 0, completed: 1 },
     );
-    const ctx = makeToolCtx({ axDelta, execActions: execActions as never, manageWindow: manageWindow as never });
+    const ctx = makeToolCtx({
+      axDelta,
+      execActions: execActions as never,
+      manageWindow: manageWindow as never,
+      installedAppsProvider: () => ["Calculator"],
+    });
     await executeLiveTool({ id: "k0", name: "press_key", args: { key: "Escape" } }, ctx);
     expect(manageWindow).not.toHaveBeenCalled();
     await executeLiveTool({ id: "k1", name: "press_key", args: { key: "Escape", app: "Calculator" } }, ctx);
-    expect(manageWindow).toHaveBeenCalledWith("focus", expect.any(String), expect.anything());
+    expect(manageWindow).toHaveBeenCalledWith("focus", "Calculator", undefined);
   });
 
   it("[B6.7] click(app=计算器) when Calculator is not running launches it; if it never comes up, nothing is clicked elsewhere", async () => {
