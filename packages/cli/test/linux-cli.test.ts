@@ -233,5 +233,5 @@ describe("logs and shell completions", () => {
     });
     expect(failedLogin.status).toBe(1);
     expect(failedLogin.stderr).toContain("--password-stdin requires --email");
-  });
+  }, 30_000); // Six separate CLI startups share this test budget.
 });
