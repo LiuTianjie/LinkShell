@@ -22,6 +22,10 @@ const run = (command, args, extra = {}) => execFileSync(command, args, { stdio: 
 const capture = (command, args) => execFileSync(command, args, { encoding: 'utf8' }).trim();
 const identity = process.env.LINKSHELL_SIGN_IDENTITY || /"(Developer ID Application: [^"]+)"/.exec(capture('security', ['find-identity', '-v', '-p', 'codesigning']))?.[1];
 if (!identity) throw new Error('A Developer ID Application certificate is required');
+// Packaging copies the locally built workspace packages, not npm's prepacked gateway.
+if (!existsSync(join(root, 'packages/gateway/web-client/index.html'))) {
+  throw new Error('Missing bundled gateway UI: run pnpm --filter @linkshell/gateway build:web before building either architecture');
+}
 mkdirSync(out, { recursive: true });
 const scratch = mkdtempSync(join(out, '.standalone-build-'));
 const app = join(out, 'LinkShell.app');

@@ -74,6 +74,16 @@ export { ACCOUNT_URL, ACCOUNT_ANON_KEY };
 
 let inflightRefresh: Promise<AuthTokens | null> | null = null;
 
+/** Save a rotation already in flight on orderly sidecar exit, without holding a stalled exit open. */
+export async function drainAccountRefreshOnExit(): Promise<void> {
+  const pending = inflightRefresh;
+  if (!pending) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([pending.catch(() => null), new Promise<void>((done) => { timer = setTimeout(done, 500); })]);
+  } finally { clearTimeout(timer); }
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) { resolve(); return; }

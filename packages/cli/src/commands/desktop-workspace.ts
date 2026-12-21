@@ -9,7 +9,7 @@ import type { Socket } from "node:net";
 import WebSocket, { WebSocketServer } from "ws";
 import { localWebSocket } from "@linkshell/host/local-transport";
 import { gatewayStatusSchema, isMethodName, machineInfoSchema, rpcMessageSchema, type GatewayStatus, type MachineEntry, type MachineInfo } from "@linkshell/wire";
-import { ACCOUNT_ANON_KEY, ACCOUNT_URL, getValidToken, loadAuth } from "../auth.js";
+import { ACCOUNT_ANON_KEY, ACCOUNT_URL, drainAccountRefreshOnExit, getValidToken, loadAuth } from "../auth.js";
 import { cachedMembership, cacheMembership } from "../pro-membership.js";
 import { standaloneBundle } from "../utils/standalone.js";
 import { fetchProMembership, fetchReferralSummary, MembershipError } from "../../../client-core/src/pro-membership.js";
@@ -915,7 +915,6 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
         clearTimeout(statePushTimer);
         wsTickets.clear();
         hostWatcher.stop();
-        accountAbort.abort();
         login?.abort.abort();
         for (const client of sseClients) {
           if (!client.destroyed && !client.writableEnded) client.end();
@@ -928,6 +927,7 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
           new Promise<void>((resolve) => server.close(() => resolve())),
           new Promise<void>((resolve) => peers.close(() => resolve())),
           state.flush(),
+          drainAccountRefreshOnExit().finally(() => accountAbort.abort()),
         ]);
       })();
     },

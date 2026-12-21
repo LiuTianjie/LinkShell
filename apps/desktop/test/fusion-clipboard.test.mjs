@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { EventEmitter, once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -35,7 +36,9 @@ function board(initial = {}, options = {}) {
       state.files = paths;
     },
   };
-  return { state, sent, clipboard: new FusionClipboard(port, (m) => sent.push(m), options) };
+  const events = new EventEmitter();
+  const fileEnd = () => once(events, "clip.file.end", { signal: AbortSignal.timeout(10_000) });
+  return { state, sent, fileEnd, clipboard: new FusionClipboard(port, (m) => { sent.push(m); events.emit(m.t, m); }, options) };
 }
 
 test("what is copied goes once, on focus, and again only when it changes", async () => {
@@ -124,12 +127,13 @@ test("outgoing file-clipboard chunks files, enforces size limit, and suppresses 
     writeFileSync(fileA, contentA);
     writeFileSync(fileB, contentB);
 
-    const { state, sent, clipboard } = board(
+    const { state, sent, clipboard, fileEnd } = board(
       { files: [fileA, fileB] },
       { stageRoot, chunkBytes: 512, maxFileBytes: 4096, canSendFiles: () => true },
     );
+    const completed = fileEnd();
     await clipboard.focused();
-    await new Promise((r) => setTimeout(r, 30));
+    await completed;
 
     const startMsg = sent.find((m) => m.t === "clip.file.start");
     const chunks = sent.filter((m) => m.t === "clip.file.chunk");
@@ -147,16 +151,20 @@ test("outgoing file-clipboard chunks files, enforces size limit, and suppresses 
     // Next tick with same file list must not re-send.
     const countBefore = sent.length;
     await clipboard.tick();
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(sent.length, countBefore);
+
 
     // Oversized file transfer is skipped cleanly.
     const oversized = join(workDir, "too-big.bin");
     writeFileSync(oversized, Buffer.alloc(5000, 0x42));
     state.files = [oversized];
     await clipboard.tick();
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(sent.length, countBefore);
+    // A final allowed file drains the serial queue, including both skipped transfers.
+    state.files = [fileB];
+    const drained = fileEnd();
+    await clipboard.tick();
+    await drained;
+    assert.deepEqual(sent.slice(countBefore).map(m => m.t), ["clip.file.start", "clip.file.chunk", "clip.file.end"]);
+    assert.deepEqual(sent[countBefore].files, [{ index: 0, name: "beta.txt", size: contentB.length }]);
     clipboard.dispose();
   } finally {
     rmSync(workDir, { recursive: true, force: true });
