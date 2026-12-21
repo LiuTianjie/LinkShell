@@ -27,7 +27,6 @@ export async function desktopSnapshot(version: string, options: { includeSession
   try { executable = realpathSync(executable); } catch { /* Retain the launch path for diagnosis. */ }
   const home = linkshellDir();
   const account = desktopAccount();
-  const pid = readPid("host");
   const includeSessions = options.includeSessions !== false;
   let liveAccess: { password?: boolean } | undefined;
   const [result, modeStatus] = await Promise.all([
@@ -56,6 +55,8 @@ export async function desktopSnapshot(version: string, options: { includeSession
       ? liveAccess.password
       : await accessPasswordEnabled({ live: false }).catch(() => false),
   };
+  // A just-launched Host may publish its ownership while the first RPC connects.
+  const pid = readPid("host");
   const base = {
     account,
     access,

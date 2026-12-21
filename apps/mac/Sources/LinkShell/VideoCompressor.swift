@@ -54,35 +54,31 @@ final class VideoCompressor {
     return supported
   }
 
-  private static func probeHardware444() -> Bool {
-    let spec: [CFString: Any] = [
-      kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
-      kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
-    ]
-    var created: VTCompressionSession?
-    guard VTCompressionSessionCreate(
-      allocator: nil,
-      width: 64,
-      height: 64,
-      codecType: kCMVideoCodecType_HEVC,
-      encoderSpecification: spec as CFDictionary,
-      imageBufferAttributes: nil,
-      compressedDataAllocator: nil,
-      outputCallback: nil,
-      refcon: nil,
-      compressionSessionOut: &created
-    ) == noErr, let session = created else { return false }
+  // Some encoders accept Main44410 but reject QP bounds above 51 at encode time.
+  // Probe a real IDR before applying the 10-bit offset to a live session.
+  private static let main444QpOffset = probeHardware444(extendedQp: true) ? 12 : 0
+
+  private static func probeHardware444(extendedQp: Bool = false) -> Bool {
+    let size = extendedQp ? 320 : 64
+    let setup = Setup(width: size, height: size, fps: 60, bitrate: 3_000_000, ceiling: nil,
+                      codec: kCMVideoCodecType_HEVC, chroma: .yuv444, speedFirst: true)
+    guard let session = try? Self.session(setup, lowLatency: true, profile: .high, chroma: .yuv444) else { return false }
     defer { VTCompressionSessionInvalidate(session) }
-    guard VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue) == noErr,
-          VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse) == noErr,
-          VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: hevcMain44410ProfileLevel) == noErr else {
-      return false
+    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: setup.bitrate as CFNumber)
+    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: setup.fps as CFNumber)
+    if extendedQp {
+      VTSessionSetProperty(session, key: kVTCompressionPropertyKey_EnableLTR, value: kCFBooleanTrue)
     }
-    VTCompressionSessionPrepareToEncodeFrames(session)
+    guard VTCompressionSessionPrepareToEncodeFrames(session) == noErr else { return false }
+    if extendedQp {
+      VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: 1 as CFNumber)
+      guard VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: 63 as CFNumber) == noErr,
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: 60 as CFNumber) == noErr else { return false }
+    }
 
     var pb: CVPixelBuffer?
     let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
-    guard CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess,
+    guard CVPixelBufferCreate(nil, size, size, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess,
           let pixelBuffer = pb else { return false }
 
     var verified444 = false
@@ -255,7 +251,7 @@ final class VideoCompressor {
   /// VideoToolbox boundary prevents accidental `-12` QP keyframe bloat and `51 - 12 = 39` ceiling
   /// clamping on 10-bit 4:4:4.
   private var vtQpOffset: Int {
-    (codec == kCMVideoCodecType_HEVC && actualChroma == .yuv444) ? 12 : 0
+    (codec == kCMVideoCodecType_HEVC && actualChroma == .yuv444) ? Self.main444QpOffset : 0
   }
 
   private var vtMaxAllowedQp: Int { 51 + vtQpOffset }

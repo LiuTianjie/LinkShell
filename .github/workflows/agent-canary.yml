@@ -21,10 +21,11 @@ jobs:
         os: [ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
-    env:
-      LINKSHELL_REAL_AGENT_REPORT_DIR: ${{ runner.temp }}/linkshell-agent-canary-report
-      CANARY_DIR: ${{ runner.temp }}/linkshell-agent-canary-cli
     steps:
+      - name: Set canary paths on the assigned runner
+        run: |
+          echo "LINKSHELL_REAL_AGENT_REPORT_DIR=$RUNNER_TEMP/linkshell-agent-canary-report" >> "$GITHUB_ENV"
+          echo "CANARY_DIR=$RUNNER_TEMP/linkshell-agent-canary-cli" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
         with:

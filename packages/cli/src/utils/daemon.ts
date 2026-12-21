@@ -289,7 +289,8 @@ function readWindowsProcessCommandLine(pid: number): string | undefined {
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        `Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" | Select-Object Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress`,
+        // A direct WMI object lookup needs no PowerShell module discovery in a cold user profile.
+        `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $p = [wmi]"Win32_Process.Handle='${pid}'"; [Console]::Write([string]$p.CommandLine)`,
       ],
       {
         encoding: "utf8",
@@ -298,7 +299,7 @@ function readWindowsProcessCommandLine(pid: number): string | undefined {
         stdio: ["ignore", "pipe", "ignore"],
       },
     );
-    return parseWindowsProcessQuery(stdout);
+    if (stdout.trim()) return stdout.trim();
   } catch {
     // Fall back to wmic on restricted or older Windows setups.
   }
@@ -445,7 +446,16 @@ export function readPid(service: ServiceName): number | null {
       removePid(service);
       return null;
     }
-    if (!verifyDaemonIdentity(service, pid)) {
+    if (process.platform === "win32") {
+      const command = readProcessCommandLine(pid);
+      // An unavailable process query is not proof of PID reuse. Refuse to act on an
+      // unverified PID, but keep the living daemon's records for the next check.
+      if (!command) return null;
+      if (!matchesServiceProcess(service, command, service === "host" ? readSavedHostEntry(pid) : undefined)) {
+        removePid(service);
+        return null;
+      }
+    } else if (!verifyDaemonIdentity(service, pid)) {
       removePid(service);
       return null;
     }
