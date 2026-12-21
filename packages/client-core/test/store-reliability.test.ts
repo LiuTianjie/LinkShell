@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ContentBlock, MachineInfo, SessionEvent, SessionSummary } from "@linkshell/wire";
 import { HostLink, type LinkStatus } from "../src/host-link.js";
 import { createClientStore, type ClientSnapshot, type OutboxItem } from "../src/store.js";
-import { emptyView } from "../src/timeline.js";
+import { applyEvents, emptyView } from "../src/timeline.js";
 
 const text = (value: string): ContentBlock[] => [{ type: "text", text: value }];
 
@@ -183,6 +183,44 @@ describe("client store reliability", () => {
       blocks: text("Already received by host"),
     });
     expect((store3.getState().views[baseSession.id]?.items[0] as { failed?: boolean }).failed).toBeUndefined();
+  });
+
+  it.each([false, true])("restores a failed prompt to its original turn without resending (snapshot delayed: %s)", async (delayed) => {
+    const id = baseSession.id;
+    const saved: { outbox: OutboxItem[]; snapshot?: ClientSnapshot } = { outbox: [] };
+    const outboxStorage = { load: () => saved.outbox, save: (_: string, items: OutboxItem[]) => { saved.outbox = items; } };
+    const link = new HostLink({ url: "ws://qa" });
+    const send = vi.spyOn(link, "call").mockRejectedValueOnce(new Error("offline")).mockResolvedValue({ delivery: "started" });
+    const store = createClientStore(link, { outboxStorage,
+      snapshotStorage: { load: () => null, save: (_, snap) => { saved.snapshot = snap; } },
+    });
+    // Host timestamps deliberately differ from the local clock: the original neighbor wins.
+    const remote = (seq: number, messageId: string, who: "user_message_chunk" | "agent_message_chunk"): SessionEvent =>
+      ({ sessionId: id, seq, ts: seq * 100, update: { sessionUpdate: who, messageId, content: { type: "text", text: messageId } } });
+    const view = applyEvents(emptyView(id), [remote(1, "previous", "agent_message_chunk")]);
+    store.setState({ sessionsLoaded: true, open: { [id]: true }, sessions: { [id]: baseSession }, views: { [id]: view } });
+    await store.getState().send(id, text("A"), { clientMessageId: "a" });
+    await store.getState().send(id, text("B"), { clientMessageId: "b" });
+    store.setState(state => ({ views: { [id]: applyEvents(state.views[id]!, [
+      remote(2, "local-b", "user_message_chunk"), remote(3, "reply-b", "agent_message_chunk"),
+    ]) } }));
+    const order = ["previous", "local-a", "local-b", "reply-b"];
+    expect(store.getState().views[id]?.items.map(item => item.id)).toEqual(order);
+    expect(send).toHaveBeenCalledTimes(2);
+    store.getState().flushSnapshot();
+    expect(saved.outbox.map(item => item.clientMessageId)).toEqual(["a"]);
+    const next = new HostLink({ url: "ws://qa" });
+    const rpc = vi.spyOn(next, "call").mockResolvedValue({ delivery: "started" });
+    const restored = createClientStore(next, { outboxStorage,
+      snapshotStorage: { load: () => delayed ? Promise.resolve(saved.snapshot) : saved.snapshot, save: () => {} },
+    });
+    await Promise.resolve();
+    expect(restored.getState().views[id]?.items.map(item => item.id)).toEqual(order);
+    expect(restored.getState().views[id]?.items[1]).toMatchObject({ failed: true });
+    expect(rpc).not.toHaveBeenCalled();
+    await restored.getState().retry("a");
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(restored.getState().views[id]?.items.map(item => item.id)).toEqual(["previous", "local-b", "reply-b", "local-a"]);
   });
 
   it("evicts oldest closed views via LRU on closeSession while preserving open and outbox-backed views", () => {

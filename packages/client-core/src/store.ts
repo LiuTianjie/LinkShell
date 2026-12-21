@@ -48,10 +48,13 @@ import {
   applyEvents,
   emptyView,
   findTool,
+  localMessagePosition,
+  type LocalMessagePosition,
   markMessageFailed,
   markMessageAccepted,
   prependEvents,
   removeItem,
+  restoreLocalMessage,
   startWindow,
   type SessionView,
 } from "./timeline.js";
@@ -255,7 +258,7 @@ function eventForSubagent(
   return undefined;
 }
 
-export interface OutboxItem {
+export interface OutboxItem extends LocalMessagePosition {
   clientMessageId: string;
   sessionId: string;
   content: ContentBlock[];
@@ -340,7 +343,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
   const snapshotKey = options.snapshotKey ?? outboxKey;
   const snapshotDebounceMs = Math.max(50, options.snapshotDebounceMs ?? 1500);
   const streamCoalesceMs = Math.max(0, options.streamCoalesceMs ?? 16);
-  const outboxCreatedAt = new Map<string, number>();
+  const outboxPositions = new Map<string, LocalMessagePosition & { createdAt: number }>();
   const dismissedOutbox = new Set<string>();
   let suppressOutboxSave = false;
   let suppressSnapshotSave = false;
@@ -393,7 +396,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
       if (confirmedId && confirmedId in outbox) {
         outbox = { ...outbox };
         delete outbox[confirmedId];
-        outboxCreatedAt.delete(confirmedId);
+        outboxPositions.delete(confirmedId);
         dismissedOutbox.add(confirmedId);
       }
       const records = tasks[event.sessionId] ?? {};
@@ -487,7 +490,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
       if (!pendingEntry || pendingEntry.sessionId !== summary.id) continue;
       if (outbox === outboxIn) outbox = { ...outboxIn };
       delete outbox[queuedId];
-      outboxCreatedAt.delete(queuedId);
+      outboxPositions.delete(queuedId);
       dismissedOutbox.add(queuedId);
       rememberQueued(queuedId, pendingEntry.content);
       const currentView = views[summary.id];
@@ -586,7 +589,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         if (entry.sessionId !== sessionId) continue;
         if (outbox === state.outbox) outbox = { ...state.outbox };
         delete outbox[id];
-        outboxCreatedAt.delete(id);
+        outboxPositions.delete(id);
         dismissedOutbox.add(id);
       }
       return {
@@ -669,7 +672,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         if (accepted) updateView(pending.sessionId, (view) => markMessageAccepted(view, clientMessageId));
         if (result.delivery === "queued") rememberQueued(clientMessageId, pending.content);
         dismissedOutbox.add(clientMessageId);
-        outboxCreatedAt.delete(clientMessageId);
+        outboxPositions.delete(clientMessageId);
         set((state) => {
           if (!(clientMessageId in state.outbox)) return state;
           const outbox = { ...state.outbox };
@@ -691,8 +694,10 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         const reason = error instanceof Error ? error.message.trim().slice(0, 320) : undefined;
         const code = extractRpcErrorCode(error).appCode;
         // A failed enqueue may not have an optimistic bubble yet.
-        updateView(pending.sessionId, (view) => markMessageFailed(view.index[`local-${clientMessageId}`] === undefined
-          ? addOptimisticMessage(view, clientMessageId, pending.content) : view, clientMessageId, reason, code));
+        const { createdAt = Date.now(), ...position } = outboxPositions.get(clientMessageId) ?? {};
+        updateView(pending.sessionId, (view) => markMessageFailed(restoreLocalMessage(view, {
+          kind: "user", id: `local-${clientMessageId}`, blocks: pending.content, ts: createdAt, pending: true, ...position,
+        }), clientMessageId, reason, code));
         return "failed" as const;
       }
     };
@@ -790,7 +795,8 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         // queue, so that is where it shows from the start, not as a sent message first.
         const queues = !sendOptions?.steer && !sendOptions?.now && (session?.state === "running" || session?.state === "waiting" || (session?.queue?.length ?? 0) > 0);
         dismissedOutbox.delete(clientMessageId);
-        outboxCreatedAt.set(clientMessageId, Date.now());
+        const createdAt = Date.now();
+        outboxPositions.set(clientMessageId, { createdAt, ...localMessagePosition(get().views[sessionId]) });
         set((state) => ({ outbox: { ...state.outbox, [clientMessageId]: { sessionId, content } } }));
         if (queues) {
           const attachments = content.filter((block) => block.type !== "text").length;
@@ -803,7 +809,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
           };
           set((state) => ({ queueing: { ...state.queueing, [sessionId]: [...(state.queueing[sessionId] ?? []), entry] } }));
         } else {
-          updateView(sessionId, (view) => addOptimisticMessage(view, clientMessageId, content));
+          updateView(sessionId, (view) => addOptimisticMessage(view, clientMessageId, content, createdAt));
         }
         const delivery = await deliver(clientMessageId, sendOptions?.now || sendOptions?.steer, sendOptions?.steer);
         if (!queues) {
@@ -831,7 +837,16 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
       async retry(clientMessageId) {
         const pending = get().outbox[clientMessageId];
         if (!pending) return;
-        updateView(pending.sessionId, (view) => addOptimisticMessage(view, clientMessageId, pending.content));
+        // Only an explicit retry is a new send attempt. Keep the idempotency key, not the old slot.
+        const createdAt = Date.now();
+        set((state) => {
+          const old = state.views[pending.sessionId] ?? emptyView(pending.sessionId);
+          const base = removeItem(old, `local-${clientMessageId}`);
+          outboxPositions.set(clientMessageId, { createdAt, ...localMessagePosition(base) });
+          return { outbox: { ...state.outbox }, views: { ...state.views,
+            [pending.sessionId]: addOptimisticMessage(base, clientMessageId, pending.content, createdAt),
+          } };
+        });
         const delivery = await deliver(clientMessageId);
         // If the retried prompt queued behind an active turn, drop the optimistic timeline bubble
         // so it shows only in `summary.queue` instead of sticking around as a ghost `pending` bubble.
@@ -844,7 +859,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         const pending = get().outbox[clientMessageId];
         if (!pending) return;
         dismissedOutbox.add(clientMessageId);
-        outboxCreatedAt.delete(clientMessageId);
+        outboxPositions.delete(clientMessageId);
         updateView(pending.sessionId, (view) => removeItem(view, `local-${clientMessageId}`));
         set((state) => {
           const outbox = { ...state.outbox };
@@ -1579,8 +1594,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
             if (existing) {
               for (const item of existing.items) {
                 if (item.kind === "user" && (item.pending || item.failed) && merged.index[item.id] === undefined) {
-                  const items = [...merged.items, item];
-                  merged = { ...merged, items, index: { ...merged.index, [item.id]: items.length - 1 } };
+                  merged = restoreLocalMessage(merged, item);
                 }
               }
             }
@@ -1633,7 +1647,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         clientMessageId,
         sessionId: entry.sessionId,
         content: entry.content,
-        createdAt: outboxCreatedAt.get(clientMessageId) ?? Date.now(),
+        ...(outboxPositions.get(clientMessageId) ?? { createdAt: Date.now() }),
       }));
       try {
         storage.save(outboxKey, items);
@@ -1654,16 +1668,19 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
             if (!item?.clientMessageId || !item.sessionId || !Array.isArray(item.content)) continue;
             if (dismissedOutbox.has(item.clientMessageId) || outbox[item.clientMessageId]) continue;
             const ts = item.createdAt || Date.now();
-            outboxCreatedAt.set(item.clientMessageId, ts);
+            const position: LocalMessagePosition = {
+              ...(Number.isSafeInteger(item.localAfterSeq) && item.localAfterSeq! >= 0 ? { localAfterSeq: item.localAfterSeq } : {}),
+              ...(typeof item.localAfterId === "string" ? { localAfterId: item.localAfterId } : {}),
+            };
+            outboxPositions.set(item.clientMessageId, { createdAt: ts, ...position });
             outbox = { ...outbox, [item.clientMessageId]: { sessionId: item.sessionId, content: item.content } };
             const currentView = views[item.sessionId] ?? emptyView(item.sessionId);
             if (currentView.index[`local-${item.clientMessageId}`] === undefined) {
               views = {
                 ...views,
-                [item.sessionId]: markMessageFailed(
-                  addOptimisticMessage(currentView, item.clientMessageId, item.content, ts),
-                  item.clientMessageId,
-                ),
+                [item.sessionId]: restoreLocalMessage(currentView, {
+                  kind: "user", id: `local-${item.clientMessageId}`, blocks: item.content, ts, failed: true, pending: false, ...position,
+                }),
               };
             }
             changed = true;
@@ -1703,7 +1720,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
       closedViews.clear();
       clearAllImages();
       queuedContent.clear();
-      outboxCreatedAt.clear();
+      outboxPositions.clear();
       dismissedOutbox.clear();
       try {
         options.snapshotStorage?.clear?.(snapshotKey);

@@ -623,11 +623,10 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     expect(spies.sendSpy).toHaveBeenCalledTimes(1);
     // Draft MUST still be preserved!
     expect(composerDrafts.getState().read(draftKey)).toBe("修复登录状态");
-    // ...and it is the only copy: the store's failed entry is discarded so a second Enter can't deliver twice,
-    // and no outbox "发送失败" bar competes with the composer.
+    // Preserve the failed turn; when delivery supplied no timeline row, use the composer fallback.
     const failedId = spies.sendSpy.mock.calls[0]![2]?.clientMessageId;
     expect(failedId).toEqual(expect.any(String));
-    expect(store.getState().discard).toHaveBeenCalledWith(failedId);
+    expect(store.getState().discard).not.toHaveBeenCalledWith(failedId);
     expect(container.querySelector(".ls-composer-send-error")?.textContent).toMatch(/输入和附件已保留|text and attachments are kept/);
 
     // 4. Busy steer button (`now: true`) clears draft when delivery succeeds
@@ -2135,6 +2134,7 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
         const current = state.views[sessionId] ?? initialView;
         const items = [...current.items, failedItem];
         return {
+          outbox: { ...state.outbox, [id]: { sessionId, content: blocks } },
           status: "reconnecting",
           ready: {},
           views: {
@@ -2172,9 +2172,10 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
 
     const sentId = spies.sendSpy.mock.calls[0]?.[2]?.clientMessageId;
     expect(sentId).toEqual(expect.any(String));
-    // While disconnected, draft stays safe and disconnect prompt is visible.
+    // The disconnected send stays actionable at the original message, not under the composer.
     expect(composerDrafts.getState().read(draftKey)).toBe("继续");
-    expect(container.querySelector(".ls-composer-send-error")?.textContent).toMatch(
+    expect(container.querySelector(".ls-composer-send-error")).toBeNull();
+    expect(container.querySelector(`[data-turn-item-id="local-${sentId}"]`)?.textContent).toMatch(
       /连接断开了，连上后再试|connection dropped/i,
     );
 

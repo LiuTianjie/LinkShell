@@ -51,7 +51,7 @@ import {
   type ToolItem,
   type TurnTimelineRow,
 } from "@linkshell/client-core";
-import type { ContentBlock, SessionSummary } from "@linkshell/wire";
+import { RpcError, type AppErrorCode, type ContentBlock, type SessionSummary } from "@linkshell/wire";
 import {
   changeStat,
   reportDesktopError,
@@ -1632,6 +1632,7 @@ const UserTurnRow = memo(function UserTurnRow({
   onOpenImage: (src: string, alt: string) => void;
 }) {
   const copy = useSessionCopy();
+  const { locale } = useI18n();
 
   const parsedView = useMemo(() => userMessageView(item.blocks), [item.blocks]);
   const rawText = useMemo(() => userMessageText(item.blocks), [item.blocks]);
@@ -1665,6 +1666,11 @@ const UserTurnRow = memo(function UserTurnRow({
   }
 
   const localClientId = item.id.startsWith("local-") ? item.id.slice("local-".length) : undefined;
+
+  const failure = item.failed && (item.failureCode || item.failureReason)
+    ? describeActionError(item.failureCode ? RpcError.app(item.failureCode as AppErrorCode, item.failureReason ?? "") : item.failureReason,
+        copy.failedDelivery, locale)
+    : undefined;
 
   const handleForkHere = async () => {
     if (!online) return;
@@ -1738,7 +1744,7 @@ const UserTurnRow = memo(function UserTurnRow({
         {item.pending && <span>{item.accepted ? copy.acceptedDelivery : copy.pendingDelivery}</span>}
         {item.failed && localClientId && (
           <>
-            <span style={{ color: "var(--ls-fg-2)" }}>{copy.failedDelivery}</span>
+            <span style={{ color: "var(--ls-fg-2)" }}>{copy.failedDelivery}{failure && failure !== copy.failedDelivery ? ` · ${failure}` : ""}</span>
             <Button
               variant="secondary"
               size="sm"

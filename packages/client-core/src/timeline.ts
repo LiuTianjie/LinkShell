@@ -42,6 +42,9 @@ export type TimelineItem =
       ts: number;
       /** Sent from this device and not yet confirmed by the host. */
       pending?: boolean;
+      /** Last host event already visible when this local prompt was sent. Absent on legacy outbox records. */
+      localAfterSeq?: number;
+      localAfterId?: string;
       /** The host took it: it shows as said while the agent's own copy is on its way. */
       accepted?: boolean;
       failed?: boolean;
@@ -206,15 +209,30 @@ export function emptyView(sessionId: string): SessionView {
 
 // ── helpers ──────────────────────────────────────────────────────────
 
-/** Local unsent/failed messages stay anchored below all server history so replay never strands them at index 0. */
+type LocalUserItem = Extract<TimelineItem, { kind: "user" }>;
+
+export type LocalMessagePosition = Pick<LocalUserItem, "localAfterSeq" | "localAfterId">;
+
+export function localMessagePosition(view?: SessionView): LocalMessagePosition {
+  const after = view && lastServerItem(view.items);
+  return { ...(view && view.lastSeq > 0 ? { localAfterSeq: view.lastSeq } : {}), ...(after ? { localAfterId: after.id } : {}) };
+}
+
+function isLocalBubble(item: TimelineItem): item is LocalUserItem & ({ pending: true } | { failed: true }) {
+  return item.kind === "user" && Boolean(item.pending || item.failed);
+}
+
+/** Failed and unacknowledged sends aren't server turn boundaries. */
 function isUnsentLocal(item: TimelineItem): boolean {
   return item.kind === "user" && Boolean(item.failed || (item.pending && !item.accepted));
 }
 
-function unsentTailStart(items: readonly TimelineItem[]): number {
-  let i = items.length;
-  while (i > 0 && isUnsentLocal(items[i - 1]!)) i -= 1;
-  return i;
+/** The host log is ordered by sequence. Only the local bubble needs a position on restore;
+ * never sort the server history by wall clock (its timestamps need not be monotonic). */
+function positionByTime(items: readonly TimelineItem[], ts: number): number {
+  let pos = items.length;
+  while (pos > 0 && items[pos - 1]!.ts > ts) pos--;
+  return pos;
 }
 
 function lastServerItem(items: readonly TimelineItem[]): TimelineItem | undefined {
@@ -309,66 +327,54 @@ function patchView(view: SessionView, patch: Partial<SessionView>, batch?: Batch
   return next;
 }
 
-function upsert(view: SessionView, item: TimelineItem, batch?: BatchState): SessionView {
+function upsert(view: SessionView, item: TimelineItem, batch?: BatchState, insertAt?: number): SessionView {
   const at = view.index[item.id];
-  const unsent = isUnsentLocal(item);
-  const tailStart = unsentTailStart(view.items);
-
-  if (at === undefined) {
-    const items = mutableItems(view, batch);
-    const index = mutableIndex(view, batch);
-    if (unsent || tailStart === items.length) {
-      const pos = items.length;
-      items.push(item);
-      index[item.id] = pos;
-      if (batch) trackBatchItem(batch, items, pos, item);
-    } else {
-      items.push(items[items.length - 1]!);
-      for (let i = items.length - 1; i > tailStart; i -= 1) {
-        const moved = items[i - 1]!;
-        items[i] = moved;
-        index[moved.id] = i;
-      }
-      items[tailStart] = item;
-      index[item.id] = tailStart;
-      if (batch) trackBatchItem(batch, items, tailStart, item);
-    }
-    return patchView(view, { items, index }, batch);
-  }
-
-  if (!unsent && at >= tailStart) {
-    const items = mutableItems(view, batch);
-    if (at === tailStart) {
-      items[at] = item;
-      if (batch) trackBatchItem(batch, items, at, item);
-      return patchView(view, { items }, batch);
-    }
-    const index = mutableIndex(view, batch);
-    for (let i = at; i > tailStart; i -= 1) {
-      const moved = items[i - 1]!;
-      items[i] = moved;
-      index[moved.id] = i;
-    }
-    items[tailStart] = item;
-    index[item.id] = tailStart;
-    if (batch) trackBatchItem(batch, items, tailStart, item);
-    return patchView(view, { items, index }, batch);
-  }
-
-  if (unsent && at < tailStart) {
-    const items = mutableItems(view, batch);
-    const index = mutableIndex(view, batch);
-    items.splice(at, 1);
-    items.push(item);
-    for (let i = at; i < items.length; i += 1) index[items[i]!.id] = i;
-    if (batch) rebuildBatchSets(batch, items);
-    return patchView(view, { items, index }, batch);
-  }
-
   const items = mutableItems(view, batch);
-  items[at] = item;
-  if (batch) trackBatchItem(batch, items, at, item);
-  return patchView(view, { items }, batch);
+  if (at !== undefined) {
+    // Failure, acknowledgement, streamed chunks and a matching host echo update the same row.
+    items[at] = item;
+    if (batch) trackBatchItem(batch, items, at, item);
+    return patchView(view, { items }, batch);
+  }
+
+  let pos = insertAt ?? items.length;
+  if (insertAt === undefined && !isLocalBubble(item)) {
+    // Only *older* replayed history belongs before trailing drafts. Live messages and
+    // replies belong after them, even if the computer and this device have different clocks.
+    while (pos > 0) {
+      const draft = items[pos - 1]!;
+      if (!isLocalBubble(draft)) break;
+      const older = draft.localAfterSeq !== undefined
+        ? Math.max(view.startSeq, view.lastSeq) < draft.localAfterSeq
+        : item.ts < draft.ts;
+      if (!older) break;
+      pos--;
+    }
+  }
+  const index = mutableIndex(view, batch);
+  if (pos === items.length) {
+    items.push(item);
+    index[item.id] = pos;
+    if (batch) trackBatchItem(batch, items, pos, item);
+  } else {
+    items.splice(pos, 0, item);
+    for (let i = pos; i < items.length; i++) index[items[i]!.id] = i;
+    if (batch) rebuildBatchSets(batch, items);
+  }
+  return patchView(view, { items, index }, batch);
+}
+
+/** Either storage source may arrive first. An existing server echo always wins. */
+export function restoreLocalMessage(view: SessionView, item: LocalUserItem): SessionView {
+  if (view.index[item.id] !== undefined) return view;
+  const anchor = item.localAfterId === undefined ? undefined : view.index[item.localAfterId];
+  let pos: number;
+  if (anchor !== undefined) pos = anchor + 1;
+  else if (item.localAfterSeq !== undefined && view.startSeq >= item.localAfterSeq) pos = 0;
+  else if (item.localAfterSeq !== undefined && view.lastSeq > 0 && view.lastSeq <= item.localAfterSeq) pos = view.items.length;
+  else pos = positionByTime(view.items, item.ts);
+  while (pos < view.items.length && isLocalBubble(view.items[pos]!) && view.items[pos]!.ts <= item.ts) pos++;
+  return upsert(view, item, undefined, pos);
 }
 
 function get<K extends TimelineItem["kind"]>(view: SessionView, id: string, kind: K): Extract<TimelineItem, { kind: K }> | undefined {
@@ -1202,6 +1208,8 @@ function joinItem(
     return { ...later, text: replaced ? later.text : earlier.text + later.text, ts: earlier.ts };
   }
   if (earlier.kind === "user" && later.kind === "user") {
+    // Paging may discover that a locally failed delivery really did reach the host.
+    if (later.pending || later.failed) return earlier;
     const blocks = mergeText([...earlier.blocks, ...later.blocks]);
     return { ...later, blocks, agentMessages: agentInboxMessages(blocks), ts: earlier.ts };
   }
@@ -1286,10 +1294,18 @@ function joinViews(earlier: SessionView, later: SessionView): SessionView {
       joined.add(item.id);
     }
   }
+  let atPageBoundary = true;
   for (const item of later.items) {
+    if (!isLocalBubble(item)) atPageBoundary = false;
     if (!joined.has(item.id)) {
       copyItemFlags(laterMeta, outMeta, item.id);
-      items.push(item);
+      // A draft older than the previously loaded window can fall inside this new page.
+      if (atPageBoundary && isLocalBubble(item)) {
+        const anchor = item.localAfterId === undefined ? -1 : items.findIndex(it => it.id === item.localAfterId);
+        let pos = anchor >= 0 ? anchor + 1 : positionByTime(items, item.ts);
+        while (pos < items.length && isLocalBubble(items[pos]!) && items[pos]!.ts <= item.ts) pos++;
+        items.splice(pos, 0, item);
+      } else items.push(item);
     }
   }
   const index: Record<string, number> = {};
@@ -1361,7 +1377,12 @@ export function prependEvents(view: SessionView, events: SessionEvent[], startSe
  * the host has it already, and only the agent's own copy is still to come.
  */
 export function addOptimisticMessage(view: SessionView, clientMessageId: string, blocks: ContentBlock[], ts = Date.now(), accepted = false): SessionView {
-  return upsert(view, { kind: "user", id: `local-${clientMessageId}`, blocks, ts, pending: true, ...(accepted ? { accepted: true } : {}) });
+  const id = `local-${clientMessageId}`;
+  const current = get(view, id, "user");
+  const base = current?.failed ? removeItem(view, id) : view;
+  return upsert(base, { kind: "user", id, blocks, ts, pending: true,
+    ...localMessagePosition(base), ...(accepted ? { accepted: true } : {}),
+  }, undefined, base.items.length);
 }
 
 export function markMessageFailed(view: SessionView, clientMessageId: string, failureReason?: string, failureCode?: string): SessionView {

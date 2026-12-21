@@ -239,7 +239,7 @@ describe("Deliverable 1: Durable outbox & snapshot persistence (store-persistenc
         clientMessageId: "msg-2",
         sessionId: "sess-1",
         content: [{ type: "text", text: "durable item" }],
-        createdAt: 2000,
+        createdAt: 2000, localAfterId: "previous-turn", localAfterSeq: 12,
       },
     ];
     persistence.outboxStorage?.save(persistence.outboxKey!, nextItems);
@@ -543,7 +543,7 @@ describe("Deliverable 2, 3 & 4: Composer U1 idempotency, attachments, queued res
     expect(id1).toBeTruthy();
     expect(id2).toBe(id1);
 
-    // Edit the draft -> MUST mint a NEW clientMessageId and discard the superseded one
+    // New text gets a new id without discarding the preceding failed turn.
     await act(async () => {
       setTextareaValue(textarea, "Ship release v2 with notes");
     });
@@ -555,7 +555,7 @@ describe("Deliverable 2, 3 & 4: Composer U1 idempotency, attachments, queued res
     const id3 = (spies.sendSpy.mock.calls[2]?.[2] as { clientMessageId?: string })?.clientMessageId;
     expect(id3).toBeTruthy();
     expect(id3).not.toBe(id1);
-    expect(spies.discardSpy).toHaveBeenCalledWith(id1);
+    expect(spies.discardSpy).not.toHaveBeenCalledWith(id1);
   });
 
   it("U1: NewSessionWorkspace reuses clientMessageId and requestId on unedited retry and rejects invalid /clear args inline", async () => {

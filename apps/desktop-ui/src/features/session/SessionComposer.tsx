@@ -364,6 +364,16 @@ export const SessionComposer = memo(function SessionComposer({
     [clearPendingSubmission, clearSubmitted, draftKey, setPastedBlocks],
   );
 
+  // A legacy host can echo the same submission under a different id. Remove only the
+  // leftover failed copy after confirmation, never the confirmed row or an unrelated failure.
+  const removeConfirmedFailure = useCallback((id: string) => {
+    const state = connection.store.getState();
+    const view = state.views[session.id];
+    const at = view?.index[`local-${id}`];
+    const item = at === undefined ? undefined : view?.items[at];
+    if (item?.kind === "user" && item.failed && state.outbox[id]) state.discard(id);
+  }, [connection.store, session.id]);
+
   // Reconcile a submission that actually reached the host before a network blip or timeout:
   // once the host confirms it via timeline echo or queue summary, clear the unedited draft and error.
   const pendingConfirmed = useMemo(() => {
@@ -388,6 +398,7 @@ export const SessionComposer = memo(function SessionComposer({
 
   useEffect(() => {
     if (!pendingSubmission || !pendingConfirmed) return;
+    removeConfirmedFailure(pendingSubmission.clientMessageId);
     const snapshot =
       submittedDraftRef.current?.clientMessageId === pendingSubmission.clientMessageId
         ? submittedDraftRef.current
@@ -415,6 +426,7 @@ export const SessionComposer = memo(function SessionComposer({
     pastedBlocks,
     pendingConfirmed,
     pendingSubmission,
+    removeConfirmedFailure,
     setPastedBlocks,
     text,
   ]);
@@ -436,6 +448,7 @@ export const SessionComposer = memo(function SessionComposer({
     ) {
       return;
     }
+    removeConfirmedFailure(pendingReview.submission.clientMessageId);
     reviewPendingSubmissionRef.current = undefined;
     setHasReviewPending(false);
     const prompt = formatDiffReviewPrompt(reviews);
@@ -447,7 +460,7 @@ export const SessionComposer = memo(function SessionComposer({
       diffReviewStore.getState().clearSession(reviewKey);
     }
     clearSendErrorForSubmission(pendingReview.submission.clientMessageId);
-  }, [clearSendErrorForSubmission, reconcileView, reviewKey, reviews, session.queue]);
+  }, [clearSendErrorForSubmission, reconcileView, removeConfirmedFailure, reviewKey, reviews, session.queue]);
 
   const isRunning = session.state === "running" || viewTurnActive;
   const driver = viewDriver ?? session.driver;
@@ -793,14 +806,11 @@ export const SessionComposer = memo(function SessionComposer({
       const priorPending = useOverride
         ? reviewPendingSubmissionRef.current?.submission
         : composerPendingSubmissions.getState().read(draftKey);
-      const { submission, supersededClientMessageId } = resolveSubmissionId(
+      const { submission } = resolveSubmissionId(
         priorPending,
         blocks,
         () => crypto.randomUUID(),
       );
-      if (supersededClientMessageId) {
-        connection.store.getState().discard(supersededClientMessageId);
-      }
       const baselineView = connection.store.getState().views[session.id] ?? emptyView(session.id);
       const baselineLastSeq = baselineView.lastSeq;
       const baselineTailItemId = lastConfirmedItemId(baselineView);
@@ -836,9 +846,8 @@ export const SessionComposer = memo(function SessionComposer({
       });
 
       if (delivery === "failed") {
-        // One owner for a failed send: the composer keeps the text, attachments, and `pendingSubmission`
-        // so an unedited retry reuses the exact same `clientMessageId`, while discarding the store's
-        // duplicate failed card from the timeline.
+        // Keep the draft for editing. The failed message and its retry/discard actions
+        // belong to its original turn, not to the next submission from this composer.
         const failedState = connection.store.getState();
         const failedView = failedState.views[session.id];
         const failedSession = failedState.sessions[session.id];
@@ -853,7 +862,7 @@ export const SessionComposer = memo(function SessionComposer({
           },
         );
         if (alreadyConfirmed) {
-          connection.store.getState().discard(submission.clientMessageId);
+          removeConfirmedFailure(submission.clientMessageId);
           if (useOverride) {
             reviewPendingSubmissionRef.current = undefined;
             setHasReviewPending(false);
@@ -872,7 +881,10 @@ export const SessionComposer = memo(function SessionComposer({
           failedIdx !== undefined
             ? failedView?.items?.[failedIdx]
             : failedView?.items?.find((entry) => entry.id === localId);
-        connection.store.getState().discard(submission.clientMessageId);
+        if (failedItem?.kind === "user" && failedItem.failed && failedState.outbox[submission.clientMessageId]) {
+          // The durable row already explains this failure. Do not pin a duplicate below the input.
+          return false;
+        }
         if (aliveRef.current) {
           const failureSource =
             failedItem?.kind === "user"
