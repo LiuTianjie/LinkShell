@@ -116,7 +116,8 @@ export interface TimelineViewProps {
   systemNote?: string;
 }
 
-const FOLLOW_DISTANCE_PX = 72;
+// scrollTop is fractional; scrollHeight and clientHeight are rounded CSS pixels.
+const END_EPSILON_PX = 1;
 /** Prefetch earlier history ahead of the reader so scrolling up rarely hits the top edge. */
 const EARLIER_PREFETCH_MIN_PX = 400;
 /** While pinned to the bottom on open, auto-fill when the top edge is nearly visible (e.g. folded turns). */
@@ -190,40 +191,22 @@ function earlierPrefetchThreshold(scroller: HTMLDivElement, following: boolean):
   return Math.max(EARLIER_PREFETCH_MIN_PX, scroller.clientHeight);
 }
 
-/** The first content row intersecting `[viewTop, viewBottom)` (rows stack, so a binary search finds it). */
-function firstVisibleRow(track: HTMLElement, viewTop: number, viewBottom: number): Element | null {
+/** Find a real visible row. A virtual spacer (including one before the live status row)
+ * changes size when scrolling; anchoring to it would feed that size change back into the scroll. */
+function firstVisibleRow(track: HTMLElement, viewTop: number, viewBottom: number): HTMLElement | null {
   const rows = track.children;
-  let low = 0;
-  // Skip the top pagination sentinel and virtualizer spacers so prepended history keeps the first
-  // real message anchored instead of locking scrollTop at 0.
-  while (
-    low < rows.length &&
-    (rows[low]!.classList.contains("ls-timeline-earlier") ||
-      rows[low]!.classList.contains("ls-timeline-spacer"))
-  ) {
-    low += 1;
+  let lo = 0, hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (rows[mid]!.getBoundingClientRect().bottom <= viewTop) lo = mid + 1;
+    else hi = mid;
   }
-  let high = rows.length - 1;
-  while (high >= low && rows[high]!.classList.contains("ls-timeline-spacer")) {
-    high -= 1;
+  for (let i = lo; i < rows.length; i++) {
+    const row = rows[i] as HTMLElement;
+    if (viewBottom > viewTop && row.getBoundingClientRect().top >= viewBottom) break;
+    if (row.dataset.entryKey) return row;
   }
-  let found: Element | null = null;
-  while (low <= high) {
-    const middle = (low + high) >> 1;
-    const row = rows[middle]!;
-    if (row.getBoundingClientRect().bottom > viewTop) {
-      found = row;
-      high = middle - 1;
-    } else {
-      low = middle + 1;
-    }
-  }
-  // When scrolling jumped into a spacer above all mounted rows, do not anchor onto an off-screen
-  // row below the viewport.
-  if (found && viewBottom > viewTop && found.getBoundingClientRect().top >= viewBottom) {
-    return null;
-  }
-  return found;
+  return null;
 }
 
 type DisplayEntry =
@@ -356,11 +339,10 @@ export function TimelineView({
   // (`contentTop = rect.top - viewTop + scrollTop`) so async ResizeObserver passes never undo
   // concurrent trackpad/wheel scrolling.
   const anchorRef = useRef<{
-    node: Element;
-    entryKey: string | null;
+    node: HTMLElement;
+    entryKey: string;
     contentTop: number;
     viewportOffset: number;
-    fromBottom: number;
   } | null>(null);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const isAtBottomRef = useRef(true);
@@ -730,10 +712,9 @@ export function TimelineView({
     const viewportOffset = node.getBoundingClientRect().top - viewTop;
     anchorRef.current = {
       node,
-      entryKey: node instanceof HTMLElement ? (node.dataset.entryKey ?? null) : null,
+      entryKey: node.dataset.entryKey!,
       contentTop: viewportOffset + scroller.scrollTop,
       viewportOffset,
-      fromBottom: scroller.scrollHeight - scroller.scrollTop,
     };
   }, []);
 
@@ -751,6 +732,16 @@ export function TimelineView({
     const scroller = scrollerRef.current;
     if (!scroller) return;
     const heightsChanged = measureVisibleEntries();
+    // A native drag/touch scroll can move the viewport before its scroll event. A layout
+    // or streaming update in that interval must not write the old follow position back.
+    if (
+      followRef.current &&
+      scroller.scrollTop < lastScrollTopRef.current - END_EPSILON_PX &&
+      scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > END_EPSILON_PX
+    ) {
+      followRef.current = false;
+      noteAnchor();
+    }
     if (followRef.current) {
       const before = scroller.scrollTop;
       writeScrollTop(scroller, scroller.scrollHeight);
@@ -765,28 +756,24 @@ export function TimelineView({
     let adjusted = false;
     if (anchor) {
       const viewTop = scroller.getBoundingClientRect().top;
-      if (anchor.node.isConnected) {
-        // Measure only true DOM layout shift in content coordinates so concurrent user scrolling
-        // is never undone when ResizeObserver fires before the scroll event.
-        const currentContentTop = anchor.node.getBoundingClientRect().top - viewTop + scroller.scrollTop;
+      // Regrouping a turn can replace its DOM node. Restore the same keyed row if it
+      // survived; otherwise keep the current viewport, never its distance from the tail.
+      const node = anchor.node.isConnected
+        ? anchor.node
+        : Array.from(trackRef.current?.children ?? []).find(
+            (el) => (el as HTMLElement).dataset.entryKey === anchor.entryKey,
+          );
+      if (node) {
+        const currentContentTop = node.getBoundingClientRect().top - viewTop + scroller.scrollTop;
         const layoutDelta = currentContentTop - anchor.contentTop;
         if (Math.abs(layoutDelta) >= 0.5) {
           writeScrollTop(scroller, scroller.scrollTop + layoutDelta);
           adjusted = true;
         }
-      } else if (!isVirtualizedRef.current) {
-        // Non-virtualized fallback when a folded step run regroups and replaces the DOM node.
-        // Never run while virtualized: spacer/window swaps change `scrollHeight` and would
-        // teleport the reader back toward the bottom.
-        const moved = scroller.scrollHeight - scroller.scrollTop - anchor.fromBottom;
-        if (Math.abs(moved) >= 0.5) {
-          writeScrollTop(scroller, scroller.scrollTop + moved);
-          adjusted = true;
-        }
       }
     }
     const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    markAtBottom(distance < FOLLOW_DISTANCE_PX);
+    markAtBottom(distance <= END_EPSILON_PX);
     if (adjusted || !anchor || !anchor.node.isConnected) {
       noteAnchor();
     }
@@ -821,14 +808,20 @@ export function TimelineView({
     settle,
   ]);
 
-  // Sending goes back to the newest message even after reading back (the web client's `sentId`).
-  useLayoutEffect(() => {
-    if (!ui.followNonce) return;
+  // Sending or clicking “jump to bottom” is explicit, even if a native scroll event is pending.
+  const scrollToBottom = useCallback(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
     followRef.current = true;
     anchorRef.current = null;
     markAtBottom(true);
-    settle();
-  }, [markAtBottom, settle, ui.followNonce]);
+    writeScrollTop(scroller, scroller.scrollHeight);
+    if (isVirtualizedRef.current) syncViewportMetrics();
+  }, [markAtBottom, syncViewportMetrics, writeScrollTop]);
+
+  useLayoutEffect(() => {
+    if (ui.followNonce) scrollToBottom();
+  }, [scrollToBottom, ui.followNonce]);
 
   useEffect(() => {
     fetchingEarlierRef.current = false;
@@ -1041,16 +1034,16 @@ export function TimelineView({
     const scrolledUp = currentTop < prevTop - 0.5;
     const scrolledDown = currentTop > prevTop + 0.5;
     const distance = scroller.scrollHeight - currentTop - scroller.clientHeight;
-    const nearBottom = distance < FOLLOW_DISTANCE_PX;
-    // Only re-engage bottom-following when the reader actually scrolls down into the bottom zone;
-    // gentle upward wheel ticks (<72px) or scrollHeight shrinkage clamping must never yank back down.
-    if (scrolledUp || !nearBottom) {
+    const atEnd = distance <= END_EPSILON_PX;
+    // Trackpad momentum can briefly reverse direction near the bottom. That isn't a
+    // request to follow; only reaching the end (or an explicit jump/send) opts back in.
+    if (scrolledUp || !atEnd) {
       followRef.current = false;
-    } else if (scrolledDown && nearBottom) {
+    } else if (scrolledDown) {
       followRef.current = true;
     }
     if (!followRef.current) followAutoFillCountRef.current = 0;
-    markAtBottom(followRef.current || nearBottom);
+    markAtBottom(followRef.current || atEnd);
     noteAnchor();
     maybeAutoLoadEarlier();
     if (displayEntries.length >= VIRTUALIZE_MIN_ENTRIES) {
@@ -1078,18 +1071,6 @@ export function TimelineView({
     noteAnchor();
   };
 
-  const scrollToBottom = () => {
-    const scroller = scrollerRef.current;
-    if (!scroller) return;
-    followRef.current = true;
-    anchorRef.current = null;
-    markAtBottom(true);
-    // Instant: a smooth scroll's own intermediate events would read as reading back.
-    writeScrollTop(scroller, scroller.scrollHeight);
-    if (displayEntries.length >= VIRTUALIZE_MIN_ENTRIES) {
-      syncViewportMetrics();
-    }
-  };
 
   const historicalCutoff = Math.max(0, rows.length - 16);
   // When JS virtualization is active, mounted rows are already bounded to the viewport window;
