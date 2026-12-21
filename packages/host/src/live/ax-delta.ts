@@ -114,7 +114,7 @@ export function axElementMatchesText(el: LiveAxElement, query: string): boolean 
  * (which carry role `btn` and a non-empty app title).
  */
 export function isSuspiciousEdgeSliver(el: LiveAxElement): boolean {
-  const [bx, by, bw, bh] = el.b;
+  const [bx, , bw, bh] = el.b;
   const [, cy] = axElementCenter(el.b);
   const hasLabel = Boolean(el.t?.trim() || el.v?.trim());
   if (hasLabel || el.r === "btn" || el.r === "menuitem" || el.r === "tab") return false;

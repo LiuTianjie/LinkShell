@@ -2554,12 +2554,12 @@ function resolveCanvasObjectMatch(
   let best: CanvasObjectMeta | undefined;
   let bestScore = 0;
   for (const q of cleanQueries) {
-    const qNorm = q.toLowerCase().replace(/[\s，,。\.！!？?、；;：:]+/g, "");
+    const qNorm = q.toLowerCase().replace(/[\s，,。.！!？?、；;：:]+/g, "");
     if (!qNorm) continue;
     for (const obj of pool) {
       const fields = [obj.title, obj.label, obj.prompt, obj.anchor, obj.id]
         .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
-        .map((f) => f.toLowerCase().replace(/[\s，,。\.！!？?、；;：:]+/g, ""));
+        .map((f) => f.toLowerCase().replace(/[\s，,。.！!？?、；;：:]+/g, ""));
       let score = 0;
       for (const f of fields) {
         if (f === qNorm) score = Math.max(score, 100);

@@ -111,7 +111,7 @@ function attachLayoutSimulator(
     let visibleCount = 0;
     for (const child of Array.from(track.children)) {
       const el = child as HTMLElement;
-      let h = 0;
+      let h: number;
       if (el.classList.contains("ls-timeline-spacer")) {
         h = Number.parseFloat(el.style.blockSize) || 0;
       } else if (el.classList.contains("ls-timeline-earlier")) {

@@ -882,7 +882,7 @@ export function findClosestMacApps(
         const norm = compactText(label);
         if (!norm) continue;
         for (const term of searchTerms) {
-          let score = 0;
+          let score: number;
           if (norm === term) score = 1;
           else if (norm.startsWith(term) || term.startsWith(norm)) score = 0.9;
           else if (norm.includes(term) || term.includes(norm)) score = 0.8;

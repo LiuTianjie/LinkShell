@@ -84,7 +84,7 @@ export async function listVolumes(options?: {
       if (item) entries.push(item);
     }
   } else if (platform === "linux") {
-    let username = "";
+    let username: string;
     try {
       username = userInfo().username;
     } catch {

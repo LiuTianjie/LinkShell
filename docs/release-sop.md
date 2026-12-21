@@ -36,6 +36,8 @@
 
 ## 1. 发版前检查
 
+在新 Mac 上先确认当前 shell 选中了 Node 22.13+、仓库 `packageManager` 指定的 pnpm 和 Rust 工具链。使用 Homebrew 的 `node@22` / `rustup` 时，可以只在发布 shell 中执行 `export PATH="$(brew --prefix node@22)/bin:$(brew --prefix rustup)/bin:$PATH"`，不必更改全机默认 Node。Android 构建要让 `JAVA_HOME` 指向本机的 JDK（也可使用 Android Studio 自带的 `Contents/jbr/Contents/Home`）。
+
 ```bash
 git status                # 干净
 pnpm install
@@ -300,7 +302,7 @@ README 和官网上的 Android 下载链接指向 GitHub 的 `releases/latest`�
 
 已公开并上传 APK 后，批量发版脚本会更新官网的 Android 版本并重新生成页面。手动发版时，先在 Release 确认 APK 可下载，再在仓库根目录运行 `python3 scripts/build-site-pages.py --android-version X.Y.Z`。重跑旧版本会保留在线下载配置中的较新版本。
 
-提交并推送生成的 `docs/site` 文件后，GitHub Pages 自动部署。正式域名另外执行 `~/seos/deploy.sh linkshell`，它会使用同一份 APK 版本生成 Windows/WSL2、Watch 等专题页。验收中英文主站和专题页的 APK 链接。iPhone 正式版使用美区 App Store，TestFlight 使用单独的邀请和版本。
+提交并推送生成的 `docs/site` 文件后，GitHub Pages 自动部署。正式域名另外执行 `LINKSHELL_REPO="$(git rev-parse --show-toplevel)" ~/seos/deploy.sh linkshell`，它会使用同一份 APK 版本生成 Windows/WSL2、Watch 等专题页。验收中英文主站和专题页的 APK 链接。iPhone 正式版使用美区 App Store，TestFlight 使用单独的邀请和版本。
 
 ## 9. 提交 & 打 Tag
 
@@ -359,7 +361,7 @@ curl -s https://gateway.itool.tech/healthz          # 如果部署了官方网�
 - [ ] `cli-vX.Y.Z` tag 已推送（按名字推，没有用 `--tags`）
 - [ ] App 有改动时：本机 iOS / Android 完整构建已完成，TestFlight 处理成功，`vX.Y.Z` GitHub Release 的 APK/AAB 可下载；没有依赖 `v*` 触发移动端 CI
 - [ ] 下载页版本、安装包 URL 和桌面更新 feeds 只在远端对应资产可下载、大小和摘要核对完成后更新，不提前指向尚不存在的制品
-- [ ] README、README_CN、docs/site（改 `index.src.html` 后跑 `python3 scripts/build-site-pages.py`，再执行 `~/seos/deploy.sh linkshell` 更新 linkshell.itool.tech）、包级 README 已同步新功能
+- [ ] README、README_CN、docs/site（改 `index.src.html` 后跑 `python3 scripts/build-site-pages.py`，再执行 `LINKSHELL_REPO="$(git rev-parse --show-toplevel)" ~/seos/deploy.sh linkshell` 更新 linkshell.itool.tech）、包级 README 已同步新功能
 
 ## 仅准备制品（不发布）
 

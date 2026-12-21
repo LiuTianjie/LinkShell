@@ -285,7 +285,7 @@ function parseRepeatCount(raw: string | undefined, fallback = 2): number {
 function normalizeUtterance(raw: string): string {
   return raw
     .trim()
-    .replace(/^[\s，,。\.！!？?、；;：:]+|[\s，,。\.！!？?、；;：:]+$/g, "")
+    .replace(/^[\s，,。.！!？?、；;：:]+|[\s，,。.！!？?、；;：:]+$/g, "")
     .replace(/(?:啊|呀|吧|呢|哈|哦|嗯|啦)+$/g, "")
     .replace(/\s+/g, " ")
     .trim();

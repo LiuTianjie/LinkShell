@@ -1686,13 +1686,13 @@ export class LiveSessionManager {
   }
 
   private maybeBumpSteeringRevOnNewVoiceTurn(session: ActiveLiveSession, cleanText: string, turnId: number): void {
-    const meaningfulLen = cleanText.replace(/[\s，,。\.！!？?、；;：:]+/g, "").length;
+    const meaningfulLen = cleanText.replace(/[\s，,。.！!？?、；;：:]+/g, "").length;
     if (meaningfulLen < 4) return;
     if (session.lastSteeringBumpTurnId === turnId) return;
     // Never abort our own in-flight click/action when a delayed transcript of the SAME utterance
     // finishes arriving right after dispatch: only bump `steeringRev` when the user speaks a
     // genuinely DIFFERENT interrupting command while an earlier turn's tool is still running.
-    const compactNew = cleanText.replace(/[\s，,。\.！!？?、；;：:]+/g, "").toLowerCase();
+    const compactNew = cleanText.replace(/[\s，,。.！!？?、；;：:]+/g, "").toLowerCase();
     const compactInFlight = session.inFlightTurnInputCompact ?? "";
     if (
       compactInFlight &&
@@ -1728,7 +1728,7 @@ export class LiveSessionManager {
     const indexMap: number[] = [];
     for (let i = 0; i < rawText.length; i++) {
       const ch = rawText[i]!;
-      if (!/[\s，,。\.！!？?、；;：:]/.test(ch)) {
+      if (!/[\s，,。.！!？?、；;：:]/.test(ch)) {
         compactChars.push(ch.toLowerCase());
         indexMap.push(i);
       }
@@ -1742,11 +1742,11 @@ export class LiveSessionManager {
       }
     }
     if (cursor === 0 || cursor >= indexMap.length) return rawText;
-    return rawText.slice(indexMap[cursor]!).replace(/^[\s，,。\.！!？?、；;：:]+/, "");
+    return rawText.slice(indexMap[cursor]!).replace(/^[\s，,。.！!？?、；;：:]+/, "");
   }
 
   private recordFinalizedUserCompactText(session: ActiveLiveSession, text: string): void {
-    const compact = text.replace(/[\s，,。\.！!？?、；;：:]+/g, "").toLowerCase();
+    const compact = text.replace(/[\s，,。.！!？?、；;：:]+/g, "").toLowerCase();
     if (compact.length < 6) return;
     if (session.recentFinalizedUserCompactTexts.at(-1) === compact) return;
     session.recentFinalizedUserCompactTexts.push(compact);
@@ -1759,9 +1759,9 @@ export class LiveSessionManager {
     if (!session.lastAssistantSpokenText || Date.now() - session.lastAssistantSpokenAt > 3500) {
       return false;
     }
-    const compactIn = text.replace(/[\s，,。\.！!？?、；;：:]+/g, "").toLowerCase();
+    const compactIn = text.replace(/[\s，,。.！!？?、；;：:]+/g, "").toLowerCase();
     if (!compactIn || compactIn.length > 8) return false;
-    const compactOut = session.lastAssistantSpokenText.replace(/[\s，,。\.！!？?、；;：:]+/g, "").toLowerCase();
+    const compactOut = session.lastAssistantSpokenText.replace(/[\s，,。.！!？?、；;：:]+/g, "").toLowerCase();
     return compactOut.includes(compactIn);
   }
 
@@ -2531,7 +2531,7 @@ export class LiveSessionManager {
     const turn = this.ensureTurnTrace(session, "system");
     session.lastActiveInteractionAt = Date.now();
     turn.hasDispatchedTools = true;
-    const turnInputCompact = turn.inputText.replace(/[\s，,。\.！!？?、；;：:]+/g, "").toLowerCase();
+    const turnInputCompact = turn.inputText.replace(/[\s，,。.！!？?、；;：:]+/g, "").toLowerCase();
     if (turnInputCompact.length >= 4) {
       session.inFlightTurnInputCompact = turnInputCompact;
     }
@@ -2781,8 +2781,8 @@ export class LiveSessionManager {
     // If the cloud model already started acting on / answering this exact utterance (or tools are
     // currently in flight for a matching utterance), NEVER flush into a phantom Turn #N+1 or bump
     // `steeringRev` — doing so silently kills our own live mouse clicks mid-flight!
-    const compactClean = clean.replace(/[\s，,。\.！!？?、；;：:]+/g, "").toLowerCase();
-    const compactActiveIn = (session.activeTurn?.inputText ?? "").replace(/[\s，,。\.！!？?、；;：:]+/g, "").toLowerCase();
+    const compactClean = clean.replace(/[\s，,。.！!？?、；;：:]+/g, "").toLowerCase();
+    const compactActiveIn = (session.activeTurn?.inputText ?? "").replace(/[\s，,。.！!？?、；;：:]+/g, "").toLowerCase();
     const sameAsActiveTurn =
       Boolean(compactActiveIn) &&
       (compactClean === compactActiveIn ||

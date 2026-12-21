@@ -347,13 +347,10 @@ describe("live-store", () => {
     expect(JSON.stringify(ctrl.getState())).not.toContain(secret);
   });
 
-  it("ships expected default model presets with Gemini 4 Live first", () => {
+  it("advertises only the supported Gemini Live preset", () => {
     expect(LIVE_DEFAULT_PROFILE_PRESETS[0]?.id).toBe("gemini-4-live");
     expect(LIVE_DEFAULT_PROFILE_PRESETS.map((p) => p.label)).toEqual([
       "Gemini 4 Live",
-      "Gemini 3.8 Live",
-      "Gemini 3.1 Flash Live",
-      "Qwen 3.8 Omni Flash Realtime",
     ]);
   });
 
