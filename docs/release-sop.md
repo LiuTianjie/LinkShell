@@ -306,7 +306,7 @@ README 和官网上的 Android 下载链接指向 GitHub 的 `releases/latest`�
 
 已公开并上传 APK 后，批量发版脚本会更新官网的 Android 版本并重新生成页面。手动发版时，先在 Release 确认 APK 可下载，再在仓库根目录运行 `python3 scripts/build-site-pages.py --android-version X.Y.Z`。重跑旧版本会保留在线下载配置中的较新版本。
 
-提交并推送生成的 `docs/site` 文件后，GitHub Pages 自动部署。正式域名另外执行 `LINKSHELL_REPO="$(git rev-parse --show-toplevel)" ~/seos/deploy.sh linkshell`，它会使用同一份 APK 版本生成 Windows/WSL2、Watch 等专题页。验收中英文主站和专题页的 APK 链接。iPhone 正式版使用美区 App Store，TestFlight 使用单独的邀请和版本。
+提交并推送生成的 `docs/site` 文件后，GitHub Pages 默认自动部署。只归并不发版时，在进入 `main` 的合并提交消息中注明 `[hold-pages]`；Pages 跳过这次部署，其他 CI 照常运行。候选 Sparkle feed 放在 `docs/release-candidates/`，不进入网站目录，直到完成签名安装包与账号升级验收。正式域名另外执行 `LINKSHELL_REPO="$(git rev-parse --show-toplevel)" ~/seos/deploy.sh linkshell`，它会使用同一份 APK 版本生成 Windows/WSL2、Watch 等专题页。验收中英文主站和专题页的 APK 链接。iPhone 正式版使用美区 App Store，TestFlight 使用单独的邀请和版本。
 
 ## 9. 提交 & 打 Tag
 
