@@ -27,6 +27,8 @@ import {
   readPid,
   stopDaemonAndWait,
 } from "../utils/daemon.js";
+import { loadAuth } from "../auth.js";
+import { captureUpdateAccount, verifyUpdateAccount, type UpdateAccount } from "../utils/update-account.js";
 import { standaloneBundle } from "../utils/standalone.js";
 import {
   evaluateTakeoverTriggers,
@@ -60,6 +62,7 @@ export interface UpdateMarkerV2 {
   identityId?: string;
   hostMode: HostMode;
   deviceIds: string[];
+  account?: UpdateAccount;
   attempts: number;
   env: NodeJS.ProcessEnv;
 }
@@ -75,6 +78,7 @@ export interface NormalizedUpdateMarker {
   identityId?: string;
   hostMode?: HostMode;
   deviceIds: string[];
+  account?: UpdateAccount;
   attempts: number;
   env: NodeJS.ProcessEnv;
 }
@@ -115,6 +119,7 @@ export function parseUpdateMarker(raw: unknown): NormalizedUpdateMarker | undefi
       : typeof obj.gatewayKey === "string" && obj.gatewayKey.trim()
         ? obj.gatewayKey.trim()
         : undefined;
+  const account = obj.account as Partial<UpdateAccount> | null | undefined;
   const hostMode = obj.hostMode === "service" || obj.hostMode === "app" ? obj.hostMode : undefined;
   return {
     schema: isV2 ? 2 : 1,
@@ -128,8 +133,14 @@ export function parseUpdateMarker(raw: unknown): NormalizedUpdateMarker | undefi
     ...(hostMode ? { hostMode } : {}),
     deviceIds,
     attempts: typeof obj.attempts === "number" && Number.isFinite(obj.attempts) && obj.attempts >= 0 ? obj.attempts : 0,
+    ...(isV2 && typeof account?.userId === "string" && account.userId && typeof account.gatewayOnline === "boolean"
+      ? { account: { userId: account.userId, gatewayOnline: account.gatewayOnline } } : {}),
     env: sanitizeEnv(obj.env),
   };
+}
+
+function readRunningGateway() {
+  return withRunningHost((client) => client.call("gateway.status", {}, 2_000)).catch(() => undefined);
 }
 
 function writeMarkerAtomic(home: string, marker: UpdateMarkerV2): void {
@@ -279,6 +290,7 @@ export async function prepareDesktopUpdate(
       // Check whether the existing marker was already satisfied before refusing.
       const liveNow = await withRunningHost(async (client) => ({
         machine: await client.call("machine.info", {}, 5_000),
+        gateway: await client.call("gateway.status", {}, 5_000),
       })).catch(() => undefined);
       const localIdentity = readLocalIdentityId(home);
       const identityOk = !existing.identityId || !localIdentity || existing.identityId === localIdentity;
@@ -288,7 +300,10 @@ export async function prepareDesktopUpdate(
         identityOk &&
         (!existing.targetVersion || liveNow.machine.hostVersion === existing.targetVersion)
       ) {
+        await verifyUpdateAccount(home, existing.account, liveNow.gateway, readRunningGateway);
         unlinkSync(file);
+      } else if (existing.account) {
+        throw new Error("上一次更新的账号恢复尚未确认，未停止原 Host");
       } else {
         archiveStaleMarker(home);
       }
@@ -351,6 +366,7 @@ export async function prepareDesktopUpdate(
     machineId: before.machine.machineId,
     ...(identityId ? { identityId } : {}),
     hostMode: modeStatus.hostMode,
+    account: await captureUpdateAccount(home, before.gateway),
     deviceIds: before.gateway.devices.map((device) => device.id),
     attempts: 0,
     env: pid ? readHostLaunch(pid) : {},
@@ -390,7 +406,7 @@ export interface RecoverDesktopUpdateOptions {
  * Post-update & cold-startup recovery with Clean-Takeover:
  * - Reads BOTH `schema: 1` (0.10.135) and `schema: 2` `desktop-update.json` markers.
  * - Hard local invariants: `machineId`, `identityId`, `hostVersion === version`, zero stale PIDs.
- * - Soft warnings ONLY (never deadlock marker): offline gateway, unpaired devices.
+ * - Preserve a recorded login and its previously online account route. For older markers, offline remains a warning.
  * - Cross-channel takeover: removes old `hostOwner` skip so npm/brew -> Standalone upgrades cleanly take over.
  * - Self-healing: auto-clears satisfied markers and archives stale (>24h) or corrupt markers to `desktop-update.stale.json`.
  */
@@ -414,6 +430,10 @@ export async function recoverDesktopUpdate(
     if (!marker || isMarkerStale(marker, file, nowMs)) {
       archiveStaleMarker(home);
     } else if (app) {
+      // An older updater can't tell us whether a remote route was online, but we
+      // can still protect a login present when the replacement starts recovery.
+      const diskUser = !marker.account ? loadAuth(home)?.userId : undefined;
+      const account = marker.account ?? (diskUser ? { userId: diskUser, gatewayOnline: false } : undefined);
       // Check if the marker is ALREADY satisfied (idempotent auto-clear without restarting a healthy new host).
       const liveNow = await withRunningHost(async (client) => ({
         machine: await client.call("machine.info", {}, 5_000),
@@ -456,6 +476,7 @@ export async function recoverDesktopUpdate(
         gatewayIdentityMatches &&
         !triggers.needed
       ) {
+        await verifyUpdateAccount(home, account, liveNow.gateway, readRunningGateway);
         unlinkSync(file);
         return;
       }
@@ -475,6 +496,7 @@ export async function recoverDesktopUpdate(
             machineId: marker.machineId,
             ...(marker.identityId ? { identityId: marker.identityId } : {}),
             hostMode: marker.hostMode ?? modeStatus.hostMode,
+            account,
             deviceIds: marker.deviceIds,
             attempts: marker.attempts + 1,
             env: marker.env,
@@ -493,6 +515,7 @@ export async function recoverDesktopUpdate(
           expectedMachineId: marker.machineId,
           expectedIdentityId: marker.identityId,
           expectedDeviceIds: marker.deviceIds,
+          expectedAccount: account,
           standaloneApp: app,
         },
         options.takeoverDeps,
@@ -563,6 +586,7 @@ export async function recoverDesktopUpdate(
       expectedMachineId: localMachineId,
       expectedIdentityId: localIdentityId,
       expectedDeviceIds: live?.gateway.devices.map((device) => device.id),
+      expectedAccount: live ? await captureUpdateAccount(home, live.gateway) : undefined,
       standaloneApp: app,
       // If no host was running at all and we only detected a dual-bundle or stray helper, still start cleanly
       // via Phase 4 so Desktop startup lands directly on a verified host.

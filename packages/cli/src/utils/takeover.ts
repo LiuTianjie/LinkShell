@@ -30,6 +30,7 @@ import {
   stopManagedHostService,
   syncManagedHostServiceUnit,
 } from "../commands/service.js";
+import { verifyUpdateAccount, type UpdateAccount } from "./update-account.js";
 import * as daemon from "./daemon.js";
 import { isMacApplicationsBundle, standaloneBundle } from "./standalone.js";
 
@@ -80,6 +81,7 @@ export interface CleanTakeoverOptions {
   expectedMachineId?: string;
   expectedIdentityId?: string;
   expectedDeviceIds?: string[];
+  expectedAccount?: UpdateAccount;
   /** Exclude active desktop/sidecar PIDs (in addition to current PID & ancestor chain). */
   excludePids?: Iterable<number>;
   /** Explicit standalone bundle path (defaults to `standaloneBundle()`). */
@@ -738,8 +740,10 @@ export async function executeCleanTakeover(
       throw new Error(`接管后仍检测到残留的旧 LinkShell 进程（PID: ${report.remainingStalePids.join(", ")}）`);
     }
 
-    // Soft Warnings ONLY (never deadlock update or fail takeover)
-    if (afterLive.gateway.status !== "online" && afterLive.gateway.status !== "off") {
+    await verifyUpdateAccount(home, options.expectedAccount, afterLive.gateway, async () => (await queryLive())?.gateway);
+
+    // Without a previously online account, network availability is only a warning.
+    if (!options.expectedAccount?.gatewayOnline && afterLive.gateway.status !== "online" && afterLive.gateway.status !== "off") {
       report.warnings.push(`网关当前处于 ${afterLive.gateway.status} 状态，后台将自动重连`);
     }
     const expectedDevices = options.expectedDeviceIds ?? beforeLive?.gateway.devices.map((d) => d.id) ?? [];
