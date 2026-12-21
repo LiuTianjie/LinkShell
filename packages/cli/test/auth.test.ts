@@ -90,6 +90,22 @@ describe("the account on this computer", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it("does not spend the rotating token when another process still owns the lock at timeout", async () => {
+    vi.useFakeTimers();
+    const lock = join(home, "auth.lock");
+    try {
+      auth.saveAuth(tokens(Date.now() - 1));
+      writeFileSync(lock, `${process.pid}:${Date.now()}\n`);
+      const fetch = vi.fn();
+      vi.stubGlobal("fetch", fetch);
+      const pending = auth.getValidToken();
+      await vi.advanceTimersByTimeAsync(12_100);
+      expect(await pending).toBeNull();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(auth.loadAuth()?.refreshToken).toBe("refresh-1");
+    } finally { vi.useRealTimers(); rmSync(lock, { force: true }); }
+  });
+
   it("clears a stale auth.lock left by a crashed process", async () => {
     auth.saveAuth(tokens(Date.now() - 1));
     const lockFile = join(home, "auth.lock");

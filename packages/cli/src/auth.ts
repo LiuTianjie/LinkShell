@@ -40,10 +40,9 @@ function writeAuthFileAtomic(content: string): void {
   }
 }
 
-export function loadAuth(): AuthTokens | null {
+export function loadAuth(home = AUTH_DIR): AuthTokens | null {
   try {
-    if (!existsSync(AUTH_FILE)) return null;
-    const data = JSON.parse(readFileSync(AUTH_FILE, "utf8")) as AuthTokens;
+    const data = JSON.parse(readFileSync(join(home, "auth.json"), "utf8")) as AuthTokens;
     if (!data.accessToken || !data.refreshToken) return null;
     return data;
   } catch {
@@ -134,13 +133,15 @@ export async function refreshAccessToken(options: { signal?: AbortSignal } = {})
     if (initial.expiresAt - Date.now() >= 60_000) return initial;
 
     const lock = await acquireRefreshLock(options.signal);
-    if (lock === "aborted") return null;
+    // Contention is retryable. Never spend a rotating token without owning its lock.
+    if (!lock || lock === "aborted") return null;
     try {
       // Re-read after acquiring the cross-process lock: another process may have rotated it.
       const auth = loadAuth();
       if (!auth?.refreshToken) return null;
       if (auth.expiresAt - Date.now() >= 60_000) return auth;
 
+      if (options.signal?.aborted) return null;
       const outcome = await exchangeRefreshToken(auth.refreshToken, options.signal);
       if (outcome.kind === "dead") return signedOutElsewhere(auth);
       if (outcome.kind === "retryable") return rotatedElsewhere(auth);
@@ -161,7 +162,7 @@ export async function refreshAccessToken(options: { signal?: AbortSignal } = {})
       saveAuth(tokens);
       return options.signal?.aborted ? null : tokens;
     } finally {
-      lock?.();
+      lock();
     }
   })().finally(() => {
     inflightRefresh = null;
@@ -247,7 +248,8 @@ function signedOutElsewhere(previous: AuthTokens): AuthTokens | null {
 /**
  * Get a valid access token, refreshing if needed.
  */
-export async function getValidToken(options: { signal?: AbortSignal } = {}): Promise<string | null> {
+export async function getValidToken(options: { signal?: AbortSignal; expectedHome?: string } = {}): Promise<string | null> {
+  if (options.expectedHome !== undefined && options.expectedHome !== AUTH_DIR) return null;
   if (options.signal?.aborted) return null;
   const auth = loadAuth();
   if (!auth) return null;

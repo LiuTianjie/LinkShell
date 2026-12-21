@@ -219,6 +219,18 @@ describe("desktop-update v1 -> v2 compatibility and non-deadlock guarantees (#13
     expect(startDaemon).not.toHaveBeenCalled();
   });
 
+  it("retains the marker without restarting a current Host whose account route is off", async () => {
+    writeFileSync(join(state.home, "auth.json"), JSON.stringify({ userId: "old-user", accessToken: "a", refreshToken: "r" }));
+    writeFileSync(markerFile(), JSON.stringify({ schema: 2, app: state.app, machineId: "same-machine",
+      account: { userId: "old-user", gatewayOnline: true } }));
+    const live = { machine: { machineId: "same-machine", hostVersion: "2.0.0" }, gateway: { status: "off", devices: [] } };
+    vi.mocked(withRunningHost).mockResolvedValue(live as never);
+    const startDaemon = vi.fn();
+    await expect(recoverDesktopUpdate("2.0.0", { takeoverDeps: { inspectInventory: emptyInventory, startDaemon } })).rejects.toThrow("尚未以原账号连回网关");
+    expect(existsSync(markerFile())).toBe(true);
+    expect(startDaemon).not.toHaveBeenCalled();
+  });
+
   it("archives stale (>24h) or corrupt markers to desktop-update.stale.json instead of deadlocking", async () => {
     const now = Date.parse("2026-12-04T12:00:00.000Z");
     const staleCreated = new Date(now - STALE_UPDATE_MARKER_MS - 60_000).toISOString();

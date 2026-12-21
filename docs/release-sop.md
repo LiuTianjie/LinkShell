@@ -46,6 +46,8 @@ pnpm typecheck
 pnpm test                 # Mac 上包含 apps/mac 的 swift test
 ```
 
+桌面更新有一项必须单独验收：在隔离的 `LINKSHELL_HOME` 和测试网关上，让同一测试账号的设备**不配对**，通过网关对旧 Host 调用 `machine.info`；更新后不登录、不配对，再从同一设备调用并确认返回新版 Host。只看到新版进程、原机器 ID 或配对列表都不算通过。旧版更新标记不记录账号，尤其不能仅凭它显示成功就推送更新源。不要复制用户的 `auth.json` 做验收。
+
 再按改动范围做真实验证：
 
 ```bash
