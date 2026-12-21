@@ -20,6 +20,7 @@ import { runLogout } from "../src/commands/logout.js";
 import { refreshGateway, resolveHostMode } from "../src/commands/host.js";
 
 vi.mock("../src/auth.js", () => ({
+  drainAccountRefreshOnExit: vi.fn(async () => {}),
   loadAuth: vi.fn(),
   getValidToken: vi.fn(),
   ACCOUNT_URL: "https://api.itool.tech",
@@ -813,10 +814,14 @@ describe("desktop workspace process ownership", () => {
     expect(JSON.parse(await readFile(join(home, "desktop-client.json"), "utf8")).storage.draft).toBe("kept before logout");
   }, process.platform === "win32" ? 30_000 : 10_000);
 
-  it("exits during a stalled account refresh without losing saved desktop state or requiring a global CLI", async () => {
+  it.each([false, true])("exits with saved desktop state when an in-flight rotation finishes on shutdown: %s", async (rotated) => {
     let received!: () => void;
     const requested = new Promise<void>((resolve) => { received = resolve; });
-    const hanging = createServer(() => received());
+    let finishRotation: (() => void) | undefined;
+    const hanging = createServer((_req, res) => {
+      finishRotation = () => res.end(JSON.stringify({ access_token: "new-access", refresh_token: "new-refresh", expires_in: 3600, user: { id: "dummy-user" } }));
+      received();
+    });
     await new Promise<void>((resolve) => hanging.listen(0, "127.0.0.1", resolve));
     cleanups.push(async () => {
       hanging.closeAllConnections();
@@ -853,12 +858,13 @@ describe("desktop workspace process ownership", () => {
     const accountRequest = fetch(`${url.origin}/desktop/account`, { headers }).catch(() => undefined);
     await requested;
     child.stdin.end();
+    if (rotated) setTimeout(() => finishRotation?.(), 100);
     await vi.waitFor(() => expect(child.exitCode).toBe(0), { timeout: 1_500 });
     await exited;
     await accountRequest;
     const state = JSON.parse(await readFile(join(home, "desktop-client.json"), "utf8"));
     expect(state.storage.draft).toBe("kept on exit");
-    expect(JSON.parse(await readFile(join(home, "auth.json"), "utf8")).refreshToken).toBe("dummy-refresh");
+    expect(JSON.parse(await readFile(join(home, "auth.json"), "utf8")).refreshToken).toBe(rotated ? "new-refresh" : "dummy-refresh");
   }, process.platform === "win32" ? 30_000 : 10_000);
 
   it.each(process.platform === "win32" ? ["stdin EOF"] : ["stdin EOF", "SIGTERM"])("exits and releases its listener after %s", async (ending) => {

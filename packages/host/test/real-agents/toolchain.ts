@@ -23,7 +23,7 @@ export function verifyToolchain() {
   for (const name of ["@agentclientprotocol/claude-agent-acp", "@agentclientprotocol/sdk", "@anthropic-ai/claude-agent-sdk"]) {
     const expected = host.dependencies[name];
     if (!/^\d+\.\d+\.\d+$/.test(expected)) throw new Error(`${name} must use an exact version`);
-    let path = dirname(require.resolve(name === "@agentclientprotocol/claude-agent-acp" ? `${name}/dist/index.js` : name));
+    let path = dirname(require.resolve(name === "@agentclientprotocol/claude-agent-acp" ? `${name}/package.json` : name));
     while (true) {
       try {
         const pkg = JSON.parse(readFileSync(join(path, "package.json"), "utf8"));

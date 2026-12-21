@@ -86,6 +86,8 @@ docker rm -f gw-dev && docker volume rm gw-dev
 
 > ⚠️ **网关的数据兼容性**。`packages/gateway/src/store.ts` 的表结构一旦有改动，必须验证旧数据还能读：用线上正在跑的那个镜像版本在一个新卷上启动、配对一次，再换成新镜像挂**同一个卷**，确认配对还在：直接用 sqlite 查 `links` 表，或者让配对过的那台手机不重新配对就连上。只看 `linkshell devices` 的列表不算数：那份列表来自 host 本地的 `paired-devices.json`，网关的数据丢了它也照样列出来。`/v2/connect` 这个路径和握手里的挑战串 `linkshell-gateway-v2:${nonce}` 不能改：所有已安装的电脑和手机都依赖它们。
 
+正式发布标签从已通过 CI 的 `main` 提交创建。允许提前在发布分支构建候选，但合并后必须核对候选和标签的 Git tree 完全相同，否则重建。移动端验收要分清 App Store 正式版、TestFlight 构建和 GitHub APK；跨端功能还要核对实际连接的 Host 是否声明对应能力。
+
 ## 2. 更新版本号
 
 ```bash
@@ -304,7 +306,7 @@ README 和官网上的 Android 下载链接指向 GitHub 的 `releases/latest`�
 
 已公开并上传 APK 后，批量发版脚本会更新官网的 Android 版本并重新生成页面。手动发版时，先在 Release 确认 APK 可下载，再在仓库根目录运行 `python3 scripts/build-site-pages.py --android-version X.Y.Z`。重跑旧版本会保留在线下载配置中的较新版本。
 
-提交并推送生成的 `docs/site` 文件后，GitHub Pages 自动部署。正式域名另外执行 `LINKSHELL_REPO="$(git rev-parse --show-toplevel)" ~/seos/deploy.sh linkshell`，它会使用同一份 APK 版本生成 Windows/WSL2、Watch 等专题页。验收中英文主站和专题页的 APK 链接。iPhone 正式版使用美区 App Store，TestFlight 使用单独的邀请和版本。
+提交并推送生成的 `docs/site` 文件后，GitHub Pages 默认自动部署。只归并不发版时，在进入 `main` 的合并提交消息中注明 `[hold-pages]`；Pages 跳过这次部署，其他 CI 照常运行。候选 Sparkle feed 放在 `docs/release-candidates/`，不进入网站目录，直到完成签名安装包与账号升级验收。正式域名另外执行 `LINKSHELL_REPO="$(git rev-parse --show-toplevel)" ~/seos/deploy.sh linkshell`，它会使用同一份 APK 版本生成 Windows/WSL2、Watch 等专题页。验收中英文主站和专题页的 APK 链接。iPhone 正式版使用美区 App Store，TestFlight 使用单独的邀请和版本。
 
 ## 9. 提交 & 打 Tag
 
@@ -381,7 +383,7 @@ curl -s https://gateway.itool.tech/healthz          # 如果部署了官方网�
 
 1. 按上述包版本规则递增版本；独立 App 默认以 CLI 版本作为显示版本与 `CFBundleVersion`。重打同一显示版本时传递严格递增的 `--build`，不要覆盖已发布的同名归档。
 2. `pnpm build`、`pnpm typecheck`，执行 CLI / Host / Swift 相关测试。
-3. 先 `pnpm --filter @linkshell/mac build`，再分别运行 `LINKSHELL_NOTARY_PROFILE=<已配置名称> node apps/mac/scripts/build-standalone.mjs --arch arm64` 和 `--arch x64`。构建器检查 Node 下载 SHA-256、嵌套签名和架构，再用 `apps/desktop/scripts/package.mjs` 把该架构的 Electron 装进同一个 App 并整体签名（另一架构的 Electron 由 `electron-dist.mjs` 下载，按 electron 包自带的 SHA-256 校验），最后提交 App 和 DMG 公证并 staple。正式发布必须确认两份 `release.json` 的 `notarized` 为 true。输出目录不要放在 `/tmp` 下（它是 `/private/tmp` 的链接，运行时符号链接检查会误判越界），默认的 `artifacts/mac/<arch>` 即可。
+3. 先 `pnpm --filter @linkshell/mac build` 和 `pnpm --filter @linkshell/gateway build:web`，再分别运行 `LINKSHELL_NOTARY_PROFILE=<已配置名称> node apps/mac/scripts/build-standalone.mjs --arch arm64` 和 `--arch x64`。构建器检查 Node 下载 SHA-256、嵌套签名和架构，再用 `apps/desktop/scripts/package.mjs` 把该架构的 Electron 装进同一个 App 并整体签名（另一架构的 Electron 由 `electron-dist.mjs` 下载，按 electron 包自带的 SHA-256 校验），最后提交 App 和 DMG 公证并 staple。正式发布必须确认两份 `release.json` 的 `notarized` 为 true。输出目录不要放在 `/tmp` 下（它是 `/private/tmp` 的链接，运行时符号链接检查会误判越界），默认的 `artifacts/mac/<arch>` 即可。
 4. 验证全新数据目录的登录入口、浏览器回调、启动服务、权限入口；验证旧版本通过 Sparkle 安装最终 DMG 后，App / Host 版本一致，机器身份与配对信息保留。Intel 的 Rosetta 运行检查不等于 Intel 真机屏幕验收。
 
    使用最终 Developer ID 签名、生产 bundle id 不变的同一 App，实际检查首次打开、连续重复打开 10 次、Cmd+W 关窗重开，并覆盖带 `--connect` 参数的屏幕 helper 与 GUI 均已运行、仅 helper 存活两种启动状态。观察启动瞬态和稳定状态：待发布 App 最多一个 GUI / Dock 入口，重复打开或关窗重开激活、恢复同一 GUI PID；仅 helper 存活时首次打开允许创建新的 GUI PID。helper 不进入 Dock、不抢前台。记录进程路径、参数、PID、activation policy 与实际 Dock / 窗口影像；静态 plist、签名或构建检查不能替代这些行为验收。仅 helper 存活的分支使用隔离实例，不停止或重启承担活跃会话的生产 Host。

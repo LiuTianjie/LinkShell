@@ -201,7 +201,10 @@ export function resolveExecutable(name: string, env: NodeJS.ProcessEnv): string 
 function defaultAdapter(): { command: string; args: string[] } | undefined {
   try {
     const require = createRequire(import.meta.url);
-    return { command: process.execPath, args: [require.resolve("@agentclientprotocol/claude-agent-acp/dist/index.js")] };
+    const manifest = require.resolve("@agentclientprotocol/claude-agent-acp/package.json");
+    // The adapter exports its manifest, but not its private dist/ subpaths.
+    const entry = require(manifest).bin["claude-agent-acp"] as string;
+    return { command: process.execPath, args: [require.resolve(join(dirname(manifest), entry))] };
   } catch {
     return undefined;
   }

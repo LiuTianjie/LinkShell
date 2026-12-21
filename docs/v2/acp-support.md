@@ -6,7 +6,7 @@
 
 - [官方协议仓库](https://github.com/agentclientprotocol/agent-client-protocol/tree/2063558cffdbe868478ac6185936d23a53d787fd)：本次核对固定到提交 `2063558cffdbe868478ac6185936d23a53d787fd`，ACP 1 schema 1.25.0，同时核对该提交的 v1/v2 unstable schema。
 - 默认使用 ACP 1。用户在 Agent「连接与工具」中开启 ACP 2 后才请求版本 2，接受 Agent 协商回 1。版本 2 及实验扩展均不作为稳定协议保证。
-- stdio 的流编解码和实验 HTTP/WebSocket 传输使用官方 `@agentclientprotocol/sdk@1.8.0`；UTF-8 字符跨缓冲区、JSON-RPC 批量请求与双向调用都有测试。
+- stdio 的流编解码和实验 HTTP/WebSocket 传输使用官方 `@agentclientprotocol/sdk@2.15.0`。ACP stdio 按单条 JSON-RPC 消息收发；SDK 对批量数组返回 invalid request。这不改变 LinkShell 自身 RPC 对批量请求的处理。
 - 网关继续转发端到端加密消息；本次没有改变 `/v2/connect`、鉴权挑战串、配对数据库和屏幕媒体通道。
 
 ## 已接通的能力

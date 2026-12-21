@@ -5,7 +5,7 @@ import { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { createHttpStream } from "@agentclientprotocol/sdk/experimental/http-client";
 import { createWebSocketStream } from "@agentclientprotocol/sdk/experimental/ws-client";
-import { ndJsonStream, type AnyWireMessage } from "@agentclientprotocol/sdk/experimental/v2";
+import { ndJsonStream, type AnyMessage } from "@agentclientprotocol/sdk/experimental/v2";
 import WebSocket from "ws";
 import { RpcError, RpcPeer, type RpcId } from "@linkshell/wire";
 
@@ -153,8 +153,8 @@ function filterJsonStdout(
 export class AcpConnection {
   private child?: ChildProcess;
   private peer?: RpcPeer;
-  private reader?: ReadableStreamDefaultReader<AnyWireMessage>;
-  private writer?: WritableStreamDefaultWriter<AnyWireMessage>;
+  private reader?: ReadableStreamDefaultReader<AnyMessage>;
+  private writer?: WritableStreamDefaultWriter<AnyMessage>;
   private stopping = false;
   private closed = false;
   private stderrTail = "";
@@ -184,7 +184,7 @@ export class AcpConnection {
       if (!(remote.type === "http" ? ["http:", "https:"] : ["ws:", "wss:"]).includes(url.protocol)) throw new Error("ACP 服务地址的协议不匹配");
       stream = remote.type === "http"
         ? createHttpStream(remote.url, { headers: remote.headers, maxMessageBytes: 32 * 1024 * 1024 })
-        : createWebSocketStream<AnyWireMessage>(remote.url, { headers: remote.headers, WebSocket });
+        : createWebSocketStream<AnyMessage>(remote.url, { headers: remote.headers, WebSocket });
     } else {
       // Its own process group, so stopping it (or a later host reaping it) also
       // ends what the agent started, such as the CLI an adapter drives.
@@ -192,7 +192,7 @@ export class AcpConnection {
       this.child = child;
       trackChild(child, "agent", this.options.command, this.options.args, grouped);
       // The SDK codec decodes incrementally: JSON lines and UTF-8 characters may
-      // both span stdout buffers. The same codec accepts v2 JSON-RPC batches.
+      // both span stdout buffers. The SDK accepts individual ACP messages on this transport.
       // Filter non-JSON stdout banners (e.g. Antigravity's OAuth sign-in URL) before ndJsonStream.
       const filteredStdout = filterJsonStdout(
         Readable.toWeb(child.stdout!) as ReadableStream<Uint8Array>,
@@ -213,9 +213,9 @@ export class AcpConnection {
       child.once("error", (error) => this.lost(error.message));
     }
     this.reader = stream.readable.getReader();
-    this.writer = stream.writable.getWriter() as WritableStreamDefaultWriter<AnyWireMessage>;
+    this.writer = stream.writable.getWriter() as WritableStreamDefaultWriter<AnyMessage>;
     const peer = new RpcPeer({
-      send: (text) => { void this.writer!.write(JSON.parse(text) as AnyWireMessage).catch((error: unknown) => this.lost(String(error))); },
+      send: (text) => { void this.writer!.write(JSON.parse(text) as AnyMessage).catch((error: unknown) => this.lost(String(error))); },
       onNotification: (method, params) => this.notification(method, params),
       onRequest: (method, params, id) => this.options.onRequest(method, params, id),
       requestTimeoutMs: 0,

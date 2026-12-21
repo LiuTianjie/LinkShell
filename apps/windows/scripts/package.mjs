@@ -110,6 +110,8 @@ async function runPackage() {
         VITE_GIT_SHA: process.env.VITE_GIT_SHA || version,
       };
   run(process.execPath, [join(app, 'scripts/build.mjs'), `--arch=${arch}`]);
+  // pnpm deploy does not run the gateway's prepack hook on a fresh CI checkout.
+  run(process.execPath, [pnpm, '--filter', '@linkshell/gateway', 'build:web'], root);
   run(process.execPath, [pnpm, '--filter', '@linkshell/desktop-ui', 'build'], root, desktopUiEnv);
   run(process.execPath, [pnpm, '--filter', '@linkshell/desktop', 'exec', 'tsc', '-p', 'tsconfig.json']);
   mkdirSync(runtime, { recursive: true });
@@ -167,6 +169,9 @@ async function runPackage() {
     }
   }
   packageCopy(deployed, cli);
+  if (!existsSync(join(cli, 'node_modules/@linkshell/gateway/web-client/index.html'))) {
+    throw new Error('Packaged gateway is missing its browser client; rebuild from a fresh stage');
+  }
   console.log(`Windows (${arch}) runtime dependencies copied (${copied.size} packages).`);
   // A cached dependency graph is reusable while source builds are refreshed every time.
   for (const name of ['cli', 'host', 'gateway', 'wire']) {
