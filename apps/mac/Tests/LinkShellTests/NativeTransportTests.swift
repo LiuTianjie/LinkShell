@@ -1001,71 +1001,76 @@ final class NativeTransportTests: XCTestCase {
 
     // 1. LAN 4:4:4 (`budget = 512 KB`, `finest = nil`): keyframe #2 must NOT bloat above keyframe #1
     // (previously `finestHeldKey=24` without +12 10-bit offset forced avgQp=12 and +63..219% bloat!).
-    let lan444 = try VideoCompressor(.init(
-      width: w, height: h, fps: 60, bitrate: 20_000_000, ceiling: nil,
-      lowLatency: true, longTermReferences: true,
-      codec: kCMVideoCodecType_HEVC, chroma: .yuv444, speedFirst: true, srgbTransfer: true
-    ))
-    defer { lan444.finish() }
-    lan444.keyPlan = .init(budget: 512_000, finest: nil)
-    let lanK1 = try encodeSync(lan444, bgra, idx: 0, key: true, label: "lan444-K1")
-    let lanK1Bytes = try XCTUnwrap(lanK1.accessUnit()).count
-    let tok1 = try XCTUnwrap(lanK1.referenceToken, "LAN HEVC 4:4:4 IDR must emit LTR token")
-    _ = try encodeSync(lan444, bgra, idx: 10, key: false, acked: [tok1], label: "lan444-P1")
-    let lanK2 = try encodeSync(lan444, bgra, idx: 20, key: true, label: "lan444-K2")
-    let lanK2Bytes = try XCTUnwrap(lanK2.accessUnit()).count
-    XCTAssertNotNil(lanK2.referenceToken, "Subsequent LAN HEVC 4:4:4 IDR after ACK must preserve LTR token")
-    XCTAssertLessThanOrEqual(
-      lanK2Bytes, Int(Double(lanK1Bytes) * 1.15),
-      "Floor-only HEVC KeyPlan(finest: nil) must never bloat LAN keyframes (\(lanK1Bytes) -> \(lanK2Bytes))"
-    )
+    // These are independent cold sessions; do not keep earlier hardware encoders allocated.
+    do {
+      let lan444 = try VideoCompressor(.init(
+        width: w, height: h, fps: 60, bitrate: 20_000_000, ceiling: nil,
+        lowLatency: true, longTermReferences: true,
+        codec: kCMVideoCodecType_HEVC, chroma: .yuv444, speedFirst: true, srgbTransfer: true
+      ))
+      defer { lan444.finish() }
+      lan444.keyPlan = .init(budget: 512_000, finest: nil)
+      let lanK1 = try encodeSync(lan444, bgra, idx: 0, key: true, label: "lan444-K1")
+      let lanK1Bytes = try XCTUnwrap(lanK1.accessUnit()).count
+      let tok1 = try XCTUnwrap(lanK1.referenceToken, "LAN HEVC 4:4:4 IDR must emit LTR token")
+      _ = try encodeSync(lan444, bgra, idx: 10, key: false, acked: [tok1], label: "lan444-P1")
+      let lanK2 = try encodeSync(lan444, bgra, idx: 20, key: true, label: "lan444-K2")
+      let lanK2Bytes = try XCTUnwrap(lanK2.accessUnit()).count
+      XCTAssertNotNil(lanK2.referenceToken, "Subsequent LAN HEVC 4:4:4 IDR after ACK must preserve LTR token")
+      XCTAssertLessThanOrEqual(
+        lanK2Bytes, Int(Double(lanK1Bytes) * 1.15),
+        "Floor-only HEVC KeyPlan(finest: nil) must never bloat LAN keyframes (\(lanK1Bytes) -> \(lanK2Bytes))"
+      )
+    }
 
     // 2. Constrained 5.5M WAN 10-bit HEVC 4:4:4 (`budget = 64 KB`): cold session seeds initial floor
     // with +12 10-bit QpBdOffset so keyframes genuinely shrink below 120 KB instead of stalling at 467 KB!
-    let wan444 = try VideoCompressor(.init(
-      width: w, height: h, fps: 60, bitrate: 3_000_000, ceiling: nil,
-      lowLatency: true, longTermReferences: true,
-      codec: kCMVideoCodecType_HEVC, chroma: .yuv444, speedFirst: true, srgbTransfer: true
-    ))
-    defer { wan444.finish() }
-    wan444.keyPlan = .init(budget: 64_000, finest: nil)
-    let wanK1 = try encodeSync(wan444, bgra, idx: 0, key: true, label: "wan444-K1")
-    let wanK1Bytes = try XCTUnwrap(wanK1.accessUnit()).count
-    let wanTok1 = try XCTUnwrap(wanK1.referenceToken, "Floor-held WAN HEVC 4:4:4 IDR must preserve LTR token")
-    XCTAssertGreaterThanOrEqual(wanK1.quantizer ?? 0, 42, "10-bit HEVC 4:4:4 WAN keyframe must honor 8-bit-equivalent QP floor (+12 VT offset)")
-    XCTAssertLessThan(wanK1Bytes, 120_000, "Constrained WAN 10-bit 4:4:4 IDR must shrink well below 120 KB (got \(wanK1Bytes))")
-    // At 3 Mbps / 60 fps LLRC may VBV-drop an immediate odd frame; retry just like `NativeRecoveryGate`.
-    func encodeWithVbvRetry(_ comp: VideoCompressor, _ buf: CVPixelBuffer, startIdx: Int64, key: Bool, acked: [UInt64] = [], label: String) throws -> (VideoCompressor.Frame, Int64) {
-      for offset in Int64(0)..<4 {
-        let idx = startIdx + offset
-        let exp = expectation(description: "\(label)-\(idx)")
-        var resOut: Result<VideoCompressor.Frame?, VideoCompressor.Failure>?
-        comp.encode(buf, at: CMTime(value: idx, timescale: 60), key: key, refresh: false, acknowledged: acked) { res in
-          resOut = res
-          exp.fulfill()
+    do {
+      let wan444 = try VideoCompressor(.init(
+        width: w, height: h, fps: 60, bitrate: 3_000_000, ceiling: nil,
+        lowLatency: true, longTermReferences: true,
+        codec: kCMVideoCodecType_HEVC, chroma: .yuv444, speedFirst: true, srgbTransfer: true
+      ))
+      defer { wan444.finish() }
+      wan444.keyPlan = .init(budget: 64_000, finest: nil)
+      let wanK1 = try encodeSync(wan444, bgra, idx: 0, key: true, label: "wan444-K1")
+      let wanK1Bytes = try XCTUnwrap(wanK1.accessUnit()).count
+      let wanTok1 = try XCTUnwrap(wanK1.referenceToken, "Floor-held WAN HEVC 4:4:4 IDR must preserve LTR token")
+      XCTAssertGreaterThanOrEqual(wanK1.quantizer ?? 0, 42, "10-bit HEVC 4:4:4 WAN keyframe must honor 8-bit-equivalent QP floor (+12 VT offset)")
+      XCTAssertLessThan(wanK1Bytes, 120_000, "Constrained WAN 10-bit 4:4:4 IDR must shrink well below 120 KB (got \(wanK1Bytes))")
+      // At 3 Mbps / 60 fps LLRC may VBV-drop an immediate odd frame; retry just like `NativeRecoveryGate`.
+      func encodeWithVbvRetry(_ comp: VideoCompressor, _ buf: CVPixelBuffer, startIdx: Int64, key: Bool, acked: [UInt64] = [], label: String) throws -> (VideoCompressor.Frame, Int64) {
+        for offset in Int64(0)..<4 {
+          let idx = startIdx + offset
+          let exp = expectation(description: "\(label)-\(idx)")
+          var resOut: Result<VideoCompressor.Frame?, VideoCompressor.Failure>?
+          comp.encode(buf, at: CMTime(value: idx, timescale: 60), key: key, refresh: false, acknowledged: acked) { res in
+            resOut = res
+            exp.fulfill()
+          }
+          wait(for: [exp], timeout: 5.0)
+          switch resOut {
+          case .success(let f?):
+            return (f, idx)
+          case .success(nil):
+            continue
+          case .failure(let err):
+            XCTFail("\(label): VT encode error \(err)")
+            throw err
+          case nil:
+            XCTFail("\(label): callback never fired")
+            throw XCTSkip("unreachable")
+          }
         }
-        wait(for: [exp], timeout: 5.0)
-        switch resOut {
-        case .success(let f?):
-          return (f, idx)
-        case .success(nil):
-          continue
-        case .failure(let err):
-          XCTFail("\(label): VT encode error \(err)")
-          throw err
-        case nil:
-          XCTFail("\(label): callback never fired")
-          throw XCTSkip("unreachable")
-        }
+        XCTFail("\(label): VT dropped 4 consecutive frames")
+        throw XCTSkip("unreachable")
       }
-      XCTFail("\(label): VT dropped 4 consecutive frames")
-      throw XCTSkip("unreachable")
+      let (_, ackIdx) = try encodeWithVbvRetry(wan444, bgra, startIdx: 1, key: false, acked: [wanTok1], label: "wan444-P")
+      let (wanK2, _) = try encodeWithVbvRetry(wan444, bgra, startIdx: ackIdx + 1, key: true, label: "wan444-K2")
+      let wanK2Bytes = try XCTUnwrap(wanK2.accessUnit()).count
+      XCTAssertNotNil(wanK2.referenceToken, "Subsequent floor-held WAN HEVC 4:4:4 IDR must preserve LTR token")
+      XCTAssertLessThan(wanK2Bytes, 120_000, "Repeated WAN 10-bit 4:4:4 IDR must stay bounded (got \(wanK2Bytes))")
     }
-    let (_, ackIdx) = try encodeWithVbvRetry(wan444, bgra, startIdx: 1, key: false, acked: [wanTok1], label: "wan444-P")
-    let (wanK2, _) = try encodeWithVbvRetry(wan444, bgra, startIdx: ackIdx + 1, key: true, label: "wan444-K2")
-    let wanK2Bytes = try XCTUnwrap(wanK2.accessUnit()).count
-    XCTAssertNotNil(wanK2.referenceToken, "Subsequent floor-held WAN HEVC 4:4:4 IDR must preserve LTR token")
-    XCTAssertLessThan(wanK2Bytes, 120_000, "Repeated WAN 10-bit 4:4:4 IDR must stay bounded (got \(wanK2Bytes))")
 
     // 3. Constrained WAN 8-bit HEVC 4:2:0 (`budget = 64 KB`, `srgbTransfer: false`): shrinks cleanly,
     // preserves LTR token, and tags ITU_R_709_2 (not IEC_sRGB) to match ScreenCaptureKit 420v!
