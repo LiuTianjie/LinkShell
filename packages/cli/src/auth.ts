@@ -74,6 +74,16 @@ export { ACCOUNT_URL, ACCOUNT_ANON_KEY };
 
 let inflightRefresh: Promise<AuthTokens | null> | null = null;
 
+/** Save a rotation already in flight on orderly sidecar exit, without holding a stalled exit open. */
+export async function drainAccountRefreshOnExit(): Promise<void> {
+  const pending = inflightRefresh;
+  if (!pending) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([pending.catch(() => null), new Promise<void>((done) => { timer = setTimeout(done, 500); })]);
+  } finally { clearTimeout(timer); }
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) { resolve(); return; }
@@ -142,7 +152,7 @@ export async function refreshAccessToken(options: { signal?: AbortSignal } = {})
       if (auth.expiresAt - Date.now() >= 60_000) return auth;
 
       if (options.signal?.aborted) return null;
-      const outcome = await exchangeRefreshToken(auth.refreshToken);
+      const outcome = await exchangeRefreshToken(auth.refreshToken, options.signal);
       if (outcome.kind === "dead") return signedOutElsewhere(auth);
       if (outcome.kind === "retryable") return rotatedElsewhere(auth);
       const body = outcome.body;
@@ -210,15 +220,17 @@ type ExchangeOutcome =
   | { kind: "dead" } // the refresh token can never work again → sign out
   | { kind: "retryable" }; // outage, network, rate limit → keep the tokens and try again later
 
-// Once dispatched, token rotation belongs to the account, not the requesting window.
-// Closing the window must not discard the only copy of the replacement refresh token.
-async function exchangeRefreshToken(refreshToken: string): Promise<ExchangeOutcome> {
+function exchangeSignal(signal?: AbortSignal): AbortSignal {
+  return signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000);
+}
+
+async function exchangeRefreshToken(refreshToken: string, signal?: AbortSignal): Promise<ExchangeOutcome> {
   try {
     const res = await fetch(`${ACCOUNT_URL}/auth/v1/token?grant_type=refresh_token`, {
       method: "POST",
       headers: { "Content-Type": "application/json", apikey: ACCOUNT_ANON_KEY },
       body: JSON.stringify({ refresh_token: refreshToken }),
-      signal: AbortSignal.timeout(15_000),
+      signal: exchangeSignal(signal),
     });
     if (res.ok) {
       const body = (await res.json()) as Partial<TokenResponse>;

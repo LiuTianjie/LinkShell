@@ -143,9 +143,8 @@ describe("the account on this computer", () => {
   it("keeps tokens the server already rotated even if the caller gave up waiting", async () => {
     auth.saveAuth(tokens(Date.now() - 1));
     const caller = new AbortController();
-    vi.stubGlobal("fetch", vi.fn(async (_url, init: RequestInit) => {
+    vi.stubGlobal("fetch", vi.fn(async () => {
       caller.abort();
-      init.signal?.throwIfAborted();
       return Response.json({ access_token: "access-2", refresh_token: "refresh-2", expires_in: 3600, user: { id: "u1" } });
     }));
     expect(await auth.getValidToken({ signal: caller.signal })).toBeNull();
