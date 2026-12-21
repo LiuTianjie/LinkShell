@@ -781,7 +781,10 @@ describe("Claude handoff (fake claude TUI + fake ACP adapter)", () => {
       "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1",
       "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH=1",
     ].join(" ");
-    const pid = Number(execSync(`env -i PATH=/usr/bin:/bin ${holderEnv} '${process.execPath}' -e 'setTimeout(() => {}, 60000)' >/dev/null 2>&1 & echo $!`, { shell: "/bin/sh" }).toString().trim());
+    // It names its model on the command line (`--model`), as the app does, after a script so node leaves it alone.
+    const holderScript = join(e.home, "holder.js");
+    writeFileSync(holderScript, "setTimeout(() => {}, 60000);\n");
+    const pid = Number(execSync(`env -i PATH=/usr/bin:/bin ${holderEnv} '${process.execPath}' '${holderScript}' --output-format stream-json --model=relay-fable >/dev/null 2>&1 & echo $!`, { shell: "/bin/sh" }).toString().trim());
     cleanups.push(() => {
       try {
         process.kill(pid, "SIGKILL");
@@ -800,6 +803,8 @@ describe("Claude handoff (fake claude TUI + fake ACP adapter)", () => {
       CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1",
       // The host's key would go along with the relay's token otherwise.
       ANTHROPIC_API_KEY: "",
+      // On the model the app's Claude was started on.
+      ANTHROPIC_MODEL: "relay-fable",
     });
     // A refresh only the app can do isn't claimed for the copy.
     expect(opened.at(-1)).not.toHaveProperty("CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH");

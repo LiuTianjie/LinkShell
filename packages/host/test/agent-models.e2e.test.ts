@@ -55,10 +55,10 @@ async function boot(drivers: (paths: { codexSocket: string }, home: string) => A
 const codex = (socketPath: string, env: Record<string, string>) =>
   new CodexDriver({ socketPath, command: FAKE_CODEX, env: { ...process.env, ...env }, hostVersion: "test" });
 
-const acpAgent = (home: string) =>
+const acpAgent = (home: string, env: Record<string, string> = {}) =>
   new AcpDriver(
     { id: "fake", label: "Fake", tier: "remote", command: FAKE_ACP, args: [], version: { command: FAKE_ACP, args: ["--version"] }, discover: false },
-    { env: { ...process.env, FAKE_ACP_STORE: join(home, "fake-acp-store.json") }, hostVersion: "test" },
+    { env: { ...process.env, FAKE_ACP_STORE: join(home, "fake-acp-store.json"), ...env }, hostVersion: "test" },
   );
 
 const claude = (home: string) => {
@@ -143,6 +143,27 @@ describe("agents.models", () => {
     // Opening an earlier session (on its own model) keeps the default a new one gets.
     await second.client.call("sessions.subscribe", { sessionId: session.id, fromSeq: 0 });
     expect(await second.client.call("agents.models", { agent: "fake" })).toMatchObject(fakeModels);
+  });
+
+  it("keeps the list a new session was given when an earlier session reopens with another one", async () => {
+    // Reopened, the agent offers other models (Claude run with the desktop app's provider does).
+    const resumed = { FAKE_ACP_RESUMED_MODELS: JSON.stringify([{ value: "fast", name: "Fast" }, { value: "old-model", name: "Old Model" }]) };
+    const first = await boot((_paths, home) => [acpAgent(home, resumed)]);
+    const { session } = await first.client.call("sessions.create", { agent: "fake", cwd: "/w" });
+    expect(await first.client.call("agents.models", { agent: "fake" })).toMatchObject(fakeModels);
+    await first.stop();
+
+    const second = await boot((_paths, home) => [acpAgent(home, resumed)], first.home);
+    const events: SessionEvent[] = [];
+    second.client.on("session.event", (event) => events.push(event));
+    await second.client.call("sessions.subscribe", { sessionId: session.id, fromSeq: 0 });
+    // The reopened session itself shows what it was given…
+    await waitFor(() => events.some((event) => event.sessionId === session.id && event.update.sessionUpdate === "ls_config" &&
+      event.update.options.some((option) => option.id === "model" && option.values.some((value) => value.value === "old-model"))));
+    // …and a new session is still offered the new one's list.
+    const offered = await second.client.call("agents.models", { agent: "fake" });
+    expect(offered.models).toEqual(fakeModels.models);
+    expect(offered.current).toBe("fast");
   });
 
   it("lists Claude's models once a session has told them, keeps them across a restart, and starts a session on the model picked", async () => {

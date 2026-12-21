@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { parseEnviron, parsePsEnvironment, processEnv, routingFrom } from "../src/drivers/claude/routing.js";
+import { modelArgument, parseEnviron, parsePsEnvironment, processEnv, routingFrom } from "../src/drivers/claude/routing.js";
 import { isDesktopApp } from "../src/drivers/claude/holders.js";
 
 describe("routingFrom", () => {
@@ -33,6 +33,27 @@ describe("routingFrom", () => {
 
   it("leaves a Claude account's token to the host's own Claude", () => {
     expect(routingFrom({ CLAUDE_CODE_OAUTH_TOKEN: "oauth", CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH: "1", CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1" }, {})).toBeUndefined();
+  });
+
+  it("starts the copy on the model the holder was started on", () => {
+    // The desktop app with another provider: aliases emptied, the model on its command line.
+    const holder = { ANTHROPIC_BASE_URL: "https://relay.example", ANTHROPIC_AUTH_TOKEN: "t", CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1", ANTHROPIC_DEFAULT_FABLE_MODEL: "", ANTHROPIC_MODEL: "claude-opus-5.5" };
+    expect(routingFrom(holder, {}, "claude-fable-5.2")).toMatchObject({ ANTHROPIC_MODEL: "claude-fable-5.2", ANTHROPIC_DEFAULT_FABLE_MODEL: "" });
+    expect(routingFrom(holder, {})).toMatchObject({ ANTHROPIC_MODEL: "claude-opus-5.5" });
+    // Nothing to follow: the model alone doesn't make another API (the transcript's model is applied after resume).
+    expect(routingFrom({ ANTHROPIC_BASE_URL: "https://same" }, { ANTHROPIC_BASE_URL: "https://same" }, "claude-fable-5.2")).toBeUndefined();
+  });
+});
+
+describe("modelArgument", () => {
+  it("reads --model from a Claude's command line", () => {
+    expect(modelArgument(["--output-format", "stream-json", "--model=claude-fable-5.2", "--effort=high"])).toBe("claude-fable-5.2");
+    expect(modelArgument(["--model", "opus", "--resume", "abc"])).toBe("opus");
+    expect(modelArgument(["--model", "opus", "--model=sonnet"])).toBe("sonnet");
+    expect(modelArgument(["--resume", "abc"])).toBeUndefined();
+    expect(modelArgument(["--model", "--resume", "abc"])).toBeUndefined();
+    expect(modelArgument(["--model="])).toBeUndefined();
+    expect(modelArgument(["--", "--model", "opus"])).toBeUndefined();
   });
 });
 

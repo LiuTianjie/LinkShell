@@ -804,7 +804,11 @@ export class AcpDriver implements AgentDriver {
     this.noteCapabilities(config);
     const option = modelOption(config);
     const known = this.knownModels();
-    const models = option?.values.map(({ value, name, description, group }) => ({ value, name, ...(description ? { description } : {}), ...(group ? { group } : {}) })) ?? known?.models ?? [];
+    const listed = option?.values.map(({ value, name, description, group }) => ({ value, name, ...(description ? { description } : {}), ...(group ? { group } : {}) }));
+    // The list is what the next new session is offered, so a resumed session only fills in
+    // a missing one: it can run with another API's settings (Claude following the desktop
+    // app's provider) and carry its own older model, neither of which a new session gets.
+    const models = (fresh || !known?.models.length ? listed : undefined) ?? known?.models ?? [];
     const previous = known?.current;
     const current = fresh && option ? option.current : models.some((model) => model.value === previous) ? previous : undefined;
     // Only a newly created session tells us defaults. Resuming or changing an existing session

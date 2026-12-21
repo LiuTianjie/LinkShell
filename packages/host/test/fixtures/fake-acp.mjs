@@ -10,6 +10,8 @@
 //   FAKE_ACP_FAIL_AUTH=1     every prompt fails with an auth error
 //   FAKE_ACP_CLAUDE_DIR=dir  Claude mode: sessions are Claude Code transcripts
 //                            under dir/projects, like claude-agent-acp
+//   FAKE_ACP_RESUMED_MODELS=json  the model options a loaded or resumed session
+//                            reports instead (a Claude run with another API's settings)
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -109,7 +111,7 @@ function requestClient(method, params, cancelAfter) {
   if (cancelAfter) setTimeout(() => send({ method: "$/cancel_request", params: { requestId: id } }), cancelAfter);
   return new Promise((resolve) => pendingClientRequests.set(id, resolve));
 }
-function config(session) {
+function config(session, resumed = false) {
   return {
     modes: {
       currentModeId: session.mode,
@@ -126,10 +128,12 @@ function config(session) {
         category: "model",
         type: "select",
         currentValue: session.model,
-        options: [
-          { value: "fast", name: "Fast" },
-          { value: "smart", name: "Smart" },
-        ],
+        options: resumed && process.env.FAKE_ACP_RESUMED_MODELS
+          ? JSON.parse(process.env.FAKE_ACP_RESUMED_MODELS)
+          : [
+              { value: "fast", name: "Fast" },
+              { value: "smart", name: "Smart" },
+            ],
       },
     ],
   };
@@ -327,7 +331,7 @@ const handlers = {
       }
     }
     loaded.add(params.sessionId);
-    return config(session);
+    return config(session, true);
   },
   "session/resume": (params) => {
     requireOpenArgs(params);
@@ -338,7 +342,7 @@ const handlers = {
       sessions[params.sessionId] ??= { cwd: params.cwd, title: null, updatedAt: new Date().toISOString(), mode: "default", model: "fast", history: [] };
     }
     loaded.add(params.sessionId);
-    return config(requireSession(params));
+    return config(requireSession(params), true);
   },
   "session/delete": (params) => {
     requireSession(params);

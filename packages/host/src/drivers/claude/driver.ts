@@ -24,7 +24,7 @@ import {
   serializeLaunchPolicy,
   type ClaudeLaunchPolicy,
 } from "./launch-policy.js";
-import { processEnv, routingFrom, type ClaudeRouting } from "./routing.js";
+import { modelArgument, processEnv, routingFrom, type ClaudeRouting } from "./routing.js";
 import { ClaudeTasks } from "./tasks.js";
 import { stopTaskGroup } from "./task-process.js";
 import { ClaudeActivity } from "./activity.js";
@@ -1628,7 +1628,8 @@ export class ClaudeDriver extends AcpDriver {
     for (const pid of new Set(pids)) {
       const env = await processEnv(pid);
       if (!env) continue;
-      const routing = routingFrom(env, this.env);
+      const args = await this.readHolderArgs(pid);
+      const routing = routingFrom(env, this.env, args ? modelArgument(args) : undefined);
       if (!routing) {
         this.routes.delete(nativeId);
         return;
@@ -1639,7 +1640,8 @@ export class ClaudeDriver extends AcpDriver {
       try {
         if (routing.ANTHROPIC_BASE_URL) api = new URL(routing.ANTHROPIC_BASE_URL).host;
       } catch {}
-      this.host?.log(`[claude] ${nativeId}: using the API of the Claude that has it open (pid ${pid}, ${api})`);
+      const model = routing.ANTHROPIC_MODEL ? `, model ${routing.ANTHROPIC_MODEL}` : "";
+      this.host?.log(`[claude] ${nativeId}: using the API of the Claude that has it open (pid ${pid}, ${api}${model})`);
       return;
     }
   }
@@ -2008,6 +2010,10 @@ function observedValue(option: SessionConfigOption, observed: ObservedSettings):
 
 export function matchModel(option: SessionConfigOption, modelId: string): string | undefined {
   if (option.values.some((value) => value.value === modelId)) return modelId;
+  // A provider's own models are often shown by their ids (CC Switch sets each
+  // ANTHROPIC_DEFAULT_*_MODEL_NAME to the id): "fable" named "claude-fable-5.2".
+  const named = option.values.find((value) => value.value !== "default" && value.name === modelId);
+  if (named) return named.value;
   const parts = modelId.replace(/^claude-/, "").replace(/-\d{8}$/, "").split("-");
   const family = parts.shift();
   if (!family || parts.length === 0) return undefined;

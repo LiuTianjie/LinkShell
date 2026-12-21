@@ -83,8 +83,14 @@ export type ClaudeRouting = Record<string, string>;
  * Undefined when there's nothing to follow: the holder routes as the host
  * already would, or it is signed in to a Claude account, whose token the
  * desktop app renews (a copy would expire) and the host's Claude has its own of.
+ *
+ * `model` is the holder's `--model`. The desktop app names its model that way
+ * and empties the model aliases, and with the provider managed by the host
+ * Claude reads no settings.json `env` either (where a switcher keeps its
+ * aliases), so the copy would otherwise start on a model the holder wasn't on
+ * and offer none of the provider's own.
  */
-export function routingFrom(holder: NodeJS.ProcessEnv, own: NodeJS.ProcessEnv): ClaudeRouting | undefined {
+export function routingFrom(holder: NodeJS.ProcessEnv, own: NodeJS.ProcessEnv, model?: string): ClaudeRouting | undefined {
   if (holder.CLAUDE_CODE_OAUTH_TOKEN && !holder.ANTHROPIC_AUTH_TOKEN && !holder.ANTHROPIC_API_KEY) return undefined;
   if (DECIDES.every((name) => (holder[name] ?? "") === (own[name] ?? ""))) return undefined;
   const routing: ClaudeRouting = {};
@@ -92,7 +98,28 @@ export function routingFrom(holder: NodeJS.ProcessEnv, own: NodeJS.ProcessEnv): 
     const value = holder[name] ?? (own[name] ? "" : undefined);
     if (value !== undefined) routing[name] = value;
   }
+  // `--model` beats ANTHROPIC_MODEL in Claude, so it does here too.
+  if (model) routing.ANTHROPIC_MODEL = model;
   return routing;
+}
+
+/** The model a Claude was started on: the last `--model`, before any `--`. */
+export function modelArgument(args: readonly string[]): string | undefined {
+  let model: string | undefined;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "--") break;
+    if (arg === "--model") {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        model = next;
+        i += 1;
+      }
+    } else if (arg.startsWith("--model=")) {
+      model = arg.slice("--model=".length);
+    }
+  }
+  return model?.trim() || undefined;
 }
 
 /** A process's environment, where the system lets another process of the same user read it. */
