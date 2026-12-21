@@ -289,7 +289,7 @@ function readWindowsProcessCommandLine(pid: number): string | undefined {
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        `Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" | Select-Object Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress`,
+        `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" | Select-Object Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress`,
       ],
       {
         encoding: "utf8",
