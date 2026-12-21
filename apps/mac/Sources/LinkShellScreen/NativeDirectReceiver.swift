@@ -13,6 +13,14 @@ public final class NativeDirectReceiver {
   public var onCursor: (([String: Any]) -> Void)?
   public var onControlChanged: ((Bool, Bool) -> Void)?
   public var onAudioPacket: ((Data) -> Void)?
+  /// Live AI downlink voice packet (`NativeAudioChannel.liveAi = 2`).
+  public var onLiveAiAudioPacket: ((Data) -> Void)?
+  /// Live vector overlay control message (`t == "live.overlay"`).
+  public var onLiveOverlay: (([String: Any]) -> Void)?
+  /// Instant Live AI audio flush control message (`t == "live.audioFlush"`).
+  public var onLiveAudioFlush: ((UInt16) -> Void)?
+  /// Live voice session hint (`t == "live.voice"`).
+  public var onLiveVoiceHint: (([String: Any]) -> Void)?
   public var onFallbackToWebRTC: ((String) -> Void)?
   public var onWarmFallbackNeeded: (() -> Void)?
   public var onTerminalError: (([String: Any]) -> Void)?
@@ -203,6 +211,27 @@ public final class NativeDirectReceiver {
     queue.async { [weak self] in
       guard let self, !self.closed, self.canSendInput, let transport = self.transport else { return }
       self.sendPointerWithPendingScroll(transport: transport, x: x, y: y, replaceable: replaceable)
+    }
+  }
+
+  /// Sends a 48 kHz mono Live microphone packet on `NativeAudioChannel.liveMic = 3`.
+  public func sendLiveMicPacket(_ data: Data) {
+    guard !data.isEmpty else { return }
+    queue.async { [weak self] in
+      guard let self, !self.closed, let transport = self.transport else { return }
+      transport.sendAudio(channel: NativeAudioChannel.liveMic, data: data)
+    }
+  }
+
+  /// Sends an instant Priority-0 `LIVE_BARGE_IN` (`kind = 10`) event to the controlled Mac.
+  public func sendLiveBargeIn(reason: UInt8) {
+    queue.async { [weak self] in
+      guard let self, !self.closed, let transport = self.transport else { return }
+      transport.sendInputEvent(
+        generation: self.activeGeneration,
+        kind: NativeCompactInput.liveBargeInKind,
+        payload: Data([reason])
+      )
     }
   }
 
@@ -1088,16 +1117,32 @@ public final class NativeDirectReceiver {
       }
 
       session.onControlMessage = { [weak self, weak session] data in
-        guard let msg = DesktopMediaIPC.message(data), msg["t"] as? String == "shape" else { return }
+        guard let msg = DesktopMediaIPC.message(data), let kind = msg["t"] as? String else { return }
         self?.queue.async { [weak self, weak session] in
           guard let self, let session, !self.closed, self.transport === session else { return }
-          self.onCursor?(msg)
+          switch kind {
+          case "shape":
+            self.onCursor?(msg)
+          case "live.overlay":
+            self.onLiveOverlay?(msg)
+          case "live.audioFlush":
+            let epoch = UInt16(clamping: (msg["audioEpoch"] as? NSNumber)?.intValue ?? 0)
+            self.onLiveAudioFlush?(epoch)
+          case "live.voice":
+            self.onLiveVoiceHint?(msg)
+          default:
+            break
+          }
         }
       }
 
-      session.onAudioPacket = { [weak self] isMic, data in
-        guard let self, !isMic else { return }
-        self.onAudioPacket?(data)
+      session.onAudioChannelPacket = { [weak self] channel, data in
+        guard let self else { return }
+        if channel == NativeAudioChannel.desktop {
+          self.onAudioPacket?(data)
+        } else if channel == NativeAudioChannel.liveAi {
+          self.onLiveAiAudioPacket?(data)
+        }
       }
     }) else {
       triggerFallback("udp_socket_create_failed")

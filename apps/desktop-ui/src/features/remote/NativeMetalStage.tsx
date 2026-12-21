@@ -25,6 +25,8 @@ import {
   isScreenFailureCode,
   nativeScreenQuery,
   parseNativeScreenFailure,
+  postNativeLiveBargeIn,
+  postNativeLiveVoice,
   postNativeScreen,
   screenRate,
   screenSignal,
@@ -36,6 +38,8 @@ import {
   type ScreenFailureCode,
   type ScreenFailureReason,
 } from "../../core/screen-client";
+import { isLiveSessionActive } from "../../core/live-store";
+import { liveOverlayItemSchema } from "@linkshell/wire";
 import { openWebSocket } from "../../core/transport";
 import type { RemoteTelemetrySnapshot, ScreenDisplayInfo, SharedStageProps } from "./stage-types";
 
@@ -169,6 +173,7 @@ export function NativeMetalStage({
   onStatusChange,
   onTelemetryChange,
   onFallback,
+  liveController,
 }: SharedStageProps): JSX.Element {
   const hasOverlay = useHasOpenOverlay();
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -231,6 +236,7 @@ export function NativeMetalStage({
     onHudAction,
     onTelemetryChange,
     onFallback,
+    liveController,
     codecChoice,
     displayFps,
     autoWidth: widthChoice === "auto",
@@ -244,6 +250,7 @@ export function NativeMetalStage({
     onHudAction,
     onTelemetryChange,
     onFallback,
+    liveController,
     codecChoice,
     displayFps,
     autoWidth: widthChoice === "auto",
@@ -342,6 +349,42 @@ export function NativeMetalStage({
       liveSessionRef.current?.setAudio(audioEnabled);
     }
   }, [audioEnabled]);
+
+  // Forward Live voice state & emergency barge-in hints to macOS native screen receiver.
+  useEffect(() => {
+    if (!liveController) return undefined;
+    const syncVoice = (hint: { active: boolean; mode: "handsfree" | "ptt"; talking: boolean }) => {
+      if (sessionIdRef.current) {
+        postNativeLiveVoice(sessionIdRef.current, {
+          enabled: hint.active,
+          mode: hint.mode,
+          talking: hint.talking,
+        });
+      }
+    };
+    const initial = liveController.getState();
+    const initialActive = isLiveSessionActive(initial.state) && initial.voiceEnabled && !initial.micMuted;
+    syncVoice({
+      active: initialActive,
+      mode: initial.voiceMode,
+      talking: initialActive && (initial.voiceMode === "handsfree" || initial.pttPressed),
+    });
+    let lastEpoch = initial.minAcceptedEpoch;
+    const unsubVoice = liveController.subscribeVoiceHint(syncVoice);
+    const unsubStore = liveController.subscribe(() => {
+      const s = liveController.getState();
+      if (s.state === "emergency_stop" && s.minAcceptedEpoch > lastEpoch && sessionIdRef.current) {
+        lastEpoch = s.minAcceptedEpoch;
+        postNativeLiveBargeIn(sessionIdRef.current, { reason: "emergency_stop", epoch: lastEpoch });
+      } else if (s.minAcceptedEpoch > lastEpoch) {
+        lastEpoch = s.minAcceptedEpoch;
+      }
+    });
+    return () => {
+      unsubVoice();
+      unsubStore();
+    };
+  }, [liveController]);
 
   // Reset retry counter when manual revision increments.
   useEffect(() => {
@@ -623,6 +666,36 @@ export function NativeMetalStage({
     const onNativeEvent = (event: Event) => {
       const detail = (event as CustomEvent<NativeScreenEvent>).detail;
       if (!alive || detail?.id !== id) return;
+      if (detail.type === "liveOverlay" && detail.overlay && callbacksRef.current.liveController) {
+        const epoch = typeof detail.overlay.epoch === "number" ? detail.overlay.epoch : -1;
+        const seq = typeof detail.overlay.seq === "number" ? detail.overlay.seq : -1;
+        if (epoch >= 0 && seq >= 0 && Array.isArray(detail.overlay.items)) {
+          const parsedItems = detail.overlay.items
+            .map((raw) => liveOverlayItemSchema.safeParse(raw))
+            .filter((r) => r.success)
+            .map((r) => r.data);
+          callbacksRef.current.liveController.ingestExternalOverlay({ epoch, seq, items: parsedItems });
+        }
+        return;
+      }
+      if (detail.type === "liveAudioFlush" && callbacksRef.current.liveController) {
+        if (typeof detail.audioEpoch === "number" && Number.isFinite(detail.audioEpoch)) {
+          callbacksRef.current.liveController.ingestExternalAudioFlush(detail.audioEpoch);
+        }
+        return;
+      }
+      if (detail.type === "liveBargeIn" && callbacksRef.current.liveController) {
+        const rawReason = detail.reason;
+        const reason = rawReason === "emergency_stop" ? "stop" : rawReason === "voice" ? "voice" : "human_input";
+        void callbacksRef.current.liveController.bargeIn(reason);
+        return;
+      }
+      if (detail.type === "liveVoice" && callbacksRef.current.liveController) {
+        if (detail.mode === "handsfree" || detail.mode === "ptt") {
+          callbacksRef.current.liveController.setVoiceMode(detail.mode);
+        }
+        return;
+      }
       if (detail.type === "signal" && detail.message) {
         if (
           detail.message.t === "native.path" &&

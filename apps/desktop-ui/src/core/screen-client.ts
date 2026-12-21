@@ -509,18 +509,37 @@ export interface NativeScreenStatus {
   displayFps?: number;
   pacing?: "smooth" | "immediate";
   exitFullScreen?: boolean;
-  hudAction?: "toggleControl" | "toggleAudio" | "reconnect" | "disconnect";
+  hudAction?:
+    | "toggleControl"
+    | "toggleAudio"
+    | "reconnect"
+    | "disconnect"
+    | "toggleLive"
+    | "liveBargeIn";
 }
 
 export interface NativeScreenEvent {
   id: string;
-  type: "signal" | "status" | "error";
+  type:
+    | "signal"
+    | "status"
+    | "error"
+    | "liveOverlay"
+    | "liveAudioFlush"
+    | "liveVoice"
+    | "liveBargeIn";
   message?: Record<string, unknown>;
   status?: NativeScreenStatus;
   error?: string;
   code?: ScreenFailureCode | string;
   recoverable?: boolean;
   fallbackImmediately?: boolean;
+  overlay?: { epoch?: unknown; seq?: unknown; items?: unknown };
+  audioEpoch?: unknown;
+  epoch?: unknown;
+  reason?: unknown;
+  active?: unknown;
+  mode?: unknown;
 }
 
 export function postNativeScreen(
@@ -529,6 +548,20 @@ export function postNativeScreen(
   payload: Record<string, unknown> = {},
 ): boolean {
   return postDesktopMessage({ action: "screen", id, type, ...payload });
+}
+
+export function postNativeLiveVoice(
+  id: string,
+  payload: { enabled: boolean; mode: "handsfree" | "ptt"; talking: boolean },
+): boolean {
+  return postNativeScreen(id, "liveVoice", payload);
+}
+
+export function postNativeLiveBargeIn(
+  id: string,
+  payload: { reason: "touch" | "pointer" | "key" | "voice" | "speech_end" | "emergency_stop"; epoch?: number },
+): boolean {
+  return postNativeScreen(id, "liveBargeIn", payload);
 }
 
 export function setScreenKeysCaptured(captured: boolean): void {

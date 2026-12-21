@@ -232,6 +232,18 @@ export default function RootLayout() {
                 />
                 <Stack.Screen name="computer-details" options={{ presentation: "formSheet", sheetGrabberVisible: !isPad, ...padDetents([0.78, 1]), sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: false }} />
                 <Stack.Screen
+                  name="dive-settings"
+                  options={{
+                    presentation: "formSheet",
+                    sheetGrabberVisible: !isPad,
+                    ...padDetents([0.75, 1]),
+                    sheetExpandsWhenScrolledToEdge: false,
+                    sheetCornerRadius: radius.panel,
+                    contentStyle: sheetContent,
+                    headerShown: true,
+                  }}
+                />
+                <Stack.Screen
                   name="computers"
                   options={{
                     presentation: "formSheet",

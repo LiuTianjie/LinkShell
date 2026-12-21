@@ -4,12 +4,13 @@ import { Alert, AppState, Dimensions, Linking, PermissionsAndroid, Platform, Vie
 import Animated from "react-native-reanimated";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
 import type { HostLink } from "@linkshell/client-core";
-import type { ScreenMicStatus } from "@linkshell/wire";
+import { isLiveSessionActive } from "@linkshell/client-core";
+import type { LiveMode, LiveVoiceMode, ScreenMicStatus } from "@linkshell/wire";
 import { NativeScreenPane } from "@/components/native-screen-pane";
 import { ScreenConnectionLoadingOverlay } from "@/components/screen-connection-loading";
 import { nativeScreenAvailable, type NativeScreenPath, type ScreenState } from "../../modules/link-screen";
 import { useAccount } from "./account";
-import { useClient, useConnection, useStreamPath } from "./client";
+import { useActions, useClient, useConnection, useStreamPath } from "./client";
 import { forwardPort, type Forward } from "./preview";
 import {
   advanceScreenConnectStage,
@@ -130,6 +131,12 @@ interface ScreenSessionContextValue {
   setMicEnabled(enabled: boolean): void;
   setMicAutoSwitch(autoSwitch: boolean): void;
   installMic(): void;
+  liveVoiceMode: LiveVoiceMode;
+  liveTalking: boolean;
+  setLiveVoiceMode(mode: LiveVoiceMode): void;
+  setLiveTalking(talking: boolean): void;
+  triggerLiveBargeIn(): void;
+  triggerLiveSpeechEnd(): void;
   retry(): void;
   cancel(): void;
 }
@@ -174,7 +181,18 @@ const initialPlayback = (): ScreenPlaybackMode => nativeScreenAvailable ? "nativ
 /** The real receiver stays in this slot while route components come and go. */
 export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const { link, streams, computer } = useConnection();
+  const actions = useActions();
   const status = useClient((state) => state.status);
+  const live = useClient((state) => state.live);
+  const liveActive = isLiveSessionActive(live);
+  const liveActiveRef = useRef(liveActive);
+  liveActiveRef.current = liveActive;
+  const [liveVoiceMode, setLiveVoiceMode] = useState<LiveVoiceMode>("handsfree");
+  const [liveTalking, setLiveTalking] = useState(false);
+  const [liveBargeInToken, setLiveBargeInToken] = useState(0);
+  const [liveSpeechEndToken, setLiveSpeechEndToken] = useState(0);
+  const triggerLiveBargeIn = useCallback(() => setLiveBargeInToken((n) => n + 1), []);
+  const triggerLiveSpeechEnd = useCallback(() => setLiveSpeechEndToken((n) => n + 1), []);
   const path = useStreamPath();
   const accountId = useAccount((state) => state.session?.userId);
   const [, redraw] = useReducer((value: number) => value + 1, 0);
@@ -310,6 +328,11 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
         backgroundPaused.current = true;
         setForeground(false);
         stopMicSilently();
+        if (liveActiveRef.current) {
+          setLiveTalking(false);
+          triggerLiveBargeIn();
+          void actions.liveStop().catch(() => {});
+        }
         sendSession(false);
       } else {
         const wasBackgroundPaused = backgroundPaused.current;
@@ -321,7 +344,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       }
     });
     return () => subscription.remove();
-  }, [lease, pauseWatchdog, sendSession, stopMicSilently]);
+  }, [actions, lease, pauseWatchdog, sendSession, stopMicSilently, triggerLiveBargeIn]);
   useEffect(() => () => { pauseWatchdog.clear(); lease.dispose(); }, [lease, pauseWatchdog]);
 
   useEffect(() => {
@@ -603,6 +626,11 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const viewer = snapshot.resource?.link === link && snapshot.resource.accountId === accountId ? snapshot.resource : null;
   const active = snapshot.active && foreground && status === "online";
   useEffect(() => {
+    if (!liveActive || !active) {
+      setLiveTalking(false);
+    }
+  }, [liveActive, active]);
+  useEffect(() => {
     if (viewer) sendSession(active);
   }, [viewer, active, display, width, sendSession]);
 
@@ -838,6 +866,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       match, canMatch,
       attach, detach, present, inject, focus, selectDisplay,
       setAudio, toggleAudio, toggleMic, setMicEnabled, setMicAutoSwitch, installMic,
+      liveVoiceMode, liveTalking, setLiveVoiceMode, setLiveTalking, triggerLiveBargeIn, triggerLiveSpeechEnd,
       retry, cancel,
     }),
     [
@@ -847,6 +876,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       match, canMatch,
       attach, detach, present, inject, focus, selectDisplay,
       setAudio, toggleAudio, toggleMic, setMicEnabled, setMicAutoSwitch, installMic,
+      liveVoiceMode, liveTalking, setLiveVoiceMode, setLiveTalking, triggerLiveBargeIn, triggerLiveSpeechEnd,
       retry, cancel,
     ],
   );
@@ -863,7 +893,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       >
         {/* Keep the receiver's full frame so clipping never changes video or pointer coordinates. */}
         <Animated.View style={[{ position: "absolute", left: -clipLeft, top: -clipTop, width: viewport?.width ?? 1, height: viewport?.height ?? 1, backgroundColor: "#000000" }, presentation?.keyboardLift]}>
-          {viewer ? <PersistentScreenSurface key={viewer.generation} viewer={viewer} active={active} audio={audio} mic={micEnabled} micAutoSwitch={micAutoSwitch} micInstallToken={micInstallToken} web={web} onMessage={onMessage} onNativeState={(state) => onNativeState(viewer, state)} onUnavailable={unavailable} onLoaded={onLoaded} onLoading={onLoading} /> : null}
+          {viewer ? <PersistentScreenSurface key={viewer.generation} viewer={viewer} active={active} audio={audio} mic={liveActive ? false : micEnabled} micAutoSwitch={micAutoSwitch} micInstallToken={micInstallToken} liveVoice={liveActive} liveMode={live.mode} liveVoiceMode={liveVoiceMode} liveTalking={liveTalking} liveBargeInToken={liveBargeInToken} liveSpeechEndToken={liveSpeechEndToken} liveOverlayEpoch={live.epoch} web={web} onMessage={onMessage} onNativeState={(state) => onNativeState(viewer, state)} onUnavailable={unavailable} onLoaded={onLoaded} onLoading={onLoading} /> : null}
           <ScreenConnectionLoadingOverlay
             active={showLoading}
             fadeOut={overlay.fadeOutOnHide}
@@ -880,13 +910,20 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   </ScreenSessionContext>;
 }
 
-function PersistentScreenSurface({ viewer, active, audio, mic, micAutoSwitch, micInstallToken, web, onMessage, onNativeState, onUnavailable, onLoaded, onLoading }: {
+function PersistentScreenSurface({ viewer, active, audio, mic, micAutoSwitch, micInstallToken, liveVoice, liveMode, liveVoiceMode, liveTalking, liveBargeInToken, liveSpeechEndToken, liveOverlayEpoch, web, onMessage, onNativeState, onUnavailable, onLoaded, onLoading }: {
   viewer: Viewer;
   active: boolean;
   audio: boolean;
   mic: boolean;
   micAutoSwitch: boolean;
   micInstallToken: number;
+  liveVoice: boolean;
+  liveMode: LiveMode;
+  liveVoiceMode: LiveVoiceMode;
+  liveTalking: boolean;
+  liveBargeInToken: number;
+  liveSpeechEndToken: number;
+  liveOverlayEpoch: number;
   web: React.RefObject<WebView | null>;
   onMessage(viewer: Viewer, event: WebViewMessageEvent): void;
   onNativeState(state: ScreenState): void;
@@ -930,6 +967,13 @@ function PersistentScreenSurface({ viewer, active, audio, mic, micAutoSwitch, mi
       micTalking={false}
       micAutoSwitch={micAutoSwitch}
       micInstallToken={micInstallToken}
+      liveVoice={liveVoice}
+      liveMode={liveMode}
+      liveVoiceMode={liveVoiceMode}
+      liveTalking={liveTalking}
+      liveBargeInToken={liveBargeInToken}
+      liveSpeechEndToken={liveSpeechEndToken}
+      liveOverlayEpoch={liveOverlayEpoch}
       onState={onNativeState}
       onUnavailable={(message) => onUnavailable(viewer, message)}
     >

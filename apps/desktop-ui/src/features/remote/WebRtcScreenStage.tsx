@@ -33,6 +33,7 @@ import {
   type CursorShape,
   type ReceiverState,
 } from "../../core/screen-client";
+import { LiveOverlaySvg } from "./LiveOverlaySvg";
 import type { SharedStageProps } from "./stage-types";
 
 /**
@@ -59,6 +60,7 @@ export function WebRtcScreenStage({
   onDisplayChange,
   onStatusChange,
   onRegisterAudioUnlock,
+  liveController,
 }: SharedStageProps): JSX.Element {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
@@ -489,6 +491,11 @@ export function WebRtcScreenStage({
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!canInput) return;
+    const liveState = liveController?.getState();
+    if (liveController && liveState && liveState.state === "active" && liveState.mode === "copilot") {
+      // 0ms optimistic local barge-in when the user reaches in during Copilot automation.
+      void liveController.bargeIn("human_input");
+    }
     const btn = mouseButton(event.button, receiverRef.current?.supportsPhysicalKeys === true);
     if (!btn) return;
     // Refresh cached rect on click so animated sidebar/layout transitions never offset click targets.
@@ -688,6 +695,15 @@ export function WebRtcScreenStage({
           }}
           className="ls-screen-cursor-echo"
         />
+        {liveController && (showVideo || showCanvas) ? (
+          <LiveOverlaySvg
+            width={snappedStageBox.width}
+            height={snappedStageBox.height}
+            mode={liveController.getState().mode}
+            subscribeOverlay={liveController.subscribeOverlay}
+            getInitialFrame={liveController.getOverlayFrame}
+          />
+        ) : null}
       </div>
 
       <textarea

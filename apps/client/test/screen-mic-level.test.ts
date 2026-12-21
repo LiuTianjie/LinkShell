@@ -17,8 +17,8 @@ describe("mobile remote microphone menu-bar toggle contract", () => {
     expect(sessionSource).toContain('micMode="handsfree"');
     expect(sessionSource).toContain("sameMicStatus(");
     expect(sessionSource).toContain("promptInstallMic");
-    expect(screenSource).toContain('key: "mic"');
-    expect(screenSource).toContain("toggleMic()");
+    expect(sessionSource).toContain("toggleMic");
+    expect(screenSource).toContain("#bar");
     expect(paneSource).toContain('micMode = "handsfree"');
     expect(linkScreenIndex).toContain('micMode = "handsfree"');
   });

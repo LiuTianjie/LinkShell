@@ -23,10 +23,21 @@ export const VIEWER_STYLE = String.raw`
   .glass { background: rgba(38,38,42,0.74); -webkit-backdrop-filter: blur(22px) saturate(1.6); backdrop-filter: blur(22px) saturate(1.6);
     border: 0.5px solid rgba(255,255,255,0.16); box-shadow: 0 8px 28px rgba(0,0,0,0.38); }
   #control-shell { position: absolute; pointer-events: none; z-index: 1; will-change: width, height, transform, border-radius, opacity; }
-  #bar { position: absolute; z-index: 2; width: max-content; height: max-content; display: flex; gap: 2px; padding: 4px; border-radius: 26px; overflow: auto; scrollbar-width: none; touch-action: pan-x pan-y; }
-  #bar.side { flex-direction: column; }
+  #bar { position: absolute; z-index: 2; width: max-content; height: max-content; display: flex; flex-wrap: nowrap; align-items: center; gap: 2px; padding: 4px; border-radius: 26px; overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; scrollbar-width: none; touch-action: pan-x; }
+  #bar::-webkit-scrollbar { display: none; }
+  #bar::after { content: ""; flex: none; width: 2px; height: 2px; }
+  #bar .tool { touch-action: pan-x; }
+  #bar.side { flex-direction: column; overflow-x: hidden; overflow-y: auto; touch-action: pan-y; }
+  #bar.side .tool { touch-action: pan-y; }
+  #bar.fade-r { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent); }
+  #bar.fade-l { -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 22px), transparent); mask-image: linear-gradient(to left, #000 calc(100% - 22px), transparent); }
+  #bar.fade-l.fade-r { -webkit-mask-image: linear-gradient(to right, transparent, #000 22px, #000 calc(100% - 22px), transparent); mask-image: linear-gradient(to right, transparent, #000 22px, #000 calc(100% - 22px), transparent); }
+  #bar.side.fade-r { -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent); }
+  #bar.side.fade-l { -webkit-mask-image: linear-gradient(to top, #000 calc(100% - 22px), transparent); mask-image: linear-gradient(to top, #000 calc(100% - 22px), transparent); }
+  #bar.side.fade-l.fade-r { -webkit-mask-image: linear-gradient(to bottom, transparent, #000 22px, #000 calc(100% - 22px), transparent); mask-image: linear-gradient(to bottom, transparent, #000 22px, #000 calc(100% - 22px), transparent); }
   #orb { position: absolute; width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; opacity: 0; pointer-events: none; touch-action: none; z-index: 3; }
   #orb.mic-live::after { content: ""; position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%; background: #4cc38a; box-shadow: 0 0 0 1.5px rgba(0,0,0,0.55); }
+  #orb.dive-live::after { content: ""; position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%; background: #8d9bff; box-shadow: 0 0 0 1.5px rgba(0,0,0,0.55); }
   .orb-core { width: 32px; height: 32px; border-radius: 50%; display: flex; align-items: center; justify-content: center; color: #fff; }
   .orb-core svg { width: 18px; height: 18px; }
   .gone { display: none !important; }
@@ -36,6 +47,8 @@ export const VIEWER_STYLE = String.raw`
   .tool.on:active { background: rgba(255,255,255,0.82); }
   #micbar.on { background: #4cc38a; color: #052e16; }
   #micbar.on:active { background: #3fb27c; }
+  #divebar.on { background: #8d9bff; color: #090b12; }
+  #divebar.on:active { background: #7787f8; }
   #menu, #connection { position: absolute; z-index: 6; width: 248px; padding: 6px; border-radius: 20px; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; }
   #menu.horizontal { display: flex; gap: 4px; width: 468px; }
   #menu.horizontal .choice { flex: 1; min-width: 0; gap: 8px; padding: 9px 8px; }

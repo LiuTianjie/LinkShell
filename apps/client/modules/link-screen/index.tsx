@@ -1,6 +1,6 @@
 import { requireNativeView, requireOptionalNativeModule } from "expo";
 import { Platform, type NativeSyntheticEvent, type ViewProps } from "react-native";
-import type { ScreenMicMode, ScreenMicStatus } from "@linkshell/wire";
+import type { LiveMode, LiveVoiceMode, ScreenMicMode, ScreenMicStatus } from "@linkshell/wire";
 
 export type NativeScreenPath = "lan" | "direct" | "relay";
 
@@ -30,6 +30,13 @@ interface Props extends ViewProps {
   micTalking?: boolean;
   micAutoSwitch?: boolean;
   micInstallToken?: number;
+  liveVoice?: boolean;
+  liveMode?: LiveMode;
+  liveVoiceMode?: LiveVoiceMode;
+  liveTalking?: boolean;
+  liveBargeInToken?: number;
+  liveSpeechEndToken?: number;
+  liveOverlayEpoch?: number;
   onState: (state: ScreenState) => void;
 }
 
@@ -50,6 +57,13 @@ export function NativeScreen({
   micTalking = false,
   micAutoSwitch = true,
   micInstallToken = 0,
+  liveVoice = false,
+  liveMode = "tutor",
+  liveVoiceMode = "handsfree",
+  liveTalking = false,
+  liveBargeInToken = 0,
+  liveSpeechEndToken = 0,
+  liveOverlayEpoch = 0,
   ...props
 }: Props) {
   return ScreenView ? (
@@ -62,6 +76,13 @@ export function NativeScreen({
       micTalking={micTalking}
       micAutoSwitch={micAutoSwitch}
       micInstallToken={micInstallToken}
+      liveVoice={liveVoice}
+      liveMode={liveMode}
+      liveVoiceMode={liveVoiceMode}
+      liveTalking={liveTalking}
+      liveBargeInToken={liveBargeInToken}
+      liveSpeechEndToken={liveSpeechEndToken}
+      liveOverlayEpoch={liveOverlayEpoch}
       onState={(event) => onState(event.nativeEvent)}
     />
   ) : null;

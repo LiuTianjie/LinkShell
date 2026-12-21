@@ -65,7 +65,7 @@ final class ScreenMatch {
 
   /// A Fusion remote has arranged this Mac's displays for another computer: they are left alone.
   static func fusionActive() -> Bool {
-    online().contains { CGDisplayVendorNumber($0) == FusionProtocol.virtualDisplayVendor && !isMatch($0) }
+    online().contains { FusionProtocol.isFusionVirtualDisplay($0) }
   }
 
   static func online() -> [CGDirectDisplayID] {
@@ -117,8 +117,8 @@ final class ScreenMatch {
   /// (the picture is then the display as it is). On the main queue, as everything here.
   static func begin(watching physical: CGDirectDisplayID, size: Size, hz: Double, log: @escaping (String) -> Void, ready: @escaping (ScreenMatch?) -> Void) {
     current?.end()
-    guard !fusionActive(), !isMatch(physical) else {
-      log("the viewer's resolution is not matched: this Mac's displays are arranged for Fusion")
+    guard !fusionActive(), !isMatch(physical), !FusionProtocol.isLiveVirtualDisplay(physical) else {
+      log("the viewer's resolution is not matched: this Mac's displays are arranged for Fusion or Live")
       return ready(nil)
     }
     let descriptor = CGVirtualDisplayDescriptor()

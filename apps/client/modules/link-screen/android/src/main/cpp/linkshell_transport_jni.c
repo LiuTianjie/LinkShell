@@ -22,6 +22,7 @@ typedef struct JniTransportContext {
   jmethodID on_video_frame;
   jmethodID on_cursor_event;
   jmethodID on_audio_packet;
+  jmethodID on_audio_channel_packet;
   jmethodID on_control_message;
   jmethodID on_local_candidate;
 } JniTransportContext;
@@ -158,7 +159,7 @@ static void cb_on_cursor_event(
 
 static void cb_on_audio_packet(uint8_t is_mic, const uint8_t *data, size_t len, void *user_data) {
   JniTransportContext *ctx = (JniTransportContext *)user_data;
-  if (ctx == NULL || ctx->listener_ref == NULL || ctx->on_audio_packet == NULL) return;
+  if (ctx == NULL || ctx->listener_ref == NULL || (ctx->on_audio_channel_packet == NULL && ctx->on_audio_packet == NULL)) return;
   if (data == NULL || len == 0 || len > (size_t)INT_MAX) return;
   JNIEnv *env = acquire_jni_env();
   if (env == NULL) return;
@@ -175,12 +176,21 @@ static void cb_on_audio_packet(uint8_t is_mic, const uint8_t *data, size_t len, 
     return;
   }
 
-  (*env)->CallVoidMethod(
-      env,
-      ctx->listener_ref,
-      ctx->on_audio_packet,
-      (jboolean)(is_mic != 0 ? JNI_TRUE : JNI_FALSE),
-      bytes);
+  if (ctx->on_audio_channel_packet != NULL) {
+    (*env)->CallVoidMethod(
+        env,
+        ctx->listener_ref,
+        ctx->on_audio_channel_packet,
+        (jint)is_mic,
+        bytes);
+  } else {
+    (*env)->CallVoidMethod(
+        env,
+        ctx->listener_ref,
+        ctx->on_audio_packet,
+        (jboolean)(is_mic != 0 ? JNI_TRUE : JNI_FALSE),
+        bytes);
+  }
   clear_pending_exception(env);
   (*env)->DeleteLocalRef(env, bytes);
 }
@@ -270,6 +280,11 @@ Java_expo_modules_linkscreen_NativeTransportAndroid_nativeCreateReceiver(
   ctx->on_state_changed = (*env)->GetMethodID(env, clazz, "onNativeStateChanged", "(IIZ)V");
   ctx->on_video_frame = (*env)->GetMethodID(env, clazz, "onNativeVideoFrame", "(IIIJIIIIII[B)V");
   ctx->on_cursor_event = (*env)->GetMethodID(env, clazz, "onNativeCursorEvent", "(IIII)V");
+  ctx->on_audio_channel_packet = (*env)->GetMethodID(env, clazz, "onNativeAudioChannelPacket", "(I[B)V");
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    ctx->on_audio_channel_packet = NULL;
+  }
   ctx->on_audio_packet = (*env)->GetMethodID(env, clazz, "onNativeAudioPacket", "(Z[B)V");
   ctx->on_control_message = (*env)->GetMethodID(env, clazz, "onNativeControlMessage", "([B)V");
   ctx->on_local_candidate = (*env)->GetMethodID(env, clazz, "onNativeLocalCandidate", "([B)V");
@@ -279,7 +294,7 @@ Java_expo_modules_linkscreen_NativeTransportAndroid_nativeCreateReceiver(
       ctx->on_state_changed == NULL ||
       ctx->on_video_frame == NULL ||
       ctx->on_cursor_event == NULL ||
-      ctx->on_audio_packet == NULL ||
+      (ctx->on_audio_channel_packet == NULL && ctx->on_audio_packet == NULL) ||
       ctx->on_control_message == NULL ||
       ctx->on_local_candidate == NULL) {
     clear_pending_exception(env);
@@ -524,9 +539,33 @@ Java_expo_modules_linkscreen_NativeTransportAndroid_nativeSendAudio(
     return -1;
   }
 
+  (*env)->ReleaseByteArrayElements(env, data, bytes, JNI_ABORT);
+  return (jint)rc;
+}
+
+JNIEXPORT jint JNICALL
+Java_expo_modules_linkscreen_NativeTransportAndroid_nativeSendAudioChannel(
+    JNIEnv *env,
+    jobject thiz,
+    jlong ptr,
+    jint channel,
+    jbyteArray data) {
+  (void)thiz;
+  JniTransportContext *ctx = ctx_from_handle(ptr);
+  if (ctx == NULL || ctx->handle == NULL || data == NULL) return -1;
+
+  jsize len = (*env)->GetArrayLength(env, data);
+  if (len <= 0) return -1;
+
+  jbyte *bytes = (*env)->GetByteArrayElements(env, data, NULL);
+  if (bytes == NULL) {
+    clear_pending_exception(env);
+    return -1;
+  }
+
   int32_t rc = ls_transport_send_audio(
       ctx->handle,
-      is_mic == JNI_TRUE ? 1u : 0u,
+      (uint8_t)(channel & 0xFF),
       (const uint8_t *)bytes,
       (size_t)len);
 

@@ -8,6 +8,9 @@ import QuartzCore
 /// travel directly over LinkShell's Rust UDP + RFC 5766 TURN transport (`LinkShellTransport`).
 final class ScreenConnection {
   var onMessage: (([String: Any]) -> Void)?
+  var onLiveOverlayMessage: (([String: Any]) -> Void)?
+  var onLiveVoiceMessage: (([String: Any]) -> Void)?
+  var onLiveAudioFlush: ((Int) -> Void)?
   var onReceiving: (() -> Void)?
   var onFailure: ((String) -> Void)?
   var onStats: (([String: Any]) -> Void)?
@@ -30,6 +33,9 @@ final class ScreenConnection {
   private var micAvailable = false
   private var micSyncPending = false
   private var micHostInstalled = false
+  private var liveVoiceEnabled = false
+  private var liveVoiceMode = "handsfree"
+  private var liveVoiceTalking = false
 
   private let queue = DispatchQueue(label: "linkshell.screen.connection", qos: .userInteractive)
   private let decodeQueue = DispatchQueue(label: "linkshell.screen.decode", qos: .userInteractive)
@@ -236,11 +242,46 @@ final class ScreenConnection {
     }
   }
 
+  func setLiveVoice(enabled: Bool, mode: String, talking: Bool) {
+    queue.async {
+      guard !self.closed else { return }
+      self.liveVoiceEnabled = enabled
+      self.liveVoiceMode = mode == "ptt" ? "ptt" : "handsfree"
+      self.liveVoiceTalking = talking
+      self.audioPlayer.setLiveVoice(enabled: enabled && self.session.active, mode: self.liveVoiceMode, talking: talking)
+    }
+  }
+
+  func flushLiveAiAudio() {
+    audioPlayer.flushLiveAiAudio()
+  }
+
+  /// Sends ultra-low-latency compact binary `LIVE_BARGE_IN` (`kind = 10`, payload `[reason]`),
+  /// bypassing stale input-generation filtering inside `transport-rs`.
+  /// Only `emergencyStop` flushes local AI speech immediately; casual `touchOrMouse`/`keyboard`
+  /// inputs defer audio flushing to Mac `InputArbiter` / Host (`live.audioFlush`) so tapping the
+  /// screen while Dive is idle/speaking never cuts off Dive's voice unexpectedly.
+  func sendLiveBargeIn(reason: UInt8) {
+    if reason == LiveBargeInReason.emergencyStop.rawValue {
+      audioPlayer.flushLiveAiAudio()
+    }
+    queue.async { [weak self] in
+      guard let self, !self.closed, self.connected, let transport = self.transport else { return }
+      transport.sendInputEvent(generation: 0, kind: NativeInputKind.liveBargeIn.rawValue, payload: Data([reason]))
+    }
+  }
+
   private func sendMicPacket(_ data: Data) {
     queue.async { [weak self] in
-      guard let self, !self.closed, self.session.active, self.micEnabled, self.connected,
+      guard let self, !self.closed, self.session.active, self.connected,
             let transport = self.transport else { return }
-      transport.sendAudio(isMic: true, data: data)
+      if self.liveVoiceEnabled {
+        transport.sendAudio(channel: LiveAudioChannel.liveMic.rawValue, data: data)
+      } else if self.micEnabled {
+        transport.sendAudio(channel: LiveAudioChannel.virtualMic.rawValue, data: data)
+      } else {
+        return
+      }
       self.noteLocalActivityIfNeeded()
     }
   }
@@ -250,6 +291,11 @@ final class ScreenConnection {
       guard !self.closed, self.session.active != active else { return }
       self.session.setActive(active)
       self.audioPlayer.setMuted(!(active && self.audioEnabled))
+      if !active && self.liveVoiceEnabled {
+        self.audioPlayer.setLiveVoice(enabled: false, mode: self.liveVoiceMode, talking: false)
+      } else if active && self.liveVoiceEnabled {
+        self.audioPlayer.setLiveVoice(enabled: true, mode: self.liveVoiceMode, talking: self.liveVoiceTalking)
+      }
       if !active && self.micEnabled {
         self.micEnabled = false
         self.micTalking = false
@@ -801,14 +847,41 @@ final class ScreenConnection {
       self?.queue.async { [weak self, weak session] in
         guard let self, let session, !self.closed, self.transport === session else { return }
         guard let message = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        if let msgType = message["t"] as? String {
+          // Route Live high-frequency overlay & audio control directly to native layers —
+          // NEVER forward through WebView `evaluateJavaScript`!
+          if msgType == "live.overlay" {
+            self.onLiveOverlayMessage?(message)
+            return
+          }
+          if msgType == "live.audioFlush" {
+            self.audioPlayer.flushLiveAiAudio()
+            if let audioEpoch = (message["audioEpoch"] as? NSNumber)?.intValue {
+              self.onLiveAudioFlush?(audioEpoch)
+            }
+            return
+          }
+          if msgType == "live.voice" {
+            self.onLiveVoiceMessage?(message)
+            return
+          }
+        }
         self.onMessage?(message)
       }
     }
 
-    session.onAudioPacket = { [weak self, weak session] isMic, data in
-      guard !isMic,
-            data.count >= ScreenAudioConstants.headerBytes,
+    session.onAudioPacket = { [weak self, weak session] channel, data in
+      guard data.count >= ScreenAudioConstants.headerBytes,
             data.count <= ScreenAudioConstants.maxPacketBytes else { return }
+      if channel == LiveAudioChannel.liveAi.rawValue {
+        self?.queue.async { [weak self, weak session] in
+          guard let self, let session, !self.closed, self.session.active,
+                self.transport === session else { return }
+          self.audioPlayer.enqueueLiveAi(data)
+        }
+        return
+      }
+      guard channel == LiveAudioChannel.desktop.rawValue else { return }
       self?.queue.async { [weak self, weak session] in
         guard let self, let session, !self.closed, self.session.active, self.audioEnabled,
               self.transport === session else { return }

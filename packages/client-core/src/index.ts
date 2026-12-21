@@ -36,3 +36,4 @@ export * from "./mcp-bridge-core.js";
 export * from "./file-preview.js";
 export * from "./attention.js";
 export * from "./screen-policy.js";
+export * from "./live.js";

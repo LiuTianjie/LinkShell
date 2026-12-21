@@ -45,6 +45,10 @@ import type { OutputListener, TerminalManager } from "../terminals.js";
 import type { LiveActivityRelay } from "../live-activities.js";
 import type { AccessControl } from "../access.js";
 import { mcpHandlers } from "./mcp.js";
+import { liveHandlers } from "../live/rpc.js";
+import { LiveSessionManager } from "../live/session.js";
+import { defaultHome } from "../host.js";
+import { inputApp, macAppSupported } from "../input.js";
 import { MachineMetricsSampler } from "../machine-metrics.js";
 
 // How a development client names this machine: loopback, or the Android emulator's alias for its host's loopback.
@@ -339,6 +343,10 @@ export interface HostRpcServerOptions {
   access?: AccessControl;
   /** The password was set or removed (the gateway is told whether this computer is locked). */
   onAccessChanged?: () => void;
+  /** Host state directory for non-secret Live config (`live.json`). */
+  home?: string;
+  /** Login-shell environment getter for Live BYOK env key resolution and proxy detection. */
+  env?: () => NodeJS.ProcessEnv;
 }
 
 type Handler = (params: never, context: ConnectionContext, signal: AbortSignal) => Promise<unknown> | unknown;
@@ -394,6 +402,7 @@ export class HostRpcServer {
   private refreshGateway?: () => GatewayStatus;
   private readonly screen: ScreenShare;
   private readonly fusion: FusionShare;
+  private readonly live: LiveSessionManager;
   private readonly computerPreview: ComputerPreviewServer;
   private readonly metrics: MachineMetricsSampler;
   private readonly demandListeners = new Set<() => void>();
@@ -418,6 +427,38 @@ export class HostRpcServer {
       () => (options.machineInfo().direct && process.env.LINKSHELL_TURN !== "off" ? this.gateway?.turn() : undefined),
     );
     const hub = options.hub;
+    this.live = new LiveSessionManager({
+      home: options.home ?? defaultHome(),
+      env: options.env,
+      hub,
+      log: options.log,
+      helper: {
+        supported: () => macAppSupported() && Boolean(inputApp(options.log)),
+        access: async () => {
+          const app = inputApp(options.log);
+          if (!app) return { recording: false, trusted: false };
+          const status = await app.access();
+          return { recording: status.recording, trusted: status.trusted };
+        },
+        openLive: async (id, params, onEvent) => {
+          const app = inputApp(options.log);
+          if (!app) throw RpcError.app("not_supported", "缺少 LinkShell.app");
+          await app.openLive(id, params, onEvent);
+        },
+        sendLive: (id, message) => inputApp(options.log)?.sendLive(id, message),
+        closeLive: (id) => inputApp(options.log)?.closeLive(id),
+      },
+      notifier: {
+        state: (n) => { this.broadcast("live.state", n); this.notifyDemandChanged(); },
+        overlay: (n) => this.broadcast("live.overlay", n),
+        transcript: (n) => this.broadcast("live.transcript", n),
+        confirmRequired: (n) => this.broadcast("live.confirmRequired", n),
+        usage: (n) => this.broadcast("live.usage", n),
+        audioOut: (n) => this.broadcast("live.audioOut", n),
+        audioFlush: (n) => this.broadcast("live.audioFlush", n),
+        memory: (n) => this.broadcast("live.memory", n),
+      },
+    });
     this.computerPreview = new ComputerPreviewServer(hub.previews);
     const terminals = options.terminals;
     type P<M extends MethodName> = import("zod").infer<(typeof methods)[M]["params"]>;
@@ -837,6 +878,7 @@ export class HostRpcServer {
         return launch;
       },
       ...mcpHandlers(hub),
+      ...liveHandlers(this.live),
     };
   }
 
@@ -849,6 +891,10 @@ export class HostRpcServer {
 
   hasActiveScreen(): boolean {
     return this.screen.hasActiveViewers();
+  }
+
+  hasActiveLive(): boolean {
+    return this.live.hasActiveSession();
   }
 
   refreshKeepAwakeMetrics(): void {
@@ -928,6 +974,7 @@ export class HostRpcServer {
       this.heartbeatTimer = undefined;
     }
     this.metrics.stop();
+    await this.live.stop();
     this.fusion.stop();
     this.screen.stop();
     this.computerPreview.stop();
@@ -1143,6 +1190,7 @@ export class HostRpcServer {
     if (context.unlocked) return;
     context.unlocked = true;
     this.startPushes(context);
+    this.live.onClientConnected(context);
     if (!context.local) this.notifyDemandChanged();
   }
 
@@ -1207,12 +1255,18 @@ export class HostRpcServer {
     });
     if (context.unlocked) {
       this.startPushes(context);
+      this.live.onClientConnected(context);
       if (!context.local) this.notifyDemandChanged();
     }
     transport.onMessage((text) => context.peer.receive(text));
     transport.onClose(() => {
       const wasRemoteUnlocked = !context.local && context.unlocked;
       this.connections.delete(context.peer);
+      let unlockedCount = 0;
+      for (const c of this.connections.values()) {
+        if (c.unlocked) unlockedCount += 1;
+      }
+      this.live.onClientDisconnected(context, unlockedCount);
       if (wasRemoteUnlocked) this.notifyDemandChanged();
       this.listeners.delete(context);
       for (const stop of stops) stop();

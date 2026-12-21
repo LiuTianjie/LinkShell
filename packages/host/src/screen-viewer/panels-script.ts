@@ -27,6 +27,35 @@ const audiobarButton = $("audiobar");
 if (audiobarButton) pressable(audiobarButton, () => toggleAudio());
 const micbarButton = $("micbar");
 if (micbarButton) pressable(micbarButton, () => { if (typeof toggleMic === "function") void toggleMic(); });
+const divebarButton = $("divebar");
+let liveBarState = { supported: false, active: false };
+function refreshDiveBar() {
+  const copy = L();
+  const btn = $("divebar");
+  if (btn) {
+    btn.classList.toggle("gone", !liveBarState.supported);
+    btn.classList.toggle("on", liveBarState.active);
+    btn.setAttribute("aria-pressed", String(liveBarState.active));
+    btn.setAttribute("aria-label", liveBarState.active ? copy.barDiveOn : copy.barDiveOff);
+  }
+  if (typeof orb !== "undefined" && orb) {
+    orb.classList.toggle("dive-live", liveBarState.supported && liveBarState.active);
+  }
+  if (typeof refreshMicUI === "function") refreshMicUI();
+  if (typeof layout === "function") layout();
+}
+window.linkshellLiveState = (next) => {
+  if (!next || typeof next !== "object") return;
+  if (typeof next.supported === "boolean") liveBarState.supported = next.supported;
+  if (typeof next.active === "boolean") liveBarState.active = next.active;
+  refreshDiveBar();
+};
+if (divebarButton) {
+  pressable(divebarButton, () => {
+    tellApp({ type: "haptic", kind: "medium" });
+    tellApp({ type: "liveToggle" });
+  });
+}
 const micAutoBtn = $("micautoswitch");
 if (micAutoBtn) pressable(micAutoBtn, () => { if (typeof toggleMicAutoSwitch === "function") toggleMicAutoSwitch(); });
 const micInstallBtn = $("micinstall");
@@ -469,6 +498,7 @@ function applyLang(force) {
   const copy = L();
   refreshAudioButton();
   if (typeof refreshMicUI === "function") refreshMicUI();
+  refreshDiveBar();
   for (const tile of $("langs").querySelectorAll(".tile")) {
     const on = tile.dataset.lang === lang;
     tile.classList.toggle("on", on);
@@ -532,6 +562,7 @@ function applyLang(force) {
   }
   refreshAudioButton();
   if (typeof refreshMicUI === "function") refreshMicUI();
+  refreshDiveBar();
   const composeEl = $("compose");
   composeEl.innerHTML = ICON.compose;
   const composeText = document.createElement("span");
@@ -612,6 +643,9 @@ window.linkshellChrome = (next) => {
     mine = cleanShortcuts(next.shortcuts);
     drawMine();
   }
+  if (typeof next.liveSupported === "boolean") liveBarState.supported = next.liveSupported;
+  if (typeof next.liveActive === "boolean") liveBarState.active = next.liveActive;
+  refreshDiveBar();
   refresh();
   armControlsIdle();
 };

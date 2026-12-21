@@ -44,6 +44,15 @@ class LinkScreenView(
   private val rendererContainer = FrameLayout(context).apply {
     setBackgroundColor(Color.BLACK)
   }
+  private val liveOverlayView = LiveOverlayViewAndroid(context)
+
+  private var liveVoice: Boolean = false
+  private var liveMode: String = "tutor"
+  private var liveVoiceMode: String = "handsfree"
+  private var liveTalking: Boolean = false
+  private var liveBargeInToken: Int = 0
+  private var liveSpeechEndToken: Int = 0
+  private var liveOverlayEpoch: Int = 0
 
   private var surfaceView: SurfaceView? = null
   private var surfaceCallback: SurfaceHolder.Callback? = null
@@ -122,8 +131,57 @@ class LinkScreenView(
   init {
     clipChildren = true
     clipToPadding = false
-    // Keep index 0 dedicated to the native video container so RN child indices offset cleanly by +1.
+    // Index 0 = native video container, index 1 = full-viewport native 120Hz Live overlay;
+    // RN children (WebView) start at index 2 so 8x zoom never exceeds Android GPU layer limits.
     addView(rendererContainer, 0, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+    addView(liveOverlayView, 1, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+  }
+
+  fun setLiveVoice(value: Boolean) {
+    if (liveVoice == value) return
+    liveVoice = value
+    if (!value) liveOverlayView.reset()
+    connection?.setLiveVoice(liveVoice, liveVoiceMode, liveTalking)
+  }
+
+  fun setLiveMode(value: String) {
+    liveMode = if (value == "copilot") "copilot" else "tutor"
+  }
+
+  fun setLiveVoiceMode(value: String) {
+    val normalized = if (value == "ptt") "ptt" else "handsfree"
+    if (liveVoiceMode == normalized) return
+    liveVoiceMode = normalized
+    connection?.setLiveVoice(liveVoice, liveVoiceMode, liveTalking)
+  }
+
+  fun setLiveTalking(value: Boolean) {
+    if (liveTalking == value) return
+    liveTalking = value
+    connection?.setLiveVoice(liveVoice, liveVoiceMode, liveTalking)
+  }
+
+  fun setLiveBargeInToken(value: Int) {
+    if (value == liveBargeInToken) return
+    liveBargeInToken = value
+    if (value > 0) {
+      liveOverlayView.optimisticDim()
+      connection?.sendLiveBargeIn(LiveBargeInReason.EMERGENCY_STOP)
+    }
+  }
+
+  fun setLiveSpeechEndToken(value: Int) {
+    if (value == liveSpeechEndToken) return
+    liveSpeechEndToken = value
+    if (value > 0) {
+      connection?.sendLiveBargeIn(LiveBargeInReason.SPEECH_END)
+    }
+  }
+
+  fun setLiveOverlayEpoch(value: Int) {
+    if (value == liveOverlayEpoch) return
+    liveOverlayEpoch = value
+    liveOverlayView.setMinimumEpoch(value)
   }
 
   fun setUrl(value: String) {
@@ -347,9 +405,9 @@ class LinkScreenView(
     detachControls()
   }
 
-  // GroupView child bridging around index-0 rendererContainer
+  // GroupView child bridging around index-0 rendererContainer + index-1 liveOverlayView
   fun addRnChild(child: View, index: Int) {
-    val targetIndex = (index + 1).coerceIn(1, childCount)
+    val targetIndex = (index + NATIVE_CHILD_OFFSET).coerceIn(NATIVE_CHILD_OFFSET, childCount)
     addView(child, targetIndex)
     attachStartMs = SystemClock.elapsedRealtime()
     attachControls()
@@ -358,16 +416,16 @@ class LinkScreenView(
     }
   }
 
-  fun getRnChildCount(): Int = (childCount - 1).coerceAtLeast(0)
+  fun getRnChildCount(): Int = (childCount - NATIVE_CHILD_OFFSET).coerceAtLeast(0)
 
   fun getRnChildAt(index: Int): View? {
-    val physical = index + 1
-    return if (physical in 1 until childCount) getChildAt(physical) else null
+    val physical = index + NATIVE_CHILD_OFFSET
+    return if (physical in NATIVE_CHILD_OFFSET until childCount) getChildAt(physical) else null
   }
 
   fun removeRnChildAt(index: Int) {
-    val physical = index + 1
-    if (physical !in 1 until childCount) return
+    val physical = index + NATIVE_CHILD_OFFSET
+    if (physical !in NATIVE_CHILD_OFFSET until childCount) return
     val removing = getChildAt(physical)
     if (removing != null && attachedWebView != null && isAncestorOf(removing, attachedWebView!!)) {
       detachControls()
@@ -376,7 +434,7 @@ class LinkScreenView(
   }
 
   fun removeRnChild(child: View) {
-    if (child === rendererContainer) return
+    if (child === rendererContainer || child === liveOverlayView) return
     if (attachedWebView != null && isAncestorOf(child, attachedWebView!!)) {
       detachControls()
     }
@@ -471,6 +529,11 @@ class LinkScreenView(
       MeasureSpec.makeMeasureSpec(rH, MeasureSpec.EXACTLY),
     )
     rendererContainer.layout(rect.left, rect.top, rect.right, rect.bottom)
+    liveOverlayView.measure(
+      MeasureSpec.makeMeasureSpec(viewW, MeasureSpec.EXACTLY),
+      MeasureSpec.makeMeasureSpec(viewH, MeasureSpec.EXACTLY),
+    )
+    liveOverlayView.layout(0, 0, viewW, viewH)
     val sv = surfaceView
     if (sv != null) {
       val lp = sv.layoutParams
@@ -483,6 +546,14 @@ class LinkScreenView(
         MeasureSpec.makeMeasureSpec(svH, MeasureSpec.EXACTLY),
       )
       sv.layout(svL, svT, svL + svW, svT + svH)
+      liveOverlayView.setVideoProjection(
+        (rect.left + svL).toFloat(),
+        (rect.top + svT).toFloat(),
+        svW.toFloat(),
+        svH.toFloat(),
+      )
+    } else {
+      liveOverlayView.setVideoProjection(rect.left.toFloat(), rect.top.toFloat(), rW.toFloat(), rH.toFloat())
     }
   }
 
@@ -757,6 +828,32 @@ class LinkScreenView(
       }
     }
 
+    conn.onLiveOverlayMessage = { msg ->
+      mainHandler.post {
+        if (disposed || connection !== conn) return@post
+        liveOverlayView.applyOverlayMessage(msg)
+      }
+    }
+    conn.onLiveAudioFlush = {
+      // Audio flush only interrupts AI speech (already flushed in ScreenConnectionAndroid); preserve sketches.
+    }
+    conn.onLiveVoiceMessage = { msg ->
+      mainHandler.post {
+        if (disposed || connection !== conn) return@post
+        if (msg.has("active")) {
+          liveVoice = msg.optBoolean("active", liveVoice)
+          if (!liveVoice) {
+            liveTalking = false
+            liveOverlayView.reset()
+          }
+        }
+        // Never overwrite `liveVoiceMode` with Mac's default `"handsfree"` hint; React Native owns PTT choice.
+        connection?.setLiveVoice(liveVoice, liveVoiceMode, liveTalking)
+      }
+    }
+    if (liveVoice) {
+      conn.setLiveVoice(liveVoice, liveVoiceMode, liveTalking)
+    }
     conn.onMessage = { message ->
       mainHandler.post {
         if (disposed || connection !== conn) return@post
@@ -868,6 +965,7 @@ class LinkScreenView(
     latestStats = null
     rendererContainer.removeAllViews()
     surfaceView = null
+    liveOverlayView.reset()
   }
 
   private fun handleControlMessage(message: JSONObject) {
@@ -921,6 +1019,13 @@ class LinkScreenView(
         val kind = input.optString("t")
         if (kind !in ALLOWED_INPUT_KINDS) return
         val replaceable = message.optBoolean("replaceable", false) && (kind == "move" || kind == "scroll")
+        if (liveVoice && liveMode == "copilot") {
+          if (kind == "down") {
+            connection?.sendLiveBargeIn(LiveBargeInReason.TOUCH_OR_MOUSE)
+          } else if (kind == "keydown" || kind == "key" || kind == "text") {
+            connection?.sendLiveBargeIn(LiveBargeInReason.KEYBOARD)
+          }
+        }
         connection?.input(input, replaceable)
       }
       "signal" -> {
@@ -1107,7 +1212,7 @@ class LinkScreenView(
   private fun findWebView(root: ViewGroup): WebView? {
     for (i in 0 until root.childCount) {
       val child = root.getChildAt(i)
-      if (child === rendererContainer) continue
+      if (child === rendererContainer || child === liveOverlayView) continue
       if (child is WebView) return child
       if (child is ViewGroup) {
         val nested = findWebView(child)
@@ -1127,6 +1232,7 @@ class LinkScreenView(
   }
 
   companion object {
+    private const val NATIVE_CHILD_OFFSET = 2
     private const val BRIDGE_NAME = "linkshellAndroidScreen"
     private const val SCREEN_TAKEN_MESSAGE = "屏幕画面被另一台设备接手了"
     private const val SCREEN_IDLE_MESSAGE = "长时间没有操作，画面已断开"

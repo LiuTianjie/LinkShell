@@ -40,9 +40,9 @@ final class StreamCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let target = content?.displays.first(where: { $0.displayID == display.id }) else {
           return done(error?.localizedDescription ?? "display \(display.id) can't be captured")
         }
-        // Everything on the display except local privacy-curtain overlays, this app's own clock strip included.
-        let curtainIDs = ScreenPrivacy.shared.curtainWindowIDs()
-        let excluded = curtainIDs.isEmpty ? [] : (content?.windows.filter { curtainIDs.contains($0.windowID) } ?? [])
+        // Everything on the display except local overlays (privacy curtains, Live overlay, clock strip).
+        let excludedWanted = CaptureExclusionRegistry.shared.allWindowIDs()
+        let excluded = excludedWanted.isEmpty ? [] : (content?.windows.filter { excludedWanted.contains($0.windowID) } ?? [])
         let filter = SCContentFilter(display: target, excludingWindows: excluded)
         let stream = SCStream(filter: filter, configuration: StreamCapture.configuration(width: width, height: height, fps: fps), delegate: self)
         do {
@@ -57,8 +57,12 @@ final class StreamCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             guard !self.stopped else { return stream.stopCapture { _ in } }
             self.stream = stream
             self.installPrivacyObserverIfNeeded()
-            let latestCurtains = ScreenPrivacy.shared.curtainWindowIDs()
-            if latestCurtains != Set(excluded.map(\.windowID)) {
+            let excludedIDs = Set(excluded.map(\.windowID))
+            if !excludedIDs.isEmpty {
+              CaptureExclusionRegistry.shared.noteFilterApplied(excludedIDs)
+            }
+            let latestExcluded = CaptureExclusionRegistry.shared.allWindowIDs()
+            if latestExcluded != excludedIDs {
               self.refreshPrivacyFilter(attempt: 0)
             }
             done(nil)
@@ -92,8 +96,8 @@ final class StreamCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   private func installPrivacyObserverIfNeeded() {
     guard privacyObserver == nil else { return }
     privacyObserver = NotificationCenter.default.addObserver(
-      forName: ScreenPrivacy.curtainDidChangeNotification,
-      object: ScreenPrivacy.shared,
+      forName: CaptureExclusionRegistry.didChangeNotification,
+      object: CaptureExclusionRegistry.shared,
       queue: nil
     ) { [weak self] _ in
       self?.queue.async { [weak self] in
@@ -114,13 +118,17 @@ final class StreamCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let self, !self.stopped, self.privacyRefreshGeneration == gen,
               let stream = self.stream, let content,
               let target = content.displays.first(where: { $0.displayID == targetDisplayID }) else { return }
-        let curtainIDs = ScreenPrivacy.shared.curtainWindowIDs()
-        let excluded = curtainIDs.isEmpty ? [] : content.windows.filter { curtainIDs.contains($0.windowID) }
-        stream.updateContentFilter(SCContentFilter(display: target, excludingWindows: excluded)) { _ in }
-
+        let excludedWanted = CaptureExclusionRegistry.shared.allWindowIDs()
+        let excluded = excludedWanted.isEmpty ? [] : content.windows.filter { excludedWanted.contains($0.windowID) }
         let foundIDs = Set(excluded.map(\.windowID))
+        stream.updateContentFilter(SCContentFilter(display: target, excludingWindows: excluded)) { error in
+          if error == nil {
+            CaptureExclusionRegistry.shared.noteFilterApplied(foundIDs)
+          }
+        }
+
         let delays: [Double] = [0.06, 0.15, 0.35]
-        if !curtainIDs.isEmpty, !curtainIDs.isSubset(of: foundIDs), attempt < delays.count {
+        if !excludedWanted.isEmpty, !excludedWanted.isSubset(of: foundIDs), attempt < delays.count {
           self.queue.asyncAfter(deadline: .now() + delays[attempt]) { [weak self] in
             guard let self, !self.stopped, self.privacyRefreshGeneration == gen else { return }
             self.refreshPrivacyFilter(attempt: attempt + 1)

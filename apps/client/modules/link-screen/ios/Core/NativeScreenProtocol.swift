@@ -40,6 +40,21 @@ enum NativeInputKind: UInt8 {
   case text = 7
   case releaseAll = 8
   case jsonCompat = 9
+  case liveBargeIn = 10
+}
+
+enum LiveBargeInReason: UInt8, Sendable {
+  case touchOrMouse = 0
+  case keyboard = 1
+  case emergencyStop = 2
+  case speechEnd = 3
+}
+
+enum LiveAudioChannel: UInt8, Sendable {
+  case desktop = 0
+  case virtualMic = 1
+  case liveAi = 2
+  case liveMic = 3
 }
 
 enum NativeButtonMask {

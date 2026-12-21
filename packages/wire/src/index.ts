@@ -23,3 +23,4 @@ export * from "./rpc-mcp.js";
 export * from "./envelopes.js";
 export * from "./fusion.js";
 export * from "./screen-audio.js";
+export * from "./live.js";

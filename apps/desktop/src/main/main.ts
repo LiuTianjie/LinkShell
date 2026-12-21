@@ -1036,6 +1036,24 @@ ipcMain.on("linkshell:message", (event, body: unknown) => {
           if (message.type === "audio" || message.type === "mute") {
             if ("muted" in message) adjusted.muted = Boolean(message.muted);
             if ("enabled" in message) adjusted.enabled = Boolean(message.enabled);
+          } else if (message.type === "liveVoice") {
+            adjusted.enabled = Boolean(message.enabled);
+            adjusted.mode = message.mode === "ptt" ? "ptt" : "handsfree";
+            adjusted.talking = Boolean(message.talking);
+          } else if (message.type === "liveBargeIn") {
+            const rawReason = message.reason;
+            adjusted.reason =
+              rawReason === "touch" ||
+              rawReason === "pointer" ||
+              rawReason === "key" ||
+              rawReason === "voice" ||
+              rawReason === "speech_end" ||
+              rawReason === "emergency_stop"
+                ? rawReason
+                : "emergency_stop";
+            if (typeof message.epoch === "number" && Number.isFinite(message.epoch)) {
+              adjusted.epoch = Math.max(0, Math.floor(message.epoch));
+            }
           }
           nativeModule.screenMessage(adjusted);
           if (message.type === "stop" && activeNativeScreenId === screenId) {

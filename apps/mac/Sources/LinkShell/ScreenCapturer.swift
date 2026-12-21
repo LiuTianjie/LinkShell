@@ -23,6 +23,9 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
   var onPicture: ((CVPixelBuffer, Double) -> Void)?
   /// Native transport capture hook: `(pixelBuffer, stampNs, displayedSec, dirtyRects, isRepeat)`.
   var onDirtyFrame: ((CVPixelBuffer, Int64, Double, [CGRect]?, Bool) -> Void)?
+  /// Lightweight multicast observer for LinkShell Live (`(pixelBuffer, nowSec, dirtyRects, isRepeat)`).
+  private let liveObserverLock = NSLock()
+  private var _liveFrameObserver: ((CVPixelBuffer, Double, [CGRect]?, Bool) -> Void)?
   /// Each captured audio buffer (on `audioQueue`) when audio capture is enabled.
   var onAudio: ((CMSampleBuffer) -> Void)? {
     get { audioLock.lock(); defer { audioLock.unlock() }; return _onAudio }
@@ -174,7 +177,7 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
             configuration.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
           }
           configuration.colorSpaceName = CGColorSpace.sRGB
-          configuration.queueDepth = Tuning.captureQueueDepth
+          configuration.queueDepth = self.hasLiveFrameObserver ? max(Tuning.captureQueueDepth, 7) : Tuning.captureQueueDepth
           // The pointer goes to the viewer by itself (the `cursor` channel) and is drawn there.
           configuration.showsCursor = false
           configuration.scalesToFit = true
@@ -183,9 +186,9 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
           configuration.channelCount = ScreenAudioConstants.channels
           configuration.excludesCurrentProcessAudio = self.excludesCurrentProcessAudio
 
-          // Everything on the display except local privacy-curtain overlays, this app's own clock strip included.
-          let curtainIDs = ScreenPrivacy.shared.curtainWindowIDs()
-          let excluded = curtainIDs.isEmpty ? [] : (content?.windows.filter { curtainIDs.contains($0.windowID) } ?? [])
+          // Everything on the display except local overlays (privacy curtains, Live overlay, clock strip).
+          let excludedIDsWanted = CaptureExclusionRegistry.shared.allWindowIDs()
+          let excluded = excludedIDsWanted.isEmpty ? [] : (content?.windows.filter { excludedIDsWanted.contains($0.windowID) } ?? [])
           let filter = content.flatMap { content in Self.fusionFilter?(target, content) } ?? SCContentFilter(display: target, excludingWindows: excluded)
           let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
           do {
@@ -238,11 +241,14 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
                 self.startFilterRefresh(display: target)
               } else {
                 self.installPrivacyObserverIfNeeded()
-                // If privacy curtain windows changed while starting or haven't surfaced in replayd yet,
+                // If excluded windows changed while starting or haven't surfaced in replayd yet,
                 // hot-update the running SCContentFilter right away.
-                let latestCurtains = ScreenPrivacy.shared.curtainWindowIDs()
+                let latestExcluded = CaptureExclusionRegistry.shared.allWindowIDs()
                 let excludedIDs = Set(excluded.map(\.windowID))
-                if latestCurtains != excludedIDs {
+                if !excludedIDs.isEmpty {
+                  CaptureExclusionRegistry.shared.noteFilterApplied(excludedIDs)
+                }
+                if latestExcluded != excludedIDs {
                   self.refreshPrivacyFilter(attempt: 0)
                 }
               }
@@ -252,13 +258,13 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
         }
       }
       if allowCachedContent {
-        let curtainIDs = ScreenPrivacy.shared.curtainWindowIDs()
+        let excludedIDs = CaptureExclusionRegistry.shared.allWindowIDs()
         Self.fetchShareableContent(maxAge: 2.0) { content, error in
           let hasDisplay = content?.displays.contains(where: { $0.displayID == display.id }) == true
-          let hasCurtains = curtainIDs.isEmpty || (content.map { snapshot in
-            curtainIDs.isSubset(of: Set(snapshot.windows.map(\.windowID)))
+          let hasExcluded = excludedIDs.isEmpty || (content.map { snapshot in
+            excludedIDs.isSubset(of: Set(snapshot.windows.map(\.windowID)))
           } ?? false)
-          if hasDisplay && hasCurtains {
+          if hasDisplay && hasExcluded {
             handleContent(content, error)
           } else {
             Self.fetchShareableContent(maxAge: 0, completion: handleContent)
@@ -479,6 +485,8 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
       guard !self.stopped else { return done("the capture was stopped") }
       guard self.chroma444Enabled != enabled else { return done(nil) }
       self.chroma444Enabled = enabled
+      // Never replay a pre-switch pixel-format buffer (`420v` <-> `32BGRA`) into the recreated VT compressor.
+      self.last = nil
       guard self.stream != nil, self.configuration != nil else { return done(nil) }
       self.update(done: done)
     }
@@ -498,8 +506,39 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
     }
   }
 
+  /// Dynamically attaches or detaches LinkShell Live's multicast frame observer and elastically
+  /// bumps `SCStreamConfiguration.queueDepth` (`5 -> 7`) so 120 Hz senders are never starved.
+  func setLiveFrameObserver(_ observer: ((CVPixelBuffer, Double, [CGRect]?, Bool) -> Void)?) {
+    liveObserverLock.lock()
+    let hadObserver = _liveFrameObserver != nil
+    _liveFrameObserver = observer
+    let hasObserver = observer != nil
+    liveObserverLock.unlock()
+    guard hadObserver != hasObserver else { return }
+    queue.async { [weak self] in
+      guard let self, !self.stopped, self.stream != nil, self.configuration != nil else { return }
+      self.update(done: { _ in })
+    }
+  }
+
+  /// Borrows the most recently captured `CVPixelBuffer` for on-demand ROI zoom / settle refinement.
+  func snapshotLastFrame(_ completion: @escaping (CVPixelBuffer?) -> Void) {
+    queue.async { [weak self] in
+      completion(self?.last)
+    }
+  }
+
+  private var hasLiveFrameObserver: Bool {
+    liveObserverLock.lock()
+    defer { liveObserverLock.unlock() }
+    return _liveFrameObserver != nil
+  }
+
   /// For good: a capturer is started once.
   func stop(done: @escaping (String?) -> Void = { _ in }) {
+    liveObserverLock.lock()
+    _liveFrameObserver = nil
+    liveObserverLock.unlock()
     queue.async {
       self.stopCompletions.append(done)
       self.stopped = true
@@ -603,7 +642,9 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
     counts.captured += 1
     FrameTrace.mark("captured")
     let displayed = (attachments?[.displayTime] as? UInt64).map { HostClock.seconds(mach: $0) } ?? Double(stamp) / 1e9
-    send(buffer, at: stamp, now: now, displayed: displayed, dirtyRects: onDirtyFrame != nil ? DirtyRegionTracker.extractDirtyRects(from: attachments) : nil, isRepeat: false)
+    let needDirtyRects = (onDirtyFrame != nil) || hasLiveFrameObserver
+    let dirtyRects = needDirtyRects ? DirtyRegionTracker.extractDirtyRects(from: attachments) : nil
+    send(buffer, at: stamp, now: now, displayed: displayed, dirtyRects: dirtyRects, isRepeat: false)
     if let onPicture {
       onPicture(buffer, displayed)
     }
@@ -640,8 +681,8 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
   private func installPrivacyObserverIfNeeded() {
     guard privacyObserver == nil else { return }
     privacyObserver = NotificationCenter.default.addObserver(
-      forName: ScreenPrivacy.curtainDidChangeNotification,
-      object: ScreenPrivacy.shared,
+      forName: CaptureExclusionRegistry.didChangeNotification,
+      object: CaptureExclusionRegistry.shared,
       queue: nil
     ) { [weak self] _ in
       self?.queue.async { [weak self] in
@@ -650,9 +691,9 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
     }
   }
 
-  /// Hot-updates the active `SCStream`'s `SCContentFilter` whenever local privacy curtain windows
-  /// are shown, hidden, or recreated across display parameter changes so remote viewers never see
-  /// a black curtain frame. Retries briefly if `replayd` hasn't published a brand-new `CGWindowID` yet.
+  /// Hot-updates the active `SCStream`'s `SCContentFilter` whenever excluded windows (privacy curtain,
+  /// Live overlay) are shown, hidden, or recreated across display changes. Retries briefly if `replayd`
+  /// hasn't published a brand-new `CGWindowID` yet.
   private func refreshPrivacyFilter(attempt: Int) {
     guard !stopped, windowID == 0, Self.fusionFilter == nil, stream != nil, displayID != 0 else { return }
     if attempt == 0 {
@@ -666,14 +707,18 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
               self.windowID == 0, Self.fusionFilter == nil,
               let stream = self.stream, let content,
               let target = content.displays.first(where: { $0.displayID == targetDisplayID }) else { return }
-        let curtainIDs = ScreenPrivacy.shared.curtainWindowIDs()
-        let excluded = curtainIDs.isEmpty ? [] : content.windows.filter { curtainIDs.contains($0.windowID) }
-        let filter = SCContentFilter(display: target, excludingWindows: excluded)
-        stream.updateContentFilter(filter) { _ in }
-
+        let excludedWanted = CaptureExclusionRegistry.shared.allWindowIDs()
+        let excluded = excludedWanted.isEmpty ? [] : content.windows.filter { excludedWanted.contains($0.windowID) }
         let foundIDs = Set(excluded.map(\.windowID))
+        let filter = SCContentFilter(display: target, excludingWindows: excluded)
+        stream.updateContentFilter(filter) { error in
+          if error == nil {
+            CaptureExclusionRegistry.shared.noteFilterApplied(foundIDs)
+          }
+        }
+
         let delays: [Double] = [0.06, 0.15, 0.35]
-        if !curtainIDs.isEmpty, !curtainIDs.isSubset(of: foundIDs), attempt < delays.count {
+        if !excludedWanted.isEmpty, !excludedWanted.isSubset(of: foundIDs), attempt < delays.count {
           self.queue.asyncAfter(deadline: .now() + delays[attempt]) { [weak self] in
             guard let self, !self.stopped, self.privacyRefreshGeneration == gen else { return }
             self.refreshPrivacyFilter(attempt: attempt + 1)
@@ -696,7 +741,7 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
       next.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
     }
     next.colorSpaceName = base.colorSpaceName
-    next.queueDepth = base.queueDepth
+    next.queueDepth = hasLiveFrameObserver ? max(Tuning.captureQueueDepth, 7) : Tuning.captureQueueDepth
     next.showsCursor = base.showsCursor
     next.scalesToFit = base.scalesToFit
     if #available(macOS 14.0, *) { next.ignoreShadowsDisplay = base.ignoreShadowsDisplay }
@@ -768,6 +813,12 @@ final class ScreenCapturer: RTCVideoCapturer, SCStreamOutput, SCStreamDelegate {
       // Always pass monotonic `HostClock.nanoseconds()` seconds (never future VSync `displayTime`)
       // so `DirtyRegionTracker` compares real frames and `singleSettleRepeat` on the exact same clock.
       onDirtyFrame(buffer, stamp, Double(now) / 1e9, dirtyRects, isRepeat)
+    }
+    liveObserverLock.lock()
+    let liveObserver = _liveFrameObserver
+    liveObserverLock.unlock()
+    if let liveObserver {
+      liveObserver(buffer, Double(now) / 1e9, dirtyRects, isRepeat)
     }
     if let delegate {
       let frame = RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: buffer), rotation: ._0, timeStampNs: stamp)

@@ -24,6 +24,10 @@ import {
 import { hasOpenOverlay, notifyOverlayLayout } from "../../bridge/top-layer-registry";
 import { engine } from "../../core/engine";
 import { useI18n } from "../../core/i18n";
+import {
+  createLiveController,
+  isLiveSessionActive,
+} from "../../core/live-store";
 import { routerStore } from "../../core/router-store";
 import {
   SCREEN_CHROMA_CHOICES,
@@ -63,6 +67,8 @@ import {
   Toolbar,
   isImeComposing,
 } from "../../primitives";
+import { LiveHud, LiveToolbarButton } from "./LiveHud";
+import { LiveWebAudioEngine } from "./LiveWebAudio";
 import { NativeMetalStage } from "./NativeMetalStage";
 import { getRemoteCopy, localizeRemoteMessage, type RemoteCopy } from "./remote-copy";
 import { uploadDroppedFilesToScreen } from "./screen-upload";
@@ -397,6 +403,12 @@ export function RemoteScreenWorkspace({
   const isRouteActive =
     activeRoute.kind === "screen" && activeRoute.computerKey === computerKey;
 
+  const liveController = useMemo(() => createLiveController(), []);
+  const liveState = useStore(liveController.store);
+  const liveActive = isLiveSessionActive(liveState.state);
+  const liveLevelSetterRef = useRef<((level: number) => void) | undefined>(undefined);
+  const liveAudioRef = useRef<LiveWebAudioEngine | undefined>(undefined);
+
   const [started, setStarted] = useState(true);
   const [revision, setRevision] = useState(0);
   const [transportMode, setTransportMode] =
@@ -487,8 +499,89 @@ export function RemoteScreenWorkspace({
   const canUseSystemShortcutCapture =
     localEnv.electron && localEnv.localPlatform === "macos";
   const useNativeMetal = canUseNativeMetal && !fallbackReason;
-
+  const nativeLiveAudio = useNativeMetal && isMacClient;
   const selectedDisplay = prefs.byComputer[computerKey]?.display ?? 0;
+  const liveSupported = Boolean(
+    machineInfo?.capabilities?.live || liveState.supported,
+  );
+
+  // Attach Live controller to the active computer link & query capabilities.
+  useEffect(() => {
+    if (!connection || !online) {
+      liveController.detach();
+      liveController.reset();
+      return undefined;
+    }
+    liveController.attachLink(connection.link, {
+      nativeAudioChannel: nativeLiveAudio,
+    });
+    if (machineInfo?.capabilities?.live) {
+      void liveController.loadCapabilities();
+    }
+    return () => {
+      liveController.detach();
+    };
+  }, [
+    computerKey,
+    connection,
+    liveController,
+    machineInfo?.capabilities?.live,
+    nativeLiveAudio,
+    online,
+  ]);
+
+  // Browser / non-native WebRTC audio fallback (AudioWorklet 16kHz uplink + 24kHz <audio> AEC downlink).
+  useEffect(() => {
+    if (!liveActive || nativeLiveAudio || !liveState.voiceEnabled) {
+      liveAudioRef.current?.dispose();
+      liveAudioRef.current = undefined;
+      return undefined;
+    }
+    const audio = new LiveWebAudioEngine({
+      onFrame: (pcm16Base64, sampleRate) => {
+        void liveController.sendAudioFrame(pcm16Base64, sampleRate);
+      },
+      onLevel: (level) => {
+        liveLevelSetterRef.current?.(level);
+      },
+    });
+    liveAudioRef.current = audio;
+    const unsubOut = liveController.subscribeAudioOut((chunk) => {
+      audio.playChunk(chunk.audioEpoch, chunk.pcm16Base64, chunk.sampleRate);
+    });
+    const unsubFlush = liveController.subscribeAudioFlush((flush) => {
+      audio.flush(flush.audioEpoch);
+    });
+    void audio.startCapture();
+    return () => {
+      unsubOut();
+      unsubFlush();
+      audio.dispose();
+      if (liveAudioRef.current === audio) liveAudioRef.current = undefined;
+    };
+  }, [liveActive, liveController, liveState.voiceEnabled, nativeLiveAudio]);
+
+  useEffect(() => {
+    const audio = liveAudioRef.current;
+    if (!audio) return;
+    audio.setMuted(liveState.micMuted);
+    audio.setTransmitAllowed(
+      liveState.voiceMode === "handsfree" || liveState.pttPressed,
+    );
+  }, [liveState.micMuted, liveState.pttPressed, liveState.voiceMode]);
+
+  const handleToggleLive = useCallback(() => {
+    const cur = liveController.getState();
+    if (isLiveSessionActive(cur.state)) {
+      void liveController.stop();
+      return;
+    }
+    audioUnlockRef.current?.();
+    void liveController.start({
+      display: String(selectedDisplay),
+      nativeAudioChannel: nativeLiveAudio,
+    });
+  }, [liveController, nativeLiveAudio, selectedDisplay]);
 
   const flashNote = useCallback((note: string) => {
     setTransientNote(note);
@@ -506,12 +599,13 @@ export function RemoteScreenWorkspace({
     setAudioEnabled(false);
     setDragOverUpload(false);
     dragDepthRef.current = 0;
+    liveController.reset();
     if (canUseSystemShortcutCapture && systemShortcutsRef.current) {
       systemShortcutsRef.current = false;
       setSystemShortcutsCaptured(false);
       void setSystemShortcutCapture(false);
     }
-  }, [canUseSystemShortcutCapture, computerKey, telemetryStore]);
+  }, [canUseSystemShortcutCapture, computerKey, liveController, telemetryStore]);
 
   // The host keeps the curtain and lock-on-disconnect between viewers: show what it has, per
   // computer, so the first click changes what it says it changes.
@@ -1322,6 +1416,14 @@ export function RemoteScreenWorkspace({
         onClick={handleToggleAudio}
       />
 
+      {liveSupported ? (
+        <LiveToolbarButton
+          active={liveActive}
+          disabled={!started || !online || !connection}
+          onClick={handleToggleLive}
+        />
+      ) : null}
+
       <Button
         size="sm"
         variant={prefs.control ? "secondary" : "ghost"}
@@ -1594,10 +1696,13 @@ export function RemoteScreenWorkspace({
                 else if (action === "toggleAudio") handleToggleAudio();
                 else if (action === "reconnect") handleReconnect();
                 else if (action === "disconnect") handleDisconnect();
+                else if (action === "toggleLive") handleToggleLive();
+                else if (action === "liveBargeIn") void liveController.emergencyStop();
               }}
               onStatusChange={handleStageStatusChange}
               onTelemetryChange={handleTelemetryChange}
               onFallback={handleStageFallback}
+              liveController={liveController}
             />
           ) : (
             <WebRtcScreenStage
@@ -1625,9 +1730,12 @@ export function RemoteScreenWorkspace({
                 else if (action === "toggleAudio") handleToggleAudio();
                 else if (action === "reconnect") handleReconnect();
                 else if (action === "disconnect") handleDisconnect();
+                else if (action === "toggleLive") handleToggleLive();
+                else if (action === "liveBargeIn") void liveController.emergencyStop();
               }}
               onStatusChange={handleStageStatusChange}
               onRegisterAudioUnlock={handleRegisterAudioUnlock}
+              liveController={liveController}
             />
           )
         ) : null}
@@ -1860,6 +1968,14 @@ export function RemoteScreenWorkspace({
           >
             <span>{stageNotice}</span>
           </div>
+        ) : null}
+
+        {!(fullscreen && nativeOwnsFullscreenHud) ? (
+          <LiveHud
+            controller={liveController}
+            useNativeMetal={useNativeMetal}
+            levelSetterRef={liveLevelSetterRef}
+          />
         ) : null}
       </div>
     </section>

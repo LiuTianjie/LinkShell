@@ -2,6 +2,7 @@ import { router, Stack } from "expo-router";
 import { useMemo, useState } from "react";
 import { Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import { hasHostFeature } from "@linkshell/client-core";
 import type { SessionSummary } from "@linkshell/wire";
 import { usePageInsets } from "@/components/adaptive-page";
 import { AgentTile } from "@/components/agent-tile";
@@ -241,6 +242,8 @@ function ComputerWorkspace() {
   const { link } = useConnection();
   const { refresh } = useActions();
   const status = useConnectionStatus();
+  const machine = useClient((s) => s.machine);
+  const liveSupported = hasHostFeature(machine, "live");
   const online = useClient((s) => s.status === "online");
   const detail = useClient((s) => s.statusDetail);
   const hasComputer = useHasComputer();
@@ -457,6 +460,13 @@ function ComputerWorkspace() {
                       icon={{ sf: "square.and.pencil", md: "edit" }}
                       onPress={() => router.push("/new")}
                     />
+                    {liveSupported ? (
+                      <Button
+                        title={pick({ zh: "Dive 设置", en: "Dive settings", ja: "Dive 設定" })}
+                        icon={{ sf: "sparkles", md: "auto_awesome" }}
+                        onPress={() => router.push("/dive-settings")}
+                      />
+                    ) : null}
                   </>
                 ) : status === "locked" ? (
                   <Button

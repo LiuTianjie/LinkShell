@@ -10,8 +10,13 @@ const shapes = new Map();
 // worn: the shape's id. span: the display's width in the points the shapes are measured in.
 // pointed: the pointer has been somewhere to draw it at (it may be on another display, and never be).
 let worn = "", span = 0, drawn = 0, pointed = false;
+let liveCopilot = false;
 
 function told(message) {
+  if (message.t === "live.voice") {
+    liveCopilot = message.active === true && message.mode !== "tutor";
+    return;
+  }
   if (message.t === "cursor") {
     // The channel keeps no order: a position older than the one drawn is not drawn after it.
     if (message.i <= drawn) return;
@@ -510,9 +515,17 @@ function layout() {
     bar.scrollTop = 0;
   }
   bar.classList.toggle("side", beside);
-  bar.style.maxWidth = Math.max(1, safe.w - 16) + "px";
-  bar.style.maxHeight = Math.max(1, safe.h - 16) + "px";
-  const size = { w: bar.offsetWidth, h: bar.offsetHeight };
+  const barMaxW = Math.max(1, safe.w - 16);
+  const barMaxH = Math.max(1, safe.h - 16);
+  bar.style.width = "";
+  bar.style.height = "";
+  bar.style.maxWidth = barMaxW + "px";
+  bar.style.maxHeight = barMaxH + "px";
+  const visibleToolCount = typeof bar.querySelectorAll === "function" ? bar.querySelectorAll(".tool:not(.gone)").length : 0;
+  const naturalSpan = visibleToolCount > 0 ? Math.max(52, visibleToolCount * 44 + Math.max(0, visibleToolCount - 1) * 2 + 8) : 0;
+  const size = beside
+    ? { w: bar.offsetWidth, h: naturalSpan > 0 ? Math.min(Math.max(bar.offsetHeight, naturalSpan), barMaxH) : bar.offsetHeight }
+    : { w: naturalSpan > 0 ? Math.min(Math.max(bar.offsetWidth, naturalSpan), barMaxW) : bar.offsetWidth, h: bar.offsetHeight };
   // Beside the picture it stands in the middle of the black there.
   if (beside) {
     const edge = onLeft ? inset.left : inset.right;
@@ -527,6 +540,9 @@ function layout() {
   const boundedBar = layoutControls(safe, containedBox(safe, size.w, size.h, parseFloat(bar.style.left), parseFloat(bar.style.top)));
   bar.style.left = boundedBar.x + "px";
   bar.style.top = boundedBar.y + "px";
+  bar.style.width = boundedBar.w + "px";
+  bar.style.height = boundedBar.h + "px";
+  if (typeof updateBarScrollFade === "function") updateBarScrollFade();
   const horizontalMenu = fontScale <= 1.15 && !beside && safe.w >= 468 + size.w + 32;
   menu.classList.toggle("horizontal", horizontalMenu);
   for (const panel of [menu, connection]) {
@@ -837,6 +853,10 @@ function endOne() {
 
 stage.addEventListener("pointerdown", (event) => {
   if (!session.active() || presentation.active) { event.preventDefault(); return; }
+  // Instant 0ms barge-in on touch/mouse down when Live Copilot is active (never wait for pointerup).
+  if (typeof liveCopilot !== "undefined" && liveCopilot && controlling() && nativePicture) {
+    nativePost({ kind: "liveBargeIn", reason: 0 });
+  }
   if (!immersiveControls() || controls.target > 0) wake();
   // A touch that closes the menu, or the shortcuts, does nothing else.
   const closing = [closeMenu(), closeSheet()].some(Boolean);
@@ -1320,21 +1340,52 @@ function tappable(element, action) {
 }
 
 /** The same inside something that scrolls: the touch is left to the browser, and counts if it stayed where it landed. */
+function updateBarScrollFade() {
+  const side = bar.classList.contains("side");
+  const pos = side ? (bar.scrollTop || 0) : (bar.scrollLeft || 0);
+  const max = side ? ((bar.scrollHeight || 0) - (bar.clientHeight || 0)) : ((bar.scrollWidth || 0) - (bar.clientWidth || 0));
+  bar.classList.toggle("fade-l", max > 4 && pos > 4);
+  bar.classList.toggle("fade-r", max > 4 && pos < max - 4);
+}
+if (typeof bar.addEventListener === "function") {
+  bar.addEventListener("scroll", () => {
+    updateBarScrollFade();
+    armControlsIdle();
+  }, { passive: true });
+  bar.addEventListener("wheel", (event) => {
+    if (!bar.classList.contains("side") && bar.scrollWidth > bar.clientWidth && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+      bar.scrollLeft += event.deltaY;
+      event.preventDefault();
+    }
+  }, { passive: false });
+}
+
 function pressable(element, action) {
   let from = null;
-  element.addEventListener("pointerdown", (event) => { event.stopPropagation(); if (!session.active()) return; wake(); pressFeedback(element, true); from = { id: event.pointerId, x: event.clientX, y: event.clientY, epoch: inputEpoch }; });
+  const inBar = typeof bar.contains === "function" ? bar.contains(element) : element.parentNode === bar;
+  element.addEventListener("pointerdown", (event) => {
+    event.stopPropagation();
+    if (!session.active()) return;
+    wake();
+    pressFeedback(element, true);
+    from = { id: event.pointerId, x: event.clientX, y: event.clientY, sx: inBar ? bar.scrollLeft : 0, sy: inBar ? bar.scrollTop : 0, epoch: inputEpoch };
+  });
   element.addEventListener("pointercancel", () => { from = null; pressFeedback(element, false); });
   element.addEventListener("pointerleave", () => pressFeedback(element, false));
   // The mouse's events a browser makes up after a touch would land on whatever the action has left under the
   // finger, and take the focus from the field it gave it to. A touch that scrolled has none to stop.
-  element.addEventListener("touchend", (event) => { if (event.cancelable) event.preventDefault(); });
+  element.addEventListener("touchend", (event) => {
+    const scrolled = inBar && from && (Math.abs(bar.scrollLeft - from.sx) > 4 || Math.abs(bar.scrollTop - from.sy) > 4);
+    if (!scrolled && event.cancelable) event.preventDefault();
+  });
   element.addEventListener("mousedown", (event) => event.preventDefault());
   element.addEventListener("pointerup", (event) => {
     const was = from;
     from = null;
     pressFeedback(element, false);
     event.stopPropagation();
-    if (session.active() && was && was.epoch === inputEpoch && was.id === event.pointerId && Math.hypot(event.clientX - was.x, event.clientY - was.y) < SLOP) action();
+    const scrolled = inBar && was && (Math.abs(bar.scrollLeft - was.sx) > 4 || Math.abs(bar.scrollTop - was.sy) > 4);
+    if (!scrolled && session.active() && was && was.epoch === inputEpoch && was.id === event.pointerId && Math.hypot(event.clientX - was.x, event.clientY - was.y) < SLOP) action();
   });
 }
 

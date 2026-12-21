@@ -91,6 +91,7 @@ ${SCREEN_LOADING_HTML}
   <div class="tool" id="clipbar" role="button" aria-label="剪贴板与隐私"></div>
   <div class="tool" id="audiobar" role="button" aria-label="声音" aria-pressed="false">${ICONS.soundOff}</div>
   <div class="tool gone" id="micbar" role="button" aria-label="麦克风" aria-pressed="false">${ICONS.micOff}</div>
+  <div class="tool gone" id="divebar" role="button" aria-label="LinkShell Dive" aria-pressed="false">${ICONS.dive}</div>
   <div class="tool" id="fit" role="button" aria-label="还原缩放">${ICONS.fit}</div>
   <div class="tool" id="info" role="button" aria-label="连接信息">${ICONS.info}</div>
   <div class="tool" id="full" role="button" aria-label="全屏"></div>

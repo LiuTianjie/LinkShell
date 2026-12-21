@@ -5,6 +5,7 @@
   void onNativeVideoFrame(int, int, int, long, int, int, int, int, int, int, byte[]);
   void onNativeCursorEvent(int, int, int, int);
   void onNativeAudioPacket(boolean, byte[]);
+  void onNativeAudioChannelPacket(int, byte[]);
   void onNativeControlMessage(byte[]);
   void onNativeLocalCandidate(byte[]);
 }

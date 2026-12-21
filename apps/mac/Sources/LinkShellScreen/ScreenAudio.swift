@@ -451,10 +451,26 @@ public final class ScreenAudioPlayer {
   private let opusMonoFormat = ScreenAudioFormats.makeOpusFormat(channels: ScreenAudioConstants.micChannels)
   private let outputEnabled: Bool
 
+  private static let liveAiDuckVolume: Float = 0.20 // ~ -14 dB desktop ducking while AI speaks
+  private static let liveAiMaxPendingBuffers = 12
+
   private var opusDecoder: AVAudioConverter?
   private var opusMonoDecoder: AVAudioConverter?
   private var engine: AVAudioEngine?
   private var playerNode: AVAudioPlayerNode?
+  private var liveAiPlayerNode: AVAudioPlayerNode?
+  private var liveMicSinkNode: AVAudioSinkNode?
+  private var liveMicEncoder: ScreenLiveVoiceEncoder?
+  private var liveVoiceEnabled = false
+  private var liveVoiceTransmitting = false
+  private var liveVoiceMode = "handsfree"
+  private var engineHasLiveVoice = false
+  private var vpioDisabled = false
+  private var liveAiPendingBuffers = 0
+  private var liveAiGeneration: UInt64 = 0
+  private var liveAiAudioEpoch: UInt16 = 0
+  private var desktopDucked = false
+  private var duckRestoreWork: DispatchWorkItem?
   private var configObserver: NSObjectProtocol?
   private var jitterPolicy = ScreenAudioJitterPolicy()
   private var pendingBuffers = 0
@@ -463,6 +479,13 @@ public final class ScreenAudioPlayer {
   private var playbackGeneration: UInt64 = 0
   private var muted: Bool
   private var stopped = false
+
+  /// Outbound 48 kHz mono Opus/PCM16 packets captured from this Mac's microphone via VPIO AEC.
+  public var onLiveMicPacket: ((Data) -> Void)? {
+    get { pendingLock.lock(); defer { pendingLock.unlock() }; return _onLiveMicPacket }
+    set { pendingLock.lock(); _onLiveMicPacket = newValue; pendingLock.unlock() }
+  }
+  private var _onLiveMicPacket: ((Data) -> Void)?
 
   public var isMuted: Bool {
     pendingLock.lock()
@@ -494,12 +517,137 @@ public final class ScreenAudioPlayer {
         self.fadeInNext = true
         self.lastScheduledAtMs = nil
       } else {
-        self.playerNode?.volume = 1
+        self.playerNode?.volume = self.effectiveDesktopVolume
         self.fadeInNext = true
         self.lastScheduledAtMs = nil
         _ = self.ensureStartedIfNeeded()
       }
     }
+  }
+
+  private var effectiveDesktopVolume: Float {
+    if isMuted { return 0 }
+    return desktopDucked ? Self.liveAiDuckVolume : 1.0
+  }
+
+  /// Enqueues an incoming Live AI voice packet (`NativeAudioChannel.liveAi = 2`, 48 kHz mono Opus/PCM16)
+  /// onto `liveAiPlayerNode` on the SAME `AVAudioEngine` so hardware VPIO cancels AI echo automatically,
+  /// independent of desktop `isMuted` state, while ducking desktop audio by -14 dB.
+  public func enqueueLiveAi(_ packetData: Data) {
+    queue.async { [weak self] in
+      self?.handleLiveAiPacket(packetData)
+    }
+  }
+
+  /// `<1 ms` barge-in flush for Live AI voice playback; also records `audioEpoch` to drop stale audio.
+  public func flushLiveAi(audioEpoch: UInt16? = nil) {
+    queue.async { [weak self] in
+      guard let self, !self.stopped else { return }
+      if let audioEpoch {
+        self.liveAiAudioEpoch = audioEpoch
+      }
+      self.pendingLock.lock()
+      self.liveAiGeneration &+= 1
+      self.liveAiPendingBuffers = 0
+      self.pendingLock.unlock()
+      self.liveAiPlayerNode?.stop()
+      self.opusMonoDecoder?.reset()
+      if self.engine?.isRunning == true {
+        self.liveAiPlayerNode?.play()
+      }
+      self.restoreDesktopDuckNow()
+    }
+  }
+
+  /// Configures full-duplex macOS VPIO `AVAudioSinkNode` microphone capture sharing the same
+  /// `AVAudioEngine` as `liveAiPlayerNode` (for Mac-to-Mac Live voice with hardware AEC).
+  public func setLiveVoice(enabled: Bool, mode: String = "handsfree", talking: Bool = true) {
+    queue.async { [weak self] in
+      guard let self, !self.stopped else { return }
+      let normalized = mode == "ptt" ? "ptt" : "handsfree"
+      let shouldTransmit = enabled && (normalized == "handsfree" || talking)
+      let wasEnabled = self.liveVoiceEnabled
+      self.liveVoiceMode = normalized
+      self.liveVoiceTransmitting = shouldTransmit
+      if !shouldTransmit {
+        self.liveMicEncoder?.resetStreamState()
+      }
+      guard enabled != wasEnabled else {
+        if enabled && self.engine?.isRunning != true {
+          _ = self.ensureStartedIfNeeded()
+        }
+        return
+      }
+      self.liveVoiceEnabled = enabled
+      self.vpioDisabled = false
+      self.teardownEngine()
+      if enabled || !self.isMuted {
+        _ = self.ensureStartedIfNeeded()
+      }
+    }
+  }
+
+  private func handleLiveAiPacket(_ data: Data) {
+    guard !stopped else { return }
+    guard let packet = ScreenAudioPacket.decode(data),
+          !packet.payload.isEmpty,
+          packet.payload.count <= ScreenAudioConstants.maxPacketBytes,
+          let decoded = decodeParsedPacket(packet),
+          decoded.frameLength > 0 else { return }
+    guard outputEnabled else { return }
+    guard ensureStartedIfNeeded(), let aiNode = liveAiPlayerNode else { return }
+
+    pendingLock.lock()
+    let queued = liveAiPendingBuffers
+    pendingLock.unlock()
+    if queued >= Self.liveAiMaxPendingBuffers {
+      pendingLock.lock()
+      liveAiGeneration &+= 1
+      liveAiPendingBuffers = 0
+      pendingLock.unlock()
+      aiNode.stop()
+      aiNode.play()
+    }
+
+    duckDesktopAudio()
+
+    pendingLock.lock()
+    liveAiPendingBuffers += 1
+    let gen = liveAiGeneration
+    pendingLock.unlock()
+
+    aiNode.scheduleBuffer(decoded, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+      guard let self else { return }
+      self.pendingLock.lock()
+      if self.liveAiGeneration == gen, self.liveAiPendingBuffers > 0 {
+        self.liveAiPendingBuffers -= 1
+      }
+      self.pendingLock.unlock()
+    }
+    if !aiNode.isPlaying {
+      aiNode.play()
+    }
+  }
+
+  private func duckDesktopAudio() {
+    duckRestoreWork?.cancel()
+    if !desktopDucked {
+      desktopDucked = true
+      playerNode?.volume = effectiveDesktopVolume
+    }
+    let restore = DispatchWorkItem { [weak self] in
+      self?.restoreDesktopDuckNow()
+    }
+    duckRestoreWork = restore
+    queue.asyncAfter(deadline: .now() + 0.35, execute: restore)
+  }
+
+  private func restoreDesktopDuckNow() {
+    duckRestoreWork?.cancel()
+    duckRestoreWork = nil
+    guard desktopDucked else { return }
+    desktopDucked = false
+    playerNode?.volume = effectiveDesktopVolume
   }
 
   public func enqueue(_ packetData: Data) {
@@ -774,23 +922,76 @@ public final class ScreenAudioPlayer {
 
   private func ensureStartedIfNeeded() -> Bool {
     guard outputEnabled, !stopped else { return false }
-    if let engine, let playerNode {
+    if let engine, let playerNode, engineHasLiveVoice == liveVoiceEnabled {
       if !engine.isRunning {
         do {
           try engine.start()
           if !isMuted { playerNode.play() }
+          liveAiPlayerNode?.play()
         } catch {
-          return false
+          teardownEngine()
         }
       }
+      if self.engine?.isRunning == true {
+        return true
+      }
+    }
+
+    let wantVPIO = liveVoiceEnabled && !vpioDisabled
+    if buildAndStartEngine(wantLiveVoice: liveVoiceEnabled, allowVPIO: wantVPIO) {
       return true
     }
+    if wantVPIO {
+      vpioDisabled = true
+      return buildAndStartEngine(wantLiveVoice: liveVoiceEnabled, allowVPIO: false)
+    }
+    return false
+  }
+
+  private func buildAndStartEngine(wantLiveVoice: Bool, allowVPIO: Bool) -> Bool {
+    teardownEngine()
 
     let engine = AVAudioEngine()
     let playerNode = AVAudioPlayerNode()
+    let aiNode = AVAudioPlayerNode()
     engine.attach(playerNode)
+    engine.attach(aiNode)
     engine.connect(playerNode, to: engine.mainMixerNode, format: canonicalFormat)
-    playerNode.volume = isMuted ? 0 : 1
+    engine.connect(aiNode, to: engine.mainMixerNode, format: canonicalFormat)
+    playerNode.volume = effectiveDesktopVolume
+    aiNode.volume = 1.0
+
+    var sinkNode: AVAudioSinkNode?
+    if wantLiveVoice {
+      if allowVPIO {
+        try? engine.inputNode.setVoiceProcessingEnabled(true)
+      }
+      let inputFormat = engine.inputNode.outputFormat(forBus: 0)
+      if inputFormat.sampleRate > 0 && inputFormat.channelCount > 0 {
+        let encoder = liveMicEncoder ?? ScreenLiveVoiceEncoder(preferOpus: true)
+        encoder.resetStreamState()
+        encoder.onPacket = { [weak self] packet in
+          guard let self else { return }
+          self.onLiveMicPacket?(packet)
+        }
+        liveMicEncoder = encoder
+        let capturedFormat = inputFormat
+        let node = AVAudioSinkNode { [weak self] _, frameCount, audioBufferList in
+          guard let self else { return noErr }
+          guard let copy = copyAudioBufferList(audioBufferList, frameCount: frameCount, format: capturedFormat) else {
+            return noErr
+          }
+          self.queue.async { [weak self] in
+            guard let self, !self.stopped, self.liveVoiceEnabled, self.liveVoiceTransmitting else { return }
+            self.liveMicEncoder?.append(pcmBuffer: copy)
+          }
+          return noErr
+        }
+        engine.attach(node)
+        engine.connect(engine.inputNode, to: node, format: inputFormat)
+        sinkNode = node
+      }
+    }
 
     configObserver = NotificationCenter.default.addObserver(
       forName: .AVAudioEngineConfigurationChange,
@@ -804,10 +1005,11 @@ public final class ScreenAudioPlayer {
         self.flushPlayback()
         self.jitterPolicy.reset()
         self.fadeInNext = true
-        guard !self.isMuted else { return }
+        guard !self.isMuted || self.liveVoiceEnabled else { return }
         if !engine.isRunning {
           try? engine.start()
-          self.playerNode?.play()
+          if !self.isMuted { self.playerNode?.play() }
+          self.liveAiPlayerNode?.play()
         }
       }
     }
@@ -815,17 +1017,46 @@ public final class ScreenAudioPlayer {
     do {
       try engine.start()
       if !isMuted { playerNode.play() }
+      aiNode.play()
       self.engine = engine
       self.playerNode = playerNode
+      self.liveAiPlayerNode = aiNode
+      self.liveMicSinkNode = sinkNode
+      self.engineHasLiveVoice = wantLiveVoice
       return true
     } catch {
       if let observer = configObserver {
         NotificationCenter.default.removeObserver(observer)
         configObserver = nil
       }
+      if let sinkNode { engine.detach(sinkNode) }
+      engine.detach(aiNode)
       engine.detach(playerNode)
       return false
     }
+  }
+
+  private func teardownEngine() {
+    duckRestoreWork?.cancel()
+    duckRestoreWork = nil
+    desktopDucked = false
+    if let observer = configObserver {
+      NotificationCenter.default.removeObserver(observer)
+      configObserver = nil
+    }
+    playerNode?.stop()
+    liveAiPlayerNode?.stop()
+    engine?.stop()
+    if let engine {
+      if let sinkNode = liveMicSinkNode { engine.detach(sinkNode) }
+      if let aiNode = liveAiPlayerNode { engine.detach(aiNode) }
+      if let playerNode { engine.detach(playerNode) }
+    }
+    liveMicSinkNode = nil
+    liveAiPlayerNode = nil
+    playerNode = nil
+    engine = nil
+    engineHasLiveVoice = false
   }
 
   private func flushPlayback() {
@@ -846,20 +1077,16 @@ public final class ScreenAudioPlayer {
     stopped = true
     playbackGeneration &+= 1
     pendingBuffers = 0
+    liveAiGeneration &+= 1
+    liveAiPendingBuffers = 0
     pendingLock.unlock()
     guard !alreadyStopped else { return }
 
-    if let observer = configObserver {
-      NotificationCenter.default.removeObserver(observer)
-      configObserver = nil
-    }
-    playerNode?.stop()
-    engine?.stop()
-    if let engine, let playerNode {
-      engine.detach(playerNode)
-    }
-    playerNode = nil
-    engine = nil
+    liveVoiceEnabled = false
+    liveVoiceTransmitting = false
+    liveMicEncoder?.onPacket = nil
+    liveMicEncoder = nil
+    teardownEngine()
     opusDecoder = nil
     opusMonoDecoder = nil
   }

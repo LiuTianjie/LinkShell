@@ -64,6 +64,21 @@ internal object NativeInputKind {
   const val TEXT = 7
   const val RELEASE_ALL = 8
   const val JSON_COMPAT = 9
+  const val LIVE_BARGE_IN = 10
+}
+
+internal object LiveBargeInReason {
+  const val TOUCH_OR_MOUSE = 0
+  const val KEYBOARD = 1
+  const val EMERGENCY_STOP = 2
+  const val SPEECH_END = 3
+}
+
+internal object LiveAudioChannel {
+  const val DESKTOP = 0
+  const val VIRTUAL_MIC = 1
+  const val LIVE_AI = 2
+  const val LIVE_MIC = 3
 }
 
 internal object NativePointerFlags {
@@ -143,7 +158,7 @@ internal interface NativeTransportListener {
   fun onStateChanged(state: NativeTransportState, rttUs: Long, isLan: Boolean)
   fun onVideoFrame(meta: NativeFrameMeta, data: ByteArray)
   fun onCursorEvent(seq: Long, xNorm: Double, yNorm: Double, flags: Int)
-  fun onAudioPacket(isMic: Boolean, data: ByteArray)
+  fun onAudioPacket(channel: Int, data: ByteArray)
   fun onControlMessage(data: ByteArray)
   fun onLocalCandidate(candidateJson: String)
 }
@@ -639,17 +654,29 @@ internal class NativeTransportAndroid private constructor(
     }
   }
 
-  fun sendAudio(isMic: Boolean, data: ByteArray): Boolean {
+  @Volatile private var hasAudioChannelJni = true
+
+  fun sendAudio(channel: Int, data: ByteArray): Boolean {
     if (data.isEmpty()) return false
     rwLock.readLock().lock()
     try {
       val ptr = nativePtr
       if (ptr == 0L) return false
-      return nativeSendAudio(ptr, isMic, data) == 0
+      if (hasAudioChannelJni) {
+        try {
+          return nativeSendAudioChannel(ptr, channel, data) == 0
+        } catch (_: UnsatisfiedLinkError) {
+          hasAudioChannelJni = false
+        }
+      }
+      return nativeSendAudio(ptr, channel != LiveAudioChannel.DESKTOP, data) == 0
     } finally {
       rwLock.readLock().unlock()
     }
   }
+
+  fun sendAudio(isMic: Boolean, data: ByteArray): Boolean =
+    sendAudio(if (isMic) LiveAudioChannel.VIRTUAL_MIC else LiveAudioChannel.DESKTOP, data)
 
   fun sendControl(data: ByteArray): Boolean {
     if (data.isEmpty()) return false
@@ -802,8 +829,13 @@ internal class NativeTransportAndroid private constructor(
   }
 
   @Suppress("unused")
+  private fun onNativeAudioChannelPacket(channel: Int, data: ByteArray) {
+    listener.onAudioPacket(channel, data)
+  }
+
+  @Suppress("unused")
   private fun onNativeAudioPacket(isMic: Boolean, data: ByteArray) {
-    listener.onAudioPacket(isMic, data)
+    listener.onAudioPacket(if (isMic) LiveAudioChannel.VIRTUAL_MIC else LiveAudioChannel.DESKTOP, data)
   }
 
   @Suppress("unused")
@@ -852,6 +884,7 @@ internal class NativeTransportAndroid private constructor(
   ): Int
   private external fun nativeSendInput(ptr: Long, generation: Int, kind: Int, payload: ByteArray?): Int
   private external fun nativeSendAudio(ptr: Long, isMic: Boolean, data: ByteArray): Int
+  private external fun nativeSendAudioChannel(ptr: Long, channel: Int, data: ByteArray): Int
   private external fun nativeSendControl(ptr: Long, data: ByteArray): Int
   private external fun nativeNotifyFrameDecodedStatus(ptr: Long, frameId: Int, ltrToken: Int, decodeOk: Int): Int
   private external fun nativeResetRecovery(ptr: Long): Int

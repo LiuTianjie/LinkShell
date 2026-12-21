@@ -27,6 +27,7 @@ import {
 import { contentBlockSchema, sessionConfigOptionSchema, sessionEventSchema, sessionNoticeSchema } from "./updates.js";
 import { sideChatSchema } from "./side.js";
 import { mcpMethods } from "./rpc-mcp.js";
+import { liveMethods, liveNotifications } from "./live.js";
 
 // ── JSON-RPC 2.0 framing ─────────────────────────────────────────────
 
@@ -965,10 +966,11 @@ const coreMethods = {
   },
 } as const;
 
-export const methods: typeof coreMethods & typeof acpMethods & typeof mcpMethods = {
+export const methods: typeof coreMethods & typeof acpMethods & typeof mcpMethods & typeof liveMethods = {
   ...coreMethods,
   ...acpMethods,
   ...mcpMethods,
+  ...liveMethods,
 };
 
 export type MethodName = keyof typeof methods;
@@ -1020,6 +1022,7 @@ export const notifications = {
   "proxy.closed": z.object({ streamId: z.string(), error: z.string().optional() }),
   /** Zero-plaintext transition wakeup metadata. */
   "liveActivities.wakeup": wakeupNoticeSchema,
+  ...liveNotifications,
 } as const;
 
 export type NotificationName = keyof typeof notifications;

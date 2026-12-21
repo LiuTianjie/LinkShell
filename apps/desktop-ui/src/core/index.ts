@@ -22,6 +22,7 @@ export * from "./terminal-replay";
 export * from "./port-tabs";
 export * from "./mcp-bridge";
 export * from "./screen-client";
+export * from "./live-store";
 export * from "./fusion-store";
 export * from "./local-host-phase";
 export * from "./management-store";

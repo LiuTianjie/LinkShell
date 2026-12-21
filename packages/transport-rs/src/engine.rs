@@ -18,13 +18,14 @@ use crate::crypto::{
 use crate::fec::AdaptiveFecPolicy;
 use crate::nat_map::{self, ActiveNatMapping};
 use crate::protocol::{
-    decode_input_bundle, fragment_video_frame_ex, CompactPointerState, FeedbackWire,
-    FrameReassembler, InputReceiverGate, InputSenderQueue, LtrRecoveryTracker, NackEntry,
-    NativeAnswerTicket, NativeOfferTicket, ReliableInputEvent, VideoFrameMeta, VideoShard,
-    FRAME_FLAG_KEY, FRAME_FLAG_LTR_REFRESH, LAN_SHARD_DATA_CHUNK, MAX_FRAME_BYTES, PKT_AUDIO,
-    PKT_CONTROL, PKT_FEEDBACK, PKT_HELLO, PKT_HELLO_ACK, PKT_INPUT_ACK, PKT_INPUT_BUNDLE,
-    PKT_KEEPALIVE, PKT_RECOVERY_REQ, PKT_VIDEO_SHARD, RECOVERY_DECODE_ERR, RECOVERY_EXPIRED,
-    RECOVERY_KEY_NEEDED, TURN_SHARD_DATA_CHUNK, WAN_SHARD_DATA_CHUNK,
+    audio_channel_index, decode_input_bundle, fragment_video_frame_ex, is_live_audio_channel,
+    CompactPointerState, FeedbackWire, FrameReassembler, InputReceiverGate, InputSenderQueue,
+    LtrRecoveryTracker, NackEntry, NativeAnswerTicket, NativeOfferTicket, ReliableInputEvent,
+    VideoFrameMeta, VideoShard, AUDIO_CHANNEL_COUNT, FRAME_FLAG_KEY, FRAME_FLAG_LTR_REFRESH,
+    LAN_SHARD_DATA_CHUNK, MAX_FRAME_BYTES, PKT_AUDIO, PKT_CONTROL, PKT_FEEDBACK, PKT_HELLO,
+    PKT_HELLO_ACK, PKT_INPUT_ACK, PKT_INPUT_BUNDLE, PKT_KEEPALIVE, PKT_RECOVERY_REQ,
+    PKT_VIDEO_SHARD, RECOVERY_DECODE_ERR, RECOVERY_EXPIRED, RECOVERY_KEY_NEEDED,
+    TURN_SHARD_DATA_CHUNK, WAN_SHARD_DATA_CHUNK,
 };
 use crate::stun::{self, DualStunTracker};
 use crate::turn::{self, ResolvedTurnServer, TurnClient, TurnEvent};
@@ -114,7 +115,7 @@ pub trait EngineCallbacks: Send + Sync + 'static {
     fn on_pointer_event(&self, _pointer: CompactPointerState) {}
     fn on_input_event(&self, _event: &ReliableInputEvent) {}
     fn on_cursor_event(&self, _seq: u32, _x_u16: u16, _y_u16: u16, _flags: u8) {}
-    fn on_audio_packet(&self, _is_mic: bool, _data: &[u8]) {}
+    fn on_audio_packet(&self, _channel: u8, _data: &[u8]) {}
     fn on_control_message(&self, _data: &[u8]) {}
     fn on_local_candidate(&self, _json: &str) {}
 }
@@ -720,7 +721,16 @@ impl PathTable {
         let Some(idx) = self.upsert_idx(key, now_us) else {
             return None;
         };
+        let norm_key = self.entries[idx].key();
         self.entries[idx].record_rtt(rtt_us, now_us);
+        // Clean probe replies on a non-active standby path decay stale loss_ewma so a recovered
+        // RFC1918 LAN path is never permanently trapped in Tier 1 after an earlier Wi-Fi burst!
+        if self.active != Some(norm_key) && self.entries[idx].loss_ewma > 0.0 {
+            self.entries[idx].loss_ewma *= 0.5;
+            if self.entries[idx].loss_ewma < 0.01 {
+                self.entries[idx].loss_ewma = 0.0;
+            }
+        }
         self.select_best_key(now_us)
     }
 
@@ -818,8 +828,8 @@ impl PathTable {
                         && (!measured_only || e.measured_rtt_us().is_some())
                 })
                 .min_by(|(_, a), (_, b)| {
-                    (tier_want == 0 && a.is_same_lan_v6)
-                        .cmp(&(tier_want == 0 && b.is_same_lan_v6))
+                    (tier_want <= 1 && a.is_same_lan_v6)
+                        .cmp(&(tier_want <= 1 && b.is_same_lan_v6))
                         .then_with(|| {
                             a.measured_rtt_us()
                                 .is_none()
@@ -898,11 +908,37 @@ impl PathTable {
             (PATH_HOLD_US << (self.switch_backoff_level.min(3) as u32)).min(PATH_HOLD_MAX_US);
         let hold_elapsed = since_switch_us >= effective_hold_us;
 
-        // 1. Healthy RFC1918/local/same-/64 IPv6 LAN (Tier 0) ALWAYS beats any non-Tier-0 path immediately!
+        // 1. Healthy RFC1918/local/same-/64 IPv6 LAN (Tier 0) beats non-Tier-0 paths immediately,
+        //    EXCEPT never let an idle same-/64 Global IPv6 probe hijack a fresh RFC1918 IPv4 LAN
+        //    path that transiently dipped into Tier 1 during a Wi-Fi burst/AWDL pause (dead IPv4
+        //    still fails over immediately via `cur_stale` above).
         if cur_tier > 0 {
             if let Some(i0) = best_t0 {
-                let k0 = self.entries[i0].key();
-                if k0 != cur_key {
+                let e0 = &self.entries[i0];
+                let k0 = e0.key();
+                let blocked_v6_hijack_of_rfc1918 =
+                    cur_tier == 1 && cur.is_private_lan && !cur.is_same_lan_v6 && e0.is_same_lan_v6;
+                if k0 != cur_key && !blocked_v6_hijack_of_rfc1918 {
+                    self.active = Some(k0);
+                    self.active_switched_us = now_us;
+                    return self.active;
+                }
+            }
+        }
+
+        // 1b. If initial handshake landed on same-/64 Global IPv6 only because its HELLO arrived a
+        //     few ms ahead of RFC1918 IPv4, promote immediately to healthy measured RFC1918 IPv4
+        //     without waiting 3s so both peers converge symmetrically on IPv4 before media ramps!
+        if cur_tier == 0 && cur.is_same_lan_v6 && self.switch_backoff_level == 0 {
+            if let Some(i0) = best_t0 {
+                let e0 = &self.entries[i0];
+                if e0.key() != cur_key
+                    && !e0.is_same_lan_v6
+                    && e0.srtt_us > 0.0
+                    && e0.srtt_us < 35_000.0
+                    && (cur.srtt_us <= 0.0 || e0.srtt_us <= cur.srtt_us + 10_000.0)
+                {
+                    let k0 = e0.key();
                     self.active = Some(k0);
                     self.active_switched_us = now_us;
                     return self.active;
@@ -994,7 +1030,7 @@ impl PathTable {
         if let Some(idx) = same_tier_best {
             let best = &self.entries[idx];
             if best.key() != cur_key && best.srtt_us > 0.0 && hold_elapsed {
-                let should_switch = if cur_tier == 0 {
+                let should_switch = if cur_tier <= 1 && cur.is_private_lan {
                     if !cur.is_same_lan_v6 && best.is_same_lan_v6 {
                         false
                     } else if cur.is_same_lan_v6 && !best.is_same_lan_v6 {
@@ -1234,6 +1270,11 @@ const AUDIO_FRAG_CHUNK: usize = MAX_PLAINTEXT_BYTES - AUDIO_FRAG_HEADER_LEN; // 
 const MAX_AUDIO_PAYLOAD_BYTES: usize = 16_384;
 const MAX_AUDIO_FRAGMENTS: usize = 16;
 const AUDIO_REASSEMBLY_TIMEOUT_US: u64 = 120_000;
+const AUDIO_TX_QUEUE_CAP: usize = 8;
+// Live AI speech arrives in bursty chunks from cloud models (often 200-1000ms per WebSocket frame),
+// so a larger bounded queue prevents silently dropping oldest Opus frames before the I/O thread drains.
+const LIVE_AUDIO_TX_QUEUE_CAP: usize = 128;
+const MAX_AUDIO_RX_PENDING: usize = 16;
 
 struct AudioReassembly {
     frag_count: usize,
@@ -1346,11 +1387,12 @@ struct SharedState {
     input_rx: InputReceiverGate,
     pending_input_ack: Option<(u32, u32)>,
 
-    // Audio & reliable control state
-    audio_tx: VecDeque<(u8, Vec<u8>)>,
-    next_audio_seq: u32,
-    audio_rx_highest_seq: [u32; 2],
-    audio_rx_pending: HashMap<(bool, u32), AudioReassembly>,
+    // Audio & reliable control state (4 logical channels: 0=desktop, 1=virtual_mic, 2=live_ai, 3=live_mic)
+    live_audio_tx: VecDeque<(u8, Vec<u8>)>,
+    desktop_audio_tx: VecDeque<(u8, Vec<u8>)>,
+    next_audio_seq: [u32; AUDIO_CHANNEL_COUNT],
+    audio_rx_highest_seq: [u32; AUDIO_CHANNEL_COUNT],
+    audio_rx_pending: HashMap<(u8, u32), AudioReassembly>,
     next_ctrl_msg_id: u32,
     ctrl_tx: VecDeque<ReliableControlChunk>,
     last_ctrl_burst_us: u64,
@@ -3139,9 +3181,10 @@ impl TransportEngine {
             input_rx: InputReceiverGate::default(),
             pending_input_ack: None,
 
-            audio_tx: VecDeque::with_capacity(32),
-            next_audio_seq: 0,
-            audio_rx_highest_seq: [0, 0],
+            live_audio_tx: VecDeque::with_capacity(LIVE_AUDIO_TX_QUEUE_CAP),
+            desktop_audio_tx: VecDeque::with_capacity(AUDIO_TX_QUEUE_CAP),
+            next_audio_seq: [0; AUDIO_CHANNEL_COUNT],
+            audio_rx_highest_seq: [0; AUDIO_CHANNEL_COUNT],
             audio_rx_pending: HashMap::new(),
             next_ctrl_msg_id: 0,
             ctrl_tx: VecDeque::with_capacity(32),
@@ -3904,16 +3947,21 @@ impl TransportEngine {
         Ok(())
     }
 
-    pub fn send_audio(&self, is_mic: u8, data: Vec<u8>) -> Result<(), String> {
+    pub fn send_audio(&self, channel: u8, data: Vec<u8>) -> Result<(), String> {
         if data.is_empty() || data.len() > MAX_AUDIO_PAYLOAD_BYTES {
             return Err("audio packet out of range".to_string());
         }
         {
             let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
-            while s.audio_tx.len() >= 16 {
-                s.audio_tx.pop_front();
+            let (queue, cap) = if is_live_audio_channel(channel) {
+                (&mut s.live_audio_tx, LIVE_AUDIO_TX_QUEUE_CAP)
+            } else {
+                (&mut s.desktop_audio_tx, AUDIO_TX_QUEUE_CAP)
+            };
+            while queue.len() >= cap {
+                queue.pop_front();
             }
-            s.audio_tx.push_back((is_mic, data));
+            queue.push_back((channel, data));
         }
         self.wake_io();
         Ok(())
@@ -4738,7 +4786,7 @@ fn io_loop(
                                                     ));
                                                 }
                                             } else if plain_buf.len() > AUDIO_FRAG_HEADER_LEN {
-                                                let is_mic = plain_buf[0];
+                                                let channel = plain_buf[0];
                                                 let audio_seq = u32::from_be_bytes(
                                                     plain_buf[1..5].try_into().unwrap(),
                                                 );
@@ -4751,9 +4799,8 @@ fn io_loop(
                                                     && frag_idx < frag_count
                                                     && !chunk.is_empty()
                                                 {
-                                                    let stream_is_mic = is_mic != 0;
-                                                    let dir_idx = usize::from(stream_is_mic);
-                                                    let prev_highest = s.audio_rx_highest_seq[dir_idx];
+                                                    let ch_idx = audio_channel_index(channel);
+                                                    let prev_highest = s.audio_rx_highest_seq[ch_idx];
                                                     let is_stale_late = prev_highest > 0 && {
                                                         let behind = prev_highest.wrapping_sub(audio_seq);
                                                         behind > 4 && behind < 0x8000_0000
@@ -4764,17 +4811,17 @@ fn io_loop(
                                                                 && audio_seq.wrapping_sub(prev_highest)
                                                                     < 0x8000_0000)
                                                         {
-                                                            s.audio_rx_highest_seq[dir_idx] = audio_seq;
+                                                            s.audio_rx_highest_seq[ch_idx] = audio_seq;
                                                         }
                                                         let highest_seq =
-                                                            s.audio_rx_highest_seq[dir_idx];
-                                                        s.audio_rx_pending.retain(|&(m, seq), entry| {
+                                                            s.audio_rx_highest_seq[ch_idx];
+                                                        s.audio_rx_pending.retain(|&(ch, seq), entry| {
                                                             if now_us.saturating_sub(entry.first_arrived_us)
                                                                 > AUDIO_REASSEMBLY_TIMEOUT_US
                                                             {
                                                                 return false;
                                                             }
-                                                            if m == stream_is_mic {
+                                                            if audio_channel_index(ch) == ch_idx {
                                                                 let diff =
                                                                     highest_seq.wrapping_sub(seq);
                                                                 if diff > 4 && diff < 0x8000_0000 {
@@ -4783,9 +4830,10 @@ fn io_loop(
                                                             }
                                                             true
                                                         });
-                                                        let key = (stream_is_mic, audio_seq);
+                                                        let key = (channel, audio_seq);
                                                         if !s.audio_rx_pending.contains_key(&key)
-                                                            && s.audio_rx_pending.len() >= 8
+                                                            && s.audio_rx_pending.len()
+                                                                >= MAX_AUDIO_RX_PENDING
                                                         {
                                                             if let Some(&oldest_key) = s
                                                                 .audio_rx_pending
@@ -4830,7 +4878,7 @@ fn io_loop(
                                                                 {
                                                                     full.extend_from_slice(&part);
                                                                 }
-                                                                delivered_audio = Some((is_mic, full));
+                                                                delivered_audio = Some((channel, full));
                                                             }
                                                         }
                                                     }
@@ -5045,8 +5093,8 @@ fn io_loop(
                     if let Some((seq, x, y, flags)) = delivered_cursor {
                         callbacks.on_cursor_event(seq, x, y, flags);
                     }
-                    if let Some((is_mic, audio)) = delivered_audio {
-                        callbacks.on_audio_packet(is_mic != 0, &audio);
+                    if let Some((channel, audio)) = delivered_audio {
+                        callbacks.on_audio_packet(channel, &audio);
                     }
                     for ctrl in delivered_controls {
                         callbacks.on_control_message(&ctrl);
@@ -5559,59 +5607,149 @@ fn io_loop(
                         }
                     }
 
+                    // Priority 0.5: Realtime audio (strictly after input/control, strictly before
+                    // video shards). Drain live voice channels (ch 2/3) ahead of desktop/virtual-mic
+                    // channels (ch 0/1) so video IDR bursts never stall Live AI speech or mic.
+                    let mut audio_would_block = false;
+                    for _ in 0..8 {
+                        let (from_live, channel, audio) =
+                            if let Some((ch, data)) = s.live_audio_tx.pop_front() {
+                                (true, ch, data)
+                            } else if let Some((ch, data)) = s.desktop_audio_tx.pop_front() {
+                                (false, ch, data)
+                            } else {
+                                break;
+                            };
+                        if audio.len() + 1 <= MAX_PLAINTEXT_BYTES {
+                            body_buf.clear();
+                            body_buf.push(channel);
+                            body_buf.extend_from_slice(&audio);
+                            if send_sealed(
+                                &socket,
+                                socket_is_v6,
+                                &mut s,
+                                PKT_AUDIO,
+                                0,
+                                &body_buf,
+                                true,
+                                now_us,
+                                &mut wire_buf,
+                                &mut turn_scratch,
+                            ) == SendOutcome::WouldBlock
+                            {
+                                if from_live {
+                                    s.live_audio_tx.push_front((channel, audio));
+                                } else {
+                                    s.desktop_audio_tx.push_front((channel, audio));
+                                }
+                                audio_would_block = true;
+                                sleep_us = sleep_us.min(250);
+                                break;
+                            }
+                        } else {
+                            let frag_count = audio.len().div_ceil(AUDIO_FRAG_CHUNK);
+                            if frag_count > 0 && frag_count <= MAX_AUDIO_FRAGMENTS {
+                                let ch_idx = audio_channel_index(channel);
+                                s.next_audio_seq[ch_idx] =
+                                    s.next_audio_seq[ch_idx].wrapping_add(1).max(1);
+                                let audio_seq = s.next_audio_seq[ch_idx];
+                                let mut frag_would_block = false;
+                                for (frag_idx, chunk) in audio.chunks(AUDIO_FRAG_CHUNK).enumerate() {
+                                    body_buf.clear();
+                                    body_buf.push(channel);
+                                    body_buf.extend_from_slice(&audio_seq.to_be_bytes());
+                                    body_buf.push(frag_idx as u8);
+                                    body_buf.push(frag_count as u8);
+                                    body_buf.extend_from_slice(chunk);
+                                    if send_sealed(
+                                        &socket,
+                                        socket_is_v6,
+                                        &mut s,
+                                        PKT_AUDIO,
+                                        AUDIO_FLAG_FRAGMENTED,
+                                        &body_buf,
+                                        true,
+                                        now_us,
+                                        &mut wire_buf,
+                                        &mut turn_scratch,
+                                    ) == SendOutcome::WouldBlock
+                                    {
+                                        if frag_idx == 0 {
+                                            if from_live {
+                                                s.live_audio_tx.push_front((channel, audio));
+                                            } else {
+                                                s.desktop_audio_tx.push_front((channel, audio));
+                                            }
+                                        }
+                                        frag_would_block = true;
+                                        audio_would_block = true;
+                                        sleep_us = sleep_us.min(250);
+                                        break;
+                                    }
+                                }
+                                if frag_would_block {
+                                    break;
+                                }
+                            }
+                        }
+                        did_work = true;
+                    }
+
                     // Priority 1: Paced NACK retransmitted shards (Sender).
                     // Runs ahead of fresh video shards while respecting the microsecond pacer
                     // and zero-drop EAGAIN/ENOBUFS re-queueing.
                     if s.role == Role::Sender {
-                        let mut tx_would_block = false;
-                        for _ in 0..16 {
-                            if !s.cc.pacer_ready(now_us) {
-                                break;
-                            }
-                            let Some(mut shard) = s.urgent_shards.pop_front() else { break };
-                            shard.send_us = now_us;
-                            shard.encode(&mut body_buf);
-                            match send_sealed(
-                                &socket,
-                                socket_is_v6,
-                                &mut s,
-                                PKT_VIDEO_SHARD,
-                                1,
-                                &body_buf,
-                                false,
-                                now_us,
-                                &mut wire_buf,
-                                &mut turn_scratch,
-                            ) {
-                                SendOutcome::Sent => {
-                                    if s.last_path_switch_us > 0
-                                        && s.first_post_switch_shard_send_us == 0
-                                    {
-                                        s.first_post_switch_shard_send_us = shard.send_us.max(1);
+                        let mut tx_would_block = audio_would_block;
+                        if !tx_would_block {
+                            for _ in 0..16 {
+                                if !s.cc.pacer_ready(now_us) {
+                                    break;
+                                }
+                                let Some(mut shard) = s.urgent_shards.pop_front() else { break };
+                                shard.send_us = now_us;
+                                shard.encode(&mut body_buf);
+                                match send_sealed(
+                                    &socket,
+                                    socket_is_v6,
+                                    &mut s,
+                                    PKT_VIDEO_SHARD,
+                                    1,
+                                    &body_buf,
+                                    false,
+                                    now_us,
+                                    &mut wire_buf,
+                                    &mut turn_scratch,
+                                ) {
+                                    SendOutcome::Sent => {
+                                        if s.last_path_switch_us > 0
+                                            && s.first_post_switch_shard_send_us == 0
+                                        {
+                                            s.first_post_switch_shard_send_us = shard.send_us.max(1);
+                                        }
+                                        did_work = true;
                                     }
-                                    did_work = true;
+                                    SendOutcome::WouldBlock => {
+                                        s.urgent_shards.push_front(shard);
+                                        tx_would_block = true;
+                                        break;
+                                    }
+                                    SendOutcome::MsgTooLong => {
+                                        let max_chunk = s.active_shard_data_chunk();
+                                        let _ = s.drop_oversized_shards(max_chunk, now_us);
+                                        let last_f = s.last_encoded_frame_id;
+                                        let srtt = s.cc.rtt_us();
+                                        s.ltr.on_recovery_request_at(
+                                            last_f,
+                                            0,
+                                            RECOVERY_EXPIRED,
+                                            now_us,
+                                            srtt,
+                                        );
+                                        loop_advice = Some(s.peek_encoder_advice(100));
+                                        break;
+                                    }
+                                    SendOutcome::Failed => break,
                                 }
-                                SendOutcome::WouldBlock => {
-                                    s.urgent_shards.push_front(shard);
-                                    tx_would_block = true;
-                                    break;
-                                }
-                                SendOutcome::MsgTooLong => {
-                                    let max_chunk = s.active_shard_data_chunk();
-                                    let _ = s.drop_oversized_shards(max_chunk, now_us);
-                                    let last_f = s.last_encoded_frame_id;
-                                    let srtt = s.cc.rtt_us();
-                                    s.ltr.on_recovery_request_at(
-                                        last_f,
-                                        0,
-                                        RECOVERY_EXPIRED,
-                                        now_us,
-                                        srtt,
-                                    );
-                                    loop_advice = Some(s.peek_encoder_advice(100));
-                                    break;
-                                }
-                                SendOutcome::Failed => break,
                             }
                         }
 
@@ -5767,60 +5905,6 @@ fn io_loop(
                             sleep_us = wait.clamp(50, 1_000);
                         }
                     }
-
-                    // Priority 4: Audio packets (single datagram for Opus <=1195B, or MTU-safe
-                    // multi-fragment datagrams for 3848B PCM16 up to 16 KiB).
-                    for _ in 0..4 {
-                        let Some((is_mic, audio)) = s.audio_tx.pop_front() else { break };
-                        if audio.len() + 1 <= MAX_PLAINTEXT_BYTES {
-                            body_buf.clear();
-                            body_buf.push(is_mic);
-                            body_buf.extend_from_slice(&audio);
-                            if send_sealed(
-                                &socket,
-                                socket_is_v6,
-                                &mut s,
-                                PKT_AUDIO,
-                                0,
-                                &body_buf,
-                                true,
-                                now_us,
-                                &mut wire_buf,
-                                &mut turn_scratch,
-                            ) == SendOutcome::WouldBlock
-                            {
-                                s.audio_tx.push_front((is_mic, audio));
-                                break;
-                            }
-                        } else {
-                            let frag_count = audio.len().div_ceil(AUDIO_FRAG_CHUNK);
-                            if frag_count > 0 && frag_count <= MAX_AUDIO_FRAGMENTS {
-                                s.next_audio_seq = s.next_audio_seq.wrapping_add(1).max(1);
-                                let audio_seq = s.next_audio_seq;
-                                for (frag_idx, chunk) in audio.chunks(AUDIO_FRAG_CHUNK).enumerate() {
-                                    body_buf.clear();
-                                    body_buf.push(is_mic);
-                                    body_buf.extend_from_slice(&audio_seq.to_be_bytes());
-                                    body_buf.push(frag_idx as u8);
-                                    body_buf.push(frag_count as u8);
-                                    body_buf.extend_from_slice(chunk);
-                                    let _ = send_sealed(
-                                        &socket,
-                                        socket_is_v6,
-                                        &mut s,
-                                        PKT_AUDIO,
-                                        AUDIO_FLAG_FRAGMENTED,
-                                        &body_buf,
-                                        true,
-                                        now_us,
-                                        &mut wire_buf,
-                                        &mut turn_scratch,
-                                    );
-                                }
-                            }
-                        }
-                        did_work = true;
-                    }
                 }
             }
         }
@@ -5882,7 +5966,7 @@ mod tests {
         inputs: Mutex<Vec<ReliableInputEvent>>,
         cursors: Mutex<Vec<(u32, u16, u16)>>,
         controls: Mutex<Vec<Vec<u8>>>,
-        audio: Mutex<Vec<(bool, Vec<u8>)>>,
+        audio: Mutex<Vec<(u8, Vec<u8>)>>,
         local_candidates: Mutex<Vec<String>>,
         advice_ltr: AtomicU32,
         advice_calls: AtomicUsize,
@@ -5932,8 +6016,8 @@ mod tests {
         fn on_cursor_event(&self, seq: u32, x_u16: u16, y_u16: u16, _flags: u8) {
             self.cursors.lock().unwrap().push((seq, x_u16, y_u16));
         }
-        fn on_audio_packet(&self, is_mic: bool, data: &[u8]) {
-            self.audio.lock().unwrap().push((is_mic, data.to_vec()));
+        fn on_audio_packet(&self, channel: u8, data: &[u8]) {
+            self.audio.lock().unwrap().push((channel, data.to_vec()));
         }
         fn on_control_message(&self, data: &[u8]) {
             self.controls.lock().unwrap().push(data.to_vec());
@@ -7197,11 +7281,11 @@ mod tests {
         }
 
         let got_recv = recv_cb.audio.lock().unwrap();
-        assert_eq!(got_recv[0], (false, pcm16_3848));
-        assert_eq!(got_recv[1], (false, large_8192));
-        assert_eq!(got_recv[2], (false, opus_160));
+        assert_eq!(got_recv[0], (0, pcm16_3848));
+        assert_eq!(got_recv[1], (0, large_8192));
+        assert_eq!(got_recv[2], (0, opus_160));
         let got_sender = sender_cb.audio.lock().unwrap();
-        assert_eq!(got_sender[0], (true, mic_1928));
+        assert_eq!(got_sender[0], (1, mic_1928));
         assert_eq!(receiver.shared.lock().unwrap().audio_rx_pending.len(), 0);
         assert_eq!(sender.shared.lock().unwrap().audio_rx_pending.len(), 0);
     }
@@ -9807,8 +9891,8 @@ mod tests {
             }
             assert_eq!(recv_cb.frames.lock().unwrap()[0].1, key_payload);
             assert_eq!(recv_cb.frames.lock().unwrap()[1].1, delta_payload);
-            assert_eq!(recv_cb.audio.lock().unwrap()[0], (false, vec![0x11; 320]));
-            assert_eq!(sender_cb.audio.lock().unwrap()[0], (true, vec![0x22; 320]));
+            assert_eq!(recv_cb.audio.lock().unwrap()[0], (0, vec![0x11; 320]));
+            assert_eq!(sender_cb.audio.lock().unwrap()[0], (1, vec![0x22; 320]));
             assert_eq!(sender_cb.inputs.lock().unwrap()[0].payload, b"key-down-A");
 
             // Verify coturn wire invariants: 401 auth, 438 stale-nonce retry, ChannelData, zero denied peers!
@@ -10650,6 +10734,48 @@ mod tests {
         let t_recover = t_failover + 4_000_000;
         assert_eq!(pt.on_rtt_key(lan_v4, 14_000, t_recover), Some(lan_v4));
         assert_eq!(pt.active_key(), Some(lan_v4));
+
+        // 5. Even if active RFC1918 IPv4 transiently slips into Tier 1 (e.g. Wi-Fi loss burst >= 15%
+        //    or min_rtt >= 35ms), an idle Tier 0 same-/64 Global IPv6 probe must NEVER hijack it!
+        pt.update_active_loss(0.8);
+        pt.update_active_loss(0.8);
+        assert_eq!(pt.active_entry().unwrap().tier(), 1);
+        let t_blip = t_recover + 1_000_000;
+        assert_eq!(pt.on_rx_key(lan_v4, t_blip), None);
+        assert_eq!(
+            pt.on_rtt_key(same_lan_v6, 9_000, t_blip + 10_000),
+            None,
+            "idle same-/64 Global IPv6 must NEVER hijack fresh Tier 1 RFC1918 IPv4 LAN"
+        );
+        assert_eq!(pt.active_key(), Some(lan_v4));
+
+        // 6. If RFC1918 IPv4 had high loss_ewma right before going stale and failing over to IPv6,
+        //    clean standby probe replies on RFC1918 IPv4 decay loss_ewma so it recovers back to Tier 0!
+        let t_stale2 = t_blip + 3_000_000;
+        assert_eq!(pt.on_rtt_key(same_lan_v6, 12_000, t_stale2), Some(same_lan_v6));
+        assert_eq!(pt.active_key(), Some(same_lan_v6));
+        let mut recovered = false;
+        for step in 1..=6u64 {
+            let t_probe = t_stale2 + 3_500_000 + step * 1_000_000;
+            if pt.on_rtt_key(lan_v4, 11_000, t_probe) == Some(lan_v4) {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered, "RFC1918 IPv4 must decay stale loss_ewma on standby probes and recover from IPv6");
+        assert_eq!(pt.active_key(), Some(lan_v4));
+
+        // 7. If initial handshake arrives on same-/64 Global IPv6 1ms ahead of RFC1918 IPv4,
+        //    verified healthy RFC1918 IPv4 promotes immediately without waiting 3s!
+        let mut pt_init = PathTable::default();
+        pt_init.set_local_v6_lan_prefixes(vec![[0x2409, 0x8a62, 0x0e42, 0xe4f0]]);
+        assert_eq!(pt_init.on_rtt_key(same_lan_v6, 14_000, 100_000), Some(same_lan_v6));
+        assert_eq!(
+            pt_init.on_rtt_key(lan_v4, 12_000, 115_000),
+            Some(lan_v4),
+            "initial same-/64 IPv6 connect must promote immediately to healthy RFC1918 IPv4"
+        );
+        assert_eq!(pt_init.active_key(), Some(lan_v4));
     }
 
     #[test]
@@ -11332,5 +11458,429 @@ mod tests {
         let p_emerg = pt.take_due_probes_keys(2_300_000);
         assert!(p_emerg.contains(&wan), "silent LAN must rapidly re-probe WAN standby");
         assert!(p_emerg.contains(&relay), "silent LAN must wake TURN standby before 6s disconnect");
+    }
+
+    #[test]
+    fn four_channel_simultaneous_audio_rx_and_reassembly_without_collision() {
+        use crate::protocol::{
+            AUDIO_CH_DESKTOP, AUDIO_CH_LIVE_AI, AUDIO_CH_LIVE_MIC, AUDIO_CH_VIRTUAL_MIC,
+        };
+
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 200,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
+                identity: recv_id.clone(),
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 200,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+
+        let offer = sender.sender_local_offer_json().unwrap();
+        let answer = receiver.receiver_connect_offer_json(&offer).unwrap();
+        sender.sender_accept_answer_json(&answer).unwrap();
+
+        let t0 = Instant::now();
+        while !(sender_cb.connected.load(Ordering::SeqCst)
+            && recv_cb.connected.load(Ordering::SeqCst))
+        {
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Concurrent fragmented (>1196B) + single-datagram frames on ch 0 (desktop) & ch 2 (live AI)
+        // downlink, and ch 1 (virtual mic) & ch 3 (live mic) uplink: both fragmented ch 0 and ch 2
+        // start at seq=1 in their own per-channel sequence space, proving (channel, seq) isolation!
+        let desktop_frag: Vec<u8> = (0..3848usize).map(|i| (i & 0xff) as u8).collect();
+        let live_ai_frag: Vec<u8> = (0..2600usize).map(|i| ((i * 5 + 3) & 0xff) as u8).collect();
+        let desktop_opus = vec![0x10u8; 96];
+        let live_ai_opus = vec![0x20u8; 88];
+        let vmic_frag: Vec<u8> = (0..1928usize).map(|i| ((i * 7 + 1) & 0xff) as u8).collect();
+        let live_mic_frag: Vec<u8> = (0..1928usize).map(|i| ((i * 11 + 9) & 0xff) as u8).collect();
+
+        sender.send_audio(AUDIO_CH_DESKTOP, desktop_frag.clone()).unwrap();
+        sender.send_audio(AUDIO_CH_LIVE_AI, live_ai_frag.clone()).unwrap();
+        sender.send_audio(AUDIO_CH_DESKTOP, desktop_opus.clone()).unwrap();
+        sender.send_audio(AUDIO_CH_LIVE_AI, live_ai_opus.clone()).unwrap();
+
+        receiver.send_audio(AUDIO_CH_VIRTUAL_MIC, vmic_frag.clone()).unwrap();
+        receiver.send_audio(AUDIO_CH_LIVE_MIC, live_mic_frag.clone()).unwrap();
+
+        let w = Instant::now();
+        while recv_cb.audio.lock().unwrap().len() < 4
+            || sender_cb.audio.lock().unwrap().len() < 2
+        {
+            assert!(
+                w.elapsed() < Duration::from_secs(2),
+                "4-channel audio timed out: recv={}, sender={}",
+                recv_cb.audio.lock().unwrap().len(),
+                sender_cb.audio.lock().unwrap().len()
+            );
+            thread::sleep(Duration::from_millis(3));
+        }
+
+        let got_recv = recv_cb.audio.lock().unwrap();
+        assert!(got_recv.contains(&(AUDIO_CH_DESKTOP, desktop_frag)));
+        assert!(got_recv.contains(&(AUDIO_CH_LIVE_AI, live_ai_frag)));
+        assert!(got_recv.contains(&(AUDIO_CH_DESKTOP, desktop_opus)));
+        assert!(got_recv.contains(&(AUDIO_CH_LIVE_AI, live_ai_opus)));
+
+        let got_sender = sender_cb.audio.lock().unwrap();
+        assert!(got_sender.contains(&(AUDIO_CH_VIRTUAL_MIC, vmic_frag)));
+        assert!(got_sender.contains(&(AUDIO_CH_LIVE_MIC, live_mic_frag)));
+
+        assert_eq!(receiver.shared.lock().unwrap().audio_rx_pending.len(), 0);
+        assert_eq!(sender.shared.lock().unwrap().audio_rx_pending.len(), 0);
+        assert_eq!(receiver.shared.lock().unwrap().audio_rx_highest_seq[0], 1);
+        assert_eq!(receiver.shared.lock().unwrap().audio_rx_highest_seq[2], 1);
+        assert_eq!(sender.shared.lock().unwrap().audio_rx_highest_seq[1], 1);
+        assert_eq!(sender.shared.lock().unwrap().audio_rx_highest_seq[3], 1);
+    }
+
+    #[test]
+    fn priority_0_5_audio_beats_video_shard_bursts_and_live_beats_desktop() {
+        use crate::protocol::{AUDIO_CH_DESKTOP, AUDIO_CH_LIVE_AI};
+
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 400,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
+                identity: recv_id.clone(),
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 400,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+
+        // Intercept proxy records exact wire transmit order from sender -> receiver.
+        let proxy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let sender_addr: SocketAddr = format!("127.0.0.1:{}", sender.local_port()).parse().unwrap();
+        let recv_addr: SocketAddr = format!("127.0.0.1:{}", receiver.local_port()).parse().unwrap();
+        let proxy_run = Arc::new(AtomicBool::new(true));
+        let wire_order: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let pr = proxy_run.clone();
+        let wo = wire_order.clone();
+        let proxy_handle = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while pr.load(Ordering::Relaxed) {
+                match proxy.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        let dst = if src == sender_addr { recv_addr } else { sender_addr };
+                        if src == sender_addr
+                            && n >= 20
+                            && (buf[5] == PKT_AUDIO || buf[5] == PKT_VIDEO_SHARD)
+                        {
+                            wo.lock().unwrap().push(buf[5]);
+                        }
+                        let _ = proxy.send_to(&buf[..n], dst);
+                    }
+                    Err(_) => thread::sleep(Duration::from_micros(100)),
+                }
+            }
+        });
+
+        let raw_offer = sender.sender_local_offer_json().unwrap();
+        let proxied_offer = raw_offer.replace(
+            &format!("127.0.0.1:{}", sender.local_port()),
+            &format!("127.0.0.1:{proxy_port}"),
+        );
+        let raw_answer = receiver.receiver_connect_offer_json(&proxied_offer).unwrap();
+        let proxied_answer = raw_answer.replace(
+            &format!("127.0.0.1:{}", receiver.local_port()),
+            &format!("127.0.0.1:{proxy_port}"),
+        );
+        sender.sender_accept_answer_json(&proxied_answer).unwrap();
+
+        let t0 = Instant::now();
+        while !(sender_cb.connected.load(Ordering::SeqCst)
+            && recv_cb.connected.load(Ordering::SeqCst))
+        {
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Enqueue a large IDR burst (urgent + paced shards), desktop audio (ch 0), and live AI
+        // audio (ch 2) atomically under the shared lock so one I/O loop tick sees all of them.
+        let idr_bytes = vec![0x77u8; 40_000];
+        let meta = VideoFrameMeta {
+            frame_id: 1,
+            ref_frame_id: 0,
+            ltr_token: 1,
+            captured_us: 1_000,
+            width: 1920,
+            height: 1080,
+            codec: 2,
+            chroma: 0,
+            flags: FRAME_FLAG_KEY,
+            dirty_pct: 100,
+        };
+        let shards =
+            fragment_video_frame_ex(meta, &idr_bytes, 1_000, WAN_SHARD_DATA_CHUNK, 0, |_| 2)
+                .unwrap();
+        assert!(shards.len() >= 30);
+
+        {
+            let mut s = sender.shared.lock().unwrap();
+            let now_us = s.now_us();
+            let deadline = now_us + 400_000;
+            // Put first shard in urgent_shards (Priority 1) and rest in paced_shards (Priority 2-3).
+            let mut iter = shards.into_iter();
+            if let Some(first) = iter.next() {
+                s.urgent_shards.push_back(first);
+            }
+            for sh in iter {
+                let is_parity = sh.shard_in_stripe >= sh.stripe_data_shards;
+                s.paced_bytes += sh.payload.len() + 64;
+                s.paced_shards.push_back(QueuedShard {
+                    shard: sh,
+                    deadline_us: deadline,
+                    is_parity,
+                });
+            }
+            // Enqueue desktop audio FIRST, then live AI audio SECOND — Priority 0.5 must still
+            // drain ALL live AI packets ahead of desktop audio, and ALL audio ahead of video shards!
+            s.desktop_audio_tx.push_back((AUDIO_CH_DESKTOP, vec![0xD0; 80]));
+            s.desktop_audio_tx.push_back((AUDIO_CH_DESKTOP, vec![0xD1; 80]));
+            s.live_audio_tx.push_back((AUDIO_CH_LIVE_AI, vec![0xA0; 80]));
+            s.live_audio_tx.push_back((AUDIO_CH_LIVE_AI, vec![0xA1; 80]));
+        }
+        sender.wake_io();
+
+        let w = Instant::now();
+        while recv_cb.audio.lock().unwrap().len() < 4 || wire_order.lock().unwrap().len() < 10 {
+            assert!(
+                w.elapsed() < Duration::from_secs(2),
+                "priority 0.5 test timed out: audio={}, wire={}",
+                recv_cb.audio.lock().unwrap().len(),
+                wire_order.lock().unwrap().len()
+            );
+            thread::sleep(Duration::from_millis(3));
+        }
+
+        // All 4 audio packets MUST hit the wire strictly BEFORE the first video shard!
+        let order = wire_order.lock().unwrap().clone();
+        assert_eq!(
+            &order[..4],
+            &[PKT_AUDIO, PKT_AUDIO, PKT_AUDIO, PKT_AUDIO],
+            "Priority 0.5 audio must beat urgent & paced video shards; wire order: {:?}",
+            &order[..order.len().min(12)]
+        );
+        assert!(
+            order[4..].contains(&PKT_VIDEO_SHARD),
+            "video shards must follow after audio burst"
+        );
+
+        // Within Priority 0.5, live_audio_tx (ch 2) MUST drain before desktop_audio_tx (ch 0)!
+        let audio = recv_cb.audio.lock().unwrap().clone();
+        assert_eq!(audio[0], (AUDIO_CH_LIVE_AI, vec![0xA0; 80]));
+        assert_eq!(audio[1], (AUDIO_CH_LIVE_AI, vec![0xA1; 80]));
+        assert_eq!(audio[2], (AUDIO_CH_DESKTOP, vec![0xD0; 80]));
+        assert_eq!(audio[3], (AUDIO_CH_DESKTOP, vec![0xD1; 80]));
+
+        proxy_run.store(false, Ordering::SeqCst);
+        let _ = proxy_handle.join();
+    }
+
+    #[test]
+    fn bounded_live_audio_tx_and_desktop_audio_tx_drop_oldest_on_overflow() {
+        use crate::protocol::{
+            AUDIO_CH_DESKTOP, AUDIO_CH_LIVE_AI, AUDIO_CH_LIVE_MIC, AUDIO_CH_VIRTUAL_MIC,
+        };
+
+        let engine = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
+                identity: IdentityKeys::generate(),
+                expected_peer_sign_public: None,
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 200,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
+            },
+            Arc::new(TestCallbacks::default()),
+        )
+        .unwrap();
+
+        // While disconnected, the I/O loop does not drain audio queues; push past each queue's cap
+        // to verify independent drop-oldest bounds (live=128 absorbs bursts, desktop=8 stays real-time).
+        for i in 0..140u8 {
+            let live_ch = if i % 2 == 0 { AUDIO_CH_LIVE_AI } else { AUDIO_CH_LIVE_MIC };
+            engine.send_audio(live_ch, vec![i; 40]).unwrap();
+        }
+        for i in 0..12u8 {
+            let desk_ch = if i % 2 == 0 { AUDIO_CH_DESKTOP } else { AUDIO_CH_VIRTUAL_MIC };
+            engine.send_audio(desk_ch, vec![100 + i; 40]).unwrap();
+        }
+
+        let s = engine.shared.lock().unwrap();
+        assert_eq!(s.live_audio_tx.len(), LIVE_AUDIO_TX_QUEUE_CAP);
+        assert_eq!(s.desktop_audio_tx.len(), AUDIO_TX_QUEUE_CAP);
+
+        let live_tags: Vec<u8> = s.live_audio_tx.iter().map(|(_, d)| d[0]).collect();
+        let desk_tags: Vec<u8> = s.desktop_audio_tx.iter().map(|(_, d)| d[0]).collect();
+        assert_eq!(live_tags.first().copied(), Some(12));
+        assert_eq!(live_tags.last().copied(), Some(139));
+        assert_eq!(desk_tags, vec![104, 105, 106, 107, 108, 109, 110, 111]);
+    }
+
+    #[test]
+    fn live_barge_in_bypasses_stale_input_generation_end_to_end() {
+        use crate::protocol::{INPUT_KIND_LIVE_BARGE_IN, LIVE_BARGE_IN_EMERGENCY_STOP};
+
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 200,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["127.0.0.1".to_string()],
+                stun_servers: None,
+                identity: recv_id.clone(),
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 2000,
+                frame_deadline_ms: 200,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: None,
+                turn_max_kbps: 0,
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+
+        let offer = sender.sender_local_offer_json().unwrap();
+        let answer = receiver.receiver_connect_offer_json(&offer).unwrap();
+        sender.sender_accept_answer_json(&answer).unwrap();
+
+        let t0 = Instant::now();
+        while !(sender_cb.connected.load(Ordering::SeqCst)
+            && recv_cb.connected.load(Ordering::SeqCst))
+        {
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Enforce generation 9 on sender, then send a stale-generation normal key (dropped)
+        // followed by LIVE_BARGE_IN emergency_stop with stale generation 4 (must deliver!).
+        sender.set_input_generation(9, true).unwrap();
+        receiver.send_input_event(4, 5, b"KeyA".to_vec()).unwrap();
+        receiver
+            .send_input_event(4, INPUT_KIND_LIVE_BARGE_IN, vec![LIVE_BARGE_IN_EMERGENCY_STOP])
+            .unwrap();
+
+        let w = Instant::now();
+        while sender_cb.inputs.lock().unwrap().is_empty() {
+            assert!(w.elapsed() < Duration::from_secs(2), "LIVE_BARGE_IN timed out");
+            thread::sleep(Duration::from_millis(3));
+        }
+        let got = sender_cb.inputs.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, INPUT_KIND_LIVE_BARGE_IN);
+        assert_eq!(got[0].payload, vec![LIVE_BARGE_IN_EMERGENCY_STOP]);
     }
 }

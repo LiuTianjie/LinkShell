@@ -220,9 +220,40 @@ public struct NativeTransportConfig {
   public init() {}
 }
 
+/// 4-channel multiplexing over `PKT_AUDIO` (`0x08`) matching `live-contracts.md` §1.1.
+public enum NativeAudioChannel {
+  /// Mac -> Client 48 kHz stereo desktop system audio (gated by `audioEnabled`).
+  public static let desktop: UInt8 = 0
+  /// Client -> Mac 48 kHz mono virtual microphone passthrough (gated by `micHostInstalled`).
+  public static let virtualMic: UInt8 = 1
+  /// Mac -> Client 48 kHz mono Live AI voice output (independent of `audioEnabled`).
+  public static let liveAi: UInt8 = 2
+  /// Client -> Mac 48 kHz mono Live user voice input (independent of `micHostInstalled`).
+  public static let liveMic: UInt8 = 3
+}
+
+/// Instant remote barge-in reasons carried in compact input kind `10` (`LIVE_BARGE_IN`).
+public enum NativeLiveBargeInReason: UInt8, Sendable {
+  case touchOrMouse = 0
+  case keyboard = 1
+  case emergencyStop = 2
+  case speechEnd = 3
+}
+
 /// Compact binary input codec converting between LinkShell input commands and fixed binary payloads
 /// (zero JSON serialization on the native UDP hot path).
 public enum NativeCompactInput {
+  /// Compact reliable input kind `10` (`LIVE_BARGE_IN`), payload `[u8 reason]`.
+  public static let liveBargeInKind: UInt8 = 10
+
+  public static func packLiveBargeIn(reason: NativeLiveBargeInReason) -> (kind: UInt8, payload: Data) {
+    (liveBargeInKind, Data([reason.rawValue]))
+  }
+
+  public static func unpackLiveBargeIn(event: NativeReliableInputEvent) -> NativeLiveBargeInReason? {
+    guard event.kind == liveBargeInKind, let raw = event.payload.first else { return nil }
+    return NativeLiveBargeInReason(rawValue: raw)
+  }
   public static func encodeNormalized(_ value: Double) -> UInt16 {
     guard value.isFinite else { return 0 }
     return UInt16((min(max(value, 0.0), 1.0) * 65535.0).rounded())
@@ -492,6 +523,11 @@ public final class NativeTransportSession {
     get { box.withLock { $0.onAudioPacket } }
     set { box.withLock { $0.onAudioPacket = newValue } }
   }
+  /// Full 4-channel `PKT_AUDIO` callback (`channel: 0..3`, matching `NativeAudioChannel`).
+  public var onAudioChannelPacket: ((UInt8, Data) -> Void)? {
+    get { box.withLock { $0.onAudioChannelPacket } }
+    set { box.withLock { $0.onAudioChannelPacket = newValue } }
+  }
   public var onControlMessage: ((Data) -> Void)? {
     get { box.withLock { $0.onControlMessage } }
     set { box.withLock { $0.onControlMessage = newValue } }
@@ -519,6 +555,7 @@ public final class NativeTransportSession {
     var onInputEvent: ((NativeReliableInputEvent) -> Void)?
     var onCursorEvent: ((UInt32, Double, Double, UInt8) -> Void)?
     var onAudioPacket: ((Bool, Data) -> Void)?
+    var onAudioChannelPacket: ((UInt8, Data) -> Void)?
     var onControlMessage: ((Data) -> Void)?
     var onLocalCandidate: ((String) -> Void)?
 
@@ -545,6 +582,7 @@ public final class NativeTransportSession {
       onInputEvent = nil
       onCursorEvent = nil
       onAudioPacket = nil
+      onAudioChannelPacket = nil
       onControlMessage = nil
       onLocalCandidate = nil
       lock.unlock()
@@ -623,10 +661,17 @@ public final class NativeTransportSession {
       let cb = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().snapshot(\.onCursorEvent)
       cb?(seq, NativeCompactInput.decodeNormalized(x), NativeCompactInput.decodeNormalized(y), flags)
     }
-    cbs.on_audio_packet = { isMic, dataPtr, len, ctx in
+    cbs.on_audio_packet = { channel, dataPtr, len, ctx in
       guard let ctx, let dataPtr, len > 0 else { return }
-      let cb = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue().snapshot(\.onAudioPacket)
-      cb?(isMic != 0, Data(bytes: dataPtr, count: len))
+      let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+      let channelCb = box.snapshot(\.onAudioChannelPacket)
+      let legacyCb = (channel == NativeAudioChannel.desktop || channel == NativeAudioChannel.virtualMic)
+        ? box.snapshot(\.onAudioPacket)
+        : nil
+      guard channelCb != nil || legacyCb != nil else { return }
+      let data = Data(bytes: dataPtr, count: len)
+      channelCb?(channel, data)
+      legacyCb?(channel == NativeAudioChannel.virtualMic, data)
     }
     cbs.on_control_message = { dataPtr, len, ctx in
       guard let ctx, let dataPtr, len > 0 else { return }
@@ -828,11 +873,15 @@ public final class NativeTransportSession {
   }
 
   public func sendAudio(isMic: Bool, data: Data) {
+    sendAudio(channel: isMic ? NativeAudioChannel.virtualMic : NativeAudioChannel.desktop, data: data)
+  }
+
+  public func sendAudio(channel: UInt8, data: Data) {
     lock.lock(); defer { lock.unlock() }
     guard let handle, !data.isEmpty else { return }
     data.withUnsafeBytes { raw in
       guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-      _ = ls_transport_send_audio(handle, isMic ? 1 : 0, base, data.count)
+      _ = ls_transport_send_audio(handle, channel, base, data.count)
     }
   }
 

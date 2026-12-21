@@ -61,12 +61,40 @@ enum FusionProtocol {
     return kill(pid, 0) != 0 && errno == ESRCH
   }
 
-  /// The vendor number of the virtual displays a Fusion remote makes (`FusionDisplays`).
+  /// The vendor number shared across LinkShell virtual displays, partitioned by high product byte:
+  /// - `0x46xx`: Fusion virtual displays
+  /// - `0x47xx`: ScreenMatch resolution-matched displays
+  /// - `0x48xx`: LinkShell Live virtual workspaces
   static let virtualDisplayVendor: UInt32 = 0x4C53
+  static let fusionDisplayProductPrefix: UInt32 = 0x4600
+  static let screenMatchProductPrefix: UInt32 = 0x4700
+  static let liveDisplayProductPrefix: UInt32 = 0x4800
 
-  /// A display this Mac made as someone else's Fusion remote. It is not one of this Mac's own
-  /// screens: mirrored to a third computer, it would be rebuilt there each time the other session
-  /// starts or ends.
+  enum VirtualDisplayKind: Equatable {
+    case fusion
+    case screenMatch
+    case live
+  }
+
+  static func virtualDisplayKind(vendor: UInt32, model: UInt32) -> VirtualDisplayKind? {
+    guard vendor == virtualDisplayVendor else { return nil }
+    switch model & 0xFF00 {
+    case fusionDisplayProductPrefix: return .fusion
+    case screenMatchProductPrefix: return .screenMatch
+    case liveDisplayProductPrefix: return .live
+    default: return nil
+    }
+  }
+
+  static func isFusionVirtualDisplay(_ id: CGDirectDisplayID) -> Bool {
+    virtualDisplayKind(vendor: CGDisplayVendorNumber(id), model: CGDisplayModelNumber(id)) == .fusion
+  }
+
+  static func isLiveVirtualDisplay(_ id: CGDirectDisplayID) -> Bool {
+    virtualDisplayKind(vendor: CGDisplayVendorNumber(id), model: CGDisplayModelNumber(id)) == .live
+  }
+
+  /// A display this Mac made as someone else's Fusion remote (or any LinkShell virtual display).
   static func isOwnVirtualDisplay(_ id: CGDirectDisplayID) -> Bool {
     CGDisplayVendorNumber(id) == virtualDisplayVendor
   }

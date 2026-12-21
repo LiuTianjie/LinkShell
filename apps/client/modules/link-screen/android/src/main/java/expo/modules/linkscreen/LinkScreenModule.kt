@@ -83,6 +83,41 @@ class LinkScreenModule : Module() {
         view.setMicInstallToken(value)
       }
 
+      Prop("liveVoice", false) { view: LinkScreenView, value: Boolean ->
+        synchronized(activeViews) { activeViews.add(view) }
+        view.setLiveVoice(value)
+      }
+
+      Prop("liveMode", "tutor") { view: LinkScreenView, value: String? ->
+        synchronized(activeViews) { activeViews.add(view) }
+        view.setLiveMode(value ?: "tutor")
+      }
+
+      Prop("liveVoiceMode", "handsfree") { view: LinkScreenView, value: String? ->
+        synchronized(activeViews) { activeViews.add(view) }
+        view.setLiveVoiceMode(value ?: "handsfree")
+      }
+
+      Prop("liveTalking", false) { view: LinkScreenView, value: Boolean ->
+        synchronized(activeViews) { activeViews.add(view) }
+        view.setLiveTalking(value)
+      }
+
+      Prop("liveBargeInToken", 0) { view: LinkScreenView, value: Int ->
+        synchronized(activeViews) { activeViews.add(view) }
+        view.setLiveBargeInToken(value)
+      }
+
+      Prop("liveSpeechEndToken", 0) { view: LinkScreenView, value: Int ->
+        synchronized(activeViews) { activeViews.add(view) }
+        view.setLiveSpeechEndToken(value)
+      }
+
+      Prop("liveOverlayEpoch", 0) { view: LinkScreenView, value: Int ->
+        synchronized(activeViews) { activeViews.add(view) }
+        view.setLiveOverlayEpoch(value)
+      }
+
       OnViewDestroys { view: LinkScreenView ->
         synchronized(activeViews) { activeViews.remove(view) }
         view.dispose()

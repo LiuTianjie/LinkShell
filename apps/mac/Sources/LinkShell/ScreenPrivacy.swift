@@ -146,6 +146,12 @@ final class ScreenPrivacy {
   }
 
   private func notifyCurtainChanged() {
+    if self === Self.shared {
+      CaptureExclusionRegistry.shared.set(
+        curtainWindowIDs(),
+        for: CaptureExclusionRegistry.privacyCurtainBucket
+      )
+    }
     NotificationCenter.default.post(name: Self.curtainDidChangeNotification, object: self)
   }
 

@@ -307,6 +307,9 @@ internal class ScreenConnectionAndroid private constructor(
   }
 
   var onMessage: ((JSONObject) -> Unit)? = null
+  var onLiveOverlayMessage: ((JSONObject) -> Unit)? = null
+  var onLiveVoiceMessage: ((JSONObject) -> Unit)? = null
+  var onLiveAudioFlush: ((Int) -> Unit)? = null
   var onReceiving: (() -> Unit)? = null
   var onFailure: ((String) -> Unit)? = null
   var onStats: ((JSONObject) -> Unit)? = null
@@ -356,6 +359,7 @@ internal class ScreenConnectionAndroid private constructor(
         }
       }
     },
+    isAiSpeaking = { audioPlayer.isLiveAiSpeaking() },
   )
   private val session = ScreenSessionStateAndroid()
 
@@ -422,6 +426,9 @@ internal class ScreenConnectionAndroid private constructor(
   private var micAvailable = false
   private var micSyncPending = false
   private var micHostInstalled = false
+  private var liveVoiceEnabled = false
+  private var liveVoiceMode = "handsfree"
+  private var liveVoiceTalking = false
   private var lastMicActivityAtMs = -100_000L
 
   // Pointer & continuous scroll state (mirrors macOS NativeDirectReceiver)
@@ -597,10 +604,12 @@ internal class ScreenConnectionAndroid private constructor(
       micMode = normalizedMode
       micTalking = talking
       micAutoSwitch = autoSwitch
-      val activeLocal = enabled && session.active && micHostInstalled
-      audioPlayer.setVoiceCommunicationMode(activeLocal)
-      audioPlayer.setDucking(activeLocal && normalizedMode == "ptt" && talking)
-      micCapturer.updateState(activeLocal, normalizedMode, talking)
+      val activeLocal = liveVoiceEnabled || (enabled && session.active && micHostInstalled)
+      val effMode = if (liveVoiceEnabled) liveVoiceMode else normalizedMode
+      val effTalking = if (liveVoiceEnabled) liveVoiceTalking else talking
+      audioPlayer.setVoiceCommunicationMode(activeLocal && session.active)
+      audioPlayer.setDucking(activeLocal && session.active && effMode == "ptt" && effTalking)
+      micCapturer.updateState(activeLocal && session.active, effMode, effTalking)
       if (hostChanged) {
         if (ready) {
           micSyncPending = false
@@ -619,10 +628,48 @@ internal class ScreenConnectionAndroid private constructor(
     }
   }
 
+  fun setLiveVoice(enabled: Boolean, mode: String, talking: Boolean) {
+    post {
+      if (closed) return@post
+      val normalizedMode = if (mode == "ptt") "ptt" else "handsfree"
+      liveVoiceEnabled = enabled
+      liveVoiceMode = normalizedMode
+      liveVoiceTalking = talking
+      val activeLocal = (enabled || (micEnabled && micHostInstalled)) && session.active
+      val effMode = if (enabled) normalizedMode else micMode
+      val effTalking = if (enabled) talking else micTalking
+      audioPlayer.setVoiceCommunicationMode(activeLocal)
+      audioPlayer.setDucking(activeLocal && effMode == "ptt" && effTalking)
+      micCapturer.updateState(activeLocal, effMode, effTalking)
+    }
+  }
+
+  fun flushLiveAiAudio() {
+    audioPlayer.flushLiveAiAudio()
+  }
+
+  /** Sends compact binary `LIVE_BARGE_IN` (`kind = 10`, payload `[reason]`), bypassing generation gate.
+   * Only `EMERGENCY_STOP` flushes local AI speech immediately; casual touch/key inputs defer to Mac
+   * `InputArbiter` / Host (`live.audioFlush`) so tapping while Dive is idle/speaking never cuts voice. */
+  fun sendLiveBargeIn(reason: Int) {
+    if (reason == LiveBargeInReason.EMERGENCY_STOP) {
+      audioPlayer.flushLiveAiAudio()
+    }
+    post {
+      if (closed || !transportConnected) return@post
+      transport?.sendInput(0, NativeInputKind.LIVE_BARGE_IN, byteArrayOf((reason and 0xFF).toByte()))
+    }
+  }
+
   private fun sendMicPacket(bytes: ByteArray) {
     post {
-      if (closed || !session.active || !micEnabled || !transportConnected) return@post
-      if (transport?.sendAudio(isMic = true, data = bytes) == true && ready) {
+      if (closed || !session.active || !transportConnected) return@post
+      val channel = when {
+        liveVoiceEnabled -> LiveAudioChannel.LIVE_MIC
+        micEnabled -> LiveAudioChannel.VIRTUAL_MIC
+        else -> return@post
+      }
+      if (transport?.sendAudio(channel = channel, data = bytes) == true && ready) {
         val nowMs = SystemClock.elapsedRealtime()
         if (nowMs - lastMicActivityAtMs >= MIC_ACTIVITY_THROTTLE_MS) {
           lastMicActivityAtMs = nowMs
@@ -649,6 +696,14 @@ internal class ScreenConnectionAndroid private constructor(
           signal(JSONObject().put("t", "mic").put("enabled", false).put("autoSwitch", micAutoSwitch))
         }
         onMicDisabled?.invoke()
+      } else if (!active && liveVoiceEnabled) {
+        audioPlayer.setVoiceCommunicationMode(false)
+        audioPlayer.setDucking(false)
+        micCapturer.updateState(false, liveVoiceMode, false)
+      } else if (active && liveVoiceEnabled) {
+        audioPlayer.setVoiceCommunicationMode(true)
+        audioPlayer.setDucking(liveVoiceMode == "ptt" && liveVoiceTalking)
+        micCapturer.updateState(true, liveVoiceMode, liveVoiceTalking)
       }
       if (!active) {
         resetScrollAccumulator()
@@ -982,11 +1037,13 @@ internal class ScreenConnectionAndroid private constructor(
       val installed = mic.optBoolean("installed", false)
       val hostActive = mic.optBoolean("active", false)
       micHostInstalled = installed
-      val activeLocal = micEnabled && session.active && installed
+      val activeLocal = (liveVoiceEnabled || (micEnabled && installed)) && session.active
+      val effMode = if (liveVoiceEnabled) liveVoiceMode else micMode
+      val effTalking = if (liveVoiceEnabled) liveVoiceTalking else micTalking
       audioPlayer.setVoiceCommunicationMode(activeLocal)
-      audioPlayer.setDucking(activeLocal && micMode == "ptt" && micTalking)
-      micCapturer.updateState(activeLocal, micMode, micTalking)
-      if (!wasInstalled && activeLocal && !hostActive && ready) {
+      audioPlayer.setDucking(activeLocal && effMode == "ptt" && effTalking)
+      micCapturer.updateState(activeLocal, effMode, effTalking)
+      if (!wasInstalled && micEnabled && session.active && installed && !hostActive && ready) {
         signal(JSONObject().put("t", "mic").put("enabled", true).put("autoSwitch", micAutoSwitch))
       }
       onMicStatus?.invoke(mic)
@@ -1326,10 +1383,16 @@ internal class ScreenConnectionAndroid private constructor(
     }
   }
 
-  override fun onAudioPacket(isMic: Boolean, data: ByteArray) {
-    if (closed || isMic || !sessionActiveVolatile || !audioEnabledVolatile) return
+  override fun onAudioPacket(channel: Int, data: ByteArray) {
+    if (closed || !sessionActiveVolatile) return
     if (data.size <= ScreenAudioSpec.HEADER_BYTES || data.size > ScreenAudioSpec.MAX_PACKET_BYTES) return
-    audioPlayer.enqueue(data)
+    if (channel == LiveAudioChannel.LIVE_AI) {
+      audioPlayer.enqueueLiveAi(data)
+      return
+    }
+    if (channel == LiveAudioChannel.DESKTOP && audioEnabledVolatile) {
+      audioPlayer.enqueue(data)
+    }
   }
 
   override fun onControlMessage(data: ByteArray) {
@@ -1337,6 +1400,24 @@ internal class ScreenConnectionAndroid private constructor(
     post {
       if (closed) return@post
       val msg = runCatching { JSONObject(String(data, Charsets.UTF_8)) }.getOrNull() ?: return@post
+      when (msg.optString("t")) {
+        // Native Live fast path — NEVER forwarded to WebView evaluateJavaScript!
+        "live.overlay" -> {
+          onLiveOverlayMessage?.invoke(msg)
+          return@post
+        }
+        "live.audioFlush" -> {
+          audioPlayer.flushLiveAiAudio()
+          if (msg.has("audioEpoch")) {
+            onLiveAudioFlush?.invoke(msg.optInt("audioEpoch", 0))
+          }
+          return@post
+        }
+        "live.voice" -> {
+          onLiveVoiceMessage?.invoke(msg)
+          return@post
+        }
+      }
       onMessage?.invoke(msg)
     }
   }

@@ -486,6 +486,27 @@ final class NativeScreen: NSObject {
     receiver.onAudioPacket = { [weak player] packet in
       player?.enqueue(packet)
     }
+    receiver.onLiveAiAudioPacket = { [weak player] packet in
+      player?.enqueueLiveAi(packet)
+    }
+    receiver.onLiveAudioFlush = { [weak player] epoch in
+      player?.flushLiveAi(audioEpoch: epoch)
+    }
+    receiver.onLiveOverlay = { [weak self] msg in
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.closed, self.mode != .webrtcFallback else { return }
+        self.surface.updateLiveOverlay(msg)
+      }
+    }
+    receiver.onLiveVoiceHint = { [weak self] msg in
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.closed, self.mode != .webrtcFallback else { return }
+        self.callback.call(["id": self.id, "type": "status", "status": ["liveVoice": msg]])
+      }
+    }
+    player.onLiveMicPacket = { [weak self] packet in
+      self?.directReceiver?.sendLiveMicPacket(packet)
+    }
     receiver.onWarmFallbackNeeded = { [helperPath] in
       DispatchQueue.global(qos: .utility).async {
         WarmDesktopMedia.warm(helper: helperPath)
@@ -532,6 +553,12 @@ final class NativeScreen: NSObject {
     }
     surface.onFocusChanged = { [weak self] _ in
       self?.syncSystemShortcutCapture()
+    }
+    surface.onLiveBargeIn = { [weak self] reason in
+      guard let self, !self.closed else { return }
+      self.audioPlayer?.flushLiveAi()
+      self.directReceiver?.sendLiveBargeIn(reason: reason)
+      self.callback.call(["id": self.id, "type": "status", "status": ["liveBargeInReason": Int(reason)]])
     }
     shortcutCapture.onInput = { [weak self] message in
       guard let self, !self.closed else { return }
@@ -834,6 +861,28 @@ final class NativeScreen: NSObject {
         fallbackSignalLog.append(message)
       }
       directReceiver?.receiveSignal(message)
+    case "live.overlay":
+      if let payload = value["payload"] as? [String: Any] {
+        surface.updateLiveOverlay(payload)
+      } else {
+        surface.updateLiveOverlay(value)
+      }
+    case "live.mode":
+      let active = (value["mode"] as? String) == "copilot" && (value["active"] as? Bool ?? true)
+      surface.liveCopilotActive = active
+      if !active && (value["active"] as? Bool == false) {
+        surface.clearLiveOverlay()
+      }
+    case "live.voice":
+      let enabled = DesktopScreenBridge.boolean(value["enabled"]) == true
+      let mode = (value["mode"] as? String) ?? "handsfree"
+      let talking = DesktopScreenBridge.boolean(value["talking"]) ?? true
+      audioPlayer?.setLiveVoice(enabled: enabled, mode: mode, talking: talking)
+    case "live.bargeIn":
+      let reason = UInt8(clamping: (value["reason"] as? NSNumber)?.intValue ?? Int(NativeLiveBargeInReason.emergencyStop.rawValue))
+      audioPlayer?.flushLiveAi()
+      surface.clearLiveOverlay()
+      directReceiver?.sendLiveBargeIn(reason: reason)
     default: break
     }
   }

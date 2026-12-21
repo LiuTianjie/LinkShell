@@ -5,6 +5,11 @@ import Foundation
 /// event each of the viewer's commands describes. Positions are fractions of that display.
 /// In a dry run the events are reported (`posted`), not posted.
 final class Control {
+  enum InputOrigin {
+    case remoteHuman
+    case aiAgent
+  }
+
   /// Events from here must not hold back the real mouse and keyboard.
   private static let source: CGEventSource? = {
     let source = CGEventSource(stateID: .hidSystemState)
@@ -18,6 +23,12 @@ final class Control {
   private let everyPosition: ((Double, Double) -> Void)?
   private let dryRun: Bool
   private let trustedOverride: Bool?
+  private let origin: InputOrigin
+  private let shouldAbort: (() -> Bool)?
+  private var releasingAll = false
+  /// True whenever `shouldAbort?()` suppressed a synthetic event inside `post(...)` so callers
+  /// (e.g. `LiveActionExecutor`) never report `ok: true` after a click was actually dropped.
+  private(set) var abortedDuringPost = false
   private var bounds: CGRect
   private var position: CGPoint
   private var held: [String: Bool] = [:]
@@ -44,7 +55,9 @@ final class Control {
     bounds: @escaping () -> CGRect,
     everyPosition: ((Double, Double) -> Void)? = nil,
     dryRun: Bool = Launch.dryRun,
-    trustedOverride: Bool? = nil
+    trustedOverride: Bool? = nil,
+    origin: InputOrigin = .remoteHuman,
+    shouldAbort: (() -> Bool)? = nil
   ) {
     self.id = id
     self.link = link
@@ -52,6 +65,8 @@ final class Control {
     self.everyPosition = everyPosition
     self.dryRun = dryRun
     self.trustedOverride = trustedOverride
+    self.origin = origin
+    self.shouldAbort = shouldAbort
     self.bounds = bounds()
     position = CGEvent(source: nil)?.location ?? CGPoint(x: self.bounds.midX, y: self.bounds.midY)
     Keys.warmLayout()
@@ -74,6 +89,12 @@ final class Control {
   }
 
   private func post(_ event: CGEvent?, _ what: [String: Any]) {
+    if !releasingAll, shouldAbort?() == true {
+      abortedDuringPost = true
+      return
+    }
+    let tag = origin == .aiAgent ? InputArbiter.aiEventTag : InputArbiter.remoteHumanTag
+    event?.setIntegerValueField(.eventSourceUserData, value: tag)
     if dryRun {
       tell(what.merging(["t": "posted"]) { current, _ in current })
       return
@@ -102,6 +123,29 @@ final class Control {
     move(to: target)
   }
 
+  /// Zero-delta absolute pointer placement for AI actions (`origin == .aiAgent`).
+  /// Posts a clean zero-delta `.mouseMoved` event (identical to LinkShell's proven remote human
+  /// path, without `CGWarpMouseCursorPosition` which triggers macOS's 250ms local-event HID
+  /// suppression timer and silently swallows clicks posted 20-40ms later on Electron/Qt apps).
+  func handleAiAbsoluteMove(to target: CGPoint) {
+    guard isTrusted(cached: true) else { return }
+    bounds = boundsNow()
+    position = target
+    lastMove = Date()
+    let event = CGEvent(mouseEventSource: Control.source, mouseType: .mouseMoved, mouseCursorPosition: target, mouseButton: .left)
+    event?.setIntegerValueField(.mouseEventDeltaX, value: 0)
+    event?.setIntegerValueField(.mouseEventDeltaY, value: 0)
+    event?.flags = allHeldFlags
+    post(event, ["kind": "move", "x": Double(target.x), "y": Double(target.y)])
+  }
+
+  /// Moves the pointer to an exact global Quartz coordinate during an active AI drag.
+  func handleAiDragMove(to target: CGPoint) {
+    guard isTrusted(cached: true) else { return }
+    bounds = boundsNow()
+    move(to: target)
+  }
+
   static func mouseDelta(from origin: CGPoint, to target: CGPoint, bounds: CGRect, dragging: Bool) -> (dx: Int64, dy: Int64) {
     let dx = Int64((target.x - origin.x).rounded())
     var dy = Int64((target.y - origin.y).rounded())
@@ -118,8 +162,20 @@ final class Control {
     let pressed: CGMouseButton = held["left"] == true ? .left : held["right"] == true ? .right : held["middle"] == true ? .center : .left
     let event = CGEvent(mouseEventSource: Control.source, mouseType: kind, mouseCursorPosition: target, mouseButton: pressed)
     let delta = Control.mouseDelta(from: position, to: target, bounds: bounds, dragging: kind != .mouseMoved)
-    event?.setIntegerValueField(.mouseEventDeltaX, value: delta.dx)
-    event?.setIntegerValueField(.mouseEventDeltaY, value: delta.dy)
+    if origin == .aiAgent {
+      // Never inject huge raw HID teleport deltas for AI actions — macOS WindowServer runs pointer
+      // acceleration + Hot Corner detection on `.cghidEventTap` deltas and flings the cursor.
+      if kind == .mouseMoved {
+        event?.setIntegerValueField(.mouseEventDeltaX, value: 0)
+        event?.setIntegerValueField(.mouseEventDeltaY, value: 0)
+      } else {
+        event?.setIntegerValueField(.mouseEventDeltaX, value: max(-24, min(24, delta.dx)))
+        event?.setIntegerValueField(.mouseEventDeltaY, value: max(-24, min(24, delta.dy)))
+      }
+    } else {
+      event?.setIntegerValueField(.mouseEventDeltaX, value: delta.dx)
+      event?.setIntegerValueField(.mouseEventDeltaY, value: delta.dy)
+    }
     event?.flags = allHeldFlags
     position = target
     lastMove = Date()
@@ -212,11 +268,13 @@ final class Control {
   }
 
   private func type(_ text: String) {
+    if shouldAbort?() == true { return }
     InputSource.plainWhileTyping()
     // A string a key event: whatever the keyboard layout or input method, the characters arrive as written.
     let units = Array(text.utf16)
     var index = 0
     while index < units.count {
+      if shouldAbort?() == true { return }
       var end = min(index + 20, units.count)
       // Not between the halves of a surrogate pair.
       if end < units.count, UTF16.isLeadSurrogate(units[end - 1]) { end -= 1 }
@@ -242,6 +300,8 @@ final class Control {
       modifiersDown.removeAll()
       return
     }
+    releasingAll = true
+    defer { releasingAll = false }
     for (name, down) in held where down { button(name, down: false, clicks: 1, with: []) }
     for key in keysDown { if let code = PhysicalKeys.codes[key] { physical(code, down: false, again: false) } }
     for key in modifiersDown { if let code = PhysicalKeys.codes[key] { physical(code, down: false, again: false) } }
@@ -270,7 +330,11 @@ final class Control {
       let momentum = (command["mp"] as? Int).map(Int64.init) ?? 0
       let dx = Int32(rawDx.rounded())
       let dy = Int32(rawDy.rounded())
-      let event = CGEvent(scrollWheelEvent2Source: Control.source, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
+      let scrollUnits: CGScrollEventUnit = ((command["u"] as? String) == "line") ? .line : .pixel
+      let event = CGEvent(scrollWheelEvent2Source: Control.source, units: scrollUnits, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
+      // Always stamp explicit pointer coordinates so scroll targets `position` even if WindowServer
+      // has not finished synchronizing a preceding synthetic `.mouseMoved`.
+      event?.location = position
       if continuous == true {
         event?.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
         event?.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: rawDy)

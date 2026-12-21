@@ -158,6 +158,11 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
   public var onFailure: ((String) -> Void)?
   public var onExitFullScreen: (() -> Void)?
   public var onFocusChanged: ((Bool) -> Void)?
+  /// Fired with `NativeLiveBargeInReason.rawValue` (`0` mouse, `1` key, `2` double-Esc) when
+  /// local human input interrupts an active Live Copilot session.
+  public var onLiveBargeIn: ((UInt8) -> Void)?
+  /// When true, mouse/scroll/key input on this surface immediately dims the Live overlay and emits `onLiveBargeIn`.
+  public var liveCopilotActive = false
   public var hasControlFocus: Bool {
     !stopped && active && controlEnabled && window?.isKeyWindow == true && window?.firstResponder === self
   }
@@ -236,6 +241,8 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
   private var markedSelection = NSRange(location: 0, length: 0)
   private let compositionLabel = DesktopScreenTextLabel(labelWithString: "")
   private let cursorView = DesktopScreenCursorView(frame: .zero)
+  private let liveOverlayLayer = DesktopLiveOverlayLayer()
+  private var lastLiveEscAt: CFTimeInterval = -10
   private struct CursorShapeEntry {
     let image: NSImage
     let size: CGSize
@@ -288,6 +295,7 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     cursorSize = NSCursor.arrow.image.size
     cursorHotspot = NSCursor.arrow.hotSpot
     addSubview(cursorView)
+    layer?.addSublayer(liveOverlayLayer)
     compositionLabel.isHidden = true
     compositionLabel.isSelectable = false
     compositionLabel.drawsBackground = true
@@ -409,12 +417,33 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     metalView.onDrawableSize = nil
     renderer.stop()
     cursorShapes.removeAll(); cursorView.isHidden = true
+    liveOverlayLayer.clear()
     notifyFocusChanged()
     onInput = nil
     onFirstFrame = nil
     onFailure = nil
     onExitFullScreen = nil
     onFocusChanged = nil
+    onLiveBargeIn = nil
+  }
+
+  /// Updates the native 120 Hz Live vector overlay directly (zero WebView/JSBridge hop).
+  public func updateLiveOverlay(_ message: [String: Any]) {
+    guard !stopped else { return }
+    liveOverlayLayer.frame = bounds
+    liveOverlayLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    liveOverlayLayer.setStageRect(surfaceRect())
+    liveOverlayLayer.apply(message)
+  }
+
+  public func clearLiveOverlay() {
+    liveOverlayLayer.clear()
+  }
+
+  private func triggerOptimisticLiveBargeIn(reason: UInt8) {
+    guard liveCopilotActive else { return }
+    liveOverlayLayer.optimisticBargeIn()
+    onLiveBargeIn?(reason)
   }
   private func notifyFocusChanged() {
     let focused = hasControlFocus
@@ -585,6 +614,9 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
   private func positionOverlays() {
     let point = cursorPoint()
     let geom = renderedCursorGeometry()
+    liveOverlayLayer.frame = bounds
+    liveOverlayLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    liveOverlayLayer.setStageRect(surfaceRect())
     cursorView.frame = CGRect(
       origin: CGPoint(x: point.x - geom.hotspot.x, y: point.y - geom.hotspot.y),
       size: geom.size
@@ -790,6 +822,7 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
   }
   public override func mouseDown(with event: NSEvent) {
     onPointerDown?()
+    triggerOptimisticLiveBargeIn(reason: NativeLiveBargeInReason.touchOrMouse.rawValue)
     activateWindowIfNeeded()
     if onLocalMouseDown?(event) == true {
       pendingWindowDrag = false
@@ -831,7 +864,12 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     }
     button("left", down: false, event: event)
   }
-  public override func rightMouseDown(with event: NSEvent) { onPointerDown?(); activateWindowIfNeeded(); button("right", down: true, event: event) }
+  public override func rightMouseDown(with event: NSEvent) {
+    onPointerDown?()
+    triggerOptimisticLiveBargeIn(reason: NativeLiveBargeInReason.touchOrMouse.rawValue)
+    activateWindowIfNeeded()
+    button("right", down: true, event: event)
+  }
   public override func rightMouseUp(with event: NSEvent) { button("right", down: false, event: event) }
   // The middle button only for a helper that knows it: an older one reads any other name as the left.
   public override func otherMouseDown(with event: NSEvent) { if physicalKeys, event.buttonNumber == 2 { activateWindowIfNeeded(); button("middle", down: true, event: event) } }
@@ -839,6 +877,9 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
   public override func otherMouseDragged(with event: NSEvent) { if heldButtons.contains("middle") { _ = move(event, clamp: true) } }
   public override func scrollWheel(with event: NSEvent) {
     guard canControl, let point = surfacePoint(convert(event.locationInWindow, from: nil), clamp: true) else { return }
+    if liveCopilotActive, abs(event.scrollingDeltaX) >= 2 || abs(event.scrollingDeltaY) >= 2 {
+      triggerOptimisticLiveBargeIn(reason: NativeLiveBargeInReason.touchOrMouse.rawValue)
+    }
     let continuous = event.hasPreciseScrollingDeltas
     let cg = event.cgEvent
     let phase: Int = cg.map { Int($0.getIntegerValueField(.scrollWheelEventScrollPhase)) } ?? {
@@ -936,6 +977,16 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     return super.performKeyEquivalent(with: event)
   }
   public override func keyDown(with event: NSEvent) {
+    if liveCopilotActive {
+      if event.keyCode == 53 && !event.isARepeat {
+        let now = CACurrentMediaTime()
+        let isDoubleEsc = (now - lastLiveEscAt) <= 0.35
+        lastLiveEscAt = now
+        triggerOptimisticLiveBargeIn(reason: isDoubleEsc ? NativeLiveBargeInReason.emergencyStop.rawValue : NativeLiveBargeInReason.keyboard.rawValue)
+      } else {
+        triggerOptimisticLiveBargeIn(reason: NativeLiveBargeInReason.keyboard.rawValue)
+      }
+    }
     if Self.isFullScreenShortcut(event) {
       releaseInput()
       if let onExitFullScreen, fullScreen || window == nil || window?.styleMask.contains(.fullScreen) == true {

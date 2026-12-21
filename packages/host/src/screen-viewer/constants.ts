@@ -24,6 +24,7 @@ export const ICONS = {
   soundOff: icon('<path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="m21 9.5-5 5M16 9.5l5 5"/>'),
   micOn: icon('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7"/>'),
   micOff: icon('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7M4 4l16 16"/>'),
+  dive: icon('<path d="M12 3l1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9L12 3Z"/><path d="M18.5 4.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8Z"/>'),
   info: icon('<circle cx="12" cy="12" r="8.5"/><path d="M12 11v6M12 7.2v.6"/>'),
   close: icon('<path d="m6.5 6.5 11 11M17.5 6.5l-11 11"/>'),
 };

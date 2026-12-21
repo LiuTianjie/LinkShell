@@ -6,6 +6,7 @@ import type {
   ScreenPacingChoice,
   ScreenWidthChoice,
 } from "../../core/screen-client";
+import type { LiveController } from "../../core/live-store";
 
 export type ScreenTransportMode = "auto" | "compat";
 
@@ -67,10 +68,14 @@ export interface SharedStageProps {
   revision: number;
   onDisplayChange: (display: number) => void;
   onExitFullScreen: () => void;
-  onHudAction?: (action: "toggleControl" | "toggleAudio" | "reconnect" | "disconnect") => void;
+  onHudAction?: (
+    action: "toggleControl" | "toggleAudio" | "reconnect" | "disconnect" | "toggleLive" | "liveBargeIn",
+  ) => void;
   onStatusChange: (status: RemoteStageStatus) => void;
   /** High-frequency 1 Hz numeric telemetry updates decoupled from structural status re-renders. */
   onTelemetryChange?: (telemetry: RemoteTelemetrySnapshot) => void;
   onFallback?: (reason: string) => void;
   onRegisterAudioUnlock?: (unlock: (() => void) | undefined) => void;
+  /** Optional Live controller for native overlay/audio pass-through and WebRTC SVG overlay rendering. */
+  liveController?: LiveController;
 }

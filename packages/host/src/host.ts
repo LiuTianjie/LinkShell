@@ -60,6 +60,7 @@ const HOST_CAPABILITIES: HostFeatureCapabilities = {
   worktreeTriState: true,
   screenStructuredErrors: true,
   externalLockObservation: true,
+  live: process.platform === "darwin",
 };
 
 export interface HostPaths {
@@ -518,7 +519,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
           sessionActive: work.sessionActive,
           goalActive: work.goalActive,
           remoteConnected: serverRef?.hasRemoteClients() ?? false,
-          screenActive: serverRef?.hasActiveScreen() ?? false,
+          screenActive: (serverRef?.hasActiveScreen() ?? false) || (serverRef?.hasActiveLive() ?? false),
         };
       },
       spawnAssertion: options.spawnKeepAwakeAssertion ?? defaultTestAssertion,
@@ -566,6 +567,8 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       tcpPort: options.tcpPort,
       log,
       liveActivities: liveActivityRelay,
+      home: paths.home,
+      env: () => env,
     });
     server = rpcServer;
     serverRef = rpcServer;

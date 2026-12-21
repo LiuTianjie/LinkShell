@@ -38,16 +38,30 @@ typedef enum LsChromaMode {
 
 /* Compact binary reliable input event kinds */
 typedef enum LsInputKind {
-  LS_INPUT_MOUSE_DOWN  = 1,
-  LS_INPUT_MOUSE_UP    = 2,
-  LS_INPUT_SCROLL      = 3,
-  LS_INPUT_KEY_PRESS   = 4,
-  LS_INPUT_KEY_DOWN    = 5,
-  LS_INPUT_KEY_UP      = 6,
-  LS_INPUT_TEXT        = 7,
-  LS_INPUT_RELEASE_ALL = 8,
-  LS_INPUT_JSON_COMPAT = 9
+  LS_INPUT_MOUSE_DOWN    = 1,
+  LS_INPUT_MOUSE_UP      = 2,
+  LS_INPUT_SCROLL        = 3,
+  LS_INPUT_KEY_PRESS     = 4,
+  LS_INPUT_KEY_DOWN      = 5,
+  LS_INPUT_KEY_UP        = 6,
+  LS_INPUT_TEXT          = 7,
+  LS_INPUT_RELEASE_ALL   = 8,
+  LS_INPUT_JSON_COMPAT   = 9,
+  /* Payload: 1-byte reason (LS_LIVE_BARGE_IN_*); bypasses generation filtering for instant stop. */
+  LS_INPUT_LIVE_BARGE_IN = 10
 } LsInputKind;
+
+/* Payload reason byte for LS_INPUT_LIVE_BARGE_IN (kind=10, 2 semantic bytes: [kind][reason]) */
+#define LS_LIVE_BARGE_IN_TOUCH_OR_MOUSE 0u
+#define LS_LIVE_BARGE_IN_KEYBOARD       1u
+#define LS_LIVE_BARGE_IN_EMERGENCY_STOP 2u
+#define LS_LIVE_BARGE_IN_SPEECH_END     3u
+
+/* PKT_AUDIO logical stream channels carried in the u8 channel (`is_mic`) parameter */
+#define LS_AUDIO_CH_DESKTOP     0u
+#define LS_AUDIO_CH_VIRTUAL_MIC 1u
+#define LS_AUDIO_CH_LIVE_AI     2u
+#define LS_AUDIO_CH_LIVE_MIC    3u
 
 /* Mouse button bitmasks */
 #define LS_BTN_LEFT   (1u << 0)
@@ -188,6 +202,7 @@ typedef struct LsTransportCallbacks {
       size_t len,
       void *user_data);
   void (*on_cursor_event)(uint32_t seq, uint16_t x_u16, uint16_t y_u16, uint8_t flags, void *user_data);
+  /* `is_mic` carries the 4-channel stream id (LS_AUDIO_CH_DESKTOP=0, VIRTUAL_MIC=1, LIVE_AI=2, LIVE_MIC=3). */
   void (*on_audio_packet)(uint8_t is_mic, const uint8_t *data, size_t len, void *user_data);
   void (*on_control_message)(const uint8_t *data, size_t len, void *user_data);
   /* Optional trickle callback emitted when async STUN reflexive or TURN relayed candidates arrive.
@@ -289,7 +304,8 @@ int32_t ls_transport_send_cursor(
     uint16_t y_u16,
     uint8_t flags);
 
-/* Bidirectional: binary screen audio (is_mic=0) or virtual mic (is_mic=1) packet. */
+/* Bidirectional: binary audio packet on stream channel (`is_mic`: LS_AUDIO_CH_DESKTOP=0,
+ * LS_AUDIO_CH_VIRTUAL_MIC=1, LS_AUDIO_CH_LIVE_AI=2, LS_AUDIO_CH_LIVE_MIC=3). */
 int32_t ls_transport_send_audio(
     LsTransport *handle,
     uint8_t is_mic,

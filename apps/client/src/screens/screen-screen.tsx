@@ -5,7 +5,7 @@ import { router, Stack, useIsFocused, useNavigation, type NativeStackNavigationP
 import { useHeaderHeight, type ParamListBase } from "expo-router/react-navigation";
 import { StatusBar } from "expo-status-bar";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { BackHandler, Platform, ScrollView, View } from "react-native";
+import { Alert, BackHandler, Platform, ScrollView, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dimensions";
 import { useKeyboardState, useReanimatedKeyboardAnimation } from "react-native-keyboard-controller";
@@ -15,9 +15,12 @@ import { clearOrientationRequest, LayoutProbe, requestLandscape } from "../../mo
 import { useLayoutGeometry } from "@/lib/use-layout-geometry";
 import { safeContentInsets } from "@/lib/adaptive-insets";
 import { Button } from "@/components/button";
+import { hasHostFeature, isLiveSessionActive } from "@linkshell/client-core";
 import { HeaderActions } from "@/components/header-actions";
 import { Icon } from "@/components/icon";
-import { useConnection, useConnectionStatus } from "@/lib/client";
+import { LiveHud, shouldShowLiveEntry } from "@/components/live-hud";
+import { useActions, useClient, useConnection, useConnectionStatus } from "@/lib/client";
+import { useDiveAccess } from "@/lib/dive-access";
 import { SCREEN_IDLE, useScreenSession, type ScreenPageMessage, type ScreenPresentation, type ScreenViewport } from "@/lib/screen-session";
 import { formatScreenConnectionPath } from "@/lib/screen-playback";
 import { haptics } from "@/lib/haptics";
@@ -51,7 +54,13 @@ export function screenGestureEnabled(params: { fullscreen: boolean; pictureReady
  */
 export function ScreenScreen() {
   const { computer, link } = useConnection();
+  const actions = useActions();
   const linkStatus = useConnectionStatus();
+  const machine = useClient((state) => state.machine);
+  const live = useClient((state) => state.live);
+  const liveSupported = hasHostFeature(machine, "live");
+  const liveActive = isLiveSessionActive(live);
+  const diveAccess = useDiveAccess();
   const {
     viewer,
     failure,
@@ -63,8 +72,6 @@ export function ScreenScreen() {
     videoPath,
     audio,
     audioAvailable,
-    micEnabled,
-    micAvailable,
     match,
     canMatch,
     attach,
@@ -74,10 +81,18 @@ export function ScreenScreen() {
     focus,
     selectDisplay,
     toggleAudio,
-    toggleMic,
+    liveVoiceMode,
+    liveTalking,
+    setLiveVoiceMode,
+    setLiveTalking,
+    triggerLiveBargeIn,
+    triggerLiveSpeechEnd,
     retry,
     cancel,
   } = useScreenSession();
+  const showLiveEntry = shouldShowLiveEntry({ supported: liveSupported, hasViewer: Boolean(viewer), failed: Boolean(failure) });
+  const liveStartingRef = useRef(false);
+  const lastLiveErrorKeyRef = useRef<string | null>(null);
   const owner = useRef({}).current;
   const focusGeneration = useRef(0);
   const routeActive = useRef(false);
@@ -126,6 +141,79 @@ export function ScreenScreen() {
     else void clearOrientationRequest().catch(() => {});
   }, [inject, owner]);
 
+  const toggleLive = useCallback(() => {
+    haptics.medium();
+    if (liveActive) {
+      liveStartingRef.current = false;
+      triggerLiveBargeIn();
+      setLiveTalking(false);
+      void actions.liveStop().catch(() => {});
+    } else {
+      if (diveAccess.status === "pro_required") {
+        Alert.alert(
+          "Pro 会员专属功能",
+          "LinkShell Dive 面向 LinkShell Pro 会员开放（需填写您自己的 Gemini API Key）。请在电脑端管理会员后使用。",
+        );
+        return;
+      }
+      if (diveAccess.status === "sign_in_required") {
+        Alert.alert("请先登录账号", "使用 LinkShell Dive 需要登录 LinkShell Pro 会员账号。", [
+          { text: "取消", style: "cancel" },
+          { text: "去登录", onPress: () => router.push("/account") },
+        ]);
+        return;
+      }
+      const activeProfile =
+        live.profiles.find((p) => p.id === (live.defaultProfileId ?? live.profiles[0]?.id)) ?? live.profiles[0];
+      if (activeProfile && !activeProfile.configured) {
+        Alert.alert(
+          "需要填写 Gemini API Key",
+          "LinkShell Dive 由您自己的 Gemini API Key 驱动，密钥仅保存在您的 Mac 钥匙串中。",
+          [
+            { text: "取消", style: "cancel" },
+            { text: "前往 Dive 设置", onPress: () => router.push("/dive-settings") },
+          ],
+        );
+        return;
+      }
+      if (liveStartingRef.current) return;
+      liveStartingRef.current = true;
+      void actions
+        .liveStart({
+          ...(display !== null ? { display: String(display) } : {}),
+          mode: "copilot",
+          voiceEnabled: true,
+          voiceMode: liveVoiceMode,
+          nativeAudioChannel: playback === "native",
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/api\s*key|live\.secret\.set|未配置.*(?:密钥|key)/i.test(msg)) {
+            Alert.alert(
+              "需要填写 Gemini API Key",
+              "请先在 Dive 设置中填入您自己的 Gemini API Key（保存在您的电脑钥匙串中）。",
+              [
+                { text: "取消", style: "cancel" },
+                { text: "前往 Dive 设置", onPress: () => router.push("/dive-settings") },
+              ],
+            );
+          } else {
+            Alert.alert("Dive 启动失败", msg);
+          }
+        })
+        .finally(() => {
+          liveStartingRef.current = false;
+        });
+    }
+  }, [liveActive, live.profiles, live.defaultProfileId, diveAccess.status, triggerLiveBargeIn, setLiveTalking, actions, display, liveVoiceMode, playback]);
+
+  useEffect(() => {
+    inject(
+      owner,
+      `window.linkshellLiveState && window.linkshellLiveState(${JSON.stringify({ supported: showLiveEntry, active: liveActive })}); true;`,
+    );
+  }, [inject, owner, showLiveEntry, liveActive]);
+
   // Keep fullscreen UI and orientation lock synchronized when the screen blurs/focuses.
   useEffect(() => {
     if (!focused) {
@@ -137,6 +225,26 @@ export function ScreenScreen() {
       void clearOrientationRequest().catch(() => {});
     }
   }, [focused]);
+
+  // Sync any already-running Dive session and Dive Memory state on host when opening or reconnecting.
+  useEffect(() => {
+    if (!focused || !liveSupported || linkStatus !== "online") return;
+    void actions.liveCapabilities().catch(() => {});
+  }, [focused, liveSupported, linkStatus, actions]);
+
+  useEffect(() => {
+    if (!liveActive || !liveSupported || linkStatus !== "online" || live.memory) return;
+    void actions.liveMemoryGet().catch(() => {});
+  }, [liveActive, liveSupported, linkStatus, live.memory, actions]);
+
+  // Surface mid-session Dive errors instead of silently dismissing the HUD.
+  useEffect(() => {
+    if (live.state !== "error" || !live.error) return;
+    const key = `${live.liveId ?? ""}:${live.error}`;
+    if (lastLiveErrorKeyRef.current === key) return;
+    lastLiveErrorKeyRef.current = key;
+    Alert.alert("Dive 已断开", live.error);
+  }, [live.state, live.error, live.liveId]);
 
   // A screen that failed has only the header to leave by.
   useEffect(() => {
@@ -184,15 +292,18 @@ export function ScreenScreen() {
         // which a phone leaves standing when it takes the keyboard away.
         keyboard: keyboardOpen,
         shortcuts,
+        liveSupported: showLiveEntry,
+        liveActive,
         divisions: layout?.divisions ?? [],
         // The keyboard covers the bottom edge while it is up.
         insets: { top: fullscreen ? insets.top : topInset, right: insets.right, bottom: keyboardOpen ? 0 : insets.bottom, left: insets.left },
       }),
-    [fullscreen, landscape, window.fontScale, topInset, keyboardOpen, shortcuts, layout?.divisions, insets.top, insets.right, insets.bottom, insets.left, relayOnly, playback, mode, canMatch, match],
+    [fullscreen, landscape, window.fontScale, topInset, keyboardOpen, shortcuts, showLiveEntry, liveActive, layout?.divisions, insets.top, insets.right, insets.bottom, insets.left, relayOnly, playback, mode, canMatch, match],
   );
   const onMessage = useCallback(
     (message: ScreenPageMessage, generation: number) => {
       if (message.type === "fullscreen") present(message.on === true);
+      else if (message.type === "liveToggle") toggleLive();
       else if (message.type === "haptic") (message.kind === "medium" ? haptics.medium : haptics.light)();
       else if (message.type === "keyboard") {
         focus(owner);
@@ -228,7 +339,7 @@ export function ScreenScreen() {
         }
       } else if (message.type === "ready" && Platform.OS === "android") focus(owner);
     },
-    [present, focus, inject, owner, link],
+    [present, toggleLive, focus, inject, owner, link],
   );
 
   // The page ends above the keyboard, frame by frame, so its key bar sits on the keys.
@@ -332,28 +443,10 @@ export function ScreenScreen() {
           gestureEnabled: screenGestureEnabled({ fullscreen, pictureReady, mode }),
         }}
       />
-      {/* The header's buttons keep the header: they go with it. */}
-      {!fullscreen && viewer && (audioAvailable || micAvailable || viewer.displays.length > 1) ? (
+      {/* Dive and Mic now live inside the unified #bar toolbar (works in both portrait and fullscreen). */}
+      {!fullscreen && viewer && (audioAvailable || viewer.displays.length > 1) ? (
         <HeaderActions
           actions={[
-            ...(micAvailable
-              ? [
-                  {
-                    kind: "button" as const,
-                    key: "mic",
-                    icon: {
-                      sf: (micEnabled ? "mic.fill" : "mic.slash") as "mic.fill" | "mic.slash",
-                      md: (micEnabled ? "mic" : "mic_off") as "mic" | "mic_off",
-                    },
-                    label: micEnabled ? "关麦" : "麦克风",
-                    live: micEnabled,
-                    onPress: () => {
-                      haptics.selection();
-                      toggleMic();
-                    },
-                  },
-                ]
-              : []),
             ...(audioAvailable
               ? [
                   {
@@ -410,6 +503,51 @@ export function ScreenScreen() {
           </Text>
           {linkStatus === "locked" ? <Button title="输入访问密码" variant="tonal" size="small" onPress={() => router.push("/unlock")} /> : null}
         </ScrollView>
+      ) : null}
+      {liveActive && !failure ? (
+        <LiveHud
+          live={live}
+          voiceMode={liveVoiceMode}
+          talking={liveTalking}
+          fullscreen={fullscreen}
+          bottomInset={keyboardOpen ? 0 : insets.bottom}
+          leftInset={insets.left}
+          rightInset={insets.right}
+          onToggleVoiceMode={() => {
+            setLiveTalking(false);
+            setLiveVoiceMode(liveVoiceMode === "handsfree" ? "ptt" : "handsfree");
+          }}
+          onTalkStart={() => {
+            setLiveTalking(true);
+          }}
+          onTalkEnd={() => {
+            if (!liveTalking) return;
+            setLiveTalking(false);
+            if (playback === "native") {
+              triggerLiveSpeechEnd();
+            } else {
+              void actions.liveSpeechEnd().catch(() => {});
+            }
+          }}
+          onConfirm={(confirm, allow) => {
+            void actions.liveConfirm(confirm.actionId, allow, false, confirm.liveId).catch(() => {});
+          }}
+          onMemoryScan={(includeBookmarks) => {
+            void actions.liveMemoryScan({ includeBookmarks, background: true }).catch((err: unknown) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              Alert.alert("后台了解工作台失败", msg);
+            });
+          }}
+          onMemoryDismiss={() => {
+            void actions.liveMemorySet({ dismissed: true }).catch(() => {});
+          }}
+          onStop={() => {
+            liveStartingRef.current = false;
+            triggerLiveBargeIn();
+            setLiveTalking(false);
+            void actions.liveStop().catch(() => {});
+          }}
+        />
       ) : null}
     </View>
   );

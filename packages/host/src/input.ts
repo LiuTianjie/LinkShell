@@ -71,6 +71,8 @@ export interface HelperStatus {
   mic?: boolean;
   /** Whether the macOS virtual microphone HAL driver is currently loaded by CoreAudio. */
   micInstalled?: boolean;
+  /** Whether the helper supports LinkShell Live (perception tap, AX inspector, arbiter). */
+  live?: boolean;
 }
 
 /** A display as the app sees it. `screen` is its number in everything said to the app. */
@@ -425,6 +427,7 @@ function statusOf(message: Record<string, unknown>): HelperStatus {
     preview: message.preview === true,
     ...(message.mic === true ? { mic: true } : {}),
     ...(typeof message.micInstalled === "boolean" ? { micInstalled: message.micInstalled } : {}),
+    ...(message.live === true ? { live: true } : {}),
   };
 }
 
@@ -915,6 +918,24 @@ export class HelperApp {
     this.cancelConfigurations(id);
     if (!this.routes.delete(id)) return;
     if (this.socket && !this.socket.destroyed) this.socket.write(`${JSON.stringify({ t: "rtc.close", v: id })}\n`);
+  }
+
+  /** Opens a LinkShell Live session (control NDJSON here; binary media/AX on `params.socket`). */
+  async openLive(id: string, params: Record<string, unknown>, route: Route): Promise<void> {
+    this.routes.set(id, route);
+    await this.write({ t: "live.open", v: id, ...params });
+  }
+
+  /** Sends a Live control command (`live.mode`, `live.fence`, `live.ax`, `live.roi`, `live.exec`, `live.overlay`, `live.speech`). */
+  sendLive(id: string, message: Record<string, unknown>): void {
+    if (this.socket && !this.socket.destroyed && this.routes.has(id)) {
+      this.socket.write(`${JSON.stringify({ ...message, v: id })}\n`);
+    }
+  }
+
+  closeLive(id: string): void {
+    if (!this.routes.delete(id)) return;
+    if (this.socket && !this.socket.destroyed) this.socket.write(`${JSON.stringify({ t: "live.close", v: id })}\n`);
   }
 
   async join(id: string, screen: number, route: Route, watcher: (status: HelperStatus) => void): Promise<void> {

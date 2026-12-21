@@ -28,6 +28,8 @@ export const MIN_HOST_PROTOCOL: Record<keyof HostFeatureCapabilities, number> = 
   screenStructuredErrors: 5,
   // Added post-v5: only hosts explicitly advertising `capabilities.externalLockObservation: true` have it.
   externalLockObservation: Number.POSITIVE_INFINITY,
+  // Added post-v5: only hosts explicitly advertising `capabilities.live: true` have it.
+  live: Number.POSITIVE_INFINITY,
 };
 
 /**

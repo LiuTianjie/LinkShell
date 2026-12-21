@@ -536,10 +536,11 @@ function refreshMicUI() {
   const autoTile = $("micautoswitch");
   const installTile = $("micinstall");
   const micSupported = !!micStatus.supported;
+  const diveOwnsMic = typeof liveBarState === "object" && liveBarState && liveBarState.active === true;
   const activeVisual = nativePicture ? micNativeActive : micActive;
 
   if (barBtn) {
-    barBtn.classList.toggle("gone", !micSupported);
+    barBtn.classList.toggle("gone", !micSupported || diveOwnsMic);
     barBtn.classList.toggle("on", activeVisual);
     barBtn.setAttribute("aria-pressed", String(activeVisual));
     barBtn.setAttribute("aria-label", activeVisual ? copy.barMicOn : copy.barMicOff);

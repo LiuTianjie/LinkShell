@@ -27,6 +27,23 @@ import { applyTaskEvent, mergeTaskList, type TaskRecords } from "./tasks.js";
 import { reconnectOf } from "./errors.js";
 import { applyWorkflowEvent, mergeWorkflowList, type WorkflowRecords } from "./workflows.js";
 import {
+  applyOptimisticBargeIn,
+  emptyLiveState,
+  isLiveMemoryUnsupportedError,
+  reduceLiveAudioFlush,
+  reduceLiveCapabilities,
+  reduceLiveConfirmRequired,
+  reduceLiveMemory,
+  reduceLiveOverlay,
+  reduceLiveStarted,
+  reduceLiveState,
+  reduceLiveTranscript,
+  reduceLiveUsage,
+  resetLiveSession,
+  type LiveActions,
+  type LiveSessionState,
+} from "./live.js";
+import {
   addOptimisticMessage,
   applyEvents,
   emptyView,
@@ -89,6 +106,8 @@ export interface ClientState {
   promptProgress: Record<string, PromptProgress>;
   /** Each session's open side conversations, oldest first (`loadSides`, then kept live). */
   sides: Record<string, SideChat[]>;
+  /** LinkShell Live state (additive; populated when target host advertises `capabilities.live`). */
+  live: LiveSessionState;
 }
 
 export interface PromptProgress {
@@ -110,7 +129,7 @@ export function shownQueue(queue: QueuedMessage[] | undefined, queueing: QueueEn
   return [...held, ...queueing.filter((entry) => !known.has(entry.clientMessageId))];
 }
 
-export interface ClientActions {
+export interface ClientActions extends LiveActions {
   dismissNotice(sessionId: string, id: string): void;
   connect(): void;
   disconnect(): void;
@@ -698,6 +717,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
       queueing: {},
       promptProgress: {},
       sides: {},
+      live: emptyLiveState(),
 
       connect() {
         link.start();
@@ -1196,6 +1216,210 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         get().openSession(session.id);
         return session;
       },
+
+      async liveCapabilities() {
+        const result = await link.call("live.capabilities", {});
+        set((state) => ({ live: reduceLiveCapabilities(state.live, result) }));
+        if (result.supported) {
+          void get().liveMemoryGet().catch(() => undefined);
+        }
+        return result;
+      },
+
+      async liveStart(params = {}) {
+        const result = await link.call("live.start", params, 30_000);
+        set((state) => ({ live: reduceLiveStarted(state.live, result) }));
+        if (!get().live.memory) {
+          void get().liveMemoryGet().catch(() => undefined);
+        }
+        return result;
+      },
+
+      async liveStop(liveId) {
+        const targetId = liveId ?? get().live.liveId;
+        set((state) => ({ live: resetLiveSession(state.live) }));
+        if (!targetId) return;
+        await link.call("live.stop", { liveId: targetId });
+      },
+
+      async liveSetMode(mode, liveId) {
+        const targetId = liveId ?? get().live.liveId;
+        if (!targetId) throw RpcError.app("not_found", "当前没有运行中的 Live 会话");
+        const result = await link.call("live.mode", { liveId: targetId, mode });
+        set((state) => ({
+          live: state.live.liveId === targetId
+            ? { ...state.live, mode: result.mode, state: result.state }
+            : state.live,
+        }));
+        return result;
+      },
+
+      async liveSteer(text, liveId) {
+        const targetId = liveId ?? get().live.liveId;
+        if (!targetId) throw RpcError.app("not_found", "当前没有运行中的 Live 会话");
+        await link.call("live.steer", { liveId: targetId, text });
+      },
+
+      async liveBargeIn(reason, liveId) {
+        const targetId = liveId ?? get().live.liveId;
+        set((state) => ({ live: applyOptimisticBargeIn(state.live, reason) }));
+        if (!targetId) return get().live.epoch;
+        const result = await link.call("live.bargeIn", { liveId: targetId, reason });
+        set((state) => ({
+          live: state.live.liveId === targetId
+            ? { ...state.live, epoch: Math.max(state.live.epoch, result.epoch) }
+            : state.live,
+        }));
+        return result.epoch;
+      },
+
+      async liveSpeechEnd(liveId) {
+        const targetId = liveId ?? get().live.liveId;
+        if (!targetId) return;
+        await link.call("live.speechEnd", { liveId: targetId });
+      },
+
+      async liveConfirm(actionId, allow, rememberForSession, liveId) {
+        const targetId = liveId ?? get().live.liveId;
+        if (!targetId) throw RpcError.app("not_found", "当前没有运行中的 Live 会话");
+        set((state) => ({
+          live: state.live.pendingConfirm?.actionId === actionId
+            ? { ...state.live, pendingConfirm: undefined }
+            : state.live,
+        }));
+        await link.call("live.confirm", { liveId: targetId, actionId, allow, rememberForSession });
+      },
+
+      async liveGetProfiles() {
+        const result = await link.call("live.profiles.get", {});
+        set((state) => ({
+          live: { ...state.live, profiles: result.profiles, defaultProfileId: result.defaultProfileId },
+        }));
+        return result;
+      },
+
+      async liveSetProfile(profiles, defaultProfileId) {
+        await link.call("live.profiles.set", { profiles, defaultProfileId });
+        const refreshed = await link.call("live.profiles.get", {});
+        set((state) => ({
+          live: { ...state.live, profiles: refreshed.profiles, defaultProfileId: refreshed.defaultProfileId },
+        }));
+      },
+
+      async liveSetSecret(profileId, apiKey) {
+        const result = await link.call("live.secret.set", { profileId, apiKey });
+        const refreshed = await link.call("live.profiles.get", {}).catch(() => undefined);
+        set((state) => ({
+          live: refreshed
+            ? { ...state.live, profiles: refreshed.profiles, defaultProfileId: refreshed.defaultProfileId }
+            : {
+                ...state.live,
+                profiles: state.live.profiles.map((profile) =>
+                  profile.id === profileId
+                    ? { ...profile, configured: result.configured, hint: result.hint }
+                    : profile,
+                ),
+              },
+        }));
+        return { configured: result.configured, hint: result.hint };
+      },
+
+      async liveSendAudio(params) {
+        await link.call("live.audio", params);
+      },
+
+      async liveMemoryGet() {
+        try {
+          const result = await link.call("live.memory.get", {});
+          set((state) => ({ live: reduceLiveMemory(state.live, result) }));
+          return result;
+        } catch (error) {
+          if (isLiveMemoryUnsupportedError(error)) {
+            set((state) => ({ live: reduceLiveMemory(state.live, undefined) }));
+            return undefined;
+          }
+          throw error;
+        }
+      },
+
+      async liveMemoryScan(params = {}) {
+        const previous = get().live.memory;
+        if (previous) {
+          set((state) => ({
+            live: state.live.memory
+              ? {
+                  ...state.live,
+                  memory: {
+                    ...state.live.memory,
+                    needsPrompt: false,
+                    prompted: true,
+                    optedIn: true,
+                    includeBookmarks: params.includeBookmarks ?? state.live.memory.includeBookmarks,
+                    scanning: true,
+                    error: undefined,
+                  },
+                }
+              : state.live,
+          }));
+        }
+        try {
+          const timeoutMs = params.background === false ? 90_000 : 30_000;
+          const result = await link.call("live.memory.scan", params, timeoutMs);
+          set((state) => ({ live: reduceLiveMemory(state.live, result) }));
+          return result;
+        } catch (error) {
+          if (isLiveMemoryUnsupportedError(error)) {
+            set((state) => ({ live: reduceLiveMemory(state.live, undefined) }));
+            return undefined;
+          }
+          if (previous) {
+            set((state) => ({
+              live: {
+                ...state.live,
+                memory: {
+                  ...previous,
+                  scanning: false,
+                  error: describeError(error),
+                },
+              },
+            }));
+          }
+          throw error;
+        }
+      },
+
+      async liveMemorySet(params) {
+        const previous = get().live.memory;
+        if (params.dismissed && previous) {
+          set((state) => ({
+            live: state.live.memory
+              ? {
+                  ...state.live,
+                  memory: {
+                    ...state.live.memory,
+                    needsPrompt: false,
+                    prompted: true,
+                    error: undefined,
+                  },
+                }
+              : state.live,
+          }));
+        }
+        try {
+          const result = await link.call("live.memory.set", params);
+          set((state) => ({ live: reduceLiveMemory(state.live, result) }));
+          return result;
+        } catch (error) {
+          if (isLiveMemoryUnsupportedError(error)) {
+            set((state) => ({ live: reduceLiveMemory(state.live, undefined) }));
+            return undefined;
+          }
+          if (params.dismissed && previous) {
+            set((state) => ({ live: reduceLiveMemory(state.live, previous) }));
+          }
+          throw error;
+        }
+      },
     };
   });
 
@@ -1520,6 +1744,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
           queueing: {},
           promptProgress: {},
           sides: {},
+          live: emptyLiveState(),
         });
       } finally {
         suppressOutboxSave = false;
@@ -1529,7 +1754,16 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
     store.setState({
       status,
       statusDetail: detail || undefined,
-      ...(status !== "online" ? { sessionsSynced: false, notices: {}, interactions: {}, ready: {}, loadingEarlier: {} } : {}),
+      ...(status !== "online"
+        ? {
+            sessionsSynced: false,
+            notices: {},
+            interactions: {},
+            ready: {},
+            loadingEarlier: {},
+            live: resetLiveSession(store.getState().live),
+          }
+        : {}),
     });
   });
   link.on("agent.interaction", ({ agent, request }) => {
@@ -1560,6 +1794,13 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
   });
   link.on("session.removed", ({ sessionId }) => forget(sessionId));
   link.on("session.side", ({ sessionId, side, closed }) => (closed ? dropSide(sessionId, side.sideId) : putSide(sessionId, side)));
+  link.on("live.state", (event) => store.setState((state) => ({ live: reduceLiveState(state.live, event) })));
+  link.on("live.overlay", (event) => store.setState((state) => ({ live: reduceLiveOverlay(state.live, event) })));
+  link.on("live.transcript", (event) => store.setState((state) => ({ live: reduceLiveTranscript(state.live, event) })));
+  link.on("live.confirmRequired", (event) => store.setState((state) => ({ live: reduceLiveConfirmRequired(state.live, event) })));
+  link.on("live.usage", (event) => store.setState((state) => ({ live: reduceLiveUsage(state.live, event) })));
+  link.on("live.audioFlush", (event) => store.setState((state) => ({ live: reduceLiveAudioFlush(state.live, event) })));
+  link.on("live.memory", (event) => store.setState((state) => ({ live: reduceLiveMemory(state.live, event) })));
   // What the host sends next for this session starts after `startSeq`.
   link.on("session.window", ({ sessionId, startSeq }) => {
     if (!store.getState().open[sessionId]) return;

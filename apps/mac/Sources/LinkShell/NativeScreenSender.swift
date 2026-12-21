@@ -792,6 +792,32 @@ final class NativeScreenSender {
 
   let viewer: String
   var onClose: ((NativeScreenSender) -> Void)?
+  // LinkShell Live hooks (set while a `LiveSession` is attached).
+  var onCapturerChanged: (() -> Void)?
+  var onLiveTransportConnected: (() -> Void)?
+  private let liveHookLock = NSLock()
+  private var _onLiveBargeIn: ((NativeLiveBargeInReason) -> Void)?
+  private var _onLiveMicPacket: ((Data) -> Void)?
+  var onLiveBargeIn: ((NativeLiveBargeInReason) -> Void)? {
+    get { liveHookLock.lock(); defer { liveHookLock.unlock() }; return _onLiveBargeIn }
+    set { liveHookLock.lock(); _onLiveBargeIn = newValue; liveHookLock.unlock() }
+  }
+  var onLiveMicPacket: ((Data) -> Void)? {
+    get { liveHookLock.lock(); defer { liveHookLock.unlock() }; return _onLiveMicPacket }
+    set { liveHookLock.lock(); _onLiveMicPacket = newValue; liveHookLock.unlock() }
+  }
+  var activeCapturer: ScreenCapturer? { capturer }
+  var activeDisplayID: CGDirectDisplayID { display.id }
+
+  func sendLiveAiAudio(_ packet: Data) {
+    transport?.sendAudio(channel: NativeAudioChannel.liveAi, data: packet)
+  }
+
+  func sendLiveControl(_ message: [String: Any]) {
+    guard JSONSerialization.isValidJSONObject(message),
+          let data = try? JSONSerialization.data(withJSONObject: message) else { return }
+    transport?.sendControl(data)
+  }
 
   private static let inputQueueKey = DispatchSpecificKey<UInt8>()
 
@@ -1048,17 +1074,19 @@ final class NativeScreenSender {
         viewer: appliedConfiguration?.maxFps ?? initialMaxFps,
         display: displayRefreshRate(for: display)
       )
-      let chosenChroma = NativeChromaPolicy.initialChroma(
-        preference: initialChromaPref,
-        codec: chosenCodec,
-        localSupports444: local444,
-        peerSupports444: peer444,
-        width: pixels.width,
-        height: pixels.height,
-        fps: effectiveFps,
-        isLan: currentIsLan(),
-        bitrateBps: currentTargetBitrateBps()
-      )
+      let chosenChroma: NativeChromaMode = onCapturerChanged != nil
+        ? .yuv420
+        : NativeChromaPolicy.initialChroma(
+            preference: initialChromaPref,
+            codec: chosenCodec,
+            localSupports444: local444,
+            peerSupports444: peer444,
+            width: pixels.width,
+            height: pixels.height,
+            fps: effectiveFps,
+            isLan: currentIsLan(),
+            bitrateBps: currentTargetBitrateBps()
+          )
       link.log("native UDP answer accepted: codec=\(chosenCodec.label) chroma=\(chosenChroma.label) (pref=\(initialChromaPref) peer444=\(peer444)) ltr=\(peerLtr) target=\(pixels.width)x\(pixels.height)@\(effectiveFps)fps")
 
       encodeQueue.async { [weak self] in
@@ -1231,6 +1259,7 @@ final class NativeScreenSender {
 
     let cap = capturer
     capturer = nil
+    onCapturerChanged?()
     cap?.onDirtyFrame = nil
     cap?.onAudio = nil
     cap?.onStop = nil
@@ -1348,6 +1377,7 @@ final class NativeScreenSender {
           self.reportPathIfChanged(relayed: relayed)
           if !wasAlreadyConnected {
             self.capturer?.resendLatest()
+            self.onLiveTransportConnected?()
           }
           self.startCursorAndShapeTimers()
           self.startStatsTimer()
@@ -1390,7 +1420,11 @@ final class NativeScreenSender {
     }
 
     session.onPointerEvent = { [weak self] event in
-      self?.inputQueue.async { [weak self] in
+      guard let self else { return }
+      if event.buttonsMask != 0 {
+        self.onLiveBargeIn?(.touchOrMouse)
+      }
+      self.inputQueue.async { [weak self] in
         guard let self, !self.inputClosed, !self.inputGate.suspended else { return }
         if let expectedGen = self.inputGate.generation, Int(event.generation) != expectedGen {
           return
@@ -1404,7 +1438,19 @@ final class NativeScreenSender {
     }
 
     session.onInputEvent = { [weak self] event in
-      self?.inputQueue.async { [weak self] in
+      guard let self else { return }
+      // Handle `LIVE_BARGE_IN` (kind = 10) synchronously on the Rust I/O thread BEFORE `inputGate`
+      // or `expectedGen` filtering so remote emergency stop can never be blocked during reconfigure.
+      if event.kind == NativeCompactInput.liveBargeInKind {
+        if let reason = NativeCompactInput.unpackLiveBargeIn(event: event) {
+          self.onLiveBargeIn?(reason)
+        }
+        return
+      }
+      if let reason = Self.liveBargeInReason(forKind: event.kind) {
+        self.onLiveBargeIn?(reason)
+      }
+      self.inputQueue.async { [weak self] in
         guard let self, !self.inputClosed, !self.inputGate.suspended else { return }
         if let expectedGen = self.inputGate.generation, Int(event.generation) != expectedGen {
           return
@@ -1422,14 +1468,28 @@ final class NativeScreenSender {
       }
     }
 
-    session.onAudioPacket = { [weak self] isMic, data in
-      guard isMic, let self else { return }
+    session.onAudioChannelPacket = { [weak self] channel, data in
+      guard let self else { return }
       guard data.count >= ScreenAudioConstants.headerBytes,
             data.count <= ScreenAudioConstants.maxPacketBytes else { return }
+      if channel == NativeAudioChannel.liveMic {
+        self.onLiveMicPacket?(data)
+        return
+      }
+      guard channel == NativeAudioChannel.virtualMic else { return }
       self.micLock.lock()
       let receiver = self._micReceiverLocked
       self.micLock.unlock()
       receiver?.enqueue(data)
+    }
+  }
+
+  private static func liveBargeInReason(forKind kind: UInt8) -> NativeLiveBargeInReason? {
+    // Reliable pointer button/scroll kinds (1=down, 2=up, 3=scroll) vs keyboard/text (4..7).
+    switch kind {
+    case 1, 2, 3: return .touchOrMouse
+    case 4, 5, 6, 7: return .keyboard
+    default: return nil
     }
   }
 
@@ -1724,6 +1784,7 @@ final class NativeScreenSender {
         }
       }
       self.capturer = newCapturer
+      self.onCapturerChanged?()
       self.link.log("native UDP capturing display \(self.display.id) (\(self.display.pixelWidth)x\(self.display.pixelHeight)@\(displayHz)Hz) as \(pixels.width)x\(pixels.height)@\(effectiveFps)fps \(chosenCodec.label) \(chosenChroma.label)")
       newCapturer.start(
         display: self.display,
@@ -1896,19 +1957,24 @@ final class NativeScreenSender {
 
     // Resolve initial chroma once the real connected path (`LAN` vs `WAN`) is known — before
     // frame #1 creates a VideoToolbox session — so `auto` starts WAN in 4:2:0 and LAN in 4:4:4.
+    // While LinkShell Live shares SCStream IOSurfaces for JPEG/OCR taps, stay on rock-solid 4:2:0
+    // so Apple's `VCPRealtimeEncoder` never deadlocks on concurrent 4:4:4 BGRA XPC encodes.
     if !initialChromaResolvedForConnection {
       initialChromaResolvedForConnection = true
-      let resolvedInitial = NativeChromaPolicy.initialChroma(
-        preference: initialChromaPref,
-        codec: activeCodec,
-        localSupports444: encodeLocalSupports444 && !chroma444CaptureUnsupported,
-        peerSupports444: encodePeerSupports444,
-        width: width,
-        height: height,
-        fps: targetFps,
-        isLan: isLan,
-        bitrateBps: targetBps
-      )
+      let liveAttached = onCapturerChanged != nil
+      let resolvedInitial = liveAttached
+        ? .yuv420
+        : NativeChromaPolicy.initialChroma(
+            preference: initialChromaPref,
+            codec: activeCodec,
+            localSupports444: encodeLocalSupports444 && !chroma444CaptureUnsupported,
+            peerSupports444: encodePeerSupports444,
+            width: width,
+            height: height,
+            fps: targetFps,
+            isLan: isLan,
+            bitrateBps: targetBps
+          )
       if resolvedInitial != activeChroma {
         chromaPolicy.reset()
         requestChromaSwitch(to: resolvedInitial, captureGen: encodeCaptureGeneration, reason: "initial")
@@ -1945,7 +2011,7 @@ final class NativeScreenSender {
     // Smooth dynamic 4:4:4 <-> 4:2:0 adaptation when `chroma="auto"`.
     // Pass `fpsPolicy.ceilingFps` (NOT transiently throttled `targetFps`) so a brief 120 -> 60 fps
     // dip never tricks `chromaPolicy` into upgrading 1440p to 4:4:4 mid-recovery.
-    if pendingChromaSwitch == nil {
+    if pendingChromaSwitch == nil && onCapturerChanged == nil {
       let desiredChroma = chromaPolicy.evaluateDynamic(
         preference: initialChromaPref,
         codec: activeCodec,
@@ -1970,11 +2036,10 @@ final class NativeScreenSender {
       }
     }
 
-    // Guard against stale NV12 buffers still draining right after `setChroma444(true)` completed
-    // so a brand-new HEVC Main44410 compressor is never fed a pre-switch 4:2:0 frame.
+    // Never feed a non-32BGRA (e.g. stale `420v` NV12) buffer into an HEVC Main44410 compressor,
+    // which can wedge `VCPRealtimeEncoder` inside `VTEncoderXPCService`.
     let bufferPixelFormat = CVPixelBufferGetPixelFormatType(frame.pixelBuffer)
-    if activeChroma == .yuv444, bufferPixelFormat != kCVPixelFormatType_32BGRA,
-       now - lastChromaSwitchAt < 0.25 {
+    if activeChroma == .yuv444, bufferPixelFormat != kCVPixelFormatType_32BGRA {
       releaseAndDrain(generation: activeGateGen)
       return
     }
@@ -2186,7 +2251,9 @@ final class NativeScreenSender {
           let prev = self.activeChroma
           self.activeChroma = target
           self.lastChromaSwitchAt = CACurrentMediaTime()
+          let oldCompressor = self.compressor
           self.compressor = nil
+          oldCompressor?.finish()
           self.lastKeyBudgetBytes = 0
           self.resetEmittedFrameRef()
           self.clearLtrTokens()

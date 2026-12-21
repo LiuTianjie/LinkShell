@@ -73,6 +73,21 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
 
   let viewer: String
   var onClose: ((ScreenSession) -> Void)?
+  // LinkShell Live hooks (WebRTC fallback parity).
+  var onCapturerChanged: (() -> Void)?
+  private let liveHookLock = NSLock()
+  private var _onLiveBargeIn: ((NativeLiveBargeInReason) -> Void)?
+  private var _onLiveMicPacket: ((Data) -> Void)?
+  var onLiveBargeIn: ((NativeLiveBargeInReason) -> Void)? {
+    get { liveHookLock.lock(); defer { liveHookLock.unlock() }; return _onLiveBargeIn }
+    set { liveHookLock.lock(); _onLiveBargeIn = newValue; liveHookLock.unlock() }
+  }
+  var onLiveMicPacket: ((Data) -> Void)? {
+    get { liveHookLock.lock(); defer { liveHookLock.unlock() }; return _onLiveMicPacket }
+    set { liveHookLock.lock(); _onLiveMicPacket = newValue; liveHookLock.unlock() }
+  }
+  var activeCapturer: ScreenCapturer? { capturer }
+  var activeDisplayID: CGDirectDisplayID { display.id }
 
   private static let inputQueueKey = DispatchSpecificKey<UInt8>()
 
@@ -419,6 +434,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
 
     let capturer = ScreenCapturer(delegate: source)
     self.capturer = capturer
+    onCapturerChanged?()
     captureStarting = true
     captureReady = false
 
@@ -700,6 +716,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     captureStarting = false
     let previous = capturer
     capturer = nil
+    onCapturerChanged?()
     previous?.onStop = nil
     previous?.onPicture = nil
     previous?.onAudio = nil
@@ -766,6 +783,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     awake = Awake()
     let capturer = ScreenCapturer(delegate: source)
     self.capturer = capturer
+    onCapturerChanged?()
     captureStarting = true
     let generation = captureGeneration
     if options.clock, let screen = display.screen {
@@ -1154,7 +1172,10 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       guard buffer.isBinary,
             buffer.data.count >= ScreenAudioConstants.headerBytes,
             buffer.data.count <= ScreenAudioConstants.maxPacketBytes else { return }
-      // Route incoming 50 Hz mic packets directly into `ScreenMicReceiver`'s dedicated queue off main.
+      // Route incoming 50 Hz mic packets directly into `ScreenMicReceiver` and tap Live mic uplink.
+      if let liveMic = onLiveMicPacket {
+        liveMic(buffer.data)
+      }
       audioSendLock.lock()
       let receiver = _micReceiverLocked
       audioSendLock.unlock()
@@ -1166,6 +1187,11 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     }
     guard label == "input" || label == "pointer" else { return }
     let event = buffer.isBinary ? nil : InputEvent(json: buffer.data)
+    if let event, event.kind == "down" || event.kind == "up" || event.kind == "scroll" {
+      onLiveBargeIn?(.touchOrMouse)
+    } else if let event, event.kind == "key" || event.kind == "keydown" || event.kind == "text" {
+      onLiveBargeIn?(.keyboard)
+    }
     inputQueue.async {
       guard !self.inputClosed else { return }
       self.recordHeard(label)

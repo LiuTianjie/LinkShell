@@ -16,6 +16,33 @@ pub const PKT_AUDIO: u8 = 0x08;
 pub const PKT_CONTROL: u8 = 0x09;
 pub const PKT_KEEPALIVE: u8 = 0x0A;
 
+/// `PKT_AUDIO` logical stream channels (byte 0 of audio plaintext).
+pub const AUDIO_CH_DESKTOP: u8 = 0;
+pub const AUDIO_CH_VIRTUAL_MIC: u8 = 1;
+pub const AUDIO_CH_LIVE_AI: u8 = 2;
+pub const AUDIO_CH_LIVE_MIC: u8 = 3;
+pub const AUDIO_CHANNEL_COUNT: usize = 4;
+
+#[inline]
+pub const fn audio_channel_index(channel: u8) -> usize {
+    (channel & 3) as usize
+}
+
+#[inline]
+pub const fn is_live_audio_channel(channel: u8) -> bool {
+    channel == AUDIO_CH_LIVE_AI || channel == AUDIO_CH_LIVE_MIC
+}
+
+/// Compact reliable input kind for instant LinkShell Live preemption / emergency stop.
+/// Compact input kinds 1..=9 are encoded in platform codecs (Swift/Kotlin/C header `LsInputKind`);
+/// kind 10 carries a 1-byte `LIVE_BARGE_IN_*` reason payload (`[kind=10][reason]`) and bypasses
+/// generation gating in `InputReceiverGate` so emergency stops are never dropped mid-reconfigure.
+pub const INPUT_KIND_LIVE_BARGE_IN: u8 = 10;
+pub const LIVE_BARGE_IN_TOUCH_OR_MOUSE: u8 = 0;
+pub const LIVE_BARGE_IN_KEYBOARD: u8 = 1;
+pub const LIVE_BARGE_IN_EMERGENCY_STOP: u8 = 2;
+pub const LIVE_BARGE_IN_SPEECH_END: u8 = 3;
+
 pub const FRAME_FLAG_KEY: u8 = 1 << 0;
 pub const FRAME_FLAG_LTR_REFRESH: u8 = 1 << 1;
 pub const FRAME_FLAG_LTR_MARK: u8 = 1 << 2;
@@ -1345,6 +1372,10 @@ impl InputReceiverGate {
         !self.generation_enforced || gen == self.active_generation
     }
 
+    fn accepts_event(&self, ev: &ReliableInputEvent) -> bool {
+        ev.kind == INPUT_KIND_LIVE_BARGE_IN || self.accepts_generation(ev.generation)
+    }
+
     pub fn ingest(
         &mut self,
         bundle: DecodedInputBundle,
@@ -1364,12 +1395,12 @@ impl InputReceiverGate {
             }
             if ev.seq == self.highest_reliable_seq + 1 {
                 self.highest_reliable_seq = ev.seq;
-                if self.accepts_generation(ev.generation) {
+                if self.accepts_event(&ev) {
                     out_reliable.push(ev);
                 }
                 while let Some(next) = self.pending_ooo.remove(&(self.highest_reliable_seq + 1)) {
                     self.highest_reliable_seq = next.seq;
-                    if self.accepts_generation(next.generation) {
+                    if self.accepts_event(&next) {
                         out_reliable.push(next);
                     }
                 }
@@ -1380,14 +1411,14 @@ impl InputReceiverGate {
                     if let Some((&lowest_seq, _)) = self.pending_ooo.iter().next() {
                         if let Some(first) = self.pending_ooo.remove(&lowest_seq) {
                             self.highest_reliable_seq = first.seq;
-                            if self.accepts_generation(first.generation) {
+                            if self.accepts_event(&first) {
                                 out_reliable.push(first);
                             }
                             while let Some(next) =
                                 self.pending_ooo.remove(&(self.highest_reliable_seq + 1))
                             {
                                 self.highest_reliable_seq = next.seq;
-                                if self.accepts_generation(next.generation) {
+                                if self.accepts_event(&next) {
                                     out_reliable.push(next);
                                 }
                             }
@@ -1396,7 +1427,7 @@ impl InputReceiverGate {
                 }
                 if ev.seq == self.highest_reliable_seq + 1 {
                     self.highest_reliable_seq = ev.seq;
-                    if self.accepts_generation(ev.generation) {
+                    if self.accepts_event(&ev) {
                         out_reliable.push(ev);
                     }
                 } else if ev.seq > self.highest_reliable_seq + 1 && self.pending_ooo.len() < 32 {
@@ -2532,5 +2563,30 @@ mod tests {
         assert!(parsed_answer
             .endpoints
             .contains(&"turn:198.51.100.20:49160".to_string()));
+    }
+
+    #[test]
+    fn live_barge_in_bypasses_stale_input_generation_while_normal_events_drop() {
+        let mut tx = InputSenderQueue::default();
+        let mut rx = InputReceiverGate::default();
+        rx.set_generation(9, true);
+
+        // Stale-generation key event must be suppressed, whereas LIVE_BARGE_IN (kind 10)
+        // with emergency_stop reason must still be delivered unconditionally.
+        tx.push_reliable(4, 5, b"KeyX".to_vec());
+        tx.push_reliable(4, INPUT_KIND_LIVE_BARGE_IN, vec![LIVE_BARGE_IN_EMERGENCY_STOP]);
+        tx.push_reliable(9, 5, b"KeyY".to_vec());
+
+        let mut wire = Vec::new();
+        assert!(tx.build_bundle(10_000, &mut wire));
+        let parsed = decode_input_bundle(&wire).unwrap();
+        let (_ptr, rel, ack_rel, _ack_ptr) = rx.ingest(parsed);
+
+        assert_eq!(ack_rel, 3);
+        assert_eq!(rel.len(), 2);
+        assert_eq!(rel[0].kind, INPUT_KIND_LIVE_BARGE_IN);
+        assert_eq!(rel[0].payload, vec![LIVE_BARGE_IN_EMERGENCY_STOP]);
+        assert_eq!(rel[1].kind, 5);
+        assert_eq!(rel[1].payload, b"KeyY");
     }
 }

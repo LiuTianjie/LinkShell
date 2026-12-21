@@ -15,6 +15,13 @@ public class LinkScreenModule: Module {
       Prop("micTalking", false) { (view: LinkScreenView, value: Bool) in view.setMicTalking(value) }
       Prop("micAutoSwitch", true) { (view: LinkScreenView, value: Bool) in view.setMicAutoSwitch(value) }
       Prop("micInstallToken", 0) { (view: LinkScreenView, value: Int) in view.setMicInstallToken(value) }
+      Prop("liveVoice", false) { (view: LinkScreenView, value: Bool) in view.setLiveVoice(value) }
+      Prop("liveMode", "tutor") { (view: LinkScreenView, value: String) in view.setLiveMode(value) }
+      Prop("liveVoiceMode", "handsfree") { (view: LinkScreenView, value: String) in view.setLiveVoiceMode(value) }
+      Prop("liveTalking", false) { (view: LinkScreenView, value: Bool) in view.setLiveTalking(value) }
+      Prop("liveBargeInToken", 0) { (view: LinkScreenView, value: Int) in view.setLiveBargeInToken(value) }
+      Prop("liveSpeechEndToken", 0) { (view: LinkScreenView, value: Int) in view.setLiveSpeechEndToken(value) }
+      Prop("liveOverlayEpoch", 0) { (view: LinkScreenView, value: Int) in view.setLiveOverlayEpoch(value) }
     }
   }
 }
@@ -27,7 +34,16 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
 
   let onState = EventDispatcher()
   private var renderer: ScreenMetalView?
+  private var liveOverlayView: LiveOverlayView?
   private var connection: ScreenConnection?
+  private var liveVoice = false
+  private var liveMode = "tutor"
+  private var liveVoiceMode = "handsfree"
+  private var liveTalking = false
+  private var liveBargeInToken = 0
+  private var liveSpeechEndToken = 0
+  private var liveOverlayEpoch = 0
+  private var lastLayoutBoundsSize: CGSize = .zero
   private var url = ""
   private var maxFps = 120
   private var active = true
@@ -177,7 +193,10 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
       scrollRemainderX = 0
       scrollRemainderY = 0
       if let point = remotePoint(for: gesture.location(in: self)) {
-        connection?.hardwareInput(["t": "move", "x": point.x, "y": point.y], replaceable: false)
+        if liveVoice && liveMode == "copilot" {
+      connection?.sendLiveBargeIn(reason: LiveBargeInReason.touchOrMouse.rawValue)
+    }
+    connection?.hardwareInput(["t": "move", "x": point.x, "y": point.y], replaceable: false)
       }
       if !webInputActive { syncHardwareKeyboardFocus() }
     case .changed:
@@ -212,6 +231,9 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     if !modifiers.isEmpty {
       downPayload["m"] = modifiers
       upPayload["m"] = modifiers
+    }
+    if liveVoice && liveMode == "copilot" {
+      connection?.sendLiveBargeIn(reason: LiveBargeInReason.touchOrMouse.rawValue)
     }
     connection?.hardwareInput(["t": "move", "x": point.x, "y": point.y], replaceable: false)
     connection?.hardwareInput(downPayload, replaceable: false)
@@ -313,6 +335,64 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     guard micTalking != value else { return }
     micTalking = value
     syncMicToConnection()
+  }
+
+  func setLiveVoice(_ value: Bool) {
+    guard liveVoice != value else { return }
+    liveVoice = value
+    if !value {
+      liveOverlayView?.reset()
+    }
+    syncLiveVoiceToConnection()
+  }
+
+  func setLiveMode(_ value: String) {
+    let normalized = value == "copilot" ? "copilot" : "tutor"
+    liveMode = normalized
+  }
+
+  func setLiveVoiceMode(_ value: String) {
+    let normalized = value == "ptt" ? "ptt" : "handsfree"
+    guard liveVoiceMode != normalized else { return }
+    liveVoiceMode = normalized
+    syncLiveVoiceToConnection()
+  }
+
+  func setLiveTalking(_ value: Bool) {
+    guard liveTalking != value else { return }
+    liveTalking = value
+    syncLiveVoiceToConnection()
+  }
+
+  func setLiveBargeInToken(_ value: Int) {
+    guard value != liveBargeInToken else { return }
+    liveBargeInToken = value
+    if value > 0 {
+      triggerInstantLiveBargeIn(reason: LiveBargeInReason.emergencyStop.rawValue)
+    }
+  }
+
+  func setLiveSpeechEndToken(_ value: Int) {
+    guard value != liveSpeechEndToken else { return }
+    liveSpeechEndToken = value
+    if value > 0 {
+      connection?.sendLiveBargeIn(reason: LiveBargeInReason.speechEnd.rawValue)
+    }
+  }
+
+  func setLiveOverlayEpoch(_ value: Int) {
+    guard value != liveOverlayEpoch else { return }
+    liveOverlayEpoch = value
+    liveOverlayView?.setMinimumEpoch(value)
+  }
+
+  private func syncLiveVoiceToConnection() {
+    connection?.setLiveVoice(enabled: liveVoice, mode: liveVoiceMode, talking: liveTalking)
+  }
+
+  private func triggerInstantLiveBargeIn(reason: UInt8) {
+    liveOverlayView?.optimisticDim()
+    connection?.sendLiveBargeIn(reason: reason)
   }
 
   func setMicAutoSwitch(_ value: Bool) {
@@ -517,9 +597,24 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
 
   override func layoutSubviews() {
     super.layoutSubviews()
+    if lastLayoutBoundsSize != .zero && lastLayoutBoundsSize != bounds.size {
+      let flipped = (lastLayoutBoundsSize.width > lastLayoutBoundsSize.height) != (bounds.width > bounds.height)
+      if flipped {
+        pictureRect = nil
+        renderer?.externalContentRect = nil
+        liveOverlayView?.setVideoRect(nil)
+      }
+    }
+    lastLayoutBoundsSize = bounds.size
     if let renderer {
       renderer.frame = bounds
       sendSubviewToBack(renderer)
+    }
+    if let liveOverlayView {
+      liveOverlayView.frame = bounds
+      if let renderer {
+        insertSubview(liveOverlayView, aboveSubview: renderer)
+      }
     }
     attachControls()
   }
@@ -563,6 +658,12 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     renderer.externalContentRect = pictureRect
     renderer.showsPointer = false
     insertSubview(renderer, at: 0)
+    let overlay = liveOverlayView ?? LiveOverlayView(frame: bounds)
+    overlay.frame = bounds
+    overlay.setVideoRect(pictureRect)
+    overlay.setMinimumEpoch(liveOverlayEpoch)
+    self.liveOverlayView = overlay
+    insertSubview(overlay, aboveSubview: renderer)
     let initialRate = receiverRate
     connectedRate = initialRate
     capabilitiesReceived = false
@@ -667,6 +768,36 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
         if self.active { self.onState(["state": "failed", "message": message]) }
       }
     }
+    connection.onLiveOverlayMessage = { [weak self, weak connection] message in
+      DispatchQueue.main.async {
+        guard let self, let connection, self.connection === connection else { return }
+        self.liveOverlayView?.applyOverlayMessage(message)
+      }
+    }
+    connection.onLiveAudioFlush = { [weak self, weak connection] _ in
+      DispatchQueue.main.async {
+        guard let self, let connection, self.connection === connection else { return }
+        // Audio flush only cuts AI speech (already handled in ScreenConnection); preserve active sketches.
+      }
+    }
+    connection.onLiveVoiceMessage = { [weak self, weak connection] message in
+      DispatchQueue.main.async {
+        guard let self, let connection, self.connection === connection else { return }
+        if let active = message["active"] as? Bool {
+          self.liveVoice = active
+          if !active {
+            self.liveTalking = false
+            self.liveOverlayView?.reset()
+          }
+        }
+        // Never overwrite `self.liveVoiceMode` from Mac's default `"handsfree"` hint: React Native
+        // owns the user's explicit PTT vs handsfree choice.
+        self.syncLiveVoiceToConnection()
+      }
+    }
+    if liveVoice {
+      syncLiveVoiceToConnection()
+    }
     connection.onMessage = { [weak self, weak connection] message in
       DispatchQueue.main.async {
         guard let self, let connection, self.connection === connection else { return }
@@ -742,6 +873,7 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     audioAvailable = false; micAvailable = false; micStatus = nil; lastEmittedMicLevel = nil; nativePath = nil; nativeRelayed = nil; lastPictureSize = nil
     pendingMessages.removeAll(); pendingCursorMessage = nil; pendingMicOffSync = false; latestStats = nil
     renderer?.stop(); renderer?.removeFromSuperview(); renderer = nil
+    liveOverlayView?.reset(); liveOverlayView?.removeFromSuperview(); liveOverlayView = nil
   }
 
   /// Claims UIKit first responder without conforming to `UIKeyInput`/`UITextInput`, so hardware
@@ -810,6 +942,9 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
       super.pressesBegan(presses, with: event)
       return
     }
+    if liveVoice && liveMode == "copilot" && !presses.isEmpty {
+      connection?.sendLiveBargeIn(reason: LiveBargeInReason.keyboard.rawValue)
+    }
     var unhandled = Set<UIPress>()
     for press in presses {
       guard let key = press.key else {
@@ -855,6 +990,9 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
   }
 
   private func handleHardwarePressEnd(_ presses: Set<UIPress>, with event: UIPressesEvent?, cancelled: Bool) {
+    if liveVoice && liveMode == "copilot" && !presses.isEmpty {
+      connection?.sendLiveBargeIn(reason: LiveBargeInReason.keyboard.rawValue)
+    }
     var unhandled = Set<UIPress>()
     for press in presses {
       guard let key = press.key else {
@@ -915,10 +1053,18 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
             [x, y, width, height].allSatisfy({ $0.isFinite && abs($0) < 100_000 }), width > 0, height > 0 else { return }
       pictureRect = CGRect(x: x, y: y, width: width, height: height)
       renderer?.externalContentRect = pictureRect
+      liveOverlayView?.setVideoRect(pictureRect)
     case "input":
       guard acceptsInput, let input = message["message"] as? [String: Any],
             let kind = input["t"] as? String,
             ["move", "scroll", "down", "up", "key", "text", "keydown", "keyup", "prompt"].contains(kind) else { return }
+      if liveVoice && liveMode == "copilot" {
+        if kind == "down" {
+          connection?.sendLiveBargeIn(reason: LiveBargeInReason.touchOrMouse.rawValue)
+        } else if kind == "keydown" || kind == "key" || kind == "text" {
+          connection?.sendLiveBargeIn(reason: LiveBargeInReason.keyboard.rawValue)
+        }
+      }
       connection?.input(input, replaceable: message["replaceable"] as? Bool == true && ["move", "scroll"].contains(kind))
     case "hardwareKeys":
       hardwareKeysReported = true

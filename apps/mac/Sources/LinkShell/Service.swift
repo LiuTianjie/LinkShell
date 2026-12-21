@@ -18,6 +18,7 @@ final class Service {
   private var controls: [String: Control] = [:]
   private var session: ScreenSession?
   private var nativeSession: NativeScreenSender?
+  private var liveSession: LiveSession?
   private var mediaLab: (id: String, run: MediaLab)?
   private var streams: [String: StreamSession] = [:]
   private var previews: [String: ComputerPreview] = [:]
@@ -41,6 +42,8 @@ final class Service {
       // so held keys/buttons and ScreenMatch/SCStream resources are always torn down cleanly.
       for control in controls.values { control.releaseAll() }
       controls.removeAll()
+      liveSession?.close(emitClosed: false, reason: "host_eof")
+      liveSession = nil
       session?.onClose = nil
       session?.close(drainInput: true)
       session = nil
@@ -78,6 +81,7 @@ final class Service {
     status["audio"] = true
     status["mic"] = true
     status["micInstalled"] = VirtualMicManager.shared.isDriverLoaded()
+    status["live"] = true
     // Input may name physical keys held and let go, and the middle button (`Control.physical`).
     status["keys"] = true
     if options.clock { status["clock"] = ClockStrip.timing }
@@ -204,6 +208,22 @@ final class Service {
     case "close":
       controls.removeValue(forKey: id)?.releaseAll()
       ScreenPrivacy.shared.viewerDisconnected(remainingViewers: activeViewers)
+    case "live.open":
+      liveSession?.close(emitClosed: true, reason: "replaced")
+      let activeDisplay: Display? = (nativeSession?.activeDisplayID ?? session?.activeDisplayID)
+        .flatMap { activeID in Display.all.first(where: { $0.id == activeID }) }
+      let opened = LiveSession(id: id, command: command, link: link, defaultDisplay: activeDisplay)
+      liveSession = opened
+      opened.start(nativeSender: nativeSession, webRTCSession: session)
+    case "live.close":
+      if liveSession?.id == id {
+        liveSession?.close(emitClosed: true, reason: "closed")
+        liveSession = nil
+      }
+    case let t where t.hasPrefix("live."):
+      if liveSession?.id == id {
+        liveSession?.handle(command)
+      }
     case "rtc.open":
       // One viewer of the video track at a time: the latest wins.
       // Clear `onClose` on replaced sessions so switching/fallback doesn't trip `viewerDisconnected(0)`.
@@ -216,9 +236,12 @@ final class Service {
       opened.onClose = { [weak self] ended in
         guard let self, self.session === ended else { return }
         self.session = nil
+        self.liveSession?.attachWebRTCSession(nil)
         ScreenPrivacy.shared.viewerDisconnected(remainingViewers: self.activeViewers)
       }
       session = opened
+      liveSession?.attachNativeSender(nil)
+      liveSession?.attachWebRTCSession(opened)
       opened.start()
     case "native.open":
       session?.onClose = nil
@@ -230,9 +253,12 @@ final class Service {
       opened.onClose = { [weak self] ended in
         guard let self, self.nativeSession === ended else { return }
         self.nativeSession = nil
+        self.liveSession?.attachNativeSender(nil)
         ScreenPrivacy.shared.viewerDisconnected(remainingViewers: self.activeViewers)
       }
       nativeSession = opened
+      liveSession?.attachWebRTCSession(nil)
+      liveSession?.attachNativeSender(opened)
       opened.start()
     case "native.answer":
       if let answer = command["answer"] as? String { watchedNative(by: id)?.acceptAnswer(answer) }
@@ -256,6 +282,7 @@ final class Service {
       if let current = watchedNative(by: id) {
         current.onClose = nil
         nativeSession = nil
+        liveSession?.attachNativeSender(nil)
         current.close()
       }
       ScreenPrivacy.shared.viewerDisconnected(remainingViewers: activeViewers)
@@ -285,6 +312,7 @@ final class Service {
       if let current = watched(by: id) {
         current.onClose = nil
         session = nil
+        liveSession?.attachWebRTCSession(nil)
         current.close()
       }
       ScreenPrivacy.shared.viewerDisconnected(remainingViewers: activeViewers)

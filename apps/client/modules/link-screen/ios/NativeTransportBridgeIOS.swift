@@ -81,7 +81,7 @@ final class NativeTransportSessionIOS {
     var onStateChanged: ((NativeTransportState, UInt32, Bool) -> Void)?
     var onVideoFrame: ((NativeFrameMeta, Data) -> Void)?
     var onCursorEvent: ((UInt32, Double, Double, UInt8) -> Void)?
-    var onAudioPacket: ((Bool, Data) -> Void)?
+    var onAudioPacket: ((UInt8, Data) -> Void)?
     var onControlMessage: ((Data) -> Void)?
     var onLocalCandidate: ((String) -> Void)?
     var bufferedCandidates: [String] = []
@@ -99,7 +99,7 @@ final class NativeTransportSessionIOS {
     get { box.lock.withLock { box.onCursorEvent } }
     set { box.lock.withLock { box.onCursorEvent = newValue } }
   }
-  var onAudioPacket: ((Bool, Data) -> Void)? {
+  var onAudioPacket: ((UInt8, Data) -> Void)? {
     get { box.lock.withLock { box.onAudioPacket } }
     set { box.lock.withLock { box.onAudioPacket = newValue } }
   }
@@ -173,11 +173,11 @@ final class NativeTransportSessionIOS {
       let handler = b.lock.withLock { b.closed ? nil : b.onCursorEvent }
       handler?(seq, NativeCompactInput.decodeNormalized(x), NativeCompactInput.decodeNormalized(y), flags)
     }
-    cbs.on_audio_packet = { isMic, dataPtr, len, ctx in
+    cbs.on_audio_packet = { channel, dataPtr, len, ctx in
       guard let ctx, let dataPtr, len > 0 else { return }
       let b = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
       let handler = b.lock.withLock { b.closed ? nil : b.onAudioPacket }
-      handler?(isMic != 0, Data(bytes: dataPtr, count: len))
+      handler?(channel, Data(bytes: dataPtr, count: len))
     }
     cbs.on_control_message = { dataPtr, len, ctx in
       guard let ctx, let dataPtr, len > 0 else { return }
@@ -351,13 +351,17 @@ final class NativeTransportSessionIOS {
     }
   }
 
-  func sendAudio(isMic: Bool, data: Data) {
+  func sendAudio(channel: UInt8, data: Data) {
     lock.lock(); defer { lock.unlock() }
     guard let handle, !data.isEmpty else { return }
     data.withUnsafeBytes { raw in
       guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-      _ = ls_transport_send_audio(handle, isMic ? 1 : 0, base, data.count)
+      _ = ls_transport_send_audio(handle, channel, base, data.count)
     }
+  }
+
+  func sendAudio(isMic: Bool, data: Data) {
+    sendAudio(channel: isMic ? LiveAudioChannel.virtualMic.rawValue : LiveAudioChannel.desktop.rawValue, data: data)
   }
 
   func sendControl(_ data: Data) {

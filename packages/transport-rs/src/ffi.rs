@@ -191,9 +191,9 @@ impl EngineCallbacks for FfiCallbacks {
         }
     }
 
-    fn on_audio_packet(&self, is_mic: bool, data: &[u8]) {
+    fn on_audio_packet(&self, channel: u8, data: &[u8]) {
         if let Some(f) = self.raw.on_audio_packet {
-            f(is_mic as u8, data.as_ptr(), data.len(), self.user_data as *mut c_void);
+            f(channel, data.as_ptr(), data.len(), self.user_data as *mut c_void);
         }
     }
 
@@ -678,6 +678,7 @@ pub unsafe extern "C" fn ls_transport_send_cursor(
     .unwrap_or(-99)
 }
 
+/// `is_mic` carries the 4-channel `stream_channel` (`0=desktop`, `1=virtual_mic`, `2=live_ai`, `3=live_mic`).
 #[no_mangle]
 pub unsafe extern "C" fn ls_transport_send_audio(
     handle: *mut LsTransport,
@@ -829,6 +830,14 @@ mod tests {
         connected: AtomicBool,
         frames: AtomicUsize,
         pointers: AtomicUsize,
+        audio_channels: std::sync::Mutex<Vec<u8>>,
+    }
+
+    extern "C" fn on_audio(channel: u8, _data: *const u8, len: usize, user: *mut c_void) {
+        if len > 0 {
+            let ctx = unsafe { &*(user as *const FfiCtx) };
+            ctx.audio_channels.lock().unwrap().push(channel);
+        }
     }
 
     extern "C" fn on_state(state: u32, _rtt: u32, _lan: u8, user: *mut c_void) {
@@ -908,11 +917,13 @@ mod tests {
                 connected: AtomicBool::new(false),
                 frames: AtomicUsize::new(0),
                 pointers: AtomicUsize::new(0),
+                audio_channels: std::sync::Mutex::new(Vec::new()),
             });
             let r_ctx = Box::new(FfiCtx {
                 connected: AtomicBool::new(false),
                 frames: AtomicUsize::new(0),
                 pointers: AtomicUsize::new(0),
+                audio_channels: std::sync::Mutex::new(Vec::new()),
             });
             let cbs = LsTransportCallbacks {
                 on_state_changed: Some(on_state),
@@ -921,7 +932,7 @@ mod tests {
                 on_pointer_event: Some(on_ptr),
                 on_input_event: None,
                 on_cursor_event: None,
-                on_audio_packet: None,
+                on_audio_packet: Some(on_audio),
                 on_control_message: None,
                 on_local_candidate: None,
             };
@@ -1004,14 +1015,26 @@ mod tests {
                 ls_transport_send_pointer(receiver, 1, 1000, 2000, 0, 0, 0, 0, 1),
                 0
             );
+            // Verify 4-channel audio preserves exact u8 channel (0, 2 downlink; 1, 3 uplink) across C ABI.
+            let audio_pkt = [0x42u8; 64];
+            assert_eq!(ls_transport_send_audio(sender, 0, audio_pkt.as_ptr(), audio_pkt.len()), 0);
+            assert_eq!(ls_transport_send_audio(sender, 2, audio_pkt.as_ptr(), audio_pkt.len()), 0);
+            assert_eq!(ls_transport_send_audio(receiver, 1, audio_pkt.as_ptr(), audio_pkt.len()), 0);
+            assert_eq!(ls_transport_send_audio(receiver, 3, audio_pkt.as_ptr(), audio_pkt.len()), 0);
 
             let wait = Instant::now();
             while r_ctx.frames.load(Ordering::SeqCst) == 0
                 || s_ctx.pointers.load(Ordering::SeqCst) == 0
+                || r_ctx.audio_channels.lock().unwrap().len() < 2
+                || s_ctx.audio_channels.lock().unwrap().len() < 2
             {
                 assert!(wait.elapsed() < Duration::from_secs(2));
                 std::thread::sleep(Duration::from_millis(3));
             }
+            let r_chs = r_ctx.audio_channels.lock().unwrap().clone();
+            let s_chs = s_ctx.audio_channels.lock().unwrap().clone();
+            assert!(r_chs.contains(&0) && r_chs.contains(&2), "expected channels 0 & 2, got {r_chs:?}");
+            assert!(s_chs.contains(&1) && s_chs.contains(&3), "expected channels 1 & 3, got {s_chs:?}");
 
             let mut stats = std::mem::zeroed::<LsTransportStats>();
             assert_eq!(ls_transport_get_stats(sender, &mut stats), 0);

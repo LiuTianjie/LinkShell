@@ -39,6 +39,7 @@ internal class ScreenMicCapturerAndroid(
   private val onLevel: (Double) -> Unit,
   private val onPermissionDenied: () -> Unit,
   private val onCaptureError: () -> Unit = {},
+  private val isAiSpeaking: () -> Boolean = { false },
 ) {
   companion object {
     private const val SAMPLE_RATE = ScreenAudioSpec.SAMPLE_RATE
@@ -381,7 +382,14 @@ internal class ScreenMicCapturerAndroid(
       }
 
       opusEncoder = createOpusEncoder()
-      if (opusEncoder == null) opusFailed = true
+      if (opusEncoder == null) {
+        opusFailed = true
+      } else {
+        // Pre-warm MediaCodec Opus encoder with 2 silent 20 ms frames so first spoken word has zero lookahead stall.
+        val silence = ByteArray(FRAME_BYTES)
+        encodeOpusFrame(opusEncoder, silence, 0L)
+        encodeOpusFrame(opusEncoder, silence, 20L)
+      }
 
       val started = runCatching {
         created.startRecording()
@@ -393,11 +401,13 @@ internal class ScreenMicCapturerAndroid(
       }
 
       val pcmBytes = ByteArray(FRAME_BYTES)
+      val preRoll = ArrayDeque<ByteArray>(6)
+      var wasSending = false
       var vadHangoverUntil = 0L
       var lastLevelAt = 0L
       var consecutiveEmptyOpus = 0
       var consecutiveReadErrors = 0
-      var opusInputPtsMs = 0L
+      var opusInputPtsMs = 40L
       // Preserve monotonic `seq` and `timestampMs` across capture restarts so the receiver never
       // drops a subsequent utterance as a late duplicate.
       if (seq > 0 || timestampMs > 0L) {
@@ -440,10 +450,11 @@ internal class ScreenMicCapturerAndroid(
         val rms = computePcm16Rms(pcmBytes)
         val now = SystemClock.elapsedRealtime()
         val bypassVad = !handsfree
+        val effectiveThreshold = if (isAiSpeaking()) 0.018 else VAD_THRESHOLD
         val shouldSend = if (bypassVad) {
           true
         } else {
-          if (rms >= VAD_THRESHOLD) vadHangoverUntil = now + VAD_HANGOVER_MS
+          if (rms >= effectiveThreshold) vadHangoverUntil = now + VAD_HANGOVER_MS
           now <= vadHangoverUntil
         }
 
@@ -451,23 +462,55 @@ internal class ScreenMicCapturerAndroid(
           lastLevelAt = now
           onLevel(if (shouldSend) min(1.0, rms * 8.0) else 0.0)
         }
-        if (!shouldSend) continue
+        if (!shouldSend) {
+          wasSending = false
+          if (preRoll.size >= 6) preRoll.removeFirst()
+          preRoll.addLast(pcmBytes.copyOf())
+          continue
+        }
 
-        var sentOpus = false
-        if (!opusFailed && opusEncoder != null) {
-          val ptsMs = opusInputPtsMs
-          opusInputPtsMs += 20L
-          when (val encoded = encodeOpusFrame(opusEncoder, pcmBytes, ptsMs)) {
-            is OpusEncodeResult.Packets -> {
-              consecutiveEmptyOpus = 0
-              for (frame in encoded.frames) {
-                emitPacket(ScreenAudioSpec.CODEC_OPUS_MONO, frame)
+        val pendingFrames = if (!wasSending && preRoll.isNotEmpty()) {
+          val list = ArrayList<ByteArray>(preRoll.size + 1)
+          while (preRoll.isNotEmpty()) list.add(preRoll.removeFirst())
+          list.add(pcmBytes)
+          list
+        } else {
+          listOf(pcmBytes)
+        }
+        wasSending = true
+
+        for (framePcm in pendingFrames) {
+          var sentOpus = false
+          if (!opusFailed && opusEncoder != null) {
+            val ptsMs = opusInputPtsMs
+            opusInputPtsMs += 20L
+            when (val encoded = encodeOpusFrame(opusEncoder, framePcm, ptsMs)) {
+              is OpusEncodeResult.Packets -> {
+                consecutiveEmptyOpus = 0
+                for (frame in encoded.frames) {
+                  emitPacket(ScreenAudioSpec.CODEC_OPUS_MONO, frame)
+                }
+                sentOpus = true
               }
-              sentOpus = true
-            }
-            OpusEncodeResult.Priming -> {
-              consecutiveEmptyOpus += 1
-              if (consecutiveEmptyOpus > MAX_CONSECUTIVE_EMPTY_OPUS_OUTPUTS) {
+              OpusEncodeResult.Priming -> {
+                consecutiveEmptyOpus += 1
+                if (consecutiveEmptyOpus > MAX_CONSECUTIVE_EMPTY_OPUS_OUTPUTS) {
+                  runCatching { opusEncoder?.stop() }
+                  runCatching { opusEncoder?.release() }
+                  opusEncoder = null
+                  if (opusRecreations < MAX_OPUS_RECREATIONS) {
+                    opusRecreations += 1
+                    consecutiveEmptyOpus = 0
+                    opusEncoder = createOpusEncoder()
+                    if (opusEncoder == null) opusFailed = true
+                  } else {
+                    opusFailed = true
+                  }
+                } else {
+                  sentOpus = true
+                }
+              }
+              OpusEncodeResult.Failed -> {
                 runCatching { opusEncoder?.stop() }
                 runCatching { opusEncoder?.release() }
                 opusEncoder = null
@@ -479,28 +522,12 @@ internal class ScreenMicCapturerAndroid(
                 } else {
                   opusFailed = true
                 }
-              } else {
-                // Initial MediaCodec lookahead / CODEC_CONFIG priming produces no audio payload yet.
-                sentOpus = true
-              }
-            }
-            OpusEncodeResult.Failed -> {
-              runCatching { opusEncoder?.stop() }
-              runCatching { opusEncoder?.release() }
-              opusEncoder = null
-              if (opusRecreations < MAX_OPUS_RECREATIONS) {
-                opusRecreations += 1
-                consecutiveEmptyOpus = 0
-                opusEncoder = createOpusEncoder()
-                if (opusEncoder == null) opusFailed = true
-              } else {
-                opusFailed = true
               }
             }
           }
-        }
-        if (!sentOpus) {
-          emitPacket(ScreenAudioSpec.CODEC_PCM16_MONO, pcmBytes.copyOf())
+          if (!sentOpus) {
+            emitPacket(ScreenAudioSpec.CODEC_PCM16_MONO, framePcm.copyOf())
+          }
         }
       }
     } catch (_: Throwable) {

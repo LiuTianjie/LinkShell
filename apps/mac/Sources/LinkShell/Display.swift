@@ -80,10 +80,14 @@ struct Display {
     CGGetActiveDisplayList(count, &ids, &count)
     // A display made to match a viewer's resolution (`ScreenMatch`) stands in for the one that
     // mirrors it: the list, and every `screen` number, stays what it was before the viewer came.
+    // Live virtual workspaces (`0x48xx`) always sort after physical displays so screen 0 stays stable.
     var seen = Set<CGDirectDisplayID>()
-    return ids.prefix(Int(count)).compactMap { id -> CGDirectDisplayID? in
+    let resolved = ids.prefix(Int(count)).compactMap { id -> CGDirectDisplayID? in
       ScreenMatch.isMatch(id) ? ScreenMatch.watched(by: id) : id
-    }.filter { seen.insert($0).inserted }.map(Display.init(id:))
+    }.filter { seen.insert($0).inserted }
+    let physical = resolved.filter { !FusionProtocol.isLiveVirtualDisplay($0) }
+    let liveVirtual = resolved.filter { FusionProtocol.isLiveVirtualDisplay($0) }
+    return (physical + liveVirtual).map(Display.init(id:))
   }
 
   static func at(_ screen: Int) -> Display? {
@@ -213,7 +217,7 @@ struct Display {
       ScreenInfoCache.shared.refreshOnMain()
     }
     return all.enumerated().map { screen, display in
-      [
+      var entry: [String: Any] = [
         "screen": screen,
         "id": Int(display.id),
         "name": ScreenInfoCache.shared.lookup(display.id)?.name ?? "",
@@ -222,6 +226,11 @@ struct Display {
         "scale": display.scale,
         "main": display.id == main,
       ]
+      if FusionProtocol.isLiveVirtualDisplay(display.id) {
+        entry["virtual"] = true
+        entry["kind"] = "live"
+      }
+      return entry
     }
   }
 }
