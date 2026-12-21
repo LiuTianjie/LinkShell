@@ -3,6 +3,7 @@ import CoreFoundation
 import Foundation
 import LinkShellScreen
 import QuartzCore
+import VideoToolbox
 import WebRTC
 
 /// Structured failure emitted by the native macOS screen receiver (S2).
