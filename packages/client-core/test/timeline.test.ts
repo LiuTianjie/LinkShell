@@ -550,7 +550,7 @@ describe("Codex automation & heartbeat message formatting", () => {
     });
   });
 
-  it("anchors hydrated failed outbox and pending drafts at the bottom across history replay and startWindow", () => {
+  it("keeps failed sends between older replayed history and later successful turns without a retry", () => {
     seq = 0;
     // Hydrated failed outbox messages arrive before any server history.
     let view = markMessageFailed(addOptimisticMessage(emptyView("s"), "draft-1", [text("first failed")], 500), "draft-1");
@@ -564,21 +564,25 @@ describe("Codex automation & heartbeat message formatting", () => {
     ];
     view = applyEvents(view, history);
 
-    // Server items MUST precede both failed outbox drafts; drafts stay anchored at the bottom.
+    // This history predates both local attempts.
     expect(view.items.map((item) => item.id)).toEqual(["u1", "a1", "local-draft-1", "local-draft-2"]);
     expect(view.turnBreaks).toEqual(["a1"]);
 
-    // Confirming the second draft moves it ahead of the still-failed first draft.
+    // The second draft is confirmed in place; its reply follows, without moving the first failure.
     view = applyEvent(view, ev({ sessionUpdate: "user_message_chunk", messageId: "local-draft-2", content: text("second failed") }, 700));
-    expect(view.items.map((item) => item.id)).toEqual(["u1", "a1", "local-draft-2", "local-draft-1"]);
-    expect(view.index).toEqual({ u1: 0, a1: 1, "local-draft-2": 2, "local-draft-1": 3 });
+    view = applyEvent(view, ev({ sessionUpdate: "agent_message_chunk", messageId: "answer-2", content: text("Reply to second") }, 710));
+    expect(view.items.map((item) => item.id)).toEqual(["u1", "a1", "local-draft-1", "local-draft-2", "answer-2"]);
+    expect(view.index).toEqual({ u1: 0, a1: 1, "local-draft-1": 2, "local-draft-2": 3, "answer-2": 4 });
+    expect(view.items[2]).toMatchObject({ failed: true, ts: 500 });
 
-    // Replacement window keeps unsent draft and anchors new server items above it too.
+    // A replacement window contains newer history; the older failure stays above it.
     const windowed = startWindow(view, 50);
     const replayed = applyEvents(windowed, [
       { sessionId: "s", seq: 51, ts: 800, update: { sessionUpdate: "agent_message_chunk", messageId: "a2", content: text("newer turn") } },
     ]);
-    expect(replayed.items.map((item) => item.id)).toEqual(["a2", "local-draft-1"]);
+    expect(replayed.items.map((item) => item.id)).toEqual(["local-draft-1", "a2"]);
+    const full = prependEvents(replayed, [{ sessionId: "s", seq: 50, ts: 400, update: { sessionUpdate: "agent_message_chunk", messageId: "older", content: text("Old reply") } }], 49);
+    expect(full.items.map(it => it.id)).toEqual(["older", "local-draft-1", "a2"]);
   });
 
   it("replays large event batches in linear time while keeping the input view immutable", () => {

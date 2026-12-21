@@ -50,6 +50,9 @@ function parseOutboxItems(raw: unknown): OutboxItem[] {
       sessionId,
       content: content as OutboxItem["content"],
       createdAt,
+      ...(typeof entry.localAfterId === "string" ? { localAfterId: entry.localAfterId } : {}),
+      ...(typeof entry.localAfterSeq === "number" && Number.isSafeInteger(entry.localAfterSeq) && entry.localAfterSeq >= 0
+        ? { localAfterSeq: entry.localAfterSeq } : {}),
     });
   }
   return items;
