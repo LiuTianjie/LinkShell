@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -162,7 +162,8 @@ try {
   const sdk = await import(pathToFileURL(hostRequire.resolve('@anthropic-ai/claude-agent-sdk')).href);
   assert.equal(typeof sdk.forkSession, 'function');
   assert.equal(typeof sdk.renameSession, 'function');
-  const adapterPath = hostRequire.resolve('@agentclientprotocol/claude-agent-acp/dist/index.js');
+  const adapterManifest = hostRequire.resolve('@agentclientprotocol/claude-agent-acp/package.json');
+  const adapterPath = hostRequire.resolve(join(dirname(adapterManifest), hostRequire(adapterManifest).bin['claude-agent-acp']));
   for (const owner of [hostRequire, createRequire(adapterPath)]) {
     const sdkRequire = createRequire(owner.resolve('@anthropic-ai/claude-agent-sdk'));
     assert.throws(() => sdkRequire.resolve('@anthropic-ai/claude-agent-sdk-win32-x64/claude.exe'), { code: 'MODULE_NOT_FOUND' });
