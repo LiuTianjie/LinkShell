@@ -299,8 +299,20 @@ try {
       const file = join(target, entry); await cp(join(appRoot, 'test/fixtures', fixture), join(dirname(file), fixture));
       await writeFile(file, (await readFile(file, 'utf8')).replace(/^(#![^\n]*\n)?/, prefix => prefix + `import './${fixture}';\n`));
     }
+    // Observe ownership bookkeeping in the disposable copy; keep every production predicate intact.
+    const daemon = join(target, 'runtime/cli/dist/cli/src/utils/daemon.js');
+    let code = await readFile(daemon, 'utf8');
+    const trace = `import {appendFileSync as appendDiag} from 'node:fs'; const qaTrace=(kind, data)=>{try{appendDiag(${JSON.stringify(join(work,'owner-diag.jsonl'))},JSON.stringify({kind,...data})+'\\n')}catch{}};\n`;
+    for (const [needle, replace] of [
+      ['export function savePid(service, pid) {', 'export function savePid(service, pid) { qaTrace("save",{service,pid});'],
+      ['export function removePid(service) {', 'export function removePid(service) { qaTrace("remove",{service,stack:new Error().stack.split("\\n").slice(2,6).map(x=>x.replace(/.*at /,"at ").replace(/file:.+?\\/(?:dist|src)\\//,".../"))});'],
+      ['if (!isProcessAlive(pid)) {','if (!isProcessAlive(pid)) { qaTrace("not-alive",{pid});'],
+      ['if (!verifyDaemonIdentity(service, pid)) {','if (!verifyDaemonIdentity(service, pid)) { const line=readProcessCommandLine(pid);qaTrace("no-identity",{pid,commandKnown:!!line,chars:line?.length,flag:line?.includes("--_foreground-host"),hasEntry:!!line?.includes(readSavedHostEntry(pid))});'],
+      ['if (statSync(file).mtimeMs < Date.now() - uptime() * 1000 - 60_000) {','if (statSync(file).mtimeMs < Date.now() - uptime() * 1000 - 60_000) { qaTrace("predates-boot",{pid,mtime:statSync(file).mtimeMs,now:Date.now(),uptime:uptime()});'],
+    ]) { assert.ok(code.includes(needle), `Missing diagnostic point ${needle}`); code=code.replace(needle,replace); }
+    await writeFile(daemon,trace+code);
     await cli('start');
-    const status = await until('bundled Host running with published owner', async () => { const value = await cli('snapshot'); const pid = await readFile(join(home, 'host.pid'), 'utf8').catch(() => 'missing'); const saved = JSON.parse(await readFile(join(home, 'host-launch.json'), 'utf8').catch(() => '{}')); log(JSON.stringify({snapshot:value.status,owner:value.hostOwner==='none'?'none':value.hostOwner==='external'?'external':'bundle',pid,launchPID:saved.pid,hasBundle:!!saved.appBundle})); return value.status === 'running' && value.hostOwner !== 'none' && value; });
+    const status = await until('bundled Host running with published owner', async () => { const value = await cli('snapshot'); const pid = await readFile(join(home, 'host.pid'), 'utf8').catch(() => 'missing'); const saved = JSON.parse(await readFile(join(home, 'host-launch.json'), 'utf8').catch(() => '{}')); if (pid==='missing' && value.status==='running') throw Object.assign(new Error('Running RPC but PID file missing'),{}); return value.status === 'running' && value.hostOwner !== 'none' && value; }, 30_000);
     assert.equal(status.home, home); assert.equal(await physical(status.hostOwner), await physical(target));
     hostPID = Number((await readFile(join(home, 'host.pid'), 'utf8')).trim());
     const child = spawn(join(target, 'LinkShell.exe'), ['--home', home], { env, cwd: user, stdio: 'ignore' }); child.on('error', error => log(safeError(error)));
@@ -405,6 +417,7 @@ try {
   });
   result.status = 'passed';
 } catch (error) {
+  for (const ev of await readEvents('owner-diag.jsonl')) log(JSON.stringify(ev));
   result.status = 'failed'; result.error = safeError(error); process.exitCode = 1; log(result.error);
   if (connection) {
     await screenshot('failure').catch(() => {});
