@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -70,26 +70,32 @@ async function windowSmoke() {
       look();
     })`;
     let calls = 0;
-    const evaluate = (source, ms = 50_000) => new Promise((resolve, reject) => {
+    const request = (method, params, ms = 50_000) => new Promise((resolve, reject) => {
       const id = ++calls;
       const timer = setTimeout(() => reject(new Error('The page did not answer')), ms);
       socket.onmessage = ({ data }) => {
         const message = JSON.parse(data);
         if (message.id !== id) return;
         clearTimeout(timer);
-        if (message.result?.exceptionDetails) reject(new Error(message.result.exceptionDetails.exception?.description ?? 'evaluation failed'));
-        else resolve(message.result?.result?.value);
+        if (message.error) reject(new Error(`${method}: ${message.error.message}`));
+        else resolve(message.result);
       };
-      socket.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression: source, awaitPromise: true, returnByValue: true } }));
+      socket.send(JSON.stringify({ id, method, params }));
     });
+    const evaluate = async (source) => {
+      const response = await request('Runtime.evaluate', { expression: source, awaitPromise: true, returnByValue: true });
+      if (response.exceptionDetails) throw new Error(response.exceptionDetails.exception?.description ?? 'evaluation failed');
+      return response.result.value;
+    };
     const answer = await evaluate(expression);
-    // For a person to look at (CI uploads them): the whole desktop, so the caption buttons show too.
+    // Capture the actual workspace, not a runner's first-login or firewall prompt covering it.
     const shots = process.env.LINKSHELL_SMOKE_SHOTS;
     if (shots) {
       const shot = async (name) => {
         await new Promise(resolve => setTimeout(resolve, 2000));
-        const file = join(resolve(shots), name).replace(/'/g, "''");
-        await run('powershell.exe', ['-NoProfile', '-Command', `Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $p = New-Object System.Drawing.Bitmap $b.Width, $b.Height; $g = [System.Drawing.Graphics]::FromImage($p); $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); New-Item -ItemType Directory -Force -Path (Split-Path '${file}') | Out-Null; $p.Save('${file}')`], { windowsHide: true });
+        const { data } = await request('Page.captureScreenshot', { format: 'png', fromSurface: true });
+        mkdirSync(resolve(shots), { recursive: true });
+        writeFileSync(join(resolve(shots), name), Buffer.from(data, 'base64'));
       };
       await shot('window-dark.png');
       await evaluate("window.linkshellDesktop.postMessage({ action: 'appearance', value: 'light' }), true");
