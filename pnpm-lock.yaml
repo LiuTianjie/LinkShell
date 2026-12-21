@@ -244,8 +244,8 @@ importers:
         specifier: ^2.1.1
         version: 2.1.1
       katex:
-        specifier: ^0.19.1
-        version: 0.19.1
+        specifier: ^0.16.47
+        version: 0.16.47
       qr-scanner:
         specifier: 1.4.2
         version: 1.4.2
@@ -9548,7 +9548,8 @@ snapshots:
 
   commander@13.1.0: {}
 
-  commander@15.1.0: {}
+  commander@15.1.0:
+    optional: true
 
   commander@2.20.3: {}
 
@@ -10862,6 +10863,7 @@ snapshots:
   katex@0.19.1:
     dependencies:
       commander: 15.1.0
+    optional: true
 
   keyv@5.6.0:
     dependencies:

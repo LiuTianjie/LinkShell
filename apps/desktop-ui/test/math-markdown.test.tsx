@@ -1,3 +1,7 @@
+import { readFileSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
@@ -65,5 +69,51 @@ describe("MarkdownView lazy KaTeX rendering", () => {
     const blocks = markdownBlocks(md);
     expect(blocks).toHaveLength(3);
     expect(blocks[1]).toContain("a = 1\n\nb = 2");
+  });
+
+  it("matches rehype-katex HTML classes against the imported katex CSS so \\boxed{} stretches full width", async () => {
+    await loadMathPlugins();
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push({ unmount: () => root.unmount(), host });
+
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await act(async () => {
+      root.render(<MarkdownView text={"$$\n\\boxed{G(B, A) = -G(A, B)}\n$$"} />);
+    });
+
+    const fbox = host.querySelector(".katex-html .fbox");
+    expect(fbox).not.toBeNull();
+    const stretchyClass = Array.from(fbox!.classList).find(
+      (cls) => cls === "stretchy" || cls === "katex-stretchy",
+    );
+    expect(stretchyClass).toBeDefined();
+
+    const baseNode = host.querySelector(".katex-html .base, .katex-html .katex-base");
+    expect(baseNode).not.toBeNull();
+    const baseClass = baseNode!.classList.contains("katex-base") ? "katex-base" : "base";
+
+    // Ensure the katex CSS bundled by desktop-ui comes from the same katex version
+    // that rehype-katex uses to emit HTML, otherwise `.stretchy` vs `.katex-stretchy`
+    // mismatches collapse `\boxed{}` into a centered 0-width vertical line.
+    const here = dirname(fileURLToPath(import.meta.url));
+    const appRequire = createRequire(import.meta.url);
+    const appKatexPkg = JSON.parse(readFileSync(appRequire.resolve("katex/package.json"), "utf8")) as {
+      version: string;
+    };
+    const rehypeKatexRequire = createRequire(
+      realpathSync(resolve(here, "../node_modules/rehype-katex/package.json")),
+    );
+    const rehypeKatexPkg = JSON.parse(
+      readFileSync(rehypeKatexRequire.resolve("katex/package.json"), "utf8"),
+    ) as { version: string };
+    expect(appKatexPkg.version).toBe(rehypeKatexPkg.version);
+
+    const katexCss = readFileSync(appRequire.resolve("katex/dist/katex.min.css"), "utf8");
+    const stretchyRule = new RegExp(`\\.katex \\.${stretchyClass}\\{[^}]*width:100%`);
+    expect(katexCss).toMatch(stretchyRule);
+    expect(katexCss).toContain(`.katex .${baseClass}{`);
   });
 });
