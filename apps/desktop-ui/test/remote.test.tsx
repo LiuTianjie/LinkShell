@@ -1724,7 +1724,7 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
     expect(container.querySelector('[data-stage-engine="webrtc"]')).not.toBeNull();
   });
 
-  it("syncs initial boot displayFps and uncapped Retina auto width before screen.start without triggering startup screen.configure", async () => {
+  it("syncs initial boot displayFps and frame-rate-capped Retina auto width before screen.start without triggering startup screen.configure", async () => {
     const remoteMac = makeMockComputer(
       "wss://gateway.itool.tech#mac-startup-sync",
       "darwin",
@@ -1802,8 +1802,9 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
       const startMsg = postedMessages.find((m) => m.action === "screen" && m.type === "start");
       expect(startMsg).toBeDefined();
       expect(startMsg?.smooth).toBe(true);
-      // 1512px @ 2x = 3024px -> uncapped autoScreenWidth picks 3200; boot displayFps=60 clamps maxFps to 60 on frame 0.
-      expect(openedPath).toContain("width=3200");
+      // 1512px @ 2x = 3024px -> autoScreenWidth would pick 3200, but boot displayFps=60 clamps maxFps
+      // to 60 on frame 0, and the 60 fps auto cap holds the Apple-silicon encoder to 2560 (4:4:4 envelope).
+      expect(openedPath).toContain("width=2560");
       expect(openedPath).toContain("maxFps=60");
 
       // Host confirms matching capabilities & native reports displayFps=60 -> ZERO redundant screen.configure!
@@ -1818,7 +1819,7 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
               keys: true,
               generation: 1,
               display: 0,
-              width: 3200,
+              width: 2560,
               maxFps: 60,
               paused: false,
             },
@@ -1876,8 +1877,10 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
     engine.state.setState({ computers: [remoteMac], connection: mockConn });
     routerStore.getState().openScreen(remoteMac.key);
     installPreloadBridge("darwin");
-    (window.linkshellDesktop as { displayFps?: number; getDisplayFps?: () => number }).displayFps = 120;
-    (window.linkshellDesktop as { getDisplayFps?: () => number }).getDisplayFps = () => 120;
+    // 30 fps keeps the Apple-silicon auto cap non-binding (<=30 -> 3840) so this test exercises the
+    // picture-aspect ultrawide narrowing (3840 -> 2560), not the frame-rate cap (covered in core.test).
+    (window.linkshellDesktop as { displayFps?: number; getDisplayFps?: () => number }).displayFps = 30;
+    (window.linkshellDesktop as { getDisplayFps?: () => number }).getDisplayFps = () => 30;
 
     const origDpr = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
     Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 1 });
@@ -1940,7 +1943,7 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
               generation: 1,
               display: 0,
               width: 3840,
-              maxFps: 120,
+              maxFps: 30,
               paused: false,
             },
           }),
@@ -1950,7 +1953,7 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
             detail: {
               id: startMsg!.id,
               type: "status",
-              status: { live: true, width: 1920, height: 1080, displayFps: 120 },
+              status: { live: true, width: 1920, height: 1080, displayFps: 30 },
             },
           }),
         );

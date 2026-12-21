@@ -411,6 +411,7 @@ export function NativeMetalStage({
           autoScreenWidth(
             { width: node.clientWidth, height: node.clientHeight, ratio: dpr },
             pictureAspect,
+            Number(effectiveMaxFps),
           ),
         );
       }
@@ -426,7 +427,7 @@ export function NativeMetalStage({
       observer.disconnect();
       clearTimeout(timer);
     };
-  }, [pictureAspect, widthChoice]);
+  }, [effectiveMaxFps, pictureAspect, widthChoice]);
 
   // Main Native Metal Session Lifecycle.
   useEffect(() => {
@@ -465,6 +466,7 @@ export function NativeMetalStage({
           ratio: dpr,
         },
         pictureAspectRef.current,
+        Number(startTarget.maxFps),
       );
       desiredTargetRef.current = {
         ...desiredTargetRef.current,
@@ -998,6 +1000,7 @@ export function NativeMetalStage({
               ratio: typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
             },
             pictureAspect,
+            Number(effectiveMaxFps),
           )
         : effectiveWidth;
     const next: NativeScreenTarget = {

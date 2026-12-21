@@ -319,9 +319,27 @@ export function useScreenPreferences(): ScreenPreferencesStoreState {
 export const SCREEN_WIDTHS = [1280, 1600, 1920, 2560, 3200, 3840] as const;
 export const WIDEST_SCREEN = 3840;
 
+/**
+ * Widest "随窗口" picture the macOS (Apple-silicon) hardware HEVC encoder sustains at `maxFps`,
+ * holding pixel throughput within real-time headroom (~250 Mpix/s). Above these the base-chip
+ * encoder exceeds its per-frame budget (`2560×1440@120` averages ~29 ms vs an 8.33 ms budget per
+ * `host.log`), so the sender keeps downshifting frame rate and never recovers — the phone, pinned
+ * to 1920, never hits this. `60` also keeps auto inside the `<= 2560w @ <= 60fps` 4:4:4 envelope
+ * (`NativeChromaPolicy.autoSupports444`) for crisp text. An explicit width choice is never capped;
+ * callers that pass no `maxFps` (e.g. the Windows / browser `<video>` path, whose discrete-GPU
+ * encoders have far more headroom) keep the uncapped ladder.
+ */
+export function autoWidthCapForFps(maxFps: number): number {
+  if (!Number.isFinite(maxFps) || maxFps <= 0) return WIDEST_SCREEN;
+  if (maxFps >= 120) return 1920;
+  if (maxFps >= 60) return 2560;
+  return WIDEST_SCREEN;
+}
+
 export function autoScreenWidth(
   stage: { width: number; height?: number; ratio: number },
   aspect?: number,
+  maxFps?: number,
 ): string {
   const shown =
     aspect && aspect > 0 && typeof stage.height === "number" && stage.height > 0
@@ -330,7 +348,8 @@ export function autoScreenWidth(
   const ratio = Math.min(Math.max(stage.ratio || 1, 1), 4);
   const target = Math.max(shown, 0) * ratio;
   const chosen = SCREEN_WIDTHS.find((width) => width >= target * 0.97) ?? WIDEST_SCREEN;
-  return String(chosen);
+  const cap = maxFps === undefined ? WIDEST_SCREEN : autoWidthCapForFps(maxFps);
+  return String(Math.min(chosen, cap));
 }
 
 /**
