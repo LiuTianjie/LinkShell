@@ -673,6 +673,8 @@ const coreMethods = {
       parent: z.string().optional(),
       home: z.string(),
       entries: z.array(directoryEntrySchema),
+      /** Mounted external volumes (macOS/Linux) or drive roots (Windows) for quick navigation. */
+      volumes: z.array(z.object({ name: z.string(), path: z.string() })).optional(),
       /** The directory holds more than a listing carries (1000 entries). */
       truncated: z.boolean().optional(),
     }),

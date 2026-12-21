@@ -35,6 +35,8 @@ export function DirectoryPickerDialog({
 
   const [currentPath, setCurrentPath] = useState(initialPath);
   const [parentPath, setParentPath] = useState<string | undefined>();
+  const [homePath, setHomePath] = useState<string | undefined>();
+  const [volumes, setVolumes] = useState<Array<{ name: string; path: string }>>([]);
   const [entries, setEntries] = useState<DirectoryEntry[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [loading, setLoading] = useState(false);
@@ -55,6 +57,8 @@ export function DirectoryPickerDialog({
         });
         setCurrentPath(res.path);
         setParentPath(res.parent);
+        setHomePath(res.home);
+        if (res.volumes) setVolumes(res.volumes);
         setEntries((res.entries ?? []).filter((item) => !item.file));
         setSelectedPath(undefined);
         setSearchQuery("");
@@ -123,6 +127,15 @@ export function DirectoryPickerDialog({
     }
   };
 
+  const isPathInside = (target: string, root: string): boolean => {
+    const normTarget = target.replace(/[\\/]+$/, "").toLowerCase();
+    const normRoot = root.replace(/[\\/]+$/, "").toLowerCase();
+    if (!normRoot) return target === root;
+    return normTarget === normRoot || normTarget.startsWith(`${normRoot}/`) || normTarget.startsWith(`${normRoot}\\`);
+  };
+  const activeVolume = volumes.find((vol) => isPathInside(currentPath, vol.path));
+  const homeActive = Boolean(homePath && isPathInside(currentPath, homePath) && (!activeVolume || isPathInside(homePath, activeVolume.path)));
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange} size="md">
       <DialogHeader>
@@ -160,6 +173,40 @@ export function DirectoryPickerDialog({
               {copy.newFolder}
             </Button>
           </div>
+
+          {volumes.length > 0 && (
+            <div className="ls-dir-places" role="toolbar" aria-label={copy.selectDirectory}>
+              {homePath && (
+                <button
+                  type="button"
+                  className="ls-dir-place"
+                  data-active={homeActive ? "true" : undefined}
+                  disabled={loading}
+                  onClick={() => void loadDirectory(homePath)}
+                >
+                  <DesktopIcon name="folder" size="xs" />
+                  <span>~</span>
+                </button>
+              )}
+              {volumes.map((vol) => {
+                const active = activeVolume?.path === vol.path && !homeActive;
+                return (
+                  <button
+                    key={vol.path}
+                    type="button"
+                    className="ls-dir-place"
+                    data-active={active ? "true" : undefined}
+                    disabled={loading}
+                    onClick={() => void loadDirectory(vol.path)}
+                    title={vol.path}
+                  >
+                    <DesktopIcon name="folder-open" size="xs" />
+                    <span>{vol.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <Input
             type="search"

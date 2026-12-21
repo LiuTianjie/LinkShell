@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants as fsConstants, existsSync } from "node:fs";
 import { chmod, cp, lstat, mkdir, open, readdir, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { RpcError, type DirectoryEntry } from "@linkshell/wire";
@@ -17,7 +17,112 @@ const PROJECT_MARKERS = [".git", "package.json", "Cargo.toml", "go.mod", "pyproj
 const SKIP = new Set([
   "node_modules", ".git", "Library", "Pods", "DerivedData", "build", "dist", ".next", ".expo", "target", "vendor",
   ".Trash", "Applications", "Movies", "Music", "Pictures", ".cache", ".npm", ".pnpm-store", "venv", ".venv", "__pycache__",
+  "$Recycle.Bin", "System Volume Information", "Windows", "Program Files", "Program Files (x86)", "ProgramData", "Recovery", "OrbStack",
 ]);
+
+const MACOS_SYSTEM_VOLUMES = new Set(["Recovery", "Preboot", "VM", "Update", "xART", "iSCPreboot", "Hardware"]);
+
+export interface VolumeEntry {
+  name: string;
+  path: string;
+}
+
+const VOLUMES_CACHE_TTL_MS = 5_000;
+let cachedVolumes: { at: number; entries: VolumeEntry[] } | undefined;
+
+/** Discovers mounted external volumes (macOS/Linux) or drive roots (Windows) for directory browsing & search. */
+export async function listVolumes(options?: {
+  platform?: NodeJS.Platform;
+  volumesDir?: string;
+  linuxMountRoots?: string[];
+  home?: string;
+}): Promise<VolumeEntry[]> {
+  const useCache = !options;
+  if (useCache && cachedVolumes && Date.now() - cachedVolumes.at < VOLUMES_CACHE_TTL_MS) {
+    return cachedVolumes.entries;
+  }
+  const platform = options?.platform ?? process.platform;
+  const home = options?.home ?? homedir();
+  const entries: VolumeEntry[] = [];
+
+  if (platform === "darwin") {
+    const root = options?.volumesDir ?? "/Volumes";
+    const dirents = await readdir(root, { withFileTypes: true }).catch(() => []);
+    const candidates = dirents.filter(
+      (d) => (d.isDirectory() || d.isSymbolicLink()) && !d.name.startsWith(".") && !MACOS_SYSTEM_VOLUMES.has(d.name),
+    );
+    const resolved = await mapLimit(candidates, SUBDIR_CONCURRENCY, async (d): Promise<VolumeEntry | undefined> => {
+      const full = join(root, d.name);
+      try {
+        const real = await realpath(full);
+        if (real === "/") return undefined;
+        const info = await stat(real);
+        if (!info.isDirectory()) return undefined;
+        await readdir(real);
+        return { name: d.name, path: full };
+      } catch {
+        return undefined;
+      }
+    });
+    for (const item of resolved) {
+      if (item) entries.push(item);
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  } else if (platform === "win32") {
+    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
+    const probed = await mapLimit(letters, SUBDIR_CONCURRENCY, async (letter): Promise<VolumeEntry | undefined> => {
+      const root = `${letter}:\\`;
+      try {
+        const info = await stat(root);
+        if (!info.isDirectory()) return undefined;
+        return { name: `${letter}:`, path: root };
+      } catch {
+        return undefined;
+      }
+    });
+    for (const item of probed) {
+      if (item) entries.push(item);
+    }
+  } else if (platform === "linux") {
+    let username = "";
+    try {
+      username = userInfo().username;
+    } catch {
+      username = process.env.USER ?? "";
+    }
+    const roots = options?.linuxMountRoots ?? [
+      "/mnt",
+      ...(username ? [`/media/${username}`, `/run/media/${username}`] : []),
+      "/media",
+    ];
+    const seenReal = new Set<string>(["/", home]);
+    for (const root of roots) {
+      const dirents = await readdir(root, { withFileTypes: true }).catch(() => []);
+      for (const d of dirents) {
+        if ((!d.isDirectory() && !d.isSymbolicLink()) || d.name.startsWith(".")) continue;
+        // Avoid listing `/media/<username>` itself when `/media` is also scanned.
+        if (root === "/media" && username && d.name === username) continue;
+        const full = join(root, d.name);
+        try {
+          const real = await realpath(full);
+          if (seenReal.has(real)) continue;
+          const info = await stat(real);
+          if (!info.isDirectory()) continue;
+          const children = await readdir(real);
+          if (children.length === 0) continue;
+          seenReal.add(real);
+          entries.push({ name: d.name, path: full });
+        } catch {
+          // Ignore unreadable mount points.
+        }
+      }
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  }
+
+  if (useCache) cachedVolumes = { at: Date.now(), entries };
+  return entries;
+}
 
 function isProject(names: Set<string>): boolean {
   return PROJECT_MARKERS.some((marker) => names.has(marker));
@@ -109,8 +214,10 @@ export async function listDirectory(input: { path?: string; hidden: boolean; fil
   const parent = dirname(path);
   const base = { path, parent: parent === path ? undefined : parent, home: homedir() };
   if (!input.files) {
+    const volumes = await listVolumes();
     return {
       ...base,
+      ...(volumes.length > 0 ? { volumes } : {}),
       entries: entries.slice(0, MAX_ENTRIES),
       truncated: entries.length > MAX_ENTRIES || undefined,
     };
@@ -122,14 +229,32 @@ export async function listDirectory(input: { path?: string; hidden: boolean; fil
 }
 
 /**
- * Breadth-first under the home directory, a few levels deep, within a time
- * budget: good enough to find "claude-remote" or "rtranslate" by typing.
+ * Breadth-first under the home directory and mounted external volumes, a few levels deep,
+ * within a time budget: good enough to find "claude-remote" or an external-drive project by typing.
  */
-export async function searchDirectories(input: { query: string; limit: number }, budgetMs = 1500) {
+export async function searchDirectories(
+  input: { query: string; limit: number },
+  budgetMs = 1500,
+  options?: { home?: string; volumes?: VolumeEntry[] },
+) {
   const query = input.query.toLowerCase().trim();
   const deadline = Date.now() + budgetMs;
   const found: DirectoryEntry[] = [];
-  let queue: { path: string; depth: number }[] = [{ path: homedir(), depth: 0 }];
+  const home = options?.home ?? homedir();
+  const volumes = options?.volumes ?? await listVolumes();
+  const homeLower = home.toLowerCase();
+  const roots: string[] = [home];
+  const seen = new Set<string>([homeLower]);
+  for (const vol of volumes) {
+    const volLower = vol.path.toLowerCase();
+    // On Windows, skip the drive root that already contains `home` (e.g. C:\) so searching doesn't duplicate home or waste budget on OS folders.
+    if (seen.has(volLower) || homeLower.startsWith(volLower.endsWith("\\") || volLower.endsWith("/") ? volLower : `${volLower}/`)) {
+      continue;
+    }
+    seen.add(volLower);
+    roots.push(vol.path);
+  }
+  let queue: { path: string; depth: number }[] = roots.map((path) => ({ path, depth: 0 }));
   let truncated = false;
   while (queue.length > 0) {
     if (Date.now() > deadline) {
@@ -162,7 +287,7 @@ export async function searchDirectories(input: { query: string; limit: number },
   }
   // Code projects first (that's what a session runs in), then how well the name matches.
   const score = (e: DirectoryEntry) => (e.project ? 0 : 10) + (e.name.toLowerCase() === query ? 0 : e.name.toLowerCase().startsWith(query) ? 1 : 2);
-  found.sort((a, b) => score(a) - score(b) || a.path.split("/").length - b.path.split("/").length);
+  found.sort((a, b) => score(a) - score(b) || a.path.split(/[\\/]/).length - b.path.split(/[\\/]/).length);
   if (found.length > input.limit) truncated = true;
   return { entries: found.slice(0, input.limit), truncated };
 }

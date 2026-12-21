@@ -18,15 +18,46 @@ import { SheetHeader } from "@/components/sheet-header";
 import { colors } from "@/theme/colors";
 import { type, radius } from "@/theme/type";
 
-/** Path segments from the home directory down, for the tappable path bar. */
+/** Whether `target` is equal to or inside `root`, handling both POSIX and Windows paths. */
+function isInsideRoot(target: string, root: string): boolean {
+  const normTarget = target.replace(/[\\/]+$/, "").toLowerCase();
+  const normRoot = root.replace(/[\\/]+$/, "").toLowerCase();
+  if (!normRoot) return target === root;
+  return normTarget === normRoot || normTarget.startsWith(`${normRoot}/`) || normTarget.startsWith(`${normRoot}\\`);
+}
+
+/** Path segments from the home directory or volume/filesystem root down, for the tappable path bar. */
 function crumbs(path: string, home: string): { name: string; path: string }[] {
-  const inHome = path === home || path.startsWith(`${home}/`);
-  const root = inHome ? home : "/";
-  const rest = path.slice(root.length).split("/").filter(Boolean);
-  const out = [{ name: inHome ? "~" : "/", path: root }];
-  let current = root;
+  const winDrive = /^([A-Za-z]:)(?:[\\/](.*))?$/.exec(path);
+  const inHome = home ? isInsideRoot(path, home) : false;
+  if (inHome) {
+    const sep = home.includes("\\") ? "\\" : "/";
+    const trimmedHome = home.replace(/[\\/]+$/, "");
+    const rest = path.slice(trimmedHome.length).split(/[\\/]+/).filter(Boolean);
+    const out = [{ name: "~", path: home }];
+    let current = trimmedHome;
+    for (const part of rest) {
+      current = `${current}${sep}${part}`;
+      out.push({ name: part, path: current });
+    }
+    return out;
+  }
+  if (winDrive) {
+    const driveRoot = `${winDrive[1]}\\`;
+    const rest = (winDrive[2] ?? "").split(/[\\/]+/).filter(Boolean);
+    const out = [{ name: winDrive[1]!, path: driveRoot }];
+    let current = winDrive[1]!;
+    for (const part of rest) {
+      current = `${current}\\${part}`;
+      out.push({ name: part, path: current });
+    }
+    return out;
+  }
+  const rest = path.split("/").filter(Boolean);
+  const out = [{ name: "/", path: "/" }];
+  let current = "";
   for (const part of rest) {
-    current = current === "/" ? `/${part}` : `${current}/${part}`;
+    current = `${current}/${part}`;
     out.push({ name: part, path: current });
   }
   return out;
@@ -99,7 +130,13 @@ export function BrowseScreen() {
   const insets = usePageInsets();
   const [path, setPath] = useState<string | undefined>(undefined);
   const { hidden, setHidden } = useFilePreferences();
-  const [listing, setListing] = useState<{ path: string; parent?: string; home: string; entries: DirectoryEntry[] } | null>(null);
+  const [listing, setListing] = useState<{
+    path: string;
+    parent?: string;
+    home: string;
+    volumes?: { name: string; path: string }[];
+    entries: DirectoryEntry[];
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [round, setRound] = useState(0);
   const [query, setQuery] = useState("");
@@ -237,6 +274,64 @@ export function BrowseScreen() {
           {searching ? <ActivityIndicator size="small" color={colors.secondaryLabel} /> : null}
         </View>
 
+        {!searchMode && listing?.volumes?.length ? (
+          <ScrollView
+            horizontal
+            style={{ flexGrow: 0 }}
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{ alignItems: "center", gap: 8, paddingVertical: 2 }}
+          >
+            {(() => {
+              const activeVol = listing.volumes!.find((v) => isInsideRoot(listing.path, v.path));
+              const homeActive = isInsideRoot(listing.path, listing.home) && (!activeVol || isInsideRoot(listing.home, activeVol.path));
+              return (
+                <>
+                  <Pressable
+                    onPress={() => open(listing.home)}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      minHeight: 34,
+                      paddingHorizontal: 10,
+                      borderRadius: radius.chip,
+                      backgroundColor: homeActive ? colors.accentSoft : pressed ? colors.fill : colors.sheetCard,
+                    })}
+                  >
+                    <Icon sf="house" md="home" size={13} color={homeActive ? colors.accent : colors.secondaryLabel} weight="medium" />
+                    <Text style={[type.footnote, { color: homeActive ? colors.accent : colors.secondaryLabel, fontWeight: homeActive ? "600" : "500" }]}>
+                      主目录
+                    </Text>
+                  </Pressable>
+                  {listing.volumes!.map((vol) => {
+                    const active = activeVol?.path === vol.path && !homeActive;
+                    return (
+                      <Pressable
+                        key={vol.path}
+                        onPress={() => open(vol.path)}
+                        style={({ pressed }) => ({
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 5,
+                          minHeight: 34,
+                          paddingHorizontal: 10,
+                          borderRadius: radius.chip,
+                          backgroundColor: active ? colors.accentSoft : pressed ? colors.fill : colors.sheetCard,
+                        })}
+                      >
+                        <Icon sf="externaldrive" md="storage" size={13} color={active ? colors.accent : colors.secondaryLabel} weight="medium" />
+                        <Text style={[type.footnote, { color: active ? colors.accent : colors.secondaryLabel, fontWeight: active ? "600" : "500" }]}>
+                          {vol.name}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </>
+              );
+            })()}
+          </ScrollView>
+        ) : null}
+
         {!searchMode && trail.length ? (
           <View style={{ minHeight: 44 }}>
             <ScrollView
@@ -284,7 +379,16 @@ export function BrowseScreen() {
           </View>
         ) : null}
         {!searchMode ? (
-          <View style={{ alignSelf: "flex-start" }}>
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
+            {listing?.parent ? (
+              <Button
+                title="上一级"
+                variant="plain"
+                size="small"
+                icon={{ sf: "arrow.up", md: "arrow_upward" }}
+                onPress={() => open(listing.parent!)}
+              />
+            ) : null}
             <Button title={hidden ? "不显示隐藏文件夹" : "显示隐藏文件夹"} variant="plain" size="small" icon={hidden ? { sf: "eye.slash", md: "visibility_off" } : { sf: "eye", md: "visibility" }} onPress={() => { haptics.selection(); setHidden(!hidden); }} />
           </View>
         ) : null}

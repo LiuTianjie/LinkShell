@@ -275,6 +275,45 @@
     font-size: var(--ls-text-xs);
   }
 
+  .ls-dir-places {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .ls-dir-place {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding-inline: 9px;
+    padding-block: 4px;
+    border: 1px solid var(--ls-border);
+    border-radius: var(--ls-radius-sm);
+    background: var(--ls-plain);
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-xs);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .ls-dir-place:hover:not(:disabled) {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-dir-place[data-active="true"] {
+    border-color: color-mix(in oklab, var(--ls-accent) 40%, var(--ls-border));
+    background: var(--ls-accent-soft);
+    color: var(--ls-accent);
+  }
+
+  .ls-dir-place:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
   .ls-dir-list {
     flex: 1 1 auto;
     min-block-size: 200px;

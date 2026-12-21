@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { deletePath, downloadFile, listDirectory, makeDirectory, normalizeHostPath, readFile, renamePath, uploadFile, writeTextFile } from "../src/fs.js";
+import { deletePath, downloadFile, listDirectory, listVolumes, makeDirectory, normalizeHostPath, readFile, renamePath, searchDirectories, uploadFile, writeTextFile } from "../src/fs.js";
 import { startHost } from "../src/host.js";
 import { connectHost } from "../src/rpc/client.js";
 
@@ -51,6 +51,34 @@ describe("fs.list", () => {
     expect(listed.parent).toBeTruthy();
     expect((await listDirectory({ path: root, hidden: true })).entries.some((e) => e.name === ".secret")).toBe(true);
     await expect(listDirectory({ path: join(root, "missing"), hidden: false })).rejects.toThrow();
+  });
+
+  it("discovers mounted macOS external volumes while skipping system/root entries, and searches them", async () => {
+    const fakeVolumes = mkdtempSync(join(tmpdir(), "lsh-volumes-"));
+    const fakeHome = mkdtempSync(join(tmpdir(), "lsh-home-"));
+    try {
+      const extDisk = join(fakeVolumes, "m4-external");
+      mkdirSync(join(extDisk, "Projects", "tifenxia-ai"), { recursive: true });
+      writeFileSync(join(extDisk, "Projects", "tifenxia-ai", "package.json"), "{}");
+      mkdirSync(join(fakeVolumes, "Recovery"));
+      mkdirSync(join(fakeVolumes, ".timemachine"));
+      symlinkSync("/", join(fakeVolumes, "Macintosh HD"));
+
+      const volumes = await listVolumes({ platform: "darwin", volumesDir: fakeVolumes, home: fakeHome });
+      expect(volumes).toEqual([{ name: "m4-external", path: extDisk }]);
+
+      const searched = await searchDirectories(
+        { query: "tifenxia", limit: 20 },
+        2000,
+        { home: fakeHome, volumes },
+      );
+      expect(searched.entries).toEqual([
+        { name: "tifenxia-ai", path: join(extDisk, "Projects", "tifenxia-ai"), project: true },
+      ]);
+    } finally {
+      rmSync(fakeVolumes, { recursive: true, force: true });
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
   });
 
   it("reads text, images and refuses binaries", async () => {
