@@ -177,12 +177,17 @@ try {
   const png = await sharp({ create: { width: 4, height: 4, channels: 3, background: 'indigo' } }).png().toBuffer();
   assert.equal(png[0], 137);
   const pty = require('node-pty').spawn(node, ['-e', "console.log('PACKAGED_PTY_READY');process.stdin.on('data',()=>process.exit(0))"], { cwd: home, env, cols: 80, rows: 24, useConptyDll: true });
-  await new Promise((resolve, reject) => {
-    let output = '';
-    const timer = setTimeout(() => { pty.kill(); reject(new Error('Packaged ConPTY timed out')); }, 10_000);
-    pty.onData(data => { output += data; if (output.includes('PACKAGED_PTY_READY')) pty.write('done\r'); });
-    pty.onExit(({ exitCode }) => { clearTimeout(timer); if (exitCode === 0 && output.includes('PACKAGED_PTY_READY')) resolve(); else reject(new Error(`Packaged ConPTY exited ${exitCode}`)); });
-  });
+  // Answer ConPTY's capability queries as a connected terminal receiver would.
+  const receiver = new (hostRequire('@xterm/headless').Terminal)({ cols: 80, rows: 24 });
+  try {
+    receiver.onData(data => pty.write(data));
+    await new Promise((resolve, reject) => {
+      let output = '', sent = false;
+      const timer = setTimeout(() => { pty.kill(); reject(new Error('Packaged ConPTY timed out')); }, 10_000);
+      pty.onData(data => { output += data; receiver.write(data); if (!sent && output.includes('PACKAGED_PTY_READY')) { sent = true; pty.write('done\r'); } });
+      pty.onExit(({ exitCode }) => { clearTimeout(timer); if (exitCode === 0 && output.includes('PACKAGED_PTY_READY')) resolve(); else reject(new Error(`Packaged ConPTY exited ${exitCode}`)); });
+    });
+  } finally { receiver.dispose(); }
   console.log(`Verified Windows bundle ${manifest.version}: CLI, named-pipe RPC, SQLite, sharp, ConPTY, native libwebrtc media engine, bundled MttVDD driver, Claude SDK/external executable, workspace assets/sidecar, the Electron window and its bridge, and standalone identity.`);
 } finally {
   let timer;
