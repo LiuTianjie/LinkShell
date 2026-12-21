@@ -142,7 +142,7 @@ export async function refreshAccessToken(options: { signal?: AbortSignal } = {})
       if (auth.expiresAt - Date.now() >= 60_000) return auth;
 
       if (options.signal?.aborted) return null;
-      const outcome = await exchangeRefreshToken(auth.refreshToken, options.signal);
+      const outcome = await exchangeRefreshToken(auth.refreshToken);
       if (outcome.kind === "dead") return signedOutElsewhere(auth);
       if (outcome.kind === "retryable") return rotatedElsewhere(auth);
       const body = outcome.body;
@@ -210,17 +210,15 @@ type ExchangeOutcome =
   | { kind: "dead" } // the refresh token can never work again → sign out
   | { kind: "retryable" }; // outage, network, rate limit → keep the tokens and try again later
 
-function exchangeSignal(signal?: AbortSignal): AbortSignal {
-  return signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000);
-}
-
-async function exchangeRefreshToken(refreshToken: string, signal?: AbortSignal): Promise<ExchangeOutcome> {
+// Once dispatched, token rotation belongs to the account, not the requesting window.
+// Closing the window must not discard the only copy of the replacement refresh token.
+async function exchangeRefreshToken(refreshToken: string): Promise<ExchangeOutcome> {
   try {
     const res = await fetch(`${ACCOUNT_URL}/auth/v1/token?grant_type=refresh_token`, {
       method: "POST",
       headers: { "Content-Type": "application/json", apikey: ACCOUNT_ANON_KEY },
       body: JSON.stringify({ refresh_token: refreshToken }),
-      signal: exchangeSignal(signal),
+      signal: AbortSignal.timeout(15_000),
     });
     if (res.ok) {
       const body = (await res.json()) as Partial<TokenResponse>;
