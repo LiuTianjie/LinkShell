@@ -392,6 +392,18 @@ curl -s https://gateway.itool.tech/healthz          # 如果部署了官方网�
 6. 创建 `desktop-v<version>` GitHub release，先上传两个 DMG，再将对应 feed 放到 `docs/site/updates/mac/appcast-arm64.xml`、`appcast-x64.xml` 并部署 Pages。核对线上 feed 的 URL、长度、签名与 SHA-256；不要提前发布指向缺失资源的 feed。
 7. 新版 App 内验证线上“检查更新”；归档与公证通过后清理本轮临时安装和测试数据，保留发布包与校验记录。
 
+### macOS 无人值守发版：不要依赖个人桌面的解锁状态
+
+本地默认仍使用 Developer ID、`LINKSHELL_NOTARY_PROFILE` 和 Sparkle 的登录钥匙串。读不到 profile 不代表它被删除；先在**实际运行发版任务的用户和会话**预检。独立的发版 runner 可以使用以下入口，不需要修改个人 `login.keychain`、关闭锁屏或导出/更换用户端信任的身份：
+
+- **代码签名**：凭据管理员一次性为专用 runner 配置原 Developer ID 证书及私钥。在任务开始时由密钥管理器准备并解锁任务专用钥匙串，设置 `LINKSHELL_SIGN_KEYCHAIN` 为其绝对路径，`LINKSHELL_SIGN_IDENTITY` 为原证书标识，`LINKSHELL_REQUIRE_SIGNED=1`。开发者的登录钥匙串无需加入搜索列表，也不应设置为永不锁定。
+- **Apple 公证**：提供 `LINKSHELL_NOTARY_KEY_FILE`（受保护的 App Store Connect `.p8` 文件）和 `LINKSHELL_NOTARY_KEY_ID`，团队密钥还要提供 `LINKSHELL_NOTARY_ISSUER`，个人密钥不传 issuer。明确提供的 API 凭据优先于 shell 默认 profile，两种不混用。也可用 `LINKSHELL_NOTARY_PROFILE` + `LINKSHELL_NOTARY_KEYCHAIN` 指向已解锁的**专用**钥匙串。正式发行设置 `LINKSHELL_REQUIRE_NOTARIZED=1`，缺失配置立即退出。
+- **Sparkle**：将原更新签名密钥作为 `LINKSHELL_SPARKLE_KEY_FILE` 文件提供；必须与仓库中 `publicEDKey` 相符，不生成新密钥。敏感文件用 0400/0600，放在工作区外，由 runner 在退出时清除；不传给来自 PR 的脚本，不写入仓库、日志或构建产物。
+
+构建前执行 `node scripts/check-mac-release-credentials.mjs /path/to/sign_update`。它实际试签一个临时文件、检查 Developer ID 团队、只读访问 Apple 公证服务，并用已发布的 Sparkle 公钥验证样本。它**不提交公证，不发布**，也不把预检算作生产 DMG 验收。首次开通必须在目标 runner **不解锁个人 Mac** 的条件下跑预检和一次候选包全流程，才可以宣称无人值守通路已验收。
+
+重复打开、Cmd+W、截图和辅助功能权限的验收仍需可用的图形会话，可由隔离的 GUI 测试机对同一签名候选包执行。签名/公证与 GUI 验收是两道独立门槛；两者通过后再推广自动更新源。Apple 时间戳服务超时不是钥匙串错误，重试正式签名，不能去掉正式包的时间戳。
+
 缺少公证凭据时只能交付明确标注的本地测试包，不能宣称已完成正式外部分发。App 内账号通过系统浏览器登录 iTool；账号已登录与网关已连接分别显示，官方网关仍要求 Pro。Codex / Claude 等代理本身需要用户安装和登录，App 不打包这些代理的账号凭据。
 
 ## Windows 桌面端（未签名安装器与便携包）
