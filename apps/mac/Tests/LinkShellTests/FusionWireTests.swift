@@ -104,14 +104,19 @@ final class FusionWireTests: XCTestCase {
     var serverWires: [FusionWire] = []
     let (listener, port) = try listen(token: token) { wire in
       serverWires.append(wire)
-      wire.onClose = { reason in
-        XCTAssertEqual(reason, "timeout")
-        closed.fulfill()
+      // Measure an established, then silent peer; an unrelated/uncompleted connection is not that peer.
+      wire.onMessage = { message in
+        guard message["t"] as? String == "ready" else { return }
+        wire.onClose = { reason in
+          XCTAssertEqual(reason, "timeout")
+          closed.fulfill()
+        }
+        wire.startWatchdog(timeout: 1.5)
       }
-      wire.startWatchdog(timeout: 1.5)
     }
     defer { listener.cancel() }
     let client = dial(port: port, token: token)
+    client.onReady = { client.send(["t": "ready"]) }
     client.start()
     wait(for: [closed], timeout: 8)
     client.close()

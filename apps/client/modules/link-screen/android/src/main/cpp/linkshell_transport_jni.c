@@ -519,38 +519,7 @@ Java_expo_modules_linkscreen_NativeTransportAndroid_nativeSendInput(
   return (jint)rc;
 }
 
-JNIEXPORT jint JNICALL
-Java_expo_modules_linkscreen_NativeTransportAndroid_nativeSendAudio(
-    JNIEnv *env,
-    jobject thiz,
-    jlong ptr,
-    jboolean is_mic,
-    jbyteArray data) {
-  (void)thiz;
-  JniTransportContext *ctx = ctx_from_handle(ptr);
-  if (ctx == NULL || ctx->handle == NULL || data == NULL) return -1;
-
-  jsize len = (*env)->GetArrayLength(env, data);
-  if (len <= 0) return -1;
-
-  jbyte *bytes = (*env)->GetByteArrayElements(env, data, NULL);
-  if (bytes == NULL) {
-    clear_pending_exception(env);
-    return -1;
-  }
-
-  (*env)->ReleaseByteArrayElements(env, data, bytes, JNI_ABORT);
-  return (jint)rc;
-}
-
-JNIEXPORT jint JNICALL
-Java_expo_modules_linkscreen_NativeTransportAndroid_nativeSendAudioChannel(
-    JNIEnv *env,
-    jobject thiz,
-    jlong ptr,
-    jint channel,
-    jbyteArray data) {
-  (void)thiz;
+static jint send_audio(JNIEnv *env, jlong ptr, uint8_t channel, jbyteArray data) {
   JniTransportContext *ctx = ctx_from_handle(ptr);
   if (ctx == NULL || ctx->handle == NULL || data == NULL) return -1;
 
@@ -565,12 +534,34 @@ Java_expo_modules_linkscreen_NativeTransportAndroid_nativeSendAudioChannel(
 
   int32_t rc = ls_transport_send_audio(
       ctx->handle,
-      (uint8_t)(channel & 0xFF),
+      channel,
       (const uint8_t *)bytes,
       (size_t)len);
 
   (*env)->ReleaseByteArrayElements(env, data, bytes, JNI_ABORT);
   return (jint)rc;
+}
+
+JNIEXPORT jint JNICALL
+Java_expo_modules_linkscreen_NativeTransportAndroid_nativeSendAudio(
+    JNIEnv *env,
+    jobject thiz,
+    jlong ptr,
+    jboolean is_mic,
+    jbyteArray data) {
+  (void)thiz;
+  return send_audio(env, ptr, is_mic == JNI_TRUE ? 1u : 0u, data);
+}
+
+JNIEXPORT jint JNICALL
+Java_expo_modules_linkscreen_NativeTransportAndroid_nativeSendAudioChannel(
+    JNIEnv *env,
+    jobject thiz,
+    jlong ptr,
+    jint channel,
+    jbyteArray data) {
+  (void)thiz;
+  return send_audio(env, ptr, (uint8_t)(channel & 0xFF), data);
 }
 
 JNIEXPORT jint JNICALL

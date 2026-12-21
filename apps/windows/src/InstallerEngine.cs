@@ -87,7 +87,7 @@ namespace LinkShell.Windows {
                                 try { ReleaseTargetHelpers(Destination); } catch (Exception) { }
                                 MoveBundle(Destination, Destination + ".failed-" + Guid.NewGuid().ToString("N"));
                             }
-                            MoveBundle(backup, Destination);
+                            RestoreBackup(backup, Destination);
                         }
                         if (prepared) runCli(Destination, "recover-update");
                     } catch (Exception recoveryError) {
@@ -134,6 +134,26 @@ namespace LinkShell.Windows {
                 if (name.Length == head.Length + 32 && name.StartsWith(head, StringComparison.OrdinalIgnoreCase) && name.Substring(head.Length).All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return true;
             }
             return false;
+        }
+        static void RestoreBackup(string backup, string destination) {
+            try { MoveBundle(backup, destination); return; }
+            catch (IOException error) { if (!TransientFileError(error)) throw; }
+            catch (UnauthorizedAccessException error) { if (!TransientFileError(error)) throw; }
+            // A scanner or a process using the known-good CLI can hold the directory against
+            // renaming while the files remain readable. Keep the original until recovery succeeds.
+            string staged = destination + ".install-" + Guid.NewGuid().ToString("N");
+            try { CopyBackup(IOPath(backup), IOPath(staged)); MoveBundle(staged, destination); }
+            finally { if (Directory.Exists(IOPath(staged))) { try { Directory.Delete(IOPath(staged), true); } catch (IOException) {} catch (UnauthorizedAccessException) {} } }
+        }
+        static void CopyBackup(string source, string dest) {
+            if ((File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0) throw new IOException("无法恢复包含重解析点的备份目录。");
+            Directory.CreateDirectory(dest);
+            foreach (var item in new DirectoryInfo(source).EnumerateFileSystemInfos()) {
+                if ((item.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("无法恢复包含重解析点的备份目录。");
+                string output = Path.Combine(dest, item.Name);
+                if ((item.Attributes & FileAttributes.Directory) != 0) CopyBackup(item.FullName, output);
+                else File.Copy(item.FullName, output, false);
+            }
         }
         static void MoveBundle(string source, string destination) { RetryFileOperation(() => Directory.Move(IOPath(source), IOPath(destination))); }
         static string IOPath(string path) {

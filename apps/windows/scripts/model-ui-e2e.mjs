@@ -296,7 +296,7 @@ try {
       await writeFile(file, (await readFile(file, 'utf8')).replace(/^(#![^\n]*\n)?/, prefix => prefix + `import './${fixture}';\n`));
     }
     await cli('start');
-    const status = await until('bundled Host running', async () => { const value = await cli('snapshot'); return value.status === 'running' && value; });
+    const status = await until('bundled Host running with published owner', async () => { const value = await cli('snapshot'); return value.status === 'running' && value.hostOwner !== 'none' && value; });
     assert.equal(status.home, home); assert.equal(await physical(status.hostOwner), await physical(target));
     hostPID = Number((await readFile(join(home, 'host.pid'), 'utf8')).trim());
     const child = spawn(join(target, 'LinkShell.exe'), ['--home', home], { env, cwd: user, stdio: 'ignore' }); child.on('error', error => log(safeError(error)));

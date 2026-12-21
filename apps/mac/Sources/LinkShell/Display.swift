@@ -217,10 +217,12 @@ struct Display {
       ScreenInfoCache.shared.refreshOnMain()
     }
     return all.enumerated().map { screen, display in
+      // AppKit can have no name for an active headless display or while its cache refreshes.
+      let name = ScreenInfoCache.shared.lookup(display.id)?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       var entry: [String: Any] = [
         "screen": screen,
         "id": Int(display.id),
-        "name": ScreenInfoCache.shared.lookup(display.id)?.name ?? "",
+        "name": name.isEmpty ? "显示器 \(screen + 1)" : name,
         "w": display.pixelWidth,
         "h": display.pixelHeight,
         "scale": display.scale,
