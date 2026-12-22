@@ -1,5 +1,30 @@
-export { toolVerb, cleanToolTitle, tidyCommand, activityText, permissionChoices, sessionTitle, plainPreview, needsUserInput, needsAttention, type PermissionChoice } from "@linkshell/wire";
-import type { ToolCallContent, ToolKind } from "@linkshell/wire";
+export { toolVerb, cleanToolTitle, tidyCommand, plainPreview, needsUserInput, type PermissionChoice } from "@linkshell/wire";
+// The desktop's rule too (a pending approval counts even before the state says waiting).
+export { sessionNeedsAttention as needsAttention } from "@linkshell/client-core";
+import {
+  activityText as wireActivityText,
+  permissionChoices as wirePermissionChoices,
+  sessionTitle as wireSessionTitle,
+  type PermissionChoice,
+  type PermissionOption,
+  type SessionActivity,
+  type SessionSummary,
+  type ToolCallContent,
+  type ToolKind,
+} from "@linkshell/wire";
+import { currentLocale } from "@/lib/locale-text";
+import type { Locale } from "@linkshell/client-core";
+
+// The wire words these in Chinese unless told the language: every caller here gets the app's.
+export function sessionTitle(session: Pick<SessionSummary, "title">, locale: Locale = currentLocale()): string {
+  return wireSessionTitle(session, locale);
+}
+export function activityText(activity: SessionActivity | undefined, locale: Locale = currentLocale()): string {
+  return wireActivityText(activity, locale);
+}
+export function permissionChoices(options: PermissionOption[], locale: Locale = currentLocale()): PermissionChoice[] {
+  return wirePermissionChoices(options, locale);
+}
 import { changeStat, toolCommand, toolLabel, toolLabelParts, type TimelineItem, type ToolAction } from "@linkshell/client-core";
 import type { IconProps } from "@/components/icon";
 

@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, type ReactNode } from "react";
-import { Pressable, StyleSheet, type PressableProps, type StyleProp, type View, type ViewStyle } from "react-native";
+import { Pressable, StyleSheet, View, type PressableProps, type StyleProp, type ViewStyle } from "react-native";
 import Animated, {
   Easing,
   ReduceMotion,
@@ -36,20 +36,20 @@ export const PAD_SPRING_GENTLE = {
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 
 /**
- * Tactile UI-thread spring press button for sparse iPad chrome (rail tabs,
- * header buttons, filter chips, tool tabs). Intentionally kept off dense list
- * rows so hundreds of timeline items never allocate per-row worklet nodes.
+ * UI-thread press feedback for sparse iPad chrome (rail tabs, header buttons,
+ * filter chips, tool tabs): the button fades to `pressedOpacity` (60% by
+ * default, as every button in the app does) and never scales. Kept off dense
+ * list rows so hundreds of timeline items never allocate per-row worklet nodes.
  */
 export const PadSpringPressable = forwardRef<
   View,
   Omit<PressableProps, "style" | "children"> & {
-    pressedScale?: number;
     pressedOpacity?: number;
     style?: StyleProp<ViewStyle>;
     children: ReactNode;
   }
 >(function PadSpringPressable(
-  { pressedScale = 0.96, pressedOpacity = 0.76, style, onPressIn, onPressOut, children, ...props },
+  { pressedOpacity = 0.6, style, onPressIn, onPressOut, children, ...props },
   ref,
 ) {
   const reduced = useReducedMotion();
@@ -57,13 +57,9 @@ export const PadSpringPressable = forwardRef<
   const flatStyle = StyleSheet.flatten(style);
   const baseOpacity = typeof flatStyle?.opacity === "number" ? flatStyle.opacity : 1;
 
-  const animatedStyle = useAnimatedStyle(() => {
-    const p = press.value;
-    return {
-      opacity: baseOpacity * (1 - p * (1 - pressedOpacity)),
-      transform: [{ scale: reduced ? 1 : 1 - p * (1 - pressedScale) }],
-    };
-  }, [baseOpacity, pressedOpacity, pressedScale, reduced]);
+  const animatedStyle = useAnimatedStyle(() => ({
+    opacity: baseOpacity * (1 - press.value * (1 - pressedOpacity)),
+  }), [baseOpacity, pressedOpacity]);
 
   return (
     <AnimatedPressable
@@ -74,7 +70,7 @@ export const PadSpringPressable = forwardRef<
         onPressIn?.(event);
       }}
       onPressOut={(event) => {
-        press.value = reduced ? 0 : withSpring(0, PAD_SPRING_SNAPPY);
+        press.value = reduced ? 0 : withTiming(0, { duration: 160, easing: PAD_EASE_OUT });
         onPressOut?.(event);
       }}
       style={[style, animatedStyle]}
@@ -137,10 +133,12 @@ export function PadPaneGlide({
 }
 
 /**
- * Subtle pop on selection state changes (e.g. active rail icon or active tool button).
+ * Wraps a selectable icon (active rail icon, active tool button). It used to
+ * pop on selection; the visual system allows no scaling, so selection shows
+ * only in what the caller draws (tint, weight, fill). Kept so callers keep
+ * their tree depth.
  */
 export function PadActiveBounce({
-  active,
   style,
   children,
 }: {
@@ -148,21 +146,5 @@ export function PadActiveBounce({
   style?: StyleProp<ViewStyle>;
   children: ReactNode;
 }) {
-  const reduced = useReducedMotion();
-  const scale = useSharedValue(1);
-
-  useEffect(() => {
-    if (reduced || !active) {
-      scale.value = 1;
-      return;
-    }
-    scale.value = 0.92;
-    scale.value = withSpring(1, { damping: 18, stiffness: 360, mass: 0.75, reduceMotion: ReduceMotion.System });
-  }, [active, reduced, scale]);
-
-  const animatedStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: scale.value }],
-  }));
-
-  return <Animated.View style={[style, animatedStyle]}>{children}</Animated.View>;
+  return <View style={style}>{children}</View>;
 }

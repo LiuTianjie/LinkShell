@@ -185,7 +185,7 @@ private final class ScreenMetalRenderer {
   }
 
   private func configureMetal() {
-    guard let device = MTLCreateSystemDefaultDevice() else { return fail("这台设备无法使用原生屏幕渲染") }
+    guard let device = MTLCreateSystemDefaultDevice() else { return fail(screenText(zh: "这台设备无法使用原生屏幕渲染", en: "This device can't render the screen natively", ja: "このデバイスではネイティブの画面描画を利用できません")) }
     surface.device = device
     surface.pixelFormat = .bgra8Unorm
     surface.framebufferOnly = true
@@ -217,7 +217,7 @@ private final class ScreenMetalRenderer {
       yuvPipeline = try pipeline("screenYUV", blend: false)
       bgraPipeline = try pipeline("screenBGRA", blend: false)
       cursorPipeline = try pipeline("screenRGBA", blend: true)
-    } catch { fail("原生屏幕渲染初始化失败") }
+    } catch { fail(screenText(zh: "原生屏幕渲染初始化失败", en: "Native screen rendering couldn't start", ja: "ネイティブの画面描画を初期化できませんでした")) }
   }
 
   func setCursor(_ image: CGImage, size: CGSize, hotspot: CGPoint) {
@@ -375,7 +375,7 @@ private final class ScreenMetalRenderer {
       || format == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
       || format == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
     guard isBGRA || is10BitBiPlanar || is8BitBiPlanar else {
-      return fail("原生屏幕收到不支持的像素格式", generation: life.generation)
+      return fail(screenText(zh: "原生屏幕收到不支持的像素格式", en: "The screen sent an unsupported pixel format", ja: "サポートされていないピクセル形式を受信しました"), generation: life.generation)
     }
 
     var heldTextures: [CVMetalTexture] = []
@@ -393,11 +393,11 @@ private final class ScreenMetalRenderer {
     let firstFormat: MTLPixelFormat = isBGRA ? .bgra8Unorm : (is10BitBiPlanar ? .r16Unorm : .r8Unorm)
     guard let first = texture(0, firstFormat, planar: planar),
           let pipeline = planar ? yuvPipeline : bgraPipeline else {
-      return fail("屏幕纹理创建失败", generation: life.generation)
+      return fail(screenText(zh: "屏幕纹理创建失败", en: "Couldn't create the screen texture", ja: "画面のテクスチャを作成できませんでした"), generation: life.generation)
     }
     let uv: MTLTexture? = planar ? texture(1, is10BitBiPlanar ? .rg16Unorm : .rg8Unorm, planar: true) : nil
     if planar, uv == nil {
-      return fail("屏幕色彩纹理创建失败", generation: life.generation)
+      return fail(screenText(zh: "屏幕色彩纹理创建失败", en: "Couldn't create the screen's color texture", ja: "画面のカラーテクスチャを作成できませんでした"), generation: life.generation)
     }
 
     let pass = MTLRenderPassDescriptor()
@@ -575,7 +575,7 @@ private final class ScreenMetalRenderer {
       }
       inFlight.signal()
       if buffer.status == .error {
-        self?.worker.perform { [weak self] in self?.fail("屏幕渲染失败，请重新连接", generation: life.generation) }
+        self?.worker.perform { [weak self] in self?.fail(screenText(zh: "屏幕渲染失败，请重新连接", en: "Screen rendering failed. Reconnect", ja: "画面の描画に失敗しました。再接続してください"), generation: life.generation) }
       }
     }
     command.present(drawable)

@@ -64,7 +64,6 @@ const RailTabButton = forwardRef<RNView, TabTriggerSlotProps & { tab: FloatingTa
       <PadSpringPressable
         {...props}
         ref={ref}
-        pressedOpacity={0.78}
         onPress={(event) => {
           if (!isFocused) haptics.selection();
           onPress?.(event);

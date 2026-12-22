@@ -7,6 +7,7 @@ import { RELAY_PATH, RelayClient, type MachineEntry, type MachineInfo, type Publ
 import { useAccount } from "./account";
 import { deviceIdentity } from "./identity";
 import { DEFAULT_HOST_URL } from "./settings";
+import { localText } from "./locale-text";
 import { clearAttachmentImageCaches } from "./image-cache";
 import { outboxStorage } from "./outbox-db";
 import { snapshotStorage } from "./snapshot-db";
@@ -140,7 +141,7 @@ function persist(saved: Saved): void {
 /** A change that only the gateway can make was asked for while it is out of reach. */
 export class GatewayUnreachable extends Error {
   constructor() {
-    super("连不上网关");
+    super(localText({ zh: "连不上网关", en: "Can't reach the gateway", ja: "ゲートウェイに接続できません" }));
     this.name = "GatewayUnreachable";
   }
 }

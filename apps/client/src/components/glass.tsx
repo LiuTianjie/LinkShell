@@ -2,7 +2,7 @@ import { BlurView } from "expo-blur";
 import { GlassView, isGlassEffectAPIAvailable, isLiquidGlassAvailable, type GlassViewProps } from "expo-glass-effect";
 import { useEffect, useState } from "react";
 import { AccessibilityInfo, Platform, StyleSheet, useColorScheme, View, type StyleProp, type ViewStyle } from "react-native";
-import { colors } from "@/theme/colors";
+import { colors, palette } from "@/theme/colors";
 
 const liquidGlass = isLiquidGlassAvailable() && isGlassEffectAPIAvailable();
 
@@ -41,9 +41,9 @@ export function Glass({
       <View
         style={[
           {
-            backgroundColor: tint ?? (dark ? "rgba(38,39,46,0.97)" : "rgba(252,252,255,0.97)"),
+            backgroundColor: tint ?? (dark ? palette.dark : palette.light).chrome,
             borderWidth: StyleSheet.hairlineWidth,
-            borderColor: dark ? "rgba(255,255,255,0.10)" : "rgba(10,12,40,0.08)",
+            borderColor: (dark ? palette.dark : palette.light).chromeBorder,
             boxShadow: dark ? "0 6px 24px rgba(0,0,0,0.5)" : "0 6px 24px rgba(20,24,60,0.12)",
           },
           style,

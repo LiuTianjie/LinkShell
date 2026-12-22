@@ -680,7 +680,7 @@ class LinkScreenView(
       audio = audio,
     )
     if (conn == null) {
-      onState(mapOf("state" to "failed", "message" to "屏幕地址无效，请重新连接"))
+      onState(mapOf("state" to "failed", "message" to ScreenText.text(context, "屏幕地址无效，请重新连接", "Invalid screen address. Reconnect", "画面のアドレスが無効です。再接続してください")))
       return
     }
     connection = conn
@@ -1119,7 +1119,7 @@ class LinkScreenView(
     if (attachRunnable != null) return
     if (SystemClock.elapsedRealtime() - attachStartMs > 5_000L) {
       if (active && !controlsReady) {
-        onState(mapOf("state" to "failed", "message" to "屏幕控制界面未能加载"))
+        onState(mapOf("state" to "failed", "message" to ScreenText.text(context, "屏幕控制界面未能加载", "The screen controls didn't load", "画面操作の UI を読み込めませんでした")))
       }
       return
     }
@@ -1234,6 +1234,7 @@ class LinkScreenView(
   companion object {
     private const val NATIVE_CHILD_OFFSET = 2
     private const val BRIDGE_NAME = "linkshellAndroidScreen"
+    // The host's words, kept as they are: the app compares them (`lib/screen-session.tsx`) and shows them in its own language.
     private const val SCREEN_TAKEN_MESSAGE = "屏幕画面被另一台设备接手了"
     private const val SCREEN_IDLE_MESSAGE = "长时间没有操作，画面已断开"
     private val ALLOWED_INPUT_KINDS = setOf(

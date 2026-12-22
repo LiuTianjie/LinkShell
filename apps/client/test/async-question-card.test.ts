@@ -6,6 +6,7 @@ import type { QuestionCard } from "../src/components/question-card";
 
 const actions = vi.hoisted(() => ({ answerAsync: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("@/lib/client", () => ({ useActions: () => actions }));
+vi.mock("@/lib/locale", () => ({ useLocale: () => ({ pick: (copy: { zh: string }) => copy.zh }) }));
 vi.mock("../src/components/question-card", () => ({ QuestionCard: () => null }));
 
 function card(question: AsyncQuestion) {

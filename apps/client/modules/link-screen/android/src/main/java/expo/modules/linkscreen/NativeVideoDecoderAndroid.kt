@@ -28,6 +28,9 @@ import java.util.concurrent.locks.ReentrantLock
  * - Synchronous `detachSurface()` releases `MediaCodec` before `SurfaceHolder.Callback.surfaceDestroyed`
  *   returns so SurfaceFlinger never encounters a dangling BufferQueue producer.
  */
+/** The decoder's terminal failure; the connection words it in the app's language. */
+internal const val HARDWARE_DECODE_FAILED = "hardware_decode_failed"
+
 internal class NativeVideoDecoderAndroid(
   private val maxFps: Int,
   private val onDecodeFeedback: (frameId: Int, ltrToken: Int, decodeOk: Int) -> Unit,
@@ -593,7 +596,7 @@ internal class NativeVideoDecoderAndroid(
       }
 
       if (terminalFailNow) {
-        onTerminalFailure("硬件视频解码失败")
+        onTerminalFailure(HARDWARE_DECODE_FAILED)
       }
     }
   }

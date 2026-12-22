@@ -9,7 +9,7 @@ import { Text } from "@/components/fixed-text";
 import type { HeaderMenuItem } from "@/components/header-actions";
 import { Icon } from "@/components/icon";
 import type { Panel } from "@/components/session-workspace";
-import { StatusDot, stateColor } from "@/components/status";
+import { StatusDot, sessionDot } from "@/components/status";
 import { useContentWidth } from "@/lib/content-width";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
@@ -106,8 +106,6 @@ export const PadSessionHeader = memo(function PadSessionHeader({
   title,
   cwdName,
   branch,
-  waiting,
-  running,
   online,
   started,
   hasSubagents,
@@ -124,8 +122,6 @@ export const PadSessionHeader = memo(function PadSessionHeader({
   title: string;
   cwdName: string;
   branch?: string;
-  waiting: boolean;
-  running: boolean;
   online: boolean;
   started: boolean;
   hasSubagents: boolean;
@@ -156,6 +152,7 @@ export const PadSessionHeader = memo(function PadSessionHeader({
   const showBranch = headerWidth === null || headerWidth >= 360;
   const paneMenu = useMemo(() => toAppMenuActions(moreMenuItems), [moreMenuItems]);
   const handleOpenScreen = onOpenScreen ?? (() => router.push("/screen"));
+  const dot = sessionDot(summary);
 
   return (
     <View
@@ -209,9 +206,7 @@ export const PadSessionHeader = memo(function PadSessionHeader({
           {title}
         </Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 5, minWidth: 0 }}>
-          {waiting || running || summary.state === "error" ? (
-            <StatusDot color={waiting ? colors.waiting : stateColor(summary.state)} />
-          ) : null}
+          {dot.marked ? <StatusDot color={dot.color} /> : null}
           <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, flexShrink: 1 }]}>
             {cwdName}
           </Text>

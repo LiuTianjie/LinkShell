@@ -1,5 +1,6 @@
 import Storage from "expo-sqlite/kv-store";
-import { useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
+import { currentLocale, pickLocaleText, type Locale } from "./locale-text";
 
 export interface TerminalSnippet {
   id: string;
@@ -9,13 +10,16 @@ export interface TerminalSnippet {
   autoEnter: boolean;
 }
 
+// Stored with the snippets, so it stays the source-language word; the hook shows it translated.
+const CLEAR_LABEL = "清屏 ^L";
+
 export const DEFAULT_TERMINAL_SNIPPETS: TerminalSnippet[] = [
   { id: "git-status", label: "git status", command: "git status", autoEnter: true },
   { id: "git-diff", label: "git diff", command: "git diff", autoEnter: true },
   { id: "tmux", label: "tmux", command: "tmux attach || tmux", autoEnter: true },
   { id: "pnpm-test", label: "pnpm test", command: "pnpm test", autoEnter: true },
   { id: "yes", label: "y ↵", command: "y", autoEnter: true },
-  { id: "clear", label: "清屏 ^L", command: "\x0c", autoEnter: false },
+  { id: "clear", label: CLEAR_LABEL, command: "\x0c", autoEnter: false },
   { id: "eof", label: "^D", command: "\x04", autoEnter: false },
   { id: "suspend", label: "^Z", command: "\x1a", autoEnter: false },
 ];
@@ -122,8 +126,17 @@ export function swipeKeySteps(deltaPx: number, stepPx = 18): number {
 const getSnippetsSnapshot = () => currentSnippets;
 const getOpenSnapshot = () => currentOpen;
 
+function localizedSnippets(snippets: TerminalSnippet[], locale: Locale): TerminalSnippet[] {
+  if (locale === "zh" || !snippets.some((item) => item.id === "clear" && item.label === CLEAR_LABEL)) return snippets;
+  const label = pickLocaleText(locale, { zh: CLEAR_LABEL, en: "Clear ^L", ja: "クリア ^L" });
+  return snippets.map((item) => (item.id === "clear" && item.label === CLEAR_LABEL ? { ...item, label } : item));
+}
+
 export function useTerminalSnippets(): TerminalSnippet[] {
-  return useSyncExternalStore(subscribe, getSnippetsSnapshot, getSnippetsSnapshot);
+  const snippets = useSyncExternalStore(subscribe, getSnippetsSnapshot, getSnippetsSnapshot);
+  // Read, not subscribed: the bar that shows the snippets re-renders through its own useLocale.
+  const locale = currentLocale();
+  return useMemo(() => localizedSnippets(snippets, locale), [snippets, locale]);
 }
 
 export function useTerminalSnippetsOpen(): boolean {

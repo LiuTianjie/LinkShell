@@ -16,6 +16,8 @@ import { LinkBase } from "@/lib/links";
 import { splitQuote, takeSideQuote, useSideQuotes, withQuote } from "@/lib/side-quote";
 import { useActions, useClient, useSessionSubscription } from "@/lib/client";
 import { haptics } from "@/lib/haptics";
+import { useLocale, type LocalizedTriplet } from "@/lib/locale";
+import { pickLocaleText, type Locale } from "@/lib/locale-text";
 import { agentLook } from "@/theme/agents";
 import { colors } from "@/theme/colors";
 import { mono, type, radius } from "@/theme/type";
@@ -25,15 +27,23 @@ const NEW = "new";
 /** Closer than this to the end counts as reading the latest: a growing answer is followed. */
 const FOLLOW_WITHIN = 48;
 /** Questions that make sense in any session, offered before the first one. */
-const SUGGESTIONS = ["刚才这一轮做了什么？", "到现在改了哪些文件？", "接下来打算怎么做？"];
+const SUGGESTIONS: LocalizedTriplet[] = [
+  { zh: "刚才这一轮做了什么？", en: "What did that turn do?", ja: "今のターンで何をした？" },
+  { zh: "到现在改了哪些文件？", en: "Which files changed so far?", ja: "ここまでに変えたファイルは？" },
+  { zh: "接下来打算怎么做？", en: "What's the plan next?", ja: "次はどうする予定？" },
+];
 /** The same, about a passage picked in a reply. */
-const QUOTE_SUGGESTIONS = ["解释一下这段", "为什么这样做？", "这样做有什么风险？"];
+const QUOTE_SUGGESTIONS: LocalizedTriplet[] = [
+  { zh: "解释一下这段", en: "Explain this part", ja: "この部分を説明して" },
+  { zh: "为什么这样做？", en: "Why this way?", ja: "なぜこうした？" },
+  { zh: "这样做有什么风险？", en: "Any risks here?", ja: "リスクはある？" },
+];
 
 /** How the agent answers a side question, in a line. */
-function howItAnswers(agent: string, name: string): string {
-  if (agent === "codex") return `${name} 在只读的临时分叉里回答，可以查看文件，不会改动任何东西。`;
-  if (agent === "agy" || agent === "antigravity") return `${name} 在只读沙箱里基于会话上下文回答，可以查看文件，不会改动当前会话。`;
-  return `${name} 依据会话到现在为止的内容回答，不使用工具。`;
+function howItAnswers(agent: string, name: string, locale: Locale): string {
+  if (agent === "codex") return pickLocaleText(locale, { zh: `${name} 在只读的临时分叉里回答，可以查看文件，不会改动任何东西。`, en: `${name} answers in a read-only temporary fork: it can read files but changes nothing.`, ja: `${name} は読み取り専用の一時フォークで回答します。ファイルは読めますが、何も変更しません。` });
+  if (agent === "agy" || agent === "antigravity") return pickLocaleText(locale, { zh: `${name} 在只读沙箱里基于会话上下文回答，可以查看文件，不会改动当前会话。`, en: `${name} answers from the session's context in a read-only sandbox: it can read files but won't change the session.`, ja: `${name} は読み取り専用サンドボックスでセッションの文脈から回答します。ファイルは読めますが、セッションは変更しません。` });
+  return pickLocaleText(locale, { zh: `${name} 依据会话到现在为止的内容回答，不使用工具。`, en: `${name} answers from the session so far, without using tools.`, ja: `${name} はここまでのセッション内容から回答し、ツールは使いません。` });
 }
 
 /**
@@ -56,6 +66,7 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
   const sides = useClient((state) => state.sides[id] ?? NO_SIDES);
   const online = useClient((state) => state.status === "online");
   const actions = useActions();
+  const { locale, pick } = useLocale();
   const insets = usePageInsets();
   const keyboardHeight = useKeyboardState((state) => state.height);
   // Nothing picked shows the latest one: coming back after closing the sheet
@@ -125,7 +136,7 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
       haptics.selection();
     } catch (error) {
       haptics.error();
-      Alert.alert("没能提问", error instanceof Error ? error.message : String(error));
+      Alert.alert(pick({ zh: "没能提问", en: "Couldn't ask", ja: "質問できませんでした" }), error instanceof Error ? error.message : String(error));
     } finally {
       setBusy(false);
     }
@@ -134,15 +145,15 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
   const close = () => {
     if (!current) return;
     const closing = current.sideId;
-    Alert.alert("结束这个旁支？", "旁支对话只在电脑的内存里，结束后这些问答就没有了。", [
-      { text: "取消", style: "cancel" },
+    Alert.alert(pick({ zh: "结束这个旁支？", en: "End this side chat?", ja: "このサイド会話を終了しますか？" }), pick({ zh: "旁支对话只在电脑的内存里，结束后这些问答就没有了。", en: "Side chats live only in the computer's memory. Ending this one discards its questions and answers.", ja: "サイド会話はコンピュータのメモリ上にだけあります。終了するとこの質問と回答は消えます。" }), [
+      { text: pick({ zh: "取消", en: "Cancel", ja: "キャンセル" }), style: "cancel" },
       {
-        text: "结束",
+        text: pick({ zh: "结束", en: "End", ja: "終了" }),
         style: "destructive",
         onPress: () => {
           haptics.selection();
           setSideId(undefined);
-          void actions.closeSide(id, closing).catch((error: unknown) => Alert.alert("没能结束", error instanceof Error ? error.message : String(error)));
+          void actions.closeSide(id, closing).catch((error: unknown) => Alert.alert(pick({ zh: "没能结束", en: "Couldn't end it", ja: "終了できませんでした" }), error instanceof Error ? error.message : String(error)));
         },
       },
     ]);
@@ -151,7 +162,7 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
   const running = !!current?.running;
   return (
     <>
-      {embedded ? null : <SheetHeader title="旁支对话" actions={[{ key: "close", label: "结束这个旁支", icon: { sf: "xmark.bin", md: "delete" }, onPress: close, disabled: !current }]} />}
+      {embedded ? null : <SheetHeader title={pick({ zh: "旁支对话", en: "Side Chat", ja: "サイド会話" })} actions={[{ key: "close", label: pick({ zh: "结束这个旁支", en: "End side chat", ja: "サイド会話を終了" }), icon: { sf: "xmark.bin", md: "delete" }, onPress: close, disabled: !current }]} />}
       <KeyboardAvoidingView behavior="padding" automaticOffset style={{ flex: 1 }}>
         {/* Shown with even one open, so a new question never hides the one there is; above the scroll, so switching needs no scrolling back. */}
         {sides.length > 0 ? (
@@ -159,7 +170,7 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
           <View style={{ flexDirection: "row", alignItems: "center", paddingTop: Platform.OS === "android" ? 14 : 4, paddingBottom: 10 }}>
             {/* Pinned ahead of the conversations, so it never scrolls out of reach. */}
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 16 }}>
-              <SideChip label="＋ 新的" accessibilityLabel="新的旁支" picked={!current} onPress={() => setSideId(NEW)} />
+              <SideChip label={pick({ zh: "＋ 新的", en: "+ New", ja: "＋ 新規" })} accessibilityLabel={pick({ zh: "新的旁支", en: "New side chat", ja: "新しいサイド会話" })} picked={!current} onPress={() => setSideId(NEW)} />
               {/* Where the scrolling chips start: a cut chip reads as scrolled, not broken. */}
               <View style={{ width: 1, height: 18, backgroundColor: colors.separator }} />
             </View>
@@ -167,7 +178,7 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
               {sides.map((entry, index) => (
                 <SideChip
                   key={entry.sideId}
-                  label={chipLabel(entry.messages[0]?.text) || `旁支 ${index + 1}`}
+                  label={chipLabel(entry.messages[0]?.text) || pick({ zh: `旁支 ${index + 1}`, en: `Side ${index + 1}`, ja: `サイド ${index + 1}` })}
                   picked={entry.sideId === current?.sideId}
                   running={entry.running}
                   onPress={() => setSideId(entry.sideId)}
@@ -176,7 +187,7 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
             </ScrollView>
             {/* A panel has no sheet bar to hold this. Always there, so the chips don't shift when it can't be used. */}
             {embedded ? (
-              <Pressable onPress={close} disabled={!current} accessibilityRole="button" accessibilityLabel="结束这个旁支" accessibilityState={{ disabled: !current }} hitSlop={4} style={({ pressed }) => ({ width: 44, height: 44, marginRight: 8, marginVertical: -7, alignItems: "center", justifyContent: "center", opacity: !current ? 0.3 : pressed ? 0.6 : 1 })}>
+              <Pressable onPress={close} disabled={!current} accessibilityRole="button" accessibilityLabel={pick({ zh: "结束这个旁支", en: "End side chat", ja: "サイド会話を終了" })} accessibilityState={{ disabled: !current }} hitSlop={4} style={({ pressed }) => ({ width: 44, height: 44, marginRight: 8, marginVertical: -7, alignItems: "center", justifyContent: "center", opacity: !current ? 0.3 : pressed ? 0.6 : 1 })}>
                 <Icon sf="xmark.bin" md="delete" size={17} color={colors.secondaryLabel} />
               </Pressable>
             ) : null}
@@ -197,7 +208,7 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
               }}
             >
               {!current ? (
-                <Intro agentName={look.name} how={howItAnswers(session?.agent ?? "", look.name)} quoting={!!quote} disabled={!online || busy} onAsk={(question) => void ask(question, false)} />
+                <Intro agentName={look.name} how={howItAnswers(session?.agent ?? "", look.name, locale)} quoting={!!quote} disabled={!online || busy} onAsk={(question) => void ask(question, false)} />
               ) : (
                 current.messages.map((message, index) => (
                   <SideMessageView key={message.id} message={message} answering={current.running && index === current.messages.length - 1} />
@@ -207,7 +218,7 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
           </LinkBase>
           {!atEnd && current ? (
             <Animated.View entering={FadeIn.duration(160)} exiting={FadeOut.duration(120)} pointerEvents="box-none" style={{ position: "absolute", left: 0, right: 0, bottom: 8, alignItems: "center" }}>
-              <Pressable onPress={toEnd} accessibilityRole="button" accessibilityLabel="回到最新" hitSlop={8}>
+              <Pressable onPress={toEnd} accessibilityRole="button" accessibilityLabel={pick({ zh: "回到最新", en: "Jump to latest", ja: "最新へ移動" })} hitSlop={8}>
                 <Glass interactive style={{ width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center" }}>
                   <Icon sf="arrow.down" md="arrow_downward" size={16} color={colors.label} weight="semibold" />
                 </Glass>
@@ -217,12 +228,12 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
         </View>
         {/* The keyboard covers the home indicator; a hardware keyboard (no height) does not. A panel stops above the screen's edge; its send button lines up with the conversation's. */}
         <View style={{ paddingHorizontal: 12, paddingTop: 8, paddingBottom: embedded ? 18 : keyboardHeight > insets.bottom ? 8 : Math.max(insets.bottom, 8) + 4, gap: 6 }}>
-          {!online ? <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 8 }]}>电脑离线，连上后才能提问。</Text> : null}
+          {!online ? <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 8 }]}>{pick({ zh: "电脑离线，连上后才能提问。", en: "The computer is offline. You can ask once it reconnects.", ja: "コンピュータがオフラインです。接続後に質問できます。" })}</Text> : null}
           <View style={{ padding: 6, paddingLeft: 4, borderRadius: radius.panel, borderCurve: "continuous", backgroundColor: colors.sheetCard }}>
           {quote ? (
             <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 4, paddingLeft: 10, paddingTop: 4 }}>
               <QuoteText text={quote} lines={3} fill />
-              <Pressable onPress={() => { haptics.selection(); setQuote(undefined); }} accessibilityRole="button" accessibilityLabel="不引用这段" hitSlop={6} style={{ width: 32, height: 32, marginTop: -4, alignItems: "center", justifyContent: "center" }}>
+              <Pressable onPress={() => { haptics.selection(); setQuote(undefined); }} accessibilityRole="button" accessibilityLabel={pick({ zh: "不引用这段", en: "Remove quote", ja: "引用を外す" })} hitSlop={6} style={{ width: 32, height: 32, marginTop: -4, alignItems: "center", justifyContent: "center" }}>
                 <Icon sf="xmark.circle.fill" md="cancel" size={17} color={colors.tertiaryLabel} />
               </Pressable>
             </View>
@@ -230,22 +241,22 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
           <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 6 }}>
             <TextInput
               ref={input}
-              accessibilityLabel="旁支问题"
+              accessibilityLabel={pick({ zh: "旁支问题", en: "Side question", ja: "サイドの質問" })}
               value={draft}
               onChangeText={setDraft}
               multiline
               maxLength={20_000}
               editable={online}
-              placeholder={quote ? "问问这段…" : current ? "接着问…" : `问 ${look.name}…`}
+              placeholder={quote ? pick({ zh: "问问这段…", en: "Ask about this…", ja: "この部分について質問…" }) : current ? pick({ zh: "接着问…", en: "Follow up…", ja: "続けて質問…" }) : pick({ zh: `问 ${look.name}…`, en: `Ask ${look.name}…`, ja: `${look.name} に質問…` })}
               placeholderTextColor={colors.placeholder as string}
               selectionColor={colors.accent}
               submitBehavior="newline"
               style={[type.callout, { flex: 1, minWidth: 0, minHeight: 44, maxHeight: 160, paddingHorizontal: 10, paddingTop: 11, paddingBottom: 9, color: colors.label }]}
             />
             {running && current ? (
-              <RoundButton label="停止回答" tone="stop" onPress={() => void actions.cancelSide(id, current.sideId).catch(() => {})} />
+              <RoundButton label={pick({ zh: "停止回答", en: "Stop answering", ja: "回答を停止" })} tone="stop" onPress={() => void actions.cancelSide(id, current.sideId).catch(() => {})} />
             ) : (
-              <RoundButton label={current ? "接着问" : "提问"} tone="send" busy={busy} disabled={!online || !draft.trim()} onPress={() => void ask(draft, true)} />
+              <RoundButton label={current ? pick({ zh: "接着问", en: "Follow up", ja: "続けて質問" }) : pick({ zh: "提问", en: "Ask", ja: "質問" })} tone="send" busy={busy} disabled={!online || !draft.trim()} onPress={() => void ask(draft, true)} />
             )}
           </View>
           </View>
@@ -257,21 +268,22 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
 
 /** Before the first question: what a side conversation is, and a few to start with. */
 function Intro({ agentName, how, quoting, disabled, onAsk }: { agentName: string; how: string; quoting: boolean; disabled: boolean; onAsk: (question: string) => void }) {
+  const { pick } = useLocale();
   return (
     <View style={{ flex: 1, justifyContent: "flex-end", gap: 14, paddingBottom: 4 }}>
       <View style={{ gap: 4 }}>
-        <Text style={[type.headline, { color: colors.label }]}>{quoting ? `问 ${agentName} 这一段，不打断会话` : `问 ${agentName} 一句，不打断会话`}</Text>
-        <Text style={[type.subhead, { color: colors.secondaryLabel }]}>问答不进入会话。{how}</Text>
+        <Text style={[type.headline, { color: colors.label }]}>{quoting ? pick({ zh: `问 ${agentName} 这一段，不打断会话`, en: `Ask ${agentName} about this, without interrupting`, ja: `この部分を ${agentName} に質問（セッションは中断しません）` }) : pick({ zh: `问 ${agentName} 一句，不打断会话`, en: `Ask ${agentName} something, without interrupting`, ja: `${agentName} に質問（セッションは中断しません）` })}</Text>
+        <Text style={[type.subhead, { color: colors.secondaryLabel }]}>{pick({ zh: "问答不进入会话。", en: "Side chats stay out of the session. ", ja: "質問と回答はセッションに入りません。" })}{how}</Text>
       </View>
       {/* Wrapped side by side: a short question needn't take a line of its own. */}
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-        {(quoting ? QUOTE_SUGGESTIONS : SUGGESTIONS).map((question) => (
+        {(quoting ? QUOTE_SUGGESTIONS : SUGGESTIONS).map((copy) => pick(copy)).map((question) => (
           <Pressable
             key={question}
             onPress={() => { haptics.selection(); onAsk(question); }}
             disabled={disabled}
             accessibilityRole="button"
-            accessibilityLabel={`问：${question}`}
+            accessibilityLabel={pick({ zh: `问：${question}`, en: `Ask: ${question}`, ja: `質問：${question}` })}
             accessibilityState={{ disabled }}
             style={({ pressed }) => ({ paddingHorizontal: 14, paddingVertical: 9, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.fill, opacity: disabled ? 0.45 : pressed ? 0.6 : 1 })}
           >
@@ -322,13 +334,14 @@ function SideChip({ label, accessibilityLabel, picked, running, onPress }: { lab
  */
 function SideActivity({ lines, live }: { lines: string[]; live: boolean }) {
   const [open, setOpen] = useState(false);
-  const summary = live ? lines[lines.length - 1]! : `执行了 ${lines.length} 步`;
+  const { pick } = useLocale();
+  const summary = live ? lines[lines.length - 1]! : pick({ zh: `执行了 ${lines.length} 步`, en: lines.length === 1 ? "Took 1 step" : `Took ${lines.length} steps`, ja: `${lines.length} ステップ実行` });
   return (
     <View style={{ gap: 4 }}>
       <Pressable
         onPress={() => { haptics.selection(); setOpen((value) => !value); }}
         accessibilityRole="button"
-        accessibilityLabel={open ? "收起步骤" : `${summary}，展开全部步骤`}
+        accessibilityLabel={open ? pick({ zh: "收起步骤", en: "Hide steps", ja: "ステップを閉じる" }) : pick({ zh: `${summary}，展开全部步骤`, en: `${summary}, show all steps`, ja: `${summary}、すべてのステップを表示` })}
         accessibilityState={{ expanded: open }}
         hitSlop={6}
         style={{ flexDirection: "row", alignItems: "center", gap: 8, alignSelf: "flex-start", maxWidth: "100%" }}
@@ -349,6 +362,7 @@ function SideActivity({ lines, live }: { lines: string[]; live: boolean }) {
 }
 
 function SideMessageView({ message, answering }: { message: SideMessage; answering: boolean }) {
+  const { pick } = useLocale();
   if (message.role === "user") {
     const { quote, question } = splitQuote(message.text);
     return (
@@ -365,10 +379,10 @@ function SideMessageView({ message, answering }: { message: SideMessage; answeri
       {answering && !message.text && !message.activity?.length ? (
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <ActivityIndicator size="small" color={colors.secondaryLabel} />
-          <Text style={[type.footnote, { color: colors.secondaryLabel }]}>正在回答…</Text>
+          <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{pick({ zh: "正在回答…", en: "Answering…", ja: "回答中…" })}</Text>
         </View>
       ) : null}
-      {message.error ? <Text style={[type.footnote, { color: message.error === "已停止" ? colors.secondaryLabel : colors.danger }]}>{message.error}</Text> : null}
+      {message.error ? <Text style={[type.footnote, { color: message.error === "已停止" ? colors.secondaryLabel : colors.danger }]}>{message.error === "已停止" ? pick({ zh: "已停止", en: "Stopped", ja: "停止しました" }) : message.error}</Text> : null}
     </View>
   );
 }

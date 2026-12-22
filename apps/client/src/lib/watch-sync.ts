@@ -10,6 +10,7 @@ import {
   WATCH_FOCUSED_ITEMS,
   WATCH_MAX_ITEMS,
   WATCH_TERMINAL_LIMIT,
+  WIRE_TEXT,
   watchPlainText,
   watchTimelineText,
   type AgentInfo,
@@ -39,6 +40,7 @@ import {
   type NativeWatchStatus,
 } from "../../modules/link-layout";
 import { mergeLiveViewsIntoSessions, sessionTransitionSignature, usePinnedSessionIds } from "./session-attention";
+import { currentLocale, localText, type Locale } from "./locale-text";
 import { holdTerminal } from "./terminal-attach";
 
 /* eslint-disable no-control-regex -- Terminal output contains ANSI escapes and backspace control bytes. */
@@ -218,8 +220,12 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
       result.push({
         id: item.id,
         kind: img.count > 0 && !text ? "image" : "user",
-        title: img.count > 0 ? `你 · 附图(${img.count})` : "你",
-        text: messageText(text) || `发送了 ${img.count} 张图片`,
+        // `role` places the bubble; Watch builds that predate it look for a title starting with 你.
+        role: "user",
+        title: img.count > 0
+          ? localText({ zh: `你 · 附图(${img.count})`, en: `You · Images (${img.count})`, ja: `あなた · 画像 (${img.count})` })
+          : localText({ zh: "你", en: "You", ja: "あなた" }),
+        text: messageText(text) || localText(WIRE_TEXT.imagesSent(img.count)),
         ...(img.base64 ? { imageBase64: img.base64, imageMimeType: img.mimeType } : {}),
         status: item.failed ? "failed" : item.pending ? "running" : "completed",
       });
@@ -230,8 +236,9 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
         result.push({
           id: item.id,
           kind: img.count > 0 && !text ? "image" : "assistant",
-          title: img.count > 0 ? `Agent · 附图(${img.count})` : "Agent",
-          text: text || `生成了 ${img.count} 张图片`,
+          role: "agent",
+          title: img.count > 0 ? localText({ zh: `Agent · 附图(${img.count})`, en: `Agent · Images (${img.count})`, ja: `Agent · 画像 (${img.count})` }) : "Agent",
+          text: text || localText({ zh: `生成了 ${img.count} 张图片`, en: `Made ${img.count} image${img.count === 1 ? "" : "s"}`, ja: `画像を ${img.count} 枚生成` }),
           ...(img.base64 ? { imageBase64: img.base64, imageMimeType: img.mimeType } : {}),
           status: item.streaming ? "running" : "completed",
         });
@@ -241,7 +248,7 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
           result.push({
             id: `${item.id}:q:${q.id}`,
             kind: "question",
-            title: "Agent 提问",
+            title: localText({ zh: "Agent 提问", en: "Agent question", ja: "Agent の質問" }),
             text: q.title.slice(0, 280),
             ...(q.options?.length
               ? { detail: q.options.map((opt) => `• ${opt}`).join("\n").slice(0, 220) }
@@ -257,7 +264,7 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
       result.push({
         id: item.id,
         kind: "thought",
-        title: "思考",
+        title: localText({ zh: "思考", en: "Thinking", ja: "思考" }),
         text,
         status: item.streaming ? "running" : "completed",
       });
@@ -272,7 +279,7 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
         const subName = subDetail?.name;
         const subModel = subDetail?.model;
         const taskText =
-          subDetail?.task?.trim() || cleanToolTitle(item.title) || item.name || "执行子 Agent 任务";
+          subDetail?.task?.trim() || cleanToolTitle(item.title) || item.name || localText({ zh: "执行子智能体 任务", en: "Subagent task", ja: "サブエージェントのタスク" });
         let subOutput = stripTerminalAnsi(item.output);
         if (!subOutput && item.sub?.items?.length) {
           for (let i = item.sub.items.length - 1; i >= 0; i -= 1) {
@@ -282,7 +289,7 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
               break;
             }
             if (subItem.kind === "tool" && subItem.title) {
-              subOutput = `正在执行: ${cleanToolTitle(subItem.title)}`;
+              subOutput = localText({ zh: `正在执行: ${cleanToolTitle(subItem.title)}`, en: `Running: ${cleanToolTitle(subItem.title)}`, ja: `実行中: ${cleanToolTitle(subItem.title)}` });
               break;
             }
           }
@@ -290,7 +297,7 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
         result.push({
           id: item.id,
           kind: "subagent",
-          title: subName ? `子 Agent · ${subName}` : `子 Agent · ${subType}`,
+          title: localText({ zh: `子智能体 · ${subName || subType}`, en: `Subagent · ${subName || subType}`, ja: `サブエージェント · ${subName || subType}` }),
           text: taskText.slice(0, 240),
           ...(subOutput ? { detail: subOutput.slice(-800) } : {}),
           subagentType: subType.slice(0, 48),
@@ -304,13 +311,13 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
       // 2. File Edit / Diff
       const diffInfo = summarizeDiffContent(item.content);
       if (diffInfo || item.toolKind === "edit") {
-        const pathStr = diffInfo?.filePath || item.locations?.[0]?.path || cleanToolTitle(item.title) || "文件修改";
+        const pathStr = diffInfo?.filePath || item.locations?.[0]?.path || cleanToolTitle(item.title) || localText({ zh: "文件修改", en: "File change", ja: "ファイル変更" });
         const shortFile = fileBaseName(pathStr);
         const detailText = diffInfo?.preview || stripTerminalAnsi(item.output);
         result.push({
           id: item.id,
           kind: "diff",
-          title: "文件修改",
+          title: localText({ zh: "文件修改", en: "File change", ja: "ファイル変更" }),
           text: shortFile.slice(0, 120),
           filePath: pathStr.slice(0, 180),
           ...(diffInfo ? { diffAdded: diffInfo.added, diffRemoved: diffInfo.removed } : {}),
@@ -321,7 +328,7 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
       }
 
       // 3. Regular Tool Call (command execution, search, read, MCP, etc.)
-      const rawTitle = cleanToolTitle(item.title) || item.name || "工具调用";
+      const rawTitle = cleanToolTitle(item.title) || item.name || localText({ zh: "工具调用", en: "Tool call", ja: "ツール呼び出し" });
       const cmdText = item.toolKind === "execute" ? tidyCommand(rawTitle) : rawTitle;
       const out = stripTerminalAnsi(item.output);
       const toolImages = extractImageBlocks(
@@ -334,12 +341,12 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
           item.detail?.type === "mcp"
             ? `MCP · ${item.detail.server}`
             : item.toolKind === "execute"
-              ? "执行命令"
+              ? localText({ zh: "执行命令", en: "Run command", ja: "コマンド実行" })
               : item.toolKind === "search"
-                ? "搜索代码"
+                ? localText({ zh: "搜索代码", en: "Search code", ja: "コード検索" })
                 : item.toolKind === "read"
-                  ? "读取文件"
-                  : "工具调用",
+                  ? localText({ zh: "读取文件", en: "Read file", ja: "ファイル読み込み" })
+                  : localText({ zh: "工具调用", en: "Tool call", ja: "ツール呼び出し" }),
         text: cmdText.slice(0, 200),
         ...(out ? { detail: out.slice(-1_200) } : {}),
         ...(toolImages.base64
@@ -355,7 +362,7 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
       result.push({
         id: item.id,
         kind: "plan",
-        title: item.title || "执行计划",
+        title: item.title || localText({ zh: "执行计划", en: "Plan", ja: "実行計画" }),
         text: text.slice(0, 360),
         status: item.entries.every((e) => e.status === "completed") ? "completed" : "running",
       });
@@ -364,7 +371,7 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
         result.push({
           id: item.id,
           kind: "question",
-          title: item.title.slice(0, 80) || "已回答问题",
+          title: item.title.slice(0, 80) || localText({ zh: "已回答问题", en: "Answered", ja: "回答済み" }),
           text: item.answers.map((a) => `${a.question}: ${a.answer}`).join("\n").slice(0, 280),
           status: "completed",
         });
@@ -373,7 +380,11 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
           id: item.id,
           kind: "permission",
           title: item.title.slice(0, 80),
-          text: item.optionName ? `已选择：${item.optionName}` : item.allowed === false ? "已拒绝" : "已允许",
+          text: item.optionName
+            ? localText({ zh: `已选择：${item.optionName}`, en: `Chose: ${item.optionName}`, ja: `選択：${item.optionName}` })
+            : item.allowed === false
+              ? localText({ zh: "已拒绝", en: "Denied", ja: "拒否しました" })
+              : localText({ zh: "已允许", en: "Allowed", ja: "許可しました" }),
           status: item.allowed === false ? "failed" : "completed",
         });
       }
@@ -381,7 +392,7 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
       result.push({
         id: item.id,
         kind: "error",
-        title: "错误",
+        title: localText({ zh: "错误", en: "Error", ja: "エラー" }),
         text: item.message.slice(0, 280),
         ...(item.hint ? { detail: item.hint.slice(0, 160) } : {}),
         status: "failed",
@@ -416,6 +427,8 @@ export interface BuildClientWatchSnapshotInput {
   itemLimits?: Record<string, number>;
   /** The session the watch last opened. */
   focusedSessionId?: string;
+  /** The app's language: the snapshot's own text, and the watch's, are in it. */
+  locale?: Locale;
   now?: number;
 }
 
@@ -536,6 +549,7 @@ export function buildClientWatchSnapshot(input: BuildClientWatchSnapshotInput): 
     workspaces,
     agentTiers,
     focusedSessionId: input.focusedSessionId,
+    locale: input.locale ?? currentLocale(),
     now: input.now,
   });
 }
@@ -590,9 +604,9 @@ export async function executeWatchCommand(
     let ctx = readCtx();
     if (command.kind === "select-computer") {
       const target = ctx.computers.find((item) => item.key === command.computerKey);
-      if (!target) return { ok: false, message: "未找到这台电脑" };
+      if (!target) return { ok: false, message: localText({ zh: "未找到这台电脑", en: "Computer not found", ja: "コンピュータが見つかりません" }) };
       ctx.selectComputer(command.computerKey);
-      return { ok: true, message: `已切换到 ${target.name}` };
+      return { ok: true, message: localText({ zh: `已切换到 ${target.name}`, en: `Switched to ${target.name}`, ja: `${target.name} に切り替えました` }) };
     }
 
     // A watch command is often what wakes the phone, and the link's own retry timer
@@ -606,13 +620,13 @@ export async function executeWatchCommand(
     }
 
     if (command.kind === "refresh") {
-      if (!online) return { ok: false, message: "暂时连不上电脑，请确认电脑在线后重试" };
+      if (!online) return { ok: false, message: localText({ zh: "暂时连不上电脑，请确认电脑在线后重试", en: "Can't reach the computer. Check that it's online and retry", ja: "コンピュータに接続できません。オンラインか確認して再試行してください" }) };
       await ctx.actions.refresh();
-      return { ok: true, message: "已同步最新状态" };
+      return { ok: true, message: localText({ zh: "已同步最新状态", en: "Up to date", ja: "最新の状態に同期しました" }) };
     }
 
     if (!online) {
-      return { ok: false, message: "电脑当前不在线，请稍后重试" };
+      return { ok: false, message: localText({ zh: "电脑当前不在线，请稍后重试", en: "The computer is offline. Try again later", ja: "コンピュータはオフラインです。後でもう一度お試しください" }) };
     }
 
     if (!wasOnline) {
@@ -623,16 +637,16 @@ export async function executeWatchCommand(
 
     if (command.kind === "open-session") {
       if (!isWatchCommandCurrent(command, ctx.computerKey, ctx.sessions[command.sessionId])) {
-        return { ok: false, message: "无法打开该会话" };
+        return { ok: false, message: localText({ zh: "无法打开该会话", en: "Can't open this session", ja: "このセッションを開けません" }) };
       }
       if (ctx.focusSession) ctx.focusSession(command.sessionId);
       else ctx.actions.openSession?.(command.sessionId);
-      return { ok: true, message: "已加载会话详情" };
+      return { ok: true, message: localText({ zh: "已加载会话详情", en: "Session loaded", ja: "セッションを読み込みました" }) };
     }
 
     if (command.kind === "load-earlier") {
       if (!isWatchCommandCurrent(command, ctx.computerKey, ctx.sessions[command.sessionId])) {
-        return { ok: false, message: "无法加载更早消息" };
+        return { ok: false, message: localText({ zh: "无法加载更早消息", en: "Can't load earlier messages", ja: "以前のメッセージを読み込めません" }) };
       }
       ctx.focusSession?.(command.sessionId);
       const nextLimit = ctx.onExpandTimeline ? ctx.onExpandTimeline(command.sessionId) : 28;
@@ -641,15 +655,15 @@ export async function executeWatchCommand(
       if (ctx.actions.loadEarlier && (!view || (currentCount < nextLimit && (view.startSeq ?? 0) > 0))) {
         await ctx.actions.loadEarlier(command.sessionId);
       }
-      return { ok: true, message: "已加载更早消息" };
+      return { ok: true, message: localText({ zh: "已加载更早消息", en: "Earlier messages loaded", ja: "以前のメッセージを読み込みました" }) };
     }
 
     if (command.kind === "create-session") {
       if (!isWatchCommandCurrent(command, ctx.computerKey, undefined)) {
-        return { ok: false, message: "新建会话参数无效" };
+        return { ok: false, message: localText({ zh: "新建会话参数无效", en: "Invalid new session request", ja: "新規セッションの指定が無効です" }) };
       }
       if (!ctx.actions.createSession) {
-        return { ok: false, message: "当前客户端不支持新建会话" };
+        return { ok: false, message: localText({ zh: "当前客户端不支持新建会话", en: "This app can't start sessions", ja: "このクライアントは新規セッションに対応していません" }) };
       }
       const promptText = command.prompt?.trim();
       const created = await ctx.actions.createSession({
@@ -659,52 +673,52 @@ export async function executeWatchCommand(
       });
       if (ctx.focusSession) ctx.focusSession(created.id);
       else ctx.actions.openSession?.(created.id);
-      return { ok: true, message: `已启动 ${command.agent} 会话` };
+      return { ok: true, message: localText({ zh: `已启动 ${command.agent} 会话`, en: `Started a ${command.agent} session`, ja: `${command.agent} のセッションを開始しました` }) };
     }
 
     if (command.kind === "create-terminal") {
       if (!isWatchCommandCurrent(command, ctx.computerKey, undefined)) {
-        return { ok: false, message: "新建终端参数无效" };
+        return { ok: false, message: localText({ zh: "新建终端参数无效", en: "Invalid new terminal request", ja: "新規ターミナルの指定が無効です" }) };
       }
       if (!ctx.createTerminal) {
-        return { ok: false, message: "当前客户端不支持新建终端" };
+        return { ok: false, message: localText({ zh: "当前客户端不支持新建终端", en: "This app can't open terminals", ja: "このクライアントは新規ターミナルに対応していません" }) };
       }
       const created = await ctx.createTerminal({
         cwd: command.cwd,
         command: command.command?.trim() || undefined,
       });
       await ctx.openTerminal?.(created.id);
-      return { ok: true, message: "已新建终端" };
+      return { ok: true, message: localText({ zh: "已新建终端", en: "Terminal opened", ja: "ターミナルを作成しました" }) };
     }
 
     if (command.kind === "open-terminal") {
       if (!isWatchCommandCurrent(command, ctx.computerKey, undefined)) {
-        return { ok: false, message: "无法打开该终端" };
+        return { ok: false, message: localText({ zh: "无法打开该终端", en: "Can't open this terminal", ja: "このターミナルを開けません" }) };
       }
       await ctx.openTerminal?.(command.terminalId);
-      return { ok: true, message: "已同步终端输出" };
+      return { ok: true, message: localText({ zh: "已同步终端输出", en: "Terminal output synced", ja: "ターミナル出力を同期しました" }) };
     }
 
     if (command.kind === "terminal-input") {
       if (!isWatchCommandCurrent(command, ctx.computerKey, undefined)) {
-        return { ok: false, message: "终端指令无效" };
+        return { ok: false, message: localText({ zh: "终端指令无效", en: "Invalid terminal command", ja: "ターミナルコマンドが無効です" }) };
       }
       if (!ctx.terminalInput) {
-        return { ok: false, message: "当前客户端不支持终端输入" };
+        return { ok: false, message: localText({ zh: "当前客户端不支持终端输入", en: "This app can't send terminal input", ja: "このクライアントはターミナル入力に対応していません" }) };
       }
       await ctx.terminalInput(command.terminalId, command.data);
-      return { ok: true, message: command.data === "\u0003" ? "已发送中断 (Ctrl+C)" : "已发送终端命令" };
+      return { ok: true, message: command.data === "\u0003" ? localText({ zh: "已发送中断 (Ctrl+C)", en: "Sent interrupt (Ctrl+C)", ja: "中断を送信しました (Ctrl+C)" }) : localText({ zh: "已发送终端命令", en: "Command sent", ja: "コマンドを送信しました" }) };
     }
 
     if (command.kind === "close-terminal") {
       if (!isWatchCommandCurrent(command, ctx.computerKey, undefined)) {
-        return { ok: false, message: "无法关闭该终端" };
+        return { ok: false, message: localText({ zh: "无法关闭该终端", en: "Can't close this terminal", ja: "このターミナルを閉じられません" }) };
       }
       if (!ctx.closeTerminal) {
-        return { ok: false, message: "当前客户端不支持关闭终端" };
+        return { ok: false, message: localText({ zh: "当前客户端不支持关闭终端", en: "This app can't close terminals", ja: "このクライアントはターミナルを閉じられません" }) };
       }
       await ctx.closeTerminal(command.terminalId);
-      return { ok: true, message: "已关闭终端" };
+      return { ok: true, message: localText({ zh: "已关闭终端", en: "Terminal closed", ja: "ターミナルを閉じました" }) };
     }
 
     const sessionId = command.kind === "action" ? command.action.sessionId : command.sessionId;
@@ -712,7 +726,7 @@ export async function executeWatchCommand(
     const permissions = ctx.views?.[sessionId]?.permissions ?? [];
 
     if (!isWatchCommandCurrent(command, ctx.computerKey, session, permissions)) {
-      return { ok: false, message: "任务状态或选项已变化，请刷新后重试" };
+      return { ok: false, message: localText({ zh: "任务状态或选项已变化，请刷新后重试", en: "The task or its options changed. Refresh and retry", ja: "タスクの状態か選択肢が変わりました。更新して再試行してください" }) };
     }
     // Approvals also come from the overview; everything else is sent from the session's own page.
     if (command.kind !== "action") ctx.focusSession?.(sessionId);
@@ -722,18 +736,18 @@ export async function executeWatchCommand(
         const { action } = command;
         if (action.kind === "permission") {
           await ctx.actions.respond(session!.id, action.requestId, action.optionId);
-          return { ok: true, message: `已处理：${action.label}` };
+          return { ok: true, message: localText({ zh: `已处理：${action.label}`, en: `Done: ${action.label}`, ja: `処理しました：${action.label}` }) };
         }
         if (action.kind === "answer") {
           await ctx.actions.answer(session!.id, action.requestId, [
             { id: action.questionId!, values: [action.optionId] },
           ]);
-          return { ok: true, message: `已回答：${action.label}` };
+          return { ok: true, message: localText({ zh: `已回答：${action.label}`, en: `Answered: ${action.label}`, ja: `回答しました：${action.label}` }) };
         }
         const question = session!.asyncQuestions?.find((item) => item.id === action.requestId);
-        if (!question) return { ok: false, message: "问题已处理或已过期" };
+        if (!question) return { ok: false, message: localText({ zh: "问题已处理或已过期", en: "This question was already handled or expired", ja: "この質問は処理済みか期限切れです" }) };
         await ctx.actions.answerAsync(session!.id, question, action.optionId);
-        return { ok: true, message: `已回答：${action.label}` };
+        return { ok: true, message: localText({ zh: `已回答：${action.label}`, en: `Answered: ${action.label}`, ja: `回答しました：${action.label}` }) };
       }
       case "prompt": {
         const pendingQ = session!.permission?.questions?.[0];
@@ -741,7 +755,7 @@ export async function executeWatchCommand(
           await ctx.actions.answer(session!.id, session!.permission.requestId, [
             { id: pendingQ.id, values: [command.text.trim()] },
           ]);
-          return { ok: true, message: "已提交回答" };
+          return { ok: true, message: localText({ zh: "已提交回答", en: "Answer sent", ja: "回答を送信しました" }) };
         }
         const delivery = await ctx.actions.send(
           session!.id,
@@ -749,36 +763,36 @@ export async function executeWatchCommand(
           // The command's id is stable across the watch's retries: the host delivers it once.
           { now: command.now, clientMessageId: command.id },
         );
-        if (delivery === "failed") return { ok: false, message: "发送失败，请稍后重试" };
+        if (delivery === "failed") return { ok: false, message: localText({ zh: "发送失败，请稍后重试", en: "Couldn't send. Try again later", ja: "送信に失敗しました。後でもう一度お試しください" }) };
         return {
           ok: true,
-          message: delivery === "queued" ? "已加入会话队列" : "已发送给 Agent",
+          message: delivery === "queued" ? localText({ zh: "已加入会话队列", en: "Queued", ja: "予約しました" }) : localText({ zh: "已发送给 Agent", en: "Sent to Agent", ja: "Agent に送信しました" }),
         };
       }
       case "set-config": {
         if (!ctx.actions.setConfig) {
-          return { ok: false, message: "当前客户端不支持修改配置" };
+          return { ok: false, message: localText({ zh: "当前客户端不支持修改配置", en: "This app can't change settings", ja: "このクライアントは設定の変更に対応していません" }) };
         }
         await ctx.actions.setConfig(session!.id, command.optionId, command.value);
-        return { ok: true, message: `已更新会话配置：${command.value}` };
+        return { ok: true, message: localText({ zh: `已更新会话配置：${command.value}`, en: `Session setting updated: ${command.value}`, ja: `セッション設定を更新しました：${command.value}` }) };
       }
       case "cancel": {
         await ctx.actions.cancel(session!.id);
-        return { ok: true, message: "已停止当前轮次" };
+        return { ok: true, message: localText({ zh: "已停止当前轮次", en: "Turn stopped", ja: "現在のターンを停止しました" }) };
       }
       case "takeover": {
         await ctx.actions.takeover(session!.id);
-        return { ok: true, message: "已在腕表接管会话" };
+        return { ok: true, message: localText({ zh: "已在腕表接管会话", en: "Taken over on Watch", ja: "Watch でセッションを引き継ぎました" }) };
       }
       case "release": {
         await ctx.actions.release(session!.id);
-        return { ok: true, message: "已交还电脑终端" };
+        return { ok: true, message: localText({ zh: "已交还电脑终端", en: "Handed back to the computer", ja: "コンピュータに操作を戻しました" }) };
       }
     }
   } catch (error) {
     return {
       ok: false,
-      message: error instanceof Error ? error.message : "操作未能完成，请在手机上查看",
+      message: error instanceof Error ? error.message : localText({ zh: "操作未能完成，请在手机上查看", en: "Couldn't finish. Check on your phone", ja: "操作を完了できませんでした。iPhone で確認してください" }),
     };
   }
 }
@@ -1045,6 +1059,7 @@ export function useIOSWatchSync(
     homeDir,
     now,
   } = input;
+  const locale = input.locale ?? currentLocale();
   const pinned = usePinnedSessionIds();
   const { status: watchStatus } = useWatchStatus();
   const watchInstalled = watchInstalledOverride ?? (watchStatus.paired && watchStatus.installed);
@@ -1090,6 +1105,7 @@ export function useIOSWatchSync(
       terminalOutputs,
       itemLimits,
       focusedSessionId,
+      locale,
       now,
       pinnedSessionIds: pinned,
     },
@@ -1112,6 +1128,7 @@ export function useIOSWatchSync(
       terminalOutputs,
       itemLimits,
       focusedSessionId,
+      locale,
       now,
       pinnedSessionIds: pinned,
     },
@@ -1289,7 +1306,7 @@ export function useIOSWatchSync(
       computerKey,
       computerName,
       pinned,
-    )}\n${focusedSessionId ?? ""}\n${JSON.stringify(itemLimits)}\n${computersKey}`;
+    )}\n${focusedSessionId ?? ""}\n${JSON.stringify(itemLimits)}\n${computersKey}\n${locale}`;
     const immediate = prevTransitionRef.current !== transitionKey;
     prevTransitionRef.current = transitionKey;
     scheduler.schedule(() => buildClientWatchSnapshot(latestRef.current.snapshotInput), { immediate });
@@ -1312,6 +1329,7 @@ export function useIOSWatchSync(
     focusedSessionId,
     now,
     pinned,
+    locale,
   ]);
 
   useEffect(() => {
@@ -1352,7 +1370,7 @@ export function useIOSWatchSync(
         const command = await consumeNativeWatchCommand(id);
         if (!command) {
           // Gone or expired on the native side; a reply that was already sent is not repeated.
-          await completeNativeWatchCommand(id, false, "操作已过期，请在手表上重试");
+          await completeNativeWatchCommand(id, false, localText({ zh: "操作已过期，请在手表上重试", en: "This action expired. Retry on your Watch", ja: "操作の期限が切れました。Watch で再試行してください" }));
           return;
         }
         const result = await executeWatchCommand(command, () => ctxRef.current);
@@ -1362,7 +1380,7 @@ export function useIOSWatchSync(
         await schedulerRef.current?.flushAfterUpdate(500);
         await completeNativeWatchCommand(id, result.ok, result.message);
       } catch (error) {
-        const message = error instanceof WatchCommandRejected ? error.message : "处理手表指令时出错";
+        const message = error instanceof WatchCommandRejected ? error.message : localText({ zh: "处理手表指令时出错", en: "Couldn't handle the Watch command", ja: "Watch のコマンド処理中にエラーが発生しました" });
         if (error instanceof WatchCommandRejected) rememberWatchCommand(id, { ok: false, message });
         await completeNativeWatchCommand(id, false, message);
       } finally {

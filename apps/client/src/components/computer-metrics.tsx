@@ -278,7 +278,7 @@ export function ComputerMetrics({ data }: { data: ReturnType<typeof useMachineMe
                     <Text style={[type.subhead, { color: colors.secondaryLabel }]}>{t("power.keepAwake")}</Text>
                     <View style={{ flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
                       {keepAwake.active ? <View style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.ok }} /> : null}
-                      <Text numberOfLines={1} style={[type.subhead, { color: colors.label, fontWeight: "500" }]}>
+                      <Text numberOfLines={1} style={[type.subhead, { flexShrink: 1, color: colors.label, fontWeight: "500" }]}>
                         {currentKeepAwakeLabel}
                       </Text>
                       <Icon

@@ -14,10 +14,14 @@ vi.mock("react", async (importOriginal) => {
   return {
     ...actual,
     useMemo: <T>(fn: () => T) => fn(),
+    // `useLocale` (the component reads the app's language) outside a renderer.
+    useCallback: <T>(fn: T) => fn,
+    useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
   };
 });
 
 vi.mock("expo-router", () => ({ router: { push: vi.fn() } }));
+vi.mock("expo-sqlite/kv-store", () => ({ default: { getItemSync: () => null, setItemSync: () => {} } }));
 vi.mock("react-native", () => ({
   ActivityIndicator: "ActivityIndicator",
   Pressable: "Pressable",
@@ -72,6 +76,7 @@ vi.mock("@/lib/session-attention", () => ({
   useIOSAttentionSync: (...args: unknown[]) => {
     attentionHarness.attentionArgs = args;
   },
+  useNativeAppLanguage: () => {},
 }));
 vi.mock("@/lib/watch-sync", () => ({
   useIOSWatchSync: (...args: unknown[]) => {
@@ -105,7 +110,7 @@ describe("ConnectionBanner Chinese error formatting & QR-paired IOSAttentionSync
     ];
 
     for (const [raw, expected] of cases) {
-      const result = formatConnectionDetail(raw);
+      const result = formatConnectionDetail(raw, "zh");
       expect(result).toBe(expected);
       expect(result).toMatch(/[\u4e00-\u9fff]/);
       // App Store 3.1.1: mobile UI copy never includes purchase links.
@@ -113,15 +118,32 @@ describe("ConnectionBanner Chinese error formatting & QR-paired IOSAttentionSync
     }
 
     // The RPC layer names the method and its limit; the banner says what it means.
-    expect(formatConnectionDetail("请求超时（machine.info，10000 ms）")).toBe("电脑没有响应");
-    expect(formatConnectionDetail("连接已断开 (machine.info)")).toBe("连接已断开");
-    expect(needsRepairing(formatConnectionDetail("not_paired"))).toBe(true);
-    expect(needsRepairing(formatConnectionDetail("bad_identity"))).toBe(true);
-    expect(needsRepairing(formatConnectionDetail("ECONNREFUSED"))).toBe(false);
-    expect(formatConnectionDetail(undefined)).toBeUndefined();
-    expect(formatConnectionDetail("   ")).toBeUndefined();
+    expect(formatConnectionDetail("请求超时（machine.info，10000 ms）", "zh")).toBe("电脑没有响应");
+    expect(formatConnectionDetail("连接已断开 (machine.info)", "zh")).toBe("连接已断开");
+    // Refusals are read from the raw detail (client-core's kind), never from the words shown.
+    expect(needsRepairing("not_paired")).toBe(true);
+    expect(needsRepairing("bad_identity")).toBe(true);
+    expect(needsRepairing("invalid machine signature")).toBe(true);
+    expect(needsRepairing("ECONNREFUSED")).toBe(false);
+    expect(needsRepairing("连接被拒绝，请确认电脑上的 LinkShell 正在运行")).toBe(false);
+    // The host's and the gateway's own wording of a refusal.
+    expect(needsRepairing("这台电脑不再信任这台设备，请重新配对")).toBe(true);
+    expect(formatConnectionDetail(undefined, "zh")).toBeUndefined();
+    expect(formatConnectionDetail("   ", "zh")).toBeUndefined();
     // Already-clean Chinese refusal copy passes through intact.
-    expect(formatConnectionDetail("这台电脑不再信任这台设备，请重新配对")).toBe("这台电脑不再信任这台设备，请重新配对");
+    expect(formatConnectionDetail("这台电脑不再信任这台设备，请重新配对", "zh")).toBe("这台电脑不再信任这台设备，请重新配对");
+    // Other languages get their own words, and a refusal still reads as one.
+    expect(formatConnectionDetail("connect ECONNREFUSED 192.168.1.20:7878", "en")).toBe("Connection refused. Make sure LinkShell is running on the computer");
+    expect(formatConnectionDetail("请求超时（machine.info，10000 ms）", "ja")).toBe("コンピュータが応答しません");
+    expect(formatConnectionDetail("not_paired", "en")).toBe("This computer no longer trusts this device. Pair again");
+    expect(formatConnectionDetail("not_allowed", "ja")).toBe("このコンピュータに接続する権限がありません");
+    // The link reports transport errors already in Chinese; other languages still get their own words.
+    expect(formatConnectionDetail("连接电脑超时，请检查网络连接", "en")).toBe("Timed out connecting to the computer. Check your network");
+    expect(formatConnectionDetail("连接已断开", "ja")).toBe("切断されました");
+    // The link's own "no answer" no longer shows in Chinese to everyone.
+    expect(formatConnectionDetail("电脑没有响应", "en")).toBe("The computer isn't responding");
+    expect(formatConnectionDetail("电脑没有响应", "zh")).toBe("电脑没有响应");
+    expect(needsRepairing("not_allowed")).toBe(true);
   });
 
   it("enables local Live Activities & Quick Actions once sessions and terminals load even without an account", () => {
@@ -157,7 +179,7 @@ describe("ConnectionBanner Chinese error formatting & QR-paired IOSAttentionSync
     expect(
       shouldHideConnectionBanner({
         status: "reconnecting",
-        formattedDetail: "这台电脑不再信任这台设备，请重新配对",
+        detail: "not_paired",
         settling: true,
         loaded: true,
       }),

@@ -11,7 +11,7 @@ import { setBackgroundTokenRefreshAllowed } from "@/lib/account";
 import { useClient, useConnection, useConnectionStatus } from "@/lib/client";
 import { useComputers } from "@/lib/computers";
 import { useLocale } from "@/lib/locale";
-import { buildAndroidStatusPayload, mergeLiveViewsIntoSessions } from "@/lib/session-attention";
+import { buildAndroidStatusPayload, mergeLiveViewsIntoSessions, useNativeAppLanguage } from "@/lib/session-attention";
 import { useTerminals } from "@/lib/terminals";
 
 function displayComputerName(computer: ReturnType<typeof useConnection>["computer"], fallback: string): string {
@@ -27,7 +27,8 @@ function displayComputerName(computer: ReturnType<typeof useConnection>["compute
 export function AndroidAttentionSync() {
   const { computer, link } = useConnection();
   const status = useConnectionStatus();
-  const { pick } = useLocale();
+  const { pick, locale, preference } = useLocale();
+  useNativeAppLanguage(locale, preference === "system");
   const sessionsById = useClient((s) => s.sessions);
   const sessionsLoaded = useClient((s) => s.sessionsLoaded);
   const views = useClient((s) => s.views);
@@ -90,6 +91,7 @@ export function AndroidAttentionSync() {
       terminals,
       online: status === "online",
       goals,
+      locale,
     });
 
     if (!payload.active) {
@@ -110,7 +112,7 @@ export function AndroidAttentionSync() {
     lastSignatureRef.current = signature;
     requestPermissionOnce();
     void syncNativeAndroidStatusNotification(payload);
-  }, [computer, goals, hasAnyComputer, pick, sessions, sessionsLoaded, status, terminals, terminalsLoaded]);
+  }, [computer, goals, hasAnyComputer, locale, pick, sessions, sessionsLoaded, status, terminals, terminalsLoaded]);
 
   // Zero-plaintext wakeup notices over the live tunnel also surface an urgent local alert on Android.
   useEffect(() => {
@@ -145,13 +147,13 @@ export function AndroidAttentionSync() {
         const targetSession = current.sessions.find((s) => s.id === notice.sessionId);
         const perm = targetSession?.permission;
         if (perm && !perm.url && !perm.questions?.length && perm.options?.length) {
-          const choices = permissionChoices(perm.options);
+          const choices = permissionChoices(perm.options, locale);
           const allow = choices.find((c) => c.role === "allow") ?? choices.find((c) => c.role === "always");
           const deny = choices.find((c) => c.role === "reject") ?? choices.find((c) => c.role === "stop");
           if (allow) {
             actions.push({
               id: `approve:${notice.sessionId}:${perm.requestId}`,
-              label: allow.label || "允许",
+              label: allow.label || pick({ zh: "允许", en: "Allow", ja: "許可" }),
               kind: "approve",
               computerKey: current.computer.key,
               sessionId: notice.sessionId,
@@ -163,7 +165,7 @@ export function AndroidAttentionSync() {
           if (deny) {
             actions.push({
               id: `deny:${notice.sessionId}:${perm.requestId}`,
-              label: deny.label || "拒绝",
+              label: deny.label || pick({ zh: "拒绝", en: "Deny", ja: "拒否" }),
               kind: "deny",
               computerKey: current.computer.key,
               sessionId: notice.sessionId,
@@ -194,7 +196,7 @@ export function AndroidAttentionSync() {
         actions = [
           {
             id: `open:${notice.sessionId}`,
-            label: "查看",
+            label: pick({ zh: "查看", en: "View", ja: "表示" }),
             kind: "open",
             computerKey: current.computer.key,
             sessionId: notice.sessionId,
@@ -220,7 +222,7 @@ export function AndroidAttentionSync() {
         actions,
       });
     });
-  }, [link, pick]);
+  }, [link, locale, pick]);
 
   return null;
 }

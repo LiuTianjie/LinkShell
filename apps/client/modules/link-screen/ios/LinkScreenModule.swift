@@ -29,6 +29,7 @@ public class LinkScreenModule: Module {
 /// React Native mounts the existing viewer WebView as our child. WebKit sends control
 /// messages straight to this receiver; React Native never transports frames or pointer moves.
 final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
+  // The host's words, kept as they are: the app compares them (`lib/screen-session.tsx`) and shows them in its own language.
   private static let screenTakenMessage = "屏幕画面被另一台设备接手了"
   private static let screenIdleMessage = "长时间没有操作，画面已断开"
 
@@ -627,7 +628,7 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     }
     guard attachment == nil else { return }
     if CACurrentMediaTime() - attachmentStarted > 5 {
-      if active { onState(["state": "failed", "message": "屏幕控制界面未能加载"]) }
+      if active { onState(["state": "failed", "message": screenText(zh: "屏幕控制界面未能加载", en: "The screen controls didn't load", ja: "画面操作の UI を読み込めませんでした")]) }
       return
     }
     let next = DispatchWorkItem { [weak self] in
@@ -669,7 +670,7 @@ final class LinkScreenView: ExpoView, UIGestureRecognizerDelegate {
     capabilitiesReceived = false
     guard let connection = ScreenConnection(url: url, maxFps: initialRate, renderer: renderer, metrics: metrics, audio: audio) else {
       renderer.removeFromSuperview(); self.renderer = nil
-      onState(["state": "failed", "message": "屏幕地址无效，请重新连接"])
+      onState(["state": "failed", "message": screenText(zh: "屏幕地址无效，请重新连接", en: "Invalid screen address. Reconnect", ja: "画面のアドレスが無効です。再接続してください")])
       return
     }
     self.connection = connection

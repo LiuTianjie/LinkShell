@@ -1,4 +1,5 @@
-import type { SessionState } from "@linkshell/wire";
+import { sessionDisplayState, sessionStateMarked, sessionStateTone, type SessionStateTone } from "@linkshell/client-core";
+import type { SessionSummary } from "@linkshell/wire";
 import { ActivityIndicator, View, type ColorValue } from "react-native";
 import { colors } from "@/theme/colors";
 
@@ -22,33 +23,25 @@ export function LinkDot({ health }: { health: LinkHealth }) {
 }
 
 /** Idle and done are the normal resting state: grey, never green. */
-export function stateColor(state: SessionState): ColorValue {
-  switch (state) {
+export function toneColor(tone: SessionStateTone): ColorValue {
+  switch (tone) {
     case "running":
       return colors.running;
     case "waiting":
       return colors.waiting;
-    case "error":
+    case "danger":
       return colors.danger;
     default:
       return colors.tertiaryLabel;
   }
 }
 
-/** `waiting` covers both approvals and questions; callers that know which say 等你确认 / 等你回答. */
-export function stateLabel(state: SessionState): string {
-  switch (state) {
-    case "running":
-      return "运行中";
-    case "waiting":
-      return "等你处理";
-    case "error":
-      return "出错";
-    case "offline":
-      return "离线";
-    case "unknown":
-      return "状态未确认";
-    default:
-      return "空闲";
-  }
+/**
+ * A session's dot by the rule the desktop uses too (client-core `sessionDisplayState`): a question
+ * or an approval waits on the person even while the agent keeps running; offline and unconfirmed
+ * are grey; idle gets no dot (`marked` false).
+ */
+export function sessionDot(session: SessionSummary): { marked: boolean; color: ColorValue } {
+  const state = sessionDisplayState(session);
+  return { marked: sessionStateMarked(state), color: toneColor(sessionStateTone(state)) };
 }

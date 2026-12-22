@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AppState, Platform } from "react-native";
 import { cancelNativeSpeech, hasNativeSpeechSupport, startNativeSpeech, stopNativeSpeech, subscribeNativeSpeech } from "../../modules/link-layout";
 import { haptics } from "./haptics";
+import { localText } from "./locale-text";
 import { VoiceSession, type VoicePhase } from "./voice-session";
 export { mergeVoiceTranscript } from "./voice-session";
 
@@ -50,7 +51,7 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
         // Ask only on an explicit voice action; SpeechRecognizer owns the microphone.
         const { AudioModule } = await import("expo-audio");
         const permission = await AudioModule.requestRecordingPermissionsAsync();
-        if (!permission.granted) return { ok: false, reason: "请在系统设置中允许 LinkShell 使用麦克风" };
+        if (!permission.granted) return { ok: false, reason: localText({ zh: "请在系统设置中允许 LinkShell 使用麦克风", en: "Allow LinkShell to use the microphone in Settings", ja: "設定で LinkShell にマイクの使用を許可してください" }) };
         if (!isCurrent() || !mounted.current || AppState.currentState !== "active") return { ok: false };
       }
       return startNativeSpeech(callbacks.current.localeId);

@@ -128,6 +128,7 @@ const {
 } = await import("../src/lib/watch-sync");
 const { WatchCommandRejected } = await import("../modules/link-layout");
 const { holdTerminal } = await import("../src/lib/terminal-attach");
+const { currentLocale, registerLocaleSource } = await import("../src/lib/locale-text");
 
 const permission: PendingPermissionSummary = {
   requestId: "req-42",
@@ -1108,5 +1109,30 @@ describe("Apple Watch client synchronization & command execution", () => {
     await Promise.all([p2, p3]);
     expect(send).toHaveBeenCalledTimes(2);
     scheduler.dispose();
+  });
+
+  it("marks who wrote each row and writes the snapshot in the app's language", () => {
+    const view = {
+      sessionId: "s-run", lastSeq: 3, startSeq: 0,
+      items: [
+        { kind: "user", id: "u-1", ts: 1000, blocks: [{ type: "image", mimeType: "image/png", data: "AAAA" }] },
+        { kind: "agent", id: "a-1", ts: 1200, text: "done", streaming: false },
+      ],
+      index: { "u-1": 0, "a-1": 1 }, permissions: [], config: [], commands: [], state: "idle", turnActive: false,
+    } as unknown as Parameters<typeof extractWatchTimelineItems>[0];
+    const previous = currentLocale();
+    try {
+      // Chinese keeps the title older Watch builds place the bubble by; the role says it for newer ones.
+      registerLocaleSource(() => "zh");
+      expect(extractWatchTimelineItems(view)[0]).toMatchObject({ kind: "image", role: "user", title: "你 · 附图(1)" });
+      registerLocaleSource(() => "en");
+      const [mine, theirs] = extractWatchTimelineItems(view);
+      expect(mine).toMatchObject({ kind: "image", role: "user", title: "You · Images (1)", text: "Sent 1 image" });
+      expect(theirs).toMatchObject({ kind: "assistant", role: "agent" });
+      const snapshot = buildClientWatchSnapshot({ computerKey: "relay:mac", computerName: "Mac", sessions: [], terminals: [], online: true, locale: "ja" });
+      expect(snapshot).toMatchObject({ locale: "ja", statusLabel: "アクティブなタスクはありません" });
+    } finally {
+      registerLocaleSource(() => previous);
+    }
   });
 });

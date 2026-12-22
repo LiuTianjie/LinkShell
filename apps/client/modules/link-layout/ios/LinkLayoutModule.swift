@@ -46,9 +46,9 @@ private struct LiveActivitySyncInput: Sendable {
     self.active = (payload["active"] as? Bool) ?? false
     self.online = (payload["online"] as? Bool) ?? false
     self.computerKey = (rawKey?.isEmpty == false) ? rawKey : nil
-    self.computerName = (payload["computerName"] as? String) ?? "电脑"
+    self.computerName = (payload["computerName"] as? String) ?? appText(zh: "电脑", en: "Computer", ja: "コンピュータ")
     self.phase = (payload["phase"] as? String) ?? "running"
-    self.title = (payload["title"] as? String) ?? "会话进行中"
+    self.title = (payload["title"] as? String) ?? appText(zh: "会话进行中", en: "Session in progress", ja: "セッション進行中")
     self.subtitle = (payload["subtitle"] as? String) ?? ""
     self.project = (payload["project"] as? String) ?? ""
     self.agent = (payload["agent"] as? String) ?? "claude"
@@ -183,9 +183,17 @@ public class LinkLayoutModule: Module {
       scene?.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
     }.runOnQueue(.main)
 
+    // The app's language for what iOS draws without JavaScript (Live Activity, notification buttons,
+    // these replies); nil follows the system again.
+    AsyncFunction("setAppLanguage") { (locale: String?) in
+      let before = AppLanguage.current
+      AppLanguage.store(locale)
+      if AppLanguage.current != before { LocalApprovalNotifications.shared.refreshCategory() }
+    }
+
     AsyncFunction("startSpeech") { [weak self] (localeId: String?, promise: Promise) in
       guard let self else {
-        promise.resolve(["ok": false, "reason": "模块已卸载"])
+        promise.resolve(["ok": false, "reason": appText(zh: "模块已卸载", en: "The module was unloaded", ja: "モジュールが解放されました")])
         return
       }
       self.startNativeSpeech(localeId: localeId, promise: promise)
@@ -410,7 +418,7 @@ public class LinkLayoutModule: Module {
       guard let self else { return }
       #if !targetEnvironment(simulator)
       guard authStatus == .authorized else {
-        promise.resolve(["ok": false, "reason": "请在系统设置中允许 LinkShell 使用语音识别"])
+        promise.resolve(["ok": false, "reason": appText(zh: "请在系统设置中允许 LinkShell 使用语音识别", en: "Allow LinkShell to use Speech Recognition in Settings", ja: "設定で LinkShell の音声認識を許可してください")])
         return
       }
       #endif
@@ -426,7 +434,7 @@ public class LinkLayoutModule: Module {
           guard let self else { return }
           #if !targetEnvironment(simulator)
           guard granted else {
-            promise.resolve(["ok": false, "reason": "请在系统设置中允许 LinkShell 使用麦克风"])
+            promise.resolve(["ok": false, "reason": appText(zh: "请在系统设置中允许 LinkShell 使用麦克风", en: "Allow LinkShell to use the microphone in Settings", ja: "設定で LinkShell のマイクを許可してください")])
             return
           }
           #endif

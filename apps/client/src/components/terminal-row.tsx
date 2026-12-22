@@ -6,7 +6,10 @@ import { Alert, useColorScheme, View } from "react-native";
 import { useConnection } from "@/lib/client";
 import { baseName, relativeTime } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
+import { localText } from "@/lib/locale-text";
 import { terminalState } from "@/lib/terminals";
+import brandColors from "@/theme/brand-colors.json";
 import { colors } from "@/theme/colors";
 import { Icon } from "./icon";
 import { ListRow, type RowPosition } from "./session-row";
@@ -19,18 +22,31 @@ export function openTerminal(id: string) {
 function confirmDeleteTerminal(terminal: TerminalInfo, close: () => void) {
   const state = terminalState(terminal);
   Alert.alert(
-    state.ended ? `删除“${state.title}”？` : `关闭并删除“${state.title}”？`,
-    state.ended ? "这条终端记录会从列表里移除。" : "正在运行的终端进程会被停止，并从列表里移除。",
+    state.ended
+      ? localText({ zh: `删除“${state.title}”？`, en: `Delete "${state.title}"?`, ja: `「${state.title}」を削除しますか？` })
+      : localText({ zh: `关闭并删除“${state.title}”？`, en: `Close and delete "${state.title}"?`, ja: `「${state.title}」を閉じて削除しますか？` }),
+    state.ended
+      ? localText({ zh: "这条终端记录会从列表里移除。", en: "This terminal record will be removed from the list.", ja: "このターミナルの記録は一覧から削除されます。" })
+      : localText({ zh: "正在运行的终端进程会被停止，并从列表里移除。", en: "The running terminal process will be stopped and removed from the list.", ja: "実行中のターミナルプロセスは停止され、一覧から削除されます。" }),
     [
-      { text: "取消", style: "cancel" },
+      { text: localText({ zh: "取消", en: "Cancel", ja: "キャンセル" }), style: "cancel" },
       {
-        text: "删除",
+        text: localText({ zh: "删除", en: "Delete", ja: "削除" }),
         style: "destructive",
         onPress: close,
       },
     ],
   );
 }
+
+/** The terminal tile is a mark like an agent's, dark in both appearances: a console square with a green prompt. */
+const TERMINAL_TILE = {
+  light: "#1d1e24",
+  // Lifted off dark cards so it never sinks into them.
+  dark: "#2c2d35",
+  prompt: brandColors.diffAddText[1],
+  ended: "#8b8d98",
+} as const;
 
 /** A terminal's icon, sized like an agent tile: a console square. An ended one keeps its tile and greys its prompt. */
 export function TerminalTile({ size = 20, dimmed = false, busy = false }: { size?: number; dimmed?: boolean; busy?: boolean }) {
@@ -43,16 +59,15 @@ export function TerminalTile({ size = 20, dimmed = false, busy = false }: { size
           height: size,
           borderRadius: size * 0.26,
           borderCurve: "continuous",
-          // Lifted off dark cards so it never sinks into them.
-          backgroundColor: dark ? "#2c2d35" : "#1d1e24",
+          backgroundColor: dark ? TERMINAL_TILE.dark : TERMINAL_TILE.light,
           alignItems: "center",
           justifyContent: "center",
         }}
       >
-        <Icon sf="chevron.right" md="chevron_right" size={size * 0.56} color={dimmed ? "#8b8d98" : "#7fddb4"} weight="bold" />
+        <Icon sf="chevron.right" md="chevron_right" size={size * 0.56} color={dimmed ? TERMINAL_TILE.ended : TERMINAL_TILE.prompt} weight="bold" />
       </View>
       {busy ? (
-        <View style={{ position: "absolute", right: -4, bottom: -4, padding: 1.5, borderRadius: 6, backgroundColor: colors.card }}>
+        <View style={{ position: "absolute", right: -4, bottom: -4, padding: 1.5, borderRadius: 999, backgroundColor: colors.card }}>
           <StatusDot />
         </View>
       ) : null}
@@ -72,6 +87,7 @@ export const TerminalRow = memo(function TerminalRow({
   now: number;
 }) {
   const { link } = useConnection();
+  const { pick } = useLocale();
   const state = terminalState(terminal);
   const project = showProject && !state.named ? baseName(terminal.cwd) : undefined;
   return (
@@ -86,10 +102,10 @@ export const TerminalRow = memo(function TerminalRow({
       warn={state.failed}
       position={position}
       onPress={() => openTerminal(terminal.id)}
-      accessibilityLabel={["终端", state.title, project, state.detail].filter(Boolean).join("，")}
+      accessibilityLabel={[pick({ zh: "终端", en: "Terminal", ja: "ターミナル" }), state.title, project, state.detail].filter(Boolean).join(pick({ zh: "，", en: ", ", ja: "、" }))}
       menu={[
         {
-          title: "复制工作目录",
+          title: pick({ zh: "复制工作目录", en: "Copy Working Directory", ja: "作業ディレクトリをコピー" }),
           icon: { sf: "folder", md: "folder" },
           onPress: () => {
             void Clipboard.setStringAsync(terminal.cwd);
@@ -97,7 +113,7 @@ export const TerminalRow = memo(function TerminalRow({
           },
         },
         {
-          title: "删除",
+          title: pick({ zh: "删除", en: "Delete", ja: "削除" }),
           icon: { sf: "trash", md: "delete" },
           destructive: true,
           onPress: () =>
@@ -105,7 +121,7 @@ export const TerminalRow = memo(function TerminalRow({
               void link
                 .call("terminals.close", { terminalId: terminal.id })
                 .then(() => haptics.success())
-                .catch((error: unknown) => Alert.alert("删除失败", error instanceof Error ? error.message : String(error)));
+                .catch((error: unknown) => Alert.alert(pick({ zh: "删除失败", en: "Delete failed", ja: "削除に失敗しました" }), error instanceof Error ? error.message : String(error)));
             }),
         },
       ]}

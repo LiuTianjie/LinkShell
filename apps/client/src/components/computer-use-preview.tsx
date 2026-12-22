@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, { runOnJS, useAnimatedStyle, useSharedValue } from "react-native-reanimated";
 import { useConnection } from "@/lib/client";
+import { useLocale } from "@/lib/locale";
 import { Modal, Pressable, View } from "react-native";
 import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useComputerPreview } from "@/lib/use-computer-preview";
@@ -18,11 +19,12 @@ function SessionComputerUse({ sessionId, bounds }: { sessionId: string; bounds: 
   const positionKey = JSON.stringify([computer.key, sessionId]);
   const { frame, mode, setMode } = useComputerPreview(sessionId);
   const [expanded, setExpanded] = useState(false);
+  const { pick } = useLocale();
   if (mode === "hidden") return null;
   if (mode === "collapsed") return (
     <MovablePreview positionKey={positionKey} bounds={bounds} width={44} height={44}>
       <Glass interactive style={{ borderRadius: 22 }}>
-        <Pressable accessibilityRole="button" accessibilityLabel="展开电脑画面" onPress={() => setMode("shown")} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
+        <Pressable accessibilityRole="button" accessibilityLabel={pick({ zh: "展开电脑画面", en: "Show computer screen", ja: "PC の画面を表示" })} onPress={() => setMode("shown")} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
           <Icon sf="desktopcomputer" md="desktop_windows" size={20} color={colors.label} />
         </Pressable>
       </Glass>
@@ -35,18 +37,18 @@ function SessionComputerUse({ sessionId, bounds }: { sessionId: string; bounds: 
     <>
       <MovablePreview positionKey={positionKey} bounds={bounds} width={width} height={height}>
       <View style={{ borderRadius: radius.control, borderCurve: "continuous", backgroundColor: colors.card, boxShadow: "0 6px 24px rgba(0,0,0,0.14)" }}>
-        <Pressable accessibilityRole="imagebutton" accessibilityLabel="放大电脑画面" onPress={() => setExpanded(true)} style={{ height, borderRadius: radius.control, overflow: "hidden" }}>
+        <Pressable accessibilityRole="imagebutton" accessibilityLabel={pick({ zh: "放大电脑画面", en: "Enlarge computer screen", ja: "PC の画面を拡大" })} onPress={() => setExpanded(true)} style={{ height, borderRadius: radius.control, overflow: "hidden" }}>
           <Image source={{ uri: frame.uri }} style={{ width: "100%", height: "100%" }} contentFit="contain" cachePolicy="none" />
         </Pressable>
         <View style={{ position: "absolute", top: 0, right: 0, flexDirection: "row" }}>
-          <Pressable accessibilityRole="button" accessibilityLabel="收起电脑画面" onPress={() => setMode("collapsed")} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
+          <Pressable accessibilityRole="button" accessibilityLabel={pick({ zh: "收起电脑画面", en: "Minimize computer screen", ja: "PC の画面を最小化" })} onPress={() => setMode("collapsed")} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
             {({ pressed }) => (
               <View pointerEvents="none" style={{ width: 28, height: 28, borderRadius: 14, backgroundColor: pressed ? "rgba(0,0,0,0.58)" : "rgba(0,0,0,0.28)", alignItems: "center", justifyContent: "center" }}>
                 <Icon sf="chevron.down" md="expand_more" size={12} color="rgba(255,255,255,0.85)" />
               </View>
             )}
           </Pressable>
-          <Pressable accessibilityRole="button" accessibilityLabel="关闭电脑画面" onPress={() => setMode("hidden")} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
+          <Pressable accessibilityRole="button" accessibilityLabel={pick({ zh: "关闭电脑画面", en: "Close computer screen", ja: "PC の画面を閉じる" })} onPress={() => setMode("hidden")} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
             {({ pressed }) => (
               <View pointerEvents="none" style={{ width: 28, height: 28, borderRadius: 14, backgroundColor: pressed ? "rgba(0,0,0,0.58)" : "rgba(0,0,0,0.28)", alignItems: "center", justifyContent: "center" }}>
                 <Icon sf="xmark" md="close" size={12} color="rgba(255,255,255,0.85)" />
@@ -67,10 +69,11 @@ function SessionComputerUse({ sessionId, bounds }: { sessionId: string; bounds: 
 
 function ExpandedPreview({ uri, onClose }: { uri: string; onClose: () => void }) {
   const insets = useSafeAreaInsets();
+  const { pick } = useLocale();
   return (
     <View style={{ flex: 1, paddingHorizontal: 16, paddingTop: insets.top + 8, paddingBottom: insets.bottom + 16 }}>
       <View style={{ alignItems: "flex-end" }}>
-        <Pressable accessibilityRole="button" accessibilityLabel="关闭放大画面" onPress={onClose} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
+        <Pressable accessibilityRole="button" accessibilityLabel={pick({ zh: "关闭放大画面", en: "Close enlarged view", ja: "拡大表示を閉じる" })} onPress={onClose} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
           <Icon sf="xmark" md="close" size={20} color={colors.label} />
         </Pressable>
       </View>

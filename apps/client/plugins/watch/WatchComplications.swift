@@ -4,13 +4,13 @@ import SwiftUI
 import WidgetKit
 
 extension WatchSnapshot {
-  public static let previewSample = WatchSnapshot(
+  public static var previewSample: WatchSnapshot { WatchSnapshot(
     version: 1,
     generatedAt: Date().timeIntervalSince1970 * 1000,
     computerKey: "local:mac",
     computerName: "MacBook Pro",
     online: true,
-    statusLabel: "1 项等待确认 · 2 运行中",
+    statusLabel: watchText(zh: "1 项等待确认 · 2 运行中", en: "1 waiting · 2 running", ja: "確認待ち 1 · 実行中 2"),
     waitingCount: 1,
     runningCount: 2,
     failedCount: 0,
@@ -21,8 +21,8 @@ extension WatchSnapshot {
     sessions: [
       WatchSession(
         id: "sample-1",
-        title: "整理发布说明",
-        subtitle: "正在运行测试",
+        title: watchText(zh: "整理发布说明", en: "Write release notes", ja: "リリースノートを整理"),
+        subtitle: watchText(zh: "正在运行测试", en: "Running tests", ja: "テストを実行中"),
         project: "claude-remote",
         cwd: "~/claude-remote",
         branch: "main",
@@ -36,9 +36,9 @@ extension WatchSnapshot {
         pinned: true,
         promptTitle: nil,
         commandPreview: "pnpm test",
-        detailPreview: "已更新 3 个文件",
+        detailPreview: watchText(zh: "已更新 3 个文件", en: "Updated 3 files", ja: "3 ファイルを更新"),
         goal: nil,
-        planProgress: WatchPlanProgress(completed: 3, total: 4, currentStep: "运行测试"),
+        planProgress: WatchPlanProgress(completed: 3, total: 4, currentStep: watchText(zh: "运行测试", en: "Run tests", ja: "テスト実行")),
         actions: nil,
         hasMoreActions: false,
         items: nil,
@@ -49,7 +49,7 @@ extension WatchSnapshot {
       )
     ],
     terminals: []
-  )
+  ) }
 }
 
 public struct WatchComplicationEntry: TimelineEntry {
@@ -116,13 +116,13 @@ struct WatchFaceSummary {
     unsynced = snapshot.isUnsynced
     stale = snapshot.isStale(at: date)
     if snapshot.waitingCount > 0 {
-      phase = "waiting_for_approval"; count = snapshot.waitingCount; label = "\(snapshot.waitingCount) 待确认"
+      phase = "waiting_for_approval"; count = snapshot.waitingCount; label = watchText(zh: "\(snapshot.waitingCount) 待确认", en: "\(snapshot.waitingCount) waiting", ja: "確認待ち \(snapshot.waitingCount)")
     } else if snapshot.failedCount > 0 {
-      phase = "failed"; count = snapshot.failedCount; label = "\(snapshot.failedCount) 出错"
+      phase = "failed"; count = snapshot.failedCount; label = watchText(zh: "\(snapshot.failedCount) 出错", en: "\(snapshot.failedCount) failed", ja: "エラー \(snapshot.failedCount)")
     } else if snapshot.runningCount > 0 {
-      phase = "running"; count = snapshot.runningCount; label = "\(snapshot.runningCount) 运行中"
+      phase = "running"; count = snapshot.runningCount; label = watchText(zh: "\(snapshot.runningCount) 运行中", en: "\(snapshot.runningCount) running", ja: "実行中 \(snapshot.runningCount)")
     } else {
-      phase = "completed"; count = 0; label = snapshot.online ? "空闲" : "离线"
+      phase = "completed"; count = 0; label = snapshot.online ? watchText(zh: "空闲", en: "Idle", ja: "待機中") : watchText(zh: "离线", en: "Offline", ja: "オフライン")
     }
   }
 
@@ -159,7 +159,7 @@ public struct WatchComplicationCircularView: View {
       }
     }
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel(face.unsynced ? "LinkShell 尚未同步" : "LinkShell \(face.label)")
+    .accessibilityLabel(face.unsynced ? watchText(zh: "LinkShell 尚未同步", en: "LinkShell not synced yet", ja: "LinkShell 未同期") : "LinkShell \(face.label)")
   }
 }
 
@@ -178,7 +178,7 @@ public struct WatchComplicationRectangularView: View {
       VStack(alignment: .leading, spacing: 1) {
         Label("LinkShell", systemImage: "terminal.fill")
           .font(.headline).widgetAccentable()
-        Text("打开腕表 App 连接电脑")
+        Text(watchText(zh: "打开腕表 App 连接电脑", en: "Open the Watch app to connect", ja: "Watch アプリを開いて接続"))
           .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -190,7 +190,10 @@ public struct WatchComplicationRectangularView: View {
           Text(face.label)
             .font(.caption2.weight(.semibold))
             .foregroundStyle(face.color)
+            .lineLimit(1)
             .widgetAccentable()
+            // The count is the point of the face; the "last synced" time beside it gives way first.
+            .layoutPriority(1)
           Spacer(minLength: 2)
           if face.stale {
             Text(Date(timeIntervalSince1970: snapshot.generatedAt / 1000), style: .relative)
@@ -212,7 +215,7 @@ public struct WatchComplicationRectangularView: View {
       VStack(alignment: .leading, spacing: 1) {
         Label(snapshot.computerName, systemImage: "desktopcomputer")
           .font(.headline).lineLimit(1).widgetAccentable()
-        Text(snapshot.online ? "没有进行中的会话" : "电脑离线")
+        Text(snapshot.online ? watchText(zh: "没有进行中的会话", en: "No active sessions", ja: "セッションなし") : watchText(zh: "电脑离线", en: "Offline", ja: "オフライン"))
           .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -232,7 +235,7 @@ public struct WatchComplicationInlineView: View {
   public var body: some View {
     let face = WatchFaceSummary(snapshot, at: date)
     if face.unsynced {
-      Label("LinkShell 未连接", systemImage: "applewatch.slash")
+      Label(watchText(zh: "LinkShell 未连接", en: "LinkShell not connected", ja: "LinkShell 未接続"), systemImage: "applewatch.slash")
     } else {
       Label("LinkShell · \(face.label)", systemImage: WatchPhaseStyle.symbol(for: face.phase))
     }
@@ -263,10 +266,10 @@ public struct WatchComplicationCornerView: View {
       }
     }
     .widgetLabel {
-      Text(face.unsynced ? "LinkShell 未连接" : "LinkShell · \(face.label)")
+      Text(face.unsynced ? watchText(zh: "LinkShell 未连接", en: "LinkShell not connected", ja: "LinkShell 未接続") : "LinkShell · \(face.label)")
     }
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel(face.unsynced ? "LinkShell 尚未同步" : "LinkShell \(face.label)")
+    .accessibilityLabel(face.unsynced ? watchText(zh: "LinkShell 尚未同步", en: "LinkShell not synced yet", ja: "LinkShell 未同期") : "LinkShell \(face.label)")
   }
 }
 
@@ -307,7 +310,7 @@ public struct LinkShellWatchComplicationWidget: Widget {
       WatchComplicationEntryView(entry: entry)
     }
     .configurationDisplayName("LinkShell")
-    .description("查看电脑上待确认的请求和正在运行的会话。")
+    .description(watchText(zh: "查看电脑上待确认的请求和正在运行的会话。", en: "See requests waiting for you and running sessions on your computer.", ja: "コンピュータの確認待ちリクエストと実行中のセッションを表示します。"))
     .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline, .accessoryCorner])
   }
 }

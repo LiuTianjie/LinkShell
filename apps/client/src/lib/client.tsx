@@ -21,6 +21,7 @@ import { clearAttachmentImageCaches } from "./image-cache";
 import { deviceIdentity } from "./identity";
 import { HybridLanGatewaySocket } from "./lan-socket";
 import { DEFAULT_HOST_URL } from "./settings";
+import { localText } from "./locale-text";
 import * as socketTransport from "./socket";
 import { createSessionSubscriptions } from "./session-subscriptions";
 import { syncComputerName } from "./computer-names";
@@ -67,7 +68,15 @@ function temporaryDisconnect(message: string): boolean {
   return /^(?:连接已断开|电脑不在线|电脑没有响应|连接电脑超时，请检查网络连接|连接网关超时|网络连接意外中断|网络请求失败，请检查网络连接|连接繁忙，正在重连|与网关的连接断开了|连不上网关|网关没有响应|没有连上网关|网关没有及时响应（[^）]*）|请求超时（[^）]*）|(?:连接已断开|正在重新连接)\s*\([^)]*\)|connection (?:closed|lost)|not connected to the gateway|no answer from the (?:gateway|computer)|(?:.* )?timed out)$/i.test(message);
 }
 
-const PENDING_COMPUTER: Computer = { key: NO_COMPUTER_KEY, kind: "direct", url: "", name: "电脑" };
+// A getter, so the placeholder keeps one identity and still reads in the current language.
+const PENDING_COMPUTER: Computer = {
+  key: NO_COMPUTER_KEY,
+  kind: "direct",
+  url: "",
+  get name() {
+    return localText({ zh: "电脑", en: "Computer", ja: "コンピュータ" });
+  },
+};
 
 function fallbackComputer(): Computer {
   if (!__DEV__) return PENDING_COMPUTER;
@@ -443,7 +452,7 @@ export function ClientProvider({ children }: { children: ReactNode }) {
       settling,
       setUrl(url) {
         const computers = useComputers.getState();
-        computers.select(computers.addDirect(url, "局域网电脑"));
+        computers.select(computers.addDirect(url, localText({ zh: "局域网电脑", en: "LAN Computer", ja: "LAN コンピュータ" })));
       },
     }),
     [connection, recovering, settling],

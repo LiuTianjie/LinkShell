@@ -16,7 +16,7 @@ import { Icon } from "@/components/icon";
 import { isHostLowBattery } from "@/components/computer-metrics";
 import { openPreview } from "@/components/port-row";
 import { openSession } from "@/components/session-row";
-import { LinkDot, StatusDot, stateColor } from "@/components/status";
+import { LinkDot, StatusDot, sessionDot } from "@/components/status";
 import { Welcome } from "@/components/welcome";
 import { useActions, useClient, useConnection, useConnectionStatus, useHasComputer } from "@/lib/client";
 import { platformLabel } from "@/lib/computer-profile";
@@ -86,7 +86,7 @@ function Workspace({ wide = false }: { wide?: boolean }) {
               {sessionTitle(session)}
             </Text>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <StatusDot color={needsAttention(session) ? colors.waiting : stateColor(session.state)} />
+              {sessionDot(session).marked ? <StatusDot color={sessionDot(session).color} /> : null}
               <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: colors.secondaryLabel }]}>
                 {[phase, baseName(session.cwd)].filter(Boolean).join(" · ")}
               </Text>
@@ -237,7 +237,7 @@ export function ComputerScreen() {
 }
 
 function ComputerWorkspace() {
-  const { t, pick } = useLocale();
+  const { t, pick, locale } = useLocale();
   const { name, profile, transport } = useComputerPresentation();
   const { link } = useConnection();
   const { refresh } = useActions();
@@ -501,7 +501,7 @@ function ComputerWorkspace() {
                     <Workspace wide />
                   ) : (
                     <>
-                      <Hint text={formatConnectionDetail(detail) ?? phase} />
+                      <Hint text={formatConnectionDetail(detail, locale) ?? phase} />
                       <TextLink
                         title={pick({ zh: "连接设置", en: "Connection settings", ja: "接続設定" })}
                         onPress={() => router.push("/connect")}
@@ -574,7 +574,7 @@ function ComputerWorkspace() {
                   <Workspace />
                 ) : (
                   <>
-                    <Hint text={formatConnectionDetail(detail) ?? phase} />
+                    <Hint text={formatConnectionDetail(detail, locale) ?? phase} />
                     <TextLink
                       title={pick({ zh: "连接设置", en: "Connection settings", ja: "接続設定" })}
                       onPress={() => router.push("/connect")}

@@ -1,5 +1,6 @@
 import { type TimelineItem, type WorkflowRecord, type WorkflowRecords } from "@linkshell/client-core";
 import type { SubagentInfo, Workflow, WorkflowAgent, WorkflowAgentState } from "@linkshell/wire";
+import { localText } from "./locale-text";
 
 type ToolItem = Extract<TimelineItem, { kind: "tool" }>;
 type SubagentDetail = Extract<NonNullable<ToolItem["detail"]>, { type: "subagent" }>;
@@ -110,9 +111,15 @@ export function sessionTimelineItems(items: TimelineItem[], records: WorkflowRec
   return out ?? items;
 }
 
+// Getters, so `workflowStateText[state]` reads in the current language wherever it is used.
 export const workflowStateText = {
-  pending: "等待中", running: "运行中", paused: "已暂停", completed: "已完成",
-  failed: "失败", stopped: "已停止", unknown: "结果待确认",
+  get pending() { return localText({ zh: "等待中", en: "Waiting", ja: "待機中" }); },
+  get running() { return localText({ zh: "运行中", en: "Running", ja: "実行中" }); },
+  get paused() { return localText({ zh: "已暂停", en: "Paused", ja: "一時停止" }); },
+  get completed() { return localText({ zh: "已完成", en: "Done", ja: "完了" }); },
+  get failed() { return localText({ zh: "失败", en: "Failed", ja: "失敗" }); },
+  get stopped() { return localText({ zh: "已停止", en: "Stopped", ja: "停止済み" }); },
+  get unknown() { return localText({ zh: "结果待确认", en: "Unconfirmed", ja: "結果未確認" }); },
 } satisfies Record<WorkflowAgentState, string>;
 
 export interface WorkflowGroup { id: string; title: string; agents: WorkflowAgent[]; }
@@ -131,7 +138,7 @@ export function workflowGroups(workflow: Workflow): WorkflowGroup[] {
   const ids = new Set(phases.map((phase) => phase.id));
   const groups = phases.map((phase) => ({ id: phase.id, title: phase.title, agents: agents.filter((agent) => agent.phaseId === phase.id) }));
   const ungrouped = agents.filter((agent) => !agent.phaseId || !ids.has(agent.phaseId));
-  if (ungrouped.length) groups.push({ id: "ungrouped", title: phases.length ? "未分组" : "Agent", agents: ungrouped });
+  if (ungrouped.length) groups.push({ id: "ungrouped", title: phases.length ? localText({ zh: "未分组", en: "Ungrouped", ja: "未分類" }) : "Agent", agents: ungrouped });
   return groups;
 }
 

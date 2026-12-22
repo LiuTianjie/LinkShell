@@ -19,7 +19,7 @@ import { ComputerSwipe, computerRemovable } from "@/components/computer-swipe";
 import { LinkDot } from "@/components/status";
 import { haptics } from "@/lib/haptics";
 import { MOBILE_LOCALE_OPTIONS, useLocale, type Locale } from "@/lib/locale";
-import { colors } from "@/theme/colors";
+import { colors, palette } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 
 // Account, preferences, and computers on one clean grouped page:
@@ -74,7 +74,7 @@ function Row({
   accessory,
   onPress,
   onRemove,
-  removeLabel = "移除",
+  removeLabel,
 }: {
   icon?: Pick<IconProps, "sf" | "md">;
   iconTint?: IconProps["color"];
@@ -91,11 +91,12 @@ function Row({
   onRemove?: () => void;
   removeLabel?: string;
 }) {
+  const { pick } = useLocale();
   return (
     <Pressable
       onPress={onPress}
       accessibilityRole="button"
-      accessibilityActions={onRemove ? [{ name: "remove", label: removeLabel }] : undefined}
+      accessibilityActions={onRemove ? [{ name: "remove", label: removeLabel ?? pick({ zh: "移除", en: "Remove", ja: "削除" }) }] : undefined}
       onAccessibilityAction={
         onRemove
           ? (event) => {
@@ -144,7 +145,7 @@ function Row({
                 backgroundColor: colors.accentSoft,
               }}
             >
-              <Text style={[type.caption2, { color: colors.accent, fontWeight: "600" }]}>{badge}</Text>
+              <Text numberOfLines={1} style={[type.caption, { color: colors.accent, fontWeight: "600" }]}>{badge}</Text>
             </View>
           ) : null}
         </View>
@@ -184,7 +185,8 @@ function ProviderButton({ provider, busy, disabled, onPress }: { provider: OAuth
   const dark = useColorScheme() === "dark";
   const github = provider === "github";
   const background = colors.card;
-  const foreground = dark ? "#f3f3f6" : "#18181b";
+  // A plain string: the GitHub mark is an SVG fill.
+  const foreground = (dark ? palette.dark : palette.light).label;
   const title = github ? "GitHub" : "Google";
   return (
     <Pressable
@@ -669,7 +671,8 @@ function AddComputerActions() {
           })}
         >
           <Icon {...action.icon} size={15} color={colors.accent} weight="medium" />
-          <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: colors.label, fontWeight: "600" }]}>
+          {/* Two lines rather than an ellipsis: at 320pt in en/ja half a row cannot hold the whole action. */}
+          <Text numberOfLines={2} style={[type.footnote, { flexShrink: 1, color: colors.label, fontWeight: "600", textAlign: "center", paddingVertical: 4 }]}>
             {action.label}
           </Text>
         </Pressable>

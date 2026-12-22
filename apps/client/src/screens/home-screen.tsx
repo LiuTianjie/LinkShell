@@ -24,7 +24,7 @@ import { terminalState, useTerminals } from "@/lib/terminals";
 import { EmptyState, LoadingState, LockedComputer, unreachable, WaitingForComputer } from "@/components/state-views";
 import { BranchTag } from "@/components/branch-tag";
 import { branchOf, useGitInfo } from "@/lib/worktree";
-import { LinkDot, StatusDot, stateColor } from "@/components/status";
+import { LinkDot, StatusDot, sessionDot } from "@/components/status";
 import { useActions, useClient, useConnection, useConnectionSettling, useConnectionStatus, useHasComputer } from "@/lib/client";
 import { reconnectRelays } from "@/lib/computers";
 import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
@@ -334,7 +334,7 @@ function Summary({ small = false, batteryPercent, lowBattery }: { small?: boolea
         {name}
       </Text>
       {typeof batteryPercent === "number" ? (
-        <Text style={[type.caption2, { color: lowBattery ? colors.danger : colors.tertiaryLabel, fontVariant: ["tabular-nums"], fontWeight: lowBattery ? "600" : "400" }]}>
+        <Text numberOfLines={1} style={[type.caption, { flexShrink: 0, color: lowBattery ? colors.danger : colors.tertiaryLabel, fontVariant: ["tabular-nums"], fontWeight: lowBattery ? "600" : "400" }]}>
           {Math.round(batteryPercent)}%
         </Text>
       ) : null}
@@ -734,7 +734,8 @@ function HomeWorkspace() {
                       </Pressable>
                     ) : null}
                     <SessionAvatar session={selected} size={34} />
-                    <View style={{ flex: 1, gap: 3 }}>
+                    {/* A floor for the title: on a fold half the two labelled pills left it nothing in ja. */}
+                    <View style={{ flex: 1, minWidth: 96, gap: 3 }}>
                       <Text numberOfLines={1} style={[type.headline, { color: colors.label }]}>
                         {sessionTitle(selected)}
                       </Text>
@@ -750,9 +751,10 @@ function HomeWorkspace() {
                         accessibilityState={{ selected: activeTool === panel }}
                         accessibilityLabel={panel === "changes" ? t("nav.changes") : t("nav.ports")}
                         hitSlop={4}
+                        style={{ flexShrink: 1 }}
                       >
-                        <Glass interactive style={{ minHeight: 40, paddingHorizontal: 11, paddingVertical: 6, borderRadius: 20, alignItems: "center", justifyContent: "center" }}>
-                          <Text style={[type.caption, { color: colors.accent, fontWeight: "600" }]}>
+                        <Glass interactive style={{ flexShrink: 1, minHeight: 40, paddingHorizontal: 11, paddingVertical: 6, borderRadius: 20, alignItems: "center", justifyContent: "center" }}>
+                          <Text numberOfLines={1} style={[type.caption, { color: colors.accent, fontWeight: "600" }]}>
                             {panel === "changes" ? t("nav.changes") : t("ports.openPreview")}
                           </Text>
                         </Glass>
@@ -875,8 +877,7 @@ function WorkspacePaneHeader({
   const showBranch = headerWidth === null || headerWidth >= 360;
   const git = useGitInfo(session.cwd);
   const branch = branchOf(git) ?? session.worktree?.branch;
-  const waiting = needsAttention(session);
-  const running = session.state === "running";
+  const dot = sessionDot(session);
   return (
     <View
       onLayout={(event) => {
@@ -900,9 +901,7 @@ function WorkspacePaneHeader({
           {sessionTitle(session)}
         </Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          {waiting || running || session.state === "error" ? (
-            <StatusDot color={waiting ? colors.waiting : stateColor(session.state)} />
-          ) : null}
+          {dot.marked ? <StatusDot color={dot.color} /> : null}
           <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, flexShrink: 1 }]}>
             {baseName(session.cwd)}
           </Text>
@@ -1042,6 +1041,7 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
 }) {
   const swipeRef = useRef<SwipeableMethods>(null);
   const actions = useActions();
+  const { pick } = useLocale();
 
   useEffect(() => {
     swipeRef.current?.close();
@@ -1090,11 +1090,11 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
           <Pressable
             onPress={handlePin}
             accessibilityRole="button"
-            accessibilityLabel={pinned ? "取消置顶" : "置顶会话"}
+            accessibilityLabel={pinned ? pick({ zh: "取消置顶", en: "Unpin", ja: "ピン解除" }) : pick({ zh: "置顶会话", en: "Pin session", ja: "セッションをピン留め" })}
             style={({ pressed }) => ({ flex: 1, alignItems: "center", justifyContent: "center", gap: 4, opacity: pressed ? 0.6 : 1 })}
           >
-            <Icon sf={pinned ? "pin.slash" : "pin.fill"} md="push_pin" size={17} color="#fff" />
-            <Text style={[type.caption, { color: "#fff", fontWeight: "600" }]}>{pinned ? "取消置顶" : "置顶"}</Text>
+            <Icon sf={pinned ? "pin.slash" : "pin.fill"} md="push_pin" size={17} color={colors.onAccent} />
+            <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8} style={[type.caption, { color: colors.onAccent, fontWeight: "600", paddingHorizontal: 4 }]}>{pinned ? pick({ zh: "取消置顶", en: "Unpin", ja: "ピン解除" }) : pick({ zh: "置顶", en: "Pin", ja: "ピン留め" })}</Text>
           </Pressable>
         </Animated.View>
       )}
@@ -1103,11 +1103,11 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
           <Pressable
             onPress={handleArchive}
             accessibilityRole="button"
-            accessibilityLabel={session.archived ? "取消归档" : "归档"}
+            accessibilityLabel={session.archived ? pick({ zh: "取消归档", en: "Unarchive", ja: "アーカイブ解除" }) : pick({ zh: "归档", en: "Archive", ja: "アーカイブ" })}
             style={({ pressed }) => ({ flex: 1, alignItems: "center", justifyContent: "center", gap: 4, opacity: pressed ? 0.6 : 1 })}
           >
             <Icon sf={session.archived ? "tray.and.arrow.up" : "archivebox"} md={session.archived ? "unarchive" : "archive"} size={17} color={colors.label} />
-            <Text style={[type.caption, { color: colors.label, fontWeight: "600" }]}>{session.archived ? "取消归档" : "归档"}</Text>
+            <Text style={[type.caption, { color: colors.label, fontWeight: "600" }]}>{session.archived ? pick({ zh: "取消归档", en: "Unarchive", ja: "元に戻す" }) : pick({ zh: "归档", en: "Archive", ja: "アーカイブ" })}</Text>
           </Pressable>
         </Animated.View>
       )}

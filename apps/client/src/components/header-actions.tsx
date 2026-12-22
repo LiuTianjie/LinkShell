@@ -1,5 +1,6 @@
 import { AppMenu } from "@/components/app-menu";
 import { Stack } from "expo-router";
+import { memo, useMemo } from "react";
 import { Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useContentWidth } from "@/lib/content-width";
@@ -58,9 +59,13 @@ export type HeaderAction =
  * Header buttons for both platforms: iOS gets the system toolbar (liquid glass
  * buttons, UIMenu), Android gets Material icon buttons and a popup menu, since
  * the Android toolbar can't draw SF Symbols.
+ *
+ * Both set the screen's header, and new actions each render set it again on every
+ * render of the screen: pass `actions` memoised, and this redraws only when they change.
  */
-export function HeaderActions({ actions }: { actions: HeaderAction[] }) {
+export const HeaderActions = memo(function HeaderActions({ actions }: { actions: HeaderAction[] }) {
   const systemInsets = useSafeAreaInsets();
+  const materialOptions = useMemo(() => ({ headerRight: () => <MaterialActions actions={actions} /> }), [actions]);
   if (Platform.OS === "ios") {
     return (
       <Stack.Toolbar placement="right">
@@ -105,8 +110,8 @@ export function HeaderActions({ actions }: { actions: HeaderAction[] }) {
       </Stack.Toolbar>
     );
   }
-  return <Stack.Screen options={{ headerRight: () => <MaterialActions actions={actions} /> }} />;
-}
+  return <Stack.Screen options={materialOptions} />;
+});
 
 /**
  * The widest a custom header title can be beside the back button and `count`

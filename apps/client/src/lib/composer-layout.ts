@@ -1,3 +1,20 @@
+/**
+ * Room for the "jump to latest" button above the composer. Reserved whenever the
+ * timeline has items, shown or not: reserving it only while shown resized the
+ * composer, which moved the list's end, which toggled the button again.
+ */
+export const JUMP_TO_LATEST_HEIGHT = 42;
+
+/** Within this distance of the end the list counts as at the end. */
+export const AT_END_ENTER = 120;
+/** It has to scroll this far back before the button appears; the gap stops it flickering on the boundary. */
+export const AT_END_LEAVE = 200;
+
+export function nextAtEnd(current: boolean, distanceFromEnd: number, fits: boolean) {
+  if (fits) return true;
+  return current ? distanceFromEnd <= AT_END_LEAVE : distanceFromEnd < AT_END_ENTER;
+}
+
 /** The sticky view shifts by keyboardHeight - keyboardOffset; reserve that space only once. */
 export function composerViewport(height: number, keyboardHeight: number, bottomInset: number, accessoryHeight: number, keyboardOffset = bottomInset) {
   const available = Math.max(0, height - Math.max(0, keyboardHeight - keyboardOffset) - accessoryHeight);

@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { Animated, Pressable, StyleSheet, View } from "react-native";
-import type { LiveMemoryState, LivePendingConfirm, LiveSessionState } from "@linkshell/client-core";
+import { Pressable, StyleSheet, View } from "react-native";
+import type { LiveMemoryState, LivePendingConfirm } from "@linkshell/client-core";
 import type { LiveVoiceMode } from "@linkshell/wire";
 import { Text } from "@/components/fixed-text";
 import { Icon } from "@/components/icon";
+import { useClient } from "@/lib/client";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
 import {
   LIVE_BUBBLE_FADE_MS,
   LIVE_HUD_PALETTE as hudPalette,
@@ -12,7 +14,6 @@ import {
   detectMemoryScanCompleted,
   formatLiveBubbleText,
   formatLiveCost,
-  isDivePulsing,
   latestLiveSubtitle,
   liveStateDotColor,
   liveStateLabel,
@@ -33,7 +34,6 @@ export {
 };
 
 interface LiveHudProps {
-  live: LiveSessionState;
   voiceMode: LiveVoiceMode;
   talking: boolean;
   fullscreen?: boolean;
@@ -57,7 +57,6 @@ interface LiveHudProps {
  * touches pass straight through to the remote screen surface at 0 ms.
  */
 export function LiveHud({
-  live,
   voiceMode,
   talking,
   fullscreen = false,
@@ -72,6 +71,9 @@ export function LiveHud({
   onMemoryDismiss,
   onStop,
 }: LiveHudProps) {
+  // Read here, not passed down: each Dive line re-renders only the HUD, not the screen page under it.
+  const live = useClient((state) => state.live);
+  const { locale, pick } = useLocale();
   const bubbles = recentLiveBubbles(live.transcript, 3);
   const newest = bubbles[bubbles.length - 1];
   const newestId = newest?.id;
@@ -83,7 +85,6 @@ export function LiveHud({
   const [memoryToast, setMemoryToast] = useState<string | null>(null);
   const prevMemoryRef = useRef<LiveMemoryState | undefined>(live.memory);
   const memoryToastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const pulseOpacity = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
     if (!newestId) {
@@ -97,42 +98,26 @@ export function LiveHud({
   }, [newestId, newestText, newestFinal, newestTs]);
 
   useEffect(() => {
-    const doneMessage = detectMemoryScanCompleted(prevMemoryRef.current, live.memory);
+    const doneMessage = detectMemoryScanCompleted(locale, prevMemoryRef.current, live.memory);
     prevMemoryRef.current = live.memory;
     if (doneMessage) {
       setMemoryToast(doneMessage);
       clearTimeout(memoryToastTimerRef.current);
       memoryToastTimerRef.current = setTimeout(() => setMemoryToast(null), LIVE_MEMORY_TOAST_MS);
     }
-  }, [live.memory]);
+  }, [live.memory, locale]);
 
   useEffect(() => () => clearTimeout(memoryToastTimerRef.current), []);
 
-  const statusText = liveStateLabel(live.state, live.privacyReason, live.activity, { voiceMode, talking });
+  const statusText = liveStateLabel(locale, live.state, live.privacyReason, live.activity, { voiceMode, talking });
   const showPillStatus = shouldShowCompactPillStatus(live.state);
   const dotColor = liveStateDotColor(live.state, live.activity);
-  const pulsing = isDivePulsing(live.state, live.activity, { voiceMode, talking });
   const confirm = live.pendingConfirm;
   const showMemoryCard =
     !confirm &&
     live.transcript.length === 0 &&
     shouldShowMemoryPrompt(live.memory) &&
     Boolean(onMemoryScan && onMemoryDismiss);
-
-  useEffect(() => {
-    if (!pulsing) {
-      pulseOpacity.setValue(1);
-      return;
-    }
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(pulseOpacity, { toValue: 0.3, duration: 680, useNativeDriver: true }),
-        Animated.timing(pulseOpacity, { toValue: 1, duration: 680, useNativeDriver: true }),
-      ]),
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [pulsing, pulseOpacity]);
 
   return (
     <View
@@ -154,31 +139,31 @@ export function LiveHud({
               {confirm.summary}
             </Text>
             <Text style={styles.confirmReason} numberOfLines={1}>
-              高风险操作确认
+              {pick({ zh: "高风险操作确认", en: "Confirm risky action", ja: "高リスク操作の確認" })}
             </Text>
           </View>
           <View style={styles.confirmActions}>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="拒绝操作"
+              accessibilityLabel={pick({ zh: "拒绝操作", en: "Deny action", ja: "操作を拒否" })}
               onPress={() => {
                 haptics.light();
                 onConfirm(confirm, false);
               }}
               style={({ pressed }) => [styles.confirmBtn, styles.denyBtn, pressed && styles.pressed]}
             >
-              <Text style={[styles.confirmBtnText, { color: hudPalette.text }]}>拒绝</Text>
+              <Text style={[styles.confirmBtnText, { color: hudPalette.text }]}>{pick({ zh: "拒绝", en: "Deny", ja: "拒否" })}</Text>
             </Pressable>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="允许操作"
+              accessibilityLabel={pick({ zh: "允许操作", en: "Allow action", ja: "操作を許可" })}
               onPress={() => {
                 haptics.medium();
                 onConfirm(confirm, true);
               }}
               style={({ pressed }) => [styles.confirmBtn, styles.allowBtn, pressed && styles.pressed]}
             >
-              <Text style={[styles.confirmBtnText, { color: "#FFFFFF" }]}>允许</Text>
+              <Text style={[styles.confirmBtnText, { color: "#FFFFFF" }]}>{pick({ zh: "允许", en: "Allow", ja: "許可" })}</Text>
             </Pressable>
           </View>
         </View>
@@ -188,14 +173,14 @@ export function LiveHud({
       {showMemoryCard ? (
         <View style={styles.memoryCard}>
           <View style={styles.memoryHeader}>
-            <Text style={styles.memoryTitle}>让 Dive 先了解一下你的工作台？</Text>
-            <Text style={styles.memoryDesc}>后台扫描常用项目、软件与活跃会话（纯本机脱敏）</Text>
+            <Text style={styles.memoryTitle}>{pick({ zh: "让 Dive 先了解一下你的工作台？", en: "Let Dive get to know your workspace?", ja: "Dive にワークスペースを把握させますか？" })}</Text>
+            <Text style={styles.memoryDesc}>{pick({ zh: "后台扫描常用项目、软件与活跃会话（纯本机脱敏）", en: "Scans your projects, apps and active sessions in the background (on this computer, anonymized)", ja: "よく使うプロジェクト・アプリ・進行中のセッションをバックグラウンドで調べます（PC 内で匿名化）" })}</Text>
           </View>
           <View style={styles.memoryFooter}>
             <Pressable
               accessibilityRole="checkbox"
               accessibilityState={{ checked: includeBookmarks }}
-              accessibilityLabel="含浏览器书签"
+              accessibilityLabel={pick({ zh: "含浏览器书签", en: "Include bookmarks", ja: "ブックマークも含む" })}
               onPress={() => {
                 haptics.selection();
                 setIncludeBookmarks((prev) => !prev);
@@ -213,31 +198,31 @@ export function LiveHud({
                 color={includeBookmarks ? hudPalette.accent : hudPalette.secondary}
               />
               <Text style={[styles.bookmarkChipText, includeBookmarks && { color: hudPalette.text }]}>
-                含浏览器书签
+                {pick({ zh: "含浏览器书签", en: "Include bookmarks", ja: "ブックマークも含む" })}
               </Text>
             </Pressable>
             <View style={styles.memoryActions}>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="暂不需要"
+                accessibilityLabel={pick({ zh: "暂不需要", en: "Not now", ja: "今はしない" })}
                 onPress={() => {
                   haptics.light();
                   onMemoryDismiss?.();
                 }}
                 style={({ pressed }) => [styles.memoryBtn, styles.memorySecondaryBtn, pressed && styles.pressed]}
               >
-                <Text style={[styles.memoryBtnText, { color: hudPalette.secondary }]}>暂不需要</Text>
+                <Text style={[styles.memoryBtnText, { color: hudPalette.secondary }]}>{pick({ zh: "暂不需要", en: "Not now", ja: "今はしない" })}</Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="后台了解我"
+                accessibilityLabel={pick({ zh: "后台了解我", en: "Scan in background", ja: "バックグラウンドで把握" })}
                 onPress={() => {
                   haptics.medium();
                   onMemoryScan?.(includeBookmarks);
                 }}
                 style={({ pressed }) => [styles.memoryBtn, styles.memoryPrimaryBtn, pressed && styles.pressed]}
               >
-                <Text style={[styles.memoryBtnText, { color: "#FFFFFF" }]}>后台了解我</Text>
+                <Text style={[styles.memoryBtnText, { color: "#FFFFFF" }]}>{pick({ zh: "后台了解我", en: "Scan", ja: "把握する" })}</Text>
               </Pressable>
             </View>
           </View>
@@ -249,7 +234,7 @@ export function LiveHud({
         <View pointerEvents="none" style={styles.memoryStatusChip}>
           <View style={[styles.statusDot, { backgroundColor: hudPalette.accent }]} />
           <Text style={styles.memoryStatusText} numberOfLines={1}>
-            正在后台了解工作台…
+            {pick({ zh: "正在后台了解工作台…", en: "Learning your workspace…", ja: "ワークスペースを把握中…" })}
           </Text>
         </View>
       ) : !confirm && !showMemoryCard && memoryToast ? (
@@ -269,7 +254,7 @@ export function LiveHud({
               return (
                 <View key={entry.id} style={styles.actionBubble}>
                   <Text numberOfLines={1} style={styles.actionBubbleText}>
-                    {formatLiveBubbleText(entry)}
+                    {formatLiveBubbleText(locale, entry)}
                   </Text>
                 </View>
               );
@@ -281,7 +266,7 @@ export function LiveHud({
                 style={[styles.chatBubble, isUser ? styles.userBubble : styles.assistantBubble]}
               >
                 <Text numberOfLines={2} style={styles.chatBubbleText}>
-                  {formatLiveBubbleText(entry)}
+                  {formatLiveBubbleText(locale, entry)}
                 </Text>
               </View>
             );
@@ -292,7 +277,8 @@ export function LiveHud({
       {/* Featherweight Bottom Dive Voice Pill */}
       <View style={styles.pill}>
         <View style={styles.statusCluster}>
-          <Animated.View style={[styles.statusDot, { backgroundColor: dotColor, opacity: pulseOpacity }]} />
+          {/* A solid dot, as everywhere: the colour and the label say what Dive is doing (no pulsing). */}
+          <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
           {showPillStatus ? (
             <Text style={styles.statusText} numberOfLines={1}>
               {statusText}
@@ -305,7 +291,7 @@ export function LiveHud({
             {/* Hold-to-talk button with generous pressRetentionOffset and NO onLongPress conflict */}
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={talking ? "松开发送" : "按住说话"}
+              accessibilityLabel={talking ? pick({ zh: "松开发送", en: "Release to send", ja: "離して送信" }) : pick({ zh: "按住说话", en: "Hold to talk", ja: "押して話す" })}
               pressRetentionOffset={{ top: 40, left: 40, right: 40, bottom: 40 }}
               onPressIn={() => {
                 haptics.light();
@@ -323,12 +309,12 @@ export function LiveHud({
                 color={talking ? hudPalette.accent : hudPalette.secondary}
               />
               <Text style={[styles.micLabel, talking && { color: hudPalette.text }]}>
-                {talking ? "说话中" : "按住说"}
+                {talking ? pick({ zh: "说话中", en: "Talking", ja: "発話中" }) : pick({ zh: "按住说", en: "Hold", ja: "長押し" })}
               </Text>
             </Pressable>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="切换免提模式"
+              accessibilityLabel={pick({ zh: "切换免提模式", en: "Switch to hands-free", ja: "ハンズフリーに切替" })}
               onPress={() => {
                 haptics.selection();
                 onToggleVoiceMode();
@@ -341,7 +327,7 @@ export function LiveHud({
         ) : (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="免提通话，轻点切换按住说话"
+            accessibilityLabel={pick({ zh: "免提通话，轻点切换按住说话", en: "Hands-free. Tap to switch to hold to talk", ja: "ハンズフリー。タップで長押し通話に切替" })}
             onPress={() => {
               haptics.selection();
               onToggleVoiceMode();
@@ -349,7 +335,7 @@ export function LiveHud({
             style={({ pressed }) => [styles.micBtn, styles.micBtnHandsfree, pressed && styles.pressed]}
           >
             <Icon sf="waveform" md="graphic_eq" size={14} color={hudPalette.accent} />
-            <Text style={[styles.micLabel, { color: hudPalette.text }]}>免提</Text>
+            <Text style={[styles.micLabel, { color: hudPalette.text }]}>{pick({ zh: "免提", en: "Hands-free", ja: "ハンズフリー" })}</Text>
           </Pressable>
         )}
 
@@ -361,7 +347,7 @@ export function LiveHud({
         {fullscreen ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="停止 Dive"
+            accessibilityLabel={pick({ zh: "停止 Dive", en: "Stop Dive", ja: "Dive を停止" })}
             onPressIn={() => {
               haptics.medium();
               onStop();
@@ -409,7 +395,7 @@ const styles = StyleSheet.create({
     color: hudPalette.text,
   },
   confirmReason: {
-    ...type.caption2,
+    ...type.caption,
     color: hudPalette.waiting,
   },
   confirmActions: {
@@ -560,10 +546,12 @@ const styles = StyleSheet.create({
     borderColor: "rgba(255,255,255,0.08)",
   },
   actionBubbleText: {
-    ...type.caption2,
+    ...type.caption,
     color: hudPalette.secondary,
   },
   pill: {
+    // A longer status label (en, ja) shortens itself instead of pushing the stop button off the edge.
+    maxWidth: "100%",
     height: 34,
     borderRadius: 17,
     paddingLeft: 10,
@@ -576,17 +564,20 @@ const styles = StyleSheet.create({
     borderColor: hudPalette.border,
   },
   statusCluster: {
+    flexShrink: 1,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
   },
   statusDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 3.5,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
   },
   statusText: {
     ...type.caption,
+    flexShrink: 1,
     fontWeight: "600",
     color: hudPalette.text,
   },
@@ -621,12 +612,12 @@ const styles = StyleSheet.create({
     borderColor: hudPalette.accent,
   },
   micLabel: {
-    ...type.caption2,
+    ...type.caption,
     fontWeight: "500",
     color: hudPalette.secondary,
   },
   costText: {
-    ...type.caption2,
+    ...type.caption,
     color: hudPalette.secondary,
     fontVariant: ["tabular-nums"],
   },

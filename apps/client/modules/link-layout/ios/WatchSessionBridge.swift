@@ -61,7 +61,7 @@ public enum WatchCommandQueue {
           !rawId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
           let kind = object["kind"] as? String,
           !kind.isEmpty else {
-      replyHandler?(["ok": false, "message": "无效的手表指令"])
+      replyHandler?(["ok": false, "message": appText(zh: "无效的手表指令", en: "Invalid Watch command", ja: "無効な Watch のコマンドです")])
       return nil
     }
 
@@ -76,20 +76,20 @@ public enum WatchCommandQueue {
       // Never drop a WatchConnectivity replyHandler when a duplicate command id supersedes it.
       if let superseded {
         DispatchQueue.main.async {
-          superseded(["ok": false, "message": "已有更新的重试请求"])
+          superseded(["ok": false, "message": appText(zh: "已有更新的重试请求", en: "A newer retry replaced this one", ja: "より新しい再試行に置き換えられました")])
         }
       }
       return existing.1.id
     }
     for (key, entry) in pending.sorted(by: { $0.1.createdAt > $1.1.createdAt }).dropFirst(15) {
       defaults.removeObject(forKey: key)
-      rejectReplyLocked(entry.id, message: "待处理操作过多，请刷新后重试")
+      rejectReplyLocked(entry.id, message: appText(zh: "待处理操作过多，请刷新后重试", en: "Too many pending actions. Refresh and retry", ja: "保留中の操作が多すぎます。更新して再試行してください"))
     }
     let entry = Entry(id: rawId, createdAt: now.timeIntervalSince1970, commandJSON: commandJSON,
                       expiresIn: readKinds.contains(kind) ? lifetime : decisionLifetime)
     guard let encoded = try? JSONEncoder().encode(entry) else {
       lock.unlock()
-      replyHandler?(["ok": false, "message": "无法记录手表指令"])
+      replyHandler?(["ok": false, "message": appText(zh: "无法记录手表指令", en: "Couldn't record the Watch command", ja: "Watch のコマンドを記録できません")])
       return nil
     }
     defaults.set(encoded, forKey: prefix + rawId)
@@ -124,7 +124,7 @@ public enum WatchCommandQueue {
       let expiredReply = replyHandlers.removeValue(forKey: id)
       lock.unlock()
       // Invoke WatchConnectivity replyHandler outside NSLock to prevent reentrancy deadlocks.
-      expiredReply?(["ok": false, "message": "操作已过期，请在手表上重试"])
+      expiredReply?(["ok": false, "message": appText(zh: "操作已过期，请在手表上重试", en: "This action expired. Retry on your Watch", ja: "操作の期限が切れました。Watch で再試行してください")])
       endBackgroundWork(id, after: 0)
       return nil
     }
@@ -217,7 +217,7 @@ public enum WatchCommandQueue {
             let entry = try? JSONDecoder().decode(Entry.self, from: data),
             (0..<entry.lifetime).contains(now.timeIntervalSince1970 - entry.createdAt) else {
         defaults.removeObject(forKey: key)
-        rejectReplyLocked(String(key.dropFirst(prefix.count)), message: "操作已过期，请刷新后重试")
+        rejectReplyLocked(String(key.dropFirst(prefix.count)), message: appText(zh: "操作已过期，请刷新后重试", en: "This action expired. Refresh and retry", ja: "操作の期限が切れました。更新して再試行してください"))
         return nil
       }
       return (key, entry)
@@ -439,7 +439,7 @@ public final class WatchSessionBridge: NSObject {
     }
 
     guard let commandJSON = message["commandJSON"] as? String else {
-      replyHandler?(["ok": false, "message": "缺少手表指令内容"])
+      replyHandler?(["ok": false, "message": appText(zh: "缺少手表指令内容", en: "The Watch command is empty", ja: "Watch のコマンドが空です")])
       return
     }
     if let id = WatchCommandQueue.enqueue(commandJSON: commandJSON, replyHandler: replyHandler) {

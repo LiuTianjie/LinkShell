@@ -1,4 +1,5 @@
 import { baseName } from "./format";
+import { localText } from "./locale-text";
 
 export type FileNameValidationResult =
   | { ok: true; name: string }
@@ -17,12 +18,12 @@ function trimTrailingSeparators(path: string): string {
 /** Validates a single directory or file entry name before sending `fs.rename`. */
 export function validateFileName(raw: string, currentName?: string): FileNameValidationResult {
   const name = raw.trim();
-  if (!name) return { ok: false, error: "名称不能为空" };
-  if (name === "." || name === "..") return { ok: false, error: "不能使用 . 或 .. 作为名称" };
-  if (/[\\/\0]/.test(name)) return { ok: false, error: "名称不能包含路径分隔符（/ 或 \\）" };
-  if (name.length > 255) return { ok: false, error: "名称过长（最多 255 个字符）" };
+  if (!name) return { ok: false, error: localText({ zh: "名称不能为空", en: "Name can't be empty", ja: "名前を入力してください" }) };
+  if (name === "." || name === "..") return { ok: false, error: localText({ zh: "不能使用 . 或 .. 作为名称", en: "Can't use . or .. as a name", ja: ". や .. は名前に使えません" }) };
+  if (/[\\/\0]/.test(name)) return { ok: false, error: localText({ zh: "名称不能包含路径分隔符（/ 或 \\）", en: "Name can't contain a path separator (/ or \\)", ja: "名前にパス区切り文字（/ または \\）は使えません" }) };
+  if (name.length > 255) return { ok: false, error: localText({ zh: "名称过长（最多 255 个字符）", en: "Name is too long (255 characters max)", ja: "名前が長すぎます（最大 255 文字）" }) };
   if (currentName !== undefined && name === currentName) {
-    return { ok: false, error: "新名称与当前名称相同" };
+    return { ok: false, error: localText({ zh: "新名称与当前名称相同", en: "That's already the name", ja: "現在の名前と同じです" }) };
   }
   return { ok: true, name };
 }
@@ -76,12 +77,12 @@ export function deleteConfirmCopy(target: { name: string; isFile: boolean }): {
 } {
   if (target.isFile) {
     return {
-      title: "删除文件？",
-      message: `将永久删除「${target.name}」，此操作无法撤销。`,
+      title: localText({ zh: "删除文件？", en: "Delete File?", ja: "ファイルを削除しますか？" }),
+      message: localText({ zh: `将永久删除「${target.name}」，此操作无法撤销。`, en: `“${target.name}” will be deleted permanently. This can't be undone.`, ja: `「${target.name}」を完全に削除します。元に戻せません。` }),
     };
   }
   return {
-    title: "删除文件夹？",
-    message: `将删除文件夹「${target.name}」及其中的全部内容，此操作无法撤销。`,
+    title: localText({ zh: "删除文件夹？", en: "Delete Folder?", ja: "フォルダを削除しますか？" }),
+    message: localText({ zh: `将删除文件夹「${target.name}」及其中的全部内容，此操作无法撤销。`, en: `The folder “${target.name}” and everything in it will be deleted. This can't be undone.`, ja: `フォルダ「${target.name}」と中身をすべて削除します。元に戻せません。` }),
   };
 }

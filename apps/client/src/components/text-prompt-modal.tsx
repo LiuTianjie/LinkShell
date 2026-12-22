@@ -4,6 +4,7 @@ import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Text, TextInput } from "@/components/fixed-text";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 
@@ -30,13 +31,14 @@ export function TextPromptModal({
   message,
   initialValue,
   placeholder,
-  confirmLabel = "确认",
-  cancelLabel = "取消",
+  confirmLabel,
+  cancelLabel,
   busy = false,
   validate,
   onCancel,
   onConfirm,
 }: TextPromptModalProps) {
+  const { t, pick } = useLocale();
   const insets = useSafeAreaInsets();
   const [value, setValue] = useState(initialValue);
   const [error, setError] = useState<string | null>(null);
@@ -76,7 +78,7 @@ export function TextPromptModal({
         behavior="padding"
         style={{
           flex: 1,
-          backgroundColor: "rgba(0,0,0,0.45)",
+          backgroundColor: colors.scrim,
           justifyContent: "center",
           paddingLeft: Math.max(24, insets.left + 16),
           paddingRight: Math.max(24, insets.right + 16),
@@ -123,7 +125,7 @@ export function TextPromptModal({
               borderCurve: "continuous",
               paddingHorizontal: 14,
               paddingVertical: 11,
-              fontSize: 16,
+              fontSize: type.callout.fontSize,
               borderWidth: error ? 1 : 0,
               borderColor: colors.danger,
             }}
@@ -147,7 +149,7 @@ export function TextPromptModal({
                 opacity: busy ? 0.5 : pressed ? 0.7 : 1,
               })}
             >
-              <Text style={[type.subhead, { color: colors.label, fontWeight: "500" }]}>{cancelLabel}</Text>
+              <Text style={[type.subhead, { color: colors.label, fontWeight: "500" }]}>{cancelLabel ?? t("common.cancel")}</Text>
             </Pressable>
             <Pressable
               disabled={busy}
@@ -165,7 +167,7 @@ export function TextPromptModal({
               })}
             >
               <Text style={[type.subhead, { color: colors.onAccent, fontWeight: "600" }]}>
-                {busy ? "处理中…" : confirmLabel}
+                {busy ? pick({ zh: "处理中…", en: "Working…", ja: "処理中…" }) : confirmLabel ?? t("common.confirm")}
               </Text>
             </Pressable>
           </View>

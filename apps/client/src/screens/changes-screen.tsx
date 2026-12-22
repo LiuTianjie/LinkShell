@@ -43,10 +43,11 @@ export function formatDiffReviewPrompt(comments: DiffReviewComment[], cwd?: stri
         ? "以下の行単位コードレビューのコメントに従って修正してください:"
         : "请根据以下行级代码审查意见修改代码：";
   const lines: string[] = [header];
+  const colon = locale === "en" ? ":" : "：";
   for (const item of comments) {
     const rel = relativePath(item.filePath, cwd);
     const snippet = item.lineCode.slice(1).trim();
-    lines.push(`\n- **\`${rel}\`**${snippet ? ` (\`${snippet.slice(0, 80)}\`)` : ""}：\n  ${item.comment.trim()}`);
+    lines.push(`\n- **\`${rel}\`**${snippet ? ` (\`${snippet.slice(0, 80)}\`)` : ""}${colon}\n  ${item.comment.trim()}`);
   }
   return lines.join("\n");
 }
@@ -145,11 +146,13 @@ function FileRow({
             </Text>
             {badgeLabel ? (
               <Text
+                numberOfLines={1}
                 style={[
-                  type.caption2,
+                  type.caption,
                   {
                     color: entry.kind === "add" ? colors.ok : entry.kind === "delete" ? colors.danger : colors.secondaryLabel,
-                    fontWeight: "700",
+                    fontWeight: "600",
+                    flexShrink: 0,
                   },
                 ]}
               >
@@ -158,7 +161,7 @@ function FileRow({
             ) : null}
             {fileCommentCount > 0 ? (
               <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: radius.chip, backgroundColor: colors.accentSoft }}>
-                <Text style={[type.caption2, { color: colors.accent, fontWeight: "700" }]}>
+                <Text numberOfLines={1} style={[type.caption2, { color: colors.accent, fontWeight: "600" }]}>
                   {t("changes.reviewCount", { count: fileCommentCount })}
                 </Text>
               </View>
@@ -168,38 +171,39 @@ function FileRow({
             {relativePath(entry.path, cwd)}
           </Text>
         </View>
-        {canRevert ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("changes.revertFile")}
-            disabled={reverting}
-            hitSlop={6}
-            onPress={(e) => {
-              e.stopPropagation?.();
-              onRevert();
-            }}
-            style={({ pressed }) => ({
-              paddingHorizontal: 8,
-              paddingVertical: 4,
-              borderRadius: 999,
-              backgroundColor: colors.fill,
-              opacity: reverting ? 0.45 : pressed ? 0.6 : 1,
-            })}
-          >
-            {reverting ? (
-              <ActivityIndicator size="small" color={colors.danger} />
-            ) : (
-              <Text style={[type.caption2, { color: colors.danger, fontWeight: "600" }]}>{t("changes.revertFile")}</Text>
-            )}
-          </Pressable>
-        ) : null}
-        <Text style={[type.footnote, { fontVariant: ["tabular-nums"], fontWeight: "600" }]}>
+        <Text style={[type.footnote, { fontVariant: ["tabular-nums"], fontWeight: "600", flexShrink: 0 }]}>
           <DiffStat added={entry.added} removed={entry.removed} />
         </Text>
         <Icon sf={open ? "chevron.up" : "chevron.down"} md={open ? "expand_less" : "expand_more"} size={12} color={colors.tertiaryLabel} />
       </Pressable>
       {open ? (
         <View style={{ paddingHorizontal: 10, paddingBottom: 12, gap: 8 }}>
+          {/* Revert lives here, not in the header row: beside the stat and chevron it left the file name no room on a narrow phone. */}
+          {canRevert ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("changes.revertFile")}
+              disabled={reverting}
+              hitSlop={6}
+              onPress={onRevert}
+              style={({ pressed }) => ({
+                alignSelf: "flex-end",
+                minHeight: 28,
+                justifyContent: "center",
+                paddingHorizontal: 12,
+                paddingVertical: 4,
+                borderRadius: 999,
+                backgroundColor: colors.fill,
+                opacity: reverting ? 0.45 : pressed ? 0.6 : 1,
+              })}
+            >
+              {reverting ? (
+                <ActivityIndicator size="small" color={colors.danger} />
+              ) : (
+                <Text numberOfLines={1} style={[type.caption, { color: colors.danger, fontWeight: "600" }]}>{t("changes.revertFile")}</Text>
+              )}
+            </Pressable>
+          ) : null}
           {entry.binary ? (
             <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 6, paddingVertical: 8 }]}>
               {t("changes.binaryFile")}
@@ -487,7 +491,7 @@ export function ChangesContent({
         <ConnectionBanner />
         {/* Mode Switcher: Real Git Diff vs Session Edits */}
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <View style={{ flexDirection: "row", backgroundColor: colors.fill, borderRadius: 999, padding: 3, gap: 2 }}>
+          <View style={{ flexDirection: "row", flexShrink: 1, minWidth: 0, backgroundColor: colors.fill, borderRadius: 999, padding: 3, gap: 2 }}>
             {([
               { key: "git" as const, label: t("changes.gitWorkingTree"), disabled: !gitSupported },
               { key: "session" as const, label: t("changes.sessionEdits"), disabled: false },
@@ -504,6 +508,8 @@ export function ChangesContent({
                     setMode(tab.key);
                   }}
                   style={{
+                    flexShrink: 1,
+                    minWidth: 0,
                     paddingHorizontal: 12,
                     paddingVertical: 6,
                     borderRadius: 999,
@@ -511,7 +517,7 @@ export function ChangesContent({
                     opacity: tab.disabled ? 0.45 : 1,
                   }}
                 >
-                  <Text style={[type.footnote, { color: tabActive ? colors.label : colors.secondaryLabel, fontWeight: tabActive ? "600" : "500" }]}>
+                  <Text numberOfLines={1} style={[type.footnote, { color: tabActive ? colors.label : colors.secondaryLabel, fontWeight: tabActive ? "600" : "500" }]}>
                     {tab.label}
                   </Text>
                 </Pressable>
@@ -526,6 +532,7 @@ export function ChangesContent({
               style={({ pressed }) => ({
                 width: 34,
                 height: 34,
+                flexShrink: 0,
                 borderRadius: 17,
                 backgroundColor: colors.fill,
                 alignItems: "center",
@@ -620,10 +627,9 @@ export function ChangesContent({
       {commentList.length > 0 ? (
         <View style={{ position: "absolute", left: 16, right: 16, bottom: embedded ? 16 : Math.max(20, insets.bottom + 12) }}>
           <Glass style={{ borderRadius: radius.panel, paddingHorizontal: 14, paddingVertical: 10, flexDirection: "row", alignItems: "center", gap: 10 }}>
+            {/* No separate count text: the submit title already carries it, and a third flexible item stacked one character per line at 320pt. */}
             <Icon sf="text.bubble.fill" md="comment" size={16} color={colors.accent} />
-            <Text style={[type.subhead, { flex: 1, color: colors.label, fontWeight: "600" }]}>
-              {t("changes.reviewCount", { count: commentList.length })}
-            </Text>
+            <View style={{ flex: 1 }} />
             <Button
               title={pick({ zh: "清空", en: "Clear", ja: "クリア" })}
               variant="tonal"
@@ -657,7 +663,7 @@ export function ChangesContent({
           behavior="padding"
           style={{
             flex: 1,
-            backgroundColor: "rgba(0,0,0,0.45)",
+            backgroundColor: colors.scrim,
             alignItems: "center",
             justifyContent: "center",
             padding: 20,
@@ -691,7 +697,7 @@ export function ChangesContent({
               multiline
               autoFocus
               style={{
-                fontSize: 15,
+                fontSize: type.subhead.fontSize,
                 color: colors.label,
                 backgroundColor: colors.fill,
                 borderRadius: radius.control,

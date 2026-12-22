@@ -19,6 +19,8 @@ import { useContentWidth } from "@/lib/content-width";
 import { baseName } from "@/lib/format";
 import { fileTarget, openFile, openLink, useLinkBase } from "@/lib/links";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
+import { localText } from "@/lib/locale-text";
 import { copyImageUriToClipboard, saveImageUriToPhotos, shareImageUri } from "@/lib/image-clipboard";
 import {
   hostImages,
@@ -28,12 +30,23 @@ import {
   rememberImageRatio,
   resolvedUris,
 } from "@/lib/image-cache";
+import brandColors from "@/theme/brand-colors.json";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 import { OwnedFloatingMenu, type FloatingMenuHandle } from "../app-menu";
+import { ContentBoundary } from "../content-boundary";
 import { Icon, type IconProps } from "../icon";
 import { PressableFeedback } from "../pressable-feedback";
 import { useTimelineSession } from "./context";
+
+/** The image viewer and the picture badges sit over photos on black in both appearances: dark halves of the brand pairs. */
+const VIEWER_PALETTE = {
+  ok: brandColors.ok[1],
+  text: "#ffffff",
+  danger: brandColors.danger[0],
+  surface: "rgba(24,25,30,0.84)",
+  edge: "rgba(255,255,255,0.16)",
+} as const;
 
 type ImageBlock = Extract<ContentBlock, { type: "image" }>;
 type AudioBlock = Extract<ContentBlock, { type: "audio" }>;
@@ -103,7 +116,7 @@ export function useImage(block: ImageBlock | AudioBlock): LoadedImage {
           })
         : hostFile && connection
           ? hostImages.load(key, connection.link, hostFile.path)
-          : Promise.reject(new Error("未连接到电脑"));
+          : Promise.reject(new Error(localText({ zh: "未连接到电脑", en: "Not connected to the computer", ja: "コンピュータに接続していません" })));
       task.then(
         (uri) => {
           if (!cancelled) setLoaded({ key, uri });
@@ -159,6 +172,7 @@ function ZoomableImage({ image, onClose, width, height }: { image: LoadedImage; 
   const savedX = useSharedValue(0);
   const savedY = useSharedValue(0);
   const spring = { damping: 22, stiffness: 240 };
+  const { pick } = useLocale();
 
   // A folded or rotated viewport must not leave the zoomed picture off-screen.
   useEffect(() => {
@@ -247,7 +261,7 @@ function ZoomableImage({ image, onClose, width, height }: { image: LoadedImage; 
           ) : image.failed ? (
             <View style={{ alignItems: "center", gap: 10 }}>
               <Icon sf="arrow.clockwise" md="refresh" size={22} color="#ffffff" />
-              <Text style={[type.subhead, { color: "#ffffff" }]}>加载失败，点按重试</Text>
+              <Text style={[type.subhead, { color: "#ffffff" }]}>{pick({ zh: "加载失败，点按重试", en: "Failed to load. Tap to retry", ja: "読み込みに失敗しました。タップで再試行" })}</Text>
             </View>
           ) : (
             <ActivityIndicator color="#ffffff" />
@@ -306,11 +320,10 @@ function ViewerControlButton({
   );
 }
 
-const IMAGE_MENU_ACTIONS = [
-  { id: "copy", title: "复制图片", image: "doc.on.doc" },
-  { id: "save", title: "保存到相册", image: "square.and.arrow.down" },
-  { id: "share", title: "分享图片", image: "square.and.arrow.up" },
-];
+const COPY_IMAGE = { zh: "复制图片", en: "Copy Image", ja: "画像をコピー" };
+const SAVE_TO_PHOTOS = { zh: "保存到相册", en: "Save to Photos", ja: "写真に保存" };
+const SHARE_IMAGE = { zh: "分享图片", en: "Share Image", ja: "画像を共有" };
+const ACTION_FAILED = { zh: "操作失败，请重试", en: "Something went wrong. Try again", ja: "操作に失敗しました。再試行してください" };
 
 function ViewerContent({ block, onClose }: { block: ImageBlock; onClose: () => void }) {
   const fallback = useSafeAreaInsets();
@@ -318,6 +331,7 @@ function ViewerContent({ block, onClose }: { block: ImageBlock; onClose: () => v
   const geometry = useLayoutGeometry();
   const insets = safeContentInsets(geometry.metrics, fallback);
   const image = useImage(block);
+  const { pick, t } = useLocale();
   const [busyAction, setBusyAction] = useState<"copy" | "save" | "share" | null>(null);
   const [doneAction, setDoneAction] = useState<"copy" | "save" | null>(null);
   const [toast, setToast] = useState<{ text: string; tone: "ok" | "error" } | null>(null);
@@ -359,24 +373,24 @@ function ViewerContent({ block, onClose }: { block: ImageBlock; onClose: () => v
           await copyImageUriToClipboard(image.uri, block.mimeType);
           haptics.success();
           markDone("copy");
-          showToast("已复制图片", "ok");
+          showToast(pick({ zh: "已复制图片", en: "Image copied", ja: "画像をコピーしました" }), "ok");
         } else if (action === "save") {
           await saveImageUriToPhotos(image.uri, block.mimeType);
           haptics.success();
           markDone("save");
-          showToast("已保存到相册", "ok");
+          showToast(pick({ zh: "已保存到相册", en: "Saved to Photos", ja: "写真に保存しました" }), "ok");
         } else {
           await shareImageUri(image.uri, block.mimeType);
         }
       } catch (reason) {
         haptics.error();
-        const message = reason instanceof Error && reason.message ? reason.message : "操作失败，请重试";
+        const message = reason instanceof Error && reason.message ? reason.message : pick(ACTION_FAILED);
         showToast(message, "error");
       } finally {
         setBusyAction(null);
       }
     },
-    [block.mimeType, busyAction, image.uri, markDone, showToast],
+    [block.mimeType, busyAction, image.uri, markDone, pick, showToast],
   );
 
   return (
@@ -397,27 +411,27 @@ function ViewerContent({ block, onClose }: { block: ImageBlock; onClose: () => v
           <>
             <ViewerControlButton
               icon={doneAction === "copy" ? { sf: "checkmark", md: "check" } : { sf: "doc.on.doc", md: "content_copy" }}
-              label="复制图片"
-              color={doneAction === "copy" ? "#4ade80" : "#ffffff"}
+              label={pick(COPY_IMAGE)}
+              color={doneAction === "copy" ? VIEWER_PALETTE.ok : VIEWER_PALETTE.text}
               busy={busyAction === "copy"}
               onPress={() => void runAction("copy")}
             />
             <ViewerControlButton
               icon={doneAction === "save" ? { sf: "checkmark", md: "check" } : { sf: "square.and.arrow.down", md: "file_download" }}
-              label="保存到相册"
-              color={doneAction === "save" ? "#4ade80" : "#ffffff"}
+              label={pick(SAVE_TO_PHOTOS)}
+              color={doneAction === "save" ? VIEWER_PALETTE.ok : VIEWER_PALETTE.text}
               busy={busyAction === "save"}
               onPress={() => void runAction("save")}
             />
             <ViewerControlButton
               icon={{ sf: "square.and.arrow.up", md: "share" }}
-              label="分享图片"
+              label={pick(SHARE_IMAGE)}
               busy={busyAction === "share"}
               onPress={() => void runAction("share")}
             />
           </>
         ) : null}
-        <ViewerControlButton icon={{ sf: "xmark", md: "close" }} label="关闭" onPress={onClose} />
+        <ViewerControlButton icon={{ sf: "xmark", md: "close" }} label={t("common.close")} onPress={onClose} />
       </View>
       {toast ? (
         <View
@@ -435,12 +449,12 @@ function ViewerContent({ block, onClose }: { block: ImageBlock; onClose: () => v
               paddingHorizontal: 14,
               paddingVertical: 8,
               borderRadius: 999,
-              backgroundColor: toast.tone === "error" ? "rgba(180,35,24,0.88)" : "rgba(24,25,30,0.84)",
+              backgroundColor: toast.tone === "error" ? VIEWER_PALETTE.danger : VIEWER_PALETTE.surface,
               borderWidth: StyleSheet.hairlineWidth,
-              borderColor: "rgba(255,255,255,0.16)",
+              borderColor: VIEWER_PALETTE.edge,
             }}
           >
-            <Text style={[type.footnote, { color: "#ffffff", fontWeight: "500" }]}>{toast.text}</Text>
+            <Text style={[type.footnote, { color: VIEWER_PALETTE.text, fontWeight: "500" }]}>{toast.text}</Text>
           </View>
         </View>
       ) : null}
@@ -481,6 +495,12 @@ export const ImageThumb = memo(function ImageThumb({
   const [badgeText, setBadgeText] = useState<string | null>(null);
   const badgeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const menuRef = useRef<FloatingMenuHandle>(null);
+  const { pick, t } = useLocale();
+  const menuActions = useMemo(() => [
+    { id: "copy", title: pick(COPY_IMAGE), image: "doc.on.doc" },
+    { id: "save", title: pick(SAVE_TO_PHOTOS), image: "square.and.arrow.down" },
+    { id: "share", title: pick(SHARE_IMAGE), image: "square.and.arrow.up" },
+  ], [pick]);
   const failed = image.failed || (Boolean(image.uri) && decodeFailedUri === image.uri);
   const frame = typeof size === "number" ? { width: size, height: size } : size;
   useEffect(() => {
@@ -509,28 +529,35 @@ export const ImageThumb = memo(function ImageThumb({
         if (actionId === "copy") {
           await copyImageUriToClipboard(image.uri, block.mimeType);
           haptics.success();
-          flashBadge("已复制");
+          flashBadge(t("common.copied"));
         } else if (actionId === "save") {
           await saveImageUriToPhotos(image.uri, block.mimeType);
           haptics.success();
-          flashBadge("已保存");
+          flashBadge(pick({ zh: "已保存", en: "Saved", ja: "保存済み" }));
         } else if (actionId === "share") {
           await shareImageUri(image.uri, block.mimeType);
         }
       } catch (reason) {
         haptics.error();
-        const message = reason instanceof Error && reason.message ? reason.message : "操作失败，请重试";
-        Alert.alert(actionId === "copy" ? "无法复制图片" : actionId === "save" ? "无法保存图片" : "无法分享图片", message);
+        const message = reason instanceof Error && reason.message ? reason.message : pick(ACTION_FAILED);
+        Alert.alert(
+          actionId === "copy"
+            ? pick({ zh: "无法复制图片", en: "Couldn't copy image", ja: "画像をコピーできません" })
+            : actionId === "save"
+              ? pick({ zh: "无法保存图片", en: "Couldn't save image", ja: "画像を保存できません" })
+              : pick({ zh: "无法分享图片", en: "Couldn't share image", ja: "画像を共有できません" }),
+          message,
+        );
       }
     },
-    [block.mimeType, flashBadge, image.uri],
+    [block.mimeType, flashBadge, image.uri, pick, t],
   );
 
   return (
     <>
       <OwnedFloatingMenu
         handle={menuRef}
-        actions={IMAGE_MENU_ACTIONS}
+        actions={menuActions}
         onPressAction={({ nativeEvent }) => void handleMenuAction(nativeEvent.event)}
       >
         <PressableFeedback
@@ -554,8 +581,8 @@ export const ImageThumb = memo(function ImageThumb({
               : undefined
           }
           accessibilityRole="imagebutton"
-          accessibilityLabel={failed ? "图片加载失败，点按重试" : accessibilityLabel || "查看图片"}
-          accessibilityHint={failed ? undefined : "长按可复制或保存图片"}
+          accessibilityLabel={failed ? pick({ zh: "图片加载失败，点按重试", en: "Image failed to load. Tap to retry", ja: "画像を読み込めません。タップで再試行" }) : accessibilityLabel || pick({ zh: "查看图片", en: "View image", ja: "画像を表示" })}
+          accessibilityHint={failed ? undefined : pick({ zh: "长按可复制或保存图片", en: "Long press to copy or save", ja: "長押しでコピー・保存" })}
         >
           <View
             style={{
@@ -591,7 +618,7 @@ export const ImageThumb = memo(function ImageThumb({
             ) : failed ? (
               <View style={{ alignItems: "center", gap: 4, paddingHorizontal: 6 }}>
                 <Icon sf="arrow.clockwise" md="refresh" size={15} color={colors.secondaryLabel} />
-                <Text style={[type.caption, { color: colors.secondaryLabel, textAlign: "center" }]}>加载失败，点按重试</Text>
+                <Text style={[type.caption, { color: colors.secondaryLabel, textAlign: "center" }]}>{pick({ zh: "加载失败，点按重试", en: "Failed. Tap to retry", ja: "失敗。タップで再試行" })}</Text>
               </View>
             ) : (
               <ActivityIndicator size="small" color={colors.tertiaryLabel} />
@@ -609,11 +636,11 @@ export const ImageThumb = memo(function ImageThumb({
                   paddingHorizontal: 8,
                   paddingVertical: 4,
                   borderRadius: 999,
-                  backgroundColor: "rgba(24,25,30,0.82)",
+                  backgroundColor: VIEWER_PALETTE.surface,
                 }}
               >
-                <Icon sf="checkmark" md="check" size={11} color="#4ade80" weight="bold" />
-                <Text style={[type.caption, { color: "#ffffff", fontWeight: "600" }]}>{badgeText}</Text>
+                <Icon sf="checkmark" md="check" size={11} color={VIEWER_PALETTE.ok} weight="bold" />
+                <Text style={[type.caption, { color: VIEWER_PALETTE.text, fontWeight: "600" }]}>{badgeText}</Text>
               </View>
             ) : null}
           </View>
@@ -649,11 +676,12 @@ export const LinkChip = memo(function LinkChip({ block, onBubble = false }: { bl
       ? ({ sf: "square.stack.3d.up", md: "layers" } as const)
       : linkIcon(block.uri);
   const tint = skill ? colors.accent : colors.secondaryLabel;
+  const { pick } = useLocale();
   return (
     <Pressable
       onPress={() => openLink(block.uri, base)}
       accessibilityRole="link"
-      accessibilityLabel={skill ? `技能 ${name}` : name}
+      accessibilityLabel={skill ? pick({ zh: `技能 ${name}`, en: `Skill ${name}`, ja: `スキル ${name}` }) : name}
       style={{
         flexDirection: "row",
         alignItems: "center",
@@ -680,6 +708,7 @@ export const LinkChip = memo(function LinkChip({ block, onBubble = false }: { bl
 /** Image `resource_link` (such as a >3 MB GIF kept on disk): preview inline, fall back to a file chip on error. */
 function ResourceLinkImage({ block, maxWidth, maxHeight }: { block: LinkBlock; maxWidth: number; maxHeight: number }) {
   const [failed, setFailed] = useState(false);
+  const { pick } = useLocale();
   const imageBlock = useMemo<ImageBlock>(
     () => ({ type: "image", mimeType: block.mimeType ?? "image/*", uri: block.uri }),
     [block.mimeType, block.uri],
@@ -691,14 +720,23 @@ function ResourceLinkImage({ block, maxWidth, maxHeight }: { block: LinkBlock; m
       maxWidth={maxWidth}
       maxHeight={maxHeight}
       contentFit="contain"
-      accessibilityLabel={block.name || "查看图片"}
+      accessibilityLabel={block.name || pick({ zh: "查看图片", en: "View image", ja: "画像を表示" })}
       onError={() => setFailed(true)}
     />
   );
 }
 
 /** Images as a thumbnail strip, then link chips. */
-export function Attachments({ blocks, align = "start", thumb = 120 }: { blocks: ContentBlock[]; align?: "start" | "end"; thumb?: number }) {
+/** A malformed block from the computer drops only the attachments of its own message. */
+export function Attachments(props: { blocks: ContentBlock[]; align?: "start" | "end"; thumb?: number }) {
+  return (
+    <ContentBoundary source="attachments" resetKey={props.blocks} fallback={null}>
+      <AttachmentsBody {...props} />
+    </ContentBoundary>
+  );
+}
+
+function AttachmentsBody({ blocks, align = "start", thumb = 120 }: { blocks: ContentBlock[]; align?: "start" | "end"; thumb?: number }) {
   const base = useLinkBase();
   const images = blocks.filter((b): b is ImageBlock => b.type === "image");
   const links = blocks.filter((b): b is LinkBlock => b.type === "resource_link");
@@ -743,11 +781,12 @@ function getExpoAudio(): typeof import("expo-audio") | null {
 
 function AudioAttachment({ block }: { block: AudioBlock }) {
   const expoAudio = getExpoAudio();
+  const { pick } = useLocale();
   if (!expoAudio) {
     return (
       <View style={{ minHeight: 48, borderRadius: radius.control, borderCurve: "continuous", paddingHorizontal: 14, backgroundColor: colors.fill, flexDirection: "row", alignItems: "center", gap: 12 }}>
         <Icon sf="waveform" md="graphic_eq" size={18} color={colors.secondaryLabel} />
-        <Text style={[type.footnote, { color: colors.secondaryLabel }]}>音频附件</Text>
+        <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{pick({ zh: "音频附件", en: "Audio attachment", ja: "音声の添付" })}</Text>
       </View>
     );
   }
@@ -762,6 +801,7 @@ function NativeAudioAttachment({ block, expoAudio }: { block: AudioBlock; expoAu
   const source = useRef<string | undefined>(undefined);
   const pending = useRef(false);
   const [error, setError] = useState<string>();
+  const { pick } = useLocale();
   useEffect(() => {
     if (pending.current && status.isLoaded) { pending.current = false; player.play(); }
   }, [player, status.isLoaded]);
@@ -787,13 +827,15 @@ function NativeAudioAttachment({ block, expoAudio }: { block: AudioBlock; expoAu
         if (status.didJustFinish || status.duration > 0 && status.currentTime >= status.duration) await player.seekTo(0);
         player.play();
       }
-    } catch (reason) { pending.current = false; setError(reason instanceof Error ? reason.message : "音频无法播放"); }
+    } catch (reason) { pending.current = false; setError(reason instanceof Error ? reason.message : pick({ zh: "音频无法播放", en: "Can't play audio", ja: "音声を再生できません" })); }
   };
   const seconds = Math.max(0, Math.floor(status.currentTime));
   return <View style={{ gap: 4, minWidth: 180, maxWidth: 300 }}>
-    <Pressable onPress={() => void play()} disabled={!loaded.uri && !loaded.failed} accessibilityRole="button" accessibilityLabel={status.playing ? "暂停音频" : "播放音频"} style={{ minHeight: 48, borderRadius: radius.control, borderCurve: "continuous", paddingHorizontal: 14, backgroundColor: colors.fill, flexDirection: "row", alignItems: "center", gap: 12 }}>
+    <Pressable onPress={() => void play()} disabled={!loaded.uri && !loaded.failed} accessibilityRole="button" accessibilityLabel={status.playing ? pick({ zh: "暂停音频", en: "Pause audio", ja: "音声を一時停止" }) : pick({ zh: "播放音频", en: "Play audio", ja: "音声を再生" })} style={{ minHeight: 48, borderRadius: radius.control, borderCurve: "continuous", paddingHorizontal: 14, backgroundColor: colors.fill, flexDirection: "row", alignItems: "center", gap: 12 }}>
       {!loaded.uri && !loaded.failed ? <ActivityIndicator size="small" color={colors.accent} /> : <Icon sf={status.playing ? "pause.fill" : "play.fill"} md={status.playing ? "pause" : "play_arrow"} size={18} color={colors.accent} />}
-      <Text style={[type.footnote, { color: colors.label }]}>{loaded.failed ? "重新加载音频" : `音频 · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}${status.duration ? ` / ${Math.floor(status.duration)} 秒` : ""}`}</Text>
+      <Text style={[type.footnote, { color: colors.label }]}>{loaded.failed
+        ? pick({ zh: "重新加载音频", en: "Reload audio", ja: "音声を再読み込み" })
+        : `${pick({ zh: "音频", en: "Audio", ja: "音声" })} · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}${status.duration ? ` / ${pick({ zh: `${Math.floor(status.duration)} 秒`, en: `${Math.floor(status.duration)}s`, ja: `${Math.floor(status.duration)} 秒` })}` : ""}`}</Text>
     </Pressable>
     {error ? <Text style={[type.caption, { color: colors.danger }]}>{error}</Text> : null}
   </View>;
@@ -876,6 +918,7 @@ export const MarkdownImage = memo(function MarkdownImage({ url, alt }: { url: st
   const hostFile = useMemo(() => (DIRECT_URI.test(url) ? undefined : fileTarget(url, base)), [url, base]);
   const block = useMemo<ImageBlock>(() => ({ type: "image", mimeType: "image/*", uri: url }), [url]);
   const [failed, setFailed] = useState<{ message?: string } | null>(null);
+  const { pick, t } = useLocale();
 
   useEffect(() => {
     setFailed(null);
@@ -889,7 +932,7 @@ export const MarkdownImage = memo(function MarkdownImage({ url, alt }: { url: st
           <Pressable
             onPress={() => openFile(hostFile)}
             accessibilityRole="link"
-            accessibilityLabel={`打开文件 ${label}`}
+            accessibilityLabel={pick({ zh: `打开文件 ${label}`, en: `Open file ${label}`, ja: `ファイルを開く ${label}` })}
             style={{
               flexDirection: "row",
               alignItems: "center",
@@ -911,10 +954,10 @@ export const MarkdownImage = memo(function MarkdownImage({ url, alt }: { url: st
           <Pressable
             onPress={() => setFailed(null)}
             accessibilityRole="button"
-            accessibilityLabel="重试加载图片"
+            accessibilityLabel={pick({ zh: "重试加载图片", en: "Retry loading image", ja: "画像を再読み込み" })}
             style={{ minHeight: 36, justifyContent: "center", paddingHorizontal: 6 }}
           >
-            <Text style={[type.footnote, { color: colors.accent, fontWeight: "500" }]}>重试</Text>
+            <Text style={[type.footnote, { color: colors.accent, fontWeight: "500" }]}>{t("common.retry")}</Text>
           </Pressable>
         </View>
         {failed.message ? (
@@ -933,7 +976,7 @@ export const MarkdownImage = memo(function MarkdownImage({ url, alt }: { url: st
       maxHeight={320}
       widthFactor={1}
       contentFit="contain"
-      accessibilityLabel={alt?.trim() || (hostFile ? baseName(hostFile.path) : "查看图片")}
+      accessibilityLabel={alt?.trim() || (hostFile ? baseName(hostFile.path) : pick({ zh: "查看图片", en: "View image", ja: "画像を表示" }))}
       onError={hostFile ? (message) => setFailed({ message }) : undefined}
     />
   );

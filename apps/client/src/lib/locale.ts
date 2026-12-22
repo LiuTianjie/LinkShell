@@ -13,6 +13,7 @@ import {
 } from "@linkshell/client-core";
 import Storage from "expo-sqlite/kv-store";
 import { actionErrorText } from "./action-error";
+import { pickLocaleText, registerLocaleSource, type LocalizedTriplet } from "./locale-text";
 import { useCallback, useSyncExternalStore } from "react";
 
 export {
@@ -27,15 +28,7 @@ export {
   type LocalePreference,
 };
 
-export interface LocalizedTriplet {
-  zh: string;
-  en: string;
-  ja: string;
-}
-
-export function pickLocaleText(locale: Locale, copy: LocalizedTriplet): string {
-  return copy[locale] ?? copy.en;
-}
+export { pickLocaleText, type LocalizedTriplet };
 
 function detectDeviceSystemLocale(): string | undefined {
   try {
@@ -66,6 +59,8 @@ export const mobileLocaleStore = createLocaleStore({
   storage: kvStorage,
   systemLocale: detectDeviceSystemLocale(),
 });
+
+registerLocaleSource(() => mobileLocaleStore.getLocale());
 
 export function getMobileLocale(): Locale {
   return mobileLocaleStore.getLocale();

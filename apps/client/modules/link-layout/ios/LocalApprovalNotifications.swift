@@ -215,15 +215,20 @@ public final class LocalApprovalNotifications: NSObject, UNUserNotificationCente
     }
   }
 
+  /// The buttons are registered once at launch; a change of the app's language registers them again.
+  public func refreshCategory() {
+    registerCategory(on: UNUserNotificationCenter.current())
+  }
+
   private func registerCategory(on center: UNUserNotificationCenter) {
     let allow = UNNotificationAction(
       identifier: Self.allowActionIdentifier,
-      title: "允许",
+      title: appText(zh: "允许", en: "Allow", ja: "許可"),
       options: []
     )
     let deny = UNNotificationAction(
       identifier: Self.denyActionIdentifier,
-      title: "拒绝",
+      title: appText(zh: "拒绝", en: "Decline", ja: "拒否"),
       options: [.destructive]
     )
     let category = UNNotificationCategory(

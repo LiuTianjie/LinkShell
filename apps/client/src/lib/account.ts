@@ -5,6 +5,7 @@ import * as WebBrowser from "expo-web-browser";
 import { create } from "zustand";
 import { accountErrorMessage, oauthErrorCode, tokenErrorCode } from "@linkshell/client-core";
 import { deleteSecret, readSecret, writeSecret } from "./secure";
+import { currentLocale, localText } from "./locale-text";
 
 // The iTool account (self-hosted iTool Core auth, shared with iTool and `linkshell login`).
 // Signing in lets the phone reach every computer signed in to the same account
@@ -105,22 +106,22 @@ async function auth(path: string, body: unknown): Promise<AccountSession> {
     } catch {
       // The platform's own words ("Network request failed", "Aborted") say nothing to the person
       // signing in. Not final: a refresh that failed this way keeps its session and tries again.
-      throw new AuthRefused(accountErrorMessage(controller.signal.aborted ? "timeout" : "network"), false);
+      throw new AuthRefused(accountErrorMessage(controller.signal.aborted ? "timeout" : "network", currentLocale()), false);
     }
   } finally {
     clearTimeout(timeout);
   }
   if (!response.ok) {
     const nested = json.error && typeof json.error === "object" ? (json.error as Record<string, unknown>) : undefined;
-    const message = String(nested?.message ?? json.error_description ?? json.msg ?? json.message ?? "登录失败");
+    const message = String(nested?.message ?? json.error_description ?? json.msg ?? json.message ?? localText({ zh: "登录失败", en: "Sign-in failed", ja: "サインインに失敗しました" }));
     const final = [400, 401, 403].includes(response.status) && DEAD_REFRESH_TOKEN.has(String(nested?.code ?? json.error_code ?? json.error ?? json.code));
     // The desktop describes the same refusals with the same table (client-core account-errors).
     const code = tokenErrorCode(response.status, json, grant);
-    throw new AuthRefused(code === "unknown" ? message : accountErrorMessage(code), final);
+    throw new AuthRefused(code === "unknown" ? message : accountErrorMessage(code, currentLocale()), final);
   }
   const user = json.user as { id?: unknown; email?: string } | undefined;
   if (typeof json.access_token !== "string" || !json.access_token || typeof json.refresh_token !== "string" ||
-      !json.refresh_token || typeof user?.id !== "string") throw new AuthRefused(accountErrorMessage("unavailable"), false);
+      !json.refresh_token || typeof user?.id !== "string") throw new AuthRefused(accountErrorMessage("unavailable", currentLocale()), false);
   return {
     accessToken: String(json.access_token),
     refreshToken: String(json.refresh_token),
@@ -149,7 +150,7 @@ function redirectParams(url: string): URLSearchParams {
 
 function oauthError(params: URLSearchParams, fallback: string): string {
   const code = oauthErrorCode({ error: params.get("error"), errorCode: params.get("error_code"), description: params.get("error_description") });
-  return code === "unknown" ? fallback : accountErrorMessage(code);
+  return code === "unknown" ? fallback : accountErrorMessage(code, currentLocale());
 }
 
 // PKCE: the code that comes back through the URL scheme is useless without the
@@ -171,7 +172,7 @@ async function oauth(provider: OAuthProvider): Promise<AccountSession | undefine
   const failure = params.get("error_description") ?? params.get("error");
   if (failure) throw new Error(oauthError(params, failure));
   const code = params.get("code");
-  if (!code) throw new Error("登录没有完成，请再试一次");
+  if (!code) throw new Error(localText({ zh: "登录没有完成，请再试一次", en: "Sign-in didn't finish. Try again.", ja: "サインインが完了しませんでした。もう一度お試しください" }));
   return auth("token?grant_type=pkce", { auth_code: code, code_verifier: verifier });
 }
 

@@ -72,7 +72,7 @@ export const SessionOutlineSheet = memo(
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 18, paddingBottom: 12 }}>
-          <Text style={[type.title3, { color: colors.label }]}>{t("session.outline")}</Text>
+          <Text numberOfLines={1} style={[type.title3, { flexShrink: 1, color: colors.label }]}>{t("session.outline")}</Text>
           <Pressable
             onPress={() => {
               haptics.selection();

@@ -1,12 +1,14 @@
-import { compactionLabel, exitNote, isQuietTool, proposedPlan, startedSession, toolAction, toolCommand, toolLabel, toolOutput, toolOutcome, wrapUpOf, type TimelineItem, type ToolOutcome } from "@linkshell/client-core";
+import { compactionLabel, exitResult, isQuietTool, proposedPlan, startedSession, toolAction, toolCommand, toolLabel, toolOutput, toolOutcome, wrapUpOf, type TimelineItem, type ToolOutcome } from "@linkshell/client-core";
 import type { ContentBlock } from "@linkshell/wire";
-import { memo, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { memo, useCallback, useState } from "react";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View, type LayoutChangeEvent } from "react-native";
 import { router } from "expo-router";
 import { Text } from "@/components/fixed-text";
 import { describeToolSummary, fileChanges, type FileChange } from "@/lib/describe";
 import { baseName, duration } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
+import { pickLocaleText, type Locale } from "@/lib/locale-text";
 import { useClient } from "@/lib/client";
 import { Markdown } from "../markdown";
 import { DiffStat } from "@/components/diff-stat";
@@ -39,13 +41,13 @@ function isComputerUse(item: ToolItem): boolean {
 const EXPLORING = new Set(["read", "list", "search", "find"]);
 
 /** Tool inputs worth showing when the row's subject doesn't already say it all. */
-function paramsOf(item: ToolItem, subject: string): [string, string][] {
+function paramsOf(item: ToolItem, subject: string, locale: Locale): [string, string][] {
   if (item.toolKind === "execute" || item.toolKind === "edit" || item.toolKind === "delete" || item.toolKind === "move") return [];
   const action = toolAction(item);
   if (EXPLORING.has(action) || action === "command" || action === "plan") return [];
   const input = item.rawInput;
   if (!input || typeof input !== "object" || Array.isArray(input)) return [];
-  if (item.detail?.type === "question") return questionParams(input as Record<string, unknown>);
+  if (item.detail?.type === "question") return questionParams(input as Record<string, unknown>, locale);
   const entries: [string, string][] = [];
   for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
     if (value === null || value === undefined || value === "") continue;
@@ -58,7 +60,7 @@ function paramsOf(item: ToolItem, subject: string): [string, string][] {
 }
 
 /** Claude's AskUserQuestion, read as what it asks: each question and its options, not its JSON. */
-function questionParams(input: Record<string, unknown>): [string, string][] {
+function questionParams(input: Record<string, unknown>, locale: Locale): [string, string][] {
   const questions = Array.isArray(input.questions) ? input.questions : [];
   return questions.flatMap((raw, index): [string, string][] => {
     const question = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
@@ -68,8 +70,11 @@ function questionParams(input: Record<string, unknown>): [string, string][] {
       if (typeof option.label !== "string") return [];
       return [`· ${option.label}${typeof option.description === "string" && option.description ? `：${option.description}` : ""}`];
     });
-    const header = typeof question.header === "string" && question.header ? question.header : `问题 ${index + 1}`;
-    return [[`${header}${question.multiSelect === true ? "（可多选）" : ""}`, [question.question, ...options].join("\n")]];
+    const header = typeof question.header === "string" && question.header
+      ? question.header
+      : pickLocaleText(locale, { zh: `问题 ${index + 1}`, en: `Question ${index + 1}`, ja: `質問 ${index + 1}` });
+    const multi = question.multiSelect === true ? pickLocaleText(locale, { zh: "（可多选）", en: " (choose any)", ja: "（複数選択可）" }) : "";
+    return [[`${header}${multi}`, [question.question, ...options].join("\n")]];
   });
 }
 
@@ -97,8 +102,16 @@ export function DiffView({
   onPressLine?: (lineIndex: number, lineText: string) => void;
 }) {
   const lines = change.lines.slice(0, maxLines);
+  const { pick } = useLocale();
+  // A comment is prose: it wraps at the width on screen, not at the longest code line's.
+  // The box's width comes from its parent, never from what is drawn in it, so this settles in one pass.
+  const [viewport, setViewport] = useState(0);
+  const onLayout = useCallback((event: LayoutChangeEvent) => {
+    const width = Math.round(event.nativeEvent.layout.width);
+    setViewport((current) => (current === width ? current : width));
+  }, []);
   return (
-    <View style={{ backgroundColor: colors.code, borderRadius: radius.control, borderCurve: "continuous", overflow: "hidden" }}>
+    <View onLayout={lineComments ? onLayout : undefined} style={{ backgroundColor: colors.code, borderRadius: radius.control, borderCurve: "continuous", overflow: "hidden" }}>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ minWidth: "100%" }}>
         <View style={{ paddingVertical: 6, minWidth: "100%" }}>
           {lines.map((line, index) => {
@@ -138,7 +151,11 @@ export function DiffView({
                     onPressLine(index, line);
                   }}
                   accessibilityRole="button"
-                  accessibilityLabel={`批注代码行：${line.slice(1).trim() || "空行"}`}
+                  accessibilityLabel={pick({
+                    zh: `批注代码行：${line.slice(1).trim() || "空行"}`,
+                    en: `Comment on line: ${line.slice(1).trim() || "empty line"}`,
+                    ja: `行にコメント：${line.slice(1).trim() || "空行"}`,
+                  })}
                 >
                   {rowText}
                 </Pressable>
@@ -149,6 +166,7 @@ export function DiffView({
                       onPressLine(index, line);
                     }}
                     style={{
+                      width: viewport > 20 ? viewport - 20 : undefined,
                       marginHorizontal: 10,
                       marginVertical: 4,
                       paddingHorizontal: 10,
@@ -163,7 +181,7 @@ export function DiffView({
                   >
                     <Icon sf="text.bubble.fill" md="comment" size={12} color={colors.accent} />
                     <Text style={[type.caption, { color: colors.accent, fontWeight: "600", flex: 1 }]}>
-                      批注：{comment}
+                      {pick({ zh: `批注：${comment}`, en: `Comment: ${comment}`, ja: `コメント：${comment}` })}
                     </Text>
                   </Pressable>
                 ) : null}
@@ -172,7 +190,11 @@ export function DiffView({
           })}
           {change.lines.length > maxLines ? (
             <Text style={[type.caption, { color: colors.tertiaryLabel, paddingHorizontal: 10, paddingTop: 4 }]}>
-              还有 {change.lines.length - maxLines} 行 · 在「改动」里查看全部
+              {pick({
+                zh: `还有 ${change.lines.length - maxLines} 行 · 在「改动」里查看全部`,
+                en: `${change.lines.length - maxLines} more lines · See all in Changes`,
+                ja: `残り ${change.lines.length - maxLines} 行 · 「変更」ですべて表示`,
+              })}
             </Text>
           ) : null}
         </View>
@@ -185,7 +207,8 @@ export function DiffView({
 export const GLYPH = 18;
 
 function StatusGlyph({ outcome, waiting }: { outcome: ToolOutcome; waiting: boolean }) {
-  if (waiting) return <Text style={[type.footnote, { color: colors.waiting, fontWeight: "600" }]}>等你确认</Text>;
+  const { pick } = useLocale();
+  if (waiting) return <Text style={[type.footnote, { color: colors.waiting, fontWeight: "600" }]}>{pick({ zh: "等你确认", en: "Approve?", ja: "承認待ち" })}</Text>;
   if (outcome === "running") return <ActivityIndicator size="small" color={colors.secondaryLabel} />;
   if (outcome === "declined" || outcome === "stopped") return <Icon sf="minus.circle" md="do_not_disturb_on" size={15} color={colors.secondaryLabel} />;
   if (outcome === "failed") return <Icon sf="exclamationmark.circle" md="error_outline" size={15} color={colors.secondaryLabel} />;
@@ -194,9 +217,10 @@ function StatusGlyph({ outcome, waiting }: { outcome: ToolOutcome; waiting: bool
 
 /** One tool call: a single quiet line that opens to show its output or diff. */
 export const ToolCall = memo(function ToolCall({ item }: { item: ToolItem }) {
+  const { locale, pick } = useLocale();
   const action = toolAction(item);
-  if (action === "compaction") return <Divider text={compactionLabel(item)} busy={item.status === "in_progress"} />;
-  if (action === "chapter") return <Divider text={toolLabel(item).subject ?? "新章节"} strong />;
+  if (action === "compaction") return <Divider text={compactionLabel(item, locale)} busy={item.status === "in_progress"} />;
+  if (action === "chapter") return <Divider text={toolLabel(item).subject ?? pick({ zh: "新章节", en: "New chapter", ja: "新しい章" })} strong />;
   if (action === "wrap_up") return <WrapUpCard item={item} />;
   if (action === "start_session") return <SessionCard item={item} />;
   if (item.detail?.type === "subagent" && item.detail.workflow) return <WorkflowCard item={item} />;
@@ -229,6 +253,7 @@ function WrapUpCard({ item }: { item: ToolItem }) {
   const wrapUp = useTimelineWrapUp();
   const online = useClient((state) => state.status === "online");
   const open = !!wrapUp && wrapUp.open === item.id;
+  const { pick } = useLocale();
   // Scope local state to `item.id` so LegendList view recycling never leaks send status across rows.
   const [cardState, setCardState] = useState<{ itemId: string; sending?: number; sent?: number; error?: string }>(() => ({
     itemId: item.id,
@@ -251,7 +276,7 @@ function WrapUpCard({ item }: { item: ToolItem }) {
   };
   return (
     <View style={{ backgroundColor: colors.inset, borderRadius: radius.card, borderCurve: "continuous", padding: 14, gap: 8 }}>
-      <Text style={[type.caption, { color: colors.tertiaryLabel, fontWeight: "600" }]}>已收尾</Text>
+      <Text style={[type.caption, { color: colors.tertiaryLabel, fontWeight: "600" }]}>{pick({ zh: "已收尾", en: "Wrapped up", ja: "まとめ" })}</Text>
       {box.recap ? <Markdown text={box.recap} /> : null}
       {box.ask ? <Text style={[type.subhead, { color: colors.label, fontWeight: "600" }]}>{box.ask}</Text> : null}
       {box.actions.length ? (
@@ -268,7 +293,7 @@ function WrapUpCard({ item }: { item: ToolItem }) {
                   onPress={() => void send(index, message)}
                   accessibilityRole="button"
                   accessibilityLabel={action.label}
-                  accessibilityHint={`发送：${message}`}
+                  accessibilityHint={pick({ zh: `发送：${message}`, en: `Sends: ${message}`, ja: `送信：${message}` })}
                   accessibilityState={{ disabled, selected: sent === index }}
                   style={({ pressed }) => ({
                     flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32, borderRadius: 999, paddingHorizontal: 14,
@@ -296,12 +321,19 @@ function WrapUpCard({ item }: { item: ToolItem }) {
   );
 }
 
-const SESSION_STATES = { starting: "正在启动", started: "已启动", proposed: "已提议，等你开始", failed: "启动失败" } as const;
+const SESSION_STATES = {
+  starting: { zh: "正在启动", en: "Starting", ja: "起動中" },
+  started: { zh: "已启动", en: "Started", ja: "起動済み" },
+  proposed: { zh: "已提议，等你开始", en: "Proposed, waiting for you", ja: "提案済み・開始待ち" },
+  failed: { zh: "启动失败", en: "Failed to start", ja: "起動に失敗" },
+} as const;
 
 /** A session the Claude app started from this one: opens it when this computer has it. */
 function SessionCard({ item }: { item: ToolItem }) {
   const started = startedSession(item);
   const target = useClient((state) => (started.appId ? Object.values(state.sessions).find((session) => session.appId === started.appId) : undefined));
+  const { pick } = useLocale();
+  const stateText = pick(SESSION_STATES[started.state]);
   return (
     <Pressable
       disabled={!target}
@@ -310,13 +342,13 @@ function SessionCard({ item }: { item: ToolItem }) {
         if (target) router.push({ pathname: "/session/[id]", params: { id: target.id } });
       }}
       accessibilityRole={target ? "button" : undefined}
-      accessibilityLabel={`${started.title}，${SESSION_STATES[started.state]}`}
+      accessibilityLabel={pick({ zh: `${started.title}，${stateText}`, en: `${started.title}, ${stateText}`, ja: `${started.title}、${stateText}` })}
       style={{ flexDirection: "row", alignItems: "center", gap: 10, alignSelf: "flex-start", maxWidth: "100%", backgroundColor: colors.inset, borderRadius: radius.card, borderCurve: "continuous", paddingHorizontal: 12, paddingVertical: 9 }}
     >
       {started.state === "starting" ? <ActivityIndicator size="small" color={colors.secondaryLabel} /> : <Icon sf="plus.bubble" md="add_comment" size={14} color={colors.secondaryLabel} />}
       <View style={{ flexShrink: 1, gap: 1 }}>
         <Text numberOfLines={1} style={[type.subhead, { color: colors.label, fontWeight: "500" }]}>{started.title}</Text>
-        <Text style={[type.caption, { color: started.state === "failed" ? colors.danger : colors.tertiaryLabel }]}>{SESSION_STATES[started.state]}</Text>
+        <Text style={[type.caption, { color: started.state === "failed" ? colors.danger : colors.tertiaryLabel }]}>{stateText}</Text>
       </View>
       {target ? <Icon sf="chevron.right" md="chevron_right" size={11} color={colors.tertiaryLabel} weight="semibold" /> : null}
     </Pressable>
@@ -327,6 +359,7 @@ function ToolRow({ item }: { item: ToolItem }) {
   // Key expansion by `item.id` so LegendList view recycling resets immediately with zero stale frame.
   const [openId, setOpenId] = useState<string | null>(null);
   const open = openId === item.id;
+  const { locale, pick } = useLocale();
   const described = describeToolSummary(item);
   const { added, removed, hasDiff } = described.changeSummary;
   const output = toolOutput(item);
@@ -339,7 +372,7 @@ function ToolRow({ item }: { item: ToolItem }) {
   const images = media.filter((block) => block.type !== "resource_link");
   const links = media.filter((block) => block.type === "resource_link");
   const collapsedImages = isComputerUse(item);
-  const params = paramsOf(item, described.subject);
+  const params = paramsOf(item, described.subject, locale);
   const terminal = item.content.some((entry) => entry.type === "terminal");
   const exitCode = exitCodeOf(item);
   const action = toolAction(item);
@@ -389,7 +422,7 @@ function ToolRow({ item }: { item: ToolItem }) {
             <DiffStat added={added} removed={removed} />
           </Text>
         ) : exitCode !== undefined ? (
-          <Text style={[type.footnote, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>退出码 {exitCode}</Text>
+          <Text style={[type.footnote, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>{pick({ zh: `退出码 ${exitCode}`, en: `Exit ${exitCode}`, ja: `終了コード ${exitCode}` })}</Text>
         ) : described.note ? (
           <Text style={[type.footnote, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>{described.note}</Text>
         ) : action !== "command" && item.endedTs && item.endedTs - item.ts >= 2000 ? (
@@ -425,7 +458,7 @@ function ToolRow({ item }: { item: ToolItem }) {
           {plan ? <Markdown text={plan} /> : null}
           {output && !command && !plan && !hasDiff ? <OutputBlock text={output} /> : null}
           {terminal && !output ? (
-            <Text style={[type.footnote, { color: colors.tertiaryLabel }]}>输出在电脑的终端里</Text>
+            <Text style={[type.footnote, { color: colors.tertiaryLabel }]}>{pick({ zh: "输出在电脑的终端里", en: "Output is in the computer's terminal", ja: "出力は PC のターミナルにあります" })}</Text>
           ) : null}
           {links.length ? <Attachments blocks={links} /> : null}
         </View>
@@ -451,7 +484,8 @@ function ParamsBlock({ entries, prose }: { entries: [string, string][]; prose?: 
 
 /** A command as it ran: the command, what it printed, and how it ended. */
 function CommandBlock({ item, command, output }: { item: ToolItem; command: string; output: string }) {
-  const ended = exitNote(item);
+  const { locale } = useLocale();
+  const ended = exitResult(item, locale);
   return (
     <View style={{ gap: 4 }}>
       <View style={{ backgroundColor: colors.code, borderRadius: radius.control, borderCurve: "continuous", paddingVertical: 8, gap: 6 }}>
@@ -463,16 +497,17 @@ function CommandBlock({ item, command, output }: { item: ToolItem; command: stri
         </ScrollView>
         {output ? <OutputLines text={output} /> : null}
       </View>
-      {ended ? <Text style={[type.caption, { alignSelf: "flex-end", color: ended === "成功" ? colors.tertiaryLabel : colors.secondaryLabel }]}>{ended}</Text> : null}
+      {ended ? <Text style={[type.caption, { alignSelf: "flex-end", color: ended.ok ? colors.tertiaryLabel : colors.secondaryLabel }]}>{ended.text}</Text> : null}
     </View>
   );
 }
 
 function OutputLines({ text }: { text: string }) {
   const { text: shown, hidden } = tail(text);
+  const { pick } = useLocale();
   return (
     <>
-      {hidden ? <Text style={[type.caption, { color: colors.tertiaryLabel, paddingHorizontal: 10 }]}>前面还有 {hidden} 行</Text> : null}
+      {hidden ? <Text style={[type.caption, { color: colors.tertiaryLabel, paddingHorizontal: 10 }]}>{pick({ zh: `前面还有 ${hidden} 行`, en: `${hidden} earlier lines`, ja: `前に ${hidden} 行あります` })}</Text> : null}
       <ScrollView horizontal showsHorizontalScrollIndicator={false}>
         <Text selectable style={{ fontFamily: mono, fontSize: 12, lineHeight: 18, color: colors.codeText, paddingHorizontal: 10 }}>
           {shown}
@@ -484,11 +519,12 @@ function OutputLines({ text }: { text: string }) {
 
 function OutputBlock({ text }: { text: string }) {
   const { text: shown, hidden } = tail(text);
+  const { pick } = useLocale();
   return (
     <View style={{ backgroundColor: colors.code, borderRadius: radius.control, borderCurve: "continuous", paddingVertical: 8 }}>
       {hidden ? (
         <Text style={[type.caption, { color: colors.tertiaryLabel, paddingHorizontal: 10, paddingBottom: 4 }]}>
-          前面还有 {hidden} 行
+          {pick({ zh: `前面还有 ${hidden} 行`, en: `${hidden} earlier lines`, ja: `前に ${hidden} 行あります` })}
         </Text>
       ) : null}
       <ScrollView horizontal showsHorizontalScrollIndicator={false}>

@@ -50,14 +50,17 @@ struct WatchStatusBadge: View {
         Text("\(plan.completed)/\(plan.total)").monospacedDigit()
       } else {
         Circle().fill(color).frame(width: 8, height: 8)
-        Text(WatchPhaseStyle.label(for: session.phase))
+        Text(WatchPhaseStyle.compactLabel(for: session.phase))
       }
     }
     .font(.footnote.weight(.semibold))
     .foregroundStyle(color)
+    .lineLimit(1)
     .padding(.horizontal, 6)
     .padding(.vertical, 2)
     .background(Capsule().fill(color.opacity(0.15)))
+    // Sits beside a project name in one row: the name truncates, the status word never does.
+    .fixedSize()
     .accessibilityElement(children: .combine)
   }
 }
@@ -114,7 +117,7 @@ struct WatchSessionRowCard: View {
         }
         if let plan = session.planProgress, plan.total > 0, !session.needsAttention {
           ProgressView(value: plan.fraction).tint(WatchPalette.accent)
-            .accessibilityLabel("计划进度").accessibilityValue("\(plan.percent)%")
+            .accessibilityLabel(watchText(zh: "计划进度", en: "Plan progress", ja: "計画の進捗")).accessibilityValue("\(plan.percent)%")
         }
       }
       .padding(12)
@@ -122,7 +125,7 @@ struct WatchSessionRowCard: View {
       .watchCard(tint: session.needsAttention ? WatchPalette.waiting : nil)
     }
     .buttonStyle(WatchPressableButtonStyle())
-    .accessibilityHint(session.needsAttention ? "查看完整请求与处理选项" : "查看会话消息")
+    .accessibilityHint(session.needsAttention ? watchText(zh: "查看完整请求与处理选项", en: "Shows the full request and its options", ja: "リクエスト全体と選択肢を表示") : watchText(zh: "查看会话消息", en: "Shows the session's messages", ja: "セッションのメッセージを表示"))
   }
 }
 
@@ -143,7 +146,7 @@ struct WatchTerminalRowCard: View {
           .font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary).lineLimit(2)
           .multilineTextAlignment(.leading)
           .privacySensitive()
-        Text(terminal.exitCode.map { "已退出 · \($0)" } ?? "运行中")
+        Text(terminal.exitCode.map { watchText(zh: "已退出 · \($0)", en: "Exited · \($0)", ja: "終了 · \($0)") } ?? watchText(zh: "运行中", en: "Running", ja: "実行中"))
           .font(.footnote).foregroundStyle(terminal.exitCode == nil ? WatchPalette.accent : Color.secondary)
       }
       .padding(12).frame(maxWidth: .infinity, alignment: .leading)
@@ -162,7 +165,7 @@ struct WatchCommandFeedback: ViewModifier {
         HStack(spacing: 6) {
           if store.pendingCommandId != nil {
             ProgressView().controlSize(.mini)
-            Text("正在确认…")
+            Text(watchText(zh: "正在确认…", en: "Confirming…", ja: "確認中…"))
           } else if let notice = store.bannerNotice {
             Image(systemName: notice.ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
               .foregroundStyle(notice.ok ? WatchPalette.ok : WatchPalette.waiting)
@@ -200,7 +203,7 @@ struct WatchWorkspaceHomeView: View {
               .lineLimit(1)
               .truncationMode(.middle)
             Spacer(minLength: 2)
-            Text(store.transportReachable ? (store.snapshot.online ? "已连接" : "电脑离线") : "未连接")
+            Text(store.transportReachable ? (store.snapshot.online ? watchText(zh: "已连接", en: "Connected", ja: "接続済み") : watchText(zh: "电脑离线", en: "Offline", ja: "オフライン")) : watchText(zh: "未连接", en: "Not connected", ja: "未接続"))
               .foregroundStyle(.secondary)
               .fixedSize()
             Image(systemName: "chevron.down")
@@ -212,20 +215,20 @@ struct WatchWorkspaceHomeView: View {
           .frame(maxWidth: .infinity, minHeight: 44)
           .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).accessibilityHint("切换电脑")
+        .buttonStyle(.plain).accessibilityHint(watchText(zh: "切换电脑", en: "Switch Computer", ja: "コンピュータ切替"))
 
         if !store.transportReachable, store.snapshot.generatedAt > 0 {
           VStack(alignment: .leading, spacing: 4) {
-            Label("显示上次同步", systemImage: "clock.arrow.circlepath").font(.footnote)
+            Label(watchText(zh: "显示上次同步", en: "Last synced", ja: "前回の同期"), systemImage: "clock.arrow.circlepath").font(.footnote)
             Text(Date(timeIntervalSince1970: store.snapshot.generatedAt / 1000), style: .relative)
               .font(.footnote).foregroundStyle(.secondary)
-            Text(store.independent ? "打开连接设置，检查网络或重新连接电脑。" : "打开 iPhone 上的 LinkShell 后可继续操作。")
+            Text(store.independent ? watchText(zh: "打开连接设置，检查网络或重新连接电脑。", en: "Open Connection to check the network or reconnect.", ja: "接続設定を開いて、ネットワークを確認するか再接続してください。") : watchText(zh: "打开 iPhone 上的 LinkShell 后可继续操作。", en: "Open LinkShell on your iPhone to continue.", ja: "iPhone で LinkShell を開くと操作を続けられます。"))
               .font(.footnote).foregroundStyle(.secondary)
           }.foregroundStyle(WatchPalette.waiting)
         }
 
         HStack {
-          Text("会话 · \(store.snapshot.sessions.count)")
+          Text(watchText(zh: "会话 · \(store.snapshot.sessions.count)", en: "Sessions · \(store.snapshot.sessions.count)", ja: "セッション · \(store.snapshot.sessions.count)"))
             .font(.footnote).foregroundStyle(.secondary)
           Spacer(minLength: 0)
           Button(action: onOpenQuickAdd) {
@@ -236,11 +239,11 @@ struct WatchWorkspaceHomeView: View {
               .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
-          .accessibilityLabel("新建会话或终端")
+          .accessibilityLabel(watchText(zh: "新建会话或终端", en: "New session or terminal", ja: "新規セッションまたはターミナル"))
         }
 
         if !attention.isEmpty {
-          Text("等你处理 · \(attention.count)").font(.footnote).foregroundStyle(WatchPalette.waiting)
+          Text(watchText(zh: "等你处理 · \(attention.count)", en: "Needs you · \(attention.count)", ja: "確認待ち · \(attention.count)")).font(.footnote).foregroundStyle(WatchPalette.waiting)
           ForEach(attention) { session in
             WatchSessionRowCard(session: session, store: store) { onOpenSession(session.id) }
           }
@@ -251,7 +254,7 @@ struct WatchWorkspaceHomeView: View {
           }
         }
         if !store.snapshot.terminals.isEmpty {
-          Text("终端 · \(store.snapshot.terminals.count)").font(.footnote).foregroundStyle(.secondary)
+          Text(watchText(zh: "终端 · \(store.snapshot.terminals.count)", en: "Terminals · \(store.snapshot.terminals.count)", ja: "ターミナル · \(store.snapshot.terminals.count)")).font(.footnote).foregroundStyle(.secondary)
           ForEach(store.snapshot.terminals) { terminal in
             WatchTerminalRowCard(terminal: terminal) { onOpenTerminal(terminal.id) }
           }
@@ -260,17 +263,17 @@ struct WatchWorkspaceHomeView: View {
           VStack(spacing: 10) {
             Image(systemName: store.snapshot.online ? "sparkles" : "iphone.radiowaves.left.and.right")
               .font(.largeTitle).foregroundStyle(WatchPalette.accent)
-            Text(store.snapshot.online ? "准备就绪" : (store.independent ? "连接你的电脑" : "从 iPhone 开始")).font(.headline)
-            Text(store.snapshot.online ? "新建会话，把下一步交给 Agent。" : (store.independent ? store.direct.status : "在配对的 iPhone 上打开 LinkShell 并连接电脑。"))
+            Text(store.snapshot.online ? watchText(zh: "准备就绪", en: "Ready", ja: "準備完了") : (store.independent ? watchText(zh: "连接你的电脑", en: "Connect your computer", ja: "コンピュータに接続") : watchText(zh: "从 iPhone 开始", en: "Start on iPhone", ja: "iPhone から開始"))).font(.headline)
+            Text(store.snapshot.online ? watchText(zh: "新建会话，把下一步交给 Agent。", en: "Start a session and hand the next step to an agent.", ja: "セッションを作成して、次の作業を Agent に任せましょう。") : (store.independent ? store.direct.status : watchText(zh: "在配对的 iPhone 上打开 LinkShell 并连接电脑。", en: "Open LinkShell on your paired iPhone and connect a computer.", ja: "ペアリングした iPhone で LinkShell を開き、コンピュータに接続してください。")))
               .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
             if store.snapshot.online {
-              Button("新建会话", action: onOpenQuickAdd).tint(WatchPalette.accentFill)
+              Button(watchText(zh: "新建会话", en: "New Session", ja: "新規セッション"), action: onOpenQuickAdd).tint(WatchPalette.accentFill)
             }
           }.frame(maxWidth: .infinity).padding(.vertical, 12)
         }
-        NavigationLink { WatchConnectionView(store: store) } label: { Label("连接设置", systemImage: "network") }
+        NavigationLink { WatchConnectionView(store: store) } label: { Label(watchText(zh: "连接设置", en: "Connection", ja: "接続設定"), systemImage: "network") }
         Button { store.requestRefresh() } label: {
-          Label("同步状态", systemImage: "arrow.clockwise").font(.footnote).frame(maxWidth: .infinity, minHeight: 44)
+          Label(watchText(zh: "同步状态", en: "Sync", ja: "同期"), systemImage: "arrow.clockwise").font(.footnote).frame(maxWidth: .infinity, minHeight: 44)
         }.disabled(store.pendingCommandId != nil)
       }
       .padding(.horizontal, 8).padding(.bottom, 12)
@@ -297,7 +300,7 @@ struct WatchDiffLineView: View {
         let isDel = line.hasPrefix("-")
         Text(line)
           .font(.system(.footnote, design: .monospaced))
-          .foregroundStyle(isAdd ? WatchPalette.diffAdd : isDel ? WatchPalette.diffDel : Color(white: 0.72))
+          .foregroundStyle(isAdd ? WatchPalette.diffAddText : isDel ? WatchPalette.diffDelText : Color(white: 0.72))
           .lineLimit(expanded ? 2 : 1)
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(.horizontal, 4)
@@ -411,7 +414,7 @@ struct WatchMessageText: View {
           WatchHaptics.click()
           withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() }
         } label: {
-          Label(expanded ? "收起" : "展开全文", systemImage: expanded ? "chevron.up" : "chevron.down")
+          Label(expanded ? watchText(zh: "收起", en: "Collapse", ja: "閉じる") : watchText(zh: "展开全文", en: "Show All", ja: "全文を表示"), systemImage: expanded ? "chevron.up" : "chevron.down")
             .font(.footnote.weight(.semibold))
             .foregroundStyle(WatchPalette.accent)
             .frame(minHeight: 28)
@@ -434,7 +437,8 @@ private struct WatchItemHeader: View {
       Image(systemName: icon).imageScale(.small)
       Text(title).lineLimit(1)
       Spacer(minLength: 2)
-      if let trailing { trailing }
+      // A long title truncates; the status word or chevron beside it keeps its width.
+      if let trailing { trailing.fixedSize() }
     }
     .font(.footnote.weight(.semibold))
     .foregroundStyle(color)
@@ -470,7 +474,7 @@ struct WatchTimelineItemCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
     .buttonStyle(WatchPressableButtonStyle())
-    .accessibilityLabel("查看图片")
+    .accessibilityLabel(watchText(zh: "查看图片", en: "View image", ja: "画像を表示"))
   }
 
   var body: some View {
@@ -479,11 +483,11 @@ struct WatchTimelineItemCard: View {
       HStack(spacing: 0) {
         Spacer(minLength: 20)
         VStack(alignment: .trailing, spacing: 3.5) {
-          if let image = decodedImage { picture(image, title: item.title ?? "图片预览", maxWidth: 118, maxHeight: 74) }
+          if let image = decodedImage { picture(image, title: item.title ?? watchText(zh: "图片预览", en: "Image preview", ja: "画像プレビュー"), maxWidth: 118, maxHeight: 74) }
           VStack(alignment: .leading, spacing: 2) {
             WatchMessageText(id: item.id, text: item.text, markdown: false)
             if item.status == "running" {
-              Text("已发送").font(.footnote).foregroundStyle(.white.opacity(0.72))
+              Text(watchText(zh: "已发送", en: "Sent", ja: "送信済み")).font(.footnote).foregroundStyle(.white.opacity(0.72))
             }
           }
           .padding(.horizontal, 10)
@@ -495,33 +499,34 @@ struct WatchTimelineItemCard: View {
 
     case "image":
       HStack(spacing: 0) {
-        if (item.title ?? "").hasPrefix("你") { Spacer(minLength: 22) }
+        if item.isFromUser { Spacer(minLength: 22) }
         VStack(alignment: .leading, spacing: 4) {
-          WatchItemHeader(icon: "photo.fill", title: item.title ?? "图片", color: .secondary)
-          if let image = decodedImage { picture(image, title: item.title ?? "图片", maxWidth: nil, maxHeight: 84) }
+          WatchItemHeader(icon: "photo.fill", title: item.title ?? watchText(zh: "图片", en: "Image", ja: "画像"), color: .secondary)
+          if let image = decodedImage { picture(image, title: item.title ?? watchText(zh: "图片", en: "Image", ja: "画像"), maxWidth: nil, maxHeight: 84) }
           Text(item.text).font(.footnote).foregroundStyle(.white)
         }
         .padding(8)
         .watchCard()
         .privacySensitive()
-        if !(item.title ?? "").hasPrefix("你") { Spacer(minLength: 14) }
+        if !item.isFromUser { Spacer(minLength: 14) }
       }
 
     case "diff":
       Button(action: toggle) {
         VStack(alignment: .leading, spacing: 4) {
           HStack(spacing: 4) {
-            Image(systemName: "doc.badge.gearshape.fill").imageScale(.small).foregroundStyle(.cyan)
+            Image(systemName: "doc.badge.gearshape.fill").imageScale(.small).foregroundStyle(.secondary)
             Text(item.text)
               .font(.system(.footnote, design: .monospaced).weight(.semibold))
               .foregroundStyle(.white)
               .lineLimit(1)
             Spacer(minLength: 2)
+            // A long file name truncates; the line counts keep their width.
             if let add = item.diffAdded, add > 0 {
-              Text("+\(add)").foregroundStyle(WatchPalette.diffAdd)
+              Text("+\(add)").foregroundStyle(WatchPalette.diffAddText).fixedSize()
             }
             if let del = item.diffRemoved, del > 0 {
-              Text("-\(del)").foregroundStyle(WatchPalette.diffDel)
+              Text("-\(del)").foregroundStyle(WatchPalette.diffDelText).fixedSize()
             }
             chevron()
           }
@@ -536,15 +541,15 @@ struct WatchTimelineItemCard: View {
         .watchCard()
       }
       .buttonStyle(WatchPressableButtonStyle())
-      .accessibilityHint(isExpanded ? "收起改动" : "展开改动")
+      .accessibilityHint(isExpanded ? watchText(zh: "收起改动", en: "Hides the changes", ja: "変更を閉じる") : watchText(zh: "展开改动", en: "Shows the changes", ja: "変更を表示"))
 
     case "subagent":
       Button(action: toggle) {
         VStack(alignment: .leading, spacing: 4) {
           WatchItemHeader(
-            icon: "point.3.connected.trianglepath.dotted", title: item.title ?? "子代理", color: WatchPalette.accent,
+            icon: "point.3.connected.trianglepath.dotted", title: item.title ?? watchText(zh: "子代理", en: "Subagent", ja: "サブエージェント"), color: WatchPalette.accent,
             trailing: AnyView(
-              Text(item.status == "running" ? "运行中" : "已完成")
+              Text(item.status == "running" ? watchText(zh: "运行中", en: "Running", ja: "実行中") : watchText(zh: "已完成", en: "Done", ja: "完了"))
                 .foregroundStyle(item.status == "running" ? WatchPalette.accent : .secondary)
             )
           )
@@ -575,7 +580,7 @@ struct WatchTimelineItemCard: View {
       Button(action: toggle) {
         VStack(alignment: .leading, spacing: 3.5) {
           WatchItemHeader(
-            icon: "terminal", title: item.title ?? "工具调用", color: .secondary,
+            icon: "terminal", title: item.title ?? watchText(zh: "工具调用", en: "Tool call", ja: "ツール呼び出し"), color: .secondary,
             trailing: AnyView(HStack(spacing: 4) {
               if item.detail != nil { chevron() }
               Image(systemName: item.status == "failed" ? "xmark.circle.fill"
@@ -583,7 +588,7 @@ struct WatchTimelineItemCard: View {
                 .foregroundStyle(item.status == "failed" ? WatchPalette.danger
                   : item.status == "waiting" ? WatchPalette.waiting
                   : item.status == "running" ? WatchPalette.accent : WatchPalette.ok)
-                .accessibilityLabel(item.status == "failed" ? "失败" : item.status == "running" ? "运行中" : item.status == "waiting" ? "等待中" : "完成")
+                .accessibilityLabel(item.status == "failed" ? watchText(zh: "失败", en: "Failed", ja: "失敗") : item.status == "running" ? watchText(zh: "运行中", en: "Running", ja: "実行中") : item.status == "waiting" ? watchText(zh: "等待中", en: "Waiting", ja: "待機中") : watchText(zh: "完成", en: "Done", ja: "完了"))
             })
           )
           Text(item.text)
@@ -613,7 +618,7 @@ struct WatchTimelineItemCard: View {
     case "thought":
       Button(action: toggle) {
         VStack(alignment: .leading, spacing: 2.5) {
-          WatchItemHeader(icon: "sparkles", title: item.title ?? "思考", color: .secondary, trailing: chevron())
+          WatchItemHeader(icon: "sparkles", title: item.title ?? watchText(zh: "思考", en: "Thinking", ja: "思考"), color: .secondary, trailing: chevron())
           Text(item.text)
             .font(.footnote)
             .foregroundStyle(Color(white: 0.6))
@@ -631,7 +636,7 @@ struct WatchTimelineItemCard: View {
     case "plan":
       VStack(alignment: .leading, spacing: 3.5) {
         // A plan is not a success: neutral, as on the phone.
-        WatchItemHeader(icon: "checklist", title: item.title ?? "执行计划", color: .secondary)
+        WatchItemHeader(icon: "checklist", title: item.title ?? watchText(zh: "执行计划", en: "Plan", ja: "実行計画"), color: .secondary)
         Text(item.text)
           .font(.footnote)
           .foregroundStyle(Color(white: 0.88))
@@ -646,7 +651,7 @@ struct WatchTimelineItemCard: View {
     case "question":
       let answered = item.status == "completed"
       VStack(alignment: .leading, spacing: 3.5) {
-        WatchItemHeader(icon: answered ? "checkmark.bubble.fill" : "questionmark.bubble.fill", title: item.title ?? "问题",
+        WatchItemHeader(icon: answered ? "checkmark.bubble.fill" : "questionmark.bubble.fill", title: item.title ?? watchText(zh: "问题", en: "Question", ja: "質問"),
                         color: answered ? WatchPalette.accent : WatchPalette.waiting)
         Text(item.text)
           .font(.body.weight(.medium))
@@ -665,7 +670,7 @@ struct WatchTimelineItemCard: View {
     case "permission":
       let denied = item.status == "failed"
       VStack(alignment: .leading, spacing: 2.5) {
-        WatchItemHeader(icon: denied ? "xmark.shield.fill" : "checkmark.shield.fill", title: item.title ?? "权限请求",
+        WatchItemHeader(icon: denied ? "xmark.shield.fill" : "checkmark.shield.fill", title: item.title ?? watchText(zh: "权限请求", en: "Permission request", ja: "権限リクエスト"),
                         color: denied ? WatchPalette.danger : WatchPalette.ok)
         Text(item.text).font(.footnote).foregroundStyle(Color(white: 0.78))
       }
@@ -692,7 +697,7 @@ struct WatchTimelineItemCard: View {
 
     case "error":
       VStack(alignment: .leading, spacing: 3) {
-        WatchItemHeader(icon: "exclamationmark.triangle.fill", title: item.title ?? "错误", color: WatchPalette.danger)
+        WatchItemHeader(icon: "exclamationmark.triangle.fill", title: item.title ?? watchText(zh: "错误", en: "Error", ja: "エラー"), color: WatchPalette.danger)
         Text(item.text)
           .font(.footnote)
           .foregroundStyle(.white)
@@ -717,7 +722,7 @@ struct WatchTimelineItemCard: View {
           if item.status == "running" {
             HStack(spacing: 3) {
               Circle().fill(WatchPalette.accent).frame(width: 4, height: 4)
-              Text("正在输出…")
+              Text(watchText(zh: "正在输出…", en: "Writing…", ja: "出力中…"))
             }
             .font(.footnote.weight(.medium))
             .foregroundStyle(WatchPalette.accent)
@@ -747,7 +752,8 @@ struct WatchImagePreviewSheet: View {
           Image(uiImage: image)
             .resizable()
             .aspectRatio(contentMode: .fit)
-            .frame(width: 176 * CGFloat(crownScale))
+            // 1x fits the screen on every size (a 40 mm watch is 162 pt wide); the crown zooms from there.
+            .containerRelativeFrame(.horizontal) { width, _ in max(width - 12, 1) * CGFloat(crownScale) }
             .padding(6)
         }
         .focusable(true)
@@ -763,7 +769,7 @@ struct WatchImagePreviewSheet: View {
           .background(Capsule().fill(Color.black.opacity(0.65)))
           .padding(.trailing, 8)
           .padding(.bottom, 4)
-          .accessibilityLabel("缩放 \(String(format: "%.1f", crownScale)) 倍，转动表冠调整")
+          .accessibilityLabel(watchText(zh: "缩放 \(String(format: "%.1f", crownScale)) 倍，转动表冠调整", en: "Zoom \(String(format: "%.1f", crownScale))×. Turn the Digital Crown to change", ja: "\(String(format: "%.1f", crownScale)) 倍。Digital Crown で調整"))
       }
       .navigationTitle(title)
       .navigationBarTitleDisplayMode(.inline)
@@ -775,7 +781,7 @@ struct WatchImagePreviewSheet: View {
           } label: {
             Image(systemName: "xmark")
           }
-          .accessibilityLabel("关闭")
+          .accessibilityLabel(watchText(zh: "关闭", en: "Close", ja: "閉じる"))
         }
       }
     }
@@ -811,7 +817,7 @@ struct WatchSessionConfigSheet: View {
                 Spacer()
                 if isSelected {
                   Image(systemName: "checkmark").foregroundStyle(WatchPalette.accent)
-                    .accessibilityLabel("当前选项")
+                    .accessibilityLabel(watchText(zh: "当前选项", en: "Current", ja: "現在の選択"))
                 }
               }
             }
@@ -821,7 +827,7 @@ struct WatchSessionConfigSheet: View {
       }
 
       if session.canSend {
-        Section("快捷指令") {
+        Section(watchText(zh: "快捷指令", en: "Quick Prompts", ja: "クイック指示")) {
           ForEach(WatchQuickPrompt.defaults) { preset in
             Button {
               store.sendPrompt(sessionId: session.id, text: preset.prompt, now: false)
@@ -840,7 +846,7 @@ struct WatchSessionConfigSheet: View {
               store.releaseSession(sessionId: session.id)
               dismiss()
             } label: {
-              Label("交还给电脑", systemImage: "macbook.and.iphone")
+              Label(watchText(zh: "交还给电脑", en: "Hand Back to Computer", ja: "コンピュータに戻す"), systemImage: "macbook.and.iphone")
             }
           }
           if session.canCancel {
@@ -848,13 +854,13 @@ struct WatchSessionConfigSheet: View {
               store.cancelSession(sessionId: session.id)
               dismiss()
             } label: {
-              Label("停止当前轮次", systemImage: "stop.circle.fill")
+              Label(watchText(zh: "停止当前轮次", en: "Stop This Turn", ja: "現在のターンを停止"), systemImage: "stop.circle.fill")
             }
           }
         }
       }
     }
-    .navigationTitle("会话")
+    .navigationTitle(watchText(zh: "会话", en: "Session", ja: "セッション"))
     .navigationBarTitleDisplayMode(.inline)
   }
 }
@@ -931,8 +937,8 @@ struct WatchSessionDetailView: View {
                 .contentShape(Rectangle())
               }
               .buttonStyle(WatchPressableButtonStyle())
-              .accessibilityLabel("\(agent.name)，\(WatchPhaseStyle.label(for: session.phase))")
-              .accessibilityHint("会话设置与快捷指令")
+              .accessibilityLabel(agent.name + watchText(zh: "，", en: ", ", ja: "、") + WatchPhaseStyle.label(for: session.phase))
+              .accessibilityHint(watchText(zh: "会话设置与快捷指令", en: "Session settings and quick prompts", ja: "セッション設定とクイック指示"))
 
               if isLoadingEarlier {
                 ProgressView()
@@ -946,7 +952,7 @@ struct WatchSessionDetailView: View {
                   anchorItemIdBeforeLoad = timelineItems.first?.id
                   store.loadEarlierMessages(sessionId: session.id)
                 } label: {
-                  Label("加载更早消息", systemImage: "arrow.up.circle")
+                  Label(watchText(zh: "加载更早消息", en: "Load Earlier", ja: "以前のメッセージ"), systemImage: "arrow.up.circle")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 32)
@@ -963,7 +969,7 @@ struct WatchSessionDetailView: View {
                 }
               } else {
                 WatchTimelineItemCard(
-                  item: WatchTimelineItem(id: "fallback-user", kind: "user", title: "你", text: session.title, detail: nil, status: "completed"),
+                  item: WatchTimelineItem(id: "fallback-user", kind: "user", title: watchText(zh: "你", en: "You", ja: "あなた"), role: "user", text: session.title, detail: nil, status: "completed"),
                   agent: agent,
                   onPreviewImage: { _, _ in }
                 )
@@ -980,7 +986,7 @@ struct WatchSessionDetailView: View {
 
               if let actions = session.actions, !actions.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                  Text(session.promptTitle ?? "需要你的确认")
+                  Text(session.promptTitle ?? watchText(zh: "需要你的确认", en: "Needs your approval", ja: "承認が必要です"))
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(WatchPalette.waiting)
                     .privacySensitive()
@@ -1015,7 +1021,7 @@ struct WatchSessionDetailView: View {
               }
 
               if session.hasMoreActions == true {
-                Label("更多选项请在手机或电脑处理", systemImage: "iphone")
+                Label(watchText(zh: "更多选项请在手机或电脑处理", en: "More options on your phone or computer", ja: "ほかの選択肢は iPhone かコンピュータで"), systemImage: "iphone")
                   .font(.footnote).foregroundStyle(.secondary)
                   .padding(.vertical, 8)
               }
@@ -1069,28 +1075,28 @@ struct WatchSessionDetailView: View {
               Button {
                 store.takeoverSession(sessionId: session.id)
               } label: {
-                Label("接管", systemImage: "applewatch.radiowaves.left.and.right")
+                Label(watchText(zh: "接管", en: "Take Over", ja: "引き継ぐ"), systemImage: "applewatch.radiowaves.left.and.right")
               }
               .tint(WatchPalette.accentFill)
               .disabled(store.pendingCommandId != nil)
-              .accessibilityLabel("接管会话")
-              .accessibilityHint("把会话从电脑终端接到腕表上处理")
+              .accessibilityLabel(watchText(zh: "接管会话", en: "Take over session", ja: "セッションを引き継ぐ"))
+              .accessibilityHint(watchText(zh: "把会话从电脑终端接到腕表上处理", en: "Moves the session from the computer's terminal to the Watch", ja: "コンピュータのターミナルから Watch にセッションを引き継ぎます"))
             } else if session.canSend {
               Spacer()
               #if os(watchOS)
-              TextFieldLink(prompt: Text("发送给 \(agent.name)")) {
-                Label("回复", systemImage: "mic.fill")
+              TextFieldLink(prompt: Text(watchText(zh: "发送给 \(agent.name)", en: "Send to \(agent.name)", ja: "\(agent.name) に送信"))) {
+                Label(watchText(zh: "回复", en: "Reply", ja: "返信"), systemImage: "mic.fill")
               } onSubmit: { text in
                 store.sendPrompt(sessionId: session.id, text: text, now: false)
               }
               .tint(WatchPalette.accentFill)
-              .accessibilityLabel("回复 \(agent.name)")
+              .accessibilityLabel(watchText(zh: "回复 \(agent.name)", en: "Reply to \(agent.name)", ja: "\(agent.name) に返信"))
               #endif
             }
           }
         }
       } else {
-        Text("该会话已结束")
+        Text(watchText(zh: "该会话已结束", en: "This session has ended", ja: "このセッションは終了しました"))
           .font(.footnote)
           .foregroundStyle(.secondary)
           .padding(.top, 28)
@@ -1160,15 +1166,15 @@ struct WatchTerminalDetailView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("刷新终端输出")
+                .accessibilityLabel(watchText(zh: "刷新终端输出", en: "Refresh terminal output", ja: "ターミナルの出力を更新"))
               }
               Text(
                 (terminal.outputPreview?.isEmpty == false)
                   ? terminal.outputPreview!
-                  : "$ \(terminal.command ?? terminal.title)\n(等待终端输出…)"
+                  : "$ \(terminal.command ?? terminal.title)\n" + watchText(zh: "(等待终端输出…)", en: "(Waiting for output…)", ja: "(出力を待っています…)")
               )
               .font(.system(.footnote, design: .monospaced))
-              .foregroundStyle(Color(red: 0.84, green: 0.94, blue: 0.86))
+              .foregroundStyle(Color(white: 0.90))
               .fixedSize(horizontal: false, vertical: true)
               .frame(maxWidth: .infinity, alignment: .leading)
               .privacySensitive()
@@ -1205,13 +1211,16 @@ struct WatchTerminalDetailView: View {
                   .background(Color.white.opacity(0.14), in: Capsule())
               }
               .buttonStyle(WatchPressableButtonStyle())
-              .accessibilityLabel("中断当前命令")
+              .accessibilityLabel(watchText(zh: "中断当前命令", en: "Interrupt the current command", ja: "現在のコマンドを中断"))
 
               Button {
                 confirmClose = true
               } label: {
-                Text("关闭终端")
+                // Half the screen wide, beside Ctrl+C: the terminal is the subject already.
+                Text(watchText(zh: "关闭终端", en: "Close", ja: "閉じる"))
                   .font(.footnote.weight(.semibold))
+                  .lineLimit(1)
+                  .minimumScaleFactor(0.8)
                   .foregroundStyle(WatchPalette.danger)
                   .frame(maxWidth: .infinity, minHeight: 44)
                   .background(WatchPalette.danger.opacity(0.16), in: Capsule())
@@ -1231,8 +1240,8 @@ struct WatchTerminalDetailView: View {
           ToolbarItemGroup(placement: .bottomBar) {
             Spacer()
             #if os(watchOS)
-            TextFieldLink(prompt: Text("输入命令")) {
-              Label("命令", systemImage: "chevron.right.square")
+            TextFieldLink(prompt: Text(watchText(zh: "输入命令", en: "Type a command", ja: "コマンドを入力"))) {
+              Label(watchText(zh: "命令", en: "Command", ja: "コマンド"), systemImage: "chevron.right.square")
             } onSubmit: { text in
               let cmd = text.trimmingCharacters(in: .whitespacesAndNewlines)
               if !cmd.isEmpty {
@@ -1240,18 +1249,18 @@ struct WatchTerminalDetailView: View {
               }
             }
             .tint(WatchPalette.accentFill)
-            .accessibilityLabel("输入终端命令")
+            .accessibilityLabel(watchText(zh: "输入终端命令", en: "Type a terminal command", ja: "ターミナルにコマンドを入力"))
             #endif
           }
         }
-        .confirmationDialog("关闭这个终端？", isPresented: $confirmClose) {
-          Button("关闭终端", role: .destructive) {
+        .confirmationDialog(watchText(zh: "关闭这个终端？", en: "Close this terminal?", ja: "このターミナルを閉じますか？"), isPresented: $confirmClose) {
+          Button(watchText(zh: "关闭终端", en: "Close Terminal", ja: "ターミナルを閉じる"), role: .destructive) {
             store.closeTerminal(terminalId: terminal.id)
             dismiss()
           }
         }
       } else {
-        Text("该终端已关闭")
+        Text(watchText(zh: "该终端已关闭", en: "This terminal is closed", ja: "このターミナルは閉じられました"))
           .font(.footnote)
           .foregroundStyle(.secondary)
           .padding(.top, 28)
@@ -1278,7 +1287,8 @@ private struct WatchQuickAddRow: View {
         .background(Circle().fill(tint.opacity(0.22)))
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 1) {
-        Text(title).font(.body.weight(.semibold)).lineLimit(1)
+        // "Switch Computer" and its Japanese run past a 40 mm row at full size.
+        Text(title).font(.body.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.75)
         Text(detail).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
       }
       Spacer(minLength: 0)
@@ -1309,24 +1319,25 @@ struct WatchQuickAddSheet: View {
     ScrollView {
       VStack(spacing: 6) {
         Button { open(onNewSession) } label: {
-          WatchQuickAddRow(icon: "plus.bubble.fill", tint: WatchPalette.accent, title: "新建会话", detail: "选一个 Agent，交给它一项任务")
+          WatchQuickAddRow(icon: "plus.bubble.fill", tint: WatchPalette.accent, title: watchText(zh: "新建会话", en: "New Session", ja: "新規セッション"), detail: watchText(zh: "选一个 Agent，交给它一项任务", en: "Pick an agent and give it a task", ja: "Agent を選んでタスクを任せる"))
         }
         .buttonStyle(WatchPressableButtonStyle())
 
         Button { open(onNewTerminal) } label: {
-          WatchQuickAddRow(icon: "terminal.fill", tint: WatchPalette.ok, title: "新建终端", detail: "在电脑上开一个 Shell")
+          // Every row is an action, so every icon is the accent: green means a success, cyan isn't a LinkShell colour.
+          WatchQuickAddRow(icon: "terminal.fill", tint: WatchPalette.accent, title: watchText(zh: "新建终端", en: "New Terminal", ja: "新規ターミナル"), detail: watchText(zh: "在电脑上开一个 Shell", en: "Open a shell on the computer", ja: "コンピュータでシェルを開く"))
         }
         .buttonStyle(WatchPressableButtonStyle())
 
         Button { open(onOpenComputers) } label: {
-          WatchQuickAddRow(icon: "macbook", tint: .cyan, title: "切换电脑", detail: store.snapshot.computerName)
+          WatchQuickAddRow(icon: "macbook", tint: WatchPalette.accent, title: watchText(zh: "切换电脑", en: "Switch Computer", ja: "コンピュータ切替"), detail: store.snapshot.computerName)
         }
         .buttonStyle(WatchPressableButtonStyle())
       }
       .padding(.horizontal, 6)
       .padding(.bottom, 10)
     }
-    .navigationTitle("新建")
+    .navigationTitle(watchText(zh: "新建", en: "New", ja: "新規"))
     .navigationBarTitleDisplayMode(.inline)
   }
 }
@@ -1371,7 +1382,7 @@ struct WatchNewSessionSheet: View {
       return ws
     }
     if let firstCwd = store.snapshot.sessions.first?.cwd, !firstCwd.isEmpty {
-      return [WatchWorkspace(path: firstCwd, name: store.snapshot.sessions.first?.project ?? "当前项目")]
+      return [WatchWorkspace(path: firstCwd, name: store.snapshot.sessions.first?.project ?? watchText(zh: "当前项目", en: "Current project", ja: "現在のプロジェクト"))]
     }
     return []
   }
@@ -1391,7 +1402,7 @@ struct WatchNewSessionSheet: View {
         if agentIds.isEmpty || workspaces.isEmpty {
           VStack(spacing: 6) {
             Image(systemName: "exclamationmark.circle").font(.title3).foregroundStyle(.secondary)
-            Text(store.snapshot.online ? "电脑还没报告可用的 Agent 或项目" : "电脑离线，暂时无法新建会话")
+            Text(store.snapshot.online ? watchText(zh: "电脑还没报告可用的 Agent 或项目", en: "The computer hasn't reported any agents or projects yet", ja: "コンピュータから利用できる Agent やプロジェクトがまだ届いていません") : watchText(zh: "电脑离线，暂时无法新建会话", en: "Computer offline. Can't start a session now", ja: "コンピュータがオフラインのためセッションを作成できません"))
               .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
           }
           .frame(maxWidth: .infinity)
@@ -1415,7 +1426,7 @@ struct WatchNewSessionSheet: View {
             }
           }
 
-          Text("项目").font(.footnote).foregroundStyle(.secondary)
+          Text(watchText(zh: "项目", en: "Project", ja: "プロジェクト")).font(.footnote).foregroundStyle(.secondary)
           ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
               ForEach(workspaces.prefix(5)) { ws in
@@ -1434,8 +1445,8 @@ struct WatchNewSessionSheet: View {
           }
 
           #if os(watchOS)
-          TextFieldLink(prompt: Text("要做什么？")) {
-            Label("说出任务", systemImage: "mic.fill")
+          TextFieldLink(prompt: Text(watchText(zh: "要做什么？", en: "What should it do?", ja: "何をしますか？"))) {
+            Label(watchText(zh: "说出任务", en: "Say a Task", ja: "タスクを話す"), systemImage: "mic.fill")
               .font(.body.weight(.semibold))
               .foregroundStyle(.white)
               .frame(maxWidth: .infinity, minHeight: 44)
@@ -1449,10 +1460,10 @@ struct WatchNewSessionSheet: View {
           #endif
 
           Button {
-            store.createSession(agent: activeAgent, cwd: activeCwd, prompt: "请检查当前仓库的 git status 和最近改动，并简明汇报。")
+            store.createSession(agent: activeAgent, cwd: activeCwd, prompt: watchText(zh: "请检查当前仓库的 git status 和最近改动，并简明汇报。", en: "Please check the repository's git status and recent changes, and report briefly.", ja: "現在のリポジトリの git status と最近の変更を確認し、簡潔に報告してください。"))
             dismiss()
           } label: {
-            Text("检查项目状态")
+            Text(watchText(zh: "检查项目状态", en: "Check Project Status", ja: "プロジェクトの状態を確認"))
               .font(.footnote.weight(.medium))
               .frame(maxWidth: .infinity, minHeight: 44)
               .watchCard()
@@ -1466,7 +1477,7 @@ struct WatchNewSessionSheet: View {
       .padding(.bottom, 10)
     }
     .modifier(WatchCommandFeedback(store: store))
-    .navigationTitle("新建会话")
+    .navigationTitle(watchText(zh: "新建会话", en: "New Session", ja: "新規セッション"))
     .navigationBarTitleDisplayMode(.inline)
   }
 }
@@ -1481,7 +1492,7 @@ struct WatchNewTerminalSheet: View {
       return ws
     }
     if let firstCwd = store.snapshot.sessions.first?.cwd, !firstCwd.isEmpty {
-      return [WatchWorkspace(path: firstCwd, name: store.snapshot.sessions.first?.project ?? "当前项目")]
+      return [WatchWorkspace(path: firstCwd, name: store.snapshot.sessions.first?.project ?? watchText(zh: "当前项目", en: "Current project", ja: "現在のプロジェクト"))]
     }
     return []
   }
@@ -1495,7 +1506,7 @@ struct WatchNewTerminalSheet: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 7) {
         if !workspaces.isEmpty {
-          Text("项目").font(.footnote).foregroundStyle(.secondary)
+          Text(watchText(zh: "项目", en: "Project", ja: "プロジェクト")).font(.footnote).foregroundStyle(.secondary)
           ForEach(workspaces.prefix(3)) { ws in
             let isSelected = activeCwd == ws.path
             Button {
@@ -1523,7 +1534,7 @@ struct WatchNewTerminalSheet: View {
           store.createTerminal(cwd: activeCwd, command: nil)
           dismiss()
         } label: {
-          Label("新建终端", systemImage: "terminal.fill")
+          Label(watchText(zh: "新建终端", en: "New Terminal", ja: "新規ターミナル"), systemImage: "terminal.fill")
             .font(.body.weight(.semibold))
             .foregroundStyle(.white)
             .frame(maxWidth: .infinity, minHeight: 44)
@@ -1533,8 +1544,8 @@ struct WatchNewTerminalSheet: View {
         .disabled(store.pendingCommandId != nil)
 
         #if os(watchOS)
-        TextFieldLink(prompt: Text("启动时运行的命令")) {
-          Text("新建并运行命令…")
+        TextFieldLink(prompt: Text(watchText(zh: "启动时运行的命令", en: "Command to run at start", ja: "起動時に実行するコマンド"))) {
+          Text(watchText(zh: "新建并运行命令…", en: "New with Command…", ja: "コマンド付きで作成…"))
             .font(.footnote.weight(.medium))
             .frame(maxWidth: .infinity, minHeight: 44)
             .watchCard()
@@ -1550,7 +1561,7 @@ struct WatchNewTerminalSheet: View {
       .padding(.bottom, 12)
     }
     .modifier(WatchCommandFeedback(store: store))
-    .navigationTitle("新建终端")
+    .navigationTitle(watchText(zh: "新建终端", en: "New Terminal", ja: "新規ターミナル"))
     .navigationBarTitleDisplayMode(.inline)
   }
 }
@@ -1561,12 +1572,12 @@ struct WatchComputerSwitcherSheet: View {
 
   var body: some View {
     List {
-      NavigationLink { WatchConnectionView(store: store) } label: { Label("连接设置", systemImage: "network") }
-      Section("电脑") {
+      NavigationLink { WatchConnectionView(store: store) } label: { Label(watchText(zh: "连接设置", en: "Connection", ja: "接続設定"), systemImage: "network") }
+      Section(watchText(zh: "电脑", en: "Computers", ja: "コンピュータ")) {
         if store.snapshot.computers.isEmpty {
           VStack(alignment: .leading, spacing: 4) {
-            Text("尚未收到电脑列表").font(.body.weight(.semibold))
-            Text(store.independent ? "在连接设置中登录账号，或输入电脑上的六位配对码。" : "请在已配对的 iPhone 上打开 LinkShell，电脑与会话将自动同步。")
+            Text(watchText(zh: "尚未收到电脑列表", en: "No computers yet", ja: "コンピュータの一覧がまだありません")).font(.body.weight(.semibold))
+            Text(store.independent ? watchText(zh: "在连接设置中登录账号，或输入电脑上的六位配对码。", en: "Sign in under Connection, or enter the 6-digit code from your computer.", ja: "接続設定でログインするか、コンピュータの 6 桁のコードを入力してください。") : watchText(zh: "请在已配对的 iPhone 上打开 LinkShell，电脑与会话将自动同步。", en: "Open LinkShell on your paired iPhone. Computers and sessions sync on their own.", ja: "ペアリングした iPhone で LinkShell を開くと、コンピュータとセッションが自動で同期されます。"))
               .font(.footnote)
               .foregroundStyle(.secondary)
           }
@@ -1583,7 +1594,7 @@ struct WatchComputerSwitcherSheet: View {
                   .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1) {
                   Text(computer.name).lineLimit(1)
-                  Text(computer.online ? "在线" : "离线").font(.footnote).foregroundStyle(.secondary)
+                  Text(computer.online ? watchText(zh: "在线", en: "Online", ja: "オンライン") : watchText(zh: "离线", en: "Offline", ja: "オフライン")).font(.footnote).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 2)
                 if computer.selected {
@@ -1602,12 +1613,12 @@ struct WatchComputerSwitcherSheet: View {
           store.requestRefresh()
           dismiss()
         } label: {
-          Label("立即同步", systemImage: "arrow.clockwise")
+          Label(watchText(zh: "立即同步", en: "Sync Now", ja: "今すぐ同期"), systemImage: "arrow.clockwise")
         }
       }
     }
     .modifier(WatchCommandFeedback(store: store))
-    .navigationTitle("选择电脑")
+    .navigationTitle(watchText(zh: "选择电脑", en: "Choose Computer", ja: "コンピュータを選択"))
     .navigationBarTitleDisplayMode(.inline)
   }
 }

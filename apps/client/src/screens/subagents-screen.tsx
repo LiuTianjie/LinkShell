@@ -1,6 +1,7 @@
+import { subagentDisplay } from "@linkshell/client-core";
 import type { SubagentInfo } from "@linkshell/wire";
 import { router, useLocalSearchParams } from "expo-router";
-import { useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { ScrollView, StyleSheet, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { AdaptiveGrid, usePageInsets } from "@/components/adaptive-page";
@@ -15,26 +16,37 @@ import { WorkflowCardContent } from "@/components/workflow";
 import { useActions, useClient } from "@/lib/client";
 import { duration, relativeTime } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
 import { useNow } from "@/lib/use-now";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 
-function Row({ sessionId, entry, depth, last, now, onPress }: { sessionId: string; entry: SubagentInfo; depth: number; last: boolean; now: number; onPress: () => void }) {
+/** Its own once-a-second clock, so a running sub-agent re-renders only this text, not the whole list. */
+function RunningFor({ startedAt }: { startedAt: number }) {
+  const now = useNow(1000);
+  const { pick } = useLocale();
+  const elapsed = duration(now - startedAt);
+  return <>{pick({ zh: `已运行 ${elapsed}`, en: `Running ${elapsed}`, ja: `実行中 ${elapsed}` })}</>;
+}
+
+const Row = memo(function Row({ sessionId, entry, depth, last, now, onOpen }: { sessionId: string; entry: SubagentInfo; depth: number; last: boolean; now: number; onOpen: (entry: SubagentInfo) => void }) {
+  const { pick, t, locale } = useLocale();
   const failed = entry.failed === true;
-  const outcome = entry.state === "unknown" ? "结果待确认" : entry.state === "stopped" ? "已停止" : entry.state === "paused" ? "已暂停" : failed ? "失败" : "已完成";
+  const paused = pick({ zh: "已暂停", en: "Paused", ja: "一時停止中" });
+  const outcome = entry.state === "unknown" ? pick({ zh: "结果待确认", en: "Unconfirmed", ja: "結果未確認" }) : entry.state === "stopped" ? pick({ zh: "已停止", en: "Stopped", ja: "停止済み" }) : entry.state === "paused" ? paused : failed ? pick({ zh: "失败", en: "Failed", ja: "失敗" }) : t("session.completed");
   const state = entry.running
-    ? entry.state === "paused" ? "已暂停" : `已运行 ${duration(now - entry.startedAt)}`
+    ? entry.state === "paused" ? paused : <RunningFor startedAt={entry.startedAt} />
     : `${outcome} · ${relativeTime(entry.endedAt ?? entry.startedAt, now)}`;
-  const primaryTitle = entry.name || entry.task || entry.agentType || "子 Agent";
-  const secondaryTask = entry.name && entry.task && entry.task !== entry.name ? entry.task : undefined;
-  const roleTag = entry.agentType && entry.agentType !== primaryTitle ? entry.agentType : undefined;
+  const onPress = useCallback(() => onOpen(entry), [onOpen, entry]);
+  const { title: primaryTitle, role: roleTag } = subagentDisplay({ name: entry.name, agentType: entry.agentType, task: entry.task }, locale);
+  const secondaryTask = entry.task && entry.task.trim().split("\n", 1)[0]?.trim() !== primaryTitle ? entry.task : undefined;
   const indent = Math.min(depth, 4) * 14;
   return (
     <PressableFeedback
       onPress={onPress}
       accessibilityRole="button"
-      accessibilityLabel={[primaryTitle, secondaryTask, entry.running ? "运行中" : outcome].filter(Boolean).join("，")}
-      accessibilityHint="查看这个子 Agent 的全部过程"
+      accessibilityLabel={[primaryTitle, secondaryTask, entry.running ? t("session.running") : outcome].filter(Boolean).join(pick({ zh: "，", en: ", ", ja: "、" }))}
+      accessibilityHint={pick({ zh: "查看这个子智能体 的全部过程", en: "Shows everything this subagent did", ja: "このサブエージェントの全過程を表示" })}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 14 + indent }}>
         <SubagentGlyph sessionId={sessionId} toolCallId={entry.toolCallId} size={depth > 0 ? 26 : 32} />
@@ -75,7 +87,7 @@ function Row({ sessionId, entry, depth, last, now, onPress }: { sessionId: strin
       </View>
     </PressableFeedback>
   );
-}
+});
 
 /**
  * The session's sub-agents, newest first: the ones still working and the ones
@@ -84,6 +96,7 @@ function Row({ sessionId, entry, depth, last, now, onPress }: { sessionId: strin
 export function SubagentsScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const insets = usePageInsets();
+  const { pick } = useLocale();
   const { loadSubagents, loadTasks } = useActions();
   const records = useClient((state) => state.tasks[id]);
   const taskCounts = useClient((state) => state.sessions[id]?.tasks);
@@ -141,8 +154,8 @@ export function SubagentsScreen() {
   const counts = useClient((state) => state.sessions[id]?.subagents);
   const online = useClient((state) => state.status === "online");
   const [error, setError] = useState<string | null>(null);
-  const running = list?.some(({ entry }) => entry.running) ?? false;
-  const now = useNow(running ? 1000 : 30_000);
+  // Finished rows' relative times only; running rows keep their own second clock (RunningFor).
+  const now = useNow(30_000);
 
   // (Again) whenever one starts or finishes.
   useEffect(() => {
@@ -151,17 +164,17 @@ export function SubagentsScreen() {
     Promise.all([loadSubagents(id), loadTasks(id)]).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason)));
   }, [loadSubagents, loadTasks, id, online, counts?.total, counts?.running, taskCounts?.total, taskCounts?.running]);
 
-  const open = (entry: SubagentInfo) => {
+  const open = useCallback((entry: SubagentInfo) => {
     haptics.selection();
     router.push({ pathname: "/session/[id]/agent/[call]", params: { id, call: entry.toolCallId } });
-  };
+  }, [id]);
 
   return (
     <View style={{ flex: 1 }}>
-      <SheetHeader title={tasks.length ? "后台任务与 Agent" : runs.length ? "Agent 与工作流" : "子 Agent"} />
+      <SheetHeader title={tasks.length ? pick({ zh: "后台任务与 Agent", en: "Tasks & Agents", ja: "タスクと Agent" }) : runs.length ? pick({ zh: "Agent 与工作流", en: "Agents & Workflows", ja: "Agent とワークフロー" }) : pick({ zh: "子智能体", en: "Subagents", ja: "サブエージェント" })} />
       {list?.length || runs.length ? (
         <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 20, paddingTop: 12, paddingBottom: 8 }]}>
-          {[list?.length ? `${list.length} 个子 Agent` : undefined, runs.length ? `${runs.length} 个工作流` : undefined].filter(Boolean).join(" · ")}
+          {[list?.length ? pick({ zh: `${list.length} 个子智能体`, en: `${list.length} subagent${list.length === 1 ? "" : "s"}`, ja: `サブエージェント ${list.length} 件` }) : undefined, runs.length ? pick({ zh: `${runs.length} 个工作流`, en: `${runs.length} workflow${runs.length === 1 ? "" : "s"}`, ja: `ワークフロー ${runs.length} 件` }) : undefined].filter(Boolean).join(" · ")}
         </Text>
       ) : null}
       {/* Wrapped: a sheet stretches a scroll view that's a direct child of the screen over the whole sheet. */}
@@ -171,16 +184,16 @@ export function SubagentsScreen() {
           {runs.length ? <View style={{ marginBottom: list?.length ? 16 : 0 }}><AdaptiveGrid>{runs.map((record) => <WorkflowCardContent key={record.toolCallId} record={record} sessionId={id} />)}</AdaptiveGrid></View> : null}
           {!list ? (
             error ? (
-              <EmptyState icon={{ sf: "exclamationmark.triangle", md: "warning" }} title="读取失败" message={error} />
+              <EmptyState icon={{ sf: "exclamationmark.triangle", md: "warning" }} title={pick({ zh: "读取失败", en: "Couldn't load", ja: "読み込めませんでした" })} message={error} />
             ) : (
-              <LoadingState label="正在读取…" />
+              <LoadingState label={pick({ zh: "正在读取…", en: "Loading…", ja: "読み込み中…" })} />
             )
           ) : list.length === 0 ? (
-            runs.length || tasks.length ? null : <EmptyState icon={{ sf: "square.stack.3d.up", md: "layers" }} title="这个会话没有子 Agent" message="Agent 把任务分给子 Agent 后，会列在这里。" />
+            runs.length || tasks.length ? null : <EmptyState icon={{ sf: "square.stack.3d.up", md: "layers" }} title={pick({ zh: "这个会话没有子智能体", en: "No subagents in this session", ja: "このセッションにサブエージェントはいません" })} message={pick({ zh: "Agent 把任务分给子智能体 后，会列在这里。", en: "When the agent hands work to subagents, they appear here.", ja: "Agent がサブエージェントに作業を任せると、ここに表示されます。" })} />
           ) : (
             <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
               {list.map(({ entry, depth }, index) => (
-                <Row key={entry.toolCallId} sessionId={id} entry={entry} depth={depth} last={index === list.length - 1} now={now} onPress={() => open(entry)} />
+                <Row key={entry.toolCallId} sessionId={id} entry={entry} depth={depth} last={index === list.length - 1} now={now} onOpen={open} />
               ))}
             </View>
           )}

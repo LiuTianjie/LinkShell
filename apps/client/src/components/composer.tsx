@@ -7,13 +7,14 @@ import {
   MAX_INLINE_BYTES,
   requireHostFeature,
   resolveSubmissionId,
+  turnModeLabel,
   UPLOAD_TIMEOUT_MS,
   validateAttachmentSize,
   type PendingPermission,
   type PendingSubmission,
   type QueueEntry,
 } from "@linkshell/client-core";
-import type { AgentInfo, ContentBlock, ProjectFileEntry, QuestionAnswer, SessionConfigOption, SessionDriver } from "@linkshell/wire";
+import type { AgentInfo, ContentBlock, ProjectFileEntry, QuestionAnswer, SessionConfigOption, SessionDriver, TurnMode } from "@linkshell/wire";
 import { randomUUID } from "expo-crypto";
 import { Image } from "expo-image";
 import * as ImagePicker from "expo-image-picker";
@@ -59,6 +60,7 @@ import { PlusMenu } from "./plus-menu";
 import { QueuePanel } from "./queue-panel";
 import { QuestionCard } from "./question-card";
 import { UsageRing } from "./usage-ring";
+import { StatusDot } from "./status";
 import { VoiceInputBar } from "./voice-input-bar";
 
 const MAX_ATTACHMENTS = 4;
@@ -74,6 +76,8 @@ export interface ComposerProps {
   /** Connection presentation only; sending and approval still require online. */
   connecting?: boolean;
   turnActive: boolean;
+  /** The running turn's mode (client-core `liveTurnMode`), shown on the settings chip. */
+  turnMode?: TurnMode;
   driver?: SessionDriver;
   permission?: PendingPermission;
   permissions?: PendingPermission[];
@@ -192,6 +196,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const [selectionEnd, setSelectionEnd] = useState<number | undefined>(undefined);
   const focused = useIsFocused();
   const [flash, setFlash] = useState<string | null>(null);
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(flashTimer.current), []);
   const [stopping, setStopping] = useState(false);
   const name = agentLook(agent).short;
   const blocked = blockedReason(props, pick);
@@ -398,7 +404,9 @@ export const Composer = memo(function Composer(props: ComposerProps) {
 
   const showFlash = (message: string) => {
     setFlash(message);
-    setTimeout(() => setFlash((current) => (current === message ? null : current)), 2600);
+    // One timer: a newer message restarts it, and leaving the screen cancels it.
+    clearTimeout(flashTimer.current);
+    flashTimer.current = setTimeout(() => setFlash((current) => (current === message ? null : current)), 2600);
   };
 
   const sendWithText = async (overrideText?: string) => {
@@ -837,6 +845,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                     options={configShown}
                     allOptions={config}
                     sessionModel={props.sessionModel}
+                    turnMode={props.turnMode}
                     disabled={!props.online || !!blocked}
                     onSelectConfig={(optionId, value) =>
                       void setConfig(props.sessionId, optionId, value).catch((error: unknown) =>
@@ -924,6 +933,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                           options={configShown}
                           allOptions={config}
                           sessionModel={props.sessionModel}
+                          turnMode={props.turnMode}
                           disabled={!props.online || !!blocked}
                           onSelectConfig={(optionId, value) =>
                             void setConfig(props.sessionId, optionId, value).catch((error: unknown) =>
@@ -1079,7 +1089,7 @@ export function RoundButton({
       ) : (
         <Icon sf="arrow.up" md="arrow_upward" size={22} color={foreground} weight="bold" />
       )}
-      {wide ? <Text style={[type.footnote, { color: foreground, fontWeight: "700" }]}>{label}</Text> : null}
+      {wide ? <Text style={[type.footnote, { color: foreground, fontWeight: "600" }]}>{label}</Text> : null}
     </Pressable>
   );
 }
@@ -1226,6 +1236,7 @@ function ConfigPillMenu({
   options,
   allOptions,
   sessionModel,
+  turnMode,
   disabled = false,
   onSelectConfig,
   onMoreSettings,
@@ -1233,6 +1244,7 @@ function ConfigPillMenu({
   options: SessionConfigOption[];
   allOptions: SessionConfigOption[];
   sessionModel?: string;
+  turnMode?: TurnMode;
   disabled?: boolean;
   onSelectConfig: (optionId: string, value: string) => void;
   onMoreSettings: () => void;
@@ -1243,7 +1255,14 @@ function ConfigPillMenu({
   const risky = !!mode && isRisky(mode.current);
   const on = options.filter((option) => isToggle(option) && option.current === "on");
   const words = formatComposerConfigSummary(effectiveOptions, locale, sessionModel);
-  const label = options.map((option) => `${optionLabel(option, locale)}：${valueLabel(option, option.current, locale)}`).join("，");
+  // The chip holds about 86 pt at 320 pt: a mode is a leading mark here, and its words go on the
+  // turn's activity line. Plan mode set in the settings (a mode value or a toggle) or by the turn
+  // shows the plan mark once; Boost, Swarm, Teamwork and Goal show a running dot while the turn runs.
+  const planToggleOn = on.some((option) => option.id === "plan");
+  const planMark = !planToggleOn && (mode?.current === "plan" || turnMode === "plan");
+  const liveMode = turnMode && turnMode !== "plan" ? turnMode : undefined;
+  const modeWords = [liveMode ? turnModeLabel(liveMode, locale) : null, planToggleOn || planMark ? turnModeLabel("plan", locale) : null].filter(Boolean);
+  const label = options.map((option) => pick({ zh: `${optionLabel(option, locale)}：${valueLabel(option, option.current, locale)}`, en: `${optionLabel(option, locale)}: ${valueLabel(option, option.current, locale)}`, ja: `${optionLabel(option, locale)}：${valueLabel(option, option.current, locale)}` })).join(pick({ zh: "，", en: ", ", ja: "、" }));
 
   const { menuActions, handlers } = useMemo(() => {
     const map = new Map<string, () => void>();
@@ -1293,14 +1312,17 @@ function ConfigPillMenu({
       accessible
       accessibilityRole="button"
       accessibilityState={{ disabled }}
-      accessibilityLabel={`会话设置，${label}`}
+      accessibilityLabel={pick({ zh: `会话设置，${[...modeWords, label].filter(Boolean).join("，")}`, en: `Session settings, ${[...modeWords, label].filter(Boolean).join(", ")}`, ja: `セッション設定、${[...modeWords, label].filter(Boolean).join("、")}` })}
       style={{ minHeight: 44, minWidth: 0, flexShrink: 1, paddingHorizontal: 6, flexDirection: "row", alignItems: "center", gap: 5, opacity: disabled ? 0.5 : 1 }}
     >
+      {/* One mode mark at most, so the model's words keep room; the label names every mode. */}
+      {liveMode && !planToggleOn && !planMark ? <StatusDot /> : null}
+      {planMark ? <Icon sf="list.bullet.clipboard" md="checklist" size={13} color={colors.accent} /> : null}
       {risky ? <Icon sf="exclamationmark.shield.fill" md="gpp_maybe" size={14} color={colors.waiting} /> : null}
       {on.map((option) => (
         <Icon key={option.id} sf={option.id === "plan" ? "list.bullet.clipboard" : "bolt.fill"} md={option.id === "plan" ? "checklist" : "bolt"} size={13} color={colors.accent} />
       ))}
-      <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: colors.label, fontWeight: "600" }]}>{words || "会话设置"}</Text>
+      <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: colors.label, fontWeight: "600" }]}>{words || pick({ zh: "会话设置", en: "Settings", ja: "設定" })}</Text>
       <Icon sf="chevron.down" md="expand_more" size={8} color={colors.tertiaryLabel} weight="bold" />
     </View>
   );
@@ -1309,7 +1331,7 @@ function ConfigPillMenu({
 
   return (
     <AppMenu
-      title="会话设置"
+      title={pick({ zh: "会话设置", en: "Session settings", ja: "セッション設定" })}
       actions={menuActions}
       shouldOpenOnLongPress={false}
       onOpenMenu={() => haptics.selection()}

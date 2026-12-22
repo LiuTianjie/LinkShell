@@ -98,7 +98,7 @@ export function ComputerList({ onSelect }: { onSelect: (key: string) => void }) 
                     selected ? pick({ zh: "当前电脑", en: "Selected", ja: "選択中" }) : undefined,
                   ]
                     .filter(Boolean)
-                    .join("，")}
+                    .join(pick({ zh: "，", en: ", ", ja: "、" }))}
                   accessibilityActions={[
                     { name: "rename", label: renameCopy },
                     ...(remove ? [{ name: "remove", label: pick({ zh: "移除", en: "Remove", ja: "削除" }) }] : []),

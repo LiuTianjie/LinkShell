@@ -1,6 +1,6 @@
 import type { AsyncQuestion, ContentBlock, QuestionAnswer, SessionConfigOption } from "@linkshell/wire";
 import { ComputerPreviewVisible, setComputerPreviewMode, useComputerPreview } from "@/lib/use-computer-preview";
-import { answeredQuestions, shownQueue, workflowIsLive, type TimelineItem } from "@linkshell/client-core";
+import { answeredQuestions, liveTurnMode, shownQueue, workflowIsLive, type TimelineItem } from "@linkshell/client-core";
 import * as Clipboard from "expo-clipboard";
 import { router, Stack, useLocalSearchParams } from "expo-router";
 import { confirmDelete, renameSession, toggleArchived } from "@/lib/session-actions";
@@ -38,7 +38,7 @@ import { LinkBase } from "@/lib/links";
 import { describeActionError, useLocale } from "@/lib/locale";
 import { isMcpAppsCapable } from "@/lib/mcp-app";
 import { useActions, useClient, useConnection, useConnectionSettling, useConnectionStatus, useSessionSubscription } from "@/lib/client";
-import { needsAttention, sessionTitle } from "@/lib/describe";
+import { sessionTitle } from "@/lib/describe";
 import { baseName } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { BranchTag } from "@/components/branch-tag";
@@ -53,6 +53,7 @@ import { SessionWorkspace, useSessionWorkspace, type Panel } from "@/components/
 import { AdaptivePage, usePageInsets } from "@/components/adaptive-page";
 import { useSessionFoldLayout } from "@/lib/session-fold-layout";
 import { useIPadKeyboard } from "@/lib/use-ipad-keyboard";
+import { JUMP_TO_LATEST_HEIGHT, nextAtEnd } from "@/lib/composer-layout";
 import { ContentHeight } from "@/lib/content-height";
 import { useHasComposerDraft } from "@/lib/use-composer-draft";
 import { useSessionCommands } from "@/lib/use-session-commands";
@@ -106,11 +107,12 @@ function HeaderTitle({
         </Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
           {live ? <StatusDot /> : null}
-          <Text numberOfLines={1} style={[type.caption, { flexShrink: 1, fontWeight: "500", color: colors.secondaryLabel }]}>
+          {/* Both shrink, the subtitle first; a rigid tag wrapper overflowed the header on Android with three or more buttons. */}
+          <Text numberOfLines={1} style={[type.caption, { flexShrink: 2, fontWeight: "500", color: colors.secondaryLabel }]}>
             {subtitle}
           </Text>
           {branch ? (
-            <View style={{ flexShrink: 0 }}>
+            <View style={{ flexShrink: 1, minWidth: 0 }}>
               <BranchTag branch={branch} max={18} own={ownBranch} />
             </View>
           ) : null}
@@ -439,8 +441,8 @@ export function SessionContent({
   const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const { contentOffset, contentSize, layoutMeasurement, contentInset } = event.nativeEvent;
     const distance = contentSize.height + (contentInset?.bottom ?? 0) - (contentOffset.y + layoutMeasurement.height);
-    const next = distance < 120 || contentSize.height <= layoutMeasurement.height + 1;
-    setAtEnd((current) => (current === next ? current : next));
+    const fits = contentSize.height <= layoutMeasurement.height + 1;
+    setAtEnd((current) => nextAtEnd(current, distance, fits));
   }, []);
 
   const scrollToEnd = () => {
@@ -585,8 +587,8 @@ export function SessionContent({
     : hasWorkflows
       ? pick({ zh: "Agent 与工作流", en: "Agents & Workflows", ja: "Agent とワークフロー" })
       : subagentsRunning
-        ? pick({ zh: `子 Agent（${subagentsRunning}）`, en: `Subagents (${subagentsRunning})`, ja: `サブエージェント (${subagentsRunning})` })
-        : pick({ zh: "子 Agent", en: "Subagents", ja: "サブエージェント" });
+        ? pick({ zh: `子智能体（${subagentsRunning}）`, en: `Subagents (${subagentsRunning})`, ja: `サブエージェント (${subagentsRunning})` })
+        : pick({ zh: "子智能体", en: "Subagents", ja: "サブエージェント" });
 
   const hasGoalAction = commandControls.commands.some((command) => command.name === "goal") || Boolean(view?.goal);
   const canRelease = tier === "handoff" && driver === "remote";
@@ -843,6 +845,7 @@ export function SessionContent({
         hasPermission: !!view?.permissions.length,
         queued: queue.length,
         view,
+        locale,
       })
     : undefined;
   const actLabel = rawActivity?.label;
@@ -1043,9 +1046,6 @@ export function SessionContent({
       </View>
     );
 
-  const sessionWaiting = needsAttention(summary);
-  const sessionRunning = summary.state === "running";
-
   return (
     <View ref={ipadKeyboard.ref} onLayout={ipadKeyboard.measure} style={{ flex: 1, paddingBottom: ipadKeyboard.overlap, backgroundColor: colors.plain }}>
       {paneHeader ? (
@@ -1055,8 +1055,6 @@ export function SessionContent({
           title={sessionTitle(view?.title ? { title: view.title } : summary)}
           cwdName={baseName(summary.cwd)}
           branch={branch}
-          waiting={sessionWaiting}
-          running={sessionRunning}
           online={online}
           started={started}
           hasSubagents={hasSubagents}
@@ -1250,6 +1248,7 @@ export function SessionContent({
                 online={online}
                 connecting={connecting}
                 turnActive={turnActive || summary.state === "unknown"}
+                turnMode={liveTurnMode(view)}
                 driver={driver}
                 permission={view?.permissions[0]}
                 permissions={view?.permissions}
@@ -1263,7 +1262,7 @@ export function SessionContent({
                 autoFocusOnPoseEntry={folded !== null}
                 autoStartVoice={quickVoicePending}
                 onAutoStartVoiceConsumed={onAutoStartVoiceConsumed}
-                accessoryHeight={(!atEnd && items.length > 0 ? 42 : 0) + (embedded ? 0 : insets.top)}
+                accessoryHeight={(items.length > 0 ? JUMP_TO_LATEST_HEIGHT : 0) + (embedded ? 0 : insets.top)}
                 leadingContent={composerLeadingContent}
                 onSend={handleSend}
                 onStop={handleStop}

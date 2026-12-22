@@ -107,6 +107,8 @@ vi.mock("react", () => ({
   useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => harness.useEffect(effect, deps),
 }));
 vi.mock("react-native", () => ({
+  // The screen's text styles come from theme/type, which picks the monospace face per platform.
+  Platform: { OS: "ios", select: <T,>(options: Record<string, T>) => options.ios ?? options.default },
   Pressable: "Pressable",
   ScrollView: "ScrollView",
   View: "View",

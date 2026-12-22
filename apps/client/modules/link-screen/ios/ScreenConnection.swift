@@ -174,10 +174,10 @@ final class ScreenConnection {
         case .waiting(let error):
           // Fail fast if the local loopback forwarder closed instead of waiting 25s for patience timeout.
           if case .posix(.ECONNREFUSED) = error {
-            self.fail("屏幕连接失败")
+            self.fail(screenText(zh: "屏幕连接失败", en: "Screen connection failed", ja: "画面に接続できませんでした"))
           }
         case .failed:
-          self.fail("屏幕连接失败")
+          self.fail(screenText(zh: "屏幕连接失败", en: "Screen connection failed", ja: "画面に接続できませんでした"))
         default:
           break
         }
@@ -318,7 +318,7 @@ final class ScreenConnection {
         if let st = self.transport?.stats()?.state {
           switch st {
           case .failed:
-            self.fail("视频直连已中断，请重新连接")
+            self.fail(screenText(zh: "视频直连已中断，请重新连接", en: "The video connection dropped. Reconnect", ja: "映像の直接接続が切れました。再接続してください"))
             return
           case .disconnected:
             self.disconnectedAt = CACurrentMediaTime()
@@ -670,17 +670,17 @@ final class ScreenConnection {
     guard !closed, let data = try? JSONSerialization.data(withJSONObject: message) else { return }
     let context = NWConnection.ContentContext(identifier: "screen-signal", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
     socket?.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] error in
-      if error != nil { self?.fail("屏幕信令连接已中断") }
+      if error != nil { self?.fail(screenText(zh: "屏幕信令连接已中断", en: "The screen's signaling connection dropped", ja: "画面のシグナリング接続が切れました")) }
     })
   }
 
   private func receive() {
     socket?.receiveMessage { [weak self] data, context, _, error in
       guard let self, !self.closed else { return }
-      if error != nil { self.fail("屏幕连接已中断"); return }
+      if error != nil { self.fail(screenText(zh: "屏幕连接已中断", en: "The screen connection dropped", ja: "画面の接続が切れました")); return }
       let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
-      if metadata?.opcode == .close { self.fail("屏幕连接已结束"); return }
-      if metadata?.opcode == .binary { self.fail("当前链路不支持原生视频"); return }
+      if metadata?.opcode == .close { self.fail(screenText(zh: "屏幕连接已结束", en: "The screen connection ended", ja: "画面の接続が終了しました")); return }
+      if metadata?.opcode == .binary { self.fail(screenText(zh: "当前链路不支持原生视频", en: "This connection doesn't support native video", ja: "この接続はネイティブ映像に対応していません")); return }
       if let data, let message = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] { self.message(message) }
       if !self.closed { self.receive() }
     }
@@ -749,7 +749,7 @@ final class ScreenConnection {
       case "stats":
         senderStats = native
       case "off":
-        fail("当前网络无法建立视频直连")
+        fail(screenText(zh: "当前网络无法建立视频直连", en: "Can't make a direct video connection on this network", ja: "このネットワークでは映像の直接接続を確立できません"))
       default:
         break
       }
@@ -757,14 +757,14 @@ final class ScreenConnection {
     }
     // Host fell back to WebRTC because native UDP transport is unavailable on that platform/version.
     if message["rtc"] is [String: Any] {
-      fail("当前电脑不支持原生直连，正在切换兼容模式")
+      fail(screenText(zh: "当前电脑不支持原生直连，正在切换兼容模式", en: "This computer doesn't support native video. Switching to compatibility mode", ja: "このコンピュータはネイティブ接続に未対応です。互換モードに切り替えています"))
     }
   }
 
   private func acceptNativeOffer(_ native: [String: Any]) {
     guard transport == nil, !closed else { return }
     guard let offerJson = native["offer"] as? String, !offerJson.isEmpty, offerJson.utf8.count < 128_000 else {
-      return fail("电脑返回了无效的视频协商信息")
+      return fail(screenText(zh: "电脑返回了无效的视频协商信息", en: "The computer sent invalid video negotiation", ja: "コンピュータから無効な映像ネゴシエーションが返されました"))
     }
     iceConfig = NativeIceConfig.parse(from: native, fallback: iceConfig)
     let localIPs = NativeCandidateFilter.discoverLocalCandidateIPs()
@@ -782,7 +782,7 @@ final class ScreenConnection {
     cfg.turnMaxKbps = iceConfig.turnMaxKbps
 
     guard let session = NativeTransportSessionIOS(config: cfg) else {
-      return fail("原生视频连接无法启动")
+      return fail(screenText(zh: "原生视频连接无法启动", en: "Native video couldn't start", ja: "ネイティブ映像の接続を開始できません"))
     }
 
     // Wire all callbacks strictly BEFORE `receiverConnectOffer` so no early local candidate or
@@ -821,7 +821,7 @@ final class ScreenConnection {
           if self.disconnectedAt == nil { self.disconnectedAt = CACurrentMediaTime() }
         case .failed:
           self.diagnoseThenFail(
-            self.receivedPicture ? "视频直连已中断，请重新连接" : "当前网络无法建立视频直连",
+            self.receivedPicture ? screenText(zh: "视频直连已中断，请重新连接", en: "The video connection dropped. Reconnect", ja: "映像の直接接続が切れました。再接続してください") : screenText(zh: "当前网络无法建立视频直连", en: "Can't make a direct video connection on this network", ja: "このネットワークでは映像の直接接続を確立できません"),
             reason: "native UDP failed"
           )
         default:
@@ -891,7 +891,7 @@ final class ScreenConnection {
 
     guard let answerJson = session.receiverConnectOffer(json: offerJson) else {
       session.close()
-      return fail("无法应答电脑的视频连接")
+      return fail(screenText(zh: "无法应答电脑的视频连接", en: "Couldn't answer the computer's video connection", ja: "コンピュータの映像接続に応答できません"))
     }
     self.transport = session
     signal(["t": "native.answer", "answer": answerJson])
@@ -1034,7 +1034,7 @@ final class ScreenConnection {
           entry.payload.session?.notifyFrameDecoded(frameId: meta.frameId, ltrToken: 0, ok: false)
           if decoder.hasTerminalFailure {
             queue.async { [weak self] in
-              self?.fail("原生视频解码失败，正在切换兼容模式")
+              self?.fail(screenText(zh: "原生视频解码失败，正在切换兼容模式", en: "Native video decoding failed. Switching to compatibility mode", ja: "ネイティブ映像のデコードに失敗しました。互換モードに切り替えています"))
             }
           }
         }
@@ -1048,10 +1048,10 @@ final class ScreenConnection {
     // A phone on a cellular network can need well over ten seconds to complete signalling and
     // TURN allocation; fall back only after patience expires.
     if session.active, !receivedPicture, now - startedAt > Self.patience {
-      return diagnoseThenFail("视频直连超时", reason: "no picture within \(Int(Self.patience)) s")
+      return diagnoseThenFail(ScreenMessages.directTimeout, reason: "no picture within \(Int(Self.patience)) s")
     }
     if session.active, let disconnectedAt, now - disconnectedAt > 4 {
-      return fail("视频直连已中断，请重新连接")
+      return fail(screenText(zh: "视频直连已中断，请重新连接", en: "The video connection dropped. Reconnect", ja: "映像の直接接続が切れました。再接続してください"))
     }
     guard let st = transport?.stats() else { return }
     if connected {

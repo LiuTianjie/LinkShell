@@ -21,7 +21,8 @@ import { positionOf, type RowPosition } from "@/components/session-row";
 import { EmptyState, LoadingState, LockedComputer, unreachable, WaitingForComputer } from "@/components/state-views";
 import { TextPromptModal } from "@/components/text-prompt-modal";
 import { deleteConfirmCopy, isSameOrChildPath, renameTargetPath, rewritePathPrefix } from "@/lib/file-actions";
-import { describeActionError } from "@/lib/locale";
+import { describeActionError, useLocale } from "@/lib/locale";
+import { localText } from "@/lib/locale-text";
 import { useClient, useConnection } from "@/lib/client";
 import { baseName, fileSize, shortPath } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
@@ -75,6 +76,7 @@ const Row = memo(function Row({
   onDelete: (entry: DirectoryEntry) => void;
 }) {
   const menu = useRef<FloatingMenuHandle>(null);
+  const { pick } = useLocale();
   const top = position === "first" || position === "only";
   const bottom = position === "last" || position === "only";
   const glyph: Glyph = entry.file ? fileGlyph(entry.name) : { sf: "folder.fill", md: "folder" };
@@ -83,8 +85,8 @@ const Row = memo(function Row({
       handle={menu}
       title={entry.name}
       actions={[
-        { id: "rename", title: "重命名", image: "square.and.pencil" },
-        { id: "delete", title: "删除", image: "trash", attributes: { destructive: true } },
+        { id: "rename", title: pick({ zh: "重命名", en: "Rename", ja: "名前を変更" }), image: "square.and.pencil" },
+        { id: "delete", title: pick({ zh: "删除", en: "Delete", ja: "削除" }), image: "trash", attributes: { destructive: true } },
       ]}
       onPressAction={({ nativeEvent }) => {
         if (nativeEvent.event === "rename") onRename(entry);
@@ -99,10 +101,10 @@ const Row = memo(function Row({
         }}
         accessibilityRole="button"
         accessibilityState={{ selected }}
-        accessibilityLabel={entry.file ? `文件 ${entry.name}` : `文件夹 ${entry.name}`}
+        accessibilityLabel={entry.file ? pick({ zh: `文件 ${entry.name}`, en: `File ${entry.name}`, ja: `ファイル ${entry.name}` }) : pick({ zh: `文件夹 ${entry.name}`, en: `Folder ${entry.name}`, ja: `フォルダ ${entry.name}` })}
         accessibilityActions={[
-          { name: "rename", label: "重命名" },
-          { name: "delete", label: "删除" },
+          { name: "rename", label: pick({ zh: "重命名", en: "Rename", ja: "名前を変更" }) },
+          { name: "delete", label: pick({ zh: "删除", en: "Delete", ja: "削除" }) },
         ]}
         onAccessibilityAction={(event) => {
           if (event.nativeEvent.actionName === "rename") onRename(entry);
@@ -196,6 +198,7 @@ export function FilesContent({
   onPathChange?: (path: string) => void;
 }) {
   const insets = usePageInsets();
+  const { pick, t } = useLocale();
   const parentWidth = useContentWidth();
   const [measuredWidth, setMeasuredWidth] = useState<number | null>(null);
   const width = measuredWidth ?? parentWidth;
@@ -287,7 +290,7 @@ export function FilesContent({
       if (!renameTarget) return;
       const targetResult = renameTargetPath(renameTarget.path, nextName);
       if (!targetResult.ok) {
-        Alert.alert("重命名失败", targetResult.error);
+        Alert.alert(localText({ zh: "重命名失败", en: "Rename failed", ja: "名前を変更できませんでした" }), targetResult.error);
         return;
       }
       setMutating(true);
@@ -300,7 +303,7 @@ export function FilesContent({
         setRound((value) => value + 1);
       } catch (reason: unknown) {
         haptics.error();
-        Alert.alert("重命名失败", describeActionError(reason));
+        Alert.alert(localText({ zh: "重命名失败", en: "Rename failed", ja: "名前を変更できませんでした" }), describeActionError(reason));
       } finally {
         setMutating(false);
       }
@@ -312,9 +315,9 @@ export function FilesContent({
     (entry: DirectoryEntry) => {
       const copy = deleteConfirmCopy({ name: entry.name, isFile: Boolean(entry.file) });
       Alert.alert(copy.title, copy.message, [
-        { text: "取消", style: "cancel" },
+        { text: localText({ zh: "取消", en: "Cancel", ja: "キャンセル" }), style: "cancel" },
         {
-          text: "删除",
+          text: localText({ zh: "删除", en: "Delete", ja: "削除" }),
           style: "destructive",
           onPress: () => {
             void (async () => {
@@ -326,7 +329,7 @@ export function FilesContent({
                 setRound((value) => value + 1);
               } catch (reason: unknown) {
                 haptics.error();
-                Alert.alert("删除失败", describeActionError(reason));
+                Alert.alert(localText({ zh: "删除失败", en: "Delete failed", ja: "削除に失敗しました" }), describeActionError(reason));
               } finally {
                 setMutating(false);
               }
@@ -344,25 +347,25 @@ export function FilesContent({
         <>
           <Stack.Screen
             options={{
-              title: path ? baseName(path) : "文件",
-              headerTitle: () => <HeaderTitle name={path ? baseName(path) : "文件"} path={path ? shortPath(path) : ""} maxWidth={headerTitleWidth} />,
+              title: path ? baseName(path) : pick({ zh: "文件", en: "Files", ja: "ファイル" }),
+              headerTitle: () => <HeaderTitle name={path ? baseName(path) : pick({ zh: "文件", en: "Files", ja: "ファイル" })} path={path ? shortPath(path) : ""} maxWidth={headerTitleWidth} />,
             }}
           />
           <HeaderActions
             actions={[
-              ...(selected ? [{ kind: "button" as const, key: "files", icon: { sf: "sidebar.left" as const, md: "menu_open" as const }, label: showList ? "收起文件列表" : "显示文件列表", onPress: () => wide ? setCollapsed((value) => !value) : setSelected(null) }] : []),
+              ...(selected ? [{ kind: "button" as const, key: "files", icon: { sf: "sidebar.left" as const, md: "menu_open" as const }, label: showList ? pick({ zh: "收起文件列表", en: "Hide file list", ja: "ファイル一覧を隠す" }) : pick({ zh: "显示文件列表", en: "Show file list", ja: "ファイル一覧を表示" }), onPress: () => wide ? setCollapsed((value) => !value) : setSelected(null) }] : []),
               {
                 kind: "menu",
                 key: "more",
                 icon: { sf: "ellipsis", md: "more_vert" },
-                label: "更多",
+                label: pick({ zh: "更多", en: "More", ja: "その他" }),
                 items: [
                   {
-                    title: hidden ? "不显示隐藏文件" : "显示隐藏文件",
+                    title: hidden ? pick({ zh: "不显示隐藏文件", en: "Hide Hidden Files", ja: "隠しファイルを隠す" }) : pick({ zh: "显示隐藏文件", en: "Show Hidden Files", ja: "隠しファイルを表示" }),
                     icon: hidden ? { sf: "eye.slash", md: "visibility_off" } : { sf: "eye", md: "visibility" },
                     onPress: () => setHidden(!hidden),
                   },
-                  { title: "刷新", icon: { sf: "arrow.clockwise", md: "refresh" }, onPress: () => setRound((value) => value + 1) },
+                  { title: t("common.refresh"), icon: { sf: "arrow.clockwise", md: "refresh" }, onPress: () => setRound((value) => value + 1) },
                 ],
               },
             ]}
@@ -398,7 +401,7 @@ export function FilesContent({
               goToDirectory(parentPath);
             }}
             accessibilityRole="button"
-            accessibilityLabel="返回上一级目录"
+            accessibilityLabel={pick({ zh: "返回上一级目录", en: "Up one folder", ja: "1 つ上のフォルダへ" })}
             accessibilityState={{ disabled: !canGoUp }}
             hitSlop={4}
             style={{
@@ -415,7 +418,7 @@ export function FilesContent({
           </PadSpringPressable>
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text numberOfLines={1} ellipsizeMode="middle" style={[type.footnote, { color: colors.label, fontWeight: "600" }]}>
-              {path ? baseName(path) : "文件"}
+              {path ? baseName(path) : pick({ zh: "文件", en: "Files", ja: "ファイル" })}
             </Text>
             {path ? (
               <Text numberOfLines={1} ellipsizeMode="head" style={[type.caption, { color: colors.tertiaryLabel }]}>
@@ -427,13 +430,13 @@ export function FilesContent({
             actions={[
               {
                 id: "hidden",
-                title: hidden ? "不显示隐藏文件" : "显示隐藏文件",
+                title: hidden ? pick({ zh: "不显示隐藏文件", en: "Hide Hidden Files", ja: "隠しファイルを隠す" }) : pick({ zh: "显示隐藏文件", en: "Show Hidden Files", ja: "隠しファイルを表示" }),
                 ...(Platform.OS === "ios" ? { image: hidden ? "eye.slash" : "eye" } : {}),
                 ...(hidden ? { state: "on" as const } : {}),
               },
               {
                 id: "refresh",
-                title: "刷新",
+                title: t("common.refresh"),
                 ...(Platform.OS === "ios" ? { image: "arrow.clockwise" } : {}),
               },
             ]}
@@ -446,7 +449,7 @@ export function FilesContent({
           >
             <View
               accessibilityRole="button"
-              accessibilityLabel="目录选项"
+              accessibilityLabel={pick({ zh: "目录选项", en: "Folder options", ja: "フォルダのオプション" })}
               hitSlop={4}
               style={{
                 width: 28,
@@ -467,7 +470,7 @@ export function FilesContent({
                 setCollapsed(true);
               }}
               accessibilityRole="button"
-              accessibilityLabel="收起文件列表"
+              accessibilityLabel={pick({ zh: "收起文件列表", en: "Hide file list", ja: "ファイル一覧を隠す" })}
               hitSlop={4}
               style={{
                 width: 28,
@@ -517,23 +520,23 @@ export function FilesContent({
           error ? (
             <EmptyState
               icon={{ sf: "exclamationmark.triangle", md: "warning" }}
-              title="打不开这个文件夹"
+              title={pick({ zh: "打不开这个文件夹", en: "Can't open this folder", ja: "このフォルダを開けません" })}
               message={error}
-              action={{ title: "重试", onPress: () => setRound((value) => value + 1) }}
+              action={{ title: t("common.retry"), onPress: () => setRound((value) => value + 1) }}
             />
           ) : !listing ? (
-            locked ? <LockedComputer /> : offline ? <WaitingForComputer what="这个文件夹里的文件" /> : <LoadingState label="正在读取…" />
+            locked ? <LockedComputer /> : offline ? <WaitingForComputer what={pick({ zh: "这个文件夹里的文件", en: "the files in this folder", ja: "このフォルダ内のファイル" })} /> : <LoadingState label={pick({ zh: "正在读取…", en: "Loading…", ja: "読み込み中…" })} />
           ) : (
             <EmptyState
               icon={{ sf: "folder", md: "folder_open" }}
-              title="这个文件夹是空的"
-              message={hidden ? undefined : embedded ? "隐藏文件没有显示，可在目录栏 ··· 中打开。" : "隐藏文件没有显示，可以在右上角打开。"}
+              title={pick({ zh: "这个文件夹是空的", en: "This folder is empty", ja: "このフォルダは空です" })}
+              message={hidden ? undefined : embedded ? pick({ zh: "隐藏文件没有显示，可在目录栏 ··· 中打开。", en: "Hidden files aren't shown. Turn them on from ··· in the folder bar.", ja: "隠しファイルは非表示です。フォルダバーの ··· から表示できます。" }) : pick({ zh: "隐藏文件没有显示，可以在右上角打开。", en: "Hidden files aren't shown. Turn them on at the top right.", ja: "隠しファイルは非表示です。右上から表示できます。" })}
             />
           )
         }
         ListFooterComponent={
           listing?.truncated && !error ? (
-            <Text style={[type.footnote, { color: colors.tertiaryLabel, textAlign: "center", paddingTop: 14 }]}>只显示前 1000 项</Text>
+            <Text style={[type.footnote, { color: colors.tertiaryLabel, textAlign: "center", paddingTop: 14 }]}>{pick({ zh: "只显示前 1000 项", en: "Showing the first 1,000 items", ja: "先頭 1000 件のみ表示" })}</Text>
           ) : null
         }
       />
@@ -549,7 +552,7 @@ export function FilesContent({
                 compact={compact}
                 hideBack={wide && showList}
                 backIcon={!wide ? { sf: "chevron.left", md: "arrow_back" } : undefined}
-                backLabel={wide ? (showList ? "收起文件列表" : "显示文件列表") : "返回文件列表"}
+                backLabel={wide ? (showList ? pick({ zh: "收起文件列表", en: "Hide file list", ja: "ファイル一覧を隠す" }) : pick({ zh: "显示文件列表", en: "Show file list", ja: "ファイル一覧を表示" })) : pick({ zh: "返回文件列表", en: "Back to files", ja: "ファイル一覧に戻る" })}
                 onBack={() => (wide ? setCollapsed((value) => !value) : setSelected(null))}
                 onRenamed={(fromPath, toPath) => {
                   setSelected((current) => (current ? rewritePathPrefix(current, fromPath, toPath) : current));
@@ -567,7 +570,7 @@ export function FilesContent({
               path={selected}
               embedded
               compact={compact}
-              backLabel={wide ? (showList ? "收起文件列表" : "显示文件列表") : "返回文件列表"}
+              backLabel={wide ? (showList ? pick({ zh: "收起文件列表", en: "Hide file list", ja: "ファイル一覧を隠す" }) : pick({ zh: "显示文件列表", en: "Show file list", ja: "ファイル一覧を表示" })) : pick({ zh: "返回文件列表", en: "Back to files", ja: "ファイル一覧に戻る" })}
               onBack={() => (wide ? setCollapsed((value) => !value) : setSelected(null))}
               onRenamed={(fromPath, toPath) => {
                 setSelected((current) => (current ? rewritePathPrefix(current, fromPath, toPath) : current));
@@ -580,16 +583,16 @@ export function FilesContent({
             />
           )
         ) : (
-          <ScrollableState><EmptyState icon={{ sf: "doc.text.magnifyingglass", md: "find_in_page" }} title="选择文件以预览" message="在左侧浏览目录，在这里查看代码、文档和图片。" /></ScrollableState>
+          <ScrollableState><EmptyState icon={{ sf: "doc.text.magnifyingglass", md: "find_in_page" }} title={pick({ zh: "选择文件以预览", en: "Select a file to preview", ja: "ファイルを選んでプレビュー" })} message={pick({ zh: "在左侧浏览目录，在这里查看代码、文档和图片。", en: "Browse folders on the left; view code, documents and images here.", ja: "左側でフォルダを開き、ここでコード・文書・画像を表示します。" })} /></ScrollableState>
         )}
       </View>
       </View>
       <TextPromptModal
         visible={renameTarget !== null}
-        title={renameTarget?.file ? "重命名文件" : "重命名文件夹"}
+        title={renameTarget?.file ? pick({ zh: "重命名文件", en: "Rename File", ja: "ファイル名を変更" }) : pick({ zh: "重命名文件夹", en: "Rename Folder", ja: "フォルダ名を変更" })}
         initialValue={renameTarget?.name ?? ""}
-        placeholder={renameTarget?.file ? "输入新文件名" : "输入新文件夹名"}
-        confirmLabel="重命名"
+        placeholder={renameTarget?.file ? pick({ zh: "输入新文件名", en: "New file name", ja: "新しいファイル名" }) : pick({ zh: "输入新文件夹名", en: "New folder name", ja: "新しいフォルダ名" })}
+        confirmLabel={pick({ zh: "重命名", en: "Rename", ja: "名前を変更" })}
         busy={mutating}
         validate={(value) => {
           if (!renameTarget) return null;

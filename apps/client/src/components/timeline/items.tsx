@@ -4,6 +4,8 @@ import {
   presentError,
   reconnectLabel,
   reconnectOf,
+  turnModeLabel,
+  turnModeOf,
   type TimelineItem,
 } from "@linkshell/client-core";
 import type { UserContext } from "@linkshell/wire";
@@ -13,6 +15,8 @@ import { ActivityIndicator, Pressable, StyleSheet, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { duration } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
+import { pickLocaleText, type Locale } from "@/lib/locale-text";
 import { colors } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
 import { Icon } from "../icon";
@@ -20,7 +24,8 @@ import { Markdown } from "../markdown";
 import { Attachments, LinkChip } from "./attachments";
 import { GLYPH } from "./tool-call";
 import { AgentInbox } from "./agent-inbox";
-import { useTimelineFork, useTimelineQuestions, useTimelineSide, useTimelineWaiting } from "./context";
+import { useTimelineFork, useTimelineQuestions, useTimelineSession, useTimelineSide, useTimelineWaiting } from "./context";
+import { useClient } from "@/lib/client";
 import { automationMessage, cleanAgentHeartbeatText, questionReplies, userEventLabel, userMessageView } from "@/lib/user-message";
 
 type Of<K extends TimelineItem["kind"]> = Extract<TimelineItem, { kind: K }>;
@@ -52,6 +57,11 @@ export const UserMessage = memo(function UserMessage({
   item: Of<"user">;
   onFailedPress?: (item: Of<"user">) => void;
 }) {
+  const { pick, locale } = useLocale();
+  // The way this message asked the agent to work its turn (Boost, Swarm, Teamwork…).
+  const sessionId = useTimelineSession();
+  const reportedMode = useClient((state) => (sessionId ? state.views[sessionId]?.turnModes?.[item.id] : undefined));
+  const turnMode = turnModeOf(reportedMode ? { turnModes: { [item.id]: reportedMode } } : undefined, item);
   // Key expansion by `item.id` so LegendList view recycling never leaks state across rows.
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const expanded = expandedId === item.id;
@@ -61,7 +71,7 @@ export const UserMessage = memo(function UserMessage({
   const view = userMessageView(item.blocks);
   const raw = view.text;
   const replies = questionReplies(raw);
-  const text = replies ? replies.map((reply) => reply.answer || "已跳过").join("\n\n") : raw;
+  const text = replies ? replies.map((reply) => reply.answer || pick({ zh: "已跳过", en: "Skipped", ja: "スキップ" })).join("\n\n") : raw;
   const isImageLink = (block: (typeof item.blocks)[number]) =>
     block.type === "resource_link" && block.kind !== "skill" && isImageResource(block.uri, block.mimeType);
   const images = item.blocks.filter((block) => block.type === "image" || block.type === "audio" || block.type === "resource" || isImageLink(block));
@@ -93,6 +103,7 @@ export const UserMessage = memo(function UserMessage({
   }
   return (
     <View style={{ alignItems: "flex-end", gap: 4 }}>
+      {turnMode ? <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500" }]}>{turnModeLabel(turnMode, locale)}</Text> : null}
       {view.context.length ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6, maxWidth: "86%" }}>
           {view.context.map((entry, index) => (
@@ -134,7 +145,9 @@ export const UserMessage = memo(function UserMessage({
               <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
                 <Icon sf="clock.arrow.circlepath" md="schedule" size={12} color={colors.secondaryLabel} />
                 <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600", flexShrink: 1 }]}>
-                  {automation.title || (automation.automationId ? `定时任务 · ${automation.automationId}` : "定时任务")}
+                  {automation.title || (automation.automationId
+                    ? `${pick({ zh: "定时任务", en: "Scheduled task", ja: "定期タスク" })} · ${automation.automationId}`
+                    : pick({ zh: "定时任务", en: "Scheduled task", ja: "定期タスク" }))}
                 </Text>
               </View>
             ) : null}
@@ -153,15 +166,15 @@ export const UserMessage = memo(function UserMessage({
               </Text>
             ) : null}
             {long ? (
-              <Text style={[type.footnote, { color: colors.accent, fontWeight: "600" }]}>{expanded ? "收起" : "展开全部"}</Text>
+              <Text style={[type.footnote, { color: colors.accent, fontWeight: "600" }]}>{expanded ? pick({ zh: "收起", en: "Show less", ja: "閉じる" }) : pick({ zh: "展开全部", en: "Show all", ja: "すべて表示" })}</Text>
             ) : null}
           </View>
         </Pressable>
       ) : null}
       {item.failed ? (
-        <Text style={[type.caption, { color: colors.danger }]}>发送失败 · 轻点重试</Text>
+        <Text style={[type.caption, { color: colors.danger }]}>{pick({ zh: "发送失败 · 轻点重试", en: "Failed to send · Tap to retry", ja: "送信に失敗 · タップで再試行" })}</Text>
       ) : item.pending && !item.accepted ? (
-        <Text style={[type.caption, { color: colors.tertiaryLabel }]}>发送中…</Text>
+        <Text style={[type.caption, { color: colors.tertiaryLabel }]}>{pick({ zh: "发送中…", en: "Sending…", ja: "送信中…" })}</Text>
       ) : null}
     </View>
   );
@@ -169,14 +182,16 @@ export const UserMessage = memo(function UserMessage({
 
 export const AgentMessage = memo(function AgentMessage({ item, last = false }: { item: Of<"agent">; last?: boolean }) {
   const side = useTimelineSide();
+  const { pick } = useLocale();
+  const sideLabel = pick({ zh: "旁支对话", en: "Side Chat", ja: "サイド会話" });
   // Select a passage, then ask about it beside the conversation.
-  const menu = useMemo(() => side ? [{ text: "旁支对话", icon: "bubble.left.and.text.bubble.right", onPress: ({ text }: { text: string }) => side(text) }] : undefined, [side]);
+  const menu = useMemo(() => side ? [{ text: sideLabel, icon: "bubble.left.and.text.bubble.right", onPress: ({ text }: { text: string }) => side(text) }] : undefined, [side, sideLabel]);
   const { text: displayText } = cleanAgentHeartbeatText(item.text);
   const hasText = displayText.trim().length > 0;
   if (!hasText && !item.attachments?.length) return null;
   return (
     <View style={{ gap: 8 }}>
-      {item.senderSessionId || item.recipientSessionId ? <Text selectable style={[type.caption, { color: colors.secondaryLabel }]}>{item.senderSessionId ?? "Agent"} → {item.recipientSessionId ?? "当前会话"}</Text> : null}
+      {item.senderSessionId || item.recipientSessionId ? <Text selectable style={[type.caption, { color: colors.secondaryLabel }]}>{item.senderSessionId ?? "Agent"} → {item.recipientSessionId ?? pick({ zh: "当前会话", en: "This session", ja: "このセッション" })}</Text> : null}
       {hasText ? <Markdown text={displayText} streaming={item.streaming} menu={menu} /> : null}
       {item.attachments?.length ? <Attachments blocks={item.attachments} /> : null}
       {item.questions?.length && !item.streaming ? <AsyncQuestions itemId={item.id} questions={item.questions} /> : null}
@@ -191,6 +206,7 @@ export const AgentMessage = memo(function AgentMessage({ item, last = false }: {
  */
 function AsyncQuestions({ itemId, questions }: { itemId: string; questions: NonNullable<Of<"agent">["questions"]> }) {
   const context = useTimelineQuestions();
+  const { pick } = useLocale();
   // Scope local answer state to `itemId` so LegendList view recycling never carries state to another message.
   const [state, setState] = useState<{
     itemId: string;
@@ -237,7 +253,7 @@ function AsyncQuestions({ itemId, questions }: { itemId: string; questions: NonN
                       }).catch(() => {
                         setState((current) =>
                           current.itemId === targetId
-                            ? { ...current, error: "回答未送达，请重试" }
+                            ? { ...current, error: pick({ zh: "回答未送达，请重试", en: "Answer not delivered. Try again", ja: "回答を送信できませんでした。再試行してください" }) }
                             : current,
                         );
                       }).finally(() => {
@@ -249,7 +265,7 @@ function AsyncQuestions({ itemId, questions }: { itemId: string; questions: NonN
                       });
                     }}
                     accessibilityRole="button"
-                    accessibilityLabel={`回答：${option}`}
+                    accessibilityLabel={pick({ zh: `回答：${option}`, en: `Answer: ${option}`, ja: `回答：${option}` })}
                     accessibilityState={{ disabled: done || busy !== null, selected: chosen }}
                     style={({ pressed }) => ({
                       minHeight: 44,
@@ -276,6 +292,7 @@ function AsyncQuestions({ itemId, questions }: { itemId: string; questions: NonN
 /** Under the reply that ends a turn: copy it, or fork the session from here. */
 const ReplyActions = memo(function ReplyActions({ itemId, text }: { itemId: string; text: string }) {
   const fork = useTimelineFork();
+  const { pick } = useLocale();
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => {
@@ -295,7 +312,7 @@ const ReplyActions = memo(function ReplyActions({ itemId, text }: { itemId: stri
           }, 1600);
         }}
         accessibilityRole="button"
-        accessibilityLabel="复制这条回复"
+        accessibilityLabel={pick({ zh: "复制这条回复", en: "Copy reply", ja: "返信をコピー" })}
         hitSlop={4}
         style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
       >
@@ -308,7 +325,7 @@ const ReplyActions = memo(function ReplyActions({ itemId, text }: { itemId: stri
             fork(itemId);
           }}
           accessibilityRole="button"
-          accessibilityLabel="从这里分叉"
+          accessibilityLabel={pick({ zh: "从这里分叉", en: "Fork from here", ja: "ここからフォーク" })}
           hitSlop={4}
           style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
         >
@@ -323,11 +340,12 @@ export const Thought = memo(function Thought({ item }: { item: Of<"thought"> }) 
   // Key expansion by `item.id` so LegendList view recycling resets immediately with zero stale frame.
   const [openId, setOpenId] = useState<string | null>(null);
   const open = openId === item.id;
+  const { pick } = useLocale();
   const label = item.streaming
-    ? "思考中…"
+    ? pick({ zh: "思考中…", en: "Thinking…", ja: "思考中…" })
     : item.endedTs
-      ? `思考了 ${duration(item.endedTs - item.ts)}`
-      : "思考过程";
+      ? pick({ zh: `思考了 ${duration(item.endedTs - item.ts)}`, en: `Thought for ${duration(item.endedTs - item.ts)}`, ja: `思考時間 ${duration(item.endedTs - item.ts)}` })
+      : pick({ zh: "思考过程", en: "Thinking", ja: "思考過程" });
   return (
     <View style={{ gap: 6 }}>
       <Pressable
@@ -368,19 +386,20 @@ export const Thought = memo(function Thought({ item }: { item: Of<"thought"> }) 
 export const PlanCard = memo(function PlanCard({ item, active }: { item: Of<"plan">; active: boolean }) {
   // While the agent waits for the user, the step it is on waits too: no spinner.
   const held = useTimelineWaiting().size > 0;
+  const { pick } = useLocale();
   const done = item.entries.filter((entry) => entry.status === "completed").length;
   const total = item.entries.length;
   return (
     <View style={{ backgroundColor: colors.inset, borderRadius: radius.card, borderCurve: "continuous", padding: 14, gap: 10 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         <Icon sf="checklist" md="checklist" size={15} color={colors.accent} />
-        <Text style={[type.subhead, { flex: 1, color: colors.label, fontWeight: "600" }]}>{item.title ?? "计划"}</Text>
+        <Text style={[type.subhead, { flex: 1, color: colors.label, fontWeight: "600" }]}>{item.title ?? pick({ zh: "计划", en: "Plan", ja: "計画" })}</Text>
         {total ? <Text style={[type.footnote, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
           {done}/{total}
         </Text> : null}
       </View>
       {item.markdown ? <Markdown text={item.markdown} /> : null}
-      {item.path ? <LinkChip block={{ type: "resource_link", uri: item.path, name: "查看计划文件" }} /> : null}
+      {item.path ? <LinkChip block={{ type: "resource_link", uri: item.path, name: pick({ zh: "查看计划文件", en: "View plan file", ja: "計画ファイルを表示" }) }} /> : null}
       {total ? <View style={{ height: 4, borderRadius: 2, backgroundColor: colors.fill, overflow: "hidden" }}>
         <View
           style={{
@@ -456,6 +475,7 @@ function CenterPill({ icon, text, tone }: { icon: React.ReactNode; text: string;
 }
 
 export const Notice = memo(function Notice({ item, live = false }: { item: Of<"notice">; live?: boolean }) {
+  const { locale } = useLocale();
   // An agent retrying its connection: one line counting up while it tries, a record once it got through.
   const reconnect = reconnectOf(item.title, item.detail);
   if (reconnect)
@@ -463,7 +483,7 @@ export const Notice = memo(function Notice({ item, live = false }: { item: Of<"n
       // Reconnecting is a link being made: a spinner and grey words, not amber (that is for the user's turn).
       <CenterPill
         icon={live ? <ActivityIndicator size="small" color={colors.tertiaryLabel} style={{ transform: [{ scale: 0.7 }], width: 12, height: 12 }} /> : <Icon sf="arrow.clockwise" md="refresh" size={13} color={colors.secondaryLabel} />}
-        text={reconnectLabel(reconnect, live)}
+        text={reconnectLabel(reconnect, live, locale)}
       />
     );
   return (
@@ -483,6 +503,7 @@ export const Notice = memo(function Notice({ item, live = false }: { item: Of<"n
 });
 
 export const ErrorCard = memo(function ErrorCard({ item }: { item: Of<"error"> }) {
+  const { locale, pick, t } = useLocale();
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [detailsId, setDetailsId] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -492,7 +513,7 @@ export const ErrorCard = memo(function ErrorCard({ item }: { item: Of<"error"> }
   const copied = copiedId === item.id;
   const details = detailsId === item.id;
   // What kind of failure it was, what to do, and the agent's words one tap away.
-  const shown = presentError(item);
+  const shown = presentError(item, locale);
   return (
     <View
       style={{
@@ -506,7 +527,7 @@ export const ErrorCard = memo(function ErrorCard({ item }: { item: Of<"error"> }
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
           <Icon sf="exclamationmark.octagon.fill" md="report" size={16} color={colors.danger} />
-          <Text style={[type.subhead, { color: colors.danger, fontWeight: "600", flexShrink: 1 }]}>{shown.kind ? shown.title : "出错了"}</Text>
+          <Text style={[type.subhead, { color: colors.danger, fontWeight: "600", flexShrink: 1 }]}>{shown.kind ? shown.title : pick({ zh: "出错了", en: "Something went wrong", ja: "エラーが発生しました" })}</Text>
         </View>
         <Pressable
           onPress={() => {
@@ -520,11 +541,11 @@ export const ErrorCard = memo(function ErrorCard({ item }: { item: Of<"error"> }
           }}
           hitSlop={8}
           accessibilityRole="button"
-          accessibilityLabel="复制错误信息"
+          accessibilityLabel={pick({ zh: "复制错误信息", en: "Copy error", ja: "エラーをコピー" })}
           style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
         >
           <Icon sf={copied ? "checkmark" : "doc.on.doc"} md={copied ? "check" : "content_copy"} size={12} color={colors.secondaryLabel} />
-          <Text style={[type.caption, { color: colors.secondaryLabel }]}>{copied ? "已复制" : "复制"}</Text>
+          <Text style={[type.caption, { color: colors.secondaryLabel }]}>{copied ? t("common.copied") : t("common.copy")}</Text>
         </Pressable>
       </View>
       {shown.kind ? (
@@ -540,7 +561,7 @@ export const ErrorCard = memo(function ErrorCard({ item }: { item: Of<"error"> }
             hitSlop={8}
             style={{ alignSelf: "flex-start", minHeight: 28, justifyContent: "center" }}
           >
-            <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600" }]}>{details ? "收起详情" : "查看详情"}</Text>
+            <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600" }]}>{details ? pick({ zh: "收起详情", en: "Hide details", ja: "詳細を閉じる" }) : pick({ zh: "查看详情", en: "Details", ja: "詳細を見る" })}</Text>
           </Pressable>
           {details && shown.detail ? (
             <Text selectable style={[type.footnote, { color: colors.secondaryLabel, fontFamily: mono }]}>
@@ -564,18 +585,20 @@ export const ErrorCard = memo(function ErrorCard({ item }: { item: Of<"error"> }
   );
 });
 
-const stopCopy: Partial<Record<Of<"turn-end">["stopReason"], string>> = {
-  cancelled: "已停止",
-  error: "这一轮出错结束",
-  max_tokens: "达到输出上限，回复被截断",
-  max_turn_requests: "达到本轮请求次数上限",
-  unknown: "本轮已结束，Agent 未提供明确原因",
-  refusal: "Agent 拒绝了这个请求",
+const stopCopy: Partial<Record<Of<"turn-end">["stopReason"], { zh: string; en: string; ja: string }>> = {
+  cancelled: { zh: "已停止", en: "Stopped", ja: "停止しました" },
+  error: { zh: "这一轮出错结束", en: "This turn ended with an error", ja: "このターンはエラーで終了しました" },
+  max_tokens: { zh: "达到输出上限，回复被截断", en: "Output limit reached; reply cut off", ja: "出力上限に達し、返信が途中で切れました" },
+  max_turn_requests: { zh: "达到本轮请求次数上限", en: "Request limit for this turn reached", ja: "このターンのリクエスト上限に達しました" },
+  unknown: { zh: "本轮已结束，Agent 未提供明确原因", en: "Turn ended; no reason given", ja: "ターン終了（Agent の説明なし）" },
+  refusal: { zh: "Agent 拒绝了这个请求", en: "The agent declined this request", ja: "Agent がこのリクエストを拒否しました" },
 };
 
 export const TurnEnd = memo(function TurnEnd({ item }: { item: Of<"turn-end"> }) {
-  const text = stopCopy[item.stopReason];
-  if (!text) return null;
+  const { pick } = useLocale();
+  const copy = stopCopy[item.stopReason];
+  if (!copy) return null;
+  const text = pick(copy);
   return (
     <CenterPill
       // Only an error is red; a stop, a cut-off or a refusal is news, not something waiting on the user.
@@ -587,21 +610,22 @@ export const TurnEnd = memo(function TurnEnd({ item }: { item: Of<"turn-end"> })
 });
 
 export const DriverChange = memo(function DriverChange({ item }: { item: Of<"driver"> }) {
+  const { pick } = useLocale();
   const copy =
     item.driver === "remote"
-      ? { sf: "iphone" as const, md: "smartphone" as const, text: "已在 LinkShell 中接管" }
+      ? { sf: "iphone" as const, md: "smartphone" as const, text: pick({ zh: "已在 LinkShell 中接管", en: "Taken over in LinkShell", ja: "LinkShell で引き継ぎました" }) }
       : item.driver === "desktop"
-        ? { sf: "laptopcomputer" as const, md: "laptop_mac" as const, text: "当前由电脑端控制" }
-        : { sf: "checkmark.circle" as const, md: "check_circle" as const, text: "已解除独占 · 可以在这里继续" };
+        ? { sf: "laptopcomputer" as const, md: "laptop_mac" as const, text: pick({ zh: "当前由电脑端控制", en: "Controlled on the computer", ja: "コンピュータ側で操作中" }) }
+        : { sf: "checkmark.circle" as const, md: "check_circle" as const, text: pick({ zh: "已解除独占 · 可以在这里继续", en: "Released · Continue here", ja: "占有を解除 · ここで続行できます" }) };
   return <CenterPill icon={<Icon sf={copy.sf} md={copy.md} size={13} color={colors.secondaryLabel} />} text={copy.text} />;
 });
 
-export function permissionResultDisplay(item: Pick<Of<"permission-result">, "outcome" | "allowed">) {
+export function permissionResultDisplay(item: Pick<Of<"permission-result">, "outcome" | "allowed">, locale: Locale) {
   const outcome = permissionOutcomeOf(item);
   if (outcome === "allowed") {
     return {
       outcome,
-      label: "已允许",
+      label: pickLocaleText(locale, { zh: "已允许", en: "Allowed", ja: "許可済み" }),
       sf: "checkmark.shield.fill" as const,
       md: "verified_user" as const,
     };
@@ -609,20 +633,21 @@ export function permissionResultDisplay(item: Pick<Of<"permission-result">, "out
   if (outcome === "denied") {
     return {
       outcome,
-      label: "已拒绝",
+      label: pickLocaleText(locale, { zh: "已拒绝", en: "Denied", ja: "拒否済み" }),
       sf: "xmark.shield.fill" as const,
       md: "gpp_bad" as const,
     };
   }
   return {
     outcome,
-    label: "已关闭（未执行）",
+    label: pickLocaleText(locale, { zh: "已关闭（未执行）", en: "Closed (not run)", ja: "終了（未実行）" }),
     sf: "minus.circle" as const,
     md: "do_not_disturb_on" as const,
   };
 }
 
 export const PermissionResult = memo(function PermissionResult({ item }: { item: Of<"permission-result"> }) {
+  const { locale, pick } = useLocale();
   if (item.asked) {
     // Questions the agent asked: what was answered to each, or that they were skipped.
     return (
@@ -630,18 +655,18 @@ export const PermissionResult = memo(function PermissionResult({ item }: { item:
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 26 }}>
           <Icon sf="questionmark.bubble.fill" md="help" size={14} color={item.answers ? colors.accent : colors.tertiaryLabel} />
           <Text numberOfLines={2} style={[type.footnote, { flex: 1, color: colors.secondaryLabel }]}>
-            {item.answers ? "已回答" : `没有回答 · ${item.title}`}
+            {item.answers ? pick({ zh: "已回答", en: "Answered", ja: "回答済み" }) : `${pick({ zh: "没有回答", en: "Not answered", ja: "未回答" })} · ${item.title}`}
           </Text>
         </View>
         {item.answers?.map((entry) => (
           <Text key={entry.question} style={[type.footnote, { color: colors.secondaryLabel, paddingLeft: 22 }]}>
-            {entry.question}：<Text style={{ color: colors.label }}>{entry.answer}</Text>
+            {entry.question}{pick({ zh: "：", en: ": ", ja: "：" })}<Text style={{ color: colors.label }}>{entry.answer}</Text>
           </Text>
         ))}
       </View>
     );
   }
-  const display = permissionResultDisplay(item);
+  const display = permissionResultDisplay(item, locale);
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 26 }}>
       <Icon

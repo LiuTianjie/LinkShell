@@ -3,6 +3,7 @@ import { ActivityIndicator, ScrollView, View } from "react-native";
 import Animated, { Easing, ReduceMotion, useAnimatedStyle, useReducedMotion, useSharedValue, withTiming } from "react-native-reanimated";
 import { Text } from "./fixed-text";
 import { Button } from "./button";
+import { useLocale } from "@/lib/locale";
 import brandColors from "@/theme/brand-colors.json";
 import { radius, type } from "@/theme/type";
 
@@ -21,6 +22,7 @@ export function ScreenConnectionLoading({ preparing = false, stage, onRetry, onC
   top: number;
   bottom: number;
 }) {
+  const { pick, t } = useLocale();
   const [slow, setSlow] = useState(false);
   useEffect(() => {
     const timer = setTimeout(() => setSlow(true), 12000);
@@ -39,21 +41,26 @@ export function ScreenConnectionLoading({ preparing = false, stage, onRetry, onC
           <View style={{ width: 26, height: 1, backgroundColor: TERTIARY }} />
         </View>
         <View accessibilityLiveRegion="polite" style={{ alignItems: "center", gap: 10 }}>
-          <Text style={[type.headline, { color: "#f4f4f7" }]}>{receiving ? "正在接收画面" : "正在连接电脑"}</Text>
+          <Text style={[type.headline, { color: "#f4f4f7" }]}>{receiving ? pick({ zh: "正在接收画面", en: "Receiving picture", ja: "画面を受信中" }) : pick({ zh: "正在连接电脑", en: "Connecting to computer", ja: "コンピュータに接続中" })}</Text>
           <Text style={[type.footnote, { color: SECONDARY, textAlign: "center" }]}>
-            {slow ? "这次连接耗时较长。可以继续等待、重新连接，或先返回。" : receiving ? "电脑已响应，画面准备好后会自动显示。" : "正在建立屏幕连接，画面会自动显示。"}
+            {slow
+              ? pick({ zh: "这次连接耗时较长。可以继续等待、重新连接，或先返回。", en: "This is taking longer than usual. Keep waiting, reconnect, or go back.", ja: "接続に時間がかかっています。このまま待つか、再接続するか、戻ってください。" })
+              : receiving
+                ? pick({ zh: "电脑已响应，画面准备好后会自动显示。", en: "The computer responded. The picture appears once it's ready.", ja: "コンピュータが応答しました。準備ができると画面が表示されます。" })
+                : pick({ zh: "正在建立屏幕连接，画面会自动显示。", en: "Setting up the screen connection. The picture appears automatically.", ja: "画面への接続を確立中です。画面は自動で表示されます。" })}
           </Text>
         </View>
-        <View accessible={false} style={{ flexDirection: "row", alignItems: "center", gap: 10, marginTop: 24 }}>
-          <Text style={[type.caption, { color: receiving ? SECONDARY : ACCENT }]}>连接电脑</Text>
-          <View style={{ width: 24, height: 1, backgroundColor: "rgba(255,255,255,0.12)" }} />
-          <Text style={[type.caption, { color: receiving ? ACCENT : TERTIARY }]}>接收画面</Text>
-          <View style={{ width: 24, height: 1, backgroundColor: "rgba(255,255,255,0.12)" }} />
-          <Text style={[type.caption, { color: TERTIARY }]}>显示桌面</Text>
+        {/* The steps share the row: in English or Japanese at 320 pt they wrap inside their own slot instead of running off both edges. */}
+        <View accessible={false} style={{ alignSelf: "stretch", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 10, marginTop: 24 }}>
+          <Text style={[type.caption, { flexShrink: 1, textAlign: "center", color: receiving ? SECONDARY : ACCENT }]}>{pick({ zh: "连接电脑", en: "Connect", ja: "接続" })}</Text>
+          <View style={{ width: 24, height: 1, flexShrink: 0, backgroundColor: "rgba(255,255,255,0.12)" }} />
+          <Text style={[type.caption, { flexShrink: 1, textAlign: "center", color: receiving ? ACCENT : TERTIARY }]}>{pick({ zh: "接收画面", en: "Receive", ja: "受信" })}</Text>
+          <View style={{ width: 24, height: 1, flexShrink: 0, backgroundColor: "rgba(255,255,255,0.12)" }} />
+          <Text style={[type.caption, { flexShrink: 1, textAlign: "center", color: TERTIARY }]}>{pick({ zh: "显示桌面", en: "Display", ja: "表示" })}</Text>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 12, marginTop: 24 }}>
-          {slow ? <Button title="重新连接" variant="tonal" size="small" onPress={onRetry} /> : null}
-          {onCancel ? <Button title="返回" variant="plain" size="small" onPress={onCancel} /> : null}
+          {slow ? <Button title={t("connection.reconnect")} variant="tonal" size="small" onPress={onRetry} /> : null}
+          {onCancel ? <Button title={pick({ zh: "返回", en: "Back", ja: "戻る" })} variant="plain" size="small" onPress={onCancel} /> : null}
         </View>
       </View>
     </ScrollView>

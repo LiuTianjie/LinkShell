@@ -2,6 +2,7 @@ import { Alert, Pressable } from "react-native";
 import { Text } from "@/components/fixed-text";
 import Svg, { Circle } from "react-native-svg";
 import { compactNumber } from "@/lib/format";
+import { useLocale } from "@/lib/locale";
 import brandColors from "@/theme/brand-colors.json";
 import { palette } from "@/theme/colors";
 import { type } from "@/theme/type";
@@ -10,6 +11,7 @@ import { useColorScheme } from "react-native";
 /** How full the context window is, as a small ring. */
 export function UsageRing({ used, window }: { used?: number; window?: number }) {
   const dark = useColorScheme() === "dark";
+  const { pick } = useLocale();
   if (!used || !window) return null;
   const ratio = Math.min(1, used / window);
   const size = 15;
@@ -24,16 +26,16 @@ export function UsageRing({ used, window }: { used?: number; window?: number }) 
       hitSlop={8}
       style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", minWidth: 44, minHeight: 44, gap: 4 }}
       accessibilityRole="button"
-      accessibilityLabel={`上下文已用 ${Math.round(ratio * 100)}%`}
+      accessibilityLabel={pick({ zh: `上下文已用 ${Math.round(ratio * 100)}%`, en: `Context ${Math.round(ratio * 100)}% used`, ja: `コンテキスト使用率 ${Math.round(ratio * 100)}%` })}
       onPress={() =>
         Alert.alert(
-          `上下文已用 ${Math.round(ratio * 100)}%`,
-          `${compactNumber(used)} / ${compactNumber(window)} tokens。快满时 Agent 会自动压缩较早的内容。`,
+          pick({ zh: `上下文已用 ${Math.round(ratio * 100)}%`, en: `Context ${Math.round(ratio * 100)}% used`, ja: `コンテキスト使用率 ${Math.round(ratio * 100)}%` }),
+          pick({ zh: `${compactNumber(used)} / ${compactNumber(window)} tokens。快满时 Agent 会自动压缩较早的内容。`, en: `${compactNumber(used)} / ${compactNumber(window)} tokens. When it's nearly full, the Agent compacts earlier content automatically.`, ja: `${compactNumber(used)} / ${compactNumber(window)} tokens。上限が近づくと Agent が古い内容を自動で圧縮します。` }),
         )
       }
     >
       <Svg width={size} height={size}>
-        <Circle cx={size / 2} cy={size / 2} r={r} stroke={dark ? "rgba(255,255,255,0.15)" : "rgba(16,16,28,0.12)"} strokeWidth={stroke} fill="none" />
+        <Circle cx={size / 2} cy={size / 2} r={r} stroke={(dark ? palette.dark : palette.light).track} strokeWidth={stroke} fill="none" />
         <Circle
           cx={size / 2}
           cy={size / 2}

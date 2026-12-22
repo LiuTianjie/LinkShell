@@ -1,4 +1,4 @@
-import type { TimelineItem } from "@linkshell/client-core";
+import { subagentDisplay, subagentStatus, type TimelineItem } from "@linkshell/client-core";
 import { router } from "expo-router";
 import { memo } from "react";
 import { ActivityIndicator, View } from "react-native";
@@ -7,6 +7,8 @@ import { useClient } from "@/lib/client";
 import { describeTool } from "@/lib/describe";
 import { compactNumber, duration } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
+import { localText } from "@/lib/locale-text";
 import { useNow } from "@/lib/use-now";
 import { findWorkflowAgent } from "@/lib/workflows";
 import { colors } from "@/theme/colors";
@@ -36,8 +38,8 @@ export function currentActivity(children: TimelineItem[]): string | undefined {
       const described = describeTool(child);
       return `${described.verb}${described.subject}${described.suffix ?? ""}`;
     }
-    if (child.kind === "thought" && child.streaming) return "思考中…";
-    if (child.kind === "agent") return child.streaming ? "正在写回复…" : plainTail(child.text);
+    if (child.kind === "thought" && child.streaming) return localText({ zh: "思考中…", en: "Thinking…", ja: "思考中…" });
+    if (child.kind === "agent") return child.streaming ? localText({ zh: "正在写回复…", en: "Writing reply…", ja: "返信を作成中…" }) : plainTail(child.text);
   }
   return undefined;
 }
@@ -54,6 +56,7 @@ export function finalReport(children: TimelineItem[]): Extract<TimelineItem, { k
 /** Running state, step count and elapsed time of a sub-agent call. */
 export function useSubagentProgress(item: ToolItem) {
   const sessionId = useTimelineSession();
+  const { pick, locale } = useLocale();
   // The computer's own record of it, once listed: it knows a background
   // sub-agent is still at work after its call returned, and one that was killed.
   const record = useClient((state) => (sessionId ? state.subagents[sessionId]?.find((entry) => entry.toolCallId === item.id) : undefined));
@@ -61,9 +64,11 @@ export function useSubagentProgress(item: ToolItem) {
   const children = item.sub?.items ?? [];
   const detail = item.detail?.type === "subagent" ? item.detail : undefined;
   const workflow = detail?.workflow;
-  const outcome = workflow?.state ?? worker?.state ?? detail?.state ?? record?.state;
-  const running = outcome ? outcome === "running" || outcome === "paused" || outcome === "pending" : record ? record.running : item.status === "in_progress" || item.status === "pending" || item.sub?.turnActive === true;
-  const failed = outcome ? outcome === "failed" : record ? record.failed === true : item.status === "failed";
+  // The rule the desktop uses too.
+  const status = subagentStatus(item, record, worker?.state);
+  const outcome = status.phase;
+  const running = status.live;
+  const failed = outcome === "failed";
   const now = useNow(running ? 1000 : null);
   const steps = worker?.toolCalls ?? children.filter((child) => child.kind === "tool").length;
   // Background sub-agents' calls return at launch; the work ends with their last event.
@@ -73,10 +78,13 @@ export function useSubagentProgress(item: ToolItem) {
   const stopped = outcome === "stopped";
   const unknown = outcome === "unknown";
   const workflowSummary = workflow ? [
-    workflow.started !== undefined ? `已完成 ${workflow.completed ?? 0} / 已启动 ${workflow.started} 个 Agent` : "正在启动…",
+    workflow.started !== undefined
+      ? pick({ zh: `已完成 ${workflow.completed ?? 0} / 已启动 ${workflow.started} 个 Agent`, en: `${workflow.completed ?? 0} of ${workflow.started} Agents done`, ja: `${workflow.started} 個中 ${workflow.completed ?? 0} 個の Agent が完了` })
+      : pick({ zh: "正在启动…", en: "Starting…", ja: "起動中…" }),
     workflow.tokens !== undefined ? `${compactNumber(workflow.tokens)} tokens` : null,
-    paused ? "已暂停" : stopped ? "已停止" : null,
+    paused ? pick({ zh: "已暂停", en: "Paused", ja: "一時停止中" }) : stopped ? pick({ zh: "已停止", en: "Stopped", ja: "停止済み" }) : null,
   ].filter(Boolean).join(" · ") : undefined;
+  const display = subagentDisplay({ name: detail?.name ?? record?.name, agentType: detail?.agentType ?? record?.agentType }, locale);
   return {
     children,
     running,
@@ -87,14 +95,30 @@ export function useSubagentProgress(item: ToolItem) {
     stopped,
     unknown,
     workflow: !!workflow,
-    name: detail?.name ?? record?.name ?? detail?.agentType ?? "子 Agent",
-    agentType: detail?.agentType ?? record?.agentType,
+    name: display.title,
+    role: display.role,
     model: worker?.model ?? detail?.model,
     task: detail?.task ?? item.title.replace(/^[^:：]*[:：]\s*/, ""),
     summary:
-      [workflowSummary ?? (steps ? `${steps} 步` : null), elapsed >= 1000 ? `${running ? "已运行" : "用时"} ${duration(workflow?.durationMs ?? elapsed)}` : null, paused && !workflow ? "已暂停" : stopped ? "已停止" : unknown ? "结果待确认" : failed ? "失败" : null]
+      [
+        workflowSummary ?? (steps ? pick({ zh: `${steps} 步`, en: steps === 1 ? "1 step" : `${steps} steps`, ja: `${steps} ステップ` }) : null),
+        elapsed >= 1000
+          ? running
+            ? pick({ zh: `已运行 ${duration(workflow?.durationMs ?? elapsed)}`, en: `Running ${duration(workflow?.durationMs ?? elapsed)}`, ja: `実行 ${duration(workflow?.durationMs ?? elapsed)}` })
+            : pick({ zh: `用时 ${duration(workflow?.durationMs ?? elapsed)}`, en: `Took ${duration(workflow?.durationMs ?? elapsed)}`, ja: `所要 ${duration(workflow?.durationMs ?? elapsed)}` })
+          : null,
+        paused && !workflow
+          ? pick({ zh: "已暂停", en: "Paused", ja: "一時停止中" })
+          : stopped
+            ? pick({ zh: "已停止", en: "Stopped", ja: "停止済み" })
+            : unknown
+              ? pick({ zh: "结果待确认", en: "Unconfirmed", ja: "結果未確認" })
+              : failed
+                ? pick({ zh: "失败", en: "Failed", ja: "失敗" })
+                : null,
+      ]
         .filter(Boolean)
-        .join(" · ") || (running ? "正在启动…" : "已完成"),
+        .join(" · ") || (running ? pick({ zh: "正在启动…", en: "Starting…", ja: "起動中…" }) : pick({ zh: "已完成", en: "Done", ja: "完了" })),
   };
 }
 
@@ -105,6 +129,7 @@ export function useSubagentProgress(item: ToolItem) {
  */
 export const SubagentCard = memo(function SubagentCard({ item }: { item: ToolItem }) {
   const sessionId = useTimelineSession();
+  const { pick } = useLocale();
   const progress = useSubagentProgress(item);
   const { children, running, failed } = progress;
   const activity = currentActivity(children);
@@ -118,8 +143,10 @@ export const SubagentCard = memo(function SubagentCard({ item }: { item: ToolIte
         router.push({ pathname: "/session/[id]/agent/[call]", params: { id: sessionId!, call: item.id } });
       }}
       accessibilityRole="button"
-      accessibilityLabel={`${progress.name}：${progress.task}`}
-      accessibilityHint={progress.workflow ? "查看工作流和各个 Agent 的过程" : "查看这个子 Agent 的全部过程"}
+      accessibilityLabel={pick({ zh: `${progress.name}：${progress.task}`, en: `${progress.name}: ${progress.task}`, ja: `${progress.name}：${progress.task}` })}
+      accessibilityHint={progress.workflow
+        ? pick({ zh: "查看工作流和各个 Agent 的过程", en: "Shows the workflow and each Agent's steps", ja: "ワークフローと各 Agent の過程を表示します" })
+        : pick({ zh: "查看这个子智能体 的全部过程", en: "Shows all of this subagent's steps", ja: "このサブエージェントの全過程を表示します" })}
       style={{ backgroundColor: colors.inset, borderRadius: radius.card, borderCurve: "continuous", padding: 12, gap: 8 }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
@@ -128,9 +155,9 @@ export const SubagentCard = memo(function SubagentCard({ item }: { item: ToolIte
           <Text numberOfLines={1} style={[type.subhead, { color: colors.label, fontWeight: "600" }]}>
             {progress.name}
           </Text>
-          {progress.model || (progress.agentType && progress.agentType !== progress.name) ? (
+          {progress.model || progress.role ? (
             <Text numberOfLines={1} style={[type.caption, { color: colors.tertiaryLabel }]}>
-              {[progress.agentType && progress.agentType !== progress.name ? progress.agentType : null, progress.model].filter(Boolean).join(" · ")}
+              {[progress.role, progress.model].filter(Boolean).join(" · ")}
             </Text>
           ) : null}
         </View>
@@ -171,5 +198,6 @@ export function StatusMark({ running, failed, paused, stopped, unknown }: { runn
   if (unknown) return <Icon sf="questionmark.circle" md="help_outline" size={16} color={colors.secondaryLabel} />;
   if (running) return <ActivityIndicator size="small" color={colors.accent} />;
   if (failed) return <Icon sf="xmark.circle.fill" md="cancel" size={16} color={colors.danger} />;
-  return <Icon sf="checkmark.circle.fill" md="check_circle" size={16} color={colors.ok} />;
+  // Done is the normal end, not a success to celebrate: grey, as the visual system has it.
+  return <Icon sf="checkmark.circle" md="check_circle" size={16} color={colors.tertiaryLabel} />;
 }

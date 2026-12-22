@@ -15,6 +15,8 @@ const {
 const TARGET_NAME = "LinkShellLiveActivity";
 const SOURCE_FILE = "LinkShellLiveActivity.swift";
 const ACTION_FILE = "LinkShellActivityActionIntent.swift";
+// The app's language for the extension's own words; the LinkLayout pod compiles the same file.
+const LANGUAGE_FILE = "AppLanguage.swift";
 const INFO_PLIST_FILE = "LinkShellLiveActivity-Info.plist";
 
 const INFO_PLIST_CONTENT = `<?xml version="1.0" encoding="UTF-8"?>
@@ -86,7 +88,7 @@ struct ActivityAgent: Identifiable {
     case "glm": return "GLM"
     case "iflow": return "iFlow"
     case "comate": return "Comate"
-    case "terminal": return "终端"
+    case "terminal": return appText(zh: "终端", en: "Terminal", ja: "ターミナル")
     default: return id.isEmpty ? "Agent" : id.capitalized
     }
   }
@@ -161,13 +163,13 @@ extension LinkShellAttentionAttributes.ContentState {
 
   var phaseAccessibilityLabel: String {
     switch phase {
-    case "waiting_for_approval": return "等待确认"
-    case "waiting_for_input": return "等待回答"
-    case "failed": return "执行出错"
-    case "running": return "正在运行"
-    case "starting": return "正在启动"
-    case "completed": return "已完成"
-    default: return "连接暂时中断"
+    case "waiting_for_approval": return appText(zh: "等待确认", en: "Waiting for approval", ja: "承認待ち")
+    case "waiting_for_input": return appText(zh: "等待回答", en: "Waiting for an answer", ja: "回答待ち")
+    case "failed": return appText(zh: "执行出错", en: "Failed", ja: "エラー")
+    case "running": return appText(zh: "正在运行", en: "Running", ja: "実行中")
+    case "starting": return appText(zh: "正在启动", en: "Starting", ja: "起動中")
+    case "completed": return appText(zh: "已完成", en: "Done", ja: "完了")
+    default: return appText(zh: "连接暂时中断", en: "Connection lost", ja: "接続が一時的に切れています")
     }
   }
 
@@ -186,14 +188,14 @@ extension LinkShellAttentionAttributes.ContentState {
   }
 
   var effectiveSubtitle: String {
-    if phase == "stale" { return "正在重新连接电脑…" }
+    if phase == "stale" { return appText(zh: "正在重新连接电脑…", en: "Reconnecting to the computer…", ja: "コンピュータに再接続中…") }
     let trimmed = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
     if !trimmed.isEmpty { return trimmed }
     switch phase {
-    case "waiting_for_approval": return "需要你的权限确认"
-    case "waiting_for_input": return "Agent 正在等待你的回答"
-    case "failed": return "点击查看错误详情"
-    case "running", "starting": return "Agent 正在后台执行任务…"
+    case "waiting_for_approval": return appText(zh: "需要你的权限确认", en: "Needs your permission", ja: "権限の確認が必要です")
+    case "waiting_for_input": return appText(zh: "Agent 正在等待你的回答", en: "The agent is waiting for your answer", ja: "Agent が回答を待っています")
+    case "failed": return appText(zh: "点击查看错误详情", en: "Tap to see the error", ja: "タップしてエラーを表示")
+    case "running", "starting": return appText(zh: "Agent 正在后台执行任务…", en: "The agent is working in the background…", ja: "Agent がバックグラウンドで作業中…")
     default: return project
     }
   }
@@ -311,7 +313,7 @@ struct AgentStackView: View {
     .animation(reduceMotion || isLuminanceReduced ? nil : .easeOut(duration: 0.2), value: agents.map(\\.id))
     .opacity(state.phase == "stale" ? 0.55 : 1)
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel(agents.map(\\.name).joined(separator: "、"))
+    .accessibilityLabel(agents.map(\\.name).joined(separator: appText(zh: "、", en: ", ", ja: "、")))
   }
 }
 
@@ -356,7 +358,7 @@ struct StatusIndicatorView: View {
     .fixedSize()
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(state.phaseAccessibilityLabel)
-    .accessibilityValue(state.phaseCount > 1 ? "\\(state.phaseCount) 个任务" : "")
+    .accessibilityValue(state.phaseCount > 1 ? appText(zh: "\\(state.phaseCount) 个任务", en: "\\(state.phaseCount) tasks", ja: "\\(state.phaseCount) 件のタスク") : "")
   }
 }
 
@@ -381,29 +383,11 @@ struct ActivityActionsView: View {
     if state.phase != "stale", let url = activityURL(state.deepLink),
        !(state.actions ?? []).isEmpty || state.hasMoreActions == true {
       if #available(iOS 17.0, *), !(state.actions ?? []).isEmpty {
+        // Four choices plus the task pager overflow a Lock Screen row at full padding; a tighter
+        // row keeps the buttons before falling back to the link alone.
         ViewThatFits(in: .horizontal) {
-          HStack(spacing: 8) {
-            ForEach(state.actions ?? []) { action in
-              Button(intent: LinkShellActivityActionIntent(action: action)) {
-                Text(action.label)
-                  .font(.system(size: 13, weight: .semibold))
-                  .lineLimit(1)
-                  .fixedSize()
-                  .padding(.horizontal, 14)
-                  .frame(minHeight: 36)
-                  // Only 允许 is filled, white on accentFill; the rest are quiet, 拒绝 included.
-                  .foregroundColor(Color.white.opacity(action.role == "allow" ? 1 : 0.94))
-                  .background(Capsule().fill(action.role == "allow" ? ActivityPalette.accentFill : Color.white.opacity(0.12)))
-              }
-              .buttonStyle(.plain)
-            }
-            if state.hasMoreActions == true {
-              Link(destination: url) { Image(systemName: "ellipsis").frame(width: 36, height: 36) }
-                .foregroundColor(state.phaseColor)
-                .accessibilityLabel("查看全部选项")
-            }
-          }
-          .fixedSize(horizontal: true, vertical: false)
+          actionButtons(url, spacing: 8, padding: 14)
+          actionButtons(url, spacing: 6, padding: 10)
           detailsLink(url)
         }
       } else {
@@ -412,10 +396,37 @@ struct ActivityActionsView: View {
     }
   }
 
+  @available(iOS 17.0, *)
+  private func actionButtons(_ url: URL, spacing: CGFloat, padding: CGFloat) -> some View {
+    HStack(spacing: spacing) {
+      ForEach(state.actions ?? []) { action in
+        Button(intent: LinkShellActivityActionIntent(action: action)) {
+          Text(action.label)
+            .font(.system(size: 13, weight: .semibold))
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, padding)
+            .frame(minHeight: 36)
+            // Only 允许 is filled, white on accentFill; the rest are quiet, 拒绝 included.
+            .foregroundColor(Color.white.opacity(action.role == "allow" ? 1 : 0.94))
+            .background(Capsule().fill(action.role == "allow" ? ActivityPalette.accentFill : Color.white.opacity(0.12)))
+        }
+        .buttonStyle(.plain)
+      }
+      if state.hasMoreActions == true {
+        Link(destination: url) { Image(systemName: "ellipsis").frame(width: 36, height: 36) }
+          .foregroundColor(state.phaseColor)
+          .accessibilityLabel(appText(zh: "查看全部选项", en: "All options", ja: "すべての選択肢"))
+      }
+    }
+    .fixedSize(horizontal: true, vertical: false)
+  }
+
   private func detailsLink(_ url: URL) -> some View {
     Link(destination: url) {
       HStack(spacing: 5) {
-        Text("查看全部选项")
+        // The footer row is one line tall; a wrapped label would be clipped.
+        Text(appText(zh: "查看全部选项", en: "All Options", ja: "すべての選択肢")).lineLimit(1)
         Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
       }
       .font(.system(size: 12, weight: .medium))
@@ -461,6 +472,7 @@ function configureLiveActivityProject(proj, config) {
 `);
   fs.writeFileSync(path.join(extDir, SOURCE_FILE), SWIFT_SOURCE_CONTENT);
   fs.copyFileSync(path.join(__dirname, "../modules/link-layout/ios/LiveActivityModel.swift"), path.join(extDir, modelFile));
+  fs.copyFileSync(path.join(__dirname, "../modules/link-layout/ios", LANGUAGE_FILE), path.join(extDir, LANGUAGE_FILE));
   const actionSource = fs.readFileSync(path.join(__dirname, "../modules/link-layout/ios/LiveActivityAction.swift"), "utf8")
     + "\n" + fs.readFileSync(path.join(__dirname, "live-activity/LiveActivityActionIntent.swift"), "utf8")
     + "\n" + fs.readFileSync(path.join(__dirname, "live-activity/LiveActivityBrowseIntent.swift"), "utf8");
@@ -480,6 +492,7 @@ function configureLiveActivityProject(proj, config) {
   const groupId = ensureGroup(proj, TARGET_NAME, [INFO_PLIST_FILE, entitlementsFile]);
 
   ensureSourceFile(proj, targetId, groupId, SOURCE_FILE);
+  ensureSourceFile(proj, targetId, groupId, LANGUAGE_FILE);
   const project = proj.getFirstProject().firstProject;
   project.attributes ||= {};
   project.attributes.TargetAttributes ||= {};

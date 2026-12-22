@@ -3,6 +3,7 @@ import { terminalState as wireTerminalState, type TerminalInfo } from "@linkshel
 import { useCallback, useSyncExternalStore } from "react";
 import { useConnection } from "./client";
 import { baseName } from "./format";
+import { currentLocale, localText } from "./locale-text";
 
 interface TerminalsSnapshot {
   terminals: TerminalInfo[];
@@ -60,7 +61,7 @@ function getOrCreateTerminalStore(link: HostLink): TerminalLinkStore {
         })
         .catch(() => {
           if (store.generation !== requestGen || store.listeners.size === 0) return;
-          store.snapshot = { ...store.snapshot, error: "未能同步终端，请重试。" };
+          store.snapshot = { ...store.snapshot, error: localText({ zh: "未能同步终端，请重试。", en: "Couldn't sync terminals. Try again.", ja: "ターミナルを同期できませんでした。再試行してください。" }) };
           notify(store);
         });
     },
@@ -132,7 +133,7 @@ export function useTerminals(enabled = true): { terminals: TerminalInfo[]; loade
  * `named` says the title already is the directory, so a row doesn't repeat it.
  */
 export function terminalState(terminal: TerminalInfo) {
-  const state = wireTerminalState(terminal);
+  const state = wireTerminalState(terminal, currentLocale());
   const named = !state.mono && !!terminal.cwd;
   return { ...state, title: named ? baseName(terminal.cwd) : state.title, named };
 }

@@ -96,8 +96,8 @@ export const NeedCard = memo(function NeedCard({ session, now, onPress }: { sess
 
       {inSession ? (
         // Questions are answered in the session, where there is room for them.
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={[type.footnote, { color: colors.waiting }]}>{asks ? pick({ zh: "等你回答", en: "Waiting for your answer", ja: "回答待ち" }) : pick({ zh: "等你确认", en: "Waiting for your approval", ja: "承認待ち" })}</Text>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <Text numberOfLines={1} style={[type.footnote, { flex: 1, color: colors.waiting }]}>{asks ? pick({ zh: "等你回答", en: "Waiting for your answer", ja: "回答待ち" }) : pick({ zh: "等你确认", en: "Waiting for your approval", ja: "承認待ち" })}</Text>
           <Button title={asks ? pick({ zh: "回答", en: "Answer", ja: "回答" }) : pick({ zh: "查看", en: "Review", ja: "確認" })} variant="tonal" icon={{ sf: "arrow.right", md: "arrow_forward" }} onPress={onPress ?? (() => openSession(session.id))} />
         </View>
       ) : permission ? (

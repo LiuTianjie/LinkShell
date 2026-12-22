@@ -136,6 +136,7 @@ export interface NativeNetworkPathEvent {
 }
 
 interface NativeLayoutModuleType {
+  setAppLanguage?: (locale: string | null) => Promise<void>;
   requestLandscape?: () => Promise<void>;
   clearOrientationRequest?: () => Promise<void>;
   requestAndroidLayoutMetrics?: () => Promise<LayoutMetrics | null>;
@@ -182,6 +183,23 @@ interface NativeLayoutModuleType {
 const nativeLayout = requireOptionalNativeModule<NativeLayoutModuleType>("LinkLayout");
 const NativeProbe = Platform.OS === "ios" && nativeLayout ? requireNativeView<Props>("LinkLayout") : null;
 
+// The app's chosen language, for the few replies this module writes itself. Chinese until the app
+// says otherwise, as `lib/locale-text.ts` is.
+let appLanguage: "zh" | "en" | "ja" = "zh";
+
+function moduleText(copy: { zh: string; en: string; ja: string }): string {
+  return copy[appLanguage];
+}
+
+/**
+ * Tells the native side the app's language: the Live Activity, notification buttons, speech errors
+ * and the Watch reply text follow it. `null` when the app follows the system language.
+ */
+export function setNativeAppLanguage(locale: "zh" | "en" | "ja", followsSystem: boolean): Promise<void> {
+  appLanguage = locale;
+  return nativeLayout?.setAppLanguage?.(followsSystem ? null : locale).catch(() => {}) ?? Promise.resolve();
+}
+
 /** Enter wide once; subsequent physical rotations remain available. */
 export function requestLandscape(): Promise<void> {
   return nativeLayout?.requestLandscape?.() ?? Promise.resolve();
@@ -193,7 +211,7 @@ export function clearOrientationRequest(): Promise<void> {
 }
 
 export function startNativeSpeech(localeId?: string): Promise<{ ok: boolean; reason?: string }> {
-  if (!nativeLayout?.startSpeech) return Promise.resolve({ ok: false, reason: "当前平台暂不支持原生语音识别" });
+  if (!nativeLayout?.startSpeech) return Promise.resolve({ ok: false, reason: moduleText({ zh: "当前平台暂不支持原生语音识别", en: "Speech recognition isn't available on this device", ja: "このデバイスでは音声認識を利用できません" }) });
   return nativeLayout.startSpeech(localeId ?? null);
 }
 
@@ -557,8 +575,8 @@ export async function consumeNativeWatchCommand(id: string): Promise<WatchComman
   if (parsed.success) return parsed.data;
   throw new WatchCommandRejected(
     parsed.error.issues.some((issue) => issue.code === "too_big")
-      ? "内容过长，请缩短后重试"
-      : "手表指令无法识别，请更新 iPhone 和手表上的 LinkShell",
+      ? moduleText({ zh: "内容过长，请缩短后重试", en: "Too long. Shorten it and retry", ja: "長すぎます。短くして再試行してください" })
+      : moduleText({ zh: "手表指令无法识别，请更新 iPhone 和手表上的 LinkShell", en: "Unknown Watch command. Update LinkShell on your iPhone and Watch", ja: "Watch のコマンドを認識できません。iPhone と Watch の LinkShell を更新してください" }),
   );
 }
 

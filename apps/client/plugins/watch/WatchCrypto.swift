@@ -15,7 +15,7 @@ extension Data {
   var watchBase64: String { base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") }
   init(watchBase64: String) throws {
     let value = watchBase64.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-    guard let data = Data(base64Encoded: value + String(repeating: "=", count: (4 - value.count % 4) % 4)) else { throw WatchLinkError("连接密钥格式无效") }
+    guard let data = Data(base64Encoded: value + String(repeating: "=", count: (4 - value.count % 4) % 4)) else { throw WatchLinkError(watchText(zh: "连接密钥格式无效", en: "Invalid connection key", ja: "接続キーの形式が無効です")) }
     self = data
   }
 }
@@ -28,7 +28,7 @@ struct WatchPeerIdentity: Codable, Equatable {
   func validate() throws {
     let signing = try Data(watchBase64: signKey)
     guard signing.count == 32, try Data(watchBase64: boxKey).count == 32,
-          Data(SHA256.hash(data: signing).prefix(16)).watchBase64 == id else { throw WatchLinkError("电脑身份校验失败") }
+          Data(SHA256.hash(data: signing).prefix(16)).watchBase64 == id else { throw WatchLinkError(watchText(zh: "电脑身份校验失败", en: "Couldn't verify the computer", ja: "コンピュータの本人確認に失敗しました")) }
   }
 }
 
@@ -78,10 +78,10 @@ struct WatchTunnelOpening {
     }
   }
   func accept(_ welcome: [String: Any]) throws -> WatchSecureChannel {
-    guard welcome["ch"] as? String == channel, let eph = welcome["eph"] as? String, let sig = welcome["sig"] as? String else { throw WatchLinkError("电脑握手响应无效") }
+    guard welcome["ch"] as? String == channel, let eph = welcome["eph"] as? String, let sig = welcome["sig"] as? String else { throw WatchLinkError(watchText(zh: "电脑握手响应无效", en: "Invalid handshake from the computer", ja: "コンピュータのハンドシェイク応答が無効です")) }
     let text = "linkshell-tunnel-v2:welcome:\(channel):\(machine.id):\(try identity.peer.id):\(eph)"
     let signing = try Curve25519.Signing.PublicKey(rawRepresentation: Data(watchBase64: machine.signKey))
-    guard try signing.isValidSignature(Data(watchBase64: sig), for: Data(text.utf8)) else { throw WatchLinkError("电脑签名不匹配，已拒绝连接") }
+    guard try signing.isValidSignature(Data(watchBase64: sig), for: Data(text.utf8)) else { throw WatchLinkError(watchText(zh: "电脑签名不匹配，已拒绝连接", en: "The computer's signature doesn't match. Connection refused", ja: "コンピュータの署名が一致しないため接続を拒否しました")) }
     return try derive(remoteEphemeral: eph)
   }
   func derive(remoteEphemeral: String) throws -> WatchSecureChannel {
@@ -117,19 +117,19 @@ final class WatchSecureChannel {
     return try ChaChaPoly.Nonce(data: Data(repeating: 0, count: 4) + withUnsafeBytes(of: &big) { Data($0) })
   }
   func seal(_ text: String) throws -> String {
-    guard sent < 9_007_199_254_740_991 else { throw WatchLinkError("连接已到期，请重连") }
+    guard sent < 9_007_199_254_740_991 else { throw WatchLinkError(watchText(zh: "连接已到期，请重连", en: "Connection expired. Reconnect", ja: "接続の有効期限が切れました。再接続してください")) }
     sent += 1
     let box = try ChaChaPoly.seal(Data(text.utf8), using: sendKey, nonce: nonce(sent))
     return "\(sent).\((box.ciphertext + box.tag).watchBase64)"
   }
   func open(_ text: String) throws -> String {
     let parts = text.split(separator: ".", maxSplits: 1)
-    guard parts.count == 2, let counter = UInt64(parts[0]), counter > received, counter <= 9_007_199_254_740_991 else { throw WatchLinkError("拒绝重复或乱序数据") }
+    guard parts.count == 2, let counter = UInt64(parts[0]), counter > received, counter <= 9_007_199_254_740_991 else { throw WatchLinkError(watchText(zh: "拒绝重复或乱序数据", en: "Rejected repeated or out-of-order data", ja: "重複または順序が乱れたデータを拒否しました")) }
     let data = try Data(watchBase64: String(parts[1]))
-    guard data.count >= 16 else { throw WatchLinkError("加密消息无效") }
+    guard data.count >= 16 else { throw WatchLinkError(watchText(zh: "加密消息无效", en: "Invalid encrypted message", ja: "暗号化メッセージが無効です")) }
     let box = try ChaChaPoly.SealedBox(nonce: nonce(counter), ciphertext: data.dropLast(16), tag: data.suffix(16))
     let plain = try ChaChaPoly.open(box, using: receiveKey)
-    guard let result = String(data: plain, encoding: .utf8) else { throw WatchLinkError("消息编码无效") }
+    guard let result = String(data: plain, encoding: .utf8) else { throw WatchLinkError(watchText(zh: "消息编码无效", en: "Invalid message encoding", ja: "メッセージのエンコードが無効です")) }
     received = counter
     return result
   }

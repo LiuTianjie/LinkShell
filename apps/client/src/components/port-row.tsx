@@ -2,6 +2,7 @@ import type { PortInfo } from "@linkshell/wire";
 import { router } from "expo-router";
 import { memo } from "react";
 import { baseName } from "@/lib/format";
+import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { Icon } from "./icon";
 import { ListRow, type RowPosition } from "./session-row";
@@ -12,6 +13,7 @@ export function openPreview(port: number, title?: string) {
 
 /** A server on the computer: its page title (or address), project and process. */
 export const PortRow = memo(function PortRow({ entry, position, onPress }: { entry: PortInfo; position: RowPosition; onPress?: () => void }) {
+  const { pick } = useLocale();
   const project = entry.cwd ? baseName(entry.cwd) : undefined;
   const address = `localhost:${entry.port}`;
   return (
@@ -23,7 +25,7 @@ export const PortRow = memo(function PortRow({ entry, position, onPress }: { ent
       detail={entry.process}
       position={position}
       onPress={onPress ?? (() => openPreview(entry.port, entry.title))}
-      accessibilityLabel={[entry.title ?? address, project, entry.process].filter(Boolean).join("，")}
+      accessibilityLabel={[entry.title ?? address, project, entry.process].filter(Boolean).join(pick({ zh: "，", en: ", ", ja: "、" }))}
     />
   );
 });

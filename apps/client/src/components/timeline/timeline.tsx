@@ -15,6 +15,7 @@ import { Icon } from "../icon";
 import { AgentMessage, DriverChange, ErrorCard, Notice, PermissionResult, PlanCard, Thought, TimeSeparator, TurnEnd, UserMessage } from "./items";
 import { StepsSummary, TurnWorkSummary } from "./steps";
 import { GLYPH, ToolCall } from "./tool-call";
+import { RowBoundary } from "./row-boundary";
 import { FloatingComputerUse } from "../computer-use-preview";
 import { computerUseTopInset } from "@/lib/computer-use";
 import type { TurnActivityState } from "@/lib/turn-activity";
@@ -412,12 +413,18 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       if (row.type === "work") {
         return (
           <View style={{ paddingHorizontal: 16, paddingTop: row.gap, width: "100%", maxWidth: 820, alignSelf: "center" }}>
-            <TurnWorkSummary steps={row.steps} durationMs={row.durationMs} open={row.open} onToggle={() => toggle(row.key)} />
+            <RowBoundary row={row}>
+              <TurnWorkSummary steps={row.steps} durationMs={row.durationMs} open={row.open} onToggle={() => toggle(row.key)} />
+            </RowBoundary>
           </View>
         );
       }
       if (row.type === "steps") {
-        const summary = <StepsSummary steps={row.steps} open={row.open} onToggle={() => toggle(row.key)} />;
+        const summary = (
+          <RowBoundary row={row}>
+            <StepsSummary steps={row.steps} open={row.open} onToggle={() => toggle(row.key)} />
+          </RowBoundary>
+        );
         if (row.nested) {
           return (
             <View style={{ paddingHorizontal: 16, width: "100%", maxWidth: 820, alignSelf: "center" }}>
@@ -465,6 +472,8 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
           content = <PermissionResult item={item} />;
           break;
       }
+      // One row that can't render falls back in its own cell, keeping its key and its place in the list.
+      content = <RowBoundary row={row}>{content}</RowBoundary>;
       // An opened fold's steps hang off it: indented under its glyph, along a rule, so it's clear where the run ends.
       if (row.nested) {
         return (

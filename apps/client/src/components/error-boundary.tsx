@@ -7,6 +7,7 @@ import {
   formatSanitizedCrashSummary,
   scrubTelemetryString,
 } from "@/lib/observability";
+import { localText } from "@/lib/locale-text";
 import { colors } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
 
@@ -79,14 +80,14 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       return <Fragment key={resetCount}>{this.props.children}</Fragment>;
     }
 
-    const scrubbedMessage = scrubTelemetryString(error.message || "发生未知渲染异常");
+    const scrubbedMessage = scrubTelemetryString(error.message || localText({ zh: "发生未知渲染异常", en: "Unknown rendering error", ja: "不明な描画エラー" }));
 
     return (
       <View style={styles.root} accessibilityRole="alert">
         <View style={styles.card}>
-          <Text style={styles.title}>界面遇到意外错误</Text>
+          <Text style={styles.title}>{localText({ zh: "界面遇到意外错误", en: "Something went wrong", ja: "予期しないエラーが発生しました" })}</Text>
           <Text style={styles.description}>
-            页面渲染发生异常，不会影响电脑上正在运行的任务。你可以尝试重新加载，或复制脱敏后的错误摘要用于排查。
+            {localText({ zh: "页面渲染发生异常，不会影响电脑上正在运行的任务。你可以尝试重新加载，或复制脱敏后的错误摘要用于排查。", en: "This page failed to render. Tasks running on your computer are not affected. Try reloading, or copy a redacted error summary for troubleshooting.", ja: "画面の描画でエラーが発生しました。PC で実行中のタスクには影響しません。再読み込みするか、匿名化したエラー概要をコピーして調査に使えます。" })}
           </Text>
           <ScrollView style={styles.detailBox} contentContainerStyle={styles.detailContent}>
             <Text style={styles.detailText} selectable>
@@ -97,21 +98,23 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             <Pressable
               style={styles.primaryButton}
               accessibilityRole="button"
-              accessibilityLabel="重新加载"
+              accessibilityLabel={localText({ zh: "重新加载", en: "Reload", ja: "再読み込み" })}
               onPress={this.handleReset}
             >
-              <Text style={styles.primaryButtonText}>重新加载</Text>
+              <Text style={styles.primaryButtonText}>{localText({ zh: "重新加载", en: "Reload", ja: "再読み込み" })}</Text>
             </Pressable>
             <Pressable
               style={styles.secondaryButton}
               accessibilityRole="button"
-              accessibilityLabel="复制错误摘要"
+              accessibilityLabel={localText({ zh: "复制错误摘要", en: "Copy error summary", ja: "エラー概要をコピー" })}
               onPress={() => {
                 void this.handleCopySummary();
               }}
             >
               <Text style={styles.secondaryButtonText}>
-                {copied ? "已复制脱敏摘要" : "复制错误摘要"}
+                {copied
+                  ? localText({ zh: "已复制脱敏摘要", en: "Summary copied", ja: "概要をコピーしました" })
+                  : localText({ zh: "复制错误摘要", en: "Copy error summary", ja: "エラー概要をコピー" })}
               </Text>
             </Pressable>
           </View>

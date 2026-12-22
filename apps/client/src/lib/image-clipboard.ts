@@ -5,6 +5,7 @@ import { Directory, File, Paths } from "expo-file-system";
 import { Asset, requestPermissionsAsync } from "expo-media-library";
 import * as Sharing from "expo-sharing";
 import { imageMimeType, sniffImageType } from "./image-type";
+import { localText } from "./locale-text";
 
 const MAX_REMOTE_IMAGE_BYTES = 25 * 1024 * 1024;
 
@@ -52,7 +53,7 @@ export async function resolveImagePayload(
   fallbackMimeType?: string,
 ): Promise<ImagePayload> {
   const trimmed = uri.trim();
-  if (!trimmed) throw new Error("图片尚未加载完成");
+  if (!trimmed) throw new Error(localText({ zh: "图片尚未加载完成", en: "The image hasn't finished loading", ja: "画像の読み込みが完了していません" }));
 
   const parsedData = parseDataImageUri(trimmed);
   if (parsedData) {
@@ -65,21 +66,21 @@ export async function resolveImagePayload(
 
   if (trimmed.startsWith("file://")) {
     const base64 = (await new File(trimmed).base64()).replace(/\s+/g, "");
-    if (!base64) throw new Error("无法读取本地图片");
+    if (!base64) throw new Error(localText({ zh: "无法读取本地图片", en: "Couldn't read the local image", ja: "ローカル画像を読み込めません" }));
     return { base64, mimeType: imageMimeType(base64, fallbackMimeType) };
   }
 
   if (/^https?:\/\//i.test(trimmed)) {
     const response = await fetch(trimmed);
-    if (!response.ok) throw new Error(`下载图片失败（HTTP ${response.status}）`);
+    if (!response.ok) throw new Error(localText({ zh: `下载图片失败（HTTP ${response.status}）`, en: `Image download failed (HTTP ${response.status})`, ja: `画像のダウンロードに失敗しました（HTTP ${response.status}）` }));
     const contentLength = Number(response.headers.get("content-length") ?? 0);
     if (Number.isFinite(contentLength) && contentLength > MAX_REMOTE_IMAGE_BYTES) {
-      throw new Error("图片超过 25 MB，无法直接复制");
+      throw new Error(localText({ zh: "图片超过 25 MB，无法直接复制", en: "The image is over 25 MB and can't be copied", ja: "画像が 25 MB を超えているためコピーできません" }));
     }
     const buffer = await response.arrayBuffer();
-    if (buffer.byteLength === 0) throw new Error("图片内容为空");
+    if (buffer.byteLength === 0) throw new Error(localText({ zh: "图片内容为空", en: "The image is empty", ja: "画像が空です" }));
     if (buffer.byteLength > MAX_REMOTE_IMAGE_BYTES) {
-      throw new Error("图片超过 25 MB，无法直接复制");
+      throw new Error(localText({ zh: "图片超过 25 MB，无法直接复制", en: "The image is over 25 MB and can't be copied", ja: "画像が 25 MB を超えているためコピーできません" }));
     }
     const base64 = Buffer.from(buffer).toString("base64");
     const headerMime = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
@@ -87,14 +88,14 @@ export async function resolveImagePayload(
     return { base64, mimeType };
   }
 
-  throw new Error("当前图片来源暂不支持复制");
+  throw new Error(localText({ zh: "当前图片来源暂不支持复制", en: "Images from this source can't be copied yet", ja: "この画像ソースはまだコピーに対応していません" }));
 }
 
 /** Copies a loaded session image URI onto the iOS / Android system clipboard. */
 export async function copyImageUriToClipboard(uri: string, mimeType?: string): Promise<void> {
   const payload = await resolveImagePayload(uri, mimeType);
   if (payload.mimeType === "image/svg+xml") {
-    throw new Error("暂不支持直接复制 SVG 图片，请保存或分享");
+    throw new Error(localText({ zh: "暂不支持直接复制 SVG 图片，请保存或分享", en: "SVG images can't be copied yet. Save or share it instead.", ja: "SVG 画像はまだコピーできません。保存または共有してください" }));
   }
   await Clipboard.setImageAsync(payload.base64);
 }
@@ -126,11 +127,11 @@ async function withTempImageFile<T>(
 export async function saveImageUriToPhotos(uri: string, mimeType?: string): Promise<void> {
   const permission = await requestPermissionsAsync(true, []);
   if (!permission.granted) {
-    throw new Error("未获得保存到相册的权限，请在系统设置中允许。");
+    throw new Error(localText({ zh: "未获得保存到相册的权限，请在系统设置中允许。", en: "No permission to save to Photos. Allow it in Settings.", ja: "写真への保存が許可されていません。設定で許可してください。" }));
   }
   await withTempImageFile(uri, mimeType, async (file) => {
     await Asset.create(file.uri).catch(() => {
-      throw new Error("无法保存到相册，此图片格式可能不受系统相册支持。");
+      throw new Error(localText({ zh: "无法保存到相册，此图片格式可能不受系统相册支持。", en: "Couldn't save to Photos. Photos may not support this image format.", ja: "写真に保存できませんでした。この画像形式は写真アプリで未対応の可能性があります。" }));
     });
   });
 }
@@ -138,12 +139,12 @@ export async function saveImageUriToPhotos(uri: string, mimeType?: string): Prom
 /** Opens the native share sheet for a loaded session image URI. */
 export async function shareImageUri(uri: string, mimeType?: string): Promise<void> {
   if (!(await Sharing.isAvailableAsync())) {
-    throw new Error("这台设备暂不支持系统分享菜单。");
+    throw new Error(localText({ zh: "这台设备暂不支持系统分享菜单。", en: "This device doesn't support the share sheet.", ja: "この端末は共有メニューに対応していません。" }));
   }
   await withTempImageFile(uri, mimeType, async (file, resolvedMimeType) => {
     await Sharing.shareAsync(file.uri, {
       mimeType: resolvedMimeType,
-      dialogTitle: "分享图片",
+      dialogTitle: localText({ zh: "分享图片", en: "Share Image", ja: "画像を共有" }),
     });
   });
 }

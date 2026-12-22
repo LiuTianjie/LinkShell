@@ -1,4 +1,5 @@
 import type { AgentInfo, AgentTier } from "@linkshell/wire";
+import { localText } from "@/lib/locale-text";
 
 export interface AgentLook {
   name: string;
@@ -175,25 +176,26 @@ export function agentCapabilityTags(agent: Pick<AgentInfo, "capabilities">, loca
   return tags;
 }
 
+// Getters, so `tierCopy[tier].label` reads in the current language wherever it is used.
 export const tierCopy: Record<AgentTier, { label: string; line: string; detail: string }> = {
   multi_client: {
-    label: "多端同步",
-    line: "电脑和手机同时在线",
-    detail: "电脑终端和手机是同一个会话的两个客户端，逐字同步。任何一端都能输入、打断和审批，谁先操作谁生效。",
+    get label() { return localText({ zh: "多端同步", en: "Multi-device", ja: "マルチ端末" }); },
+    get line() { return localText({ zh: "电脑和手机同时在线", en: "Computer and phone at once", ja: "PC とスマホで同時に操作" }); },
+    get detail() { return localText({ zh: "电脑终端和手机是同一个会话的两个客户端，逐字同步。任何一端都能输入、打断和审批，谁先操作谁生效。", en: "The computer's terminal and the phone are two clients of one session, synced as you type. Either side can type, interrupt and approve; whichever acts first wins.", ja: "PC のターミナルとスマホは同じセッションの 2 つのクライアントで、入力ごとに同期します。どちらからでも入力・中断・承認でき、先に操作した側が有効になります。" }); },
   },
   handoff: {
-    label: "接力",
-    line: "电脑优先，手机接管",
-    detail: "在电脑前用 Agent 自己的终端；手机点「接管」后按同一会话继续，回到电脑按任意键即可收回。",
+    get label() { return localText({ zh: "接力", en: "Handoff", ja: "引き継ぎ" }); },
+    get line() { return localText({ zh: "电脑优先，手机接管", en: "Computer first, phone takes over", ja: "PC 優先、スマホで引き継ぎ" }); },
+    get detail() { return localText({ zh: "在电脑前用 Agent 自己的终端；手机点「接管」后按同一会话继续，回到电脑按任意键即可收回。", en: "At the computer, use the agent's own terminal. Tap “Take over” on the phone to continue the same session; press any key at the computer to take it back.", ja: "PC ではエージェント自身のターミナルを使います。スマホで「引き継ぐ」をタップすると同じセッションを続けられ、PC で任意のキーを押すと戻せます。" }); },
   },
   remote: {
-    label: "远程",
-    line: "手机完整控制",
-    detail: "手机上可以完整对话、审批和打断；电脑上没有 Agent 原生终端，只能在 LinkShell 里查看。",
+    get label() { return localText({ zh: "远程", en: "Remote", ja: "リモート" }); },
+    get line() { return localText({ zh: "手机完整控制", en: "Full control from the phone", ja: "スマホで完全に操作" }); },
+    get detail() { return localText({ zh: "手机上可以完整对话、审批和打断；电脑上没有 Agent 原生终端，只能在 LinkShell 里查看。", en: "Chat, approve and interrupt fully from the phone. The computer has no native agent terminal; view the session in LinkShell.", ja: "スマホで会話・承認・中断をすべて行えます。PC 側にエージェントのネイティブターミナルはなく、LinkShell でのみ表示できます。" }); },
   },
   terminal: {
-    label: "终端",
-    line: "只有终端",
-    detail: "没有结构化对话，只能查看终端并输入。适用于任何命令行工具。",
+    get label() { return localText({ zh: "终端", en: "Terminal", ja: "ターミナル" }); },
+    get line() { return localText({ zh: "只有终端", en: "Terminal only", ja: "ターミナルのみ" }); },
+    get detail() { return localText({ zh: "没有结构化对话，只能查看终端并输入。适用于任何命令行工具。", en: "No structured conversation: view the terminal and type. Works with any command-line tool.", ja: "構造化された会話はなく、ターミナルの表示と入力のみです。どのコマンドラインツールでも使えます。" }); },
   },
 };

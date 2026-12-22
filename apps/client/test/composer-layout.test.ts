@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { keyboardOverlap, composerCardsHeight, composerCardsKeyboardOffset, composerViewport } from "../src/lib/composer-layout";
+import {
+  AT_END_ENTER,
+  AT_END_LEAVE,
+  JUMP_TO_LATEST_HEIGHT,
+  keyboardOverlap,
+  composerCardsHeight,
+  composerCardsKeyboardOffset,
+  composerViewport,
+  nextAtEnd,
+} from "../src/lib/composer-layout";
 
 describe("bounded sticky composer", () => {
   it("reserves the keyboard exactly once, including the sticky bottom offset", () => {
@@ -85,6 +94,31 @@ describe("bounded sticky composer", () => {
     const focusedInputBottom = keyboardTop - composerCardsKeyboardOffset(62);
     expect(focusedInputBottom).toBe(cardsBottom - 12);
     expect(focusedInputBottom).toBeLessThan(cardsBottom);
+  });
+});
+
+describe("jump-to-latest button", () => {
+  it("has a gap between showing and hiding, so a slow drag on the boundary does not flicker", () => {
+    // At the end: stays there until 200pt back, not just past 120.
+    expect(nextAtEnd(true, 150, false)).toBe(true);
+    expect(nextAtEnd(true, AT_END_LEAVE + 1, false)).toBe(false);
+    // Away from the end: has to come within 120 to count as back.
+    expect(nextAtEnd(false, 150, false)).toBe(false);
+    expect(nextAtEnd(false, AT_END_ENTER - 1, false)).toBe(true);
+    expect(nextAtEnd(false, 5000, true)).toBe(true);
+  });
+
+  it("does not change the composer's budget when the button appears", () => {
+    // session-screen reserves JUMP_TO_LATEST_HEIGHT whether or not the button shows,
+    // so toggling it cannot resize the composer and move the list's end.
+    const reserved = composerViewport(669, 216, 34, JUMP_TO_LATEST_HEIGHT);
+    let atEnd = true;
+    const distances = [118, 121, 119, 122, 120, 150, 199];
+    for (const distance of distances) {
+      atEnd = nextAtEnd(atEnd, distance, false);
+      expect(atEnd).toBe(true);
+      expect(composerViewport(669, 216, 34, JUMP_TO_LATEST_HEIGHT)).toEqual(reserved);
+    }
   });
 });
 

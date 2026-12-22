@@ -1,5 +1,6 @@
 import { createContext, use, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ComponentProps, type ReactNode } from "react";
-import { describeActionError } from "@/lib/locale";
+import { describeActionError, mt } from "@/lib/locale";
+import { localText, pickLocaleText, type Locale } from "@/lib/locale-text";
 import { Alert, AppState, Dimensions, Linking, PermissionsAndroid, Platform, View, type AppStateStatus, type LayoutChangeEvent } from "react-native";
 import Animated from "react-native-reanimated";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
@@ -145,6 +146,16 @@ interface ScreenSessionContextValue {
 const SCREEN_TAKEN = "屏幕画面被另一台设备接手了";
 /** The host's words when it ends a relayed picture no one used for minutes (screen-viewer.ts SCREEN_IDLE). */
 export const SCREEN_IDLE = "长时间没有操作，画面已断开";
+
+/**
+ * The failure in the app's language. The two host messages stay in the host's words in state,
+ * because the session logic and the screen compare against them; only what is shown is translated.
+ */
+export function screenFailureText(failure: string, locale: Locale): string {
+  if (failure === SCREEN_TAKEN) return pickLocaleText(locale, { zh: SCREEN_TAKEN, en: "Another device took over the screen", ja: "別のデバイスが画面を引き継ぎました" });
+  if (failure === SCREEN_IDLE) return pickLocaleText(locale, { zh: SCREEN_IDLE, en: "Disconnected after a long time without use", ja: "長時間操作がなかったため切断しました" });
+  return failure;
+}
 
 /**
  * Transient `inactive` states (Notification Center, Control Center, App Switcher peek, Face ID)
@@ -450,11 +461,11 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
 
   const promptMicPermissionSettings = useCallback(() => {
     Alert.alert(
-      "需要麦克风权限",
-      "请在系统设置中允许 LinkShell 使用麦克风，才能将手机麦克风直通到电脑。",
+      localText({ zh: "需要麦克风权限", en: "Microphone Access Needed", ja: "マイクへのアクセスが必要です" }),
+      localText({ zh: "请在系统设置中允许 LinkShell 使用麦克风，才能将手机麦克风直通到电脑。", en: "Allow LinkShell to use the microphone in Settings to pass your phone's microphone through to the computer.", ja: "スマートフォンのマイクをコンピュータに渡すには、設定で LinkShell にマイクの使用を許可してください。" }),
       [
-        { text: "取消", style: "cancel" },
-        { text: "去设置", onPress: () => { void Linking.openSettings().catch(() => {}); } },
+        { text: mt("common.cancel"), style: "cancel" },
+        { text: localText({ zh: "去设置", en: "Settings", ja: "設定を開く" }), onPress: () => { void Linking.openSettings().catch(() => {}); } },
       ],
     );
   }, []);
@@ -463,19 +474,19 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     if (micStatusRef.current?.installing) {
       micAutoEnableAfterInstallRef.current = true;
       Alert.alert(
-        "正在安装虚拟麦克风驱动",
-        "请在电脑上输入密码完成授权，安装完成后会自动开启麦克风。",
-        [{ text: "知道了" }],
+        localText({ zh: "正在安装虚拟麦克风驱动", en: "Installing the Virtual Microphone Driver", ja: "仮想マイクドライバをインストール中" }),
+        localText({ zh: "请在电脑上输入密码完成授权，安装完成后会自动开启麦克风。", en: "Enter your password on the computer to authorize it. The microphone turns on when the install finishes.", ja: "コンピュータでパスワードを入力して許可してください。インストールが終わるとマイクが自動でオンになります。" }),
+        [{ text: localText({ zh: "知道了", en: "OK", ja: "OK" }) }],
       );
       return;
     }
     Alert.alert(
-      "需要安装虚拟麦克风驱动",
-      "首次开启远程麦克风需要在电脑上安装 LinkShell Microphone 驱动，只需授权一次。",
+      localText({ zh: "需要安装虚拟麦克风驱动", en: "Virtual Microphone Driver Needed", ja: "仮想マイクドライバが必要です" }),
+      localText({ zh: "首次开启远程麦克风需要在电脑上安装 LinkShell Microphone 驱动，只需授权一次。", en: "The first time you turn on the remote microphone, the LinkShell Microphone driver is installed on the computer. You authorize it once.", ja: "リモートマイクを初めて使うときは、コンピュータに LinkShell Microphone ドライバをインストールします。許可は一度だけです。" }),
       [
-        { text: "取消", style: "cancel" },
+        { text: mt("common.cancel"), style: "cancel" },
         {
-          text: "在电脑安装",
+          text: localText({ zh: "在电脑安装", en: "Install", ja: "PC にインストール" }),
           onPress: () => {
             micAutoEnableAfterInstallRef.current = true;
             installMic();
@@ -701,7 +712,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       }
       const nextGen = lease.getSnapshot().generation;
       setStageState((previous) => resetScreenConnectState(previous, nextGen));
-      setFailure(wasActive ? (message.reason === "taken" ? SCREEN_TAKEN : message.reason === "idle" ? SCREEN_IDLE : "屏幕连接已断开，请重新连接") : null);
+      setFailure(wasActive ? (message.reason === "taken" ? SCREEN_TAKEN : message.reason === "idle" ? SCREEN_IDLE : localText({ zh: "屏幕连接已断开，请重新连接", en: "The screen disconnected. Reconnect to continue.", ja: "画面の接続が切れました。再接続してください" })) : null);
       return;
     }
     if (message.type === "screenSession" && !lease.getSnapshot().active) {
@@ -938,9 +949,11 @@ function PersistentScreenSurface({ viewer, active, audio, mic, micAutoSwitch, mi
     originWhitelist={["http://127.0.0.1*"]}
     onMessage={(event) => onMessage(viewer, event)}
     onLoadEnd={() => onLoaded(viewer)}
-    onError={() => onUnavailable(viewer, "屏幕页面加载失败，请重试")}
+    onError={() => onUnavailable(viewer, localText({ zh: "屏幕页面加载失败，请重试", en: "The screen page didn't load. Try again.", ja: "画面ページを読み込めませんでした。再試行してください" }))}
     // A stale token answers 403: without this the page stays blank behind the loading cover.
-    onHttpError={({ nativeEvent }) => onUnavailable(viewer, nativeEvent.statusCode === 403 ? "屏幕连接已过期，请重新连接" : "屏幕页面加载失败，请重试")}
+    onHttpError={({ nativeEvent }) => onUnavailable(viewer, nativeEvent.statusCode === 403
+      ? localText({ zh: "屏幕连接已过期，请重新连接", en: "The screen connection expired. Reconnect to continue.", ja: "画面の接続の有効期限が切れました。再接続してください" })
+      : localText({ zh: "屏幕页面加载失败，请重试", en: "The screen page didn't load. Try again.", ja: "画面ページを読み込めませんでした。再試行してください" }))}
     onContentProcessDidTerminate={() => onUnavailable(viewer)}
     injectedJavaScriptBeforeContentLoaded={viewer.bootstrap}
     bounces={false}

@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { it, expect } from "vitest";
 
+// The harness asserts the Watch's Chinese words; the Mac running it may prefer another language.
+const CHINESE = ["-AppleLanguages", "(zh-Hans)"];
+
 it.skipIf(process.platform !== "darwin")("native host projection decodes into Watch UI models and excludes complex approvals", () => {
   const dir = mkdtempSync(join(tmpdir(), "linkshell-watch-projection-"));
   const swift = resolve(import.meta.dirname, "../plugins/watch");
@@ -50,7 +53,7 @@ precondition(older.isStale())
 print("projection passed")
 `);
     const binary = join(dir, "projection");
-    execFileSync("xcrun", ["swiftc", join(swift, "WatchCrypto.swift"), join(swift, "WatchRelay.swift"), join(swift, "WatchSnapshotBuilder.swift"), join(dir, "Models.swift"), join(dir, "main.swift"), "-o", binary], { stdio: "pipe" });
-    expect(execFileSync(binary, { encoding: "utf8" })).toContain("projection passed");
+    execFileSync("xcrun", ["swiftc", join(swift, "WatchLanguage.swift"), join(swift, "WatchCrypto.swift"), join(swift, "WatchRelay.swift"), join(swift, "WatchSnapshotBuilder.swift"), join(dir, "Models.swift"), join(dir, "main.swift"), "-o", binary], { stdio: "pipe" });
+    expect(execFileSync(binary, CHINESE, { encoding: "utf8" })).toContain("projection passed");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 30_000);

@@ -7,6 +7,7 @@ import { relayFor, type Computer } from "./computers";
 import { deviceIdentity } from "./identity";
 import { createSocket } from "./socket";
 import { useAccount } from "./account";
+import { localText } from "./locale-text";
 
 export interface ProjectOverview {
   projects: ProjectSummary[];
@@ -34,11 +35,11 @@ export function useProjectOverview(computer: Computer, enabled: boolean): Projec
       if (close || disposed || AppState.currentState === "background") return;
       // Account discovery may still be finishing sign-out while its old rows are removed.
       if (computer.kind === "relay" && computer.machine.via === "account" && !accountId) {
-        update(() => ({ ...emptyOverview(), error: "登录对应账号后可查看这台电脑的项目" }));
+        update(() => ({ ...emptyOverview(), error: localText({ zh: "登录对应账号后可查看这台电脑的项目", en: "Sign in to its account to see this computer's projects", ja: "対応するアカウントでサインインすると、このコンピュータのプロジェクトを表示できます" }) }));
         return;
       }
       if (computer.kind === "relay" && !computer.machine.online) {
-        update(() => ({ ...emptyOverview(), error: "电脑离线，连接后可查看项目" }));
+        update(() => ({ ...emptyOverview(), error: localText({ zh: "电脑离线，连接后可查看项目", en: "Computer offline. Connect to see projects.", ja: "コンピュータがオフラインです。接続するとプロジェクトを表示できます" }) }));
         return;
       }
       const link = computer.kind === "direct"
@@ -77,8 +78,10 @@ export function useProjectOverview(computer: Computer, enabled: boolean): Projec
       const removeOnline = link.onOnline(() => void refresh());
       const removeStatus = link.onStatus((status) => {
         if (stopped) return;
-        if (status === "locked") update(() => ({ ...emptyOverview(), error: "请先输入这台电脑的访问密码" }));
-        else if (status === "reconnecting") update((current) => ({ ...current, error: current.loaded ? "连接已中断，正在恢复；以下为上次读取的项目" : "正在重新连接电脑…" }));
+        if (status === "locked") update(() => ({ ...emptyOverview(), error: localText({ zh: "请先输入这台电脑的访问密码", en: "Enter this computer's access password first", ja: "先にこのコンピュータのアクセスパスワードを入力してください" }) }));
+        else if (status === "reconnecting") update((current) => ({ ...current, error: current.loaded
+          ? localText({ zh: "连接已中断，正在恢复；以下为上次读取的项目", en: "Connection lost, reconnecting. Showing projects from the last load.", ja: "接続が切れたため再接続中です。前回読み込んだプロジェクトを表示しています" })
+          : localText({ zh: "正在重新连接电脑…", en: "Reconnecting to the computer…", ja: "コンピュータに再接続中…" }) }));
       });
       const removeSummary = link.onSummary((summary) => {
         if (stopped) return;
