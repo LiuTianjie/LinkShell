@@ -10,7 +10,9 @@ function toggleConnectionPanel() {
   if (!wasOpen) {
     statusWas = null;
     status();
-    statusTimer = setInterval(status, 1500);
+    // One reader at a time, and none for a page nobody sees (closeMenu stops it).
+    clearInterval(statusTimer);
+    statusTimer = setInterval(() => { if (!document.hidden) status(); }, 1500);
   }
   layout();
   syncHardwareKeys(false);
@@ -158,20 +160,21 @@ $("composekey").innerHTML = ICON.compose;
 // Keys for the computer that a phone's keyboard has not got, one tap each, by what they are for: name, key,
 // modifiers, and how the sheet takes the tap. "again": it stays, for another (the rest close it: what comes
 // next is on the picture). "sure": asked twice, being a slip of the finger away from losing work.
+// Names are keys of LANGS: the sheet is drawn again in the page's language when it changes.
 const QUICK = windowsHost ? [
-  ["常用", [["复制", "c", "ctrl"], ["粘贴", "v", "ctrl"], ["剪切", "x", "ctrl"], ["全选", "a", "ctrl"], ["撤销", "z", "ctrl", "again"], ["重做", "y", "ctrl", "again"], ["保存", "s", "ctrl"], ["查找", "f", "ctrl"]]],
-  ["窗口与应用", [["切换应用", "tab", "alt", "again"], ["新标签", "t", "ctrl"], ["关闭标签", "w", "ctrl"], ["关闭窗口", "f4", "alt", "sure"], ["显示桌面", "d", "cmd"]]],
-  ["系统", [["切换输入法", "space", "cmd", "again"], ["截图工具", "s", "shift cmd"], ["任务管理器", "escape", "ctrl shift"], ["锁定屏幕", "l", "cmd", "sure"]]],
+  ["qCommon", [["qCopy", "c", "ctrl"], ["qPaste", "v", "ctrl"], ["qCut", "x", "ctrl"], ["qSelectAll", "a", "ctrl"], ["qUndo", "z", "ctrl", "again"], ["qRedo", "y", "ctrl", "again"], ["qSave", "s", "ctrl"], ["qFind", "f", "ctrl"]]],
+  ["qWindows", [["qSwitchApp", "tab", "alt", "again"], ["qNewTab", "t", "ctrl"], ["qCloseTab", "w", "ctrl"], ["qCloseWindow", "f4", "alt", "sure"], ["qShowDesktop", "d", "cmd"]]],
+  ["qSystem", [["qInputSource", "space", "cmd", "again"], ["qSnipping", "s", "shift cmd"], ["qTaskManager", "escape", "ctrl shift"], ["qLock", "l", "cmd", "sure"]]],
 ] : [
-  ["常用", [["复制", "c", "cmd"], ["粘贴", "v", "cmd"], ["剪切", "x", "cmd"], ["全选", "a", "cmd"], ["撤销", "z", "cmd", "again"], ["重做", "z", "shift cmd", "again"],
-    ["保存", "s", "cmd"], ["查找", "f", "cmd"]]],
-  ["窗口与应用", [["切换应用", "tab", "cmd", "again"], ["同应用窗口", "\x60", "cmd", "again"], ["新标签", "t", "cmd"], ["关闭窗口", "w", "cmd"], ["最小化", "m", "cmd"],
-    ["全屏", "f", "ctrl cmd"], ["退出应用", "q", "cmd", "sure"]]],
-  ["系统", [["聚焦搜索", "space", "cmd"], ["调度中心", "up", "ctrl"], ["应用窗口", "down", "ctrl"], ["左边桌面", "left", "ctrl", "again"], ["右边桌面", "right", "ctrl", "again"],
-    ["切换输入法", "space", "ctrl", "again"], ["截图", "4", "shift cmd"], ["截图工具", "5", "shift cmd"], ["强制退出", "escape", "alt cmd", "sure"], ["锁定屏幕", "q", "ctrl cmd", "sure"]]],
+  ["qCommon", [["qCopy", "c", "cmd"], ["qPaste", "v", "cmd"], ["qCut", "x", "cmd"], ["qSelectAll", "a", "cmd"], ["qUndo", "z", "cmd", "again"], ["qRedo", "z", "shift cmd", "again"],
+    ["qSave", "s", "cmd"], ["qFind", "f", "cmd"]]],
+  ["qWindows", [["qSwitchApp", "tab", "cmd", "again"], ["qAppWindows", "\x60", "cmd", "again"], ["qNewTab", "t", "cmd"], ["qCloseWindow", "w", "cmd"], ["qMinimize", "m", "cmd"],
+    ["qFullScreen", "f", "ctrl cmd"], ["qQuitApp", "q", "cmd", "sure"]]],
+  ["qSystem", [["qSpotlight", "space", "cmd"], ["qMission", "up", "ctrl"], ["qAppExpose", "down", "ctrl"], ["qDesktopLeft", "left", "ctrl", "again"], ["qDesktopRight", "right", "ctrl", "again"],
+    ["qInputSource", "space", "ctrl", "again"], ["qScreenshot", "4", "shift cmd"], ["qSnipping", "5", "shift cmd"], ["qForceQuit", "escape", "alt cmd", "sure"], ["qLock", "q", "ctrl cmd", "sure"]]],
 ];
 const F_KEYS = Array.from({ length: 12 }, (_, n) => "f" + (n + 1));
-const PLAIN_KEYS = { home: "Home", end: "End", pageup: "PgUp", pagedown: "PgDn", delete: "⌦", escape: "Esc", tab: "Tab", return: "回车" };
+const PLAIN_KEYS = { home: "Home", end: "End", pageup: "PgUp", pagedown: "PgDn", delete: "⌦", escape: "Esc", tab: "Tab", return: null };
 const SHORTCUTS_KEPT = "linkshell.screen.shortcuts";
 
 // The user's own. The app keeps them (a page's own storage goes with its address, and this page's changes
@@ -204,7 +207,7 @@ function fire(item, element) {
     armed = element;
     element.dataset.name = item.name;
     element.classList.add("sure");
-    element.firstChild.textContent = "再点一次";
+    element.firstChild.textContent = L().tapAgain;
     disarming = setTimeout(disarm, 3000);
     return;
   }
@@ -222,9 +225,11 @@ function tile(name, k, m, how, action) {
   const item = { name, k, m: modsOf(m), how }, element = document.createElement("div"), label = document.createElement("b"), sign = document.createElement("span");
   element.className = "tile";
   label.textContent = name;
-  sign.textContent = comboSign(k, item.m);
+  const combo = comboSign(k, item.m);
+  // "Ctrl+Shift+Esc" may wrap after a "+", never inside a key's name.
+  sign.textContent = combo.split("+").join("+\u200B");
   element.append(label);
-  if (sign.textContent !== name) element.append(sign);
+  if (combo !== name) element.append(sign);
   pressable(element, () => (action ? action(element) : fire(item, element)));
   return element;
 }
@@ -240,10 +245,18 @@ function group(into, title, tiles, six) {
   return head;
 }
 
-for (const [title, items] of QUICK) group(actions, title, items.map(([name, k, m, how]) => tile(name, k, m.split(" "), how)));
-group(actions, "按键", F_KEYS.map((k) => tile(k.toUpperCase(), k, [], "again")), true);
-group(actions, "", Object.keys(PLAIN_KEYS).map((k) => tile(PLAIN_KEYS[k], k, [], "again")));
-const own = actions.appendChild(document.createElement("div"));
+let own = null;
+function drawActions() {
+  const copy = L();
+  disarm();
+  actions.textContent = "";
+  for (const [title, items] of QUICK) group(actions, copy[title], items.map(([name, k, m, how]) => tile(copy[name], k, m.split(" "), how)));
+  group(actions, copy.qKeys, F_KEYS.map((k) => tile(k.toUpperCase(), k, [], "again")), true);
+  group(actions, "", Object.keys(PLAIN_KEYS).map((k) => tile(PLAIN_KEYS[k] || copy.qReturn, k, [], "again")));
+  own = actions.appendChild(document.createElement("div"));
+  drawMine();
+}
+drawActions();
 
 function drawMine() {
   own.textContent = "";
@@ -253,24 +266,37 @@ function drawMine() {
     made.classList.toggle("loose", loosening);
     return made;
   });
+  const copy = L();
   const add = document.createElement("div");
   add.className = "tile add";
-  add.append(Object.assign(document.createElement("b"), { textContent: "＋ 添加" }));
-  pressable(add, () => (mine.length < 24 ? showMaker(true) : hint("最多 24 个：先删掉用不到的", 2500)));
-  const head = group(own, "我的", [...tiles, add]);
+  add.append(Object.assign(document.createElement("b"), { textContent: copy.addShortcut }));
+  pressable(add, () => (mine.length < 24 ? showMaker(true) : hint(L().shortcutsFull, 2500)));
+  const head = group(own, copy.qMine, [...tiles, add]);
   if (!mine.length) return;
-  const turn = head.appendChild(Object.assign(document.createElement("i"), { textContent: loosening ? "完成" : "删除" }));
+  const turn = head.appendChild(Object.assign(document.createElement("i"), { textContent: loosening ? copy.done : copy.remove }));
   pressable(turn, () => { loosening = !loosening; drawMine(); });
 }
 
 // A shortcut of the user's own making: the modifiers, one key of those the computer knows by name, a name.
 const making = new Set(), makerKey = $("makerkey");
-const KEY_NAMES = { return: "回车 ↩\uFE0E", tab: "Tab", space: "空格", backspace: "删除 ⌫", delete: "向后删除 ⌦", escape: "Esc", left: "← 左", right: "→ 右", up: "↑ 上", down: "↓ 下",
-  home: "Home", end: "End", pageup: "Page Up", pagedown: "Page Down" };
-for (const [title, list] of [["字母", [..."abcdefghijklmnopqrstuvwxyz"]], ["数字", [..."1234567890"]], ["符号", [..."-=[]\\;',./\x60"]], ["功能键", F_KEYS], ["其他", Object.keys(KEY_NAMES)]]) {
-  const set = makerKey.appendChild(Object.assign(document.createElement("optgroup"), { label: title }));
-  for (const k of list) set.append(Object.assign(document.createElement("option"), { value: k, textContent: KEY_NAMES[k] || k.toUpperCase() }));
+// Each a word of LANGS (or none) and a sign.
+const KEY_NAMES = { return: ["keyReturn", "↩\uFE0E"], tab: [null, "Tab"], space: ["keySpace", ""], backspace: ["keyBackspace", "⌫"], delete: ["keyDelete", "⌦"], escape: [null, "Esc"],
+  left: ["keyLeft", "←"], right: ["keyRight", "→"], up: ["keyUp", "↑"], down: ["keyDown", "↓"], home: [null, "Home"], end: [null, "End"], pageup: [null, "Page Up"], pagedown: [null, "Page Down"] };
+const keyName = (k, copy) => {
+  const [word, sign] = KEY_NAMES[k];
+  if (!word) return sign;
+  return /^[←→↑↓]$/.test(sign) ? sign + " " + copy[word] : sign ? copy[word] + " " + sign : copy[word];
+};
+function drawMakerKeys() {
+  const copy = L(), kept = makerKey.value;
+  makerKey.textContent = "";
+  for (const [title, list] of [["kgLetters", [..."abcdefghijklmnopqrstuvwxyz"]], ["kgDigits", [..."1234567890"]], ["kgSymbols", [..."-=[]\\;',./\x60"]], ["kgFunction", F_KEYS], ["kgOther", Object.keys(KEY_NAMES)]]) {
+    const set = makerKey.appendChild(Object.assign(document.createElement("optgroup"), { label: copy[title] }));
+    for (const k of list) set.append(Object.assign(document.createElement("option"), { value: k, textContent: KEY_NAMES[k] ? keyName(k, copy) : k.toUpperCase() }));
+  }
+  if (kept) makerKey.value = kept;
 }
+drawMakerKeys();
 function drawMaker() {
   for (const one of $("makermods").children) one.classList.toggle("on", making.has(one.dataset.mod));
   $("makersign").textContent = comboSign(makerKey.value, [...making]);
@@ -347,7 +373,7 @@ tappable($("sheetclose"), () => closeSheet(false));
 let writing = false;
 words.addEventListener("compositionstart", () => { writing = true; });
 words.addEventListener("compositionend", () => { writing = false; });
-const unfinished = () => writing && (hint("先在键盘上选好字，再发送", 2500), true);
+const unfinished = () => writing && (hint(L().pickFirstSend, 2500), true);
 
 function grow() {
   // What to write there, said by the page: a phone's browser has been seen to draw a text box's own
@@ -504,8 +530,13 @@ function applyLang(force) {
     tile.classList.toggle("on", on);
     tile.setAttribute("aria-pressed", String(on));
   }
-  if (!force && lang === "zh") return;
+  // The page was drawn in its body's language: only another needs the words put in again.
+  if (!force && lang === (initialBodyLang || "zh")) return;
   document.title = copy.title;
+  loading.relabel();
+  drawActions();
+  drawMakerKeys();
+  drawMaker();
   const modeCopy = {
     view: [copy.viewTitle, copy.viewDesc, copy.viewAria],
     trackpad: [copy.trackpadTitle, copy.trackpadDesc, copy.trackpadAria],
@@ -522,32 +553,23 @@ function applyLang(force) {
   $("connheadtext").textContent = copy.connTitle;
   $("closeinfo").setAttribute("aria-label", copy.closeInfo);
   $("widthshead").textContent = copy.widthsTitle;
-  const widthCopy = { "1280": [copy.w1280, "1280"], "1920": [copy.w1920, "1920"], "2560": [copy.w2560, "2560"], native: [copy.wNative, copy.wNativeSub] };
-  for (const tile of $("widths").querySelectorAll(".tile")) {
-    const entry = widthCopy[tile.dataset.width];
-    if (!entry) continue;
-    const b = tile.querySelector("b"), span = tile.querySelector("span");
-    if (b) b.textContent = entry[0];
-    if (span) span.textContent = entry[1];
-  }
+  const widthAria = (name, w) => copy.wAria.replace("{name}", () => name).replace("{width}", w);
+  const widthCopy = { "1280": [copy.w1280, "1280", widthAria(copy.w1280, "1280")], "1920": [copy.w1920, "1920", widthAria(copy.w1920, "1920")], "2560": [copy.w2560, "2560", widthAria(copy.w2560, "2560")], native: [copy.wNative, copy.wNativeSub, copy.wNativeAria] };
+  const relabel = (tiles, entries, field) => {
+    for (const tile of tiles.querySelectorAll(".tile")) {
+      const entry = entries[tile.dataset[field]];
+      if (!entry) continue;
+      const b = tile.querySelector("b"), span = tile.querySelector("span");
+      if (b) b.textContent = entry[0];
+      if (span) span.textContent = entry[1];
+      tile.setAttribute("aria-label", entry[2]);
+    }
+  };
+  relabel($("widths"), widthCopy, "width");
   $("matchhead").textContent = copy.matchTitle;
-  const matchCopy = { on: [copy.matchOn, copy.matchOnSub], off: [copy.matchOff, copy.matchOffSub] };
-  for (const tile of $("match").querySelectorAll(".tile")) {
-    const entry = matchCopy[tile.dataset.match];
-    if (!entry) continue;
-    const b = tile.querySelector("b"), span = tile.querySelector("span");
-    if (b) b.textContent = entry[0];
-    if (span) span.textContent = entry[1];
-  }
+  relabel($("match"), { on: [copy.matchOn, copy.matchOnSub, copy.matchOnAria], off: [copy.matchOff, copy.matchOffSub, copy.matchOffAria] }, "match");
   $("pacinghead").textContent = copy.pacingTitle;
-  const pacingCopy = { immediate: [copy.pImmediate, copy.pImmediateSub], smooth: [copy.pSmooth, copy.pSmoothSub] };
-  for (const tile of $("pacing").querySelectorAll(".tile")) {
-    const entry = pacingCopy[tile.dataset.pacing];
-    if (!entry) continue;
-    const b = tile.querySelector("b"), span = tile.querySelector("span");
-    if (b) b.textContent = entry[0];
-    if (span) span.textContent = entry[1];
-  }
+  relabel($("pacing"), { immediate: [copy.pImmediate, copy.pImmediateSub, copy.pImmediateAria], smooth: [copy.pSmooth, copy.pSmoothSub, copy.pSmoothAria] }, "pacing");
   $("cliphead").textContent = copy.clipHead;
   for (const [id, title, sub] of [["pastecomputer", copy.pasteComputer, copy.pasteComputerSub], ["copycomputer", copy.copyComputer, copy.copyComputerSub], ["privacycurtain", copy.curtain, copy.curtainSub], ["lockdisconnect", copy.lockDisconnect, copy.lockDisconnectSub]]) {
     const el = $(id), b = el.querySelector("b"), span = el.querySelector("span");
@@ -557,9 +579,17 @@ function applyLang(force) {
   }
   $("privacyhead").textContent = copy.privacyHead;
   $("langhead").textContent = copy.langHead;
-  for (const [id, label] of [["mode", copy.barMode], ["keyboard", copy.barKeyboard], ["quick", copy.barQuick], ["clipbar", copy.barClip], ["fit", copy.barFit], ["info", copy.barInfo], ["full", copy.barFull], ["orb", copy.orbExpand]]) {
+  for (const [id, label] of [["mode", copy.barMode], ["keyboard", copy.barKeyboard], ["quick", copy.barQuick], ["clipbar", copy.barClip], ["fit", copy.barFit], ["info", copy.barInfo], ["full", copy.barFull], ["orb", copy.orbExpand],
+    ["sheetkeys", copy.barKeyboard], ["sheetclose", copy.close], ["quickkey", copy.barQuick], ["composekey", copy.composeAria], ["hide", copy.hideKeys], ["composeclose", copy.composeClose],
+    ["words", copy.wordsAria], ["typing", copy.typingAria], ["shortcut", copy.shortcutAria], ["makerkey", copy.makerKey], ["makername", copy.makerName]]) {
     $(id).setAttribute("aria-label", label);
   }
+  $("makerhead").textContent = copy.makerHead;
+  $("makerkeylabel").textContent = copy.makerKey;
+  $("makernamelabel").textContent = copy.makerName;
+  naming.setAttribute("placeholder", copy.makerNamePlaceholder);
+  $("makercancel").textContent = copy.cancel;
+  $("makersave").textContent = copy.add;
   refreshAudioButton();
   if (typeof refreshMicUI === "function") refreshMicUI();
   refreshDiveBar();
@@ -581,6 +611,7 @@ function setLang(next) {
   tellApp({ type: "locale", locale: lang });
   bridgeCall({ type: "screen-locale", locale: lang });
   applyLang(true);
+  if (typeof explain === "function" && mode !== "view" && toast.classList.contains("on") && stickyHintKind) explain(true);
   if (popoverOpen(connection)) status();
   layout();
 }
@@ -593,7 +624,7 @@ function pasted(text) {
   }
   if (!composerOpen) return;
   if (typeof text !== "string" || !text) return hint(L().clipEmpty, 2500);
-  if (writing) return hint("先在键盘上选好字，再粘贴", 2500);
+  if (writing) return hint(L().pickFirstPaste, 2500);
   words.setRangeText(text.slice(0, 20000), words.selectionStart, words.selectionEnd, "end");
   grow();
   words.scrollTop = words.scrollHeight;
@@ -623,6 +654,7 @@ for (const tile of $("langs").querySelectorAll(".tile")) {
 window.linkshellChrome = (next) => {
   if (typeof next.fullscreen === "boolean" && next.fullscreen !== chrome.fullscreen) beginPresentation(next.fullscreen);
   const was = chrome.keyboard;
+  if (next.insets) insetsSaid = true;
   Object.assign(chrome, next);
   if (app && next.nativeLoading === true && !appManagedLoading) {
     appManagedLoading = true;

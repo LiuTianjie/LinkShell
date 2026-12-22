@@ -3,6 +3,8 @@ import { useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
+import { localText } from "@/lib/locale-text";
 import { swipeKeySteps } from "@/lib/terminal-snippets";
 import { colors } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
@@ -18,11 +20,12 @@ const KEYS_BEFORE_ARROWS: Key[] = [
   { id: "tab", label: "tab", send: "tab" },
 ];
 
+// Getters: the label is read while rendering, in the app's current language.
 const ARROW_KEYS: Key[] = [
-  { id: "left", icon: { sf: "arrow.left", md: "arrow_back" }, send: "left", label: "左", arrow: true },
-  { id: "down", icon: { sf: "arrow.down", md: "arrow_downward" }, send: "down", label: "下", arrow: true },
-  { id: "up", icon: { sf: "arrow.up", md: "arrow_upward" }, send: "up", label: "上", arrow: true },
-  { id: "right", icon: { sf: "arrow.right", md: "arrow_forward" }, send: "right", label: "右", arrow: true },
+  { id: "left", icon: { sf: "arrow.left", md: "arrow_back" }, send: "left", get label() { return localText({ zh: "左", en: "Left", ja: "左" }); }, arrow: true },
+  { id: "down", icon: { sf: "arrow.down", md: "arrow_downward" }, send: "down", get label() { return localText({ zh: "下", en: "Down", ja: "下" }); }, arrow: true },
+  { id: "up", icon: { sf: "arrow.up", md: "arrow_upward" }, send: "up", get label() { return localText({ zh: "上", en: "Up", ja: "上" }); }, arrow: true },
+  { id: "right", icon: { sf: "arrow.right", md: "arrow_forward" }, send: "right", get label() { return localText({ zh: "右", en: "Right", ja: "右" }); }, arrow: true },
 ];
 
 const KEYS_AFTER_ARROWS: Key[] = [
@@ -151,6 +154,7 @@ export function KeyBar({
   onImage: () => void;
   onHideKeyboard: () => void;
 }) {
+  const { pick } = useLocale();
   const touchOrigin = useRef<{ x: number; y: number; stepsX: number; stepsY: number } | null>(null);
   const [scrubHint, setScrubHint] = useState<string | null>(null);
   const [scrubbing, setScrubbing] = useState(false);
@@ -170,7 +174,7 @@ export function KeyBar({
       {onToggleSnippets ? (
         <ActionCircle
           icon={{ sf: "bolt.fill", md: "bolt" }}
-          label="快捷指令栏"
+          label={pick({ zh: "快捷指令栏", en: "Snippets", ja: "スニペット" })}
           active={snippetsOpen}
           onPress={onToggleSnippets}
         />
@@ -186,7 +190,7 @@ export function KeyBar({
         style={{ flex: 1 }}
       >
         <KeyPill label="Ctrl" active={ctrl} onPress={onToggleCtrl}>
-          <Text style={{ fontFamily: mono, fontSize: 12.5, fontWeight: "600", color: ctrl ? colors.onAccent : colors.label }}>
+          <Text style={{ fontFamily: mono, fontSize: 13, fontWeight: "600", color: ctrl ? colors.onAccent : colors.label }}>
             ctrl
           </Text>
         </KeyPill>
@@ -199,7 +203,7 @@ export function KeyBar({
         ) : null}
         {onToggleAlt ? (
           <KeyPill label="Alt / Option" active={alt} onPress={onToggleAlt}>
-            <Text style={{ fontFamily: mono, fontSize: 12.5, fontWeight: "600", color: alt ? colors.onAccent : colors.label }}>
+            <Text style={{ fontFamily: mono, fontSize: 13, fontWeight: "600", color: alt ? colors.onAccent : colors.label }}>
               alt
             </Text>
           </KeyPill>
@@ -278,16 +282,16 @@ export function KeyBar({
 
       <Rule />
       <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-        <ActionCircle icon={{ sf: "doc.on.clipboard", md: "content_paste" }} label="粘贴" onPress={onPaste} />
-        {onVoice ? <ActionCircle icon={{ sf: "mic.fill", md: "mic" }} label="语音输入" onPress={onVoice} /> : null}
+        <ActionCircle icon={{ sf: "doc.on.clipboard", md: "content_paste" }} label={pick({ zh: "粘贴", en: "Paste", ja: "貼り付け" })} onPress={onPaste} />
+        {onVoice ? <ActionCircle icon={{ sf: "mic.fill", md: "mic" }} label={pick({ zh: "语音输入", en: "Voice input", ja: "音声入力" })} onPress={onVoice} /> : null}
         {keyboardOpen ? (
           <ActionCircle
             icon={{ sf: "keyboard.chevron.compact.down", md: "keyboard_hide" }}
-            label="收起键盘"
+            label={pick({ zh: "收起键盘", en: "Hide keyboard", ja: "キーボードを閉じる" })}
             onPress={onHideKeyboard}
           />
         ) : (
-          <ActionCircle icon={{ sf: "photo.badge.plus", md: "add_photo_alternate" }} label="上传图片" onPress={onImage} />
+          <ActionCircle icon={{ sf: "photo.badge.plus", md: "add_photo_alternate" }} label={pick({ zh: "上传图片", en: "Upload image", ja: "画像をアップロード" })} onPress={onImage} />
         )}
       </View>
     </View>

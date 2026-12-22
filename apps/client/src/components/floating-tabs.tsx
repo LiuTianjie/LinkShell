@@ -6,8 +6,9 @@ import { Text } from "@/components/fixed-text";
 import Animated, { Easing, ReduceMotion, useAnimatedStyle, useSharedValue, withTiming } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
 import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dimensions";
-import { colors } from "@/theme/colors";
+import { colors, palette } from "@/theme/colors";
 import { type } from "@/theme/type";
 import { Icon, type IconProps } from "./icon";
 
@@ -82,6 +83,7 @@ const TabButton = forwardRef<RNView, TabTriggerSlotProps & { tab: FloatingTab }>
   { tab, isFocused, onPress, onLongPress, style: _style, ...props },
   ref,
 ) {
+  const { pick } = useLocale();
   const icon = isFocused && tab.selectedIcon ? tab.selectedIcon : tab.icon;
   const tint = isFocused ? colors.accent : colors.secondaryLabel;
   return (
@@ -95,7 +97,7 @@ const TabButton = forwardRef<RNView, TabTriggerSlotProps & { tab: FloatingTab }>
       onLongPress={onLongPress}
       accessibilityRole="tab"
       accessibilityState={{ selected: isFocused }}
-      accessibilityLabel={tab.badge ? `${tab.label}，${tab.badge} 项待处理` : tab.label}
+      accessibilityLabel={tab.badge ? pick({ zh: `${tab.label}，${tab.badge} 项待处理`, en: `${tab.label}, ${tab.badge} waiting`, ja: `${tab.label}、${tab.badge} 件の確認待ち` }) : tab.label}
       android_ripple={{ color: "transparent" }}
       style={{ flex: 1, height: TAB_BAR_HEIGHT, alignItems: "center", justifyContent: "center", gap: 3 }}
     >
@@ -169,10 +171,10 @@ function Capsule({ tabs, focused, blurTarget }: { tabs: FloatingTab[]; focused: 
         style={{
           position: "absolute",
           inset: 0,
-          backgroundColor: dark ? "rgba(36,37,44,0.72)" : "rgba(252,252,255,0.74)",
+          backgroundColor: (dark ? palette.dark : palette.light).chromeWash,
           borderRadius: TAB_BAR_HEIGHT / 2,
           borderWidth: 0.5,
-          borderColor: dark ? "rgba(255,255,255,0.12)" : "rgba(10,12,40,0.08)",
+          borderColor: (dark ? palette.dark : palette.light).chromeBorder,
         }}
       />
       {slot > 0 ? (
@@ -185,7 +187,7 @@ function Capsule({ tabs, focused, blurTarget }: { tabs: FloatingTab[]; focused: 
               width: slot,
               height: TAB_BAR_HEIGHT - 12,
               borderRadius: (TAB_BAR_HEIGHT - 12) / 2,
-              backgroundColor: dark ? "rgba(255,255,255,0.10)" : "rgba(10,12,40,0.06)",
+              backgroundColor: (dark ? palette.dark : palette.light).chromeSelected,
             },
             pill,
           ]}

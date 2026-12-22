@@ -1,4 +1,5 @@
 import { useStore } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 import { createStore } from "zustand/vanilla";
 import {
   getLocale,
@@ -27,7 +28,7 @@ import {
 // import cycle through `core/index` is never read during module initialisation.
 import { translateSystem, type SystemI18nKey } from "../features/system/system-i18n";
 import { engine } from "./engine";
-import { getDesktopLocale } from "./i18n";
+import { getDesktopLocale, translateDesktopError } from "./i18n";
 import {
   acquireSidecarFastFallback,
   isSidecarEventsConnected,
@@ -339,6 +340,90 @@ export function parseHostLog(text: string): LogEntry[] {
   return entries;
 }
 
+export interface KeyedLogEntry extends LogEntry {
+  /** Where the entry starts in the stream: stays the same while the head of the log is trimmed. */
+  start: number;
+  key: string;
+}
+
+export interface HostLogView {
+  epoch: number;
+  /** Stream position just past the text these entries were parsed from. */
+  end: number;
+  entries: KeyedLogEntry[];
+}
+
+const EMPTY_LOG_VIEW: HostLogView = { epoch: -1, end: 0, entries: [] };
+
+/** `parseHostLog` for text that starts at stream position `base`, with each entry's position. */
+function parseLogFrom(
+  text: string,
+  base: number,
+  epoch: number,
+  dropCutFirstLine: boolean,
+  into: KeyedLogEntry[],
+): void {
+  const body = text.replace(/\n+$/, "");
+  const lines = body.split("\n");
+  let pos = base;
+  let i = 0;
+  if (
+    dropCutFirstLine &&
+    lines.length > 1 &&
+    !LOG_LINE.test(lines[0]!) &&
+    lines.some((line) => LOG_LINE.test(line))
+  ) {
+    pos += lines[0]!.length + 1;
+    i = 1;
+  }
+  let current: KeyedLogEntry | undefined;
+  for (; i < lines.length; i++) {
+    const line = lines[i]!;
+    const match = LOG_LINE.exec(line);
+    const at = match ? Date.parse(match[1]!) : Number.NaN;
+    if (match && !Number.isNaN(at)) {
+      current = { at, tag: match[2], text: match[3]!, start: pos, key: `${epoch}:${pos}` };
+      into.push(current);
+    } else if (current) {
+      current.text += `\n${line}`;
+    } else {
+      current = { text: line, start: pos, key: `${epoch}:${pos}` };
+      into.push(current);
+    }
+    pos += line.length + 1;
+  }
+}
+
+/**
+ * The log's entries, re-using `prev` when the new text only grew at the end (and maybe lost its
+ * head to the size cap): only the last entry, which a chunk may still be extending, and the
+ * appended text are parsed again, and entries cut from the head are dropped. Keys are stream
+ * positions, so rows that stay keep their identity when older ones are trimmed away.
+ */
+export function updateHostLogView(
+  prev: HostLogView | undefined,
+  log: string,
+  offset: number,
+  epoch: number,
+): HostLogView {
+  if (!log) return EMPTY_LOG_VIEW;
+  const end = offset + log.length;
+  const last = prev?.entries[prev.entries.length - 1];
+  if (prev && last && prev.epoch === epoch && end >= prev.end && last.start >= offset) {
+    if (end === prev.end) return prev;
+    const entries: KeyedLogEntry[] = [];
+    for (let i = 0; i < prev.entries.length - 1; i++) {
+      const entry = prev.entries[i]!;
+      if (entry.start >= offset) entries.push(entry);
+    }
+    parseLogFrom(log.slice(last.start - offset), last.start, epoch, false, entries);
+    return { epoch, end, entries };
+  }
+  const entries: KeyedLogEntry[] = [];
+  parseLogFrom(log, offset, epoch, true, entries);
+  return { epoch, end, entries };
+}
+
 export function splitPath(path: string): [head: string, tail: string] {
   const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   const cut = slash > 0 && path.length - slash <= 24 ? slash : Math.max(0, path.length - 16);
@@ -415,6 +500,10 @@ export interface ManagementState {
   savingPassword: boolean;
   commandMessage: ManagementMessage;
   log: string;
+  /** Characters cut from the head of `log` since `logEpoch` began: `log[0]`'s position in the stream. */
+  logOffset: number;
+  /** Bumped whenever `log` is replaced rather than appended to. */
+  logEpoch: number;
   logPath?: string;
   pairingOffer?: PairingOffer;
   pairingLoading: boolean;
@@ -469,6 +558,8 @@ const INITIAL_MANAGEMENT_STATE: ManagementState = {
   savingPassword: false,
   commandMessage: "",
   log: "",
+  logOffset: 0,
+  logEpoch: 0,
   pairingLoading: false,
   usageLoading: false,
   update: {
@@ -488,6 +579,17 @@ export function useManagement<T = ManagementState>(
   selector: (state: ManagementState) => T = (s) => s as unknown as T,
 ): T {
   return useStore(management, selector);
+}
+
+/**
+ * What says whether this computer's Host is there. The store also carries the log, the activity
+ * line and the settings, which change far more often: the shell must not re-render for those.
+ */
+export function useLocalHostState(): Pick<ManagementState, "snapshot" | "starting" | "problem"> {
+  return useStore(
+    management,
+    useShallow((s) => ({ snapshot: s.snapshot, starting: s.starting, problem: s.problem })),
+  );
 }
 
 const set = (partial: Partial<ManagementState>) => management.setState(partial);
@@ -1429,21 +1531,48 @@ export async function fetchUsageAnalytics(
   }
 }
 
+// A busy Host streams many small chunks a second. Each `set` re-renders the log page, so chunks
+// are collected and written at most this often.
+export const HOST_LOG_FLUSH_MS = 250;
+let pendingLogChunks = "";
+let logFlushTimer: ReturnType<typeof setTimeout> | undefined;
+
+function dropPendingLog(): void {
+  clearTimeout(logFlushTimer);
+  logFlushTimer = undefined;
+  pendingLogChunks = "";
+}
+
 export function setHostLog(text: string, path?: string): void {
+  // A full text replaces whatever was still waiting to be appended to the old one.
+  dropPendingLog();
   const trimmed =
     text.length > MAX_HOST_LOG_CHARS ? text.slice(-MAX_HOST_LOG_CHARS) : text;
-  set({ log: trimmed, ...(path !== undefined ? { logPath: path } : {}) });
+  set({
+    log: trimmed,
+    logOffset: text.length - trimmed.length,
+    logEpoch: get().logEpoch + 1,
+    ...(path !== undefined ? { logPath: path } : {}),
+  });
 }
 
 export function appendHostLog(chunk: string): void {
   if (!chunk) return;
-  const combined = get().log + chunk;
-  set({
-    log:
-      combined.length > MAX_HOST_LOG_CHARS
-        ? combined.slice(-MAX_HOST_LOG_CHARS)
-        : combined,
-  });
+  pendingLogChunks += chunk;
+  logFlushTimer ??= setTimeout(flushHostLog, HOST_LOG_FLUSH_MS);
+}
+
+/** Writes the collected chunks now: on a timer, and when the stream stops or the page goes. */
+export function flushHostLog(): void {
+  clearTimeout(logFlushTimer);
+  logFlushTimer = undefined;
+  if (!pendingLogChunks) return;
+  const chunk = pendingLogChunks;
+  pendingLogChunks = "";
+  const { log, logOffset } = get();
+  const combined = log + chunk;
+  const cut = Math.max(0, combined.length - MAX_HOST_LOG_CHARS);
+  set({ log: cut > 0 ? combined.slice(cut) : combined, logOffset: logOffset + cut });
 }
 
 export async function readLog(): Promise<void> {
@@ -1451,7 +1580,8 @@ export async function readLog(): Promise<void> {
     const reply = await desktopInvoke<{ text: string; path?: string }>("log");
     setHostLog(reply.text, reply.path);
   } catch (error) {
-    set({ log: messageOf(error) });
+    dropPendingLog();
+    set({ log: messageOf(error), logOffset: 0, logEpoch: get().logEpoch + 1 });
   }
 }
 
@@ -1660,11 +1790,12 @@ export function upgradeInstall(): Promise<boolean> {
   return mutate(async () => {
     set({ update: { ...get().update, message: { key: "updates.upgrading" } } });
     try {
-      const result = await desktopInvoke<{ message?: string }>("upgrade", {}, 250_000);
+      const result = await desktopInvoke<{ message?: string; code?: string }>("upgrade", {}, 250_000);
+      const worded = result.message && result.code ? translateDesktopError(getDesktopLocale(), result.code) : undefined;
       set({
         update: {
           ...get().update,
-          message: result.message ?? { key: "updates.upgraded" },
+          message: worded ?? result.message ?? { key: "updates.upgraded" },
         },
       });
       managementEvent({ key: "activity.cliUpgraded" });

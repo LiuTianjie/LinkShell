@@ -5,6 +5,7 @@ import {
   newVersion,
   resolveLocalHostPhase,
   useI18n,
+  useLocalHostState,
   useManagement,
   useRouter,
 } from "../../core";
@@ -18,7 +19,11 @@ export interface LocalHostCapsuleProps {
 
 export function LocalHostCapsule({ onActionDone }: LocalHostCapsuleProps) {
   const { t } = useI18n();
-  const mgmt = useManagement();
+  // Only what the footer shows: the full store also changes for every log chunk and activity line.
+  const mgmt = useLocalHostState();
+  const busy = useManagement((s) => s.busy);
+  const hasNewVersion = useManagement(newVersion);
+  const keepAwakeMode = useManagement((s) => s.settings.keepAwake);
   const openSystemModal = useRouter((s) => s.openSystemModal);
   const localComputer = useStore(engine.state, (s) => s.localComputer);
   const activeConnection = useStore(engine.state, (s) => s.connection);
@@ -34,10 +39,8 @@ export function LocalHostCapsule({ onActionDone }: LocalHostCapsuleProps) {
     !mgmt.problem;
 
   const phase = resolveLocalHostPhase(mgmt);
-  const hasUpdate = !pureBrowserMode && newVersion(mgmt);
-  const keepAwakeOn =
-    !pureBrowserMode &&
-    Boolean(mgmt.settings.keepAwake && mgmt.settings.keepAwake !== "off");
+  const hasUpdate = !pureBrowserMode && hasNewVersion;
+  const keepAwakeOn = !pureBrowserMode && Boolean(keepAwakeMode && keepAwakeMode !== "off");
 
   const relayValues = Object.values(relayStatus);
   const browserOnline =
@@ -54,7 +57,7 @@ export function LocalHostCapsule({ onActionDone }: LocalHostCapsuleProps) {
       : browserConnecting
         ? "waiting"
         : "offline"
-    : phase === "starting" || mgmt.busy
+    : phase === "starting" || busy
       ? "waiting"
       : phase === "running"
         ? "online"

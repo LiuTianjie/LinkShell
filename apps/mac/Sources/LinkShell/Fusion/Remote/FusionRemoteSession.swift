@@ -306,7 +306,7 @@ extension FusionRemoteSession {
     guard !ended, displayReady, graceTimer == nil else { return end() }
     Fusion.log("connection lost: keeping session \(sessionID) for \(Int(FusionProtocol.resumeGrace)) s")
     pause()
-    statusItem?.update(state: "正在等待 \(localName.isEmpty ? "本地电脑" : localName) 重新连接…")
+    statusItem?.showWaiting()
     let timer = DispatchSource.makeTimerSource(queue: .main)
     timer.schedule(deadline: .now() + FusionProtocol.resumeGrace)
     timer.setEventHandler { [weak self] in

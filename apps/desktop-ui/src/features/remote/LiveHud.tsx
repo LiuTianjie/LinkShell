@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -7,6 +8,7 @@ import {
   type MutableRefObject,
 } from "react";
 import { useStore } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 import { isEditableTarget } from "../../bridge/shortcuts";
 import { useI18n } from "../../core/i18n";
 import type { DiveActivity, LiveMemorySnapshot, LiveState, LiveVoiceMode } from "@linkshell/wire";
@@ -114,6 +116,60 @@ function formatCost(usd: number | undefined): string {
   return `$${usd < 0.01 && usd > 0 ? "<0.01" : usd.toFixed(2)}`;
 }
 
+/** The last three lines said, faded 6 s after the newest one is final. Only this re-renders per delta. */
+function LiveBubbles({
+  controller,
+  copy,
+  suppressed,
+}: {
+  controller: LiveController;
+  copy: LiveCopy;
+  suppressed: boolean;
+}): JSX.Element | null {
+  const transcripts = useStore(controller.store, (s) => s.transcripts);
+  const [visible, setVisible] = useState(false);
+  const recentBubbles = useMemo(
+    () => transcripts.filter((entry) => entry.text.trim().length > 0).slice(-3),
+    [transcripts],
+  );
+  const lastBubble = recentBubbles[recentBubbles.length - 1];
+
+  useEffect(() => {
+    if (!lastBubble) {
+      setVisible(false);
+      return undefined;
+    }
+    setVisible(true);
+    if (!lastBubble.final) return undefined;
+    const timer = setTimeout(() => {
+      setVisible(false);
+    }, 6_000);
+    return () => clearTimeout(timer);
+  }, [lastBubble]);
+
+  if (!visible || recentBubbles.length === 0 || suppressed) return null;
+  return (
+    <div role="status" aria-label={copy.transcriptLabel} className="ls-live-bubbles">
+      {recentBubbles.map((entry) => {
+        const text = entry.text.trim();
+        if (entry.role === "action") {
+          return (
+            <span key={entry.id} className="ls-live-bubble" data-role="action">
+              {`${copy.bubbleActionPrefix}${text}`}
+            </span>
+          );
+        }
+        const isUser = entry.role === "user";
+        return (
+          <span key={entry.id} className="ls-live-bubble" data-role={isUser ? "user" : "assistant"}>
+            {`${isUser ? copy.bubbleUserPrefix : copy.bubbleAssistantPrefix}${text}`}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 /**
  * Refined, ultra-minimal bottom-center Live dock + on-demand confirm toast & 2-line transcript.
  * Mounted inside ONE static `data-native-overlay` wrapper so macOS Metal never rebuilds holes per frame.
@@ -125,14 +181,29 @@ export function LiveHud({
 }: LiveHudProps): JSX.Element | null {
   const { locale } = useI18n();
   const copy = getLiveCopy(locale);
-  const state = useStore(controller.store);
+  // The transcript is rewritten on every streamed delta and the usage figure with it; the dock
+  // reads neither, so they stay out of this selection (the bubbles subscribe on their own).
+  const state = useStore(
+    controller.store,
+    useShallow((s) => ({
+      state: s.state,
+      activity: s.activity,
+      error: s.error,
+      memory: s.memory,
+      pendingConfirm: s.pendingConfirm,
+      privacyReason: s.privacyReason,
+      voiceMode: s.voiceMode,
+      micMuted: s.micMuted,
+      pttPressed: s.pttPressed,
+      estimatedUsd: s.usage?.estimatedUsd,
+    })),
+  );
   const active = isLiveSessionActive(state.state);
 
   const [steerOpen, setSteerOpen] = useState(false);
   const [steerText, setSteerText] = useState("");
   const [rememberConfirm, setRememberConfirm] = useState(false);
   const [includeBookmarks, setIncludeBookmarks] = useState(false);
-  const [transcriptVisible, setTranscriptVisible] = useState(false);
   const [memoryToast, setMemoryToast] = useState<string | null>(null);
   const prevMemoryRef = useRef<LiveMemorySnapshot | undefined>(state.memory);
   const memoryToastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -140,25 +211,6 @@ export function LiveHud({
   const bar2Ref = useRef<HTMLSpanElement | null>(null);
   const bar3Ref = useRef<HTMLSpanElement | null>(null);
   const doubleEscRef = useRef(createDoubleEscDetector(350));
-
-  const recentBubbles = state.transcripts
-    .filter((entry) => entry.text.trim().length > 0)
-    .slice(-3);
-  const lastBubble = recentBubbles[recentBubbles.length - 1];
-
-  // Auto-fade conversation bubbles 6s after the latest line becomes final.
-  useEffect(() => {
-    if (!lastBubble) {
-      setTranscriptVisible(false);
-      return undefined;
-    }
-    setTranscriptVisible(true);
-    if (!lastBubble.final) return undefined;
-    const timer = setTimeout(() => {
-      setTranscriptVisible(false);
-    }, 6_000);
-    return () => clearTimeout(timer);
-  }, [lastBubble]);
 
   // Show 4s auto-fading completion toast when a background Dive Startup scan finishes.
   useEffect(() => {
@@ -342,7 +394,7 @@ export function LiveHud({
           role="region"
           aria-label={copy.memoryPromptTitle}
           className="ls-live-confirm"
-          style={{ borderColor: "rgb(255 255 255 / 0.14)" }}
+          data-tone="neutral"
         >
           <div className="ls-live-confirm__body">
             <div className="ls-live-confirm__head">
@@ -384,11 +436,7 @@ export function LiveHud({
         <div
           role="status"
           className="ls-live-status-pill"
-          style={{
-            backgroundColor: "rgb(17 19 24 / 0.90)",
-            borderColor: "rgb(255 255 255 / 0.14)",
-            color: "#f0f2f5",
-          }}
+          data-tone="neutral"
         >
           <StatusDot tone="running" size="sm" />
           <span>{copy.memoryScanning}</span>
@@ -397,11 +445,7 @@ export function LiveHud({
         <div
           role="status"
           className="ls-live-status-pill"
-          style={{
-            backgroundColor: "rgb(17 19 24 / 0.90)",
-            borderColor: "color-mix(in oklab, var(--ls-ok) 42%, transparent)",
-            color: "#f0f2f5",
-          }}
+          data-tone="ok"
         >
           <StatusDot tone="ok" size="sm" />
           <span>{memoryToast}</span>
@@ -415,73 +459,11 @@ export function LiveHud({
         </div>
       ) : null}
 
-      {transcriptVisible && recentBubbles.length > 0 && !state.pendingConfirm && !showMemoryPrompt ? (
-        <div
-          role="status"
-          aria-label={copy.transcriptLabel}
-          style={{
-            pointerEvents: "none",
-            display: "flex",
-            flexDirection: "column",
-            gap: 5,
-            inlineSize: "min(360px, calc(100% - 24px))",
-          }}
-        >
-          {recentBubbles.map((entry) => {
-            const text = entry.text.trim();
-            if (entry.role === "action") {
-              return (
-                <span
-                  key={entry.id}
-                  style={{
-                    alignSelf: "center",
-                    maxInlineSize: "92%",
-                    padding: "3px 9px",
-                    borderRadius: 8,
-                    backgroundColor: "rgb(17 19 24 / 0.78)",
-                    border: "1px solid rgb(255 255 255 / 0.08)",
-                    color: "rgb(240 242 245 / 0.68)",
-                    fontSize: 11,
-                    lineHeight: 1.35,
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                  }}
-                >
-                  {`${copy.bubbleActionPrefix}${text}`}
-                </span>
-              );
-            }
-            const isUser = entry.role === "user";
-            return (
-              <span
-                key={entry.id}
-                style={{
-                  alignSelf: isUser ? "flex-end" : "flex-start",
-                  maxInlineSize: "88%",
-                  padding: "5px 11px",
-                  borderRadius: 10,
-                  backgroundColor: isUser
-                    ? "color-mix(in oklab, var(--ls-accent-fill) 32%, rgb(17 19 24 / 0.88))"
-                    : "rgb(17 19 24 / 0.88)",
-                  border: isUser
-                    ? "1px solid color-mix(in oklab, var(--ls-accent) 44%, transparent)"
-                    : "1px solid rgb(255 255 255 / 0.12)",
-                  color: "#f0f2f5",
-                  fontSize: 12,
-                  lineHeight: 1.4,
-                  display: "-webkit-box",
-                  WebkitLineClamp: 2,
-                  WebkitBoxOrient: "vertical",
-                  overflow: "hidden",
-                }}
-              >
-                {`${isUser ? copy.bubbleUserPrefix : copy.bubbleAssistantPrefix}${text}`}
-              </span>
-            );
-          })}
-        </div>
-      ) : null}
+      <LiveBubbles
+        controller={controller}
+        copy={copy}
+        suppressed={Boolean(state.pendingConfirm) || showMemoryPrompt}
+      />
 
       <div
         role="region"
@@ -590,12 +572,12 @@ export function LiveHud({
 
         <LiveSettingsPopover
           controller={controller}
-          triggerLabel={formatCost(state.usage?.estimatedUsd)}
+          triggerLabel={formatCost(state.estimatedUsd)}
         />
 
         <button
           type="button"
-          className="ls-live-stop-btn"
+          className="ls-live-dock__stop"
           aria-label={copy.stopLabel}
           title={copy.stopTooltip}
           onClick={() => void controller.emergencyStop()}

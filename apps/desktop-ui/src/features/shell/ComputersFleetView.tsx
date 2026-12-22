@@ -15,6 +15,7 @@ import {
   serviceLabel,
   useFusionState,
   useI18n,
+  useLocalHostState,
   useManagement,
   useRouter,
   type Computer,
@@ -443,7 +444,8 @@ export function ComputersFleetView({
   renderFusionStatusBadge,
 }: ComputersFleetViewProps) {
   const { locale, t } = useI18n();
-  const mgmt = useManagement();
+  const mgmt = useLocalHostState();
+  const isLocalHealthy = useManagement(healthy);
   const setConnectModalOpen = useRouter((s) => s.setConnectModalOpen);
 
   const computers = useStore(engine.state, (s) => s.computers);
@@ -464,7 +466,6 @@ export function ComputersFleetView({
     !mgmt.starting &&
     !mgmt.problem;
 
-  const isLocalHealthy = healthy(mgmt);
   const gatewayTitle = t("desktop.shell.gateway");
   const subtitle = pureBrowserMode
     ? `${gatewayTitle} ${gatewayUrl} · ${t("desktop.shell.onlineCount", {

@@ -569,6 +569,8 @@ export interface SessionCopy {
   loadingEarlier: string;
   beginningOfSession: string;
   emptyTimeline: string;
+  /** One-line stand-in for a single timeline entry that failed to render. */
+  entryRenderFailed: string;
   youLabel: string;
   thoughtLabel: string;
   planLabel: string;
@@ -656,7 +658,6 @@ export interface SessionCopy {
   wrapUpSendFailed: string;
   imageLabel: string;
   attachedImage: string;
-  subagentFallback: string;
   dismissNotice: string;
   sessionCardStates: Record<"starting" | "started" | "proposed" | "failed", string>;
   openSessionTitle: (title: string) => string;
@@ -752,6 +753,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     loadingEarlier: "正在加载历史记录",
     beginningOfSession: "已显示会话起点",
     emptyTimeline: "会话已就绪，在下方输入框发送第一条指令。",
+    entryRenderFailed: "这条内容无法显示",
     youLabel: "你",
     thoughtLabel: "思考过程",
     planLabel: "执行计划",
@@ -822,7 +824,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
 
     tasksPillLabel: (done, total) => `${done}/${total} 任务`,
     subagentsPillLabel: (count, running) =>
-      running > 0 ? `${count} 子代理 · ${running} 运行中` : `${count} 子代理`,
+      running > 0 ? `${count} 个子智能体 · ${running} 个运行中` : `${count} 个子智能体`,
     viewChangesLabel: "查看代码变更",
     viewErrorDetails: "查看详情",
     hideErrorDetails: "收起详情",
@@ -840,7 +842,6 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     wrapUpSendFailed: "消息发送失败，请重试",
     imageLabel: "图片",
     attachedImage: "附加的图片",
-    subagentFallback: "子智能体",
     dismissNotice: "关闭提示",
     sessionCardStates: { starting: "正在启动", started: "已启动", proposed: "已提议，等你开始", failed: "启动失败" },
     openSessionTitle: (title) => `打开「${title}」`,
@@ -934,6 +935,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     loadingEarlier: "Loading earlier history",
     beginningOfSession: "Beginning of session",
     emptyTimeline: "Session ready. Send a message below to get started.",
+    entryRenderFailed: "This item can't be shown",
     youLabel: "You",
     thoughtLabel: "Reasoning",
     planLabel: "Execution Plan",
@@ -1022,7 +1024,6 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     wrapUpSendFailed: "Couldn't send the message. Try again.",
     imageLabel: "Image",
     attachedImage: "Attached image",
-    subagentFallback: "Subagent",
     dismissNotice: "Dismiss",
     sessionCardStates: { starting: "Starting", started: "Started", proposed: "Proposed, waiting for you", failed: "Failed to start" },
     openSessionTitle: (title) => `Open "${title}"`,
@@ -1116,6 +1117,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     loadingEarlier: "履歴を読み込み中",
     beginningOfSession: "セッションの先頭です",
     emptyTimeline: "準備完了です。下の入力欄からメッセージを送信してください。",
+    entryRenderFailed: "この項目は表示できません",
     youLabel: "あなた",
     thoughtLabel: "思考プロセス",
     planLabel: "実行プラン",
@@ -1204,7 +1206,6 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     wrapUpSendFailed: "メッセージを送信できませんでした。再試行してください。",
     imageLabel: "画像",
     attachedImage: "添付画像",
-    subagentFallback: "サブエージェント",
     dismissNotice: "閉じる",
     sessionCardStates: { starting: "起動中", started: "起動済み", proposed: "提案済み（開始待ち）", failed: "起動失敗" },
     openSessionTitle: (title) => `「${title}」を開く`,
@@ -1606,7 +1607,7 @@ export function timelineItemSearchText(item: TimelineItem): string {
       result = item.text;
       break;
     case "error": {
-      const shown = presentError(item);
+      const shown = presentError(item, getDesktopLocale());
       result = [item.message, shown.title, shown.hint, shown.detail].filter(Boolean).join("\n");
       break;
     }
@@ -1886,7 +1887,8 @@ export function desktopTimelineItems(
     const nextState =
       detail?.state ??
       entry?.state ??
-      (entry?.running ? "running" : entry?.failed ? "failed" : undefined);
+      // The computer's record knows a returned call's agent is done, as the phone reads it.
+      (entry ? (entry.running ? "running" : entry.failed ? "failed" : "completed") : undefined);
     const nextNativeSessionId = detail?.nativeSessionId ?? entry?.nativeSessionId;
     const nextCanCancel = detail?.canCancel ?? entry?.canCancel;
     const nextWorkflow = workflow ?? detail?.workflow;

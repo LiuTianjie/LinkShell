@@ -5,7 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import { readUserText, sessionGoalSchema, stripHiddenContext, type ContentBlock, type PlanEntry, type SessionUpdate, type ToolCallContent, type ToolDetail, type ToolKind } from "@linkshell/wire";
 import { inlineImage } from "../images.js";
 import { nestUnder } from "../nesting.js";
-import { ClaudeChildIndex, ownedFile } from "./children.js";
+import { ClaudeChildIndex, forkOwnLines, isClaudeFork, ownedFile } from "./children.js";
 
 // Claude Code writes each session to ~/.claude/projects/<encoded cwd>/<id>.jsonl,
 // one JSON object per line. Assistant lines are one content block each
@@ -243,6 +243,38 @@ interface TaskTracker {
 
 const taskTrackers = new WeakMap<Set<string>, TaskTracker>();
 
+/**
+ * Per reader (its `agents` set): Agent calls asked to run in the background. A sub-agent's own
+ * transcript doesn't record the launch result's structured form (`toolUseResult.isAsync`), so
+ * there the request plus Claude's launch text is what says the call returned before the agent ended.
+ */
+const backgroundRequests = new WeakMap<Set<string>, Set<string>>();
+const ASYNC_LAUNCH = /^Async agent launched\b/;
+/** Per reader (its `agents` set): Agent calls that haven't returned yet. */
+const agentCalls = new WeakMap<Set<string>, Set<string>>();
+
+type SubagentDetail = Extract<ToolDetail, { type: "subagent" }>;
+/**
+ * Per reader (its `agents` set): each spawn card's detail, until the agent's end is known. The end
+ * goes out as that detail with the agent's `state`, so a client with only the latest card (no turn
+ * history, no host record) still knows the agent is over and how it ended.
+ */
+const spawnDetails = new WeakMap<Set<string>, Map<string, SubagentDetail>>();
+
+/** The detail a spawn card ends with: what it was started with, and how it ended. */
+function endedDetail(agents: Set<string> | undefined, call: string, state: "completed" | "failed" | "stopped" | "unknown", keep = false): SubagentDetail | undefined {
+  const details = agents && spawnDetails.get(agents);
+  const detail = details?.get(call);
+  if (!detail) return undefined;
+  if (!keep) details!.delete(call);
+  return { ...detail, state };
+}
+
+/** A background agent's card as it ends when its notification never came (its process is gone). */
+export function lostSpawnDetail(agents: Set<string>, call: string): SubagentDetail | undefined {
+  return endedDetail(agents, call, "unknown");
+}
+
 function taskTrackerOf(reader: Set<string> | undefined): TaskTracker | undefined {
   if (!reader) return undefined;
   let tracker = taskTrackers.get(reader);
@@ -459,12 +491,14 @@ function taskNotification(text: string, agents?: Set<string>): SessionUpdate[] |
   const done = status === "completed";
   if (!agents?.delete(toolCallId)) return [{ sessionUpdate: "tool_call_update", toolCallId, status: done ? "completed" : "failed" }];
   const report = /<result>([\s\S]*?)<\/result>/.exec(text)?.[1]?.trim();
+  const detail = endedDetail(agents, toolCallId, done ? "completed" : status === "killed" || status === "stopped" ? "stopped" : "failed");
   return [
     {
       sessionUpdate: "tool_call_update",
       toolCallId,
       status: done ? "completed" : "failed",
       content: report ? [{ type: "content", content: { type: "text", text: report } }] : undefined,
+      ...(detail ? { detail } : {}),
     },
     { sessionUpdate: "ls_turn", state: "ended", parentToolCallId: toolCallId, stopReason: done ? "end_turn" : status === "killed" || status === "stopped" ? "cancelled" : "error" },
   ];
@@ -523,12 +557,15 @@ const unanswered = (text: string) => /^<(?:bash-(?:input|stdout|stderr)|local-co
  * running turn and records it as a `queued_command` attachment rather than a
  * user line; it's still something the user said.
  */
-function queuedPrompt(line: Json, agents?: Set<string>): TranscriptLineResult {
+function queuedPrompt(line: Json, agents?: Set<string>, sidechain = false): TranscriptLineResult {
   const attachment = obj(line.attachment);
-  if (attachment?.type !== "queued_command" || line.isSidechain === true) return { updates: [] };
+  if (attachment?.type !== "queued_command") return { updates: [] };
+  // In a sub-agent's file only its background tasks reporting back count: that is how its own background agents end.
+  const notifies = attachment.commandMode === "task-notification" && typeof attachment.prompt === "string";
+  if (line.isSidechain === true && !(sidechain && notifies)) return { updates: [] };
   const stamp = str(line.timestamp) ? Date.parse(str(line.timestamp)!) : Number.NaN;
   const ts = Number.isFinite(stamp) ? stamp : undefined;
-  if (attachment.commandMode === "task-notification" && typeof attachment.prompt === "string") {
+  if (notifies && typeof attachment.prompt === "string") {
     // A background task reporting back; Claude answers it in a turn of its own.
     const notification = taskNotification(attachment.prompt, agents);
     return notification ? { updates: [...notification, { sessionUpdate: "ls_turn", state: "started" }], ts } : { updates: [] };
@@ -608,7 +645,7 @@ export function transcriptLine(
         });
         if (goal.success) return { updates: [{ sessionUpdate: "ls_goal", goal: goal.data }] };
       }
-      return queuedPrompt(line, options.agents);
+      return queuedPrompt(line, options.agents, options.sidechain);
     }
     case "system":
       return { updates: compaction(line) };
@@ -722,13 +759,25 @@ export function transcriptLine(
         if (options.hidden?.delete(toolUseId)) continue;
         const workflow = launched?.status === "async_launched" || launched?.status === "remote_launched";
         const teammate = launched?.status === "teammate_spawned" && (str(launched.agentId) ?? str(launched.agent_id));
-        if (!block.is_error && !launched?.error && (teammate || (launched?.isAsync === true && str(launched.agentId)) || (workflow && str(launched?.taskId))) && !options.sidechain) {
+        const asyncAgent = launched?.isAsync === true && !!str(launched.agentId);
+        const requested = !!options.agents && !!backgroundRequests.get(options.agents)?.delete(toolUseId);
+        // A sub-agent's own background agents: a reader that keeps `agents` follows them to their notification.
+        const nestedAgent = !!options.sidechain && !!options.agents && (asyncAgent || (!launched && requested && ASYNC_LAUNCH.test(resultText(block.content) ?? "")));
+        if (!block.is_error && !launched?.error && (nestedAgent || (!options.sidechain && (teammate || asyncAgent || (workflow && str(launched?.taskId)))))) {
           // An agent started in the background: the call returns at once (with
           // nothing to show) while the agent works on. Its end is a task notification.
           options.agents?.add(toolUseId);
+          if (options.agents) agentCalls.get(options.agents)?.delete(toolUseId);
+          // A teammate's lifecycle (and its card's state) is ClaudeActivity's to report.
+          if (teammate && options.agents) spawnDetails.get(options.agents)?.delete(toolUseId);
           updates.push({ sessionUpdate: "ls_turn", state: "started", parentToolCallId: toolUseId });
           continue;
         }
+        // A foreground agent's call returns when the agent is done. Its own transcript need not say so
+        // (one that hands back its report ends on that tool call, with no final reply): the result does.
+        const foreground = !!options.agents && !!agentCalls.get(options.agents)?.delete(toolUseId);
+        if (foreground) updates.push({ sessionUpdate: "ls_turn", state: "ended", parentToolCallId: toolUseId, stopReason: block.is_error === true ? "error" : "end_turn" });
+        const detail = foreground ? endedDetail(options.agents, toolUseId, block.is_error === true ? "failed" : "completed") : undefined;
         const text = resultText(block.content);
         const content: ToolCallContent[] = [...(text ? [{ type: "content" as const, content: { type: "text" as const, text } }] : []), ...resultImages(block.content)];
         updates.push({
@@ -736,6 +785,7 @@ export function transcriptLine(
           toolCallId: toolUseId,
           status: block.is_error === true ? "failed" : "completed",
           content: content.length > 0 ? content : undefined,
+          ...(detail ? { detail } : {}),
         });
         if (tracked?.name === "ExitPlanMode" && block.is_error !== true) {
           const planMarkdown = str(tracked.input.plan) ?? str(launched?.plan);
@@ -753,8 +803,8 @@ export function transcriptLine(
         }
       }
     }
-    // A real prompt starts a turn; tool results continue one.
-    if (userText) updates.push({ sessionUpdate: "ls_turn", state: "started" });
+    // A real prompt starts a turn; tool results continue one. Each prompt line records the permission mode it was sent under.
+    if (userText) updates.push({ sessionUpdate: "ls_turn", state: "started", ...(!options.sidechain && line.permissionMode === "plan" ? { mode: "plan" } : {}) });
     return { updates, ts };
   }
 
@@ -800,7 +850,21 @@ export function transcriptLine(
       if (toolName === "ExitPlanMode" && options.hidden) {
         taskTrackerOf(options.hidden)!.pending.set(toolId, { name: "ExitPlanMode", input });
       }
+      if ((toolName === "Agent" || toolName === "Task") && options.agents) {
+        const into = (map: WeakMap<Set<string>, Set<string>>) => {
+          let ids = map.get(options.agents!);
+          if (!ids) map.set(options.agents!, (ids = new Set()));
+          ids.add(toolId);
+        };
+        into(agentCalls);
+        if (input.run_in_background === true) into(backgroundRequests);
+      }
       const { title, kind, detail } = describeClaudeTool(toolName, input);
+      if ((toolName === "Agent" || toolName === "Task") && options.agents && detail?.type === "subagent") {
+        let details = spawnDetails.get(options.agents);
+        if (!details) spawnDetails.set(options.agents, (details = new Map()));
+        details.set(toolId, detail);
+      }
       updates.push({
         sessionUpdate: "tool_call",
         toolCallId: toolId,
@@ -890,10 +954,13 @@ export function readSubagents(transcriptPath: string, index?: ClaudeChildIndex):
   const updates: SessionUpdate[] = [];
   for (const file of readdirSync(dir)) {
     if (!file.startsWith("agent-") || !file.endsWith(".jsonl")) continue;
-    let parent = index.children.get(file.slice(6, -6))?.call;
+    const linked = index.children.get(file.slice(6, -6));
+    let parent = linked?.call;
+    let meta: Json | undefined;
     try {
       const metaPath = join(dir, file.replace(/\.jsonl$/, ".meta.json"));
-      if (ownedFile(root, metaPath)) parent ??= str(obj(JSON.parse(readFileSync(metaPath, "utf8")))?.toolUseId);
+      if (ownedFile(root, metaPath)) meta = obj(JSON.parse(readFileSync(metaPath, "utf8")));
+      parent ??= str(meta?.toolUseId);
     } catch {
       // A launch result can associate the child before its sidecar exists.
     }
@@ -901,11 +968,13 @@ export function readSubagents(transcriptPath: string, index?: ClaudeChildIndex):
     if (!parent || !ownedFile(root, transcript)) continue;
     const hidden = new Set<string>();
     const seen = new Set<string>();
+    const agents = new Set<string>();
+    const own = isClaudeFork(meta, linked) ? forkOwnLines(parent) : undefined;
     for (const raw of readFileSync(transcript, "utf8").split("\n")) {
-      if (!raw.trim()) continue;
-      const result = transcriptLine(raw, { sidechain: true, hidden, seen });
+      if (!raw.trim() || (own && !own(raw))) continue;
+      const result = transcriptLine(raw, { sidechain: true, hidden, seen, agents });
       for (const update of result.updates) {
-        const nested = nestUnder(update, parent);
+        const nested = nestChildUpdate(update, parent);
         if (!nested) continue;
         if (result.ts !== undefined) transcriptTimes.set(nested, result.ts);
         updates.push(nested);
@@ -914,6 +983,31 @@ export function readSubagents(transcriptPath: string, index?: ClaudeChildIndex):
   }
   // Parallel sub-agents: one timeline, in time order (sort is stable within each).
   return updates.sort((a, b) => (transcriptTimes.get(a) ?? 0) - (transcriptTimes.get(b) ?? 0));
+}
+
+/**
+ * One of a sub-agent's updates, under the call that spawned it. What already names its own parent
+ * (an agent this sub-agent started in the background) keeps it. The spawning call itself is the
+ * parent transcript's: a copy of it in the child (a fork's launch) would nest the call under itself.
+ */
+export function nestChildUpdate(update: SessionUpdate, parent: string): SessionUpdate | undefined {
+  if ((update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") && update.toolCallId === parent) return undefined;
+  return "parentToolCallId" in update && update.parentToolCallId ? update : nestUnder(update, parent);
+}
+
+/**
+ * Updates from several child transcripts, read one file after another, in time order. One without
+ * a time keeps its place after the update before it (or goes last, as `mergeByTime` places it).
+ * Unsorted, a later file's start lands after an earlier file's end: a nested agent's turn reads as
+ * started again after it finished.
+ */
+export function byTime(updates: SessionUpdate[]): SessionUpdate[] {
+  let last = Number.POSITIVE_INFINITY;
+  const keyed = updates.map((update, index) => {
+    last = transcriptTimes.get(update) ?? last;
+    return { update, index, ts: last };
+  });
+  return keyed.sort((a, b) => a.ts - b.ts || a.index - b.index).map((entry) => entry.update);
 }
 
 /** Interleaves sub-agent updates into the session's by time, keeping each list's order. */

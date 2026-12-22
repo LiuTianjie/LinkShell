@@ -105,7 +105,7 @@ import WebKit
       Task { @MainActor in
         guard let self, self.generation == current else { return }
         let detail = String(data: self.stderr, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        self.fail(detail.isEmpty ? "工作台服务已退出，请重新连接。" : "工作台启动失败：\(detail)")
+        self.fail(detail.isEmpty ? "工作台服务已退出，请重新连接。" : DesktopText.workspaceStartFailed(detail))
       }
     }
     do {
@@ -115,7 +115,7 @@ import WebKit
         guard !Task.isCancelled, let self, self.generation == current, self.readyURL == nil else { return }
         self.fail("工作台启动超时。请确认配套 CLI 可用后重试。")
       }
-    } catch { fail("无法启动工作台：\(error.localizedDescription)") }
+    } catch { fail(DesktopText.workspaceCannotStart(error.localizedDescription)) }
   }
 
   private func receive(_ data: Data, generation current: UUID) {
@@ -167,10 +167,10 @@ import WebKit
   func confirmDiscard(continuing title: String) async -> Bool {
     let alert = NSAlert()
     alert.alertStyle = .warning
-    alert.messageText = "部分草稿或设置尚未确认保存"
-    alert.informativeText = "保存请求失败或等待超时。你可以返回工作台重试；继续可能丢失最近的修改。"
-    alert.addButton(withTitle: "返回工作台")
-    alert.addButton(withTitle: title)
+    alert.messageText = DesktopText.tr("部分草稿或设置尚未确认保存")
+    alert.informativeText = DesktopText.tr("保存请求失败或等待超时。你可以返回工作台重试；继续可能丢失最近的修改。")
+    alert.addButton(withTitle: DesktopText.tr("返回工作台"))
+    alert.addButton(withTitle: DesktopText.tr(title))
     guard let window = webView.window else { return alert.runModal() == .alertSecondButtonReturn }
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
@@ -201,7 +201,7 @@ import WebKit
     setPageVisible(false)
     stop()
     loading = false
-    problem = message.replacingOccurrences(of: "desktop=[A-Za-z0-9_-]+", with: "desktop=[已隐藏]", options: .regularExpression)
+    problem = message.replacingOccurrences(of: "desktop=[A-Za-z0-9_-]+", with: "desktop=[\(DesktopText.tr("已隐藏"))]", options: .regularExpression)
   }
 
   func setManaging(_ value: Bool) {
@@ -496,10 +496,10 @@ extension DesktopWorkspace: WKNavigationDelegate {
   }
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { stopNativeScreen(); leaveScreenFullScreen(); contentFocused = false }
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-    if (error as NSError).code != NSURLErrorCancelled { loading = false; problem = "无法打开工作台：\(error.localizedDescription)" }
+    if (error as NSError).code != NSURLErrorCancelled { loading = false; problem = DesktopText.workspaceCannotOpen(error.localizedDescription) }
   }
   func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-    if (error as NSError).code != NSURLErrorCancelled { loading = false; problem = "工作台载入失败：\(error.localizedDescription)" }
+    if (error as NSError).code != NSURLErrorCancelled { loading = false; problem = DesktopText.workspaceLoadFailed(error.localizedDescription) }
   }
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     stopNativeScreen(); leaveScreenFullScreen()
@@ -531,19 +531,19 @@ extension DesktopWorkspace: WKUIDelegate {
     panel.canChooseDirectories = parameters.allowsDirectories
     panel.canChooseFiles = true
     panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-    panel.prompt = "选择"
+    panel.prompt = DesktopText.tr("选择")
     if let window = webView.window { panel.beginSheetModal(for: window) { completionHandler($0 == .OK ? panel.urls : nil) } }
     else { completionHandler(nil) }
   }
   func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
     guard policy?.allowsBridge(from: frame.request.url, mainFrame: frame.isMainFrame) == true, let window = webView.window else { completionHandler(); return }
-    let alert = NSAlert(); alert.messageText = "LinkShell"; alert.informativeText = message; alert.addButton(withTitle: "好")
+    let alert = NSAlert(); alert.messageText = "LinkShell"; alert.informativeText = message; alert.addButton(withTitle: DesktopText.tr("好"))
     alert.beginSheetModal(for: window) { _ in completionHandler() }
   }
   func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
     guard policy?.allowsBridge(from: frame.request.url, mainFrame: frame.isMainFrame) == true, let window = webView.window else { completionHandler(false); return }
     let alert = NSAlert(); alert.messageText = "LinkShell"; alert.informativeText = message
-    alert.addButton(withTitle: "继续"); alert.addButton(withTitle: "取消")
+    alert.addButton(withTitle: DesktopText.tr("继续")); alert.addButton(withTitle: DesktopText.tr("取消"))
     alert.beginSheetModal(for: window) { completionHandler($0 == .alertFirstButtonReturn) }
   }
 }
@@ -554,14 +554,14 @@ extension DesktopWorkspace: WKDownloadDelegate {
     let panel = NSSavePanel()
     panel.nameFieldStringValue = URL(fileURLWithPath: suggestedFilename).lastPathComponent
     panel.canCreateDirectories = true
-    panel.prompt = "保存"
+    panel.prompt = DesktopText.tr("保存")
     panel.beginSheetModal(for: window) { completionHandler($0 == .OK ? panel.url : nil) }
   }
   func downloadDidFinish(_ download: WKDownload) { downloads.removeValue(forKey: ObjectIdentifier(download)) }
   func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
     downloads.removeValue(forKey: ObjectIdentifier(download))
     guard (error as NSError).code != NSURLErrorCancelled, let window = webView.window else { return }
-    let alert = NSAlert(); alert.messageText = "文件未能保存"; alert.informativeText = error.localizedDescription
+    let alert = NSAlert(); alert.messageText = DesktopText.tr("文件未能保存"); alert.informativeText = error.localizedDescription
     alert.beginSheetModal(for: window)
   }
 }

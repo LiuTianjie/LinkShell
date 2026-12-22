@@ -146,15 +146,21 @@ export function WebRtcScreenStage({
     receiverState.picture.height > 0
       ? receiverState.picture.width / receiverState.picture.height
       : undefined;
+  // The picture's aspect is unknown again after every reconnect. On a host without in-band
+  // configure a new width bucket means a reconnect, so fitting without the aspect and then
+  // with it flipped between two buckets forever; the last known aspect keeps one answer.
+  const lastAspectRef = useRef<number | undefined>(undefined);
+  if (aspect !== undefined) lastAspectRef.current = aspect;
+  const fitAspect = aspect ?? lastAspectRef.current;
 
   const autoFittedPx = useMemo(
     () =>
       fittedScreenWidth(
         { width: captureSize.width, height: captureSize.height },
         captureSize.dpr,
-        aspect,
+        fitAspect,
       ),
-    [aspect, captureSize.dpr, captureSize.height, captureSize.width],
+    [fitAspect, captureSize.dpr, captureSize.height, captureSize.width],
   );
 
   const targetWidthPx = useMemo(
@@ -202,6 +208,7 @@ export function WebRtcScreenStage({
       const measuredAuto = fittedScreenWidth(
         { width: viewportNode.clientWidth, height: viewportNode.clientHeight },
         dpr,
+        lastAspectRef.current,
       );
       initialWidth = chosenScreenWidth(initial.widthChoice, measuredAuto);
     }

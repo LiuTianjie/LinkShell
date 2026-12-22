@@ -14,6 +14,7 @@ import { Icon } from "./icon";
 import { PressableFeedback, PressedWash } from "./pressable-feedback";
 import { OwnedFloatingMenu, type FloatingMenuHandle } from "./app-menu";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
 import { useActions } from "@/lib/client";
 import { confirmDelete, renameSession, toggleArchived } from "@/lib/session-actions";
 import {
@@ -24,7 +25,7 @@ import {
   usePinnedSessionIds,
   useSnoozedSessions,
 } from "@/lib/session-attention";
-import { StatusDot, stateColor } from "./status";
+import { StatusDot, sessionDot } from "./status";
 
 /** The agent tile beside a row's title. */
 const ICON = 20;
@@ -43,23 +44,23 @@ export function openSession(sessionId: string) {
 
 /** Agent tile with a status badge in its corner. */
 export function SessionAvatar({ session, size = 36 }: { session: SessionSummary; size?: number }) {
-  const showBadge = session.state !== "idle" || needsUserInput(session);
+  const dot = sessionDot(session);
   return (
     <View style={{ width: size, height: size }}>
       <AgentTile agent={session.agent} size={size} dimmed={session.state === "offline"} />
-      {showBadge ? (
+      {dot.marked ? (
         <View
           style={{
             position: "absolute",
             right: size < 28 ? -4 : -3,
             bottom: size < 28 ? -4 : -3,
             padding: size < 28 ? 1.5 : 2,
-            borderRadius: 6,
+            // A ring round the status dot: a circle, like the dot.
+            borderRadius: 999,
             backgroundColor: colors.card,
           }}
         >
-          {/* A question is waiting on the user even while the agent keeps running. */}
-          <StatusDot color={needsUserInput(session) ? colors.waiting : stateColor(session.state)} />
+          <StatusDot color={dot.color} />
         </View>
       ) : null}
     </View>
@@ -67,9 +68,10 @@ export function SessionAvatar({ session, size = 36 }: { session: SessionSummary;
 }
 
 export function UserInputBadge() {
+  const { pick } = useLocale();
   return (
     <View style={{ backgroundColor: colors.waitingSoft, borderRadius: radius.chip, borderCurve: "continuous", paddingHorizontal: 8, paddingVertical: 3 }}>
-      <Text style={[type.caption, { color: colors.waiting, fontWeight: "600" }]}>等你回答</Text>
+      <Text style={[type.caption, { color: colors.waiting, fontWeight: "600" }]}>{pick({ zh: "等你回答", en: "Question", ja: "回答待ち" })}</Text>
     </View>
   );
 }
@@ -161,7 +163,7 @@ export function ListRow({
             <Text
               numberOfLines={1}
               style={[
-                titleMono ? { fontFamily: mono, fontSize: 14.5, lineHeight: 21 } : type.callout,
+                titleMono ? { fontFamily: mono, fontSize: 15, lineHeight: 21 } : type.callout,
                 { flex: 1, minWidth: 0, fontWeight: titleMono ? "400" : "600", color: colors.label },
               ]}
             >
@@ -257,9 +259,10 @@ export const SessionRow = memo(function SessionRow({
   const branch = session.worktree?.branch;
   const title = sessionTitle(session);
   const actions = useActions();
+  const { pick } = useLocale();
   const menu: RowMenuItem[] = [
     {
-      title: pinned ? "取消置顶" : "置顶会话",
+      title: pinned ? pick({ zh: "取消置顶", en: "Unpin", ja: "ピン留めを外す" }) : pick({ zh: "置顶会话", en: "Pin", ja: "ピン留め" }),
       icon: pinned ? { sf: "pin.slash", md: "push_pin" } : { sf: "pin.fill", md: "push_pin" },
       onPress: () => {
         haptics.selection();
@@ -270,7 +273,7 @@ export const SessionRow = memo(function SessionRow({
       ? [
           snoozed
             ? {
-                title: "取消稍后提醒",
+                title: pick({ zh: "取消稍后提醒", en: "Cancel Snooze", ja: "あとでを解除" }),
                 icon: { sf: "bell.fill", md: "notifications_active" } as const,
                 onPress: () => {
                   haptics.selection();
@@ -278,7 +281,7 @@ export const SessionRow = memo(function SessionRow({
                 },
               }
             : {
-                title: "稍后处理（1 小时）",
+                title: pick({ zh: "稍后处理（1 小时）", en: "Snooze for 1 Hour", ja: "あとで（1 時間）" }),
                 icon: { sf: "clock", md: "schedule" } as const,
                 onPress: () => {
                   haptics.selection();
@@ -287,20 +290,20 @@ export const SessionRow = memo(function SessionRow({
               },
         ]
       : []),
-    { title: "重命名", icon: { sf: "pencil", md: "edit" }, onPress: () => renameSession(session) },
+    { title: pick({ zh: "重命名", en: "Rename", ja: "名前を変更" }), icon: { sf: "pencil", md: "edit" }, onPress: () => renameSession(session) },
     {
-      title: session.archived ? "取消归档" : "归档",
+      title: session.archived ? pick({ zh: "取消归档", en: "Unarchive", ja: "アーカイブ解除" }) : pick({ zh: "归档", en: "Archive", ja: "アーカイブ" }),
       icon: session.archived ? { sf: "tray.and.arrow.up", md: "unarchive" } : { sf: "archivebox", md: "archive" },
       onPress: () => void toggleArchived(session, actions),
     },
-    { title: "删除", icon: { sf: "trash", md: "delete" }, destructive: true, onPress: () => confirmDelete(session, actions) },
+    { title: pick({ zh: "删除", en: "Delete", ja: "削除" }), icon: { sf: "trash", md: "delete" }, destructive: true, onPress: () => confirmDelete(session, actions) },
   ];
   const detail = running
     ? activityText(session.activity)
     : failed
       ? session.preview
         ? plainPreview(session.preview)
-        : "上一轮出错了"
+        : pick({ zh: "上一轮出错了", en: "Last turn failed", ja: "前回のターンでエラー" })
       : session.preview
         ? plainPreview(session.preview)
         : undefined;
@@ -327,7 +330,7 @@ export const SessionRow = memo(function SessionRow({
       detailColor={running ? colors.running : failed ? colors.danger : colors.secondaryLabel}
       position={position}
       onPress={onPress ?? (() => openSession(session.id))}
-      accessibilityLabel={[title, project, look.name, detail].filter(Boolean).join("，")}
+      accessibilityLabel={[title, project, look.name, detail].filter(Boolean).join(pick({ zh: "，", en: ", ", ja: "、" }))}
       menu={menu}
     />
   );

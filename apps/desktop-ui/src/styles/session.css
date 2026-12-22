@@ -35,8 +35,8 @@
 
   .ls-new-session-heading {
     margin: 0;
-    font-size: 22px;
-    line-height: 28px;
+    font-size: 24px;
+    line-height: 30px;
     font-weight: 600;
     letter-spacing: -0.02em;
     color: var(--ls-fg);
@@ -63,7 +63,7 @@
     min-block-size: 46px;
     padding-inline: 12px;
     padding-block: 8px;
-    border-radius: var(--ls-radius-lg);
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--ls-border);
     background: var(--ls-control-bg, var(--ls-card));
     box-shadow:
@@ -123,7 +123,17 @@
     box-shadow: var(--ls-focus-ring);
   }
 
+  .ls-agent-card > :first-child {
+    flex-shrink: 0;
+  }
+
+  .ls-agent-card-text {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+  }
+
   .ls-agent-card-name {
+    display: block;
     font-size: var(--ls-text-base);
     line-height: 18px;
     font-weight: 600;
@@ -134,12 +144,24 @@
   }
 
   .ls-agent-card-meta {
-    font-size: var(--ls-text-xs);
-    line-height: 15px;
+    display: block;
+    font-size: var(--ls-text-sm);
+    line-height: 16px;
     color: var(--ls-fg-3);
     overflow: clip;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .ls-new-session.ls-new-session--placeholder {
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+
+  .ls-new-session-note {
+    font-size: var(--ls-text-base);
+    color: var(--ls-fg-3);
   }
 
   /* Working Directory & Git Worktree Pills */
@@ -244,7 +266,7 @@
   }
 
   .ls-composer-chip-desc {
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-xs);
     color: var(--ls-fg-3);
     white-space: normal;
@@ -272,7 +294,7 @@
 
   .ls-dir-path-bar .ls-input {
     font-family: var(--font-mono);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
   }
 
   .ls-dir-places {
@@ -292,7 +314,7 @@
     border-radius: var(--ls-radius-sm);
     background: var(--ls-plain);
     color: var(--ls-fg-2);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 500;
     cursor: pointer;
     transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
@@ -360,7 +382,25 @@
     color: var(--ls-fg-3);
   }
 
+  .ls-dir-entry > svg {
+    flex-shrink: 0;
+  }
+
+  .ls-dir-entry-name {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-dir-entry-name[data-project="true"] {
+    font-weight: 500;
+  }
+
   .ls-dir-entry-path {
+    flex: 0 1 auto;
+    min-inline-size: 0;
     margin-inline-start: auto;
     max-inline-size: 220px;
     font-family: var(--font-mono);
@@ -394,11 +434,16 @@
     background: var(--ls-fill);
     color: var(--ls-fg-2);
     font-family: var(--font-mono);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: 1;
   }
 
+  .ls-session-branch-chip > svg {
+    flex-shrink: 0;
+  }
+
   .ls-session-branch-chip > span {
+    min-inline-size: 0;
     overflow: clip;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -441,6 +486,24 @@
     cursor: pointer;
   }
 
+  .ls-outline-item > .ls-badge {
+    flex-shrink: 0;
+  }
+
+  .ls-outline-item__label {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-outline-empty {
+    padding: 14px;
+    font-size: var(--ls-text-sm);
+    color: var(--ls-fg-3);
+    text-align: center;
+  }
+
   .ls-outline-item:hover {
     background: var(--ls-hover);
     color: var(--ls-fg);
@@ -472,7 +535,7 @@
   }
 
   .ls-session-find-count {
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-variant-numeric: tabular-nums;
     color: var(--ls-fg-3);
     min-inline-size: 48px;
@@ -481,7 +544,7 @@
   .ls-search-mark {
     background: var(--ls-waiting-soft);
     color: var(--ls-fg);
-    border-radius: 3px;
+    border-radius: var(--ls-radius-xs);
     padding-inline: 2px;
   }
 
@@ -638,7 +701,7 @@
     display: flex;
     justify-content: center;
     padding-block: 10px 2px;
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-xs);
     font-variant-numeric: tabular-nums;
     color: var(--ls-fg-3);
@@ -652,7 +715,7 @@
     gap: 10px;
     padding-block: 6px;
     color: var(--ls-fg-3);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-xs);
   }
 
@@ -776,7 +839,7 @@
     gap: 6px;
     min-block-size: 28px;
     padding-inline: 12px;
-    border-radius: 999px;
+    border-radius: var(--ls-radius-sm);
     border: 1px solid var(--ls-border-strong);
     background: var(--ls-popover);
     color: var(--ls-fg);
@@ -830,11 +893,20 @@
     contain: layout style;
   }
 
+  /* The turn's mode (Boost, Swarm…): a quiet label above the message that started it. */
+  .ls-turn-mode {
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-size: var(--ls-text-xs);
+    font-weight: 500;
+    color: var(--ls-fg-2);
+  }
+
   .ls-turn-user-bubble {
     max-inline-size: min(80%, 600px);
     padding-inline: 15px;
     padding-block: 10px;
-    border-radius: 16px;
+    border-radius: var(--ls-radius-xl);
     background: var(--ls-user-bubble, light-dark(#f0f2f5, #181a1f));
     border: 1px solid var(--ls-border);
     box-shadow: var(
@@ -855,7 +927,7 @@
     align-items: center;
     gap: 4px;
     min-block-size: 26px;
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     color: var(--ls-fg-3);
     opacity: 0;
     transition: opacity 120ms ease;
@@ -897,6 +969,73 @@
     border: 1px solid var(--ls-border);
     object-fit: cover;
     cursor: zoom-in;
+  }
+
+  .ls-user-image-thumb--placeholder {
+    display: grid;
+    place-items: center;
+    inline-size: 72px;
+    block-size: 72px;
+    background-color: var(--ls-inset);
+    color: var(--ls-fg-3);
+    cursor: default;
+  }
+
+  .ls-user-image-thumb--placeholder[data-openable="true"] {
+    cursor: pointer;
+  }
+
+  .ls-turn-user-mail {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .ls-turn-user-mail[data-before-text="true"] {
+    margin-block-end: 8px;
+  }
+
+  .ls-turn-user-mail__item {
+    font-size: var(--ls-text-sm);
+    color: var(--ls-fg-2);
+    overflow-wrap: anywhere;
+  }
+
+  .ls-turn-user-mail__item > strong {
+    color: var(--ls-fg);
+  }
+
+  .ls-turn-user-replies {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .ls-turn-user-replies__item {
+    font-size: var(--ls-text-base);
+    overflow-wrap: anywhere;
+  }
+
+  .ls-turn-user-replies__item > span {
+    color: var(--ls-fg-3);
+  }
+
+  .ls-turn-user-replies__item > strong {
+    font-weight: 500;
+  }
+
+  .ls-turn-user-meta__failed {
+    min-inline-size: 0;
+    color: var(--ls-fg-2);
+    overflow-wrap: anywhere;
+  }
+
+  .ls-driver-change-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--ls-text-sm);
+    color: var(--ls-fg-3);
   }
 
   /* Agent Turn & Editorial Markdown (Unboxed breathable prose) */
@@ -981,7 +1120,7 @@
     margin-block-start: 0;
   }
 
-  .ls-markdown h1 { font-size: 18px; line-height: 24px; }
+  .ls-markdown h1 { font-size: var(--ls-text-xl); line-height: var(--ls-leading-xl); }
   .ls-markdown h2 { font-size: 16px; line-height: 22px; }
   .ls-markdown h3 { font-size: 14px; line-height: 20px; }
 
@@ -1146,14 +1285,16 @@
     margin-block: 0;
   }
 
+  /* A row of its own above the table: floating over the header covered its right-hand cells.
+     It keeps its height while hidden so revealing it on hover moves nothing. */
   .ls-md-table-actions {
-    position: absolute;
-    inset-block-start: 6px;
-    inset-inline-end: 6px;
-    z-index: 2;
-    display: inline-flex;
+    display: flex;
+    justify-content: flex-end;
     align-items: center;
+    flex-wrap: wrap;
     gap: 4px;
+    min-block-size: 24px;
+    margin-block-end: 4px;
     opacity: 0;
     transition: opacity 120ms ease-out;
   }
@@ -1165,6 +1306,7 @@
   }
 
   .ls-md-table-btn {
+    flex-shrink: 0;
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -1172,11 +1314,12 @@
     padding-inline: 8px;
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius-sm);
-    background-color: color-mix(in srgb, var(--ls-card) 92%, transparent);
-    backdrop-filter: blur(8px);
+    background-color: var(--ls-card);
     color: var(--ls-fg-2);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
     cursor: pointer;
     transition: background-color 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out;
   }
@@ -1282,6 +1425,7 @@
   }
 
   .ls-markdown :not(pre) > code[role="button"] {
+    cursor: pointer;
     transition: background-color 110ms ease-out, border-color 110ms ease-out, color 110ms ease-out;
   }
 
@@ -1299,7 +1443,7 @@
   /* Shiki Code Fence (`overflow: clip` per MWG `css-layout`) */
   .ls-code-fence {
     margin-block: 10px 14px;
-    border-radius: var(--ls-radius-lg);
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--ls-border);
     background: var(--ls-code);
     contain: layout style;
@@ -1330,7 +1474,7 @@
 
   .ls-code-lang {
     font-family: var(--font-mono);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     color: var(--ls-fg-3);
   }
 
@@ -1436,7 +1580,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-xs);
     color: var(--ls-fg-3);
   }
@@ -1483,7 +1627,7 @@
    * ONLY genuine subagent/workflow failures use --ls-danger! */
   .ls-step-failure-note {
     color: var(--ls-fg-3);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
   }
 
   .ls-step-failure-note[data-agent-failed="true"] {
@@ -1496,7 +1640,7 @@
     align-items: center;
     gap: 5px;
     font-family: var(--font-mono);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
   }
@@ -1601,7 +1745,7 @@
 
   .ls-tool-subject[data-code="true"] {
     font-family: var(--font-mono);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 400;
     padding-inline: 5px;
     padding-block: 1px;
@@ -1612,7 +1756,7 @@
 
   .ls-tool-note {
     color: var(--ls-fg-3);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     flex-shrink: 0;
     white-space: nowrap;
   }
@@ -1634,7 +1778,7 @@
     background: transparent;
     color: var(--ls-fg-2);
     font-family: var(--font-sans);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 500;
     cursor: pointer;
     transition: background-color 110ms ease-out, color 110ms ease-out;
@@ -1668,7 +1812,7 @@
 
   .ls-tool-exit-note {
     font-family: var(--font-mono);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     color: var(--ls-fg-3);
     padding-inline: 4px;
   }
@@ -1678,7 +1822,7 @@
     padding: 0;
     margin-inline: 0;
     margin-block: 2px;
-    border-radius: var(--ls-radius-lg);
+    border-radius: var(--ls-radius-md);
     border: var(--ls-hairline, 1px) solid var(--ls-border);
     background: var(--ls-card);
     overflow: clip;
@@ -1693,7 +1837,7 @@
     padding: 7px 12px;
     background: var(--ls-bg);
     border-block-end: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-xs);
     font-variant-numeric: tabular-nums;
     color: var(--ls-fg-2);
@@ -1715,7 +1859,7 @@
     background: transparent;
     color: var(--ls-fg-2);
     font-family: var(--font-sans);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 500;
     cursor: pointer;
     flex-shrink: 0;
@@ -1748,7 +1892,7 @@
     background: var(--ls-bg);
     color: var(--ls-fg-2);
     font-family: var(--font-sans);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 500;
     cursor: pointer;
     transition: background-color 110ms ease-out, color 110ms ease-out;
@@ -1765,7 +1909,7 @@
   }
 
   .ls-subagent-card {
-    border-radius: var(--ls-radius-lg);
+    border-radius: var(--ls-radius-md);
     border: var(--ls-hairline, 1px) solid var(--ls-border);
     background: var(--ls-card);
     overflow: clip;
@@ -1854,20 +1998,26 @@
     overflow: clip;
     text-overflow: ellipsis;
     white-space: nowrap;
-    flex-shrink: 0;
+    flex: 0 1 auto;
+    min-inline-size: 0;
     max-inline-size: 220px;
   }
 
+  /* Gives way before the title: a long model id must not run under the status and Cancel. */
   .ls-subagent-model {
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     color: var(--ls-fg-3);
     font-family: var(--font-mono);
-    flex-shrink: 0;
+    flex: 0 2 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .ls-subagent-inline-task,
   .ls-subagent-subtitle {
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-xs);
     color: var(--ls-fg-2);
     overflow: clip;
@@ -1881,7 +2031,7 @@
     align-items: center;
     gap: 8px;
     flex-shrink: 0;
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-variant-numeric: tabular-nums;
   }
 
@@ -1909,7 +2059,7 @@
 
   /* Diff Block (Unified & Split + Line Review Comments) */
   .ls-diff-block {
-    border-radius: var(--ls-radius-lg);
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--ls-border);
     background: var(--ls-code);
     contain: layout style;
@@ -1937,12 +2087,15 @@
     background: transparent;
     color: var(--ls-fg);
     font-family: var(--font-mono);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 500;
     cursor: pointer;
   }
 
+  /* `overflow: clip` is not a scroll container, so the span also needs `min-inline-size: 0`
+     before it will shrink and show its ellipsis. */
   .ls-diff-path > span {
+    min-inline-size: 0;
     overflow: clip;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -2005,7 +2158,7 @@
     padding-block: 2px;
     background: var(--ls-inset);
     color: var(--ls-fg-3);
-    font-size: 11px;
+    font-size: var(--ls-text-sm);
     border-block: 1px solid var(--ls-border-subtle);
   }
 
@@ -2019,7 +2172,7 @@
     background: var(--ls-inset);
     color: var(--ls-fg-2);
     font-family: var(--font-sans);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     text-align: center;
     cursor: pointer;
     transition: background-color 120ms ease-out, color 120ms ease-out;
@@ -2042,7 +2195,7 @@
     inline-size: 42px;
     padding-inline: 6px;
     text-align: end;
-    color: var(--ls-fg-4);
+    color: var(--ls-fg-3);
     font-variant-numeric: tabular-nums;
     user-select: none;
   }
@@ -2124,6 +2277,16 @@
     overflow-wrap: anywhere;
   }
 
+  /* A review comment is user text: an unbroken URL must not push the delete button out. */
+  .ls-diff-saved-comment > div {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-diff-saved-comment__line {
+    margin-inline-end: 6px;
+  }
+
   .ls-diff-saved-comment {
     display: flex;
     align-items: center;
@@ -2167,7 +2330,7 @@
 
   /* Plan, Notice, Error & Live Activity Rows */
   .ls-plan-card {
-    border-radius: var(--ls-radius-lg);
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--ls-border);
     background: var(--ls-card);
     box-shadow: var(
@@ -2188,6 +2351,30 @@
     padding: 10px 14px;
     border-block-end: 1px solid var(--ls-border-subtle);
     background: var(--ls-bg);
+  }
+
+  .ls-plan-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+    font-size: var(--ls-text-base);
+    font-weight: 600;
+  }
+
+  .ls-plan-title > span {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-plan-header > .ls-badge {
+    flex-shrink: 0;
+  }
+
+  .ls-plan-markdown {
+    padding: 8px 14px 12px;
   }
 
   .ls-plan-entries {
@@ -2221,11 +2408,45 @@
     align-items: flex-start;
     gap: 8px;
     padding: 10px 14px;
-    border-radius: var(--ls-radius-lg);
+    border-radius: var(--ls-radius-md);
     border: var(--ls-hairline, 1px) solid var(--ls-border);
     background: var(--ls-surface-2, var(--ls-bg));
     font-size: var(--ls-text-sm);
     color: var(--ls-fg-2);
+  }
+
+  /* Transient session notices span the workspace under the header, as a strip, not a card. */
+  .ls-notice-card.ls-notice-card--strip {
+    align-items: center;
+    border-radius: 0;
+    border-inline: 0;
+    border-block-start: 0;
+  }
+
+  .ls-notice-card__text {
+    flex: 1 1 auto;
+  }
+
+  .ls-session-workspace.ls-session-workspace--placeholder {
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ls-session-workspace--placeholder[data-padded="true"] {
+    padding: 24px;
+  }
+
+  .ls-session-workspace__status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--ls-text-base);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-notice-card__title {
+    font-weight: 500;
+    color: var(--ls-fg);
   }
 
   .ls-notice-card[data-level="warning"] {
@@ -2235,7 +2456,7 @@
 
   /* Calm Session Error Card: uniform 1px border on all 4 sides, zero colored left stripes (#73) */
   .ls-error-card {
-    border-radius: var(--ls-radius-lg);
+    border-radius: var(--ls-radius-md);
     border: var(--ls-hairline, 1px) solid var(--ls-border);
     background: var(--ls-surface-2, var(--ls-bg));
     padding: 11px 14px;
@@ -2275,7 +2496,7 @@
     background: transparent;
     color: var(--ls-fg-3);
     font-family: var(--font-sans);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 500;
     cursor: pointer;
     transition: color 100ms ease-out;
@@ -2288,12 +2509,44 @@
   .ls-error-card__toggle:focus-visible {
     outline: 2px solid var(--ls-accent);
     outline-offset: 2px;
-    border-radius: 3px;
+    border-radius: var(--ls-radius-xs);
+  }
+
+  /* A settled permission: the command gives way, what happened to it stays whole. */
+  .ls-permission-result-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+    font-size: var(--ls-text-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-permission-result-row__title {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-permission-result-row__outcome {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  /* Urls, paths and raw JSON have no break points and would leave the card. */
+  .ls-error-title > span,
+  .ls-notice-card > span,
+  .ls-notice-card > div,
+  .ls-plan-entry > span {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
   }
 
   .ls-live-row {
     display: inline-flex;
     align-items: center;
+    max-inline-size: 100%;
     gap: 8px;
     padding-inline: 2px;
     padding-block: 4px;
@@ -2306,38 +2559,74 @@
     color: var(--ls-fg-3);
   }
 
-  .ls-live-label {
-    color: var(--ls-fg-2);
+  /* The running turn's mode (Boost, Swarm…) keeps its width beside a long activity text. */
+  .ls-live-mode {
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-weight: 500;
+    color: var(--ls-fg);
   }
 
-  /* GPU-composited calm streaming text shimmer (zero main-thread paint; disabled for reduced motion) */
+  /* A tool's own running text can be any length: it is cut, the clock and Stop keep their size. */
+  .ls-live-label {
+    color: var(--ls-fg-2);
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* The visual system allows one moving thing on a running row: a light passing across the
+     text ("文字微光"). An opacity loop read as pulsing, which it bans. The highlight is clipped
+     to the glyphs, so it is the text itself that shimmers, never a decorated surface. */
   .ls-live-row:not([data-quiet="true"]) .ls-live-label {
     color: var(--ls-fg-2);
-    will-change: opacity;
-    animation: ls-live-sheen 2s ease-in-out infinite;
+    background-image: linear-gradient(
+      90deg,
+      var(--ls-fg-2) 0%,
+      var(--ls-fg-2) 40%,
+      var(--ls-fg) 50%,
+      var(--ls-fg-2) 60%,
+      var(--ls-fg-2) 100%
+    );
+    background-size: 250% 100%;
+    background-position: 100% 0;
+    background-clip: text;
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: ls-live-sheen 2.4s linear infinite;
   }
 
   @keyframes ls-live-sheen {
-    0%,
-    100% {
-      opacity: 0.62;
+    from {
+      background-position: 100% 0;
     }
-    50% {
-      opacity: 1;
+    to {
+      background-position: 0% 0;
     }
   }
 
   @media (prefers-reduced-motion: reduce) {
     .ls-live-row:not([data-quiet="true"]) .ls-live-label {
-      will-change: auto;
-      opacity: 1;
       animation: none;
+      background-image: none;
+      -webkit-text-fill-color: currentColor;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .ls-live-row:not([data-quiet="true"]) .ls-live-label {
+      animation: none;
+      background-image: none;
+      -webkit-text-fill-color: currentColor;
     }
   }
 
   .ls-live-elapsed {
+    flex-shrink: 0;
+    white-space: nowrap;
     font-family: var(--font-mono);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-variant-numeric: tabular-nums;
     color: var(--ls-fg-3);
   }
@@ -2345,6 +2634,8 @@
   .ls-live-stop-btn {
     display: inline-flex;
     align-items: center;
+    flex-shrink: 0;
+    white-space: nowrap;
     min-block-size: 22px;
     padding-inline: 8px;
     border-radius: var(--ls-radius-xs);
@@ -2359,7 +2650,7 @@
     );
     color: var(--ls-fg-2);
     font-family: var(--font-sans);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 500;
     cursor: pointer;
     transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
@@ -2378,7 +2669,7 @@
    * ========================================================================== */
   .ls-approval-card,
   .ls-async-question-card {
-    border-radius: 12px;
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--ls-border-strong);
     background: var(--ls-card);
     box-shadow:
@@ -2439,6 +2730,61 @@
     gap: 10px;
   }
 
+  .ls-async-question-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* A question title can run to two lines; the badge stays on the first. */
+  .ls-async-question-header {
+    align-items: flex-start;
+  }
+
+  .ls-async-question-header .ls-approval-icon {
+    margin-block-start: 1px;
+  }
+
+  .ls-async-question-header .ls-approval-title {
+    flex: 1 1 auto;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-async-question-badge {
+    margin-inline-start: auto;
+  }
+
+  .ls-async-question-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  /* Options are agent text, sometimes a whole sentence: wrap inside the card instead of being
+     clipped by its `overflow: clip`. */
+  .ls-btn.ls-async-question-option {
+    flex-shrink: 1;
+    max-inline-size: 100%;
+    block-size: auto;
+    min-block-size: 28px;
+    padding-block: 4px;
+    white-space: normal;
+    text-align: start;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-btn.ls-async-question-option .ls-btn__body {
+    justify-content: flex-start;
+  }
+
+  .ls-async-question-reply {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
   .ls-approval-pre {
     margin: 0;
     padding: 10px 12px;
@@ -2446,7 +2792,7 @@
     overflow: auto;
     border-radius: 8px;
     border: 1px solid var(--ls-border-subtle);
-    background: light-dark(#f4f5f8, #0b0c0f);
+    background: var(--ls-code);
     color: var(--ls-code-fg);
     font-family: var(--font-mono);
     font-size: max(11px, calc(var(--ls-code-font-size, 13px) - 1px));
@@ -2456,7 +2802,7 @@
   }
 
   .ls-approval-raw > summary {
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     color: var(--ls-fg-3);
     cursor: pointer;
     user-select: none;
@@ -2503,7 +2849,7 @@
     gap: 10px;
     padding-inline: 11px;
     padding-block: 9px;
-    border-radius: 10px;
+    border-radius: var(--ls-radius-sm);
     border: 1px solid var(--ls-border);
     background: var(--ls-bg);
     cursor: pointer;
@@ -2572,7 +2918,7 @@
     inline-size: 18px;
     block-size: 18px;
     margin-block-start: 2px;
-    border-radius: 5px;
+    border-radius: var(--ls-radius-xs);
   }
 
   .ls-question-keycap[data-checked="true"],
@@ -2600,22 +2946,36 @@
     color: var(--ls-fg);
   }
 
+  .ls-approval-raw > .ls-approval-pre {
+    margin-block-start: 6px;
+  }
+
+  .ls-question-legend__header {
+    margin-inline-end: 6px;
+  }
+
+  .ls-question-other-input {
+    margin-block-start: 6px;
+  }
+
   .ls-question-recommended-pill {
     display: inline-flex;
     align-items: center;
     block-size: 18px;
+    flex-shrink: 0;
+    white-space: nowrap;
     padding-inline: 6px;
     border-radius: var(--ls-radius-xs);
     border: 1px solid var(--ls-border);
     background: var(--ls-inset);
     color: var(--ls-fg-2);
-    font-size: 11px;
+    font-size: var(--ls-text-sm);
     font-weight: 500;
     line-height: 1;
   }
 
   .ls-question-option-desc {
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     color: var(--ls-fg-3);
   }
 
@@ -2647,9 +3007,12 @@
     padding-inline: 2px;
   }
 
+  /* The strip wraps whole pills; a pill's own words ("Swarm 编队", "3 个子智能体运行中") never break. */
   .ls-status-pill {
     display: inline-flex;
     align-items: center;
+    flex-shrink: 0;
+    white-space: nowrap;
     gap: 6px;
     min-block-size: 26px;
     padding-inline: 10px;
@@ -2670,7 +3033,7 @@
       );
     color: var(--ls-fg-2);
     font-family: var(--font-sans);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: 1;
     font-weight: 500;
     font-variant-numeric: tabular-nums;
@@ -2696,22 +3059,9 @@
     box-shadow: var(--ls-focus-ring);
   }
 
-  .ls-status-pill--diff {
-    font-family: var(--font-mono);
-    gap: 5px;
-  }
-
-  .ls-status-pill__add {
-    color: var(--ls-diff-add-fg);
-  }
-
-  .ls-status-pill__del {
-    color: var(--ls-diff-del-fg);
-  }
-
   .ls-composer-box {
     position: relative;
-    border-radius: var(--ls-radius-composer, 18px);
+    border-radius: var(--ls-radius-composer);
     border: 1px solid light-dark(rgba(20, 22, 26, 0.12), rgba(255, 255, 255, 0.095));
     background: var(--ls-composer-surface, light-dark(#ffffff, #141519));
     box-shadow:
@@ -2839,7 +3189,7 @@
     min-inline-size: 0;
     margin-inline-start: 12px;
     text-align: end;
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     color: var(--ls-fg-3);
     overflow: clip;
     text-overflow: ellipsis;
@@ -2876,11 +3226,58 @@
     border-radius: var(--ls-radius-md);
     border: 1px solid var(--ls-border);
     background: var(--ls-inset);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     color: var(--ls-fg-2);
   }
 
+  .ls-attachment-pill > :is(svg, img, .ls-attachment-remove) {
+    flex-shrink: 0;
+  }
+
+  /* The pill is capped at 280px, so the file name / line-count label is the part that gives way. */
+  .ls-attachment-pill__name {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 160px;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-attachment-preview-trigger {
+    min-inline-size: 0;
+  }
+
+  .ls-attachment-expand {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    block-size: 20px;
+    padding-inline: 6px;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-2);
+    font: inherit;
+    font-size: var(--ls-text-sm);
+    font-weight: 500;
+    line-height: 20px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .ls-attachment-expand:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-attachment-expand:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
   .ls-attachment-thumb {
+    flex-shrink: 0;
     inline-size: 20px;
     block-size: 20px;
     border-radius: 4px;
@@ -2959,18 +3356,33 @@
     flex-shrink: 0;
   }
 
+  /* Model and project names can be long: the chip stays one line and its label ends in an
+     ellipsis inside the toolbar. */
+  .ls-composer-chip > span {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+  }
+
+  .ls-composer-chip > svg {
+    flex-shrink: 0;
+  }
+
   .ls-composer-chip,
   .composer-chip {
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    max-inline-size: 100%;
+    min-inline-size: 0;
+    white-space: nowrap;
     min-block-size: 26px;
     padding-inline: 8px;
     border-radius: 999px;
     border: 1px solid transparent;
     background: transparent;
     color: var(--ls-fg-2);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 500;
     cursor: pointer;
     transition:
@@ -2997,25 +3409,6 @@
   .composer-chip:focus-visible {
     outline: none;
     box-shadow: var(--ls-focus-ring);
-  }
-
-  .ls-composer-branch-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    max-inline-size: 150px;
-    min-block-size: 24px;
-    padding-inline: 7px;
-    color: var(--ls-fg-3);
-    font-family: var(--font-mono);
-    font-size: 11px;
-    line-height: 1;
-  }
-
-  .ls-composer-branch-pill > span {
-    overflow: clip;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   /* Context Window Gauge Ring */
@@ -3060,7 +3453,7 @@
   }
 
   .ls-composer-send-btn:disabled {
-    background: light-dark(rgba(20, 22, 26, 0.06), rgba(255, 255, 255, 0.07));
+    background: var(--ls-fill-strong);
     color: var(--ls-fg-4);
     box-shadow: none;
     cursor: not-allowed;
@@ -3082,13 +3475,45 @@
   }
 
   /* Review Batch Bar & Queued Follow-ups Bar */
+  .ls-composer-review-bar__label {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-composer-review-bar__actions {
+    display: flex;
+    flex-shrink: 0;
+    gap: 6px;
+  }
+
+  /* The composer box standing in for the input while someone else drives the session. */
+  .ls-composer-box.ls-composer-box--banner {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+  }
+
+  .ls-composer-banner__text {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    font-size: var(--ls-text-base);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-composer-box--banner > .ls-btn {
+    flex-shrink: 0;
+  }
+
   .ls-composer-review-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
     padding: 8px 12px;
-    border-radius: var(--ls-radius-lg);
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--ls-border);
     background: var(--ls-card);
     box-shadow: var(
@@ -3103,7 +3528,7 @@
   }
 
   .ls-composer-queue-bar {
-    border-radius: var(--ls-radius-lg);
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--ls-border);
     background: var(--ls-card);
     box-shadow: var(
@@ -3121,7 +3546,7 @@
   }
 
   .ls-composer-queue-head {
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 600;
     color: var(--ls-fg-3);
   }
@@ -3171,7 +3596,7 @@
   }
 
   .ls-lightbox-meta {
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-variant-numeric: tabular-nums;
     color: var(--ls-fg-3);
     white-space: nowrap;
@@ -3277,7 +3702,7 @@
     border-radius: var(--ls-radius-sm);
     background: transparent;
     color: var(--ls-fg-2);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 500;
     cursor: pointer;
     transition: background-color 120ms ease-out, color 120ms ease-out;
@@ -3312,7 +3737,7 @@
     border-radius: var(--ls-radius-sm);
     background: transparent;
     color: var(--ls-fg);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 500;
     font-variant-numeric: tabular-nums;
     cursor: pointer;
@@ -3463,7 +3888,7 @@
     align-items: center;
     gap: 2px;
     padding: 3px;
-    border-radius: 10px;
+    border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border-strong);
     background-color: var(--ls-popover);
     box-shadow: var(--ls-shadow-popover);
@@ -3483,11 +3908,11 @@
     block-size: 26px;
     padding: 0 9px;
     border: 0;
-    border-radius: 7px;
+    border-radius: var(--ls-radius-sm);
     background: transparent;
     color: var(--ls-fg);
     font-family: var(--font-sans);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 500;
     white-space: nowrap;
     cursor: pointer;

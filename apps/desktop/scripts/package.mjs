@@ -15,6 +15,7 @@
 // --electron: another architecture's Electron (scripts/electron-dist.mjs); the installed one by default.
 //
 // Run apps/mac's build first (pnpm --filter @linkshell/mac build). The input is copied, never changed.
+import { codesignKeychainArgs, signingKeychain } from '../../../scripts/mac-release-credentials.mjs';
 import { execFileSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -148,12 +149,12 @@ try {
 
   // Signing: inside out, every Mach-O with the app's identity and hardened runtime.
   let identity = process.env.LINKSHELL_SIGN_IDENTITY;
-  if (!identity) identity = /"(Developer ID Application: [^"]+)"/.exec(capture("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"]))?.[1];
-  if (!identity && process.env.LINKSHELL_REQUIRE_SIGNED === "1") throw new Error("No Developer ID Application identity");
+  if (!identity) identity = /"(Developer ID Application: [^"]+)"/.exec(capture("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning", ...signingKeychain()]))?.[1];
+  if (!identity && (process.env.LINKSHELL_REQUIRE_SIGNED === "1" || process.env.LINKSHELL_SIGN_KEYCHAIN)) throw new Error("No Developer ID Application identity");
   identity ??= "-";
   const entitlements = join(here, "config/entitlements.plist");
   const helperEntitlements = join(here, "config/helper-entitlements.plist");
-  const sign = (path, extra = []) => run("/usr/bin/codesign", ["--force", "--sign", identity, "--timestamp", "--options", "runtime", ...extra, path]);
+  const sign = (path, extra = []) => run("/usr/bin/codesign", ["--force", "--sign", identity, ...codesignKeychainArgs(), "--timestamp", "--options", "runtime", ...extra, path]);
   const frameworks = join(contents, "Frameworks");
   const electronFramework = join(frameworks, "Electron Framework.framework");
   for (const lib of readdirSync(join(electronFramework, "Versions/A/Libraries"))) sign(join(electronFramework, "Versions/A/Libraries", lib));
@@ -182,7 +183,7 @@ try {
   if (existsSync(join(contents, "Resources/LinkShellMic.driver"))) {
     sign(join(contents, "Resources/LinkShellMic.driver"), ["--identifier", "com.bd.linkshell.mic.driver"]);
   }
-  run("/usr/bin/codesign", ["--force", "--sign", identity, "--timestamp", "--options", "runtime", "--entitlements", entitlements, "--identifier", BUNDLE_ID, staged]);
+  run("/usr/bin/codesign", ["--force", "--sign", identity, ...codesignKeychainArgs(), "--timestamp", "--options", "runtime", "--entitlements", entitlements, "--identifier", BUNDLE_ID, staged]);
   run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", staged]);
 
   rmSync(app, { recursive: true, force: true });

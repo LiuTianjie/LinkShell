@@ -259,21 +259,22 @@ describe("Mobile thick-core contracts", () => {
       ...base,
       state: "unknown",
       stateReason: "git status exited 128",
-    });
+    }, true, "zh");
     expect(unknown).toEqual({
       state: "unknown",
       label: "Git 状态未知（已保护）· git status exited 128",
       warning: true,
     });
 
-    const clean = worktreeEntryPresentation({ ...base, dirty: false, state: "clean" }, true);
+    const clean = worktreeEntryPresentation({ ...base, dirty: false, state: "clean" }, true, "zh");
     expect(clean).toEqual({ state: "clean", label: "工作区干净", warning: false });
 
-    const dirty = worktreeEntryPresentation({ ...base, dirty: true, ahead: 2, state: "dirty" }, true);
+    const dirty = worktreeEntryPresentation({ ...base, dirty: true, ahead: 2, state: "dirty" }, true, "zh");
     expect(dirty).toEqual({ state: "dirty", label: "有未提交改动 · 领先 2 个提交", warning: false });
+    expect(worktreeEntryPresentation({ ...base, dirty: true, ahead: 1, state: "dirty" }, true, "en").label).toBe("Uncommitted changes · 1 commit ahead");
 
     // Legacy host without `entry.state` falls back to `dirty`/`ahead`.
-    const legacyClean = worktreeEntryPresentation({ ...base, dirty: false, ahead: 0 }, false);
+    const legacyClean = worktreeEntryPresentation({ ...base, dirty: false, ahead: 0 }, false, "zh");
     expect(legacyClean).toEqual({ state: "clean", label: "", warning: false });
   });
 
@@ -322,7 +323,7 @@ describe("Mobile thick-core contracts", () => {
   });
 
   it("displays tri-state approval outcomes and never shows allowed/checkmark for closed_unknown (U2)", () => {
-    const allowed = permissionResultDisplay({ outcome: "allowed", allowed: true });
+    const allowed = permissionResultDisplay({ outcome: "allowed", allowed: true }, "zh");
     expect(allowed).toEqual({
       outcome: "allowed",
       label: "已允许",
@@ -330,7 +331,7 @@ describe("Mobile thick-core contracts", () => {
       md: "verified_user",
     });
 
-    const denied = permissionResultDisplay({ outcome: "denied", allowed: false });
+    const denied = permissionResultDisplay({ outcome: "denied", allowed: false }, "zh");
     expect(denied).toEqual({
       outcome: "denied",
       label: "已拒绝",
@@ -338,7 +339,7 @@ describe("Mobile thick-core contracts", () => {
       md: "gpp_bad",
     });
 
-    const closed = permissionResultDisplay({ outcome: "closed_unknown" });
+    const closed = permissionResultDisplay({ outcome: "closed_unknown" }, "zh");
     expect(closed).toEqual({
       outcome: "closed_unknown",
       label: "已关闭（未执行）",
@@ -349,10 +350,12 @@ describe("Mobile thick-core contracts", () => {
     expect(closed.sf).not.toContain("checkmark");
 
     // Legacy snapshot where host restarted without setting `allowed` or `outcome` -> closed_unknown!
-    const legacyUnknown = permissionResultDisplay({ allowed: undefined, outcome: undefined });
+    const legacyUnknown = permissionResultDisplay({ allowed: undefined, outcome: undefined }, "zh");
     expect(legacyUnknown.outcome).toBe("closed_unknown");
     expect(legacyUnknown.label).toBe("已关闭（未执行）");
     expect(legacyUnknown.sf).not.toContain("checkmark");
+    expect(permissionResultDisplay({ outcome: "denied", allowed: false }, "en").label).toBe("Denied");
+    expect(permissionResultDisplay({ outcome: "closed_unknown" }, "ja").label).toBe("終了（未実行）");
   });
 
   it("reuses clientMessageId on unedited retry, mints a new ID on edit (U1), and preserves tier-based handoff detection", () => {

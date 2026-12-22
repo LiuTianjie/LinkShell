@@ -1,3 +1,5 @@
+import { desktopError } from "./errors.js";
+
 export const WORKSPACE_SCHEME = "linkshell-app";
 export const WORKSPACE_HOST = "workspace";
 export const WORKSPACE_APP_ORIGIN = `${WORKSPACE_SCHEME}://${WORKSPACE_HOST}`;
@@ -21,7 +23,7 @@ export class WorkspacePolicy {
     } else if (origin.protocol === "http:" && origin.hostname === "127.0.0.1" && origin.port) {
       this.previewOrigin = new URL(`http://localhost:${origin.port}`);
     } else {
-      throw new Error("预览来源地址无效");
+      throw desktopError("invalidPreviewOrigin", "预览来源地址无效");
     }
     this.sidecarOrigin =
       sidecarOrigin ??
@@ -36,12 +38,12 @@ export class WorkspacePolicy {
       const parsed = JSON.parse(line) as { url?: unknown };
       if (typeof parsed.url !== "string") throw new Error();
       url = new URL(parsed.url);
-    } catch { throw new Error("工作台返回了无效的本地地址，请更新配套 CLI 后重试。"); }
+    } catch { throw desktopError("workspaceInvalidAddress", "工作台返回了无效的本地地址，请更新配套 CLI 后重试。"); }
     const port = Number(url.port);
     if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !(port >= 1 && port <= 65535) ||
         url.username || url.password || url.pathname !== "/" || url.search ||
         !/^#desktop=[A-Za-z0-9_-]{32,256}$/.test(url.hash)) {
-      throw new Error("工作台返回了无效的本地地址，请更新配套 CLI 后重试。");
+      throw desktopError("workspaceInvalidAddress", "工作台返回了无效的本地地址，请更新配套 CLI 后重试。");
     }
     return url;
   }

@@ -1,6 +1,6 @@
 import { nativeStatusBar } from "@/lib/native-status-bar";
 import { Stack, router, useLocalSearchParams } from "expo-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { StatusBar } from "expo-status-bar";
 import { ActivityIndicator, Alert, BackHandler, Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Text } from "@/components/fixed-text";
@@ -9,13 +9,14 @@ import { KeyboardAvoidingView, useKeyboardState } from "react-native-keyboard-co
 import { WebView, type WebViewMessageEvent, type WebViewNavigation } from "react-native-webview";
 import { Button } from "@/components/button";
 import { Glass } from "@/components/glass";
-import { HeaderActions } from "@/components/header-actions";
+import { HeaderActions, useHeaderTitleWidth } from "@/components/header-actions";
 import { Icon, type IconProps } from "@/components/icon";
 import { useActions, useClient, useConnection } from "@/lib/client";
 import { haptics } from "@/lib/haptics";
 import { openLink } from "@/lib/links";
 import { useLocale } from "@/lib/locale";
 import { forwardPort, type Forward } from "@/lib/preview";
+import { previewTargetSession } from "@/lib/preview-target";
 import { revealPreviewFocus } from "@/lib/preview-focus";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
@@ -100,9 +101,11 @@ export function PreviewContent({
 }) {
   const { streams } = useConnection();
   const actions = useActions();
-  const sessions = useClient((state) => state.sessions);
+  const targetSessionId = useClient((state) => previewTargetSession(state.sessions, sessionId));
   const { t, pick } = useLocale();
   const insets = usePageInsets();
+  // One action (the ⋮ menu): a fixed 240 slid under it on a 320dp phone.
+  const headerTitleWidth = useHeaderTitleWidth(1);
   const web = useRef<WebView>(null);
   const keyboardOpen = useKeyboardState((state) => state.isVisible);
   const focusRevealTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -122,14 +125,6 @@ export function PreviewContent({
   const [generation, setGeneration] = useState(0);
   const [runtimeErrors, setRuntimeErrors] = useState<string[]>([]);
   const [sendingErrors, setSendingErrors] = useState(false);
-
-  const targetSessionId = useMemo(() => {
-    if (sessionId && sessions[sessionId]) return sessionId;
-    const candidates = Object.values(sessions)
-      .filter((s) => !s.archived)
-      .sort((a, b) => b.updatedAt - a.updatedAt);
-    return candidates[0]?.id;
-  }, [sessionId, sessions]);
 
   useEffect(() => {
     let active: Forward | undefined;
@@ -243,13 +238,13 @@ export function PreviewContent({
           ...(nativeStatusBar ? { statusBarHidden: fullscreen, statusBarStyle: "auto", statusBarAnimation: "fade" } as const : {}),
           title,
           headerTitle: Platform.OS === "ios" ? undefined : () => (
-            <View style={{ alignItems: Platform.OS === "ios" ? "center" : "flex-start", maxWidth: 240 }}>
+            <View style={{ alignItems: Platform.OS === "ios" ? "center" : "flex-start", maxWidth: Math.min(240, headerTitleWidth) }}>
               <Text numberOfLines={1} style={[type.headline, { color: colors.label }]}>
                 {title}
               </Text>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                 <Icon sf="lock.fill" md="lock" size={9} color={colors.tertiaryLabel} />
-                <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel }]}>
+                <Text numberOfLines={1} style={[type.caption, { flexShrink: 1, color: colors.secondaryLabel }]}>
                   {shown(nav?.url)}
                 </Text>
               </View>
@@ -368,11 +363,13 @@ export function PreviewContent({
               borderCurve: "continuous",
               backgroundColor: colors.dangerSoft,
               flexDirection: "row",
+              flexWrap: "wrap",
               alignItems: "center",
               justifyContent: "space-between",
               gap: 10,
             }}
           >
+            {/* Wraps rather than squeezing: the send button drops to its own line when the count and it don't both fit. */}
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
               <Icon sf="exclamationmark.triangle.fill" md="error" size={15} color={colors.danger} />
               <Text numberOfLines={1} style={[type.footnote, { color: colors.danger, fontWeight: "600", flexShrink: 1 }]}>
@@ -384,6 +381,8 @@ export function PreviewContent({
               disabled={sendingErrors}
               accessibilityRole="button"
               style={({ pressed }) => ({
+                marginLeft: "auto",
+                flexShrink: 0,
                 paddingHorizontal: 12,
                 paddingVertical: 6,
                 borderRadius: 999,
@@ -391,7 +390,7 @@ export function PreviewContent({
                 opacity: pressed || sendingErrors ? 0.6 : 1,
               })}
             >
-              <Text style={[type.caption, { color: colors.plain, fontWeight: "600" }]}>
+              <Text numberOfLines={1} style={[type.caption, { color: colors.plain, fontWeight: "600" }]}>
                 {t("ports.sendErrorsToAgent", { count: runtimeErrors.length })}
               </Text>
             </Pressable>

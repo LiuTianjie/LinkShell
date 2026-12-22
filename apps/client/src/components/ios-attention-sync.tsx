@@ -3,7 +3,8 @@ import type { SessionSummary } from "@linkshell/wire";
 import { useMemo } from "react";
 import { useActions, useClient, useConnection, useSessionSubscriber } from "@/lib/client";
 import { listComputers, reconnectRelays, useComputers } from "@/lib/computers";
-import { useIOSAttentionSync } from "@/lib/session-attention";
+import { useIOSAttentionSync, useNativeAppLanguage } from "@/lib/session-attention";
+import { useLocale } from "@/lib/locale";
 import { useTerminals } from "@/lib/terminals";
 import { useLiveActivityPush } from "@/lib/live-activity-push";
 import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
@@ -11,7 +12,9 @@ import { useIOSWatchSync } from "@/lib/watch-sync";
 
 /** Also mounted on cold launches straight from an activity. */
 export function IOSAttentionSync() {
-  useLiveActivityPush();
+  const { locale, preference } = useLocale();
+  useNativeAppLanguage(locale, preference === "system");
+  useLiveActivityPush(locale);
   // Never key by `computer.key`: unmounting mid-Watch-command aborts replies and tears down schedulers.
   return <ComputerAttentionSync />;
 }
@@ -80,6 +83,7 @@ function ComputerAttentionSync() {
   const live = useComputers((state) => state.live);
   const relayStatus = useComputers((state) => state.relayStatus);
   const { terminals, loaded: terminalsLoaded } = useTerminals();
+  const { locale } = useLocale();
 
   const computerName = computerDisplayName(computer, names);
   const watchComputers = useMemo(
@@ -107,6 +111,7 @@ function ComputerAttentionSync() {
     progress,
     computer.key,
     loaded && terminalsLoaded,
+    locale,
   );
 
   useIOSWatchSync(
@@ -122,6 +127,7 @@ function ComputerAttentionSync() {
       agents: machine?.agents,
       projects,
       homeDir: machine?.home,
+      locale,
     },
     {
       computerKey: computer.key,

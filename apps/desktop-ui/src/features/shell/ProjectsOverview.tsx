@@ -111,6 +111,8 @@ function ProjectListRow({
   const [showAllSessions, setShowAllSessions] = useState(false);
 
   const isLocal = computerKey === DESKTOP_LOCAL;
+  // An offline computer's sessions keep their last state, without a live colour.
+  const reachable = isLocal || computer?.machine.online !== false;
   const projectPath = group.cwd || group.key;
   const hasSessions = group.sessions.length > 0;
   const totalSessions = readConsolidatedSessionCount(group);
@@ -276,7 +278,7 @@ function ProjectListRow({
           <div className="ls-collapse-grid__inner" inert={!expanded || undefined}>
             <div className="ls-entity-sublist">
               {visibleSessions.map((session) => {
-                const activity = sessionActivity(session, locale);
+                const activity = sessionActivity(session, locale, reachable);
                 // A worktree's folder is a generated id: say what it is, not what it is called.
                 const subdir = session.worktree
                   ? undefined
@@ -308,7 +310,7 @@ function ProjectListRow({
                         <span>{t("desktop.shell.worktreeTag")}</span>
                       </span>
                     ) : null}
-                    {activity ? (
+                    {activity && activity.kind !== "neutral" ? (
                       <span className={`tree-session__pill tree-session__pill--${activity.kind}`}>
                         {activity.label}
                       </span>
@@ -484,7 +486,7 @@ export function ProjectsOverview({ onRequestNewSession }: ProjectsOverviewProps)
 
         {hasAnyProjectsOrSyncing ? (
           <div className="shell-toolbar-bar">
-            <div style={{ flex: "1 1 260px", maxInlineSize: "360px", minInlineSize: 0 }}>
+            <div className="shell-toolbar-search">
               <Input
                 size="md"
                 leadingIcon="search"

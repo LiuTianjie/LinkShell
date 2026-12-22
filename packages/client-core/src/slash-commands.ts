@@ -1,4 +1,5 @@
 import type { AgentCapabilities, SessionConfigOption } from "@linkshell/wire";
+import { formatConfigValueLabel } from "./config-labels.js";
 import type { Locale } from "./i18n.js";
 
 export type SlashCommandAction =
@@ -208,6 +209,26 @@ export function newSessionSlashCommands(locale: Locale = "zh"): SlashCommandSpec
   ];
 }
 
+type CommandCopy = { description: Record<Locale, string>; hint?: Record<Locale, string> };
+const TASK_HINT = { zh: "<任务描述>", en: "<task>", ja: "<タスク>" };
+
+/** An agent's system commands as its host words them (Chinese) and in the reader's language. */
+const AGENT_COMMAND_COPY: Record<string, Record<string, CommandCopy>> = {
+  antigravity: {
+    goal: { description: { zh: "设定持续目标，让 Antigravity 持续推进直到完成", en: "Set a standing goal Antigravity keeps working on until it is done", ja: "完了するまで Antigravity が取り組み続ける目標を設定" }, hint: { zh: "<目标描述>", en: "<goal>", ja: "<目標>" } },
+    plan: { description: { zh: "先制定分步执行计划，再动手实现", en: "Make a step-by-step plan first, then implement it", ja: "まず段階的な計画を立ててから実装" }, hint: TASK_HINT },
+    boost: { description: { zh: "深度思考、多视角分析与严格验证模式", en: "Boost: deep thinking, analysis from several angles and strict verification", ja: "Boost：深い思考、多角的な分析と厳密な検証" }, hint: { zh: "<复杂问题或任务>", en: "<hard problem or task>", ja: "<難しい問題やタスク>" } },
+    swarm: { description: { zh: "启动多 Agent Swarm 协作编队，通过共享讨论板并行推进任务", en: "Swarm: several agents work in parallel on a shared board", ja: "Swarm：複数のエージェントが共有ボードで並行して作業" }, hint: TASK_HINT },
+    teamwork: { description: { zh: "启动多 Agent 协作团队共同完成大型项目", en: "Teamwork: a team of agents takes on a large project together", ja: "Teamwork：エージェントのチームで大きなプロジェクトに取り組む" }, hint: { zh: "<项目任务>", en: "<project>", ja: "<プロジェクト>" } },
+    "teamwork-preview": { description: { zh: "启动多 Agent 协作团队共同完成大型项目", en: "Teamwork: a team of agents takes on a large project together", ja: "Teamwork：エージェントのチームで大きなプロジェクトに取り組む" }, hint: { zh: "<项目任务>", en: "<project>", ja: "<プロジェクト>" } },
+    "grill-me": { description: { zh: "通过互动提问对齐方案细节与设计决策", en: "Agree on details and design decisions through questions", ja: "質問を通して方針の詳細と設計判断をすり合わせ" }, hint: { zh: "<主题>", en: "<topic>", ja: "<テーマ>" } },
+    browser: { description: { zh: "调用浏览器子 Agent 完成网页任务", en: "Hand a web task to a browser agent", ja: "ブラウザエージェントにウェブ作業を任せる" }, hint: { zh: "<网页任务>", en: "<web task>", ja: "<ウェブ作業>" } },
+    compact: { description: { zh: "压缩并总结当前对话上下文以释放窗口空间", en: "Summarize the conversation to free context space", ja: "会話を要約してコンテキストを空ける" } },
+    schedule: { description: { zh: "创建定时任务或后台周期自动化", en: "Create a scheduled or recurring background task", ja: "定期・バックグラウンドの自動タスクを作成" }, hint: { zh: "<定时指令>", en: "<schedule>", ja: "<スケジュール>" } },
+    learn: { description: { zh: "总结并持久化当前经验与约定供后续会话使用", en: "Save what was learned and agreed for later sessions", ja: "学んだことや決めたことを今後のセッション用に保存" } },
+  },
+};
+
 function agentBuiltinCommands(agent: string, locale: Locale): SlashCommandSpec[] {
   if (agent === "claude") {
     return [
@@ -316,7 +337,7 @@ export function buildSlashCommands(input: {
       local.push({
         name: "model",
         description: LOCAL_COPY.model[locale],
-        hint: option.values.map((v) => v.value).join(" / "),
+        hint: valuesHint(option, locale),
         source: "local",
         action: "set_config",
         optionId: option.id,
@@ -325,7 +346,7 @@ export function buildSlashCommands(input: {
       local.push({
         name: "effort",
         description: LOCAL_COPY.effort[locale],
-        hint: option.values.map((v) => v.value).join(" / "),
+        hint: valuesHint(option, locale),
         source: "local",
         action: "set_config",
         optionId: option.id,
@@ -335,7 +356,7 @@ export function buildSlashCommands(input: {
         name: "mode",
         aliases: ["permissions"],
         description: LOCAL_COPY.mode[locale],
-        hint: option.values.map((v) => v.value).join(" / "),
+        hint: valuesHint(option, locale),
         source: "local",
         action: "set_config",
         optionId: option.id,
@@ -344,7 +365,7 @@ export function buildSlashCommands(input: {
       local.push({
         name: option.id,
         description: option.id === "plan" ? LOCAL_COPY.plan[locale] : LOCAL_COPY.fast[locale],
-        hint: option.values.map((v) => v.value).join(" / "),
+        hint: valuesHint(option, locale),
         source: "local",
         action: "set_config",
         optionId: option.id,
@@ -367,7 +388,7 @@ export function buildSlashCommands(input: {
     local.push({
       name: "approvals",
       description: LOCAL_COPY.approvals[locale],
-      hint: modeOption.values.map((v) => v.value).join(" / "),
+      hint: valuesHint(modeOption, locale),
       source: "local",
       action: "set_config",
       optionId: modeOption.id,
@@ -387,10 +408,13 @@ export function buildSlashCommands(input: {
     if (!clean || HIDDEN_COMMANDS.has(key) || (sideName && key === sideName) || byName.has(key)) {
       continue;
     }
+    // The host words Antigravity's own commands in Chinese; ours are the same words in every language.
+    const copy = AGENT_COMMAND_COPY[agent]?.[key];
+    const known = copy && (!item.description.trim() || item.description.trim() === copy.description.zh);
     byName.set(key, {
       name: clean,
-      description: item.description,
-      hint: item.hint,
+      description: known ? copy.description[locale] : item.description,
+      hint: known && copy.hint && (!item.hint || item.hint === copy.hint.zh) ? copy.hint[locale] : item.hint,
       source: "session",
     });
   }
@@ -451,13 +475,27 @@ function findCommandByName(
   );
 }
 
-function matchConfigValue(option: SessionConfigOption, rawArg: string): string | undefined {
+/**
+ * The values a config command takes, by the names the settings show them with (`/mode`: 默认 /
+ * 自动接受编辑 / …); the command still sets the raw value, and either can be typed.
+ */
+function valueNames(option: SessionConfigOption, locale: Locale): string[] {
+  return [...new Set(option.values.map((v) => formatConfigValueLabel(option, v.value, locale)))];
+}
+
+function valuesHint(option: SessionConfigOption, locale: Locale): string {
+  return valueNames(option, locale).join(" / ");
+}
+
+function matchConfigValue(option: SessionConfigOption, rawArg: string, locale: Locale): string | undefined {
   const needle = rawArg.trim().toLowerCase();
   if (!needle) return undefined;
   const exactValue = option.values.find((v) => v.value.toLowerCase() === needle);
   if (exactValue) return exactValue.value;
   const exactName = option.values.find((v) => v.name.toLowerCase() === needle);
   if (exactName) return exactName.value;
+  const exactLabel = option.values.filter((v) => formatConfigValueLabel(option, v.value, locale).toLowerCase() === needle);
+  if (exactLabel.length === 1) return exactLabel[0]!.value;
   const partialMatches = option.values.filter(
     (v) => v.value.toLowerCase().includes(needle) || v.name.toLowerCase().includes(needle),
   );
@@ -476,7 +514,7 @@ const RESERVED_CONFIG_COMMANDS = new Set([
 
 function invalidOptionError(locale: Locale, option: SessionConfigOption, badArg: string): SlashResolution {
   const validValues = option.values.map((v) => v.value);
-  const joined = validValues.join(locale === "zh" || locale === "ja" ? "、" : ", ");
+  const joined = valueNames(option, locale).join(locale === "zh" || locale === "ja" ? "、" : ", ");
   const message =
     locale === "en"
       ? `Unknown value "${badArg}". Available: ${joined}`
@@ -580,7 +618,7 @@ export function resolveSlashExecution(input: {
           resolvedValue: targetPlanValue,
         };
       }
-      const matched = matchConfigValue(option, parsed.args);
+      const matched = matchConfigValue(option, parsed.args, locale);
       if (matched) {
         return {
           kind: "execute",
@@ -612,7 +650,7 @@ export function resolveSlashExecution(input: {
         optionId: option.id,
       };
     }
-    const matched = matchConfigValue(option, parsed.args);
+    const matched = matchConfigValue(option, parsed.args, locale);
     if (!matched) return invalidOptionError(locale, option, parsed.args);
     return {
       kind: "execute",

@@ -1,3 +1,7 @@
+import { localText } from "./locale-text";
+
+const cancelled = () => new Error(localText({ zh: "终端恢复已取消", en: "Terminal restore was cancelled", ja: "ターミナルの復元をキャンセルしました" }));
+
 /** A recording contains the geometry before each chunk, including resize-only frames. */
 export interface TerminalFrame { frame: number; cols: number; rows: number; data: string }
 export interface TerminalReplayPage { frames: TerminalFrame[]; nextFrame: number; done: boolean }
@@ -17,11 +21,11 @@ export async function restoreTerminalState(
   try {
     let offset = 0;
     while (offset < state.length) {
-      if (!current()) throw new Error("终端恢复已取消");
+      if (!current()) throw cancelled();
       const page = await load(offset);
-      if (!current()) throw new Error("终端恢复已取消");
+      if (!current()) throw cancelled();
       if (!page.data.length || page.nextOffset !== offset + page.data.length || page.nextOffset > state.length || page.done !== (page.nextOffset === state.length)) {
-        throw new Error("终端恢复状态不完整");
+        throw new Error(localText({ zh: "终端恢复状态不完整", en: "The terminal state is incomplete", ja: "ターミナルの状態が不完全です" }));
       }
       await target.replay(page.data, state.cols, state.rows);
       offset = page.nextOffset;
@@ -39,13 +43,13 @@ export async function restoreTerminalRecording(
   try {
     let after = range.afterFrame;
     while (after < range.throughFrame) {
-      if (!current()) throw new Error("终端恢复已取消");
+      if (!current()) throw cancelled();
       const page = await load(after, range.throughFrame);
-      if (!current()) throw new Error("终端恢复已取消");
-      if (page.nextFrame <= after || page.nextFrame > range.throughFrame || page.frames.length === 0) throw new Error("终端回放数据不完整");
+      if (!current()) throw cancelled();
+      if (page.nextFrame <= after || page.nextFrame > range.throughFrame || page.frames.length === 0) throw new Error(localText({ zh: "终端回放数据不完整", en: "The terminal replay is incomplete", ja: "ターミナルの再生データが不完全です" }));
       let batch: { data: string; cols: number; rows: number } | undefined;
       for (const frame of page.frames) {
-        if (frame.frame !== after + 1 || frame.cols < 1 || frame.rows < 1) throw new Error("终端回放顺序无效");
+        if (frame.frame !== after + 1 || frame.cols < 1 || frame.rows < 1) throw new Error(localText({ zh: "终端回放顺序无效", en: "The terminal replay is out of order", ja: "ターミナルの再生順序が不正です" }));
         // Keep resize boundaries, but drain the native parser once per batch
         // instead of crossing the JS/native bridge for every tiny PTY write.
         if (batch && (batch.cols !== frame.cols || batch.rows !== frame.rows)) {
@@ -56,7 +60,7 @@ export async function restoreTerminalRecording(
         else batch = { data: frame.data, cols: frame.cols, rows: frame.rows };
         after = frame.frame;
       }
-      if (after !== page.nextFrame || page.done !== (after === range.throughFrame)) throw new Error("终端回放范围不一致");
+      if (after !== page.nextFrame || page.done !== (after === range.throughFrame)) throw new Error(localText({ zh: "终端回放范围不一致", en: "The terminal replay range doesn't match", ja: "ターミナルの再生範囲が一致しません" }));
       if (batch) await target.replay(batch.data, batch.cols, batch.rows);
     }
   } finally {

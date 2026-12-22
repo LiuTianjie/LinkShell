@@ -1,6 +1,7 @@
 import type { LiveMemoryCounts, LiveMemoryState, LiveTranscriptEntry } from "@linkshell/client-core";
 import type { DiveActivity, LiveState, LiveVoiceMode } from "@linkshell/wire";
 import brandColors from "@/theme/brand-colors.json";
+import { pickLocaleText, type Locale } from "@/lib/locale-text";
 
 export const LIVE_BUBBLE_FADE_MS = 10_000;
 export const LIVE_MEMORY_TOAST_MS = 4_000;
@@ -34,33 +35,35 @@ export function formatLiveCost(estimatedUsd: number | undefined): string {
 }
 
 export function liveStateLabel(
+  locale: Locale,
   state: LiveState,
   privacyReason?: string,
   activity?: DiveActivity,
   opts?: { voiceMode?: LiveVoiceMode; talking?: boolean },
 ): string {
+  const pick = (zh: string, en: string, ja: string) => pickLocaleText(locale, { zh, en, ja });
   switch (state) {
     case "connecting":
-      return "连接中";
+      return pick("连接中", "Connecting", "接続中");
     case "awaiting_confirm":
-      return "待确认";
+      return pick("待确认", "Pending", "確認待ち");
     case "paused_privacy":
-      return "隐私暂停";
+      return pick("隐私暂停", "Privacy pause", "保護中");
     case "human_override":
-      return "已接管";
+      return pick("已接管", "Taken over", "手動操作中");
     case "emergency_stop":
-      return "已急停";
+      return pick("已急停", "Stopped", "緊急停止");
     case "error":
-      return "异常";
+      return pick("异常", "Error", "エラー");
     case "active":
     case "tutor":
-      if (activity === "speaking") return "说话中";
-      if (activity === "thinking") return "思考中";
-      if (activity === "acting") return "执行中";
-      if (opts?.voiceMode === "ptt" && !opts.talking) return "待命中";
-      return "聆听中";
+      if (activity === "speaking") return pick("说话中", "Speaking", "発話中");
+      if (activity === "thinking") return pick("思考中", "Thinking", "思考中");
+      if (activity === "acting") return pick("执行中", "Acting", "実行中");
+      if (opts?.voiceMode === "ptt" && !opts.talking) return pick("待命中", "Standby", "待機中");
+      return pick("聆听中", "Listening", "聞き取り中");
     default:
-      return "未启动";
+      return pick("未启动", "Off", "未起動");
   }
 }
 
@@ -126,10 +129,10 @@ export function recentLiveBubbles(
   return collected;
 }
 
-export function formatLiveBubbleText(entry: Pick<LiveTranscriptEntry, "role" | "text">): string {
+export function formatLiveBubbleText(locale: Locale, entry: Pick<LiveTranscriptEntry, "role" | "text">): string {
   const text = entry.text.trim();
-  if (entry.role === "user") return `你：${text}`;
-  if (entry.role === "assistant") return `Dive：${text}`;
+  if (entry.role === "user") return pickLocaleText(locale, { zh: `你：${text}`, en: `You: ${text}`, ja: `あなた：${text}` });
+  if (entry.role === "assistant") return pickLocaleText(locale, { zh: `Dive：${text}`, en: `Dive: ${text}`, ja: `Dive：${text}` });
   return `⚡ ${text}`;
 }
 
@@ -142,8 +145,12 @@ export function shouldShowMemoryPrompt(memory: LiveMemoryState | undefined): boo
   return Boolean(memory && memory.needsPrompt && !memory.scanning);
 }
 
-export function formatMemoryScanDoneToast(counts: Pick<LiveMemoryCounts, "projects" | "apps">): string {
-  return `已认识你的 ${counts.projects} 个项目与 ${counts.apps} 个常用软件`;
+export function formatMemoryScanDoneToast(locale: Locale, counts: Pick<LiveMemoryCounts, "projects" | "apps">): string {
+  return pickLocaleText(locale, {
+    zh: `已认识你的 ${counts.projects} 个项目与 ${counts.apps} 个常用软件`,
+    en: `Learned ${counts.projects} projects and ${counts.apps} apps you use`,
+    ja: `プロジェクト ${counts.projects} 件・アプリ ${counts.apps} 件を把握`,
+  });
 }
 
 /**
@@ -151,19 +158,20 @@ export function formatMemoryScanDoneToast(counts: Pick<LiveMemoryCounts, "projec
  * without firing falsely on initial mount for an already-completed scan.
  */
 export function detectMemoryScanCompleted(
+  locale: Locale,
   prev: LiveMemoryState | undefined,
   next: LiveMemoryState | undefined,
 ): string | null {
   if (!next || next.scanning || next.error) return null;
   if (prev?.scanning) {
-    return formatMemoryScanDoneToast(next.counts);
+    return formatMemoryScanDoneToast(locale, next.counts);
   }
   if (
     prev !== undefined &&
     next.lastScanAt !== undefined &&
     (prev.lastScanAt === undefined || next.lastScanAt > prev.lastScanAt)
   ) {
-    return formatMemoryScanDoneToast(next.counts);
+    return formatMemoryScanDoneToast(locale, next.counts);
   }
   return null;
 }

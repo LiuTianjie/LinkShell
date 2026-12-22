@@ -250,6 +250,8 @@ async function runPrompt(sessionId, text) {
   const messageId = claudeDir ? `msg_${randomUUID().replace(/-/g, "").slice(0, 16)}` : `msg_${++messageCounter}`;
   update(sessionId, chunk("agent_thought_chunk", messageId, "thinking"));
   const slow = text.includes("SLOW");
+  // A call the cancel interrupts: the agent never says how it ended.
+  if (text.includes("SLOWTOOL")) update(sessionId, { sessionUpdate: "tool_call", toolCallId: "slow-tool", title: "Long build", kind: "execute", status: "in_progress" });
   const parts = slow ? Array.from({ length: 30 }, (_, i) => `s${i} `) : ["echo: ", text];
   let said = "";
   for (const part of parts) {

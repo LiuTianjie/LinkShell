@@ -15,6 +15,7 @@ import { SubagentGlyph } from "@/components/subagent-glyph";
 import { Timeline } from "@/components/timeline/timeline";
 import { useActions, useClient, useConnection, useSessionSubscription } from "@/lib/client";
 import { useTimelineSession } from "@/components/timeline/context";
+import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { type } from "@/theme/type";
 
@@ -45,6 +46,7 @@ export function WorkflowAgentScreen() { return <SubagentScreen fullScreen />; }
 export function SubagentScreen({ fullScreen = false }: { fullScreen?: boolean } = {}) {
   const { id, call } = useLocalSearchParams<{ id: string; call: string }>();
   const gallery = id === "gallery";
+  const { pick } = useLocale();
   const { openSubagent, closeSubagent } = useActions();
   const items = useClient((state) => (gallery ? undefined : (state.views[id] as SessionView | undefined)?.items));
   const own = useClient((state) => (gallery ? undefined : (state.subagentViews[subagentKey(id, call)] as SessionView | undefined)?.items));
@@ -69,13 +71,13 @@ export function SubagentScreen({ fullScreen = false }: { fullScreen?: boolean } 
   if (!item) {
     return (
       <>
-      {!fullScreen ? <SheetHeader title="Agent 详情" /> : null}
+      {!fullScreen ? <SheetHeader title={pick({ zh: "Agent 详情", en: "Agent Detail", ja: "Agent 詳細" })} /> : null}
       <View style={{ flex: 1, backgroundColor: colors.plain }}>
         <ScrollableState>
         {gallery || missing ? (
-          <EmptyState icon={{ sf: "square.stack.3d.up", md: "layers" }} title="找不到这个子 Agent" message="它可能属于一个已经关闭的会话。" />
+          <EmptyState icon={{ sf: "square.stack.3d.up", md: "layers" }} title={pick({ zh: "找不到这个子智能体", en: "Subagent not found", ja: "サブエージェントが見つかりません" })} message={pick({ zh: "它可能属于一个已经关闭的会话。", en: "It may belong to a session that has closed.", ja: "終了したセッションのものかもしれません。" })} />
         ) : (
-          <LoadingState label="正在载入…" />
+          <LoadingState label={pick({ zh: "正在载入…", en: "Loading…", ja: "読み込み中…" })} />
         )}
         </ScrollableState>
       </View>
@@ -84,7 +86,7 @@ export function SubagentScreen({ fullScreen = false }: { fullScreen?: boolean } 
   }
   return (
     <TimelineSession.Provider value={id}>
-      {!fullScreen ? <SheetHeader title="Agent 详情" /> : null}
+      {!fullScreen ? <SheetHeader title={pick({ zh: "Agent 详情", en: "Agent Detail", ja: "Agent 詳細" })} /> : null}
       <SubagentSheet item={item} fullScreen={fullScreen} />
     </TimelineSession.Provider>
   );
@@ -92,6 +94,7 @@ export function SubagentScreen({ fullScreen = false }: { fullScreen?: boolean } 
 
 function SubagentSheet({ item, fullScreen }: { item: ToolItem; fullScreen: boolean }) {
   const sessionId = useTimelineSession();
+  const { pick, t } = useLocale();
   const { link } = useConnection();
   const [cancelling, setCancelling] = useState(false);
   const insets = usePageInsets();
@@ -114,15 +117,15 @@ function SubagentSheet({ item, fullScreen }: { item: ToolItem; fullScreen: boole
               {progress.name}
             </Text>
             <Text numberOfLines={1} style={[type.footnote, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
-              {Array.from(new Set([progress.model, progress.paused || progress.stopped || progress.unknown ? null : progress.running ? "运行中" : progress.failed ? null : "已完成", progress.summary].filter(Boolean))).join(" · ")}
+              {Array.from(new Set([progress.role, progress.model, progress.paused || progress.stopped || progress.unknown ? null : progress.running ? t("session.running") : progress.failed ? null : t("session.completed"), progress.summary].filter(Boolean))).join(" · ")}
             </Text>
           </View>
           <StatusMark running={progress.running && !progress.paused} failed={progress.failed} paused={progress.paused} stopped={progress.stopped} unknown={progress.unknown} />
         </View>
-        {sessionId && item.detail?.type === "subagent" && item.detail.canCancel && item.detail.nativeSessionId && (progress.running || progress.paused) ? <Button title="停止这个子代理" variant="destructive" busy={cancelling} onPress={() => { setCancelling(true); void link.call("sessions.cancelSubagent", { sessionId, nativeSessionId: item.detail!.type === "subagent" ? item.detail!.nativeSessionId! : "" }).catch((error: unknown) => Alert.alert("停止失败", error instanceof Error ? error.message : String(error))).finally(() => setCancelling(false)); }} /> : null}
+        {sessionId && item.detail?.type === "subagent" && item.detail.canCancel && item.detail.nativeSessionId && (progress.running || progress.paused) ? <Button title={pick({ zh: "停止这个子智能体", en: "Stop Subagent", ja: "サブエージェントを停止" })} variant="destructive" busy={cancelling} onPress={() => { setCancelling(true); void link.call("sessions.cancelSubagent", { sessionId, nativeSessionId: item.detail!.type === "subagent" ? item.detail!.nativeSessionId! : "" }).catch((error: unknown) => Alert.alert(pick({ zh: "停止失败", en: "Stop failed", ja: "停止に失敗しました" }), error instanceof Error ? error.message : String(error))).finally(() => setCancelling(false)); }} /> : null}
         {progress.task ? (
           <ScrollView style={{ flexGrow: 0, maxHeight: height ? Math.max(60, height * 0.3) : 120 }} contentInsetAdjustmentBehavior="never" automaticallyAdjustContentInsets={false} nestedScrollEnabled>
-          <Pressable onPress={() => setTaskOpen((open) => !open)} accessibilityRole="button" accessibilityState={{ expanded: taskOpen }} accessibilityLabel="子 Agent 任务说明" style={{ minHeight: 44, justifyContent: "center" }}>
+          <Pressable onPress={() => setTaskOpen((open) => !open)} accessibilityRole="button" accessibilityState={{ expanded: taskOpen }} accessibilityLabel={pick({ zh: "子智能体 任务说明", en: "Subagent task", ja: "サブエージェントのタスク" })} style={{ minHeight: 44, justifyContent: "center" }}>
             <Text numberOfLines={taskOpen ? undefined : 3} style={[type.subhead, { color: colors.secondaryLabel }]}>
               {progress.task}
             </Text>
@@ -135,8 +138,8 @@ function SubagentSheet({ item, fullScreen }: { item: ToolItem; fullScreen: boole
         <ScrollableState>
         <EmptyState
           icon={{ sf: "hourglass", md: "hourglass_empty" }}
-          title={progress.running ? "等待过程记录…" : "暂无过程记录"}
-          message="暂未读取到这个 Agent 的执行步骤。"
+          title={progress.running ? pick({ zh: "等待过程记录…", en: "Waiting for steps…", ja: "記録を待っています…" }) : pick({ zh: "暂无过程记录", en: "No steps yet", ja: "記録はまだありません" })}
+          message={pick({ zh: "暂未读取到这个 Agent 的执行步骤。", en: "No steps from this agent have been read yet.", ja: "この Agent の実行ステップはまだ読み込まれていません。" })}
         />
         </ScrollableState>
       ) : (

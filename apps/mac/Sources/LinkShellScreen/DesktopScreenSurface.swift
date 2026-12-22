@@ -306,8 +306,8 @@ public final class DesktopScreenSurface: NSView, NSTextInputClient {
     compositionLabel.layer?.cornerRadius = 4
     compositionLabel.layer?.masksToBounds = true
     addSubview(compositionLabel)
-    setAccessibilityLabel("远程桌面画面")
-    setAccessibilityHelp("点击画面后可使用鼠标和键盘控制远程电脑")
+    setAccessibilityLabel(DesktopFullScreenText.surface())
+    setAccessibilityHelp(DesktopFullScreenText.surfaceHelp())
   }
   public required init?(coder: NSCoder) { nil }
   deinit {

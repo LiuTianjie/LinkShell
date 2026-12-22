@@ -14,7 +14,8 @@ final class SetupWindow {
   private let text: SetupText
   private let icon = AppIcon()
   private let done = NSImageView()
-  private let title = Label(size: 20, weight: .semibold)
+  // Wraps rather than clips: a longer language's title may not fit one line of the window.
+  private let title = Label(size: 20, weight: .semibold, wraps: true)
   private let sentence = Label(size: 13, wraps: true)
   private var rows: [Permission: SetupRow] = [:]
   private let leave: DesktopButton
@@ -81,6 +82,9 @@ final class SetupWindow {
     column.setCustomSpacing(18, after: card)
     column.translatesAutoresizingMaskIntoConstraints = false
     let inside = SetupWindow.width - column.edgeInsets.left - column.edgeInsets.right
+    // A wrapping field reports its height for this width; without it, fittingSize can count one line.
+    title.preferredMaxLayoutWidth = inside
+    sentence.preferredMaxLayoutWidth = inside
 
     let content = NSView()
     content.addSubview(column)
@@ -189,7 +193,7 @@ final class SetupRow: NSView {
   private let state = Label(size: 12)
   private let purpose = Label(size: 12, wraps: true)
   private let hint = Label(size: 12, weight: .medium, wraps: true)
-  private let note = Label(size: 11, wraps: true)
+  private let note = Label(size: 12, wraps: true)
   private let button: DesktopButton
   /// The space between what the permission is for and what to do about it.
   private var below = NSLayoutConstraint()

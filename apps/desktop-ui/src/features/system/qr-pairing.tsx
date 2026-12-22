@@ -7,6 +7,7 @@ import {
   type DesktopDevice,
   type PairingOffer,
 } from "../../core";
+import { useWindowVisible } from "../../core/window-visibility";
 import { DesktopIcon } from "../../icons";
 import {
   Button,
@@ -59,12 +60,14 @@ export function QrMatrixSvg({
 
 function useSecondTicker(active: boolean): number {
   const [now, setNow] = useState(() => Date.now());
+  const windowVisible = useWindowVisible();
+  const ticking = active && windowVisible;
   useEffect(() => {
-    if (!active) return undefined;
+    if (!ticking) return undefined;
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1_000);
     return () => clearInterval(timer);
-  }, [active]);
+  }, [ticking]);
   return now;
 }
 

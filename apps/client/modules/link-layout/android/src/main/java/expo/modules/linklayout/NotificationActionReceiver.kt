@@ -126,16 +126,16 @@ class NotificationActionReceiver : BroadcastReceiver() {
       )
     }
     val title = when (kind) {
-      "approve" -> "请打开 LinkShell 完成批准"
-      "deny" -> "请打开 LinkShell 完成拒绝"
-      "cancel" -> "请打开 LinkShell 停止会话"
-      else -> "请打开 LinkShell 完成操作"
+      "approve" -> AppLanguage.text(context, "请打开 LinkShell 完成批准", "Open LinkShell to finish approving", "LinkShell を開いて承認を完了してください")
+      "deny" -> AppLanguage.text(context, "请打开 LinkShell 完成拒绝", "Open LinkShell to finish declining", "LinkShell を開いて拒否を完了してください")
+      "cancel" -> AppLanguage.text(context, "请打开 LinkShell 停止会话", "Open LinkShell to stop the session", "LinkShell を開いてセッションを停止してください")
+      else -> AppLanguage.text(context, "请打开 LinkShell 完成操作", "Open LinkShell to finish", "LinkShell を開いて操作を完了してください")
     }
     val builder = NotificationCompat.Builder(context, ActiveSessionForegroundService.ATTENTION_CHANNEL_ID)
       .setSmallIcon(R.drawable.ic_linkshell_notification)
       .setColor(BRAND_INDIGO)
       .setContentTitle(title)
-      .setContentText("应用已在后台关闭，轻点此通知将自动继续执行。")
+      .setContentText(AppLanguage.text(context, "应用已在后台关闭，轻点此通知将自动继续执行。", "The app was closed in the background. Tap to continue.", "アプリはバックグラウンドで終了しました。タップすると続行します。"))
       .setPriority(NotificationCompat.PRIORITY_HIGH)
       .setCategory(NotificationCompat.CATEGORY_MESSAGE)
       .setAutoCancel(true)
@@ -143,7 +143,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
     if (contentIntent != null) {
       builder.setContentIntent(contentIntent)
-      builder.addAction(0, "打开继续", contentIntent)
+      builder.addAction(0, AppLanguage.text(context, "打开继续", "Continue", "続行"), contentIntent)
     }
     runCatching { manager.notify(notificationId, builder.build()) }
   }

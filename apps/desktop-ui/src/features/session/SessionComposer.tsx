@@ -4,7 +4,13 @@ import {
   emptyView,
   hasHostFeature,
   resolveSubmissionId,
+  liveTurnMode,
   shownQueue,
+  subagentStatus,
+  turnModeLabel,
+  subagentDisplay,
+  subagentRecordLive,
+  timelineSubagents,
   type ClientState,
   type PendingSubmission,
   type QueueEntry,
@@ -77,43 +83,28 @@ const EMPTY_SUBAGENTS: NonNullable<ClientState["subagents"][string]> = [];
 const EMPTY_COMMANDS: SessionView["commands"] = [];
 const EMPTY_CONFIG: SessionView["config"] = [];
 
+// The selector runs on every store update of every session; a view's `items` array keeps its
+// identity until that session's timeline changes, so the walk is only redone when it did.
+const subagentPillKeyCache = new WeakMap<readonly TimelineItem[], string>();
+
 /** Primitive signature for the floating subagent pill so 60 Hz text chunks never re-render SessionComposer. */
-function computeSubagentPillKey(items: readonly TimelineItem[] | undefined): string {
+export function computeSubagentPillKey(items: readonly TimelineItem[] | undefined): string {
   if (!items || items.length === 0) return "";
-  let spawnedCount = 0;
-  let spawnedRunning = 0;
-  let latestItemId = "";
-  let latestTitle = "";
-  let latestAgent = "";
-  const visit = (list: readonly TimelineItem[]) => {
-    for (let i = 0; i < list.length; i++) {
-      const item = list[i]!;
-      if (item.kind !== "tool") continue;
-      if (
-        item.detail?.type === "subagent" &&
-        (item.detail.action ?? "spawn") === "spawn"
-      ) {
-        spawnedCount += 1;
-        latestItemId = item.id;
-        latestTitle = item.detail.name || item.detail.agentType || "";
-        latestAgent = item.detail.agentType || "";
-        const st = item.detail.workflow?.state ?? item.detail.state;
-        const active =
-          st === "running" ||
-          st === "paused" ||
-          st === "pending" ||
-          (!st &&
-            (item.status === "in_progress" ||
-              item.status === "pending" ||
-              item.sub?.turnActive === true));
-        if (active) spawnedRunning += 1;
-      }
-      if (item.sub?.items.length) visit(item.sub.items);
-    }
-  };
-  visit(items);
-  if (spawnedCount === 0) return "";
-  return `${spawnedCount}\0${spawnedRunning}\0${latestItemId}\0${latestTitle}\0${latestAgent}`;
+  const cached = subagentPillKeyCache.get(items);
+  if (cached !== undefined) return cached;
+  const key = walkSubagentPillKey(items);
+  subagentPillKeyCache.set(items, key);
+  return key;
+}
+
+function walkSubagentPillKey(items: readonly TimelineItem[]): string {
+  // Nested agents count too, each once, by the rule the phone uses.
+  const spawned = timelineSubagents({ items });
+  if (spawned.length === 0) return "";
+  const running = spawned.filter((item) => subagentStatus(item).live).length;
+  const latest = spawned.at(-1)!;
+  const detail = latest.detail?.type === "subagent" ? latest.detail : undefined;
+  return `${spawned.length}\0${running}\0${latest.id}\0${detail?.name || ""}\0${detail?.agentType || ""}`;
 }
 
 export interface SessionComposerProps {
@@ -207,45 +198,53 @@ export const SessionComposer = memo(function SessionComposer({
     let spawnedCount = 0;
     let spawnedRunning = 0;
     let latestItemId: string | undefined;
-    let latestTitle: string | undefined;
+    let latestName: string | undefined;
     let latestAgent: string | undefined;
     if (subagentPillKey) {
-      const [cnt, run, id, title, agent] = subagentPillKey.split("\0");
+      const [cnt, run, id, name, agent] = subagentPillKey.split("\0");
       spawnedCount = Number(cnt) || 0;
       spawnedRunning = Number(run) || 0;
       latestItemId = id || undefined;
-      latestTitle = title || undefined;
+      latestName = name || undefined;
       latestAgent = agent || undefined;
     }
     if (storeSubagents.length > 0) {
-      const activeStore = storeSubagents.filter(
-        (s) => s.running || s.state === "running" || s.state === "paused",
-      ).length;
-      const runningEntry = storeSubagents.find((s) => s.running || s.state === "running");
-      const fallback = runningEntry ?? storeSubagents[0];
+      // A record's reported state wins over its `running` flag, as in client-core's counts.
+      const activeStore = storeSubagents.filter(subagentRecordLive).length;
+      const runningEntry = storeSubagents.find(subagentRecordLive);
+      const latest = runningEntry ?? (latestItemId ? undefined : storeSubagents[0]);
       return {
         count: Math.max(spawnedCount, storeSubagents.length),
         running: Math.max(spawnedRunning, activeStore),
-        latestItemId: runningEntry?.toolCallId ?? latestItemId ?? fallback?.toolCallId,
-        latestTitle:
-          runningEntry?.name ??
-          runningEntry?.agentType ??
-          latestTitle ??
-          fallback?.name ??
-          fallback?.agentType,
-        latestAgent: runningEntry?.agentType ?? latestAgent ?? fallback?.agentType,
+        latestItemId: latest?.toolCallId ?? latestItemId,
+        latestName: latest ? latest.name : latestName,
+        latestAgent: latest ? latest.agentType : latestAgent,
       };
     }
     return {
       count: spawnedCount,
       running: spawnedRunning,
       latestItemId,
-      latestTitle,
+      latestName,
       latestAgent,
     };
   }, [storeSubagents, subagentPillKey]);
+  // The host's live count is what the phone shows; the timeline only knows a background agent
+  // started, not that it still works.
+  const hostSubagents = session.subagents;
+  const pill = hostSubagents
+    ? { ...subagentSummary, count: hostSubagents.total, running: hostSubagents.running }
+    : subagentSummary;
 
-  const hasStatusPills = subagentSummary.running > 0;
+  // The running turn's mode (Boost, Swarm, Teamwork…), shown while that turn runs.
+  const storeTurnMode = useClientSelector(
+    connection,
+    (s) => (passedView ? undefined : liveTurnMode(s.views[session.id])),
+    undefined,
+  );
+  const turnMode = passedView ? liveTurnMode(passedView) : storeTurnMode;
+
+  const hasStatusPills = pill.running > 0 || Boolean(turnMode);
 
   const queueItems = useMemo(
     () => shownQueue(session.queue, queueing),
@@ -271,17 +270,11 @@ export const SessionComposer = memo(function SessionComposer({
   const [watchingErrorSeq, setWatchingErrorSeq] = useState(false);
   const [hasReviewPending, setHasReviewPending] = useState(false);
   const watchFullView = Boolean(pendingSubmission || hasReviewPending);
-  const watchedStoreView = useClientSelector(
-    connection,
-    (s) => (watchFullView ? s.views[session.id] : undefined),
-    undefined,
-  );
   const watchedLastSeq = useClientSelector(
     connection,
     (s) => (watchingErrorSeq || watchFullView ? (s.views[session.id]?.lastSeq ?? 0) : 0),
     0,
   );
-  const reconcileView = passedView ?? watchedStoreView ?? emptyView(session.id);
 
   const {
     error: sendError,
@@ -376,25 +369,30 @@ export const SessionComposer = memo(function SessionComposer({
 
   // Reconcile a submission that actually reached the host before a network blip or timeout:
   // once the host confirms it via timeline echo or queue summary, clear the unedited draft and error.
-  const pendingConfirmed = useMemo(() => {
-    if (!pendingSubmission) return false;
-    const snapshot =
-      submittedDraftRef.current?.clientMessageId === pendingSubmission.clientMessageId
-        ? submittedDraftRef.current
-        : undefined;
-    return isSubmissionConfirmedByHost(
-      reconcileView,
-      session.queue,
-      pendingSubmission.clientMessageId,
-      snapshot
-        ? {
-            fingerprint: snapshot.fingerprint,
-            baselineLastSeq: snapshot.baselineLastSeq,
-            baselineTailItemId: snapshot.baselineTailItemId,
-          }
-        : undefined,
-    );
-  }, [pendingSubmission, reconcileView, session.queue]);
+  // Selected as a boolean so a pending send does not re-render the composer on every streamed batch.
+  const pendingConfirmed = useClientSelector(
+    connection,
+    (s) => {
+      if (!pendingSubmission) return false;
+      const snapshot =
+        submittedDraftRef.current?.clientMessageId === pendingSubmission.clientMessageId
+          ? submittedDraftRef.current
+          : undefined;
+      return isSubmissionConfirmedByHost(
+        passedView ?? s.views[session.id],
+        session.queue,
+        pendingSubmission.clientMessageId,
+        snapshot
+          ? {
+              fingerprint: snapshot.fingerprint,
+              baselineLastSeq: snapshot.baselineLastSeq,
+              baselineTailItemId: snapshot.baselineTailItemId,
+            }
+          : undefined,
+      );
+    },
+    false,
+  );
 
   useEffect(() => {
     if (!pendingSubmission || !pendingConfirmed) return;
@@ -431,12 +429,13 @@ export const SessionComposer = memo(function SessionComposer({
     text,
   ]);
 
-  useEffect(() => {
-    const pendingReview = reviewPendingSubmissionRef.current;
-    if (!pendingReview) return;
-    if (
-      !isSubmissionConfirmedByHost(
-        reconcileView,
+  const reviewConfirmed = useClientSelector(
+    connection,
+    (s) => {
+      const pendingReview = hasReviewPending ? reviewPendingSubmissionRef.current : undefined;
+      if (!pendingReview) return false;
+      return isSubmissionConfirmedByHost(
+        passedView ?? s.views[session.id],
         session.queue,
         pendingReview.submission.clientMessageId,
         {
@@ -444,10 +443,14 @@ export const SessionComposer = memo(function SessionComposer({
           baselineLastSeq: pendingReview.baselineLastSeq,
           baselineTailItemId: pendingReview.baselineTailItemId,
         },
-      )
-    ) {
-      return;
-    }
+      );
+    },
+    false,
+  );
+
+  useEffect(() => {
+    const pendingReview = reviewPendingSubmissionRef.current;
+    if (!reviewConfirmed || !pendingReview) return;
     removeConfirmedFailure(pendingReview.submission.clientMessageId);
     reviewPendingSubmissionRef.current = undefined;
     setHasReviewPending(false);
@@ -460,7 +463,7 @@ export const SessionComposer = memo(function SessionComposer({
       diffReviewStore.getState().clearSession(reviewKey);
     }
     clearSendErrorForSubmission(pendingReview.submission.clientMessageId);
-  }, [clearSendErrorForSubmission, reconcileView, removeConfirmedFailure, reviewKey, reviews, session.queue]);
+  }, [clearSendErrorForSubmission, removeConfirmedFailure, reviewConfirmed, reviewKey, reviews]);
 
   const isRunning = session.state === "running" || viewTurnActive;
   const driver = viewDriver ?? session.driver;
@@ -995,8 +998,10 @@ export const SessionComposer = memo(function SessionComposer({
         {/* Batch code-review comments banner */}
         {reviews.length > 0 && (
           <div className="ls-composer-review-bar">
-            <span>{t("desktop.timeline.submitReview", { count: reviews.length })}</span>
-            <div style={{ display: "flex", gap: 6 }}>
+            <span className="ls-composer-review-bar__label">
+              {t("desktop.timeline.submitReview", { count: reviews.length })}
+            </span>
+            <div className="ls-composer-review-bar__actions">
               <Button
                 variant="ghost"
                 size="sm"
@@ -1088,15 +1093,22 @@ export const SessionComposer = memo(function SessionComposer({
         {/* Live running subagents status pill (shown only when running > 0) */}
         {hasStatusPills && (
           <div className="ls-composer-status-pills">
+            {turnMode && (
+              <span className="ls-status-pill" data-mode={turnMode}>
+                <StatusDot tone="running" />
+                <span>{turnModeLabel(turnMode, locale)}</span>
+              </span>
+            )}
+            {pill.running > 0 && (
             <button
               type="button"
               className="ls-status-pill"
               onClick={() => {
-                if (subagentSummary.count === 1 && subagentSummary.latestItemId) {
+                if (pill.count === 1 && pill.latestItemId) {
                   openSubagentInInspector(computerKey, session.id, {
-                    toolCallId: subagentSummary.latestItemId,
-                    title: subagentSummary.latestTitle,
-                    agent: subagentSummary.latestAgent,
+                    toolCallId: pill.latestItemId,
+                    title: subagentDisplay({ name: pill.latestName, agentType: pill.latestAgent }, locale).title,
+                    agent: pill.latestAgent,
                   });
                 } else {
                   openInspectorTab(computerKey, session.id, {
@@ -1109,18 +1121,19 @@ export const SessionComposer = memo(function SessionComposer({
               <StatusDot tone="running" />
               <span>
                 {copy.subagentsPillLabel(
-                  subagentSummary.count,
-                  subagentSummary.running,
+                  pill.count,
+                  pill.running,
                 )}
               </span>
             </button>
+            )}
           </div>
         )}
 
         {/* Handoff takeover banner (Claude terminal) or truthful read-only lock banner (external Codex desktop app) */}
         {handoffDriven || externalLocked ? (
-          <div className="ls-composer-box" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "12px 16px" }}>
-            <span style={{ fontSize: 13, color: "var(--ls-fg-2)" }}>
+          <div className="ls-composer-box ls-composer-box--banner">
+            <span className="ls-composer-banner__text">
               {externalLocked
                 ? isRunning
                   ? copy.codexLockedRunningBanner

@@ -26,10 +26,10 @@ internal class SpeechInput(private val context: Context, private val emit: (Stri
     cancel()
     transcript = ""
     if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-      return mapOf("ok" to false, "reason" to "请在系统设置中允许 LinkShell 使用麦克风")
+      return mapOf("ok" to false, "reason" to AppLanguage.text(context, "请在系统设置中允许 LinkShell 使用麦克风", "Allow LinkShell to use the microphone in Settings", "設定で LinkShell のマイクを許可してください"))
     }
     if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-      return mapOf("ok" to false, "reason" to "手机未提供系统语音识别服务，请启用语音识别服务，或使用输入法的语音输入")
+      return mapOf("ok" to false, "reason" to AppLanguage.text(context, "手机未提供系统语音识别服务，请启用语音识别服务，或使用输入法的语音输入", "This phone has no speech recognition service. Turn one on, or use your keyboard's voice input", "この端末には音声認識サービスがありません。サービスを有効にするか、キーボードの音声入力を使ってください"))
     }
     val current = ++generation
     return try {
@@ -58,12 +58,12 @@ internal class SpeechInput(private val context: Context, private val emit: (Stri
         override fun onError(error: Int) {
           if (current != generation) return
           val message = when (error) {
-            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "请在系统设置中允许 LinkShell 使用麦克风"
-            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "语音识别网络连接失败，请重试或使用输入法语音输入"
-            SpeechRecognizer.ERROR_AUDIO -> "无法使用麦克风，请检查是否被其他应用占用"
-            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "系统语音识别服务正忙，请稍后重试"
-            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "没有识别到语音，请再试一次"
-            else -> "系统语音识别暂不可用，请重试或使用输入法语音输入"
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> AppLanguage.text(context, "请在系统设置中允许 LinkShell 使用麦克风", "Allow LinkShell to use the microphone in Settings", "設定で LinkShell のマイクを許可してください")
+            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> AppLanguage.text(context, "语音识别网络连接失败，请重试或使用输入法语音输入", "Speech recognition couldn't connect. Retry or use your keyboard's voice input", "音声認識の通信に失敗しました。再試行するか、キーボードの音声入力を使ってください")
+            SpeechRecognizer.ERROR_AUDIO -> AppLanguage.text(context, "无法使用麦克风，请检查是否被其他应用占用", "Can't use the microphone. Check whether another app is using it", "マイクを使用できません。ほかのアプリが使用していないか確認してください")
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> AppLanguage.text(context, "系统语音识别服务正忙，请稍后重试", "Speech recognition is busy. Try again later", "音声認識サービスが使用中です。後でもう一度お試しください")
+            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> AppLanguage.text(context, "没有识别到语音，请再试一次", "No speech recognized. Try again", "音声を認識できませんでした。もう一度お試しください")
+            else -> AppLanguage.text(context, "系统语音识别暂不可用，请重试或使用输入法语音输入", "Speech recognition is unavailable. Retry or use your keyboard's voice input", "音声認識を利用できません。再試行するか、キーボードの音声入力を使ってください")
           }
           emit("onSpeechError", mapOf("message" to message))
           release(message)
@@ -78,7 +78,7 @@ internal class SpeechInput(private val context: Context, private val emit: (Stri
       mapOf("ok" to true)
     } catch (_: Exception) {
       release()
-      mapOf("ok" to false, "reason" to "无法启动系统语音识别，请检查麦克风权限和语音服务")
+      mapOf("ok" to false, "reason" to AppLanguage.text(context, "无法启动系统语音识别，请检查麦克风权限和语音服务", "Can't start speech recognition. Check the microphone permission and speech service", "音声認識を開始できません。マイクの許可と音声サービスを確認してください"))
     }
   }
 
@@ -93,7 +93,7 @@ internal class SpeechInput(private val context: Context, private val emit: (Stri
     waiting += promise
     if (waiting.size > 1) return
     armTimeout(generation)
-    try { service.stopListening() } catch (_: Exception) { release("无法完成语音识别，请重试") }
+    try { service.stopListening() } catch (_: Exception) { release(AppLanguage.text(context, "无法完成语音识别，请重试", "Couldn't finish speech recognition. Try again", "音声認識を完了できませんでした。もう一度お試しください")) }
   }
 
   private fun armTimeout(current: Int) {
@@ -101,12 +101,12 @@ internal class SpeechInput(private val context: Context, private val emit: (Stri
     timeout = Runnable {
       if (current != generation) return@Runnable
       // Never leave the microphone or the Finish action waiting indefinitely.
-      emit("onSpeechError", mapOf("message" to "语音识别等待超时，已保留识别出的文字，请重试"))
-      release("语音识别等待超时，已保留识别出的文字，请重试")
+      emit("onSpeechError", mapOf("message" to AppLanguage.text(context, "语音识别等待超时，已保留识别出的文字，请重试", "Speech recognition timed out. The text so far is kept. Try again", "音声認識がタイムアウトしました。認識済みの文字は残しています。もう一度お試しください")))
+      release(AppLanguage.text(context, "语音识别等待超时，已保留识别出的文字，请重试", "Speech recognition timed out. The text so far is kept. Try again", "音声認識がタイムアウトしました。認識済みの文字は残しています。もう一度お試しください"))
     }.also { handler.postDelayed(it, 5000) }
   }
 
-  fun cancel() { release("语音输入已取消") }
+  fun cancel() { release(AppLanguage.text(context, "语音输入已取消", "Voice input canceled", "音声入力をキャンセルしました")) }
 
   private fun release(error: String? = null) {
     ++generation

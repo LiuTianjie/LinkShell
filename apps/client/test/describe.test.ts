@@ -74,5 +74,7 @@ describe("sessions needing user input", () => {
     expect(needsUserInput(session)).toBe(false);
     expect(needsAttention(session)).toBe(false);
     expect(needsAttention({ ...session, state: "waiting" })).toBe(true);
+    // The desktop's rule: a pending approval counts before the state says waiting.
+    expect(needsAttention({ ...session, pendingPermissions: 1 })).toBe(true);
   });
 });

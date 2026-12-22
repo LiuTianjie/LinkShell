@@ -331,9 +331,12 @@ const devicesCmd = program
       process.stdout.write("  No paired devices. (Devices signed in to your account don't need pairing.)\n");
       return;
     }
+    const { padDisplay, displayWidth } = await import("./utils/format.js");
+    // One column for the names, by terminal width, so the dates line up under Chinese names too.
+    const nameWidth = Math.min(32, Math.max(...gateway.devices.map((device) => displayWidth(device.name))));
     for (const device of gateway.devices) {
       const paired = new Date(device.pairedAt).toLocaleDateString();
-      process.stdout.write(`  ${device.online ? "●" : "○"} ${device.name}  paired ${paired}  ${device.id.slice(0, 8)}\n`);
+      process.stdout.write(`  ${device.online ? "●" : "○"} ${padDisplay(device.name, nameWidth)}  paired ${paired}  ${device.id.slice(0, 8)}\n`);
     }
     process.stdout.write("\n  Remove one with: linkshell devices remove <name or id>\n");
   });

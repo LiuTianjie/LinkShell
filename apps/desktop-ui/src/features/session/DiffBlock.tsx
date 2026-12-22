@@ -719,7 +719,7 @@ const SavedCommentRow = memo(function SavedCommentRow({
   return (
     <div className="ls-diff-saved-comment">
       <div>
-        <strong style={{ marginInlineEnd: 6 }}>L{review.startLine}:</strong>
+        <strong className="ls-diff-saved-comment__line">L{review.startLine}:</strong>
         <span>{review.comment}</span>
       </div>
       <IconButton

@@ -381,7 +381,7 @@ internal class ScreenConnectionAndroid private constructor(
     onTerminalFailure = { reason ->
       post {
         if (!closed) {
-          fail(reason)
+          fail(if (reason == HARDWARE_DECODE_FAILED) ScreenText.text(appContext, "硬件视频解码失败", "Hardware video decoding failed", "ハードウェア映像デコードに失敗しました") else reason)
         }
       }
     },
@@ -534,7 +534,7 @@ internal class ScreenConnectionAndroid private constructor(
           override fun onMessage(ws: WebSocket, bytes: ByteString) {
             post {
               if (closed || webSocket !== ws) return@post
-              fail("当前链路不支持原生视频")
+              fail(ScreenText.text(appContext, "当前链路不支持原生视频", "This connection doesn't support native video", "この接続はネイティブ映像に対応していません"))
             }
           }
 
@@ -542,21 +542,21 @@ internal class ScreenConnectionAndroid private constructor(
             ws.close(1000, null)
             post {
               if (closed || webSocket !== ws) return@post
-              fail("屏幕连接已结束")
+              fail(ScreenText.text(appContext, "屏幕连接已结束", "The screen connection ended", "画面の接続が終了しました"))
             }
           }
 
           override fun onClosed(ws: WebSocket, code: Int, reason: String) {
             post {
               if (closed || webSocket !== ws) return@post
-              fail("屏幕连接已结束")
+              fail(ScreenText.text(appContext, "屏幕连接已结束", "The screen connection ended", "画面の接続が終了しました"))
             }
           }
 
           override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
             post {
               if (closed || webSocket !== ws) return@post
-              fail("屏幕连接已中断")
+              fail(ScreenText.text(appContext, "屏幕连接已中断", "The screen connection dropped", "画面の接続が切れました"))
             }
           }
         },
@@ -717,7 +717,7 @@ internal class ScreenConnectionAndroid private constructor(
         startedAtMs = SystemClock.elapsedRealtime()
         when (lastTransportState) {
           NativeTransportState.FAILED -> {
-            fail("视频直连已中断，请重新连接")
+            fail(ScreenText.text(appContext, "视频直连已中断，请重新连接", "The video connection dropped. Reconnect", "映像の直接接続が切れました。再接続してください"))
             return@post
           }
           NativeTransportState.DISCONNECTED -> {
@@ -999,7 +999,7 @@ internal class ScreenConnectionAndroid private constructor(
     if (closed) return
     val ws = webSocket ?: return
     if (!ws.send(message.toString())) {
-      fail("屏幕信令连接已中断")
+      fail(ScreenText.text(appContext, "屏幕信令连接已中断", "The screen's signaling connection dropped", "画面のシグナリング接続が切れました"))
     }
   }
 
@@ -1056,7 +1056,7 @@ internal class ScreenConnectionAndroid private constructor(
     if (rtc != null) {
       val rtcType = rtc.optString("t")
       if (rtcType == "offer" || rtcType == "off") {
-        fail("当前电脑暂不支持原生视频")
+        fail(ScreenText.text(appContext, "当前电脑暂不支持原生视频", "This computer doesn't support native video yet", "このコンピュータはまだネイティブ映像に対応していません"))
         return
       }
     }
@@ -1090,7 +1090,7 @@ internal class ScreenConnectionAndroid private constructor(
         senderStats = native
       }
       "off" -> {
-        fail("当前电脑暂不支持原生视频")
+        fail(ScreenText.text(appContext, "当前电脑暂不支持原生视频", "This computer doesn't support native video yet", "このコンピュータはまだネイティブ映像に対応していません"))
       }
     }
   }
@@ -1121,11 +1121,11 @@ internal class ScreenConnectionAndroid private constructor(
     if (transport != null || closed) return
     val offerJson = native.optString("offer")
     if (offerJson.isEmpty() || offerJson.toByteArray(Charsets.UTF_8).size >= 128_000) {
-      fail("电脑返回了无效的视频协商信息")
+      fail(ScreenText.text(appContext, "电脑返回了无效的视频协商信息", "The computer sent invalid video negotiation", "コンピュータから無効な映像ネゴシエーションが返されました"))
       return
     }
     if (!NativeTransportAndroid.isAvailable()) {
-      fail("当前设备缺少原生传输组件")
+      fail(ScreenText.text(appContext, "当前设备缺少原生传输组件", "This device is missing the native transport", "このデバイスにはネイティブ転送コンポーネントがありません"))
       return
     }
 
@@ -1147,14 +1147,14 @@ internal class ScreenConnectionAndroid private constructor(
 
     val created = NativeTransportAndroid.createReceiver(cfg, this)
     if (created == null) {
-      fail("原生视频连接无法启动")
+      fail(ScreenText.text(appContext, "原生视频连接无法启动", "Native video couldn't start", "ネイティブ映像の接続を開始できません"))
       return
     }
 
     val answerJson = created.connectOfferJson(offerJson)
     if (answerJson.isNullOrEmpty()) {
       created.close()
-      fail("视频连接应答失败")
+      fail(ScreenText.text(appContext, "视频连接应答失败", "Couldn't answer the video connection", "映像接続に応答できませんでした"))
       return
     }
 
@@ -1218,12 +1218,12 @@ internal class ScreenConnectionAndroid private constructor(
     if (closed) return
     val nowMs = SystemClock.elapsedRealtime()
     if (session.active && !receivedPicture && nowMs - startedAtMs > PATIENCE_SECONDS * 1000L) {
-      fail("视频直连超时")
+      fail(ScreenText.text(appContext, "视频直连超时", "The video connection timed out", "映像の直接接続がタイムアウトしました"))
       return
     }
     val disconnected = disconnectedAtMs
     if (session.active && disconnected != null && nowMs - disconnected > 4_000L) {
-      fail("视频直连已中断，请重新连接")
+      fail(ScreenText.text(appContext, "视频直连已中断，请重新连接", "The video connection dropped. Reconnect", "映像の直接接続が切れました。再接続してください"))
       return
     }
     val current = transport ?: return
@@ -1351,9 +1351,9 @@ internal class ScreenConnectionAndroid private constructor(
         NativeTransportState.FAILED -> {
           transportConnected = false
           if (!receivedPicture) {
-            fail("当前网络无法建立视频直连")
+            fail(ScreenText.text(appContext, "当前网络无法建立视频直连", "Can't make a direct video connection on this network", "このネットワークでは映像の直接接続を確立できません"))
           } else {
-            fail("视频直连已中断，请重新连接")
+            fail(ScreenText.text(appContext, "视频直连已中断，请重新连接", "The video connection dropped. Reconnect", "映像の直接接続が切れました。再接続してください"))
           }
         }
         else -> {}

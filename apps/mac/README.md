@@ -176,8 +176,8 @@ user sees one small window instead of the system's bare dialogs, one after the o
 Opened when both are already on, it says "All set" for those 2.5 seconds; with
 `--quiet-if-done` it exits at once and shows nothing, and no app loses the keyboard for it.
 There is one such window at a time (a lock on a file in the user's temporary directory): a
-second `--setup` brings the first to the front and exits. The words are Chinese when the
-language the user put first is Chinese, and English otherwise (`SetupText.swift` has them all).
+second `--setup` brings the first to the front and exits. The words are Chinese or Japanese when
+the language the user put first is one of those, and English otherwise (`SetupText.swift` has them all).
 
 Nothing tells the host how it went: it asks its own app for `status`, as often as it likes.
 

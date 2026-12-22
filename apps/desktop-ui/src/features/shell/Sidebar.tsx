@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -38,7 +39,7 @@ import {
   useActiveDesktopPlatform,
   useFusionState,
   useI18n,
-  useManagement,
+  useLocalHostState,
   useRouter,
   type Computer,
   type ComputerSessionTree,
@@ -141,6 +142,8 @@ interface SessionRowProps {
   isActiveRoute: boolean;
   computerBadge?: string;
   onOpen: (computerKey: string, sessionId: string) => void;
+  /** Not read: it changes once a minute so the memoised row re-renders its relative time. */
+  minuteTick: number;
 }
 
 /**
@@ -148,7 +151,9 @@ interface SessionRowProps {
  * - Inside a project group (`!isPinnedSection && !computerBadge`): single-line row (`AgentMark` + live `StatusDot` + `Title` + `wt` tag + timestamp) without repeating parent project monogram/slug.
  * - In pinned attention section (`isPinnedSection`) or cross-computer badge (`computerBadge`): shows compact context subline.
  */
-function SidebarSessionRow({
+// Memoised: a summary from one session must not re-render every row in the tree. Unchanged
+// sessions keep their object identity in the store, so the shallow prop check holds.
+const SidebarSessionRow = memo(function SidebarSessionRow({
   session,
   computerKey,
   connection,
@@ -161,11 +166,11 @@ function SidebarSessionRow({
   const { locale, t } = useI18n();
   const activePlatform = useActiveDesktopPlatform();
   const dialogs = useDialogs();
-  const activity = sessionActivity(session, locale);
   const title = sessionTitle(session);
   const isLocal = computerKey === DESKTOP_LOCAL;
   const status = useConnectionStore(connection, (s) => s.status);
   const online = status === "online";
+  const activity = sessionActivity(session, locale, online);
   const repoSlug = folderBasename(session.cwd);
   const showSubline = Boolean(isPinnedSection || computerBadge);
   const actionDialogs = asSessionActionDialogs(dialogs);
@@ -348,7 +353,7 @@ function SidebarSessionRow({
               </span>
             ) : null}
 
-            {activity ? (
+            {activity && activity.kind !== "neutral" ? (
               <span className={`tree-session__pill tree-session__pill--${activity.kind}`}>
                 {activity.label}
               </span>
@@ -370,7 +375,7 @@ function SidebarSessionRow({
       )}
     </div>
   );
-}
+});
 
 interface ProjectTreeBlockProps {
   group: DesktopProjectGroup;
@@ -382,9 +387,25 @@ interface ProjectTreeBlockProps {
   activeComputerKey?: string;
   onOpenSession: (computerKey: string, sessionId: string) => void;
   onNewInProject: (computerKey: string, cwd: string) => void;
+  minuteTick: number;
 }
 
-function ProjectTreeBlock({
+function sameValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  return a.every((item, idx) => Object.is(item, b[idx]));
+}
+
+/** The tree is rebuilt for every summary, so each group is a new object even when nothing in it
+ * changed. Compare it field by field (arrays item by item) to skip the projects left untouched. */
+function sameProjectGroup(a: DesktopProjectGroup, b: DesktopProjectGroup): boolean {
+  if (a === b) return true;
+  const keys = Object.keys(a) as (keyof DesktopProjectGroup)[];
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every((key) => sameValue(a[key], b[key]));
+}
+
+const ProjectTreeBlock = memo(function ProjectTreeBlock({
   group,
   groupIndex = 0,
   computerKey,
@@ -394,6 +415,7 @@ function ProjectTreeBlock({
   activeComputerKey,
   onOpenSession,
   onNewInProject,
+  minuteTick,
 }: ProjectTreeBlockProps) {
   const { locale, t } = useI18n();
   const activePlatform = useActiveDesktopPlatform();
@@ -567,6 +589,7 @@ function ProjectTreeBlock({
                     activeComputerKey === computerKey
                   }
                   onOpen={onOpenSession}
+                  minuteTick={minuteTick}
                 />
                 {family.children.map((child) => (
                   <SidebarSessionRow
@@ -580,6 +603,7 @@ function ProjectTreeBlock({
                       activeComputerKey === computerKey
                     }
                     onOpen={onOpenSession}
+                    minuteTick={minuteTick}
                   />
                 ))}
               </div>
@@ -604,7 +628,16 @@ function ProjectTreeBlock({
       </div>
     </div>
   );
-}
+}, (prev, next) => {
+  const { group: prevGroup, ...prevRest } = prev;
+  const { group: nextGroup, ...nextRest } = next;
+  const keys = Object.keys(prevRest) as (keyof typeof prevRest)[];
+  return (
+    keys.length === Object.keys(nextRest).length &&
+    keys.every((key) => Object.is(prevRest[key], nextRest[key])) &&
+    sameProjectGroup(prevGroup, nextGroup)
+  );
+});
 
 interface ComputerTreeBlockProps {
   compTree: ComputerSessionTree;
@@ -616,6 +649,7 @@ interface ComputerTreeBlockProps {
   onOpenSession: (computerKey: string, sessionId: string) => void;
   onNewInProject: (computerKey: string, cwd: string) => void;
   onNewOnComputer: (computerKey: string) => void;
+  minuteTick: number;
 }
 
 /**
@@ -632,6 +666,7 @@ function ComputerTreeBlock({
   onOpenSession,
   onNewInProject,
   onNewOnComputer,
+  minuteTick,
 }: ComputerTreeBlockProps) {
   const { t } = useI18n();
   const [collapsed, setCollapsed] = usePersistedFold(compTree.key, "__computer__", () => false);
@@ -715,6 +750,7 @@ function ComputerTreeBlock({
                   activeComputerKey={activeComputerKey}
                   onOpenSession={onOpenSession}
                   onNewInProject={onNewInProject}
+                  minuteTick={minuteTick}
                 />
               ))
             )}
@@ -732,7 +768,7 @@ export function Sidebar({
   onRequestNewSession,
 }: SidebarProps) {
   const { locale, t } = useI18n();
-  useMinuteTick();
+  const minuteTick = useMinuteTick();
   const activeRoute = useRouter((s) => s.activeRoute);
   const sidebarHidden = useRouter((s) => s.sidebarHidden);
   const routerToggleSidebar = useRouter((s) => s.toggleSidebar);
@@ -749,7 +785,7 @@ export function Sidebar({
   const activeConnection = useStore(engine.state, (s) => s.connection);
   const names = useStore(computerNames.store);
   const scope = useStore(projectScopeStore, (s) => s.scope);
-  const mgmt = useManagement();
+  const mgmt = useLocalHostState();
 
   const activeComputer: Computer | undefined =
     activeConnection?.computer ?? localComputer ?? computers[0];
@@ -837,23 +873,31 @@ export function Sidebar({
   const activeSessionComputer =
     activeRoute.kind === "session" ? activeRoute.computerKey : undefined;
 
-  const handleOpenSession = (computerKey: string, sessionId: string) => {
-    const comp = engine.computerForKey(computerKey);
-    if (comp && comp.key !== activeConnection?.computer.key) {
-      engine.select(comp);
-    }
-    openSession(computerKey, sessionId);
-    onNavigateDone?.();
-  };
+  // Stable handlers keep the memoised rows from re-rendering with every Sidebar render. The
+  // parent passes `onNavigateDone` inline, so the latest callbacks are read through a ref.
+  const callbacksRef = useRef({ onNavigateDone, onRequestNewSession });
+  callbacksRef.current = { onNavigateDone, onRequestNewSession };
 
-  const handleNewInProject = (computerKey: string, cwd: string) => {
+  const handleOpenSession = useCallback(
+    (computerKey: string, sessionId: string) => {
+      const comp = engine.computerForKey(computerKey);
+      if (comp && comp.key !== engine.state.getState().connection?.computer.key) {
+        engine.select(comp);
+      }
+      openSession(computerKey, sessionId);
+      callbacksRef.current.onNavigateDone?.();
+    },
+    [openSession],
+  );
+
+  const handleNewInProject = useCallback((computerKey: string, cwd: string) => {
     const comp = engine.computerForKey(computerKey);
-    if (comp && comp.key !== activeConnection?.computer.key) {
+    if (comp && comp.key !== engine.state.getState().connection?.computer.key) {
       engine.select(comp);
     }
-    onRequestNewSession(computerKey, cwd || undefined);
-    onNavigateDone?.();
-  };
+    callbacksRef.current.onRequestNewSession(computerKey, cwd || undefined);
+    callbacksRef.current.onNavigateDone?.();
+  }, []);
 
   const handleNewOnComputer = (computerKey: string) => {
     const comp = engine.computerForKey(computerKey);
@@ -1212,6 +1256,7 @@ export function Sidebar({
                       activeSessionComputer === entryCompKey
                     }
                     onOpen={handleOpenSession}
+                    minuteTick={minuteTick}
                   />
                 );
               })}
@@ -1248,6 +1293,7 @@ export function Sidebar({
                     onOpenSession={handleOpenSession}
                     onNewInProject={handleNewInProject}
                     onNewOnComputer={handleNewOnComputer}
+                    minuteTick={minuteTick}
                   />
                 );
               })
@@ -1266,6 +1312,7 @@ export function Sidebar({
                 activeComputerKey={activeSessionComputer}
                 onOpenSession={handleOpenSession}
                 onNewInProject={handleNewInProject}
+                minuteTick={minuteTick}
               />
             ))
           ) : (

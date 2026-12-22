@@ -90,7 +90,7 @@ export function SystemUsagePage() {
         header: ts("usage.colModel"),
         sortable: true,
         sortAccessor: (row) => row.model,
-        cell: (row) => <span title={row.model}>{row.model}</span>,
+        cell: (row) => <span className="ls-usage-model-cell" title={row.model}>{row.model}</span>,
       },
       {
         id: "records",

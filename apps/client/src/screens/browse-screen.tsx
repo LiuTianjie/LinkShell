@@ -9,7 +9,7 @@ import { Button } from "@/components/button";
 import { Icon } from "@/components/icon";
 import { useClient, useConnection } from "@/lib/client";
 import { LoadingState, LockedComputer, unreachable, WaitingForComputer } from "@/components/state-views";
-import { describeActionError } from "@/lib/locale";
+import { describeActionError, useLocale } from "@/lib/locale";
 import { pickDirectory } from "@/lib/directory-pick";
 import { shortPath } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
@@ -108,7 +108,7 @@ function Row({ entry, detail, onPress, last }: { entry: DirectoryEntry; detail?:
         }}
       >
         <View style={{ flex: 1, gap: 1 }}>
-          <Text numberOfLines={1} style={[type.body, { fontSize: 16, color: colors.label }]}>
+          <Text numberOfLines={1} style={[type.callout, { color: colors.label }]}>
             {entry.name}
           </Text>
           {detail ? (
@@ -126,6 +126,7 @@ function Row({ entry, detail, onPress, last }: { entry: DirectoryEntry; detail?:
 /** Browse or search directories, then confirm the current folder in the system toolbar. */
 export function BrowseScreen() {
   const { link } = useConnection();
+  const { pick, t } = useLocale();
   const online = useClient((state) => state.status === "online");
   const insets = usePageInsets();
   const [path, setPath] = useState<string | undefined>(undefined);
@@ -234,7 +235,7 @@ export function BrowseScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.sheet }}>
-      <SheetHeader title="选择目录" actions={listing && !searchMode ? [{ key: "folder", label: "新建文件夹", icon: { sf: "folder.badge.plus", md: "create_new_folder" }, onPress: () => { haptics.selection(); setNaming((value) => value === null ? "" : null); } }, { key: "choose", label: "使用当前目录", icon: { sf: "checkmark", md: "check" }, onPress: () => choose(listing.path), disabled: making, prominent: true }] : []} />
+      <SheetHeader title={pick({ zh: "选择目录", en: "Choose Folder", ja: "フォルダを選択" })} actions={listing && !searchMode ? [{ key: "folder", label: pick({ zh: "新建文件夹", en: "New Folder", ja: "新規フォルダ" }), icon: { sf: "folder.badge.plus", md: "create_new_folder" }, onPress: () => { haptics.selection(); setNaming((value) => value === null ? "" : null); } }, { key: "choose", label: pick({ zh: "使用当前目录", en: "Use This Folder", ja: "このフォルダを使用" }), icon: { sf: "checkmark", md: "check" }, onPress: () => choose(listing.path), disabled: making, prominent: true }] : []} />
 
       <View style={{ flex: 1, overflow: "hidden" }}>
       <KeyboardAwareScrollView
@@ -263,13 +264,13 @@ export function BrowseScreen() {
           <TextInput
             value={query}
             onChangeText={setQuery}
-            placeholder="搜索电脑上的目录"
+            placeholder={pick({ zh: "搜索电脑上的目录", en: "Search folders on the computer", ja: "コンピュータ上のフォルダを検索" })}
             placeholderTextColor={colors.placeholder as string}
             autoCapitalize="none"
             autoCorrect={false}
             returnKeyType="search"
             clearButtonMode="while-editing"
-            style={[type.body, { flex: 1, minHeight: 44, fontSize: 16, color: colors.label, paddingVertical: 10 }]}
+            style={[type.callout, { flex: 1, minHeight: 44, color: colors.label, paddingVertical: 10 }]}
           />
           {searching ? <ActivityIndicator size="small" color={colors.secondaryLabel} /> : null}
         </View>
@@ -300,7 +301,7 @@ export function BrowseScreen() {
                   >
                     <Icon sf="house" md="home" size={13} color={homeActive ? colors.accent : colors.secondaryLabel} weight="medium" />
                     <Text style={[type.footnote, { color: homeActive ? colors.accent : colors.secondaryLabel, fontWeight: homeActive ? "600" : "500" }]}>
-                      主目录
+                      {pick({ zh: "主目录", en: "Home", ja: "ホーム" })}
                     </Text>
                   </Pressable>
                   {listing.volumes!.map((vol) => {
@@ -382,14 +383,14 @@ export function BrowseScreen() {
           <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
             {listing?.parent ? (
               <Button
-                title="上一级"
+                title={pick({ zh: "上一级", en: "Up", ja: "上へ" })}
                 variant="plain"
                 size="small"
                 icon={{ sf: "arrow.up", md: "arrow_upward" }}
                 onPress={() => open(listing.parent!)}
               />
             ) : null}
-            <Button title={hidden ? "不显示隐藏文件夹" : "显示隐藏文件夹"} variant="plain" size="small" icon={hidden ? { sf: "eye.slash", md: "visibility_off" } : { sf: "eye", md: "visibility" }} onPress={() => { haptics.selection(); setHidden(!hidden); }} />
+            <Button title={hidden ? pick({ zh: "不显示隐藏文件夹", en: "Hide Hidden Folders", ja: "隠しフォルダを隠す" }) : pick({ zh: "显示隐藏文件夹", en: "Show Hidden Folders", ja: "隠しフォルダを表示" })} variant="plain" size="small" icon={hidden ? { sf: "eye.slash", md: "visibility_off" } : { sf: "eye", md: "visibility" }} onPress={() => { haptics.selection(); setHidden(!hidden); }} />
           </View>
         ) : null}
       </View>
@@ -416,33 +417,33 @@ export function BrowseScreen() {
                 value={naming}
                 onChangeText={setNaming}
                 autoFocus
-                placeholder="新文件夹的名字"
+                placeholder={pick({ zh: "新文件夹的名字", en: "New folder name", ja: "新しいフォルダ名" })}
                 placeholderTextColor={colors.placeholder as string}
                 autoCapitalize="none"
                 autoCorrect={false}
                 returnKeyType="done"
                 onSubmitEditing={() => void makeFolder()}
-                style={[type.body, { flex: 1, minHeight: 44, fontSize: 16, color: colors.label, paddingVertical: 10 }]}
+                style={[type.callout, { flex: 1, minHeight: 44, color: colors.label, paddingVertical: 10 }]}
               />
-              <Button title="创建" variant="primary" size="small" disabled={!naming.trim() || making} onPress={() => void makeFolder()} />
+              <Button title={pick({ zh: "创建", en: "Create", ja: "作成" })} variant="primary" size="small" disabled={!naming.trim() || making} onPress={() => void makeFolder()} />
             </View>
           ) : null}
           {naming !== null && makeError ? <Text selectable style={[type.footnote, { color: colors.danger, paddingHorizontal: 8 }]}>{makeError}</Text> : null}
           {error && !searchMode ? (
             <View style={{ gap: 8 }}>
               <Text style={[type.subhead, { color: colors.danger, padding: 8 }]}>{error}</Text>
-              <Button title="重新读取目录" disabled={!online} onPress={() => setRound((value) => value + 1)} />
+              <Button title={pick({ zh: "重新读取目录", en: "Reload Folder", ja: "フォルダを再読み込み" })} disabled={!online} onPress={() => setRound((value) => value + 1)} />
             </View>
           ) : !listing && !searchMode ? (
-            linkStatus === "locked" ? <LockedComputer /> : unreachable(linkStatus) ? <WaitingForComputer what="电脑上的目录" /> : <LoadingState label="正在读取…" />
+            linkStatus === "locked" ? <LockedComputer /> : unreachable(linkStatus) ? <WaitingForComputer what={pick({ zh: "电脑上的目录", en: "the folders on the computer", ja: "コンピュータ上のフォルダ" })} /> : <LoadingState label={pick({ zh: "正在读取…", en: "Loading…", ja: "読み込み中…" })} />
           ) : searchMode && searchError && !searching ? (
             <View style={{ gap: 8, marginTop: 20 }}>
-              <Text selectable style={[type.subhead, { color: colors.secondaryLabel, textAlign: "center" }]}>搜索没有完成：{searchError}</Text>
-              <Button title="重试" disabled={!online} onPress={() => setSearchRound((value) => value + 1)} />
+              <Text selectable style={[type.subhead, { color: colors.secondaryLabel, textAlign: "center" }]}>{pick({ zh: `搜索没有完成：${searchError}`, en: `Search didn't finish: ${searchError}`, ja: `検索が完了しませんでした：${searchError}` })}</Text>
+              <Button title={t("common.retry")} disabled={!online} onPress={() => setSearchRound((value) => value + 1)} />
             </View>
           ) : rows.length === 0 ? (
             <Text style={[type.subhead, { color: colors.tertiaryLabel, textAlign: "center", marginTop: 28 }]}>
-              {searchMode ? (searching ? "正在搜索…" : `没有找到「${query.trim()}」`) : "这里没有子目录"}
+              {searchMode ? (searching ? pick({ zh: "正在搜索…", en: "Searching…", ja: "検索中…" }) : pick({ zh: `没有找到「${query.trim()}」`, en: `Nothing found for "${query.trim()}"`, ja: `「${query.trim()}」は見つかりませんでした` })) : pick({ zh: "这里没有子目录", en: "No subfolders here", ja: "サブフォルダはありません" })}
             </Text>
           ) : (
             <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>

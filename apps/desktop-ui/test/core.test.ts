@@ -1422,3 +1422,28 @@ describe("Slice 2A-4 Core Engine, Fusion, Management, Screen & Unified Router", 
     }
   });
 });
+
+describe("composer pending submission", () => {
+  it("reads a submission left in storage as one object, so a selector on it is stable", async () => {
+    const { composerPendingSubmissions } = await import("../src/core/composer-draft");
+    const { saveLocal } = await import("../src/core/storage");
+    const key = "desktop:local:codex:stored-pending";
+    const store = composerPendingSubmissions.getState();
+    store.resetCache();
+    saveLocal(`${key}:pendingSubmission`, {
+      clientMessageId: "m-1",
+      fingerprint: "f-1",
+      createdAt: 1,
+    });
+    store.resetCache();
+
+    const first = composerPendingSubmissions.getState().read(key);
+    expect(first).toEqual({ clientMessageId: "m-1", fingerprint: "f-1", createdAt: 1 });
+    expect(composerPendingSubmissions.getState().read(key)).toBe(first);
+
+    composerPendingSubmissions.getState().clear(key);
+    expect(composerPendingSubmissions.getState().read(key)).toBeUndefined();
+    composerPendingSubmissions.getState().resetCache();
+    expect(composerPendingSubmissions.getState().read(key)).toBeUndefined();
+  });
+});

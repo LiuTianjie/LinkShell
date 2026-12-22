@@ -390,11 +390,12 @@ export function ComposerBox({
           {pastedBlocks.map((block) => (
             <span key={block.id} className="ls-attachment-pill">
               <DesktopIcon name="file-text" size="xs" />
-              <span>{t("desktop.composer.pastedBlock", { lines: block.lines })}</span>
+              <span className="ls-attachment-pill__name">
+                {t("desktop.composer.pastedBlock", { lines: block.lines })}
+              </span>
               <button
                 type="button"
-                className="ls-composer-chip"
-                style={{ height: 20, padding: "0 6px", fontSize: 11 }}
+                className="ls-attachment-expand"
                 onClick={() => onExpandPastedBlock(block.id)}
               >
                 {t("desktop.composer.expandPasted")}
@@ -419,30 +420,12 @@ export function ComposerBox({
                   onClick={() => setPreviewAttachment({ src: item.previewUrl!, alt: item.name })}
                 >
                   <img src={item.previewUrl} alt={item.name} className="ls-attachment-thumb" />
-                  <span
-                    style={{
-                      maxWidth: 160,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {item.name}
-                  </span>
+                  <span className="ls-attachment-pill__name">{item.name}</span>
                 </button>
               ) : (
                 <>
                   <DesktopIcon name={item.isImage ? "image" : "paperclip"} size="xs" />
-                  <span
-                    style={{
-                      maxWidth: 160,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {item.name}
-                  </span>
+                  <span className="ls-attachment-pill__name">{item.name}</span>
                 </>
               )}
               <button

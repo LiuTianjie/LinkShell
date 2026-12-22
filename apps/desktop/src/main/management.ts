@@ -1,5 +1,6 @@
 import { readFile, open } from "node:fs/promises";
 import { join } from "node:path";
+import { desktopError } from "./errors.js";
 import type { Runtime } from "./runtime.js";
 
 /**
@@ -40,8 +41,8 @@ export class Management {
         options.signal?.removeEventListener("abort", abort);
         if (error) reject(error); else resolve(value ?? {});
       };
-      const timer = setTimeout(() => { child.kill("SIGTERM"); finish(new Error("操作超时，请重试")); }, options.timeout ?? 20_000);
-      const abort = () => { child.kill("SIGTERM"); finish(new Error("已取消")); };
+      const timer = setTimeout(() => { child.kill("SIGTERM"); finish(desktopError("timeout", "操作超时，请重试")); }, options.timeout ?? 20_000);
+      const abort = () => { child.kill("SIGTERM"); finish(desktopError("cancelled", "已取消")); };
       options.signal?.addEventListener("abort", abort);
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {
@@ -76,12 +77,12 @@ export class Management {
           .replace(/desktop=[A-Za-z0-9_-]+/g, "desktop=[已隐藏]")
           .replace(/Bearer\s+\S+/gi, "Bearer [已隐藏]")
           .slice(0, 240);
-        const message = typeof parsed?.error === "string"
-          ? parsed.error
+        // The CLI's own error is already worded; only the case where it said nothing is ours.
+        finish(typeof parsed?.error === "string"
+          ? new Error(parsed.error)
           : stderrDetail
-            ? `无法运行 CLI（${stderrDetail}）。请确认已安装新版 LinkShell，或从终端执行 linkshell app。`
-            : "无法运行 CLI。请确认已安装新版 LinkShell，或从终端执行 linkshell app。";
-        finish(new Error(message));
+            ? desktopError("cliFailed", `无法运行 CLI（${stderrDetail}）。请确认已安装新版 LinkShell，或从终端执行 linkshell app。`, { detail: stderrDetail })
+            : desktopError("cliUnavailable", "无法运行 CLI。请确认已安装新版 LinkShell，或从终端执行 linkshell app。"));
       });
       if (options.input !== undefined) child.stdin?.end(JSON.stringify(options.input));
       else child.stdin?.end();
@@ -98,10 +99,10 @@ export class Management {
       if (!(error instanceof Error) || !/Unknown desktop action/i.test(error.message)) throw error;
     }
     const recovered = await this.run(["desktop", "--action", "recover-update"], { timeout: 60_000 })
-      .catch((error: Error) => { throw new Error(`服务恢复需要处理：${error.message}`); });
+      .catch((error: Error) => { throw desktopError("recoverFailed", `服务恢复需要处理：${error.message}`, { detail: error.message }); });
     if (recovered.status !== "stopped") return recovered;
     return this.run(["desktop", "--action", "start"], { timeout: 45_000 })
-      .catch((error: Error) => { throw new Error(`后台服务启动失败：${error.message}`); });
+      .catch((error: Error) => { throw desktopError("hostStartFailed", `后台服务启动失败：${error.message}`, { detail: error.message }); });
   }
 
   /** Honors `hostMode` unless `stopAll` is true (explicit "停止后台服务并退出"). */
@@ -119,7 +120,7 @@ export class Management {
       takeover: 75_000,
       pair: 30_000, "pair-qr": 30_000,
     };
-    if (!(name in allowed)) return Promise.reject(new Error("不支持的操作"));
+    if (!(name in allowed)) return Promise.reject(desktopError("unsupported", "不支持的操作"));
     return this.run(["desktop", "--action", name], { timeout: allowed[name], input });
   }
 
@@ -127,15 +128,15 @@ export class Management {
   signIn() { return this.signInWith(["desktop", "--action", "login"], { timeout: 350_000 }); }
 
   signInWithPassword(email: unknown, password: unknown) {
-    if (typeof email !== "string" || typeof password !== "string" || !email.trim() || !password) return Promise.reject(new Error("请输入邮箱和密码。"));
-    if (email.length > 320 || password.length > 1024) return Promise.reject(new Error("登录信息过长，请检查邮箱和密码"));
+    if (typeof email !== "string" || typeof password !== "string" || !email.trim() || !password) return Promise.reject(desktopError("credentialsMissing", "请输入邮箱和密码。"));
+    if (email.length > 320 || password.length > 1024) return Promise.reject(desktopError("credentialsTooLong", "登录信息过长，请检查邮箱和密码"));
     // On stdin, never in argv where `ps` would show it.
     return this.signInWith(["desktop", "--action", "login-password"], { timeout: 60_000, input: { email, password } });
   }
 
   /** `onAuthorize` gets the provider's URL once the CLI's loopback listens, for reopening or copying. */
   signInWithProvider(provider: unknown, onAuthorize: (url: string) => void) {
-    if (provider !== "github" && provider !== "google") return Promise.reject(new Error("不支持的登录方式"));
+    if (provider !== "github" && provider !== "google") return Promise.reject(desktopError("unsupportedSignIn", "不支持的登录方式"));
     return this.signInWith(["desktop", "--action", "login-oauth", "--provider", provider], {
       // The CLI waits five minutes for the browser; this only catches a CLI that never answers.
       timeout: 350_000,
@@ -155,7 +156,7 @@ export class Management {
   cancelSignIn() { this.login?.abort(); }
 
   usage(days: number, agent: string) {
-    if (![1, 7, 30].includes(days) || !/^[A-Za-z0-9_.-]{1,128}$/.test(agent)) return Promise.reject(new Error("无效的统计范围"));
+    if (![1, 7, 30].includes(days) || !/^[A-Za-z0-9_.-]{1,128}$/.test(agent)) return Promise.reject(desktopError("invalidUsageRange", "无效的统计范围"));
     return this.run(["desktop", "--action", `usage-${days}-${agent}`], { timeout: 125_000 });
   }
 

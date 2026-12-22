@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { it, expect } from "vitest";
 
+// The harness asserts the Watch's Chinese words; the Mac running it may prefer another language.
+const CHINESE = ["-AppleLanguages", "(zh-Hans)"];
+
 // The watch reduces host events itself in independent mode: it must page, merge and label them as the phone does.
 it.skipIf(process.platform !== "darwin")("native watch history pages, merges deltas and renders every conversation kind", () => {
   const dir = mkdtempSync(join(tmpdir(), "linkshell-watch-history-"));
@@ -174,7 +177,7 @@ check(WatchSnapshot.empty.availableAgents?.isEmpty == true, "no invented agents"
 print("history passed")
 `);
     const binary = join(dir, "history");
-    execFileSync("xcrun", ["swiftc", join(swift, "WatchCrypto.swift"), join(swift, "WatchRelay.swift"), join(swift, "WatchSnapshotBuilder.swift"), join(dir, "Models.swift"), join(dir, "main.swift"), "-o", binary], { stdio: "pipe" });
-    expect(execFileSync(binary, { encoding: "utf8" })).toContain("history passed");
+    execFileSync("xcrun", ["swiftc", join(swift, "WatchLanguage.swift"), join(swift, "WatchCrypto.swift"), join(swift, "WatchRelay.swift"), join(swift, "WatchSnapshotBuilder.swift"), join(dir, "Models.swift"), join(dir, "main.swift"), "-o", binary], { stdio: "pipe" });
+    expect(execFileSync(binary, CHINESE, { encoding: "utf8" })).toContain("history passed");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 60_000);

@@ -40,7 +40,7 @@ let result: [String: Any] = ["peer": try JSONSerialization.jsonObject(with: JSON
 print(String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self))
 `);
       const binary = join(dir, "crypto-test");
-      execFileSync("xcrun", ["swiftc", resolve(import.meta.dirname, "../plugins/watch/WatchCrypto.swift"), harness, "-o", binary], { stdio: "pipe" });
+      execFileSync("xcrun", ["swiftc", resolve(import.meta.dirname, "../plugins/watch/WatchLanguage.swift"), resolve(import.meta.dirname, "../plugins/watch/WatchCrypto.swift"), harness, "-o", binary], { stdio: "pipe" });
       const result = JSON.parse(execFileSync(binary, [fixturePath], { encoding: "utf8" }));
       expect(result.peer).toEqual(publicIdentity(device));
       expect({ ...result.hello, sig: hello.sig }).toEqual(hello);

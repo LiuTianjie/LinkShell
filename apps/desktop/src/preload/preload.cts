@@ -25,10 +25,12 @@ const initialOpaqueWindow = boot?.opaqueWindow === true;
 type Flush = () => Promise<{ saved: boolean; pending: number }>;
 let flush: Flush | undefined;
 
+type InvokeReply<T> =
+  | { ok: true; result: T }
+  | { ok: false; error: string; code?: string; params?: Record<string, string | number> };
+
 async function invokeMain<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-  const reply = (await ipcRenderer.invoke("linkshell:invoke", { method, params })) as
-    | { ok: true; result: T }
-    | { ok: false; error: string };
+  const reply = (await ipcRenderer.invoke("linkshell:invoke", { method, params })) as InvokeReply<T> | undefined;
   if (!reply || !reply.ok) throw new Error(reply?.error || "操作失败，请重试");
   return reply.result;
 }
@@ -37,6 +39,14 @@ contextBridge.exposeInMainWorld("linkshellDesktop", {
   /** Native Electron async RPC (replaces legacy postMessage + CustomEvent reply multiplexing). */
   invoke<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     return invokeMain<T>(method, params);
+  },
+  /**
+   * The same call answering with the reply itself: a failure's `code` and `params` survive, which
+   * a rejected Error crossing the context bridge would lose (only its message is copied).
+   */
+  async invokeReply<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<InvokeReply<T>> {
+    const reply = (await ipcRenderer.invoke("linkshell:invoke", { method, params })) as InvokeReply<T> | undefined;
+    return reply ?? { ok: false, error: "操作失败，请重试", code: "failed" };
   },
   postMessage(message: unknown) {
     if (!message || typeof message !== "object") return;

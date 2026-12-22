@@ -41,25 +41,25 @@ namespace LinkShell.Windows {
             bool replacing = false, prepared = false;
             try {
                 CheckDestination(); checkRunning(Destination); token.ThrowIfCancellationRequested();
-                Report(progress, 2, "检查安装环境", "正在检查文件和磁盘空间…");
+                Report(progress, 2, InstallerText.StageChecking, InstallerText.DetailCheckingDisk);
                 using (var stream = payload()) {
-                    if (stream == null) throw new InvalidDataException("安装文件缺失，请重新下载安装包。");
+                    if (stream == null) throw new InvalidDataException(InstallerText.PayloadMissing);
                     using (var zip = new ZipArchive(stream, ZipArchiveMode.Read)) {
                         foreach (var entry in zip.Entries) SafePath(scratch, entry.FullName);
                         long total = zip.Entries.Sum(entry => entry.Length);
-                        if (new DriveInfo(Path.GetPathRoot(Destination)).AvailableFreeSpace < total + 16 * 1024 * 1024) throw new IOException("磁盘空间不足，请释放至少 " + Megabytes(total + 16 * 1024 * 1024) + " MB 空间后重试。");
+                        if (new DriveInfo(Path.GetPathRoot(Destination)).AvailableFreeSpace < total + 16 * 1024 * 1024) throw new IOException(InstallerText.DiskSpace(Megabytes(total + 16 * 1024 * 1024)));
                         Directory.CreateDirectory(IOPath(scratch));
                         Extract(zip, scratch, total, progress, token);
                     }
                 }
                 foreach (string file in new[] { "LinkShell.exe", "resources/app/package.json", "LinkShell.Screen.exe", "LinkShell.Media.exe", "standalone.json", "runtime/node.exe", "runtime/cli/dist/cli/src/index.js" }) {
-                    if (!File.Exists(IOPath(Path.Combine(scratch, file)))) throw new InvalidDataException("安装包不完整，缺少 " + file + "。请重新下载安装包。");
+                    if (!File.Exists(IOPath(Path.Combine(scratch, file)))) throw new InvalidDataException(InstallerText.PackageIncomplete(file));
                 }
                 token.ThrowIfCancellationRequested();
                 CheckDestination(); checkRunning(Destination);
                 replacing = File.Exists(Path.Combine(Destination, "standalone.json"));
                 enterCommit();
-                Report(progress, 88, replacing ? "准备更新后台服务" : "写入应用", replacing ? "保存服务状态、机器身份和设备配对…" : "正在写入 LinkShell…");
+                Report(progress, 88, replacing ? InstallerText.StagePrepareUpdate : InstallerText.StageWriting, replacing ? InstallerText.DetailSavingState : InstallerText.DetailWriting);
                 try {
                     if (replacing) {
                         prepared = true;
@@ -69,10 +69,10 @@ namespace LinkShell.Windows {
                     }
                     Directory.CreateDirectory(Path.GetDirectoryName(Destination));
                     MoveBundle(scratch, Destination);
-                    Report(progress, 94, "恢复后台服务", replacing ? "检查服务恢复与配对信息…" : "正在完成安装…");
+                    Report(progress, 94, InstallerText.StageRecoverService, replacing ? InstallerText.DetailCheckingRecovery : InstallerText.DetailFinishing);
                     if (replacing) runCli(Destination, "recover-update");
                 } catch (Exception installError) {
-                    Report(progress, 94, "正在恢复原有安装", "请保持窗口打开…");
+                    Report(progress, 94, InstallerText.StageRestoring, InstallerText.DetailKeepOpen);
                     try {
                         if (Directory.Exists(backup)) {
                             if (Directory.Exists(Destination)) {
@@ -91,16 +91,16 @@ namespace LinkShell.Windows {
                         }
                         if (prepared) runCli(Destination, "recover-update");
                     } catch (Exception recoveryError) {
-                        throw new IOException("安装失败，自动恢复未完成。请保留安装目录和旁边的 previous / failed 副本。\n安装：" + installError.Message + "\n恢复：" + recoveryError.Message, installError);
+                        throw new IOException(InstallerText.RecoveryIncomplete(installError.Message, recoveryError.Message), installError);
                     }
-                    throw new IOException((prepared ? "更新失败，已恢复原有安装。\n" : "安装失败。\n") + installError.Message, installError);
+                    throw new IOException((prepared ? InstallerText.UpdateRolledBack : InstallerText.InstallFailed) + installError.Message, installError);
                 }
                 // The new bundle's CLI has run, so no rollback needs the old copies. Each one is a whole app.
                 RemoveOldBundles(progress);
-                Report(progress, 98, "创建开始菜单入口", "正在添加 LinkShell 快捷方式…");
+                Report(progress, 98, InstallerText.StageShortcut, InstallerText.DetailShortcut);
                 try { shortcut(Destination); }
-                catch (Exception error) { throw new IOException("应用文件已安装，但无法创建开始菜单入口。可从安装目录运行 LinkShell.exe，或重试安装。\n" + error.Message, error); }
-                Report(progress, 100, "安装完成", "已创建开始菜单快捷方式");
+                catch (Exception error) { throw new IOException(InstallerText.ShortcutFailed(error.Message), error); }
+                Report(progress, 100, InstallerText.StageDone, InstallerText.DetailShortcutCreated);
             } finally {
                 if (Directory.Exists(IOPath(scratch))) {
                     try { RetryFileOperation(() => Directory.Delete(IOPath(scratch), true)); }
@@ -110,8 +110,8 @@ namespace LinkShell.Windows {
         }
 
         void CheckDestination() {
-            if (Directory.Exists(Destination) && !File.Exists(Path.Combine(Destination, "standalone.json"))) throw new IOException("目标目录已存在且不属于 LinkShell，请先检查：" + Destination);
-            if (File.Exists(Destination)) throw new IOException("安装位置被同名文件占用：" + Destination);
+            if (Directory.Exists(Destination) && !File.Exists(Path.Combine(Destination, "standalone.json"))) throw new IOException(InstallerText.ForeignDestination(Destination));
+            if (File.Exists(Destination)) throw new IOException(InstallerText.DestinationIsFile(Destination));
         }
         void RemoveOldBundles(IProgress<InstallProgress> progress) {
             string prefix = Path.GetFileName(Destination);
@@ -121,7 +121,7 @@ namespace LinkShell.Windows {
                     .Where(directory => OldBundle(directory.Name, prefix) && (directory.Attributes & FileAttributes.ReparsePoint) == 0).ToArray();
             } catch (IOException) { return; } catch (UnauthorizedAccessException) { return; }
             if (old.Length == 0) return;
-            Report(progress, 96, "清理旧版本", "正在删除上一版本的文件…");
+            Report(progress, 96, InstallerText.StageCleanup, InstallerText.DetailCleanup);
             foreach (var directory in old) {
                 // A file something still holds keeps its copy; the next install tries again.
                 try { RetryFileOperation(() => Directory.Delete(directory.FullName, true)); }
@@ -146,10 +146,10 @@ namespace LinkShell.Windows {
             finally { if (Directory.Exists(IOPath(staged))) { try { Directory.Delete(IOPath(staged), true); } catch (IOException) {} catch (UnauthorizedAccessException) {} } }
         }
         static void CopyBackup(string source, string dest) {
-            if ((File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0) throw new IOException("无法恢复包含重解析点的备份目录。");
+            if ((File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0) throw new IOException(InstallerText.BackupReparsePoint);
             Directory.CreateDirectory(dest);
             foreach (var item in new DirectoryInfo(source).EnumerateFileSystemInfos()) {
-                if ((item.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("无法恢复包含重解析点的备份目录。");
+                if ((item.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException(InstallerText.BackupReparsePoint);
                 string output = Path.Combine(dest, item.Name);
                 if ((item.Attributes & FileAttributes.Directory) != 0) CopyBackup(item.FullName, output);
                 else File.Copy(item.FullName, output, false);
@@ -173,7 +173,7 @@ namespace LinkShell.Windows {
         static bool TransientFileError(Exception error) { int code = error.HResult & 0xffff; return code == 5 || code == 32 || code == 33; }
         static string SafePath(string root, string entry) {
             string path = Path.GetFullPath(Path.Combine(root, entry));
-            if (!path.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) && !String.Equals(path.TrimEnd(Path.DirectorySeparatorChar), root, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("安装包包含无效的文件路径。");
+            if (!path.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) && !String.Equals(path.TrimEnd(Path.DirectorySeparatorChar), root, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException(InstallerText.InvalidEntryPath);
             return path;
         }
         static string Megabytes(long bytes) { return (bytes / 1048576d).ToString("0.0"); }
@@ -192,13 +192,13 @@ namespace LinkShell.Windows {
                         token.ThrowIfCancellationRequested(); output.Write(buffer, 0, read); done += read;
                         if (clock.ElapsedMilliseconds - last >= 80) {
                             last = clock.ElapsedMilliseconds;
-                            Report(progress, 5 + (int)(80d * done / Math.Max(1, total)), "正在解压安装文件", Megabytes(done) + " / " + Megabytes(total) + " MB  ·  " + files + " / " + count + " 个文件  ·  " + Path.GetFileName(path));
+                            Report(progress, 5 + (int)(80d * done / Math.Max(1, total)), InstallerText.StageExtracting, InstallerText.Extracting(Megabytes(done), Megabytes(total), files, count, Path.GetFileName(path)));
                         }
                     }
                 }
                 files++;
             }
-            Report(progress, 85, "文件解压完成", Megabytes(done) + " MB  ·  " + files + " 个文件");
+            Report(progress, 85, InstallerText.StageExtracted, InstallerText.Extracted(Megabytes(done), files));
         }
         [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)] static extern bool QueryFullProcessImageNameW(IntPtr process, int flags, StringBuilder path, ref int length);
@@ -273,7 +273,7 @@ namespace LinkShell.Windows {
                 try {
                     string imagePath = TryQueryProcessPath(process);
                     if (!String.IsNullOrEmpty(imagePath) && String.Equals(Path.GetFullPath(imagePath), target, StringComparison.OrdinalIgnoreCase)) {
-                        throw new IOException("LinkShell 界面仍在运行。请先从系统托盘退出，再点击重试安装。");
+                        throw new IOException(InstallerText.StillRunning);
                     }
                 } catch (Win32Exception) {
                 } catch (InvalidOperationException) {
@@ -312,31 +312,31 @@ namespace LinkShell.Windows {
             Directory.CreateDirectory(directory);
             string shortcutPath = Path.Combine(directory, "LinkShell.lnk");
             object link = null;
-            string step = "加载 Windows 快捷方式组件";
+            string step = InstallerText.ShortcutStepLoad;
             try {
                 link = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046"), true));
                 var shortcut = (IShellLinkW)link;
                 var file = (System.Runtime.InteropServices.ComTypes.IPersistFile)link;
                 if (File.Exists(shortcutPath)) {
                     // Preserve options this install does not change, as the previous shortcut writer did.
-                    step = "读取已有开始菜单快捷方式";
+                    step = InstallerText.ShortcutStepRead;
                     file.Load(shortcutPath, 0);
                 }
-                step = "设置快捷方式目标";
+                step = InstallerText.ShortcutStepTarget;
                 shortcut.SetPath(Path.Combine(root, "LinkShell.exe"));
-                step = "设置快捷方式工作目录";
+                step = InstallerText.ShortcutStepDirectory;
                 shortcut.SetWorkingDirectory(root);
                 if (home != null) {
-                    step = "设置快捷方式启动参数";
+                    step = InstallerText.ShortcutStepArguments;
                     shortcut.SetArguments("--home " + Quote(home));
                 }
-                step = "保存开始菜单快捷方式";
+                step = InstallerText.ShortcutStepSave;
                 file.Save(shortcutPath, true);
             } catch (Exception error) {
                 // Keep the native operation and HRESULT even when COM activation wraps its exception.
                 Exception cause = error;
                 while (cause is TargetInvocationException && cause.InnerException != null) cause = cause.InnerException;
-                throw new IOException(step + "失败（0x" + cause.HResult.ToString("X8") + "）：" + cause.Message, cause);
+                throw new IOException(InstallerText.ShortcutStepFailed(step, cause.HResult.ToString("X8"), cause.Message), cause);
             } finally { if (link != null) Marshal.FinalReleaseComObject(link); }
         }
         static string Quote(string value) { return "\"" + value.TrimEnd('\\') + new string('\\', 2 * (value.Length - value.TrimEnd('\\').Length)) + "\""; }
@@ -352,7 +352,7 @@ namespace LinkShell.Windows {
             if (home != null) start.EnvironmentVariables["LINKSHELL_HOME"] = home;
             using (var child = Process.Start(start)) {
                 var output = child.StandardOutput.ReadToEndAsync(); var errors = child.StandardError.ReadToEndAsync();
-                if (!child.WaitForExit(90000)) { child.Kill(); child.WaitForExit(); throw new TimeoutException("停止或恢复后台服务超时，请检查服务状态。"); }
+                if (!child.WaitForExit(90000)) { child.Kill(); child.WaitForExit(); throw new TimeoutException(InstallerText.ServiceTimeout); }
                 if (child.ExitCode != 0) throw new IOException(output.Result + errors.Result);
             }
         }

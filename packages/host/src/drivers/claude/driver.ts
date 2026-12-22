@@ -12,6 +12,7 @@ import { AcpItemTracker, modelOption, toConfigOptions, toHistory, type SourcedCo
 import { parseClaudeAuthStatus, runStatusCommand } from "../auth.js";
 import type { AttachContext, DesktopLaunch, DesktopLaunchContext, DiscoveredSession, ForkOptions, HistoryItem, LaunchSpec, SessionLineage, SideOutput, SideRequest } from "../types.js";
 import type { DriverBehavior } from "../behavior.js";
+import { settledCalls, settledSpawnCards, settledSubturns } from "../settle.js";
 import { allSessionHolders, descendsFrom, isDesktopApp, sessionHolders, type SessionHolder } from "./holders.js";
 import {
   assertRemoteTakeoverCompatible,
@@ -36,9 +37,11 @@ import {
   ClaudeTranscriptIndex,
   encodeProjectDir,
   findTranscript,
+  lostSpawnDetail,
   turnEndUuid,
   mergeSettings,
   mergeByTime,
+  byTime,
   readTail,
   readTranscript,
   settingsOf,
@@ -54,6 +57,21 @@ const execFileAsync = promisify(execFile);
 const REMOTE_ENTRYPOINT = '"entrypoint":"sdk-ts"';
 /** Grace window after `session/close` for late SDK JSONL flushes to disk. */
 const LATE_FLUSH_GRACE_MS = 2000;
+/** How long a background agent of a session no Claude holds may stay silent before it counts as gone. */
+const LOST_AGENT_QUIET_MS = 2 * 60_000;
+/** Driver state: the background agents already ended as gone, so a re-import doesn't bring them back as working. */
+const LOST_AGENTS = "lostAgents";
+/** Driver state: the sub-agent ends this session's log may lack were sent (see settledSubturns, settledSpawnCards). */
+const SUBAGENTS_SETTLED = "subagentsSettled";
+
+function lostAgents(store: { get(key: string): string | undefined }): Set<string> {
+  try {
+    const value: unknown = JSON.parse(store.get(LOST_AGENTS) ?? "[]");
+    return new Set(Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
 
 interface StreamWindow {
   from: number;
@@ -478,7 +496,8 @@ export class ClaudeDriver extends AcpDriver {
       // happening now (after the history; the hub holds them until then), so
       // the session shows as working and results have a card to land on.
       const underway: SessionUpdate[] = [];
-      history = toHistory(mergeByTime(transcript.updates, nested), state.tracker, (update) => transcriptTimes.get(update), underway)
+      const ordered = byTime(nested);
+      history = toHistory(mergeByTime(transcript.updates, ordered), state.tracker, (update) => transcriptTimes.get(update), underway)
         .map((item) => ({ ...item, updates: item.updates.map((update) => this.withPage(nativeId, update)) }));
       const working = (await this.discoveredState(nativeId, context.cwd)) === "running";
       let fallbackTs: number | undefined;
@@ -487,8 +506,13 @@ export class ClaudeDriver extends AcpDriver {
       } catch {
         fallbackTs = history.at(-1)?.ts;
       }
+      // Background agents already ended as gone (see settleLostAgents) stay ended.
+      const gone = this.host ? lostAgents(this.host.state(this.id, nativeId)) : new Set<string>();
+      for (const call of gone) transcript.agents.delete(call);
       for (const update of underway) {
         const call = (update as { parentToolCallId?: string; toolCallId?: string }).parentToolCallId ?? (update as { toolCallId?: string }).toolCallId;
+        const own = (update as { toolCallId?: string }).toolCallId;
+        if ((call && gone.has(call)) || (own && gone.has(own))) continue;
         if (working || (call && (transcript.agents.has(call) || activity.isRunning(call)))) {
           this.host?.update(this.id, nativeId, update, undefined, transcriptTimes.get(update) ?? fallbackTs);
         }
@@ -500,14 +524,24 @@ export class ClaudeDriver extends AcpDriver {
         update.sessionUpdate === "tool_call_update" && update.detail?.type === "subagent" && (!!update.detail.workflow || !!update.detail.state));
       const calls = new Set(snapshots.map((update) => update.toolCallId));
       const turns = new Map<string, Extract<SessionUpdate, { sessionUpdate: "ls_turn" }>>();
-      for (const update of nested) {
+      for (const update of ordered) {
         if (update.sessionUpdate === "ls_turn" && update.parentToolCallId && calls.has(update.parentToolCallId)) turns.set(update.parentToolCallId, update);
       }
       for (const update of [...snapshots, ...turns.values()]) {
         this.host?.update(this.id, nativeId, update, undefined, transcriptTimes.get(update) ?? fallbackTs);
       }
+      for (const update of settledCalls(history, this.host?.openToolCalls?.(this.id, nativeId))) {
+        this.host?.update(this.id, nativeId, update.update, undefined, update.ts ?? fallbackTs);
+      }
+      // Logs written before foreground agents' ends were read lack them: once per session, send what the history ends.
+      const store = this.host?.state(this.id, nativeId);
+      if (store && store.get(SUBAGENTS_SETTLED) !== "1") {
+        for (const update of [...settledSpawnCards(history, calls), ...settledSubturns(history)]) this.host?.update(this.id, nativeId, update.update, undefined, update.ts ?? fallbackTs);
+        store.set(SUBAGENTS_SETTLED, "1");
+      }
       offset = transcript.size;
       this.backgroundAgents.set(nativeId, transcript.agents);
+      this.settleLostAgents(nativeId);
       this.seenLines.set(nativeId, transcript.seen);
       this.observed.set(nativeId, transcript.settings);
       if (transcript.title) this.host?.update(this.id, nativeId, { sessionUpdate: "session_info_update", title: transcript.title });
@@ -1513,6 +1547,46 @@ export class ClaudeDriver extends AcpDriver {
     }
   }
 
+  /**
+   * Agents Claude started in the background run inside that Claude's process. With no Claude
+   * holding the session any more (it exited, or was closed with agents still out), those agents
+   * are gone and their notification never comes: their call would stay working for ever. What
+   * they got to is unknown; the call ends failed (as a killed agent's does) and its turn ends with
+   * that reason. Only once their own transcript has been quiet a while, so a holder record caught
+   * mid-rewrite can't end a live one, and only where Claude keeps holder records at all.
+   */
+  private settleLostAgents(nativeId: string): void {
+    const agents = this.backgroundAgents.get(nativeId);
+    const activity = this.activity.get(nativeId);
+    // Those a sub-agent started run in the same process, and go with it the same way.
+    const nested = activity?.openNestedAgents() ?? [];
+    if ((!agents?.size && nested.length === 0) || this.modes.get(nativeId) === "remote" || this.host?.desktop(this.id, nativeId)) return;
+    if (!this.hasHolderRecords() || this.holdersOf(nativeId).length > 0) return;
+    const store = this.host?.state(this.id, nativeId);
+    const gone = store ? lostAgents(store) : new Set<string>();
+    const now = Date.now();
+    const quiet = (written: number | undefined) => written === undefined || now - written >= LOST_AGENT_QUIET_MS;
+    const lose = (call: string, detail: ReturnType<typeof lostSpawnDetail>, parent?: string) => {
+      gone.add(call);
+      store?.set(LOST_AGENTS, JSON.stringify([...gone]));
+      this.host?.update(this.id, nativeId, { sessionUpdate: "tool_call_update", toolCallId: call, status: "failed", ...(parent ? { parentToolCallId: parent } : {}), ...(detail ? { detail } : {}) });
+      this.host?.update(this.id, nativeId, { sessionUpdate: "ls_turn", state: "ended", parentToolCallId: call, stopReason: "unknown" });
+    };
+    for (const call of [...(agents ?? [])]) {
+      if (activity?.follows(call) || !quiet(activity?.lastWritten(call))) continue;
+      const detail = lostSpawnDetail(agents!, call);
+      agents!.delete(call);
+      lose(call, detail);
+    }
+    for (const { call, parent } of nested) {
+      // Already ended on an earlier pass or before a restart: only stop following it.
+      if (gone.has(call)) { activity!.dropNestedAgent(call); continue; }
+      // Its own transcript, or before it has one, the sub-agent's that started it.
+      if (!quiet(activity!.lastWritten(call) ?? activity!.lastWritten(parent))) continue;
+      lose(call, activity!.dropNestedAgent(call), parent);
+    }
+  }
+
   private holdersOf(nativeId: string): SessionHolder[] {
     if (this.tickHolders) return this.tickHolders.get(nativeId) ?? [];
     return sessionHolders(this.configDir, nativeId);
@@ -1589,6 +1663,7 @@ export class ClaudeDriver extends AcpDriver {
           activity?.lostHolder();
         }
       }
+      for (const nativeId of this.backgroundAgents.keys()) this.settleLostAgents(nativeId);
       for (const nativeId of [...this.waiting.keys()]) await this.sendWaiting(nativeId).catch(() => {});
       for (const nativeId of this.modes.keys()) await this.reconcileDesktopWriter(nativeId);
     } finally {

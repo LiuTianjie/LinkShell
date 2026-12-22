@@ -217,7 +217,7 @@ struct DesktopStatusPill: View {
     let shape = RoundedRectangle(cornerRadius: DesktopStyle.controlRadius, style: .continuous)
     HStack(spacing: 8) {
       Circle().fill(tone).frame(width: 8, height: 8)
-      Text(text).font(.system(size: 12, weight: .medium)).foregroundStyle(soft == nil ? DesktopStyle.secondary : tone).lineLimit(1)
+      Text(text).font(.system(size: 12, weight: .medium)).foregroundStyle(soft == nil ? DesktopStyle.secondary : tone).lineLimit(1).fixedSize()
     }
     .padding(.horizontal, 12).frame(height: DesktopStyle.compactControlHeight)
     .background {
@@ -335,7 +335,7 @@ struct DesktopSwitchStyle: ToggleStyle {
         .animation(.easeOut(duration: 0.15), value: configuration.isOn)
     }
     .buttonStyle(.plain)
-    .accessibilityValue(configuration.isOn ? "开" : "关").accessibilityAddTraits(.isButton)
+    .accessibilityValue(DesktopText.tr(configuration.isOn ? "开" : "关")).accessibilityAddTraits(.isButton)
   }
 }
 

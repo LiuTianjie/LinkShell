@@ -710,8 +710,48 @@ describe("the running viewer screen session", () => {
     const jaTile = en.elements.get("langs")!.querySelectorAll(".tile").find((tile) => tile.dataset.lang === "ja")!;
     jaTile.emit("pointerdown"); jaTile.emit("pointerup");
     expect(en.elements.get("connheadtext")!.textContent).toBe("接続とプライバシー");
-    expect(en.elements.get("copycomputer")!.querySelector("b")!.textContent).toBe("PC のクリップボード取得");
+    expect(en.elements.get("copycomputer")!.querySelector("b")!.textContent).toBe("PC から取得");
     expect(en.reports.some((message) => message.type === "locale" && message.locale === "ja")).toBe(true);
+  });
+
+  it("keeps the open connection readout current across a new resolution and a return from the background", async () => {
+    const ui = viewer({ native: true }); await ui.ready();
+    const reads = () => ui.nativeMessages.filter((message) => message.kind === "stats").length;
+    const info = ui.elements.get("info")!;
+    info.emit("pointerdown"); info.emit("pointerup");
+    await ui.advance(3100);
+    const open = reads();
+    expect(open).toBeGreaterThanOrEqual(2);
+    // A new resolution releases the input of the old one; the readout is not input.
+    ui.session({ width: "1280" }); await ui.settle();
+    ui.ack(ui.configure().at(-1)!);
+    ui.document.hidden = true; ui.document.emit("visibilitychange"); await ui.settle();
+    await ui.advance(3000);
+    // Nobody reads a hidden page's readout.
+    expect(reads()).toBe(open);
+    ui.document.hidden = false; ui.document.emit("visibilitychange"); await ui.settle();
+    ui.ack(ui.configure().at(-1)!);
+    await ui.advance(3100);
+    expect(reads() - open).toBe(2);
+    // Closed and opened again: still one reader, every 1.5 s.
+    info.emit("pointerdown"); info.emit("pointerup");
+    await ui.advance(3000);
+    const closed = reads();
+    info.emit("pointerdown"); info.emit("pointerup");
+    await ui.advance(3100);
+    expect(reads() - closed).toBe(3);
+  });
+
+  it("draws the shortcut sheet and the add-shortcut form in the page's language", async () => {
+    const ja = viewer({ search: "&lang=ja" }); await ja.ready();
+    const names = ja.elements.get("actions")!.querySelectorAll("b").map((label) => label.textContent);
+    expect(names).toContain("コピー");
+    expect(names).not.toContain("复制");
+    expect(ja.elements.get("makerhead")!.textContent).toBe("ショートカットを追加");
+    expect(ja.elements.get("screen-loading-retry")!.textContent).toBe("再接続");
+    const options = ja.elements.get("makerkey")!.querySelectorAll("option").map((option) => option.textContent);
+    expect(options).toContain("Enter ↩\uFE0E");
+    expect(options).not.toContain("回车 ↩\uFE0E");
   });
 
   it("bridges encrypted clipboard read/write and privacy curtain + lock-on-disconnect toggles", async () => {

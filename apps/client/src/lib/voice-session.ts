@@ -1,3 +1,5 @@
+import { localText } from "./locale-text";
+
 export function mergeVoiceTranscript(prefix: string, transcript: string, localeId?: string): string {
   const cleanPrefix = prefix.trimEnd();
   const cleanSpeech = transcript.trim();
@@ -73,7 +75,7 @@ export class VoiceSession {
   async start(prefix: string): Promise<boolean> {
     if (this.phase !== "idle" || this.starting) return false;
     if (!this.transport.available()) {
-      this.events.error("当前版本未提供语音识别，请更新应用，或使用输入法的语音输入");
+      this.events.error(localText({ zh: "当前版本未提供语音识别，请更新应用，或使用输入法的语音输入", en: "This version has no speech recognition. Update the app, or use your keyboard's dictation.", ja: "このバージョンは音声認識に対応していません。アプリを更新するか、キーボードの音声入力を使ってください" }));
       return false;
     }
     this.prefix = prefix; this.transcript = "";
@@ -106,7 +108,7 @@ export class VoiceSession {
         }
         if (!result.ok) {
           this.close();
-          this.events.error(result.reason ?? "无法启动语音输入");
+          this.events.error(result.reason ?? localText({ zh: "无法启动语音输入", en: "Couldn't start voice input", ja: "音声入力を開始できません" }));
           return false;
         }
         this.setPhase("recording");
@@ -114,7 +116,7 @@ export class VoiceSession {
       } catch (error) {
         if (current()) {
           this.close();
-          this.events.error(error instanceof Error ? error.message : "无法启动语音输入");
+          this.events.error(error instanceof Error ? error.message : localText({ zh: "无法启动语音输入", en: "Couldn't start voice input", ja: "音声入力を開始できません" }));
         }
         await this.transport.cancel().catch(() => {});
         return false;
@@ -140,7 +142,7 @@ export class VoiceSession {
     } catch (error) {
       if (generation === this.generation) {
         this.close();
-        this.events.error(error instanceof Error ? error.message : "语音识别失败，请重试");
+        this.events.error(error instanceof Error ? error.message : localText({ zh: "语音识别失败，请重试", en: "Speech recognition failed. Try again.", ja: "音声認識に失敗しました。再試行してください" }));
         await this.transport.cancel().catch(() => {});
       }
       return null;

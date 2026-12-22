@@ -25,7 +25,8 @@ struct WatchText {
   mutating func append(_ later: WatchText) { append(later.head); skip(later.total - later.headCount - later.tailCount); append(later.tail) }
   var string: String {
     let omitted = total - headCount - tailCount
-    return omitted > 0 ? head + "\n\n…（中间略去 \(omitted) 字）…\n\n" + tail : head + tail
+    let marker = watchText(zh: "（中间略去 \(omitted) 字）", en: "(\(omitted) characters omitted)", ja: "（中略 \(omitted) 文字）")
+    return omitted > 0 ? head + "\n\n…\(marker)…\n\n" + tail : head + tail
   }
 }
 
@@ -239,7 +240,7 @@ struct WatchHistory {
       for question in (update["questions"] as? [[String: Any]] ?? []).prefix(2) {
         guard let qid = question["id"] as? String else { continue }
         edit("\(id):q:\(qid)", kind: "question", seq: seq) { item in
-          item.title = "Agent 提问"; item.text = WatchText(limit: 400); item.text.append(question["title"] as? String ?? "")
+          item.title = watchText(zh: "Agent 提问", en: "Agent question", ja: "Agent の質問"); item.text = WatchText(limit: 400); item.text.append(question["title"] as? String ?? "")
           item.detail = (question["options"] as? [String] ?? []).map { "• \($0)" }.joined(separator: "\n"); item.status = "waiting"
         }
       }
@@ -290,14 +291,15 @@ struct WatchHistory {
       let title = String((request["title"] as? String ?? "").prefix(80))
       if !answers.isEmpty {
         edit("perm-\(id)", kind: "question", seq: seq) { item in
-          item.title = title.isEmpty ? "已回答问题" : title; item.text.append(answers.joined(separator: "\n")); item.status = "completed"
+          item.title = title.isEmpty ? watchText(zh: "已回答问题", en: "Answered", ja: "回答済み") : title; item.text.append(answers.joined(separator: "\n")); item.status = "completed"
         }
       } else {
         let name = option?["name"] as? String
         let allowed = (option?["kind"] as? String).map { $0.hasPrefix("allow") }
         edit("perm-\(id)", kind: "permission", seq: seq) { item in
-          item.title = title.isEmpty ? "权限请求" : title
-          item.text.append(name.map { "已选择：\($0)" } ?? (allowed == false ? "已拒绝" : "已允许"))
+          item.title = title.isEmpty ? watchText(zh: "权限请求", en: "Permission request", ja: "権限リクエスト") : title
+          item.text.append(name.map { watchText(zh: "已选择：\($0)", en: "Chose: \($0)", ja: "選択：\($0)") }
+            ?? (allowed == false ? watchText(zh: "已拒绝", en: "Denied", ja: "拒否しました") : watchText(zh: "已允许", en: "Allowed", ja: "許可しました")))
           item.status = allowed == false ? "failed" : "completed"
         }
       }
@@ -309,13 +311,17 @@ struct WatchHistory {
       // The first report is just the starting state; later ones are handoffs worth showing.
       guard previous != nil else { return }
       edit("driver-\(seq)", kind: "notice", seq: seq) { item in
-        item.text.append(value == "remote" ? "手机接管了会话" : value == "desktop" ? "回到电脑上继续" : "电脑终端已退出 · 可以在这里继续")
+        item.text.append(value == "remote"
+          ? watchText(zh: "手机接管了会话", en: "Taken over from the phone", ja: "iPhone がセッションを引き継ぎました")
+          : value == "desktop"
+            ? watchText(zh: "回到电脑上继续", en: "Back on the computer", ja: "コンピュータで続行中")
+            : watchText(zh: "电脑终端已退出 · 可以在这里继续", en: "The computer's terminal exited · Continue here", ja: "コンピュータのターミナルが終了 · ここで続行できます"))
         item.status = "completed"
       }
     case "ls_error":
       settleStreaming()
       edit("error-\(seq)", kind: "error", seq: seq) { item in
-        item.title = "错误"; item.text.append(update["message"] as? String ?? ""); item.detail = update["hint"] as? String ?? ""; item.status = "failed"
+        item.title = watchText(zh: "错误", en: "Error", ja: "エラー"); item.text.append(update["message"] as? String ?? ""); item.detail = update["hint"] as? String ?? ""; item.status = "failed"
       }
     case "ls_notice":
       edit("notice-\(seq)", kind: "notice", seq: seq) { item in
@@ -340,7 +346,7 @@ struct WatchHistory {
       }
       switch type {
       case "tool_call":
-        if let title = update["title"] as? String { item.subLatest = "正在执行: \(WatchFormat.toolTitle(title))" }
+        if let title = update["title"] as? String { item.subLatest = Self.stepPrefix + WatchFormat.toolTitle(title) }
       case "agent_message_chunk", "ls_message":
         if type == "ls_message", !["agent", "session"].contains(update["role"] as? String ?? "") { return }
         let blocks = type == "ls_message" ? update["content"] as? [[String: Any]] ?? [] : [update["content"] as? [String: Any] ?? [:]]
@@ -348,12 +354,16 @@ struct WatchHistory {
         let message = update["messageId"] as? String ?? ""
         let restart = message != item.subMessage || (type == "ls_message" && update["append"] as? Bool != true)
         item.subMessage = message
-        let joined = (restart ? "" : item.subLatest.hasPrefix("正在执行: ") ? "" : item.subLatest) + text
+        let joined = (restart ? "" : Self.isStep(item.subLatest) ? "" : item.subLatest) + text
         if !joined.isEmpty { item.subLatest = String(joined.suffix(400)) }
       default: break
       }
     }
   }
+
+  /// A sub-agent's current step, as the phone writes it; the latest words replace a step, in any language.
+  static var stepPrefix: String { watchText(zh: "正在执行: ", en: "Running: ", ja: "実行中: ") }
+  static func isStep(_ text: String) -> Bool { ["正在执行: ", "Running: ", "実行中: "].contains { text.hasPrefix($0) } }
 
   /// Agents that stream a message without an id: contiguous chunks of one kind are one message.
   private mutating func chunkID(_ update: [String: Any], type: String, seq: Int) -> String {
@@ -463,10 +473,14 @@ struct WatchHistory {
     return item
   }
 
-  static let stopCopy = [
-    "cancelled": "已停止", "error": "这一轮出错结束", "max_tokens": "达到输出上限，回复被截断",
-    "max_turn_requests": "达到本轮请求次数上限", "unknown": "本轮已结束，Agent 未提供明确原因", "refusal": "Agent 拒绝了这个请求",
-  ]
+  static var stopCopy: [String: String] { [
+    "cancelled": watchText(zh: "已停止", en: "Stopped", ja: "停止しました"),
+    "error": watchText(zh: "这一轮出错结束", en: "This turn ended with an error", ja: "このターンはエラーで終了しました"),
+    "max_tokens": watchText(zh: "达到输出上限，回复被截断", en: "Hit the output limit. The reply was cut off", ja: "出力上限に達したため返信が途中で切れました"),
+    "max_turn_requests": watchText(zh: "达到本轮请求次数上限", en: "Hit this turn's request limit", ja: "このターンのリクエスト上限に達しました"),
+    "unknown": watchText(zh: "本轮已结束，Agent 未提供明确原因", en: "This turn ended. The agent gave no reason", ja: "このターンは終了しました。Agent は理由を示していません"),
+    "refusal": watchText(zh: "Agent 拒绝了这个请求", en: "The agent declined this request", ja: "Agent がこのリクエストを拒否しました"),
+  ] }
 
   /// Questions with what was answered, as text: the options' labels, then the user's own words.
   static func answered(_ questions: [[String: Any]], _ answers: [[String: Any]]) -> [String] {
@@ -533,7 +547,7 @@ enum WatchFormat {
       let entries = parsed as? [[String: Any]] ?? (parsed as? [String: Any]).map { [$0] } ?? []
       let lines = entries.compactMap { entry -> String? in
         guard let answer = entry["answer"] as? String ?? (entry["answers"] as? [String])?.joined(separator: " / ") else { return nil }
-        let question = trim(entry["question"] as? String ?? ""), said = trim(answer).isEmpty ? "已跳过" : trim(answer)
+        let question = trim(entry["question"] as? String ?? ""), said = trim(answer).isEmpty ? watchText(zh: "已跳过", en: "Skipped", ja: "スキップ") : trim(answer)
         return question.isEmpty ? said : "\(question) → \(said)"
       }
       if !lines.isEmpty { return lines.joined(separator: "\n") }
@@ -558,7 +572,7 @@ enum WatchFormat {
     }
     guard found else { return raw }
     let text = trim(visible)
-    return text.isEmpty ? message ?? "定时检查完成" : text
+    return text.isEmpty ? message ?? watchText(zh: "定时检查完成", en: "Scheduled check done", ja: "定期チェック完了") : text
   }
 
   /// The agent's own English verb and wrapping backticks off a tool title.
@@ -628,25 +642,35 @@ enum WatchFormat {
       let text = userText(item.text.string, images: item.images)
       guard !text.isEmpty || item.images > 0 else { return nil }
       row["kind"] = text.isEmpty ? "image" : "user"
-      row["title"] = item.images > 0 ? "你 · 附图(\(item.images))" : "你"
-      row["text"] = text.isEmpty ? "发送了 \(item.images) 张图片" : text
+      row["role"] = "user"
+      row["title"] = item.images > 0
+        ? watchText(zh: "你 · 附图(\(item.images))", en: "You · Images (\(item.images))", ja: "あなた · 画像 (\(item.images))")
+        : watchText(zh: "你", en: "You", ja: "あなた")
+      row["text"] = text.isEmpty
+        ? watchText(zh: "发送了 \(item.images) 张图片", en: "Images sent: \(item.images)", ja: "画像を \(item.images) 枚送信")
+        : text
       row["status"] = "completed"
     case "assistant":
       let text = trim(agentText(item.text.string))
       guard !text.isEmpty || item.images > 0 else { return nil }
       row["kind"] = text.isEmpty ? "image" : "assistant"
-      row["title"] = item.images > 0 ? "Agent · 附图(\(item.images))" : "Agent"
-      row["text"] = text.isEmpty ? "生成了 \(item.images) 张图片" : text
+      row["role"] = "agent"
+      row["title"] = item.images > 0
+        ? watchText(zh: "Agent · 附图(\(item.images))", en: "Agent · Images (\(item.images))", ja: "Agent · 画像 (\(item.images))")
+        : "Agent"
+      row["text"] = text.isEmpty
+        ? watchText(zh: "生成了 \(item.images) 张图片", en: "Images made: \(item.images)", ja: "画像を \(item.images) 枚生成")
+        : text
       row["status"] = item.streaming ? "running" : "completed"
     case "thought":
       let text = trim(item.text.string)
       guard !text.isEmpty else { return nil }
-      row["title"] = "思考"; row["text"] = text; row["status"] = item.streaming ? "running" : "completed"
+      row["title"] = watchText(zh: "思考", en: "Thinking", ja: "思考"); row["text"] = text; row["status"] = item.streaming ? "running" : "completed"
     case "tool": tool(item, into: &row)
     case "plan":
       let entries = item.info["entries"] as? [[String: Any]] ?? []
       guard !entries.isEmpty else { return nil }
-      row["title"] = item.title.isEmpty ? "执行计划" : item.title
+      row["title"] = item.title.isEmpty ? watchText(zh: "执行计划", en: "Plan", ja: "実行計画") : item.title
       row["text"] = entries.prefix(8).map { entry -> String in
         let status = entry["status"] as? String
         return (status == "completed" ? "✓ " : status == "in_progress" ? "▸ " : "○ ") + (entry["content"] as? String ?? "")
@@ -674,8 +698,8 @@ enum WatchFormat {
       let task = trim(info["task"] as? String ?? "")
       let detail = output.isEmpty ? item.subLatest : output
       row["kind"] = "subagent"
-      row["title"] = "子代理 · \(name ?? type)"
-      let fallback = ["Sub-agent", ""].contains(title) ? (item.name.isEmpty ? "执行子代理任务" : item.name) : title
+      row["title"] = watchText(zh: "子代理 · \(name ?? type)", en: "Subagent · \(name ?? type)", ja: "サブエージェント · \(name ?? type)")
+      let fallback = ["Sub-agent", ""].contains(title) ? (item.name.isEmpty ? watchText(zh: "执行子代理任务", en: "Subagent task", ja: "サブエージェントのタスク") : item.name) : title
       row["text"] = String((task.isEmpty ? fallback : task).prefix(400))
       if !detail.isEmpty { row["detail"] = String(detail.suffix(400)) }
       row["subagentType"] = String(type.prefix(48))
@@ -685,11 +709,13 @@ enum WatchFormat {
       return
     }
     if !item.diffs.isEmpty || item.toolKind == "edit" {
-      let path = item.diffs.first?.path ?? (item.location.isEmpty ? (title.isEmpty ? "文件修改" : title) : item.location)
+      let path = item.diffs.first?.path ?? (item.location.isEmpty ? (title.isEmpty ? watchText(zh: "文件修改", en: "File change", ja: "ファイル変更") : title) : item.location)
       let files = Array(item.diffs.prefix(6))
       row["kind"] = "diff"
-      row["title"] = "文件修改"
-      row["text"] = baseName(path) + (item.diffs.count > 1 ? " 等 \(item.diffs.count) 个文件" : "")
+      row["title"] = watchText(zh: "文件修改", en: "File change", ja: "ファイル変更")
+      row["text"] = baseName(path) + (item.diffs.count > 1
+        ? watchText(zh: " 等 \(item.diffs.count) 个文件", en: " and \(item.diffs.count - 1) more", ja: " ほか \(item.diffs.count - 1) 件")
+        : "")
       row["filePath"] = String(path.suffix(240))
       if !item.diffs.isEmpty {
         row["diffAdded"] = item.diffs.reduce(0) { $0 + $1.added }; row["diffRemoved"] = item.diffs.reduce(0) { $0 + $1.removed }
@@ -702,10 +728,17 @@ enum WatchFormat {
       return
     }
     let mcp = info["type"] as? String == "mcp" ? info["server"] as? String : nil
+    let toolCall = watchText(zh: "工具调用", en: "Tool call", ja: "ツール呼び出し")
     row["title"] = mcp.map { "MCP · \($0)" } ?? [
-      "execute": "执行命令", "search": "搜索代码", "read": "读取文件", "fetch": "获取网页", "think": "思考", "delete": "删除文件", "move": "移动文件",
-    ][item.toolKind] ?? (info["type"] as? String == "web_search" ? "网络搜索" : "工具调用")
-    let subject = title.isEmpty ? (item.name.isEmpty ? "工具调用" : item.name) : title
+      "execute": watchText(zh: "执行命令", en: "Run command", ja: "コマンド実行"),
+      "search": watchText(zh: "搜索代码", en: "Search code", ja: "コード検索"),
+      "read": watchText(zh: "读取文件", en: "Read file", ja: "ファイル読み込み"),
+      "fetch": watchText(zh: "获取网页", en: "Fetch page", ja: "ページ取得"),
+      "think": watchText(zh: "思考", en: "Thinking", ja: "思考"),
+      "delete": watchText(zh: "删除文件", en: "Delete file", ja: "ファイル削除"),
+      "move": watchText(zh: "移动文件", en: "Move file", ja: "ファイル移動"),
+    ][item.toolKind] ?? (info["type"] as? String == "web_search" ? watchText(zh: "网络搜索", en: "Web search", ja: "Web 検索") : toolCall)
+    let subject = title.isEmpty ? (item.name.isEmpty ? toolCall : item.name) : title
     row["text"] = String((item.toolKind == "execute" ? command(subject) : subject).prefix(400))
     let detail = !output.isEmpty ? output : !item.content.isEmpty ? terminalTail(item.content) : terminalTail(item.rawOutput)
     if !detail.isEmpty { row["detail"] = detail }
@@ -752,8 +785,9 @@ enum WatchSnapshotBuilder {
     return nil
   }
 
-  /// Kept in 1:1 parity with `terminalState` in `packages/wire/src/live-activity.ts`.
-  static func terminalState(_ terminal: [String: Any]) -> WatchTerminalState {
+  /// Kept in 1:1 parity with `terminalState` in `packages/wire/src/live-activity.ts`, words included
+  /// (`WIRE_TEXT` in `packages/wire/src/text.ts`; `watch-parity.test.ts` compares them).
+  static func terminalState(_ terminal: [String: Any], language: WatchLanguage = .current) -> WatchTerminalState {
     let exitCode = extractExitCode(terminal["exitCode"])
     let interrupted = (terminal["interrupted"] as? Bool) == true
     let ended = exitCode != nil || interrupted
@@ -765,17 +799,19 @@ enum WatchSnapshotBuilder {
     let failed = !interrupted && exitCode != nil && exitCode != 0
     let detail: String
     if interrupted {
-      detail = "电脑重启时中断"
+      detail = language.pick(zh: "电脑重启时中断", en: "Interrupted by a restart", ja: "再起動で中断")
     } else if ended {
-      detail = failed ? "已退出 · 代码 \(exitCode!)" : "已结束"
+      detail = failed
+        ? language.pick(zh: "已退出 · 代码 \(exitCode!)", en: "Exited · code \(exitCode!)", ja: "終了 · コード \(exitCode!)")
+        : language.pick(zh: "已结束", en: "Ended", ja: "終了")
     } else if let foreground {
-      detail = "正在运行 \(foreground)"
+      detail = language.pick(zh: "正在运行 \(foreground)", en: "Running \(foreground)", ja: "\(foreground) を実行中")
     } else {
-      detail = "空闲"
+      detail = language.pick(zh: "空闲", en: "Idle", ja: "待機中")
     }
     let rawCommand = terminal["command"] as? String ?? ""
     let cleanedCommand = rawCommand.isEmpty ? "" : commandTitle(rawCommand)
-    let title = cleanedCommand.isEmpty ? "终端" : cleanedCommand
+    let title = cleanedCommand.isEmpty ? language.pick(zh: "终端", en: "Terminal", ja: "ターミナル") : cleanedCommand
     return WatchTerminalState(
       title: title,
       ended: ended,
@@ -810,41 +846,60 @@ enum WatchSnapshotBuilder {
   }
 
   /// The wire's `liveActivitySessionTask` subtitle, in the same words.
-  static func subtitle(_ session: [String: Any], phase: String) -> String {
+  static func subtitle(_ session: [String: Any], phase: String, language: WatchLanguage = .current) -> String {
     let preview = (session["preview"] as? String).map(WatchFormat.plain).flatMap { $0.isEmpty ? nil : $0 }
-    if session["driver"] as? String == "desktop" && phase.hasPrefix("waiting") { return "在电脑终端等待确认 · 可接管后在腕表处理" }
+    if session["driver"] as? String == "desktop" && phase.hasPrefix("waiting") {
+      return language.pick(zh: "在电脑终端等待确认 · 可接管后在腕表处理", en: "Waiting on the computer · Take over to answer", ja: "コンピュータで確認待ち · 引き継いで操作")
+    }
     switch phase {
     case "waiting_for_approval", "waiting_for_input":
       return (session["permission"] as? [String: Any])?["title"] as? String
-        ?? (session["asyncQuestions"] as? [[String: Any]])?.first?["title"] as? String ?? "需要你的确认"
-    case "completed": return preview ?? "本轮任务已结束"
-    case "failed": return preview ?? "执行出错，打开任务查看"
-    case "stale": return preview ?? "电脑离线"
+        ?? (session["asyncQuestions"] as? [[String: Any]])?.first?["title"] as? String
+        ?? language.pick(zh: "需要你的确认", en: "Needs your approval", ja: "承認が必要です")
+    case "completed": return preview ?? language.pick(zh: "本轮任务已结束", en: "This turn is done", ja: "このターンが完了しました")
+    case "failed": return preview ?? language.pick(zh: "执行出错，打开任务查看", en: "Failed. Open it for details", ja: "エラー。開いて確認してください")
+    case "stale": return preview ?? language.pick(zh: "电脑离线", en: "Computer offline", ja: "コンピュータはオフライン")
     default:
       let activity = session["activity"] as? [String: Any]
       if activity?["kind"] as? String == "responding", let preview { return preview }
-      return activityText(activity)
+      return activityText(activity, language: language)
     }
   }
 
-  static func activityText(_ activity: [String: Any]?) -> String {
-    guard let activity else { return "正在运行…" }
+  /// The wire's `toolVerbText`.
+  static func toolVerb(_ kind: String, language: WatchLanguage) -> String {
+    switch kind {
+    case "read": return language.pick(zh: "读取", en: "Reading", ja: "読み込み")
+    case "edit": return language.pick(zh: "编辑", en: "Editing", ja: "編集")
+    case "delete": return language.pick(zh: "删除", en: "Deleting", ja: "削除")
+    case "move": return language.pick(zh: "移动", en: "Moving", ja: "移動")
+    case "search": return language.pick(zh: "搜索", en: "Searching", ja: "検索")
+    case "execute": return language.pick(zh: "运行", en: "Running", ja: "実行")
+    case "think": return language.pick(zh: "思考", en: "Thinking", ja: "思考")
+    case "fetch": return language.pick(zh: "获取", en: "Fetching", ja: "取得")
+    case "switch_mode": return language.pick(zh: "切换模式", en: "Switching mode", ja: "モード切替")
+    default: return ""
+    }
+  }
+
+  static func activityText(_ activity: [String: Any]?, language: WatchLanguage = .current) -> String {
+    guard let activity else { return language.pick(zh: "正在运行…", en: "Running…", ja: "実行中…") }
     switch activity["kind"] as? String {
-    case "thinking": return "思考中…"
-    case "responding": return "正在回复…"
+    case "thinking": return language.pick(zh: "思考中…", en: "Thinking…", ja: "思考中…")
+    case "responding": return language.pick(zh: "正在回复…", en: "Replying…", ja: "返信中…")
     default:
       let kind = activity["toolKind"] as? String ?? ""
-      let verb = ["read": "读取", "edit": "编辑", "delete": "删除", "move": "移动", "search": "搜索", "execute": "运行", "think": "思考", "fetch": "获取", "switch_mode": "切换模式"][kind] ?? ""
+      let verb = toolVerb(kind, language: language)
       let subject = (activity["title"] as? String).map { kind == "execute" ? WatchFormat.command(WatchFormat.toolTitle($0)) : WatchFormat.toolTitle($0) } ?? ""
       let text = [verb, subject].filter { !$0.isEmpty }.joined(separator: " ")
-      return text.isEmpty ? "正在使用工具…" : text
+      return text.isEmpty ? language.pick(zh: "正在使用工具…", en: "Using a tool…", ja: "ツールを使用中…") : text
     }
   }
 
   static func snapshot(gateway: URL, machine: WatchMachine?, machines: [WatchMachine], online: Bool,
                        sessions: [String: [String: Any]], terminals: [String: [String: Any]],
                        histories: [String: WatchHistory], outputs: [String: String], info: [String: Any], projects: [[String: Any]],
-                       statusLabel: String? = nil) throws -> String {
+                       statusLabel: String? = nil, language: WatchLanguage = .current) throws -> String {
     let key = machine.map { computerKey(gateway: gateway, machine: $0) } ?? ""
     let rank = ["waiting_for_approval": 0, "waiting_for_input": 0, "failed": 1, "running": 2, "starting": 3, "completed": 4, "stale": 5]
     let active = sessions.values.filter { $0["archived"] as? Bool != true }.sorted {
@@ -866,8 +921,8 @@ enum WatchSnapshotBuilder {
       let visible = min(history.visibleItems, WatchHistory.maxVisibleItems)
       let (items, more) = history.rows(limit: visible)
       var card: [String: Any] = [
-        "id": id, "title": String((session["title"] as? String ?? "新会话").prefix(120)),
-        "subtitle": String(subtitle(session, phase: phase).prefix(240)),
+        "id": id, "title": String((session["title"] as? String ?? language.pick(zh: "新会话", en: "Untitled Session", ja: "新しいセッション")).prefix(120)),
+        "subtitle": String(subtitle(session, phase: phase, language: language).prefix(240)),
         "project": URL(fileURLWithPath: cwd).lastPathComponent, "cwd": cwd, "agent": agent,
         "phase": phase, "updatedAt": session["updatedAt"] as? Double ?? 0,
         "canSend": online && driver != "desktop" && tier != "terminal",
@@ -907,7 +962,7 @@ enum WatchSnapshotBuilder {
       }
       return card
     }
-    let allTerminalEntries = terminals.values.map { (terminal: $0, state: terminalState($0)) }
+    let allTerminalEntries = terminals.values.map { (terminal: $0, state: terminalState($0, language: language)) }
     let sortedTerminals = allTerminalEntries.sorted { lhs, rhs in
       let rankL = lhs.state.failed ? 0 : lhs.state.busy ? 1 : 2
       let rankR = rhs.state.failed ? 0 : rhs.state.busy ? 1 : 2
@@ -949,8 +1004,10 @@ enum WatchSnapshotBuilder {
       if !path.isEmpty && paths.insert(path).inserted && workspaces.count < 12 { workspaces.append(["path": path, "name": URL(fileURLWithPath: path).lastPathComponent]) }
     }
     let payload: [String: Any] = ["version": 1, "generatedAt": Date().timeIntervalSince1970 * 1000,
-      "computerKey": key, "computerName": machine?.name ?? "选择电脑", "online": online,
-      "statusLabel": statusLabel ?? (online ? "已独立连接" : "连接中断"), "computers": machines.map {
+      "computerKey": key, "computerName": machine?.name ?? language.pick(zh: "选择电脑", en: "Choose a computer", ja: "コンピュータを選択"), "online": online,
+      "statusLabel": statusLabel ?? (online
+        ? language.pick(zh: "已独立连接", en: "Connected on its own", ja: "単独で接続中")
+        : language.pick(zh: "连接中断", en: "Disconnected", ja: "切断")), "computers": machines.map {
         ["key": computerKey(gateway: gateway, machine: $0), "name": $0.name, "online": $0.online, "selected": $0.id == machine?.id, "platform": $0.platform ?? "unknown"]
       },
       "waitingCount": waitingCount,

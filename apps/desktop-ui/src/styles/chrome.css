@@ -314,7 +314,7 @@
     :is(.desktop-main) {
     margin-block: 5px;
     margin-inline-end: 5px;
-    border-radius: var(--ls-radius-lg);
+    border-radius: var(--ls-radius-xl);
     border: var(--ls-hairline) solid var(--ls-border);
     box-shadow: var(--ls-shadow-island);
   }
@@ -331,8 +331,8 @@
     .desktop-inspector {
     margin-block: 5px;
     margin-inline-end: 5px;
-    border-start-end-radius: var(--ls-radius-lg);
-    border-end-end-radius: var(--ls-radius-lg);
+    border-start-end-radius: var(--ls-radius-xl);
+    border-end-end-radius: var(--ls-radius-xl);
     border-block: var(--ls-hairline) solid var(--ls-border);
     border-inline-end: var(--ls-hairline) solid var(--ls-border);
     box-shadow: var(--ls-rim-island);

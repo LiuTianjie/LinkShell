@@ -11,9 +11,11 @@ import { ConnectionBanner } from "@/components/connection-banner";
 import { BranchTag } from "@/components/branch-tag";
 import { haptics } from "@/lib/haptics";
 import { Icon } from "@/components/icon";
-import { useLocale } from "@/lib/locale";
+import { useLocale, type Locale } from "@/lib/locale";
+import { pickLocaleText } from "@/lib/locale-text";
 import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dimensions";
 import { StatusDot } from "@/components/status";
+import { needsAttention } from "@/lib/describe";
 import { ListRow, positionOf, type RowPosition } from "@/components/session-row";
 import { EmptyState, LoadingState, LockedComputer, unreachable, WaitingForComputer } from "@/components/state-views";
 import { useClient, useConnection, useConnectionStatus, useHasComputer } from "@/lib/client";
@@ -33,21 +35,25 @@ function openProject(project: ProjectGroup, computerKey?: string) {
   router.push({ pathname: "/projects/detail", params: { cwd: project.cwd, ...(project.generated ? { generated: "1" } : {}), ...(computerKey ? { computerKey } : {}) } });
 }
 
-function activityOf(project: ProjectGroup): string {
-  const waiting = project.sessions.filter((session) => session.state === "waiting" || session.pendingPermissions > 0 || Boolean(session.asyncQuestions?.length)).length;
+function activityOf(project: ProjectGroup, locale: Locale): string {
+  const waiting = project.sessions.filter(needsAttention).length;
   const running = project.sessions.filter((session) => session.state === "running").length;
-  return [waiting ? `${waiting} 等你处理` : "", running ? `${running} 运行中` : ""].filter(Boolean).join(" · ");
+  return [
+    waiting ? pickLocaleText(locale, { zh: `${waiting} 等你处理`, en: `${waiting} need you`, ja: `確認待ち ${waiting}` }) : "",
+    running ? pickLocaleText(locale, { zh: `${running} 运行中`, en: `${running} running`, ja: `実行中 ${running}` }) : "",
+  ].filter(Boolean).join(" · ");
 }
 
 function ProjectCard({ project, now, computerKey }: { project: ProjectGroup; now: number; computerKey?: string }) {
-  const activity = activityOf(project);
+  const { locale, pick } = useLocale();
+  const activity = activityOf(project, locale);
   const hasWaiting = project.sessions.some((session) => session.state === "waiting" || session.pendingPermissions > 0 || Boolean(session.asyncQuestions?.length));
   const hasRunning = project.sessions.some((session) => session.state === "running");
   return (
     <Pressable
       onPress={() => openProject(project, computerKey)}
       accessibilityRole="button"
-      accessibilityLabel={`${project.name}，${project.sessionCount} 个会话`}
+      accessibilityLabel={pick({ zh: `${project.name}，${project.sessionCount} 个会话`, en: `${project.name}, ${enSessions(project.sessionCount)}`, ja: `${project.name}、${project.sessionCount} 件のセッション` })}
       style={({ pressed }) => ({
         flex: 1,
         padding: 15,
@@ -75,10 +81,10 @@ function ProjectCard({ project, now, computerKey }: { project: ProjectGroup; now
         <Text style={[type.caption, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>{relativeTime(project.lastActiveAt, now)}</Text>
       </View>
       <Text numberOfLines={1} ellipsizeMode="middle" style={[type.caption, { color: colors.secondaryLabel }]}>
-        {project.generated ? "Codex 自动创建的会话目录" : shortPath(project.cwd)}
+        {project.generated ? pick({ zh: "Codex 自动创建的会话目录", en: "Folder Codex created for sessions", ja: "Codex が自動作成したフォルダ" }) : shortPath(project.cwd)}
       </Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: "auto", paddingTop: 6 }}>
-        <Text style={[type.caption, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>{project.sessionCount} 会话</Text>
+        <Text style={[type.caption, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>{pick({ zh: `${project.sessionCount} 会话`, en: enSessions(project.sessionCount), ja: `${project.sessionCount} セッション` })}</Text>
         {project.branch ? <BranchTag branch={project.branch} font={type.caption} max={18} /> : null}
         {activity ? (
           <Text style={[type.caption, { color: hasWaiting ? colors.waiting : colors.accent, fontWeight: "600", marginLeft: "auto" }]}>
@@ -90,12 +96,21 @@ function ProjectCard({ project, now, computerKey }: { project: ProjectGroup; now
   );
 }
 
+// English needs the singular; Chinese and Japanese counters don't inflect.
+function enSessions(count: number): string {
+  return `${count} session${count === 1 ? "" : "s"}`;
+}
+
 function parentOf(path: string): string {
   const cut = path.replace(/[\\/]+$/, "").search(/[\\/][^\\/]*$/);
   return cut > 0 ? path.slice(0, cut) : path;
 }
 
 function ProjectRow({ project, position, now, computerKey }: { project: ProjectGroup; position: RowPosition; now: number; computerKey?: string }) {
+  const { locale, pick } = useLocale();
+  const activity = activityOf(project, locale);
+  const where = project.generated ? pick({ zh: "Codex 自动创建", en: "Created by Codex", ja: "Codex が作成" }) : parentOf(shortPath(project.cwd));
+  const count = pick({ zh: `${project.sessionCount} 个会话`, en: enSessions(project.sessionCount), ja: `${project.sessionCount} 件のセッション` });
   return (
     <ListRow
       leading={<Icon sf={project.generated ? "bubble.left.and.bubble.right.fill" : "square.stack.3d.up.fill"} md={project.generated ? "forum" : "stacks"} size={20} color={colors.accent} />}
@@ -103,10 +118,10 @@ function ProjectRow({ project, position, now, computerKey }: { project: ProjectG
       titleTag={project.branch ? <BranchTag branch={project.branch} font={type.footnote} max={20} /> : undefined}
       time={relativeTime(project.lastActiveAt, now)}
       // The folder it is in, not its own name again: enough to tell two of one name apart.
-      detail={`${project.generated ? "Codex 自动创建" : parentOf(shortPath(project.cwd))} · ${project.sessionCount} 个会话${activityOf(project) ? ` · ${activityOf(project)}` : ""}`}
+      detail={`${where} · ${count}${activity ? ` · ${activity}` : ""}`}
       position={position}
       onPress={() => openProject(project, computerKey)}
-      accessibilityLabel={`${project.name}，${project.sessionCount} 个会话`}
+      accessibilityLabel={pick({ zh: `${project.name}，${count}`, en: `${project.name}, ${count}`, ja: `${project.name}、${count}` })}
     />
   );
 }
@@ -122,6 +137,7 @@ function ComputerProjects({ computer, current, enabled, query, now, wide }: {
   const remote = useProjectOverview(computer, enabled && !current);
   const overview = current ?? remote;
   const names = useComputerNames((state) => state.names);
+  const { pick } = useLocale();
   const name = computerDisplayName(computer, names);
   const projects = groupProjects(overview.projects, overview.sessions).filter((project) => !query || `${name} ${project.name} ${project.cwd} ${project.paths.join(" ")}`.toLowerCase().includes(query));
   return (
@@ -129,16 +145,16 @@ function ComputerProjects({ computer, current, enabled, query, now, wide }: {
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
         <Icon sf="laptopcomputer" md="computer" size={18} color={colors.secondaryLabel} />
         <Text numberOfLines={1} style={[type.headline, { flex: 1, color: colors.label }]}>{name}</Text>
-        <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{overview.loaded ? `${projects.length} 个项目` : ""}</Text>
+        <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{overview.loaded ? pick({ zh: `${projects.length} 个项目`, en: `${projects.length} project${projects.length === 1 ? "" : "s"}`, ja: `${projects.length} 件のプロジェクト` }) : ""}</Text>
       </View>
       {overview.error ? (
         <Pressable accessibilityRole="button" onPress={() => { useComputers.getState().select(computer.key); router.push("/computer"); }} style={{ padding: 12 }}>
-          <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{overview.error} · 查看电脑</Text>
+          <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{overview.error} · {pick({ zh: "查看电脑", en: "View computer", ja: "PC を表示" })}</Text>
         </Pressable>
-      ) : !overview.loaded ? <LoadingState label="正在读取项目…" /> : null}
-      {overview.loaded && projects.length === 0 ? <Text style={[type.footnote, { color: colors.secondaryLabel, padding: 12 }]}>{query ? "没有匹配的项目" : "还没有项目"}</Text> : null}
+      ) : !overview.loaded ? <LoadingState label={pick({ zh: "正在读取项目…", en: "Loading projects…", ja: "プロジェクトを読み込み中…" })} /> : null}
+      {overview.loaded && projects.length === 0 ? <Text style={[type.footnote, { color: colors.secondaryLabel, padding: 12 }]}>{query ? pick({ zh: "没有匹配的项目", en: "No matching projects", ja: "一致するプロジェクトはありません" }) : pick({ zh: "还没有项目", en: "No projects yet", ja: "プロジェクトはまだありません" })}</Text> : null}
       {wide ? <AdaptiveGrid minimum={310}>{projects.map((project) => <ProjectCard key={project.key} project={project} now={now} computerKey={computer.key} />)}</AdaptiveGrid> : projects.map((project, index) => <ProjectRow key={project.key} project={project} position={positionOf(index, projects.length)} now={now} computerKey={computer.key} />)}
-      {overview.partial ? <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>显示最近活动，进入项目可加载更早的会话。</Text> : null}
+      {overview.partial ? <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>{pick({ zh: "显示最近活动，进入项目可加载更早的会话。", en: "Showing recent activity. Open a project to load older sessions.", ja: "最近のアクティビティを表示中。プロジェクトを開くと以前のセッションも読み込めます。" })}</Text> : null}
     </View>
   );
 }
@@ -173,9 +189,9 @@ export function ProjectsScreen() {
   const computers = useMemo(() => listComputers({ saved, live }), [saved, live]);
   const now = useNow();
   const currentOverview: ProjectOverview = status === "locked"
-    ? { projects: [], sessions: [], loaded: false, partial: false, error: "请先输入这台电脑的访问密码" }
+    ? { projects: [], sessions: [], loaded: false, partial: false, error: pick({ zh: "请先输入这台电脑的访问密码", en: "Enter this computer's access password first", ja: "先にこの PC のアクセスパスワードを入力してください" }) }
     : { projects, sessions: Object.values(sessions), loaded, partial: sessionsNextBefore !== undefined,
-      error: displayStatus === "connecting" ? undefined : sessionsError ?? (offline ? "正在恢复连接；以下为上次读取的项目" : undefined) };
+      error: displayStatus === "connecting" ? undefined : sessionsError ?? (offline ? pick({ zh: "正在恢复连接；以下为上次读取的项目", en: "Reconnecting. Showing projects from the last load", ja: "再接続中。前回読み込んだプロジェクトを表示しています" }) : undefined) };
 
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -238,7 +254,8 @@ export function ProjectsScreen() {
                       minWidth: 72,
                       minHeight: 30,
                       paddingHorizontal: 10,
-                      borderRadius: 9,
+                      // Concentric with the track's control radius inside its 3pt padding.
+                      borderRadius: radius.control - 3,
                       borderCurve: "continuous",
                       justifyContent: "center",
                       alignItems: "center",
@@ -306,7 +323,8 @@ export function ProjectsScreen() {
                       minWidth: 0,
                       minHeight: 38,
                       paddingHorizontal: 10,
-                      borderRadius: 9,
+                      // Concentric with the track's control radius inside its 3pt padding.
+                      borderRadius: radius.control - 3,
                       borderCurve: "continuous",
                       justifyContent: "center",
                       alignItems: "center",
@@ -333,15 +351,15 @@ export function ProjectsScreen() {
         ) : status === "locked" ? (
           <LockedComputer />
         ) : !loaded ? (
-          offline ? <WaitingForComputer what="电脑上的项目" /> : <LoadingState label="正在读取项目…" />
+          offline ? <WaitingForComputer what={pick({ zh: "电脑上的项目", en: "the computer's projects", ja: "PC 上のプロジェクト" })} /> : <LoadingState label={pick({ zh: "正在读取项目…", en: "Loading projects…", ja: "プロジェクトを読み込み中…" })} />
         ) : shown.length === 0 ? (
           query ? (
-            <EmptyState icon={{ sf: "magnifyingglass", md: "search" }} title={`没有匹配“${query}”的项目`} />
+            <EmptyState icon={{ sf: "magnifyingglass", md: "search" }} title={pick({ zh: `没有匹配“${query}”的项目`, en: `No projects match “${query}”`, ja: `「${query}」に一致するプロジェクトはありません` })} />
           ) : (
             <EmptyState
               icon={{ sf: "square.stack.3d.up", md: "stacks" }}
-              title="还没有项目"
-              message="在工作目录里开始会话后，可以在这里按项目查看进展。"
+              title={pick({ zh: "还没有项目", en: "No projects yet", ja: "プロジェクトはまだありません" })}
+              message={pick({ zh: "在工作目录里开始会话后，可以在这里按项目查看进展。", en: "Start a session in a working folder to follow progress here by project.", ja: "作業フォルダでセッションを始めると、ここでプロジェクトごとに進捗を確認できます。" })}
             />
           )
         ) : wide ? (

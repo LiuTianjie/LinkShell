@@ -97,9 +97,11 @@ function connect(iceServers) {
     // the frames itself, and what it falls back to if the presenter stops. Taking the frames is
     // tried alongside it, and the <video> is hidden only once frames are actually coming.
     play();
+    // A call that came to nothing (no GPU, or overtaken by a newer track) leaves whatever presenter exists alone.
     presentTrack(track).then(
       (presenting) => {
-        if (!presenting || rtc !== mine) return stopPresenting();
+        if (!presenting || !presenter) return;
+        if (rtc !== mine) return stopPresenting();
         video.classList.add("gone");
         gpu.classList.remove("gone");
       },
@@ -217,7 +219,7 @@ function fallBack() {
   showProgress("recovering");
   blocked = false;
   if (!windowsHost && !("VideoDecoder" in window)) return unseeable();
-  if (tried) hint(live ? "直连断开了：已改用兼容方式传画面，延迟会高一些" : "没能和电脑直连：已改用兼容方式传画面，延迟会高一些", 5000);
+  if (tried) hint(live ? L().fellBackAfterLive : L().fellBackNeverLive, 5000);
 }
 
 if (!nativePicture && !wantVideo) requestRelay();
@@ -233,7 +235,7 @@ function play() {
     // A new stream replacing the one being started rejects the first call too; that is not a refusal.
     if (error.name === "AbortError" || !rtc) return;
     blocked = true;
-    if (!sessionError && !sessionPhase) loading.set("blocked", "浏览器需要你的确认，轻点屏幕即可开始观看。");
+    if (!sessionError && !sessionPhase) loading.set("blocked", L().playBlocked);
   });
 }
 // What a browser takes as someone's say-so to start a video.
@@ -284,18 +286,22 @@ if ("requestVideoFrameCallback" in video) {
 // for it. Nothing is copied through JS and no pixels leave the GPU. Everywhere else (Safari,
 // Firefox) the <video> stays exactly as it was.
 const canPresent = "MediaStreamTrackProcessor" in window && "gpu" in navigator && !nativePicture && !query.has("noGpu");
-let presenter = null;
+// presentTicket: which call to presentTrack may still set the presenter up. A newer track, a stop, or a new
+// connection while the GPU is being asked for makes an older call give back what it got.
+let presenter = null, presentTicket = 0;
 
 async function presentTrack(track) {
   if (!canPresent) return false;
   stopPresenting();
+  const ticket = ++presentTicket, owner = rtc;
+  const stale = () => ticket !== presentTicket || !rtc || rtc !== owner || track.readyState === "ended";
   let adapter, device;
   try {
     adapter = await navigator.gpu.requestAdapter();
-    device = adapter && (await adapter.requestDevice());
+    device = adapter && !stale() ? await adapter.requestDevice() : null;
   } catch { device = null; }
   if (!device) return false;
-  if (!rtc || track.readyState === "ended") {
+  if (stale()) {
     try { device.destroy(); } catch {}
     return false;
   }
@@ -415,6 +421,7 @@ async function presentTrack(track) {
 
 /** Back to the browser's own <video>, keeping the track that is already running. */
 function stopPresenting(reason) {
+  presentTicket += 1;
   const mine = presenter;
   if (!mine || mine.stopped) return;
   mine.stopped = true;

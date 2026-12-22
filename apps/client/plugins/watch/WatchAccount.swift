@@ -11,21 +11,21 @@ enum WatchKeychain {
     var item: CFTypeRef?
     let status = SecItemCopyMatching(query as CFDictionary, &item)
     if status == errSecItemNotFound { return nil }
-    guard status == errSecSuccess, let data = item as? Data else { throw WatchLinkError("无法读取手表钥匙串，请解锁后重试") }
+    guard status == errSecSuccess, let data = item as? Data else { throw WatchLinkError(watchText(zh: "无法读取手表钥匙串，请解锁后重试", en: "Can't read the Watch keychain. Unlock and retry", ja: "Watch のキーチェーンを読み取れません。ロックを解除して再試行してください")) }
     return data
   }
   static func write(_ name: String, data: Data?) throws {
     let query = base(name)
     guard let data else {
       let status = SecItemDelete(query as CFDictionary)
-      guard status == errSecSuccess || status == errSecItemNotFound else { throw WatchLinkError("无法清除手表登录状态") }
+      guard status == errSecSuccess || status == errSecItemNotFound else { throw WatchLinkError(watchText(zh: "无法清除手表登录状态", en: "Can't clear the sign-in on this Watch", ja: "Watch のログイン情報を消去できません")) }
       return
     }
     let values: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
     let status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
     if status == errSecItemNotFound {
-      guard SecItemAdd(query.merging(values) { _, new in new } as CFDictionary, nil) == errSecSuccess else { throw WatchLinkError("无法保存手表登录状态") }
-    } else if status != errSecSuccess { throw WatchLinkError("无法保存手表登录状态") }
+      guard SecItemAdd(query.merging(values) { _, new in new } as CFDictionary, nil) == errSecSuccess else { throw WatchLinkError(watchText(zh: "无法保存手表登录状态", en: "Can't save the sign-in on this Watch", ja: "Watch のログイン情報を保存できません")) }
+    } else if status != errSecSuccess { throw WatchLinkError(watchText(zh: "无法保存手表登录状态", en: "Can't save the sign-in on this Watch", ja: "Watch のログイン情報を保存できません")) }
   }
   private static func base(_ name: String) -> [String: Any] {
     [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "\(Bundle.main.bundleIdentifier ?? "com.bd.linkshell.watchkitapp").independent", kSecAttrAccount as String: name]
@@ -43,12 +43,12 @@ struct WatchAccountSession: Codable {
 /// The account service refused the refresh token. Only this means the login is gone: a network
 /// failure or an outage leaves the session as it is, to be refreshed on a later try.
 struct WatchAuthExpired: LocalizedError {
-  var errorDescription: String? { "登录已过期，请重新登录" }
+  var errorDescription: String? { watchText(zh: "登录已过期，请重新登录", en: "Sign-in expired. Sign in again", ja: "ログインの有効期限が切れました。再度ログインしてください") }
 }
 
 /// The membership service answered 502/503: try later, and keep the last known state meanwhile.
 struct WatchMembershipUnavailable: LocalizedError {
-  var errorDescription: String? { "会员服务暂时不可用，请稍后重试" }
+  var errorDescription: String? { watchText(zh: "会员服务暂时不可用，请稍后重试", en: "Membership service unavailable. Try again later", ja: "メンバーシップサービスは一時的に利用できません。後でもう一度お試しください") }
 }
 
 enum WatchMembership: Equatable {
@@ -81,7 +81,7 @@ final class WatchAccount: ObservableObject {
     self.http = http ?? URLSession(configuration: .ephemeral, delegate: WatchHTTPDelegate(), delegateQueue: nil)
     self.readSecret = readSecret; self.writeSecret = writeSecret
     guard let url = authURL ?? URL(string: Bundle.main.object(forInfoDictionaryKey: "LinkShellAuthURL") as? String ?? ""),
-          url.scheme == "https" else { throw WatchLinkError("缺少账号服务配置") }
+          url.scheme == "https" else { throw WatchLinkError(watchText(zh: "缺少账号服务配置", en: "Account service isn't configured", ja: "アカウントサービスが設定されていません")) }
     self.authURL = url
     self.membershipURL = membershipURL
     self.anonKey = anonKey ?? Bundle.main.object(forInfoDictionaryKey: "LinkShellAuthAnonKey") as? String ?? ""
@@ -155,7 +155,7 @@ final class WatchAccount: ObservableObject {
   }
   /// Calls the account service entitlement RPC directly (`api.itool.tech/rest/v1/rpc/itool_entitlement`).
   private func fetchMembership(epoch: Int, userID: String) async throws -> WatchMembership {
-    guard let token = try await token() else { throw WatchLinkError("登录已失效，请重新登录后再试") }
+    guard let token = try await token() else { throw WatchLinkError(watchText(zh: "登录已失效，请重新登录后再试", en: "Signed out. Sign in and try again", ja: "ログインが無効です。再度ログインしてからお試しください")) }
     try checkAccount(epoch, userID)
     var request: URLRequest
     if let customURL = membershipURL {
@@ -170,9 +170,9 @@ final class WatchAccount: ObservableObject {
     request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     let (data, response) = try await membershipRequest(request)
     try checkAccount(epoch, userID)
-    if response.statusCode == 401 || response.statusCode == 403 { throw WatchLinkError("登录已失效，请重新登录后再试") }
+    if response.statusCode == 401 || response.statusCode == 403 { throw WatchLinkError(watchText(zh: "登录已失效，请重新登录后再试", en: "Signed out. Sign in and try again", ja: "ログインが無効です。再度ログインしてからお試しください")) }
     if response.statusCode == 502 || response.statusCode == 503 { throw WatchMembershipUnavailable() }
-    guard (200..<300).contains(response.statusCode) else { throw WatchLinkError("暂时无法获取会员状态，请稍后重试") }
+    guard (200..<300).contains(response.statusCode) else { throw WatchLinkError(watchText(zh: "暂时无法获取会员状态，请稍后重试", en: "Can't check membership. Try again later", ja: "メンバーシップを確認できません。後でもう一度お試しください")) }
     return try Self.membership(from: data)
   }
   /// The result of `itool_entitlement('linkshell')`. `active` is the server's answer; an expiry
@@ -182,13 +182,13 @@ final class WatchAccount: ObservableObject {
       let ok: Bool; let code: String?; let product: String?; let active: Bool?
       let valid_until: String?; let tier: String?; let server_time: String?
     }
-    guard let body = try? JSONDecoder().decode(Entitlement.self, from: data) else { throw WatchLinkError("会员状态返回异常，请稍后重试") }
+    guard let body = try? JSONDecoder().decode(Entitlement.self, from: data) else { throw WatchLinkError(watchText(zh: "会员状态返回异常，请稍后重试", en: "Unexpected membership reply. Try again later", ja: "メンバーシップの応答が不正です。後でもう一度お試しください")) }
     guard body.ok else {
-      throw WatchLinkError(body.code == "login_required" ? "登录已失效，请重新登录后再试" : "会员状态返回异常，请稍后重试")
+      throw WatchLinkError(body.code == "login_required" ? watchText(zh: "登录已失效，请重新登录后再试", en: "Signed out. Sign in and try again", ja: "ログインが無効です。再度ログインしてからお試しください") : watchText(zh: "会员状态返回异常，请稍后重试", en: "Unexpected membership reply. Try again later", ja: "メンバーシップの応答が不正です。後でもう一度お試しください"))
     }
-    guard body.product == nil || body.product == "linkshell", let active = body.active else { throw WatchLinkError("会员状态返回异常，请稍后重试") }
+    guard body.product == nil || body.product == "linkshell", let active = body.active else { throw WatchLinkError(watchText(zh: "会员状态返回异常，请稍后重试", en: "Unexpected membership reply. Try again later", ja: "メンバーシップの応答が不正です。後でもう一度お試しください")) }
     guard active else { return .free }
-    guard let raw = body.valid_until, let expiry = date(raw) else { throw WatchLinkError("会员状态返回异常，请稍后重试") }
+    guard let raw = body.valid_until, let expiry = date(raw) else { throw WatchLinkError(watchText(zh: "会员状态返回异常，请稍后重试", en: "Unexpected membership reply. Try again later", ja: "メンバーシップの応答が不正です。後でもう一度お試しください")) }
     let now = body.server_time.flatMap(date) ?? Date()
     guard expiry > now else { return .free }
     return .pro(expiresAt: expiry, yearly: body.tier == "yearly")
@@ -197,7 +197,7 @@ final class WatchAccount: ObservableObject {
     var request = original
     request.timeoutInterval = 15; request.httpShouldHandleCookies = false
     let (data, response) = try await http.data(for: request)
-    guard let response = response as? HTTPURLResponse else { throw WatchLinkError("账号服务没有响应") }
+    guard let response = response as? HTTPURLResponse else { throw WatchLinkError(watchText(zh: "账号服务没有响应", en: "No reply from the account service", ja: "アカウントサービスが応答しません")) }
     return (data, response)
   }
   private static func date(_ raw: String) -> Date? {
@@ -209,7 +209,7 @@ final class WatchAccount: ObservableObject {
   }
   private static func message(_ error: Error) -> String {
     guard let urlError = error as? URLError else { return error.localizedDescription }
-    return urlError.code == .timedOut ? "请求超时，请稍后重试" : "网络连接失败，请检查网络后重试"
+    return urlError.code == .timedOut ? watchText(zh: "请求超时，请稍后重试", en: "Timed out. Try again later", ja: "タイムアウトしました。後でもう一度お試しください") : watchText(zh: "网络连接失败，请检查网络后重试", en: "Network error. Check your connection and retry", ja: "ネットワークエラー。接続を確認して再試行してください")
   }
   private func save(_ next: WatchAccountSession) throws {
     try writeSecret("account", JSONEncoder().encode(next))
@@ -223,12 +223,12 @@ final class WatchAccount: ObservableObject {
     request.setValue(anonKey, forHTTPHeaderField: "apikey")
     request.httpBody = try JSONSerialization.data(withJSONObject: body)
     let (data, response) = try await http.data(for: request)
-    guard let response = response as? HTTPURLResponse else { throw WatchLinkError("账号服务没有响应") }
+    guard let response = response as? HTTPURLResponse else { throw WatchLinkError(watchText(zh: "账号服务没有响应", en: "No reply from the account service", ja: "アカウントサービスが応答しません")) }
     guard response.statusCode == 200 else {
-      if response.statusCode == 429 { throw WatchLinkError("登录尝试过于频繁，请稍后重试") }
-      if response.statusCode >= 500 { throw WatchLinkError("账号服务暂时不可用，请稍后重试") }
+      if response.statusCode == 429 { throw WatchLinkError(watchText(zh: "登录尝试过于频繁，请稍后重试", en: "Too many sign-in attempts. Try again later", ja: "ログインの試行回数が多すぎます。後でもう一度お試しください")) }
+      if response.statusCode >= 500 { throw WatchLinkError(watchText(zh: "账号服务暂时不可用，请稍后重试", en: "Account service unavailable. Try again later", ja: "アカウントサービスは一時的に利用できません。後でもう一度お試しください")) }
       if grant != "password" { throw WatchAuthExpired() }
-      throw WatchLinkError("邮箱或密码不正确，或邮箱尚未验证")
+      throw WatchLinkError(watchText(zh: "邮箱或密码不正确，或邮箱尚未验证", en: "Wrong email or password, or the email isn't verified", ja: "メールアドレスかパスワードが違うか、メールアドレスが未確認です"))
     }
     struct Token: Decodable {
       let access_token: String; let refresh_token: String; let expires_in: Double
@@ -236,7 +236,7 @@ final class WatchAccount: ObservableObject {
       struct User: Decodable { let id: String; let email: String? }
     }
     let token = try JSONDecoder().decode(Token.self, from: data)
-    guard !token.access_token.isEmpty, !token.refresh_token.isEmpty, token.expires_in > 0 else { throw WatchLinkError("账号服务返回了无效凭证") }
+    guard !token.access_token.isEmpty, !token.refresh_token.isEmpty, token.expires_in > 0 else { throw WatchLinkError(watchText(zh: "账号服务返回了无效凭证", en: "The account service sent invalid credentials", ja: "アカウントサービスから無効な認証情報が返されました")) }
     return WatchAccountSession(accessToken: token.access_token, refreshToken: token.refresh_token,
       expiresAt: Date().addingTimeInterval(token.expires_in), userID: token.user.id, email: token.user.email)
   }

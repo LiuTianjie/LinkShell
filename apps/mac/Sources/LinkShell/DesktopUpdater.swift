@@ -40,7 +40,7 @@ import Sparkle
     }
     activeVersion = appcastItem.displayVersionString
     resetProgress()
-    model?.updateMessage = "正在下载 LinkShell \(activeVersion)（后台服务保持连接）…"
+    model?.updateMessage = DesktopText.appDownloading(" \(activeVersion)")
     reply(.install)
   }
 
@@ -70,13 +70,13 @@ import Sparkle
     guard percent == 100 || now.timeIntervalSince(lastProgressEmit) >= 0.2 else { return }
     lastProgressEmit = now
     let version = activeVersion.isEmpty ? "" : " \(activeVersion)"
-    model?.updateMessage = "正在下载 LinkShell\(version)… \(percent)%（后台服务保持连接）"
+    model?.updateMessage = DesktopText.appDownloading(version, percent: percent)
   }
 
   func showDownloadDidStartExtractingUpdate() {
     lastProgressEmit = .distantPast
     let version = activeVersion.isEmpty ? "" : " \(activeVersion)"
-    model?.updateMessage = "正在解压并校验 LinkShell\(version)…"
+    model?.updateMessage = DesktopText.appExtracting(version)
   }
 
   func showExtractionReceivedProgress(_ progress: Double) {
@@ -85,7 +85,7 @@ import Sparkle
     guard percent == 100 || now.timeIntervalSince(lastProgressEmit) >= 0.2 else { return }
     lastProgressEmit = now
     let version = activeVersion.isEmpty ? "" : " \(activeVersion)"
-    model?.updateMessage = "正在解压并校验 LinkShell\(version)… \(percent)%"
+    model?.updateMessage = DesktopText.appExtracting(version, percent: percent)
   }
 
   func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
@@ -138,7 +138,7 @@ import Sparkle
     } catch {
       self.updater = nil
       self.userDriver = nil
-      model?.updateMessage = "更新服务未就绪：\(error.localizedDescription)"
+      model?.updateMessage = DesktopText.updaterNotReady(error.localizedDescription)
     }
   }
 
@@ -173,7 +173,7 @@ import Sparkle
     do {
       _ = try await Task.detached { try DesktopCommand.run(Self.recoverCommandArgs(), timeout: 60) }.value
       model?.recoveryProblem = nil
-    } catch { model?.recoveryProblem = "服务恢复需要处理：\(error.localizedDescription)" }
+    } catch { model?.recoveryProblem = DesktopText.recoveryNeeded(error.localizedDescription) }
     model?.busy = false
     model?.refresh()
   }
@@ -183,14 +183,14 @@ import Sparkle
   func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
     model?.latest = item.displayVersionString
     model?.availableAppUpdate = true
-    model?.updateMessage = "可更新至 LinkShell \(item.displayVersionString)"
+    model?.updateMessage = DesktopText.appAvailable(item.displayVersionString)
   }
   func updaterDidNotFindUpdate(_ updater: SPUUpdater) {
     model?.availableAppUpdate = false
     model?.updateMessage = "当前已是此通道的最新版本"
   }
   func updater(_ updater: SPUUpdater, willDownloadUpdate item: SUAppcastItem, with request: NSMutableURLRequest) {
-    model?.updateMessage = "正在下载 LinkShell \(item.displayVersionString)（后台服务保持连接）…"
+    model?.updateMessage = DesktopText.appDownloading(" \(item.displayVersionString)")
   }
   func updater(_ updater: SPUUpdater, didDownloadUpdate item: SUAppcastItem) {
     model?.updateMessage = "下载完成，正在准备安装并重启…"
@@ -219,7 +219,7 @@ import Sparkle
       resume()
     } catch {
       // Sparkle remains postponed; an interrupted CLI may still have stopped the Host.
-      let message = "更新已暂停：\(error.localizedDescription)。可点击更新并重启重试。"
+      let message = DesktopText.updatePaused(error.localizedDescription)
       await recover()
       model?.updateMessage = message
     }
@@ -227,7 +227,7 @@ import Sparkle
   func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
     model?.checking = false
     installRequested = false
-    if let error, (error as NSError).code != 1001 { model?.updateMessage = "更新未完成：\(error.localizedDescription)" }
+    if let error, (error as NSError).code != 1001 { model?.updateMessage = DesktopText.updateNotFinished(error.localizedDescription) }
     let needsRecovery = prepared && error != nil
     waiting = nil; prepared = false
     if needsRecovery {

@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent, type JSX } from "react";
 import { useStore } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 import {
   resolveDisplayProfiles,
   type LiveController,
@@ -28,7 +29,24 @@ export function LiveSettingsPopover({
 }: LiveSettingsPopoverProps): JSX.Element {
   const { locale } = useI18n();
   const copy = getLiveCopy(locale);
-  const state = useStore(controller.store);
+  // Only the settings fields: the live store is also written on every transcript delta and
+  // usage notice, which this popover never shows.
+  const state = useStore(
+    controller.store,
+    useShallow((s) => ({
+      axTrusted: s.axTrusted,
+      budgetUsd: s.budgetUsd,
+      defaultProfileId: s.defaultProfileId,
+      memory: s.memory,
+      memoryError: s.memoryError,
+      memorySaving: s.memorySaving,
+      profiles: s.profiles,
+      recording: s.recording,
+      secretError: s.secretError,
+      secretSaving: s.secretSaving,
+      selectedProfileId: s.selectedProfileId,
+    })),
+  );
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [savedNotice, setSavedNotice] = useState(false);
   const [memoryDraft, setMemoryDraft] = useState(state.memory?.markdown ?? "");
@@ -135,11 +153,6 @@ export function LiveSettingsPopover({
         placement="top-end"
         aria-label={copy.settingsTitle}
         className="ls-remote-popover-panel ls-live-settings-panel"
-        style={{
-          inlineSize: 320,
-          maxBlockSize: "min(74vh, 560px)",
-          overflowY: "auto",
-        }}
       >
         <div className="ls-live-settings-panel__head">
           <h3 className="ls-remote-popover-panel__title">{copy.settingsTitle}</h3>
@@ -233,11 +246,7 @@ export function LiveSettingsPopover({
         </form>
 
         <div
-          className="ls-live-key-form"
-          style={{
-            paddingBlockStart: 10,
-            borderBlockStart: "var(--ls-hairline, 1px) solid var(--ls-border-subtle)",
-          }}
+          className="ls-live-key-form ls-live-key-form--section"
         >
           <div className="ls-live-settings-panel__head">
             <label className="ls-live-key-form__label" htmlFor="ls-live-memory-md">
@@ -267,31 +276,12 @@ export function LiveSettingsPopover({
               setMemoryDirty(true);
               if (memorySavedNotice) setMemorySavedNotice(false);
             }}
-            style={{
-              inlineSize: "100%",
-              minBlockSize: 88,
-              resize: "vertical",
-              padding: "6px 8px",
-              borderRadius: 6,
-              border: "var(--ls-hairline, 1px) solid var(--ls-border-strong)",
-              backgroundColor: "var(--ls-inset)",
-              color: "var(--ls-fg)",
-              fontFamily: "var(--ls-font-mono, ui-monospace, Menlo, monospace)",
-              fontSize: 12,
-              lineHeight: 1.45,
-            }}
+            className="ls-live-memory-input"
           />
 
           <label
             htmlFor="ls-live-memory-bookmarks"
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              fontSize: 12,
-              color: "var(--ls-fg-2)",
-              cursor: "pointer",
-            }}
+            className="ls-live-memory-bookmarks"
           >
             <input
               id="ls-live-memory-bookmarks"

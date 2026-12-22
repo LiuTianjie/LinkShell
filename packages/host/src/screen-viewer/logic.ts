@@ -251,6 +251,18 @@ function modsOf(names) {
 }
 
 /** A shortcut as a Mac writes it: ⌃⌥⇧⌘ and the key. */
+/**
+ * The shortcut sheet's grid in a sheet this wide (#actions pads 10 a side, tiles 6 apart and 3 inside): the columns
+ * it was drawn with, down to three where a five-character name at 13px (65px, the longest built in) would not fit
+ * a tile, then 12px type where even three are too narrow. A name never breaks inside a word for want of room.
+ */
+function shortcutGrid(width, columns) {
+  const room = (n) => (width - 20 - (n - 1) * 6) / n - 6;
+  let n = columns;
+  while (n > 3 && room(n) < 66) n -= 1;
+  return { columns: n, small: room(n) < 66 };
+}
+
 function comboSign(k, m) {
   return modsOf(m).map((mod) => MOD_SIGNS[mod]).join("") + (KEY_SIGNS[k] || k.toUpperCase());
 }
@@ -382,7 +394,7 @@ function createScreenSession(initial, effects) {
       if (message.t === "configured" && (message.display !== pending.display || message.paused !== pending.paused || !Number.isSafeInteger(message.generation) || message.generation < 0)) return;
       inputReady = message.t === "configured" && !message.paused;
       if (message.t === "configured") generation = message.generation;
-      error = message.t === "error" ? message.message || "屏幕配置失败，请重试" : "";
+      error = message.t === "error" ? message.message || effects.configFailed?.() || "屏幕配置失败，请重试" : "";
       pending = null;
       if (error) sentKey = "";
       effects.report(message);

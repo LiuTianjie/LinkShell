@@ -4,6 +4,7 @@ import {
   serviceAction,
   thisComputerLabel,
   useI18n,
+  useLocalHostState,
   useManagement,
   useRouter,
 } from "../../core";
@@ -28,7 +29,8 @@ export function LocalHostRecovery({
   compact = false,
 }: LocalHostRecoveryProps) {
   const { locale, t } = useI18n();
-  const mgmt = useManagement();
+  const mgmt = useLocalHostState();
+  const busy = useManagement((s) => s.busy);
   const openSystemModal = useRouter((s) => s.openSystemModal);
   const setConnectModalOpen = useRouter((s) => s.setConnectModalOpen);
 
@@ -57,13 +59,13 @@ export function LocalHostRecovery({
       title={title}
       description={description}
       actions={
-        <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", flexWrap: "wrap", justifyContent: "center" }}>
+        <div className="ls-empty-state__button-row">
           {isStarting ? null : isStopped ? (
             <Button
               size={buttonSize}
               variant="primary"
               leadingIcon="play"
-              loading={mgmt.busy}
+              loading={busy}
               onClick={() => void serviceAction("start")}
             >
               {t("desktop.manage.startService")}
@@ -73,7 +75,7 @@ export function LocalHostRecovery({
               size={buttonSize}
               variant="primary"
               leadingIcon="refresh"
-              loading={mgmt.busy}
+              loading={busy}
               onClick={() => void serviceAction("restart")}
             >
               {t("desktop.manage.restartService")}
@@ -83,7 +85,7 @@ export function LocalHostRecovery({
               size={buttonSize}
               variant="primary"
               leadingIcon="refresh"
-              loading={mgmt.busy}
+              loading={busy}
               onClick={() => void refreshManagement()}
             >
               {t("desktop.shell.retry")}

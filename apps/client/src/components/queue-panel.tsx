@@ -4,6 +4,7 @@ import { useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
 import type { queuedSendAction } from "@/lib/queued-send-action";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
@@ -56,13 +57,14 @@ function Row({
   onMove: (by: -1 | 1) => void;
 }) {
   const [sending, setSending] = useState(false);
-  const images = entry.images ? `${entry.images} 张图片` : "";
+  const { pick } = useLocale();
+  const images = entry.images ? pick({ zh: `${entry.images} 张图片`, en: entry.images === 1 ? "1 image" : `${entry.images} images`, ja: `画像 ${entry.images} 枚` }) : "";
   const actions: MenuAction[] = [
     { id: "now", title: sendAction.label, subtitle: sendAction.detail, image: "arrow.up.circle", attributes: { disabled: sending } },
-    { id: "edit", title: "编辑", image: "pencil" },
-    { id: "up", title: "上移", image: "arrow.up", attributes: { disabled: index === 0 } },
-    { id: "down", title: "下移", image: "arrow.down", attributes: { disabled: index === count - 1 } },
-    { id: "remove", title: "删除", image: "trash", attributes: { destructive: true } },
+    { id: "edit", title: pick({ zh: "编辑", en: "Edit", ja: "編集" }), image: "pencil" },
+    { id: "up", title: pick({ zh: "上移", en: "Move Up", ja: "上へ移動" }), image: "arrow.up", attributes: { disabled: index === 0 } },
+    { id: "down", title: pick({ zh: "下移", en: "Move Down", ja: "下へ移動" }), image: "arrow.down", attributes: { disabled: index === count - 1 } },
+    { id: "remove", title: pick({ zh: "删除", en: "Delete", ja: "削除" }), image: "trash", attributes: { destructive: true } },
   ];
   const sendNow = () => {
     if (sending) return;
@@ -87,7 +89,7 @@ function Row({
         disabled={disabled || entry.pending}
         onPress={() => { haptics.selection(); onEdit(); }}
         accessibilityRole="button"
-        accessibilityLabel={`编辑待发送消息：${entry.text || images}`}
+        accessibilityLabel={pick({ zh: `编辑待发送消息：${entry.text || images}`, en: `Edit queued message: ${entry.text || images}`, ja: `送信待ちのメッセージを編集：${entry.text || images}` })}
         accessibilityState={{ disabled: disabled || !!entry.pending }}
         style={{ flex: 1, minHeight: 44, justifyContent: "center", paddingRight: 6 }}
       >
@@ -98,7 +100,7 @@ function Row({
       </Pressable>
       {entry.pending ? (
         // Not in the queue yet: nothing can be done with it until the computer has it.
-        <View accessibilityLabel="正在排队" style={{ width: 36, height: 40, marginRight: 8, alignItems: "center", justifyContent: "center" }}>
+        <View accessibilityLabel={pick({ zh: "正在排队", en: "Queuing", ja: "予約中" })} style={{ width: 36, height: 40, marginRight: 8, alignItems: "center", justifyContent: "center" }}>
           <ActivityIndicator size="small" color={colors.secondaryLabel} style={{ transform: [{ scale: 0.7 }] }} />
         </View>
       ) : disabled ? null : (
@@ -134,7 +136,7 @@ function Row({
               else if (id === "remove") onRemove();
             }}
           >
-            <View accessibilityRole="button" accessibilityLabel="更多" style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
+            <View accessibilityRole="button" accessibilityLabel={pick({ zh: "更多", en: "More", ja: "その他" })} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
               <Icon sf="ellipsis" md="more_horiz" size={16} color={colors.secondaryLabel} />
             </View>
           </AppMenu>
@@ -150,6 +152,7 @@ function Row({
  * lives on the computer, so every device looking at the session sees it.
  */
 export function QueuePanel({ queue, disabled = false, contained = false, sendAction, status, onSendNow, onEdit, onRemove, onReorder }: QueuePanelProps) {
+  const { pick } = useLocale();
   const move = (index: number, by: -1 | 1) => {
     // (Only what the computer holds has an order to change.)
     const ids = queue.filter((entry) => !entry.pending).map((entry) => entry.clientMessageId);
@@ -165,7 +168,7 @@ export function QueuePanel({ queue, disabled = false, contained = false, sendAct
   return (
     <Glass style={{ borderRadius: radius.panel, paddingHorizontal: 4, overflow: "hidden" }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingTop: 10, paddingBottom: 4 }}>
-        <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>待发送 · {queue.length}</Text>
+        <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>{pick({ zh: `待发送 · ${queue.length}`, en: `Queued · ${queue.length}`, ja: `送信待ち · ${queue.length}` })}</Text>
         <Text style={[type.caption, { color: colors.secondaryLabel }]}>{status}</Text>
       </View>
       <QueueBody contained={contained} count={queue.length}>
@@ -193,6 +196,8 @@ export function QueuePanel({ queue, disabled = false, contained = false, sendAct
 }
 
 function QueueBody({ children, contained, count }: { children: ReactNode; contained: boolean; count: number }) {
-  if (contained) return <View accessibilityLabel={`排队中的消息，${count} 条`}>{children}</View>;
-  return <ScrollView style={{ maxHeight: ROW * SHOWN }} scrollEnabled={count > SHOWN} nestedScrollEnabled bounces={false} snapToInterval={ROW} decelerationRate="fast" keyboardShouldPersistTaps="handled" accessibilityLabel={`排队中的消息，${count} 条`}>{children}</ScrollView>;
+  const { pick } = useLocale();
+  const label = pick({ zh: `排队中的消息，${count} 条`, en: `Queued messages: ${count}`, ja: `送信待ちのメッセージ、${count} 件` });
+  if (contained) return <View accessibilityLabel={label}>{children}</View>;
+  return <ScrollView style={{ maxHeight: ROW * SHOWN }} scrollEnabled={count > SHOWN} nestedScrollEnabled bounces={false} snapToInterval={ROW} decelerationRate="fast" keyboardShouldPersistTaps="handled" accessibilityLabel={label}>{children}</ScrollView>;
 }

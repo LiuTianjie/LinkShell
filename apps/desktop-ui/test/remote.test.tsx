@@ -2239,4 +2239,77 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
     expect(countControlPosts()).toBe(beforeLiveControls + 1);
     expect(container.textContent).toContain("11ms");
   });
+
+  it("requests icons for every Fusion app, past the first batch of 32", async () => {
+    const remoteMac = makeMockComputer("wss://gateway.itool.tech#many-apps", "darwin", "Mac Pro");
+    engine.state.setState({ computers: [remoteMac], connection: makeMockConnection(remoteMac) });
+    const requested = new Set<string>();
+    installPreloadBridge("darwin", (method, params) => {
+      if (method === "fusionState") {
+        // No apps in the snapshot: only the page's own icon loader may fetch them.
+        return { running: true, connected: true, hostSlug: "mac-pro", apps: [], activeBundles: [], windowCounts: {} };
+      }
+      if (method === "fusionIcons") {
+        const bundles = (params.bundles as string[]) ?? [];
+        const icons: Record<string, { src: string; badged: boolean }> = {};
+        for (const bundle of bundles) {
+          requested.add(bundle);
+          icons[bundle] = { src: "data:image/png;base64,iVBORw0KGgo=", badged: true };
+        }
+        return { icons };
+      }
+      return { ok: true };
+    });
+    const apps = Array.from({ length: 70 }, (_, i) => ({
+      name: `App ${i}`,
+      bundle: `com.example.app${i}`,
+      category: "其他",
+    }));
+    seedFusionComputer(remoteMac.key, {
+      phase: "connected",
+      hubRunning: true,
+      connected: true,
+      hostSlug: "mac-pro",
+      apps,
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <FusionWorkspace computerKey={remoteMac.key} />
+        </DialogProvider>,
+      );
+    });
+    for (let i = 0; i < 10; i += 1) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    }
+
+    expect(requested.size).toBe(70);
+    expect(Object.keys(fusionStore.getState().byComputer[remoteMac.key]?.icons ?? {})).toHaveLength(70);
+  });
+});
+
+describe("native screen and Fusion messages", () => {
+  it("has English and Japanese for what LinkShell.app words in Chinese", async () => {
+    const { localizeRemoteMessage } = await import("../src/features/remote/remote-copy");
+    const samples = [
+      "原生画面连接已关闭，请重新连接",
+      "这台 Mac 无法使用 Metal 显示远程桌面",
+      "所选显示器已断开",
+      "融合视频连接超时，请检查网络后重新连接",
+      "远端 Mac 已无响应（可能已睡眠或网络中断）",
+      "远端 Mac 上找不到这个应用（com.example.app）",
+    ];
+    for (const zh of samples) {
+      expect(localizeRemoteMessage(zh, "zh")).toBe(zh);
+      for (const locale of ["en", "ja"] as const) {
+        const text = localizeRemoteMessage(zh, locale);
+        expect(text, `${locale}: ${zh}`).not.toBe(zh);
+        if (locale === "en") expect(text).not.toMatch(/[\u4e00-\u9fff]/);
+      }
+    }
+    expect(localizeRemoteMessage("远端 Mac 上找不到这个应用（com.example.app）", "en")).toContain("com.example.app");
+  });
 });

@@ -4,6 +4,7 @@ import { Alert, Modal, Pressable, ScrollView, StyleSheet, View } from "react-nat
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import { Text, TextInput } from "@/components/fixed-text";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
 import {
   addTerminalSnippet,
   removeTerminalSnippet,
@@ -25,6 +26,7 @@ export interface SnippetBarProps {
 
 export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBarProps) {
   const snippets = useTerminalSnippets();
+  const { pick, t } = useLocale();
   const [adding, setAdding] = useState(false);
   const [draftLabel, setDraftLabel] = useState("");
   const [draftCommand, setDraftCommand] = useState("");
@@ -42,19 +44,19 @@ export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBar
     haptics.medium();
     Alert.alert(snippet.label, snippet.command, [
       {
-        text: "仅粘贴到命令行（不回车）",
+        text: pick({ zh: "仅粘贴到命令行（不回车）", en: "Paste only (no Return)", ja: "貼り付けのみ（Enter なし）" }),
         onPress: () => onPaste(snippet.command),
       },
       {
-        text: "立即执行",
+        text: pick({ zh: "立即执行", en: "Run now", ja: "今すぐ実行" }),
         onPress: () => onSendInput(`${snippet.command}\r`),
       },
       {
-        text: "删除此快捷指令",
+        text: pick({ zh: "删除此快捷指令", en: "Delete snippet", ja: "スニペットを削除" }),
         style: "destructive",
         onPress: () => removeTerminalSnippet(snippet.id),
       },
-      { text: "取消", style: "cancel" },
+      { text: t("common.cancel"), style: "cancel" },
     ]);
   };
 
@@ -102,7 +104,7 @@ export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBar
               onCaptureOutput();
             }}
             accessibilityRole="button"
-            accessibilityLabel="抓取终端输出发给 AI"
+            accessibilityLabel={pick({ zh: "抓取终端输出发给 AI", en: "Send terminal output to AI", ja: "ターミナル出力を AI に送る" })}
             style={({ pressed }) => ({
               height: 28,
               paddingHorizontal: 10,
@@ -116,7 +118,7 @@ export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBar
             })}
           >
             <Icon sf="sparkles" md="auto_awesome" size={11} color={colors.accent} />
-            <Text style={[type.caption, { color: colors.accent, fontWeight: "600" }]}>发给 AI</Text>
+            <Text style={[type.caption, { color: colors.accent, fontWeight: "600" }]}>{pick({ zh: "发给 AI", en: "To AI", ja: "AI へ" })}</Text>
           </Pressable>
         ) : null}
 
@@ -126,8 +128,8 @@ export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBar
             onPress={() => runSnippet(snippet)}
             onLongPress={() => openSnippetOptions(snippet)}
             accessibilityRole="button"
-            accessibilityLabel={`快捷指令 ${snippet.label}`}
-            accessibilityHint="点击发送，长按管理或仅粘贴"
+            accessibilityLabel={pick({ zh: `快捷指令 ${snippet.label}`, en: `Snippet ${snippet.label}`, ja: `スニペット ${snippet.label}` })}
+            accessibilityHint={pick({ zh: "点击发送，长按管理或仅粘贴", en: "Tap to send. Long press to manage or paste only", ja: "タップで送信、長押しで管理・貼り付けのみ" })}
             style={({ pressed }) => ({
               height: 28,
               paddingHorizontal: 10,
@@ -149,7 +151,7 @@ export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBar
         <Pressable
           onPress={promptAddSnippet}
           accessibilityRole="button"
-          accessibilityLabel="添加快捷指令"
+          accessibilityLabel={pick({ zh: "添加快捷指令", en: "Add snippet", ja: "スニペットを追加" })}
           style={({ pressed }) => ({
             width: 28,
             height: 28,
@@ -178,7 +180,7 @@ export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBar
           behavior="padding"
           style={{
             flex: 1,
-            backgroundColor: "rgba(0,0,0,0.45)",
+            backgroundColor: colors.scrim,
             alignItems: "center",
             justifyContent: "center",
             padding: 20,
@@ -197,14 +199,14 @@ export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBar
               gap: 12,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-              <Text style={[type.headline, { color: colors.label }]}>添加快捷指令</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <Text style={[type.headline, { flexShrink: 1, color: colors.label }]}>{pick({ zh: "添加快捷指令", en: "Add Snippet", ja: "スニペットを追加" })}</Text>
               <Pressable
                 onPress={() => {
-                  Alert.alert("恢复默认指令？", "自定义的快捷指令将被重置为默认列表。", [
-                    { text: "取消", style: "cancel" },
+                  Alert.alert(pick({ zh: "恢复默认指令？", en: "Restore default snippets?", ja: "既定のスニペットに戻しますか？" }), pick({ zh: "自定义的快捷指令将被重置为默认列表。", en: "Your custom snippets will be replaced by the default list.", ja: "カスタムのスニペットは既定の一覧にリセットされます。" }), [
+                    { text: t("common.cancel"), style: "cancel" },
                     {
-                      text: "重置",
+                      text: pick({ zh: "重置", en: "Reset", ja: "リセット" }),
                       style: "destructive",
                       onPress: () => {
                         resetTerminalSnippets();
@@ -215,13 +217,13 @@ export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBar
                 }}
                 hitSlop={8}
               >
-                <Text style={[type.footnote, { color: colors.secondaryLabel }]}>恢复默认</Text>
+                <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{pick({ zh: "恢复默认", en: "Defaults", ja: "既定に戻す" })}</Text>
               </Pressable>
             </View>
             <TextInput
               value={draftLabel}
               onChangeText={setDraftLabel}
-              placeholder="按钮名称（可选，如：日志）"
+              placeholder={pick({ zh: "按钮名称（可选，如：日志）", en: "Button name (optional, e.g. Logs)", ja: "ボタン名（任意、例：ログ）" })}
               placeholderTextColor={colors.placeholder as string}
               style={[
                 type.subhead,
@@ -237,7 +239,7 @@ export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBar
             <TextInput
               value={draftCommand}
               onChangeText={setDraftCommand}
-              placeholder="终端命令（如：git log --oneline -n 10）"
+              placeholder={pick({ zh: "终端命令（如：git log --oneline -n 10）", en: "Command (e.g. git log --oneline -n 10)", ja: "コマンド（例：git log --oneline -n 10）" })}
               placeholderTextColor={colors.placeholder as string}
               autoCapitalize="none"
               autoCorrect={false}
@@ -252,11 +254,11 @@ export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBar
               }}
             />
             <Text style={[type.caption, { color: colors.tertiaryLabel }]}>
-              点击按钮直接执行；长按任意按钮可选择仅粘贴或删除。
+              {pick({ zh: "点击按钮直接执行；长按任意按钮可选择仅粘贴或删除。", en: "Tap a button to run it; long press any button to paste only or delete it.", ja: "タップで実行、長押しで貼り付けのみ・削除を選べます。" })}
             </Text>
             <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
-              <Button title="取消" variant="tonal" size="small" onPress={() => setAdding(false)} />
-              <Button title="保存" variant="primary" size="small" disabled={!draftCommand.trim()} onPress={confirmAddSnippet} />
+              <Button title={t("common.cancel")} variant="tonal" size="small" onPress={() => setAdding(false)} />
+              <Button title={t("common.save")} variant="primary" size="small" disabled={!draftCommand.trim()} onPress={confirmAddSnippet} />
             </View>
           </Pressable>
         </KeyboardAvoidingView>

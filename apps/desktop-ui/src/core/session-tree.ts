@@ -1,31 +1,26 @@
 import { createStore } from "zustand/vanilla";
-import { projectLocation, userMessageText, type ProjectGroup } from "@linkshell/client-core";
+import { projectLocation, sessionDisplayState, sessionNeedsAttention as coreNeedsAttention, sessionStateLabel, t as coreT, userMessageText, type ProjectGroup } from "@linkshell/client-core";
 import type { ProjectSummary, SessionSummary } from "@linkshell/wire";
-import { getDesktopLocale, translateDesktop, type Locale } from "./i18n";
+import { getDesktopLocale, type Locale } from "./i18n";
 import { DESKTOP_LOCAL, STORAGE_KEYS, readLocal, saveLocal, subscribeStorageReady } from "./storage";
 
 export type ProjectScope = "computer" | "all";
 
+/** The phone and the dock badge use the same rule (client-core). */
 export function sessionNeedsAttention(session: SessionSummary): boolean {
-  return (
-    session.state === "waiting" ||
-    Boolean(session.permission?.questions?.length) ||
-    Boolean(session.asyncQuestions?.length)
-  );
+  return coreNeedsAttention(session);
 }
 
+/** 等你确认 / 等你回答 / 等你处理, by the rule the phone uses too (client-core `sessionDisplayState`). */
 export function waitingLabel(session: SessionSummary, locale: Locale = getDesktopLocale()): string {
-  if (session.permission?.questions?.length || session.asyncQuestions?.length) {
-    return translateDesktop(locale, "desktop.timeline.waitingAnswer");
-  }
-  return session.permission
-    ? translateDesktop(locale, "desktop.timeline.waitingConfirm")
-    : translateDesktop(locale, "desktop.timeline.waitingAction");
+  const state = sessionDisplayState(session);
+  return sessionStateLabel(state === "waiting-approval" || state === "waiting-answer" ? state : "needs-you", locale);
 }
 
+/** Offline, unconfirmed, failed and idle sessions all stay in the project tree ("recent"). */
 export function sessionGroup(session: SessionSummary): "waiting" | "running" | "recent" {
   if (sessionNeedsAttention(session)) return "waiting";
-  return session.state === "running" ? "running" : "recent";
+  return sessionDisplayState(session) === "running" ? "running" : "recent";
 }
 
 function stripMarkdownNoise(text: string): string {
@@ -66,7 +61,7 @@ export function sessionTitle(session: Pick<SessionSummary, "title" | "preview" |
   const explicit = session.title?.trim();
   if (explicit) return explicit;
   const preview = previewText(session.preview ?? "");
-  return preview ? preview.slice(0, 80) : "新会话";
+  return preview ? preview.slice(0, 80) : coreT(getDesktopLocale(), "session.untitled");
 }
 
 const RUNNING_SORT_BUCKET_MS = 60_000;

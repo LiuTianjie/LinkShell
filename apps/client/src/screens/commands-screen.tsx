@@ -10,6 +10,7 @@ import { useComposerDraft } from "@/lib/use-composer-draft";
 import { useActions, useClient, useSessionSubscription } from "@/lib/client";
 import { commandDetail, matchCommands, type Command } from "@/lib/commands";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { mono, type, radius } from "@/theme/type";
 
@@ -22,13 +23,14 @@ export function CommandsScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   useSessionSubscription(id);
   const insets = usePageInsets();
+  const { pick: text, locale } = useLocale();
   const { commands } = useSessionCommands(id);
   const { setText } = useComposerDraft(id);
   const [query, setQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const actions = useActions();
   const online = useClient((state) => state.status === "online");
-  const shown = useMemo(() => matchCommands(commands, query), [commands, query]);
+  const shown = useMemo(() => matchCommands(commands, query, locale), [commands, query, locale]);
 
   const pick = (command: Command) => {
     haptics.selection();
@@ -44,10 +46,10 @@ export function CommandsScreen() {
 
   return (
     <View style={{ flex: 1 }}>
-      <SheetHeader title="命令" actions={commands.some((command) => command.name === "reload-skills") ? [{ key: "refresh", label: "刷新命令", icon: { sf: "arrow.clockwise", md: "refresh" }, disabled: !online || refreshing, onPress: () => {
+      <SheetHeader title={text({ zh: "命令", en: "Commands", ja: "コマンド" })} actions={commands.some((command) => command.name === "reload-skills") ? [{ key: "refresh", label: text({ zh: "刷新命令", en: "Refresh Commands", ja: "コマンドを更新" }), icon: { sf: "arrow.clockwise", md: "refresh" }, disabled: !online || refreshing, onPress: () => {
         setRefreshing(true);
         void actions.send(id, [{ type: "text", text: "/reload-skills" }], { now: true }).then((delivery) => {
-          if (delivery === "failed") Alert.alert("刷新失败", "请在会话中查看原因后重试");
+          if (delivery === "failed") Alert.alert(text({ zh: "刷新失败", en: "Refresh failed", ja: "更新に失敗しました" }), text({ zh: "请在会话中查看原因后重试", en: "Check the session for the reason, then try again.", ja: "セッションで原因を確認してから再試行してください。" }));
         }).finally(() => setRefreshing(false));
       } }] : []} />
       <View style={{ paddingHorizontal: 16, paddingTop: 12 }}>
@@ -65,16 +67,16 @@ export function CommandsScreen() {
         >
           <Icon sf="magnifyingglass" md="search" size={15} color={colors.secondaryLabel} />
           <TextInput
-            accessibilityLabel="搜索命令"
+            accessibilityLabel={text({ zh: "搜索命令", en: "Search commands", ja: "コマンドを検索" })}
             value={query}
             onChangeText={setQuery}
-            placeholder="搜索命令"
+            placeholder={text({ zh: "搜索命令", en: "Search commands", ja: "コマンドを検索" })}
             placeholderTextColor={colors.placeholder as string}
             autoCapitalize="none"
             autoCorrect={false}
             returnKeyType="search"
             clearButtonMode="while-editing"
-            style={[type.body, { flex: 1, fontSize: 16, color: colors.label, minHeight: 44, paddingVertical: 8 }]}
+            style={[type.callout, { flex: 1, color: colors.label, minHeight: 44, paddingVertical: 8 }]}
           />
         </View>
       </View>
@@ -90,18 +92,20 @@ export function CommandsScreen() {
         >
           {shown.length === 0 ? (
             <Text style={[type.subhead, { color: colors.tertiaryLabel, textAlign: "center", marginTop: 28 }]}>
-              {commands.length === 0 ? "这个 Agent 还没有报告可用的命令" : `没有找到「${query.trim()}」`}
+              {commands.length === 0
+                ? text({ zh: "这个 Agent 还没有报告可用的命令", en: "This agent hasn't reported any commands yet", ja: "この Agent はまだコマンドを報告していません" })
+                : text({ zh: `没有找到「${query.trim()}」`, en: `Nothing found for “${query.trim()}”`, ja: `「${query.trim()}」は見つかりません` })}
             </Text>
           ) : (
             <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
               {shown.map((command, index) => {
-                const detail = commandDetail(command);
+                const detail = commandDetail(command, locale);
                 return (
                   <Pressable
                     key={command.name}
                     onPress={() => pick(command)}
                     accessibilityRole="button"
-                    accessibilityLabel={`/${command.name}${detail ? `，${detail}` : ""}`}
+                    accessibilityLabel={`/${command.name}${detail ? `${text({ zh: "，", en: ", ", ja: "、" })}${detail}` : ""}`}
                     style={({ pressed }) => ({
                       minHeight: 46,
                       justifyContent: "center",
@@ -113,7 +117,7 @@ export function CommandsScreen() {
                       borderTopColor: colors.separator,
                     })}
                   >
-                    <Text numberOfLines={1} style={{ fontFamily: mono, fontSize: 14.5, lineHeight: 20, color: colors.label, fontWeight: "600" }}>
+                    <Text numberOfLines={1} style={{ fontFamily: mono, fontSize: 15, lineHeight: 20, color: colors.label, fontWeight: "600" }}>
                       /{command.name}
                       {command.hint ? <Text style={{ color: colors.tertiaryLabel, fontWeight: "400" }}> {command.hint}</Text> : null}
                     </Text>

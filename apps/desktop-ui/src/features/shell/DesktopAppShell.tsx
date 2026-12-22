@@ -52,6 +52,7 @@ import {
   setNavigationConfirmer,
   useI18n,
   useManagement,
+  useLocalHostState,
   useRouter,
   type Computer,
 } from "../../core";
@@ -169,7 +170,7 @@ function WorkspaceHomeHub({
   onRequestNewSession,
 }: WorkspaceHomeHubProps) {
   const { locale, t } = useI18n();
-  const mgmt = useManagement();
+  const mgmt = useLocalHostState();
   const openSession = useRouter((s) => s.openSession);
   const openFusion = useRouter((s) => s.openFusion);
   const openScreen = useRouter((s) => s.openScreen);
@@ -178,6 +179,7 @@ function WorkspaceHomeHub({
   const activeConnection = useStore(engine.state, (s) => s.connection);
   const names = useStore(computerNames.store);
   const sessionsMap = useConnectionStore(activeConnection, (s) => s.sessions);
+  const activeOnline = useConnectionStore(activeConnection, (s) => s.status === "online");
   const linkStatus = useConnectionStore(activeConnection, (s) => s.status);
   const sessionsLoaded = useConnectionStore(activeConnection, (s) => s.sessionsLoaded);
   useMinuteTick();
@@ -195,7 +197,7 @@ function WorkspaceHomeHub({
 
   if (emptyBrowser) {
     return (
-      <div className="shell-page" style={{ display: "flex", alignItems: "center" }}>
+      <div className="shell-page shell-page--centered">
         <EmptyState
           icon="computer-pc"
           title={t("desktop.fleet.connectComputer")}
@@ -217,7 +219,7 @@ function WorkspaceHomeHub({
   // Local daemon stopped or unreachable state: give immediate recovery CTA without trapping navigation
   if (isLocal && isLocalHostUnavailable(mgmt)) {
     return (
-      <div className="shell-page" style={{ display: "flex", alignItems: "center" }}>
+      <div className="shell-page shell-page--centered">
         <LocalHostRecovery computerName={compTitle} showConnect />
       </div>
     );
@@ -294,7 +296,7 @@ function WorkspaceHomeHub({
                 <div key={mac.key} className="home-fusion-row">
                   <div className="home-fusion-row__body">
                     <span className="home-fusion-row__title">
-                      <DesktopIcon name="fusion-mode" size="sm" style={{ color: "var(--ls-accent)" }} />
+                      <DesktopIcon name="fusion-mode" size="sm" className="home-fusion-row__icon" />
                       <span>{macName}</span>
                     </span>
                     <span className="home-fusion-row__subtitle">
@@ -326,7 +328,7 @@ function WorkspaceHomeHub({
             </h2>
             <div className="home-recent-list">
               {recentSessions.map((session) => {
-                const activity = sessionActivity(session, locale);
+                const activity = sessionActivity(session, locale, activeOnline);
                 return (
                 <button
                   key={session.id}
@@ -343,7 +345,7 @@ function WorkspaceHomeHub({
                   <span className="home-recent-row__title ls-truncate">
                     {sessionTitle(session)}
                   </span>
-                  {activity ? (
+                  {activity && activity.kind !== "neutral" ? (
                     <span className={`tree-session__pill tree-session__pill--${activity.kind}`}>
                       {activity.label}
                     </span>
@@ -408,9 +410,17 @@ export function DesktopAppShell({
   const localComputer = useStore(engine.state, (s) => s.localComputer);
   const activeConnection = useStore(engine.state, (s) => s.connection);
   const locked = useStore(engine.state, (s) => s.locked);
-  const mgmt = useManagement();
+  const opaqueWindow = useManagement((state) => state.settings.opaqueWindow);
 
-  const sessionsMap = useConnectionStore(activeConnection, (s) => s.sessions);
+  // The shell needs only the routed session's existence and folder; the whole map changes on
+  // every session summary from any session and would re-render the entire window with it.
+  const routedSessionId = activeRoute.kind === "session" ? activeRoute.sessionId : undefined;
+  const routedSessionExists = useConnectionStore(activeConnection, (s) =>
+    routedSessionId ? Boolean(s.sessions[routedSessionId]) : false,
+  );
+  const routedSessionCwd = useConnectionStore(activeConnection, (s) =>
+    routedSessionId ? s.sessions[routedSessionId]?.cwd : undefined,
+  );
   const linkStatus = useConnectionStore(activeConnection, (s) => s.status);
   const sessionsLoaded = useConnectionStore(activeConnection, (s) => s.sessionsLoaded);
   const restoredRoute = useRouter((s) => s.restoredRoute);
@@ -469,9 +479,9 @@ export function DesktopAppShell({
       return;
     }
     if (!sessionsLoaded) return;
-    if (sessionsMap[route.sessionId]) routerStore.getState().markRouteVerified();
+    if (routedSessionExists) routerStore.getState().markRouteVerified();
     else routerStore.getState().forgetSession(route.computerKey, route.sessionId);
-  }, [activeConnection, activeRoute, restoredRoute, sessionsLoaded, sessionsMap, computers]);
+  }, [activeConnection, activeRoute, restoredRoute, sessionsLoaded, routedSessionExists, computers]);
 
   const handleToggleSidebar = useCallback(() => {
     const willCollapse = !routerStore.getState().sidebarHidden;
@@ -851,7 +861,7 @@ export function DesktopAppShell({
 
   const isTranslucent =
     effectivePlatform === "macos" &&
-    !mgmt.settings.opaqueWindow &&
+    !opaqueWindow &&
     !surfaceOpaque &&
     windowFocused &&
     !nativeScreenActive;
@@ -868,10 +878,8 @@ export function DesktopAppShell({
     activeRoute.kind === "screen" && Boolean(renderRemoteScreenWorkspace);
   const isScreenFullscreen = activeRoute.kind === "screen" && isFullscreen;
 
-  const currentSession =
-    activeRoute.kind === "session" ? sessionsMap[activeRoute.sessionId] : undefined;
   const currentCwd =
-    currentSession?.cwd ??
+    routedSessionCwd ??
     (activeRoute.kind === "new-session" ? activeRoute.cwd : undefined) ??
     (activeRoute.kind === "files" ? activeRoute.path : undefined);
   const currentSessionId =
@@ -880,7 +888,7 @@ export function DesktopAppShell({
   const renderMainContent = () => {
     if (isBrowserTabLocked) {
       return (
-        <div className="shell-page" style={{ display: "flex", alignItems: "center" }}>
+        <div className="shell-page shell-page--centered">
           <EmptyState
             icon="gateway-relay"
             title={t("desktop.shell.tabLockedTitle")}
@@ -940,13 +948,7 @@ export function DesktopAppShell({
         return (
           <div
             key={`${targetComputer}:${activeRoute.cwd ?? ""}:${newSessionNonce}`}
-            style={{
-              flex: "1 1 auto",
-              minInlineSize: 0,
-              minBlockSize: 0,
-              display: "flex",
-              flexDirection: "column",
-            }}
+            className="shell-new-session-host"
           >
             {renderNewSessionWorkspace({
               computerKey: targetComputer,

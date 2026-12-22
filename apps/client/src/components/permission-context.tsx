@@ -9,6 +9,7 @@ import { Markdown } from "./markdown";
 import { DiffView } from "./timeline/tool-call";
 import { fileChanges } from "@/lib/describe";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
 
@@ -24,6 +25,7 @@ export function PermissionPager({
   onPrev: () => void;
   onNext: () => void;
 }) {
+  const { pick } = useLocale();
   if (total <= 1) return null;
   const canPrev = index > 0;
   const canNext = index < total - 1;
@@ -38,7 +40,7 @@ export function PermissionPager({
         disabled={!canPrev}
         hitSlop={6}
         accessibilityRole="button"
-        accessibilityLabel="上一条待处理请求"
+        accessibilityLabel={pick({ zh: "上一条待处理请求", en: "Previous request", ja: "前のリクエスト" })}
         style={({ pressed }) => ({
           width: 26,
           height: 26,
@@ -63,7 +65,7 @@ export function PermissionPager({
         disabled={!canNext}
         hitSlop={6}
         accessibilityRole="button"
-        accessibilityLabel="下一条待处理请求"
+        accessibilityLabel={pick({ zh: "下一条待处理请求", en: "Next request", ja: "次のリクエスト" })}
         style={({ pressed }) => ({
           width: 26,
           height: 26,
@@ -82,16 +84,17 @@ export function PermissionPager({
 
 /** The exact operation is visible before the user chooses an approval option. */
 export function PermissionContext({ request }: { request: PendingPermissionSummary }) {
+  const { pick } = useLocale();
   const tool = request.tool;
   const body = permissionContent(request);
   const input = body.rawInput === undefined ? undefined : typeof body.rawInput === "string" ? body.rawInput : JSON.stringify(body.rawInput, null, 2);
   return <View style={{ gap: 10 }}>
     {body.detail ? <PermissionDetail key={request.requestId} detail={body.detail} /> : null}
     {body.markdown ? <Markdown text={body.markdown} /> : null}
-    {request.url ? <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 10, padding: 12, borderRadius: radius.control, borderCurve: "continuous", backgroundColor: colors.fill }}><Icon sf="globe" md="language" size={18} color={colors.accent} /><View style={{ flex: 1, gap: 3 }}><Text style={[type.caption, { color: colors.secondaryLabel }]}>授权页面</Text><Text selectable style={[type.footnote, { color: colors.label }]}>{request.url.url}</Text></View></View> : null}
+    {request.url ? <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 10, padding: 12, borderRadius: radius.control, borderCurve: "continuous", backgroundColor: colors.fill }}><Icon sf="globe" md="language" size={18} color={colors.accent} /><View style={{ flex: 1, gap: 3 }}><Text style={[type.caption, { color: colors.secondaryLabel }]}>{pick({ zh: "授权页面", en: "Authorization page", ja: "認証ページ" })}</Text><Text selectable style={[type.footnote, { color: colors.label }]}>{request.url.url}</Text></View></View> : null}
     {tool?.locations?.map((location, index) => <View key={index} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}><Icon sf="doc.text" md="description" size={15} color={colors.tertiaryLabel} /><Text selectable style={[type.caption, { flex: 1, color: colors.secondaryLabel }]}>{location.path}{location.line === undefined ? "" : `:${location.line}`}</Text></View>)}
-    {input || body.content.length ? <View style={{ borderRadius: radius.control, borderCurve: "continuous", overflow: "hidden", backgroundColor: colors.code }}><View style={{ paddingHorizontal: 12, paddingVertical: 8, flexDirection: "row", gap: 8, alignItems: "center" }}><Icon sf="text.alignleft" md="notes" size={14} color={colors.secondaryLabel} /><Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500" }]}>操作详情</Text></View><ScrollView style={{ maxHeight: 220 }} nestedScrollEnabled contentContainerStyle={{ gap: 12, padding: 12, paddingTop: 2 }}>
-      {input ? <Text selectable style={{ fontFamily: mono, fontSize: 12, lineHeight: 18, color: colors.codeText }}>{input.slice(0, 12000)}{input.length > 12000 ? "\n… 内容较长，已显示前半部分" : ""}</Text> : null}
+    {input || body.content.length ? <View style={{ borderRadius: radius.control, borderCurve: "continuous", overflow: "hidden", backgroundColor: colors.code }}><View style={{ paddingHorizontal: 12, paddingVertical: 8, flexDirection: "row", gap: 8, alignItems: "center" }}><Icon sf="text.alignleft" md="notes" size={14} color={colors.secondaryLabel} /><Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500" }]}>{pick({ zh: "操作详情", en: "Details", ja: "操作の詳細" })}</Text></View><ScrollView style={{ maxHeight: 220 }} nestedScrollEnabled contentContainerStyle={{ gap: 12, padding: 12, paddingTop: 2 }}>
+      {input ? <Text selectable style={{ fontFamily: mono, fontSize: 12, lineHeight: 18, color: colors.codeText }}>{input.slice(0, 12000)}{input.length > 12000 ? pick({ zh: "\n… 内容较长，已显示前半部分", en: "\n… Too long; showing the first part", ja: "\n… 長いため前半のみ表示しています" }) : ""}</Text> : null}
       {body.content.map((content, index) => {
         if (content.type === "diff" || content.type === "patch") {
           const [change] = fileChanges([content]);
@@ -105,7 +108,7 @@ export function PermissionContext({ request }: { request: PendingPermissionSumma
                 {change.lines.length ? (
                   <DiffView change={change} maxLines={200} />
                 ) : (
-                  <Text style={[type.caption, { color: colors.tertiaryLabel }]}>内容无行级差异</Text>
+                  <Text style={[type.caption, { color: colors.tertiaryLabel }]}>{pick({ zh: "内容无行级差异", en: "No line changes", ja: "行単位の差分はありません" })}</Text>
                 )}
               </View>
             );
@@ -122,6 +125,7 @@ export function PermissionContext({ request }: { request: PendingPermissionSumma
 }
 
 function PermissionDetail({ detail }: { detail: string }) {
+  const { pick } = useLocale();
   const [expanded, setExpanded] = useState(false);
   const [overflows, setOverflows] = useState(false);
   const textStyle = { fontFamily: mono, fontSize: 13, lineHeight: 18, color: colors.codeText };
@@ -146,7 +150,7 @@ function PermissionDetail({ detail }: { detail: string }) {
           onPress={() => setExpanded((value) => !value)}
           style={{ minHeight: 44, justifyContent: "center", alignSelf: "flex-start" }}
         >
-          <Text style={[type.footnote, { color: colors.accent, fontWeight: "600" }]}>{expanded ? "收起" : "展开完整内容"}</Text>
+          <Text style={[type.footnote, { color: colors.accent, fontWeight: "600" }]}>{expanded ? pick({ zh: "收起", en: "Show less", ja: "閉じる" }) : pick({ zh: "展开完整内容", en: "Show all", ja: "すべて表示" })}</Text>
         </Pressable>
       ) : null}
     </View>

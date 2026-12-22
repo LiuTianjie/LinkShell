@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { it, expect } from "vitest";
 
+// The harness asserts the Watch's Chinese words; the Mac running it may prefer another language.
+const CHINESE = ["-AppleLanguages", "(zh-Hans)"];
+
 it.skipIf(process.platform !== "darwin")("Watch login refreshes tokens once and isolates account identity on logout", () => {
   const dir = mkdtempSync(join(tmpdir(), "linkshell-watch-account-"));
   const swift = resolve(import.meta.dirname, "../plugins/watch");
@@ -47,8 +50,8 @@ final class FakeHTTP: URLProtocol {
   }
 }
 `);
-    execFileSync("xcrun", ["swiftc", "-parse-as-library", join(swift, "WatchCrypto.swift"), join(swift, "WatchRelay.swift"), join(swift, "WatchAccount.swift"), harness, "-o", binary], { stdio: "pipe" });
-    expect(execFileSync(binary, { encoding: "utf8" })).toContain("account isolation passed");
+    execFileSync("xcrun", ["swiftc", "-parse-as-library", join(swift, "WatchLanguage.swift"), join(swift, "WatchCrypto.swift"), join(swift, "WatchRelay.swift"), join(swift, "WatchAccount.swift"), harness, "-o", binary], { stdio: "pipe" });
+    expect(execFileSync(binary, CHINESE, { encoding: "utf8" })).toContain("account isolation passed");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 30_000);
 
@@ -195,8 +198,8 @@ final class FakeHTTP: URLProtocol {
   }
 }
 `);
-    execFileSync("xcrun", ["swiftc", "-parse-as-library", join(swift, "WatchCrypto.swift"), join(swift, "WatchRelay.swift"), join(swift, "WatchAccount.swift"), harness, "-o", binary], { stdio: "pipe" });
-    expect(execFileSync(binary, { encoding: "utf8", timeout: 15_000 })).toContain("membership verification passed");
+    execFileSync("xcrun", ["swiftc", "-parse-as-library", join(swift, "WatchLanguage.swift"), join(swift, "WatchCrypto.swift"), join(swift, "WatchRelay.swift"), join(swift, "WatchAccount.swift"), harness, "-o", binary], { stdio: "pipe" });
+    expect(execFileSync(binary, CHINESE, { encoding: "utf8", timeout: 15_000 })).toContain("membership verification passed");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 30_000);
 

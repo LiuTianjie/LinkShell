@@ -1,3 +1,5 @@
+import { VIEWER_LANGS } from "./lang.js";
+
 /** Main DOM setup, socket lifecycle, and i18n copy for the screen viewer. */
 export const CLIENT_PREAMBLE_SCRIPT = String.raw`
 const $ = (id) => document.getElementById(id);
@@ -20,131 +22,8 @@ const android = /Android/i.test(navigator.userAgent);
 
 const MODES = ["view", "trackpad", "touch"];
 const LOCALES = ["zh", "en", "ja"];
-const LANGS = {
-  zh: {
-    title: "屏幕",
-    viewTitle: "只看", viewDesc: "不操作电脑", viewAria: "只看，不操作电脑",
-    trackpadTitle: "触控板", trackpadDesc: "滑动指针 · 轻点点击", trackpadAria: "触控板，滑动指针，轻点点击",
-    touchTitle: "点按", touchDesc: "点按画面直接操作", touchAria: "点按，点按画面直接操作",
-    hintView: "只看：双指缩放，单指移动画面",
-    hintTrackpad: "触控板：滑动指针 · 轻点点击 · 双指轻点右键 · 双指滑动滚动 · 轻点两下并按住拖拽",
-    hintTouch: "点按：点哪里就点哪里 · 长按右键 · 双指滑动滚动 · 轻点两下并按住拖拽",
-    connTitle: "连接信息", closeInfo: "关闭连接信息",
-    widthsTitle: "清晰度（直连视频）",
-    w1280: "流畅", w1920: "标准", w2560: "高清", wNative: "原生", wNativeSub: "最高 4K",
-    matchTitle: "屏幕比例", matchOn: "适配本机", matchOnSub: "消除黑边", matchOff: "原始比例", matchOffSub: "不改分辨率",
-    matchOnHint: "已适配本机屏幕比例，重新连接生效", matchOffHint: "已切回电脑原始比例，重新连接生效",
-    pacingTitle: "画面节奏",
-    pImmediate: "延迟优先", pImmediateSub: "最跟手",
-    pSmooth: "流畅优先", pSmoothSub: "适合观看",
-    pacingSmoothHint: "流畅优先：画面更均匀，Wi-Fi 下延迟约多 50 毫秒",
-    pacingImmediateHint: "延迟优先：最跟手，网络抖动时会短暂停顿",
-    clipHead: "加密剪贴板",
-    pasteComputer: "粘贴到电脑", pasteComputerSub: "发送剪贴板",
-    copyComputer: "读取电脑剪贴板", copyComputerSub: "复制到本机",
-    clipSynced: "剪贴板已同步", clipEmpty: "剪贴板为空", clipFailed: "剪贴板同步失败", clipBlocked: "浏览器没有允许读取剪贴板",
-    privacyHead: "隐私保护",
-    curtain: "防窥黑屏", curtainSub: "遮挡远端屏幕",
-    curtainOn: "远端防窥黑屏已开启", curtainOff: "远端防窥黑屏已关闭",
-    lockDisconnect: "断开时自动锁屏", lockDisconnectSub: "离开自动锁定",
-    lockOn: "已开启断开时自动锁屏", lockOff: "已关闭断开时自动锁屏",
-    langHead: "界面语言",
-    barMode: "控制方式", barKeyboard: "键盘", barQuick: "快捷操作", barClip: "剪贴板与隐私", barAudioOn: "声音", barAudioMuted: "静音", barMicOn: "关闭麦克风", barMicOff: "麦克风", barDiveOn: "关闭 Dive", barDiveOff: "开启 Dive", barFit: "还原缩放", barInfo: "连接信息", barFull: "全屏", orbExpand: "展开屏幕控制",
-    audioOnHint: "桌面声音已开启", audioMutedHint: "桌面声音已静音",
-    micHead: "手机麦克风直通", micAutoSwitch: "自动切为默认麦", micAutoSwitchSub: "断开自动还原",
-    micInstallTitle: "安装虚拟麦驱动", micInstalledSub: "已就绪 · LinkShell Microphone", micNotInstalledSub: "需在电脑授权一次", micInstallingSub: "请在电脑输入密码授权…",
-    micNeedInstallHint: "请先在电脑安装虚拟麦克风驱动", micDenied: "未允许使用麦克风权限", micUnavailable: "当前电脑暂不支持虚拟麦克风",
-    micReadyHint: "麦克风已开启", micOffHint: "麦克风已关闭",
-    composePrompt: "发送文字…", wordsHint: "在这里写好，再发到电脑上", pasteClip: "粘贴剪贴板", sendReturn: "发送并回车", sendWords: "发送",
-    connecting: "正在连接…", lanVideo: "局域网直连 · 视频", directVideo: "直连 · 视频", relayVideo: "中转 · 视频", relayCompat: "中继 · 兼容", directCompat: "直连 · 兼容", fpsUnit: " 帧/秒", rttPrefix: "往返 ", msUnit: " 毫秒",
-    preparingControl: "正在准备控制电脑…", controlUnavailable: "这台电脑暂时不能被控制",
-    disconnected: "屏幕连接已断开，请确认电脑在线后重新连接。", reconnectSuffix: "，重新连接即可继续。",
-    slowerHint: "网络较慢：已降低画质，优先保证跟得上",
-    sentWords: "已发送 ", sentWordsSuffix: " 个字", sentAndReturn: "，并回车", sentReturnOnly: "已回车",
-  },
-  en: {
-    title: "Screen",
-    viewTitle: "View Only", viewDesc: "Watch without input", viewAria: "View only, watch without input",
-    trackpadTitle: "Trackpad", trackpadDesc: "Slide pointer · Tap to click", trackpadAria: "Trackpad, slide pointer and tap to click",
-    touchTitle: "Direct Touch", touchDesc: "Tap directly on screen", touchAria: "Direct touch, tap directly on screen",
-    hintView: "View only: pinch to zoom, drag with one finger to pan",
-    hintTrackpad: "Trackpad: slide to move · tap to click · two-finger tap right-click · two-finger scroll",
-    hintTouch: "Touch: tap anywhere to click · hold for right-click · two-finger scroll · double-tap drag",
-    connTitle: "Connection & Privacy", closeInfo: "Close panel",
-    widthsTitle: "Resolution (Direct Video)",
-    w1280: "Smooth", w1920: "Standard", w2560: "HD", wNative: "Native", wNativeSub: "Up to 4K",
-    matchTitle: "Display Aspect", matchOn: "Match Screen", matchOnSub: "No black bars", matchOff: "Remote Original", matchOffSub: "Keep host size",
-    matchOnHint: "Matching this screen's aspect ratio", matchOffHint: "Using remote computer's original aspect ratio",
-    pacingTitle: "Frame Pacing",
-    pImmediate: "Low Latency", pImmediateSub: "Responsive",
-    pSmooth: "Smooth", pSmoothSub: "Even cadence",
-    pacingSmoothHint: "Smooth pacing: steadier frames (+50 ms buffer on Wi-Fi)",
-    pacingImmediateHint: "Low latency: most responsive, brief pauses under jitter",
-    clipHead: "Encrypted Clipboard",
-    pasteComputer: "Paste to Computer", pasteComputerSub: "Send clipboard",
-    copyComputer: "Copy from Computer", copyComputerSub: "Read host text",
-    clipSynced: "Clipboard synced", clipEmpty: "Clipboard is empty", clipFailed: "Clipboard sync failed", clipBlocked: "Clipboard read permission was denied",
-    privacyHead: "Privacy Controls",
-    curtain: "Privacy Curtain", curtainSub: "Blank host screen",
-    curtainOn: "Privacy curtain enabled on host", curtainOff: "Privacy curtain disabled",
-    lockDisconnect: "Lock on Disconnect", lockDisconnectSub: "Auto-lock host",
-    lockOn: "Auto-lock on disconnect enabled", lockOff: "Auto-lock on disconnect disabled",
-    langHead: "Language",
-    barMode: "Control mode", barKeyboard: "Keyboard", barQuick: "Shortcuts", barClip: "Clipboard & privacy", barAudioOn: "Audio", barAudioMuted: "Mute", barMicOn: "Mute microphone", barMicOff: "Microphone", barDiveOn: "Stop Dive", barDiveOff: "Start Dive", barFit: "Reset zoom", barInfo: "Connection info", barFull: "Fullscreen", orbExpand: "Expand screen controls",
-    audioOnHint: "Desktop audio on", audioMutedHint: "Desktop audio muted",
-    micHead: "Remote Microphone", micAutoSwitch: "Auto-switch Default", micAutoSwitchSub: "Restore on stop",
-    micInstallTitle: "Virtual Mic Driver", micInstalledSub: "Ready · LinkShell Microphone", micNotInstalledSub: "One-time Mac setup", micInstallingSub: "Approve on Mac…",
-    micNeedInstallHint: "Install the virtual mic driver on your Mac first", micDenied: "Microphone permission denied", micUnavailable: "Virtual mic is unsupported on this computer",
-    micReadyHint: "Microphone on", micOffHint: "Microphone off",
-    composePrompt: "Type text…", wordsHint: "Compose here, then send to computer", pasteClip: "Paste Clipboard", sendReturn: "Send + Return", sendWords: "Send",
-    connecting: "Connecting…", lanVideo: "LAN Direct · Video", directVideo: "Direct · Video", relayVideo: "Relayed · Video", relayCompat: "Relay · Stream", directCompat: "Direct · Stream", fpsUnit: " fps", rttPrefix: "RTT ", msUnit: " ms",
-    preparingControl: "Preparing remote input…", controlUnavailable: "Remote input is unavailable on this computer",
-    disconnected: "Screen disconnected. Check that the computer is online and reconnect.", reconnectSuffix: " — reconnect to continue.",
-    slowerHint: "Slow network: lowered video quality to stay live",
-    sentWords: "Sent ", sentWordsSuffix: " chars", sentAndReturn: " + Return", sentReturnOnly: "Sent Return",
-  },
-  ja: {
-    title: "リモート画面",
-    viewTitle: "表示のみ", viewDesc: "PCを操作しない", viewAria: "表示のみ、PCを操作しない",
-    trackpadTitle: "トラックパッド", trackpadDesc: "スライドで移動 · タップでクリック", trackpadAria: "トラックパッド、スライドで移動、タップでクリック",
-    touchTitle: "ダイレクトタッチ", touchDesc: "タップした位置を操作", touchAria: "ダイレクトタッチ、画面を直接タップして操作",
-    hintView: "表示のみ：ピンチで拡大縮小、1本指で画面移動",
-    hintTrackpad: "トラックパッド：スライドで移動 · タップでクリック · 2本指タップで右クリック · 2本指スクロール",
-    hintTouch: "タッチ：タップ位置をクリック · 長押しで右クリック · 2本指スクロール · ダブルタップ移動でドラッグ",
-    connTitle: "接続とプライバシー", closeInfo: "閉じる",
-    widthsTitle: "画質（直接ビデオ）",
-    w1280: "軽量", w1920: "標準", w2560: "高画質", wNative: "ネイティブ", wNativeSub: "最大 4K",
-    matchTitle: "画面比率", matchOn: "この画面に合致", matchOnSub: "黒帯なし", matchOff: "元の比率", matchOffSub: "解像度維持",
-    matchOnHint: "この画面の比率に合わせて再接続します", matchOffHint: "PC 元の比率に戻して再接続します",
-    pacingTitle: "フレーム制御",
-    pImmediate: "低遅延優先", pImmediateSub: "操作向き",
-    pSmooth: "なめらか優先", pSmoothSub: "視聴向き",
-    pacingSmoothHint: "なめらか優先：表示が均一になります（Wi-Fi で約 +50 ms）",
-    pacingImmediateHint: "低遅延優先：最も追従性が高く、揺らぎ時は一瞬待機します",
-    clipHead: "暗号化クリップボード",
-    pasteComputer: "PC へ貼り付け", pasteComputerSub: "テキスト送信",
-    copyComputer: "PC のクリップボード取得", copyComputerSub: "手元へコピー",
-    clipSynced: "クリップボードを同期しました", clipEmpty: "クリップボードは空です", clipFailed: "クリップボード同期に失敗しました", clipBlocked: "クリップボードの読み取りが許可されていません",
-    privacyHead: "プライバシー保護",
-    curtain: "プライバシーブラインド", curtainSub: "PC画面を暗転",
-    curtainOn: "PC 側の画面ブラインドを有効化しました", curtainOff: "PC 側の画面ブラインドを解除しました",
-    lockDisconnect: "切断時に自動ロック", lockDisconnectSub: "終了時にロック",
-    lockOn: "切断時の自動ロックを有効化しました", lockOff: "切断時の自動ロックを解除しました",
-    langHead: "表示言語",
-    barMode: "操作モード", barKeyboard: "キーボード", barQuick: "ショートカット", barClip: "クリップボードと保護", barAudioOn: "音声", barAudioMuted: "ミュート", barMicOn: "マイクをオフ", barMicOff: "マイク", barDiveOn: "Dive を停止", barDiveOff: "Dive を開始", barFit: "ズーム解除", barInfo: "接続情報", barFull: "全画面", orbExpand: "コントロールを展開",
-    audioOnHint: "デスクトップ音声オン", audioMutedHint: "デスクトップ音声ミュート",
-    micHead: "リモートマイク", micAutoSwitch: "自動で既定マイクに切替", micAutoSwitchSub: "終了時に復元",
-    micInstallTitle: "仮想マイクドライバ", micInstalledSub: "準備完了 · LinkShell Microphone", micNotInstalledSub: "Macで一度だけ許可", micInstallingSub: "Macで承認してください…",
-    micNeedInstallHint: "先に Mac で仮想マイクドライバをインストールしてください", micDenied: "マイク権限がありません", micUnavailable: "このPCは仮想マイク未対応です",
-    micReadyHint: "マイクをオンにしました", micOffHint: "マイクをオフにしました",
-    composePrompt: "テキスト送信…", wordsHint: "ここに入力して PC へまとめて送信", pasteClip: "貼り付け", sendReturn: "送信して改行", sendWords: "送信",
-    connecting: "接続中…", lanVideo: "LAN直接接続 · ビデオ", directVideo: "直接接続 · ビデオ", relayVideo: "リレー · ビデオ", relayCompat: "リレー · 互換", directCompat: "直接接続 · 互換", fpsUnit: " fps", rttPrefix: "往復 ", msUnit: " ms",
-    preparingControl: "リモート操作を準備中…", controlUnavailable: "この PC は現在リモート操作できません",
-    disconnected: "画面接続が切断されました。PC がオンラインか確認して再接続してください。", reconnectSuffix: "。再接続すると再開できます。",
-    slowerHint: "回線が混雑しているため、遅延を防ぐよう画質を調整しました",
-    sentWords: "", sentWordsSuffix: " 文字を送信", sentAndReturn: "（Enter 送信）", sentReturnOnly: "Enter を送信しました",
-  },
-};
+// The words, in every language (lang.ts). The page is drawn in one of them; applyLang moves it to another.
+const LANGS = ${JSON.stringify(VIEWER_LANGS)};
 let storedLang = null;
 try { storedLang = localStorage.getItem("linkshell.screen.lang"); } catch {}
 const initialBodyLang = document.body.dataset.lang;
@@ -162,6 +41,21 @@ let mode = MODES.includes(query.get("mode")) ? query.get("mode") : MODES.include
 // What the app around the page has done to the phone's screen. A page in a plain browser has none of it.
 // "clear" is the side of a phone lying down that has no camera in it.
 const chrome = Object.assign({ fullscreen: false, landscape: false, canRotate: false, clear: null, insets: { top: 0, right: 0, bottom: 0, left: 0 } }, window.__linkshellChrome || {});
+// Without an app to say where the notch and the home indicator are, a phone's browser says it through env().
+// Measured, not used in CSS, because every control is placed from chrome.insets. In an iframe these are 0.
+let insetsSaid = !!app || !!(window.__linkshellChrome && window.__linkshellChrome.insets), insetProbe = null;
+function browserInsets() {
+  if (insetsSaid || typeof getComputedStyle !== "function") return;
+  if (!insetProbe) {
+    insetProbe = document.createElement("div");
+    insetProbe.setAttribute("aria-hidden", "true");
+    insetProbe.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)";
+    document.body.appendChild(insetProbe);
+  }
+  const style = getComputedStyle(insetProbe), side = (name) => parseFloat(style[name]) || 0;
+  chrome.insets = { top: side("paddingTop"), right: side("paddingRight"), bottom: side("paddingBottom"), left: side("paddingLeft") };
+}
+browserInsets();
 // The same controls and gestures sit over the native video surface. Only small input and
 // layout messages cross the native bridge; video frames never enter this page.
 // Also accept ?transport=native because on Android injectedJavaScriptBeforeContentLoaded
@@ -193,7 +87,7 @@ const loading = createScreenLoading(note, () => {
   if (appManagedLoading && (phase === "receiving" || phase === "ready" || phase === "blocked" || phase === "error")) {
     tellApp({ type: "screenLoading", phase });
   }
-});
+}, L);
 addEventListener("pagehide", () => loading.dispose(), { once: true });
 const say = (text) => {
   if (!text) {
@@ -224,7 +118,7 @@ const relayed = query.get("q") === "low";
 const wantVideo = !nativePicture && "RTCPeerConnection" in window && (!app || chrome.video === true || query.get("video") === "1") && query.get("video") !== "0";
 // The iOS app owns the final transport fallback, so it can bypass a failed direct data channel.
 const relayFallback = !nativePicture && !!app && (chrome.relayFallback === true || query.get("fallback") === "relay") && query.get("video") !== "0";
-const unseeable = () => say("这个系统版本的浏览器内核不支持视频解码，请升级系统后再试。");
+const unseeable = () => say(L().noVideoDecoder);
 if (!windowsHost && !nativePicture && !wantVideo && !("VideoDecoder" in window)) unseeable();
 let decoder, skipping = false, skipped = 0, arrived = 0, keyAsked = -Infinity;
 const jpegStats = { frames: 0, bytes: 0, decode: 0, at: performance.now(), beforeFrames: 0, beforeBytes: 0, beforeDecode: 0, fps: 0, bitrateMbps: 0, decodeMs: 0 };
@@ -264,7 +158,7 @@ async function drawJpeg() {
         say("");
       } finally { bitmap.close(); }
     }
-  } catch (error) { say("屏幕画面解码失败：" + error.message); }
+  } catch (error) { say(L().pictureDecodeFailed + error.message); }
   finally { jpegDecoding = false; }
 }
 // Only a keyframe gets a decoder that lost its place going again, and the host makes them when asked rather than by the clock.
@@ -306,6 +200,7 @@ const session = createScreenSession({ active: true, display: Number(query.get("d
   },
   report: tellSession,
   reload: (state) => reloadSession(state),
+  configFailed: () => L().configFailed,
   changed: (state) => {
     width = state.width;
     const previousError = sessionError;
@@ -439,7 +334,7 @@ ws.onmessage = (event) => {
           canvas.height = content.h = frame.displayHeight;
           layout();
         }
-        if (taken && !menu.classList.contains("gone")) status();
+        if (taken && popoverOpen(connection)) status();
         ctx.drawImage(frame, 0, 0);
         shownUpTo(frame.timestamp);
         if (meter) meter.drawn(frame);
@@ -447,7 +342,7 @@ ws.onmessage = (event) => {
         say("");
       },
       // A new decoder at the next keyframe, which is asked for: one bad frame is not the end of the picture.
-      error: (error) => { if (failures++ > 4) return say("解码失败：" + error.message); decoder = undefined; askKey(); },
+      error: (error) => { if (failures++ > 4) return say(L().decodeFailed + error.message); decoder = undefined; askKey(); },
     });
     decoder.configure({ codec: "avc1." + hex(params[1]) + hex(params[2]) + hex(params[3]), optimizeForLatency: true });
   }
@@ -463,7 +358,7 @@ ws.onclose = () => {
   // Ended for being unused: another path would only start the picture again by itself.
   if (!taken && !idle && requestRelay()) return;
   tellApp({ type: "screenClosed", ...(taken ? { reason: "taken" } : idle ? { reason: "idle" } : {}) });
-  if (loading.phase !== "error") say(idle ? SCREEN_IDLE + L().reconnectSuffix : L().disconnected);
+  if (loading.phase !== "error") say(idle ? L().screenIdle + L().reconnectSuffix : L().disconnected);
   blocked = false;
 };
 
@@ -473,8 +368,9 @@ function heard(message) {
     return session.receive(message.session);
   }
   if (message.error) {
-    if (message.error === SCREEN_TAKEN) taken = true;
-    if (message.error === SCREEN_IDLE) { idle = true; return say(SCREEN_IDLE + L().reconnectSuffix); }
+    // The host's two known endings arrive in its words (the app matches them, see SCREEN_TAKEN); shown in the page's.
+    if (message.error === SCREEN_TAKEN) { taken = true; return say(L().screenTaken); }
+    if (message.error === SCREEN_IDLE) { idle = true; return say(L().screenIdle + L().reconnectSuffix); }
     return say(message.error);
   }
   if (message.rtc) return signal(message.rtc);

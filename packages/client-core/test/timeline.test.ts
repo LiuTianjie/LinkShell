@@ -33,7 +33,8 @@ describe("timeline reducer", () => {
       ev({ sessionUpdate: "ls_turn", state: "ended", stopReason: "end_turn" }),
     ]);
     expect(view.items.filter((item) => item.kind === "agent")).toMatchObject([{ id: "m", text: "replacement", streaming: false }]);
-    expect(findTool(view, "t")).toMatchObject({ rawInput: null, content: [], output: "fresh", status: "in_progress", endedTs: undefined });
+    // Reported running again, then its turn ended without its end: it no longer shows as running.
+    expect(findTool(view, "t")).toMatchObject({ rawInput: null, content: [], output: "fresh", status: "completed", endUnreported: true });
     expect(view).toMatchObject({ state: "waiting", turnActive: false }); expect(view.permissions).toHaveLength(1);
     view = applyEvent(view, ev({ sessionUpdate: "ls_permission_resolved", requestId: "p", optionId: "yes" }));
     expect(view.permissions).toHaveLength(0); expect(view.state).toBe("idle");

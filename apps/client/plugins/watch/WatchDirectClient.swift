@@ -6,7 +6,7 @@ final class WatchDirectClient: ObservableObject {
   @Published private(set) var online = false
   @Published private(set) var locked = false
   @Published private(set) var gatewayReady = false
-  @Published private(set) var status = "尚未连接"
+  @Published private(set) var status = watchText(zh: "尚未连接", en: "Not connected", ja: "未接続")
   @Published private(set) var machines: [WatchMachine] = []
   @Published private(set) var email: String?
   @Published private(set) var working = false
@@ -88,7 +88,7 @@ final class WatchDirectClient: ObservableObject {
   func stop() {
     active = false
     resetConnection()
-    status = "连接已暂停"
+    status = watchText(zh: "连接已暂停", en: "Connection paused", ja: "接続を一時停止中")
     publish()
   }
   /// `stop`, then waits (briefly) until the tunnel's close has gone out.
@@ -123,18 +123,18 @@ final class WatchDirectClient: ObservableObject {
     refreshNumber += 1
     let pending = rpcPending.values; rpcPending.removeAll()
     for timer in rpcTimeouts.values { timer.cancel() }; rpcTimeouts.removeAll()
-    for continuation in pending { continuation.resume(throwing: WatchLinkError("电脑连接已断开，未确认操作请先同步状态")) }
+    for continuation in pending { continuation.resume(throwing: WatchLinkError(watchText(zh: "电脑连接已断开，未确认操作请先同步状态", en: "Disconnected from the computer. Sync to check unconfirmed actions", ja: "コンピュータとの接続が切れました。未確認の操作は同期して確認してください"))) }
   }
   private func connect() {
     guard active else { return }
     resetConnection()
     let epoch = generation
-    status = "正在连接网关…"
+    status = watchText(zh: "正在连接网关…", en: "Connecting to the gateway…", ja: "ゲートウェイに接続中…")
     connectionTask = Task { [weak self] in
       guard let self else { return }
       do {
         let url = try WatchRelay.normalizeGateway(gatewayText)
-        guard let account else { throw WatchLinkError("账号服务配置不可用") }
+        guard let account else { throw WatchLinkError(watchText(zh: "账号服务配置不可用", en: "Account service unavailable", ja: "アカウントサービスを利用できません")) }
         // Only the official gateway receives iTool account credentials. Custom
         // gateways connect using a separate pairing identity, without tokens.
         let official = url.host == "gateway.itool.tech" && (url.port == nil || url.port == 443)
@@ -160,7 +160,7 @@ final class WatchDirectClient: ObservableObject {
         relay = next
         next.onReady = { [weak self] in
           guard let self, self.generation == epoch else { return }
-          self.gatewayReady = true; self.status = "正在获取电脑…"
+          self.gatewayReady = true; self.status = watchText(zh: "正在获取电脑…", en: "Finding computers…", ja: "コンピュータを取得中…")
           Task { [weak self] in
             do { try await self?.reloadMachines(epoch: epoch) }
             catch { if self?.generation == epoch { self?.status = error.localizedDescription } }
@@ -177,7 +177,7 @@ final class WatchDirectClient: ObservableObject {
           } else if name == "undeliverable", data["to"] as? String == self.machine?.id {
             // Schedule recovery via tunnelFailed instead of permanently wedging in offline state
             // if a transient blip or missed presence event dropped a frame.
-            self.tunnelFailed("电脑暂时离线，正在重试", notifyHost: false)
+            self.tunnelFailed(watchText(zh: "电脑暂时离线，正在重试", en: "Computer offline. Retrying", ja: "コンピュータはオフラインです。再試行中"), notifyHost: false)
           }
         }
         next.onClosed = { [weak self] error in
@@ -237,12 +237,12 @@ final class WatchDirectClient: ObservableObject {
     clearData()
     closeTunnel(notifyHost: true)
     locked = true
-    status = "电脑已设置访问密码，请在 iPhone 上解锁"
+    status = watchText(zh: "电脑已设置访问密码，请在 iPhone 上解锁", en: "This computer has a password. Unlock it on your iPhone", ja: "このコンピュータにはパスワードが設定されています。iPhone でロックを解除してください")
     publish()
   }
   func reconnect() { attempt = 0; tunnelFailures = 0; locked = false; active = true; connect() }
   func signIn(email: String, password: String) async throws {
-    guard let account else { throw WatchLinkError("账号服务配置不可用") }
+    guard let account else { throw WatchLinkError(watchText(zh: "账号服务配置不可用", en: "Account service unavailable", ja: "アカウントサービスを利用できません")) }
     working = true; defer { working = false }
     try await account.signIn(email: email, password: password)
     self.email = account.session?.email
@@ -268,13 +268,13 @@ final class WatchDirectClient: ObservableObject {
   }
   func pair(code: String) async throws {
     let digits = code.filter(\.isNumber)
-    guard digits.count == 6, let relay, gatewayReady, let identity else { throw WatchLinkError("请先连接网关，再输入电脑上的六位配对码") }
+    guard digits.count == 6, let relay, gatewayReady, let identity else { throw WatchLinkError(watchText(zh: "请先连接网关，再输入电脑上的六位配对码", en: "Connect to the gateway, then enter the 6-digit code from the computer", ja: "ゲートウェイに接続してから、コンピュータの 6 桁のコードを入力してください")) }
     let epoch = generation
     working = true; defer { working = false }
-    status = "等待电脑确认配对…"
+    status = watchText(zh: "等待电脑确认配对…", en: "Waiting for the computer to confirm…", ja: "コンピュータの確認を待っています…")
     let result = try await relay.request("pair.claim", params: ["code": digits, "proof": identity.pairingProof(digits)])
-    guard generation == epoch else { throw WatchLinkError("连接已切换，请重新配对") }
-    guard let object = result["machine"] else { throw WatchLinkError("电脑未返回配对结果") }
+    guard generation == epoch else { throw WatchLinkError(watchText(zh: "连接已切换，请重新配对", en: "Connection changed. Pair again", ja: "接続が切り替わりました。再度ペアリングしてください")) }
+    guard let object = result["machine"] else { throw WatchLinkError(watchText(zh: "电脑未返回配对结果", en: "The computer didn't answer the pairing", ja: "コンピュータからペアリング結果が返されませんでした")) }
     let value = try JSONDecoder().decode(WatchMachine.self, from: JSONSerialization.data(withJSONObject: object))
     try value.identity.validate()
     if !machines.contains(where: { $0.id == value.id }) { machines.append(value) }
@@ -289,52 +289,52 @@ final class WatchDirectClient: ObservableObject {
     for value in found { try value.identity.validate() }
     machines = found
     if let machine, let replacement = found.first(where: { $0.id == machine.id }) {
-      guard replacement.identity == machine.identity else { closeTunnel(); throw WatchLinkError("电脑密钥发生变化，请重新配对") }
+      guard replacement.identity == machine.identity else { closeTunnel(); throw WatchLinkError(watchText(zh: "电脑密钥发生变化，请重新配对", en: "The computer's key changed. Pair again", ja: "コンピュータの鍵が変わりました。再度ペアリングしてください")) }
       self.machine = replacement
-      if !replacement.online { closeTunnel(); locked = false; status = "电脑离线" }
+      if !replacement.online { closeTunnel(); locked = false; status = watchText(zh: "电脑离线", en: "Computer offline", ja: "コンピュータはオフライン") }
       else if !online && opening == nil && !locked { try select(replacement) }
     } else if machine != nil {
       // Without a token the gateway may not have counted this watch's account in: wait for one.
-      if tokenless { status = "暂时无法验证账号，正在重试"; publish(); scheduleReconnect(); return }
-      closeTunnel(); clearComputer(); machines = found; status = "电脑已取消配对或不再可用"
+      if tokenless { status = watchText(zh: "暂时无法验证账号，正在重试", en: "Can't verify the account. Retrying", ja: "アカウントを確認できません。再試行中"); publish(); scheduleReconnect(); return }
+      closeTunnel(); clearComputer(); machines = found; status = watchText(zh: "电脑已取消配对或不再可用", en: "The computer was unpaired or is gone", ja: "コンピュータのペアリングが解除されたか、利用できません")
     } else {
       let last = UserDefaults.standard.string(forKey: "LinkShellWatch.selected.\(gateway?.absoluteString ?? "")")
       if let next = found.first(where: { $0.id == last }) ?? found.first(where: \.online) ?? found.first { try select(next) }
-      else { status = "登录账号或输入配对码添加电脑" }
+      else { status = watchText(zh: "登录账号或输入配对码添加电脑", en: "Sign in or enter a pairing code to add a computer", ja: "ログインするかペアリングコードを入力してコンピュータを追加") }
     }
     publish()
   }
   func select(_ value: WatchMachine) throws {
-    guard let relay, gatewayReady, let gateway, let identity else { throw WatchLinkError("网关尚未连接") }
+    guard let relay, gatewayReady, let gateway, let identity else { throw WatchLinkError(watchText(zh: "网关尚未连接", en: "Gateway not connected yet", ja: "ゲートウェイに未接続です")) }
     closeTunnel(notifyHost: true)
     locked = false
     // The same computer again (a reconnect) keeps what it showed; the new tunnel catches up.
     if machine?.id != value.id { clearData() }
     machine = value
     UserDefaults.standard.set(value.id, forKey: "LinkShellWatch.selected.\(gateway.absoluteString)")
-    guard value.online else { status = "电脑离线"; publish(); return }
+    guard value.online else { status = watchText(zh: "电脑离线", en: "Computer offline", ja: "コンピュータはオフライン"); publish(); return }
     let pending = try WatchTunnelOpening(identity: identity, machine: value.identity)
     opening = pending
-    status = "正在连接 \(value.name)…"
+    status = watchText(zh: "正在连接 \(value.name)…", en: "Connecting to \(value.name)…", ja: "\(value.name) に接続中…")
     try relay.send(to: value.id, frame: pending.hello)
     let expected = pending.channel
     handshakeTimeout = Task { [weak self] in
       try? await Task.sleep(nanoseconds: 15_000_000_000)
       guard !Task.isCancelled, let self, self.opening?.channel == expected, !self.online else { return }
-      self.tunnelFailed("电脑没有响应，正在重试", notifyHost: true)
+      self.tunnelFailed(watchText(zh: "电脑没有响应，正在重试", en: "The computer isn't responding. Retrying", ja: "コンピュータが応答しません。再試行中"), notifyHost: true)
     }
     publish()
   }
   private func receive(peer: WatchPeerIdentity, frame: [String: Any]) {
     guard let machine, peer.id == machine.id, let opening, frame["ch"] as? String == opening.channel else { return }
     do {
-      guard peer == machine.identity else { throw WatchLinkError("电脑身份不匹配") }
+      guard peer == machine.identity else { throw WatchLinkError(watchText(zh: "电脑身份不匹配", en: "The computer's identity doesn't match", ja: "コンピュータの ID が一致しません")) }
       switch frame["k"] as? String {
       case "welcome":
-        guard channel == nil else { throw WatchLinkError("重复的握手响应") }
+        guard channel == nil else { throw WatchLinkError(watchText(zh: "重复的握手响应", en: "Repeated handshake reply", ja: "ハンドシェイク応答が重複しています")) }
         channel = try opening.accept(frame)
         handshakeTimeout?.cancel(); handshakeTimeout = nil
-        online = true; status = "已独立连接"
+        online = true; status = watchText(zh: "已独立连接", en: "Connected on its own", ja: "単独で接続中")
         cancelRetry()
         let expected = opening.channel
         refreshTask = Task { [weak self] in
@@ -376,14 +376,14 @@ final class WatchDirectClient: ObservableObject {
           }
         }
       case "data":
-        guard let channel, let box = frame["box"] as? String else { throw WatchLinkError("加密连接尚未建立") }
+        guard let channel, let box = frame["box"] as? String else { throw WatchLinkError(watchText(zh: "加密连接尚未建立", en: "Encrypted connection not ready", ja: "暗号化接続がまだ確立されていません")) }
         let plaintext = try channel.open(box)
         for line in plaintext.split(separator: "\n") {
           let parsed = try JSONSerialization.jsonObject(with: Data(line.utf8))
           if let entries = parsed as? [[String: Any]] { for entry in entries { receiveRPC(entry) } }
           else if let entry = parsed as? [String: Any] { receiveRPC(entry) }
         }
-      case "refuse", "close": tunnelFailed(frame["message"] as? String ?? "电脑已断开，正在重连", notifyHost: false)
+      case "refuse", "close": tunnelFailed(frame["message"] as? String ?? watchText(zh: "电脑已断开，正在重连", en: "Computer disconnected. Reconnecting", ja: "コンピュータが切断されました。再接続中"), notifyHost: false)
       default: break
       }
     } catch {
@@ -391,14 +391,14 @@ final class WatchDirectClient: ObservableObject {
     }
   }
   private func rpc(_ method: String, _ params: [String: Any] = [:]) async throws -> [String: Any] {
-    guard online, let relay, let machine, let opening, let channel else { throw WatchLinkError("电脑尚未连接") }
+    guard online, let relay, let machine, let opening, let channel else { throw WatchLinkError(watchText(zh: "电脑尚未连接", en: "Computer not connected", ja: "コンピュータに未接続です")) }
     let id = UUID().uuidString
     return try await withCheckedThrowingContinuation { continuation in
       rpcPending[id] = continuation
       rpcTimeouts[id] = Task { [weak self] in
         try? await Task.sleep(nanoseconds: 30_000_000_000)
         guard !Task.isCancelled, let self else { return }
-        self.rpcPending.removeValue(forKey: id)?.resume(throwing: WatchLinkError("尚未收到电脑结果，请同步状态后再操作"))
+        self.rpcPending.removeValue(forKey: id)?.resume(throwing: WatchLinkError(watchText(zh: "尚未收到电脑结果，请同步状态后再操作", en: "No result from the computer yet. Sync before trying again", ja: "コンピュータから結果を受信していません。同期してから操作してください")))
         self.rpcTimeouts.removeValue(forKey: id)
       }
       do {
@@ -417,7 +417,7 @@ final class WatchDirectClient: ObservableObject {
       if let error = message["error"] as? [String: Any] {
         let errorData = error["data"] as? [String: Any]
         let appCode = (errorData?["code"] as? String) ?? (errorData?["appCode"] as? String)
-        pending?.resume(throwing: WatchLinkError(error["message"] as? String ?? "电脑未能完成操作", code: appCode))
+        pending?.resume(throwing: WatchLinkError(error["message"] as? String ?? watchText(zh: "电脑未能完成操作", en: "The computer couldn't finish this", ja: "コンピュータで操作を完了できませんでした"), code: appCode))
       }
       else { pending?.resume(returning: message["result"] as? [String: Any] ?? [:]) }
       return
@@ -486,24 +486,24 @@ final class WatchDirectClient: ObservableObject {
     guard let gateway else { return }
     do { onSnapshot?(try WatchSnapshotBuilder.snapshot(gateway: gateway, machine: machine, machines: machines, online: online,
       sessions: sessions, terminals: terminals, histories: histories, outputs: outputs, info: info, projects: projects,
-      statusLabel: locked ? "请在 iPhone 上解锁" : nil)) }
-    catch { status = "无法显示电脑数据：\(error.localizedDescription)" }
+      statusLabel: locked ? watchText(zh: "请在 iPhone 上解锁", en: "Unlock it on your iPhone", ja: "iPhone でロックを解除してください") : nil)) }
+    catch { status = watchText(zh: "无法显示电脑数据：\(error.localizedDescription)", en: "Can't show the computer's data: \(error.localizedDescription)", ja: "コンピュータのデータを表示できません：\(error.localizedDescription)") }
   }
 
   func execute(_ command: [String: Any]) async throws -> String {
     let kind = command["kind"] as? String ?? ""
     if kind == "select-computer" {
       guard let gateway, let key = command["computerKey"] as? String,
-            let target = machines.first(where: { WatchSnapshotBuilder.computerKey(gateway: gateway, machine: $0) == key }) else { throw WatchLinkError("未找到这台电脑") }
+            let target = machines.first(where: { WatchSnapshotBuilder.computerKey(gateway: gateway, machine: $0) == key }) else { throw WatchLinkError(watchText(zh: "未找到这台电脑", en: "Computer not found", ja: "コンピュータが見つかりません")) }
       try select(target)
-      return "正在连接 \(target.name)"
+      return watchText(zh: "正在连接 \(target.name)", en: "Connecting to \(target.name)", ja: "\(target.name) に接続中")
     }
     if kind == "refresh" {
       if locked { locked = false }
       if online { try await refresh() }
       else if gatewayReady { try await reloadMachines() }
       else { reconnect() }
-      return online ? "已同步最新状态" : "正在重新连接"
+      return online ? watchText(zh: "已同步最新状态", en: "Up to date", ja: "最新の状態に同期しました") : watchText(zh: "正在重新连接", en: "Reconnecting", ja: "再接続中")
     }
     let action = command["action"] as? [String: Any] ?? [:]
     let key = command["computerKey"] as? String ?? action["computerKey"] as? String ?? ""
@@ -522,14 +522,14 @@ final class WatchDirectClient: ObservableObject {
         return ""
       }
     }
-    if locked { throw WatchLinkError("电脑已设置访问密码，请在 iPhone 上解锁", code: "locked") }
-    guard online, !key.isEmpty, key == selectedKey else { throw WatchLinkError("电脑已切换或离线，请同步状态后重试") }
+    if locked { throw WatchLinkError(watchText(zh: "电脑已设置访问密码，请在 iPhone 上解锁", en: "This computer has a password. Unlock it on your iPhone", ja: "このコンピュータにはパスワードが設定されています。iPhone でロックを解除してください"), code: "locked") }
+    guard online, !key.isEmpty, key == selectedKey else { throw WatchLinkError(watchText(zh: "电脑已切换或离线，请同步状态后重试", en: "The computer changed or went offline. Sync and retry", ja: "コンピュータが切り替わったかオフラインです。同期して再試行してください")) }
     func call(_ method: String, _ params: [String: Any] = [:]) async throws -> [String: Any] {
-      guard self.opening?.channel == expected, self.selectedKey == key else { throw WatchLinkError("连接已变化，操作未发送") }
+      guard self.opening?.channel == expected, self.selectedKey == key else { throw WatchLinkError(watchText(zh: "连接已变化，操作未发送", en: "Connection changed. Not sent", ja: "接続が変わったため送信されませんでした")) }
       return try await self.rpc(method, params)
     }
     if kind == "open-session" || kind == "load-earlier" {
-      guard sessions[sessionID] != nil else { throw WatchLinkError("会话已不可用") }
+      guard sessions[sessionID] != nil else { throw WatchLinkError(watchText(zh: "会话已不可用", en: "Session no longer available", ja: "セッションは利用できません")) }
       Self.touch(sessionID, in: &wantedSessions)
       // Subscribe only opened conversations; don't stream every session onto a watch. The one
       // opened last (the one on screen) is never the one let go.
@@ -545,28 +545,28 @@ final class WatchDirectClient: ObservableObject {
           // `startSeq` is the seq before the first one held, and the page ends at `beforeSeq - 1`.
           let page = try await call("sessions.history", ["sessionId": sessionID, "beforeSeq": start + 1, "lazyImages": true])
           // The history may have started over meanwhile (`session.window` after a reconnect).
-          guard histories[sessionID]?.startSeq == start else { publish(); return "已同步会话" }
+          guard histories[sessionID]?.startSeq == start else { publish(); return watchText(zh: "已同步会话", en: "Session synced", ja: "セッションを同期しました") }
           histories[sessionID, default: WatchHistory()].prepend(page["events"] as? [[String: Any]] ?? [], startSeq: page["startSeq"] as? Int ?? 0)
         }
       }
-      publish(); return "已同步会话"
+      publish(); return watchText(zh: "已同步会话", en: "Session synced", ja: "セッションを同期しました")
     }
     if kind == "create-session" {
       guard let agent = command["agent"] as? String, let cwd = command["cwd"] as? String, !cwd.isEmpty,
-            (info["agents"] as? [[String: Any]] ?? []).contains(where: { $0["id"] as? String == agent && $0["installed"] as? Bool == true }) else { throw WatchLinkError("请选择可用 Agent 和工作目录") }
+            (info["agents"] as? [[String: Any]] ?? []).contains(where: { $0["id"] as? String == agent && $0["installed"] as? Bool == true }) else { throw WatchLinkError(watchText(zh: "请选择可用 Agent 和工作目录", en: "Choose an available agent and folder", ja: "利用できる Agent とフォルダを選んでください")) }
       var params: [String: Any] = ["agent": agent, "cwd": cwd, "clientMessageId": command["id"] as? String ?? UUID().uuidString]
       if let prompt = command["prompt"] as? String, !prompt.isEmpty { params["prompt"] = [["type": "text", "text": prompt]] }
       _ = try await call("sessions.create", params)
-      try? await refresh(); return "已创建会话"
+      try? await refresh(); return watchText(zh: "已创建会话", en: "Session started", ja: "セッションを作成しました")
     }
     if kind == "create-terminal" {
       var params: [String: Any] = ["cols": 80, "rows": 24]
       params["cwd"] = command["cwd"]; params["command"] = command["command"]
       _ = try await call("terminals.create", params)
-      try? await refresh(); return "已创建终端"
+      try? await refresh(); return watchText(zh: "已创建终端", en: "Terminal opened", ja: "ターミナルを作成しました")
     }
     if ["open-terminal", "terminal-input", "close-terminal"].contains(kind) {
-      guard let id = command["terminalId"] as? String, terminals[id] != nil else { throw WatchLinkError("终端已不可用") }
+      guard let id = command["terminalId"] as? String, terminals[id] != nil else { throw WatchLinkError(watchText(zh: "终端已不可用", en: "Terminal no longer available", ja: "ターミナルは利用できません")) }
       if kind == "open-terminal" {
         Self.touch(id, in: &wantedTerminals)
         while wantedTerminals.count > 2 {
@@ -575,13 +575,13 @@ final class WatchDirectClient: ObservableObject {
           if attached.remove(old) != nil { _ = try await call("terminals.detach", ["terminalId": old]) }
         }
         if !attached.contains(id) { try await attach(id, call) }
-        publish(); return "已同步终端"
+        publish(); return watchText(zh: "已同步终端", en: "Terminal synced", ja: "ターミナルを同期しました")
       }
       if kind == "terminal-input" {
-        guard let data = command["data"] as? String, !data.isEmpty else { throw WatchLinkError("终端输入不能为空") }
-        _ = try await call("terminals.input", ["terminalId": id, "data": data]); return "已发送终端输入"
+        guard let data = command["data"] as? String, !data.isEmpty else { throw WatchLinkError(watchText(zh: "终端输入不能为空", en: "Terminal input can't be empty", ja: "ターミナルの入力が空です")) }
+        _ = try await call("terminals.input", ["terminalId": id, "data": data]); return watchText(zh: "已发送终端输入", en: "Input sent", ja: "入力を送信しました")
       }
-      _ = try await call("terminals.close", ["terminalId": id]); try? await refresh(); return "已关闭终端"
+      _ = try await call("terminals.close", ["terminalId": id]); try? await refresh(); return watchText(zh: "已关闭终端", en: "Terminal closed", ja: "ターミナルを閉じました")
     }
     // Re-read before decisions so cached watch cards cannot authorize stale requests. The host
     // pushes every summary change, so a recent one is as fresh as a list call; only an old one
@@ -589,7 +589,7 @@ final class WatchDirectClient: ObservableObject {
     if Date().timeIntervalSince(lastSummaryAt[sessionID] ?? .distantPast) > 5 || sessions[sessionID] == nil {
       try await refresh()
     }
-    guard opening?.channel == expected, let session = sessions[sessionID], session["archived"] as? Bool != true else { throw WatchLinkError("会话状态已变化，请刷新后重试") }
+    guard opening?.channel == expected, let session = sessions[sessionID], session["archived"] as? Bool != true else { throw WatchLinkError(watchText(zh: "会话状态已变化，请刷新后重试", en: "The session changed. Refresh and retry", ja: "セッションの状態が変わりました。更新して再試行してください")) }
     switch kind {
     case "action":
       guard session["driver"] as? String != "desktop",
@@ -598,13 +598,13 @@ final class WatchDirectClient: ObservableObject {
               $0["optionId"] as? String == action["optionId"] as? String &&
               $0["questionId"] as? String == action["questionId"] as? String &&
               $0["kind"] as? String == action["kind"] as? String
-            }), let requestID = action["requestId"] as? String, let option = action["optionId"] as? String else { throw WatchLinkError("这个请求或选项已过期，请刷新后重试") }
+            }), let requestID = action["requestId"] as? String, let option = action["optionId"] as? String else { throw WatchLinkError(watchText(zh: "这个请求或选项已过期，请刷新后重试", en: "This request or option expired. Refresh and retry", ja: "このリクエストか選択肢は期限切れです。更新して再試行してください")) }
       if action["kind"] as? String == "permission" {
         _ = try await call("sessions.permission", ["sessionId": sessionID, "requestId": requestID, "optionId": option])
       } else if action["kind"] as? String == "answer", let questionID = action["questionId"] as? String {
         _ = try await call("sessions.answer", ["sessionId": sessionID, "requestId": requestID, "answers": [["id": questionID, "values": [option]]]])
       } else {
-        guard let question = (session["asyncQuestions"] as? [[String: Any]])?.first(where: { $0["id"] as? String == requestID }) else { throw WatchLinkError("问题已过期") }
+        guard let question = (session["asyncQuestions"] as? [[String: Any]])?.first(where: { $0["id"] as? String == requestID }) else { throw WatchLinkError(watchText(zh: "问题已过期", en: "Question expired", ja: "質問は期限切れです")) }
         let entries = [["questionItemId": requestID, "question": question["title"] as? String ?? "", "answer": option]]
         let text = "<send_user_message_question_reply>\n" + String(decoding: try JSONSerialization.data(withJSONObject: entries), as: UTF8.self) + "\n</send_user_message_question_reply>\n"
         let messageID = command["id"] as? String ?? UUID().uuidString
@@ -615,10 +615,10 @@ final class WatchDirectClient: ObservableObject {
         }
       }
     case "prompt":
-      guard session["driver"] as? String != "desktop", let text = command["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw WatchLinkError("请先接管会话并输入消息") }
+      guard session["driver"] as? String != "desktop", let text = command["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw WatchLinkError(watchText(zh: "请先接管会话并输入消息", en: "Take over the session and type a message first", ja: "先にセッションを引き継いでメッセージを入力してください")) }
       if let permission = session["permission"] as? [String: Any], let questions = permission["questions"] as? [[String: Any]], !questions.isEmpty {
         guard questions.count == 1, let q = questions.first, q["kind"] as? String == "text", q["secret"] as? Bool != true,
-              let request = permission["requestId"] as? String, let id = q["id"] as? String else { throw WatchLinkError("此表单请在手机或电脑上完成") }
+              let request = permission["requestId"] as? String, let id = q["id"] as? String else { throw WatchLinkError(watchText(zh: "此表单请在手机或电脑上完成", en: "Finish this form on your phone or computer", ja: "このフォームは iPhone かコンピュータで入力してください")) }
         _ = try await call("sessions.answer", ["sessionId": sessionID, "requestId": request, "answers": [["id": id, "values": [text]]]])
       } else {
         var params: [String: Any] = ["sessionId": sessionID, "clientMessageId": command["id"] as? String ?? UUID().uuidString, "content": [["type": "text", "text": text]]]
@@ -626,30 +626,30 @@ final class WatchDirectClient: ObservableObject {
         let result = try await call("sessions.prompt", params)
         Task { [weak self] in try? await self?.refresh() }
         switch result["delivery"] as? String {
-        case "queued": return "已加入会话队列"
+        case "queued": return watchText(zh: "已加入会话队列", en: "Queued", ja: "予約しました")
         // A retry of a prompt whose answer was lost: the host already has it and dropped this copy.
-        case "duplicate": return "消息此前已送达"
-        default: return "已发送给 Agent"
+        case "duplicate": return watchText(zh: "消息此前已送达", en: "Already delivered", ja: "このメッセージは送信済みです")
+        default: return watchText(zh: "已发送给 Agent", en: "Sent to Agent", ja: "Agent に送信しました")
         }
       }
     case "set-config":
       guard session["driver"] as? String != "desktop", let option = command["optionId"] as? String, let value = command["value"] as? String,
-            histories[sessionID]?.configuration.contains(where: { $0["id"] as? String == option && ($0["values"] as? [[String: Any]] ?? []).contains { $0["value"] as? String == value } }) == true else { throw WatchLinkError("配置选项已变化，请重新打开会话") }
+            histories[sessionID]?.configuration.contains(where: { $0["id"] as? String == option && ($0["values"] as? [[String: Any]] ?? []).contains { $0["value"] as? String == value } }) == true else { throw WatchLinkError(watchText(zh: "配置选项已变化，请重新打开会话", en: "Settings changed. Reopen the session", ja: "設定が変わりました。セッションを開き直してください")) }
       _ = try await call("sessions.setConfig", ["sessionId": sessionID, "optionId": option, "value": value])
     case "cancel":
-      guard ["running", "waiting", "unknown"].contains(session["state"] as? String ?? "") else { throw WatchLinkError("会话已经停止") }
+      guard ["running", "waiting", "unknown"].contains(session["state"] as? String ?? "") else { throw WatchLinkError(watchText(zh: "会话已经停止", en: "The session already stopped", ja: "セッションはすでに停止しています")) }
       _ = try await call("sessions.cancel", ["sessionId": sessionID])
     case "takeover":
-      guard session["driver"] as? String == "desktop" else { throw WatchLinkError("会话已不在电脑终端中") }
+      guard session["driver"] as? String == "desktop" else { throw WatchLinkError(watchText(zh: "会话已不在电脑终端中", en: "The session is no longer in the computer's terminal", ja: "セッションはコンピュータのターミナルにありません")) }
       _ = try await call("sessions.takeover", ["sessionId": sessionID])
     case "release":
-      guard session["driver"] as? String == "remote" else { throw WatchLinkError("会话状态已变化") }
+      guard session["driver"] as? String == "remote" else { throw WatchLinkError(watchText(zh: "会话状态已变化", en: "The session changed", ja: "セッションの状態が変わりました")) }
       _ = try await call("sessions.release", ["sessionId": sessionID])
-    default: throw WatchLinkError("不支持此操作")
+    default: throw WatchLinkError(watchText(zh: "不支持此操作", en: "Not supported", ja: "この操作には対応していません"))
     }
     // The host already pushes the new state; this list only backs it up, so the reply doesn't wait.
     Task { [weak self] in try? await self?.refresh() }
-    return "操作已完成"
+    return watchText(zh: "操作已完成", en: "Done", ja: "完了しました")
   }
   private typealias Call = (String, [String: Any]) async throws -> [String: Any]
   private static func touch(_ id: String, in list: inout [String]) { list.removeAll { $0 == id }; list.append(id) }
@@ -680,7 +680,7 @@ final class WatchDirectClient: ObservableObject {
   /// A new tunnel has no subscriptions: take up again what the user had open, newest first.
   private func restore(_ channel: String) async {
     func call(_ method: String, _ params: [String: Any]) async throws -> [String: Any] {
-      guard opening?.channel == channel else { throw WatchLinkError("连接已变化") }
+      guard opening?.channel == channel else { throw WatchLinkError(watchText(zh: "连接已变化", en: "Connection changed", ja: "接続が変わりました")) }
       return try await rpc(method, params)
     }
     wantedSessions.removeAll { sessions[$0] == nil }

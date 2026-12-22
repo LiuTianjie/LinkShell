@@ -1,5 +1,6 @@
 import { View, type ColorValue } from "react-native";
 import { Text } from "@/components/fixed-text";
+import { useLocale } from "@/lib/locale";
 import { branchLabel } from "@/lib/worktree";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
@@ -26,9 +27,12 @@ export function BranchTag({
   own?: boolean;
   color?: ColorValue;
 }) {
+  const { pick } = useLocale();
   return (
     <View
-      accessibilityLabel={own ? `独立的 worktree，分支 ${branch}` : `分支 ${branch}`}
+      accessibilityLabel={own
+        ? pick({ zh: `独立的 worktree，分支 ${branch}`, en: `Own worktree, branch ${branch}`, ja: `専用 worktree、ブランチ ${branch}` })
+        : pick({ zh: `分支 ${branch}`, en: `Branch ${branch}`, ja: `ブランチ ${branch}` })}
       style={[
         { flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 1 },
         // As tall as the line it sits on, so the row keeps its height.

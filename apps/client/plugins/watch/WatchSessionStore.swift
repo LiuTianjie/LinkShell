@@ -140,7 +140,7 @@ public final class WatchSessionStore: NSObject, ObservableObject {
     #if os(watchOS)
     let done = DispatchSemaphore(value: 0)
     Task { await task.value; done.signal() }
-    ProcessInfo.processInfo.performExpiringActivity(withReason: "关闭电脑连接") { expired in
+    ProcessInfo.processInfo.performExpiringActivity(withReason: watchText(zh: "关闭电脑连接", en: "Closing the computer connection", ja: "コンピュータとの接続を閉じています")) { expired in
       if expired { done.signal() } else { _ = done.wait(timeout: .now() + 6) }
     }
     #endif
@@ -266,6 +266,8 @@ public final class WatchSessionStore: NSObject, ObservableObject {
     if !force && lastGeneratedAt > 0 && decoded.generatedAt > 0 && decoded.generatedAt < lastGeneratedAt {
       return
     }
+    // The phone app's language: the watch's own words, and its face, follow it.
+    let languageChanged = WatchLanguage.remember(decoded.locale)
     // Nothing new to show: skip the stores, but let the face's age move on now and then.
     var unchanged = decoded
     unchanged.generatedAt = snapshot.generatedAt
@@ -326,7 +328,7 @@ public final class WatchSessionStore: NSObject, ObservableObject {
       loadingEarlierSessionId = nil
     }
     #if canImport(WidgetKit)
-    if structureChanged {
+    if structureChanged || languageChanged {
       WidgetCenter.shared.reloadAllTimelines()
     }
     #endif
@@ -391,7 +393,7 @@ public final class WatchSessionStore: NSObject, ObservableObject {
           "kind": "refresh",
           "computerKey": snapshot.computerKey,
         ],
-        optimisticMessage: "已同步最新状态",
+        optimisticMessage: watchText(zh: "已同步最新状态", en: "Up to date", ja: "最新の状態に同期しました"),
         silent: silent
       )
       return
@@ -410,13 +412,13 @@ public final class WatchSessionStore: NSObject, ObservableObject {
               self.applySnapshotJSON(json)
             }
             if !silent {
-              self.showNotice(ok: true, text: "已同步最新状态")
+              self.showNotice(ok: true, text: watchText(zh: "已同步最新状态", en: "Up to date", ja: "最新の状態に同期しました"))
             }
           }
         } errorHandler: { [weak self] _ in
           Task { @MainActor in
             if !silent {
-              self?.showNotice(ok: false, text: "请确认 iPhone 已打开 LinkShell")
+              self?.showNotice(ok: false, text: watchText(zh: "请确认 iPhone 已打开 LinkShell", en: "Make sure LinkShell is open on your iPhone", ja: "iPhone で LinkShell が開いているか確認してください"))
             }
           }
         }
@@ -428,13 +430,13 @@ public final class WatchSessionStore: NSObject, ObservableObject {
     Task { @MainActor in
       await pollSimulatorBridge()
       if !silent {
-        showNotice(ok: snapshot.online, text: snapshot.online ? "已同步最新状态" : "请在 iPhone 上打开 LinkShell")
+        showNotice(ok: snapshot.online, text: snapshot.online ? watchText(zh: "已同步最新状态", en: "Up to date", ja: "最新の状態に同期しました") : watchText(zh: "请在 iPhone 上打开 LinkShell", en: "Open LinkShell on your iPhone", ja: "iPhone で LinkShell を開いてください"))
       }
     }
     #else
     loadCachedSnapshot()
     if !silent {
-      showNotice(ok: snapshot.online, text: snapshot.online ? "已刷新缓存状态" : "请在 iPhone 上打开 LinkShell")
+      showNotice(ok: snapshot.online, text: snapshot.online ? watchText(zh: "已刷新缓存状态", en: "Showing saved status", ja: "保存済みの状態を表示しました") : watchText(zh: "请在 iPhone 上打开 LinkShell", en: "Open LinkShell on your iPhone", ja: "iPhone で LinkShell を開いてください"))
     }
     #endif
   }
@@ -465,7 +467,7 @@ public final class WatchSessionStore: NSObject, ObservableObject {
         "computerKey": snapshot.computerKey,
         "sessionId": sessionId,
       ],
-      optimisticMessage: "已加载更早消息",
+      optimisticMessage: watchText(zh: "已加载更早消息", en: "Earlier messages loaded", ja: "以前のメッセージを読み込みました"),
       silent: true
     )
     Task { @MainActor [weak self] in
@@ -490,7 +492,7 @@ public final class WatchSessionStore: NSObject, ObservableObject {
     if !trimmedPrompt.isEmpty {
       payload["prompt"] = trimmedPrompt
     }
-    sendCommand(payload, optimisticMessage: "正在启动 \(WatchAgent(id: agent).name) 会话…")
+    sendCommand(payload, optimisticMessage: watchText(zh: "正在启动 \(WatchAgent(id: agent).name) 会话…", en: "Starting a \(WatchAgent(id: agent).name) session…", ja: "\(WatchAgent(id: agent).name) のセッションを開始中…"))
   }
 
   public func createTerminal(cwd: String?, command: String?) {
@@ -507,7 +509,7 @@ public final class WatchSessionStore: NSObject, ObservableObject {
     if let command, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       payload["command"] = command.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    sendCommand(payload, optimisticMessage: "已新建终端")
+    sendCommand(payload, optimisticMessage: watchText(zh: "已新建终端", en: "Terminal opened", ja: "ターミナルを作成しました"))
   }
 
   public func openTerminal(terminalId: String) {
@@ -532,7 +534,7 @@ public final class WatchSessionStore: NSObject, ObservableObject {
     } else {
       WatchHaptics.click()
     }
-    let label = isInterrupt ? "已发送 Ctrl+C" : "已发送命令"
+    let label = isInterrupt ? watchText(zh: "已发送 Ctrl+C", en: "Sent Ctrl+C", ja: "Ctrl+C を送信しました") : watchText(zh: "已发送命令", en: "Command sent", ja: "コマンドを送信しました")
     sendCommand(
       [
         "id": "watch-term-in-\(UUID().uuidString)",
@@ -555,7 +557,7 @@ public final class WatchSessionStore: NSObject, ObservableObject {
         "computerKey": snapshot.computerKey,
         "terminalId": terminalId,
       ],
-      optimisticMessage: "已关闭终端"
+      optimisticMessage: watchText(zh: "已关闭终端", en: "Terminal closed", ja: "ターミナルを閉じました")
     )
   }
 
@@ -576,7 +578,7 @@ public final class WatchSessionStore: NSObject, ObservableObject {
         "kind": "action",
         "action": actionDict,
       ],
-      optimisticMessage: "已处理：\(action.label)"
+      optimisticMessage: watchText(zh: "已处理：\(action.label)", en: "Done: \(action.label)", ja: "処理しました：\(action.label)")
     )
   }
 
@@ -597,7 +599,7 @@ public final class WatchSessionStore: NSObject, ObservableObject {
         "text": trimmed,
         "now": now,
       ],
-      optimisticMessage: "已发送给 Agent"
+      optimisticMessage: watchText(zh: "已发送给 Agent", en: "Sent to Agent", ja: "Agent に送信しました")
     )
   }
 
@@ -613,7 +615,7 @@ public final class WatchSessionStore: NSObject, ObservableObject {
         "optionId": optionId,
         "value": value,
       ],
-      optimisticMessage: "已切换为 \(label)"
+      optimisticMessage: watchText(zh: "已切换为 \(label)", en: "Switched to \(label)", ja: "\(label) に切り替えました")
     )
   }
 
@@ -627,7 +629,7 @@ public final class WatchSessionStore: NSObject, ObservableObject {
         "computerKey": snapshot.computerKey,
         "sessionId": sessionId,
       ],
-      optimisticMessage: "已停止当前轮次"
+      optimisticMessage: watchText(zh: "已停止当前轮次", en: "Turn stopped", ja: "現在のターンを停止しました")
     )
   }
 
@@ -641,7 +643,7 @@ public final class WatchSessionStore: NSObject, ObservableObject {
         "computerKey": snapshot.computerKey,
         "sessionId": sessionId,
       ],
-      optimisticMessage: "已在腕表接管会话"
+      optimisticMessage: watchText(zh: "已在腕表接管会话", en: "Taken over on Watch", ja: "Watch でセッションを引き継ぎました")
     )
   }
 
@@ -655,21 +657,21 @@ public final class WatchSessionStore: NSObject, ObservableObject {
         "computerKey": snapshot.computerKey,
         "sessionId": sessionId,
       ],
-      optimisticMessage: "已交还电脑终端"
+      optimisticMessage: watchText(zh: "已交还电脑终端", en: "Handed back to the computer", ja: "コンピュータに操作を戻しました")
     )
   }
 
   public func selectComputer(computerKey: String) {
     guard !computerKey.isEmpty else { return }
     WatchHaptics.click()
-    let targetName = snapshot.computers.first { $0.key == computerKey }?.name ?? "电脑"
+    let targetName = snapshot.computers.first { $0.key == computerKey }?.name ?? watchText(zh: "电脑", en: "Computer", ja: "コンピュータ")
     sendCommand(
       [
         "id": "watch-select-\(UUID().uuidString)",
         "kind": "select-computer",
         "computerKey": computerKey,
       ],
-      optimisticMessage: "已切换到 \(targetName)"
+      optimisticMessage: watchText(zh: "已切换到 \(targetName)", en: "Switched to \(targetName)", ja: "\(targetName) に切り替えました")
     )
   }
 
@@ -687,7 +689,7 @@ public final class WatchSessionStore: NSObject, ObservableObject {
   private func sendCommand(_ payload: [String: Any], optimisticMessage: String, silent: Bool = false) {
     // Serialize user decisions, but allow read-only timeline refreshes while waiting.
     guard silent || pendingCommandId == nil else {
-      showNotice(ok: false, text: "上一项操作正在确认，请稍候")
+      showNotice(ok: false, text: watchText(zh: "上一项操作正在确认，请稍候", en: "Still confirming the last action", ja: "前の操作を確認中です。お待ちください"))
       return
     }
     guard let id = payload["id"] as? String,
@@ -702,8 +704,8 @@ public final class WatchSessionStore: NSObject, ObservableObject {
         guard !Task.isCancelled, let self else { return }
         // The RPC itself is still alive (until the host answers, it times out, or the tunnel
         // closes); letting a retry start now could make the host carry the command out twice.
-        if awaitsRPC { if self.pendingCommandId == id { self.showNotice(ok: false, text: "电脑尚未回应，正在等待结果") }; return }
-        self.finishCommand(id: id, ok: false, message: "尚未收到结果，请同步状态后再操作", silent: false)
+        if awaitsRPC { if self.pendingCommandId == id { self.showNotice(ok: false, text: watchText(zh: "电脑尚未回应，正在等待结果", en: "Waiting for the computer to reply", ja: "コンピュータの応答を待っています")) }; return }
+        self.finishCommand(id: id, ok: false, message: watchText(zh: "尚未收到结果，请同步状态后再操作", en: "No result yet. Sync before trying again", ja: "結果を受信していません。同期してから操作してください"), silent: false)
       }
     }
 
@@ -731,11 +733,11 @@ public final class WatchSessionStore: NSObject, ObservableObject {
             self.applySnapshotJSON(snapshotJSON)
           }
           self.finishCommand(id: id, ok: ok,
-            message: (reply["message"] as? String) ?? (ok ? optimisticMessage : "操作未生效"), silent: silent)
+            message: (reply["message"] as? String) ?? (ok ? optimisticMessage : watchText(zh: "操作未生效", en: "Didn't take effect", ja: "操作は反映されませんでした")), silent: silent)
         }
       } errorHandler: { [weak self] _ in
         Task { @MainActor in
-          self?.finishCommand(id: id, ok: false, message: "连接中断，请同步状态确认操作结果", silent: silent)
+          self?.finishCommand(id: id, ok: false, message: watchText(zh: "连接中断，请同步状态确认操作结果", en: "Disconnected. Sync to check the result", ja: "切断されました。同期して結果を確認してください"), silent: silent)
         }
       }
       return
@@ -757,15 +759,15 @@ public final class WatchSessionStore: NSObject, ObservableObject {
         if let snapJSON = obj["snapshotJSON"] as? String { self.applySnapshotJSON(snapJSON) }
         let ok = (obj["ok"] as? Bool) ?? false
         self.finishCommand(id: id, ok: ok,
-          message: (obj["message"] as? String) ?? (ok ? optimisticMessage : "操作未生效"), silent: silent)
+          message: (obj["message"] as? String) ?? (ok ? optimisticMessage : watchText(zh: "操作未生效", en: "Didn't take effect", ja: "操作は反映されませんでした")), silent: silent)
         await self.pollSimulatorBridge()
       } else {
-        self.finishCommand(id: id, ok: false, message: "模拟器桥接未连接，操作未发送", silent: silent)
+        self.finishCommand(id: id, ok: false, message: watchText(zh: "模拟器桥接未连接，操作未发送", en: "Simulator bridge not connected. Not sent", ja: "シミュレータのブリッジ未接続のため送信されませんでした"), silent: silent)
       }
     }
     #else
     // Decisions must not execute unexpectedly after the user has left the watch.
-    finishCommand(id: id, ok: false, message: "请在 iPhone 上打开 LinkShell 后重试", silent: silent)
+    finishCommand(id: id, ok: false, message: watchText(zh: "请在 iPhone 上打开 LinkShell 后重试", en: "Open LinkShell on your iPhone and retry", ja: "iPhone で LinkShell を開いてから再試行してください"), silent: silent)
     #endif
   }
 

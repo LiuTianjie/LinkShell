@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import type { PublicIdentity } from "@linkshell/wire";
+import { localText } from "./locale-text";
 
 export interface DiscoveredLanHost {
   name: string;
@@ -171,7 +172,7 @@ export function lanHostUrl(host: Pick<DiscoveredLanHost, "host" | "port">): stri
 }
 
 export function lanHostDisplayName(host: Pick<DiscoveredLanHost, "displayName" | "name" | "host">): string {
-  return host.displayName?.trim() || host.name?.trim() || host.host.trim() || "局域网电脑";
+  return host.displayName?.trim() || host.name?.trim() || host.host.trim() || localText({ zh: "局域网电脑", en: "LAN Computer", ja: "LAN コンピュータ" });
 }
 
 function lanHostDedupeKey(host: DiscoveredLanHost): string {

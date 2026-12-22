@@ -21,6 +21,7 @@
 // whatever it is allowed is asked for again. LINKSHELL_REQUIRE_SIGNED=1, which a release sets,
 // makes a missing identity fatal.
 
+import { codesignKeychainArgs, signingKeychain } from '../../../scripts/mac-release-credentials.mjs';
 import "./generate-agent-marks.mjs";
 import { buildMicDriver } from "./build-mic-driver.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -58,11 +59,11 @@ if (process.platform !== "darwin") fail("LinkShell.app is built on macOS");
 
 let identity = process.env.LINKSHELL_SIGN_IDENTITY;
 if (!identity) {
-  const identities = run("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"]);
+  const identities = run("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning", ...signingKeychain()]);
   identity = /"(Developer ID Application: [^"]+)"/.exec(identities)?.[1];
 }
 const adHoc = !identity || identity === AD_HOC;
-if (adHoc && process.env.LINKSHELL_REQUIRE_SIGNED === "1") fail("no Developer ID Application signing identity in the keychain, and LINKSHELL_REQUIRE_SIGNED=1");
+if (adHoc && (process.env.LINKSHELL_REQUIRE_SIGNED === "1" || process.env.LINKSHELL_SIGN_KEYCHAIN)) fail("no Developer ID Application signing identity in the keychain, and LINKSHELL_REQUIRE_SIGNED=1");
 
 const version = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
 
@@ -219,7 +220,7 @@ try {
   // identifier are what the system's permission is given to: the same ones every build.
   // An ad hoc signature names no team, and a hardened program loads only frameworks of its own
   // team (or Apple's): ad hoc, the app is left unhardened so that it can load its framework.
-  const sign = adHoc ? ["--force", "--sign", AD_HOC] : ["--force", "--options", "runtime", "--timestamp", "--sign", identity];
+  const sign = adHoc ? ["--force", "--sign", AD_HOC] : ["--force", "--options", "runtime", "--timestamp", "--sign", identity, ...codesignKeychainArgs()];
   if (adHoc) {
     console.log("[build-app] NO Developer ID Application identity to sign with: signing ad hoc.");
     console.log("[build-app] This app runs here, but is not the released LinkShell to the system: its permissions are its own, and asked for again. Not for release.");

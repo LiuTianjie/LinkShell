@@ -245,7 +245,12 @@ export function DirectoryPickerDialog({
                     name={entry.project ? "folder-open" : "folder"}
                     size="sm"
                   />
-                  <span style={{ fontWeight: entry.project ? 500 : 400 }}>{entry.name}</span>
+                  <span
+                    className="ls-dir-entry-name"
+                    data-project={entry.project ? "true" : undefined}
+                  >
+                    {entry.name}
+                  </span>
                   {remoteMatches && (
                     <span className="ls-dir-entry-path">
                       {entry.path}

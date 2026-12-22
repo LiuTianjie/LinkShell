@@ -1,6 +1,7 @@
 import { Pressable, View } from "react-native";
 import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
 import { Text } from "@/components/fixed-text";
+import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 import { Icon } from "./icon";
@@ -46,6 +47,7 @@ export function VoiceInputBar({
   onSendNow,
   onInjectPhrase,
 }: VoiceInputBarProps) {
+  const { pick } = useLocale();
   return (
     <Animated.View
       entering={FadeIn.duration(180)}
@@ -93,7 +95,7 @@ export function VoiceInputBar({
         <Pressable
           onPress={onCancel}
           accessibilityRole="button"
-          accessibilityLabel="取消语音输入"
+          accessibilityLabel={pick({ zh: "取消语音输入", en: "Cancel voice input", ja: "音声入力をキャンセル" })}
           hitSlop={6}
           style={({ pressed }) => ({
             width: 38,
@@ -120,20 +122,25 @@ export function VoiceInputBar({
             backgroundColor: canceling ? colors.dangerSoft : colors.accentSoft,
           }}
         >
-          <StatusDot color={canceling ? colors.danger : colors.accent} />
-          <Text style={[type.caption, { fontWeight: "600", color: canceling ? colors.danger : colors.accent, fontVariant: ["tabular-nums"], minWidth: 32 }]}>
-            {formatDuration(elapsedSeconds)}
-          </Text>
+          {/* A hint takes the dot and timer's room: beside them it got ~28pt at 320pt and wrapped inside the 38pt capsule. */}
+          {processing || canceling ? null : (
+            <>
+              <StatusDot color={colors.accent} />
+              <Text style={[type.caption, { fontWeight: "600", color: colors.accent, fontVariant: ["tabular-nums"], minWidth: 32 }]}>
+                {formatDuration(elapsedSeconds)}
+              </Text>
+            </>
+          )}
 
           {processing ? (
-            <Text accessibilityLiveRegion="polite" style={[type.caption, { flex: 1, color: colors.secondaryLabel, textAlign: "center" }]}>正在处理语音…</Text>
+            <Text accessibilityLiveRegion="polite" numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75} style={[type.caption, { flex: 1, color: colors.secondaryLabel, textAlign: "center" }]}>{pick({ zh: "正在处理语音…", en: "Processing…", ja: "音声を処理中…" })}</Text>
           ) : canceling ? (
-            <Text numberOfLines={1} style={[type.caption, { flex: 1, color: colors.danger, fontWeight: "600", textAlign: "center" }]}>
-              松开手指取消录音
+            <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75} style={[type.caption, { flex: 1, color: colors.danger, fontWeight: "600", textAlign: "center" }]}>
+              {pick({ zh: "松开手指取消录音", en: "Release to cancel", ja: "指を離すとキャンセル" })}
             </Text>
           ) : (
             <View
-              accessibilityLabel="正在聆听语音波形"
+              accessibilityLabel={pick({ zh: "正在聆听语音波形", en: "Listening", ja: "音声を聞き取り中" })}
               style={{
                 flex: 1,
                 flexDirection: "row",
@@ -166,7 +173,7 @@ export function VoiceInputBar({
           onPress={onFinish}
           disabled={processing}
           accessibilityRole="button"
-          accessibilityLabel="完成语音转写"
+          accessibilityLabel={pick({ zh: "完成语音转写", en: "Finish dictation", ja: "音声入力を完了" })}
           hitSlop={6}
           style={({ pressed }) => ({
             minHeight: 38,
@@ -178,7 +185,7 @@ export function VoiceInputBar({
             justifyContent: "center",
           })}
         >
-          <Text style={[type.footnote, { color: colors.label, fontWeight: "600" }]}>完成</Text>
+          <Text style={[type.footnote, { color: colors.label, fontWeight: "600" }]}>{pick({ zh: "完成", en: "Done", ja: "完了" })}</Text>
         </Pressable>
 
         {onSendNow ? (
@@ -186,7 +193,7 @@ export function VoiceInputBar({
             onPress={onSendNow}
             disabled={!hasText || processing}
             accessibilityRole="button"
-            accessibilityLabel="结束录音并发送"
+            accessibilityLabel={pick({ zh: "结束录音并发送", en: "Stop and send", ja: "録音を終えて送信" })}
             hitSlop={6}
             style={({ pressed }) => ({
               width: 38,

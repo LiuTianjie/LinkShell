@@ -8,21 +8,23 @@ final class FusionStatusItem: NSObject {
   private let stateLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
   private let localName: String
   private let onEnd: () -> Void
+  private let language = NativeLanguage.preferred()
 
   init(localName: String, onEnd: @escaping () -> Void) {
     self.localName = localName
     self.onEnd = onEnd
     super.init()
     if let button = item.button {
-      button.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "LinkShell 融合模式")
+      let name = language.pick(zh: "LinkShell 融合模式", en: "LinkShell Fusion Mode", ja: "LinkShell 融合モード")
+      button.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: name)
       button.image?.isTemplate = true
-      button.toolTip = "LinkShell 融合模式"
+      button.toolTip = name
     }
     let menu = NSMenu()
     stateLine.isEnabled = false
     menu.addItem(stateLine)
     menu.addItem(.separator())
-    let end = NSMenuItem(title: "结束融合", action: #selector(endFusion), keyEquivalent: "")
+    let end = NSMenuItem(title: language.pick(zh: "结束融合", en: "Stop Fusion Mode", ja: "融合モードを終了"), action: #selector(endFusion), keyEquivalent: "")
     end.target = self
     menu.addItem(end)
     item.menu = menu
@@ -31,7 +33,30 @@ final class FusionStatusItem: NSObject {
 
   /// nil: the normal line, "融合中：<local computer>".
   func update(state: String?) {
-    stateLine.title = state ?? "融合中：\(localName.isEmpty ? "另一台电脑" : localName) 正在使用这台 Mac 的应用"
+    stateLine.title = state ?? Self.inUse(by: localName, language: language)
+  }
+
+  /// The line while the local computer is gone and may come back.
+  func showWaiting() {
+    stateLine.title = Self.waiting(for: localName, language: language)
+  }
+
+  static func inUse(by localName: String, language: NativeLanguage) -> String {
+    let who = localName.isEmpty ? language.pick(zh: "另一台电脑", en: "Another computer", ja: "別のコンピュータ") : localName
+    return language.pick(
+      zh: "融合中：\(who) 正在使用这台 Mac 的应用",
+      en: "Fusion Mode: \(who) is using this Mac’s apps",
+      ja: "融合モード中：\(who) がこの Mac のアプリを使用しています"
+    )
+  }
+
+  static func waiting(for localName: String, language: NativeLanguage) -> String {
+    let who = localName.isEmpty ? language.pick(zh: "本地电脑", en: "the local computer", ja: "ローカルのコンピュータ") : localName
+    return language.pick(
+      zh: "正在等待 \(who) 重新连接…",
+      en: "Waiting for \(who) to reconnect…",
+      ja: "\(who) の再接続を待っています…"
+    )
   }
 
   func remove() {

@@ -120,6 +120,10 @@ class LinkLayoutModule : Module() {
       val context = appContext.reactContext ?: return@OnNewIntent
       NotificationActionQueue.extractFromIntent(context, intent)
     }
+    // The app's language for the words written here without JavaScript; null follows the system.
+    AsyncFunction("setAppLanguage") { locale: String? ->
+      AppLanguage.store(appContext.reactContext ?: throw Exceptions.ReactContextLost(), locale)
+    }
     AsyncFunction("startSpeech") { localeId: String? ->
       val input = speech ?: SpeechInput(appContext.reactContext ?: throw Exceptions.ReactContextLost()) { event, body -> sendEvent(event, body) }.also { speech = it }
       input.start(localeId)

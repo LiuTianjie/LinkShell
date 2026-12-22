@@ -1,5 +1,6 @@
 import { useEffect, useId, useState, type ReactElement } from "react";
 import { useStore } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 import { LOCALE_LABELS, type LocalePreference } from "@linkshell/client-core";
 import {
   DESKTOP_APPEARANCE_EVENT,
@@ -138,7 +139,7 @@ function BrowserPreferencesDialog({
         <DialogTitle id={titleId}>{t("desktop.shell.browserPreferences")}</DialogTitle>
       </DialogHeader>
 
-      <div className="ls-system-stack" style={{ padding: "0 20px 20px" }}>
+      <div className="ls-system-stack ls-system-stack--dialog">
         <div className="ls-system-card">
           <div className="ls-system-row">
             <div className="ls-system-row__copy">
@@ -281,14 +282,28 @@ export function SystemHostModal(): ReactElement {
   const { ts, tm, pageTitle, computer } = useSystemI18n();
   const { open, page } = useRouter((s) => s.systemModal);
   const localComputer = useStore(engine.state, (s) => s.localComputer);
-  const state = useManagement();
+  // The frame reads a handful of fields; the pages select their own. Subscribing to the whole
+  // store re-rendered the modal (and every page under it) for each log chunk and refresh.
+  const state = useManagement(
+    useShallow((s) => ({
+      snapshot: s.snapshot,
+      starting: s.starting,
+      problem: s.problem,
+      about: s.about,
+      busy: s.busy,
+      busyNotice: s.busyNotice,
+      signingIn: s.signingIn,
+      logPath: s.logPath,
+    })),
+  );
+  const healthy = useManagement(isHealthy);
+  const newVersion = useManagement(hasNewVersion);
   const browserOnly =
     !hasDesktopSidecar() &&
     !localComputer &&
     !state.snapshot &&
     !state.starting &&
     !state.problem;
-  const healthy = isHealthy(state);
   // A hung Host (pid alive, socket silent) is recovered by restarting it; starting would only
   // spawn a second daemon beside it.
   const hostStarting = state.snapshot?.status === "starting";
@@ -298,7 +313,6 @@ export function SystemHostModal(): ReactElement {
     hostStarting;
   const stopped = state.snapshot?.status === "stopped";
   const isServiceMode = state.snapshot?.hostMode === "service";
-  const newVersion = hasNewVersion(state);
   const titleId = useId();
   const descId = useId();
 
@@ -458,6 +472,11 @@ export function SystemHostModal(): ReactElement {
     return <BrowserPreferencesDialog open={open} onClose={closeModal} />;
   }
 
+  // The rail is 150px wide: the run mode at the end of this line is the first thing cut off.
+  const machineStatusLine = `${ts("modal.serviceStatus", { status: serviceStatusText })}${
+    isServiceMode ? ` · ${ts("settings.hostModeServiceBadge")}` : ""
+  }`;
+
   return (
     <>
       <Dialog
@@ -498,10 +517,7 @@ export function SystemHostModal(): ReactElement {
               />
               <div className="ls-system-machine-copy">
                 <strong title={machineName}>{machineName}</strong>
-                <span>
-                  {ts("modal.serviceStatus", { status: serviceStatusText })}
-                  {isServiceMode ? ` · ${ts("settings.hostModeServiceBadge")}` : ""}
-                </span>
+                <span title={machineStatusLine}>{machineStatusLine}</span>
               </div>
             </div>
 

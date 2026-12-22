@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Run pnpm build first. This produces a self-contained Developer ID signed app and a compact DMG used for installation and Sparkle updates.
+import { codesignKeychainArgs, signingKeychain, notaryAuth } from '../../../scripts/mac-release-credentials.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -20,7 +21,8 @@ const feedURL = config.feedURL.replace('{arch}', arch);
 const out = resolve(option('--out', join(root, 'artifacts/mac', arch)));
 const run = (command, args, extra = {}) => execFileSync(command, args, { stdio: 'inherit', ...extra });
 const capture = (command, args) => execFileSync(command, args, { encoding: 'utf8' }).trim();
-const identity = process.env.LINKSHELL_SIGN_IDENTITY || /"(Developer ID Application: [^"]+)"/.exec(capture('security', ['find-identity', '-v', '-p', 'codesigning']))?.[1];
+const notary = notaryAuth();
+const identity = process.env.LINKSHELL_SIGN_IDENTITY || /"(Developer ID Application: [^"]+)"/.exec(capture('security', ['find-identity', '-v', '-p', 'codesigning', ...signingKeychain()]))?.[1];
 if (!identity) throw new Error('A Developer ID Application certificate is required');
 // Packaging copies the locally built workspace packages, not npm's prepacked gateway.
 if (!existsSync(join(root, 'packages/gateway/web-client/index.html'))) {
@@ -111,7 +113,7 @@ try {
   try { capture('/usr/libexec/PlistBuddy', ['-c', 'Delete :NSBonjourServices', plist]); } catch {}
   run('/usr/libexec/PlistBuddy', ['-c', 'Add :NSBonjourServices array', plist]);
   run('/usr/libexec/PlistBuddy', ['-c', 'Add :NSBonjourServices:0 string _linkshell._tcp', plist]);
-  const sign = (file, entitlements) => run('/usr/bin/codesign', ['--force', '--sign', identity, '--timestamp', '--options', 'runtime', ...(entitlements ? ['--entitlements', entitlements] : []), file]);
+  const sign = (file, entitlements) => run('/usr/bin/codesign', ['--force', '--sign', identity, ...codesignKeychainArgs(), '--timestamp', '--options', 'runtime', ...(entitlements ? ['--entitlements', entitlements] : []), file]);
   walk(runtime, (file, stat) => {
     if (stat.isSymbolicLink()) {
       const target = realpathSync(file);
@@ -125,7 +127,7 @@ try {
   });
   const sparkle = join(app, 'Contents/Frameworks/Sparkle.framework');
   for (const relative of ['Versions/B/XPCServices/Downloader.xpc', 'Versions/B/XPCServices/Installer.xpc', 'Versions/B/Updater.app', 'Versions/B/Autoupdate']) {
-    run('/usr/bin/codesign', ['--force', '--sign', identity, '--timestamp', '--options', 'runtime', '--preserve-metadata=entitlements', join(sparkle, relative)]);
+    run('/usr/bin/codesign', ['--force', '--sign', identity, ...codesignKeychainArgs(), '--timestamp', '--options', 'runtime', '--preserve-metadata=entitlements', join(sparkle, relative)]);
   }
   sign(sparkle); sign(join(app, 'Contents/Frameworks/WebRTC.framework'));
   sign(node, join(mac, 'config/node-entitlements.plist'));
@@ -160,10 +162,9 @@ try {
     });
     run('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--all-architectures', '--verbose=2', app]);
   }
-  const profile = process.env.LINKSHELL_NOTARY_PROFILE;
   const zip = join(scratch, `LinkShell-${version}-${arch}-notarize.zip`);
   const zipApp = () => { rmSync(zip, { force: true }); run('/usr/bin/ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', app, zip]); };
-  if (profile) { zipApp(); run('xcrun', ['notarytool', 'submit', zip, '--keychain-profile', profile, '--wait']); run('xcrun', ['stapler', 'staple', app]); }
+  if (notary) { zipApp(); run('xcrun', ['notarytool', 'submit', zip, ...notary, '--wait']); run('xcrun', ['stapler', 'staple', app]); }
   const volume = join(scratch, 'volume'); mkdirSync(volume);
   run('/usr/bin/ditto', [app, join(volume, 'LinkShell.app')]);
   run('/bin/ln', ['-s', '/Applications', join(volume, 'Applications')]);
@@ -173,7 +174,7 @@ try {
   run('/usr/bin/hdiutil', ['create', '-volname', 'LinkShell', '-srcfolder', volume, '-ov', '-format', 'UDZO', intermediate]);
   // Conversion drops the unused compressed extents left by srcfolder creation.
   run('/usr/bin/hdiutil', ['convert', intermediate, '-format', 'ULMO', '-o', dmg]); sign(dmg);
-  if (profile) { run('xcrun', ['notarytool', 'submit', dmg, '--keychain-profile', profile, '--wait']); run('xcrun', ['stapler', 'staple', dmg]); }
-  writeFileSync(join(out, 'release.json'), JSON.stringify({ version, build, cliVersion, nodeVersion: config.nodeVersion, architecture: arch, feedURL, notarized: !!profile, artifacts: [dmg].map((file) => ({ name: file.split('/').at(-1), sha256: sha256(file) })) }, null, 2));
-  console.log(`Standalone artifacts: ${out}${profile ? '' : ' (signed, NOT notarized)'}`);
+  if (notary) { run('xcrun', ['notarytool', 'submit', dmg, ...notary, '--wait']); run('xcrun', ['stapler', 'staple', dmg]); }
+  writeFileSync(join(out, 'release.json'), JSON.stringify({ version, build, cliVersion, nodeVersion: config.nodeVersion, architecture: arch, feedURL, notarized: !!notary, artifacts: [dmg].map((file) => ({ name: file.split('/').at(-1), sha256: sha256(file) })) }, null, 2));
+  console.log(`Standalone artifacts: ${out}${notary ? '' : ' (signed, NOT notarized)'}`);
 } finally { rmSync(scratch, { recursive: true, force: true }); }

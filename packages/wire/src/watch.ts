@@ -18,6 +18,7 @@ import {
   type LiveActivityAction,
 } from "./live-activity.js";
 import type { PendingPermissionSummary, SessionSummary, TerminalInfo } from "./model.js";
+import { pickText, textLocaleSchema, WIRE_TEXT, type LocalizedText, type TextLocale } from "./text.js";
 
 export const watchComputerSchema = z.object({
   key: z.string().min(1).max(512),
@@ -77,6 +78,11 @@ export const watchTimelineItemSchema = z.object({
     "error",
   ]),
   title: z.string().max(120).optional(),
+  /**
+   * Who wrote it, for rows whose kind doesn't say (an `image` row is the user's or the agent's).
+   * Watch builds that predate it tell by the title starting with 你, which only Chinese titles do.
+   */
+  role: z.enum(["user", "agent"]).optional(),
   // The session the watch has open carries several KB per item (see watchSnapshotContent).
   text: z.string().max(8000),
   detail: z.string().max(4000).optional(),
@@ -169,6 +175,8 @@ export const watchSnapshotSchema = z.object({
   computers: z.array(watchComputerSchema).max(12),
   sessions: z.array(watchSessionSchema).max(12),
   terminals: z.array(watchTerminalSchema).max(8),
+  /** The language the phone app is set to; the watch draws its own text in it too. Older phones send none. */
+  locale: textLocaleSchema.optional().catch(undefined),
 });
 export type WatchSnapshot = z.infer<typeof watchSnapshotSchema>;
 
@@ -291,12 +299,35 @@ export interface WatchQuickPrompt {
   prompt: string;
 }
 
-export const DEFAULT_WATCH_QUICK_PROMPTS: readonly WatchQuickPrompt[] = [
-  { id: "continue", label: "继续推进", icon: "play.fill", prompt: "请继续推进当前任务。" },
-  { id: "test", label: "运行测试", icon: "checkmark.shield.fill", prompt: "请运行相关测试并汇报结果。" },
-  { id: "summary", label: "总结进展", icon: "text.alignleft", prompt: "请简明总结目前的进展与下一步计划。" },
-  { id: "fix", label: "排查修复", icon: "wrench.and.screwdriver.fill", prompt: "请分析当前报错原因并直接修复验证。" },
+const QUICK_PROMPTS: ReadonlyArray<{ id: string; icon: string; label: LocalizedText; prompt: LocalizedText }> = [
+  {
+    id: "continue", icon: "play.fill",
+    label: { zh: "继续推进", en: "Continue", ja: "続行" },
+    prompt: { zh: "请继续推进当前任务。", en: "Please continue with the current task.", ja: "現在のタスクを続けてください。" },
+  },
+  {
+    id: "test", icon: "checkmark.shield.fill",
+    label: { zh: "运行测试", en: "Run tests", ja: "テスト実行" },
+    prompt: { zh: "请运行相关测试并汇报结果。", en: "Please run the relevant tests and report the results.", ja: "関連するテストを実行して結果を報告してください。" },
+  },
+  {
+    id: "summary", icon: "text.alignleft",
+    label: { zh: "总结进展", en: "Summarize", ja: "進捗まとめ" },
+    prompt: { zh: "请简明总结目前的进展与下一步计划。", en: "Please briefly summarize the progress so far and the next steps.", ja: "これまでの進捗と次の計画を簡潔にまとめてください。" },
+  },
+  {
+    id: "fix", icon: "wrench.and.screwdriver.fill",
+    label: { zh: "排查修复", en: "Fix errors", ja: "エラー修正" },
+    prompt: { zh: "请分析当前报错原因并直接修复验证。", en: "Please find the cause of the current error, fix it, and verify the fix.", ja: "現在のエラーの原因を調べ、修正して確認してください。" },
+  },
 ];
+
+/** The quick prompts in one language: what the button says and what is sent to the agent. */
+export function watchQuickPrompts(locale?: TextLocale): WatchQuickPrompt[] {
+  return QUICK_PROMPTS.map(({ id, icon, label, prompt }) => ({ id, icon, label: pickText(locale, label), prompt: pickText(locale, prompt) }));
+}
+
+export const DEFAULT_WATCH_QUICK_PROMPTS: readonly WatchQuickPrompt[] = watchQuickPrompts("zh");
 
 function cut(value: string | undefined, max: number): string {
   return [...(value ?? "")].slice(0, max).join("");
@@ -375,7 +406,7 @@ export function watchPlainText(text: string): string {
  * Like cutWatchBytes, but keeps the end too: a long answer's conclusion is at the bottom.
  * Three quarters of the budget go to the beginning, the rest to the end.
  */
-export function cutWatchBytesMiddle(value: string | undefined, maxBytes: number): string {
+export function cutWatchBytesMiddle(value: string | undefined, maxBytes: number, locale?: TextLocale): string {
   const text = value ?? "";
   if (text.length * 4 <= maxBytes || utf8Length(text) <= maxBytes) return text;
   const chars = [...text];
@@ -390,7 +421,7 @@ export function cutWatchBytesMiddle(value: string | undefined, maxBytes: number)
     }
     return count;
   };
-  const marker = (omitted: number) => `\n…（中间略去 ${omitted} 字）…\n`;
+  const marker = (omitted: number) => `\n…${pickText(locale, WIRE_TEXT.omitted(omitted))}…\n`;
   const room = maxBytes - utf8Length(marker(chars.length));
   if (room < 200) return cutWatchBytes(text, maxBytes);
   const headCount = take(0, 1, Math.floor(room * 0.75));
@@ -419,7 +450,7 @@ function extractCommandPreview(session: SessionSummary): string | undefined {
   return undefined;
 }
 
-function extractPromptTitle(session: SessionSummary): string | undefined {
+function extractPromptTitle(session: SessionSummary, locale?: TextLocale): string | undefined {
   if (!needsAttention(session)) return undefined;
   const questionText = session.permission?.questions?.[0]?.text?.trim();
   if (questionText) return cut(questionText, 180);
@@ -427,16 +458,16 @@ function extractPromptTitle(session: SessionSummary): string | undefined {
   if (permTitle) return cut(permTitle, 180);
   const asyncTitle = session.asyncQuestions?.[0]?.title?.trim();
   if (asyncTitle) return cut(asyncTitle, 180);
-  return needsUserInput(session) ? "Agent 正在等待你的回答" : "需要你的权限确认";
+  return pickText(locale, needsUserInput(session) ? WIRE_TEXT.waitingForAnswer : WIRE_TEXT.needsPermission);
 }
 
-function fallbackTimelineItems(session: SessionSummary, commandPreview?: string, preview?: string): WatchTimelineItem[] {
+function fallbackTimelineItems(session: SessionSummary, commandPreview?: string, preview?: string, locale?: TextLocale): WatchTimelineItem[] {
   const items: WatchTimelineItem[] = [];
   if (session.title?.trim()) {
     items.push({
       id: `${session.id}:title`,
       kind: "user",
-      title: "任务",
+      title: pickText(locale, WIRE_TEXT.itemTask),
       text: cut(session.title.trim(), 240),
       status: "completed",
     });
@@ -445,7 +476,7 @@ function fallbackTimelineItems(session: SessionSummary, commandPreview?: string,
     items.push({
       id: `${session.id}:cmd`,
       kind: "tool",
-      title: session.permission ? "等待权限确认" : "执行命令",
+      title: pickText(locale, session.permission ? WIRE_TEXT.itemWaitingPermission : WIRE_TEXT.itemRunCommand),
       text: cut(commandPreview, 200),
       status: session.permission ? "waiting" : session.state === "running" ? "running" : "completed",
     });
@@ -454,7 +485,7 @@ function fallbackTimelineItems(session: SessionSummary, commandPreview?: string,
     items.push({
       id: `${session.id}:preview`,
       kind: session.state === "error" ? "error" : "assistant",
-      title: session.state === "error" ? "报错信息" : "最新回复",
+      title: pickText(locale, session.state === "error" ? WIRE_TEXT.itemError : WIRE_TEXT.itemLatestReply),
       text: cut(preview, 360),
       status: session.state === "error" ? "failed" : session.state === "running" ? "running" : "completed",
     });
@@ -494,9 +525,11 @@ export function buildWatchSession(
     configOptions?: WatchConfigOption[];
     /** The session the watch has open: its whole recent conversation, not a glance. */
     focused?: boolean;
+    locale?: TextLocale;
   } = {},
 ): WatchSession {
-  const task = liveActivitySessionTask(session, online);
+  const locale = options.locale;
+  const task = liveActivitySessionTask(session, online, locale);
   const phase: AttentionPhase = task.phase;
   const handoff =
     session.driver === "desktop"
@@ -507,11 +540,11 @@ export function buildWatchSession(
   const canSend = online && options.tier !== "terminal" && session.driver !== "desktop";
   const canCancel = online && (session.state === "running" || session.state === "waiting" || session.state === "unknown");
   const { actions, hasMoreActions } = online && session.driver !== "desktop"
-    ? liveActivityActions(session, computerKey)
+    ? liveActivityActions(session, computerKey, locale)
     : { actions: [], hasMoreActions: online && needsAttention(session) };
   const preview = session.preview ? cut(plainPreview(session.preview), 200) : undefined;
   const commandPreview = extractCommandPreview(session);
-  const promptTitle = extractPromptTitle(session);
+  const promptTitle = extractPromptTitle(session, locale);
   const branch = session.worktree?.branch ? cut(session.worktree.branch.replace(/^refs\/heads\//, ""), 64) : undefined;
   const configOptions = options.configOptions?.slice(0, 6);
   const modelOpt = configOptions?.find((c) => c.category === "model" || c.id === "model");
@@ -536,7 +569,7 @@ export function buildWatchSession(
   const maxItems = options.focused
     ? Math.max(WATCH_FOCUSED_ITEMS, Math.min(options.maxItems ?? 0, WATCH_MAX_ITEMS))
     : Math.max(4, Math.min(options.maxItems ?? 14, 56));
-  const rawItems = options.items?.length ? options.items : fallbackTimelineItems(session, commandPreview, preview);
+  const rawItems = options.items?.length ? options.items : fallbackTimelineItems(session, commandPreview, preview, locale);
   const items =
     maxItems > 14
       ? rawItems.slice(-maxItems)
@@ -545,10 +578,10 @@ export function buildWatchSession(
 
   return {
     id: session.id,
-    title: cut(sessionTitle(session), 96),
+    title: cut(sessionTitle(session, locale), 96),
     subtitle: cut(
       session.driver === "desktop" && needsAttention(session)
-        ? "在电脑终端等待确认 · 可接管后在腕表处理"
+        ? pickText(locale, WIRE_TEXT.waitingOnComputer)
         : task.subtitle,
       200,
     ),
@@ -584,12 +617,13 @@ export function buildWatchTerminal(
   online: boolean,
   computerKey = "",
   outputPreview?: string,
+  locale?: TextLocale,
 ): WatchTerminal {
-  const state = terminalState(terminal);
+  const state = terminalState(terminal, locale);
   const phase = !online ? "stale" : state.failed ? "failed" : state.busy ? "running" : "completed";
   return {
     id: terminal.id,
-    title: cut(state.title || "终端", 96),
+    title: cut(state.title || pickText(locale, WIRE_TEXT.terminal), 96),
     subtitle: cut(state.detail || baseName(terminal.cwd), 120),
     project: cut(baseName(terminal.cwd), 64),
     cwd: cut(terminal.cwd, 200),
@@ -619,7 +653,27 @@ export interface BuildWatchSnapshotOptions {
   agentTiers?: Record<string, string>;
   /** The session the watch has open; it stays in the snapshot even outside the top ten. */
   focusedSessionId?: string;
+  /** The phone app's language; Chinese when absent. */
+  locale?: TextLocale;
   now?: number;
+}
+
+/** The snapshot's one-line summary; `WatchSnapshotBuilder.swift` says the same in the same three languages. */
+export function watchStatusLabel(
+  counts: { online: boolean; waitingCount: number; failedCount: number; runningCount: number; hasSessions: boolean },
+  locale?: TextLocale,
+): string {
+  return pickText(locale, !counts.online
+    ? WIRE_TEXT.statusDisconnected
+    : counts.waitingCount > 0
+      ? WIRE_TEXT.statusWaiting(counts.waitingCount)
+      : counts.failedCount > 0
+        ? WIRE_TEXT.statusFailed(counts.failedCount)
+        : counts.runningCount > 0
+          ? WIRE_TEXT.statusRunning(counts.runningCount)
+          : counts.hasSessions
+            ? WIRE_TEXT.statusAllDone
+            : WIRE_TEXT.statusNoTasks);
 }
 
 /** Failed, then busy, then most recently active: the order the watch lists terminals in. */
@@ -695,17 +749,9 @@ export function buildWatchSnapshot(
     ? options.focusedSessionId
     : undefined;
 
-  const statusLabel = !online
-    ? "连接中断 · 正在重连"
-    : waitingCount > 0
-      ? `${waitingCount} 项等待你的确认`
-      : failedCount > 0
-        ? `${failedCount} 项执行出错`
-        : runningCount > 0
-          ? `${runningCount} 项任务正在运行`
-          : liveSessions.length > 0
-            ? "全部任务已就绪"
-            : "暂无活跃任务";
+  const locale = options.locale;
+  const statusLabel = watchStatusLabel({ online, waitingCount, failedCount, runningCount, hasSessions: liveSessions.length > 0 }, locale);
+  const computerFallback = pickText(locale, WIRE_TEXT.computer);
 
   const watchComputers: WatchComputer[] = options.computers?.length
     ? options.computers.slice(0, 12).map((c) => ({
@@ -716,7 +762,7 @@ export function buildWatchSnapshot(
         ...(c.platform ? { platform: c.platform } : {}),
       }))
     : computerKey
-      ? [{ key: cut(computerKey, 512), name: cut(computerName || "电脑", 64), online, selected: true }]
+      ? [{ key: cut(computerKey, 512), name: cut(computerName || computerFallback, 64), online, selected: true }]
       : [];
 
   const seenPaths = new Set<string>();
@@ -744,7 +790,7 @@ export function buildWatchSnapshot(
     version: 1,
     generatedAt: now,
     computerKey: cut(computerKey, 512),
-    computerName: cut(computerName || "电脑", 64),
+    computerName: cut(computerName || computerFallback, 64),
     online,
     ...(focusedId ? { focusedSessionId: focusedId } : {}),
     statusLabel: cut(statusLabel, 80),
@@ -768,11 +814,13 @@ export function buildWatchSnapshot(
         mode: modes[session.id],
         configOptions: configs[session.id],
         focused: session.id === focusedId,
+        locale,
       });
     }),
     terminals: sortedTerminals.slice(0, WATCH_TERMINAL_LIMIT).map((terminal) =>
-      buildWatchTerminal(terminal, online, computerKey, terminalOutputs[terminal.id]),
+      buildWatchTerminal(terminal, online, computerKey, terminalOutputs[terminal.id], locale),
     ),
+    ...(locale ? { locale } : {}),
   };
 
   return watchSnapshotContent(snapshot);
@@ -792,7 +840,7 @@ function jsonBytes(value: unknown): number {
   return utf8Length(JSON.stringify(value));
 }
 
-function boundItem(item: WatchTimelineItem, focused: boolean): WatchTimelineItem {
+function boundItem(item: WatchTimelineItem, focused: boolean, locale?: TextLocale): WatchTimelineItem {
   const { imageBase64, imageMimeType, ...rest } = item;
   // A cut base64 string is a broken picture, so an oversized one is left out whole.
   const image = imageBase64 && imageBase64.length <= IMAGE_MAX ? imageBase64 : undefined;
@@ -800,7 +848,7 @@ function boundItem(item: WatchTimelineItem, focused: boolean): WatchTimelineItem
     ...rest,
     id: cut(item.id, 120),
     ...(item.title ? { title: cut(item.title, 80) } : {}),
-    text: focused ? cutWatchBytesMiddle(item.text, FOCUSED_TEXT_BYTES) : cutWatchBytes(item.text, ITEM_TEXT_BYTES),
+    text: focused ? cutWatchBytesMiddle(item.text, FOCUSED_TEXT_BYTES, locale) : cutWatchBytes(item.text, ITEM_TEXT_BYTES),
     ...(item.detail ? { detail: cutWatchBytes(item.detail, focused ? FOCUSED_DETAIL_BYTES : ITEM_DETAIL_BYTES) } : {}),
     ...(item.filePath ? { filePath: cut(item.filePath, 160) } : {}),
     ...(item.subagentType ? { subagentType: cut(item.subagentType, 48) } : {}),
@@ -909,7 +957,7 @@ export function watchSnapshotContent(snapshot: WatchSnapshot, limit = WATCH_SNAP
           : 14;
       const validItems = (
         itemCap > 14 ? rawValidItems.slice(-itemCap) : sliceTimelinePreservingUsers(rawValidItems, itemCap)
-      ).map((item) => boundItem(item, focused));
+      ).map((item) => boundItem(item, focused, snapshot.locale));
       const validConfigs = (s.configOptions ?? []).slice(0, 4).map((opt) => ({
         ...opt,
         id: cut(opt.id, 48),

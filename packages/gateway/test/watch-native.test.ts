@@ -71,7 +71,7 @@ it.skipIf(process.platform !== "darwin")("native Swift pairs over HTTPS polling 
   }
 }`);
     const swift = resolve(import.meta.dirname, "../../../apps/client/plugins/watch");
-    await promisify(execFile)("xcrun", ["swiftc", "-parse-as-library", join(swift, "WatchCrypto.swift"), join(swift, "WatchRelay.swift"), source, "-o", binary]);
+    await promisify(execFile)("xcrun", ["swiftc", "-parse-as-library", join(swift, "WatchLanguage.swift"), join(swift, "WatchCrypto.swift"), join(swift, "WatchRelay.swift"), source, "-o", binary]);
     const { stdout } = await promisify(execFile)(binary, [`http://127.0.0.1:${gateway.port}`, code], { timeout: 25_000 });
     expect(stdout).toContain("native encrypted pairing RPC passed");
     expect(proofVerified).toBe(true); expect(calls).toBe(1);

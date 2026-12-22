@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { act } from "react";
+import { Profiler, act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { createStore } from "zustand/vanilla";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -52,6 +52,19 @@ import {
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
+
+// A message whose text holds this marker makes its Markdown renderer throw, standing in for any
+// malformed row; everything else renders through the real component.
+const THROWING_MARKDOWN = "__render_fault__";
+vi.mock("../src/features/session/MarkdownView", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/features/session/MarkdownView")>();
+  const Real = actual.MarkdownView;
+  function MarkdownViewMaybeThrowing(props: Parameters<typeof Real>[0]) {
+    if (props.text.includes(THROWING_MARKDOWN)) throw new Error("row render fault");
+    return <Real {...props} />;
+  }
+  return { ...actual, MarkdownView: MarkdownViewMaybeThrowing };
+});
 
 function createMockConnection(overrides?: {
   state?: Partial<ClientState>;
@@ -398,6 +411,31 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
 
     expect(container.querySelector(".ls-new-session")).not.toBeNull();
     expect(container.querySelector(".ls-session-workspace")).not.toBeNull();
+  });
+
+  it("does not re-render the new-session page when another agent's pending interactions change", async () => {
+    const { store } = createMockConnection();
+    let commits = 0;
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <Profiler id="new-session" onRender={() => (commits += 1)}>
+            <NewSessionWorkspace computerKey={DESKTOP_LOCAL} initialCwd="/Users/dev/linkshell" />
+          </Profiler>
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+    const settled = commits;
+    // The page starts on Codex; a question from a Claude session is not its business.
+    await act(async () => {
+      store.setState({
+        interactions: {
+          claude: [{ requestId: "r-1" } as ClientState["interactions"][string][number]],
+        },
+      } as Partial<ClientState>);
+    });
+    expect(commits).toBe(settled);
   });
 
   it("satisfies the Windows/Desktop E2E New Session contract: model picker preview RPC, identical model labels, native contextmenu preserved, and empty-prompt session start with zero prompt RPCs", async () => {
@@ -784,11 +822,12 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
           ".ls-approval-actions button",
         ),
       ];
+      // The order is the invariant; the words follow the app's language (English in this run).
       expect(firstCardButtons.map((b) => b.textContent?.trim())).toEqual([
-        "拒绝",
-        "允许",
-        "总是允许",
-        "拒绝并停止",
+        "Decline",
+        "Allow",
+        "Always Allow",
+        "Decline & Stop",
       ]);
 
       await act(async () => {
@@ -840,9 +879,9 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
         { id: "auth_mode", values: ["oauth"], other: undefined },
       ]);
 
-      // 3. Folded step summary uses neutral ink (`（1 次工具未成功）`, `data-agent-failed` absent), while ErrorCard has `.ls-error-card`
+      // 3. Folded step summary uses neutral ink (`（1 次工具未成功）` in Chinese; these tests run in English), `data-agent-failed` absent, while ErrorCard has `.ls-error-card`
       const failureNote = container.querySelector(".ls-step-failure-note");
-      expect(failureNote?.textContent).toBe("（1 次工具未成功）");
+      expect(failureNote?.textContent).toBe(" (1 tool call didn't succeed)");
       expect(failureNote?.getAttribute("data-agent-failed")).toBeNull();
       expect(container.querySelectorAll(".ls-error-card")).toHaveLength(1);
 
@@ -1144,13 +1183,13 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
         ?.getAttribute("data-tab-open"),
     ).toBe("true");
 
-    // 6. Clicking `[• 1 子代理]` pill in SessionComposer also opens/focuses `subagent:sub-call-42`!
+    // 6. Clicking `[• 1 个子智能体]` pill in SessionComposer also opens/focuses `subagent:sub-call-42`!
     await act(async () => {
       routerStore.getState().toggleInspector(false);
     });
     const subPill = Array.from(
       container.querySelectorAll<HTMLButtonElement>(".ls-status-pill"),
-    ).find((b) => /子代理|subagent/i.test(b.textContent ?? ""))!;
+    ).find((b) => /子智能体|subagent/i.test(b.textContent ?? ""))!;
     expect(subPill).not.toBeNull();
     await act(async () => {
       subPill.click();
@@ -1832,11 +1871,11 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     });
     await flushAsync();
 
-    // Collapsed by default: one quiet "用时 13 分 52 秒" trigger sits directly above the final answer.
+    // Collapsed by default: one quiet "用时 13 分 52 秒" ("Took 13m 52s" in this English run) trigger sits directly above the final answer.
     const workBtn = container.querySelector<HTMLButtonElement>(".ls-turn-work-btn");
     expect(workBtn).not.toBeNull();
     expect(workBtn?.getAttribute("aria-expanded")).toBe("false");
-    expect(workBtn?.textContent).toContain("用时 13 分 52 秒");
+    expect(workBtn?.textContent).toContain("Took 13m 52s");
     expect(container.textContent).toContain("你的假设在排位局数上部分成立");
     expect(container.textContent).not.toContain("我会分两步看");
     expect(container.querySelector(".ls-timeline-nested-group")).toBeNull();
@@ -3129,6 +3168,214 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     await flushAsync();
 
     expect(container.querySelector('[data-turn-item-id="u-0"]')).toBeTruthy();
+  });
+
+  it("keeps the other rows and the message box when one timeline row throws while rendering", async () => {
+    const sessionId = "claude:s-row-fault";
+    const now = Date.now();
+    const items: TimelineItem[] = [
+      { kind: "user", id: "u-ok", blocks: [{ type: "text", text: "first question" }], ts: now - 3000 },
+      { kind: "agent", id: "a-bad", text: `broken ${THROWING_MARKDOWN}`, streaming: false, ts: now - 2000 },
+      { kind: "agent", id: "a-ok", text: "a fine answer", streaming: false, ts: now - 1000 },
+    ];
+    createMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: {
+            id: sessionId,
+            agent: "claude",
+            nativeId: "s-row-fault",
+            cwd: "/Users/dev/linkshell",
+            state: "idle",
+            pendingPermissions: 0,
+            createdAt: now - 10_000,
+            updatedAt: now,
+            lastSeq: 3,
+            archived: false,
+          },
+        },
+        views: {
+          [sessionId]: {
+            ...emptyView(sessionId),
+            lastSeq: 3,
+            items,
+            index: Object.fromEntries(items.map((item, idx) => [item.id, idx])),
+          },
+        },
+        ready: { [sessionId]: true },
+      },
+    });
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await act(async () => {
+        root.render(
+          <DialogProvider>
+            <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+          </DialogProvider>,
+        );
+      });
+      await flushAsync();
+
+      const badRow = container.querySelector('[data-turn-item-id="a-bad"]');
+      // The fault stays inside its row, which keeps its entry key so it is still measured.
+      expect(badRow?.getAttribute("data-entry-key")).toBe("a-bad");
+      expect(badRow?.querySelector('[role="alert"]')?.textContent).toMatch(/这条内容无法显示|This item can't be shown/);
+      expect(container.querySelector('[data-turn-item-id="u-ok"]')?.textContent).toContain("first question");
+      expect(container.querySelector('[data-turn-item-id="a-ok"]')?.textContent).toContain("a fine answer");
+      expect(container.querySelector(".ls-composer-box textarea")).toBeTruthy();
+      expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("keeps a folded work summary's fault inside its own row", async () => {
+    const sessionId = "claude:s-summary-fault";
+    const now = Date.now();
+    // Array methods still work; only the summary's `for…of` over the step's content throws.
+    const badContent: ToolItem["content"] = [];
+    (badContent as unknown as { [Symbol.iterator]: () => never })[Symbol.iterator] = () => {
+      throw new Error("summary fault");
+    };
+    const items: TimelineItem[] = [
+      { kind: "user", id: "u-1", blocks: [{ type: "text", text: "do the work" }], ts: now - 5000 },
+      {
+        kind: "tool",
+        id: "t-1",
+        toolCallId: "t-1",
+        title: "Read a.ts",
+        toolKind: "read",
+        status: "completed",
+        content: [],
+        locations: [{ path: "/repo/a.ts" }],
+        ts: now - 4000,
+      } as unknown as ToolItem,
+      {
+        kind: "tool",
+        id: "t-2",
+        toolCallId: "t-2",
+        title: "Read b.ts",
+        toolKind: "read",
+        status: "completed",
+        content: badContent,
+        locations: [{ path: "/repo/b.ts" }],
+        ts: now - 3000,
+      } as unknown as ToolItem,
+      { kind: "agent", id: "a-1", text: "all done", streaming: false, ts: now - 2000 },
+    ];
+    createMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: {
+            id: sessionId,
+            agent: "claude",
+            nativeId: "s-summary-fault",
+            cwd: "/repo",
+            state: "idle",
+            pendingPermissions: 0,
+            createdAt: now - 10_000,
+            updatedAt: now,
+            lastSeq: 4,
+            archived: false,
+          },
+        },
+        views: {
+          [sessionId]: {
+            ...emptyView(sessionId),
+            lastSeq: 4,
+            items,
+            index: Object.fromEntries(items.map((item, idx) => [item.id, idx])),
+          },
+        },
+        ready: { [sessionId]: true },
+      },
+    });
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await act(async () => {
+        root.render(
+          <DialogProvider>
+            <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+          </DialogProvider>,
+        );
+      });
+      await flushAsync();
+
+      const summaryRow = container.querySelector('[data-row-kind="work"], [data-row-kind="tool"]');
+      expect(summaryRow?.getAttribute("data-entry-key")).toBeTruthy();
+      expect(summaryRow?.querySelector('[role="alert"]')?.textContent).toMatch(/这条内容无法显示|This item can't be shown/);
+      expect(container.querySelector('[data-turn-item-id="u-1"]')?.textContent).toContain("do the work");
+      expect(container.querySelector('[data-turn-item-id="a-1"]')?.textContent).toContain("all done");
+      expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("drops a jump request whose row never renders instead of yanking the view when it turns up later", async () => {
+    const sessionId = "claude:s-stale-jump";
+    const now = Date.now();
+    const items: TimelineItem[] = [
+      { kind: "user", id: "u-1", blocks: [{ type: "text", text: "hello" }], ts: now - 2000 },
+      { kind: "agent", id: "a-1", text: "hi", streaming: false, ts: now - 1000 },
+    ];
+    const viewOf = (list: TimelineItem[]): SessionView => ({
+      ...emptyView(sessionId),
+      lastSeq: list.length,
+      items: list,
+      index: Object.fromEntries(list.map((item, idx) => [item.id, idx])),
+    });
+    const { store } = createMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: {
+            id: sessionId,
+            agent: "claude",
+            nativeId: "s-stale-jump",
+            cwd: "/Users/dev/linkshell",
+            state: "idle",
+            pendingPermissions: 0,
+            createdAt: now - 10_000,
+            updatedAt: now,
+            lastSeq: 2,
+            archived: false,
+          },
+        },
+        views: { [sessionId]: viewOf(items) },
+        ready: { [sessionId]: true },
+      },
+    });
+    const scrollIntoView = vi.fn();
+    const proto = HTMLElement.prototype as { scrollIntoView?: unknown };
+    const previous = proto.scrollIntoView;
+    proto.scrollIntoView = scrollIntoView;
+    try {
+      await act(async () => {
+        root.render(
+          <DialogProvider>
+            <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+          </DialogProvider>,
+        );
+      });
+      await flushAsync();
+
+      const sessionKey = sessionKeyOf(DESKTOP_LOCAL, sessionId);
+      await act(async () => {
+        sessionUiStore.getState().requestScrollToItem(sessionKey, "late");
+      });
+      await flushAsync();
+      expect(scrollIntoView).not.toHaveBeenCalled();
+
+      const late: TimelineItem = { kind: "agent", id: "late", text: "arrived later", streaming: false, ts: now };
+      await act(async () => {
+        store.setState({ views: { [sessionId]: viewOf([...items, late]) } });
+      });
+      await flushAsync();
+      expect(container.querySelector('[data-turn-item-id="late"]')).toBeTruthy();
+      expect(scrollIntoView).not.toHaveBeenCalled();
+    } finally {
+      proto.scrollIntoView = previous;
+    }
   });
 
   it("scopes in-session search expansion to matching tools without mounting unrelated collapsed tools", async () => {

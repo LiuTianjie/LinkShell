@@ -22,6 +22,7 @@ import { userMessageView } from "./user-message.js";
 import { reconnectOf } from "./errors.js";
 import { questionOptionName, questionTitle, recommendedLabel } from "./question-wording.js";
 import { toolAction } from "./tool-labels.js";
+import { workflowIsLive } from "./workflows.js";
 
 // Turns a session's event log into what the UI renders. Pure and immutable:
 // each event returns a new view, and only the items it touched are new objects,
@@ -85,6 +86,14 @@ export type TimelineItem =
       output: string;
       ts: number;
       endedTs?: number;
+      /**
+       * The timeline it ran in finished its turn while it was still reported running, and its own
+       * end never came: it is not running any more, how it ended is unknown. `status` says
+       * `completed` so nothing shows it as live; a later report of its end replaces this.
+       */
+      endUnreported?: true;
+      /** Made up for a sub-agent whose own events came before (or without) the call that started it. */
+      placeholder?: true;
     }
   | { kind: "plan"; id: string; entries: PlanEntry[]; title?: string; explanation?: string; markdown?: string | null; path?: string | null; ts: number }
   | { kind: "notice"; id: string; level: "info" | "warning"; title: string; detail?: string; ts: number }
@@ -188,6 +197,10 @@ export interface SessionView {
   title?: string;
   /** The plan card the current turn updates (in place; see the `plan` update). */
   planId?: string;
+  /** The running turn's mode as its `ls_turn` said (`liveTurnMode` reads it); cleared when it ends. */
+  turnMode?: string;
+  /** Each reported turn mode, by the id of the person's message that started the turn. */
+  turnModes?: Record<string, string>;
   /** Serializable cross-page join metadata (omitted when empty for compact snapshots). */
   pageMeta?: SessionPageMeta;
 }
@@ -527,6 +540,59 @@ function settleAll(view: SessionView, ts: number, batch?: BatchState): SessionVi
   return items ? patchView(settled, { items }, batch) : settled;
 }
 
+type ToolItem = Extract<TimelineItem, { kind: "tool" }>;
+
+function reportedRunning(status: ToolCallStatus | undefined): boolean {
+  return status === "in_progress" || status === "pending";
+}
+
+/**
+ * A sub-agent's call that may rightly still run after the turn that made it ended: its agent
+ * reports itself at work, or its own timeline is in a turn. A background agent outlives its turn;
+ * nothing else does.
+ */
+function outlivesTurn(item: ToolItem): boolean {
+  const detail = item.detail;
+  if (detail?.type !== "subagent" || detail.action !== "spawn") return false;
+  if (detail.workflow) return !detail.workflow.state || workflowIsLive(detail.workflow);
+  if (detail.state) return detail.state === "running" || detail.state === "paused" || detail.state === "pending";
+  return item.sub?.turnActive === true;
+}
+
+function settledCall(item: ToolItem, ts: number): ToolItem {
+  return { ...item, status: "completed", endUnreported: true, endedTs: item.endedTs ?? ts };
+}
+
+/**
+ * The timeline's turn ended: a call of it still reported running cannot be, unless it is a
+ * sub-agent at work on its own (`outlivesTurn`). Its end was not reported; it stops showing as live.
+ * Only this timeline's own calls: a sub-agent's are settled by its own turn's end.
+ */
+function settleCalls(view: SessionView, ts: number, batch?: BatchState): SessionView {
+  let items: TimelineItem[] | undefined;
+  for (let i = 0; i < view.items.length; i += 1) {
+    const item = (items ?? view.items)[i]!;
+    if (item.kind !== "tool" || !reportedRunning(item.status) || outlivesTurn(item)) continue;
+    items ??= mutableItems(view, batch);
+    const next = settledCall(item, ts);
+    items[i] = next;
+    if (batch) trackBatchItem(batch, items, i, next);
+  }
+  return items ? patchView(view, { items }, batch) : view;
+}
+
+/**
+ * What a new report makes of a call's status. A call that ended stays ended when it is announced
+ * again (`tool_call`): an agent re-reading its transcript announces old calls again as running.
+ * One the client settled at its turn's end runs again only when it is reported running while its
+ * timeline is in a turn.
+ */
+function nextStatus(existing: ToolItem | undefined, reported: ToolCallStatus | undefined, view: SessionView): { status: ToolCallStatus | undefined; keep: boolean } {
+  if (!existing || !reportedRunning(reported) || reportedRunning(existing.status)) return { status: reported, keep: false };
+  if (existing.endUnreported && view.turnActive) return { status: reported, keep: false };
+  return { status: existing.status, keep: true };
+}
+
 function parentOf(update: SessionUpdate): string | undefined {
   switch (update.sessionUpdate) {
     case "ls_message":
@@ -578,12 +644,57 @@ function applyToChild(view: SessionView, parentId: string, update: SessionUpdate
     content: [],
     output: "",
     ts,
+    placeholder: true,
   };
   const inner = { ...update, parentToolCallId: undefined } as SessionUpdate;
   const baseSub = parent.sub ?? emptyView(view.sessionId);
   if (!parent.sub && batch) batch.views.add(baseSub);
   const sub = applyUpdateInternal(baseSub, inner, ts, key, batch);
-  return sub === parent.sub ? view : upsert(view, { ...parent, sub }, batch);
+  if (sub === parent.sub) return view;
+  return upsert(view, { ...followOwnTimeline(parent, baseSub.turnActive, sub, ts), sub }, batch);
+}
+
+/**
+ * A sub-agent's call as its own timeline tells it: one settled at its turn's end runs again when
+ * its agent starts a turn; one only known from its agent's events (a placeholder) runs while that
+ * agent is in a turn.
+ */
+function followOwnTimeline(parent: ToolItem, wasActive: boolean, sub: SessionView, ts: number): ToolItem {
+  if (sub.turnActive && parent.endUnreported) {
+    const { endUnreported: _settled, endedTs: _ended, ...rest } = parent;
+    return { ...rest, status: "in_progress" };
+  }
+  if (!parent.placeholder || parent.detail?.type !== "subagent" || parent.detail.state || parent.detail.workflow) return parent;
+  if (sub.turnActive && !reportedRunning(parent.status)) {
+    const { endUnreported: _settled, endedTs: _ended, ...rest } = parent;
+    return { ...rest, status: "in_progress" };
+  }
+  if (wasActive && !sub.turnActive && reportedRunning(parent.status)) return settledCall(parent, ts);
+  return parent;
+}
+
+/**
+ * A sub-agent's events can come before the call that started it (a fork spawned by a fork), so
+ * they were kept under a placeholder at the top. When that call is announced under its real
+ * parent, the placeholder's timeline moves there: a call is in one place.
+ */
+function adoptPlaceholder(view: SessionView, update: Extract<SessionUpdate, { sessionUpdate: "tool_call" }>, ts: number, key: string, batch?: BatchState): SessionView {
+  const found = get(view, update.toolCallId, "tool");
+  const stray = found?.placeholder ? found : undefined;
+  const routed = applyToChild(stray ? removeItemInternal(view, stray.id, batch) : view, update.parentToolCallId!, update, ts, key, batch);
+  if (!stray?.sub) return routed;
+  return withTool(routed, update.toolCallId, (placed) => ({ ...placed, sub: placed.sub ? placed.sub : stray.sub }), batch);
+}
+
+/** Replaces a call wherever it is in the tree of timelines. */
+function withTool(view: SessionView, id: string, change: (item: ToolItem) => ToolItem, batch?: BatchState): SessionView {
+  const own = get(view, id, "tool");
+  if (own) return upsert(view, change(own), batch);
+  for (const item of view.items) {
+    if (item.kind !== "tool" || !item.sub || !findTool(item.sub, id)) continue;
+    return upsert(view, { ...item, sub: withTool(item.sub, id, change, batch) }, batch);
+  }
+  return view;
 }
 
 /** The Claude app's end-of-turn box (its `wrap_up` tool): the recap, and what it asks. */
@@ -675,7 +786,14 @@ export function applyUpdate(view: SessionView, update: SessionUpdate, ts: number
 
 function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: number, key: string, batch?: BatchState): SessionView {
   const parentId = parentOf(update);
-  if (parentId) return applyToChild(view, parentId, update, ts, key, batch);
+  if (parentId) {
+    if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+      // A call cannot be inside itself: a fork's transcript repeats the call that started it.
+      if (update.toolCallId === parentId) return view;
+      if (update.sessionUpdate === "tool_call" && get(view, update.toolCallId, "tool")?.placeholder) return adoptPlaceholder(view, update, ts, key, batch);
+    }
+    return applyToChild(view, parentId, update, ts, key, batch);
+  }
   switch (update.sessionUpdate) {
     case "ls_message": {
       const id = update.role === "thought" ? `thought:${update.messageId}` : update.messageId;
@@ -805,7 +923,9 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
     }
     case "tool_call": {
       const existing = get(view, update.toolCallId, "tool");
-      const done = update.status === "completed" || update.status === "failed";
+      const reported = nextStatus(existing, update.status, view);
+      const status = reported.status ?? update.status;
+      const done = status === "completed" || status === "failed";
       const upserted = upsert(
         settleStreaming(view, ts, batch),
         {
@@ -814,7 +934,7 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
           title: update.title,
           name: update.name ?? existing?.name,
           toolKind: update.kind,
-          status: update.status,
+          status,
           rawInput: update.rawInput ?? existing?.rawInput,
           rawOutput: update.rawOutput ?? existing?.rawOutput,
           locations: update.locations ?? existing?.locations,
@@ -823,7 +943,8 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
           content: update.content ?? existing?.content ?? [],
           output: existing?.output ?? "",
           ts: existing?.ts ?? ts,
-          endedTs: done ? ts : existing?.endedTs,
+          endedTs: reported.keep ? existing?.endedTs : done ? ts : existing?.endedTs,
+          ...(reported.keep && existing?.endUnreported ? { endUnreported: true as const } : {}),
         },
         batch,
       );
@@ -833,7 +954,7 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
     }
     case "tool_call_update": {
       const existing = get(view, update.toolCallId, "tool");
-      const base = existing ?? {
+      const base: ToolItem = existing ?? {
         kind: "tool" as const,
         id: update.toolCallId,
         title: update.title ?? "Tool",
@@ -843,8 +964,12 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
         output: "",
         ts,
       };
-      const status = update.status ?? base.status;
+      // An update is the agent's own word on the call: only a call settled here is kept settled.
+      const reported = existing?.endUnreported ? nextStatus(existing, update.status, view) : { status: update.status, keep: false };
+      const status = reported.status ?? base.status;
       const done = status === "completed" || status === "failed";
+      // Its real end replaces the one assumed at its turn's end.
+      const settled = Boolean(base.endUnreported) && (reported.keep || update.status === undefined);
       const nextContent = update.content
         ? update.appendContent
           ? [...base.content, ...update.content]
@@ -855,10 +980,12 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
       const isAppendedOnly = update.content
         ? Boolean(update.appendContent && (!existing || hasMetaFlag(view.pageMeta, "appendedContent", update.toolCallId)))
         : Boolean(existing && hasMetaFlag(view.pageMeta, "appendedContent", update.toolCallId));
+      const { endUnreported: _assumed, ...reportedBase } = base;
       let next = upsert(
         view,
         {
-          ...base,
+          ...reportedBase,
+          ...(settled ? { endUnreported: true as const } : {}),
           title: update.title ?? base.title,
           name: update.name ?? base.name,
           toolKind: update.kind ?? base.toolKind,
@@ -869,7 +996,7 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
           content: nextContent,
           output: update.replaceOutput ?? (update.appendOutput ? base.output + update.appendOutput : base.output),
           rawOutput: update.rawOutput === undefined ? base.rawOutput : update.rawOutput,
-          endedTs: done ? (base.endedTs ?? ts) : update.status ? undefined : base.endedTs,
+          endedTs: settled || reported.keep ? base.endedTs : done ? (base.endUnreported ? ts : (base.endedTs ?? ts)) : update.status ? undefined : base.endedTs,
           sub: done && base.sub ? settleAll(base.sub, ts, batch) : base.sub,
         },
         batch,
@@ -942,6 +1069,8 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
         // A repeated start (including older agents' mid-turn input) keeps its clock and plan;
         // a different native turn is new even if its predecessor's end was not observed.
         const continuing = view.turnActive && (!update.turnId || update.turnId === view.turnId);
+        const mode = typeof update.mode === "string" && update.mode ? update.mode : undefined;
+        const starter = mode ? turnStarter(view) : undefined;
         return patchView(
           view,
           {
@@ -950,19 +1079,22 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
             turnId: update.turnId ?? (continuing ? view.turnId : undefined),
             planId: continuing ? view.planId : undefined,
             turnStartedAt: continuing ? view.turnStartedAt ?? ts : ts,
+            turnMode: mode ?? (continuing ? view.turnMode : undefined),
+            ...(starter && mode && view.turnModes?.[starter] !== mode ? { turnModes: { ...view.turnModes, [starter]: mode } } : {}),
           },
           batch,
         );
       }
       {
         if (view.turnActive && update.turnId && view.turnId && update.turnId !== view.turnId) return view;
-        const settled = settleAll(view, ts, batch);
+        const settled = settleCalls(settleAll(view, ts, batch), ts, batch);
         const ended = patchView(
           settled,
           {
             turnActive: false,
             state: settled.permissions.some((permission) => permission.childSessionId) ? "waiting" : update.stopReason === "error" ? "error" : "idle",
             permissions: settled.permissions.filter((permission) => permission.childSessionId),
+            turnMode: undefined,
           },
           batch,
         );
@@ -1006,7 +1138,7 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
       }
     case "ls_status": {
       const turnActive = update.turnActive ?? (update.state === "running" || update.state === "waiting");
-      const base = !turnActive && view.turnActive ? settleAll(view, ts, batch) : view;
+      const base = !turnActive && view.turnActive ? settleCalls(settleAll(view, ts, batch), ts, batch) : view;
       // Thread status can precede the new native start; the finished turn's clock and
       // anonymous plan must not carry into that gap or the start that follows it.
       return patchView(
@@ -1014,7 +1146,8 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
         {
           state: update.state,
           turnActive,
-          ...(turnActive && !view.turnActive ? { turnId: undefined, turnStartedAt: undefined, planId: undefined } : {}),
+          ...(turnActive && !view.turnActive ? { turnId: undefined, turnStartedAt: undefined, planId: undefined, turnMode: undefined } : {}),
+          ...(!turnActive ? { turnMode: undefined } : {}),
         },
         batch,
       );
@@ -1107,6 +1240,18 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
     default:
       return view;
   }
+}
+
+/** The person's message that started the running turn: the first since the last turn ended. */
+function turnStarter(view: SessionView): string | undefined {
+  const ended = view.turnBreaks?.at(-1);
+  let first: string | undefined;
+  for (let at = view.items.length - 1; at >= 0; at -= 1) {
+    const item = view.items[at]!;
+    if (item.id === ended) break;
+    if (item.kind === "user" && !isUnsentLocal(item)) first = item.id;
+  }
+  return first;
 }
 
 /** Joins adjacent text blocks (user messages arrive one block per chunk). */
@@ -1241,6 +1386,8 @@ function joinItem(
       sub: earlier.sub && later.sub ? joinViews(earlier.sub, later.sub) : (later.sub ?? earlier.sub),
       ts: earlier.ts,
       endedTs: later.endedTs ?? earlier.endedTs,
+      // The earlier page holds the call that started it: it is no longer made up.
+      placeholder: earlier.placeholder && later.placeholder ? true : undefined,
     };
   }
   return later;
@@ -1340,8 +1487,10 @@ function joinViews(earlier: SessionView, later: SessionView): SessionView {
   }
   const pageMeta = compactPageMeta(outMeta);
   const { pageMeta: _oldMeta, ...laterRest } = later;
+  const turnModes = earlier.turnModes || later.turnModes ? { ...earlier.turnModes, ...later.turnModes } : undefined;
   return {
     ...laterRest,
+    ...(turnModes ? { turnModes } : {}),
     items,
     index,
     ...(breaks.length ? { turnBreaks: breaks } : {}),

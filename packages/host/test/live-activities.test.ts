@@ -960,3 +960,54 @@ describe("Host-owned Live Activity updates", () => {
     expect(s.request.mock.calls[4]![0]).toBe("https://push.itool.tech/v1/activities/start");
   });
 });
+
+describe("Live Activity text in the phone app's language", () => {
+  const waiting: SessionSummary = { ...first, title: "", state: "waiting", pendingPermissions: 1, updatedAt: 5,
+    permission: { requestId: "req-1", title: "", options: [{ optionId: "accept", name: "Allow", kind: "allow_once" }, { optionId: "decline", name: "No", kind: "reject_once" }] } };
+
+  it("writes Chinese, as before, for a phone that sent no language", async () => {
+    const s = setup();
+    s.relay.subscribe(s.subscription); s.setSessions([waiting]); await s.relay.flush();
+    expect(s.body().contentState).toMatchObject({ title: "新会话", phase: "waiting_for_approval" });
+    expect(s.body().contentState.actions.map((action: { label: string }) => action.label)).toEqual(["拒绝", "允许"]);
+    // Exactly the request push services before the language field accept.
+    expect(s.body()).not.toHaveProperty("locale");
+    s.setSessions([]); await s.relay.flush();
+    expect(s.body().contentState).toMatchObject({ title: "任务已结束", subtitle: "打开 App 查看结果" });
+  });
+
+  it.each([
+    ["en", "Untitled Session", ["Decline", "Allow"], "Tasks ended"],
+    ["ja", "新しいセッション", ["拒否", "許可"], "タスクが終了しました"],
+  ] as const)("writes %s for a phone that registered in it, and keeps it across a restart", async (locale, title, labels, ended) => {
+    const s = setup();
+    s.relay.subscribe({ ...s.subscription, locale }); s.setSessions([waiting]); await s.relay.flush();
+    expect(s.body().contentState.title).toBe(title);
+    expect(s.body().contentState.actions.map((action: { label: string }) => action.label)).toEqual(labels);
+    // The push service titles the Lock Screen alert in it.
+    expect(s.body().locale).toBe(locale);
+    // The transition's notice (the Lock Screen alert's body) is in the same language.
+    expect(s.body().notice.task.title).toBe(title);
+    s.relay.stop();
+    const restarted = s.create(); s.setSessions([]); await restarted.flush();
+    expect(s.body().contentState.title).toBe(ended);
+  });
+
+  it("gives push-to-start its first words in the registered language, and leaves Chinese to the push service", async () => {
+    const register = (s: ReturnType<typeof setup>, locale?: "en" | "ja") => s.relay.registerPushToStart({
+      deviceId: "ios-phone-1", pushToStartToken: "fe".repeat(32), platform: "ios", serviceUrl: "https://push.itool.tech",
+      grant: "c".repeat(64), expiresAt: Date.now() + 3_600_000, computerKey: "computer-1", ...(locale ? { locale } : {}),
+    });
+    const chinese = setup(); register(chinese);
+    chinese.setSessions([{ ...waiting, state: "running", pendingPermissions: 0, permission: undefined }]); await chinese.relay.flush();
+    chinese.setSessions([waiting]); await chinese.relay.flush();
+    expect(chinese.request.mock.calls.at(-1)![0]).toBe("https://push.itool.tech/v1/activities/start");
+    expect(chinese.body()).not.toHaveProperty("title");
+    expect(chinese.body()).not.toHaveProperty("subtitle");
+
+    const english = setup(); register(english, "en");
+    english.setSessions([{ ...waiting, state: "running", pendingPermissions: 0, permission: undefined }]); await english.relay.flush();
+    english.setSessions([waiting]); await english.relay.flush();
+    expect(english.body()).toMatchObject({ phase: "waiting_for_approval", title: "Needs your approval", subtitle: "Open LinkShell to respond" });
+  });
+});

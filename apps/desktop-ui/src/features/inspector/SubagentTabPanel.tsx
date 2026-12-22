@@ -1,8 +1,11 @@
 import { memo, useCallback, useEffect, useMemo, useState, type JSX } from "react";
 import {
+  subagentDisplay,
   subagentKey,
+  subagentStatus,
   userMessageText,
   type SessionView,
+  type SubagentPhase,
   type TimelineItem,
   type ToolItem,
 } from "@linkshell/client-core";
@@ -14,6 +17,24 @@ import { ImageLightboxDialog, type LightboxImage } from "../session/ImageLightbo
 import { useInspectorI18n } from "./i18n-inspector";
 import { openSubagentInInspector } from "./inspector-tabs-store";
 import type { InspectorSessionActions } from "./use-inspector-connection";
+
+const SUBAGENT_PHASE_COPY = {
+  running: "subagentRunningStatus",
+  paused: "subagentPausedStatus",
+  completed: "subagentDoneStatus",
+  failed: "subagentFailedStatus",
+  stopped: "subagentStoppedStatus",
+  unknown: "subagentUnknownStatus",
+} as const satisfies Record<SubagentPhase, string>;
+
+/** "1m 05s": the timeline's live row says turn time the same way. */
+function formatClock(ms: number): string {
+  const totalSec = Math.floor(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  if (mins < 60) return `${mins}m ${String(totalSec % 60).padStart(2, "0")}s`;
+  return `${Math.floor(mins / 60)}h ${mins % 60}m`;
+}
 
 const MAX_SUBAGENT_OUTPUT_LINES = 120;
 const MAX_SUBAGENT_OUTPUT_CHARS = 24_000;
@@ -82,14 +103,7 @@ const SubagentToolLogRow = memo(function SubagentToolLogRow({
   return (
     <CollapsibleLog
       title={
-        <span
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 6,
-            minInlineSize: 0,
-          }}
-        >
+        <span className="ls-subagent-log-title">
           <DesktopIcon name={statusIcon} size="xs" />
           <span className="ls-truncate">{item.title}</span>
         </span>
@@ -132,6 +146,7 @@ const SubagentTimelineRow = memo(function SubagentTimelineRow({
   showFullLabel: (lines: number) => string;
   onOpenImage: (src: string, alt: string) => void;
 }): JSX.Element | null {
+  const { locale } = useInspectorI18n();
   if (item.kind === "user") {
     const text = userMessageText(item.blocks).trim();
     if (!text) return null;
@@ -171,17 +186,10 @@ const SubagentTimelineRow = memo(function SubagentTimelineRow({
   if (item.kind === "tool") {
     const subDetail = item.detail?.type === "subagent" ? item.detail : undefined;
     if (subDetail && (subDetail.action ?? "spawn") === "spawn") {
-      const childState = subDetail.workflow?.state ?? subDetail.state;
-      const childRunning =
-        childState === "running" ||
-        childState === "paused" ||
-        childState === "pending" ||
-        (!childState &&
-          (item.status === "in_progress" ||
-            item.status === "pending" ||
-            item.sub?.turnActive === true));
-      const childFailed = childState === "failed" || (!childState && item.status === "failed");
-      const childTitle = subDetail.name || subDetail.agentType || item.title || "Subagent";
+      const childStatus = subagentStatus(item);
+      const childRunning = childStatus.live;
+      const childFailed = childStatus.phase === "failed";
+      const childTitle = subagentDisplay({ name: subDetail.name, agentType: subDetail.agentType, title: item.title }, locale).title;
       const childSteps = item.sub?.items.filter((child) => child.kind === "tool").length ?? 0;
       const childIcon = childFailed
         ? "alert-circle"
@@ -202,36 +210,16 @@ const SubagentTimelineRow = memo(function SubagentTimelineRow({
               agent: subDetail.agentType,
             });
           }}
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            width: "100%",
-            textAlign: "left",
-            background: "transparent",
-            border: "1px solid var(--ls-border-subtle, rgba(127,127,127,0.18))",
-            borderRadius: 8,
-            padding: "8px 10px",
-            cursor: computerKey && sessionId ? "pointer" : "default",
-            color: "inherit",
-          }}
         >
           <SubagentGlyph sessionId={sessionId} toolCallId={item.id} size="sm" />
-          <span style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 2 }}>
-            <span className="ls-subagent-tool__title ls-truncate" style={{ fontWeight: 500 }}>
-              {childTitle}
-            </span>
+          <span className="ls-subagent-tool__text">
+            <span className="ls-subagent-tool__title ls-truncate">{childTitle}</span>
             {subDetail.task ? (
-              <span
-                className="ls-truncate"
-                style={{ fontSize: 12, opacity: 0.72 }}
-              >
-                {subDetail.task}
-              </span>
+              <span className="ls-subagent-tool__task ls-truncate">{subDetail.task}</span>
             ) : null}
           </span>
           {childSteps > 0 ? (
-            <span style={{ fontSize: 11, opacity: 0.65, fontVariantNumeric: "tabular-nums" }}>
+            <span className="ls-subagent-tool__steps" data-tabular="">
               {childSteps}
             </span>
           ) : null}
@@ -295,17 +283,29 @@ export function SubagentTabPanel({
   subagents,
   actions,
 }: SubagentTabPanelProps): JSX.Element {
-  const { ti } = useInspectorI18n();
+  const { ti, locale } = useInspectorI18n();
   const dialogs = useDialogs();
   const [cancelling, setCancelling] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
   const openImage = useCallback((src: string, alt: string) => setLightboxImage({ src, alt }), []);
 
+  // The computer could not give this agent's own transcript: say so instead of "syncing" forever.
+  const [unreadable, setUnreadable] = useState(false);
   useEffect(() => {
+    setUnreadable(false);
     if (!sessionId || !toolCallId || !actions) return undefined;
+    let closed = false;
     // Offline or an older host: the tab still shows what the parent session recorded.
-    actions.openSubagent(toolCallId).catch(() => undefined);
+    actions
+      .openSubagent(toolCallId)
+      .then((opened) => {
+        if (!closed && opened === false) setUnreadable(true);
+      })
+      .catch(() => {
+        if (!closed) setUnreadable(true);
+      });
     return () => {
+      closed = true;
       actions.closeSubagent(toolCallId);
     };
   }, [actions, sessionId, toolCallId]);
@@ -337,21 +337,39 @@ export function SubagentTabPanel({
 
   const detail =
     spawnedTool?.detail?.type === "subagent" ? spawnedTool.detail : undefined;
-  const subState = info?.state ?? detail?.workflow?.state ?? detail?.state;
-  const isRunning = Boolean(
-    info?.running ??
-      (subState === "running" ||
-        subState === "paused" ||
-        subState === "pending" ||
-        (!subState &&
-          (spawnedTool?.status === "in_progress" ||
-            spawnedTool?.status === "pending" ||
-            spawnedTool?.sub?.turnActive === true ||
-            liveSubView?.turnActive === true))),
+  // The rule the timeline card and the phone use; the opened transcript's own turn counts too.
+  const status = spawnedTool
+    ? subagentStatus(
+        liveSubView?.turnActive && !spawnedTool.sub?.turnActive
+          ? { ...spawnedTool, sub: liveSubView }
+          : spawnedTool,
+        info,
+      )
+    : info
+      ? subagentStatus(
+          { kind: "tool", id: toolCallId, title: "", toolKind: "other", status: liveSubView?.turnActive ? "in_progress" : "completed", content: [], output: "", ts: info.startedAt },
+          info,
+        )
+      : undefined;
+  const isRunning = status?.live ?? liveSubView?.turnActive === true;
+  const isFailed = status?.phase === "failed";
+  const phase = status?.phase ?? (isRunning ? "running" : "completed");
+  const model = detail?.model;
+  const startedAt = info?.startedAt ?? spawnedTool?.ts;
+  const lastStep = (liveSubView?.items ?? []).reduce(
+    (latest, it) => Math.max(latest, it.kind === "tool" ? (it.endedTs ?? it.ts) : it.ts),
+    0,
   );
-  const isFailed = Boolean(
-    info?.failed ?? (subState === "failed" || spawnedTool?.status === "failed"),
-  );
+  const endedAt = info?.endedAt ?? Math.max(spawnedTool?.endedTs ?? 0, lastStep);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isRunning || startedAt === undefined) return undefined;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [isRunning, startedAt]);
+  // Its clock stops when it ends.
+  const elapsedMs = startedAt === undefined ? 0 : Math.max(0, (isRunning ? now : endedAt) - startedAt);
   const parentInfo = useMemo(
     () =>
       info?.parentToolCallId
@@ -360,13 +378,13 @@ export function SubagentTabPanel({
     [info?.parentToolCallId, subagents],
   );
 
-  const title =
-    info?.name ||
-    detail?.name ||
-    info?.agentType ||
-    detail?.agentType ||
-    fallbackTitle ||
-    "Subagent";
+  const display = subagentDisplay(
+    { name: info?.name || detail?.name, agentType: info?.agentType || detail?.agentType, title: fallbackTitle },
+    locale,
+  );
+  const title = display.title;
+  const parentTitle = subagentDisplay({ name: parentInfo?.name, agentType: parentInfo?.agentType }, locale, "parent").title;
+  const meta = [display.role, model].filter(Boolean).join(" · ");
 
   const taskSummary = info?.task || detail?.task;
   const nativeSessionId = info?.nativeSessionId ?? detail?.nativeSessionId;
@@ -413,17 +431,19 @@ export function SubagentTabPanel({
         <div className="ls-subagent-panel__title-wrap">
           {info?.parentToolCallId && computerKey && sessionId ? (
             <Button
+              className="ls-subagent-panel__back"
+              title={parentTitle}
               size="xs"
               variant="ghost"
               onClick={() => {
                 openSubagentInInspector(computerKey, sessionId, {
                   toolCallId: info.parentToolCallId!,
-                  title: parentInfo?.name || parentInfo?.agentType || "Parent",
+                  title: parentTitle,
                   agent: parentInfo?.agentType,
                 });
               }}
             >
-              ← {parentInfo?.name || parentInfo?.agentType || "Parent"}
+              ← {parentTitle}
             </Button>
           ) : null}
           <SubagentGlyph
@@ -434,15 +454,17 @@ export function SubagentTabPanel({
           <span className="ls-subagent-panel__title ls-truncate">{title}</span>
           <Badge
             variant="tag"
-            tone={isFailed ? "danger" : isRunning ? "running" : "ok"}
-            dot={isRunning ? "running" : undefined}
+            tone={isFailed ? "danger" : phase === "running" ? "running" : "neutral"}
+            dot={phase === "running" ? "running" : undefined}
           >
-            {isFailed
-              ? ti("subagentFailedStatus")
-              : isRunning
-                ? ti("subagentRunningStatus")
-                : ti("subagentDoneStatus")}
+            {ti(SUBAGENT_PHASE_COPY[phase])}
           </Badge>
+          {meta ? <span className="ls-subagent-panel__meta ls-subagent-panel__meta--role" title={meta}>{meta}</span> : null}
+          {elapsedMs >= 1000 ? (
+            <span className="ls-subagent-panel__meta">
+              {ti(isRunning ? "subagentElapsedRunning" : "subagentElapsedDone", { time: formatClock(elapsedMs) })}
+            </span>
+          ) : null}
         </div>
 
         {canCancel ? (
@@ -481,7 +503,7 @@ export function SubagentTabPanel({
           </div>
         ) : (
           <div className="ls-subagent-panel__empty">
-            {ti("subagentEmptyLogs")}
+            {unreadable && !isRunning ? ti("subagentNoLogs") : ti("subagentEmptyLogs")}
           </div>
         )}
       </div>

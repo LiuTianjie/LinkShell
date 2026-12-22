@@ -28,7 +28,8 @@ import { Markdown } from "@/components/markdown";
 import { EmptyState, LoadingState } from "@/components/state-views";
 import { errorCode } from "@/lib/action-error";
 import { deleteConfirmCopy, renameTargetPath } from "@/lib/file-actions";
-import { describeActionError } from "@/lib/locale";
+import { describeActionError, useLocale } from "@/lib/locale";
+import { localText } from "@/lib/locale-text";
 import { useConnection, useClient } from "@/lib/client";
 import { baseName, fileSize, relativeTime, shortPath } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
@@ -89,6 +90,7 @@ function MoreRow({
   onReload: () => void;
 }) {
   const width = useContentWidth();
+  const { pick } = useLocale();
   if (!file.truncated && state !== "changed") return null;
   const note = { color: colors.secondaryLabel, textAlign: "center" } as const;
   if (state === "changed") {
@@ -96,14 +98,14 @@ function MoreRow({
       <Pressable
         onPress={onReload}
         accessibilityRole="button"
-        accessibilityLabel="重新加载文件"
+        accessibilityLabel={pick({ zh: "重新加载文件", en: "Reload file", ja: "ファイルを再読み込み" })}
         style={{ width, alignItems: "center", gap: 3, paddingHorizontal: 16, paddingVertical: 14 }}
       >
         <Text style={[type.subhead, { color: colors.waiting, fontWeight: "600" }]}>
-          文件已更新，点按重新加载
+          {pick({ zh: "文件已更新，点按重新加载", en: "File changed. Tap to reload", ja: "ファイルが更新されました。タップで再読み込み" })}
         </Text>
         <Text style={[type.caption, note]}>
-          读取期间文件内容发生了变化，已停止拼接旧版本
+          {pick({ zh: "读取期间文件内容发生了变化，已停止拼接旧版本", en: "The file changed while loading, so the old version is no longer appended", ja: "読み込み中に内容が変わったため、古い版の続きは読み込みません" })}
         </Text>
       </Pressable>
     );
@@ -112,7 +114,7 @@ function MoreRow({
     return (
       // Stay within the current pane beside lines that run past it.
       <View style={{ width, paddingHorizontal: 16, paddingVertical: 14 }}>
-        <Text style={[type.footnote, note]}>文件较大，只显示前 2 MB（共 {fileSize(file.size)}）</Text>
+        <Text style={[type.footnote, note]}>{pick({ zh: `文件较大，只显示前 2 MB（共 ${fileSize(file.size)}）`, en: `Large file: showing the first 2 MB of ${fileSize(file.size)}`, ja: `大きなファイルのため先頭 2 MB のみ表示（全 ${fileSize(file.size)}）` })}</Text>
       </View>
     );
   }
@@ -121,17 +123,17 @@ function MoreRow({
       disabled={state === "loading"}
       onPress={onPress}
       accessibilityRole="button"
-      accessibilityLabel="继续加载"
+      accessibilityLabel={pick({ zh: "继续加载", en: "Load more", ja: "続きを読み込む" })}
       style={{ width, alignItems: "center", gap: 3, paddingHorizontal: 16, paddingVertical: 14 }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 7, minHeight: 20 }}>
         {state === "loading" ? <ActivityIndicator size="small" color={colors.secondaryLabel} /> : null}
         <Text style={[type.subhead, { color: state === "failed" ? colors.danger : colors.accent, fontWeight: "600" }]}>
-          {state === "loading" ? "正在加载…" : state === "failed" ? "加载失败，点按重试" : "继续加载"}
+          {state === "loading" ? pick({ zh: "正在加载…", en: "Loading…", ja: "読み込み中…" }) : state === "failed" ? pick({ zh: "加载失败，点按重试", en: "Couldn't load. Tap to retry", ja: "読み込めませんでした。タップで再試行" }) : pick({ zh: "继续加载", en: "Load more", ja: "続きを読み込む" })}
         </Text>
       </View>
       <Text style={[type.caption, note, { fontVariant: ["tabular-nums"] }]}>
-        已显示 {fileSize(file.nextOffset ?? 0)}，共 {fileSize(file.size)}
+        {pick({ zh: `已显示 ${fileSize(file.nextOffset ?? 0)}，共 ${fileSize(file.size)}`, en: `Showing ${fileSize(file.nextOffset ?? 0)} of ${fileSize(file.size)}`, ja: `${fileSize(file.size)} 中 ${fileSize(file.nextOffset ?? 0)} を表示` })}
       </Text>
     </Pressable>
   );
@@ -160,7 +162,8 @@ function CodeView({
     () => lines.reduce((max, l) => Math.max(max, Math.min(l.length, 1000)), 0),
     [lines],
   );
-  const minRowWidth = Math.max(width ?? 0, gutter + longest * 7.6 + 16);
+  // Menlo advances ~0.6em: 13pt code is ~7.9pt a character.
+  const minRowWidth = Math.max(width ?? 0, gutter + longest * 7.9 + 16);
 
   // Once per target line: a part loaded later mustn't pull the reader back, while a new line jump scrolls again.
   const shownForLine = useRef<number | undefined>(undefined);
@@ -215,7 +218,7 @@ function CodeView({
                 selectable
                 style={{
                   fontFamily: mono,
-                  fontSize: 12.5,
+                  fontSize: 13,
                   lineHeight: LINE_HEIGHT,
                   color: colors.codeText,
                   paddingRight: 16,
@@ -256,7 +259,7 @@ export function FileContent({
   onBack,
   hideBack = false,
   backIcon,
-  backLabel = "返回文件列表",
+  backLabel,
   onRenamed,
   onDeleted,
 }: {
@@ -275,6 +278,7 @@ export function FileContent({
   const [paneWidth, setPaneWidth] = useState<number | null>(null);
   const headerTitleWidth = useHeaderTitleWidth(1);
   const { link } = useConnection();
+  const { pick, t } = useLocale();
   const insets = usePageInsets();
   const [currentPath, setCurrentPath] = useState(path);
   const [file, setFile] = useState<Loaded | null>(null);
@@ -387,11 +391,11 @@ export function FileContent({
         if (merged.status === "changed") {
           setMore("changed");
           Alert.alert(
-            "文件内容已更新",
-            "读取期间该文件在电脑上发生了变化，已停止拼接旧内容。是否从头重新加载？",
+            localText({ zh: "文件内容已更新", en: "File changed", ja: "ファイルが更新されました" }),
+            localText({ zh: "读取期间该文件在电脑上发生了变化，已停止拼接旧内容。是否从头重新加载？", en: "The file changed on the computer while loading, so the old content is no longer appended. Reload from the start?", ja: "読み込み中にコンピュータ上でファイルが変わったため、古い内容の続きは読み込みません。最初から読み込み直しますか？" }),
             [
-              { text: "稍后", style: "cancel" },
-              { text: "重新加载", onPress: reload },
+              { text: localText({ zh: "稍后", en: "Later", ja: "後で" }), style: "cancel" },
+              { text: localText({ zh: "重新加载", en: "Reload", ja: "再読み込み" }), onPress: reload },
             ],
           );
           return;
@@ -440,7 +444,7 @@ export function FileContent({
     async (nextName: string) => {
       const targetResult = renameTargetPath(currentPath, nextName);
       if (!targetResult.ok) {
-        Alert.alert("重命名失败", targetResult.error);
+        Alert.alert(localText({ zh: "重命名失败", en: "Rename failed", ja: "名前を変更できませんでした" }), targetResult.error);
         return;
       }
       setMutating(true);
@@ -457,7 +461,7 @@ export function FileContent({
         }
       } catch (reason: unknown) {
         haptics.error();
-        Alert.alert("重命名失败", describeActionError(reason));
+        Alert.alert(localText({ zh: "重命名失败", en: "Rename failed", ja: "名前を変更できませんでした" }), describeActionError(reason));
       } finally {
         setMutating(false);
       }
@@ -468,9 +472,9 @@ export function FileContent({
   const confirmDelete = useCallback(() => {
     const copy = deleteConfirmCopy({ name, isFile: true });
     Alert.alert(copy.title, copy.message, [
-      { text: "取消", style: "cancel" },
+      { text: localText({ zh: "取消", en: "Cancel", ja: "キャンセル" }), style: "cancel" },
       {
-        text: "删除",
+        text: localText({ zh: "删除", en: "Delete", ja: "削除" }),
         style: "destructive",
         onPress: () => {
           void (async () => {
@@ -482,7 +486,7 @@ export function FileContent({
               else router.back();
             } catch (reason: unknown) {
               haptics.error();
-              Alert.alert("删除失败", describeActionError(reason));
+              Alert.alert(localText({ zh: "删除失败", en: "Delete failed", ja: "削除に失敗しました" }), describeActionError(reason));
             } finally {
               setMutating(false);
             }
@@ -498,7 +502,7 @@ export function FileContent({
     ...(file?.kind === "text" && isHtmlPath(currentPath)
       ? [
           {
-            title: html ? "查看源代码" : "静态预览",
+            title: html ? pick({ zh: "查看源代码", en: "View Source", ja: "ソースを表示" }) : pick({ zh: "静态预览", en: "Static Preview", ja: "静的プレビュー" }),
             icon: { sf: "doc.text" as const, md: "description" as const },
             onPress: () =>
               setPreviewOverride({ path: currentPath, mode: html ? "source" : "preview" }),
@@ -508,7 +512,7 @@ export function FileContent({
     ...(file?.kind === "text" && isMarkdownFile
       ? [
           {
-            title: markdown ? "查看源代码" : "渲染预览",
+            title: markdown ? pick({ zh: "查看源代码", en: "View Source", ja: "ソースを表示" }) : pick({ zh: "渲染预览", en: "Rendered Preview", ja: "レンダリング表示" }),
             icon: { sf: "doc.text" as const, md: "description" as const },
             onPress: () =>
               setPreviewOverride({ path: currentPath, mode: markdown ? "source" : "preview" }),
@@ -518,18 +522,18 @@ export function FileContent({
     ...(svgSourceText !== undefined
       ? [
           {
-            title: showSvgImage ? "查看源代码" : "图片预览",
+            title: showSvgImage ? pick({ zh: "查看源代码", en: "View Source", ja: "ソースを表示" }) : pick({ zh: "图片预览", en: "Image Preview", ja: "画像プレビュー" }),
             icon: { sf: "doc.text" as const, md: "description" as const },
             onPress: () =>
               setPreviewOverride({ path: currentPath, mode: showSvgImage ? "source" : "preview" }),
           },
         ]
       : []),
-    ...(file?.kind === "text" && !file.truncated ? [{ title: "AI 编辑建议", icon: { sf: "pencil" as const, md: "edit" as const }, onPress: () => setEditing(true) }] : []),
+    ...(file?.kind === "text" && !file.truncated ? [{ title: pick({ zh: "AI 编辑建议", en: "AI Edit Suggestions", ja: "AI 編集提案" }), icon: { sf: "pencil" as const, md: "edit" as const }, onPress: () => setEditing(true) }] : []),
     ...(file?.kind === "image" && file.data && showSvgImage && svgSourceText === undefined
       ? [
           {
-            title: "复制图片",
+            title: pick({ zh: "复制图片", en: "Copy Image", ja: "画像をコピー" }),
             icon: { sf: "doc.on.doc", md: "content_copy" } as const,
             onPress: () => {
               const uri = `data:${file.mimeType ?? "image/png"};base64,${file.data}`;
@@ -537,7 +541,7 @@ export function FileContent({
                 () => haptics.success(),
                 (reason: unknown) => {
                   haptics.error();
-                  Alert.alert("无法复制图片", reason instanceof Error && reason.message ? reason.message : "请重试");
+                  Alert.alert(pick({ zh: "无法复制图片", en: "Couldn't copy image", ja: "画像をコピーできませんでした" }), reason instanceof Error && reason.message ? reason.message : pick({ zh: "请重试", en: "Please try again", ja: "もう一度お試しください" }));
                 },
               );
             },
@@ -547,7 +551,7 @@ export function FileContent({
     ...(sourceText !== undefined
       ? [
           {
-            title: "复制内容",
+            title: pick({ zh: "复制内容", en: "Copy Contents", ja: "内容をコピー" }),
             icon: { sf: "doc.on.doc", md: "content_copy" } as const,
             onPress: () => {
               void Clipboard.setStringAsync(sourceText);
@@ -557,10 +561,10 @@ export function FileContent({
         ]
       : []),
     ...(!markdown && !showSvgImage && sourceText !== undefined
-      ? [{ title: wrap ? "不换行" : "自动换行", icon: { sf: "text.word.spacing", md: "wrap_text" } as const, onPress: () => setWrap((value) => !value) }]
+      ? [{ title: wrap ? pick({ zh: "不换行", en: "No Wrap", ja: "折り返さない" }) : pick({ zh: "自动换行", en: "Wrap Lines", ja: "折り返す" }), icon: { sf: "text.word.spacing", md: "wrap_text" } as const, onPress: () => setWrap((value) => !value) }]
       : []),
     {
-      title: "复制路径",
+      title: pick({ zh: "复制路径", en: "Copy Path", ja: "パスをコピー" }),
       icon: { sf: "link", md: "link" },
       onPress: () => {
         void Clipboard.setStringAsync(currentPath);
@@ -569,7 +573,7 @@ export function FileContent({
     },
     ...(savable ? saving.items.map((item) => ({ ...item, section: "save" })) : []),
     {
-      title: "重命名",
+      title: pick({ zh: "重命名", en: "Rename", ja: "名前を変更" }),
       icon: { sf: "square.and.pencil", md: "drive_file_rename_outline" },
       section: "manage",
       onPress: () => {
@@ -578,7 +582,7 @@ export function FileContent({
       },
     },
     {
-      title: "删除",
+      title: pick({ zh: "删除", en: "Delete", ja: "削除" }),
       icon: { sf: "trash", md: "delete" },
       destructive: true,
       section: "manage",
@@ -612,7 +616,7 @@ export function FileContent({
               onPress={onBack}
               hitSlop={compact ? 7 : 0}
               accessibilityRole="button"
-              accessibilityLabel={backLabel}
+              accessibilityLabel={backLabel ?? pick({ zh: "返回文件列表", en: "Back to files", ja: "ファイル一覧に戻る" })}
               style={({ pressed }) => ({
                 width: compact ? 30 : 44,
                 height: compact ? 30 : 44,
@@ -647,7 +651,7 @@ export function FileContent({
             }))}
             onPressAction={({ nativeEvent }) => items[Number(nativeEvent.event)]?.onPress?.()}
           >
-            <View accessibilityRole="button" accessibilityLabel="文件操作" style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}><Icon sf="ellipsis" md="more_vert" size={20} color={colors.accent} /></View>
+            <View accessibilityRole="button" accessibilityLabel={pick({ zh: "文件操作", en: "File actions", ja: "ファイル操作" })} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}><Icon sf="ellipsis" md="more_vert" size={20} color={colors.accent} /></View>
           </AppMenu>
         </View>
       ) : <>
@@ -676,7 +680,7 @@ export function FileContent({
             kind: "menu",
             key: "more",
             icon: { sf: "ellipsis", md: "more_vert" },
-            label: "更多",
+            label: pick({ zh: "更多", en: "More", ja: "その他" }),
             items,
           },
         ]}
@@ -686,18 +690,18 @@ export function FileContent({
       {editing ? <AcpFileEditor path={currentPath} onClose={() => { setEditing(false); setAttempt((value) => value + 1); }} /> : error ? (
         <ScrollableState>
           {error.tooLarge ? (
-            <EmptyState icon={{ sf: "doc.badge.ellipsis", md: "draft" }} title={error.message} message="可以保存到手机后用别的 App 打开。" action={saving.busy ? undefined : { title: "保存到文件", onPress: saving.save }} />
+            <EmptyState icon={{ sf: "doc.badge.ellipsis", md: "draft" }} title={error.message} message={pick({ zh: "可以保存到手机后用别的 App 打开。", en: "Save it to the phone and open it in another app.", ja: "端末に保存して別のアプリで開けます。" })} action={saving.busy ? undefined : { title: pick({ zh: "保存到文件", en: "Save to Files", ja: "ファイルに保存" }), onPress: saving.save }} />
           ) : (
-            <EmptyState icon={{ sf: "doc.questionmark", md: "draft" }} title="打不开这个文件" message={error.message} action={{ title: "重试", onPress: () => setAttempt((value) => value + 1) }} />
+            <EmptyState icon={{ sf: "doc.questionmark", md: "draft" }} title={pick({ zh: "打不开这个文件", en: "Can't open this file", ja: "このファイルを開けません" })} message={error.message} action={{ title: t("common.retry"), onPress: () => setAttempt((value) => value + 1) }} />
           )}
         </ScrollableState>
       ) : !file ? (
-        <ScrollableState><LoadingState label="正在读取…" /></ScrollableState>
+        <ScrollableState><LoadingState label={pick({ zh: "正在读取…", en: "Loading…", ja: "読み込み中…" })} /></ScrollableState>
       ) : file.kind === "image" && showSvgImage ? (
         <Image source={{ uri: `data:${file.mimeType};base64,${file.data}` }} style={{ flex: 1, margin: 16 }} contentFit="contain" />
       ) : file.kind === "binary" ? (
         <ScrollableState>
-          <EmptyState icon={{ sf: "doc", md: "description" }} title="这个文件没法预览" message={`${fileSize(file.size)} · 可以保存到手机后用别的 App 打开。`} action={saving.busy ? undefined : { title: "保存到文件", onPress: saving.save }} />
+          <EmptyState icon={{ sf: "doc", md: "description" }} title={pick({ zh: "这个文件没法预览", en: "Can't preview this file", ja: "このファイルはプレビューできません" })} message={`${fileSize(file.size)} · ${pick({ zh: "可以保存到手机后用别的 App 打开。", en: "Save it to the phone and open it in another app.", ja: "端末に保存して別のアプリで開けます。" })}`} action={saving.busy ? undefined : { title: pick({ zh: "保存到文件", en: "Save to Files", ja: "ファイルに保存" }), onPress: saving.save }} />
         </ScrollableState>
       ) : html ? (
         <><WebView source={html} originWhitelist={["*"]} javaScriptEnabled={false} domStorageEnabled={false} allowFileAccess={false} allowUniversalAccessFromFileURLs={false} onShouldStartLoadWithRequest={request => request.url === "about:blank" || request.url.startsWith("data:text/html")} />{footer}</>
@@ -716,10 +720,10 @@ export function FileContent({
       </ContentWidth>
       <TextPromptModal
         visible={renameOpen}
-        title="重命名文件"
+        title={pick({ zh: "重命名文件", en: "Rename File", ja: "ファイル名を変更" })}
         initialValue={name}
-        placeholder="输入新文件名"
-        confirmLabel="重命名"
+        placeholder={pick({ zh: "输入新文件名", en: "New file name", ja: "新しいファイル名" })}
+        confirmLabel={pick({ zh: "重命名", en: "Rename", ja: "名前を変更" })}
         busy={mutating}
         validate={(value) => {
           const check = renameTargetPath(currentPath, value);

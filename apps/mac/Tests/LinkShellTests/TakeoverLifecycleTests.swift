@@ -26,18 +26,18 @@ final class TakeoverLifecycleTests: XCTestCase {
     XCTAssertEqual(DesktopHostOwnership.readHostMode(home: dir.path), "app")
   }
 
-  @MainActor func testMenuBarHostModeEntriesIncludeQuitAllOnlyInServiceMode() {
+  /// The labels (and their language) are Electron's; the item only draws what it is sent.
+  @MainActor func testMenuBarDrawsTheEntriesItIsSent() {
     let target = NSObject()
-
-    let appEntries = MenuBar.hostModeQuitEntries(hostMode: "app")
-    let appMenu = MenuBar.menu(appEntries, target: target)
-    XCTAssertEqual(appMenu.items.map(\.title), ["退出 LinkShell"])
-    XCTAssertEqual(appMenu.items.compactMap { $0.representedObject as? String }, ["quit"])
-
-    let serviceEntries = MenuBar.hostModeQuitEntries(hostMode: "service")
-    let serviceMenu = MenuBar.menu(serviceEntries, target: target)
-    XCTAssertEqual(serviceMenu.items.map(\.title), ["退出桌面窗口（保持后台服务运行）", "停止后台服务并退出"])
-    XCTAssertEqual(serviceMenu.items.compactMap { $0.representedObject as? String }, ["quit", "quit-all"])
+    let menu = MenuBar.menu([
+      ["id": "quit", "label": "Close Window (Keep Background Service Running)"],
+      ["separator": true],
+      ["id": "quit-all", "label": "Stop Background Service and Quit"],
+      ["label": "no id: skipped"],
+    ], target: target)
+    XCTAssertEqual(menu.items.map(\.isSeparatorItem), [false, true, false])
+    XCTAssertEqual(menu.items.compactMap { $0.representedObject as? String }, ["quit", "quit-all"])
+    XCTAssertEqual(menu.items.last?.title, "Stop Background Service and Quit")
   }
 
   func testDesktopShellIdentifiesStandaloneBundlesAndStampsBundleEnv() {

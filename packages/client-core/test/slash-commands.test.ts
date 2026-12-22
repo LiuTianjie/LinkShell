@@ -48,6 +48,18 @@ const claudeConfig: SessionConfigOption[] = [
 ];
 
 describe("slash commands engine", () => {
+  it("shows a config command's values by their names and still sets the raw value", () => {
+    const zh = buildSlashCommands({ agent: "claude", config: claudeConfig, locale: "zh" });
+    const mode = zh.find((command) => command.name === "mode")!;
+    expect(mode.hint).not.toContain("acceptEdits");
+    expect(mode.hint?.split(" / ")).toHaveLength(3);
+    const en = buildSlashCommands({ agent: "claude", config: claudeConfig, locale: "en" });
+    expect(en.find((command) => command.name === "effort")?.hint).toBe("Low / Medium / High");
+    const shown = mode.hint!.split(" / ")[1]!;
+    expect(resolveSlashExecution({ text: `/mode ${shown}`, commands: zh, config: claudeConfig, agent: "claude", locale: "zh" })).toMatchObject({ kind: "execute", resolvedValue: "acceptEdits" });
+    expect(resolveSlashExecution({ text: "/mode acceptEdits", commands: zh, config: claudeConfig, agent: "claude", locale: "zh" })).toMatchObject({ kind: "execute", resolvedValue: "acceptEdits" });
+  });
+
   it("normalizes full-width slash and parses command + args", () => {
     expect(sideCommandName("codex")).toBe("side");
     expect(sideCommandName("claude")).toBe("btw");

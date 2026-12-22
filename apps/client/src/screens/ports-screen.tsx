@@ -8,6 +8,7 @@ import { usePageInsets } from "@/components/adaptive-page";
 import { Icon } from "@/components/icon";
 import { openPreview, PortRow } from "@/components/port-row";
 import { positionOf } from "@/components/session-row";
+import { useLocale } from "@/lib/locale";
 import { usePorts } from "@/lib/ports";
 import { SheetHeader } from "@/components/sheet-header";
 import { sheetBottom } from "@/lib/sheet-bottom";
@@ -27,6 +28,7 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 export function PortsScreen() {
   const { cwd } = useLocalSearchParams<{ cwd?: string }>();
   const insets = usePageInsets();
+  const { pick } = useLocale();
   const { ports, error } = usePorts();
   const [typed, setTyped] = useState("");
   const typedPort = Number(typed);
@@ -46,7 +48,7 @@ export function PortsScreen() {
   return (
     // No flex anywhere: the sheet fits its contents, and a flexed child has none to fit.
     <View>
-      <SheetHeader title="预览" />
+      <SheetHeader title={pick({ zh: "预览", en: "Preview", ja: "プレビュー" })} />
       <View style={{ overflow: "hidden" }}>
         <KeyboardAwareScrollView
           contentInsetAdjustmentBehavior="never"
@@ -58,7 +60,11 @@ export function PortsScreen() {
         >
           <Text style={[type.subhead, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>
             {/* Word joiners keep 热更新 on one line. */}
-            {"电脑上正在运行的网页，经加密通道在手机上打开，热\u2060更\u2060新照常工作。"}
+            {pick({
+              zh: "电脑上正在运行的网页，经加密通道在手机上打开，热\u2060更\u2060新照常工作。",
+              en: "Web pages running on your computer open on your phone through the encrypted channel. Hot reload keeps working.",
+              ja: "コンピュータで動いている Web ページを暗号化チャネル経由でスマホで開けます。ホットリロードもそのまま動きます。",
+            })}
           </Text>
 
           {ports === null ? (
@@ -68,7 +74,7 @@ export function PortsScreen() {
               <ActivityIndicator color={colors.secondaryLabel} />
             )
           ) : web.length ? (
-            <Section title="网页服务">
+            <Section title={pick({ zh: "网页服务", en: "Web servers", ja: "Web サーバー" })}>
               {web.map((entry, index) => (
                 <PortRow key={entry.port} entry={entry} position={positionOf(index, web.length)} />
               ))}
@@ -76,14 +82,14 @@ export function PortsScreen() {
           ) : (
             <View style={{ alignItems: "center", gap: 6, paddingVertical: 12 }}>
               <Icon sf="globe" md="language" size={28} color={colors.tertiaryLabel} />
-              <Text style={[type.subhead, { color: colors.secondaryLabel }]}>没有发现正在运行的网页</Text>
+              <Text style={[type.subhead, { color: colors.secondaryLabel }]}>{pick({ zh: "没有发现正在运行的网页", en: "No running web pages found", ja: "実行中の Web ページはありません" })}</Text>
               <Text style={[type.footnote, { color: colors.tertiaryLabel, textAlign: "center" }]}>
-                在电脑上运行 npm run dev 之类的命令，就会出现在这里
+                {pick({ zh: "在电脑上运行 npm run dev 之类的命令，就会出现在这里", en: "Run a command like npm run dev on your computer and it shows up here", ja: "コンピュータで npm run dev などを実行すると、ここに表示されます" })}
               </Text>
             </View>
           )}
 
-          <Section title="输入端口">
+          <Section title={pick({ zh: "输入端口", en: "Enter a port", ja: "ポートを入力" })}>
             <View
               style={{
                 flexDirection: "row",
@@ -114,7 +120,7 @@ export function PortsScreen() {
                 onPress={open}
                 disabled={!valid}
                 accessibilityRole="button"
-                accessibilityLabel="打开"
+                accessibilityLabel={pick({ zh: "打开", en: "Open", ja: "開く" })}
                 style={{
                   minHeight: 44,
                   paddingVertical: 10,
@@ -126,7 +132,7 @@ export function PortsScreen() {
                   opacity: valid ? 1 : 0.4,
                 }}
               >
-                <Text style={[type.subhead, { color: colors.onAccent, fontWeight: "600" }]}>打开</Text>
+                <Text style={[type.subhead, { color: colors.onAccent, fontWeight: "600" }]}>{pick({ zh: "打开", en: "Open", ja: "開く" })}</Text>
               </Pressable>
             </View>
           </Section>

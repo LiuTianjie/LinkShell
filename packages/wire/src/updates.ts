@@ -71,6 +71,14 @@ export const planEntrySchema = z.object({
 });
 export type PlanEntry = z.infer<typeof planEntrySchema>;
 
+/**
+ * Turn modes hosts send in `ls_turn.mode`: Antigravity's `/boost` (an orchestrator that delegates to
+ * deep investigator / coder agents), `/swarm` (workers on a shared board), `/teamwork` (a team
+ * of sub-agents), plan mode, and a turn that works toward an active goal.
+ */
+export const TURN_MODES = ["boost", "swarm", "teamwork", "plan", "goal"] as const;
+export type TurnMode = (typeof TURN_MODES)[number];
+
 export const stopReasonSchema = z.enum(["end_turn", "cancelled", "error", "max_tokens", "max_turn_requests", "refusal", "unknown"]).catch("unknown");
 export type StopReason = z.infer<typeof stopReasonSchema>;
 
@@ -240,6 +248,12 @@ export const sessionUpdateSchema = z.discriminatedUnion("sessionUpdate", [
     state: z.enum(["started", "ended"]),
     turnId: z.string().optional(),
     stopReason: stopReasonSchema.optional(),
+    /**
+     * On `started`: the way the agent was asked to work this turn (`TURN_MODES` lists the known
+     * ones). A string on the wire, so a newer host can name a mode an older app shows as nothing;
+     * anything malformed is dropped rather than failing the update. Absent: an ordinary turn.
+     */
+    mode: z.string().max(64).optional().catch(undefined),
   }),
   z.object({
     sessionUpdate: z.literal("ls_permission"),

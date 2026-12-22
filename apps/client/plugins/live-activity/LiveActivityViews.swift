@@ -20,18 +20,18 @@ struct ActivityCountsView: View {
       if state.runningCount + state.waitingCount + state.failedCount > 1 {
         ViewThatFits(in: .horizontal) {
           if !isWidthLimited {
-            countsRow(spacing: 10, runningLabel: "进行中", waitingLabel: "等你处理", failedLabel: "出错")
+            countsRow(spacing: 10, runningLabel: appText(zh: "进行中", en: "running", ja: "実行中"), waitingLabel: appText(zh: "等你处理", en: "need you", ja: "確認待ち"), failedLabel: appText(zh: "出错", en: "failed", ja: "エラー"))
           }
-          countsRow(spacing: isWidthLimited ? 6 : 8, runningLabel: "运行", waitingLabel: "待处理", failedLabel: "出错")
+          countsRow(spacing: isWidthLimited ? 6 : 8, runningLabel: appText(zh: "运行", en: "running", ja: "実行"), waitingLabel: appText(zh: "待处理", en: "waiting", ja: "待ち"), failedLabel: appText(zh: "出错", en: "failed", ja: "エラー"))
           compactDotCountsRow
         }
       } else {
         Link(destination: activityURL(state.deepLink) ?? collectionURL(computerKey)) {
           ViewThatFits(in: .horizontal) {
             if !isWidthLimited {
-              detailLabel("查看详情")
+              detailLabel(appText(zh: "查看详情", en: "View Details", ja: "詳細を表示"))
             }
-            detailLabel("详情")
+            detailLabel(appText(zh: "详情", en: "Details", ja: "詳細"))
           }
           .foregroundColor(.white.opacity(0.62))
           .frame(minHeight: minTapHeight)
@@ -51,20 +51,28 @@ struct ActivityCountsView: View {
 
   private func countsRow(spacing: CGFloat, runningLabel: String, waitingLabel: String, failedLabel: String) -> some View {
     HStack(spacing: spacing) {
-      count(state.runningCount, color: .white.opacity(0.58), label: runningLabel, accessibilityLabel: "进行中", filter: "running")
-      count(state.waitingCount, color: ActivityPalette.waiting, label: waitingLabel, accessibilityLabel: "等你处理", filter: "attention")
-      count(state.failedCount, color: ActivityPalette.danger, label: failedLabel, accessibilityLabel: "出错", filter: "failed")
+      count(state.runningCount, color: .white.opacity(0.58), label: runningLabel, accessibilityLabel: Self.runningWord, filter: "running")
+      count(state.waitingCount, color: ActivityPalette.waiting, label: waitingLabel, accessibilityLabel: Self.waitingWord, filter: "attention")
+      count(state.failedCount, color: ActivityPalette.danger, label: failedLabel, accessibilityLabel: Self.failedWord, filter: "failed")
     }
     .fixedSize(horizontal: true, vertical: false)
   }
 
   private var compactDotCountsRow: some View {
     HStack(spacing: 7) {
-      dotCount(state.runningCount, color: .white.opacity(0.62), accessibilityLabel: "进行中", filter: "running")
-      dotCount(state.waitingCount, color: ActivityPalette.waiting, accessibilityLabel: "等你处理", filter: "attention")
-      dotCount(state.failedCount, color: ActivityPalette.danger, accessibilityLabel: "出错", filter: "failed")
+      dotCount(state.runningCount, color: .white.opacity(0.62), accessibilityLabel: Self.runningWord, filter: "running")
+      dotCount(state.waitingCount, color: ActivityPalette.waiting, accessibilityLabel: Self.waitingWord, filter: "attention")
+      dotCount(state.failedCount, color: ActivityPalette.danger, accessibilityLabel: Self.failedWord, filter: "failed")
     }
     .fixedSize(horizontal: true, vertical: false)
+  }
+
+  // What VoiceOver says a count's tasks are: "Show 2 running tasks".
+  private static var runningWord: String { appText(zh: "进行中", en: "running", ja: "実行中") }
+  private static var waitingWord: String { appText(zh: "等你处理", en: "waiting", ja: "確認待ち") }
+  private static var failedWord: String { appText(zh: "出错", en: "failed", ja: "エラー") }
+  private static func showTasks(_ value: Int, _ word: String) -> String {
+    appText(zh: "查看 \(value) 个\(word)任务", en: "Show \(value) \(word) tasks", ja: "\(word)のタスク \(value) 件を表示")
   }
 
   @ViewBuilder private func count(_ value: Int, color: Color, label: String, accessibilityLabel: String, filter: String) -> some View {
@@ -75,7 +83,7 @@ struct ActivityCountsView: View {
           .foregroundColor(color)
           .frame(minHeight: minTapHeight)
       }
-      .accessibilityLabel("查看 \(value) 个\(accessibilityLabel)任务")
+      .accessibilityLabel(Self.showTasks(value, accessibilityLabel))
     }
   }
 
@@ -89,7 +97,7 @@ struct ActivityCountsView: View {
         .foregroundColor(color)
         .frame(minHeight: minTapHeight)
       }
-      .accessibilityLabel("查看 \(value) 个\(accessibilityLabel)任务")
+      .accessibilityLabel(Self.showTasks(value, accessibilityLabel))
     }
   }
 }
@@ -107,7 +115,7 @@ struct TaskPagerView: View {
       let currentIndex = (state.selectedIndex(activityID: activityID) ?? 0) + 1
       let tapHeight: CGFloat = isWidthLimited ? 32 : 36
       HStack(spacing: 0) {
-        if showsArrows, #available(iOS 17.0, *) { pageButton(-1, symbol: "chevron.left", label: "上一个任务") }
+        if showsArrows, #available(iOS 17.0, *) { pageButton(-1, symbol: "chevron.left", label: appText(zh: "上一个任务", en: "Previous task", ja: "前のタスク")) }
         Link(destination: collectionURL(computerKey)) {
           if isWidthLimited {
             Text("\(currentIndex)/\(tasks.count)")
@@ -133,8 +141,11 @@ struct TaskPagerView: View {
             .frame(minWidth: 24, minHeight: tapHeight)
           }
         }
-        .accessibilityLabel("当前第 \(currentIndex) 个，共 \(tasks.count) 个任务，查看全部任务")
-        if showsArrows, #available(iOS 17.0, *) { pageButton(1, symbol: "chevron.right", label: "下一个任务") }
+        .accessibilityLabel(appText(
+          zh: "当前第 \(currentIndex) 个，共 \(tasks.count) 个任务，查看全部任务",
+          en: "Task \(currentIndex) of \(tasks.count). Show all tasks",
+          ja: "\(tasks.count) 件中 \(currentIndex) 件目。すべてのタスクを表示"))
+        if showsArrows, #available(iOS 17.0, *) { pageButton(1, symbol: "chevron.right", label: appText(zh: "下一个任务", en: "Next task", ja: "次のタスク")) }
       }
       .foregroundColor(.white.opacity(0.72))
       .fixedSize()
@@ -207,7 +218,7 @@ struct ActivityStatusLink: View {
     Link(destination: collectionURL(computerKey, filter: filter)) {
       StatusIndicatorView(state: state, size: size, showsCount: false)
     }
-    .accessibilityHint("查看这类任务")
+    .accessibilityHint(appText(zh: "查看这类任务", en: "Shows tasks like this one", ja: "この種類のタスクを表示"))
   }
 }
 
@@ -241,7 +252,7 @@ struct LockScreenBannerView: View {
         }
         .multilineTextAlignment(.leading)
       }
-      .accessibilityHint("打开当前任务详情")
+      .accessibilityHint(appText(zh: "打开当前任务详情", en: "Opens this task", ja: "このタスクを開く"))
       ActivityFooterView(activityID: context.activityID, state: state, computerKey: context.attributes.computerKey)
     }
     .padding(.horizontal, 16)

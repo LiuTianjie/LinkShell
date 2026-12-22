@@ -20,6 +20,11 @@ export interface ErrorBoundaryProps {
   resetKeys?: readonly unknown[];
   onReset?: () => void;
   className?: string;
+  /**
+   * `inline`: one line (icon, text, small retry) with no card, for boundaries around single
+   * rows of a list. Its text defaults to `itemFailed`; `fallbackDescription` is not shown.
+   */
+  variant?: "card" | "inline";
 }
 
 interface ErrorBoundaryState {
@@ -100,10 +105,28 @@ export class ErrorBoundary extends Component<
       return this.props.children;
     }
 
+    const labels = getPrimitiveLabels();
+    if (this.props.variant === "inline") {
+      const { fallbackTitle = labels.itemFailed, retryLabel = labels.retry, className } =
+        this.props;
+      // Plain inline elements: readable on one line even before any stylesheet targets them.
+      return (
+        <div className={cn("ls-error-boundary--inline", className)} role="alert">
+          <span className="ls-error-boundary__icon" aria-hidden="true">
+            <DesktopIcon name="alert-circle" size="xs" />
+          </span>{" "}
+          <span className="ls-error-boundary__inline-text">{fallbackTitle}</span>{" "}
+          <Button variant="ghost" size="xs" onClick={this.handleReset}>
+            {retryLabel}
+          </Button>
+        </div>
+      );
+    }
+
     const {
-      fallbackTitle = getPrimitiveLabels().panelFailed,
+      fallbackTitle = labels.panelFailed,
       fallbackDescription,
-      retryLabel = getPrimitiveLabels().retry,
+      retryLabel = labels.retry,
       className,
     } = this.props;
     const scrubbedMessage = error.message ? scrubTelemetryString(error.message) : "";
@@ -138,7 +161,7 @@ export class ErrorBoundary extends Component<
               leadingIcon="copy"
               onClick={this.handleCopySummary}
             >
-              {copied ? "已复制摘要" : "复制错误摘要"}
+              {copied ? labels.copiedErrorSummary : labels.copyErrorSummary}
             </Button>
           </div>
         </div>

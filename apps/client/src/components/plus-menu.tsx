@@ -1,6 +1,7 @@
 import type { MenuAction } from "@react-native-menu/menu";
 import { AppMenu } from "@/components/app-menu";
 import { View } from "react-native";
+import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { Icon } from "./icon";
 
@@ -21,17 +22,18 @@ export interface PlusMenuProps {
 
 /** The composer's "+": photos, camera and the agent's slash commands. */
 export function PlusMenu({ canAttachImages, canAttachAudio, canAttachFiles, hasCommands, onPickPhoto, onTakePhoto, onPickAudio, onPickFile, onCommands, disabled }: PlusMenuProps) {
+  const { pick } = useLocale();
   const actions: MenuAction[] = [
     ...(canAttachImages
       ? [
-          { id: "photo", title: "照片", image: "photo.on.rectangle" },
-          { id: "camera", title: "拍照", image: "camera" },
+          { id: "photo", title: pick({ zh: "照片", en: "Photos", ja: "写真" }), image: "photo.on.rectangle" },
+          { id: "camera", title: pick({ zh: "拍照", en: "Camera", ja: "カメラ" }), image: "camera" },
         ]
       : []),
     // A sheet with a search field, not a submenu: an agent can have over a hundred.
-    ...(hasCommands ? [{ id: "commands", title: "命令", image: "command" }] : []),
-    ...(canAttachAudio ? [{ id: "audio", title: "音频文件", image: "waveform" }] : []),
-    ...(canAttachFiles ? [{ id: "file", title: "文件内容", image: "doc" }] : []),
+    ...(hasCommands ? [{ id: "commands", title: pick({ zh: "命令", en: "Commands", ja: "コマンド" }), image: "command" }] : []),
+    ...(canAttachAudio ? [{ id: "audio", title: pick({ zh: "音频文件", en: "Audio File", ja: "音声ファイル" }), image: "waveform" }] : []),
+    ...(canAttachFiles ? [{ id: "file", title: pick({ zh: "文件内容", en: "File Contents", ja: "ファイルの内容" }), image: "doc" }] : []),
   ];
   return (
     <AppMenu
@@ -48,7 +50,7 @@ export function PlusMenu({ canAttachImages, canAttachAudio, canAttachFiles, hasC
     >
       <View
         accessibilityRole="button"
-        accessibilityLabel="添加"
+        accessibilityLabel={pick({ zh: "添加", en: "Add", ja: "追加" })}
         pointerEvents={disabled ? "none" : "auto"}
         style={{
           width: 44,

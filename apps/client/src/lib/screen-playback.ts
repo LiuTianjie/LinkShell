@@ -1,3 +1,5 @@
+import { t } from "@linkshell/client-core";
+import { currentLocale, localText } from "./locale-text";
 import type { ScreenMode, ScreenPacing, ScreenWidth } from "./settings";
 
 export type ScreenPlaybackMode = "native" | "standard" | "relay";
@@ -47,7 +49,7 @@ export function resolveScreenPlaybackFailure(params: {
     description,
     takenMessage,
     idleMessage,
-    defaultFailureMessage = "屏幕显示已中断，请重新连接",
+    defaultFailureMessage = localText({ zh: "屏幕显示已中断，请重新连接", en: "The screen stopped. Reconnect to continue.", ja: "画面の表示が中断しました。再接続してください" }),
     wasLive = false,
     canAutoReconnect = false,
   } = params;
@@ -141,10 +143,11 @@ export function formatScreenConnectionPath(params: {
     : params.playback === "standard"
       ? params.videoPath
       : null;
-  if (mediaPath === "lan") return "局域网直连";
-  if (mediaPath === "direct") return "直连";
-  if (mediaPath === "relay") return "经中转服务器";
-  return params.streamVia === "direct" || params.isDirectComputer ? "直连" : "经网关中转";
+  const direct = () => localText({ zh: "直连", en: "Direct", ja: "直接接続" });
+  if (mediaPath === "lan") return t(currentLocale(), "connection.lanDirect");
+  if (mediaPath === "direct") return direct();
+  if (mediaPath === "relay") return localText({ zh: "经中转服务器", en: "Via relay server", ja: "リレーサーバー経由" });
+  return params.streamVia === "direct" || params.isDirectComputer ? direct() : localText({ zh: "经网关中转", en: "Via gateway", ja: "ゲートウェイ経由" });
 }
 
 /** Host WebSocket control payload toggling remote audio streaming. */

@@ -73,7 +73,7 @@ final class FusionStubApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let actions = dockItems.filter { ($0["section"] as? String) != "recent" }
 
     if !recents.isEmpty {
-      let header = NSMenuItem(title: "最近打开", action: nil, keyEquivalent: "")
+      let header = NSMenuItem(title: FusionStubText.recent, action: nil, keyEquivalent: "")
       header.isEnabled = false
       menu.addItem(header)
       for entry in recents {
@@ -95,7 +95,7 @@ final class FusionStubApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(item)
       }
     } else {
-      let fallback = NSMenuItem(title: "打开新窗口", action: #selector(performDockMenuItem(_:)), keyEquivalent: "")
+      let fallback = NSMenuItem(title: FusionStubText.newWindow, action: #selector(performDockMenuItem(_:)), keyEquivalent: "")
       fallback.target = self
       fallback.representedObject = [Int]()
       menu.addItem(fallback)
@@ -298,7 +298,7 @@ final class FusionStubApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
           let message = info["message"] as? String, !message.isEmpty else { return nil }
     let at = (info["at"] as? NSNumber)?.doubleValue ?? 0
     guard Date().timeIntervalSince1970 * 1000 - at < 120_000 else { return nil }
-    return message
+    return FusionStubText.hubFailure(reason: info["reason"] as? String, message: message)
   }
 
   static func dial(_ path: String) -> Int32? {
@@ -735,6 +735,9 @@ final class StubConnectingWindow: NSObject {
     panel.center()
     title.stringValue = FusionStubText.connecting(computer)
     title.font = .systemFont(ofSize: 14, weight: .semibold)
+    // A long computer name is cut in the middle instead of stretching the panel past its 380 pt.
+    title.lineBreakMode = .byTruncatingMiddle
+    title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     detail.stringValue = FusionStubText.stillConnecting
     detail.textColor = .secondaryLabelColor
     detail.font = .systemFont(ofSize: 12)
@@ -767,6 +770,7 @@ final class StubConnectingWindow: NSObject {
       stack.topAnchor.constraint(equalTo: content.topAnchor),
       stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
       detail.widthAnchor.constraint(equalToConstant: 340),
+      header.widthAnchor.constraint(lessThanOrEqualToConstant: 340),
     ])
     panel.contentView = content
   }

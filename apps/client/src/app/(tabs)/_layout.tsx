@@ -2,6 +2,7 @@ import { NativeTabs } from "expo-router/unstable-native-tabs";
 import { Platform } from "react-native";
 import { FloatingTabs, type FloatingTab } from "@/components/floating-tabs";
 import { PadTabs } from "@/components/pad";
+import { sessionNeedsAttention } from "@linkshell/client-core";
 import { useClient } from "@/lib/client";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
@@ -9,7 +10,8 @@ import { colors } from "@/theme/colors";
 function useWaitingCount(): number {
   return useClient((state) => {
     let count = 0;
-    for (const session of Object.values(state.sessions)) if (!session.archived && session.state === "waiting") count++;
+    // The same test the home list, the Dock badge and the desktop use: an unanswered question counts too.
+    for (const session of Object.values(state.sessions)) if (!session.archived && sessionNeedsAttention(session)) count++;
     return count;
   });
 }

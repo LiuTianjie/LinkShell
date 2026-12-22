@@ -15,6 +15,7 @@ import {
 import { useActions, useClient, useConnection, useConnectionStatus } from "@/lib/client";
 import { listComputers, reconnectRelays, useComputers } from "@/lib/computers";
 import { bindNetworkPathSupport } from "@/lib/socket";
+import { currentLocale } from "@/lib/locale-text";
 import {
   createNotificationActionCoordinator,
   resolveNotificationRoute,
@@ -227,7 +228,7 @@ export async function dispatchNotificationAction(
     const requestId = action.requestId ?? perm?.requestId;
     let optionId = action.optionId;
     if (!optionId && perm?.options?.length) {
-      const choices = permissionChoices(perm.options);
+      const choices = permissionChoices(perm.options, currentLocale());
       const preferred =
         action.kind === "approve"
           ? choices.find((c) => c.role === "allow") ?? choices.find((c) => c.role === "always")

@@ -57,12 +57,13 @@ export function SheetHeader({
           </Pressable>
           <Text
             accessibilityRole="header"
-            numberOfLines={2}
+            numberOfLines={1}
             style={[type.headline, { flex: 1, minWidth: 0, color: colors.label }]}
           >
             {title}
           </Text>
-          {actions.map((action) => (
+          {/* Only the prominent action keeps its label: two labelled actions left the title ~30dp at 360dp and overflowed at 320dp. */}
+          {actions.map((action) => action.prominent ? (
             <Pressable
               key={action.key}
               onPress={action.onPress}
@@ -103,6 +104,18 @@ export function SheetHeader({
                 {action.label}
               </Text>
             </Pressable>
+          ) : (
+            <Pressable
+              key={action.key}
+              onPress={action.onPress}
+              disabled={action.disabled}
+              accessibilityRole="button"
+              accessibilityLabel={action.label}
+              accessibilityState={{ disabled: Boolean(action.disabled) }}
+              style={({ pressed }) => ({ ...button, flexShrink: 0, opacity: action.disabled ? 0.4 : pressed ? 0.6 : 1 })}
+            >
+              <Icon {...action.icon} size={21} color={colors.accent} />
+            </Pressable>
           ))}
         </View>
       </>
@@ -126,8 +139,8 @@ export function SheetHeader({
       {Platform.OS === "ios" ? (
         <>
           <Stack.Toolbar placement="left">
-            <Stack.Toolbar.Button icon="xmark" accessibilityLabel="关闭" onPress={onClose}>
-              关闭
+            <Stack.Toolbar.Button icon="xmark" accessibilityLabel={t("common.close")} onPress={onClose}>
+              {t("common.close")}
             </Stack.Toolbar.Button>
           </Stack.Toolbar>
           <Stack.Toolbar placement="right">
@@ -150,7 +163,7 @@ export function SheetHeader({
         <Stack.Screen
           options={{
             headerLeft: () => (
-              <Pressable onPress={onClose} accessibilityRole="button" accessibilityLabel="关闭" style={button}>
+              <Pressable onPress={onClose} accessibilityRole="button" accessibilityLabel={t("common.close")} style={button}>
                 <Icon sf="xmark" md="close" size={22} color={colors.label} />
               </Pressable>
             ),

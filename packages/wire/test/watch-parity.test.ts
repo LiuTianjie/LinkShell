@@ -5,7 +5,10 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { terminalState } from "../src/live-activity.js";
 import type { SessionSummary, TerminalInfo } from "../src/model.js";
+import type { TextLocale } from "../src/text.js";
 import { buildWatchSnapshot } from "../src/watch.js";
+
+const LOCALES: TextLocale[] = ["zh", "en", "ja"];
 
 interface ParityFixtureCase {
   name: string;
@@ -153,6 +156,38 @@ const PARITY_FIXTURES: ParityFixtureCase[] = [
       },
     },
   },
+  {
+    name: "activity, idle and ended terminals say the same words on both sides",
+    online: true,
+    sessions: [
+      makeSession({ id: "s-think", state: "running", activity: { kind: "thinking" } }),
+      makeSession({ id: "s-read", state: "running", activity: { kind: "tool", toolKind: "read", title: "Read src/app.ts" } }),
+      makeSession({ id: "s-bare", state: "running" }),
+      makeSession({ id: "s-done", state: "idle" }),
+      makeSession({ id: "s-err", state: "error" }),
+      makeSession({ id: "s-ask", state: "waiting", pendingPermissions: 1 }),
+    ],
+    terminals: [
+      makeTerminal({ id: "t-int", title: "node", interrupted: true, activeAt: 3000 }),
+      makeTerminal({ id: "t-exit", title: "make", exitCode: 2, activeAt: 2900 }),
+      makeTerminal({ id: "t-ok", title: "pnpm", exitCode: 0, activeAt: 2800 }),
+      makeTerminal({ id: "t-run", title: "vitest", command: "pnpm test", activeAt: 2700 }),
+      makeTerminal({ id: "t-idle", title: "-zsh", activeAt: 2600 }),
+    ],
+    expected: {
+      waitingCount: 1,
+      runningCount: 4, // three running sessions + t-run
+      failedCount: 2, // s-err + t-exit
+      completedCount: 1,
+      terminalPhases: {
+        "t-int": "completed",
+        "t-exit": "failed",
+        "t-ok": "completed",
+        "t-run": "running",
+        "t-idle": "completed",
+      },
+    },
+  },
 ];
 
 describe("Watch snapshot runningCount / failedCount parity (TS wire <-> Swift WatchSnapshotBuilder)", () => {
@@ -221,6 +256,7 @@ let identity = try WatchIdentity().peer
 let machine = WatchMachine(id: identity.id, signKey: identity.signKey, boxKey: identity.boxKey, name: "Mac", platform: "darwin", online: true, via: "paired")
 var results: [[String: Any]] = []
 for fixture in fixtures {
+  var words: [String: Any] = [:]
   let online = fixture["online"] as! Bool
   let sessionsList = fixture["sessions"] as! [[String: Any]]
   let terminalsList = fixture["terminals"] as! [[String: Any]]
@@ -228,6 +264,18 @@ for fixture in fixtures {
   for s in sessionsList { sessions[s["id"] as! String] = s }
   var terminals: [String: [String: Any]] = [:]
   for t in terminalsList { terminals[t["id"] as! String] = t }
+  for language in WatchLanguage.allCases {
+    let json = try WatchSnapshotBuilder.snapshot(
+      gateway: URL(string: "https://example.com")!, machine: machine, machines: [machine], online: online,
+      sessions: sessions, terminals: terminals, histories: [:], outputs: [:], info: [:], projects: [], language: language
+    )
+    let decoded = try JSONDecoder().decode(WatchSnapshot.self, from: Data(json.utf8))
+    var cards: [String: String] = [:]
+    for card in decoded.terminals { cards[card.id] = card.title + "|" + card.subtitle }
+    var subtitles: [String: String] = [:]
+    for card in decoded.sessions where card.phase != "stale" { subtitles[card.id] = card.subtitle }
+    words[language.rawValue] = ["terminals": cards, "sessions": subtitles]
+  }
   let json = try WatchSnapshotBuilder.snapshot(
     gateway: URL(string: "https://example.com")!,
     machine: machine,
@@ -250,6 +298,7 @@ for fixture in fixtures {
     "failedCount": snapshot.failedCount,
     "completedCount": snapshot.completedCount,
     "terminalPhases": phases,
+    "words": words,
   ])
 }
 let out = try JSONSerialization.data(withJSONObject: results)
@@ -262,6 +311,7 @@ print(String(decoding: out, as: UTF8.self))
           "xcrun",
           [
             "swiftc",
+            join(swiftDir, "WatchLanguage.swift"),
             join(swiftDir, "WatchCrypto.swift"),
             join(swiftDir, "WatchRelay.swift"),
             join(swiftDir, "WatchSnapshotBuilder.swift"),
@@ -281,6 +331,7 @@ print(String(decoding: out, as: UTF8.self))
           failedCount: number;
           completedCount: number;
           terminalPhases: Record<string, string>;
+          words: Record<TextLocale, { terminals: Record<string, string>; sessions: Record<string, string> }>;
         }>;
 
         expect(swiftResults).toHaveLength(PARITY_FIXTURES.length);
@@ -305,6 +356,24 @@ print(String(decoding: out, as: UTF8.self))
             expect(swift.terminalPhases[card.id]).toBe(card.phase);
           }
           expect(swift.terminalPhases).toEqual(fixture.expected.terminalPhases);
+          // The watch's own snapshot says what the phone's would, in each of the three languages.
+          for (const locale of LOCALES) {
+            const phone = buildWatchSnapshot("Mac", fixture.sessions, fixture.terminals, fixture.online, {
+              computerKey: "relay:mac-1",
+              locale,
+            });
+            const terminals = Object.fromEntries(phone.terminals.map((card) => [card.id, `${card.title}|${card.subtitle}`]));
+            const sessions = Object.fromEntries(
+              phone.sessions.filter((card) => card.phase !== "stale").map((card) => [card.id, card.subtitle]),
+            );
+            // The phone keeps fewer cards than the watch: compare the ones it keeps.
+            const pick = (all: Record<string, string>, keys: Record<string, string>) =>
+              Object.fromEntries(Object.keys(keys).map((id) => [id, all[id]]));
+            expect(
+              { terminals: pick(swift.words[locale].terminals, terminals), sessions: pick(swift.words[locale].sessions, sessions) },
+              `${fixture.name} (${locale})`,
+            ).toEqual({ terminals, sessions });
+          }
         }
       } finally {
         rmSync(dir, { recursive: true, force: true });

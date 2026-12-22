@@ -1,12 +1,14 @@
 import type { SessionDriver } from "@linkshell/wire";
 import { View } from "react-native";
 import { Text } from "@/components/fixed-text";
+import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 import { Icon } from "./icon";
 
 /** Who is driving a handoff session: the desktop terminal or this phone. A grey tag either way: it's a fact, not a state. */
 export function DriverChip({ driver }: { driver?: SessionDriver }) {
+  const { pick } = useLocale();
   if (driver !== "desktop" && driver !== "remote") return null;
   const desktop = driver === "desktop";
   return (
@@ -29,7 +31,7 @@ export function DriverChip({ driver }: { driver?: SessionDriver }) {
         color={colors.secondaryLabel}
       />
       <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>
-        {desktop ? "电脑" : "手机"}
+        {desktop ? pick({ zh: "电脑", en: "Computer", ja: "PC" }) : pick({ zh: "手机", en: "Phone", ja: "スマホ" })}
       </Text>
     </View>
   );

@@ -2,7 +2,7 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { emptyView } from "@linkshell/client-core";
 import type { SessionNotice, SessionSummary } from "@linkshell/wire";
 import { DESKTOP_LOCAL, DESKTOP_SHORTCUTS, FOCUS_COMPOSER_EVENT, matchesShortcut } from "@/bridge";
-import { isLocalHostUnavailable, useManagement, useT, type Connection } from "@/core";
+import { isLocalHostUnavailable, useLocalHostState, useT, type Connection } from "@/core";
 import { DesktopIcon } from "@/icons";
 import { Button, ErrorBoundary, IconButton, Input, isImeComposing } from "@/primitives";
 import { LocalHostRecovery } from "../shell/LocalHostRecovery";
@@ -30,7 +30,7 @@ export function SessionWorkspace({
   sessionId,
 }: SessionWorkspaceProps) {
   const copy = useSessionCopy();
-  const mgmt = useManagement();
+  const mgmt = useLocalHostState();
   const connection = useSessionConnection(computerKey);
   const sessionKey = sessionKeyOf(computerKey, sessionId);
   const ui = useSessionUi(computerKey, sessionId);
@@ -118,8 +118,8 @@ export function SessionWorkspace({
     if (!connection && computerKey === DESKTOP_LOCAL && isLocalHostUnavailable(mgmt)) {
       return (
         <div
-          className="ls-session-workspace"
-          style={{ alignItems: "center", justifyContent: "center", padding: 24 }}
+          className="ls-session-workspace ls-session-workspace--placeholder"
+          data-padded="true"
         >
           <LocalHostRecovery compact />
         </div>
@@ -128,10 +128,9 @@ export function SessionWorkspace({
 
     return (
       <div
-        className="ls-session-workspace"
-        style={{ alignItems: "center", justifyContent: "center" }}
+        className="ls-session-workspace ls-session-workspace--placeholder"
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "var(--ls-fg-3)" }}>
+        <div className="ls-session-workspace__status">
           <DesktopIcon name="spinner" size="sm" />
           <span>{connection ? copy.sessionNotFound : copy.connectingComputer}</span>
         </div>
@@ -211,11 +210,10 @@ export function SessionWorkspace({
       {notices.map((notice) => (
         <div
           key={notice.id}
-          className="ls-notice-card"
-          style={{ borderRadius: 0, borderInline: 0, borderTop: 0, alignItems: "center" }}
+          className="ls-notice-card ls-notice-card--strip"
         >
           <DesktopIcon name="info" size="xs" />
-          <span style={{ flex: 1 }}>
+          <span className="ls-notice-card__text">
             <strong>{notice.title}</strong>
             {notice.description ? ` · ${notice.description}` : ""}
           </span>
@@ -230,13 +228,16 @@ export function SessionWorkspace({
         </div>
       ))}
 
-      <ErrorBoundary resetKeys={[computerKey, sessionId]}>
+      {/* Separate boundaries: a timeline fault must leave the message box usable, and the reverse. */}
+      <ErrorBoundary resetKeys={[computerKey, sessionId]} source="session-timeline">
         <TimelineView
           connection={connection}
           session={fallbackSession}
           systemNote={systemNote}
         />
+      </ErrorBoundary>
 
+      <ErrorBoundary resetKeys={[computerKey, sessionId]} source="session-composer">
         <SessionComposer
           connection={connection}
           session={fallbackSession}

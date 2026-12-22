@@ -305,7 +305,7 @@ enum DesktopCommand {
             try DesktopStartup.run { try DesktopCommand.run($0, timeout: 45) }
           }.value
           recoveryProblem = nil
-          event("桌面启动：后台服务\(snapshot?.status == "running" ? "已就绪" : "需要检查")")
+          event(snapshot?.status == "running" ? "桌面启动：后台服务已就绪" : "桌面启动：后台服务需要检查")
         } catch let error as DesktopStartup.Failure {
           switch error {
           case .recovery: recoveryProblem = error.localizedDescription
@@ -353,13 +353,19 @@ enum DesktopCommand {
           return
         }
         let next = try JSONDecoder().decode(DesktopSnapshot.self, from: data)
-        if next.status != snapshot?.status { event(next.status == "running" ? "本机服务已连接" : "本机服务：\(next.status == "stopped" ? "已停止" : "无法连接")") }
+        if next.status != snapshot?.status { event(next.status == "running" ? "本机服务已连接" : next.status == "stopped" ? "本机服务：已停止" : "本机服务：无法连接") }
         if let before = snapshot?.gateway?.status, before != next.gateway?.status { event("网关连接状态已变化") }
         if next.status == "running", next.error == nil { startupProblem = nil }
-        snapshot = next; problem = next.error ?? recoveryProblem ?? startupProblem
+        snapshot = next
+        let nextProblem = next.error ?? recoveryProblem ?? startupProblem
+        if problem != nextProblem { problem = nextProblem }
         let allowed = await Task.detached { (Permissions.recording(), Permissions.trusted(), VirtualMicManager.shared.isDriverLoaded(), VirtualMicManager.shared.bundledDriverPath() != nil) }.value
-        recording = allowed.0; control = allowed.1; permissionsKnown = true
-        virtualMicInstalled = allowed.2; virtualMicBundled = allowed.3
+        // Polled every 5 s: an unchanged value must not publish, or every view and the status item redraw for nothing.
+        if recording != allowed.0 { recording = allowed.0 }
+        if control != allowed.1 { control = allowed.1 }
+        if !permissionsKnown { permissionsKnown = true }
+        if virtualMicInstalled != allowed.2 { virtualMicInstalled = allowed.2 }
+        if virtualMicBundled != allowed.3 { virtualMicBundled = allowed.3 }
       } catch {
         if !busy, revision == snapshotRevision {
           snapshot = nil
@@ -389,7 +395,7 @@ enum DesktopCommand {
       if enabled { try SMAppService.mainApp.register() }
       else { try SMAppService.mainApp.unregister() }
       loginItemMessage = ""
-    } catch { loginItemMessage = "无法修改开机启动：\(error.localizedDescription)" }
+    } catch { loginItemMessage = DesktopText.loginItemFailed(error.localizedDescription) }
     refreshLoginItem()
   }
 
@@ -431,8 +437,8 @@ enum DesktopCommand {
               let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let version = body["version"] as? String else { throw URLError(.badServerResponse) }
         latest = version
-        updateMessage = snapshot?.cliVersion == nil ? "最新稳定版 \(version)；当前 CLI 版本未知" : (newVersion ? "有新版本 \(version)" : "当前已是最新稳定版")
-      } catch { updateMessage = "检查失败：\(error.localizedDescription)" }
+        updateMessage = snapshot?.cliVersion == nil ? DesktopText.latestUnknownCurrent(version) : (newVersion ? DesktopText.newVersion(version) : "当前已是最新稳定版")
+      } catch { updateMessage = DesktopText.checkFailed(error.localizedDescription) }
     }
   }
 
@@ -547,7 +553,7 @@ enum DesktopCommand {
   }
 
   func installCommand() {
-    do { commandMessage = "已安装：\(try DesktopRuntime.installCommand())。请将 ~/.local/bin 加入 PATH。" }
+    do { commandMessage = DesktopText.cliInstalled(try DesktopRuntime.installCommand()) }
     catch { commandMessage = error.localizedDescription }
   }
 
@@ -562,7 +568,7 @@ enum DesktopCommand {
         try? file.seek(toOffset: length > 65536 ? length - 65536 : 0)
         return String(decoding: (try? file.readToEnd()) ?? Data(), as: UTF8.self)
       }.value
-      log = text
+      if log != text { log = text }
     }
   }
 

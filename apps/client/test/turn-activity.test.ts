@@ -14,6 +14,13 @@ describe("conversation activity feedback", () => {
     expect(turnActivity(input)).toBeUndefined();
   });
 
+  it("words the phone's own states in the app's language", () => {
+    const progress = { clientMessageId: "one", phase: "sending" as const, afterSeq: 0 };
+    expect(turnActivity({ ...input, progress, locale: "en" })?.label).toBe("Sending…");
+    expect(turnActivity({ ...input, progress, locale: "ja" })?.label).toBe("送信中…");
+    expect(turnActivity({ ...input, online: false, locale: "en" })?.label).toBe("Disconnected, waiting to reconnect…");
+  });
+
   it("keeps long-running tools and observed sessions visibly active without text chunks", () => {
     expect(turnActivity({ ...input, session: { ...session, state: "running" } })).toMatchObject({ label: "正在运行…", animated: true });
     expect(turnActivity({ ...input, session: { ...session, state: "running", activity: { kind: "tool", title: "pnpm test", toolKind: "execute" } } })?.label).toContain("pnpm test");
@@ -52,5 +59,22 @@ describe("conversation activity feedback", () => {
       animated: true,
       tone: "active",
     });
+  });
+  it("says what the session waits for in the shared words", () => {
+    const waiting = { ...session, state: "waiting" as const };
+    expect(turnActivity({ ...input, session: waiting })?.label).toBe("等你处理");
+    expect(turnActivity({ ...input, session: { ...waiting, permission: { requestId: "p", title: "Run?", options: [{ optionId: "y", name: "Yes", kind: "allow_once" }] } } })?.label).toBe("等你确认");
+    expect(turnActivity({ ...input, locale: "en", session: { ...waiting, asyncQuestions: [{ id: "q", title: "Which?", options: [] }] } as never })?.label).toBe("Awaiting answer");
+  });
+
+  it("names the running turn's mode while it runs (a /boost turn from an older log)", () => {
+    const view = {
+      turnActive: true, permissions: [], turnStartedAt: 1,
+      items: [{ kind: "user" as const, id: "agy:user:2478", ts: 1, blocks: [{ type: "text" as const, text: "/boost 把问题彻查一遍" }] }],
+    };
+    const running = { ...input, session: { ...session, state: "running" as const }, view: view as never };
+    expect(turnActivity(running)?.label).toBe("深度思考 · 思考中…");
+    expect(turnActivity({ ...running, locale: "en" })?.label).toBe("Boost · Thinking…");
+    expect(turnActivity({ ...running, view: { ...view, turnActive: false } as never })?.label).not.toContain("深度思考");
   });
 });

@@ -77,24 +77,28 @@ export function UsageDashboard({ report }: { report: UsageReport }) {
           },
         ]}
       >
-        <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 10 }}>
-          <View style={{ flex: 1, gap: 2 }}>
-            <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600" }]}>
-              {t("usage.estimatedApiValue")}
-            </Text>
-            <Text style={[type.title1, { color: colors.label, fontVariant: ["tabular-nums"] }]}>
-              {formatApiComputeValue(estimatedUsd)}
-            </Text>
+        {/* Amount above the counters, not beside them: side by side the 28pt amount broke inside the number on a narrow phone. */}
+        <View style={{ gap: 2 }}>
+          <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600" }]}>
+            {t("usage.estimatedApiValue")}
+          </Text>
+          <Text
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.6}
+            style={[type.title1, { color: colors.label, fontVariant: ["tabular-nums"] }]}
+          >
+            {formatApiComputeValue(estimatedUsd)}
+          </Text>
+        </View>
+        <View style={{ flexDirection: "row", gap: 24 }}>
+          <View style={{ flexShrink: 1, gap: 2 }}>
+            <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel }]}>{t("usage.remoteTurns")}</Text>
+            <Text numberOfLines={1} style={[type.headline, { color: colors.label, fontVariant: ["tabular-nums"] }]}>{remoteTurns.toLocaleString()}</Text>
           </View>
-          <View style={{ flexDirection: "row", gap: 16 }}>
-            <View style={{ alignItems: "flex-end", gap: 2 }}>
-              <Text style={[type.caption, { color: colors.secondaryLabel }]}>{t("usage.remoteTurns")}</Text>
-              <Text style={[type.headline, { color: colors.label, fontVariant: ["tabular-nums"] }]}>{remoteTurns.toLocaleString()}</Text>
-            </View>
-            <View style={{ alignItems: "flex-end", gap: 2 }}>
-              <Text style={[type.caption, { color: colors.secondaryLabel }]}>{t("usage.remoteApprovals")}</Text>
-              <Text style={[type.headline, { color: colors.accent, fontVariant: ["tabular-nums"] }]}>{remoteApprovals.toLocaleString()}</Text>
-            </View>
+          <View style={{ flexShrink: 1, gap: 2 }}>
+            <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel }]}>{t("usage.remoteApprovals")}</Text>
+            <Text numberOfLines={1} style={[type.headline, { color: colors.accent, fontVariant: ["tabular-nums"] }]}>{remoteApprovals.toLocaleString()}</Text>
           </View>
         </View>
         <Text style={[type.caption, { color: colors.tertiaryLabel }]}>
@@ -149,7 +153,8 @@ export function UsageDashboard({ report }: { report: UsageReport }) {
                             maxWidth: 32,
                             height: value ? Math.max(3, (value / maximum) * CHART) : 0,
                             backgroundColor: colors.accent,
-                            borderRadius: report.daily.length > 7 ? 2 : 5,
+                            // Clamped to half the width, so narrow month bars still get round ends.
+                            borderRadius: radius.chip,
                             borderCurve: "continuous",
                             opacity: lit ? 1 : 0.3,
                           }}
@@ -163,11 +168,13 @@ export function UsageDashboard({ report }: { report: UsageReport }) {
                 })}
               </View>
             </View>
-            <View style={{ width: 36, height: CHART }}>
+            {/* 46 fits "100.0K" at 12pt; at 36 the unit wrapped out of the 16pt-tall label. */}
+            <View style={{ width: 46, height: CHART }}>
               {[1, 0.5, 0].map((share) => (
                 <Text
                   key={share}
-                  style={[type.caption, { position: "absolute", top: (1 - share) * CHART - type.caption.lineHeight / 2, height: type.caption.lineHeight, color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}
+                  numberOfLines={1}
+                  style={[type.caption, { position: "absolute", left: 0, right: 0, textAlign: "right", top: (1 - share) * CHART - type.caption.lineHeight / 2, height: type.caption.lineHeight, color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}
                 >
                   {compact(Math.round(maximum * share))}
                 </Text>

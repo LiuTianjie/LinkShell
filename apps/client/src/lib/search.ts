@@ -1,6 +1,7 @@
 import type { SessionSummary, TerminalInfo } from "@linkshell/wire";
 import { agentLook } from "@/theme/agents";
 import { plainPreview, sessionTitle } from "./describe";
+import { currentLocale, pickLocaleText } from "./locale-text";
 
 // Searching the home page: sessions and terminals are found by what their rows say.
 
@@ -31,5 +32,7 @@ export function sessionMatches(session: SessionSummary, words: string[]): boolea
 
 /** By the command it was started with, what runs in it now, and its directory. */
 export function terminalMatches(terminal: TerminalInfo, words: string[]): boolean {
-  return found(words, [terminal.command, terminal.title, terminal.cwd, "终端"]);
+  // The Chinese word stays searchable in every language, beside the one the row shows.
+  const word = pickLocaleText(currentLocale(), { zh: "终端", en: "terminal", ja: "ターミナル" });
+  return found(words, [terminal.command, terminal.title, terminal.cwd, "终端", word]);
 }

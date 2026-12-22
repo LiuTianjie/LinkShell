@@ -1375,11 +1375,46 @@ describe("Slice 2B-5: Non-Unmounting SystemHostModal, SignInPairModal & LocalPai
     }
   });
 
+  it("draws only the appended log lines on a flush, not every line again", async () => {
+    const { appendHostLog, flushHostLog, setHostLog } = await import("../src/core");
+    const { SystemLogPage } = await import("../src/features/system/SystemLogPage");
+    const line = (n: number, text: string) =>
+      `2026-12-22T10:${String(Math.floor(n / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}.000Z ${text}\n`;
+    act(() => {
+      root.render(
+        <I18nProvider>
+          <SystemLogPage />
+        </I18nProvider>,
+      );
+    });
+    // The page reads the log once on mount; the text below replaces whatever that read returned.
+    await flushAsync(6);
+    act(() => {
+      setHostLog(Array.from({ length: 200 }, (_, i) => line(i, `row ${i}`)).join(""), "/tmp/host.log");
+    });
+    expect(container.querySelectorAll(".ls-log-entry")).toHaveLength(200);
+
+    const drawn = vi.spyOn(Date.prototype, "toISOString");
+    try {
+      act(() => {
+        appendHostLog(line(200, "row 200"));
+        flushHostLog();
+      });
+      expect(container.querySelectorAll(".ls-log-entry")).toHaveLength(201);
+      // The previous last line is parsed again (a chunk may continue it), so at most two rows draw.
+      expect(drawn.mock.calls.length).toBeLessThanOrEqual(2);
+    } finally {
+      drawn.mockRestore();
+      act(() => setHostLog(""));
+    }
+  });
+
   it("applies real-time SSE pairing.done and incremental log chunks and renders unified LocalHostRecovery actions", async () => {
     const {
       applyPushedPairingDone,
       appendHostLog,
       createLocalPairingOffer,
+      flushHostLog,
       setHostLog,
     } = await import("../src/core");
     const { LocalHostRecovery } = await import("../src/features/shell");
@@ -1394,6 +1429,8 @@ describe("Slice 2B-5: Non-Unmounting SystemHostModal, SignInPairModal & LocalPai
     // 2. Live SSE log helpers populate and append cleanly.
     setHostLog("line 1\n", "/tmp/host.log");
     appendHostLog("line 2\n");
+    // Chunks are batched (HOST_LOG_FLUSH_MS); flushing writes them at once.
+    flushHostLog();
     expect(managementStore.getState().log).toBe("line 1\nline 2\n");
     expect(managementStore.getState().logPath).toBe("/tmp/host.log");
 

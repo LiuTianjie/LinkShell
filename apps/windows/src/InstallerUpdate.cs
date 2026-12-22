@@ -25,35 +25,35 @@ namespace LinkShell.Windows {
 
         internal static InstallerUpdate Parse(string[] args) {
             if (args.Length == 0) return null;
-            if (args[0] != "--update") throw new ArgumentException("无法识别安装参数，请重新打开安装程序。");
+            if (args[0] != "--update") throw new ArgumentException(InstallerText.UnknownArguments);
             var values = new Dictionary<string, string>(StringComparer.Ordinal);
             for (int i = 1; i < args.Length; i += 2) {
                 string key = args[i];
-                if ((key != "--target" && key != "--home" && key != "--ready" && key != "--wait-pid") || i + 1 >= args.Length || values.ContainsKey(key)) throw new ArgumentException("更新参数不完整或重复。");
+                if ((key != "--target" && key != "--home" && key != "--ready" && key != "--wait-pid") || i + 1 >= args.Length || values.ContainsKey(key)) throw new ArgumentException(InstallerText.ArgumentsIncompleteOrRepeated);
                 values.Add(key, args[i + 1]);
             }
-            if (values.Count != 4) throw new ArgumentException("更新参数不完整。");
+            if (values.Count != 4) throw new ArgumentException(InstallerText.ArgumentsIncomplete);
             int pid;
-            if (!Int32.TryParse(values["--wait-pid"], out pid) || pid <= 0 || pid == Process.GetCurrentProcess().Id) throw new ArgumentException("更新进程参数无效。");
+            if (!Int32.TryParse(values["--wait-pid"], out pid) || pid <= 0 || pid == Process.GetCurrentProcess().Id) throw new ArgumentException(InstallerText.InvalidProcessArgument);
             string target = Absolute(values["--target"]), home = Absolute(values["--home"]), ready = Absolute(values["--ready"]);
-            if (String.Equals(target, Path.GetPathRoot(target), StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("更新目录无效。");
-            if (String.Equals(home, target, StringComparison.OrdinalIgnoreCase) || home.StartsWith(target + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("LinkShell 数据目录位于应用目录内，请先将数据移到应用目录外再更新。");
+            if (String.Equals(target, Path.GetPathRoot(target), StringComparison.OrdinalIgnoreCase)) throw new ArgumentException(InstallerText.InvalidTarget);
+            if (String.Equals(home, target, StringComparison.OrdinalIgnoreCase) || home.StartsWith(target + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new ArgumentException(InstallerText.DataInsideApp);
             foreach (string file in new[] { "LinkShell.exe", "resources/app/package.json", "LinkShell.Screen.exe", "standalone.json", "runtime/node.exe", "runtime/cli/dist/cli/src/index.js" }) {
-                if (!File.Exists(Path.Combine(target, file))) throw new IOException("更新目录不是完整的 LinkShell 桌面安装：" + target);
+                if (!File.Exists(Path.Combine(target, file))) throw new IOException(InstallerText.NotDesktopInstall(target));
             }
             EnsureDataOutsideBundle(target, home);
             string installer;
             using (var current = Process.GetCurrentProcess()) installer = ProcessImagePath(current);
             string installerDirectory = Path.GetDirectoryName(installer);
-            if (Path.GetFileName(ready) != "ready" || File.Exists(ready) || !SameExistingEntry(Path.GetDirectoryName(ready), installerDirectory, true)) throw new ArgumentException("更新交接文件位置无效。");
-            if (WithinDirectory(ResolvedDirectory(installerDirectory, false), ResolvedDirectory(target, false))) throw new ArgumentException("请从安装目录外启动更新程序。");
+            if (Path.GetFileName(ready) != "ready" || File.Exists(ready) || !SameExistingEntry(Path.GetDirectoryName(ready), installerDirectory, true)) throw new ArgumentException(InstallerText.InvalidReadyFile);
+            if (WithinDirectory(ResolvedDirectory(installerDirectory, false), ResolvedDirectory(target, false))) throw new ArgumentException(InstallerText.RunOutsideTarget);
             Process waiting = null;
             try {
                 try { waiting = Process.GetProcessById(pid); }
                 catch (ArgumentException) { }
                 if (waiting != null) {
                     try {
-                        if (!waiting.HasExited && !SameExistingEntry(ProcessImagePath(waiting), Path.Combine(target, "LinkShell.exe"), false)) throw new ArgumentException("请求更新的进程与安装目录不匹配。");
+                        if (!waiting.HasExited && !SameExistingEntry(ProcessImagePath(waiting), Path.Combine(target, "LinkShell.exe"), false)) throw new ArgumentException(InstallerText.ParentMismatch);
                     } catch (InvalidOperationException) {
                         if (!waiting.HasExited) throw;
                     }
@@ -63,20 +63,20 @@ namespace LinkShell.Windows {
         }
 
         static string Absolute(string value) {
-            if (String.IsNullOrWhiteSpace(value) || !Path.IsPathRooted(value) || value.IndexOf('"') >= 0 || value.IndexOf('\0') >= 0) throw new ArgumentException("更新路径必须是完整路径。");
+            if (String.IsNullOrWhiteSpace(value) || !Path.IsPathRooted(value) || value.IndexOf('"') >= 0 || value.IndexOf('\0') >= 0) throw new ArgumentException(InstallerText.PathNotAbsolute);
             bool drive = value.Length >= 3 && Char.IsLetter(value[0]) && value[1] == ':' && (value[2] == '\\' || value[2] == '/');
-            if (!drive && !value.StartsWith(@"\\", StringComparison.Ordinal)) throw new ArgumentException("更新路径必须是完整路径。");
+            if (!drive && !value.StartsWith(@"\\", StringComparison.Ordinal)) throw new ArgumentException(InstallerText.PathNotAbsolute);
             // .NET expands existing 8.3 names, unlike Node's path.resolve. The original home
             // spelling participates in the desktop scope and Host pipe name, so keep that spelling.
             var buffer = new StringBuilder(512);
             uint length = GetFullPathNameW(value, (uint)buffer.Capacity, buffer, IntPtr.Zero);
             if (length == 0) throw PathFailure(value, Marshal.GetLastWin32Error());
             if (length >= buffer.Capacity) {
-                if (length > 32768) throw new ArgumentException("更新路径过长。");
+                if (length > 32768) throw new ArgumentException(InstallerText.PathTooLong);
                 buffer = new StringBuilder((int)length + 1);
                 length = GetFullPathNameW(value, (uint)buffer.Capacity, buffer, IntPtr.Zero);
                 if (length == 0) throw PathFailure(value, Marshal.GetLastWin32Error());
-                if (length >= buffer.Capacity) throw new ArgumentException("更新路径发生变化。");
+                if (length >= buffer.Capacity) throw new ArgumentException(InstallerText.PathChanged);
             }
             string full = buffer.ToString();
             return String.Equals(full, Path.GetPathRoot(full), StringComparison.OrdinalIgnoreCase) ? full : full.TrimEnd(Path.DirectorySeparatorChar);
@@ -115,8 +115,8 @@ namespace LinkShell.Windows {
                 if (QueryFullProcessImageNameW(process.Handle, 0, buffer, ref length)) return buffer.ToString();
                 error = Marshal.GetLastWin32Error();
             }
-            if (process.HasExited) throw new InvalidOperationException("进程已退出。");
-            throw new IOException("无法验证更新进程：" + new Win32Exception(error).Message);
+            if (process.HasExited) throw new InvalidOperationException(InstallerText.ProcessExited);
+            throw new IOException(InstallerText.CannotVerifyProcess(new Win32Exception(error).Message));
         }
 
         static bool SameExistingEntry(string first, string second, bool directory) {
@@ -131,7 +131,7 @@ namespace LinkShell.Windows {
                 if (handle.IsInvalid) throw PathFailure(path, Marshal.GetLastWin32Error());
                 HandleFileInformation information;
                 if (!GetFileInformationByHandle(handle, out information)) throw PathFailure(path, Marshal.GetLastWin32Error());
-                if (((information.Attributes & 0x10) != 0) != directory) throw new IOException("更新路径类型不匹配：" + path);
+                if (((information.Attributes & 0x10) != 0) != directory) throw new IOException(InstallerText.PathTypeMismatch(path));
                 return information;
             }
         }
@@ -142,8 +142,8 @@ namespace LinkShell.Windows {
 
         static void EnsureDataOutsideBundle(string target, string home) {
             string realTarget = ResolvedDirectory(target, false), realHome = ResolvedDirectory(home, true);
-            if (String.Equals(realTarget, Path.GetPathRoot(realTarget), StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("应用目录实际指向磁盘根目录，无法安全更新。");
-            if (WithinDirectory(realHome, realTarget)) throw new ArgumentException("LinkShell 数据目录实际位于应用目录内，请先将数据移到应用目录外再更新。");
+            if (String.Equals(realTarget, Path.GetPathRoot(realTarget), StringComparison.OrdinalIgnoreCase)) throw new ArgumentException(InstallerText.TargetIsDriveRoot);
+            if (WithinDirectory(realHome, realTarget)) throw new ArgumentException(InstallerText.DataActuallyInsideApp);
         }
 
         static string ResolvedDirectory(string path, bool allowMissingTail) {
@@ -156,16 +156,16 @@ namespace LinkShell.Windows {
                     if (!handle.IsInvalid) {
                         HandleFileInformation information;
                         if (!GetFileInformationByHandle(handle, out information)) throw PathFailure(candidate, Marshal.GetLastWin32Error());
-                        if ((information.Attributes & 0x10) == 0) throw new IOException("更新路径不是目录：" + candidate);
+                        if ((information.Attributes & 0x10) == 0) throw new IOException(InstallerText.NotDirectory(candidate));
                         var buffer = new StringBuilder(512);
                         uint size = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, 0);
                         if (size == 0) throw PathFailure(candidate, Marshal.GetLastWin32Error());
                         if (size >= buffer.Capacity) {
-                            if (size > 32768) throw new IOException("无法验证更新目录的实际位置：路径过长。");
+                            if (size > 32768) throw new IOException(InstallerText.ResolveTooLong);
                             buffer = new StringBuilder((int)size + 1);
                             size = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, 0);
                             if (size == 0) throw PathFailure(candidate, Marshal.GetLastWin32Error());
-                            if (size >= buffer.Capacity) throw new IOException("无法验证更新目录的实际位置：路径发生变化。");
+                            if (size >= buffer.Capacity) throw new IOException(InstallerText.ResolveChanged);
                         }
                         string resolved = buffer.ToString();
                         if (resolved.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) resolved = @"\\" + resolved.Substring(8);
@@ -181,13 +181,13 @@ namespace LinkShell.Windows {
                     if (attributes != UInt32.MaxValue || (attributesError != 2 && attributesError != 3)) throw PathFailure(candidate, attributes == UInt32.MaxValue ? attributesError : error);
                 }
                 string ancestor = Path.GetDirectoryName(candidate);
-                if (String.IsNullOrEmpty(ancestor) || String.Equals(ancestor, candidate, StringComparison.OrdinalIgnoreCase)) throw new IOException("无法验证更新目录的实际位置：" + path);
+                if (String.IsNullOrEmpty(ancestor) || String.Equals(ancestor, candidate, StringComparison.OrdinalIgnoreCase)) throw new IOException(InstallerText.CannotResolve(path));
                 tail.Add(Path.GetFileName(candidate));
                 candidate = ancestor;
             }
         }
 
-        static IOException PathFailure(string path, int error) { return new IOException("无法验证更新目录的实际位置：" + path + "\n" + new Win32Exception(error).Message); }
+        static IOException PathFailure(string path, int error) { return new IOException(InstallerText.CannotResolve(path) + "\n" + new Win32Exception(error).Message); }
 
         internal void ValidatePaths() { EnsureDataOutsideBundle(Target, Home); }
 
@@ -206,7 +206,7 @@ namespace LinkShell.Windows {
             var elapsed = Stopwatch.StartNew();
             while (parent != null && !parent.HasExited) {
                 cancellation.ThrowIfCancellationRequested();
-                if (elapsed.ElapsedMilliseconds >= 60000) throw new TimeoutException("LinkShell 尚未退出。请保存内容并从托盘退出，再点击重试更新。");
+                if (elapsed.ElapsedMilliseconds >= 60000) throw new TimeoutException(InstallerText.DesktopNotQuit);
                 parent.WaitForExit(200);
             }
             // Chromium's renderer/GPU children and Electron's native viewer (`LinkShell.Viewer.exe`) can
@@ -215,7 +215,7 @@ namespace LinkShell.Windows {
             // until `InstallerEngine` runs `prepare-update` + `ReleaseTargetHelpers`.
             while (DesktopRunning()) {
                 cancellation.ThrowIfCancellationRequested();
-                if (elapsed.ElapsedMilliseconds >= 60000) throw new TimeoutException("LinkShell 后台窗口进程尚未退出，请稍后点击重试更新。");
+                if (elapsed.ElapsedMilliseconds >= 60000) throw new TimeoutException(InstallerText.WindowProcessesNotQuit);
                 cancellation.WaitHandle.WaitOne(200);
             }
             cancellation.ThrowIfCancellationRequested();
@@ -257,7 +257,7 @@ namespace LinkShell.Windows {
         internal void Launch() {
             var start = new ProcessStartInfo(Path.Combine(Target, "LinkShell.exe"), "--home " + Quote(Home)) { UseShellExecute = false, WorkingDirectory = Target };
             start.EnvironmentVariables["LINKSHELL_HOME"] = Home;
-            using (var process = Process.Start(start)) { if (process == null) throw new IOException("未能启动 LinkShell。"); }
+            using (var process = Process.Start(start)) { if (process == null) throw new IOException(InstallerText.LaunchFailed); }
         }
 
         // Windows doubles backslashes before the closing quote, including a home at a drive root.

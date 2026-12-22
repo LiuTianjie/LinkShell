@@ -90,6 +90,8 @@ export interface CodexThreadState {
   midTurn?: boolean;
   /** Items seen starting and not yet finished. A tool that finishes without having been seen to start is reported whole. */
   begun?: Set<string>;
+  /** Tool cards opened in the active turn and not yet finished, by item type. */
+  openTools?: Map<string, string>;
   /** Output streamed for tools that were already running when the thread was joined mid-turn. */
   joinedUnderWay?: Map<string, string>;
   /** Streaming digest of live command output deltas so completion avoids duplicating identical output. */
@@ -101,9 +103,18 @@ export interface CodexThreadState {
  * that only reads it from disk (another process runs it) sees a turn that
  * stopped without an end, which is how it reports an interrupted one too —
  * except that an interrupted turn has the time it ended.
+ *
+ * `joined`: the thread was read through the server that runs it (it resumed there). That server
+ * says `inProgress` of a turn it runs, so a turn without an end in it is one whose process died
+ * (a host or app-server killed mid-turn): it can't go on, and nothing in it can be answered.
  */
-export function turnUnderWay(turn: CodexTurn | undefined): boolean {
-  return turn?.status === "inProgress" || (turn?.status === "interrupted" && turn.completedAt == null);
+export function turnUnderWay(turn: CodexTurn | undefined, joined = false): boolean {
+  return turn?.status === "inProgress" || (!joined && turnCutOff(turn));
+}
+
+/** A turn read back without an end: still running in another process, or cut off when its process died. */
+export function turnCutOff(turn: CodexTurn | undefined): boolean {
+  return turn?.status === "interrupted" && turn.completedAt == null;
 }
 
 /** Codex's own review instruction, recorded as a user message inside the review. */
@@ -241,6 +252,8 @@ function commandStatus(status: unknown): ToolCallStatus {
       return "completed";
     case "failed":
     case "declined":
+    // (Only a collab call can be interrupted: it didn't get to do its work.)
+    case "interrupted":
       return "failed";
     default:
       return "in_progress";
@@ -627,10 +640,12 @@ function toolFinish(
   const id = str(item.id);
   if (!id) return undefined;
   if (item.type === "subAgentActivity" && !toolStart(item)) return undefined;
+  // A finished item says how it ended. One still `inProgress` here comes from a turn that is over
+  // (history leaves out what a running turn still runs): its end never came, it stopped with its turn.
   const update: Extract<SessionUpdate, { sessionUpdate: "tool_call_update" }> = {
     sessionUpdate: "tool_call_update",
     toolCallId: id,
-    status: item.status === undefined ? "completed" : commandStatus(item.status) === "in_progress" ? "completed" : commandStatus(item.status),
+    status: item.status === undefined ? "completed" : commandStatus(item.status) === "in_progress" ? "failed" : commandStatus(item.status),
   };
   switch (item.type) {
     case "commandExecution":
@@ -735,7 +750,8 @@ export function itemToHistory(raw: Json, lookup?: McpToolLookup): HistoryItem | 
   }
 }
 
-export function threadToHistory(thread: CodexThread, lookup?: McpToolLookup): HistoryItem[] {
+/** `joined`: read through the server that runs the thread (see `turnUnderWay`). */
+export function threadToHistory(thread: CodexThread, lookup?: McpToolLookup, joined = false): HistoryItem[] {
   const history: HistoryItem[] = [];
   for (const turn of thread.turns ?? []) {
     // Codex reports turn times in seconds.
@@ -750,7 +766,7 @@ export function threadToHistory(thread: CodexThread, lookup?: McpToolLookup): Hi
       else if (item.type === "exitedReviewMode") reviewing = false;
       if (isReviewPrompt(item, reviewing)) continue;
       // Still running (a command in a turn under way): history is what has finished.
-      if (item.status === "inProgress" && turnUnderWay(turn)) continue;
+      if (item.status === "inProgress" && turnUnderWay(turn, joined)) continue;
       const entry = itemToHistory(item, lookup);
       if (entry) {
         turnEntries.push({
@@ -760,7 +776,7 @@ export function threadToHistory(thread: CodexThread, lookup?: McpToolLookup): Hi
       }
     }
     // Preserve finished-turn completion time on its final answer so clients can show accurate turn duration.
-    if (!turnUnderWay(turn) && completedTs !== undefined && (ts === undefined || completedTs >= ts) && turnEntries.length > 1) {
+    if (!turnUnderWay(turn, joined) && completedTs !== undefined && (ts === undefined || completedTs >= ts) && turnEntries.length > 1) {
       for (let i = turnEntries.length - 1; i >= 0; i -= 1) {
         if (turnEntries[i]!.finalCandidate) {
           turnEntries[i]!.entry = { ...turnEntries[i]!.entry, ts: completedTs };
@@ -789,18 +805,19 @@ export function threadToHistory(thread: CodexThread, lookup?: McpToolLookup): Hi
 }
 
 /** A spawn returning says nothing about whether its agent is still working. */
-export function subagentHistory(thread: CodexThread, lookup?: McpToolLookup): HistoryItem[] {
+export function subagentHistory(thread: CodexThread, lookup?: McpToolLookup, joined = false): HistoryItem[] {
   return (thread.turns ?? []).flatMap((turn) => {
     const ts = (value: number | null | undefined) => value == null ? undefined : value < 1e12 ? value * 1000 : value;
     const history: HistoryItem[] = [{
       itemId: `turn-start:${turn.id}`,
       ts: ts(turn.startedAt),
       updates: [{ sessionUpdate: "ls_turn", state: "started", turnId: turn.id }],
-    }, ...threadToHistory({ ...thread, turns: [turn] }, lookup)];
-    if (!turnUnderWay(turn)) history.push({
+    }, ...threadToHistory({ ...thread, turns: [turn] }, lookup, joined)];
+    if (!turnUnderWay(turn, joined)) history.push({
       itemId: `turn-end:${turn.id}`,
       ts: ts(turn.completedAt),
-      updates: [{ sessionUpdate: "ls_turn", state: "ended", turnId: turn.id, stopReason: stopReasonOf(turn.status) }],
+      // (One that never got an end was cut off with its process: no one stopped it.)
+      updates: [{ sessionUpdate: "ls_turn", state: "ended", turnId: turn.id, stopReason: turnCutOff(turn) ? "unknown" : stopReasonOf(turn.status) }],
     });
     return history;
   });
@@ -974,6 +991,16 @@ export function mapNotification(
           ),
         );
       }
+      // An interrupted or failed turn can leave tools that never report their end: they stopped with it.
+      // A command may be a background terminal that outlives the turn (its end comes later, as a task),
+      // so commands stay open; anything that does report later is shown whole with its own status.
+      const stopped = turn?.status === "interrupted" || turn?.status === "failed";
+      for (const [itemId, type] of state.openTools ?? []) {
+        if (!stopped || type === "commandExecution") continue;
+        updates.push(out({ sessionUpdate: "tool_call_update", toolCallId: itemId, status: "failed" }));
+        state.begun?.delete(itemId);
+      }
+      state.openTools = undefined;
       state.activeTurnId = undefined;
       state.reviewing = false;
       state.streamed = undefined;
@@ -1220,6 +1247,9 @@ export function mapNotification(
         ];
       }
       const start = toolStart(item, lookup);
+      // A compaction item carries no status: begun, it is running until its item/completed.
+      if (start && item.type === "contextCompaction") start.status = "in_progress";
+      if (start && itemId && start.status !== "completed" && start.status !== "failed") (state.openTools ??= new Map()).set(itemId, str(item.type) ?? "");
       return start ? [...retracted, out(start)] : retracted;
     }
     case "item/completed": {
@@ -1228,6 +1258,7 @@ export function mapNotification(
       if (!item || !itemId) return [];
       const phase = messagePhase(item.phase) ?? state.phases?.get(itemId);
       state.phases?.delete(itemId);
+      state.openTools?.delete(itemId);
       const begun = state.begun?.delete(itemId) === true;
       if (!begun && (state.midTurn || !MESSAGE_ITEMS.has(str(item.type) ?? ""))) {
         // Only its end was seen (it began before the thread was joined, or in

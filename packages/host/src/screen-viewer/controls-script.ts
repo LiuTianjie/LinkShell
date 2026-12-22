@@ -463,6 +463,9 @@ function layout() {
     sheetDock = onLeft ? "left" : "right";
     const edge = chrome.clear ? 12 : Math.max(12, onLeft ? controlInset.left : controlInset.right), top = Math.max(controlInset.top, 12);
     const width = Math.min(320, Math.max(180, Math.round(safe.w * 0.42)), Math.max(1, safe.w - 24));
+    const names = shortcutGrid(width, 3);
+    sheet.classList.toggle("three", false);
+    sheet.classList.toggle("tight", names.small);
     sheet.style.width = width + "px";
     sheet.style.height = Math.max(1, v.h - top - Math.max(controlInset.bottom, 12)) + "px";
     sheet.style.left = (onLeft ? v.x + edge : v.x + v.w - edge - width) + "px";
@@ -475,7 +478,11 @@ function layout() {
     const most = Math.max(1, divided ? safe.h - 16 : v.h - inset.top - edge - 8);
     const height = document.activeElement === naming ? most : Math.min(most, clamp(Math.round(v.h * 0.5), 260, 400));
     const top = divided ? upper ? safe.y + 8 : safe.y + safe.h - edge - height : v.y + v.h - edge - height;
-    sheet.style.width = Math.max(1, (divided ? safe.w : v.w) - side * 2) + "px";
+    const width = Math.max(1, (divided ? safe.w : v.w) - side * 2);
+    const names = divided ? { columns: 0, small: false } : shortcutGrid(width, 4);
+    sheet.classList.toggle("three", names.columns === 3);
+    sheet.classList.toggle("tight", names.small);
+    sheet.style.width = width + "px";
     sheet.style.height = height + "px";
     sheet.style.left = (divided ? safe.x + side : v.x + side) + "px";
     sheet.style.top = top + "px";
@@ -554,8 +561,9 @@ function layout() {
     panel.style.top = placed.y + "px";
     drawPopover(panel);
   }
-  toast.style.left = safe.x + safe.w / 2 + "px";
-  toast.style.maxWidth = Math.max(1, Math.min(420, safe.w - 24)) + "px";
+  // Over the picture, whatever is open beside or under it (the toast stands above the panels too).
+  toast.style.left = area.x + area.w / 2 + "px";
+  toast.style.maxWidth = Math.max(1, Math.min(420, area.w - 24)) + "px";
   toast.style.top = area.y + 14 + "px";
   place();
   animatePresentation();
@@ -572,7 +580,7 @@ function place() {
 let pendingLayout = 0;
 function requestLayout() {
   if (pendingLayout) return;
-  pendingLayout = requestAnimationFrame(() => { pendingLayout = 0; layout(); });
+  pendingLayout = requestAnimationFrame(() => { pendingLayout = 0; browserInsets(); layout(); });
 }
 addEventListener("resize", requestLayout);
 if (window.visualViewport) {
@@ -718,7 +726,8 @@ function releaseInput() {
   clearTimeout(settling);
   clearTimeout(toastTimer);
   clearTimeout(disarming);
-  clearInterval(statusTimer);
+  // Not the connection readout's timer: an open panel keeps reading across a new resolution or a return
+  // from the background (closeMenu stops it).
   clearTimeout(controls.timer);
   if (gesture) clearTimeout(gesture.hold);
   for (const id of touches.keys()) { try { stage.releasePointerCapture(id); } catch {} }
@@ -1425,10 +1434,8 @@ function explain(was) {
   if (!control.trusted) {
     // The system's own dialog, on the computer, once.
     if (!control.prompted) { control.prompted = true; send({ t: "prompt" }); }
-    const who = control.app ? "「" + control.app + "」" : "LinkShell";
-    if (lang === "en") return hint("Remote control is not yet allowed on the computer. Open System Settings › Privacy & Security › Accessibility and enable " + (control.app || "LinkShell") + ", or run linkshell screen on the Mac.", 0, "permission");
-    if (lang === "ja") return hint("PC でリモート操作がまだ許可されていません。「システム設定 › プライバシーとセキュリティ › アクセシビリティ」で " + (control.app || "LinkShell") + " をオンにするか、PC で linkshell screen を実行してください。", 0, "permission");
-    return hint("电脑还没有允许被控制。电脑上已经打开「系统设置 › 隐私与安全性 › 辅助功能」，把" + who + "的开关打开，这里会自动继续；人不在电脑旁，回去后运行 linkshell screen 即可。", 0, "permission");
+    const copy = L(), who = control.app ? copy.appQuoted.replace("{name}", () => control.app) : "LinkShell";
+    return hint(copy.permissionHint.replace("{app}", () => who), 0, "permission");
   }
   clearHint("permission");
   if (!was) hint(HINTS[mode]);
@@ -1459,6 +1466,7 @@ function closeMenu() {
   presentPopover(menu, false);
   presentPopover(connection, false);
   clearInterval(statusTimer);
+  statusTimer = 0;
   wake();
   syncHardwareKeys(false);
   return true;

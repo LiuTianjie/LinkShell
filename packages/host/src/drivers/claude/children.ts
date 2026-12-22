@@ -56,6 +56,31 @@ export class ClaudeChildIndex {
   }
 }
 
+/** A fork, from its sidecar or from the call that launched it. */
+export function isClaudeFork(meta: Json | undefined, launch?: { agentType?: string }): boolean {
+  return meta?.isFork === true || meta?.agentType === "fork" || launch?.agentType === "fork";
+}
+
+/**
+ * A fork's transcript starts with a copy of the conversation it was forked from: the same lines,
+ * the same tool call ids, then the call that launched the fork and its "Fork started" result.
+ * That copy is the parent's history and is already shown under the parent; read as the fork's
+ * own work it repeats every call under a second parent and reopens ones that had finished.
+ * Returns whether a line is the fork's own (true from the line after its launch's result on).
+ */
+export function forkOwnLines(call: string): (raw: string) => boolean {
+  let inherited = true;
+  return (raw) => {
+    if (!inherited) return true;
+    if (!raw.includes(call)) return false;
+    let line: Json | undefined;
+    try { line = object(JSON.parse(raw)); } catch { return false; }
+    const content = object(line?.message)?.content;
+    if (Array.isArray(content) && content.some((block) => object(block)?.type === "tool_result" && object(block)?.tool_use_id === call)) inherited = false;
+    return false;
+  };
+}
+
 /** null means the whole runtime team directory is gone; undefined is unreadable or unrelated. */
 export function readClaudeTeam(configDir: string, sessionId: string, teamName: string): { members: Set<string>; updatedAt: number } | null | undefined {
   if (!/^[a-zA-Z0-9_-]+$/.test(teamName)) return undefined;

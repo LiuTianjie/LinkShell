@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { accountErrorMessage, isDefinitiveAccountError, oauthErrorCode, tokenErrorCode } from "../src/account-errors.js";
+import { ACCOUNT_ERROR_MESSAGES, accountErrorMessage, accountErrorMessages, isDefinitiveAccountError, oauthErrorCode, tokenErrorCode } from "../src/account-errors.js";
 
 describe("account sign-in refusals", () => {
   it("reads both shapes GoTrue answers a password grant in", () => {
@@ -43,5 +43,17 @@ describe("account sign-in refusals", () => {
     expect(accountErrorMessage("invalid_credentials")).toContain("GitHub 或 Google");
     expect(accountErrorMessage("cancelled")).toBe("已取消登录。");
     expect(accountErrorMessage("browser_timeout")).toContain("5 分钟");
+  });
+
+  it("words the same refusals in the caller's language, Chinese by default", () => {
+    expect(ACCOUNT_ERROR_MESSAGES.cancelled).toBe("已取消登录。");
+    expect(accountErrorMessage("cancelled", "en")).toBe("Sign-in cancelled.");
+    expect(accountErrorMessage("rate_limited", "ja")).toBe("試行回数が多すぎます。しばらくしてからお試しください。");
+    for (const locale of ["zh", "en", "ja"] as const) {
+      const table = accountErrorMessages(locale);
+      expect(Object.keys(table).sort()).toEqual(Object.keys(ACCOUNT_ERROR_MESSAGES).sort());
+      for (const text of Object.values(table)) expect(text).toBeTruthy();
+    }
+    expect(accountErrorMessages("zh")).toEqual(ACCOUNT_ERROR_MESSAGES);
   });
 });

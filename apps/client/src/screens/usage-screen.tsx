@@ -42,7 +42,7 @@ function AgentChip({ agent, label, selected, onPress }: { agent?: string; label:
       })}
     >
       {agent ? <AgentTile agent={agent} size={24} /> : null}
-      <Text style={{ fontSize: 13, fontWeight: selected ? "600" : "500", color: selected ? colors.accent : colors.label }}>{label}</Text>
+      <Text numberOfLines={1} style={[type.footnote, { fontWeight: selected ? "600" : "500", color: selected ? colors.accent : colors.label }]}>{label}</Text>
     </Pressable>
   );
 }

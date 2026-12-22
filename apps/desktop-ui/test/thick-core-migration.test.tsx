@@ -984,7 +984,6 @@ describe("Deliverable 6: Capability & HOST_PROTOCOL gating", () => {
             active
             sessionId={session.id}
             session={session}
-            view={makeView(session.id)}
             cwd="/Users/dev/project"
             onOpenFile={vi.fn()}
           />

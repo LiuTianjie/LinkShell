@@ -13,7 +13,7 @@ before(() => {
   runner = join(root, 'InstallerUpdateTests.exe');
   execFileSync(join(process.env.WINDIR || 'C:\\Windows', 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'), [
     '/nologo', '/target:exe', '/platform:x64', '/codepage:65001', `/out:${runner}`,
-    '/r:System.Core.dll', resolve('src/InstallerUpdate.cs'), resolve('test/InstallerUpdateTests.cs'),
+    '/r:System.Core.dll', resolve('src/InstallerUpdate.cs'), resolve('src/InstallerText.cs'), resolve('test/InstallerUpdateTests.cs'),
   ], { windowsHide: true, stdio: 'pipe' });
 });
 after(() => {

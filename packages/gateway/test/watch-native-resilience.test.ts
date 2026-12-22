@@ -109,7 +109,7 @@ it.skipIf(process.platform !== "darwin")("native Swift relay retries transient g
   }
 }`);
     const swift = resolve(import.meta.dirname, "../../../apps/client/plugins/watch");
-    await promisify(execFile)("xcrun", ["swiftc", "-parse-as-library", join(swift, "WatchCrypto.swift"), join(swift, "WatchRelay.swift"), source, "-o", binary]);
+    await promisify(execFile)("xcrun", ["swiftc", "-parse-as-library", join(swift, "WatchLanguage.swift"), join(swift, "WatchCrypto.swift"), join(swift, "WatchRelay.swift"), source, "-o", binary]);
     const { stdout } = await promisify(execFile)(binary, [`http://127.0.0.1:${proxyPort}`, code], { timeout: 40_000 });
     const channel = /resilience passed channel=(\S+)/.exec(stdout)?.[1];
     expect(channel).toBeTruthy();

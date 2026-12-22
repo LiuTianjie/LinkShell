@@ -96,8 +96,17 @@ export function useInspectorConnection(params: {
   withSessionsMap?: boolean;
   /** Subscribe to the live `SessionView` (60 Hz while streaming); opt out when the panel doesn't render it. */
   withView?: boolean;
+  /** Every opened sub-agent's view; replaced on each sub-agent event batch, so only a sub-agent tab asks. */
+  withSubagentViews?: boolean;
 }): ResolvedInspectorConnection {
-  const { computerKey, sessionId, cwd, withSessionsMap = false, withView = true } = params;
+  const {
+    computerKey,
+    sessionId,
+    cwd,
+    withSessionsMap = false,
+    withView = true,
+    withSubagentViews = false,
+  } = params;
   // Narrow selectors: the whole engine and client stores change on every streamed event.
   const engineConnection = useStore(engine.state, (s) => s.connection);
   const engineComputers = useStore(engine.state, (s) => s.computers);
@@ -161,9 +170,8 @@ export function useInspectorConnection(params: {
   const view = useStore(clientStore, (s) =>
     withView && sessionId ? s.views[sessionId] : undefined,
   );
-  const subagentViews = useStore(
-    clientStore,
-    (s) => s.subagentViews ?? EMPTY_SUBAGENT_VIEWS,
+  const subagentViews = useStore(clientStore, (s) =>
+    withSubagentViews ? (s.subagentViews ?? EMPTY_SUBAGENT_VIEWS) : EMPTY_SUBAGENT_VIEWS,
   );
   const subagents = useStore(clientStore, (s) =>
     sessionId ? (s.subagents[sessionId] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS,

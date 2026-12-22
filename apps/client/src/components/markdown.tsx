@@ -5,16 +5,19 @@ import {
   splitMarkdownImages,
   type MarkdownSegment,
 } from "@linkshell/client-core";
-import { memo, useMemo } from "react";
+import { memo, useMemo, type ComponentProps } from "react";
 import { Platform, View, useColorScheme } from "react-native";
+import { Text } from "@/components/fixed-text";
+import { ContentBoundary } from "./content-boundary";
 import { openLink, useLinkBase } from "@/lib/links";
+import { useLocale, type Locale } from "@/lib/locale";
 import { EnrichedMarkdownText, type MarkdownStyle, type TextContextMenuItem, type TextSelectionMenuConfig } from "react-native-enriched-markdown";
 import { palette, type Palette } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
 import { MathBlock } from "./math-block";
 import { MarkdownImage } from "./timeline/attachments";
 
-function markdownStyle(p: Palette, dark: boolean, variant: "chat" | "thought"): MarkdownStyle {
+function markdownStyle(p: Palette, variant: "chat" | "thought"): MarkdownStyle {
   const body =
     variant === "thought"
       ? { fontSize: type.subhead.fontSize, lineHeight: 21, color: p.secondaryLabel }
@@ -50,9 +53,7 @@ function markdownStyle(p: Palette, dark: boolean, variant: "chat" | "thought"): 
       borderRadius: radius.control,
       padding: 12,
       marginBottom: 12,
-      syntaxColors: dark
-        ? { keyword: "#c6a8ff", string: "#7fddb4", number: "#f2b978", comment: "#70717f", function: "#8fb4ff", type: "#f0c674", constant: "#f2b978", property: "#9fd4ff", tag: "#ff9a9a", attribute: "#f2b978" }
-        : { keyword: "#7c4ddb", string: "#0b7a5a", number: "#b35900", comment: "#9394a0", function: "#3556db", type: "#a0620a", constant: "#b35900", property: "#1e6ea8", tag: "#c2362f", attribute: "#b35900" },
+      syntaxColors: p.syntax,
     },
     link: { color: p.accent, underline: false },
     strong: { color: variant === "thought" ? p.secondaryLabel : p.label },
@@ -71,20 +72,32 @@ function markdownStyle(p: Palette, dark: boolean, variant: "chat" | "thought"): 
       marginBottom: 12,
     },
     thematicBreak: { color: p.separator, height: 1, marginTop: 8, marginBottom: 14 },
-    taskList: { checkedColor: p.accent, borderColor: p.tertiaryLabel, checkmarkColor: "#ffffff", checkboxSize: 16, checkedTextColor: p.secondaryLabel },
+    taskList: { checkedColor: p.accent, borderColor: p.tertiaryLabel, checkmarkColor: p.onAccent, checkboxSize: 16, checkedTextColor: p.secondaryLabel },
   };
 }
 
 
 /** The selection menu in the app's language: the library's labels are English. */
-const SELECTION_MENU: TextSelectionMenuConfig = {
-  copy: { label: "复制" },
-  copyAsMarkdown: { label: "复制为 Markdown" },
-  copyImageUrl: { label: "复制图片地址", pluralLabels: { other: "复制 {count} 个图片地址" } },
+const SELECTION_MENU: Record<Locale, TextSelectionMenuConfig> = {
+  zh: {
+    copy: { label: "复制" },
+    copyAsMarkdown: { label: "复制为 Markdown" },
+    copyImageUrl: { label: "复制图片地址", pluralLabels: { other: "复制 {count} 个图片地址" } },
+  },
+  en: {
+    copy: { label: "Copy" },
+    copyAsMarkdown: { label: "Copy as Markdown" },
+    copyImageUrl: { label: "Copy Image URL", pluralLabels: { one: "Copy Image URL", other: "Copy {count} Image URLs" } },
+  },
+  ja: {
+    copy: { label: "コピー" },
+    copyAsMarkdown: { label: "Markdown としてコピー" },
+    copyImageUrl: { label: "画像の URL をコピー", pluralLabels: { other: "画像の URL を {count} 件コピー" } },
+  },
 };
 
 /** Agent markdown, rendered natively; the tail fades in while it streams. */
-export const Markdown = memo(function Markdown({
+const MarkdownBody = memo(function MarkdownBody({
   text,
   streaming = false,
   variant = "chat",
@@ -99,7 +112,8 @@ export const Markdown = memo(function Markdown({
   const dark = useColorScheme() === "dark";
   const colors = dark ? palette.dark : palette.light;
   const base = useLinkBase();
-  const style = useMemo(() => markdownStyle(colors, dark, variant), [colors, dark, variant]);
+  const { locale } = useLocale();
+  const style = useMemo(() => markdownStyle(colors, variant), [colors, variant]);
   const segments = useMemo((): Array<MarkdownSegment | { kind: "math"; tex: string }> => {
     const normalized = normalizeMarkdownForDisplay(text);
     const mathSegments = splitMarkdownDisplayMath(normalized);
@@ -125,7 +139,7 @@ export const Markdown = memo(function Markdown({
         selectionColor={selectionColor}
         onLinkPress={({ url }) => openLink(url, base)}
         contextMenuItems={menu}
-        selectionMenuConfig={SELECTION_MENU}
+        selectionMenuConfig={SELECTION_MENU[locale]}
       />
     );
   }
@@ -136,7 +150,14 @@ export const Markdown = memo(function Markdown({
         segment.kind === "image" ? (
           <MarkdownImage key={`img:${index}:${segment.url}`} url={segment.url} alt={segment.alt} />
         ) : segment.kind === "math" ? (
-          <MathBlock key={`math:${index}`} tex={segment.tex} colors={colors} compact={variant === "thought"} />
+          <ContentBoundary
+            key={`math:${index}`}
+            source="math"
+            resetKey={segment.tex}
+            fallback={<Text selectable style={{ fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.codeText }}>{segment.tex}</Text>}
+          >
+            <MathBlock tex={segment.tex} colors={colors} compact={variant === "thought"} />
+          </ContentBoundary>
         ) : (
           <EnrichedMarkdownText
             key={`md:${index}`}
@@ -150,10 +171,27 @@ export const Markdown = memo(function Markdown({
             selectionColor={selectionColor}
             onLinkPress={({ url }) => openLink(url, base)}
             contextMenuItems={menu}
-            selectionMenuConfig={SELECTION_MENU}
+            selectionMenuConfig={SELECTION_MENU[locale]}
           />
         ),
       )}
     </View>
+  );
+});
+
+/** Markdown that fails to render shows as the plain text it was, not the app's error page. */
+export const Markdown = memo(function Markdown(props: ComponentProps<typeof MarkdownBody>) {
+  const dark = useColorScheme() === "dark";
+  const colors = dark ? palette.dark : palette.light;
+  const thought = props.variant === "thought";
+  const fallback = (
+    <Text selectable style={[thought ? type.subhead : type.chat, { color: thought ? colors.secondaryLabel : colors.label }]}>
+      {props.text}
+    </Text>
+  );
+  return (
+    <ContentBoundary source="markdown" resetKey={props.text} fallback={fallback}>
+      <MarkdownBody {...props} />
+    </ContentBoundary>
   );
 });

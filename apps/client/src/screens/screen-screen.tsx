@@ -16,14 +16,15 @@ import { useLayoutGeometry } from "@/lib/use-layout-geometry";
 import { safeContentInsets } from "@/lib/adaptive-insets";
 import { Button } from "@/components/button";
 import { hasHostFeature, isLiveSessionActive } from "@linkshell/client-core";
-import { HeaderActions } from "@/components/header-actions";
+import { HeaderActions, type HeaderAction } from "@/components/header-actions";
 import { Icon } from "@/components/icon";
 import { LiveHud, shouldShowLiveEntry } from "@/components/live-hud";
 import { useActions, useClient, useConnection, useConnectionStatus } from "@/lib/client";
 import { useDiveAccess } from "@/lib/dive-access";
-import { SCREEN_IDLE, useScreenSession, type ScreenPageMessage, type ScreenPresentation, type ScreenViewport } from "@/lib/screen-session";
+import { SCREEN_IDLE, screenFailureText, useScreenSession, type ScreenPageMessage, type ScreenPresentation, type ScreenViewport } from "@/lib/screen-session";
 import { formatScreenConnectionPath } from "@/lib/screen-playback";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
 import { type ScreenMode, loadScreenShortcuts, saveScreenShortcuts, screenShortcuts } from "@/lib/settings";
 import { type } from "@/theme/type";
 
@@ -57,10 +58,17 @@ export function ScreenScreen() {
   const actions = useActions();
   const linkStatus = useConnectionStatus();
   const machine = useClient((state) => state.machine);
-  const live = useClient((state) => state.live);
+  // Only what this page acts on: the transcript changes with every Dive line, and the HUD reads it itself.
+  const liveState = useClient((state) => state.live.state);
+  const liveId = useClient((state) => state.live.liveId);
+  const liveError = useClient((state) => state.live.error);
+  const liveHasMemory = useClient((state) => !!state.live.memory);
+  const liveProfiles = useClient((state) => state.live.profiles);
+  const liveDefaultProfileId = useClient((state) => state.live.defaultProfileId);
   const liveSupported = hasHostFeature(machine, "live");
-  const liveActive = isLiveSessionActive(live);
+  const liveActive = isLiveSessionActive({ state: liveState, liveId });
   const diveAccess = useDiveAccess();
+  const { t, pick, locale } = useLocale();
   const {
     viewer,
     failure,
@@ -151,27 +159,27 @@ export function ScreenScreen() {
     } else {
       if (diveAccess.status === "pro_required") {
         Alert.alert(
-          "Pro 会员专属功能",
-          "LinkShell Dive 面向 LinkShell Pro 会员开放（需填写您自己的 Gemini API Key）。请在电脑端管理会员后使用。",
+          pick({ zh: "Pro 会员专属功能", en: "Pro members only", ja: "Pro メンバー限定" }),
+          pick({ zh: "LinkShell Dive 面向 LinkShell Pro 会员开放（需填写您自己的 Gemini API Key）。请在电脑端管理会员后使用。", en: "LinkShell Dive is for LinkShell Pro members (with your own Gemini API key). Manage your membership on the computer, then try again.", ja: "LinkShell Dive は LinkShell Pro メンバー向けです（ご自身の Gemini API Key が必要）。メンバーシップはコンピュータ側で管理してください。" }),
         );
         return;
       }
       if (diveAccess.status === "sign_in_required") {
-        Alert.alert("请先登录账号", "使用 LinkShell Dive 需要登录 LinkShell Pro 会员账号。", [
-          { text: "取消", style: "cancel" },
-          { text: "去登录", onPress: () => router.push("/account") },
+        Alert.alert(pick({ zh: "请先登录账号", en: "Sign in first", ja: "先にログインしてください" }), pick({ zh: "使用 LinkShell Dive 需要登录 LinkShell Pro 会员账号。", en: "LinkShell Dive needs a signed-in LinkShell Pro account.", ja: "LinkShell Dive を使うには LinkShell Pro アカウントでのログインが必要です。" }), [
+          { text: t("common.cancel"), style: "cancel" },
+          { text: pick({ zh: "去登录", en: "Sign In", ja: "ログイン" }), onPress: () => router.push("/account") },
         ]);
         return;
       }
       const activeProfile =
-        live.profiles.find((p) => p.id === (live.defaultProfileId ?? live.profiles[0]?.id)) ?? live.profiles[0];
+        liveProfiles.find((p) => p.id === (liveDefaultProfileId ?? liveProfiles[0]?.id)) ?? liveProfiles[0];
       if (activeProfile && !activeProfile.configured) {
         Alert.alert(
-          "需要填写 Gemini API Key",
-          "LinkShell Dive 由您自己的 Gemini API Key 驱动，密钥仅保存在您的 Mac 钥匙串中。",
+          pick({ zh: "需要填写 Gemini API Key", en: "Gemini API key needed", ja: "Gemini API Key が必要です" }),
+          pick({ zh: "LinkShell Dive 由您自己的 Gemini API Key 驱动，密钥仅保存在您的 Mac 钥匙串中。", en: "LinkShell Dive runs on your own Gemini API key, kept only in your Mac's Keychain.", ja: "LinkShell Dive はご自身の Gemini API Key で動作します。キーは Mac のキーチェーンにのみ保存されます。" }),
           [
-            { text: "取消", style: "cancel" },
-            { text: "前往 Dive 设置", onPress: () => router.push("/dive-settings") },
+            { text: t("common.cancel"), style: "cancel" },
+            { text: pick({ zh: "前往 Dive 设置", en: "Dive Settings", ja: "Dive 設定" }), onPress: () => router.push("/dive-settings") },
           ],
         );
         return;
@@ -190,22 +198,22 @@ export function ScreenScreen() {
           const msg = err instanceof Error ? err.message : String(err);
           if (/api\s*key|live\.secret\.set|未配置.*(?:密钥|key)/i.test(msg)) {
             Alert.alert(
-              "需要填写 Gemini API Key",
-              "请先在 Dive 设置中填入您自己的 Gemini API Key（保存在您的电脑钥匙串中）。",
+              pick({ zh: "需要填写 Gemini API Key", en: "Gemini API key needed", ja: "Gemini API Key が必要です" }),
+              pick({ zh: "请先在 Dive 设置中填入您自己的 Gemini API Key（保存在您的电脑钥匙串中）。", en: "Enter your own Gemini API key in Dive settings first (it's kept in your computer's Keychain).", ja: "先に Dive 設定でご自身の Gemini API Key を入力してください（コンピュータのキーチェーンに保存されます）。" }),
               [
-                { text: "取消", style: "cancel" },
-                { text: "前往 Dive 设置", onPress: () => router.push("/dive-settings") },
+                { text: t("common.cancel"), style: "cancel" },
+                { text: pick({ zh: "前往 Dive 设置", en: "Dive Settings", ja: "Dive 設定" }), onPress: () => router.push("/dive-settings") },
               ],
             );
           } else {
-            Alert.alert("Dive 启动失败", msg);
+            Alert.alert(pick({ zh: "Dive 启动失败", en: "Dive failed to start", ja: "Dive を開始できませんでした" }), msg);
           }
         })
         .finally(() => {
           liveStartingRef.current = false;
         });
     }
-  }, [liveActive, live.profiles, live.defaultProfileId, diveAccess.status, triggerLiveBargeIn, setLiveTalking, actions, display, liveVoiceMode, playback]);
+  }, [liveActive, liveProfiles, liveDefaultProfileId, diveAccess.status, triggerLiveBargeIn, setLiveTalking, actions, display, liveVoiceMode, playback, t, pick]);
 
   useEffect(() => {
     inject(
@@ -233,18 +241,18 @@ export function ScreenScreen() {
   }, [focused, liveSupported, linkStatus, actions]);
 
   useEffect(() => {
-    if (!liveActive || !liveSupported || linkStatus !== "online" || live.memory) return;
+    if (!liveActive || !liveSupported || linkStatus !== "online" || liveHasMemory) return;
     void actions.liveMemoryGet().catch(() => {});
-  }, [liveActive, liveSupported, linkStatus, live.memory, actions]);
+  }, [liveActive, liveSupported, linkStatus, liveHasMemory, actions]);
 
   // Surface mid-session Dive errors instead of silently dismissing the HUD.
   useEffect(() => {
-    if (live.state !== "error" || !live.error) return;
-    const key = `${live.liveId ?? ""}:${live.error}`;
+    if (liveState !== "error" || !liveError) return;
+    const key = `${liveId ?? ""}:${liveError}`;
     if (lastLiveErrorKeyRef.current === key) return;
     lastLiveErrorKeyRef.current = key;
-    Alert.alert("Dive 已断开", live.error);
-  }, [live.state, live.error, live.liveId]);
+    Alert.alert(pick({ zh: "Dive 已断开", en: "Dive disconnected", ja: "Dive が切断されました" }), liveError);
+  }, [liveState, liveError, liveId, pick]);
 
   // A screen that failed has only the header to leave by.
   useEffect(() => {
@@ -406,89 +414,100 @@ export function ScreenScreen() {
 
   const connectingBackdrop = !pictureReady && !failure && (linkStatus === "online" || linkStatus === "connecting");
 
+  // The header is set from these, so they change only when what it shows does (not on every
+  // frame report, input event or Dive line this page re-renders for).
+  const headerHandlers = useRef({ toggleAudio, selectDisplay });
+  headerHandlers.current = { toggleAudio, selectDisplay };
+  const headerTitle = pick({ zh: "电脑屏幕", en: "Computer Screen", ja: "PC 画面" });
+  const headerTitleWidth = Math.max(120, Math.min(360, window.width - insets.left - insets.right - 144));
+  const displays = viewer?.displays;
+  const headerSubtitle = viewer
+    ? [
+        current && viewer.displays.length > 1 ? current.name : null,
+        formatScreenConnectionPath({ playback, nativePath, videoPath, streamVia, isDirectComputer: computer.kind === "direct" }),
+      ].filter(Boolean).join(" · ")
+    : undefined;
+  const gestureEnabled = screenGestureEnabled({ fullscreen, pictureReady, mode });
+  const screenOptions = useMemo(
+    () => ({
+      title: headerTitle,
+      ...(nativeStatusBar ? { statusBarHidden: fullscreen, statusBarStyle: "light", statusBarAnimation: "fade" } as const : {}),
+      headerTitle: Platform.OS === "ios" ? undefined : () => (
+        <View style={{ alignItems: Platform.OS === "ios" ? "center" : "flex-start", maxWidth: headerTitleWidth }}>
+          <Text numberOfLines={1} style={[type.headline, { color: "#ffffff" }]}>{headerTitle}</Text>
+          {headerSubtitle !== undefined ? (
+            <Text numberOfLines={1} style={[type.caption, { color: "rgba(255,255,255,0.6)" }]}>
+              {headerSubtitle}
+            </Text>
+          ) : null}
+        </View>
+      ),
+      headerTintColor: "#ffffff",
+      headerTitleStyle: { color: "#ffffff" },
+      headerStyle: { backgroundColor: Platform.OS === "ios" ? "transparent" : "#000000" },
+      contentStyle: { backgroundColor: "#000000" },
+      ...(Platform.OS === "ios" ? { unstable_nativeProps: { headerConfig: { experimental_userInterfaceStyle: "dark" as const } } } : {}),
+      headerShadowVisible: false,
+      // Keep the live surface in one coordinate space while the system controls come and go.
+      headerTransparent: true,
+      headerShown: !fullscreen,
+      navigationBarHidden: fullscreen,
+      autoHideHomeIndicator: fullscreen,
+      // Keep swipe-back enabled until the live screen is showing in an active control mode.
+      gestureEnabled,
+    }),
+    [headerTitle, headerTitleWidth, headerSubtitle, fullscreen, gestureEnabled],
+  );
+  const headerActions = useMemo((): HeaderAction[] => [
+    ...(audioAvailable
+      ? [
+          {
+            kind: "button" as const,
+            key: "audio",
+            icon: {
+              sf: (audio ? "speaker.wave.2.fill" : "speaker.slash") as "speaker.wave.2.fill" | "speaker.slash",
+              md: (audio ? "volume_up" : "volume_off") as "volume_up" | "volume_off",
+            },
+            label: audio ? pick({ zh: "静音", en: "Mute", ja: "ミュート" }) : pick({ zh: "声音", en: "Sound", ja: "サウンド" }),
+            live: audio,
+            onPress: () => {
+              haptics.selection();
+              headerHandlers.current.toggleAudio();
+            },
+          },
+        ]
+      : []),
+    ...(displays && displays.length > 1
+      ? [
+          {
+            kind: "menu" as const,
+            key: "display",
+            icon: { sf: "rectangle.on.rectangle" as const, md: "screenshot_monitor" as const },
+            label: pick({ zh: "切换屏幕", en: "Switch Display", ja: "画面を切替" }),
+            items: displays.map((entry) => ({
+              title: entry.index === display ? `${entry.name} ✓` : entry.name,
+              icon: { sf: "display" as const, md: "desktop_windows" as const },
+              onPress: () => headerHandlers.current.selectDisplay(entry.index),
+            })),
+          },
+        ]
+      : []),
+  ], [audioAvailable, audio, displays, display, pick]);
+
   return (
     <View ref={anchor} collapsable={false} onLayout={(event) => { geometry.onLayout(event); measureAnchor(); }} style={{ flex: 1, backgroundColor: connectingBackdrop ? "#08090e" : "#000000" }}>
       {focused ? <ScreenKeepAwake /> : null}
       <LayoutProbe onMetrics={geometry.onMetrics} revision={geometry.revision} />
       {!nativeStatusBar ? <StatusBar style="light" hidden={fullscreen} animated /> : null}
-      <Stack.Screen
-        options={{
-          title: "电脑屏幕",
-          ...(nativeStatusBar ? { statusBarHidden: fullscreen, statusBarStyle: "light", statusBarAnimation: "fade" } as const : {}),
-          headerTitle: Platform.OS === "ios" ? undefined : () => (
-            <View style={{ alignItems: Platform.OS === "ios" ? "center" : "flex-start", maxWidth: Math.max(120, Math.min(360, window.width - insets.left - insets.right - 144)) }}>
-              <Text style={[type.headline, { color: "#ffffff" }]}>电脑屏幕</Text>
-              {viewer ? (
-                <Text numberOfLines={1} style={[type.caption, { color: "rgba(255,255,255,0.6)" }]}>
-                  {[
-                    current && viewer.displays.length > 1 ? current.name : null,
-                    formatScreenConnectionPath({ playback, nativePath, videoPath, streamVia, isDirectComputer: computer.kind === "direct" }),
-                  ].filter(Boolean).join(" · ")}
-                </Text>
-              ) : null}
-            </View>
-          ),
-          headerTintColor: "#ffffff",
-          headerTitleStyle: { color: "#ffffff" },
-          headerStyle: { backgroundColor: Platform.OS === "ios" ? "transparent" : "#000000" },
-          contentStyle: { backgroundColor: "#000000" },
-          ...(Platform.OS === "ios" ? { unstable_nativeProps: { headerConfig: { experimental_userInterfaceStyle: "dark" } } } : {}),
-          headerShadowVisible: false,
-          // Keep the live surface in one coordinate space while the system controls come and go.
-          headerTransparent: true,
-          headerShown: !fullscreen,
-          navigationBarHidden: fullscreen,
-          autoHideHomeIndicator: fullscreen,
-          // Keep swipe-back enabled until the live screen is showing in an active control mode.
-          gestureEnabled: screenGestureEnabled({ fullscreen, pictureReady, mode }),
-        }}
-      />
+      <Stack.Screen options={screenOptions} />
       {/* Dive and Mic now live inside the unified #bar toolbar (works in both portrait and fullscreen). */}
-      {!fullscreen && viewer && (audioAvailable || viewer.displays.length > 1) ? (
-        <HeaderActions
-          actions={[
-            ...(audioAvailable
-              ? [
-                  {
-                    kind: "button" as const,
-                    key: "audio",
-                    icon: {
-                      sf: (audio ? "speaker.wave.2.fill" : "speaker.slash") as "speaker.wave.2.fill" | "speaker.slash",
-                      md: (audio ? "volume_up" : "volume_off") as "volume_up" | "volume_off",
-                    },
-                    label: audio ? "静音" : "声音",
-                    live: audio,
-                    onPress: () => {
-                      haptics.selection();
-                      toggleAudio();
-                    },
-                  },
-                ]
-              : []),
-            ...(viewer.displays.length > 1
-              ? [
-                  {
-                    kind: "menu" as const,
-                    key: "display",
-                    icon: { sf: "rectangle.on.rectangle" as const, md: "screenshot_monitor" as const },
-                    label: "切换屏幕",
-                    items: viewer.displays.map((entry) => ({
-                      title: entry.index === display ? `${entry.name} ✓` : entry.name,
-                      icon: { sf: "display" as const, md: "desktop_windows" as const },
-                      onPress: () => selectDisplay(entry.index),
-                    })),
-                  },
-                ]
-              : []),
-          ]}
-        />
-      ) : null}
+      {!fullscreen && viewer && (audioAvailable || viewer.displays.length > 1) ? <HeaderActions actions={headerActions} /> : null}
       {failure ? (
         <ScrollView style={{ flex: 1 }} contentInsetAdjustmentBehavior="never" contentContainerStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: Math.max(insets.top, fullscreen ? 0 : headerHeight) + 24, paddingBottom: insets.bottom + 24, paddingLeft: insets.left + 24, paddingRight: insets.right + 24, gap: 12 }}>
           <Icon sf="display" md="desktop_access_disabled" size={36} color="rgba(255,255,255,0.45)" />
-          <Text style={[type.subhead, { color: "rgba(255,255,255,0.75)", textAlign: "center" }]}>{failure}</Text>
-          {failure === SCREEN_IDLE ? <Text style={[type.footnote, { color: "rgba(255,255,255,0.5)", textAlign: "center" }]}>画面经中转传输时，3 分钟没有操作会自动断开，以节省流量</Text> : null}
-          <Button title={failure === SCREEN_IDLE ? "重新连接" : "重试"} variant="tonal" size="small" onPress={retry} />
+          <Text style={[type.subhead, { color: "rgba(255,255,255,0.75)", textAlign: "center" }]}>{screenFailureText(failure, locale)}</Text>
+          {failure === SCREEN_IDLE ? <Text style={[type.footnote, { color: "rgba(255,255,255,0.5)", textAlign: "center" }]}>{pick({ zh: "画面经中转传输时，3 分钟没有操作会自动断开，以节省流量", en: "A relayed picture disconnects after 3 minutes without use, to save data", ja: "中継経由の画面は、通信量節約のため 3 分間操作がないと自動的に切断されます" })}</Text> : null}
+          <Button title={failure === SCREEN_IDLE ? t("connection.reconnect") : t("common.retry")} variant="tonal" size="small" onPress={retry} />
         </ScrollView>
       ) : !viewer && linkStatus !== "online" && linkStatus !== "connecting" ? (
         // The picture only starts once the computer is reachable: say what it waits for
@@ -496,17 +515,16 @@ export function ScreenScreen() {
         <ScrollView style={{ flex: 1 }} contentInsetAdjustmentBehavior="never" contentContainerStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: Math.max(insets.top, fullscreen ? 0 : headerHeight) + 24, paddingBottom: insets.bottom + 24, paddingLeft: insets.left + 24, paddingRight: insets.right + 24, gap: 12 }}>
           <Icon sf={linkStatus === "locked" ? "lock" : "wifi.slash"} md={linkStatus === "locked" ? "lock" : "wifi_off"} size={36} color="rgba(255,255,255,0.45)" />
           <Text style={[type.subhead, { color: "rgba(255,255,255,0.75)", textAlign: "center" }]}>
-            {linkStatus === "locked" ? "这台电脑设置了访问密码" : "电脑暂时连不上"}
+            {linkStatus === "locked" ? pick({ zh: "这台电脑设置了访问密码", en: "This computer has an access password", ja: "このコンピュータにはパスワードが設定されています" }) : pick({ zh: "电脑暂时连不上", en: "Can't reach the computer", ja: "コンピュータに接続できません" })}
           </Text>
           <Text style={[type.footnote, { color: "rgba(255,255,255,0.5)", textAlign: "center" }]}>
-            {linkStatus === "locked" ? "输入密码后才能查看屏幕" : "连上之后，画面会自动显示"}
+            {linkStatus === "locked" ? pick({ zh: "输入密码后才能查看屏幕", en: "Enter the password to view the screen", ja: "画面を見るにはパスワードを入力してください" }) : pick({ zh: "连上之后，画面会自动显示", en: "The picture will appear once it's connected", ja: "接続されると画面が自動で表示されます" })}
           </Text>
-          {linkStatus === "locked" ? <Button title="输入访问密码" variant="tonal" size="small" onPress={() => router.push("/unlock")} /> : null}
+          {linkStatus === "locked" ? <Button title={pick({ zh: "输入访问密码", en: "Enter Password", ja: "パスワードを入力" })} variant="tonal" size="small" onPress={() => router.push("/unlock")} /> : null}
         </ScrollView>
       ) : null}
       {liveActive && !failure ? (
         <LiveHud
-          live={live}
           voiceMode={liveVoiceMode}
           talking={liveTalking}
           fullscreen={fullscreen}
@@ -535,7 +553,7 @@ export function ScreenScreen() {
           onMemoryScan={(includeBookmarks) => {
             void actions.liveMemoryScan({ includeBookmarks, background: true }).catch((err: unknown) => {
               const msg = err instanceof Error ? err.message : String(err);
-              Alert.alert("后台了解工作台失败", msg);
+              Alert.alert(pick({ zh: "后台了解工作台失败", en: "Couldn't scan your workspace", ja: "ワークスペースを把握できませんでした" }), msg);
             });
           }}
           onMemoryDismiss={() => {

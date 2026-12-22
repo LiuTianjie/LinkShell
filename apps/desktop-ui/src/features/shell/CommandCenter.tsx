@@ -166,8 +166,10 @@ export function CommandCenter({
   const activeConnection = useStore(engine.state, (s) => s.connection);
   const names = useStore(computerNames.store);
   const fusionByComputer = useStore(fusionStore, (s) => s.byComputer);
-  const sessionsMap = useConnectionStore(activeConnection, (s) => s.sessions);
-  const projectsList = useConnectionStore(activeConnection, (s) => s.projects);
+  // The palette is mounted all the time; read the lists only while it is open, or every session
+  // summary rebuilds its item list in the background.
+  const sessionsMap = useConnectionStore(activeConnection, (s) => (open ? s.sessions : undefined));
+  const projectsList = useConnectionStore(activeConnection, (s) => (open ? s.projects : undefined));
   const retainedConnections = useRetainedMetadataConnections(computers, open);
 
   const [query, setQuery] = useState("");

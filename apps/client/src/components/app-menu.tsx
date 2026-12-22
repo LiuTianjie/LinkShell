@@ -6,6 +6,7 @@ import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dime
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Animated, { Easing, FadeIn, FadeOut } from "react-native-reanimated";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
 import { colors, palette } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 import { Icon } from "./icon";
@@ -47,7 +48,7 @@ function tinted(actions: MenuAction[], dark: boolean): MenuAction[] {
   return actions.map((action) => ({
     ...action,
     ...(action.image && action.imageColor === undefined
-      ? { imageColor: action.attributes?.destructive ? (dark ? "#ff453a" : "#ff3b30") : dark ? palette.dark.label : palette.light.label }
+      ? { imageColor: (dark ? palette.dark : palette.light)[action.attributes?.destructive ? "danger" : "label"] }
       : {}),
     ...(action.subactions ? { subactions: tinted(action.subactions, dark) } : {}),
   }));
@@ -93,6 +94,7 @@ function FloatingMenu({
   children,
   handle,
 }: AppMenuProps & { handle?: Ref<FloatingMenuHandle> }) {
+  const { pick } = useLocale();
   const anchorRef = useRef<View>(null);
   const measurement = useRef(0);
   const [anchor, setAnchor] = useState<Anchor | null>(null);
@@ -172,13 +174,13 @@ function FloatingMenu({
           animationType="none"
           onRequestClose={close}
         >
-          <Pressable onPress={close} style={{ flex: 1 }} accessibilityLabel="关闭菜单">
+          <Pressable onPress={close} style={{ flex: 1 }} accessibilityLabel={pick({ zh: "关闭菜单", en: "Close menu", ja: "メニューを閉じる" })}>
             {/* The page dims and the row it belongs to stays lit above it, the way a context menu lifts its source. */}
             <Animated.View
               entering={FadeIn.duration(160)}
               exiting={FadeOut.duration(100)}
               pointerEvents="none"
-              style={{ position: "absolute", inset: 0, backgroundColor: dark ? "rgba(0,0,0,0.5)" : "rgba(10,12,24,0.2)" }}
+              style={{ position: "absolute", inset: 0, backgroundColor: colors.scrim }}
             />
             <Animated.View
               entering={FadeIn.duration(140).easing(Easing.out(Easing.cubic))}
@@ -203,7 +205,7 @@ function FloatingMenu({
                 {stack.length > 1 || level.title ? (
                   <View onLayout={(event) => setHeaderHeight(event.nativeEvent.layout.height)} style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 14, paddingTop: 12, paddingBottom: 6 }}>
                     {stack.length > 1 ? (
-                      <Pressable onPress={() => setStack((current) => current.slice(0, -1))} accessibilityRole="button" accessibilityLabel="返回" style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
+                      <Pressable onPress={() => setStack((current) => current.slice(0, -1))} accessibilityRole="button" accessibilityLabel={pick({ zh: "返回", en: "Back", ja: "戻る" })} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
                         <Icon sf="chevron.left" md="arrow_back" size={16} color={colors.secondaryLabel} />
                       </Pressable>
                     ) : null}

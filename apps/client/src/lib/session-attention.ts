@@ -4,6 +4,7 @@ import {
   liveActivityContent,
   liveActivityDetailLink,
   permissionChoices,
+  WIRE_TEXT,
   type AttentionPhase,
   type SessionSummary,
   type TerminalInfo,
@@ -26,6 +27,7 @@ import {
 import { agentLook } from "@/theme/agents";
 import { needsAttention, sessionTitle } from "./describe";
 import { baseName } from "./format";
+import { currentLocale, pickLocaleText, type Locale } from "./locale-text";
 
 export type HomeFilterMode = "all" | "attention" | "running" | "pinned" | "terminals" | "snoozed";
 
@@ -145,22 +147,22 @@ export function useSnoozedSessions(enabled = true): Record<string, number> {
   );
 }
 
-export function phaseLabel(phase: AttentionPhase): string {
+export function phaseLabel(phase: AttentionPhase, locale: Locale = currentLocale()): string {
   switch (phase) {
     case "waiting_for_approval":
-      return "等你确认";
+      return pickLocaleText(locale, { zh: "等你确认", en: "Needs approval", ja: "承認待ち" });
     case "waiting_for_input":
-      return "等你回答";
+      return pickLocaleText(locale, { zh: "等你回答", en: "Needs answer", ja: "回答待ち" });
     case "failed":
-      return "出错";
+      return pickLocaleText(locale, { zh: "出错", en: "Error", ja: "エラー" });
     case "running":
-      return "运行中";
+      return pickLocaleText(locale, { zh: "运行中", en: "Running", ja: "実行中" });
     case "starting":
-      return "正在启动";
+      return pickLocaleText(locale, { zh: "正在启动", en: "Starting", ja: "起動中" });
     case "completed":
-      return "空闲";
+      return pickLocaleText(locale, { zh: "空闲", en: "Idle", ja: "待機中" });
     case "stale":
-      return "离线";
+      return pickLocaleText(locale, { zh: "离线", en: "Offline", ja: "オフライン" });
   }
 }
 
@@ -216,7 +218,11 @@ export function mergeLiveViewsIntoSessions(
       }
     }
     if (!activity && isTurnActive && view?.goal?.status === "active") {
-      activity = { kind: "tool", title: `目标 · ${view.goal.objective}` };
+      const objective = view.goal.objective;
+      activity = {
+        kind: "tool",
+        title: pickLocaleText(currentLocale(), WIRE_TEXT.goal(objective)),
+      };
     }
 
     const firstPerm = activeViewPerms?.[0];
@@ -327,6 +333,7 @@ export function buildLiveActivityPayload(
 export function buildIOSShortcutItems(
   sessions: SessionSummary[],
   pinned: string[] = pinnedIds,
+  locale: Locale = currentLocale(),
 ): ShortcutItemInput[] {
   const pinnedSet = new Set(pinned);
   const topSessions = sessions
@@ -348,8 +355,8 @@ export function buildIOSShortcutItems(
   const items: ShortcutItemInput[] = [
     {
       id: "linkshell.new-session",
-      title: "新建会话",
-      subtitle: "在当前电脑上启动 Agent",
+      title: pickLocaleText(locale, { zh: "新建会话", en: "New session", ja: "新規セッション" }),
+      subtitle: pickLocaleText(locale, { zh: "在当前电脑上启动 Agent", en: "Start an Agent on this computer", ja: "このコンピュータで Agent を起動" }),
       icon: "square.and.pencil",
       href: "/new",
     },
@@ -358,11 +365,15 @@ export function buildIOSShortcutItems(
       const running = session.state === "running";
       const project = baseName(session.worktree?.source ?? session.cwd);
       const agent = agentLook(session.agent).short;
-      const statusPrefix = waiting ? "等你处理 · " : running ? "运行中 · " : "";
+      const status = waiting
+        ? pickLocaleText(locale, { zh: "等你处理", en: "Needs you", ja: "確認待ち" })
+        : running
+          ? pickLocaleText(locale, { zh: "运行中", en: "Running", ja: "実行中" })
+          : "";
       return {
         id: `linkshell.session.${session.id}`,
-        title: sessionTitle(session),
-        subtitle: `${statusPrefix}${project} · ${agent}`,
+        title: sessionTitle(session, locale),
+        subtitle: `${status ? `${status} · ` : ""}${project} · ${agent}`,
         icon: waiting ? "hand.raised.fill" : running ? "bolt.horizontal.circle.fill" : "bubble.left.and.text.bubble.right",
         href: `/session/${session.id}`,
       };
@@ -373,8 +384,8 @@ export function buildIOSShortcutItems(
   if (items.length < 4 && hasWaitingApproval) {
     items.push({
       id: "linkshell.approve-latest",
-      title: "一键批准最新请求",
-      subtitle: "Siri / 操作按钮快捷审批",
+      title: pickLocaleText(locale, { zh: "一键批准最新请求", en: "Approve latest request", ja: "最新のリクエストを承認" }),
+      subtitle: pickLocaleText(locale, { zh: "Siri / 操作按钮快捷审批", en: "Via Siri or the Action button", ja: "Siri やアクションボタンで承認" }),
       icon: "checkmark.shield.fill",
       href: "/approve-latest",
     });
@@ -382,8 +393,8 @@ export function buildIOSShortcutItems(
   if (items.length < 4) {
     items.push({
       id: "linkshell.quick-voice",
-      title: "语音指令",
-      subtitle: "直接对最近会话说话",
+      title: pickLocaleText(locale, { zh: "语音指令", en: "Voice command", ja: "音声コマンド" }),
+      subtitle: pickLocaleText(locale, { zh: "直接对最近会话说话", en: "Talk to your latest session", ja: "最近のセッションに話しかける" }),
       icon: "waveform",
       href: "/quick-voice",
     });
@@ -465,6 +476,8 @@ export interface AttentionSyncInput {
   computerKey: string;
   pinned: string[];
   enabled: boolean;
+  /** The app's language; the Lock Screen and the shortcuts are written in it. */
+  locale?: Locale;
 }
 
 export interface AttentionSyncScheduler {
@@ -490,6 +503,7 @@ export function buildLocalApprovalNotifications(
   computerKey: string,
   sessions: SessionSummary[],
   online: boolean,
+  locale: Locale = currentLocale(),
 ): LocalApprovalNotificationPayload[] {
   if (!online || !computerKey) return [];
   const out: LocalApprovalNotificationPayload[] = [];
@@ -497,13 +511,21 @@ export function buildLocalApprovalNotifications(
     if (session.archived) continue;
     const perm = session.permission;
     if (!perm || perm.url || perm.questions?.length) continue;
-    const choices = permissionChoices(perm.options);
+    const choices = permissionChoices(perm.options, locale);
     const approveChoice = choices.find((c) => c.role === "allow") ?? choices.find((c) => c.role === "always");
     const denyChoice = choices.find((c) => c.role === "reject") ?? choices.find((c) => c.role === "stop");
     out.push({
       id: `approval:${computerKey}:${session.id}:${perm.requestId}`,
-      title: `${sessionTitle(session)} · 需要你批准`,
-      body: perm.title?.trim() || `${computerName} 等待确认继续执行`,
+      title: pickLocaleText(locale, {
+        zh: `${sessionTitle(session, locale)} · 需要你批准`,
+        en: `${sessionTitle(session, locale)} · Needs your approval`,
+        ja: `${sessionTitle(session, locale)} · 承認が必要です`,
+      }),
+      body: perm.title?.trim() || pickLocaleText(locale, {
+        zh: `${computerName} 等待确认继续执行`,
+        en: `${computerName} is waiting for approval to continue`,
+        ja: `${computerName} が続行の承認を待っています`,
+      }),
       computerKey,
       sessionId: session.id,
       requestId: perm.requestId,
@@ -526,9 +548,11 @@ export function buildAndroidStatusPayload(params: {
   terminals: TerminalInfo[];
   online: boolean;
   goals?: Record<string, { status: string; objective: string }>;
+  locale?: Locale;
 }): AndroidStatusNotificationPayload {
   const { computerName, computerKey, sessions, terminals, online, goals } = params;
-  const snapshot = buildLiveActivitySnapshot(computerName, sessions, terminals, online, computerKey, goals);
+  const locale = params.locale ?? currentLocale();
+  const snapshot = buildLiveActivitySnapshot(computerName, sessions, terminals, online, computerKey, goals, locale);
   if (!snapshot.active) {
     return { active: false, foregroundService: false, actions: [] };
   }
@@ -550,7 +574,7 @@ export function buildAndroidStatusPayload(params: {
     if (allow) {
       actions.push({
         id: `approve:${allow.sessionId}:${allow.requestId}`,
-        label: allow.label || "允许",
+        label: allow.label || pickLocaleText(locale, { zh: "允许", en: "Allow", ja: "許可" }),
         kind: "approve",
         computerKey: allow.computerKey,
         sessionId: allow.sessionId,
@@ -562,7 +586,7 @@ export function buildAndroidStatusPayload(params: {
     if (deny) {
       actions.push({
         id: `deny:${deny.sessionId}:${deny.requestId}`,
-        label: deny.label || "拒绝",
+        label: deny.label || pickLocaleText(locale, { zh: "拒绝", en: "Deny", ja: "拒否" }),
         kind: "deny",
         computerKey: deny.computerKey,
         sessionId: deny.sessionId,
@@ -576,7 +600,7 @@ export function buildAndroidStatusPayload(params: {
     if (heroSession) {
       actions.push({
         id: `cancel:${heroSession.id}`,
-        label: "停止",
+        label: pickLocaleText(locale, { zh: "停止", en: "Stop", ja: "停止" }),
         kind: "cancel",
         computerKey,
         sessionId: heroSession.id,
@@ -585,7 +609,7 @@ export function buildAndroidStatusPayload(params: {
     }
     actions.push({
       id: `open:${heroSession?.id ?? "home"}`,
-      label: "查看",
+      label: pickLocaleText(locale, { zh: "查看", en: "View", ja: "表示" }),
       kind: "open",
       computerKey,
       ...(heroSession ? { sessionId: heroSession.id } : {}),
@@ -595,7 +619,7 @@ export function buildAndroidStatusPayload(params: {
     const heroSession = snapshot.tasks?.find((task) => task.kind === "session");
     actions.push({
       id: `open:${heroSession?.id ?? "home"}`,
-      label: "查看",
+      label: pickLocaleText(locale, { zh: "查看", en: "View", ja: "表示" }),
       kind: "open",
       computerKey,
       ...(heroSession ? { sessionId: heroSession.id } : {}),
@@ -717,6 +741,17 @@ export function createNotificationActionCoordinator(deps: NotificationActionCoor
       unsubscribe();
     },
   };
+}
+
+/**
+ * Tells the native side the app's language: the Live Activity, notification buttons, speech errors
+ * and Watch replies follow it. Following the system language, the native side follows it too.
+ */
+export function useNativeAppLanguage(locale: Locale, followsSystem: boolean): void {
+  useEffect(() => {
+    const set = optionalLinkLayoutFn("setNativeAppLanguage");
+    if (set) void set(locale, followsSystem);
+  }, [locale, followsSystem]);
 }
 
 function optionalLinkLayoutFn<K extends keyof typeof linkLayout>(
@@ -841,7 +876,8 @@ export function createAttentionSyncScheduler(
     }
 
     const merged = mergeLiveViewsIntoSessions(current.sessions, current.views, current.promptProgress);
-    const shortcuts = buildIOSShortcutItems(merged, current.pinned);
+    const locale = current.locale ?? currentLocale();
+    const shortcuts = buildIOSShortcutItems(merged, current.pinned, locale);
     const shortcutKey = shortcutItemsFingerprint(shortcuts);
     if (shortcutKey !== lastShortcutKey) {
       lastShortcutKey = shortcutKey;
@@ -860,6 +896,7 @@ export function createAttentionSyncScheduler(
       current.online,
       current.computerKey,
       goals,
+      locale,
     );
     const payload: LiveActivityPayload & { online?: boolean } = {
       ...snapshot,
@@ -909,6 +946,7 @@ export function createAttentionSyncScheduler(
         current.computerKey,
         merged,
         current.online,
+        locale,
       );
       void reconcileLocalApprovals(seq, expectedApprovals, current.online, payload.active, syncPromise);
     }
@@ -960,6 +998,7 @@ export function useIOSAttentionSync(
   promptProgress?: Record<string, PromptProgress>,
   computerKey = "",
   enabled = true,
+  locale: Locale = currentLocale(),
 ) {
   const pinned = usePinnedSessionIds();
   const latestRef = useRef<AttentionSyncInput>({
@@ -972,6 +1011,7 @@ export function useIOSAttentionSync(
     computerKey,
     pinned,
     enabled,
+    locale,
   });
   latestRef.current = {
     computerName,
@@ -983,6 +1023,7 @@ export function useIOSAttentionSync(
     computerKey,
     pinned,
     enabled,
+    locale,
   };
   const schedulerRef = useRef<AttentionSyncScheduler | null>(null);
   schedulerRef.current ??= createAttentionSyncScheduler();
@@ -996,7 +1037,7 @@ export function useIOSAttentionSync(
       scheduler.cancelPending();
       return;
     }
-    const transitionKey = sessionTransitionSignature(
+    const transitionKey = `${sessionTransitionSignature(
       sessions,
       terminals,
       online,
@@ -1005,11 +1046,11 @@ export function useIOSAttentionSync(
       computerKey,
       computerName,
       pinned,
-    );
+    )}\n${locale}`;
     const immediate = prevTransitionRef.current !== transitionKey;
     prevTransitionRef.current = transitionKey;
     scheduler.schedule(() => latestRef.current, { immediate });
-  }, [computerName, sessions, terminals, online, views, promptProgress, computerKey, pinned, enabled]);
+  }, [computerName, sessions, terminals, online, views, promptProgress, computerKey, pinned, enabled, locale]);
 
   useEffect(() => {
     if (Platform.OS !== "ios") return;

@@ -1,6 +1,8 @@
 import SwiftUI
 import Charts
 
+private func tr(_ zh: String) -> String { DesktopText.tr(zh) }
+
 struct DesktopUsageTotals: Decodable {
   let records: Double
   let sessions: Double
@@ -67,52 +69,52 @@ struct DesktopUsageView: View {
     VStack(alignment: .leading, spacing: 11) {
       HStack(alignment: .center, spacing: 10) {
         VStack(alignment: .leading, spacing: 4) {
-          Text("用量统计").font(.system(size: 20, weight: .semibold)).tracking(-0.4)
-          Text("这台电脑的 Token 用量与模型分布").font(.system(size: 13)).foregroundStyle(DesktopStyle.secondary)
+          Text(tr("用量统计")).font(.system(size: 20, weight: .semibold)).tracking(-0.4)
+          Text(tr("这台电脑的 Token 用量与模型分布")).font(.system(size: 13)).foregroundStyle(DesktopStyle.secondary).fixedSize(horizontal: false, vertical: true)
         }
         Spacer()
-        Text(model.preview ? "示例数据" : "本机统计").font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary)
+        Text(model.preview ? tr("示例数据") : tr("本机统计")).font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary)
         if loading { ProgressView().controlSize(.small) }
-        Button { Task { await refresh() } } label: { Label("立即同步", systemImage: "arrow.clockwise") }
+        Button { Task { await refresh() } } label: { Label(tr("立即同步"), systemImage: "arrow.clockwise") }
           .buttonStyle(DesktopButtonStyle(.secondary)).disabled(loading || model.preview)
       }.padding(.bottom, 9)
       HStack(spacing: 6) {
         ScrollView(.horizontal, showsIndicators: false) {
           HStack(spacing: 2) {
-            agentTab("全部", "all")
+            agentTab(tr("全部"), "all")
             ForEach(agents) { entry in agentTab(entry.label, entry.id) }
           }.padding(2).background(RoundedRectangle(cornerRadius: DesktopStyle.wellRadius, style: .continuous).fill(DesktopStyle.raised))
         }.fixedSize(horizontal: false, vertical: true)
         Spacer(minLength: 4)
-        DesktopSegmented(options: [(1, "今天"), (7, "7 天"), (30, "30 天")], selection: $days).accessibilityLabel("时间范围")
+        DesktopSegmented(options: [(1, tr("今天")), (7, tr("7 天")), (30, tr("30 天"))], selection: $days).accessibilityLabel(tr("时间范围"))
       }
       if let error { Text(error).foregroundStyle(DesktopStyle.danger).font(.system(size: 12)) }
       if let report {
         if report.totals.records == 0 {
-          Text("所选范围暂无可用数据；未上报用量不等于零消耗。").font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary)
+          Text(tr("所选范围暂无可用数据；未上报用量不等于零消耗。")).font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary).fixedSize(horizontal: false, vertical: true)
         }
         HStack(spacing: 0) {
-          metric("总用量", compact(report.totals.totalTokens), "Token", exact: number(report.totals.totalTokens) + " Token")
+          metric(tr("总用量"), compact(report.totals.totalTokens), "Token", exact: number(report.totals.totalTokens) + " Token")
           Rectangle().fill(DesktopStyle.line).frame(width: 1).padding(.vertical, 12)
-          metric("用量记录", number(report.totals.records), "条", exact: "本地日志中的去重用量记录，并非网络请求数")
+          metric(tr("用量记录"), number(report.totals.records), tr("条"), exact: tr("本地日志中的去重用量记录，并非网络请求数"))
           Rectangle().fill(DesktopStyle.line).frame(width: 1).padding(.vertical, 12)
-          metric("会话", number(report.totals.sessions), "个", exact: "所选 Agent 和时间范围内的会话")
+          metric(tr("会话"), number(report.totals.sessions), tr("个"), exact: tr("所选 Agent 和时间范围内的会话"))
           Rectangle().fill(DesktopStyle.line).frame(width: 1).padding(.vertical, 12)
-          metric("缓存读取占比", String(format: "%.1f", report.totals.cacheReadTokens / max(1, report.totals.totalTokens) * 100), "%", exact: "缓存读取 Token / 总 Token，不等同于请求缓存命中率")
+          metric(tr("缓存读取占比"), String(format: "%.1f", report.totals.cacheReadTokens / max(1, report.totals.totalTokens) * 100), "%", exact: tr("缓存读取 Token / 总 Token，不等同于请求缓存命中率"))
         }.desktopCard(padding: 0)
         VStack(alignment: .leading, spacing: 10) {
           HStack {
-            Text("使用趋势").font(.system(size: 14, weight: .semibold))
-            Text(agents.first(where: { $0.id == agent })?.label ?? "全部 Agent").font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary)
+            Text(tr("使用趋势")).font(.system(size: 14, weight: .semibold))
+            Text(agents.first(where: { $0.id == agent })?.label ?? tr("全部 Agent")).font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary)
             Circle().fill(DesktopStyle.accent).frame(width: 8, height: 8)
-            Text(chartMetric == "tokens" ? "Token" : "记录（条）").font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary)
+            Text(chartMetric == "tokens" ? "Token" : tr("记录（条）")).font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary)
             Spacer()
-            DesktopSegmented(options: [("tokens", "Token"), ("records", "记录")], selection: $chartMetric).accessibilityLabel("趋势指标")
+            DesktopSegmented(options: [("tokens", "Token"), ("records", tr("记录"))], selection: $chartMetric).accessibilityLabel(tr("趋势指标"))
           }
           Chart(report.daily) { day in
-            BarMark(x: .value("日期", day.date), y: .value(chartMetric == "tokens" ? "Token" : "记录（条）", chartMetric == "tokens" ? day.totalTokens : (day.records ?? 0)))
+            BarMark(x: .value(tr("日期"), day.date), y: .value(chartMetric == "tokens" ? "Token" : tr("记录（条）"), chartMetric == "tokens" ? day.totalTokens : (day.records ?? 0)))
               .foregroundStyle(DesktopStyle.accent.opacity(selectedDate == nil || selectedDate == day.date ? 0.9 : 0.35)).cornerRadius(3)
-              .accessibilityLabel(day.date).accessibilityValue("\(number(chartMetric == "tokens" ? day.totalTokens : (day.records ?? 0))) \(chartMetric == "tokens" ? "Token" : "条")")
+              .accessibilityLabel(day.date).accessibilityValue("\(number(chartMetric == "tokens" ? day.totalTokens : (day.records ?? 0))) \(chartMetric == "tokens" ? "Token" : tr("条"))")
           }
           .chartYAxis { AxisMarks(position: .leading) { value in AxisGridLine(); AxisValueLabel { if let n = value.as(Double.self) { Text(compact(n)) } } } }
           .chartXAxis { AxisMarks(values: report.daily.enumerated().filter { $0.offset % max(1, days / 7) == 0 }.map { $0.element.date }) { value in AxisValueLabel { if let date = value.as(String.self) { Text(String(date.suffix(5))) } } } }
@@ -128,26 +130,26 @@ struct DesktopUsageView: View {
           }.frame(height: 96)
           HStack {
             if let day = report.daily.first(where: { $0.date == selectedDate }) {
-              Text("\(day.date) · \(number(chartMetric == "tokens" ? day.totalTokens : (day.records ?? 0))) \(chartMetric == "tokens" ? "Token" : "条")")
-            } else { Text(report.totals.totalTokens == 0 ? "暂无用量记录" : "按日汇总 · 悬停查看完整数值") }
+              Text("\(day.date) · \(number(chartMetric == "tokens" ? day.totalTokens : (day.records ?? 0))) \(chartMetric == "tokens" ? "Token" : tr("条"))")
+            } else { Text(report.totals.totalTokens == 0 ? tr("暂无用量记录") : tr("按日汇总 · 悬停查看完整数值")) }
             Spacer()
-            Text("K = 千 · M = 百万 · B = 十亿")
-          }.font(.system(size: 11)).foregroundStyle(DesktopStyle.secondary)
+            Text(tr("K = 千 · M = 百万 · B = 十亿"))
+          }.font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary)
         }
         .desktopCard(padding: 12)
         VStack(alignment: .leading, spacing: 0) {
           HStack {
-            Text("模型明细").font(.system(size: 14, weight: .semibold))
+            Text(tr("模型明细")).font(.system(size: 14, weight: .semibold))
             Text("\(report.models.count)").font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary)
             Spacer()
-            Text("按 Agent / 模型汇总 · Token").font(.system(size: 11)).foregroundStyle(DesktopStyle.secondary)
+            Text(tr("按 Agent / 模型汇总 · Token")).font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary)
           }.padding(.top, 2).padding(.bottom, 6)
           Rectangle().fill(DesktopStyle.line).frame(height: 1)
           HStack(spacing: 12) {
             Text("Agent").frame(width: 120, alignment: .leading)
-            Text("模型").frame(maxWidth: .infinity, alignment: .leading)
-            column("记录（条）"); column("输入"); column("输出"); column("缓存读取"); column("总 Token")
-          }.font(.system(size: 12, weight: .medium)).foregroundStyle(DesktopStyle.secondary).frame(height: 32)
+            Text(tr("模型")).frame(maxWidth: .infinity, alignment: .leading)
+            header(tr("记录（条）")); header(tr("输入")); header(tr("输出")); header(tr("缓存读取")); header(tr("总 Token"))
+          }.font(.system(size: 12, weight: .medium)).foregroundStyle(DesktopStyle.secondary).frame(minHeight: 32).padding(.vertical, 2)
           ForEach(report.models) { entry in
             Rectangle().fill(DesktopStyle.line.opacity(0.6)).frame(height: 1)
             HStack(spacing: 12) {
@@ -160,17 +162,17 @@ struct DesktopUsageView: View {
               column(number(entry.records)); column(compact(entry.inputTokens ?? 0)); column(compact(entry.outputTokens ?? 0)); column(compact(entry.cacheReadTokens ?? 0)); column(compact(entry.totalTokens))
             }.font(.system(size: 12)).monospacedDigit().frame(height: 36)
           }
-          if report.models.isEmpty { Text("所选范围暂无模型用量").font(.footnote).foregroundStyle(DesktopStyle.secondary).padding(.vertical, 16) }
+          if report.models.isEmpty { Text(tr("所选范围暂无模型用量")).font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary).padding(.vertical, 16) }
         }
         if agent == "all", !agents.filter({ $0.status == "no_data" }).isEmpty {
-          Text(agents.filter { $0.status == "no_data" }.map(\.label).joined(separator: "、") + " 暂无用量数据")
-            .font(.system(size: 11)).foregroundStyle(DesktopStyle.secondary)
+          Text(DesktopText.noUsageData(agents.filter { $0.status == "no_data" }.map(\.label)))
+            .font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary)
         }
-        ForEach(report.warnings, id: \.self) { Text($0).font(.system(size: 11)).foregroundStyle(DesktopStyle.waiting) }
+        ForEach(report.warnings, id: \.self) { Text(tr($0)).font(.system(size: 12)).foregroundStyle(DesktopStyle.waiting) }
         if let selected = agents.first(where: { $0.id == agent }) {
-          Text(selected.note).font(.system(size: 11)).foregroundStyle(DesktopStyle.secondary)
+          Text(tr(selected.note)).font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary)
         }
-        Text("\(model.preview ? "示例数据 · " : "")\(report.timezone) · 输入不含缓存 · 本地日志统计，不代表账单或剩余额度").font(.system(size: 11)).foregroundStyle(DesktopStyle.secondary).padding(.bottom, 4)
+        Text("\(model.preview ? tr("示例数据") + " · " : "")\(report.timezone) · \(tr("输入不含缓存 · 本地日志统计，不代表账单或剩余额度"))").font(.system(size: 12)).fixedSize(horizontal: false, vertical: true).foregroundStyle(DesktopStyle.secondary).padding(.bottom, 4)
       }
     }.task(id: query) { selectedDate = nil; await refresh() }
   }
@@ -191,13 +193,15 @@ struct DesktopUsageView: View {
       .contentShape(RoundedRectangle(cornerRadius: DesktopStyle.controlRadius, style: .continuous))
     }.buttonStyle(.plain).help(title).accessibilityLabel(title).accessibilityAddTraits(selected ? [.isSelected] : [])
   }
+  /// A heading over a number column: English and Japanese headings take a second line rather than shrink.
+  private func header(_ text: String) -> some View { Text(text).frame(width: 68, alignment: .trailing).lineLimit(2).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true).help(text) }
   private func column(_ text: String) -> some View { Text(text).frame(width: 68, alignment: .trailing).lineLimit(1).minimumScaleFactor(0.85).help(text) }
   private func metric(_ title: String, _ value: String, _ unit: String, exact: String) -> some View {
     VStack(alignment: .leading, spacing: 6) {
       Text(title).font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary)
       HStack(alignment: .firstTextBaseline, spacing: 4) {
-        Text(report?.totals.records == 0 ? "—" : value).font(.system(size: 22, weight: .medium)).monospacedDigit().minimumScaleFactor(0.7).lineLimit(1)
-        Text(unit).font(.system(size: 11)).foregroundStyle(DesktopStyle.secondary)
+        Text(report?.totals.records == 0 ? "—" : value).font(.system(size: 20, weight: .medium)).monospacedDigit().minimumScaleFactor(0.7).lineLimit(1)
+        Text(unit).font(.system(size: 12)).foregroundStyle(DesktopStyle.secondary)
       }
     }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
       .help(exact)
@@ -216,7 +220,7 @@ struct DesktopUsageView: View {
       agents = report?.agents ?? []
     } catch {
       guard !Task.isCancelled, requested == query else { return }
-      self.error = "无法读取用量，请确认后台服务已启动且为新版：\(error.localizedDescription)"
+      self.error = DesktopText.usageFailed(error.localizedDescription)
     }
     if requested == query { loading = false }
   }

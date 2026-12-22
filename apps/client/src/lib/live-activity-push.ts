@@ -11,6 +11,7 @@ import * as clientModule from "./client";
 import * as computersModule from "./computers";
 import type { Computer } from "./computers";
 import { deviceIdentity } from "./identity";
+import { currentLocale, localText, type Locale } from "./locale-text";
 import { readSecret, writeSecret } from "./secure";
 import { createSocket } from "./socket";
 
@@ -54,6 +55,8 @@ export interface SavedPushToStartHostLedger {
   grantHash: string;
   expiresAt: number;
   syncedAt: number;
+  /** The app language the computer was last told; absent on ledgers written before it was sent (Chinese). */
+  locale?: Locale;
 }
 
 /** Legacy schema v1 push-to-start entry (keyed to a single computerKey). */
@@ -113,32 +116,32 @@ export function buildLiveActivityStatusSnapshot(input: {
     case "unsupported":
       return {
         status: "unsupported",
-        label: "当前设备不支持实时活动",
-        detail: "需要支持 ActivityKit 的 iOS 设备以使用锁屏和灵动岛实时活动",
+        label: localText({ zh: "当前设备不支持实时活动", en: "This device doesn't support Live Activities", ja: "このデバイスはライブアクティビティに非対応です" }),
+        detail: localText({ zh: "需要支持 ActivityKit 的 iOS 设备以使用锁屏和灵动岛实时活动", en: "Lock Screen and Dynamic Island Live Activities need an iOS device with ActivityKit", ja: "ロック画面と Dynamic Island のライブアクティビティには ActivityKit 対応の iOS デバイスが必要です" }),
         pushToStartComputers: 0,
         canOpenSystemSettings: false,
       };
     case "disabled_in_settings":
       return {
         status: "disabled_in_settings",
-        label: "已在系统设置中关闭实时活动",
-        detail: "请在系统设置中为 LinkShell 开启「实时活动」，以显示锁屏和灵动岛进展",
+        label: localText({ zh: "已在系统设置中关闭实时活动", en: "Live Activities are off in Settings", ja: "設定でライブアクティビティがオフです" }),
+        detail: localText({ zh: "请在系统设置中为 LinkShell 开启「实时活动」，以显示锁屏和灵动岛进展", en: "Turn on Live Activities for LinkShell in Settings to show progress on the Lock Screen and Dynamic Island", ja: "設定で LinkShell の「ライブアクティビティ」をオンにすると、ロック画面と Dynamic Island に進捗が表示されます" }),
         pushToStartComputers: 0,
         canOpenSystemSettings: true,
       };
     case "local_only_no_account":
       return {
         status: "local_only_no_account",
-        label: "仅前台本地实时活动",
-        detail: "仅前台本地实时活动（登录账号后可开启锁屏后台远程更新与自动拉起）",
+        label: localText({ zh: "仅前台本地实时活动", en: "Local Live Activity only", ja: "ローカルのライブアクティビティのみ" }),
+        detail: localText({ zh: "仅前台本地实时活动（登录账号后可开启锁屏后台远程更新与自动拉起）", en: "Live Activity updates only while the app is open (sign in to get Lock Screen updates in the background and automatic start)", ja: "アプリ表示中のみ更新されます（ログインするとロック画面のバックグラウンド更新と自動起動を利用できます）" }),
         pushToStartComputers: 0,
         canOpenSystemSettings: false,
       };
     case "connecting_remote":
       return {
         status: "connecting_remote",
-        label: "正在连接远程实时活动",
-        detail: "正在向推送服务与电脑同步锁屏后台更新通道…",
+        label: localText({ zh: "正在连接远程实时活动", en: "Connecting remote Live Activity", ja: "リモートのライブアクティビティに接続中" }),
+        detail: localText({ zh: "正在向推送服务与电脑同步锁屏后台更新通道…", en: "Setting up background Lock Screen updates with the push service and your computer…", ja: "プッシュサービスとコンピュータにロック画面の更新チャネルを同期中…" }),
         pushToStartComputers,
         ...(input.activeActivityExpiresAt ? { activeActivityExpiresAt: input.activeActivityExpiresAt } : {}),
         canOpenSystemSettings: false,
@@ -146,11 +149,15 @@ export function buildLiveActivityStatusSnapshot(input: {
     case "remote_active":
       return {
         status: "remote_active",
-        label: "锁屏远程更新已就绪",
+        label: localText({ zh: "锁屏远程更新已就绪", en: "Lock Screen updates ready", ja: "ロック画面の更新を利用できます" }),
         detail:
           pushToStartComputers > 0
-            ? `锁屏后台实时同步中 · 已为 ${pushToStartComputers} 台电脑开启自动拉起`
-            : "锁屏与灵动岛后台实时同步中",
+            ? localText({
+                zh: `锁屏后台实时同步中 · 已为 ${pushToStartComputers} 台电脑开启自动拉起`,
+                en: `Syncing to the Lock Screen in the background · Auto start on for ${pushToStartComputers} computer${pushToStartComputers === 1 ? "" : "s"}`,
+                ja: `ロック画面にバックグラウンド同期中 · ${pushToStartComputers} 台のコンピュータで自動起動オン`,
+              })
+            : localText({ zh: "锁屏与灵动岛后台实时同步中", en: "Syncing to the Lock Screen and Dynamic Island in the background", ja: "ロック画面と Dynamic Island にバックグラウンド同期中" }),
         pushToStartComputers,
         ...(input.activeActivityExpiresAt ? { activeActivityExpiresAt: input.activeActivityExpiresAt } : {}),
         canOpenSystemSettings: false,
@@ -158,8 +165,8 @@ export function buildLiveActivityStatusSnapshot(input: {
     case "remote_expiring_soon":
       return {
         status: "remote_expiring_soon",
-        label: "实时活动即将到期",
-        detail: "当前实时活动接近系统 8 小时推送上限，回到前台将自动无感续期",
+        label: localText({ zh: "实时活动即将到期", en: "Live Activity expiring soon", ja: "ライブアクティビティがまもなく終了" }),
+        detail: localText({ zh: "当前实时活动接近系统 8 小时推送上限，回到前台将自动无感续期", en: "This Live Activity is near the system's 8 hour push limit. It renews automatically when you open the app", ja: "このライブアクティビティはシステムの 8 時間のプッシュ上限に近づいています。アプリを開くと自動で更新されます" }),
         pushToStartComputers,
         ...(input.activeActivityExpiresAt ? { activeActivityExpiresAt: input.activeActivityExpiresAt } : {}),
         canOpenSystemSettings: false,
@@ -167,19 +174,23 @@ export function buildLiveActivityStatusSnapshot(input: {
     case "push_to_start_ready":
       return {
         status: "push_to_start_ready",
-        label: "后台自动拉起已就绪",
+        label: localText({ zh: "后台自动拉起已就绪", en: "Background auto start ready", ja: "バックグラウンド自動起動を利用できます" }),
         detail:
           pushToStartComputers > 0
-            ? `已为 ${pushToStartComputers} 台电脑开启锁屏自动拉起，等待确认或出错时自动显示`
-            : "锁屏自动拉起通道已就绪",
+            ? localText({
+                zh: `已为 ${pushToStartComputers} 台电脑开启锁屏自动拉起，等待确认或出错时自动显示`,
+                en: `Auto start on for ${pushToStartComputers} computer${pushToStartComputers === 1 ? "" : "s"}. Shows on the Lock Screen when something needs approval or fails`,
+                ja: `${pushToStartComputers} 台のコンピュータでロック画面の自動起動がオンです。承認待ちやエラー時に自動表示されます`,
+              })
+            : localText({ zh: "锁屏自动拉起通道已就绪", en: "Lock Screen auto start ready", ja: "ロック画面の自動起動を利用できます" }),
         pushToStartComputers,
         canOpenSystemSettings: false,
       };
     case "error":
       return {
         status: "error",
-        label: "远程实时活动暂不可用",
-        detail: input.reason?.trim() || "暂时无法连接实时活动推送服务，稍后将自动重试",
+        label: localText({ zh: "远程实时活动暂不可用", en: "Remote Live Activity unavailable", ja: "リモートのライブアクティビティは利用できません" }),
+        detail: input.reason?.trim() || localText({ zh: "暂时无法连接实时活动推送服务，稍后将自动重试", en: "Can't reach the Live Activity push service. Retrying automatically", ja: "ライブアクティビティのプッシュサービスに接続できません。自動で再試行します" }),
         ...(input.reason ? { reason: input.reason } : {}),
         pushToStartComputers,
         ...(input.activeActivityExpiresAt ? { activeActivityExpiresAt: input.activeActivityExpiresAt } : {}),
@@ -504,7 +515,11 @@ function countSyncedPushToStartComputers(bundle: SavedRegistrationsV2, now = Dat
  * across all known computers so a task started from any Mac can wake Dynamic Island
  * even when another Mac is selected or the app was suspended.
  */
-export function useLiveActivityPush() {
+/**
+ * `locale` is the app's language: the host writes the Lock Screen text it pushes while the app is
+ * not running in it. A change re-registers with every computer.
+ */
+export function useLiveActivityPush(locale: Locale = currentLocale()) {
   const { computer, link } = clientModule.useConnection();
   const computerKey = computer.key;
   const owner = useAccount((state) => state.session?.userId);
@@ -753,11 +768,11 @@ export function useLiveActivityPush() {
       }
       if (response.status === 410) {
         expired410Ids.add(record.activityId);
-        lastError = "实时活动通道已过期，正在续期";
+        lastError = localText({ zh: "实时活动通道已过期，正在续期", en: "Live Activity channel expired, renewing", ja: "ライブアクティビティのチャネルが期限切れです。更新中" });
         return false;
       }
       if (!response.ok) {
-        lastError = `推送服务暂不可用 (HTTP ${response.status})`;
+        lastError = localText({ zh: `推送服务暂不可用 (HTTP ${response.status})`, en: `Push service unavailable (HTTP ${response.status})`, ja: `プッシュサービスを利用できません (HTTP ${response.status})` });
         return false;
       }
       const result = (await response.json()) as { activityId?: string; expiresAt?: number };
@@ -832,6 +847,7 @@ export function useLiveActivityPush() {
             grant: replacementRecord.grant,
             expiresAt: replacementRecord.expiresAt!,
             deviceId,
+            locale,
           };
           if (isSelected && link.status === "online") {
             await link.call("liveActivities.subscribe", subPayload);
@@ -934,7 +950,7 @@ export function useLiveActivityPush() {
               savePushToStartAuth(undefined, {});
               mirrorPushToStartAuth(undefined);
             }
-            lastError = `自动拉起注册失败 (HTTP ${response.status})`;
+            lastError = localText({ zh: `自动拉起注册失败 (HTTP ${response.status})`, en: `Auto start registration failed (HTTP ${response.status})`, ja: `自動起動の登録に失敗しました (HTTP ${response.status})` });
             return;
           }
           const result = (await response.json()) as { expiresAt?: number };
@@ -942,7 +958,7 @@ export function useLiveActivityPush() {
             auth.expiresAt = result.expiresAt;
           }
         } catch {
-          lastError = "无法连接实时活动推送服务";
+          lastError = localText({ zh: "无法连接实时活动推送服务", en: "Can't reach the Live Activity push service", ja: "ライブアクティビティのプッシュサービスに接続できません" });
           return;
         }
         if (!auth.expiresAt || auth.expiresAt <= Date.now()) {
@@ -965,6 +981,7 @@ export function useLiveActivityPush() {
         const ledger = readBundle().pushToStartHosts[targetKey];
         if (!ledger) return true;
         if (ledger.token !== auth.token || ledger.grantHash !== gHash) return true;
+        if ((ledger.locale ?? "zh") !== locale) return true;
         if (ledger.expiresAt <= syncNow) return true;
         if (syncNow - ledger.syncedAt > PUSH_TO_START_RESYNC_MS) return true;
         return false;
@@ -983,6 +1000,7 @@ export function useLiveActivityPush() {
             grant: auth.grant,
             expiresAt: auth.expiresAt!,
             computerKey,
+            locale,
           });
           if (disposed || globalGeneration !== startGlobal) return;
           const syncedAt = Date.now();
@@ -991,6 +1009,7 @@ export function useLiveActivityPush() {
             grantHash: gHash,
             expiresAt: auth.expiresAt!,
             syncedAt,
+            locale,
           });
           handedOff.set(signature, syncedAt);
         }
@@ -1029,6 +1048,7 @@ export function useLiveActivityPush() {
                   grant: auth.grant,
                   expiresAt: auth.expiresAt!,
                   computerKey: target.key,
+                  locale,
                 },
                 TRANSIENT_TUNNEL_TIMEOUT_MS,
               );
@@ -1038,6 +1058,7 @@ export function useLiveActivityPush() {
                   grantHash: gHash,
                   expiresAt: auth.expiresAt!,
                   syncedAt: Date.now(),
+                  locale,
                 });
               }
             } catch {
@@ -1184,6 +1205,7 @@ export function useLiveActivityPush() {
               grant: record.grant,
               expiresAt: record.expiresAt!,
               deviceId,
+              locale,
             };
             if (currentComputer && (link.status === "online" || inBackground)) {
               record.pendingHostSubscribe = true;
@@ -1337,5 +1359,5 @@ export function useLiveActivityPush() {
       appState.remove();
       clearInterval(timer);
     };
-  }, [owner, computerKey, link]);
+  }, [owner, computerKey, link, locale]);
 }

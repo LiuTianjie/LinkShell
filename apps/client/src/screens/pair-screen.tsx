@@ -14,6 +14,8 @@ import { DEFAULT_GATEWAY, relayFor, useComputers, dropRelayIfUnused } from "@/li
 import { useContentWidth } from "@/lib/content-width";
 import { haptics } from "@/lib/haptics";
 import { deviceIdentity } from "@/lib/identity";
+import { useLocale } from "@/lib/locale";
+import { pickLocaleText, type Locale } from "@/lib/locale-text";
 import { SheetHeader } from "@/components/sheet-header";
 import { colors } from "@/theme/colors";
 import { mono, type, radius } from "@/theme/type";
@@ -26,16 +28,16 @@ function hostOf(url: string): string {
   }
 }
 
-function friendly(error: unknown): string {
+function friendly(error: unknown, locale: Locale): string {
   const message = error instanceof Error ? error.message : String(error);
   const code = (error as { code?: string }).code;
-  if (code === "pairing_expired") return "配对码不对或已过期，请在电脑上重新运行 linkshell pair";
-  if (code === "pairing_refused") return "电脑拒绝了这次配对，请确认二维码或配对码是最新的";
-  if (code === "machine_offline") return "电脑现在不在线，请确认电脑上的 LinkShell 正在运行，再重新运行 linkshell pair";
-  if (code === "rate_limited") return "尝试太频繁了，请稍等一分钟";
-  if (code === "offline" || code === "timeout" || code === "closed") return "连不上网关，请检查网络后再试";
+  if (code === "pairing_expired") return pickLocaleText(locale, { zh: "配对码不对或已过期，请在电脑上重新运行 linkshell pair", en: "The code is wrong or has expired. Run linkshell pair on the computer again.", ja: "ペアリングコードが違うか期限切れです。コンピュータで linkshell pair を再実行してください" });
+  if (code === "pairing_refused") return pickLocaleText(locale, { zh: "电脑拒绝了这次配对，请确认二维码或配对码是最新的", en: "The computer refused to pair. Make sure the QR code or pairing code is the latest one.", ja: "コンピュータがペアリングを拒否しました。QR コードやペアリングコードが最新か確認してください" });
+  if (code === "machine_offline") return pickLocaleText(locale, { zh: "电脑现在不在线，请确认电脑上的 LinkShell 正在运行，再重新运行 linkshell pair", en: "The computer is offline. Make sure LinkShell is running on it, then run linkshell pair again.", ja: "コンピュータがオフラインです。LinkShell が動作しているか確認し、linkshell pair を再実行してください" });
+  if (code === "rate_limited") return pickLocaleText(locale, { zh: "尝试太频繁了，请稍等一分钟", en: "Too many tries. Wait a minute.", ja: "試行回数が多すぎます。1 分ほどお待ちください" });
+  if (code === "offline" || code === "timeout" || code === "closed") return pickLocaleText(locale, { zh: "连不上网关，请检查网络后再试", en: "Can't reach the gateway. Check your network and try again.", ja: "ゲートウェイに接続できません。ネットワークを確認して再試行してください" });
   // What is left without a word of Chinese is a decoding error ("invalid base64"): the link itself is damaged.
-  if (!/[\u4e00-\u9fff]/.test(message)) return "二维码或链接的内容不完整，请在电脑上重新运行 linkshell pair";
+  if (!/[\u4e00-\u9fff]/.test(message)) return pickLocaleText(locale, { zh: "二维码或链接的内容不完整，请在电脑上重新运行 linkshell pair", en: "The QR code or link is incomplete. Run linkshell pair on the computer again.", ja: "QR コードまたはリンクの内容が不完全です。コンピュータで linkshell pair を再実行してください" });
   return message;
 }
 
@@ -53,6 +55,7 @@ function transient(error: unknown): boolean {
 export function PairScreen() {
   const params = useLocalSearchParams<{ g?: string; k?: string; s?: string; c?: string }>();
   const insets = usePageInsets();
+  const { locale, pick } = useLocale();
   const parentWidth = useContentWidth();
   const [viewport, setViewport] = useState<{ width: number; height: number } | null>(null);
   // A form sheet can be much shorter than the physical screen after rotation.
@@ -82,13 +85,13 @@ export function PairScreen() {
       if (handled.current) return;
       handled.current = true;
       setError(null);
-      setBusy(`正在连接 ${hostOf(link.gateway)}…`);
+      setBusy(pickLocaleText(locale, { zh: `正在连接 ${hostOf(link.gateway)}…`, en: `Connecting to ${hostOf(link.gateway)}…`, ja: `${hostOf(link.gateway)} に接続中…` }));
       try {
         const machine = await pairByLink(relayFor(link.gateway), deviceIdentity(), link);
         finish(link.gateway, machine);
       } catch (reason) {
         haptics.error();
-        setError(friendly(reason));
+        setError(friendly(reason, locale));
         setBusy(null);
         // A code that is wrong or used up stays so however often it is scanned (and each try
         // counts against the gateway's limit): wait for another one. The network may come back.
@@ -97,7 +100,7 @@ export function PairScreen() {
         setTimeout(() => (handled.current = false), transient(reason) ? 5000 : 1500);
       }
     },
-    [finish],
+    [finish, locale],
   );
 
   // Opened from a link (system camera, or another app): pair straight away.
@@ -112,25 +115,25 @@ export function PairScreen() {
     const address = gatewayAddress(gateway);
     if (!address) {
       haptics.error();
-      setError("网关地址格式不对，例如 wss://gateway.example.com");
+      setError(pick({ zh: "网关地址格式不对，例如 wss://gateway.example.com", en: "Invalid gateway address, e.g. wss://gateway.example.com", ja: "ゲートウェイのアドレス形式が正しくありません（例：wss://gateway.example.com）" }));
       return;
     }
     setError(null);
-    setBusy("正在配对…");
+    setBusy(pick({ zh: "正在配对…", en: "Pairing…", ja: "ペアリング中…" }));
     try {
       const machine = await pairByCode(relayFor(address), deviceIdentity(), digits);
       finish(address, machine);
     } catch (reason) {
       dropRelayIfUnused(address);
       haptics.error();
-      setError(friendly(reason));
+      setError(friendly(reason, locale));
       setBusy(null);
     }
   };
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.sheet }}>
-      <SheetHeader title="添加电脑" />
+      <SheetHeader title={pick({ zh: "添加电脑", en: "Add Computer", ja: "コンピュータを追加" })} />
 
       <KeyboardAwareScrollView
         contentInsetAdjustmentBehavior="never"
@@ -142,7 +145,7 @@ export function PairScreen() {
         contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 10, paddingBottom: insets.bottom + 24, gap: 18 }}
       >
         <Text style={[type.subhead, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>
-          在电脑的终端里运行 <Text style={{ fontFamily: mono, color: colors.label }}>linkshell pair</Text>，扫描出现的二维码。
+          {pick({ zh: "在电脑的终端里运行 ", en: "In a terminal on the computer, run ", ja: "コンピュータのターミナルで " })}<Text style={{ fontFamily: mono, color: colors.label }}>linkshell pair</Text>{pick({ zh: "，扫描出现的二维码。", en: ", then scan the QR code it shows.", ja: " を実行し、表示された QR コードをスキャンします。" })}
         </Text>
 
         {/* A live viewfinder when the camera is ours; otherwise a quiet card, not a black void. */}
@@ -175,7 +178,7 @@ export function PairScreen() {
                         else {
                           notPairing.current = data;
                           haptics.error();
-                          setError("这不是 LinkShell 的配对二维码，请扫描电脑上 linkshell pair 显示的二维码");
+                          setError(pick({ zh: "这不是 LinkShell 的配对二维码，请扫描电脑上 linkshell pair 显示的二维码", en: "That's not a LinkShell pairing code. Scan the QR code linkshell pair shows on the computer.", ja: "LinkShell のペアリング QR コードではありません。コンピュータで linkshell pair が表示する QR コードをスキャンしてください" }));
                         }
                       }
                 }
@@ -194,10 +197,10 @@ export function PairScreen() {
                       borderBottomWidth: corner[0] === "b" ? 4 : 0,
                       borderLeftWidth: corner[1] === "l" ? 4 : 0,
                       borderRightWidth: corner[1] === "r" ? 4 : 0,
-                      borderTopLeftRadius: corner === "tl" ? 14 : 0,
-                      borderTopRightRadius: corner === "tr" ? 14 : 0,
-                      borderBottomLeftRadius: corner === "bl" ? 14 : 0,
-                      borderBottomRightRadius: corner === "br" ? 14 : 0,
+                      borderTopLeftRadius: corner === "tl" ? radius.control : 0,
+                      borderTopRightRadius: corner === "tr" ? radius.control : 0,
+                      borderBottomLeftRadius: corner === "bl" ? radius.control : 0,
+                      borderBottomRightRadius: corner === "br" ? radius.control : 0,
                       top: corner[0] === "t" ? 0 : undefined,
                       bottom: corner[0] === "b" ? 0 : undefined,
                       left: corner[1] === "l" ? 0 : undefined,
@@ -211,12 +214,12 @@ export function PairScreen() {
             <View style={{ alignItems: "center", gap: 12, paddingHorizontal: 24, paddingVertical: 28 }}>
               <Icon sf="qrcode.viewfinder" md="qr_code_scanner" size={36} color={colors.accent} />
               <Text style={[type.subhead, { color: colors.secondaryLabel, textAlign: "center" }]}>
-                {permission && !permission.canAskAgain ? "相机权限被关闭了，请在系统设置里打开" : "扫码需要使用相机"}
+                {permission && !permission.canAskAgain ? pick({ zh: "相机权限被关闭了，请在系统设置里打开", en: "Camera access is off. Turn it on in Settings.", ja: "カメラへのアクセスがオフです。設定でオンにしてください" }) : pick({ zh: "扫码需要使用相机", en: "Scanning needs the camera", ja: "スキャンにはカメラが必要です" })}
               </Text>
               {permission?.canAskAgain !== false ? (
-                <Button title="允许使用相机" variant="primary" onPress={() => void requestPermission()} />
+                <Button title={pick({ zh: "允许使用相机", en: "Allow Camera", ja: "カメラを許可" })} variant="primary" onPress={() => void requestPermission()} />
               ) : (
-                <Button title="打开设置" variant="tonal" onPress={() => void Linking.openSettings()} />
+                <Button title={pick({ zh: "打开设置", en: "Open Settings", ja: "設定を開く" })} variant="tonal" onPress={() => void Linking.openSettings()} />
               )}
             </View>
           )}
@@ -236,7 +239,7 @@ export function PairScreen() {
         ) : null}
 
         <View style={{ gap: 10 }}>
-          <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600", paddingHorizontal: 4 }]}>或输入配对码</Text>
+          <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600", paddingHorizontal: 4 }]}>{pick({ zh: "或输入配对码", en: "Or enter the pairing code", ja: "またはペアリングコードを入力" })}</Text>
           <TextInput
             value={code}
             onChangeText={(text) => {
@@ -275,9 +278,9 @@ export function PairScreen() {
               style={[type.subhead, { fontFamily: mono, color: colors.label, backgroundColor: colors.sheetCard, borderRadius: radius.control, paddingHorizontal: 12, paddingVertical: 10 }]}
             />
           ) : (
-            <Pressable onPress={() => setEditingGateway(true)} accessibilityRole="button" accessibilityLabel="更改配对网关" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", minHeight: 44, gap: 6, paddingHorizontal: 4, paddingVertical: 10 }}>
-              <Text style={[type.footnote, { flexShrink: 1, color: colors.tertiaryLabel }]}>网关 {hostOf(gateway)}</Text>
-              <Text style={[type.footnote, { color: colors.accent, fontWeight: "600" }]}>更改</Text>
+            <Pressable onPress={() => setEditingGateway(true)} accessibilityRole="button" accessibilityLabel={pick({ zh: "更改配对网关", en: "Change pairing gateway", ja: "ペアリング用ゲートウェイを変更" })} style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", minHeight: 44, gap: 6, paddingHorizontal: 4, paddingVertical: 10 }}>
+              <Text style={[type.footnote, { flexShrink: 1, color: colors.tertiaryLabel }]}>{pick({ zh: `网关 ${hostOf(gateway)}`, en: `Gateway ${hostOf(gateway)}`, ja: `ゲートウェイ ${hostOf(gateway)}` })}</Text>
+              <Text style={[type.footnote, { color: colors.accent, fontWeight: "600" }]}>{pick({ zh: "更改", en: "Change", ja: "変更" })}</Text>
             </Pressable>
           )}
         </View>
@@ -285,11 +288,11 @@ export function PairScreen() {
         <Pressable
           onPress={() => router.push("/connect")}
           accessibilityRole="button"
-          accessibilityLabel="通过局域网直接连接电脑"
+          accessibilityLabel={pick({ zh: "通过局域网直接连接电脑", en: "Connect directly over LAN", ja: "LAN で直接接続" })}
           style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", minHeight: 44, gap: 6, paddingVertical: 10 }}
         >
           <Icon sf="wifi" md="wifi" size={13} color={colors.secondaryLabel} />
-          <Text style={[type.footnote, { flexShrink: 1, color: colors.secondaryLabel, textAlign: "center" }]}>在同一个局域网里？直接连接</Text>
+          <Text style={[type.footnote, { flexShrink: 1, color: colors.secondaryLabel, textAlign: "center" }]}>{pick({ zh: "在同一个局域网里？直接连接", en: "On the same LAN? Connect directly", ja: "同じ LAN にいますか？直接接続" })}</Text>
         </Pressable>
       </KeyboardAwareScrollView>
     </View>

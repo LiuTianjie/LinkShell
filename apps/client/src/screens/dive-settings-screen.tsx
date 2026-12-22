@@ -306,8 +306,6 @@ export function DiveSettingsScreen() {
                             style={[
                               type.caption,
                               {
-                                fontSize: 11,
-                                lineHeight: 14,
                                 fontWeight: "600",
                                 color: profile.configured ? colors.ok : colors.waiting,
                               },

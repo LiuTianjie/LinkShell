@@ -16,19 +16,6 @@ import AppKit
     self.link = link
   }
 
-  /// Dynamic quit menu entries matching Pillar 2.1 `hostMode: "app" | "service"` semantics.
-  static func hostModeQuitEntries(hostMode: String) -> [[String: Any]] {
-    if hostMode == "service" {
-      return [
-        ["id": "quit", "label": "退出桌面窗口（保持后台服务运行）"],
-        ["id": "quit-all", "label": "停止后台服务并退出"],
-      ]
-    }
-    return [
-      ["id": "quit", "label": "退出 LinkShell"],
-    ]
-  }
-
   static func run(link: Link) -> Never {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)

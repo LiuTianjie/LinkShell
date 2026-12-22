@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import type { SessionSummary } from "@linkshell/wire";
 import { useStore } from "zustand";
 import { DESKTOP_LOCAL } from "../../bridge/desktop-bridge";
 import {
@@ -48,7 +48,24 @@ export function WorkspaceSurfaceTabs({
   const activeConnection = useStore(engine.state, (s) => s.connection);
   const names = useStore(computerNames.store);
 
-  const sessionsMap = useConnectionStore(activeConnection, (s) => s.sessions);
+  // Only standalone tool routes show this bar. Select the one session it names, so other routes
+  // and summaries of every other session do not re-render it.
+  const isStandaloneToolRoute =
+    activeRoute.kind === "terminals" ||
+    activeRoute.kind === "files" ||
+    activeRoute.kind === "ports" ||
+    activeRoute.kind === "worktrees";
+  const routedSessionId = activeRoute.kind === "session" ? activeRoute.sessionId : undefined;
+  const activeSession = useConnectionStore(activeConnection, (s) => {
+    if (routedSessionId) return s.sessions[routedSessionId];
+    if (!isStandaloneToolRoute) return undefined;
+    let latest: SessionSummary | undefined;
+    for (const session of Object.values(s.sessions)) {
+      if (session.archived) continue;
+      if (!latest || sessionRecency(session) > sessionRecency(latest)) latest = session;
+    }
+    return latest;
+  });
 
   const activeComputer: Computer | undefined =
     activeConnection?.computer ?? localComputer ?? computers[0];
@@ -69,18 +86,6 @@ export function WorkspaceSurfaceTabs({
         })
       : undefined;
 
-  const latestSession = useMemo(() => {
-    const live = Object.values(sessionsMap)
-      .filter((s) => !s.archived)
-      .sort((a, b) => sessionRecency(b) - sessionRecency(a));
-    return live[0];
-  }, [sessionsMap]);
-
-  const activeSession =
-    activeRoute.kind === "session"
-      ? sessionsMap[activeRoute.sessionId]
-      : latestSession;
-
   const currentCwd =
     activeSession?.cwd ??
     (activeRoute.kind === "new-session" ? activeRoute.cwd : undefined) ??
@@ -88,12 +93,6 @@ export function WorkspaceSurfaceTabs({
 
   // Only render WorkspaceSurfaceTabs on standalone tool surfaces (terminals, files, ports, worktrees)
   // so session, new-session, home, fleet, projects, archive, screen, and fusion never show a redundant 2nd bar.
-  const isStandaloneToolRoute =
-    activeRoute.kind === "terminals" ||
-    activeRoute.kind === "files" ||
-    activeRoute.kind === "ports" ||
-    activeRoute.kind === "worktrees";
-
   if (!isStandaloneToolRoute) {
     return null;
   }

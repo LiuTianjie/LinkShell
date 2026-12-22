@@ -70,7 +70,7 @@ function AgentRow({ agent, first, online }: { agent: AgentInfo; first: boolean; 
           <Pressable
             disabled={!ready}
             accessibilityRole={ready ? "button" : undefined}
-            accessibilityLabel={ready ? `${look.name}，新建会话` : look.name}
+            accessibilityLabel={ready ? pick({ zh: `${look.name}，新建会话`, en: `${look.name}, new session`, ja: `${look.name}、新規セッション` }) : look.name}
             onPress={() => {
               haptics.selection();
               router.push({ pathname: "/new", params: { agent: agent.id } });
@@ -104,11 +104,10 @@ function AgentRow({ agent, first, online }: { agent: AgentInfo; first: boolean; 
                     }}
                   >
                     <Text
+                      numberOfLines={1}
                       style={[
                         type.caption,
                         {
-                          fontSize: 11,
-                          lineHeight: 14,
                           fontWeight: "600",
                           color: agent.tier === "multi_client" ? colors.accent : colors.secondaryLabel,
                         },
@@ -471,8 +470,9 @@ function ComputerPanel({
             >
               {title}
             </Text>
+            {/* Capped: a long gateway error here used to take the whole row and push the chevron out. */}
             {detail ? (
-              <Text style={[type.subhead, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
+              <Text numberOfLines={1} style={[type.subhead, { flexShrink: 1, maxWidth: "55%", color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
                 {detail}
               </Text>
             ) : null}
@@ -512,7 +512,7 @@ function ComputerPanel({
         >
           <Text style={[type.footnote, { flex: 1, fontWeight: "600", color: colors.secondaryLabel }]}>{title}</Text>
           {detail ? (
-            <Text style={[type.footnote, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>
+            <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, maxWidth: "55%", color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>
               {detail}
             </Text>
           ) : null}

@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   applyEvents,
   emptyView,
+  compactionLabel,
   exitNote,
+  exitResult,
   formatElapsed,
   liveActivity,
   presentError,
@@ -29,6 +31,21 @@ describe("tool rows", () => {
     expect(line(tool({ toolKind: "execute", title: "rm -rf x", rawInput: { command: "rm -rf x" }, rawOutput: { declined: true }, status: "failed" }))).toBe("已拒绝 rm -rf x");
     expect(exitNote(tool({ toolKind: "execute", rawOutput: { exitCode: 0 } }))).toBe("成功");
     expect(exitNote(tool({ toolKind: "execute", status: "failed", output: "Exit code 2\nboom" }))).toBe("退出码 2");
+  });
+
+  it("say how a command ended as a result to style by, in the caller's language", () => {
+    const ok = tool({ toolKind: "execute", rawOutput: { exitCode: 0 } });
+    const failed = tool({ toolKind: "execute", status: "failed", output: "Exit code 2\nboom" });
+    const declined = tool({ toolKind: "execute", rawOutput: { declined: true }, status: "failed" });
+    expect(exitResult(ok)).toEqual({ kind: "ok", ok: true, code: 0, text: "成功" });
+    expect(exitResult(ok, "en")).toEqual({ kind: "ok", ok: true, code: 0, text: "Succeeded" });
+    expect(exitResult(failed, "ja")).toEqual({ kind: "exit", ok: false, code: 2, text: "終了コード 2" });
+    expect(exitResult(declined, "en")).toMatchObject({ kind: "declined", ok: false, text: "Declined" });
+    expect(exitResult(tool({ toolKind: "execute" }))).toBeUndefined();
+    expect(exitNote(failed, "en")).toBe("Exit code 2");
+    expect(compactionLabel(tool({ toolKind: "other", status: "in_progress" }))).toBe("正在压缩上下文");
+    expect(compactionLabel(tool({ toolKind: "other", rawInput: { trigger: "auto" } }), "en")).toBe("Context compacted automatically");
+    expect(compactionLabel(tool({ toolKind: "other", status: "failed" }), "ja")).toBe("コンテキストの圧縮に失敗しました");
   });
 
   it("word files, searches and the web", () => {
@@ -101,6 +118,19 @@ describe("errors", () => {
     expect(presentError({ code: "turn_failed", message: "unexpected status 502 Bad Gateway" }).title).toBe("服务器错误");
     // LinkShell's own errors keep their words.
     expect(presentError({ code: "send_failed", message: "排队的消息没能发出：x" })).toEqual({ title: "排队的消息没能发出：x", hint: undefined });
+  });
+
+  it("word the kind and the hint in the caller's language, and keep the agent's own words", () => {
+    expect(presentError({ code: "server_error", message: "API Error: Repeated 529 Overloaded errors." }, "en")).toMatchObject({ kind: "overloaded", title: "Service busy", hint: "Try again later, or switch to another model.", detail: "API Error: Repeated 529 Overloaded errors." });
+    expect(presentError({ code: "authentication_failed", message: "Not logged in" }, "ja")).toMatchObject({ title: "認証に失敗しました", hint: "PC で Agent がログインしているか確認してから再試行してください。" });
+    expect(presentError({ code: "turn_failed", message: "unexpected status 413" }, "en")).toMatchObject({ title: "Request failed", hint: undefined });
+    expect(presentError({ code: "send_failed", message: "排队的消息没能发出：x" }, "en")).toEqual({ title: "排队的消息没能发出：x", hint: undefined });
+    const reconnect = reconnectOf("Reconnecting... 2/5")!;
+    expect(reconnectLabel(reconnect, false)).toBe("已重新连接（重试 2 次）");
+    expect(reconnectLabel(reconnect, true)).toBe("正在重新连接 2/5");
+    expect(reconnectLabel(reconnect, true, "en")).toBe("Reconnecting 2/5");
+    expect(reconnectLabel({ ...reconnect, busy: true }, true, "ja")).toBe("サーバー混雑中、再接続中 2/5");
+    expect(reconnectLabel(reconnect, false, "en")).toBe("Reconnected (after 2 retries)");
   });
 
   it("read retries as reconnecting, the latest in place of the one before", () => {

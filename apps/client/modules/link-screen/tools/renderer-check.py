@@ -84,7 +84,7 @@ def main():
                     "MinimumOSVersion": "16.4", "UIApplicationSceneManifest": {"UIApplicationSupportsMultipleScenes": False},
                     "UILaunchScreen": {}, "CADisableMinimumFrameDurationOnPhone": True}
             (app / "Info.plist").write_bytes(plistlib.dumps(info))
-            files = [*sorted((source / "Core").glob("*.swift")), source / "ScreenMetrics.swift", metal,
+            files = [*sorted((source / "Core").glob("*.swift")), source / "ScreenMetrics.swift", source / "ScreenText.swift", metal,
                      module / "tools/fixtures/RendererAudit.swift"]
             extra_flags = []
             if options.connection:

@@ -3,6 +3,7 @@ import { create } from "zustand";
 import type { HostLink } from "@linkshell/client-core";
 import type { MachineInfo } from "@linkshell/wire";
 import { updateComputerName, useComputers, type Computer } from "./computers";
+import { localText } from "./locale-text";
 
 const KEY = "computers.names.v1";
 export const COMPUTER_NAME_LIMIT = 40;
@@ -22,7 +23,7 @@ export const useComputerNames = create<{ names: ComputerNames }>(() => ({ names:
 
 export function computerDisplayName(computer: Computer, names: ComputerNames): string {
   const shared = computer.kind === "relay" && computer.machine.namingConfigured ? computer.machine.name : names[sharedKey(computer.key)];
-  return shared || names[computer.key] || (computer.kind === "relay" ? computer.machine.name : computer.name).replace(/\.local$/, "") || "电脑";
+  return shared || names[computer.key] || (computer.kind === "relay" ? computer.machine.name : computer.name).replace(/\.local$/, "") || localText({ zh: "电脑", en: "Computer", ja: "コンピュータ" });
 }
 
 function rememberSharedName(key: string, name: string): void {
@@ -42,7 +43,7 @@ export function syncComputerName(computer: Computer, machine: MachineInfo): void
 
 export async function renameComputer(computer: Computer, value: string, link: Pick<HostLink, "call">): Promise<MachineInfo> {
   const name = value.trim();
-  if (name.length > COMPUTER_NAME_LIMIT) throw new Error(`名称不能超过 ${COMPUTER_NAME_LIMIT} 个字符`);
+  if (name.length > COMPUTER_NAME_LIMIT) throw new Error(localText({ zh: `名称不能超过 ${COMPUTER_NAME_LIMIT} 个字符`, en: `Name can't be longer than ${COMPUTER_NAME_LIMIT} characters`, ja: `名前は ${COMPUTER_NAME_LIMIT} 文字以内にしてください` }));
   const machine = await link.call("machine.rename", { name });
   syncComputerName(computer, machine);
   return machine;

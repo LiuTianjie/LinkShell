@@ -6,14 +6,16 @@ import { dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { CommandQueue, type PageCommand } from "./command-queue.js";
+import { DesktopError, desktopError, failureReply, type DesktopFailureReply } from "./errors.js";
 import { recordChildProcessCrash, recordRendererCrash } from "./crash-log.js";
 import { installEditingContextMenu } from "./editing-context-menu.js";
 import { FusionController } from "./fusion-controller.js";
 import { KeepAwake, normalizeKeepAwakeMode } from "./keep-awake.js";
-import { normalizeMainLocale, translateMain, type MainKey, type MainLocale } from "./locale.js";
+import { localizeMainError, normalizeMainLocale, translateMain, type MainKey, type MainLocale } from "./locale.js";
 import { Management } from "./management.js";
 import { MdnsLanBrowser } from "./mdns-browser.js";
 import { native, type NativeModule } from "./native.js";
+import { PageVisibility } from "./page-visibility.js";
 import { isFatalWindowsNativeScreenError, WindowsNativeScreenManager } from "./windows-native-screen.js";
 import { badgeCount } from "./notify.js";
 import { isOpenPathApp, openPathPlan } from "./open-path.js";
@@ -58,6 +60,8 @@ let window: BrowserWindow | undefined;
 let nativeModule: NativeModule | undefined;
 const windowsNativeScreen = new WindowsNativeScreenManager();
 let visible = false;
+// What the page is told: `visible` drives the native screen views, this also counts a locked or sleeping computer.
+const pageVisibility = new PageVisibility((shown) => send("linkshell-desktop-visibility", { visible: shown }));
 let systemShortcutCaptured = false;
 let menuShortcutsIgnored = false;
 let nativeScreenShown = false;
@@ -423,7 +427,7 @@ function setVisible(value: boolean) {
   nativeModule?.screenVisible(value);
   if (WINDOWS) windowsNativeScreen.setVisible(value);
   syncImmersivePresentation();
-  send("linkshell-desktop-visibility", { visible });
+  pageVisibility.setWindowShown(value);
 }
 
 function createWindow() {
@@ -487,6 +491,7 @@ function createWindow() {
   guard(web);
   window.on("focus", () => {
     if (!created.isDestroyed() && !visible && created.isVisible() && !created.isMinimized()) setVisible(true);
+    pageVisibility.userReturned();
     if (WINDOWS && !created.isDestroyed()) created.flashFrame(false);
     syncImmersivePresentation();
     updateWindowSurface();
@@ -577,7 +582,7 @@ function createWindow() {
   });
   web.on("did-finish-load", () => {
     if (!server.policy?.isTrusted(web.getURL())) return;
-    send("linkshell-desktop-visibility", { visible });
+    pageVisibility.resend();
     applyAppearance();
     lanBackgroundActive = true;
     mdnsBrowser.start();
@@ -721,7 +726,7 @@ function startServer() {
     void window.loadURL(url.href).catch((error: Error & { code?: string }) => {
       if (error.code !== "ERR_ABORTED") showProblem(t("problem.open", { message: error.message }));
     });
-  }, (message) => showProblem(message));
+  }, (failure) => showProblem(localizeMainError(locale, failure)));
 }
 
 function showLoading() {
@@ -743,7 +748,7 @@ function showProblem(message: string) {
     :root{color-scheme:light dark;font:14px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;-webkit-font-smoothing:antialiased}
     body{margin:0;height:100vh;display:grid;place-items:center;background:transparent;color:light-dark(#1a1c1f,#dfdfdf);-webkit-app-region:drag}
     main{max-width:420px;text-align:center;padding:24px}h1{font-size:16px;font-weight:600;margin:0 0 8px}
-    p{margin:0 0 20px;color:light-dark(rgb(26 28 31/.7),rgb(255 255 255/.7))}
+    p{margin:0 0 20px;color:light-dark(rgb(26 28 31/.7),rgb(255 255 255/.7));overflow-wrap:anywhere}
     button{-webkit-app-region:no-drag;height:32px;padding:0 12px;border-radius:6px;border:0;font:inherit;font-size:13px;font-weight:500;background:light-dark(#4c5fd5,#5263e8);color:#fff}
     button:hover{background:light-dark(#4254c7,#4d5fe0)}
   </style><main><h1>${escapeHtml(t("problem.title"))}</h1><p></p><button>${escapeHtml(t("problem.retry"))}</button></main>
@@ -865,7 +870,7 @@ function runManagementAction(name: string, input?: unknown): Promise<Record<stri
 }
 
 async function performManagementAction(name: string, input?: unknown): Promise<Record<string, unknown>> {
-  if (!(name in ACTION_TIMEOUTS)) throw new Error("不支持的操作");
+  if (!(name in ACTION_TIMEOUTS)) throw desktopError("unsupported", "不支持的操作");
   if (name === "logout") {
     return withSidecarFallback(
       async () => {
@@ -894,7 +899,7 @@ ipcMain.on("linkshell:boot", (event) => {
   event.returnValue = server.policy?.isTrusted(event.senderFrame?.url)
     ? {
         appearance: settings.appearance(),
-        visible,
+        visible: pageVisibility.visible,
         platform: process.platform,
         opaqueWindow: settings.opaqueWindow(),
         ...(nativeViewer ? { nativeViewer } : {}),
@@ -910,7 +915,7 @@ ipcMain.on("linkshell:fusion-hub", (event, body: unknown) => {
 ipcMain.handle("linkshell:invoke", async (event, body: unknown) => {
   const frame = event.senderFrame;
   if (!window || window.isDestroyed() || event.sender !== window.webContents || !frame || !server.policy?.allowsBridge(frame.url, frame === event.sender.mainFrame)) {
-    return { ok: false, error: "来源不受信任" };
+    return failureReply(desktopError("untrusted", "来源不受信任"));
   }
   const payload = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
   const method = typeof payload.method === "string" ? payload.method : "";
@@ -918,7 +923,7 @@ ipcMain.handle("linkshell:invoke", async (event, body: unknown) => {
   try {
     return { ok: true, result: await handle(method, params) };
   } catch (failure) {
-    return { ok: false, error: failure instanceof Error ? failure.message : String(failure) };
+    return failureReply(failure);
   }
 });
 
@@ -1001,7 +1006,7 @@ ipcMain.on("linkshell:message", (event, body: unknown) => {
           }
           return;
         }
-        if (!nativeModule || !runtime.helper) throw new Error("原生屏幕组件不可用，请重新安装 LinkShell");
+        if (!nativeModule || !runtime.helper) throw desktopError("nativeScreenUnavailable", "原生屏幕组件不可用，请重新安装 LinkShell");
         const isFiniteRect = (raw: unknown): raw is Record<string, number> =>
           !!raw && typeof raw === "object" && ["x", "y", "width", "height"].every((key) => {
             const val = (raw as Record<string, unknown>)[key];
@@ -1095,10 +1100,10 @@ async function legacyInvoke(sender: WebContents, message: Record<string, unknown
   const params = (message.params && typeof message.params === "object" ? message.params : {}) as Record<string, unknown>;
   if (!id) return;
   let result: unknown;
-  let error: string | undefined;
+  let failed: DesktopFailureReply | undefined;
   try { result = await handle(method, params); }
-  catch (failure) { error = failure instanceof Error ? failure.message : String(failure); }
-  if (!sender.isDestroyed()) send("linkshell-desktop-reply", { id, result, error });
+  catch (failure) { failed = failureReply(failure); }
+  if (!sender.isDestroyed()) send("linkshell-desktop-reply", { id, result, ...(failed ? { error: failed.error, code: failed.code, params: failed.params } : {}) });
 }
 
 async function handle(method: string, params: Record<string, unknown>): Promise<unknown> {
@@ -1131,7 +1136,7 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
       const provider = params.provider;
       return cameBack(await withSidecarFallback(
         async () => {
-          if (provider !== "github" && provider !== "google") throw new Error("不支持的登录方式");
+          if (provider !== "github" && provider !== "google") throw desktopError("unsupportedSignIn", "不支持的登录方式");
           await server.login({ method: provider }, 350_000);
           return (await server.snapshot({ fresh: true })) ?? management.snapshot();
         },
@@ -1160,8 +1165,8 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
       return {};
     case "upgrade":
       if (runtime.standalone) return updater.install();
-      await management.exec(["upgrade"], 240_000).catch(() => { throw new Error("更新未完成，请在终端运行 linkshell upgrade 查看详情。"); });
-      return { message: "更新完成。重新打开 LinkShell 可加载新版界面。" };
+      await management.exec(["upgrade"], 240_000).catch(() => { throw desktopError("upgradeFailed", "更新未完成，请在终端运行 linkshell upgrade 查看详情。"); });
+      return { message: "更新完成。重新打开 LinkShell 可加载新版界面。", code: "upgraded" };
     case "about":
       return {
         version: app.getVersion(), electron: process.versions.electron, standalone: runtime.standalone,
@@ -1179,30 +1184,30 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
       return { recording: sharing, control: sharing, notNeeded: true, sharing, elevatedService, virtualDisplay };
     }
     case "setScreenSharing": {
-      if (!WINDOWS) throw new Error("不支持的操作");
+      if (!WINDOWS) throw desktopError("unsupported", "不支持的操作");
       if (params.enabled === true) rmSync(screenDisabled(), { force: true });
       else { mkdirSync(runtime.home, { recursive: true }); writeFileSync(screenDisabled(), "disabled\n"); }
       return { sharing: params.enabled === true };
     }
     case "setElevatedScreenService": {
-      if (!WINDOWS) throw new Error("不支持的操作");
+      if (!WINDOWS) throw desktopError("unsupported", "不支持的操作");
       const elevatedService = await setWindowsElevatedService(params.enabled === true);
       return { elevatedService };
     }
     case "setVirtualDisplay": {
-      if (!WINDOWS) throw new Error("不支持的操作");
+      if (!WINDOWS) throw desktopError("unsupported", "不支持的操作");
       const action = String(params.action ?? "");
       if (action !== "install" && action !== "uninstall" && action !== "enable" && action !== "disable") {
-        throw new Error("未知的虚拟显示器操作");
+        throw desktopError("unknownVirtualDisplayAction", "未知的虚拟显示器操作");
       }
       const virtualDisplay = await setWindowsVirtualDisplay(action);
       return { virtualDisplay };
     }
     case "setVirtualMic": {
-      if (!MAC) throw new Error("当前平台暂不支持虚拟麦克风驱动管理");
+      if (!MAC) throw desktopError("virtualMicUnsupported", "当前平台暂不支持虚拟麦克风驱动管理");
       const action = String(params.action ?? "");
       if (action !== "install" && action !== "uninstall") {
-        throw new Error("未知的虚拟麦克风操作");
+        throw desktopError("unknownVirtualMicAction", "未知的虚拟麦克风操作");
       }
       const virtualMic = await setMacVirtualMic(action);
       return { virtualMic };
@@ -1211,7 +1216,7 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
     case "loginItem": return nativeModule?.loginItem() ?? { enabled: windowsLoginItem() ?? app.getLoginItemSettings().openAtLogin, approval: false };
     case "setLoginItem": {
       const enabled = params.enabled === true;
-      if (nativeModule) { const failed = nativeModule.setLoginItem(enabled); if (failed) throw new Error(`无法修改开机启动：${failed}`); }
+      if (nativeModule) { const failed = nativeModule.setLoginItem(enabled); if (failed) throw desktopError("loginItemFailed", `无法修改开机启动：${failed}`, { detail: failed }); }
       else if (WINDOWS) app.setLoginItemSettings({ openAtLogin: enabled, path: process.execPath, args: ["--hidden"], name: "LinkShell" });
       else app.setLoginItemSettings({ openAtLogin: enabled });
       return nativeModule?.loginItem() ?? { enabled: windowsLoginItem() ?? enabled, approval: false };
@@ -1219,7 +1224,7 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
     case "openLoginItems": nativeModule?.openLoginItems(); return {};
     case "installCommand": return { path: await installCommand() };
     case "copyCommandPath": {
-      if (!runtime.folder) throw new Error("当前不是 Windows 安装");
+      if (!runtime.folder) throw desktopError("notWindowsInstall", "当前不是 Windows 安装");
       const path = join(runtime.folder, "linkshell.cmd");
       await clipboard.writeText(path);
       return { path };
@@ -1228,12 +1233,12 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
     case "settings": return settings.snapshot();
     case "setSetting": {
       const key = String(params.key ?? "");
-      if (!["opaqueWindow", "autoCheck", "updateChannel", "keepAwake", "notifications"].includes(key)) throw new Error("未知设置");
-      if (key === "notifications" && typeof params.value !== "boolean") throw new Error("无效的通知设置");
-      if (key === "updateChannel" && !["stable", "beta"].includes(String(params.value))) throw new Error("未知更新通道");
+      if (!["opaqueWindow", "autoCheck", "updateChannel", "keepAwake", "notifications"].includes(key)) throw desktopError("unknownSetting", "未知设置");
+      if (key === "notifications" && typeof params.value !== "boolean") throw desktopError("invalidNotificationSetting", "无效的通知设置");
+      if (key === "updateChannel" && !["stable", "beta"].includes(String(params.value))) throw desktopError("unknownUpdateChannel", "未知更新通道");
       if (key === "updateChannel") updater.assertChannelSwitchAllowed();
       if (key === "keepAwake") {
-        if (typeof params.value !== "boolean" && !["smart", "always", "off"].includes(String(params.value))) throw new Error("无效的保持唤醒设置");
+        if (typeof params.value !== "boolean" && !["smart", "always", "off"].includes(String(params.value))) throw desktopError("invalidKeepAwake", "无效的保持唤醒设置");
         settings.set(key, normalizeKeepAwakeMode(params.value));
       } else {
         settings.set(key, params.value);
@@ -1252,7 +1257,7 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
     case "openPath": return openPath(params);
     case "reveal": {
       const path = typeof params.path === "string" ? params.path : "";
-      if (!isAbsolute(path) || !existsSync(path)) throw new Error("这个位置已经不在了");
+      if (!isAbsolute(path) || !existsSync(path)) throw desktopError("pathGone", "这个位置已经不在了");
       shell.showItemInFolder(path);
       return {};
     }
@@ -1277,7 +1282,7 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
       await stopLanDiscoveryIfUnused();
       return {};
     case "getLanHosts": return mdnsBrowser.getHosts();
-    default: throw new Error("不支持的操作");
+    default: throw desktopError("unsupported", "不支持的操作");
   }
 }
 
@@ -1382,10 +1387,10 @@ async function copyImageToClipboard(params: Record<string, unknown>): Promise<{ 
   const dataUrl = typeof params.dataUrl === "string" ? params.dataUrl : "";
   if (dataUrl) {
     if (dataUrl.length > MAX_COPY_IMAGE_DATA_URL_CHARS || !/^data:image\/(?:png|jpe?g);base64,/i.test(dataUrl)) {
-      throw new Error("图片格式不支持复制");
+      throw desktopError("imageFormatUnsupported", "图片格式不支持复制");
     }
     const image = nativeImage.createFromDataURL(dataUrl);
-    if (image.isEmpty()) throw new Error("无法读取图片内容");
+    if (image.isEmpty()) throw desktopError("imageUnreadable", "无法读取图片内容");
     const png = image.toPNG();
     await clipboard.write([
       new ClipboardItem({ "image/png": new Blob([new Uint8Array(png)], { type: "image/png" }) }),
@@ -1399,14 +1404,14 @@ async function copyImageToClipboard(params: Record<string, unknown>): Promise<{ 
     window.webContents.copyImageAt(Math.round(x * zoom), Math.round(y * zoom));
     return { ok: true };
   }
-  throw new Error("无法复制图片");
+  throw desktopError("imageCopyFailed", "无法复制图片");
 }
 
 async function openPath(params: Record<string, unknown>): Promise<{ ok: boolean }> {
   const path = typeof params.path === "string" ? params.path : "";
   const targetApp = params.app ?? "default";
-  if (!isAbsolute(path) || !existsSync(path)) throw new Error("这个位置已经不在了");
-  if (!isOpenPathApp(targetApp)) throw new Error("不支持的打开方式");
+  if (!isAbsolute(path) || !existsSync(path)) throw desktopError("pathGone", "这个位置已经不在了");
+  if (!isOpenPathApp(targetApp)) throw desktopError("unsupportedOpenWith", "不支持的打开方式");
   const line = typeof params.line === "number" && Number.isInteger(params.line) && params.line > 0 ? params.line : undefined;
   const column = typeof params.column === "number" && Number.isInteger(params.column) && params.column > 0 ? params.column : undefined;
   const plan = openPathPlan(process.platform, targetApp, path, { line, column });
@@ -1418,8 +1423,8 @@ async function openPath(params: Record<string, unknown>): Promise<{ ok: boolean 
   else {
     await new Promise<void>((done, fail) => {
       const child = spawn(plan.file, plan.args, { stdio: "ignore", shell: false, windowsHide: true });
-      child.once("error", () => fail(new Error("没有找到对应的应用")));
-      if (MAC) child.once("exit", (code) => (code === 0 ? done() : fail(new Error("没有找到对应的应用"))));
+      child.once("error", () => fail(desktopError("appNotFound", "没有找到对应的应用")));
+      if (MAC) child.once("exit", (code) => (code === 0 ? done() : fail(desktopError("appNotFound", "没有找到对应的应用"))));
       else child.once("spawn", () => { child.unref(); done(); });
     });
   }
@@ -1427,9 +1432,9 @@ async function openPath(params: Record<string, unknown>): Promise<{ ok: boolean 
 }
 
 function openSetup(params?: Record<string, unknown>) {
-  if (WINDOWS) throw new Error("Windows 不需要单独授权屏幕录制和控制");
+  if (WINDOWS) throw desktopError("permissionsNotNeeded", "Windows 不需要单独授权屏幕录制和控制");
   const helper = runtime.bundle;
-  if (!helper) throw new Error("开发模式下请从 apps/mac 构建的 LinkShell.app 打开权限引导");
+  if (!helper) throw desktopError("setupNeedsBuiltApp", "开发模式下请从 apps/mac 构建的 LinkShell.app 打开权限引导");
   const requested = params?.permission;
   let target: "recording" | "control";
   if (requested === "recording" || requested === "control") target = requested;
@@ -1503,7 +1508,7 @@ async function queryMacVirtualMic(): Promise<MacVirtualMicStatus | undefined> {
 
 async function setMacVirtualMic(action: "install" | "uninstall"): Promise<MacVirtualMicStatus> {
   if (!MAC || !runtime.helper || !existsSync(runtime.helper)) {
-    throw new Error("未找到 LinkShell.app，请重新安装或构建桌面版");
+    throw desktopError("appBundleMissing", "未找到 LinkShell.app，请重新安装或构建桌面版");
   }
   const flag = action === "install" ? "--mic-install" : "--mic-uninstall";
   try {
@@ -1520,7 +1525,7 @@ async function setMacVirtualMic(action: "install" | "uninstall"): Promise<MacVir
       error?: string;
     };
     if (parsed.ok === false) {
-      throw new Error(parsed.error || (action === "install" ? "虚拟麦克风安装失败" : "虚拟麦克风卸载失败"));
+      throw parsed.error ? new Error(parsed.error) : macVirtualMicFailure(action);
     }
     return {
       installed: parsed.installed === true,
@@ -1528,6 +1533,7 @@ async function setMacVirtualMic(action: "install" | "uninstall"): Promise<MacVir
       deviceName: typeof parsed.deviceName === "string" && parsed.deviceName ? parsed.deviceName : "LinkShell Microphone",
     };
   } catch (error) {
+    if (error instanceof DesktopError) throw error;
     const err = error as { stdout?: string; stderr?: string; message?: string };
     const out = typeof err.stdout === "string" ? err.stdout.trim() : "";
     if (out.startsWith("{")) {
@@ -1538,8 +1544,14 @@ async function setMacVirtualMic(action: "install" | "uninstall"): Promise<MacVir
         if (inner instanceof Error && inner.message !== out) throw inner;
       }
     }
-    throw new Error(err.message || (action === "install" ? "虚拟麦克风安装失败" : "虚拟麦克风卸载失败"), { cause: error });
+    throw err.message ? new Error(err.message, { cause: error }) : macVirtualMicFailure(action, error);
   }
+}
+
+function macVirtualMicFailure(action: "install" | "uninstall", cause?: unknown): DesktopError {
+  return action === "install"
+    ? desktopError("virtualMicInstallFailed", "虚拟麦克风安装失败", undefined, { cause })
+    : desktopError("virtualMicUninstallFailed", "虚拟麦克风卸载失败", undefined, { cause });
 }
 
 function psSingleQuote(value: string): string {
@@ -1585,14 +1597,14 @@ async function currentWindowsUserSid(): Promise<string> {
     encoding: "utf8",
   });
   const match = /"(S-1-[0-9-]+)"/.exec(stdout);
-  if (!match?.[1]) throw new Error("无法读取当前 Windows 用户 SID");
+  if (!match?.[1]) throw desktopError("windowsSidUnavailable", "无法读取当前 Windows 用户 SID");
   return match[1];
 }
 
 async function setWindowsElevatedService(enable: boolean): Promise<WindowsElevatedServiceStatus> {
   const helper = runtime.helper;
   if (!WINDOWS || !helper || !existsSync(helper)) {
-    throw new Error("未找到 LinkShell.Screen.exe，请重新安装 Windows 桌面版");
+    throw desktopError("screenHelperMissing", "未找到 LinkShell.Screen.exe，请重新安装 Windows 桌面版");
   }
   const cleanHome = runtime.home.replace(/[\\]+$/, "");
   const errFile = join(runtime.home, "windows-service-last-error.txt");
@@ -1613,17 +1625,18 @@ async function setWindowsElevatedService(enable: boolean): Promise<WindowsElevat
     try {
       if (existsSync(errFile)) detail = readFileSync(errFile, "utf8").trim();
     } catch { /* Ignore unreadable error file. */ }
-    if (detail) throw new Error(`系统控制服务操作失败：${detail}`, { cause: error });
+    if (detail) throw desktopError("elevatedServiceFailed", `系统控制服务操作失败：${detail}`, { detail }, { cause: error });
     const text = error instanceof Error ? `${error.message} ${String((error as { stderr?: string }).stderr ?? "")}` : String(error);
     if (/canceled by the user|被用户取消|1223/i.test(text)) {
-      throw new Error("已取消管理员授权，未更改系统控制服务", { cause: error });
+      throw desktopError("elevatedServiceCancelled", "已取消管理员授权，未更改系统控制服务", undefined, { cause: error });
     }
-    throw new Error(`系统控制服务操作失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    const reason = error instanceof Error ? error.message : String(error);
+    throw desktopError("elevatedServiceFailed", `系统控制服务操作失败：${reason}`, { detail: reason }, { cause: error });
   }
   const next = await queryWindowsElevatedService();
-  if (!next) throw new Error("无法确认系统控制服务状态，请重试");
+  if (!next) throw desktopError("elevatedServiceUnknown", "无法确认系统控制服务状态，请重试");
   if (enable && (!next.installed || !next.running || !next.authorized)) {
-    throw new Error("系统控制服务未能启动，请在管理员权限下重试");
+    throw desktopError("elevatedServiceNotStarted", "系统控制服务未能启动，请在管理员权限下重试");
   }
   return next;
 }
@@ -1653,7 +1666,7 @@ async function queryWindowsVirtualDisplay(): Promise<WindowsVirtualDisplayStatus
 async function setWindowsVirtualDisplay(action: "install" | "uninstall" | "enable" | "disable"): Promise<WindowsVirtualDisplayStatus> {
   const helper = runtime.helper;
   if (!WINDOWS || !helper || !existsSync(helper)) {
-    throw new Error("未找到 LinkShell.Screen.exe，请重新安装 Windows 桌面版");
+    throw desktopError("screenHelperMissing", "未找到 LinkShell.Screen.exe，请重新安装 Windows 桌面版");
   }
   const cleanHome = runtime.home.replace(/[\\]+$/, "");
   const errFile = join(runtime.home, "windows-service-last-error.txt");
@@ -1677,24 +1690,28 @@ async function setWindowsVirtualDisplay(action: "install" | "uninstall" | "enabl
     try {
       if (existsSync(errFile)) detail = readFileSync(errFile, "utf8").trim();
     } catch { /* Ignore unreadable error file. */ }
-    if (detail) throw new Error(`虚拟显示器操作失败：${detail}`, { cause: error });
+    if (detail) throw desktopError("virtualDisplayFailed", `虚拟显示器操作失败：${detail}`, { detail }, { cause: error });
     const text = error instanceof Error ? `${error.message} ${String((error as { stderr?: string }).stderr ?? "")}` : String(error);
     if (/canceled by the user|被用户取消|1223/i.test(text)) {
-      throw new Error("已取消管理员授权，未更改虚拟显示器驱动", { cause: error });
+      throw desktopError("virtualDisplayCancelled", "已取消管理员授权，未更改虚拟显示器驱动", undefined, { cause: error });
     }
-    throw new Error(`虚拟显示器操作失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    const reason = error instanceof Error ? error.message : String(error);
+    throw desktopError("virtualDisplayFailed", `虚拟显示器操作失败：${reason}`, { detail: reason }, { cause: error });
   }
   const next = await queryWindowsVirtualDisplay();
-  if (!next) throw new Error("无法确认虚拟显示器状态，请重试");
+  if (!next) throw desktopError("virtualDisplayUnknown", "无法确认虚拟显示器状态，请重试");
   if (action === "install" && !next.installed) {
-    throw new Error("虚拟显示器驱动未能完成安装，请检查系统权限后重试");
+    throw desktopError("virtualDisplayNotInstalled", "虚拟显示器驱动未能完成安装，请检查系统权限后重试");
   }
   return next;
 }
 
 async function installCommand(): Promise<string> {
-  if (runtime.folder) throw new Error(`可直接使用安装目录中的 ${join(runtime.folder, "linkshell.cmd")}`);
-  if (!runtime.standalone || !runtime.bundle) throw new Error("当前不是独立 App 安装");
+  if (runtime.folder) {
+    const path = join(runtime.folder, "linkshell.cmd");
+    throw desktopError("commandInInstallFolder", `可直接使用安装目录中的 ${path}`, { path });
+  }
+  if (!runtime.standalone || !runtime.bundle) throw desktopError("notStandalone", "当前不是独立 App 安装");
   const link = join(app.getPath("home"), ".local/bin", "linkshell");
   const target = join(runtime.bundle, "Contents/MacOS/linkshell-cli");
   return installCliSymlink(link, target);
@@ -1737,6 +1754,10 @@ async function ready() {
   nativeTheme.on("updated", updateWindowSurface);
   powerMonitor.on("resume", onSystemResume);
   powerMonitor.on("unlock-screen", onSystemResume);
+  powerMonitor.on("suspend", () => pageVisibility.setSuspended(true));
+  powerMonitor.on("resume", () => pageVisibility.setSuspended(false));
+  powerMonitor.on("lock-screen", () => pageVisibility.setLocked(true));
+  powerMonitor.on("unlock-screen", () => pageVisibility.setLocked(false));
   updater.start(launch.checkUpdates);
   if (launch.checkUpdates) { openManagement("updates"); updater.check(); }
   if (launch.fusionConnect) command({ command: "fusion", computerKey: launch.fusionConnect, launchBundle: launch.fusionLaunch });

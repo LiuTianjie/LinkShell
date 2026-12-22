@@ -171,7 +171,8 @@
     --ls-radius-xs: 4px;
     --ls-radius-sm: 6px;
     --ls-radius-md: 8px;
-    --ls-radius-lg: 10px;
+    /* Kept as an alias: the spec has no 10px step, so "large" containers are 8 (cards) or 12 (dialogs). */
+    --ls-radius-lg: var(--ls-radius-md);
     --ls-radius-xl: 12px;
     --ls-radius-composer: 16px;
 
@@ -222,11 +223,6 @@
   }
 
   :root[data-theme="dark"] {
-    color-scheme: dark;
-  }
-
-  /* Scoped dark wells (remote video stage) re-resolve unregistered light-dark() tokens automatically */
-  .ls-dark-well {
     color-scheme: dark;
   }
 
@@ -346,5 +342,13 @@
   .shiki span,
   [data-syntax-token] {
     forced-color-adjust: none;
+  }
+
+  /* Nobody sees a hidden window, but Electron keeps it painting (core/window-visibility.ts).
+     `!important` in this early layer beats every later layer's `animation` shorthand. */
+  :root[data-window-hidden="true"] *,
+  :root[data-window-hidden="true"] *::before,
+  :root[data-window-hidden="true"] *::after {
+    animation-play-state: paused !important;
   }
 }

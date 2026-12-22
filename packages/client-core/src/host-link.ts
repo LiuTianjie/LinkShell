@@ -11,6 +11,7 @@ import {
   type NotificationName,
   type NotificationParams,
 } from "@linkshell/wire";
+import { SUPPORTED_LOCALES, t, type I18nKey, type Locale } from "./i18n.js";
 
 /** The subset of the WebSocket API LinkShell needs (browser, React Native and `ws` all fit). */
 export interface SocketLike {
@@ -68,27 +69,86 @@ const MIN_CALL_EXECUTION_MS = 15_000;
 const TERMINAL_SOCKET_ERROR_CODES = new Set(["not_paired", "bad_identity"]);
 const REJECTED_RETRY_MS = [30_000, 60_000] as const;
 
-/** Maps raw OS and WebSocket transport errors to user-facing Chinese messages. */
-export function translateSocketError(message: string): string {
-  const trimmed = message.trim();
-  if (!trimmed) return "连接已断开";
-  if (/No WebSocket implementation available/i.test(trimmed)) return "当前环境不支持 WebSocket 连接";
-  if (/ECONNREFUSED|connection refused/i.test(trimmed)) return "连接被拒绝，请确认电脑上的 LinkShell 正在运行";
-  if (/ETIMEDOUT|ESOCKETTIMEDOUT|timed?\s*out|lan_timeout/i.test(trimmed)) return "连接电脑超时，请检查网络连接";
-  if (/ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(trimmed)) return "找不到电脑的网络地址，请检查网络设置";
-  if (/ECONNRESET|ECONNABORTED|EPIPE|socket hang up|connection reset/i.test(trimmed)) return "网络连接意外中断";
+/**
+ * What a connection failure was, read from the raw OS / WebSocket / relay text, or from this
+ * module's own translation of it (the link reports its errors already translated).
+ */
+export type SocketErrorKind =
+  | "closed"
+  | "unsupported"
+  | "refused"
+  | "timeout"
+  | "not_found"
+  | "reset"
+  | "network"
+  /** The link's own heartbeat or a call went unanswered. */
+  | "unresponsive"
+  /** Refusals: the computer or the gateway no longer accepts this device. */
+  | "bad_identity"
+  | "not_paired"
+  | "not_allowed";
+
+type TransportKind = Exclude<SocketErrorKind, "bad_identity" | "not_paired" | "not_allowed">;
+
+const SOCKET_ERROR_KEYS: Record<TransportKind, I18nKey> = {
+  closed: "socket.closed",
+  unsupported: "socket.unsupported",
+  refused: "socket.refused",
+  timeout: "socket.timeout",
+  not_found: "socket.notFound",
+  reset: "socket.reset",
+  network: "socket.network",
+  unresponsive: "socket.unresponsive",
+};
+
+function transportKind(trimmed: string): TransportKind | undefined {
+  if (!trimmed) return "closed";
+  if (/No WebSocket implementation available/i.test(trimmed)) return "unsupported";
+  if (/ECONNREFUSED|connection refused/i.test(trimmed)) return "refused";
+  if (/ETIMEDOUT|ESOCKETTIMEDOUT|timed?\s*out|lan_timeout/i.test(trimmed)) return "timeout";
+  if (/ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(trimmed)) return "not_found";
+  if (/ECONNRESET|ECONNABORTED|EPIPE|socket hang up|connection reset/i.test(trimmed)) return "reset";
   if (
     /Network request failed|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN|failed to connect|Software caused connection abort|Internet connection appears to be offline|Socket is not connected/i.test(
       trimmed,
     )
   ) {
-    return "网络请求失败，请检查网络连接";
+    return "network";
   }
-  if (/WebSocket (is|was) closed|WebSocket is already in CLOSING or CLOSED|network connection was lost/i.test(trimmed)) {
-    return "连接已断开";
+  if (/WebSocket (is|was) closed|WebSocket is already in CLOSING or CLOSED|network connection was lost/i.test(trimmed)) return "closed";
+  for (const kind of Object.keys(SOCKET_ERROR_KEYS) as TransportKind[]) {
+    if (SUPPORTED_LOCALES.some((locale) => t(locale, SOCKET_ERROR_KEYS[kind]) === trimmed)) return kind;
   }
-  return trimmed;
+  return undefined;
 }
+
+export function socketErrorKind(message: string): SocketErrorKind | undefined {
+  const trimmed = message.trim();
+  const transport = transportKind(trimmed);
+  if (transport) return transport;
+  if (/^bad_identity$/i.test(trimmed) || /invalid .*signature|identity mismatch/i.test(trimmed)) return "bad_identity";
+  if (/^not_paired$/i.test(trimmed)) return "not_paired";
+  if (/^not_allowed$/i.test(trimmed)) return "not_allowed";
+  return undefined;
+}
+
+/** A refusal that retrying cannot get past; the next step is pairing again. */
+export function isPairingRefusal(kind: SocketErrorKind | undefined): boolean {
+  return kind === "bad_identity" || kind === "not_paired" || kind === "not_allowed";
+}
+
+/** Maps raw OS and WebSocket transport errors to user-facing messages (Chinese by default); anything else passes through. */
+export function translateSocketError(message: string, locale: Locale = "zh"): string {
+  const trimmed = message.trim();
+  const kind = transportKind(trimmed);
+  return kind ? t(locale, SOCKET_ERROR_KEYS[kind]) : trimmed;
+}
+
+/**
+ * Written into the status detail in Chinese like every translated socket error, and shown in the
+ * reader's language through `socketErrorKind` ("unresponsive"); `action-errors.ts` matches it too.
+ */
+const UNRESPONSIVE = t("zh", "socket.unresponsive");
 
 function defaultSocket(url: string): SocketLike {
   const Ctor = (globalThis as { WebSocket?: new (url: string) => SocketLike }).WebSocket;
@@ -431,10 +491,10 @@ export class HostLink {
             clearInterval(this.heartbeatTimer);
             this.heartbeatTimer = undefined;
           }
-          this.peer?.close("电脑没有响应");
+          this.peer?.close(UNRESPONSIVE);
           this.socket = undefined;
           dropSocket(socket);
-          this.scheduleReconnect("电脑没有响应");
+          this.scheduleReconnect(UNRESPONSIVE);
         });
       }, heartbeat);
     }
@@ -449,10 +509,10 @@ export class HostLink {
           clearInterval(this.heartbeatTimer);
           this.heartbeatTimer = undefined;
         }
-        this.peer?.close("电脑没有响应");
+        this.peer?.close(UNRESPONSIVE);
         this.socket = undefined;
         dropSocket(socket);
-        this.scheduleReconnect(error instanceof RpcError ? translateSocketError(error.message) : "电脑没有响应");
+        this.scheduleReconnect(error instanceof RpcError ? translateSocketError(error.message) : UNRESPONSIVE);
         return;
       }
     }

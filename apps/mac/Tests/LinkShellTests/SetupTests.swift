@@ -70,17 +70,31 @@ final class SetupTests: XCTestCase {
 
   // MARK: The language
 
-  func testChineseForAChineseSystemAndEnglishForAnyOther() {
+  func testChineseOrJapaneseForThoseSystemsAndEnglishForAnyOther() {
     XCTAssertEqual(SetupText.preferred(["zh-Hans-CN", "en-CN"]), .chinese)
     XCTAssertEqual(SetupText.preferred(["zh-Hant-TW"]), .chinese)
     XCTAssertEqual(SetupText.preferred(["zh"]), .chinese)
     XCTAssertEqual(SetupText.preferred(["en-CN", "zh-Hans-CN"]), .english)
-    XCTAssertEqual(SetupText.preferred(["ja-JP", "zh-Hans-CN"]), .english)
+    XCTAssertEqual(SetupText.preferred(["ja-JP", "zh-Hans-CN"]), .japanese)
+    XCTAssertEqual(SetupText.preferred(["ja"]), .japanese)
+    XCTAssertEqual(SetupText.preferred(["fr-FR", "ja-JP"]), .english)
     XCTAssertEqual(SetupText.preferred([]), .english)
   }
 
-  func testNothingIsLeftUnsaidInEitherLanguage() {
-    for text in [SetupText.chinese, .english] {
+  @MainActor func testTheDragCardAndFusionMenuFollowTheSameThreeLanguages() {
+    XCTAssertEqual(NativeLanguage.preferred(["zh-Hant-TW"]), .zh)
+    XCTAssertEqual(NativeLanguage.preferred(["ja-JP", "zh-Hans-CN"]), .ja)
+    XCTAssertEqual(NativeLanguage.preferred(["de-DE"]), .en)
+    XCTAssertEqual(NativeLanguage.preferred([]), .en)
+    XCTAssertEqual(DragPermissionKind.accessibility.displayName(language: .ja), "アクセシビリティ")
+    XCTAssertEqual(FusionStatusItem.inUse(by: "", language: .zh), "融合中：另一台电脑 正在使用这台 Mac 的应用")
+    XCTAssertEqual(FusionStatusItem.inUse(by: "MacBook", language: .en), "Fusion Mode: MacBook is using this Mac’s apps")
+    XCTAssertEqual(FusionStatusItem.waiting(for: "", language: .zh), "正在等待 本地电脑 重新连接…")
+    XCTAssertEqual(FusionStatusItem.waiting(for: "MacBook", language: .ja), "MacBook の再接続を待っています…")
+  }
+
+  func testNothingIsLeftUnsaidInAnyLanguage() {
+    for text in [SetupText.chinese, .english, .japanese] {
       for child in Mirror(reflecting: text).children {
         XCTAssertFalse((child.value as? String ?? "").isEmpty, child.label ?? "")
       }

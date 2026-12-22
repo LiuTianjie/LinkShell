@@ -69,6 +69,8 @@ public struct WatchTimelineItem: Codable, Hashable, Identifiable {
   public var id: String
   public var kind: String
   public var title: String?
+  /// "user" or "agent" for rows the kind doesn't place; phones before it send none (see `isFromUser`).
+  public var role: String?
   public var text: String
   public var detail: String?
   public var status: String?
@@ -80,6 +82,12 @@ public struct WatchTimelineItem: Codable, Hashable, Identifiable {
   public var subagentModel: String?
   public var imageBase64: String?
   public var imageMimeType: String?
+
+  /// Whether the row is the user's own. Older phones say so only by a Chinese title starting with 你.
+  public var isFromUser: Bool {
+    if let role { return role == "user" }
+    return (title ?? "").hasPrefix("你")
+  }
 }
 
 public struct WatchSession: Codable, Hashable, Identifiable {
@@ -154,6 +162,8 @@ public struct WatchSnapshot: Codable, Hashable {
   public var computers: [WatchComputer]
   public var sessions: [WatchSession]
   public var terminals: [WatchTerminal]
+  /// The phone app's language ("zh", "en" or "ja"); absent from older phones and the watch's own snapshots.
+  public var locale: String?
 
   /// What the app shows, restored at launch.
   public static let cacheKey = "LinkShellWatch.cachedSnapshot.v1"
@@ -170,7 +180,7 @@ public struct WatchSnapshot: Codable, Hashable {
   }
 
   /// The newest snapshot kept on this watch, or nil when it has never synced. A face must not
-  /// fall back to sample content: "1 待确认" on a watch that has never connected is a lie.
+  /// fall back to sample content: a count on a watch that has never connected is a lie.
   public static func stored(in shared: UserDefaults?, file: URL?, standard: UserDefaults = .standard) -> WatchSnapshot? {
     let texts = [shared?.string(forKey: widgetCacheKey), shared?.string(forKey: cacheKey),
                  file.flatMap { try? String(contentsOf: $0, encoding: .utf8) }, standard.string(forKey: cacheKey)]
@@ -179,13 +189,13 @@ public struct WatchSnapshot: Codable, Hashable {
     }.filter { !$0.isUnsynced }.max { $0.generatedAt < $1.generatedAt }
   }
 
-  public static let empty = WatchSnapshot(
+  public static var empty: WatchSnapshot { WatchSnapshot(
     version: 1,
     generatedAt: 0,
     computerKey: "",
-    computerName: "未连接电脑",
+    computerName: watchText(zh: "未连接电脑", en: "No computer", ja: "未接続"),
     online: false,
-    statusLabel: "请在 iPhone 上打开 LinkShell",
+    statusLabel: watchText(zh: "请在 iPhone 上打开 LinkShell", en: "Open LinkShell on your iPhone", ja: "iPhone で LinkShell を開いてください"),
     waitingCount: 0,
     runningCount: 0,
     failedCount: 0,
@@ -196,7 +206,7 @@ public struct WatchSnapshot: Codable, Hashable {
     computers: [],
     sessions: [],
     terminals: []
-  )
+  ) }
 }
 
 public struct WatchQuickPrompt: Identifiable, Hashable {
@@ -205,12 +215,17 @@ public struct WatchQuickPrompt: Identifiable, Hashable {
   public let icon: String
   public let prompt: String
 
-  public static let defaults: [WatchQuickPrompt] = [
-    WatchQuickPrompt(id: "continue", label: "继续推进", icon: "play.fill", prompt: "请继续推进当前任务。"),
-    WatchQuickPrompt(id: "test", label: "运行测试", icon: "checkmark.circle.fill", prompt: "请运行相关测试并汇报结果。"),
-    WatchQuickPrompt(id: "summary", label: "总结进展", icon: "text.alignleft", prompt: "请简明总结目前的进展与下一步计划。"),
-    WatchQuickPrompt(id: "fix", label: "排查修复", icon: "wrench.and.screwdriver.fill", prompt: "请分析当前报错原因并直接修复验证。"),
-  ]
+  /// The words of `watchQuickPrompts` in `packages/wire/src/watch.ts`: what the button says and what the agent is sent.
+  public static var defaults: [WatchQuickPrompt] { [
+    WatchQuickPrompt(id: "continue", label: watchText(zh: "继续推进", en: "Continue", ja: "続行"), icon: "play.fill",
+                     prompt: watchText(zh: "请继续推进当前任务。", en: "Please continue with the current task.", ja: "現在のタスクを続けてください。")),
+    WatchQuickPrompt(id: "test", label: watchText(zh: "运行测试", en: "Run tests", ja: "テスト実行"), icon: "checkmark.circle.fill",
+                     prompt: watchText(zh: "请运行相关测试并汇报结果。", en: "Please run the relevant tests and report the results.", ja: "関連するテストを実行して結果を報告してください。")),
+    WatchQuickPrompt(id: "summary", label: watchText(zh: "总结进展", en: "Summarize", ja: "進捗まとめ"), icon: "text.alignleft",
+                     prompt: watchText(zh: "请简明总结目前的进展与下一步计划。", en: "Please briefly summarize the progress so far and the next steps.", ja: "これまでの進捗と次の計画を簡潔にまとめてください。")),
+    WatchQuickPrompt(id: "fix", label: watchText(zh: "排查修复", en: "Fix errors", ja: "エラー修正"), icon: "wrench.and.screwdriver.fill",
+                     prompt: watchText(zh: "请分析当前报错原因并直接修复验证。", en: "Please find the cause of the current error, fix it, and verify the fix.", ja: "現在のエラーの原因を調べ、修正して確認してください。")),
+  ] }
 }
 
 public struct WatchAgent: Identifiable, Hashable {
@@ -243,7 +258,7 @@ public struct WatchAgent: Identifiable, Hashable {
     case "glm": return "GLM"
     case "iflow": return "iFlow"
     case "comate": return "Comate"
-    case "terminal": return "终端"
+    case "terminal": return watchText(zh: "终端", en: "Terminal", ja: "ターミナル")
     default: return id.isEmpty ? "Agent" : id.capitalized
     }
   }
@@ -345,7 +360,7 @@ public struct WatchAgentBadge: View {
           Image(systemName: "terminal.fill")
             .font(.system(size: size * 0.44, weight: .semibold))
             // The phone's terminal tile draws its prompt in this green too.
-            .foregroundColor(WatchPalette.diffAdd)
+            .foregroundColor(WatchPalette.diffAddText)
         }
         .frame(width: size, height: size)
       } else {
@@ -375,20 +390,31 @@ public enum WatchPalette {
   public static let waitingFill = Color(red: 0xb2 / 255, green: 0x56 / 255, blue: 0)
   public static let ok = Color(red: 0x4c / 255, green: 0xc3 / 255, blue: 0x8a / 255)
   public static let danger = Color(red: 1, green: 0x7b / 255, blue: 0x72 / 255)
-  public static let diffAdd = Color(red: 0x7f / 255, green: 0xdd / 255, blue: 0xb4 / 255)
-  public static let diffDel = Color(red: 1, green: 0x9a / 255, blue: 0x9a / 255)
+  /// Added and removed line counts: the JSON's own `diffAddText` and `diffDelText`, which the phone's
+  /// diff stat uses too (the spec's `ok` and `danger` are for a success and an error, not a line count).
+  public static let diffAddText = Color(red: 0x7f / 255, green: 0xdd / 255, blue: 0xb4 / 255)
+  public static let diffDelText = Color(red: 1, green: 0x9a / 255, blue: 0x9a / 255)
 }
 
 public enum WatchPhaseStyle {
+  /// For the badge beside a project name on a 40 mm screen, where "Needs approval" leaves the name no room.
+  public static func compactLabel(for phase: String) -> String {
+    switch phase {
+    case "waiting_for_approval": return watchText(zh: "等你确认", en: "Approve?", ja: "承認待ち")
+    case "waiting_for_input": return watchText(zh: "等你回答", en: "Answer?", ja: "回答待ち")
+    default: return label(for: phase)
+    }
+  }
+
   public static func label(for phase: String) -> String {
     switch phase {
-    case "waiting_for_approval": return "等你确认"
-    case "waiting_for_input": return "等你回答"
-    case "failed": return "出错"
-    case "running": return "运行中"
-    case "starting": return "启动中"
-    case "completed": return "空闲"
-    default: return "离线"
+    case "waiting_for_approval": return watchText(zh: "等你确认", en: "Needs approval", ja: "承認待ち")
+    case "waiting_for_input": return watchText(zh: "等你回答", en: "Needs answer", ja: "回答待ち")
+    case "failed": return watchText(zh: "出错", en: "Error", ja: "エラー")
+    case "running": return watchText(zh: "运行中", en: "Running", ja: "実行中")
+    case "starting": return watchText(zh: "启动中", en: "Starting", ja: "起動中")
+    case "completed": return watchText(zh: "空闲", en: "Idle", ja: "待機中")
+    default: return watchText(zh: "离线", en: "Offline", ja: "オフライン")
     }
   }
 

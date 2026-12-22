@@ -20,19 +20,56 @@ enum DragPermissionKind: Equatable {
     URL(string: "x-apple.systempreferences:com.apple.preference.security?\(privacyPane)")!
   }
 
-  func displayName(chinese: Bool) -> String {
+  /// The pane's name as System Settings shows it in that language.
+  func displayName(language: NativeLanguage) -> String {
     switch self {
     case .accessibility:
-      return chinese ? "辅助功能" : "Accessibility"
+      return language.pick(zh: "辅助功能", en: "Accessibility", ja: "アクセシビリティ")
     case .screenRecording:
       if #available(macOS 15, *) {
-        return chinese ? "录屏与系统录音" : "Screen & System Audio Recording"
+        return language.pick(zh: "录屏与系统录音", en: "Screen & System Audio Recording", ja: "画面収録とシステムオーディオ録音")
       }
-      return chinese ? "屏幕录制" : "Screen Recording"
+      return language.pick(zh: "屏幕录制", en: "Screen Recording", ja: "画面収録")
     case .inputMonitoring:
-      return chinese ? "输入监控" : "Input Monitoring"
+      return language.pick(zh: "输入监控", en: "Input Monitoring", ja: "入力監視")
     }
   }
+}
+
+/// The language of the windows and menus this app draws itself: the one the user put first, English when it is neither Chinese nor Japanese.
+enum NativeLanguage: Equatable {
+  case zh, en, ja
+
+  static func preferred(_ languages: [String] = Locale.preferredLanguages) -> NativeLanguage {
+    let first = languages.first?.lowercased() ?? ""
+    if first.hasPrefix("zh") { return .zh }
+    if first.hasPrefix("ja") { return .ja }
+    return .en
+  }
+
+  func pick(zh: String, en: String, ja: String) -> String {
+    switch self {
+    case .zh: return zh
+    case .en: return en
+    case .ja: return ja
+    }
+  }
+}
+
+/// The arrow's nudge toward the list, the system's own drag hint. It plays a few cycles when the
+/// guide appears or its target changes, then rests: nothing on screen moves forever
+/// (docs/design/visual-system.md). With Reduce Motion it does not move at all.
+struct DragArrowNudge: Equatable {
+  static let cycles: Float = 3
+  /// One way, down or up; a cycle is two.
+  let halfCycle: CFTimeInterval
+  let repeatCount: Float
+
+  static func plan(reduceMotion: Bool) -> DragArrowNudge? {
+    reduceMotion ? nil : DragArrowNudge(halfCycle: 0.95, repeatCount: cycles)
+  }
+
+  var totalDuration: CFTimeInterval { halfCycle * 2 * CFTimeInterval(repeatCount) }
 }
 
 /// Standalone `--guide-permission <recording|control>` helper process launched directly by the
@@ -206,7 +243,7 @@ final class PermissionDragGuide: NSObject {
 
     let resolvedURL = bundleURL ?? Self.resolvedAppBundleURL()
     let resolvedName = appName ?? Self.resolvedAppName(bundleURL: resolvedURL)
-    let chinese = Self.prefersChinese()
+    let language = NativeLanguage.preferred()
 
     currentKind = kind
     currentAppName = resolvedName
@@ -227,7 +264,7 @@ final class PermissionDragGuide: NSObject {
       kind: kind,
       appName: resolvedName,
       bundleURL: resolvedURL,
-      chinese: chinese,
+      language: language,
       granted: false
     )
     resizePanelToFit(panel)
@@ -492,7 +529,7 @@ final class PermissionDragGuide: NSObject {
       kind: kind,
       appName: resolvedName,
       bundleURL: resolvedURL,
-      chinese: Self.prefersChinese(),
+      language: NativeLanguage.preferred(),
       granted: true
     )
     if let panel {
@@ -590,9 +627,6 @@ final class PermissionDragGuide: NSObject {
     return (bundleURL.lastPathComponent as NSString).deletingPathExtension
   }
 
-  private static func prefersChinese() -> Bool {
-    Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") ?? false
-  }
 }
 
 // MARK: - Non-activating floating panel
@@ -637,15 +671,15 @@ private final class PermissionDragCardView: NSView {
     effectView.blendingMode = .behindWindow
     effectView.state = .active
     effectView.wantsLayer = true
-    effectView.layer?.cornerRadius = 18
+    effectView.layer?.cornerRadius = DesktopStyle.panelRadius
     effectView.layer?.masksToBounds = true
     effectView.translatesAutoresizingMaskIntoConstraints = false
     addSubview(effectView)
 
-    tintLayer.cornerRadius = 18
+    tintLayer.cornerRadius = DesktopStyle.panelRadius
     effectView.layer?.addSublayer(tintLayer)
 
-    borderLayer.cornerRadius = 18
+    borderLayer.cornerRadius = DesktopStyle.panelRadius
     borderLayer.borderWidth = 0.75
     effectView.layer?.addSublayer(borderLayer)
 
@@ -656,10 +690,14 @@ private final class PermissionDragCardView: NSView {
     statusIcon.imageScaling = .scaleProportionallyUpOrDown
     iconHolder.addSubview(statusIcon)
 
-    titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+    titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
     titleLabel.textColor = .labelColor
     titleLabel.lineBreakMode = .byWordWrapping
-    titleLabel.maximumNumberOfLines = 3
+    // English with the macOS 15 pane name and a long app name takes four lines; the panel grows to fit.
+    titleLabel.maximumNumberOfLines = 4
+    // The width the constraints below leave it (324 − 15 − 20 − 8 on the left, 8 + 22 + 11 on the
+    // right): without it fittingSize can measure one long line and the panel comes out too short.
+    titleLabel.preferredMaxLayoutWidth = 240
     titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
@@ -740,43 +778,52 @@ private final class PermissionDragCardView: NSView {
     kind: DragPermissionKind,
     appName: String,
     bundleURL: URL,
-    chinese: Bool,
+    language: NativeLanguage,
     granted: Bool
   ) {
     appTile.update(appName: appName, bundleURL: bundleURL)
-    let permName = kind.displayName(chinese: chinese)
+    let permName = kind.displayName(language: language)
 
     if granted {
       stopArrowAnimation()
       let config = NSImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
       statusIcon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)?
         .withSymbolConfiguration(config)
-      statusIcon.contentTintColor = .systemGreen
-      titleLabel.stringValue = chinese
-        ? "已允许“\(appName)”使用“\(permName)”设置"
-        : "“\(appName)” is now allowed in “\(permName)”"
+      statusIcon.contentTintColor = DesktopStyle.okColor
+      titleLabel.stringValue = language.pick(
+        zh: "已允许“\(appName)”使用“\(permName)”设置",
+        en: "“\(appName)” is now allowed in “\(permName)”",
+        ja: "「\(appName)」は「\(permName)」で許可されました"
+      )
     } else {
       let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
       statusIcon.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: nil)?
         .withSymbolConfiguration(config)
-      statusIcon.contentTintColor = .controlAccentColor
-      titleLabel.stringValue = chinese
-        ? "拖放应用，以允许“\(appName)”使用“\(permName)”设置"
-        : "Drag and drop the app to allow “\(appName)” in “\(permName)” settings"
-      startArrowAnimation()
+      statusIcon.contentTintColor = DesktopStyle.accentColor
+      titleLabel.stringValue = language.pick(
+        zh: "拖放应用，以允许“\(appName)”使用“\(permName)”设置",
+        en: "Drag and drop the app to allow “\(appName)” in “\(permName)” settings",
+        ja: "アプリをドラッグ＆ドロップして、「\(permName)」で「\(appName)」を許可します"
+      )
+      // A new target is a new instruction: nudge again even if the last nudge is still playing.
+      startArrowAnimation(restart: true)
     }
   }
 
-  func startArrowAnimation() {
-    guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+  func startArrowAnimation(restart: Bool = false) {
+    guard let nudge = DragArrowNudge.plan(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) else {
+      stopArrowAnimation()
+      return
+    }
     statusIcon.wantsLayer = true
+    if restart { stopArrowAnimation() }
     guard statusIcon.layer?.animation(forKey: "dragGuideBounce") == nil else { return }
     let anim = CABasicAnimation(keyPath: "transform.translation.y")
     anim.fromValue = -1.5
     anim.toValue = 2.5
-    anim.duration = 0.95
+    anim.duration = nudge.halfCycle
     anim.autoreverses = true
-    anim.repeatCount = .infinity
+    anim.repeatCount = nudge.repeatCount
     anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
     statusIcon.layer?.add(anim, forKey: "dragGuideBounce")
   }
@@ -1002,7 +1049,7 @@ private final class DraggableAppTileView: NSView, NSDraggingSource {
         fillAlpha = isDark ? 0.08 : 0.048
       }
       let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-      let path = NSBezierPath(roundedRect: rect, xRadius: 11, yRadius: 11)
+      let path = NSBezierPath(roundedRect: rect, xRadius: DesktopStyle.wellRadius, yRadius: DesktopStyle.wellRadius)
       NSColor.labelColor.withAlphaComponent(fillAlpha).setFill()
       path.fill()
       let strokeColor = isDark
@@ -1023,7 +1070,7 @@ private final class DraggableAppTileView: NSView, NSDraggingSource {
       appearance.performAsCurrentDrawingAppearance {
         let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let rect = NSRect(origin: .zero, size: size).insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 11, yRadius: 11)
+        let path = NSBezierPath(roundedRect: rect, xRadius: DesktopStyle.wellRadius, yRadius: DesktopStyle.wellRadius)
         (isDark ? NSColor(white: 0.18, alpha: 0.94) : NSColor(white: 0.97, alpha: 0.96)).setFill()
         path.fill()
         (isDark ? NSColor.white.withAlphaComponent(0.20) : NSColor.black.withAlphaComponent(0.12)).setStroke()

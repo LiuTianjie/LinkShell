@@ -152,8 +152,20 @@ function pendingSubmissionStorageKey(key: string): string {
   return `${key}:pendingSubmission`;
 }
 
+// `read` is a store selector: it has to hand back the same object for the same stored value, or
+// the composer of a session with a submission left from before a restart re-renders without end.
+const storedPendingCache = new Map<string, PendingSubmission | undefined>();
+
 function readStoredPendingSubmission(key: string): PendingSubmission | undefined {
-  const raw = readLocal<unknown>(pendingSubmissionStorageKey(key), undefined);
+  if (storedPendingCache.has(key)) return storedPendingCache.get(key);
+  const result = parseStoredPendingSubmission(
+    readLocal<unknown>(pendingSubmissionStorageKey(key), undefined),
+  );
+  storedPendingCache.set(key, result);
+  return result;
+}
+
+function parseStoredPendingSubmission(raw: unknown): PendingSubmission | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const candidate = raw as Partial<PendingSubmission>;
   if (
@@ -192,6 +204,7 @@ export const composerPendingSubmissions = createStore<{
     ) {
       return;
     }
+    storedPendingCache.set(key, submission);
     set((state) => ({ entries: { ...state.entries, [key]: submission } }));
     try {
       saveLocal(pendingSubmissionStorageKey(key), submission);
@@ -200,7 +213,10 @@ export const composerPendingSubmissions = createStore<{
     }
   },
   clear: (key) => get().set(key, undefined),
-  resetCache: () => set({ entries: {} }),
+  resetCache: () => {
+    storedPendingCache.clear();
+    set({ entries: {} });
+  },
 }));
 
 subscribeStorageReady(() => {

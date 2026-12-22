@@ -19,6 +19,7 @@ const TARGET_NAME = "LinkShellWatch";
 const INFO_PLIST_FILE = "LinkShellWatch-Info.plist";
 const ENTITLEMENTS_FILE = "LinkShellWatch.entitlements";
 const WATCH_SOURCE_FILES = [
+  "WatchLanguage.swift",
   "WatchModels.swift",
   "WatchCrypto.swift",
   "WatchAccount.swift",
@@ -30,6 +31,9 @@ const WATCH_SOURCE_FILES = [
   "WatchViews.swift",
   "WatchComplications.swift",
 ];
+
+/** The complications' extension: the face's models and views, in the watch app's language. */
+const WIDGET_SOURCE_FILES = ["WatchLanguage.swift", "WatchModels.swift", "WatchComplications.swift"];
 
 function buildWatchInfoPlist({ bundleId, appGroup, scheme }) {
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -172,7 +176,7 @@ function configureWatchProject(proj, config) {
       proj.addBuildPhase([], "PBXFrameworksBuildPhase", "Frameworks", id);
       proj.addBuildPhase([], "PBXResourcesBuildPhase", "Resources", id);
     }
-    for (const filename of extension ? ["WatchModels.swift", "WatchComplications.swift"] : WATCH_SOURCE_FILES) {
+    for (const filename of extension ? WIDGET_SOURCE_FILES : WATCH_SOURCE_FILES) {
       ensureSourceFile(proj, id, groupId, filename);
     }
     const list = proj.pbxXCConfigurationList()[objects.PBXNativeTarget[id].buildConfigurationList];
@@ -243,3 +247,4 @@ module.exports = function withAppleWatch(config) {
 module.exports.configureWatchProject = configureWatchProject;
 module.exports.materializeWatchDirectory = materializeWatchDirectory;
 module.exports.WATCH_SOURCE_FILES = WATCH_SOURCE_FILES;
+module.exports.WIDGET_SOURCE_FILES = WIDGET_SOURCE_FILES;

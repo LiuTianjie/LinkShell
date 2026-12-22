@@ -210,6 +210,8 @@ describe("tool detail", () => {
       ["tool_call", undefined],
       ["ls_turn", "task1"],
       ["tool_call", "task1"],
+      // The Task call's return is the end of its sub-agent's turn.
+      ["ls_turn", "task1"],
       ["tool_call_update", undefined],
     ]);
   });

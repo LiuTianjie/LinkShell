@@ -6,12 +6,13 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 const require = createRequire(import.meta.url);
-const { materializeWatchDirectory, WATCH_SOURCE_FILES } = require("../plugins/with-apple-watch.js") as {
+const { materializeWatchDirectory, WATCH_SOURCE_FILES, WIDGET_SOURCE_FILES } = require("../plugins/with-apple-watch.js") as {
   materializeWatchDirectory: (
     root: string,
     opts: { bundleId: string; appGroup: string; scheme: string },
   ) => string;
   WATCH_SOURCE_FILES: string[];
+  WIDGET_SOURCE_FILES: string[];
 };
 
 type ProjectReference = { value: string };
@@ -124,8 +125,7 @@ describe("Apple Watch Expo plugin and Swift typechecking", () => {
             "-DWIDGET_EXTENSION",
             "-target",
             "arm64-apple-watchos10.0-simulator",
-            path.join(watchDir, "WatchModels.swift"),
-            path.join(watchDir, "WatchComplications.swift"),
+            ...WIDGET_SOURCE_FILES.map((file) => path.join(watchDir, file)),
           ],
           { stdio: "pipe" },
         );
@@ -140,6 +140,7 @@ describe("Apple Watch Expo plugin and Swift typechecking", () => {
             "-typecheck",
             "-target",
             "arm64-apple-ios18.0-simulator",
+            path.join(clientRoot, "modules/link-layout/ios/AppLanguage.swift"),
             path.join(clientRoot, "modules/link-layout/ios/WatchSessionBridge.swift"),
           ],
           { stdio: "pipe" },
@@ -153,6 +154,8 @@ describe("Apple Watch Expo plugin and Swift typechecking", () => {
         const laSource = path.join(tmpRoot, "LinkShellLiveActivity.swift");
         const laModel = path.join(tmpRoot, "LiveActivityModel.swift");
         const laAction = path.join(tmpRoot, "LinkShellActivityActionIntent.swift");
+        // The plugin copies the app's language file into the extension beside the model.
+        const laLanguage = path.join(clientRoot, "modules/link-layout/ios/AppLanguage.swift");
         fs.writeFileSync(laSource, prefix + views);
         fs.copyFileSync(path.join(clientRoot, "modules/link-layout/ios/LiveActivityModel.swift"), laModel);
         fs.writeFileSync(
@@ -176,6 +179,7 @@ describe("Apple Watch Expo plugin and Swift typechecking", () => {
             laSource,
             laModel,
             laAction,
+            laLanguage,
           ],
           { stdio: "pipe" },
         );

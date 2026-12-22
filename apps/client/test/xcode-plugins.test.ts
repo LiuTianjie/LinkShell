@@ -268,6 +268,17 @@ describe("Xcode prebuild plugins hardening (Live Activity + Apple Watch)", () =>
       );
       expect(watchDepTargets).toEqual([watchWidgets!.uuid]);
 
+      // Every target that draws its own words compiles its language file.
+      const sources = (uuid: string) => {
+        const all = objects as unknown as Record<string, Record<string, { files?: { value: string }[]; fileRef?: string; path?: string; buildPhases?: { value: string }[] }>>;
+        return (all.PBXNativeTarget![uuid]!.buildPhases ?? [])
+          .flatMap(({ value }) => all.PBXSourcesBuildPhase?.[value]?.files ?? [])
+          .map((file) => stripQuotes(all.PBXFileReference![all.PBXBuildFile![file.value]!.fileRef!]!.path ?? ""));
+      };
+      expect(sources(liveActivity!.uuid)).toEqual(expect.arrayContaining(["AppLanguage.swift", "LinkShellLiveActivity.swift"]));
+      expect(sources(watchApp!.uuid)).toContain("WatchLanguage.swift");
+      expect(sources(watchWidgets!.uuid)).toEqual(expect.arrayContaining(["WatchLanguage.swift", "WatchModels.swift", "WatchComplications.swift"]));
+
       // Verify configurable DEVELOPMENT_TEAM applied to all extension/watch targets.
       for (const entry of [liveActivity!, watchApp!, watchWidgets!]) {
         const list = objects.XCConfigurationList[entry.target.buildConfigurationList]!;

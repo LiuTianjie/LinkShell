@@ -55,7 +55,7 @@ export function buildInstaller(
       `/resource:${archive},payload.zip`, `/resource:${versionFile},installer-version.txt`,
       `/resource:${join(app, 'src/DesktopTheme.xaml')},DesktopTheme.xaml`, `/resource:${join(app, 'build/brand.png')},brand.png`,
       '/r:System.Core.dll', '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll',
-      join(app, 'src/Installer.cs'), join(app, 'src/InstallerEngine.cs'), join(app, 'src/InstallerUpdate.cs'), ...sources];
+      join(app, 'src/Installer.cs'), join(app, 'src/InstallerEngine.cs'), join(app, 'src/InstallerUpdate.cs'), join(app, 'src/InstallerText.cs'), ...sources];
     return spawnSync(join(framework, 'csc.exe'), args, { windowsHide: true, encoding: 'utf8' });
   };
   let result = compileWithPlatform(target.platform);

@@ -489,6 +489,21 @@ enum DiveBadgeAction: Equatable {
   case clearCanvas
   case pause
   case stop
+
+  /// The badge's action strip, in the system language.
+  func title(_ language: NativeLanguage = .preferred()) -> String {
+    switch self {
+    case .clearCanvas: return language.pick(zh: "清空画布", en: "Clear Canvas", ja: "キャンバスを消去")
+    case .pause: return language.pick(zh: "暂停", en: "Pause", ja: "一時停止")
+    case .stop: return language.pick(zh: "关闭", en: "Close", ja: "閉じる")
+    }
+  }
+}
+
+/// What the badge's orb shows. The session sets it (`LiveSession.statusBadge`) because the words
+/// beside the orb follow the system language and cannot be read for the state.
+enum DiveStatusMood: Equatable {
+  case neutral, connecting, thinking, speaking, acting, resting, alert
 }
 
 final class LiveOverlayWindow {
@@ -536,6 +551,7 @@ final class LiveOverlayWindow {
   private var badgeMenuCollapseWork: DispatchWorkItem?
   private var lastStatusText: String?
   private var lastStatusColorToken = "accent"
+  private var lastStatusMood: DiveStatusMood = .neutral
   private var lastStatusPulsing = false
   private let overlayLayer = DesktopLiveOverlayLayer()
   private var screenObserver: NSObjectProtocol?
@@ -1176,7 +1192,7 @@ final class LiveOverlayWindow {
     }
   }
 
-  func setStatus(text: String?, colorToken: String, pulsing: Bool) {
+  func setStatus(text: String?, colorToken: String, pulsing: Bool, mood: DiveStatusMood = .neutral) {
     onMain { [weak self] in
       guard let self, !self.closed else { return }
       // Use the independent draggable orb capsule window so users can drag it anywhere while
@@ -1185,6 +1201,7 @@ final class LiveOverlayWindow {
       self.lastStatusText = text
       self.lastStatusColorToken = colorToken
       self.lastStatusPulsing = pulsing
+      self.lastStatusMood = mood
       guard let text, !text.isEmpty else {
         self.badgeMenuExpanded = false
         self.badgeMenuCollapseWork?.cancel()
@@ -1210,6 +1227,7 @@ final class LiveOverlayWindow {
       text: text,
       colorToken: colorToken,
       pulsing: pulsing,
+      mood: self.lastStatusMood,
       menuExpanded: self.badgeMenuExpanded
     )
     badgeView.pillHitRect = layout.pillRectInAppKitView
@@ -1906,9 +1924,9 @@ private final class DiveMascotBadgeLayer: CALayer {
     addSublayer(menuStrip)
 
     let specs: [(DiveBadgeAction, String, Bool)] = [
-      (.clearCanvas, "清空画布", false),
-      (.pause, "暂停", false),
-      (.stop, "关闭", true),
+      (.clearCanvas, DiveBadgeAction.clearCanvas.title(), false),
+      (.pause, DiveBadgeAction.pause.title(), false),
+      (.stop, DiveBadgeAction.stop.title(), true),
     ]
     for (action, title, isDanger) in specs {
       let btn = CALayer()
@@ -1919,8 +1937,8 @@ private final class DiveMascotBadgeLayer: CALayer {
       btn.actions = ["bounds": NSNull(), "position": NSNull()]
       let lbl = CATextLayer()
       lbl.alignmentMode = .center
-      lbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-      lbl.fontSize = 11.5
+      lbl.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+      lbl.fontSize = 12
       lbl.foregroundColor = isDanger
         ? NSColor(srgbRed: 1.0, green: 0.62, blue: 0.60, alpha: 0.98).cgColor
         : NSColor.white.withAlphaComponent(0.92).cgColor
@@ -1962,7 +1980,7 @@ private final class DiveMascotBadgeLayer: CALayer {
     }
   }
 
-  func update(text: String, colorToken: String, pulsing: Bool, menuExpanded: Bool = false) -> LayoutResult {
+  func update(text: String, colorToken: String, pulsing: Bool, mood: DiveStatusMood = .neutral, menuExpanded: Bool = false) -> LayoutResult {
     let color = LiveOverlayPalette.color(for: colorToken)
     let attributed = Self.makeAttributedTitle(text)
     let measured = attributed.size()
@@ -1972,7 +1990,7 @@ private final class DiveMascotBadgeLayer: CALayer {
     let pad = Self.shadowPad
     let pillW = ceil(6 + Self.orbSize + 9 + textW + 10 + 11 + 10)
 
-    let menuBtnFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+    let menuBtnFont = NSFont.systemFont(ofSize: 12, weight: .medium)
     let btnWidths: [CGFloat] = menuButtons.map { item in
       ceil((item.title as NSString).size(withAttributes: [.font: menuBtnFont]).width) + 16
     }
@@ -1992,7 +2010,7 @@ private final class DiveMascotBadgeLayer: CALayer {
     pill.shadowPath = CGPath(roundedRect: pill.bounds, cornerWidth: h * 0.5, cornerHeight: h * 0.5, transform: nil)
     pill.borderColor = color.withAlphaComponent(0.26).cgColor
     orbContainer.position = CGPoint(x: 6, y: (h - Self.orbSize) * 0.5)
-    orbGradient.colors = orbColors(for: text, colorToken: colorToken)
+    orbGradient.colors = orbColors(for: mood, colorToken: colorToken)
     titleLabel.string = attributed
     titleLabel.frame = CGRect(x: 6 + Self.orbSize + 9, y: (h - textH) * 0.5 - 0.5, width: textW, height: textH + 1)
     let dotCenterX = pillW - 15.5
@@ -2001,7 +2019,7 @@ private final class DiveMascotBadgeLayer: CALayer {
     statusDotHalo.frame = CGRect(x: dotCenterX - 5.5, y: dotCenterY - 5.5, width: 11, height: 11)
     statusDot.backgroundColor = color.cgColor
     statusDot.frame = CGRect(x: dotCenterX - 3.25, y: dotCenterY - 3.25, width: 6.5, height: 6.5)
-    updateEyes(text: text)
+    updateEyes(mood: mood)
 
     var actionRectsAppKit: [(action: DiveBadgeAction, rect: CGRect)] = []
     if menuExpanded {
@@ -2061,11 +2079,11 @@ private final class DiveMascotBadgeLayer: CALayer {
       let left = String(raw[..<sepRange.lowerBound]).trimmingCharacters(in: .whitespaces)
       let right = String(raw[sepRange.upperBound...]).trimmingCharacters(in: .whitespaces)
       let sepAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+        .font: NSFont.systemFont(ofSize: 13, weight: .medium),
         .foregroundColor: NSColor.white.withAlphaComponent(0.36),
       ]
       let secondaryAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+        .font: NSFont.systemFont(ofSize: 13, weight: .medium),
         .foregroundColor: NSColor.white.withAlphaComponent(0.82),
       ]
       let out = NSMutableAttributedString(string: left, attributes: primaryAttrs)
@@ -2076,14 +2094,14 @@ private final class DiveMascotBadgeLayer: CALayer {
     return NSAttributedString(string: raw, attributes: primaryAttrs)
   }
 
-  private func orbColors(for text: String, colorToken: String) -> [CGColor] {
-    if text.contains("说话") || text.contains("执行") || colorToken == "ok" {
+  private func orbColors(for mood: DiveStatusMood, colorToken: String) -> [CGColor] {
+    if mood == .speaking || mood == .acting || colorToken == "ok" {
       return [
         NSColor(srgbRed: 0.16, green: 0.75, blue: 0.54, alpha: 1.0).cgColor,
         NSColor(srgbRed: 0.30, green: 0.87, blue: 0.80, alpha: 1.0).cgColor,
       ]
     }
-    if text.contains("思考") {
+    if mood == .thinking {
       return [
         NSColor(srgbRed: 0.45, green: 0.40, blue: 0.99, alpha: 1.0).cgColor,
         NSColor(srgbRed: 0.77, green: 0.51, blue: 1.0, alpha: 1.0).cgColor,
@@ -2107,20 +2125,20 @@ private final class DiveMascotBadgeLayer: CALayer {
     ]
   }
 
-  private func updateEyes(text: String) {
+  private func updateEyes(mood: DiveStatusMood) {
     let eyes = CGMutablePath()
     let cheeks = CGMutablePath()
     let highlights = CGMutablePath()
     var showCheeks = false
 
-    if text.contains("隐私") || text.contains("暂停") {
+    if mood == .resting {
       // Gentle peaceful sleeping eyelids curving downward.
       eyes.move(to: CGPoint(x: 7.4, y: 13.4))
       eyes.addQuadCurve(to: CGPoint(x: 11.2, y: 13.4), control: CGPoint(x: 9.3, y: 15.2))
       eyes.move(to: CGPoint(x: 14.8, y: 13.4))
       eyes.addQuadCurve(to: CGPoint(x: 18.6, y: 13.4), control: CGPoint(x: 16.7, y: 15.2))
       orbEyes.fillColor = nil
-    } else if text.contains("说话") {
+    } else if mood == .speaking {
       // Joyful curved smiling eyes (^ ^) + soft cheek blush.
       eyes.move(to: CGPoint(x: 7.4, y: 14.2))
       eyes.addQuadCurve(to: CGPoint(x: 11.4, y: 14.2), control: CGPoint(x: 9.4, y: 10.6))
@@ -2128,12 +2146,12 @@ private final class DiveMascotBadgeLayer: CALayer {
       eyes.addQuadCurve(to: CGPoint(x: 18.6, y: 14.2), control: CGPoint(x: 16.6, y: 10.6))
       orbEyes.fillColor = nil
       showCheeks = true
-    } else if text.contains("思考") || text.contains("连接") {
+    } else if mood == .thinking || mood == .connecting {
       // Curious pill eyes glancing slightly up-right.
       eyes.addRoundedRect(in: CGRect(x: 9.1, y: 9.8, width: 2.9, height: 5.0), cornerWidth: 1.45, cornerHeight: 1.45, transform: .identity)
       eyes.addRoundedRect(in: CGRect(x: 15.0, y: 9.8, width: 2.9, height: 5.0), cornerWidth: 1.45, cornerHeight: 1.45, transform: .identity)
       orbEyes.fillColor = NSColor.white.withAlphaComponent(0.96).cgColor
-    } else if text.contains("异常") || text.contains("急停") {
+    } else if mood == .alert {
       // Crisp alert crosses.
       eyes.move(to: CGPoint(x: 8.2, y: 11.2)); eyes.addLine(to: CGPoint(x: 11.4, y: 14.4))
       eyes.move(to: CGPoint(x: 11.4, y: 11.2)); eyes.addLine(to: CGPoint(x: 8.2, y: 14.4))

@@ -173,6 +173,8 @@ export interface AcpSessionState {
   questions: Map<string, { rpcId: RpcId; request: AcpQuestionRequest; resolve: (response: unknown) => void }>;
   /** Cursor's documented question extension omits sessionId; tool calls provide its routing context. */
   toolCalls: Set<string>;
+  /** This turn's calls not yet completed or failed, with the sub-agent call each is under. */
+  unfinishedCalls?: Map<string, string | undefined>;
   /** Said before the hub knows the session (createSession), so they wait for the attach that follows. */
   pendingNotices?: SessionUpdate[];
 }
@@ -929,6 +931,7 @@ export class AcpDriver implements AgentDriver {
     state.messageAliases.clear();
     state.deferredUserUpdates = [];
     state.toolCalls.clear();
+    state.unfinishedCalls = undefined;
     state.config = [];
     state.commands = undefined;
     this.evictSessionChildren(nativeId);
@@ -1638,7 +1641,7 @@ export class AcpDriver implements AgentDriver {
       if (status.state === "running" || status.state === "requires_action") {
         if (!state.turnActive && !state.replaying) {
           state.usageTurnId = randomUUID();
-          this.emit(sessionId, { sessionUpdate: "ls_turn", state: "started" });
+          this.emit(sessionId, this.turnStarted(state));
         }
         state.turnActive = true;
         state.runningGen = state.promptGen;
@@ -1687,7 +1690,14 @@ export class AcpDriver implements AgentDriver {
 
   private onMappedUpdate(sessionId: string, update: SessionUpdate): void {
     const state = this.sessions.get(sessionId);
-    if (state?.turnActive && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) state.toolCalls.add(update.toolCallId);
+    if (state?.turnActive && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) {
+      state.toolCalls.add(update.toolCallId);
+      const unfinished = (state.unfinishedCalls ??= new Map());
+      if (update.status === "completed" || update.status === "failed") unfinished.delete(update.toolCallId);
+      else if (update.sessionUpdate === "tool_call" || unfinished.has(update.toolCallId) || update.status !== undefined) {
+        unfinished.set(update.toolCallId, update.parentToolCallId ?? unfinished.get(update.toolCallId));
+      }
+    }
     if (update.sessionUpdate === "current_mode_update" && state) {
       const mode = state.config.find((option) => option.category === "mode");
       if (this.id === "grok" && !this.grokNativeNoAskMode && this.isGrokYolo(sessionId) && update.currentModeId !== "default" && update.currentModeId !== GROK_YOLO_MODE) {
@@ -1867,6 +1877,12 @@ export class AcpDriver implements AgentDriver {
     this.closeMessage(nativeId);
   }
 
+  /** A turn's start, saying it is a plan-mode turn when the agent's own current mode is `plan` (no other id is read as one). */
+  private turnStarted(state: AcpSessionState): SessionUpdate {
+    const mode = state.config.find((option) => option.category === "mode")?.current;
+    return { sessionUpdate: "ls_turn", state: "started", ...(mode === "plan" ? { mode: "plan" } : {}) };
+  }
+
   protected startTurn(nativeId: string, state: AcpSessionState, content: ContentBlock[], clientMessageId: string, context?: string): void {
     state.turnActive = true;
     state.cancelling = false;
@@ -1878,7 +1894,7 @@ export class AcpDriver implements AgentDriver {
     const gen = ++state.promptGen;
     state.runningGen = gen;
     this.echoUserMessage(nativeId, content, clientMessageId);
-    this.emit(nativeId, { sessionUpdate: "ls_turn", state: "started" });
+    this.emit(nativeId, this.turnStarted(state));
     void this.sendPrompt(nativeId, state, withContext(toAcpPrompt(content), context), clientMessageId, gen);
   }
 
@@ -1958,6 +1974,13 @@ export class AcpDriver implements AgentDriver {
     state.idleReason = undefined;
     state.idleGen = undefined;
     state.toolCalls.clear();
+    // ACP leaves marking the calls a cancelled turn didn't finish to the client; a failed turn ran none further either.
+    if (stopReason === "cancelled" || stopReason === "error") {
+      for (const [toolCallId, parentToolCallId] of state.unfinishedCalls ?? []) {
+        this.emit(nativeId, { sessionUpdate: "tool_call_update", toolCallId, ...(parentToolCallId ? { parentToolCallId } : {}), status: "failed" });
+      }
+    }
+    state.unfinishedCalls = undefined;
     this.cancelPermissions(state);
     this.emit(nativeId, { sessionUpdate: "ls_turn", state: "ended", stopReason });
     this.onTurnFinished(nativeId, state);

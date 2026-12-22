@@ -1,5 +1,6 @@
 import type { AsyncQuestion } from "@linkshell/wire";
 import { useActions } from "@/lib/client";
+import { useLocale } from "@/lib/locale";
 import { QuestionCard } from "./question-card";
 
 /** Async questions stay within reach while the conversation keeps moving. */
@@ -10,6 +11,7 @@ export function AsyncQuestionCard({ sessionId, questions, agentName, disabled }:
   disabled: boolean;
 }) {
   const actions = useActions();
+  const { pick } = useLocale();
   const question = questions[0];
   if (!question) return null;
   return <QuestionCard
@@ -19,9 +21,9 @@ export function AsyncQuestionCard({ sessionId, questions, agentName, disabled }:
     request={{
       requestId: `async:${question.id}`,
       title: question.title,
-      detail: "回答会立即发送到当前会话",
+      detail: pick({ zh: "回答会立即发送到当前会话", en: "Your answer is sent to this session right away", ja: "回答はすぐにこのセッションへ送信されます" }),
       ts: 0,
-      options: [{ optionId: "skip", name: "跳过", kind: "reject_once" }],
+      options: [{ optionId: "skip", name: pick({ zh: "跳过", en: "Skip", ja: "スキップ" }), kind: "reject_once" }],
       questions: [{
         id: question.id, text: question.title,
         kind: question.options.length ? "choice" : "text",

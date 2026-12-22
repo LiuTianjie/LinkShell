@@ -1,10 +1,11 @@
 import { useTerminalFontSize, setTerminalFontSize, TERMINAL_FONT_MIN, TERMINAL_FONT_MAX, TERMINAL_FONT_DEFAULT } from "@/lib/terminal-preferences";
-import { describeActionError } from "@/lib/locale";
+import { describeActionError, useLocale } from "@/lib/locale";
+import { localText } from "@/lib/locale-text";
 import * as Clipboard from "expo-clipboard";
 import { File } from "expo-file-system";
 import { restoreTerminalRecording, restoreTerminalState } from "@/lib/terminal-replay";
 import { router, Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Keyboard, Platform, Pressable, StyleSheet, useColorScheme, View } from "react-native";
 import { Text, TextInput } from "@/components/fixed-text";
 import { useKeyboardState, useReanimatedKeyboardAnimation } from "react-native-keyboard-controller";
@@ -14,7 +15,7 @@ import { Button } from "@/components/button";
 import { BranchTag } from "@/components/branch-tag";
 import { ConnectionBanner } from "@/components/connection-banner";
 import { Glass } from "@/components/glass";
-import { HeaderActions } from "@/components/header-actions";
+import { HeaderActions, type HeaderAction } from "@/components/header-actions";
 import { Icon } from "@/components/icon";
 import { KeyBar } from "@/components/terminal/key-bar";
 import { SnippetBar } from "@/components/terminal/snippet-bar";
@@ -23,7 +24,7 @@ import { VoiceInputBar } from "@/components/voice-input-bar";
 import { NativeTerminal, type NativeTerminalHandle, type TerminalKeyModifiers } from "../../modules/link-terminal/src";
 import { useIPadKeyboard } from "@/lib/use-ipad-keyboard";
 import { useContentWidth } from "@/lib/content-width";
-import { useActions, useClient, useConnection } from "@/lib/client";
+import { useActions, useClient, useConnection, useOptionalConnection } from "@/lib/client";
 import { sessionTitle } from "@/lib/describe";
 import { shortPath } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
@@ -39,6 +40,7 @@ import { toggleTerminalSnippetsOpen, useTerminalSnippetsOpen } from "@/lib/termi
 import { useVoiceInput } from "@/lib/voice-input";
 import { branchOf, useGitInfo } from "@/lib/worktree";
 import { holdTerminal } from "@/lib/terminal-attach";
+import { createTrailingResize, RecentOutput } from "@/lib/terminal-stream";
 import { terminalState, useTerminals } from "@/lib/terminals";
 import { pickFile, pickPhoto, shellQuote, upload, type Picked } from "@/lib/upload";
 import { colors } from "@/theme/colors";
@@ -75,8 +77,11 @@ export function TerminalContent({
   onClosed?: () => void;
 }) {
   const { link } = useConnection();
+  const { pick, t } = useLocale();
+  const connection = useOptionalConnection();
   const { send: sendSessionPrompt } = useActions();
-  const sessions = useClient((state) => state.sessions);
+  // Sessions are read when output is sent, not subscribed: any session's update anywhere
+  // would otherwise re-render the whole terminal screen.
   const hostPlatform = useClient((state) => state.machine?.platform);
   const { terminals, loaded } = useTerminals();
   const info = terminals.find((terminal) => terminal.id === id);
@@ -85,6 +90,17 @@ export function TerminalContent({
   const insets = usePageInsets();
   const contentWidth = useContentWidth();
   const terminalSize = useRef<{ id: string; cols: number; rows: number } | null>(null);
+  const resizer = useMemo(
+    () =>
+      createTrailingResize((size) => {
+        if (attaching.current || terminalSize.current?.id !== id) return;
+        void link.call("terminals.resize", { terminalId: id, cols: size.cols, rows: size.rows }).catch(() => {
+          terminalSize.current = null;
+        });
+      }),
+    [id, link],
+  );
+  useEffect(() => () => resizer.cancel(), [resizer]);
   const keyboardOpen = useKeyboardState((state) => state.isVisible);
   const [embeddedFocused, setEmbeddedFocused] = useState(false);
   useEffect(() => {
@@ -127,15 +143,10 @@ export function TerminalContent({
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
   const attaching = useRef(true);
-  const recentOutputRef = useRef("");
+  const [recentOutput] = useState(() => new RecentOutput(MAX_RECENT_OUTPUT_CHARS));
   const lastFrameRef = useRef<number | undefined>(undefined);
 
-  const appendRecentOutput = useCallback((chunk: string) => {
-    if (!chunk) return;
-    const next = recentOutputRef.current + chunk;
-    recentOutputRef.current =
-      next.length > MAX_RECENT_OUTPUT_CHARS ? next.slice(-MAX_RECENT_OUTPUT_CHARS) : next;
-  }, []);
+  const appendRecentOutput = useCallback((chunk: string) => recentOutput.append(chunk), [recentOutput]);
 
   const handleDebouncedFontSize = useCallback((nextSize: number) => {
     if (fontDebounceRef.current) clearTimeout(fontDebounceRef.current);
@@ -160,7 +171,7 @@ export function TerminalContent({
     let overflowed = false;
     let chain = Promise.resolve();
     attaching.current = true;
-    recentOutputRef.current = "";
+    recentOutput.clear();
     lastFrameRef.current = undefined;
     // The watch may follow this terminal too: leaving the screen must not end its stream.
     const releaseTerminal = holdTerminal(link, id);
@@ -170,7 +181,7 @@ export function TerminalContent({
     const write = async (chunk: { seq: number; data: string; frame?: number }) => {
       if (!active || (seq !== undefined && chunk.seq <= seq)) return;
       const native = view.current;
-      if (!native) throw new Error("终端尚未就绪");
+      if (!native) throw new Error(localText({ zh: "终端尚未就绪", en: "The terminal isn't ready yet", ja: "ターミナルの準備ができていません" }));
       appendRecentOutput(chunk.data);
       await native.write(chunk.data);
       seq = chunk.seq;
@@ -186,7 +197,7 @@ export function TerminalContent({
         if (!active || attempt !== generation) return;
         try {
           const native = view.current;
-          if (!native) throw new Error("终端尚未就绪");
+          if (!native) throw new Error(localText({ zh: "终端尚未就绪", en: "The terminal isn't ready yet", ja: "ターミナルの準備ができていません" }));
           // Wait for the native terminal surface to mount so supportsReplay() is accurate.
           await native.endReplay();
           const canReplayFrames = native.supportsReplay();
@@ -244,6 +255,7 @@ export function TerminalContent({
           attaching.current = false;
           setRestoring(false);
           const size = terminalSize.current;
+          resizer.cancel();
           if (size?.id === id) void link.call("terminals.resize", { terminalId: id, cols: size.cols, rows: size.rows }).catch(() => {});
         } catch (error) {
           seq = undefined;
@@ -251,7 +263,7 @@ export function TerminalContent({
           held = [];
           if (active && attempt === generation) {
             setRestoring(false);
-            setRestoreError(error instanceof Error ? error.message : "终端恢复失败");
+            setRestoreError(error instanceof Error ? error.message : localText({ zh: "终端恢复失败", en: "Couldn't restore the terminal", ja: "ターミナルを復元できませんでした" }));
           }
         }
       });
@@ -281,7 +293,7 @@ export function TerminalContent({
       offOnline();
       releaseTerminal();
     };
-  }, [appendRecentOutput, id, link, retry]);
+  }, [appendRecentOutput, id, link, recentOutput, resizer, retry]);
 
   const writeRawToPty = useCallback(
     async (data: string) => {
@@ -359,7 +371,7 @@ export function TerminalContent({
     } catch (reason) {
       // Part of it may already be in the terminal: pasting it all again would type that part twice.
       haptics.error();
-      Alert.alert("粘贴没有完成", describeActionError(reason));
+      Alert.alert(localText({ zh: "粘贴没有完成", en: "Paste didn't finish", ja: "貼り付けが完了しませんでした" }), describeActionError(reason));
     }
   }, [pasteSafeChunked]);
 
@@ -394,7 +406,7 @@ export function TerminalContent({
   );
 
   const captureOutputToAgent = useCallback(async () => {
-    let raw = recentOutputRef.current;
+    let raw = recentOutput.text();
     if (!raw.trim() && lastFrameRef.current && lastFrameRef.current > 0) {
       try {
         const throughFrame = lastFrameRef.current;
@@ -408,13 +420,13 @@ export function TerminalContent({
     }
     const cleaned = cleanTerminalOutputForAgent(raw, 60);
     if (!cleaned.trim()) {
-      Alert.alert("抓取终端输出", "当前终端暂无可发送的输出内容。");
+      Alert.alert(localText({ zh: "抓取终端输出", en: "Capture terminal output", ja: "ターミナル出力を取得" }), localText({ zh: "当前终端暂无可发送的输出内容。", en: "This terminal has no output to send yet.", ja: "このターミナルには送信できる出力がまだありません。" }));
       return;
     }
-    const headerLabel = [info?.title ?? "终端", info?.cwd ? shortPath(info.cwd) : undefined].filter(Boolean).join(" · ");
-    const formatted = `终端输出（${headerLabel}）：\n\`\`\`text\n${cleaned}\n\`\`\``;
+    const headerLabel = [info?.title ?? localText({ zh: "终端", en: "Terminal", ja: "ターミナル" }), info?.cwd ? shortPath(info.cwd) : undefined].filter(Boolean).join(" · ");
+    const formatted = `${localText({ zh: `终端输出（${headerLabel}）：`, en: `Terminal output (${headerLabel}):`, ja: `ターミナル出力（${headerLabel}）：` })}\n\`\`\`text\n${cleaned}\n\`\`\``;
 
-    const liveSessions = Object.values(sessions)
+    const liveSessions = Object.values(connection?.store.getState().sessions ?? {})
       .filter((s) => !s.archived)
       .sort((a, b) => {
         const sameCwdA = info?.cwd && a.cwd === info.cwd ? 1 : 0;
@@ -424,11 +436,11 @@ export function TerminalContent({
       .slice(0, 3);
 
     Alert.alert(
-      "发送终端输出给 AI",
-      `已抓取最近 ${cleaned.split("\n").length} 行终端输出`,
+      localText({ zh: "发送终端输出给 AI", en: "Send terminal output to AI", ja: "ターミナル出力を AI に送信" }),
+      localText({ zh: `已抓取最近 ${cleaned.split("\n").length} 行终端输出`, en: `Captured the last ${cleaned.split("\n").length} lines of output`, ja: `直近 ${cleaned.split("\n").length} 行の出力を取得しました` }),
       [
         ...liveSessions.map((target) => ({
-          text: `发送到：${sessionTitle(target).slice(0, 22)}`,
+          text: localText({ zh: `发送到：${sessionTitle(target).slice(0, 22)}`, en: `Send to: ${sessionTitle(target).slice(0, 22)}`, ja: `送信先：${sessionTitle(target).slice(0, 22)}` }),
           onPress: () => {
             haptics.success();
             void sendSessionPrompt(target.id, [{ type: "text", text: formatted }]);
@@ -436,16 +448,16 @@ export function TerminalContent({
           },
         })),
         {
-          text: "仅复制干净输出",
+          text: localText({ zh: "仅复制干净输出", en: "Copy clean output only", ja: "整形した出力のみコピー" }),
           onPress: () => {
             void Clipboard.setStringAsync(cleaned);
             haptics.success();
           },
         },
-        { text: "取消", style: "cancel" as const },
+        { text: localText({ zh: "取消", en: "Cancel", ja: "キャンセル" }), style: "cancel" as const },
       ],
     );
-  }, [appendRecentOutput, id, info?.cwd, info?.title, link, sendSessionPrompt, sessions]);
+  }, [appendRecentOutput, connection, id, info?.cwd, info?.title, link, recentOutput, sendSessionPrompt]);
 
   const terminalVoice = useVoiceInput({
     currentText: voiceDraft,
@@ -456,7 +468,7 @@ export function TerminalContent({
         setVoiceDraft("");
       }
     },
-    onError: (msg) => Alert.alert("语音输入", msg),
+    onError: (msg) => Alert.alert(pick({ zh: "语音输入", en: "Voice input", ja: "音声入力" }), msg),
   });
   const cancelTerminalVoice = terminalVoice.cancel;
   useFocusEffect(useCallback(() => {
@@ -468,10 +480,10 @@ export function TerminalContent({
   const ended = state?.ended ?? false;
 
   const close = () => {
-    Alert.alert(ended ? "删除这条记录？" : "关闭这个终端？", ended ? "它的输出也会一起删除。" : "里面正在运行的程序会被结束，记录会一起删除。", [
-      { text: "取消", style: "cancel" },
+    Alert.alert(ended ? pick({ zh: "删除这条记录？", en: "Delete this record?", ja: "この記録を削除しますか？" }) : pick({ zh: "关闭这个终端？", en: "Close this terminal?", ja: "このターミナルを閉じますか？" }), ended ? pick({ zh: "它的输出也会一起删除。", en: "Its output will be deleted too.", ja: "出力もあわせて削除されます。" }) : pick({ zh: "里面正在运行的程序会被结束，记录会一起删除。", en: "Programs running in it will be ended, and its record deleted.", ja: "実行中のプログラムは終了し、記録も削除されます。" }), [
+      { text: t("common.cancel"), style: "cancel" },
       {
-        text: ended ? "删除" : "关闭",
+        text: ended ? pick({ zh: "删除", en: "Delete", ja: "削除" }) : t("common.close"),
         style: "destructive",
         onPress: async () => {
           try {
@@ -479,7 +491,7 @@ export function TerminalContent({
             if (embedded && onClosed) onClosed();
             else router.dismissTo("/");
           } catch (reason) {
-            Alert.alert(ended ? "删除失败" : "关闭失败", reason instanceof Error ? reason.message : String(reason));
+            Alert.alert(ended ? pick({ zh: "删除失败", en: "Delete failed", ja: "削除に失敗しました" }) : pick({ zh: "关闭失败", en: "Failed to close", ja: "閉じられませんでした" }), reason instanceof Error ? reason.message : String(reason));
           }
         },
       },
@@ -518,13 +530,13 @@ export function TerminalContent({
       try {
         const path = await upload(link, file, cwd);
         if (uploadContext.current !== id || view.current !== destination) return;
-        if (attaching.current) throw new Error("终端正在恢复，请恢复后再粘贴文件路径");
+        if (attaching.current) throw new Error(pick({ zh: "终端正在恢复，请恢复后再粘贴文件路径", en: "The terminal is still restoring. Paste the file path once it's done.", ja: "ターミナルを復元中です。完了してからファイルパスを貼り付けてください" }));
         await pasteSafeChunked(`${shellQuote(path)} `);
         haptics.success();
       } catch (reason) {
         if (uploadContext.current === id) {
           haptics.error();
-          Alert.alert("上传失败", reason instanceof Error ? reason.message : String(reason));
+          Alert.alert(pick({ zh: "上传失败", en: "Upload failed", ja: "アップロードに失敗しました" }), reason instanceof Error ? reason.message : String(reason));
         }
       } finally {
         cleanup();
@@ -555,11 +567,113 @@ export function TerminalContent({
     }).catch((reason: unknown) => {
       // The computer's limit on terminals, a folder that is gone: say it, or the tap did nothing.
       haptics.error();
-      Alert.alert("没能重新运行", describeActionError(reason));
+      Alert.alert(pick({ zh: "没能重新运行", en: "Couldn't run it again", ja: "再実行できませんでした" }), describeActionError(reason));
     });
   };
 
   const showCmd = !hostPlatform || hostPlatform === "darwin";
+
+  // The header is set from these, so they change only when what it shows does: the screen also
+  // re-renders on every voice level and output chunk, and a fresh header each time resets it.
+  const headerHandlers = useRef({ captureOutputToAgent, sendFile, close, rerun });
+  headerHandlers.current = { captureOutputToAgent, sendFile, close, rerun };
+  const headerTitle = state?.title ?? pick({ zh: "终端", en: "Terminal", ja: "ターミナル" });
+  const headerDetail = !branch && (ended || state?.busy) ? ` · ${state?.detail}` : "";
+  const hasInfo = !!info;
+  const cwd = info?.cwd;
+  const gridCols = info?.cols;
+  const gridRows = info?.rows;
+  const screenOptions = useMemo(
+    () => ({
+      title: headerTitle,
+      headerTitle: Platform.OS === "ios" ? undefined : () => (
+        <View style={{ alignItems: Platform.OS === "ios" ? "center" : "flex-start", maxWidth: Math.max(100, Math.min(360, contentWidth - 144)) }}>
+          <Text numberOfLines={1} style={[type.headline, { color: colors.label }]}>
+            {headerTitle}
+          </Text>
+          {cwd !== undefined ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, maxWidth: 240 }}>
+              <Text numberOfLines={1} style={[type.caption, { flexShrink: 1, color: colors.secondaryLabel }]}>
+                {shortPath(cwd)}
+                {headerDetail}
+              </Text>
+              {branch ? (
+                <View style={{ flexShrink: 0 }}>
+                  <BranchTag branch={branch} max={16} />
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+      ),
+      headerStyle: { backgroundColor: theme.background as string },
+      headerShadowVisible: false,
+      headerTransparent: false,
+    }),
+    [headerTitle, headerDetail, cwd, branch, contentWidth, theme.background],
+  );
+  const headerActions = useMemo((): HeaderAction[] => {
+    const grid = gridCols !== undefined && gridRows !== undefined ? { cols: gridCols, rows: gridRows } : undefined;
+    return [
+      {
+        kind: "menu",
+        key: "more",
+        icon: { sf: "ellipsis", md: "more_vert" },
+        label: pick({ zh: "更多", en: "More", ja: "その他" }),
+        items: [
+          {
+            title: pick({ zh: "抓取输出发给 AI", en: "Send output to AI", ja: "出力を AI に送信" }),
+            icon: { sf: "sparkles", md: "auto_awesome" },
+            section: "send",
+            onPress: () => void headerHandlers.current.captureOutputToAgent(),
+          },
+          ...(hasInfo && !ended
+            ? [
+                { title: pick({ zh: "上传照片", en: "Upload photo", ja: "写真をアップロード" }), icon: { sf: "photo", md: "image" } as const, section: "send", onPress: () => void headerHandlers.current.sendFile(pickPhoto) },
+                { title: pick({ zh: "上传文件", en: "Upload file", ja: "ファイルをアップロード" }), icon: { sf: "doc.badge.arrow.up", md: "upload_file" } as const, section: "send", onPress: () => void headerHandlers.current.sendFile(pickFile) },
+              ]
+            : []),
+          {
+            // One row that opens: three size rows made the menu taller than the screen allows.
+            title: pick({ zh: `字号（${fontSize}）`, en: `Font size (${fontSize})`, ja: `文字サイズ（${fontSize}）` }),
+            icon: { sf: "textformat.size", md: "format_size" },
+            section: "open",
+            children: [
+              {
+                title: fontSize >= TERMINAL_FONT_MAX ? pick({ zh: "已是最大", en: "At maximum", ja: "最大です" }) : pick({ zh: "放大", en: "Larger", ja: "拡大" }),
+                flatTitle: fontSize >= TERMINAL_FONT_MAX ? pick({ zh: `已是最大字号（${TERMINAL_FONT_MAX}）`, en: `Largest size (${TERMINAL_FONT_MAX})`, ja: `最大サイズです（${TERMINAL_FONT_MAX}）` }) : pick({ zh: `放大字号（${fontSize}）`, en: `Larger text (${fontSize})`, ja: `文字を拡大（${fontSize}）` }),
+                icon: { sf: "textformat.size.larger", md: "text_increase" },
+                onPress: () => setTerminalFontSize(Math.min(fontSize + 1, TERMINAL_FONT_MAX)),
+              },
+              {
+                title: fontSize <= TERMINAL_FONT_MIN ? pick({ zh: "已是最小", en: "At minimum", ja: "最小です" }) : pick({ zh: "缩小", en: "Smaller", ja: "縮小" }),
+                flatTitle: fontSize <= TERMINAL_FONT_MIN ? pick({ zh: `已是最小字号（${TERMINAL_FONT_MIN}）`, en: `Smallest size (${TERMINAL_FONT_MIN})`, ja: `最小サイズです（${TERMINAL_FONT_MIN}）` }) : pick({ zh: `缩小字号（${fontSize}）`, en: `Smaller text (${fontSize})`, ja: `文字を縮小（${fontSize}）` }),
+                icon: { sf: "textformat.size.smaller", md: "text_decrease" },
+                onPress: () => setTerminalFontSize(Math.max(fontSize - 1, TERMINAL_FONT_MIN)),
+              },
+              {
+                title: fontSize === TERMINAL_FONT_DEFAULT ? pick({ zh: `已是默认（${TERMINAL_FONT_DEFAULT}）`, en: `Default (${TERMINAL_FONT_DEFAULT})`, ja: `標準です（${TERMINAL_FONT_DEFAULT}）` }) : pick({ zh: `恢复默认（${TERMINAL_FONT_DEFAULT}）`, en: `Reset (${TERMINAL_FONT_DEFAULT})`, ja: `標準に戻す（${TERMINAL_FONT_DEFAULT}）` }),
+                flatTitle: pick({ zh: `恢复默认字号（${TERMINAL_FONT_DEFAULT}）`, en: `Reset font size (${TERMINAL_FONT_DEFAULT})`, ja: `標準サイズに戻す（${TERMINAL_FONT_DEFAULT}）` }),
+                icon: { sf: "arrow.counterclockwise", md: "restart_alt" },
+                // The grid follows the font; this is where its size is worth knowing.
+                subtitle: grid ? pick({ zh: `现在 ${grid.cols} 列 × ${grid.rows} 行`, en: `Now ${grid.cols} columns × ${grid.rows} rows`, ja: `現在 ${grid.cols} 列 × ${grid.rows} 行` }) : undefined,
+                onPress: () => setTerminalFontSize(TERMINAL_FONT_DEFAULT),
+              },
+            ],
+          },
+          ...(cwd !== undefined ? [{ title: pick({ zh: "预览网页", en: "Preview web page", ja: "Web ページをプレビュー" }), icon: { sf: "globe", md: "language" } as const, section: "open", onPress: () => router.push({ pathname: "/ports", params: { cwd } }) }] : []),
+          {
+            title: pick({ zh: "项目文件", en: "Project files", ja: "プロジェクトのファイル" }),
+            icon: { sf: "folder", md: "folder_open" },
+            section: "open",
+            onPress: () => router.push({ pathname: "/files", params: cwd !== undefined ? { path: cwd } : {} }),
+          },
+          ...(hasInfo && !ended ? [{ title: pick({ zh: "重新运行", en: "Rerun", ja: "再実行" }), icon: { sf: "arrow.clockwise", md: "refresh" } as const, section: "end", onPress: () => headerHandlers.current.rerun() }] : []),
+          { title: ended ? pick({ zh: "删除记录", en: "Delete record", ja: "記録を削除" }) : pick({ zh: "关闭终端", en: "Close terminal", ja: "ターミナルを閉じる" }), icon: { sf: ended ? "trash" : "xmark.circle", md: ended ? "delete" : "close" }, destructive: true, section: "end", onPress: () => headerHandlers.current.close() },
+        ],
+      },
+    ];
+  }, [pick, fontSize, hasInfo, ended, cwd, gridCols, gridRows]);
 
   const bodyContent = (
     <>
@@ -573,24 +687,22 @@ export function TerminalContent({
               send(data);
             }}
             onFile={(file) => sendPickedFile(file, true)}
-            onError={(message) => Alert.alert("终端", message)}
+            onError={(message) => Alert.alert(pick({ zh: "终端", en: "Terminal", ja: "ターミナル" }), message)}
             onFontSize={handleDebouncedFontSize}
             onModifiers={({ ctrl: activeMod }) => setCtrl(activeMod)}
             onResize={(cols, rows) => {
               if (cols < 2 || rows < 1 || (terminalSize.current?.id === id && terminalSize.current?.cols === cols && terminalSize.current?.rows === rows)) return;
               terminalSize.current = { id, cols: Math.max(10, cols), rows: Math.max(4, rows) };
               if (attaching.current) return;
-              void link.call("terminals.resize", { terminalId: id, cols: Math.max(10, cols), rows: Math.max(4, rows) }).catch(() => {
-                terminalSize.current = null;
-              });
+              resizer.request({ cols: Math.max(10, cols), rows: Math.max(4, rows) });
             }}
             style={{ flex: 1, backgroundColor: theme.background }}
           />
           {restoring || restoreError ? (
             <View style={{ position: "absolute", inset: 0, alignItems: "center", justifyContent: "center", gap: 12, backgroundColor: theme.background }}>
               {restoring ? <ActivityIndicator color={colors.secondaryLabel} /> : null}
-              <Text style={[type.subhead, { color: colors.secondaryLabel }]}>{restoreError || "正在恢复终端…"}</Text>
-              {restoreError ? <Button title="重试" onPress={() => setRetry((value) => value + 1)} /> : null}
+              <Text style={[type.subhead, { color: colors.secondaryLabel }]}>{restoreError || pick({ zh: "正在恢复终端…", en: "Restoring terminal…", ja: "ターミナルを復元中…" })}</Text>
+              {restoreError ? <Button title={t("common.retry")} onPress={() => setRetry((value) => value + 1)} /> : null}
             </View>
           ) : null}
           {uploading ? (
@@ -598,14 +710,14 @@ export function TerminalContent({
               <Glass style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18 }}>
                 <ActivityIndicator size="small" color={colors.secondaryLabel} />
                 <Text numberOfLines={1} style={[type.footnote, { color: colors.label, maxWidth: 220 }]}>
-                  正在上传 {uploading}
+                  {pick({ zh: `正在上传 ${uploading}`, en: `Uploading ${uploading}`, ja: `${uploading} をアップロード中` })}
                 </Text>
               </Glass>
             </View>
           ) : null}
           {gone ? (
             <View style={{ position: "absolute", inset: 0, alignItems: "center", justifyContent: "center", backgroundColor: theme.background }}>
-              <Text style={[type.subhead, { color: colors.secondaryLabel }]}>这个终端已经删除</Text>
+              <Text style={[type.subhead, { color: colors.secondaryLabel }]}>{pick({ zh: "这个终端已经删除", en: "This terminal was deleted", ja: "このターミナルは削除されました" })}</Text>
             </View>
           ) : null}
         </View>
@@ -622,8 +734,8 @@ export function TerminalContent({
                 <Text numberOfLines={1} style={[type.subhead, { flex: 1, color: colors.secondaryLabel }]}>
                   {state?.detail}
                 </Text>
-                <Button title="发给 AI" variant="tonal" size="small" onPress={() => void captureOutputToAgent()} />
-                <Button title="重新运行" variant="primary" size="small" onPress={rerun} />
+                <Button title={pick({ zh: "发给 AI", en: "Send to AI", ja: "AI に送信" })} variant="tonal" size="small" onPress={() => void captureOutputToAgent()} />
+                <Button title={pick({ zh: "重新运行", en: "Rerun", ja: "再実行" })} variant="primary" size="small" onPress={rerun} />
               </View>
             ) : (
               <>
@@ -652,7 +764,7 @@ export function TerminalContent({
                 {!terminalVoice.recording && voiceDraft ? (
                   <View style={{ padding: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator }}>
                     <TextInput
-                      accessibilityLabel="语音识别草稿"
+                      accessibilityLabel={pick({ zh: "语音识别草稿", en: "Voice draft", ja: "音声入力の下書き" })}
                       value={voiceDraft}
                       onChangeText={setVoiceDraft}
                       multiline
@@ -660,8 +772,8 @@ export function TerminalContent({
                       style={[type.callout, { color: colors.label, maxHeight: 100, minHeight: 44 }]}
                     />
                     <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-                      <Button title="清除" variant="tonal" size="small" onPress={() => setVoiceDraft("")} />
-                      <Button title="插入终端" variant="primary" size="small" onPress={() => {
+                      <Button title={pick({ zh: "清除", en: "Clear", ja: "クリア" })} variant="tonal" size="small" onPress={() => setVoiceDraft("")} />
+                      <Button title={pick({ zh: "插入终端", en: "Insert", ja: "挿入" })} variant="primary" size="small" onPress={() => {
                         if (attaching.current) return;
                         void pasteSafeChunked(voiceDraft.trim()).then(() => setVoiceDraft("")).catch(() => {});
                       }} />
@@ -726,95 +838,8 @@ export function TerminalContent({
     >
       {embedded ? null : (
         <>
-          <Stack.Screen
-        options={{
-          title: state?.title ?? "终端",
-          headerTitle: Platform.OS === "ios" ? undefined : () => (
-            <View style={{ alignItems: Platform.OS === "ios" ? "center" : "flex-start", maxWidth: Math.max(100, Math.min(360, contentWidth - 144)) }}>
-              <Text numberOfLines={1} style={[type.headline, { color: colors.label }]}>
-                {state?.title ?? "终端"}
-              </Text>
-              {info ? (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, maxWidth: 240 }}>
-                  <Text numberOfLines={1} style={[type.caption, { flexShrink: 1, color: colors.secondaryLabel }]}>
-                    {shortPath(info.cwd)}
-                    {!branch && (ended || state?.busy) ? ` · ${state?.detail}` : ""}
-                  </Text>
-                  {branch ? (
-                    <View style={{ flexShrink: 0 }}>
-                      <BranchTag branch={branch} max={16} />
-                    </View>
-                  ) : null}
-                </View>
-              ) : null}
-            </View>
-          ),
-          headerStyle: { backgroundColor: theme.background as string },
-          headerShadowVisible: false,
-          headerTransparent: false,
-        }}
-      />
-      <HeaderActions
-        actions={[
-          {
-            kind: "menu",
-            key: "more",
-            icon: { sf: "ellipsis", md: "more_vert" },
-            label: "更多",
-            items: [
-              {
-                title: "抓取输出发给 AI",
-                icon: { sf: "sparkles", md: "auto_awesome" },
-                section: "send",
-                onPress: () => void captureOutputToAgent(),
-              },
-              ...(info && !ended
-                ? [
-                    { title: "上传照片", icon: { sf: "photo", md: "image" } as const, section: "send", onPress: () => void sendFile(pickPhoto) },
-                    { title: "上传文件", icon: { sf: "doc.badge.arrow.up", md: "upload_file" } as const, section: "send", onPress: () => void sendFile(pickFile) },
-                  ]
-                : []),
-              {
-                // One row that opens: three size rows made the menu taller than the screen allows.
-                title: `字号（${fontSize}）`,
-                icon: { sf: "textformat.size", md: "format_size" },
-                section: "open",
-                children: [
-                  {
-                    title: fontSize >= TERMINAL_FONT_MAX ? "已是最大" : "放大",
-                    flatTitle: fontSize >= TERMINAL_FONT_MAX ? `已是最大字号（${TERMINAL_FONT_MAX}）` : `放大字号（${fontSize}）`,
-                    icon: { sf: "textformat.size.larger", md: "text_increase" },
-                    onPress: () => setTerminalFontSize(Math.min(fontSize + 1, TERMINAL_FONT_MAX)),
-                  },
-                  {
-                    title: fontSize <= TERMINAL_FONT_MIN ? "已是最小" : "缩小",
-                    flatTitle: fontSize <= TERMINAL_FONT_MIN ? `已是最小字号（${TERMINAL_FONT_MIN}）` : `缩小字号（${fontSize}）`,
-                    icon: { sf: "textformat.size.smaller", md: "text_decrease" },
-                    onPress: () => setTerminalFontSize(Math.max(fontSize - 1, TERMINAL_FONT_MIN)),
-                  },
-                  {
-                    title: fontSize === TERMINAL_FONT_DEFAULT ? `已是默认（${TERMINAL_FONT_DEFAULT}）` : `恢复默认（${TERMINAL_FONT_DEFAULT}）`,
-                    flatTitle: `恢复默认字号（${TERMINAL_FONT_DEFAULT}）`,
-                    icon: { sf: "arrow.counterclockwise", md: "restart_alt" },
-                    // The grid follows the font; this is where its size is worth knowing.
-                    subtitle: info ? `现在 ${info.cols} 列 × ${info.rows} 行` : undefined,
-                    onPress: () => setTerminalFontSize(TERMINAL_FONT_DEFAULT),
-                  },
-                ],
-              },
-              ...(info ? [{ title: "预览网页", icon: { sf: "globe", md: "language" } as const, section: "open", onPress: () => router.push({ pathname: "/ports", params: { cwd: info.cwd } }) }] : []),
-              {
-                title: "项目文件",
-                icon: { sf: "folder", md: "folder_open" },
-                section: "open",
-                onPress: () => router.push({ pathname: "/files", params: info ? { path: info.cwd } : {} }),
-              },
-              ...(info && !ended ? [{ title: "重新运行", icon: { sf: "arrow.clockwise", md: "refresh" } as const, section: "end", onPress: rerun }] : []),
-              { title: ended ? "删除记录" : "关闭终端", icon: { sf: ended ? "trash" : "xmark.circle", md: ended ? "delete" : "close" }, destructive: true, section: "end", onPress: close },
-            ],
-          },
-        ]}
-      />
+          <Stack.Screen options={screenOptions} />
+      <HeaderActions actions={headerActions} />
       {Platform.OS === "ios" && info ? (
         <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 14, paddingBottom: 6 }}>
           <Pressable
@@ -823,7 +848,7 @@ export function TerminalContent({
               router.push({ pathname: "/files", params: { path: info.cwd } });
             }}
             accessibilityRole="button"
-            accessibilityLabel={`打开目录 ${shortPath(info.cwd)}${branch ? `，分支 ${branch}` : ""}`}
+            accessibilityLabel={branch ? pick({ zh: `打开目录 ${shortPath(info.cwd)}，分支 ${branch}`, en: `Open folder ${shortPath(info.cwd)}, branch ${branch}`, ja: `フォルダ ${shortPath(info.cwd)} を開く、ブランチ ${branch}` }) : pick({ zh: `打开目录 ${shortPath(info.cwd)}`, en: `Open folder ${shortPath(info.cwd)}`, ja: `フォルダ ${shortPath(info.cwd)} を開く` })}
             style={({ pressed }) => ({
               flexDirection: "row",
               alignItems: "center",

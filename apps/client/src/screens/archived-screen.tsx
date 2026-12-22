@@ -6,13 +6,14 @@ import { usePageInsets } from "@/components/adaptive-page";
 import { SessionRow, positionOf } from "@/components/session-row";
 import { EmptyState, LoadingState, unreachable, WaitingForComputer } from "@/components/state-views";
 import { useActions, useClient } from "@/lib/client";
-import { describeActionError } from "@/lib/locale";
+import { describeActionError, useLocale } from "@/lib/locale";
 import { useNow } from "@/lib/use-now";
 import { colors } from "@/theme/colors";
 
 /** Archived sessions: out of the way, one long-press from coming back. */
 export function ArchivedScreen() {
   const insets = usePageInsets();
+  const { pick } = useLocale();
   const sessionsById = useClient((state) => state.sessions);
   const { loadArchived } = useActions();
   const [loaded, setLoaded] = useState(false);
@@ -65,12 +66,12 @@ export function ArchivedScreen() {
       style={{ flex: 1, backgroundColor: colors.background }}
       ListEmptyComponent={
         error ? (
-          <EmptyState icon={{ sf: "exclamationmark.triangle", md: "warning" }} title="读取失败" message={error} />
+          <EmptyState icon={{ sf: "exclamationmark.triangle", md: "warning" }} title={pick({ zh: "读取失败", en: "Couldn't load", ja: "読み込めませんでした" })} message={error} />
         ) : !loaded || nextBefore !== undefined ? (
-          offline ? <WaitingForComputer what="归档的会话" /> : <LoadingState label="正在读取…" />
+          offline ? <WaitingForComputer what={pick({ zh: "归档的会话", en: "archived sessions", ja: "アーカイブ済みのセッション" })} /> : <LoadingState label={pick({ zh: "正在读取…", en: "Loading…", ja: "読み込み中…" })} />
         ) : (
           <View style={{ paddingTop: 40 }}>
-            <EmptyState icon={{ sf: "archivebox", md: "archive" }} title="没有归档的会话" message="长按会话可以归档，归档后不会出现在首页。" />
+            <EmptyState icon={{ sf: "archivebox", md: "archive" }} title={pick({ zh: "没有归档的会话", en: "No archived sessions", ja: "アーカイブ済みのセッションはありません" })} message={pick({ zh: "长按会话可以归档，归档后不会出现在首页。", en: "Long-press a session to archive it. Archived sessions leave the home page.", ja: "セッションを長押しするとアーカイブできます。アーカイブするとホームに表示されなくなります。" })} />
           </View>
         )
       }

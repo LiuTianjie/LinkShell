@@ -1297,6 +1297,27 @@ export class HostStore {
       agent: String(row.agent), update: JSON.parse(String(row.body)) as SessionUpdate };
   }
 
+  /**
+   * Tool calls whose latest status in one session's log is still pending or in progress. Walks
+   * that session's tool events through `event_meta_by_tool` and reads only `$.status` inside
+   * SQLite: no event body reaches JavaScript.
+   */
+  openToolCalls(sessionId: string): string[] {
+    if (this.closed) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT tool FROM (
+           SELECT m.tool AS tool, json_extract(e.body, '$.status') AS status,
+             ROW_NUMBER() OVER (PARTITION BY m.tool ORDER BY m.seq DESC) AS rank
+           FROM event_meta m JOIN events e ON e.session_id = m.session_id AND e.seq = m.seq
+           WHERE m.session_id = ? AND m.tool IS NOT NULL AND m.kind IN ('tool_call', 'tool_call_update')
+             AND json_extract(e.body, '$.status') IS NOT NULL
+         ) WHERE rank = 1 AND status IN ('pending', 'in_progress')`,
+      )
+      .all(sessionId) as { tool: string }[];
+    return rows.map((row) => row.tool);
+  }
+
   /** Every background-task record the session logged, oldest first (each is a whole record: the last per task holds). */
   taskEvents(sessionId: string): SessionEvent[] {
     return this.joined("m.session_id = ? AND m.kind = 'ls_task' ORDER BY m.seq ASC", [sessionId]);

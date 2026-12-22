@@ -7,6 +7,7 @@ import { PressableFeedback } from "./pressable-feedback";
 import { SheetHeader, type SheetHeaderAction } from "./sheet-header";
 import { colors } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
+import { useLocale } from "@/lib/locale";
 
 type Symbol = Pick<IconProps, "sf" | "md">;
 
@@ -76,7 +77,8 @@ export function AcpChoice<T extends string>({ label, value, choices, onChange, d
 }
 
 export function AcpLoading() {
-  return <View accessibilityLabel="正在读取 Agent 配置" accessibilityState={{ busy: true }} style={{ gap: 24 }}>
+  const { pick } = useLocale();
+  return <View accessibilityLabel={pick({ zh: "正在读取 Agent 配置", en: "Loading Agent settings", ja: "Agent の設定を読み込み中" })} accessibilityState={{ busy: true }} style={{ gap: 24 }}>
     <AcpSection><View style={{ flexDirection: "row", gap: 12, alignItems: "center" }}><View style={{ width: 44, height: 44, borderRadius: radius.control, backgroundColor: colors.fill }} /><View style={{ flex: 1, gap: 8 }}><View style={{ width: "42%", height: 14, borderRadius: radius.chip, backgroundColor: colors.fill }} /><View style={{ width: "65%", height: 10, borderRadius: radius.chip, backgroundColor: colors.fill }} /></View><ActivityIndicator size="small" color={colors.secondaryLabel} /></View></AcpSection>
     {[0, 1].map((key) => <AcpSection key={key}><View style={{ width: "32%", height: 12, borderRadius: radius.chip, backgroundColor: colors.fill }} /><View style={{ height: 44, borderRadius: radius.control, backgroundColor: colors.fill }} /></AcpSection>)}
   </View>;

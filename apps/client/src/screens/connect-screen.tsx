@@ -32,7 +32,7 @@ const HOST_COMMAND = "linkshell host --daemon";
 
 export function ConnectScreen() {
   const insets = usePageInsets();
-  const { t, pick } = useLocale();
+  const { t, pick, locale } = useLocale();
   const { url, computer, setUrl, link } = useConnection();
   const status = useConnectionStatus();
   const detail = useClient((state) => state.statusDetail);
@@ -174,7 +174,7 @@ export function ConnectScreen() {
             ? `${t("connection.online")} ${machine?.hostname.replace(/\.local$/, "") ?? ""}`
             : status === "connecting"
               ? t("connection.connecting")
-              : `${t("connection.offline")}${formatConnectionDetail(detail) ? ` · ${formatConnectionDetail(detail)}` : ""}`}
+              : `${t("connection.offline")}${formatConnectionDetail(detail, locale) ? ` · ${formatConnectionDetail(detail, locale)}` : ""}`}
         </Text>
       </View>
 
@@ -349,7 +349,7 @@ export function ConnectScreen() {
                               backgroundColor: isCurrent ? colors.accentSoft : colors.fill,
                             }}
                           >
-                            <Text style={[type.caption2, { color: isCurrent ? colors.accent : colors.secondaryLabel }]}>
+                            <Text numberOfLines={1} style={[type.caption, { color: isCurrent ? colors.accent : colors.secondaryLabel }]}>
                               {badge}
                             </Text>
                           </View>

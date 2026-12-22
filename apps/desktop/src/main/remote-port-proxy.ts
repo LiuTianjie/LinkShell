@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket as NetSocket } from "node:net";
+import { desktopError } from "./errors.js";
 
 export interface RemotePortRequestPayload {
   reqId: string;
@@ -76,10 +77,10 @@ export function normalizePreviewSubPath(raw: unknown): string {
 export function validatePreviewPort(raw: unknown, forbiddenPort?: number): number {
   const port = typeof raw === "number" ? raw : Number(raw);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-    throw new Error("无效的预览端口号");
+    throw desktopError("invalidPreviewPort", "无效的预览端口号");
   }
   if (forbiddenPort && port === forbiddenPort) {
-    throw new Error("不允许打开工作台内部服务端口");
+    throw desktopError("previewPortReserved", "不允许打开工作台内部服务端口");
   }
   return port;
 }
@@ -173,7 +174,7 @@ export class RemotePortProxyManager {
   async ensureProxy(computerKey: string, remotePort: number): Promise<number> {
     const normalizedComputer = computerKey.trim();
     if (!normalizedComputer || normalizedComputer === "desktop:local") {
-      throw new Error("本地计算机端口无需启动远程代理");
+      throw desktopError("previewPortLocal", "本地计算机端口无需启动远程代理");
     }
     const validPort = validatePreviewPort(remotePort);
     const key = `${normalizedComputer}\n${validPort}`;
@@ -395,7 +396,7 @@ export class RemotePortProxyManager {
         const addr = server.address() as AddressInfo | null;
         if (!addr || typeof addr.port !== "number") {
           server.close();
-          reject(new Error("无法绑定本地回环预览端口"));
+          reject(desktopError("previewBindFailed", "无法绑定本地回环预览端口"));
           return;
         }
         entry = {

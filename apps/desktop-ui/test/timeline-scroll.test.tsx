@@ -101,6 +101,8 @@ function attachLayoutSimulator(
   track: HTMLDivElement,
   heightForElement: (el: HTMLElement) => number,
   clientHeight = 800,
+  /** A margin below every row: part of the distance to the next row, never of `offsetHeight`. */
+  rowMargin = 0,
 ) {
   const GAP = 8;
   let scrollTop = 0;
@@ -122,6 +124,7 @@ function attachLayoutSimulator(
       if (visibleCount > 0) y += GAP;
       rects.set(el, { top: y, height: h });
       y += h;
+      if (el.dataset.entryKey) y += rowMargin;
       visibleCount += 1;
     }
     return { rects, scrollHeight: Math.max(clientHeight, y) };
@@ -329,6 +332,71 @@ describe("TimelineView scrollback & virtualization stability", () => {
     expect(visitedTopIndices[visitedTopIndices.length - 1]!).toBeLessThan(visitedTopIndices[0]! - 8);
     sim.disconnect();
   });
+
+  it("settles when rows have margins: the window's last row is not measured two ways in turn (React #185)", async () => {
+    const sessionId = "codex:s-virt-margins";
+    const items = makeConversationItems(120);
+    const { session, connection } = createHarness(sessionId, makeView(sessionId, items));
+    const errors: unknown[] = [];
+    const onError = (event: ErrorEvent) => errors.push(event.error ?? event.message);
+    window.addEventListener("error", onError);
+    const consoleError = vi.spyOn(console, "error").mockImplementation((...args) => {
+      errors.push(args[0]);
+    });
+
+    await act(async () => {
+      root.render(<TimelineView connection={connection} session={session} />);
+    });
+    const scroller = container.querySelector<HTMLDivElement>(".ls-timeline-scroller")!;
+    const track = container.querySelector<HTMLDivElement>(".ls-timeline-track")!;
+    // Short rows with a margin that is a large share of their height, as folded tool rows have.
+    const sim = attachLayoutSimulator(scroller, track, () => 30, 800, 14);
+
+    try {
+      await act(async () => {
+        fireResizeOn(scroller);
+      });
+      await act(async () => {
+        await flushAsync();
+      });
+      await act(async () => {
+        scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+      });
+
+      for (let step = 0; step < 60; step++) {
+        await act(async () => {
+          scroller.scrollTop = Math.max(0, scroller.scrollTop - (step % 3 === 2 ? -90 : 170));
+          scroller.dispatchEvent(new Event("scroll"));
+        });
+        await act(async () => {
+          fireResizeOn(track);
+        });
+        await act(async () => {
+          await flushAsync();
+        });
+        expect(container.querySelector(".ls-timeline-track")).not.toBeNull();
+        expect(sim.getVisibleEntryIds().length).toBeGreaterThan(0);
+      }
+
+      // Left alone, the list is still: no pass measures a row to a height it did not have before.
+      const before = track.innerHTML;
+      for (let pass = 0; pass < 6; pass++) {
+        await act(async () => {
+          fireResizeOn(track);
+        });
+        await act(async () => {
+          await flushAsync();
+        });
+      }
+      expect(track.innerHTML).toBe(before);
+      expect(errors.filter((error) => /Maximum update depth|#185/.test(String(error)))).toEqual([]);
+    } finally {
+      consoleError.mockRestore();
+      window.removeEventListener("error", onError);
+      sim.disconnect();
+    }
+    // Sixty scroll steps through the layout simulator: seconds on a busy machine.
+  }, 20_000);
 
   it("stays detached through a small scroll reversal and resumes only at the actual end", async () => {
     const sessionId = "codex:s-gentle-up";

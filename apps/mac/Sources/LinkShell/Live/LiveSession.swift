@@ -188,7 +188,8 @@ final class LiveSession {
       self.perceptionTap?.requestFreshFrame(delayMs: 90)
     }
     overlayWindow.open()
-    overlayWindow.setStatus(text: "Dive · 连接中", colorToken: "accent", pulsing: false)
+    let opening = Self.statusBadge(state: "connecting", activity: "idle", mode: "copilot", privacyReason: nil)
+    overlayWindow.setStatus(text: opening.text, colorToken: opening.color, pulsing: false, mood: opening.mood)
     attachNativeSender(nativeSender)
     attachWebRTCSession(webRTCSession)
     tap.start(capturer: matchingActiveCapturer())
@@ -710,8 +711,8 @@ final class LiveSession {
       let activity = (command["activity"] as? String) ?? "idle"
       let mode = (command["mode"] as? String) ?? "copilot"
       let privacyReason = command["privacyReason"] as? String
-      let (text, color, pulsing) = Self.statusBadge(state: state, activity: activity, mode: mode, privacyReason: privacyReason)
-      overlayWindow.setStatus(text: text, colorToken: color, pulsing: pulsing)
+      let badge = Self.statusBadge(state: state, activity: activity, mode: mode, privacyReason: privacyReason)
+      overlayWindow.setStatus(text: badge.text, colorToken: badge.color, pulsing: badge.pulsing, mood: badge.mood)
 
     case "live.speech":
       // Reserved hook for local visual indicator when AI is speaking.
@@ -1300,36 +1301,42 @@ final class LiveSession {
     link.emit(["t": "live.error", "v": id, "code": code, "message": message])
   }
 
-  private static func statusBadge(
+  /// The badge drawn on the shared screen. The words follow the system language (terms from the
+  /// workspace's `live-copy.ts`); the orb's face follows `mood`, never the words.
+  static func statusBadge(
     state: String,
     activity: String,
     mode _: String,
-    privacyReason: String?
-  ) -> (text: String?, color: String, pulsing: Bool) {
+    privacyReason: String?,
+    language: NativeLanguage = .preferred()
+  ) -> (text: String?, color: String, pulsing: Bool, mood: DiveStatusMood) {
+    func badge(_ zh: String, _ en: String, _ ja: String) -> String { "Dive · " + language.pick(zh: zh, en: en, ja: ja) }
     switch state {
     case "idle":
-      return (nil, "accent", false)
+      return (nil, "accent", false, .neutral)
     case "connecting":
-      return ("Dive · 连接中", "accent", true)
+      return (badge("连接中", "Connecting", "接続中"), "accent", true, .connecting)
     case "awaiting_confirm":
-      return ("Dive · 待确认", "warn", true)
+      return (badge("待确认", "Confirm", "確認待ち"), "warn", true, .neutral)
     case "paused_privacy":
-      return (privacyReason == "password_app" ? "Dive · 隐私暂停" : "Dive · 已暂停", "warn", false)
+      return (privacyReason == "password_app"
+        ? badge("隐私暂停", "Privacy paused", "プライバシー一時停止")
+        : badge("已暂停", "Paused", "一時停止中"), "warn", false, .resting)
     case "human_override":
-      return ("Dive · 已接管", "warn", false)
+      return (badge("已接管", "Override", "手動操作中"), "warn", false, .neutral)
     case "emergency_stop":
-      return ("Dive · 已急停", "danger", false)
+      return (badge("已急停", "Stopped", "緊急停止"), "danger", false, .alert)
     case "error":
-      return ("Dive · 异常", "danger", false)
+      return (badge("异常", "Error", "エラー"), "danger", false, .alert)
     case "active", "tutor":
       switch activity {
-      case "speaking": return ("Dive · 说话中", "ok", true)
-      case "thinking": return ("Dive · 思考中", "accent", true)
-      case "acting":   return ("Dive · 执行中", "ok", true)
-      default:         return ("Dive · 聆听中", "accent", false)
+      case "speaking": return (badge("说话中", "Speaking", "発話中"), "ok", true, .speaking)
+      case "thinking": return (badge("思考中", "Thinking", "思考中"), "accent", true, .thinking)
+      case "acting":   return (badge("执行中", "Acting", "実行中"), "ok", true, .acting)
+      default:         return (badge("聆听中", "Listening", "聴取中"), "accent", false, .neutral)
       }
     default:
-      return ("Dive · 运行中", "accent", false)
+      return (badge("运行中", "Running", "稼働中"), "accent", false, .neutral)
     }
   }
 

@@ -120,6 +120,18 @@ export interface DriverHost {
   nativeRecordsChanged?(agent: string, nativeIds: string[]): void;
   /** The background tasks the host has on record for the session (from `ls_task` updates), to reconcile with what the agent says now. */
   tasks(agent: string, nativeId: string): BackgroundTask[];
+  /**
+   * The tool calls the session's log still has open (latest status `pending` or `in_progress`),
+   * sub-agents' calls included. A driver that re-reads its agent's own records on attach uses it
+   * to close what finished while nobody was following; it must close only what can't be running.
+   */
+  openToolCalls?(agent: string, nativeId: string): string[];
+  /**
+   * Whether the session's log already has history item `itemId` (as `update` and the hub's import
+   * record it). Live updates are not checked against it: a driver that reports history again
+   * outside `attach` (after a reconnect) asks first.
+   */
+  itemLogged?(agent: string, nativeId: string, itemId: string): boolean;
   /** The terminal currently driving a handoff session, if any. */
   desktop(agent: string, nativeId: string): DesktopController | undefined;
   /** Persisted `driver` currently stored on the session summary, if any. */

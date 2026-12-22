@@ -459,7 +459,7 @@ function OutlinePopoverBody({
 
       <div className="ls-outline-list">
         {entries.length === 0 ? (
-          <div style={{ padding: 14, fontSize: 12, color: "var(--ls-fg-3)", textAlign: "center" }}>
+          <div className="ls-outline-empty">
             —
           </div>
         ) : (
@@ -488,15 +488,7 @@ function OutlinePopoverBody({
                     ? t("desktop.timeline.outlineApprovals")
                     : t("desktop.timeline.outlineQuestions")}
               </Badge>
-              <span
-                style={{
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {entry.label}
-              </span>
+              <span className="ls-outline-item__label">{entry.label}</span>
             </button>
           ))
         )}

@@ -5,6 +5,7 @@ import { Pressable, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { duration } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
+import { useLocale } from "@/lib/locale";
 import { DiffStat } from "@/components/diff-stat";
 import { colors } from "@/theme/colors";
 import { type } from "@/theme/type";
@@ -16,9 +17,10 @@ import { GLYPH } from "./tool-call";
  * tap away, and open in place as ordinary rows.
  */
 export const StepsSummary = memo(function StepsSummary({ steps, open, onToggle }: { steps: Step[]; open: boolean; onToggle: () => void }) {
+  const { locale } = useLocale();
   const t = tallySteps(steps);
-  const label = describeSteps(t);
-  const failures = describeFailures(t);
+  const label = describeSteps(t, locale);
+  const failures = describeFailures(t, locale);
   const first = steps[0]!;
   const last = steps[steps.length - 1]!;
   const end = last.endedTs ?? last.ts;
@@ -74,7 +76,8 @@ export const TurnWorkSummary = memo(function TurnWorkSummary({
   open: boolean;
   onToggle: () => void;
 }) {
-  const { label, tally, agentFailureNote } = describeTurnWork(steps, durationMs);
+  const { locale } = useLocale();
+  const { label, tally, agentFailureNote } = describeTurnWork(steps, durationMs, locale);
   return (
     <Pressable
       onPress={() => {

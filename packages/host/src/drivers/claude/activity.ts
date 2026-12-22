@@ -1,9 +1,8 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { SessionUpdate, ToolDetail, WorkflowAgentState, WorkflowPhase, WorkflowState } from "@linkshell/wire";
-import { nestUnder } from "../nesting.js";
-import { transcriptLine, TranscriptTail, type TranscriptLineResult } from "./transcript.js";
-import { ClaudeChildIndex, ownedFile, readClaudeTeam, type ClaudeChild } from "./children.js";
+import { lostSpawnDetail, nestChildUpdate, transcriptLine, TranscriptTail, type TranscriptLineResult } from "./transcript.js";
+import { ClaudeChildIndex, forkOwnLines, isClaudeFork, ownedFile, readClaudeTeam, type ClaudeChild } from "./children.js";
 
 /** How long a worker of a finished run may stay silent before it counts as stopped. */
 const STOPPED_QUIET_MS = 2 * 60_000;
@@ -38,7 +37,8 @@ interface Worker {
   published?: string;
 }
 
-interface ChildReader { tail: TranscriptTail; revision: number }
+/** `agents`: the background agents this sub-agent started and hasn't heard back from. */
+interface ChildReader { tail: TranscriptTail; revision: number; parent: string; agents: Set<string> }
 interface Teammate extends ClaudeChild { state: WorkflowAgentState; lastTs?: number; published?: string }
 
 interface Workflow {
@@ -72,6 +72,8 @@ export class ClaudeActivity {
   private readonly childIndex = new ClaudeChildIndex();
   private readonly teammates = new Map<string, Teammate>();
   private readonly seen = new Set<string>();
+  /** Each sub-agent's own transcript, by the call that spawned it. */
+  private readonly childFiles = new Map<string, string>();
   private observer?: TranscriptTail;
   private timer?: ReturnType<typeof setInterval>;
 
@@ -171,6 +173,33 @@ export class ClaudeActivity {
       : [...run.workers.values()].some((worker) => worker.agentId && this.workerCall(run, worker) === call && active(worker.state)));
   }
 
+  /** Background agents that sub-agents started and haven't heard back from, with the sub-agent's call. */
+  openNestedAgents(): { call: string; parent: string }[] {
+    return [...this.children.values()].flatMap((reader) => [...reader.agents].map((call) => ({ call, parent: reader.parent })));
+  }
+
+  /** Stops following a sub-agent's background agent; its card's detail, ended as `unknown`. */
+  dropNestedAgent(call: string): Extract<ToolDetail, { type: "subagent" }> | undefined {
+    for (const reader of this.children.values()) {
+      if (!reader.agents.has(call)) continue;
+      const detail = lostSpawnDetail(reader.agents, call);
+      reader.agents.delete(call);
+      return detail;
+    }
+    return undefined;
+  }
+
+  /** A teammate or a workflow: their lifecycle is this follower's to report. */
+  follows(call: string): boolean {
+    return this.teammates.has(call) || this.workflows.has(call);
+  }
+
+  /** When the sub-agent under `call` last wrote its transcript (ms), if it has one. */
+  lastWritten(call: string): number | undefined {
+    const path = this.childFiles.get(call);
+    try { return path ? statSync(path).mtimeMs : undefined; } catch { return undefined; }
+  }
+
   hasRunningTeammates(): boolean {
     return [...this.teammates.values()].some((agent) => active(agent.state));
   }
@@ -198,13 +227,15 @@ export class ClaudeActivity {
       const linked = this.childIndex.children.get(file.slice(6, -6));
       const parent = linked?.call ?? string(meta?.toolUseId);
       if (!parent) continue;
+      const fork = isClaudeFork(meta, linked);
+      this.childFiles.set(parent, path);
       let teammate = this.teammates.get(parent);
       if (!teammate && linked?.teammate) {
         teammate = { ...linked, state: "running", lastTs: linked.ts };
         this.teammates.set(parent, teammate);
       }
       const agent = teammate;
-      this.child(path, parent, () => this.options.desktop(), agent ? (line, parsed) => {
+      this.child(path, parent, () => this.options.desktop(), fork, agent ? (line, parsed) => {
         if (!parsed.updates.length) return;
         agent.model ??= string(object(line.message)?.model);
         agent.lastTs = parsed.ts ?? agent.lastTs;
@@ -212,7 +243,8 @@ export class ClaudeActivity {
         // Only the transcript's turn outcome proves completion, never message prose.
         agent.state = "running";
         for (const update of parsed.updates) {
-          if (update.sessionUpdate !== "ls_turn" || update.state !== "ended") continue;
+          // (A turn naming a parent is one of the teammate's own background agents, not the teammate.)
+          if (update.sessionUpdate !== "ls_turn" || update.state !== "ended" || update.parentToolCallId) continue;
           agent.state = update.stopReason === "cancelled" ? "stopped" : update.stopReason === "end_turn" ? "completed" : "failed";
         }
         if (line.isApiErrorMessage === true) agent.state = "failed";
@@ -256,13 +288,16 @@ export class ClaudeActivity {
     agent.published = snapshot;
   }
 
-  private child(path: string, parent: string, enabled: () => boolean, metadata?: (line: Json, parsed: TranscriptLineResult) => void): ChildReader {
+  private child(path: string, parent: string, enabled: () => boolean, fork: boolean, metadata?: (line: Json, parsed: TranscriptLineResult) => void): ChildReader {
     let reader = this.children.get(path);
     if (!reader) {
       const hidden = new Set<string>();
       const seen = new Set<string>();
+      const agents = new Set<string>();
+      const own = fork ? forkOwnLines(parent) : undefined;
       const tail = new TranscriptTail({ locate: () => path, offset: 0, onLine: (raw) => {
-        const parsed = transcriptLine(raw, { sidechain: true, hidden, seen });
+        if (own && !own(raw)) return;
+        const parsed = transcriptLine(raw, { sidechain: true, hidden, seen, agents });
         const line = metadata ? json(raw) : undefined;
         if (line) metadata?.(line, parsed);
         // Lifecycle still follows disk while ACP owns the conversation, but
@@ -270,11 +305,11 @@ export class ClaudeActivity {
         if (!enabled()) return;
         if (parsed.updates.length) reader!.revision += 1;
         for (const update of parsed.updates) {
-          const nested = "parentToolCallId" in update && update.parentToolCallId ? update : nestUnder(update, parent);
+          const nested = nestChildUpdate(update, parent);
           if (nested) this.options.onUpdate(nested, parsed.ts);
         }
       } });
-      reader = { tail, revision: 0 };
+      reader = { tail, revision: 0, parent, agents };
       this.children.set(path, reader);
     }
     return reader;
@@ -323,7 +358,7 @@ export class ClaudeActivity {
       const childPath = runDir ? join(runDir, `agent-${worker.agentId}.jsonl`) : undefined;
       let revision = 0;
       if (childPath && ownedFile(sessionDir, childPath)) {
-        const child = this.child(childPath, call, () => true, (line) => {
+        const child = this.child(childPath, call, () => true, false, (line) => {
           worker.hasTranscript = true;
           const message = object(line.message);
           worker.startedAt ??= timestamp(line.timestamp);

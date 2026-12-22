@@ -14,7 +14,8 @@ import { useActions, useClient, useConnection, useConnectionRecovering, useConne
 import { listComputers, retryComputerDiscovery, useComputerDiscovery, useComputers } from "@/lib/computers";
 import { haptics } from "@/lib/haptics";
 import { baseName, shortPath } from "@/lib/format";
-import { describeActionError } from "@/lib/locale";
+import { describeActionError, useLocale } from "@/lib/locale";
+import { currentLocale, pickLocaleText, type Locale } from "@/lib/locale-text";
 import { useNow } from "@/lib/use-now";
 import { colors } from "@/theme/colors";
 import { type, radius } from "@/theme/type";
@@ -32,19 +33,21 @@ export interface WorktreeEntryPresentation {
 export function worktreeEntryPresentation(
   entry: WorktreeEntry,
   triStateSupported = true,
+  locale: Locale = currentLocale(),
 ): WorktreeEntryPresentation {
   if (entry.state === "unknown") {
+    const reason = entry.stateReason;
     return {
       state: "unknown",
-      label: entry.stateReason
-        ? `Git 状态未知（已保护）· ${entry.stateReason}`
-        : "Git 状态未知（已保护）",
+      label: reason
+        ? pickLocaleText(locale, { zh: `Git 状态未知（已保护）· ${reason}`, en: `Git status unknown (kept) · ${reason}`, ja: `Git 状態不明（保護中）· ${reason}` })
+        : pickLocaleText(locale, { zh: "Git 状态未知（已保护）", en: "Git status unknown (kept)", ja: "Git 状態不明（保護中）" }),
       warning: true,
     };
   }
   const parts = [
-    entry.dirty ? "有未提交改动" : null,
-    entry.ahead ? `领先 ${entry.ahead} 个提交` : null,
+    entry.dirty ? pickLocaleText(locale, { zh: "有未提交改动", en: "Uncommitted changes", ja: "未コミットの変更あり" }) : null,
+    entry.ahead ? pickLocaleText(locale, { zh: `领先 ${entry.ahead} 个提交`, en: entry.ahead === 1 ? "1 commit ahead" : `${entry.ahead} commits ahead`, ja: `${entry.ahead} コミット先行` }) : null,
   ].filter(Boolean);
   if (entry.state === "dirty" || (!entry.state && (entry.dirty || entry.ahead > 0))) {
     return {
@@ -55,7 +58,7 @@ export function worktreeEntryPresentation(
   }
   return {
     state: "clean",
-    label: parts.length ? parts.join(" · ") : triStateSupported ? "工作区干净" : "",
+    label: parts.length ? parts.join(" · ") : triStateSupported ? pickLocaleText(locale, { zh: "工作区干净", en: "Clean", ja: "変更なし" }) : "",
     warning: false,
   };
 }
@@ -66,6 +69,7 @@ export function worktreeEntryPresentation(
  */
 function UnusedWorktrees({ source, sessionCount }: { source: string; sessionCount: number }) {
   const stacked = useContentWidth() < 480;
+  const { locale, pick } = useLocale();
   const { listWorktrees, removeWorktree } = useActions();
   const online = useClient((state) => state.status === "online");
   const triStateSupported = useClient((state) => hasHostFeature(state.machine, "worktreeTriState"));
@@ -93,23 +97,23 @@ function UnusedWorktrees({ source, sessionCount }: { source: string; sessionCoun
         const code = errorCode(reason);
         if (code === "worktree_unknown") {
           Alert.alert(
-            "无法确认 Git 状态",
-            `${entry.stateReason ? `${entry.stateReason}\n` : ""}为防止丢失未提交修改，已保留这个 worktree。确认里面没有需要保留的改动后，可以强制删除。`,
+            pick({ zh: "无法确认 Git 状态", en: "Couldn't check Git status", ja: "Git 状態を確認できません" }),
+            `${entry.stateReason ? `${entry.stateReason}\n` : ""}${pick({ zh: "为防止丢失未提交修改，已保留这个 worktree。确认里面没有需要保留的改动后，可以强制删除。", en: "This worktree was kept so uncommitted changes aren't lost. Once you're sure nothing in it needs keeping, you can force delete it.", ja: "未コミットの変更を失わないよう、この worktree は残してあります。残す必要のある変更がないことを確認したら、強制削除できます。" })}`,
             [
-              { text: "取消", style: "cancel" },
-              { text: "强制删除", style: "destructive", onPress: () => run(entry, true) },
+              { text: pick({ zh: "取消", en: "Cancel", ja: "キャンセル" }), style: "cancel" },
+              { text: pick({ zh: "强制删除", en: "Force Delete", ja: "強制削除" }), style: "destructive", onPress: () => run(entry, true) },
             ],
           );
         } else if (code === "dirty") {
-          Alert.alert("里面还有没保存到别处的工作", "未提交的改动或没合并的提交会一起丢掉，无法恢复。", [
-            { text: "取消", style: "cancel" },
-            { text: "仍然删除", style: "destructive", onPress: () => run(entry, true) },
+          Alert.alert(pick({ zh: "里面还有没保存到别处的工作", en: "It has work not saved anywhere else", ja: "ほかに保存されていない作業があります" }), pick({ zh: "未提交的改动或没合并的提交会一起丢掉，无法恢复。", en: "Uncommitted changes and unmerged commits will be lost for good.", ja: "未コミットの変更や未マージのコミットも失われ、元に戻せません。" }), [
+            { text: pick({ zh: "取消", en: "Cancel", ja: "キャンセル" }), style: "cancel" },
+            { text: pick({ zh: "仍然删除", en: "Delete Anyway", ja: "削除する" }), style: "destructive", onPress: () => run(entry, true) },
           ]);
         } else if (code === "busy") {
-          Alert.alert("还有会话在用这个 worktree", "先删除那些会话，再删除它。");
+          Alert.alert(pick({ zh: "还有会话在用这个 worktree", en: "Sessions still use this worktree", ja: "この worktree を使うセッションがあります" }), pick({ zh: "先删除那些会话，再删除它。", en: "Delete those sessions first, then delete it.", ja: "先にそれらのセッションを削除してください。" }));
         } else {
           haptics.error();
-          Alert.alert("没能删除", describeActionError(reason));
+          Alert.alert(pick({ zh: "没能删除", en: "Couldn't delete", ja: "削除できませんでした" }), describeActionError(reason));
         }
       })
       .finally(() => {
@@ -121,27 +125,27 @@ function UnusedWorktrees({ source, sessionCount }: { source: string; sessionCoun
     const shortBranch = entry.branch.replace(/^linkshell\//, "");
     if (entry.state === "unknown") {
       Alert.alert(
-        `无法确认 worktree「${shortBranch}」的 Git 状态`,
-        `${entry.stateReason ? `${entry.stateReason}\n` : ""}可能包含未提交的改动。普通删除不会自动强制清理，确认后再继续。`,
+        pick({ zh: `无法确认 worktree「${shortBranch}」的 Git 状态`, en: `Couldn't check Git status of worktree "${shortBranch}"`, ja: `worktree「${shortBranch}」の Git 状態を確認できません` }),
+        `${entry.stateReason ? `${entry.stateReason}\n` : ""}${pick({ zh: "可能包含未提交的改动。普通删除不会自动强制清理，确认后再继续。", en: "It may contain uncommitted changes. A normal delete won't force a cleanup; continue only if you're sure.", ja: "未コミットの変更が含まれている可能性があります。通常の削除では強制クリーンアップは行いません。確認のうえ続行してください。" })}`,
         [
-          { text: "取消", style: "cancel" },
-          { text: "尝试删除", style: "destructive", onPress: () => run(entry, false) },
+          { text: pick({ zh: "取消", en: "Cancel", ja: "キャンセル" }), style: "cancel" },
+          { text: pick({ zh: "尝试删除", en: "Try Delete", ja: "削除を試す" }), style: "destructive", onPress: () => run(entry, false) },
         ],
       );
       return;
     }
-    Alert.alert(`删除 worktree「${shortBranch}」？`, "它的目录和分支会一起删除。", [
-      { text: "取消", style: "cancel" },
-      { text: "删除", style: "destructive", onPress: () => run(entry, false) },
+    Alert.alert(pick({ zh: `删除 worktree「${shortBranch}」？`, en: `Delete worktree "${shortBranch}"?`, ja: `worktree「${shortBranch}」を削除しますか？` }), pick({ zh: "它的目录和分支会一起删除。", en: "Its folder and branch will be deleted too.", ja: "フォルダとブランチも削除されます。" }), [
+      { text: pick({ zh: "取消", en: "Cancel", ja: "キャンセル" }), style: "cancel" },
+      { text: pick({ zh: "删除", en: "Delete", ja: "削除" }), style: "destructive", onPress: () => run(entry, false) },
     ]);
   };
 
   return (
     <View style={{ gap: 6, marginTop: 4 }}>
-      <Text style={[type.footnote, { color: colors.tertiaryLabel, paddingHorizontal: 4 }]}>未使用的 worktree</Text>
+      <Text style={[type.footnote, { color: colors.tertiaryLabel, paddingHorizontal: 4 }]}>{pick({ zh: "未使用的 worktree", en: "Unused worktrees", ja: "未使用の worktree" })}</Text>
       <View style={{ backgroundColor: colors.card, borderRadius: radius.card, borderCurve: "continuous", paddingLeft: 14 }}>
         {worktrees.map((entry, index) => {
-          const presentation = worktreeEntryPresentation(entry, triStateSupported);
+          const presentation = worktreeEntryPresentation(entry, triStateSupported, locale);
           return (
             <View
               key={entry.path}
@@ -164,11 +168,11 @@ function UnusedWorktrees({ source, sessionCount }: { source: string; sessionCoun
               <Pressable
                 onPress={() => remove(entry)}
                 accessibilityRole="button"
-                accessibilityLabel={`删除 worktree ${entry.branch}`}
+                accessibilityLabel={pick({ zh: `删除 worktree ${entry.branch}`, en: `Delete worktree ${entry.branch}`, ja: `worktree ${entry.branch} を削除` })}
                 hitSlop={8}
                 style={({ pressed }) => ({ alignSelf: stacked ? "flex-end" : undefined, paddingHorizontal: 8, paddingVertical: 8, opacity: pressed ? 0.6 : 1 })}
               >
-                <Text style={[type.subhead, { color: colors.danger }]}>删除</Text>
+                <Text style={[type.subhead, { color: colors.danger }]}>{pick({ zh: "删除", en: "Delete", ja: "削除" })}</Text>
               </Pressable>
             </View>
           );
@@ -183,6 +187,7 @@ export function ProjectDetailScreen() {
   const wide = contentWidth >= 768;
   const entryWidth = wide ? (contentWidth - 48) / 2 : "100%";
   const tabInset = useFloatingTabInset();
+  const { t, pick } = useLocale();
   const { cwd, computerKey, generated: generatedParam } = useLocalSearchParams<{ cwd: string; computerKey?: string; generated?: string }>();
   const focused = useIsFocused();
   const discovery = useComputerDiscovery();
@@ -231,13 +236,13 @@ export function ProjectDetailScreen() {
     [sessionsById, terminals, cwd, generated],
   );
 
-  if (!hasTarget) return <><Stack.Screen options={{ title: "项目" }} />{
-    discovery === "loading" || (discovery === "failed" && recovering) ? <LoadingState label="正在恢复电脑列表…" />
-      : discovery === "failed" || discovery === "refused" ? <EmptyState icon={{ sf: "wifi.exclamationmark", md: "wifi_off" }} title="暂时无法读取电脑列表" action={{ title: "重新连接", onPress: retryComputerDiscovery }} />
-        : <EmptyState icon={{ sf: "laptopcomputer", md: "computer" }} title="这台电脑已不在列表中" message="连接电脑后，可重新打开它的项目。" action={{ title: "查看电脑", onPress: () => router.push("/computers") }} />
+  if (!hasTarget) return <><Stack.Screen options={{ title: t("nav.projects") }} />{
+    discovery === "loading" || (discovery === "failed" && recovering) ? <LoadingState label={t("welcome.restoringComputers")} />
+      : discovery === "failed" || discovery === "refused" ? <EmptyState icon={{ sf: "wifi.exclamationmark", md: "wifi_off" }} title={t("welcome.cannotLoadComputers")} action={{ title: t("connection.reconnect"), onPress: retryComputerDiscovery }} />
+        : <EmptyState icon={{ sf: "laptopcomputer", md: "computer" }} title={pick({ zh: "这台电脑已不在列表中", en: "This computer is no longer listed", ja: "このコンピュータは一覧にありません" })} message={pick({ zh: "连接电脑后，可重新打开它的项目。", en: "Connect to the computer to open its projects again.", ja: "コンピュータに接続すると、プロジェクトを再び開けます。" })} action={{ title: pick({ zh: "查看电脑", en: "Computers", ja: "コンピュータ" }), onPress: () => router.push("/computers") }} />
   }</>;
-  if (matchingComputer && status === "locked") return <><Stack.Screen options={{ title: "项目" }} /><EmptyState icon={{ sf: "lock", md: "lock" }} title="这台电脑需要访问密码" action={{ title: "输入访问密码", onPress: () => router.push("/unlock") }} /></>;
-  if (!matchingComputer || !loaded) return <><Stack.Screen options={{ title: "项目" }} />{matchingComputer && sessionsError && displayStatus !== "connecting" ? <EmptyState icon={{ sf: "exclamationmark.circle", md: "error" }} title="未能读取项目" message={sessionsError} action={{ title: "重试", onPress: () => void refresh() }} /> : matchingComputer && unreachable(displayStatus) ? <WaitingForComputer what="这个项目的会话" /> : <LoadingState label="正在读取项目…" />}</>;
+  if (matchingComputer && status === "locked") return <><Stack.Screen options={{ title: t("nav.projects") }} /><EmptyState icon={{ sf: "lock", md: "lock" }} title={pick({ zh: "这台电脑需要访问密码", en: "This computer needs its access password", ja: "このコンピュータにはパスワードが必要です" })} action={{ title: pick({ zh: "输入访问密码", en: "Enter Password", ja: "パスワードを入力" }), onPress: () => router.push("/unlock") }} /></>;
+  if (!matchingComputer || !loaded) return <><Stack.Screen options={{ title: t("nav.projects") }} />{matchingComputer && sessionsError && displayStatus !== "connecting" ? <EmptyState icon={{ sf: "exclamationmark.circle", md: "error" }} title={pick({ zh: "未能读取项目", en: "Couldn't load projects", ja: "プロジェクトを読み込めませんでした" })} message={sessionsError} action={{ title: t("common.retry"), onPress: () => void refresh() }} /> : matchingComputer && unreachable(displayStatus) ? <WaitingForComputer what={pick({ zh: "这个项目的会话", en: "this project's sessions", ja: "このプロジェクトのセッション" })} /> : <LoadingState label={pick({ zh: "正在读取项目…", en: "Loading projects…", ja: "プロジェクトを読み込み中…" })} />}</>;
 
   return (
     <>
@@ -248,7 +253,7 @@ export function ProjectDetailScreen() {
             kind: "button",
             key: "new",
             icon: { sf: "plus", md: "add" },
-            label: "在这个项目里新建会话",
+            label: pick({ zh: "在这个项目里新建会话", en: "New session in this project", ja: "このプロジェクトで新規セッション" }),
             onPress: () => router.push({ pathname: "/new", params: generated ? {} : { cwd } }),
           },
         ]}
@@ -260,7 +265,7 @@ export function ProjectDetailScreen() {
       >
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
           <Text selectable numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: colors.secondaryLabel }]}>
-            {generated ? "Codex 自动创建的会话目录，按最近活动汇总" : shortPath(cwd ?? "")}
+            {generated ? pick({ zh: "Codex 自动创建的会话目录，按最近活动汇总", en: "Folders Codex created for chats, by recent activity", ja: "Codex が自動作成したセッションフォルダ（最近の活動順）" }) : shortPath(cwd ?? "")}
           </Text>
           {branch ? (
             <View style={{ flexShrink: 1, maxWidth: "100%" }}>
@@ -271,8 +276,8 @@ export function ProjectDetailScreen() {
         {entries.length === 0 ? (
           <EmptyState
             icon={{ sf: "bubble.left.and.bubble.right", md: "forum" }}
-            title="这个项目还没有会话"
-            action={{ title: "新建会话", onPress: () => router.push({ pathname: "/new", params: generated ? {} : { cwd } }) }}
+            title={pick({ zh: "这个项目还没有会话", en: "No sessions in this project yet", ja: "このプロジェクトにはまだセッションがありません" })}
+            action={{ title: pick({ zh: "新建会话", en: "New Session", ja: "新規セッション" }), onPress: () => router.push({ pathname: "/new", params: generated ? {} : { cwd } }) }}
           />
         ) : (
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: wide ? 16 : 0 }}>
@@ -292,8 +297,8 @@ export function ProjectDetailScreen() {
         )}
         {nextBefore !== undefined ? <Pressable accessibilityRole="button" disabled={loadingMore || offline} onPress={() => {
           setLoadingMore(true);
-          void loadMoreSessions().catch((error: unknown) => Alert.alert("加载失败", describeActionError(error))).finally(() => setLoadingMore(false));
-        }} style={{ paddingVertical: 14, alignItems: "center", opacity: loadingMore || offline ? 0.5 : 1 }}><Text style={[type.subhead, { color: colors.accent }]}>{loadingMore ? "正在加载…" : "加载更早的会话"}</Text></Pressable> : null}
+          void loadMoreSessions().catch((error: unknown) => Alert.alert(pick({ zh: "加载失败", en: "Couldn't load", ja: "読み込みに失敗しました" }), describeActionError(error))).finally(() => setLoadingMore(false));
+        }} style={{ paddingVertical: 14, alignItems: "center", opacity: loadingMore || offline ? 0.5 : 1 }}><Text style={[type.subhead, { color: colors.accent }]}>{loadingMore ? pick({ zh: "正在加载…", en: "Loading…", ja: "読み込み中…" }) : pick({ zh: "加载更早的会话", en: "Load earlier sessions", ja: "以前のセッションを読み込む" })}</Text></Pressable> : null}
         {!generated ? <UnusedWorktrees source={cwd ?? ""} sessionCount={entries.length} /> : null}
       </ScrollView>
     </>

@@ -56,6 +56,8 @@ const nativeColors = {
   accentFill: brand("accentFill"),
   onAccent: "#ffffff",
   accentSoft: brand("accentSoft"),
+  /** The dimmed backdrop behind every modal dialog, sheet and menu; the same in both appearances. */
+  scrim: "rgba(0,0,0,0.45)",
 
   // Status colours are LinkShell's own on every platform, not iOS system
   // orange/green/red: the desktop, web and Watch use the same values, and
@@ -108,6 +110,18 @@ export const palette = {
     quote: "rgba(16,16,28,0.14)",
     tableHeader: "#f1f1f6",
     separator: "rgba(16,16,28,0.10)",
+    danger: brandColors.danger[0],
+    onAccent: "#ffffff",
+    /** The unfilled part of a gauge (the context ring). */
+    track: "rgba(16,16,28,0.12)",
+    /** The segmented control's selected thumb, as the system draws it. */
+    segmentThumb: "#ffffff",
+    /** Floating chrome where there is no liquid glass: the solid surface, the tab bar's frosted wash, their edge and a selection inside. */
+    chrome: "rgba(252,252,255,0.97)",
+    chromeWash: "rgba(252,252,255,0.74)",
+    chromeBorder: "rgba(10,12,40,0.08)",
+    chromeSelected: "rgba(10,12,40,0.06)",
+    syntax: { keyword: "#7c4ddb", string: "#0b7a5a", number: "#b35900", comment: "#9394a0", function: "#3556db", type: "#a0620a", constant: "#b35900", property: "#1e6ea8", tag: "#c2362f", attribute: "#b35900" },
   },
   dark: {
     label: "#f3f3f6",
@@ -122,6 +136,15 @@ export const palette = {
     quote: "rgba(255,255,255,0.18)",
     tableHeader: "#1c1c22",
     separator: "rgba(255,255,255,0.10)",
+    danger: brandColors.danger[1],
+    onAccent: "#ffffff",
+    track: "rgba(255,255,255,0.15)",
+    segmentThumb: "#636366",
+    chrome: "rgba(38,39,46,0.97)",
+    chromeWash: "rgba(36,37,44,0.72)",
+    chromeBorder: "rgba(255,255,255,0.12)",
+    chromeSelected: "rgba(255,255,255,0.10)",
+    syntax: { keyword: "#c6a8ff", string: "#7fddb4", number: "#f2b978", comment: "#70717f", function: "#8fb4ff", type: "#f0c674", constant: "#f2b978", property: "#9fd4ff", tag: "#ff9a9a", attribute: "#f2b978" },
   },
 };
 

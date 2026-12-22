@@ -1,4 +1,5 @@
 import { pathToFileURL } from "node:url";
+import { desktopError } from "./errors.js";
 
 /** The editors `desktop.openPath` names in @linkshell/wire, plus Xcode, which only a Mac has. */
 export const OPEN_PATH_APPS = ["default", "reveal", "cursor", "vscode", "zed", "terminal", "xcode"] as const;
@@ -46,7 +47,7 @@ export function openPathPlan(
     };
   }
   if (platform === "darwin") return { kind: "spawn", file: "/usr/bin/open", args: ["-a", MAC_APPS[app]!, "--", path] };
-  if (app === "xcode") throw new Error("Xcode 只在 macOS 上可用");
+  if (app === "xcode") throw desktopError("xcodeMacOnly", "Xcode 只在 macOS 上可用");
   // Editors register a URL handler on Windows and Linux; their command-line launchers are .cmd
   // scripts on Windows, which Node can only run through a shell.
   // `platform`'s path rules, not this process's: a POSIX path must not pick up a drive letter.

@@ -316,7 +316,7 @@ private final class Probe {
     finished = true
     let elapsed = ProcessInfo.processInfo.systemUptime - started
     done(["config": config, "message": message, "seconds": elapsed, "diagnostic": diagnostic,
-          "passed": message == "视频直连超时" && elapsed >= 25 && elapsed < 29 && (!config || diagnostic)])
+          "passed": message == ScreenMessages.directTimeout && elapsed >= 25 && elapsed < 29 && (!config || diagnostic)])
     connection?.stop()
     sockets.forEach { $0.cancel() }
     listener?.cancel()

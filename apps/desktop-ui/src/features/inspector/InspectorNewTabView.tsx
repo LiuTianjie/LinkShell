@@ -6,7 +6,16 @@ import {
   type FormEvent,
   type JSX,
 } from "react";
-import type { SessionView, TaskRecords, TimelineItem } from "@linkshell/client-core";
+import { useStore } from "zustand";
+import { createStore, type StoreApi } from "zustand/vanilla";
+import {
+  subagentDisplay,
+  subagentStatus,
+  type ClientState,
+  type SessionView,
+  type TaskRecords,
+  type TimelineItem,
+} from "@linkshell/client-core";
 import type {
   MachineInfo,
   McpApp,
@@ -42,6 +51,10 @@ import {
   openSubagentInInspector,
   requestOpenPortInInspector,
 } from "./inspector-tabs-store";
+
+const NO_VIEWS_STORE: StoreApi<Pick<ClientState, "views">> = createStore(() => ({
+  views: {},
+}));
 
 export interface ParsedPortTarget {
   port: number;
@@ -260,7 +273,7 @@ export function InspectorNewTabView({
     for (const sub of subagents) {
       map.set(sub.toolCallId, {
         toolCallId: sub.toolCallId,
-        title: sub.name || sub.agentType || sub.task || "Subagent",
+        title: subagentDisplay({ name: sub.name, agentType: sub.agentType, task: sub.task }, locale).title,
         task: sub.task,
         running: Boolean(sub.running),
         failed: Boolean(sub.failed),
@@ -276,26 +289,14 @@ export function InspectorNewTabView({
               item.detail?.type === "subagent" ? item.detail : undefined;
             if (!detail || !detail.action || detail.action === "spawn") {
               const existing = map.get(item.id);
-              const st = detail?.workflow?.state ?? detail?.state;
-              const running =
-                existing?.running ??
-                (st === "running" ||
-                  st === "paused" ||
-                  st === "pending" ||
-                  (!st &&
-                    (item.status === "in_progress" ||
-                      item.status === "pending" ||
-                      item.sub?.turnActive === true)));
-              const failed =
-                existing?.failed ?? (st === "failed" || item.status === "failed");
+              const status = subagentStatus(item);
+              const running = existing?.running ?? status.live;
+              const failed = existing?.failed ?? status.phase === "failed";
               map.set(item.id, {
                 toolCallId: item.id,
                 title:
                   existing?.title ||
-                  detail?.name ||
-                  detail?.agentType ||
-                  item.title ||
-                  "Subagent",
+                  subagentDisplay({ name: detail?.name, agentType: detail?.agentType, title: item.title }, locale).title,
                 task: existing?.task ?? detail?.task,
                 running,
                 failed,
@@ -311,7 +312,7 @@ export function InspectorNewTabView({
     return Array.from(map.values()).sort(
       (a, b) => Number(b.running) - Number(a.running) || (b.startedAt ?? 0) - (a.startedAt ?? 0),
     );
-  }, [subagents, view]);
+  }, [locale, subagents, view]);
 
   const runningSubagentsCount = useMemo(
     () => mergedSubagents.filter((s) => s.running).length,
@@ -342,8 +343,17 @@ export function InspectorNewTabView({
     machine?.platform ?? computer?.machine.platform,
   );
 
-  const usedTokens = view?.usage?.usedTokens ?? 0;
-  const contextWindow = view?.usage?.contextWindow ?? 0;
+  // Own primitive selectors: the workbench passes `view` only while the
+  // sub-agent tab is open, so the usage bar never saw it from there.
+  const viewsStore = (connection?.store ?? NO_VIEWS_STORE) as StoreApi<
+    Pick<ClientState, "views">
+  >;
+  const usedTokens = useStore(viewsStore, (s) =>
+    sessionId ? (s.views[sessionId]?.usage?.usedTokens ?? 0) : 0,
+  );
+  const contextWindow = useStore(viewsStore, (s) =>
+    sessionId ? (s.views[sessionId]?.usage?.contextWindow ?? 0) : 0,
+  );
   const usagePct =
     usedTokens > 0 && contextWindow > 0
       ? Math.min(100, Math.max(2, Math.round((usedTokens / contextWindow) * 100)))
@@ -863,10 +873,7 @@ export function InspectorNewTabView({
             <div className="ls-newtab__context-row">
               <span className="ls-newtab__context-lead">
                 <DesktopIcon name="git-branch" size="sm" />
-                <span
-                  className="ls-truncate"
-                  style={{ fontFamily: "var(--font-mono)" }}
-                >
+                <span className="ls-truncate ls-newtab__context-mono">
                   {gitBranch}
                 </span>
               </span>
