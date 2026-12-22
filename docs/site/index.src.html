@@ -140,6 +140,8 @@
     p { margin: 0; }
     code, pre { font-family: var(--mono); }
     :not(pre) > code { font-size: .88em; background: var(--surface-2); padding: .12em .38em; border-radius: 6px; white-space: nowrap; }
+    /* A long command in a sentence is wider than a phone's column, and body clips what overflows. */
+    @media (max-width: 480px) { :not(pre) > code { white-space: normal; } }
     :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
     ::selection { background: color-mix(in srgb, var(--accent) 30%, transparent); }
     button { font: inherit; color: inherit; }
@@ -173,14 +175,15 @@
     .theme .moon, :root[data-theme="light"] .theme .sun { display: none; }
     :root[data-theme="light"] .theme .moon { display: block; }
     @media (max-width: 460px) { .nav nav a.wide { display: none; } .nav nav a { padding-inline: 9px; } }
+    /* Below this the word beside the icon pushes the language switches off a 320–375px screen; the link keeps its aria-label. */
+    @media (max-width: 420px) { .nav .brand { gap: 0; font-size: 0; } }
     @media (max-width: 760px) { .nav nav a.intent { display: none; } }
     @media (max-width: 480px) { .btns .btn { flex: 1 1 auto; justify-content: center; } }
 
     /* buttons: one shape (a pill), one primary (the indigo fill), the rest a tone step */
     .btns { display: flex; flex-wrap: wrap; gap: 10px; }
-    .btn { display: inline-flex; align-items: center; gap: 9px; height: 50px; padding: 0 24px; border: 0; border-radius: 999px; font-size: var(--body); font-weight: 500; letter-spacing: -.005em; cursor: pointer; transition: background-color .15s, color .15s, transform .15s var(--ease); }
+    .btn { display: inline-flex; align-items: center; gap: 9px; height: 50px; padding: 0 24px; border: 0; border-radius: 999px; font-size: var(--body); font-weight: 500; letter-spacing: -.005em; cursor: pointer; transition: background-color .15s, color .15s; }
     .btn:hover { text-decoration: none; }
-    .btn:active { transform: scale(.97); }
     .btn-p { background: var(--ink); color: var(--ink-fg); }
     .btn-p:hover { background: color-mix(in srgb, var(--ink) 82%, var(--bg)); }
     .btn-s { background: var(--surface-2); color: var(--text); }
@@ -251,9 +254,8 @@
     .ask-meta { margin: 4px 0 0 18px; color: var(--text-sec); }
     .ask-cmd { margin: 12px 0 0; padding: 9px 12px; border-radius: 10px; background: var(--surface); font: 13px var(--mono); }
     .ask-actions { display: flex; gap: 8px; margin-top: 14px; }
-    .ask-actions button { flex: 1; height: 38px; border: 0; border-radius: 999px; background: var(--surface-2); color: var(--text); font-size: var(--small); font-weight: 500; cursor: pointer; transition: background-color .15s, transform .15s var(--ease); }
+    .ask-actions button { flex: 1; height: 38px; border: 0; border-radius: 999px; background: var(--surface-2); color: var(--text); font-size: var(--small); font-weight: 500; cursor: pointer; transition: background-color .15s; }
     .ask-actions button:hover { background: var(--surface-3); }
-    .ask-actions button:active { transform: scale(.96); }
     .ask-actions .allow { background: var(--accent-fill); color: var(--accent-ink); }
     .ask-actions .allow:hover { background: var(--accent-hover); }
     .ask-result { display: none; align-items: center; gap: 10px; margin-top: 14px; min-height: 38px; color: var(--text); }
@@ -341,7 +343,7 @@
     footer nav a:hover { color: var(--text); text-decoration: none; }
     .footer-companion { width: 100%; padding-top: 12px; border-top: 1px solid var(--border); color: var(--text-sec); font-size: var(--small); }
     .footer-companion a { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
-    .wordmark { margin: 48px 0 0; color: var(--surface-2); font-size: clamp(88px, 19.5vw, 300px); font-weight: 700; letter-spacing: -.06em; line-height: .78; text-align: center; white-space: nowrap; user-select: none; }
+    .wordmark { margin: 48px 0 0; color: var(--surface-2); font-size: clamp(48px, 19.5vw, 300px); font-weight: 700; letter-spacing: -.06em; line-height: .78; text-align: center; white-space: nowrap; user-select: none; }
 
     /* docs: a quiet contents column, the text at reading measure, sections apart by space */
     .docs { display: grid; grid-template-columns: 200px minmax(0, 720px); gap: 96px; padding-block: 96px 128px; }
@@ -363,7 +365,8 @@
     .doc dt code { white-space: normal; background: none; padding: 0; color: var(--text); }
     .doc dt:first-child { margin-top: 0; }
     .doc dd { margin: 4px 0 0; }
-    .note { padding: 2px 0 2px 18px; border-left: 2px solid var(--accent); color: var(--text); }
+    /* p only: the home page's Fusion notification is a div.note and must not get this accent edge. */
+    p.note { padding: 2px 0 2px 18px; border-left: 2px solid var(--accent); color: var(--text); }
     @media (max-width: 860px) {
       .docs { grid-template-columns: minmax(0, 1fr); gap: 40px; padding-block: 48px 88px; }
       .toc { position: static; flex-direction: row; flex-wrap: wrap; gap: 4px 16px; padding-bottom: 20px; border-bottom: 1px solid var(--border); }
