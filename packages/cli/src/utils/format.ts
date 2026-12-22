@@ -52,6 +52,7 @@ export function createStyle(
  */
 export function displayWidth(text: string): number {
   let width = 0;
+  // eslint-disable-next-line no-control-regex -- strips ANSI colour codes before measuring
   for (const char of text.replace(/\x1b\[[0-9;]*m/g, "")) {
     const code = char.codePointAt(0)!;
     if (code < 0x20 || (code >= 0x7f && code < 0xa0)) continue;
