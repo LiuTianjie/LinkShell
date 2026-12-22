@@ -81,6 +81,9 @@ test("the native shell's words follow the page's language, including Sparkle's p
   assert.equal(translateMain("zh", "menu.settings"), "设置…");
   assert.equal(translateMain("en", "update.to", { version: "1.2.3" }), "Update to 1.2.3…");
   assert.equal(translateMain("ja", "menu.settings"), "設定…");
+  // Updater progress used to fall back to English for ja.
+  assert.equal(translateMain("ja", "win.progress", { percent: 40, received: 12, total: 30 }), "インストーラをダウンロードしています… 40%（12 / 30 MB）");
+  assert.equal(localizeUpdaterMessage("ja", "正在下载 LinkShell 0.11.0… 40%（后台服务保持连接）"), "LinkShell 0.11.0 をダウンロードしています… 40%（サービスは接続したままです）");
   assert.equal(localizeUpdaterMessage("en", "可更新至 LinkShell 0.11.0"), "LinkShell 0.11.0 is available");
   assert.equal(localizeUpdaterMessage("zh", "可更新至 LinkShell 0.11.0"), "可更新至 LinkShell 0.11.0");
   assert.equal(localizeUpdaterMessage("en", "something new"), "something new");

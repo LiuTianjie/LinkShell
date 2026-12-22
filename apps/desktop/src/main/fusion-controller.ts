@@ -4,6 +4,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { createConnection, createServer as createNetServer, type AddressInfo, type Server as NetServer, type Socket as NetSocket } from "node:net";
 import { join } from "node:path";
 import { nativeImage, type WebContents } from "electron";
+import { desktopError } from "./errors.js";
 import { fusionSlug, isFusionSlug, pickDirectFusionHost, sanitizeFusionPathSegment } from "./fusion-probe.js";
 import { FusionElectronHub, fusionIconFile } from "./fusion/electron-hub.js";
 import type { Runtime } from "./runtime.js";
@@ -178,7 +179,7 @@ export class FusionController {
 
   async start(params: Record<string, unknown>) {
     if (!this.electronHubMode && (!this.deps.mac || !this.deps.runtime.helper || !existsSync(this.deps.runtime.helper))) {
-      throw new Error("融合模式需要 macOS 或 Windows 桌面版 LinkShell");
+      throw desktopError("fusionUnsupported", "融合模式需要 macOS 或 Windows 桌面版 LinkShell");
     }
     const computerKey = typeof params.computerKey === "string" ? params.computerKey : "";
     const name = typeof params.name === "string" && params.name.trim() ? params.name.trim() : "Remote";
@@ -187,7 +188,7 @@ export class FusionController {
     const hosts = Array.isArray(params.hosts) ? params.hosts.filter((h): h is string => typeof h === "string" && h.length > 0) : [];
     const launchBundle = typeof params.launchBundle === "string" && params.launchBundle ? params.launchBundle : undefined;
     if (!computerKey || !token || !Number.isInteger(port) || port <= 0 || port > 65535) {
-      throw new Error("远端融合模式连接信息无效");
+      throw desktopError("fusionInvalidConnection", "远端融合模式连接信息无效");
     }
     const directHost = await pickDirectFusionHost(hosts, port);
     if (this.electronHubMode) {
@@ -201,7 +202,7 @@ export class FusionController {
       return { mode: "tunnel" as const, tunnelId: tunnel.tunnelId, port: tunnel.localPort };
     }
     const helper = this.deps.runtime.helper;
-    if (!helper) throw new Error("融合模式需要 macOS 或 Windows 桌面版 LinkShell");
+    if (!helper) throw desktopError("fusionUnsupported", "融合模式需要 macOS 或 Windows 桌面版 LinkShell");
     const extra = launchBundle ? ["--launch", launchBundle] : [];
     const safeName = sanitizeFusionPathSegment(name, "Remote");
     if (directHost) {
@@ -365,7 +366,7 @@ export class FusionController {
   async control(params: Record<string, unknown>, type: "launchApp" | "quitApp") {
     const hostSlug = fusionSlugOf(params);
     const bundle = typeof params.bundle === "string" ? params.bundle : "";
-    if (!bundle) throw new Error("缺少目标应用标识");
+    if (!bundle) throw desktopError("fusionMissingBundle", "缺少目标应用标识");
     const hub = typeof params.computerKey === "string" ? this.electronHubs.get(params.computerKey) : undefined;
     if (hub?.running) {
       if (type === "launchApp") hub.launchApp(bundle); else hub.quitApp(bundle, params.force === true);

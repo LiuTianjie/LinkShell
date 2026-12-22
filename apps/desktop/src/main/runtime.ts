@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { desktopError } from "./errors.js";
 import { desktopOriginMode, type DesktopOriginMode } from "./policy.js";
 
 /** What the Swift launcher passed on: `linkshell app` names its exact Node and CLI (Finder's PATH need not hold them). */
@@ -134,7 +135,7 @@ export class Runtime {
     }
     if (this.launch.cliNode && this.launch.cliScript) return spawn(this.launch.cliNode, [...this.launch.cliArgs, this.launch.cliScript, ...args], { env, stdio, windowsHide: true });
     if (this.checkout) return spawn(process.env.LINKSHELL_DEV_NODE ?? "node", [join(this.checkout, "packages/cli/dist/cli/src/index.js"), ...args], { env, stdio, windowsHide: true });
-    if (process.platform === "win32") throw new Error("请使用 LinkShell 安装包，或从源码目录启动");
+    if (process.platform === "win32") throw desktopError("cliMissing", "请使用 LinkShell 安装包，或从源码目录启动");
     return spawn("/bin/zsh", ["-lc", 'exec linkshell "$@"', "linkshell-desktop", ...args], { env, stdio });
   }
 }
@@ -176,10 +177,10 @@ export async function installCliSymlink(link: string, target: string): Promise<s
     if (dangling) {
       await unlink(link);
     } else {
-      throw new Error("~/.local/bin/linkshell 已存在，未覆盖。可直接使用 App 内 Contents/MacOS/linkshell-cli。");
+      throw desktopError("commandExists", "~/.local/bin/linkshell 已存在，未覆盖。可直接使用 App 内 Contents/MacOS/linkshell-cli。");
     }
   } else if (await lstat(link).then(() => true, () => false)) {
-    throw new Error("~/.local/bin/linkshell 已存在，未覆盖。可直接使用 App 内 Contents/MacOS/linkshell-cli。");
+    throw desktopError("commandExists", "~/.local/bin/linkshell 已存在，未覆盖。可直接使用 App 内 Contents/MacOS/linkshell-cli。");
   }
   await symlink(target, link);
   return link;

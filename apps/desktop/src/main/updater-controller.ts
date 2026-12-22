@@ -2,7 +2,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { join, resolve } from "node:path";
 import { net } from "electron";
 import type { MainKey, MainLocale } from "./locale.js";
-import { localizeUpdaterMessage } from "./locale.js";
+import { localizeMainError, localizeUpdaterMessage } from "./locale.js";
+import { desktopError } from "./errors.js";
 import { macUpdatePreparation } from "./mac-update-preparation.js";
 import type { NativeModule } from "./native.js";
 import type { Runtime } from "./runtime.js";
@@ -123,7 +124,7 @@ export class UpdaterController {
 
   assertChannelSwitchAllowed(): void {
     if (this.isBusy()) {
-      throw new Error("更新正在进行，请稍后再切换通道");
+      throw desktopError("updateInProgress", "更新正在进行，请稍后再切换通道");
     }
   }
 
@@ -221,7 +222,7 @@ export class UpdaterController {
           void this.deps.runHostAction("recover-update").catch((error: unknown) => {
             this.deps.send("linkshell-desktop-update", {
               name: "message",
-              message: t("mac.recover", { message: error instanceof Error ? error.message : String(error) }),
+              message: t("mac.recover", { message: localizeMainError(this.deps.getLocale(), error) }),
             });
           });
         }
@@ -289,7 +290,7 @@ export class UpdaterController {
     } catch (error) {
       this.emitWindowsEvent({
         name: "message",
-        message: t("win.checkFailed", { message: error instanceof Error ? error.message : String(error) }),
+        message: t("win.checkFailed", { message: localizeMainError(this.deps.getLocale(), error) }),
       });
     } finally {
       this.emitWindowsEvent({ name: "finished" });
@@ -298,9 +299,9 @@ export class UpdaterController {
 
   private async launchWindowsInstaller(download: DownloadedInstaller): Promise<void> {
     const folder = this.deps.runtime.folder;
-    if (!folder) throw new Error("当前不是 Windows 独立安装");
+    if (!folder) throw desktopError("notWindowsStandalone", "当前不是 Windows 独立安装");
     if (this.windowsInstallerChild?.pid && this.windowsInstallerChild.exitCode === null) {
-      throw new Error("安装程序仍在运行，请先回到安装窗口继续或关闭它");
+      throw desktopError("installerRunning", "安装程序仍在运行，请先回到安装窗口继续或关闭它");
     }
     const { readFile, rm } = await import("node:fs/promises");
     const ready = join(download.directory, "ready");
@@ -310,7 +311,8 @@ export class UpdaterController {
       detached: true,
       stdio: "ignore",
       cwd: download.directory,
-      env: { ...process.env, LINKSHELL_HOME: home },
+      // The updater's window speaks the language chosen in the app, not the one Windows is set to.
+      env: { ...process.env, LINKSHELL_HOME: home, LINKSHELL_INSTALLER_LANG: this.deps.getLocale() },
     });
     this.windowsInstallerChild = child;
     let failed: Error | undefined;
@@ -320,12 +322,12 @@ export class UpdaterController {
       const deadline = Date.now() + 20_000;
       while (Date.now() < deadline) {
         if (failed) throw failed;
-        if (child.exitCode !== null) throw new Error("安装程序已退出，请重试更新");
+        if (child.exitCode !== null) throw desktopError("installerExited", "安装程序已退出，请重试更新");
         const acknowledged = Number(await readFile(ready, "utf8").catch(() => ""));
         if (child.pid && acknowledged === child.pid) { child.unref(); return; }
         await new Promise((r) => setTimeout(r, 100));
       }
-      throw new Error("安装程序未能就绪，LinkShell 保持运行；请关闭安装窗口后重试");
+      throw desktopError("installerNotReady", "安装程序未能就绪，LinkShell 保持运行；请关闭安装窗口后重试");
     } finally {
       child.removeListener("error", onError);
     }
@@ -333,10 +335,10 @@ export class UpdaterController {
 
   private downloadWindows(): { started: boolean } {
     const { windows, runtime, t } = this.deps;
-    if (!windows || !runtime.folder) throw new Error("当前不是 Windows 独立安装");
-    if (!this.windowsInstaller) throw new Error("请先检查更新");
+    if (!windows || !runtime.folder) throw desktopError("notWindowsStandalone", "当前不是 Windows 独立安装");
+    if (!this.windowsInstaller) throw desktopError("checkUpdatesFirst", "请先检查更新");
     if (this.windowsInstallerChild?.pid && this.windowsInstallerChild.exitCode === null) {
-      throw new Error("安装程序仍在运行，请先回到安装窗口继续或关闭它");
+      throw desktopError("installerRunning", "安装程序仍在运行，请先回到安装窗口继续或关闭它");
     }
     if (this.windowsUpdate.checking || this.windowsUpdate.installing) return { started: false };
     const release = this.windowsInstaller;
@@ -382,7 +384,7 @@ export class UpdaterController {
         }
         this.emitWindowsEvent({
           name: "message",
-          message: t("win.failed", { message: error instanceof Error ? error.message : String(error) }),
+          message: t("win.failed", { message: localizeMainError(this.deps.getLocale(), error) }),
         });
       } finally {
         this.emitWindowsEvent({ name: "finished" });

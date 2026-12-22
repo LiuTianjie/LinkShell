@@ -3,6 +3,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { extname, join, sep } from "node:path";
+import { DesktopError, desktopError, failureBody } from "./errors.js";
 import { WORKSPACE_APP_ORIGIN, WORKSPACE_HOST, WORKSPACE_SCHEME, WorkspacePolicy } from "./policy.js";
 import type { Runtime } from "./runtime.js";
 
@@ -115,7 +116,7 @@ function resolveStaticAsset(assetsDir: string, pathname: string): { filePath: st
 async function proxyToSidecar(request: Request, url: URL, endpoint: SidecarEndpoint): Promise<Response> {
   const method = request.method.toUpperCase();
   if (!["GET", "HEAD", "POST", "PUT", "DELETE"].includes(method)) {
-    return jsonResponse(405, { error: "不支持此请求方法" });
+    return jsonResponse(405, failureBody("unsupportedMethod", "不支持此请求方法"));
   }
   if (request.signal?.aborted) {
     return new Response(null, { status: 499 });
@@ -125,7 +126,7 @@ async function proxyToSidecar(request: Request, url: URL, endpoint: SidecarEndpo
   if (method !== "GET" && method !== "HEAD") {
     const raw = Buffer.from(await request.arrayBuffer());
     if (raw.byteLength > MAX_PROXY_REQUEST_BYTES) {
-      return jsonResponse(413, { error: "请求内容过长" });
+      return jsonResponse(413, failureBody("requestTooLarge", "请求内容过长"));
     }
     if (raw.byteLength > 0) bodyBuffer = raw;
   }
@@ -234,12 +235,12 @@ async function proxyToSidecar(request: Request, url: URL, endpoint: SidecarEndpo
     upstreamReq.setTimeout(isStreamingPath ? 0 : 6 * 60_000, () => {
       upstreamReq.destroy();
       cleanupAbort();
-      finish(jsonResponse(504, { error: "桌面工作台请求超时，请重试" }));
+      finish(jsonResponse(504, failureBody("workspaceRequestTimeout", "桌面工作台请求超时，请重试")));
     });
 
     upstreamReq.on("error", () => {
       cleanupAbort();
-      finish(request.signal?.aborted ? new Response(null, { status: 499 }) : jsonResponse(502, { error: "桌面工作台连接已中断，请重试" }));
+      finish(request.signal?.aborted ? new Response(null, { status: 499 }) : jsonResponse(502, failureBody("workspaceConnectionLost", "桌面工作台连接已中断，请重试")));
     });
     upstreamReq.on("close", () => {
       if (settled) return;
@@ -269,26 +270,26 @@ export function createWorkspaceProtocolHandler(options: {
     try {
       url = new URL(request.url);
     } catch {
-      return jsonResponse(400, { error: "无效的请求地址" });
+      return jsonResponse(400, failureBody("invalidRequestUrl", "无效的请求地址"));
     }
     if (url.protocol !== `${WORKSPACE_SCHEME}:` || url.hostname !== WORKSPACE_HOST || url.username || url.password) {
-      return jsonResponse(404, { error: "未找到资源" });
+      return jsonResponse(404, failureBody("notFound", "未找到资源"));
     }
     const pathname = url.pathname || "/";
     // Preview Service Workers must stay isolated on `http://localhost:<sidecarPort>`.
     if (pathname === "/preview" || pathname.startsWith("/preview/")) {
-      return jsonResponse(404, { error: "未找到资源" });
+      return jsonResponse(404, failureBody("notFound", "未找到资源"));
     }
 
     if (pathname.startsWith("/desktop/")) {
       const endpoint = options.getEndpoint();
-      if (!endpoint) return jsonResponse(503, { error: "桌面工作台尚未就绪，请重试" });
+      if (!endpoint) return jsonResponse(503, failureBody("workspaceNotReady", "桌面工作台尚未就绪，请重试"));
       return proxyToSidecar(request, url, endpoint);
     }
 
     const method = request.method.toUpperCase();
     if (method !== "GET" && method !== "HEAD") {
-      return jsonResponse(405, { error: "不支持此请求方法" });
+      return jsonResponse(405, failureBody("unsupportedMethod", "不支持此请求方法"));
     }
 
     if (pathname === "/config.js") {
@@ -316,7 +317,7 @@ export function createWorkspaceProtocolHandler(options: {
 
     const resolved = resolveStaticAsset(options.assetsDir, pathname);
     if (!resolved) {
-      return jsonResponse(404, { error: "未找到资源" });
+      return jsonResponse(404, failureBody("notFound", "未找到资源"));
     }
     const content = await readFile(resolved.filePath);
     return new Response(method === "HEAD" ? null : content, {
@@ -359,25 +360,28 @@ export class WorkspaceServer {
     return this.protocolHandler(request);
   }
 
-  start(onReady: (url: URL) => void, onFail: (message: string) => void): void {
+  start(onReady: (url: URL) => void, onFail: (failure: Error) => void): void {
     if (this.child) return;
     const generation = ++this.generation;
     const child = this.runtime.spawnCLI(["desktop-workspace", "--assets", this.runtime.workspaceAssets]);
     this.child = child;
     let stdout = "";
     let stderr = "";
-    const deadline = setTimeout(() => fail("工作台启动超时。请确认配套 CLI 可用后重试。"), 30_000);
-    const fail = (message: string) => {
+    const deadline = setTimeout(() => fail(desktopError("workspaceStartTimeout", "工作台启动超时。请确认配套 CLI 可用后重试。")), 30_000);
+    const hide = (text: string) => text.replace(/desktop=[A-Za-z0-9_-]+/g, "desktop=[已隐藏]");
+    const fail = (failure: Error) => {
       if (generation !== this.generation) return;
       clearTimeout(deadline);
       void this.stop();
-      onFail(message.replace(/desktop=[A-Za-z0-9_-]+/g, "desktop=[已隐藏]"));
+      if (!(failure instanceof DesktopError)) return onFail(new Error(hide(failure.message)));
+      const params = failure.params?.detail === undefined ? failure.params : { ...failure.params, detail: hide(String(failure.params.detail)) };
+      onFail(desktopError(failure.code, hide(failure.message), params));
     };
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
       if (generation !== this.generation || this.sidecarUrl) return;
       stdout += chunk;
-      if (stdout.length > 65_536) return fail("工作台启动响应过长，请更新配套 CLI 后重试。");
+      if (stdout.length > 65_536) return fail(desktopError("workspaceReplyTooLong", "工作台启动响应过长，请更新配套 CLI 后重试。"));
       const end = stdout.indexOf("\n");
       if (end < 0) return;
       try {
@@ -388,14 +392,16 @@ export class WorkspaceServer {
         this.policy = policy;
         this.url = policy.origin;
         onReady(this.url);
-      } catch (error) { fail(error instanceof Error ? error.message : String(error)); }
+      } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
     });
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-8192); });
-    child.on("error", (error) => fail(`无法启动工作台：${error.message}`));
+    child.on("error", (error) => fail(desktopError("workspaceSpawnFailed", `无法启动工作台：${error.message}`, { detail: error.message })));
     child.on("exit", () => {
       const detail = stderr.trim();
-      fail(detail ? `工作台启动失败：${detail}` : "工作台服务已退出，请重新连接。");
+      fail(detail
+        ? desktopError("workspaceStartFailed", `工作台启动失败：${detail}`, { detail })
+        : desktopError("workspaceExited", "工作台服务已退出，请重新连接。"));
     });
   }
 
@@ -444,7 +450,7 @@ export class WorkspaceServer {
           res.setEncoding("utf8");
           res.on("data", (chunk: string) => {
             text += chunk;
-            if (text.length > 4_000_000) { req.destroy(); done(new Error("响应内容过长")); }
+            if (text.length > 4_000_000) { req.destroy(); done(desktopError("responseTooLarge", "响应内容过长")); }
           });
           res.on("end", () => {
             if (res.statusCode === 404) return done(new SidecarUnavailableError("route not supported"));
@@ -454,14 +460,14 @@ export class WorkspaceServer {
             if ((res.statusCode ?? 500) >= 200 && (res.statusCode ?? 500) < 300) {
               return done(undefined, parsed as T);
             }
-            const errMsg = parsed && typeof parsed === "object" && typeof (parsed as { error?: unknown }).error === "string"
-              ? (parsed as { error: string }).error
-              : "操作失败，请重试";
-            done(new Error(errMsg));
+            // The sidecar (the CLI) words its own errors; only a reply without one is ours.
+            done(parsed && typeof parsed === "object" && typeof (parsed as { error?: unknown }).error === "string"
+              ? new Error((parsed as { error: string }).error)
+              : desktopError("failed", "操作失败，请重试"));
           });
         },
       );
-      req.on("timeout", () => { req.destroy(); done(new Error("操作超时，请重试")); });
+      req.on("timeout", () => { req.destroy(); done(desktopError("timeout", "操作超时，请重试")); });
       req.on("error", () => done(new SidecarUnavailableError("sidecar connection error")));
       if (payload !== undefined) req.write(payload);
       req.end();

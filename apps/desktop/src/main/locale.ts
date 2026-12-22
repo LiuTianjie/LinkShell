@@ -1,3 +1,5 @@
+import { DesktopError } from "./errors.js";
+
 /**
  * The few strings the native shell draws itself (menus, tray, dialogs, the loading and error
  * pages, updater progress). They follow the page's language, which it sends as
@@ -98,6 +100,30 @@ const zh = {
   "mac.recover": "服务恢复需要处理：{message}",
   "mac.recoverSentence": "服务恢复需要处理：{message}。",
   "mac.retry": "可点击更新并重启重试。",
+  // Errors the shell shows itself (the problem page, update progress); see errors.ts.
+  "error.timeout": "操作超时，请重试",
+  "error.failed": "操作失败，请重试",
+  "error.cliFailed": "无法运行 CLI（{detail}）。请确认已安装新版 LinkShell，或从终端执行 linkshell app。",
+  "error.cliUnavailable": "无法运行 CLI。请确认已安装新版 LinkShell，或从终端执行 linkshell app。",
+  "error.invalidPreviewOrigin": "预览来源地址无效",
+  "error.workspaceInvalidAddress": "工作台返回了无效的本地地址，请更新配套 CLI 后重试。",
+  "error.workspaceStartTimeout": "工作台启动超时。请确认配套 CLI 可用后重试。",
+  "error.workspaceReplyTooLong": "工作台启动响应过长，请更新配套 CLI 后重试。",
+  "error.workspaceSpawnFailed": "无法启动工作台：{detail}",
+  "error.workspaceStartFailed": "工作台启动失败：{detail}",
+  "error.workspaceExited": "工作台服务已退出，请重新连接。",
+  "error.invalidVersion": "版本号无效",
+  "error.invalidReleaseInfo": "GitHub 版本信息无效",
+  "error.installerChecksumFailed": "安装包 SHA-256 校验失败，请重新下载",
+  "error.installerChecksumRetry": "安装包 SHA-256 校验失败，请重试下载",
+  "error.installerChecksumUnavailable": "无法读取安装包校验值（{status}）",
+  "error.installerChecksumInvalid": "安装包校验信息无效",
+  "error.installerDownloadFailed": "安装包下载失败（{status}）",
+  "error.installerSizeMismatch": "下载大小与发布信息不一致",
+  "error.notWindowsStandalone": "当前不是 Windows 独立安装",
+  "error.installerRunning": "安装程序仍在运行，请先回到安装窗口继续或关闭它",
+  "error.installerExited": "安装程序已退出，请重试更新",
+  "error.installerNotReady": "安装程序未能就绪，LinkShell 保持运行；请关闭安装窗口后重试",
 } as const;
 
 export type MainKey = keyof typeof zh;
@@ -192,10 +218,33 @@ const en: Dictionary = {
   "mac.recover": "The service needs recovery: {message}",
   "mac.recoverSentence": "The service needs recovery: {message}. ",
   "mac.retry": "Click Update & Restart to retry.",
+  "error.timeout": "The operation timed out. Try again.",
+  "error.failed": "The operation failed. Try again.",
+  "error.cliFailed": "Couldn't run the CLI ({detail}). Make sure the latest LinkShell is installed, or run linkshell app in a terminal.",
+  "error.cliUnavailable": "Couldn't run the CLI. Make sure the latest LinkShell is installed, or run linkshell app in a terminal.",
+  "error.invalidPreviewOrigin": "The preview origin is invalid.",
+  "error.workspaceInvalidAddress": "The workspace returned an invalid local address. Update the bundled CLI and try again.",
+  "error.workspaceStartTimeout": "The workspace took too long to start. Make sure the bundled CLI works, then try again.",
+  "error.workspaceReplyTooLong": "The workspace's startup reply was too long. Update the bundled CLI and try again.",
+  "error.workspaceSpawnFailed": "Couldn't start the workspace: {detail}",
+  "error.workspaceStartFailed": "The workspace failed to start: {detail}",
+  "error.workspaceExited": "The workspace service quit. Reconnect.",
+  "error.invalidVersion": "Invalid version number.",
+  "error.invalidReleaseInfo": "GitHub's release information is invalid.",
+  "error.installerChecksumFailed": "The installer failed its SHA-256 check. Download it again.",
+  "error.installerChecksumRetry": "The installer failed its SHA-256 check. Try the download again.",
+  "error.installerChecksumUnavailable": "Couldn't read the installer's checksum ({status}).",
+  "error.installerChecksumInvalid": "The installer's checksum information is invalid.",
+  "error.installerDownloadFailed": "The installer download failed ({status}).",
+  "error.installerSizeMismatch": "The download size doesn't match the release.",
+  "error.notWindowsStandalone": "This isn't a standalone Windows installation.",
+  "error.installerRunning": "The installer is still running. Go back to its window to continue, or close it.",
+  "error.installerExited": "The installer quit. Try the update again.",
+  "error.installerNotReady": "The installer didn't get ready, so LinkShell kept running. Close the installer window and try again.",
 };
 
+// No `...en` spread: a key missing here must fail to compile instead of showing English to ja users.
 const ja: Dictionary = {
-  ...en,
   "menu.about": "LinkShell について",
   "menu.settings": "設定…",
   "menu.checkUpdates": "アップデートを確認…",
@@ -249,15 +298,64 @@ const ja: Dictionary = {
   "hung.detail": "ページが 10 秒以上応答していません。待つか、ワークスペースを再読み込みしてください（未保存の下書きは失われる場合があります）。",
   "hung.wait": "待つ",
   "hung.reload": "再読み込み",
+  "win.checking": "Windows 版を確認しています…",
+  "win.available": "バージョン {version} をここでダウンロードしてインストールできます",
+  "win.current": "最新バージョンです",
+  "win.none": "自動インストールできる Windows 版はまだありません",
+  "win.checkFailed": "確認に失敗しました：{message}",
+  "win.notChecked": "まだ確認していません",
+  "win.channel": "チャンネルを切り替えました。アップデートを確認してください",
+  "win.downloading": "インストーラをダウンロードしています…",
+  "win.progress": "インストーラをダウンロードしています… {percent}%（{received} / {total} MB）",
+  "win.downloaded": "ダウンロードと検証が完了しました。インストールして再起動しています…",
+  "win.installTitle": "再起動して LinkShell {version} をインストールしますか？",
+  "win.installDetail": "アプリ、同梱の CLI と Host を更新し、LinkShell を再度開きます。バックグラウンドサービスが一時的に再起動するため、実行中のタスク、ターミナル、画面接続が中断される場合があります。アカウント、ペアリング、セッション履歴は保持されます。",
   "win.later": "後で",
   "win.install": "インストールして再起動",
+  "win.postponed": "インストーラはダウンロード済みです。後でインストールできます",
+  "win.launching": "インストーラを起動しています…",
+  "win.failed": "アップデートが完了しませんでした：{message}。「アップデートして再起動」から再試行できます。",
+  "mac.notReady": "アップデートサービスの準備ができていません：{message}",
   "mac.checking": "アップデートを確認しています…",
-  "mac.current": "このチャンネルの最新バージョンです",
+  "mac.stopping": "バックグラウンドサービスの停止を確認しています…",
+  "mac.opening": "アップデートを準備しています…",
   "mac.available": "LinkShell {version} を利用できます",
+  "mac.current": "このチャンネルの最新バージョンです",
+  "mac.downloading": "LinkShell {version} をダウンロードしています（サービスは接続したままです）…",
+  "mac.downloadingProgress": "LinkShell {version} をダウンロードしています… {percent}%（サービスは接続したままです）",
+  "mac.extracting": "LinkShell {version} を展開して検証しています…",
+  "mac.extractingProgress": "LinkShell {version} を展開して検証しています… {percent}%",
+  "mac.downloaded": "ダウンロードが完了しました。インストールと再起動を準備しています…",
+  "mac.manualDownload": "このバージョンはブラウザで手動でダウンロードしてインストールする必要があります",
   "mac.installing": "インストール中です。LinkShell は再度開きます…",
+  "mac.paused": "アップデートを一時停止しました：{message}。",
   "mac.postponed": "アップデートを一時停止しました。保存後に「アップデートして再起動」から続行できます。",
-  "win.current": "最新バージョンです",
-  "win.checking": "Windows 版を確認しています…",
+  "mac.recover": "サービスの復旧が必要です：{message}",
+  "mac.recoverSentence": "サービスの復旧が必要です：{message}。",
+  "mac.retry": "「アップデートして再起動」から再試行できます。",
+  "error.timeout": "操作がタイムアウトしました。もう一度お試しください",
+  "error.failed": "操作に失敗しました。もう一度お試しください",
+  "error.cliFailed": "CLI を実行できませんでした（{detail}）。最新の LinkShell がインストールされているか確認するか、ターミナルで linkshell app を実行してください。",
+  "error.cliUnavailable": "CLI を実行できませんでした。最新の LinkShell がインストールされているか確認するか、ターミナルで linkshell app を実行してください。",
+  "error.invalidPreviewOrigin": "プレビューのオリジンが無効です",
+  "error.workspaceInvalidAddress": "ワークスペースが無効なローカルアドレスを返しました。同梱の CLI を更新してから再試行してください。",
+  "error.workspaceStartTimeout": "ワークスペースの起動がタイムアウトしました。同梱の CLI が使えることを確認してから再試行してください。",
+  "error.workspaceReplyTooLong": "ワークスペースの起動応答が長すぎます。同梱の CLI を更新してから再試行してください。",
+  "error.workspaceSpawnFailed": "ワークスペースを起動できませんでした：{detail}",
+  "error.workspaceStartFailed": "ワークスペースの起動に失敗しました：{detail}",
+  "error.workspaceExited": "ワークスペースのサービスが終了しました。再接続してください。",
+  "error.invalidVersion": "バージョン番号が無効です",
+  "error.invalidReleaseInfo": "GitHub のリリース情報が無効です",
+  "error.installerChecksumFailed": "インストーラの SHA-256 検証に失敗しました。もう一度ダウンロードしてください",
+  "error.installerChecksumRetry": "インストーラの SHA-256 検証に失敗しました。ダウンロードをやり直してください",
+  "error.installerChecksumUnavailable": "インストーラのチェックサムを読み取れませんでした（{status}）",
+  "error.installerChecksumInvalid": "インストーラのチェックサム情報が無効です",
+  "error.installerDownloadFailed": "インストーラのダウンロードに失敗しました（{status}）",
+  "error.installerSizeMismatch": "ダウンロードしたサイズがリリース情報と一致しません",
+  "error.notWindowsStandalone": "Windows のスタンドアロン版ではありません",
+  "error.installerRunning": "インストーラがまだ実行中です。インストーラのウィンドウに戻って続行するか、閉じてください",
+  "error.installerExited": "インストーラが終了しました。アップデートをやり直してください",
+  "error.installerNotReady": "インストーラの準備ができなかったため、LinkShell は実行を続けています。インストーラのウィンドウを閉じてから再試行してください",
 };
 
 const DICTIONARIES: Record<MainLocale, Dictionary> = { zh, en, ja };
@@ -265,6 +363,17 @@ const DICTIONARIES: Record<MainLocale, Dictionary> = { zh, en, ja };
 export function translateMain(locale: MainLocale, key: MainKey, params: Record<string, string | number> = {}): string {
   const template = DICTIONARIES[locale][key] ?? zh[key];
   return template.replace(/\{(\w+)\}/g, (match, name: string) => (name in params ? String(params[name]) : match));
+}
+
+/**
+ * An error for a surface the shell draws itself. A coded error the table words reads in
+ * `locale`; anything else (and every error in Chinese) keeps the text it was thrown with.
+ */
+export function localizeMainError(locale: MainLocale, failure: unknown): string {
+  const message = failure instanceof Error ? failure.message : String(failure);
+  if (locale === "zh" || !(failure instanceof DesktopError)) return message;
+  const key = `error.${failure.code}`;
+  return key in zh ? translateMain(locale, key as MainKey, failure.params) : message;
 }
 
 /**
