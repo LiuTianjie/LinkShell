@@ -11,7 +11,7 @@ import {
 } from "@linkshell/wire";
 import { getCachedToken, isLoggedIn, loadAuth } from "../auth.js";
 import * as daemon from "../utils/daemon.js";
-import { stderrStyle, stdoutStyle, type TtyReadable } from "../utils/format.js";
+import { displayWidth, padDisplay, stderrStyle, stdoutStyle, type TtyReadable } from "../utils/format.js";
 
 // node:sqlite prints an ExperimentalWarning on load; it is expected here and
 // only confuses users. Must run before the host (and node:sqlite) is imported.
@@ -843,6 +843,9 @@ export async function printHostStatus(options: {
         process.stdout.write(`  Service:  background daemon (${style.dim("not installed as OS service")})\n`);
       }
     }
+    // Widths from the longest name ("MiniMax Code" is wider than a fixed 10), counted in terminal columns.
+    const labelWidth = Math.max(10, ...info.agents.map((agent) => displayWidth(agent.label)));
+    const tierWidth = Math.max(13, ...info.agents.map((agent) => displayWidth(agent.tier)));
     for (const agent of info.agents) {
       const state = agent.installed ? `v${agent.version ?? "?"}${agent.problem ? `  ⚠ ${agent.problem}` : ""}` : "not installed";
       const auth =
@@ -851,7 +854,7 @@ export async function printHostStatus(options: {
           : agent.auth?.state === "missing"
             ? `  ⚠ ${agent.auth.hint ?? "not logged in"}`
             : "";
-      process.stdout.write(`  ${agent.label.padEnd(10)} ${agent.tier.padEnd(13)} ${state}${auth}\n`);
+      process.stdout.write(`  ${padDisplay(agent.label, labelWidth)} ${padDisplay(agent.tier, tierWidth)} ${state}${auth}\n`);
     }
     process.stdout.write(
       `  Sessions: ${sessions.length} known, ${active.length} active${terminalsCount !== undefined ? ` · Terminals: ${terminalsCount}` : ""}\n`,

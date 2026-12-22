@@ -227,8 +227,9 @@ export async function runUpgrade(current: string, options: { check?: boolean } =
       if (isPermissionError(error)) {
         process.stderr.write("  Global install directory is not writable by this user.\n");
         if (manager === "npm") {
-          process.stderr.write("  Option 1 (recommended, no sudo): mkdir -p ~/.npm-global && npm config set prefix ~/.npm-global && npm install -g linkshell-cli@latest\n");
-          process.stderr.write("  Option 2: sudo npm install -g linkshell-cli@latest\n\n");
+          // The command on a line of its own: a terminal's wrap then never splits the prose around it.
+          process.stderr.write("  Option 1 (recommended, no sudo):\n    mkdir -p ~/.npm-global && npm config set prefix ~/.npm-global && npm install -g linkshell-cli@latest\n");
+          process.stderr.write("  Option 2:\n    sudo npm install -g linkshell-cli@latest\n\n");
         } else {
           process.stderr.write(`  Retry with appropriate permissions: ${spec.command} ${spec.args.join(" ")}\n\n`);
         }

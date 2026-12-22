@@ -19,11 +19,30 @@ import { parseLogService, readLastLines, runLogs } from "../src/commands/logs.js
 import { describeScreen, screenReady } from "../src/commands/screen.js";
 import {
   createStyle,
+  displayWidth,
   formatSshTunnelHint,
   isHeadlessSession,
   isSshSession,
+  padDisplay,
   supportsColor,
 } from "../src/utils/format.js";
+
+describe("format.ts terminal column widths", () => {
+  it("counts CJK and emoji as two columns, marks and colour codes as none", () => {
+    expect(displayWidth("iPhone")).toBe(6);
+    expect(displayWidth("张三的 iPhone")).toBe(13);
+    expect(displayWidth("スマホ")).toBe(6);
+    expect(displayWidth("📱")).toBe(2);
+    expect(displayWidth("e\u0301")).toBe(1);
+    expect(displayWidth("\x1b[32mok\x1b[0m")).toBe(2);
+  });
+
+  it("pads by columns so a Chinese name lines up with a Latin one", () => {
+    const width = Math.max(displayWidth("张三的 iPhone"), displayWidth("Pixel 9"));
+    expect(displayWidth(padDisplay("张三的 iPhone", width))).toBe(displayWidth(padDisplay("Pixel 9", width)));
+    expect(padDisplay("toolong", 3)).toBe("toolong");
+  });
+});
 
 describe("format.ts NO_COLOR / TTY / headless helpers", () => {
   it("honors NO_COLOR, FORCE_COLOR, TERM=dumb, and TTY state", () => {

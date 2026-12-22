@@ -45,6 +45,46 @@ export function createStyle(
   };
 }
 
+/**
+ * Columns a string takes in a terminal: CJK, fullwidth forms and emoji take two, combining marks
+ * and joiners none. `String#length` counts UTF-16 units, so columns padded with `padEnd` go
+ * ragged as soon as a name is Chinese ("张三的 iPhone").
+ */
+export function displayWidth(text: string): number {
+  let width = 0;
+  for (const char of text.replace(/\x1b\[[0-9;]*m/g, "")) {
+    const code = char.codePointAt(0)!;
+    if (code < 0x20 || (code >= 0x7f && code < 0xa0)) continue;
+    if (/\p{Mark}|\u200d|[\ufe00-\ufe0f]/u.test(char)) continue;
+    width += isWide(code) ? 2 : 1;
+  }
+  return width;
+}
+
+function isWide(code: number): boolean {
+  return (
+    (code >= 0x1100 && code <= 0x115f) ||
+    (code >= 0x2e80 && code <= 0x303e) ||
+    (code >= 0x3041 && code <= 0x33ff) ||
+    (code >= 0x3400 && code <= 0x4dbf) ||
+    (code >= 0x4e00 && code <= 0x9fff) ||
+    (code >= 0xa000 && code <= 0xa4cf) ||
+    (code >= 0xac00 && code <= 0xd7a3) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe30 && code <= 0xfe4f) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6) ||
+    (code >= 0x1f300 && code <= 0x1f64f) ||
+    (code >= 0x1f900 && code <= 0x1f9ff) ||
+    (code >= 0x20000 && code <= 0x3fffd)
+  );
+}
+
+/** `padEnd` by terminal columns, so a table stays aligned with CJK text in it. */
+export function padDisplay(text: string, columns: number): string {
+  return text + " ".repeat(Math.max(0, columns - displayWidth(text)));
+}
+
 export const stdoutStyle = () => createStyle(process.stdout);
 export const stderrStyle = () => createStyle(process.stderr);
 

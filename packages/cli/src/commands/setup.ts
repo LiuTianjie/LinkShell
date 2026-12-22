@@ -94,7 +94,9 @@ async function setUpPhone(out: (line?: string) => void, interactive: boolean): P
     const email = loadAuth()?.email;
     if (gateway?.status === "online") {
       out(`  ${style.green("✓")} Signed in${email ? ` as ${email}` : ""}: this computer is online.`);
-      out(style.dim("    Open LinkShell on your phone and sign in with the same account — it shows up there, no pairing needed."));
+      // Split by hand: an 80-column terminal would break these mid-word, outside the indent.
+      out(style.dim("    Open LinkShell on your phone and sign in with the same account:"));
+      out(style.dim("    it shows up there, no pairing needed."));
       return true;
     }
     // Signed in, not online yet (a host started before the login, or no subscription): say which.
@@ -110,12 +112,16 @@ async function setUpPhone(out: (line?: string) => void, interactive: boolean): P
     return false;
   }
   if (!interactive) {
-    out("  Not connected to a phone yet: linkshell login (official gateway with iTool membership), linkshell host --lan (same Wi-Fi), or your own gateway and linkshell pair.");
+    out("  Not connected to a phone yet. Any one of:");
+    out("    linkshell login       official gateway, with an iTool membership");
+    out("    linkshell host --lan  same Wi-Fi");
+    out("    linkshell pair        your own gateway, after linkshell host --gateway <url>");
     return false;
   }
   out("  Your phone reaches this computer from anywhere through the official gateway:");
   out("  • Sign in: connect through the official gateway with an iTool membership.");
-  out(style.dim("  • Free alternatives: same-Wi-Fi LAN (linkshell host --lan) or self-hosted gateway (linkshell host --gateway <url> && linkshell pair)."));
+  out(style.dim("  • Free alternatives: same-Wi-Fi LAN (linkshell host --lan), or a self-hosted"));
+  out(style.dim("    gateway (linkshell host --gateway <url> && linkshell pair)."));
   const headless = isHeadlessSession();
   const answer = await ask(
     headless
