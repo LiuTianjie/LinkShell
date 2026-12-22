@@ -1,4 +1,4 @@
-import { desktopInvoke, isElectronRuntime } from "@/bridge/desktop-bridge";
+import { desktopErrorCode, desktopInvoke, isElectronRuntime } from "@/bridge/desktop-bridge";
 
 const DIRECT_ELECTRON_DATA_URL = /^data:image\/(?:png|jpe?g);base64,/i;
 const PNG_DATA_URL = /^data:image\/png;base64,/i;
@@ -124,6 +124,8 @@ function hasElectronInvoke(): boolean {
 }
 
 function isUnsupportedDesktopMethod(error: unknown): boolean {
+  if (desktopErrorCode(error) === "unsupported") return true;
+  // A main process from before error codes words it only in Chinese.
   return error instanceof Error && /不支持的操作/.test(error.message);
 }
 

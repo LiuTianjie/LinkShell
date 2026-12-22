@@ -34,6 +34,73 @@ export interface LanHostEntry {
   ttl: number;
 }
 
+export type DesktopErrorParams = Record<string, string | number>;
+
+export type DesktopInvokeReply<T> =
+  | { ok: true; result: T }
+  | { ok: false; error: string; code?: string; params?: DesktopErrorParams };
+
+/** Codes this bridge words itself; the rest come from `apps/desktop/src/main/errors.ts`. */
+export const DESKTOP_BRIDGE_ERROR_CODES = [
+  "timeout",
+  "failed",
+  "desktopRequired",
+  "workspaceDisconnected",
+  "invalidDesktopRequest",
+  "desktopUnavailable",
+] as const;
+
+type DesktopErrorTranslator = (code: string, params?: DesktopErrorParams) => string | undefined;
+let errorTranslator: DesktopErrorTranslator | undefined;
+
+/**
+ * `core/i18n` words coded errors; it imports this module, so it hands the wording in rather
+ * than this module importing it.
+ */
+export function setDesktopErrorTranslator(next: DesktopErrorTranslator | undefined): void {
+  errorTranslator = next;
+}
+
+/**
+ * An error the desktop shell (the main process, or this bridge) worded. `message` is already in
+ * the reader's language when the code is known; `fallback` is the Chinese text it arrived with,
+ * kept for unknown codes and for a main process too old to send one.
+ */
+export class DesktopError extends Error {
+  readonly code?: string;
+  readonly params?: DesktopErrorParams;
+  readonly fallback: string;
+
+  constructor(fallback: string, code?: string, params?: DesktopErrorParams) {
+    super((code ? errorTranslator?.(code, params) : undefined) ?? fallback);
+    this.name = "DesktopError";
+    this.fallback = fallback;
+    if (code) this.code = code;
+    if (params) this.params = params;
+  }
+}
+
+/** The stable code of an error from the desktop shell, when it has one. */
+export function desktopErrorCode(error: unknown): string | undefined {
+  return error instanceof DesktopError ? error.code : undefined;
+}
+
+function cleanErrorParams(raw: unknown): DesktopErrorParams | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const out: DesktopErrorParams = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === "string" || typeof value === "number") out[key] = value;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** A failure the main process answered with (`{ error, code?, params? }`), as a `DesktopError`. */
+export function desktopErrorFromReply(reply: { error?: unknown; code?: unknown; params?: unknown } | undefined): DesktopError {
+  const fallback = typeof reply?.error === "string" && reply.error ? reply.error : "操作失败，请重试";
+  const code = typeof reply?.code === "string" && reply.code ? reply.code : undefined;
+  return new DesktopError(fallback, code ?? (reply?.error ? undefined : "failed"), cleanErrorParams(reply?.params));
+}
+
 export interface ElectronPreloadBridge {
   readonly shell: "electron";
   readonly platform: string;
@@ -44,6 +111,8 @@ export interface ElectronPreloadBridge {
   visible?(): boolean;
   opaqueWindow?(): boolean;
   invoke?<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
+  /** Newer preloads: the reply itself, so a failure keeps its `code` across the context bridge. */
+  invokeReply?<T = unknown>(method: string, params?: Record<string, unknown>): Promise<DesktopInvokeReply<T>>;
   postMessage(message: Record<string, unknown>): void;
   setFlush?(fn: (() => Promise<DesktopFlushResult>) | null): void;
   setSystemShortcutCapture?(enabled: boolean): Promise<boolean>;
@@ -362,6 +431,8 @@ function ensureReplyListener(): void {
       id?: string;
       result?: unknown;
       error?: string;
+      code?: string;
+      params?: DesktopErrorParams;
     };
     if (!detail.id) return;
     const entry = pendingReplies.get(detail.id);
@@ -369,7 +440,7 @@ function ensureReplyListener(): void {
     pendingReplies.delete(detail.id);
     clearTimeout(entry.timer);
     if (detail.error) {
-      entry.reject(new Error(detail.error));
+      entry.reject(desktopErrorFromReply(detail));
     } else {
       entry.resolve(detail.result);
     }
@@ -383,7 +454,7 @@ export function desktopInvoke<T = unknown>(
 ): Promise<T> {
   const bridge = getPreloadBridge();
   if (!bridge) {
-    return Promise.reject(new Error("本机管理需要 LinkShell 桌面版"));
+    return Promise.reject(new DesktopError("本机管理需要 LinkShell 桌面版", "desktopRequired"));
   }
   const effectiveTimeout =
     timeoutMs ?? (method === "login" ? 400_000 : 130_000);
@@ -393,10 +464,15 @@ export function desktopInvoke<T = unknown>(
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        reject(new Error("操作超时，请重试"));
+        reject(new DesktopError("操作超时，请重试", "timeout"));
       }, effectiveTimeout);
-      bridge
-        .invoke!<T>(method, params)
+      const call: Promise<T> = typeof bridge.invokeReply === "function"
+        ? bridge.invokeReply<T>(method, params).then((reply) => {
+            if (reply?.ok) return reply.result;
+            throw desktopErrorFromReply(reply);
+          })
+        : bridge.invoke!<T>(method, params);
+      call
         .then(
           (value) => {
             if (settled) return;
@@ -418,7 +494,7 @@ export function desktopInvoke<T = unknown>(
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingReplies.delete(id);
-      reject(new Error("操作超时，请重试"));
+      reject(new DesktopError("操作超时，请重试", "timeout"));
     }, effectiveTimeout);
     pendingReplies.set(id, {
       resolve: resolve as (value: unknown) => void,
@@ -499,10 +575,10 @@ export async function desktopFetch<T = unknown>(
   const customOrigin = isCustomDesktopOrigin();
   const token = customOrigin ? undefined : getDesktopCapability();
   if (!customOrigin && !token) {
-    throw new Error("桌面工作台尚未连接，请重新打开窗口");
+    throw new DesktopError("桌面工作台尚未连接，请重新打开窗口", "workspaceDisconnected");
   }
   if (!/^\/desktop\/[a-z-]+(?:\?[a-zA-Z0-9_=&%.-]+)?$/.test(path)) {
-    throw new Error("无效的桌面请求");
+    throw new DesktopError("无效的桌面请求", "invalidDesktopRequest");
   }
   const { timeoutMs = 15_000, ...requestInit } = init;
   const headers = new Headers(requestInit.headers);
@@ -520,9 +596,12 @@ export async function desktopFetch<T = unknown>(
     redirect: "error",
     signal: requestInit.signal ?? AbortSignal.timeout(timeoutMs),
   });
-  const data = (await response.json()) as T & { error?: string };
+  const data = (await response.json()) as T & { error?: string; code?: string };
   if (!response.ok) {
-    throw new Error(data.error || "桌面服务暂时不可用，请重试");
+    // `code` is set only by the main process's own answers; the sidecar's errors are worded already.
+    throw data.error
+      ? new DesktopError(data.error, typeof data.code === "string" ? data.code : undefined)
+      : new DesktopError("桌面服务暂时不可用，请重试", "desktopUnavailable");
   }
   return data;
 }

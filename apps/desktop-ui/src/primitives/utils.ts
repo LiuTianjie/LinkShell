@@ -219,14 +219,26 @@ export function useAnchorPositionFallback(
       const clampedLeft = Math.max(8, Math.min(vw - fw - 8, Math.round(left)));
       const clampedTop = Math.max(8, Math.min(vh - fh - 8, Math.round(top)));
 
-      setFallbackStyle({
-        position: "fixed",
-        inset: "auto",
-        margin: 0,
-        left: `${clampedLeft}px`,
-        top: `${clampedTop}px`,
-        ...(matchTriggerWidth ? { inlineSize: `${Math.round(rect.width)}px` } : {}),
-      });
+      const nextLeft = `${clampedLeft}px`;
+      const nextTop = `${clampedTop}px`;
+      const nextInlineSize = matchTriggerWidth ? `${Math.round(rect.width)}px` : undefined;
+      // Capture-phase scroll fires for any scrolling element; an unchanged position must not
+      // re-render the floating element.
+      setFallbackStyle((prev) =>
+        prev &&
+        prev.left === nextLeft &&
+        prev.top === nextTop &&
+        prev.inlineSize === nextInlineSize
+          ? prev
+          : {
+              position: "fixed",
+              inset: "auto",
+              margin: 0,
+              left: nextLeft,
+              top: nextTop,
+              ...(nextInlineSize ? { inlineSize: nextInlineSize } : {}),
+            },
+      );
     };
 
     update();

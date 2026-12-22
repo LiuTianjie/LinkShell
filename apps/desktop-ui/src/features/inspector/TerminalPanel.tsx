@@ -336,16 +336,7 @@ export function TerminalStageHost({
       ) : null}
 
       {snap.terminals.length === 0 ? (
-        <div
-          style={{
-            position: "absolute",
-            inset: "36px 0 0 0",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            pointerEvents: "auto",
-          }}
-        >
+        <div className="inspector-terminal-empty">
           <EmptyState
             compact
             icon="terminal"
@@ -389,7 +380,7 @@ export function TerminalPanel({
   const bottomDockOpen = useStore(routerStore, (s) => s.bottomDockOpen);
 
   return (
-    <div className="inspector-panel-fill" style={{ position: "relative" }}>
+    <div className="inspector-panel-fill inspector-terminal-panel">
       <div
         className="inspector-panel-fill"
         style={bottomDockOpen ? { display: "none" } : undefined}

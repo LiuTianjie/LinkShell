@@ -26,6 +26,10 @@ export interface PrimitiveLabels {
   rotateImage: string;
   toggleCheckerboard: string;
   downloadImage: string;
+  imageLoading: string;
+  imageLoadFailed: string;
+  imageUnreadable: string;
+  imageBadSource: string;
   prevImage: string;
   nextImage: string;
   previewImage: string;
@@ -39,7 +43,10 @@ export interface PrimitiveLabels {
   noData: string;
   resizeHint: string;
   panelFailed: string;
+  itemFailed: string;
   retry: string;
+  copyErrorSummary: string;
+  copiedErrorSummary: string;
 }
 
 export type PrimitiveLocale = "zh" | "en" | "ja";
@@ -66,6 +73,10 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     rotateImage: "顺时针旋转 90° (R)",
     toggleCheckerboard: "切换透明背景棋盘格",
     downloadImage: "下载图片",
+    imageLoading: "图片加载中…",
+    imageLoadFailed: "图片加载失败",
+    imageUnreadable: "图片内容无法显示",
+    imageBadSource: "无法识别的图片地址",
     prevImage: "上一张 (←)",
     nextImage: "下一张 (→)",
     previewImage: "放大查看",
@@ -79,7 +90,10 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     noData: "暂无数据",
     resizeHint: "拖动调整尺寸，双击恢复默认",
     panelFailed: "这部分界面出错了",
+    itemFailed: "这一项无法显示",
     retry: "重试",
+    copyErrorSummary: "复制错误摘要",
+    copiedErrorSummary: "已复制摘要",
   },
   en: {
     close: "Close",
@@ -102,6 +116,10 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     rotateImage: "Rotate 90° CW (R)",
     toggleCheckerboard: "Toggle checkerboard background",
     downloadImage: "Download image",
+    imageLoading: "Loading image…",
+    imageLoadFailed: "Image failed to load",
+    imageUnreadable: "This image can't be displayed",
+    imageBadSource: "Unrecognized image address",
     prevImage: "Previous image (←)",
     nextImage: "Next image (→)",
     previewImage: "Zoom preview",
@@ -115,7 +133,10 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     noData: "Nothing here yet",
     resizeHint: "Drag to resize, double-click to reset",
     panelFailed: "This part of the window ran into a problem",
+    itemFailed: "This item can't be shown",
     retry: "Try again",
+    copyErrorSummary: "Copy error summary",
+    copiedErrorSummary: "Summary copied",
   },
   ja: {
     close: "閉じる",
@@ -138,6 +159,10 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     rotateImage: "90°回転 (R)",
     toggleCheckerboard: "透過背景を切替",
     downloadImage: "画像を保存",
+    imageLoading: "画像を読み込み中…",
+    imageLoadFailed: "画像を読み込めませんでした",
+    imageUnreadable: "この画像は表示できません",
+    imageBadSource: "画像の場所を認識できません",
     prevImage: "前の画像 (←)",
     nextImage: "次の画像 (→)",
     previewImage: "拡大表示",
@@ -151,7 +176,10 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     noData: "データがありません",
     resizeHint: "ドラッグでサイズ変更、ダブルクリックで元に戻す",
     panelFailed: "この部分の表示で問題が発生しました",
+    itemFailed: "この項目を表示できません",
     retry: "再試行",
+    copyErrorSummary: "エラー概要をコピー",
+    copiedErrorSummary: "概要をコピーしました",
   },
 };
 

@@ -24,6 +24,7 @@ import {
   isImageResource,
   isQuietTool,
   liveActivity,
+  liveTurnMode,
   openWrapUp,
   permissionOutcomeOf,
   presentError,
@@ -32,7 +33,8 @@ import {
   reconnectLabel,
   reconnectOf,
   startedSession,
-  t as translateCore,
+  subagentDisplay,
+  subagentStatus,
   tallySteps,
   toolAction,
   toolCommand,
@@ -41,12 +43,15 @@ import {
   toolOutcome,
   toolOutput,
   toolPath,
+  turnModeLabel,
+  turnModeOf,
   userEventLabel,
   userMessageText,
   userMessageView,
   wrapUpOf,
   type SessionView,
   type Step,
+  type SubagentPhase,
   type TimelineItem,
   type ToolItem,
   type TurnTimelineRow,
@@ -61,12 +66,14 @@ import {
   useT,
   type Connection,
 } from "@/core";
+import { useWindowVisible } from "@/core/window-visibility";
 import { DesktopIcon, SubagentGlyph } from "@/icons";
 import {
   Badge,
   Button,
   CollapsibleLog,
   CopyButton,
+  ErrorBoundary,
   IconButton,
   StatusDot,
   Tooltip,
@@ -96,6 +103,23 @@ import {
   useSessionUi,
   useTransientActionError,
 } from "./session-helpers";
+
+/** Keeps one malformed entry from taking the whole conversation down with it. Sits inside the
+ * `data-entry-key` element, so the fallback is measured like any other row. Reset on the item's
+ * identity: the next streamed version of the item gets another chance to render. */
+function TimelineEntryBoundary({ resetKey, children }: { resetKey: unknown; children: ReactNode }) {
+  const copy = useSessionCopy();
+  return (
+    <ErrorBoundary
+      source="timeline-entry"
+      variant="inline"
+      resetKeys={[resetKey]}
+      fallbackTitle={copy.entryRenderFailed}
+    >
+      {children}
+    </ErrorBoundary>
+  );
+}
 
 function formatDurationMs(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -133,6 +157,9 @@ const MAX_VISIBLE_SUBAGENTS_COLLAPSED = 5;
 /** Cap initial inline tool stdout lines so giant build logs never freeze timeline layout. */
 const MAX_INLINE_OUTPUT_LINES = 120;
 const MAX_INLINE_OUTPUT_CHARS = 24_000;
+/** Synchronous measure → re-window passes allowed before paint; a healthy scroll needs two or three. */
+const SETTLE_PASSES_PER_FRAME = 8;
+
 /** Windowed virtualization bounds: keep DOM & React Fibers O(viewport) on 1,000+ turn sessions. */
 const VIRTUALIZE_MIN_ENTRIES = 48;
 const VIRTUALIZE_OVERSCAN_PX = 1200;
@@ -164,26 +191,14 @@ function rowKindOf(item: TimelineItem): string {
   return "tool";
 }
 
+/** The phone reads the same rule (`subagentStatus`); the host's record is already in `detail.state`. */
 function subagentStatusOf(item: ToolItem): {
-  state: "running" | "paused" | "stopped" | "unknown" | "failed" | "completed";
+  state: SubagentPhase;
   isRunning: boolean;
   isFailed: boolean;
 } {
-  const detail = item.detail?.type === "subagent" ? item.detail : undefined;
-  const raw = detail?.workflow?.state ?? detail?.state;
-  if (raw === "failed" || (!raw && item.status === "failed")) {
-    return { state: "failed", isRunning: false, isFailed: true };
-  }
-  if (raw === "paused") return { state: "paused", isRunning: true, isFailed: false };
-  if (raw === "stopped") return { state: "stopped", isRunning: false, isFailed: false };
-  if (raw === "unknown") return { state: "unknown", isRunning: false, isFailed: false };
-  if (raw === "running" || raw === "pending") {
-    return { state: "running", isRunning: true, isFailed: false };
-  }
-  if (!raw && (item.status === "in_progress" || item.status === "pending" || item.sub?.turnActive === true)) {
-    return { state: "running", isRunning: true, isFailed: false };
-  }
-  return { state: "completed", isRunning: false, isFailed: false };
+  const status = subagentStatus(item);
+  return { state: status.phase, isRunning: status.live, isFailed: status.phase === "failed" };
 }
 
 function earlierPrefetchThreshold(scroller: HTMLDivElement, following: boolean): number {
@@ -303,6 +318,14 @@ export function TimelineView({
   const ready = useClientSelector(connection, (s) => Boolean(s.ready[session.id]), false);
   const subagents = useClientSelector(connection, (s) => s.subagents?.[session.id], undefined);
   const workflows = useClientSelector(connection, (s) => s.workflows?.[session.id], undefined);
+  const subagentsTotal = session.subagents?.total ?? 0;
+  const subagentsRunning = session.subagents?.running ?? 0;
+  // A background agent's call returns at launch; only the computer's record says it still works
+  // and when it ended. Refreshed when its counts move, as the phone does.
+  useEffect(() => {
+    if (!online || !ready || subagentsTotal === 0) return;
+    void connection.store.getState().loadSubagents(session.id).catch(() => {});
+  }, [connection.store, online, ready, session.id, subagentsTotal, subagentsRunning]);
   const sideSupported = useClientSelector(
     connection,
     (s) => Boolean(s.machine?.agents?.find((agent) => agent.id === session.agent)?.capabilities?.side),
@@ -645,6 +668,10 @@ export function TimelineView({
     return { startIdx, endIdx, topSpacerPx, bottomSpacerPx };
   }, [displayEntries.length, entryIndexByKey, entryOffsets, isVirtualized, pinnedEntryIndex, viewportMetrics]);
 
+  const lastEntryKeyRef = useRef<string | null>(null);
+  lastEntryKeyRef.current =
+    displayEntries.length > 0 ? displayEntryKey(displayEntries[displayEntries.length - 1]!) : null;
+
   const virtualWindowStartRef = useRef(virtualWindow.startIdx);
   virtualWindowStartRef.current = virtualWindow.startIdx;
 
@@ -663,7 +690,8 @@ export function TimelineView({
       const el = entryEls[i]!;
       const key = el.dataset.entryKey!;
       let measured = el.offsetHeight;
-      if (i + 1 < entryEls.length) {
+      const hasNext = i + 1 < entryEls.length;
+      if (hasNext) {
         const curTop = el.getBoundingClientRect().top;
         const nextTop = entryEls[i + 1]!.getBoundingClientRect().top;
         const slotAdvance = Math.round(nextTop - curTop - VIRTUALIZE_GAP_PX);
@@ -671,6 +699,12 @@ export function TimelineView({
       }
       if (measured <= 0) continue;
       const prev = cache.get(key);
+      // The window's last row has no next row to measure to, so its own height leaves out the
+      // margin to its successor. Writing that over the slot measured while the successor was
+      // mounted flips the row between two heights: each one moves the window, which remounts or
+      // drops the successor, and the layout effect loops until React gives up (#185). Only the
+      // session's final row, which never has a successor, is measured by its own height twice.
+      if (!hasNext && prev !== undefined && key !== lastEntryKeyRef.current) continue;
       if (prev === undefined || Math.abs(prev - measured) >= 2) {
         cache.set(key, measured);
         changed = true;
@@ -727,6 +761,42 @@ export function TimelineView({
     }
   }, []);
 
+  // Measuring feeds the window and the window feeds measuring. Should two measurements of one
+  // layout ever disagree again, the rest waits for the next frame instead of looping inside one
+  // commit until React throws and the whole conversation is replaced by the error card.
+  const settleBudgetRef = useRef({ used: 0, frame: 0 });
+  const spendSettleBudget = useCallback((retry: () => void): boolean => {
+    const budget = settleBudgetRef.current;
+    if (budget.used < SETTLE_PASSES_PER_FRAME) {
+      budget.used += 1;
+      if (!budget.frame) {
+        budget.frame = requestAnimationFrame(() => {
+          budget.frame = 0;
+          budget.used = 0;
+        });
+      }
+      return true;
+    }
+    if (budget.used === SETTLE_PASSES_PER_FRAME) {
+      budget.used += 1;
+      cancelAnimationFrame(budget.frame);
+      budget.frame = requestAnimationFrame(() => {
+        budget.frame = 0;
+        budget.used = 0;
+        retry();
+      });
+    }
+    return false;
+  }, []);
+
+  useEffect(
+    () => () => {
+      cancelAnimationFrame(settleBudgetRef.current.frame);
+      settleBudgetRef.current = { used: 0, frame: 0 };
+    },
+    [],
+  );
+
   /** After any change of height: back to the newest message, or the top row where it was. */
   const settle = useCallback(() => {
     const scroller = scrollerRef.current;
@@ -746,7 +816,11 @@ export function TimelineView({
       const before = scroller.scrollTop;
       writeScrollTop(scroller, scroller.scrollHeight);
       anchorRef.current = null;
-      if (isVirtualizedRef.current && (heightsChanged || Math.abs(scroller.scrollTop - before) >= 64)) {
+      if (
+        isVirtualizedRef.current &&
+        (heightsChanged || Math.abs(scroller.scrollTop - before) >= 64) &&
+        spendSettleBudget(() => settleRef.current())
+      ) {
         if (heightsChanged) setHeightVersion((v) => v + 1);
         syncViewportMetrics();
       }
@@ -777,11 +851,17 @@ export function TimelineView({
     if (adjusted || !anchor || !anchor.node.isConnected) {
       noteAnchor();
     }
-    if (isVirtualizedRef.current && (heightsChanged || adjusted)) {
+    if (
+      isVirtualizedRef.current &&
+      (heightsChanged || adjusted) &&
+      spendSettleBudget(() => settleRef.current())
+    ) {
       if (heightsChanged) setHeightVersion((v) => v + 1);
       syncViewportMetrics();
     }
-  }, [markAtBottom, measureVisibleEntries, noteAnchor, syncViewportMetrics, writeScrollTop]);
+  }, [markAtBottom, measureVisibleEntries, noteAnchor, spendSettleBudget, syncViewportMetrics, writeScrollTop]);
+  const settleRef = useRef(settle);
+  settleRef.current = settle;
 
   // Text released by the streaming smoother, images and highlighting all change height without a
   // new render here; the observer sees every one of them before paint.
@@ -983,18 +1063,25 @@ export function TimelineView({
       `[data-turn-item-id="${escapedId}"]`,
     );
     if (!target) {
-      if (isVirtualized) {
-        const entryIdx = displayEntries.findIndex((entry) => entryContainsItemId(entry, itemId));
-        if (entryIdx >= 0 && pinnedEntryIndex !== entryIdx) {
-          followRef.current = false;
-          anchorRef.current = null;
-          markAtBottom(false);
-          const approxTop = Math.max(0, entryOffsets[entryIdx]! - scroller.clientHeight * 0.35);
-          writeScrollTop(scroller, approxTop);
-          setPinnedEntryIndex(entryIdx);
-          syncViewportMetrics();
-        }
+      const entryIdx = isVirtualized
+        ? displayEntries.findIndex((entry) => entryContainsItemId(entry, itemId))
+        : -1;
+      if (entryIdx >= 0 && pinnedEntryIndex !== entryIdx) {
+        followRef.current = false;
+        anchorRef.current = null;
+        markAtBottom(false);
+        const approxTop = Math.max(0, entryOffsets[entryIdx]! - scroller.clientHeight * 0.35);
+        writeScrollTop(scroller, approxTop);
+        setPinnedEntryIndex(entryIdx);
+        syncViewportMetrics();
+        return;
       }
+      // Its entry is mounted (pinned last commit, or nothing is virtualised) or not in this view
+      // at all, yet no node carries the id (e.g. a subagent hidden in a collapsed group). Waiting
+      // cannot find it; keeping the request would re-run this on every streamed batch and yank the
+      // view whenever a matching node turned up later, with the pin holding rows mounted meanwhile.
+      pendingJumpRef.current = null;
+      if (pinnedEntryIndex !== null) setPinnedEntryIndex(null);
       return;
     }
     pendingJumpRef.current = null;
@@ -1392,8 +1479,8 @@ const TurnWorkRow = memo(
     historical: boolean;
     onToggle: (key: string) => void;
   }) {
-    const summary = useMemo(() => describeTurnWork(steps, durationMs), [durationMs, steps]);
-
+    // The summary is worked out from every step of the turn; one malformed step must cost this
+    // row only, so the computing component sits inside the row's boundary.
     return (
       <div
         className="ls-timeline-item"
@@ -1401,23 +1488,15 @@ const TurnWorkRow = memo(
         data-row-kind="work"
         data-historical={historical ? "true" : undefined}
       >
-        <button
-          type="button"
-          className="ls-turn-work-btn"
-          aria-expanded={open}
-          onClick={() => onToggle(workKey)}
-        >
-          <span>{summary.label}</span>
-          {summary.agentFailureNote && (
-            <span className="ls-step-failure-note" data-agent-failed="true">
-              {summary.agentFailureNote}
-            </span>
-          )}
-          <DiffStatBadge added={summary.tally.added} removed={summary.tally.removed} />
-          <span className="ls-turn-work-chevron" aria-hidden="true">
-            <DesktopIcon name="chevron-right" size="xs" />
-          </span>
-        </button>
+        <TimelineEntryBoundary resetKey={steps}>
+          <TurnWorkButton
+            workKey={workKey}
+            steps={steps}
+            durationMs={durationMs}
+            open={open}
+            onToggle={onToggle}
+          />
+        </TimelineEntryBoundary>
       </div>
     );
   },
@@ -1432,6 +1511,42 @@ const TurnWorkRow = memo(
       (prev.steps.length === next.steps.length &&
         prev.steps.every((s, idx) => s === next.steps[idx]))),
 );
+
+function TurnWorkButton({
+  workKey,
+  steps,
+  durationMs,
+  open,
+  onToggle,
+}: {
+  workKey: string;
+  steps: Step[];
+  durationMs?: number;
+  open: boolean;
+  onToggle: (key: string) => void;
+}) {
+  const { locale } = useI18n();
+  const summary = useMemo(() => describeTurnWork(steps, durationMs, locale), [durationMs, locale, steps]);
+  return (
+    <button
+      type="button"
+      className="ls-turn-work-btn"
+      aria-expanded={open}
+      onClick={() => onToggle(workKey)}
+    >
+      <span>{summary.label}</span>
+      {summary.agentFailureNote && (
+        <span className="ls-step-failure-note" data-agent-failed="true">
+          {summary.agentFailureNote}
+        </span>
+      )}
+      <DiffStatBadge added={summary.tally.added} removed={summary.tally.removed} />
+      <span className="ls-turn-work-chevron" aria-hidden="true">
+        <DesktopIcon name="chevron-right" size="xs" />
+      </span>
+    </button>
+  );
+}
 
 /* ============================================================================
  * Folded Steps Summary Row (Neutral ink for tool failures; danger ONLY for failed subagents)
@@ -1453,11 +1568,6 @@ const StepSummaryRow = memo(
     historical: boolean;
     onToggle: (key: string) => void;
   }) {
-    const tally = useMemo(() => tallySteps(steps), [steps]);
-    const summaryText = useMemo(() => describeSteps(tally), [tally]);
-    const failureNote = useMemo(() => describeFailures(tally), [tally]);
-    const hasAgentFailure = tally.failedAgents > 0;
-
     return (
       <div
         className="ls-timeline-item"
@@ -1465,26 +1575,9 @@ const StepSummaryRow = memo(
         data-row-kind="tool"
         data-historical={historical ? "true" : undefined}
       >
-        <button
-          type="button"
-          className="ls-step-summary-btn"
-          aria-expanded={open}
-          onClick={() => onToggle(stepKey)}
-        >
-          <span className="ls-step-summary-chevron">
-            <DesktopIcon name="chevron-right" size="xs" />
-          </span>
-          <span>{summaryText}</span>
-          {failureNote && (
-            <span
-              className="ls-step-failure-note"
-              data-agent-failed={hasAgentFailure ? "true" : undefined}
-            >
-              {failureNote}
-            </span>
-          )}
-          <DiffStatBadge added={tally.added} removed={tally.removed} />
-        </button>
+        <TimelineEntryBoundary resetKey={steps}>
+          <StepSummaryButton stepKey={stepKey} steps={steps} open={open} onToggle={onToggle} />
+        </TimelineEntryBoundary>
       </div>
     );
   },
@@ -1498,6 +1591,46 @@ const StepSummaryRow = memo(
       (prev.steps.length === next.steps.length &&
         prev.steps.every((s, idx) => s === next.steps[idx]))),
 );
+
+function StepSummaryButton({
+  stepKey,
+  steps,
+  open,
+  onToggle,
+}: {
+  stepKey: string;
+  steps: Step[];
+  open: boolean;
+  onToggle: (key: string) => void;
+}) {
+  const { locale } = useI18n();
+  const tally = useMemo(() => tallySteps(steps), [steps]);
+  const summaryText = useMemo(() => describeSteps(tally, locale), [locale, tally]);
+  const failureNote = useMemo(() => describeFailures(tally, locale), [locale, tally]);
+  const hasAgentFailure = tally.failedAgents > 0;
+  return (
+    <button
+      type="button"
+      className="ls-step-summary-btn"
+      aria-expanded={open}
+      onClick={() => onToggle(stepKey)}
+    >
+      <span className="ls-step-summary-chevron">
+        <DesktopIcon name="chevron-right" size="xs" />
+      </span>
+      <span>{summaryText}</span>
+      {failureNote && (
+        <span
+          className="ls-step-failure-note"
+          data-agent-failed={hasAgentFailure ? "true" : undefined}
+        >
+          {failureNote}
+        </span>
+      )}
+      <DiffStatBadge added={tally.added} removed={tally.removed} />
+    </button>
+  );
+}
 
 /* ============================================================================
  * Individual Timeline Item Dispatcher
@@ -1549,63 +1682,71 @@ const TimelineItemRow = memo(function TimelineItemRow({
       data-row-kind={rowKindOf(item)}
       data-historical={historical ? "true" : undefined}
     >
-      {item.kind === "user" && (
-        <UserTurnRow
-          item={item}
-          online={online}
-          connection={connection}
-          sessionId={sessionId}
-          cwd={cwd}
-          searchQuery={searchQuery}
-          onOpenImage={onOpenImage}
-        />
-      )}
-      {item.kind === "agent" && (
-        <AgentTurnRow
-          item={item}
-          connection={connection}
-          sessionId={sessionId}
-          cwd={cwd}
-          searchQuery={searchQuery}
-          showQuestions={showItemQuestions}
-          onOpenImage={onOpenImage}
-        />
-      )}
-      {item.kind === "thought" && (
-        <ThoughtTurnRow item={item} searchQuery={searchQuery} />
-      )}
-      {item.kind === "tool" && (
-        <ToolCallRow
-          item={item}
-          compact={compact}
-          online={online}
-          isSubagentTabOpen={isSubagentTabOpen}
-          connection={connection}
-          sessionId={sessionId}
-          cwd={cwd}
-          sessionKey={sessionKey}
-          searchQuery={searchQuery}
-          wrapUpOpen={wrapUpOpen}
-          onOpenImage={onOpenImage}
-        />
-      )}
-      {item.kind === "plan" && (
-        <PlanTurnCard
-          item={item}
-          connection={connection}
-          sessionId={sessionId}
-          cwd={cwd}
-          searchQuery={searchQuery}
-          onOpenImage={onOpenImage}
-        />
-      )}
-      {item.kind === "notice" && (
-        <NoticeTurnRow item={item} isTurnActive={isTurnActive} />
-      )}
-      {item.kind === "error" && <ErrorTurnCard item={item} />}
-      {item.kind === "permission-result" && <PermissionResultRow item={item} />}
-      {item.kind === "driver" && <DriverChangeRow item={item} />}
-      {item.kind === "turn-end" && <TurnEndRow item={item} />}
+      <TimelineEntryBoundary resetKey={item}>
+        {item.kind === "user" && (
+          <UserTurnRow
+            item={item}
+            online={online}
+            connection={connection}
+            sessionId={sessionId}
+            cwd={cwd}
+            searchQuery={searchQuery}
+            onOpenImage={onOpenImage}
+          />
+        )}
+        {item.kind === "agent" && (
+          <AgentTurnRow
+            item={item}
+            connection={connection}
+            sessionId={sessionId}
+            cwd={cwd}
+            searchQuery={searchQuery}
+            showQuestions={showItemQuestions}
+            onOpenImage={onOpenImage}
+          />
+        )}
+        {item.kind === "thought" && (
+          <ThoughtTurnRow
+            item={item}
+            searchQuery={searchQuery}
+            connection={connection}
+            sessionId={sessionId}
+            cwd={cwd}
+          />
+        )}
+        {item.kind === "tool" && (
+          <ToolCallRow
+            item={item}
+            compact={compact}
+            online={online}
+            isSubagentTabOpen={isSubagentTabOpen}
+            connection={connection}
+            sessionId={sessionId}
+            cwd={cwd}
+            sessionKey={sessionKey}
+            searchQuery={searchQuery}
+            wrapUpOpen={wrapUpOpen}
+            onOpenImage={onOpenImage}
+          />
+        )}
+        {item.kind === "plan" && (
+          <PlanTurnCard
+            item={item}
+            connection={connection}
+            sessionId={sessionId}
+            cwd={cwd}
+            searchQuery={searchQuery}
+            onOpenImage={onOpenImage}
+          />
+        )}
+        {item.kind === "notice" && (
+          <NoticeTurnRow item={item} isTurnActive={isTurnActive} />
+        )}
+        {item.kind === "error" && <ErrorTurnCard item={item} />}
+        {item.kind === "permission-result" && <PermissionResultRow item={item} />}
+        {item.kind === "driver" && <DriverChangeRow item={item} />}
+        {item.kind === "turn-end" && <TurnEndRow item={item} />}
+      </TimelineEntryBoundary>
     </div>
   );
 });
@@ -1636,6 +1777,12 @@ const UserTurnRow = memo(function UserTurnRow({
 
   const parsedView = useMemo(() => userMessageView(item.blocks), [item.blocks]);
   const rawText = useMemo(() => userMessageText(item.blocks), [item.blocks]);
+  // The way this message asked the agent to work its turn (Boost, Swarm, Teamwork…).
+  const reportedMode = useClientSelector(connection, (s) => s.views[sessionId]?.turnModes?.[item.id], undefined);
+  const turnMode = useMemo(
+    () => turnModeOf(reportedMode ? { turnModes: { [item.id]: reportedMode } } : undefined, item),
+    [item, reportedMode],
+  );
   const replies = useMemo(
     () => (rawText ? questionReplies(rawText) : undefined),
     [rawText],
@@ -1686,12 +1833,17 @@ const UserTurnRow = memo(function UserTurnRow({
 
   return (
     <div className="ls-turn-user">
+      {turnMode && (
+        <span className="ls-turn-mode" data-mode={turnMode}>
+          {turnModeLabel(turnMode, locale)}
+        </span>
+      )}
       <div className="ls-turn-user-bubble">
         {item.agentMessages && item.agentMessages.length > 0 && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: parsedView.text ? 8 : 0 }}>
+          <div className="ls-turn-user-mail" data-before-text={parsedView.text ? "true" : undefined}>
             {item.agentMessages.map((mail, idx) => (
-              <div key={idx} style={{ fontSize: 12, color: "var(--ls-fg-2)" }}>
-                <strong style={{ color: "var(--ls-fg)" }}>{mail.sender}: </strong>
+              <div key={idx} className="ls-turn-user-mail__item">
+                <strong>{mail.sender}: </strong>
                 {mail.summary || mail.body}
               </div>
             ))}
@@ -1699,11 +1851,11 @@ const UserTurnRow = memo(function UserTurnRow({
         )}
 
         {replies && replies.length > 0 ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <div className="ls-turn-user-replies">
             {replies.map((r, idx) => (
-              <div key={idx} style={{ fontSize: 13 }}>
-                <span style={{ color: "var(--ls-fg-3)" }}>{r.question}: </span>
-                <strong style={{ fontWeight: 500 }}>{r.answer}</strong>
+              <div key={idx} className="ls-turn-user-replies__item">
+                <span>{r.question}: </span>
+                <strong>{r.answer}</strong>
               </div>
             ))}
           </div>
@@ -1744,7 +1896,7 @@ const UserTurnRow = memo(function UserTurnRow({
         {item.pending && <span>{item.accepted ? copy.acceptedDelivery : copy.pendingDelivery}</span>}
         {item.failed && localClientId && (
           <>
-            <span style={{ color: "var(--ls-fg-2)" }}>{copy.failedDelivery}{failure && failure !== copy.failedDelivery ? ` · ${failure}` : ""}</span>
+            <span className="ls-turn-user-meta__failed">{copy.failedDelivery}{failure && failure !== copy.failedDelivery ? ` · ${failure}` : ""}</span>
             <Button
               variant="secondary"
               size="sm"
@@ -1872,15 +2024,8 @@ function SessionImageThumb({
   if (!resolvedSrc) {
     return (
       <div
-        className="ls-user-image-thumb"
-        style={{
-          width: 72,
-          height: 72,
-          display: "grid",
-          placeItems: "center",
-          background: "var(--ls-inset)",
-          cursor: failed && hostTarget ? "pointer" : undefined,
-        }}
+        className="ls-user-image-thumb ls-user-image-thumb--placeholder"
+        data-openable={failed && hostTarget ? "true" : undefined}
         title={failed && hostTarget ? hostTarget.path : undefined}
         onClick={
           failed && hostTarget
@@ -1999,9 +2144,15 @@ const AgentTurnRow = memo(function AgentTurnRow({
 function ThoughtTurnRow({
   item,
   searchQuery,
+  connection,
+  sessionId,
+  cwd,
 }: {
   item: Extract<TimelineItem, { kind: "thought" }>;
   searchQuery: string;
+  connection: Connection;
+  sessionId: string;
+  cwd?: string;
 }) {
   const copy = useSessionCopy();
   const [hasOpened, setHasOpened] = useState(() => Boolean(searchQuery));
@@ -2022,7 +2173,15 @@ function ThoughtTurnRow({
       }
     >
       {shouldMountBody ? (
-        <MarkdownView text={item.text} streaming={item.streaming} searchQuery={searchQuery} />
+        <MarkdownView
+          text={item.text}
+          streaming={item.streaming}
+          searchQuery={searchQuery}
+          computerKey={connection.computer.key}
+          connection={connection}
+          sessionId={sessionId}
+          cwd={cwd}
+        />
       ) : null}
     </CollapsibleLog>
   );
@@ -2085,6 +2244,7 @@ function ToolCallRow({
   onOpenImage: (src: string, alt: string) => void;
 }) {
   const copy = useSessionCopy();
+  const { locale } = useI18n();
   const action = toolAction(item);
 
   const diffChanges = useMemo(
@@ -2133,7 +2293,7 @@ function ToolCallRow({
   if (action === "compaction") {
     return (
       <TimelineDivider
-        label={compactionLabel(item)}
+        label={compactionLabel(item, locale)}
         busy={item.status === "in_progress"}
       />
     );
@@ -2187,7 +2347,7 @@ function ToolCallRow({
   const cmd = toolCommand(item);
   const output = toolOutput(item);
   const path = toolPath(item);
-  const note = exitNote(item);
+  const note = exitNote(item, locale);
 
   const hasBody =
     !isQuietTool(item) &&
@@ -2352,26 +2512,45 @@ function ToolCallRow({
  * Subagent Group & Spawn Card (`<SubagentGlyph>` + Live Activity + Cancel)
  * ============================================================================ */
 
-const SubagentGroupRow = memo(
-  function SubagentGroupRow({
-    entryKey,
+interface SubagentGroupProps {
+  items: ToolItem[];
+  online: boolean;
+  activeSubagentId: string | null;
+  searchQuery: string;
+  connection: Connection;
+  sessionId: string;
+}
+
+/** The group's counts and ranking read every subagent's status; a malformed one must cost this
+ * row only, so the computing body sits inside the row's boundary. */
+const SubagentGroupRow = memo(function SubagentGroupRow({
+  entryKey,
+  historical,
+  ...body
+}: SubagentGroupProps & { entryKey?: string; historical: boolean }) {
+  return (
+    <div
+      className="ls-timeline-item ls-subagent-group"
+      data-entry-key={entryKey}
+      data-row-kind="subagent"
+      data-historical={historical ? "true" : undefined}
+    >
+      <TimelineEntryBoundary resetKey={body.items}>
+        <SubagentGroupBody {...body} />
+      </TimelineEntryBoundary>
+    </div>
+  );
+});
+
+const SubagentGroupBody = memo(
+  function SubagentGroupBody({
     items,
-    historical,
     online,
     activeSubagentId,
     searchQuery,
     connection,
     sessionId,
-  }: {
-    entryKey?: string;
-    items: ToolItem[];
-    historical: boolean;
-    online: boolean;
-    activeSubagentId: string | null;
-    searchQuery: string;
-    connection: Connection;
-    sessionId: string;
-  }) {
+  }: SubagentGroupProps) {
     const copy = useSessionCopy();
     const [expanded, setExpanded] = useState(false);
 
@@ -2413,12 +2592,7 @@ const SubagentGroupRow = memo(
     const hiddenCount = items.length - visibleItems.length;
 
     return (
-      <div
-        className="ls-timeline-item ls-subagent-group"
-        data-entry-key={entryKey}
-        data-row-kind="subagent"
-        data-historical={historical ? "true" : undefined}
-      >
+      <>
         {canCollapse && (
           <div className="ls-subagent-group__head">
             <span className="ls-subagent-group__summary">
@@ -2440,14 +2614,16 @@ const SubagentGroupRow = memo(
         <div className="ls-subagent-group__list">
           {visibleItems.map((item) => (
             <div key={item.id} data-turn-item-id={item.id}>
-              <SubagentSpawnCard
-                item={item}
-                grouped
-                online={online}
-                isTabOpen={activeSubagentId === item.id}
-                connection={connection}
-                sessionId={sessionId}
-              />
+              <TimelineEntryBoundary resetKey={item}>
+                <SubagentSpawnCard
+                  item={item}
+                  grouped
+                  online={online}
+                  isTabOpen={activeSubagentId === item.id}
+                  connection={connection}
+                  sessionId={sessionId}
+                />
+              </TimelineEntryBoundary>
             </div>
           ))}
         </div>
@@ -2460,12 +2636,10 @@ const SubagentGroupRow = memo(
             {copy.subagentGroupShowMore(hiddenCount)}
           </button>
         )}
-      </div>
+      </>
     );
   },
   (prev, next) =>
-    prev.entryKey === next.entryKey &&
-    prev.historical === next.historical &&
     prev.online === next.online &&
     prev.activeSubagentId === next.activeSubagentId &&
     prev.searchQuery === next.searchQuery &&
@@ -2495,6 +2669,7 @@ const SubagentSpawnCard = memo(
     sessionId,
   }: SubagentSpawnCardProps) {
     const t = useT();
+    const { locale } = useI18n();
     const copy = useSessionCopy();
     const [cancelling, setCancelling] = useState(false);
 
@@ -2502,15 +2677,10 @@ const SubagentSpawnCard = memo(
     const workflow = detail?.workflow;
     const status = subagentStatusOf(item);
     const canCancel = Boolean(status.isRunning && detail?.canCancel && detail?.nativeSessionId);
-    const cleanedTitle = item.title
-      ? item.title.replace(/^(?:Sub-?agent|Agent|Workflow)\s*[:：]\s*/i, "").trim()
-      : "";
-    const subagentTitle =
-      workflow?.name ||
-      detail?.name ||
-      detail?.agentType ||
-      (cleanedTitle && cleanedTitle !== "Sub-agent" ? cleanedTitle : "") ||
-      copy.subagentFallback;
+    const subagentTitle = subagentDisplay(
+      { workflowName: workflow?.name, name: detail?.name, agentType: detail?.agentType, title: item.title },
+      locale,
+    ).title;
 
     const { activity, stepCount } = useMemo(
       () => summarizeSubagentActivity(item, copy),
@@ -2696,7 +2866,7 @@ function PlanTurnCard({
   return (
     <div className="ls-plan-card">
       <div className="ls-plan-header">
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 600 }}>
+        <span className="ls-plan-title">
           <DesktopIcon name="list-checks" size="sm" />
           <span>{item.title || copy.planLabel}</span>
         </span>
@@ -2728,7 +2898,7 @@ function PlanTurnCard({
       )}
 
       {item.markdown && (
-        <div style={{ padding: "8px 14px 12px" }}>
+        <div className="ls-plan-markdown">
           <MarkdownView
             text={item.markdown}
             computerKey={connection.computer.key}
@@ -2908,6 +3078,7 @@ function NoticeTurnRow({
   item: Extract<TimelineItem, { kind: "notice" }>;
   isTurnActive: boolean;
 }) {
+  const { locale } = useI18n();
   const reconnect = reconnectOf(item.title, item.detail);
   if (reconnect) {
     return (
@@ -2917,7 +3088,7 @@ function NoticeTurnRow({
         ) : (
           <DesktopIcon name="check-circle" size="xs" />
         )}
-        <span>{reconnectLabel(reconnect, isTurnActive)}</span>
+        <span>{reconnectLabel(reconnect, isTurnActive, locale)}</span>
       </div>
     );
   }
@@ -2928,7 +3099,7 @@ function NoticeTurnRow({
         size="sm"
       />
       <div>
-        <div style={{ fontWeight: 500, color: "var(--ls-fg)" }}>{item.title}</div>
+        <div className="ls-notice-card__title">{item.title}</div>
         {item.detail && <div>{item.detail}</div>}
       </div>
     </div>
@@ -2942,8 +3113,9 @@ function ErrorTurnCard({
   item: Extract<TimelineItem, { kind: "error" }>;
 }) {
   const copy = useSessionCopy();
+  const { locale } = useI18n();
   const [detailOpen, setDetailOpen] = useState(false);
-  const presented = useMemo(() => presentError(item), [item]);
+  const presented = useMemo(() => presentError(item, locale), [item, locale]);
   return (
     <div className="ls-error-card" role="alert">
       <div className="ls-error-title">
@@ -2998,22 +3170,21 @@ function PermissionResultRow({
     <div
       className="ls-permission-result-row"
       data-permission-outcome={outcome}
-      style={{
-        display: "flex",
-        alignItems: "center",
-        gap: 6,
-        fontSize: 12,
-        color: "var(--ls-fg-3)",
-      }}
     >
       <DesktopIcon name={iconName} size="xs" />
-      <span>{item.title}</span>
-      {item.optionName && <span>· {item.optionName}</span>}
+      <span className="ls-permission-result-row__title" title={item.title}>
+        {item.title}
+      </span>
+      {item.optionName && (
+        <span className="ls-permission-result-row__outcome">· {item.optionName}</span>
+      )}
       {outcome === "denied" && !item.optionName && (
-        <span>· {t("desktop.timeline.declined")}</span>
+        <span className="ls-permission-result-row__outcome">
+          · {t("desktop.timeline.declined")}
+        </span>
       )}
       {outcome === "closed_unknown" && !item.optionName && (
-        <span>· {unknownReasonLabel}</span>
+        <span className="ls-permission-result-row__outcome">· {unknownReasonLabel}</span>
       )}
     </div>
   );
@@ -3026,15 +3197,7 @@ function DriverChangeRow({
 }) {
   const t = useT();
   return (
-    <div
-      style={{
-        display: "flex",
-        alignItems: "center",
-        gap: 6,
-        fontSize: 12,
-        color: "var(--ls-fg-3)",
-      }}
-    >
+    <div className="ls-driver-change-row">
       <DesktopIcon name="terminal" size="xs" />
       <span>
         {item.driver === "desktop"
@@ -3086,7 +3249,8 @@ function LiveTurnRow({
 }) {
   const { locale, t } = useI18n();
   const copy = useSessionCopy();
-  const activity = useMemo(() => liveActivity(view), [view]);
+  const activity = useMemo(() => liveActivity(view, locale), [locale, view]);
+  const mode = useMemo(() => liveTurnMode(view), [view]);
   const [now, setNow] = useState(() => Date.now());
   // The shared activity model words its three fixed states in Chinese; a tool's own running
   // text passes through as the agent reported it.
@@ -3095,26 +3259,27 @@ function LiveTurnRow({
   // above: saying it again here reads as two things running, so only the turn's time is left.
   const quiet = !pendingLabel && Boolean(activity.echo) && !waiting;
   const activityLabel = activity.waiting
-    ? t("desktop.timeline.waitingConfirm")
+    ? t(activity.question ? "desktop.timeline.waitingAnswer" : "desktop.timeline.waitingConfirm")
     : asking
       ? t("desktop.timeline.waitingAnswer")
       : quiet
         ? copy.turnElapsed
-        : activity.label === "思考中…"
-          ? translateCore(locale, "session.thinking")
-          : activity.label;
+        : activity.label;
 
+  const windowVisible = useWindowVisible();
   useEffect(() => {
-    if (!activity.startedAt) return;
+    if (!activity.startedAt || !windowVisible) return;
+    setNow(Date.now());
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [activity.startedAt]);
+  }, [activity.startedAt, windowVisible]);
 
   const elapsedMs = activity.startedAt ? Math.max(0, now - activity.startedAt) : 0;
 
   return (
     <div className="ls-live-row" role="status" data-quiet={quiet ? "true" : undefined}>
       {quiet ? null : <StatusDot tone={waiting ? "waiting" : "running"} />}
+      {mode && !pendingLabel && <span className="ls-live-mode">{turnModeLabel(mode, locale)}</span>}
       <span className="ls-live-label">{pendingLabel ?? activityLabel}</span>
       {!pendingLabel && elapsedMs >= ELAPSED_FROM && (
         <span className="ls-live-elapsed">{formatDurationMs(elapsedMs)}</span>

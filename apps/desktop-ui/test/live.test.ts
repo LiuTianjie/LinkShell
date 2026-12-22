@@ -29,6 +29,18 @@ import {
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+// The dock renders the settings popover on every render of its own, so counting the popover's
+// renders counts the dock's.
+const dockRenders = vi.hoisted(() => ({ count: 0 }));
+vi.mock("../src/features/remote/LiveSettingsPopover", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/features/remote/LiveSettingsPopover")>();
+  function CountedLiveSettingsPopover(props: Parameters<typeof actual.LiveSettingsPopover>[0]) {
+    dockRenders.count += 1;
+    return actual.LiveSettingsPopover(props);
+  }
+  return { ...actual, LiveSettingsPopover: CountedLiveSettingsPopover };
+});
+
 interface MockLink {
   link: HostLink;
   calls: Array<{ method: string; params: unknown }>;
@@ -704,6 +716,37 @@ describe("LiveHud & LiveSettingsPopover", () => {
     expect(container.textContent).toContain("你：打开 Chrome");
     expect(container.textContent).toContain("⚡ 打开 Google Chrome");
     expect(container.textContent).toContain("Dive：已经帮你打开了");
+  });
+
+  it("re-renders only the bubbles, not the dock, for each streamed transcript delta", async () => {
+    const mock = createMockLink();
+    const ctrl = createLiveController();
+    ctrl.attachLink(mock.link);
+    await act(async () => {
+      await ctrl.loadCapabilities();
+      await ctrl.start();
+      root.render(createElement(LiveHud, { controller: ctrl }));
+    });
+    // Answer the memory opt-in first: while it is up the bubbles stay hidden.
+    await act(async () => {
+      mock.emit("live.memory", {
+        needsPrompt: false,
+        prompted: true,
+        optedIn: false,
+        includeBookmarks: false,
+        scanning: false,
+        markdown: "",
+        counts: { projects: 0, apps: 0, urls: 0, bookmarks: 0, total: 0 },
+      } satisfies LiveMemorySnapshot);
+    });
+    const settled = dockRenders.count;
+    for (const [index, text] of ["Open", "Open Chr", "Open Chrome"].entries()) {
+      await act(async () => {
+        mock.emit("live.transcript", { liveId: "live-1", id: "u1", role: "user", text, final: false, ts: index });
+      });
+    }
+    expect(container.querySelector(".ls-live-bubbles")?.textContent).toContain("Open Chrome");
+    expect(dockRenders.count).toBe(settled);
   });
 
   it("renders Dive Memory section in LiveSettingsPopover with edit, rescan, and clear", async () => {

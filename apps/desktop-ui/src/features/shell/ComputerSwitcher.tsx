@@ -10,7 +10,7 @@ import {
   fusionStore,
   useActiveDesktopPlatform,
   useI18n,
-  useManagement,
+  useLocalHostState,
   useRouter,
   type Computer,
 } from "../../core";
@@ -59,7 +59,7 @@ export function ComputerSwitcher({
   const setConnectModalOpen = useRouter((s) => s.setConnectModalOpen);
 
   const linkStatus = useConnectionStore(activeConnection, (s) => s.status);
-  const mgmt = useManagement();
+  const mgmt = useLocalHostState();
   const activeComputer: Computer | undefined =
     activeConnection?.computer ?? localComputer ?? computers[0];
   const emptyBrowser =
@@ -225,7 +225,7 @@ export function ComputerSwitcher({
                     </span>
 
                     {isSelected ? (
-                      <DesktopIcon name="check" size="sm" style={{ color: "var(--ls-accent)" }} />
+                      <DesktopIcon name="check" size="sm" className="computer-switcher-row__check" />
                     ) : null}
                   </button>
 

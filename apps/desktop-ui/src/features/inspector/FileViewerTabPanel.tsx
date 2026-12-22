@@ -1224,6 +1224,10 @@ export function FileViewerTabPanel({
     return { startIdx, endIdx };
   }, [clampedScrollTop, isVirtualized, sourceLineHeightPx, sourceLines.length, sourceViewportHeight]);
 
+  // Read through a ref: with the height as a dependency, resizing the window or the dock gave
+  // this callback a new identity and the find effect below snapped back to the active match.
+  const sourceViewportHeightRef = useRef(sourceViewportHeight);
+  sourceViewportHeightRef.current = sourceViewportHeight;
   const scrollSourceToLine = useCallback(
     (lineNumber: number) => {
       const el = sourcePreRef.current;
@@ -1232,7 +1236,7 @@ export function FileViewerTabPanel({
         const viewport =
           el.clientHeight > 0
             ? el.clientHeight
-            : sourceViewportHeight || DEFAULT_VIEWPORT_HEIGHT_PX;
+            : sourceViewportHeightRef.current || DEFAULT_VIEWPORT_HEIGHT_PX;
         const clampedLine = Math.min(
           Math.max(1, lineNumber),
           Math.max(1, sourceLines.length),
@@ -1256,7 +1260,7 @@ export function FileViewerTabPanel({
         row?.scrollIntoView({ block: "center" });
       }
     },
-    [isVirtualized, sourceLineHeightPx, sourceLines.length, sourceViewportHeight],
+    [isVirtualized, sourceLineHeightPx, sourceLines.length],
   );
 
   // Position `<textarea>` cursor and scrollTop at the active `#L` or viewed line on entering Edit.
@@ -1659,17 +1663,29 @@ export function FileViewerTabPanel({
                 type="button"
                 className="inspector-segmented-btn"
                 aria-pressed={markdownMode === "preview"}
+                title={t("desktop.inspector.preview")}
                 onClick={() => setMarkdownMode("preview")}
               >
-                {t("desktop.inspector.preview")}
+                <span className="inspector-segmented-btn__icon" aria-hidden="true">
+                  <DesktopIcon name="eye" size="xs" />
+                </span>
+                <span className="inspector-segmented-btn__label">
+                  {t("desktop.inspector.preview")}
+                </span>
               </button>
               <button
                 type="button"
                 className="inspector-segmented-btn"
                 aria-pressed={markdownMode === "source"}
+                title={t("desktop.inspector.source")}
                 onClick={() => setMarkdownMode("source")}
               >
-                {t("desktop.inspector.source")}
+                <span className="inspector-segmented-btn__icon" aria-hidden="true">
+                  <DesktopIcon name="code" size="xs" />
+                </span>
+                <span className="inspector-segmented-btn__label">
+                  {t("desktop.inspector.source")}
+                </span>
               </button>
             </div>
           ) : null}
@@ -1681,6 +1697,7 @@ export function FileViewerTabPanel({
                   size="xs"
                   variant="primary"
                   shortcut="Mod+S"
+                  tooltip={t("desktop.inspector.saveFile")}
                   loading={saving}
                   disabled={!isDirty}
                   onClick={() => {
@@ -1734,6 +1751,7 @@ export function FileViewerTabPanel({
                     size="xs"
                     variant="secondary"
                     leadingIcon="edit"
+                    tooltip={ti("editFile")}
                     disabled={loadedFile.truncated}
                     disabledReason={
                       loadedFile.truncated ? ti("truncatedNote") : undefined
@@ -1807,6 +1825,7 @@ export function FileViewerTabPanel({
                 variant="secondary"
                 leadingIcon="external-link"
                 trailingIcon="chevron-down"
+                tooltip={t("desktop.inspector.openIn")}
               >
                 {ti("openShort")}
               </Button>
@@ -1988,7 +2007,7 @@ export function FileViewerTabPanel({
             title={displayRelPath}
             description={fileError}
             actions={
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+              <div className="ls-empty-state__button-row">
                 {online ? (
                   <Button
                     size="sm"
@@ -2123,7 +2142,7 @@ export function FileViewerTabPanel({
             onKeyDown={handleEditorKeyDown}
           />
         ) : html !== undefined ? (
-          <><iframe sandbox="" title={t("desktop.inspector.preview")} referrerPolicy="no-referrer" srcDoc={html} style={{ border: 0, width: "100%", flex: 1, minHeight: 240 }} />{loadMoreBanner}</>
+          <><iframe sandbox="" title={t("desktop.inspector.preview")} referrerPolicy="no-referrer" srcDoc={html} className="ls-file-html-preview" />{loadMoreBanner}</>
         ) : isMarkdownPath(loadedFile.path) && markdownMode === "preview" ? (
           <div ref={markdownBodyRef} className="inspector-markdown-body ls-markdown">
             {loadMoreBanner}

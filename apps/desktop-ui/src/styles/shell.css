@@ -28,7 +28,7 @@
     flex-direction: column;
     background-color: var(--ls-popover);
     border: var(--ls-hairline) solid var(--ls-border-strong);
-    border-radius: 10px;
+    border-radius: var(--ls-radius-xl);
     box-shadow: var(--ls-shadow-popover);
     overflow: clip;
     transition: opacity 140ms ease-out, transform 140ms ease-out;
@@ -101,7 +101,7 @@
     gap: 7px;
     padding-inline: 8px;
     border: var(--ls-hairline) solid var(--ls-border);
-    border-radius: 7px;
+    border-radius: var(--ls-radius-sm);
     background-color: var(--ls-control-bg);
     box-shadow: var(--ls-shadow-control);
     color: var(--ls-fg);
@@ -285,6 +285,10 @@
     font-size: 12px;
     color: var(--ls-fg-3);
     font-variant-numeric: tabular-nums;
+  }
+
+  .computer-switcher-row__check {
+    color: var(--ls-accent);
   }
 
   .computer-switcher-row__actions {
@@ -566,14 +570,27 @@
   .sidebar-scope-switch {
     display: inline-flex;
     align-items: center;
+    flex: 0 1 auto;
+    min-inline-size: 0;
     padding: 1px;
-    border-radius: 5px;
+    border-radius: var(--ls-radius-sm);
     background-color: var(--ls-inset);
     border: var(--ls-hairline) solid var(--ls-border);
   }
 
+  .sidebar-sessions-scope-bar__label {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  /* English and Japanese labels are wider than the sidebar: cut them, never wrap in a 19px box. */
   .sidebar-scope-switch__btn {
     block-size: 19px;
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     padding-inline: 6px;
     border: 0;
     border-radius: 4px;
@@ -1020,7 +1037,7 @@
     gap: 5px;
     padding-inline: 8px;
     border: 0;
-    border-radius: 5px;
+    border-radius: var(--ls-radius-sm);
     background: transparent;
     color: var(--ls-fg-3);
     font-size: 12px;
@@ -1165,6 +1182,10 @@
     flex: 0 1 auto;
   }
 
+  .workspace-title-primary__accent-icon {
+    color: var(--ls-accent);
+  }
+
   .workspace-breadcrumb-sep {
     flex-shrink: 0;
     font-size: 12px;
@@ -1186,7 +1207,7 @@
     gap: 5px;
     padding-inline: 6px;
     border: 0;
-    border-radius: 5px;
+    border-radius: var(--ls-radius-xs);
     background: transparent;
     color: var(--ls-fg-3);
     font-size: 12px;
@@ -1224,7 +1245,7 @@
     gap: 5px;
     padding-inline: 7px;
     border: var(--ls-hairline) solid var(--ls-border-subtle);
-    border-radius: 5px;
+    border-radius: var(--ls-radius-sm);
     background-color: var(--ls-bg);
     color: var(--ls-fg-2);
     font-size: 12px;
@@ -1244,7 +1265,10 @@
     outline-offset: -2px;
   }
 
+  /* The name beside it gives way, never this: two characters wrapped in a 24px chip stack. */
   .workspace-computer-chip__tag {
+    flex-shrink: 0;
+    white-space: nowrap;
     font-size: 12px;
     color: var(--ls-fg-3);
   }
@@ -1259,6 +1283,29 @@
   .workspace-topbar__sidebar-toggle {
     flex-shrink: 0;
     -webkit-app-region: no-drag;
+  }
+
+  .workspace-host-outdated-banner {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    block-size: 24px;
+    padding-inline: 8px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid color-mix(in oklab, var(--ls-waiting) 32%, var(--ls-border));
+    background-color: var(--ls-waiting-soft);
+    color: var(--ls-waiting);
+    font: inherit;
+    font-size: var(--ls-text-sm);
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    -webkit-app-region: no-drag;
+  }
+
+  .workspace-host-outdated-banner:hover {
+    border-color: color-mix(in oklab, var(--ls-waiting) 56%, var(--ls-border));
   }
 
   /* The open inspector carries its own toggle at the same window edge; one is enough. */
@@ -1401,9 +1448,11 @@
     background-color: var(--ls-control-bg);
     box-shadow: var(--ls-shadow-control);
     color: var(--ls-fg-2);
-    font-size: 12px;
+    font-size: var(--ls-text-sm);
     font-weight: 500;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex-shrink: 0;
     cursor: pointer;
   }
 
@@ -1533,8 +1582,12 @@
     gap: 8px;
   }
 
+  /* `overflow: clip` alone keeps a flex item's automatic minimum width; `min-inline-size: 0`
+     lets the title and the sub line shrink to their ellipsis. */
   .command-center__item-title {
-    font-size: 13px;
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    font-size: var(--ls-text-base);
     font-weight: 500;
     overflow: clip;
     text-overflow: ellipsis;
@@ -1542,7 +1595,9 @@
   }
 
   .command-center__item-sub {
-    font-size: 12px;
+    flex: 1 1 0;
+    min-inline-size: 0;
+    font-size: var(--ls-text-sm);
     color: var(--ls-fg-3);
     overflow: clip;
     text-overflow: ellipsis;
@@ -1615,7 +1670,8 @@
 
   .shell-page__title {
     margin: 0;
-    font-size: 18px;
+    font-size: var(--ls-text-xl);
+    line-height: var(--ls-leading-xl);
     font-weight: 600;
     letter-spacing: -0.015em;
     color: var(--ls-fg);
@@ -1641,6 +1697,29 @@
     justify-content: space-between;
     gap: 12px;
     flex-wrap: wrap;
+  }
+
+  .shell-toolbar-search {
+    flex: 1 1 260px;
+    min-inline-size: 0;
+    max-inline-size: 360px;
+  }
+
+  .shell-page.shell-page--centered {
+    display: flex;
+    align-items: center;
+  }
+
+  .shell-new-session-host {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .home-fusion-row__icon {
+    color: var(--ls-accent);
   }
 
   /* Sculpted Primary Button Keycap Override inside Shell Views (monochrome CTA) */
@@ -1685,7 +1764,7 @@
     justify-content: space-between;
     gap: 14px;
     padding: 12px 14px;
-    border-radius: 9px;
+    border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-card);
     box-shadow: var(--ls-shadow-card);
@@ -1731,7 +1810,7 @@
   .home-recent-list {
     display: flex;
     flex-direction: column;
-    border-radius: 9px;
+    border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-card);
     box-shadow: var(--ls-shadow-card);
@@ -1800,7 +1879,7 @@
     max-inline-size: 100%;
     display: flex;
     flex-direction: column;
-    border-radius: 10px;
+    border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-card);
     box-shadow: var(--ls-shadow-card);
@@ -2061,7 +2140,7 @@
     padding-inline: 8px;
     margin-block-start: 2px;
     border: 0;
-    border-radius: 5px;
+    border-radius: var(--ls-radius-sm);
     background: transparent;
     color: var(--ls-fg-3);
     font-size: 12px;
@@ -2074,6 +2153,7 @@
   }
 
   .ls-entity-row__main .ls-badge {
+    flex-shrink: 1;
     max-inline-size: 160px;
     min-inline-size: 0;
     overflow: clip;
@@ -2192,7 +2272,7 @@
   .unlock-card {
     inline-size: min(380px, 100%);
     padding: 24px;
-    border-radius: 12px;
+    border-radius: var(--ls-radius-xl);
     border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-card);
     box-shadow: var(--ls-shadow-island);
@@ -2259,9 +2339,11 @@
   }
 
   /* Shell notice host: failed actions surface here instead of vanishing */
+  /* Top right, below the title bar and the tab strip: at the bottom right it sat on the composer's
+     send button and on the inspector's bottom dock. */
   .shell-notice {
     position: fixed;
-    inset-block-end: 16px;
+    inset-block-start: calc(var(--chrome-h) + var(--surface-tabs-h) + 8px);
     inset-inline-end: 16px;
     z-index: 60;
     max-inline-size: min(420px, calc(100vw - 32px));
@@ -2269,13 +2351,13 @@
     align-items: flex-start;
     gap: 8px;
     padding: 10px 8px 10px 12px;
-    border-radius: var(--ls-radius-xl);
+    border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid color-mix(in srgb, var(--ls-danger) 36%, var(--ls-border));
     background-color: var(--ls-popover);
     box-shadow: var(--ls-shadow-popover);
     color: var(--ls-fg);
-    font-size: 13px;
-    line-height: 1.45;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
   }
 
   .shell-notice__icon {
@@ -2375,12 +2457,14 @@
 
   .unlock-card__subtitle {
     margin: 0;
-    font-size: 13px;
+    font-size: var(--ls-text-base);
     color: var(--ls-fg-2);
+    overflow-wrap: anywhere;
   }
 
   .unlock-card__actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: flex-end;
     gap: 8px;

@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { useStore } from "zustand";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createStore, useStore, type StoreApi } from "zustand";
 import type { ClientState } from "@linkshell/client-core";
 import type { MachineInfo } from "@linkshell/wire";
 import {
@@ -48,40 +48,34 @@ export function platformIconFor(platform?: string): DesktopIconName {
   return "computer-pc";
 }
 
-function subscribeConnectionStore(
-  connection: Connection | undefined,
-  onStoreChange: () => void,
-): () => void {
-  if (!connection) return () => {};
-  return connection.store.subscribe(onStoreChange);
-}
+// A stand-in store keeps the hook order fixed when there is no connection yet.
+const NO_CONNECTION_STORE = createStore<Partial<ClientState>>(() => ({}));
 
 export function useRemoteComputer(
   computerKey: string,
   options?: { retainStreams?: boolean },
 ): ResolvedRemoteComputer {
   const { locale } = useI18n();
-  const engineState = useStore(engine.state);
+  // Field selectors: the whole engine state is replaced on every computer
+  // list or status change, and this hook sits above the ~2000-line screen page.
+  const engineComputers = useStore(engine.state, (s) => s.computers);
+  const engineLocalComputer = useStore(engine.state, (s) => s.localComputer);
+  const engineConnection = useStore(engine.state, (s) => s.connection);
   const names = useStore(computerNames.store);
   const retainStreams = options?.retainStreams ?? false;
 
   const computer = useMemo(() => {
     const matched = computerAtKey(
-      engineState.computers,
+      engineComputers,
       computerKey,
-      engineState.localComputer,
+      engineLocalComputer,
     );
     if (matched) return matched;
-    if (engineState.connection?.computer.key === computerKey) {
-      return engineState.connection.computer;
+    if (engineConnection?.computer.key === computerKey) {
+      return engineConnection.computer;
     }
     return undefined;
-  }, [
-    computerKey,
-    engineState.computers,
-    engineState.localComputer,
-    engineState.connection,
-  ]);
+  }, [computerKey, engineComputers, engineLocalComputer, engineConnection]);
 
   const computerRef = useRef<Computer | undefined>(computer);
   computerRef.current = computer;
@@ -112,19 +106,21 @@ export function useRemoteComputer(
   }, [resolvedComputerKey, hasComputer, retainStreams]);
 
   const activeMatchingConnection =
-    engineState.connection &&
-    (engineState.connection.computer.key === computerKey ||
-      (computer && engineState.connection.computer.key === computer.key))
-      ? engineState.connection
+    engineConnection &&
+    (engineConnection.computer.key === computerKey ||
+      (computer && engineConnection.computer.key === computer.key))
+      ? engineConnection
       : undefined;
 
   const connection = retainedConnection ?? activeMatchingConnection;
 
-  const clientState = useSyncExternalStore<ClientState | undefined>(
-    (listener) => subscribeConnectionStore(connection, listener),
-    () => connection?.store.getState(),
-    () => undefined,
-  );
+  // Only `status` and `machine` are read: subscribing to the whole client
+  // store re-rendered the screen and Fusion pages on every streamed event of
+  // any agent on that computer, also while the page was retained hidden.
+  const connectionStore = (connection?.store ??
+    NO_CONNECTION_STORE) as StoreApi<Partial<ClientState>>;
+  const clientStatus = useStore(connectionStore, (s) => s.status);
+  const clientMachine = useStore(connectionStore, (s) => s.machine);
 
   const displayName = useMemo(() => {
     if (!computer) {
@@ -138,14 +134,12 @@ export function useRemoteComputer(
     return computerName(computer, names);
   }, [computer, computerKey, locale, names]);
 
-  const remotePlatform =
-    clientState?.machine?.platform ?? computer?.machine.platform;
-  const linkStatus = clientState?.status ?? (computer?.machine.online ? "online" : "offline");
-  const online = Boolean(
-    clientState?.status === "online" || computer?.machine.online,
-  );
+  const remotePlatform = clientMachine?.platform ?? computer?.machine.platform;
+  const linkStatus =
+    clientStatus ?? (computer?.machine.online ? "online" : "offline");
+  const online = Boolean(clientStatus === "online" || computer?.machine.online);
   const statusTone: StatusDotTone =
-    clientState?.status === "connecting"
+    clientStatus === "connecting"
       ? "waiting"
       : online
         ? "ok"
@@ -160,7 +154,7 @@ export function useRemoteComputer(
     online,
     linkStatus,
     statusTone,
-    machineInfo: clientState?.machine,
+    machineInfo: clientMachine,
   };
 }
 

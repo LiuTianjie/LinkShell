@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactElement } from "react";
 import { useStore } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 import {
   dateLocaleTag,
   membershipTierLabel,
@@ -74,7 +75,19 @@ export function SignInPairModal(props: {
 }): ReactElement {
   const { open, initialTab = "account", onOpenChange } = props;
   const { locale, tCore, ts } = useSystemI18n();
-  const engineState = useStore(engine.state);
+  // This modal stays mounted while closed; the whole engine state changes with every relay
+  // status, LAN host and computer update, so read only the fields it shows.
+  const engineState = useStore(
+    engine.state,
+    useShallow((s) => ({
+      gateway: s.gateway,
+      locked: s.locked,
+      account: s.account,
+      accountUserId: s.accountUserId,
+      localComputer: s.localComputer,
+      connection: s.connection,
+    })),
+  );
   const titleId = useId();
   const descId = useId();
 

@@ -106,8 +106,8 @@ export function ApprovalCard({
               option,
               label: questionOptionName(option),
             }))
-          : permissionChoices(permission.options),
-      [asks, permission.options],
+          : permissionChoices(permission.options, locale),
+      [asks, locale, permission.options],
     );
 
   const validationError = useMemo(() => {
@@ -376,7 +376,6 @@ export function ApprovalCard({
                 className="ls-approval-pre"
                 tabIndex={0}
                 aria-label={copy.toolParamsAria}
-                style={{ marginTop: 6 }}
               >
                 {rawInputText}
               </pre>
@@ -538,7 +537,7 @@ function QuestionFieldset({
       {(question.header || !hidePromptText) && (
         <legend className="ls-question-legend">
           {question.header && (
-            <Badge tone="neutral" style={{ marginInlineEnd: 6 }}>
+            <Badge tone="neutral" className="ls-question-legend__header">
               {question.header}
             </Badge>
           )}
@@ -610,7 +609,7 @@ function QuestionFieldset({
                 </span>
               </label>
               {otherOpen && (
-                <div style={{ marginTop: 6 }}>
+                <div className="ls-question-other-input">
                   <Input
                     type={question.secret ? "password" : "text"}
                     value={answer?.other ?? ""}
@@ -728,7 +727,7 @@ export function AsyncQuestionsBar({
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+    <div className="ls-async-question-list">
       {questions.map((question) => {
         const draft = drafts[question.id] ?? "";
         const isBusy = busyId === question.id;
@@ -739,13 +738,13 @@ export function AsyncQuestionsBar({
                 <DesktopIcon name="help-circle" size="xs" />
               </span>
               <span className="ls-approval-title">{question.title}</span>
-              <span className="ls-question-recommended-pill" style={{ marginInlineStart: "auto" }}>
+              <span className="ls-question-recommended-pill ls-async-question-badge">
                 {copy.asyncQuestionBadge}
               </span>
             </div>
             <div className="ls-async-question-body">
               {question.options.length > 0 && (
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                <div className="ls-async-question-options">
                   {question.options.map((opt) => {
                     const { text } = recommendedLabel(opt);
                     return (
@@ -753,6 +752,7 @@ export function AsyncQuestionsBar({
                         key={opt}
                         variant="secondary"
                         size="sm"
+                        className="ls-async-question-option"
                         disabled={!online || isBusy}
                         onClick={() => void sendReply(question, opt)}
                       >
@@ -762,7 +762,7 @@ export function AsyncQuestionsBar({
                   })}
                 </div>
               )}
-              <div style={{ display: "flex", gap: 6 }}>
+              <div className="ls-async-question-reply">
                 <Input
                   value={draft}
                   placeholder={copy.answerPlaceholder}

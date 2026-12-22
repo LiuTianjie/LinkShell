@@ -497,7 +497,7 @@ export function ArchiveView() {
         </div>
 
         <div className="shell-toolbar-bar">
-          <div style={{ flex: "1 1 260px", maxInlineSize: "340px", minInlineSize: 0 }}>
+          <div className="shell-toolbar-search">
             <Input
               size="md"
               leadingIcon="search"

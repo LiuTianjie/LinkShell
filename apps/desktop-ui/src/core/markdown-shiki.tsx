@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   grammarFor,
   grammarForPath,
@@ -7,6 +7,7 @@ import {
   type HighlightToken,
 } from "./shiki-grammars";
 import type { ShikiWorkerRequest, ShikiWorkerResponse } from "./shiki-worker";
+import { isWindowVisible } from "./window-visibility";
 
 export { grammarFor, grammarForPath, loadableGrammars, type HighlightToken };
 
@@ -140,11 +141,16 @@ export function useHighlight(
   enabled = true,
 ): HighlightToken[][] | undefined {
   const grammar = grammarFor(language);
-  const key = grammar && `${grammar}\0${code}`;
+  // One key string per (grammar, code): building it, and hashing it for the cache lookup, is
+  // O(length), and a multi-MB file re-renders on every scroll commit and keystroke.
+  const key = useMemo(
+    () => (enabled && grammar ? `${grammar}\0${code}` : undefined),
+    [code, enabled, grammar],
+  );
   const [result, setResult] = useState<{ key: string; tokens: HighlightToken[][] }>();
 
   useEffect(() => {
-    if (!enabled || !key || !grammar || tokenCache.has(key) || !worthHighlighting(code)) return;
+    if (!key || !grammar || tokenCache.has(key) || !worthHighlighting(code)) return;
     let alive = true;
     void requestTokens(key, code, grammar)
       .then((tokens) => {
@@ -154,7 +160,7 @@ export function useHighlight(
     return () => {
       alive = false;
     };
-  }, [code, enabled, grammar, key]);
+  }, [code, grammar, key]);
 
   if (!key) return undefined;
   return result?.key === key ? result.tokens : tokenCache.get(key);
@@ -285,7 +291,8 @@ function safeUtf16SliceEnd(text: string, end: number): number {
 }
 
 const nowSeconds = () => nowMs() / 1000;
-const isDocHidden = () => typeof document !== "undefined" && document.hidden;
+// A hidden Electron window keeps `document.hidden` false: ask the window too, so text is not paced out to no one.
+const isDocHidden = () => !isWindowVisible() || (typeof document !== "undefined" && document.hidden);
 
 export function useSmoothText(text: string, streaming: boolean): string {
   const release = useRef<SmoothRelease | null>(null);

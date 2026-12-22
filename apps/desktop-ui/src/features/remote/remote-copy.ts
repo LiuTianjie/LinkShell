@@ -678,7 +678,7 @@ const JA_COPY = (locale: Locale): RemoteCopy => ({
   screenQualityTitle: "画質とコーデック設定",
   screenCodecLabel: "ビデオコーデック",
   screenControlActive: "操作中",
-  screenControlViewOnly: "表示のみ",
+  screenControlViewOnly: "閲覧のみ",
   screenFullscreenEnter: "フルスクリーン",
   screenFullscreenExit: "フルスクリーン終了",
   screenKeysCaptureLabel: "システムショートカットを転送",
@@ -791,10 +791,56 @@ const REMOTE_MESSAGES: Phrase[] = [
   { zh: "未找到对应的远端电脑，请先打开 LinkShell 检查连接", en: "That remote computer wasn't found. Open LinkShell and check the connection.", ja: "リモートコンピュータが見つかりません。LinkShell を開いて接続を確認してください。" },
   { zh: "远端电脑设置了访问密码，请先在 LinkShell 中解锁", en: "The remote computer has an access password. Unlock it in LinkShell first.", ja: "リモートコンピュータにアクセスパスワードが設定されています。先に LinkShell でロックを解除してください。" },
   { zh: "连接远端电脑超时，请检查网络或网关状态", en: "Connecting to the remote computer timed out. Check the network or the gateway.", ja: "リモートコンピュータへの接続がタイムアウトしました。ネットワークまたはゲートウェイを確認してください。" },
+  // Worded by LinkShell.app (the native picture, Fusion): matched here by their Chinese text.
+  { zh: "无法创建原生画面通道", en: "Couldn't open the native picture channel.", ja: "ネイティブ画面のチャネルを作成できません。" },
+  { zh: "原生画面进程已退出，请重新连接", en: "The native picture process quit. Reconnect.", ja: "ネイティブ画面のプロセスが終了しました。再接続してください。" },
+  { zh: "原生画面连接已关闭，请重新连接", en: "The native picture connection closed. Reconnect.", ja: "ネイティブ画面の接続が閉じられました。再接続してください。" },
+  { zh: "原生画面进程未就绪，请重新连接", en: "The native picture process isn't ready. Reconnect.", ja: "ネイティブ画面のプロセスが準備できていません。再接続してください。" },
+  { zh: "原生画面协商队列已满，请重新连接", en: "The native picture negotiation queue is full. Reconnect.", ja: "ネイティブ画面のネゴシエーションが混み合っています。再接続してください。" },
+  { zh: "这台 Mac 无法使用 Metal 显示远程桌面", en: "This Mac can't use Metal to show the remote desktop.", ja: "この Mac では Metal でリモートデスクトップを表示できません。" },
+  { zh: "原生屏幕纹理缓存初始化失败", en: "The native screen's texture cache couldn't start.", ja: "ネイティブ画面のテクスチャキャッシュを初期化できませんでした。" },
+  { zh: "原生屏幕渲染初始化失败", en: "The native screen's renderer couldn't start.", ja: "ネイティブ画面のレンダラを初期化できませんでした。" },
+  { zh: "无法与显示器刷新同步，请重新连接", en: "Couldn't sync with the display's refresh. Reconnect.", ja: "ディスプレイのリフレッシュと同期できません。再接続してください。" },
+  { zh: "原生屏幕收到不支持的硬件像素格式", en: "The native screen received a pixel format it can't show.", ja: "ネイティブ画面が未対応のピクセル形式を受信しました。" },
+  { zh: "原生屏幕纹理创建失败", en: "The native screen couldn't create a texture.", ja: "ネイティブ画面のテクスチャを作成できませんでした。" },
+  { zh: "远程桌面渲染失败，请重新连接", en: "The remote desktop failed to render. Reconnect.", ja: "リモートデスクトップを描画できませんでした。再接続してください。" },
+  { zh: "远程电脑尚未允许控制，请在该电脑授予辅助功能权限后重试", en: "The remote computer doesn't allow control yet. Grant Accessibility there, then try again.", ja: "リモートコンピュータが操作を許可していません。そのコンピュータでアクセシビリティを許可してからもう一度お試しください。" },
+  { zh: "原生 UDP 直连中断，请重新连接", en: "The direct UDP connection was interrupted. Reconnect.", ja: "UDP の直接接続が中断しました。再接続してください。" },
+  { zh: "原生 UDP 直连已断开，请重新连接", en: "The direct UDP connection dropped. Reconnect.", ja: "UDP の直接接続が切れました。再接続してください。" },
+  { zh: "控制连接已中断，请重新连接", en: "The control connection was interrupted. Reconnect.", ja: "操作用の接続が中断しました。再接続してください。" },
+  { zh: "原生视频直连已中断，请重新连接", en: "The direct video connection was interrupted. Reconnect.", ja: "ビデオの直接接続が中断しました。再接続してください。" },
+  { zh: "所选显示器已断开", en: "The selected display was disconnected.", ja: "選択したディスプレイが切断されました。" },
+  { zh: "屏幕配置无效，或所选显示器已断开", en: "The screen settings are invalid, or the selected display was disconnected.", ja: "画面の設定が無効か、選択したディスプレイが切断されました。" },
+  { zh: "电脑还没有允许 LinkShell 录制屏幕", en: "The computer doesn't allow LinkShell to record the screen yet.", ja: "コンピュータが LinkShell の画面収録を許可していません。" },
+  { zh: "硬件解码画面无法共享，请重新连接", en: "The hardware-decoded picture can't be shared. Reconnect.", ja: "ハードウェアデコードした画面を共有できません。再接続してください。" },
+  { zh: "此 Mac 不支持远程桌面硬件解码", en: "This Mac doesn't support hardware decoding for the remote desktop.", ja: "この Mac はリモートデスクトップのハードウェアデコードに対応していません。" },
+  { zh: "已取消安装虚拟麦克风驱动", en: "Installing the virtual microphone driver was cancelled.", ja: "仮想マイクドライバのインストールをキャンセルしました。" },
+  { zh: "本机的融合应用反复退出，已停止自动重新打开；远端应用仍在运行", en: "The Fusion app on this computer kept quitting, so it is no longer reopened; the remote app is still running.", ja: "このコンピュータの融合アプリが繰り返し終了したため、自動で開き直すのを止めました。リモートのアプリは動作中です。" },
+  { zh: "电脑返回了无效的视频协商信息", en: "The computer sent an invalid video negotiation message.", ja: "コンピュータから無効なビデオネゴシエーション情報が返されました。" },
+  { zh: "远端电脑尚未允许控制，请在该电脑授予辅助功能权限后重试", en: "The remote computer doesn't allow control yet. Grant Accessibility there, then try again.", ja: "リモートコンピュータが操作を許可していません。そのコンピュータでアクセシビリティを許可してからもう一度お試しください。" },
+  { zh: "融合视频连接无法启动", en: "The Fusion video connection couldn't start.", ja: "融合モードのビデオ接続を開始できません。" },
+  { zh: "融合视频格式协商失败", en: "Fusion couldn't agree on a video format.", ja: "融合モードのビデオ形式を決められませんでした。" },
+  { zh: "无法应答远端的融合视频", en: "Couldn't answer the remote's Fusion video.", ja: "リモートの融合ビデオに応答できません。" },
+  { zh: "融合视频应答失败", en: "Answering the Fusion video failed.", ja: "融合ビデオの応答に失敗しました。" },
+  { zh: "融合视频连接超时，请检查网络后重新连接", en: "The Fusion video connection timed out. Check the network, then reconnect.", ja: "融合ビデオの接続がタイムアウトしました。ネットワークを確認してから再接続してください。" },
+  { zh: "融合视频连接已中断", en: "The Fusion video connection was interrupted.", ja: "融合ビデオの接続が中断しました。" },
+  { zh: "当前网络无法保持融合视频连接", en: "This network can't keep the Fusion video connection up.", ja: "現在のネットワークでは融合ビデオの接続を維持できません。" },
+  { zh: "远端 LinkShell 已退出", en: "LinkShell on the remote computer quit.", ja: "リモートの LinkShell が終了しました。" },
+  { zh: "远端 LinkShell 已停止", en: "LinkShell on the remote computer stopped.", ja: "リモートの LinkShell が停止しました。" },
+  { zh: "远端融合模式无法监听端口", en: "Fusion on the remote computer couldn't open its port.", ja: "リモートの融合モードがポートを開けません。" },
+  { zh: "另一台电脑开启了与这台 Mac 的融合模式", en: "Another computer started Fusion Mode with this Mac.", ja: "別のコンピュータがこの Mac との融合モードを開始しました。" },
+  { zh: "远端电脑结束了融合模式", en: "The remote computer ended Fusion Mode.", ja: "リモートコンピュータが融合モードを終了しました。" },
+  { zh: "远端电脑上结束了融合模式", en: "Fusion Mode was ended on the remote computer.", ja: "リモートコンピュータで融合モードが終了されました。" },
+  { zh: "本机 LinkShell 版本与远端不一致，请把两台电脑都升级到最新版本后再开启融合模式", en: "LinkShell here and on the remote computer are different versions. Update both, then start Fusion Mode.", ja: "このコンピュータとリモートの LinkShell のバージョンが異なります。両方を最新に更新してから融合モードを開始してください。" },
+  { zh: "远端 Mac 处于锁屏状态（窗口呈非激活状态且键盘受限），请先解锁远端屏幕", en: "The remote Mac is locked (windows are inactive and the keyboard is limited). Unlock it first.", ja: "リモート Mac がロックされています（ウィンドウが非アクティブでキーボードが制限されます）。先にロックを解除してください。" },
+  { zh: "远端 Mac 尚未允许 LinkShell 使用辅助功能，融合窗口无法移动、聚焦或接收输入", en: "The remote Mac doesn't allow LinkShell to use Accessibility yet, so Fusion windows can't move, focus or take input.", ja: "リモート Mac が LinkShell のアクセシビリティを許可していないため、融合ウィンドウの移動・フォーカス・入力ができません。" },
+  { zh: "远端 Mac 尚未允许 LinkShell 录制屏幕，融合窗口无法显示", en: "The remote Mac doesn't allow LinkShell to record the screen yet, so Fusion windows can't be shown.", ja: "リモート Mac が LinkShell の画面収録を許可していないため、融合ウィンドウを表示できません。" },
+  { zh: "远端 Mac 已无响应（可能已睡眠或网络中断）", en: "The remote Mac stopped responding (it may be asleep, or the network dropped).", ja: "リモート Mac が応答しません（スリープ中か、ネットワークが切れた可能性があります）。" },
 ];
 
 const FUSION_RETRIES_PREFIX = "融合模式多次重连失败：";
 const OFFLINE_PATTERN = /^「(.+)」当前离线，无法打开融合应用$/;
+const APP_MISSING_PATTERN = /^远端 Mac 上找不到这个应用（(.+)）$/;
 
 /** A screen or Fusion message in `locale`; unknown text is returned unchanged. */
 export function localizeRemoteMessage(message: string, locale: Locale = getDesktopLocale()): string {
@@ -804,6 +850,12 @@ export function localizeRemoteMessage(message: string, locale: Locale = getDeskt
   if (message.startsWith(FUSION_RETRIES_PREFIX)) {
     const reason = localizeRemoteMessage(message.slice(FUSION_RETRIES_PREFIX.length), locale);
     return locale === "ja" ? `融合モードの再接続に何度も失敗しました：${reason}` : `Fusion couldn't reconnect: ${reason}`;
+  }
+  const missing = APP_MISSING_PATTERN.exec(message);
+  if (missing) {
+    return locale === "ja"
+      ? `リモート Mac にこのアプリが見つかりません（${missing[1]}）`
+      : `That app isn't on the remote Mac (${missing[1]}).`;
   }
   const offline = OFFLINE_PATTERN.exec(message);
   if (offline) {

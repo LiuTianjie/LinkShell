@@ -22,7 +22,7 @@ import {
   useAgentModels,
   useComposerDraft,
   useI18n,
-  useManagement,
+  useLocalHostState,
 } from "@/core";
 import { AgentMark, DesktopIcon } from "@/icons";
 import {
@@ -62,7 +62,7 @@ import {
 } from "./session-helpers";
 
 const EMPTY_PROJECTS: ProjectSummary[] = [];
-const EMPTY_INTERACTIONS: ClientState["interactions"] = {};
+const EMPTY_INTERACTIONS: ClientState["interactions"][string] = [];
 
 function isUsableAgent(entry: AgentInfo): boolean {
   return (
@@ -84,7 +84,7 @@ export function NewSessionWorkspace({
 }: NewSessionWorkspaceProps) {
   const { locale, t } = useI18n();
   const copy = useSessionCopy();
-  const mgmt = useManagement();
+  const mgmt = useLocalHostState();
   const newSessionCommandItems = useMemo(
     () => newSessionCommands(copy, locale),
     [copy, locale],
@@ -94,12 +94,6 @@ export function NewSessionWorkspace({
   const online = useClientSelector(connection, (s) => s.status === "online", false);
   const machine = useClientSelector(connection, (s) => s.machine, undefined);
   const projects = useClientSelector(connection, (s) => s.projects, EMPTY_PROJECTS);
-  const interactionsMap = useClientSelector(
-    connection,
-    (s) => s.interactions,
-    EMPTY_INTERACTIONS,
-  );
-
   const remembered = useMemo(
     () => sessionPreferences.read(machine?.machineId),
     [machine?.machineId],
@@ -271,7 +265,12 @@ export function NewSessionWorkspace({
     };
   }, []);
 
-  const preSessionInteractions = agentId ? (interactionsMap[agentId] ?? []) : [];
+  // Only the chosen agent's list: the map changes whenever any session asks something.
+  const preSessionInteractions = useClientSelector(
+    connection,
+    (s) => (agentId ? s.interactions[agentId] : undefined) ?? EMPTY_INTERACTIONS,
+    EMPTY_INTERACTIONS,
+  );
 
   /**
    * CRITICAL E2E & UX INVARIANT (`apps/windows/scripts/model-ui-e2e.mjs`):
@@ -471,8 +470,7 @@ export function NewSessionWorkspace({
   if (!connection && computerKey === DESKTOP_LOCAL && isLocalHostUnavailable(mgmt)) {
     return (
       <div
-        className="ls-new-session"
-        style={{ alignItems: "center", justifyContent: "center", padding: 24 }}
+        className="ls-new-session ls-new-session--placeholder"
       >
         <LocalHostRecovery compact />
       </div>
@@ -511,20 +509,16 @@ export function NewSessionWorkspace({
                   onClick={() => selectAgent(entry.id)}
                 >
                   <AgentMark agent={entry.id} size="md" />
-                  <span style={{ minWidth: 0 }}>
-                    <span className="ls-agent-card-name" style={{ display: "block" }}>
-                      {entry.label}
-                    </span>
-                    <span className="ls-agent-card-meta" style={{ display: "block" }}>
-                      {statusNote}
-                    </span>
+                  <span className="ls-agent-card-text">
+                    <span className="ls-agent-card-name">{entry.label}</span>
+                    <span className="ls-agent-card-meta">{statusNote}</span>
                   </span>
                 </button>
               );
             })}
           </div>
         ) : (
-          <div style={{ fontSize: 13, color: "var(--ls-fg-3)" }}>
+          <div className="ls-new-session-note">
             {online ? copy.noAgentsInstalled : copy.connectingComputer}
           </div>
         )}

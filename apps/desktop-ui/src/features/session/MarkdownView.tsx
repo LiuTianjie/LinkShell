@@ -3,6 +3,7 @@ import {
   cloneElement,
   isValidElement,
   memo,
+  useDeferredValue,
   useEffect,
   useMemo,
   useRef,
@@ -10,10 +11,11 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import renderMarkdown, { type Components, type Options as MarkdownOptions } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { HostImageCache, normalizeMarkdownForDisplay, normalizeMathDelimiters } from "@linkshell/client-core";
 import { openExternalUrl } from "@/bridge/desktop-bridge";
+import { repairSvgDataUri } from "@/core/svg-repair";
 import {
   engine,
   markdownBlocks,
@@ -35,9 +37,51 @@ import {
 } from "./session-helpers";
 
 export const desktopHostImageCache = new HostImageCache();
+
+function peekHostImage(cacheKey: string): string | undefined {
+  const hit = desktopHostImageCache.peek(cacheKey);
+  return hit ? repairSvgDataUri(hit) : undefined;
+}
 const DIRECT_IMAGE_URL = /^(?:data:image\/|https?:\/\/|blob:)/i;
 
 const REMARK_PLUGINS = [remarkGfm];
+
+/** A windowed timeline unmounts rows that scroll away and mounts them again on the way back;
+ * parsing a long answer (GFM tables, KaTeX) again each time is a long frame while scrolling. A
+ * finished block is parsed once per rendering context and the element tree reused. Elements are
+ * immutable descriptions, so a remount gets fresh component state from the same tree. */
+const PARSED_BLOCK_LIMIT = 400;
+const parsedBlocks = new Map<string, { deps: readonly unknown[]; element: ReactElement }>();
+
+function sameDeps(a: readonly unknown[], b: readonly unknown[]): boolean {
+  return a.length === b.length && a.every((value, index) => Object.is(value, b[index]));
+}
+
+function parseMarkdownBlock(
+  options: MarkdownOptions & { children: string },
+  deps: readonly unknown[] | null,
+): ReactElement {
+  if (!deps) return renderMarkdown(options);
+  const block = options.children;
+  const hit = parsedBlocks.get(block);
+  if (hit && sameDeps(hit.deps, deps)) {
+    parsedBlocks.delete(block);
+    parsedBlocks.set(block, hit);
+    return hit.element;
+  }
+  const element = renderMarkdown(options);
+  parsedBlocks.delete(block);
+  parsedBlocks.set(block, { deps, element });
+  if (parsedBlocks.size > PARSED_BLOCK_LIMIT) {
+    const oldest = parsedBlocks.keys().next().value;
+    if (oldest !== undefined) parsedBlocks.delete(oldest);
+  }
+  return element;
+}
+
+export function clearParsedMarkdownForTests(): void {
+  parsedBlocks.clear();
+}
 
 export function safeMarkdownUrlTransform(url: string): string {
   const trimmed = url.trim();
@@ -211,7 +255,17 @@ export const CodeFence = memo(function CodeFence({
   const labels = usePrimitiveLabels();
   const [wrapped, setWrapped] = useState(false);
   const trimmedCode = code.replace(/\n$/, "");
-  const tokens = useHighlight(trimmedCode, language, !streaming && !searchQuery);
+  const highlighted = useHighlight(trimmedCode, language, !streaming && !searchQuery);
+  // On a remount the tokens are already cached, and thousands of coloured spans built inside the
+  // mounting commit are a long frame while the reader scrolls. Plain text has the same size, so
+  // it goes first and the colours follow in an interruptible render.
+  // Tokens carry their own text, so a deferred set left over from other code is never shown.
+  const highlightedFor = useMemo(
+    () => (highlighted ? { code: trimmedCode, tokens: highlighted } : undefined),
+    [highlighted, trimmedCode],
+  );
+  const deferred = useDeferredValue(highlightedFor, undefined);
+  const tokens = deferred?.code === trimmedCode ? deferred.tokens : undefined;
 
   const rendered = useMemo(() => {
     if (searchQuery?.trim()) {
@@ -288,7 +342,7 @@ export function MarkdownImage({
   const labels = usePrimitiveLabels();
   const imgRef = useRef<HTMLImageElement | null>(null);
   const [resolvedSrc, setResolvedSrc] = useState<string | undefined>(() =>
-    isDirect ? cleanSrc : cacheKey ? desktopHostImageCache.peek(cacheKey) : undefined,
+    isDirect ? cleanSrc : cacheKey ? peekHostImage(cacheKey) : undefined,
   );
   const [failedMessage, setFailedMessage] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -301,12 +355,13 @@ export function MarkdownImage({
     }
     if (!hostTarget || !resolvedConnection || !cacheKey) {
       setResolvedSrc(undefined);
-      setFailedMessage(cleanSrc ? "图片加载失败" : null);
+      // No host path in the address, or no computer to read it from: say which, the file is not at fault.
+      setFailedMessage(cleanSrc ? (hostTarget ? labels.imageLoadFailed : labels.imageBadSource) : null);
       return;
     }
     const hit = desktopHostImageCache.peek(cacheKey);
     if (hit) {
-      setResolvedSrc(hit);
+      setResolvedSrc(repairSvgDataUri(hit));
       return;
     }
     setResolvedSrc(undefined);
@@ -315,11 +370,11 @@ export function MarkdownImage({
       .load(cacheKey, resolvedConnection.link, hostTarget.path)
       .then(
         (dataUri) => {
-          if (alive) setResolvedSrc(dataUri);
+          if (alive) setResolvedSrc(repairSvgDataUri(dataUri));
         },
         (reason: unknown) => {
           if (alive) {
-            const msg = reason instanceof Error && reason.message ? reason.message : "图片加载失败";
+            const msg = reason instanceof Error && reason.message ? reason.message : labels.imageLoadFailed;
             setFailedMessage(msg);
           }
         },
@@ -327,7 +382,7 @@ export function MarkdownImage({
     return () => {
       alive = false;
     };
-  }, [attempt, cacheKey, cleanSrc, hostTarget, isDirect, resolvedConnection]);
+  }, [attempt, cacheKey, cleanSrc, hostTarget, isDirect, labels, resolvedConnection]);
 
   if (!cleanSrc) return null;
 
@@ -355,7 +410,8 @@ export function MarkdownImage({
           }
           onError={() => {
             setResolvedSrc(undefined);
-            setFailedMessage("图片加载失败");
+            // The bytes arrived and are not a picture the engine can draw.
+            setFailedMessage(isDirect ? labels.imageLoadFailed : labels.imageUnreadable);
           }}
         />
         <span className="ls-image-hover-actions">
@@ -413,7 +469,7 @@ export function MarkdownImage({
         ) : (
           <span>{label}</span>
         )}
-        <span className="ls-md-image-status">（{failedMessage}）</span>
+        <span className="ls-md-image-status" title={cleanSrc}>（{failedMessage}）</span>
         <button
           type="button"
           className="ls-md-image-retry"
@@ -423,7 +479,7 @@ export function MarkdownImage({
             setAttempt((value) => value + 1);
           }}
         >
-          重试
+          {labels.retry}
         </button>
       </span>
     );
@@ -431,7 +487,7 @@ export function MarkdownImage({
 
   return (
     <span className="ls-md-image-state" role="status">
-      图片加载中…
+      {labels.imageLoading}
     </span>
   );
 }
@@ -489,7 +545,6 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
               role="button"
               tabIndex={0}
               title={formatFileTargetTooltip(fileTarget, cwd)}
-              style={{ cursor: "pointer" }}
               onClick={() =>
                 openFileInInspector(
                   computerKey,
@@ -604,15 +659,23 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
 
   const useMath = Boolean(mathPlugins && block.includes("$$"));
 
-  return (
-    <ReactMarkdown
-      remarkPlugins={useMath ? mathPlugins!.remarkPlugins : REMARK_PLUGINS}
-      rehypePlugins={useMath ? mathPlugins!.rehypePlugins : undefined}
-      urlTransform={safeMarkdownUrlTransform}
-      components={components}
-    >
-      {block}
-    </ReactMarkdown>
+  return useMemo(
+    () =>
+      parseMarkdownBlock(
+        {
+          remarkPlugins: useMath ? mathPlugins!.remarkPlugins : REMARK_PLUGINS,
+          rehypePlugins: useMath ? mathPlugins!.rehypePlugins : undefined,
+          urlTransform: safeMarkdownUrlTransform,
+          components,
+          children: block,
+        },
+        // Everything `components` closes over, plus what changes the parse. A streaming tail
+        // changes on every delta and is never looked up again.
+        streaming
+          ? null
+          : [computerKey, connection, cwd, onOpenImage, searchQuery, sessionId, useMath ? mathPlugins : null],
+      ),
+    [block, components, computerKey, connection, cwd, mathPlugins, onOpenImage, searchQuery, sessionId, streaming, useMath],
   );
 });
 

@@ -639,11 +639,11 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
     expect(searchInput.placeholder).toBe("搜索文件或输入端口 / 网址");
     expect(searchInput.placeholder).not.toContain("…");
 
-    // Row 3 `子代理` must NOT render an empty box when subagents count is 0, while `MCP 插件` renders direct 1-click rows!
+    // Row 3 `子智能体` must NOT render an empty box when subagents count is 0, while `MCP 插件` renders direct 1-click rows!
     expect(
       newTabView.querySelector('[data-testid="inspector-newtab-subagents"]'),
     ).toBeNull();
-    expect(newTabView.textContent).not.toContain("子代理");
+    expect(newTabView.textContent).not.toContain("子智能体");
     expect(
       newTabView.querySelector(
         '[data-testid="inspector-newtab-mcp"] .ls-newtab__subagent-row',
@@ -1571,7 +1571,7 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
     });
     await flushAsync();
 
-    // 1. On initial `new-tab`, Row 3 `子代理` is rendered because subagents.length === 1!
+    // 1. On initial `new-tab`, Row 3 `子智能体` is rendered because subagents.length === 1!
     const subagentRow = container.querySelector<HTMLButtonElement>(
       '[data-testid="inspector-new-tab"] .ls-newtab__subagent-row',
     )!;
@@ -2473,6 +2473,78 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
       );
     });
     expect(container.textContent).toContain("DeepCoderWorkerL0 completed patch");
+  });
+
+  it("keeps the Changes tab's +/- pill on other tabs and reads git once per visit", async () => {
+    const rig = createMockConnectionRig();
+    openInspectorTab("comp-local", "sess-1", { id: "changes", kind: "changes" });
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <DialogProvider>
+            <InspectorWorkbench computerKey="comp-local" sessionId="sess-1" cwd="/Users/dev/project" />
+          </DialogProvider>
+        </I18nProvider>,
+      );
+    });
+    await flushAsync();
+    const gitDiffCalls = () =>
+      rig.callSpy.mock.calls.filter(([method]) => method === "git.diff").length;
+    const pill = () =>
+      container.querySelector('.ls-inspector-tabstrip [role="tab"] .inspector-diff-stat-pill')
+        ?.textContent ?? "";
+    expect(gitDiffCalls()).toBe(1);
+    expect(pill()).toBe("+2-1");
+
+    await act(async () => {
+      openInspectorTab("comp-local", "sess-1", { id: "files", kind: "files" });
+    });
+    await flushAsync();
+    // The Changes panel stays mounted behind Files; its entries must not drop to zero.
+    expect(pill()).toBe("+2-1");
+
+    await act(async () => {
+      openInspectorTab("comp-local", "sess-1", { id: "changes", kind: "changes" });
+    });
+    await flushAsync();
+    expect(pill()).toBe("+2-1");
+    expect(gitDiffCalls()).toBe(2);
+  });
+
+  it("shows the New Tab context-usage bar from the session's own usage", async () => {
+    const view = {
+      items: [],
+      state: "idle",
+      pendingPermissions: [],
+      configOptions: [],
+      usage: { usedTokens: 50_000, contextWindow: 100_000 },
+    } as unknown as SessionView;
+    const rig = createMockConnectionRig({ view });
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <DialogProvider>
+            <InspectorWorkbench computerKey="comp-local" sessionId="sess-1" cwd="/Users/dev/project" />
+          </DialogProvider>
+        </I18nProvider>,
+      );
+    });
+    await flushAsync();
+    const fill = container.querySelector<HTMLElement>(".ls-newtab__usage-fill");
+    expect(fill).not.toBeNull();
+    expect(fill!.style.width).toBe("50%");
+
+    // A usage update reaches the bar without the workbench passing a live view.
+    await act(async () => {
+      const state = rig.store.getState();
+      rig.store.setState({
+        views: {
+          ...state.views,
+          "sess-1": { ...state.views["sess-1"]!, usage: { usedTokens: 75_000, contextWindow: 100_000 } },
+        },
+      } as never);
+    });
+    expect(container.querySelector<HTMLElement>(".ls-newtab__usage-fill")!.style.width).toBe("75%");
   });
 
 });

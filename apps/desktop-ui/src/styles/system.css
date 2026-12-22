@@ -55,7 +55,7 @@
   dialog.ls-dialog.ls-signin-pair-dialog > .ls-dialog__surface,
   dialog.ls-dialog.ls-local-pair-dialog > .ls-dialog__surface {
     background-color: var(--sys-canvas-bg);
-    border-radius: 14px;
+    border-radius: var(--ls-radius-xl);
     border: 1px solid light-dark(rgba(15, 17, 22, 0.12), rgba(255, 255, 255, 0.09));
     box-shadow: light-dark(
       0 24px 60px -12px rgba(15, 17, 22, 0.22),
@@ -104,7 +104,7 @@
   dialog.ls-dialog.ls-system-dialog .ls-tab-list[data-variant="segmented"],
   dialog.ls-dialog.ls-signin-pair-dialog .ls-tab-list[data-variant="segmented"] {
     padding: 3px;
-    border-radius: 9px;
+    border-radius: var(--ls-radius-md);
     background-color: var(--sys-well-bg);
     border: 1px solid var(--sys-border);
     box-shadow: var(--sys-well-shadow);
@@ -190,7 +190,7 @@
     align-items: center;
     gap: 10px;
     padding: 9px 11px;
-    border-radius: 10px;
+    border-radius: var(--ls-radius-md);
     background-color: var(--sys-card-bg);
     border: 1px solid var(--sys-border);
     box-shadow: var(--sys-card-shadow);
@@ -271,7 +271,7 @@
   }
 
   .ls-system-nav-item:hover:not(:disabled) {
-    background-color: light-dark(rgba(15, 17, 22, 0.045), rgba(255, 255, 255, 0.045));
+    background-color: var(--ls-hover);
     color: var(--ls-fg);
   }
 
@@ -345,10 +345,12 @@
   }
 
   .ls-system-header__subtitle {
+    min-inline-size: 0;
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
     color: var(--ls-fg-3);
     font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
   }
 
   .ls-system-header__actions {
@@ -381,6 +383,10 @@
     max-inline-size: 688px;
   }
 
+  .ls-system-stack--dialog {
+    padding: 0 20px 20px;
+  }
+
   /* =========================================================================
    * 2. Sculpted `#111216` Grouped Cards, Rows, Banners & Inline Sub-Panels
    * ========================================================================= */
@@ -390,7 +396,7 @@
     justify-content: space-between;
     gap: 12px;
     padding: 10px 14px;
-    border-radius: 10px;
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--sys-border);
     background-color: var(--sys-card-bg);
     box-shadow: var(--sys-card-shadow);
@@ -446,7 +452,7 @@
   }
 
   .ls-system-group__meta {
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-xs);
     color: var(--ls-fg-3);
     font-variant-numeric: tabular-nums;
@@ -455,7 +461,7 @@
   .ls-system-card {
     display: flex;
     flex-direction: column;
-    border-radius: 12px;
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--sys-border);
     background-color: var(--sys-card-bg);
     box-shadow: var(--sys-card-shadow);
@@ -464,9 +470,10 @@
 
   .ls-system-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 8px 16px;
     min-block-size: 52px;
     padding: 12px 15px;
     background-color: transparent;
@@ -489,7 +496,7 @@
   }
 
   button.ls-system-row:hover:not(:disabled) {
-    background-color: light-dark(rgba(15, 17, 22, 0.03), rgba(255, 255, 255, 0.035));
+    background-color: var(--ls-hover);
   }
 
   button.ls-system-row:focus-visible {
@@ -506,14 +513,17 @@
     flex: 1 1 220px;
   }
 
+  /* Holds emails, device names and IPv6 addresses: none of them has a break opportunity. */
   .ls-system-row__title {
     display: flex;
     align-items: center;
     gap: 8px;
+    min-inline-size: 0;
     font-size: var(--ls-text-base);
     line-height: var(--ls-leading-base);
     font-weight: 500;
     color: var(--ls-fg);
+    overflow-wrap: anywhere;
   }
 
   .ls-system-row__detail {
@@ -531,6 +541,13 @@
     min-inline-size: 0;
     flex-wrap: wrap;
     justify-content: flex-end;
+  }
+
+  /* Alone on a wrapped line, `space-between` puts an item at the start: the controls would jump
+     from the right edge to under the title, while controls that wrap among themselves stay right
+     (`flex-end` above). The auto margin keeps them on the right in every case. */
+  .ls-system-row > .ls-system-row__controls {
+    margin-inline-start: auto;
   }
 
   .ls-system-font-input {
@@ -567,9 +584,9 @@
 
   .ls-system-path {
     display: inline-flex;
-    max-inline-size: 360px;
+    max-inline-size: min(360px, 100%);
     padding: 2px 7px;
-    border-radius: 6px;
+    border-radius: var(--ls-radius-xs);
     background-color: var(--sys-well-bg);
     border: 1px solid var(--sys-border-subtle);
     font-family: var(--font-mono);
@@ -579,6 +596,7 @@
   }
 
   .ls-system-path__head {
+    min-inline-size: 0;
     overflow: clip;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -610,7 +628,7 @@
     align-items: flex-start;
     gap: 10px;
     padding: 10px 12px;
-    border-radius: 10px;
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--sys-border);
     background-color: var(--sys-card-bg);
     cursor: pointer;
@@ -625,7 +643,7 @@
   }
 
   .ls-system-radio-card[data-checked="true"] {
-    border-color: light-dark(rgba(15, 17, 22, 0.28), rgba(255, 255, 255, 0.22));
+    border-color: color-mix(in oklab, var(--ls-fg) 28%, transparent);
     background-color: var(--sys-card-raised);
     box-shadow: var(--sys-control-shadow);
   }
@@ -673,7 +691,7 @@
     flex-direction: column;
     gap: 8px;
     padding: 12px 14px;
-    border-radius: 12px;
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--sys-border);
     background-color: var(--sys-card-bg);
     box-shadow: var(--sys-card-shadow);
@@ -682,9 +700,10 @@
   .ls-referral-card__top,
   .ls-referral-card__bottom {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 6px 10px;
   }
 
   .ls-referral-card__title {
@@ -736,7 +755,7 @@
     inline-size: 148px;
     block-size: 148px;
     padding: 6px;
-    border-radius: 10px;
+    border-radius: var(--ls-radius-md);
     background-color: #ffffff;
     color: #0b0c0e;
     border: 1px solid rgba(15, 17, 22, 0.14);
@@ -793,8 +812,8 @@
     border: 1px solid var(--sys-border-strong);
     box-shadow: var(--sys-well-shadow);
     font-family: var(--font-mono);
-    font-size: 18px;
-    line-height: 24px;
+    font-size: var(--ls-text-xl);
+    line-height: var(--ls-leading-xl);
     font-weight: 600;
     letter-spacing: 0.18em;
     font-variant-numeric: tabular-nums;
@@ -819,9 +838,18 @@
     flex-wrap: wrap;
   }
 
+  /* One tab per agent: with six or more they scroll instead of overflowing the toolbar. */
+  .ls-usage-toolbar .ls-tab-list {
+    max-inline-size: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
   .ls-usage-kpis {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    /* The window is never narrower than 940px, so a width query never fires: let the cards
+       reflow by their own width instead, so en/ja labels are not cut. */
+    grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
     gap: 8px;
   }
 
@@ -837,7 +865,7 @@
     justify-content: space-between;
     gap: 6px;
     padding: 11px 12px;
-    border-radius: 10px;
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--sys-border);
     background-color: var(--sys-card-bg);
     box-shadow: var(--sys-card-shadow);
@@ -877,7 +905,7 @@
     flex-direction: column;
     gap: 2px;
     padding: 10px 14px;
-    border-radius: 10px;
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--sys-border);
     background-color: var(--sys-card-bg);
     box-shadow: var(--sys-card-shadow);
@@ -904,7 +932,7 @@
     flex-direction: column;
     gap: 10px;
     padding: 13px 15px;
-    border-radius: 12px;
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--sys-border);
     background-color: var(--sys-card-bg);
     box-shadow: var(--sys-card-shadow);
@@ -946,7 +974,7 @@
   }
 
   .ls-usage-bar {
-    fill: light-dark(#9da4b2, #383d49);
+    fill: var(--ls-fg-4);
     transition: fill 80ms ease-out;
     cursor: pointer;
   }
@@ -963,11 +991,17 @@
     font-variant-numeric: tabular-nums;
   }
 
+  /* A model name split over two lines reads as two models; the table scrolls sideways instead. */
+  .ls-usage-model-cell {
+    white-space: nowrap;
+  }
+
   .ls-usage-agent-cell {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     font-weight: 500;
+    white-space: nowrap;
   }
 
   /* =========================================================================
@@ -1003,14 +1037,22 @@
     overflow-y: auto;
     scrollbar-gutter: stable;
     padding: 12px 14px;
-    border-radius: 10px;
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--sys-border);
     background-color: var(--sys-well-bg);
     box-shadow: var(--sys-well-shadow);
     font-family: var(--font-mono);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: 18px;
     color: var(--ls-code-fg);
+  }
+
+  /* Near the 128 kB cap the well holds a couple of thousand lines and a flush comes up to four
+     times a second: rows out of view skip layout and paint. 21px is one unwrapped line (18px plus
+     the line's padding); `auto` keeps each row's real height once it has been seen. */
+  .ls-log-entry {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 21px;
   }
 
   .ls-log-day {
@@ -1046,7 +1088,8 @@
 
   .ls-log-text {
     white-space: pre-wrap;
-    word-break: break-word;
+    /* Ids and paths have no break points: without this a long one runs past the row. */
+    overflow-wrap: anywhere;
     min-inline-size: 0;
   }
 
@@ -1059,7 +1102,7 @@
     gap: 5px;
     block-size: 28px;
     padding-inline: 11px;
-    border-radius: 999px;
+    border-radius: var(--ls-radius-sm);
     border: 1px solid var(--sys-border-strong);
     background-color: var(--sys-control-bg);
     color: var(--ls-fg);
@@ -1216,7 +1259,7 @@
     gap: 10px;
     min-block-size: 260px;
     padding: 16px 12px;
-    border-radius: 12px;
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--sys-border);
     background-color: var(--sys-card-bg);
     box-shadow: var(--sys-card-shadow);
@@ -1252,14 +1295,19 @@
     gap: 12px;
   }
 
+  .ls-qr-dropwell .ls-system-row__controls {
+    flex-shrink: 0;
+  }
+
   .ls-qr-dropwell {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
     min-block-size: 84px;
     padding: 10px 13px;
-    border-radius: 10px;
+    border-radius: var(--ls-radius-md);
     border: 1px dashed var(--sys-border-strong);
     background-color: var(--sys-well-bg);
     box-shadow: var(--sys-well-shadow);
@@ -1268,7 +1316,7 @@
   }
 
   .ls-qr-dropwell:hover {
-    border-color: light-dark(rgba(15, 17, 22, 0.28), rgba(255, 255, 255, 0.22));
+    border-color: color-mix(in oklab, var(--ls-fg) 28%, transparent);
   }
 
   .ls-qr-dropwell[data-dragging="true"] {
@@ -1322,7 +1370,7 @@
     flex-direction: column;
     gap: 6px;
     padding: 8px;
-    border-radius: 10px;
+    border-radius: var(--ls-radius-md);
     border: 1px solid var(--sys-border);
     background-color: var(--sys-well-bg);
   }

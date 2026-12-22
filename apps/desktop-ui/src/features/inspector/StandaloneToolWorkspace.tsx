@@ -3,7 +3,7 @@ import type { SessionSummary, WorktreeEntry } from "@linkshell/wire";
 import { DESKTOP_LOCAL } from "../../bridge";
 import type { Connection } from "../../core/connections";
 import { isLocalHostUnavailable } from "../../core/local-host-phase";
-import { useManagement } from "../../core/management-store";
+import { useLocalHostState } from "../../core/management-store";
 import { routerStore, useRouter } from "../../core/router-store";
 import {
   Badge,
@@ -164,13 +164,8 @@ function WorktreesManagerView({
         cell: (row) => (
           <div className="inspector-subbar-group">
             <span
-              className="ls-truncate"
+              className="ls-truncate ls-worktree-path"
               title={row.path}
-              style={{
-                fontFamily: "var(--font-mono)",
-                fontSize: "var(--ls-text-xs)",
-                maxWidth: 360,
-              }}
             >
               {row.path}
             </span>
@@ -213,13 +208,12 @@ function WorktreesManagerView({
         sortAccessor: (row) => row.sessions.length,
         cell: (row) =>
           row.sessions.length === 0 ? (
-            <span data-tabular="" style={{ color: "var(--ls-fg-3)" }}>
+            <span data-tabular="" className="ls-worktree-sessions-empty">
               0
             </span>
           ) : (
             <div
-              className="inspector-subbar-group"
-              style={{ justifyContent: "flex-end" }}
+              className="inspector-subbar-group ls-worktree-sessions"
             >
               {row.sessions.slice(0, 2).map((sid) => {
                 const summary = sessionsMap[sid];
@@ -289,7 +283,7 @@ function WorktreesManagerView({
   return (
     <div className="inspector-panel-fill">
       <div className="inspector-subbar">
-        <div className="inspector-subbar-group" style={{ flex: "1 1 240px" }}>
+        <div className="inspector-subbar-group ls-worktree-search">
           <Input
             size="sm"
             leadingIcon="search"
@@ -358,7 +352,7 @@ export function StandaloneToolWorkspace({
   computerKey,
 }: StandaloneToolWorkspaceProps): JSX.Element {
   const { t } = useInspectorI18n();
-  const mgmt = useManagement();
+  const mgmt = useLocalHostState();
   const activeRoute = useRouter((s) => s.activeRoute);
   const { connection, online, machine, sessionsMap, agents } =
     useInspectorConnection({ computerKey, withSessionsMap: true });
@@ -412,15 +406,7 @@ export function StandaloneToolWorkspace({
       <div className="inspector-standalone-body">
         <ErrorBoundary resetKeys={[mode, computerKey]}>
           {localUnavailable ? (
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                flex: 1,
-                padding: 24,
-              }}
-            >
+            <div className="inspector-standalone-recovery">
               <LocalHostRecovery compact />
             </div>
           ) : mode === "terminals" ? (

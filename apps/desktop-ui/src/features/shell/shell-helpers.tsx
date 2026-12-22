@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useStore } from "zustand";
-import type { ClientStore, Locale } from "@linkshell/client-core";
+import { sessionDisplayState, sessionStateLabel, sessionStateMarked, sessionStateTone, type ClientStore, type Locale } from "@linkshell/client-core";
 import { createStore } from "zustand/vanilla";
 import {
   DESKTOP_LOCAL,
@@ -19,12 +19,10 @@ import {
   fusionCapabilityMessage,
   reportActionError,
   routerStore,
-  sessionGroup,
   thisComputerLabel,
   translateDesktop,
   useFusionState,
   useI18n,
-  waitingLabel,
   type Computer,
   type ComputerSessionInput,
   type Connection,
@@ -32,6 +30,7 @@ import {
   type SessionActionDialogs,
   type WorkspaceRoute,
 } from "../../core";
+import { useWindowVisible } from "../../core/window-visibility";
 import { DesktopIcon, type DesktopIconName } from "../../icons";
 import {
   Button,
@@ -146,7 +145,8 @@ export function useRetainedMetadataConnections(
       if (retainedMap.size > 0) {
         releaseAllRetained(retainedMap);
       }
-      setMap({});
+      // Keep the same empty object: a fresh `{}` each run re-rendered every consumer for nothing.
+      setMap((current) => (Object.keys(current).length ? {} : current));
       return;
     }
 
@@ -332,10 +332,13 @@ export function reportShellError(error: unknown, locale?: Locale): void {
 /** Re-renders once a minute so relative times ("3 分钟前") do not freeze. */
 export function useMinuteTick(): number {
   const [tick, setTick] = useState(0);
+  const windowVisible = useWindowVisible();
   useEffect(() => {
+    if (!windowVisible) return undefined;
+    setTick((value) => value + 1); // catch up on what changed while hidden
     const timer = setInterval(() => setTick((value) => value + 1), 60_000);
     return () => clearInterval(timer);
-  }, []);
+  }, [windowVisible]);
   return tick;
 }
 
@@ -343,20 +346,19 @@ export type SessionActivity =
   | { kind: "waiting"; label: string }
   | { kind: "running"; label: string }
   | { kind: "danger"; label: string }
+  | { kind: "neutral"; label: string }
   | undefined;
 
-/** One source for the waiting / running indicator, so sidebar rows and the home hub never disagree. */
-export function sessionActivity(session: SessionSummary, locale: Locale): SessionActivity {
-  const group = sessionGroup(session);
-  if (group === "waiting") return { kind: "waiting", label: waitingLabel(session, locale) };
-  if (group === "running") {
-    return { kind: "running", label: translateDesktop(locale, "desktop.shell.running") };
-  }
-  // A session that stopped on an error is the third thing worth a colour in a list.
-  if (session.state === "error") {
-    return { kind: "danger", label: translateDesktop(locale, "desktop.shell.sessionFailed") };
-  }
-  return undefined;
+/**
+ * One source for the status dot and pill, so sidebar rows and the home hub never disagree, and
+ * the phone's rule (client-core `sessionDisplayState`): waiting, running and failed in colour;
+ * offline (gone, unconfirmed, or on a computer that can't be reached) as a grey dot; idle as
+ * nothing. The pill is only for the coloured states.
+ */
+export function sessionActivity(session: SessionSummary, locale: Locale, online = true): SessionActivity {
+  const state = sessionDisplayState(session, { reachable: online });
+  if (!sessionStateMarked(state)) return undefined;
+  return { kind: sessionStateTone(state), label: sessionStateLabel(state, locale) };
 }
 
 export type SessionListState = "ready" | "loading" | "offline";

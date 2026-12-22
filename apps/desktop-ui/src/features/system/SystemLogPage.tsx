@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { dateLocaleTag } from "@linkshell/client-core";
 import {
   DESKTOP_VISIBILITY_EVENT,
@@ -10,11 +10,13 @@ import {
 } from "../../bridge";
 import {
   appendHostLog,
-  parseHostLog,
+  flushHostLog,
   readLog,
   revealLog,
   setHostLog,
+  updateHostLogView,
   useManagement,
+  type HostLogView,
 } from "../../core";
 import { DesktopIcon } from "../../icons";
 import { Button, CopyButton, IconButton, Input, Select } from "../../primitives";
@@ -34,9 +36,45 @@ function formatLogClock(date: Date): string {
   )}`;
 }
 
+type LogEntry = HostLogView["entries"][number];
+
+// Entries keep their object across flushes (only the last one is parsed again), so the day each
+// one falls on is worked out once.
+const dayKeys = new WeakMap<LogEntry, string>();
+function dayKeyOf(entry: LogEntry): string {
+  if (entry.at === undefined) return "";
+  let key = dayKeys.get(entry);
+  if (key === undefined) {
+    key = new Date(entry.at).toDateString();
+    dayKeys.set(entry, key);
+  }
+  return key;
+}
+
+/** A flush appends lines: rows already shown keep their props and are not rendered again. */
+const LogRow = memo(function LogRow({ entry, dayLabel }: { entry: LogEntry; dayLabel: string }) {
+  const date = entry.at !== undefined ? new Date(entry.at) : undefined;
+  return (
+    <div className="ls-log-entry">
+      {dayLabel ? <div className="ls-log-day">{dayLabel}</div> : null}
+      <div className="ls-log-line">
+        {date ? (
+          <time className="ls-log-time" dateTime={date.toISOString()}>
+            {formatLogClock(date)}
+          </time>
+        ) : null}
+        {entry.tag ? <span className="ls-log-tag">[{entry.tag}]</span> : null}
+        <span className="ls-log-text">{entry.text}</span>
+      </div>
+    </div>
+  );
+});
+
 export function SystemLogPage() {
   const { locale, tCore, ts, revealInFiles } = useSystemI18n();
   const rawLog = useManagement((s) => s.log);
+  const logOffset = useManagement((s) => s.logOffset);
+  const logEpoch = useManagement((s) => s.logEpoch);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const followingRef = useRef(true);
   const [scrolledAway, setScrolledAway] = useState(false);
@@ -61,6 +99,8 @@ export function SystemLogPage() {
       const current = stream;
       stream = undefined;
       current?.close();
+      // Chunks still waiting for the next flush belong in the log the page shows when it returns.
+      flushHostLog();
     };
 
     const stopFallbackPoll = () => {
@@ -149,7 +189,14 @@ export function SystemLogPage() {
     };
   }, []);
 
-  const entries = useMemo(() => (rawLog ? parseHostLog(rawLog) : []), [rawLog]);
+  // Parsed incrementally: a flush parses the appended text, not the whole 128 kB log again.
+  const logViewRef = useRef<HostLogView | undefined>(undefined);
+  const logView = useMemo(() => {
+    const next = updateHostLogView(logViewRef.current, rawLog, logOffset, logEpoch);
+    logViewRef.current = next;
+    return next;
+  }, [logEpoch, logOffset, rawLog]);
+  const entries = logView.entries;
 
   const tags = useMemo(() => {
     const seen = new Set<string>();
@@ -215,6 +262,7 @@ export function SystemLogPage() {
       .join("\n");
   }, [filteredEntries, query, rawLog, tagFilter]);
 
+  const todayKey = new Date().toDateString();
   let lastDay = "";
 
   return (
@@ -280,40 +328,19 @@ export function SystemLogPage() {
         ) : filteredEntries.length === 0 ? (
           <p className="ls-system-note">{ts("log.emptyFiltered")}</p>
         ) : (
-          filteredEntries.map((entry, idx) => {
-            const date = entry.at !== undefined ? new Date(entry.at) : undefined;
-            const dayText = date
-              ? date.toDateString() === new Date().toDateString()
+          filteredEntries.map((entry) => {
+            const dayKey = dayKeyOf(entry);
+            const showDayDivider = dayKey !== "" && dayKey !== lastDay;
+            if (dayKey) lastDay = dayKey;
+            const dayLabel = !showDayDivider
+              ? ""
+              : dayKey === todayKey
                 ? ts("log.today")
-                : date.toLocaleDateString(dateLocaleTag(locale), {
+                : new Date(entry.at!).toLocaleDateString(dateLocaleTag(locale), {
                     month: "short",
                     day: "numeric",
-                  })
-              : "";
-            const showDayDivider = Boolean(dayText && dayText !== lastDay);
-            if (dayText) lastDay = dayText;
-
-            return (
-              <div key={`${entry.at ?? ""}:${idx}`} className="ls-log-entry">
-                {showDayDivider ? (
-                  <div className="ls-log-day">{dayText}</div>
-                ) : null}
-                <div className="ls-log-line">
-                  {date ? (
-                    <time
-                      className="ls-log-time"
-                      dateTime={date.toISOString()}
-                    >
-                      {formatLogClock(date)}
-                    </time>
-                  ) : null}
-                  {entry.tag ? (
-                    <span className="ls-log-tag">[{entry.tag}]</span>
-                  ) : null}
-                  <span className="ls-log-text">{entry.text}</span>
-                </div>
-              </div>
-            );
+                  });
+            return <LogRow key={entry.key} entry={entry} dayLabel={dayLabel} />;
           })
         )}
       </div>

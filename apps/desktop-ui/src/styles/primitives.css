@@ -298,12 +298,19 @@
     border: var(--ls-hairline) solid var(--ls-border-subtle);
     background-color: var(--ls-inset);
     color: var(--ls-fg-2);
-    font-size: var(--ls-text-xs);
-    line-height: var(--ls-leading-xs);
+    font-size: var(--ls-text-sm);
+    line-height: 16px;
     font-weight: 500;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
     flex-shrink: 0;
+  }
+
+  /* Lets a capped badge (branch, computer name) end in an ellipsis instead of a hard cut. */
+  .ls-badge__label {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
   }
 
   .ls-badge[data-variant="count"] {
@@ -312,6 +319,8 @@
     justify-content: center;
     padding-inline: 5px;
     border-radius: 999px;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
   }
 
   .ls-badge[data-tone="accent"],
@@ -385,7 +394,7 @@
   .ls-empty-state__icon {
     inline-size: 44px;
     block-size: 44px;
-    border-radius: var(--ls-radius-lg);
+    border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-inset);
     color: var(--ls-fg-2);
@@ -401,6 +410,8 @@
     font-weight: 600;
     letter-spacing: -0.01em;
     color: var(--ls-fg);
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
   }
 
   .ls-empty-state__description {
@@ -408,6 +419,29 @@
     font-size: var(--ls-text-base);
     line-height: var(--ls-leading-base);
     color: var(--ls-fg-2);
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-empty-state__button-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    max-inline-size: 100%;
+  }
+
+  /* Buttons here may carry a file path ("Open {path} instead"): they may shrink and truncate. */
+  .ls-empty-state__actions .ls-btn {
+    flex-shrink: 1;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+
+  .ls-empty-state__actions .ls-btn__label {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
   }
 
   .ls-empty-state__actions {
@@ -673,6 +707,7 @@
     font-weight: 600;
     letter-spacing: -0.01em;
     color: var(--ls-fg);
+    overflow-wrap: anywhere;
   }
 
   .ls-dialog__description {
@@ -680,6 +715,7 @@
     font-size: var(--ls-text-base);
     line-height: var(--ls-leading-base);
     color: var(--ls-fg-2);
+    overflow-wrap: anywhere;
   }
 
   .ls-dialog__body {
@@ -692,6 +728,7 @@
 
   .ls-dialog__footer {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: flex-end;
     gap: 8px;
@@ -804,7 +841,7 @@
 
   .ls-menu__label {
     padding: 6px 8px 4px;
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-xs);
     font-weight: 500;
     color: var(--ls-fg-3);
@@ -902,7 +939,7 @@
   }
 
   .ls-menu__badge {
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     color: var(--ls-fg-3);
     font-variant-numeric: tabular-nums;
   }
@@ -1090,25 +1127,6 @@
     font-weight: 600;
   }
 
-  .ls-select__option-text {
-    display: flex;
-    flex-direction: column;
-    min-inline-size: 0;
-    flex: 1 1 auto;
-  }
-
-  .ls-select__option-desc {
-    font-size: var(--ls-text-xs);
-    line-height: var(--ls-leading-xs);
-    color: var(--ls-fg-3);
-  }
-
-  .ls-select__option-badge {
-    font-size: var(--ls-text-xs);
-    color: var(--ls-fg-3);
-    font-variant-numeric: tabular-nums;
-  }
-
   /* Combobox */
   .ls-combobox-trigger {
     display: inline-flex;
@@ -1248,7 +1266,7 @@
 
   .ls-combobox__group-label {
     padding: 6px 8px 3px;
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     font-weight: 500;
     color: var(--ls-fg-3);
   }
@@ -1297,14 +1315,14 @@
   }
 
   .ls-combobox__option-desc {
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     color: var(--ls-fg-3);
   }
 
   .ls-combobox__option-badge {
     margin-inline-start: auto;
     flex-shrink: 0;
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     color: var(--ls-fg-3);
     font-variant-numeric: tabular-nums;
   }
@@ -1582,9 +1600,20 @@
   }
 
   .ls-collapsible-log__meta {
+    flex-shrink: 0;
+    max-inline-size: 50%;
     color: var(--ls-fg-3);
     font-variant-numeric: tabular-nums;
     margin-inline-start: auto;
+    white-space: nowrap;
+  }
+
+  .ls-collapsible-log__copy {
+    flex-shrink: 0;
+  }
+
+  .ls-collapsible-log__panel {
+    min-inline-size: 0;
   }
 
   .ls-collapsible-log__inner {
@@ -1698,6 +1727,7 @@
     position: relative;
     display: inline-flex;
     align-items: center;
+    flex-shrink: 0;
     gap: 4px;
     -webkit-app-region: no-drag;
   }
@@ -1708,6 +1738,7 @@
     justify-content: center;
     gap: 5px;
     block-size: 26px;
+    white-space: nowrap;
     padding-inline: 7px;
     border-radius: var(--ls-radius-xs);
     border: var(--ls-hairline) solid transparent;
@@ -1723,6 +1754,16 @@
   .ls-copy-btn[data-icon-only="true"] {
     inline-size: 26px;
     padding-inline: 0;
+  }
+
+  .ls-copy-btn__icon {
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  /* "复制" and "已复制" differ in width; the label never wraps under the icon. */
+  .ls-copy-btn__label {
+    white-space: nowrap;
   }
 
   .ls-copy-btn:hover:not(:disabled),
@@ -1754,7 +1795,7 @@
   }
 
   .ls-copy-status {
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-xs);
     color: var(--ls-ok);
     white-space: nowrap;
@@ -1786,14 +1827,14 @@
 
   .ls-field__desc {
     margin: 0;
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-xs);
     color: var(--ls-fg-3);
   }
 
   .ls-field__error {
     margin: 0;
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-xs);
     color: var(--ls-danger);
   }
@@ -1959,7 +2000,7 @@
   .ls-input-wrap__trailing .ls-btn[data-size="icon-sm"] {
     inline-size: 22px;
     block-size: 22px;
-    border-radius: 5px;
+    border-radius: var(--ls-radius-xs);
   }
 
   .ls-input-wrap[data-size="lg"] .ls-input-wrap__trailing .ls-btn[data-size="icon-sm"] {
@@ -2334,7 +2375,7 @@
     background-color: var(--ls-code);
     color: var(--ls-fg-2);
     font-family: var(--font-mono);
-    font-size: var(--ls-text-xs);
+    font-size: var(--ls-text-sm);
     line-height: 16px;
     text-align: start;
     white-space: pre-wrap;
@@ -2347,6 +2388,45 @@
     justify-content: center;
     gap: 8px;
     margin-block-start: 4px;
+  }
+
+  /* Inline variant: one quiet line inside a row or a small panel, no card chrome. */
+  .ls-error-boundary--inline {
+    display: flex;
+    flex: 0 1 auto;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 6px;
+    min-inline-size: 0;
+    min-block-size: 0;
+    padding: 4px 0;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-error-boundary--inline .ls-error-boundary__icon {
+    display: inline-flex;
+    flex-shrink: 0;
+    inline-size: auto;
+    block-size: auto;
+    border: 0;
+    background: none;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-error-boundary--inline .ls-error-boundary__inline-text {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-error-boundary--inline :is(button, .ls-btn) {
+    flex-shrink: 0;
+    white-space: nowrap;
   }
 }
 
@@ -2390,8 +2470,7 @@
       .desktop-inspector,
       .inspector-workbench,
       .desktop-bottom-dock,
-      .inspector-bottom-dock,
-      .inspector-files-sidebar
+      .inspector-bottom-dock
     ) {
     transition: none !important;
   }

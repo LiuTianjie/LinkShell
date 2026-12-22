@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -14,6 +15,8 @@ import {
   type Locale,
   type SessionView,
 } from "@linkshell/client-core";
+import { useStore } from "zustand";
+import { createStore, type StoreApi } from "zustand/vanilla";
 import type {
   GitDiffFile,
   GitDiffFileStatus,
@@ -113,39 +116,67 @@ export interface SessionDiffPart {
   change: DiffChangeContent;
 }
 
-/** The diff/patch parts of a session's tool calls, in order. Cheap: no line diffing. */
-function sessionDiffParts(view: SessionView | undefined): SessionDiffPart[] {
-  if (!view) return [];
+interface DiffPartsSnapshot {
+  parts: SessionDiffPart[];
+  signature: string;
+}
+
+const NO_DIFF_PARTS: DiffPartsSnapshot = { parts: [], signature: "" };
+
+// Timeline items are immutable (an update replaces the row) and a published
+// `items` array is never written again, so both can key a cache. The signature
+// selector runs on every client-store update, whatever tab is showing.
+const itemDiffPartsCache = new WeakMap<object, DiffPartsSnapshot>();
+const viewDiffPartsCache = new WeakMap<object, DiffPartsSnapshot>();
+
+function itemDiffParts(item: SessionView["items"][number]): DiffPartsSnapshot {
+  if (item.kind !== "tool" || !item.content?.length) return NO_DIFF_PARTS;
+  const cached = itemDiffPartsCache.get(item);
+  if (cached) return cached;
   const parts: SessionDiffPart[] = [];
-  for (const item of view.items) {
-    if (item.kind !== "tool") continue;
-    for (const part of item.content ?? []) {
-      if (part.type !== "diff" && part.type !== "patch") continue;
-      const path =
-        (part.type === "patch" && part.movePath) || part.path || "patch";
-      parts.push({ path, change: part });
-    }
+  let signature = "";
+  for (const part of item.content) {
+    if (part.type !== "diff" && part.type !== "patch") continue;
+    const path =
+      (part.type === "patch" && part.movePath) || part.path || "patch";
+    parts.push({ path, change: part });
+    signature += diffPartSignature(path, part);
   }
-  return parts;
+  const snapshot = parts.length > 0 ? { parts, signature } : NO_DIFF_PARTS;
+  itemDiffPartsCache.set(item, snapshot);
+  return snapshot;
 }
 
 /** Changes only when a diff part is added or replaced, not on every streamed token. O(1) per part (zero JSON.stringify). */
-function sessionDiffSignature(parts: readonly SessionDiffPart[]): string {
-  let sig = "";
-  for (const { path, change } of parts) {
-    const size =
-      change.type === "diff"
-        ? (change.oldText?.length ?? -1) + ":" + change.newText.length
-        : `p:${change.diff.length}:${change.movePath ?? ""}`;
-    sig += `${path}|${size};`;
+function diffPartSignature(path: string, change: DiffChangeContent): string {
+  const size =
+    change.type === "diff"
+      ? (change.oldText?.length ?? -1) + ":" + change.newText.length
+      : `p:${change.diff.length}:${change.movePath ?? ""}`;
+  return `${path}|${size};`;
+}
+
+/** The diff/patch parts of a session's tool calls, in order. Cheap: no line diffing. */
+function sessionDiffSnapshot(view: SessionView | undefined): DiffPartsSnapshot {
+  if (!view) return NO_DIFF_PARTS;
+  const cached = viewDiffPartsCache.get(view.items);
+  if (cached) return cached;
+  const parts: SessionDiffPart[] = [];
+  let signature = "";
+  for (const item of view.items) {
+    const own = itemDiffParts(item);
+    if (own.parts.length === 0) continue;
+    for (const part of own.parts) parts.push(part);
+    signature += own.signature;
   }
-  return sig;
+  const snapshot = parts.length > 0 ? { parts, signature } : NO_DIFF_PARTS;
+  viewDiffPartsCache.set(view.items, snapshot);
+  return snapshot;
 }
 
 /** Cheap primitive diff-signature selector for Inspector badges without subscribing to whole `SessionView`. */
 export function sessionDiffSignatureFromView(view: SessionView | undefined): string {
-  if (!view) return "";
-  return sessionDiffSignature(sessionDiffParts(view));
+  return sessionDiffSnapshot(view).signature;
 }
 
 interface CachedMergedFileEntry {
@@ -252,17 +283,16 @@ export function sessionChangesFromView(
   view: SessionView | undefined,
   cwd?: string,
 ): UnifiedChangeEntry[] {
-  return mergeSessionChanges(sessionDiffParts(view), cwd);
+  return mergeSessionChanges(sessionDiffSnapshot(view).parts, cwd);
 }
 
 function useSessionChangeEntries(
   view: SessionView | undefined,
   cwd?: string,
 ): UnifiedChangeEntry[] {
-  const parts = sessionDiffParts(view);
-  const signature = sessionDiffSignature(parts);
-  // Keyed by content, not identity: every streamed event rebuilds `parts`,
-  // but the merged diff only changes when a file's diff does.
+  const { parts, signature } = sessionDiffSnapshot(view);
+  // Keyed by content, not identity: a new `items` array on every streamed event
+  // leaves the merged diff alone until a file's diff changes.
   const cache = useRef<{ signature: string; cwd?: string; entries: UnifiedChangeEntry[] }>(undefined);
   if (!cache.current || cache.current.signature !== signature || cache.current.cwd !== cwd) {
     cache.current = { signature, cwd, entries: mergeSessionChanges(parts, cwd) };
@@ -283,6 +313,37 @@ export function useSessionChangesSummary(
     }
     return { files: entries.length, added, removed };
   }, [entries]);
+}
+
+type ViewsOnlyState = { views: Record<string, SessionView | undefined> };
+const NO_VIEWS_STORE: StoreApi<ViewsOnlyState> = createStore(() => ({ views: {} }));
+const NO_CHANGE_ENTRIES: UnifiedChangeEntry[] = [];
+
+/** A primitive that changes only when one of the session's diffs does: cheap to subscribe to while it streams. */
+export function useSessionDiffSignature(
+  connection: Connection | undefined,
+  sessionId: string | undefined,
+): string {
+  const store = (connection?.store ?? NO_VIEWS_STORE) as StoreApi<ViewsOnlyState>;
+  return useStore(store, (s) =>
+    sessionId ? sessionDiffSignatureFromView(s.views[sessionId]) : "",
+  );
+}
+
+/**
+ * The session's net per-file changes, read from the store when its diff signature changes.
+ * Works whatever tab is showing, so the Changes pill and panel never drop to zero.
+ */
+export function useSessionChangeEntriesFromStore(
+  connection: Connection | undefined,
+  sessionId: string | undefined,
+  cwd: string | undefined,
+): UnifiedChangeEntry[] {
+  const signature = useSessionDiffSignature(connection, sessionId);
+  return useMemo(() => {
+    if (!connection || !sessionId || !signature) return NO_CHANGE_ENTRIES;
+    return sessionChangesFromView(connection.store.getState().views[sessionId], cwd);
+  }, [connection, cwd, sessionId, signature]);
 }
 
 function mapGitDiffFiles(
@@ -499,8 +560,8 @@ interface DiffFileCardProps {
   entry: UnifiedChangeEntry;
   layout: DiffLayoutMode;
   isOpen: boolean;
-  onOpenChange: (open: boolean) => void;
-  cardRef?: (el: HTMLDivElement | null) => void;
+  onOpenChange: (key: string, open: boolean) => void;
+  onCardRef?: (key: string, el: HTMLDivElement | null) => void;
   sessionKey: string;
   comments: readonly DiffReviewComment[];
   activeDraft: ActiveCommentDraft | null;
@@ -514,12 +575,14 @@ interface DiffFileCardProps {
   canSendToAgent: boolean;
 }
 
-function DiffFileCard({
+// Memoised with stable callbacks: the panel re-renders on git loads, drafts and
+// scope changes, and each open card re-highlights all its lines when it renders.
+const DiffFileCard = memo(function DiffFileCard({
   entry,
   layout,
   isOpen,
   onOpenChange,
-  cardRef,
+  onCardRef,
   comments,
   activeDraft,
   onOpenDraft,
@@ -532,6 +595,15 @@ function DiffFileCard({
   canSendToAgent,
 }: DiffFileCardProps) {
   const { t, ti } = useInspectorI18n();
+  const entryKey = entry.key;
+  const handleOpenChange = useCallback(
+    (open: boolean) => onOpenChange(entryKey, open),
+    [entryKey, onOpenChange],
+  );
+  const cardRef = useCallback(
+    (el: HTMLDivElement | null) => onCardRef?.(entryKey, el),
+    [entryKey, onCardRef],
+  );
 
   const visibleHunks = useMemo(
     () => (isOpen ? hunks(entry.lines, 3) : []),
@@ -725,7 +797,7 @@ function DiffFileCard({
     <div ref={cardRef} data-diff-key={entry.key}>
       <Disclosure
         open={isOpen}
-        onOpenChange={onOpenChange}
+        onOpenChange={handleOpenChange}
         className="inspector-diff-card"
         title={
           <span className="inspector-diff-card__title">
@@ -735,29 +807,13 @@ function DiffFileCard({
               title={
                 entry.oldPath ? `${entry.oldPath} → ${entry.path}` : entry.path
               }
-              style={{
-                display: "inline-flex",
-                alignItems: "baseline",
-                gap: "6px",
-              }}
             >
-              <span
-                className="inspector-diff-card__basename"
-                style={{
-                  flexShrink: 0,
-                  fontWeight: 600,
-                  color: "var(--ls-fg)",
-                }}
-              >
+              <span className="inspector-diff-card__basename">
                 {basename}
               </span>
               {parentDir || entry.oldPath ? (
                 <span
                   className="inspector-diff-card__dir ls-truncate"
-                  style={{
-                    color: "var(--ls-fg-3)",
-                    fontSize: "var(--ls-text-xs)",
-                  }}
                 >
                   {entry.oldPath && parentDir
                     ? `${entry.oldPath} → ${parentDir}`
@@ -1004,7 +1060,7 @@ function DiffFileCard({
       </Disclosure>
     </div>
   );
-}
+});
 
 export interface ChangesPanelProps {
   connection?: Connection;
@@ -1014,7 +1070,6 @@ export interface ChangesPanelProps {
   sessionId?: string;
   session?: SessionSummary;
   cwd?: string;
-  view?: SessionView;
   actions?: InspectorSessionActions;
   onStatsChange?: (stats: ChangesStatsSummary) => void;
   onBranchChange?: (branch: string | undefined) => void;
@@ -1052,7 +1107,6 @@ export function ChangesPanel({
   sessionId,
   session,
   cwd,
-  view,
   actions,
   onStatsChange,
   onBranchChange,
@@ -1064,7 +1118,9 @@ export function ChangesPanel({
   const supportsGitDiff = hasHostFeature(machine, "gitDiff");
   const gitOutdatedCopy = GIT_DIFF_OUTDATED_COPY[locale] ?? GIT_DIFF_OUTDATED_COPY.zh;
 
-  const sessionEntries = useSessionChangeEntries(view, cwd);
+  // Read from the store, not a live `view` prop: the workbench subscribes to that only for the
+  // sub-agent tab, and a panel kept mounted behind another tab must keep its entries.
+  const sessionEntries = useSessionChangeEntriesFromStore(connection, sessionId, cwd);
   const [sourceMode, setSourceMode] = useState<ChangesSourceMode>(() =>
     sessionId ? "session" : "git",
   );
@@ -1308,11 +1364,38 @@ export function ChangesPanel({
     [activeDraft, reviewKey, actions, comments, dialogs, locale],
   );
 
+  // Stable identities for the memoised cards; the latest handlers are read through refs.
+  const handleSaveDraftRef = useRef(handleSaveDraft);
+  handleSaveDraftRef.current = handleSaveDraft;
+  const handleRevertFileRef = useRef(handleRevertFile);
+  handleRevertFileRef.current = handleRevertFile;
+  const handleCardOpenChange = useCallback((key: string, nextOpen: boolean) => {
+    setOpenOverrides((prev) => ({ ...prev, [key]: nextOpen }));
+  }, []);
+  const handleCardRef = useCallback((key: string, el: HTMLDivElement | null) => {
+    if (el) cardRefs.current.set(key, el);
+    else cardRefs.current.delete(key);
+  }, []);
+  const handleChangeDraft = useCallback((text: string) => {
+    setActiveDraft((prev) => (prev ? { ...prev, text } : null));
+  }, []);
+  const handleCancelDraft = useCallback(() => setActiveDraft(null), []);
+  const handleCardSaveDraft = useCallback((sendNow: boolean) => {
+    void handleSaveDraftRef.current(sendNow);
+  }, []);
+  const handleRemoveComment = useCallback(
+    (id: string) => diffReviewStore.getState().removeComment(reviewKey, id),
+    [reviewKey],
+  );
+  const handleCardRevert = useCallback((p: string) => {
+    void handleRevertFileRef.current(p);
+  }, []);
+
   return (
     <div className="inspector-panel-fill">
       {/* Single Clean Changes Header Row: branch + uncommitted +X -Y + scope/view + refresh/commit */}
       <div className="inspector-change-branchbar">
-        <div className="inspector-subbar-group" style={{ minInlineSize: 0 }}>
+        <div className="inspector-subbar-group">
           {gitBranch ? (
             <span className="inspector-branch-pill">
               <DesktopIcon name="git-branch" size="xs" />
@@ -1365,7 +1448,7 @@ export function ChangesPanel({
           ) : null}
         </div>
 
-        <div className="inspector-subbar-group" style={{ flexShrink: 0 }}>
+        <div className="inspector-subbar-group inspector-change-branchbar__tools">
           <div
             className="inspector-segmented"
             role="group"
@@ -1607,9 +1690,7 @@ export function ChangesPanel({
                 onSelectFile={handleSelectTreeFile}
                 onRevertFile={
                   sourceMode === "git" && supportsGitDiff
-                    ? (p) => {
-                        void handleRevertFile(p);
-                      }
+                    ? handleCardRevert
                     : undefined
                 }
               />
@@ -1624,39 +1705,19 @@ export function ChangesPanel({
                   entry={entry}
                   layout={layoutMode}
                   isOpen={isOpen}
-                  onOpenChange={(nextOpen) =>
-                    setOpenOverrides((prev) => ({
-                      ...prev,
-                      [entry.key]: nextOpen,
-                    }))
-                  }
-                  cardRef={(el) => {
-                    if (el) {
-                      cardRefs.current.set(entry.key, el);
-                    } else {
-                      cardRefs.current.delete(entry.key);
-                    }
-                  }}
+                  onOpenChange={handleCardOpenChange}
+                  onCardRef={handleCardRef}
                   sessionKey={reviewKey}
                   comments={comments}
-                  activeDraft={activeDraft}
+                  // Only the card holding the draft re-renders while it is typed.
+                  activeDraft={activeDraft?.path === entry.path ? activeDraft : null}
                   onOpenDraft={setActiveDraft}
-                  onChangeDraft={(text) =>
-                    setActiveDraft((prev) => (prev ? { ...prev, text } : null))
-                  }
-                  onCancelDraft={() => setActiveDraft(null)}
-                  onSaveDraft={(sendNow) => {
-                    void handleSaveDraft(sendNow);
-                  }}
-                  onRemoveComment={(id) =>
-                    diffReviewStore.getState().removeComment(reviewKey, id)
-                  }
+                  onChangeDraft={handleChangeDraft}
+                  onCancelDraft={handleCancelDraft}
+                  onSaveDraft={handleCardSaveDraft}
+                  onRemoveComment={handleRemoveComment}
                   onRevertFile={
-                    entry.canRevert && supportsGitDiff
-                      ? (p) => {
-                          void handleRevertFile(p);
-                        }
-                      : undefined
+                    entry.canRevert && supportsGitDiff ? handleCardRevert : undefined
                   }
                   onOpenFile={onOpenFile}
                   canSendToAgent={Boolean(actions)}

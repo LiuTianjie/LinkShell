@@ -21,8 +21,28 @@ import {
   useDialogs,
 } from "../../primitives";
 import type { ChangesStatsSummary } from "./ChangesPanel";
-import { useInspectorI18n } from "./i18n-inspector";
+import { useInspectorI18n, type InspectorCopyKey } from "./i18n-inspector";
 import type { InspectorSessionActions } from "./use-inspector-connection";
+
+const TASK_STATE_COPY: Record<BackgroundTask["state"], InspectorCopyKey> = {
+  running: "taskStateRunning",
+  completed: "taskStateCompleted",
+  failed: "taskStateFailed",
+  stopped: "taskStateStopped",
+  unknown: "taskStateUnknown",
+};
+
+const GOAL_STATUS_COPY: Record<SessionGoal["status"], InspectorCopyKey> = {
+  active: "goalStatusActive",
+  paused: "goalStatusPaused",
+  blocked: "goalStatusBlocked",
+  usageLimited: "goalStatusUsageLimited",
+  budgetLimited: "goalStatusBudgetLimited",
+  complete: "goalStatusComplete",
+};
+
+/** Finished tasks listed before the rest wait behind "show more". */
+const SHOWN_FINISHED_TASKS = 8;
 
 export function countRunningTasksAndSubagents(
   _subagents: readonly SubagentInfo[],
@@ -104,16 +124,9 @@ function BackgroundTaskItem({ task, actions }: BackgroundTaskItemProps) {
   const logDisplayText = output?.text || task.summary || task.command || "";
 
   return (
-    <div
-      style={{
-        display: "flex",
-        alignItems: "flex-start",
-        gap: 6,
-        minWidth: 0,
-      }}
-    >
+    <div className="ls-task-item">
       <CollapsibleLog
-        style={{ flex: "1 1 auto", minWidth: 0 }}
+        className="ls-task-item__log"
         title={task.title || task.command || task.id}
         logText={logDisplayText}
         onOpenChange={(isOpen) => {
@@ -137,13 +150,16 @@ function BackgroundTaskItem({ task, actions }: BackgroundTaskItemProps) {
             data-tabular=""
           >
             {task.exitCode !== undefined && task.state !== "running"
-              ? `${task.state} (${task.exitCode})`
-              : task.state}
+              ? ti("taskStateWithExitCode", {
+                  state: ti(TASK_STATE_COPY[task.state] ?? "taskStateUnknown"),
+                  code: task.exitCode,
+                })
+              : ti(TASK_STATE_COPY[task.state] ?? "taskStateUnknown")}
           </Badge>
         }
       >
         {output && output.start > 0 ? (
-          <div style={{ marginBottom: 6 }}>
+          <div className="ls-task-item__earlier">
             <Button
               size="xs"
               variant="ghost"
@@ -254,11 +270,22 @@ export function TasksPanel({
     void refreshAll();
   }, [online, sessionId, refreshAll]);
 
+  // Running first, then the newest finished: a long session leaves thousands of finished commands,
+  // so only a few of those show until asked.
   const sortedTasks = useMemo(
     () =>
-      Object.values(tasksMap).sort((a, b) => b.startedAt - a.startedAt),
+      Object.values(tasksMap).sort(
+        (a, b) => Number(b.state === "running") - Number(a.state === "running") || b.startedAt - a.startedAt,
+      ),
     [tasksMap],
   );
+  const runningTaskCount = useMemo(
+    () => sortedTasks.filter((task) => task.state === "running").length,
+    [sortedTasks],
+  );
+  const [showAllTasks, setShowAllTasks] = useState(false);
+  const shownTasks = showAllTasks ? sortedTasks : sortedTasks.slice(0, runningTaskCount + SHOWN_FINISHED_TASKS);
+  const hiddenTaskCount = sortedTasks.length - shownTasks.length;
 
   const mutateGoal = useCallback(
     async (
@@ -294,21 +321,16 @@ export function TasksPanel({
       data-testid="tasks-panel"
     >
       <div className="ls-tasks-bar">
-        <div className="inspector-subbar-group" style={{ minInlineSize: 0 }}>
+        <div className="inspector-subbar-group ls-tasks-bar__title">
           <DesktopIcon name="activity" size="xs" />
-          <span
-            className="ls-truncate"
-            style={{
-              fontSize: "var(--ls-text-xs)",
-              fontWeight: 600,
-              color: "var(--ls-fg-2)",
-            }}
-          >
+          <span className="ls-truncate ls-tasks-bar__label">
             {ti("activeTasksHeader")}
           </span>
-          <Badge variant="count" tone="neutral">
-            {sortedTasks.length}
-          </Badge>
+          {runningTaskCount > 0 ? (
+            <Badge variant="count" tone="running">
+              {runningTaskCount}
+            </Badge>
+          ) : null}
         </div>
 
         <IconButton
@@ -339,13 +361,18 @@ export function TasksPanel({
                 <span>{ti("backgroundTasksSection")}</span>
               </h3>
             </div>
-            {sortedTasks.map((task) => (
+            {shownTasks.map((task) => (
               <BackgroundTaskItem
                 key={task.id}
                 task={task}
                 actions={actions}
               />
             ))}
+            {hiddenTaskCount > 0 ? (
+              <Button size="xs" variant="ghost" onClick={() => setShowAllTasks(true)}>
+                {ti("showMoreTasks", { count: hiddenTaskCount })}
+              </Button>
+            ) : null}
           </section>
         )}
 
@@ -367,14 +394,14 @@ export function TasksPanel({
                         : "waiting"
                   }
                 >
-                  {goal.status}
+                  {ti(GOAL_STATUS_COPY[goal.status] ?? "goalStatusActive")}
                 </Badge>
               ) : null}
             </div>
 
             {goal ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <div style={{ fontSize: "var(--ls-text-sm)" }}>
+              <div className="ls-task-goal">
+                <div className="ls-task-goal__objective">
                   {goal.objective}
                 </div>
                 <div className="inspector-item-row">
@@ -386,7 +413,7 @@ export function TasksPanel({
                     ) : null}
                     {goal.tokensUsed !== undefined ? (
                       <Badge variant="tag" tone="neutral" data-tabular="">
-                        {`${goal.tokensUsed.toLocaleString()} tok`}
+                        {ti("goalTokensUsed", { count: goal.tokensUsed.toLocaleString() })}
                       </Badge>
                     ) : null}
                   </div>

@@ -404,8 +404,15 @@ export function RemoteScreenWorkspace({
     activeRoute.kind === "screen" && activeRoute.computerKey === computerKey;
 
   const liveController = useMemo(() => createLiveController(), []);
-  const liveState = useStore(liveController.store);
-  const liveActive = isLiveSessionActive(liveState.state);
+  // Field selectors: the live store is written on every transcript delta,
+  // usage notice and audio flush, and this page only reads these six.
+  const liveSessionState = useStore(liveController.store, (s) => s.state);
+  const liveStoreSupported = useStore(liveController.store, (s) => s.supported);
+  const liveVoiceEnabled = useStore(liveController.store, (s) => s.voiceEnabled);
+  const liveMicMuted = useStore(liveController.store, (s) => s.micMuted);
+  const livePttPressed = useStore(liveController.store, (s) => s.pttPressed);
+  const liveVoiceMode = useStore(liveController.store, (s) => s.voiceMode);
+  const liveActive = isLiveSessionActive(liveSessionState);
   const liveLevelSetterRef = useRef<((level: number) => void) | undefined>(undefined);
   const liveAudioRef = useRef<LiveWebAudioEngine | undefined>(undefined);
 
@@ -502,7 +509,7 @@ export function RemoteScreenWorkspace({
   const nativeLiveAudio = useNativeMetal && isMacClient;
   const selectedDisplay = prefs.byComputer[computerKey]?.display ?? 0;
   const liveSupported = Boolean(
-    machineInfo?.capabilities?.live || liveState.supported,
+    machineInfo?.capabilities?.live || liveStoreSupported,
   );
 
   // Attach Live controller to the active computer link & query capabilities.
@@ -532,7 +539,7 @@ export function RemoteScreenWorkspace({
 
   // Browser / non-native WebRTC audio fallback (AudioWorklet 16kHz uplink + 24kHz <audio> AEC downlink).
   useEffect(() => {
-    if (!liveActive || nativeLiveAudio || !liveState.voiceEnabled) {
+    if (!liveActive || nativeLiveAudio || !liveVoiceEnabled) {
       liveAudioRef.current?.dispose();
       liveAudioRef.current = undefined;
       return undefined;
@@ -559,16 +566,16 @@ export function RemoteScreenWorkspace({
       audio.dispose();
       if (liveAudioRef.current === audio) liveAudioRef.current = undefined;
     };
-  }, [liveActive, liveController, liveState.voiceEnabled, nativeLiveAudio]);
+  }, [liveActive, liveController, liveVoiceEnabled, nativeLiveAudio]);
 
   useEffect(() => {
     const audio = liveAudioRef.current;
     if (!audio) return;
-    audio.setMuted(liveState.micMuted);
+    audio.setMuted(liveMicMuted);
     audio.setTransmitAllowed(
-      liveState.voiceMode === "handsfree" || liveState.pttPressed,
+      liveVoiceMode === "handsfree" || livePttPressed,
     );
-  }, [liveState.micMuted, liveState.pttPressed, liveState.voiceMode]);
+  }, [liveMicMuted, livePttPressed, liveVoiceMode]);
 
   const handleToggleLive = useCallback(() => {
     const cur = liveController.getState();

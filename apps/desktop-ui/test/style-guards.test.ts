@@ -1,0 +1,202 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+
+const STYLES_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src", "styles");
+
+/** The files of the `components` layer: between them only source order breaks a tie. */
+const COMPONENT_FILES = [
+  "chrome.css",
+  "shell.css",
+  "session.css",
+  "inspector.css",
+  "remote.css",
+  "system.css",
+] as const;
+
+interface Rule {
+  file: string;
+  line: number;
+  /** At-rules around the rule other than `@layer` (`@media …`, `@container …`, `@supports …`). */
+  conditions: string[];
+  selectors: string[];
+  declarations: Array<[property: string, value: string]>;
+}
+
+function stripComments(css: string): string {
+  // Keep newlines so reported line numbers stay right.
+  return css.replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, " "));
+}
+
+/** Splits on commas that are not inside parentheses (`:is(a, b)` stays one selector). */
+function splitTopLevel(text: string, separator: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (ch === separator && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts.map((part) => part.trim()).filter(Boolean);
+}
+
+function parseRules(file: string, source = readFileSync(resolve(STYLES_DIR, file), "utf8")): Rule[] {
+  const css = stripComments(source);
+  const rules: Rule[] = [];
+  const stack: Array<{ prelude: string; line: number }> = [];
+  let buffer = "";
+  let bufferLine = 1;
+  let line = 1;
+  for (const ch of css) {
+    if (ch === "\n") line++;
+    if (ch === "{") {
+      stack.push({ prelude: buffer.trim(), line: bufferLine });
+      buffer = "";
+      bufferLine = line;
+      continue;
+    }
+    if (ch === "}") {
+      const open = stack.pop();
+      if (open && !open.prelude.startsWith("@")) {
+        const declarations = splitTopLevel(buffer, ";")
+          .map((decl) => {
+            const colon = decl.indexOf(":");
+            if (colon < 0) return null;
+            return [decl.slice(0, colon).trim(), decl.slice(colon + 1).replace(/\s+/g, " ").trim()] as [
+              string,
+              string,
+            ];
+          })
+          .filter((decl): decl is [string, string] => decl !== null);
+        rules.push({
+          file,
+          line: open.line,
+          conditions: stack
+            .map((entry) => entry.prelude)
+            .filter((prelude) => prelude.startsWith("@") && !prelude.startsWith("@layer")),
+          selectors: splitTopLevel(open.prelude.replace(/\s+/g, " "), ","),
+          declarations,
+        });
+      }
+      buffer = "";
+      bufferLine = line;
+      continue;
+    }
+    if (buffer.trim() === "" && ch.trim() !== "") bufferLine = line;
+    buffer += ch;
+  }
+  return rules;
+}
+
+const styleFiles = readdirSync(STYLES_DIR).filter((name) => name.endsWith(".css"));
+
+function geometryConflicts(files: ReadonlyArray<{ file: string; rules: Rule[] }>): string[] {
+  const watched = new Set(["inline-size", "width", "block-size", "height", "display", "position"]);
+  const seen = new Map<string, Map<string, { file: string; line: number; value: string }>>();
+  const conflicts: string[] = [];
+  for (const { file, rules } of files) {
+    for (const rule of rules) {
+      if (rule.conditions.length > 0) continue;
+      for (const selector of rule.selectors) {
+        if (!/^\.[A-Za-z0-9_-]+$/.test(selector)) continue;
+        const byProperty = seen.get(selector) ?? new Map();
+        seen.set(selector, byProperty);
+        for (const [property, value] of rule.declarations) {
+          if (!watched.has(property)) continue;
+          const earlier = byProperty.get(property);
+          if (earlier && earlier.file !== file && earlier.value !== value) {
+            conflicts.push(
+              `${selector} { ${property} }: ${earlier.file}:${earlier.line} says "${earlier.value}", ` +
+                `${file}:${rule.line} says "${value}"`,
+            );
+          }
+          if (!earlier || earlier.file === file) {
+            byProperty.set(property, { file, line: rule.line, value });
+          }
+        }
+      }
+    }
+  }
+  return conflicts;
+}
+
+describe("stylesheet guards", () => {
+  it("parses nested layers and at-rules, and catches a re-declared class", () => {
+    const a = parseRules(
+      "a.css",
+      "@layer components {\n  .stop-btn { display: inline-flex; inline-size: auto; }\n  @media (width < 600px) { .stop-btn { inline-size: 10px; } }\n}",
+    );
+    const b = parseRules("b.css", "@layer components {\n  /* x */ .stop-btn, .other { inline-size: 26px; }\n}");
+    expect(a.map((rule) => [rule.selectors, rule.conditions.length])).toEqual([
+      [[".stop-btn"], 0],
+      [[".stop-btn"], 1],
+    ]);
+    expect(b[0]?.line).toBe(2);
+    expect(geometryConflicts([{ file: "a.css", rules: a }, { file: "b.css", rules: b }])).toEqual([
+      '.stop-btn { inline-size }: a.css:2 says "auto", b.css:2 says "26px"',
+    ]);
+    // The real primitives must parse too, or the guards below would pass on nothing.
+    const btn = parseRules("primitives.css").find((rule) => rule.selectors.includes(".ls-btn"));
+    expect(btn?.declarations).toContainEqual(["block-size", "32px"]);
+  });
+
+  it("never gives one bare class different box geometry in two component stylesheets", () => {
+    // The original bug: two unrelated components both used `.ls-live-stop-btn`; the later file
+    // made a text button 26px wide and its label stacked one character per line.
+    const files = COMPONENT_FILES.map((file) => ({ file, rules: parseRules(file) }));
+    expect(geometryConflicts(files)).toEqual([]);
+  });
+
+  it("keeps font sizes on the visual-system scale and weights at 400/500/600", () => {
+    const scale = new Set([
+      "var(--ls-text-xs)",
+      "var(--ls-text-sm)",
+      "var(--ls-text-base)",
+      "var(--ls-text-md)",
+      "var(--ls-text-lg)",
+      "var(--ls-text-xl)",
+      "11px",
+      "12px",
+      "13px",
+      "14px",
+      "16px",
+      "20px",
+      "24px",
+      "inherit",
+    ]);
+    // Each exception is a size the scale does not cover on purpose.
+    const allowedExceptions: Record<string, string> = {
+      // Code and terminal text follow the user's code font size setting (10–24px, spec).
+      "var(--ls-code-font-size, 13px)": "code font size setting",
+      "max(11px, calc(var(--ls-code-font-size, 13px) - 1px))": "inline code follows the code size setting",
+      // KaTeX glyphs are scaled relative to the prose they sit in.
+      "1.04em": ".ls-markdown .katex",
+      // A one-letter monogram drawn to fit the 56px Fusion app icon box, not running text.
+      "19px": ".ls-fusion-icon__fallback",
+    };
+    const weights = new Set(["400", "500", "600", "inherit"]);
+    const offScale: string[] = [];
+
+    for (const file of styleFiles) {
+      for (const rule of parseRules(file)) {
+        for (const [property, value] of rule.declarations) {
+          if (property === "font-size" && !scale.has(value) && !(value in allowedExceptions)) {
+            offScale.push(`${file}:${rule.line} ${rule.selectors.join(", ")} { font-size: ${value} }`);
+          }
+          if (property === "font-weight" && !weights.has(value)) {
+            offScale.push(`${file}:${rule.line} ${rule.selectors.join(", ")} { font-weight: ${value} }`);
+          }
+        }
+      }
+    }
+
+    expect(offScale).toEqual([]);
+  });
+});

@@ -27,6 +27,7 @@ import {
 } from "../../core/port-tabs";
 import { DESKTOP_LOCAL } from "../../core/storage";
 import { openWebSocket } from "../../core/transport";
+import { useWindowVisible } from "../../core/window-visibility";
 import { DesktopIcon } from "../../icons";
 import {
   Badge,
@@ -796,10 +797,29 @@ function SandboxedPortFrame({
   );
 }
 
+/** Same ports in the same order with the same fields: the poll keeps the old array. */
+export function samePortList(a: readonly PortInfo[], b: readonly PortInfo[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x === y) continue;
+    const xKeys = Object.keys(x) as (keyof PortInfo)[];
+    if (xKeys.length !== Object.keys(y).length) return false;
+    for (const key of xKeys) {
+      if (x[key] !== y[key]) return false;
+    }
+  }
+  return true;
+}
+
 export interface PreviewPanelProps {
   computerKey: string;
   connection?: Connection;
   online: boolean;
+  /** The tab is visible: only then is the port list polled. */
+  active?: boolean;
   cwd?: string;
   actions?: InspectorSessionActions;
   /** A port (and path) asked for from elsewhere, applied each time `requestNonce` changes. */
@@ -813,6 +833,7 @@ export function PreviewPanel({
   computerKey,
   connection,
   online,
+  active = true,
   cwd,
   actions,
   requestedPort,
@@ -867,29 +888,34 @@ export function PreviewPanel({
     saveOpenPortTabs(computerKey || "default", tabsState);
   }, [computerKey, tabsState]);
 
-  const loadPorts = useCallback(async () => {
-    if (!connection || !online) return;
-    setLoadingPorts(true);
-    try {
-      const res = await connection.link.call("ports.list", {});
-      const nextPorts = Array.isArray(res?.ports) ? res.ports : [];
-      setPorts(nextPorts);
-      onPortCountChange?.(nextPorts.length);
-    } catch {
-      // Ignore transient poll errors while reconnecting.
-    } finally {
-      setLoadingPorts(false);
-    }
-  }, [connection, online, onPortCountChange]);
+  const loadPorts = useCallback(
+    async (options?: { silent?: boolean }) => {
+      if (!connection || !online) return;
+      // A background poll shows no spinner: two extra panel renders every 10 s for nothing.
+      if (!options?.silent) setLoadingPorts(true);
+      try {
+        const res = await connection.link.call("ports.list", {});
+        const nextPorts = Array.isArray(res?.ports) ? res.ports : [];
+        setPorts((prev) => (samePortList(prev, nextPorts) ? prev : nextPorts));
+        onPortCountChange?.(nextPorts.length);
+      } catch {
+        // Ignore transient poll errors while reconnecting.
+      } finally {
+        if (!options?.silent) setLoadingPorts(false);
+      }
+    },
+    [connection, online, onPortCountChange],
+  );
 
+  const windowVisible = useWindowVisible();
   useEffect(() => {
-    if (!connection || !online) return undefined;
+    if (!connection || !online || !active || !windowVisible) return undefined;
     void loadPorts();
     const timer = setInterval(() => {
-      void loadPorts();
+      void loadPorts({ silent: true });
     }, 10_000);
     return () => clearInterval(timer);
-  }, [connection, online, loadPorts]);
+  }, [active, connection, online, loadPorts, windowVisible]);
 
   const sortedPorts = useMemo(() => {
     return [...ports].sort((a, b) => {
@@ -1223,19 +1249,15 @@ export function PreviewPanel({
 
           {activeErrors.length > 0 ? (
             <div
-              className="inspector-banner"
+              className="inspector-banner ls-preview-errors-banner"
               data-tone="danger"
               role="alert"
-              style={{ margin: "8px 10px 0" }}
             >
-              <div style={{ minWidth: 0 }}>
+              <div className="ls-preview-errors-banner__text">
                 <strong data-tabular="">
                   {ti("runtimeErrorsCount", { count: activeErrors.length })}
                 </strong>
-                <div
-                  className="ls-truncate"
-                  style={{ fontSize: "var(--ls-text-xs)" }}
-                >
+                <div className="ls-truncate ls-preview-errors-banner__message">
                   {activeErrors[activeErrors.length - 1]?.message}
                 </div>
               </div>

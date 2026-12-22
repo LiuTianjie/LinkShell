@@ -304,6 +304,13 @@ export function NativeMetalStage({
     });
   }, [pushLayout]);
 
+  const stageActiveRef = useRef(active);
+  stageActiveRef.current = active;
+  // Window scroll/resize are not followed while paused; catch up on the way back.
+  useEffect(() => {
+    if (active) pushLayout(hasOpenOverlay());
+  }, [active, pushLayout]);
+
   // Keep displayFps synchronized when the Electron window moves across displays or refresh rate changes.
   useEffect(() => {
     const onDisplayChanged = (event: Event) => {
@@ -774,10 +781,27 @@ export function NativeMetalStage({
 
     window.addEventListener(DESKTOP_NATIVE_SCREEN_EVENT, onNativeEvent);
 
-    const onWindowLayout = () => pushLayout(callbacksRef.current.hasOverlay);
+    const onStageResize = () => pushLayout(callbacksRef.current.hasOverlay);
+    // Capture-phase scroll fires for every scrolling element in the window (a long conversation
+    // included); measuring the stage and every overlay each time is wasted work. One push per
+    // frame, and none while the stage is paused: hiding it already pushed its rect through the
+    // ResizeObserver, overlays push their holes through `subscribeOpenOverlay`, and becoming
+    // active pushes again.
+    let windowLayoutFrame = 0;
+    const onWindowLayout = () => {
+      if (!stageActiveRef.current || windowLayoutFrame) return;
+      if (typeof requestAnimationFrame !== "function") {
+        pushLayout(callbacksRef.current.hasOverlay);
+        return;
+      }
+      windowLayoutFrame = requestAnimationFrame(() => {
+        windowLayoutFrame = 0;
+        pushLayout(callbacksRef.current.hasOverlay);
+      });
+    };
     const resizeObserver =
       typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(onWindowLayout)
+        ? new ResizeObserver(onStageResize)
         : undefined;
     resizeObserver?.observe(stageRef.current);
     window.addEventListener("resize", onWindowLayout);
@@ -969,6 +993,9 @@ export function NativeMetalStage({
     return () => {
       teardown();
       resizeObserver?.disconnect();
+      if (windowLayoutFrame && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(windowLayoutFrame);
+      }
       window.removeEventListener(DESKTOP_NATIVE_SCREEN_EVENT, onNativeEvent);
       window.removeEventListener("resize", onWindowLayout);
       window.removeEventListener("scroll", onWindowLayout, true);

@@ -9,8 +9,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { useStore } from "zustand";
-import { createStore } from "zustand/vanilla";
-import type { ClientActions, ClientState } from "@linkshell/client-core";
+import { subagentDisplay } from "@linkshell/client-core";
 import { DESKTOP_COMMAND_EVENT } from "../../bridge/desktop-bridge";
 import {
   DESKTOP_SHORTCUTS,
@@ -30,8 +29,7 @@ import {
 } from "../../primitives";
 import {
   ChangesPanel,
-  sessionChangesFromView,
-  sessionDiffSignatureFromView,
+  useSessionChangeEntriesFromStore,
   type ChangesStatsSummary,
 } from "./ChangesPanel";
 import { FilesPanel } from "./FilesPanel";
@@ -65,10 +63,6 @@ import { TerminalPanel } from "./TerminalPanel";
 import { isDispatchingOpenFileInInspector } from "../session/session-helpers";
 import { getTerminalStageController } from "./terminal-runtime";
 import { useInspectorConnection } from "./use-inspector-connection";
-
-const EMPTY_DIFF_STORE = createStore<ClientState & ClientActions>(
-  () => ({ views: {} }) as unknown as ClientState & ClientActions,
-);
 
 export type InspectorActiveTab =
   | "new-tab"
@@ -109,6 +103,20 @@ function iconForTabKind(kind: InspectorTabKind): DesktopIconName {
   }
 }
 
+/** Ids of this scope's tabs that hold an unsaved draft, newline-joined so the selector is a primitive. */
+export function dirtyTabIdsInScope(
+  drafts: Readonly<Record<string, unknown>>,
+  scopeKey: string,
+): string {
+  const prefix = `${scopeKey}|`;
+  let out = "";
+  for (const key in drafts) {
+    if (!key.startsWith(prefix)) continue;
+    out += (out ? "\n" : "") + key.slice(prefix.length);
+  }
+  return out;
+}
+
 export interface InspectorWorkbenchProps {
   computerKey: string;
   sessionId?: string;
@@ -120,7 +128,7 @@ export function InspectorWorkbench({
   sessionId,
   cwd: cwdProp,
 }: InspectorWorkbenchProps): JSX.Element {
-  const { t, ti } = useInspectorI18n();
+  const { t, ti, locale } = useInspectorI18n();
 
   const inspectorWidth = useStore(routerStore, (s) => s.inspectorWidth);
   const routerTab = useStore(routerStore, (s) => s.inspectorTab);
@@ -131,7 +139,12 @@ export function InspectorWorkbench({
   const activeTabItem: InspectorTabItem =
     scopeTabs.tabs.find((item) => item.id === scopeTabs.activeId) ??
     scopeTabs.tabs[0] ?? { id: "new-tab", kind: "new-tab" };
-  const drafts = useStore(inspectorTabsStore, (s) => s.drafts);
+  const scopeKey = inspectorScopeKey(computerKey, sessionId);
+  // Which tabs of this scope hold a draft, as one string: the drafts map itself
+  // is replaced on every keystroke in a file editor.
+  const draftTabIds = useStore(inspectorTabsStore, (s) =>
+    dirtyTabIdsInScope(s.drafts, scopeKey),
+  );
 
   // Keep up to 6 most-recently-visited clean file tabs mounted for instant switching while
   // bounding DOM & line-array memory if a person clicks through dozens of files in one session.
@@ -158,8 +171,9 @@ export function InspectorWorkbench({
   const [portCount, setPortCount] = useState(0);
   const [gitBranch, setGitBranch] = useState<string | undefined>(undefined);
 
-  const needsLiveView =
-    activeTabItem.kind === "changes" || activeTabItem.kind === "subagent";
+  // Changes and New Tab select what they need from the store themselves; only
+  // the sub-agent tab renders the parent's live timeline.
+  const needsLiveView = activeTabItem.kind === "subagent";
   const {
     connection,
     computer,
@@ -179,27 +193,21 @@ export function InspectorWorkbench({
     sessionId,
     cwd: cwdProp,
     withView: needsLiveView,
+    withSubagentViews: needsLiveView,
   });
 
-  // Subscribe only to a primitive diff signature so streaming text chunks do not re-render
-  // InspectorWorkbench when viewing Files, Terminal, Ports, Preview, or New Tab.
-  const diffSignature = useStore(
-    connection?.store ?? EMPTY_DIFF_STORE,
-    (s) => (sessionId ? sessionDiffSignatureFromView(s.views[sessionId]) : ""),
-  );
+  // Derived from a diff signature, not the live view: streaming text does not re-render the
+  // workbench, and the Changes pill keeps its numbers while another tab shows.
+  const sessionEntries = useSessionChangeEntriesFromStore(connection, sessionId, cwd);
   const sessionSummaryStats = useMemo<ChangesStatsSummary>(() => {
-    if (!connection || !sessionId || !diffSignature) {
-      return { files: 0, added: 0, removed: 0 };
-    }
-    const entries = sessionChangesFromView(connection.store.getState().views[sessionId]);
     let added = 0;
     let removed = 0;
-    for (const entry of entries) {
+    for (const entry of sessionEntries) {
       added += entry.added;
       removed += entry.removed;
     }
-    return { files: entries.length, added, removed };
-  }, [connection, diffSignature, sessionId]);
+    return { files: sessionEntries.length, added, removed };
+  }, [sessionEntries]);
 
   const sessionAgent = session?.agent;
   const agentInfo = sessionAgent ? agents.find((agent) => agent.id === sessionAgent) : undefined;
@@ -319,7 +327,6 @@ export function InspectorWorkbench({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- React only to a new request seq.
   }, [routerTab, routerTabSeq]);
 
-  const scopeKey = inspectorScopeKey(computerKey, sessionId);
   const dialogs = useDialogs();
 
   useEffect(() => {
@@ -522,7 +529,7 @@ export function InspectorWorkbench({
       case "subagent": {
         if (tab.title) return tab.title;
         const found = subagents.find((s) => s.toolCallId === tab.toolCallId);
-        return found?.name || found?.agentType || "Subagent";
+        return subagentDisplay({ name: found?.name, agentType: found?.agentType }, locale).title;
       }
       case "mcp":
         return tab.title || ti("tabPlugins");
@@ -687,12 +694,13 @@ export function InspectorWorkbench({
             const openFileIds = new Set(
               scopeTabs.tabs.filter((t) => t.kind === "file").map((t) => t.id),
             );
+            const draftIds = new Set(draftTabIds ? draftTabIds.split("\n") : []);
             const mountedFileIds = new Set<string>();
             if (activeTabItem.kind === "file") {
               mountedFileIds.add(activeTabItem.id);
             }
             for (const t of scopeTabs.tabs) {
-              if (t.kind === "file" && `${scopeKey}|${t.id}` in drafts) {
+              if (t.kind === "file" && draftIds.has(t.id)) {
                 mountedFileIds.add(t.id);
               }
             }
@@ -750,7 +758,6 @@ export function InspectorWorkbench({
                       sessionId={sessionId}
                       session={session}
                       cwd={cwd}
-                      view={view}
                       actions={actions}
                       onStatsChange={setPanelStats}
                       onBranchChange={setGitBranch}
@@ -795,6 +802,7 @@ export function InspectorWorkbench({
                       computerKey={computerKey}
                       connection={connection}
                       online={online}
+                      active={isSelected}
                       cwd={cwd}
                       actions={actions}
                       requestedPort={tab.port}

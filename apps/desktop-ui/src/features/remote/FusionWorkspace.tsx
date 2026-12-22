@@ -149,7 +149,6 @@ function FusionAppIcon({
     <span
       className="ls-fusion-icon"
       data-size={size}
-      style={size === "md" ? { inlineSize: 48, blockSize: 48 } : undefined}
     >
       {src ? (
         <img
@@ -421,12 +420,13 @@ export function FusionWorkspace({
     if (missing.length === 0) return;
     let cancelled = false;
     const hostSlug = fusion.hostSlug;
-    for (const bundle of missing) {
-      requestedIconsRef.current.add(bundle);
-    }
+    const requested = requestedIconsRef.current;
     void (async () => {
       for (let offset = 0; offset < missing.length && !cancelled; offset += 32) {
         const batch = missing.slice(offset, offset + 32);
+        // Marked per batch, not all up front: the first batch's icons re-run this effect and
+        // cancel this loop, and the re-run must still find the later batches unrequested.
+        for (const bundle of batch) requested.add(bundle);
         try {
           await loadFusionIcons(computerKey, hostSlug, batch);
         } catch {
@@ -1020,33 +1020,12 @@ export function FusionWorkspace({
                         key={slot}
                         aria-hidden="true"
                         data-skeleton-card="true"
-                        style={{
-                          display: "flex",
-                          flexDirection: "column",
-                          alignItems: "center",
-                          gap: 10,
-                          padding: "16px 12px 14px",
-                          borderRadius: 12,
-                          border: "var(--ls-hairline, 1px) solid var(--ls-border)",
-                          background: "var(--ls-surface-2, transparent)",
-                        }}
+                        className="ls-fusion-skeleton-card"
                       >
+                        <span className="ls-fusion-skeleton-card__icon" />
                         <span
-                          style={{
-                            inlineSize: 48,
-                            blockSize: 48,
-                            borderRadius: "22.5%",
-                            background: "var(--ls-control-bg)",
-                            border: "var(--ls-hairline, 1px) solid var(--ls-border)",
-                          }}
-                        />
-                        <span
-                          style={{
-                            inlineSize: slot % 2 === 0 ? 64 : 52,
-                            blockSize: 10,
-                            borderRadius: 4,
-                            background: "var(--ls-border)",
-                          }}
+                          className="ls-fusion-skeleton-card__name"
+                          data-short={slot % 2 === 0 ? undefined : "true"}
                         />
                       </div>
                     ))}
