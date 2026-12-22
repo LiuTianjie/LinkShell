@@ -164,7 +164,7 @@ export function findCSharp6PlusViolations(source) {
 test('remaining WPF installer C# files in apps/windows/src use strict C# 5 syntax and runtime helpers are migrated to C++20', () => {
   const srcDir = resolve('src');
   const files = readdirSync(srcDir).filter(name => name.endsWith('.cs')).sort();
-  assert.deepEqual(files, ['Installer.cs', 'InstallerEngine.cs', 'InstallerUpdate.cs']);
+  assert.deepEqual(files, ['Installer.cs', 'InstallerEngine.cs', 'InstallerText.cs', 'InstallerUpdate.cs']);
   for (const file of files) {
     const content = readFileSync(join(srcDir, file), 'utf8');
     const violations = findCSharp6PlusViolations(content);

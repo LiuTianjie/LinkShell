@@ -44,7 +44,8 @@ let fixture, connection, fixtureMode = 'corrupt', badInstaller, goodInstaller;
 let sequence = 0;
 const env = { ...process.env, LINKSHELL_HOME: home, LINKSHELL_GATEWAY: 'off', LINKSHELL_ICE_SERVERS: 'off', LINKSHELL_ENV_FROM_TERMINAL: '1',
   // The labels and native dialogs asserted below are the Chinese ones, whatever language the runner's Windows is in.
-  LINKSHELL_LOCALE: 'zh',
+  // The installer the desktop starts inherits this environment, so its buttons ('重新打开 LinkShell') are Chinese too.
+  LINKSHELL_LOCALE: 'zh', LINKSHELL_INSTALLER_LANG: 'zh',
   CODEX_HOME: join(work, 'agent-codex'), CLAUDE_CONFIG_DIR: join(work, 'agent-claude'),
   LINKSHELL_QA_ROOT: work, LINKSHELL_QA_PROFILE: profile, LINKSHELL_QA_TOKEN: token,
   LINKSHELL_APP_BUNDLE: target, LINKSHELL_WINDOWS_HELPER: join(target, 'LinkShell.Screen.exe'), LINKSHELL_WINDOWS_MEDIA: join(target, 'LinkShell.Media.exe'), LINKSHELL_MACHINE_NAME: 'Windows Update QA' };
@@ -95,7 +96,7 @@ async function buildInstaller(kind) {
     `/win32icon:${join(appRoot, 'build/LinkShell.ico')}`, `/win32manifest:${join(appRoot, 'src/app.manifest')}`, `/out:${output}`,
     `/resource:${archive},payload.zip`, `/resource:${versionFile},installer-version.txt`, `/resource:${join(appRoot, 'src/DesktopTheme.xaml')},DesktopTheme.xaml`, `/resource:${join(appRoot, 'build/brand.png')},brand.png`,
     '/r:System.Core.dll', '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll',
-    ...['Installer.cs', 'InstallerEngine.cs', 'InstallerUpdate.cs'].map(name => join(appRoot, 'src', name))], { timeout: 240_000 });
+    ...['Installer.cs', 'InstallerEngine.cs', 'InstallerUpdate.cs', 'InstallerText.cs'].map(name => join(appRoot, 'src', name))], { timeout: 240_000 });
   await writeFile(join(report, `compiler-${kind}.log`), compiled.stdout + compiled.stderr);
   await rm(archive); return { path: output, size: (await stat(output)).size, hash: await hashFile(output) };
 }
