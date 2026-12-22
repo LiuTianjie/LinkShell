@@ -16,6 +16,7 @@ export * from "./questions.js";
 export * from "./acp.js";
 export * from "./editor.js";
 export * from "./live-activity.js";
+export * from "./text.js";
 export * from "./watch.js";
 export * from "./usage.js";
 export * from "./side.js";

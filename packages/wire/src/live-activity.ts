@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { PendingPermissionSummary, PermissionOption, SessionActivity, SessionSummary, TerminalInfo, ToolKind } from "./model.js";
 import { unwrapShellCommand } from "./shell.js";
+import { pickText, textLocaleSchema, WIRE_TEXT, type LocalizedText, type TextLocale } from "./text.js";
 
 export type AttentionPhase = "waiting_for_approval" | "waiting_for_input" | "failed" | "running" | "starting" | "completed" | "stale";
 
@@ -47,6 +48,8 @@ export const liveActivitySubscriptionSchema = z.object({
   expiresAt: z.number().int().positive(),
   computerKey: z.string().min(1).max(512),
   deviceId: z.string().min(1).max(256).optional(),
+  /** The app's language, for text the host writes while the app is not running. Absent from older apps: Chinese. */
+  locale: textLocaleSchema.optional().catch(undefined),
 });
 export type LiveActivitySubscription = z.infer<typeof liveActivitySubscriptionSchema>;
 
@@ -65,6 +68,8 @@ export const liveActivityPushToStartSchema = z.object({
   grant: z.string().regex(/^[a-f0-9]{64}$/),
   expiresAt: z.number().int().positive(),
   computerKey: z.string().min(1).max(512),
+  /** As in `liveActivitySubscriptionSchema`. */
+  locale: textLocaleSchema.optional().catch(undefined),
 });
 export type LiveActivityPushToStart = z.infer<typeof liveActivityPushToStartSchema>;
 
@@ -113,19 +118,16 @@ export function liveActivityContent(payload: LiveActivityPayload): LiveActivityC
   return state;
 }
 
+/** Chinese only, as it always was; `toolVerbText` takes a language. */
 export const toolVerb: Record<ToolKind, string> = {
-  read: "读取",
-  edit: "编辑",
-  delete: "删除",
-  move: "移动",
-  search: "搜索",
-  execute: "运行",
-  think: "思考",
-  fetch: "获取",
-  switch_mode: "切换模式",
+  ...(Object.fromEntries(Object.entries(WIRE_TEXT.toolVerb).map(([kind, text]) => [kind, text.zh])) as Record<Exclude<ToolKind, "other">, string>),
   other: "",
 };
 
+
+export function toolVerbText(kind: ToolKind, locale?: TextLocale): string {
+  return kind === "other" ? "" : pickText(locale, WIRE_TEXT.toolVerb[kind]);
+}
 
 const ENGLISH_VERB = /^(read|reading|edit|editing|write|writing|update|create|delete|search|searching|list|run|running|fetch|grep|glob|find|view|open)\b[:\s]+/i;
 
@@ -149,13 +151,13 @@ export function tidyCommand(command: string): string {
 }
 
 
-export function activityText(activity: SessionActivity | undefined): string {
-  if (!activity) return "正在运行…";
-  if (activity.kind === "thinking") return "思考中…";
-  if (activity.kind === "responding") return "正在回复…";
-  const verb = activity.toolKind ? toolVerb[activity.toolKind] : "";
+export function activityText(activity: SessionActivity | undefined, locale?: TextLocale): string {
+  if (!activity) return pickText(locale, WIRE_TEXT.activityRunning);
+  if (activity.kind === "thinking") return pickText(locale, WIRE_TEXT.activityThinking);
+  if (activity.kind === "responding") return pickText(locale, WIRE_TEXT.activityResponding);
+  const verb = activity.toolKind ? toolVerbText(activity.toolKind, locale) : "";
   const subject = activity.title ? (activity.toolKind === "execute" ? tidyCommand(cleanToolTitle(activity.title)) : cleanToolTitle(activity.title)) : "";
-  return [verb, subject].filter(Boolean).join(" ") || "正在使用工具…";
+  return [verb, subject].filter(Boolean).join(" ") || pickText(locale, WIRE_TEXT.activityTool);
 }
 
 export interface PermissionChoice {
@@ -164,24 +166,25 @@ export interface PermissionChoice {
   role: "allow" | "always" | "reject" | "stop";
 }
 
-const choiceById: Record<string, { label: string; role: PermissionChoice["role"] }> = {
-  accept: { label: "允许", role: "allow" },
-  acceptForSession: { label: "本会话都允许", role: "always" },
-  decline: { label: "拒绝", role: "reject" },
-  cancel: { label: "拒绝并停止", role: "stop" },
-  turn: { label: "本轮允许", role: "allow" },
-  session: { label: "本会话都允许", role: "always" },
+// Every label stays within the 16 characters a Live Activity button keeps (`liveActivityActions`).
+const choiceById: Record<string, { label: LocalizedText; role: PermissionChoice["role"] }> = {
+  accept: { label: WIRE_TEXT.choiceAllow, role: "allow" },
+  acceptForSession: { label: WIRE_TEXT.choiceAllowSession, role: "always" },
+  decline: { label: WIRE_TEXT.choiceReject, role: "reject" },
+  cancel: { label: WIRE_TEXT.choiceRejectStop, role: "stop" },
+  turn: { label: WIRE_TEXT.choiceAllowTurn, role: "allow" },
+  session: { label: WIRE_TEXT.choiceAllowSession, role: "always" },
 };
 
-const choiceByKind: Record<PermissionOption["kind"], { label: string; role: PermissionChoice["role"] }> = {
-  allow_once: { label: "允许", role: "allow" },
-  allow_always: { label: "总是允许", role: "always" },
-  reject_once: { label: "拒绝", role: "reject" },
-  reject_always: { label: "总是拒绝", role: "stop" },
+const choiceByKind: Record<PermissionOption["kind"], { label: LocalizedText; role: PermissionChoice["role"] }> = {
+  allow_once: { label: WIRE_TEXT.choiceAllow, role: "allow" },
+  allow_always: { label: WIRE_TEXT.choiceAllowAlways, role: "always" },
+  reject_once: { label: WIRE_TEXT.choiceReject, role: "reject" },
+  reject_always: { label: WIRE_TEXT.choiceRejectAlways, role: "stop" },
 };
 
 /** Localized permission choices, in the order: reject, allow, then the rest. */
-export function permissionChoices(options: PermissionOption[]): PermissionChoice[] {
+export function permissionChoices(options: PermissionOption[], locale?: TextLocale): PermissionChoice[] {
   const kinds = new Map<string, number>();
   for (const option of options) kinds.set(option.kind, (kinds.get(option.kind) ?? 0) + 1);
   const choices = options.map((option): PermissionChoice => {
@@ -189,17 +192,17 @@ export function permissionChoices(options: PermissionOption[]): PermissionChoice
     // while Codex offers it alongside a separate decline/skip action.
     const soleReject = option.optionId === "cancel" && option.kind === "reject_once" && kinds.get("reject_once") === 1;
     const known = soleReject ? undefined : choiceById[option.optionId];
-    if (known) return { option, ...known };
+    if (known) return { option, label: pickText(locale, known.label), role: known.role };
     const byKind = choiceByKind[option.kind];
     // Two options of one kind: the agent's own names tell them apart.
-    return { option, label: (kinds.get(option.kind) ?? 0) > 1 ? option.name : byKind.label, role: byKind.role };
+    return { option, label: (kinds.get(option.kind) ?? 0) > 1 ? option.name : pickText(locale, byKind.label), role: byKind.role };
   });
   const order: PermissionChoice["role"][] = ["reject", "allow", "always", "stop"];
   return choices.sort((a, b) => order.indexOf(a.role) - order.indexOf(b.role));
 }
 
-export function sessionTitle(session: Pick<SessionSummary, "title">): string {
-  return session.title?.trim() || "新会话";
+export function sessionTitle(session: Pick<SessionSummary, "title">, locale?: TextLocale): string {
+  return session.title?.trim() || pickText(locale, WIRE_TEXT.untitledSession);
 }
 
 /** Markdown flattened to one line of plain text, for list previews. */
@@ -243,22 +246,22 @@ export function commandTitle(command: string): string {
 }
 
 /** How a terminal reads in a list: its title, what it's doing, and whether it has ended. */
-export function terminalState(terminal: TerminalInfo) {
+export function terminalState(terminal: TerminalInfo, locale?: TextLocale) {
   const ended = terminal.exitCode !== undefined || terminal.interrupted === true;
   const trimmedTitle = terminal.title.trim();
   const foreground = ended || !trimmedTitle || SHELLS.test(trimmedTitle) ? undefined : terminal.title;
   const failed = !terminal.interrupted && typeof terminal.exitCode === "number" && terminal.exitCode !== 0;
-  const detail = terminal.interrupted
-    ? "电脑重启时中断"
+  const detail = pickText(locale, terminal.interrupted
+    ? WIRE_TEXT.terminalInterrupted
     : ended
       ? failed
-        ? `已退出 · 代码 ${terminal.exitCode}`
-        : "已结束"
+        ? WIRE_TEXT.terminalExited(terminal.exitCode!)
+        : WIRE_TEXT.terminalEnded
       : foreground
-        ? `正在运行 ${foreground}`
-        : "空闲";
+        ? WIRE_TEXT.terminalRunning(foreground)
+        : WIRE_TEXT.terminalIdle);
   return {
-    title: (terminal.command && commandTitle(terminal.command)) || "终端",
+    title: (terminal.command && commandTitle(terminal.command)) || pickText(locale, WIRE_TEXT.terminal),
     mono: Boolean(terminal.command),
     ended,
     busy: Boolean(foreground),
@@ -300,7 +303,7 @@ export function phasePriority(phase: AttentionPhase): number {
   }
 }
 
-export function liveActivityActions(session: SessionSummary, computerKey: string): {
+export function liveActivityActions(session: SessionSummary, computerKey: string, locale?: TextLocale): {
   actions: LiveActivityAction[];
   hasMoreActions: boolean;
 } {
@@ -325,7 +328,7 @@ export function liveActivityActions(session: SessionSummary, computerKey: string
       }));
       hasMoreActions = Boolean(question.other) || choices.length === 0;
     } else {
-      choices = permissionChoices(permission.options).map(({ option, label, role }) => ({
+      choices = permissionChoices(permission.options, locale).map(({ option, label, role }) => ({
         ...base, id: `${permission.requestId}:${option.optionId}`, label, role,
         kind: "permission", requestId: permission.requestId, optionId: option.optionId,
       }));
@@ -374,38 +377,39 @@ export function liveActivityDetailLink(computerKey: string, kind: "session" | "t
 }
 
 /** The card describes progress; the session retains the full command and output. */
-function liveActivityProgress(activity: SessionActivity | undefined): string {
-  if (activity?.kind !== "tool" || activity.toolKind !== "execute" || !activity.title) return activityText(activity);
+function liveActivityProgress(activity: SessionActivity | undefined, locale?: TextLocale): string {
+  if (activity?.kind !== "tool" || activity.toolKind !== "execute" || !activity.title) return activityText(activity, locale);
   const command = tidyCommand(cleanToolTitle(activity.title));
-  if (/^(?:rg|grep|find|fd|ls)\b/.test(command)) return "正在查找项目文件与代码";
-  if (/^(?:cat|sed|head|tail)\b/.test(command)) return "正在阅读项目文件";
-  if (/^git\s+(?:status|diff|log|show|branch)\b/.test(command)) return "正在检查分支与代码改动";
+  const say = (text: keyof typeof WIRE_TEXT & `progress${string}`) => pickText(locale, WIRE_TEXT[text]);
+  if (/^(?:rg|grep|find|fd|ls)\b/.test(command)) return say("progressFind");
+  if (/^(?:cat|sed|head|tail)\b/.test(command)) return say("progressRead");
+  if (/^git\s+(?:status|diff|log|show|branch)\b/.test(command)) return say("progressGit");
   if (/^(?:pnpm|npm|yarn|bun|npx)\b/.test(command)) {
-    if (/\b(?:test|vitest|jest)\b/.test(command)) return "正在运行测试";
-    if (/\b(?:typecheck|tsc)\b/.test(command)) return "正在检查类型";
-    if (/\b(?:lint|eslint)\b/.test(command)) return "正在检查代码规范";
-    if (/\bbuild\b/.test(command)) return "正在构建项目";
-    if (/\b(?:install|add)\b/.test(command)) return "正在准备项目依赖";
+    if (/\b(?:test|vitest|jest)\b/.test(command)) return say("progressTest");
+    if (/\b(?:typecheck|tsc)\b/.test(command)) return say("progressTypecheck");
+    if (/\b(?:lint|eslint)\b/.test(command)) return say("progressLint");
+    if (/\bbuild\b/.test(command)) return say("progressBuild");
+    if (/\b(?:install|add)\b/.test(command)) return say("progressInstall");
   }
-  if (/^xcodebuild\b/.test(command)) return "正在构建 iOS 应用";
-  if (/^(?:python[\d.]*|node|ruby)\b/.test(command)) return "正在执行脚本";
-  if (/^(?:curl|wget)\b/.test(command)) return "正在获取资料";
-  return activityText(activity);
+  if (/^xcodebuild\b/.test(command)) return say("progressIOSBuild");
+  if (/^(?:python[\d.]*|node|ruby)\b/.test(command)) return say("progressScript");
+  if (/^(?:curl|wget)\b/.test(command)) return say("progressFetch");
+  return activityText(activity, locale);
 }
 
-export function liveActivitySessionTask(session: SessionSummary, online = true): LiveActivityTask {
+export function liveActivitySessionTask(session: SessionSummary, online = true, locale?: TextLocale): LiveActivityTask {
   const phase = classifySessionPhase(session, online);
   const subtitle = phase === "waiting_for_approval" || phase === "waiting_for_input"
-    ? session.permission?.title ?? session.asyncQuestions?.[0]?.title ?? "需要你的确认"
-    : phase === "completed" ? plainPreview(session.preview ?? "本轮任务已结束")
-    : phase === "failed" ? plainPreview(session.preview ?? "执行出错，打开任务查看")
-    : session.activity?.kind === "responding" && session.preview ? plainPreview(session.preview) : liveActivityProgress(session.activity);
-  return { id: session.id, kind: "session", phase, title: sessionTitle(session), subtitle,
+    ? session.permission?.title ?? session.asyncQuestions?.[0]?.title ?? pickText(locale, WIRE_TEXT.needsApproval)
+    : phase === "completed" ? plainPreview(session.preview ?? pickText(locale, WIRE_TEXT.turnDone))
+    : phase === "failed" ? plainPreview(session.preview ?? pickText(locale, WIRE_TEXT.turnFailedOpen))
+    : session.activity?.kind === "responding" && session.preview ? plainPreview(session.preview) : liveActivityProgress(session.activity, locale);
+  return { id: session.id, kind: "session", phase, title: sessionTitle(session, locale), subtitle,
     project: baseName(session.worktree?.source ?? session.cwd), agent: session.agent };
 }
 
-export function liveActivityTerminalTask(terminal: TerminalInfo, online = true): LiveActivityTask {
-  const state = terminalState(terminal);
+export function liveActivityTerminalTask(terminal: TerminalInfo, online = true, locale?: TextLocale): LiveActivityTask {
+  const state = terminalState(terminal, locale);
   return { id: terminal.id, kind: "terminal", phase: !online ? "stale" : state.failed ? "failed" : state.busy ? "running" : "completed",
     title: state.title, subtitle: state.detail, project: baseName(terminal.cwd), agent: "terminal" };
 }
@@ -421,6 +425,7 @@ export function buildLiveActivitySnapshot(
   online: boolean,
   computerKey = "",
   goals: Record<string, { status: string; objective: string }> = {},
+  locale?: TextLocale,
 ): LiveActivityPayload {
   const live = sessions.filter((s) => !s.archived);
   const waiting = live.filter((s) => needsAttention(s));
@@ -450,8 +455,8 @@ export function buildLiveActivitySnapshot(
     ...busyTerminals.map((terminal) => ({ agent: "terminal", priority: 2, at: terminal.activeAt })),
   ].sort((a, b) => a.priority - b.priority || b.at - a.at).map((item) => item.agent))];
   const tasks = [
-    ...candidates.map((session) => ({ task: liveActivitySessionTask(session, online), at: session.createdAt })),
-    ...busyTerminals.map((terminal) => ({ task: liveActivityTerminalTask(terminal, online), at: terminal.createdAt })),
+    ...candidates.map((session) => ({ task: liveActivitySessionTask(session, online, locale), at: session.createdAt })),
+    ...busyTerminals.map((terminal) => ({ task: liveActivityTerminalTask(terminal, online, locale), at: terminal.createdAt })),
   ].sort((a, b) => a.at - b.at || a.task.id.localeCompare(b.task.id)).map(({ task }) => task);
 
   // Waiting/failed sessions stay featured even while another session or terminal ticks rapidly.
@@ -460,28 +465,28 @@ export function buildLiveActivitySnapshot(
     const heroGoal = goals[hero.id];
     const subtitle =
       phase === "waiting_for_approval" || phase === "waiting_for_input"
-        ? hero.permission?.title ?? hero.asyncQuestions?.[0]?.title ?? "需要你的确认"
+        ? hero.permission?.title ?? hero.asyncQuestions?.[0]?.title ?? pickText(locale, WIRE_TEXT.needsApproval)
         : phase === "failed"
           ? hero.preview
             ? plainPreview(hero.preview)
-            : "上一轮执行出错"
+            : pickText(locale, WIRE_TEXT.lastTurnFailed)
           : heroGoal?.status === "active" && !hero.activity
-            ? `目标 · ${heroGoal.objective}`
+            ? pickText(locale, WIRE_TEXT.goal(heroGoal.objective))
             : hero.activity?.kind === "responding" && hero.preview
               ? plainPreview(hero.preview)
-              : liveActivityProgress(hero.activity);
+              : liveActivityProgress(hero.activity, locale);
 
     return {
       active: true,
       computerName,
       phase,
-      title: sessionTitle(hero),
+      title: sessionTitle(hero, locale),
       subtitle,
       project: baseName(hero.worktree?.source ?? hero.cwd),
       agent: hero.agent,
       agents,
       tasks,
-      ...(online ? liveActivityActions(hero, computerKey) : { actions: [], hasMoreActions: false }),
+      ...(online ? liveActivityActions(hero, computerKey, locale) : { actions: [], hasMoreActions: false }),
       waitingCount: waiting.length,
       runningCount,
       failedCount: failed.length,
@@ -490,12 +495,12 @@ export function buildLiveActivitySnapshot(
   }
 
   const busy = busyTerminals[0]!;
-  const tState = terminalState(busy);
+  const tState = terminalState(busy, locale);
   return {
     active: true,
     computerName,
     phase: online ? "running" : "stale",
-    title: tState.title || "终端运行中",
+    title: tState.title || pickText(locale, WIRE_TEXT.terminalBusy),
     subtitle: tState.detail || baseName(busy.cwd),
     project: baseName(busy.cwd),
     agent: "terminal",
