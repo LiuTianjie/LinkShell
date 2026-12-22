@@ -1,5 +1,6 @@
 import { cleanToolTitle, tidyCommand, type ToolCallContent } from "@linkshell/wire";
 import type { TimelineItem } from "./timeline.js";
+import { t, type Locale } from "./i18n.js";
 
 /**
  * How a tool call reads in the conversation, worded as the Claude desktop app words it (our model
@@ -271,6 +272,19 @@ export function formatElapsed(ms: number): string {
   if (minutes < 60) return seconds % 60 ? `${minutes} 分 ${seconds % 60} 秒` : `${minutes} 分`;
   const hours = Math.floor(minutes / 60);
   return minutes % 60 ? `${hours} 小时 ${minutes % 60} 分` : `${hours} 小时`;
+}
+
+/** `formatElapsed` in a language: "28s", "3m 5s", "1h 2m" / "28秒", "3分5秒", "1時間2分". */
+export function formatElapsedIn(ms: number, locale: Locale): string {
+  if (locale === "zh") return formatElapsed(ms);
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  const [s, m, h] = locale === "ja" ? ["秒", "分", "時間"] : ["s", "m", "h"];
+  if (seconds < 60) return `${seconds}${s}`;
+  const minutes = Math.floor(seconds / 60);
+  const sep = locale === "ja" ? "" : " ";
+  if (minutes < 60) return seconds % 60 ? `${minutes}${m}${sep}${seconds % 60}${s}` : `${minutes}${m}`;
+  const hours = Math.floor(minutes / 60);
+  return minutes % 60 ? `${hours}${h}${sep}${minutes % 60}${m}` : `${hours}${h}`;
 }
 
 /** How long a call took, when that is known. */
@@ -552,11 +566,11 @@ function readLabel(item: ToolItem): ToolLabel {
 }
 
 /** The context being compacted, by the agent itself or because the person asked. */
-export function compactionLabel(item: ToolItem): string {
-  if (item.status === "in_progress" || item.status === "pending") return "正在压缩上下文";
-  if (item.status === "failed") return "上下文压缩失败";
+export function compactionLabel(item: ToolItem, locale: Locale = "zh"): string {
+  if (item.status === "in_progress" || item.status === "pending") return t(locale, "tool.compacting");
+  if (item.status === "failed") return t(locale, "tool.compactionFailed");
   const trigger = record(item.rawInput).trigger;
-  return trigger === "auto" ? "上下文已自动压缩" : "上下文已压缩";
+  return t(locale, trigger === "auto" ? "tool.compactedAuto" : "tool.compacted");
 }
 
 /** The row in its three pieces: the verb (with the space or colon that follows it), the subject, and what is said after. */
@@ -591,13 +605,27 @@ export function isQuietTool(item: ToolItem): boolean {
   return item.status !== "failed" && !item.content.some((entry) => entry.type === "content" && entry.content.type === "image");
 }
 
-/** A command's outcome under its output: "成功", "退出码 N" or "已停止". */
-export function exitNote(item: ToolItem): string | undefined {
+/** How a command ended, for callers that style success apart: `ok` only for exit code 0. */
+export interface ExitResult {
+  kind: "ok" | "exit" | "stopped" | "declined";
+  ok: boolean;
+  code?: number;
+  /** "成功", "退出码 N", "已停止" or "已拒绝", in `locale`. */
+  text: string;
+}
+
+export function exitResult(item: ToolItem, locale: Locale = "zh"): ExitResult | undefined {
   const outcome = toolOutcome(item);
-  if (outcome === "stopped" || outcome === "declined") return outcome === "declined" ? "已拒绝" : "已停止";
+  if (outcome === "declined") return { kind: "declined", ok: false, text: t(locale, "tool.exitDeclined") };
+  if (outcome === "stopped") return { kind: "stopped", ok: false, text: t(locale, "tool.exitStopped") };
   const code = exitCodeOf(item);
   if (code === undefined) return undefined;
-  return code === 0 ? "成功" : `退出码 ${code}`;
+  return code === 0 ? { kind: "ok", ok: true, code, text: t(locale, "tool.exitOk") } : { kind: "exit", ok: false, code, text: t(locale, "tool.exitCode", { code }) };
+}
+
+/** A command's outcome under its output: "成功", "退出码 N" or "已停止". */
+export function exitNote(item: ToolItem, locale: Locale = "zh"): string | undefined {
+  return exitResult(item, locale)?.text;
 }
 
 /** A session the Claude app's start_session started (or only proposed), as its card shows it. */

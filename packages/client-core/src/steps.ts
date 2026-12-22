@@ -1,6 +1,7 @@
 import type { TimelineItem } from "./timeline.js";
 import { changeStat } from "./line-diff.js";
-import { changedPaths, fileName, formatElapsed, isHiddenTool, toolAction, toolOutcome, toolPath, type ToolAction } from "./tool-labels.js";
+import { changedPaths, fileName, formatElapsed, formatElapsedIn, isHiddenTool, toolAction, toolOutcome, toolPath, type ToolAction } from "./tool-labels.js";
+import type { Locale } from "./i18n.js";
 import { workflowIsLive } from "./workflows.js";
 
 /**
@@ -23,7 +24,7 @@ export const MIN_FOLD = 2;
 /** Parts of the summary sentence, one per kind of work. */
 type PartKind =
   | "read" | "create" | "edit" | "command" | "search" | "find" | "web_search" | "fetch"
-  | "agent" | "todo" | "plan" | "memory" | "session" | "message" | "tool";
+  | "agent" | "coordinate" | "todo" | "plan" | "memory" | "session" | "message" | "tool";
 
 const PART_OF: Partial<Record<ToolAction, PartKind>> = {
   read: "read",
@@ -40,6 +41,12 @@ const PART_OF: Partial<Record<ToolAction, PartKind>> = {
   fetch: "fetch",
   agent: "agent",
   workflow: "agent",
+  // Looking at, waiting on and writing to sub-agents (a Swarm Board read a thousand times): one part.
+  agent_message: "coordinate",
+  agent_wait: "coordinate",
+  agent_list: "coordinate",
+  agent_stop: "coordinate",
+  agent_resume: "coordinate",
   todo: "todo",
   update_plan: "todo",
   plan: "plan",
@@ -49,7 +56,11 @@ const PART_OF: Partial<Record<ToolAction, PartKind>> = {
 
 /** Kinds that are about files: when they all touched one file, the sentence names it. */
 const FILE_PARTS: PartKind[] = ["read", "create", "edit"];
-const FILE_VERBS: Partial<Record<PartKind, string>> = { read: "读取", create: "创建", edit: "编辑" };
+const FILE_VERBS: Partial<Record<PartKind, Record<Locale, string>>> = {
+  read: { zh: "读取", en: "read", ja: "読み取り" },
+  create: { zh: "创建", en: "created", ja: "作成" },
+  edit: { zh: "编辑", en: "edited", ja: "編集" },
+};
 
 interface Part {
   kind: PartKind;
@@ -139,10 +150,35 @@ export function tallySteps(steps: Step[]): StepTally {
 
 /** How much work a part stands for: what it counts, or its steps where it counts nothing. */
 function amount(part: Part): number {
-  return part.kind === "search" || part.kind === "find" || part.kind === "todo" || part.kind === "plan" ? part.steps : part.keys.size;
+  return part.kind === "search" || part.kind === "find" || part.kind === "todo" || part.kind === "plan" || part.kind === "coordinate" ? part.steps : part.keys.size;
 }
 
-function phrase(part: Part): string {
+/** en/ja wording of each part; Chinese is `phraseZh`, the source the rest follow. */
+const PHRASES: Record<PartKind, Record<"en" | "ja", (n: number, steps: number) => string>> = {
+  read: { en: (n) => `Read ${n} file${n === 1 ? "" : "s"}`, ja: (n) => `${n} 個のファイルを読み取り` },
+  create: { en: (n) => `Created ${n} file${n === 1 ? "" : "s"}`, ja: (n) => `${n} 個のファイルを作成` },
+  edit: { en: (n) => `Edited ${n} file${n === 1 ? "" : "s"}`, ja: (n) => `${n} 個のファイルを編集` },
+  command: { en: (n) => `Ran ${n} command${n === 1 ? "" : "s"}`, ja: (n) => `${n} 個のコマンドを実行` },
+  search: { en: () => "Searched code", ja: () => "コードを検索" },
+  find: { en: () => "Searched files", ja: () => "ファイルを検索" },
+  web_search: { en: (_n, steps) => (steps > 1 ? `Searched the web ${steps} times` : "Searched the web"), ja: (_n, steps) => (steps > 1 ? `ウェブを ${steps} 回検索` : "ウェブを検索") },
+  fetch: { en: (n) => `Fetched ${n} page${n === 1 ? "" : "s"}`, ja: (n) => `${n} 件のページを取得` },
+  agent: { en: (n) => `Ran ${n} agent${n === 1 ? "" : "s"}`, ja: (n) => `${n} 個のエージェントを実行` },
+  coordinate: { en: (n) => `Coordinated agents ${n} time${n === 1 ? "" : "s"}`, ja: (n) => `エージェントと ${n} 回やり取り` },
+  todo: { en: () => "Updated the to-do list", ja: () => "ToDo を更新" },
+  plan: { en: () => "Proposed a plan", ja: () => "計画を提案" },
+  memory: { en: (n) => `Saved ${n} memor${n === 1 ? "y" : "ies"}`, ja: (n) => `${n} 件のメモリを保存` },
+  session: { en: (n) => `Started ${n} session${n === 1 ? "" : "s"}`, ja: (n) => `${n} 個のセッションを開始` },
+  message: { en: (n) => `Messaged ${n} other session${n === 1 ? "" : "s"}`, ja: (n) => `ほかの ${n} 個のセッションにメッセージ` },
+  tool: { en: (n) => `Used ${n} tool${n === 1 ? "" : "s"}`, ja: (n) => `${n} 個のツールを使用` },
+};
+
+function phrase(part: Part, locale: Locale = "zh"): string {
+  if (locale !== "zh") return PHRASES[part.kind][locale](amount(part), part.steps);
+  return phraseZh(part);
+}
+
+function phraseZh(part: Part): string {
   const n = amount(part);
   switch (part.kind) {
     case "read":
@@ -163,6 +199,8 @@ function phrase(part: Part): string {
       return `已获取 ${n} 个页面`;
     case "agent":
       return `已运行 ${n} 个智能体`;
+    case "coordinate":
+      return `已协调智能体 ${n} 次`;
     case "todo":
       return "已更新待办事项";
     case "plan":
@@ -185,7 +223,7 @@ const SHOWN_PARTS = 3;
  * "已编辑 2 个文件，已运行 11 个命令，已读取 3 个文件，以及另外 3 项操作": each kind of work in
  * the order it first happened, unclassified last. Five parts or more show the first three.
  */
-export function describeSteps(t: StepTally): string {
+export function describeSteps(t: StepTally, locale: Locale = "zh"): string {
   const sentence: { text: string; amount: number }[] = [];
   let merged = false;
   for (const part of t.parts) {
@@ -193,23 +231,43 @@ export function describeSteps(t: StepTally): string {
       // Everything done to files was done to one: "已编辑并读取 foo.ts".
       if (merged) continue;
       merged = true;
-      const verbs = t.parts.filter((other) => FILE_PARTS.includes(other.kind)).map((other) => FILE_VERBS[other.kind]!);
-      sentence.push({ text: `已${verbs.join("并")} ${fileName(t.file)}`, amount: 1 });
+      const verbs = t.parts.filter((other) => FILE_PARTS.includes(other.kind)).map((other) => FILE_VERBS[other.kind]![locale]);
+      const name = fileName(t.file);
+      sentence.push({
+        text: locale === "en" ? `${capitalize(verbs.join(" and "))} ${name}` : locale === "ja" ? `${name} を${verbs.join("・")}` : `已${verbs.join("并")} ${name}`,
+        amount: 1,
+      });
       continue;
     }
-    sentence.push({ text: phrase(part), amount: amount(part) });
+    sentence.push({ text: phrase(part, locale), amount: amount(part) });
   }
-  if (sentence.length === 0) return t.thoughts ? `已思考 ${t.thoughts} 次` : `${t.steps} 个步骤`;
-  if (sentence.length < SHOWN_PARTS + 2) return sentence.map((part) => part.text).join("，");
+  const comma = locale === "en" ? ", " : locale === "ja" ? "、" : "，";
+  // One English sentence: only its first part starts with a capital.
+  if (locale === "en") sentence.forEach((part, index) => { if (index > 0) part.text = part.text[0]!.toLowerCase() + part.text.slice(1); });
+  if (sentence.length === 0) {
+    if (t.thoughts) return locale === "en" ? `Thought ${t.thoughts} time${t.thoughts === 1 ? "" : "s"}` : locale === "ja" ? `${t.thoughts} 回思考` : `已思考 ${t.thoughts} 次`;
+    return locale === "en" ? `${t.steps} step${t.steps === 1 ? "" : "s"}` : locale === "ja" ? `${t.steps} ステップ` : `${t.steps} 个步骤`;
+  }
+  if (sentence.length < SHOWN_PARTS + 2) return sentence.map((part) => part.text).join(comma);
   const rest = sentence.slice(SHOWN_PARTS).reduce((sum, part) => sum + part.amount, 0);
-  return [...sentence.slice(0, SHOWN_PARTS).map((part) => part.text), `以及另外 ${rest} 项操作`].join("，");
+  const more = locale === "en" ? `and ${rest} more` : locale === "ja" ? `ほか ${rest} 件` : `以及另外 ${rest} 项操作`;
+  return [...sentence.slice(0, SHOWN_PARTS).map((part) => part.text), more].join(comma);
+}
+
+function capitalize(text: string): string {
+  return text ? text[0]!.toUpperCase() + text.slice(1) : text;
 }
 
 /** Tool attempts stay distinct from an agent that could not finish its work. */
-export function describeFailures(t: StepTally): string | undefined {
+export function describeFailures(t: StepTally, locale: Locale = "zh"): string | undefined {
   const tools = t.failed - t.failedAgents;
-  const said = [tools ? `${tools} 次工具未成功` : "", t.failedAgents ? `${t.failedAgents} 个智能体失败` : "", t.stopped ? `${t.stopped} 项已停止` : ""].filter(Boolean);
-  return said.length ? `（${said.join("，")}）` : undefined;
+  const words = {
+    zh: [tools ? `${tools} 次工具未成功` : "", t.failedAgents ? `${t.failedAgents} 个智能体失败` : "", t.stopped ? `${t.stopped} 项已停止` : ""],
+    en: [tools ? `${tools} tool call${tools === 1 ? "" : "s"} didn't succeed` : "", t.failedAgents ? `${t.failedAgents} agent${t.failedAgents === 1 ? "" : "s"} failed` : "", t.stopped ? `${t.stopped} stopped` : ""],
+    ja: [tools ? `ツール ${tools} 件が未成功` : "", t.failedAgents ? `エージェント ${t.failedAgents} 件が失敗` : "", t.stopped ? `${t.stopped} 件を停止` : ""],
+  }[locale].filter(Boolean);
+  if (!words.length) return undefined;
+  return locale === "en" ? ` (${words.join(", ")})` : locale === "ja" ? `（${words.join("、")}）` : `（${words.join("，")}）`;
 }
 
 /** A sub-agent's call is done when its agent is: the launch returning doesn't say so. */
@@ -220,6 +278,8 @@ function agentFinished(item: Extract<TimelineItem, { kind: "tool" }>): boolean {
   if (workflow) return !!workflow.state && !workflowIsLive(workflow);
   const state = detail.state;
   if (state) return state === "completed" || state === "failed" || state === "stopped";
+  // A launch that failed started no agent.
+  if (item.status === "failed") return true;
   // Without a reported outcome the agent stays in view: a launch returning (Codex, a background
   // Claude agent) doesn't mean the agent is done.
   return false;
@@ -335,11 +395,17 @@ export interface TurnWorkSummary {
 }
 
 /** One calm line for a finished turn's collapsed work: "用时 13 分 52 秒", or the step summary when duration isn't known. */
-export function describeTurnWork(steps: Step[], durationMs?: number): TurnWorkSummary {
+export function describeTurnWork(steps: Step[], durationMs?: number, locale: Locale = "zh"): TurnWorkSummary {
   const tally = tallySteps(steps);
   const validDuration = typeof durationMs === "number" && durationMs >= 1000 && durationMs < MAX_TURN_DURATION_MS;
-  const label = validDuration ? `用时 ${formatElapsed(durationMs)}` : steps.length ? describeSteps(tally) : "工作过程";
-  const agentFailureNote = tally.failedAgents > 0 ? `（${tally.failedAgents} 个智能体失败）` : undefined;
+  const took = validDuration
+    ? { zh: `用时 ${formatElapsed(durationMs)}`, en: `Took ${formatElapsedIn(durationMs, "en")}`, ja: `所要 ${formatElapsedIn(durationMs, "ja")}` }[locale]
+    : undefined;
+  const label = took ?? (steps.length ? describeSteps(tally, locale) : { zh: "工作过程", en: "Work", ja: "作業内容" }[locale]);
+  const n = tally.failedAgents;
+  const agentFailureNote = n > 0
+    ? { zh: `（${n} 个智能体失败）`, en: ` (${n} agent${n === 1 ? "" : "s"} failed)`, ja: `（エージェント ${n} 件が失敗）` }[locale]
+    : undefined;
   return { label, tally, agentFailureNote };
 }
 

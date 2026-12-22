@@ -1,5 +1,6 @@
 import { idOf, openTunnel, randomBytes, toBase64, type Identity, type PublicIdentity, type RelayClient, type SecureChannel } from "@linkshell/wire";
 import type { SocketLike } from "./host-link.js";
+import { t } from "./i18n.js";
 
 // A SocketLike that is an end-to-end encrypted channel to one machine through
 // a v2 gateway. HostLink uses it exactly like a WebSocket, so reconnects and
@@ -124,7 +125,8 @@ export class TunnelSocket implements SocketLike {
         this.fail("与网关的连接断开了");
         return;
       }
-      this.timer = setTimeout(() => this.fail("电脑没有响应"), HANDSHAKE_TIMEOUT_MS);
+      // The key's words: `socketErrorKind` reads them back as "unresponsive" and shows them in the reader's language.
+      this.timer = setTimeout(() => this.fail(t("zh", "socket.unresponsive")), HANDSHAKE_TIMEOUT_MS);
     });
   }
 

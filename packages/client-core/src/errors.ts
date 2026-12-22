@@ -5,6 +5,8 @@
  * message that couldn't be sent, history that couldn't be read) keep their own words.
  */
 
+import { t, type I18nKey, type Locale } from "./i18n.js";
+
 export type ErrorKind = "server" | "overloaded" | "rate_limit" | "auth" | "request";
 
 export interface ErrorPresentation {
@@ -15,19 +17,19 @@ export interface ErrorPresentation {
   detail?: string;
 }
 
-const TITLES: Record<ErrorKind, string> = {
-  server: "服务器错误",
-  overloaded: "服务繁忙",
-  rate_limit: "请求过于频繁",
-  auth: "认证失败",
-  request: "请求失败",
+const TITLES: Record<ErrorKind, I18nKey> = {
+  server: "agentError.server",
+  overloaded: "agentError.overloaded",
+  rate_limit: "agentError.rateLimit",
+  auth: "agentError.auth",
+  request: "agentError.request",
 };
 
-const HINTS: Partial<Record<ErrorKind, string>> = {
-  server: "稍后重试，或换一个模型。",
-  overloaded: "稍后重试，或换一个模型。",
-  rate_limit: "稍后重试，或换一个模型。",
-  auth: "在电脑上确认 Agent 已登录，然后重试。",
+const HINTS: Partial<Record<ErrorKind, I18nKey>> = {
+  server: "agentError.hintRetry",
+  overloaded: "agentError.hintRetry",
+  rate_limit: "agentError.hintRetry",
+  auth: "agentError.hintAuth",
 };
 
 /** Codes an agent's failed request comes with (Claude's transcript, Codex's error info, LinkShell's own for agent errors). */
@@ -61,14 +63,15 @@ function kindFromText(raw: string): ErrorKind | undefined {
   return undefined;
 }
 
-export function presentError(error: { code: string; message: string; hint?: string }): ErrorPresentation {
+export function presentError(error: { code: string; message: string; hint?: string }, locale: Locale = "zh"): ErrorPresentation {
   const raw = [error.message, error.hint].filter(Boolean).join("\n");
   const coded = CODE_KINDS[error.code];
   const kind = coded ?? (AGENT_CODES.has(error.code) ? kindFromText(raw) : undefined);
   if (!kind) return { title: error.message, hint: error.hint };
   // A coded error with a more telling message ("Repeated 529 Overloaded" coded server_error) takes the message's kind.
   const refined = coded === "server" || coded === "request" ? kindFromText(raw) ?? kind : kind;
-  return { kind: refined, title: TITLES[refined], hint: HINTS[refined], detail: raw };
+  const hint = HINTS[refined];
+  return { kind: refined, title: t(locale, TITLES[refined]), hint: hint ? t(locale, hint) : undefined, detail: raw };
 }
 
 export interface Reconnect {
@@ -92,8 +95,8 @@ export function reconnectOf(title: string, detail?: string): Reconnect | undefin
 }
 
 /** The reconnect row: still trying (the turn is on it), or past (the turn moved on). */
-export function reconnectLabel(reconnect: Reconnect, live: boolean): string {
-  if (!live) return `已重新连接（重试 ${reconnect.attempt} 次）`;
-  const trying = `正在重新连接 ${reconnect.attempt}/${reconnect.max}`;
-  return reconnect.busy ? `服务器繁忙，${trying}` : trying;
+export function reconnectLabel(reconnect: Reconnect, live: boolean, locale: Locale = "zh"): string {
+  const vars = { attempt: reconnect.attempt, max: reconnect.max };
+  if (!live) return t(locale, "agentError.reconnected", vars);
+  return t(locale, reconnect.busy ? "agentError.reconnectingBusy" : "agentError.reconnecting", vars);
 }

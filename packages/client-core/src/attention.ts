@@ -1,4 +1,5 @@
 import type { SessionSummary } from "@linkshell/wire";
+import { t, type Locale } from "./i18n.js";
 
 /**
  * Distinct session attention phases preserving `offline` and `unknown` states separately from `idle`.
@@ -73,4 +74,65 @@ export function attentionEvents(
     else if (phase === "error") events.push({ sessionId, kind: "failed" });
   }
   return events;
+}
+
+/**
+ * How a session is shown in lists, headers and badges, on every client (docs/design/visual-system.md,
+ * 状态): waiting on the person (an approval, an answer, or something else), running, failed, offline
+ * (the session's process is gone, its state is unconfirmed, or its computer can't be reached), idle.
+ */
+export type SessionDisplayState = "waiting-approval" | "waiting-answer" | "needs-you" | "running" | "failed" | "offline" | "idle";
+
+export function sessionDisplayState(session: SessionSummary, options: { reachable?: boolean } = {}): SessionDisplayState {
+  // A computer that can't be reached says nothing current about its sessions.
+  if (options.reachable === false) return "offline";
+  // A question waits on the person even while the agent keeps running.
+  if (session.permission?.questions?.length || session.asyncQuestions?.length) return "waiting-answer";
+  if (session.permission || session.pendingPermissions > 0) return "waiting-approval";
+  switch (session.state) {
+    case "waiting":
+      return "needs-you";
+    case "running":
+      return "running";
+    case "error":
+      return "failed";
+    case "offline":
+    case "unknown":
+      return "offline";
+    case "idle":
+      return "idle";
+  }
+}
+
+export type SessionStateTone = "waiting" | "running" | "danger" | "neutral";
+
+/** Colour only says running, waiting on you and failed; offline and idle are grey. */
+export function sessionStateTone(state: SessionDisplayState): SessionStateTone {
+  if (state === "running") return "running";
+  if (state === "failed") return "danger";
+  return state === "offline" || state === "idle" ? "neutral" : "waiting";
+}
+
+/** Idle is the resting state and gets no mark; every other state gets its dot. */
+export function sessionStateMarked(state: SessionDisplayState): boolean {
+  return state !== "idle";
+}
+
+export function sessionStateLabel(state: SessionDisplayState, locale: Locale = "zh"): string {
+  switch (state) {
+    case "waiting-approval":
+      return t(locale, "session.waitingApproval");
+    case "waiting-answer":
+      return t(locale, "session.waitingQuestion");
+    case "needs-you":
+      return t(locale, "session.waiting");
+    case "running":
+      return t(locale, "session.running");
+    case "failed":
+      return t(locale, "session.error");
+    case "offline":
+      return t(locale, "session.offline");
+    case "idle":
+      return t(locale, "session.idle");
+  }
 }

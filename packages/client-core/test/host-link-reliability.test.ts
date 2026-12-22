@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HostLink, translateSocketError, type SocketLike } from "../src/host-link.js";
+import { HostLink, isPairingRefusal, socketErrorKind, translateSocketError, type SocketLike } from "../src/host-link.js";
 
 type RpcFrame = { id: number; method: string; params: Record<string, unknown> };
 
@@ -227,6 +227,24 @@ describe("HostLink reliability", () => {
     expect(translateSocketError("Network request failed")).toBe("网络请求失败，请检查网络连接");
     expect(translateSocketError("WebSocket is closed before the connection is established")).toBe("连接已断开");
     expect(translateSocketError("电脑不在线")).toBe("电脑不在线");
+    // Another language, and a kind for callers that act on what it was rather than on its words.
+    expect(translateSocketError("connect ECONNREFUSED 127.0.0.1:7878", "en")).toBe("Connection refused. Make sure LinkShell is running on the computer");
+    expect(translateSocketError("", "ja")).toBe("切断されました");
+    expect(translateSocketError("连接已断开", "en")).toBe("Disconnected");
+    expect(translateSocketError("not_paired", "en")).toBe("not_paired");
+    expect(socketErrorKind("read ECONNRESET")).toBe("reset");
+    // The link reports its errors already translated; they still read as what they were.
+    expect(socketErrorKind("连接电脑超时，请检查网络连接")).toBe("timeout");
+    expect(socketErrorKind("not_paired")).toBe("not_paired");
+    expect(socketErrorKind("invalid machine signature")).toBe("bad_identity");
+    expect(socketErrorKind("电脑不在线")).toBeUndefined();
+    // The link's own "no answer" (heartbeat, machine.info) is a kind too, so it reads in every language.
+    expect(socketErrorKind("电脑没有响应")).toBe("unresponsive");
+    expect(translateSocketError("电脑没有响应", "en")).toBe("The computer isn't responding");
+    expect(translateSocketError("电脑没有响应", "ja")).toBe("コンピュータが応答しません");
+    expect(isPairingRefusal(socketErrorKind("not_allowed"))).toBe(true);
+    expect(isPairingRefusal(socketErrorKind("connect ECONNREFUSED"))).toBe(false);
+    expect(isPairingRefusal(undefined)).toBe(false);
 
     const statuses: { status: string; error?: string }[] = [];
     const socket = new MockSocket();
