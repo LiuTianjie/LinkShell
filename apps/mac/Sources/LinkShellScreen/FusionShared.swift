@@ -206,33 +206,90 @@ public enum FusionWindowLevels {
   }
 }
 
-/// Short strings the stub shows itself (its menus, its connecting window), in the system language.
-public enum FusionStubText {
-  public static var chinese: Bool {
-    let preferred = Locale.preferredLanguages.first ?? "en"
-    return preferred.hasPrefix("zh")
+/// The language of what this module draws itself (the Fusion stub, the full-screen bar over the
+/// shared screen): the one the user put first, English when it is neither Chinese nor Japanese.
+/// The same rule as `NativeLanguage` in LinkShell.app's own target, which cannot be imported here.
+public enum ScreenLanguage: Equatable {
+  case zh, en, ja
+
+  public static func preferred(_ languages: [String] = Locale.preferredLanguages) -> ScreenLanguage {
+    let first = languages.first?.lowercased() ?? ""
+    if first.hasPrefix("zh") { return .zh }
+    if first.hasPrefix("ja") { return .ja }
+    return .en
   }
 
-  public static func hide(_ app: String) -> String { chinese ? "隐藏 \(app)" : "Hide \(app)" }
-  public static var hideOthers: String { chinese ? "隐藏其他" : "Hide Others" }
-  public static var showAll: String { chinese ? "全部显示" : "Show All" }
-  public static func quit(_ app: String) -> String { chinese ? "退出 \(app)" : "Quit \(app)" }
-  public static var window: String { chinese ? "窗口" : "Window" }
-  public static var minimize: String { chinese ? "最小化" : "Minimize" }
-  public static var zoom: String { chinese ? "缩放" : "Zoom" }
-  public static var enterFullScreen: String { chinese ? "进入全屏幕" : "Enter Full Screen" }
-  public static var cycleWindows: String { chinese ? "循环切换窗口" : "Cycle Through Windows" }
-  public static var recent: String { chinese ? "最近打开" : "Recent" }
-  public static var newWindow: String { chinese ? "打开新窗口" : "New Window" }
-  public static func connecting(_ computer: String) -> String { chinese ? "正在连接「\(computer)」…" : "Connecting to “\(computer)”…" }
-  public static var retry: String { chinese ? "重试" : "Retry" }
-  public static var cancel: String { chinese ? "取消" : "Cancel" }
-  public static var openLinkShell: String { chinese ? "打开 LinkShell" : "Open LinkShell" }
+  public func pick(zh: String, en: String, ja: String) -> String {
+    switch self {
+    case .zh: return zh
+    case .en: return en
+    case .ja: return ja
+    }
+  }
+}
+
+/// Short strings the stub shows itself (its menus, its connecting window), in the system language.
+public enum FusionStubText {
+  private static func pick(_ zh: String, _ en: String, _ ja: String) -> String {
+    ScreenLanguage.preferred().pick(zh: zh, en: en, ja: ja)
+  }
+
+  public static func hide(_ app: String) -> String { pick("隐藏 \(app)", "Hide \(app)", "\(app) を隠す") }
+  public static var hideOthers: String { pick("隐藏其他", "Hide Others", "ほかを隠す") }
+  public static var showAll: String { pick("全部显示", "Show All", "すべてを表示") }
+  public static func quit(_ app: String) -> String { pick("退出 \(app)", "Quit \(app)", "\(app) を終了") }
+  public static var window: String { pick("窗口", "Window", "ウインドウ") }
+  public static var minimize: String { pick("最小化", "Minimize", "しまう") }
+  public static var zoom: String { pick("缩放", "Zoom", "拡大／縮小") }
+  public static var enterFullScreen: String { pick("进入全屏幕", "Enter Full Screen", "フルスクリーンにする") }
+  public static var cycleWindows: String { pick("循环切换窗口", "Cycle Through Windows", "ウインドウを循環") }
+  public static var recent: String { pick("最近打开", "Recent", "最近使った項目") }
+  public static var newWindow: String { pick("打开新窗口", "New Window", "新規ウインドウ") }
+  public static func connecting(_ computer: String) -> String { pick("正在连接「\(computer)」…", "Connecting to “\(computer)”…", "「\(computer)」に接続しています…") }
+  public static var retry: String { pick("重试", "Retry", "再試行") }
+  public static var cancel: String { pick("取消", "Cancel", "キャンセル") }
+  public static var openLinkShell: String { pick("打开 LinkShell", "Open LinkShell", "LinkShell を開く") }
   public static var stillConnecting: String {
-    chinese ? "LinkShell 正在连接远端电脑并开启融合模式。" : "LinkShell is connecting to the remote computer and starting Fusion."
+    pick("LinkShell 正在连接远端电脑并开启融合模式。", "LinkShell is connecting to the remote computer and starting Fusion Mode.", "LinkShell はリモートのコンピュータに接続し、融合モードを開始しています。")
+  }
+
+  /// Why the hub gave up, from its status file (`FusionLocal.writeExitStatus`). The hub writes
+  /// Chinese because the desktop matches on it; other languages say it again by `reason`.
+  public static func hubFailure(reason: String?, message: String, language: ScreenLanguage = .preferred()) -> String {
+    if language == .zh { return message }
+    let en: String
+    let ja: String
+    switch reason ?? "" {
+    case "timeout":
+      en = "The remote Mac stopped responding (it may be asleep, or the network dropped)."
+      ja = "リモート Mac が応答しません（スリープ中か、ネットワークが切断された可能性があります）。"
+    case "tls", "token":
+      en = "Couldn't complete the encrypted handshake with Fusion on the remote Mac (a proxy or VPN may be intercepting the direct connection). Start Fusion Mode again."
+      ja = "リモート Mac の融合サービスと暗号化ハンドシェイクを完了できませんでした（プロキシまたは VPN が直接接続を妨げている可能性があります）。融合モードをもう一度開始してください。"
+    case "unreachable", "failed":
+      en = "Couldn't reach Fusion on the remote Mac."
+      ja = "リモート Mac の融合サービスに接続できません。"
+    case "stopped", "user":
+      en = "Fusion Mode has stopped."
+      ja = "融合モードは停止しました。"
+    case "proto":
+      en = "The two computers run different versions of LinkShell. Update both to the latest version, then start Fusion Mode again."
+      ja = "2 台のコンピュータの LinkShell のバージョンが異なります。両方を最新バージョンに更新してから、融合モードを開始してください。"
+    case "replaced":
+      en = "Another computer started Fusion Mode with the remote Mac."
+      ja = "別のコンピュータがリモート Mac との融合モードを開始しました。"
+    default:
+      en = "The Fusion connection to the remote Mac dropped."
+      ja = "リモート Mac との融合接続が切れました。"
+    }
+    return language.pick(zh: message, en: en, ja: ja)
   }
   public static var failedToConnect: String {
-    chinese ? "没能连接到远端电脑。请确认远端电脑在线，然后重试；也可以打开 LinkShell 查看详情。" : "Could not reach the remote computer. Make sure it is online and try again, or open LinkShell for details."
+    pick(
+      "没能连接到远端电脑。请确认远端电脑在线，然后重试；也可以打开 LinkShell 查看详情。",
+      "Could not reach the remote computer. Make sure it is online and try again, or open LinkShell for details.",
+      "リモートのコンピュータに接続できませんでした。オンラインであることを確認してもう一度お試しいただくか、LinkShell を開いて詳細を確認してください。"
+    )
   }
 }
 

@@ -526,6 +526,28 @@ final class LiveCanvasWidgetManager {
   }
 }
 
+/// The words a canvas widget shows when the agent gives none, and the timer's button, in the system language.
+enum CanvasWidgetText {
+  enum Phrase: CaseIterable { case scoreboard, timer, card, home, away, pause, resume, done }
+
+  static func text(_ phrase: Phrase, _ language: NativeLanguage = .preferred()) -> String {
+    switch phrase {
+    case .scoreboard: return language.pick(zh: "实时比分", en: "Live Score", ja: "ライブスコア")
+    case .timer: return language.pick(zh: "计时器", en: "Timer", ja: "タイマー")
+    case .card: return language.pick(zh: "Dive 卡片", en: "Dive Card", ja: "Dive カード")
+    case .home: return language.pick(zh: "主队", en: "Home", ja: "ホーム")
+    case .away: return language.pick(zh: "客队", en: "Away", ja: "アウェイ")
+    case .pause: return language.pick(zh: "暂停", en: "Pause", ja: "一時停止")
+    case .resume: return language.pick(zh: "继续", en: "Resume", ja: "再開")
+    case .done: return language.pick(zh: "完成", en: "Done", ja: "完了")
+    }
+  }
+
+  static func defaultTitle(widget: String, _ language: NativeLanguage = .preferred()) -> String {
+    widget == "scoreboard" ? text(.scoreboard, language) : widget == "timer" ? text(.timer, language) : text(.card, language)
+  }
+}
+
 // MARK: - Interactive Apple-Glass Card Content View
 
 private final class CanvasWidgetContentView: NSView {
@@ -661,7 +683,7 @@ private final class CanvasWidgetContentView: NSView {
     headerRow.orientation = .horizontal
     headerRow.alignment = .centerY
     headerRow.spacing = 6
-    let titleStr = spec.title.isEmpty ? (spec.widget == "scoreboard" ? "实时比分" : spec.widget == "timer" ? "计时器" : "Dive 卡片") : spec.title
+    let titleStr = spec.title.isEmpty ? CanvasWidgetText.defaultTitle(widget: spec.widget) : spec.title
     let titleField = makeLabel(titleStr, size: 13, weight: .semibold, color: NSColor(white: 1.0, alpha: 0.96))
     titleField.lineBreakMode = .byTruncatingTail
     let spacer = NSView()
@@ -696,10 +718,10 @@ private final class CanvasWidgetContentView: NSView {
       board.layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.06).cgColor
       board.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
 
-      let homeCol = makeTeamColumn(name: spec.home ?? "主队", score: spec.homeScore ?? "0", accent: accent)
+      let homeCol = makeTeamColumn(name: spec.home ?? CanvasWidgetText.text(.home), score: spec.homeScore ?? "0", accent: accent)
       let vsLabel = makeLabel(":", size: 22, weight: .bold, color: NSColor(white: 1.0, alpha: 0.45))
       vsLabel.alignment = .center
-      let awayCol = makeTeamColumn(name: spec.away ?? "客队", score: spec.awayScore ?? "0", accent: NSColor(white: 1.0, alpha: 0.96))
+      let awayCol = makeTeamColumn(name: spec.away ?? CanvasWidgetText.text(.away), score: spec.awayScore ?? "0", accent: NSColor(white: 1.0, alpha: 0.96))
       board.addArrangedSubview(homeCol)
       board.addArrangedSubview(vsLabel)
       board.addArrangedSubview(awayCol)
@@ -724,15 +746,16 @@ private final class CanvasWidgetContentView: NSView {
       lbl.font = NSFont.monospacedDigitSystemFont(ofSize: 30, weight: .bold)
       self.timerLabel = lbl
 
-      let btn = NSButton(title: "暂停", target: self, action: #selector(handleTimerToggle))
+      let btn = NSButton(title: CanvasWidgetText.text(.pause), target: self, action: #selector(handleTimerToggle))
       btn.isBordered = false
-      btn.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+      btn.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
       btn.contentTintColor = accent
       btn.wantsLayer = true
       btn.layer?.cornerRadius = 8
       btn.layer?.backgroundColor = accent.withAlphaComponent(0.18).cgColor
       btn.translatesAutoresizingMaskIntoConstraints = false
-      btn.widthAnchor.constraint(equalToConstant: 46).isActive = true
+      // At least the old width; "一時停止" and "Resume" need more than Chinese does.
+      btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 46).isActive = true
       btn.heightAnchor.constraint(equalToConstant: 24).isActive = true
       self.timerToggleBtn = btn
 
@@ -808,7 +831,7 @@ private final class CanvasWidgetContentView: NSView {
       if self.timerRemainingSec == 0 {
         self.timerRunning = false
         self.timerLabel?.textColor = NSColor(srgbRed: 1.0, green: 0.482, blue: 0.447, alpha: 1.0)
-        self.timerToggleBtn?.title = "完成"
+        self.timerToggleBtn?.title = CanvasWidgetText.text(.done)
         self.timerSource?.cancel()
         self.timerSource = nil
       }
@@ -820,7 +843,7 @@ private final class CanvasWidgetContentView: NSView {
   @objc private func handleTimerToggle() {
     guard timerRemainingSec > 0 else { return }
     timerRunning.toggle()
-    timerToggleBtn?.title = timerRunning ? "暂停" : "继续"
+    timerToggleBtn?.title = timerRunning ? CanvasWidgetText.text(.pause) : CanvasWidgetText.text(.resume)
   }
 
   private static func formatSeconds(_ total: Int) -> String {

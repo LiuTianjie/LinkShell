@@ -61,9 +61,31 @@ struct SetupText: Equatable {
     done: "Done"
   )
 
-  /// Chinese when the language the user put first is Chinese, English otherwise.
+  static let japanese = SetupText(
+    title: "スマートフォンでこの Mac を表示・操作",
+    sentence: "システム設定で次の 2 つをオンにしてください。設定は一度だけで済みます。",
+    recording: "画面収録とシステムオーディオ録音",
+    recordingBefore15: "画面収録",
+    recordingPurpose: "スマートフォンでこの Mac の画面を表示できます",
+    control: "アクセシビリティ",
+    controlPurpose: "スマートフォンでポインタの移動、クリック、入力ができます",
+    off: "オフ",
+    on: "オン",
+    open: "システム設定を開く",
+    hint: "右下のフローティングカードから LinkShell をリストにドラッグするか、スイッチをオンにしてください",
+    reopen: "LinkShell を終了して再度開くよう求められた場合は、「後で」を選んでかまいません。",
+    later: "後で",
+    doneTitle: "設定が完了しました",
+    doneSentence: "スマートフォンからこの Mac を表示・操作できるようになりました。",
+    done: "完了"
+  )
+
+  /// The language the user put first: Chinese, Japanese, or English for any other.
   static func preferred(_ languages: [String] = Locale.preferredLanguages) -> SetupText {
-    languages.first?.lowercased().hasPrefix("zh") == true ? chinese : english
+    let first = languages.first?.lowercased() ?? ""
+    if first.hasPrefix("zh") { return chinese }
+    if first.hasPrefix("ja") { return japanese }
+    return english
   }
 
   func name(_ permission: Permission) -> String {

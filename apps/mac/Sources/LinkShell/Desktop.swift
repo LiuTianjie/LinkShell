@@ -164,26 +164,26 @@ enum DesktopHostOwnership {
     let mode = DesktopHostOwnership.readHostMode(home: model.home)
     lastHostMode = mode
     let main = NSMenu(); let app = NSMenu(); let item = NSMenuItem(); item.submenu = app; main.addItem(item)
-    app.addItem(withTitle: "打开 LinkShell", action: #selector(reopen), keyEquivalent: "0").target = self
+    app.addItem(withTitle: DesktopText.tr("打开 LinkShell"), action: #selector(reopen), keyEquivalent: "0").target = self
     if !model.preview {
-      app.addItem(withTitle: "工作台", action: #selector(openWorkspace), keyEquivalent: "1").target = self
-      app.addItem(withTitle: "本机管理", action: #selector(openManagement), keyEquivalent: "2").target = self
+      app.addItem(withTitle: DesktopText.tr("工作台"), action: #selector(openWorkspace), keyEquivalent: "1").target = self
+      app.addItem(withTitle: DesktopText.tr("本机管理"), action: #selector(openManagement), keyEquivalent: "2").target = self
     }
-    app.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    app.addItem(withTitle: DesktopText.tr("关闭窗口"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
     app.addItem(.separator())
-    app.addItem(withTitle: DesktopHostOwnership.quitMenuTitle(hostMode: mode), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    app.addItem(withTitle: DesktopText.tr(DesktopHostOwnership.quitMenuTitle(hostMode: mode)), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     if mode == "service" {
-      app.addItem(withTitle: DesktopHostOwnership.quitAllMenuTitle, action: #selector(quitAll), keyEquivalent: "").target = self
+      app.addItem(withTitle: DesktopText.tr(DesktopHostOwnership.quitAllMenuTitle), action: #selector(quitAll), keyEquivalent: "").target = self
     }
-    let editItem = NSMenuItem(); let edit = NSMenu(title: "编辑"); editItem.submenu = edit; main.addItem(editItem)
-    edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-    edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-    edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-    edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-    let windowItem = NSMenuItem(); let windows = NSMenu(title: "窗口"); windowItem.submenu = windows; main.addItem(windowItem)
-    windows.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-    windows.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
-    let fullscreen = windows.addItem(withTitle: "进入全屏", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+    let editItem = NSMenuItem(); let edit = NSMenu(title: DesktopText.tr("编辑")); editItem.submenu = edit; main.addItem(editItem)
+    edit.addItem(withTitle: DesktopText.tr("剪切"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    edit.addItem(withTitle: DesktopText.tr("复制"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.addItem(withTitle: DesktopText.tr("粘贴"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    edit.addItem(withTitle: DesktopText.tr("全选"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    let windowItem = NSMenuItem(); let windows = NSMenu(title: DesktopText.tr("窗口")); windowItem.submenu = windows; main.addItem(windowItem)
+    windows.addItem(withTitle: DesktopText.tr("最小化"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+    windows.addItem(withTitle: DesktopText.tr("缩放"), action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+    let fullscreen = windows.addItem(withTitle: DesktopText.tr("进入全屏"), action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
     fullscreen.keyEquivalentModifierMask = [.command, .control]
     NSApp.windowsMenu = windows
     NSApp.mainMenu = main
@@ -195,8 +195,9 @@ enum DesktopHostOwnership {
     NSApp.terminate(nil)
   }
   private func updateStatusIcon() {
-    statusItem.button?.title = ""
-    statusItem.button?.toolTip = "LinkShell · \(model.serviceLabel) · \(model.pending) 个请求待确认"
+    // Called on every model change (a poll every 5 s): only a different text touches the button.
+    let tip = DesktopText.statusTooltip(service: model.serviceLabel, pending: model.pending)
+    if statusItem.button?.toolTip != tip { statusItem.button?.toolTip = tip }
   }
   @objc private func handleRequest(_ notification: Notification) {
     if notification.userInfo?["checkUpdates"] as? Bool == true { workspace.setManaging(true); model.selected = "更新"; model.checkUpdates() }
@@ -263,7 +264,7 @@ enum DesktopHostOwnership {
         }
         catch {
           confirmed = false
-          let alert = NSAlert(); alert.messageText = "未能退出 LinkShell"; alert.informativeText = error.localizedDescription; alert.runModal()
+          let alert = NSAlert(); alert.messageText = DesktopText.tr("未能退出 LinkShell"); alert.informativeText = error.localizedDescription; alert.runModal()
         }
       } else {
         stopAllOnQuit = false

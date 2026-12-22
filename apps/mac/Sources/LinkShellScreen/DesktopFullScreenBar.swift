@@ -1,6 +1,34 @@
 import AppKit
 
-/// Persistent semi-transparent floating top-center capsule shown while `DesktopFullScreenBar` is
+/// What the full-screen handle, bar and menu say, in the language `ScreenLanguage` picks. Terms
+/// follow the workspace's screen toolbar (`desktop.screen.*`, `remote-copy.ts`).
+enum DesktopFullScreenText {
+  static func exitFullScreen(_ l: ScreenLanguage = .preferred()) -> String { l.pick(zh: "退出全屏", en: "Exit Full Screen", ja: "フルスクリーン終了") }
+  static func showExitMenu(_ l: ScreenLanguage = .preferred()) -> String { l.pick(zh: "显示退出全屏菜单", en: "Show Exit Full Screen Menu", ja: "フルスクリーン終了メニューを表示") }
+  static func viewOnly(_ l: ScreenLanguage = .preferred()) -> String { l.pick(zh: "仅观看", en: "View Only", ja: "閲覧のみ") }
+  static func controlling(_ l: ScreenLanguage = .preferred()) -> String { l.pick(zh: "控制中", en: "Controlling", ja: "操作中") }
+  static func muted(_ l: ScreenLanguage = .preferred()) -> String { l.pick(zh: "静音", en: "Muted", ja: "ミュート中") }
+  static func sound(_ l: ScreenLanguage = .preferred()) -> String { l.pick(zh: "声音", en: "Sound On", ja: "音声オン") }
+  static func menu(_ l: ScreenLanguage = .preferred()) -> String { l.pick(zh: "菜单", en: "Menu", ja: "メニュー") }
+  static func toggleControl(_ l: ScreenLanguage = .preferred()) -> String { l.pick(zh: "切换远程控制", en: "Toggle Remote Control", ja: "リモート操作を切り替え") }
+  static func toggleSound(_ l: ScreenLanguage = .preferred()) -> String { l.pick(zh: "切换远程声音", en: "Toggle Remote Sound", ja: "リモート音声を切り替え") }
+  static func moreMenu(_ l: ScreenLanguage = .preferred()) -> String { l.pick(zh: "更多远程菜单", en: "More Remote Screen Options", ja: "リモート画面のその他のメニュー") }
+  static func screenMenu(_ l: ScreenLanguage = .preferred()) -> String { l.pick(zh: "远程屏幕菜单", en: "Remote Screen Menu", ja: "リモート画面メニュー") }
+  static func reconnect(_ l: ScreenLanguage = .preferred()) -> String { l.pick(zh: "重新连接", en: "Reconnect", ja: "再接続") }
+  static func disconnect(_ l: ScreenLanguage = .preferred()) -> String { l.pick(zh: "断开连接", en: "Disconnect", ja: "切断") }
+  static func surface(_ l: ScreenLanguage = .preferred()) -> String { l.pick(zh: "远程桌面画面", en: "Remote desktop screen", ja: "リモートデスクトップ画面") }
+  static func surfaceHelp(_ l: ScreenLanguage = .preferred()) -> String {
+    l.pick(zh: "点击画面后可使用鼠标和键盘控制远程电脑", en: "Click the screen to control the remote computer with the mouse and keyboard", ja: "画面をクリックすると、マウスとキーボードでリモートのコンピュータを操作できます")
+  }
+
+  /// Every string in one language, for the test that none is left out.
+  static func all(_ l: ScreenLanguage) -> [String] {
+    [exitFullScreen(l), showExitMenu(l), viewOnly(l), controlling(l), muted(l), sound(l), menu(l), toggleControl(l),
+     toggleSound(l), moreMenu(l), screenMenu(l), reconnect(l), disconnect(l), surface(l), surfaceHelp(l)]
+  }
+}
+
+/// Persistent semi-transparent floating top-center handle shown while `DesktopFullScreenBar` is
 /// collapsed, so full-screen exit and menu controls are always easy to spot without blocking work.
 /// Hovering (or clicking) reveals the full opaque floating menu bar.
 public final class DesktopFullScreenHandle: NSVisualEffectView {
@@ -10,7 +38,7 @@ public final class DesktopFullScreenHandle: NSVisualEffectView {
 
   public var onTrigger: (() -> Void)?
   private var tracking: NSTrackingArea?
-  private let label = NSTextField(labelWithString: "退出全屏")
+  private let label = NSTextField(labelWithString: DesktopFullScreenText.exitFullScreen())
 
   public override init(frame frameRect: NSRect) {
     super.init(frame: frameRect.isEmpty ? NSRect(x: 0, y: 0, width: 108, height: Self.height) : frameRect)
@@ -19,7 +47,8 @@ public final class DesktopFullScreenHandle: NSVisualEffectView {
     state = .active
     appearance = NSAppearance(named: .darkAqua)
     wantsLayer = true
-    layer?.cornerRadius = Self.height / 2
+    // A control, not a pill (docs/design/visual-system.md: buttons are never capsules).
+    layer?.cornerRadius = 6
     layer?.masksToBounds = true
     layer?.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.12, alpha: 0.82).cgColor
     layer?.borderWidth = 0.5
@@ -30,7 +59,7 @@ public final class DesktopFullScreenHandle: NSVisualEffectView {
     exitIcon.contentTintColor = NSColor(white: 1.0, alpha: 0.94)
     exitIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
 
-    label.font = .systemFont(ofSize: 11.5, weight: .medium)
+    label.font = .systemFont(ofSize: 12, weight: .medium)
     label.textColor = NSColor(white: 1.0, alpha: 0.94)
     label.setAccessibilityElement(false)
 
@@ -57,7 +86,7 @@ public final class DesktopFullScreenHandle: NSVisualEffectView {
     alphaValue = Self.restingAlpha
     setAccessibilityElement(true)
     setAccessibilityRole(.button)
-    setAccessibilityLabel("显示退出全屏菜单")
+    setAccessibilityLabel(DesktopFullScreenText.showExitMenu())
   }
   public required init?(coder: NSCoder) { nil }
 
@@ -98,7 +127,7 @@ public final class DesktopFullScreenHandle: NSVisualEffectView {
   public override func mouseDown(with event: NSEvent) { onTrigger?() }
 }
 
-/// Floating frosted-dark full-screen menu capsule revealed on hover over `DesktopFullScreenHandle`:
+/// Floating frosted-dark full-screen menu bar revealed on hover over `DesktopFullScreenHandle`:
 /// exposes quick remote controls (when wired), a native dropdown menu, and `[退出全屏  ⌃⌘F]`.
 public final class DesktopFullScreenBar: NSVisualEffectView {
   /// Top-center trigger zone wide enough to find effortlessly while leaving left app menus and right status bar items clear.
@@ -114,11 +143,11 @@ public final class DesktopFullScreenBar: NSVisualEffectView {
   public private(set) var isRevealed = false
   public private(set) var isMenuOpen = false
 
-  private let controlButton = NSButton(title: "仅观看", target: nil, action: nil)
-  private let audioButton = NSButton(title: "静音", target: nil, action: nil)
-  private let menuButton = NSButton(title: "菜单", target: nil, action: nil)
+  private let controlButton = NSButton(title: DesktopFullScreenText.viewOnly(), target: nil, action: nil)
+  private let audioButton = NSButton(title: DesktopFullScreenText.muted(), target: nil, action: nil)
+  private let menuButton = NSButton(title: DesktopFullScreenText.menu(), target: nil, action: nil)
   private let divider = NSBox()
-  private let button = NSButton(title: "退出全屏", target: nil, action: nil)
+  private let button = NSButton(title: DesktopFullScreenText.exitFullScreen(), target: nil, action: nil)
   private let hint = NSTextField(labelWithString: "⌃⌘F")
   private var appliedState: (control: Bool, audioMuted: Bool)?
 
@@ -129,15 +158,16 @@ public final class DesktopFullScreenBar: NSVisualEffectView {
     state = .active
     appearance = NSAppearance(named: .darkAqua)
     wantsLayer = true
-    layer?.cornerRadius = 12
+    // A floating menu: the container radius.
+    layer?.cornerRadius = 8
     layer?.masksToBounds = true
     layer?.borderWidth = 0.5
     layer?.borderColor = NSColor(white: 1.0, alpha: 0.16).cgColor
 
     for (btn, symbol, action, accessibility) in [
-      (controlButton, "eye", #selector(toggleControl), "切换远程控制"),
-      (audioButton, "speaker.slash", #selector(toggleAudio), "切换远程声音"),
-      (menuButton, "ellipsis.circle", #selector(openMoreMenu), "更多远程菜单"),
+      (controlButton, "eye", #selector(toggleControl), DesktopFullScreenText.toggleControl()),
+      (audioButton, "speaker.slash", #selector(toggleAudio), DesktopFullScreenText.toggleSound()),
+      (menuButton, "ellipsis.circle", #selector(openMoreMenu), DesktopFullScreenText.moreMenu()),
     ] as [(NSButton, String, Selector, String)] {
       btn.target = self
       btn.action = action
@@ -161,7 +191,7 @@ public final class DesktopFullScreenBar: NSVisualEffectView {
     button.controlSize = .regular
     button.image = NSImage(systemSymbolName: "arrow.down.right.and.arrow.up.left", accessibilityDescription: nil)
     button.imagePosition = .imageLeading
-    button.setAccessibilityLabel("退出全屏")
+    button.setAccessibilityLabel(DesktopFullScreenText.exitFullScreen())
 
     hint.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
     hint.textColor = .secondaryLabelColor
@@ -194,14 +224,14 @@ public final class DesktopFullScreenBar: NSVisualEffectView {
       return false
     }
     appliedState = (control, audioMuted)
-    controlButton.title = control ? "控制中" : "仅观看"
+    controlButton.title = control ? DesktopFullScreenText.controlling() : DesktopFullScreenText.viewOnly()
     controlButton.image = NSImage(
       systemSymbolName: control ? "cursorarrow.click" : "eye",
       accessibilityDescription: nil
     )
     controlButton.contentTintColor = control ? NSColor(calibratedRed: 0.55, green: 0.61, blue: 1.0, alpha: 1.0) : nil
 
-    audioButton.title = audioMuted ? "静音" : "声音"
+    audioButton.title = audioMuted ? DesktopFullScreenText.muted() : DesktopFullScreenText.sound()
     audioButton.image = NSImage(
       systemSymbolName: audioMuted ? "speaker.slash" : "speaker.wave.2",
       accessibilityDescription: nil
@@ -258,13 +288,13 @@ public final class DesktopFullScreenBar: NSVisualEffectView {
   @objc private func exit() { onExit?() }
 
   @objc private func openMoreMenu() {
-    let menu = NSMenu(title: "远程屏幕菜单")
+    let menu = NSMenu(title: DesktopFullScreenText.screenMenu())
     menu.appearance = NSAppearance(named: .darkAqua)
-    let reconnectItem = NSMenuItem(title: "重新连接", action: #selector(reconnectAction), keyEquivalent: "")
+    let reconnectItem = NSMenuItem(title: DesktopFullScreenText.reconnect(), action: #selector(reconnectAction), keyEquivalent: "")
     reconnectItem.target = self
-    let disconnectItem = NSMenuItem(title: "断开连接", action: #selector(disconnectAction), keyEquivalent: "")
+    let disconnectItem = NSMenuItem(title: DesktopFullScreenText.disconnect(), action: #selector(disconnectAction), keyEquivalent: "")
     disconnectItem.target = self
-    let exitItem = NSMenuItem(title: "退出全屏 (⌃⌘F)", action: #selector(exit), keyEquivalent: "")
+    let exitItem = NSMenuItem(title: "\(DesktopFullScreenText.exitFullScreen()) (⌃⌘F)", action: #selector(exit), keyEquivalent: "")
     exitItem.target = self
     menu.addItem(reconnectItem)
     menu.addItem(disconnectItem)
@@ -276,9 +306,9 @@ public final class DesktopFullScreenBar: NSVisualEffectView {
   }
 }
 
-/// Manages `DesktopFullScreenBar` and its persistent semi-transparent top-center floating pill
+/// Manages `DesktopFullScreenBar` and its persistent semi-transparent top-center floating handle
 /// inside a flipped full-screen container, revealing the full menu on entry (2.4s) and whenever
-/// the floating pill or top-center zone is hovered or clicked.
+/// the floating handle or top-center zone is hovered or clicked.
 @MainActor public final class DesktopFullScreenOverlay {
   public let bar = DesktopFullScreenBar(frame: .zero)
   public let handle = DesktopFullScreenHandle(frame: .zero)

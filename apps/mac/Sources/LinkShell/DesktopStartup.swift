@@ -6,8 +6,8 @@ enum DesktopStartup {
     case start(Error)
     var errorDescription: String? {
       switch self {
-      case .recovery(let error): return "服务恢复需要处理：\(error.localizedDescription)"
-      case .start(let error): return "后台服务启动失败：\(error.localizedDescription)"
+      case .recovery(let error): return DesktopText.recoveryNeeded(error.localizedDescription)
+      case .start(let error): return DesktopText.serviceStartFailed(error.localizedDescription)
       }
     }
   }

@@ -294,7 +294,7 @@ final class VirtualMicManager {
 
       let outcome = Self.runWithAdminPrivileges(
         shellCmd,
-        prompt: "LinkShell 需要安装虚拟麦克风驱动，以便将手机麦克风直通到电脑。"
+        prompt: Self.installPrompt(.preferred())
       )
 
       let finalResult: Result<Void, Error>
@@ -340,7 +340,7 @@ final class VirtualMicManager {
       ].joined(separator: " && ")
       let result = Self.runWithAdminPrivileges(
         shellCmd,
-        prompt: "LinkShell 需要卸载虚拟麦克风驱动。"
+        prompt: Self.uninstallPrompt(.preferred())
       )
       DispatchQueue.main.async {
         completion(result)
@@ -356,6 +356,23 @@ final class VirtualMicManager {
     value
       .replacingOccurrences(of: "\\", with: "\\\\")
       .replacingOccurrences(of: "\"", with: "\\\"")
+  }
+
+  /// What the system's administrator password dialog says the password is for.
+  static func installPrompt(_ language: NativeLanguage) -> String {
+    language.pick(
+      zh: "LinkShell 需要安装虚拟麦克风驱动，以便将手机麦克风直通到电脑。",
+      en: "LinkShell needs to install its virtual microphone driver so your phone’s microphone can be used on this computer.",
+      ja: "スマートフォンのマイクをこのコンピュータで使えるようにするため、LinkShell は仮想マイクドライバをインストールする必要があります。"
+    )
+  }
+
+  static func uninstallPrompt(_ language: NativeLanguage) -> String {
+    language.pick(
+      zh: "LinkShell 需要卸载虚拟麦克风驱动。",
+      en: "LinkShell needs to remove its virtual microphone driver.",
+      ja: "LinkShell は仮想マイクドライバをアンインストールする必要があります。"
+    )
   }
 
   private static func runWithAdminPrivileges(_ shellCommand: String, prompt: String) -> Result<Void, Error> {
