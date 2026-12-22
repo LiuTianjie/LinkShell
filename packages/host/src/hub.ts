@@ -165,6 +165,11 @@ export class SessionHub {
       const id = sessionIdFor(agent, nativeId);
       return this.store.getSession(id) ? this.tasks(id) : [];
     },
+    openToolCalls: (agent, nativeId) => {
+      const id = sessionIdFor(agent, nativeId);
+      return this.store.getSession(id) ? this.store.openToolCalls(id) : [];
+    },
+    itemLogged: (agent, nativeId, itemId) => this.store.isItemLogged(sessionIdFor(agent, nativeId), itemId),
     preview: (agent, nativeId, frame) => {
       // Preview is optional: storage or capture failures must not break agent notifications.
       try { void this.previews.put(sessionIdFor(agent, nativeId), frame).catch(() => this.log("[computer-preview] update failed")); }

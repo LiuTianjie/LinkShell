@@ -348,6 +348,19 @@ describe("generic ACP driver (fake agent)", () => {
     expect(t.text(session.id)).not.toContain("s29");
   });
 
+  it("fails the calls a cancelled turn left unfinished, once, before the turn ends", async () => {
+    const t = await setup();
+    const { session } = await t.client.call("sessions.create", { agent: "fake", cwd: "/w" });
+    await t.client.call("sessions.subscribe", { sessionId: session.id, fromSeq: 0 });
+    await t.client.call("sessions.prompt", { sessionId: session.id, clientMessageId: "a", content: prompt("SLOWTOOL") });
+    await waitFor(() => t.text(session.id).includes("s2 "));
+    await t.client.call("sessions.cancel", { sessionId: session.id });
+    await waitFor(() => t.ended(session.id)[0]);
+    const kinds = t.of(session.id).map((e) => e.update).filter((u) => ("toolCallId" in u && u.toolCallId === "slow-tool") || u.sessionUpdate === "ls_turn");
+    expect(kinds.filter((u) => u.sessionUpdate === "tool_call_update")).toEqual([{ sessionUpdate: "tool_call_update", toolCallId: "slow-tool", status: "failed" }]);
+    expect(kinds.at(-1)).toMatchObject({ sessionUpdate: "ls_turn", state: "ended", stopReason: "cancelled" });
+  });
+
   it("routes a permission request to the phone and back", async () => {
     const t = await setup();
     const { session } = await t.client.call("sessions.create", { agent: "fake", cwd: "/w" });
@@ -534,6 +547,19 @@ describe("generic ACP driver (fake agent)", () => {
     expect(configs[configs.length - 1]?.update).toMatchObject({
       options: [{ id: "model", current: "smart" }, { id: "mode", current: "plan" }],
     });
+  });
+
+  it("says a turn started in the agent's plan mode is a plan turn, and an ordinary one nothing", async () => {
+    const t = await setup();
+    const { session } = await t.client.call("sessions.create", { agent: "fake", cwd: "/w" });
+    await t.client.call("sessions.subscribe", { sessionId: session.id, fromSeq: 0 });
+    await t.client.call("sessions.prompt", { sessionId: session.id, clientMessageId: "a", content: prompt("hi") });
+    await waitFor(() => t.ended(session.id).length === 1);
+    await t.client.call("sessions.setConfig", { sessionId: session.id, optionId: "mode", value: "plan" });
+    await t.client.call("sessions.prompt", { sessionId: session.id, clientMessageId: "b", content: prompt("think first") });
+    await waitFor(() => t.ended(session.id).length === 2);
+    const starts = t.of(session.id).map((e) => e.update).filter((u) => u.sessionUpdate === "ls_turn" && u.state === "started");
+    expect(starts).toEqual([{ sessionUpdate: "ls_turn", state: "started" }, { sessionUpdate: "ls_turn", state: "started", mode: "plan" }]);
   });
 
   it.each(["default", "plan"])("keeps the agent's legacy mode fallback to %s after the request is acknowledged", async (fallback) => {

@@ -49,10 +49,13 @@ export const VIEWER_STYLE = String.raw`
   #micbar.on:active { background: #3fb27c; }
   #divebar.on { background: #8d9bff; color: #090b12; }
   #divebar.on:active { background: #7787f8; }
-  #menu, #connection { position: absolute; z-index: 6; width: 248px; padding: 6px; border-radius: 20px; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; }
+  #menu, #connection { position: absolute; z-index: 6; width: 248px; padding: 6px; border-radius: 24px; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; }
   #menu.horizontal { display: flex; gap: 4px; width: 468px; }
   #menu.horizontal .choice { flex: 1; min-width: 0; gap: 8px; padding: 9px 8px; }
-  #menu.horizontal .choice span { font-size: calc(11px * var(--text-scale, 1)); white-space: nowrap; }
+  /* A third of the menu is about 105px of text: the title stays one line, the description may take two (at spaces). */
+  #menu.horizontal .choice > div { min-width: 0; }
+  #menu.horizontal .choice b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #menu.horizontal .choice span { font-size: calc(11px * var(--text-scale, 1)); word-break: keep-all; overflow-wrap: break-word; }
   .choice { display: flex; align-items: center; min-height: 52px; gap: 10px; padding: 8px 10px; border-radius: 12px; transition: background-color 160ms ease-out; }
   .choice i { display: flex; flex: none; }
   .choice i svg { width: 20px; height: 20px; }
@@ -64,11 +67,12 @@ export const VIEWER_STYLE = String.raw`
   .choice span { display: block; font-size: calc(12px * var(--text-scale, 1)); color: rgba(255,255,255,0.62); }
   #widths, #match, #pacing, #clipboard, #privacy, #micpanel, #langs { padding: 0 6px 6px; }
   #widths .group, #match .group, #pacing .group, #clipboard .group, #privacy .group, #micpanel .group, #langs .group { padding-top: 4px; }
-  #pacing .tiles, .tiles.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* The panel is 232px: four tiles a row would leave 41px for "Standard" or "ネイティブ". */
+  #widths .tiles, #pacing .tiles, .tiles.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tiles.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   #status { padding: 2px 10px 10px; font-size: calc(12px * var(--text-scale, 1)); line-height: 1.5;
     color: rgba(255,255,255,0.5); white-space: pre-line; font-variant-numeric: tabular-nums; }
-  #toast { position: absolute; left: 50%; max-width: min(86vw, 420px); width: max-content; transform: translateX(-50%); padding: 10px 16px; border-radius: 18px;
+  #toast { position: absolute; z-index: 7; left: 50%; max-width: min(86vw, 420px); width: max-content; transform: translateX(-50%); padding: 10px 16px; border-radius: 16px;
     font-size: calc(13px * var(--text-scale, 1)); text-align: center; color: rgba(255,255,255,0.94); pointer-events: none; opacity: 0; transition: opacity 0.3s; }
   #toast.on { opacity: 1; }
   #keys { position: absolute; z-index: 4; left: 0; right: 0; height: 56px; display: flex; align-items: center; gap: 4px; padding: 0 5px; overflow-x: auto; overscroll-behavior: contain; touch-action: pan-x;
@@ -81,40 +85,44 @@ export const VIEWER_STYLE = String.raw`
   .key.on { background: #fff; color: #111; }
   #sheet { position: absolute; z-index: 4; display: flex; flex-direction: column; border-radius: 24px; overflow: hidden; }
   #sheethead { display: flex; align-items: center; gap: 2px; padding: 8px 6px 4px 10px; }
-  #compose { flex: 1; min-width: 0; min-height: 44px; margin-right: 4px; border-radius: 20px; display: flex; align-items: center; gap: 8px; padding: 0 14px;
-    background: rgba(255,255,255,0.1); color: rgba(255,255,255,0.62); font-size: calc(14px * var(--text-scale, 1)); white-space: nowrap; }
+  #compose { flex: 1; min-width: 0; min-height: 44px; margin-right: 4px; border-radius: 22px; display: flex; align-items: center; gap: 8px; padding: 0 14px;
+    background: rgba(255,255,255,0.1); color: rgba(255,255,255,0.62); font-size: calc(15px * var(--text-scale, 1)); white-space: nowrap; overflow: hidden; }
+  #compose span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   #compose:active { background: rgba(255,255,255,0.2); }
   #compose svg { width: 19px; height: 19px; flex: none; }
   #actions, #maker { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; padding: 0 10px 12px; }
   .group { display: flex; align-items: center; justify-content: space-between; padding: 12px 4px 7px; font-size: calc(12px * var(--text-scale, 1)); color: rgba(255,255,255,0.55); }
-  .group i { display: inline-flex; align-items: center; min-width: 44px; min-height: 44px; font-style: normal; padding: 4px 8px; margin: -4px -4px -4px 0; border-radius: 10px; color: rgba(255,255,255,0.86); }
+  .group i { display: inline-flex; flex: none; align-items: center; min-width: 44px; min-height: 44px; font-style: normal; padding: 4px 8px; margin: -4px -4px -4px 0; border-radius: 12px; color: rgba(255,255,255,0.86); white-space: nowrap; }
   .group i:active { background: rgba(255,255,255,0.16); }
   .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
   .tiles.six { grid-template-columns: repeat(auto-fit, minmax(calc(44px * var(--text-scale, 1)), 1fr)); margin-bottom: 6px; }
-  #sheet.narrow .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  #sheet.folded .tiles:not(.six) { grid-template-columns: repeat(auto-fit, minmax(64px, 1fr)); }
+  #sheet.narrow .tiles, #sheet.three #actions .tiles:not(.six) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  /* 72px tiles hold a five-character name at 13px (see shortcutGrid). */
+  #sheet.folded .tiles:not(.six) { grid-template-columns: repeat(auto-fit, minmax(72px, 1fr)); }
+  #sheet.tight .tile b { font-size: calc(12px * var(--text-scale, 1)); }
   #sheet.narrow .tiles.six { grid-template-columns: repeat(auto-fit, minmax(calc(44px * var(--text-scale, 1)), 1fr)); }
   .tile { position: relative; min-height: 52px; padding: 6px 3px; border-radius: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center;
     background: rgba(255,255,255,0.1); text-align: center; }
-  .tile b { max-width: 100%; overflow: hidden; white-space: normal; overflow-wrap: anywhere; font-weight: 500; font-size: calc(13px * var(--text-scale, 1)); line-height: 1.3; }
-  .tile span { font-size: calc(11px * var(--text-scale, 1)); line-height: 1.3; color: rgba(255,255,255,0.55); font-variant-numeric: tabular-nums; }
+  /* Labels wrap between words only (CJK included: keep-all); a name longer than its tile still breaks rather than spill. */
+  .tile b { max-width: 100%; overflow: hidden; white-space: normal; word-break: keep-all; overflow-wrap: break-word; font-weight: 500; font-size: calc(13px * var(--text-scale, 1)); line-height: 1.3; }
+  .tile span { max-width: 100%; word-break: keep-all; overflow-wrap: break-word; font-size: calc(11px * var(--text-scale, 1)); line-height: 1.3; color: rgba(255,255,255,0.55); font-variant-numeric: tabular-nums; }
   .tiles.six .tile { min-height: 44px; }
   .tile:active, .tile.hit { background: rgba(255,255,255,0.3); }
   .tile.on { background: #fff; color: #111; }
   .tile.on span { color: rgba(0,0,0,0.55); }
-  .tile.sure, .tile.sure:active { background: #d9392f; }
+  .tile.sure, .tile.sure:active { background: #c8322f; }
   .tile.sure span { color: rgba(255,255,255,0.86); }
   .tile.add { background: transparent; border: 1px dashed rgba(255,255,255,0.3); color: rgba(255,255,255,0.78); }
-  .tile.loose::after { content: "×"; position: absolute; top: -5px; right: -4px; width: 19px; height: 19px; border-radius: 10px; background: #d9392f;
-    font-size: calc(14px * var(--text-scale, 1)); line-height: 18px; text-align: center; }
+  .tile.loose::after { content: "×"; position: absolute; top: -5px; right: -4px; width: 19px; height: 19px; border-radius: 50%; background: #c8322f;
+    font-size: calc(13px * var(--text-scale, 1)); line-height: 18px; text-align: center; }
   .field { display: flex; align-items: center; gap: 12px; height: 46px; margin-top: 6px; padding: 0 12px; border-radius: 12px; background: rgba(255,255,255,0.1); }
-  .field span { flex: none; font-size: calc(14px * var(--text-scale, 1)); color: rgba(255,255,255,0.62); }
+  .field span { flex: none; font-size: calc(15px * var(--text-scale, 1)); color: rgba(255,255,255,0.62); white-space: nowrap; }
   .field select, .field input { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; border-radius: 0; background: transparent; color: #fff;
     font: inherit; font-size: calc(16px * var(--text-scale, 1)); text-align: right; text-align-last: right; -webkit-appearance: none; appearance: none; -webkit-user-select: text; user-select: text; }
   .field input::placeholder { color: rgba(255,255,255,0.36); }
   .ends { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
-  .soft { flex: none; min-height: 44px; padding: 0 13px; border-radius: 19px; display: flex; align-items: center; justify-content: center; background: rgba(255,255,255,0.13);
-    font-size: calc(14px * var(--text-scale, 1)); white-space: nowrap; }
+  .soft { flex: none; min-height: 44px; padding: 0 13px; border-radius: 22px; display: flex; align-items: center; justify-content: center; background: rgba(255,255,255,0.13);
+    font-size: calc(15px * var(--text-scale, 1)); white-space: nowrap; }
   .soft:active { background: rgba(255,255,255,0.3); }
   .soft.strong { padding: 0 17px; background: #fff; color: #111; font-weight: 600; }
   .soft.strong:active { background: rgba(255,255,255,0.82); }

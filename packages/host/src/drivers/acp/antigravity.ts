@@ -10,6 +10,7 @@ import { z } from "zod";
 import {
   RpcError,
   type AgentAuth,
+  type BackgroundTask,
   type ContentBlock,
   type GoalChange,
   type Question,
@@ -20,6 +21,7 @@ import {
   type ToolCallContent,
   type ToolDetail,
   type ToolKind,
+  type TurnMode,
 } from "@linkshell/wire";
 import { QUESTION_OPTIONS } from "../../questions.js";
 import type { DriverBehavior } from "../behavior.js";
@@ -670,6 +672,11 @@ function stripStepHeader(text: string): string {
   return text.replace(/^Created At: [^\n]*\n(?:Completed At: [^\n]*\n)?/, "");
 }
 
+/** A tool's output step that says it didn't do its work: it errored, was cancelled or was refused as invalid. */
+function outputFailed(step: TranscriptStep): boolean {
+  return step.status === "ERROR" || step.status === "CANCELED" || step.status === "INVALID";
+}
+
 function toolOutputText(step: TranscriptStep): string {
   const raw = typeof step.content === "string" && step.content.trim() ? step.content : step.error ?? "";
   return stripStepHeader(stripTruncationMarkers(raw)).trim();
@@ -831,6 +838,44 @@ function hasGoalSlashCommandMetadata(content: string | undefined): boolean {
   const metadataOnly = stripUserAndSystemBlocks(content);
   const blocks = extractTopLevelTagBodies(metadataOnly, "ADDITIONAL_METADATA");
   return blocks.some((body) => /\/goal is a \[Slash Command\]:/i.test(body));
+}
+
+const SLASH_MODES = new Map<string, TurnMode>([["boost", "boost"], ["swarm", "swarm"], ["teamwork", "teamwork"], ["teamwork-preview", "teamwork"], ["plan", "plan"], ["goal", "goal"]]);
+
+/** The mode a slash command at the start of a message asks for. */
+export function antigravitySlashMode(text: string | undefined): TurnMode | undefined {
+  const name = /^\/([A-Za-z0-9_.:-]+)(?:\s|$)/.exec(text?.trim() ?? "")?.[1]?.toLowerCase();
+  return name ? SLASH_MODES.get(name) : undefined;
+}
+
+/**
+ * The mode a user message puts the turn in. The app expands a mode's slash command into
+ * metadata after the request (`<ORCHESTRATOR>` for Boost, `<TEAMWORK>`, the `native_swarm`
+ * skill), which is what the agent acts on; the command's own text is the fallback.
+ */
+export function antigravityInputMode(content: string | undefined, requestText: string): TurnMode | undefined {
+  if (content) {
+    const metadata = stripUserAndSystemBlocks(content);
+    if (/<ORCHESTRATOR>/i.test(metadata)) return "boost";
+    if (/<TEAMWORK>/i.test(metadata)) return "teamwork";
+    if (/<SKILL>[\s\S]*?(?:native_swarm|"swarm" skill)/i.test(metadata)) return "swarm";
+    for (const match of metadata.matchAll(/\/([A-Za-z0-9_.:-]+) is a \[Slash Command\]/gi)) {
+      const mode = SLASH_MODES.get(match[1]!.toLowerCase());
+      if (mode) return mode;
+    }
+  }
+  return antigravitySlashMode(requestText);
+}
+
+/** The mode a turn starting now is in: what its message asked for, else plan mode or an active goal carried over. */
+export function antigravityTurnMode(state: TranscriptParseState): TurnMode | undefined {
+  return state.inputMode ?? (state.planMode ? "plan" : undefined) ?? (state.goal?.status === "active" ? "goal" : undefined);
+}
+
+function trackPlanMode(call: TranscriptToolCall | undefined, failed: boolean, state: TranscriptParseState): void {
+  if (failed) return;
+  if (call?.name === "enter_plan_mode") state.planMode = true;
+  else if (call?.name === "exit_plan_mode") state.planMode = false;
 }
 
 function extractModelSelectionFromContent(content: string | undefined): string | undefined {
@@ -1317,6 +1362,10 @@ function mapAntigravityToolCall(
     }
   }
 
+  // A launch that failed started no agent: say so on the card, which otherwise waits for one.
+  if (output?.failed && detail?.type === "subagent" && detail.action === "spawn") {
+    detail = { ...detail, state: "failed", canCancel: false };
+  }
   const cleanedOutput = output?.text || undefined;
   const resolvedTitle =
     name === "update_focus" && str(args.focus)
@@ -1372,6 +1421,120 @@ export interface TranscriptParseState {
   lastStepIndex?: number;
   /** A reply whose tool calls are still waiting for their outputs (the GENERIC steps that follow). */
   openCalls?: { stepIndex: number; calls: TranscriptToolCall[]; consumed: number };
+  /**
+   * What the conversation did last, which is how a sub-agent that stopped is told apart from one
+   * that finished: `wait` is a swarm worker parked on the board, `call` a tool call that returned
+   * with no reply after it, `input` a message it never answered.
+   */
+  lastActivity?: "reply" | "call" | "wait" | "input" | "error" | "cancelled";
+  /** When the last step was written (ms). */
+  lastStepAt?: number;
+  /** Sub-agents the agent was told had failed or never started, with when (ms) and why. */
+  failedChildren?: Record<string, { at: number; reason: string }>;
+  /** When (ms) the app said it had stopped all of this conversation's sub-agents (its restart). */
+  subagentsStoppedAt?: number;
+  /** The mode the latest user message asked for (`/boost`, `/swarm`, `/teamwork`, `/plan`, `/goal`). */
+  inputMode?: TurnMode;
+  /** The agent is in plan mode (it called `enter_plan_mode`, and not yet `exit_plan_mode`). */
+  planMode?: boolean;
+  /** Commands left running in the background, by the app's task id (each update is the whole record). */
+  tasks?: Record<string, BackgroundTask>;
+}
+
+const BACKGROUND_STARTED = /^Tool is running as a background task with task id: (\S+)\s*\nTask Description: ([\s\S]*?)(?:\nTask logs are available at:|$)/;
+const BACKGROUND_ENDED = /content=Task id "([^"]+)" (finished|was canceled) with result:\n?([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|$)/;
+const BACKGROUND_RESTART = /All your (?:subagents and )?background tasks have been stopped due to server restart/;
+
+/**
+ * A `run_command` that went to the background returns at once, so its call is complete while the
+ * command still runs: the command is a task of its own, which ends with a system notice later.
+ */
+function backgroundTaskStarted(call: TranscriptToolCall, toolCallId: string, step: TranscriptStep, text: string, state: TranscriptParseState): SessionUpdate | undefined {
+  if (step.status !== "RUNNING" || call.name !== "run_command") return undefined;
+  const match = BACKGROUND_STARTED.exec(text);
+  if (!match) return undefined;
+  const command = match[2]!.trim();
+  const startedAt = Date.parse(step.created_at ?? "");
+  const task: BackgroundTask = {
+    id: match[1]!,
+    kind: "shell",
+    toolCallId,
+    title: str(parseToolArgs(call.args).toolSummary)?.trim() || command.split("\n")[0]!.slice(0, 120) || "Background command",
+    ...(command ? { command: command.slice(0, 2000) } : {}),
+    state: "running",
+    startedAt: Number.isFinite(startedAt) ? startedAt : Date.now(),
+  };
+  (state.tasks ??= {})[task.id] = task;
+  return { sessionUpdate: "ls_task", task };
+}
+
+/** What a system notice says about background tasks: one that ended, or all of them stopped by a restart. */
+function backgroundTasksEnded(content: string | undefined, at: number, state: TranscriptParseState): SessionUpdate[] {
+  if (!content || !state.tasks) return [];
+  const stamped = Date.parse(MESSAGE_TIMESTAMP.exec(content)?.[1] ?? "");
+  const endedAt = Number.isFinite(stamped) ? stamped : at || Date.now();
+  const ended: BackgroundTask[] = [];
+  const match = BACKGROUND_ENDED.exec(content);
+  if (match) {
+    const task = state.tasks[match[1]!];
+    if (task && task.state === "running") {
+      const result = match[3]!.trim();
+      const code = /Command exited with code (-?\d+)/.exec(result)?.[1];
+      const exitCode = code === undefined ? undefined : Number(code);
+      ended.push({
+        ...task,
+        state: match[2] === "was canceled" ? "stopped" : exitCode !== undefined && exitCode !== 0 ? "failed" : "completed",
+        endedAt,
+        ...(result ? { summary: result.split("\n").filter((line) => line.trim()).slice(0, 3).join("\n").slice(0, 500) } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+      });
+    }
+  } else if (BACKGROUND_RESTART.test(content)) {
+    for (const task of Object.values(state.tasks)) {
+      if (task.state === "running") ended.push({ ...task, state: "stopped", endedAt });
+    }
+  }
+  for (const task of ended) state.tasks[task.id] = task;
+  return ended.map((task) => ({ sessionUpdate: "ls_task", task }));
+}
+
+/** The system notice Antigravity sends a parent when one of its sub-agents dies. */
+const SUBAGENT_FAILED = /The subagent .*? with id "([0-9a-f-]{36})" encountered an error and has either stopped or failed to start execution:\s*([^\n]*)/g;
+const MESSAGE_TIMESTAMP = /\[Message\] timestamp=(\S+)/;
+
+function recordFailedChildren(content: string | undefined, at: number, state: TranscriptParseState): void {
+  if (!content) return;
+  const stamped = Date.parse(MESSAGE_TIMESTAMP.exec(content)?.[1] ?? "");
+  // (The later wording, "Interrupted subagents are being resumed automatically", stops none.)
+  if (content.includes("All your subagents and background tasks have been stopped due to server restart")) {
+    state.subagentsStoppedAt = Number.isFinite(stamped) ? stamped : at;
+  }
+  if (!content.includes("encountered an error")) return;
+  for (const match of content.matchAll(SUBAGENT_FAILED)) {
+    state.failedChildren ??= {};
+    state.failedChildren[match[1]!] = { at: Number.isFinite(stamped) ? stamped : at, reason: match[2]!.trim().slice(0, 500) };
+  }
+}
+
+/** Calls of a reply that will never return: they were cut off by what the conversation did next. */
+function lostCalls(open: { stepIndex: number; calls: TranscriptToolCall[]; consumed: number }): HistoryItem | undefined {
+  const updates: SessionUpdate[] = [];
+  for (let idx = open.consumed; idx < open.calls.length; idx++) {
+    const call = open.calls[idx]!;
+    if (call.name === "update_steps") continue;
+    updates.push({ sessionUpdate: "tool_call_update", toolCallId: call.id || `agy:tc:${open.stepIndex}:${idx}`, status: "failed" });
+  }
+  return updates.length > 0 ? { itemId: `agy:tc-lost:${open.stepIndex}:${open.consumed}`, updates } : undefined;
+}
+
+/**
+ * `exit_plan_mode` carries the plan the agent wrote while in plan mode: it becomes a plan card
+ * (as Claude's ExitPlanMode does) instead of staying hidden in the call's arguments.
+ */
+function planUpdateFromExitPlanMode(call: TranscriptToolCall, toolCallId: string, output?: { failed: boolean }): SessionUpdate | undefined {
+  if (call.name !== "exit_plan_mode" || !output || output.failed) return undefined;
+  const plan = str(parseToolArgs(call.args).plan);
+  return plan ? { sessionUpdate: "plan", planId: `agy-plan:${toolCallId}`, title: "Plan", entries: [], markdown: plan } : undefined;
 }
 
 export function newTranscriptParseState(): TranscriptParseState {
@@ -1401,6 +1564,8 @@ export function parseTranscriptSteps(
   for (let i = 0; i < parsed.length; i++) {
     const { index: stepIndex, step } = parsed[i]!;
     state.lastStepIndex = stepIndex;
+    const stepAt = Date.parse(step.created_at ?? "");
+    if (Number.isFinite(stepAt)) state.lastStepAt = stepAt;
     if (step.type === "GENERIC") {
       const open = state.openCalls;
       if (!open) continue;
@@ -1410,35 +1575,46 @@ export function parseTranscriptSteps(
       if (open.consumed >= open.calls.length) state.openCalls = undefined;
       const text = toolOutputText(step);
       if (call) {
+        state.lastActivity = call.name === "swarm_wait" ? "wait" : "call";
         if (call.name === "update_steps") continue;
         const toolCallId = call.id || `agy:tc:${open.stepIndex}:${callIdx}`;
+        const failed = outputFailed(step);
+        trackPlanMode(call, failed, state);
         // The output is what names a spawned sub-agent's conversation, so its detail is only complete now.
-        const settled = mapAntigravityToolCall(open.stepIndex, callIdx, call, { text, failed: step.status === "ERROR" });
+        const settled = mapAntigravityToolCall(open.stepIndex, callIdx, call, { text, failed });
         const detail = settled.sessionUpdate === "tool_call" ? settled.detail : undefined;
+        const plan = planUpdateFromExitPlanMode(call, toolCallId, { failed });
         items.push({
           itemId: `agy:tc-out:${stepIndex}`,
           updates: [
             {
               sessionUpdate: "tool_call_update",
               toolCallId,
-              status: step.status === "ERROR" ? "failed" : "completed",
+              status: failed ? "failed" : "completed",
               ...(detail ? { detail } : {}),
               ...(text ? { rawOutput: { output: text } } : {}),
             },
             ...extraSpawns(call, toolCallId, text),
+            ...(plan ? [plan] : []),
+            ...[backgroundTaskStarted(call, toolCallId, step, text, state)].filter((task) => task !== undefined),
           ],
         });
       }
       continue;
     }
+    // Outputs come right after their reply; anything else means the calls still waiting were cut off.
+    const lost = state.openCalls ? lostCalls(state.openCalls) : undefined;
+    if (lost) items.push(lost);
     state.openCalls = undefined;
 
+    if (step.type === "USER_INPUT" || step.type === "SYSTEM_MESSAGE") state.lastActivity = "input";
     if (step.type === "USER_INPUT") {
       if (typeof step.content === "string") {
         const modelLabel = extractModelSelectionFromContent(step.content);
         if (modelLabel) state.lastModelLabel = modelLabel;
       }
       const rawText = typeof step.content === "string" ? cleanAntigravityUserInput(step.content) : "";
+      state.inputMode = antigravityInputMode(step.content, rawText);
       const mediaBlocks = readStepMediaBlocks(step.media);
       let displayText = rawText;
       let goalUpdate: SessionUpdate | undefined;
@@ -1468,6 +1644,9 @@ export function parseTranscriptSteps(
       if (goalUpdate) updates.push(goalUpdate);
       items.push({ itemId: messageId, updates });
     } else if (step.type === "SYSTEM_MESSAGE") {
+      recordFailedChildren(step.content, Number.isFinite(stepAt) ? stepAt : 0, state);
+      const ended = backgroundTasksEnded(step.content, Number.isFinite(stepAt) ? stepAt : 0, state);
+      if (ended.length > 0) items.push({ itemId: `agy:task:${stepIndex}`, updates: ended });
       const nextGoal = parseGoalSystemMessage(step.content, state.goal);
       if (nextGoal) {
         state.goal = nextGoal;
@@ -1481,6 +1660,7 @@ export function parseTranscriptSteps(
         updates: [{ sessionUpdate: "tool_call", toolCallId, title: "上下文已压缩", kind: "think", status: "completed", detail: { type: "compaction" } }],
       });
     } else if (step.type === "ERROR_MESSAGE" || step.type === "CORTEX_STEP_TYPE_ERROR_MESSAGE") {
+      state.lastActivity = "error";
       const errText = typeof step.content === "string" && step.content.trim()
         ? stripTruncationMarkers(step.content).trim()
         : (step.error ?? "").trim();
@@ -1501,25 +1681,36 @@ export function parseTranscriptSteps(
       }
 
       const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+      // A reply stopped or failed while it was being written: its calls were never run.
+      const abandoned = step.status === "CANCELED" || step.status === "ERROR";
+      state.lastActivity = step.status === "CANCELED" ? "cancelled" : step.status === "ERROR" ? "error" : calls.length > 0 ? "call" : "reply";
       if (calls.length > 0) {
         // The GENERIC steps that follow hold these calls' outputs, in order.
-        const outputs: { text: string; failed: boolean }[] = [];
+        const outputs: { text: string; failed: boolean; step: TranscriptStep }[] = [];
         let lookahead = i + 1;
         while (lookahead < parsed.length && parsed[lookahead]!.step.type === "GENERIC" && outputs.length < calls.length) {
           const output = parsed[lookahead]!.step;
-          outputs.push({ text: toolOutputText(output), failed: output.status === "ERROR" });
+          outputs.push({ text: toolOutputText(output), failed: outputFailed(output), step: output });
           lookahead++;
         }
-        const atTail = lookahead >= parsed.length;
+        const atTail = lookahead >= parsed.length && !abandoned;
+        if (outputs.length === calls.length && calls.at(-1)?.name === "swarm_wait") state.lastActivity = "wait";
         calls.forEach((call, callIdx) => {
-          const output = outputs[callIdx];
+          // Without its output and with the conversation gone on (or the reply abandoned), the call never returned.
+          const output = outputs[callIdx] ?? (atTail ? undefined : { text: "", failed: true });
           if (call.name === "update_steps") {
             const planUpdate = planUpdateFromStepsCall(call);
             if (planUpdate) updates.push(planUpdate);
             return;
           }
-          updates.push(mapAntigravityToolCall(stepIndex, callIdx, call, output, !output && atTail));
-          updates.push(...extraSpawns(call, call.id || `agy:tc:${stepIndex}:${callIdx}`, output?.text));
+          const toolCallId = call.id || `agy:tc:${stepIndex}:${callIdx}`;
+          updates.push(mapAntigravityToolCall(stepIndex, callIdx, call, output, !output));
+          updates.push(...extraSpawns(call, toolCallId, output?.text));
+          const plan = planUpdateFromExitPlanMode(call, toolCallId, output);
+          if (plan) updates.push(plan);
+          if (outputs[callIdx]) trackPlanMode(call, outputs[callIdx]!.failed, state);
+          const task = outputs[callIdx] ? backgroundTaskStarted(call, toolCallId, outputs[callIdx]!.step, outputs[callIdx]!.text, state) : undefined;
+          if (task) updates.push(task);
           if (call.name === "ask_question" && !output && atTail) {
             const args = parseToolArgs(call.args);
             const askEntries = parseAskQuestionEntries(args);
@@ -1537,7 +1728,11 @@ export function parseTranscriptSteps(
           state.openCalls = { stepIndex, calls, consumed: outputs.length };
         }
         if (lookahead > i + 1) {
-          for (let j = i + 1; j < lookahead; j++) state.lastStepIndex = parsed[j]!.index;
+          for (let j = i + 1; j < lookahead; j++) {
+            state.lastStepIndex = parsed[j]!.index;
+            const at = Date.parse(parsed[j]!.step.created_at ?? "");
+            if (Number.isFinite(at)) state.lastStepAt = at;
+          }
           i = lookahead - 1;
         }
       }
@@ -2062,6 +2257,8 @@ interface DesktopWatcher {
   sentAt?: number;
   /** Sub-agent conversations (and theirs) whose work is shown under the call that spawned them. */
   children: Map<string, ChildFollow>;
+  /** The mode the running turn was announced with. */
+  turnMode?: TurnMode;
 }
 
 interface ChildFollow {
@@ -2074,7 +2271,15 @@ interface ChildFollow {
   /** Unset until the sub-agent's transcript exists; then read from its start. */
   tail?: TranscriptTail;
   running: boolean;
+  /** The spawning call's detail, which the sub-agent's outcome is added to. */
+  detail?: SubagentDetail;
+  /** The call the spawning call itself is nested under (a sub-agent's sub-agent). */
+  callParent?: string;
+  /** The spawning call was made up from the app's records, not read from a transcript: its status is ours to settle. */
+  synthetic?: boolean;
 }
+
+type SubagentDetail = Extract<ToolDetail, { type: "subagent" }>;
 
 /** Teamwork orchestrators spawn workers/explorers/reviewers up to depth 5+; cap generously to avoid truncation. */
 const MAX_SUBAGENT_DEPTH = 8;
@@ -2087,17 +2292,56 @@ function namespaced(update: SessionUpdate, prefix: string): SessionUpdate {
 }
 
 /** The sub-agents a conversation's items start: their conversation and the call (in `prefix`'s id space) that started each. */
-function spawnsIn(items: HistoryItem[], prefix: string): { childId: string; toolCallId: string }[] {
-  const found: { childId: string; toolCallId: string }[] = [];
+function spawnsIn(items: HistoryItem[], prefix: string): { childId: string; toolCallId: string; detail: SubagentDetail }[] {
+  const found: { childId: string; toolCallId: string; detail: SubagentDetail }[] = [];
   for (const item of items) {
     for (const update of item.updates) {
       if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") continue;
       const detail = update.detail;
       if (detail?.type !== "subagent" || (detail.action ?? "spawn") !== "spawn" || !detail.nativeSessionId) continue;
-      found.push({ childId: detail.nativeSessionId, toolCallId: `${prefix}${update.toolCallId}` });
+      found.push({ childId: detail.nativeSessionId, toolCallId: `${prefix}${update.toolCallId}`, detail });
     }
   }
   return found;
+}
+
+/**
+ * How a sub-agent that is not running ended, from what its own transcript did last. Only an
+ * explicit sign says it was stopped or failed; an agent that went quiet after its work finished.
+ */
+export function antigravityChildOutcome(
+  state: TranscriptParseState | undefined,
+  killed: boolean,
+  failure?: { at: number },
+  stoppedAt?: number,
+): "completed" | "failed" | "stopped" | undefined {
+  if (failure && failure.at >= (state?.lastStepAt ?? 0)) return "failed";
+  if (!state || state.lastStepIndex === undefined) return undefined;
+  if (state.lastActivity === "error") return "failed";
+  if (state.lastActivity === "cancelled") return "stopped";
+  // Killed, or stopped by the app's restart, in the middle of its work (a call returned or a
+  // message came in, and no reply followed).
+  const cutOff = killed || (stoppedAt !== undefined && stoppedAt >= (state.lastStepAt ?? 0));
+  if (cutOff && (state.lastActivity === "call" || state.lastActivity === "input" || state.openCalls)) return "stopped";
+  return "completed";
+}
+
+/** The latest status (and what came with it) each tool call has in `items`. */
+function finalToolStates(items: HistoryItem[]): Map<string, { status: string; parentToolCallId?: string; rawOutput?: unknown; detail?: ToolDetail }> {
+  const states = new Map<string, { status: string; parentToolCallId?: string; rawOutput?: unknown; detail?: ToolDetail }>();
+  for (const item of items) {
+    for (const update of item.updates) {
+      if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") continue;
+      const known = states.get(update.toolCallId);
+      states.set(update.toolCallId, {
+        status: update.status ?? known?.status ?? "in_progress",
+        parentToolCallId: update.parentToolCallId ?? known?.parentToolCallId,
+        rawOutput: update.rawOutput ?? known?.rawOutput,
+        detail: update.detail ?? known?.detail,
+      });
+    }
+  }
+  return states;
 }
 
 interface CascadeTrajectoryStepPayload {
@@ -3445,6 +3689,77 @@ export class AntigravityDriver extends AcpDriver {
     });
   }
 
+  /** The latest failure notice about a sub-agent in any conversation of this tree (its parent is the one told). */
+  private childFailure(watcher: DesktopWatcher, id: string): { at: number; reason: string } | undefined {
+    let found = watcher.tail.state.failedChildren?.[id];
+    for (const follow of watcher.children.values()) {
+      const failure = follow.tail?.state.failedChildren?.[id];
+      if (failure && (!found || failure.at > found.at)) found = failure;
+    }
+    return found;
+  }
+
+  /**
+   * The spawning call's card, told that its agent runs or how it ended. Clients keep a spawn
+   * without an outcome in view as if it might still be working, and the sub-agent list reads
+   * `state` before anything else.
+   */
+  private childOutcome(watcher: DesktopWatcher, follow: ChildFollow): HistoryItem | undefined {
+    if (!follow.detail) return undefined;
+    const killed = Boolean(this.desktopRows()?.get(follow.id)?.killed);
+    const stoppedAt = Math.max(...[watcher.tail.state, ...[...watcher.children.values()].map((other) => other.tail?.state)].map((state) => state?.subagentsStoppedAt ?? -1));
+    const state = follow.running ? "running" : antigravityChildOutcome(follow.tail?.state, killed, this.childFailure(watcher, follow.id), stoppedAt >= 0 ? stoppedAt : undefined);
+    if (!state) return undefined;
+    const detail: SubagentDetail = { ...follow.detail, state, ...(follow.detail.canCancel !== undefined ? { canCancel: state === "running" } : {}) };
+    return {
+      itemId: `sub:${follow.parentToolCallId}:state:${state}:${follow.tail?.state.lastStepIndex ?? -1}`,
+      updates: [{
+        sessionUpdate: "tool_call_update",
+        toolCallId: follow.parentToolCallId,
+        ...(follow.callParent ? { parentToolCallId: follow.callParent } : {}),
+        ...(follow.synthetic && state !== "running" ? { status: "completed" as const } : {}),
+        detail,
+      }],
+    };
+  }
+
+  /**
+   * Calls the session's log still has open that the transcripts show finished. They are the ones
+   * whose step was recorded while they ran, then read again whole (after a restart, or once the
+   * watcher had let go): that step is already logged, so its finished form is skipped. Closed
+   * only on evidence: an output, a conversation that moved on past them, or a killed sub-agent.
+   */
+  private settleOpenCalls(nativeId: string, watcher: DesktopWatcher, items: HistoryItem[]): HistoryItem[] {
+    const open = this.host?.openToolCalls?.(this.id, nativeId);
+    if (!open || open.length === 0) return [];
+    const finals = finalToolStates(items);
+    const byPrefix = new Map([...watcher.children.values()].map((follow) => [follow.prefix, follow]));
+    const settled: HistoryItem[] = [];
+    for (const toolCallId of open) {
+      const final = finals.get(toolCallId);
+      if (!final) continue;
+      let status = final.status;
+      if (status !== "completed" && status !== "failed") {
+        const slash = toolCallId.indexOf("/");
+        const follow = slash > 0 ? byPrefix.get(toolCallId.slice(0, slash + 1)) : undefined;
+        if (!follow || follow.running || !this.desktopRows()?.get(follow.id)?.killed) continue;
+        status = "failed";
+      }
+      settled.push({
+        itemId: `agy:settle:${toolCallId}:${status}`,
+        updates: [{
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          ...(final.parentToolCallId ? { parentToolCallId: final.parentToolCallId } : {}),
+          status: status as "completed" | "failed",
+          ...(final.rawOutput !== undefined && status === final.status ? { rawOutput: final.rawOutput } : {}),
+          ...(final.detail && status === final.status ? { detail: final.detail } : {}),
+        }],
+      });
+    }
+    return settled;
+  }
+
   private childTurn(follow: ChildFollow, running: boolean): HistoryItem {
     return {
       // Keyed by where the sub-agent's transcript stood, so attaching again doesn't record the same start or end twice.
@@ -3458,7 +3773,7 @@ export class AntigravityDriver extends AcpDriver {
    * has done so far is added there (history, or a sub-agent just seen live);
    * without, only what it does from now on is shown.
    */
-  private followChildren(watcher: DesktopWatcher, items: HistoryItem[], prefix: string, depth: number, collect?: HistoryItem[]): void {
+  private followChildren(watcher: DesktopWatcher, items: HistoryItem[], prefix: string, depth: number, collect?: HistoryItem[], owner?: string): void {
     if (depth >= MAX_SUBAGENT_DEPTH) return;
     for (const spawn of spawnsIn(items, prefix)) {
       if (watcher.children.has(spawn.childId)) continue;
@@ -3468,6 +3783,8 @@ export class AntigravityDriver extends AcpDriver {
         prefix: `${spawn.childId.slice(0, 8)}/`,
         depth: depth + 1,
         running: false,
+        detail: spawn.detail,
+        ...(owner ? { callParent: owner } : {}),
       };
       watcher.children.set(spawn.childId, follow);
       const path = this.transcriptPathFor(spawn.childId);
@@ -3476,9 +3793,10 @@ export class AntigravityDriver extends AcpDriver {
       follow.tail = new TranscriptTail(path, parsed.state, parsed.endOffset);
       follow.running = this.isConversationRunningInDesktop(spawn.childId);
       if (collect) {
-        collect.push(...this.nestChildItems(parsed.items, follow), this.childTurn(follow, follow.running));
+        const outcome = this.childOutcome(watcher, follow);
+        collect.push(...this.nestChildItems(parsed.items, follow), this.childTurn(follow, follow.running), ...(outcome ? [outcome] : []));
       }
-      this.followChildren(watcher, parsed.items, follow.prefix, follow.depth, collect);
+      this.followChildren(watcher, parsed.items, follow.prefix, follow.depth, collect, follow.parentToolCallId);
       this.followDbChildren(watcher, spawn.childId, spawn.toolCallId, follow.prefix, follow.depth, collect);
     }
   }
@@ -3592,6 +3910,9 @@ export class AntigravityDriver extends AcpDriver {
         prefix: `${id.slice(0, 8)}/`,
         depth: depth + 1,
         running,
+        detail: spawnUpdate.detail as SubagentDetail,
+        ...(effectiveParentToolCallId ? { callParent: effectiveParentToolCallId } : {}),
+        synthetic: true,
       };
       watcher.children.set(id, follow);
       if (collect) {
@@ -3601,11 +3922,13 @@ export class AntigravityDriver extends AcpDriver {
         const parsed = parseAntigravityTranscript(path, 0);
         follow.tail = new TranscriptTail(path, parsed.state, parsed.endOffset);
         if (collect) {
-          collect.push(...this.nestChildItems(parsed.items, follow), this.childTurn(follow, follow.running));
+          const outcome = this.childOutcome(watcher, follow);
+          collect.push(...this.nestChildItems(parsed.items, follow), this.childTurn(follow, follow.running), ...(outcome ? [outcome] : []));
         }
-        this.followChildren(watcher, parsed.items, follow.prefix, follow.depth, collect);
+        this.followChildren(watcher, parsed.items, follow.prefix, follow.depth, collect, toolCallId);
       } else if (collect) {
-        collect.push(this.childTurn(follow, follow.running));
+        const outcome = this.childOutcome(watcher, follow);
+        collect.push(this.childTurn(follow, follow.running), ...(outcome ? [outcome] : []));
       }
       this.followDbChildren(watcher, id, toolCallId, follow.prefix, follow.depth, collect, follow.tail);
     }
@@ -3626,7 +3949,7 @@ export class AntigravityDriver extends AcpDriver {
           const read = follow.tail.read(path);
           if (read.items.length > 0) {
             out.push(...this.nestChildItems(read.items, follow));
-            this.followChildren(watcher, read.items, follow.prefix, follow.depth, out);
+            this.followChildren(watcher, read.items, follow.prefix, follow.depth, out, follow.parentToolCallId);
           }
         } catch {
           // ignore unreadable sub-agent transcript
@@ -3636,7 +3959,15 @@ export class AntigravityDriver extends AcpDriver {
       const running = this.isConversationRunningInDesktop(follow.id);
       if (running !== follow.running) {
         follow.running = running;
-        out.push(this.childTurn(follow, running));
+        const open = follow.tail?.state.openCalls;
+        if (!running && open && this.desktopRows()?.get(follow.id)?.killed) {
+          // Killed with calls under way: they will never return (the app writes nothing more for them).
+          follow.tail!.state.openCalls = undefined;
+          const lost = lostCalls(open);
+          if (lost) out.push(...this.nestChildItems([lost], follow));
+        }
+        const outcome = this.childOutcome(watcher, follow);
+        out.push(this.childTurn(follow, running), ...(outcome ? [outcome] : []));
       }
       for (const item of out) {
         item.updates.forEach((update, idx) => {
@@ -3716,6 +4047,13 @@ export class AntigravityDriver extends AcpDriver {
             void this.emitDesktopConfig(nativeId, state.lastModelLabel).catch(() => {});
           }
           this.emitTranscriptItems(nativeId, watcher, read.items);
+          // A message that changes the running turn's mode (steering it with `/boost`, or the run
+          // was seen starting before its message was written) says so with the turn's start again.
+          const mode = antigravityTurnMode(state);
+          if (watcher.running && mode !== watcher.turnMode && read.items.some((item) => item.itemId.startsWith("agy:user:"))) {
+            watcher.turnMode = mode;
+            this.host?.update(this.id, nativeId, { sessionUpdate: "ls_turn", state: "started", ...(mode ? { mode } : {}) });
+          }
           const spawned: HistoryItem[] = [];
           this.followChildren(watcher, read.items, "", 0, spawned);
           this.emitTranscriptItems(nativeId, watcher, spawned);
@@ -3740,7 +4078,8 @@ export class AntigravityDriver extends AcpDriver {
     const nextState = watcher.pendingAction ? "waiting" : nowRunning ? "running" : "idle";
     this.desktopSessionStates.set(nativeId, nextState);
     if (nowRunning) {
-      this.host?.update(this.id, nativeId, { sessionUpdate: "ls_turn", state: "started" });
+      watcher.turnMode = antigravityTurnMode(watcher.tail.state);
+      this.host?.update(this.id, nativeId, { sessionUpdate: "ls_turn", state: "started", ...(watcher.turnMode ? { mode: watcher.turnMode } : {}) });
       this.host?.update(this.id, nativeId, { sessionUpdate: "ls_status", state: nextState, turnActive: true });
       return;
     }
@@ -3779,7 +4118,8 @@ export class AntigravityDriver extends AcpDriver {
       const childItems: HistoryItem[] = [];
       this.followChildren(watcher, parsed?.items ?? [], "", 0, childItems);
       this.followDbChildren(watcher, nativeId, undefined, "", 0, childItems);
-      items.push(...childItems);
+      // Before the sub-agents' items: their outcome (in there) is newer than what a settled spawn carries.
+      items.push(...this.settleOpenCalls(nativeId, watcher, [...items, ...childItems]), ...childItems);
       const running = watcher.running;
       const state = watcher.pendingAction ? "waiting" : running ? "running" : "idle";
       this.desktopSessionStates.set(nativeId, state);
@@ -3797,7 +4137,15 @@ export class AntigravityDriver extends AcpDriver {
         turnActive: state === "running" || state === "waiting",
       });
       if (parsed?.goal !== undefined) {
-        this.host?.update(this.id, nativeId, { sessionUpdate: "ls_goal", goal: watcher.goal ?? null });
+        // Said once per change: every open used to log another "no goal" for sessions that never had one.
+        const goal = watcher.goal ?? null;
+        const said = JSON.stringify(goal);
+        const memory = this.host?.state(this.id, nativeId);
+        const before = memory?.get("agy-goal");
+        if (before !== said && (goal !== null || before !== undefined || lastGoalStatusInItems(items) !== undefined)) {
+          this.host?.update(this.id, nativeId, { sessionUpdate: "ls_goal", goal });
+          memory?.set("agy-goal", said);
+        }
       }
       if (state === "idle" && lastGoalStatusInItems(items) === "active") {
         items.push({
@@ -4244,7 +4592,10 @@ export class AntigravityDriver extends AcpDriver {
       this.desktopRowsCache = undefined;
       watcher.running = true;
       this.desktopSessionStates.set(nativeId, "running");
-      this.host?.update(this.id, nativeId, { sessionUpdate: "ls_turn", state: "started" });
+      // The message isn't in the transcript yet: its own slash command, or the plan mode or goal it continues.
+      const state = watcher.tail.state;
+      watcher.turnMode = antigravitySlashMode(text) ?? (state.planMode ? "plan" : undefined) ?? (state.goal?.status === "active" ? "goal" : undefined);
+      this.host?.update(this.id, nativeId, { sessionUpdate: "ls_turn", state: "started", ...(watcher.turnMode ? { mode: watcher.turnMode } : {}) });
       this.host?.update(this.id, nativeId, { sessionUpdate: "ls_status", state: "running", turnActive: true });
     }
 

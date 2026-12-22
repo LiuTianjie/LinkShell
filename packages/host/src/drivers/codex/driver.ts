@@ -27,6 +27,7 @@ import {
   threadToHistory,
   toCodexInput,
   toolStart,
+  turnCutOff,
   turnUnderWay,
   type ApprovalRequest,
   type CodexThread,
@@ -34,10 +35,12 @@ import {
   type CodexTurn,
 } from "./mapper.js";
 import { nestHistory, nestUnder } from "../nesting.js";
+import { settledCalls } from "../settle.js";
 import { inOrder } from "../queue.js";
-import { configOptions, effective, newThreadModels, settingsFrom, settingsFromConfig, settingsFromTurnContext, turnOverrides, type CodexModel, type CodexOverrides, type CodexSettings } from "./settings.js";
+import { applyOverrides, configOptions, effective, newThreadModels, pendingOverrides, settingsFrom, settingsFromConfig, settingsFromTurnContext, turnOverrides, type CodexModel, type CodexOverrides, type CodexSettings } from "./settings.js";
 import { COMMANDS, INIT_PROMPT, commandOf, type CodexSkill } from "./commands.js";
 import { CodexMcpApps } from "./mcp-apps.js";
+import { unheldThreads, type OpenFiles } from "./holders.js";
 
 export interface CodexDriverOptions {
   socketPath: string;
@@ -66,6 +69,8 @@ export interface CodexDriverOptions {
   reconnectBackoffsMs?: readonly number[];
   /** Minimum interval (ms) between periodic `--version` probes when binary metadata did not change; defaults to 30s. */
   installCheckIntervalMs?: number;
+  /** Which files some process has open (default `lsof`): tells whether a thread's writer is still there. */
+  openFiles?: OpenFiles;
 }
 
 /**
@@ -101,6 +106,10 @@ interface Observed {
   turnId?: string;
   timer: ReturnType<typeof setInterval>;
   reading?: boolean;
+  /** Last time it was looked at whether any process still holds the thread (see `checkWriter`). */
+  writerCheckedAt?: number;
+  /** A turn found cut off (no process holds the thread): read again it still has no end, and is not running. */
+  cutOff?: string;
   /** Last time we probed whether the external desktop app released its writer lock. */
   takeUpCheckedAt?: number;
 }
@@ -344,6 +353,10 @@ export class CodexDriver implements AgentDriver {
   private readonly children = new Map<string, { threadId: string; toolCallId: string; path?: string; stamp?: string }>();
   /** Each spawnAgent call's card detail, so the sub-agent's running state can be added to it without losing the rest. */
   private readonly spawnDetails = new Map<string, Extract<ToolDetail, { type: "subagent" }>>();
+  /** The latest turn update of threads not (yet) known as anyone's sub-agent: see `placeEarlyTurns`. */
+  private readonly earlyTurns = new Map<string, Extract<SessionUpdate, { sessionUpdate: "ls_turn" }>>();
+  /** Turns this host started in plan mode (Codex's turn says nothing of its mode). */
+  private readonly planTurns = new Set<string>();
   /** Threads Codex reported as sub-agents (parentThreadId set); never shown as sessions. */
   private readonly subThreads = new Set<string>();
   /** Each thread's working directory: where its skills are looked up. */
@@ -731,16 +744,20 @@ export class CodexDriver implements AgentDriver {
     // Other interactive clients can also be using a different provider, or an older active thread.
     void this.connectShared(); // Also receive thread/started when the desktop uses its local daemon.
     const result = await this.listThreads(limit);
-    return result.data.map((thread) => {
+    const listed = result.data.map((thread) => {
       const discovered = { ...this.discoveredOf(thread), archived: false };
+      const stamp = thread.path ? fileStamp(thread.path) : undefined;
+      const attention = this.attention.get(thread.id);
+      if (thread.path && stamp && attention?.stamp !== stamp) {
+        this.attention.set(thread.id, { stamp, value: rolloutAttention(thread.path), path: thread.path, session: discovered });
+      }
+      return { thread, discovered };
+    });
+    await this.settleOrphanedTurns(result.data.map((thread) => thread.id));
+    return listed.map(({ thread, discovered }) => {
       // This host's app-server only knows the state of the threads loaded in it.
       const state = this.stateElsewhere(thread.id);
-      const stamp = thread.path ? fileStamp(thread.path) : undefined;
-      let attention = this.attention.get(thread.id);
-      if (thread.path && stamp && attention?.stamp !== stamp) {
-        attention = { stamp, value: rolloutAttention(thread.path), path: thread.path, session: discovered };
-        this.attention.set(thread.id, attention);
-      }
+      const attention = this.attention.get(thread.id);
       // Live notifications win over the file, which can lag while the agent writes.
       if (!this.attached.has(thread.id) && !this.observed.has(thread.id) && attention?.value) {
         attention.session = discovered;
@@ -752,6 +769,27 @@ export class CodexDriver implements AgentDriver {
       }
       return state ? { ...discovered, state } : discovered;
     });
+  }
+
+  private codexHome(): string {
+    return (this.options.env ?? process.env).CODEX_HOME || join(homedir(), ".codex");
+  }
+
+  /**
+   * Threads no device has open, whose rollout shows a turn started and not ended: if no process
+   * holds the thread any more (its holder died mid-turn), that turn is over and its questions
+   * can't be answered. Checked on every listing (the hub lists every 30 s) until the file
+   * changes again, so a dead holder's session stops showing as working within one listing.
+   */
+  private async settleOrphanedTurns(threadIds: string[]): Promise<void> {
+    const running = threadIds.filter((id) => !this.attached.has(id) && !this.observed.has(id) && this.attention.get(id)?.value?.running);
+    if (running.length === 0) return;
+    const unheld = await unheldThreads(this.codexHome(), running, this.options.openFiles);
+    for (const id of unheld) {
+      const attention = this.attention.get(id);
+      // (Kept with the file's stamp: read again only once something writes to it.)
+      if (attention?.value?.running) attention.value = { running: false, questions: [] };
+    }
   }
 
   private stateElsewhere(threadId: string): SessionState | undefined {
@@ -859,6 +897,7 @@ export class CodexDriver implements AgentDriver {
         const thread = await this.readThread(nativeId);
         this.host?.sessionSeen(this.id, { ...this.discoveredOf(thread), archived: true, state: "idle", asyncQuestions: [] });
         const history = await this.withSubAgents(nativeId, thread, threadToHistory(thread, this.mcpApps.lookup(nativeId)));
+        this.settleLogged(nativeId, history);
         this.host?.update(this.id, nativeId, { sessionUpdate: "ls_status", state: "idle" });
         return history;
       }
@@ -872,7 +911,8 @@ export class CodexDriver implements AgentDriver {
       return this.observe(nativeId);
     }
     this.stopObserving(nativeId);
-    const history = await this.withSubAgents(nativeId, joined.thread, threadToHistory(joined.thread, this.mcpApps.lookup(nativeId)));
+    const history = await this.withSubAgents(nativeId, joined.thread, threadToHistory(joined.thread, this.mcpApps.lookup(nativeId), true), true);
+    this.settleLogged(nativeId, history);
     this.goLive(nativeId, joined);
     this.reportHeld(nativeId, false);
     void this.announceConfig(nativeId);
@@ -935,6 +975,7 @@ export class CodexDriver implements AgentDriver {
       const rolloutContext = !resumedSettings.model && thread.path ? lastTurnContext(thread.path) : undefined;
       const model = resumedSettings.model ?? thread.model ?? (typeof rolloutContext?.model === "string" ? rolloutContext.model : undefined);
       this.settings.set(threadId, model ? { ...resumedSettings, model } : resumedSettings);
+      this.settleOverrides(threadId, thread);
       if (thread.cwd) this.cwds.set(threadId, thread.cwd);
       // Older Codex builds lack `recencyAt` and bump `updatedAt` on `thread/resume` even for idle reads.
       if (
@@ -1086,20 +1127,23 @@ export class CodexDriver implements AgentDriver {
       this.host?.update(this.id, threadId, { sessionUpdate: "ls_turn", state: "started", turnId: active.id });
     }
     this.host?.update(this.id, threadId, { sessionUpdate: "ls_status", state: threadStateOf(thread.status) });
-    this.announceQuestions(threadId, thread, true);
+    this.announceQuestions(threadId, thread, true, true);
     // Exclude in-progress items of an active turn: `threadToHistory` skipped them, so `underWay`
     // must still start them and buffered deltas/completions for them must not be dropped.
     const read = new Set(
       (thread.turns ?? []).flatMap((turn) =>
         turn.items
-          .filter((item) => !(item.status === "inProgress" && turnUnderWay(turn)))
+          .filter((item) => !(item.status === "inProgress" && turnUnderWay(turn, true)))
           .map((item) => item.id),
       ),
     );
+    // What the joined turn still runs is what can be left open by its end (see `turn/completed`).
+    state.openTools = undefined;
     for (const item of underWay) {
       const start = typeof item.id === "string" && read.has(item.id) ? undefined : toolStart(item, this.mcpApps.lookup(threadId));
       if (start) {
         (state.begun ??= new Set()).add(start.toolCallId);
+        if (start.status !== "completed" && start.status !== "failed") (state.openTools ??= new Map()).set(start.toolCallId, String(item.type ?? ""));
         const initialOutput = item.type === "commandExecution" && typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : "";
         (state.joinedUnderWay ??= new Map()).set(start.toolCallId, initialOutput);
         this.rememberTitle(threadId, start.toolCallId, start.title);
@@ -1136,6 +1180,7 @@ export class CodexDriver implements AgentDriver {
   private async observe(threadId: string): Promise<HistoryItem[]> {
     const thread = await this.readThread(threadId);
     const history = await this.withSubAgents(threadId, thread, threadToHistory(thread, this.mcpApps.lookup(threadId)));
+    this.settleLogged(threadId, history);
     this.stopObserving(threadId);
     const timer = setInterval(() => void this.refresh(threadId), this.observeIntervalMs);
     timer.unref?.();
@@ -1154,7 +1199,7 @@ export class CodexDriver implements AgentDriver {
     this.host?.update(this.id, threadId, { sessionUpdate: "ls_status", state: running ? "running" : "idle" });
     this.reportHeld(threadId, true);
     this.announceQuestions(threadId, thread, true);
-    this.readHeldSettings(threadId, thread.path ?? undefined, thread.model ?? undefined);
+    this.readHeldSettings(threadId, thread);
     void this.announceCommands(threadId);
     void this.announceGoal(threadId);
     // What was queued for it before this host last started is still waiting.
@@ -1190,6 +1235,8 @@ export class CodexDriver implements AgentDriver {
     if (stamp !== undefined && stamp === watch.stamp && !childrenChanged) {
       // Even when the rollout file has not grown, the external app may have released its writer lock.
       maybeProbeTakeUp();
+      // Open on a device, letting go is found by joining (above); with no one watching it isn't joined.
+      if (!this.watching.has(threadId)) this.checkWriter(threadId, watch);
       return;
     }
     watch.reading = true;
@@ -1200,15 +1247,17 @@ export class CodexDriver implements AgentDriver {
       if (this.observed.get(threadId) !== watch) return;
       watch.stamp = stamp;
       watch.path = thread.path ?? undefined;
-      this.readHeldSettings(threadId, watch.path, thread.model ?? undefined);
+      this.readHeldSettings(threadId, thread);
       for (const item of history) {
         if (watch.seen.has(item.itemId)) continue;
         watch.seen.add(item.itemId);
         this.report(threadId, item);
       }
-      this.announceQuestions(threadId, thread);
       const last = thread.turns?.at(-1);
-      const running = turnUnderWay(last);
+      // (A turn found cut off is read like a joined thread's: without an end, it is over.)
+      const cutOff = !!last && last.id === watch.cutOff;
+      this.announceQuestions(threadId, thread, false, cutOff);
+      const running = turnUnderWay(last, cutOff);
       watch.turnId = running ? last?.id : undefined;
       if (running !== watch.running) {
         watch.running = running;
@@ -1232,10 +1281,12 @@ export class CodexDriver implements AgentDriver {
     }
   }
 
-  private announceQuestions(threadId: string, thread: CodexThread, force = false): AsyncQuestion[] {
+  /** `joined`: `thread` was read through the server that runs it (see `turnUnderWay`). */
+  private announceQuestions(threadId: string, thread: CodexThread, force = false, joined = false): AsyncQuestion[] {
     const turn = thread.turns?.at(-1);
     let questions: AsyncQuestion[] = [];
-    if (turnUnderWay(turn)) {
+    // Only a turn that goes on can take an answer.
+    if (turnUnderWay(turn, joined)) {
       for (const item of threadToHistory({ ...thread, turns: turn ? [turn] : [] })) {
         for (const update of item.updates) questions = updateAsyncQuestions(questions, update);
       }
@@ -1251,9 +1302,16 @@ export class CodexDriver implements AgentDriver {
    * from its rollout file: a thread that can only be read has no
    * `thread/resume` response to say so.
    */
-  private readHeldSettings(threadId: string, path: string | undefined, fallbackModel?: string): void {
+  private readHeldSettings(threadId: string, thread: CodexThread): void {
+    const path = thread.path ?? undefined;
+    const fallbackModel = thread.model ?? undefined;
+    // A turn the other process ran since a device chose something ran with its own settings.
+    const spent = this.settleOverrides(threadId, thread);
     const context = path ? lastTurnContext(path) : undefined;
-    if (!context && !fallbackModel) return;
+    if (!context && !fallbackModel) {
+      if (spent) void this.announceConfig(threadId);
+      return;
+    }
     const parsed = context ? settingsFromTurnContext(context) : {};
     const model = parsed.model ?? fallbackModel;
     this.settings.set(threadId, model ? { ...parsed, model } : parsed);
@@ -1262,6 +1320,36 @@ export class CodexDriver implements AgentDriver {
 
     private report(threadId: string, item: HistoryItem): void {
     item.updates.forEach((update, index) => this.host?.update(this.id, threadId, update, index === item.updates.length - 1 ? item.itemId : undefined));
+  }
+
+  /**
+   * Ends the calls the session's log still has open that the thread, read again, says ended. An
+   * item already logged is skipped on import, so a card an older host (or a dropped connection)
+   * left running would otherwise stay so.
+   */
+  private settleLogged(threadId: string, history: HistoryItem[]): void {
+    for (const { update, ts } of settledCalls(history, this.host?.openToolCalls?.(this.id, threadId))) {
+      this.host?.update(this.id, threadId, update, undefined, ts);
+    }
+  }
+
+  /**
+   * A thread read from disk that shows a turn under way and has gone quiet: if no process holds it
+   * any more (it died mid-turn), the turn is over. Looked at every 30 s at most, so the session
+   * stops showing as working within about that, without being joined.
+   */
+  private checkWriter(threadId: string, watch: Observed): void {
+    if (!watch.running || Date.now() - (watch.writerCheckedAt ?? 0) < 30_000) return;
+    watch.writerCheckedAt = Date.now();
+    void unheldThreads(this.codexHome(), [threadId], this.options.openFiles).then((unheld) => {
+      if (!unheld.has(threadId) || this.observed.get(threadId) !== watch || !watch.running) return;
+      watch.running = false;
+      watch.cutOff = watch.turnId;
+      watch.turnId = undefined;
+      this.host?.update(this.id, threadId, { sessionUpdate: "ls_status", state: "idle" });
+      if (this.isNews(`questions:${threadId}`, [])) this.host?.update(this.id, threadId, { sessionUpdate: "ls_async_questions", questions: [] });
+      this.considerRelease(threadId);
+    });
   }
 
   private stopObserving(threadId: string): void {
@@ -1292,9 +1380,12 @@ export class CodexDriver implements AgentDriver {
           throw error;
         }
         this.stopObserving(threadId);
-        for (const item of await this.withSubAgents(threadId, joined.thread, threadToHistory(joined.thread, this.mcpApps.lookup(threadId)))) {
+        const history = await this.withSubAgents(threadId, joined.thread, threadToHistory(joined.thread, this.mcpApps.lookup(threadId), true), true);
+        for (const item of history) {
           if (!watch.seen.has(item.itemId)) this.report(threadId, item);
         }
+        // Read from disk, a turn its holder left without an end looked under way; joined, it is over.
+        this.settleLogged(threadId, history);
         this.goLive(threadId, joined);
         this.reportHeld(threadId, false);
         void this.announceConfig(threadId);
@@ -1525,8 +1616,10 @@ export class CodexDriver implements AgentDriver {
       this.host?.detached(this.id, threadId);
       return;
     }
-    // Working: its turn's end asks again.
-    const busy = () => !this.attached.has(threadId) || this.stateOf(threadId).activeTurnId !== undefined || this.hasApprovals(threadId);
+    // Working: its turn's end asks again. So does a sub-agent's (one can outlive the turn that
+    // spawned it): let go, its end would never be heard and its card would say running for good.
+    const busy = () => !this.attached.has(threadId) || this.stateOf(threadId).activeTurnId !== undefined || this.hasApprovals(threadId) ||
+      [...this.children].some(([childId, parent]) => parent.threadId === threadId && this.threads.get(childId)?.activeTurnId !== undefined);
     if (busy()) return;
     // A command the agent left running (a dev server, say) ends when its thread
     // is unloaded: the thread stays, and is looked at again later. So does one
@@ -1548,8 +1641,11 @@ export class CodexDriver implements AgentDriver {
     return false;
   }
 
-  /** Nests each sub-agent's own history right after the call that spawned it. */
-  private async withSubAgents(threadId: string, thread: CodexThread, history: HistoryItem[]): Promise<HistoryItem[]> {
+  /**
+   * Nests each sub-agent's own history right after the call that spawned it. `joined`: the parent
+   * was resumed in the server it is read through, which then runs its sub-agents too.
+   */
+  private async withSubAgents(threadId: string, thread: CodexThread, history: HistoryItem[], joined = false): Promise<HistoryItem[]> {
     // Restore the last surface across idle turns and history windows.
     outer: for (const turn of [...(thread.turns ?? [])].reverse()) {
       for (const item of [...turn.items].reverse()) {
@@ -1583,10 +1679,13 @@ export class CodexDriver implements AgentDriver {
               const childThread = await this.readThread(child, threadId);
               known.path = childThread.path ?? undefined;
               known.stamp = stamp;
+              // An end missed while not connected: the child is not working (and keeps no parent joined, see `release`).
+              const childState = this.threads.get(child);
+              if (childState?.activeTurnId && !turnUnderWay(childThread.turns?.at(-1), joined)) childState.activeTurnId = undefined;
               const spawn = history.find((item) => item.itemId === `tool:${callId}` || item.itemId === callId)?.updates
                 .find((update) => update.sessionUpdate === "tool_call" && update.detail?.type === "subagent");
-              this.settleSubagent(threadId, callId, childThread, spawn?.sessionUpdate === "tool_call" && spawn.detail?.type === "subagent" ? spawn.detail : undefined);
-              return nestHistory(subagentHistory(childThread, this.mcpApps.lookup(child)), callId);
+              this.settleSubagent(threadId, callId, childThread, spawn?.sessionUpdate === "tool_call" && spawn.detail?.type === "subagent" ? spawn.detail : undefined, joined);
+              return nestHistory(subagentHistory(childThread, this.mcpApps.lookup(child), joined), callId);
             } catch {
               // A just-started child may not have written its rollout yet.
               known.stamp = undefined;
@@ -1806,13 +1905,23 @@ export class CodexDriver implements AgentDriver {
       }
     }
     const overrides = this.overridesOf(nativeId);
+    const base = this.settings.get(nativeId) ?? {};
+    // Plan mode is said again on each turn while the thread is in it (as this host always did): a
+    // mode set on a turn is not documented to stay.
+    const sent = overrides.plan === undefined && base.plan ? { ...overrides, plan: true } : overrides;
+    const current = sent.plan === undefined ? {} : effective(base, overrides, await this.loadModels());
+    const params = turnOverrides(sent, current);
     const started = await this.rpcFor<{ turn?: { id?: unknown } } | undefined>(nativeId, "turn/start", {
       threadId: nativeId,
       clientUserMessageId: clientMessageId,
       input,
-      ...turnOverrides(overrides, overrides.plan === undefined ? {} : effective(this.settings.get(nativeId) ?? {}, overrides, await this.loadModels())),
+      ...params,
     });
-    if (overrides.permissions === "full-access" && typeof started?.turn?.id === "string") this.markFullAccess(started.turn.id);
+    const turnId = typeof started?.turn?.id === "string" ? started.turn.id : undefined;
+    if (overrides.permissions === "full-access" && turnId) this.markFullAccess(turnId);
+    // Asked for plan mode in so many words (the turn itself doesn't say which mode it runs in).
+    if (turnId && (params.collaborationMode as { mode?: unknown } | undefined)?.mode === "plan") this.planTurns.add(turnId);
+    this.spendOverrides(nativeId, overrides);
     return "started";
   }
 
@@ -1857,7 +1966,7 @@ export class CodexDriver implements AgentDriver {
     const models = await this.loadModels();
     const base = this.settings.get(nativeId) ?? {};
     const current = effective(base, this.overridesOf(nativeId), models);
-    const next: CodexOverrides = { ...this.overridesOf(nativeId) };
+    const next: CodexOverrides = { ...this.overridesOf(nativeId), chosenAt: Date.now() };
     if (optionId === "model") {
       if (!models.some((m) => m.model === value) && value !== current.model) {
         throw RpcError.app("invalid_params", `未知模型：${value}`);
@@ -1942,6 +2051,8 @@ export class CodexDriver implements AgentDriver {
         ...policy,
       });
       this.setOverrides(nativeId, next);
+      this.spendOverrides(nativeId, next);
+      if (next.plan && current.model && typeof started.turn?.id === "string") this.planTurns.add(started.turn.id);
       if (next.permissions === "full-access" && typeof started.turn?.id === "string") {
         this.markFullAccess(started.turn.id);
         this.approvePending(nativeId);
@@ -1994,6 +2105,27 @@ export class CodexDriver implements AgentDriver {
   private setOverrides(threadId: string, next: CodexOverrides): void {
     this.overrides.set(threadId, next);
     this.host?.state(this.id, threadId).set("overrides", JSON.stringify(next));
+  }
+
+  /**
+   * A turn started with `overrides`: they are the thread's settings now, not a choice still to
+   * send. Kept as a choice they would hide (and, sent again, undo) a change made in another client
+   * later. (Unless chosen again while the turn was being started.)
+   */
+  private spendOverrides(threadId: string, overrides: CodexOverrides): void {
+    if (this.overridesOf(threadId) !== overrides) return;
+    this.settings.set(threadId, applyOverrides(this.settings.get(threadId) ?? {}, overrides));
+    if (Object.keys(overrides).length > 0) this.setOverrides(threadId, {});
+  }
+
+  /** Drops a choice a turn started since has spent (see `pendingOverrides`). */
+  private settleOverrides(threadId: string, thread: CodexThread): boolean {
+    const overrides = this.overridesOf(threadId);
+    if (Object.keys(overrides).length === 0) return false;
+    const pending = pendingOverrides(overrides, thread.turns?.at(-1)?.startedAt);
+    if (pending === overrides) return false;
+    this.setOverrides(threadId, pending);
+    return true;
   }
 
   /**
@@ -2416,13 +2548,16 @@ export class CodexDriver implements AgentDriver {
       try {
         const joined = await this.subscribe(threadId);
         if (this.stopped || !this.attached.has(threadId)) continue;
-        // Reconcile any items completed during the brief socket disconnect (host deduplicates by itemId).
-        const history = await this.withSubAgents(threadId, joined.thread, threadToHistory(joined.thread, this.mcpApps.lookup(threadId)));
+        // Only what finished during the disconnect is news: live updates are not checked against the
+        // log, so the rest of the thread, reported again, would show twice (messages append their text).
+        // Without a way to ask, nothing is reported again rather than everything.
+        const history = await this.withSubAgents(threadId, joined.thread, threadToHistory(joined.thread, this.mcpApps.lookup(threadId), true), true);
         for (const item of history) {
-          for (const update of item.updates) {
-            this.host?.update(this.id, threadId, update, item.itemId, item.ts);
-          }
+          if (this.host?.itemLogged?.(this.id, threadId, item.itemId) !== false) continue;
+          item.updates.forEach((update, index) =>
+            this.host?.update(this.id, threadId, update, index === item.updates.length - 1 ? item.itemId : undefined, item.ts));
         }
+        this.settleLogged(threadId, history);
         const active = joined.thread.turns?.find((turn) => turn.status === "inProgress");
         if (prevTurnId && active?.id !== prevTurnId) {
           const prevTurn = joined.thread.turns?.find((turn) => turn.id === prevTurnId);
@@ -2497,6 +2632,7 @@ export class CodexDriver implements AgentDriver {
     for (const threadId of [...this.attached]) {
       // (What is joined in Codex's background server is still there.)
       if (this.inShared.has(threadId)) continue;
+      this.endWithServer(threadId);
       this.loseTasks(threadId);
       // The server that ran the turn is gone, so the turn is too; left open, the session would stay "running" with nothing behind it.
       const turnId = this.stateOf(threadId).activeTurnId;
@@ -2517,6 +2653,35 @@ export class CodexDriver implements AgentDriver {
     this.kept.clear();
     this.current = { installed: true, version: this.current.version, problem: "Codex app-server 正在重启" };
     this.scheduleRestart();
+  }
+
+  /**
+   * This host's app-server is gone, and with it every turn it ran: a tool call of such a turn, the
+   * thread's or a sub-agent's, can't be running or report its end any more, so it ends failed, and
+   * each sub-agent's turn ends with it. A command already running as a background terminal is a
+   * process of its own that may outlive the server: its card stays as it was, its task goes
+   * unknown (`loseTasks`). Once, here: the thread's state goes with the server, and joined again
+   * the thread is read as it is then (an item reported running only if the new server says so).
+   */
+  private endWithServer(threadId: string): void {
+    const detached = new Set((this.host?.tasks(this.id, threadId) ?? []).filter((task) => task.state === "running").map((task) => task.toolCallId ?? task.id));
+    for (const [childId, parent] of [...this.children]) {
+      const child = parent.threadId === threadId ? this.threads.get(childId) : undefined;
+      if (!child) continue;
+      for (const [itemId] of child.openTools ?? []) {
+        this.host?.update(this.id, threadId, nestUnder({ sessionUpdate: "tool_call_update", toolCallId: itemId, status: "failed" }, parent.toolCallId)!);
+      }
+      child.openTools = undefined;
+      const turnId = child.activeTurnId;
+      child.activeTurnId = undefined;
+      if (!turnId) continue;
+      const ended = { sessionUpdate: "ls_turn" as const, state: "ended" as const, turnId, stopReason: "error" as const };
+      this.host?.update(this.id, threadId, nestUnder(ended, parent.toolCallId)!);
+      this.subagentTurn(childId, parent, ended);
+    }
+    for (const [itemId] of this.threads.get(threadId)?.openTools ?? []) {
+      if (!detached.has(itemId)) this.host?.update(this.id, threadId, { sessionUpdate: "tool_call_update", toolCallId: itemId, status: "failed" });
+    }
   }
 
   private scheduleRestart(): void {
@@ -2600,8 +2765,9 @@ export class CodexDriver implements AgentDriver {
         }
         const collab = ts.collaborationMode && typeof ts.collaborationMode === "object" ? (ts.collaborationMode as { mode?: unknown }) : undefined;
         if (collab?.mode === "plan" || collab?.mode === "default") {
-          const plan = collab.mode === "plan";
-          if (overrides.plan !== plan) { overrides.plan = plan; changed = true; }
+          // The thread's own mode now: whoever set it, a choice made before is spent.
+          next.plan = collab.mode === "plan";
+          if (overrides.plan !== undefined) { delete overrides.plan; changed = true; }
         }
         if (changed) this.setOverrides(event.threadId, overrides);
         if (this.attached.has(event.threadId) || this.observed.has(event.threadId)) void this.announceConfig(event.threadId);
@@ -2691,7 +2857,7 @@ export class CodexDriver implements AgentDriver {
       held.push({ method, params, from });
       return;
     }
-    this.noteSpawns(params);
+    const placed = this.noteSpawns(params);
     if (method === "item/completed" && typeof threadId === "string") {
       const item = (params as { item?: { id?: string; exitCode?: number | null; status?: string } }).item;
       const task = this.host?.tasks(this.id, threadId).find((task) => task.id === item?.id);
@@ -2719,6 +2885,13 @@ export class CodexDriver implements AgentDriver {
           this.approvals.delete(update.requestId);
           pending.abandon();
         }
+        // A sub-agent's request was asked in its parent session (see the server-request handler), so
+        // its answer elsewhere clears the card there; nested, the hub would never see it resolved.
+        const asker = this.children.get(mapped.threadId)?.threadId;
+        if (asker) {
+          if (this.attached.has(asker)) this.host?.update(this.id, asker, update);
+          continue;
+        }
       }
       update = this.rememberSpawn(mapped.threadId, update);
       const parent = this.children.get(mapped.threadId);
@@ -2727,10 +2900,23 @@ export class CodexDriver implements AgentDriver {
         if (nested && this.attached.has(parent.threadId)) {
           this.host?.update(this.id, parent.threadId, nested, mapped.itemId && `sub:${parent.toolCallId}:${mapped.itemId}`);
         }
-        if (update.sessionUpdate === "ls_turn") this.subagentTurn(mapped.threadId, parent, update);
+        if (update.sessionUpdate === "ls_turn") {
+          this.subagentTurn(mapped.threadId, parent, update);
+          // Its parent may have been kept for it (see `release`).
+          if (update.state === "ended") this.considerRelease(parent.threadId);
+        }
         continue;
       }
+      if (update.sessionUpdate === "ls_turn" && !this.attached.has(mapped.threadId)) {
+        // Perhaps a sub-agent whose spawn call hasn't named it yet (see `placeEarlyTurns`).
+        this.earlyTurns.delete(mapped.threadId);
+        this.earlyTurns.set(mapped.threadId, update);
+        if (this.earlyTurns.size > 100) this.earlyTurns.delete(this.earlyTurns.keys().next().value!);
+      }
       if (!this.attached.has(mapped.threadId)) continue;
+      if (update.sessionUpdate === "ls_turn" && update.turnId && this.planTurns.delete(update.turnId) && update.state === "started") {
+        update = { ...update, mode: "plan" };
+      }
       this.host?.update(this.id, mapped.threadId, update, mapped.itemId);
       // A message that waited in Codex's queue has started.
       if (update.sessionUpdate === "user_message_chunk" && this.waiting.has(mapped.threadId)) void this.syncWaiting(mapped.threadId);
@@ -2743,6 +2929,7 @@ export class CodexDriver implements AgentDriver {
         this.maybeApplyPendingInstall();
       }
     }
+    this.placeEarlyTurns(placed);
   }
 
   private trackThreadTool(threadId: string, toolCallId: string): void {
@@ -2786,13 +2973,14 @@ export class CodexDriver implements AgentDriver {
   }
 
   /** A sub-agent said to be running when this host last saw it: what its thread says now. */
-  private settleSubagent(threadId: string, callId: string, child: CodexThread, detail: Extract<ToolDetail, { type: "subagent" }> | undefined): void {
+  private settleSubagent(threadId: string, callId: string, child: CodexThread, detail: Extract<ToolDetail, { type: "subagent" }> | undefined, joined = false): void {
     const memory = this.host?.state(this.id, threadId);
     const childId = memory?.get(`subagent:${callId}`);
-    if (!childId || childId !== child.id || turnUnderWay(child.turns?.at(-1))) return;
+    if (!childId || childId !== child.id || turnUnderWay(child.turns?.at(-1), joined)) return;
     memory!.set(`subagent:${callId}`, "");
     const last = child.turns?.at(-1);
-    const state = last?.status === "interrupted" ? "stopped" as const : last?.status === "failed" ? "failed" as const : "completed" as const;
+    // Cut off with its process (no end recorded), it failed: no one stopped it.
+    const state = turnCutOff(last) || last?.status === "failed" ? "failed" as const : last?.status === "interrupted" ? "stopped" as const : "completed" as const;
     const next = { type: "subagent" as const, action: "spawn" as const, ...detail, nativeSessionId: childId, canCancel: false, state };
     this.trackThreadTool(threadId, callId);
     this.spawnDetails.set(callId, next);
@@ -2813,15 +3001,35 @@ export class CodexDriver implements AgentDriver {
     await this.rpcFor(nativeId, "turn/interrupt", { threadId: childId, turnId });
   }
 
-  /** Remembers which spawnAgent call each new sub-agent thread belongs to. */
-  private noteSpawns(params: unknown): void {
+  /** Remembers which spawnAgent call each new sub-agent thread belongs to. Returns the threads newly placed. */
+  private noteSpawns(params: unknown): string[] {
     const record = params as { threadId?: unknown; item?: unknown } | undefined;
     const threadId = typeof record?.threadId === "string" ? record.threadId : undefined;
     const callId = (record?.item as { id?: unknown } | undefined)?.id;
-    if (!threadId || typeof callId !== "string") return;
+    if (!threadId || typeof callId !== "string") return [];
     // A sub-agent's own sub-agents nest under the same top-level session.
     const root = this.children.get(threadId)?.threadId ?? threadId;
-    for (const child of spawnedThreads(record?.item)) this.children.set(child, { threadId: root, toolCallId: callId });
+    const placed: string[] = [];
+    for (const child of spawnedThreads(record?.item)) {
+      if (!this.children.has(child)) placed.push(child);
+      this.children.set(child, { ...this.children.get(child), threadId: root, toolCallId: callId });
+    }
+    return placed;
+  }
+
+  /**
+   * A sub-agent's turn that started (or ended) before the spawn call said which thread it made:
+   * then it had no card to go on. Said now that the call names it, so the card's state follows.
+   */
+  private placeEarlyTurns(children: string[]): void {
+    for (const childId of children) {
+      const early = this.earlyTurns.get(childId);
+      const parent = this.children.get(childId);
+      this.earlyTurns.delete(childId);
+      if (!early || !parent || !this.attached.has(parent.threadId)) continue;
+      this.host?.update(this.id, parent.threadId, nestUnder(early, parent.toolCallId)!);
+      this.subagentTurn(childId, parent, early);
+    }
   }
 
   private onServerRequest(method: string, params: unknown, id: RpcId, from: Home): unknown {

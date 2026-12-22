@@ -78,8 +78,9 @@ describe("Windows JPEG viewer", () => {
     expect(page).toContain('data-platform="win32"'); expect(page).toContain('data-mod="cmd">Win');
     const source = page.slice(page.indexOf("const QUICK ="), page.indexOf("const F_KEYS ="));
     const shortcuts = (windows: boolean) => (new Function("windowsHost", `${source}; return QUICK;`)(windows) as [string, string[][]][]).flatMap(([, keys]) => keys);
-    expect(shortcuts(true)).toContainEqual(["复制", "c", "ctrl"]);
-    expect(shortcuts(true)).toContainEqual(["切换应用", "tab", "alt", "again"]);
-    expect(shortcuts(false)).toContainEqual(["复制", "c", "cmd"]);
+    // Names are LANGS keys, drawn in the page's language.
+    expect(shortcuts(true)).toContainEqual(["qCopy", "c", "ctrl"]);
+    expect(shortcuts(true)).toContainEqual(["qSwitchApp", "tab", "alt", "again"]);
+    expect(shortcuts(false)).toContainEqual(["qCopy", "c", "cmd"]);
   });
 });

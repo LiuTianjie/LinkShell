@@ -4,8 +4,8 @@ import { hostname } from "node:os";
 import {
   buildLiveActivitySnapshot, classifySessionPhase, liveActivityActions, liveActivityContent, liveActivityDetailLink,
   liveActivityNoticeSchema, liveActivityPushToStartSchema, liveActivitySessionTask, liveActivitySubscriptionSchema,
-  liveActivityTerminalTask, needsAttention, phasePriority, RpcError, terminalState, wakeupNoticeSchema,
-  type LiveActivityNotice, type LiveActivityPushToStart, type LiveActivitySubscription, type LiveActivityTask,
+  liveActivityStartText, liveActivityTerminalTask, needsAttention, phasePriority, pickText, RpcError, terminalState,
+  wakeupNoticeSchema, WIRE_TEXT, type LiveActivityNotice, type TextLocale, type LiveActivityPushToStart, type LiveActivitySubscription, type LiveActivityTask,
   type SessionSummary, type TerminalInfo, type WakeupEventType, type WakeupNotice,
 } from "@linkshell/wire";
 import type { SessionHub, Subscriber } from "./hub.js";
@@ -154,6 +154,14 @@ function isSupersededRegistration(existing: Registration, incoming: LiveActivity
 }
 
 /** Its subscriptions outlive a phone socket; only a device-scoped delivery grant leaves that socket. */
+/**
+ * The push service titles a lock-screen alert in the device's language. Chinese is its default,
+ * so it is left out then: the request stays exactly what push services before this field accept.
+ */
+function alertLocale(locale: TextLocale | undefined): { locale?: "en" | "ja" } {
+  return locale === "en" || locale === "ja" ? { locale } : {};
+}
+
 export class LiveActivityRelay {
   private readonly registrations = new Map<string, Registration>();
   private readonly pushToStart = new Map<string, PushToStartRegistration>();
@@ -560,8 +568,8 @@ export class LiveActivityRelay {
       computerName: this.resolveComputerName(),
       computerKey: old.computerKey,
       phase: "completed",
-      title: "任务已更新",
-      subtitle: "已在最新实时活动中继续显示",
+      title: pickText(old.locale, WIRE_TEXT.supersededTitle),
+      subtitle: pickText(old.locale, WIRE_TEXT.supersededSubtitle),
       deepLink: `linkshell:///activity?computer=${encodeURIComponent(old.computerKey)}`,
     });
     try {
@@ -635,6 +643,11 @@ export class LiveActivityRelay {
   }
 
   private request() { return this.options.request ?? fetch; }
+  private startText(phase: LiveActivityTask["phase"], locale: TextLocale | undefined): { title?: string; subtitle?: string } {
+    if (!locale || locale === "zh") return {};
+    const text = liveActivityStartText(phase);
+    return { title: pickText(locale, text.title), subtitle: pickText(locale, text.subtitle) };
+  }
   private sessionChanged(session: SessionSummary) {
     const before = this.sessions.get(session.id);
     this.sessions.set(session.id, session);
@@ -913,8 +926,9 @@ export class LiveActivityRelay {
     terminals: TerminalInfo[],
     notices: LiveActivityNotice[] | undefined,
     lastNoticeId: string | undefined,
+    locale?: TextLocale,
   ) {
-    const payload = buildLiveActivitySnapshot(computerName, sessions, terminals, true, computerKey);
+    const payload = buildLiveActivitySnapshot(computerName, sessions, terminals, true, computerKey, {}, locale);
     const activeNotices = notices?.filter((notice) => {
       if (Date.now() - notice.createdAt >= 180_000) return false;
       // Discovery may reconcile removed or stale sessions before this relay starts.
@@ -925,20 +939,32 @@ export class LiveActivityRelay {
       const terminal = terminals.find((terminal) => terminal.id === notice.task.id);
       return terminal && liveActivityTerminalTask(terminal).phase === notice.task.phase;
     });
-    const notice = activeNotices?.[0];
+    // A notice is queued once for every device in Chinese; each device gets it in its own language.
+    // Chinese devices get the queued text unchanged, as before.
+    const notice = activeNotices?.[0] && locale && locale !== "zh"
+      ? this.localizedNotice(activeNotices[0], sessions, terminals, locale)
+      : activeNotices?.[0];
     const selected = notice?.task.kind === "session" ? sessions.find((session) => session.id === notice.task.id) : undefined;
-    const buttons = selected ? liveActivityActions(selected, computerKey) : { actions: [], hasMoreActions: false };
+    const buttons = selected ? liveActivityActions(selected, computerKey, locale) : { actions: [], hasMoreActions: false };
     const event: "update" | "end" = payload.active || (activeNotices?.length ?? 0) > 1 ? "update" : "end";
     const contentState = liveActivityContent(notice ? {
       ...payload, ...notice.task, ...buttons, noticeId: notice.id,
       deepLink: liveActivityDetailLink(computerKey, notice.task.kind, notice.task.id),
       tasks: [notice.task, ...(payload.tasks ?? []).filter((task) => task.id !== notice.task.id || task.kind !== notice.task.kind)],
     } : payload.active ? { ...payload, noticeId: lastNoticeId }
-      : { ...payload, phase: "completed", title: "任务已结束", subtitle: "打开 App 查看结果", noticeId: lastNoticeId });
+      : { ...payload, phase: "completed", title: pickText(locale, WIRE_TEXT.endedTitle), subtitle: pickText(locale, WIRE_TEXT.endedSubtitle), noticeId: lastNoticeId });
     const payloadHash = createHash("sha256")
       .update(JSON.stringify({ event, contentState, hasNotice: Boolean(notice), noticeId: notice?.id ?? null }))
       .digest("hex");
     return { activeNotices, notice, event, contentState, payloadHash };
+  }
+
+  private localizedNotice(notice: LiveActivityNotice, sessions: SessionSummary[], terminals: TerminalInfo[], locale: TextLocale): LiveActivityNotice {
+    const session = notice.task.kind === "session" ? sessions.find((item) => item.id === notice.task.id) : undefined;
+    const terminal = notice.task.kind === "terminal" ? terminals.find((item) => item.id === notice.task.id) : undefined;
+    const task = session ? liveActivitySessionTask(session, true, locale) : terminal ? liveActivityTerminalTask(terminal, true, locale) : undefined;
+    if (!task || task.phase !== notice.task.phase) return notice;
+    return { ...notice, task: { ...task, title: task.title.slice(0, 160), subtitle: task.subtitle.slice(0, 360), project: task.project.slice(0, 160) } };
   }
 
   async flush() {
@@ -971,7 +997,7 @@ export class LiveActivityRelay {
       // Phase 1a: run foreground activity updates/ends BEFORE evaluating push-to-start requests so an
       // in-flight `end` (marked state="ending") can retire and immediately reconcile new attention.
       const sends = [...this.registrations.values()].filter((row) => (row.retryAfter ?? 0) <= Date.now()).map(async (row) => {
-        const built = this.buildDeliveryPayload(computerName, row.computerKey, sessions, terminals, row.notices, row.lastNoticeId);
+        const built = this.buildDeliveryPayload(computerName, row.computerKey, sessions, terminals, row.notices, row.lastNoticeId, row.locale);
         row.notices = built.activeNotices;
         const { notice, event, contentState, payloadHash } = built;
         if (event === "update" && !notice && row.lastPayloadHash === payloadHash) {
@@ -983,7 +1009,7 @@ export class LiveActivityRelay {
         try {
           const response = await this.request()(`${this.serviceUrl}/v1/activities/${row.activityId}/events`, {
             method: "POST", headers: { Authorization: `Bearer ${row.grant}`, "content-type": "application/json" },
-            body: JSON.stringify({ sequence: row.sequence, event, contentState, notice: notice ?? null }),
+            body: JSON.stringify({ sequence: row.sequence, event, contentState, notice: notice ?? null, ...alertLocale(row.locale) }),
             signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(15_000)]), redirect: "error",
           });
           if (this.registrations.get(row.activityId) !== row || this.stopped) return;
@@ -1031,7 +1057,7 @@ export class LiveActivityRelay {
           (row.retryAfter ?? 0) <= now,
         )
         .map(async ([key, row]) => {
-          const built = this.buildDeliveryPayload(computerName, row.computerKey, sessions, terminals, row.ptsNotices, row.ptsLastNoticeId);
+          const built = this.buildDeliveryPayload(computerName, row.computerKey, sessions, terminals, row.ptsNotices, row.ptsLastNoticeId, row.locale);
           row.ptsNotices = built.activeNotices;
           const { notice, event, contentState, payloadHash } = built;
           // Before the push service confirms an iOS activity token is bound, only forward
@@ -1051,6 +1077,7 @@ export class LiveActivityRelay {
                 event,
                 contentState,
                 notice: notice ?? null,
+                ...alertLocale(row.locale),
               }),
               signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(15_000)]),
               redirect: "error",
@@ -1149,7 +1176,7 @@ export class LiveActivityRelay {
             row.pendingStart = undefined;
             return;
           }
-          const startBaselineHash = this.buildDeliveryPayload(computerName, row.computerKey, sessions, terminals, undefined, undefined).payloadHash;
+          const startBaselineHash = this.buildDeliveryPayload(computerName, row.computerKey, sessions, terminals, undefined, undefined, row.locale).payloadHash;
           const wakeup: WakeupNotice = pending.wakeup ?? {
             machineId: this.options.machineId?.() || "local",
             sessionId: pending.sessionId,
@@ -1176,6 +1203,9 @@ export class LiveActivityRelay {
                 computerKey: row.computerKey,
                 computerName,
                 phase: pending.phase,
+                // The push service writes the card's first words itself, in Chinese; a device in
+                // another language gets the same words in its own. Generic phase text only, never content.
+                ...this.startText(pending.phase, row.locale),
                 wakeup,
               }),
               signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(15_000)]),
@@ -1229,6 +1259,7 @@ export class LiveActivityRelay {
                     latestTerminals,
                     undefined,
                     undefined,
+                    row.locale,
                   ).payloadHash;
                   if (latestHash !== startBaselineHash) followUpImmediate = true;
                 }

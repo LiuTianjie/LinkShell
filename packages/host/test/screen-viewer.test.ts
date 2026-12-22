@@ -1,7 +1,10 @@
 import { Script } from "node:vm";
 import { describe, expect, it } from "vitest";
 import { inputEvent } from "../src/input.js";
+import { SCREEN_LOADING_SCRIPT } from "../src/screen-loading.js";
 import { VIEWER_LOGIC, viewerPage } from "../src/screen-viewer.js";
+import { VIEWER_STYLE } from "../src/screen-viewer/css.js";
+import { VIEWER_LANGS } from "../src/screen-viewer/lang.js";
 
 type Rect = { x: number; y: number; w: number; h: number };
 
@@ -1057,6 +1060,7 @@ function viewerPresenter({ gpuAvailable = true, processorAvailable = true, failD
     const beat = () => { const due = beats; beats = []; for (const fn of due) fn(); };
     return {
       begin: () => presentTrack(track),
+      disconnect: () => { rtc = null; },
       arrive, beat, end: () => ended && ended(),
       stop: (reason) => stopPresenting(reason),
       state: () => ({ presenting: !!presenter, dropped: presenter && presenter.dropped, shown: presenter && presenter.shown,
@@ -1067,6 +1071,7 @@ function viewerPresenter({ gpuAvailable = true, processorAvailable = true, failD
     };
   `)(gpuAvailable, processorAvailable, failDraw) as {
     begin: () => Promise<boolean>;
+    disconnect: () => void;
     arrive: (w: number, h: number) => { close: () => void };
     beat: () => void;
     end: () => void;
@@ -1155,6 +1160,29 @@ describe("presenting the track's frames from the decoder", () => {
     ending.end();
     expect(ending.state().presenting).toBe(false);
     expect(ending.state().gpuHidden).toBe(true);
+  });
+
+  it("gives up a presenter whose connection or track was replaced while the GPU was being asked for", async () => {
+    // A fast reconnect: a second track arrives before the first call has its device.
+    const twice = viewerPresenter();
+    const first = twice.begin(), second = twice.begin();
+    expect(await first).toBe(false);
+    expect(await second).toBe(true);
+    expect(twice.state().presenting).toBe(true);
+
+    // The connection goes while the adapter is being found: nothing is left presenting.
+    const dropped = viewerPresenter();
+    const pending = dropped.begin();
+    dropped.disconnect();
+    expect(await pending).toBe(false);
+    expect(dropped.state().presenting).toBe(false);
+
+    // A stop (the socket's picture taking over) while the device is coming.
+    const stopped = viewerPresenter();
+    const late = stopped.begin();
+    stopped.stop();
+    expect(await late).toBe(false);
+    expect(stopped.state().presenting).toBe(false);
   });
 
   it("closes a frame still in the mailbox when it stops, and stopping twice is harmless", async () => {
@@ -1464,5 +1492,120 @@ describe("mobile remote-desktop touch gestures", () => {
     expect(page).not.toContain('hint(L().adjusting');
     expect(page).toContain("if (!session.canInput()) return;");
     expect(page).toContain("if (state.paused) clearHint();");
+  });
+});
+
+/**
+ * A label's width at a font size, estimated generously from character classes (CJK a full em; Latin by shape).
+ * Only the longest piece between break opportunities matters: labels wrap at spaces and zero-width spaces.
+ */
+function longestRun(text: string, px: number) {
+  const em = (ch: string) => /[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? 1 : /[MW]/.test(ch) ? 0.85 : /[mw]/.test(ch) ? 0.85
+    : /[ilIjtfr.,'!|:;·]/.test(ch) ? 0.3 : /[A-Z]/.test(ch) ? 0.68 : 0.56;
+  return Math.max(...text.split(/[\s\u200B]+/).map((run) => [...run].reduce((sum, ch) => sum + em(ch), 0) * px));
+}
+
+describe("the viewer's words in every language", () => {
+  const locales = ["zh", "en", "ja"] as const;
+  const CJK = /[\u3040-\u30ff\u3400-\u9fff\uff00-\uffef]/;
+
+  it("has the same keys, all filled in, in zh, en and ja", () => {
+    const keys = Object.keys(VIEWER_LANGS.zh).sort();
+    for (const locale of locales) {
+      expect(Object.keys(VIEWER_LANGS[locale]).sort()).toEqual(keys);
+      // Japanese puts the count first ("12 文字を送信"), so its prefix is empty on purpose.
+      for (const [key, value] of Object.entries(VIEWER_LANGS[locale])) if (!(locale === "ja" && key === "sentWords")) expect(value, locale + "." + key).not.toBe("");
+    }
+  });
+
+  it("draws an en or ja page with no Chinese outside the table and the language tiles", () => {
+    for (const platform of ["darwin", "win32", "linux"] as const) for (const locale of ["en", "ja"] as const) {
+      const page = viewerPage(platform, locale);
+      const markup = page.replace(/<script[\s\S]*?<\/script>/g, "").replace(/<style>[\s\S]*?<\/style>/, "")
+        // The language tiles name each language in itself.
+        .replace(/<div id="langs">[\s\S]*?<\/div>\s*<\/div>\s*<\/div>/, "");
+      const widthArias = (["w1280", "w1920", "w2560"] as const).map((key) => VIEWER_LANGS.ja.wAria.replace("{name}", VIEWER_LANGS.ja[key]).replace("{width}", key.slice(1)));
+      const ja = [...Object.values(VIEWER_LANGS.ja), ...widthArias].join("\n");
+      for (const [run] of markup.matchAll(/[^<>"]*[\u3040-\u30ff\u3400-\u9fff\uff00-\uffef][^<>"]*/g)) {
+        expect(locale, run).toBe("ja");
+        expect(ja, run).toContain(run.trim().replace(/&amp;/g, "&"));
+      }
+      let script = /<script>([\s\S]*)<\/script>/.exec(page)![1]!;
+      script = script.replace("const LANGS = " + JSON.stringify(VIEWER_LANGS) + ";", "").replace(/const SCREEN_LOADING_SOURCE = \{[^\n]*\};/, "");
+      const left = script.split("\n").filter((line) => !/^\s*\/\//.test(line) && CJK.test(line));
+      // What remains is the host's own wire words, matched not shown (SCREEN_TAKEN / SCREEN_IDLE), and the
+      // session's last-resort message when the page passed it no words.
+      expect(left.map((line) => line.trim().slice(0, 120))).toEqual([
+        expect.stringContaining("const SCREEN_TAKEN"),
+        expect.stringContaining("effects.configFailed?.() ||"),
+      ]);
+    }
+  });
+
+  it("agrees with itself: the composer's paste button reads the same before and after a language round trip", () => {
+    expect(viewerPage()).toContain('<div class="soft" id="pasteclip" role="button">' + VIEWER_LANGS.zh.pasteClip + "</div>");
+    expect(viewerPage("darwin", "en")).toContain('id="pasteclip" role="button">Paste Clipboard</div>');
+  });
+
+  it("fits every resolution, aspect, pacing, clipboard, privacy and microphone label in its tile without breaking a word", () => {
+    // #connection is 232px: 6px padding, 6px a side for its sections, two tiles 6px apart, 3px inside each.
+    const room = (232 - 12 - 12 - 6) / 2 - 6;
+    for (const locale of locales) {
+      const copy = VIEWER_LANGS[locale];
+      for (const key of ["w1280", "w1920", "w2560", "wNative", "matchOn", "matchOff", "pImmediate", "pSmooth", "pasteComputer", "copyComputer", "curtain", "lockDisconnect", "micAutoSwitch", "micInstallTitle"] as const)
+        expect(longestRun(copy[key], 13), locale + "." + key).toBeLessThanOrEqual(room);
+      for (const key of ["wNativeSub", "matchOnSub", "matchOffSub", "pImmediateSub", "pSmoothSub", "pasteComputerSub", "copyComputerSub", "curtainSub", "lockDisconnectSub", "micAutoSwitchSub", "micNotInstalledSub"] as const)
+        expect(longestRun(copy[key], 11), locale + "." + key).toBeLessThanOrEqual(room);
+      // The mode menu laid out in a row gives each title about 105px.
+      for (const key of ["viewTitle", "trackpadTitle", "touchTitle"] as const) expect(longestRun(copy[key], 15), locale + "." + key).toBeLessThanOrEqual(105);
+    }
+  });
+
+  it("fits every built-in shortcut name in a tile at every sheet width", () => {
+    const grid = new Function(`${VIEWER_LOGIC}; return shortcutGrid;`)() as (width: number, columns: number) => { columns: number; small: boolean };
+    const page = viewerPage();
+    const names = [...new Set([...page.slice(page.indexOf("const QUICK ="), page.indexOf("const F_KEYS =")).matchAll(/\["(q[A-Z]\w+)", "/g)].map((match) => match[1]!))];
+    expect(names.length).toBeGreaterThan(25);
+    // Portrait phones and tablets (4 columns, side margins of 8), and the side sheet of a phone lying down (3 columns).
+    const widths = [...Array.from({ length: 1100 }, (_, n) => [320 + n - 16, 4]), ...Array.from({ length: 900 }, (_, n) => [Math.min(320, Math.round((560 + n) * 0.42)), 3])];
+    for (const [width, columns] of widths) {
+      const fit = grid(width!, columns!);
+      const room = (width! - 20 - (fit.columns - 1) * 6) / fit.columns - 6;
+      for (const locale of locales) for (const name of [...names, "qReturn"])
+        expect(longestRun(VIEWER_LANGS[locale][name as keyof typeof VIEWER_LANGS.zh], fit.small ? 12 : 13), locale + "." + name + " at " + width).toBeLessThanOrEqual(room);
+    }
+    // The cases from the audit: 320 portrait goes to three columns, 568×320's side sheet to the smaller type.
+    expect(grid(304, 4)).toEqual({ columns: 3, small: false });
+    expect(grid(374, 4)).toEqual({ columns: 4, small: false });
+    expect(grid(239, 3).small).toBe(true);
+  });
+
+  it("lays the resolution tiles out two a row and keeps the toast above the panels", () => {
+    expect(VIEWER_STYLE).toMatch(/#widths \.tiles, #pacing \.tiles, \.tiles\.two \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); \}/);
+    const z = (selector: string) => Number(new RegExp(selector + " \\{[^}]*z-index: (\\d+)").exec(VIEWER_STYLE)![1]);
+    expect(z("#toast")).toBeGreaterThan(z("#menu, #connection"));
+    expect(VIEWER_STYLE).not.toMatch(/\.tile b \{[^}]*overflow-wrap: anywhere/);
+  });
+
+  it("puts the loading card into the page's language, and again when it changes", () => {
+    const elements = new Map<string, { textContent: string; className: string; classList: { toggle(): void; remove(): void } }>();
+    const node = (id: string) => {
+      if (!elements.has(id)) elements.set(id, { textContent: "", className: "", classList: { toggle() {}, remove() {} } });
+      return elements.get(id)!;
+    };
+    let lang: "zh" | "en" | "ja" = "en";
+    const root = { dataset: {}, classList: { toggle() {} }, querySelector: node };
+    Object.assign(node("#screen-loading-retry"), { addEventListener() {} });
+    const create = new Function(`${SCREEN_LOADING_SCRIPT}; return createScreenLoading;`)();
+    const loading = create(root, () => {}, () => {}, () => VIEWER_LANGS[lang]) as { set(phase: string, message?: string): void; relabel(): void };
+    expect(node("#screen-loading-title").textContent).toBe(VIEWER_LANGS.en.loadConnecting);
+    expect(node("#screen-step-desktop").textContent).toBe(VIEWER_LANGS.en.stepDesktop);
+    loading.set("error", "Screen Recording is off");
+    lang = "ja";
+    loading.relabel();
+    expect(node("#screen-loading-title").textContent).toBe(VIEWER_LANGS.ja.loadError);
+    expect(node("#screen-loading-retry").textContent).toBe(VIEWER_LANGS.ja.retry);
+    // A message passed in is shown as it was given.
+    expect(node("#screen-loading-detail").textContent).toBe("Screen Recording is off");
   });
 });

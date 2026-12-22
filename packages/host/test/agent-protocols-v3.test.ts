@@ -866,9 +866,12 @@ describe("B. Codex app-server protocol fixes", () => {
       effort: "high",
       approvalPolicy: "never",
       sandbox: { type: "dangerFullAccess" },
+      // The thread's own mode, as Codex says it: not a device's choice still to be sent.
+      plan: true,
     });
-    expect(internal.overrides.get("t1")).toEqual({ plan: true });
-    expect(updates.some((u) => u.nativeId === "t1" && u.update.sessionUpdate === "ls_config")).toBe(true);
+    expect(internal.overrides.get("t1")).toEqual({});
+    const config = updates.find((u) => u.nativeId === "t1" && u.update.sessionUpdate === "ls_config")?.update as { options?: { id: string; current: string }[] } | undefined;
+    expect(config?.options?.find((option) => option.id === "plan")?.current).toBe("on");
   });
 
   it("CodexDriver logs warning/deprecationNotice/configWarning instead of persisting them into timelines, and hydrates paginated threads with legacy fallback", async () => {

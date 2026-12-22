@@ -22,15 +22,46 @@ export interface CodexSettings {
   effort?: string | null;
   approvalPolicy?: unknown;
   sandbox?: SandboxPolicy;
+  /** The thread's own collaboration mode is plan mode, as Codex last said. */
+  plan?: boolean;
 }
 
-/** What the thread should switch to on its next turn. */
+/**
+ * What a device chose for the thread's next turn, until a turn starts: one started here applies
+ * it (and it is the thread's own setting from then on), one started elsewhere ran with that
+ * client's settings, which are then the thread's. Either way the choice is spent.
+ */
 export interface CodexOverrides {
   model?: string;
   effort?: string;
   permissions?: string;
   /** Codex's plan mode: it discusses and plans (and asks questions) instead of making changes. */
   plan?: boolean;
+  /** When it was chosen (ms). Absent in what older hosts kept, which re-sent their choice with every turn. */
+  chosenAt?: number;
+}
+
+/**
+ * The choice, unless a turn started after it was made (`startedAt`, Codex's seconds): then that
+ * turn's settings are the thread's. A choice an older host kept has no time: it was sent with
+ * every turn that host started, so a thread with turns has it, or something chosen since.
+ */
+export function pendingOverrides(overrides: CodexOverrides, startedAt: number | null | undefined): CodexOverrides {
+  if (typeof startedAt !== "number" || !Number.isFinite(startedAt)) return overrides;
+  const started = startedAt < 1e12 ? startedAt * 1000 : startedAt;
+  return started > (overrides.chosenAt ?? 0) ? {} : overrides;
+}
+
+/** The thread's settings once a turn started with `overrides` (Codex keeps a turn's settings for the turns after it). */
+export function applyOverrides(settings: CodexSettings, overrides: CodexOverrides): CodexSettings {
+  const preset = PERMISSION_PRESETS.find((p) => p.id === overrides.permissions);
+  return {
+    ...settings,
+    ...(overrides.model ? { model: overrides.model } : {}),
+    ...(overrides.effort ? { effort: overrides.effort } : {}),
+    ...(preset ? { approvalPolicy: preset.approvalPolicy, sandbox: preset.sandboxPolicy } : {}),
+    ...(overrides.plan !== undefined ? { plan: overrides.plan } : {}),
+  };
 }
 
 /** The Codex TUI's `/approvals` presets. */
@@ -85,11 +116,13 @@ export function settingsFrom(response: Record<string, unknown>): CodexSettings {
       : typeof thread?.model === "string"
         ? thread.model
         : undefined;
+  const mode = (response.collaborationMode as { mode?: unknown } | null | undefined)?.mode;
   return {
     model,
     effort: typeof response.reasoningEffort === "string" ? response.reasoningEffort : null,
     approvalPolicy: response.approvalPolicy,
     sandbox: response.sandbox && typeof response.sandbox === "object" ? (response.sandbox as SandboxPolicy) : undefined,
+    ...(mode === "plan" || mode === "default" ? { plan: mode === "plan" } : {}),
   };
 }
 
@@ -122,7 +155,8 @@ export function effective(settings: CodexSettings, overrides: CodexOverrides, mo
   let effort = overrides.effort ?? settings.effort ?? info?.defaultReasoningEffort;
   if (effort && supported.length > 0 && !supported.includes(effort)) effort = info?.defaultReasoningEffort;
   const permissions = overrides.permissions ?? presetOf(settings);
-  return { model, info, effort, permissions };
+  const plan = overrides.plan ?? settings.plan ?? false;
+  return { model, info, effort, permissions, plan };
 }
 
 /** The models to choose from while `current` is in use: hidden ones only when it is one, and `current` even if Codex doesn't list it. */
@@ -159,7 +193,7 @@ export function settingsFromConfig(config: Record<string, unknown>): CodexSettin
 }
 
 export function configOptions(settings: CodexSettings, overrides: CodexOverrides, models: CodexModel[]): SessionConfigOption[] {
-  const { model, info, effort, permissions } = effective(settings, overrides, models);
+  const { model, info, effort, permissions, plan } = effective(settings, overrides, models);
   const options: SessionConfigOption[] = [];
   const values = modelValues(models, model);
   if (model) {
@@ -192,7 +226,7 @@ export function configOptions(settings: CodexSettings, overrides: CodexOverrides
       id: "plan",
       name: "Plan mode",
       category: "other",
-      current: overrides.plan ? "on" : "off",
+      current: plan ? "on" : "off",
       values: [
         { value: "off", name: "Off" },
         { value: "on", name: "On", description: "Discuss and plan first; no changes until the plan is agreed" },
