@@ -235,8 +235,14 @@ export interface AgentDriver {
   listSessions(limit: number): Promise<DiscoveredSession[]>;
   /** Native archives, including sessions that disappeared from recent discovery. Never implies deletion. */
   archivedSessions?(): Promise<string[]>;
-  /** Whether a previously discovered session still exists in the agent's native storage on disk. */
+  /** Whether a previously discovered session still exists in the agent's native storage on disk. False hides it, as "missing" below does. */
   sessionExists?(nativeId: string, cwd: string): boolean;
+  /**
+   * Whether a session LinkShell dropped is one an earlier host dropped by
+   * misreading the agent's storage, rather than one the user deleted. Asked
+   * only for removals made before this host first ran.
+   */
+  removalMistaken?(nativeId: string, cwd: string): boolean;
   /** Missing native history can be hidden reversibly; an unreadable store is not proof of deletion. */
   nativeSessionAvailability?(nativeId: string, cwd: string): "available" | "missing" | "unknown";
   /**

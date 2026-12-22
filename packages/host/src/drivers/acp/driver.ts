@@ -294,6 +294,10 @@ export class AcpDriver implements AgentDriver {
   private readonly installCheckIntervalMs = 30_000;
   /** Grok sessions opted into client-side always-approve (YOLO) mode; mirrored to durable session state. */
   private readonly grokYoloSessions = new Set<string>();
+  /** What the agent's last session/list named, and whether it has answered one at all. */
+  private listedNative = new Set<string>();
+  private listAnswered = false;
+  private grokStorageUnrecognised = false;
   /** True when Grok's ACP server natively reports its own no-ask mode in modes/configOptions. */
   private grokNativeNoAskMode = false;
 
@@ -670,23 +674,57 @@ export class AcpDriver implements AgentDriver {
     }), ...(settings.additionalDirectories.length ? { additionalDirectories: settings.additionalDirectories } : {}), ...this.sessionMeta() };
   }
 
+  /**
+   * Grok has no ACP method to delete a session, so one deleted in Grok is
+   * noticed by its files being gone. Grok's own list outranks that reading:
+   * a session it lists exists, and when it lists one that isn't where we look,
+   * its storage has moved again and the files say nothing until we know where.
+   */
   sessionExists(nativeId: string, cwd: string): boolean {
     if (this.sessions.has(nativeId)) return true;
-    if (this.id === "grok" && this.spec.command === "grok") {
-      const home = this.env.HOME || homedir();
-      const sessionsRoot = join(home, ".grok", "sessions");
-      if (!existsSync(sessionsRoot)) return true;
-      if (cwd && existsSync(join(sessionsRoot, encodeURIComponent(cwd), nativeId))) return true;
-      try {
-        for (const dir of readdirSync(sessionsRoot)) {
-          if (existsSync(join(sessionsRoot, dir, nativeId))) return true;
-        }
-      } catch {
-        return true;
-      }
-      return false;
+    if (!this.readsGrokStorage) return true;
+    if (!this.listAnswered || this.listedNative.has(nativeId) || this.grokStorageUnrecognised) return true;
+    return this.grokSessionOnDisk(nativeId, cwd) !== false;
+  }
+
+  /**
+   * Hosts up to 0.4.154 knew only Grok 1.x's layout and dropped every 2.x
+   * session after a restart, as if the user had deleted it.
+   */
+  removalMistaken(nativeId: string, cwd: string): boolean {
+    if (!this.readsGrokStorage) return false;
+    const home = this.grokHome();
+    return existsSync(join(home, "agent-host", "sessions", nativeId)) && this.grokGroupedSession(home, nativeId, cwd) === false;
+  }
+
+  private get readsGrokStorage(): boolean {
+    return this.id === "grok" && this.spec.command === "grok";
+  }
+
+  private grokHome(): string {
+    return this.env.GROK_HOME || join(this.env.HOME || homedir(), ".grok");
+  }
+
+  /** Grok 1.x: `sessions/<encoded cwd>/<id>`. Undefined when there is nothing to read. */
+  private grokGroupedSession(home: string, nativeId: string, cwd: string): boolean | undefined {
+    const root = join(home, "sessions");
+    if (cwd && existsSync(join(root, encodeURIComponent(cwd), nativeId))) return true;
+    try {
+      // A long working directory is stored under a slug and a hash, so the name can't be computed.
+      return readdirSync(root).some((dir) => existsSync(join(root, dir, nativeId)));
+    } catch {
+      return undefined;
     }
-    return true;
+  }
+
+  /** In either layout: Grok 2.x keeps `agent-host/sessions/<id>`, not grouped by working directory. */
+  private grokSessionOnDisk(nativeId: string, cwd: string): boolean | undefined {
+    const home = this.grokHome();
+    const flat = join(home, "agent-host", "sessions");
+    if (existsSync(join(flat, nativeId))) return true;
+    const grouped = this.grokGroupedSession(home, nativeId, cwd);
+    if (grouped !== undefined) return grouped;
+    return existsSync(flat) ? false : undefined;
   }
 
   async listSessions(limit: number): Promise<DiscoveredSession[]> {
@@ -701,6 +739,16 @@ export class AcpDriver implements AgentDriver {
   protected async listed(limit: number, cwd?: string, wanted: (sessionId: string) => boolean = () => true): Promise<DiscoveredSession[]> {
     if (!this.canList) return [];
     const found: DiscoveredSession[] = [];
+    // A pass over every directory replaces what the agent listed; one directory's pass only adds to it.
+    const seen = cwd ? this.listedNative : new Set<string>();
+    let unrecognised = false;
+    const finish = () => {
+      this.listedNative = seen;
+      if (unrecognised && !this.grokStorageUnrecognised) this.host?.log(`[${this.id}] lists sessions that are not in its known session folders: its storage is not read until they are found again`);
+      this.grokStorageUnrecognised = cwd ? this.grokStorageUnrecognised || unrecognised : unrecognised;
+      this.listAnswered = true;
+      return found;
+    };
     let cursor: string | undefined;
     do {
       const page = await this.rpc<{ sessions?: { sessionId: string; cwd: string; title?: string | null; updatedAt?: string | null; additionalDirectories?: string[] }[]; nextCursor?: string | null }>(
@@ -708,6 +756,8 @@ export class AcpDriver implements AgentDriver {
         { ...(cwd ? { cwd } : {}), ...(cursor ? { cursor } : {}) },
       );
       for (const info of page.sessions ?? []) {
+        seen.add(info.sessionId); this.listedNative.add(info.sessionId);
+        if (this.readsGrokStorage && this.grokSessionOnDisk(info.sessionId, info.cwd) === false) unrecognised = true;
         if (!wanted(info.sessionId) || !this.sessionExists(info.sessionId, info.cwd)) continue;
         if (Array.isArray(info.additionalDirectories) && info.additionalDirectories.every((path) => typeof path === "string" && isAbsolute(path))) this.discoveredDirectories.set(info.sessionId, info.additionalDirectories);
         const parsedUpdatedAt = info.updatedAt ? Date.parse(info.updatedAt) : Number.NaN;
@@ -716,11 +766,11 @@ export class AcpDriver implements AgentDriver {
           nativeId: info.sessionId, cwd: info.cwd, title: info.title ?? undefined, createdAt: updatedAt, updatedAt,
           state: await this.discoveredState(info.sessionId, info.cwd),
         });
-        if (found.length >= limit) return found;
+        if (found.length >= limit) return finish();
       }
       cursor = page.nextCursor ?? undefined;
     } while (cursor);
-    return found;
+    return finish();
   }
 
   /** ACP v1 does not include live state in session/list; only this connection's turns are known. */

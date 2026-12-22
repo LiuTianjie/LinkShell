@@ -29,6 +29,7 @@ class FakeDriver implements AgentDriver {
   sessions: DiscoveredSession[] = [{ nativeId: "s1", cwd: "/w/app", createdAt: 1, updatedAt: 1 }];
   archives: string[] = [];
   nativeSessionAvailability?: AgentDriver["nativeSessionAvailability"];
+  sessionExists?: AgentDriver["sessionExists"];
   listModels?: AgentDriver["listModels"];
   setConfig?: AgentDriver["setConfig"];
   answerQuestion?: AgentDriver["answerQuestion"];
@@ -253,6 +254,25 @@ describe("SessionHub", () => {
     const afterRestoration: string[] = [];
     hub.onRemoved((id) => afterRestoration.push(id));
     expect(afterRestoration).toEqual([]);
+  });
+
+  it("hides, and never deletes, a session whose driver no longer finds it in the agent's files", async () => {
+    store.appendEvent("fake:s1", chunk("cached", "cached reply"), 1);
+    let exists = false;
+    driver.sessionExists = () => exists;
+    driver.sessions = [];
+    await hub.refreshDiscovery();
+    expect(hub.listSessions({ includeArchived: true }).sessions).toEqual([]);
+    expect(store.isRemoved("fake:s1")).toBe(false);
+    expect(store.readEvents("fake:s1", 0).map((event) => event.update)).toContainEqual(chunk("cached", "cached reply"));
+
+    // The agent moved its files and a later driver finds them again.
+    exists = true;
+    await hub.refreshDiscovery();
+    expect(hub.listSessions({}).sessions.map((session) => session.id)).toEqual(["fake:s1"]);
+    const restored = collector();
+    await hub.subscribe("fake:s1", 0, restored.subscriber);
+    expect(restored.events.map((event) => event.update)).toContainEqual(chunk("cached", "cached reply"));
   });
 
   it("hides a session that disappears while opening without logging an execution failure", async () => {

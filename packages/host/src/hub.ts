@@ -291,6 +291,7 @@ export class SessionHub {
     const warmTimeoutMs = options.warmTimeoutMs ?? envTimeoutMs("LINKSHELL_DRIVER_WARM_TIMEOUT_MS", DEFAULT_DRIVER_WARM_TIMEOUT_MS);
     this.discoveryTimeoutMs = options.discoveryTimeoutMs ?? envTimeoutMs("LINKSHELL_DRIVER_DISCOVERY_TIMEOUT_MS", DEFAULT_DRIVER_DISCOVERY_TIMEOUT_MS);
     for (const driver of this.drivers.values()) {
+      this.mistakenRemovalsBefore(driver);
       const work = (async () => {
         const status = await driver.start(this.driverHost);
         if (this.stopping || !status.installed) return;
@@ -365,24 +366,52 @@ export class SessionHub {
         archived: true, state: "idle", asyncQuestions: [],
       });
     }
-    if (driver.nativeSessionAvailability) {
+    if (driver.nativeSessionAvailability || driver.sessionExists) {
       for (const session of this.store.sessionsForAgent(driver.id)) this.reconcileNativeSession(driver, session);
-    } else if (driver.sessionExists) {
-      for (const session of this.store.sessionsForAgent(driver.id)) {
-        const live = this.live.get(session.id);
-        if (live?.turnActive || session.state === "running" || session.state === "waiting") continue;
-        if (!driver.sessionExists(session.nativeId, session.cwd)) {
-          this.forget(session.id);
-        }
-      }
     }
   }
 
+  /**
+   * What a driver reads from its agent's own files. Where an agent keeps them
+   * changes between its versions, so "missing" only ever hides a session: it
+   * comes back when the driver finds it again, and nothing of ours is deleted.
+   */
+  private nativeAvailability(driver: AgentDriver | undefined, nativeId: string, cwd: string): "available" | "missing" | "unknown" | undefined {
+    if (driver?.nativeSessionAvailability) return driver.nativeSessionAvailability(nativeId, cwd);
+    if (driver?.sessionExists) return driver.sessionExists(nativeId, cwd) ? "available" : "missing";
+    return undefined;
+  }
+
+  /**
+   * The time this state first ran under a host that only hides a session whose
+   * files it can't find. Removals from before it may be an earlier host's
+   * mistake; every later one is the user's.
+   */
+  private mistakenRemovalsBefore(driver: AgentDriver): number | undefined {
+    if (!driver.removalMistaken) return undefined;
+    const saved = Number(this.store.getAgentState(driver.id, "mistaken-removals-before"));
+    if (saved > 0) return saved;
+    const now = Date.now();
+    this.store.setAgentState(driver.id, "mistaken-removals-before", String(now));
+    return now;
+  }
+
+  private recoverMistakenRemoval(driver: AgentDriver | undefined, id: string, session: DiscoveredSession): boolean {
+    const before = driver && this.mistakenRemovalsBefore(driver);
+    const removedAt = this.store.removedAt(id);
+    if (!before || removedAt === undefined || removedAt >= before) return false;
+    if (!driver.removalMistaken!(session.nativeId, session.cwd)) return false;
+    this.store.restoreRemoved(id);
+    this.log(`[hub] ${id} is listed again: an earlier version dropped it when the agent's session folder moved`);
+    return true;
+  }
+
   private reconcileNativeSession(driver: AgentDriver, session: SessionSummary): void {
-    if (!driver.nativeSessionAvailability) return;
     const live = this.live.get(session.id);
     if (live?.turnActive || live?.held.length || this.persistedQueueIds.has(session.id) || this.desktops.has(session.id)) return;
-    const availability = driver.nativeSessionAvailability(session.nativeId, session.cwd);
+    if (!driver.nativeSessionAvailability && (session.state === "running" || session.state === "waiting")) return;
+    const availability = this.nativeAvailability(driver, session.nativeId, session.cwd);
+    if (availability === undefined) return;
     if (availability === "missing") this.hideMissingSession(session);
     else if (availability === "available" && this.store.isNativeMissing(session.id)) {
       this.store.setNativeMissing(session.id, false);
@@ -2143,10 +2172,10 @@ export class SessionHub {
   private recordDiscovered(agent: string, session: DiscoveredSession): void {
     // Deleted in LinkShell: an agent without native delete keeps listing it.
     const id = sessionIdFor(agent, session.nativeId);
-    if (this.store.isRemoved(id)) return;
-    const before = this.store.getSession(id);
     const driver = this.drivers.get(agent);
-    const availability = driver?.nativeSessionAvailability?.(session.nativeId, session.cwd);
+    if (this.store.isRemoved(id) && !this.recoverMistakenRemoval(driver, id, session)) return;
+    const before = this.store.getSession(id);
+    const availability = this.nativeAvailability(driver, session.nativeId, session.cwd);
     if (availability === "missing") {
       if (before) this.reconcileNativeSession(driver!, before);
       return;

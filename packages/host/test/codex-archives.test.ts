@@ -25,8 +25,14 @@ describe("Codex archives", () => {
     mkdirSync(archives);
     writeFileSync(join(archives, `rollout-2026-10-10T20-29-18-${id}.jsonl`), "not needed for archive discovery");
     writeFileSync(join(archives, "notes.jsonl"), "");
+    writeFileSync(join(archives, "notes.jsonl.zst"), "");
     mkdirSync(join(archives, "rollout-2026-10-10T20-29-18-01a1255f-1c58-7ce1-ad61-72d2ae1c131e.jsonl"));
     expect(await archivedThreadIds(dir)).toEqual([id]);
+    // Codex compresses older rollouts in place.
+    const compressed = "01a1255f-1c58-7ce1-ad61-72d2ae1c1320";
+    writeFileSync(join(archives, `rollout-2026-10-11T08-00-00-${compressed}.jsonl.zst`), "");
+    expect((await archivedThreadIds(dir)).sort()).toEqual([id, compressed].sort());
+    rmSync(join(archives, `rollout-2026-10-11T08-00-00-${compressed}.jsonl.zst`));
     const driver = new CodexDriver({ socketPath: join(dir, "codex.sock"), hostVersion: "test", env: { CODEX_HOME: dir } });
     expect(await driver.archivedSessions()).toEqual([id]);
   });

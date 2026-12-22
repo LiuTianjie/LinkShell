@@ -686,6 +686,19 @@ export class HostStore {
     return this.stmts.isRemoved.get(id) !== undefined;
   }
 
+  /** When a session was removed, if it was. */
+  removedAt(id: string): number | undefined {
+    if (this.closed) return undefined;
+    const row = this.db.prepare("SELECT ts FROM removed_sessions WHERE id = ?").get(id) as { ts: number } | undefined;
+    return row?.ts;
+  }
+
+  /** Lets a removed session be discovered again: for a removal the user never made. */
+  restoreRemoved(id: string): void {
+    if (this.closed) return;
+    this.db.prepare("DELETE FROM removed_sessions WHERE id = ?").run(id);
+  }
+
   /** Missing native history is reversible; never use the user's deletion tombstone. */
   setNativeMissing(id: string, missing: boolean): void {
     if (this.closed) return;
