@@ -352,7 +352,13 @@ export function FileContent({
         if (result.unchanged && prev) return;
         setFile(result);
       })
-      .catch((reason: unknown) => {
+      .catch(async (reason: unknown) => {
+        if (!open.current || request !== generation.current) return;
+        // An agent links to a folder of results as readily as to a file: show the folder.
+        if (errorCode(reason) === "invalid_params" && (await link.call("fs.list", { path: currentPath, files: true }, 20_000).then(() => true, () => false))) {
+          if (open.current && request === generation.current) router.replace({ pathname: "/files", params: { path: currentPath } });
+          return;
+        }
         if (!open.current || request !== generation.current) return;
         // Too big for a phone: the computer says so, with the size.
         const tooLarge = errorCode(reason) === "too_large";

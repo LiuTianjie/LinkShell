@@ -244,6 +244,59 @@ describe("normalizeMarkdownForDisplay", () => {
   });
 });
 
+describe("paths with spaces written bare", () => {
+  // What an agent writes for a file it made: the path as it is on disk, spaces and all.
+  const shown = (markdown: string) => normalizeMarkdownForDisplay(markdown);
+  /** The path the link opens: the destination CommonMark reads from `](<…>)`, as the clients resolve it. */
+  const opens = (markdown: string, base?: string) => {
+    const destination = /\]\(<([^>]*)>\)/.exec(shown(markdown))?.[1];
+    return destination === undefined ? undefined : parseFileLink(destination, base)?.path;
+  };
+
+  it("keeps a Windows path whole, with either kind of slash", () => {
+    expect(shown("- [有分 JSON（30省）](E:/dev/result/major_2026_v1/有分 30省.json)")).toBe(
+      "- [有分 JSON（30省）](<E:/dev/result/major_2026_v1/有分 30省.json>)",
+    );
+    expect(opens("[计划](E:\\dev_zijia\\My Data\\result\\plan.json)")).toBe("E:/dev_zijia/My Data/result/plan.json");
+    expect(opens("[share](\\\\nas\\Team Files\\a.md)")).toBe("//nas/Team Files/a.md");
+  });
+
+  it("keeps macOS and Linux paths whole, absolute, home-relative and relative", () => {
+    expect(opens("[notes](/Users/me/My Project/notes.md)")).toBe("/Users/me/My Project/notes.md");
+    expect(opens("[notes](~/Library/Application Support/app/log.txt)")).toBe("~/Library/Application Support/app/log.txt");
+    expect(opens("[notes](./docs/release notes.md)", "/repo")).toBe("/repo/docs/release notes.md");
+    expect(opens("[notes](docs/release notes.md)", "/repo")).toBe("/repo/docs/release notes.md");
+  });
+
+  it("takes a parenthesised part of the name for the name, not for a link title", () => {
+    expect(opens("[有分](E:/out/有分 (30省).json)")).toBe("E:/out/有分 (30省).json");
+    expect(opens("[v1](/tmp/report v1 (final))")).toBe("/tmp/report v1 (final)");
+  });
+
+  it("keeps a line number and a folder", () => {
+    expect(parseFileLink(/<([^>]*)>/.exec(shown("[a](/repo/my app/a.ts:42)"))![1]!)).toEqual({ path: "/repo/my app/a.ts", line: 42 });
+    expect(opens("[输出](E:/dev/result/major 2026/有分)")).toBe("E:/dev/result/major 2026/有分");
+  });
+
+  it("does the same for an image", () => {
+    expect(splitMarkdownImages(shown("![图](E:/out/my charts/a.png)"))).toEqual([{ kind: "image", url: "E:/out/my charts/a.png", alt: "图" }]);
+  });
+
+  it("leaves a quoted title, a web address, prose and code alone", () => {
+    for (const markdown of [
+      '[a](/repo/a.ts "the entry point")',
+      "[a](/repo/a.ts 'the entry point')",
+      "[a](https://example.com/a b)",
+      "see [1](the note above)",
+      "[fig](Fig. 2 on the left)",
+      "`[a](/repo/my app/a.ts)`",
+      "```\n[a](/repo/my app/a.ts)\n```",
+      "[a](</repo/my app/a.ts>)",
+      "[a](/repo/app/a.ts)",
+    ]) expect(shown(markdown)).toBe(markdown);
+  });
+});
+
 describe("HostImageCache", () => {
   it("deduplicates concurrent loads, caches GIF data URIs, and retries after failures", async () => {
     const cache = new HostImageCache(200);

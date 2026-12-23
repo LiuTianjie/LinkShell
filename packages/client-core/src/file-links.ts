@@ -314,6 +314,41 @@ function parseLinkDestination(source: string, openParen: number): { url: string;
   return { url: url.trim(), end: i + 1 };
 }
 
+const LOCAL_PATH_START_RE = /^(?:file:\/\/|[A-Za-z]:[\\/]|\\\\|\/|~[\\/]|\.\.?[\\/])/i;
+const WINDOWS_STYLE_PATH_RE = /^(?:file:\/\/|[A-Za-z]:\\|\\\\|\.\.?\\)/i;
+
+/**
+ * A link destination that is a path on the computer with a space in it, written bare. CommonMark
+ * ends a bare destination at the first space, so `[a](E:/out/my file.json)` is no link at all and
+ * `[a](E:/out/v1 (final))` links to `E:/out/v1` with a title. Agents write paths as they are on
+ * disk, so the whole parenthesised text is taken for the path unless what follows the space is a
+ * quoted title.
+ */
+function parseSpacedPathDestination(source: string, openParen: number): { path: string; end: number } | null {
+  let i = openParen + 1;
+  let depth = 0;
+  for (; i < source.length; i++) {
+    const ch = source[i]!;
+    if (ch === "\n" || ch === "\r" || ch === "<" || ch === ">") return null;
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      if (depth === 0) break;
+      depth--;
+    }
+  }
+  if (i >= source.length) return null;
+  const path = source.slice(openParen + 1, i).trim();
+  const space = path.search(/[ \t]/);
+  if (space < 0) return null;
+  const rest = path.slice(space).trimStart();
+  if (rest.startsWith('"') || rest.startsWith("'")) return null;
+  if (LOCAL_PATH_START_RE.test(path)) return { path, end: i + 1 };
+  // A relative path: no scheme, and it ends as a file name does, so prose in parentheses stays prose.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(path)) return null;
+  if (!/\.[A-Za-z0-9]{1,8}(?:[#:?]\S*)?$/.test(path)) return null;
+  return { path, end: i + 1 };
+}
+
 function parseMarkdownImageAt(source: string, start: number): ParsedImageToken | null {
   if (source[start] !== "!" || source[start + 1] !== "[") return null;
   let i = start + 2;
@@ -364,14 +399,17 @@ function isTableRowLine(line: string): boolean {
   return trimmed.startsWith("|") && trimmed.endsWith("|") && trimmed.length >= 2;
 }
 
+const SPACED_DESTINATION_RE = /\]\([^)\n]*[ \t][^\n]*\)/;
+
 /**
  * Normalizes Markdown text before CommonMark parsing so Windows backslash paths inside link/image
  * destinations (e.g. `D:\DEV\xian\_artifacts\attack-effects-v82.html`) never lose `\_` / `\.` to
- * CommonMark backslash-escape rules, and raw HTML `<img src="...">` tags render identically as
+ * CommonMark backslash-escape rules, paths with spaces written bare stay whole (see
+ * `parseSpacedPathDestination`), and raw HTML `<img src="...">` tags render identically as
  * Markdown images across mobile, desktop, and web without enabling unsafe raw HTML.
  */
 export function normalizeMarkdownForDisplay(markdown: string): string {
-  if (!markdown.includes("\\") && !/<img\b/i.test(markdown)) {
+  if (!markdown.includes("\\") && !/<img\b/i.test(markdown) && !SPACED_DESTINATION_RE.test(markdown)) {
     return markdown;
   }
 
@@ -400,7 +438,7 @@ export function normalizeMarkdownForDisplay(markdown: string): string {
       continue;
     }
 
-    if (!line.includes("\\") && !/<img\b/i.test(line)) {
+    if (!line.includes("\\") && !/<img\b/i.test(line) && !SPACED_DESTINATION_RE.test(line)) {
       outLines.push(line);
       continue;
     }
@@ -435,6 +473,12 @@ export function normalizeMarkdownForDisplay(markdown: string): string {
       }
 
       if (line[cursor] === "]" && line[cursor + 1] === "(") {
+        const spaced = parseSpacedPathDestination(line, cursor + 1);
+        if (spaced) {
+          out += `](<${WINDOWS_STYLE_PATH_RE.test(spaced.path) ? spaced.path.replace(/\\/g, "/") : spaced.path}>)`;
+          cursor = spaced.end;
+          continue;
+        }
         const dest = parseLinkDestination(line, cursor + 1);
         if (dest && dest.url.includes("\\") && /^(?:file:\/\/|[A-Za-z]:\\|\.\.?\\)/i.test(dest.url)) {
           const rawSegment = line.slice(cursor + 2, dest.end - 1);
