@@ -471,6 +471,53 @@ export function normalizeAcpUpdate(raw: unknown): SessionUpdate | undefined {
   }
 }
 
+const UPDATE_KINDS = new Set([
+  "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan", "available_commands_update",
+  "current_mode_update", "config_option_update", "session_info_update", "usage_update", "notice",
+  // Mapped with state of their own, in `updates.ts`.
+  "compaction_update", "compaction_summary_chunk", "plan_update", "plan_removed", "session_message", "session_message_chunk", "tool_call_content_chunk",
+]);
+const V2_UPDATE_KINDS = new Set(["user_message", "agent_message", "agent_thought", "terminal_update", "terminal_output_chunk"]);
+
+/** Whether a `session/update` of this kind has a mapping at all: one that maps to nothing may still be a kind LinkShell knows, sent with nothing to show. */
+export function mapsAcpUpdateKind(kind: unknown, version: 1 | 2): boolean {
+  return typeof kind === "string" && (UPDATE_KINDS.has(kind) || (version === 2 && V2_UPDATE_KINDS.has(kind)));
+}
+
+export interface AcpUnmappedCount {
+  /** `update`: a `session/update` kind; `notification` and `request`: a method the agent called. */
+  kind: "update" | "notification" | "request";
+  name: string;
+  count: number;
+}
+
+/**
+ * What an agent sent that LinkShell has no mapping for. An agent that starts
+ * sending something new is how an upstream change first shows: each name is
+ * said once in the log and counted every time, so it can be read later
+ * without the log filling with it.
+ */
+export class AcpUnmapped {
+  private readonly seen = new Map<string, AcpUnmappedCount>();
+
+  constructor(private readonly log: (message: string) => void) {}
+
+  note(kind: AcpUnmappedCount["kind"], name: unknown): void {
+    const label = (typeof name === "string" && name ? name : "(unnamed)").slice(0, 120);
+    const key = `${kind}\n${label}`;
+    const entry = this.seen.get(key);
+    if (entry) { entry.count += 1; return; }
+    // An agent that invents names without end must not grow this without end.
+    if (this.seen.size >= 200) return;
+    this.seen.set(key, { kind, name: label, count: 1 });
+    this.log(`${kind === "update" ? "session update" : kind} "${label}" has no mapping and is dropped (said once; counted from here on)`);
+  }
+
+  counts(): AcpUnmappedCount[] {
+    return [...this.seen.values()].map((entry) => ({ ...entry }));
+  }
+}
+
 export interface TrackedUpdate {
   update: SessionUpdate;
   /** Present on the update that completes a native item, for de-duplication. */

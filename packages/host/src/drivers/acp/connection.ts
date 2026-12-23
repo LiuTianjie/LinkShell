@@ -70,7 +70,7 @@ export interface AcpInitializeResult {
   protocolVersion?: number;
   agentCapabilities?: AcpAgentCapabilities;
   agentInfo?: { name?: string; version?: string };
-  authMethods?: { id: string; name?: string; description?: string; type?: string; args?: string[]; env?: Record<string, string> }[];
+  authMethods?: { id: string; name?: string; description?: string; type?: string; args?: string[]; env?: Record<string, string>; _meta?: Record<string, unknown> | null }[];
   _meta?: Record<string, unknown>;
 }
 export interface AcpConnectionOptions {

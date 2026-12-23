@@ -1,7 +1,8 @@
 import { probeAgent } from "../../process.js";
 import { createHash, randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { basename, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   RpcError,
@@ -34,16 +35,18 @@ import { AcpClientServices } from "./client-services.js";
 import { AcpUpdates, usageUpdate } from "./updates.js";
 import { AcpMcpBridge } from "./mcp.js";
 import { AcpEditor } from "./editor.js";
-import type { AgentDriver, AttachContext, DiscoveredSession, DriverHost, DriverStatus, ForkOptions, HistoryItem, NativeSessionAvailability, SideOutput, SideRequest } from "../types.js";
+import type { AgentDriver, AttachContext, DiscoveredSession, DriverHost, DriverStatus, ForkOptions, HistoryItem, LaunchSpec, NativeSessionAvailability, SideOutput, SideRequest } from "../types.js";
 import type { AcpAdapterContext, AcpAgentAdapter } from "./adapter.js";
-import { AcpConnection, AcpProtocolError } from "./connection.js";
+import { AcpConnection, AcpProtocolError, type AcpInitializeResult } from "./connection.js";
 import { acpBehavior } from "./behavior.js";
 import { behaviorCapabilities, type DriverBehavior } from "../behavior.js";
-import { NO_ASK_MODES } from "./modes.js";
+import { isNoAskMode, isPlanMode } from "./modes.js";
 import { elicitationQuestion, invalidQuestion, type AcpQuestionMapper, type AcpQuestionRequest } from "./questions.js";
 import { binaryFingerprint, candidateSignature, envWithLiveUserPaths } from "../binary-fingerprint.js";
 import {
   AcpItemTracker,
+  AcpUnmapped,
+  mapsAcpUpdateKind,
   mapPermissionRequest,
   normalizeAcpUpdate,
   toAcpPrompt,
@@ -52,22 +55,52 @@ import {
   toConfigOptions,
   toHistory,
   toStopReason,
+  type AcpUnmappedCount,
   type SourcedConfigOption,
 } from "./mapper.js";
+
+/** What an agent can declare and then not have: each is one method. */
+type AcpSessionCapability = "load" | "resume" | "list" | "fork" | "delete";
+type AcpAuthMethod = NonNullable<AcpInitializeResult["authMethods"]>[number];
+const METHOD_NOT_FOUND = -32601;
 
 export interface AcpLaunchCandidate {
   command: string;
   args: string[];
-  /** Detects the install; defaults to `<command> --version`. */
-  version?: { command: string; args: string[] };
+  /**
+   * Detects the install; defaults to `<command> --version`. False: no flag of
+   * it is known to print a version and exit (an ACP server may take any flag
+   * and sit waiting for input), so it is installed when it is on PATH, and its
+   * version is the one it gives at `initialize`.
+   */
+  version?: { command: string; args: string[] } | false;
+}
+
+const pathParts = (path: string): string[] => path.toLowerCase().split(/[\\/]+/).filter(Boolean);
+
+/** Whether a file path carries `name`: as a word of one of its segments (`.grok`, `grok-1.0.44-darwin`), or, for a name of several words, within a segment. */
+function pathNames(parts: string[], name: string): boolean {
+  const wanted = name.toLowerCase();
+  if (!wanted) return false;
+  return /[^a-z0-9]/.test(wanted)
+    ? parts.some((part) => part.includes(wanted))
+    : parts.some((part) => part.split(/[^a-z0-9]+/).includes(wanted));
 }
 
 export interface AcpAgentSpec extends AcpLaunchCandidate {
   id: string;
   label: string;
   tier: AgentTier;
-  /** Fallback binaries/flags tried in order when the primary command is not installed. */
+  /**
+   * Fallback binaries/flags tried in order when the primary command is not
+   * installed. One whose name doesn't say whose it is (`agent`) is used only
+   * when the file it resolves to does (see `fallbackIsOurs`).
+   */
   alternatives?: AcpLaunchCandidate[];
+  /** What this agent's own files are named after, besides its id and its command. */
+  identity?: string[];
+  /** The names that mark a file as another agent's. The registry knows them; a spec without them is checked against none. */
+  otherAgents?: string[];
   env?: Record<string, string>;
   authStatus?: (env: NodeJS.ProcessEnv) => Promise<AgentAuth>;
   /** Non-interactive ACP method that reuses the agent's own saved login. */
@@ -77,8 +110,11 @@ export interface AcpAgentSpec extends AcpLaunchCandidate {
   headerEnv?: Record<string, string>;
   settings?: AcpAgentSettings;
   /**
-   * Start the agent process with the host so its existing sessions show up
-   * (needs ACP session/list). Otherwise it starts on first use.
+   * Start the agent process with the host, so sessions made outside LinkShell
+   * show before the agent is first used here. Whether sessions are listed at
+   * all is the running agent's declared `session/list`, not this: an agent
+   * started on first use is listed from then on. This only buys the time
+   * before, at the price of one more process from the host's start.
    */
   discover?: boolean;
   /** What this agent does differently from plain ACP; the driver itself knows no agent by name. */
@@ -176,7 +212,32 @@ export class AcpDriver implements AgentDriver {
   };
 
   protected get acpBehavior(): DriverBehavior {
-    return acpBehavior(this.spec.tier, this.connection?.alive ? this.connection.initializeResult : undefined);
+    return acpBehavior(this.spec.tier, this.connection?.alive ? this.declared(this.connection) : undefined);
+  }
+
+  /**
+   * What the agent said of itself at `initialize`, less what it has since
+   * answered Method not found for: a capability it declares and doesn't have
+   * is treated, for the rest of the connection, as one it never declared.
+   */
+  protected declared(connection: AcpConnection): AcpInitializeResult {
+    const init = connection.initializeResult;
+    const gone = this.unimplemented.get(connection);
+    if (!gone?.size) return init;
+    const caps = init.agentCapabilities ?? {};
+    const session = { ...caps.sessionCapabilities };
+    for (const name of ["resume", "list", "fork", "delete"] as const) if (gone.has(name)) delete session[name];
+    return { ...init, agentCapabilities: { ...caps, loadSession: gone.has("load") ? false : caps.loadSession, sessionCapabilities: session } };
+  }
+
+  /** True when `error` is the agent not having `capability`'s method at all: noted, so it is not asked again on this connection. */
+  private notImplemented(connection: AcpConnection | undefined, capability: AcpSessionCapability, error: unknown): boolean {
+    if (!connection || !(error instanceof RpcError) || error.code !== METHOD_NOT_FOUND) return false;
+    const gone = this.unimplemented.get(connection) ?? new Set<AcpSessionCapability>();
+    if (!gone.has(capability)) this.host?.log(`[${this.id}] declares ${capability === "load" ? "loadSession" : `sessionCapabilities.${capability}`} but answers Method not found: treated as not declared until it restarts`);
+    gone.add(capability);
+    this.unimplemented.set(connection, gone);
+    return true;
   }
 
   get behavior(): DriverBehavior { return this.acpBehavior; }
@@ -230,6 +291,14 @@ export class AcpDriver implements AgentDriver {
   private upgrading?: Promise<void>;
   private readonly installCheckIntervalMs = 30_000;
   private readonly adapter?: AcpAgentAdapter;
+  private readonly unmappedTally = new AcpUnmapped((message) => { this.host?.log(`[${this.id}] ${message}`); });
+  /** What each connection's agent declared and then answered Method not found for. */
+  private readonly unimplemented = new WeakMap<AcpConnection, Set<AcpSessionCapability>>();
+
+  /** What this agent sent that has no mapping here, by name, with how often (see `AcpUnmapped`). */
+  get unmapped(): AcpUnmappedCount[] {
+    return this.unmappedTally.counts();
+  }
 
   constructor(
     protected readonly spec: AcpAgentSpec,
@@ -278,6 +347,7 @@ export class AcpDriver implements AgentDriver {
         set: (key, value) => { this.host?.state(this.id, nativeId).set(key, value); },
       }),
       approvePermissions: (nativeId, pick) => this.approvePendingPermissions(nativeId, pick),
+      reopenSession: (nativeId) => this.reopenSession(nativeId),
       log: (message) => { this.host?.log(`[${this.id}] ${message}`); },
     };
   }
@@ -296,12 +366,12 @@ export class AcpDriver implements AgentDriver {
       { command: this.spec.command, args: this.spec.args, version: this.spec.version },
       ...(this.spec.alternatives ?? []),
     ];
-    return [...new Set(candidates.map((candidate) => (candidate.version ?? candidate).command).filter(Boolean))];
+    return [...new Set(candidates.map((candidate) => (candidate.version || candidate).command).filter(Boolean))];
   }
 
   private resolvedBinaryRealPath(): string | undefined {
     const launch = this.resolvedLaunch ?? this.spec;
-    const probeCommand = (launch.version ?? launch).command;
+    const probeCommand = (launch.version || launch).command;
     return probeCommand ? binaryFingerprint(probeCommand, this.env).realPath : undefined;
   }
 
@@ -492,7 +562,12 @@ export class AcpDriver implements AgentDriver {
     const caps = this.connection.capabilities;
     return { features: {
       protocolVersion: this.connection.protocolVersion,
-      authMethods: (this.connection.initializeResult.authMethods ?? []).filter((method) => !method.type || ["terminal", "agent"].includes(method.type)).map((method) => ({ id: method.id, name: method.name ?? method.id, description: method.description ?? undefined, type: method.type === "terminal" ? "terminal" : "agent" })),
+      authMethods: (this.connection.initializeResult.authMethods ?? []).flatMap((method) => {
+        const way = this.signInWay(method);
+        // One that needs something typed in is not a choice to make from here: asking for it would only fail.
+        if (!way || way.kind === "input") return [];
+        return [{ id: method.id, name: method.name ?? method.id, description: method.description ?? undefined, type: way.kind }];
+      }),
       logout: this.connection.protocolVersion === 2 ? (this.connection.initializeResult.authMethods?.length ?? 0) > 0 : Boolean(caps.auth?.logout), providers: Boolean(caps.providers) && this.settings().experimental,
       nes: Boolean(caps.nes) && this.settings().experimental,
       additionalDirectories: Boolean(caps.sessionCapabilities?.additionalDirectories),
@@ -540,11 +615,12 @@ export class AcpDriver implements AgentDriver {
       this.signedOut = { state: "missing" }; return {};
     }
     const method = this.connection!.initializeResult.authMethods?.find((entry) => entry.id === methodId);
-    if (!method || (method.type && !["agent", "terminal"].includes(method.type))) throw RpcError.app("invalid_params", "请选择可用的登录方式");
-    if (method.type === "terminal") {
-      if (!this.host?.loginTerminal || ["http", "websocket"].includes(this.spec.transport ?? "")) throw RpcError.app("not_supported", "这个连接不支持终端登录");
-      const target = this.resolvedLaunch ?? this.spec;
-      const launch = await this.host.loginTerminal(this.id, { command: target.command, args: [...target.args, ...(method.args ?? [])], env: { ...this.spec.env, ...method.env } });
+    const way = method && this.signInWay(method);
+    if (!method || !way) throw RpcError.app("invalid_params", "请选择可用的登录方式");
+    if (way.kind === "input") throw RpcError.app("not_supported", `「${method.name ?? method.id}」要填写 API key 或网关设置：请在电脑上用 ${this.label} 自己的方式完成`);
+    if (way.kind === "terminal") {
+      if (!this.host?.loginTerminal || this.remote) throw RpcError.app("not_supported", "这个连接不支持终端登录");
+      const launch = await this.host.loginTerminal(this.id, way.launch);
       void launch.exited.then((code) => {
         if (this.stopped) return;
         this.signedOut = code === 0 ? { state: "ok" } : { state: "missing", hint: "终端登录未成功，请重试" };
@@ -555,6 +631,37 @@ export class AcpDriver implements AgentDriver {
     }
     await this.rpc(this.connection!.protocolVersion === 2 ? "auth/login" : "authenticate", { methodId }, 0);
     this.signedOut = { state: "ok" }; return {};
+  }
+
+  private get remote(): boolean {
+    return this.spec.transport === "http" || this.spec.transport === "websocket";
+  }
+
+  /**
+   * How one of the agent's sign-in methods is carried out from here.
+   * `terminal`: a command the user runs in a terminal (ACP's `terminal` type,
+   * or the `terminal-auth` agents name in `_meta`, as they did before the type
+   * existed and some still do). `input`: `authenticate` wants a value sent
+   * along in `_meta` (an API key, a gateway) that LinkShell neither has nor
+   * handles. Undefined: a type this client doesn't know.
+   */
+  private signInWay(method: AcpAuthMethod): { kind: "agent" } | { kind: "input" } | { kind: "terminal"; launch: LaunchSpec } | undefined {
+    if (method.type === "terminal") {
+      const target = this.resolvedLaunch ?? this.spec;
+      return { kind: "terminal", launch: { command: target.command, args: [...target.args, ...(method.args ?? [])], env: { ...this.spec.env, ...method.env } } };
+    }
+    if (method.type && method.type !== "agent") return undefined;
+    const meta = method._meta ?? {};
+    const terminal = meta["terminal-auth"] as { command?: unknown; args?: unknown; env?: unknown } | null | undefined;
+    // A remote agent's command is one on its machine, not this one.
+    if (terminal && typeof terminal === "object" && typeof terminal.command === "string" && terminal.command && !this.remote) {
+      const args = Array.isArray(terminal.args) ? terminal.args.filter((arg): arg is string => typeof arg === "string") : [];
+      const env = terminal.env && typeof terminal.env === "object" && !Array.isArray(terminal.env)
+        ? Object.fromEntries(Object.entries(terminal.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) : {};
+      return { kind: "terminal", launch: { command: terminal.command, args, env: { ...this.spec.env, ...env } } };
+    }
+    if (meta["api-key"] !== undefined || meta.gateway !== undefined) return { kind: "input" };
+    return { kind: "agent" };
   }
 
   async providers(operation: "list" | "set" | "disable", config?: { providerId: string; apiType?: string; baseUrl?: string; headers?: Record<string, string> }): Promise<AcpProvider[]> {
@@ -611,7 +718,8 @@ export class AcpDriver implements AgentDriver {
     }
   }
 
-  protected async sessionParameters(cwd: string, settings = this.settings()): Promise<Record<string, unknown>> {
+  /** `nativeId`: the session being loaded or resumed, when it is one. */
+  protected async sessionParameters(cwd: string, settings = this.settings(), nativeId?: string): Promise<Record<string, unknown>> {
     await this.ensureStarted();
     await this.validateDirectories(settings); this.validateSessionSettings(settings);
     const v2 = this.connection?.protocolVersion === 2;
@@ -619,7 +727,7 @@ export class AcpDriver implements AgentDriver {
       if (server.type === "stdio") return { ...(v2 ? { type: "stdio" } : {}), name: server.name, command: server.command, args: server.args, env: Object.entries(server.env).map(([name, value]) => ({ name, value })) };
       if (server.type === "acp") return { type: "acp", name: server.name, serverId: this.mcp.open(server, cwd) };
       return { type: server.type, name: server.name, url: server.url, headers: Object.entries(server.headers).map(([name, value]) => ({ name, value })) };
-    }), ...(settings.additionalDirectories.length ? { additionalDirectories: settings.additionalDirectories } : {}), ...this.sessionMeta() };
+    }), ...(settings.additionalDirectories.length ? { additionalDirectories: settings.additionalDirectories } : {}), ...this.sessionMeta(nativeId) };
   }
 
   nativeSessionAvailability(nativeId: string, cwd: string, active = false): NativeSessionAvailability {
@@ -647,8 +755,13 @@ export class AcpDriver implements AgentDriver {
     return this.listed(limit);
   }
 
+  /**
+   * Whether the running agent lists sessions: what it declares decides, not
+   * the registry. An agent not yet started is not started to find out
+   * (`discover` is what starts one with the host).
+   */
   protected get canList(): boolean {
-    return !!this.connection?.alive && !!this.connection.capabilities.sessionCapabilities?.list;
+    return !!this.connection?.alive && !!this.declared(this.connection).agentCapabilities?.sessionCapabilities?.list;
   }
 
   /** session/list, of every directory or only `cwd`; `wanted` picks sessions before their state is looked up. */
@@ -662,10 +775,16 @@ export class AcpDriver implements AgentDriver {
     };
     let cursor: string | undefined;
     do {
+      const connection = this.connection;
       const page = await this.rpc<{ sessions?: { sessionId: string; cwd: string; title?: string | null; updatedAt?: string | null; additionalDirectories?: string[] }[]; nextCursor?: string | null }>(
         "session/list",
         { ...(cwd ? { cwd } : {}), ...(cursor ? { cursor } : {}) },
-      );
+      ).catch((error: unknown) => {
+        if (this.notImplemented(connection, "list", error)) return undefined;
+        throw error;
+      });
+      // Not an answer: the pass is left unfinished, so nothing is concluded from what it didn't list.
+      if (!page) return found;
       for (const info of page.sessions ?? []) {
         pass?.saw(info.sessionId, info.cwd);
         if (!wanted(info.sessionId) || this.sessionInStorage(info.sessionId, info.cwd) === "missing") continue;
@@ -701,15 +820,20 @@ export class AcpDriver implements AgentDriver {
     if (this.acpBehavior.fork === "context") throw RpcError.app("not_supported", `${this.label} 不支持从会话分叉`);
     if (options.upTo) throw RpcError.app("not_supported", `${this.label} 只能分叉整个会话`);
     const settings = this.sessions.get(nativeId)?.settings ?? this.settings();
-    const response = await this.rpc<{ sessionId: string }>("session/fork", { sessionId: nativeId, ...await this.sessionParameters(options.cwd, settings) });
+    const connection = this.connectionForSession(nativeId);
+    const response = await this.rpc<{ sessionId: string }>("session/fork", { sessionId: nativeId, ...await this.sessionParameters(options.cwd, settings) }).catch((error: unknown) => {
+      // The hub forks by context from here on (`behavior.fork`).
+      if (this.notImplemented(connection, "fork", error)) throw RpcError.app("not_supported", `${this.label} 不支持从会话分叉`);
+      throw error;
+    });
     this.stateFor(response.sessionId, options.cwd).settings = settings;
     const now = Date.now();
     return { nativeId: response.sessionId, cwd: options.cwd, createdAt: now, updatedAt: now };
   }
 
   /** Extra fields for the requests that open a session. */
-  protected sessionMeta(): Record<string, unknown> {
-    return this.adapter?.sessionMeta?.() ?? {};
+  protected sessionMeta(nativeId?: string): Record<string, unknown> {
+    return this.adapter?.sessionMeta?.(nativeId) ?? {};
   }
 
   /**
@@ -717,10 +841,11 @@ export class AcpDriver implements AgentDriver {
    * the list the latest session opened here was given, kept for the agent
    * across host restarts. The default is the model the latest new session
    * started on (a resumed one runs on its own). Nothing is opened to ask:
-   * an agent that hasn't had a session here has none to offer.
+   * an agent that hasn't had a session here has none to offer, unless it is
+   * running and named its settings at `initialize` (its adapter reads them).
    */
   async listModels(): Promise<MethodResult<"agents.models">> {
-    const known = this.knownModels();
+    const known = this.knownModels() ?? this.initialModels();
     if (!known) return { models: [] };
     const config = this.adapter?.offeredConfig?.(known.config ?? []);
     return config?.length ? { ...known, config } : known;
@@ -736,6 +861,19 @@ export class AcpDriver implements AgentDriver {
         modes: this.capabilityState.modes || hasModes,
       };
     }
+  }
+
+  private initialModels(): MethodResult<"agents.models"> | undefined {
+    const config = this.connection?.alive ? this.adapter?.initialConfig?.(this.connection.initializeResult) : undefined;
+    if (!config?.length) return undefined;
+    this.noteCapabilities(config);
+    const option = modelOption(config);
+    const rest = config.filter((entry) => entry.category === "mode" || entry.category === "effort");
+    return {
+      models: option?.values.map(({ value, name, description, group }) => ({ value, name, ...(description ? { description } : {}), ...(group ? { group } : {}) })) ?? [],
+      ...(option?.current ? { current: option.current } : {}),
+      ...(rest.length ? { config: rest } : {}),
+    };
   }
 
   protected knownModels(): MethodResult<"agents.models"> | undefined {
@@ -824,7 +962,27 @@ export class AcpDriver implements AgentDriver {
       return [];
     }
     this.restoreMessageAliases(nativeId, state);
-    const historyBehavior = acpBehavior(this.spec.tier, connection.initializeResult).history;
+    let history: HistoryItem[];
+    for (;;) {
+      const behavior = acpBehavior(this.spec.tier, this.declared(connection)).history;
+      try {
+        history = await this.openSession(nativeId, state, context.cwd, behavior);
+        break;
+      } catch (error) {
+        // ACP 2 has one way to open a session; ACP 1 has the next one down (resume without history, or none).
+        const missing = behavior === "load-replay" ? "load" : behavior === "resume-only" ? "resume" : undefined;
+        if (!missing || !this.notImplemented(connection, missing, error)) throw error;
+      }
+    }
+    state.loaded = true;
+    this.rememberModels(state.config, false);
+    this.emitConfig(nativeId, state);
+    this.host?.update(this.id, nativeId, { sessionUpdate: "ls_status", state: this.localState(nativeId), turnActive: state.turnActive });
+    return history;
+  }
+
+  /** Opens a session the agent has, the way `historyBehavior` says it can be: with its history replayed, without it, or not at all. */
+  private async openSession(nativeId: string, state: AcpSessionState, cwd: string, historyBehavior: DriverBehavior["history"]): Promise<HistoryItem[]> {
     let history: HistoryItem[] = [];
     state.config = []; state.commands = undefined;
     if (historyBehavior === "load-replay" || historyBehavior === "resume-replay") {
@@ -833,7 +991,7 @@ export class AcpDriver implements AgentDriver {
       try {
         const response = await this.rpc<Record<string, unknown>>(historyBehavior === "resume-replay" ? "session/resume" : "session/load", {
           sessionId: nativeId,
-          ...await this.sessionParameters(context.cwd, state.settings),
+          ...await this.sessionParameters(cwd, state.settings, nativeId),
           ...(historyBehavior === "resume-replay" ? { replayFrom: { type: "start" } } : {}),
         });
         if (response.configOptions !== undefined || response.modes !== undefined || response.models !== undefined) {
@@ -850,7 +1008,7 @@ export class AcpDriver implements AgentDriver {
     } else if (historyBehavior === "resume-only") {
       const response = await this.rpc<Record<string, unknown>>("session/resume", {
         sessionId: nativeId,
-        ...await this.sessionParameters(context.cwd, state.settings),
+        ...await this.sessionParameters(cwd, state.settings, nativeId),
       });
       state.config = this.normalizeSessionConfig(nativeId, toConfigOptions(response));
       this.sessionCommands(state, response);
@@ -864,11 +1022,17 @@ export class AcpDriver implements AgentDriver {
     } else {
       throw RpcError.app("not_supported", `${this.label} 当前版本不支持恢复以往会话；已缓存的消息仍可查看。`);
     }
-    state.loaded = true;
-    this.rememberModels(state.config, false);
-    this.emitConfig(nativeId, state);
-    this.host?.update(this.id, nativeId, { sessionUpdate: "ls_status", state: this.localState(nativeId), turnActive: state.turnActive });
     return history;
+  }
+
+  /** Closes a session and has the host open it again: the agent is then told what `sessionMeta` says of it now. */
+  private async reopenSession(nativeId: string): Promise<void> {
+    const state = this.sessions.get(nativeId);
+    if (!state?.loaded) return;
+    if (state.turnActive || state.inflight) throw RpcError.app("busy", "请先结束正在运行的这一轮，再切换");
+    await this.detach(nativeId);
+    this.host?.detached(this.id, nativeId);
+    await this.host?.follow(this.id, nativeId);
   }
 
   async detach(nativeId: string): Promise<void> {
@@ -1077,13 +1241,18 @@ export class AcpDriver implements AgentDriver {
 
   async setConfig(nativeId: string, optionId: string, value: string): Promise<void> {
     const state = this.sessions.get(nativeId);
-    const option = state?.config.find((entry) => entry.id === optionId);
+    let option = state?.config.find((entry) => entry.id === optionId);
     if (!state || !option) throw RpcError.app("not_found", `未知设置项：${optionId}`);
     if (!option.values.some((entry) => entry.value === value)) throw RpcError.app("invalid_params", `未知取值：${value}`);
-    if (option.category === "mode" && this.adapter?.selectMode && await this.adapter.selectMode(nativeId, option, value)) {
-      option.current = value;
-      this.emitConfig(nativeId, state);
-      return;
+    if (option.category === "mode" && this.adapter?.selectMode) {
+      if (await this.adapter.selectMode(nativeId, option, value)) {
+        option.current = value;
+        this.emitConfig(nativeId, state);
+        return;
+      }
+      // The adapter may have had the session opened again: its settings are then new ones.
+      option = state.config.find((entry) => entry.id === optionId);
+      if (!option) throw RpcError.app("not_ready", "会话正在重新打开，请稍后再试");
     }
     // Modes and legacy model lists predate configOptions and have their own methods.
     if (option.source === "modes") {
@@ -1120,7 +1289,13 @@ export class AcpDriver implements AgentDriver {
       { command: this.spec.command, args: this.spec.args, version: this.spec.version },
       ...(this.spec.alternatives ?? []),
     ];
-    for (const candidate of candidates) {
+    for (const [index, candidate] of candidates.entries()) {
+      if (index > 0 && !this.fallbackIsOurs(candidate)) continue;
+      if (candidate.version === false) {
+        if (!binaryFingerprint(candidate.command, this.env).path) continue;
+        this.resolvedLaunch = candidate;
+        return "";
+      }
       const probe = candidate.version ?? { command: candidate.command, args: ["--version"] };
       try {
         const { stdout, stderr } = await probeAgent(probe.command, probe.args, { env: this.env, timeout: 15_000 });
@@ -1133,6 +1308,49 @@ export class AcpDriver implements AgentDriver {
       }
     }
     return undefined;
+  }
+
+  private readonly refusedFallbacks = new Set<string>();
+
+  /**
+   * Whether a fallback command found on PATH is this agent's program. A name
+   * like `agent` is installed by more than one product (Grok links one too),
+   * and starting another agent as this one is far worse than calling this one
+   * not installed: so such a command is used only when the file it resolves
+   * to is named after this agent and after no other. One that says neither
+   * is left alone for the same reason. Read from the file system only: the
+   * program is not run to ask it who it is.
+   */
+  private fallbackIsOurs(candidate: AcpLaunchCandidate): boolean {
+    // A path was chosen by whoever wrote the spec; PATH had no say in it.
+    if (/[\\/]/.test(candidate.command)) return true;
+    const own = [this.spec.id, basename(this.spec.command), ...(this.spec.identity ?? [])];
+    // Named after the agent: no other product installs that.
+    if (own.some((name) => pathNames([candidate.command.toLowerCase()], name))) return true;
+    const found = binaryFingerprint(candidate.command, this.env);
+    if (!found.path) return false;
+    // The link and what it points to: either may be the one that says whose it is.
+    const parts = [found.path, found.realPath ?? found.path].flatMap((path) => pathParts(this.belowHome(path)));
+    const other = (this.spec.otherAgents ?? []).find((name) => !own.includes(name) && pathNames(parts, name));
+    const ours = !other && own.some((name) => pathNames(parts, name));
+    const key = `${candidate.command}\n${found.realPath ?? found.path}`;
+    if (!ours && !this.refusedFallbacks.has(key)) {
+      this.refusedFallbacks.add(key);
+      this.host?.log(`[${this.id}] \`${candidate.command}\` on PATH is ${found.realPath ?? found.path}: ${other ? `that is ${other}'s program` : `nothing in that path says it is ${this.label}'s`}, so it is not used`);
+    }
+    return ours;
+  }
+
+  /** A path without the user's home folder in front: that folder may be named anything, an agent's name included. */
+  private belowHome(path: string): string {
+    const home = this.env.HOME || this.env.USERPROFILE;
+    if (!home) return path;
+    let real = home;
+    try { real = realpathSync(home); } catch { /* as given */ }
+    for (const dir of [home, real].map((entry) => entry.replace(/[\\/]+$/, ""))) {
+      if (dir && path.startsWith(dir) && /^[\\/]/.test(path.slice(dir.length))) return path.slice(dir.length);
+    }
+    return path;
   }
 
   private booting?: Promise<void>;
@@ -1184,7 +1402,7 @@ export class AcpDriver implements AgentDriver {
       onRequest: (method, params, id) => this.onRequest(method, params, id),
       onCancelRequest: (id) => this.cancelQuestionRequest(id),
       onNotification: (method, params) => {
-        if (method !== "elicitation/complete") return;
+        if (method !== "elicitation/complete") { this.onAgentNotification(method, params); return; }
         const id = (params as { elicitationId?: string })?.elicitationId;
         if (!id) return;
         for (const [requestId, pending] of this.interactions) if (pending.request.update.url?.elicitationId === id) this.resolveInteraction(requestId, "cancel");
@@ -1500,7 +1718,23 @@ export class AcpDriver implements AgentDriver {
     return undefined;
   }
 
+  /** A notification that isn't ACP's: the agent's adapter may know it; otherwise it is only counted. */
+  private onAgentNotification(method: string, params: unknown): void {
+    const said = this.adapter?.notification?.(method, params);
+    if (!said) { this.unmappedTally.note("notification", method); return; }
+    if (said.unmapped) this.unmappedTally.note("notification", said.unmapped);
+    if (said.update !== undefined) this.onUpdate(said.sessionId, said.update);
+    const state = this.sessions.get(said.sessionId);
+    // Replayed with the history, it is a turn long counted (or one of another day).
+    if (said.usage === undefined || !state || state.replaying || !state.usageTurnId) return;
+    const usage = this.accountedUsage(said.usage, state, state.usageTurnId);
+    if (usage) this.emit(said.sessionId, usage);
+  }
+
   protected onUpdate(sessionId: string, raw: unknown): void {
+    const translated = this.adapter?.translateUpdate?.(sessionId, raw);
+    if (translated === null) return;
+    if (translated !== undefined) raw = translated;
     const record = raw as { sessionUpdate?: string; severity?: unknown; title?: unknown; description?: unknown } | undefined;
     if (record?.sessionUpdate === "notice") {
       if (!this.sessions.get(sessionId)?.replaying && typeof record.title === "string" && typeof record.severity === "string") {
@@ -1572,7 +1806,9 @@ export class AcpDriver implements AgentDriver {
     }
     const remapped = version === 2 && raw && typeof raw === "object" && "messageId" in raw && typeof raw.messageId === "string"
       ? { ...raw, messageId: state?.messageAliases.get(raw.messageId) ?? raw.messageId } : raw;
-    for (const update of state?.updates.map(remapped, version) ?? [normalizeAcpUpdate(remapped)].filter((entry): entry is SessionUpdate => !!entry)) this.onMappedUpdate(sessionId, update);
+    const mapped = state?.updates.map(remapped, version) ?? [normalizeAcpUpdate(remapped)].filter((entry): entry is SessionUpdate => !!entry);
+    if (!mapped.length && !mapsAcpUpdateKind(record?.sessionUpdate, version)) this.unmappedTally.note("update", record?.sessionUpdate);
+    for (const update of mapped) this.onMappedUpdate(sessionId, update);
   }
 
   private onMappedUpdate(sessionId: string, update: SessionUpdate): void {
@@ -1636,7 +1872,8 @@ export class AcpDriver implements AgentDriver {
     }
     if (this.questionMapper(method, params)) return this.onQuestions(method, params, id);
     if (method !== "session/request_permission") {
-      throw new RpcError(-32601, `LinkShell does not implement ${method}`);
+      this.unmappedTally.note("request", method);
+      throw new RpcError(METHOD_NOT_FOUND, `LinkShell does not implement ${method}`);
     }
     const sessionId = (params as { sessionId?: unknown } | undefined)?.sessionId;
     const state = typeof sessionId === "string" ? this.sessions.get(sessionId) : undefined;
@@ -1658,7 +1895,7 @@ export class AcpDriver implements AgentDriver {
     // Asked although the session is in a mode that shouldn't ask: the agent
     // decided this one is exempt. Said, or the mode looks like it didn't take.
     const mode = state.config.find((option) => option.category === "mode")?.current;
-    const update = mode && NO_ASK_MODES.has(mode)
+    const update = mode && isNoAskMode(mode)
       ? { ...mapped.update, detail: [mapped.update.detail, this.exemptNote()].filter(Boolean).join("\n\n") }
       : mapped.update;
     return new Promise((resolve) => {
@@ -1775,10 +2012,10 @@ export class AcpDriver implements AgentDriver {
     this.closeMessage(nativeId);
   }
 
-  /** A turn's start, saying it is a plan-mode turn when the agent's own current mode is `plan` (no other id is read as one). */
+  /** A turn's start, saying it is a plan-mode turn when the agent's own current mode is named `plan` (no other name is read as one). */
   private turnStarted(state: AcpSessionState): SessionUpdate {
     const mode = state.config.find((option) => option.category === "mode")?.current;
-    return { sessionUpdate: "ls_turn", state: "started", ...(mode === "plan" ? { mode: "plan" } : {}) };
+    return { sessionUpdate: "ls_turn", state: "started", ...(mode && isPlanMode(mode) ? { mode: "plan" } : {}) };
   }
 
   protected startTurn(nativeId: string, state: AcpSessionState, content: ContentBlock[], clientMessageId: string, context?: string): void {
@@ -1827,7 +2064,8 @@ export class AcpDriver implements AgentDriver {
           state.runningGen = Math.max(state.runningGen, gen);
         }
       } else stopReason = toStopReason(result.stopReason);
-      const usage = completion !== "state-update" && result.usage ? this.accountedUsage(result.usage, state, clientMessageId) : undefined;
+      const reported = result.usage ?? this.adapter?.promptUsage?.(result);
+      const usage = completion !== "state-update" && reported ? this.accountedUsage(reported, state, clientMessageId) : undefined;
       if (usage) this.emit(nativeId, usage);
     } catch (error) {
       // Do not emit a stray ls_error or mutate inflight after onExit/detach/stop/cancel-recovery
@@ -1895,7 +2133,13 @@ export class AcpDriver implements AgentDriver {
   /** The agent's own delete, when it has one (ACP session/delete). */
   async delete(nativeId: string): Promise<void> {
     if (!this.connection?.alive) await this.ensureStarted();
-    if (this.connection?.capabilities.sessionCapabilities?.delete) await this.rpc("session/delete", { sessionId: nativeId });
+    const connection = this.connection;
+    if (connection && this.declared(connection).agentCapabilities?.sessionCapabilities?.delete) {
+      await this.rpc("session/delete", { sessionId: nativeId }).catch((error: unknown) => {
+        // As with an agent that declares no delete: the session only leaves LinkShell.
+        if (!this.notImplemented(connection, "delete", error)) throw error;
+      });
+    }
     const state = this.sessions.get(nativeId);
     if (state) {
       clearTimeout(state.cancelTimer);
@@ -1913,10 +2157,27 @@ export class AcpDriver implements AgentDriver {
     const agentAuth = error instanceof RpcError && error.code === -32000 && !error.appCode;
     const message = error instanceof Error ? error.message : String(error);
     if (!agentAuth && !/auth(entication)? required|not (logged|signed) in/i.test(message)) return error;
-    const launch = this.resolvedLaunch ?? this.spec;
-    const hint = `${this.label} 未登录：在电脑终端运行 ${launch.command} 并登录`;
+    const hint = this.signInHint();
     this.signedOut = { state: "missing", hint };
     return RpcError.app("not_logged_in", `${hint}，然后再试。`);
+  }
+
+  /**
+   * What to do about being signed out, from the sign-in methods the agent
+   * declares. A command is named only when one of them is a command to run:
+   * the launch command of an agent that is an ACP server and nothing else
+   * would only sit waiting for input.
+   */
+  private signInHint(): string {
+    const methods = this.connection?.initializeResult.authMethods ?? [];
+    for (const method of methods) {
+      const way = this.remote ? undefined : this.signInWay(method);
+      if (way?.kind === "terminal") return `${this.label} 未登录：在电脑终端运行 ${[way.launch.command, ...way.launch.args].join(" ")} 并登录`;
+    }
+    if (this.adapter?.signInCommand && !this.remote) return `${this.label} 未登录：在电脑终端运行 ${this.adapter.signInCommand} 并登录`;
+    const names = methods.map((method) => method.name ?? method.id).filter(Boolean);
+    if (names.length) return `${this.label} 未登录：请用它的登录方式（${names.join("、")}）登录`;
+    return `${this.label} 未登录：请先在电脑上完成 ${this.label} 的登录`;
   }
 
   unqueue(nativeId: string, clientMessageId: string): boolean {

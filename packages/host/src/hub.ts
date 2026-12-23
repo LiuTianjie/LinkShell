@@ -105,6 +105,9 @@ export { mergedArchive, type Subscriber };
  * the hub logs them with a per-session seq, keeps summaries current and fans
  * events out to subscribed clients.
  */
+/** Agents LinkShell drove until their makers shut them down. Their sessions stay listed and readable from the host's own log. */
+const RETIRED_AGENTS: Record<string, string> = { iflow: "iFlow" };
+
 export class SessionHub {
   private readonly drivers = new Map<string, AgentDriver>();
   private readonly live = new Map<string, LiveSession>();
@@ -2045,7 +2048,10 @@ export class SessionHub {
 
   private requireDriver(agent: string): AgentDriver {
     const driver = this.drivers.get(agent);
-    if (!driver) throw RpcError.app("not_found", `未知的 Agent：${agent}`);
+    if (!driver) {
+      const retired = RETIRED_AGENTS[agent];
+      throw RpcError.app("not_found", retired ? `${retired} 已停止服务：这个会话只能查看已有的内容` : `未知的 Agent：${agent}`);
+    }
     const status = driver.status();
     if (!status.installed) throw RpcError.app("agent_unavailable", `电脑上没有安装 ${driver.label}`);
     if (status.problem) throw RpcError.app("agent_unavailable", status.problem);

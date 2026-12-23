@@ -4,9 +4,10 @@ import { join } from "node:path";
 import { z } from "zod";
 import { RpcError, type Question, type SessionConfigOption } from "@linkshell/wire";
 import type { NativeSessionAvailability, SideOutput, SideRequest } from "../../types.js";
-import type { AcpAdapterContext, AcpAgentAdapter, AcpListPass, AcpPermissionOption } from "../adapter.js";
-import type { SourcedConfigOption } from "../mapper.js";
-import { NO_ASK_MODES } from "../modes.js";
+import type { AcpAdapterContext, AcpAgentAdapter, AcpAgentNotification, AcpListPass, AcpPermissionOption } from "../adapter.js";
+import type { AcpInitializeResult } from "../connection.js";
+import { toConfigOptions, type SourcedConfigOption } from "../mapper.js";
+import { isNoAskMode } from "../modes.js";
 import { formQuestion, invalidQuestion, questionUpdate, requireUnique, type AcpQuestionMapper } from "../questions.js";
 
 const YOLO_MODE = "yolo";
@@ -25,24 +26,58 @@ const DEFAULT_MODES: SessionConfigOption = {
 
 function withYoloOption<T extends SessionConfigOption>(option: T): T {
   if (option.category !== "mode") return option;
-  if (option.values.some((entry) => NO_ASK_MODES.has(entry.value))) return option;
+  if (option.values.some((entry) => isNoAskMode(entry.value))) return option;
   return {
     ...option,
     values: [...option.values, { value: YOLO_MODE, name: "Auto-Approve All" }],
   };
 }
 
-function pickAllowOption(options: AcpPermissionOption[]): string | undefined {
+/**
+ * The option that allows this one request and nothing after it. Grok keeps an
+ * "always allow" for the project, so answering with one would go on approving
+ * after always-approve is turned off: a request that offers nothing else is
+ * left for the user.
+ */
+function pickAllowOnce(options: AcpPermissionOption[]): string | undefined {
   return (
-    options.find((entry) => entry.kind === "allow_always")?.optionId ??
     options.find((entry) => entry.kind === "allow_once")?.optionId ??
     options.find(
       (entry) =>
-        !/reject|deny|cancel|decline/i.test(`${entry.optionId} ${entry.name}`) &&
+        !entry.kind &&
+        !/reject|deny|cancel|decline|always|never|remember/i.test(`${entry.optionId} ${entry.name}`) &&
         /allow|approve|accept/i.test(`${entry.optionId} ${entry.name}`),
     )?.optionId
   );
 }
+
+const count = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+
+/**
+ * Grok's token counts in ACP's `usage` shape. Grok answers a prompt's in
+ * `_meta.usage`, where `inputTokens` is the whole prompt, cached part included
+ * (headless-mode guide, "Token field policy"); its other outputs spell the
+ * cache and reasoning counts their own way, so each spelling it documents is read.
+ */
+export function grokUsage(value: unknown): Record<string, number> | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const usage = value as Record<string, unknown>;
+  const inputTokens = count(usage.inputTokens) ?? count(usage.input_tokens);
+  const outputTokens = count(usage.outputTokens) ?? count(usage.output_tokens);
+  if (inputTokens === undefined || outputTokens === undefined) return undefined;
+  const cachedReadTokens = count(usage.cachedReadTokens) ?? count(usage.cacheReadTokens) ?? count(usage.cache_read_input_tokens);
+  const cachedWriteTokens = count(usage.cachedWriteTokens) ?? count(usage.cacheWriteTokens) ?? count(usage.cache_creation_input_tokens);
+  const thoughtTokens = count(usage.thoughtTokens) ?? count(usage.reasoningTokens);
+  return {
+    totalTokens: count(usage.totalTokens) ?? count(usage.total_tokens) ?? inputTokens + outputTokens,
+    inputTokens, outputTokens,
+    ...(cachedReadTokens === undefined ? {} : { cachedReadTokens }),
+    ...(cachedWriteTokens === undefined ? {} : { cachedWriteTokens }),
+    ...(thoughtTokens === undefined ? {} : { thoughtTokens }),
+  };
+}
+
+const record = (value: unknown): Record<string, unknown> | undefined => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 
 const questionSchema = z.object({
   toolCallId: z.string().min(1),
@@ -97,8 +132,10 @@ export function grokQuestion(method: string, params: unknown): AcpQuestionMapper
 }
 
 class GrokAdapter implements AcpAgentAdapter {
-  /** Sessions with the always-approve mode on here, on Grok's behalf; mirrored to durable session state. */
+  /** Sessions with the always-approve mode on; mirrored to durable session state. */
   private readonly yoloSessions = new Set<string>();
+  /** Of those, the ones Grok itself was told so when they were opened: it doesn't ask in them at all. */
+  private readonly toldGrok = new Set<string>();
   /** True once Grok reports a no-ask mode of its own in modes/configOptions: it is then left to Grok. */
   private nativeNoAskMode = false;
   /** What Grok's last session/list named, and whether it has answered one at all. */
@@ -107,20 +144,66 @@ class GrokAdapter implements AcpAgentAdapter {
   private storageUnrecognised = false;
   /** Only Grok's own CLI keeps its sessions under `~/.grok`. */
   private readonly readsStorage: boolean;
+  /** How Grok's guide signs in from a terminal (authentication guide, "Re-authenticate"); the launch command only serves ACP. */
+  readonly signInCommand = "grok login";
 
   constructor(private readonly context: AcpAdapterContext) {
     this.readsStorage = context.command === "grok";
   }
 
-  sessionMeta(): Record<string, unknown> {
-    return { _meta: { askUserQuestion: true } };
+  /**
+   * Grok takes always-approve when a session is loaded or resumed
+   * (`_meta.yoloMode`, agent-mode guide, "Session `_meta` options"), and
+   * `false` on a load turns it off again. That is the only place the guide
+   * gives for it, so a session switched while it is open is answered for
+   * here until it is next opened (see `autoPermissionOption`).
+   */
+  sessionMeta(nativeId?: string): Record<string, unknown> {
+    const meta: Record<string, unknown> = { askUserQuestion: true };
+    if (nativeId && !this.nativeNoAskMode) {
+      const chosen = this.context.sessionState(nativeId).get("yolo");
+      if (this.isYolo(nativeId)) { meta.yoloMode = true; this.toldGrok.add(nativeId); }
+      // Only a session that had it on is told it is off: one that never did is left as Grok has it.
+      else if (chosen !== undefined) { meta.yoloMode = false; this.toldGrok.delete(nativeId); }
+    }
+    return { _meta: meta };
+  }
+
+  /** Grok names its models at `initialize` (`_meta.modelState`, in ACP's `models` shape), before any session. */
+  initialConfig(initialize: AcpInitializeResult): SessionConfigOption[] {
+    const meta = { ...initialize.agentCapabilities?._meta, ...initialize._meta };
+    return toConfigOptions({ models: meta.modelState }).map(({ source: _source, ...option }) => option);
+  }
+
+  /** A prompt's token counts are in the response's `_meta.usage`, not in ACP's `usage`. */
+  promptUsage(response: unknown): unknown {
+    return grokUsage(record(record(response)?._meta)?.usage);
+  }
+
+  /**
+   * Grok's own session updates (`_x.ai/session/update`: a turn completed, a
+   * retry, background tasks, a recap). Its guides name them and give no
+   * fields, so only token counts are taken, where there are some to read;
+   * each kind is counted by name, to show what a later version starts sending.
+   */
+  notification(method: string, params: unknown): AcpAgentNotification | undefined {
+    if (method !== "_x.ai/session/update" && method !== "x.ai/session/update") return undefined;
+    const sent = record(params);
+    const update = record(sent?.update) ?? sent;
+    const kind = typeof update?.sessionUpdate === "string" ? update.sessionUpdate : typeof update?.type === "string" ? update.type : "";
+    const unmapped = `${method}:${kind || "(unnamed)"}`;
+    if (typeof sent?.sessionId !== "string") return { sessionId: "", unmapped };
+    const usage = grokUsage(update?.usage) ?? grokUsage(record(update?._meta)?.usage);
+    return usage ? { sessionId: sent.sessionId, usage } : { sessionId: sent.sessionId, unmapped };
   }
 
   // ── session files ──────────────────────────────────────────────────
 
   /**
-   * Grok has no ACP method to delete a session, so one deleted in Grok is
-   * noticed by its files being gone. Grok's own list outranks that reading:
+   * Nothing tells a client that a session was deleted in Grok (its extension
+   * methods, `_x.ai/session/delete` among them, have no documented parameters
+   * and are not used here), so one is noticed by its files being gone.
+   * Grok's own list outranks that reading:
    * a session it lists exists, and when it lists one that isn't where we look,
    * its storage has moved again and the files say nothing until we know where.
    */
@@ -188,7 +271,7 @@ class GrokAdapter implements AcpAgentAdapter {
     return existsSync(flat) ? false : undefined;
   }
 
-  // ── always-approve, for a Grok that has no such mode ───────────────
+  // ── always-approve, for a Grok that has no such mode to pick ───────
 
   private isYolo(nativeId: string): boolean {
     if (this.yoloSessions.has(nativeId)) return true;
@@ -203,6 +286,19 @@ class GrokAdapter implements AcpAgentAdapter {
     this.context.sessionState(nativeId).set("yolo", enabled ? "1" : "");
   }
 
+  /** Always-approve is off for the session: a Grok that was told it is on has to be told otherwise, which it takes only on a load. */
+  private async turnOff(nativeId: string): Promise<void> {
+    this.setYolo(nativeId, false);
+    if (!this.toldGrok.has(nativeId)) return;
+    try {
+      await this.context.reopenSession(nativeId);
+    } catch (error) {
+      // Not opened again (it is in a turn): Grok still approves everything, and the session goes on saying so.
+      this.setYolo(nativeId, true);
+      throw error;
+    }
+  }
+
   offeredConfig(config: SessionConfigOption[]): SessionConfigOption[] {
     const offered = config.map((entry) => withYoloOption(entry));
     return offered.some((entry) => entry.category === "mode") ? offered : [...offered, DEFAULT_MODES];
@@ -214,7 +310,7 @@ class GrokAdapter implements AcpAgentAdapter {
     const next = config.map((option) => {
       if (option.category !== "mode") return option;
       hasMode = true;
-      const nativeNoAsk = option.values.some((entry) => NO_ASK_MODES.has(entry.value) && entry.value !== YOLO_MODE);
+      const nativeNoAsk = option.values.some((entry) => isNoAskMode(entry.value) && entry.value !== YOLO_MODE);
       if (nativeNoAsk) this.nativeNoAskMode = true;
       const augmented = withYoloOption(option);
       if (yolo && !this.nativeNoAskMode && (augmented.current === "default" || augmented.current === YOLO_MODE)) {
@@ -235,7 +331,7 @@ class GrokAdapter implements AcpAgentAdapter {
   async selectMode(nativeId: string, option: SourcedConfigOption, value: string): Promise<boolean> {
     if (this.nativeNoAskMode) return false;
     if (value !== YOLO_MODE) {
-      if (this.isYolo(nativeId)) this.setYolo(nativeId, false);
+      if (this.isYolo(nativeId)) await this.turnOff(nativeId);
       return false;
     }
     const previousMode = option.current;
@@ -248,21 +344,24 @@ class GrokAdapter implements AcpAgentAdapter {
         await this.context.rpc("session/set_config_option", { sessionId: nativeId, configId: option.id, value: "default" }).catch(() => {});
       }
     }
-    this.context.approvePermissions(nativeId, pickAllowOption);
+    this.context.approvePermissions(nativeId, pickAllowOnce);
     return true;
   }
 
   modeChanged(nativeId: string, modeId: string): void {
     // Grok moved the session to a mode of its own (plan, ask): always-approve no longer describes it.
-    if (!this.nativeNoAskMode && this.isYolo(nativeId) && modeId !== "default" && modeId !== YOLO_MODE) this.setYolo(nativeId, false);
+    // One Grok was told about keeps it: Grok still has it on, and it shows again once Grok is back in its default mode.
+    if (!this.nativeNoAskMode && this.isYolo(nativeId) && !this.toldGrok.has(nativeId) && modeId !== "default" && modeId !== YOLO_MODE) this.setYolo(nativeId, false);
   }
 
+  /** For a session switched to always-approve while open, and for a Grok that asks although it was told (a leader that restarted). */
   autoPermissionOption(nativeId: string, options: AcpPermissionOption[]): string | undefined {
-    return this.isYolo(nativeId) ? pickAllowOption(options) : undefined;
+    return this.isYolo(nativeId) ? pickAllowOnce(options) : undefined;
   }
 
   stopped(): void {
     this.yoloSessions.clear();
+    this.toldGrok.clear();
   }
 
   // ── questions and /btw ─────────────────────────────────────────────

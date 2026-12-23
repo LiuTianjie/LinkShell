@@ -12,6 +12,18 @@
 //                            under dir/projects, like claude-agent-acp
 //   FAKE_ACP_RESUMED_MODELS=json  the model options a loaded or resumed session
 //                            reports instead (a Claude run with another API's settings)
+//   FAKE_ACP_CLAUDE_RESUME_LOG=file  Claude mode: the session, cwd and `_meta` of each session/resume
+//   FAKE_ACP_AUTH_METHODS=json    the sign-in methods declared at initialize
+//   FAKE_ACP_INIT_META=json       `_meta` of the initialize result
+//   FAKE_ACP_MISSING_METHODS=a,b  methods answered Method not found, whatever is declared
+//   FAKE_ACP_MODES=a,b,c          the session modes' ids (default,plan,yolo)
+//   FAKE_ACP_META_USAGE=json      a prompt's token counts, answered in `_meta.usage`
+//   FAKE_ACP_OPEN_LOG=file        `_meta` of each request that opens a session
+//   FAKE_ACP_PERMISSION_LOG=file  the option each permission request was answered with
+// A session opened with `_meta.yoloMode: true` asks no permission (false: asks again).
+// Prompts: "UNKNOWN_KINDS" sends updates, notifications and a request nobody
+// knows; "MODE_UPDATE" says a mode change as a message; "XAI_UPDATES" sends
+// `_x.ai/session/update` notifications.
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -31,6 +43,9 @@ let initialized = false;
 // ── Claude mode: transcripts are the store ──
 function transcriptPath(sessionId, cwd) {
   const projects = join(claudeDir, "projects");
+  // Like Claude: a session is opened from the project folder of the directory it is given, when it has a copy there.
+  const given = cwd && existsSync(cwd) ? join(projects, realpathSync(cwd).replace(/[^a-zA-Z0-9]/g, "-"), `${sessionId}.jsonl`) : undefined;
+  if (given && existsSync(given)) return given;
   if (existsSync(projects)) {
     for (const dir of readdirSync(projects)) {
       const candidate = join(projects, dir, `${sessionId}.jsonl`);
@@ -86,6 +101,15 @@ function requireAuth() {
     throw { code: -32000, message: "Authentication required", data: "no auth method id provided" };
   }
 }
+const modeIds = (process.env.FAKE_ACP_MODES ?? "default,plan,yolo").split(",");
+const missingMethods = new Set((process.env.FAKE_ACP_MISSING_METHODS ?? "").split(",").filter(Boolean));
+const yolo = new Set(); // sessions told `_meta.yoloMode: true` when opened
+function opened(method, params) {
+  if (process.env.FAKE_ACP_OPEN_LOG) appendFileSync(process.env.FAKE_ACP_OPEN_LOG, `${method} ${JSON.stringify(params._meta ?? null)}\n`);
+  const sessionId = params.sessionId;
+  if (sessionId && params._meta?.yoloMode === true) yolo.add(sessionId);
+  if (sessionId && params._meta?.yoloMode === false) yolo.delete(sessionId);
+}
 const running = new Map(); // sessionId -> { cancelled, handedOff }
 const pendingClientRequests = new Map();
 let nextId = 1;
@@ -115,11 +139,7 @@ function config(session, resumed = false) {
   return {
     modes: {
       currentModeId: session.mode,
-      availableModes: [
-        { id: "default", name: "Default" },
-        { id: "plan", name: "Plan" },
-        { id: "yolo", name: "YOLO" },
-      ],
+      availableModes: modeIds.map((id) => ({ id, name: { default: "Default", plan: "Plan", yolo: "YOLO" }[id] ?? id })),
     },
     configOptions: [
       {
@@ -222,10 +242,24 @@ async function runPrompt(sessionId, text) {
     const answer = await requestClient("session/request_permission", { sessionId, toolCall: { toolCallId: "toolu_bad", title: "Odd", kind: "execute" }, options: [{ optionId: "x", name: "X", kind: "weird" }] });
     update(sessionId, chunk("agent_message_chunk", `msg_${++messageCounter}`, `perm: ${answer?.outcome?.outcome} `));
   }
+  if (text.includes("UNKNOWN_KINDS")) {
+    for (const round of [1, 2]) {
+      update(sessionId, { sessionUpdate: "brand_new_kind", round });
+      send({ method: "vendor/progress", params: { sessionId, round } });
+    }
+    const answer = await requestClient("vendor/create_plan", { sessionId });
+    update(sessionId, chunk("agent_message_chunk", `msg_${++messageCounter}`, `refused: ${answer?.rpcError?.code} `));
+  }
+  if (text.includes("MODE_UPDATE")) update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "[MODE_UPDATE] plan" } });
+  if (text.includes("XAI_UPDATES")) {
+    send({ method: "_x.ai/session/update", params: { sessionId, update: { sessionUpdate: "retry_state", attempt: 1 } } });
+    send({ method: "_x.ai/session/update", params: { sessionId, update: { sessionUpdate: "retry_state", attempt: 2 } } });
+    send({ method: "_x.ai/session/update", params: { sessionId, update: { sessionUpdate: "turn_completed", usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 60 } } } });
+  }
   if (text.includes("RUN")) {
     const toolCallId = `toolu_${++messageCounter}`;
     update(sessionId, { sessionUpdate: "tool_call", toolCallId, title: "Run echo hi", kind: "execute", status: "pending", rawInput: { command: "echo hi" } });
-    const answer = await requestClient("session/request_permission", {
+    const answer = yolo.has(sessionId) ? { outcome: { outcome: "selected", optionId: "allow-unasked" } } : await requestClient("session/request_permission", {
       sessionId,
       toolCall: { toolCallId, title: "Run echo hi", kind: "execute", rawInput: { command: "echo hi" } },
       options: [
@@ -234,6 +268,7 @@ async function runPrompt(sessionId, text) {
         { optionId: "reject", name: "No", kind: "reject_once" },
       ],
     });
+    if (process.env.FAKE_ACP_PERMISSION_LOG) appendFileSync(process.env.FAKE_ACP_PERMISSION_LOG, `${answer?.outcome?.optionId ?? answer?.outcome?.outcome}\n`);
     const allowed = answer?.outcome?.outcome === "selected" && answer.outcome.optionId.startsWith("allow");
     update(sessionId, {
       sessionUpdate: "tool_call_update",
@@ -286,9 +321,13 @@ const handlers = {
       _meta: steering ? { claudeCode: { promptQueueing: true } } : {},
     },
     agentInfo: { name: "fake-acp", version: "1.2.3" },
-    authMethods: process.env.FAKE_ACP_CACHED_AUTH === "1"
-      ? [{ id: "cached_token", name: "Cached login" }, { id: "interactive", name: "Browser login" }]
-      : [{ id: "interactive", name: "Browser login" }],
+    // The last is ACP's terminal sign-in: this command, run with `login` after its arguments.
+    authMethods: process.env.FAKE_ACP_AUTH_METHODS ? JSON.parse(process.env.FAKE_ACP_AUTH_METHODS) : [
+      ...(process.env.FAKE_ACP_CACHED_AUTH === "1" ? [{ id: "cached_token", name: "Cached login" }] : []),
+      { id: "interactive", name: "Browser login" },
+      { id: "terminal", name: "Terminal login", type: "terminal", args: ["login"] },
+    ],
+    ...(process.env.FAKE_ACP_INIT_META ? { _meta: JSON.parse(process.env.FAKE_ACP_INIT_META) } : {}),
   }); },
   authenticate: async (params) => {
     if (process.env.FAKE_ACP_AUTH_LOG) appendFileSync(process.env.FAKE_ACP_AUTH_LOG, `${params.methodId}\n`);
@@ -302,9 +341,10 @@ const handlers = {
     requireOpenArgs(params);
     requireAuth();
     const sessionId = randomUUID();
-    sessions[sessionId] = { cwd: params.cwd, title: null, updatedAt: new Date().toISOString(), mode: "default", model: "fast", history: [] };
+    sessions[sessionId] = { cwd: params.cwd, title: null, updatedAt: new Date().toISOString(), mode: modeIds[0], model: "fast", history: [] };
     loaded.add(sessionId);
     persist();
+    opened("session/new", { ...params, sessionId });
     return { sessionId, ...config(sessions[sessionId]) };
   },
   "session/fork": (params) => {
@@ -325,6 +365,7 @@ const handlers = {
     requireOpenArgs(params);
     requireAuth();
     const session = requireSession(params);
+    opened("session/load", params);
     for (const entry of session.history) {
       if (entry.role === "user") update(params.sessionId, { ...chunk("user_message_chunk", entry.id, entry.text) });
       else if (entry.role === "agent") update(params.sessionId, chunk("agent_message_chunk", entry.id, entry.text));
@@ -340,10 +381,12 @@ const handlers = {
     requireAuth();
     if (process.env.FAKE_ACP_RESUME_LOG) appendFileSync(process.env.FAKE_ACP_RESUME_LOG, `${JSON.stringify(params._meta?.claudeCode?.options?.env ?? null)}\n`);
     if (claudeDir) {
+      if (process.env.FAKE_ACP_CLAUDE_RESUME_LOG) appendFileSync(process.env.FAKE_ACP_CLAUDE_RESUME_LOG, `${JSON.stringify({ sessionId: params.sessionId, cwd: params.cwd, meta: params._meta ?? null })}\n`);
       if (!existsSync(transcriptPath(params.sessionId, params.cwd) ?? "")) throw { code: -32002, message: `No conversation found with session ID: ${params.sessionId}` };
       sessions[params.sessionId] ??= { cwd: params.cwd, title: null, updatedAt: new Date().toISOString(), mode: "default", model: "fast", history: [] };
     }
     loaded.add(params.sessionId);
+    opened("session/resume", params);
     return config(requireSession(params), true);
   },
   "session/delete": (params) => {
@@ -366,7 +409,8 @@ const handlers = {
       if (!steering) throw { code: -32000, message: "a turn is already running" };
       current.handedOff = true;
     }
-    return { stopReason: await runPrompt(params.sessionId, text) };
+    const stopReason = await runPrompt(params.sessionId, text);
+    return { stopReason, ...(process.env.FAKE_ACP_META_USAGE ? { _meta: { usage: JSON.parse(process.env.FAKE_ACP_META_USAGE) } } : {}) };
   },
   // Grok's /btw: answered at once, from the session, without entering it.
   "_x.ai/btw": (params) => {
@@ -414,7 +458,7 @@ process.stdin.on("data", (data) => {
     Promise.resolve()
       .then(() => {
         if (process.env.FAKE_ACP_INIT_DELAY && message.method !== "initialize" && !initialized) throw { code: -32600, message: "request before initialize completed" };
-        if (!handler) throw { code: -32601, message: `Method not found: ${message.method}` };
+        if (!handler || missingMethods.has(message.method)) throw { code: -32601, message: `Method not found: ${message.method}` };
         return handler(message.params ?? {});
       })
       .then(

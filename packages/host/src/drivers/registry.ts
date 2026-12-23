@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import type { AgentDriver } from "./types.js";
 import type { AcpRemoteAgent } from "@linkshell/wire";
 import { AcpDriver, type AcpAgentSpec } from "./acp/driver.js";
@@ -5,6 +6,7 @@ import { AgyDriver, agySpec } from "./acp/agy.js";
 import { AntigravityDriver, antigravitySpec } from "./acp/antigravity.js";
 import { copilotAdapter } from "./acp/agents/copilot.js";
 import { cursorAdapter } from "./acp/agents/cursor.js";
+import { geminiAdapter } from "./acp/agents/gemini.js";
 import { grokAdapter } from "./acp/agents/grok.js";
 import { ClaudeDriver } from "./claude/driver.js";
 import { CodexDriver } from "./codex/driver.js";
@@ -16,11 +18,12 @@ import { CodexDriver } from "./codex/driver.js";
  * LinkShell's own UI rather than the agent's TUI. What an agent does beyond
  * plain ACP is its `adapter` (`acp/agents/`).
  */
-export const ACP_AGENTS: AcpAgentSpec[] = [
-  { id: "gemini", label: "Gemini", tier: "remote", command: "gemini", args: ["--acp"] },
+const BUILT_IN: AcpAgentSpec[] = [
+  { id: "gemini", label: "Gemini", tier: "remote", command: "gemini", args: ["--acp"], adapter: geminiAdapter },
   antigravitySpec(),
   agySpec(),
-  // Lists sessions over ACP (including ones made in its own CLI).
+  // `discover` starts the agent with the host, so sessions made in its own CLI show before it is first used here.
+  // The others are listed too once they run, if they declare `session/list`: starting each with the host is the cost left unpaid.
   { id: "copilot", label: "Copilot", tier: "remote", command: "copilot", args: ["--acp"], discover: true, adapter: copilotAdapter },
   { id: "grok", label: "Grok", tier: "remote", command: "grok", args: ["agent", "stdio"], discover: true, cachedAuthMethod: "cached_token", adapter: grokAdapter },
   { id: "opencode", label: "OpenCode", tier: "remote", command: "opencode", args: ["acp"] },
@@ -35,9 +38,16 @@ export const ACP_AGENTS: AcpAgentSpec[] = [
     id: "codebuddy",
     label: "CodeBuddy",
     tier: "remote",
-    command: "codebuddy",
-    args: ["--acp"],
-    alternatives: [{ command: "codebuddy-code", args: ["--acp"] }],
+    // `codebuddy --acp` serves the directory it was started in and no other; this entry point serves a session in any
+    // (codebuddy.ai/docs/cli/acp). It passes its arguments on to the server, so no flag is known to print a version and exit.
+    command: "codebuddy-acp-server",
+    args: [],
+    version: false,
+    // An install from before that entry point: one process, so sessions outside its directory may be refused.
+    alternatives: [
+      { command: "codebuddy", args: ["--acp"] },
+      { command: "codebuddy-code", args: ["--acp"] },
+    ],
   },
   {
     id: "qoder",
@@ -69,9 +79,18 @@ export const ACP_AGENTS: AcpAgentSpec[] = [
   { id: "deepseek", label: "DeepSeek", tier: "remote", command: "dsh", args: ["--profile", "acp"] },
   // glm-acp-agent enters the ACP stdio loop for unknown flags (including --version); --help exits 0 immediately.
   { id: "glm", label: "GLM", tier: "remote", command: "glm-acp-agent", args: [], version: { command: "glm-acp-agent", args: ["--help"] } },
-  { id: "iflow", label: "iFlow", tier: "remote", command: "iflow", args: ["--experimental-acp"] },
   { id: "comate", label: "Comate", tier: "remote", command: "comate-acp", args: [] },
 ];
+
+/** What a file path names an agent by: its id, and the command it is installed as. */
+const namesOf = (spec: { id: string; command: string }): string[] => [...new Set([spec.id, basename(spec.command)].map((name) => name.toLowerCase()).filter(Boolean))];
+const OTHER_VENDORS = ["codex", "claude"];
+
+/** The built-in agents, each knowing the others' names: a fallback command found on PATH is not taken for one of theirs (see `AcpDriver`). */
+export const ACP_AGENTS: AcpAgentSpec[] = BUILT_IN.map((spec) => ({
+  ...spec,
+  otherAgents: [...OTHER_VENDORS, ...BUILT_IN.filter((other) => other !== spec).flatMap(namesOf)].filter((name) => !namesOf(spec).includes(name)),
+}));
 
 export interface DefaultDriverOptions {
   agents?: AcpRemoteAgent[];
