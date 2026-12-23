@@ -19,6 +19,7 @@ import { loginWithOAuth, loginWithPassword, openInBrowser } from "./sign-in.js";
 import { LoginError } from "./login-error.js";
 import { runLogout } from "./logout.js";
 import { isHostStarting } from "../utils/daemon.js";
+import { parsePid } from "../utils/pid.js";
 import { followAccountGateway, refreshGateway, resolveHostMode, silenceSqliteWarning } from "./host.js";
 import { DesktopClientState, validStorageKey } from "./desktop-workspace-state.js";
 import { HostControlWatcher, type HostLiveState } from "./desktop-host-watcher.js";
@@ -317,8 +318,8 @@ function readHomeHostPid(home: string): number | null {
   try {
     const file = join(home, "host.pid");
     if (!existsSync(file)) return null;
-    const pid = Number(readFileSync(file, "utf8").trim());
-    if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+    const pid = parsePid(readFileSync(file, "utf8"));
+    if (pid === null) return null;
     if (statSync(file).mtimeMs < Date.now() - uptime() * 1000 - 60_000) return null;
     process.kill(pid, 0);
     return pid;

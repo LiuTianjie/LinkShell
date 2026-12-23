@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { createRequire } from "node:module";
 import { homedir, uptime } from "node:os";
 import { execFileSync, spawn } from "node:child_process";
+import { parsePid } from "./pid.js";
 
 const LINKSHELL_DIR = process.env.LINKSHELL_HOME || join(homedir(), ".linkshell");
 
@@ -197,8 +198,7 @@ export function readHostOwner(pid: number): string | undefined {
   } catch { return undefined; }
 }
 
-// "bridge" is the 1.x daemon: nothing starts one any more, but `linkshell stop` still ends one left running.
-export type ServiceName = "gateway" | "bridge" | "host";
+export type ServiceName = "gateway" | "host";
 
 function pidFile(service: ServiceName): string {
   return join(LINKSHELL_DIR, `${service}.pid`);
@@ -206,11 +206,6 @@ function pidFile(service: ServiceName): string {
 
 function logFile(service: ServiceName): string {
   return join(LINKSHELL_DIR, `${service}.log`);
-}
-
-/** 1.x kept a `<service>.json` beside its pid file; removed with it. */
-function metadataFile(service: ServiceName): string {
-  return join(LINKSHELL_DIR, `${service}.json`);
 }
 
 /** ~/.linkshell, or LINKSHELL_HOME. */
@@ -380,11 +375,7 @@ export function matchesServiceProcess(service: ServiceName, commandLine: string,
   if (service === "host") {
     return cmd.includes("--_foreground-host") || (lower.includes("linkshell") && /\bhost\b/.test(lower));
   }
-  if (service === "gateway") {
-    return cmd.includes("--_foreground-gw") || (lower.includes("linkshell") && /\bgateway\b/.test(lower));
-  }
-  // Require `linkshell` for legacy 1.x bridge daemons so unrelated processes (e.g. homebridge, adb-bridge) are never matched.
-  return cmd.includes("--_foreground-bridge") || (lower.includes("linkshell") && /\bbridge\b/.test(lower));
+  return cmd.includes("--_foreground-gw") || (lower.includes("linkshell") && /\bgateway\b/.test(lower));
 }
 
 function readSavedHostEntry(pid: number, home = LINKSHELL_DIR): string | undefined {
@@ -413,6 +404,10 @@ export function verifyDaemonIdentity(
   return matchesServiceProcess(service, cmdline, savedEntry);
 }
 
+/**
+ * Stricter than `isPidAlive`, for a daemon this user started: one that can't be signalled (EPERM)
+ * is someone else's process under a reused pid, and a Linux zombie no longer runs.
+ */
 function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -434,8 +429,8 @@ export function readPid(service: ServiceName): number | null {
   try {
     const file = pidFile(service);
     if (!existsSync(file)) return null;
-    const pid = Number(readFileSync(file, "utf8").trim());
-    if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+    const pid = parsePid(readFileSync(file, "utf8"));
+    if (pid === null) return null;
     // Written before the computer last started (a logoff or power cut left it): whatever runs under
     // that pid now is some other process, and believing it would keep the host from being started.
     if (statSync(file).mtimeMs < Date.now() - uptime() * 1000 - 60_000) {
@@ -467,7 +462,6 @@ export function readPid(service: ServiceName): number | null {
 
 export function removePid(service: ServiceName): void {
   try { unlinkSync(pidFile(service)); } catch {}
-  try { unlinkSync(metadataFile(service)); } catch {}
   if (service === "host") {
     try { unlinkSync(hostLaunchFile); } catch {}
     clearHostLaunchState(LINKSHELL_DIR);
@@ -741,8 +735,7 @@ export async function stopDaemonAndWait(
   if (!verifyDaemonIdentity(service, pid)) {
     // Never signal an unrelated process if a PID was recycled.
     try {
-      const filePid = Number(readFileSync(pidFile(service), "utf8").trim());
-      if (filePid === pid) removePid(service);
+      if (parsePid(readFileSync(pidFile(service), "utf8")) === pid) removePid(service);
     } catch {}
     return false;
   }

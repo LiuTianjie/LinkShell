@@ -32,6 +32,7 @@ import {
 } from "../commands/service.js";
 import { verifyUpdateAccount, type UpdateAccount } from "./update-account.js";
 import * as daemon from "./daemon.js";
+import { isPidAlive } from "./pid.js";
 import { isMacApplicationsBundle, standaloneBundle } from "./standalone.js";
 
 const execFileAsync = promisify(execFile);
@@ -120,16 +121,6 @@ const DEFAULT_POLL_INTERVAL_MS = 150;
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
-}
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
 }
 
 export function readLocalMachineId(home: string): string | undefined {

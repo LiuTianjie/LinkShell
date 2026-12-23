@@ -93,12 +93,6 @@ These are device-to-driver integration results, including actual taps, reconnect
 
 All isolated child processes, validation hosts, logs and temporary trial files from this follow-up were removed. The existing development host remains running with the handoff fix, and the installed phone app is retained.
 
-## Prepared Codex desktop compatibility patch
-
-[`scripts/compat/codex-async-question-selection.mjs`](../../scripts/compat/codex-async-question-selection.mjs) reads the installed desktop asset and prepares a reviewable patch manifest. It never repacks, signs, restarts or modifies the application. The companion test has seven passing cases against an isolated execution of the installed reconciliation function: confirmed answers clear selection, unanswered siblings and newly edited drafts remain, and unrecognized layouts are rejected.
-
-The examined build is 26.1007.71326 (`com.openai.codex`, locally installed as `/Applications/ChatGPT.app`). The target is `webview/assets/app-initial-1ab6fbe93c4f.js`; its source SHA-256 is `f3d5fedc993d0ead2720c9877d8c72a82dc5fb2d935f13ad9426e6964fb6f105`. This is version-specific. The patch remains **uninstalled**, so the official desktop async-question dismissal problem is not claimed fixed on the live app. Applying it would change the signed desktop bundle and require re-signing and restarting; that separate action awaits the user's choice.
-
 ## Real installed agents and home presentation follow-up
 
 The isolated source Host exercised the installed Codex 0.162.1, Antigravity 2.24.0, Grok 1.0.60, Gemini 0.62.0 and Copilot 1.0.98 against their real model services. Each completed an initial turn retaining a test token. Codex, Antigravity and Grok then emitted actual structured single-choice questions; Gemini and Copilot emitted actual permission requests. Copilot explicitly reported that its ACP session does not expose a native ask-user tool. OpenCode and Cursor were not installed. The `agent` executable on this machine is Grok, so its presence must not be reported as Cursor availability.

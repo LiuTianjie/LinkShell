@@ -84,7 +84,7 @@ describe("models for a new session", () => {
     const { store, call } = setup({ sessionPreferences: preferences });
     store.setState({ machine: { machineId: "mac", hostname: "Mac", platform: "darwin", hostVersion: "test", agents: [] } });
     call.mockImplementation(async (method) => {
-      if (method === "agents.models") throw RpcError.app("model_list_failed", "模型列表暂时不可用");
+      if (method === "agents.models") throw RpcError.app("internal", "模型列表暂时不可用");
       return { session };
     });
     await expect(store.getState().createSession({ agent: "codex", cwd: "/work" })).resolves.toEqual(session);

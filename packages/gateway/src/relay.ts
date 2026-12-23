@@ -62,10 +62,6 @@ export interface GatewayOptions {
   shutdownGraceMs?: number;
   /** Per-IP `pair.claim` cap for non-loopback clients (default 60 per minute). */
   pairClaimIpLimit?: { max: number; windowMs: number };
-  /** @deprecated No longer used since slow receivers are closed rather than pausing senders. */
-  stalledPeerMs?: number;
-  /** @deprecated No longer used since slow receivers are closed rather than pausing senders. */
-  slowPeerMs?: number;
 }
 
 export interface GatewayStats {

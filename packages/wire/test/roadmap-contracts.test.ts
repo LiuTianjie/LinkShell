@@ -28,8 +28,8 @@ describe("HOST_PROTOCOL & sacred invariants", () => {
     expect(RELAY_PATH).toBe("/v2/connect");
   });
 
-  it("declares all 30 formal AppErrorCode values and tags closed RpcPeer requests", async () => {
-    expect(appErrorCodeSchema.options).toHaveLength(30);
+  it("declares all 29 formal AppErrorCode values and tags closed RpcPeer requests", async () => {
+    expect(appErrorCodeSchema.options).toHaveLength(29);
     for (const code of [
       "invalid_params",
       "not_found",
@@ -48,7 +48,6 @@ describe("HOST_PROTOCOL & sacred invariants", () => {
       "git_failed",
       "history_unavailable",
       "host_outdated",
-      "model_list_failed",
       "not_a_repo",
       "not_logged_in",
       "permission_denied",

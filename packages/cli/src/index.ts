@@ -494,17 +494,13 @@ program
   .command("stop")
   .description("Stop all running LinkShell processes (service-aware)")
   .action(async () => {
-    const { stopDaemon } = await import("./utils/daemon.js");
     const { stopHost } = await import("./commands/host.js");
     const { stopGateway } = await import("./commands/gateway.js");
     const hostResult = await stopHost();
-    // A bridge left running by a 1.x install: nothing else here can end it.
-    const bridgeStopped = stopDaemon("bridge");
     const gatewayResult = await stopGateway();
     if (hostResult.stopped) process.stderr.write(hostResult.managed ? "  Host service stopped.\n" : "  Host stopped.\n");
-    if (bridgeStopped) process.stderr.write("  1.x bridge stopped.\n");
     if (gatewayResult.stopped) process.stderr.write(gatewayResult.managed ? "  Gateway service stopped.\n" : "  Gateway server stopped.\n");
-    if (!hostResult.stopped && !bridgeStopped && !gatewayResult.stopped) {
+    if (!hostResult.stopped && !gatewayResult.stopped) {
       process.stderr.write("  No running processes found.\n");
     }
   });

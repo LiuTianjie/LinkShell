@@ -4,6 +4,7 @@ import { delimiter, dirname, join } from "node:path";
 import { loadAuth } from "../auth.js";
 import * as daemon from "../utils/daemon.js";
 import { stdoutStyle } from "../utils/format.js";
+import { isPidAlive, parsePid } from "../utils/pid.js";
 import { hostRuntimeOk, resolveGateway, silenceSqliteWarning, withRunningHost } from "./host.js";
 
 const requireFromCli = createRequire(import.meta.url);
@@ -29,16 +30,6 @@ function fileSize(path: string): number | undefined {
     return existsSync(path) ? statSync(path).size : undefined;
   } catch {
     return undefined;
-  }
-}
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
@@ -240,8 +231,7 @@ export function inspectLocalState(options: {
   let pidFileExists = false;
   if (existsSync(pidPath)) {
     pidFileExists = true;
-    const parsed = Number(readFileSync(pidPath, "utf8").trim());
-    if (Number.isSafeInteger(parsed) && parsed > 0) rawPid = parsed;
+    rawPid = parsePid(readFileSync(pidPath, "utf8")) ?? undefined;
   }
   const pidAlive = rawPid !== undefined && isPidAlive(rawPid);
   const isPipe = options.hostSocket.startsWith("\\\\.\\pipe\\");

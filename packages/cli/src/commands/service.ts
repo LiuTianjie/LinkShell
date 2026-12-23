@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import { homedir, userInfo } from "node:os";
 import { posix, win32 } from "node:path";
 import { stdoutStyle } from "../utils/format.js";
+import { parsePid } from "../utils/pid.js";
 import { standaloneBundle } from "../utils/standalone.js";
 
 export type ServicePlatform = "darwin" | "linux" | "win32";
@@ -850,8 +851,8 @@ export async function stopHostByPidFile(
   const pidFile = platformPath(platform).join(linkshellHome, "host.pid");
   if (!fsImpl.existsSync(pidFile)) return false;
 
-  const pid = Number(fsImpl.readFileSync(pidFile, "utf8").trim());
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  const pid = parsePid(fsImpl.readFileSync(pidFile, "utf8"));
+  if (pid === null) return false;
   try {
     process.kill(pid, 0);
   } catch {

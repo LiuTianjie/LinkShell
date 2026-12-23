@@ -53,7 +53,6 @@ describe("background processes", () => {
   it("takes a pid file that isn't a pid for no daemon", () => {
     writeFileSync(join(home, "gateway.pid"), "not a pid");
     expect(daemon.readPid("gateway")).toBeNull();
-    expect(daemon.readPid("bridge")).toBeNull();
   });
 
   it("has nothing to stop when the daemon is gone", () => {
@@ -337,14 +336,5 @@ describe("Windows identity verification and tightened legacy bridge matching", (
         readWindowsProcess: () => undefined,
       }),
     ).toBe(false);
-  });
-
-  it("requires linkshell in legacy bridge process matching so unrelated bridge processes are never killed", () => {
-    expect(daemon.matchesServiceProcess("bridge", "node /opt/linkshell/index.js bridge")).toBe(true);
-    expect(daemon.matchesServiceProcess("bridge", "node /opt/app.js --_foreground-bridge")).toBe(true);
-    expect(daemon.matchesServiceProcess("bridge", "/usr/bin/homebridge -U /var/lib/homebridge")).toBe(false);
-    expect(daemon.matchesServiceProcess("bridge", "/usr/local/bin/adb-bridge --daemon")).toBe(false);
-    expect(daemon.matchesServiceProcess("bridge", "/usr/bin/bridge monitor")).toBe(false);
-    expect(daemon.matchesServiceProcess("bridge", "node /opt/linkshell/index.js host --_foreground-host")).toBe(false);
   });
 });

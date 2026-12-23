@@ -75,7 +75,6 @@ export const appErrorCodeSchema = z.enum([
   "history_unavailable",
   /** Client called an RPC method not implemented by an older host. */
   "host_outdated",
-  "model_list_failed",
   "not_a_repo",
   "not_logged_in",
   "permission_denied",
