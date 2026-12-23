@@ -7,6 +7,7 @@ settings:
 overrides:
   '@modelcontextprotocol/sdk': 1.32.1
   proxy-addr: 2.0.8
+  cross-spawn@<7.1.1: 7.1.2
 
 patchedDependencies:
   expo-screen-orientation@57.0.2:
@@ -311,8 +312,8 @@ importers:
         specifier: 0.35.5
         version: 0.35.5(@types/node@22.19.17)
       ws:
-        specifier: ^8.18.1
-        version: 8.20.0
+        specifier: ^8.23.0
+        version: 8.23.4
 
   apps/windows: {}
 
@@ -337,8 +338,8 @@ importers:
         specifier: ^0.12.0
         version: 0.12.0
       ws:
-        specifier: ^8.21.0
-        version: 8.22.0
+        specifier: ^8.23.0
+        version: 8.23.4
     devDependencies:
       '@types/ws':
         specifier: ^8.5.14
@@ -356,8 +357,8 @@ importers:
         specifier: workspace:*
         version: link:../wire
       parse5:
-        specifier: 7.3.0
-        version: 7.3.0
+        specifier: 8.1.1
+        version: 8.1.1
       zustand:
         specifier: ^5.0.8
         version: 5.0.15(@types/react@19.2.14)(react@19.2.3)(use-sync-external-store@1.6.0(react@19.2.3))
@@ -375,8 +376,8 @@ importers:
         specifier: ^0.22.9
         version: 0.22.9
       ws:
-        specifier: ^8.21.0
-        version: 8.22.0
+        specifier: ^8.23.0
+        version: 8.23.4
 
   packages/gateway:
     dependencies:
@@ -384,8 +385,8 @@ importers:
         specifier: workspace:*
         version: link:../wire
       ws:
-        specifier: ^8.21.0
-        version: 8.22.0
+        specifier: ^8.23.0
+        version: 8.23.4
     devDependencies:
       '@types/ws':
         specifier: ^8.5.14
@@ -421,8 +422,8 @@ importers:
         specifier: ^6.0.0
         version: 6.0.0
       cross-spawn:
-        specifier: 7.0.6
-        version: 7.0.6
+        specifier: 7.1.2
+        version: 7.1.2
       node-pty:
         specifier: ^1.1.0
         version: 1.1.0
@@ -436,8 +437,8 @@ importers:
         specifier: ^0.22.9
         version: 0.22.9
       ws:
-        specifier: ^8.21.0
-        version: 8.22.0
+        specifier: ^8.23.0
+        version: 8.23.4
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -3480,8 +3481,8 @@ packages:
   cross-fetch@3.2.0:
     resolution: {integrity: sha512-Q+xVJLoGOeIMXZmbUK4HYk+69cQH6LudR0Vu/pRm2YlU/hDV9CiS0gKUMaWY5f2NeUH9C1nV3bsTlCo0FsTV1Q==}
 
-  cross-spawn@7.0.6:
-    resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
+  cross-spawn@7.1.2:
+    resolution: {integrity: sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==}
     engines: {node: '>= 8'}
 
   css-in-js-utils@3.1.0:
@@ -6506,8 +6507,8 @@ packages:
       utf-8-validate:
         optional: true
 
-  ws@8.20.0:
-    resolution: {integrity: sha512-sAt8BhgNbzCtgGbt2OxmpuryO63ZoDk/sqaB/znQm94T4fCEsy/yV+7CdC1kJhOU9lboAEU7R3kquuycDoibVA==}
+  ws@8.22.0:
+    resolution: {integrity: sha512-Ydggc987+RO0AnWtZ/7Wq9FtNvcrL1b/RO0ud9mWjUPgDrsAAwQSF51sm2hm1XofbU/4jkpGEsLFsZZxU+1DOg==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -6518,8 +6519,8 @@ packages:
       utf-8-validate:
         optional: true
 
-  ws@8.22.0:
-    resolution: {integrity: sha512-Ydggc987+RO0AnWtZ/7Wq9FtNvcrL1b/RO0ud9mWjUPgDrsAAwQSF51sm2hm1XofbU/4jkpGEsLFsZZxU+1DOg==}
+  ws@8.23.4:
+    resolution: {integrity: sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -7838,7 +7839,7 @@ snapshots:
       '@expo/router-server': 57.0.11(@expo/metro-runtime@57.0.16)(expo-constants@57.0.20)(expo-font@57.0.4)(expo-router@57.0.24)(expo-server@57.0.3)(expo@57.0.26)(react-dom@19.2.5(react@19.2.3))(react@19.2.3)
       '@expo/schema-utils': 57.0.2
       '@expo/spawn-async': 1.8.0
-      '@expo/ws-tunnel': 2.0.0(ws@8.22.0)
+      '@expo/ws-tunnel': 2.0.0(ws@8.23.4)
       '@expo/xcpretty': 4.4.5
       '@react-native/dev-middleware': 0.86.3
       accepts: 1.3.8
@@ -7876,7 +7877,7 @@ snapshots:
       terminal-link: 2.1.1
       toqr: 0.1.1
       wrap-ansi: 7.0.0
-      ws: 8.22.0
+      ws: 8.23.4
       zod: 3.25.76
     optionalDependencies:
       expo-router: 57.0.24(9199ea65140d68026e09bd38ae206a09)
@@ -8196,7 +8197,7 @@ snapshots:
 
   '@expo/spawn-async@1.8.0':
     dependencies:
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
 
   '@expo/sudo-prompt@9.3.2': {}
 
@@ -8215,9 +8216,9 @@ snapshots:
       - '@types/react'
       - '@types/react-dom'
 
-  '@expo/ws-tunnel@2.0.0(ws@8.22.0)':
+  '@expo/ws-tunnel@2.0.0(ws@8.23.4)':
     dependencies:
-      ws: 8.22.0
+      ws: 8.23.4
 
   '@expo/xcpretty@4.4.5':
     dependencies:
@@ -8424,7 +8425,7 @@ snapshots:
       ajv-formats: 3.0.1(ajv@8.18.0)
       content-type: 1.0.5
       cors: 2.8.6
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       eventsource: 3.0.7
       eventsource-parser: 3.0.8
       express: 5.2.1
@@ -8927,7 +8928,7 @@ snapshots:
 
   '@react-native/debugger-shell@0.86.3':
     dependencies:
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       debug: 4.4.3
       fb-dotslash: 0.5.8
     transitivePeerDependencies:
@@ -8946,7 +8947,7 @@ snapshots:
       nullthrows: 1.1.1
       open: 7.4.2
       serve-static: 1.16.3
-      ws: 7.5.10
+      ws: 7.5.15
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -9910,7 +9911,7 @@ snapshots:
       - encoding
     optional: true
 
-  cross-spawn@7.0.6:
+  cross-spawn@7.1.2:
     dependencies:
       path-key: 3.1.1
       shebang-command: 2.0.0
@@ -10182,7 +10183,7 @@ snapshots:
       '@humanwhocodes/retry': 0.4.3
       '@types/estree': 1.0.8
       ajv: 6.15.0
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       debug: 4.4.3
       escape-string-regexp: 4.0.0
       eslint-scope: 9.1.2
@@ -11930,7 +11931,7 @@ snapshots:
       serialize-error: 2.1.0
       source-map: 0.5.7
       throat: 5.0.0
-      ws: 7.5.10
+      ws: 7.5.15
       yargs: 17.7.2
     transitivePeerDependencies:
       - bufferutil
@@ -11975,7 +11976,7 @@ snapshots:
       serialize-error: 2.1.0
       source-map: 0.5.7
       throat: 5.0.0
-      ws: 7.5.10
+      ws: 7.5.15
       yargs: 17.7.2
     transitivePeerDependencies:
       - bufferutil
@@ -12578,7 +12579,7 @@ snapshots:
   react-devtools-core@6.1.5:
     dependencies:
       shell-quote: 1.8.3
-      ws: 7.5.10
+      ws: 7.5.15
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
@@ -13939,9 +13940,9 @@ snapshots:
 
   ws@7.5.15: {}
 
-  ws@8.20.0: {}
-
   ws@8.22.0: {}
+
+  ws@8.23.4: {}
 
   xcode@3.0.1:
     dependencies:
