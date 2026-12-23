@@ -8,7 +8,7 @@ import { DesktopIcon } from "../icons";
 import { cn } from "./utils";
 import { usePrimitiveLabels } from "./labels";
 
-export type SortDirection = "asc" | "desc";
+type SortDirection = "asc" | "desc";
 
 export interface DataTableColumn<Row> {
   id: string;
@@ -23,7 +23,7 @@ export interface DataTableColumn<Row> {
   cellClassName?: string;
 }
 
-export interface DataTableProps<Row>
+interface DataTableProps<Row>
   extends Omit<HTMLAttributes<HTMLDivElement>, "children"> {
   columns: DataTableColumn<Row>[];
   rows: Row[];

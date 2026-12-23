@@ -1,20 +1,5 @@
-/**
- * Maximum single attachment size (20 MB) to stay safely below the Host's 32 MB and
- * Gateway's 48 MB encrypted/base64 frame ceilings. Direct `fs.upload` allows up to 30 MB.
- */
-export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
-export const MAX_RPC_UPLOAD_BYTES = 30 * 1024 * 1024;
-export const MAX_ATTACHMENT_LABEL = "20 MB";
-
 const MAX_IMAGE_SIDE = 2048;
 const RECOMPRESS_ABOVE = 1.5 * 1024 * 1024;
-
-export function validateAttachmentSize(file: { size: number; name: string }, maxBytes = MAX_ATTACHMENT_BYTES): void {
-  if (file.size > maxBytes) {
-    const limitMb = Math.round(maxBytes / (1024 * 1024));
-    throw new Error(`文件「${file.name}」超过 ${limitMb} MB 大小上限`);
-  }
-}
 
 /**
  * Shrinks PNG/JPEG/WebP images so the longest side fits within 2048px while preserving

@@ -3,61 +3,28 @@
 // HTML head injection, and JSON-RPC dispatch to `@linkshell/client-core`'s `McpAppBridgeCore`.
 
 import {
-  MCP_APP_PROTOCOL,
-  MCP_APP_SUPPORTED_VERSIONS,
   McpAppBridgeCore,
-  McpBridgeError,
   appCsp,
   appResourceMeta,
   buildAppDocument,
   decodeBase64Utf8,
   isAppPage,
-  isMcpAppsCapable,
   isSafeExternalUrl,
   mcpAppTabId,
-  mcpAppTitle,
   mcpContentBlocks as extractCoreMcpContentBlocks,
-  negotiateMcpAppProtocolVersion,
-  type AppCsp,
   type AppHostContext as CoreAppHostContext,
-  type AppSizeNotification,
   type McpAppBridgeHandlers,
   type McpJsonRpcMessage,
   type McpProtocolNegotiation,
 } from "@linkshell/client-core";
 
 export {
-  MCP_APP_PROTOCOL,
-  MCP_APP_SUPPORTED_VERSIONS,
-  McpAppBridgeCore,
-  McpBridgeError,
   appCsp,
   appResourceMeta,
-  buildAppDocument,
   decodeBase64Utf8,
   isAppPage,
-  isMcpAppsCapable,
   isSafeExternalUrl,
-  mcpAppTabId,
-  mcpAppTitle,
-  negotiateMcpAppProtocolVersion,
-  type AppCsp,
-  type AppSizeNotification,
-  type McpAppBridgeHandlers,
-  type McpJsonRpcMessage,
-  type McpProtocolNegotiation,
 };
-
-export interface AppTab {
-  id: string;
-  server: string;
-  uri: string;
-  title: string;
-  toolName?: string;
-  callId?: string;
-  input?: Record<string, unknown>;
-  result?: unknown;
-}
 
 export function appTabId(server: string, uri: string, callId?: string): string {
   return mcpAppTabId(server, uri, callId);
@@ -67,7 +34,7 @@ export function appDocument(html: string, csp: string): string {
   return buildAppDocument(html, csp);
 }
 
-export interface McpExtractedBlock {
+interface McpExtractedBlock {
   type: "text" | "image";
   text?: string;
   mimeType?: string;
@@ -91,7 +58,7 @@ export interface AppHostContext extends Omit<CoreAppHostContext, "platform"> {
   platform: "desktop";
 }
 
-export type AppBridgeHandlers = McpAppBridgeHandlers;
+type AppBridgeHandlers = McpAppBridgeHandlers;
 
 export class AppBridge {
   private readonly core: McpAppBridgeCore;

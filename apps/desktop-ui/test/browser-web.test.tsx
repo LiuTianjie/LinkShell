@@ -19,7 +19,7 @@ import {
   engine,
   handleAccountOAuthCallback,
   loadDeviceIdentity,
-  management,
+  managementStore,
   readLocal,
   resetDesktopStorageForTests,
   resetManagementStoreForTests,
@@ -402,7 +402,7 @@ describe("Unified Browser Workspace (@linkshell/desktop-ui in data-shell='browse
 
     // Verify Browser Shell (`data-shell="browser"`):
     // 1. Empty browser home renders Connect Computer onboarding, NEVER "本机服务已停止".
-    management.setState({ starting: false, snapshot: undefined, problem: undefined });
+    managementStore.setState({ starting: false, snapshot: undefined, problem: undefined });
     mount(
       <>
         <DesktopAppShell platformOverride="macos" />

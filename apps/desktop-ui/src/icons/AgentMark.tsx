@@ -79,7 +79,7 @@ function adaptAgentGlyphMarkup(
   return svg;
 }
 
-export interface AgentMarkProps {
+interface AgentMarkProps {
   agent: string;
   size?: DesktopIconSize | number;
   className?: string;

@@ -26,8 +26,6 @@ export {
   attentionEvents,
   attentionPhase,
   attentionPhases,
-  type AttentionEvent,
-  type AttentionPhase,
 };
 
 const OUTCOME: Record<Locale, { finished: string; failed: string }> = {
@@ -59,18 +57,18 @@ export function attentionMessage(
   return { title: sessionTitle(session), body: folder ? `${label} · ${folder}` : label };
 }
 
-export interface BrowserNotificationInstance {
+interface BrowserNotificationInstance {
   onclick: ((this: unknown, ev: Event) => unknown) | null;
   onclose?: ((this: unknown, ev: Event) => unknown) | null;
   close?: () => void;
 }
 
-export interface BrowserNotificationCtor {
+interface BrowserNotificationCtor {
   readonly permission: NotificationPermission;
   new (title: string, options?: NotificationOptions): BrowserNotificationInstance;
 }
 
-export interface BrowserAttentionEnv {
+interface BrowserAttentionEnv {
   document?: Pick<Document, "title" | "visibilityState"> & {
     hasFocus?: () => boolean;
   };
@@ -79,7 +77,7 @@ export interface BrowserAttentionEnv {
   onSelectSession?: (computerKey: string, sessionId: string) => void;
 }
 
-export interface AttentionDeps {
+interface AttentionDeps {
   post?: (message: Record<string, unknown>) => boolean;
   /** Single-connection subscription override (kept for test harnesses). */
   subscribeConnection?: (listener: (connection: Connection | undefined) => void) => () => void;

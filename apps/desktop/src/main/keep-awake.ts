@@ -1,6 +1,6 @@
 import type { PowerSaveBlocker } from "electron";
 
-export type KeepAwakeMode = "smart" | "always" | "off";
+type KeepAwakeMode = "smart" | "always" | "off";
 
 export function normalizeKeepAwakeMode(value: unknown): KeepAwakeMode {
   if (value === "always" || value === true) return "always";

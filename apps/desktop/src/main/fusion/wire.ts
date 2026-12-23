@@ -7,8 +7,8 @@ import { connect, type TLSSocket } from "node:tls";
  * packages/host/src/fusion-wire.ts is the same code for the Windows remote's side.
  */
 export const FUSION_PSK_IDENTITY = "linkshell-fusion-v1";
-export const FUSION_PSK_LABEL = "linkshell-fusion-psk-v1";
-export const FUSION_MAX_FRAME = 16 << 20;
+const FUSION_PSK_LABEL = "linkshell-fusion-psk-v1";
+const FUSION_MAX_FRAME = 16 << 20;
 export const FUSION_MAX_FILE_CLIPBOARD = 50 << 20;
 export const FUSION_FILE_CLIPBOARD_CHUNK_BYTES = 512 << 10;
 export const FUSION_MAX_FILE_CLIPBOARD_FILES = 256;

@@ -20,7 +20,7 @@ import {
 } from "./side-chat-store";
 import type { InspectorSessionActions } from "./use-inspector-connection";
 
-export interface SideChatTabPanelProps {
+interface SideChatTabPanelProps {
   computerKey?: string;
   online: boolean;
   sessionId?: string;

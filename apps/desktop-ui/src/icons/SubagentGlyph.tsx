@@ -3,7 +3,7 @@ import { subagentGlyphs } from "../../../client/src/theme/subagent-glyphs";
 import { resolveIconMetrics, type DesktopIconSize } from "./DesktopIcon";
 import { renderTrustedSvg } from "./svg-ast";
 
-export type SubagentSeed = string | readonly [sessionId: string | undefined, toolCallId: string];
+type SubagentSeed = string | readonly [sessionId: string | undefined, toolCallId: string];
 
 /**
  * Deterministic FNV-1a 32-bit hash matching `apps/client/src/components/subagent-glyph.tsx`
@@ -31,7 +31,7 @@ export function subagentGlyphIndex(
   return (hash >>> 0) % subagentGlyphs.length;
 }
 
-export interface SubagentGlyphProps {
+interface SubagentGlyphProps {
   seed?: SubagentSeed;
   sessionId?: string;
   toolCallId?: string;

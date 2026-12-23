@@ -13,7 +13,7 @@ import { Badge, Button, CopyButton, Field, IconButton, Input } from "../../primi
 import { isImeComposing } from "../../primitives/utils";
 import { useSystemI18n } from "./system-i18n";
 
-export type OAuthProvider = "github" | "google";
+type OAuthProvider = "github" | "google";
 
 const SIGN_UP_URLS = {
   zh: "https://itool.tech/zh/register",
@@ -69,7 +69,7 @@ function ExternalTextLink({
   );
 }
 
-export interface SignInFormProps {
+interface SignInFormProps {
   pending?: SignInMethod;
   link?: string;
   error?: string;

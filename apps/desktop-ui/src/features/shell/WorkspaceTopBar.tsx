@@ -24,7 +24,7 @@ import {
   useConnectionStore,
 } from "./shell-helpers";
 
-export interface WorkspaceTopBarProps {
+interface WorkspaceTopBarProps {
   onToggleSidebar?: () => void;
   onRequestNewSession: (computerKey?: string, cwd?: string) => void;
   renderSessionHeaderActions?: (props: {

@@ -28,7 +28,7 @@ const PAIRED_DIALOG_CLOSE_MS = 2_500;
  * Renders `PairingOffer.qr` (`boolean[][]`) as a single crisp SVG path inside a
  * light `#ffffff` quiet-zone chip so phone cameras scan reliably in both Light and Dark themes.
  */
-export function QrMatrixSvg({
+function QrMatrixSvg({
   modules,
   label,
 }: {
@@ -71,14 +71,14 @@ function useSecondTicker(active: boolean): number {
   return now;
 }
 
-export function formatCountdownMmSs(remainingSeconds: number): string {
+function formatCountdownMmSs(remainingSeconds: number): string {
   const clamped = Math.max(0, Math.floor(remainingSeconds));
   const minutes = String(Math.floor(clamped / 60)).padStart(2, "0");
   const seconds = String(clamped % 60).padStart(2, "0");
   return `${minutes}:${seconds}`;
 }
 
-export function PairingOfferCard({
+function PairingOfferCard({
   offer,
   remainingSeconds,
   variant = "inline",

@@ -39,7 +39,7 @@ function formatClock(ms: number): string {
 const MAX_SUBAGENT_OUTPUT_LINES = 120;
 const MAX_SUBAGENT_OUTPUT_CHARS = 24_000;
 
-export interface SubagentTabPanelProps {
+interface SubagentTabPanelProps {
   computerKey?: string;
   sessionId?: string;
   cwd?: string;

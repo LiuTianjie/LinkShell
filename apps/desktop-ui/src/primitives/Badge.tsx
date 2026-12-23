@@ -11,7 +11,7 @@ export type BadgeTone =
   | "ok"
   | "danger";
 
-export interface BadgeProps extends HTMLAttributes<HTMLSpanElement> {
+interface BadgeProps extends HTMLAttributes<HTMLSpanElement> {
   tone?: BadgeTone;
   /**
    * `"tag"` uses crisp `4px` nested rectangle geometry.

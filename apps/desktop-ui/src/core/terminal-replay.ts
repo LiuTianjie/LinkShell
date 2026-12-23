@@ -1,5 +1,4 @@
 import {
-  DEFAULT_CODE_FONT_SIZE,
   MAX_CODE_FONT_SIZE,
   MIN_CODE_FONT_SIZE,
   clampCodeFontSize,
@@ -8,20 +7,20 @@ import {
 } from "./code-font";
 
 /** A recording contains the geometry before each chunk, including resize-only frames. */
-export interface TerminalFrame {
+interface TerminalFrame {
   frame: number;
   cols: number;
   rows: number;
   data: string;
 }
 
-export interface TerminalReplayPage {
+interface TerminalReplayPage {
   frames: TerminalFrame[];
   nextFrame: number;
   done: boolean;
 }
 
-export interface TerminalReplayTarget {
+interface TerminalReplayTarget {
   beginReplay(reset: boolean): Promise<void>;
   replay(data: string, cols: number, rows: number): Promise<void>;
   endReplay(): Promise<void>;
@@ -35,7 +34,6 @@ export interface ReplayTerminal {
 
 export const MIN_TERMINAL_FONT_SIZE = MIN_CODE_FONT_SIZE;
 export const MAX_TERMINAL_FONT_SIZE = MAX_CODE_FONT_SIZE;
-export const DEFAULT_TERMINAL_FONT_SIZE = DEFAULT_CODE_FONT_SIZE;
 export const MAX_WARM_TERMINALS = 4;
 
 export function clampTerminalFontSize(size: number): number {
@@ -68,7 +66,7 @@ export function touchTerminalLru(
   };
 }
 
-export async function restoreTerminalState(
+async function restoreTerminalState(
   target: TerminalReplayTarget,
   state: { length: number; cols: number; rows: number },
   load: (offset: number) => Promise<{ data: string; nextOffset: number; done: boolean }>,
@@ -97,7 +95,7 @@ export async function restoreTerminalState(
   }
 }
 
-export async function restoreTerminalRecording(
+async function restoreTerminalRecording(
   target: TerminalReplayTarget,
   range: { afterFrame: number; throughFrame: number },
   load: (afterFrame: number, throughFrame: number) => Promise<TerminalReplayPage>,

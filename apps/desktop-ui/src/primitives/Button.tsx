@@ -8,7 +8,7 @@ import { Kbd } from "./Kbd";
 import { Tooltip, type TooltipPlacement } from "./Tooltip";
 import { cn } from "./utils";
 
-export type ButtonVariant =
+type ButtonVariant =
   | "primary"
   | "secondary"
   | "outline"
@@ -17,7 +17,7 @@ export type ButtonVariant =
   | "danger"
   | "danger-ghost";
 
-export type ButtonSize =
+type ButtonSize =
   | "xs"
   | "sm"
   | "md"
@@ -26,7 +26,7 @@ export type ButtonSize =
   | "icon"
   | "composer-action";
 
-export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
   size?: ButtonSize;
   /** Shows a crisp stroke spinner while preserving resting button width (`#7` §5.1). */
@@ -160,7 +160,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
   },
 );
 
-export interface IconButtonProps
+interface IconButtonProps
   extends Omit<ButtonProps, "children" | "leadingIcon" | "trailingIcon" | "size"> {
   icon: DesktopIconName | ReactNode;
   label: string;

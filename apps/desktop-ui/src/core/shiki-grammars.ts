@@ -12,7 +12,7 @@ export interface HighlightToken {
   color?: string;
 }
 
-export const grammarLoaders: Record<string, () => Promise<{ default: LanguageRegistration[] }>> = {
+const grammarLoaders: Record<string, () => Promise<{ default: LanguageRegistration[] }>> = {
   astro: () => import("shiki/langs/astro.mjs"),
   bash: () => import("shiki/langs/bash.mjs"),
   bat: () => import("shiki/langs/bat.mjs"),
@@ -71,7 +71,7 @@ export const grammarLoaders: Record<string, () => Promise<{ default: LanguageReg
   zig: () => import("shiki/langs/zig.mjs"),
 };
 
-export const loadableGrammars = Object.keys(grammarLoaders);
+const loadableGrammars = Object.keys(grammarLoaders);
 const grammarSet = new Set(loadableGrammars);
 
 const languageAliases: Record<string, string> = {

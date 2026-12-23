@@ -50,14 +50,11 @@ import {
   parseFileSpec,
   triggerRemoteFileDownload,
   type ExternalOpenTarget,
-  type ParsedFileSpec,
 } from "./FileViewerTabPanel";
 import {
   useConnectionTargetPlatform,
   useInspectorI18n,
 } from "./i18n-inspector";
-
-export { parseFileSpec, type ExternalOpenTarget, type ParsedFileSpec };
 
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 
@@ -106,7 +103,7 @@ function isValidEntryName(name: string): boolean {
   return !/[\\/\0]/.test(trimmed);
 }
 
-export interface FilesPanelProps {
+interface FilesPanelProps {
   connection?: Connection;
   online: boolean;
   cwd?: string;

@@ -122,7 +122,7 @@ function usePersistedFold(
 
 const INITIAL_VISIBLE_SESSIONS = 8;
 
-export interface SidebarProps {
+interface SidebarProps {
   isPeekDrawer?: boolean;
   onToggleSidebar?: () => void;
   onNavigateDone?: () => void;

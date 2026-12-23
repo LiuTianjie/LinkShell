@@ -13,7 +13,7 @@ import { DesktopIcon } from "../../icons";
 import { StatusDot } from "../../primitives";
 import { useConnectionStore } from "./shell-helpers";
 
-export interface LocalHostCapsuleProps {
+interface LocalHostCapsuleProps {
   onActionDone?: () => void;
 }
 

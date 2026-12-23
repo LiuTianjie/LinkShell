@@ -9,7 +9,7 @@ import { DesktopIcon } from "../icons";
 import { cn } from "./utils";
 import { usePrimitiveLabels } from "./labels";
 
-export interface CopyButtonProps
+interface CopyButtonProps
   extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "value" | "onCopy"> {
   value: string | (() => string);
   label?: string;

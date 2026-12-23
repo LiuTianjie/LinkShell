@@ -55,7 +55,7 @@ export interface InspectorSessionActions {
   closeSide(sideId: string): Promise<void>;
 }
 
-export interface ResolvedInspectorConnection {
+interface ResolvedInspectorConnection {
   connection?: Connection;
   computer?: Computer;
   online: boolean;

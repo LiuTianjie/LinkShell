@@ -22,9 +22,9 @@ import { DesktopIcon } from "@/icons";
 import { Button, IconButton, Tooltip } from "@/primitives";
 import { openFileInInspector, useSessionCopy } from "./session-helpers";
 
-export type DiffOrPatchContent = Extract<ToolCallContent, { type: "diff" | "patch" }>;
+type DiffOrPatchContent = Extract<ToolCallContent, { type: "diff" | "patch" }>;
 
-export interface DiffStatBadgeProps {
+interface DiffStatBadgeProps {
   added: number;
   removed: number;
 }
@@ -125,7 +125,7 @@ function renderTokenLine(
   );
 }
 
-export interface DiffBlockProps {
+interface DiffBlockProps {
   change: DiffOrPatchContent;
   computerKey: string;
   sessionId?: string;

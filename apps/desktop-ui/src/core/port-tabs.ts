@@ -1,17 +1,17 @@
 import { STORAGE_KEYS, readLocal, saveLocal } from "./storage";
 
-export interface PortTab {
+interface PortTab {
   port: number;
   revision: number;
 }
 
-export interface PortTabsState {
+interface PortTabsState {
   tabs: PortTab[];
   selected?: number;
   focused: boolean;
 }
 
-export type PortTabsAction =
+type PortTabsAction =
   | { type: "open"; port: number; multiple: boolean }
   | { type: "select"; port: number }
   | { type: "refresh"; port: number }
@@ -19,7 +19,7 @@ export type PortTabsAction =
   | { type: "focus"; focused: boolean }
   | { type: "hydrate"; ports: number[]; selected?: number };
 
-export const initialPortTabs: PortTabsState = { tabs: [], focused: false };
+const initialPortTabs: PortTabsState = { tabs: [], focused: false };
 
 export function portTabsReducer(
   state: PortTabsState,
@@ -129,7 +129,7 @@ export interface PreviewRuntimeError {
   timestamp: number;
 }
 
-export const MAX_PREVIEW_ERRORS = 25;
+const MAX_PREVIEW_ERRORS = 25;
 
 export function appendPreviewError(
   existing: readonly PreviewRuntimeError[],

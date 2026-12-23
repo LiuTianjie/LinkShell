@@ -28,7 +28,7 @@ export function quoteMarkdown(text: string): string {
 }
 
 // Per session, like the composer's draft: switching sessions or closing the tab keeps what was typed.
-export const sideChatDrafts = createTextDrafts({
+const sideChatDrafts = createTextDrafts({
   read: (key) => {
     const text = readLocal<unknown>(key, "");
     return typeof text === "string" ? text : "";
@@ -38,7 +38,7 @@ export const sideChatDrafts = createTextDrafts({
 
 subscribeStorageReady(() => sideChatDrafts.getState().resetCache());
 
-export function sideDraftKey(computerKey: string | undefined, sessionId: string | undefined): string {
+function sideDraftKey(computerKey: string | undefined, sessionId: string | undefined): string {
   return STORAGE_KEYS.sideDraft(computerKey || "default", sessionId ?? "");
 }
 
@@ -61,7 +61,7 @@ export function useSideChatDraft(computerKey: string | undefined, sessionId: str
  * "Ask in side chat" from somewhere else (a selection in the timeline): the panel may not be
  * mounted yet, so the request waits here until the side tab for that scope picks it up.
  */
-export const sideChatRequests = createStore<{ pending: Record<string, number> }>(() => ({
+const sideChatRequests = createStore<{ pending: Record<string, number> }>(() => ({
   pending: {},
 }));
 

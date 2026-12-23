@@ -38,7 +38,7 @@ import { requestOpenPortInInspector } from "./inspector-tabs-store";
 import { getTerminalStageController } from "./terminal-runtime";
 import { useInspectorConnection } from "./use-inspector-connection";
 
-export interface TerminalStageHostProps {
+interface TerminalStageHostProps {
   stageKey: string;
   computerKey: string;
   connection?: Connection;
@@ -361,7 +361,7 @@ export function TerminalStageHost({
   );
 }
 
-export interface TerminalPanelProps {
+interface TerminalPanelProps {
   computerKey: string;
   connection?: Connection;
   online: boolean;
@@ -421,7 +421,7 @@ export function TerminalPanel({
   );
 }
 
-export interface BottomTerminalDockProps {
+interface BottomTerminalDockProps {
   computerKey: string;
   sessionId?: string;
   cwd?: string;

@@ -25,7 +25,6 @@ import {
   hasHostFeature,
   isFeatureUnsupportedError,
   isHtmlPath,
-  isSameFileRevision,
   normalizeMarkdownForDisplay,
   normalizeMathDelimiters,
   readFileAtLine,
@@ -146,7 +145,7 @@ export type ExternalOpenTarget =
   | "reveal"
   | "terminal";
 
-export interface ParsedFileSpec {
+interface ParsedFileSpec {
   path: string;
   startLine?: number;
   endLine?: number;
@@ -197,11 +196,11 @@ export function formatByteSize(bytes: number | undefined): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function isMarkdownPath(path: string): boolean {
+function isMarkdownPath(path: string): boolean {
   return /\.(md|mdx|markdown)$/i.test(path);
 }
 
-export function isSvgPath(path: string): boolean {
+function isSvgPath(path: string): boolean {
   return /\.svg$/i.test(path);
 }
 
@@ -347,13 +346,6 @@ export async function openPathInExternalApp(params: {
 
 type FileReadResult = MethodResult<"fs.read">;
 
-export {
-  FileChangedWhileReadingError,
-  appendFileChunk,
-  isSameFileRevision,
-  readFileAtLine,
-};
-
 export async function triggerRemoteFileDownload(
   connection: Connection,
   targetPath: string,
@@ -457,7 +449,7 @@ function useConnectionMachine(connection?: Connection) {
   );
 }
 
-export interface FileViewerTabPanelProps {
+interface FileViewerTabPanelProps {
   computerKey?: string;
   sessionId?: string;
   /** Inspector tab owning this view; its unsaved draft is kept under this id. */

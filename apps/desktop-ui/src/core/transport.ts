@@ -13,7 +13,7 @@ export function joinBytes(chunks: Uint8Array[]): Uint8Array {
 
 const utf8 = new TextEncoder();
 
-export interface ParsedHttpResponse {
+interface ParsedHttpResponse {
   status: number;
   headers: [string, string][];
   body: Uint8Array;
@@ -56,77 +56,6 @@ export function splitHttp(bytes: Uint8Array, head = false): ParsedHttpResponse {
   }
   if (length) body = body.slice(0, Number(length[1]));
   return { status, headers, body };
-}
-
-export async function httpRequest(
-  streams: HostStreams,
-  port: number,
-  path: string,
-  method = "GET",
-  headers: [string, string][] = [],
-  body = new Uint8Array(),
-): Promise<ParsedHttpResponse> {
-  if (!path.startsWith("/") || /[\r\n]/.test(path) || !/^[A-Z]+$/.test(method)) {
-    throw new Error("无效的预览请求");
-  }
-  return new Promise((resolve, reject) => {
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    let stream: HostStream | undefined;
-    let ended = false;
-    const finish = (error?: string) => {
-      if (ended) return;
-      ended = true;
-      clearTimeout(timer);
-      stream?.close();
-      if (error) {
-        reject(new Error(error));
-        return;
-      }
-      try {
-        resolve(splitHttp(joinBytes(chunks), method === "HEAD"));
-      } catch (err) {
-        reject(err);
-      }
-    };
-    const timer = setTimeout(() => finish("预览请求超时"), 60_000);
-    void streams
-      .open(port, {
-        data(bytes) {
-          size += bytes.length;
-          if (size > 32 * 1024 * 1024) {
-            finish("单次预览响应超过 32 MB");
-            return;
-          }
-          chunks.push(bytes);
-        },
-        closed: finish,
-      })
-      .then(
-        (opened) => {
-          if (ended) {
-            opened.close();
-            return;
-          }
-          stream = opened;
-          const safe = headers.filter(
-            ([key, value]) =>
-              !/[\r\n]/.test(key + value) &&
-              !/^(host|connection|content-length|transfer-encoding|accept-encoding|origin|referer)$/i.test(key),
-          );
-          const request =
-            `${method} ${path} HTTP/1.1\r\n` +
-            `Host: 127.0.0.1:${port}\r\n` +
-            `Connection: close\r\n` +
-            `Accept-Encoding: identity\r\n` +
-            `Content-Length: ${body.length}\r\n` +
-            `${safe.map(([key, value]) => `${key}: ${value}\r\n`).join("")}\r\n`;
-          stream.write(utf8.encode(request));
-          if (body.length > 0) stream.write(body);
-        },
-        (err: unknown) => finish(String(err)),
-      );
-  });
 }
 
 export function encodeWs(payload: Uint8Array, opcode: number): Uint8Array {
@@ -237,7 +166,7 @@ export class WsDecoder {
   }
 }
 
-export interface StreamWebSocketHandle {
+interface StreamWebSocketHandle {
   send(value: string | ArrayBuffer): void;
   close(reason?: string): void;
 }

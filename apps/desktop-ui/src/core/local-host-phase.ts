@@ -1,6 +1,6 @@
 import type { ManagementState } from "./management-store";
 
-export type LocalHostPhase =
+type LocalHostPhase =
   | "starting"
   | "running"
   | "stopped"

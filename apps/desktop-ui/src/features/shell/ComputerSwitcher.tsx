@@ -33,7 +33,7 @@ import {
   useConnectionStore,
 } from "./shell-helpers";
 
-export interface ComputerSwitcherProps {
+interface ComputerSwitcherProps {
   onSelectDone?: () => void;
   isPeekDrawer?: boolean;
 }

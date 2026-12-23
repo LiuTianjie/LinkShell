@@ -48,7 +48,7 @@ interface OutlineEntry {
   label: string;
 }
 
-export interface SessionHeaderActionsProps {
+interface SessionHeaderActionsProps {
   computerKey: string;
   sessionId: string;
 }

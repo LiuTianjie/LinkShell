@@ -2,32 +2,24 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import {
   grammarFor,
   grammarForPath,
-  loadableGrammars,
   tokenizeInProcess,
   type HighlightToken,
 } from "./shiki-grammars";
 import type { ShikiWorkerRequest, ShikiWorkerResponse } from "./shiki-worker";
 import { isWindowVisible } from "./window-visibility";
 
-export { grammarFor, grammarForPath, loadableGrammars, type HighlightToken };
+export { grammarForPath, type HighlightToken };
 
 const MAX_HIGHLIGHT_CHARS = 60_000;
 const MAX_HIGHLIGHT_LINES = 2_000;
 
-export function worthHighlighting(code: string): boolean {
+function worthHighlighting(code: string): boolean {
   if (code.length > MAX_HIGHLIGHT_CHARS) return false;
   let lines = 1;
   for (let at = code.indexOf("\n"); at !== -1; at = code.indexOf("\n", at + 1)) {
     if (++lines > MAX_HIGHLIGHT_LINES) return false;
   }
   return true;
-}
-
-/** Yields back to Chromium's main thread between heavy tokenization slices (`scheduler.yield()`). */
-export function yieldToMain(): Promise<void> {
-  const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
-  if (typeof scheduler?.yield === "function") return scheduler.yield();
-  return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 const nowMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
@@ -73,7 +65,7 @@ function getShikiWorker(): Worker | null {
   return shikiWorker;
 }
 
-export async function tokenize(code: string, language: string): Promise<HighlightToken[][]> {
+async function tokenize(code: string, language: string): Promise<HighlightToken[][]> {
   const worker = getShikiWorker();
   if (worker) {
     try {
@@ -183,7 +175,7 @@ export function renderHighlightedTokens(lines: HighlightToken[][]): ReactNode {
   ));
 }
 
-export interface HighlightedCodeBlockProps {
+interface HighlightedCodeBlockProps {
   code: string;
   language?: string;
   streaming?: boolean;

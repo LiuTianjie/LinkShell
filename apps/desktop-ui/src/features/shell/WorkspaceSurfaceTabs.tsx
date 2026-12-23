@@ -23,7 +23,7 @@ import {
   useConnectionStore,
 } from "./shell-helpers";
 
-export interface WorkspaceSurfaceTabsProps {
+interface WorkspaceSurfaceTabsProps {
   onRequestNewSession: (computerKey?: string, cwd?: string) => void;
 }
 

@@ -16,7 +16,7 @@ import { DesktopIcon, type DesktopIconName } from "../icons";
 import { Badge } from "./Badge";
 import { cn } from "./utils";
 
-export type TabsVariant = "underline" | "segmented";
+type TabsVariant = "underline" | "segmented";
 
 interface TabsContextValue {
   baseId: string;
@@ -29,7 +29,7 @@ interface TabsContextValue {
 
 const TabsContext = createContext<TabsContextValue | null>(null);
 
-export interface TabsProps extends HTMLAttributes<HTMLDivElement> {
+interface TabsProps extends HTMLAttributes<HTMLDivElement> {
   value?: string;
   defaultValue?: string;
   onValueChange?: (value: string) => void;
@@ -93,7 +93,7 @@ export function Tabs({
   );
 }
 
-export interface TabListProps extends HTMLAttributes<HTMLDivElement> {
+interface TabListProps extends HTMLAttributes<HTMLDivElement> {
   label?: string;
 }
 
@@ -185,7 +185,7 @@ export function TabList({
   );
 }
 
-export interface TabProps
+interface TabProps
   extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "value"> {
   value: string;
   icon?: DesktopIconName | ReactNode;
@@ -253,7 +253,7 @@ export function Tab({
   );
 }
 
-export interface TabPanelProps extends HTMLAttributes<HTMLDivElement> {
+interface TabPanelProps extends HTMLAttributes<HTMLDivElement> {
   value: string;
   /**
    * Retains DOM & rendering cache (`content-visibility: hidden`) across tab switches

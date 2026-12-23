@@ -10,12 +10,12 @@ export const DNS_TYPE_PTR = 12;
 export const DNS_TYPE_TXT = 16;
 export const DNS_TYPE_SRV = 33;
 export const DNS_CLASS_IN = 1;
-export const DNS_QU_BIT = 0x8000;
+const DNS_QU_BIT = 0x8000;
 
 const DEFAULT_QUERY_INTERVAL_MS = 5_000;
 const DEFAULT_PRUNE_INTERVAL_MS = 2_000;
 
-export interface MdnsBrowserSocketLike {
+interface MdnsBrowserSocketLike {
   bind(port: number, address?: string, callback?: () => void): void;
   send(
     msg: Buffer,
@@ -35,14 +35,14 @@ export interface MdnsBrowserSocketLike {
   unref?(): void;
 }
 
-export interface MdnsQuestion {
+interface MdnsQuestion {
   name: string;
   type: number;
   qclass: number;
   unicastResponse: boolean;
 }
 
-export interface MdnsResourceRecord {
+interface MdnsResourceRecord {
   name: string;
   type: number;
   rclass: number;
@@ -55,7 +55,7 @@ export interface MdnsResourceRecord {
   a?: string;
 }
 
-export interface MdnsParsedPacket {
+interface MdnsParsedPacket {
   id: number;
   flags: number;
   isResponse: boolean;
@@ -65,7 +65,7 @@ export interface MdnsParsedPacket {
   additionals: MdnsResourceRecord[];
 }
 
-export interface LinkshellTxtMetadata {
+interface LinkshellTxtMetadata {
   protocolVersion?: number;
   machineId?: string;
   fingerprint?: string;
@@ -74,7 +74,7 @@ export interface LinkshellTxtMetadata {
   raw: Record<string, string>;
 }
 
-export interface LanHostEntry {
+interface LanHostEntry {
   instanceName: string;
   machineId: string;
   fingerprint: string;
@@ -89,7 +89,7 @@ export interface LanHostEntry {
   ttl: number;
 }
 
-export interface MdnsLanBrowserOptions {
+interface MdnsLanBrowserOptions {
   serviceType?: string;
   queryIntervalMs?: number;
   pruneIntervalMs?: number;

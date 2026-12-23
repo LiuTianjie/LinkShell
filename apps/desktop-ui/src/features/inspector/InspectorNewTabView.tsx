@@ -56,7 +56,7 @@ const NO_VIEWS_STORE: StoreApi<Pick<ClientState, "views">> = createStore(() => (
   views: {},
 }));
 
-export interface ParsedPortTarget {
+interface ParsedPortTarget {
   port: number;
   path: string;
 }
@@ -138,7 +138,7 @@ interface SearchFileHit {
   isDir?: boolean;
 }
 
-export interface InspectorNewTabViewProps {
+interface InspectorNewTabViewProps {
   computerKey: string;
   sessionId?: string;
   connection?: Connection;

@@ -3,15 +3,15 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 export const DESKTOP_CRASH_LOG_FILENAME = "desktop-crash.log";
-export const DESKTOP_CRASH_LOG_MAX_BYTES = 2 * 1024 * 1024;
-export const DESKTOP_CRASH_LOG_MAX_ARCHIVES = 2;
+const DESKTOP_CRASH_LOG_MAX_BYTES = 2 * 1024 * 1024;
+const DESKTOP_CRASH_LOG_MAX_ARCHIVES = 2;
 
-export interface RendererCrashDetails {
+interface RendererCrashDetails {
   reason?: string;
   exitCode?: number;
 }
 
-export interface ChildProcessCrashDetails {
+interface ChildProcessCrashDetails {
   type?: string;
   reason?: string;
   exitCode?: number;
@@ -19,7 +19,7 @@ export interface ChildProcessCrashDetails {
   name?: string;
 }
 
-export interface CrashLogOptions {
+interface CrashLogOptions {
   version?: string;
   platform?: NodeJS.Platform;
   arch?: string;
@@ -29,7 +29,7 @@ export interface CrashLogOptions {
   memoryUsage?: () => NodeJS.MemoryUsage;
 }
 
-export interface CrashLogEntry {
+interface CrashLogEntry {
   ts: string;
   version: string;
   platform: NodeJS.Platform;

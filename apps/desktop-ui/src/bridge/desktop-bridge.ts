@@ -1,21 +1,21 @@
 import type { SocketLike } from "@linkshell/client-core";
 
 export type DesktopAppearance = "light" | "dark" | "system";
-export type RawPlatform = "darwin" | "win32" | "linux";
+type RawPlatform = "darwin" | "win32" | "linux";
 export type DesktopPlatform = "macos" | "windows" | "linux";
 
-export interface DesktopHostWsTicket {
+interface DesktopHostWsTicket {
   ticket: string;
   expiresAt: number;
   wsUrl: string;
 }
 
-export interface DesktopFlushResult {
+interface DesktopFlushResult {
   saved: boolean;
   pending: number;
 }
 
-export type DesktopFlushHandler = () =>
+type DesktopFlushHandler = () =>
   | Promise<DesktopFlushResult>
   | DesktopFlushResult;
 
@@ -36,7 +36,7 @@ export interface LanHostEntry {
 
 export type DesktopErrorParams = Record<string, string | number>;
 
-export type DesktopInvokeReply<T> =
+type DesktopInvokeReply<T> =
   | { ok: true; result: T }
   | { ok: false; error: string; code?: string; params?: DesktopErrorParams };
 
@@ -95,13 +95,13 @@ function cleanErrorParams(raw: unknown): DesktopErrorParams | undefined {
 }
 
 /** A failure the main process answered with (`{ error, code?, params? }`), as a `DesktopError`. */
-export function desktopErrorFromReply(reply: { error?: unknown; code?: unknown; params?: unknown } | undefined): DesktopError {
+function desktopErrorFromReply(reply: { error?: unknown; code?: unknown; params?: unknown } | undefined): DesktopError {
   const fallback = typeof reply?.error === "string" && reply.error ? reply.error : "操作失败，请重试";
   const code = typeof reply?.code === "string" && reply.code ? reply.code : undefined;
   return new DesktopError(fallback, code ?? (reply?.error ? undefined : "failed"), cleanErrorParams(reply?.params));
 }
 
-export interface ElectronPreloadBridge {
+interface ElectronPreloadBridge {
   readonly shell: "electron";
   readonly platform: string;
   readonly nativeViewer?: "metal" | "dxgi";
@@ -122,18 +122,18 @@ export interface ElectronPreloadBridge {
   getHostWsTicket?(): Promise<DesktopHostWsTicket>;
 }
 
-export interface LinkShellAccountConfig {
+interface LinkShellAccountConfig {
   url: string;
   anonKey: string;
 }
 
-export interface LinkShellObservabilityConfig {
+interface LinkShellObservabilityConfig {
   endpoint: string;
   key: string;
   project?: string;
 }
 
-export interface LinkShellRuntimeConfig {
+interface LinkShellRuntimeConfig {
   desktop?: boolean;
   desktopPlatform?: string;
   deployment?: "official" | "self-hosted" | string;
@@ -159,7 +159,7 @@ declare global {
 }
 
 export const DESKTOP_LOCAL = "desktop:local";
-export const CAPABILITY_STORAGE_KEY = "linkshell.desktop.capability";
+const CAPABILITY_STORAGE_KEY = "linkshell.desktop.capability";
 
 export const DESKTOP_APPEARANCE_EVENT = "linkshell-desktop-appearance";
 export const DESKTOP_VISIBILITY_EVENT = "linkshell-desktop-visibility";
@@ -172,8 +172,6 @@ export const DESKTOP_LOGIN_EVENT = "linkshell-desktop-login";
 export const DESKTOP_UPDATE_EVENT = "linkshell-desktop-update";
 export const DESKTOP_NATIVE_SCREEN_EVENT = "linkshell-native-screen";
 export const DESKTOP_FUSION_TUNNEL_EVENT = "linkshell-fusion-tunnel";
-export const DESKTOP_ACCOUNT_EVENT = "linkshell-desktop-account";
-export const DESKTOP_ERROR_EVENT = "linkshell-desktop-error";
 export const DESKTOP_HOST_EVENT = "linkshell-desktop-host";
 export const DESKTOP_RESUME_EVENT = "linkshell-desktop-resume";
 export const DESKTOP_LAN_HOSTS_EVENT = "linkshell-desktop-lan-hosts";
@@ -239,9 +237,6 @@ export const isDesktop: boolean =
 export const isElectronDesktop: boolean =
   typeof window !== "undefined" &&
   window.linkshellDesktop?.shell === "electron";
-
-export const isMacDesktop: boolean = rawPlatform === "darwin";
-export const isWindowsDesktop: boolean = rawPlatform === "win32";
 
 export function normalizeDesktopPlatform(
   value: string | undefined | null,
@@ -564,7 +559,7 @@ export function getDesktopCapability(): string | undefined {
   return undefined;
 }
 
-export interface DesktopFetchInit extends RequestInit {
+interface DesktopFetchInit extends RequestInit {
   timeoutMs?: number;
 }
 
@@ -739,7 +734,7 @@ export function openDesktopEventStream(
   };
 }
 
-export function desktopHostWsUrl(): string | undefined {
+function desktopHostWsUrl(): string | undefined {
   if (isCustomDesktopOrigin()) return undefined;
   const token = getDesktopCapability();
   if (!token || typeof location === "undefined" || !location.origin) {
@@ -756,7 +751,7 @@ export function desktopHostWsUrl(): string | undefined {
  * via main-proxied `POST /desktop/ws-ticket` (or Electron preload IPC) so the long-lived capability
  * token never enters the renderer.
  */
-export async function requestDesktopHostWsUrl(): Promise<string> {
+async function requestDesktopHostWsUrl(): Promise<string> {
   if (isCustomDesktopOrigin()) {
     try {
       const issued = await desktopFetch<DesktopHostWsTicket>("/desktop/ws-ticket", {
@@ -1027,7 +1022,7 @@ export function reportDesktopRendererReady(): void {
   postDesktopMessage({ action: "renderer-ready" });
 }
 
-export function applyDocumentTheme(value: DesktopAppearance | undefined): void {
+function applyDocumentTheme(value: DesktopAppearance | undefined): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   if (value === "light" || value === "dark") {

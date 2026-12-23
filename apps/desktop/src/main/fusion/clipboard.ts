@@ -29,7 +29,7 @@ export interface ClipboardPort {
   writeFiles?(paths: string[]): Promise<void> | void;
 }
 
-export interface FusionClipboardOptions {
+interface FusionClipboardOptions {
   /** Override temporary staging directory root (defaults to `os.tmpdir()`). */
   stageRoot?: string;
   /** Maximum total bytes across one file-clipboard transfer (default 50 MiB). */

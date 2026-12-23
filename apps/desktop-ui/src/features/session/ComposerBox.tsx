@@ -31,7 +31,7 @@ import {
   type SlashCommandItem,
 } from "./session-helpers";
 
-export interface ComposerBoxProps {
+interface ComposerBoxProps {
   value: string;
   onChange: (next: string) => void;
   placeholder: string;

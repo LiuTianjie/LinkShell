@@ -16,7 +16,7 @@ import {
 } from "../../primitives";
 import { getLiveCopy } from "./live-copy";
 
-export interface LiveSettingsPopoverProps {
+interface LiveSettingsPopoverProps {
   controller: LiveController;
   triggerLabel: string;
 }

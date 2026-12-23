@@ -12,7 +12,7 @@ import { routerStore } from "./router-store";
 import { sessionTitle } from "./session-tree";
 import { DESKTOP_LOCAL, reportDesktopError } from "./storage";
 
-export interface NativeMenuItem {
+interface NativeMenuItem {
   id?: string;
   label?: string;
   type?: "separator";
@@ -34,7 +34,7 @@ export interface SessionActionDialogs {
 const separator: NativeMenuItem = { type: "separator" };
 const gitDirectories = new Map<string, Promise<boolean>>();
 
-export function probeGitDirectory(connection: Connection, cwd: string): Promise<boolean> {
+function probeGitDirectory(connection: Connection, cwd: string): Promise<boolean> {
   const key = `${connection.computer.key}\n${cwd}`;
   let known = gitDirectories.get(key);
   if (!known) {
@@ -168,7 +168,7 @@ export async function confirmAndDeleteSession(
   return true;
 }
 
-export function buildSessionMenuItems(options: {
+function buildSessionMenuItems(options: {
   session: SessionSummary;
   online: boolean;
   local: boolean;

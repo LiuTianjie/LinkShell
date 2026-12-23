@@ -52,7 +52,7 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-export type WindowsArch = "x64" | "arm64";
+type WindowsArch = "x64" | "arm64";
 
 /** Only the matching installer and checksum on this project's official release may be executed. */
 export function windowsRelease(releases: unknown, beta: boolean, arch: WindowsArch = "x64"): WindowsRelease | undefined {

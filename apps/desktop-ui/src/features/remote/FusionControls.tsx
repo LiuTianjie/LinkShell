@@ -15,7 +15,7 @@ import {
   useRemoteComputer,
 } from "./use-remote-computer";
 
-export interface FusionStatusBadgeProps {
+interface FusionStatusBadgeProps {
   computerKey: string;
   onClick?: () => void;
 }
@@ -105,7 +105,7 @@ export function FusionStatusBadge({
   );
 }
 
-export interface FusionQuickTriggerProps {
+interface FusionQuickTriggerProps {
   computerKey: string;
   compact?: boolean;
 }
@@ -192,7 +192,7 @@ export function FusionQuickTrigger({
   );
 }
 
-export interface RemoteModeSwitchProps {
+interface RemoteModeSwitchProps {
   computerKey: string;
   activeMode: "screen" | "fusion";
 }

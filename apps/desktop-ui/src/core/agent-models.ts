@@ -8,7 +8,7 @@ import {
 import type { MethodResult, SessionConfigOption } from "@linkshell/wire";
 import { getDesktopLocale } from "./i18n";
 
-export type AgentModelItem = MethodResult<"agents.models">["models"][number];
+type AgentModelItem = MethodResult<"agents.models">["models"][number];
 
 export function formatOptionValueName(
   name: string,

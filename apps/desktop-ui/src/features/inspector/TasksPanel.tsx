@@ -193,7 +193,7 @@ function BackgroundTaskItem({ task, actions }: BackgroundTaskItemProps) {
   );
 }
 
-export interface TasksPanelProps {
+interface TasksPanelProps {
   computerKey?: string;
   computer?: Computer;
   machine?: MachineInfo;

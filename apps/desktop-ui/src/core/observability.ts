@@ -1,6 +1,6 @@
 import { initLumaEye, type LumaEyeClient } from "@nickname4th/luma-eye";
 
-export interface ObservabilityEnv {
+interface ObservabilityEnv {
   VITE_LUMA_EYE_URL?: string;
   VITE_LUMA_EYE_KEY?: string;
   VITE_LUMA_EYE_PROJECT?: string;
@@ -8,14 +8,14 @@ export interface ObservabilityEnv {
   MODE?: string;
 }
 
-export interface ObservabilityContext {
+interface ObservabilityContext {
   level?: string;
   tags?: Record<string, string>;
   extra?: Record<string, unknown>;
   traceId?: string;
 }
 
-export interface InitObservabilityOptions {
+interface InitObservabilityOptions {
   env?: ObservabilityEnv;
   initSdk?: typeof initLumaEye;
   targetWindow?: Pick<Window, "addEventListener" | "removeEventListener"> | null;

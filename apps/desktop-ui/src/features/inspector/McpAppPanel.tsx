@@ -26,7 +26,7 @@ import { getResolvedTheme } from "../../theme";
 import { useInspectorI18n } from "./i18n-inspector";
 import type { InspectorSessionActions } from "./use-inspector-connection";
 
-export interface McpAppsDiscoveryState {
+interface McpAppsDiscoveryState {
   apps: McpApp[];
   loading: boolean;
   showPluginTab: boolean;
@@ -83,7 +83,7 @@ interface LoadedMcpPage {
   srcDoc: string;
 }
 
-export interface McpAppPanelProps {
+interface McpAppPanelProps {
   connection?: Connection;
   online: boolean;
   sessionId?: string;

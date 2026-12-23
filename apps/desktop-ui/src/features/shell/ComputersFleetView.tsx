@@ -47,7 +47,7 @@ import {
   switchToComputer,
 } from "./shell-helpers";
 
-export interface ComputersFleetViewProps {
+interface ComputersFleetViewProps {
   onRequestNewSession: (computerKey?: string, cwd?: string) => void;
   onOpenLocalPairingQr?: () => void;
   renderFusionQuickTrigger?: (props: { computerKey: string; compact?: boolean }) => ReactNode;

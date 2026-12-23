@@ -2,7 +2,6 @@ import { createElement, useEffect, useState, type ReactNode } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import {
-  DEFAULT_NATIVE_SCREEN_AUTO_RETRIES,
   SCREEN_IDLE_MESSAGE,
   SCREEN_TAKEN_MESSAGE,
   evaluateNativeScreenFailure,
@@ -16,8 +15,6 @@ import {
   type ScreenFailureReason,
 } from "@linkshell/client-core";
 import {
-  DESKTOP_FULLSCREEN_EVENT,
-  DESKTOP_NATIVE_SCREEN_EVENT,
   isDesktop,
   postDesktopMessage,
   setDesktopScreenFullScreen,
@@ -30,22 +27,17 @@ import { ScreenAudioPlayer } from "./screen-audio";
 import { openWebSocket } from "./transport";
 
 export {
-  DESKTOP_FULLSCREEN_EVENT,
   evaluateNativeScreenFailure,
   isScreenFailureCode,
-  normalizeLegacyScreenError,
   parseNativeScreenFailure,
-  type NativeScreenFailureAction,
   type ScreenFailureCode,
   type ScreenFailureReason,
 };
 export * from "./screen-input";
 import type { Modifier, MouseButtonName, ScreenInput } from "./screen-input";
-export const NATIVE_SCREEN_EVENT = DESKTOP_NATIVE_SCREEN_EVENT;
 export const SCREEN_TAKEN = SCREEN_TAKEN_MESSAGE;
 export const SCREEN_IDLE = SCREEN_IDLE_MESSAGE;
-export const SCREEN_RETAIN_MS = 120_000;
-export const AUTO_RETRIES = DEFAULT_NATIVE_SCREEN_AUTO_RETRIES;
+const SCREEN_RETAIN_MS = 120_000;
 export const RETRIES_EARNED_MS = 10_000;
 export const PAUSE_ACK_MS = 2_000;
 export const CAPABILITIES_WAIT_MS = 10_000;
@@ -65,16 +57,16 @@ export const SCREEN_FPS_CHOICES = ["30", "60", "120"] as const;
 export const SCREEN_CODEC_CHOICES = ["auto", "h264"] as const;
 export const SCREEN_CHROMA_CHOICES = ["auto", "444", "420"] as const;
 export const SCREEN_PACING_CHOICES = ["smooth", "immediate"] as const;
-export const SCREEN_MODE_CHOICES = ["view", "trackpad", "touch"] as const;
+const SCREEN_MODE_CHOICES = ["view", "trackpad", "touch"] as const;
 
 export type ScreenWidthChoice = (typeof SCREEN_WIDTH_CHOICES)[number];
 export type ScreenFpsChoice = (typeof SCREEN_FPS_CHOICES)[number];
 export type ScreenCodecChoice = (typeof SCREEN_CODEC_CHOICES)[number];
 export type ScreenChromaChoice = (typeof SCREEN_CHROMA_CHOICES)[number];
 export type ScreenPacingChoice = (typeof SCREEN_PACING_CHOICES)[number];
-export type ScreenModeChoice = (typeof SCREEN_MODE_CHOICES)[number];
+type ScreenModeChoice = (typeof SCREEN_MODE_CHOICES)[number];
 
-export interface UnifiedScreenPreferences {
+interface UnifiedScreenPreferences {
   width: ScreenWidthChoice;
   maxFps: ScreenFpsChoice;
   codec: ScreenCodecChoice;
@@ -87,7 +79,7 @@ export interface UnifiedScreenPreferences {
   byComputer: Record<string, { display?: number }>;
 }
 
-export interface ScreenPreferencesStoreState extends UnifiedScreenPreferences {
+interface ScreenPreferencesStoreState extends UnifiedScreenPreferences {
   setWidth(width: ScreenWidthChoice): void;
   setMaxFps(maxFps: ScreenFpsChoice): void;
   setCodec(codec: ScreenCodecChoice): void;
@@ -161,7 +153,7 @@ type StoredScreenPreferences = Partial<UnifiedScreenPreferences> & {
 };
 
 /** Reads unified v2 preferences, migrating split legacy Web/Mac/RemoteScreen keys once if needed. */
-export function loadUnifiedScreenPreferences(): UnifiedScreenPreferences {
+function loadUnifiedScreenPreferences(): UnifiedScreenPreferences {
   const stored = readLocal<StoredScreenPreferences | null>(
     STORAGE_KEYS.screenPreferences,
     null,
@@ -316,7 +308,7 @@ export function useScreenPreferences(): ScreenPreferencesStoreState {
   return useStore(screenPreferencesStore);
 }
 
-export const SCREEN_WIDTHS = [1280, 1600, 1920, 2560, 3200, 3840] as const;
+const SCREEN_WIDTHS = [1280, 1600, 1920, 2560, 3200, 3840] as const;
 export const WIDEST_SCREEN = 3840;
 
 /**
@@ -369,38 +361,14 @@ export function viewerScreenMatch(
   return `${width}x${height}@${scale}`;
 }
 
-export function screenQuery(
-  token: string,
-  display: number,
-  view: Pick<UnifiedScreenPreferences, "width" | "maxFps" | "codec" | "mode">,
-  codecs: readonly { mimeType: string }[],
-): string {
-  const query = new URLSearchParams({
-    token,
-    display: String(display),
-    width: view.width,
-    maxFps: view.maxFps,
-    mode: view.mode,
-  });
-  if (
-    view.codec === "auto" &&
-    codecs.some((codec) => codec.mimeType.toLowerCase() === "video/h265")
-  ) {
-    query.set("codec", "hevc");
-  }
-  return `?${query}`;
-}
-
 // ── Input & Stage Geometry ─────────────────────────────────────────────────────────────
 
-export interface ScreenRect {
+interface ScreenRect {
   x: number;
   y: number;
   width: number;
   height: number;
 }
-
-export type Rect = ScreenRect;
 
 export function fittedRect(
   picture: { width: number; height: number },
@@ -454,7 +422,7 @@ export function effectiveNativeScreenRect(
   return snappedRect(rect, devicePixelRatio);
 }
 
-export const FULLSCREEN_TOP_SNAP_LIMIT = 96;
+const FULLSCREEN_TOP_SNAP_LIMIT = 96;
 
 export function pictureFraction(
   rect: ScreenRect,
@@ -696,7 +664,7 @@ export function screenRate(preferred: string, displayFps: number | undefined): s
  * Chromium leaves `detail` at 0 on pointer events, so double- and triple-clicks are counted here
  * (the remote's click state is what makes a double-click open a file or select a word).
  */
-export type FailureAction = NativeScreenFailureAction;
+type FailureAction = NativeScreenFailureAction;
 
 /**
  * Evaluates retry/fallback policy for native screen failures (S2).
@@ -782,14 +750,14 @@ export function ScreenSessionSlot({
 
 // ── ScreenGate (`screen.configure` + input generation gating) ──────────────────────────
 
-export interface ScreenTarget {
+interface ScreenTarget {
   display: number;
   width: number;
   maxFps: number;
   paused: boolean;
 }
 
-export interface ScreenConfigureMessage extends ScreenTarget {
+interface ScreenConfigureMessage extends ScreenTarget {
   t: "screen.configure";
   requestId: number;
 }
@@ -984,7 +952,7 @@ export interface ReceiverState {
   configurable: boolean;
 }
 
-export interface ReceiverOptions {
+interface ReceiverOptions {
   link: HostLink;
   streams: HostStreams;
   target: Omit<ScreenTarget, "paused">;

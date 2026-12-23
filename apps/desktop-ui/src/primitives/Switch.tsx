@@ -7,7 +7,7 @@ import {
 import { Tooltip } from "./Tooltip";
 import { cn } from "./utils";
 
-export interface SwitchProps
+interface SwitchProps
   extends Omit<
     InputHTMLAttributes<HTMLInputElement>,
     "type" | "role" | "size" | "onChange"

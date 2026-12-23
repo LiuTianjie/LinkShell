@@ -12,7 +12,7 @@ import { DesktopIcon, type DesktopIconName } from "../icons";
 import { CopyButton } from "./CopyButton";
 import { cn } from "./utils";
 
-export interface DisclosureProps
+interface DisclosureProps
   extends Omit<
     DetailsHTMLAttributes<HTMLDetailsElement>,
     "onToggle" | "title"
@@ -85,7 +85,7 @@ export function Disclosure({
   );
 }
 
-export interface CollapsibleLogProps
+interface CollapsibleLogProps
   extends Omit<HTMLAttributes<HTMLDivElement>, "title"> {
   title: ReactNode;
   /** Neutral metadata (e.g. exit code, duration, `+24 -8` diff stat — neutral ink per `#7` §1.1). */

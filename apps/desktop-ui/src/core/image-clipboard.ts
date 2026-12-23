@@ -153,7 +153,7 @@ async function writeViaWebClipboard(src: string, imgElement?: HTMLImageElement |
   }
 }
 
-export interface CopyImageOptions {
+interface CopyImageOptions {
   imgElement?: HTMLImageElement | null;
 }
 

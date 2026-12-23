@@ -58,7 +58,7 @@ export function isWindowVisible(): boolean {
   return visible;
 }
 
-export function subscribeWindowVisible(listener: () => void): () => void {
+function subscribeWindowVisible(listener: () => void): () => void {
   installWindowVisibility();
   listeners.add(listener);
   return () => {

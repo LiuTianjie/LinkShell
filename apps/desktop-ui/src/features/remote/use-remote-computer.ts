@@ -29,7 +29,7 @@ import { DESKTOP_LOCAL } from "../../core/storage";
 import type { DesktopIconName } from "../../icons";
 import type { StatusDotTone } from "../../primitives";
 
-export interface ResolvedRemoteComputer {
+interface ResolvedRemoteComputer {
   computer?: Computer;
   connection?: Connection;
   displayName: string;
@@ -41,7 +41,7 @@ export interface ResolvedRemoteComputer {
   machineInfo?: MachineInfo;
 }
 
-export function platformIconFor(platform?: string): DesktopIconName {
+function platformIconFor(platform?: string): DesktopIconName {
   if (platform === "darwin" || platform === "macos") return "computer-mac";
   if (platform === "win32" || platform === "windows") return "computer-pc";
   if (platform === "linux") return "computer-linux";

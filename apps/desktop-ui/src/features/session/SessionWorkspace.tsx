@@ -20,7 +20,7 @@ import {
 
 const EMPTY_NOTICES: (SessionNotice & { id: string })[] = [];
 
-export interface SessionWorkspaceProps {
+interface SessionWorkspaceProps {
   computerKey: string;
   sessionId: string;
 }

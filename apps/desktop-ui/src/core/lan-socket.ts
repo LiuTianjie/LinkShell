@@ -6,11 +6,11 @@ const CONNECTING = 0;
 const OPEN = 1;
 const CLOSED = 3;
 
-export const DEFAULT_LAN_TIMEOUT_MS = 1800;
+const DEFAULT_LAN_TIMEOUT_MS = 1800;
 export const DEFAULT_HAPPY_EYEBALLS_DELAY_MS = 60;
 
-export type ActiveTransportMode = "lan" | "gateway";
-export type LanMatchReason = "machineId" | "fingerprint" | "url";
+type ActiveTransportMode = "lan" | "gateway";
+type LanMatchReason = "machineId" | "fingerprint" | "url";
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -98,7 +98,7 @@ export function lanHostFingerprint(identityId: string): string {
 }
 
 /** Matches `packages/host/src/mdns.ts` fallback `linkshell-machine:${machineId}` fingerprint. */
-export function lanHostMachineFallbackFingerprint(machineId: string): string {
+function lanHostMachineFallbackFingerprint(machineId: string): string {
   return sha256Hex(`linkshell-machine:${machineId}`).slice(0, 24);
 }
 
@@ -111,7 +111,7 @@ function isLinkLocalIpv6(address: string): boolean {
 }
 
 /** Picks the most reliable LAN dial address (IPv4 first, then non-link-local IPv6, then hostname). */
-export function preferredLanAddress(entry: Pick<LanHostEntry, "addresses" | "host">): string | undefined {
+function preferredLanAddress(entry: Pick<LanHostEntry, "addresses" | "host">): string | undefined {
   const candidates = (entry.addresses ?? [])
     .map((addr) => addr.trim())
     .filter((addr) => addr.length > 0 && addr !== "127.0.0.1" && addr !== "::1");
@@ -123,7 +123,7 @@ export function preferredLanAddress(entry: Pick<LanHostEntry, "addresses" | "hos
   return fallback && fallback.length > 0 ? fallback : undefined;
 }
 
-export function lanHostEntryPort(entry: Pick<LanHostEntry, "hostPort" | "port" | "srvPort">): number | undefined {
+function lanHostEntryPort(entry: Pick<LanHostEntry, "hostPort" | "port" | "srvPort">): number | undefined {
   const port = entry.hostPort ?? (entry.port > 0 ? entry.port : entry.srvPort);
   if (!Number.isInteger(port) || !port || port < 1 || port > 65535) return undefined;
   return port;
@@ -189,7 +189,7 @@ export function matchLanHostEntry(
   return undefined;
 }
 
-export interface ResolvedLanEndpoint {
+interface ResolvedLanEndpoint {
   url: string;
   matchedBy: LanMatchReason;
   host: LanHostEntry;

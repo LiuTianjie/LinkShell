@@ -13,7 +13,7 @@ import {
 import { DesktopIcon, type DesktopIconName } from "../icons";
 import { cn, isImeComposing } from "./utils";
 
-export interface FieldProps extends HTMLAttributes<HTMLDivElement> {
+interface FieldProps extends HTMLAttributes<HTMLDivElement> {
   label?: ReactNode;
   htmlFor?: string;
   description?: ReactNode;
@@ -49,7 +49,7 @@ export function Field({
   );
 }
 
-export interface InputProps
+interface InputProps
   extends Omit<InputHTMLAttributes<HTMLInputElement>, "size"> {
   size?: "sm" | "md" | "lg";
   leadingIcon?: DesktopIconName | ReactNode;
@@ -152,7 +152,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
   );
 });
 
-export interface AutoGrowTextareaProps
+interface AutoGrowTextareaProps
   extends TextareaHTMLAttributes<HTMLTextAreaElement> {
   /**
    * IME-safe Enter handler (`ime-safe-enter-submit`): fires on bare `Enter` (without `Shift`)
@@ -193,7 +193,7 @@ export const AutoGrowTextarea = forwardRef<
   );
 });
 
-export interface PairingCodeInputProps
+interface PairingCodeInputProps
   extends Omit<
     InputHTMLAttributes<HTMLInputElement>,
     "value" | "onChange" | "type" | "maxLength"

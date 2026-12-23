@@ -15,7 +15,7 @@ import {
 } from "@/primitives";
 import { describeActionError, parentOfPath, useSessionCopy } from "./session-helpers";
 
-export interface DirectoryPickerDialogProps {
+interface DirectoryPickerDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   connection: Connection | undefined;

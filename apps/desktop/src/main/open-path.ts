@@ -2,10 +2,10 @@ import { pathToFileURL } from "node:url";
 import { desktopError } from "./errors.js";
 
 /** The editors `desktop.openPath` names in @linkshell/wire, plus Xcode, which only a Mac has. */
-export const OPEN_PATH_APPS = ["default", "reveal", "cursor", "vscode", "zed", "terminal", "xcode"] as const;
-export type OpenPathApp = (typeof OPEN_PATH_APPS)[number];
+const OPEN_PATH_APPS = ["default", "reveal", "cursor", "vscode", "zed", "terminal", "xcode"] as const;
+type OpenPathApp = (typeof OPEN_PATH_APPS)[number];
 
-export type OpenPathPlan =
+type OpenPathPlan =
   | { kind: "default" }
   | { kind: "reveal" }
   | { kind: "spawn"; file: string; args: string[] }

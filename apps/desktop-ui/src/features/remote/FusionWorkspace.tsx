@@ -57,7 +57,7 @@ import {
   useRemoteComputer,
 } from "./use-remote-computer";
 
-export interface FusionWorkspaceProps {
+interface FusionWorkspaceProps {
   computerKey: string;
   /** Set true only when WorkspaceTopBar is intentionally omitted above this view. */
   standaloneChrome?: boolean;
@@ -288,7 +288,7 @@ const ALERT_KINDS: readonly FusionAlertCopyKind[] = [
   "disconnected",
 ];
 
-export function fusionAlertKind(kind: string): FusionAlertCopyKind {
+function fusionAlertKind(kind: string): FusionAlertCopyKind {
   return (ALERT_KINDS as readonly string[]).includes(kind) ? (kind as FusionAlertCopyKind) : "generic";
 }
 

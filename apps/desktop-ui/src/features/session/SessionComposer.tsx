@@ -107,7 +107,7 @@ function walkSubagentPillKey(items: readonly TimelineItem[]): string {
   return `${spawned.length}\0${running}\0${latest.id}\0${detail?.name || ""}\0${detail?.agentType || ""}`;
 }
 
-export interface SessionComposerProps {
+interface SessionComposerProps {
   connection: Connection;
   session: SessionSummary;
   view?: SessionView;

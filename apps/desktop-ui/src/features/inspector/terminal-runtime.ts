@@ -25,7 +25,7 @@ import {
 import { moveNodeAtomic } from "../../primitives/utils";
 import { getResolvedTheme, getTerminalAnsiPalette } from "../../theme";
 
-export const MAX_TERMINAL_QUEUE_BYTES = 4 * 1024 * 1024;
+const MAX_TERMINAL_QUEUE_BYTES = 4 * 1024 * 1024;
 
 const MIN_FIT_WIDTH_PX = 40;
 const MIN_FIT_HEIGHT_PX = 24;
@@ -450,11 +450,11 @@ interface WarmTerminalSession {
   disposed: boolean;
 }
 
-export type TerminalRestoreState =
+type TerminalRestoreState =
   | { status: "restoring" }
   | { status: "failed"; error: string };
 
-export interface TerminalStageSnapshot {
+interface TerminalStageSnapshot {
   terminals: TerminalInfo[];
   activeId?: string;
   warmIds: string[];
@@ -463,18 +463,18 @@ export interface TerminalStageSnapshot {
   restore: Record<string, TerminalRestoreState>;
 }
 
-export interface TerminalUploadResult {
+interface TerminalUploadResult {
   /** Files over the upload limit, left out. */
   skipped: string[];
 }
 
-export const MAX_TERMINAL_UPLOAD_BYTES = MAX_ATTACHMENT_BYTES;
+const MAX_TERMINAL_UPLOAD_BYTES = MAX_ATTACHMENT_BYTES;
 
 function terminalEnded(info: TerminalInfo | undefined): boolean {
   return Boolean(info && (info.exitCode != null || info.interrupted));
 }
 
-export class TerminalStageController {
+class TerminalStageController {
   readonly stageKey: string;
   readonly computerKey: string;
   readonly stageEl: HTMLDivElement;
@@ -1158,13 +1158,6 @@ export function getTerminalStageController(
   return controller;
 }
 
-export function disposeTerminalStageController(stageKey: string): void {
-  const controller = stageControllers.get(stageKey);
-  if (!controller) return;
-  stageControllers.delete(stageKey);
-  controller.disposeAll();
-}
-
 export function disposeTerminalStagesForComputer(computerKey: string): void {
   for (const [key, controller] of [...stageControllers.entries()]) {
     if (controller.computerKey === computerKey || key === computerKey) {
@@ -1174,7 +1167,7 @@ export function disposeTerminalStagesForComputer(computerKey: string): void {
   }
 }
 
-export function disposeAllTerminalStages(): void {
+function disposeAllTerminalStages(): void {
   for (const controller of stageControllers.values()) {
     controller.disposeAll();
   }

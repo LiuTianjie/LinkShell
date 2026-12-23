@@ -10,7 +10,7 @@ const SNAPSHOT_DB_NAME = "linkshell.desktop.snapshots";
 const SNAPSHOT_DB_VERSION = 1;
 const SNAPSHOT_STORE_NAME = "snapshots";
 
-export type DesktopStorePersistence = Pick<
+type DesktopStorePersistence = Pick<
   ClientStoreOptions,
   "outboxStorage" | "outboxKey" | "snapshotStorage" | "snapshotKey"
 >;
@@ -69,7 +69,7 @@ function isValidClientSnapshot(value: unknown): value is ClientSnapshot {
   );
 }
 
-export function createDesktopOutboxStorage(): NonNullable<ClientStoreOptions["outboxStorage"]> {
+function createDesktopOutboxStorage(): NonNullable<ClientStoreOptions["outboxStorage"]> {
   return {
     load(key: string): OutboxItem[] {
       try {

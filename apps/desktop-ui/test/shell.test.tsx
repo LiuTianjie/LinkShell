@@ -20,7 +20,7 @@ import {
   engine,
   fusionStore,
   I18nProvider,
-  management,
+  managementStore,
   openProjectContextMenu,
   openSessionContextMenu,
   resetDesktopStorageForTests,
@@ -230,7 +230,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
       shortcutSheetOpen: false,
     });
     fusionStore.setState({ byComputer: {} });
-    management.setState({
+    managementStore.setState({
       snapshot: { status: "running" },
       problem: undefined,
       busy: false,
@@ -2179,7 +2179,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
       locked: false,
     });
     routerStore.getState().navigate({ kind: "home" });
-    management.setState({
+    managementStore.setState({
       starting: true,
       busy: true,
       snapshot: undefined,
@@ -2195,7 +2195,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
 
     // 2. When local Host is stopped with no activeComputer yet, Home hub renders immediate Start Service CTA.
     act(() => {
-      management.setState({
+      managementStore.setState({
         starting: false,
         busy: false,
         snapshot: { status: "stopped" },
@@ -2208,7 +2208,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
 
     // 3. When local Host is unreachable, Home hub renders Restart Service CTA instead of spinning forever.
     act(() => {
-      management.setState({
+      managementStore.setState({
         starting: false,
         busy: false,
         snapshot: { status: "unreachable" },

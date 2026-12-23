@@ -63,7 +63,7 @@ export interface BootstrappedComputer {
   relayId?: string;
 }
 
-export interface DesktopBootstrapPayload {
+interface DesktopBootstrapPayload {
   identity: Identity;
   storage: Record<string, unknown>;
   localComputer?: BootstrappedComputer;
@@ -283,12 +283,6 @@ export async function bootstrapDesktopStorage(): Promise<DesktopBootstrapPayload
 
 export function isStorageBootstrapped(): boolean {
   return Boolean(bootstrapState);
-}
-
-export function desktopIdentity(): Identity {
-  if (bootstrapState?.identity) return bootstrapState.identity;
-  fallbackIdentity ??= createIdentity();
-  return fallbackIdentity;
 }
 
 export async function loadDeviceIdentity(): Promise<Identity> {

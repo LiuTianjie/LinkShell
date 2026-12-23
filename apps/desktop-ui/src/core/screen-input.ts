@@ -17,7 +17,7 @@ export function screenPlatform(value: string | undefined): ScreenPlatform {
   return value === "darwin" ? "mac" : value === "win32" ? "windows" : "other";
 }
 
-export interface ModifierKeyState {
+interface ModifierKeyState {
   metaKey: boolean;
   ctrlKey: boolean;
   altKey: boolean;
@@ -68,7 +68,7 @@ const SYMBOL_CODES: Record<string, string> = {
   Backquote: "`",
 };
 
-export interface KeyCodeState {
+interface KeyCodeState {
   key: string;
   code: string;
 }
@@ -110,7 +110,7 @@ export function textInput(text: string): ScreenInput[] {
 }
 
 /** A remote pointer's picture: `w`, `h` and the hot spot in the remote's points, the PNG `scale` pixels to a point. */
-export interface CursorPicture {
+interface CursorPicture {
   url: string;
   w: number;
   h: number;

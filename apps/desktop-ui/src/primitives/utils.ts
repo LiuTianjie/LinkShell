@@ -100,21 +100,6 @@ export function moveNodeAtomic<T extends Node>(
   return parent.insertBefore(node, refNode);
 }
 
-/**
- * Yields back to the browser main thread with front-of-queue continuation (`performance`).
- */
-export function yieldToMain(): Promise<void> {
-  if (
-    typeof globalThis.scheduler !== "undefined" &&
-    typeof globalThis.scheduler.yield === "function"
-  ) {
-    return globalThis.scheduler.yield();
-  }
-  return new Promise((resolve) => {
-    setTimeout(resolve, 0);
-  });
-}
-
 export function mergeRefs<T>(
   ...refs: Array<Ref<T> | undefined>
 ): RefCallback<T> {
@@ -130,14 +115,14 @@ export function mergeRefs<T>(
   };
 }
 
-export function supportsCssAnchorPositioning(): boolean {
+function supportsCssAnchorPositioning(): boolean {
   if (typeof CSS === "undefined" || typeof CSS.supports !== "function") {
     return true;
   }
   return CSS.supports("anchor-name", "--ls-anchor");
 }
 
-export type AnchorFallbackPlacement =
+type AnchorFallbackPlacement =
   | "bottom-start"
   | "bottom"
   | "bottom-end"

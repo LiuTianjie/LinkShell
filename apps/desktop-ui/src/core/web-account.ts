@@ -15,7 +15,7 @@ const CALLBACK_PARAM = "linkshell-auth-callback";
 const POPUP_REQUEST_KEY = "linkshell.web.oauth.popup.v1";
 const LOGIN_TIMEOUT = 5 * 60_000;
 
-export interface WebAccountUser {
+interface WebAccountUser {
   id: string;
   email?: string;
 }

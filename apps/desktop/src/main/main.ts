@@ -1252,7 +1252,6 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
     case "checkUpdates": return updater.check();
     case "updateStatus": return updater.status();
     case "installUpdate": return updater.install();
-    case "retry": void retry(); return {};
     case "contextMenu": return trayMenu.contextMenu(params.items, params.at);
     case "openPath": return openPath(params);
     case "reveal": {

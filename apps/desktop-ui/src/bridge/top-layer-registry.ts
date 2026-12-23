@@ -12,7 +12,7 @@ import { useSyncExternalStore } from "react";
  * Note: `[popover="hint"]` tooltips are intentionally excluded so hover hints never punch holes.
  */
 
-export interface OverlayCutoutRect {
+interface OverlayCutoutRect {
   x: number;
   y: number;
   width: number;
@@ -60,7 +60,7 @@ function hasTrackedSelect(): boolean {
  * native OS popups or test environments without `base-select`), signaling the caller to collapse
  * the native Metal surface instead of risking partial occlusion.
  */
-export function measureSelectPickerRect(
+function measureSelectPickerRect(
   select: HTMLSelectElement,
 ): OverlayCutoutRect | null {
   if (!isElementStillOpen(select)) return null;
@@ -435,11 +435,6 @@ export function getOpenOverlayRects(): OverlayCutoutRect[] {
     });
   }
   return holes;
-}
-
-/** True when any `<select>` currently has an open picker (`select:open`). */
-export function hasOpenSelectPicker(): boolean {
-  return queryOpenSelects().length > 0;
 }
 
 /**

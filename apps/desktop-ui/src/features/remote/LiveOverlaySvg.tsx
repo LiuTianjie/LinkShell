@@ -206,7 +206,7 @@ function rebuildSanitizedSvgNode(
  * strips all `on*` event handlers, `javascript:`/`data:` schemes, and external URLs, and rebuilds
  * clean namespaced SVG DOM nodes without `innerHTML`.
  */
-export function buildSanitizedSvgElement(
+function buildSanitizedSvgElement(
   rawSvg: string,
   scopePrefix = "",
 ): SVGSVGElement | null {
@@ -241,7 +241,7 @@ export function sanitizeSvgMarkup(rawSvg: string, scopePrefix = ""): string {
   return new XMLSerializer().serializeToString(el);
 }
 
-export interface SpringAxis {
+interface SpringAxis {
   pos: number;
   vel: number;
   target: number;
@@ -356,7 +356,7 @@ function animateSvgStrokeDrawIn(svgEl: SVGSVGElement): void {
   }
 }
 
-export interface LiveOverlaySvgProps {
+interface LiveOverlaySvgProps {
   width: number;
   height: number;
   mode: LiveMode;

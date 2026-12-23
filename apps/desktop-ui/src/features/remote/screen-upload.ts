@@ -1,23 +1,23 @@
 import { toBase64 } from "@linkshell/wire";
 import type { Connection } from "../../core/connections";
 
-export const SCREEN_UPLOAD_MAX_FILE_BYTES = 512 * 1024 * 1024;
-export const SCREEN_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+const SCREEN_UPLOAD_MAX_FILE_BYTES = 512 * 1024 * 1024;
+const SCREEN_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
 
-export interface ScreenUploadProgress {
+interface ScreenUploadProgress {
   index: number;
   total: number;
   fileName: string;
 }
 
-export interface ScreenUploadBatchResult {
+interface ScreenUploadBatchResult {
   dir: string;
   uploadedPaths: string[];
   skippedNames: string[];
   failedErrors: string[];
 }
 
-export function joinRemoteUploadChild(
+function joinRemoteUploadChild(
   baseDir: string,
   childName: string,
   platform?: string,

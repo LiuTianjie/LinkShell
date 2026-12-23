@@ -2,7 +2,7 @@ import type { CSSProperties, SVGProps } from "react";
 import { DOMAIN_ICON_GLYPHS, type DomainIconName } from "./glyphs-domain";
 import { UI_ICON_GLYPHS, type UiIconName } from "./glyphs-ui";
 
-export const ALL_DESKTOP_ICON_GLYPHS = {
+const ALL_DESKTOP_ICON_GLYPHS = {
   ...DOMAIN_ICON_GLYPHS,
   ...UI_ICON_GLYPHS,
 } as const;
@@ -43,7 +43,7 @@ export function resolveIconMetrics(size: DesktopIconSize | number = "sm"): {
   return { px, strokeWidth };
 }
 
-export interface DesktopIconProps
+interface DesktopIconProps
   extends Omit<SVGProps<SVGSVGElement>, "name" | "children"> {
   name: DesktopIconName;
   size?: DesktopIconSize | number;

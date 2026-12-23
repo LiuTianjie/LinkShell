@@ -1,6 +1,6 @@
 import { Menu, type BrowserWindow, type MenuItemConstructorOptions, type WebContents } from "electron";
 
-export interface EditingLabels { undo: string; redo: string; cut: string; copy: string; copyImage?: string; paste: string; delete: string; selectAll: string }
+interface EditingLabels { undo: string; redo: string; cut: string; copy: string; copyImage?: string; paste: string; delete: string; selectAll: string }
 
 const ZH_LABELS: Required<EditingLabels> = { undo: "撤销", redo: "重做", cut: "剪切", copy: "复制", copyImage: "复制图片", paste: "粘贴", delete: "删除", selectAll: "全选" };
 

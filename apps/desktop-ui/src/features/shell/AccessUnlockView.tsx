@@ -12,7 +12,7 @@ import { DesktopIcon } from "../../icons";
 import { Button, Field, Input } from "../../primitives";
 import { displayComputerName } from "./shell-helpers";
 
-export interface AccessUnlockViewProps {
+interface AccessUnlockViewProps {
   connection: Connection;
 }
 

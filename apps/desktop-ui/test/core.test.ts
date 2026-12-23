@@ -29,7 +29,7 @@ import {
   finishComposerSend,
   formatWorkspaceView,
   fusionCapabilityMessage,
-  management,
+  managementStore,
   markdownBlocks,
   parseWorkspaceView,
   readLocal,
@@ -1075,7 +1075,7 @@ describe("Slice 2A-4 Core Engine, Fusion, Management, Screen & Unified Router", 
     });
 
     it("revokes paired phone devices via devices.revoke RPC and refreshes management snapshot", async () => {
-      management.setState({
+      managementStore.setState({
         snapshot: {
           status: "running",
           gateway: {
@@ -1108,7 +1108,7 @@ describe("Slice 2A-4 Core Engine, Fusion, Management, Screen & Unified Router", 
       });
       expect(ok).toBe(true);
       expect(rpcCall).toHaveBeenCalledWith("devices.revoke", { deviceId: "dev-iphone" });
-      expect(management.getState().snapshot?.gateway?.devices).toEqual([
+      expect(managementStore.getState().snapshot?.gateway?.devices).toEqual([
         { id: "dev-ipad", name: "iPad Pro", online: false },
       ]);
     });

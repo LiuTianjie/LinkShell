@@ -114,7 +114,7 @@ export function fuzzyMatchScore(
   return total;
 }
 
-export interface CommandCenterProps {
+interface CommandCenterProps {
   onRequestNewSession: (computerKey?: string, cwd?: string) => void;
   onOpenLocalPairingQr?: () => void;
   platformOverride?: DesktopPlatform;

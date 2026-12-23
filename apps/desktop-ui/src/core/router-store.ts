@@ -36,12 +36,12 @@ export type WorkspaceRoute =
   | { kind: "ports"; computerKey: string; port?: number }
   | { kind: "worktrees"; computerKey: string };
 
-export interface SystemModalState {
+interface SystemModalState {
   open: boolean;
   page: ManagePage;
 }
 
-export interface RouterLocationAdapter {
+interface RouterLocationAdapter {
   getHash(): string;
   setHash(hash: string): void;
 }
@@ -67,7 +67,7 @@ function defaultLocationAdapter(): RouterLocationAdapter {
   };
 }
 
-export function routesEqual(a: WorkspaceRoute, b: WorkspaceRoute): boolean {
+function routesEqual(a: WorkspaceRoute, b: WorkspaceRoute): boolean {
   if (a.kind !== b.kind) return false;
   switch (a.kind) {
     case "home":
@@ -300,7 +300,7 @@ function buildHashWithView(existingHash: string, viewValue: string): string {
   return serialized ? `#${serialized}` : "";
 }
 
-export interface RouterState {
+interface RouterState {
   activeRoute: WorkspaceRoute;
   history: WorkspaceRoute[];
   historyIndex: number;
@@ -354,7 +354,7 @@ export interface RouterState {
   markRouteVerified(): void;
 }
 
-export interface CreateRouterStoreOptions {
+interface CreateRouterStoreOptions {
   location?: RouterLocationAdapter;
   initialRoute?: WorkspaceRoute;
   /**

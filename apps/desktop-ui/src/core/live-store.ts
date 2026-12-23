@@ -35,7 +35,7 @@ export const LIVE_DEFAULT_PROFILE_PRESETS: readonly LiveProfileView[] = [
   },
 ] as const;
 
-export interface LiveTranscriptEntry {
+interface LiveTranscriptEntry {
   id: string;
   role: LiveTranscriptRole;
   text: string;
@@ -50,7 +50,7 @@ export interface LiveOverlayFrame {
   dimmed: boolean;
 }
 
-export interface LiveUsageSnapshot {
+interface LiveUsageSnapshot {
   inputTokens: number;
   outputTokens: number;
   framesSent: number;
@@ -1091,5 +1091,3 @@ export function createLiveController(): LiveController {
 
   return controller;
 }
-
-export const liveController = createLiveController();

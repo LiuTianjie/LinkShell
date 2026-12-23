@@ -83,7 +83,7 @@ export function clearParsedMarkdownForTests(): void {
   parsedBlocks.clear();
 }
 
-export function safeMarkdownUrlTransform(url: string): string {
+function safeMarkdownUrlTransform(url: string): string {
   const trimmed = url.trim();
   if (!trimmed) return "";
   if (/^(?:javascript|vbscript|file-upload):/i.test(trimmed)) return "";
@@ -150,7 +150,7 @@ function highlightTextNodes(node: ReactNode, query: string): ReactNode {
   return node;
 }
 
-export function extractTableRows(table: HTMLTableElement): string[][] {
+function extractTableRows(table: HTMLTableElement): string[][] {
   const rows: string[][] = [];
   for (const tr of Array.from(table.querySelectorAll("tr"))) {
     const cells = Array.from(tr.children)
@@ -239,7 +239,7 @@ export function MarkdownTable({ children }: { children: ReactNode }) {
   );
 }
 
-export interface CodeFenceProps {
+interface CodeFenceProps {
   code: string;
   language?: string;
   streaming?: boolean;
@@ -302,7 +302,7 @@ export const CodeFence = memo(function CodeFence({
   );
 });
 
-export interface MarkdownImageProps {
+interface MarkdownImageProps {
   src?: string;
   alt?: string;
   computerKey?: string;
@@ -679,7 +679,7 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
   );
 });
 
-export interface MarkdownViewProps {
+interface MarkdownViewProps {
   text: string;
   streaming?: boolean;
   computerKey?: string;

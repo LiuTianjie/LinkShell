@@ -13,14 +13,14 @@ import {
 import type { DesktopSnapshot } from "./management-store";
 import type { BootstrappedComputer, DesktopSidecarAccount } from "./storage";
 
-export interface SidecarLoginEvent {
+interface SidecarLoginEvent {
   state: "pending" | "authorize" | "done" | "cancelled" | "error";
   method?: string;
   url?: string;
   error?: string;
 }
 
-export interface SidecarEventListener {
+interface SidecarEventListener {
   onSnapshot?: (snapshot: DesktopSnapshot) => void;
   onLocal?: (computer: BootstrappedComputer | undefined) => void;
   onAccount?: (account: DesktopSidecarAccount) => void;
@@ -30,7 +30,7 @@ export interface SidecarEventListener {
   onHostMutated?: () => void;
 }
 
-export interface SidecarSharedState {
+interface SidecarSharedState {
   connected: boolean;
   revision: number;
   snapshotRevision: number;
@@ -42,14 +42,14 @@ export interface SidecarSharedState {
   account?: DesktopSidecarAccount;
 }
 
-export interface SidecarFallbackPollResult {
+interface SidecarFallbackPollResult {
   snapshot?: DesktopSnapshot;
   localComputer?: BootstrappedComputer;
   hasLocal?: boolean;
   account?: DesktopSidecarAccount;
 }
 
-export interface SidecarStateCoordinatorOptions {
+interface SidecarStateCoordinatorOptions {
   canConnect?: () => boolean;
   isVisible?: () => boolean;
   openStream?: (
@@ -468,7 +468,6 @@ export class SidecarStateCoordinator {
 }
 
 export const sidecarStateCoordinator = new SidecarStateCoordinator();
-export const sidecarState = sidecarStateCoordinator.store;
 
 export function startSidecarEvents(): void {
   sidecarStateCoordinator.start();

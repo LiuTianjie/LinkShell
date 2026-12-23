@@ -23,9 +23,9 @@ import { Button, IconButton } from "./Button";
 import { cn, isImeComposing, mergeRefs } from "./utils";
 import { getPrimitiveLabels, usePrimitiveLabels } from "./labels";
 
-export type DialogSize = "sm" | "md" | "palette" | "lg" | "system" | "lightbox";
+type DialogSize = "sm" | "md" | "palette" | "lg" | "system" | "lightbox";
 
-export interface DialogProps
+interface DialogProps
   extends Omit<DialogHTMLAttributes<HTMLDialogElement>, "open" | "onClose"> {
   open: boolean;
   onOpenChange?: (open: boolean, returnValue?: string) => void;
@@ -241,7 +241,7 @@ export const Dialog = forwardRef<HTMLDialogElement, DialogProps>(
   },
 );
 
-export interface DialogHeaderProps extends HTMLAttributes<HTMLDivElement> {
+interface DialogHeaderProps extends HTMLAttributes<HTMLDivElement> {
   onClose?: () => void;
   closeLabel?: string;
   actions?: ReactNode;
@@ -332,7 +332,7 @@ export interface DialogChoice {
   destructive?: boolean;
 }
 
-export interface AlertDialogProps {
+interface AlertDialogProps {
   open: boolean;
   onOpenChange?: (open: boolean) => void;
   title: ReactNode;
@@ -780,6 +780,3 @@ export function DialogProvider({ children }: { children: ReactNode }) {
     </DialogQueueContext.Provider>
   );
 }
-
-/** Alias preserving parity with existing callers. */
-export const Dialogs = DialogProvider;

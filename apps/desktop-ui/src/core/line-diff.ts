@@ -6,13 +6,11 @@ import {
   diffLines,
   diffStat,
   hunks,
-  parsePatch,
-  type DiffHunk,
   type DiffLine,
 } from "@linkshell/client-core";
 
-export { changeLines, changeStat, diffLines, diffStat, hunks, parsePatch };
-export type { DiffHunk, DiffLine };
+export { changeLines, changeStat, diffLines, diffStat, hunks };
+export type { DiffLine };
 
 /**
  * Canonical key for diff review comments shared by ChangesPanel, DiffBlock, and SessionComposer.
@@ -80,7 +78,7 @@ export interface DiffReviewComment {
   createdAt: number;
 }
 
-export interface DiffReviewState {
+interface DiffReviewState {
   bySession: Record<string, DiffReviewComment[]>;
   addComment(input: Omit<DiffReviewComment, "id" | "createdAt">): DiffReviewComment;
   updateComment(sessionKey: string, id: string, comment: string): void;
@@ -88,7 +86,7 @@ export interface DiffReviewState {
   clearSession(sessionKey: string): void;
 }
 
-export function createDiffReviewStore() {
+function createDiffReviewStore() {
   return createStore<DiffReviewState>((set) => ({
     bySession: {},
     addComment: (input) => {

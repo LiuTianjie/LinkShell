@@ -82,7 +82,7 @@ import {
 import { accountMembership, accountReferral } from "./web-account";
 
 export type { Computer, Connection };
-export type GatewaySource = "official" | "self-hosted";
+type GatewaySource = "official" | "self-hosted";
 
 export const OFFICIAL_GATEWAY = "wss://gateway.itool.tech";
 const ACCOUNT_BINDING_ERROR = "网关未确认当前账号，请退出账号后重新登录。";
@@ -161,7 +161,7 @@ function relayPlatformLabel(): string {
   return "Linux";
 }
 
-export interface EngineState {
+interface EngineState {
   source: GatewaySource;
   gateway: string;
   computers: Computer[];

@@ -69,7 +69,7 @@ const DISALLOWED_GENERIC_FAMILIES = new Set([
   "revert-layer",
 ]);
 
-export function isCodeFontPreset(value: unknown): value is CodeFontPreset {
+function isCodeFontPreset(value: unknown): value is CodeFontPreset {
   return (
     typeof value === "string" &&
     (CODE_FONT_PRESET_IDS as readonly string[]).includes(value)
@@ -142,17 +142,17 @@ export function readCodeFontSize(): number {
   return DEFAULT_CODE_FONT_SIZE;
 }
 
-export function readCodeFontPreset(): CodeFontPreset {
+function readCodeFontPreset(): CodeFontPreset {
   const stored = readLocal<unknown>(STORAGE_KEYS.codeFontPreset, "system");
   return isCodeFontPreset(stored) ? stored : "system";
 }
 
-export function readCodeFontCustomFamily(): string {
+function readCodeFontCustomFamily(): string {
   const stored = readLocal<unknown>(STORAGE_KEYS.codeFontCustom, "");
   return typeof stored === "string" ? stored : "";
 }
 
-export interface CodeFontState {
+interface CodeFontState {
   preset: CodeFontPreset;
   customFamily: string;
   fontSize: number;
@@ -175,7 +175,7 @@ function computeState(
   };
 }
 
-export function applyCodeFontToDocument(state: CodeFontState): void {
+function applyCodeFontToDocument(state: CodeFontState): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   const hasExplicitFont =

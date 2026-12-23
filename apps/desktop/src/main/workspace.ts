@@ -34,7 +34,7 @@ const FORWARDED_RESPONSE_HEADERS = [
   "x-frame-options",
 ] as const;
 
-export interface SidecarEndpoint {
+interface SidecarEndpoint {
   hostname: string;
   port: number;
   origin: string;
@@ -42,7 +42,7 @@ export interface SidecarEndpoint {
   token: string;
 }
 
-export interface DesktopWsTicket {
+interface DesktopWsTicket {
   ticket: string;
   expiresAt: number;
   wsUrl: string;

@@ -6,7 +6,7 @@ import {
 } from "../bridge/desktop-bridge";
 import { cn } from "./utils";
 
-export interface KbdProps extends HTMLAttributes<HTMLElement> {
+interface KbdProps extends HTMLAttributes<HTMLElement> {
   /**
    * Optional platform-agnostic shortcut string (e.g. "Mod+K", "Mod+Shift+M", "Ctrl+`").
    * Automatically formats compact symbols on macOS (`⌘K`) and explicit keycaps on Windows/Linux (`Ctrl+K`).
@@ -16,7 +16,7 @@ export interface KbdProps extends HTMLAttributes<HTMLElement> {
   children?: ReactNode;
 }
 
-export function formatPlatformShortcut(
+function formatPlatformShortcut(
   shortcut: string,
   platform: "macos" | "windows" | "linux" = getActiveDesktopPlatform(),
 ): string {

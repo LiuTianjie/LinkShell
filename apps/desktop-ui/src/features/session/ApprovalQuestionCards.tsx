@@ -30,7 +30,7 @@ import {
 
 type QuestionOption = NonNullable<Question["options"]>[number];
 
-export interface ApprovalCardProps {
+interface ApprovalCardProps {
   permission: PendingPermissionSummary;
   connection: Connection;
   /** Session ID when resolving inside a session; omit when `agent` is set for pre-session ACP auth/questions. */
@@ -690,7 +690,7 @@ function QuestionChoiceRow({
  * Non-Blocking Async Questions (`AsyncQuestion[]` during active turns)
  * ============================================================================ */
 
-export interface AsyncQuestionsBarProps {
+interface AsyncQuestionsBarProps {
   questions: readonly AsyncQuestion[];
   connection: Connection;
   sessionId: string;

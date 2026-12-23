@@ -15,7 +15,7 @@ import { cn, mergeRefs, toCssAnchorName, useAnchorPositionFallback } from "./uti
 
 export type TooltipPlacement = "top" | "bottom" | "left" | "right";
 
-export interface TooltipProps {
+interface TooltipProps {
   content?: ReactNode;
   shortcut?: string;
   placement?: TooltipPlacement;

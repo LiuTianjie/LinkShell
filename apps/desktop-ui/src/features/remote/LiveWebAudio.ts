@@ -8,8 +8,8 @@
  *   reference and avoids self-interruption, with `<1ms` synchronous flush on barge-in.
  */
 
-export const LIVE_CAPTURE_SAMPLE_RATE = 16_000;
-export const LIVE_CAPTURE_FRAME_SAMPLES = 640; // 40ms @ 16kHz
+const LIVE_CAPTURE_SAMPLE_RATE = 16_000;
+const LIVE_CAPTURE_FRAME_SAMPLES = 640; // 40ms @ 16kHz
 
 const WORKLET_PROCESSOR_NAME = "linkshell-live-pcm-capture";
 const WORKLET_SOURCE = `
@@ -103,7 +103,7 @@ function computeRms(samples: Float32Array): number {
   return Math.min(1, Math.sqrt(sum / samples.length) * 4);
 }
 
-export interface LiveWebAudioCallbacks {
+interface LiveWebAudioCallbacks {
   onFrame(pcm16Base64: string, sampleRate: number): void;
   onLevel?(level: number): void;
   onError?(error: string): void;

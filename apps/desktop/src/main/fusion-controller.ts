@@ -16,7 +16,7 @@ type FusionTunnelState = {
   connections: Map<string, NetSocket>;
 };
 
-export interface FusionControllerDeps {
+interface FusionControllerDeps {
   mac: boolean;
   windows: boolean;
   runtime: Runtime;

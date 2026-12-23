@@ -4,7 +4,7 @@ import type { ProjectSummary, SessionSummary } from "@linkshell/wire";
 import { getDesktopLocale, type Locale } from "./i18n";
 import { DESKTOP_LOCAL, STORAGE_KEYS, readLocal, saveLocal, subscribeStorageReady } from "./storage";
 
-export type ProjectScope = "computer" | "all";
+type ProjectScope = "computer" | "all";
 
 /** The phone and the dock badge use the same rule (client-core). */
 export function sessionNeedsAttention(session: SessionSummary): boolean {
@@ -43,18 +43,12 @@ function stripMarkdownNoise(text: string): string {
     .trim();
 }
 
-export function previewText(raw: string): string {
+function previewText(raw: string): string {
   let text = userMessageText([{ type: "text", text: raw }]);
   if (/^#\s*Files mentioned by the user:/i.test(text)) {
     text = /##\s*My request:\s*([\s\S]*)$/i.exec(text)?.[1] ?? "";
   }
   return stripMarkdownNoise(text);
-}
-
-export function sessionPreview(session: Pick<SessionSummary, "preview" | "activity">): string {
-  const activity = session.activity?.title?.trim();
-  if (activity) return stripMarkdownNoise(activity);
-  return previewText(session.preview ?? "");
 }
 
 export function sessionTitle(session: Pick<SessionSummary, "title" | "preview" | "activity">): string {
@@ -66,14 +60,14 @@ export function sessionTitle(session: Pick<SessionSummary, "title" | "preview" |
 
 const RUNNING_SORT_BUCKET_MS = 60_000;
 
-export function sessionSortTimestamp(session: SessionSummary): number {
+function sessionSortTimestamp(session: SessionSummary): number {
   const raw = session.updatedAt ?? session.createdAt;
   return session.state === "running"
     ? Math.floor(raw / RUNNING_SORT_BUCKET_MS) * RUNNING_SORT_BUCKET_MS
     : raw;
 }
 
-export function byRecencyDesc(a: SessionSummary, b: SessionSummary): number {
+function byRecencyDesc(a: SessionSummary, b: SessionSummary): number {
   return (
     sessionSortTimestamp(b) - sessionSortTimestamp(a) ||
     b.createdAt - a.createdAt ||
@@ -216,7 +210,7 @@ function formatParsedPath(parsed: ParsedOsPath, segments: readonly string[]): st
   return segments.join(parsed.sep);
 }
 
-export function normalizeProjectPathKey(cwd: string): string {
+function normalizeProjectPathKey(cwd: string): string {
   const parsed = parseOsPath(cwd);
   const canonical = formatParsedPath(parsed, parsed.segments).replace(/\\/g, "/");
   return parsed.caseInsensitive ? canonical.toLowerCase() : canonical;
@@ -392,7 +386,7 @@ function isNumericShardSegment(segment: string): boolean {
   return /^\d+$/.test(segment);
 }
 
-export interface ConsolidatedProjectRoot {
+interface ConsolidatedProjectRoot {
   key: string;
   cwd: string;
   name: string;
@@ -468,7 +462,7 @@ export interface DesktopSessionTree {
   groups: DesktopProjectGroup[];
 }
 
-export interface DesktopSessionTreeOptions {
+interface DesktopSessionTreeOptions {
   now?: number;
   /** The computer's real `$HOME` directory (`machine.home`), so non-standard homes never swallow child projects. */
   homeDir?: string;
@@ -702,7 +696,7 @@ export function desktopSessionTree(
   };
 }
 
-export interface SessionFamily {
+interface SessionFamily {
   root: SessionSummary;
   children: SessionSummary[];
 }
@@ -734,14 +728,14 @@ export function sessionFamilies(sessions: SessionSummary[]): SessionFamily[] {
   return [...byRoot.values()].sort((a, b) => byRecencyDesc(a.root, b.root));
 }
 
-export interface ProjectComputerInput {
+interface ProjectComputerInput {
   key: string;
   homeDir?: string;
   projects: ProjectSummary[];
   sessions: SessionSummary[];
 }
 
-export interface CrossComputerProject {
+interface CrossComputerProject {
   key: string;
   name: string;
   generated: boolean;
@@ -794,12 +788,12 @@ export interface ComputerSessionInput {
   sessions: SessionSummary[];
 }
 
-export interface ComputerWaitingSession {
+interface ComputerWaitingSession {
   computerKey: string;
   session: SessionSummary;
 }
 
-export type ComputerActiveSession = ComputerWaitingSession;
+type ComputerActiveSession = ComputerWaitingSession;
 
 export interface ComputerSessionTree {
   key: string;
@@ -817,7 +811,7 @@ export interface ComputerSessionTree {
   runningCount: number;
 }
 
-export interface ComputerSessionTreesResult {
+interface ComputerSessionTreesResult {
   computers: ComputerSessionTree[];
   waiting: ComputerWaitingSession[];
   activeEntries: ComputerActiveSession[];

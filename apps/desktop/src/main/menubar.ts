@@ -12,9 +12,9 @@ export type MenuBarEntry = { id: string; label: string } | { separator: true };
 export type MenuBarEvent = { t: "click"; id: string } | { t: "reopen" };
 
 export type DesktopHostMode = "app" | "service";
-export type MenuBarLocale = "zh" | "en" | "ja";
+type MenuBarLocale = "zh" | "en" | "ja";
 
-export interface TrayQuitLabels {
+interface TrayQuitLabels {
   quitWindow: string;
   quitAll: string;
 }
@@ -73,7 +73,7 @@ export function updateFound(previous: string | undefined, name: string, version?
   return previous;
 }
 
-export interface UpdateLabels { check: string; to: (version: string) => string; found: string }
+interface UpdateLabels { check: string; to: (version: string) => string; found: string }
 
 const ZH_UPDATE_LABELS: UpdateLabels = { check: "检查更新…", to: (version) => `更新到 ${version}…`, found: "有新版本…" };
 

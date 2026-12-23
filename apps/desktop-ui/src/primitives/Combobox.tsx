@@ -12,7 +12,7 @@ import { Tooltip } from "./Tooltip";
 import { cn, isImeComposing } from "./utils";
 import { usePrimitiveLabels } from "./labels";
 
-export interface ComboboxOption {
+interface ComboboxOption {
   value: string;
   label: string;
   description?: string;
@@ -23,7 +23,7 @@ export interface ComboboxOption {
   disabled?: boolean;
 }
 
-export interface ComboboxProps {
+interface ComboboxProps {
   value: string;
   onValueChange: (value: string) => void;
   options: ComboboxOption[];

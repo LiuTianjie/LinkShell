@@ -11,12 +11,8 @@ import {
 import type { SessionSummary } from "@linkshell/wire";
 import {
   computerName,
-  computerNames,
-  connectAndStartComputerFusion,
   dateLocaleTag,
   engine,
-  evaluateFusionCapability,
-  fusionCapabilityMessage,
   reportActionError,
   routerStore,
   thisComputerLabel,
@@ -33,10 +29,7 @@ import {
 import { useWindowVisible } from "../../core/window-visibility";
 import { DesktopIcon, type DesktopIconName } from "../../icons";
 import {
-  Button,
-  IconButton,
   StatusDot,
-  Tooltip,
   type BadgeTone,
   type DialogsController,
 } from "../../primitives";
@@ -296,7 +289,7 @@ export function isRouteStillValid(route: WorkspaceRoute): boolean {
   return true;
 }
 
-export interface SidebarSessionRef {
+interface SidebarSessionRef {
   computerKey: string;
   sessionId: string;
 }
@@ -342,7 +335,7 @@ export function useMinuteTick(): number {
   return tick;
 }
 
-export type SessionActivity =
+type SessionActivity =
   | { kind: "waiting"; label: string }
   | { kind: "running"; label: string }
   | { kind: "danger"; label: string }
@@ -361,7 +354,7 @@ export function sessionActivity(session: SessionSummary, locale: Locale, online 
   return { kind: sessionStateTone(state), label: sessionStateLabel(state, locale) };
 }
 
-export type SessionListState = "ready" | "loading" | "offline";
+type SessionListState = "ready" | "loading" | "offline";
 
 /**
  * What an empty session list actually means: still connecting, a computer that is away, or truly
@@ -514,7 +507,7 @@ export function displayComputerName(
   return computerName(computer, names);
 }
 
-export interface RouteBadgeDescriptor {
+interface RouteBadgeDescriptor {
   label: string;
   icon: DesktopIconName;
   tone: BadgeTone;
@@ -544,15 +537,6 @@ export function connectionRouteBadge(
     icon: "gateway-relay",
     tone: "neutral",
   };
-}
-
-export function formatBytesCompact(bytes: number | undefined): string {
-  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return "—";
-  const gb = bytes / 1024 ** 3;
-  if (gb >= 100) return `${Math.round(gb)} GB`;
-  if (gb >= 1) return `${gb.toFixed(1)} GB`;
-  const mb = bytes / 1024 ** 2;
-  return `${Math.round(mb)} MB`;
 }
 
 export function formatRelativeTimestamp(timestamp: number | undefined, locale: Locale = "zh"): string {
@@ -641,80 +625,5 @@ export function DefaultFusionStatusBadge({
               : t("desktop.fusion.title")}
       </span>
     </button>
-  );
-}
-
-/**
- * Default shell-level Fusion Quick Trigger used when `renderFusionQuickTrigger` slot is not injected.
- */
-export function DefaultFusionQuickTrigger({
-  computerKey,
-  compact = false,
-}: {
-  computerKey: string;
-  compact?: boolean;
-}) {
-  const { locale, t } = useI18n();
-  const computer = useStore(engine.state, (s) =>
-    s.computers.find((entry) => entry.key === computerKey),
-  );
-  const fusion = useFusionState(computerKey);
-  const capability = evaluateFusionCapability(
-    computerKey,
-    computer?.machine.platform,
-    currentFusionCapabilityEnv(),
-  );
-  if (
-    !capability.supported &&
-    (capability.reason === "local-computer" ||
-      capability.reason === "not-electron" ||
-      capability.reason === "windows-client")
-  ) {
-    return null;
-  }
-  const disabledReason = !capability.supported
-    ? fusionCapabilityMessage(capability.reason, locale)
-    : !computer?.machine.online
-      ? t("desktop.fusion.offlineHost", {
-          name: displayComputerName(computer, computerNames.store.getState(), locale),
-        })
-      : undefined;
-
-  const handleTrigger = () => {
-    routerStore.getState().openFusion(computerKey);
-    if (fusion.phase === "idle") {
-      void connectAndStartComputerFusion(computerKey);
-    }
-  };
-
-  if (compact) {
-    return (
-      <IconButton
-        variant={fusion.connected ? "subtle" : "ghost"}
-        aria-pressed={fusion.connected}
-        icon="fusion-mode"
-        loading={fusion.phase === "starting"}
-        disabled={Boolean(disabledReason)}
-        disabledReason={disabledReason}
-        label={t("desktop.fusion.title")}
-        tooltip={disabledReason ?? t("desktop.fusion.start")}
-        onClick={handleTrigger}
-      />
-    );
-  }
-
-  return (
-    <Tooltip content={disabledReason} wrapDisabled={Boolean(disabledReason)}>
-      <Button
-        size="sm"
-        variant={fusion.connected ? "subtle" : "secondary"}
-        leadingIcon="fusion-mode"
-        loading={fusion.phase === "starting"}
-        disabled={Boolean(disabledReason)}
-        onClick={handleTrigger}
-      >
-        {t("desktop.fusion.title")}
-      </Button>
-    </Tooltip>
   );
 }

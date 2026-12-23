@@ -102,7 +102,7 @@ function handleFallbackRovingKeys(
   }
 }
 
-export interface MenuProps {
+interface MenuProps {
   trigger: ReactElement;
   open?: boolean;
   defaultOpen?: boolean;
@@ -300,9 +300,9 @@ export function Menu({
   );
 }
 
-export type NativeContextMenuOption = NativeContextMenuItem;
+type NativeContextMenuOption = NativeContextMenuItem;
 
-export interface ContextMenuProps {
+interface ContextMenuProps {
   children: ReactElement;
   label?: string;
   /**
@@ -504,7 +504,7 @@ export function ContextMenu({
   );
 }
 
-export interface MenuItemProps
+interface MenuItemProps
   extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "onSelect"> {
   icon?: DesktopIconName | ReactNode;
   shortcut?: string;
@@ -572,7 +572,7 @@ export function MenuItem({
   return item;
 }
 
-export interface MenuCheckboxItemProps
+interface MenuCheckboxItemProps
   extends Omit<MenuItemProps, "onSelect"> {
   checked: boolean;
   onCheckedChange: (checked: boolean) => void;
@@ -625,7 +625,7 @@ interface MenuRadioGroupContextValue {
 
 const MenuRadioContext = createContext<MenuRadioGroupContextValue | null>(null);
 
-export interface MenuRadioGroupProps extends HTMLAttributes<HTMLDivElement> {
+interface MenuRadioGroupProps extends HTMLAttributes<HTMLDivElement> {
   value: string;
   onValueChange: (value: string) => void;
   label?: string;
@@ -657,7 +657,7 @@ export function MenuRadioGroup({
   );
 }
 
-export interface MenuRadioItemProps
+interface MenuRadioItemProps
   extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "value"> {
   value: string;
   icon?: DesktopIconName | ReactNode;
@@ -740,7 +740,7 @@ export function MenuLabel({
   );
 }
 
-export interface ToolbarProps extends HTMLAttributes<HTMLDivElement> {
+interface ToolbarProps extends HTMLAttributes<HTMLDivElement> {
   label: string;
   orientation?: "horizontal" | "vertical";
 }

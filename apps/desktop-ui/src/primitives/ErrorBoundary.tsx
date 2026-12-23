@@ -9,7 +9,7 @@ import { Button } from "./Button";
 import { cn } from "./utils";
 import { getPrimitiveLabels } from "./labels";
 
-export interface ErrorBoundaryProps {
+interface ErrorBoundaryProps {
   children: ReactNode;
   fallbackTitle?: ReactNode;
   fallbackDescription?: ReactNode;

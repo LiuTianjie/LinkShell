@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { cn } from "./utils";
 import { usePrimitiveLabels } from "./labels";
 
-export interface SplitResizerProps {
+interface SplitResizerProps {
   label: string;
   /** Current size in px. */
   size: number;

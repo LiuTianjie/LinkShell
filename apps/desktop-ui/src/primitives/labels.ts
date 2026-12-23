@@ -5,7 +5,7 @@ import { useSyncExternalStore } from "react";
  * confirm's two answers). They follow the app's language without the primitives depending on the
  * app's dictionaries: the app tells them which language is on.
  */
-export interface PrimitiveLabels {
+interface PrimitiveLabels {
   close: string;
   cancel: string;
   confirm: string;
@@ -49,7 +49,7 @@ export interface PrimitiveLabels {
   copiedErrorSummary: string;
 }
 
-export type PrimitiveLocale = "zh" | "en" | "ja";
+type PrimitiveLocale = "zh" | "en" | "ja";
 
 const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
   zh: {

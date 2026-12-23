@@ -26,7 +26,7 @@ import { PreviewPanel } from "./PreviewPanel";
 import { TerminalStageHost } from "./TerminalPanel";
 import { useInspectorConnection } from "./use-inspector-connection";
 
-export function isCleanIdleWorktree(wt: WorktreeEntry): boolean {
+function isCleanIdleWorktree(wt: WorktreeEntry): boolean {
   return !wt.dirty && wt.ahead === 0 && wt.sessions.length === 0;
 }
 
@@ -342,7 +342,7 @@ function WorktreesManagerView({
   );
 }
 
-export interface StandaloneToolWorkspaceProps {
+interface StandaloneToolWorkspaceProps {
   mode: "terminals" | "files" | "ports" | "worktrees";
   computerKey: string;
 }

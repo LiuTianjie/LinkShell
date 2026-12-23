@@ -84,7 +84,7 @@ import {
 } from "./use-remote-computer";
 import { WebRtcScreenStage } from "./WebRtcScreenStage";
 
-export interface RemoteScreenWorkspaceProps {
+interface RemoteScreenWorkspaceProps {
   computerKey: string;
   /** Set true only when WorkspaceTopBar is intentionally omitted above this view. */
   standaloneChrome?: boolean;

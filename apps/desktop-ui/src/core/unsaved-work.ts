@@ -1,7 +1,4 @@
-import { useSyncExternalStore } from "react";
-
 const unsavedEntries = new Map<symbol, string>();
-const listeners = new Set<() => void>();
 let beforeUnloadAttached = false;
 
 function handleBeforeUnload(event: BeforeUnloadEvent): void {
@@ -21,11 +18,6 @@ function syncBeforeUnloadListener(): void {
   }
 }
 
-function emit(): void {
-  syncBeforeUnloadListener();
-  for (const listener of listeners) listener();
-}
-
 /**
  * Registers an independent dirty editor or form so closing one never clears another's guard.
  * Returns a cleanup callback to release the guard when saved or discarded.
@@ -33,10 +25,10 @@ function emit(): void {
 export function registerUnsavedWork(label = "editor"): () => void {
   const token = Symbol(label);
   unsavedEntries.set(token, label);
-  emit();
+  syncBeforeUnloadListener();
   return () => {
     if (!unsavedEntries.delete(token)) return;
-    emit();
+    syncBeforeUnloadListener();
   };
 }
 
@@ -44,22 +36,7 @@ export function hasUnsavedWork(): boolean {
   return unsavedEntries.size > 0;
 }
 
-export function unsavedWorkCount(): number {
-  return unsavedEntries.size;
-}
-
-export function subscribeUnsavedWork(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
-export function useHasUnsavedWork(): boolean {
-  return useSyncExternalStore(subscribeUnsavedWork, hasUnsavedWork, () => false);
-}
-
 export function clearUnsavedWorkForTests(): void {
   unsavedEntries.clear();
-  emit();
+  syncBeforeUnloadListener();
 }

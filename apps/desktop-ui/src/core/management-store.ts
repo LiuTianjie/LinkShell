@@ -38,7 +38,6 @@ import {
 } from "./sidecar-events";
 import { reportDesktopError } from "./storage";
 
-export { DESKTOP_UPDATE_EVENT };
 export type { UsageReport };
 
 export const MANAGE_PAGES = [
@@ -62,7 +61,7 @@ export type ManagementMessage =
   | { key: SystemI18nKey; params?: Record<string, string | number> };
 
 /** Legacy Chinese page names: the native shell and older commands still name pages this way. */
-export const managePageTitles: Record<ManagePage, string> = {
+const managePageTitles: Record<ManagePage, string> = {
   overview: "总览",
   devices: "设备",
   password: "访问密码",
@@ -145,7 +144,7 @@ export interface PairingOffer {
   baseline?: { ids: string[]; at: number };
 }
 
-export type Membership =
+type Membership =
   | { kind: "signed-out" }
   | { kind: "unknown" }
   | { kind: "free" }
@@ -196,7 +195,7 @@ export function membershipOf(
   };
 }
 
-export function passwordProblem(password: string): ManagementMessage | undefined {
+function passwordProblem(password: string): ManagementMessage | undefined {
   return password.length < 4 || password.length > 128
     ? { key: "password.lengthHint" }
     : undefined;
@@ -241,19 +240,6 @@ export function gatewayLabel(
     off: "gateway.off",
   } as Record<string, SystemI18nKey>)[snapshot?.gateway?.status ?? ""];
   return translateSystem(locale, key ?? "status.unknown");
-}
-
-export function sourceLabel(
-  snapshot: DesktopSnapshot | undefined,
-  isStandalone: boolean,
-  locale: Locale = getDesktopLocale(),
-): string {
-  if (isStandalone) return translateSystem(locale, "updates.sourceStandalone");
-  return snapshot?.source === "homebrew"
-    ? translateSystem(locale, "updates.sourceHomebrew")
-    : snapshot?.source === "npm"
-      ? translateSystem(locale, "updates.sourceNpm")
-      : translateSystem(locale, "status.unknown");
 }
 
 function parseSemver(value: string): { numbers: number[]; prerelease: string[] } | undefined {
@@ -307,7 +293,7 @@ export function compactNumber(value: number): string {
   return wholeNumber(value);
 }
 
-export interface LogEntry {
+interface LogEntry {
   at?: number;
   tag?: string;
   text: string;
@@ -570,15 +556,14 @@ const INITIAL_MANAGEMENT_STATE: ManagementState = {
   },
 };
 
-export const management = createStore<ManagementState>(() => ({
+export const managementStore = createStore<ManagementState>(() => ({
   ...INITIAL_MANAGEMENT_STATE,
 }));
-export const managementStore = management;
 
 export function useManagement<T = ManagementState>(
   selector: (state: ManagementState) => T = (s) => s as unknown as T,
 ): T {
-  return useStore(management, selector);
+  return useStore(managementStore, selector);
 }
 
 /**
@@ -587,13 +572,13 @@ export function useManagement<T = ManagementState>(
  */
 export function useLocalHostState(): Pick<ManagementState, "snapshot" | "starting" | "problem"> {
   return useStore(
-    management,
+    managementStore,
     useShallow((s) => ({ snapshot: s.snapshot, starting: s.starting, problem: s.problem })),
   );
 }
 
-const set = (partial: Partial<ManagementState>) => management.setState(partial);
-const get = () => management.getState();
+const set = (partial: Partial<ManagementState>) => managementStore.setState(partial);
+const get = () => managementStore.getState();
 const messageOf = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
@@ -623,7 +608,7 @@ function noteBusy() {
   busyNoticeTimer = setTimeout(() => set({ busyNotice: "" }), BUSY_NOTICE_MS);
 }
 
-export function managementEvent(text: ManagementMessage): void {
+function managementEvent(text: ManagementMessage): void {
   set({ activity: [{ at: Date.now(), text }, ...get().activity].slice(0, 20) });
 }
 
@@ -714,7 +699,7 @@ export function applyPushedPairingDone(device: { id: string; name: string }): vo
 export const healthy = (state: ManagementState) =>
   state.snapshot?.status === "running" && !state.problem;
 export const standalone = (state: ManagementState) => state.about?.standalone === true;
-export const installedCliVersion = (state: ManagementState) =>
+const installedCliVersion = (state: ManagementState) =>
   state.snapshot?.cliVersion ??
   state.snapshot?.machine?.hostVersion ??
   state.about?.version;
@@ -988,7 +973,7 @@ async function loadSettings() {
   }
 }
 
-export async function refreshLoginItem(): Promise<void> {
+async function refreshLoginItem(): Promise<void> {
   try {
     set({
       loginItem: await desktopInvoke<{ enabled: boolean; approval: boolean }>(
@@ -1453,7 +1438,7 @@ function notePairing(devices: DesktopDevice[] | undefined) {
   managementEvent({ key: "activity.devicePaired", params: { name: device.name } });
 }
 
-management.subscribe((state, previous) => {
+managementStore.subscribe((state, previous) => {
   if (state.snapshot?.gateway?.devices !== previous.snapshot?.gateway?.devices || state.pairingOffer !== previous.pairingOffer) {
     if (state.pairingOffer) notePairing(state.snapshot?.gateway?.devices);
   }
@@ -1869,5 +1854,5 @@ export function resetManagementStoreForTests(): void {
   detachSidecarEvents?.();
   detachSidecarEvents = undefined;
   clearTimeout(busyNoticeTimer);
-  management.setState({ ...INITIAL_MANAGEMENT_STATE }, true);
+  managementStore.setState({ ...INITIAL_MANAGEMENT_STATE }, true);
 }

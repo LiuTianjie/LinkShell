@@ -42,7 +42,7 @@ function hasNativePopoverMethods(el: HTMLElement | null): boolean {
   return Boolean(el && typeof el.showPopover === "function");
 }
 
-export interface PopoverProps {
+interface PopoverProps {
   open?: boolean;
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -155,7 +155,7 @@ export function Popover({
   );
 }
 
-export interface PopoverTriggerProps {
+interface PopoverTriggerProps {
   children: ReactElement;
 }
 
@@ -191,7 +191,7 @@ export function PopoverTrigger({ children }: PopoverTriggerProps) {
   });
 }
 
-export interface PopoverContentProps extends HTMLAttributes<HTMLDivElement> {
+interface PopoverContentProps extends HTMLAttributes<HTMLDivElement> {
   placement?: PopoverPlacement;
   matchTriggerWidth?: boolean;
 }

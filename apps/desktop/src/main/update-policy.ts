@@ -3,7 +3,7 @@ export const AUTO_UPDATE_CHECK_COOLDOWN_MS = 15 * 60_000;
 /** Periodic fallback interval when the app stays open continuously without foreground transitions. */
 export const PERIODIC_UPDATE_CHECK_INTERVAL_MS = 6 * 3600_000;
 
-export interface AutoUpdateCheckInput {
+interface AutoUpdateCheckInput {
   enabled: boolean;
   standalone: boolean;
   busy: boolean;

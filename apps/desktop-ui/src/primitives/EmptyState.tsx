@@ -2,7 +2,7 @@ import type { HTMLAttributes, ReactNode } from "react";
 import { DesktopIcon, type DesktopIconName } from "../icons";
 import { cn } from "./utils";
 
-export interface EmptyStateProps
+interface EmptyStateProps
   extends Omit<HTMLAttributes<HTMLDivElement>, "title"> {
   icon?: DesktopIconName;
   iconNode?: ReactNode;

@@ -41,7 +41,7 @@ export interface Connection {
   transportMode?: "lan" | "gateway";
 }
 
-export interface SessionSubscriptionsOptions {
+interface SessionSubscriptionsOptions {
   maxWarm?: number;
   ttlMs?: number;
 }
@@ -231,11 +231,11 @@ export function deduplicateLocalComputer(computers: Computer[]): Computer[] {
   );
 }
 
-export type ComputerNames = Record<string, string>;
-export const COMPUTER_NAME_LIMIT = 40;
+type ComputerNames = Record<string, string>;
+const COMPUTER_NAME_LIMIT = 40;
 const sharedNameKey = (key: string) => `@shared:${key}`;
 
-export function parseComputerNames(value: unknown): ComputerNames {
+function parseComputerNames(value: unknown): ComputerNames {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
   return Object.fromEntries(
     Object.entries(value).filter(
@@ -256,20 +256,7 @@ export function computerName(computer: Computer, names: ComputerNames): string {
   );
 }
 
-export function computerIdentity(computer: Computer): string {
-  const platform = (
-    { darwin: "macOS", linux: "Linux", win32: "Windows" } as Record<string, string>
-  )[computer.machine.platform ?? ""];
-  return `${platform || computer.machine.platform || "电脑"} · ${computer.machine.id.slice(0, 8)}`;
-}
-
-export function computerOption(computer: Computer, names: ComputerNames): string {
-  return `${computerName(computer, names)} · ${computer.machine.id.slice(0, 8)} · ${
-    computer.machine.online ? "在线" : "离线"
-  }`;
-}
-
-export function createComputerNames() {
+function createComputerNames() {
   const store = createStore<ComputerNames>(() =>
     parseComputerNames(readLocal<unknown>(STORAGE_KEYS.computerNames, {})),
   );
@@ -384,19 +371,6 @@ export function observeMachineMetrics(
     disposed = true;
     clearTimeout(timer);
   };
-}
-
-/** Preserves sleep/disconnect gaps along the 24-sample 2-minute telemetry time axis. */
-export function historySamples(history: MachineMetrics[]): (MachineMetrics | undefined)[] {
-  const samples = Array<MachineMetrics | undefined>(MACHINE_METRICS_HISTORY_LIMIT).fill(undefined);
-  const latest = history.at(-1)?.sampledAt;
-  if (latest === undefined) return samples;
-  for (const entry of history) {
-    const index =
-      MACHINE_METRICS_HISTORY_LIMIT - 1 - Math.round((latest - entry.sampledAt) / MACHINE_METRICS_INTERVAL_MS);
-    if (index >= 0 && index < samples.length) samples[index] = entry;
-  }
-  return samples;
 }
 
 export function memoryPercent(metrics: MachineMetrics): number | null {

@@ -2,14 +2,14 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 
-export interface WindowsScreenRect {
+interface WindowsScreenRect {
   x: number;
   y: number;
   width: number;
   height: number;
 }
 
-export interface WindowsNativeScreenEvent {
+interface WindowsNativeScreenEvent {
   id: string;
   type: "signal" | "status" | "error";
   message?: Record<string, unknown>;

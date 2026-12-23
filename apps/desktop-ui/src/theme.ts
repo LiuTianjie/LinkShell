@@ -1,10 +1,10 @@
 import brandColors from "../../client/src/theme/brand-colors.json";
 import { desktopPlatform } from "./bridge/desktop-bridge";
 
-export type ColorPair = readonly [light: string, dark: string];
-export type Palette = Record<string, ColorPair>;
+type ColorPair = readonly [light: string, dark: string];
+type Palette = Record<string, ColorPair>;
 export type ThemeMode = "light" | "dark" | "system";
-export type ResolvedTheme = "light" | "dark";
+type ResolvedTheme = "light" | "dark";
 
 const pair = (values: readonly string[]): ColorPair => [values[0]!, values[1]!];
 
@@ -30,7 +30,7 @@ const brandAliases: Palette = {
  * Every light and dark surface satisfies WCAG AA >= 4.5:1 for both `secondaryLabel` and
  * `tertiaryLabel`, with `contrast(secondaryLabel) > contrast(tertiaryLabel) + 1.0`.
  */
-export const desktopNeutrals: Palette = {
+const desktopNeutrals: Palette = {
   // L0 Deep Carbon Window Ground & L1 Sidebar Rail (macOS vibrancy uses translucent L1 in CSS)
   ground: ["#f2f3f6", "#090a0c"],
   sidebar: ["#f2f3f6", "#090a0c"],
@@ -94,7 +94,7 @@ export const desktopNeutrals: Palette = {
 };
 
 /** Shiki CSS-variable syntax theme tokens. */
-export const codeSyntaxColors: Palette = {
+const codeSyntaxColors: Palette = {
   "code-foreground": ["currentColor", "currentColor"],
   "code-background": ["transparent", "transparent"],
   "code-token-keyword": ["#a63d6f", "#f69ec4"],
@@ -176,9 +176,6 @@ export const terminalLightAnsiPalette = {
   brightWhite: "#111318",
 } as const;
 
-/** Backwards-compatible dark ANSI palette alias. */
-export const terminalAnsiPalette = terminalDarkAnsiPalette;
-
 /** Returns the active Light or Dark ANSI 16 palette for xterm instances. */
 export function getTerminalAnsiPalette(
   theme: ResolvedTheme = getResolvedTheme(),
@@ -187,7 +184,7 @@ export function getTerminalAnsiPalette(
 }
 
 /** Parses `#rrggbb`, `#rrggbbaa`, or `rgba(r, g, b, a)` into `[r, g, b, a]`. */
-export function parseColorRgba(color: string): [number, number, number, number] {
+function parseColorRgba(color: string): [number, number, number, number] {
   const trimmed = color.trim();
   if (trimmed.startsWith("#")) {
     const hex = trimmed.slice(1);
@@ -208,7 +205,7 @@ export function parseColorRgba(color: string): [number, number, number, number] 
 }
 
 /** WCAG 2.1 relative luminance for `[r, g, b]` in `0..255`. */
-export function relativeLuminance([r, g, b]: readonly [number, number, number]): number {
+function relativeLuminance([r, g, b]: readonly [number, number, number]): number {
   const linearize = (channel: number) => {
     const s = channel / 255;
     return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;

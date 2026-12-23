@@ -23,7 +23,7 @@ import {
   usePrimitiveLabels,
 } from "@/primitives";
 
-export type CopyImageStatus = "idle" | "copied" | "failed";
+type CopyImageStatus = "idle" | "copied" | "failed";
 
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 8;
@@ -111,7 +111,7 @@ export async function downloadImageFile(
   }
 }
 
-export function useCopyImage(
+function useCopyImage(
   src: string | undefined,
   imgRef?: RefObject<HTMLImageElement | null>,
 ): { status: CopyImageStatus; copy: () => Promise<void> } {
@@ -155,7 +155,7 @@ export function useCopyImage(
   return { status, copy };
 }
 
-export interface CopyImageButtonProps
+interface CopyImageButtonProps
   extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "onCopy"> {
   src: string;
   imgRef?: RefObject<HTMLImageElement | null>;
@@ -251,7 +251,7 @@ export interface LightboxImage {
   alt: string;
 }
 
-export interface ImageLightboxDialogProps {
+interface ImageLightboxDialogProps {
   image: LightboxImage | null;
   /** Optional multi-image list enabling prev/next gallery switching (`←` / `→`). */
   gallery?: readonly LightboxImage[];

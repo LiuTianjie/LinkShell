@@ -7,7 +7,7 @@ import { desktopError } from "./errors.js";
 import { desktopOriginMode, type DesktopOriginMode } from "./policy.js";
 
 /** What the Swift launcher passed on: `linkshell app` names its exact Node and CLI (Finder's PATH need not hold them). */
-export interface LaunchOptions {
+interface LaunchOptions {
   home?: string;
   cliNode?: string;
   cliScript?: string;

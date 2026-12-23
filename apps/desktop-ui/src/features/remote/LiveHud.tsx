@@ -31,7 +31,7 @@ import {
 import { getLiveCopy, type LiveCopy } from "./live-copy";
 import { LiveSettingsPopover } from "./LiveSettingsPopover";
 
-export interface LiveToolbarButtonProps {
+interface LiveToolbarButtonProps {
   active: boolean;
   disabled?: boolean;
   onClick: () => void;
@@ -60,7 +60,7 @@ export function LiveToolbarButton({
   );
 }
 
-export interface LiveHudProps {
+interface LiveHudProps {
   controller: LiveController;
   /** When true, marks the single static dock root with `data-native-overlay` for macOS Metal cutout. */
   useNativeMetal?: boolean;
@@ -78,7 +78,7 @@ function stateDotTone(state: LiveState, activity?: DiveActivity): StatusDotTone 
   return "running";
 }
 
-export function resolveDiveStatusLabel(
+function resolveDiveStatusLabel(
   copy: LiveCopy,
   state: LiveState,
   activity: DiveActivity | undefined,

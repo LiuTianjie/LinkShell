@@ -153,7 +153,7 @@ function closeTopOverlay(): boolean {
   return false;
 }
 
-export interface DesktopAppShellProps extends ShellRenderSlots {
+interface DesktopAppShellProps extends ShellRenderSlots {
   /** Optional platform override used in deterministic cross-platform UI tests. */
   platformOverride?: DesktopPlatform;
 }

@@ -145,7 +145,7 @@ function resolveConnectionForProxy(computerKey: string): {
   return {};
 }
 
-export function ensureRemotePortProxyResponder(): void {
+function ensureRemotePortProxyResponder(): void {
   if (typeof window === "undefined") return;
   if (responderWindow === window) return;
   responderWindow = window;
@@ -295,7 +295,7 @@ ensureRemotePortProxyResponder();
  * inside the isolated `localhost` preview iframe proxy over `postMessage` back to the host tunnel.
  * Self-contained with zero outer-scope closures so `.toString()` serializes cleanly.
  */
-export function previewSocketBootstrap(channel: string): void {
+function previewSocketBootstrap(channel: string): void {
   interface ManagedSocket {
     receive(type: string, data: unknown, reason?: string): void;
   }
@@ -411,7 +411,7 @@ export function previewSocketBootstrap(channel: string): void {
 }
 
 /** Validates that the preview origin is a distinct HTTP(S) origin from the account/workspace UI (#8 §1.7). */
-export function resolveSafePreviewOrigin(): string | undefined {
+function resolveSafePreviewOrigin(): string | undefined {
   const candidate = previewOriginUrl();
   if (!candidate || typeof window === "undefined") return undefined;
   let parsed: URL;
@@ -435,7 +435,7 @@ export function resolveSafePreviewOrigin(): string | undefined {
 }
 
 /** A preview's cookies, kept per port so reloading or editing the address keeps a login. */
-export type PreviewCookieJar = Map<string, string>;
+type PreviewCookieJar = Map<string, string>;
 
 /** Applies one Set-Cookie header (name=value plus expiry attributes) to the jar. */
 export function applySetCookie(jar: PreviewCookieJar, header: string): void {
@@ -814,7 +814,7 @@ export function samePortList(a: readonly PortInfo[], b: readonly PortInfo[]): bo
   return true;
 }
 
-export interface PreviewPanelProps {
+interface PreviewPanelProps {
   computerKey: string;
   connection?: Connection;
   online: boolean;

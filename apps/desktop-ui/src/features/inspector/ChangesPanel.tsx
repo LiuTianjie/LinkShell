@@ -63,8 +63,8 @@ import {
 import { useInspectorI18n } from "./i18n-inspector";
 import type { InspectorSessionActions } from "./use-inspector-connection";
 
-export type ChangesSourceMode = "session" | "git";
-export type DiffLayoutMode = "unified" | "split";
+type ChangesSourceMode = "session" | "git";
+type DiffLayoutMode = "unified" | "split";
 
 export interface ChangesStatsSummary {
   files: number;
@@ -72,7 +72,7 @@ export interface ChangesStatsSummary {
   removed: number;
 }
 
-export interface UnifiedChangeEntry {
+interface UnifiedChangeEntry {
   key: string;
   /** Raw path as reported by session tool call or git.diff (preserved for git.revertFile / open-file RPCs). */
   rawPath: string;
@@ -111,7 +111,7 @@ function splitDisplayPath(displayPath: string): {
 
 type DiffChangeContent = Extract<ToolCallContent, { type: "diff" | "patch" }>;
 
-export interface SessionDiffPart {
+interface SessionDiffPart {
   path: string;
   change: DiffChangeContent;
 }
@@ -196,7 +196,7 @@ const MERGED_FILE_CACHE_LIMIT = 400;
  * One entry per file with its net change: a file edited several times shows the first old text
  * against the last new text, as the web console does, instead of every intermediate hunk.
  */
-export function mergeSessionChanges(
+function mergeSessionChanges(
   parts: readonly SessionDiffPart[],
   cwd?: string,
 ): UnifiedChangeEntry[] {
@@ -286,41 +286,12 @@ export function sessionChangesFromView(
   return mergeSessionChanges(sessionDiffSnapshot(view).parts, cwd);
 }
 
-function useSessionChangeEntries(
-  view: SessionView | undefined,
-  cwd?: string,
-): UnifiedChangeEntry[] {
-  const { parts, signature } = sessionDiffSnapshot(view);
-  // Keyed by content, not identity: a new `items` array on every streamed event
-  // leaves the merged diff alone until a file's diff changes.
-  const cache = useRef<{ signature: string; cwd?: string; entries: UnifiedChangeEntry[] }>(undefined);
-  if (!cache.current || cache.current.signature !== signature || cache.current.cwd !== cwd) {
-    cache.current = { signature, cwd, entries: mergeSessionChanges(parts, cwd) };
-  }
-  return cache.current.entries;
-}
-
-export function useSessionChangesSummary(
-  view: SessionView | undefined,
-): ChangesStatsSummary {
-  const entries = useSessionChangeEntries(view);
-  return useMemo(() => {
-    let added = 0;
-    let removed = 0;
-    for (const entry of entries) {
-      added += entry.added;
-      removed += entry.removed;
-    }
-    return { files: entries.length, added, removed };
-  }, [entries]);
-}
-
 type ViewsOnlyState = { views: Record<string, SessionView | undefined> };
 const NO_VIEWS_STORE: StoreApi<ViewsOnlyState> = createStore(() => ({ views: {} }));
 const NO_CHANGE_ENTRIES: UnifiedChangeEntry[] = [];
 
 /** A primitive that changes only when one of the session's diffs does: cheap to subscribe to while it streams. */
-export function useSessionDiffSignature(
+function useSessionDiffSignature(
   connection: Connection | undefined,
   sessionId: string | undefined,
 ): string {
@@ -1062,7 +1033,7 @@ const DiffFileCard = memo(function DiffFileCard({
   );
 });
 
-export interface ChangesPanelProps {
+interface ChangesPanelProps {
   connection?: Connection;
   online: boolean;
   /** The tab is visible: coming back to it re-reads git. */

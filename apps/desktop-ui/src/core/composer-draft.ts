@@ -5,10 +5,10 @@ import type { PendingSubmission } from "@linkshell/client-core";
 import { getDesktopLocale, translateDesktop } from "./i18n";
 import { STORAGE_KEYS, readLocal, saveLocal, subscribeStorageReady } from "./storage";
 
-export type DraftChange = string | ((current: string) => string);
+type DraftChange = string | ((current: string) => string);
 
 /** Pasted text >= 32 KiB collapses into a removable chip with inline expand option. */
-export const LARGE_PASTE_BYTES = 32 * 1024;
+const LARGE_PASTE_BYTES = 32 * 1024;
 
 export interface PastedTextBlock {
   id: string;
@@ -115,7 +115,7 @@ function readStoredPastedBlocks(key: string): PastedTextBlock[] {
   return result;
 }
 
-export type PastedBlocksChange =
+type PastedBlocksChange =
   | PastedTextBlock[]
   | ((current: PastedTextBlock[]) => PastedTextBlock[]);
 

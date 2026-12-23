@@ -64,19 +64,6 @@ import { isDispatchingOpenFileInInspector } from "../session/session-helpers";
 import { getTerminalStageController } from "./terminal-runtime";
 import { useInspectorConnection } from "./use-inspector-connection";
 
-export type InspectorActiveTab =
-  | "new-tab"
-  | "changes"
-  | "files"
-  | "file"
-  | "terminal"
-  | "preview"
-  | "ports"
-  | "side"
-  | "tasks"
-  | "subagent"
-  | "mcp";
-
 const INSPECTOR_OPEN_FILE_EVENT = "linkshell-inspector-open-file";
 
 function iconForTabKind(kind: InspectorTabKind): DesktopIconName {
@@ -117,7 +104,7 @@ export function dirtyTabIdsInScope(
   return out;
 }
 
-export interface InspectorWorkbenchProps {
+interface InspectorWorkbenchProps {
   computerKey: string;
   sessionId?: string;
   cwd?: string;

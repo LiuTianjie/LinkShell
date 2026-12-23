@@ -12,15 +12,12 @@ import {
   type DesktopHostMode,
   type MenuBarEntry,
   type MenuBarEvent,
-  type TrayQuitLabels,
 } from "./menubar.js";
 import { parseNotification, shouldNotify } from "./notify.js";
 import type { Runtime } from "./runtime.js";
 import type { SettingsStore } from "./settings-store.js";
 
-export { buildTrayMenuEntries, serviceQuitLabels, type DesktopHostMode, type TrayQuitLabels };
-
-export interface TrayMenuDeps {
+interface TrayMenuDeps {
   mac: boolean;
   windows: boolean;
   runtime: Runtime;

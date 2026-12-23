@@ -10,7 +10,7 @@ import {
 } from "../../core";
 import { Button, EmptyState } from "../../primitives";
 
-export interface LocalHostRecoveryProps {
+interface LocalHostRecoveryProps {
   /** Display name of the local computer (defaults to localized "This Mac"/"This PC"). */
   computerName?: string;
   /** Whether to show the secondary "Connect Computer" button alongside Start/Restart and Settings. */

@@ -17,7 +17,7 @@ import {
 import { quoteWindowsCommandArg, sanitizeFusionPathSegment } from "../fusion-probe.js";
 import { fusionAppId, fusionIconFile, pngToIco } from "./naming.js";
 
-export { fusionAppId, fusionIconFile, pngToIco };
+export { fusionIconFile };
 
 /**
  * The local half of Fusion inside the desktop app (docs/v2/fusion.md §8.1): what `--fusion-local`
@@ -27,13 +27,13 @@ export { fusionAppId, fusionIconFile, pngToIco };
  * renderer (`fusion.html`) owns the one peer connection and draws each remote window into a
  * frameless window it opened itself (so the video track can go straight into its DOM).
  */
-export const FUSION_PROTO = 2;
+const FUSION_PROTO = 2;
 const RESUME_GRACE_MS = 30_000;
 const LOCAL_FEATURES = ["keys", "clipboard", "file-clipboard"];
 /** What a taskbar and the app grid need; a Mac's Dock icon (1024) is thirty times the bytes. */
 const ICON_PIXELS = 256;
 
-export interface FusionHubOptions {
+interface FusionHubOptions {
   computerKey: string;
   name: string;
   slug: string;

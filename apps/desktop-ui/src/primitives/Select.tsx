@@ -8,7 +8,7 @@ import { DesktopIcon, type DesktopIconName } from "../icons";
 import { Tooltip } from "./Tooltip";
 import { cn } from "./utils";
 
-export interface SelectOptionItem {
+interface SelectOptionItem {
   value: string;
   label: string;
   description?: string;
@@ -17,7 +17,7 @@ export interface SelectOptionItem {
   disabled?: boolean;
 }
 
-export interface SelectProps
+interface SelectProps
   extends Omit<SelectHTMLAttributes<HTMLSelectElement>, "size" | "onChange"> {
   value: string;
   onValueChange: (value: string) => void;

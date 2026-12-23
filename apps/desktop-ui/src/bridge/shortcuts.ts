@@ -74,7 +74,7 @@ export const DESKTOP_SHORTCUT_META: Record<
   goToFile: { label: "desktop.shell.goToFile", section: "session", scope: "session" },
 };
 
-export interface ShortcutSheetExtra {
+interface ShortcutSheetExtra {
   /** Rendered verbatim through `formatShortcut`, or as literal text when no binding fits (⌘1…9). */
   binding?: ShortcutBinding;
   text?: string;
@@ -83,7 +83,7 @@ export interface ShortcutSheetExtra {
   platforms?: readonly ("macos" | "windows" | "linux")[];
 }
 
-export const SHIFT_TAB_SHORTCUT: ShortcutBinding = {
+const SHIFT_TAB_SHORTCUT: ShortcutBinding = {
   key: "tab",
   shift: true,
   mod: false,
@@ -154,7 +154,7 @@ function displayKeyName(key: string, nonMac: boolean): string {
 type ShortcutPlatform = "macos" | "windows" | "linux";
 
 /** Pass the platform from a subscribing hook when rendering, so hints follow platform changes. */
-export function shortcutParts(
+function shortcutParts(
   binding: ShortcutBinding,
   platform: ShortcutPlatform = getActiveDesktopPlatform(),
 ): string[] {
@@ -264,7 +264,7 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   return Boolean(target.closest(".xterm"));
 }
 
-export type InspectorPanelId =
+type InspectorPanelId =
   | "changes"
   | "files"
   | "terminal"
@@ -272,9 +272,9 @@ export type InspectorPanelId =
   | "preview"
   | "settings";
 
-export type ComposerShortcutTarget = "focus";
+type ComposerShortcutTarget = "focus";
 
-export type DesktopCommand =
+type DesktopCommand =
   | { command: "palette" }
   | { command: "new-session"; cwd?: string }
   | { command: "toggle-sidebar" }
@@ -296,7 +296,7 @@ const INSPECTOR_PANELS = new Set<string>([
 ]);
 const COMPOSER_TARGETS = new Set<string>(["focus"]);
 
-export function parseDesktopCommand(value: unknown): DesktopCommand | undefined {
+function parseDesktopCommand(value: unknown): DesktopCommand | undefined {
   if (!value || typeof value !== "object") return undefined;
   const raw = value as Record<string, unknown>;
   const { command } = raw;
@@ -356,7 +356,7 @@ export function dispatchDesktopCommand(command: DesktopCommand): void {
   window.dispatchEvent(new CustomEvent(DESKTOP_COMMAND_EVENT, { detail: command }));
 }
 
-export function attachDesktopCommandListener(
+function attachDesktopCommandListener(
   handler: (command: DesktopCommand) => void,
 ): () => void {
   if (typeof window === "undefined") return () => {};

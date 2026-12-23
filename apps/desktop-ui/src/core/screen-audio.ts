@@ -6,7 +6,7 @@ import {
   decodeScreenAudioPacket,
 } from "@linkshell/wire";
 
-export interface ScreenAudioContextLike {
+interface ScreenAudioContextLike {
   readonly state: AudioContextState | string;
   readonly sampleRate: number;
   readonly currentTime: number;
@@ -18,7 +18,7 @@ export interface ScreenAudioContextLike {
   createBufferSource(): AudioBufferSourceNode;
 }
 
-export interface ScreenAudioPlayerDeps {
+interface ScreenAudioPlayerDeps {
   createAudioContext?: (sampleRate: number) => ScreenAudioContextLike | undefined;
   AudioDecoderCtor?: typeof AudioDecoder;
   EncodedAudioChunkCtor?: typeof EncodedAudioChunk;

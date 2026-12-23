@@ -31,13 +31,13 @@ export interface InspectorTabItem {
   portRequestNonce?: number;
 }
 
-export interface InspectorScopeTabs {
+interface InspectorScopeTabs {
   tabs: InspectorTabItem[];
   activeId: string;
 }
 
 /** An unsaved edit; kept outside the panel so unmounting it (session switch) loses nothing. */
-export interface InspectorFileDraft {
+interface InspectorFileDraft {
   text: string;
   baseText: string;
   baseModifiedAt?: number;
@@ -55,7 +55,7 @@ const DEFAULT_SCOPE_TABS: InspectorScopeTabs = {
   activeId: "new-tab",
 };
 
-export const INSPECTOR_OPEN_PORT_EVENT = "linkshell-inspector-open-port";
+const INSPECTOR_OPEN_PORT_EVENT = "linkshell-inspector-open-port";
 export const INSPECTOR_FOCUS_FILE_SEARCH_EVENT = "linkshell-inspector-focus-file-search";
 /** A file was written from the viewer: lists showing its folder have a stale size and time. */
 export const INSPECTOR_FILE_SAVED_EVENT = "linkshell-inspector-file-saved";
@@ -73,7 +73,7 @@ function draftKey(scopeKey: string, tabId: string): string {
   return `${scopeKey}|${tabId}`;
 }
 
-export function kindToRouterTab(kind: InspectorTabKind): InspectorTab | undefined {
+function kindToRouterTab(kind: InspectorTabKind): InspectorTab | undefined {
   switch (kind) {
     case "new-tab":
     case "changes":
@@ -181,7 +181,7 @@ function isTabDirty(scopeKey: string, tabId: string): boolean {
   return draftKey(scopeKey, tabId) in inspectorTabsStore.getState().drafts;
 }
 
-export type InspectorDiscardConfirm = (tab: InspectorTabItem) => Promise<boolean>;
+type InspectorDiscardConfirm = (tab: InspectorTabItem) => Promise<boolean>;
 let discardConfirm: InspectorDiscardConfirm | undefined;
 
 /** The mounted workbench supplies its dialog, so closing from a menu or shortcut asks too. */

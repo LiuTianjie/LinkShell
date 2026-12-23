@@ -1,7 +1,7 @@
 import type { HostStream, HostStreams } from "@linkshell/client-core";
 import { joinBytes, splitHttp } from "./transport";
 
-export interface HttpStreamHead {
+interface HttpStreamHead {
   status: number;
   headers: [string, string][];
 }
@@ -14,7 +14,7 @@ function findCrlf(bytes: Uint8Array): number {
 }
 
 /** Incremental HTTP/1.1 stream decoder stripping transfer framing from SSE/chunked responses. */
-export class HttpStreamDecoder {
+class HttpStreamDecoder {
   private buffer: Uint8Array = new Uint8Array();
   private started = false;
   private remaining: number | undefined;

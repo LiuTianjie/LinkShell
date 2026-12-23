@@ -1,4 +1,4 @@
-export type FileExtTone =
+type FileExtTone =
   | "ts"
   | "tsx"
   | "js"
@@ -12,7 +12,7 @@ export type FileExtTone =
   | "sh"
   | "default";
 
-export interface FileExtInfo {
+interface FileExtInfo {
   label: string;
   tone: FileExtTone;
 }

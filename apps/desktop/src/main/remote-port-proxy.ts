@@ -3,7 +3,7 @@ import { createServer as createHttpServer, type IncomingMessage, type Server as 
 import type { AddressInfo, Socket as NetSocket } from "node:net";
 import { desktopError } from "./errors.js";
 
-export interface RemotePortRequestPayload {
+interface RemotePortRequestPayload {
   reqId: string;
   computerKey: string;
   port: number;
@@ -13,7 +13,7 @@ export interface RemotePortRequestPayload {
   bodyBase64: string;
 }
 
-export interface RemotePortProxyOptions {
+interface RemotePortProxyOptions {
   dispatch: (payload: RemotePortRequestPayload) => boolean;
   cancel?: (reqId: string) => void;
   idleMs?: number;

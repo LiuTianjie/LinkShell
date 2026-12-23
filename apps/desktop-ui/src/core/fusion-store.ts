@@ -17,18 +17,18 @@ import { getDesktopLocale, translateDesktop } from "./i18n";
 import { reportDesktopError } from "./storage";
 
 export const FUSION_ICON_BATCH_SIZE = 48;
-export const FUSION_TUNNEL_BUFFER_LIMIT = 256;
-export const FUSION_START_GRACE_MS = 15_000;
-export const FUSION_FAST_POLL_MS = 450;
-export const FUSION_STEADY_POLL_MS = 2_000;
+const FUSION_TUNNEL_BUFFER_LIMIT = 256;
+const FUSION_START_GRACE_MS = 15_000;
+const FUSION_FAST_POLL_MS = 450;
+const FUSION_STEADY_POLL_MS = 2_000;
 
-export type FusionUnsupportedReason =
+type FusionUnsupportedReason =
   | "not-electron"
   | "windows-client"
   | "local-computer"
   | "non-macos-remote";
 
-export type FusionCapability =
+type FusionCapability =
   | { supported: true; reason: "ok" }
   | { supported: false; reason: FusionUnsupportedReason };
 
@@ -81,7 +81,7 @@ export function fusionCapabilityMessage(
   }
 }
 
-export type FusionStartReply =
+type FusionStartReply =
   | { mode: "direct"; host: string; port: number }
   | { mode: "tunnel"; tunnelId: string; port: number };
 
@@ -123,7 +123,7 @@ export interface FusionExitInfo {
   wasConnected?: boolean;
 }
 
-export interface FusionHubSnapshot {
+interface FusionHubSnapshot {
   hubRunning: boolean;
   connected: boolean;
   rttMs?: number;
@@ -142,10 +142,10 @@ export interface FusionHubSnapshot {
 }
 
 /** The control protocol this desktop's hub speaks (docs/v2/fusion.md). */
-export const FUSION_PROTO = 2;
+const FUSION_PROTO = 2;
 
 /** Why a remote can't be fused, from what `fusion.start` returned; undefined when it can. */
-export function fusionProtocolMismatch(started: { proto?: unknown }): string | undefined {
+function fusionProtocolMismatch(started: { proto?: unknown }): string | undefined {
   const proto = typeof started.proto === "number" ? started.proto : 1;
   if (proto < FUSION_PROTO) return "远端电脑的 LinkShell 版本较旧，请先更新远端 LinkShell 后再开启融合模式";
   if (proto > FUSION_PROTO) return "本机 LinkShell 版本较旧，请先更新本机 LinkShell 后再开启融合模式";
@@ -181,7 +181,7 @@ export interface FusionComputerState {
   reconnectAt?: number;
 }
 
-export interface FusionStoreState {
+interface FusionStoreState {
   byComputer: Record<string, FusionComputerState>;
 }
 
@@ -230,12 +230,12 @@ export function decodeFusionBase64(text: string): Uint8Array {
   return bytes;
 }
 
-export interface FusionRetained {
+interface FusionRetained {
   streams: Pick<HostStreams, "open">;
   release(): void;
 }
 
-export interface FusionControllerDeps {
+interface FusionControllerDeps {
   invoke?<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
@@ -252,7 +252,7 @@ export interface FusionControllerDeps {
   now?(): number;
 }
 
-export interface StartFusionOptions {
+interface StartFusionOptions {
   computerKey: string;
   name: string;
   link: Pick<HostLink, "call">;
@@ -1009,17 +1009,15 @@ export class FusionStartCancelled extends Error {
   }
 }
 
-export const fusionController = createFusionController();
+const fusionController = createFusionController();
 export const fusionStore = fusionController.store;
 
 export const startComputerFusion = fusionController.startFusion;
 export const refreshFusionState = fusionController.refreshFusionState;
-export const pollFusionState = fusionController.pollFusionState;
 export const loadFusionIcons = fusionController.loadFusionIcons;
 export const launchFusionApp = fusionController.launchFusionApp;
 export const quitFusionApp = fusionController.quitFusionApp;
 export const stopComputerFusion = fusionController.stopFusion;
-export const isFusionPaused = fusionController.isPaused;
 
 export function useFusionState(computerKey: string | undefined): FusionComputerState {
   return useStore(fusionStore, (state) =>

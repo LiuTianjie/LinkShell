@@ -77,7 +77,7 @@ function frameToReactElement(frame: SvgAstFrame, key: string): ReactNode {
  * Scopes internal SVG paint server IDs (`id="..."` and `url(#...)`) to a per-instance
  * prefix so multiple mounted `AgentMark` / `SubagentGlyph` instances never collide in `<defs>`.
  */
-export function scopeSvgPaintIds(svgMarkup: string, prefix: string): string {
+function scopeSvgPaintIds(svgMarkup: string, prefix: string): string {
   const safePrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, "");
   return svgMarkup
     .replace(/(?<=[\s<])id="([^"]+)"/g, `id="${safePrefix}-$1"`)

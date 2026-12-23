@@ -12,7 +12,7 @@ export type StatusDotTone =
   | "offline"
   | "neutral";
 
-export interface StatusDotProps extends HTMLAttributes<HTMLSpanElement> {
+interface StatusDotProps extends HTMLAttributes<HTMLSpanElement> {
   tone?: StatusDotTone;
   size?: "sm" | "md";
   /** Accessible label when the dot conveys status without adjacent text. */

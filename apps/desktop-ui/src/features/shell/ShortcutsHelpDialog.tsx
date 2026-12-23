@@ -22,7 +22,7 @@ const SECTION_ORDER: readonly { id: ShortcutSectionId; title: DesktopI18nKey }[]
   { id: "screen", title: "desktop.shell.sectionScreen" },
 ];
 
-export interface ShortcutSheetRow {
+interface ShortcutSheetRow {
   label: DesktopI18nKey;
   keys: string;
 }

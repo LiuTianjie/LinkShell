@@ -49,7 +49,7 @@ import {
 
 const INITIAL_PREVIEW_SESSIONS = 5;
 
-export interface ProjectsOverviewProps {
+interface ProjectsOverviewProps {
   onRequestNewSession: (computerKey?: string, cwd?: string) => void;
 }
 

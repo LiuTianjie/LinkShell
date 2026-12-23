@@ -73,7 +73,7 @@ function isUsableAgent(entry: AgentInfo): boolean {
   );
 }
 
-export interface NewSessionWorkspaceProps {
+interface NewSessionWorkspaceProps {
   computerKey: string;
   initialCwd?: string;
 }
