@@ -31,6 +31,7 @@ import { antigravityInteraction } from "./antigravity-questions.js";
 import type { AcpQuestionMapper } from "./questions.js";
 import { nestUnder } from "../nesting.js";
 import { AgySideRunner, resolveAgyBinary } from "./agy-side.js";
+import { conversationApp, isDirectory, ListedSessions, readArchivedConversations, summaryTime } from "./antigravity/storage.js";
 import { AcpDriver, type AcpAgentSpec } from "./driver.js";
 import {
   isPrivateBoundaryError,
@@ -2463,9 +2464,18 @@ export class AntigravityDriver extends AcpDriver {
   private trajectoryMetaCache?: { at: number; archivedIds: string[]; entries: Map<string, TrajectoryMetaEntry> };
   private readonly untitledCache = new Map<string, { mtimeMs: number; title?: string }>();
   private readonly sideRunner: AgySideRunner;
+  /** What the ACP server's own `session/list` named. */
+  private readonly listedByAcp: ListedSessions;
+  /** The ACP server lists sessions the desktop's data doesn't have: it keeps them somewhere this driver doesn't read. */
+  private acpStoresElsewhere = false;
+  private readonly unrecognisedMarks = new Set<string>();
+  /** Conversations unarchived from LinkShell that the app's search index still shows archived. */
+  private readonly unarchivedHere = new Set<string>();
 
   constructor(options: { env?: NodeJS.ProcessEnv; hostVersion: string }) {
-    super(antigravitySpec(), options);
+    const listed = new ListedSessions();
+    super({ ...antigravitySpec(), adapter: () => ({ listPass: (whole) => listed.pass(whole) }) }, options);
+    this.listedByAcp = listed;
     this.sideRunner = new AgySideRunner(
       () => resolveAgyBinary(this.env),
       () => this.env,
@@ -2649,13 +2659,7 @@ export class AntigravityDriver extends AcpDriver {
       const map = new Map<string, DesktopRow>();
       for (const row of rows) {
         if (!row.conversation_id) continue;
-        const lastModifiedRaw = row.last_modified_time;
-        const lastModified =
-          typeof lastModifiedRaw === "number"
-            ? lastModifiedRaw
-            : typeof lastModifiedRaw === "string"
-              ? Date.parse(lastModifiedRaw) || 0
-              : 0;
+        const lastModified = summaryTime(row.last_modified_time);
         const nestingRaw = row.nesting_depth;
         const nestingDepth =
           typeof nestingRaw === "number"
@@ -2706,35 +2710,47 @@ export class AntigravityDriver extends AcpDriver {
   }
 
   /**
-   * Returns true when a conversation must NOT appear as a top-level session:
-   * subagents (Boost/Teamwork/Swarm/research/browser), `run_workflow` hidden
-   * workflow agents, side-question cascades (`conversation_parents` /
-   * `sideQuestionCascadeIds`), killed conversations, or `agy` CLI-only rows.
+   * `excluded`: the app's records say the conversation is not a top-level
+   * desktop session: a subagent (Boost/Teamwork/Swarm/research/browser), a
+   * `run_workflow` hidden workflow agent, a side-question cascade
+   * (`conversation_parents` / `sideQuestionCascadeIds`), a killed conversation,
+   * or one of `agy`'s. `unrecognised`: its row names an app in values this
+   * code has never seen, which is no ground for either answer.
    */
-  private isNonTopLevelDesktopConversation(nativeId: string, row?: DesktopRow): boolean {
-    if (this.sideRunner.isHiddenSideSession(nativeId)) return true;
+  private desktopConversationKind(nativeId: string, row?: DesktopRow): "top" | "excluded" | "unrecognised" {
+    if (this.sideRunner.isHiddenSideSession(nativeId)) return "excluded";
     const resolved = row ?? this.desktopRowsCache?.rows.get(nativeId);
+    let unrecognised = false;
     if (resolved) {
-      if (resolved.killed) return true;
-      if (resolved.parent) return true;
-      if (resolved.nestingDepth > 0) return true;
-      if (resolved.agentName) return true;
-      if (resolved.source === "CORTEX_TRAJECTORY_SOURCE_CLI") return true;
-      if (resolved.appDataDir && resolved.appDataDir !== "antigravity" && resolved.appDataDir !== "antigravity-ide") {
-        return true;
+      if (resolved.killed || resolved.parent || resolved.nestingDepth > 0 || resolved.agentName) return "excluded";
+      const dataDir = this.desktop()?.dataDir;
+      const app = conversationApp(resolved.source, resolved.appDataDir, dataDir ? basename(dataDir) : undefined);
+      if (app === "cli") return "excluded";
+      if (app === "unrecognised") {
+        unrecognised = true;
+        const marks = `source=${resolved.source} app_data_dir=${resolved.appDataDir}`;
+        if (!this.unrecognisedMarks.has(marks)) {
+          this.unrecognisedMarks.add(marks);
+          this.host?.log(`[antigravity] conversation_summaries.db marks conversations with ${marks}, which this version doesn't know: they are neither hidden nor restored`);
+        }
       }
     }
-    if (this.desktopRowsCache?.parentById.has(nativeId)) return true;
+    if (this.desktopRowsCache?.parentById.has(nativeId)) return "excluded";
     const meta = this.trajectoryMetaCache?.entries.get(nativeId);
     if (meta) {
-      if (meta.killed || meta.hidden || meta.sideQuestion) return true;
-      if (meta.parent) return true;
-      if (meta.root && meta.root !== nativeId) return true;
-      if ((meta.nestingDepth ?? 0) > 0) return true;
-      if (meta.agentType || meta.role) return true;
-      if (meta.source === "CORTEX_TRAJECTORY_SOURCE_CLI") return true;
+      if (meta.killed || meta.hidden || meta.sideQuestion) return "excluded";
+      if (meta.parent) return "excluded";
+      if (meta.root && meta.root !== nativeId) return "excluded";
+      if ((meta.nestingDepth ?? 0) > 0) return "excluded";
+      if (meta.agentType || meta.role) return "excluded";
+      if (meta.source === "CORTEX_TRAJECTORY_SOURCE_CLI") return "excluded";
     }
-    return false;
+    return unrecognised ? "unrecognised" : "top";
+  }
+
+  /** Whether a conversation must NOT appear as a top-level session. One of an unrecognised kind is not kept out. */
+  private isNonTopLevelDesktopConversation(nativeId: string, row?: DesktopRow): boolean {
+    return this.desktopConversationKind(nativeId, row) === "excluded";
   }
 
   private parentOfDesktopConversation(nativeId: string): string | undefined {
@@ -2747,22 +2763,39 @@ export class AntigravityDriver extends AcpDriver {
     );
   }
 
+  /**
+   * `missing` takes the app's records saying so: a row that marks the
+   * conversation a child, killed or `agy`'s, or a readable database without
+   * its row beside a `brain/` without its folder. Everything short of that
+   * (no data folder, a database that is absent, locked, empty or of another
+   * schema, no `brain/`, a row without its folder, values never seen) is a
+   * layout this code doesn't know, and says `unknown`.
+   */
   protected override sessionInStorage(nativeId: string, _cwd: string): NativeSessionAvailability {
+    // A side conversation is one LinkShell made and hides.
+    if (this.sideRunner.isHiddenSideSession(nativeId)) return "missing";
+    const held = this.sessions.has(nativeId) || this.desktopWatchers.has(nativeId);
+    const listed = this.listedByAcp.has(nativeId);
     const desktop = this.desktop();
-    // No desktop data to read: nothing says whether the conversation exists.
-    if (!desktop) return "unknown";
-    const rows = this.desktopRows();
+    const rows = desktop ? this.desktopRows() : undefined;
+    // Reading the rows opens the breaker on a schema it doesn't expect; while it is open nothing the desktop keeps is evidence.
+    if (!desktop || antigravityDesktopBreaker.isOpen()) return held || listed ? "available" : "unknown";
     const row = rows?.get(nativeId);
-    if (this.isNonTopLevelDesktopConversation(nativeId, row)) {
+    const kind = this.desktopConversationKind(nativeId, row);
+    if (kind === "excluded") {
       if (this.desktopWatchers.has(nativeId)) {
         this.stopWatching(nativeId);
         this.desktopSessionStates.delete(nativeId);
       }
       return "missing";
     }
-    if (this.desktopWatchers.has(nativeId)) return "available";
-    const brainDir = join(desktop.dataDir, "brain", nativeId);
-    return (!row || !row.killed) && existsSync(brainDir) ? "available" : "missing";
+    if (held || listed) return "available";
+    // Without the rows a folder in brain/ can't be told from a subagent's, which has one too.
+    if (kind === "unrecognised" || !rows) return "unknown";
+    const brain = join(desktop.dataDir, "brain");
+    if (existsSync(join(brain, nativeId))) return "available";
+    if (row || rows.size === 0 || !isDirectory(brain) || this.acpStoresElsewhere) return "unknown";
+    return "missing";
   }
 
   protected override questionMapper(method: string, params: unknown): AcpQuestionMapper | undefined {
@@ -2807,14 +2840,17 @@ export class AntigravityDriver extends AcpDriver {
       if (conn) void this.refreshTrajectoryMeta(conn, 15_000);
     });
     const rows = this.desktopRows();
-    // Retroactively drop any tracked/watched session that turns out to be a child, hidden workflow agent, or CLI row.
+    // Stop following a tracked session that turns out to be a child, hidden workflow agent, or CLI row.
+    // The host is not told to remove it (that deletes it for good, on a reading that may change back):
+    // it asks nativeSessionAvailability, hides it on "missing", and shows it again if the records change.
     if (rows || this.trajectoryMetaCache) {
       const tracked = new Set([...this.desktopWatchers.keys(), ...this.desktopSessionStates.keys()]);
       for (const id of tracked) {
         if (this.isNonTopLevelDesktopConversation(id, rows?.get(id))) {
+          const followed = this.desktopWatchers.has(id);
           this.stopWatching(id);
           this.desktopSessionStates.delete(id);
-          this.host?.removed(this.id, id);
+          if (followed) this.host?.detached(this.id, id);
         }
       }
     }
@@ -3030,6 +3066,7 @@ export class AntigravityDriver extends AcpDriver {
     // Warm DB rows/parents before ACP super.listSessions calls sessionInStorage().
     if (!antigravityDesktopBreaker.isOpen()) this.desktopRows();
     const acpSessions = !this.desktopMode && this.connection?.alive ? await super.listSessions(limit).catch(() => []) : [];
+    this.noteAcpStorage();
     if (antigravityDesktopBreaker.isOpen()) return acpSessions.slice(0, limit);
     const desktopSessions = this.listDesktopSessions(limit);
     const merged = new Map<string, DiscoveredSession>();
@@ -3111,10 +3148,44 @@ export class AntigravityDriver extends AcpDriver {
     }
   }
 
+  /**
+   * The ACP server may keep its sessions outside the desktop's data. Once it
+   * lists one that has neither a row nor a folder there, a session's absence
+   * from the desktop's data stops being proof that it is gone.
+   */
+  private noteAcpStorage(): void {
+    const desktop = this.desktop();
+    const rows = desktop && !antigravityDesktopBreaker.isOpen() ? this.desktopRows() : undefined;
+    if (!desktop || !rows) return;
+    const elsewhere = this.listedByAcp.ids().some((id) => !rows.has(id) && !existsSync(join(desktop.dataDir, "brain", id)));
+    if (elsewhere && !this.acpStoresElsewhere) {
+      this.host?.log("[antigravity] the ACP server lists sessions the desktop's data doesn't have: absence from it no longer hides a session");
+    }
+    this.acpStoresElsewhere = elsewhere;
+  }
+
+  /**
+   * The app's search index records the archive flag of every conversation;
+   * the running app's `GetAllCascadeTrajectories` only covers the few it has
+   * loaded (15 of 325, none of the 139 archived, on Antigravity 2.43.0), so it
+   * only adds to the index. An index that can't be read gives nothing, which
+   * the host takes as "no news", not as "unarchived".
+   */
   async archivedSessions(): Promise<string[]> {
-    if (!this.desktopMode) return [];
-    const meta = await this.refreshTrajectoryMeta(undefined, 30_000);
-    return meta?.archivedIds ?? [];
+    const archived = new Set<string>();
+    const desktop = antigravityDesktopBreaker.isOpen() ? undefined : this.desktop();
+    const indexed = desktop ? readArchivedConversations(join(desktop.dataDir, "conversation_summaries.db")) : undefined;
+    if (indexed) {
+      const stillArchived = new Set(indexed);
+      // The index caught up with an unarchive made here: the app's record is the one to follow again.
+      for (const id of this.unarchivedHere) if (!stillArchived.has(id)) this.unarchivedHere.delete(id);
+      for (const id of indexed) if (!this.unarchivedHere.has(id)) archived.add(id);
+    }
+    if (this.desktopMode) {
+      const meta = await this.refreshTrajectoryMeta(undefined, 30_000);
+      for (const id of meta?.archivedIds ?? []) if (!this.unarchivedHere.has(id)) archived.add(id);
+    }
+    return [...archived];
   }
 
   /**
@@ -4419,6 +4490,9 @@ export class AntigravityDriver extends AcpDriver {
 
   async archive(nativeId: string, archived: boolean): Promise<void> {
     if (!this.isDesktopSession(nativeId)) return;
+    // The index lags the app (and never hears of this with the app closed): it must not undo the user's unarchive.
+    if (archived) this.unarchivedHere.delete(nativeId);
+    else this.unarchivedHere.add(nativeId);
     const conn = await this.languageServer();
     // Archiving still holds in LinkShell when the app is closed; the desktop catches up next time.
     if (!conn) return;

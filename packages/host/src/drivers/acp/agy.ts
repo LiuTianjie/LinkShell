@@ -1,11 +1,11 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { RpcError, type MethodResult, type SessionConfigOption } from "@linkshell/wire";
 import { probeAgent } from "../../process.js";
 import type { AttachContext, HistoryItem, NativeSessionAvailability, SideOutput, SideRequest } from "../types.js";
 import { AgySideRunner } from "./agy-side.js";
+import { ListedSessions, readCliSummaries, type CliSummaries } from "./antigravity/storage.js";
 import { antigravityInteraction } from "./antigravity-questions.js";
 import type { AcpQuestionMapper } from "./questions.js";
 import type { AcpConnection } from "./connection.js";
@@ -207,10 +207,14 @@ export class AgyDriver extends AcpDriver {
   /** Mode changes requested mid-turn while crossing the normal/turbo process boundary, applied as soon as the turn settles. */
   private readonly pendingModeSwitch = new Map<string, string>();
   private readonly migrating = new Map<string, Promise<void>>();
-  private cliNonTopLevelCache?: { at: number; ids: Set<string> };
+  private cliSummariesCache?: { at: number; summaries: CliSummaries };
+  private readonly unrecognisedMarks = new Set<string>();
+  private readonly listedByAgy: ListedSessions;
 
   constructor(options: { env?: NodeJS.ProcessEnv; hostVersion: string }) {
-    super(agySpec(options.env ?? process.env), options);
+    const listed = new ListedSessions();
+    super({ ...agySpec(options.env ?? process.env), adapter: () => ({ listPass: (whole) => listed.pass(whole) }) }, options);
+    this.listedByAgy = listed;
     this.sideRunner = new AgySideRunner(
       () => this.agyCommand(),
       () => this.env,
@@ -725,87 +729,47 @@ export class AgyDriver extends AcpDriver {
     await super.setConfig(nativeId, optionId, value);
   }
 
-  /** Reads child/killed conversation IDs from `~/.gemini/antigravity-cli/conversation_summaries.db` (cached 2s). */
-  private isCliChildConversation(nativeId: string, cliDir: string): boolean {
-    if (this.cliNonTopLevelCache && Date.now() - this.cliNonTopLevelCache.at < 2000) {
-      return this.cliNonTopLevelCache.ids.has(nativeId);
-    }
+  /** `agy`'s summaries database, read at most every two seconds. Undefined when there is none or it has never been readable. */
+  private cliSummaries(cliDir: string): CliSummaries | undefined {
+    if (this.cliSummariesCache && Date.now() - this.cliSummariesCache.at < 2000) return this.cliSummariesCache.summaries;
     const dbPath = join(cliDir, "conversation_summaries.db");
-    if (!existsSync(dbPath)) return false;
-    let db: DatabaseSync | undefined;
+    if (!existsSync(dbPath)) return undefined;
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
-      const ids = new Set<string>();
-      const cols = new Set(
-        (db.prepare(`PRAGMA table_info(conversation_summaries)`).all() as { name?: string }[])
-          .map((col) => col.name)
-          .filter((name): name is string => Boolean(name)),
-      );
-      if (cols.has("conversation_id")) {
-        const select = [
-          "conversation_id",
-          ...(cols.has("parent_conversation_id") ? ["parent_conversation_id"] : []),
-          ...(cols.has("nesting_depth") ? ["nesting_depth"] : []),
-          ...(cols.has("agent_name") ? ["agent_name"] : []),
-          ...(cols.has("killed") ? ["killed"] : []),
-        ];
-        const rows = db.prepare(`SELECT ${select.join(", ")} FROM conversation_summaries`).all() as Record<string, unknown>[];
-        for (const row of rows) {
-          const id = typeof row.conversation_id === "string" ? row.conversation_id : "";
-          if (!id) continue;
-          const parent = typeof row.parent_conversation_id === "string" ? row.parent_conversation_id.trim() : "";
-          const depth = Number(row.nesting_depth ?? 0) || 0;
-          const agentName = typeof row.agent_name === "string" ? row.agent_name.trim() : "";
-          const killed = Boolean(row.killed);
-          if (parent || depth > 0 || agentName || killed) ids.add(id);
-        }
+      const summaries = readCliSummaries(dbPath);
+      for (const marks of summaries.unrecognised) {
+        if (this.unrecognisedMarks.has(marks)) continue;
+        this.unrecognisedMarks.add(marks);
+        this.host?.log(`[agy] conversation_summaries.db marks conversations with ${marks}, which this version doesn't know: they are not told apart from agy's own`);
       }
-      const hasParentsTable = Boolean(
-        db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_parents'`).get(),
-      );
-      if (hasParentsTable) {
-        const parents = db.prepare(`SELECT conversation_id FROM conversation_parents`).all() as { conversation_id?: string }[];
-        for (const row of parents) {
-          if (typeof row.conversation_id === "string" && row.conversation_id) ids.add(row.conversation_id);
-        }
-      }
-      this.cliNonTopLevelCache = { at: Date.now(), ids };
-      return ids.has(nativeId);
+      this.cliSummariesCache = { at: Date.now(), summaries };
+      return summaries;
     } catch {
-      return this.cliNonTopLevelCache?.ids.has(nativeId) ?? false;
-    } finally {
-      try {
-        db?.close();
-      } catch {
-        // ignore close errors
-      }
+      // Locked or mid-write: the last good read still stands.
+      return this.cliSummariesCache?.summaries;
     }
   }
 
   /**
-   * `agy acp`'s `session/list` includes desktop summaries whose local databases
-   * live only under `~/.gemini/antigravity` (where `session/load` replays no
-   * messages), and can include sub-agent/workflow children. Keep desktop-only
-   * sessions under `antigravity` and exclude child/killed conversations.
+   * Up to 1.5.19 `agy acp`'s `session/list` also named the desktop app's
+   * conversations, which `session/load` replays nothing of; from 1.5.20 it
+   * names only its own. A session is left to the `antigravity` driver only
+   * when agy's database marks it as the desktop's: a file of the same name in
+   * the desktop's folder proves nothing, since the two apps may come to share
+   * one. Files can raise the answer to `available`, never lower it to `missing`.
    */
   protected override sessionInStorage(nativeId: string, _cwd: string): NativeSessionAvailability {
+    // A side conversation is one LinkShell made and hides.
     if (this.sideRunner.isHiddenSideSession(nativeId)) return "missing";
-    const home = this.env.HOME || homedir();
-    const cliDir = join(home, ".gemini", "antigravity-cli");
-    if (this.isCliChildConversation(nativeId, cliDir)) return "missing";
+    const cliDir = join(this.env.HOME || homedir(), ".gemini", "antigravity-cli");
+    const summaries = this.cliSummaries(cliDir);
+    if (summaries?.nonTopLevel.has(nativeId)) return "missing";
     if (this.sessions.has(nativeId)) return "available";
+    if (summaries?.desktopOwned.has(nativeId)) return "missing";
+    if (this.listedByAgy.has(nativeId)) return "available";
     if (existsSync(join(cliDir, "conversations", `${nativeId}.db`)) || existsSync(join(cliDir, "brain", nativeId))) {
       return "available";
     }
-    const desktopDir = join(home, ".gemini", "antigravity");
-    if (
-      existsSync(join(desktopDir, "brain", nativeId)) ||
-      existsSync(join(desktopDir, "conversations", `${nativeId}.pb`)) ||
-      existsSync(join(desktopDir, "conversations", `${nativeId}.db`))
-    ) {
-      return "missing";
-    }
-    // In neither place: where `agy` keeps it is not one we know, which is no proof it is gone.
+    // Not where agy keeps sessions by default (`--app-data-dir` moves them), which is no proof it is gone.
     return "unknown";
   }
 

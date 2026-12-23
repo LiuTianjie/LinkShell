@@ -267,6 +267,32 @@ rl.on("line", (line) => {
   return binPath;
 }
 
+/** `agy`'s conversation_summaries.db with the columns agy 1.5.31 has that the driver reads. */
+function writeCliSummaries(
+  cliDir: string,
+  rows: { id: string; appDataDir?: string | null; source?: string | null; parent?: string | null; depth?: number | null; agentName?: string | null; killed?: number | null }[],
+): void {
+  mkdirSync(cliDir, { recursive: true });
+  const db = new DatabaseSync(join(cliDir, "conversation_summaries.db"));
+  db.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id TEXT PRIMARY KEY,
+      source TEXT,
+      agent_name TEXT,
+      parent_conversation_id TEXT,
+      nesting_depth INTEGER,
+      killed NUMERIC,
+      app_data_dir TEXT
+    );
+    CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL) WITHOUT ROWID;
+  `);
+  const insert = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  for (const row of rows) {
+    insert.run(row.id, row.source ?? "", row.agentName ?? "", row.parent ?? "", row.depth ?? 0, row.killed ?? 0, row.appDataDir ?? "");
+  }
+  db.close();
+}
+
 function makeMockHost(): {
   host: DriverHost;
   updates: { nativeId: string; update: unknown }[];
@@ -584,13 +610,20 @@ describe("AgyDriver registration & protocol parity", () => {
     const binDir = join(root, "bin");
     mkdirSync(join(home, ".gemini", "antigravity-cli", "conversations"), { recursive: true });
     mkdirSync(join(home, ".gemini", "antigravity", "brain", "desktop-only-id"), { recursive: true });
+    mkdirSync(join(home, ".gemini", "antigravity", "brain", "same-name-id"), { recursive: true });
     mkdirSync(binDir, { recursive: true });
     writeFileSync(join(home, ".gemini", "antigravity-cli", "conversations", "cli-only-id.db"), "");
+    // agy's own database says whose each conversation is; a folder of the same name in the desktop's data says nothing.
+    writeCliSummaries(join(home, ".gemini", "antigravity-cli"), [
+      { id: "cli-only-id", appDataDir: "antigravity-cli" },
+      { id: "desktop-only-id", appDataDir: "antigravity" },
+    ]);
 
     const agyBin = makeFakeAgyBinary(binDir, {
       listedSessions: [
         { sessionId: "cli-only-id", cwd: root, title: "CLI Session" },
         { sessionId: "desktop-only-id", cwd: root, title: "Desktop Session" },
+        { sessionId: "same-name-id", cwd: root, title: "Listed by agy, also a folder in the desktop's data" },
       ],
     });
 
@@ -618,9 +651,12 @@ describe("AgyDriver registration & protocol parity", () => {
     const orchPreview = await driver.listModels(root, "gemini-pro-orchestrator-neon");
     expect(orchPreview.config?.find((c) => c.id === "thought_level")).toBeUndefined();
 
-    // Desktop-only sessions are excluded from agy discovery to prevent duplicates.
+    // Sessions agy's database marks as the desktop's are left to the antigravity driver; what agy lists otherwise exists.
     const sessions = await driver.listSessions(20);
-    expect(sessions.map((s) => s.nativeId)).toEqual(["cli-only-id"]);
+    expect(sessions.map((s) => s.nativeId)).toEqual(["cli-only-id", "same-name-id"]);
+    expect(driver.nativeSessionAvailability("cli-only-id", root)).toBe("available");
+    expect(driver.nativeSessionAvailability("same-name-id", root)).toBe("available");
+    expect(driver.nativeSessionAvailability("desktop-only-id", root)).toBe("missing");
 
     // Combined model IDs (e.g. from legacy preferences) split cleanly into base model + thought_level.
     const created = await driver.createSession({ cwd: root, model: "gemini-4-neon-xhigh" });
@@ -1194,3 +1230,118 @@ describe("AgyDriver registration & protocol parity", () => {
     expect(driver.nativeSessionAvailability(cpChildId, dir)).toBe("missing");
   });
 });
+
+describe("AgyDriver session availability", () => {
+  function storageDriver(home: string, log: string[] = []): AgyDriver {
+    const driver = new AgyDriver({ hostVersion: "test", env: { HOME: home, PATH: "" } });
+    (driver as unknown as { host: Pick<DriverHost, "log"> }).host = { log: (message) => log.push(message) };
+    return driver;
+  }
+
+  it("never takes a file in the desktop's folder, or the absence of agy's own, for a deleted session", () => {
+    const home = makeTempDir("ls-agy-avail-");
+    const desktopDir = join(home, ".gemini", "antigravity");
+    mkdirSync(join(desktopDir, "brain", "in-desktop-folder"), { recursive: true });
+    mkdirSync(join(desktopDir, "conversations"), { recursive: true });
+    writeFileSync(join(desktopDir, "conversations", "in-desktop-pb.pb"), "");
+    writeFileSync(join(desktopDir, "conversations", "in-desktop-db.db"), "");
+
+    // agy's data folder doesn't exist at all (moved by --app-data-dir, renamed upstream, or merged into the desktop's).
+    const driver = storageDriver(home);
+    for (const id of ["in-desktop-folder", "in-desktop-pb", "in-desktop-db", "nowhere"]) {
+      expect(driver.nativeSessionAvailability(id, home)).toBe("unknown");
+    }
+    // The host shows the session in a turn: files lag it.
+    expect(driver.nativeSessionAvailability("nowhere", home, true)).toBe("unknown");
+
+    // agy's own files raise the answer, also when the desktop's folder has the same names.
+    const cliDir = join(home, ".gemini", "antigravity-cli");
+    mkdirSync(join(cliDir, "conversations"), { recursive: true });
+    mkdirSync(join(cliDir, "brain", "in-desktop-folder"), { recursive: true });
+    writeFileSync(join(cliDir, "conversations", "in-desktop-db.db"), "");
+    expect(driver.nativeSessionAvailability("in-desktop-folder", home)).toBe("available");
+    expect(driver.nativeSessionAvailability("in-desktop-db", home)).toBe("available");
+    expect(driver.nativeSessionAvailability("in-desktop-pb", home)).toBe("unknown");
+  });
+
+  it("leaves a session to the desktop driver only when agy's database marks it as the desktop's", () => {
+    const home = makeTempDir("ls-agy-marks-");
+    const cliDir = join(home, ".gemini", "antigravity-cli");
+    mkdirSync(join(cliDir, "conversations"), { recursive: true });
+    for (const id of ["own", "desktops", "unmarked", "new-app", "disagreeing"]) writeFileSync(join(cliDir, "conversations", `${id}.db`), "");
+    writeCliSummaries(cliDir, [
+      { id: "own", appDataDir: "antigravity-cli" },
+      { id: "desktops", appDataDir: "antigravity" },
+      { id: "desktops-no-file", appDataDir: "antigravity-ide" },
+      { id: "unmarked" },
+      { id: "new-app", appDataDir: "antigravity-web" },
+      { id: "new-source-no-file", source: "CORTEX_TRAJECTORY_SOURCE_SDK", appDataDir: "antigravity-cli" },
+      { id: "disagreeing", source: "CORTEX_TRAJECTORY_SOURCE_CLI", appDataDir: "antigravity" },
+    ]);
+    const log: string[] = [];
+    const driver = storageDriver(home, log);
+
+    expect(driver.nativeSessionAvailability("own", home)).toBe("available");
+    expect(driver.nativeSessionAvailability("desktops", home)).toBe("missing");
+    expect(driver.nativeSessionAvailability("desktops-no-file", home)).toBe("missing");
+    expect(driver.nativeSessionAvailability("unmarked", home)).toBe("available");
+    // Values this version has never seen exclude nothing: the files decide, or nothing does.
+    expect(driver.nativeSessionAvailability("new-app", home)).toBe("available");
+    expect(driver.nativeSessionAvailability("disagreeing", home)).toBe("available");
+    expect(driver.nativeSessionAvailability("new-source-no-file", home)).toBe("unknown");
+    expect(log.filter((line) => line.includes("app_data_dir=antigravity-web"))).toHaveLength(1);
+    expect(log.filter((line) => line.includes("source=CORTEX_TRAJECTORY_SOURCE_SDK"))).toHaveLength(1);
+  });
+
+  it("doesn't read \"antigravity\" as another app's name in a database where agy marks no row as its own", () => {
+    const home = makeTempDir("ls-agy-shared-");
+    const cliDir = join(home, ".gemini", "antigravity-cli");
+    mkdirSync(join(cliDir, "conversations"), { recursive: true });
+    writeFileSync(join(cliDir, "conversations", "with-file.db"), "");
+    // What a folder shared by both apps would look like: every row carries the one name.
+    writeCliSummaries(cliDir, [
+      { id: "with-file", appDataDir: "antigravity" },
+      { id: "without-file", appDataDir: "antigravity" },
+    ]);
+    const driver = storageDriver(home);
+    expect(driver.nativeSessionAvailability("with-file", home)).toBe("available");
+    expect(driver.nativeSessionAvailability("without-file", home)).toBe("unknown");
+  });
+
+  it("takes empty, NULL and absent child columns for \"not a child\", as agy 1.5.31 writes them", () => {
+    const home = makeTempDir("ls-agy-nochild-");
+    const cliDir = join(home, ".gemini", "antigravity-cli");
+    mkdirSync(join(cliDir, "conversations"), { recursive: true });
+    for (const id of ["empty", "nulls", "killed", "bare"]) writeFileSync(join(cliDir, "conversations", `${id}.db`), "");
+    writeCliSummaries(cliDir, [{ id: "empty", appDataDir: "antigravity-cli" }, { id: "killed", appDataDir: "antigravity-cli", killed: 1 }]);
+    const db = new DatabaseSync(join(cliDir, "conversation_summaries.db"));
+    db.prepare(`INSERT INTO conversation_summaries VALUES (?, NULL, NULL, NULL, NULL, NULL, NULL)`).run("nulls");
+    db.close();
+    const driver = storageDriver(home);
+    expect(driver.nativeSessionAvailability("empty", home)).toBe("available");
+    expect(driver.nativeSessionAvailability("nulls", home)).toBe("available");
+    expect(driver.nativeSessionAvailability("killed", home)).toBe("missing");
+
+    // A database with none of the child columns, and a conversation_parents of another shape.
+    const bareHome = makeTempDir("ls-agy-bare-");
+    const bareDir = join(bareHome, ".gemini", "antigravity-cli");
+    mkdirSync(join(bareDir, "conversations"), { recursive: true });
+    writeFileSync(join(bareDir, "conversations", "bare.db"), "");
+    const bare = new DatabaseSync(join(bareDir, "conversation_summaries.db"));
+    bare.exec(`CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT); CREATE TABLE conversation_parents (child TEXT, parent TEXT);`);
+    bare.prepare(`INSERT INTO conversation_summaries VALUES (?, ?)`).run("bare", "");
+    bare.prepare(`INSERT INTO conversation_parents VALUES (?, ?)`).run("bare", "someone");
+    bare.close();
+    expect(storageDriver(bareHome).nativeSessionAvailability("bare", bareHome)).toBe("available");
+
+    // Not a database at all.
+    const brokenHome = makeTempDir("ls-agy-broken-");
+    const brokenDir = join(brokenHome, ".gemini", "antigravity-cli");
+    mkdirSync(join(brokenDir, "brain", "kept"), { recursive: true });
+    writeFileSync(join(brokenDir, "conversation_summaries.db"), "not sqlite");
+    const broken = storageDriver(brokenHome);
+    expect(broken.nativeSessionAvailability("kept", brokenHome)).toBe("available");
+    expect(broken.nativeSessionAvailability("absent", brokenHome)).toBe("unknown");
+  });
+});
+
