@@ -2,7 +2,7 @@
  * on each report. Bound scalar fields and known groups instead; frame traces stay off this log. */
 export function screenMeasurementLog(message: unknown): string {
   let remaining = 96;
-  const groups = new Set(["sender", "latency", "clock", "flexfec", "heard"]);
+  const groups = new Set(["sender", "latency", "clock", "heard"]);
   function compact(value: unknown, depth: number): Record<string, unknown> {
     const kept: Record<string, unknown> = Object.create(null);
     if (!value || typeof value !== "object" || Array.isArray(value)) return kept;

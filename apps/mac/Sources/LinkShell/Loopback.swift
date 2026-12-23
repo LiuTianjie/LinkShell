@@ -53,12 +53,6 @@ final class Loopback: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegat
     guard let connection else { return }
     connection.setRemoteDescription(RTCSessionDescription(type: .offer, sdp: offer)) { [weak self] error in
       if let error { self?.link.log("loopback: the offer was not taken: \(error.localizedDescription)") }
-      if Launch.has("--loopback-no-flexfec"), let video = connection.transceivers.first(where: { $0.mediaType == .video }) {
-        // Real negotiation, without editing SDP: models a viewer whose receiver has no FlexFEC.
-        let codecs = Engine.factory.rtpReceiverCapabilities(forKind: kRTCMediaStreamTrackKindVideo).codecs.filter { $0.name.lowercased() != "flexfec-03" }
-        do { try video.setCodecPreferences(codecs, error: ()) }
-        catch { self?.link.log("loopback: FlexFEC could not be removed from codec preferences: \(error)") }
-      }
       // Models a viewer that chose even pacing over the lowest latency (`ScreenPacing`).
       if Launch.has("--loopback-smooth"), let video = connection.transceivers.first(where: { $0.mediaType == .video }),
          !ScreenPacing.declinePlayoutDelay(video) {

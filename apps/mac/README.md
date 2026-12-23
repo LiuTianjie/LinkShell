@@ -65,7 +65,7 @@ Snapshot output is a rendering check, not proof of live RPC, permissions or medi
 
 ScreenCaptureKit produces NV12 `CVPixelBuffer`s backed by IOSurface. The video track excludes
 the cursor. `ScreenEncoderFactory` defaults to the app's low-latency VideoToolbox H.264
-adapter, retaining libwebrtc's transport, bandwidth feedback, NACK/RTX and negotiated FlexFEC.
+adapter, retaining libwebrtc's transport, bandwidth feedback and NACK/RTX.
 Encoder initialization/operation failures fall back to stock H.264; `--encoder stock` is the
 explicit comparison path. `playout-delay` 0/0 asks for prompt display, not zero end-to-end delay.
 The attempted `MaxFrameDelayCount=0` property is not supported by the hardware in the recorded
@@ -113,8 +113,8 @@ when direct video is unavailable. Both Mac capture paths use ScreenCaptureKit an
 VideoToolbox. The byte stream includes the cursor in the picture.
 
 See the [current architecture and diagrams](../../docs/v2/screen-realtime.md) and
-[iOS receiver](../client/modules/link-screen/README.md). Stable 120 fps, stable
-4K/60 and phone-side FlexFEC recovery are not established; the recorded periodic stutter is
+[iOS receiver](../client/modules/link-screen/README.md). Stable 120 fps and stable
+4K/60 are not established; the recorded periodic stutter is
 still unresolved. These are validation limits, not reasons to change defaults without evidence.
 
 ## Why it is an app
@@ -256,10 +256,7 @@ already, and stop if it is not rather than have the system ask.
 | `app-smoke.mjs` | Opens the app, asks for an offer, says what it holds. Part of `check`. |
 | `loopback.mjs` | The video track with no viewer: the app answers its own offer, and both ends' numbers are printed. Without `--fps`, at the app's own choice of frame rate; `--fps 30,60` holds each of those. `--narrow <bit/s>:<from second>:<for seconds>` holds the bandwidth estimate down for a while, prints every second, and says what each change of frame rate cost; `--timeline`, `--seconds 10`, `--motion`, `--still`, `--encoder own\|stock`, `--json <file>`; `--frame-trace` puts per-frame capture / encoder / decode timestamps and each statistics read into the receiver's records (`trace`), `--loopback-smooth` has the test receiver decline the playout-delay extension (the Mac viewer's even pacing), `--stats-interval <s>` reads statistics less often (a diagnostic: the per-second summaries then no longer add up); the rest in its header. |
 | `jitter-check.mjs` | Wi-Fi-like jitter over its own loopback UDP proxies: a few ms each way, small random jitter, and a 40–80 ms radio hold about once a second. Prints decoded-frame waits and glass → decoded latency; `--loopback-smooth` compares the receiver's even pacing. Not a phone or network measurement. |
-| `flexfec-check.mjs` | A short functional check over its own loopback UDP proxy: 60 ms each way, every twentieth original video packet dropped. Checks real FlexFEC packet receipt, then successful video without FlexFEC when the test receiver declines it. `--json <file>` saves the evidence. No system network changes or latency claims. |
 | `network-check.mjs` | A 48-second congestion/recovery scenario: an owned UDP proxy changes media capacity from 20 to 0.7 to 20 Mbps, with 10 ms propagation each way and a 200 ms router queue. Includes RTX/FEC in the budget. `--screen`, `--maxFps`, `--maxWidth`, `--app`, repeatable `--trial`, `--json`; passing proves traversal and decoding, not acceptable latency or iPhone performance. |
-| `media-lab.mjs` | Loopback-only encrypted UDP experiment using the same capture, VT H.264 and native decoder. `--network` uses the congestion scenario above; `--no-ltr` checks recovery without acknowledged long-term references. Requires `--loopback --media-lab` in the helper. Not a remote transport. |
-| `codec-check.mjs` | Encode-only H.264/HEVC hardware comparison with fixed `--fps`, `--bitrate`, `--maxWidth` and raw input bound `--pending`. No transport, decoder, picture-quality or display result. Shipping HEVC additionally uses WebRTC and the shared VideoToolbox decoder. |
 | `setup-shots.mjs` | The setup window drawn into PNG files in every state, light and dark, Chinese and English (24 of them, in `build/setup-shots` or the directory named), with nothing shown and nothing asked of the system. For looking at the window after changing it. |
 | `app.mjs`, `h264.mjs`, `pointer-shapes.swift` | Shared by the above: opening the app, reading H.264, changing the pointer's picture. |
 
@@ -268,27 +265,12 @@ The host's own tests run its real code against this app: `packages/host/test/app
 
 ## Media experiments
 
-The default remains H.264 over WebRTC. The alternative transport is a laboratory, gated behind
-`--loopback --media-lab`: both sockets bind to `127.0.0.1`, share a fresh in-process key, and
-authenticate every packet with ChaCha20-Poly1305 using direction-specific HKDF keys. A
-256-packet replay window, 1200-byte datagrams, at most eight assembling frames / 4 MiB / 800 ms,
-and bounded raw inputs keep malformed or delayed input from making queues grow indefinitely.
-There is no remote handshake, pairing integration, NAT traversal or iOS receiver for it.
-
-Frame deadlines abandon an expired prediction chain; only an IDR or a refresh based on a
-successfully decoded, acknowledged LTR may resume it. Recovery waits for a decoded ACK before
-admitting speculative deltas. Quiet probes avoid an application-limited feedback deadlock.
-The experimental controller uses delivery feedback, never the proxy's configured capacity.
-These mechanisms are implemented and tested, but the full-screen weak-network comparison
-showed longer freezes than WebRTC. They have not been adopted in the product path.
-
-Run the built helper through these tools, selecting an actual display index:
+The default remains H.264 over WebRTC. Run the built helper through these tools, selecting an
+actual display index:
 
 ```sh
 TMPDIR=/tmp node tools/loopback.mjs --screen 1 --maxFps 120 --motion --media-probe --seconds 15
 TMPDIR=/tmp node tools/network-check.mjs --screen 1 --maxFps 120 --full-screen-motion --json /tmp/rtc.json
-TMPDIR=/tmp node tools/media-lab.mjs --screen 1 --maxFps 120 --full-screen-motion --network --deadline-ms 300 --json /tmp/udp.json
-TMPDIR=/tmp node tools/codec-check.mjs --screen 1 --fps 120 --codec hevc --bitrate 5000000 --seconds 8
 ```
 
 `--media-probe` carries encoder-input monotonic time in an H.264 SEI and matches it at decode,
@@ -327,13 +309,10 @@ Remove owned temporary JSON/log/build outputs after recording the useful results
 | `--encoder own\|stock` | The video track's H.264 encoder: the app's low-latency one (`LowLatencyEncoder.swift`), or libwebrtc's VideoToolbox encoder with the level fixed (`Encoders.swift`). Default `own`; initialization or encoding failures switch to stock for the rest of that encoder's lifetime. |
 | `--no-low-latency` | Never asks VideoToolbox for the low-latency rate control: encodes as a Mac without it does. |
 | `--no-playout-delay` | Leaves out the field trial that sends playout-delay 0. |
-| `--no-flexfec` | Disables FlexFEC advertisement and sending for an explicit comparison. |
 | `--loopback-smooth` | Makes the test receiver decline the playout-delay extension (`ScreenPacing`), as the Mac viewer does with even pacing. |
 | `--frame-trace`, `--stats-interval <s>` | Loopback diagnostics: timestamps of every captured, encoded and decoded frame and each statistics read; and a statistics interval other than one second. |
-| `--loopback-no-flexfec` | Makes the test receiver decline FlexFEC through codec preferences, to check an unsupported viewer's path. |
-| `--loopback-network` | Only with `--loopback`: passes its ICE candidates to `flexfec-check.mjs` or `network-check.mjs`, which supplies proxy candidates. The proxy exists only while that tool runs. |
+| `--loopback-network` | Only with `--loopback`: passes its ICE candidates to `network-check.mjs` or `jitter-check.mjs`, which supplies proxy candidates. The proxy exists only while that tool runs. |
 | `--media-probe`, `--media-quality` | Loopback-only frame timing, and optional sampled luma comparison. Normal sessions do neither. |
-| `--media-lab`, `--lab-codec-only` | Loopback-only alternative media lab, or encode-only codec probe. Use the tools above; these are not host/phone modes. |
 | `--full-screen-motion`, `--budget-keyframes` | Full-display diagnostic workload; optional experimental key-frame budget, never enabled by default. |
 | `--trial <name>=<value>` | Another libwebrtc field trial (repeatable). |
 | `--rtc-log` | libwebrtc's log, as `log` messages. |
@@ -411,11 +390,6 @@ be made`, `the video could not be added`, `no offer: …`, `the offer was not se
 The picture has no pointer in it; the viewer draws one from `cursor` and `shape`. A failed
 connection does not end the session: the host closes it.
 
-`rtc.stats.flexfec` reports SDP evidence: `{state, payloadType, mediaSSRC, repairSSRC}`. The
-state is `not-offered`, `awaiting-answer`, `declined`, `missing-ssrc` or `negotiated`. The last
-means the answer accepted the codec and the offer has an FEC-FR protection group; it does not
-claim that protection packets have been needed or that a loss was repaired.
-
 With `--loopback`: `← {t:"rtc.loopback", v, …}` once a second (the receiving end's numbers,
 among them `gapMs`, the longest it went without a decoded frame, and with `--clock` `latency`
 `{n, min, p50, p95, max}`: glass to decoded, ms). `fecPacketsReceived` and `fecBytesReceived`
@@ -430,23 +404,9 @@ let it go,
 With `--loopback-network`, `↔ {t:"rtc.loopback.ice", v, candidate, sdpMid, sdpMLineIndex}`
 exchanges the test receiver's ICE candidates with the tool. Normal viewers never use it.
 
-**FlexFEC.** M154 needs both `WebRTC-FlexFEC-03-Advertised=Enabled` (send codec) and
-`WebRTC-FlexFEC-03=Enabled` (protection SSRC and sending). They are on by default. Codec
-preferences retain `flexfec-03`; libwebrtc negotiates it normally and produces the FEC-FR
-group for our single video stream. A viewer which declines it continues with H.264 and
-NACK/RTX. There is no SDP rewriting to pretend a viewer supports it. See M154's
-[video engine](https://webrtc.googlesource.com/src/+/refs/branch-heads/8037/media/engine/webrtc_video_engine.cc),
-[stream negotiation](https://webrtc.googlesource.com/src/+/refs/branch-heads/8037/pc/media_session.cc), and
-[FEC sender creation](https://webrtc.googlesource.com/src/+/refs/branch-heads/8037/call/rtp_video_sender.cc).
-
-Upstream [M124](https://webrtc.googlesource.com/src/+/refs/branch-heads/6367/media/engine/webrtc_video_engine.cc)
-already exposes FlexFEC receive support unless explicitly disabled; the native M154 receiver
-and WKWebView still have to prove their capability in their actual answers. A clean network
-can negotiate FlexFEC and send no repair packets, because M154's protection controller uses
-loss and RTT to choose redundancy. The advertised `repair-window=10000000` is a required
-format parameter which this upstream implementation does not use as a ten-second playback
-wait. `flexfec-check.mjs` checks actual packet receipt under injected loss; it does not measure
-real-device recovery, visual stalls or latency. Those remain phone acceptance checks.
+**FlexFEC** is never sent: both `WebRTC-FlexFEC-03-Advertised` and `WebRTC-FlexFEC-03` are
+set to `Disabled` (`Engine.swift`), because NACK/RTX recovers a loss sooner and repair packets
+take bitrate from the picture on clean links. A lost packet is recovered with NACK/RTX.
 
 ### The data channels
 
@@ -564,7 +524,7 @@ the custom encoder, to diagnose overshoot when motion resumes or the rate change
 
 Other settings include capture rate slack (1.1×), capture surface queue depth (5), static-frame
 repeats (0.1 s for a second, then 0.5 s), cursor position/shape polling (60/5 Hz), playout-delay
-0/0 and FlexFEC field trials. Surface pool sizes are not measured queued-frame counts.
+0/0 and the disabled FlexFEC field trials. Surface pool sizes are not measured queued-frame counts.
 `VideoCompressor.swift` controls keyframe sizing, `Control.swift` input state and scroll bounds,
 and `Keys.swift` the temporary input-source switch for text.
 

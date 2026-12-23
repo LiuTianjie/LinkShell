@@ -172,28 +172,6 @@ private struct DesktopButtonBody: View {
   }
 }
 
-/// An icon-only control.
-struct DesktopIconButtonStyle: ButtonStyle {
-  var size: CGFloat = 28
-  func makeBody(configuration: Configuration) -> some View { DesktopIconBody(configuration: configuration, size: size) }
-}
-
-private struct DesktopIconBody: View {
-  let configuration: ButtonStyleConfiguration
-  let size: CGFloat
-  @State private var hovered = false
-  var body: some View {
-    configuration.label
-      .font(.system(size: 13, weight: .medium))
-      .labelStyle(.iconOnly)
-      .foregroundStyle(hovered ? DesktopStyle.primary : DesktopStyle.secondary)
-      .frame(width: size, height: size)
-      .background(RoundedRectangle(cornerRadius: DesktopStyle.controlRadius, style: .continuous).fill(configuration.isPressed ? DesktopStyle.selection : hovered ? DesktopStyle.raised : .clear))
-      .contentShape(RoundedRectangle(cornerRadius: DesktopStyle.controlRadius, style: .continuous))
-      .onHover { hovered = $0 }
-  }
-}
-
 /// A group label above a well: 12 pt, sentence case, grey.
 struct DesktopGroupLabel: View {
   let title: String

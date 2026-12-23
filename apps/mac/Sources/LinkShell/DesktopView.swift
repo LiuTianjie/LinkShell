@@ -3,15 +3,6 @@ import SwiftUI
 
 private func tr(_ zh: String) -> String { DesktopText.tr(zh) }
 
-struct DesktopBrand: View {
-  var size: CGFloat = 40
-  var body: some View {
-    HStack(spacing: 13) {
-      Image(nsImage: NSImage(named: NSImage.applicationIconName) ?? NSImage()).resizable().frame(width: size, height: size)
-      Text("LinkShell").font(.system(size: 16, weight: .semibold))
-    }
-  }
-}
 struct DesktopStatus: View {
   let text: String
   var tone: Color = DesktopStyle.secondary

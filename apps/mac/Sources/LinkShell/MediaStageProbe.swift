@@ -19,7 +19,7 @@ final class MediaStageProbe {
   /// instead of assuming sender and receiver RTP counters have the same origin.
   static func attaching(to data: Data, began: Double) -> Data {
     var payload = Data("LinkShellStage01".utf8)
-    payload.mediaAppend(UInt64(began * 1e9))
+    withUnsafeBytes(of: UInt64(began * 1e9).bigEndian) { payload.append(contentsOf: $0) }
     let rbsp = [UInt8(5), UInt8(payload.count)] + Array(payload) + [0x80]
     var sei = Data([0, 0, 0, 1, 6]); var zeros = 0
     for byte in rbsp {
@@ -51,8 +51,7 @@ final class MediaStageProbe {
       }
       guard rbsp.count >= 26, rbsp[0] == 5, rbsp[1] == 24,
             Array(rbsp[2..<18]) == Array("LinkShellStage01".utf8) else { continue }
-      var reader = MediaReader(Data(rbsp[18..<26]))
-      return reader.uint64()
+      return rbsp[18..<26].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
     }
     return nil
   }

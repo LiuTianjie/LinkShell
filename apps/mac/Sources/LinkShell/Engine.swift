@@ -10,9 +10,6 @@ enum Engine {
   /// (`--encoder stock` keeps the upstream encoder available for comparisons).
   static var ownEncoder = true
 
-  /// Off by default (NACK/RTX is faster and wastes no video bitrate on clean/LAN links); opt-in via `--flexfec`.
-  static var flexfec = false
-
   /// Where the engine says what the host should know (its log).
   static var report: (String) -> Void = { _ in }
 
@@ -24,13 +21,9 @@ enum Engine {
     // deprecated call; it has to come before anything else in the library.
     var trials = Tuning.fieldTrials
     if !playoutDelay { trials["WebRTC-ForceSendPlayoutDelay"] = nil }
-    if flexfec {
-      trials["WebRTC-FlexFEC-03-Advertised"] = "Enabled"
-      trials["WebRTC-FlexFEC-03"] = "Enabled"
-    } else {
-      trials["WebRTC-FlexFEC-03-Advertised"] = "Disabled"
-      trials["WebRTC-FlexFEC-03"] = "Disabled"
-    }
+    // NACK/RTX recovers a loss sooner, and repair packets take bitrate from the picture on clean links.
+    trials["WebRTC-FlexFEC-03-Advertised"] = "Disabled"
+    trials["WebRTC-FlexFEC-03"] = "Disabled"
     // `--trial Name=value`, to try one out.
     for trial in Launch.values(after: "--trial") {
       let parts = trial.split(separator: "=", maxSplits: 1).map(String.init)

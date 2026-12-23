@@ -899,7 +899,7 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     }
   }
 
-  /// The FlexFEC tool supplies candidates for its local UDP proxy instead of the direct path.
+  /// A network tool supplies candidates for its local UDP proxy instead of the direct path.
   func candidateForLoopback(_ message: [String: Any]) {
     guard options.loopback, Launch.has("--loopback-network"), let sdp = message["candidate"] as? String else { return }
     loopback?.add(RTCIceCandidate(sdp: sdp, sdpMLineIndex: Int32((message["sdpMLineIndex"] as? Int) ?? 0), sdpMid: message["sdpMid"] as? String))
@@ -967,12 +967,10 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     let codec = parameters.codecs.first
     let encoding = parameters.encodings.first
     let degradation = parameters.degradationPreference.flatMap { RTCDegradationPreference(rawValue: $0.intValue) }
-    let fec = FlexFEC.negotiation(offer: connection?.localDescription?.sdp, answer: connection?.remoteDescription?.sdp)
     link.log(
       "agreed: \(codec?.name ?? "?") \(codec?.parameters["profile-level-id"] as? String ?? ""), playout-delay extension \(playout ? "kept" : "dropped by the answer")"
         + (Engine.playoutDelay ? "" : " (not sent: --no-playout-delay)")
         + ", max \(encoding?.maxBitrateBps?.intValue ?? 0) bit/s, max \(encoding?.maxFramerate?.intValue ?? 0) fps, degradation \(degradation.map(Self.name) ?? "default")"
-        + ", FlexFEC \(fec.state)\(fec.repairSSRC.map { " (repair SSRC \($0))" } ?? "")"
     )
   }
 
@@ -1370,9 +1368,6 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
           "width": json(number(outbound, "frameWidth")),
           "height": json(number(outbound, "frameHeight")),
           "encoder": json(encoder),
-          // Negotiation is not proof of protection packets or recovery: see the receiver's
-          // fecPacketsReceived counter in the loopback tool (null where it is not reported).
-          "flexfec": FlexFEC.negotiation(offer: connection.localDescription?.sdp, answer: connection.remoteDescription?.sdp).json,
           "codec": json(text(codec, "mimeType").map { $0.replacingOccurrences(of: "video/", with: "") }),
           "keyFrames": json(number(outbound, "keyFramesEncoded")),
           "qualityLimitation": json(second.limitation),

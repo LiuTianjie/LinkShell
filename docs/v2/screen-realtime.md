@@ -120,8 +120,7 @@ H.264 能力同时提供 Constrained High（`640c`）和 High（`6400`），均�
 Mac 使用未修改上游的 stasel/WebRTC M154 预编译框架。libwebrtc 负责媒体带宽估计、发包节奏、反馈、NACK/RTX 和关键帧恢复。视频经 DTLS-SRTP 加密；数据通道使用 WebRTC 自身的加密传输。
 
 - 默认启用 `WebRTC-ForceSendPlayoutDelay=min_ms:0,max_ms:0`，提示接收端尽快呈现；提示不消除组包、参考帧依赖、解码和系统呈现时间。
-- 当前默认关闭 FlexFEC。启用实验开关并获得两端协商后才发送 FEC。默认恢复路径使用 NACK/RTX。
-- 协商成功、收到保护包、实际恢复丢包、减少冻结是四层不同的证据。现有回环只证明前两层，不能代替手机弱网验收。
+- 不发送 FlexFEC（`WebRTC-FlexFEC-03-Advertised` 与 `WebRTC-FlexFEC-03` 固定为 `Disabled`）。丢包恢复使用 NACK/RTX。
 - ICE 持续收集候选，可尝试已配置的 TURN。Wi-Fi 与蜂窝切换后的恢复效果仍需设备测试。
 
 ## 4. 移动端原生接收与显示（iOS / Android）
@@ -266,7 +265,7 @@ Mac 兼容路径使用 `StreamCapture` / `StreamSession`，光标在画面里，
 - 2026-10-10 的原生构建、签名与安装启动检查属于交付验证；没有证明完整手势正确性、持续帧率和公网性能。
 - **更正（2026-11-16）**：实机上的周期性卡顿最后查到是 Wi-Fi 信道问题，换信道后没有再出现；下面的回环排查说明的是 0/0 播放延迟对抖动敏感，不是那次卡顿的原因。
 - 已记录原生与网页/兼容路径约每秒或更短间隔出现短暂停顿。2026-11-03 的回环排查（见下）排除了发送端每秒读取统计这一原因，定位到编码之后的抖动（Wi-Fi 下还有射频暂停）在 0/0 播放延迟下直接显示为停顿。自适应缓冲能消除大部分停顿，但 Wi-Fi 下延迟约多 50 ms，因此默认仍为 0/0；Mac 桌面版提供“流畅优先”选项。一次原生诊断快照为 120 编码 fps、116 解码 fps、解码到呈现 p95 30.6 ms；这些平均吞吐和局部耗时不能证明显示节奏稳定。
-- 稳定 120 fps、稳定 4K/60、手机端 FlexFEC 恢复收益仍未通过验证。历史 Mac 回环保护包计数不能替代手机丢包恢复证据。
+- 稳定 120 fps、稳定 4K/60 仍未通过验证。
 
 ### 2026-11-03：周期性停顿排查与 Mac 桌面端对齐手机
 
@@ -376,7 +375,7 @@ Mac 回环新增按帧匹配的编码输入→解码观测：诊断模式在 H.2
 - 关闭 `WebRTC-FrameDropper` 并限制恢复关键帧预算的组合，窄带更新增至约 5.14 fps，但已解码画面最老达 5.34 秒；仍未解决交互时效，而且这是组合实验，不能把变化独立归因于某个开关。保持默认不变。
 - 绕过 RTP 的编码器对照，同一 M3 Max、1920×1246、5 Mbps、请求 120 fps、最多两个 VT 输入，暖机五秒后：H.264 约 119.49 fps / 10.04 ms，HEVC 约 79.68 fps / 20.52 ms。两者都确认硬件编码；H.264 使用低延迟模式，HEVC 使用实时无重排模式。这里没有 HEVC 解码、同画质或远端测量；当前预编译 WebRTC 的 HEVC 编码能力也不足以构成产品链路。
 
-完整的聚合条件、样本数和实验二进制指纹见 [实验记录](screen-realtime-experiments.json)。复现工具见 [Mac README](../../apps/mac/README.md#media-experiments)。本次 Swift 单元测试、原生编译与模拟器检查是功能证据；Mac 回环和人工限速不是手机、公网或长时热稳定验收。
+完整的聚合条件、样本数和实验二进制指纹见 [实验记录](screen-realtime-experiments.json)。WebRTC 一侧的复现工具见 [Mac README](../../apps/mac/README.md#media-experiments)；自定义 UDP 原型和绕过 RTP 的编码器对照未被采用，其代码与工具不在当前代码库中，复现需检出当时的提交。本次 Swift 单元测试、原生编译与模拟器检查是功能证据；Mac 回环和人工限速不是手机、公网或长时热稳定验收。
 
 ### 2026-10-12：HEVC 经 WebRTC、发送节奏与采集队列
 
@@ -415,7 +414,7 @@ Mac 回环新增按帧匹配的编码输入→解码观测：诊断模式在 H.2
 | 呈现 | 已独立渲染线程、最新帧缓存、一个在途 GPU 提交；仍受显示时机与扫描约束 | 测真实呈现节奏，再考虑接收端期限反馈和跨端时钟误差；模拟器提交不能替代出光 |
 | 输入 | WebKit 直入 Swift，但网页手势和 Mac 主线程仍在路径上 | 把本地光标即时反馈与远端实际操作结果分别测量，定位后再拆线程 |
 
-传输原型只监听 `127.0.0.1`，每次运行生成新密钥；没有远端握手、NAT 穿透、手机接入或生产部署。只有显式 `--loopback --media-lab` 才处理 `lab.*` 命令。AEAD、重放窗口、分片边界、调度和恢复有单元测试，但这不等于经过生产网络或安全审计。
+§9 的传输原型只在本机回环上运行过：只监听 `127.0.0.1`，每次运行生成新密钥，没有远端握手、NAT 穿透、手机接入或生产部署，也没有经过生产网络或安全审计。它未被采用，代码不在当前代码库中；产品的原生传输是 `packages/transport-rs`。
 
 以下仍属于后续研究，不能画进当前默认链路：
 
@@ -552,7 +551,7 @@ Mac 桌面恢复 `DesktopScreen.tsx` 的界面与信令桥接。`LinkShell --des
 对照前序退化排查（桌面端默认改为 `smooth` 导致多 18–72 ms 抖动缓冲、FlexFEC 默认开启占用发包配额、旧 `SendQueue` 50 ms 无上限跳过导致掉帧与 GCC 饿死、初始 2 Mbps + 8 Mbps 局域网下限导致前 5 秒低码率糊屏、桌面/手机编码与解码路径存在多处额外拷贝与三缓冲排队、以及移动端连接态回跳与退出被遮挡问题），全端完成以下架构级优化：
 
 - **传输与码率控制（Mac `Tuning.swift` / `LowLatencyEncoder.swift` / `VideoCompressor.swift` 与 Windows `apps/windows/media/` 同步对齐）**：
-  - 默认关闭 `WebRTC-FlexFEC-03`（`Engine.flexfec = false`，保留 `--flexfec` 实验开关；iOS/Android/Web 接收端均过滤 `flexfec-03`），消除低丢包局域网下约 15–30% 的无谓冗余发包与 pacer 排队。
+  - 关闭 `WebRTC-FlexFEC-03`（Mac 发送端固定为 `Disabled`；iOS/Android/Web 接收端均过滤 `flexfec-03`），消除低丢包局域网下约 15–30% 的无谓冗余发包与 pacer 排队。
   - 初始带宽估计 `startBitrate` 提至 `6 Mbps`，局域网下限 `lanFloor` 提至 `16 Mbps`（收敛窗口 `2 s`、冷静期 `20 s`、最多抬升 `6` 次），分辨率码率上限按 `10 / 16 / 32 Mbps`（1080p30/60/120 & 4K60）扩展至最高 `50 Mbps`。
   - `SendQueue` 准入阈值经实机回环标定为 `75 ms` 且增加 `sendQueueMaxConsecutiveSkips = 2` 硬上限：正常局域网爆发不误跳帧，突发 10× 带宽骤降时立即泄压而不进入多帧死锁。
   - Mac `VideoCompressor` 在罕见关键帧超预算锁 QP 时改用 `VTCompressionSessionCompleteFrames(..., untilPresentationTimeStamp:)` 同步排空该帧并在编码线程立刻恢复 `Min/MaxAllowedFrameQP = 1..51`，消除后续 P 帧被误锁粗 QP 的竞态且不阻塞 VT 回调线程；关键帧最粗 QP 从 `46` 收紧至 `36`，预算窗口设为 `0.16 s`；连接就绪瞬间主动 `resendLatest()` 消除静态桌面首帧等待；静止补帧周期由 `0.5 s` 缩短至 `0.25 s`，光标采样频率升至 `120 Hz`。

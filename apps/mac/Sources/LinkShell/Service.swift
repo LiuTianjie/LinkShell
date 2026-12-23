@@ -19,7 +19,6 @@ final class Service {
   private var session: ScreenSession?
   private var nativeSession: NativeScreenSender?
   private var liveSession: LiveSession?
-  private var mediaLab: (id: String, run: MediaLab)?
   private var streams: [String: StreamSession] = [:]
   private var previews: [String: ComputerPreview] = [:]
   private var watch: Watch?
@@ -53,7 +52,6 @@ final class Service {
       for stream in streams.values { stream.close() }
       streams.removeAll()
       VirtualMicManager.shared.restoreDefaultInputIfNeeded()
-      mediaLab?.run.close()
       for preview in previews.values { preview.close() }
       previews.removeAll()
       ScreenPrivacy.shared.viewerDisconnected(remainingViewers: 0)
@@ -179,18 +177,6 @@ final class Service {
     }
     guard let id = command["v"] as? String else { return }
     switch kind {
-    case "lab.open":
-      guard options.loopback, Launch.has("--media-lab") else { return }
-      mediaLab?.run.close()
-      let run = MediaLab(request: ScreenRequest(viewer: id, command), link: link)
-      mediaLab = (id, run); run.start()
-    case "lab.route":
-      guard mediaLab?.id == id, let sender = command["senderPort"] as? Int,
-            let receiver = command["receiverPort"] as? Int else { return }
-      mediaLab?.run.route(senderPort: sender, receiverPort: receiver)
-    case "lab.close":
-      guard mediaLab?.id == id else { return }
-      mediaLab?.run.close(); mediaLab = nil
     case "preview.open":
       previews.removeValue(forKey: id)?.close()
       guard previews.count < 8, let preview = ComputerPreview(viewer: id, command: command, link: link) else {

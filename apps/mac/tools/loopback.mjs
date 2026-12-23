@@ -7,7 +7,7 @@
 //                           [--still] [--motion] [--encoder own|stock] [--no-low-latency] [--trial <name>=<value>]
 //                           [--narrow <bit/s>:<from second>:<for seconds>] [--timeline]
 //                           [--expect-steady]
-//                           [--no-playout-delay] [--no-flexfec] [--loopback-no-flexfec] [--rtc-log] [--json <file>]
+//                           [--no-playout-delay] [--rtc-log] [--json <file>]
 //
 // Without --fps it is one run at the app's own choice of frame rate: 60, and 30 while 60 is not
 // carried. --maxFps 120 opts into the 120/60/30 ladder on a display that supports 120 Hz.
@@ -45,7 +45,7 @@ const flags = [
   "--loopback",
   ...(args.includes("--media-probe") ? ["--media-probe"] : []),
   ...(still ? [] : ["--clock"]),
-  ...["--rtc-log", "--no-playout-delay", "--motion", "--full-screen-motion", "--no-low-latency", "--no-flexfec", "--loopback-no-flexfec", "--loopback-smooth"].filter((flag) => args.includes(flag)),
+  ...["--rtc-log", "--no-playout-delay", "--motion", "--full-screen-motion", "--no-low-latency", "--loopback-smooth"].filter((flag) => args.includes(flag)),
   ...(value("--encoder") ? ["--encoder", value("--encoder")] : []),
   ...(value("--trial") ? ["--trial", value("--trial")] : []),
   // Diagnostics: per-frame timestamps (`rtc.loopback.trace`), and a statistics interval other than 1 s.
@@ -150,7 +150,6 @@ async function run(fps) {
         repeated: mean(sent.map((sample) => sample.repeated)),
         encodedFps: mean(sent.map((sample) => sample.fps)),
         encoder: last.encoder,
-        flexfec: last.flexfec,
         hardware: last.hardware,
         codec: last.codec,
         fmtp: last.fmtp,
@@ -233,7 +232,7 @@ for (const fps of rates) {
   console.log(`            key frames ${sender.keyFrames}, limited by ${sender.qualityLimitation}, rtt ${show(sender.rttMs, 1)} ms, lost ${sender.packetsLost}, nack ${sender.nack}, pli ${sender.pli}`);
   console.log(`  receiver  ${receiver.framesReceived} frames received, ${receiver.framesDecoded} decoded (${receiver.decoder}), ${show(receiver.fps, 1)} fps, ${receiver.width}×${receiver.height}, ${megabits(receiver.bitrate)}`);
   console.log(`            jitter buffer ${show(receiver.jitterBufferMs, 1)} ms, decode ${show(receiver.decodeMs, 1)} ms/frame, dropped ${receiver.framesDropped}, freezes ${receiver.freezes}, longest wait for a frame ${show(receiver.gapMs)} ms`);
-  console.log(`  FlexFEC   ${sender.flexfec?.state ?? "unknown"}; receiver counted ${show(receiver.fecPacketsReceived)} protection packets, ${show(receiver.fecBytesReceived)} bytes (not a recovery count)`);
+  console.log(`            ${show(receiver.fecPacketsReceived)} protection packets received, ${show(receiver.fecBytesReceived)} bytes (not a recovery count)`);
   if (receiver.latency) console.log(`            glass → decoded: p50 ${show(receiver.latency.p50)} ms, p95 ${show(receiver.latency.p95)} ms (min ${receiver.latency.min}, max ${receiver.latency.max}, ${receiver.latency.n} frames, ${receiver.unreadable} unreadable)`);
   if (result.strip) console.log(`            the strip as captured − the time the capture says it was displayed: median ${show(result.strip.median, 1)} ms (min ${result.strip.min}, max ${result.strip.max}, ${result.strip.n} frames)`);
   console.log(`  channels  the receiving end got ${receiver.cursorMessages} cursor messages (they are sent when the pointer moves); input-check.mjs proves the other channels`);
