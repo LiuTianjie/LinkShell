@@ -10,6 +10,8 @@ import {
   isElectronRuntime,
   postDesktopMessage,
   type DesktopPlatform,
+  type FusionIconEntry,
+  type FusionStartReply,
 } from "../bridge/desktop-bridge";
 import { computerName, computerNames, type Computer } from "./connections";
 import { engine } from "./engine";
@@ -81,10 +83,6 @@ export function fusionCapabilityMessage(
   }
 }
 
-type FusionStartReply =
-  | { mode: "direct"; host: string; port: number }
-  | { mode: "tunnel"; tunnelId: string; port: number };
-
 export interface FusionRemoteApp {
   bundle: string;
   name: string;
@@ -94,10 +92,7 @@ export interface FusionRemoteApp {
   windows?: number;
 }
 
-export interface FusionIconEntry {
-  src: string;
-  badged: boolean;
-}
+export type { FusionIconEntry };
 
 /** A problem the hub reports with a specific remedy (see `FusionAlertBanner`). */
 export interface FusionAlert {
@@ -236,12 +231,8 @@ interface FusionRetained {
 }
 
 interface FusionControllerDeps {
-  invoke?<T = unknown>(
-    method: string,
-    params?: Record<string, unknown>,
-    timeoutMs?: number,
-  ): Promise<T>;
-  postMessage?(message: Record<string, unknown>): boolean;
+  invoke?: typeof desktopInvoke;
+  postMessage?: typeof postDesktopMessage;
   eventTarget?: Pick<EventTarget, "addEventListener" | "removeEventListener">;
   /** Holds the computer's connection open for as long as a tunnel runs through it. */
   retain?(computerKey: string): FusionRetained | undefined;
@@ -590,7 +581,7 @@ export function createFusionController(deps: FusionControllerDeps = {}) {
       }
 
       try {
-        const reply = await invoke<FusionStartReply>(
+        const reply = await invoke(
           "fusionStart",
           {
             computerKey,
@@ -697,7 +688,7 @@ export function createFusionController(deps: FusionControllerDeps = {}) {
       const batch = missing.slice(offset, offset + FUSION_ICON_BATCH_SIZE);
       for (const bundle of batch) loadingIcons.add(`${computerKey}:${hostSlug}:${bundle}`);
       try {
-        const reply = await invoke<{ icons?: Record<string, FusionIconEntry> }>(
+        const reply = await invoke(
           "fusionIcons",
           { computerKey, hostSlug, bundles: batch },
           20_000,
@@ -859,7 +850,7 @@ export function createFusionController(deps: FusionControllerDeps = {}) {
       error: undefined,
     }));
     try {
-      const reply = await invoke<{ ok?: boolean }>(
+      const reply = await invoke(
         "fusionLaunchApp",
         {
           computerKey,
@@ -900,7 +891,7 @@ export function createFusionController(deps: FusionControllerDeps = {}) {
       error: undefined,
     }));
     try {
-      const reply = await invoke<{ ok?: boolean }>(
+      const reply = await invoke(
         "fusionQuitApp",
         {
           computerKey,

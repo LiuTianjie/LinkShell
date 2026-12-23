@@ -5,13 +5,14 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 import {
   FUSION_FILE_CLIPBOARD_CHUNK_BYTES,
+  FUSION_MAX_CLIPBOARD,
   FUSION_MAX_FILE_CLIPBOARD,
   FUSION_MAX_FILE_CLIPBOARD_FILES,
-  type FusionMessage,
-} from "./wire.js";
+} from "./constants.js";
+import type { FusionMessage } from "./wire.js";
 
 /** Control frames top out at 16 MB; leave room for the base64 expansion (~4/3) and headers. */
-export const MAX_CLIPBOARD_BYTES = 8 << 20;
+export const MAX_CLIPBOARD_BYTES = FUSION_MAX_CLIPBOARD;
 const MAX_CONCURRENT_FILE_TRANSFERS = 4;
 
 export interface ClipboardSnapshot {

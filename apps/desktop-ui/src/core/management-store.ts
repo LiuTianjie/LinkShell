@@ -22,6 +22,10 @@ import {
   isElectronDesktop,
   openExternalUrl,
   postDesktopMessage,
+  type DesktopAbout,
+  type MacVirtualMicStatus,
+  type WindowsElevatedServiceStatus,
+  type WindowsVirtualDisplayStatus,
 } from "../bridge/desktop-bridge";
 // The system pages' dictionary also words the labels and messages this store produces, so one
 // table holds every string of the management surface. Only functions are used from it, so the
@@ -116,13 +120,7 @@ export interface DesktopSnapshot {
   error?: string;
 }
 
-export interface DesktopAbout {
-  version: string;
-  electron?: string;
-  standalone: boolean;
-  bundle?: string;
-  home: string;
-}
+export type { DesktopAbout };
 
 export interface DesktopSettings {
   opaqueWindow: boolean;
@@ -420,26 +418,7 @@ export function splitPath(path: string): [head: string, tail: string] {
 
 export type SignInMethod = "web" | "password" | "github" | "google";
 
-export interface WindowsElevatedServiceStatus {
-  installed: boolean;
-  running: boolean;
-  authorized: boolean;
-  outdated: boolean;
-}
-
-export interface WindowsVirtualDisplayStatus {
-  installed: boolean;
-  enabled: boolean;
-  active: boolean;
-  virtualMonitors: number;
-  driverBundled: boolean;
-}
-
-export interface MacVirtualMicStatus {
-  installed: boolean;
-  bundled: boolean;
-  deviceName: string;
-}
+export type { MacVirtualMicStatus, WindowsElevatedServiceStatus, WindowsVirtualDisplayStatus };
 
 export interface ManagementState {
   snapshot?: DesktopSnapshot;
@@ -737,13 +716,13 @@ export function startManagement(): void {
   });
   window.addEventListener("focus", returnedFromShop);
   window.addEventListener("focus", returnedToWindow);
-  void desktopInvoke<ManagementState["update"] | undefined>("updateStatus").then(
+  void desktopInvoke("updateStatus").then(
     (update) => {
       if (update) set({ update: { ...get().update, ...update } });
     },
     () => undefined,
   );
-  void Promise.all([desktopInvoke<DesktopAbout>("about"), loadSettings()]).then(
+  void Promise.all([desktopInvoke("about"), loadSettings()]).then(
     ([about]) => {
       set({ about });
       if (!about.standalone && get().settings.autoCheck) void checkUpdates();
@@ -930,15 +909,7 @@ export function pollManagementInBackground(): () => void {
 
 async function refreshPermissions() {
   try {
-    const value = await desktopInvoke<{
-      recording: boolean;
-      control: boolean;
-      unavailable?: boolean;
-      sharing?: boolean;
-      elevatedService?: WindowsElevatedServiceStatus;
-      virtualDisplay?: WindowsVirtualDisplayStatus;
-      virtualMic?: MacVirtualMicStatus;
-    }>("permissions", {}, 15_000);
+    const value = await desktopInvoke("permissions", {}, 15_000);
     set({
       permissions: {
         known: !value.unavailable,
@@ -957,7 +928,7 @@ async function refreshPermissions() {
 
 async function loadSettings() {
   try {
-    const loaded = await desktopInvoke<Partial<DesktopSettings>>("settings");
+    const loaded = await desktopInvoke("settings");
     // `keepAwake` in the window's own settings is an older window's choice; the Host's answer counts.
     const { keepAwake: _legacy, ...rest } = loaded ?? {};
     set({
@@ -976,7 +947,7 @@ async function loadSettings() {
 async function refreshLoginItem(): Promise<void> {
   try {
     set({
-      loginItem: await desktopInvoke<{ enabled: boolean; approval: boolean }>(
+      loginItem: await desktopInvoke(
         "loginItem",
       ),
     });
@@ -1562,7 +1533,7 @@ export function flushHostLog(): void {
 
 export async function readLog(): Promise<void> {
   try {
-    const reply = await desktopInvoke<{ text: string; path?: string }>("log");
+    const reply = await desktopInvoke("log");
     setHostLog(reply.text, reply.path);
   } catch (error) {
     dropPendingLog();
@@ -1591,7 +1562,7 @@ export async function setElevatedScreenService(enabled: boolean): Promise<boolea
   if (get().elevatedServiceBusy) return false;
   set({ elevatedServiceBusy: true, elevatedServiceMessage: "" });
   try {
-    await desktopInvoke<{ elevatedService?: WindowsElevatedServiceStatus }>(
+    await desktopInvoke(
       "setElevatedScreenService",
       { enabled },
       70_000,
@@ -1615,7 +1586,7 @@ export async function setVirtualDisplay(action: "install" | "uninstall" | "enabl
   if (get().virtualDisplayBusy) return false;
   set({ virtualDisplayBusy: true, virtualDisplayMessage: "" });
   try {
-    await desktopInvoke<{ virtualDisplay?: WindowsVirtualDisplayStatus }>(
+    await desktopInvoke(
       "setVirtualDisplay",
       { action },
       95_000,
@@ -1645,7 +1616,7 @@ export async function setVirtualMic(action: "install" | "uninstall"): Promise<bo
   if (get().virtualMicBusy) return false;
   set({ virtualMicBusy: true, virtualMicMessage: "" });
   try {
-    await desktopInvoke<{ virtualMic?: MacVirtualMicStatus }>(
+    await desktopInvoke(
       "setVirtualMic",
       { action },
       95_000,
@@ -1667,7 +1638,7 @@ export async function setVirtualMic(action: "install" | "uninstall"): Promise<bo
 
 export async function copyCommandPath(): Promise<void> {
   try {
-    const { path } = await desktopInvoke<{ path: string }>("copyCommandPath");
+    const { path } = await desktopInvoke("copyCommandPath");
     set({ commandMessage: { key: "settings.cliCopied", params: { path } } });
   } catch (error) {
     set({ commandMessage: messageOf(error) });
@@ -1676,7 +1647,7 @@ export async function copyCommandPath(): Promise<void> {
 
 export async function installCommand(): Promise<void> {
   try {
-    const { path } = await desktopInvoke<{ path: string }>("installCommand");
+    const { path } = await desktopInvoke("installCommand");
     set({ commandMessage: { key: "settings.cliInstalled", params: { path } } });
   } catch (error) {
     set({ commandMessage: messageOf(error) });
@@ -1686,7 +1657,7 @@ export async function installCommand(): Promise<void> {
 export async function setLaunchAtLogin(enabled: boolean): Promise<void> {
   try {
     set({
-      loginItem: await desktopInvoke<{ enabled: boolean; approval: boolean }>(
+      loginItem: await desktopInvoke(
         "setLoginItem",
         { enabled },
       ),
@@ -1733,7 +1704,7 @@ export async function checkUpdates(): Promise<void> {
   const state = get();
   if (state.update.checking || state.update.installing) return;
   try {
-    const result = await desktopInvoke<{ started: boolean }>("checkUpdates");
+    const result = await desktopInvoke("checkUpdates");
     if (result.started) return;
   } catch {
     // Fall back to npm registry check.
@@ -1775,7 +1746,7 @@ export function upgradeInstall(): Promise<boolean> {
   return mutate(async () => {
     set({ update: { ...get().update, message: { key: "updates.upgrading" } } });
     try {
-      const result = await desktopInvoke<{ message?: string; code?: string }>("upgrade", {}, 250_000);
+      const result = await desktopInvoke("upgrade", {}, 250_000);
       const worded = result.message && result.code ? translateDesktopError(getDesktopLocale(), result.code) : undefined;
       set({
         update: {

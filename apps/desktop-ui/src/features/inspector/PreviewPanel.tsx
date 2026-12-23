@@ -993,7 +993,7 @@ export function PreviewPanel({
       const safePath = subPath.startsWith("/") ? subPath : `/${subPath}`;
       if (hasDesktopBridge) {
         try {
-          const res = await desktopInvoke<{ url?: string; localPort?: number }>(
+          const res = await desktopInvoke(
             "openRemotePortExternal",
             {
               computerKey: effectiveComputerKey,

@@ -1,14 +1,37 @@
 import type { SocketLike } from "@linkshell/client-core";
+import type {
+  DesktopAppearance,
+  DesktopErrorParams,
+  DesktopInvokeMethod,
+  DesktopInvokeParams,
+  DesktopInvokeReply,
+  DesktopInvokeResult,
+  DesktopMessage,
+  DesktopRelayedMethod,
+  DesktopWsTicket,
+  LanHostEntry,
+  NativeContextMenuItem,
+} from "./ipc-contract";
 
-export type DesktopAppearance = "light" | "dark" | "system";
+// The contract with the main process is declared once, in `ipc-contract.d.ts`; these are the
+// names the rest of the page already imports from here.
+export type {
+  DesktopAbout,
+  DesktopAppearance,
+  DesktopErrorParams,
+  DesktopInvokeMethod,
+  DesktopMessage,
+  FusionIconEntry,
+  FusionStartReply,
+  LanHostEntry,
+  MacVirtualMicStatus,
+  NativeContextMenuItem,
+  WindowsElevatedServiceStatus,
+  WindowsVirtualDisplayStatus,
+} from "./ipc-contract";
+
 type RawPlatform = "darwin" | "win32" | "linux";
 export type DesktopPlatform = "macos" | "windows" | "linux";
-
-interface DesktopHostWsTicket {
-  ticket: string;
-  expiresAt: number;
-  wsUrl: string;
-}
 
 interface DesktopFlushResult {
   saved: boolean;
@@ -18,27 +41,6 @@ interface DesktopFlushResult {
 type DesktopFlushHandler = () =>
   | Promise<DesktopFlushResult>
   | DesktopFlushResult;
-
-export interface LanHostEntry {
-  instanceName: string;
-  machineId: string;
-  fingerprint: string;
-  name?: string;
-  protocolVersion?: number;
-  host?: string;
-  addresses: string[];
-  port: number;
-  hostPort?: number;
-  srvPort?: number;
-  lastSeen: number;
-  ttl: number;
-}
-
-export type DesktopErrorParams = Record<string, string | number>;
-
-type DesktopInvokeReply<T> =
-  | { ok: true; result: T }
-  | { ok: false; error: string; code?: string; params?: DesktopErrorParams };
 
 /** Codes this bridge words itself; the rest come from `apps/desktop/src/main/errors.ts`. */
 export const DESKTOP_BRIDGE_ERROR_CODES = [
@@ -113,13 +115,13 @@ interface ElectronPreloadBridge {
   invoke?<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   /** Newer preloads: the reply itself, so a failure keeps its `code` across the context bridge. */
   invokeReply?<T = unknown>(method: string, params?: Record<string, unknown>): Promise<DesktopInvokeReply<T>>;
-  postMessage(message: Record<string, unknown>): void;
+  postMessage(message: DesktopMessage): void;
   setFlush?(fn: (() => Promise<DesktopFlushResult>) | null): void;
   setSystemShortcutCapture?(enabled: boolean): Promise<boolean>;
   startLanDiscovery?(): Promise<LanHostEntry[]>;
   stopLanDiscovery?(): Promise<void>;
   getLanHosts?(): Promise<LanHostEntry[]>;
-  getHostWsTicket?(): Promise<DesktopHostWsTicket>;
+  getHostWsTicket?(): Promise<DesktopWsTicket>;
 }
 
 interface LinkShellAccountConfig {
@@ -394,7 +396,7 @@ export function getShellOpaqueWindow(): boolean {
   return getPreloadBridge()?.opaqueWindow?.() === true;
 }
 
-export function postDesktopMessage(message: Record<string, unknown>): boolean {
+export function postDesktopMessage(message: DesktopMessage): boolean {
   if (typeof window === "undefined") return false;
   const bridge = getPreloadBridge();
   if (bridge) {
@@ -442,11 +444,27 @@ function ensureReplyListener(): void {
   });
 }
 
-export function desktopInvoke<T = unknown>(
-  method: string,
-  params: Record<string, unknown> = {},
+export function desktopInvoke<M extends DesktopInvokeMethod>(
+  method: M,
+  params?: DesktopInvokeParams<M>,
+  timeoutMs?: number,
+): Promise<DesktopInvokeResult<M>>;
+/**
+ * For an answer the main process relays unread (the contract types it `unknown`): the caller
+ * names the shape it expects. No other method takes a type argument, so nobody can contradict
+ * an answer the contract does describe.
+ */
+export function desktopInvoke<T>(
+  method: DesktopRelayedMethod,
+  params?: DesktopInvokeParams<DesktopRelayedMethod>,
+  timeoutMs?: number,
+): Promise<T>;
+export function desktopInvoke<T>(
+  method: DesktopInvokeMethod,
+  input: object = {},
   timeoutMs?: number,
 ): Promise<T> {
+  const params = input as Record<string, unknown>;
   const bridge = getPreloadBridge();
   if (!bridge) {
     return Promise.reject(new DesktopError("本机管理需要 LinkShell 桌面版", "desktopRequired"));
@@ -754,7 +772,7 @@ function desktopHostWsUrl(): string | undefined {
 async function requestDesktopHostWsUrl(): Promise<string> {
   if (isCustomDesktopOrigin()) {
     try {
-      const issued = await desktopFetch<DesktopHostWsTicket>("/desktop/ws-ticket", {
+      const issued = await desktopFetch<DesktopWsTicket>("/desktop/ws-ticket", {
         method: "POST",
         timeoutMs: 5_000,
       });
@@ -948,23 +966,12 @@ export function openExternalUrl(value: string): void {
   }
 }
 
-export interface NativeContextMenuItem {
-  id?: string;
-  label?: string;
-  type?: "separator";
-  enabled?: boolean;
-  checked?: boolean;
-  /** Electron accelerator format, e.g. `"CommandOrControl+Shift+A"`. */
-  accelerator?: string;
-  submenu?: NativeContextMenuItem[];
-}
-
 export async function showNativeContextMenu(
   items: NativeContextMenuItem[],
   at?: { x: number; y: number },
 ): Promise<string | null> {
   if (!getPreloadBridge()) return null;
-  const result = await desktopInvoke<{ id?: string | null }>(
+  const result = await desktopInvoke(
     "contextMenu",
     { items, at },
     3_600_000,
@@ -1062,7 +1069,7 @@ export async function setSystemShortcutCapture(enabled: boolean): Promise<boolea
   if (typeof bridge.setSystemShortcutCapture === "function") {
     return bridge.setSystemShortcutCapture(enabled).then(Boolean, () => false);
   }
-  return desktopInvoke<boolean>("setSystemShortcutCapture", { enabled }, 3_000)
+  return desktopInvoke("setSystemShortcutCapture", { enabled }, 3_000)
     .then(Boolean)
     .catch(() => false);
 }
@@ -1073,7 +1080,7 @@ export async function startLanDiscovery(): Promise<LanHostEntry[]> {
   if (typeof bridge.startLanDiscovery === "function") {
     return bridge.startLanDiscovery().catch(() => []);
   }
-  return desktopInvoke<LanHostEntry[]>("startLanDiscovery", {}, 5_000).catch(() => []);
+  return desktopInvoke("startLanDiscovery", {}, 5_000).catch(() => []);
 }
 
 /** Triggers an mDNS refresh without incrementing the main-process refcount lease. */
@@ -1081,7 +1088,7 @@ export async function refreshLanDiscovery(): Promise<LanHostEntry[]> {
   const bridge = getPreloadBridge();
   if (!bridge) return [];
   if (typeof bridge.invoke === "function") {
-    return desktopInvoke<LanHostEntry[]>("startLanDiscovery", { refreshOnly: true }, 5_000).catch(
+    return desktopInvoke("startLanDiscovery", { refreshOnly: true }, 5_000).catch(
       () => [],
     );
   }
@@ -1107,7 +1114,7 @@ export async function getLanHosts(): Promise<LanHostEntry[]> {
   if (typeof bridge.getLanHosts === "function") {
     return bridge.getLanHosts().catch(() => []);
   }
-  return desktopInvoke<LanHostEntry[]>("getLanHosts", {}, 3_000).catch(() => []);
+  return desktopInvoke("getLanHosts", {}, 3_000).catch(() => []);
 }
 
 export function onLanHosts(listener: (hosts: LanHostEntry[]) => void): () => void {

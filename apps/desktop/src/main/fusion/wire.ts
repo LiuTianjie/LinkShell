@@ -1,24 +1,20 @@
 import { createHmac } from "node:crypto";
-import { connect, type TLSSocket } from "node:tls";
+import { connect, createServer, type Server, type TLSSocket } from "node:tls";
+import { FUSION_CIPHERS, FUSION_MAX_FRAME, FUSION_PSK_IDENTITY, FUSION_PSK_LABEL } from "./constants.js";
 
 /**
  * Fusion's control connection, as `FusionWire.swift` speaks it (docs/v2/fusion.md §4.1): TLS 1.2
  * with a pre-shared key derived from the single-use token, frames of [u32 BE length][JSON].
- * packages/host/src/fusion-wire.ts is the same code for the Windows remote's side.
+ *
+ * This file exists twice. packages/host/src/fusion/wire.ts is the source; the copy at
+ * apps/desktop/src/main/fusion/wire.ts differs only in where the constants are imported from,
+ * because the desktop's main process ships as its compiled `dist` alone and has no package to
+ * load this from. apps/desktop/test/fusion-wire.test.mjs fails when the two differ and
+ * `node apps/desktop/scripts/sync-fusion-wire.mjs` writes the copy again.
  */
-export const FUSION_PSK_IDENTITY = "linkshell-fusion-v1";
-const FUSION_PSK_LABEL = "linkshell-fusion-psk-v1";
-const FUSION_MAX_FRAME = 16 << 20;
-export const FUSION_MAX_FILE_CLIPBOARD = 50 << 20;
-export const FUSION_FILE_CLIPBOARD_CHUNK_BYTES = 512 << 10;
-export const FUSION_MAX_FILE_CLIPBOARD_FILES = 256;
-/**
- * Pre-shared-key suites, best first. Electron's BoringSSL (the desktop app on Windows) has no
- * PSK-AES-GCM, so the ones every end has lead; the ECDHE ones add forward secrecy. Checked on
- * 2026-11-15: Network.framework, OpenSSL 3.5 and Electron 44 each negotiate every pair here.
- */
-export const FUSION_CIPHER = "ECDHE-PSK-CHACHA20-POLY1305:ECDHE-PSK-AES128-CBC-SHA:PSK-AES128-GCM-SHA256:PSK-AES128-CBC-SHA";
+const FUSION_CIPHER = FUSION_CIPHERS.join(":");
 
+/** Any JSON object: the connection carries frames, and what they mean is checked by who reads them. */
 export type FusionMessage = Record<string, unknown> & { t?: string };
 
 export function fusionPsk(token: string): Buffer {
@@ -128,4 +124,33 @@ export function connectFusion(host: string, port: number, token: string, options
   timer.unref?.();
   socket.once("secureConnect", () => { secured = true; clearTimeout(timer); });
   return connection;
+}
+
+/**
+ * The remote side: a listener keyed to one token. A TLS-PSK listener's key is fixed once it
+ * starts, so every `fusion.start` gets a new one; connections already accepted keep running.
+ */
+export function listenFusion(token: string, port: number, onConnection: (connection: FusionConnection) => void): Promise<{ server: Server; port: number }> {
+  const psk = fusionPsk(token);
+  const server = createServer({
+    ciphers: FUSION_CIPHER,
+    minVersion: "TLSv1.2",
+    maxVersion: "TLSv1.2",
+    pskCallback: (_socket, identity) => (identity === FUSION_PSK_IDENTITY ? psk : null),
+  }, (socket) => onConnection(new FusionConnection(socket, true)));
+  server.on("tlsClientError", () => undefined);
+  return new Promise((resolve, reject) => {
+    const tryListen = (wanted: number) => {
+      server.once("error", (error: NodeJS.ErrnoException) => {
+        if (wanted !== 0 && error.code === "EADDRINUSE") tryListen(0);
+        else reject(error);
+      });
+      server.listen(wanted, () => {
+        server.removeAllListeners("error");
+        server.on("error", () => undefined);
+        resolve({ server, port: (server.address() as { port: number }).port });
+      });
+    };
+    tryListen(port);
+  });
 }

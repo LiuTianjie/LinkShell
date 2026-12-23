@@ -1,22 +1,54 @@
 import assert from "node:assert/strict";
-import { createServer } from "node:tls";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fusionIconFile } from "../dist/main/fusion/naming.js";
-import { FUSION_CIPHER, FUSION_PSK_IDENTITY, FusionConnection, FusionFramer, connectFusion, fusionFrame, fusionPsk } from "../dist/main/fusion/wire.js";
+import { FusionFramer, connectFusion, fusionFrame, fusionPsk, listenFusion } from "../dist/main/fusion/wire.js";
+import { fusionCopies, read } from "../scripts/sync-fusion-wire.mjs";
 
 // The Swift side (FusionWire.swift) was checked against this client on a real Mac: the TLS-PSK
 // handshake completes and a v1 hello gets `bye proto` (scratch interop run, 2026-11-15).
 
-function server(token, onConnection) {
-  const psk = fusionPsk(token);
-  const tls = createServer({
-    ciphers: FUSION_CIPHER,
-    minVersion: "TLSv1.2",
-    maxVersion: "TLSv1.2",
-    pskCallback: (_socket, identity) => (identity === FUSION_PSK_IDENTITY ? psk : null),
-  }, (socket) => onConnection(new FusionConnection(socket, true)));
-  return new Promise((resolve) => tls.listen(0, "127.0.0.1", () => resolve(tls)));
+// The messages the schema, the host and the Swift tests are held to as well.
+const fixtures = JSON.parse(readFileSync(new URL("../../../packages/wire/test/fixtures/fusion/messages.json", import.meta.url), "utf8"));
+
+async function server(token, onConnection) {
+  return (await listenFusion(token, 0, onConnection)).server;
 }
+
+test("the copies of the control connection are what their sources say", () => {
+  // The main process cannot import the packages (see scripts/sync-fusion-wire.mjs), so this is
+  // what keeps one definition: a copy that drifted fails here.
+  for (const entry of fusionCopies) {
+    assert.equal(read(entry.copy), entry.render(read(entry.source)), `${entry.copy} differs from ${entry.source}: run node apps/desktop/scripts/sync-fusion-wire.mjs`);
+  }
+});
+
+test("every shared fixture message survives the framing, however the bytes are cut", () => {
+  const bytes = Buffer.concat(fixtures.map((message) => fusionFrame(message)));
+  for (const step of [1, 7, 4096, bytes.length]) {
+    const framer = new FusionFramer();
+    const seen = [];
+    for (let i = 0; i < bytes.length; i += step) assert.equal(framer.push(bytes.subarray(i, i + step), (m) => seen.push(m)), undefined);
+    assert.deepEqual(seen, fixtures);
+  }
+});
+
+test("every shared fixture message crosses the TLS-PSK connection both ways", async () => {
+  const heard = [];
+  const tls = await server("tok-fixtures", (remote) => {
+    remote.onMessage = (message) => { heard.push(message); remote.send(message); };
+  });
+  const echoed = await new Promise((resolve, reject) => {
+    const back = [];
+    const local = connectFusion("127.0.0.1", tls.address().port, "tok-fixtures");
+    local.onReady = () => { for (const message of fixtures) local.send(message); };
+    local.onMessage = (message) => { if (back.push(message) === fixtures.length) { local.close(); resolve(back); } };
+    local.onClose = (reason) => reason !== "closed" && reject(new Error(reason));
+  });
+  assert.deepEqual(heard, fixtures);
+  assert.deepEqual(echoed, fixtures);
+  tls.close();
+});
 
 test("frames both ways over TLS-PSK with the same token", async () => {
   const tls = await server("tok-1", (remote) => {

@@ -7,7 +7,7 @@ import {
   type Locale,
 } from "@linkshell/client-core";
 import type { SessionSummary } from "@linkshell/wire";
-import { isElectronDesktop, postDesktopMessage } from "../bridge/desktop-bridge";
+import { isElectronDesktop, postDesktopMessage, type DesktopMessage } from "../bridge/desktop-bridge";
 import { computerName, computerNames, type Computer, type Connection } from "./connections";
 import { engine } from "./engine";
 import { getDesktopLocale } from "./i18n";
@@ -78,7 +78,7 @@ interface BrowserAttentionEnv {
 }
 
 interface AttentionDeps {
-  post?: (message: Record<string, unknown>) => boolean;
+  post?: (message: DesktopMessage) => boolean;
   /** Single-connection subscription override (kept for test harnesses). */
   subscribeConnection?: (listener: (connection: Connection | undefined) => void) => () => void;
   /** Multi-computer subscription reporting all online/active connections. */

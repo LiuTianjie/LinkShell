@@ -164,7 +164,6 @@ test("main.ts wires privileged linkshell-app scheme, hostMode quit actions, and 
   assert.match(mainSource, /management\.quitHost\(stopAll\)/);
   assert.match(mainSource, /quitAll:\s*requestQuitAll/);
   assert.match(mainSource, /"set-host-mode":\s*60_000/);
-  assert.match(mainSource, /case "wsTicket":/);
   assert.match(mainSource, /recordRendererCrash\(runtime\.home,\s*details/);
   assert.match(mainSource, /recordChildProcessCrash\(runtime\.home,\s*details/);
   assert.match(mainSource, /server\.policy\.sidecarOrigin\.port/);

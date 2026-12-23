@@ -6,6 +6,7 @@ import { extname, join, sep } from "node:path";
 import { DesktopError, desktopError, failureBody } from "./errors.js";
 import { WORKSPACE_APP_ORIGIN, WORKSPACE_HOST, WORKSPACE_SCHEME, WorkspacePolicy } from "./policy.js";
 import type { Runtime } from "./runtime.js";
+import type { DesktopWsTicket } from "./ipc-contract.js";
 
 const STATIC_MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -40,12 +41,6 @@ interface SidecarEndpoint {
   origin: string;
   previewOrigin: string;
   token: string;
-}
-
-interface DesktopWsTicket {
-  ticket: string;
-  expiresAt: number;
-  wsUrl: string;
 }
 
 /** Signals that the warm sidecar isn't available or lacks the requested route (allowing CLI fallback). */

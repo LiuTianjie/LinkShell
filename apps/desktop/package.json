@@ -7,7 +7,7 @@
   "main": "dist/main/main.js",
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/build-native.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.contract.json",
     "test": "tsc -p tsconfig.json && node --test \"test/*.test.mjs\"",
     "start": "node scripts/dev.mjs",
     "package": "node scripts/package.mjs"

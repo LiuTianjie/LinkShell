@@ -1,6 +1,6 @@
 # 融合模式：架构与协议（v2）
 
-> Fusion v2 于 2026-11-15 开始实施。消息以 `packages/wire/src/fusion.ts` 的 schema 与 `packages/wire/test/fixtures/fusion/` 的样例为准。使用当前桌面版时，两端会协商平台和功能。
+> Fusion v2 于 2026-11-15 开始实施。消息以 `packages/wire/src/fusion.ts` 的 schema 与 `packages/wire/test/fixtures/fusion/` 的样例为准；协议常量（版本、端口、PSK 名、密码套件、各项上限）只在 `packages/wire/src/fusion-constants.ts` 定义。Node 版控制连接（TLS-PSK 与分帧）的源文件是 `packages/host/src/fusion/wire.ts`；桌面主进程只随编译产物发布、加载不了 workspace 包，所以 `apps/desktop/src/main/fusion/` 下的 `wire.ts` 与 `constants.ts` 是由 `apps/desktop/scripts/sync-fusion-wire.mjs` 写出的副本，副本与源文件不一致时桌面端测试失败。Host 与桌面端的测试都用上面的样例验证编解码。使用当前桌面版时，两端会协商平台和功能。
 
 ## 1. 目标
 
@@ -257,7 +257,7 @@ Host 用 `fusion.ts` 的 `fusionPlatform()` 识别远端平台，`fusion.start` 
 
 ### 8.1 Windows 本地端（Electron，显示 Mac 或 Windows 的应用）
 
-- **主进程**（`apps/desktop/src/main/fusion/`）：`wire.ts` 是 Node 版控制连接（与 `FusionWire` 同一套 TLS-PSK 与分帧）；`hub-driver.ts` 定义 `FusionHubDriver`（启动、状态、启动/退出应用、停止），`MacHub` 是现在的 `--fusion-local` 进程，`ElectronHub` 在主进程里实现同样的协议状态机：握手、目录、窗口记录、`bye`、断线保持与 `resume`。
+- **主进程**（`apps/desktop/src/main/fusion/`）：`wire.ts` 是 Node 版控制连接（与 `FusionWire` 同一套 TLS-PSK 与分帧；它和 `constants.ts` 是副本，改动请改源文件后运行 `sync-fusion-wire.mjs`）；`hub-driver.ts` 定义 `FusionHubDriver`（启动、状态、启动/退出应用、停止），`MacHub` 是现在的 `--fusion-local` 进程，`ElectronHub` 在主进程里实现同样的协议状态机：握手、目录、窗口记录、`bye`、断线保持与 `resume`。
 - **窗口**：每个远端窗口一个无边框 `BrowserWindow`。位置由本地决定（拖动、缩放后发 `place`，带递增的 `seq`），尺寸在远端确认（`ack`）后采纳远端的实际大小。Windows 上用 `setAppDetails` 给每个远端应用一个 AppUserModelID（`LinkShell.Fusion.<slug>.<hash>`）、图标（PNG 内嵌的 ICO）与重新启动命令，于是每个应用在任务栏、Alt-Tab 里独立；用过的应用在开始菜单 `LinkShell\<电脑>\` 下生成快捷方式（`shell.writeShortcutLink`），Windows 搜索能找到。
 - **画面**：每台远端一个隐藏的渲染窗口加载 `fusion.html`（desktop-ui 的第二个入口），持有那条 RTCPeerConnection；远端窗口的 `BrowserWindow` 由它 `window.open` 打开，与它同一进程，可以直接把轨道放进子窗口的 `<video>`。裁剪元数据用 encoded insertable streams 从 H.264 SEI 读出，按 RTP 时间戳与 `requestVideoFrameCallback` 对上，每一帧调整 `<video>` 的位置与缩放。
 - **输入**：子窗口里的鼠标、键盘带上流键 `stream` 发到 `input` / `pointer` 通道（§5.1）。远端是 Mac 时 Ctrl 映射为 ⌘。

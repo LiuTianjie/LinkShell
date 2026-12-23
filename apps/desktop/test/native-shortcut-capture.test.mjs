@@ -15,12 +15,10 @@ test("native bridge wraps setSystemShortcutCapture safely and main resets on exi
   assert.match(nativeSrc, /setSystemShortcutCapture\?\(enabled:\s*boolean\):\s*boolean/);
   assert.match(nativeSrc, /setSystemShortcutCapture:\s*\(enabled\)\s*=>\s*Boolean\(raw\.setSystemShortcutCapture\?\.\(enabled\)\)/);
 
-  // Main handles mDNS + shortcut capture + audioMuted forwarding + resets shortcut capture safely.
-  assert.match(mainSrc, /case "setSystemShortcutCapture":/);
-  assert.match(mainSrc, /case "startLanDiscovery":/);
+  // Main forwards audioMuted and resets shortcut capture safely. That it handles the mDNS and
+  // shortcut-capture methods at all is the compiler's to hold: `DesktopInvokeHandlers` in main.ts
+  // must have a handler for every method of the contract.
   assert.match(mainSrc, /params\.refreshOnly\s*!==\s*true[\s\S]*?lanDiscoveryLeases\s*\+=\s*1/);
-  assert.match(mainSrc, /case "stopLanDiscovery":/);
-  assert.match(mainSrc, /case "getLanHosts":/);
   assert.match(mainSrc, /adjusted\.audioMuted\s*=\s*Boolean\(message\.audioMuted\)/);
   assert.match(mainSrc, /window\.on\("blur"[\s\S]*?resetSystemShortcutCapture\(\)/);
   assert.match(mainSrc, /window\.on\("closed"[\s\S]*?resetSystemShortcutCapture\(\)/);

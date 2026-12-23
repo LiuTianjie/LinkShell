@@ -1,27 +1,12 @@
 import { z } from "zod";
+import { FUSION_FILE_CLIPBOARD_CHUNK_BYTES, FUSION_MAX_FILE_CLIPBOARD, FUSION_MAX_FILE_CLIPBOARD_FILES } from "./fusion-constants.js";
 
 /**
  * Fusion's control protocol between the computer that shows remote windows (local) and the one
  * whose apps they are (remote). The spec is docs/v2/fusion.md; the Swift side has no schema
  * library, so both suites check the same fixtures in packages/wire/test/fixtures/fusion/.
  */
-export const FUSION_PROTO = 2;
-export const FUSION_PORT = 47391;
-/** Not secret: names the pre-shared key so both ends agree on which one is in use. */
-export const FUSION_PSK_IDENTITY = "linkshell-fusion-v1";
-/** Domain separation: the token is also the `hello` credential, never the raw key. */
-export const FUSION_PSK_LABEL = "linkshell-fusion-psk-v1";
-export const FUSION_MAX_FRAME = 16 << 20;
-/** TLS 1.2 pre-shared-key suites, best first (docs/v2/fusion.md §4.1); OpenSSL names. */
-export const FUSION_CIPHERS = ["ECDHE-PSK-CHACHA20-POLY1305", "ECDHE-PSK-AES128-CBC-SHA", "PSK-AES128-GCM-SHA256", "PSK-AES128-CBC-SHA"];
-/** Raw clipboard bytes; base64 grows them by 4/3 and the frame must still fit. */
-export const FUSION_MAX_CLIPBOARD = 8 << 20;
-/** Total raw bytes allowed across one chunked file-clipboard transfer (50 MiB). */
-export const FUSION_MAX_FILE_CLIPBOARD = 50 << 20;
-/** Raw bytes per `clip.file.chunk` payload (512 KiB; base64 stays well under `FUSION_MAX_FRAME`). */
-export const FUSION_FILE_CLIPBOARD_CHUNK_BYTES = 512 << 10;
-/** How long the remote keeps an unexpectedly dropped session for `resume`. */
-export const FUSION_RESUME_GRACE_MS = 30_000;
+export * from "./fusion-constants.js";
 
 export const fusionPlatformSchema = z.enum(["macos", "windows"]);
 export type FusionPlatform = z.infer<typeof fusionPlatformSchema>;
@@ -192,7 +177,7 @@ export const fusionMessageSchema = z.discriminatedUnion("t", [
   z.object({
     t: z.literal("clip.file.start"),
     transferId: z.string().min(1).max(128),
-    files: z.array(clipFileEntrySchema).min(1).max(256),
+    files: z.array(clipFileEntrySchema).min(1).max(FUSION_MAX_FILE_CLIPBOARD_FILES),
     totalBytes: z.number().int().min(0).max(FUSION_MAX_FILE_CLIPBOARD),
   }),
   z.object({

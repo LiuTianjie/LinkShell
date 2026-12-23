@@ -1,0 +1,15 @@
+{
+  // The contract with the page is a declaration file, which `skipLibCheck` (on in both packages)
+  // would skip. This checks it by itself, so a mistake in it is an error and not a silent `any`.
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": false,
+    "types": []
+  },
+  "files": ["../desktop-ui/src/bridge/ipc-contract.d.ts"]
+}

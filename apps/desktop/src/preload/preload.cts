@@ -1,19 +1,10 @@
 import { contextBridge, ipcRenderer } from "electron";
+import type { DesktopBoot, DesktopInvokeReply, DesktopWsTicket } from "../../../desktop-ui/src/bridge/ipc-contract.js";
 
 // The page runs in its own isolated world (contextIsolation + sandbox).
 // Request/response RPC uses native Electron `ipcRenderer.invoke("linkshell:invoke")`;
 // one-way UI notifications and main->renderer events remain cleanly separated.
-const boot = ipcRenderer.sendSync("linkshell:boot") as
-  | {
-      appearance: string;
-      visible: boolean;
-      platform: string;
-      opaqueWindow?: boolean;
-      zoom?: number;
-      nativeViewer?: "metal" | "dxgi";
-      displayFps?: number;
-    }
-  | undefined;
+const boot = ipcRenderer.sendSync("linkshell:boot") as DesktopBoot | undefined;
 
 let appearance = boot?.appearance;
 let visible = boot?.visible !== false;
@@ -25,12 +16,8 @@ const initialOpaqueWindow = boot?.opaqueWindow === true;
 type Flush = () => Promise<{ saved: boolean; pending: number }>;
 let flush: Flush | undefined;
 
-type InvokeReply<T> =
-  | { ok: true; result: T }
-  | { ok: false; error: string; code?: string; params?: Record<string, string | number> };
-
 async function invokeMain<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-  const reply = (await ipcRenderer.invoke("linkshell:invoke", { method, params })) as InvokeReply<T> | undefined;
+  const reply = (await ipcRenderer.invoke("linkshell:invoke", { method, params })) as DesktopInvokeReply<T> | undefined;
   if (!reply || !reply.ok) throw new Error(reply?.error || "操作失败，请重试");
   return reply.result;
 }
@@ -44,8 +31,8 @@ contextBridge.exposeInMainWorld("linkshellDesktop", {
    * The same call answering with the reply itself: a failure's `code` and `params` survive, which
    * a rejected Error crossing the context bridge would lose (only its message is copied).
    */
-  async invokeReply<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<InvokeReply<T>> {
-    const reply = (await ipcRenderer.invoke("linkshell:invoke", { method, params })) as InvokeReply<T> | undefined;
+  async invokeReply<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<DesktopInvokeReply<T>> {
+    const reply = (await ipcRenderer.invoke("linkshell:invoke", { method, params })) as DesktopInvokeReply<T> | undefined;
     return reply ?? { ok: false, error: "操作失败，请重试", code: "failed" };
   },
   postMessage(message: unknown) {
@@ -83,8 +70,8 @@ contextBridge.exposeInMainWorld("linkshellDesktop", {
   getLanHosts(): Promise<unknown[]> {
     return invokeMain<unknown[]>("getLanHosts", {}).catch(() => []);
   },
-  getHostWsTicket(): Promise<{ ticket: string; expiresAt: number; wsUrl: string }> {
-    return invokeMain<{ ticket: string; expiresAt: number; wsUrl: string }>("wsTicket", {});
+  getHostWsTicket(): Promise<DesktopWsTicket> {
+    return invokeMain<DesktopWsTicket>("wsTicket", {});
   },
 });
 

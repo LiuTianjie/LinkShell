@@ -1,3 +1,5 @@
+import type { DesktopErrorParams } from "./ipc-contract.js";
+
 /**
  * Errors the main process words itself. The Chinese `message` stays what it always was, so an
  * older page (or a log) still reads it; the `code` lets the page word it in the reader's
@@ -5,8 +7,8 @@
  * shell itself go through `locale.ts` (`error.<code>`). Text from the bundled CLI or the Host
  * carries no code and passes through as it is.
  *
- * Codes are part of the contract with the page: add new ones, never rename one. The page's test
- * reads this list to check that every code is worded in zh, en and ja.
+ * Codes are part of the contract with the page: add new ones, never rename one. This list is the
+ * only one: the page's test imports it to check that every code is worded in zh, en and ja.
  */
 export const DESKTOP_ERROR_CODES = [
   "unsupported",
@@ -99,7 +101,6 @@ export const DESKTOP_ERROR_CODES = [
 ] as const;
 
 export type DesktopErrorCode = (typeof DESKTOP_ERROR_CODES)[number];
-export type DesktopErrorParams = Record<string, string | number>;
 
 export class DesktopError extends Error {
   readonly code: DesktopErrorCode;

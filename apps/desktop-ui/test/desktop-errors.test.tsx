@@ -2,6 +2,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+// The main process's own list: it has no dependencies, so the page's test can take the value itself.
+import { DESKTOP_ERROR_CODES } from "../../desktop/src/main/errors";
 import {
   DESKTOP_BRIDGE_ERROR_CODES,
   DesktopError,
@@ -19,13 +21,6 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const MAIN_DIR = resolve(here, "../../desktop/src/main");
-
-/** The codes the main process may send, read from its own list so the two packages cannot drift. */
-function mainErrorCodes(): string[] {
-  const source = readFileSync(resolve(MAIN_DIR, "errors.ts"), "utf8");
-  const list = /DESKTOP_ERROR_CODES = \[([\s\S]*?)\] as const/.exec(source)?.[1] ?? "";
-  return [...list.matchAll(/"(\w+)"/g)].map((match) => match[1]!);
-}
 
 /** Every `desktopError("code", "text"` / `` `text` `` the main process throws, with `${…}` as `{}`. */
 function mainCallSites(): Array<{ code: string; text: string }> {
@@ -56,7 +51,7 @@ describe("desktop shell error codes", () => {
   });
 
   it("words every main-process and bridge code in zh, en and ja", () => {
-    const codes = [...new Set([...mainErrorCodes(), ...DESKTOP_BRIDGE_ERROR_CODES])];
+    const codes = [...new Set<string>([...DESKTOP_ERROR_CODES, ...DESKTOP_BRIDGE_ERROR_CODES])];
     expect(codes.length).toBeGreaterThan(80);
     for (const code of codes) {
       const key = `desktop.error.${code}`;

@@ -4,6 +4,7 @@ import { net } from "electron";
 import type { MainKey, MainLocale } from "./locale.js";
 import { localizeMainError, localizeUpdaterMessage } from "./locale.js";
 import { desktopError } from "./errors.js";
+import type { DesktopUpdateState } from "./ipc-contract.js";
 import { macUpdatePreparation } from "./mac-update-preparation.js";
 import type { NativeModule } from "./native.js";
 import type { Runtime } from "./runtime.js";
@@ -19,14 +20,6 @@ import {
   type WindowsRelease,
 } from "./windows-update.js";
 
-export interface UpdateState {
-  checking: boolean;
-  installing: boolean;
-  available: boolean;
-  message: string;
-  version?: string;
-  checkedAt?: number;
-}
 
 export interface UpdaterDeps {
   mac: boolean;
@@ -55,11 +48,11 @@ export interface UpdaterDeps {
  */
 export class UpdaterController {
   relaunching = false;
-  private windowsUpdate: UpdateState = { checking: false, installing: false, available: false, message: "" };
+  private windowsUpdate: DesktopUpdateState = { checking: false, installing: false, available: false, message: "" };
   private windowsInstaller?: WindowsRelease;
   private windowsDownloaded?: DownloadedInstaller;
   private windowsInstallerChild?: ChildProcess;
-  private macUpdate: UpdateState = { checking: false, installing: false, available: false, message: "" };
+  private macUpdate: DesktopUpdateState = { checking: false, installing: false, available: false, message: "" };
   private lastUpdateCheck = 0;
   private cleanTimer?: ReturnType<typeof setTimeout>;
   private initialCheckTimer?: ReturnType<typeof setTimeout>;
@@ -142,7 +135,7 @@ export class UpdaterController {
     this.deps.getNative()?.updaterChannel(channel);
   }
 
-  status(): UpdateState | undefined {
+  status(): DesktopUpdateState | undefined {
     const { windows, mac, runtime, t } = this.deps;
     if (windows && runtime.standalone) return this.windowsUpdate;
     if (mac && runtime.standalone && (this.macUpdate.checking || this.macUpdate.installing || this.macUpdate.available || this.macUpdate.checkedAt)) {
@@ -264,7 +257,7 @@ export class UpdaterController {
     this.check();
   }
 
-  install(): unknown {
+  install(): { started?: boolean } {
     if (this.deps.windows) return this.downloadWindows();
     this.deps.getNative()?.updaterInstall();
     return {};

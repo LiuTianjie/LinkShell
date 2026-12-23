@@ -7,6 +7,16 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { CommandQueue, type PageCommand } from "./command-queue.js";
 import { DesktopError, desktopError, failureReply, type DesktopFailureReply } from "./errors.js";
+import type {
+  DesktopBoot,
+  DesktopInvokeHandlers,
+  DesktopInvokeMethod,
+  DesktopInvokeReply,
+  DesktopMessageAction,
+  MacVirtualMicStatus,
+  WindowsElevatedServiceStatus,
+  WindowsVirtualDisplayStatus,
+} from "./ipc-contract.js";
 import { recordChildProcessCrash, recordRendererCrash } from "./crash-log.js";
 import { installEditingContextMenu } from "./editing-context-menu.js";
 import { FusionController } from "./fusion-controller.js";
@@ -904,7 +914,7 @@ ipcMain.on("linkshell:boot", (event) => {
         opaqueWindow: settings.opaqueWindow(),
         ...(nativeViewer ? { nativeViewer } : {}),
         ...(displayFps !== undefined ? { displayFps } : {}),
-      }
+      } satisfies DesktopBoot
     : undefined;
 });
 
@@ -912,7 +922,7 @@ ipcMain.on("linkshell:fusion-hub", (event, body: unknown) => {
   if (body && typeof body === "object") fusion.fromHubPage(event.sender, body as Record<string, unknown>);
 });
 
-ipcMain.handle("linkshell:invoke", async (event, body: unknown) => {
+ipcMain.handle("linkshell:invoke", async (event, body: unknown): Promise<DesktopInvokeReply<unknown>> => {
   const frame = event.senderFrame;
   if (!window || window.isDestroyed() || event.sender !== window.webContents || !frame || !server.policy?.allowsBridge(frame.url, frame === event.sender.mainFrame)) {
     return failureReply(desktopError("untrusted", "来源不受信任"));
@@ -932,9 +942,10 @@ ipcMain.on("linkshell:message", (event, body: unknown) => {
   if (!window || window.isDestroyed() || event.sender !== window.webContents || !frame || !server.policy?.allowsBridge(frame.url, frame === event.sender.mainFrame)) return;
   if (!body || typeof body !== "object") return;
   const message = body as Record<string, unknown>;
-  switch (message.action) {
-    case "manage":
-    case "workspace": return;
+  // A page may post anything, so the fields stay `unknown`. The cast only holds this switch to
+  // the contract: a case it does not name, or an action it names with no case, does not compile.
+  const action = message.action as DesktopMessageAction;
+  switch (action) {
     case "renderer-ready": markPageReady(); return;
     case "appearance":
       if (WorkspacePolicy.validAppearance(message.value)) {
@@ -969,7 +980,6 @@ ipcMain.on("linkshell:message", (event, body: unknown) => {
       if (count !== undefined) { try { app.setBadgeCount(count); } catch { /* Unsupported here. */ } }
       return;
     }
-    case "contentFocus": return;
     case "screen": {
       if ((!MAC && !WINDOWS) || typeof message.id !== "string" || !window || window.isDestroyed()) return;
       const screenId = message.id;
@@ -1091,6 +1101,7 @@ ipcMain.on("linkshell:message", (event, body: unknown) => {
       return;
     case "fusionTunnel": fusion.handleTunnelMessage(message); return;
     case "invoke": return void legacyInvoke(event.sender, message);
+    default: return void (action satisfies never);
   }
 });
 
@@ -1106,183 +1117,190 @@ async function legacyInvoke(sender: WebContents, message: Record<string, unknown
   if (!sender.isDestroyed()) send("linkshell-desktop-reply", { id, result, ...(failed ? { error: failed.error, code: failed.code, params: failed.params } : {}) });
 }
 
+// One handler per method of the contract (apps/desktop-ui/src/bridge/ipc-contract.d.ts): a method
+// added there without a handler here, or a handler answering with another shape, does not compile.
+// Parameters come from the page, so they stay `unknown` and each handler checks what it reads.
+const invokeHandlers: DesktopInvokeHandlers = {
+  async snapshot() {
+    const snap = await withSidecarFallback(() => server.request("GET", "/desktop/snapshot", undefined, 10_000), () => management.snapshot());
+    syncHostModeFromSnapshot(snap);
+    return snap;
+  },
+  wsTicket: () => server.wsTicket(),
+  startup: () => runManagementAction("startup"),
+  action: (params) => runManagementAction(String(params.name ?? ""), params.input),
+  login: async () => cameBack(await withSidecarFallback(
+    async () => { await server.login({ method: "web" }, 350_000); return (await server.snapshot({ fresh: true })) ?? management.snapshot(); },
+    () => management.signIn(),
+  )),
+  loginPassword: (params) => withSidecarFallback(
+    async () => {
+      await server.login({ method: "password", email: params.email, password: params.password }, 60_000);
+      return (await server.snapshot({ fresh: true })) ?? management.snapshot();
+    },
+    () => management.signInWithPassword(params.email, params.password),
+  ),
+  async loginOAuth(params) {
+    const provider = params.provider;
+    return cameBack(await withSidecarFallback(
+      async () => {
+        if (provider !== "github" && provider !== "google") throw desktopError("unsupportedSignIn", "不支持的登录方式");
+        await server.login({ method: provider }, 350_000);
+        return (await server.snapshot({ fresh: true })) ?? management.snapshot();
+      },
+      () => management.signInWithProvider(provider, (url) => send("linkshell-desktop-login", { provider, url })),
+    ));
+  },
+  async cancelLogin() {
+    management.cancelSignIn();
+    await server.cancelLogin().catch(() => undefined);
+    return {};
+  },
+  usage(params) {
+    const days = Number(params.days);
+    const agent = String(params.agent ?? "all");
+    return withSidecarFallback(
+      () => server.action("usage", { days, agent }, 125_000),
+      () => management.usage(days, agent),
+    );
+  },
+  log: () => withSidecarFallback(
+    () => server.log(),
+    async () => ({ text: await management.log(runtime.home), path: join(runtime.home, "host.log") }),
+  ),
+  revealLog() {
+    shell.showItemInFolder(join(runtime.home, "host.log"));
+    return {};
+  },
+  async upgrade() {
+    if (runtime.standalone) return updater.install();
+    await management.exec(["upgrade"], 240_000).catch(() => { throw desktopError("upgradeFailed", "更新未完成，请在终端运行 linkshell upgrade 查看详情。"); });
+    return { message: "更新完成。重新打开 LinkShell 可加载新版界面。", code: "upgraded" };
+  },
+  about: async () => ({
+    version: app.getVersion(), electron: process.versions.electron, standalone: runtime.standalone,
+    bundle: runtime.bundle ?? runtime.folder, home: runtime.home, info: await management.standaloneInfo(),
+  }),
+  async permissions() {
+    if (!WINDOWS) {
+      const base = nativeModule?.permissions() ?? { recording: false, control: false, unavailable: true };
+      const virtualMic = MAC ? await queryMacVirtualMic() : undefined;
+      return virtualMic ? { ...base, virtualMic } : base;
+    }
+    const sharing = !existsSync(screenDisabled());
+    const elevatedService = await queryWindowsElevatedService();
+    const virtualDisplay = await queryWindowsVirtualDisplay();
+    return { recording: sharing, control: sharing, notNeeded: true, sharing, elevatedService, virtualDisplay };
+  },
+  setScreenSharing(params) {
+    if (!WINDOWS) throw desktopError("unsupported", "不支持的操作");
+    if (params.enabled === true) rmSync(screenDisabled(), { force: true });
+    else { mkdirSync(runtime.home, { recursive: true }); writeFileSync(screenDisabled(), "disabled\n"); }
+    return { sharing: params.enabled === true };
+  },
+  async setElevatedScreenService(params) {
+    if (!WINDOWS) throw desktopError("unsupported", "不支持的操作");
+    const elevatedService = await setWindowsElevatedService(params.enabled === true);
+    return { elevatedService };
+  },
+  async setVirtualDisplay(params) {
+    if (!WINDOWS) throw desktopError("unsupported", "不支持的操作");
+    const action = String(params.action ?? "");
+    if (action !== "install" && action !== "uninstall" && action !== "enable" && action !== "disable") {
+      throw desktopError("unknownVirtualDisplayAction", "未知的虚拟显示器操作");
+    }
+    const virtualDisplay = await setWindowsVirtualDisplay(action);
+    return { virtualDisplay };
+  },
+  async setVirtualMic(params) {
+    if (!MAC) throw desktopError("virtualMicUnsupported", "当前平台暂不支持虚拟麦克风驱动管理");
+    const action = String(params.action ?? "");
+    if (action !== "install" && action !== "uninstall") {
+      throw desktopError("unknownVirtualMicAction", "未知的虚拟麦克风操作");
+    }
+    const virtualMic = await setMacVirtualMic(action);
+    return { virtualMic };
+  },
+  openSetup: (params) => openSetup(params),
+  loginItem: () => nativeModule?.loginItem() ?? { enabled: windowsLoginItem() ?? app.getLoginItemSettings().openAtLogin, approval: false },
+  setLoginItem(params) {
+    const enabled = params.enabled === true;
+    if (nativeModule) { const failed = nativeModule.setLoginItem(enabled); if (failed) throw desktopError("loginItemFailed", `无法修改开机启动：${failed}`, { detail: failed }); }
+    else if (WINDOWS) app.setLoginItemSettings({ openAtLogin: enabled, path: process.execPath, args: ["--hidden"], name: "LinkShell" });
+    else app.setLoginItemSettings({ openAtLogin: enabled });
+    return nativeModule?.loginItem() ?? { enabled: windowsLoginItem() ?? enabled, approval: false };
+  },
+  openLoginItems() {
+    nativeModule?.openLoginItems();
+    return {};
+  },
+  installCommand: async () => ({ path: await installCommand() }),
+  async copyCommandPath() {
+    if (!runtime.folder) throw desktopError("notWindowsInstall", "当前不是 Windows 安装");
+    const path = join(runtime.folder, "linkshell.cmd");
+    await clipboard.writeText(path);
+    return { path };
+  },
+  copyImage: (params) => copyImageToClipboard(params),
+  settings: () => settings.snapshot(),
+  async setSetting(params) {
+    const key = String(params.key ?? "");
+    if (!["opaqueWindow", "autoCheck", "updateChannel", "keepAwake", "notifications"].includes(key)) throw desktopError("unknownSetting", "未知设置");
+    if (key === "notifications" && typeof params.value !== "boolean") throw desktopError("invalidNotificationSetting", "无效的通知设置");
+    if (key === "updateChannel" && !["stable", "beta"].includes(String(params.value))) throw desktopError("unknownUpdateChannel", "未知更新通道");
+    if (key === "updateChannel") updater.assertChannelSwitchAllowed();
+    if (key === "keepAwake") {
+      if (typeof params.value !== "boolean" && !["smart", "always", "off"].includes(String(params.value))) throw desktopError("invalidKeepAwake", "无效的保持唤醒设置");
+      settings.set(key, normalizeKeepAwakeMode(params.value));
+    } else {
+      settings.set(key, params.value);
+    }
+    if (key === "updateChannel") updater.beforeChannelSave();
+    await settings.save();
+    if (key === "opaqueWindow") updateWindowSurface(true);
+    if (key === "updateChannel") updater.afterChannelSave(String(params.value));
+    return {};
+  },
+  checkUpdates: () => updater.check(),
+  updateStatus: () => updater.status(),
+  installUpdate: () => updater.install(),
+  contextMenu: (params) => trayMenu.contextMenu(params.items, params.at),
+  openPath: (params) => openPath(params),
+  reveal(params) {
+    const path = typeof params.path === "string" ? params.path : "";
+    if (!isAbsolute(path) || !existsSync(path)) throw desktopError("pathGone", "这个位置已经不在了");
+    shell.showItemInFolder(path);
+    return {};
+  },
+  fusionStart: (params) => fusion.start(params),
+  fusionState: (params) => fusion.state(params),
+  fusionIcons: (params) => fusion.icons(params),
+  fusionLaunchApp: (params) => fusion.control(params, "launchApp"),
+  fusionQuitApp: (params) => fusion.control(params, "quitApp"),
+  fusionStop: (params) => fusion.stop(params),
+  openRemotePortExternal: (params) => openRemotePortExternal(params),
+  remotePortReply: (params) => remotePortProxies.reply(params),
+  setSystemShortcutCapture: (params) => setSystemShortcutCaptureEnabled(params.enabled === true),
+  startLanDiscovery(params) {
+    if (params.refreshOnly !== true) lanDiscoveryLeases += 1;
+    if (lanBackgroundActive || lanDiscoveryLeases > 0) {
+      mdnsBrowser.start();
+      mdnsBrowser.refresh();
+    }
+    return mdnsBrowser.getHosts();
+  },
+  async stopLanDiscovery() {
+    lanDiscoveryLeases = Math.max(0, lanDiscoveryLeases - 1);
+    await stopLanDiscoveryIfUnused();
+    return {};
+  },
+  getLanHosts: () => mdnsBrowser.getHosts(),
+};
+
 async function handle(method: string, params: Record<string, unknown>): Promise<unknown> {
-  switch (method) {
-    case "snapshot": {
-      const snap = await withSidecarFallback(() => server.request("GET", "/desktop/snapshot", undefined, 10_000), () => management.snapshot());
-      syncHostModeFromSnapshot(snap);
-      return snap;
-    }
-    case "wsTicket":
-      return server.wsTicket();
-    case "startup":
-      return runManagementAction("startup");
-    case "action":
-      return runManagementAction(String(params.name ?? ""), params.input);
-    case "login":
-      return cameBack(await withSidecarFallback(
-        async () => { await server.login({ method: "web" }, 350_000); return (await server.snapshot({ fresh: true })) ?? management.snapshot(); },
-        () => management.signIn(),
-      ));
-    case "loginPassword":
-      return withSidecarFallback(
-        async () => {
-          await server.login({ method: "password", email: params.email, password: params.password }, 60_000);
-          return (await server.snapshot({ fresh: true })) ?? management.snapshot();
-        },
-        () => management.signInWithPassword(params.email, params.password),
-      );
-    case "loginOAuth": {
-      const provider = params.provider;
-      return cameBack(await withSidecarFallback(
-        async () => {
-          if (provider !== "github" && provider !== "google") throw desktopError("unsupportedSignIn", "不支持的登录方式");
-          await server.login({ method: provider }, 350_000);
-          return (await server.snapshot({ fresh: true })) ?? management.snapshot();
-        },
-        () => management.signInWithProvider(provider, (url) => send("linkshell-desktop-login", { provider, url })),
-      ));
-    }
-    case "cancelLogin":
-      management.cancelSignIn();
-      await server.cancelLogin().catch(() => undefined);
-      return {};
-    case "usage": {
-      const days = Number(params.days);
-      const agent = String(params.agent ?? "all");
-      return withSidecarFallback(
-        () => server.action("usage", { days, agent }, 125_000),
-        () => management.usage(days, agent),
-      );
-    }
-    case "log":
-      return withSidecarFallback(
-        () => server.log(),
-        async () => ({ text: await management.log(runtime.home), path: join(runtime.home, "host.log") }),
-      );
-    case "revealLog":
-      shell.showItemInFolder(join(runtime.home, "host.log"));
-      return {};
-    case "upgrade":
-      if (runtime.standalone) return updater.install();
-      await management.exec(["upgrade"], 240_000).catch(() => { throw desktopError("upgradeFailed", "更新未完成，请在终端运行 linkshell upgrade 查看详情。"); });
-      return { message: "更新完成。重新打开 LinkShell 可加载新版界面。", code: "upgraded" };
-    case "about":
-      return {
-        version: app.getVersion(), electron: process.versions.electron, standalone: runtime.standalone,
-        bundle: runtime.bundle ?? runtime.folder, home: runtime.home, info: await management.standaloneInfo(),
-      };
-    case "permissions": {
-      if (!WINDOWS) {
-        const base = nativeModule?.permissions() ?? { recording: false, control: false, unavailable: true };
-        const virtualMic = MAC ? await queryMacVirtualMic() : undefined;
-        return virtualMic ? { ...base, virtualMic } : base;
-      }
-      const sharing = !existsSync(screenDisabled());
-      const elevatedService = await queryWindowsElevatedService();
-      const virtualDisplay = await queryWindowsVirtualDisplay();
-      return { recording: sharing, control: sharing, notNeeded: true, sharing, elevatedService, virtualDisplay };
-    }
-    case "setScreenSharing": {
-      if (!WINDOWS) throw desktopError("unsupported", "不支持的操作");
-      if (params.enabled === true) rmSync(screenDisabled(), { force: true });
-      else { mkdirSync(runtime.home, { recursive: true }); writeFileSync(screenDisabled(), "disabled\n"); }
-      return { sharing: params.enabled === true };
-    }
-    case "setElevatedScreenService": {
-      if (!WINDOWS) throw desktopError("unsupported", "不支持的操作");
-      const elevatedService = await setWindowsElevatedService(params.enabled === true);
-      return { elevatedService };
-    }
-    case "setVirtualDisplay": {
-      if (!WINDOWS) throw desktopError("unsupported", "不支持的操作");
-      const action = String(params.action ?? "");
-      if (action !== "install" && action !== "uninstall" && action !== "enable" && action !== "disable") {
-        throw desktopError("unknownVirtualDisplayAction", "未知的虚拟显示器操作");
-      }
-      const virtualDisplay = await setWindowsVirtualDisplay(action);
-      return { virtualDisplay };
-    }
-    case "setVirtualMic": {
-      if (!MAC) throw desktopError("virtualMicUnsupported", "当前平台暂不支持虚拟麦克风驱动管理");
-      const action = String(params.action ?? "");
-      if (action !== "install" && action !== "uninstall") {
-        throw desktopError("unknownVirtualMicAction", "未知的虚拟麦克风操作");
-      }
-      const virtualMic = await setMacVirtualMic(action);
-      return { virtualMic };
-    }
-    case "openSetup": return openSetup(params);
-    case "loginItem": return nativeModule?.loginItem() ?? { enabled: windowsLoginItem() ?? app.getLoginItemSettings().openAtLogin, approval: false };
-    case "setLoginItem": {
-      const enabled = params.enabled === true;
-      if (nativeModule) { const failed = nativeModule.setLoginItem(enabled); if (failed) throw desktopError("loginItemFailed", `无法修改开机启动：${failed}`, { detail: failed }); }
-      else if (WINDOWS) app.setLoginItemSettings({ openAtLogin: enabled, path: process.execPath, args: ["--hidden"], name: "LinkShell" });
-      else app.setLoginItemSettings({ openAtLogin: enabled });
-      return nativeModule?.loginItem() ?? { enabled: windowsLoginItem() ?? enabled, approval: false };
-    }
-    case "openLoginItems": nativeModule?.openLoginItems(); return {};
-    case "installCommand": return { path: await installCommand() };
-    case "copyCommandPath": {
-      if (!runtime.folder) throw desktopError("notWindowsInstall", "当前不是 Windows 安装");
-      const path = join(runtime.folder, "linkshell.cmd");
-      await clipboard.writeText(path);
-      return { path };
-    }
-    case "copyImage": return copyImageToClipboard(params);
-    case "settings": return settings.snapshot();
-    case "setSetting": {
-      const key = String(params.key ?? "");
-      if (!["opaqueWindow", "autoCheck", "updateChannel", "keepAwake", "notifications"].includes(key)) throw desktopError("unknownSetting", "未知设置");
-      if (key === "notifications" && typeof params.value !== "boolean") throw desktopError("invalidNotificationSetting", "无效的通知设置");
-      if (key === "updateChannel" && !["stable", "beta"].includes(String(params.value))) throw desktopError("unknownUpdateChannel", "未知更新通道");
-      if (key === "updateChannel") updater.assertChannelSwitchAllowed();
-      if (key === "keepAwake") {
-        if (typeof params.value !== "boolean" && !["smart", "always", "off"].includes(String(params.value))) throw desktopError("invalidKeepAwake", "无效的保持唤醒设置");
-        settings.set(key, normalizeKeepAwakeMode(params.value));
-      } else {
-        settings.set(key, params.value);
-      }
-      if (key === "updateChannel") updater.beforeChannelSave();
-      await settings.save();
-      if (key === "opaqueWindow") updateWindowSurface(true);
-      if (key === "updateChannel") updater.afterChannelSave(String(params.value));
-      return {};
-    }
-    case "checkUpdates": return updater.check();
-    case "updateStatus": return updater.status();
-    case "installUpdate": return updater.install();
-    case "contextMenu": return trayMenu.contextMenu(params.items, params.at);
-    case "openPath": return openPath(params);
-    case "reveal": {
-      const path = typeof params.path === "string" ? params.path : "";
-      if (!isAbsolute(path) || !existsSync(path)) throw desktopError("pathGone", "这个位置已经不在了");
-      shell.showItemInFolder(path);
-      return {};
-    }
-    case "fusionStart": return fusion.start(params);
-    case "fusionState": return fusion.state(params);
-    case "fusionIcons": return fusion.icons(params);
-    case "fusionLaunchApp": return fusion.control(params, "launchApp");
-    case "fusionQuitApp": return fusion.control(params, "quitApp");
-    case "fusionStop": return fusion.stop(params);
-    case "openRemotePortExternal": return openRemotePortExternal(params);
-    case "remotePortReply": return remotePortProxies.reply(params);
-    case "setSystemShortcutCapture": return setSystemShortcutCaptureEnabled(params.enabled === true);
-    case "startLanDiscovery":
-      if (params.refreshOnly !== true) lanDiscoveryLeases += 1;
-      if (lanBackgroundActive || lanDiscoveryLeases > 0) {
-        mdnsBrowser.start();
-        mdnsBrowser.refresh();
-      }
-      return mdnsBrowser.getHosts();
-    case "stopLanDiscovery":
-      lanDiscoveryLeases = Math.max(0, lanDiscoveryLeases - 1);
-      await stopLanDiscoveryIfUnused();
-      return {};
-    case "getLanHosts": return mdnsBrowser.getHosts();
-    default: throw desktopError("unsupported", "不支持的操作");
-  }
+  // `hasOwn`: a name every object answers to ("toString") is still not a method of the contract.
+  if (!Object.hasOwn(invokeHandlers, method)) throw desktopError("unsupported", "不支持的操作");
+  return invokeHandlers[method as DesktopInvokeMethod](params);
 }
 
 // ── Saving & clean shutdown ──────────────────────────────────────────────────────────────
@@ -1460,27 +1478,6 @@ async function openRemotePortExternal(params: Record<string, unknown>): Promise<
 function screenDisabled() { return join(runtime.home, "windows-screen-disabled"); }
 
 const execFileAsync = promisify(execFile);
-
-interface WindowsElevatedServiceStatus {
-  installed: boolean;
-  running: boolean;
-  authorized: boolean;
-  outdated: boolean;
-}
-
-interface WindowsVirtualDisplayStatus {
-  installed: boolean;
-  enabled: boolean;
-  active: boolean;
-  virtualMonitors: number;
-  driverBundled: boolean;
-}
-
-interface MacVirtualMicStatus {
-  installed: boolean;
-  bundled: boolean;
-  deviceName: string;
-}
 
 async function queryMacVirtualMic(): Promise<MacVirtualMicStatus | undefined> {
   if (!MAC || !runtime.helper || !existsSync(runtime.helper)) return undefined;

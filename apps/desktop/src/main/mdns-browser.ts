@@ -1,5 +1,6 @@
 import { createSocket, type RemoteInfo } from "node:dgram";
 import { networkInterfaces } from "node:os";
+import type { LanHostEntry } from "./ipc-contract.js";
 
 export const MDNS_MULTICAST_ADDR = "224.0.0.251";
 export const MDNS_PORT = 5353;
@@ -72,21 +73,6 @@ interface LinkshellTxtMetadata {
   hostPort?: number;
   name?: string;
   raw: Record<string, string>;
-}
-
-interface LanHostEntry {
-  instanceName: string;
-  machineId: string;
-  fingerprint: string;
-  name?: string;
-  protocolVersion?: number;
-  host?: string;
-  addresses: string[];
-  port: number;
-  hostPort?: number;
-  srvPort?: number;
-  lastSeen: number;
-  ttl: number;
 }
 
 interface MdnsLanBrowserOptions {

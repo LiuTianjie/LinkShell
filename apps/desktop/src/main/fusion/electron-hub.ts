@@ -4,6 +4,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { BrowserWindow, ClipboardItem, Menu, clipboard, nativeImage, screen, shell, type MenuItemConstructorOptions, type WebContents } from "electron";
+import { FUSION_PROTO, FUSION_RESUME_GRACE_MS } from "./constants.js";
 import { connectFusion, type FusionConnection, type FusionMessage } from "./wire.js";
 import {
   FusionClipboard,
@@ -27,8 +28,6 @@ export { fusionIconFile };
  * renderer (`fusion.html`) owns the one peer connection and draws each remote window into a
  * frameless window it opened itself (so the video track can go straight into its DOM).
  */
-const FUSION_PROTO = 2;
-const RESUME_GRACE_MS = 30_000;
 const LOCAL_FEATURES = ["keys", "clipboard", "file-clipboard"];
 /** What a taskbar and the app grid need; a Mac's Dock icon (1024) is thirty times the bytes. */
 const ICON_PIXELS = 256;
@@ -411,7 +410,7 @@ export class FusionElectronHub {
           this.suspended = false;
           this.sessionID = undefined;
           this.end(reason, describe(reason));
-        }, RESUME_GRACE_MS + 5_000);
+        }, FUSION_RESUME_GRACE_MS + 5_000);
         this.suspendTimer.unref?.();
       }
       this.options.log(`[fusion] connection lost (${reason}): keeping windows for a resume`);

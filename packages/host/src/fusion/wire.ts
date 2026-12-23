@@ -1,30 +1,28 @@
 import { createHmac } from "node:crypto";
 import { connect, createServer, type Server, type TLSSocket } from "node:tls";
+import { FUSION_CIPHERS, FUSION_MAX_FRAME, FUSION_PSK_IDENTITY, FUSION_PSK_LABEL } from "@linkshell/wire";
 
 /**
  * Fusion's control connection, as `FusionWire.swift` speaks it (docs/v2/fusion.md §4.1): TLS 1.2
  * with a pre-shared key derived from the single-use token, frames of [u32 BE length][JSON].
- * apps/desktop/src/main/fusion/wire.ts is the same code for the desktop's local side (the
- * desktop's main process has no runtime dependencies to share it through).
+ *
+ * This file exists twice. packages/host/src/fusion/wire.ts is the source; the copy at
+ * apps/desktop/src/main/fusion/wire.ts differs only in where the constants are imported from,
+ * because the desktop's main process ships as its compiled `dist` alone and has no package to
+ * load this from. apps/desktop/test/fusion-wire.test.mjs fails when the two differ and
+ * `node apps/desktop/scripts/sync-fusion-wire.mjs` writes the copy again.
  */
-const FUSION_PSK_IDENTITY = "linkshell-fusion-v1";
-const FUSION_PSK_LABEL = "linkshell-fusion-psk-v1";
-const FUSION_MAX_FRAME = 16 << 20;
-/**
- * Pre-shared-key suites, best first. Electron's BoringSSL (the desktop app on Windows) has no
- * PSK-AES-GCM, so the ones every end has lead; the ECDHE ones add forward secrecy. Checked on
- * 2026-11-15: Network.framework, OpenSSL 3.5 and Electron 44 each negotiate every pair here.
- */
-const FUSION_CIPHER = "ECDHE-PSK-CHACHA20-POLY1305:ECDHE-PSK-AES128-CBC-SHA:PSK-AES128-GCM-SHA256:PSK-AES128-CBC-SHA";
+const FUSION_CIPHER = FUSION_CIPHERS.join(":");
 
+/** Any JSON object: the connection carries frames, and what they mean is checked by who reads them. */
 export type FusionMessage = Record<string, unknown> & { t?: string };
 
-function fusionPsk(token: string): Buffer {
+export function fusionPsk(token: string): Buffer {
   return createHmac("sha256", token).update(FUSION_PSK_LABEL).digest();
 }
 
 /** Splits a byte stream into frames; a frame too large closes the connection (`protocol`). */
-class FusionFramer {
+export class FusionFramer {
   private buffer: Buffer = Buffer.alloc(0);
   push(chunk: Buffer, emit: (message: FusionMessage) => void): string | undefined {
     this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
@@ -45,7 +43,7 @@ class FusionFramer {
   }
 }
 
-function fusionFrame(message: FusionMessage): Buffer {
+export function fusionFrame(message: FusionMessage): Buffer {
   const body = Buffer.from(JSON.stringify(message), "utf8");
   const header = Buffer.alloc(4);
   header.writeUInt32BE(body.length, 0);
