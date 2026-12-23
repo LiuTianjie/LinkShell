@@ -1,12 +1,13 @@
 import { accessSync, closeSync, constants, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { readUserText, sessionGoalSchema, stripHiddenContext, type ContentBlock, type PlanEntry, type SessionUpdate, type ToolCallContent, type ToolDetail, type ToolKind } from "@linkshell/wire";
 import { inlineImage } from "../images.js";
 import { nestUnder } from "../nesting.js";
 import { ClaudeChildIndex, forkOwnLines, isClaudeFork, ownedFile } from "./children.js";
 import { obj, str, type Json } from "../../json.js";
+import { noteUnknown } from "./unknowns.js";
 
 // Claude Code writes each session to ~/.claude/projects/<encoded cwd>/<id>.jsonl,
 // one JSON object per line. Assistant lines are one content block each
@@ -23,23 +24,153 @@ export function encodeProjectDir(cwd: string): string {
   return cwd.replace(/[^a-zA-Z0-9]/g, "-");
 }
 
-export function findTranscript(configDir: string, sessionId: string, cwd?: string): string | undefined {
-  const projects = join(configDir, "projects");
-  if (cwd) {
-    const direct = join(projects, encodeProjectDir(cwd), `${sessionId}.jsonl`);
-    if (existsSync(direct)) return direct;
+// A session doesn't stay in one project folder: `/cd` and entering or leaving
+// a worktree move its transcript to the folder of the new directory, and the
+// old folder can keep a copy that is no longer written. Claude marks where a
+// session lives with a record it writes again every few turns:
+//   {"type":"relocated","relocatedCwd":"/new/dir","sessionId":"…"}
+// (in a session that never moved it names the session's own directory).
+
+const RELOCATED = Buffer.from('"type":"relocated"');
+/** How far back from a transcript's end to look for its last `relocated` record, the first time. */
+const RELOCATED_LOOK_BYTES = 8 * 1024 * 1024;
+/** Per transcript: how much of it was looked through (whole lines), and the last record found. */
+const relocations = new Map<string, { end: number; cwd?: string }>();
+
+function lastRelocation(bytes: Buffer): string | undefined {
+  for (let at = bytes.lastIndexOf(RELOCATED); at >= 0; at = at > 0 ? bytes.lastIndexOf(RELOCATED, at - 1) : -1) {
+    const start = bytes.lastIndexOf(0x0a, at) + 1;
+    const end = bytes.indexOf(0x0a, at);
+    // Still being written; the next look reads it whole.
+    if (end < 0) continue;
+    let line: Json;
+    try {
+      line = JSON.parse(bytes.toString("utf8", start, end)) as Json;
+    } catch {
+      continue;
+    }
+    // (Inside a message, the same words are a tool's data, not Claude's record.)
+    if (line.type !== "relocated") continue;
+    const cwd = str(line.relocatedCwd);
+    if (cwd) return cwd;
+    noteUnknown("relocated record without relocatedCwd");
   }
-  let dirs: string[];
+  return undefined;
+}
+
+/** The directory the transcript's last `relocated` record names: where Claude says the session lives now. */
+export function relocatedCwd(path: string): string | undefined {
+  let size: number;
   try {
-    dirs = readdirSync(projects);
+    size = statSync(path).size;
   } catch {
     return undefined;
   }
-  for (const dir of dirs) {
-    const candidate = join(projects, dir, `${sessionId}.jsonl`);
-    if (existsSync(candidate)) return candidate;
+  const known = relocations.get(path);
+  if (known && size === known.end) return known.cwd;
+  // A transcript only grows: what was read stays read, and only what was added is looked at.
+  const grown = known && size > known.end ? known : undefined;
+  const from = grown ? grown.end : Math.max(0, size - RELOCATED_LOOK_BYTES);
+  let bytes: Buffer;
+  try {
+    bytes = readBytes(path, from, size);
+  } catch {
+    return known?.cwd;
   }
-  return undefined;
+  const whole = bytes.lastIndexOf(0x0a) + 1;
+  const cwd = lastRelocation(bytes.subarray(0, whole)) ?? grown?.cwd;
+  if (relocations.size > 1000) relocations.clear();
+  relocations.set(path, { end: from + whole, cwd });
+  return cwd;
+}
+
+/**
+ * The session's directory as Claude files the transcript at `path`: the one
+ * whose project folder holds it. From its `relocated` record, or (an older
+ * Claude writes none) from a message's cwd that files under that folder.
+ * Undefined when the transcript names no such directory: the folder's name
+ * alone can't be turned back into a path.
+ */
+export function transcriptCwd(path: string): string | undefined {
+  const folder = basename(dirname(path));
+  const relocated = relocatedCwd(path);
+  if (relocated && encodeProjectDir(relocated) === folder) return relocated;
+  try {
+    const first = firstCwd(path);
+    if (first && encodeProjectDir(first.cwd) === folder) return first.cwd;
+    let last: string | undefined;
+    for (const match of readTail(path, 256 * 1024).matchAll(/"cwd":"((?:[^"\\]|\\.)*)"/g)) {
+      try {
+        const cwd = JSON.parse(`"${match[1]}"`) as string;
+        if (encodeProjectDir(cwd) === folder) last = cwd;
+      } catch {
+        // Cut by the start of the read.
+      }
+    }
+    return last;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Of a session's transcripts in several project folders, the one Claude writes
+ * now. A copy whose last `relocated` record names another folder that has the
+ * session too was left behind by a move; of the rest, the one written last.
+ */
+export function currentTranscript(paths: readonly string[]): string | undefined {
+  if (paths.length <= 1) return paths[0];
+  const copies = paths.flatMap((path) => {
+    try {
+      const relocated = relocatedCwd(path);
+      return [{ path, folder: basename(dirname(path)), to: relocated === undefined ? undefined : encodeProjectDir(relocated), mtimeMs: statSync(path).mtimeMs }];
+    } catch {
+      return [];
+    }
+  });
+  const folders = new Set(copies.map((copy) => copy.folder));
+  const kept = copies.filter((copy) => copy.to === undefined || copy.to === copy.folder || !folders.has(copy.to));
+  // (Each naming another: nothing to go by but the time.)
+  const pool = kept.length > 0 ? kept : copies;
+  return pool.reduce<(typeof pool)[number] | undefined>((best, copy) => (!best || copy.mtimeMs > best.mtimeMs ? copy : best), undefined)?.path;
+}
+
+/** How long one look for a session's transcript serves: a followed session is asked for several times a second. */
+const LOCATED_FOR_MS = 1000;
+const located = new Map<string, { path: string; at: number }>();
+
+/**
+ * The session's transcript: the copy Claude writes now, whichever project
+ * folder it is in. `cwd` is where the session was last known to be; it only
+ * says which copy to prefer when nothing else tells them apart.
+ */
+export function findTranscript(configDir: string, sessionId: string, cwd?: string): string | undefined {
+  const key = `${configDir}\n${sessionId}`;
+  const known = located.get(key);
+  if (known && Date.now() - known.at < LOCATED_FOR_MS && existsSync(known.path)) return known.path;
+  const projects = join(configDir, "projects");
+  const name = `${sessionId}.jsonl`;
+  const copies: string[] = [];
+  const direct = cwd ? join(projects, encodeProjectDir(cwd), name) : undefined;
+  if (direct && existsSync(direct)) copies.push(direct);
+  let dirs: string[] = [];
+  try {
+    dirs = readdirSync(projects);
+  } catch {
+    // No projects folder (yet): only the direct look counts.
+  }
+  for (const dir of dirs) {
+    const candidate = join(projects, dir, name);
+    if (candidate !== direct && existsSync(candidate)) copies.push(candidate);
+  }
+  const path = currentTranscript(copies);
+  // (Not found is never remembered: a new session's first message creates the file at any moment.)
+  if (!path) located.delete(key);
+  else {
+    if (located.size > 2000) located.clear();
+    located.set(key, { path, at: Date.now() });
+  }
+  return path;
 }
 
 type TranscriptLocation = { status: "available"; path: string } | { status: "missing" | "unknown" };
@@ -73,23 +204,25 @@ export class ClaudeTranscriptIndex {
   locate(sessionId: string, cwd?: string): TranscriptLocation {
     const direct = cwd ? join(this.configDir, "projects", encodeProjectDir(cwd), `${sessionId}.jsonl`) : undefined;
     const first = direct ? inspectTranscript(direct) : undefined;
-    if (first?.status === "available") {
-      if (this.snapshot) {
-        const paths = this.snapshot.paths.get(sessionId) ?? [];
-        if (!paths.includes(first.path)) this.snapshot.paths.set(sessionId, [...paths, first.path]);
-      }
-      return first;
-    }
     for (let attempt = 0; ; attempt++) {
       const snapshot = this.scan();
+      if (first?.status === "available") {
+        const paths = snapshot.paths.get(sessionId) ?? [];
+        if (!paths.includes(first.path)) snapshot.paths.set(sessionId, [...paths, first.path]);
+      }
       let uncertain = first?.status === "unknown" || !snapshot.complete;
       let moved = false;
+      const available: string[] = first?.status === "available" ? [first.path] : [];
       for (const path of snapshot.paths.get(sessionId) ?? []) {
         const found = path === direct ? first! : inspectTranscript(path);
-        if (found.status === "available") return found;
+        if (path === direct && found.status === "available") continue;
+        if (found.status === "available") available.push(found.path);
         uncertain ||= found.status === "unknown";
         moved ||= found.status === "missing";
       }
+      // Where the session was last known to be can hold a copy a move left behind (see currentTranscript).
+      const current = currentTranscript(available);
+      if (current) return { status: "available", path: current };
       // A cached location disappearing may be a move, not a deleted session.
       if (moved && attempt === 0) { this.invalidate(); continue; }
       return { status: uncertain ? "unknown" : "missing" };
@@ -591,6 +724,18 @@ function queuedPrompt(line: Json, agents?: Set<string>, sidechain = false): Tran
   return { updates: blocks.map((content) => ({ sessionUpdate: "user_message_chunk" as const, messageId, content })), ts };
 }
 
+/**
+ * Records Claude keeps for itself, with nothing of the conversation to show
+ * (seen up to 2.1.355). One not listed is skipped the same way, and counted:
+ * a new Claude may have started saying something there that should be read.
+ */
+const BOOKKEEPING_RECORDS = new Set([
+  "queue-operation", "last-prompt", "agent-name", "file-history-snapshot", "file-history-delta", "atis-latch",
+  "api-request", "api-request-shape", "api-request-blob", "api-request-route", "tools-used", "call-started",
+  "cost-state", "mode", "permission-mode", "dev-mods", "pr-link", "relocated", "worktree-state", "denial-counts",
+  "summary", "progress",
+]);
+
 export interface TranscriptLineResult {
   updates: SessionUpdate[];
   /** When the line was written (ms). */
@@ -646,6 +791,7 @@ export function transcriptLine(
     case "system":
       return { updates: compaction(line) };
     default:
+      if (typeof line.type !== "string" || !BOOKKEEPING_RECORDS.has(line.type)) noteUnknown(`transcript record type ${JSON.stringify(String(line.type).slice(0, 40))}`);
       return { updates: [] };
   }
   // What Claude writes for itself after compacting (the summary it continues from) isn't something the user said.
@@ -1246,9 +1392,16 @@ export class ClaudeLateCwds {
   }
 }
 
+/** How much of what a tail last read it keeps, to find the same place in the file's copy after a move. */
+const ANCHOR_BYTES = 64;
+/** A tail asks where its transcript is again after this many polls in which nothing was added. */
+const RELOCATE_AFTER_IDLE_POLLS = 5;
+
 /**
  * Follows a transcript from a byte offset by polling (Claude only appends).
- * `locate` is retried until the file exists, for sessions with no messages yet.
+ * `locate` is retried until the file exists, for sessions with no messages yet,
+ * and asked again when the file stops growing, disappears or says the session
+ * moved: Claude then writes the session's copy in another project folder.
  */
 export class TranscriptTail {
   private offset: number;
@@ -1260,12 +1413,18 @@ export class TranscriptTail {
   private skip?: (line: string) => boolean;
   /** While paused: how far `writtenMeanwhile` has looked. */
   private looked = 0;
+  /** The bytes just before `offset`, as read. */
+  private anchor: Buffer = Buffer.alloc(0);
+  private idlePolls = 0;
+  private relocate = false;
 
   constructor(
     private readonly options: {
       locate: () => string | undefined;
       offset: number;
       onLine: (line: string) => void;
+      /** The transcript is followed in another file from now on (the session moved). */
+      onMoved?: (path: string) => void;
       pollMs?: number;
     },
   ) {
@@ -1299,9 +1458,14 @@ export class TranscriptTail {
     try {
       size = statSync(path).size;
     } catch {
+      this.relocate = true;
       return false;
     }
-    if (size <= this.looked) return false;
+    if (size <= this.looked) {
+      this.idle();
+      return false;
+    }
+    this.idlePolls = 0;
     const bytes = readBytes(path, this.looked, size);
     const end = bytes.lastIndexOf(0x0a);
     if (end < 0) return false;
@@ -1325,7 +1489,13 @@ export class TranscriptTail {
 
   resumeAtEnd(): void {
     const path = this.resolve();
-    this.offset = path ? statSync(path).size : this.offset;
+    try {
+      this.offset = path ? statSync(path).size : this.offset;
+    } catch {
+      // Gone this moment (moved with the session): the next poll looks for it again.
+      this.relocate = true;
+    }
+    this.anchor = Buffer.alloc(0);
     this.hasIncomplete = false;
     this.paused = false;
   }
@@ -1339,14 +1509,21 @@ export class TranscriptTail {
     try {
       size = statSync(path).size;
     } catch {
+      // Gone: moved with the session, perhaps.
+      this.relocate = true;
       return;
     }
     if (size < this.offset) {
       // Rewritten (rare): start over.
       this.offset = 0;
+      this.anchor = Buffer.alloc(0);
       this.hasIncomplete = false;
     }
-    if (size === this.offset) return;
+    if (size === this.offset) {
+      this.idle();
+      return;
+    }
+    this.idlePolls = 0;
     const bytes = readBytes(path, this.offset, size);
     const end = bytes.lastIndexOf(0x0a);
     if (end < 0) {
@@ -1356,16 +1533,73 @@ export class TranscriptTail {
     // Keep offset aligned to complete newline boundaries so a chunk boundary inside a CJK/emoji
     // UTF-8 sequence is re-read whole once the line finishes instead of decoding into U+FFFD.
     this.offset += end + 1;
+    this.anchor = Buffer.from(bytes.subarray(Math.max(0, end + 1 - ANCHOR_BYTES), end + 1));
     this.hasIncomplete = end + 1 < bytes.length;
     const skip = this.skip;
     this.skip = undefined;
     for (const line of bytes.subarray(0, end).toString("utf8").split("\n")) {
-      if (line.trim() && !skip?.(line)) this.options.onLine(line);
+      if (!line.trim()) continue;
+      // Claude's own word that the session's folder changed: look for its copy there without waiting.
+      if (line.includes('"type":"relocated"')) this.relocate = true;
+      if (!skip?.(line)) this.options.onLine(line);
     }
   }
 
+  private idle(): void {
+    // Not growing: the session may be going on in a copy somewhere else.
+    if (++this.idlePolls % RELOCATE_AFTER_IDLE_POLLS === 0) this.relocate = true;
+  }
+
   private resolve(): string | undefined {
-    if (!this.path) this.path = this.options.locate();
+    if (!this.path) {
+      this.path = this.options.locate();
+      return this.path;
+    }
+    if (!this.relocate) return this.path;
+    this.relocate = false;
+    const next = this.options.locate();
+    if (next && next !== this.path) this.follow(next);
     return this.path;
+  }
+
+  /**
+   * Goes on in `next`, the session's transcript after a move. A moved or
+   * copied transcript begins with the same bytes, so reading continues where
+   * it was; when it doesn't, it is read from its start, and whoever takes the
+   * lines tells the ones already read by their ids.
+   */
+  private follow(next: string): void {
+    let size: number;
+    try {
+      size = statSync(next).size;
+    } catch {
+      return;
+    }
+    let anchor = this.anchor;
+    if (anchor.length === 0 && this.offset > 0) {
+      try {
+        anchor = readBytes(this.path!, Math.max(0, this.offset - ANCHOR_BYTES), this.offset);
+      } catch {
+        // The old file is gone (renamed into place): nothing to compare, and its bytes are the same.
+      }
+    }
+    let same = size >= this.offset;
+    if (same && anchor.length > 0) {
+      try {
+        same = readBytes(next, this.offset - anchor.length, this.offset).equals(anchor);
+      } catch {
+        return;
+      }
+    }
+    this.path = next;
+    this.idlePolls = 0;
+    if (!same) {
+      this.offset = 0;
+      this.anchor = Buffer.alloc(0);
+      this.hasIncomplete = false;
+      // (While paused, what the file already holds can't be told from what was written meanwhile.)
+      this.looked = size;
+    }
+    this.options.onMoved?.(next);
   }
 }

@@ -23,6 +23,7 @@ afterEach(() => {
 
 function makeHost(desktopController?: DesktopController) {
   const updates: { agent: string; nativeId: string; update: SessionUpdate }[] = [];
+  const logs: string[] = [];
   const stateMap = new Map<string, Map<string, string>>();
   const agentMap = new Map<string, Map<string, string>>();
   const storeFor = (root: Map<string, Map<string, string>>, key: string) => {
@@ -46,9 +47,9 @@ function makeHost(desktopController?: DesktopController) {
     desktop: () => desktopController,
     state: (agent, nativeId) => storeFor(stateMap, `${agent}:${nativeId}`),
     agentState: (agent) => storeFor(agentMap, agent),
-    log: () => {},
+    log: (message) => logs.push(message),
   };
-  return { host, updates, stateMap };
+  return { host, updates, stateMap, logs };
 }
 
 function makeTranscript(configDir: string, cwd: string, nativeId: string) {
@@ -170,6 +171,40 @@ describe("Claude launch-policy parsing & serialization (C2)", () => {
     expect(policy.allowedTools).toEqual(["Bash(git status)", "Read"]);
     expect(policy.unrepresentableFlags).toEqual(["--system-prompt"]);
   });
+
+  it("keeps --restricted, --safe-mode, --bare, --plugin-dir and --fallback-model for the takeover and for the terminal", () => {
+    const policy = parseClaudeLaunchPolicy(
+      ["--restricted", "--safe-mode", "--bare", "--plugin-dir", "plugins/review", "--plugin-dir=/opt/plugins/audit", "--fallback-model", "sonnet,haiku", "--model", "opus", "fix the bug"],
+      { cwd: "/repo" },
+    );
+    expect(policy.unrepresentableFlags).toEqual([]);
+    // The adapter's Claude is started with the same flags, and told the same plugins and fallback.
+    expect(launchPolicyResumeMeta(policy).claudeCodeOptions).toEqual({
+      extraArgs: { restricted: null, "safe-mode": null, bare: null },
+      plugins: [{ type: "local", path: "/repo/plugins/review" }, { type: "local", path: "/opt/plugins/audit" }],
+      fallbackModel: "sonnet,haiku",
+    });
+    // The terminal gets them back as they were written; the prompt is not given again.
+    expect(policy.reclaimArgs).toEqual([
+      "--restricted", "--safe-mode", "--bare", "--plugin-dir", "plugins/review", "--plugin-dir", "/opt/plugins/audit", "--fallback-model", "sonnet,haiku",
+    ]);
+    expect(deserializeLaunchPolicy(serializeLaunchPolicy(policy))).toEqual(policy);
+  });
+
+  it("does not drop a flag it doesn't know: the terminal gets it back as written", () => {
+    const policy = parseClaudeLaunchPolicy(["--restricted", "--brand-new-limit=strict", "--another-new-one", "level-2", "--resume", "s-1", "-c"]);
+    expect(policy.unknownFlags).toEqual(["--brand-new-limit", "--another-new-one"]);
+    expect(policy.reclaimArgs).toEqual(["--restricted", "--brand-new-limit=strict", "--another-new-one", "level-2"]);
+    // What it means isn't known, so the adapter's Claude isn't given it: only what is known goes into the takeover.
+    expect(launchPolicyResumeMeta(policy).claudeCodeOptions).toEqual({ extraArgs: { restricted: null } });
+    // What follows an unknown flag and reads as a prompt is not replayed to the terminal.
+    expect(parseClaudeLaunchPolicy(["--another-new-one", "fix the failing test"]).reclaimArgs).toEqual(["--another-new-one"]);
+    // A process's command line (ps) is read for its restrictions only: unknown flags there are the SDK's own plumbing as often as not.
+    const seen = parseClaudeLaunchPolicy(["--include-partial-messages", "--restricted", "--replay-user-messages"], { stopAtPositional: true });
+    expect(seen.unknownFlags).toBeUndefined();
+    expect(seen.reclaimArgs).toEqual(["--restricted"]);
+    expect(launchPolicyResumeMeta(seen).claudeCodeOptions).toEqual({ extraArgs: { restricted: null } });
+  });
 });
 
 describe("ClaudeDriver C1 safe handoff & C2 policy enforcement", () => {
@@ -179,7 +214,7 @@ describe("ClaudeDriver C1 safe handoff & C2 policy enforcement", () => {
     const configDir = join(root, "claude-config");
     const cwd = join(root, "repo");
     mkdirSync(cwd, { recursive: true });
-    const { host, updates, stateMap } = makeHost(desktopController);
+    const { host, updates, stateMap, logs } = makeHost(desktopController);
     const driver = new ClaudeDriver({
       env: { ...process.env, CLAUDE_CONFIG_DIR: configDir },
       hostVersion: "test",
@@ -230,7 +265,7 @@ describe("ClaudeDriver C1 safe handoff & C2 policy enforcement", () => {
       });
     };
 
-    return { driver, internal, host, updates, stateMap, resumeCalls, configDir, cwd, registerSession };
+    return { driver, internal, host, updates, stateMap, logs, resumeCalls, configDir, cwd, registerSession };
   }
 
   it("C1: aborts takeover with handoff_timeout and preserves desktop ownership when desktop.yield times out", async () => {
@@ -325,6 +360,59 @@ describe("ClaudeDriver C1 safe handoff & C2 policy enforcement", () => {
       "--add-dir",
       "/tmp/extra-root",
     ]);
+  });
+
+  it("keeps the restrictions a session was started with when the phone takes it over and when the terminal takes it back", async () => {
+    const yieldMock = vi.fn(async () => "yielded" as const);
+    const h = createDriverHarness({ yield: yieldMock, activity: () => {} });
+    const launch = await h.driver.desktopLaunch(
+      ["--restricted", "--safe-mode", "--bare", "--plugin-dir", "plugins/review", "--fallback-model", "sonnet", "--brand-new-limit=strict"],
+      undefined,
+      { cwd: h.cwd },
+    );
+    // The terminal itself starts with everything it was given.
+    expect(launch.args.slice(2)).toEqual(["--restricted", "--safe-mode", "--bare", "--plugin-dir", "plugins/review", "--fallback-model", "sonnet", "--brand-new-limit=strict"]);
+    const nativeId = launch.nativeId!;
+    h.registerSession(nativeId);
+
+    await h.driver.takeover(nativeId);
+    expect(yieldMock).toHaveBeenCalledTimes(1);
+    expect(h.resumeCalls).toHaveLength(1);
+    expect(h.resumeCalls[0]?.params._meta).toEqual({
+      claudeCode: {
+        emitRawSDKMessages: [{ type: "active_goal" }],
+        options: {
+          extraArgs: { restricted: null, "safe-mode": null, bare: null },
+          plugins: [{ type: "local", path: join(h.cwd, "plugins/review") }],
+          fallbackModel: "sonnet",
+        },
+      },
+    });
+    // What the driver couldn't carry into the takeover is in the log, by name.
+    expect(h.logs.join("\n")).toContain("--brand-new-limit");
+
+    const reclaimed = await h.driver.reclaim(nativeId, { cwd: h.cwd });
+    expect(reclaimed.args).toEqual([
+      "--resume", nativeId, "--restricted", "--safe-mode", "--bare", "--plugin-dir", "plugins/review", "--fallback-model", "sonnet", "--brand-new-limit=strict",
+    ]);
+
+    // Taken over once more after that, and after a host restart (the policy is kept with the session): still restricted.
+    expect(deserializeLaunchPolicy(h.host.state("claude", nativeId).get(LAUNCH_POLICY_STATE_KEY))?.cliFlags).toEqual(["restricted", "safe-mode", "bare"]);
+    await h.driver.takeover(nativeId);
+    expect((h.resumeCalls[1]?.params._meta as { claudeCode: { options: { extraArgs: unknown } } }).claudeCode.options.extraArgs).toEqual({ restricted: null, "safe-mode": null, bare: null });
+  });
+
+  it("keeps --restricted of a plain claude in a terminal when the phone continues its session", async () => {
+    const h = createDriverHarness(undefined);
+    const nativeId = "unmanaged-restricted";
+    h.registerSession(nativeId);
+    h.internal.foreignHolders = async () => [{ pid: 42425 }];
+    h.internal.readHolderArgs = async () => ["--resume", nativeId, "--restricted", "--fallback-model", "haiku"];
+    await h.driver.takeover(nativeId);
+    expect(h.resumeCalls).toHaveLength(1);
+    expect(h.resumeCalls[0]?.params._meta).toEqual({
+      claudeCode: { emitRawSDKMessages: [{ type: "active_goal" }], options: { extraArgs: { restricted: null }, fallbackModel: "haiku" } },
+    });
   });
 
   it("C2: refuses takeover with policy_incompatible BEFORE yielding desktop when unrepresentable restrictions exist", async () => {

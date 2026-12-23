@@ -4,6 +4,7 @@ import { isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { RpcError } from "@linkshell/wire";
+import { noteUnknown } from "./unknowns.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -33,6 +34,36 @@ const UNREPRESENTABLE_VARIADIC_FLAGS = new Set([
   "--mcp-config",
 ]);
 
+/**
+ * Restrictions that are one flag without a value. The adapter's Claude is
+ * started with the same flag (the SDK's `extraArgs`), so a session taken over
+ * runs under the restriction it was started with:
+ * - `--restricted`: no command-running tools or WebFetch, file tools confined to the working directories, no bypassPermissions;
+ * - `--safe-mode`: only the organization's managed hooks and plugins;
+ * - `--bare`: no hooks, plugins, memory or CLAUDE.md discovery.
+ */
+const PASSED_ON_BOOLEAN_FLAGS = new Set([
+  "--restricted",
+  "--safe-mode",
+  "--bare",
+]);
+
+/** Flags that pick, make or print a session. A reclaim names its session itself and a takeover has no terminal: never replayed. */
+const SESSION_BOOLEAN_FLAGS = new Set([
+  "-c",
+  "--continue",
+  "--fork-session",
+  "--teleport",
+  "--tmux",
+  "--init",
+  "--init-only",
+  "--maintenance",
+  "-v",
+  "--version",
+  "-h",
+  "--help",
+]);
+
 const claudeToolsSpecSchema = z.union([
   z.array(z.string()),
   z.object({ type: z.literal("preset"), preset: z.literal("claude_code") }),
@@ -44,6 +75,14 @@ export const claudeLaunchPolicySchema = z.object({
   tools: claudeToolsSpecSchema.optional(),
   allowDangerouslySkipPermissions: z.boolean().optional(),
   additionalDirs: z.array(z.string()).optional(),
+  /** Restrictions passed to the adapter's Claude as the same flags, without their dashes ("restricted"). */
+  cliFlags: z.array(z.string()).optional(),
+  /** `--plugin-dir`: plugins of this session only. */
+  pluginDirs: z.array(z.string()).optional(),
+  /** `--fallback-model`, as written (a comma-separated list, in order). */
+  fallbackModel: z.string().optional(),
+  /** Flags this driver doesn't know. Kept for the terminal as written (in `reclaimArgs`); a takeover runs without them. */
+  unknownFlags: z.array(z.string()).optional(),
   unrepresentableFlags: z.array(z.string()).default([]),
   reclaimArgs: z.array(z.string()).default([]),
 });
@@ -133,6 +172,11 @@ const KNOWN_SINGLE_VALUE_FLAGS = new Set([
   "--agents",
   "--print",
   "-p",
+  "--plugin-dir",
+  "--from-pr",
+  "--remote",
+  "--bg",
+  "--cloud",
 ]);
 
 export function parseClaudeLaunchPolicy(
@@ -144,8 +188,18 @@ export function parseClaudeLaunchPolicy(
   const additionalDirs: string[] = [];
   const unrepresentableFlags: string[] = [];
   const reclaimArgs: string[] = [];
+  const cliFlags: string[] = [];
+  const pluginDirs: string[] = [];
+  const unknownFlags: string[] = [];
+  let fallbackModel: string | undefined;
   let tools: ClaudeLaunchPolicy["tools"];
   let allowDangerouslySkipPermissions = false;
+  /** The value of a flag that takes one, written `--flag=value` or as the next token. */
+  const valueAt = (index: number, inlineValue: string | undefined): { value?: string; next: number } => {
+    if (inlineValue !== undefined) return { value: inlineValue, next: index };
+    const next = args[index + 1];
+    return next !== undefined && next !== "--" && !next.startsWith("-") ? { value: next, next: index + 1 } : { next: index };
+  };
 
   const pushUnique = (list: string[], item: string) => {
     if (!list.includes(item)) list.push(item);
@@ -261,6 +315,37 @@ export function parseClaudeLaunchPolicy(
       continue;
     }
 
+    if (PASSED_ON_BOOLEAN_FLAGS.has(flag)) {
+      if (!cliFlags.includes(flag.slice(2))) {
+        cliFlags.push(flag.slice(2));
+        reclaimArgs.push(flag);
+      }
+      continue;
+    }
+
+    if (flag === "--plugin-dir") {
+      const { value, next } = valueAt(i, inlineValue);
+      i = next;
+      const dir = value?.trim();
+      if (dir) {
+        pluginDirs.push(options?.cwd && !isAbsolute(dir) ? resolve(options.cwd, dir) : dir);
+        reclaimArgs.push("--plugin-dir", dir);
+      }
+      continue;
+    }
+
+    if (flag === "--fallback-model") {
+      const { value, next } = valueAt(i, inlineValue);
+      i = next;
+      if (value?.trim()) {
+        // (Said twice: the last one counts, as for Claude.)
+        if (fallbackModel !== undefined) reclaimArgs.splice(reclaimArgs.indexOf("--fallback-model"), 2);
+        fallbackModel = value.trim();
+        reclaimArgs.push("--fallback-model", fallbackModel);
+      }
+      continue;
+    }
+
     if (UNREPRESENTABLE_BOOLEAN_FLAGS.has(flag)) {
       pushUnique(unrepresentableFlags, flag);
       reclaimArgs.push(flag);
@@ -295,12 +380,27 @@ export function parseClaudeLaunchPolicy(
       continue;
     }
 
-    if (options?.stopAtPositional && inlineValue === undefined && KNOWN_SINGLE_VALUE_FLAGS.has(flag)) {
-      const next = args[i + 1];
-      if (next !== undefined && next !== "--" && !next.startsWith("-")) {
-        i += 1;
-      }
+    if (KNOWN_SINGLE_VALUE_FLAGS.has(flag)) {
+      if (options?.stopAtPositional) i = valueAt(i, inlineValue).next;
+      continue;
     }
+    if (SESSION_BOOLEAN_FLAGS.has(flag)) continue;
+
+    // A flag this driver has no word for: a newer Claude's, or one that only matters to the terminal.
+    // It may be a restriction, so it isn't dropped: the terminal gets it back as it was written.
+    noteUnknown(`launch flag ${flag.slice(0, 40)}`);
+    // (A `ps` line is only read for the restrictions it shows: nothing of it is replayed, and
+    // the tokens after a flag can be the prompt.)
+    if (options?.stopAtPositional) continue;
+    pushUnique(unknownFlags, flag);
+    const { value, next } = valueAt(i, inlineValue);
+    if (inlineValue !== undefined) reclaimArgs.push(token);
+    // What follows is its value, or the prompt. A prompt given again would be sent again, and
+    // one reads as words with spaces between them: those are left out, a single word is kept.
+    else if (value !== undefined && !/\s/.test(value)) {
+      reclaimArgs.push(flag, value);
+      i = next;
+    } else reclaimArgs.push(flag);
   }
 
   const dedupedAllowed = dedupe(allowedTools);
@@ -313,6 +413,10 @@ export function parseClaudeLaunchPolicy(
     ...(tools !== undefined ? { tools } : {}),
     ...(allowDangerouslySkipPermissions ? { allowDangerouslySkipPermissions: true } : {}),
     ...(dedupedDirs.length > 0 ? { additionalDirs: dedupedDirs } : {}),
+    ...(cliFlags.length > 0 ? { cliFlags } : {}),
+    ...(pluginDirs.length > 0 ? { pluginDirs: dedupe(pluginDirs) } : {}),
+    ...(fallbackModel !== undefined ? { fallbackModel } : {}),
+    ...(unknownFlags.length > 0 ? { unknownFlags } : {}),
     unrepresentableFlags,
     reclaimArgs,
   };
@@ -326,6 +430,10 @@ export function isEmptyLaunchPolicy(policy: ClaudeLaunchPolicy | undefined): boo
     policy.tools === undefined &&
     !policy.allowDangerouslySkipPermissions &&
     !policy.additionalDirs?.length &&
+    !policy.cliFlags?.length &&
+    !policy.pluginDirs?.length &&
+    policy.fallbackModel === undefined &&
+    !policy.unknownFlags?.length &&
     policy.unrepresentableFlags.length === 0 &&
     policy.reclaimArgs.length === 0
   );
@@ -369,6 +477,10 @@ export function launchPolicyResumeMeta(policy: ClaudeLaunchPolicy | undefined): 
   if (policy.disallowedTools?.length) claudeCodeOptions.disallowedTools = policy.disallowedTools;
   if (policy.tools !== undefined) claudeCodeOptions.tools = policy.tools;
   if (policy.allowDangerouslySkipPermissions) claudeCodeOptions.allowDangerouslySkipPermissions = true;
+  // The SDK starts Claude with these as `--<name>`: the flags the session's own Claude was started with.
+  if (policy.cliFlags?.length) claudeCodeOptions.extraArgs = Object.fromEntries(policy.cliFlags.map((name) => [name, null]));
+  if (policy.pluginDirs?.length) claudeCodeOptions.plugins = policy.pluginDirs.map((path) => ({ type: "local", path }));
+  if (policy.fallbackModel !== undefined) claudeCodeOptions.fallbackModel = policy.fallbackModel;
 
   return {
     ...(Object.keys(claudeCodeOptions).length > 0 ? { claudeCodeOptions } : {}),

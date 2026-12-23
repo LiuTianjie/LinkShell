@@ -2,7 +2,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { delimiter, dirname, extname, isAbsolute, join } from "node:path";
+import { basename, delimiter, dirname, extname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { RpcError, questionReplies, type AsyncQuestion, type ContentBlock, type SessionConfigOption, type SessionState, type SessionUpdate } from "@linkshell/wire";
@@ -13,7 +13,7 @@ import { parseClaudeAuthStatus, runStatusCommand } from "../auth.js";
 import type { AttachContext, DesktopLaunch, DesktopLaunchContext, DiscoveredSession, ForkOptions, HistoryItem, LaunchSpec, NativeSessionAvailability, SessionLineage, SideOutput, SideRequest } from "../types.js";
 import type { DriverBehavior } from "../behavior.js";
 import { settledCalls, settledSpawnCards, settledSubturns } from "../settle.js";
-import { allSessionHolders, descendsFrom, isDesktopApp, sessionHolders, type SessionHolder } from "./holders.js";
+import { allSessionHolders, descendsFrom, holdersActivity, holdsSession, isDesktopApp, sessionHolders, type SessionHolder } from "./holders.js";
 import {
   assertRemoteTakeoverCompatible,
   deserializeLaunchPolicy,
@@ -31,6 +31,7 @@ import { stopTaskGroup } from "./task-process.js";
 import { ClaudeActivity } from "./activity.js";
 import { ClaudeMcpApps } from "./mcp-apps.js";
 import { ClaudeAppSessions, claudeAppSessionRoots } from "./app-sessions.js";
+import { unknownsReport } from "./unknowns.js";
 import {
   claudeConfigDir,
   ClaudeLateCwds,
@@ -45,6 +46,7 @@ import {
   readTail,
   readTranscript,
   settingsOf,
+  transcriptCwd,
   transcriptLine,
   transcriptTimes,
   TranscriptTail,
@@ -121,8 +123,12 @@ function lastMessage(path: string): { line: string; entry: TranscriptMessage } |
 /**
  * Whether another Claude is in the middle of a turn, going by the transcript's
  * last message: a prompt or a tool result with no final reply after it. A turn
- * that has written nothing for `stalledMs` no longer counts (it waits on its
- * own approval prompt, or that Claude is gone).
+ * that has written nothing for `stalledMs` no longer counts.
+ *
+ * Only for a Claude that doesn't say what it is doing (see holdersWorking):
+ * silence proves nothing. A long command or a permission prompt keeps a turn
+ * quiet for longer than any window, and writing to its session then loses
+ * messages on one side.
  */
 function turnInProgress(path: string, stalledMs: number): boolean {
   if (Date.now() - statSync(path).mtimeMs > stalledMs) return false;
@@ -249,7 +255,7 @@ export interface ClaudeDriverOptions {
   claudeCommand?: string;
   /** How to start the ACP adapter; defaults to the bundled claude-agent-acp. */
   adapter?: { command: string; args: string[] };
-  /** Another Claude's turn that has written nothing for this long no longer counts as running. */
+  /** A turn of a Claude that doesn't record what it is doing (an older one) no longer counts as running once it has written nothing for this long. */
   busyWindowMs?: number;
   /** How often to check that a session driven from a device wasn't reopened on the computer. */
   holderCheckMs?: number;
@@ -456,7 +462,11 @@ export class ClaudeDriver extends AcpDriver {
     this.transcriptIndex.invalidate();
     const located = this.transcriptIndex.locate(nativeId, context.cwd);
     const path = located.status === "available" ? located.path : undefined;
-    if (path) this.unwrittenSessions.delete(nativeId);
+    if (path) {
+      this.unwrittenSessions.delete(nativeId);
+      // (Moved while nobody followed it: the host still has the directory it was in.)
+      this.adoptLocation(nativeId, path);
+    }
     if (located.status === "unknown") {
       throw RpcError.app("history_unavailable", "暂时无法读取这个 Claude 会话的原始记录；已缓存的消息仍可查看。");
     }
@@ -474,7 +484,7 @@ export class ClaudeDriver extends AcpDriver {
     this.tasks.set(nativeId, tasks);
     const activity = new ClaudeActivity({
       configDir: this.configDir,
-      locate: () => findTranscript(this.configDir, nativeId, context.cwd),
+      locate: () => findTranscript(this.configDir, nativeId, state.cwd),
       onLine: (raw) => tasks.observe(raw),
       desktop: () => importing || this.modes.get(nativeId) !== "remote",
       onUpdate: (update, ts) => {
@@ -555,17 +565,17 @@ export class ClaudeDriver extends AcpDriver {
     }
     this.startWatch();
     activity.followFrom(offset);
-    this.startTail(nativeId, context.cwd, offset);
+    this.startTail(nativeId, state.cwd, offset);
     activity.start();
     const mode = this.modes.get(nativeId) ?? "idle";
     this.host?.update(this.id, nativeId, { sessionUpdate: "ls_driver", driver: driverOf(mode) });
-    this.reportState(nativeId, await this.discoveredState(nativeId, context.cwd));
+    this.reportState(nativeId, await this.discoveredState(nativeId, state.cwd));
     // (Forced: the turn just replayed as under way cleared what the hub had.)
     await this.reportQuestions(nativeId, true);
     if (mode === "remote") {
       this.emitConfig(nativeId, state);
       for (const notice of state.pendingNotices?.splice(0) ?? []) this.emit(nativeId, notice);
-    } else void this.loadTemplate(context.cwd).then(() => this.emitDesktopConfig(nativeId));
+    } else void this.loadTemplate(state.cwd).then(() => this.emitDesktopConfig(nativeId));
     return history;
   }
 
@@ -576,10 +586,10 @@ export class ClaudeDriver extends AcpDriver {
     try {
       const holders = this.holdersOf(nativeId);
       if (this.host?.desktop(this.id, nativeId) || holders.length > 0) {
-        if (waitingAsk(path)) return "waiting";
-        // Its own word counts agents it left working in the background, which a transcript ending in a finished turn doesn't show.
-        if (holders.some((holder) => holder.status === "busy" || holder.status === "waiting")) return "running";
-        return turnInProgress(path, this.busyWindowMs) ? "running" : "idle";
+        // Stopped on the user, by its question in the transcript or by its own word (a permission
+        // prompt in its window leaves nothing in the transcript): shown as a session of this host's that waits.
+        if (waitingAsk(path) || holdersActivity(holders) === "waiting") return "waiting";
+        return this.holdersWorking(holders, path) ? "running" : "idle";
       }
       if (this.hasHolderRecords()) return "idle";
       const other = await this.elsewhere(nativeId);
@@ -615,7 +625,7 @@ export class ClaudeDriver extends AcpDriver {
     // Read first, so a session found now starts out archived if the desktop app has it so; and so the app's changes are seen with nobody looking.
     await this.appSessions.refresh();
     const listed = await super.listSessions(limit);
-    const found = [...listed, ...await this.unplacedSessions(listed, limit)];
+    const found = [...listed, ...await this.unplacedSessions(listed, limit)].map((session) => this.placed(session));
     const results = await Promise.all(found.map(async (session) => {
       if (this.modes.get(session.nativeId) === "remote") return session;
       const asyncQuestions = session.state === "waiting" ? (await this.waitingQuestion(session.nativeId))?.questions ?? [] : [];
@@ -636,7 +646,25 @@ export class ClaudeDriver extends AcpDriver {
       return enriched;
     }));
     this.reconcileWaitingPollTimer();
+    this.reportUnknowns();
     return results;
+  }
+
+  /**
+   * A listed session in the directory Claude files it under now. The list
+   * names the one it started in; after a move (see adoptLocation) the host
+   * would be told the old directory again at every discovery.
+   */
+  private placed(session: DiscoveredSession): DiscoveredSession {
+    const located = this.transcriptIndex.locate(session.nativeId, session.cwd);
+    const cwd = located.status === "available" ? movedTo(located.path, session.cwd) : undefined;
+    return cwd && cwd !== session.cwd ? { ...session, cwd } : session;
+  }
+
+  /** What was read of Claude's files and not known reaches the log once per new kind, with the counts so far. */
+  private reportUnknowns(): void {
+    const report = unknownsReport();
+    if (report) this.host?.log(`[claude] read in Claude's files and not known to this driver (the cautious reading was taken): ${report}`);
   }
 
   private reconcileWaitingPollTimer(): void {
@@ -1046,12 +1074,18 @@ export class ClaudeDriver extends AcpDriver {
     if (process.platform === "win32") {
       throw RpcError.app("busy", "Windows 上无法从 LinkShell 中断电脑端正在运行的 Claude 回合：请在电脑上按 Esc 停止它");
     }
-    const recorded = (await this.foreignHolders(nativeId)).map((holder) => holder.pid);
-    const pids = recorded.length > 0 || this.hasHolderRecords() ? recorded : await this.commandLineHolders(nativeId);
+    const recorded = await this.foreignHolders(nativeId);
+    // Asked again at the moment of the signal: a record can outlive its process, and the system
+    // hands a dead Claude's pid to something else, which must never get this session's Ctrl-C.
+    const pids = recorded.length > 0 || this.hasHolderRecords()
+      ? recorded.filter((holder) => holdsSession(this.configDir, nativeId, holder)).map((holder) => holder.pid)
+      : await this.commandLineHolders(nativeId, true);
     const stopped = async (ms: number) => {
       const deadline = Date.now() + ms;
       while (Date.now() < deadline) {
-        if (!(await busy())) return true;
+        // Over once that Claude says so too: its record follows the transcript by a moment, and
+        // the takeover that comes next is refused while it still calls itself busy.
+        if (!(await busy()) && !(await this.elsewhere(nativeId))?.working) return true;
         await new Promise((resolve) => setTimeout(resolve, 150));
       }
       return false;
@@ -1340,13 +1374,37 @@ export class ClaudeDriver extends AcpDriver {
   private startTail(nativeId: string, cwd: string, offset: number): void {
     this.tails.get(nativeId)?.stop();
     const tail = new TranscriptTail({
-      locate: () => findTranscript(this.configDir, nativeId, cwd),
+      locate: () => findTranscript(this.configDir, nativeId, this.sessions.get(nativeId)?.cwd ?? cwd),
       offset,
       onLine: (line) => this.onTranscriptLine(nativeId, line),
+      onMoved: (path) => this.adoptLocation(nativeId, path),
     });
     if (this.modes.get(nativeId) === "remote") tail.pause();
     this.tails.set(nativeId, tail);
     tail.start();
+  }
+
+  /**
+   * The session's transcript is at `path`. When that is the project folder of
+   * another directory than the session is known to work in, Claude moved it
+   * there (`/cd`, into or out of a worktree): the session works in that
+   * directory now, and a takeover must resume it there, or Claude would open
+   * the copy the move left behind. Returns the session's directory.
+   */
+  private adoptLocation(nativeId: string, path: string): string | undefined {
+    const state = this.sessions.get(nativeId);
+    if (!state || basename(dirname(path)) === encodeProjectDir(state.cwd)) return state?.cwd;
+    const cwd = movedTo(path, state.cwd);
+    if (!cwd) {
+      // Followed all the same; only its directory stays what it was.
+      this.host?.log(`[claude] ${nativeId}: its transcript is now in ${basename(dirname(path))}, which names no directory this driver can read; keeping ${state.cwd}`);
+      return state.cwd;
+    }
+    if (cwd === state.cwd) return cwd;
+    this.host?.log(`[claude] ${nativeId}: moved from ${state.cwd} to ${cwd}`);
+    state.cwd = cwd;
+    this.host?.sessionSeen(this.id, { nativeId, cwd, createdAt: 0, updatedAt: 0 });
+    return cwd;
   }
 
   /** Desktop activity: what the TUI (or a plain `claude`) writes to the transcript. */
@@ -1417,18 +1475,22 @@ export class ClaudeDriver extends AcpDriver {
     await this.reconcileDesktopWriter(nativeId);
     const state = this.sessions.get(nativeId);
     if (this.modes.get(nativeId) === "remote" && state?.loaded) return;
-    const cwd = state?.cwd ?? "";
+    const transcript = findTranscript(this.configDir, nativeId, state?.cwd ?? "");
     // Claude writes nothing until the first message, and there is nothing to
     // resume without it: say so before the terminal gives the session up.
-    if (!state?.loaded && !findTranscript(this.configDir, nativeId, cwd)) {
+    if (!state?.loaded && !transcript) {
       throw RpcError.app("not_ready", "这个 Claude 会话还没有任何消息：先在电脑上发一条");
     }
+    // Claude resumes a session from the project folder of the directory it is given: the one its transcript is in now.
+    const cwd = (transcript ? this.adoptLocation(nativeId, transcript) : undefined) ?? state?.cwd ?? "";
     // Before a `linkshell claude` terminal steps aside: its Claude is the one to read.
     if (!state?.loaded) await this.followHolder(nativeId);
     const desktop = this.host?.desktop(this.id, nativeId);
     const policy = await this.resolveLaunchPolicy(nativeId, cwd, Boolean(desktop));
     // C2: Refuse remote takeover BEFORE yielding desktop when unrepresentable CLI restrictions apply.
     assertRemoteTakeoverCompatible(policy);
+    // (They go back to the terminal as written, on reclaim; what they mean isn't known, so they can't be given to the adapter's Claude.)
+    if (policy?.unknownFlags?.length) this.host?.log(`[claude] ${nativeId}: taken over without the launch flags this driver doesn't know (${policy.unknownFlags.join(" ")})`);
     let alsoOpenIn: "app" | "terminal" | undefined;
     if (desktop) {
       const outcome = await desktop.yield();
@@ -1604,6 +1666,29 @@ export class ClaudeDriver extends AcpDriver {
   }
 
   /**
+   * Whether the Claudes that have the session open are in a turn. Their own
+   * word comes first: "busy" or "waiting" is a turn however long the transcript
+   * has been quiet (a long command, a permission prompt, agents left working in
+   * the background), and so is a word this driver doesn't know. Only "idle"
+   * frees the session. The transcript's last message, with its quiet window,
+   * decides for a Claude that doesn't say (see turnInProgress).
+   */
+  private holdersWorking(holders: SessionHolder[], path: string): boolean {
+    switch (holdersActivity(holders)) {
+      case "waiting":
+      case "busy":
+        return true;
+      case "idle": {
+        // The record can lag the transcript by a write: a turn begun after it was last written is newer than its "idle".
+        const saidAt = Math.max(...holders.map((holder) => holder.statusAt ?? 0));
+        return statSync(path).mtimeMs > saidAt && turnInProgress(path, this.busyWindowMs);
+      }
+      default:
+        return turnInProgress(path, this.busyWindowMs);
+    }
+  }
+
+  /**
    * A session driven from a device that another Claude wrote to (the desktop
    * app, or a `claude` in a terminal, continued it): that process has the
    * conversation now, so stop writing to it and follow what it does instead.
@@ -1680,6 +1765,7 @@ export class ClaudeDriver extends AcpDriver {
     } finally {
       this.tickHolders = undefined;
       this.tickPsLines = undefined;
+      this.reportUnknowns();
     }
   }
 
@@ -1958,7 +2044,7 @@ export class ClaudeDriver extends AcpDriver {
     const holders = await this.foreignHolders(nativeId);
     if (holders.length > 0) {
       const where = holders.some((holder) => !isDesktopApp(holder)) ? "terminal" : "app";
-      return { where, working: turnInProgress(path, this.busyWindowMs) };
+      return { where, working: this.holdersWorking(holders, path) };
     }
     if (this.hasHolderRecords()) return undefined;
     // An older Claude keeps no such record: its command line, or a transcript it wrote moments ago, is the sign.
@@ -1977,14 +2063,14 @@ export class ClaudeDriver extends AcpDriver {
   }
 
   /** Processes with the session on their command line (`claude --resume <id>`): how an older Claude shows it. */
-  private async commandLineHolders(nativeId: string): Promise<number[]> {
+  private async commandLineHolders(nativeId: string, fresh = false): Promise<number[]> {
     try {
-      let lines = this.tickPsLines;
+      let lines = fresh ? undefined : this.tickPsLines;
       if (!lines) {
         // -ww: never truncate; the session id is at the end of long command lines.
         const { stdout } = await execFileAsync("/bin/ps", ["-Aww", "-o", "pid=,command="], { timeout: 5000, maxBuffer: 16 * 1024 * 1024 });
         lines = stdout.split("\n");
-        if (this.tickHolders) this.tickPsLines = lines;
+        if (this.tickHolders && !fresh) this.tickPsLines = lines;
       }
       const pids: number[] = [];
       for (const line of lines) {
@@ -2033,6 +2119,15 @@ export class ClaudeDriver extends AcpDriver {
  * after the adapter has deleted the transcript, bringing the file back. Removes
  * it again for a while after a delete.
  */
+/**
+ * The directory of the session whose transcript is at `path`, when that is
+ * not the project folder of `cwd`: Claude moved the session. Undefined when it
+ * hasn't moved, or the transcript names no directory that files there.
+ */
+function movedTo(path: string, cwd: string): string | undefined {
+  return basename(dirname(path)) === encodeProjectDir(cwd) ? undefined : transcriptCwd(path);
+}
+
 function sweepTranscript(path: string, forMs = 15_000): void {
   const sessionDir = path.replace(/\.jsonl$/, "");
   const until = Date.now() + forMs;

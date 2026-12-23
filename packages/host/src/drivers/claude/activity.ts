@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, join, relative } from "node:path";
 import type { SessionUpdate, ToolDetail, WorkflowAgentState, WorkflowPhase, WorkflowState } from "@linkshell/wire";
 import { lostSpawnDetail, nestChildUpdate, transcriptLine, TranscriptTail, type TranscriptLineResult } from "./transcript.js";
 import { ClaudeChildIndex, forkOwnLines, isClaudeFork, ownedFile, readClaudeTeam, type ClaudeChild } from "./children.js";
@@ -38,7 +38,7 @@ interface Worker {
 }
 
 /** `agents`: the background agents this sub-agent started and hasn't heard back from. */
-interface ChildReader { tail: TranscriptTail; revision: number; parent: string; agents: Set<string> }
+interface ChildReader { tail: TranscriptTail; revision: number; parent: string; agents: Set<string>; path: string }
 interface Teammate extends ClaudeChild { state: WorkflowAgentState; lastTs?: number; published?: string }
 
 interface Workflow {
@@ -55,6 +55,8 @@ interface Workflow {
   phases: Map<string, WorkflowPhase>;
   workers: Map<string, Worker>;
   journal?: TranscriptTail;
+  /** Where the journal is now: the session's folder can move. */
+  journalPath?: string;
   finalStamp?: string;
   published?: string;
 }
@@ -235,7 +237,7 @@ export class ClaudeActivity {
         this.teammates.set(parent, teammate);
       }
       const agent = teammate;
-      this.child(path, parent, () => this.options.desktop(), fork, agent ? (line, parsed) => {
+      this.child(sessionDir, path, parent, () => this.options.desktop(), fork, agent ? (line, parsed) => {
         if (!parsed.updates.length) return;
         agent.model ??= string(object(line.message)?.model);
         agent.lastTs = parsed.ts ?? agent.lastTs;
@@ -288,14 +290,18 @@ export class ClaudeActivity {
     agent.published = snapshot;
   }
 
-  private child(path: string, parent: string, enabled: () => boolean, fork: boolean, metadata?: (line: Json, parsed: TranscriptLineResult) => void): ChildReader {
-    let reader = this.children.get(path);
-    if (!reader) {
+  private child(sessionDir: string, path: string, parent: string, enabled: () => boolean, fork: boolean, metadata?: (line: Json, parsed: TranscriptLineResult) => void): ChildReader {
+    // By its place in the session's folder: that folder moves with the session (/cd, a worktree),
+    // and the same child under its new path is read on from where it was, not from its start.
+    const key = relative(sessionDir, path);
+    let reader = this.children.get(key);
+    if (reader) reader.path = path;
+    else {
       const hidden = new Set<string>();
       const seen = new Set<string>();
       const agents = new Set<string>();
       const own = fork ? forkOwnLines(parent) : undefined;
-      const tail = new TranscriptTail({ locate: () => path, offset: 0, onLine: (raw) => {
+      const tail = new TranscriptTail({ locate: () => reader!.path, offset: 0, onLine: (raw) => {
         if (own && !own(raw)) return;
         const parsed = transcriptLine(raw, { sidechain: true, hidden, seen, agents });
         const line = metadata ? json(raw) : undefined;
@@ -309,8 +315,8 @@ export class ClaudeActivity {
           if (nested) this.options.onUpdate(nested, parsed.ts);
         }
       } });
-      reader = { tail, revision: 0, parent, agents };
-      this.children.set(path, reader);
+      reader = { tail, revision: 0, parent, agents, path };
+      this.children.set(key, reader);
     }
     return reader;
   }
@@ -321,7 +327,8 @@ export class ClaudeActivity {
     if (runDir) {
       const path = join(runDir, "journal.jsonl");
       if (ownedFile(sessionDir, path)) {
-        run.journal ??= new TranscriptTail({ locate: () => path, offset: 0, onLine: (raw) => {
+        run.journalPath = path;
+        run.journal ??= new TranscriptTail({ locate: () => run.journalPath, offset: 0, onLine: (raw) => {
           const event = json(raw);
           if (!event || !safeId(event.agentId) || (event.type !== "started" && event.type !== "result")) return;
           let worker = run.workers.get(event.agentId);
@@ -358,7 +365,7 @@ export class ClaudeActivity {
       const childPath = runDir ? join(runDir, `agent-${worker.agentId}.jsonl`) : undefined;
       let revision = 0;
       if (childPath && ownedFile(sessionDir, childPath)) {
-        const child = this.child(childPath, call, () => true, false, (line) => {
+        const child = this.child(sessionDir, childPath, call, () => true, false, (line) => {
           worker.hasTranscript = true;
           const message = object(line.message);
           worker.startedAt ??= timestamp(line.timestamp);
