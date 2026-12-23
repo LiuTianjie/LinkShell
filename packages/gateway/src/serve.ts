@@ -31,6 +31,8 @@ export interface StartGatewayOptions {
   trustedProxies?: readonly string[];
   /** Connections one address may open per window (default 60 a minute). */
   wsConnectLimit?: { max: number; windowMs: number };
+  /** What may wait for slow receivers, and when one is closed; the relay's defaults when omitted. */
+  backlog?: Pick<GatewayOptions, "maxBufferedBytes" | "maxTotalBufferedBytes" | "stallMs" | "flowHighWaterBytes" | "flowLowWaterBytes" | "flowControl">;
   /** The watch's HTTPS transport; the defaults suit production, tests shrink them. */
   pollLimits?: Partial<PollLimits>;
   /** Opt-in startup guard refusing to start on a 0-row database (prevents mass unpairing on unmounted volumes). */
@@ -87,6 +89,7 @@ export async function startGateway(options: StartGatewayOptions): Promise<Runnin
     admissionCheckMs: options.admissionCheckMs,
     turn: options.turn,
     log: options.log,
+    ...options.backlog,
   });
   try {
     relay.store.verifyStartupGuard({
@@ -120,6 +123,7 @@ export async function startGateway(options: StartGatewayOptions): Promise<Runnin
     if (request.method === "GET" && pathOf(request) === "/healthz") {
       // Preserve `{ ok, version, relay, memoryMb }` for existing probes and expose operational metrics.
       const stats = relay.getStats();
+      const flow = relay.getFlowStats();
       const dbCounts = relay.store.counts();
       json(response, 200, {
         ok: true,
@@ -132,6 +136,8 @@ export async function startGateway(options: StartGatewayOptions): Promise<Runnin
         bufferedBytes: stats.bufferedBytes,
         rateLimitedCount: stats.rateLimitedCount,
         backpressureDrops: stats.backpressureDrops,
+        slowReceivers: flow.slowReceivers,
+        stallDrops: flow.stallDrops,
         db: {
           peersCount: dbCounts.peersCount,
           pairedLinksCount: dbCounts.pairedLinksCount,

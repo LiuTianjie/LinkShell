@@ -10,11 +10,14 @@ import {
   codeSecret,
   createIdentity,
   encodePairingLink,
+  FragmentAssembler,
+  PROGRESS_RECORD,
   RELAY_PATH,
   RelayClient,
   RelayRequestError,
   RpcError,
   toBase64,
+  TunnelOutbox,
   type GatewayStatus,
   type Identity,
   type PublicIdentity,
@@ -61,14 +64,34 @@ interface PendingPair {
   timer: ReturnType<typeof setTimeout>;
 }
 
+/** While a device's long message arrives in parts, it is told so this often: it hears nothing else meanwhile. */
+const PROGRESS_EVERY_MS = 1000;
+/** A device's queue this long means something keeps producing for a device that isn't taking it: said once in the log. */
+const QUEUE_NOTICE_CHARS = 32 * 1024 * 1024;
+
 interface Tunnel {
   channel: SecureChannel;
   deviceId: string;
   via: "paired" | "account";
   ch: string;
+  /** Set when the device agreed to long messages in parts: puts the ones it sends back together. */
+  parts?: FragmentAssembler;
+  progressAt: number;
   message?: (text: string) => void;
   close?: () => void;
   closed: boolean;
+}
+
+/**
+ * What this computer sends one device. The slow stretch is usually the gateway's connection to
+ * the device, which only the gateway sees: while it says the device is backed up, frames for it
+ * wait here instead of there, and everything that paces itself by `bufferedAmount` sees them.
+ */
+interface DeviceFlow {
+  outbox: TunnelOutbox<Tunnel>;
+  /** What waited for the device at the gateway when it last said `slow`; 0 once it says `ok`. */
+  reported: number;
+  noticed: boolean;
 }
 
 export interface GatewayLinkOptions {
@@ -130,6 +153,7 @@ export class GatewayLink {
   private revocationFlush?: Promise<void>;
   private pairing?: Pairing;
   private readonly tunnels = new Map<string, Tunnel>();
+  private readonly flows = new Map<string, DeviceFlow>();
   private readonly online = new Set<string>();
   private name: string;
   private namingConfigured: boolean;
@@ -166,6 +190,7 @@ export class GatewayLink {
       formFactor: options.formFactor,
       token: options.token,
       locked: options.locked,
+      flow: true,
       createSocket: (url) => new WebSocket(url, { perMessageDeflate: false }) as unknown as RelaySocket,
     });
     this.relay.onStatus((status, error) => {
@@ -181,10 +206,14 @@ export class GatewayLink {
       } else if (error && status === "offline") {
         this.options.log(`[gateway] ${error.code}: ${error.message}`);
         for (const tunnel of this.tunnels.values()) this.closeTunnel(tunnel, "gateway disconnected");
+        // What the gateway said about its devices was about connections that are gone with this one.
+        for (const flow of this.flows.values()) flow.outbox.clear();
+        this.flows.clear();
       }
       this.changed();
     });
     this.relay.onFrame((from, via, frame) => this.onFrame(from, via, frame));
+    this.relay.onFlow((deviceId, state, buffered) => this.onFlow(deviceId, state, buffered));
     this.relay.on("pair.request", (request) => void this.onPairRequest(request));
     this.relay.on("pair.done", (done) => this.onPairDone(done));
     this.relay.on("presence", ({ id, online }) => {
@@ -485,7 +514,8 @@ export class GatewayLink {
         }
         let answer;
         try {
-          answer = answerTunnel(this.identity, device, frame);
+          // Parts only through a gateway that won't close the device for the backlog they make.
+          answer = answerTunnel(this.identity, device, frame, { fragments: this.relay.flowControlled });
         } catch {
           this.relay.send(from.id, { k: "refuse", ch: frame.ch, code: "bad_hello", message: "加密握手失败，请重新配对" });
           return;
@@ -497,8 +527,17 @@ export class GatewayLink {
         for (const stale of held.slice(0, Math.max(0, held.length - MAX_TUNNELS_PER_DEVICE + 1))) {
           this.closeTunnel(stale, "superseded by a newer channel", true);
         }
-        const tunnel: Tunnel = { channel: answer.channel, deviceId: from.id, via, ch: frame.ch, closed: false };
+        const tunnel: Tunnel = {
+          channel: answer.channel,
+          deviceId: from.id,
+          via,
+          ch: frame.ch,
+          parts: answer.fragments ? new FragmentAssembler() : undefined,
+          progressAt: 0,
+          closed: false,
+        };
         this.tunnels.set(key, tunnel);
+        const flow = this.flowFor(from.id);
         if (!this.relay.send(from.id, answer.welcome)) {
           this.closeTunnel(tunnel, "gateway send failed");
           return;
@@ -506,13 +545,19 @@ export class GatewayLink {
         this.options.serve({
           local: false,
           deviceId: from.id,
-          bufferedAmount: () => this.relay.bufferedAmount,
+          // The whole way to the device, not just this computer's own socket: what waits here for
+          // it, and what the gateway last said waits there.
+          bufferedAmount: () => this.relay.bufferedAmount + flow.outbox.queued + flow.reported,
           send: (text) => {
             if (tunnel.closed) return;
-            // Dropping a sealed frame desynchronizes the ordered SecureChannel counter, so close
-            // immediately if the gateway link cannot accept the write.
-            if (!this.relay.send(from.id, { k: "data", ch: frame.ch, box: tunnel.channel.seal(text) })) {
-              this.closeTunnel(tunnel, "gateway send failed");
+            if (!flow.outbox.send(tunnel, text, tunnel.parts !== undefined)) {
+              // As before parts: a message past what one frame holds never arrives, and its request times out.
+              this.options.log(`[gateway] a ${text.length}-character message for ${from.id.slice(0, 8)} is longer than a channel carries; not sent`);
+              return;
+            }
+            if (!flow.noticed && flow.outbox.queued > QUEUE_NOTICE_CHARS) {
+              flow.noticed = true;
+              this.options.log(`[gateway] ${flow.outbox.queued} characters wait for ${from.id.slice(0, 8)}, which is taking them slowly`);
             }
           },
           close: () => this.closeTunnel(tunnel, "closed by host", true),
@@ -527,15 +572,21 @@ export class GatewayLink {
           this.closeUnknown(from, via, frame.ch);
           return;
         }
-        let text: string;
+        let text: string | undefined;
         try {
           text = tunnel.channel.open(frame.box);
+          if (tunnel.parts) text = tunnel.parts.accept(text);
         } catch {
-          // Tampered, replayed or out of order: the channel can't be trusted any more.
+          // Tampered, replayed or out of order, or a part that can't follow the last: the channel can't be trusted any more.
           this.closeTunnel(tunnel, "bad frame", true);
           return;
         }
-        tunnel.message?.(text);
+        if (text !== undefined) tunnel.message?.(text);
+        else if (tunnel.parts && tunnel.parts.pending > 0 && Date.now() - tunnel.progressAt >= PROGRESS_EVERY_MS) {
+          // The device's pings and heartbeats are queued behind its own upload: this is what it hears instead.
+          tunnel.progressAt = Date.now();
+          this.flows.get(from.id)?.outbox.send(tunnel, PROGRESS_RECORD, true);
+        }
         return;
       }
       case "close": {
@@ -578,12 +629,60 @@ export class GatewayLink {
     this.relay.send(from.id, { k: "close", ch, reason: "unknown channel" });
   }
 
+  private flowFor(deviceId: string): DeviceFlow {
+    let flow = this.flows.get(deviceId);
+    if (flow) return flow;
+    const outbox = new TunnelOutbox<Tunnel>({
+      // Sealed as it leaves, so the channel's counter follows the order on the wire.
+      write: (tunnel, record) => this.relay.send(tunnel.deviceId, { k: "data", ch: tunnel.ch, box: tunnel.channel.seal(record) }),
+      buffered: () => this.relay.bufferedAmount,
+      // A record that didn't leave is missing from the channel for good.
+      failed: (tunnel) => this.closeTunnel(tunnel, "gateway send failed"),
+    });
+    this.flows.set(deviceId, (flow = { outbox, reported: 0, noticed: false }));
+    return flow;
+  }
+
+  /** The gateway on what waits there for a device this computer sends to. Gateways from before `flow` never say. */
+  private onFlow(deviceId: string, state: "slow" | "ok", buffered: number): void {
+    if (state === "slow") {
+      const flow = this.flowFor(deviceId);
+      flow.reported = Math.max(0, buffered);
+      flow.outbox.hold(true);
+      return;
+    }
+    const flow = this.flows.get(deviceId);
+    if (!flow) return;
+    flow.reported = 0;
+    flow.noticed = false;
+    flow.outbox.hold(false);
+    this.releaseFlow(deviceId);
+  }
+
+  /** Forgets a device that has no channel here and isn't backed up. */
+  private releaseFlow(deviceId: string): void {
+    const flow = this.flows.get(deviceId);
+    if (!flow || flow.outbox.holding || flow.outbox.queued > 0) return;
+    for (const tunnel of this.tunnels.values()) if (tunnel.deviceId === deviceId) return;
+    flow.outbox.clear();
+    this.flows.delete(deviceId);
+  }
+
   private closeTunnel(tunnel: Tunnel, reason: string, notify = false): void {
     if (tunnel.closed) return;
     tunnel.closed = true;
     this.tunnels.delete(`${tunnel.deviceId}:${tunnel.ch}`);
+    const flow = this.flows.get(tunnel.deviceId);
+    if (flow) {
+      // Told of the close, the device should first get what was sent before it; one that is backed up
+      // gets the close alone, and asks again for what it misses.
+      if (notify && !flow.outbox.holding) flow.outbox.flush(tunnel);
+      flow.outbox.drop(tunnel);
+    }
+    tunnel.parts?.clear();
     if (notify) this.relay.send(tunnel.deviceId, { k: "close", ch: tunnel.ch, reason });
     tunnel.close?.();
+    this.releaseFlow(tunnel.deviceId);
   }
 
   private async refreshPresence(): Promise<void> {

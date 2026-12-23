@@ -10,6 +10,7 @@ import {
   type RelayMethods,
   type TunnelFrame,
 } from "./relay.js";
+import { SendProgress } from "./tunnel-stream.js";
 
 // One connection from a machine or device to a v2 gateway: authenticates,
 // reconnects, makes control requests and carries tunnel frames. Runs on
@@ -41,6 +42,8 @@ export interface RelayClientOptions {
   token?: () => Promise<string | undefined> | string | undefined;
   /** A machine with an access password (read at each connection). */
   locked?: () => boolean;
+  /** Ask the gateway to say when what this peer sends to another is piling up there (`onFlow`). */
+  flow?: boolean;
   createSocket: (url: string) => RelaySocket;
   minBackoffMs?: number;
   maxBackoffMs?: number;
@@ -49,6 +52,7 @@ export interface RelayClientOptions {
    * How often to ping the gateway while online (default 10 s; 0 disables). A connection that
    * hears nothing for 2.5× this interval (~25–30 s) is taken for dead: after a network change
    * or a sleep the socket can look open for minutes while the gateway has long dropped it.
+   * One whose send buffer is draining is not: its pings wait behind what it is sending.
    */
   pingMs?: number;
 }
@@ -87,13 +91,19 @@ export class RelayClient {
   /** When the current socket last received anything. */
   private heardAt = 0;
   private heardSeq = 0;
+  /** When the current socket was last seen writing out a backlog of its own. */
+  private sendingAt = 0;
+  private progress = new SendProgress();
   private nextId = 1;
   private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private readonly statusListeners = new Set<(status: RelayStatus, error?: { code: string; message: string }) => void>();
   private readonly frameListeners = new Set<(from: PublicIdentity, via: "paired" | "account", frame: TunnelFrame) => void>();
   private readonly undeliverableListeners = new Set<(to: string, reason: string, channel?: string) => void>();
+  private readonly flowListeners = new Set<(to: string, state: "slow" | "ok", buffered: number) => void>();
   private readonly eventListeners = new Map<string, Set<(data: unknown) => void>>();
   private readonly waiters = new Set<() => void>();
+  /** The gateway of the current connection said `flow` in `ready`: long messages may cross it in parts. */
+  private gatewayFlow = false;
   /** Account the gateway recognised on the last connection. */
   account?: { userId: string; email?: string; membershipActive?: boolean };
   lastError?: { code: string; message: string };
@@ -106,6 +116,11 @@ export class RelayClient {
 
   get identity(): PublicIdentity {
     return publicIdentity(this.options.identity);
+  }
+
+  /** Whether this gateway keeps slow receivers connected (see `ready.flow`). False while not online. */
+  get flowControlled(): boolean {
+    return this.statusValue === "online" && this.gatewayFlow;
   }
 
   /** Unflushed bytes queued on the underlying WebSocket, for upstream backpressure. */
@@ -126,6 +141,12 @@ export class RelayClient {
   onUndeliverable(listener: (to: string, reason: string, channel?: string) => void): () => void {
     this.undeliverableListeners.add(listener);
     return () => this.undeliverableListeners.delete(listener);
+  }
+
+  /** The gateway's word on a peer this one sends to: backed up (`slow`) or drained (`ok`). Only with `flow`. */
+  onFlow(listener: (to: string, state: "slow" | "ok", buffered: number) => void): () => void {
+    this.flowListeners.add(listener);
+    return () => this.flowListeners.delete(listener);
   }
 
   on<N extends keyof RelayEvents>(name: N, listener: (data: RelayEvents[N]) => void): () => void {
@@ -198,6 +219,7 @@ export class RelayClient {
     }
     const socket = this.socket;
     const seen = this.heardSeq;
+    this.sending(socket);
     if (!this.sendFrame({ t: "ping" })) {
       this.drop(socket, "网关没有响应");
       return;
@@ -206,7 +228,8 @@ export class RelayClient {
     this.probeTimer = setTimeout(() => {
       this.probeTimer = undefined;
       this.probeDeadline = 0;
-      if (this.socket === socket && this.heardSeq === seen) this.drop(socket, "网关没有响应");
+      // The ping is behind whatever this side is still sending: a buffer that drained since is an answer too.
+      if (this.socket === socket && this.heardSeq === seen && !this.sending(socket)) this.drop(socket, "网关没有响应");
     }, timeoutMs);
   }
 
@@ -271,11 +294,20 @@ export class RelayClient {
   private sendFrame(frame: ClientFrame): boolean {
     if (!this.socket || this.socket.readyState !== OPEN) return false;
     try {
-      this.socket.send(JSON.stringify(frame));
+      const text = JSON.stringify(frame);
+      this.socket.send(text);
+      this.progress.wrote(text.length);
       return true;
     } catch {
       return false;
     }
+  }
+
+  /** Looks at the send buffer; true when it shrank by real writes since the last look. */
+  private sending(socket: RelaySocket): boolean {
+    const advanced = this.progress.look(socket.bufferedAmount);
+    if (advanced) this.sendingAt = Date.now();
+    return advanced;
   }
 
   private replaceAndOpen(reason: string): void {
@@ -332,6 +364,8 @@ export class RelayClient {
     const now = Date.now();
     this.openedAt = now;
     this.heardAt = now;
+    this.sendingAt = 0;
+    this.progress = new SendProgress();
     this.clearHandshakeTimer();
     this.handshakeTimer = setTimeout(() => {
       this.handshakeTimer = undefined;
@@ -424,6 +458,7 @@ export class RelayClient {
           this.clearHandshakeTimer();
           this.attempt = 0;
           this.onlineAt = Date.now();
+          this.gatewayFlow = (frame.flow ?? 0) >= 1;
           this.account = frame.userId
             ? {
                 userId: frame.userId,
@@ -467,6 +502,9 @@ export class RelayClient {
         }
         case "undeliverable":
           for (const listener of this.undeliverableListeners) listener(frame.to, frame.reason, frame.channel);
+          return;
+        case "flow":
+          for (const listener of this.flowListeners) listener(frame.to, frame.state, frame.buffered);
           return;
         case "error":
           fatal = { code: frame.code, message: frame.message };
@@ -525,8 +563,9 @@ export class RelayClient {
       // socket says, ask the gateway before trusting it.
       const slept = now - tickAt > every * 2;
       tickAt = now;
+      this.sending(socket);
       // Detect silent half-open TCP drops within ~25–30s (at default 10s ping cadence).
-      if (now - this.heardAt > every * 2.5) {
+      if (now - Math.max(this.heardAt, this.sendingAt) > every * 2.5) {
         this.drop(socket, "网关没有响应");
         return;
       }
@@ -594,6 +633,7 @@ export class RelayClient {
       ...(this.options.role === "machine" && this.options.formFactor && !locked ? { formFactor: this.options.formFactor } : {}),
       token,
       ...(locked ? { locked: true } : {}),
+      ...(this.options.flow ? { flow: 1 } : {}),
     });
   }
 

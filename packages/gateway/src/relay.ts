@@ -46,10 +46,29 @@ export interface GatewayOptions {
   /** The TURN server peers may use for video that finds no direct path (`turn.credentials`). */
   turn?: TurnOptions;
   /**
-   * How much may wait to be written to one receiver before the gateway closes
-   * that slow receiver with 1013/backpressure and returns `undeliverable` (default 4 MB).
+   * The most that may wait to be written to one receiver. A frame that would take it past this
+   * closes the receiver with 1013/backpressure and returns `undeliverable` (default 64 MB: the
+   * largest frame a peer may send, and room beside it). Below it a receiver is closed for not
+   * taking anything (`stallMs`), never for being slow.
    */
   maxBufferedBytes?: number;
+  /**
+   * The most that may wait for all receivers together (default 256 MB). Past it the receiver whose
+   * backlog would hold the most memory for the longest is closed, until the rest fits.
+   */
+  maxTotalBufferedBytes?: number;
+  /** A backlog none of which was written for this long closes its receiver (default 30 s). */
+  stallMs?: number;
+  /**
+   * A receiver with more than this waiting is `slow` (default 1 MB): senders that said `flow` are
+   * told, and told `ok` once it is back under `flowLowWaterBytes` (default 256 KB).
+   */
+  flowHighWaterBytes?: number;
+  flowLowWaterBytes?: number;
+  /** How often backlogs are looked at, while there are any (default 50 ms). */
+  flowCheckMs?: number;
+  /** `false`: never send `flow` frames, as a gateway from before them. The closing rules stay. */
+  flowControl?: boolean;
   /**
    * Grace period after sending 1013/backpressure before hard-terminating a receiver that does
    * not finish the close handshake (default 1500 ms; 0 terminates immediately).
@@ -104,6 +123,33 @@ interface Peer {
   /** Pre-serialized `"from"` frame prefixes to avoid re-encoding identity metadata per routed frame. */
   fromPrefixPaired: string;
   fromPrefixAccount: string;
+  /** It said `flow` in `auth`: it is told when a peer it sends to backs up. */
+  flow: boolean;
+  /** Set while frames routed to it wait to be written. */
+  backlog?: Backlog;
+}
+
+/** What is known about a receiver that has routed frames waiting. */
+interface Backlog {
+  /** Above the high-water mark and not yet back under the low one. */
+  slow: boolean;
+  /** Senders told `slow`, owed an `ok`. */
+  told: Set<Peer>;
+  /** `bufferedAmount` at the last look, and what was routed to it since. */
+  seen: number;
+  routed: number;
+  lookedAt: number;
+  /** When some of it was last written out. */
+  progressAt: number;
+  /** Bytes a second it has been taking lately; 0 when none. */
+  rate: number;
+}
+
+export interface GatewayFlowStats {
+  /** Receivers with more waiting than the high-water mark. */
+  slowReceivers: number;
+  /** Receivers closed because their backlog stopped moving. */
+  stallDrops: number;
 }
 
 interface Offer {
@@ -125,7 +171,12 @@ class RelayError extends Error {
 const AUTH_TIMEOUT_MS = 10_000;
 const PAIR_DECISION_MS = 30_000;
 const MAX_CLAIM_ATTEMPTS = 8;
-const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+const MAX_BUFFERED_BYTES = 64 * 1024 * 1024;
+const MAX_TOTAL_BUFFERED_BYTES = 256 * 1024 * 1024;
+const STALL_MS = 30_000;
+const FLOW_HIGH_WATER_BYTES = 1024 * 1024;
+const FLOW_LOW_WATER_BYTES = 256 * 1024;
+const FLOW_CHECK_MS = 50;
 const BACKPRESSURE_TERMINATE_MS = 1_500;
 const IDLE_CHECKPOINT_MS = 5 * 60_000;
 
@@ -158,6 +209,10 @@ export class Gateway {
   private lastCheckpointAt = 0;
   private rateLimitedCount = 0;
   private backpressureDrops = 0;
+  private stallDrops = 0;
+  /** Receivers with routed frames waiting; the timer runs only while there are any. */
+  private readonly backlogged = new Set<Peer>();
+  private flowTimer?: ReturnType<typeof setInterval>;
   /** Sockets that answered the last ping. */
   private readonly alive = new WeakSet<GatewaySocket>();
   private stopped = false;
@@ -250,6 +305,13 @@ export class Gateway {
     };
   }
 
+  /** Counters for the backlog rules, beside `getStats()`. */
+  getFlowStats(): GatewayFlowStats {
+    let slowReceivers = 0;
+    for (const peer of this.backlogged) if (peer.backlog?.slow) slowReceivers += 1;
+    return { slowReceivers, stallDrops: this.stallDrops };
+  }
+
   /** Drops connections that didn't answer the previous ping, pings the rest; forgets what has run out. */
   private sweep(): void {
     const now = Date.now();
@@ -261,7 +323,10 @@ export class Gateway {
       if (this.options.admit && this.options.admissionCheckMs !== undefined && peer.record.role === "machine" && now - peer.admissionCheckedAt >= this.options.admissionCheckMs) {
         void this.checkAdmission(peer).catch((error) => this.log(`admission recheck failed: ${String(error)}`));
       }
-      if (!this.alive.has(peer.socket)) {
+      // A receiver working through a backlog gets this ping, and so answers it, only after the
+      // backlog: bytes leaving for it are the sign of life meanwhile.
+      const draining = peer.backlog !== undefined && now - peer.backlog.progressAt < (this.options.heartbeatMs ?? 30_000);
+      if (!this.alive.has(peer.socket) && !draining) {
         try {
           peer.socket.terminate();
         } catch {
@@ -291,6 +356,9 @@ export class Gateway {
     this.stopped = true;
     clearInterval(this.heartbeat);
     this.heartbeat = undefined;
+    clearInterval(this.flowTimer);
+    this.flowTimer = undefined;
+    this.backlogged.clear();
     for (const timer of this.pendingTerminations.values()) clearTimeout(timer);
     this.pendingTerminations.clear();
     for (const timer of this.authTimers.values()) clearTimeout(timer);
@@ -424,6 +492,8 @@ export class Gateway {
     send({ t: "challenge", nonce });
 
     socket.on("message", async (data) => {
+      // A peer sending a long message answers pings only between its frames; what it sends says as much.
+      this.alive.add(socket);
       if (!peer) {
         const byteLength = typeof data === "string"
           ? Buffer.byteLength(data)
@@ -497,6 +567,8 @@ export class Gateway {
           userId: peer.record.userId,
           email: peer.email,
           ...(authenticated.membershipActive !== undefined ? { membershipActive: authenticated.membershipActive } : {}),
+          // Not on the watch's polled transport: its channels never split messages, and its frames stay as they were.
+          ...(this.options.flowControl !== false && !this.pollSockets.has(socket) ? { flow: 1 } : {}),
         });
         if (socket.readyState !== WebSocket.OPEN) return;
         socket.authenticated?.();
@@ -608,6 +680,7 @@ export class Gateway {
       admissionCheckedAt: Date.now(),
       fromPrefixPaired: `{"t":"from","from":${fromJson},"via":"paired","d":`,
       fromPrefixAccount: `{"t":"from","from":${fromJson},"via":"account","d":`,
+      flow: (frame.flow ?? 0) >= 1,
     };
     this.peers.set(record.id, peer);
     // One live connection per identity: the newest wins.
@@ -617,6 +690,8 @@ export class Gateway {
     // replaces) and devices (when a machine replaces) drop stale channels right away instead of
     // waiting for ping timeouts.
     if (previous) this.announce(record, false);
+    // What waited for the old connection is gone with it; nobody should go on waiting for it to drain.
+    if (previous) this.forgetBacklog(previous);
     this.log(`${role} ${record.id.slice(0, 8)} "${record.name}" online${userId ? " (account)" : ""}`);
     return { peer, membershipActive };
   }
@@ -673,45 +748,15 @@ export class Gateway {
     const limit = this.options.maxBufferedBytes ?? MAX_BUFFERED_BYTES;
     const frame = `${via === "paired" ? from.fromPrefixPaired : from.fromPrefixAccount}${JSON.stringify(data)}}`;
     const buffered = target.socket.bufferedAmount;
+    const bytes = buffered > 0 || target.backlog ? Buffer.byteLength(frame) : 0;
     if (
       buffered > limit ||
-      (buffered > 0 && buffered + Buffer.byteLength(frame) > limit)
+      (buffered > 0 && buffered + bytes > limit)
     ) {
-      // Never pause the sender's multiplexed socket: closing only the slow receiver avoids
-      // freezing other devices and heartbeats sharing the machine's WebSocket.
-      // Send 1013 so live clients know why they were disconnected, then force-terminate if
-      // the peer is TCP-dead and never completes the closing handshake.
-      this.backpressureDrops += 1;
-      this.log(`${target.record.role} ${target.record.id.slice(0, 8)} can't keep up; closing it`);
-      this.dropPeer(target);
-      try {
-        target.socket.close(1013, "backpressure");
-      } catch {
-        // Socket already closing/closed.
-      }
-      const graceMs = this.options.backpressureTerminateMs ?? BACKPRESSURE_TERMINATE_MS;
-      if (graceMs <= 0) {
-        try {
-          target.socket.terminate();
-        } catch {
-          // Socket already gone.
-        }
-      } else {
-        const previous = this.pendingTerminations.get(target.socket);
-        if (previous) clearTimeout(previous);
-        const terminateTimer = setTimeout(() => {
-          this.pendingTerminations.delete(target.socket);
-          if (target.socket.readyState !== WebSocket.CLOSED) {
-            try {
-              target.socket.terminate();
-            } catch {
-              // Socket already gone.
-            }
-          }
-        }, graceMs);
-        terminateTimer.unref();
-        this.pendingTerminations.set(target.socket, terminateTimer);
-      }
+      // Never pause the sender's multiplexed socket: closing only the receiver that is past the
+      // limit avoids freezing other devices and heartbeats sharing the machine's WebSocket.
+      this.log(`${target.record.role} ${target.record.id.slice(0, 8)} has ${buffered} bytes waiting, past the limit; closing it`);
+      this.closeBacklogged(target, "backpressure");
       return undeliverable("backpressure");
     }
     this.options.onRouted?.(frame);
@@ -727,6 +772,169 @@ export class Gateway {
       }
       return undeliverable("offline");
     }
+    const waiting = target.socket.bufferedAmount;
+    if (waiting <= 0) return;
+    const backlog = this.watch(target, waiting, bytes);
+    if (waiting > (this.options.flowHighWaterBytes ?? FLOW_HIGH_WATER_BYTES)) backlog.slow = true;
+    if (backlog.slow && from.flow && this.options.flowControl !== false && !backlog.told.has(from)) {
+      backlog.told.add(from);
+      this.tellFlow(from, target, "slow", waiting);
+    }
+    if (this.fitTotal().has(target)) return undeliverable("backpressure");
+  }
+
+  // ── backlogs ──────────────────────────────────────────────────────
+  //
+  // A receiver on a slow link is not a broken one. What waits for it is bounded by its senders
+  // slowing down (those that can be told), and it is closed only when nothing reaches it at all,
+  // or when holding what waits for it would cost the gateway its memory.
+
+  /** Starts, or carries on, watching what waits for `peer`; `bytes` were just routed to it. */
+  private watch(peer: Peer, waiting: number, bytes: number): Backlog {
+    if (peer.backlog) {
+      peer.backlog.routed += bytes;
+      return peer.backlog;
+    }
+    const now = Date.now();
+    const backlog: Backlog = { slow: false, told: new Set(), seen: waiting, routed: 0, lookedAt: now, progressAt: now, rate: 0 };
+    peer.backlog = backlog;
+    this.backlogged.add(peer);
+    if (!this.flowTimer) {
+      this.flowTimer = setInterval(() => this.lookAtBacklogs(), this.options.flowCheckMs ?? FLOW_CHECK_MS);
+      this.flowTimer.unref();
+    }
+    return backlog;
+  }
+
+  /** Stops watching `peer` and releases the senders waiting for it to drain. */
+  private forgetBacklog(peer: Peer): void {
+    const backlog = peer.backlog;
+    if (!backlog) return;
+    peer.backlog = undefined;
+    this.backlogged.delete(peer);
+    for (const sender of backlog.told) this.tellFlow(sender, peer, "ok", 0);
+    if (this.backlogged.size === 0) {
+      clearInterval(this.flowTimer);
+      this.flowTimer = undefined;
+    }
+  }
+
+  private tellFlow(sender: Peer, receiver: Peer, state: "slow" | "ok", buffered: number): void {
+    if (this.peers.get(sender.record.id) !== sender || sender.socket.readyState !== WebSocket.OPEN) return;
+    try {
+      sender.socket.send(JSON.stringify({ t: "flow", to: receiver.record.id, state, buffered } satisfies ServerFrame));
+    } catch {
+      // Sender socket failed concurrently; its error/close handler cleans up.
+    }
+  }
+
+  private lookAtBacklogs(): void {
+    const now = Date.now();
+    const low = this.options.flowLowWaterBytes ?? FLOW_LOW_WATER_BYTES;
+    const stallMs = this.options.stallMs ?? STALL_MS;
+    for (const peer of [...this.backlogged]) {
+      const backlog = peer.backlog;
+      if (!backlog || this.peers.get(peer.record.id) !== peer || peer.socket.readyState !== WebSocket.OPEN) {
+        this.forgetBacklog(peer);
+        continue;
+      }
+      const waiting = peer.socket.bufferedAmount;
+      // Frames routed since the last look are counted, the gateway's own small ones are not: that
+      // can only make a receiver look a little slower than it is.
+      const written = backlog.seen + backlog.routed - waiting;
+      const elapsed = Math.max(1, now - backlog.lookedAt);
+      if (written > 0) backlog.progressAt = now;
+      const rate = (Math.max(0, written) * 1000) / elapsed;
+      backlog.rate = backlog.rate > 0 ? backlog.rate * 0.7 + rate * 0.3 : rate;
+      backlog.seen = waiting;
+      backlog.routed = 0;
+      backlog.lookedAt = now;
+      if (waiting <= 0) {
+        this.forgetBacklog(peer);
+        continue;
+      }
+      if (backlog.slow && waiting <= low) {
+        backlog.slow = false;
+        for (const sender of backlog.told) this.tellFlow(sender, peer, "ok", waiting);
+        backlog.told.clear();
+      }
+      // The watch's transport is polled, not written: it has its own rules for one that stops asking (`poll.ts`).
+      if (now - backlog.progressAt >= stallMs && !this.pollSockets.has(peer.socket)) {
+        this.stallDrops += 1;
+        this.log(`${peer.record.role} ${peer.record.id.slice(0, 8)} took nothing of ${waiting} waiting bytes for ${Math.round(stallMs / 1000)} s; closing it`);
+        this.closeBacklogged(peer, "stalled");
+      }
+    }
+    this.fitTotal();
+  }
+
+  /** Closes receivers until what waits for the rest fits the gateway's memory; returns those closed. */
+  private fitTotal(): Set<Peer> {
+    const closed = new Set<Peer>();
+    const limit = this.options.maxTotalBufferedBytes ?? MAX_TOTAL_BUFFERED_BYTES;
+    for (;;) {
+      let total = 0;
+      let worst: Peer | undefined;
+      let worstCost = -1;
+      let worstWaiting = 0;
+      for (const peer of this.backlogged) {
+        const waiting = peer.socket.bufferedAmount;
+        total += waiting;
+        if (this.pollSockets.has(peer.socket)) continue;
+        // Memory held times how long it will be held: a large backlog that drains fast costs less
+        // than a smaller one that doesn't drain. One that isn't moving costs the most; of those, the largest.
+        const rate = peer.backlog?.rate ?? 0;
+        const cost = rate > 0 ? (waiting * waiting) / rate : Number.POSITIVE_INFINITY;
+        if (cost > worstCost || (cost === worstCost && waiting > worstWaiting)) {
+          worst = peer;
+          worstCost = cost;
+          worstWaiting = waiting;
+        }
+      }
+      if (total <= limit || !worst) return closed;
+      this.log(`${total} bytes wait for receivers, past the gateway's limit; closing ${worst.record.role} ${worst.record.id.slice(0, 8)} (${worstWaiting} bytes)`);
+      this.closeBacklogged(worst, "gateway busy");
+      closed.add(worst);
+    }
+  }
+
+  /**
+   * Closes a receiver over what waits for it. 1013 tells a live client why; one that is TCP-dead
+   * never completes the closing handshake, so it is terminated after a grace period.
+   */
+  private closeBacklogged(target: Peer, reason: "backpressure" | "stalled" | "gateway busy"): void {
+    this.backpressureDrops += 1;
+    this.dropPeer(target);
+    // Also when it was no longer the connection registered for its peer, which `dropPeer` leaves alone.
+    this.forgetBacklog(target);
+    try {
+      target.socket.close(1013, reason);
+    } catch {
+      // Socket already closing/closed.
+    }
+    const graceMs = this.options.backpressureTerminateMs ?? BACKPRESSURE_TERMINATE_MS;
+    if (graceMs <= 0) {
+      try {
+        target.socket.terminate();
+      } catch {
+        // Socket already gone.
+      }
+      return;
+    }
+    const previous = this.pendingTerminations.get(target.socket);
+    if (previous) clearTimeout(previous);
+    const terminateTimer = setTimeout(() => {
+      this.pendingTerminations.delete(target.socket);
+      if (target.socket.readyState !== WebSocket.CLOSED) {
+        try {
+          target.socket.terminate();
+        } catch {
+          // Socket already gone.
+        }
+      }
+    }, graceMs);
+    terminateTimer.unref();
+    this.pendingTerminations.set(target.socket, terminateTimer);
   }
 
   private dropPeer(peer: Peer): void {
@@ -742,6 +950,8 @@ export class Gateway {
     }
     this.store.touch(peer.record.id);
     this.announce(peer.record, false);
+    // After the presence event: a sender drops what it queued for this peer instead of sending it now.
+    this.forgetBacklog(peer);
   }
 
   private pruneTurnTimes(now: number, id?: string): void {

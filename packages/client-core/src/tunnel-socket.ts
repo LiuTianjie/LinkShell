@@ -1,4 +1,15 @@
-import { idOf, openTunnel, randomBytes, toBase64, type Identity, type PublicIdentity, type RelayClient, type SecureChannel } from "@linkshell/wire";
+import {
+  FragmentAssembler,
+  idOf,
+  openTunnel,
+  randomBytes,
+  toBase64,
+  TunnelOutbox,
+  type Identity,
+  type PublicIdentity,
+  type RelayClient,
+  type SecureChannel,
+} from "@linkshell/wire";
 import type { SocketLike } from "./host-link.js";
 import { t } from "./i18n.js";
 
@@ -20,17 +31,28 @@ export class TunnelSocket implements SocketLike {
 
   private readonly ch = toBase64(randomBytes(12));
   private channel?: SecureChannel;
+  /** Set when the computer agreed to long messages in parts; a computer from before them never does. */
+  private parts?: FragmentAssembler;
   private cleanup: (() => void)[] = [];
   private timer?: ReturnType<typeof setTimeout>;
+  /** One long message leaves as many frames, each sealed as it goes so the channel's counter follows the wire. */
+  private readonly outbox = new TunnelOutbox<TunnelSocket>({
+    write: (_owner, record) => this.channel !== undefined && this.relay.send(this.machine.id, { k: "data", ch: this.ch, box: this.channel.seal(record) }) !== false,
+    buffered: () => this.relay.bufferedAmount ?? 0,
+    // Never silently drop a record: the channel would be missing a message for good.
+    failed: () => this.fail("与网关的连接断开了"),
+  });
 
+  /** What this channel has still to get out: here, and in the gateway connection it shares. */
   get bufferedAmount(): number {
-    return this.relay.bufferedAmount ?? 0;
+    return (this.relay.bufferedAmount ?? 0) + this.outbox.queued;
   }
 
   constructor(
     private readonly relay: RelayClient,
     device: Identity,
     private readonly machine: PublicIdentity,
+    options: { /** `false` sends and expects whole messages only, as apps before parts did. */ fragments?: boolean } = {},
   ) {
     // The id is the hash of the signing key: a key that doesn't hash to it isn't this computer's.
     if (idOf(machine.signKey) !== machine.id) {
@@ -38,33 +60,38 @@ export class TunnelSocket implements SocketLike {
       queueMicrotask(() => this.fail("电脑的身份校验没有通过，请重新配对", "bad_identity"));
       return;
     }
-    const opening = openTunnel(device, machine, this.ch);
+    let opening: ReturnType<typeof openTunnel> | undefined;
     let helloSent = false;
     this.cleanup.push(
       relay.onFrame((from, _via, frame) => {
         if (from.id !== machine.id || frame.ch !== this.ch) return;
         switch (frame.k) {
           case "welcome":
+            if (!opening) return;
             try {
               this.channel = opening.accept(frame);
             } catch (error) {
               this.fail(error instanceof Error ? error.message : String(error));
               return;
             }
+            if (opening.fragments(frame)) this.parts = new FragmentAssembler();
             clearTimeout(this.timer);
             this.readyState = OPEN;
             this.onopen?.({});
             return;
           case "data": {
             if (!this.channel) return;
-            let text: string;
+            let text: string | undefined;
             try {
               text = this.channel.open(frame.box);
+              if (this.parts) text = this.parts.accept(text);
             } catch {
               this.fail("收到的数据校验失败，连接已断开");
               return;
             }
-            this.onmessage?.({ data: text });
+            // A part of a message still arriving. An empty message says so: `RpcPeer` skips it, a
+            // `HostLink` counts it as a sign of life, and sockets wrapping this one pass it on as they are.
+            this.onmessage?.({ data: text ?? "" });
             return;
           }
           case "refuse":
@@ -120,6 +147,8 @@ export class TunnelSocket implements SocketLike {
         this.fail(relay.lastError?.message ?? "连不上网关");
         return;
       }
+      // Parts are offered only through a gateway that says it won't close a peer for the backlog they make.
+      opening = openTunnel(device, machine, this.ch, { fragments: (options.fragments ?? true) && relay.flowControlled === true });
       helloSent = true;
       if (relay.send(machine.id, opening.hello) === false) {
         this.fail("与网关的连接断开了");
@@ -132,15 +161,17 @@ export class TunnelSocket implements SocketLike {
 
   send(data: string): void {
     if (this.readyState !== OPEN || !this.channel) return;
-    // Never silently drop a sealed frame: SecureChannel's counter already advanced and would desync the tunnel.
-    if (this.relay.send(this.machine.id, { k: "data", ch: this.ch, box: this.channel.seal(data) }) === false) {
-      this.fail("与网关的连接断开了");
-    }
+    // A message longer than a channel carries is lost here as it was at the gateway before parts: its request times out.
+    this.outbox.send(this, data, this.parts !== undefined);
   }
 
   close(): void {
     if (this.readyState === CLOSED) return;
-    if (this.readyState === OPEN) this.relay.send(this.machine.id, { k: "close", ch: this.ch });
+    if (this.readyState === OPEN) {
+      // What was sent before the close goes before it.
+      this.outbox.flush(this);
+      this.relay.send(this.machine.id, { k: "close", ch: this.ch });
+    }
     this.finish(1000, "closed");
   }
 
@@ -158,6 +189,8 @@ export class TunnelSocket implements SocketLike {
     if (this.readyState === CLOSED) return;
     this.readyState = CLOSED;
     clearTimeout(this.timer);
+    this.outbox.clear();
+    this.parts?.clear();
     for (const stop of this.cleanup.splice(0)) stop();
     this.onclose?.({ code, reason });
   }

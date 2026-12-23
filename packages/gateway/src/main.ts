@@ -22,6 +22,10 @@ import { parseObservabilityFromEnv, parseWebClientDir } from "./web.js";
 //                                 and its stun:/turn:/turns: URLs (comma separated). TURN_TTL_SECONDS (28800), TURN_MAX_KBPS (3000)
 //   TRUSTED_PROXIES               comma-separated proxy addresses (or IPv4 ranges, 10.0.0.0/8) whose X-Forwarded-For is believed
 //   WS_CONNECT_RATE_LIMIT_MAX / WS_CONNECT_RATE_LIMIT_WINDOW_MS   connections per address (60 per 60000 ms)
+//   RELAY_MAX_BUFFERED_MB         what may wait for one slow receiver before it is closed (64)
+//   RELAY_MAX_TOTAL_BUFFERED_MB   what may wait for all receivers together; keep it well under the memory limit (256)
+//   RELAY_STALL_SECONDS           a backlog that hasn't moved for this long closes its receiver (30)
+//   RELAY_FLOW_CONTROL            `off`: don't tell senders about backlogs, as older gateways did not
 //   LOG_LEVEL                     debug | info | warn | error (info)
 
 const LOG_LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };
@@ -56,6 +60,21 @@ if (rawExpectedMinLinks) {
   expectedMinLinks = parsed;
 }
 const webDirectory = parseWebClientDir(process.env.WEB_CLIENT_DIR);
+
+/** A positive number from the environment, or undefined: the relay's default then applies. */
+function positive(name: string): number | undefined {
+  const raw = process.env[name]?.trim();
+  if (!raw) return undefined;
+  const value = Number(raw);
+  if (Number.isFinite(value) && value > 0) return value;
+  log("warn", `${name}=${raw} is not a positive number; using the default`);
+  return undefined;
+}
+const megabytes = (name: string) => {
+  const value = positive(name);
+  return value === undefined ? undefined : Math.round(value * 1024 * 1024);
+};
+const stallSeconds = positive("RELAY_STALL_SECONDS");
 const webObservability = parseObservabilityFromEnv(process.env);
 
 const admit =
@@ -85,6 +104,12 @@ const gateway = await startGateway({
   wsConnectLimit: {
     max: Number(process.env.WS_CONNECT_RATE_LIMIT_MAX ?? 60),
     windowMs: Number(process.env.WS_CONNECT_RATE_LIMIT_WINDOW_MS ?? 60_000),
+  },
+  backlog: {
+    maxBufferedBytes: megabytes("RELAY_MAX_BUFFERED_MB"),
+    maxTotalBufferedBytes: megabytes("RELAY_MAX_TOTAL_BUFFERED_MB"),
+    stallMs: stallSeconds === undefined ? undefined : stallSeconds * 1000,
+    flowControl: process.env.RELAY_FLOW_CONTROL === "off" ? false : undefined,
   },
 });
 

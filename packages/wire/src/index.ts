@@ -9,6 +9,7 @@ export * from "./shell.js";
 export * from "./crypto.js";
 export * from "./relay.js";
 export * from "./relay-client.js";
+export * from "./tunnel-stream.js";
 export * from "./direct.js";
 export * from "./computer-preview.js";
 export * from "./async-questions.js";

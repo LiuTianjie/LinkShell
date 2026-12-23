@@ -77,6 +77,10 @@ const gateway = await startGateway({ port: 8787, databasePath: "./relay.db" });
 | `TRUSTED_PROXIES` | 空 | 反向代理的 IP（网关看到的来源地址），逗号分隔；IPv4 可以写成网段，如 `172.16.0.0/12`。只有连接来自这些地址时才采信 `X-Forwarded-For`；留空则一律按直接连接的地址计算限流 |
 | `WS_CONNECT_RATE_LIMIT_MAX` | `20` | 每个 IP 在一个时间窗口内允许的连接次数（本机回环地址不限） |
 | `WS_CONNECT_RATE_LIMIT_WINDOW_MS` | `60000` | 上面的时间窗口 |
+| `RELAY_MAX_BUFFERED_MB` | `64` | 等待发给单个接收方的数据上限（MB）。再来一帧就会超过时断开这个接收方。见下文“慢的接收方” |
+| `RELAY_MAX_TOTAL_BUFFERED_MB` | `256` | 等待发给所有接收方的数据之和的上限（MB）。应明显小于容器内存上限（官方网关为 768M） |
+| `RELAY_STALL_SECONDS` | `30` | 接收方的积压连续这么多秒一个字节都没有发出去，就断开它 |
+| `RELAY_FLOW_CONTROL` | 开启 | 设为 `off`：不向发送方报告积压，也不让通道分片，行为同旧版网关（断开规则仍按上面三项） |
 | `ITOOL_CORE_URL` | - | 自托管 iTool Core 账号 API 地址（如 `https://api.itool.tech`） |
 | `ITOOL_CORE_ANON_KEY` | `itool-core` | iTool Core 的公开请求标识 |
 | `ITOOL_CORE_BILLING_KEY` | - | 官方网关查询 LinkShell 权益的服务端密钥 |
@@ -94,6 +98,19 @@ const gateway = await startGateway({ port: 8787, databasePath: "./relay.db" });
 - 代理在容器网络里、地址每次部署都会变：写成它所在的网段（如 `172.16.0.0/12`）。
 - 前面有多层代理（CDN 再到 nginx）：每一层都要列出来。用户的地址取的是 `X-Forwarded-For` 里**从右往左第一个不属于代理的地址**：最左边那一段是调用方自己写的，不能信。
 - 不确定代理的地址是什么：先不设置，看网关日志。收到带 `X-Forwarded-For` 却不在名单里的连接时，日志会写出它的地址（每个地址只说一次）。
+
+### 慢的接收方
+
+手机网络慢时，电脑发来的数据会在网关里排队等它接收。网关只在两种情况下断开接收方（关闭码 1013），慢但仍在接收的连接不会被断开：
+
+- **积压没有进展**：排队的数据连续 `RELAY_STALL_SECONDS`（30 秒）一个字节都没发出去，说明对端已经不在了。关闭原因 `stalled`。
+- **保护网关内存**：单个接收方的积压再加一帧会超过 `RELAY_MAX_BUFFERED_MB`（64 MB，容得下最大的一帧 40 MB 再加余量），关闭原因 `backpressure`，发送方收到 `undeliverable: backpressure`；或者所有接收方的积压之和超过 `RELAY_MAX_TOTAL_BUFFERED_MB`（256 MB），此时断开“占用内存 × 预计占用时间”最大的那个（完全不动的排最前，其中积压最大的优先），直到总量回到上限以内，关闭原因 `gateway busy`。
+
+积压本身靠发送方放慢来控制。在 `auth` 里声明 `flow: 1` 的发送方（新版电脑端），会在某个接收方的积压超过 1 MB 时收到 `{ t: "flow", to, state: "slow", buffered }`，降回 256 KB 以下时收到 `state: "ok"`；接收方断开时也会收到 `ok`。电脑端收到 `slow` 后把发给这台设备的数据留在自己这边排队，并据此放慢历史回放、终端和端口预览。没有声明的旧版发送方收不到这种帧，网关对它只按上面的规则处理。
+
+网关在 `ready` 里用 `flow: 1` 表明自己按这套规则工作。只有经过这样的网关，电脑和 App 才会把超过 64 KB 的消息切成多帧发送（切片在端到端加密之内，网关看到的仍然只有密文和长度），这样大图片传输期间心跳和其他请求不会被一整帧堵住。经过旧版网关时两端照旧整条发送。手表的 `/v2/poll` 通道有自己的排队上限和超时（见 `src/poll.ts`），不受“没有进展”和总量规则约束，`ready` 也保持原样。
+
+网关判断连接是否存活时，除了 WebSocket 的 pong，对端发来的任何帧、以及它的积压正在被发出去，都算活着：ping 排在积压后面，慢连接来不及回应不等于断了。
 
 ### 带账号和订阅校验的部署
 
@@ -133,12 +150,13 @@ curl http://localhost:8787/healthz
 #   "uptimeSec": 3600, "peers": { "machines": 1, "devices": 1 },
 #   "pollSessions": 0, "bufferedBytes": 0,
 #   "rateLimitedCount": 0, "backpressureDrops": 0,
+#   "slowReceivers": 0, "stallDrops": 0,
 #   "db": { "peersCount": 4, "pairedLinksCount": 2, "walBytes": 0 },
 #   "turnEnabled": true, "authRequired": true, "webClientMode": "bundled"
 # }
 ```
 
-保留原有 `{ ok, version, relay, memoryMb }` 探针字段（`relay` 为当前在线连接总数，`memoryMb` 为进程 RSS 内存），并附带运维指标：进程运行秒数 `uptimeSec`、按角色拆分的在线对端 `peers`、长轮询会话 `pollSessions`、发送缓冲字节 `bufferedBytes`、限流与背压丢弃计数 `rateLimitedCount` / `backpressureDrops`、SQLite 计数与 WAL 体积 `db`、以及 `turnEnabled` / `authRequired` / `webClientMode`。
+保留原有 `{ ok, version, relay, memoryMb }` 探针字段（`relay` 为当前在线连接总数，`memoryMb` 为进程 RSS 内存），并附带运维指标：进程运行秒数 `uptimeSec`、按角色拆分的在线对端 `peers`、长轮询会话 `pollSessions`、发送缓冲字节 `bufferedBytes`、限流与背压丢弃计数 `rateLimitedCount` / `backpressureDrops`（因积压被断开的接收方总数）、当前积压超过 1 MB 的接收方数 `slowReceivers`、其中因积压没有进展被断开的次数 `stallDrops`、SQLite 计数与 WAL 体积 `db`、以及 `turnEnabled` / `authRequired` / `webClientMode`。
 
 ## 数据文件
 

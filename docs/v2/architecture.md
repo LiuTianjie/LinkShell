@@ -171,6 +171,10 @@ codex app-server --listen unix://$HOME/.linkshell/run/codex.sock
 | L2 加密帧 | XChaCha20-Poly1305，密钥由配对时的 X25519 协商得出 | **否** |
 | L3 RPC + 事件流 | JSON-RPC 2.0（与 ACP、Codex 同一种心智模型） | 否 |
 
+**慢设备不断开。** 瓶颈通常在“网关 → 手机”这一段，只有网关看得到。网关在接收方积压超过 1 MB 时告诉发送方 `flow: slow`，降回 256 KB 以下时告诉 `ok`；Host 收到后把发给这台设备的帧留在自己这边排队，传给历史回放、终端、端口预览的 `bufferedAmount()` 是整条路的积压（Host 自己的 socket + Host 端队列 + 网关报告的值）。网关只在积压 30 秒毫无进展、或内存上限（单个 64 MB、总计 256 MB）要被突破时才断开接收方（`packages/gateway/README.md`）。
+
+**长消息分片。** 握手双方都带 `frag`、且网关在 `ready` 里声明了 `flow` 时，超过 64 KB 的消息在 L2 加密前切成多片，每片是一条普通的 `data` 帧，走同一个通道密钥和计数器（`packages/wire/src/tunnel-stream.ts`）。同一通道里消息保持先后顺序，只有短的 RPC 应答可以排到长应答剩余分片的前面；事件和通知从不被越过。任何一方是旧版都照旧整条发送。客户端两处存活判断（网关 pong、Host 心跳）在有数据流动时不判死。
+
 ### 4.2 RPC 方法（设备 → daemon）
 
 ```

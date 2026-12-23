@@ -61,6 +61,8 @@ export const clientFrameSchema = z.discriminatedUnion("t", [
     token: z.string().optional(),
     /** A machine with an access password, so devices can show a lock. Older gateways drop it. */
     locked: z.boolean().optional(),
+    /** This peer reads `flow` frames and slows down for them. Older gateways drop it and never send one. */
+    flow: z.number().int().optional(),
   }),
   z.object({ t: z.literal("req"), id: z.number().int(), method: z.string(), params: z.unknown().optional() }),
   /** An encrypted frame for a peer. */
@@ -79,6 +81,12 @@ export const serverFrameSchema = z.discriminatedUnion("t", [
     email: z.string().optional(),
     /** Present on official gateways for signed-in devices so clients can explain offline machines when membership lapses. */
     membershipActive: z.boolean().optional(),
+    /**
+     * This gateway keeps a slow receiver connected while it is taking data, and sends `flow`
+     * frames to peers that asked. Channels split long messages only through such a gateway: one
+     * from before closes a receiver with 4 MB waiting, which many parts reach where one frame didn't.
+     */
+    flow: z.number().int().optional(),
   }),
   z.object({
     t: z.literal("res"),
@@ -92,6 +100,11 @@ export const serverFrameSchema = z.discriminatedUnion("t", [
   /** A frame couldn't be delivered: the peer is offline or not reachable. */
   z.object({ t: z.literal("undeliverable"), to: z.string(), reason: z.string(), channel: z.string().optional() }),
   z.object({ t: z.literal("pong") }),
+  /**
+   * To a peer that said `flow` in `auth`: what it sends to `to` is piling up here (`slow`), or has
+   * drained again (`ok`). `buffered` is what waited for `to` when this was sent.
+   */
+  z.object({ t: z.literal("flow"), to: z.string(), state: z.enum(["slow", "ok"]), buffered: z.number() }),
   z.object({ t: z.literal("error"), code: z.string(), message: z.string() }),
 ]);
 export type ServerFrame = z.infer<typeof serverFrameSchema>;
@@ -189,10 +202,15 @@ export function decodePairingLink(text: string): PairingLink | undefined {
  * machine answers `welcome`; both sign their ephemeral key with their
  * long-term key, so neither can be impersonated by the gateway. After that
  * every frame is `data`, sealed with the channel keys.
+ *
+ * `frag` on both `hello` and `welcome` means either side may send a long message as several
+ * `data` frames (`tunnel-stream.ts`). A peer from before it drops the field and gets, and sends,
+ * whole messages; so does one whose gateway didn't say `flow` in `ready`, which doesn't offer it. It is not signed: changing it can only lose messages, which a gateway that
+ * drops frames can do anyway, and what a `data` frame holds is decided inside the seal.
  */
 export const tunnelFrameSchema = z.discriminatedUnion("k", [
-  z.object({ k: z.literal("hello"), ch: z.string(), eph: z.string(), sig: z.string() }),
-  z.object({ k: z.literal("welcome"), ch: z.string(), eph: z.string(), sig: z.string() }),
+  z.object({ k: z.literal("hello"), ch: z.string(), eph: z.string(), sig: z.string(), frag: z.number().int().optional() }),
+  z.object({ k: z.literal("welcome"), ch: z.string(), eph: z.string(), sig: z.string(), frag: z.number().int().optional() }),
   z.object({ k: z.literal("data"), ch: z.string(), box: z.string() }),
   z.object({ k: z.literal("close"), ch: z.string(), reason: z.string().optional() }),
   z.object({ k: z.literal("refuse"), ch: z.string(), code: z.string(), message: z.string() }),
@@ -203,17 +221,30 @@ function helloMessage(kind: "hello" | "welcome", channel: string, from: string, 
   return `linkshell-tunnel-v2:${kind}:${channel}:${from}:${to}:${eph}`;
 }
 
+/** The version of message splitting this build speaks (`frag` in `hello` / `welcome`). */
+export const TUNNEL_FRAGMENTS = 1;
+
+export interface TunnelOptions {
+  /** Offer (device) or accept (machine) long messages in several frames. Off unless asked for. */
+  fragments?: boolean;
+}
+
 /** Device side: start a channel to `machine`. */
-export function openTunnel(device: Identity, machine: PublicIdentity, channel: string) {
+export function openTunnel(device: Identity, machine: PublicIdentity, channel: string, options: TunnelOptions = {}) {
   const eph = ephemeralKey();
   const hello: TunnelFrame = {
     k: "hello",
     ch: channel,
     eph: eph.public,
     sig: sign(device, helloMessage("hello", channel, device.id, machine.id, eph.public)),
+    ...(options.fragments ? { frag: TUNNEL_FRAGMENTS } : {}),
   };
   return {
     hello,
+    /** Whether the machine's answer agreed to split messages: only when this side offered. */
+    fragments(welcome: Extract<TunnelFrame, { k: "welcome" }>): boolean {
+      return options.fragments === true && (welcome.frag ?? 0) >= 1;
+    },
     /** Checks the machine's answer and returns the channel, or throws. */
     accept(welcome: Extract<TunnelFrame, { k: "welcome" }>): SecureChannel {
       if (!verifySignature(machine.signKey, helloMessage("welcome", channel, machine.id, device.id, welcome.eph), welcome.sig)) {
@@ -227,19 +258,21 @@ export function openTunnel(device: Identity, machine: PublicIdentity, channel: s
 }
 
 /** Machine side: answer a device's hello. Throws when the signature is wrong. */
-export function answerTunnel(machine: Identity, device: PublicIdentity, hello: Extract<TunnelFrame, { k: "hello" }>) {
+export function answerTunnel(machine: Identity, device: PublicIdentity, hello: Extract<TunnelFrame, { k: "hello" }>, options: TunnelOptions = {}) {
   if (!verifySignature(device.signKey, helloMessage("hello", hello.ch, device.id, machine.id, hello.eph), hello.sig)) {
     throw new Error("设备的握手签名无效");
   }
   const eph = ephemeralKey();
+  const fragments = options.fragments === true && (hello.frag ?? 0) >= 1;
   const welcome: TunnelFrame = {
     k: "welcome",
     ch: hello.ch,
     eph: eph.public,
     sig: sign(machine, helloMessage("welcome", hello.ch, machine.id, device.id, eph.public)),
+    ...(fragments ? { frag: TUNNEL_FRAGMENTS } : {}),
   };
   const channel = new SecureChannel(
     channelKeys({ initiator: false, local: machine, localEphemeral: eph.secret, remoteBoxKey: device.boxKey, remoteEphemeral: hello.eph }),
   );
-  return { welcome, channel };
+  return { welcome, channel, fragments };
 }

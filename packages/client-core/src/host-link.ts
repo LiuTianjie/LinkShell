@@ -2,6 +2,7 @@ import {
   RPC_METHOD_NOT_FOUND,
   RpcError,
   RpcPeer,
+  SendProgress,
   type MachineInfo,
   type MethodName,
   type MethodParams,
@@ -186,6 +187,9 @@ export class HostLink {
   /** Set while away (`resumeLatest`): the next subscriptions start at the latest turns. */
   private latest = false;
   private openedAt = 0;
+  /** Messages the current socket has delivered, parts of long ones included. */
+  private heard = 0;
+  private progress = new SendProgress();
   private probePromise?: Promise<boolean>;
   private probeReconnectOnFail = false;
   /** Used when no `accessToken` store is given: lasts as long as this link. */
@@ -314,11 +318,14 @@ export class HostLink {
       return this.probePromise;
     }
     this.probeReconnectOnFail = shouldReconnect;
+    const moving = this.watchTraffic(socket);
     const active = this.peer
       .request("machine.info", { ping: true }, timeoutMs)
       .then(
         () => true,
         () => {
+          // No answer yet, but data moved meanwhile: the answer is behind a long message, not lost.
+          if (this.socket === socket && moving()) return true;
           const autoReconnect = this.probeReconnectOnFail;
           if (autoReconnect && this.socket === socket && this.statusValue !== "stopped") this.reconnectNow(true);
           return false;
@@ -393,6 +400,17 @@ export class HostLink {
 
   // ── internals ──────────────────────────────────────────────────────
 
+  /**
+   * Starts watching `socket`; the returned check says whether anything arrived on it since, or
+   * whether it wrote out some of a backlog of its own. A request unanswered over a link like that
+   * is waiting its turn behind a long message; only a silent link is a dead one.
+   */
+  private watchTraffic(socket: SocketLike): () => boolean {
+    const heard = this.heard;
+    this.progress.look(socket.bufferedAmount);
+    return () => this.heard !== heard || this.progress.look(socket.bufferedAmount);
+  }
+
   private setStatus(status: LinkStatus, error?: string): void {
     const prevError = this.lastError;
     if (error !== undefined) this.lastError = error;
@@ -430,15 +448,20 @@ export class HostLink {
     }
     this.socket = socket;
     this.openedAt = Date.now();
+    this.heard = 0;
+    const progress = (this.progress = new SendProgress());
     const peer = new RpcPeer({
       send: (text) => {
-        if (socket.readyState === OPEN) socket.send(text);
+        if (socket.readyState !== OPEN) return;
+        socket.send(text);
+        progress.wrote(text.length);
       },
       onNotification: (method, params) => this.onNotification(method, params),
       requestTimeoutMs: this.options.requestTimeoutMs ?? 30_000,
     });
     this.peer = peer;
     socket.onmessage = (event) => {
+      if (this.socket === socket) this.heard += 1;
       const data = event.data;
       peer.receive(typeof data === "string" ? data : String(data));
     };
@@ -479,10 +502,14 @@ export class HostLink {
         if (this.socket !== socket) return;
         // `{ ping: true }` tells upgraded hosts to skip auth subprocess refreshes on routine heartbeats,
         // while older hosts accept it harmlessly (`z.looseObject({})`).
+        const moving = this.watchTraffic(socket);
         this.peer?.request("machine.info", { ping: true }, 10_000).catch(() => {
           // The socket looks open but nothing answers (common after a network change).
           // Force-drop immediately instead of waiting on a half-open socket.close() handshake.
           if (this.socket !== socket || this.statusValue === "stopped") return;
+          // Slow is not dead: while a long message is crossing, the answer waits behind it. The
+          // next heartbeat asks again, and a link gone silent since fails that one.
+          if (moving()) return;
           if (this.statusValue === "online" || this.statusValue === "locked") {
             this.reconnectNow(true);
             return;
