@@ -7,7 +7,7 @@ import {
 } from "@linkshell/client-core";
 import type { AppErrorCode } from "@linkshell/wire";
 
-export { isFeatureUnsupportedError, type AppErrorCode, type FormatActionErrorOptions };
+export { isFeatureUnsupportedError };
 
 /** The `data.code` an RPC error carries (`timeout`, `closed`, `offline`, a host's own code). */
 export function errorCode(error: unknown): AppErrorCode | (string & {}) | undefined {

@@ -137,5 +137,3 @@ export function terminalState(terminal: TerminalInfo) {
   const named = !state.mono && !!terminal.cwd;
   return { ...state, title: named ? baseName(terminal.cwd) : state.title, named };
 }
-
-export { commandTitle } from "@linkshell/wire";

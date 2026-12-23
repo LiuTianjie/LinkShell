@@ -1,6 +1,6 @@
 import { createContext, use } from "react";
 
-export interface SessionFoldLayout {
+interface SessionFoldLayout {
   bottomReserved: number;
 }
 

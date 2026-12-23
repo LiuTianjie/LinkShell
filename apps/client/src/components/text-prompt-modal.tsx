@@ -8,7 +8,7 @@ import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 
-export interface TextPromptModalProps {
+interface TextPromptModalProps {
   visible: boolean;
   title: string;
   message?: string;

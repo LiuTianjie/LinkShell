@@ -7,7 +7,7 @@ export type NetworkPathEvent = {
   isConstrained?: boolean;
 };
 
-export type LinkSocketEvents = {
+type LinkSocketEvents = {
   onOpen(event: { id: string }): void;
   onMessage(event: { id: string; data: string }): void;
   onClose(event: { id: string; code: number; reason: string }): void;

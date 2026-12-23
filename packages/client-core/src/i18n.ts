@@ -915,20 +915,16 @@ export function t(locale: Locale, key: I18nKey, vars?: I18nVars): string {
   });
 }
 
-export function createTranslator(locale: Locale) {
-  return (key: I18nKey, vars?: I18nVars): string => t(locale, key, vars);
-}
-
 export interface LocaleStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
 }
 
-export const LOCALE_STORAGE_KEY = "linkshell.locale.v1";
+const LOCALE_STORAGE_KEY = "linkshell.locale.v1";
 
-export type LocaleListener = (locale: Locale, preference: LocalePreference) => void;
+type LocaleListener = (locale: Locale, preference: LocalePreference) => void;
 
-export interface LocaleStore {
+interface LocaleStore {
   getLocale(): Locale;
   getPreference(): LocalePreference;
   setPreference(preference: LocalePreference, systemLocale?: string): Locale;
@@ -1000,20 +996,12 @@ function defaultBrowserStorage(): LocaleStorage | undefined {
   return undefined;
 }
 
-export const defaultLocaleStore: LocaleStore = createLocaleStore({ storage: defaultBrowserStorage() });
+const defaultLocaleStore: LocaleStore = createLocaleStore({ storage: defaultBrowserStorage() });
 
 export function getLocale(): Locale {
   return defaultLocaleStore.getLocale();
 }
 
-export function getLocalePreference(): LocalePreference {
-  return defaultLocaleStore.getPreference();
-}
-
 export function setLocalePreference(preference: LocalePreference, systemLocale?: string): Locale {
   return defaultLocaleStore.setPreference(preference, systemLocale);
-}
-
-export function subscribeLocale(listener: LocaleListener): () => void {
-  return defaultLocaleStore.subscribe(listener);
 }

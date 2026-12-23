@@ -7,7 +7,7 @@ import { localText } from "./locale-text";
 
 const KEY = "computers.names.v1";
 export const COMPUTER_NAME_LIMIT = 40;
-export type ComputerNames = Record<string, string>;
+type ComputerNames = Record<string, string>;
 const sharedKey = (key: string) => `@shared:${key}`;
 
 function load(): ComputerNames {

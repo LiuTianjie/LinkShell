@@ -6,7 +6,7 @@ import { useHasPadTabs, usePadRail } from "@/components/pad/pad-rail-tabs";
 import type { ContentInsets } from "@/lib/adaptive-insets";
 import { hasSideToolbar } from "@/lib/home-layout";
 
-export interface NavChrome {
+interface NavChrome {
   /** True while iPad displays the slim vertical left rail. */
   padRail: boolean;
   /** True whenever running inside PadTabs (rail or narrow fallback bar). */

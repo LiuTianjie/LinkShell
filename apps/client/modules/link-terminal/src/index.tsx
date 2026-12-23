@@ -27,7 +27,7 @@ export interface TerminalTheme {
   brightWhite: string;
 }
 
-export interface TerminalFile { uri: string; name: string; size?: number }
+interface TerminalFile { uri: string; name: string; size?: number }
 export interface TerminalKeyModifiers { shift?: boolean; ctrl?: boolean; alt?: boolean }
 export interface NativeTerminalHandle {
   supportsReplay(): boolean;
@@ -59,7 +59,7 @@ interface NativeProps extends ViewProps {
 }
 const NativeView = requireNativeView<NativeProps & { ref?: React.Ref<NativeViewRef> }>("LinkTerminal");
 
-export interface NativeTerminalProps extends ViewProps {
+interface NativeTerminalProps extends ViewProps {
   theme: TerminalTheme;
   fontSize: number;
   onInput: (data: string) => void;

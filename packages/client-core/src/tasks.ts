@@ -1,6 +1,5 @@
 import type { BackgroundTask, SessionEvent } from "@linkshell/wire";
 export type TaskRecords = Record<string, BackgroundTask>;
-export const taskIsLive = (task: BackgroundTask): boolean => task.state === "running";
 export function mergeTaskList(records: TaskRecords, list: BackgroundTask[]): TaskRecords {
   return list.reduce((current, task) => {
     const old = current[task.id];

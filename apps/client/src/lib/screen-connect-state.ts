@@ -59,7 +59,7 @@ export function resetScreenConnectState(
   return { attempt: state.attempt + 1, generation: nextGeneration, stage: "connecting" };
 }
 
-export interface ScreenOverlayVisibility {
+interface ScreenOverlayVisibility {
   /** Route is active, app is in foreground, and no terminal error is displayed. */
   routeVisible: boolean;
   /** Live video/viewer surface can be shown behind or after the loading overlay. */

@@ -9,16 +9,16 @@ import {
   type SecureChannel,
   type TunnelFrame,
 } from "@linkshell/wire";
-import { TunnelSocket, type SocketLike } from "@linkshell/client-core";
+import type { SocketLike } from "@linkshell/client-core";
 
 const CONNECTING = 0;
 const OPEN = 1;
 const CLOSED = 3;
 
-export const DEFAULT_LAN_TIMEOUT_MS = 1800;
-export const DEFAULT_HAPPY_EYEBALLS_DELAY_MS = 250;
+const DEFAULT_LAN_TIMEOUT_MS = 1800;
+const DEFAULT_HAPPY_EYEBALLS_DELAY_MS = 250;
 
-export type ActiveTransportMode = "lan" | "gateway";
+type ActiveTransportMode = "lan" | "gateway";
 
 /**
  * Direct LAN E2EE tunnel over a local WebSocket when the host speaks `TunnelFrame` envelopes,
@@ -451,5 +451,3 @@ export class HybridLanGatewaySocket implements SocketLike {
     this.onclose?.({ code: 1000, reason: "closed" });
   }
 }
-
-export { TunnelSocket };

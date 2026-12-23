@@ -15,7 +15,7 @@ import { Icon } from "./icon";
 // own style (Android's popup menu is a dated checkbox list). Same props as
 // MenuView, so callers don't care which they get.
 
-export interface AppMenuProps {
+interface AppMenuProps {
   title?: string;
   actions: MenuAction[];
   onPressAction: (event: NativeActionEvent) => void;

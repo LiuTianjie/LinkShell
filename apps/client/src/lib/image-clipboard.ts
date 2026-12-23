@@ -9,7 +9,7 @@ import { localText } from "./locale-text";
 
 const MAX_REMOTE_IMAGE_BYTES = 25 * 1024 * 1024;
 
-export interface ImagePayload {
+interface ImagePayload {
   base64: string;
   mimeType: string;
 }
@@ -48,7 +48,7 @@ export function imageExtensionForMime(mimeType: string): string {
 }
 
 /** Resolves a displayable image URI (`data:`, `file://`, or `http(s)://`) to raw base64 + MIME type. */
-export async function resolveImagePayload(
+async function resolveImagePayload(
   uri: string,
   fallbackMimeType?: string,
 ): Promise<ImagePayload> {

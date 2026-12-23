@@ -13,9 +13,7 @@ import {
   mcpAppTitle,
   mcpContentBlocks,
   negotiateMcpAppProtocolVersion,
-  type AppCsp,
   type AppHostContext,
-  type AppSizeNotification,
   type McpAppBridgeHandlers,
   type McpJsonRpcMessage,
   type McpProtocolNegotiation,
@@ -34,12 +32,7 @@ export {
   mcpAppTitle,
   mcpContentBlocks,
   negotiateMcpAppProtocolVersion,
-  type AppCsp,
   type AppHostContext,
-  type AppSizeNotification,
-  type McpAppBridgeHandlers,
-  type McpJsonRpcMessage,
-  type McpProtocolNegotiation,
 };
 
 const MOBILE_VIEWPORT_META =

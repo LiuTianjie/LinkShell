@@ -41,7 +41,7 @@ const MemoTurnActivity = memo(
 const EARLIER_SCREENS = 2;
 
 /** History before what's shown, loaded a page at a time. */
-export interface EarlierHistory {
+interface EarlierHistory {
   loading: boolean;
   /** Adds one page above; false when it couldn't. */
   load: () => Promise<boolean>;
@@ -76,7 +76,7 @@ function EarlierRow({ loading, onPress }: { loading: boolean; onPress: () => voi
   );
 }
 
-export interface TimelineProps {
+interface TimelineProps {
   agent?: string;
   items: TimelineItem[];
   turnBreaks?: readonly string[];

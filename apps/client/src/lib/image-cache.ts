@@ -1,10 +1,10 @@
 import { HostImageCache } from "@linkshell/client-core";
 
-export const DEFAULT_RESOLVED_URI_CACHE_CHARS = 24 * 1024 * 1024;
+const DEFAULT_RESOLVED_URI_CACHE_CHARS = 24 * 1024 * 1024;
 const MAX_RATIO_ENTRIES = 500;
 const MAX_REQUESTED_ENTRIES = 1000;
 
-export interface BoundedUriCache {
+interface BoundedUriCache {
   get(key: string): string | undefined;
   set(key: string, uri: string): void;
   delete(key: string): void;

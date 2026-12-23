@@ -31,7 +31,7 @@ export type DirectConnector = (iceServers: string[]) => DirectConnection;
  */
 export type StreamPath = "relay" | "connecting" | "direct";
 
-export interface StreamHandlers {
+interface StreamHandlers {
   data(bytes: Uint8Array): void;
   /** The computer's end closed, or the path under the stream went away. */
   closed(error?: string): void;
@@ -44,7 +44,7 @@ export interface HostStream {
   close(): void;
 }
 
-export interface HostStreamsOptions {
+interface HostStreamsOptions {
   /** Makes a WebRTC connection; without it every stream goes through the gateway. */
   connector?: DirectConnector;
   /** The computer's STUN servers (`machine.info`'s `direct`), or undefined when it has no direct channel. */

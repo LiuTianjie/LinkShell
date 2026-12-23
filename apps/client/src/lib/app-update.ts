@@ -1,7 +1,7 @@
 import Constants from "expo-constants";
 import { Linking, Platform } from "react-native";
 
-export interface AppUpdateCheckResult {
+interface AppUpdateCheckResult {
   supported: boolean;
   currentVersion: string;
   latestVersion?: string;

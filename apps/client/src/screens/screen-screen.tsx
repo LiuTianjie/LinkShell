@@ -32,7 +32,7 @@ import { type } from "@/theme/type";
  * Guarantees the native header bar (including iOS 26 Liquid Glass back pill) is never covered
  * by the persistent screen overlay even when `useHeaderHeight()` momentarily reports 0.
  */
-export function resolveScreenHeaderInset(params: { fullscreen: boolean; headerHeight: number; safeTop: number }): number {
+function resolveScreenHeaderInset(params: { fullscreen: boolean; headerHeight: number; safeTop: number }): number {
   if (params.fullscreen) return 0;
   return Math.max(params.headerHeight, params.safeTop + 56);
 }
@@ -41,7 +41,7 @@ export function resolveScreenHeaderInset(params: { fullscreen: boolean; headerHe
  * Keep swipe-back enabled while connecting or before the live screen is shown, even when the
  * user's persisted control mode is trackpad or direct touch.
  */
-export function screenGestureEnabled(params: { fullscreen: boolean; pictureReady: boolean; mode: ScreenMode }): boolean {
+function screenGestureEnabled(params: { fullscreen: boolean; pictureReady: boolean; mode: ScreenMode }): boolean {
   return !params.fullscreen && (!params.pictureReady || params.mode === "view");
 }
 

@@ -18,7 +18,7 @@ export interface ProMembership {
   daysRemaining?: number;
 }
 
-export interface ProMembershipOptions {
+interface ProMembershipOptions {
   accessToken: string;
   /** Kept for callers that pass it; the entitlement is read for the token's own user. */
   userId?: string;
@@ -38,13 +38,11 @@ export interface ReferralSummary {
   shareUrl: string;
 }
 
-export interface ReferralOptions extends ProMembershipOptions {
+interface ReferralOptions extends ProMembershipOptions {
   locale?: Locale;
 }
 
-export const LINKSHELL_PRODUCT = "linkshell";
-export const REFERRAL_MONTHLY_DAYS = 14;
-export const REFERRAL_YEARLY_DAYS = 30;
+const LINKSHELL_PRODUCT = "linkshell";
 
 /**
  * Locale-aware membership purchase URL for Desktop & Web (phones must NEVER link to it per App Store 3.1.1).
@@ -110,7 +108,7 @@ export class MembershipError extends Error {
   }
 }
 
-export interface MembershipTierLabelOptions {
+interface MembershipTierLabelOptions {
   locale?: Locale;
 }
 
@@ -167,7 +165,7 @@ export function membershipFromEntitlement(value: unknown): ProMembership {
   };
 }
 
-export function referralShareUrl(code: string, locale?: Locale): string {
+function referralShareUrl(code: string, locale?: Locale): string {
   const normalized = code.trim().toUpperCase();
   if (locale) {
     return `${itoolMembershipUrl(locale)}&ref=${encodeURIComponent(normalized)}`;

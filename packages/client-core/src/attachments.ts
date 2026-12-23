@@ -19,7 +19,7 @@ const NATIVE_IMAGE = /^image\/(png|jpe?g|webp|gif)$/i;
 const TEXT_TYPE =
   /^text\/|^application\/(json|xml|javascript|x-sh|x-yaml|yaml|toml|x-httpd-php|sql)\b|\+(json|xml)$/i;
 
-export type AttachmentRoute = "image" | "audio" | "resource" | "upload" | "resource_link";
+type AttachmentRoute = "image" | "audio" | "resource" | "upload" | "resource_link";
 
 export interface ComposerAttachmentInput {
   id: string;
@@ -34,7 +34,7 @@ export interface ComposerAttachmentInput {
   readText?(): Promise<string>;
 }
 
-export interface PastedTextSegment {
+interface PastedTextSegment {
   id: string;
   text: string;
 }

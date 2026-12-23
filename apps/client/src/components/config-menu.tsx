@@ -1,11 +1,11 @@
 import type { MenuAction } from "@react-native-menu/menu";
 import { AppMenu } from "@/components/app-menu";
 import type { SessionConfigOption } from "@linkshell/wire";
-import { Pressable, View } from "react-native";
+import { View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
-import { isRisky, isToggle, modelChipLabel, optionLabel, valueLabel } from "@/lib/labels";
+import { isRisky, modelChipLabel, optionLabel, valueLabel } from "@/lib/labels";
 import { colors } from "@/theme/colors";
 import { type } from "@/theme/type";
 import { Icon } from "./icon";
@@ -61,41 +61,5 @@ export function ConfigMenu({
         <Icon sf="chevron.up.chevron.down" md="unfold_more" size={11} color={colors.tertiaryLabel} weight="semibold" />
       </View>
     </AppMenu>
-  );
-}
-
-/**
- * All of a session's settings as one chip beside the input: the model and its
- * effort, a shield when the agent can do anything, and what's switched on.
- * One tap opens the settings sheet with every option, rather than a row of
- * chips that has to be scrolled sideways.
- */
-export function ConfigSummary({ options, onPress, disabled = false }: { options: SessionConfigOption[]; onPress: () => void; disabled?: boolean }) {
-  const { pick, locale } = useLocale();
-  const model = options.find((option) => option.category === "model");
-  const effort = options.find((option) => option.category === "effort");
-  const mode = options.find((option) => option.category === "mode" && !isToggle(option));
-  const risky = !!mode && isRisky(mode.current);
-  const on = options.filter((option) => isToggle(option) && option.current === "on");
-  const words = [model ? modelChipLabel(model, locale) : mode ? valueLabel(mode, mode.current, locale) : undefined, effort ? valueLabel(effort, effort.current, locale) : undefined].filter(Boolean).join(" · ");
-  const label = options.map((option) => pick({ zh: `${optionLabel(option, locale)}：${valueLabel(option, option.current, locale)}`, en: `${optionLabel(option, locale)}: ${valueLabel(option, option.current, locale)}`, ja: `${optionLabel(option, locale)}：${valueLabel(option, option.current, locale)}` })).join(pick({ zh: "，", en: ", ", ja: "、" }));
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={pick({ zh: `会话设置，${label}`, en: `Session settings, ${label}`, ja: `セッション設定、${label}` })}
-      onPress={() => {
-        haptics.selection();
-        onPress();
-      }}
-      disabled={disabled}
-      style={{ minHeight: 44, minWidth: 0, flexShrink: 1, paddingHorizontal: 6, flexDirection: "row", alignItems: "center", gap: 5, opacity: disabled ? 0.5 : 1 }}
-    >
-      {risky ? <Icon sf="exclamationmark.shield.fill" md="gpp_maybe" size={14} color={colors.waiting} /> : null}
-      {on.map((option) => (
-        <Icon key={option.id} sf={option.id === "plan" ? "list.bullet.clipboard" : "bolt.fill"} md={option.id === "plan" ? "checklist" : "bolt"} size={13} color={colors.accent} />
-      ))}
-      <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: colors.label, fontWeight: "600" }]}>{words || pick({ zh: "会话设置", en: "Settings", ja: "設定" })}</Text>
-      <Icon sf="chevron.down" md="expand_more" size={8} color={colors.tertiaryLabel} weight="bold" />
-    </Pressable>
   );
 }

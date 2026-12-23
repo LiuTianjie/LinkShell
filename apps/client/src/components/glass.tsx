@@ -73,5 +73,3 @@ export function Glass({
     </BlurView>
   );
 }
-
-export const hasLiquidGlass = liquidGlass;

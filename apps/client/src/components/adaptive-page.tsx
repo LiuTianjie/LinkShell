@@ -44,7 +44,7 @@ export function adaptiveScreen(Screen: ComponentType, options: Options = {}) {
   return function AdaptiveRoute() { return <AdaptivePage {...options}><Screen /></AdaptivePage>; };
 }
 
-export function adaptiveGridColumns(width: number, minimum = 340, gap = 16, maxColumns = 3): number {
+function adaptiveGridColumns(width: number, minimum = 340, gap = 16, maxColumns = 3): number {
   if (width <= 0) return 1;
   return Math.max(1, Math.min(maxColumns, Math.floor((width + gap) / (minimum + gap))));
 }

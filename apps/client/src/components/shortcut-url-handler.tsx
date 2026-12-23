@@ -5,13 +5,10 @@ import { Alert } from "react-native";
 import { useActions, useOptionalConnection } from "@/lib/client";
 import {
   parseShortcutUrl,
-  SHORTCUT_DEDUP_WINDOW_MS,
   shouldHandleShortcutAction,
   type ShortcutActionKind,
   type ShortcutDedupState,
 } from "@/lib/coding-ux";
-
-export { SHORTCUT_DEDUP_WINDOW_MS, shouldHandleShortcutAction, type ShortcutDedupState };
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { mergeLiveViewsIntoSessions } from "@/lib/session-attention";

@@ -8,7 +8,7 @@ import { matchingLayoutMetrics, type LayoutFrame } from "./adaptive-insets";
  * native `LayoutProbe` to deliver the updated revision on same-orientation shifts
  * (e.g. Duo toolbar/header transitions), avoiding transient null layout flicker.
  */
-export const LAYOUT_METRICS_GRACE_MS = 180;
+const LAYOUT_METRICS_GRACE_MS = 180;
 
 const MAX_GRACE_DELTA_RATIO = 0.25;
 

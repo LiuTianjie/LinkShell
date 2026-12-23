@@ -5,7 +5,6 @@ import { createContext, use, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { AppState } from "react-native";
 import { randomUUID } from "expo-crypto";
 import { useStore } from "zustand";
-import { useShallow } from "zustand/react/shallow";
 import {
   createClientStore,
   HostLink,
@@ -30,7 +29,7 @@ import { outboxStorage } from "./outbox-db";
 import { snapshotStorage } from "./snapshot-db";
 
 export const FOREGROUND_PROBE_MS = 1500;
-export const SILENT_SETTLE_MS = 2200;
+const SILENT_SETTLE_MS = 2200;
 
 type Client = ClientState & ClientActions;
 
@@ -526,11 +525,6 @@ export function useStreamPath(): StreamPath {
 /** Selects from the client store; the selector must return stable values. */
 export function useClient<T>(selector: (state: Client) => T): T {
   return useStore(useConnectionContext().connection.store, selector);
-}
-
-/** Like `useClient`, for selectors that build arrays or objects. */
-export function useClientShallow<T>(selector: (state: Client) => T): T {
-  return useStore(useConnectionContext().connection.store, useShallow(selector));
 }
 
 /**

@@ -7,13 +7,13 @@ type ToolItem = Extract<TimelineItem, { kind: "tool" }>;
 /** How a sub-agent is doing, in the words every client shows it with. */
 export type SubagentPhase = "running" | "paused" | "completed" | "failed" | "stopped" | "unknown";
 
-export interface SubagentStatus {
+interface SubagentStatus {
   phase: SubagentPhase;
   /** At work or paused: its clock runs and it counts as running. */
   live: boolean;
 }
 
-export function isSubagentSpawn(item: TimelineItem): item is ToolItem {
+function isSubagentSpawn(item: TimelineItem): item is ToolItem {
   return item.kind === "tool" && item.detail?.type === "subagent" && (item.detail.action ?? "spawn") === "spawn";
 }
 
@@ -67,7 +67,7 @@ export function subagentRecordLive(record: Pick<SubagentInfo, "running" | "state
   return reported ? reported === "running" || reported === "paused" || reported === "pending" : record.running;
 }
 
-export interface SubagentCounts {
+interface SubagentCounts {
   total: number;
   running: number;
 }
@@ -176,7 +176,7 @@ function hostMadeName(raw: string, locale: Locale): string | null {
   return name;
 }
 
-export interface SubagentNaming {
+interface SubagentNaming {
   /** The workflow's own name, for a Claude workflow run. */
   workflowName?: string | undefined;
   name?: string | undefined;
@@ -187,7 +187,7 @@ export interface SubagentNaming {
   task?: string | undefined;
 }
 
-export interface SubagentDisplay {
+interface SubagentDisplay {
   title: string;
   /** Its type as a role, when that adds to the title. */
   role?: string;

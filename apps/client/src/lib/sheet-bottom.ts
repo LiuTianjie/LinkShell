@@ -1,6 +1,6 @@
 import { Platform } from "react-native";
 
-export interface SheetBottomOptions {
+interface SheetBottomOptions {
   /** Compact floating sheet (`fitToContents`) that floats above the home indicator on iOS 26+. */
   floating?: boolean;
   /** Full-height detent (`1`) sheet that extends to the bottom edge even on iOS 26+. */

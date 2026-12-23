@@ -20,7 +20,7 @@ export type Row =
   | { type: "work"; key: string; items: TimelineItem[]; steps: Step[]; durationMs?: number; open: boolean; gap: number }
   | { type: "time"; key: string; label: string };
 
-export interface BuildRowsOptions {
+interface BuildRowsOptions {
   agent?: string;
   turnBreaks?: readonly string[];
   turnDurations?: Readonly<Record<string, number>>;

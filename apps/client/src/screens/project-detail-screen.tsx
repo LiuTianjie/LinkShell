@@ -23,7 +23,7 @@ import { useFloatingTabInset } from "@/components/floating-tabs";
 import { HeaderActions } from "@/components/header-actions";
 import { useContentWidth } from "@/lib/content-width";
 
-export interface WorktreeEntryPresentation {
+interface WorktreeEntryPresentation {
   state: "clean" | "dirty" | "unknown";
   label: string;
   warning: boolean;

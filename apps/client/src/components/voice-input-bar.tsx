@@ -13,7 +13,7 @@ function formatDuration(seconds: number): string {
   return `${mins}:${secs < 10 ? "0" : ""}${secs}`;
 }
 
-export interface VoiceInputBarProps {
+interface VoiceInputBarProps {
   elapsedSeconds: number;
   levels: number[];
   canceling?: boolean;

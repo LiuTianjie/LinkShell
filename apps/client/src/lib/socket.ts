@@ -1,8 +1,6 @@
 import type { SocketLike } from "@linkshell/client-core";
 import { LinkSocket, type NetworkPathEvent } from "../../modules/link-socket/src";
 
-export type { NetworkPathEvent };
-
 const CONNECTING = 0;
 const OPEN = 1;
 const CLOSING = 2;

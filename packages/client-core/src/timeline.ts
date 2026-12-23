@@ -29,7 +29,7 @@ import { workflowIsLive } from "./workflows.js";
 // so a streamed token re-renders one row.
 
 import type { AsyncQuestion } from "@linkshell/wire";
-export { asyncQuestionReply, questionReplies, answeredQuestions, type AsyncQuestion, type QuestionReply } from "@linkshell/wire";
+export { asyncQuestionReply, questionReplies, answeredQuestions, type AsyncQuestion } from "@linkshell/wire";
 
 export type PermissionOutcome = "allowed" | "denied" | "closed_unknown";
 
@@ -145,7 +145,7 @@ export interface PendingPermission {
   ts: number;
 }
 
-export interface OrphanMessageEnd {
+interface OrphanMessageEnd {
   retracted?: boolean;
   phase?: "commentary" | "partial_answer" | "final_answer";
   questions?: AsyncQuestion[];

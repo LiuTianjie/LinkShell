@@ -42,7 +42,7 @@ function dropSocket(socket: SocketLike): void {
 /** `locked`: connected, but the computer has an access password and this device hasn't given it (`unlock`). */
 export type LinkStatus = "idle" | "connecting" | "online" | "locked" | "reconnecting" | "stopped";
 
-export interface HostLinkOptions {
+interface HostLinkOptions {
   url: string;
   createSocket?: (url: string) => SocketLike;
   minBackoffMs?: number;
@@ -73,7 +73,7 @@ const REJECTED_RETRY_MS = [30_000, 60_000] as const;
  * What a connection failure was, read from the raw OS / WebSocket / relay text, or from this
  * module's own translation of it (the link reports its errors already translated).
  */
-export type SocketErrorKind =
+type SocketErrorKind =
   | "closed"
   | "unsupported"
   | "refused"

@@ -18,7 +18,7 @@ import { TerminalRow } from "@/components/terminal-row";
 import { colors } from "@/theme/colors";
 import { type } from "@/theme/type";
 
-export interface ActivityNavRoute {
+interface ActivityNavRoute {
   name: string;
   key?: string;
   params?: Record<string, unknown>;

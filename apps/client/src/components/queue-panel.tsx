@@ -17,7 +17,7 @@ const ROW = 46;
 /** Rows in view at once; a longer queue scrolls inside the panel, which stays this tall. */
 const SHOWN = 3;
 
-export interface QueuePanelProps {
+interface QueuePanelProps {
   /** What waits, and at the end what is still on its way to the queue (`pending`). */
   queue: QueueEntry[];
   /** Offline, or the composer can't take a message: the rows only show. */

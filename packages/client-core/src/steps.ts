@@ -72,7 +72,7 @@ interface Part {
   first: number;
 }
 
-export interface StepTally {
+interface StepTally {
   parts: Part[];
   thoughts: number;
   steps: number;
@@ -323,7 +323,7 @@ export function isStep(item: TimelineItem): item is Step {
   return item.status === "completed" || item.status === "failed";
 }
 
-export type StepRow =
+type StepRow =
   | { type: "item"; item: TimelineItem }
   | { type: "steps"; key: string; steps: Step[] };
 
@@ -378,7 +378,7 @@ export type TurnTimelineRow =
       durationMs?: number;
     };
 
-export interface FoldTurnOptions {
+interface FoldTurnOptions {
   agent?: string;
   turnBreaks?: readonly string[];
   turnDurations?: Readonly<Record<string, number>>;
@@ -387,7 +387,7 @@ export interface FoldTurnOptions {
   seams?: ReadonlySet<string>;
 }
 
-export interface TurnWorkSummary {
+interface TurnWorkSummary {
   label: string;
   tally: StepTally;
   /** Shown on the collapsed line only when a sub-agent actually failed; ordinary tool exits stay quiet inside. */

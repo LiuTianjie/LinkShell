@@ -14,7 +14,6 @@ import {
   detectMemoryScanCompleted,
   formatLiveBubbleText,
   formatLiveCost,
-  latestLiveSubtitle,
   liveStateDotColor,
   liveStateLabel,
   recentLiveBubbles,
@@ -24,14 +23,7 @@ import {
 } from "@/lib/live-hud-model";
 import { radius, type } from "@/theme/type";
 
-export {
-  formatLiveCost,
-  latestLiveSubtitle,
-  liveStateDotColor,
-  liveStateLabel,
-  recentLiveBubbles,
-  shouldShowLiveEntry,
-};
+export { shouldShowLiveEntry };
 
 interface LiveHudProps {
   voiceMode: LiveVoiceMode;

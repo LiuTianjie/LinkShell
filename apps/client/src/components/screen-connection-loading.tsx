@@ -14,7 +14,7 @@ const TERTIARY = brandColors.tertiaryLabel[1];
 const LOADING_BG = "#08090e";
 const FADE_OUT_MS = 220;
 
-export function ScreenConnectionLoading({ preparing = false, stage, onRetry, onCancel, top, bottom }: {
+function ScreenConnectionLoading({ preparing = false, stage, onRetry, onCancel, top, bottom }: {
   preparing?: boolean;
   stage?: "connecting" | "receiving";
   onRetry: () => void;

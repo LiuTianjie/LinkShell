@@ -21,7 +21,7 @@ export interface DraftAttachment {
   uploadedPath?: string;
 }
 
-export interface ComposerDraft {
+interface ComposerDraft {
   text: string;
   attachments: DraftAttachment[];
   pendingSubmission?: PendingSubmission;
@@ -83,7 +83,7 @@ function defaultMintId(): string {
 }
 
 /** Converts a restored attachment from `restoreDraftFromBlocks` back into a mobile `DraftAttachment`. */
-export function restoredAttachmentToDraft(
+function restoredAttachmentToDraft(
   entry: RestoredAttachment,
   mintId: () => string = defaultMintId,
 ): DraftAttachment {
@@ -139,7 +139,7 @@ export function restoreComposerDraft(
 }
 
 /** Where the words of unsent drafts are kept between launches. */
-export interface DraftStorage {
+interface DraftStorage {
   load(): Record<string, string>;
   save(texts: Record<string, string>): void;
 }

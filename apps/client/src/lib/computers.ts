@@ -23,18 +23,10 @@ import {
 
 export type { DiscoveredLanHost, LanMatchReason };
 export {
-  annotateComputersWithLan,
-  findUnmatchedLanHosts,
   isLanDiscoveryAvailable,
   lanHostDisplayName,
-  lanHostFingerprint,
-  lanHostMachineFallbackFingerprint,
   lanHostUrl,
   matchLanHostToComputer,
-  mergeDiscoveredLanHosts,
-  refreshLanDiscovery,
-  resolveLanReachabilityHint,
-  useLanDiscovery,
 } from "./lan-discovery";
 
 // Every computer this phone can reach: ones paired through a gateway, ones on
@@ -156,7 +148,7 @@ export function accessTokenSecretKey(computerKey: string): string {
 }
 
 /** Best-effort removal of a computer's cached access-password unlock token from Keychain. */
-export function clearComputerAccessToken(computerKey: string): void {
+function clearComputerAccessToken(computerKey: string): void {
   if (!computerKey || computerKey === "none") return;
   void import("./secure")
     .then(({ deleteSecret }) => deleteSecret(accessTokenSecretKey(computerKey)))

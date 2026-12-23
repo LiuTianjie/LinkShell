@@ -40,7 +40,7 @@ import { mono, radius, type } from "@/theme/type";
 
 type Loaded = FileReadResult;
 
-export type FileChunkMergeResult =
+type FileChunkMergeResult =
   | { status: "appended"; file: FileReadResult }
   | { status: "changed" };
 

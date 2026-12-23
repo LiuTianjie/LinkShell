@@ -17,7 +17,7 @@ export function computerRemovable(computer: Computer, online: boolean | undefine
 }
 
 /** Asks before removing; `done` runs either way once the alert is answered. */
-export function confirmRemoveComputer(computer: Computer, name: string, done?: () => void) {
+function confirmRemoveComputer(computer: Computer, name: string, done?: () => void) {
   const viaAccount = computer.kind === "relay" && computer.machine.via === "account";
   Alert.alert(
     localText({ zh: `移除「${name}」？`, en: `Remove "${name}"?`, ja: `「${name}」を削除しますか？` }),

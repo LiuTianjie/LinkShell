@@ -8,7 +8,7 @@ export function StatusDot({ color = colors.running }: { color?: ColorValue }) {
   return <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: color }} />;
 }
 
-export type LinkHealth = "online" | "connecting" | "error" | "offline";
+type LinkHealth = "online" | "connecting" | "error" | "offline";
 
 /**
  * A computer's or a service's connection, a scale of its own beside session
@@ -23,7 +23,7 @@ export function LinkDot({ health }: { health: LinkHealth }) {
 }
 
 /** Idle and done are the normal resting state: grey, never green. */
-export function toneColor(tone: SessionStateTone): ColorValue {
+function toneColor(tone: SessionStateTone): ColorValue {
   switch (tone) {
     case "running":
       return colors.running;

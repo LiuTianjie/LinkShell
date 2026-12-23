@@ -1,11 +1,11 @@
 import type { MethodResult } from "@linkshell/wire";
 
-export interface AgentSessionPreferences {
+interface AgentSessionPreferences {
   model?: string;
   config?: Record<string, string>;
 }
 
-export interface SessionPreferences {
+interface SessionPreferences {
   agent?: string;
   agents: Record<string, AgentSessionPreferences>;
 }

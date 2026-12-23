@@ -17,7 +17,7 @@ import { mono, radius, type } from "@/theme/type";
 import { Button } from "../button";
 import { Icon } from "../icon";
 
-export interface SnippetBarProps {
+interface SnippetBarProps {
   onSendInput: (data: string) => void;
   onPaste: (text: string) => void;
   onKey: (name: string, modifiers?: TerminalKeyModifiers) => void;

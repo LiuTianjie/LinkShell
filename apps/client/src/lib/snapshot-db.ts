@@ -1,7 +1,7 @@
 import type { ClientSnapshot, SnapshotStorage } from "@linkshell/client-core";
 import { Platform } from "react-native";
 
-export const SNAPSHOT_DB_NAME = "linkshell-snapshots.db";
+const SNAPSHOT_DB_NAME = "linkshell-snapshots.db";
 
 /** Cap individual serialized SessionViews so huge tool outputs never bloat startup hydration. */
 const MAX_VIEW_JSON_CHARS = 512 * 1024;
@@ -81,7 +81,7 @@ function parseSnapshotRecord(record: SerializedSnapshotRecord): ClientSnapshot |
   }
 }
 
-export interface SyncSnapshotStorage extends SnapshotStorage {
+interface SyncSnapshotStorage extends SnapshotStorage {
   load(key: string): ClientSnapshot | undefined;
   save(key: string, snapshot: ClientSnapshot): void;
   clear(key: string): void;

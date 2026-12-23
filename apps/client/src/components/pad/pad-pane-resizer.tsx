@@ -8,8 +8,8 @@ import { colors } from "@/theme/colors";
 import { PAD_SPRING_SNAPPY } from "./pad-motion";
 
 const RATIO_KEY = "pad.tool-pane-ratio";
-export const PAD_MIN_TOOL_WIDTH = 320;
-export const PAD_MIN_DETAIL_WIDTH = 300;
+const PAD_MIN_TOOL_WIDTH = 320;
+const PAD_MIN_DETAIL_WIDTH = 300;
 const MIN_RATIO = 0.25;
 const MAX_RATIO = 0.72;
 const ACCESSIBILITY_STEP = 40;

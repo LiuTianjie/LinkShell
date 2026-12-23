@@ -20,13 +20,13 @@ const MAX_SAVED_RECORDS = 16;
 const MAX_PUSH_TO_START_HOSTS = 32;
 const MAX_ENDED_CACHE = 64;
 const ENDED_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-export const PUSH_TO_START_RESYNC_MS = 5 * 60_000;
+const PUSH_TO_START_RESYNC_MS = 5 * 60_000;
 export const TRANSIENT_TUNNEL_TIMEOUT_MS = 12_000;
 export const ACTIVITY_ROTATE_AGE_MS = 7 * 60 * 60 * 1000;
-export const ACTIVITY_EXPIRING_SOON_AGE_MS = 6.5 * 60 * 60 * 1000;
-export const ACTIVITY_TTL_MS = 8 * 60 * 60 * 1000;
+const ACTIVITY_EXPIRING_SOON_AGE_MS = 6.5 * 60 * 60 * 1000;
+const ACTIVITY_TTL_MS = 8 * 60 * 60 * 1000;
 
-export interface SavedRegistration {
+interface SavedRegistration {
   activityId: string;
   computerKey: string;
   token: string;
@@ -40,7 +40,7 @@ export interface SavedRegistration {
   ended?: boolean;
 }
 
-export interface SavedPushToStartAuth {
+interface SavedPushToStartAuth {
   deviceId: string;
   token: string;
   grant: string;
@@ -50,7 +50,7 @@ export interface SavedPushToStartAuth {
   registeredAt?: number;
 }
 
-export interface SavedPushToStartHostLedger {
+interface SavedPushToStartHostLedger {
   token: string;
   grantHash: string;
   expiresAt: number;
@@ -77,7 +77,7 @@ interface LegacySavedRegistrationsV1 {
   pushToStart?: LegacySavedPushToStart;
 }
 
-export interface SavedRegistrationsV2 {
+interface SavedRegistrationsV2 {
   schema: 2;
   records: SavedRegistration[];
   deviceId?: string;
@@ -85,7 +85,7 @@ export interface SavedRegistrationsV2 {
   pushToStartHosts: Record<string, SavedPushToStartHostLedger>;
 }
 
-export type LiveActivityStatusKind =
+type LiveActivityStatusKind =
   | "unsupported"
   | "disabled_in_settings"
   | "local_only_no_account"
@@ -95,7 +95,7 @@ export type LiveActivityStatusKind =
   | "push_to_start_ready"
   | "error";
 
-export interface LiveActivityStatusSnapshot {
+interface LiveActivityStatusSnapshot {
   status: LiveActivityStatusKind;
   label: string;
   detail: string;
@@ -105,7 +105,7 @@ export interface LiveActivityStatusSnapshot {
   canOpenSystemSettings: boolean;
 }
 
-export function buildLiveActivityStatusSnapshot(input: {
+function buildLiveActivityStatusSnapshot(input: {
   status: LiveActivityStatusKind;
   reason?: string;
   pushToStartComputers?: number;

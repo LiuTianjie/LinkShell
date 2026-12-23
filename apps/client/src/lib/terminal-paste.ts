@@ -1,6 +1,6 @@
 import type { TerminalKeyModifiers } from "../../modules/link-terminal/src";
 
-export const TERMINAL_PASTE_MAX_CHUNK_LENGTH = 65_536;
+const TERMINAL_PASTE_MAX_CHUNK_LENGTH = 65_536;
 
 /**
  * Strips C0 control characters (except \t, \n, \r) and normalizes CRLF to CR

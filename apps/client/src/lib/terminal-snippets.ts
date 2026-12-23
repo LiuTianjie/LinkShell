@@ -102,7 +102,7 @@ export function resetTerminalSnippets(): void {
   persistSnippets(DEFAULT_TERMINAL_SNIPPETS);
 }
 
-export function setTerminalSnippetsOpen(open: boolean): void {
+function setTerminalSnippetsOpen(open: boolean): void {
   if (currentOpen === open) return;
   currentOpen = open;
   try {

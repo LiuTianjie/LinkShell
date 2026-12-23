@@ -67,7 +67,7 @@ const MAX_ATTACHMENTS = 4;
 /** How far the cards' glass shadow reaches past them (pt); the composer's side padding bounds `side`. */
 const CARD_SHADOW = { top: 10, side: 10, bottom: 14 };
 
-export interface ComposerProps {
+interface ComposerProps {
   sessionId: string;
   cwd?: string;
   agent: string;
@@ -116,13 +116,13 @@ export interface ComposerProps {
   onTakeQueued: (clientMessageId: string) => Promise<ContentBlock[] | undefined>;
   onSendQueuedNow: (clientMessageId: string) => Promise<void>;
   onReorderQueue: (clientMessageIds: string[]) => void;
-  /** Opens the sheet with all of the agent's commands (what it picks comes back through `onCommandPicked`). */
+  /** Opens the sheet with all of the agent's commands (what it picks is written into this session's draft). */
   onCommands: () => void;
 }
 
 type Blocked = { title: string; detail?: string; allowOutbox?: boolean } | null;
 
-export function blockedReason(
+function blockedReason(
   props: Pick<ComposerProps, "agent" | "online" | "connecting" | "agentInfo">,
   pick: (copy: LocalizedTriplet) => string,
 ): Blocked {

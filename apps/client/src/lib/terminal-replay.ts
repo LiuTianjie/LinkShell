@@ -3,8 +3,8 @@ import { localText } from "./locale-text";
 const cancelled = () => new Error(localText({ zh: "终端恢复已取消", en: "Terminal restore was cancelled", ja: "ターミナルの復元をキャンセルしました" }));
 
 /** A recording contains the geometry before each chunk, including resize-only frames. */
-export interface TerminalFrame { frame: number; cols: number; rows: number; data: string }
-export interface TerminalReplayPage { frames: TerminalFrame[]; nextFrame: number; done: boolean }
+interface TerminalFrame { frame: number; cols: number; rows: number; data: string }
+interface TerminalReplayPage { frames: TerminalFrame[]; nextFrame: number; done: boolean }
 export interface TerminalReplayTarget {
   beginReplay(reset: boolean): Promise<void>;
   replay(data: string, cols: number, rows: number): Promise<void>;

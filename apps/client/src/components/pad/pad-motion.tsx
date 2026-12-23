@@ -26,7 +26,7 @@ export const PAD_SPRING_SNAPPY = {
   reduceMotion: ReduceMotion.System,
 } as const;
 
-export const PAD_SPRING_GENTLE = {
+const PAD_SPRING_GENTLE = {
   damping: 28,
   stiffness: 260,
   mass: 1,

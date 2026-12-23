@@ -4,25 +4,13 @@ import {
   formatConfigValueHint,
   formatConfigValueLabel,
   formatModelChipLabel,
-  formatModelListItem,
-  formatOptionValueName,
   isRiskyConfigValue,
   isToggleConfigOption,
   type Locale,
 } from "@linkshell/client-core";
 import type { SessionConfigOption } from "@linkshell/wire";
 
-export {
-  formatComposerConfigSummary,
-  formatConfigOptionLabel,
-  formatConfigValueHint,
-  formatConfigValueLabel,
-  formatModelChipLabel,
-  formatModelListItem,
-  formatOptionValueName,
-  isRiskyConfigValue,
-  isToggleConfigOption,
-};
+export { formatComposerConfigSummary };
 
 export function optionLabel(option: SessionConfigOption, locale: Locale = "zh"): string {
   return formatConfigOptionLabel(option, locale);

@@ -1,6 +1,6 @@
 import { readUserText, type ContentBlock, type UserEvent, type UserTextView } from "@linkshell/wire";
 
-export interface AutomationMessage {
+interface AutomationMessage {
   kind: "heartbeat" | "automation";
   automationId?: string;
   runId?: string;

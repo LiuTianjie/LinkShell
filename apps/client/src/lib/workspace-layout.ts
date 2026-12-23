@@ -20,7 +20,7 @@ export function workspaceLayout(width: number, fontScale = 1, divisions: Divisio
   return { split, folded: false, gap: split ? gap : 0, paneWidth, axis: "row" as const, before: paneWidth, after: paneWidth };
 }
 
-export interface HomeSplitMetrics {
+interface HomeSplitMetrics {
   /** Large flat landscape displays (e.g. iPad 11"/13") keep sidebar, chat, and tools visible together. */
   threePane: boolean;
   showSidebar: boolean;

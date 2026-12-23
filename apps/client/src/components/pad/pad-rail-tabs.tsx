@@ -15,13 +15,12 @@ import { Icon } from "../icon";
 import { PAD_SPRING_SNAPPY, PadActiveBounce, PadSpringPressable } from "./pad-motion";
 
 /** Minimum window width where iPad uses the vertical left navigation rail instead of a bottom bar. */
-export const PAD_RAIL_BREAKPOINT = 680;
-export const PAD_RAIL_WIDTH = 56;
-export const PAD_BOTTOM_BAR_HEIGHT = 54;
+const PAD_RAIL_BREAKPOINT = 680;
+const PAD_RAIL_WIDTH = 56;
+const PAD_BOTTOM_BAR_HEIGHT = 54;
 
 interface PadTabsLayout {
   rail: boolean;
-  bottomInset: number;
 }
 
 const PadTabsContext = createContext<PadTabsLayout | null>(null);
@@ -29,14 +28,6 @@ const PadTabsContext = createContext<PadTabsLayout | null>(null);
 /** True when iPad's slim left navigation rail is active (no top or bottom tab bar). */
 export function usePadRail(): boolean {
   return use(PadTabsContext)?.rail === true;
-}
-
-/**
- * Overlay bottom inset reserved by PadTabs. Always 0 because `<TabList>` is an
- * in-flow flex sibling in both rail mode and narrow bottom-bar mode.
- */
-export function usePadBottomTabInset(): number {
-  return use(PadTabsContext)?.bottomInset ?? 0;
 }
 
 /** True when the current screen runs inside `PadTabs` (regardless of current rail vs narrow width). */
@@ -193,7 +184,7 @@ export function PadTabs({ tabs }: { tabs: FloatingTab[] }) {
   const reduced = useReducedMotion();
   const rail = width >= PAD_RAIL_BREAKPOINT;
   // `<TabList>` is always an in-flow flex sibling, never an overlay over `<TabSlot>`.
-  const layout = useMemo<PadTabsLayout>(() => ({ rail, bottomInset: 0 }), [rail]);
+  const layout = useMemo<PadTabsLayout>(() => ({ rail }), [rail]);
   const [focused, setFocused] = useState(0);
   const pillY = useSharedValue(0);
   const railPaddingTop = Math.max(8, insets.top + 6);

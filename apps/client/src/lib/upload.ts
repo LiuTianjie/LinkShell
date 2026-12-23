@@ -9,7 +9,7 @@ import { localText } from "./locale-text";
 // a directory there (never over an existing file).
 
 /** What one upload may be: the file travels base64'd, and through a gateway sealed and base64'd again, so 20 MB stays under the gateway's 48 MB frame and the host's 32 MB. */
-export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 
 export interface Picked {
   uri: string;
@@ -31,7 +31,7 @@ export async function pickFile(): Promise<Picked | null> {
   return asset ? { uri: asset.uri, name: asset.name, size: asset.size } : null;
 }
 
-export class UploadTooLarge extends Error {}
+class UploadTooLarge extends Error {}
 
 /** Writes `file` into `dir` on the computer; resolves to where it landed. */
 export async function upload(link: HostLink, file: Picked, dir: string): Promise<string> {

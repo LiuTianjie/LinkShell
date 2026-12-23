@@ -10,7 +10,7 @@ const agents: WorkflowAgent[] = [
   { id: "tests", title: "验证暂停、停止与重新连接", state: "pending", phaseId: "validation", model: "sonnet" },
 ].map((agent) => ({ ...agent, toolCallId: agent.state !== "pending" ? `workflow:gallery:${agent.id}` : undefined } as WorkflowAgent));
 
-export const galleryWorkflow: WorkflowRecord = {
+const galleryWorkflow: WorkflowRecord = {
   toolCallId: "workflow-gallery", task: "为手机上的 Claude 工作流补齐实时总览，验证后台 Agent 的状态和详情。", startedAt, lastSeq: 1,
   workflow: { name: "实现移动端 Workflow", runId: "wf_gallery", state: "running", started: 4, completed: 2,
     tokens: 24200, durationMs: 154000, startedAt,

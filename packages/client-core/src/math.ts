@@ -9,7 +9,7 @@
  * - Bounded recursive-descent LaTeX AST parser for native React Native rendering without WebViews.
  */
 
-export type MarkdownMathSegment =
+type MarkdownMathSegment =
   | { kind: "markdown"; text: string }
   | { kind: "math"; tex: string };
 

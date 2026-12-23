@@ -16,7 +16,7 @@ export function activityRoute(params: Record<string, string | string[] | undefin
   };
 }
 
-export type ActivityEntry = { kind: "session"; session: SessionSummary; at: number } | { kind: "terminal"; terminal: TerminalInfo; at: number };
+type ActivityEntry = { kind: "session"; session: SessionSummary; at: number } | { kind: "terminal"; terminal: TerminalInfo; at: number };
 
 export function activityEntries(sessions: SessionSummary[], terminals: TerminalInfo[], filter: ActivityFilter): ActivityEntry[] {
   const entries: ActivityEntry[] = sessions.filter((session) => {

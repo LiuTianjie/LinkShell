@@ -7,9 +7,9 @@
 
 import { t, type I18nKey, type Locale } from "./i18n.js";
 
-export type ErrorKind = "server" | "overloaded" | "rate_limit" | "auth" | "request";
+type ErrorKind = "server" | "overloaded" | "rate_limit" | "auth" | "request";
 
-export interface ErrorPresentation {
+interface ErrorPresentation {
   kind?: ErrorKind;
   title: string;
   hint?: string;
@@ -74,7 +74,7 @@ export function presentError(error: { code: string; message: string; hint?: stri
   return { kind: refined, title: t(locale, TITLES[refined]), hint: hint ? t(locale, hint) : undefined, detail: raw };
 }
 
-export interface Reconnect {
+interface Reconnect {
   attempt: number;
   max: number;
   /** The server said it is busy (overloaded, too many requests). */

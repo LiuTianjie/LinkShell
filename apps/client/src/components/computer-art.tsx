@@ -4,8 +4,6 @@ import { computerIllustrationKind, type ComputerIllustrationKind } from "@/lib/c
 import type { ComputerProfile } from "@/lib/computers";
 import { useComputerArtwork } from "@/lib/use-computer-artwork";
 
-export { computerIllustrationKind };
-
 const art: Record<ComputerIllustrationKind, number> = {
   air: require("../../assets/computers/air.webp"),
   notebook: require("../../assets/computers/notebook.webp"),

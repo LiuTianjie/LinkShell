@@ -1,7 +1,7 @@
 import type { OutboxItem } from "@linkshell/client-core";
 import { Platform } from "react-native";
 
-export const OUTBOX_DB_NAME = "linkshell-outbox.db";
+const OUTBOX_DB_NAME = "linkshell-outbox.db";
 
 export interface OutboxSQLiteDatabase {
   execSync(source: string): void;
@@ -10,7 +10,7 @@ export interface OutboxSQLiteDatabase {
   withTransactionSync?(task: () => void): void;
 }
 
-export interface OutboxStorage {
+interface OutboxStorage {
   load(key: string): OutboxItem[];
   save(key: string, items: OutboxItem[]): void;
   clear(key: string): void;

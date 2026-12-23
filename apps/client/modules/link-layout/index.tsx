@@ -41,9 +41,9 @@ export interface ShortcutItemInput {
   href: string;
 }
 
-export type { LiveActivityPayload, LiveActivityAction, WatchSnapshot, WatchCommand } from "@linkshell/wire";
+export type { LiveActivityPayload, LiveActivityAction } from "@linkshell/wire";
 
-export interface NativeLiveActivityRegistration { activityId: string; computerKey: string; token: string }
+interface NativeLiveActivityRegistration { activityId: string; computerKey: string; token: string }
 
 export interface NativeLiveActivityInfo {
   activityId: string;
@@ -55,7 +55,7 @@ export interface NativeLiveActivityInfo {
   activityState: "active" | "stale" | "dismissed" | "ended";
 }
 
-export interface ReplacementLiveActivityResult {
+interface ReplacementLiveActivityResult {
   activityId: string;
   computerKey: string;
   token?: string;
@@ -128,7 +128,7 @@ export interface NativeWatchStatus {
   independent?: boolean;
 }
 
-export interface NativeNetworkPathEvent {
+interface NativeNetworkPathEvent {
   status: "satisfied" | "unsatisfied" | "requiresConnection" | string;
   interface: "wifi" | "cellular" | "wired" | "other" | "none" | string;
   isExpensive?: boolean;
@@ -145,7 +145,6 @@ interface NativeLayoutModuleType {
   cancelSpeech?: () => Promise<void>;
   speakText?: (text: string, localeId?: string | null) => Promise<void>;
   stopSpeaking?: () => Promise<void>;
-  areNotificationsEnabled?: () => Promise<boolean>;
   ensureNotificationPermission?: () => Promise<boolean>;
   syncStatusNotification?: (payload: AndroidStatusNotificationPayload) => Promise<boolean>;
   cancelStatusNotification?: () => Promise<void>;
@@ -227,10 +226,6 @@ export function hasNativeSpeechSupport(): boolean {
   return typeof nativeLayout?.startSpeech === "function";
 }
 
-export function hasNativeTtsSupport(): boolean {
-  return typeof nativeLayout?.speakText === "function";
-}
-
 export function speakNativeText(text: string, localeId?: string): Promise<void> {
   if (!text.trim()) return Promise.resolve();
   return nativeLayout?.speakText?.(text, localeId ?? null) ?? Promise.resolve();
@@ -238,11 +233,6 @@ export function speakNativeText(text: string, localeId?: string): Promise<void> 
 
 export function stopNativeSpeaking(): Promise<void> {
   return nativeLayout?.stopSpeaking?.() ?? Promise.resolve();
-}
-
-export function areNativeNotificationsEnabled(): Promise<boolean> {
-  if (Platform.OS !== "android") return Promise.resolve(true);
-  return nativeLayout?.areNotificationsEnabled?.() ?? Promise.resolve(true);
 }
 
 export function ensureNativeNotificationPermission(): Promise<boolean> {
@@ -380,7 +370,7 @@ export function syncNativeLiveActivity(payload: LiveActivityPayload & { online?:
 }
 
 export const liveActivityPushURL = nativeLayout?.liveActivityPushURL || "";
-export function getNativeLiveActivityRegistration(): Promise<NativeLiveActivityRegistration | null> {
+function getNativeLiveActivityRegistration(): Promise<NativeLiveActivityRegistration | null> {
   return nativeLayout?.getLiveActivityPushRegistration?.() ?? Promise.resolve(null);
 }
 export async function getNativeLiveActivityRegistrations(): Promise<NativeLiveActivityRegistration[]> {

@@ -67,7 +67,7 @@ export function SessionAvatar({ session, size = 36 }: { session: SessionSummary;
   );
 }
 
-export function UserInputBadge() {
+function UserInputBadge() {
   const { pick } = useLocale();
   return (
     <View style={{ backgroundColor: colors.waitingSoft, borderRadius: radius.chip, borderCurve: "continuous", paddingHorizontal: 8, paddingVertical: 3 }}>
@@ -221,7 +221,7 @@ export function ListRow({
   );
 }
 
-export interface RowMenuItem {
+interface RowMenuItem {
   title: string;
   icon: { sf: import("./icon").IconProps["sf"]; md: import("./icon").IconProps["md"] };
   destructive?: boolean;

@@ -46,7 +46,7 @@ function phaseAccent(phase: AttentionPhase) {
   }
 }
 
-export interface AttentionIslandProps {
+interface AttentionIslandProps {
   payload: LiveActivityPayload;
   onOpenHero: () => void;
 }

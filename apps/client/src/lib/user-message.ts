@@ -6,6 +6,4 @@ export {
   userEventLabel,
   userMessageText,
   userMessageView,
-  type AutomationMessage,
-  type QuestionReply,
 } from "@linkshell/client-core";

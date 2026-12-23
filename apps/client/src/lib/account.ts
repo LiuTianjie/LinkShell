@@ -34,6 +34,7 @@ export const SIGN_UP_URL = "https://itool.tech/zh/register";
 /**
  * Resolves the variant-aware OAuth callback URL (`linkshell://auth-callback` in release,
  * `linkshell-dev://auth-callback` in development builds) while stripping any Metro dev hostUri.
+ * Must be in iTool Core's Redirect URLs allowlist, or the provider sends the browser to itool.tech instead.
  */
 export function oauthRedirectUrl(): string {
   try {
@@ -53,9 +54,6 @@ export function oauthRedirectUrl(): string {
   }
   return "linkshell://auth-callback";
 }
-
-/** Must be in iTool Core's Redirect URLs allowlist, or the provider sends the browser to itool.tech instead. */
-export const OAUTH_REDIRECT = oauthRedirectUrl();
 
 export type OAuthProvider = "github" | "google";
 

@@ -317,7 +317,7 @@ function defaultId(): string {
 }
 
 /** Describes an error the way the UI should show it. */
-export function describeError(error: unknown): string {
+function describeError(error: unknown): string {
   if (error instanceof RpcError) return error.message;
   if (error instanceof Error) return error.message;
   return String(error);

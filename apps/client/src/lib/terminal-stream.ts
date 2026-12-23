@@ -1,7 +1,7 @@
 /** How long the grid must hold still before the computer's terminal is resized to it. */
 export const TERMINAL_RESIZE_SETTLE_MS = 120;
 
-export interface TerminalGridSize {
+interface TerminalGridSize {
   cols: number;
   rows: number;
 }

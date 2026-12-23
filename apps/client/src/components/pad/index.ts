@@ -1,8 +1,6 @@
-export { PadTabs, useHasPadTabs, usePadBottomTabInset, usePadRail } from "./pad-rail-tabs";
+export { PadTabs } from "./pad-rail-tabs";
 export { PadPaneResizer, usePadToolWidth } from "./pad-pane-resizer";
 export { PadSessionHeader, type SessionPaneHeaderConfig } from "./pad-session-header";
-export { PadSidebarHeader, type SidebarFilterChip } from "./pad-sidebar-header";
-export { PadFilesPane } from "./pad-files-pane";
-export { PadPaneGlide, PadSpringPressable } from "./pad-motion";
-export { PadTerminalPane } from "./pad-terminal-pane";
+export { PadSidebarHeader } from "./pad-sidebar-header";
+export { PadPaneGlide } from "./pad-motion";
 export { usePadTerminalTabs } from "./use-pad-terminal-tabs";

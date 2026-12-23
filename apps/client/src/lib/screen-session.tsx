@@ -85,7 +85,7 @@ export interface ScreenPresentation {
   onCancel?: () => void;
 }
 
-export { advanceScreenConnectStage, type ScreenConnectStage };
+export { advanceScreenConnectStage };
 
 interface Viewer {
   link: HostLink;

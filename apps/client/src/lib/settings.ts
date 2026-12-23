@@ -1,7 +1,5 @@
 import Storage from "expo-sqlite/kv-store";
 
-const HOST_URL_KEY = "host.url";
-
 /** The development default: a host started with `linkshell host --dev-port 7878` on this Mac. */
 export const DEFAULT_HOST_URL = process.env.EXPO_PUBLIC_LINKSHELL_HOST ?? "ws://127.0.0.1:7878";
 
@@ -10,18 +8,6 @@ function read(key: string): string | null {
     return Storage.getItemSync(key);
   } catch {
     return null;
-  }
-}
-
-export function loadHostUrl(): string {
-  return read(HOST_URL_KEY) || DEFAULT_HOST_URL;
-}
-
-export function saveHostUrl(url: string): void {
-  try {
-    Storage.setItemSync(HOST_URL_KEY, url);
-  } catch {
-    // Settings are a convenience; the app still works with the default.
   }
 }
 
@@ -111,7 +97,7 @@ const SHORTCUT_MODIFIERS = ["ctrl", "alt", "shift", "cmd"] as const;
 const SHORTCUT_KEY = /^(?:[a-z0-9\-=[\]\\;',./`]|return|tab|space|backspace|escape|left|right|down|up|delete|home|end|pageup|pagedown|f(?:[1-9]|1[0-2]))$/;
 
 /** A key combination the user added to the screen viewer's shortcuts: a name, a key, its modifiers. */
-export interface ScreenShortcut {
+interface ScreenShortcut {
   name: string;
   k: string;
   m: (typeof SHORTCUT_MODIFIERS)[number][];

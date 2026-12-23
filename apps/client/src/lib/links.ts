@@ -16,7 +16,7 @@ export function useLinkBase(): string | undefined {
   return use(LinkBase);
 }
 
-export interface FileTarget {
+interface FileTarget {
   path: string;
   line?: number;
   endLine?: number;

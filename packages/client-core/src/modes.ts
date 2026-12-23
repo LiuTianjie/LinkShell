@@ -18,7 +18,7 @@ const LABELS: Record<TurnMode, Record<Locale, string>> = {
 };
 
 /** Only modes this app knows are shown: a newer host's mode is shown as nothing rather than a raw name. */
-export function knownTurnMode(mode: unknown): TurnMode | undefined {
+function knownTurnMode(mode: unknown): TurnMode | undefined {
   return typeof mode === "string" && (TURN_MODES as readonly string[]).includes(mode) ? (mode as TurnMode) : undefined;
 }
 

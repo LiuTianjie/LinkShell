@@ -5,7 +5,7 @@ import { fileChanges, type FileChange } from "./describe";
 
 // ── 1. `@file` fuzzy autocomplete ─────────────────────────────────────
 
-export interface AtMentionMatch {
+interface AtMentionMatch {
   query: string;
   start: number;
   end: number;
@@ -40,7 +40,7 @@ export function applyAtMention(text: string, relativePath: string, selectionEnd?
 
 // ── 2. Quick Prompt chips (localized defaults + persisted custom chips) ──
 
-export interface QuickPromptItem {
+interface QuickPromptItem {
   id: string;
   label: string;
   prompt: string;
@@ -323,7 +323,7 @@ export function shouldHandleShortcutAction(
   return now - last.at >= windowMs;
 }
 
-export interface DiffReviewCommentItem {
+interface DiffReviewCommentItem {
   key: string;
   filePath: string;
   editIndex: number;
@@ -331,8 +331,6 @@ export interface DiffReviewCommentItem {
   lineCode: string;
   comment: string;
 }
-
-export type DiffReviewCommentTarget = Omit<DiffReviewCommentItem, "comment">;
 
 export function applyLineCommentEdit<T extends DiffReviewCommentItem>(
   prev: Record<string, T>,

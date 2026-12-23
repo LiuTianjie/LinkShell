@@ -4,9 +4,9 @@ import { useAccount } from "./account";
 import { loadAccountMembership } from "./account-membership";
 import { useConnection } from "./client";
 
-export type DiveAccessStatus = "allowed" | "loading" | "sign_in_required" | "pro_required";
+type DiveAccessStatus = "allowed" | "loading" | "sign_in_required" | "pro_required";
 
-export interface DiveAccessState {
+interface DiveAccessState {
   status: DiveAccessStatus;
   membership?: ProMembership;
   refresh(): Promise<void>;

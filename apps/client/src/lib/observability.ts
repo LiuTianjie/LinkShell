@@ -8,7 +8,7 @@ import {
 import Storage from "expo-sqlite/kv-store";
 import { AppState, Platform } from "react-native";
 
-export interface MobileObservabilityEnv {
+interface MobileObservabilityEnv {
   EXPO_PUBLIC_LUMA_EYE_URL?: string;
   EXPO_PUBLIC_LUMA_EYE_KEY?: string;
   EXPO_PUBLIC_LUMA_EYE_PROJECT?: string;
@@ -17,14 +17,14 @@ export interface MobileObservabilityEnv {
   NODE_ENV?: string;
 }
 
-export interface MobileObservabilityContext {
+interface MobileObservabilityContext {
   level?: string;
   tags?: Record<string, string>;
   extra?: Record<string, unknown>;
   traceId?: string;
 }
 
-export interface ExpoKVStoreLike {
+interface ExpoKVStoreLike {
   getItemSync?: (key: string) => string | null;
   setItemSync?: (key: string, value: string) => void;
   removeItemSync?: (key: string) => unknown;
@@ -33,7 +33,7 @@ export interface ExpoKVStoreLike {
   removeItem?: (key: string) => Promise<void>;
 }
 
-export interface InitMobileObservabilityOptions {
+interface InitMobileObservabilityOptions {
   env?: MobileObservabilityEnv;
   storage?: LumaStorageAdapter;
   kvStore?: ExpoKVStoreLike;

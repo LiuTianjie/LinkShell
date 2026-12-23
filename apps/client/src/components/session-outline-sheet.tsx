@@ -11,7 +11,7 @@ import { radius, type } from "@/theme/type";
 import { Text, TextInput } from "./fixed-text";
 import { Icon, type IconProps } from "./icon";
 
-export interface SessionOutlineSheetProps {
+interface SessionOutlineSheetProps {
   visible: boolean;
   items: readonly TimelineItem[];
   onClose: () => void;

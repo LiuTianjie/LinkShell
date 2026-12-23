@@ -2,7 +2,7 @@ import type { MethodResult } from "@linkshell/wire";
 
 export type FileReadResult = MethodResult<"fs.read">;
 
-export interface FileRevisionSnapshot {
+interface FileRevisionSnapshot {
   kind: FileReadResult["kind"];
   path: string;
   size: number;
@@ -78,7 +78,7 @@ export interface KnownFileRevision {
   modifiedAt: number;
 }
 
-export interface ReadFileAtLineOptions {
+interface ReadFileAtLineOptions {
   /** Cap total bytes loaded when chasing a deep line number. */
   maxBytes?: number;
   /** Number of clean restarts from offset 0 if the file changes mid-read (default 0: throw immediately). */

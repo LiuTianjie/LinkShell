@@ -1,11 +1,11 @@
 import { baseName } from "./format";
 import { localText } from "./locale-text";
 
-export type FileNameValidationResult =
+type FileNameValidationResult =
   | { ok: true; name: string }
   | { ok: false; error: string };
 
-export type RenameTargetResult =
+type RenameTargetResult =
   | { ok: true; path: string; name: string }
   | { ok: false; error: string };
 

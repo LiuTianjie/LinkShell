@@ -11,7 +11,7 @@ import { bindLanDiscoveryBridge, useLanDiscovery } from "./lan-discovery";
 
 let bridgeBound = false;
 
-export function ensureNativeLanBridgeBound(): void {
+function ensureNativeLanBridgeBound(): void {
   if (bridgeBound) return;
   bridgeBound = true;
   bindLanDiscoveryBridge({

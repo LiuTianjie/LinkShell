@@ -69,11 +69,11 @@ export interface McpAppBridgeHandlers {
   ready(): void;
 }
 
-export interface McpAppBridgeTransport {
+interface McpAppBridgeTransport {
   post(message: McpJsonRpcMessage): void;
 }
 
-export type McpExtractedContentBlock =
+type McpExtractedContentBlock =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string }
   | { type: "other" };
@@ -166,7 +166,7 @@ export function appCsp(csp: AppCsp): string {
     .join("; ");
 }
 
-export function injectIntoDocumentHead(html: string, injection: string): string {
+function injectIntoDocumentHead(html: string, injection: string): string {
   const len = html.length;
   let pos = 0;
   const skipPreamble = (allowDoctype: boolean) => {

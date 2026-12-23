@@ -52,7 +52,7 @@ type ImageBlock = Extract<ContentBlock, { type: "image" }>;
 type AudioBlock = Extract<ContentBlock, { type: "audio" }>;
 type LinkBlock = Extract<ContentBlock, { type: "resource_link" }>;
 
-export function imageSource(block: ImageBlock | AudioBlock): { uri: string } {
+function imageSource(block: ImageBlock | AudioBlock): { uri: string } {
   return { uri: block.uri && !block.data ? block.uri : `data:${block.mimeType};base64,${block.data ?? ""}` };
 }
 
@@ -63,7 +63,7 @@ const DIRECT_URI = /^(?:data:|https?:\/\/)/i;
 /** A row flung past unmounts before this long, and never asks the computer for its picture. */
 const FETCH_DELAY = 180;
 
-export interface LoadedImage {
+interface LoadedImage {
   /** Ready to draw; undefined while loading or after a failure. */
   uri?: string;
   /** True when the URI was already resolved before this mount (no fade-in needed). */
@@ -79,7 +79,7 @@ export interface LoadedImage {
  * when they are about to be seen. Local/Windows file paths on the connected
  * computer are also fetched via `fs.read` and cached in memory.
  */
-export function useImage(block: ImageBlock | AudioBlock): LoadedImage {
+function useImage(block: ImageBlock | AudioBlock): LoadedImage {
   const sessionId = useTimelineSession();
   const connection = useOptionalConnection();
   const base = useLinkBase();
@@ -472,7 +472,7 @@ function Viewer({ block, onClose }: { block: ImageBlock; onClose: () => void }) 
 }
 
 /** A tappable thumbnail that opens the full-screen viewer. Its frame is the placeholder while the picture loads. */
-export const ImageThumb = memo(function ImageThumb({
+const ImageThumb = memo(function ImageThumb({
   block,
   size,
   onRatio,

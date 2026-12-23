@@ -11,7 +11,7 @@ import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 import { PadSpringPressable } from "./pad-motion";
 
-export interface SidebarFilterChip {
+interface SidebarFilterChip {
   key: HomeFilterMode;
   label: string;
   count?: number;

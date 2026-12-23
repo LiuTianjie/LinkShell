@@ -23,7 +23,7 @@ import { DiffStat } from "@/components/diff-stat";
 import { colors } from "@/theme/colors";
 import { mono, type, radius } from "@/theme/type";
 
-export interface DiffReviewComment {
+interface DiffReviewComment {
   key: string;
   filePath: string;
   editIndex: number;
@@ -32,9 +32,7 @@ export interface DiffReviewComment {
   comment: string;
 }
 
-export { applyLineCommentEdit };
-
-export function formatDiffReviewPrompt(comments: DiffReviewComment[], cwd?: string, locale: Locale = "zh"): string {
+function formatDiffReviewPrompt(comments: DiffReviewComment[], cwd?: string, locale: Locale = "zh"): string {
   if (comments.length === 0) return "";
   const header =
     locale === "en"

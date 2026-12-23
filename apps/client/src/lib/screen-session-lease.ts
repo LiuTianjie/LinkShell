@@ -30,7 +30,7 @@ export class ScreenSessionPauseWatchdog {
   }
 }
 
-export interface ScreenSessionLeaseSnapshot<T> {
+interface ScreenSessionLeaseSnapshot<T> {
   readonly generation: number;
   readonly active: boolean;
   readonly resource: T | null;

@@ -5,7 +5,7 @@ import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { Icon } from "./icon";
 
-export interface PlusMenuProps {
+interface PlusMenuProps {
   canAttachImages: boolean;
   canAttachAudio?: boolean;
   canAttachFiles?: boolean;

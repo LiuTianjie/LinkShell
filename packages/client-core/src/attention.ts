@@ -81,7 +81,7 @@ export function attentionEvents(
  * 状态): waiting on the person (an approval, an answer, or something else), running, failed, offline
  * (the session's process is gone, its state is unconfirmed, or its computer can't be reached), idle.
  */
-export type SessionDisplayState = "waiting-approval" | "waiting-answer" | "needs-you" | "running" | "failed" | "offline" | "idle";
+type SessionDisplayState = "waiting-approval" | "waiting-answer" | "needs-you" | "running" | "failed" | "offline" | "idle";
 
 export function sessionDisplayState(session: SessionSummary, options: { reachable?: boolean } = {}): SessionDisplayState {
   // A computer that can't be reached says nothing current about its sessions.

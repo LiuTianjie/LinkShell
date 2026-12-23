@@ -11,7 +11,7 @@ import { localText } from "@/lib/locale-text";
 import { colors } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
 
-export interface ErrorBoundaryProps {
+interface ErrorBoundaryProps {
   children: ReactNode;
   source?: string;
   onReset?: () => void;

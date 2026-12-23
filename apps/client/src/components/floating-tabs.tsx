@@ -16,7 +16,7 @@ import { Icon, type IconProps } from "./icon";
 // glass tabs): content blurs underneath it and a pill slides to the selected
 // tab, so it reads like the iOS 26 bar rather than a Material bottom nav.
 
-export const TAB_BAR_HEIGHT = 64;
+const TAB_BAR_HEIGHT = 64;
 export const FLOATING_TABS_MAX_WIDTH = 420;
 const SIDE_MARGIN = 24;
 const GAP_BELOW = 10;

@@ -1,7 +1,7 @@
 import type { AgentInfo, AgentTier } from "@linkshell/wire";
 import { localText } from "@/lib/locale-text";
 
-export interface AgentLook {
+interface AgentLook {
   name: string;
   short: string;
   /** Command that signs the agent in, shown when auth is missing. */

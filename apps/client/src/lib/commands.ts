@@ -5,20 +5,16 @@ import {
   normalizeSlashText,
   parseSlashCommand,
   resolveSlashExecution,
-  sideCommandName,
   type Locale,
   type SlashCommandAction,
   type SlashCommandSpec,
-  type SlashResolution,
 } from "@linkshell/client-core";
 import type { SessionConfigOption } from "@linkshell/wire";
 
 export {
   resolveSlashExecution,
-  sideCommandName,
   type SlashCommandAction,
   type SlashCommandSpec,
-  type SlashResolution,
 };
 
 export interface Command {

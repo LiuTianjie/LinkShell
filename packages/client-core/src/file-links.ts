@@ -1,12 +1,12 @@
 // Shared parsing for computer file links and embedded Markdown images across mobile, desktop, and web.
 
-export interface ParsedFileLink {
+interface ParsedFileLink {
   path: string;
   line?: number;
   endLine?: number;
 }
 
-export interface ParseFileLinkOptions {
+interface ParseFileLinkOptions {
   /** Keep relative paths (e.g. `src/a.ts` or `scripts\\build`) even without a base directory. */
   allowRelativeWithoutBase?: boolean;
 }
@@ -580,7 +580,7 @@ export function splitMarkdownImages(markdown: string): MarkdownSegment[] {
   return segments.length > 0 ? segments : [{ kind: "markdown", text: markdown }];
 }
 
-export interface HostImageReader {
+interface HostImageReader {
   call(
     method: "fs.read",
     params: { path: string; offset?: number; maxBytes?: number },

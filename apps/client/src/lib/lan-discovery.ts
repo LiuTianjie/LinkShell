@@ -13,14 +13,14 @@ export interface DiscoveredLanHost {
 
 export type LanMatchReason = "machineId" | "fingerprint" | "url";
 
-export interface LanReachabilityHint {
+interface LanReachabilityHint {
   url: string;
   displayName: string;
   host: DiscoveredLanHost;
   matchedBy: LanMatchReason;
 }
 
-export interface LanMatchableComputer {
+interface LanMatchableComputer {
   key: string;
   kind: "relay" | "direct";
   url?: string;
@@ -83,7 +83,7 @@ function encodeUtf8(input: string): Uint8Array {
 }
 
 /** Computes a lowercase hex SHA-256 digest of `input`. */
-export function sha256Hex(input: string): string {
+function sha256Hex(input: string): string {
   const bytes = encodeUtf8(input);
   const bitLen = bytes.length * 8;
   const paddedLength = Math.ceil((bytes.length + 9) / 64) * 64;
@@ -186,7 +186,7 @@ function lanHostDedupeKey(host: DiscoveredLanHost): string {
 }
 
 /** Deduplicates and merges discovered mDNS hosts, preserving valid endpoints and richer metadata. */
-export function mergeDiscoveredLanHosts(
+function mergeDiscoveredLanHosts(
   current: readonly DiscoveredLanHost[],
   incoming: readonly DiscoveredLanHost[],
 ): DiscoveredLanHost[] {
@@ -262,7 +262,7 @@ function lanHostUrlSafeCompare(raw: string): string | undefined {
 }
 
 /** Resolves the best LAN reachability hint for a single computer given live mDNS hosts. */
-export function resolveLanReachabilityHint(
+function resolveLanReachabilityHint(
   computer: LanMatchableComputer,
   hosts: readonly DiscoveredLanHost[],
 ): LanReachabilityHint | undefined {
@@ -418,12 +418,8 @@ export function isLanDiscoveryAvailable(): boolean {
   return activeBridge.hasDiscovery();
 }
 
-export function acquireLanDiscovery(): () => void {
+function acquireLanDiscovery(): () => void {
   return sharedController.acquire();
-}
-
-export function refreshLanDiscovery(): Promise<DiscoveredLanHost[]> {
-  return sharedController.refresh();
 }
 
 /** Keeps native LAN mDNS discovery active while `enabled` is true. */

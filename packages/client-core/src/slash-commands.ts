@@ -18,7 +18,7 @@ export type SlashCommandAction =
   | "set_config"
   | "clear_draft";
 
-export interface AdvertisedCommand {
+interface AdvertisedCommand {
   name: string;
   description: string;
   hint?: string;
@@ -34,13 +34,13 @@ export interface SlashCommandSpec {
   optionId?: string;
 }
 
-export interface ParsedSlashCommand {
+interface ParsedSlashCommand {
   name: string;
   args: string;
   normalized: string;
 }
 
-export type SlashResolution =
+type SlashResolution =
   | { kind: "passthrough"; text: string; immediate?: boolean }
   | {
       kind: "execute";

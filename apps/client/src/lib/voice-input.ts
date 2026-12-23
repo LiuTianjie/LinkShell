@@ -6,7 +6,7 @@ import { localText } from "./locale-text";
 import { VoiceSession, type VoicePhase } from "./voice-session";
 export { mergeVoiceTranscript } from "./voice-session";
 
-export const VOICE_WAVE_BAR_COUNT = 22;
+const VOICE_WAVE_BAR_COUNT = 22;
 
 /** Normalize iOS dBFS readings; Android supplies an already normalized RMS level. */
 export function normalizeDecibels(db: number | null | undefined): number {
@@ -14,7 +14,7 @@ export function normalizeDecibels(db: number | null | undefined): number {
   return Math.max(0.08, Math.min(1, (Math.max(-56, Math.min(0, db)) + 56) / 50));
 }
 
-export interface UseVoiceInputOptions {
+interface UseVoiceInputOptions {
   currentText: string;
   onChangeText: (next: string) => void;
   onSendAfterStop?: (finalText: string) => void;
@@ -22,7 +22,7 @@ export interface UseVoiceInputOptions {
   localeId?: string;
 }
 
-export interface VoiceInputController {
+interface VoiceInputController {
   recording: boolean;
   processing: boolean;
   canceling: boolean;

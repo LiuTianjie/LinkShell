@@ -4,7 +4,7 @@ import type { ScreenMode, ScreenPacing, ScreenWidth } from "./settings";
 
 export type ScreenPlaybackMode = "native" | "standard" | "relay";
 
-export interface ScreenPlayback {
+interface ScreenPlayback {
   mode: ScreenPlaybackMode;
   generation: number;
 }
@@ -24,7 +24,7 @@ export function screenPlayback(state: ScreenPlayback, action: Action): ScreenPla
   return { ...state, mode: state.mode === "native" ? "standard" : "relay" };
 }
 
-export interface ScreenFailureResolution {
+interface ScreenFailureResolution {
   nextPlayback?: ScreenPlaybackMode;
   failure?: string;
 }
@@ -65,7 +65,7 @@ export function resolveScreenPlaybackFailure(params: {
   return { nextPlayback: failedPlayback === "native" ? "standard" : "relay" };
 }
 
-export interface ScreenDimensionMetrics {
+interface ScreenDimensionMetrics {
   width: number;
   height: number;
   scale?: number;
