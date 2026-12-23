@@ -1,3 +1,4 @@
+import { createTerminalReplay, type TerminalReplayPage, type TerminalReplayProblem } from "@linkshell/client-core";
 import {
   MAX_CODE_FONT_SIZE,
   MIN_CODE_FONT_SIZE,
@@ -5,26 +6,6 @@ import {
   readCodeFontSize,
   setCodeFontSize,
 } from "./code-font";
-
-/** A recording contains the geometry before each chunk, including resize-only frames. */
-interface TerminalFrame {
-  frame: number;
-  cols: number;
-  rows: number;
-  data: string;
-}
-
-interface TerminalReplayPage {
-  frames: TerminalFrame[];
-  nextFrame: number;
-  done: boolean;
-}
-
-interface TerminalReplayTarget {
-  beginReplay(reset: boolean): Promise<void>;
-  replay(data: string, cols: number, rows: number): Promise<void>;
-  endReplay(): Promise<void>;
-}
 
 export interface ReplayTerminal {
   reset(): void;
@@ -66,77 +47,19 @@ export function touchTerminalLru(
   };
 }
 
-async function restoreTerminalState(
-  target: TerminalReplayTarget,
-  state: { length: number; cols: number; rows: number },
-  load: (offset: number) => Promise<{ data: string; nextOffset: number; done: boolean }>,
-  current: () => boolean = () => true,
-): Promise<void> {
-  await target.beginReplay(true);
-  try {
-    let offset = 0;
-    while (offset < state.length) {
-      if (!current()) throw new Error("终端恢复已取消");
-      const page = await load(offset);
-      if (!current()) throw new Error("终端恢复已取消");
-      if (
-        !page.data.length ||
-        page.nextOffset !== offset + page.data.length ||
-        page.nextOffset > state.length ||
-        page.done !== (page.nextOffset === state.length)
-      ) {
-        throw new Error("终端恢复状态不完整");
-      }
-      await target.replay(page.data, state.cols, state.rows);
-      offset = page.nextOffset;
-    }
-  } finally {
-    await target.endReplay();
-  }
-}
+const PROBLEMS: Record<TerminalReplayProblem, string> = {
+  cancelled: "终端恢复已取消",
+  state_incomplete: "终端恢复状态不完整",
+  recording_incomplete: "终端回放数据不完整",
+  recording_out_of_order: "终端回放顺序无效",
+  recording_range_mismatch: "终端回放范围不一致",
+};
 
-async function restoreTerminalRecording(
-  target: TerminalReplayTarget,
-  range: { afterFrame: number; throughFrame: number },
-  load: (afterFrame: number, throughFrame: number) => Promise<TerminalReplayPage>,
-  current: () => boolean = () => true,
-): Promise<void> {
-  await target.beginReplay(range.afterFrame === 0);
-  try {
-    let after = range.afterFrame;
-    while (after < range.throughFrame) {
-      if (!current()) throw new Error("终端恢复已取消");
-      const page = await load(after, range.throughFrame);
-      if (!current()) throw new Error("终端恢复已取消");
-      if (
-        page.nextFrame <= after ||
-        page.nextFrame > range.throughFrame ||
-        page.frames.length === 0
-      ) {
-        throw new Error("终端回放数据不完整");
-      }
-      let batch: { data: string; cols: number; rows: number } | undefined;
-      for (const frame of page.frames) {
-        if (frame.frame !== after + 1 || frame.cols < 1 || frame.rows < 1) {
-          throw new Error("终端回放顺序无效");
-        }
-        if (batch && (batch.cols !== frame.cols || batch.rows !== frame.rows)) {
-          await target.replay(batch.data, batch.cols, batch.rows);
-          batch = undefined;
-        }
-        if (batch) batch.data += frame.data;
-        else batch = { data: frame.data, cols: frame.cols, rows: frame.rows };
-        after = frame.frame;
-      }
-      if (after !== page.nextFrame || page.done !== (after === range.throughFrame)) {
-        throw new Error("终端回放范围不一致");
-      }
-      if (batch) await target.replay(batch.data, batch.cols, batch.rows);
-    }
-  } finally {
-    await target.endReplay();
-  }
-}
+const cancelled = () => new Error(PROBLEMS.cancelled);
+
+const { restoreTerminalState, restoreTerminalRecording } = createTerminalReplay(
+  (problem) => new Error(PROBLEMS[problem]),
+);
 
 export function writeTerminal(term: ReplayTerminal, data: string): Promise<void> {
   if (!data) return Promise.resolve();
@@ -168,7 +91,7 @@ export async function replayTerminal(
     onProgress?: (completed: number, total: number) => void;
   },
 ): Promise<void> {
-  if (!current()) throw new Error("终端恢复已取消");
+  if (!current()) throw cancelled();
   if (result.state) {
     if (!options) throw new Error("终端恢复状态不可用，请重试");
     const state = result.state;
@@ -181,9 +104,9 @@ export async function replayTerminal(
           term.resize(state.cols, state.rows);
         },
         replay: async (data) => {
-          if (!current()) throw new Error("终端恢复已取消");
+          if (!current()) throw cancelled();
           await writeTerminal(term, data);
-          if (!current()) throw new Error("终端恢复已取消");
+          if (!current()) throw cancelled();
           completed += data.length;
           options.onProgress?.(completed, state.length);
         },
@@ -200,7 +123,7 @@ export async function replayTerminal(
           if (reset) term.reset();
         },
         replay: async (data, cols, rows) => {
-          if (!current()) throw new Error("终端恢复已取消");
+          if (!current()) throw cancelled();
           term.resize(cols, rows);
           await writeTerminal(term, data);
         },
@@ -215,5 +138,5 @@ export async function replayTerminal(
     term.resize(result.terminal.cols, result.terminal.rows);
     await writeTerminal(term, result.replay);
   }
-  if (!current()) throw new Error("终端恢复已取消");
+  if (!current()) throw cancelled();
 }
