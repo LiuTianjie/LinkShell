@@ -16,7 +16,7 @@ import {
   TranscriptTail,
 } from "../src/drivers/acp/antigravity.js";
 import { mapPermissionRequest, normalizeAcpUpdate } from "../src/drivers/acp/mapper.js";
-import { mapAcpQuestions, questionMethod } from "../src/drivers/acp/questions.js";
+import { antigravityInteraction } from "../src/drivers/acp/antigravity-questions.js";
 
 describe("Antigravity ACP binary & environment resolution", () => {
   it("resolves agy_acp_server.par and sibling localharness_external from managed tool roots", () => {
@@ -136,8 +136,9 @@ describe("Antigravity ACP protocol mapping", () => {
         { optionId: "opt_b", name: "Use legacy wrapper", kind: "reject_once" },
       ],
     };
-    expect(questionMethod("antigravity", "session/request_permission", params)).toBe("antigravity-interaction");
-    const mapped = mapAcpQuestions("antigravity", "session/request_permission", params, "req-42");
+    const interaction = antigravityInteraction("session/request_permission", params);
+    expect(interaction).toBeTypeOf("function");
+    const mapped = interaction!("req-42");
     expect(mapped.update.questions).toEqual([
       {
         id: "interaction_0",
@@ -762,7 +763,7 @@ describe("Antigravity goal and metadata hardening", () => {
 });
 
 describe("Antigravity sub-session leak prevention and Swarm / Teamwork / Boost / Workflow support", () => {
-  it("excludes subagents, nesting_depth > 0, agent_name, conversation_parents, CLI source, and hidden workflow trajectories from top-level sessions and sessionExists", async () => {
+  it("excludes subagents, nesting_depth > 0, agent_name, conversation_parents, CLI source, and hidden workflow trajectories from top-level sessions and nativeSessionAvailability", async () => {
     const root = mkdtempSync(join(tmpdir(), "ls-agy-leak-"));
     try {
       const dataDir = join(root, ".gemini", "antigravity");
@@ -840,9 +841,9 @@ describe("Antigravity sub-session leak prevention and Swarm / Teamwork / Boost /
       try {
         const listed = await driver.listSessions(50);
         expect(listed.map((s) => s.nativeId)).toEqual([ids[0]]);
-        expect(driver.sessionExists(ids[0], root)).toBe(true);
+        expect(driver.nativeSessionAvailability(ids[0], root)).toBe("available");
         for (const leaked of ids.slice(1)) {
-          expect(driver.sessionExists(leaked, root)).toBe(false);
+          expect(driver.nativeSessionAvailability(leaked, root)).toBe("missing");
         }
       } finally {
         await driver.stop();

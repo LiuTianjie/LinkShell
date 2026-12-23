@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import type { SessionEvent, SessionNotice, SessionSummary } from "@linkshell/wire";
 import { AcpDriver, type AcpAgentSpec } from "../src/drivers/acp/driver.js";
+import { ACP_AGENTS } from "../src/drivers/registry.js";
 import { connectHost } from "../src/rpc/client.js";
 import { startHost, type RunningHost } from "../src/host.js";
 
@@ -34,7 +35,9 @@ const spec: AcpAgentSpec = {
 
 const running: { host: RunningHost; home: string }[] = [];
 
+/** `agent`: the fake stands in for that agent, with what the registry says it does beyond plain ACP. */
 async function setup(env: Record<string, string> = {}, store?: Record<string, unknown>, agent = "fake") {
+  const adapter = ACP_AGENTS.find((entry) => entry.id === agent)?.adapter;
   const home = mkdtempSync(join(tmpdir(), "lsh-acp-"));
   const storePath = join(home, "fake-acp-store.json");
   const authLog = join(home, "auth.log");
@@ -42,7 +45,7 @@ async function setup(env: Record<string, string> = {}, store?: Record<string, un
   const host = await startHost({
     home,
     version: "test",
-    drivers: () => [new AcpDriver({ ...spec, id: agent, label: agent === "fake" ? spec.label : agent }, { env: { ...process.env, FAKE_ACP_STORE: storePath, FAKE_ACP_AUTH_LOG: authLog, ...env }, hostVersion: "test" })],
+    drivers: () => [new AcpDriver({ ...spec, id: agent, label: agent === "fake" ? spec.label : agent, adapter }, { env: { ...process.env, FAKE_ACP_STORE: storePath, FAKE_ACP_AUTH_LOG: authLog, ...env }, hostVersion: "test" })],
     log: () => {},
   });
   running.push({ host, home });

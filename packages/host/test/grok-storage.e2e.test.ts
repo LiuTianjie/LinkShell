@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { grokAdapter } from "../src/drivers/acp/agents/grok.js";
 import { AcpDriver, type AcpAgentSpec } from "../src/drivers/acp/driver.js";
 import { connectHost } from "../src/rpc/client.js";
 import { startHost, type RunningHost } from "../src/host.js";
@@ -15,7 +16,7 @@ import { HostStore } from "../src/store.js";
 const FAKE_ACP = fileURLToPath(new URL("./fixtures/fake-acp.mjs", import.meta.url));
 chmodSync(FAKE_ACP, 0o755);
 
-const spec: AcpAgentSpec = { id: "grok", label: "Grok", tier: "remote", command: "grok", args: [], discover: true, cachedAuthMethod: "cached_token" };
+const spec: AcpAgentSpec = { id: "grok", label: "Grok", tier: "remote", command: "grok", args: [], discover: true, cachedAuthMethod: "cached_token", adapter: grokAdapter };
 const cwd = "/w/app";
 const entry = (title: string) => ({ cwd, title, updatedAt: "2026-12-20T00:00:00.000Z", mode: "default", model: "fast", history: [{ role: "user", id: `${title}-1`, text: title }] });
 

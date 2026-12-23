@@ -3,6 +3,9 @@ import type { AcpRemoteAgent } from "@linkshell/wire";
 import { AcpDriver, type AcpAgentSpec } from "./acp/driver.js";
 import { AgyDriver, agySpec } from "./acp/agy.js";
 import { AntigravityDriver, antigravitySpec } from "./acp/antigravity.js";
+import { copilotAdapter } from "./acp/agents/copilot.js";
+import { cursorAdapter } from "./acp/agents/cursor.js";
+import { grokAdapter } from "./acp/agents/grok.js";
 import { ClaudeDriver } from "./claude/driver.js";
 import { CodexDriver } from "./codex/driver.js";
 
@@ -10,17 +13,18 @@ import { CodexDriver } from "./codex/driver.js";
  * ACP agents LinkShell drives generically. Launch commands are the ones each
  * CLI documents for its ACP server mode; agents that aren't installed are
  * listed as such. Tier "remote": the phone gets full control, the desktop uses
- * LinkShell's own UI rather than the agent's TUI.
+ * LinkShell's own UI rather than the agent's TUI. What an agent does beyond
+ * plain ACP is its `adapter` (`acp/agents/`).
  */
 export const ACP_AGENTS: AcpAgentSpec[] = [
   { id: "gemini", label: "Gemini", tier: "remote", command: "gemini", args: ["--acp"] },
   antigravitySpec(),
   agySpec(),
   // Lists sessions over ACP (including ones made in its own CLI).
-  { id: "copilot", label: "Copilot", tier: "remote", command: "copilot", args: ["--acp"], discover: true },
-  { id: "grok", label: "Grok", tier: "remote", command: "grok", args: ["agent", "stdio"], discover: true, cachedAuthMethod: "cached_token" },
+  { id: "copilot", label: "Copilot", tier: "remote", command: "copilot", args: ["--acp"], discover: true, adapter: copilotAdapter },
+  { id: "grok", label: "Grok", tier: "remote", command: "grok", args: ["agent", "stdio"], discover: true, cachedAuthMethod: "cached_token", adapter: grokAdapter },
   { id: "opencode", label: "OpenCode", tier: "remote", command: "opencode", args: ["acp"] },
-  { id: "cursor", label: "Cursor", tier: "remote", command: "cursor-agent", args: ["acp"], alternatives: [{ command: "agent", args: ["acp"] }] },
+  { id: "cursor", label: "Cursor", tier: "remote", command: "cursor-agent", args: ["acp"], alternatives: [{ command: "agent", args: ["acp"] }], adapter: cursorAdapter },
   // Open-source multi-model ACP CLIs widely used with Chinese and international models.
   { id: "cline", label: "Cline", tier: "remote", command: "cline", args: ["--acp"] },
   { id: "kilo", label: "Kilo Code", tier: "remote", command: "kilo", args: ["acp"] },

@@ -366,20 +366,9 @@ export class SessionHub {
         archived: true, state: "idle", asyncQuestions: [],
       });
     }
-    if (driver.nativeSessionAvailability || driver.sessionExists) {
+    if (driver.nativeSessionAvailability) {
       for (const session of this.store.sessionsForAgent(driver.id)) this.reconcileNativeSession(driver, session);
     }
-  }
-
-  /**
-   * What a driver reads from its agent's own files. Where an agent keeps them
-   * changes between its versions, so "missing" only ever hides a session: it
-   * comes back when the driver finds it again, and nothing of ours is deleted.
-   */
-  private nativeAvailability(driver: AgentDriver | undefined, nativeId: string, cwd: string): "available" | "missing" | "unknown" | undefined {
-    if (driver?.nativeSessionAvailability) return driver.nativeSessionAvailability(nativeId, cwd);
-    if (driver?.sessionExists) return driver.sessionExists(nativeId, cwd) ? "available" : "missing";
-    return undefined;
   }
 
   /**
@@ -406,12 +395,18 @@ export class SessionHub {
     return true;
   }
 
+  /**
+   * Acts on what a driver reads from its agent's own records. Where an agent
+   * keeps them changes between its versions, so "missing" only ever hides a
+   * session: it comes back when the driver finds it again, and nothing of ours
+   * is deleted.
+   */
   private reconcileNativeSession(driver: AgentDriver, session: SessionSummary): void {
     const live = this.live.get(session.id);
     if (live?.turnActive || live?.held.length || this.persistedQueueIds.has(session.id) || this.desktops.has(session.id)) return;
-    if (!driver.nativeSessionAvailability && (session.state === "running" || session.state === "waiting")) return;
-    const availability = this.nativeAvailability(driver, session.nativeId, session.cwd);
-    if (availability === undefined) return;
+    // Whether records can be trusted about a session in a turn is the driver's to say, so it is told.
+    const active = session.state === "running" || session.state === "waiting";
+    const availability = driver.nativeSessionAvailability?.(session.nativeId, session.cwd, active);
     if (availability === "missing") this.hideMissingSession(session);
     else if (availability === "available" && this.store.isNativeMissing(session.id)) {
       this.store.setNativeMissing(session.id, false);
@@ -2175,7 +2170,7 @@ export class SessionHub {
     const driver = this.drivers.get(agent);
     if (this.store.isRemoved(id) && !this.recoverMistakenRemoval(driver, id, session)) return;
     const before = this.store.getSession(id);
-    const availability = this.nativeAvailability(driver, session.nativeId, session.cwd);
+    const availability = driver?.nativeSessionAvailability?.(session.nativeId, session.cwd);
     if (availability === "missing") {
       if (before) this.reconcileNativeSession(driver!, before);
       return;

@@ -10,7 +10,7 @@ import { trackChild } from "../../children.js";
 import { AcpDriver, inOrder } from "../acp/driver.js";
 import { AcpItemTracker, modelOption, toConfigOptions, toHistory, type SourcedConfigOption } from "../acp/mapper.js";
 import { parseClaudeAuthStatus, runStatusCommand } from "../auth.js";
-import type { AttachContext, DesktopLaunch, DesktopLaunchContext, DiscoveredSession, ForkOptions, HistoryItem, LaunchSpec, SessionLineage, SideOutput, SideRequest } from "../types.js";
+import type { AttachContext, DesktopLaunch, DesktopLaunchContext, DiscoveredSession, ForkOptions, HistoryItem, LaunchSpec, NativeSessionAvailability, SessionLineage, SideOutput, SideRequest } from "../types.js";
 import type { DriverBehavior } from "../behavior.js";
 import { settledCalls, settledSpawnCards, settledSubturns } from "../settle.js";
 import { allSessionHolders, descendsFrom, isDesktopApp, sessionHolders, type SessionHolder } from "./holders.js";
@@ -434,7 +434,8 @@ export class ClaudeDriver extends AcpDriver {
     return this.appSessions.archive(nativeId);
   }
 
-  nativeSessionAvailability(nativeId: string, cwd: string): "available" | "missing" | "unknown" {
+  /** Answers for a session in a turn too: who holds a session is followed here, so its transcript is not the only evidence. */
+  override nativeSessionAvailability(nativeId: string, cwd: string): NativeSessionAvailability {
     const found = this.transcriptIndex.locate(nativeId, cwd);
     if (found.status === "available") this.unwrittenSessions.delete(nativeId);
     if (found.status !== "missing") return found.status;
@@ -1094,6 +1095,16 @@ export class ClaudeDriver extends AcpDriver {
 
   protected override hasSide(): boolean {
     return true;
+  }
+
+  protected override sessionMeta(): Record<string, unknown> {
+    // Raw Goal messages preserve the normal sub-agent stream. AIR opt-in changes
+    // parentToolUseId/toolName metadata and is incompatible with our mapper.
+    return { _meta: { claudeCode: { emitRawSDKMessages: [{ type: "active_goal" }] } } };
+  }
+
+  protected override exemptNote(): string {
+    return "当前是「跳过所有确认」，Claude 仍要求确认这一步：删除类命令、受保护的目录（如 .git、.claude）和 Claude 设置里的 ask 规则不受这个模式影响。";
   }
 
   /**

@@ -29,7 +29,6 @@ class FakeDriver implements AgentDriver {
   sessions: DiscoveredSession[] = [{ nativeId: "s1", cwd: "/w/app", createdAt: 1, updatedAt: 1 }];
   archives: string[] = [];
   nativeSessionAvailability?: AgentDriver["nativeSessionAvailability"];
-  sessionExists?: AgentDriver["sessionExists"];
   listModels?: AgentDriver["listModels"];
   setConfig?: AgentDriver["setConfig"];
   answerQuestion?: AgentDriver["answerQuestion"];
@@ -259,7 +258,7 @@ describe("SessionHub", () => {
   it("hides, and never deletes, a session whose driver no longer finds it in the agent's files", async () => {
     store.appendEvent("fake:s1", chunk("cached", "cached reply"), 1);
     let exists = false;
-    driver.sessionExists = () => exists;
+    driver.nativeSessionAvailability = () => (exists ? "available" : "missing");
     driver.sessions = [];
     await hub.refreshDiscovery();
     expect(hub.listSessions({ includeArchived: true }).sessions).toEqual([]);
@@ -273,6 +272,22 @@ describe("SessionHub", () => {
     const restored = collector();
     await hub.subscribe("fake:s1", 0, restored.subscriber);
     expect(restored.events.map((event) => event.update)).toContainEqual(chunk("cached", "cached reply"));
+  });
+
+  it("tells the driver when the session it asks about is running, and leaves the answer to it", async () => {
+    const asked: (boolean | undefined)[] = [];
+    driver.nativeSessionAvailability = (_nativeId, _cwd, active) => {
+      asked.push(active);
+      return active ? "unknown" : "missing";
+    };
+    driver.sessions = [];
+    store.patchSession("fake:s1", { state: "running" });
+    await hub.refreshDiscovery();
+    expect(hub.listSessions({}).sessions.map((session) => session.id)).toEqual(["fake:s1"]);
+    store.patchSession("fake:s1", { state: "idle" });
+    await hub.refreshDiscovery();
+    expect(hub.listSessions({ includeArchived: true }).sessions).toEqual([]);
+    expect(asked).toEqual([true, false]);
   });
 
   it("hides a session that disappears while opening without logging an execution failure", async () => {

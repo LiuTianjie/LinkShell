@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import type { AgentInfo, SessionUpdate } from "@linkshell/wire";
 import { CodexDriver } from "../src/drivers/codex/driver.js";
+import { grokAdapter } from "../src/drivers/acp/agents/grok.js";
 import { AcpDriver } from "../src/drivers/acp/driver.js";
 import { SessionHub } from "../src/hub.js";
 import { HostStore } from "../src/store.js";
@@ -209,7 +210,7 @@ describe.skipIf(process.platform === "win32")("Agent hot-upgrade, live discovery
     const dir = mkdtempSync(join(tmpdir(), "ls-grok-yolo-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const driver = new AcpDriver(
-      { id: "grok", label: "Grok", tier: "remote", command: process.execPath, args: [FAKE_ACP], version: { command: process.execPath, args: [FAKE_ACP, "--version"] } },
+      { id: "grok", label: "Grok", tier: "remote", command: process.execPath, args: [FAKE_ACP], version: { command: process.execPath, args: [FAKE_ACP, "--version"] }, adapter: grokAdapter },
       { env: process.env, hostVersion: "test" },
     );
     const store = new HostStore(join(dir, "state.db"));

@@ -25,6 +25,14 @@ import type {
 import type { PreviewInput } from "../computer-preview.js";
 import type { DriverBehavior } from "./behavior.js";
 
+/**
+ * What an agent's own records say of a session. `available`: it is there.
+ * `missing`: the records were read and it is not. `unknown`: they can't say
+ * (nothing readable, not asked yet, kept somewhere the driver doesn't know),
+ * which proves neither that it was deleted nor that it exists.
+ */
+export type NativeSessionAvailability = "available" | "missing" | "unknown";
+
 /** A session the agent knows about, however it was created. */
 export interface DiscoveredSession {
   nativeId: string;
@@ -235,16 +243,21 @@ export interface AgentDriver {
   listSessions(limit: number): Promise<DiscoveredSession[]>;
   /** Native archives, including sessions that disappeared from recent discovery. Never implies deletion. */
   archivedSessions?(): Promise<string[]>;
-  /** Whether a previously discovered session still exists in the agent's native storage on disk. False hides it, as "missing" below does. */
-  sessionExists?(nativeId: string, cwd: string): boolean;
+  /**
+   * Whether the agent still has a session, by the agent's own records. The
+   * host hides a `missing` one and shows it again once it is `available`;
+   * nothing of the host's is deleted either way. `unknown` changes nothing.
+   * `active`: the host shows the session running or waiting. A driver that
+   * judges by the agent's files alone answers `unknown` then (they lag a
+   * turn); one that follows who holds the session answers as it always does.
+   */
+  nativeSessionAvailability?(nativeId: string, cwd: string, active?: boolean): NativeSessionAvailability;
   /**
    * Whether a session LinkShell dropped is one an earlier host dropped by
    * misreading the agent's storage, rather than one the user deleted. Asked
    * only for removals made before this host first ran.
    */
   removalMistaken?(nativeId: string, cwd: string): boolean;
-  /** Missing native history can be hidden reversibly; an unreadable store is not proof of deletion. */
-  nativeSessionAvailability?(nativeId: string, cwd: string): "available" | "missing" | "unknown";
   /**
    * Where a session came from, by records the agent keeps outside the
    * session (the Claude desktop app's). Asked for every summary sent, so it

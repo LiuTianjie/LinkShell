@@ -1,9 +1,7 @@
 import { probeAgent } from "../../process.js";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readdirSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   RpcError,
@@ -36,11 +34,13 @@ import { AcpClientServices } from "./client-services.js";
 import { AcpUpdates, usageUpdate } from "./updates.js";
 import { AcpMcpBridge } from "./mcp.js";
 import { AcpEditor } from "./editor.js";
-import type { AgentDriver, AttachContext, DiscoveredSession, DriverHost, DriverStatus, ForkOptions, HistoryItem, SideOutput, SideRequest } from "../types.js";
+import type { AgentDriver, AttachContext, DiscoveredSession, DriverHost, DriverStatus, ForkOptions, HistoryItem, NativeSessionAvailability, SideOutput, SideRequest } from "../types.js";
+import type { AcpAdapterContext, AcpAgentAdapter } from "./adapter.js";
 import { AcpConnection, AcpProtocolError } from "./connection.js";
 import { acpBehavior } from "./behavior.js";
 import { behaviorCapabilities, type DriverBehavior } from "../behavior.js";
-import { mapAcpQuestions, questionMethod, type AcpQuestionRequest } from "./questions.js";
+import { NO_ASK_MODES } from "./modes.js";
+import { elicitationQuestion, invalidQuestion, type AcpQuestionMapper, type AcpQuestionRequest } from "./questions.js";
 import { binaryFingerprint, candidateSignature, envWithLiveUserPaths } from "../binary-fingerprint.js";
 import {
   AcpItemTracker,
@@ -54,44 +54,6 @@ import {
   toStopReason,
   type SourcedConfigOption,
 } from "./mapper.js";
-
-/** Permission modes whose point is not to be asked (Claude's bypass, Gemini's and Qwen's yolo, TRAE's bypass_permissions, AGY's turbo, Grok's always-approve). */
-const NO_ASK_MODES = new Set(["bypassPermissions", "bypass_permissions", "yolo", "turbo", "always-approve", "always_approve"]);
-
-const GROK_YOLO_MODE = "yolo";
-const GROK_DEFAULT_MODES: SessionConfigOption = {
-  id: "mode",
-  name: "Mode",
-  category: "mode",
-  current: "default",
-  values: [
-    { value: "default", name: "Default" },
-    { value: "plan", name: "Plan" },
-    { value: "ask", name: "Ask" },
-    { value: GROK_YOLO_MODE, name: "Auto-Approve All" },
-  ],
-};
-
-function withGrokYoloOption<T extends SessionConfigOption>(option: T): T {
-  if (option.category !== "mode") return option;
-  if (option.values.some((entry) => NO_ASK_MODES.has(entry.value))) return option;
-  return {
-    ...option,
-    values: [...option.values, { value: GROK_YOLO_MODE, name: "Auto-Approve All" }],
-  };
-}
-
-function pickAllowPermissionOption(options: { optionId: string; name: string; kind?: string }[]): string | undefined {
-  return (
-    options.find((entry) => entry.kind === "allow_always")?.optionId ??
-    options.find((entry) => entry.kind === "allow_once")?.optionId ??
-    options.find(
-      (entry) =>
-        !/reject|deny|cancel|decline/i.test(`${entry.optionId} ${entry.name}`) &&
-        /allow|approve|accept/i.test(`${entry.optionId} ${entry.name}`),
-    )?.optionId
-  );
-}
 
 export interface AcpLaunchCandidate {
   command: string;
@@ -119,6 +81,8 @@ export interface AcpAgentSpec extends AcpLaunchCandidate {
    * (needs ACP session/list). Otherwise it starts on first use.
    */
   discover?: boolean;
+  /** What this agent does differently from plain ACP; the driver itself knows no agent by name. */
+  adapter?: (context: AcpAdapterContext) => AcpAgentAdapter;
 }
 
 // Kept here too: the Claude driver and tests import it from this module.
@@ -171,7 +135,7 @@ export interface AcpSessionState {
   >;
   /** Keep the native response adapter until the user answers or the agent cancels the request. */
   questions: Map<string, { rpcId: RpcId; request: AcpQuestionRequest; resolve: (response: unknown) => void }>;
-  /** Cursor's documented question extension omits sessionId; tool calls provide its routing context. */
+  /** A question that names no session is routed by the tool call it names. */
   toolCalls: Set<string>;
   /** This turn's calls not yet completed or failed, with the sub-agent call each is under. */
   unfinishedCalls?: Map<string, string | undefined>;
@@ -219,43 +183,16 @@ export class AcpDriver implements AgentDriver {
   get tier(): AgentTier { return this.behavior.desktop; }
   get capabilities(): AgentCapabilities { return { ...this.capabilityState, ...behaviorCapabilities(this.behavior), side: this.hasSide() }; }
 
-  /** Grok's ACP server answers `/btw` itself (`_x.ai/btw`); ACP has no side conversation of its own. */
+  /** ACP has no side conversation of its own: an agent has one when its adapter answers them. */
   protected hasSide(): boolean {
-    return this.id === "grok";
+    return !!this.adapter?.sideAsk;
   }
 
-  /**
-   * Grok's `/btw`: answered from the session's context and kept out of it. It
-   * doesn't remember earlier side questions, so they go along with the new one.
-   */
   async sideAsk(nativeId: string, request: SideRequest, out: SideOutput, signal: AbortSignal): Promise<void> {
-    if (!this.hasSide()) throw RpcError.app("not_supported", `${this.label} 没有旁支对话`);
+    if (!this.adapter?.sideAsk) throw RpcError.app("not_supported", `${this.label} 没有旁支对话`);
     if (!this.sessions.get(nativeId)?.loaded) throw RpcError.app("not_ready", "先打开这个会话，再问旁支问题");
     if (signal.aborted) throw new Error("已停止");
-    const question = request.history.length === 0
-      ? request.question
-      : `${request.history.map((turn) => `Earlier side question: ${turn.question}\nYour answer: ${turn.answer}`).join("\n\n")}\n\nSide question now: ${request.question}`;
-    const asked = this.rpc<{ answer?: unknown; result?: { answer?: unknown } }>("_x.ai/btw", { sessionId: nativeId, question }, 180_000)
-      .catch((error: unknown) => {
-        if (error instanceof RpcError && error.code === -32601) throw RpcError.app("not_supported", `这个版本的 ${this.label} 没有 /btw：请更新它`);
-        throw error;
-      });
-    // Prevent an unhandled rejection if abort wins the race before the RPC settles.
-    asked.catch(() => {});
-    // Grok can't be told to stop one: the answer that comes after is dropped.
-    let onAbort: (() => void) | undefined;
-    const stopped = new Promise<never>((_, reject) => {
-      onAbort = () => reject(new Error("已停止"));
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-    try {
-      const response = await Promise.race([asked, stopped]);
-      if (signal.aborted) throw new Error("已停止");
-      const answer = typeof response?.answer === "string" ? response.answer : response?.result?.answer;
-      if (typeof answer === "string" && answer) out.text(answer);
-    } finally {
-      if (onAbort) signal.removeEventListener("abort", onAbort);
-    }
+    await this.adapter.sideAsk(nativeId, request, out, signal);
   }
 
   protected host?: DriverHost;
@@ -292,14 +229,7 @@ export class AcpDriver implements AgentDriver {
   private installCheckInFlight?: Promise<boolean>;
   private upgrading?: Promise<void>;
   private readonly installCheckIntervalMs = 30_000;
-  /** Grok sessions opted into client-side always-approve (YOLO) mode; mirrored to durable session state. */
-  private readonly grokYoloSessions = new Set<string>();
-  /** What the agent's last session/list named, and whether it has answered one at all. */
-  private listedNative = new Set<string>();
-  private listAnswered = false;
-  private grokStorageUnrecognised = false;
-  /** True when Grok's ACP server natively reports its own no-ask mode in modes/configOptions. */
-  private grokNativeNoAskMode = false;
+  private readonly adapter?: AcpAgentAdapter;
 
   constructor(
     protected readonly spec: AcpAgentSpec,
@@ -307,6 +237,7 @@ export class AcpDriver implements AgentDriver {
   ) {
     this.id = spec.id;
     this.label = spec.label;
+    this.adapter = spec.adapter?.(this.adapterContext());
     this.services = new AcpClientServices({ env: this.env,
       scope: (id) => { const state = this.sessions.get(id); return state ? { cwd: state.cwd, additionalDirectories: state.settings.additionalDirectories } : undefined; },
       output: (id, terminalId, text, snapshot) => {
@@ -332,6 +263,23 @@ export class AcpDriver implements AgentDriver {
       request: (method, params) => this.connection?.request(method, params, method === "nes/close" ? 5000 : 30_000) ?? Promise.reject(RpcError.app("offline", "ACP 连接已关闭")),
       notify: (method, params) => this.connection?.notify(method, params),
     });
+  }
+
+  /** Everything is read when used, not now: subclasses are not constructed yet. */
+  private adapterContext(): AcpAdapterContext {
+    const env = () => this.env;
+    return {
+      label: this.label,
+      command: this.spec.command,
+      get env() { return env(); },
+      rpc: <T>(method: string, params: unknown, timeoutMs?: number) => this.rpc<T>(method, params, timeoutMs),
+      sessionState: (nativeId) => ({
+        get: (key) => this.host?.state(this.id, nativeId).get(key),
+        set: (key, value) => { this.host?.state(this.id, nativeId).set(key, value); },
+      }),
+      approvePermissions: (nativeId, pick) => this.approvePendingPermissions(nativeId, pick),
+      log: (message) => { this.host?.log(`[${this.id}] ${message}`); },
+    };
   }
 
   status(): DriverStatus {
@@ -510,7 +458,7 @@ export class AcpDriver implements AgentDriver {
     this.started = false;
     this.stopped = true;
     this.pendingUpgrade = undefined;
-    this.grokYoloSessions.clear();
+    this.adapter?.stopped?.();
     this.protocolError = undefined;
     if (this.restartTimer) clearTimeout(this.restartTimer);
     for (const state of this.sessions.values()) {
@@ -674,57 +622,25 @@ export class AcpDriver implements AgentDriver {
     }), ...(settings.additionalDirectories.length ? { additionalDirectories: settings.additionalDirectories } : {}), ...this.sessionMeta() };
   }
 
-  /**
-   * Grok has no ACP method to delete a session, so one deleted in Grok is
-   * noticed by its files being gone. Grok's own list outranks that reading:
-   * a session it lists exists, and when it lists one that isn't where we look,
-   * its storage has moved again and the files say nothing until we know where.
-   */
-  sessionExists(nativeId: string, cwd: string): boolean {
-    if (this.sessions.has(nativeId)) return true;
-    if (!this.readsGrokStorage) return true;
-    if (!this.listAnswered || this.listedNative.has(nativeId) || this.grokStorageUnrecognised) return true;
-    return this.grokSessionOnDisk(nativeId, cwd) !== false;
+  nativeSessionAvailability(nativeId: string, cwd: string, active = false): NativeSessionAvailability {
+    // The agent's files lag a turn: they are no evidence about a session that is in one.
+    if (active) return "unknown";
+    return this.sessionInStorage(nativeId, cwd);
   }
 
   /**
-   * Hosts up to 0.4.154 knew only Grok 1.x's layout and dropped every 2.x
-   * session after a restart, as if the user had deleted it.
+   * What the agent's own records say of a session. Plain ACP has no way to
+   * ask, and a list that leaves a session out proves nothing (it is paged and
+   * limited), so only a session held here is known. `listed` leaves out the
+   * ones that are `missing`.
    */
+  protected sessionInStorage(nativeId: string, cwd: string): NativeSessionAvailability {
+    if (this.sessions.has(nativeId)) return "available";
+    return this.adapter?.sessionInStorage?.(nativeId, cwd) ?? "unknown";
+  }
+
   removalMistaken(nativeId: string, cwd: string): boolean {
-    if (!this.readsGrokStorage) return false;
-    const home = this.grokHome();
-    return existsSync(join(home, "agent-host", "sessions", nativeId)) && this.grokGroupedSession(home, nativeId, cwd) === false;
-  }
-
-  private get readsGrokStorage(): boolean {
-    return this.id === "grok" && this.spec.command === "grok";
-  }
-
-  private grokHome(): string {
-    return this.env.GROK_HOME || join(this.env.HOME || homedir(), ".grok");
-  }
-
-  /** Grok 1.x: `sessions/<encoded cwd>/<id>`. Undefined when there is nothing to read. */
-  private grokGroupedSession(home: string, nativeId: string, cwd: string): boolean | undefined {
-    const root = join(home, "sessions");
-    if (cwd && existsSync(join(root, encodeURIComponent(cwd), nativeId))) return true;
-    try {
-      // A long working directory is stored under a slug and a hash, so the name can't be computed.
-      return readdirSync(root).some((dir) => existsSync(join(root, dir, nativeId)));
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** In either layout: Grok 2.x keeps `agent-host/sessions/<id>`, not grouped by working directory. */
-  private grokSessionOnDisk(nativeId: string, cwd: string): boolean | undefined {
-    const home = this.grokHome();
-    const flat = join(home, "agent-host", "sessions");
-    if (existsSync(join(flat, nativeId))) return true;
-    const grouped = this.grokGroupedSession(home, nativeId, cwd);
-    if (grouped !== undefined) return grouped;
-    return existsSync(flat) ? false : undefined;
+    return this.adapter?.removalMistaken?.(nativeId, cwd) ?? false;
   }
 
   async listSessions(limit: number): Promise<DiscoveredSession[]> {
@@ -739,14 +655,9 @@ export class AcpDriver implements AgentDriver {
   protected async listed(limit: number, cwd?: string, wanted: (sessionId: string) => boolean = () => true): Promise<DiscoveredSession[]> {
     if (!this.canList) return [];
     const found: DiscoveredSession[] = [];
-    // A pass over every directory replaces what the agent listed; one directory's pass only adds to it.
-    const seen = cwd ? this.listedNative : new Set<string>();
-    let unrecognised = false;
+    const pass = this.adapter?.listPass?.(!cwd);
     const finish = () => {
-      this.listedNative = seen;
-      if (unrecognised && !this.grokStorageUnrecognised) this.host?.log(`[${this.id}] lists sessions that are not in its known session folders: its storage is not read until they are found again`);
-      this.grokStorageUnrecognised = cwd ? this.grokStorageUnrecognised || unrecognised : unrecognised;
-      this.listAnswered = true;
+      pass?.end();
       return found;
     };
     let cursor: string | undefined;
@@ -756,9 +667,8 @@ export class AcpDriver implements AgentDriver {
         { ...(cwd ? { cwd } : {}), ...(cursor ? { cursor } : {}) },
       );
       for (const info of page.sessions ?? []) {
-        seen.add(info.sessionId); this.listedNative.add(info.sessionId);
-        if (this.readsGrokStorage && this.grokSessionOnDisk(info.sessionId, info.cwd) === false) unrecognised = true;
-        if (!wanted(info.sessionId) || !this.sessionExists(info.sessionId, info.cwd)) continue;
+        pass?.saw(info.sessionId, info.cwd);
+        if (!wanted(info.sessionId) || this.sessionInStorage(info.sessionId, info.cwd) === "missing") continue;
         if (Array.isArray(info.additionalDirectories) && info.additionalDirectories.every((path) => typeof path === "string" && isAbsolute(path))) this.discoveredDirectories.set(info.sessionId, info.additionalDirectories);
         const parsedUpdatedAt = info.updatedAt ? Date.parse(info.updatedAt) : Number.NaN;
         const updatedAt = Number.isFinite(parsedUpdatedAt) && parsedUpdatedAt > 0 ? parsedUpdatedAt : 0;
@@ -797,11 +707,9 @@ export class AcpDriver implements AgentDriver {
     return { nativeId: response.sessionId, cwd: options.cwd, createdAt: now, updatedAt: now };
   }
 
+  /** Extra fields for the requests that open a session. */
   protected sessionMeta(): Record<string, unknown> {
-    // Raw Goal messages preserve the normal sub-agent stream. AIR opt-in changes
-    // parentToolUseId/toolName metadata and is incompatible with our mapper.
-    if (this.id === "grok") return { _meta: { askUserQuestion: true } };
-    return this.id === "claude" ? { _meta: { claudeCode: { emitRawSDKMessages: [{ type: "active_goal" }] } } } : {};
+    return this.adapter?.sessionMeta?.() ?? {};
   }
 
   /**
@@ -814,11 +722,8 @@ export class AcpDriver implements AgentDriver {
   async listModels(): Promise<MethodResult<"agents.models">> {
     const known = this.knownModels();
     if (!known) return { models: [] };
-    if (this.id !== "grok") return known;
-    const baseConfig = (known.config ?? []).map((entry) => withGrokYoloOption(entry));
-    const hasMode = baseConfig.some((entry) => entry.category === "mode");
-    const config = hasMode ? baseConfig : [...baseConfig, GROK_DEFAULT_MODES];
-    return { ...known, ...(config.length ? { config } : {}) };
+    const config = this.adapter?.offeredConfig?.(known.config ?? []);
+    return config?.length ? { ...known, config } : known;
   }
 
   protected noteCapabilities(config: SessionConfigOption[]): void {
@@ -1170,61 +1075,15 @@ export class AcpDriver implements AgentDriver {
     this.maybeApplyPendingUpgrade();
   }
 
-  private isGrokYolo(nativeId: string): boolean {
-    if (this.id !== "grok") return false;
-    if (this.grokYoloSessions.has(nativeId)) return true;
-    const persisted = this.host?.state(this.id, nativeId).get("yolo");
-    if (persisted === "1") {
-      this.grokYoloSessions.add(nativeId);
-      return true;
-    }
-    return false;
-  }
-
-  private setGrokYolo(nativeId: string, enabled: boolean): void {
-    if (this.id !== "grok") return;
-    if (enabled) this.grokYoloSessions.add(nativeId);
-    else this.grokYoloSessions.delete(nativeId);
-    this.host?.state(this.id, nativeId).set("yolo", enabled ? "1" : "");
-  }
-
-  private approvePendingGrokPermissions(nativeId: string): void {
-    const state = this.sessions.get(nativeId);
-    if (!state) return;
-    for (const [requestId, pending] of [...state.permissions]) {
-      const optionId = pickAllowPermissionOption(pending.options);
-      if (!optionId) continue;
-      state.permissions.delete(requestId);
-      pending.resolve({ outcome: { outcome: "selected", optionId } });
-      this.publish(nativeId, { sessionUpdate: "ls_permission_resolved", requestId, optionId });
-    }
-  }
-
   async setConfig(nativeId: string, optionId: string, value: string): Promise<void> {
     const state = this.sessions.get(nativeId);
     const option = state?.config.find((entry) => entry.id === optionId);
     if (!state || !option) throw RpcError.app("not_found", `未知设置项：${optionId}`);
     if (!option.values.some((entry) => entry.value === value)) throw RpcError.app("invalid_params", `未知取值：${value}`);
-    if (this.id === "grok" && option.category === "mode" && !this.grokNativeNoAskMode) {
-      if (value === GROK_YOLO_MODE) {
-        const previousMode = option.current;
-        this.setGrokYolo(nativeId, true);
-        // Leave read-only modes (plan / ask) so tool calls actually execute under auto-approve.
-        if (previousMode !== "default" && previousMode !== GROK_YOLO_MODE) {
-          if (option.source === "modes") {
-            await this.rpc("session/set_mode", { sessionId: nativeId, modeId: "default" }).catch(() => {});
-          } else {
-            await this.rpc("session/set_config_option", { sessionId: nativeId, configId: optionId, value: "default" }).catch(() => {});
-          }
-        }
-        this.approvePendingGrokPermissions(nativeId);
-        option.current = GROK_YOLO_MODE;
-        this.emitConfig(nativeId, state);
-        return;
-      }
-      if (this.isGrokYolo(nativeId)) {
-        this.setGrokYolo(nativeId, false);
-      }
+    if (option.category === "mode" && this.adapter?.selectMode && await this.adapter.selectMode(nativeId, option, value)) {
+      option.current = value;
+      this.emitConfig(nativeId, state);
+      return;
     }
     // Modes and legacy model lists predate configOptions and have their own methods.
     if (option.source === "modes") {
@@ -1349,40 +1208,18 @@ export class AcpDriver implements AgentDriver {
     return this.connectionForSession(sessionId);
   }
 
+  /** A session's settings as the user sees them, from the ones the agent reports. */
   protected normalizeSessionConfig(nativeId: string, config: SourcedConfigOption[]): SourcedConfigOption[] {
-    if (this.id !== "grok") return config;
-    let hasMode = false;
-    const yolo = this.isGrokYolo(nativeId);
-    const next = config.map((option) => {
-      if (option.category !== "mode") return option;
-      hasMode = true;
-      const nativeNoAsk = option.values.some((entry) => NO_ASK_MODES.has(entry.value) && entry.value !== GROK_YOLO_MODE);
-      if (nativeNoAsk) this.grokNativeNoAskMode = true;
-      const augmented = withGrokYoloOption(option);
-      if (yolo && !this.grokNativeNoAskMode && (augmented.current === "default" || augmented.current === GROK_YOLO_MODE)) {
-        return { ...augmented, current: GROK_YOLO_MODE };
-      }
-      return augmented;
-    });
-    if (!hasMode) {
-      next.push({
-        ...GROK_DEFAULT_MODES,
-        current: yolo ? GROK_YOLO_MODE : "default",
-        source: "modes",
-      });
-    }
-    return next;
+    return this.adapter?.sessionConfig?.(nativeId, config) ?? config;
   }
 
+  /** The option that answers a permission request without asking the user, if this session isn't to be asked. */
   protected autoPermissionOption(
     sessionId: string,
     options: { optionId: string; name: string; kind?: string }[],
     _params: unknown,
   ): string | undefined {
-    if (this.id === "grok" && this.isGrokYolo(sessionId)) {
-      return pickAllowPermissionOption(options);
-    }
-    return undefined;
+    return this.adapter?.autoPermissionOption?.(sessionId, options);
   }
 
   protected onTurnFinished(_nativeId: string, _state: AcpSessionState): void {
@@ -1750,9 +1587,7 @@ export class AcpDriver implements AgentDriver {
     }
     if (update.sessionUpdate === "current_mode_update" && state) {
       const mode = state.config.find((option) => option.category === "mode");
-      if (this.id === "grok" && !this.grokNativeNoAskMode && this.isGrokYolo(sessionId) && update.currentModeId !== "default" && update.currentModeId !== GROK_YOLO_MODE) {
-        this.setGrokYolo(sessionId, false);
-      }
+      this.adapter?.modeChanged?.(sessionId, update.currentModeId);
       if (mode) { mode.current = update.currentModeId; state.modeRevision += 1; }
       state.config = this.normalizeSessionConfig(sessionId, state.config);
       const normalizedMode = state.config.find((option) => option.category === "mode");
@@ -1799,7 +1634,7 @@ export class AcpDriver implements AgentDriver {
       const controller = new AbortController(); this.serviceRequests.set(id, controller);
       return this.services.request(method, params, controller.signal).finally(() => this.serviceRequests.delete(id));
     }
-    if (questionMethod(this.id, method, params)) return this.onQuestions(method, params, id);
+    if (this.questionMapper(method, params)) return this.onQuestions(method, params, id);
     if (method !== "session/request_permission") {
       throw new RpcError(-32601, `LinkShell does not implement ${method}`);
     }
@@ -1833,13 +1668,21 @@ export class AcpDriver implements AgentDriver {
     });
   }
 
-  private exemptNote(): string {
-    return this.id === "claude"
-      ? "当前是「跳过所有确认」，Claude 仍要求确认这一步：删除类命令、受保护的目录（如 .git、.claude）和 Claude 设置里的 ask 规则不受这个模式影响。"
-      : `当前是不询问的模式，${this.label} 仍要求确认这一步。`;
+  /** Said with a permission request made in a mode that doesn't ask. */
+  protected exemptNote(): string {
+    return `当前是不询问的模式，${this.label} 仍要求确认这一步。`;
   }
 
-  /** Questions are routed by explicit session id, then Cursor's tool id, never a "last session". */
+  /**
+   * How to show a request to the user as questions, when it is one: ACP's own
+   * elicitation, or a request of this agent's. A private extension belongs to
+   * its agent, not to every process speaking ACP.
+   */
+  protected questionMapper(method: string, params: unknown): AcpQuestionMapper | undefined {
+    return elicitationQuestion(method, params) ?? this.adapter?.question?.(method, params);
+  }
+
+  /** Questions are routed by explicit session id, then by the tool call they name, never a "last session". */
   private questionSession(params: unknown): string {
     const request = params as { sessionId?: unknown; toolCallId?: unknown } | undefined;
     if (!request || typeof request !== "object") throw new RpcError(-32602, "提问缺少会话信息");
@@ -1848,7 +1691,7 @@ export class AcpDriver implements AgentDriver {
       if (typeof request.sessionId === "string" && this.sessions.has(request.sessionId)) return request.sessionId;
       throw new RpcError(-32602, "提问的会话信息不匹配");
     }
-    if (this.id === "cursor") {
+    if (this.adapter?.questionsOmitSession) {
       if (matches.length === 1) return matches[0]![0];
       const active = [...this.sessions].filter(([, state]) => state.turnActive);
       if (matches.length === 0 && active.length === 1) return active[0]![0];
@@ -1858,10 +1701,15 @@ export class AcpDriver implements AgentDriver {
 
   private onQuestions(method: string, params: unknown, id: RpcId): unknown {
     const scope = params as { sessionId?: unknown; requestId?: unknown };
+    const mapped = (requestId: string): AcpQuestionRequest => {
+      const map = this.questionMapper(method, params);
+      if (!map) throw invalidQuestion();
+      return map(requestId);
+    };
     if (method === "elicitation/create" && scope.sessionId === undefined && (typeof scope.requestId === "string" || typeof scope.requestId === "number")) {
       if (!this.connection?.hasPendingRequest(scope.requestId)) throw new RpcError(-32602, "授权请求已经结束");
       const requestId = `${this.id}-q${this.nextPermissionId++}-${String(id)}`;
-      const request = mapAcpQuestions(this.id, method, params, requestId);
+      const request = mapped(requestId);
       return new Promise((resolve) => {
         this.interactions.set(requestId, { rpcId: id, parentId: scope.requestId as RpcId, request, resolve });
         this.host?.interaction?.(this.id, request.update);
@@ -1870,7 +1718,7 @@ export class AcpDriver implements AgentDriver {
     const sessionId = this.questionSession(params);
     const state = this.sessions.get(sessionId)!;
     const requestId = `${this.id}-q${this.nextPermissionId++}-${String(id)}`;
-    const request = mapAcpQuestions(this.id, method, params, requestId);
+    const request = mapped(requestId);
     return new Promise((resolve) => {
       state.questions.set(requestId, { rpcId: id, request, resolve });
       this.closeMessage(sessionId);
@@ -1951,8 +1799,8 @@ export class AcpDriver implements AgentDriver {
   private accountedUsage(value: unknown, state: AcpSessionState, id: string): SessionUpdate | undefined {
     const update = usageUpdate(value);
     if (!update || update.sessionUpdate !== "usage_update" || !update.tokens) return undefined;
-    // ACP prompt usage is per completed work; Copilot reports session totals instead.
-    return { ...update, accounting: { id, scope: this.id === "copilot" ? "session" : "turn",
+    // ACP prompt usage is per completed work, unless the agent's adapter says it reports session totals.
+    return { ...update, accounting: { id, scope: this.adapter?.usageScope ?? "turn",
       model: state.config.find(option => option.category === "model")?.current } };
   }
 

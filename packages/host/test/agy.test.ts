@@ -18,7 +18,7 @@ import {
   policyFromDesktopMode,
 } from "../src/drivers/acp/antigravity.js";
 import { normalizeAcpUpdate } from "../src/drivers/acp/mapper.js";
-import { mapAcpQuestions, questionMethod } from "../src/drivers/acp/questions.js";
+import { antigravityInteraction } from "../src/drivers/acp/antigravity-questions.js";
 import { ACP_AGENTS, defaultDrivers } from "../src/drivers/registry.js";
 import type { DriverHost } from "../src/drivers/types.js";
 
@@ -570,8 +570,9 @@ describe("AgyDriver registration & protocol parity", () => {
         { optionId: "b", name: "远端" },
       ],
     };
-    expect(questionMethod("agy", "session/request_permission", params)).toBe("antigravity-interaction");
-    const mapped = mapAcpQuestions("agy", "session/request_permission", params, "req-7");
+    const interaction = antigravityInteraction("session/request_permission", params);
+    expect(interaction).toBeTypeOf("function");
+    const mapped = interaction!("req-7");
     expect(mapped.answer([{ id: "interaction_7", values: ["b"] }])).toEqual({
       outcome: { outcome: "selected", optionId: "b" },
     });
@@ -716,7 +717,7 @@ describe("AgyDriver registration & protocol parity", () => {
     const sideConvId = "side-conv-11111111-2222-3333-4444-555555555555";
     const sideDb = join(home, ".gemini", "antigravity-cli", "conversations", `${sideConvId}.db`);
     expect(existsSync(sideDb)).toBe(true);
-    expect(driver.sessionExists(sideConvId, root)).toBe(false);
+    expect(driver.nativeSessionAvailability(sideConvId, root)).toBe("missing");
 
     // Follow-up reuses the same side conversation.
     const chunks2: string[] = [];
@@ -1158,7 +1159,7 @@ describe("AgyDriver registration & protocol parity", () => {
     }
   });
 
-  it("excludes CLI child/killed conversations recorded in antigravity-cli conversation_summaries.db from AgyDriver.sessionExists", async () => {
+  it("excludes CLI child/killed conversations recorded in antigravity-cli conversation_summaries.db from AgyDriver.nativeSessionAvailability", async () => {
     const dir = makeTempDir("ls-agy-cli-children-");
     const cliDir = join(dir, ".gemini", "antigravity-cli");
     mkdirSync(join(cliDir, "conversations"), { recursive: true });
@@ -1188,8 +1189,8 @@ describe("AgyDriver registration & protocol parity", () => {
     db.close();
 
     const driver = new AgyDriver({ hostVersion: "test", env: { HOME: dir, PATH: "" } });
-    expect(driver.sessionExists(topId, dir)).toBe(true);
-    expect(driver.sessionExists(childId, dir)).toBe(false);
-    expect(driver.sessionExists(cpChildId, dir)).toBe(false);
+    expect(driver.nativeSessionAvailability(topId, dir)).toBe("available");
+    expect(driver.nativeSessionAvailability(childId, dir)).toBe("missing");
+    expect(driver.nativeSessionAvailability(cpChildId, dir)).toBe("missing");
   });
 });

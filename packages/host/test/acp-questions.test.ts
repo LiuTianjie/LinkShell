@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { mapAcpQuestions, questionMethod } from "../src/drivers/acp/questions.js";
+import { cursorQuestion } from "../src/drivers/acp/agents/cursor.js";
+import { grokQuestion } from "../src/drivers/acp/agents/grok.js";
+import { elicitationQuestion } from "../src/drivers/acp/questions.js";
 
 const cursor = {
   toolCallId: "tool", title: "Choose features",
@@ -19,7 +21,7 @@ const grok = {
 
 describe("ACP agent question adapters", () => {
   it("keeps Cursor option ids distinct from their displayed labels", () => {
-    const request = mapAcpQuestions("cursor", "cursor/ask_question", cursor, "r");
+    const request = cursorQuestion("cursor/ask_question", cursor)!("r");
     expect(request.update).toMatchObject({ title: "Choose features", questions: [
       { id: "db", kind: "choice", options: [{ value: "pg", label: "Postgres" }, { value: "lite", label: "SQLite" }] },
       { id: "checks", kind: "choices" },
@@ -32,7 +34,7 @@ describe("ACP agent question adapters", () => {
     expect(request.respond("cancel")).toEqual({ outcome: { outcome: "cancelled" } });
   });
   it("keeps Grok arrays, freeform notes and visible previews in its native response", () => {
-    const request = mapAcpQuestions("grok", "_x.ai/ask_user_question", grok, "r");
+    const request = grokQuestion("_x.ai/ask_user_question", grok)!("r");
     expect(request.update.questions).toMatchObject([
       { kind: "choice", other: true, options: [{ description: "Default\n\nPlan preview" }, { label: "SQLite" }] },
       { kind: "choices", other: true }, { kind: "text" },
@@ -52,20 +54,20 @@ describe("ACP agent question adapters", () => {
   });
   it("uses outcome for Grok MCP forms and action for standard ACP elicitation", () => {
     const form = { mode: "form", sessionId: "s", message: "Settings", requestedSchema: { type: "object", properties: { enabled: { type: "boolean" } } } };
-    const grokForm = mapAcpQuestions("grok", "_x.ai/mcp/elicit", form, "r");
-    const standard = mapAcpQuestions("anything", "elicitation/create", form, "r");
+    const grokForm = grokQuestion("_x.ai/mcp/elicit", form)!("r");
+    const standard = elicitationQuestion("elicitation/create", form)!("r");
     expect(grokForm.answer([{ id: "enabled", values: ["false"] }])).toEqual({ outcome: "accept", content: { enabled: false } });
     expect(standard.answer([{ id: "enabled", values: ["false"] }])).toEqual({ action: "accept", content: { enabled: false } });
     expect(grokForm.respond("skip")).toEqual({ outcome: "decline" });
     expect(standard.respond("cancel")).toEqual({ action: "cancel" });
   });
   it("does not misidentify another agent's request or silently accept malformed questions", () => {
-    expect(questionMethod("other", "cursor/ask_question")).toBeUndefined();
-    expect(questionMethod("other", "x.ai/ask_user_question")).toBeUndefined();
-    expect(questionMethod("cursor", "_cursor/ask_question")).toBe("cursor");
-    expect(questionMethod("grok", "x.ai/ask_user_question")).toBe("grok");
-    expect(() => mapAcpQuestions("cursor", "cursor/ask_question", { ...cursor, questions: [...cursor.questions, cursor.questions[0]] }, "r")).toThrow();
-    expect(() => mapAcpQuestions("grok", "x.ai/ask_user_question", { ...grok, questions: [{ question: "Invalid" }] }, "r")).toThrow();
-    expect(() => mapAcpQuestions("grok", "x.ai/mcp/elicit", { mode: "url", url: "https://example.com" }, "r")).toThrow();
+    for (const other of [elicitationQuestion, grokQuestion]) expect(other("cursor/ask_question", cursor)).toBeUndefined();
+    for (const other of [elicitationQuestion, cursorQuestion]) expect(other("x.ai/ask_user_question", grok)).toBeUndefined();
+    expect(cursorQuestion("_cursor/ask_question", cursor)).toBeTypeOf("function");
+    expect(grokQuestion("x.ai/ask_user_question", grok)).toBeTypeOf("function");
+    expect(() => cursorQuestion("cursor/ask_question", { ...cursor, questions: [...cursor.questions, cursor.questions[0]] })!("r")).toThrow();
+    expect(() => grokQuestion("x.ai/ask_user_question", { ...grok, questions: [{ question: "Invalid" }] })!("r")).toThrow();
+    expect(() => grokQuestion("x.ai/mcp/elicit", { mode: "url", url: "https://example.com" })!("r")).toThrow();
   });
 });

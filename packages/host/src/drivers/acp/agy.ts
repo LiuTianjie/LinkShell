@@ -4,8 +4,10 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { RpcError, type MethodResult, type SessionConfigOption } from "@linkshell/wire";
 import { probeAgent } from "../../process.js";
-import type { AttachContext, HistoryItem, SideOutput, SideRequest } from "../types.js";
+import type { AttachContext, HistoryItem, NativeSessionAvailability, SideOutput, SideRequest } from "../types.js";
 import { AgySideRunner } from "./agy-side.js";
+import { antigravityInteraction } from "./antigravity-questions.js";
+import type { AcpQuestionMapper } from "./questions.js";
 import type { AcpConnection } from "./connection.js";
 import { AcpDriver, type AcpAgentSpec, type AcpLaunchCandidate, type AcpSessionState } from "./driver.js";
 import { toConfigOptions, type SourcedConfigOption } from "./mapper.js";
@@ -786,14 +788,14 @@ export class AgyDriver extends AcpDriver {
    * messages), and can include sub-agent/workflow children. Keep desktop-only
    * sessions under `antigravity` and exclude child/killed conversations.
    */
-  override sessionExists(nativeId: string, _cwd: string): boolean {
-    if (this.sideRunner.isHiddenSideSession(nativeId)) return false;
+  protected override sessionInStorage(nativeId: string, _cwd: string): NativeSessionAvailability {
+    if (this.sideRunner.isHiddenSideSession(nativeId)) return "missing";
     const home = this.env.HOME || homedir();
     const cliDir = join(home, ".gemini", "antigravity-cli");
-    if (this.isCliChildConversation(nativeId, cliDir)) return false;
-    if (this.sessions.has(nativeId)) return true;
+    if (this.isCliChildConversation(nativeId, cliDir)) return "missing";
+    if (this.sessions.has(nativeId)) return "available";
     if (existsSync(join(cliDir, "conversations", `${nativeId}.db`)) || existsSync(join(cliDir, "brain", nativeId))) {
-      return true;
+      return "available";
     }
     const desktopDir = join(home, ".gemini", "antigravity");
     if (
@@ -801,8 +803,13 @@ export class AgyDriver extends AcpDriver {
       existsSync(join(desktopDir, "conversations", `${nativeId}.pb`)) ||
       existsSync(join(desktopDir, "conversations", `${nativeId}.db`))
     ) {
-      return false;
+      return "missing";
     }
-    return true;
+    // In neither place: where `agy` keeps it is not one we know, which is no proof it is gone.
+    return "unknown";
+  }
+
+  protected override questionMapper(method: string, params: unknown): AcpQuestionMapper | undefined {
+    return antigravityInteraction(method, params) ?? super.questionMapper(method, params);
   }
 }

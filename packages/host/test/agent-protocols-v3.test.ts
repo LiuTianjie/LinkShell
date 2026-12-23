@@ -18,7 +18,7 @@ import { AcpDriver } from "../src/drivers/acp/driver.js";
 import { AcpEditor } from "../src/drivers/acp/editor.js";
 import { toConfigOptions } from "../src/drivers/acp/mapper.js";
 import { AcpMcpBridge } from "../src/drivers/acp/mcp.js";
-import { mapAcpQuestions } from "../src/drivers/acp/questions.js";
+import { elicitationQuestion } from "../src/drivers/acp/questions.js";
 import { AcpUpdates } from "../src/drivers/acp/updates.js";
 import { ClaudeDriver } from "../src/drivers/claude/driver.js";
 import { ClaudeTasks } from "../src/drivers/claude/tasks.js";
@@ -492,18 +492,18 @@ describe("A. ACP v1/v2 security, spec compliance, and lifecycle fixes", () => {
   });
 
   it("P0.9: ACP elicitation/create accepts null toolCallId/serverName and preserves toolCallId on URL elicitation", () => {
-    const form = mapAcpQuestions("any", "elicitation/create", {
+    const form = elicitationQuestion("elicitation/create", {
       mode: "form",
       sessionId: "s1",
       toolCallId: null,
       serverName: null,
       message: "Fill details",
       requestedSchema: { type: "object", properties: { token: { type: "string" } } },
-    }, "req-1");
+    })!("req-1");
     expect(form.update.toolCallId).toBeUndefined();
     expect(form.update.questions).toHaveLength(1);
 
-    const urlReq = mapAcpQuestions("any", "elicitation/create", {
+    const urlReq = elicitationQuestion("elicitation/create", {
       mode: "url",
       sessionId: "s1",
       toolCallId: "tc-99",
@@ -511,7 +511,7 @@ describe("A. ACP v1/v2 security, spec compliance, and lifecycle fixes", () => {
       elicitationId: "el-1",
       url: "https://github.com/login/device",
       message: "Authorize GitHub",
-    }, "req-2");
+    })!("req-2");
     expect(urlReq.update).toMatchObject({
       sessionUpdate: "ls_permission",
       toolCallId: "tc-99",

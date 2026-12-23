@@ -26,7 +26,9 @@ import {
 import { QUESTION_OPTIONS } from "../../questions.js";
 import type { DriverBehavior } from "../behavior.js";
 import { inlineImage, MAX_INLINE_IMAGE } from "../images.js";
-import type { AttachContext, DiscoveredSession, ForkOptions, HistoryItem, SideOutput, SideRequest } from "../types.js";
+import type { AttachContext, DiscoveredSession, ForkOptions, HistoryItem, NativeSessionAvailability, SideOutput, SideRequest } from "../types.js";
+import { antigravityInteraction } from "./antigravity-questions.js";
+import type { AcpQuestionMapper } from "./questions.js";
 import { nestUnder } from "../nesting.js";
 import { AgySideRunner, resolveAgyBinary } from "./agy-side.js";
 import { AcpDriver, type AcpAgentSpec } from "./driver.js";
@@ -2745,9 +2747,10 @@ export class AntigravityDriver extends AcpDriver {
     );
   }
 
-  override sessionExists(nativeId: string, _cwd: string): boolean {
+  protected override sessionInStorage(nativeId: string, _cwd: string): NativeSessionAvailability {
     const desktop = this.desktop();
-    if (!desktop) return true;
+    // No desktop data to read: nothing says whether the conversation exists.
+    if (!desktop) return "unknown";
     const rows = this.desktopRows();
     const row = rows?.get(nativeId);
     if (this.isNonTopLevelDesktopConversation(nativeId, row)) {
@@ -2755,12 +2758,15 @@ export class AntigravityDriver extends AcpDriver {
         this.stopWatching(nativeId);
         this.desktopSessionStates.delete(nativeId);
       }
-      return false;
+      return "missing";
     }
-    if (this.desktopWatchers.has(nativeId)) return true;
+    if (this.desktopWatchers.has(nativeId)) return "available";
     const brainDir = join(desktop.dataDir, "brain", nativeId);
-    if (row) return !row.killed && existsSync(brainDir);
-    return existsSync(brainDir);
+    return (!row || !row.killed) && existsSync(brainDir) ? "available" : "missing";
+  }
+
+  protected override questionMapper(method: string, params: unknown): AcpQuestionMapper | undefined {
+    return antigravityInteraction(method, params) ?? super.questionMapper(method, params);
   }
 
   override async authStatus(): Promise<AgentAuth> {
@@ -3021,7 +3027,7 @@ export class AntigravityDriver extends AcpDriver {
   override async listSessions(limit: number): Promise<DiscoveredSession[]> {
     const conn = antigravityDesktopBreaker.isOpen() ? undefined : await this.languageServer();
     if (conn) await this.refreshTrajectoryMeta(conn, 15_000);
-    // Warm DB rows/parents before ACP super.listSessions calls sessionExists().
+    // Warm DB rows/parents before ACP super.listSessions calls sessionInStorage().
     if (!antigravityDesktopBreaker.isOpen()) this.desktopRows();
     const acpSessions = !this.desktopMode && this.connection?.alive ? await super.listSessions(limit).catch(() => []) : [];
     if (antigravityDesktopBreaker.isOpen()) return acpSessions.slice(0, limit);
